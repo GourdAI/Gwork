@@ -233,8 +233,9 @@ fn delta_kind_of(frame_type: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// Ownership bucket for a delta frame. Two deltas may only be merged when this
-/// key is identical, so text never lands in the wrong agent card.
+/// Ownership bucket for a delta frame, as a hash. Two deltas may only be
+/// merged when this key is identical, so text never lands in the wrong agent
+/// card.
 ///
 /// The frontend routes a delta into the card keyed by `args.invocationId`, or
 /// (for old frames) `agentName + ':' + description`. Two deltas may share a
@@ -248,24 +249,36 @@ fn delta_kind_of(frame_type: Option<&str>) -> Option<&'static str> {
 /// `phase` are declared `Frame` fields, so their first match is the top-level
 /// value. There are no `unwrap`s: a field missing from either kernel's JSON
 /// simply contributes an empty string to the bucket.
-fn delta_owner_of(line: &str, run_id: Option<&str>) -> String {
+///
+/// The bucket is reduced to a 64-bit FNV-1a hash so the cached index can hold
+/// it inline instead of as a heap `String` per line. Length-prefixing every
+/// component before hashing keeps distinct tuples distinct (a value containing
+/// `|` can never make two different tuples hash the same input), and the
+/// residual collision odds (2^-64 on adjacent lines) are far below the
+/// corruption rates every other heuristic in this file accepts.
+fn delta_owner_of(line: &str, run_id: Option<&str>) -> u64 {
     let field = |key: &str| probe_args_string_field(line, key).unwrap_or_default();
-    // Length-prefixed so values containing `|` can never make two different
-    // attribution tuples produce the same key.
-    let mut owner = String::new();
-    for value in [
-        run_id.unwrap_or("").to_string(),
-        field("agentName"),
-        field("description"),
-        field("invocationId"),
-        probe_string_field(line, "phase").unwrap_or_default(),
-    ] {
-        owner.push_str(&value.len().to_string());
-        owner.push(':');
-        owner.push_str(&value);
-        owner.push('|');
-    }
-    owner
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut feed = |value: &str| {
+        for b in value.len().to_string().bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h ^= u64::from(b':');
+        h = h.wrapping_mul(0x1000_0000_01b3);
+        for b in value.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h ^= u64::from(b'|');
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    feed(run_id.unwrap_or(""));
+    feed(&field("agentName"));
+    feed(&field("description"));
+    feed(&field("invocationId"));
+    feed(&probe_string_field(line, "phase").unwrap_or_default());
+    h
 }
 
 // ── Replay probe index cache ───────────────────────────────────────────────
@@ -295,14 +308,24 @@ fn delta_owner_of(line: &str, run_id: Option<&str>) -> String {
 struct CachedProbe {
     seq: Option<i64>,
     kind: Option<&'static str>,
-    owner: String,
+    /// FNV-1a hash of the ownership bucket (see [`owner_hash`]). Equality of the
+    /// hash is what decides whether two adjacent deltas may be coalesced, so a
+    /// whole 548k-line stream's index costs ~50 B/line instead of ~175 B with
+    /// two heap `String`s per probe — the difference between fitting the
+    /// `INDEX_CACHE_MAX_BYTES` budget (cached, ~0.1 s) and not (rescanned on
+    /// every open, ~0.85 s on an 84 MB file).
+    owner: u64,
     is_user: bool,
-    run_id: Option<String>,
+    /// Sub-frame seqs of a durable coalesced delta line (`"seqs"` on the
+    /// line), `None` for every ordinary line. Only merged lines carry it — a
+    /// handful per run — so the `Arc` costs nothing on the 99% path, and
+    /// `After` mode needs the exact seqs to count and page **sub-frames**.
+    subs: Option<std::sync::Arc<Vec<i64>>>,
     /// Byte offset of this line in the stream file and its length without the
     /// line terminator. The window selected in pass 1 is read back in pass 2
     /// as one contiguous `[off, off+len)` range — no whole-file slurp.
     off: u64,
-    len: usize,
+    len: u32,
 }
 
 struct StreamIndex {
@@ -333,41 +356,219 @@ fn stream_index_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, Str
 
 /// Probe one raw line into its cacheable scalars (shared by the cold scan and
 /// the incremental continuation so both paths can never drift apart).
-fn probe_line_at(line: &str, off: u64, len: usize) -> CachedProbe {
+fn probe_line_at(line: &str, off: u64, len: usize) -> (CachedProbe, Option<String>) {
     let run_id = probe_string_field(line, "runId");
     let frame_type = probe_string_field(line, "type");
     let kind = delta_kind_of(frame_type.as_deref());
     let owner = if kind.is_some() {
         delta_owner_of(line, run_id.as_deref())
     } else {
-        String::new()
+        0
     };
-    CachedProbe {
-        seq: probe_event_seq(line),
-        kind,
-        owner,
-        is_user: frame_type.as_deref() == Some("user"),
+    // `run_id` is folded into the aggregates by the caller and deliberately
+    // NOT kept per probe: a `String` per line is a third of the index budget.
+    let subs = if line.contains("\"seqs\":") {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| {
+                v.get("seqs")?
+                    .as_array()?
+                    .iter()
+                    .map(|s| s.as_i64())
+                    .collect::<Option<Vec<i64>>>()
+            })
+            .map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    (
+        CachedProbe {
+            seq: probe_event_seq(line),
+            kind,
+            owner,
+            is_user: frame_type.as_deref() == Some("user"),
+            subs,
+            off,
+            len: len as u32,
+        },
         run_id,
-        off,
-        len,
-    }
+    )
 }
 
 fn cached_probe_memory(p: &CachedProbe) -> u64 {
-    (std::mem::size_of::<CachedProbe>() as u64) + (p.owner.len() as u64)
-        + p.run_id.as_ref().map(|r| r.len() as u64).unwrap_or(0)
+    std::mem::size_of::<CachedProbe>() as u64
+        + p.subs.as_ref().map(|s| s.len() as u64 * 8).unwrap_or(0)
 }
 
 /// Fold one probe into the running `latest_seq` / `last_run_id` aggregates
 /// (forward scan keeps the LAST runId, matching the old handler's
-/// `all.iter().rev().find_map(...)`).
-fn fold_probe_meta(meta: &mut (i64, Option<String>), p: &CachedProbe) {
+/// `all.iter().rev().find_map(...)`). `run_id` is the `runId` the probe read.
+fn fold_probe_meta(meta: &mut (i64, Option<String>), p: &CachedProbe, run_id: Option<String>) {
     if let Some(s) = p.seq {
         meta.0 = meta.0.max(s);
     }
-    if let Some(r) = &p.run_id {
-        meta.1 = Some(r.clone());
+    if let Some(r) = run_id {
+        meta.1 = Some(r);
     }
+}
+
+// ── Write-side delta coalescing ───────────────────────────────────────────
+//
+// See `SessionStore::append_stream_frame` for the measured why. One pending
+// batch per stream file; the lock is only ever held for an O(1) merge or a
+// single `write!`, never across a file scan.
+
+/// Flush a merged delta line once its text reaches this size. Chosen so one
+/// line stays well inside any sane WS/relay frame limit while still cutting
+/// the per-token metadata by ~99% (an average reasoning run is ~127 KB of
+/// text, so it becomes ~4 lines instead of ~870).
+const DELTA_FLUSH_BYTES: usize = 32 * 1024;
+/// Flush a batch this old when the next frame arrives. Bounds what a kernel
+/// crash can lose to the same window the live UI already showed, and keeps a
+/// slow stream (seconds between tokens) from holding text off disk.
+const DELTA_FLUSH_AGE: std::time::Duration = std::time::Duration::from_millis(1000);
+
+struct PendingDelta {
+    kind: Option<&'static str>,
+    owner: u64,
+    /// The merged line as it will be written, built incrementally.
+    frame: Frame,
+    seqs: Vec<i64>,
+    lens: Vec<usize>,
+    text_len: usize,
+    first_seen: std::time::Instant,
+}
+
+impl PendingDelta {
+    fn new(frame: &Frame, kind: Option<&'static str>, owner: u64, now: std::time::Instant) -> Self {
+        // Owner fields come from the first frame (as in the replay projection);
+        // its text is re-added by `absorb` below, so start from an empty one
+        // to avoid doubling it.
+        let mut head = frame.clone();
+        head.text = None;
+        let mut p = Self {
+            kind,
+            owner,
+            frame: head,
+            seqs: Vec::new(),
+            lens: Vec::new(),
+            text_len: 0,
+            first_seen: now,
+        };
+        p.absorb(frame);
+        p
+    }
+
+    /// Append one delta: text concatenates, the cursor (`eventSeq`) moves to
+    /// the newest sub-frame, and the bookkeeping arrays grow in lockstep.
+    /// Owner fields stay those of the first frame, as in the projection.
+    fn absorb(&mut self, frame: &Frame) {
+        let text_len = frame.text.as_deref().map(|t| t.len()).unwrap_or(0);
+        self.lens.push(text_len);
+        self.text_len += text_len;
+        self.seqs.push(frame.event_seq.unwrap_or(0));
+        if let Some(s) = frame.event_seq {
+            self.frame.event_seq = Some(s);
+        }
+        if let Some(t) = frame.text.as_deref() {
+            match self.frame.text.as_deref() {
+                Some(existing) => {
+                    let mut joined = String::with_capacity(existing.len() + t.len());
+                    joined.push_str(existing);
+                    joined.push_str(t);
+                    self.frame.text = Some(joined);
+                }
+                None => self.frame.text = Some(t.to_string()),
+            }
+        }
+    }
+
+    /// Serialise with the sub-frame bookkeeping as top-level fields. `Frame`'s
+    /// `extra` is `#[serde(flatten)]`, so inserting there puts `seqs`/`lens`
+    /// next to `type`/`eventSeq` exactly like every other frame field.
+    fn to_line(&self) -> String {
+        let mut f = self.frame.clone();
+        if let Some(obj) = f.extra.as_object_mut() {
+            obj.insert("seqs".into(), serde_json::json!(self.seqs));
+            obj.insert("lens".into(), serde_json::json!(self.lens));
+        }
+        f.to_json()
+    }
+}
+
+fn delta_buffers() -> &'static Mutex<std::collections::HashMap<PathBuf, PendingDelta>> {
+    static BUFS: OnceLock<Mutex<std::collections::HashMap<PathBuf, PendingDelta>>> = OnceLock::new();
+    BUFS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn flush_delta_buffer(path: &PathBuf) {
+    let pending = {
+        let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+        bufs.remove(path)
+    };
+    if let Some(p) = pending {
+        let line = p.to_line();
+        write_stream_line(path, &line);
+    }
+}
+
+fn write_stream_line(path: &PathBuf, line: &str) {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{}", line);
+    }
+}
+
+/// Split a durable coalesced delta line back into its original per-token
+/// frames. `None` when the line carries no (consistent) bookkeeping — a plain
+/// per-token line or a legacy file — in which case the caller returns it as is.
+///
+/// Used by `ReplayMode::After` only: its `limit`/`hasMore` contract is
+/// frame-for-frame and a client resuming mid-batch must receive exactly the
+/// sub-frames past its cursor. `Rounds` keeps the merged line (and re-merges
+/// in the projection) because that path is about payload size, not cursors.
+fn split_coalesced_delta(v: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let seqs = v.get("seqs")?.as_array()?;
+    let lens = v.get("lens")?.as_array()?;
+    if seqs.is_empty() || seqs.len() != lens.len() {
+        return None;
+    }
+    let text = v.get("text")?.as_str()?;
+    let mut out = Vec::with_capacity(seqs.len());
+    let mut byte_off = 0usize;
+    for (s, l) in seqs.iter().zip(lens.iter()) {
+        let seq = s.as_i64()?;
+        let len = l.as_u64()? as usize;
+        // `lens` are UTF-8 byte lengths; cut on char boundaries.
+        let end = text.len().min(byte_off.checked_add(len)?);
+        let piece = text.get(byte_off..end).or_else(|| {
+            // Defensive: a length that lands mid-char (hand-edited file) —
+            // fall back to a char-boundary walk so we never panic on replay.
+            let mut e = end;
+            while e > byte_off && !text.is_char_boundary(e) {
+                e -= 1;
+            }
+            text.get(byte_off..e)
+        })?;
+        byte_off = end;
+        let mut sub = v.clone();
+        let obj = sub.as_object_mut()?;
+        obj.insert("eventSeq".into(), serde_json::json!(seq));
+        obj.insert("text".into(), serde_json::Value::String(piece.to_string()));
+        obj.remove("seqs");
+        obj.remove("lens");
+        obj.remove("seqFrom");
+        obj.remove("coalesced");
+        out.push(sub);
+    }
+    Some(out)
 }
 
 /// Build the probe index for `path`, reusing the cached prefix when the file
@@ -479,8 +680,8 @@ fn probe_index(path: &PathBuf) -> (Vec<CachedProbe>, i64, Option<String>) {
                 if text.is_empty() {
                     continue;
                 }
-                let p = probe_line_at(&text, line_off, text.len());
-                fold_probe_meta(&mut agg, &p);
+                let (p, run_id) = probe_line_at(&text, line_off, text.len());
+                fold_probe_meta(&mut agg, &p, run_id);
                 pending_bytes += cached_probe_memory(&p);
                 pending.push(p);
             }
@@ -557,17 +758,50 @@ fn push_coalesced(out: &mut Vec<serde_json::Value>, run: &mut Vec<serde_json::Va
         return;
     }
     if run.len() == 1 {
-        out.push(run.pop().expect("non-empty"));
+        let only = run.pop().expect("non-empty");
+        out.push(only);
         return;
     }
     let mut text = String::new();
     let mut max_seq = 0i64;
+    // Sub-frame bookkeeping of the durable line (`seqs`/`lens`/`seqFrom`, see
+    // `append_stream_frame`): a run may span both new coalesced lines and old
+    // per-token lines, so the projection concatenates whatever each member
+    // carries — a member without the arrays is one sub-frame of its own.
+    let mut seqs: Vec<serde_json::Value> = Vec::new();
+    let mut lens: Vec<serde_json::Value> = Vec::new();
+    let mut merged_count = 0usize;
     for f in run.iter() {
         if let Some(t) = f.get("text").and_then(|v| v.as_str()) {
             text.push_str(t);
         }
         if let Some(s) = f.get("eventSeq").and_then(|v| v.as_i64()) {
             max_seq = max_seq.max(s);
+        }
+        let member_count = f
+            .get("coalesced")
+            .and_then(|v| v.as_u64())
+            .map(|c| c as usize)
+            .unwrap_or(1);
+        merged_count += member_count;
+        match (
+            f.get("seqs").and_then(|v| v.as_array()).cloned(),
+            f.get("lens").and_then(|v| v.as_array()).cloned(),
+        ) {
+            (Some(s), Some(l)) if s.len() == l.len() && !s.is_empty() => {
+                seqs.extend(s);
+                lens.extend(l);
+            }
+            // No bookkeeping (a raw per-token line, or a hand-written test
+            // line): derive it from the frame itself.
+            _ => {
+                if let Some(s) = f.get("eventSeq").and_then(|v| v.as_i64()) {
+                    seqs.push(serde_json::json!(s));
+                }
+                lens.push(serde_json::json!(
+                    f.get("text").and_then(|v| v.as_str()).map(|t| t.len()).unwrap_or(0)
+                ));
+            }
         }
     }
     let mut first = run[0].clone();
@@ -578,7 +812,13 @@ fn push_coalesced(out: &mut Vec<serde_json::Value>, run: &mut Vec<serde_json::Va
         }
         // Derived-view marker: the durable log is never rewritten. The
         // frontend ignores unknown fields.
-        obj.insert("coalesced".into(), serde_json::json!(run.len()));
+        obj.insert("coalesced".into(), serde_json::json!(merged_count));
+        // Keep the sub-frame arrays consistent with the merged text so the
+        // result can be re-projected (older page / second pass) losslessly.
+        if !seqs.is_empty() {
+            obj.insert("seqs".into(), serde_json::Value::Array(seqs));
+            obj.insert("lens".into(), serde_json::Value::Array(lens));
+        }
     }
     out.push(first);
     run.clear();
@@ -592,6 +832,7 @@ fn push_coalesced(out: &mut Vec<serde_json::Value>, run: &mut Vec<serde_json::Va
 /// read by substring probes, and only lines inside the selected window are
 /// JSON-parsed.
 fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
+    flush_delta_buffer(path);
     let (probes, latest_seq, last_run_id) = probe_index(path);
     let mut out = ReplayWindow::default();
     out.latest_seq = latest_seq;
@@ -603,20 +844,34 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
     // `After` (live-stream recovery) is kept frame-for-frame: it is small by
     // construction and its `limit`/`hasMore` contract is seq-based, so
     // coalescing there would change the recovery cursor semantics.
+    // `After` (live-stream recovery) is kept **logical frame for logical
+    // frame**: it is small by construction and its `limit`/`hasMore` contract
+    // is seq-based, so coalescing there would change the recovery cursor
+    // semantics. A durable coalesced delta line therefore counts as its
+    // sub-frames here and is split back before it is returned.
     if let ReplayMode::After {
         after_seq,
         limit,
         max_bytes,
     } = mode
     {
+        // How many logical frames of `p` sit past the cursor: 1 for an
+        // ordinary line, the matching sub-frame count for a merged line.
+        let subs_after = |p: &CachedProbe| -> usize {
+            match &p.subs {
+                Some(subs) => subs.iter().filter(|s| **s > after_seq).count(),
+                None => usize::from(p.seq.map(|s| s > after_seq).unwrap_or(false)),
+            }
+        };
         let mut matching: usize = 0;
         let mut first_idx: Option<usize> = None;
         let mut last_idx: usize = 0;
         for (i, p) in probes.iter().enumerate() {
-            if !p.seq.map(|s| s > after_seq).unwrap_or(false) {
+            let n = subs_after(p);
+            if n == 0 {
                 continue;
             }
-            matching += 1;
+            matching += n;
             if first_idx.is_none() {
                 first_idx = Some(i);
             }
@@ -628,23 +883,21 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
             Some(n) if n > 0 => n,
             _ => usize::MAX,
         };
-        // Read only as far as the first `take` matching probes (plus the
-        // non-matching lines interleaved before them). The old code read the
-        // WHOLE matching range — with `afterSeq=0&limit=500` on a 115k-line
-        // stream that slurped ~82 MB of raw lines to return 500 frames. A
-        // matching line that fails JSON parse is skipped (not counted toward
+        // Read only as far as the lines holding the first `take` logical
+        // frames (plus the non-matching lines interleaved before them). The
+        // old code read the WHOLE matching range — with `afterSeq=0&limit=500`
+        // on a 115k-line stream that slurped ~82 MB of raw lines to return 500
+        // frames. A line that fails JSON parse is skipped (not counted toward
         // `taken`); the client then pages forward from the max returned seq
         // and re-covers the gap, so nothing is lost on pathological files.
         let mut read_end = begin;
         {
             let mut seen = 0usize;
             for i in begin..=last_idx {
-                if probes[i].seq.map(|s| s > after_seq).unwrap_or(false) {
-                    seen += 1;
-                    if seen >= take {
-                        read_end = i + 1;
-                        break;
-                    }
+                seen += subs_after(&probes[i]);
+                if seen >= take {
+                    read_end = i + 1;
+                    break;
                 }
             }
             if seen < take {
@@ -653,12 +906,12 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
         }
         let lines = read_probe_range(path, &probes, begin, read_end);
         let mut idx = begin;
-        let mut taken = 0usize;
+        let mut taken: usize = 0;
         let mut used: u64 = 0;
         for line in lines {
             let p = &probes[idx];
             idx += 1;
-            if !p.seq.map(|s| s > after_seq).unwrap_or(false) {
+            if subs_after(p) == 0 {
                 continue;
             }
             if taken >= take {
@@ -678,8 +931,22 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };
-            out.events.push(v);
-            taken += 1;
+            // A merged line: keep only the sub-frames past the cursor, so a
+            // client that resumed mid-batch gets exactly what it has not
+            // seen — never the whole batch (which would re-render text it
+            // already showed). An ordinary line: itself, unchanged.
+            let parts = split_coalesced_delta(&v).unwrap_or_else(|| vec![v]);
+            for sub in parts {
+                let seq = sub.get("eventSeq").and_then(|s| s.as_i64()).unwrap_or(i64::MIN);
+                if seq <= after_seq {
+                    continue;
+                }
+                if taken >= take {
+                    break;
+                }
+                out.events.push(sub);
+                taken += 1;
+            }
         }
         return out;
     }
@@ -787,7 +1054,7 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
     let lines = read_probe_range(path, &probes, page_start, end);
     let mut delta_run: Vec<serde_json::Value> = Vec::new();
     let mut delta_kind: Option<&'static str> = None;
-    let mut delta_owner: String = String::new();
+    let mut delta_owner: u64 = 0;
     let mut idx = page_start;
     for line in lines {
         let p = &probes[idx];
@@ -803,10 +1070,7 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
         if p.kind != delta_kind || (p.kind.is_some() && p.owner != delta_owner) {
             push_coalesced(&mut out.events, &mut delta_run);
             delta_kind = p.kind;
-            delta_owner.clear();
-            if p.kind.is_some() {
-                delta_owner.push_str(&p.owner);
-            }
+            delta_owner = p.owner;
         }
         if p.kind.is_some() {
             delta_run.push(v);
@@ -1372,6 +1636,39 @@ impl SessionStore {
     // ─── Stream persistence (for replay) ─────────────────────────────────
 
     /// Append a frame to the session's stream ndjson file.
+    ///
+    /// ## Deltas are coalesced before they reach disk (2026-11-30)
+    ///
+    /// Measured on a real 84 MB session: 548k lines, of which **537k were
+    /// `reason` deltas carrying 75 MB — 89% of the file — at ~146 bytes per
+    /// line for two characters of payload**. The other ~120 bytes were the
+    /// same `sessionId`/`runId`/`eventSeq`/`phase`/`createdAt` repeated per
+    /// token. Every replay request paid a full scan of that, and the probe
+    /// index of such a file overran the cache budget, so it was rebuilt on
+    /// every open.
+    ///
+    /// Consecutive `text`/`reason` deltas of the **same owner bucket** (the
+    /// exact key the replay projection uses, see [`delta_owner_of`]) are now
+    /// buffered and written as one line. The merged line keeps the first
+    /// frame's owner fields and the last frame's `eventSeq` (same contract as
+    /// the projection), plus two compact arrays — `seqs` (each sub-frame's
+    /// seq) and `lens` (each sub-frame's UTF-8 text length) — so the `After`
+    /// replay mode can split it back into the original per-token frames.
+    /// That split is what keeps reconnect recovery exact: a client resuming at
+    /// `afterSeq=5` inside a batch that spans 2..8 must not be handed the
+    /// whole batch (the text of 2..5 would render twice).
+    ///
+    /// Flush boundaries — order on disk is always arrival order:
+    /// * any non-delta frame (tools, `done`, `user`, ...) flushes first;
+    /// * an owner change (new run / phase / agent / invocation) flushes first;
+    /// * one merged line reaches [`DELTA_FLUSH_BYTES`];
+    /// * the batch is older than [`DELTA_FLUSH_AGE`] when the next frame of any
+    ///   kind arrives, so a slow stream never holds back its tokens for long
+    ///   and a crash loses at most that window;
+    /// * every reader flushes first ([`Self::flush_stream_deltas`]).
+    ///
+    /// The live broadcast is untouched: `relay_frame` still hands every frame
+    /// to the websocket as it arrives. Only the durable log changes.
     pub fn append_stream_frame(&self, id: &str, frame: &Frame) {
         // Ephemeral frames (progress-only) are not persisted.
         //
@@ -1401,14 +1698,77 @@ impl SessionStore {
         }
         let path = self.stream_file(id);
         let line = frame.to_json();
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = writeln!(file, "{}", line);
+        // Delta coalescing happens BEFORE the write: see `append_stream_frame`'s
+        // doc. Everything that is not a mergeable delta flushes the pending
+        // batch first, so on-disk order always equals arrival order. The owner
+        // bucket is computed from the very line that would be written, by the
+        // same probe the replay reader uses — writer and reader can never
+        // disagree about which deltas belong together.
+        let (probe, _) = probe_line_at(&line, 0, line.len());
+        let is_delta = probe.kind.is_some();
+        let now = std::time::Instant::now();
+        let due = {
+            let bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+            match bufs.get(&path) {
+                Some(p) => {
+                    p.owner != probe.owner
+                        || p.kind != probe.kind
+                        || !is_delta
+                        || p.text_len >= DELTA_FLUSH_BYTES
+                        || now.duration_since(p.first_seen) >= DELTA_FLUSH_AGE
+                }
+                None => false,
+            }
+        };
+        if due {
+            flush_delta_buffer(&path);
         }
+        if is_delta {
+            let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+            match bufs.get_mut(&path) {
+                Some(p) if p.owner == probe.owner && p.kind == probe.kind => {
+                    p.absorb(frame);
+                    return;
+                }
+                _ => {
+                    bufs.insert(path.clone(), PendingDelta::new(frame, probe.kind, probe.owner, now));
+                    return;
+                }
+            }
+        }
+        write_stream_line(&path, &line);
+    }
+
+    /// Force any delta batch still held in memory for `id` onto disk.
+    ///
+    /// The writer coalesces `text`/`reason` deltas (see `append_stream_frame`)
+    /// and a batch is only flushed by a later frame, a size or an age bound.
+    /// Every **reader** of the stream file calls this first so that what it
+    /// returns is the complete log rather than "the log minus the last second
+    /// of tokens" — in particular `max_stream_seq` seeds the next run's seq
+    /// counter from the file, and a pending batch would otherwise let it seed
+    /// below seqs the frontend has already seen.
+    pub fn flush_stream_deltas(&self, id: &str) {
+        flush_delta_buffer(&self.stream_file(id));
+    }
+
+    /// The stream's **scalars only**: highest `eventSeq` and the most recent
+    /// `runId`. Flushes the pending delta batch, then reads the probe index and
+    /// nothing else — no line of the window is read back or JSON-parsed.
+    ///
+    /// This is the mobile "is this session running?" probe (open-time, idle
+    /// reconcile every 15 s, run watchdog). Those callers read exactly
+    /// `running`/`runId`/`latestSeq` and throw the whole `events` array away,
+    /// yet they used to go through `replay?rounds=1`, which parses the last
+    /// round and ships its full text over the relay — hundreds of KB per probe
+    /// on a long final answer, every 15 s, on a link whose round trip is the
+    /// bottleneck. The probe index is cached after the first scan, so a warm
+    /// call here is microseconds.
+    pub fn stream_meta(&self, id: &str) -> (i64, Option<String>) {
+        let path = self.stream_file(id);
+        flush_delta_buffer(&path);
+        let (_, latest_seq, last_run_id) = offload(move || probe_index(&path));
+        (latest_seq, last_run_id)
     }
 
     /// Read only the frames a replay request actually needs.
@@ -1459,6 +1819,7 @@ impl SessionStore {
     /// dedicated streaming methods below and never build the full Vec at all.
     pub fn load_stream_frames(&self, id: &str) -> Vec<serde_json::Value> {
         let path = self.stream_file(id);
+        flush_delta_buffer(&path);
         offload(move || {
             let Ok(file) = std::fs::File::open(&path) else {
                 return Vec::new();
@@ -1488,6 +1849,7 @@ impl SessionStore {
     /// bulk of the saving.
     pub fn load_stream_frames_from_seq(&self, id: &str, seq: i64) -> Vec<serde_json::Value> {
         let path = self.stream_file(id);
+        flush_delta_buffer(&path);
         offload(move || {
             let Ok(file) = std::fs::File::open(&path) else {
                 return Vec::new();
@@ -1545,6 +1907,7 @@ impl SessionStore {
     /// the Java kernel writes `"eventSeq" : 2`.
     pub fn max_stream_seq(&self, id: &str) -> i64 {
         let path = self.stream_file(id);
+        flush_delta_buffer(&path);
         offload(move || {
             let Ok(file) = std::fs::File::open(&path) else {
                 return -1;
@@ -2928,6 +3291,303 @@ mod tests {
         );
     }
 
+    // ─── Write-side delta coalescing ───────────────────────────────────────
+    //
+    // The shape of the durable log changed (one line per owner-bounded delta
+    // run instead of one line per token) and two consumers depend on it:
+    // the replay *projection* (must still be lossless and in order) and the
+    // `After` *cursor* (must still be exact per logical frame). These pin both.
+
+    /// Raw persisted lines of a session, parsed.
+    fn persisted_lines(store: &SessionStore, id: &str) -> Vec<serde_json::Value> {
+        store.flush_stream_deltas(id);
+        let path = store.stream_file(id);
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    fn delta(t: &str, seq: i64, phase: &str) -> Frame {
+        Frame::new("reason").session("work-coalesce").with_phase(phase).text(t).seq(seq)
+    }
+
+    #[test]
+    fn consecutive_same_owner_deltas_are_one_line_with_sub_frame_bookkeeping() {
+        let s = Scratch::new("coalesce-write");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        for (i, t) in ["让", "我", "理解", "一下"].iter().enumerate() {
+            store.append_stream_frame(id, &delta(t, i as i64, "thinking"));
+        }
+        store.append_stream_frame(id, &Frame::done(id).seq(4));
+
+        let lines = persisted_lines(&store, id);
+        assert_eq!(lines.len(), 2, "one merged line + done: {:?}", lines);
+        assert_eq!(lines[0]["type"], "reason");
+        assert_eq!(lines[0]["text"], "让我理解一下");
+        assert_eq!(lines[0]["eventSeq"], 3, "cursor is the LAST sub-frame's seq");
+        assert_eq!(lines[0]["seqs"], serde_json::json!([0, 1, 2, 3]));
+        assert_eq!(lines[0]["lens"], serde_json::json!([3, 3, 6, 6]), "UTF-8 byte lengths");
+        assert_eq!(lines[1]["type"], "done");
+        assert_eq!(lines[1]["eventSeq"], 4);
+    }
+
+    /// Flush boundaries. Every non-delta frame, and every owner change (phase
+    /// here — the same applies to run/agent/invocation), must start a new line
+    /// so on-disk order equals arrival order and no text crosses a boundary.
+    #[test]
+    fn delta_batches_split_on_owner_change_and_on_other_frames() {
+        let s = Scratch::new("coalesce-bounds");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        store.append_stream_frame(id, &delta("a", 0, "thinking"));
+        store.append_stream_frame(id, &delta("b", 1, "thinking"));
+        store.append_stream_frame(id, &delta("c", 2, "text")); // phase change
+        store.append_stream_frame(id, &Frame::action_start(id, "read", "c1", serde_json::json!({})).seq(3));
+        store.append_stream_frame(id, &Frame::action_end(id, "read", "c1", "ok").seq(4));
+        store.append_stream_frame(id, &Frame::new("text").session(id).with_phase("text").text("d").seq(5));
+        // Same phase as "c" but a tool frame sits between them: never merged.
+        store.append_stream_frame(id, &Frame::new("reason").session(id).with_phase("text").text("e").seq(6));
+
+        let lines = persisted_lines(&store, id);
+        let shape: Vec<(&str, Option<i64>)> = lines
+            .iter()
+            .map(|l| (l["type"].as_str().unwrap_or(""), l["eventSeq"].as_i64()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("reason", Some(1)),
+                ("reason", Some(2)),
+                ("action_start", Some(3)),
+                ("action_end", Some(4)),
+                ("text", Some(5)),
+                ("reason", Some(6)),
+            ],
+            "{:?}",
+            lines
+        );
+        assert_eq!(lines[0]["text"], "ab");
+        assert_eq!(lines[1]["text"], "c");
+        assert_eq!(lines[4]["text"], "d");
+        assert_eq!(lines[5]["text"], "e");
+    }
+
+    /// A merged line reaching the size bound is flushed even though the next
+    /// delta has the same owner — no line grows without bound.
+    #[test]
+    fn delta_batch_flushes_at_the_size_bound() {
+        let s = Scratch::new("coalesce-size");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        let big = "x".repeat(DELTA_FLUSH_BYTES);
+        store.append_stream_frame(id, &delta(&big, 0, "thinking"));
+        // `big` alone is exactly at the bound: the next same-owner delta
+        // must land on a NEW line, not be appended to it.
+        store.append_stream_frame(id, &delta("y", 1, "thinking"));
+        let lines = persisted_lines(&store, id);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["text"].as_str().unwrap().len(), DELTA_FLUSH_BYTES);
+        assert_eq!(lines[1]["text"], "y");
+    }
+
+    /// Readers never observe a half-written batch: every stream reader flushes
+    /// first, so `max_stream_seq` (which seeds the next run's counter) and the
+    /// replay window both see the pending tokens immediately.
+    #[test]
+    fn readers_flush_pending_deltas_before_reading() {
+        let s = Scratch::new("coalesce-read");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        store.append_stream_frame(id, &delta("a", 10, "thinking"));
+        store.append_stream_frame(id, &delta("b", 11, "thinking"));
+        // Nothing else was appended: the batch is still in memory.
+        assert_eq!(store.max_stream_seq(id), 11, "must not seed below a seq the UI saw");
+        let w = load_replay_window_at(&store.stream_file(id), ReplayMode::Tail { cap: 10 });
+        assert_eq!(w.events.len(), 1);
+        assert_eq!(w.events[0]["text"], "ab");
+    }
+
+    /// The `After` cursor contract is per **logical** frame: a client resuming
+    /// in the middle of a merged line gets exactly the sub-frames past its
+    /// cursor — never the whole batch (which would render the text it already
+    /// showed twice), and never nothing.
+    #[test]
+    fn after_mode_splits_a_merged_line_at_the_cursor() {
+        let s = Scratch::new("coalesce-after");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        for (i, t) in ["一", "二", "三", "四"].iter().enumerate() {
+            store.append_stream_frame(id, &delta(t, i as i64, "thinking"));
+        }
+        store.append_stream_frame(id, &Frame::done(id).seq(4));
+        let path = store.stream_file(id);
+
+        let mid = load_replay_window_at(
+            &path,
+            ReplayMode::After { after_seq: 1, limit: None, max_bytes: None },
+        );
+        let seqs: Vec<i64> = mid.events.iter().map(|e| e["eventSeq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs, vec![2, 3, 4], "sub-frames past the cursor, then done");
+        let texts: Vec<&str> = mid
+            .events
+            .iter()
+            .take(2)
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, vec!["三", "四"]);
+        assert_eq!(mid.total_after, 3, "counts logical frames, not lines");
+        for e in &mid.events {
+            assert!(e.get("seqs").is_none() && e.get("lens").is_none(), "split frames carry no bookkeeping");
+        }
+
+        // Limit is also logical. `afterSeq` is strict, so past seq 0 the
+        // first two logical frames are tokens 1 and 2 (existing semantics:
+        // the client's cursor starts at 0 = nothing seen, and replay-from-
+        // zero uses the Rounds path, not After).
+        let two = load_replay_window_at(
+            &path,
+            ReplayMode::After { after_seq: -1, limit: Some(2), max_bytes: None },
+        );
+        assert_eq!(two.events.len(), 2);
+        assert_eq!(two.events[0]["text"], "一");
+        assert_eq!(two.events[1]["text"], "二");
+        assert_eq!(two.total_after, 5, "four sub-frames + done");
+    }
+
+    /// The `Rounds` projection over a merged line is lossless and keeps the
+    /// arrays consistent with the merged text (so the line can be re-split).
+    #[test]
+    fn rounds_projection_of_merged_lines_is_lossless() {
+        let s = Scratch::new("coalesce-rounds");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        store.append_stream_frame(id, &Frame::new("user").session(id).text("q").seq(0));
+        // Two merged lines of the same owner (tool frame in between is NOT
+        // here, so these merge into one on disk); then an old-style raw line.
+        for (i, t) in ["a", "b", "c"].iter().enumerate() {
+            store.append_stream_frame(id, &delta(t, 1 + i as i64, "thinking"));
+        }
+        store.append_stream_frame(id, &Frame::done(id).seq(4));
+        // Append a legacy per-token line directly (what files written before
+        // this change look like), same owner as the merged run.
+        let legacy = Frame::new("reason").session(id).with_phase("thinking").text("d").seq(5);
+        flush_delta_buffer(&store.stream_file(id));
+        write_stream_line(&store.stream_file(id), &legacy.to_json());
+
+        let w = load_replay_window_at(
+            &store.stream_file(id),
+            ReplayMode::Rounds { before_seq: None, rounds: 1, max_bytes: None },
+        );
+        // user, merged reason (a b c d), done, (legacy d is after done -> its own run)
+        let reasons: Vec<&serde_json::Value> = w.events.iter().filter(|e| e["type"] == "reason").collect();
+        assert_eq!(reasons.len(), 2, "{:?}", w.events);
+        assert_eq!(reasons[0]["text"], "abc");
+        assert_eq!(reasons[0]["seqs"], serde_json::json!([1, 2, 3]));
+        assert_eq!(reasons[0]["lens"], serde_json::json!([1, 1, 1]));
+        assert_eq!(reasons[1]["text"], "d");
+        assert_eq!(reasons[1]["eventSeq"], 5);
+    }
+
+    /// Regression for the cache-budget miss: the probe index of a long stream
+    /// must stay small enough to be cached. Measured shape — one probe per
+    /// line — so this pins the per-probe footprint, not an implementation.
+    #[test]
+    fn probe_index_footprint_stays_small_enough_to_cache() {
+        assert!(
+            std::mem::size_of::<CachedProbe>() <= 64,
+            "CachedProbe grew to {} bytes; a 548k-line stream's index must fit INDEX_CACHE_MAX_BYTES",
+            std::mem::size_of::<CachedProbe>()
+        );
+        // And the owner hash must still separate every distinct bucket.
+        let run = |phase: &str, agent: Option<&str>| {
+            let line = serde_json::json!({
+                "type": "reason", "runId": "r1", "phase": phase,
+                "args": agent.map(|a| serde_json::json!({"agentName": a})).unwrap_or(serde_json::json!({})),
+                "text": "x"
+            })
+            .to_string();
+            delta_owner_of(&line, Some("r1"))
+        };
+        assert_ne!(run("thinking", None), run("text", None));
+        assert_ne!(run("thinking", Some("a")), run("thinking", Some("b")));
+        assert_ne!(run("thinking", None), run("thinking", Some("a")));
+        assert_eq!(run("thinking", None), run("thinking", None));
+    }
+
+    /// End-to-end benchmark against a REAL legacy stream file. Ignored by
+    /// default (needs a path); run explicitly with:
+    ///
+    /// ```text
+    /// GWORK_BENCH_STREAM=<path>.stream.ndjson cargo test --lib -- --ignored bench_replay_real_stream --nocapture
+    /// ```
+    ///
+    /// It re-persists the legacy file's frames through the new writer, then
+    /// checks (a) the new file's size / line count, (b) that `After` mode
+    /// yields exactly the original logical frame sequence (type, seq, text)
+    /// — i.e. the durable format change is lossless for every reader — and
+    /// (c) cold-scan replay latency on both files.
+    #[test]
+    #[ignore]
+    fn bench_replay_real_stream() {
+        let Ok(src) = std::env::var("GWORK_BENCH_STREAM") else { return };
+        let src = PathBuf::from(src);
+        if !src.exists() { return; }
+        let s = Scratch::new("bench");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-bench";
+
+        let t0 = std::time::Instant::now();
+        let mut original: Vec<serde_json::Value> = Vec::new();
+        let mut appended = 0usize;
+        for line in BufReader::new(std::fs::File::open(&src).unwrap()).lines().map_while(Result::ok) {
+            if line.trim().is_empty() { continue; }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            let Ok(f) = serde_json::from_value::<Frame>(v.clone()) else { continue };
+            original.push(v);
+            store.append_stream_frame(id, &f);
+            appended += 1;
+        }
+        store.flush_stream_deltas(id);
+        let write_elapsed = t0.elapsed();
+
+        let src_len = std::fs::metadata(&src).unwrap().len();
+        let dst = store.stream_file(id);
+        let dst_len = std::fs::metadata(&dst).unwrap().len();
+        let dst_lines = BufReader::new(std::fs::File::open(&dst).unwrap()).lines().count();
+
+        // (b) lossless for the frame-for-frame reader: everything after -1.
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let w = load_replay_window_at(&dst, ReplayMode::After { after_seq: -1, limit: None, max_bytes: None });
+        assert_eq!(w.events.len(), original.len(), "logical frame count must be preserved");
+        for (a, b) in original.iter().zip(w.events.iter()) {
+            assert_eq!(a["type"], b["type"], "type");
+            assert_eq!(a["eventSeq"], b["eventSeq"], "seq at {:?}: {:?} vs {:?}", a["type"], a["eventSeq"], b["eventSeq"]);
+            assert_eq!(a["text"], b["text"], "text at seq {:?}", a["eventSeq"]);
+        }
+
+        // (c) cold scan each file once.
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let t = std::time::Instant::now();
+        let _ = load_replay_window_at(&src, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let cold_old = t.elapsed();
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let t = std::time::Instant::now();
+        let _ = load_replay_window_at(&dst, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let cold_new = t.elapsed();
+        let cached_bytes = stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&dst).map(|e| e.probes.iter().map(cached_probe_memory).sum::<u64>()).unwrap_or(0);
+        let t = std::time::Instant::now();
+        let _ = load_replay_window_at(&dst, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let warm_new = t.elapsed();
+
+        eprintln!("BENCH src={:.1}MB lines={} -> dst={:.2}MB lines={} (re-persisted in {:?})", src_len as f64 / 1048576.0, original.len(), dst_len as f64 / 1048576.0, dst_lines, write_elapsed);
+        eprintln!("BENCH replay rounds=10: old cold={:?} | new cold={:?} warm={:?} | new index cached={} ({:.1}MB)", cold_old, cold_new, warm_new, cached_bytes > 0, cached_bytes as f64 / 1048576.0);
+        let _ = appended;
+    }
+
     /// The divider frame is the one metadata frame that **must** survive: it is
     /// part of the conversation's history shape, so replay has to redraw the
     /// compression boundary where it really happened. Adding it to the transient
@@ -3937,4 +4597,78 @@ mod tests {
         assert!(rows.iter().any(|r| r.0 == "skilllist" && r.1 == "skilllist"));
     }
 
+    /// `After` paging across a merged line is **logical-frame** exact under
+    /// `limit` and `max_bytes` together (code review 2026-11-30): the cursor
+    /// resumes from the page's max seq, so every combination must hand back a
+    /// contiguous, non-overlapping run of sub-frames. An empty-text sub-frame
+    /// (models do emit `""` chunks) must keep its seq and its slot.
+    #[test]
+    fn after_mode_limit_and_budget_page_merged_lines_by_logical_frame() {
+        let s = Scratch::new("coalesce-after-paging");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        for (i, t) in ["A", "B", "C"].iter().enumerate() {
+            store.append_stream_frame(id, &delta(t, i as i64, "p"));
+        }
+        store.append_stream_frame(id, &Frame::done(id).seq(3));
+        let path = store.stream_file(id);
+        let texts = |w: &ReplayWindow| -> Vec<Option<String>> {
+            w.events.iter().map(|e| e["text"].as_str().map(|t| t.to_string())).collect()
+        };
+        let seqs = |w: &ReplayWindow| -> Vec<i64> {
+            w.events.iter().map(|e| e["eventSeq"].as_i64().unwrap()).collect()
+        };
+
+        // limit=1 past seq 0 → exactly [B], and the page cursor is 1.
+        let w = load_replay_window_at(&path, ReplayMode::After { after_seq: 0, limit: Some(1), max_bytes: None });
+        assert_eq!(seqs(&w), vec![1]);
+        assert_eq!(texts(&w), vec![Some("B".into())]);
+        assert_eq!(w.total_after, 3, "B, C, done");
+
+        // Walk the whole file page by page with limit=1: contiguous, no dupes.
+        let mut cursor = -1i64;
+        let mut walked = Vec::new();
+        loop {
+            let w = load_replay_window_at(
+                &path,
+                ReplayMode::After { after_seq: cursor, limit: Some(1), max_bytes: None },
+            );
+            if w.events.is_empty() {
+                break;
+            }
+            cursor = *w.events.last().and_then(|e| e["eventSeq"].as_i64()).as_ref().unwrap_or(&cursor);
+            walked.extend(seqs(&w));
+        }
+        assert_eq!(walked, vec![0, 1, 2, 3]);
+
+        // A byte budget smaller than the merged line still returns at least the
+        // head sub-frame (an empty page would stall the client's zero-progress
+        // guard) and keeps `total_after` truthful.
+        let w = load_replay_window_at(&path, ReplayMode::After { after_seq: 0, limit: None, max_bytes: Some(2) });
+        assert_eq!(seqs(&w), vec![1, 2]);
+        assert_eq!(w.total_after, 3);
+    }
+
+    /// An empty-text delta keeps its seq inside the merged line and splits back
+    /// out as an empty sub-frame: dropping it would shift every later `lens`
+    /// cut and corrupt the text of all following sub-frames.
+    #[test]
+    fn empty_text_sub_frame_is_preserved_by_the_split() {
+        let s = Scratch::new("coalesce-empty-sub");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-coalesce";
+        store.append_stream_frame(id, &delta("", 0, "p"));
+        store.append_stream_frame(id, &delta("x", 1, "p"));
+        store.append_stream_frame(id, &Frame::done(id).seq(2));
+        let lines = persisted_lines(&store, id);
+        assert_eq!(lines[0]["lens"], serde_json::json!([0, 1]));
+        let w = load_replay_window_at(
+            &store.stream_file(id),
+            ReplayMode::After { after_seq: -1, limit: None, max_bytes: None },
+        );
+        let seqs: Vec<i64> = w.events.iter().map(|e| e["eventSeq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs, vec![0, 1, 2]);
+        assert_eq!(w.events[0]["text"], "");
+        assert_eq!(w.events[1]["text"], "x");
+    }
 }

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 会话域模型的跨页面共享状态：会话列表、当前会话、消息、置顶。
  *
  * 真实链路（契约 .gwork/mobile-link/PROTOCOL.md §4）：列表/历史/发送/停止/改名/删除
@@ -2099,7 +2099,7 @@ async function loadTextSnapshot(id: string): Promise<void> {
 	// 对齐后反而会把中间整段跳过。【也不用无参 Tail】默认尾窗 2000 帧原始
 	// delta，长流上白白多传几 MB；rounds=1 走合帧投影，体积小得多。
 	try {
-		const probe: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(current))
+		const probe: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&meta=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(current))
 		if (kernelOk(probe) && probe.data != null && typeof probe.data === 'object') {
 			const pdata = probe.data as ApiBody
 			const latestRaw = pdata.latestSeq
@@ -2290,7 +2290,7 @@ async function probeRunning(id: string): Promise<void> {
 		// 【探针必须轻量 · 2026-11-24】旧实现 afterSeq=0&limit=1 走 After 分支：
 		// 内核对整个流文件全量扫描 + 逐帧计数（total_after），长流上这一步就秒级；
 		// rounds=1 只解析末轮窗口，latestSeq 同样是全文件最大 seq，开销有界。
-		const body: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv))
+		const body: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&meta=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv))
 		if (!kernelOk(body)) return
 		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
 		if (data.running !== true) return
@@ -2367,7 +2367,7 @@ function armIdleProbe(): void {
 			armIdleProbe()
 			return
 		}
-		request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&idleProbe=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv)).then((body: ApiBody): void => {
+		request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&meta=1&idleProbe=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv)).then((body: ApiBody): void => {
 			armIdleProbe()
 			if (isAttached(id)) return
 			const current: Conversation | null = conversationOf(id)
@@ -4188,7 +4188,7 @@ function armRunWatchdog(id: string): void {
 		if (!running.has(id) || conversationOf(id) == null) return
 		const conv: Conversation | null = conversationOf(id)
 		if (conv == null) return
-		request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv)).then((body: ApiBody): void => {
+		request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&meta=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv)).then((body: ApiBody): void => {
 			if (!running.has(id)) return
 			if (kernelOk(body)) {
 				const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}

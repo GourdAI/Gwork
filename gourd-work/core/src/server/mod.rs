@@ -1737,6 +1737,18 @@ struct ReplayQuery {
     /// Absent = uncapped (desktop kernels call the endpoint directly).
     #[serde(rename = "maxBytes", default)]
     max_bytes: Option<u64>,
+    /// Running-state probe: return the envelope's **scalars only**
+    /// (`running`/`runId`/`latestSeq`, `events: []`). Same path, same
+    /// envelope shape, so the desktop relay whitelist, the backend and old
+    /// clients are all untouched — a `meta=1` request that reaches an older
+    /// kernel is simply ignored there (unknown query field) and answers the
+    /// normal page, which the probe reads correctly and merely over-fetches.
+    ///
+    /// Parsed as a string, not a `bool`: serde's query `bool` only accepts
+    /// `true`/`false`, so `meta=1` (the form every other flag on this endpoint
+    /// uses) was a **400** that failed the whole probe.
+    #[serde(default)]
+    meta: Option<String>,
 }
 
 /// Hard cap for the parameter-less legacy branch (mirrors Java's
@@ -1759,6 +1771,21 @@ async fn chat_replay(
     }
     let store = store_for(&state, &q.session_id);
     let busy = state.is_busy(&q.session_id).await;
+
+    // ── Scalars-only probe (mobile open-time / 15 s idle reconcile / watchdog)
+    //
+    // Those three callers read exactly `running`/`runId`/`latestSeq` and throw
+    // the `events` array away, yet they used to go through `rounds=1`, which
+    // reads the last round back, JSON-parses it and ships its full text over
+    // the relay — hundreds of KB per probe on a long final answer, every 15 s,
+    // on a link whose round trip is the bottleneck. Here the probe index is the
+    // only read (cached after the first scan) and the body is ~60 bytes.
+    // `runId` keeps the exact `rounds=1` rule: only while busy.
+    let meta_only = matches!(q.meta.as_deref(), Some("1") | Some("true"));
+    if meta_only {
+        let (latest_seq, last_run_id) = store.stream_meta(&q.session_id);
+        return empty_envelope(latest_seq, busy, if busy { last_run_id } else { None });
+    }
 
     // ── Fast path: one sequential scan, only the requested window parsed ──
     //
