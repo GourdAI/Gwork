@@ -143,7 +143,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
 				fail: () => {
 					const message = i18n.global.t('request.network')
 					// toast:false 对网络失败同样生效（此前只对业务失败生效）：
-					// 站点竞速探测必然有一路失败，静默请求不能往用户脸上弹「网络异常」
+					// 站点健康检查失败属常态（离线/启动早于网络），静默请求不能往用户脸上弹「网络异常」
 					if (toast !== false) showError(message)
 					reject(new ApiError(message, config.errorSubject, 0, 0, null))
 				}

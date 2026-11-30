@@ -1104,6 +1104,51 @@ test('★ 失败轮不得摊开批次成员（2026-11 用户报「报错后折�
     assert.ok(!err.classList.contains('turn-batch-collapsed'), '错误块本就在批次外，常驻可见');
 });
 
+/* ===== 2026-11-28 用户报障「整批没有把压缩的提示收缩，应在对应批次里，
+   而不是和正文同级」：.context-compacted-divider 从 KEEP_VISIBLE 改判过程行。 ===== */
+
+test('★ 压缩分隔线随整轮 Compact 收起：不再是盖子与正文之间的孤行', () => {
+    const b = bubble([
+        { cls: ['thinking-block'] },
+        { cls: ['tool-card'] },
+        { cls: ['context-compacted-divider'] },
+        { cls: ['md-content'], text: '压缩后的正文' }
+    ]);
+    const divider = b.children[2];
+    const d = api.classifyChildren(b.children, b, { ended: true });
+    assert.ok(d, '应有折叠决策');
+    assert.ok(d.process.indexOf(divider) >= 0, 'divider 必须归入 process（随整轮收起）');
+    assert.ok(d.keep.indexOf(divider) < 0, 'divider 不得常驻 keep');
+    assert.ok(d.tail.indexOf(divider) < 0, 'divider 不得重排进 tail');
+    assert.equal(api.compactBubble(b, { ended: true }), true);
+    assert.equal(divider.getAttribute('data-turn-process'), 'compacted',
+        '折叠标记语义类型 = compacted（CSS flex 恢复块的选择器依赖它）');
+    // 摘要计数口径不变：divider 不是工具/思考/过程正文
+    const tg = b.querySelector('.turn-compact-toggle');
+    assert.equal(tg.textContent, '已完成 · 1 次工具调用 · 1 段思考');
+});
+
+test('★ 压缩分隔线展开后仍在过程区（final 之前），不浮到正文之后', () => {
+    const b = bubble([
+        { cls: ['tool-card'] },
+        { cls: ['context-compacted-divider'] },
+        { cls: ['md-content'], text: '最终正文' }
+    ]);
+    const divider = b.children[1];
+    const finalNode = b.children[2];
+    api.compactBubble(b, { ended: true });
+    const kids = Array.prototype.slice.call(b.children);
+    assert.ok(kids.indexOf(divider) < kids.indexOf(finalNode),
+        '重排后 divider 必须仍在最终正文之前（过程区内部原时序）');
+});
+
+test('★ 双壳一致：app-turn-display.js 桌面与 Java 镜像逐字节同源', () => {
+    const repo = path.resolve(__dirname, '..', '..', '..');
+    const a = fs.readFileSync(path.join(repo, 'gourd-work', 'desktop', 'ui', 'js', 'app-turn-display.js'));
+    const j = fs.readFileSync(path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-turn-display.js'));
+    assert.ok(a.equals(j), 'app-turn-display.js 两份镜像必须逐字节一致');
+});
+
 test('★ 接线形状锁：finishStream 收口必须传 ended:true', () => {
     const f = path.join(__dirname, '..', 'ui', 'js', 'app-streaming.js');
     const src = fs.readFileSync(f, 'utf8');

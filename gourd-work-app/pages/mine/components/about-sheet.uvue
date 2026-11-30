@@ -85,8 +85,7 @@
 	}
 
 	function onSite(): void {
-		// TODO 接入官网链接（uni-app x 打开外部页面需 uts-openSchema）
-		uni.showToast({ title: t('about.siteDone'), icon: 'none' })
+		// TODO 接入官网链接（uni-app x 打开外部页面需 uts-openSchema）；此前是假 toast，已随「移动端无 toast」移除
 	}
 </script>
 

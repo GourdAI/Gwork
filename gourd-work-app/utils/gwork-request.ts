@@ -8,7 +8,7 @@
  *   精确原因在 code 里。已知鉴权 code 会翻成本地化文案（AUTH_ERROR_I18N_KEYS），
  *   未知 code 仍按 `message [code]` 原样带出（如 AUTH_SESSION_REVOKED），
  *   调用方依据 body.code 判定，不依赖 message 文本。
- * - 站点选定后全程锁定同一 base：会话 Cookie / 刷新令牌不跨站重放。
+ * - 站点固定为唯一官方站 gourdwork.com，会话 Cookie / 刷新令牌不跨站重放。
  *
  * 本实例不用工厂的 token 注入（access token 由 gwork-auth.ts 管理并在临期时
  * 先 refresh），故不配 tokenKey。
@@ -26,7 +26,7 @@ const clients: ApiClient[] = GWORK_BASES.map((base: string): ApiClient => {
 	})
 })
 
-/** 当前锁定的站点下标；-1 = 尚未探测 */
+/** 当前锁定的站点下标；-1 = 尚未做健康检查（单站下恒为 0） */
 let hostIndex: number = -1
 let probing: Promise<number> | null = null
 
@@ -39,8 +39,8 @@ export function gworkOrigin(): string {
 	return originOf(gworkBase())
 }
 
-/** 当前锁定站点下标（-1=未探测）。中转 WS 的 H5 代理前缀必须与 REST 锁定同一站点，
- * 否则凭据跨站重放；调用前先 await ensureGworkHost() */
+/** 当前锁定站点下标（-1=未检查，单站下检查后恒为 0）。中转 WS 的 H5 代理前缀
+ * 必须与 REST 用同一站点，否则凭据跨站重放；调用前先 await ensureGworkHost() */
 export function gworkHostIndex(): number {
 	return hostIndex
 }
@@ -193,7 +193,7 @@ export const gworkRequest = {
 	}
 }
 
-/** 单站探测：GET {base}/api/status 必须 2xx + success:true + data 对象存在。
+/** 单站健康检查：GET {base}/api/status 必须 2xx + success:true + data 对象存在。
  * 工厂已把 success/fail 接管为 Promise（ApiRequestOptions 剔除了回调字段），
  * 这里必须走 .then/.catch，传 success 回调既过不了类型也不会执行 */
 function probeOne(idx: number): Promise<number> {
@@ -212,33 +212,28 @@ function probeOne(idx: number): Promise<number> {
 }
 
 /**
- * 双站点竞速探测（与桌面端 ensure_host 同语义）：谁先返回有效 JSON 用谁；
- * 全部失败时抛错，绝不静默选一个 —— 登录请求打到不可达站点只会得到误导性网络错误。
- * 进程内只探测一次，结果全程锁定。
+ * 官方站点健康检查（与桌面端 ensure_host 同语义）：首个请求前检查一次
+ * /api/status，成功即锁定（单站下恒为下标 0）；失败时抛错，绝不静默放行 ——
+ * 登录请求打到不可达站点只会得到误导性网络错误。
+ * 失败结果**不缓存**：进程内下次入口会重试，避免启动早于网络就绪时被钉死。
  */
 export function ensureGworkHost(): Promise<number> {
 	if (hostIndex >= 0) return Promise.resolve(hostIndex)
 	if (probing != null) return probing
 	probing = new Promise<number>((resolve, reject) => {
-		let pending = GWORK_BASES.length
 		let settled = false
-		const onFail = () => {
-			pending -= 1
-			if (pending === 0 && !settled) {
-				settled = true
-				probing = null
-				reject(new Error(i18n.global.t('request.network')))
-			}
-		}
-		for (let i = 0; i < GWORK_BASES.length; i++) {
-			probeOne(i).then((idx: number) => {
-				if (settled) return
-				settled = true
-				hostIndex = idx
-				probing = null
-				resolve(idx)
-			}, onFail)
-		}
+		probeOne(0).then((idx: number) => {
+			if (settled) return
+			settled = true
+			hostIndex = idx
+			probing = null
+			resolve(idx)
+		}, () => {
+			if (settled) return
+			settled = true
+			probing = null
+			reject(new Error(i18n.global.t('request.network')))
+		})
 	})
 	return probing
 }

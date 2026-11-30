@@ -39,7 +39,7 @@
 							:class="msg.role === 'user' ? 'app-chat__bubble-wrap--user' : 'app-chat__bubble-wrap--ai'">
 							<app-chat-bubble :message="msg" :show-head="headIds.indexOf(msg.id) >= 0"
 								@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
-								@retry-history="onRetryHistory"></app-chat-bubble>
+								@retry-history="onRetryHistory" @kill-bg="onKillBg"></app-chat-bubble>
 						</view>
 					</view>
 				</list-item>
@@ -66,9 +66,9 @@
 		<app-model-sheet :visible="modelSheetVisible" :model="model" :think="think" :context="context"
 			@close="modelSheetVisible = false" @change="onChangeModel"></app-model-sheet>
 
-		<app-plus-sheet :visible="plusSheetVisible" :selected-skill="selectedSkill"
+		<app-plus-sheet :visible="plusSheetVisible" :selected-skills="selectedSkills"
 			:connector-states="connectorStates" @close="plusSheetVisible = false"
-			@select-skill="onSelectSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
+			@toggle-skill="onToggleSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
 
 		<app-artifact-sheet :visible="artifactSheetVisible" :files="artifactFiles" :phase="artifactPhase"
 			:error="artifactError" :additions="artifactAdditions" :deletions="artifactDeletions"
@@ -89,7 +89,7 @@
 	import type { ComputedRef, Ref } from 'vue'
 	import { i18n } from '@/locale/i18n.ts'
 	import { useViewport, CHAT_COLUMN_WIDTH } from '@/hooks/useViewport'
-	import { useRunEnv, permissionLabel } from '@/hooks/useRunEnv'
+	import { useRunEnv } from '@/hooks/useRunEnv'
 	import { useConversations, inputWithinBudget } from '@/hooks/useConversations'
 	import { workspaceLabel } from '@/hooks/useWorkspaces'
 	import { gworkSignedIn } from '@/utils/gwork-auth.ts'
@@ -106,7 +106,7 @@
 	import { useArtifacts } from '@/hooks/useArtifacts'
 	import { DEFAULT_WORKSPACE } from '@/data/app-data'
 	import { pickCamera, pickAlbum, pickFile, mergeAttachments } from '@/utils/attach-picker'
-	import type { AskAnswer, ChatBlock, ChatMessage, ConnectorOption, PendingAttachment, SkillOption } from '@/data/app-data'
+	import type { AskAnswer, ChatBlock, ChatMessage, PendingAttachment } from '@/data/app-data'
 
 	defineOptions({
 		name: 'app-chat',
@@ -115,7 +115,9 @@
 
 	const emit = defineEmits<{
 		(e: 'back'): void
-		(e: 'new-chat'): void
+		/** root = 当前会话所属工作空间绝对路径；'' 表示全局「对话」区。
+		 *  聊天态点「新建」默认沿用当前会话的工作空间（用户不必每次手动切）。 */
+		(e: 'new-chat', root: string): void
 	}>()
 
 	// 宽屏双栏下侧栏常驻，「转出会话抽屉」按钮无意义，由页面传 hide-menu 隐藏
@@ -143,12 +145,12 @@
 	const {
 		activeConversation,
 		renameConversation, togglePin, removeConversation, sendMessage, stopMessage,
-		approveHitl, answerQuestion, setQuestionAnswer, retryHistory
+		approveHitl, answerQuestion, setQuestionAnswer, retryHistory, killBgTask
 	} = useConversations()
 
 	const {
 		device, deviceOnline, workspace, permission,
-		model, think, context, selectedSkill, attachTag, connectorStates
+		model, think, context, selectedSkills, attachTag, connectorStates
 	} = env
 
 	const expanded: Ref<boolean> = ref<boolean>(false)
@@ -420,10 +422,13 @@
 		return i18n.global.t(key, values)
 	}
 
-	/** 设计稿：点新建对话回到首页初始输入态，发送时才真正建会话 */
+	/** 设计稿：点新建对话回到首页初始输入态，发送时才真正建会话。
+	 *  工作空间跟随当前会话：在项目任务里点新建，新任务默认仍挂该项目，
+	 *  不再被复位回「对话」区（旧实现每次都要手动切一遍）。 */
 	function onNewChat(): void {
 		expanded.value = false
-		emit('new-chat')
+		const conv = activeConversation.value
+		emit('new-chat', conv != null && conv.workspace !== DEFAULT_WORKSPACE ? conv.workspace : '')
 	}
 
 	function onRename(): void {
@@ -435,7 +440,6 @@
 		const conv = activeConversation.value
 		if (conv == null) return
 		renameConversation(conv.id, value)
-		uni.showToast({ title: t('conv.renamed'), icon: 'none' })
 	}
 
 	/** 历史回放降级提示里的重试：清掉 loaded 标记后走同一套幂等历史加载，
@@ -460,12 +464,10 @@
 			return
 		}
 		if (key === 'pin') {
-			const next: boolean = togglePin(conv.id)
-			uni.showToast({ title: next ? t('conv.pinned') : t('conv.unpinned'), icon: 'none' })
+			togglePin(conv.id)
 			return
 		}
 		removeConversation(conv.id)
-		uni.showToast({ title: t('conv.removed'), icon: 'none' })
 		// 会话已删除，退回首页输入态
 		emit('back')
 	}
@@ -473,23 +475,23 @@
 	function onSend(text: string): void {
 		const content: string = text.trim()
 		if (content.length === 0 && pendingAttachments.value.length === 0) {
-			uni.showToast({ title: t('home.emptySend'), icon: 'none' })
+			console.warn('[app-chat] ' + (t('home.emptySend')))
 			return
 		}
 		const conv = activeConversation.value
 		if (conv == null) return
 		// 回复中禁止再发：停止按钮已替换发送按钮，这里兜住键盘 confirm 等旁路入口
 		if (processing.value) {
-			uni.showToast({ title: t('chat.busySend'), icon: 'none' })
+			console.warn('[app-chat] ' + (t('chat.busySend')))
 			return
 		}
 		// 前置校验放在清空草稿之前：拦截时用户输入必须保留
 		if (!gworkSignedIn().value) {
-			uni.showToast({ title: t('chat.loginRequired'), icon: 'none' })
+			console.warn('[app-chat] ' + (t('chat.loginRequired')))
 			return
 		}
 		if (!deviceOnline.value || device.value.length === 0) {
-			uni.showToast({ title: device.value.length === 0 ? t('chat.deviceRequired') : t('chat.deviceOffline'), icon: 'none' })
+			console.warn('[app-chat] ' + (device.value.length === 0 ? t('chat.deviceRequired') : t('chat.deviceOffline')))
 			return
 		}
 		const atts: PendingAttachment[] = pendingAttachments.value
@@ -517,6 +519,14 @@
 		stopMessage(conv.id)
 	}
 
+	/* 后台任务面板行 🗑：终止单个后台任务（POST /web/chat/bg/kill，与 interrupt 同一中转
+	   通道）。只取消该任务的子 token，不动整轮 run；结果 toast 由 hook 统一处理。 */
+	function onKillBg(taskKey: string): void {
+		const conv = activeConversation.value
+		if (conv == null) return
+		killBgTask(conv.id, taskKey)
+	}
+
 	/* ---- 交互卡（ask 问答 / HITL 审批）：气泡转发上来的三项操作，
 	        统一落到 useConversations 的作答链路（提交即续轮，内置失败回退） ---- */
 
@@ -538,10 +548,9 @@
 		setQuestionAnswer(conv.id, actionId, index, patch)
 	}
 
+	/** 权限/技能/连接器：选中即生效，选择态由行内高亮/勾选体现，不弹「已切换」toast（失败提示保留） */
 	function onUpdatePermission(name: string): void {
-		// 受理才提示；失败回滚与报错在 setPermission 内完成。展示名走 i18n（name 是协议码）
-		if (!env.setPermission(name)) return
-		uni.showToast({ title: t('home.permission.switched', { name: permissionLabel(name) }), icon: 'none' })
+		env.setPermission(name)
 	}
 
 	/** 选中即生效，不关闭弹层；与首页同口径 */
@@ -554,28 +563,14 @@
 		loadArtifacts(activeConversation.value, true)
 	}
 
-	function onSelectSkill(id: string): void {
-		// 再点同一技能=取消选择；id 是内核 slash 目录名，展示名走真实清单
-		const next: string = selectedSkill.value === id ? '' : id
-		selectedSkill.value = next
-		const found = env.skills.value.find((s: SkillOption): boolean => s.id === next)
-		attachTag.value = next.length > 0 ? t('home.skillTag', { name: found != null ? found.name : next }) : ''
-		plusSheetVisible.value = false
-		if (next.length > 0) {
-			uni.showToast({ title: t('home.skills.selected', { name: found != null ? found.name : next }), icon: 'none' })
-		}
+	/** 技能多选：点行切换（再点取消），弹层不关可连选；id 是内核 slash 目录名 */
+	function onToggleSkill(id: string): void {
+		env.toggleSkill(id)
 	}
 
 	function onToggleConnector(id: string): void {
-		// 成功 toast 由提交结果驱动（onDone 仅在内核受理成功后回调），失败回滚在 hook 内
-		env.toggleConnector(id, (on: boolean): void => {
-			const found = env.connectors.value.find((c: ConnectorOption): boolean => c.id === id)
-			const label: string = found != null ? found.name : id
-			uni.showToast({
-				title: on ? t('home.connectors.on', { name: label }) : t('home.connectors.off', { name: label }),
-				icon: 'none'
-			})
-		})
+		// 失败回滚与报错在 hook 内完成，不再弹成功 toast
+		env.toggleConnector(id)
 	}
 
 	/** 附件三入口（v1.1 内联 base64）：拍照/相册/文件 → 压缩 → 待发送列。
@@ -616,8 +611,10 @@
 		// 底部输入盒被顶出可视范围——三轮报障「停止按钮被遮挡」的布局根因之一）
 		min-height: 0;
 		flex-direction: column;
-		// 状态栏高度由页面根节点 .home 统一让出，组件内不再重复加
-		padding-bottom: env(safe-area-inset-bottom);
+		// 状态栏高度由页面根节点 .home 统一让出，组件内不再重复加。
+		// 底部安全区同理：根节点 .home 已有 padding-bottom: env(safe-area-inset-bottom)，
+		// 这里再加一层 = 双重安全区（真机截图输入框下方空白≈输入框底距 26px + 2×安全区），
+		// 与首页态（无 app-chat）的输入框底距不一致。安全区只在根节点让一次
 		background-color: var(--color-bg);
 
 		&__head {

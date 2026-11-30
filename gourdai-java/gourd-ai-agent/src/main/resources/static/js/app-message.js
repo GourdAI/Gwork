@@ -509,6 +509,8 @@ function appendSteerNote(sess, item) {
     if ($(renderRoot(sess)).find('[data-steer-id="' + item.steerId + '"]').length) return;
 
     removeThinking(sess);
+    // 插话轮界：整行移除发送等待提示（幂等），恢复段帧会经 sendWithFormDataGrouped 重建
+    if (typeof purgeThinking === 'function') purgeThinking(sess);
     purgeInlineThinking(sess);
     finishThinkingBlock(sess);
 
@@ -2841,19 +2843,18 @@ function appendErrorChunk(sess, text) {
    后端在推理前确实执行了压缩（摘要/清理历史）时下发 context_compacted 帧，
    在内容区渲染一条「已压缩上下文」横向分隔线（对齐业界同类产品的压缩提示形态）。
 
-   位置语义：分隔线必须落在「压缩前内容」与「压缩后内容」之间。压缩发生在
-   新一轮推理开始之前，故帧到达时先收口当前运行中的批次盖子（「执行工具 N 次」），
-   再把分隔线插到指针之后——视觉上恰好隔开上一段过程行与本轮新内容。
+   位置语义：分隔线必须落在「压缩前内容」与「压缩后内容」之间（压缩发生在
+   新一轮推理开始之前），插入后指针推进，后续正文落到分隔线之下。
 
-   非成员元素：分隔线不进批次盖子（isProcessRow 白名单不含它），也不被整轮折叠
-   收进「过程」集合（KEEP_VISIBLE 语义：它是轮次边界标记，折叠后仍应可见）。 */
+   【批次成员 · 2026-11-28 用户报障「整批没有把压缩的提示收缩，应该在对应批次
+   里面，而不是和正文同级」】分隔线是过程证据（内核干了一次压缩）：
+   · 不再先 closeBatch —— 收口旧盖子会把分隔线切成盖子外的孤行（本次报障形态）；
+   · insertBeforeActions → noteBatchInsert → noteProcessInsert 自动归入当前
+     运行批次（PROCESS_CLASSES 含 .context-compacted-divider；无盖子则自开），
+     随批次收口折叠、随整轮 Compact 收起（PROCESS_SELECTOR 同口径）；
+   · 展开批次/整轮时按原时序位置露出，「压缩前/后」分界语义保留在展开态。 */
 function appendContextCompactedDivider(sess, chunk) {
     ensureAssistantBubble(sess);
-    // 收口运行中的批次盖子：分隔线成为上一段过程行的终止符。
-    // 批次 API 挂在 window.GourdTurnBatch（UMD 模块出口），不是全局函数。
-    if (typeof window !== 'undefined' && window.GourdTurnBatch && window.GourdTurnBatch.closeBatch) {
-        try { window.GourdTurnBatch.closeBatch(sess); } catch (e) { /* 展示增强，失败不影响分隔线 */ }
-    }
     var el = document.createElement('div');
     el.className = 'context-compacted-divider';
     var args = (chunk && chunk.args) || {};
@@ -3340,6 +3341,12 @@ function updateAgentProgress(sess, chunk) {
     // 创建容器型智能体卡片
     var card = $('<div>').addClass('agent-card')[0];
     if (sess.currentRunId) card.setAttribute('data-run-id', sess.currentRunId);
+    /* 后台子代理：invocationId 是面板（app-bg-tasks.js）的任务 key——agent_start 帧不带 token，
+       终止时按它作 taskKey 请求 /web/chat/bg/kill。回放态也会建卡，但面板对 _replaying 早退。 */
+    if (invocationId && chunk.args && chunk.args.background === true) {
+        card.setAttribute('data-bg-key', invocationId);
+        if (window.GourdBgTasks && window.GourdBgTasks.bindCard) window.GourdBgTasks.bindCard(sess, invocationId, card);
+    }
     
     var statusClass = isStart ? 'loading' : 'done';
     var argsHtml = desc ? '<span class="tool-args">' + escapeHtml(desc) + '</span>' : '';
@@ -3625,21 +3632,175 @@ function applyPhaseLabel(el, phase) {
     $(el).attr('data-phase', phase || waitKey);
 }
 
-// 启动等待指示器（历史职责，2026-11 用户拍板后已退役为 no-op）：
-// 用户报障「底部的那个思考中不要再展示了，整个页面总是一跳一跳的」——
-// 该行随首帧到达整行移除（margin-bottom 28px 一并消失）、间隙期又重建，
-// 消息流高度反复变化正是跳动根因。运行反馈已由三层常驻 UI 承担：
-//   · 停止按钮（setBtnStopMode）表达「任务在跑、可中断」；
-//   · 批次盖子「正在执行中 · Ns」秒级计时（app-turn-display.js）；
-//   · 过程行自身状态点（loading 闪烁 / done 常亮）。
-// 函数与 removeThinking / applyPhaseLabel 调用点全部保留：各收尾路径
-// （resetStreamState / finishStream / 会话切换）仍统一调用做幂等清理，
-// 历史会话里已落 DOM 的残留行也能被清掉；此处只是不再【新建】。
-function showThinking(sess) {
-    removeThinking(sess);
+// ===== 发送即时反馈（2026-11-27 用户拍板：WorkBuddy / Qoder 式「发出即有回应」）=====
+// 用户报障「发送消息后有一段空白时间，首字响应慢会等更久才展示助手头像/AI 消息，
+// 文案生硬」。本函数在消息发出的同一同步调用栈里立即建立助手气泡（头像 + 名称
+// 走 ensureAssistantBubble 既有身份头链路），并在气泡内放一行【温馨提示】：
+// 从 chat.wait_tip_0~7 文案池随机抽取（不重复上一条），每 4s 淡入淡出轮换一条。
+//
+// 与已退役的「底部思考中指示器」（qoder-indent-nojump 契约 D1/D2）本质不同：
+// 旧指示器在【每个帧间隙】反复建删 + scrollToBottom，正是跳动根因；本行只在
+// 【发送时】建一次（与用户气泡同一帧出现，属新消息自身的布局），此后：
+//   · 首帧到达 → onWebChunk 入口统一调 removeThinking：挂 .wait-done（display:none）
+//     并停表，不重建（reason/action/text/error/hitl/question/trace 全部首帧同口径）；
+//   · 收尾/重置（purgeThinking，resetStreamState / finishStream / 回放 endTurn 统一调用）
+//     → 整行移除，此时气泡早已有真实内容顶上，不产生空塌。
+// 轮换只换文字（单行省略号，不改行数），不触发 scrollToBottom。
+// 回放（sess._replaying）与游离渲染容器一律不建：历史消息没有「正在等待」的语义。
+var WAIT_TIP_COUNT = 8;
+function pickWaitTipIndex(lastIdx) {
+    var idx = Math.floor(Math.random() * WAIT_TIP_COUNT);
+    if (WAIT_TIP_COUNT > 1 && idx === lastIdx) idx = (idx + 1) % WAIT_TIP_COUNT;
+    return idx;
 }
+function waitTipText(idx) {
+    return GourdI18n.t('chat.wait_tip_' + idx);
+}
+/* 在气泡内落一行温馨提示并启动轮换。showThinking 的「新建」与「接管既有气泡」两条
+   路径共用；接管路径（首帧就是本函数被再次调用前气泡已存在）同样只建这一次。 */
+function attachWaitTipRow(sess, bubble) {
+    var row = $('<div>').addClass('thinking-wait-row')[0];
+    var dots = $('<span>').addClass('thinking-dots')[0];
+    dots.appendChild($('<span>')[0]); dots.appendChild($('<span>')[0]); dots.appendChild($('<span>')[0]);
+    var label = $('<span>').addClass('wait-tip-label')[0];
+    row.appendChild(dots); row.appendChild(label);
+    // 插在初始正文容器之后、页脚（meta/actions）之前：首帧思考/工具经
+    // insertBeforeActions 以页脚为锚落在提示行上方，正文自然衔接，页脚恒在气泡底部。
+    var footer = $(bubble).find('.msg-meta-row').first()[0] || $(bubble).find('.msg-actions').first()[0];
+    var md = $(bubble).find('.md-content').first()[0];
+    if (md && md.parentNode === bubble) {
+        // nextSibling 可能为 null（极简 DOM / md 恰为末子节点）：insertBefore(row, null) 即 append
+        bubble.insertBefore(row, md.nextSibling || null);
+    } else if (footer) {
+        bubble.insertBefore(row, footer);
+    } else {
+        bubble.appendChild(row);
+    }
+    sess.thinkingEl = row;
+    sess._waitTipIdx = pickWaitTipIndex(sess._lastWaitTipIdx);
+    sess._lastWaitTipIdx = sess._waitTipIdx;
+    label.textContent = waitTipText(sess._waitTipIdx);
+    label.setAttribute('data-i18n', 'chat.wait_tip_' + sess._waitTipIdx);
+    /* 时钟图标：等待读取后台任务输出时替换跳动圆点用（见 setWaitTipPolling）。
+       先建好但不显示，避免 bg_polling 到达时再插入节点引起布局抖动。 */
+    row.appendChild($('<span>').addClass('wait-tip-clock').html(WAIT_CLOCK_SVG())[0]);
+    startWaitTipRotation(sess, row, label);
+    if (sess.sessionId === activeSessionId) scrollToBottom();
+}
+/* 轮换定时器：attachWaitTipRow 的「新建」与 setWaitTipPolling 的「恢复」共用。
+   抽出原因：bg_polling 等待态要停掉轮换但记住之前状态，waiting 结束后必须以同一套
+   规则重新起表；两处各写一遍必然漂移（间隔、自杀条件、跨行误清的 id 归属）。 */
+function startWaitTipRotation(sess, row, label) {
+    // 轮换：只换文字，CSS 过渡做淡入淡出；间隔 4s，够读完一条又不显得闪烁。
+    /* 【codereview 修复 · 跨行误清】tick 自杀时必须 clearInterval(自己的 id) 再判归属：
+       旧写法在闭包里读 sess.thinkingTimerId —— 若本行已被 purge、而新一行已建好自己的
+       定时器，旧 tick（clearInterval 排在队列里尚未执行/已到期的边界）会把【新行的表】清掉，
+       新行从此不再轮换。行引用同理：以闭包捕获的 row 为准，不读 sess.thinkingEl。
+       .wait-polling（读取后台输出等待态）同样自杀：该态由 setWaitTipPolling 显式停表并接管文案。 */
+    var myTimerId = setInterval(function() {
+        if (!row.parentNode || row.classList.contains('wait-done') || row.classList.contains('wait-polling')) {
+            clearInterval(myTimerId);
+            if (sess.thinkingTimerId === myTimerId) sess.thinkingTimerId = null;
+            return;
+        }
+        sess._waitTipIdx = pickWaitTipIndex(sess._waitTipIdx);
+        sess._lastWaitTipIdx = sess._waitTipIdx;
+        label.classList.add('tip-fading');
+        setTimeout(function() {
+            if (!row.parentNode || !label.parentNode || row.classList.contains('wait-polling')) return;
+            label.textContent = waitTipText(sess._waitTipIdx);
+            label.setAttribute('data-i18n', 'chat.wait_tip_' + sess._waitTipIdx);
+            label.classList.remove('tip-fading');
+        }, 220);
+    }, 4000);
+    sess.thinkingTimerId = myTimerId;
+}
+/* 等待态时钟：与 app-tool-presentation.js 的图标风格一致（viewBox 16、stroke=currentColor），
+   不用 emoji（跨平台字形不一、无法跟 currentColor 变色）。做成函数而非顶层常量：
+   attachWaitTipRow 被 vm 契约测试按函数名单独装载，顶层常量会脱离沙箱。 */
+function WAIT_CLOCK_SVG() {
+    return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.5V8l2.4 1.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+}
+/* 等待读取后台任务输出（bg_polling 帧）：用户拍板不是独立面板，而是把现有温馨提示行
+   在等待期间切成「正在读取任务输出」（chat.wait_tip_polling），等完复原。
+   · on=true：挂 .wait-polling（CSS 隐藏圆点、显示时钟）、文案固定、停轮换但记住状态
+     （_waitTipWasDone：首帧后行通常已被 removeThinking 加 .wait-done，此时必须摘掉才能重新可见）；
+   · on=false：移除 .wait-polling、恢复轮换；若会话仍在流式且此前已是 wait-done 态，
+     重新 addClass('wait-done') 隐藏——保持原语义「首帧后不再显示轮换提示」。
+   行已被 purge（sess.thinkingEl 为 null）时 no-op。 */
+function setWaitTipPolling(sess, on) {
+    if (!sess || !sess.thinkingEl || !sess.thinkingEl.parentNode) return;
+    var row = sess.thinkingEl;
+    var label = $(row).find('.wait-tip-label')[0];
+    if (on) {
+        sess._waitTipWasDone = $(row).hasClass('wait-done');
+        if (sess.thinkingTimerId) { clearInterval(sess.thinkingTimerId); sess.thinkingTimerId = null; }
+        /* 淡出回调迟到也不得把轮换文案写回来：tick 与 220ms 回调均检查 .wait-polling */
+        if (label) label.classList.remove('tip-fading');
+        $(row).removeClass('wait-done').addClass('wait-polling');
+        if (label) {
+            label.textContent = GourdI18n.t('chat.wait_tip_polling');
+            label.setAttribute('data-i18n', 'chat.wait_tip_polling');
+        }
+        if (sess.sessionId === activeSessionId) scrollToBottom();
+        return;
+    }
+    if (!$(row).hasClass('wait-polling')) return;
+    $(row).removeClass('wait-polling');
+    if (label) {
+        sess._waitTipIdx = pickWaitTipIndex(sess._lastWaitTipIdx);
+        sess._lastWaitTipIdx = sess._waitTipIdx;
+        label.textContent = waitTipText(sess._waitTipIdx);
+        label.setAttribute('data-i18n', 'chat.wait_tip_' + sess._waitTipIdx);
+    }
+    /* 复原：流式仍在继续且首帧早已到达 → 行回到隐藏态（不再显示轮换提示）；
+       否则（极少见：bg_polling 先于任何内容帧到达）恢复轮换让提示继续可见。 */
+    if (sess._waitTipWasDone || sess.isStreaming) {
+        $(row).addClass('wait-done');
+    } else {
+        startWaitTipRotation(sess, row, label);
+    }
+    sess._waitTipWasDone = false;
+}
+function showThinking(sess) {
+    purgeThinking(sess);
+    if (!sess || sess._replaying) return;
+    if (typeof isDetachedRenderTarget === 'function' && isDetachedRenderTarget(sess)) return;
+    /* 立即建助手气泡：头像 + 名称随发送同帧出现，不再等首字。
+       既有指针存活（rerun/continue 等保留气泡的场景）则原地接管，不重复建行——
+       assistantRowShouldShowHead 对同轮续段自动省身份头，口径与流式帧一致。
+       【2026-11-28 用户报障「产物卡片一直展示在底部，不在当轮对话下面」】
+       发送即建行时【新 run 还没有任何帧】，sess.currentRunId 仍是【上一轮】的 runId
+       （sendMessage / resetStreamState 都不清它）。ensureAssistantBubble 读它给行盖
+       data-run-id —— 本轮的助手行就顶着上一轮的 run-id。首帧到达后 onWebChunk 才把
+       currentRunId 换成新值，但行上属性【不会】跟着改。于是 app-file-changes.js 的
+       runBubbleOf 按 `.msg-row.assistant[data-run-id="新run"]` 反查恒为空 → 快路径
+       currentBubbleEl 也因 run-id 不等而落空 → bubble=null → 宿主被 append 到消息
+       容器【根】而非本轮气泡：卡片浮在整个消息流底部，与「头像 + 已完成」那一气泡
+       分家（截图形态）。改造前气泡由首帧建，currentRunId 天然已是新值，从未暴露。
+       修法：建行期间暂置空 currentRunId（行不带陈旧 run-id）；首帧到达时
+       app-streaming.js 的 noteRowRunId 给【当前指针所在行】补写新 run-id。 */
+    var prevRunId = sess.currentRunId;
+    sess.currentRunId = null;
+    var bubbleEl;
+    try { bubbleEl = ensureAssistantBubble(sess); }
+    finally { sess.currentRunId = prevRunId; }
+    if (!bubbleEl || !bubbleEl.parentNode) return;
+    attachWaitTipRow(sess, bubbleEl.parentNode);
+}
+/* 首帧到达：隐藏提示行 + 停轮换。保留 sess.thinkingEl 引用，
+   由收尾路径的 purgeThinking 统一整行移除（幂等，可反复调用）。
+   【codereview 修复 · 重入安全】onWebChunk 每个非被动帧都会调一次本函数（首帧统一
+   隐藏），必须保证重入无副作用：重复 addClass 是 no-op，定时器只在仍归属本行时清。 */
 function removeThinking(sess) {
-    stopThinkingTimer(sess, 'thinkingTimerId', 'thinkingStartTime');
+    if (sess.thinkingTimerId) { clearInterval(sess.thinkingTimerId); sess.thinkingTimerId = null; }
+    sess.thinkingStartTime = null;
+    if (sess.thinkingEl) $(sess.thinkingEl).addClass('wait-done');
+}
+/* 整行移除 + 停表：resetStreamState / finishStream / 回放收尾等重置路径专用。 */
+function purgeThinking(sess) {
+    if (sess.thinkingTimerId) { clearInterval(sess.thinkingTimerId); sess.thinkingTimerId = null; }
+    sess.thinkingStartTime = null;
     if (sess.thinkingEl) { $(sess.thinkingEl).remove(); sess.thinkingEl = null; }
 }
 
@@ -3872,14 +4033,24 @@ function restoreHitlCardPending(sess, card) {
     });
 }
 
-/* 把待审批卡改为「已放行」终态（后端已解除挂起，卡不再可点）。
-   两个调用方：① hitl_released 帧（实时广播 + 回放重放同一条入口）；
-   ② app-access-mode.js 切到完全访问且持久化确认 200 后的兜底（帧丢失时仍能收卡）。
-
-   【必须按会话渲染落点作用域】旧实现用 $('.hitl-pending') 全文档扫：每个会话的容器
-   都常驻文档（仅隐藏），会把【别的会话】正在等审批的卡一并释放——那是一张还能点通的活卡。
-   回放期间渲染落点是 sess.renderTarget（临时容器），故取 renderRoot 而非 container。 */
-function releaseHitlCards(sess, actionId) {
+/* 把待审批卡改为终态（后端已解除挂起，卡不再可点）。
+   三个调用方：① hitl_released 帧（实时广播 + 回放重放同一条入口）；
+   ② app-access-mode.js 切到完全访问且持久化确认 200 后的兜底（帧丢失时仍能收卡）；
+   ③ 2026-11 手机审批——内核 handle_hitl_action 现在也广播 hitl_released（带
+      args.approved），此前只有本机点击才收卡：手机批准后桌面卡永远停在待审批，
+      按钮还能点、点了 409。decision：'approve' / 'reject' / null（=放行，旧语义）。
+   reject 与本机点击拒绝同形态（「已拒绝：工具名」+ 红点）。
+   approve（他机批准）与本机点击批准同形态：转「执行中」loading + 登记为
+   sess.approvedToolCard，让随后到达的 action_start 接管【同一张卡】回填真实输出
+   （appendActionStartChunk 的 reuseApprovedCard 分支）。此前直接置「已放行」+ 绿点
+   终态，但续跑的 action_start/action_end 不认识这张卡，会另开一张带输出的工具卡——
+   同一条命令在桌面上出现两行（codereview 2026-11-27）。
+   null（切完全访问 / 旧内核无 approved 字段）保留「已放行」终态：那条路内核同样
+   走 auto_approve_and_resume 续跑，但语义是「以后都不问」而非「批准这一条」，
+   用户看到的是切换结果而不是命令结果，维持旧口径。 */
+function releaseHitlCards(sess, actionId, decision) {
+    var rejected = decision === 'reject';
+    var approved = decision === 'approve';
     var root = null;
     if (sess) {
         root = (typeof renderRoot === 'function') ? renderRoot(sess) : sess.container;
@@ -3889,6 +4060,7 @@ function releaseHitlCards(sess, actionId) {
        compactBubble 会重排气泡子节点，在遍历中途重排虽然集合已物化、迭代仍安全，
        但会把「正在改类名的卡」与「正在被搬动的节点」交织在一起，没有必要承担这种风险。 */
     var releasedCards = [];
+    var adoptedApprovedCard = null;
     $(root).find('.hitl-pending').each(function () {
         var $card = $(this);
         // 带 id 且对不上：不是本次被解除的那张，不动
@@ -3897,22 +4069,43 @@ function releaseHitlCards(sess, actionId) {
         $card.find('.hitl-card-actions').remove();
         $card.removeClass('hitl-pending expanded');
         releasedCards.push(this);
-        // 状态点用仓库既有的 .done：app.css 只有 loading/done/warn/reject 四条规则
+        // 状态点用仓库既有的 .done / .reject：app.css 只有 loading/done/warn/reject 四条规则
         var $icon = $card.find('.tool-status-icon');
-        if ($icon.length) { $icon.removeClass('warn loading').addClass('done').empty(); }
         var $name = $card.find('.tool-name');
-        if ($name.length) {
-            $name.text(GourdI18n.t('app.access_released'));
-            // 摘掉重译锚：relocalizeDynamicLabels 按 [data-i18n-hitl] 全文档重译，
-            // 不摘则切语言后这张「已放行」卡会被翻回「需要授权：xxx」
+        var remoteTool = $card.attr('data-tool-name') || 'unknown';
+        var remotePresentation = resolveToolPresentation(remoteTool, null);
+        if (approved) {
+            // 与本机点击批准同形态：执行中，等 action_start 接管回填
+            if ($icon.length) { $icon.removeClass('warn reject').addClass('loading').empty(); }
             $name.removeAttr('data-i18n-hitl').removeAttr('data-i18n-hitl-tool');
+            if (sess && !adoptedApprovedCard) adoptedApprovedCard = this;
+        } else {
+            if ($icon.length) { $icon.removeClass('warn loading').addClass(rejected ? 'reject' : 'done').empty(); }
+            if ($name.length) {
+                $name.text(rejected
+                    ? GourdI18n.t('chat.rejected') + (remotePresentation.displayName || 'unknown')
+                    : GourdI18n.t('app.access_released'));
+                // 摘掉重译锚：relocalizeDynamicLabels 按 [data-i18n-hitl] 全文档重译，
+                // 不摘则切语言后这张「已放行」卡会被翻回「需要授权：xxx」。
+                // 拒绝态保留拒绝锚（与本机点击拒绝同口径，切语言可重译）。
+                if (rejected) {
+                    $name.attr('data-i18n-hitl', 'rejected').attr('data-i18n-hitl-tool', remoteTool);
+                } else {
+                    $name.removeAttr('data-i18n-hitl').removeAttr('data-i18n-hitl-tool');
+                }
+            }
         }
         // 卡已不对应任何可提交任务，摘掉标识避免误导按属性重建上下文的逻辑
+        // （approve 态同样摘：本机点击路径摘 .hitl-pending 后也不再靠此 id 配对，
+        //   action_start 接管靠的是 approvedToolCard 引用 / data-action-id。）
         $card.removeAttr('data-hitl-action-id');
     });
     /* 卡内穿透例外随 .hitl-pending 摘除而失效 → 所在轮重算折叠，
        否则宿主智能体卡永久常驻（codereview 修复，refreshHitlFoldBoundary 注释有取证）。 */
     for (var ri = 0; ri < releasedCards.length; ri++) refreshHitlFoldBoundary(releasedCards[ri]);
+    /* 他机批准：把最后一张被批准的卡交给 action_start 接管（一次释放通常只有一张；
+       多张并存时取最后一张，与本机点击「一卡一批准」语义一致）。 */
+    if (approved && sess && adoptedApprovedCard) sess.approvedToolCard = adoptedApprovedCard;
 }
 window.releaseHitlCards = releaseHitlCards;
 
@@ -5315,12 +5508,55 @@ function handleRewind(sess, count) {
     if (sess.sessionId === activeSessionId) scrollToBottom(true);
 }
 
+/* ===== HTML 代码块 sandbox 预览（借鉴 loopra PluginFrame 的隔离思路） =====
+ * AI 输出的完整 HTML（含 SVG+rAF/SMIL 动画）此前只能看源码。这里在代码块下方
+ * 内嵌 iframe 直接渲染：sandbox="allow-scripts"（无 allow-same-origin → 不透明
+ * origin，脚本可跑但拿不到宿主 cookie/storage/Tauri IPC）；srcdoc 继承宿主 CSP，
+ * 且 tauri.conf.json 已放行 frame-src blob: data:。iframe 限高可滚，避免动画页
+ * 把消息流撑爆。 */
+function toggleHtmlPreview(pre, html, btn) {
+    var next = pre.nextElementSibling;
+    if (next && next.classList && next.classList.contains('html-preview-frame-wrap')) {
+        next.parentNode.removeChild(next);
+        btn.textContent = GourdI18n.t('chat.html_preview');
+        return;
+    }
+    var wrap = document.createElement('div');
+    wrap.className = 'html-preview-frame-wrap';
+    var frame = document.createElement('iframe');
+    frame.className = 'html-preview-frame';
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('loading', 'lazy');
+    frame.srcdoc = html;
+    wrap.appendChild(frame);
+    if (pre.parentNode) pre.parentNode.insertBefore(wrap, pre.nextSibling);
+    btn.textContent = GourdI18n.t('chat.html_preview_close');
+}
+window.toggleHtmlPreview = toggleHtmlPreview;
+
 /* ===== Code Block Copy Buttons ===== */
 function addCodeBlockButtons(container) {
     if (!container) return;
     var pres = $(container).find('pre');
     for (var i = 0; i < pres.length; i++) {
         if ($(pres[i]).find('.code-copy-btn').length) continue;
+        // HTML 代码块附加「预览」：显式 language-html/htm/xhtml，或内容以 doctype/<html 开头
+        var codeEl = $(pres[i]).find('code')[0];
+        var rawCode = codeEl ? (codeEl.textContent || '') : '';
+        var isHtml = codeEl && (codeEl.classList.contains('language-html') ||
+            codeEl.classList.contains('language-htm') ||
+            codeEl.classList.contains('language-xhtml') ||
+            /^\s*(<!doctype\s+html|<html[\s>])/i.test(rawCode));
+        if (isHtml && rawCode.trim().length > 0) {
+            var pv = $('<button>').addClass('code-preview-btn').text(GourdI18n.t('chat.html_preview'))[0];
+            $(pv).on('click', function (e) {
+                e.stopPropagation();
+                var hostPre = $(this).closest('pre')[0];
+                var code = hostPre ? $(hostPre).find('code')[0] : null;
+                toggleHtmlPreview(hostPre, code ? (code.textContent || '') : '', this);
+            });
+            $(pres[i]).append(pv);
+        }
         var btn = $('<button>').addClass('code-copy-btn').text(GourdI18n.t('chat.copy'))[0];
         $(btn).on('click', function(e) {
             e.stopPropagation();

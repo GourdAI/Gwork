@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use once_cell::sync::Lazy;
 use serde_json::json;
 use tokio::sync::{mpsc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 use super::registry::{Tool, ToolContext, ToolOutput};
 use crate::config::Settings;
@@ -55,9 +56,17 @@ fn inherited_model_and_settings(ctx: &ToolContext) -> (crate::config::ModelConfi
 /// into from `chunk.sessionId` — would build the card in a session that is never
 /// displayed. One helper means one place to get it right.
 fn parent_run(ctx: &ToolContext) -> crate::team::ParentRun {
+    parent_run_with_cancel(ctx, ctx.cancel.clone())
+}
+
+/// `cancel` is the token the sub-agent run will be a child of. Background
+/// tasks pass a **per-task** child of the run token here so that
+/// `bg_gate::kill(token)` cancels exactly that sub-agent (Stop on the parent
+/// still propagates, because the per-task token is itself a child of it).
+fn parent_run_with_cancel(ctx: &ToolContext, cancel: CancellationToken) -> crate::team::ParentRun {
     crate::team::ParentRun {
         session_id: ctx.root_session_id.clone(),
-        cancel: ctx.cancel.clone(),
+        cancel,
         thinking: ctx.thinking.clone(),
         run_id: ctx.run_id.clone(),
         change_ledger: ctx.change_ledger.clone(),
@@ -114,6 +123,9 @@ impl Tool for TaskTool {
             );
         }
 
+        // Registry key is fixed here (not inside the `if background` branch)
+        // so the task can carry it on its `agent_start` frame (`args.bgKey`).
+        let token = format!("task-{}", task_id);
         let task = SubAgentTask {
             id: task_id.clone(),
             agent_name: agent_name.to_string(),
@@ -121,6 +133,7 @@ impl Tool for TaskTool {
             prompt: prompt.to_string(),
             background,
             depth: ctx.subagent_depth,
+            bg_key: if background { Some(token.clone()) } else { None },
         };
 
         if background {
@@ -128,17 +141,19 @@ impl Tool for TaskTool {
             let orch = ORCHESTRATOR.clone();
             let ws = ctx.workspace.clone();
             let frame_tx = ctx.frame_tx.clone();
-            let token = format!("task-{}", task_id);
             let token_clone = token.clone();
             // P3: register as running before the spawn (the task can finish
             // inside the yield window; a post-hoc register would leave a
             // phantom entry keeping the owner's gate armed forever).
-            crate::react::bg_gate::register_running(&ctx.session_id, &token).await;
+            // Per-task child token: the UI's "terminate" button cancels exactly
+            // this sub-agent via bg_gate::kill; Stop on the parent still reaches it.
+            let bg_cancel = ctx.cancel.child_token();
+            crate::react::bg_gate::register_killable(&ctx.session_id, &token, &bg_cancel).await;
             // A background sub-agent outlives this tool call, so everything it
             // inherits must be owned by the spawned task: Stop on the parent
             // session still has to reach it, and its frames still have to be
             // stamped with the real conversation id.
-            let parent = parent_run(ctx);
+            let parent = parent_run_with_cancel(ctx, bg_cancel);
             let notice_ctx = (
                 ctx.session_id.clone(),
                 agent_name.to_string(),
@@ -299,6 +314,7 @@ impl Tool for MultitaskTool {
             let background = t["background"].as_bool().unwrap_or(false);
 
             let task_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+            let token = format!("task-{}", task_id);
             let task = SubAgentTask {
                 id: task_id.clone(),
                 agent_name: agent_name.to_string(),
@@ -306,19 +322,21 @@ impl Tool for MultitaskTool {
                 prompt: prompt.to_string(),
                 background,
                 depth: ctx.subagent_depth,
+                bg_key: if background { Some(token.clone()) } else { None },
             };
 
             if background {
                 let orch = ORCHESTRATOR.clone();
                 let ws = ctx.workspace.clone();
                 let frame_tx = ctx.frame_tx.clone();
-                let token = format!("task-{}", task_id);
                 let token_clone = token.clone();
                 let m = model.clone();
                 let s = settings.clone();
-                let parent = parent_run(ctx);
                 // P3: register before spawn (same ordering rule as `task`).
-                crate::react::bg_gate::register_running(&ctx.session_id, &token).await;
+                // Per-task child token so the UI can terminate this one alone.
+                let bg_cancel = ctx.cancel.child_token();
+                crate::react::bg_gate::register_killable(&ctx.session_id, &token, &bg_cancel).await;
+                let parent = parent_run_with_cancel(ctx, bg_cancel);
                 let notice_ctx = (
                     ctx.session_id.clone(),
                     agent_name.to_string(),
@@ -430,7 +448,7 @@ impl Tool for AwaitTasksTool {
             "required": ["tokens"]
         })
     }
-    async fn execute(&self, args: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
+    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         let tokens: Vec<String> = args["tokens"]
             .as_array()
             .map(|arr| arr.iter().filter_map(|t| t.as_str().map(String::from)).collect())
@@ -441,10 +459,29 @@ impl Tool for AwaitTasksTool {
             return ToolOutput::err("tokens array is empty");
         }
 
+        // Friendly hint: tell the UI the wait started so it can swap the
+        // rotating tip for "reading task output…" instead of showing a bare
+        // tool card. Paired with the `waiting:false` frame below on every
+        // exit path (early-returned results included).
+        let frame_tx = ctx.frame_tx.clone();
+        if let Some(tx) = &frame_tx {
+            let _ = tx.send(Frame::bg_polling(&ctx.session_id, &ctx.tool_call_id, tokens.len(), true));
+        }
+        let out = await_tokens_inner(&tokens, timeout_secs).await;
+        if let Some(tx) = &frame_tx {
+            let _ = tx.send(Frame::bg_polling(&ctx.session_id, &ctx.tool_call_id, tokens.len(), false));
+        }
+        ToolOutput::ok(out)
+    }
+}
+
+/// The polling loop itself, factored out so `execute` can bracket it with the
+/// `bg_polling` start/end frames without duplicating the result formatting.
+async fn await_tokens_inner(tokens: &[String], timeout_secs: u64) -> String {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         let mut out = String::from("<await_results>\n");
 
-        for token in &tokens {
+        for token in tokens {
             // Poll for completion
             let mut result: Option<String> = None;
             loop {
@@ -475,8 +512,7 @@ impl Tool for AwaitTasksTool {
             }
         }
         out.push_str("</await_results>");
-        ToolOutput::ok(out)
-    }
+        out
 }
 
 // ─── generate ───────────────────────────────────────────────────────────

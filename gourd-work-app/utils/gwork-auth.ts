@@ -21,7 +21,7 @@
  * 明确关闭 / 旧版后台 404 → 明文；开启且公钥可用 → v2 信封；无法判定 → 中止登录，
  * 绝不静默发明文（后台开启加密时明文会被判 Invalid parameters，误导成「密码错误」）。
  * v2 信封需要 RSA-OAEP(label) + AES-GCM，仅 H5 的 WebCrypto 支持带 label 的 OAEP；
- * 原生端在后台开启加密时明确报错引导（当前线上两站点均未开启，实测 enabled:false）。
+ * 原生端在后台开启加密时明确报错引导（当前线上站点未开启，实测 enabled:false）。
  *
  * 凭据存 uni storage（App 端为应用沙箱私有目录）；access token 15 分钟短命，
  * 每次鉴权请求前临期先刷新，App 回前台再补一次 —— 覆盖移动端「切后台很久再回来」。

@@ -110,6 +110,7 @@ const CONCAT_FAMILIES = {
     'error_not_found', 'error_invalid_request', 'error_partial', 'error_compensated', 'error_generic',
   ],
   'settings.mcp.market.source_': ['modelscope', 'tencent', 'smithery'], // app-skills.js renderConnTabs 三个目录源 tab
+  'chat.wait_tip_': [0, 1, 2, 3, 4, 5, 6, 7],                           // app-message.js waitTipText 发送等待温馨提示池（随机轮换）
 };
 // 可选族：消费方刻意容忍缺失，只校验跨语言包的一致性（全有或全无）
 const OPTIONAL_FAMILIES = {

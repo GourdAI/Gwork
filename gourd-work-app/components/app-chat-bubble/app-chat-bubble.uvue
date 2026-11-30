@@ -6,16 +6,25 @@
 			<image class="app-chat-bubble__avatar" :src="avatarSrc" mode="aspectFit"></image>
 			<text class="app-chat-bubble__name">{{ assistantName }}</text>
 		</view>
-		<!-- 【2026-11 指示器已退役 · PC showThinking/showInlineThinking no-op 同口径】
-			 旧「思考中…」pending 行随首帧到达整行移除（高度塌陷），reason_start 又重建
-			 （thinking 置 true），一轮内反复增删正是用户报障「页面总是一跳一跳」的移动端
-			 真因。运行反馈由三层常驻 UI 承担：输入区停止按钮（processing）、批次盖子
+		<!-- 【2026-11 帧间隙指示器已退役 · PC showInlineThinking no-op 同口径】
+			 旧「思考中…」pending 行随【每个】帧间隙反复增删（reason_start 重建、内容到达移除），
+			 一轮内反复增删正是用户报障「页面总是一跳一跳」的移动端真因，此类指示器保持退役。
+			 运行反馈由三层常驻 UI 承担：输入区停止按钮（processing）、批次盖子
 			 「正在执行中 · Ns」秒级计时（batchLabel）、过程行自身状态点（rowDotClass）。
+			 【2026-11-27 例外】仅【发送→首帧】这一个窗口保留一行定高等待提示（下方 idle-slot，
+			 PC showThinking/attachWaitTipRow 同口径）：只在发送时建一次、首帧即让位，
+			 不在帧间隙重建，与「一跳一跳」根因无关。
 			 message.thinking 状态字段保留：正文分支的 !message.thinking 守卫仍依赖它。 -->
-		<!-- 首帧前空占位：仅当本轮还没有任何可见内容（无正文/无过程块/无摘要）时渲染
-			 定高 22px 空行（与过程行头同高）。首帧到达即让位给真实内容，此后整轮不再
-			 出现「内容→空→内容」的高度震荡；历史回放/重连缝合的 processing 尾条同受益。 -->
-		<view v-if="showIdleSlot" class="app-chat-bubble__idle-slot"></view>
+		<!-- 【2026-11-27 发送即时反馈 · PC showThinking/attachWaitTipRow 同口径】
+			 首帧前的等待形态从「定高空行」升级为「状态点 + 温馨提示」：头像/名称随发送同帧出现
+			 （sendMessage 乐观占位），提示文案从 chat.wait_tip_0~7 随机抽取（不与上一条重复）、
+			 每 4s 换一条；首个内容帧到达即让位（showIdleSlot 变 false），此后整轮不再出现
+			 「内容→空→内容」的高度震荡。移动端一贯不用 CSS 动画（dot--loading 同为纯色），
+			 故不做淡入淡出，只换文字；行高恒 22px 与原 idle-slot 一致，轮换不改布局、不触发滚动。 -->
+		<view v-if="showIdleSlot" class="app-chat-bubble__idle-slot">
+			<view class="app-chat-bubble__idle-dot"></view>
+			<text class="app-chat-bubble__idle-tip">{{ waitTipText }}</text>
+		</view>
 	<!-- 桌面 .turn-compact-toggle 的移动端定稿：摘要头（状态+耗时）+ 图标数字 chips。
 			 不再拼「已完成 · N 次工具调用 · M 段思考 …」长文本——窄屏必然折行，
 			 第二行与过程区叠字（用户两轮报障「遮挡」的真因）。chips 单行恒放得下，
@@ -24,7 +33,7 @@
 		<view v-if="message.summary.length > 0" class="app-chat-bubble__compact" @click.stop="onToggleCompact">
 			<view class="app-chat-bubble__chevron" :class="message.compactOpen ? 'app-chat-bubble__chevron--down' : 'app-chat-bubble__chevron--right'"></view>
 			<text class="app-chat-bubble__compact-label">{{ message.summary }}</text>
-			<view v-for="chip in summaryChips" :key="chip.key" class="app-chat-bubble__chip" @longpress.stop="onChipTip(chip)">
+			<view v-for="chip in summaryChips" :key="chip.key" class="app-chat-bubble__chip">
 				<image class="app-chat-bubble__chip-icon" :src="chip.icon" mode="aspectFit"></image>
 				<text class="app-chat-bubble__chip-num">{{ chip.count }}</text>
 			</view>
@@ -94,7 +103,7 @@
 							<text class="app-chat-bubble__error-text">{{ item.body }}</text>
 						</view>
 						<!-- 压缩分隔线（PC .context-compacted-divider 同款）：线—图标+文案—线，
-							 轮次边界标记，非过程行（无行头/状态点/折叠体） -->
+							 批次成员（2026-11-28 用户拍板：随批次/整轮折叠，无行头/状态点/折叠体） -->
 						<view v-else-if="item.kind === 'compacted'" class="app-chat-bubble__ccd">
 							<view class="app-chat-bubble__ccd-line"></view>
 							<view class="app-chat-bubble__ccd-label">
@@ -102,6 +111,13 @@
 								<text class="app-chat-bubble__ccd-text">{{ item.label }}</text>
 							</view>
 							<view class="app-chat-bubble__ccd-line"></view>
+						</view>
+						<!-- 后台任务面板（时序锚点：按帧位置渲染不提升；收起态只留一行可点标题） -->
+						<app-bg-task-panel v-else-if="item.kind === 'bgtask' && !item.batchCollapsed" :block="item"
+							@kill="onKillBg" @close="onCollapseBg(item)"></app-bg-task-panel>
+						<view v-else-if="item.kind === 'bgtask'" class="app-chat-bubble__bg-collapsed" @click.stop="onCollapseBg(item)">
+							<image class="app-chat-bubble__bg-collapsed-icon" :src="bgClockSrc" mode="aspectFit"></image>
+							<text class="app-chat-bubble__bg-collapsed-title">{{ bgHeadTitle(item) }}</text>
 						</view>
 						<view v-else class="app-chat-bubble__row">
 							<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
@@ -170,6 +186,13 @@
 								</view>
 								<view class="app-chat-bubble__ccd-line"></view>
 							</view>
+							<!-- 后台任务面板（时序锚点：按帧位置渲染不提升；收起态只留一行可点标题） -->
+							<app-bg-task-panel v-else-if="item.kind === 'bgtask' && !item.batchCollapsed" :block="item"
+								@kill="onKillBg" @close="onCollapseBg(item)"></app-bg-task-panel>
+							<view v-else-if="item.kind === 'bgtask'" class="app-chat-bubble__bg-collapsed" @click.stop="onCollapseBg(item)">
+								<image class="app-chat-bubble__bg-collapsed-icon" :src="bgClockSrc" mode="aspectFit"></image>
+								<text class="app-chat-bubble__bg-collapsed-title">{{ bgHeadTitle(item) }}</text>
+							</view>
 							<view v-else class="app-chat-bubble__row">
 								<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
 									<image v-if="useSvg(item)" class="app-chat-bubble__row-svg" :src="svgIconOf(item)" mode="aspectFit"></image>
@@ -223,7 +246,7 @@
 						<text class="app-chat-bubble__error-text">{{ item.body }}</text>
 					</view>
 					<!-- 压缩分隔线（PC .context-compacted-divider 同款）：线—图标+文案—线，
-						 轮次边界标记，非过程行（无行头/状态点/折叠体） -->
+						 批次成员（2026-11-28 用户拍板：随批次/整轮折叠，无行头/状态点/折叠体） -->
 					<view v-else-if="item.kind === 'compacted'" class="app-chat-bubble__ccd">
 						<view class="app-chat-bubble__ccd-line"></view>
 						<view class="app-chat-bubble__ccd-label">
@@ -231,6 +254,13 @@
 							<text class="app-chat-bubble__ccd-text">{{ item.label }}</text>
 						</view>
 						<view class="app-chat-bubble__ccd-line"></view>
+					</view>
+					<!-- 后台任务面板（时序锚点：按帧位置渲染不提升；收起态只留一行可点标题） -->
+					<app-bg-task-panel v-else-if="item.kind === 'bgtask' && !item.batchCollapsed" :block="item"
+						@kill="onKillBg" @close="onCollapseBg(item)"></app-bg-task-panel>
+					<view v-else-if="item.kind === 'bgtask'" class="app-chat-bubble__bg-collapsed" @click.stop="onCollapseBg(item)">
+						<image class="app-chat-bubble__bg-collapsed-icon" :src="bgClockSrc" mode="aspectFit"></image>
+						<text class="app-chat-bubble__bg-collapsed-title">{{ bgHeadTitle(item) }}</text>
 					</view>
 					<view v-else class="app-chat-bubble__row">
 						<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
@@ -264,6 +294,14 @@
 				</view>
 				</template>
 			</template>
+		</view>
+		<!-- 【2026-11-30 bg_polling · PC 温馨提示行切换】主代理等待后台任务输出（await_tasks /
+			 bash_output 轮询期）：温馨提示行重新出现，文案切「正在读取任务输出」+ 时钟图标；
+			 waiting:false（工具返回）/ 轮收口即隐藏（PC setWaitTipPolling 同口径）。
+			 定高 22px 与 idle-slot 同款，出现/消失只在等待起止各一次，不在帧间隙反复增删。 -->
+		<view v-if="showPollingTip" class="app-chat-bubble__idle-slot app-chat-bubble__idle-slot--polling">
+			<image class="app-chat-bubble__idle-clock" :src="pollingClockSrc" mode="aspectFit"></image>
+			<text class="app-chat-bubble__idle-tip">{{ t('chat.wait_tip_polling') }}</text>
 		</view>
 		<!-- 插话徽标（PC .steer-note-badge 同款）：用户气泡顶部的「插话」身份胶囊，
 				 标明这条用户消息是任务运行中补发的一句话，而非空闲期发送。
@@ -318,12 +356,13 @@
 	import type { AskAnswer, ChatBlock, ChatFileChange, ChatMessage } from '@/data/app-data'
 	import { i18n } from '@/locale/i18n.ts'
 	import { formatBatchElapsed } from '@/utils/tools.ts'
-	import { toolIconUri, thinkingIconUri, agentIconUri, processTextIconUri, hasSvgIcon } from '@/utils/tool-presentation.ts'
+	import { toolIconUri, thinkingIconUri, agentIconUri, processTextIconUri, hasSvgIcon, clockIconUri } from '@/utils/tool-presentation.ts'
 	import { toolDetailHeight } from '@/utils/tool-detail'
 	import { useTheme } from '@/hooks/useTheme'
 	import { useAssistantIdentity } from '@/hooks/useAssistantIdentity'
 	import { toggleTurnCompact } from '@/hooks/useConversations.ts'
 	import AppInteractCard from '@/components/app-interact-card/app-interact-card.uvue'
+	import AppBgTaskPanel from '@/components/app-bg-task-panel/app-bg-task-panel.uvue'
 	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
 	import AppToolDetail from '@/components/app-tool-detail/app-tool-detail.uvue'
 
@@ -337,6 +376,8 @@
 		(e: 'answer', actionId: string): void
 		(e: 'edit', actionId: string, index: number, patch: AskAnswer): void
 		(e: 'retry-history'): void
+		/** 终止面板行后台任务（taskKey = bg-xxxx / 子代理 invocationId） */
+		(e: 'kill-bg', taskKey: string): void
 	}>()
 
 	const props = withDefaults(defineProps<{
@@ -367,13 +408,24 @@
 	   这里把卡片从过程区数据里摘出，改由尾部 changesBlocks 在最终正文之后、
 	   meta 之前常驻渲染（折叠态也常驻，与 PC KEEP_VISIBLE 白名单同口径），
 	   同时不再污染批次分段 / 限高滚动窗 / 26px 成员缩进。 */
+	/* 【报错轮变更卡不钉尾 · code review 补洞】PC fatal 轮（classifyChildren 命中
+	   .chunk-error → null）不做任何重排，变更卡按帧时序画在错误【上方】。移动端
+	   变更帧常在 error 之后迟到（run 级被动快照），若仍钉到尾部循环就画成
+	   「错误 → 变更卡」与 PC 颠倒。含错误块的轮：卡片不再从过程区摘出，留在
+	   segments 原时序位渲染（visibleBlocks 同步放行，见下）。 */
+	const isChangesCard = (item: ChatBlock): boolean => item.args === 'fileChanges' || item.changes.length > 0
+	const hasFatal: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return props.message.blocks.some((item: ChatBlock): boolean => item.kind === 'error')
+	})
 	const changesBlocks: ComputedRef<ChatBlock[]> = computed<ChatBlock[]>((): ChatBlock[] => {
-		return props.message.blocks.filter((item: ChatBlock): boolean => item.args === 'fileChanges' || item.changes.length > 0)
+		if (hasFatal.value) return []
+		return props.message.blocks.filter(isChangesCard)
 	})
 
 	const visibleBlocks: ComputedRef<ChatBlock[]> = computed<ChatBlock[]>((): ChatBlock[] => {
 		// 变更卡由尾部循环单独渲染：过程区只保留真正的轨迹行 / 常驻证据行。
-		const list: ChatBlock[] = props.message.blocks.filter((item: ChatBlock): boolean => item.args !== 'fileChanges' && item.changes.length === 0)
+		// 报错轮例外：卡片留在过程区按原时序画在错误上方（PC fatal 轮不重排）。
+		const list: ChatBlock[] = props.message.blocks.filter((item: ChatBlock): boolean => hasFatal.value || !isChangesCard(item))
 		// 轮结束：非交互过程行随 Compact 一起隐藏（桌面 [data-turn-process] 同款）；
 		// 错误/重试/等待/问答凭据/子智能体徽章 process=false，始终常驻。
 		if (props.message.summary.length > 0 && !props.message.compactOpen) {
@@ -395,12 +447,89 @@
 	const showProcess: ComputedRef<boolean> = computed<boolean>((): boolean => visibleBlocks.value.length > 0)
 
 	/* 【2026-11 指示器退役后的首帧前占位】仅 processing 且尚无任何可见内容
-	   （无正文/无过程块/无摘要）时渲染定高 22px 空行；首帧到达即让位，
+	   （无正文/无过程块/无摘要）时渲染；首帧到达即让位，
 	   此后整轮不再出现「内容→空→内容」的高度震荡（PC no-op 同口径）。 */
 	const showIdleSlot: ComputedRef<boolean> = computed<boolean>((): boolean => {
 		const msg: ChatMessage = props.message
 		return msg.role === 'ai' && msg.status === 'processing'
 			&& msg.text.length === 0 && msg.blocks.length === 0 && msg.summary.length === 0
+	})
+
+	/* 【2026-11-30 bg_polling】轮询等待期的提示行：bgPolling 由 hook 按 bg_polling waiting 翻转
+	   （被动帧，不开盖子/不滚动），只在 processing 行显示；轮收口 hook 已清标记。
+	   与 showIdleSlot 互斥：首帧前 idle-slot 已是等待态，不叠两行。 */
+	const showPollingTip: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		const msg: ChatMessage = props.message
+		return msg.role === 'ai' && msg.status === 'processing' && msg.bgPolling && !showIdleSlot.value
+	})
+	const pollingClockSrc: ComputedRef<string> = computed<string>((): string => clockIconUri(isDark.value, true))
+
+	/* ---- 后台任务面板（kind=bgtask，时序锚点块）----
+	   收起/展开复用 batchCollapsed 字段（面板不挂批次，语义上等价「自身折叠态」）；
+	   头部文案与面板组件同口径（运行中计数 / 全部完成）。 */
+	const bgClockSrc: ComputedRef<string> = computed<string>((): string => clockIconUri(isDark.value, true))
+	function bgRunningCount(item: ChatBlock): number {
+		let n: number = 0
+		item.bgTasks.forEach((row): void => { if (row.status === 'loading') n += 1 })
+		return n
+	}
+	function bgHeadTitle(item: ChatBlock): string {
+		const n: number = bgRunningCount(item)
+		return n > 0 ? t('chat.bg_task_running_count', { n: n.toString() }) : t('chat.bg_task_all_done')
+	}
+	function onCollapseBg(item: ChatBlock): void {
+		item.batchCollapsed = !item.batchCollapsed
+	}
+	function onKillBg(taskKey: string): void {
+		emit('kill-bg', taskKey)
+	}
+
+	/* 【2026-11-27 发送即时反馈 · 温馨提示随机轮放】PC app-message.js pickWaitTipIndex /
+	   attachWaitTipRow 同口径：文案池 chat.wait_tip_0~7（与 PC 词条同源同值），随机抽取且
+	   不与上一条重复，每 4s 换一条；只在 showIdleSlot 为真期间走表（首帧到达即停，不空转）。
+	   UTS 强类型：上一条索引用 ref<number> 保存，模块级变量在蒸汽模式下跨实例共享不可靠。 */
+	const WAIT_TIP_COUNT: number = 8
+	const waitTipIdx: Ref<number> = ref<number>(-1)
+	let lastWaitTipIdx: number = -1
+	const waitTipText: ComputedRef<string> = computed<string>((): string => {
+		const idx: number = waitTipIdx.value
+		return idx < 0 ? '' : t('chat.wait_tip_' + idx.toString())
+	})
+	let waitTipTimer: number = 0
+
+	function pickWaitTipIndex(last: number): number {
+		const next: number = Math.floor(Math.random() * WAIT_TIP_COUNT)
+		if (WAIT_TIP_COUNT > 1 && next === last) return (next + 1) % WAIT_TIP_COUNT
+		return next
+	}
+
+	function stopWaitTip(): void {
+		if (waitTipTimer != 0) {
+			clearInterval(waitTipTimer)
+			waitTipTimer = 0
+		}
+	}
+
+	watch(showIdleSlot, (idle: boolean): void => {
+		if (!idle) {
+			stopWaitTip()
+			return
+		}
+		// 进入等待态：先抽一条（不与上一条重复），再起 4s 轮换；重复进入不叠加定时器
+		const picked: number = pickWaitTipIndex(lastWaitTipIdx)
+		lastWaitTipIdx = picked
+		waitTipIdx.value = picked
+		if (waitTipTimer == 0) {
+			waitTipTimer = setInterval((): void => {
+				const next: number = pickWaitTipIndex(lastWaitTipIdx)
+				lastWaitTipIdx = next
+				waitTipIdx.value = next
+			}, 4000)
+		}
+	}, { immediate: true })
+
+	onUnmounted((): void => {
+		stopWaitTip()
 	})
 
 	/* 【⑳ Qoder 层级 · 移动端】批次成员整体右移一列（PC app.css ⑳ 26px 同口径）：
@@ -409,9 +538,11 @@
 	   （PC :not(.hitl-pending) 同语义）；agent 徽章是常驻段（head=null）天然不缩进。 */
 	function memberWrapClass(item: ChatBlock): string {
 		// 交互卡豁免（PC :not(.hitl-pending)）；text 正文段同样豁免——
-		// 正文不是工具行，与盖子/标头左对齐（2026-11-27 用户报障「正文不应该缩进」）；
-		// compacted 分隔线是轮次边界标记（PC 与过程行/正文同列），不参与成员右移
-		return item.interact.length === 0 && item.kind !== 'text' && item.kind !== 'compacted' ? 'app-chat-bubble__member' : ''
+		// 正文不是工具行，与盖子/标头左对齐（2026-11-27 用户报障「正文不应该缩进」）。
+		// 【2026-11-28 用户拍板「压缩提示应在对应批次里」】compacted 已改判批次成员：
+		// 不再豁免 26px 缩进，与其余成员同列（层级归属靠缩进+引导线表达）
+		// 后台任务面板同样豁免缩进：它是与交互卡同级的锚点块，不是工具成员行。
+		return item.interact.length === 0 && item.kind !== 'text' && item.kind !== 'bgtask' ? 'app-chat-bubble__member' : ''
 	}
 
 	/* 平铺段通用循环的成员源：有成员的批次段已在上方 group 容器渲染（带引导线+缩进），
@@ -423,25 +554,20 @@
 
 	/* 摘要 chips：图标 + 数字（2026-11 用户拍板「前面用图标，后面加上对应数字」）。
 	   图标复用 PC 同源 SVG（工具=扳手兜底 / 思考=星芒 / 子代理=机器人 / 过程文本=文档），
-	   计数为 0 的类别不占位；每枚 chip ≈ 30px，四类全出也远小于最窄屏，单行永不折行。 */
-	type SummaryChip = { key: string; icon: string; count: string; tipKey: string }
+	   计数为 0 的类别不占位；每枚 chip ≈ 30px，四类全出也远小于最窄屏，单行永不折行。
+	   长按全文案提示已随「移动端无 toast」一并移除，chip 不再挂手势。 */
+	type SummaryChip = { key: string; icon: string; count: string }
 	const summaryChips: ComputedRef<SummaryChip[]> = computed<SummaryChip[]>((): SummaryChip[] => {
 		const out: SummaryChip[] = []
 		if (props.message.summary.length === 0) return out
 		const dark: boolean = isDark.value
 		const c = props.message.counts
-		if (c.tools > 0) out.push({ key: 'tools', icon: toolIconUri('', '', dark, false), count: c.tools.toString(), tipKey: 'chat.turn.tools' } as SummaryChip)
-		if (c.reasons > 0) out.push({ key: 'reasons', icon: thinkingIconUri(dark, false), count: c.reasons.toString(), tipKey: 'chat.turn.reasons' } as SummaryChip)
-		if (c.agents > 0) out.push({ key: 'agents', icon: agentIconUri(dark, false), count: c.agents.toString(), tipKey: 'chat.turn.agents' } as SummaryChip)
-		if (c.texts > 0) out.push({ key: 'texts', icon: processTextIconUri(dark), count: c.texts.toString(), tipKey: 'chat.turn.texts' } as SummaryChip)
+		if (c.tools > 0) out.push({ key: 'tools', icon: toolIconUri('', '', dark, false), count: c.tools.toString() } as SummaryChip)
+		if (c.reasons > 0) out.push({ key: 'reasons', icon: thinkingIconUri(dark, false), count: c.reasons.toString() } as SummaryChip)
+		if (c.agents > 0) out.push({ key: 'agents', icon: agentIconUri(dark, false), count: c.agents.toString() } as SummaryChip)
+		if (c.texts > 0) out.push({ key: 'texts', icon: processTextIconUri(dark), count: c.texts.toString() } as SummaryChip)
 		return out
 	})
-
-	/** 长按 chip 弹全文案 toast（「N 次工具调用」等，chat.turn.* 12 语言词条）。
-	 *  .stop 阻断冒泡：长按不该顺带折叠/展开整轮过程区。 */
-	function onChipTip(chip: SummaryChip): void {
-		uni.showToast({ title: t(chip.tipKey, { n: chip.count }), icon: 'none' })
-	}
 
 	/* ---- 批次限高滚动窗（2026-11 用户拍板：运行中/历史展开一律限高 ≈8 行内部滚动，
 	   PC app-turn-display.js 的 WINDOW_MAX_PX 同款语义）----
@@ -575,6 +701,24 @@
 				const seg: BubbleSegment = { key: item.id, head: item, members: [], windowed: false, estHeight: 0 } as BubbleSegment
 				out.push(seg)
 				byBatch.set(item.id, seg)
+				return
+			}
+			/* 【交互卡是时序锚点 · 2026-11-28 用户报障「移动端把问答卡前的过程和卡后的
+			   过程统一折叠，PC 是按顺序折叠」】PC isInteractiveCard/isAgentAt：待答卡 /
+			   已答记录是「等用户拍板」的不动点，永不进批次成员（否则被收进限高滚动窗 +
+			   连坐折叠，展开后卡被夹在一整段成员中间 = 与 PC 时序不一致）。这里显式
+			   独立成段（head=null）平铺在原位置：卡前的盖子收卡前的成员、卡后的盖子
+			   收卡后的成员，hook 侧已保证两段不同 batchId。防御：即便 batchId 失配
+			   （历史旧数据），锚点判定也先于批次归属，不会再被吞进任一批次。 */
+			if (item.interact.length > 0) {
+				out.push({ key: item.id, head: null, members: [item], windowed: false, estHeight: 0 } as BubbleSegment)
+				return
+			}
+			/* 后台任务面板同为时序锚点（PC 面板块落在触发帧位置、禁提升/回填）：
+			   独立成段平铺，绝不进限高滚动窗 / 不算批次成员（hook 已置 batchId=''，
+			   这里是历史/失配数据的防御）。 */
+			if (item.kind === 'bgtask') {
+				out.push({ key: item.id, head: null, members: [item], windowed: false, estHeight: 0 } as BubbleSegment)
 				return
 			}
 			const owner: BubbleSegment | undefined = item.batchId.length > 0 ? byBatch.get(item.batchId) : undefined
@@ -1021,9 +1165,70 @@
 		}
 
 		/* 首帧前空占位（指示器退役后的唯一等待形态）：定高 22px 与过程行头同高，
-		   无 spinner 无文案——首帧到达即让位给真实内容，不再反复增删行。 */
+		/* 首帧前等待行（PC .thinking-wait-row 同口径）：定高 22px 与过程行头同高，
+		   「状态点 + 温馨提示」横向排布；首帧到达即让位给真实内容，不再反复增删行。
+		   提示单行省略：轮换只换文字，宽高恒定，不触发布局跳动。
+		   UCSS：flex 默认 column，横向显式 row；padding/margin 拆单边。 */
 		&__idle-slot {
-			height: 22px;
+			 height: 22px;
+			 flex-direction: row;
+			 align-items: center;
+		}
+		&__idle-dot {
+			 flex-shrink: 0;
+			 margin-left: 6px;
+			 margin-right: 8px;
+			 width: 6px;
+			 height: 6px;
+			 border-radius: 3px;
+			 background-color: var(--color-primary);
+		}
+		&__idle-tip {
+			 flex: 1;
+			 min-width: 0;
+			 font-size: 13px;
+			 line-height: 22px;
+			 color: var(--color-text-secondary);
+			 overflow: hidden;
+			 text-overflow: ellipsis;
+			 white-space: nowrap;
+		}
+		/* bg_polling 等待行（PC 温馨提示行切换「正在读取任务输出」）：与 idle-slot 同几何，
+		   时钟图标占 6px 圆点的横向槽位（左 6 + 宽 6 + 右 8），行高恒 22px。 */
+		&__idle-slot--polling {
+			 margin-top: 4px;
+		}
+		&__idle-clock {
+			 flex-shrink: 0;
+			 margin-left: 6px;
+			 margin-right: 8px;
+			 width: 6px;
+			 height: 6px;
+		}
+
+		/* 后台任务面板收起态：一行「时钟 + {n} 个后台任务运行中」，点击展开整块 */
+		&__bg-collapsed {
+			flex-direction: row;
+			align-items: center;
+			align-self: stretch;
+			height: 28px;
+			margin-top: 4px;
+		}
+		&__bg-collapsed-icon {
+			flex-shrink: 0;
+			width: 14px;
+			height: 14px;
+			margin-right: 6px;
+		}
+		&__bg-collapsed-title {
+			flex: 1;
+			min-width: 0;
+			font-size: 13px;
+			line-height: 18px;
+			color: var(--color-text);
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
 		}
 
 		/* 【⑳ Qoder 层级 · 移动端】成员区容器：relative 供引导线 absolute 定位。

@@ -14,8 +14,9 @@
  *   认证标 --color-success，logo 占位底 --accent-light。
  */
 .mcp-market { width: 100%; padding: 4px 0 12px; }
-/* 壳内标题/总数/控制行已退役：标题语义归二级导航「广场」标签，
- * 总数徽标归二级导航 #mcpMarketTotal，筛选行归头部 #mcpMarketFilterBar。 */
+/* 壳内标题/控制行已退役：标题语义归二级导航「广场」标签，
+ * 筛选行归头部 #mcpMarketFilterBar。二级导航数量徽标（#mcpMarketTotal）
+ * 已退役（用户拍板「连接器不要显示数量」）。 */
 /* 壳内搜索框已退役（2026-11 排版重构）：搜索唯一真源 = 技能页顶栏
  * .skills-search-input-wrap（skills.css），此处规则一并删除防死灰复燃。 */
 .mcp-market-cats { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }

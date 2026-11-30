@@ -1,6 +1,7 @@
 <template>
 	<!-- 交互卡：内核挂起（question / hitl）时手机上的可操作形态。
-		 桌面端对照 app-message.js 的 .question-card / .hitl-card。 -->
+		 待答/待审批对照 app-message.js 的 .question-card / .hitl-card；
+		 已闭环对照 .qa-record（「我的回答」记录卡：accent 左条 + 图标标题 + 每题问/答）。 -->
 	<!-- uvue 的 class 属性不支持 {{ }} 文本插值（会原样落进 class 串，修饰类永不命中）：
 		 动态类必须走 :class 绑定，与全仓其它组件同口径。 -->
 	<view class="app-interact-card" :class="'app-interact-card--' + interact">
@@ -12,13 +13,18 @@
 				<view v-for="(o, oi) in q.options" :key="oi" class="app-interact-card__opt"
 					:class="isOptionOn(qi, o.label) ? 'app-interact-card__opt--on' : ''"
 					@click="onPickOption(qi, o.label)">
+					<!-- 单选=圆点，多选=方框对勾（PC .question-card-option.multi 序号徽章换 checkbox 形态） -->
 					<view class="app-interact-card__opt-mark"
-						:class="isOptionOn(qi, o.label) ? 'app-interact-card__opt-mark--on' : ''"></view>
+						:class="markClass(qi, o.label)">
+						<text v-if="isMulti(qi) && isOptionOn(qi, o.label)" class="app-interact-card__opt-check">✓</text>
+					</view>
 					<view class="app-interact-card__opt-text">
-						<text class="app-interact-card__opt-label">{{ o.label }}</text>
+						<view class="app-interact-card__opt-title-row">
+							<text class="app-interact-card__opt-label">{{ o.label }}</text>
+							<text v-if="o.recommended" class="app-interact-card__opt-rec">{{ t('chat.interact.recommended') }}</text>
+						</view>
 						<text v-if="o.description.length > 0" class="app-interact-card__opt-desc">{{ o.description }}</text>
 					</view>
-					<text v-if="o.recommended" class="app-interact-card__opt-rec">{{ t('chat.interact.recommended') }}</text>
 				</view>
 				<!-- 自由输入：始终可见（不折叠），对应「其他/自定义」这类没有选项也要能答的场景。
 				     保留系统 adjust-position（默认 true）：它只把页面推起到「输入框露出键盘」的最小距离，
@@ -52,7 +58,30 @@
 			</view>
 		</block>
 
-		<!-- 已闭环：只读回显（答案原文 / 已处理），不再给任何按钮 -->
+		<!-- 已闭环 · 问答记录（PC .qa-record 同构）：头部「✓ 我的回答」+ 每题「题面(灰小字) / 答案(粗体+✓|—) / 说明 / 补充」 -->
+		<block v-else-if="resolvedItems.length > 0">
+			<view class="app-interact-card__rec-head">
+				<view class="app-interact-card__rec-icon">
+					<text class="app-interact-card__rec-icon-glyph">✓</text>
+				</view>
+				<text class="app-interact-card__rec-title">{{ t('chat.question_record_title') }}</text>
+			</view>
+			<view class="app-interact-card__rec-items">
+				<view v-for="(rec, ri) in resolvedItems" :key="ri" class="app-interact-card__rec-item"
+					:class="ri > 0 ? 'app-interact-card__rec-item--divided' : ''">
+					<text v-if="rec.header.length > 0" class="app-interact-card__rec-q">{{ rec.header }}</text>
+					<view class="app-interact-card__rec-a-row">
+						<text class="app-interact-card__rec-mark"
+							:class="rec.skipped ? 'app-interact-card__rec-mark--skipped' : ''">{{ rec.skipped ? '—' : '✓' }}</text>
+						<text class="app-interact-card__rec-a" :class="rec.skipped ? 'app-interact-card__rec-a--skipped' : ''">{{ rec.skipped ? t('chat.question_skipped') : rec.title }}</text>
+					</view>
+					<text v-if="!rec.skipped && rec.desc.length > 0" class="app-interact-card__rec-a-desc">{{ rec.desc }}</text>
+					<text v-if="!rec.skipped && rec.supplement.length > 0" class="app-interact-card__rec-a-sup">{{ supplementText(rec) }}</text>
+				</view>
+			</view>
+		</block>
+
+		<!-- 已闭环 · 其余（审批结果 / 无明细问答）：只读单行回显，不再给任何按钮 -->
 		<block v-else>
 			<text class="app-interact-card__resolved">{{ resolvedText.length > 0 ? resolvedText : t('chat.interact.resolved') }}</text>
 		</block>
@@ -64,7 +93,7 @@
 <script setup lang="ts">
 	import type { ComputedRef } from 'vue'
 	import { computed } from 'vue'
-	import type { AskAnswer, AskQuestion, ChatBlock } from '@/data/app-data'
+	import type { AskAnswer, AskQuestion, AskRecordItem, ChatBlock } from '@/data/app-data'
 	import { i18n } from '@/locale/i18n.ts'
 
 	defineOptions({
@@ -96,6 +125,7 @@
 	const submitting: ComputedRef<boolean> = computed<boolean>((): boolean => props.block.submitting)
 	const submitError: ComputedRef<string> = computed<string>((): string => props.block.submitError)
 	const resolvedText: ComputedRef<string> = computed<string>((): string => props.block.resolvedText)
+	const resolvedItems: ComputedRef<AskRecordItem[]> = computed<AskRecordItem[]>((): AskRecordItem[] => props.block.resolvedItems)
 
 	const actionId: ComputedRef<string> = computed<string>((): string => props.block.actionId)
 
@@ -122,10 +152,24 @@
 		return list[index]
 	}
 
+	function isMulti(index: number): boolean {
+		return index >= 0 && index < props.block.questions.length && props.block.questions[index].multiSelect
+	}
+
 	function isOptionOn(index: number, label: string): boolean {
 		const a: AskAnswer = answerOf(index)
 		if (a.selectedLabels.indexOf(label) >= 0) return true
 		return a.selectedLabel === label
+	}
+
+	/** 选中标记形态：单选=圆点（--on 实心圆）；多选=方框对勾（PC .multi 选中徽章 ✓）。 */
+	function markClass(index: number, label: string): string {
+		const on: boolean = isOptionOn(index, label)
+		const multi: boolean = isMulti(index)
+		let cls: string = multi ? 'app-interact-card__opt-mark--box' : ''
+		if (on) cls += (cls.length > 0 ? ' ' : '') + 'app-interact-card__opt-mark--on'
+		if (on && multi) cls += ' app-interact-card__opt-mark--checked'
+		return cls
 	}
 
 	/** 单选：点已选项=取消；取消后若还有补充文字，答案降级为纯自定义（不丢用户已写的字）。
@@ -133,7 +177,7 @@
 	function onPickOption(index: number, label: string): void {
 		if (props.block.submitting) return
 		const a: AskAnswer = answerOf(index)
-		const multi: boolean = index < props.block.questions.length && props.block.questions[index].multiSelect
+		const multi: boolean = isMulti(index)
 		if (multi) {
 			const labels: string[] = []
 			for (let i = 0; i < a.selectedLabels.length; i++) {
@@ -164,7 +208,7 @@
 		const detail: any = event != null ? event.detail : null
 		const value: string = detail != null && typeof detail.value === 'string' ? detail.value : ''
 		const a: AskAnswer = answerOf(index)
-		const multi: boolean = index < props.block.questions.length && props.block.questions[index].multiSelect
+		const multi: boolean = isMulti(index)
 		const text: string = multi ? joinMulti(a.selectedLabels, value) : compose(a.selectedLabel, value)
 		emit('edit', actionId.value, index, {
 			index: index, text: text, selectedLabel: a.selectedLabel, selectedLabels: a.selectedLabels,
@@ -194,6 +238,11 @@
 		return parts.join('、')
 	}
 
+	/** PC .qa-record-a-sup 用 ::before/::after 画「（补充：…）」，UCSS 无伪元素，这里拼文案。 */
+	function supplementText(rec: AskRecordItem): string {
+		return '（' + t('chat.question_supplement_short') + '：' + rec.supplement + '）'
+	}
+
 	function onApprove(approved: boolean): void {
 		if (props.block.submitting) return
 		emit('approve', actionId.value, approved)
@@ -207,8 +256,12 @@
 
 <style lang="scss">
 	.app-interact-card {
-		/* 卡片与桌面 .question-card/.hitl-card 同构：浅底 + 1px 边框 + 圆角，与过程行区分开 */
+		/* 待答/待审批卡与桌面 .question-card/.hitl-card 同构：浅底 + 1px 边框 + 圆角，与过程行区分开。
+		   【文字遮挡修复 · 2026-11-28】vapor 下 flex column 容器默认 align-items 是 flex-start：
+		   子 <text> 宽度由内容决定，超出父宽时【被截断而不是折行】（用户截图「卡片文字被遮挡」真因）。
+		   容器与所有文本列显式 align-items: stretch / align-self: stretch，文本吃满可用宽再折行。 */
 		margin-top: 8px;
+		margin-bottom: 4px;
 		padding: 12px;
 		border-radius: 12px;
 		border-width: 1px;
@@ -216,6 +269,8 @@
 		border-color: var(--color-border);
 		background-color: var(--color-bg-card);
 		flex-direction: column;
+		align-items: stretch;
+		align-self: stretch;
 
 		&--hitl {
 			border-color: var(--color-warning);
@@ -228,6 +283,7 @@
 
 		&__q {
 			flex-direction: column;
+			align-items: stretch;
 			margin-bottom: 12px;
 		}
 
@@ -237,6 +293,7 @@
 			color: var(--color-text);
 			line-height: 20px;
 			margin-bottom: 4px;
+			align-self: stretch;
 		}
 
 		&__q-detail {
@@ -244,6 +301,7 @@
 			color: var(--color-text-secondary);
 			line-height: 19px;
 			margin-bottom: 8px;
+			align-self: stretch;
 		}
 
 		&__opt {
@@ -256,6 +314,7 @@
 			border-style: solid;
 			border-color: var(--color-border);
 			background-color: var(--color-bg);
+			align-self: stretch;
 
 			&--on {
 				border-color: var(--color-primary);
@@ -275,19 +334,51 @@
 			margin-top: 2px;
 			margin-right: 9px;
 			flex-shrink: 0;
+			align-items: center;
+			justify-content: center;
+
+			&--box {
+				border-radius: 4px;
+			}
 
 			&--on {
 				border-color: var(--color-primary);
 				background-color: var(--color-primary);
 			}
+
+			/* 多选选中：实底方框 + 反色对勾（PC .multi.selected .question-card-opt-index::after '✓'） */
+			&--checked {
+				background-color: var(--color-primary);
+				border-color: var(--color-primary);
+			}
 		}
 
+		&__opt-check {
+			font-size: 10px;
+			font-weight: 700;
+			line-height: 12px;
+			color: var(--color-text-inverse);
+		}
+
+		/* flex:1 + min-width:0：文本列必须能缩到比内容窄，否则会把推荐胶囊顶出卡外
+		   （UCSS 下被裁掉的正是文字本身） */
 		&__opt-text {
 			flex: 1;
+			min-width: 0;
 			flex-direction: column;
+			align-items: stretch;
+		}
+
+		/* 标题行：label 吃剩余宽、胶囊不收缩；推荐标记与标题同一行（PC .question-card-opt-reco） */
+		&__opt-title-row {
+			flex-direction: row;
+			align-items: center;
+			align-self: stretch;
 		}
 
 		&__opt-label {
+			flex: 1;
+			min-width: 0;
 			font-size: 13px;
 			font-weight: 500;
 			color: var(--color-text);
@@ -299,16 +390,20 @@
 			color: var(--color-text-secondary);
 			line-height: 17px;
 			margin-top: 2px;
+			align-self: stretch;
 		}
 
+		/* 推荐胶囊（PC .question-card-opt-reco：accent 14% 底 + accent 字 + 999px 圆角） */
 		&__opt-rec {
-			font-size: 11px;
-			color: var(--color-text-secondary);
-			background-color: var(--color-brand-soft);
-			padding: 1px 6px;
-			border-radius: 5px;
-			margin-left: 6px;
 			flex-shrink: 0;
+			margin-left: 6px;
+			padding: 0 6px;
+			border-radius: 999px;
+			font-size: 11px;
+			font-weight: 600;
+			line-height: 18px;
+			color: var(--color-primary);
+			background-color: var(--color-primary-alpha);
 		}
 
 		&__input {
@@ -322,6 +417,7 @@
 			background-color: var(--color-bg);
 			font-size: 13px;
 			color: var(--color-text);
+			align-self: stretch;
 		}
 
 		&__cmd {
@@ -333,6 +429,7 @@
 			border-radius: 9px;
 			background-color: var(--color-bg);
 			margin-bottom: 10px;
+			align-self: stretch;
 		}
 
 		&__acts {
@@ -378,10 +475,131 @@
 			}
 		}
 
+		/* ── 问答记录（PC .qa-record 同构）：accent 左条 3px + accent 5% 底 + 10px 圆角 ── */
+		&--resolved {
+			padding: 10px 14px;
+			border-left-width: 3px;
+			border-left-color: var(--color-primary);
+			background-color: var(--color-primary-alpha);
+			border-top-color: transparent;
+			border-right-color: transparent;
+			border-bottom-color: transparent;
+		}
+
+		&__rec-head {
+			flex-direction: row;
+			align-items: center;
+			margin-bottom: 6px;
+		}
+
+		/* 图标徽章：18px accent 实底圆角方块，内放反色对勾（PC .qa-record-icon + svg） */
+		&__rec-icon {
+			width: 18px;
+			height: 18px;
+			border-radius: 5px;
+			background-color: var(--color-primary);
+			align-items: center;
+			justify-content: center;
+			flex-shrink: 0;
+		}
+
+		&__rec-icon-glyph {
+			font-size: 11px;
+			font-weight: 700;
+			line-height: 14px;
+			color: var(--color-text-inverse);
+		}
+
+		&__rec-title {
+			margin-left: 6px;
+			font-size: 12px;
+			font-weight: 600;
+			line-height: 18px;
+			color: var(--color-primary);
+			letter-spacing: 0.24px;
+		}
+
+		&__rec-items {
+			flex-direction: column;
+			align-items: stretch;
+		}
+
+		&__rec-item {
+			flex-direction: column;
+			align-items: stretch;
+
+			/* 多题之间虚线分隔 + 8px 上内距（PC .qa-record-item + .qa-record-item） */
+			&--divided {
+				margin-top: 8px;
+				padding-top: 8px;
+				border-top-width: 1px;
+				border-top-style: dashed;
+				border-top-color: var(--color-border);
+			}
+		}
+
+		&__rec-q {
+			font-size: 12px;
+			line-height: 18px;
+			color: var(--color-text-secondary);
+			margin-bottom: 2px;
+			align-self: stretch;
+		}
+
+		&__rec-a-row {
+			flex-direction: row;
+			align-items: flex-start;
+			align-self: stretch;
+		}
+
+		/* 答案前导符：✓ 成功绿 / — 三级灰（PC .qa-record-a::before） */
+		&__rec-mark {
+			flex-shrink: 0;
+			margin-right: 6px;
+			font-size: 13px;
+			font-weight: 700;
+			line-height: 20px;
+			color: var(--color-success-text);
+
+			&--skipped {
+				font-weight: 400;
+				color: var(--color-text-tertiary);
+			}
+		}
+
+		&__rec-a {
+			flex: 1;
+			min-width: 0;
+			font-size: 13px;
+			font-weight: 600;
+			line-height: 20px;
+			color: var(--color-text);
+
+			&--skipped {
+				font-weight: 400;
+				color: var(--color-text-tertiary);
+			}
+		}
+
+		&__rec-a-desc {
+			font-size: 12px;
+			line-height: 18px;
+			color: var(--color-text-tertiary);
+			align-self: stretch;
+		}
+
+		&__rec-a-sup {
+			font-size: 12px;
+			line-height: 18px;
+			color: var(--color-text-secondary);
+			align-self: stretch;
+		}
+
 		&__resolved {
 			font-size: 13px;
 			color: var(--color-text-secondary);
 			line-height: 19px;
+			align-self: stretch;
 		}
 
 		&__error {
@@ -389,6 +607,7 @@
 			color: var(--color-error);
 			line-height: 17px;
 			margin-top: 8px;
+			align-self: stretch;
 		}
 	}
 </style>

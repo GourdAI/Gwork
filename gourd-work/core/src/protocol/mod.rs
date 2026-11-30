@@ -303,11 +303,28 @@ impl Frame {
             .with_phase(phase::HITL)
     }
 
-    /// A pending HITL card has been released (e.g. switched to full access).
+    /// A pending HITL card has been released.
+    ///
+    /// Emitted whenever a `hitl` suspension is consumed by something OTHER than
+    /// the client that rendered the card, so every other client showing that
+    /// card can close it: the approve/reject buttons (`handle_hitl_action`,
+    /// e.g. the phone approving while the desktop still shows the card) and the
+    /// mid-suspension switch to full access. `approved: None` keeps the legacy
+    /// "released" (full-access switch) wording; `Some(true)`/`Some(false)` let
+    /// the frontend render an approved / rejected terminal state.
     pub fn hitl_released(session: &str, action_id: Option<&str>) -> Self {
-        let mut f = Self::new("hitl_released").session(session);
-        if let Some(id) = action_id {
-            f = f.action(id);
+        Self::hitl_released_with(session, action_id, None)
+    }
+
+    /// `hitl_released` carrying the explicit decision (see `hitl_released`).
+    pub fn hitl_released_with(
+        session: &str,
+        action_id: Option<&str>,
+        approved: Option<bool>,
+    ) -> Self {
+        let mut f = Self::hitl_released(session, action_id);
+        if let Some(ok) = approved {
+            f = f.extra("approved", serde_json::json!(ok));
         }
         f
     }
@@ -347,15 +364,35 @@ impl Frame {
         invocation_id: &str,
         background: bool,
     ) -> Self {
+        Self::agent_start_with_key(session, agent_name, description, invocation_id, background, None)
+    }
+
+    /// [`Frame::agent_start`] plus `args.bgKey`: the `bg_gate` registry key
+    /// (`task-<id>`) the submitting tool registered this background task
+    /// under. The UI's terminate button posts exactly this key to
+    /// `/web/chat/bg/kill`; without it the client could only guess from the
+    /// invocation id (which is the bare id, not the `task-`-prefixed key).
+    pub fn agent_start_with_key(
+        session: &str,
+        agent_name: &str,
+        description: &str,
+        invocation_id: &str,
+        background: bool,
+        bg_key: Option<&str>,
+    ) -> Self {
+        let mut args = serde_json::json!({
+                "agentName": agent_name,
+                "description": description,
+                "invocationId": invocation_id,
+        });
+        if let Some(k) = bg_key {
+            args["bgKey"] = serde_json::json!(k);
+        }
         let mut f = Self::new("agent_start")
             .session(session)
             .tool(agent_name)
             .text(description)
-            .extra("args", serde_json::json!({
-                "agentName": agent_name,
-                "description": description,
-                "invocationId": invocation_id,
-            }))
+            .extra("args", args)
             .with_phase(phase::TOOL);
         if background {
             f = f.extra("background", serde_json::json!(true));
@@ -604,6 +641,63 @@ impl Frame {
     /// Run completed successfully.
     pub fn done(session: &str) -> Self {
         Self::new("done").session(session).with_phase(phase::DONE)
+    }
+
+    /// A background **bash** task was started (`run_in_background=true`).
+    ///
+    /// The frontend renders this as a row in the background-task panel
+    /// (icon + command + elapsed). Carries `args.bgKey` = the bg_gate
+    /// registration key (`bg-xxxx`) — the ONLY id both `bg_running` and
+    /// [`Frame::bg_done`] carry, so the frontend pairs rows by `bgKey` and
+    /// never by `actionId`. (The `action_end` that follows this frame is the
+    /// **bash tool call returning** the `bg-xxxx` id, NOT the command
+    /// finishing — pairing on it marked rows "done" the instant they
+    /// started.) Transient (not persisted): on replay the task has long
+    /// finished and a "running" row would be a lie.
+    pub fn bg_running(session: &str, action_id: &str, bg_key: &str, command: &str, status: &str) -> Self {
+        Self::new("bg_running")
+            .session(session)
+            .tool("bash")
+            .text(command)
+            .action(action_id)
+            .extra("args", serde_json::json!({
+                "bgKey": bg_key,
+                "command": command,
+                "status": status,
+            }))
+    }
+
+    /// A background **bash** task actually finished (exit / killed / Stop /
+    /// timeout) — emitted from inside the spawned task right before
+    /// `unregister_running`. `args.bgKey` matches the `bg_running` frame;
+    /// `args.exitCode` is the process exit code (or -1 when unknown, e.g.
+    /// killed). Transient for the same reason as `bg_running`.
+    pub fn bg_done(session: &str, bg_key: &str, exit_code: i32) -> Self {
+        Self::new("bg_done")
+            .session(session)
+            .tool("bash")
+            .extra("args", serde_json::json!({
+                "bgKey": bg_key,
+                "exitCode": exit_code,
+            }))
+    }
+
+    /// `await_tasks` / `bash_output` is **polling** for a background task.
+    ///
+    /// `waiting: true` = the wait started (frontend shows the friendly
+    /// "reading task output…" hint in place of a bare tool card);
+    /// `waiting: false` = the wait ended (tool returned) and the hint must be
+    /// restored to its normal rotating tip. Transient, no phase — same
+    /// contract as [`Frame::agent_progress`] (must not touch the main
+    /// session's phase state machine).
+    pub fn bg_polling(session: &str, action_id: &str, tokens: usize, waiting: bool) -> Self {
+        Self::new("bg_polling")
+            .session(session)
+            .action(action_id)
+            .extra("args", serde_json::json!({
+                "tokens": tokens,
+                "waiting": waiting,
+            }))
     }
 
     /// File-change ledger snapshot for one run (Java `WebChunk.ofFileChanges`).

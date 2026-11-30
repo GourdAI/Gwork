@@ -37,6 +37,12 @@ export type FrameHandler = (sessionId: string, frame: LinkFrame) => void
 export type OfflineHandler = () => void
 /** 链路恢复（自动重连成功）：会话层据此 replay 补帧 */
 export type ResumedHandler = () => void
+/** 会话列表变更提示（契约 §3.5）：reason = created | renamed | deleted | project。
+ *  只提示「列表变了」，内容由订阅方自己重拉；不按 sessionId 订阅。 */
+export type ListChangedHandler = (reason: string) => void
+
+/** 内核列表变更提示帧类型名（与 desktop device_link SESSION_LIST_CHANGED 同值） */
+const SESSION_LIST_CHANGED: string = 'session_list_changed'
 
 type PendingEntry = {
 	resolve: (body: ApiBody) => void
@@ -121,6 +127,7 @@ const pending: Map<string, PendingEntry> = new Map<string, PendingEntry>()
 const frameHandlers: Map<string, FrameHandler> = new Map<string, FrameHandler>()
 const offlineHandlers: Set<OfflineHandler> = new Set<OfflineHandler>()
 const resumedHandlers: Set<ResumedHandler> = new Set<ResumedHandler>()
+const listChangedHandlers: Set<ListChangedHandler> = new Set<ListChangedHandler>()
 
 function t(key: string): string {
 	return i18n.global.t(key)
@@ -184,6 +191,22 @@ export function onLinkResumed(handler: ResumedHandler): void {
 
 export function offLinkResumed(handler: ResumedHandler): void {
 	resumedHandlers.delete(handler)
+}
+
+/** 订阅会话列表变更提示（契约 §3.5）。桌面 device_link 从内核「*」通道透传，
+ *  移动端收到后重拉 /web/chat/sessions 与 /web/chat/projects。 */
+export function onSessionListChanged(handler: ListChangedHandler): void {
+	listChangedHandlers.add(handler)
+}
+
+export function offSessionListChanged(handler: ListChangedHandler): void {
+	listChangedHandlers.delete(handler)
+}
+
+function notifyListChanged(reason: string): void {
+	listChangedHandlers.forEach((handler: ListChangedHandler): void => {
+		handler(reason)
+	})
 }
 
 /* ---------------- 连接管理 ---------------- */
@@ -325,7 +348,7 @@ function isLoopbackUrl(url: string): boolean {
 	return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 
-/** H5 走当前页面 origin + vite/网关代理前缀（与 REST 锁定同一站点）；原生直连站点 */
+/** H5 走当前页面 origin + vite/网关代理前缀（与 REST 同一站点）；原生直连站点 */
 function socketUrl(token: string, deviceId: string): string {
 	const query: string = '/api/gwork/link?token=' + encodeURIComponent(token) + '&deviceId=' + encodeURIComponent(deviceId)
 	let url: string = ''
@@ -381,7 +404,15 @@ function handleEnvelope(text: string): void {
 	if (kind === 'frame') {
 		const sessionId = fieldString(env, 'sessionId')
 		const payload = env.payload
-		if (sessionId.length === 0 || payload == null || typeof payload !== 'object') return
+		if (payload == null || typeof payload !== 'object') return
+		// §3.5 列表变更提示：不按 sessionId 订阅，先于会话帧分发。
+		// 项目注册表变化的提示 sessionId 为空；会话级提示虽带 id 但手机未必订阅了它，
+		// 走 frameHandlers 会查不到处理器而静默丢弃——这正是「电脑新建任务手机侧栏不刷新」的旧症状。
+		if (fieldString(payload as ApiBody, 'type') === SESSION_LIST_CHANGED) {
+			notifyListChanged(fieldString(payload as ApiBody, 'reason'))
+			return
+		}
+		if (sessionId.length === 0) return
 		const handler = frameHandlers.get(sessionId)
 		if (handler != null) handler(sessionId, payload as ApiBody)
 		return

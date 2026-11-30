@@ -43,6 +43,7 @@ mod logging;
 mod titlebar_ui;
 mod tray;
 mod updater;
+mod webview_mem;
 
 // ─── 远控通道子系统（自 gourd-ai-tauri 移植）───────────────────────────────
 // paths   : 全局路径解析单一来源（~/.gwork、extraResources 候选排序）
@@ -165,6 +166,8 @@ pub fn run() {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
+                // 二次启动唤回托盘里的窗口：恢复 WebView2 内存档位。
+                webview_mem::on_shown(app);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -323,6 +326,8 @@ pub fn run() {
                     if !quitting {
                         api.prevent_close();
                         let _ = window.hide();
+                        // 收进托盘后 WebView2 降到低内存档（脚本照跑，任务不停）。
+                        webview_mem::on_hidden(app);
                     }
                 }
                 // 自绘标题栏依赖这些事件切换「最大化/还原」图标、
@@ -474,6 +479,8 @@ fn create_main_window(app: &tauri::AppHandle, kernel_origin: &str) -> tauri::Res
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
+                    // 窗口从托盘回前台：恢复 WebView2 内存档位。
+                    webview_mem::on_shown(&win_app);
                 }
             } else {
                 external_link::open_external(&win_app, &url);

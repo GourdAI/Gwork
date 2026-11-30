@@ -419,6 +419,7 @@ pub async fn serve_with_static(
             post(chat_input).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/web/chat/interrupt", post(chat_interrupt))
+.route("/web/chat/bg/kill", post(chat_bg_kill))
         .route("/web/chat/todos", get(chat_todos))
         .route("/web/chat/pendingQuestion", get(chat_pending_question))
         .route("/web/chat/hints", get(chat_hints))
@@ -969,11 +970,13 @@ fn session_item(
     time: i64,
     project_root: Option<&str>,
     is_loop: bool,
+    running: bool,
 ) -> serde_json::Value {
     let mut item = serde_json::json!({
         "sessionId": id,
         "label": title,
         "time": time,
+        "running": running,
     });
     if let Some(root) = project_root {
         item["projectRoot"] = serde_json::json!(root);
@@ -995,6 +998,10 @@ async fn chat_sessions(
     Query(q): Query<SessionsQuery>,
 ) -> Json<serde_json::Value> {
     let loop_ids = loop_session_ids(&state).await;
+    // 会话运行态快照：与 /web/chat/replay 的 `running` 同一权威源（AppState.running）。
+    // 移动端侧栏靠它在不打开会话的情况下标出「执行中」。
+    let busy_ids: std::collections::HashSet<String> =
+        state.running.lock().await.keys().cloned().collect();
     let root = q.root.trim().to_string();
 
     let items: Vec<serde_json::Value> = if root.is_empty() {
@@ -1006,7 +1013,16 @@ async fn chat_sessions(
             .list_sessions()
             .iter()
             .filter(|s| state.session_roots.bound_root(&s.id).is_none())
-            .map(|s| session_item(&s.id, &s.title, s.last_activity, None, loop_ids.contains(&s.id)))
+            .map(|s| {
+                session_item(
+                    &s.id,
+                    &s.title,
+                    s.last_activity,
+                    None,
+                    loop_ids.contains(&s.id),
+                    busy_ids.contains(&s.id),
+                )
+            })
             .collect()
     } else {
         // Project view: sessions stored under that root.
@@ -1022,6 +1038,7 @@ async fn chat_sessions(
                     s.last_activity,
                     Some(root.as_str()),
                     loop_ids.contains(&s.id),
+                    busy_ids.contains(&s.id),
                 )
             })
             .collect()
@@ -1219,7 +1236,7 @@ async fn chat_sessions_delete(
 
     // Stop any in-flight run first: a live task keeps appending frames and would
     // recreate the directory after deletion (Java interrupts for the same reason).
-    if let Some(t) = state.running.lock().await.remove(&session_id) {
+    if let Some(t) = unregister_running(&state, &session_id).await {
         t.cancel.cancel();
     }
     // Remove from memory AND disk: a suspension persisted before a restart must
@@ -1247,6 +1264,9 @@ async fn chat_sessions_delete(
             // Forget the ownership binding so a re-created session with the same
             // id is not routed to a stale root.
             state.session_roots.unbind(&session_id);
+            // 他端（移动端侧栏）靠这一帧把已删会话从列表摘掉；桌面页面自己的
+            // 删除路径会本地摘除，再拉一次也无害。
+            broadcast_session_list_changed(&state, SessionListReason::Deleted, &session_id).await;
             Json(serde_json::json!({"code": 200, "data": {"deleted": true}}))
         }
         Ok(false) => Json(serde_json::json!({"code": 404, "description": "Session not found"})),
@@ -1292,6 +1312,8 @@ async fn chat_sessions_rename(
         SessionStore::with_base(crate::session::sessions_root_for(form.root.trim()))
     };
     store.rename_session(&form.session_id, &label);
+    // 他端（移动端侧栏）靠这一帧重拉到新标题。
+    broadcast_session_list_changed(&state, SessionListReason::Renamed, &form.session_id).await;
     Json(serde_json::json!({"code": 200}))
 }
 
@@ -2009,6 +2031,11 @@ async fn chat_input(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let store = bind_session_cwd(&state, &session_id, cwd_header.as_deref());
+    // 【新建判定 = 首次出现于列表】移动端契约允许客户端自带 `work-8hex` id（不预建、
+    // 发送时才建），所以不能只看「请求有没有带 id」；目录存在与否也不够——桌面端
+    // 新建会话可能先建目录再发首条消息。列表只收录「有 USER 消息」的会话，故以
+    // 「append 之前还没有 USER 消息」为准：这一刻才是侧栏真正多出一行的时刻。
+    let is_new_session = !store.has_user_message(&session_id);
 
     // Resume paths: questionAnswer / hitlAction are not subject to busy check
     let is_resume = !fields.question_answer.is_empty() || !fields.hitl_action.is_empty();
@@ -2220,6 +2247,12 @@ async fn chat_input(
     // must agree, otherwise a client that reconnects between the two sees the
     // frame at a seq the stream does not yet carry.
     broadcast_frame(&state, &session_id, user_frame).await;
+
+    // 新会话首次落盘：通知列表订阅者（移动端侧栏）重拉。放在 user 帧之后、
+    // spawn_run 之前——此时目录已由 append_message 创建，重拉一定看得到它。
+    if is_new_session {
+        broadcast_session_list_changed(&state, SessionListReason::Created, &session_id).await;
+    }
 
     spawn_run(state, session_id.clone(), effective_input, fields.model, fields.access_mode, false, image_urls).await;
 
@@ -2661,6 +2694,35 @@ async fn handle_hitl_action(
         }
         Err(desc) => return Json(serde_json::json!({"code": 409, "description": desc})),
     };
+    // `sp` is moved into the resume tail below; keep its id for the release frame.
+    let sp_action_id: Option<String> = sp.action_id.clone();
+
+    // Broadcast the decision so EVERY client showing this card closes it.
+    //
+    // The submitting client closes its own card locally (desktop: the click
+    // handler removes the buttons; phone: `resolveInteract` after HTTP 200).
+    // The kernel used to emit nothing here — `hitl_released` was only sent on
+    // the full-access switch — so when the PHONE approved, the DESKTOP card
+    // stayed in `hitl-pending` forever with live buttons; clicking them then
+    // 409'd ("No pending approval"). The frame carries `approved` so other
+    // clients can render the approved / rejected terminal state instead of a
+    // bare "released". Persist too, so replay rebuilds the closed card.
+    // `sp.action_id` is authoritative (the request may omit it in the legacy
+    // no-id mode); the request field is only a fallback.
+    //
+    // 【顺序】释放帧必须先于命令执行：`auto_approve_and_resume` 会 await
+    // 已批准的命令直到结束（timeout 可达分钟级）。帧若排在命令之后，其它
+    // 客户端的审批卡在整个命令执行期间仍是「待审批」且按钮可点（点了 409），
+    // 提交方自己的 HTTP 200 也被拖到命令结束。挂起已在 `consume_suspension`
+    // 里原子消费，此刻广播是安全的。
+    let release_id: Option<&str> = sp_action_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(Some(fields.action_id.as_str()).filter(|s| !s.is_empty()));
+    let release = Frame::hitl_released_with(session_id, release_id, Some(approved))
+        .seq(state.seq_for(session_id).await.fetch_add(1, Ordering::SeqCst));
+    persist_frame(state, session_id, &release).await;
+    broadcast_frame(state, session_id, release).await;
 
     if approved {
         // Execute the approved command NOW (it was not run before suspension)
@@ -2696,6 +2758,12 @@ async fn handle_hitl_action(
 /// The caller has already consumed the suspension atomically; this function
 /// never re-validates and must not be called with an unconsumed `sp`.
 async fn auto_approve_and_resume(state: &Arc<AppState>, session_id: &str, sp: SuspensionPoint) {
+    // Register BEFORE executing: the command itself is part of the resumed run.
+    // Without a handle in `running` for the whole foreground execution (timeout
+    // can be minutes), the phone's 15 s watchdog replays `running:false` and
+    // force-finishes the just-resumed run. One cancel token is shared by the
+    // command and the resumed run, so Stop kills both.
+    let handle = resume_running_handle(state, session_id, &sp.run_id).await;
     let command = sp.pending_command.clone().unwrap_or_default();
     let output = if command.is_empty() {
         "The approved command could not be determined.".to_string()
@@ -2707,16 +2775,24 @@ async fn auto_approve_and_resume(state: &Arc<AppState>, session_id: &str, sp: Su
             &command,
             sp.pending_timeout_ms,
             sp.pending_background,
+            handle.cancel.clone(),
         ).await
     };
     let messages: Vec<ChatMessage> = serde_json::from_str(&sp.messages_json).unwrap_or_default();
-    spawn_resume(
-        state.clone(),
-        session_id.to_string(),
-        sp,
-        messages,
-        output,
-    ).await;
+    spawn_resume_with_handle(state.clone(), session_id.to_string(), sp, messages, output, handle).await;
+}
+
+/// Build and register the running handle for a resumed run, keyed by the
+/// suspension's `run_id` (a suspension is a pause, not a new task). Shared by
+/// `spawn_resume` (deny / answer paths) and `auto_approve_and_resume` (the
+/// approve path registers it *before* executing the approved command).
+async fn resume_running_handle(state: &Arc<AppState>, session_id: &str, run_id: &str) -> RunningTask {
+    let handle = RunningTask {
+        cancel: CancellationToken::new(),
+        run_id: run_id.to_string(),
+    };
+    register_running(state, session_id, handle.cancel.clone(), handle.run_id.clone()).await;
+    handle
 }
 
 /// 把用户答案格式化成回填给模型的 tool result 文本。
@@ -2766,6 +2842,7 @@ async fn execute_approved_command(
     command: &str,
     timeout_ms: Option<u64>,
     background: bool,
+    cancel: CancellationToken,
 ) -> String {
     // Same shell selection as `BashTool::execute`: Git Bash on Windows when
     // installed, PowerShell fallback otherwise, `sh` on Unix. Routing both paths
@@ -2808,10 +2885,13 @@ async fn execute_approved_command(
             cmd,
             session_id,
             session_id,
-            CancellationToken::new(),
+            cancel,
             temp_script,
             cwd_file,
             command.to_string(),
+            // No live UI here (approval-resume path): the row is already shown
+            // by the original `action_start` and closes on `action_end`.
+            ("", None),
         )
         .await
         .text;
@@ -2824,7 +2904,7 @@ async fn execute_approved_command(
     // Same bounded execution as `BashTool::execute`: file-backed stdio, stdin
     // EOF, timeout, output ceiling and process-tree kill. Honor the model's
     // timeout; legacy suspensions (None) keep the historical 300 s ceiling.
-    let out = crate::tools::builtin::run_command_capture(cmd, timeout_ms.unwrap_or(300_000)).await;
+    let out = crate::tools::builtin::run_command_capture(cmd, timeout_ms.unwrap_or(300_000), Some(cancel)).await;
     crate::tools::builtin::persist_cwd(session_id, cwd_file).await;
     out
 }
@@ -2880,6 +2960,20 @@ async fn register_running(
         .lock()
         .await
         .insert(session_id.to_string(), RunningTask { cancel, run_id });
+    // 运行态翻转 → 列表行 `running` 变 true：通知各端重拉（移动端侧栏转圈点亮）
+    broadcast_session_list_changed(state, SessionListReason::Running, session_id).await;
+}
+
+/// 运行结束的统一收口：从 running 表摘除并在确实摘除时广播一次列表变更。
+/// 四个 remove 点（早退无模型 / 正常 cleanup / interrupt / 删除会话）共用，
+/// 保证「accepted ⇒ running:true」与「结束 ⇒ running:false」对客户端同样可见。
+/// 返回是否确实摘除了一个在跑的任务（调用方据此决定是否 abort）。
+async fn unregister_running(state: &Arc<AppState>, session_id: &str) -> Option<RunningTask> {
+    let removed = state.running.lock().await.remove(session_id);
+    if removed.is_some() {
+        broadcast_session_list_changed(state, SessionListReason::Running, session_id).await;
+    }
+    removed
 }
 
 /// Mint a run id (one input → one run).
@@ -2930,11 +3024,26 @@ async fn spawn_resume(
     state: Arc<AppState>,
     session_id: String,
     sp: SuspensionPoint,
-    mut messages: Vec<ChatMessage>,
+    messages: Vec<ChatMessage>,
     injected_text: String,
 ) {
-    let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
+    let run_id = sp.run_id.clone();
+    let handle = resume_running_handle(&state, &session_id, &run_id).await;
+    spawn_resume_with_handle(state, session_id, sp, messages, injected_text, handle).await;
+}
+
+/// `spawn_resume` with a running handle the caller already registered — used by
+/// the approve path, which must hold the handle for the whole foreground
+/// execution of the approved command, not only for the resumed run.
+async fn spawn_resume_with_handle(
+    state: Arc<AppState>,
+    session_id: String,
+    sp: SuspensionPoint,
+    mut messages: Vec<ChatMessage>,
+    injected_text: String,
+    handle: RunningTask,
+) {
+    let cancel = handle.cancel;
     let model_name = sp.model_name.clone();
     let access_mode = sp.access_mode.clone();
     // A suspension is a *pause*, not a new task: the resumed run must keep the
@@ -2946,7 +3055,6 @@ async fn spawn_resume(
     // Java already does this: an empty `Prompt` skips `ReActTrace.reset()`, so
     // the answer/approval continues the original trace and its runId.
     let run_id = sp.run_id.clone();
-    let run_id_reg = run_id.clone();
     // The suspended segment already published a `file_changes` frame and marked
     // the manifest `ready`. Re-open it before any resumed write lands: otherwise
     // the final `finish()` hits its idempotence gate and the resumed segment's
@@ -2982,10 +3090,9 @@ async fn spawn_resume(
         );
     }
 
-    // 与 spawn_run 同口径：注册必须先于 HTTP 响应返回，否则恢复窗口内
-    // replay 答 running:false，前端对账把刚续跑的 run 误砍。
-    register_running(&state, &session_id, cancel_clone, run_id_reg).await;
-
+    // Running handle: already registered by the caller (`spawn_resume` or the
+    // approve path, which registered it before executing the command), so the
+    // "accepted ⇒ running:true" invariant holds across the whole resume.
     tokio::spawn(async move {
         run_react_session(
             state,
@@ -3073,7 +3180,7 @@ async fn run_react_session(
         // the error, exactly the "task ended unfinished" symptom.
         let done = Frame::done(&session_id).run(&run_id);
         broadcast_frame(&state, &session_id, done).await;
-        state.running.lock().await.remove(&session_id);
+        unregister_running(&state, &session_id).await;
         return;
     };
 
@@ -3531,7 +3638,7 @@ async fn run_react_session(
 
     // Cleanup
     drop(fwd_handle);
-    state.running.lock().await.remove(&session_id);
+    unregister_running(&state, &session_id).await;
     info!(session = %session_id, turns = result.turns_used, stop = ?result.stop_reason, "run completed");
 }
 
@@ -3756,6 +3863,62 @@ async fn record_issued_seq(state: &Arc<AppState>, session_id: &str, seq: i64, fr
     }
 }
 
+/// 会话列表变更广播帧的类型名。桌面侧栏靠 gate 自拉；移动端经 device_link 订阅
+/// 「*」通道收到后重拉 `/web/chat/sessions`（契约 §3.5）。这是一个**提示帧**：
+/// 只告诉客户端「列表变了」，不带列表内容——列表由各端按自己的口径重拉，
+/// 避免 hint 与真值在两处漂移。
+pub(crate) const SESSION_LIST_CHANGED: &str = "session_list_changed";
+
+/// 变更原因（随帧 `reason` 字段下发，仅供日志/排查，客户端不按它分流）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SessionListReason {
+    /// 新会话首次落盘（电脑端新建任务 / 移动端自带 id 首次出现 / loop 运行时会话）。
+    Created,
+    /// 标题被改名（label.txt 重写）。
+    Renamed,
+    /// 会话目录被删除。
+    Deleted,
+    /// 项目注册表变化（add/remove/rename）：工作区分组与归属会随之变化。
+    Project,
+    /// 运行态翻转（run 开始 / 结束）：会话行 `running` 字段变了，移动端侧栏靠
+    /// 重拉列表把「执行中」转圈点亮/熄灭，无需用户点开该会话。
+    Running,
+}
+
+/// 纯函数：构造列表变更提示帧（供单测锁线形态；`broadcast_session_list_changed` 调它）。
+/// 不带 `eventSeq`（不占会话 seq、不持久化）；`session_id` 为空时整个字段省略。
+pub(crate) fn session_list_changed_frame(
+    reason: SessionListReason,
+    session_id: &str,
+) -> Frame {
+    let reason_str = match reason {
+        SessionListReason::Created => "created",
+        SessionListReason::Renamed => "renamed",
+        SessionListReason::Deleted => "deleted",
+        SessionListReason::Project => "project",
+        SessionListReason::Running => "running",
+    };
+    let mut frame = Frame::new(SESSION_LIST_CHANGED).extra("reason", serde_json::json!(reason_str));
+    if !session_id.is_empty() {
+        frame = frame.session(session_id);
+    }
+    frame
+}
+
+/// 向会话无关（`"*"`）订阅者广播一次「会话列表已变更」。
+///
+/// 走 `broadcast_frame(state, "*", ..)` 与 watcher 的 `filer_change` 同一通道：
+/// 不持久化、不占会话 seq（无 `eventSeq`），replay 不会重放出它。
+/// 桌面页面的 `/web/gate` 不带 sessionId 时也是 `*` 订阅者，但它的
+/// `applySequencedGateChunk` 对未知类型是忽略而非报错，无需改动。
+pub(crate) async fn broadcast_session_list_changed(
+    state: &Arc<AppState>,
+    reason: SessionListReason,
+    session_id: &str,
+) {
+    broadcast_frame(state, "*", session_list_changed_frame(reason, session_id)).await;
+}
+
 /// Broadcast a frame to all WS clients subscribed to a session.
 pub(crate) async fn broadcast_frame(state: &Arc<AppState>, session_id: &str, frame: Frame) {
     let seq = frame.event_seq;
@@ -3827,7 +3990,7 @@ async fn chat_interrupt(
         }
     }
 
-    let task = state.running.lock().await.remove(&session_id);
+    let task = unregister_running(&state, &session_id).await;
     let status = match task {
         Some(t) => {
             t.cancel.cancel();
@@ -3842,6 +4005,47 @@ async fn chat_interrupt(
     drop_suspension(&state, &session_id).await;
 
     Json(serde_json::json!({"code": 200, "data": {"status": status}}))
+}
+
+/// Terminate **one** background task (bash `bg-xxxx` / sub-agent `task-xxxx`).
+///
+/// Distinct from `/web/chat/interrupt`, which cancels the whole run. The
+/// background-task panel's row-level 🗑 posts here; the kernel cancels the
+/// per-task child token, the task's own completion path still runs (notice +
+/// gate release), and the UI learns the outcome from the `agent_end` /
+/// `action_end` frames as usual.
+///
+/// `data.status`: `killed` | `not_found` (already finished / unknown key).
+async fn chat_bg_kill(
+    State(_state): State<Arc<AppState>>,
+    payload: flex_body::FlexBody<BgKillForm>,
+) -> Json<serde_json::Value> {
+    let payload = payload.0;
+    let key = payload.task_key.trim().to_string();
+    let owner = payload.session_id.trim().to_string();
+    if key.is_empty() || owner.is_empty() {
+        return Json(serde_json::json!({"code": 400, "description": "MISSING_TASK_KEY"}));
+    }
+    // Ownership guard: only the session that started the task may kill it.
+    if crate::react::bg_gate::owner_of(&key).await != Some(owner) {
+        return Json(serde_json::json!({"code": 403, "description": "NOT_TASK_OWNER"}));
+    }
+    let killed = crate::react::bg_gate::kill(&key).await;
+    Json(serde_json::json!({
+        "code": 200,
+        "data": { "status": if killed { "killed" } else { "not_found" }, "key": key }
+    }))
+}
+
+/// Form body for `/web/chat/bg/kill` (sent by the background-task panel's
+/// row-level terminate button). `sessionId` is the **owner** conversation,
+/// `taskKey` the `bg-xxxx` / `task-xxxx` token returned by bash / task.
+#[derive(serde::Deserialize, Default)]
+struct BgKillForm {
+    #[serde(rename = "sessionId", default)]
+    session_id: String,
+    #[serde(rename = "taskKey", default)]
+    task_key: String,
 }
 
 /// Interrupt payload: accepts query or form.
@@ -6202,7 +6406,8 @@ mod tests {
             // 辅助函数定义紧跟 spawn_run 之后，若把它圈进 body 会把辅助函数
             // 自己的 .running.insert 误判成「spawn 体内注册」。
             ("async fn spawn_run(", "/// Register the running-task handle"),
-            ("async fn spawn_resume(", "/// Execute a full ReAct session run."),
+            ("async fn spawn_resume(", "/// `spawn_resume` with a running handle"),
+            ("async fn spawn_resume_with_handle(", "/// Execute a full ReAct session run."),
         ] {
             let start = prod.find(fname).unwrap_or_else(|| panic!("{} missing", fname));
             let end = prod[start..].find(next_boundary).expect("fn boundary missing");
@@ -6217,15 +6422,40 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let reg = code.find("register_running(").unwrap_or_else(|| {
+            let reg = code.find("register_running(").or_else(|| {
+                // `spawn_resume` 和 `spawn_resume_with_handle` 通过句柄间接注册：
+                // 前者调用 resume_running_handle（内部 register_running 并 await），
+                // 后者接收调用方已注册的句柄。两者都算满足契约。
+                code.find("resume_running_handle(").or_else(|| code.find("handle: RunningTask"))
+            }).unwrap_or_else(|| {
                 panic!("{} must register via register_running before spawning", fname)
             });
+            if fname.contains("async fn spawn_resume(") {
+                // 纯委托：没有自己的 tokio::spawn。契约 = 先 await 注册句柄，再把
+                // 句柄交给 spawn_resume_with_handle（其内部 spawn 在注册之后）。
+                let delegate = code.find("spawn_resume_with_handle(").expect("delegate call missing");
+                assert!(reg < delegate, "spawn_resume: handle registration must precede delegation");
+                assert!(
+                    code[reg..delegate].contains(".await"),
+                    "spawn_resume: handle registration must be awaited in the caller context"
+                );
+                continue;
+            }
             let spawn = code.find("tokio::spawn").expect("tokio::spawn missing");
             assert!(reg < spawn, "{}: registration must precede tokio::spawn", fname);
-            assert!(
-                code[reg..spawn].contains(".await"),
-                "{}: register_running must be awaited in the caller context", fname
-            );
+            if fname.contains("spawn_resume_with_handle") {
+                // 句柄由调用方预先注册（approve 路径在执行命令之前），本函数
+                // 不再自己注册；但调用方契约由下面的 auto_approve 断言锁定。
+                assert!(
+                    !code[..spawn].contains(".await"),
+                    "{}: handle-taking variant must not register itself", fname
+                );
+            } else {
+                assert!(
+                    code[reg..spawn].contains(".await"),
+                    "{}: register_running must be awaited in the caller context", fname
+                );
+            }
             // 旧缺陷形态：running 表 insert 出现在 spawn 的异步体里（注册晚于
             // 响应）。只查 spawn 之后的片段，且只认「.running」链式访问——
             // register_running 辅助函数本体在边界之外，不会误伤。
@@ -6244,7 +6474,7 @@ mod tests {
 
         // 调用点契约：每个 spawn_run( / spawn_resume( 调用都必须以 .await 收尾。
         // 逐调用扫描配对括号，检查闭括号后紧跟 `.await`。
-        for name in ["spawn_run(", "spawn_resume("] {
+        for name in ["spawn_run(", "spawn_resume(", "spawn_resume_with_handle(", "resume_running_handle("] {
             let mut cursor = 0usize;
             let mut calls = 0usize;
             while let Some(rel) = prod[cursor..].find(name) {
@@ -6255,6 +6485,8 @@ mod tests {
                     cursor = open + 1;
                     continue;
                 }
+                // spawn_resume 的调用名是 spawn_resume_with_handle( 的前缀；扫描
+                // "spawn_resume(" 时带左括号，不会误匹配到 _with_handle。
                 let mut depth = 0usize;
                 let mut close = None;
                 for (i, ch) in prod[open..].char_indices() {
@@ -6279,6 +6511,56 @@ mod tests {
             }
             assert!(calls >= 1, "expected at least one call to {}", name);
         }
+    }
+
+    // ── 批准路径的两条时序契约（2026-11-27 code review 发现）────────────────
+    //
+    // ① 释放帧先于命令执行：auto_approve_and_resume 会 await 已批准命令直到
+    //    结束（timeout 可达分钟级）。若 hitl_released 排在它之后，其它客户端的
+    //    审批卡在整个命令期间仍是「待审批」且按钮可点（点了 409），提交方
+    //    的 HTTP 200 也被拖到命令结束。
+    // ② running 句柄先于命令执行：否则手机端 15s 看门狗在命令执行期间 replay
+    //    得到 running:false，把刚续跑的 run 误收口成「已完成」再闪跳重跑。
+    #[test]
+    fn approve_path_releases_card_and_registers_running_before_executing_command() {
+        let src = include_str!("mod.rs");
+        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+
+        let code_of = |start_marker: &str, end_marker: &str| -> String {
+            let s = prod.find(start_marker).unwrap_or_else(|| panic!("{} missing", start_marker));
+            let e = prod[s..].find(end_marker).expect("fn boundary missing");
+            prod[s..s + e]
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && !t.starts_with("*") && !t.starts_with("/*")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // ① handle_hitl_action：hitl_released_with 必须出现在 auto_approve_and_resume 之前。
+        let hitl = code_of("async fn handle_hitl_action(", "/// Execute an already-consumed HITL");
+        let rel = hitl.find("hitl_released_with(").expect("release frame missing");
+        let resume = hitl.find("auto_approve_and_resume(").expect("auto approve missing");
+        assert!(
+            rel < resume,
+            "hitl_released must be broadcast BEFORE the approved command executes"
+        );
+
+        // ② auto_approve_and_resume：resume_running_handle 必须出现在 execute_approved_command 之前。
+        let approve = code_of("async fn auto_approve_and_resume(", "/// Build and register the running handle");
+        let reg = approve.find("resume_running_handle(").expect("running handle registration missing");
+        let exec = approve.find("execute_approved_command(").expect("approved command execution missing");
+        assert!(
+            reg < exec,
+            "running handle must be registered BEFORE executing the approved command"
+        );
+        // 同一把 cancel token 传给命令和续跑 run：Stop 两头都杀。
+        assert!(
+            approve.contains("handle.cancel.clone()"),
+            "approved command must receive the run's cancel token"
+        );
     }
 
     // ── suspension TTL ──────────────────────────────────────────────────────
@@ -6924,6 +7206,89 @@ mod tests {
             !body.contains("-rust"),
             "the -rust suffix was the drifted value; version must be plain semver:\n{body}"
         );
+    }
+
+    /// §3.5 列表变更提示帧的线形态锁（桌面 device_link 与移动端 gwork-link 都按它分发）。
+    ///
+    /// 三个不变量：
+    /// 1. `type` 恒为 `session_list_changed`，且**不带 `eventSeq`**——占会话 seq 会
+    ///    让移动端的单调游标把它当成流帧吞掉（P0 纪律：游标去重不可破坏）；
+    /// 2. 会话级原因带 `sessionId`，项目级原因**整个字段省略**（序列化 null 会让
+    ///    移动端 fieldString 得到 "null" 字符串）；
+    /// 3. `reason` 四值与契约文档一字不差——移动端虽不按它分流，但排查日志靠它。
+    #[test]
+    fn session_list_changed_frame_wire_shape() {
+        let created = session_list_changed_frame(SessionListReason::Created, "work-1");
+        assert_eq!(created.frame_type, SESSION_LIST_CHANGED);
+        assert_eq!(created.session_id.as_deref(), Some("work-1"));
+        assert_eq!(created.extra["reason"], "created");
+        assert!(created.event_seq.is_none(), "hint must not consume a session eventSeq");
+        let wire = serde_json::to_value(&created).unwrap();
+        assert!(wire.get("eventSeq").is_none(), "eventSeq must be omitted on the wire");
+        assert_eq!(wire["type"], "session_list_changed");
+        assert_eq!(wire["sessionId"], "work-1");
+
+        let project = session_list_changed_frame(SessionListReason::Project, "");
+        let wire = serde_json::to_value(&project).unwrap();
+        assert!(wire.get("sessionId").is_none(), "project change must omit sessionId entirely (not null)");
+        assert_eq!(wire["reason"], "project");
+        assert_eq!(session_list_changed_frame(SessionListReason::Renamed, "x").extra["reason"], "renamed");
+        assert_eq!(session_list_changed_frame(SessionListReason::Deleted, "x").extra["reason"], "deleted");
+        // 广播必须走「*」通道（会话无关），而不是某个 sessionId——否则手机侧栏永远收不到。
+        let body = strip_comments(&fn_body(&crate_src("src/server/mod.rs"), "broadcast_session_list_changed"));
+        assert!(body.contains("broadcast_frame(state, \"*\""), "hint must broadcast on the * channel, got:\n{body}");
+    }
+
+    /// 会话列表行必须携带 `running`（2026-11-30 移动端报障「侧栏执行中要点击该任务才显示」）：
+    /// 1. `session_item` 恒输出布尔 `running`（与 replay 的 is_busy 同源，不是"有则输出"）；
+    /// 2. 运行态翻转（register / 四个 unregister 点）必须广播 `reason:"running"` 的列表提示，
+    ///    否则移动端不重拉就永远停在旧快照；
+    /// 3. 四个 remove 点统一走 `unregister_running`，禁止再直接 `.running.lock().await.remove`——
+    ///    漏一处就会出现"任务结束了侧栏还转圈"。
+    #[test]
+    fn sessions_row_carries_running_and_flip_broadcasts_hint() {
+        assert_eq!(
+            session_list_changed_frame(SessionListReason::Running, "work-1").extra["reason"],
+            "running"
+        );
+        let item = session_item("s1", "t", 1, None, false, true);
+        assert_eq!(item["running"], serde_json::json!(true));
+        let item = session_item("s1", "t", 1, None, false, false);
+        assert_eq!(item["running"], serde_json::json!(false), "idle rows must carry an explicit false, not omit the key");
+
+        let src = crate_src("src/server/mod.rs");
+        let reg = strip_comments(&fn_body(&src, "register_running"));
+        assert!(reg.contains("SessionListReason::Running"), "register_running must broadcast the Running hint");
+        let unreg = strip_comments(&fn_body(&src, "unregister_running"));
+        assert!(unreg.contains("SessionListReason::Running"), "unregister_running must broadcast the Running hint");
+        assert!(unreg.contains("if removed.is_some()"), "unregister must only broadcast when a task was actually removed");
+        // 所有 running 表的 remove 都必须经 unregister_running（锁死未来新增的旁路）。
+        // 只数生产代码：`#[cfg(test)] mod tests` 之后的文本含本断言自身的字面量。
+        let body = strip_comments(&src);
+        let prod = body.split("#[cfg(test)]").next().unwrap_or("");
+        let direct = prod.matches(".running.lock().await.remove(").count();
+        assert_eq!(direct, 1, "exactly one raw remove is allowed (inside unregister_running), found {direct}");
+        // chat_sessions 必须把 busy 快照传进 session_item
+        let list = strip_comments(&fn_body(&src, "chat_sessions"));
+        assert!(list.contains("busy_ids.contains("), "chat_sessions must feed the busy snapshot into every row");
+    }
+
+    /// loop 任务的运行时会话不经过 `/web/chat/input`：首轮由调度器直接往会话落
+    /// 首条 USER 行。若这里不广播 Created，电脑上建的定时任务首次触发后，手机
+    /// 侧栏永远看不到它（与交互路径同一个漏判方向）。
+    #[test]
+    fn loop_first_tick_broadcasts_created_hint() {
+        let src = crate_src("src/server/loop_runner.rs");
+        let body = strip_comments(&fn_body(&src, "execute_loop_task"));
+        let probe = body.find("has_user_message(&session_id)").expect("loop must probe has_user_message before append");
+        let append = body.find("store.append_message(").expect("loop appends the USER line");
+        let hint = body
+            .find("broadcast_session_list_changed(")
+            .expect("loop first tick must broadcast the Created hint");
+        assert!(probe < append, "is_new_session must be probed BEFORE the append (otherwise it is always false)");
+        assert!(append < hint, "hint must come AFTER the append so the refetch already sees the row");
+        assert!(body.contains("if is_new_session {"), "hint must be gated on first appearance, not every tick");
+        assert!(body.contains("SessionListReason::Created"), "loop creates sessions; reason must be Created");
     }
 
     /// The MCP `initialize` handshake must identify itself with the workspace

@@ -419,7 +419,12 @@ function ensureChatInHistory(sessionId, firstMsg, makeCurrent, opts) {
         // 并按 sessionId 修正 currentChatIndex，shouldMakeCurrent 的语义（SESSION_ID/activeSession）随之天然满足。
         var exist = findSidebarEntry(sessionId);
         if (exist) {
-            exist.label = label;
+            /* 【标题不得被后续消息覆盖】本函数的另一个调用方是 app-streaming.js 的
+               他端 user 帧分支（手机/微信发来的消息）。旧实现在这里无条件
+               `exist.label = label`，于是移动端每发一句，侧栏标题就被改成那句话
+               （用户手动改过的名字同样被冲掉——内核 label.txt 仍是对的，只是前端
+               被覆盖，刷新一次又弹回去）。标题只在「首次登记」时由首条消息生成，
+               已存在的条目只刷新活跃时间。 */
             exist.time = Date.now();
             if (optLoop) exist.loop = true;
         } else {
@@ -2603,6 +2608,8 @@ function replaySession(sess, events, prepend, keepOpen) {
                 if (typeof addCodeBlockButtons === 'function') addCodeBlockButtons(el);
             }
             removeThinking(sess);
+            // 回放收尾与 finishStream 同构：整行移除发送等待提示（幂等）
+            if (typeof purgeThinking === 'function') purgeThinking(sess);
             purgeInlineThinking(sess);
             finishThinkingBlock(sess);
             finishAgentThinkingBlock(sess);
@@ -5235,7 +5242,7 @@ function renderModelUI() {
     $('#chatModelContextTag').text(contextTagLabel).toggle(!!contextTagLabel);
     $('#welcomeModelContextTag').text(contextTagLabel).toggle(!!contextTagLabel);
 
-    // 严格保持接口顺序；仅当 provider 与紧邻上一模型不同时插入标题（允许同一 provider 重复出现）
+    // buildEntries 按相邻插入标题；toSegments 再按分组键归并（同渠道被隔开也只出一个标题，组内保持接口顺序）
     var entries = ModelListOrder.buildEntries(modelList);
     // 折成分段后交给公共渲染器：统一处理搜索过滤、服务商折叠与空态
     var result = GourdModelDropdown.render({

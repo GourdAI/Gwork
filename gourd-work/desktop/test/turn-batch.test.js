@@ -675,6 +675,93 @@ test('★ 接线形状锁：历史回放 applyTurnCompact 必须传 ended:true',
     }
 });
 
+/* ===== 2026-11-28 用户报障「整批没有把压缩的提示收缩，应在对应批次里，
+   而不是和正文同级」：.context-compacted-divider 改判过程行/批次成员。 ===== */
+
+test('★ 压缩分隔线入批：noteProcessInsert 收编 divider，随盖子收口折叠', () => {
+    const b = mkBubble();
+    const sess = mkSess(b);
+    const tool = el('div', ['tool-card']);
+    b.insertBefore(tool, sess.currentBubbleEl);
+    const h = batch.noteProcessInsert(sess, tool);
+    assert.ok(h, '工具行建盖子');
+    const div = el('div', ['context-compacted-divider']);
+    b.insertBefore(div, sess.currentBubbleEl);
+    const h2 = batch.noteProcessInsert(sess, div);
+    assert.equal(h2, h, 'divider 必须加入当前运行批次（不另开新批）');
+    assert.equal(div.getAttribute('data-turn-batch'), '1');
+    assert.deepEqual(batch.membersOf(h), [tool, div], 'divider 是批次成员');
+    batch.closeBatch(sess);
+    assert.ok(div.classList.contains('turn-batch-collapsed'), '收口后 divider 随成员折叠');
+    // 计数口径不变：divider 不是工具/思考，盖子文案只按真实工作量
+    assert.match(batch.labelText(h, null), /执行工具 1 次/);
+});
+
+test('★ 压缩分隔线独立成批：无运行盖子时自开盖子（历史重建同口径）', () => {
+    const b = mkBubble();
+    const sess = mkSess(b);
+    const div = el('div', ['context-compacted-divider']);
+    b.insertBefore(div, sess.currentBubbleEl);
+    const h = batch.noteProcessInsert(sess, div);
+    assert.ok(h, '无盖子时 divider 自开批次');
+    batch.closeBatch(sess);
+    assert.match(batch.labelText(h, null), /已处理/, '零工具零思考回落「已处理」');
+    assert.ok(div.classList.contains('turn-batch-collapsed'));
+    // 历史重建：rebuildBatches 同样把 divider 收编成 closed 批次
+    const hb = mkBubble();
+    const hdiv = el('div', ['context-compacted-divider']);
+    hb.appendChild(hdiv);
+    const md = el('div', ['md-content']); md.textContent = '正文';
+    hb.appendChild(md);
+    const built = batch.rebuildBatches(hb, {});
+    assert.equal(built, 1, '历史 divider 必须补建批次');
+    assert.equal(hdiv.getAttribute('data-turn-batch'), '1');
+    assert.ok(hdiv.classList.contains('turn-batch-collapsed'));
+});
+
+test('★ 接线形状锁：context_compacted 终态闸门（两份 app-streaming.js 镜像同步）', () => {
+    // codereview 回归钉：入批改造后，本轮收口（finishStream: isStreaming=false +
+    // PHASE_DONE）后迟到的压缩帧会在已 Compact 气泡上自开 running 盖子——无人再
+    // 收口 ⇒ 永久「正在执行中」计时，且逃逸整轮折叠（孤行形态复发）。移动端
+    // runSettled 同口径。闸门必须在 appendContextCompactedDivider 调用之前；
+    // 且不得用 !isStreaming 单独判（回放期同样 false，会吞掉全部历史分隔线）。
+    const fsx = require('node:fs');
+    const repo = path.resolve(__dirname, '..', '..', '..');
+    const mirrors = [
+        path.join('gourd-work', 'desktop', 'ui', 'js', 'app-streaming.js'),
+        path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-streaming.js')
+    ];
+    for (const rel of mirrors) {
+        const src = fsx.readFileSync(path.join(repo, rel), 'utf8');
+        const iCase = src.indexOf("case 'context_compacted':", src.indexOf('function onWebChunk'));
+        assert.ok(iCase > 0, rel + '：onWebChunk 缺 context_compacted 分支');
+        const iCall = src.indexOf('appendContextCompactedDivider(sess, chunk)', iCase);
+        assert.ok(iCall > iCase, rel + '：分支内缺 divider 渲染调用');
+        const seg = src.slice(iCase, iCall);
+        assert.match(seg, /if \(!sess\.isStreaming && sess\.phase === PHASE_DONE\) break;/,
+            rel + '：divider 渲染前缺终态闸门（isStreaming=false 且 PHASE_DONE 时丢弃迟到帧）');
+    }
+});
+
+test('★ CSS 形状锁：展开态 divider 必须恢复 flex（两份镜像同步）', () => {
+    // ① 的 `[data-turn-process]{display:block!important}` 会把「线—文案—线」
+    // 排成竖排三行；必须有同特异性、靠后的 [data-turn-process="compacted"] flex 块。
+    const repo = path.resolve(__dirname, '..', '..', '..');
+    const mirrors = [
+        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'),
+        path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+    ];
+    const fsx = require('node:fs');
+    for (const rel of mirrors) {
+        const css = fsx.readFileSync(path.join(repo, rel), 'utf8');
+        const iBlock = css.indexOf('[data-turn-process] { display: block !important');
+        const iFlex = css.indexOf('[data-turn-process="compacted"]');
+        assert.ok(iFlex > 0, rel + '：缺 compacted 展开态 flex 恢复块');
+        assert.ok(iBlock < 0 || iFlex > iBlock, rel + '：compacted flex 块必须排在 ① display:block 之后');
+        assert.match(css.slice(iFlex, iFlex + 120), /display:\s*flex\s*!important/, rel + '：必须 display:flex !important');
+    }
+});
+
 test('★ CSS 形状锁：accent 强调块必须带 !important 且排在 ⑭ 统一块之后（两份镜像同步）', () => {
     // 缺陷B回归钉：⑭ 统一图标块 color:var(--text-tertiary) !important 会压过
     // 无 !important 的 ⑧ accent 规则（层叠无条件败北），运行中活动行图标变灰。

@@ -49,7 +49,10 @@ export type RunEnv = {
 	modelValue: Ref<string>
 	thinkValue: Ref<string>
 	contextValue: Ref<string>
-	selectedSkill: Ref<string>
+	/** 已选技能 id 列表（内核 slash 目录名）。多选：PC 端 skill-chips 可同时挂多张卡，
+	 *  多个 id 依次前置成多段 "/id "（桌面 app-streaming.js 同构）；附件/连接器与技能互不排斥 */
+	selectedSkills: Ref<string[]>
+	/** 技能 chip 文案（输入框上方 tag）；由 syncSkillTag 按已选清单汇总，空选择=空串 */
 	attachTag: Ref<string>
 	connectorStates: Ref<Record<string, boolean>>
 	/** 设备真实技能清单（/web/settings/skills/installed，enabled!==false） */
@@ -80,6 +83,11 @@ export type RunEnv = {
 	/** 进入首页欢迎态：保留当前选择作为新会话继承值，后续设置不写回旧会话；
 	 *  resetWorkspace=true 时工作空间复位回全局「对话」区（新建对话默认未选择） */
 	beginNewSession: (resetWorkspace?: boolean) => void
+	/** 技能多选开关；返回切换后是否选中 */
+	toggleSkill: (id: string) => boolean
+	/** 发送受理后消费技能选择；失败回填用 restoreSelectedSkills */
+	clearSelectedSkills: () => void
+	restoreSelectedSkills: (ids: string[]) => void
 	toggleConnector: (name: string, onDone?: (on: boolean) => void) => boolean
 	refreshModels: (force?: boolean) => Promise<void>
 }
@@ -114,8 +122,19 @@ const permission: Ref<string> = ref<string>(PERMISSIONS[0].name)
 /** 权限写入在途代次：独立于模型 writeGeneration，异步 GET 回读不得覆盖用户刚切的档位；
  *  提交失败按代次回滚（晚到的旧失败不能回滚新选择） */
 let permissionWriteGen: number = 0
-const selectedSkill: Ref<string> = ref<string>('')
+const selectedSkills: Ref<string[]> = ref<string[]>([])
 const attachTag: Ref<string> = ref<string>('')
+
+/** 技能 chip 文案：按已选 id 从真实清单取展示名，顿号连接；无选择=空串（tag 隐藏）。
+ *  attachTag 只允许经此函数写入（选技能/回填/清空的唯一合法出口） */
+function syncSkillTag(): void {
+	const names: string[] = []
+	selectedSkills.value.forEach((id: string): void => {
+		const found: SkillOption | undefined = skills.value.find((s: SkillOption): boolean => s.id === id)
+		names.push(found != null ? found.name : id)
+	})
+	attachTag.value = names.length > 0 ? i18n.global.t('home.skillTag', { name: names.join(' · ') }) : ''
+}
 /** 键 = 连接器目录名 id（mcp/select 提交口径），值 = 本会话是否勾选 */
 const connectorStates: Ref<Record<string, boolean>> = ref<Record<string, boolean>>({})
 const skills: Ref<SkillOption[]> = ref<SkillOption[]>([])
@@ -169,10 +188,13 @@ function badgeOf(name: string): string {
 }
 
 /** 技能 slash 前缀（桌面 app-streaming.js 同构：多技能多段 "/<id> "，展示名不上 wire）。
- *  selectedSkill 存内核目录名 id；空选择返回空串。发送文本 = 前缀 + 用户正文。 */
+ *  selectedSkills 存内核目录名 id，按点选顺序拼接；空选择返回空串。发送文本 = 前缀 + 用户正文。 */
 export function skillPrefix(): string {
-	if (selectedSkill.value.length === 0) return ''
-	return '/' + selectedSkill.value + ' '
+	let prefix: string = ''
+	selectedSkills.value.forEach((id: string): void => {
+		prefix += '/' + id + ' '
+	})
+	return prefix
 }
 
 async function refreshSkills(): Promise<void> {
@@ -199,9 +221,13 @@ async function refreshSkills(): Promise<void> {
 			list.push({ id: id, name: display, desc: fieldString(item, 'description'), badge: badgeOf(display), color: '#6b5bd2' })
 		}
 		skills.value = list
-		// 已选技能被卸载/禁用：清掉悬空选择，避免发送 "/不存在" 前缀
-		if (selectedSkill.value.length > 0 && !list.some((s: SkillOption): boolean => s.id === selectedSkill.value)) {
-			selectedSkill.value = ''
+		// 已选技能被卸载/禁用：清掉悬空选择，避免发送 "/不存在" 前缀（多选逐项过滤）
+		const kept: string[] = selectedSkills.value.filter((id: string): boolean => {
+			return list.some((s: SkillOption): boolean => s.id === id)
+		})
+		if (kept.length !== selectedSkills.value.length) {
+			selectedSkills.value = kept
+			syncSkillTag()
 		}
 	} catch (_) {
 		// 离线/超时：保留旧清单（可能是短暂抖动），选择器空态由 UI 兜底
@@ -295,7 +321,7 @@ function submitConnectorSelection(onDone?: (on: boolean) => void, doneId?: strin
 		}
 		// 失败回滚到提交前状态（toggleConnector 已把 prev 存进 lastConnectorPrev）
 		connectorStates.value = lastConnectorPrev
-		uni.showToast({ title: t('request.operationFailed'), icon: 'none' })
+		console.warn('[useRunEnv] ' + (t('request.operationFailed')))
 	}
 	if (sid.length === 0) {
 		// 欢迎态本地暂存；createConversation 后经 inheritSelectionToSession 落盘
@@ -314,7 +340,7 @@ function submitConnectorSelection(onDone?: (on: boolean) => void, doneId?: strin
 				connectorSubmitGen = 0
 				connectorStates.value = lastConnectorPrev
 			}
-			uni.showToast({ title: t('home.connectors.readonly'), icon: 'none' })
+			console.warn('[useRunEnv] ' + (t('home.connectors.readonly')))
 			return
 		}
 		settle(kernelOk(body))
@@ -753,7 +779,8 @@ function ensureWatchers(): void {
 		connectors.value = []
 		connectorStates.value = {}
 		connectorSelectable.value = true
-		selectedSkill.value = ''
+		selectedSkills.value = []
+		attachTag.value = ''
 		welcomeConnectorPick = false
 		// 权限是会话级安全档位：换设备必须复位 default，等真实回读，绝不带旧设备的 full 档（P0）
 		permission.value = PERMISSIONS[0].name
@@ -872,7 +899,7 @@ export function useRunEnv(): RunEnv {
 			if (cur != null) {
 				sessionSelectionCache.set(cacheKey, { model: cur.model, think: cur.think, context: cur.context, permission: prev })
 			}
-			uni.showToast({ title: t('request.operationFailed'), icon: 'none' })
+			console.warn('[useRunEnv] ' + (t('request.operationFailed')))
 		}
 		const sid: string = boundSession.value
 		const cwd: string = boundRoot.value
@@ -948,19 +975,42 @@ export function useRunEnv(): RunEnv {
 
 	function setModelConfig(nextModel: string, nextThink: string, nextContext: string): void {
 		applyModelConfig(nextModel, nextThink, nextContext).catch((_err): void => {
-			uni.showToast({ title: t('chat.loadFailed'), icon: 'none' })
+			console.warn('[useRunEnv] ' + (t('chat.loadFailed')))
 		})
+	}
+
+	/** 技能多选开关：再点同一技能=取消（桌面 chips 的 × 同口径）。
+	 *  返回切换后的选中态；tag 文案同步刷新。发送链路受理后用 clearSelectedSkills 消费 */
+	function toggleSkill(id: string): boolean {
+		const next: string[] = selectedSkills.value.filter((x: string): boolean => x !== id)
+		const on: boolean = next.length === selectedSkills.value.length
+		if (on) next.push(id)
+		selectedSkills.value = next
+		syncSkillTag()
+		return on
+	}
+
+	/** 发送受理后清空技能选择（一次一消费，后续轮次不重复注入） */
+	function clearSelectedSkills(): void {
+		selectedSkills.value = []
+		attachTag.value = ''
+	}
+
+	/** 发送失败回填发送时刻的技能选择（链路抖动不能让用户白选） */
+	function restoreSelectedSkills(ids: string[]): void {
+		selectedSkills.value = ids
+		syncSkillTag()
 	}
 
 	function toggleConnector(id: string, onDone?: (on: boolean) => void): boolean {
 		if (!connectorSelectable.value) {
-			uni.showToast({ title: t('home.connectors.readonly'), icon: 'none' })
+			console.warn('[useRunEnv] ' + (t('home.connectors.readonly')))
 			return false
 		}
 		// 离线不落乐观态：提交必失败，先禁掉（UI 开关同步 disabled），避免「开了又弹回」
 		const devices = useDevices()
 		if (!devices.deviceOnline.value || !gworkSignedIn().value) {
-			uni.showToast({ title: t('chat.deviceOffline'), icon: 'none' })
+			console.warn('[useRunEnv] ' + (t('chat.deviceOffline')))
 			return connectorStates.value[id] ?? false
 		}
 		const prev: Record<string, boolean> = {}
@@ -989,7 +1039,7 @@ export function useRunEnv(): RunEnv {
 		modelValue: selectedModelId,
 		thinkValue,
 		contextValue,
-		selectedSkill,
+		selectedSkills,
 		attachTag,
 		connectorStates,
 		skills,
@@ -1001,6 +1051,9 @@ export function useRunEnv(): RunEnv {
 		thinkLevels,
 		thinkSelectable,
 		contextWindows,
+		toggleSkill,
+		clearSelectedSkills,
+		restoreSelectedSkills,
 		setDevice,
 		setWorkspace,
 		setPermission,

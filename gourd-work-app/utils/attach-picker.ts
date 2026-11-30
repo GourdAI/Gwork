@@ -28,8 +28,10 @@ function t(key: string): string {
 	return i18n.global.t(key)
 }
 
-function toast(title: string): void {
-	uni.showToast({ title: title, icon: 'none' })
+/** 【2026-11-30 用户明令】移动端不再有任何 toast 弹层：所有失败一律静默，只留 console 日志。
+ *  收集失败的附件直接跳过（界面反馈 = 待发送列里没有出现该条）。 */
+function note(message: string): void {
+	console.warn('[attach-picker] ' + message)
 }
 
 /** base64 解码后字节数（去 padding 精确折算） */
@@ -109,11 +111,11 @@ function compress(path: string): Promise<string | null> {
 	})
 }
 
-/** 校验并收编一条附件；超限 toast + 返回 null（调用方跳过该条）。
+/** 校验并收编一条附件；超限静默拒绝 + 返回 null（调用方跳过该条，日志见 console）。
  *  existing 必须传「回填时刻的当前已选」而不是选择开始时的快照。 */
 async function collect(path: string, declared: string, existing: PendingAttachment[]): Promise<PendingAttachment | null> {
 	if (existing.length >= ATTACH_MAX_COUNT) {
-		toast(t('home.plus.tooMany'))
+		note("too many attachments (max 10)")
 		return null
 	}
 	const isImage: boolean = declared === 'image' || isImagePath(path)
@@ -126,24 +128,24 @@ async function collect(path: string, declared: string, existing: PendingAttachme
 			compressed = true
 		} else if (isHeicPath(path)) {
 			// HEIC 压缩失败 = 设备不支持转码：原图直传模型解不了，明确拒绝
-			toast(t('home.plus.heicUnsupported'))
+			note("HEIC cannot be converted on this device")
 			return null
 		}
 	}
 	const b64: string = await readBase64(finalPath)
 	if (b64.length === 0) {
-		toast(t('home.plus.readFailed'))
+		note("failed to read file")
 		return null
 	}
 	const bytes: number = base64Bytes(b64)
 	if (bytes > ATTACH_MAX_ITEM_BYTES) {
-		toast(t('home.plus.tooBig'))
+		note("attachment over 4MB")
 		return null
 	}
 	let total: number = bytes
 	existing.forEach((a: PendingAttachment): void => { total += a.bytes })
 	if (total > ATTACH_MAX_TOTAL_BYTES) {
-		toast(t('home.plus.totalTooBig'))
+		note("attachments exceed 9MB total")
 		return null
 	}
 	return {
@@ -161,7 +163,7 @@ async function collect(path: string, declared: string, existing: PendingAttachme
 function beginPick(existing: PendingAttachment[]): boolean {
 	if (picking) return false
 	if (existing.length >= ATTACH_MAX_COUNT) {
-		toast(t('home.plus.tooMany'))
+		note("too many attachments (max 10)")
 		return false
 	}
 	picking = true
@@ -172,7 +174,19 @@ function releasePicker(): void {
 	picking = false
 }
 
-/** 拍照：拍一张 → 压缩 → base64。用户取消静默返回；权限被拒明确提示。 */
+/** uni-app x 媒体 API 统一错误码（ChooseImageFail / ChooseMediaFail 共用）：
+ *  1101001 = 用户取消。取消不是错误，一律静默返回。
+ *  【2026-11-30 真因】旧实现只靠 errMsg 含 'cancel' 判取消——Android 端取消/相机异常的
+ *  errMsg 措辞并不保证含 cancel，用户「没拍照直接返回」却落到权限被拒分支弹
+ *  「未获得相机/相册权限」toast。按 errCode 判才可靠，errMsg 只作兜底。 */
+function isUserCancel(err: any): boolean {
+	const code: number = Number((err as UTSJSONObject)['errCode'] ?? -1)
+	if (code === 1101001) return true
+	const msg: string = (((err as UTSJSONObject)['errMsg'] ?? '') as string).toLowerCase()
+	return msg.indexOf('cancel') >= 0
+}
+
+/** 拍照：拍一张 → 压缩 → base64。用户取消静默返回；其余失败同样静默（只记日志）。 */
 export function pickCamera(existing: PendingAttachment[]): Promise<PendingAttachment | null> {
 	return new Promise<PendingAttachment | null>((resolve): void => {
 		if (!beginPick(existing)) { resolve(null); return }
@@ -188,21 +202,20 @@ export function pickCamera(existing: PendingAttachment[]): Promise<PendingAttach
 						resolve(item)
 					}, (): void => {
 						releasePicker()
-						toast(t('home.plus.readFailed'))
+						note("failed to read file")
 						resolve(null)
 					})
 				},
 				fail: (err): void => {
 					releasePicker()
-					// 用户主动取消静默；权限被拒/相机不可用必须让用户知道为什么没反应
-					const msg: string = err.errMsg.toLowerCase()
-					if (msg.indexOf('cancel') < 0) toast(t('home.msg.permDenied'))
+					// 取消静默；权限被拒/相机不可用也只记日志，不弹任何东西（用户明令：移动端无 toast）
+					if (!isUserCancel(err)) note('camera fail: ' + JSON.stringify(err))
 					resolve(null)
 				}
 			})
 		} catch (_) {
 			releasePicker()
-			toast(t('home.plus.readFailed'))
+			note("failed to read file")
 			resolve(null)
 		}
 	})
@@ -217,6 +230,11 @@ export function pickAlbum(existing: PendingAttachment[]): Promise<PendingAttachm
 			uni.chooseImage({
 				count: Math.min(room, 9),
 				sourceType: ['album'],
+				// Android 走系统相册选择器（4.41+）：不需要存储权限、不产生 cache 临时文件，
+				// 与 iOS/HarmonyOS 行为一致；取消同样按 errCode 1101001 静默
+				// #ifdef APP-ANDROID
+				albumMode: 'system',
+				// #endif
 				success: (res): void => {
 					const paths: string[] = res.tempFilePaths
 					const out: PendingAttachment[] = []
@@ -232,14 +250,14 @@ export function pickAlbum(existing: PendingAttachment[]): Promise<PendingAttachm
 				},
 				fail: (err): void => {
 					releasePicker()
-					const msg: string = err.errMsg.toLowerCase()
-					if (msg.indexOf('cancel') < 0) toast(t('home.msg.permDenied'))
+					// 取消静默；权限被拒等其余失败只记日志，不弹任何东西
+					if (!isUserCancel(err)) note('album fail: ' + JSON.stringify(err))
 					resolve([])
 				}
 			})
 		} catch (_) {
 			releasePicker()
-			toast(t('home.plus.readFailed'))
+			note("failed to read file")
 			resolve([])
 		}
 	})
@@ -275,14 +293,13 @@ export function pickFile(existing: PendingAttachment[]): Promise<PendingAttachme
 				},
 				fail: (err): void => {
 					releasePicker()
-					const msg: string = err.errMsg.toLowerCase()
-					if (msg.indexOf('cancel') < 0) toast(t('home.plus.readFailed'))
+					if (!isUserCancel(err)) note('file fail: ' + JSON.stringify(err))
 					resolve([])
 				}
 			})
 		} catch (_) {
 			releasePicker()
-			toast(t('home.plus.unsupported'))
+			note("file picker unsupported on this platform")
 			resolve([])
 		}
 	})
@@ -303,6 +320,6 @@ export function mergeAttachments(current: PendingAttachment[], picked: PendingAt
 		out.push(a)
 		total += a.bytes
 	})
-	if (rejected) toast(t('home.plus.totalTooBig'))
+	if (rejected) note("attachments exceed 9MB total")
 	return out
 }

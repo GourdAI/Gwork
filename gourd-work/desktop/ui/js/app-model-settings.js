@@ -97,19 +97,24 @@
             }
         });
         $('#msOfficialRefreshBtn').on('click', function () {
+            var $btn = $(this);
+            // 进行中禁止重复点击（与「拉取」按钮同口径）
+            if ($btn.prop('disabled')) return;
+            setOfficialRefreshBtnBusy(true);
+            function done() { setOfficialRefreshBtnBusy(false); }
             var ipc = window.__GOURD_IPC__;
             if (ipc && typeof ipc.authOfficialRefresh === 'function') {
                 // 壳内：强制重取一次用户 key + 官方模型列表。失败时保留内核
                 // 里的旧缓存，只重绘状态即可，绝不清成「未登录」。
                 ipc.authOfficialRefresh()
-                    .then(function () { loadOfficialState(); refreshModelsEverywhere(); })
-                    .catch(function () { loadOfficialState(); refreshModelsEverywhere(); });
+                    .then(function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); })
+                    .catch(function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); });
             } else {
                 // 无壳环境（浏览器直连内核）：至少把内核内存缓存重绘一遍
                 $.ajax({
                     url: '/web/settings/official/refresh', method: 'POST',
-                    success: function () { loadOfficialState(); refreshModelsEverywhere(); },
-                    error: function () { loadOfficialState(); refreshModelsEverywhere(); }
+                    success: function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); },
+                    error: function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); }
                 });
             }
         });
@@ -1128,7 +1133,7 @@
         var stdVal = provider ? (provider.standard || DEFAULT_STANDARD) : DEFAULT_STANDARD;
         $('input[name="msProviderStandard"]').prop('checked', false)
             .filter('[value="' + stdVal + '"]').prop('checked', true);
-        $('#msProviderApiUrl').val(provider ? provider.apiUrl : 'https://www.gourd-ai.cn');
+        $('#msProviderApiUrl').val(provider ? provider.apiUrl : 'https://www.gourdwork.com');
         // 密钥不回显到输入框：后端返回的 provider.apiKey 是脱敏值（如 sk-a****wxyz），
         // 一旦进入输入框就会被即时保存当成真实密钥写回，污染配置。改用 placeholder 提示「已配置」，
         // 输入框保持空；用户真正输入过才提交 apiKey（见 persistProvider）
@@ -1298,6 +1303,20 @@
             .prop('disabled', !!busy)
             .toggleClass('is-loading', !!busy)
             .html(busy ? FETCH_BTN_SPINNER : FETCH_BTN_ICON);
+    }
+
+    /* ===== 官方「刷新模型」按钮的忙碌态 =====
+     * 改前点击后按钮毫无变化：请求在后台跑，界面静止不动，用户「不知道到底有没有触发」，
+     * 只能反复点。与「拉取」按钮同口径——进行中图标旋转 + 强调色实底 + 禁用，
+     * 完成后（成功或失败都）复原空闲图标。图标 SVG 与 model-settings.html 静态节点保持一致。 */
+    var OFFICIAL_REFRESH_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><polyline points="21 3 21 9 15 9"/></svg>';
+    var OFFICIAL_REFRESH_SPINNER = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="animation:spin 1s linear infinite"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+
+    function setOfficialRefreshBtnBusy(busy) {
+        $('#msOfficialRefreshBtn')
+            .prop('disabled', !!busy)
+            .toggleClass('is-loading', !!busy)
+            .html(busy ? OFFICIAL_REFRESH_SPINNER : OFFICIAL_REFRESH_ICON);
     }
 
     function showFetchFailure(res) {

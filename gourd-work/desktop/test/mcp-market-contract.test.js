@@ -1186,6 +1186,10 @@ test('㉗ 授权徽标别名归一 + 详情扁平 authType（静态接线护栏�
       v.tag + ': 扫码徽标 class 已删，不得复活');
     /* 后端 normalize 兼容扁平 authType，详情只读嵌套会「卡片有徽标、详情无」。 */
     assert.match(js, /cfg\.authType/, v.tag + ': detailAuthKind 未兼容扁平 authType');
+    /* 连接器二级导航数量徽标已退役（用户拍板「连接器不要显示数量」）：
+     * market 不得再直写 #mcpMarketTotal（否则宿主不接管时数字复活）。 */
+    assert.ok(!/getElementById\('mcpMarketTotal'\)/.test(js),
+      v.tag + ': 连接器数量徽标已退役，不得再直写 #mcpMarketTotal');
     /* 分类请求必须带 source（三个源的分类表完全不同：魔搭 kebab key /
      * 腾讯数字 id / Smithery 无分类）。SolonCode 集成轮由「不得带」反转为「必须带」。 */
     assert.match(js, /API\.categories[^\n]*source=/,

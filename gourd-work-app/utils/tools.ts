@@ -1,9 +1,11 @@
 import { i18n } from '@/locale/i18n.ts'
 import type { ApiBody, ApiError } from '@/utils/request.ts'
 
-/** 统一的 toast 入口：图标固定为 none，原生 error 图标会截断长文案 */
+/** 【2026-11-30 用户明令】移动端不再有任何 toast 弹层。
+ *  原 showToast 统一入口改为只写 console 日志，保留签名是为了让存量调用方零改动
+ *  （request.ts 等经此报错），真正上屏的提示一律走行内（表单 hint / 卡片 submitError / 消息 meta）。 */
 export function showToast(title: string): void {
-	uni.showToast({ title, icon: 'none' })
+	console.warn('[toast-suppressed] ' + title)
 }
 
 /** 把任意 catch 到的错误转成可展示的一句话，页面弹窗或显示都用它 */

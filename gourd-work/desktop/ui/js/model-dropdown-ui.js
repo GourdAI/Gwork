@@ -3,7 +3,7 @@
  * 供三处选择器复用（聊天页 app-history.js / 定时任务 app-automation.js / ACP 设置 app-settings-acp.js）：
  *   - searchHtml()      : 吸顶搜索框骨架（带 data-i18n-placeholder，语言切换自动跟随）
  *   - render()          : 统一渲染分组 + 折叠 wrapper + 条目 + 空态，返回命中信息
- *   - toSegments()      : 把 ModelListOrder.buildEntries 的扁平 entries 折成分段（保序，不聚合）
+ *   - toSegments()      : 把 ModelListOrder.buildEntries 的扁平 entries 折成分段（按分组键归并，同渠道不相邻也只出一个标题）
  *   - 折叠态            : localStorage 持久化，按 provider 记录「用户显式操作」；未操作过的组走默认策略
  *   - scrollToActive()  : 打开下拉时把滚动定位到当前选中模型（居中；项不可见时安全降级）
  *
@@ -124,20 +124,51 @@
 
     /**
      * 把 ModelListOrder.buildEntries() 的扁平结果折成分段。
-     * 严格保序、不做跨段聚合：同一 provider 交错出现时仍是多段（与既有不变式一致）。
+     * 按「分组键」归并：同一渠道的模型即使被其它渠道隔开，也归入同一个标题下
+     * （组的位置 = 该渠道首次出现处，组内保持接口顺序）。
+     *
+     * 【为什么不再要求相邻】改前严格按相邻分段，设计前提是「同一 provider 不会
+     * 交错出现」。但内核 settings.models 是 IndexMap，顺序 = settings.json 物理
+     * 顺序；「同步模型」对已存在的条目原地更新、不挪位，后来添加的渠道模型会
+     * 追加在尾部。于是先加渠道 A、再加 B、最后给 A 同步新模型时，列表就变成
+     * A…B…A…，下拉里渲染出两个同名标题（用户看到「Aionly 209 / Aionly 10」）。
+     * 11-10 曾想用 providerId 主键解决，但 Rust 内核 ModelConfig 没有该字段、
+     * /web/chat/models 也不下发，分组键实际恒为 provider 名称——问题从未消失。
+     *
+     * 归并后的 groupCount 以渠道数计（影响默认折叠策略），计数 = 该渠道全部可见
+     * 模型数，不再是「这一段」的数量。
+     *
+     * @param entries [{type:'provider',provider,key} | {type:'model',model}]
+     * @return [{provider, key, models}]  按渠道首次出现顺序
      */
     function toSegments(entries) {
         var segments = [];
+        var byKey = {};
         for (var i = 0; i < (entries || []).length; i++) {
             var entry = entries[i];
             if (!entry) continue;
+            var ekey;
             if (entry.type === 'provider') {
-                segments.push({ provider: entry.provider || '', models: [] });
+                ekey = entry.key != null ? String(entry.key) : (entry.provider || '');
+                // 已有同键组：只合并、不新建标题（位置与展示名沿用首次出现处）
+                if (byKey[ekey] !== undefined) continue;
+                byKey[ekey] = segments.length;
+                segments.push({ provider: entry.provider || '', key: ekey, models: [] });
                 continue;
             }
             if (entry.type === 'model') {
-                if (!segments.length) segments.push({ provider: (entry.model && entry.model.provider) || '', models: [] });
-                segments[segments.length - 1].models.push(entry.model);
+                var m = entry.model;
+                // 与 ModelListOrder.groupKeyOf 同口径：模型 key 优先 providerId，缺失退回 provider 名。
+                // 归属以模型自身的 key 为准，而不是「最近一个标题」——标题缺失/错位时
+                // 条目不会被塞进上一个渠道的组里。
+                var mid = m && m.providerId;
+                ekey = (mid !== null && mid !== undefined && String(mid) !== '') ? String(mid) : String((m && m.provider) || '');
+                if (byKey[ekey] === undefined) {
+                    // 没有标题前导的孤立模型：以其 provider 命名新组
+                    byKey[ekey] = segments.length;
+                    segments.push({ provider: (m && m.provider) || '', key: ekey, models: [] });
+                }
+                segments[byKey[ekey]].models.push(m);
             }
         }
         return segments;

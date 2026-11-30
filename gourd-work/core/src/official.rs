@@ -38,51 +38,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// 虚拟服务商条目的固定名称。C 节要求 providers 读写端点统一识别它。
 pub const OFFICIAL_PROVIDER_NAME: &str = "GWork 官方";
 
-/// 竞速探测的候选站点：同一套 new-api 实例的多站点反代（实测两站的
-/// `/api/status` 返回同一个 `start_time` / `system_name` / `setup`）。
+/// 官方唯一站点（2026-12 用户决策：后续只保留一个官网 gourdwork.com，
+/// 国内站 `www.gourd-ai.cn` 已下线，不再做双站竞速探测）。
 /// 用户口径：「模型调用的 API 地址和别的 API 地址只有后缀名是不同的」——
 /// 同一 host 下账号链路走 `{host}/api/...`，模型链路走 `{host}/v1/...`。
-pub const OFFICIAL_HOST_CN: &str = "https://www.gourd-ai.cn";
-pub const OFFICIAL_HOST_INTL: &str = "https://www.gourdwork.com";
-pub const OFFICIAL_HOSTS: &[&str] = &[OFFICIAL_HOST_CN, OFFICIAL_HOST_INTL];
-/// 探测前 / 两个站点都探测失败时的回落 host。
-pub const DEFAULT_OFFICIAL_HOST: &str = OFFICIAL_HOST_INTL;
-/// 默认站的 relay base（带 `/v1`），即未探测/探测失败时 [`base_url`] 的值。
-/// 保留为常量主要是给单测当「默认期望值」以及给不关心选路的调用方一个
-/// 稳定字面量；生产链路一律用运行时 [`base_url`] / [`host`]，不要用它。
+pub const OFFICIAL_HOST: &str = "https://www.gourdwork.com";
+/// 模型 relay 的 base（带 `/v1`）。
 pub const OFFICIAL_BASE_URL: &str = "https://www.gourdwork.com/v1";
 
-/// 【运行时选中站点】由桌面壳在启动竞速探测成功后写入。
-///
-/// 之所以不是编译期常量：站点是「按当前网络环境选最优」的，模型调用
-/// (`LlmClient`) 必须把 key 发到**当次选中**的那个 host。这个值决定凭据的
-/// 目的地，因此 [`set_selected_host`] 只接受 [`OFFICIAL_HOSTS`] 白名单里的
-/// https 地址，任意写入会被拒，杜绝「改写配置把用户 key 发到第三方」。
-static SELECTED_HOST: OnceLock<RwLock<String>> = OnceLock::new();
-
-fn host_slot() -> &'static RwLock<String> {
-    SELECTED_HOST.get_or_init(|| RwLock::new(DEFAULT_OFFICIAL_HOST.to_string()))
-}
-
-/// 壳在竞速探测胜出后调用。返回 false 表示非白名单地址（拒绝写入）。
-pub fn set_selected_host(host: &str) -> bool {
-    let h = host.trim().trim_end_matches('/');
-    if !OFFICIAL_HOSTS.iter().any(|candidate| *candidate == h) {
-        return false;
-    }
-    match host_slot().write() {
-        Ok(mut guard) => *guard = h.to_string(),
-        Err(poisoned) => *poisoned.into_inner() = h.to_string(),
-    }
-    true
-}
-
-/// 当前选中的 host（无 `/v1`）；未探测/探测失败时回落默认站。
-pub fn host() -> String {
-    match host_slot().read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
+/// 官方 host（无 `/v1`）。单一编译期常量，不再有运行时选路：模型调用
+/// (`LlmClient`)、账号链路与取 key 都固定发往这一个 host，任何配置都改不了
+/// 用户 key 的目的地。
+pub fn host() -> &'static str {
+    OFFICIAL_HOST
 }
 
 /// 模型 relay 的 base（带 `/v1`）。`Dialect::OpenAiChat` 会据此拼出
@@ -90,7 +58,7 @@ pub fn host() -> String {
 /// [`host`] + 自己的后缀拼接，两处各拼一次，**不会**出现 `/v1/v1/...`。
 /// 官方源不是可配置自定义地址（契约 C/D 节）。
 pub fn base_url() -> String {
-    format!("{}/v1", host().trim_end_matches('/'))
+    OFFICIAL_BASE_URL.to_string()
 }
 
 /// 两次 auth failure 触发重取之间的最小间隔（秒）。重取本身要发网络请求，
@@ -436,12 +404,10 @@ pub fn models() -> Vec<OfficialModel> {
     get().map(|c| c.models).unwrap_or_default()
 }
 
-/// 不含凭据的状态字段（供 HTTP 端点使用）。`baseUrl` 在已登录时取壳写入
-/// 的 relay 地址，未登录时回落固定常量；任何情况下都不返回 key。
-/// 不含凭据的状态字段（供 HTTP 端点使用）。`baseUrl` 一律取运行时选中站点
-/// 的 relay base（编译期默认站 + 竞速探测结果），任何情况下都不返回 key；
-/// 壳写入的 `c.base_url` 只作内部记录，绝不透出给 WebView —— 否则一个被
-/// 改写过的配置就能诱导 UI 把凭据发到第三方 host。
+/// 不含凭据的状态字段（供 HTTP 端点使用）。`baseUrl` 一律取编译期固定的官方
+/// relay base，任何情况下都不返回 key；壳写入的 `c.base_url` 只作内部记录，
+/// 绝不透出给 WebView —— 否则一个被改写过的配置就能诱导 UI 把凭据发到
+/// 第三方 host。
 pub fn status() -> (bool, String, usize, String) {
     let base_url = base_url();
     match get() {
@@ -463,12 +429,6 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 单测把运行时选中站点复位到默认站，避免跨测试漂移（生产不受影响）。
-#[cfg(test)]
-pub(crate) fn reset_host_for_test() {
-    let _ = set_selected_host(DEFAULT_OFFICIAL_HOST);
-}
-
 #[cfg(test)]
 fn fixture(key: &str) -> OfficialCredential {
     OfficialCredential {
@@ -488,32 +448,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// 竞速选中的 host 决定进程内存里的用户 key 发往哪里：白名单之外一律拒绝。
+    /// 官方只有一个站点：host 决定进程内存里的用户 key 发往哪里，必须是
+    /// https、无尾斜杠、且与 relay base 一致，绝不出现 /v1/v1。
     #[test]
-    fn selected_host_is_allowlisted_and_drives_base_url() {
-        let _guard = test_lock();
-        reset_host_for_test();
-        assert_eq!(host(), DEFAULT_OFFICIAL_HOST);
+    fn official_host_is_single_fixed_and_https() {
+        assert_eq!(host(), "https://www.gourdwork.com");
+        assert!(OFFICIAL_HOST.starts_with("https://") && !OFFICIAL_HOST.ends_with('/'));
         assert_eq!(base_url(), OFFICIAL_BASE_URL);
-        assert!(set_selected_host(OFFICIAL_HOST_CN));
-        assert_eq!(host(), OFFICIAL_HOST_CN);
-        assert_eq!(base_url(), format!("{}/v1", OFFICIAL_HOST_CN));
-        // 尾斜杠归一化后仍须命中白名单。
-        assert!(set_selected_host(&format!("{}/", OFFICIAL_HOST_INTL)));
-        assert_eq!(host(), OFFICIAL_HOST_INTL);
-        // 任意第三方 / http 明文 / 子域伪装都必须被拒，且不改变当前选中值。
-        for evil in [
-            "https://attacker.example",
-            "http://www.gourd-ai.cn",
-            "https://www.gourd-ai.cn.evil.com",
-            "https://api.gourdwork.com",
-        ] {
-            assert!(!set_selected_host(evil), "must reject {evil}");
-            assert_eq!(host(), OFFICIAL_HOST_INTL, "rejected host must not leak in");
-        }
+        assert_eq!(base_url(), format!("{}/v1", host()));
         // 账号 /api 与模型 /v1 只差后缀，绝不出现 /v1/v1。
         assert!(!base_url().contains("/v1/v1"));
-        reset_host_for_test();
+        // 国内旧站已下线，绝不能再出现在官方地址里。
+        assert!(!OFFICIAL_HOST.contains("gourd-ai.cn"));
     }
 
     /// 同一凭据形态：裸 key、sk-key、Bearer 都得能被脱敏/审计统一识别。

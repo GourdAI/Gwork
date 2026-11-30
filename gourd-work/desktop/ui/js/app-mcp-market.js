@@ -422,14 +422,10 @@
 
   function syncChrome() {
     if (!state.root) return;
-    /* 总数经宿主统一登记（app-skills.js _mcpMarketReportTotal）：tab 重建时
-     * 徽标 span 是新节点，宿主记住最近值即时回填，不再闪空。独立嵌入
-     * （无宿主回调）时退回直写。 */
+    /* 二级导航上的总数徽标已退役（用户拍板「连接器不要显示数量」）。
+     * 宿主回调仍在（空实现），这里不再读 DOM、不再回填任何数字。 */
     if (typeof window._mcpMarketReportTotal === 'function') {
       window._mcpMarketReportTotal(state.total);
-    } else {
-      var totalEl = document.getElementById('mcpMarketTotal');
-      if (totalEl) totalEl.textContent = state.total ? String(state.total) : '';
     }
     var sentinel = document.getElementById('mcpMarketSentinel');
     if (sentinel) {

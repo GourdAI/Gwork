@@ -72,14 +72,14 @@ export async function refreshDevices(): Promise<void> {
 		const stored: DeviceOption | null = deviceOf(activeDeviceId.value)
 		if (stored == null) {
 			const firstOnline: DeviceOption | undefined = devices.value.find((item: DeviceOption): boolean => item.online)
-			activeDeviceId.value = firstOnline != null ? firstOnline.deviceId : ''
+			const nextId: string = firstOnline != null ? firstOnline.deviceId : ''
+			// 【2026-11-28】只有选中的设备真的换了才断链，且 disconnect 先于赋值：
+			// watch 是异步 (flush:'pre')，先赋值再同步 disconnect 会让 watch 回调里起的
+			// connect 撞上 manualClose。这是正确的顺序，但不是「登录后侧栏空」的病因。
+			if (nextId !== prevId) disconnect()
+			activeDeviceId.value = nextId
 			persistActive()
 			setLinkTarget(activeDeviceId.value)
-			// 只有「选中的设备真的换了」才断链。旧实现这里无条件 disconnect()：
-			// 后台设备清单存在短暂滞后（设备刚上线、或 online 字段偶发 false）时，
-			// deviceOf() 取不到就把 activeDeviceId 清空并断链，正在发送的消息
-			// 立刻拿到「设备连接已断开」——设备明明在线，用户看到的就是这个提示。
-			if (activeDeviceId.value !== prevId) disconnect()
 		}
 	} catch (err: any) {
 		loadError.value = err instanceof Error ? err.message : i18n.global.t('chat.loadFailed')

@@ -73,9 +73,9 @@
 			<rice-search v-if="skillsSearchActive" v-model="skillQuery" class="app-plus__search" shape="round"
 				:placeholder="t('home.skills.search')" :placeholder-style="placeholderStyle" :clearable="true"
 				:focus="searchFocused" @focus="searchFocused = true" @blur="searchFocused = false"></rice-search>
-			<view v-for="item in filteredSkills" :key="item.id" class="app-plus__skill"
-				:class="item.id === selectedSkill ? 'app-plus__skill--on' : ''">
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="emit('select-skill', item.id)">
+			<view class="app-plus__skill" v-for="item in filteredSkills" :key="item.id"
+				:class="isSkillOn(item.id) ? 'app-plus__skill--on' : ''">
+				<rice-cell :border="false" center :custom-style="cellStyle" @click="onSkillRow(item)">
 					<template #leftIcon>
 						<rice-tag :text="item.badge" :color="item.color" text-size="16px" :custom-style="badgeStyle"></rice-tag>
 					</template>
@@ -86,13 +86,19 @@
 						</view>
 					</template>
 					<template #rightIcon>
-						<view v-if="item.id === selectedSkill" class="app-plus__skill-check">
+						<!-- 多选对勾（PC skill-chip 可挂多张）：点行切换，不关闭弹层，可连选 -->
+						<view v-if="isSkillOn(item.id)" class="app-plus__skill-check">
 							<rice-icon name="checked" size="16px" color="var(--color-primary)"></rice-icon>
 						</view>
 					</template>
 				</rice-cell>
 			</view>
 			<text v-if="filteredSkills.length === 0" class="app-plus__empty">{{ t('home.skills.empty') }}</text>
+			<!-- 多选不自动关闭：底部「完成」收口（对齐连接器页的开关式多选） -->
+			<view class="app-plus__done">
+				<rice-button type="primary" size="small" shape="round" width="100%" :text="t('home.plus.done')"
+					:custom-style="doneStyle" @click="emit('close')"></rice-button>
+			</view>
 		</view>
 
 		<view v-else>
@@ -152,13 +158,14 @@
 
 	const props = defineProps<{
 		visible: boolean
-		selectedSkill: string
-		connectorStates: Record<string, boolean>
-	}>()
+	/** 已选技能 id（多选，与 PC skill-chips 同口径）；点行切换，宿主经 toggle-skill 回写 */
+	selectedSkills: string[]
+	connectorStates: Record<string, boolean>
+}>()
 
 	const emit = defineEmits<{
 		(e: 'close'): void
-		(e: 'select-skill', id: string): void
+		(e: 'toggle-skill', id: string): void
 		(e: 'toggle-connector', id: string): void
 		(e: 'attach', kind: string): void
 	}>()
@@ -174,10 +181,18 @@
 		if (!connectorSelectable.value || !deviceOnline.value) return
 		emit('toggle-connector', id)
 	}
+	function isSkillOn(id: string): boolean {
+		return props.selectedSkills.indexOf(id) >= 0
+	}
+	function onSkillRow(item: SkillOption): void {
+		emit('toggle-skill', item.id)
+	}
+	// 主页摘要：已选 0=「选择」，1=名称，多选=「已选 n 个」（与连接器摘要同口径）
 	const selectedSkillLabel: ComputedRef<string> = computed<string>((): string => {
-		if (props.selectedSkill.length === 0) return t('home.plus.select')
-		const found: SkillOption | undefined = env.skills.value.find((s: SkillOption): boolean => s.id === props.selectedSkill)
-		return found != null ? found.name : props.selectedSkill
+		const picked: SkillOption[] = env.skills.value.filter((s: SkillOption): boolean => isSkillOn(s.id))
+		if (picked.length === 0) return t('home.plus.select')
+		if (picked.length === 1) return picked[0].name
+		return t('home.plus.picked', { n: picked.length.toString() })
 	})
 	const connectorSummary: ComputedRef<string> = computed<string>((): string => {
 		let n = 0
@@ -213,6 +228,10 @@
 		height: '40px',
 		'border-radius': '12px',
 		'margin-right': '12px'
+	}
+	// 技能页底部「完成」：主色按钮撑满一行（多选不自动关闭，需明确收口）
+	const doneStyle: UTSJSONObject = {
+		height: '40px'
 	}
 	const filteredSkills: ComputedRef<SkillOption[]> = computed<SkillOption[]>((): SkillOption[] => {
 		const keyword: string = skillQuery.value.trim().toLowerCase()
@@ -308,7 +327,7 @@
 			border-radius: 16px;
 			background-color: var(--color-bg-card);
 			// 描边对齐 PC .attachment-item-file 的 1px --border-color：暗色下卡片底
-			// (#1c1c20) 与弹层底 (#17171a) 仅差 5 个灰阶，无描边时磁贴近乎隐形
+			// (#17171a) 与弹层底 (#121212) 仅差 5 个灰阶，无描边时磁贴近乎隐形
 			border-width: 1px;
 			border-style: solid;
 			border-color: var(--color-border);
@@ -434,6 +453,11 @@
 
 		&__skill-check {
 			margin-left: 12px;
+		}
+
+		&__done {
+			margin-top: 6px;
+			margin-bottom: 10px;
 		}
 
 		&__conn {

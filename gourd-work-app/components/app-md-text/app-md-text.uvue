@@ -25,9 +25,22 @@
 					 border-radius/padding 静默失效，长行折行前文本可能溢出圆角边界。
 					 代码文本用原生 text 节点（等宽字体 + 显式行距，行间不粘连）。 -->
 				<view v-if="seg.kind === 'code'" class="app-md-text__code">
+					<!-- HTML 整页代码块：预览入口（借鉴 loopra 消息内直渲；vapor
+						 rich-text 不支持 SVG/脚本，由系统 web-view 预览页承载） -->
+					<view v-if="seg.preview" class="app-md-text__pv" @click="openHtmlPreview(seg.inner, '')">
+						<text class="app-md-text__pv-tx">{{ t('chat.htmlPreview.open') }}</text>
+					</view>
 					<text class="app-md-text__code-text" :user-select="true">{{ seg.inner }}</text>
 				</view>
-				<!-- 引用块：左竖线 + 缩进原生容器；内部语义 HTML 仍走样式管道 + rich-text。
+				<!-- 分隔线：原生 view 画 1px 线（PC .md-content hr = border-top:1px solid
+				 var(--border-color); margin:14px 0）。
+				 【codereview 缺陷 B · 2026-11-28】此前 hr 留在 rich-text 里且边框置 0 宽
+				 （rich-text HTML 禁止携带边框色）——「什么都不画」，正文里的 --- 消失。
+				 几何与色都落原生 view：上下间隙各补 7px，与分段容器的 7px 单边
+				 margin 叠成 14/14，对齐 PC。色走 theme.scss 的 --color-border（亮 #e4e4e7 /
+				 暗 #27272a，与桌面端 --border-color 同源）。 -->
+			<view v-else-if="seg.kind === 'hr'" class="app-md-text__hr"></view>
+			<!-- 引用块：左竖线 + 缩进原生容器；内部语义 HTML 仍走样式管道 + rich-text。
 					 引用内若含围栏代码（剥壳后 <pre> 混在内部 HTML 里），rich-text 渲染
 					 不出几何——按 <pre> 边界拆子段，代码子段走同款原生容器。 -->
 				<view v-else-if="seg.kind === 'quote'" class="app-md-text__quote">
@@ -36,6 +49,9 @@
 						<!-- splitParts 已注样式（memo 内统一 prepareMdHtml），此处不得再套 prepareRich（双重注入） -->
 						<template v-for="(part, pi) in splitParts(seg.html)" :key="seg.key + '-q' + pi.toString()">
 							<view v-if="part.kind === 'code'" class="app-md-text__code app-md-text__seg-gap">
+								<view v-if="isHtmlPart(part)" class="app-md-text__pv" @click="openHtmlPreview(part.inner, '')">
+									<text class="app-md-text__pv-tx">{{ t('chat.htmlPreview.open') }}</text>
+								</view>
 								<text class="app-md-text__code-text" :user-select="true">{{ part.inner }}</text>
 							</view>
 							<rich-text v-else class="app-md-text__rich app-md-text__quote-rich" :style="quoteRichStyle"
@@ -51,6 +67,9 @@
 				<template v-else-if="seg.html.indexOf('<pre') >= 0">
 					<template v-for="(part, pi) in splitParts(seg.html)" :key="seg.key + '-m' + pi.toString()">
 						<view v-if="part.kind === 'code'" class="app-md-text__code app-md-text__seg-gap">
+							<view v-if="isHtmlPart(part)" class="app-md-text__pv" @click="openHtmlPreview(part.inner, '')">
+								<text class="app-md-text__pv-tx">{{ t('chat.htmlPreview.open') }}</text>
+							</view>
 							<text class="app-md-text__code-text" :user-select="true">{{ part.inner }}</text>
 						</view>
 						<rich-text v-else class="app-md-text__rich" :style="richStyle" :nodes="part.html"
@@ -70,9 +89,11 @@
 	import type { ComputedRef, Ref } from 'vue'
 	import { prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode } from '@/utils/markdown-html.ts'
 	import type { MdPart } from '@/utils/markdown-html.ts'
+	import { isHtmlPreviewable, mdCodeLang, HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
 	import { parseMarkdownBlocks } from '@/utils/markdown-parse.uts'
 	import type { MdBlock } from '@/utils/markdown-parse.uts'
 	import { useTheme } from '@/hooks/useTheme'
+	import { i18n } from '@/locale/i18n.ts'
 
 	defineOptions({
 		name: 'app-md-text',
@@ -91,8 +112,29 @@
 	const { isDark } = useTheme()
 
 	/** kind: 'rich' = rich-text 直渲；'code' = 原生代码容器（inner 为纯代码文本）；
-	 *  'quote' = 原生引用容器（html 为剥壳后的内部语义 HTML，已注样式） */
-	type MdSegment = { key: string; kind: string; html: string; inner: string }
+	 *  'quote' = 原生引用容器（html 为剥壳后的内部语义 HTML，已注样式）。
+	 *  preview: 整页 HTML 代码块 → 显示「预览」入口（web-view 预览页承载）。 */
+	type MdSegment = { key: string; kind: string; html: string; inner: string; preview: boolean }
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	/** 混合/引用块的 code 子段是否 HTML（模板 v-if 用；壳里带 language-* 标注） */
+	function isHtmlPart(part: MdPart): boolean {
+		return isHtmlPreviewable(mdCodeLang(part.html), part.inner)
+	}
+
+	/** 打开 HTML 预览页：storage 一次性交接载荷（URL 参数装不下整页 HTML） */
+	function openHtmlPreview(html: string, title: string): void {
+		try {
+			const payload: UTSJSONObject = { html: html, title: title }
+			uni.setStorageSync(HTML_PREVIEW_KEY, JSON.stringify(payload))
+			uni.navigateTo({ url: '/pages/html-preview/index' })
+		} catch (_e) {
+			console.warn('[app-md-text] ' + (t('chat.htmlPreview.failed')))
+		}
+	}
 
 	const failed: Ref<boolean> = ref<boolean>(false)
 
@@ -109,7 +151,7 @@
 	 * 不会把旧形态钉死（PC finish() 全量重渲纠偏的同款保守性）。
 	 * complete 收口帧全量重算一遍：消化流式期间的任何降级/累积偏差（PC finish 同款）。
 	 */
-	type MdCacheEntry = { src: string; dark: boolean; kind: string; html: string; inner: string }
+	type MdCacheEntry = { src: string; dark: boolean; kind: string; html: string; inner: string; preview: boolean }
 	let stableCache: MdCacheEntry[] = []
 	let lastComplete: boolean = false
 
@@ -128,15 +170,18 @@
 				let kind: string = ''
 				let html: string = ''
 				let inner: string = ''
+				let preview: boolean = false
 				if (b.stable && hit != null && hit!.src === b.html && hit!.dark === isDark.value) {
 					kind = hit!.kind
 					html = hit!.html
 					inner = hit!.inner
+					preview = hit!.preview
 				} else {
 					kind = mdBlockKind(b.html)
 					if (kind === 'code') {
 						// 围栏：几何全在原生容器，代码文本剥壳还原（含流式未闭栏尾块）
 						inner = mdCodeInner(b.html)
+						preview = isHtmlPreviewable(mdCodeLang(b.html), inner)
 					} else if (kind === 'quote') {
 						// 引用：剥最外层壳保留语义 HTML，模板 splitParts 统一拆子段+注样式
 						// （含 <pre> 时 code 子段进原生容器；不得在此提前注样式——双重注入）
@@ -149,8 +194,8 @@
 						html = prepareMdHtml(b.html, isDark.value)
 					}
 				}
-				if (b.stable) next.push({ src: b.html, dark: isDark.value, kind: kind, html: html, inner: inner } as MdCacheEntry)
-				out.push({ key: 'md-' + i.toString(), kind: kind, html: html, inner: inner } as MdSegment)
+				if (b.stable) next.push({ src: b.html, dark: isDark.value, kind: kind, html: html, inner: inner, preview: preview } as MdCacheEntry)
+				out.push({ key: 'md-' + i.toString(), kind: kind, html: html, inner: inner, preview: preview } as MdSegment)
 			}
 			stableCache = next
 			return out
@@ -195,7 +240,6 @@
 		if (href != null && href!.length > 0) {
 			// 链接：复制到剪贴板（App 内没有浏览器页，外链交给系统处理成本更高，先保证可带走）
 			uni.setClipboardData({ data: href!, showToast: false })
-			uni.showToast({ title: '链接已复制', icon: 'none' })
 			return
 		}
 		const src = e.detail.src
@@ -231,10 +275,18 @@
 			align-self: stretch;
 		}
 
+		/* 【2026-11-27 真机取证 · 用户六轮报障「暗黑模式正文背景有黑色」】
+		   真因不在 HTML 样式管道（prepareMdHtml 已零底色零边框色），而在 rich-text
+		   组件自身：native rich-text 节点区域被刷上一层 #121212（Android 深色主题默认
+		   colorBackground）。第五轮在此声明 background-color: transparent——【真机复测
+		   无效】，段落仍是 #121212 色块。第六轮按用户拍板改走「全色阶平移」：暗色页面底
+		   直接取 #121212 与原生同色（styles/theme.scss + theme.json），正文块与页面融为一体。
+		   transparent 声明保留（无害兜底；真正的修复是色板）。verify-mobile-fixes 有锁。 */
 		&__rich {
 			width: 100%;
 			font-size: 14px;
 			line-height: 24px;
+			background-color: transparent;
 		}
 
 		/* 围栏代码块容器：PC .md-content pre 同口径（圆角 10px + 16/18 内边距 +
@@ -257,9 +309,39 @@
 			background-color: var(--color-code-block-bg);
 		}
 
+		/* 分隔线（PC hr 同口径）：1px 实线，上下各 7px + 分段容器的 7px 单边
+		   margin = 14/14。UCSS 纪律：border 拆单边，色走主题变量。 */
+		&__hr {
+			align-self: stretch;
+			height: 1px;
+			margin-top: 7px;
+			margin-bottom: 7px;
+			background-color: var(--color-border);
+		}
+
 		/* 混合块（列表内围栏等）子段间距：与外层分段 7px 同口径（单边 margin） */
 		&__seg-gap {
 			margin-bottom: 7px;
+		}
+
+		/* HTML 预览入口：代码容器顶部的小按钮行（右对齐，不遮代码文本）。
+		   几何落原生 view（rich-text 不渲染几何）；色走主题变量。 */
+		&__pv {
+			flex-direction: row;
+			justify-content: flex-end;
+			margin-bottom: 8px;
+		}
+
+		&__pv-tx {
+			font-size: 12px;
+			font-weight: 600;
+			color: var(--color-primary);
+			padding-top: 4px;
+			padding-bottom: 4px;
+			padding-left: 12px;
+			padding-right: 12px;
+			border-radius: 8px;
+			background-color: var(--color-brand-soft);
 		}
 
 		/* 引用内容列：竖线右侧的纵向子段容器（rich/code 子段交替） */

@@ -16,6 +16,9 @@
 	    "path": "pages/rebind-email/index"
 	}
 	,{
+	    "path": "pages/html-preview/index"
+	}
+	,{
     "path": "uni_modules/rice-ui/pages/action-sheet/action-sheet"
 }
 ,{

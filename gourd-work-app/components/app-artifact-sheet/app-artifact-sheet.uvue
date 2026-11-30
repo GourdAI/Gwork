@@ -15,6 +15,10 @@
 				<text class="app-artifact__meta">{{ detailMeta(detail) }}</text>
 			</view>
 			<view class="app-artifact__md">
+				<!-- HTML 产物：web-view 预览页入口（借鉴 loopra；动画/脚本由系统内核承载） -->
+				<view v-if="detailHtml.length > 0" class="app-artifact__pv" @click="openHtmlPreview">
+					<text class="app-artifact__pv-tx">{{ t('chat.htmlPreview.open') }}</text>
+				</view>
 				<app-md-text v-if="previewText.length > 0" :text="previewText" :complete="true"></app-md-text>
 				<text v-else class="app-artifact__empty">{{ detailLoading ? t('chat.artifacts.loading') : detailError }}</text>
 			</view>
@@ -64,6 +68,7 @@
 	import { ensureConnected, request, kernelOk } from '@/utils/gwork-link.ts'
 	import { useDevices } from '@/hooks/useDevices'
 	import { fieldString } from '@/utils/tools.ts'
+	import { isHtmlFileExt, HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
 	import type { ApiBody } from '@/utils/request.ts'
 	import type { ArtifactFile } from '@/data/app-data'
 	import type { ArtifactPhase } from '@/hooks/useArtifacts'
@@ -144,6 +149,21 @@
 	const detailError: Ref<string> = ref<string>('')
 	/** 文本预览内容（markdown 原文，交给 app-md-text 渲染） */
 	const previewText: Ref<string> = ref<string>('')
+	/** HTML 产物原文（非空时显示「预览」入口；与 previewText 同源同步） */
+	const detailHtml: Ref<string> = ref<string>('')
+
+	/** 打开 HTML 预览页：storage 一次性交接（URL 参数装不下整页 HTML） */
+	function openHtmlPreview(): void {
+		const cur = detail.value
+		if (cur == null || detailHtml.value.length === 0) return
+		try {
+			const payload: UTSJSONObject = { html: detailHtml.value, title: cur!.name }
+			uni.setStorageSync(HTML_PREVIEW_KEY, JSON.stringify(payload))
+			uni.navigateTo({ url: '/pages/html-preview/index' })
+		} catch (_e) {
+			console.warn('[app-artifact-sheet] ' + (t('chat.htmlPreview.failed')))
+		}
+	}
 	/** 在途预览代次：连点不同文件时，旧响应不得覆盖新文件 */
 	let detailGen: number = 0
 
@@ -160,6 +180,7 @@
 		detailLoading.value = false
 		detailError.value = ''
 		previewText.value = ''
+		detailHtml.value = ''
 	}
 
 	/** 点卡片进详情。文本走 filer/read（content）；图片/二进制不做内联预览。
@@ -180,6 +201,7 @@
 		detail.value = item
 		detailError.value = ''
 		previewText.value = ''
+		detailHtml.value = ''
 		if (item.image || item.binary) {
 			detailLoading.value = false
 			detailError.value = i18n.global.t('chat.artifacts.binaryHint')
@@ -229,6 +251,9 @@
 			previewText.value = truncated
 				? content + '\n\n' + i18n.global.t('chat.artifacts.truncated', { shown: shown.toString(), total: total.toString() })
 				: content
+			// HTML 产物给 web-view 预览入口。截断的整页不给（半页 HTML 渲染残缺
+			// 反而误导）；未截断才认为拿到完整页面。
+			if (!truncated && isHtmlFileExt(item.ext)) detailHtml.value = content
 		} catch (err: any) {
 			if (gen !== detailGen) return
 			const msg: string = err instanceof Error ? err.message : ''
@@ -394,6 +419,25 @@
 
 		&__md {
 			flex-direction: column;
+		}
+
+		/* HTML 产物预览入口：右对齐小按钮（与 app-md-text__pv 同口径） */
+		&__pv {
+			flex-direction: row;
+			justify-content: flex-end;
+			margin-bottom: 10px;
+		}
+
+		&__pv-tx {
+			font-size: 12px;
+			font-weight: 600;
+			color: var(--color-primary);
+			padding-top: 4px;
+			padding-bottom: 4px;
+			padding-left: 12px;
+			padding-right: 12px;
+			border-radius: 8px;
+			background-color: var(--color-brand-soft);
 		}
 	}
 </style>

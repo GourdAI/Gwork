@@ -6,10 +6,6 @@
 	import { refreshUserFromAccount } from '@/hooks/useUser'
 	import { refreshAssistantIdentity } from '@/hooks/useAssistantIdentity'
 
-	// #ifdef APP-ANDROID || APP-HARMONY
-	let firstBackTime = 0
-	// #endif
-
 	onLaunch(() => {
 		console.log('App Launch')
 		uni.loadFontFace({
@@ -47,21 +43,11 @@
 	})
 
 	// #ifdef APP-ANDROID || APP-HARMONY
+	// 末页再按返回直接退出（移动端无 toast：不再弹「再按一次退出应用」，首页误触风险由
+	// onLastPageBackPress 的系统语义兜底——它只在真正无页可退时才触发）
 	onLastPageBackPress(() => {
 		console.log('App LastPageBackPress')
-		if (firstBackTime == 0) {
-			uni.showToast({
-				title: '再按一次退出应用',
-				position: 'bottom',
-			})
-			firstBackTime = Date.now()
-			setTimeout(() => {
-				firstBackTime = 0
-			}, 2000)
-		} else if (Date.now() - firstBackTime < 2000) {
-			firstBackTime = Date.now()
-			uni.exit()
-		}
+		uni.exit()
 	})
 
 	onExit(() => {

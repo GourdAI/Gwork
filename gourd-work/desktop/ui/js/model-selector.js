@@ -311,7 +311,7 @@
             var models = rowModels();
             var current = currentModel();
             var currentRow = findModel(models, current);
-            // 严格保持接口顺序；仅当 provider 与紧邻上一模型不同时插入标题（允许同一 provider 重复出现）
+            // buildEntries 按相邻插入标题；toSegments 再按分组键归并（同渠道被隔开也只出一个标题，组内保持接口顺序）
             var result = GourdModelDropdown.render({
                 segments: GourdModelDropdown.toSegments(ModelListOrder.buildEntries(models)),
                 query: filterText,

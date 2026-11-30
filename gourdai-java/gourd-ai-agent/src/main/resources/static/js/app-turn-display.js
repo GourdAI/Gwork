@@ -52,8 +52,12 @@
     /* 过程行类名：与整轮 Compact 的 PROCESS_SELECTOR 同口径（不含盖子自身）。
        [Qoder 多折叠组] .agent-card 是【与正文平级的一级常驻行】：不进批次（它自带
        状态点/耗时/可展开卡体，内部工具是第二层级），同时它还是批次的天然边界
-       （邻接判定遇到非成员兄弟即切组）。 */
-    var PROCESS_CLASSES = ['thinking-block', 'tool-card', 'tool-batch-group'];
+       （邻接判定遇到非成员兄弟即切组）。
+       【压缩分隔线入批 · 2026-11-28 用户报障「已压缩上下文孤行浮在盖子与正文之间」】
+       .context-compacted-divider 是过程证据（内核干了一次压缩），随所在批次折叠、
+       随整轮 Compact 收起；展开批次/整轮时按原时序位置露出（压缩前/后分界）。
+       countBatchWork / buildSummary 不对其计数（它不是工具/思考）。 */
+    var PROCESS_CLASSES = ['thinking-block', 'tool-card', 'tool-batch-group', 'context-compacted-divider'];
 
     /* 向下 chevron（展开态）；收起态由 CSS 旋转 -90deg 表达，不换图形 */
     var CHEVRON_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" '
@@ -584,6 +588,20 @@
            无关）。读-写-读三段，每秒一次可接受。 */
         var toClear = header._winVisible || visible;
         for (var c = 0; c < toClear.length; c++) {
+            /* 【margin 缓存同步失效 · 2026-11-28 用户报「批次下面一片空白」真因之一】
+               上一轮 paintWindow 把全部成员的 margin-bottom 写成了【显式基值】
+               （非末行 px(m.mb)、末行 px(m.mb-comp)，均 !important）。inline 基值
+               会压死相邻兄弟的 margin 折叠：原本折叠成 max(2,2)=2 的间隙变成
+               2+2=4，N 行批次布局总高比「清补偿后的自然布局」多出 ~N×1.75px
+               （真机 20 行实测多 48px）。而 _winMt/_winMb 缓存还是首轮自然布局
+               量到的折叠口径值 —— 量测模型与真实布局从此脱节，补偿恒欠 ~48px：
+               批次下方常驻一条空白 + 外层 scrollHeight 虚长（用户截图主形态）。
+               修复：清 inline margin 的同时把缓存一并失效，本轮 memberMetrics
+               重新 getComputedStyle —— 此刻 inline 已清，量到的就是自然折叠口径，
+               模型与布局同纲。写回显式基值仍会撑开间隙，但下一轮清掉再量，
+               每轮自洽（comp 以当轮实测 total 为准，占位恒等式恢复）。 */
+            toClear[c]._winMt = undefined;
+            toClear[c]._winMb = undefined;
             setStyle(toClear[c], 'margin-top', '', true);
             setStyle(toClear[c], 'margin-bottom', '', true);
             /* 【必须同步清 transform】translateY(-pos) 是视觉位移，rect.top
@@ -650,6 +668,23 @@
         header._winMetrics = metrics;
         header._winGeom = geom;
         header.classList.add('turn-batch-windowed');
+        /* 【幻影滚动区剪除 + 同帧重测 · 2026-11-28 用户报「批次下面一片空白 +
+           外部滚动条」】两条独立缺陷，真机 fixture 探针逐一实锤：
+           A) clip-path 只裁【绘制】不裁【可滚动溢出】：pos < overflow 时，
+              窗下方成员的布局盒（translateY 后）仍向 .messages-wrap 贡献
+              scrollHeight（实测 wrapSH 658→733，多出的 75px 正是被 clip 藏住
+              的成员底），外层滚动条变长、滚到底是一片空白 —— 用户截图的
+              「外部滚动条 + 下方空白」主形态。修法：宿主容器（气泡/卡体）
+              overflow:clip —— 只剪溢出、不建滚动容器（区别于 hidden），
+              内层卡体原生 scrollTop / 窗 wheel / 自绘滚条全部实测不受影响。
+           B) 补偿陈旧空洞：成员流式长高 / 并行组（tool-batch-group）内部加卡
+              不经过 noteProcessInsert，负 margin 补偿停在上次量测值，批次下方
+              留出「新增高度」的空洞（实测 gap 10→348px），要等秒级 ticker 才
+              自愈；scrollToBottom 在空洞期把页面锚到幻影底部，ticker 收缩后
+              空白留在原地。修法：ResizeObserver 盯每个可见成员的尺寸，变化
+              当帧 refreshWindow（rAF 合并），不再依赖秒级轮询。 */
+        applyWindowHostClip(header);
+        observeWindowMembers(header, visible);
         /* 滚动条几何必须在 paintWindow 之前量：metrics 是清补偿后的纯布局位，
            paint 之后 rect.top 含 translateY(-pos)，反解易错。 */
         paintWindowScrollbar(header, pos, overflow);
@@ -1208,12 +1243,95 @@
         }
     }
 
+    /* ===== 幻影滚动区剪除（缺陷A）=====
+       clip-path 不裁可滚动溢出（CSS 规范：clip-path 只影响绘制），被裁掉的
+       成员布局盒仍撑大外层滚动容器。宿主容器打 .turn-win-host（CSS 给
+       overflow:clip）：溢出在容器边界被剪，外层 scrollHeight 只按真实占位算。
+       用类不用 inline：拆窗摘类即还原，样式表单一事实来源。
+       【code review 修复 2026-11-28 · 宿主必须白名单，卡体绝不打 clip】
+       子代理卡体 .agent-card-body 自身就是【限高滚动容器】（max-height 420 +
+       overflow-y:auto，app.css:959）。给它打 overflow:clip 会把它整个降级成
+       非滚动容器：真机对照探针实锤 scrollHeight 1622→290、scrollTop 写 200 恒 0，
+       followAgentCardBody 的流式置底（scrollTop=scrollHeight）全部变 no-op，
+       卡体视口下方的正文/结果摘要永远滚不出来 —— 比幻影滚动条严重得多的回归。
+       而且它本就不需要 clip：滚动容器的溢出被自身视口吞掉，不会向外层
+       .messages-wrap 贡献 scrollHeight（幻影区只存在于【非滚动宿主】气泡里）。
+       故只对 .msg-bubble 打类；卡体/未知宿主一律不打（clear 对称摘除，
+       兼容旧版本残留类）。桩 DOM 无 classList 时 no-op（契约测试零感知）。 */
+    function applyWindowHostClip(header) {
+        var host = header && header.parentNode;
+        if (!host || !host.classList) return;
+        if (!host.classList.contains('msg-bubble')) return;   /* 滚动容器宿主（卡体）禁 clip */
+        host.classList.add('turn-win-host');
+    }
+
+    function clearWindowHostClip(header) {
+        var host = header && header.parentNode;
+        if (!host || !host.classList) return;
+        /* 同容器可能有多批次盖子（历史多组）：还有别的建窗盖子时不得摘类 */
+        if (host.querySelector && host.querySelector('.turn-batch-header.turn-batch-windowed')) return;
+        host.classList.remove('turn-win-host');
+    }
+
+    /* ===== 成员尺寸监听（缺陷B）=====
+       ResizeObserver 盯每个可见成员：流式长高 / 并行组内加卡 / 图片撑高，
+       当帧（rAF 合并）refreshWindow 重算补偿，不等秒级 ticker。
+       · 一盖子一 observer；成员集合变化时 disconnect 重挂（成员数有限，成本可忽略）；
+       · follow=true：贴底跟随语义与 ticker 一致（用户上滑离开底部后 refreshWindow
+         内部自会保持 pos，不拽回）；
+       · 回调里 refreshWindow 会改 margin/transform，但成员【内容盒尺寸】不因
+         margin/transform 变化而变 ⇒ 不会自激循环；真实内容增长才触发下一轮；
+       · 环境无 ResizeObserver（Node 契约测试 / 旧 WebView）静默跳过，
+         秒级 ticker 仍是兜底路径，行为回退与旧版一致。 */
+    function observeWindowMembers(header, visible) {
+        var view = header.ownerDocument && header.ownerDocument.defaultView;
+        var RO = view && view.ResizeObserver;
+        if (typeof RO !== 'function') return;
+        /* 成员集合指纹：同一集合不重挂（refreshWindow 每秒可能进来） */
+        var key = '';
+        for (var i = 0; i < visible.length; i++) key += (visible[i]._winRoId || (visible[i]._winRoId = ++observeWindowMembers._seq)) + ',';
+        if (header._winRoKey === key && header._winRo) return;
+        if (header._winRo) { header._winRo.disconnect(); header._winRo = null; }
+        var scheduled = false;
+        var raf = (view && view.requestAnimationFrame) ? view.requestAnimationFrame : function (f) { f(); };
+        var ro = new RO(function () {
+            /* 【rAF 前沿重算，天然免疫自激】RO 通知在帧内布局之后派发：
+               本帧内 refreshWindow 改 margin/transform 引发的再次通知只会
+               再排下一帧的一次幂等重算（量测一致 ⇒ 不再改样式 ⇒ 不再通知），
+               收敛有界。真实内容增长（流式/并行组加卡）下一帧即被重算。
+               不用「pending 期间丢弃」门控：那会把建窗重排窗口期内的真实
+               增长通知一并吞掉，补偿停在首帧陈旧值（真机实测 gap 48px）。 */
+            if (scheduled) return;
+            scheduled = true;
+            raf(function () {
+                scheduled = false;
+                /* 盖子可能已拆窗/移除：只在仍建窗时重算 */
+                if (header.classList && header.classList.contains('turn-batch-windowed')) {
+                    refreshWindow(header, true);
+                }
+            });
+        });
+        for (var j = 0; j < visible.length; j++) {
+            try { ro.observe(visible[j]); } catch (e) { /* 游离节点忽略 */ }
+        }
+        header._winRo = ro;
+        header._winRoKey = key;
+    }
+    observeWindowMembers._seq = 0;
+
+    function unobserveWindowMembers(header) {
+        if (header._winRo) { header._winRo.disconnect(); header._winRo = null; }
+        header._winRoKey = undefined;
+    }
+
     /* 拆窗：位移/裁剪/margin 全部还原，类与游标清除（成员回原平铺位）。 */
     function teardownWindow(header) {
         if (!header) return;
         var had = header.classList && header.classList.contains('turn-batch-windowed');
         clearWindowPaint(header._winVisible || membersOf(header));
         if (header.classList) header.classList.remove('turn-batch-windowed');
+        unobserveWindowMembers(header);
+        clearWindowHostClip(header);
         /* 拆窗不清引导线：平铺展开态仍需要它（refreshWindow 的平铺分支会重量下发）；
            收起态由 applyMembers / refreshWindow 的 !open 分支显式 clearBatchGuide。 */
         if (header.style && header.style.removeProperty) {
@@ -1708,14 +1826,19 @@
        轮结束后随成员一起收起；buildSummary 不对其计数。
        【最终态折叠】.agent-card 不在常驻选择器里（ended 时由 classifyChildren
        的 agentFolds 分叉归入 process；未结束态它是常驻锚点，不折叠）。 */
-    var PROCESS_SELECTOR = '.thinking-block, .tool-card, .tool-batch-group, .turn-batch-header';
+    var PROCESS_SELECTOR = '.thinking-block, .tool-card, .tool-batch-group, .turn-batch-header, .context-compacted-divider';
 
-    /* 【自己保留可见】的元素：错误、max-token、系统提示、HITL / 问答交互卡、文件变更卡、
-       上下文压缩分隔线（轮次边界标记，折叠后仍可见；且必须锚点化保位——它标的是
-       「压缩前/后」的时序分界，被重排到正文上方就成了无归属的孤行，
-       2026-11 用户截图报障「已压缩上下文夹在折叠盖子与正文之间，很明显有问题」）。 */
+    /* 【自己保留可见】的元素：错误、max-token、系统提示、HITL / 问答交互卡、文件变更卡。
+       【压缩分隔线不再常驻 · 2026-11-28 用户报障「整批没有把压缩的提示收缩，
+       应该在对应批次里面，而不是和正文同级」】.context-compacted-divider 已改判
+       过程行（PROCESS_SELECTOR）：随批次折叠、随整轮 Compact 收起，展开后在
+       过程区原时序位置露出（它标的「压缩前/后」分界只在展开态有意义；折叠态
+       孤零零浮在盖子与正文之间正是本次报障形态）。
+       【后台任务面板常驻】它是「有什么在后台跑 / 跑了多久 / 可终止」的实时状态，用户拍板
+       「全部终态后面板保留直到用户点 ×」——若随过程区折叠，运行中的后台任务就失去唯一的
+       终止入口。不进批次（app-bg-tasks.js 直接插入，不走 noteProcessInsert）。 */
     var KEEP_VISIBLE_SELECTOR = '.err-bubble, .chunk-error, .hitl-card, .question-card, '
-        + '.system-notice-bubble, .msg-run-changes-card, .fch-host, .context-compacted-divider';
+        + '.system-notice-bubble, .msg-run-changes-card, .fch-host, .bg-task-panel';
 
     /* 【底部元信息】轮结束后的耗时徽标 / 时间 / 操作栏：必须常驻可见，且排在最终正文之后。 */
     var FOOTER_SELECTOR = '.msg-meta-row, .msg-actions, .msg-time, .msg-trace';
@@ -1849,17 +1972,16 @@
             if (el === finalNode) { keep.push(el); continue; }   // 唯一最终正文
             if (isAlwaysVisible(el)) {
                 keep.push(el);
-                /* 【agent / 交互卡 / 压缩分隔线锚点化】智能体卡、交互卡（待审批 HITL 卡 /
-                   问答记录）与上下文压缩分隔线都不进 tail（不重排到 final 之后）：
-                   它们是时序不动点 —— 分隔线标「压缩前/后」分界，搬走即失去归属语义；
+                /* 【agent / 交互卡锚点化】智能体卡、交互卡（待审批 HITL 卡 / 问答记录）
+                   都不进 tail（不重排到 final 之后）：它们是时序不动点；
                    其余白名单（HITL 旧卡 / 错误 / 页脚）仍由 compactBubble 统一搬到 final 之后。
+                   （压缩分隔线已改判过程行，随 process 段收拢，不再走本分支。）
                    【变更卡钉底 · 2026-11 用户报障「文件变更卡怎么跑到思考上面了」】
                    .fch-host / .msg-run-changes-card 进 tail 但【恒排页脚之前、其余 tail
                    之后】：卡片是整轮的收尾性总结，必须出现在全部正文/错误/交互记录之后
                    （compactBubble 的分区键给它们单独一档，见 isChangesCardAt）。 */
                 if (!(el.classList && el.classList.contains('turn-compact-toggle'))
                         && !el.classList.contains('agent-card')
-                        && !el.classList.contains('context-compacted-divider')
                         && !isInteractiveCard(el)) tail.push(el);
                 continue;
             }
@@ -1923,6 +2045,7 @@
         if (cl.contains('agent-card')) return 'agent';
         if (cl.contains('turn-batch-header')) return 'batch-header';
         if (cl.contains('md-content')) return 'text';
+        if (cl.contains('context-compacted-divider')) return 'compacted';
         return 'other';
     }
 
@@ -2133,16 +2256,16 @@
             var n = kidsAll[i];
             return !!(n.classList && n.classList.contains('turn-compact-toggle'));
         }
-        /* 不动点锚 = 智能体卡 + 交互卡（待审批 HITL 卡 / 问答记录）+ 上下文压缩分隔线：
+        /* 不动点锚 = 智能体卡 + 交互卡（待审批 HITL 卡 / 问答记录）：
            保持原始时序位置，过程行在锚之间分段收拢。交互卡与 agent 卡同权（2026-11
-           用户报障：展示 HITL / 问答记录时页面错乱 = 被重排搬离原位 + 被折叠隐藏）；
-           分隔线同权（2026-11 用户截图：压缩提示被搬到折叠盖子与正文之间成孤行 ——
-           它必须钉在「压缩前过程 / 压缩后内容」的原时序分界上）。 */
+           用户报障：展示 HITL / 问答记录时页面错乱 = 被重排搬离原位 + 被折叠隐藏）。
+           【压缩分隔线不再锚点化 · 2026-11-28】它是过程行（isProc 优先短路），
+           随 process 段收拢进折叠区 —— 锚点常驻正是「孤行浮在盖子与正文之间」
+           的成因；展开整轮后它随过程段按原时序露出，分界语义保留。 */
         function isAgentAt(i) {
             var n = kidsAll[i];
             if (!n || !n.classList) return false;
             if (n.classList.contains('agent-card')) return true;
-            if (n.classList.contains('context-compacted-divider')) return true;
             return isInteractiveCard(n);
         }
         /* 【变更卡钉底】宿主/卡片是整轮收尾性总结：tail 区内单独一档（2m+3.5），

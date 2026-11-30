@@ -1,0 +1,167 @@
+<template>
+	<!-- HTML 预览页（借鉴 loopra 消息内 HTML 直渲）：vapor rich-text 不支持
+		 SVG/iframe/脚本，整页 HTML 动画由系统 web-view 承载。
+		 载荷经 uni storage 一次性交接（utils/html-preview.ts HTML_PREVIEW_KEY），
+		 onLoad 读取后 loadData 注入 —— 不走 URL 参数（整页 HTML 可达几百 KB）。
+		 web-view 是系统浏览器内核：SVG/SMIL/rAF/CSS 动画全支持。 -->
+	<view class="hpreview" :class="themeClass">
+		<view class="hpreview__nav">
+			<view class="hpreview__back" @click="onBack">
+				<rice-icon name="arrow-left" size="20px" color="var(--color-text-secondary)"></rice-icon>
+			</view>
+			<text class="hpreview__nav-title">{{ pageTitle }}</text>
+			<view class="hpreview__nav-spacer"></view>
+		</view>
+		<!-- web-view 常挂（v-show 控制）：元素不存在时 createWebViewContext 拿不到
+			 实例；空态用覆盖层遮在上面（vapor 不支持 v-if/v-else 兄弟组） -->
+		<view class="hpreview__body">
+			<web-view v-show="loaded" id="hpreview-web" class="hpreview__web" :src="aboutBlank"></web-view>
+			<view v-show="!loaded" class="hpreview__empty-wrap">
+				<text class="hpreview__empty">{{ t('chat.htmlPreview.empty') }}</text>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { ref } from 'vue'
+	import type { Ref } from 'vue'
+	import { onLoad, onReady, onUnload, onResize } from '@dcloudio/uni-app'
+	import { i18n } from '@/locale/i18n.ts'
+	import { useTheme } from '@/hooks/useTheme'
+	import { refreshViewport } from '@/hooks/useViewport'
+	import { HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
+
+	const HOME_PAGE: string = '/pages/home/index'
+
+	const { themeClass } = useTheme()
+
+	const pageTitle: Ref<string> = ref<string>('')
+	const loaded: Ref<boolean> = ref<boolean>(false)
+	// web-view src 必须给初值（空串部分平台报错）；真实内容由 loadData 注入
+	const aboutBlank: string = 'about:blank'
+
+	let webContext: WebViewContext | null = null
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	onLoad((_options: OnLoadOptions): void => {
+		pageTitle.value = t('chat.htmlPreview.title')
+		let payloadHtml: string = ''
+		let payloadTitle: string = ''
+		try {
+			const raw = uni.getStorageSync(HTML_PREVIEW_KEY)
+			if (typeof raw === 'string' && (raw as string).length > 0) {
+				const obj = JSON.parse(raw as string)
+				if (obj != null && typeof obj === 'object') {
+					const body = obj as UTSJSONObject
+					const h = body['html']
+					const n = body['title']
+					if (typeof h === 'string') payloadHtml = h as string
+					if (typeof n === 'string') payloadTitle = n as string
+				}
+			}
+		} catch (_e) {
+			// 载荷损坏按空态处理（不白屏、不崩溃）
+		}
+		if (payloadTitle.length > 0) pageTitle.value = payloadTitle
+		if (payloadHtml.length > 0) {
+			loaded.value = true
+			pendingHtml = payloadHtml
+		}
+	})
+
+	// loadData 必须等 web-view 元素挂载后再调；onReady 时机在 APP 端可靠
+	let pendingHtml: string = ''
+	onReady((): void => {
+		if (!loaded.value || pendingHtml.length === 0) return
+		try {
+			webContext = uni.createWebViewContext('hpreview-web')
+			const ctx = webContext
+			if (ctx != null) {
+				const options: UniWebviewContextLoadDataOptions = {
+					data: pendingHtml,
+					baseURL: ''
+				}
+				ctx!.loadData(options)
+			}
+		} catch (_e) {
+			loaded.value = false
+		}
+	})
+
+	onResize((_e: OnResizeOptions): void => { refreshViewport() })
+
+	onUnload((): void => {
+		webContext = null
+		pendingHtml = ''
+	})
+
+	function onBack(): void {
+		uni.navigateBack({
+			fail: () => {
+				uni.reLaunch({ url: HOME_PAGE })
+			}
+		})
+	}
+</script>
+
+<style lang="scss">
+	.hpreview {
+		flex: 1;
+		flex-direction: column;
+		padding-top: var(--status-bar-height);
+		background-color: var(--color-bg);
+
+		&__nav {
+			flex-direction: row;
+			align-items: center;
+			height: 48px;
+			padding-left: 12px;
+			padding-right: 12px;
+		}
+
+		&__back {
+			width: 36px;
+			height: 36px;
+			align-items: center;
+			justify-content: center;
+		}
+
+		&__nav-title {
+			flex: 1;
+			min-width: 0;
+			text-align: center;
+			font-size: 15px;
+			font-weight: 600;
+			color: var(--color-text);
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+		}
+
+		&__nav-spacer {
+			width: 36px;
+			height: 36px;
+		}
+
+		&__body {
+			flex: 1;
+			flex-direction: column;
+		}
+
+		&__web {
+			flex: 1;
+			align-self: stretch;
+		}
+
+		&__empty {
+			padding-top: 60px;
+			font-size: 13px;
+			text-align: center;
+			color: var(--color-text-tertiary);
+		}
+	}
+</style>

@@ -380,12 +380,33 @@
     function runBubbleOf(sess, runKey) {
         var bubble = sess.currentBubbleEl ? sess.currentBubbleEl.parentNode : null;
         var row = (bubble && bubble.closest) ? bubble.closest('.msg-row') : null;
-        if (row && row.getAttribute('data-run-id') === runKey) return bubble;
+        var rowRun = row ? row.getAttribute('data-run-id') : null;
+        if (row && rowRun === runKey) return bubble;
+        /* 【2026-11-28 用户报障「产物卡片一直展示在底部，不在当轮对话下面」防御层】
+           助手行现在在【发送时】建出（showThinking → ensureAssistantBubble，早于首帧），
+           首帧未到前行上没有 run-id；若此刻 file_changes 帧先到（Loop / 后端推送 /
+           迟到帧），按 data-run-id 反查恒为空，宿主被 append 到消息容器【根】而非本轮
+           气泡 —— 卡片浮在消息流底部，与「头像 + 已完成」那一气泡分家（截图形态）。
+           快路径放行「行尚未带 run-id」；已带【别的】run-id（挂起恢复 / 插话续段让指针
+           停在别的 run 行上）不抢，仍走慢路径反查。主修复见 app-streaming.js
+           noteRowRunId（首帧给行回填 run-id）。
+           【C9 补洞】无主行放行必须排在慢路径【之后】：历史轮的迟到帧到达时若指针正停在
+           发送时刚建出的无 run-id 行上，先放行就会把【上一轮】的卡片塞进本轮气泡。 */
         var root = (typeof renderRoot === 'function') ? renderRoot(sess) : null;
         if (!root || !root.querySelectorAll) return null;
         var rows = root.querySelectorAll('.msg-row.assistant[data-run-id="' + attrValueEscape(runKey) + '"]');
-        if (!rows.length) return null;
-        return $(rows[rows.length - 1]).find('.msg-bubble')[0] || rows[rows.length - 1];
+        if (rows.length) return $(rows[rows.length - 1]).find('.msg-bubble')[0] || rows[rows.length - 1];
+        /* 该 run 没有自己的归属行：指针所在的无主行就是它（发送时建、首帧未回填） */
+        if (row && !rowRun) return bubble;
+        return null;
+    }
+    /* 该 run 的助手行是否已在 DOM 上带自身 run-id（= 已被 noteRowRunId 认领过）。
+       供 runSettled 在流式期间区分「陈旧 currentRunId 指向的历史轮」与「尚未认领的当前轮」：
+       行不存在即当前轮，不得当历史轮放行渲染。 */
+    function runRowExists(sess, runKey) {
+        var root = (typeof renderRoot === 'function') ? renderRoot(sess) : null;
+        if (!root || !root.querySelectorAll) return false;
+        return root.querySelectorAll('.msg-row.assistant[data-run-id="' + attrValueEscape(runKey) + '"]').length > 0;
     }
     /* ===== 卡片定位：页脚（时长徽章/操作按钮）之上、正文之下 =====
        审查内容不参与正文流：卡片宿主锚定在该轮助手气泡的页脚之前——气泡内顺序固定为
@@ -595,7 +616,17 @@
         /* 当前活跃轮未知（currentRunId 为空）时保守归为活跃轮：
            对应上面泄漏路径 4——file_changes 不推进 currentRunId，首个帧就可能是它。 */
         var current = String(sess.currentRunId || '');
+        /* 【2026-11-29 用户报障「产物卡片从上面掉下来 / 劈开正在执行中的批次组」】
+           发送即时反馈改造后，file_changes 帧到达时 sess.currentRunId 可能仍是【上一轮】的
+           陈旧值（file_changes 走 dispatchGateChunk 短路分支，不经 onWebChunk 的 runId 推进；
+           本轮首个非被动帧若晚于它到达，currentRunId 就一直是旧的）。旧判据只覆盖
+           current 为空的情况：current(OLD) !== runKey(NEW) → 直接判「历史轮已收口」→
+           运行中就 renderCard + placeHostInBubble 钉到页脚前 —— 卡片插进「正在执行中」
+           的批次组中间，把工具组与骨架卡劈成上下两段（截图形态）。
+           修法：流式进行中，仅当该 runKey 的助手行【已存在于 DOM 且带自身 run-id】
+           才承认它是被认领过的历史轮；行不存在 = 它就是尚未认领的当前轮，不得放行。 */
         var isActiveRun = !current || current === String(runKey);
+        if (!isActiveRun && sess.isStreaming && !runRowExists(sess, runKey)) isActiveRun = true;
         if (!isActiveRun) return true;   /* 历史轮：已收口，不会再收到新帧 */
         if (sess.isStreaming) return false;
         /* 挂起态（等用户作答/审批）：isStreaming 已被 finishStream 置 false，但任务未结束。

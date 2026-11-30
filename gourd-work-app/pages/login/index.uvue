@@ -128,11 +128,10 @@
 		}
 		codeSending.value = true
 		hint.value = ''
-		gworkSendCode(email).then((msg: string): void => {
+		gworkSendCode(email).then((_msg: string): void => {
 			codeSending.value = false
 			codeSentOnce.value = true
 			startCooldown()
-			uni.showToast({ title: msg, icon: 'none' })
 		}, (err: any): void => {
 			codeSending.value = false
 			hint.value = errorToMessage(err)
@@ -185,7 +184,6 @@
 			: gworkLogin(username, password)
 		pending.then((): void => {
 			busy.value = false
-			uni.showToast({ title: t('login.success'), icon: 'none' })
 			enterHome()
 		}, (err: any): void => {
 			busy.value = false

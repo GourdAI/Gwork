@@ -7,7 +7,8 @@
 			<text class="iconfont home-header__menu-icon">&#xe634;</text>
 		</view>
 		<text class="home-header__brand" :class="props.hideMenu ? 'home-header__brand--solo' : ''">{{ t('home.brand') }}</text>
-		<!-- 头部只展示 设备 | 工作空间；权限入口在运行弹层内（与工作空间同组），不在头部露出 -->
+		<!-- 头部展示 设备 | 工作空间；两段都开同一个「任务运行设置」弹层（设备/工作空间/权限三行，
+			 点行进二级页）。权限入口在该弹层内，不在头部露出 -->
 		<app-env-bar class="home-header__env" :device="device" :device-online="deviceOnline" :workspace="workspace"
 			@open-run="emit('open-run')"></app-env-bar>
 	</view>

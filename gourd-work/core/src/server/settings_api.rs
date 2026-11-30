@@ -3117,7 +3117,6 @@ mod tests {
         use crate::official::{OfficialCredential, OfficialModel, OFFICIAL_BASE_URL};
         const SECRET: &str = "OFFICIAL-PROVIDER-KEY-MUST-NOT-LEAK";
         let _guard = crate::official::test_lock();
-        crate::official::reset_host_for_test();
         crate::official::set(OfficialCredential {
             key: SECRET.to_string(),
             base_url: OFFICIAL_BASE_URL.to_string(),
@@ -3178,7 +3177,6 @@ mod tests {
         use crate::official::{OfficialCredential, OfficialModel, OFFICIAL_BASE_URL};
         const SECRET: &str = "OFFICIAL-MATERIALIZE-KEY-MUST-NOT-LEAK";
         let _guard = crate::official::test_lock();
-        crate::official::reset_host_for_test();
         crate::official::set(OfficialCredential {
             key: SECRET.to_string(),
             base_url: OFFICIAL_BASE_URL.to_string(),
@@ -3305,7 +3303,6 @@ mod tests {
     #[test]
     fn official_materialization_refuses_legacy_array_shaped_models() {
         let _guard = crate::official::test_lock();
-        crate::official::reset_host_for_test();
         crate::official::set(crate::official::OfficialCredential {
             key: "K".to_string(),
             base_url: crate::official::OFFICIAL_BASE_URL.to_string(),
@@ -3355,7 +3352,6 @@ mod tests {
     #[test]
     fn official_materialization_never_creates_a_file_when_there_is_nothing_to_do() {
         let _guard = crate::official::test_lock();
-        crate::official::reset_host_for_test();
         crate::official::clear();
 
         let dir = std::env::temp_dir()
@@ -3563,10 +3559,10 @@ mod tests {
     #[test]
     fn bare_base_url_tries_the_v1_models_endpoint_first() {
         assert_eq!(
-            model_list_urls("https://www.gourd-ai.cn", "openai"),
+            model_list_urls("https://api.example.com", "openai"),
             vec![
-                "https://www.gourd-ai.cn/v1/models",
-                "https://www.gourd-ai.cn/models"
+                "https://api.example.com/v1/models",
+                "https://api.example.com/models"
             ]
         );
     }
@@ -3574,8 +3570,8 @@ mod tests {
     #[test]
     fn a_base_that_already_names_v1_is_not_double_prefixed() {
         assert_eq!(
-            model_list_urls("https://www.gourd-ai.cn/v1/", "openai"),
-            vec!["https://www.gourd-ai.cn/v1/models"]
+            model_list_urls("https://api.example.com/v1/", "openai"),
+            vec!["https://api.example.com/v1/models"]
         );
     }
 

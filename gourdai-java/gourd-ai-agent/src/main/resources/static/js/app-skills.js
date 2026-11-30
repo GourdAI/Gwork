@@ -393,19 +393,18 @@
     }
 
     /**
-     * 连接器主 tab 内的二级导航：已安装（计数徽标）+ 三个目录源直切
+     * 连接器主 tab 内的二级导航：已安装 + 三个目录源直切
      * （魔搭 / 腾讯云 / Smithery）。与技能页「已安装/各市场」完全同构：
      * 复用 #skillsSourceBarWrap 同一容器与 pill 形态，事件走 data-conn 分派。
-     * 「广场」中间层 tab 已退役（用户拍板）；总数徽标 #mcpMarketTotal 挂在
-     * 当前激活的源 tab 上（只有一个，无重复 id）。
+     * 「广场」中间层 tab 已退役（用户拍板）；二级导航上的数量徽标已全部退役
+     * （用户拍板「连接器不要显示数量」）：目录总数、已安装数都不再画在 tab 上。
      * 接口页无二级视图，wrap 由 showPane 隐藏。
      */
     var CONN_SOURCE_LABELS = { modelscope: 'ModelScope', tencent: '腾讯云', smithery: 'Smithery' };
     function renderConnTabs() {
         var html = '<button type="button" class="skills-source-tab skills-conn-tab' + (_connView === CONN_INSTALLED ? ' active' : '') + '" data-conn="' + CONN_INSTALLED + '">'
             + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'
-            + '<span>' + escapeHtml(GourdI18n.t('settings.skills.installed_tab')) + '</span>'
-            + '<span class="skills-tab-count">' + (_mcpInstalledCount > 0 ? _mcpInstalledCount : '') + '</span></button>';
+            + '<span>' + escapeHtml(GourdI18n.t('settings.skills.installed_tab')) + '</span></button>';
         CONN_SOURCES.forEach(function (src) {
             var view = connSourceView(src);
             var active = _connView === view;
@@ -417,7 +416,6 @@
             var label = (tr && tr !== key) ? tr : CONN_SOURCE_LABELS[src];
             html += '<button type="button" class="skills-source-tab skills-conn-tab' + (active ? ' active' : '') + '" data-conn="' + view + '">'
                 + '<span>' + escapeHtml(label) + '</span>'
-                + (active ? '<span class="skills-tab-count" id="mcpMarketTotal">' + (_connMarketTotal > 0 ? _connMarketTotal : '') + '</span>' : '')
                 + '</button>';
         });
         /* 复用技能二级源容器：同一时刻只有一个主 tab 激活，内容互斥重绘即可，
@@ -428,20 +426,13 @@
         }
     }
 
-    /* 当前源目录总数（由 app-mcp-market.js syncChrome 上报）。renderConnTabs
-     * 会被配置数上报/语言切换等随时重建，徽标 span 是新建的空节点 —— 不记住
-     * 最近值，重建后总数徽标闪空直到下一次列表加载。 */
-    var _connMarketTotal = 0;
-    window._mcpMarketReportTotal = function (n) {
-        _connMarketTotal = Number(n) || 0;
-        var el = document.getElementById('mcpMarketTotal');
-        if (el) el.textContent = _connMarketTotal > 0 ? String(_connMarketTotal) : '';
-    };
+    /* 连接器二级导航不再显示数量徽标（用户拍板）。目录模块（app-mcp-market.js）
+     * 仍会上报总数，这里留一个空实现收口，避免 market 侧回退到直写 #mcpMarketTotal。 */
+    window._mcpMarketReportTotal = function () {};
 
-    /** MCP 配置模块上报已安装数（renderMcpList 时调用），徽标即时刷新。 */
+    /** MCP 配置模块上报已安装数（renderMcpList 时调用）。徽标已退役，仅记录数值。 */
     window._skillsReportMcpCount = function (n) {
         _mcpInstalledCount = Number(n) || 0;
-        if (_currentView === VIEW_CONNECTORS) renderConnTabs();
     };
 
     /** 连接器二级视图切换：已安装 ⇄ 各目录源，互斥显隐（MCP 不再堆到页面底部）。

@@ -49,6 +49,13 @@ pub struct SubAgentTask {
     pub background: bool,
     /// Nesting level of the run that delegated this task. 0 = the main agent.
     pub depth: u32,
+    /// Registry key under which the submitting tool registered this task
+    /// with `bg_gate` (`task-<id>`), for background tasks only. Echoed on the
+    /// `agent_start` frame as `args.bgKey` so the UI's terminate button can
+    /// address the exact key the kernel will look up. `None` for foreground
+    /// tasks (not killable: they block the run) and for callers that never
+    /// registered anything.
+    pub bg_key: Option<String>,
 }
 
 /// What a delegated run inherits from the run that delegated it.
@@ -308,12 +315,13 @@ impl TeamOrchestrator {
         // sub-agents with the same name and description still get separate cards.
         // The frontend keys its card map on it (`resolveAgentState`).
         let invocation_id = task.id.clone();
-        let _ = frame_tx.send(Frame::agent_start(
+        let _ = frame_tx.send(Frame::agent_start_with_key(
             &parent.session_id,
             &def.name,
             &task.description,
             &invocation_id,
             task.background,
+            task.bg_key.as_deref(),
         ));
 
         // Derive a child token from the parent run so that a Stop on the parent

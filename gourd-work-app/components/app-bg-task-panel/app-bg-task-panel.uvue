@@ -1,0 +1,260 @@
+<template>
+	<!-- 后台任务面板（PC WorkBuddy 风格，app-bg-tasks.js 同构）：
+		 头部「时钟图标 + {n} 个后台任务运行中」+ 行尾 ×（收起整块）；
+		 每行「状态图标 + 名称 + 描述 + 已运行 Xm Ys / 已完成 / 已终止 / 任务已结束」+ 行尾垃圾桶（仅运行中）。
+		 行收口契约：bash 行只认 bg_done（按 bgKey），子代理行认 agent_end；本端 kill 成功 = 已终止。
+		 面板块是时序锚点：由气泡按 blocks 帧位置渲染，本组件不参与任何排序。
+		 vapor 约束：横向 flex 显式 flex-direction:row；几何用 view；文本只在 <text>；
+		 颜色 var(--color-*)；暗色 isDark 修饰类直挂元素（禁后代选择器）。 -->
+	<view class="app-bg-task-panel" :class="isDark ? 'app-bg-task-panel--dark' : ''">
+		<view class="app-bg-task-panel__head">
+			<image class="app-bg-task-panel__head-icon" :src="clockSrc" mode="aspectFit"></image>
+			<text class="app-bg-task-panel__head-title">{{ headTitle }}</text>
+			<view class="app-bg-task-panel__close" @click.stop="onClose">
+				<text class="app-bg-task-panel__close-x">×</text>
+			</view>
+		</view>
+		<view v-for="row in rows" :key="row.key" class="app-bg-task-panel__row">
+			<image class="app-bg-task-panel__row-icon" :src="rowIcon(row)" mode="aspectFit"></image>
+			<view class="app-bg-task-panel__row-main">
+				<view class="app-bg-task-panel__row-title">
+					<text class="app-bg-task-panel__row-name">{{ row.name }}</text>
+					<text class="app-bg-task-panel__row-status" :class="row.killed ? 'app-bg-task-panel__row-status--killed' : (row.status === 'reject' ? 'app-bg-task-panel__row-status--stopped' : '')">{{ rowStatus(row) }}</text>
+				</view>
+				<text v-if="row.desc.length > 0" class="app-bg-task-panel__row-desc">{{ row.desc }}</text>
+			</view>
+			<view v-if="row.status === 'loading'" class="app-bg-task-panel__kill" @click.stop="onKill(row)">
+				<image class="app-bg-task-panel__kill-icon" :src="trashSrc(row)" mode="aspectFit"></image>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { computed, onUnmounted, ref, watch } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import type { BgTaskRow, ChatBlock } from '@/data/app-data'
+	import { i18n } from '@/locale/i18n.ts'
+	import { formatBatchElapsed } from '@/utils/tools.ts'
+	import { agentIconUri, clockIconUri, trashIconUri, toolIconUri } from '@/utils/tool-presentation.ts'
+	import { useTheme } from '@/hooks/useTheme'
+
+	defineOptions({
+		name: 'app-bg-task-panel',
+		styleIsolation: 'app-and-page'
+	})
+
+	const emit = defineEmits<{
+		/** 点行尾 🗑：终止该后台任务（宿主接 hook.killBgTask，POST /web/chat/bg/kill） */
+		(e: 'kill', taskKey: string): void
+		/** 点头部 ×：收起面板（宿主置块隐藏，数据保留） */
+		(e: 'close'): void
+	}>()
+
+	const props = defineProps<{
+		block: ChatBlock
+	}>()
+
+	const { isDark } = useTheme()
+	const t = (key: string, vals?: Record<string, string>): string => {
+		return vals == null ? i18n.global.t(key) : i18n.global.t(key, vals as any)
+	}
+
+	const rows: ComputedRef<BgTaskRow[]> = computed<BgTaskRow[]>((): BgTaskRow[] => props.block.bgTasks)
+
+	/** 头部：运行中计数（PC bg_task_running_count）；全部结束 → 「后台任务已完成」 */
+	const runningCount: ComputedRef<number> = computed<number>((): number => {
+		let n: number = 0
+		rows.value.forEach((row: BgTaskRow): void => { if (row.status === 'loading') n += 1 })
+		return n
+	})
+	const headTitle: ComputedRef<string> = computed<string>((): string => {
+		const n: number = runningCount.value
+		return n > 0 ? t('chat.bg_task_running_count', { n: n.toString() }) : t('chat.bg_task_all_done')
+	})
+
+	const clockSrc: ComputedRef<string> = computed<string>((): string => clockIconUri(isDark.value, runningCount.value > 0))
+
+	/** 行状态图标：子代理 = 机器人（invocationId 非空）；bash = 扳手（PC bash 工具图标） */
+	function rowIcon(row: BgTaskRow): string {
+		const live: boolean = row.status === 'loading'
+		if (row.invocationId.length > 0) return agentIconUri(isDark.value, live)
+		return toolIconUri('bash', '', isDark.value, live)
+	}
+
+	function trashSrc(row: BgTaskRow): string {
+		return trashIconUri(isDark.value, row.killing)
+	}
+
+	/** 时长每秒刷新：组件级定时器（有运行中行才走表），onUnmounted 清理 */
+	const nowTick: Ref<number> = ref<number>(Date.now())
+	let timer: number = 0
+	function ensureTimer(): void {
+		if (runningCount.value > 0 && timer == 0) {
+			timer = setInterval((): void => { nowTick.value = Date.now() }, 1000)
+		} else if (runningCount.value === 0 && timer != 0) {
+			clearInterval(timer)
+			timer = 0
+		}
+	}
+	ensureTimer()
+	// 行状态变化时同步定时器（运行中 → 全部结束：停表；重新出现运行中行：重新走表）
+	watch(runningCount, (): void => { ensureTimer() })
+	onUnmounted((): void => {
+		if (timer != 0) {
+			clearInterval(timer)
+			timer = 0
+		}
+	})
+
+	/** 行状态文案：运行中「已运行 Xm Ys」；结束「已完成」；终止「已终止」；
+	 *  reject（bg_done exitCode≠0 / 子代理失败 / 整轮停止定格 / kill not_found）=「任务已结束」 */
+	function rowStatus(row: BgTaskRow): string {
+		if (row.status === 'loading' && row.startedAt > 0) {
+			return t('chat.bg_task_elapsed_running', { dur: formatBatchElapsed(row.startedAt, nowTick.value) })
+		}
+		if (row.killed) return t('chat.bg_task_killed')
+		/* reject = 非正常结束（bg_done exitCode≠0 / 子代理失败 / 整轮停止定格 / kill not_found）：
+		   复用 not_found 的「任务已结束」文案（不谎称「已完成」，也不冒充「已终止」） */
+		if (row.status === 'reject') return t('chat.bg_task_not_found')
+		return t('chat.bg_task_elapsed_done')
+	}
+
+	function onKill(row: BgTaskRow): void {
+		if (row.status !== 'loading' || row.killing) return
+		emit('kill', row.key)
+	}
+
+	function onClose(): void {
+		emit('close')
+	}
+</script>
+
+<style lang="scss">
+	.app-bg-task-panel {
+		/* PC 面板卡体：浅底 + 1px 边框 + 圆角，与交互卡同族但更紧凑（与过程行区分） */
+		margin-top: 8px;
+		margin-bottom: 4px;
+		padding: 10px 12px;
+		border-radius: 10px;
+		border-width: 1px;
+		border-style: solid;
+		border-color: var(--color-border);
+		background-color: var(--color-bg-card);
+		flex-direction: column;
+		align-items: stretch;
+		align-self: stretch;
+	}
+	/* 暗色：边框用 border-light 弱化（isDark 修饰类直挂，禁 .theme-dark .x 后代选择器） */
+	.app-bg-task-panel--dark {
+		border-color: var(--color-border-light);
+	}
+
+	.app-bg-task-panel__head {
+		flex-direction: row;
+		align-items: center;
+		align-self: stretch;
+		margin-bottom: 6px;
+	}
+	.app-bg-task-panel__head-icon {
+		flex-shrink: 0;
+		width: 14px;
+		height: 14px;
+		margin-right: 6px;
+	}
+	.app-bg-task-panel__head-title {
+		flex: 1;
+		min-width: 0;
+		font-size: 13px;
+		font-weight: 600;
+		line-height: 18px;
+		color: var(--color-text);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.app-bg-task-panel__close {
+		flex-shrink: 0;
+		width: 22px;
+		height: 22px;
+		margin-left: 6px;
+		border-radius: 11px;
+		align-items: center;
+		justify-content: center;
+	}
+	.app-bg-task-panel__close-x {
+		font-size: 16px;
+		line-height: 22px;
+		color: var(--color-text-tertiary);
+	}
+
+	.app-bg-task-panel__row {
+		flex-direction: row;
+		align-items: center;
+		align-self: stretch;
+		padding-top: 5px;
+		padding-bottom: 5px;
+	}
+	.app-bg-task-panel__row-icon {
+		flex-shrink: 0;
+		width: 14px;
+		height: 14px;
+		margin-right: 8px;
+	}
+	.app-bg-task-panel__row-main {
+		flex: 1;
+		min-width: 0;
+		flex-direction: column;
+		align-items: stretch;
+	}
+	.app-bg-task-panel__row-title {
+		flex-direction: row;
+		align-items: center;
+		align-self: stretch;
+	}
+	.app-bg-task-panel__row-name {
+		flex-shrink: 1;
+		min-width: 0;
+		font-size: 13px;
+		line-height: 18px;
+		color: var(--color-text);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.app-bg-task-panel__row-status {
+		flex-shrink: 0;
+		margin-left: 8px;
+		font-size: 12px;
+		line-height: 18px;
+		color: var(--color-text-tertiary);
+		white-space: nowrap;
+	}
+	.app-bg-task-panel__row-status--killed {
+		color: var(--color-text-secondary);
+	}
+	.app-bg-task-panel__row-status--stopped {
+		color: var(--color-text-secondary);
+	}
+	.app-bg-task-panel__row-desc {
+		align-self: stretch;
+		font-size: 12px;
+		line-height: 17px;
+		color: var(--color-text-secondary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.app-bg-task-panel__kill {
+		flex-shrink: 0;
+		width: 28px;
+		height: 28px;
+		margin-left: 6px;
+		align-items: center;
+		justify-content: center;
+	}
+	.app-bg-task-panel__kill-icon {
+		width: 14px;
+		height: 14px;
+	}
+</style>

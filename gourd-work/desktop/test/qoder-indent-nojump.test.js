@@ -15,9 +15,12 @@
  *     承担（卡内未入批回退态 10px），灰底块内距回基线 14px。
  *     旧口径「灰底块 padding-left 50/34px 只推文字」已废 —— 盒子左缘仍在 0px，
  *     浅底盖住 16px 处的引导线且比标题栏左凸，正是用户二次报障的根因。
- *  D. 防跳动：showThinking / showInlineThinking 必须是 no-op（只清残留、不建 DOM、
- *     不启计时器、不 scrollToBottom）；看门狗（startStreamWatchdog）与停止按钮
- *     （setBtnStopMode）接线不得随指示器一起被删。
+ *  D. 防跳动【2026-11-27 口径修订】：帧间隙指示器 showInlineThinking 仍必须 no-op；
+ *     showThinking 已改造为「发送即时反馈」（WorkBuddy/Qoder 式，用户拍板）：
+ *     只在【发送时】建一次气泡+温馨提示行（chat.wait_tip_0~7 随机轮换），
+ *     首帧到达 removeThinking 只隐藏+停表（wait-done），收尾 purgeThinking 整行移除。
+ *     防跳动本质不变：不得在帧间隙反复建删/置底。看门狗（startStreamWatchdog）与
+ *     停止按钮（setBtnStopMode）接线不得随指示器一起被删。
  *
  * 权威镜像（desktop / java static）逐字一致由既有契约（process-flat-contract ①）
  * 与本文件 D4 承担；构建产物副本另由 expand-scroll-and-indent D1 校验。
@@ -153,13 +156,34 @@ test('★ C1 ㉒ 层级由【卡体盒子】右移承担，灰底块内距回基
 
 /* ===== D. 底部指示器退役（防跳动） ===== */
 
-test('★ D1 showThinking 是 no-op：只清残留，不建 DOM/不启计时器/不滚动', () => {
+test('★ D1 showThinking = 发送即时反馈：只在发送时建一次，首帧隐藏/收尾整删（2026-11-27 修订）', () => {
     const body = fnBody(msgJs, 'showThinking');
-    assert.match(body, /removeThinking\(sess\)/, '保留残留清理');
-    assert.ok(!/thinking-row/.test(body), '不得再创建 .thinking-row');
-    assert.ok(!/startThinkingTimer/.test(body), '不得再启动计时器');
-    assert.ok(!/scrollToBottom/.test(body), '不得再触发置底（跳动源）');
-    assert.ok(!/innerHTML/.test(body), '不得再写 DOM');
+    /* 先清残留（purge 幂等），回放/游离容器不建 */
+    assert.match(body, /purgeThinking\(sess\)/, '进入前必须整行清残留（幂等）');
+    assert.match(body, /sess\._replaying/, '回放态不得创建（历史无等待语义）');
+    assert.match(body, /isDetachedRenderTarget/, '游离渲染容器不得创建');
+    /* 立即建助手气泡（身份头随发送同帧出现），提示行经 attachWaitTipRow 落 DOM */
+    assert.match(body, /ensureAssistantBubble\(sess\)/, '发送即建气泡：头像/名称不等首字');
+    assert.match(body, /attachWaitTipRow\(sess, bubbleEl\.parentNode\)/, '提示行接线');
+    assert.ok(!/thinking-row/.test(body), '不得复活旧的独立 .thinking-row（margin-bottom 28px 跳动源）');
+    /* 首帧到达路径：只隐藏+停表，不整删（整删只发生在 purgeThinking） */
+    const rm = fnBody(msgJs, 'removeThinking');
+    assert.match(rm, /clearInterval/, '首帧到达必须停轮换');
+    assert.match(rm, /wait-done/, '首帧到达只挂隐藏类');
+    assert.ok(!/\.remove\(\)/.test(rm), 'removeThinking 不得整行移除（收尾统一 purge）');
+    const pg = fnBody(msgJs, 'purgeThinking');
+    assert.match(pg, /clearInterval/, 'purge 必须停表');
+    assert.match(pg, /\.remove\(\)/, 'purge 必须整行移除');
+    /* 轮换只换文字：attachWaitTipRow 内不得 scrollToBottom 反复置底（仅建行时一次） */
+    const at = fnBody(msgJs, 'attachWaitTipRow');
+    assert.match(at, /textContent = waitTipText/, '轮换只换文字');
+    assert.ok(!/startThinkingTimer/.test(at), '不得复用旧的秒级计时器');
+    const scrollHits = (at.match(/scrollToBottom\(/g) || []).length;
+    assert.equal(scrollHits, 1, '只允许建行时置底一次，轮换定时器内不得置底');
+    /* 随机池：不重复上一条 */
+    const pk = fnBody(msgJs, 'pickWaitTipIndex');
+    assert.match(pk, /Math\.random\(\)/, '随机抽取');
+    assert.match(pk, /idx === lastIdx/, '与上一条重复时必须换一条');
 });
 
 test('★ D2 showInlineThinking 是 no-op：不再 ensure/显隐/计时/置底', () => {

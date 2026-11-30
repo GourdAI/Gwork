@@ -787,10 +787,11 @@ function resetStreamState(sess, opts) {
     try {
         if (typeof finishThinkingBlockCore === 'function') finishThinkingBlockCore(sess, sess);
         if (typeof finishAgentThinkingBlock === 'function') finishAgentThinkingBlock(sess);
-        // removeThinking 停的是消息区独立「圆点 + 相位文案 + Ns」等待行的计时器并移除元素；
-        // 旧实现只收了气泡内指示器（purgeInlineThinking），漏了它，导致不经过 finishStream 的
-        // 收尾路径（会话切换 / 中断对账）会留下永久闪动等待行与一直跳的计时器。
+        // removeThinking 只做「首帧到达隐藏 + 停表」（2026-11-27 发送即时反馈改造），
+        // 重置路径必须再走 purgeThinking【整行移除】：会话切换/中断等不经过 finishStream
+        // 的路径若只调 remove，提示行会以隐藏态永久残留 DOM（节点与引用不释放）。
         if (typeof removeThinking === 'function') removeThinking(sess);
+        if (typeof purgeThinking === 'function') purgeThinking(sess);
         if (typeof purgeInlineThinking === 'function') purgeInlineThinking(sess);
     } catch (e) { /* 收敛失败不应阻断状态重置 */ }
     // 相位一并复位，避免下一轮沿用上一轮的相位误报等待语义

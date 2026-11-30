@@ -1,16 +1,10 @@
-﻿//! auth.rs — 桌面端账号登录态（注册 / 登录 / 登出 / 会话保活）。
+//! auth.rs — 桌面端账号登录态（注册 / 登录 / 登出 / 会话保活）。
 //!
-//! 后台是同一套 `gourd-work-admin`（QuantumNous/new-api）的多站点反代：
-//! 国内 `https://www.gourd-ai.cn`、国际 `https://www.gourdwork.com`。
-//! 启动时并发探测两站 `/api/status`，谁先返回有效 JSON 就锁定谁，账号
-//! `/api/...` 与模型 `/v1/...` 全程共用这同一个 host（仅后缀不同）。
-//!
-//! 【2026-11 双站点改造】此前写死 `api.gourdwork.com`：该子域已下线，
-//! 而两个 www 站点的 `/api/status` 实测都是 200 JSON（同一个 start_time /
-//! system_name / setup，带 X-Oneapi-Request-Id）。系统语言/时区在 VPN、
-//! 海外用户、企业代理下会误判，因此用「竞速探测 + 健康检查」而不是猜地域：
-//! 国内站 RTT ~0.39s，国际站 ~2.86s；某站宕机自动落到另一站。选定后
-//! 全程锁定同一站点，会话 Cookie 与刷新令牌不会跨站重放（见 ensure_host）。
+//! 后台是 `gourd-work-admin`（QuantumNous/new-api），**唯一官方站点**
+//! `https://www.gourdwork.com`（2026-12 用户决策：后续只保留一个官网，
+//! 国内站 `www.gourd-ai.cn` 已下线，双站竞速探测随之移除）。
+//! 账号 `/api/...` 与模型 `/v1/...` 全程共用这同一个 host（仅后缀不同）。
+//! host 由 core 的 `official::OFFICIAL_HOST` 单一事实源提供，壳不维护字面量。
 //!
 //! ## 为什么在 Rust 侧发请求，而不是 WebView fetch
 //! 页面跑在 `tauri.localhost`，直连官方站点是跨源：登录/注册路由
@@ -73,10 +67,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::async_runtime;
 
-/// 探测前的默认站点（竞速成功后由 `select_best_host` 覆盖）。
-/// 直接引用 core 的单一事实源，不再各维护一份 host 字面量；生产请求一律
-/// 用 `AuthState::host()` —— 这个常量只在探测前/全部探测失败时生效。
-pub const AUTH_BASE_URL: &str = gourd_work_core::official::DEFAULT_OFFICIAL_HOST;
+/// 唯一官方站点 host（无 `/api`、`/v1` 后缀）。直接引用 core 的单一事实源，
+/// 壳不再维护 host 字面量；生产请求一律经 `AuthState::host()` 取它。
+pub const AUTH_BASE_URL: &str = gourd_work_core::official::OFFICIAL_HOST;
 const REFRESH_COOKIE_NAME: &str = "new_api_refresh";
 const KEYRING_SERVICE: &str = "gwork-desktop-account";
 const KEYRING_KEY: &str = "session";
@@ -136,16 +129,15 @@ pub struct AuthState {
     /// snapshot —— 后一个请求会读到前一个刚轮换写入的新 secret，从而
     /// 走正常的 current→next 轮换而非 previous 分支。
     session_lock: tokio::sync::Mutex<()>,
-    /// 运行时锁定的站点 host。启动时由 [`AuthState::select_best_host`] 竞速
-    /// 探测写入一次，之后**全程锁定同一站点**（登录 / key / 模型调用同 host，
-    /// 只有 /api 与 /v1 后缀不同），只在重启或会话失效时重新探测。
-    /// 用 `std::sync::RwLock`：临界区极短（只 clone 一个 String），网络请求
-    /// 全在锁外，不会阻塞 runtime。
-    base_url: std::sync::RwLock<String>,
-    /// 【幂等选路闸门】所有会发网络请求的入口都先 `await ensure_host()`。
-    /// 竞速探测只真正跑一次；并发调用一起等同一个结果，杜绝「用户在竞速
-    /// 完成前登录 → 先在默认站建会话、随后 host 被切走」的竞态。
-    host_ready: tokio::sync::OnceCell<String>,
+    /// 官方站点 host。生产固定为 [`AUTH_BASE_URL`]（core 的编译期常量），
+    /// **不可变**：登录 / key / 模型调用全程同一 host（只有 /api 与 /v1
+    /// 后缀不同）。保留为字段而非直接读常量，是为了让单测能用
+    /// `with_base_url` 注入本地 mock 服务地址。
+    base_url: String,
+    /// 【幂等健康检查闸门】首个网络入口前对站点做一次 `/api/status` 探测。
+    /// 并发调用一起等同一个结果；探测失败**不缓存**，下一次入口会重试，
+    /// 这样桌面开机早于网络就绪也不会把「离线」钉死整个进程生命周期。
+    host_ready: tokio::sync::OnceCell<()>,
     /// 会话被服务端判定不可恢复（terminal）后、本地清理由后台任务异步执行
     /// 期间的标记位。keeper / 启动恢复的清理是 spawn 出去的，`status()` 在
     /// 清理落地前仍会读到旧快照而报「已登录」；UI 的登录态校验（auth_refresh）
@@ -153,23 +145,20 @@ pub struct AuthState {
     /// 侧栏与官方模型面板得以同帧翻成未登录，而不是等下一次 60s 轮询。
     session_dead: std::sync::atomic::AtomicBool,
 }
-
 /// 站点健康探测：`GET {host}/api/status` 必须是 2xx + `success:true` +
 /// 显式 bool 配置。复用 [`parse_status_config`] 的严格判据，静态站的
 /// 200 HTML / 网关错误页 / 半残 JSON 都过不了（fail-closed）。
 /// `/api/status` 不需要 Origin，故这里不带任何会话凭据，纯粹比连通性与正确性。
-async fn probe_host(client: reqwest::Client, host: String) -> Option<String> {
-    let url = format!("{}/api/status", host);
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .ok()?;
+async fn probe_host(client: reqwest::Client, host: &str) -> bool {
+    let url = format!("{host}/api/status");
+    let Some(resp) = client.get(&url).header("Accept", "application/json").send().await.ok() else {
+        return false;
+    };
     let status = resp.status().as_u16();
-    let body = resp.text().await.ok()?;
-    parse_status_config(status, &body)?;
-    Some(host)
+    let Some(body) = resp.text().await.ok() else {
+        return false;
+    };
+    parse_status_config(status, &body).is_some()
 }
 
 impl AuthState {
@@ -177,7 +166,7 @@ impl AuthState {
         Self::with_base_url(AUTH_BASE_URL)
     }
 
-    /// 测试可注入本地地址；生产由启动竞速探测覆盖（默认站只作为探测前的值）。
+    /// 测试可注入本地地址（本地服务同样需回答 `/api/status`）；生产固定官方站。
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -196,103 +185,40 @@ impl AuthState {
             keeper_started: Mutex::new(false),
             keeper_app: Mutex::new(None),
             session_lock: tokio::sync::Mutex::new(()),
-            base_url: std::sync::RwLock::new(
-                base_url.into().trim_end_matches('/').to_string(),
-            ),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
             host_ready: tokio::sync::OnceCell::new(),
             session_dead: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// 所有网络入口的必经闸门：竞速选站**只跑一次**，并发调用共享同一结果。
-    /// 返回被锁定的 host。测试用 `with_base_url` 注入本地服务时，也由这里
-    /// 统一完成一次探测（本地服务同样回答 /api/status 即可）。
+    /// 所有网络入口的必经闸门：对唯一官方站点做一次 `/api/status` 健康检查，
+    /// 并发调用共享同一结果；返回站点 host（与 [`Self::host`] 一致）。
     ///
-    /// 【codereview 修复】探测**全部失败**时不把结果写进 `host_ready`
-    /// （`get_or_try_init` 返回 Err 不缓存），下一次网络入口会重新竞速。
-    /// 旧实现用 `get_or_init` + 失败回落默认站：桌面开机往往比网络就绪更快，
-    /// 一次「两站都连不上」就把整个进程生命周期钉死在默认国际站（实测 RTT
-    /// 2.86s），即使国内站（0.39s）随后完全可用也永不再探测。本次请求仍用
-    /// 默认站发出，不影响可用性。
+    /// 【健康检查失败不缓存】桌面开机往往比网络就绪更快，`get_or_try_init`
+    /// 返回 Err 时 OnceCell 不会记住结果，下一次网络入口会重新探测；本次
+    /// 请求仍按固定 host 发出（失败就由调用方如实报网络错误），不会把
+    /// 「离线」钉死整个进程生命周期。
     pub async fn ensure_host(&self) -> String {
-        match self
+        if self
             .host_ready
             .get_or_try_init(|| async {
-                self.select_best_host()
+                probe_host(self.client.clone(), &self.base_url)
                     .await
-                    .ok_or("all official hosts unreachable; will retry on next call")
+                    .then_some(())
+                    .ok_or("official host unreachable; will retry on next call")
             })
             .await
+            .is_err()
         {
-            Ok(host) => host.clone(),
-            // 探测失败：core 里已锁定默认站，直接用它，且下次调用会重试竞速。
-            Err(_) => gourd_work_core::official::host(),
+            tracing::warn!("official host /api/status probe failed; request proceeds anyway");
         }
+        self.host()
     }
 
-    /// 当前锁定的站点 host（无 `/v1`）。所有 `/api/...` 与 `/v1/...` 请求
-    /// 都以它为前缀 —— 用户口径「模型调用 API 与其它 API 同源、仅后缀不同」。
+    /// 官方站点 host（无 `/v1`）。所有 `/api/...` 与 `/v1/...` 请求都以它为
+    /// 前缀 —— 用户口径「模型调用 API 与其它 API 同源、仅后缀不同」。
     pub fn host(&self) -> String {
-        match self.base_url.read() {
-            Ok(g) => g.clone(),
-            Err(p) => p.into_inner().clone(),
-        }
-    }
-
-    /// 仅竞速探测回调调用：锁定站点。写入前由 core 侧再做一次白名单校验
-    /// （这个 host 决定进程内存里的用户 key 发往哪里，绝不允许任意值）。
-    fn lock_host(&self, host: &str) {
-        let h = host.trim().trim_end_matches('/').to_string();
-        match self.base_url.write() {
-            Ok(mut g) => *g = h,
-            Err(p) => *p.into_inner() = h,
-        }
-    }
-
-    /// 启动时对 `OFFICIAL_HOSTS` 并发竞速，**谁先返回有效响应用谁**。
-    ///
-    /// 这是「按当前网络环境选最优」的真实判据：系统语言/时区在 VPN、海外
-    /// 用户、企业代理下会误判，而 RTT + 健康检查不会；某站宕机也能自动
-    /// 落到另一站。
-    ///
-    /// 返回 `None` 表示两站都探测失败（离线/后台全挂）：此时仍把 core 与
-    /// 本地锁定到默认站（本次请求可以发出去），但**不**让 `ensure_host` 缓存
-    /// 结果，下一次网络入口会重新竞速。
-    ///
-    /// 胜出后同时写 core 的运行时选中站点：模型调用 (`LlmClient`) 必须与
-    /// 登录/取 key 走同一个 host，否则会话与 key 的目的地会分叉。
-    pub async fn select_best_host(&self) -> Option<String> {
-        let mut set = tokio::task::JoinSet::new();
-        for h in gourd_work_core::official::OFFICIAL_HOSTS {
-            set.spawn(probe_host(self.client.clone(), (*h).to_string()));
-        }
-        let mut winner: Option<String> = None;
-        while let Some(joined) = set.join_next().await {
-            if let Ok(Some(h)) = joined {
-                winner = Some(h);
-                break;
-            }
-        }
-        set.abort_all();
-        let Some(chosen) = winner else {
-            // 全部失败：锁定默认站保证本次请求可发，但不缓存选路结果。
-            let fallback = gourd_work_core::official::DEFAULT_OFFICIAL_HOST;
-            let _ = gourd_work_core::official::set_selected_host(fallback);
-            self.lock_host(fallback);
-            tracing::warn!("all official hosts unreachable; using default and will re-probe");
-            return None;
-        };
-        // set_selected_host 内部再做一次白名单校验：这个 host 决定 key 目的地。
-        if !gourd_work_core::official::set_selected_host(&chosen) {
-            let fallback = gourd_work_core::official::DEFAULT_OFFICIAL_HOST;
-            let _ = gourd_work_core::official::set_selected_host(fallback);
-            self.lock_host(fallback);
-            tracing::warn!("host probe returned a non-whitelisted value; fell back to default");
-            return None;
-        }
-        tracing::info!(host = %chosen, "official host selected by startup race");
-        self.lock_host(&chosen);
-        Some(chosen)
+        self.base_url.clone()
     }
 
     pub fn snapshot(&self) -> Option<StoredSession> {
@@ -979,7 +905,7 @@ fn session_from_auth_data(
 /// refresh/logout 必须带 Origin（见模块头注释）；login/register 带上也无害，
 /// 且能避免 secure cookie 部署下将来给这些路由补 guard 时出现不对称。
 fn request_origin(base: &str) -> String {
-    // 与 request.Host 同源：base 是竞速选站后锁定的站点 host。
+    // 与 request.Host 同源：base 是固定的官方站点 host。
     base.trim_end_matches('/').to_string()
 }
 
@@ -1705,9 +1631,8 @@ pub fn install(app: &tauri::AppHandle) -> Arc<AuthState> {
     let s = state.clone();
     let app_handle = app.clone();
     async_runtime::spawn(async move {
-        // 与登录/取 key 共用同一个幂等闸门：竞速选站只跑一次，restore 的
-        // refresh 与随后 prime 一定用同一个 host。全部探测失败保留默认站，
-        // 启动流程不因此卡死。
+        // 与登录/取 key 共用同一个幂等闸门：健康检查只跑一次，restore 的
+        // refresh 与随后 prime 一定用同一个 host。探测失败不阻塞启动流程。
         s.ensure_host().await;
         let status = s.restore().await;
         // 启动恢复出登录态：拉起设备中转（幂等）。app handle 由 install
@@ -2092,24 +2017,21 @@ mod tests {
         assert!(err.contains("404"), "static-site 404 must surface: {}", err);
     }
 
-    /// 双站点候选必须是 https、无尾斜杠，且默认站来自 core 的单一事实源。
-    /// Origin 头由当前锁定站点动态生成，与 request.Host 同源。
+    /// 唯一官方站点必须是 https、无尾斜杠，且壳常量与 core 单一事实源一致。
+    /// Origin 头由站点 host 派生，与 request.Host 同源。
     #[test]
     fn auth_base_url_uses_the_official_host_allowlist() {
+        assert_eq!(AUTH_BASE_URL, gourd_work_core::official::OFFICIAL_HOST);
+        assert_eq!(AUTH_BASE_URL, "https://www.gourdwork.com");
+        assert!(AUTH_BASE_URL.starts_with("https://") && !AUTH_BASE_URL.ends_with('/'));
+        // 国内旧站已下线，不得再出现在官方地址里。
+        assert!(!AUTH_BASE_URL.contains("gourd-ai.cn"));
+        // 壳与 core 的 relay base 必须同源，只差 /v1 后缀。
         assert_eq!(
-            AUTH_BASE_URL,
-            gourd_work_core::official::DEFAULT_OFFICIAL_HOST
+            gourd_work_core::official::base_url(),
+            format!("{AUTH_BASE_URL}/v1")
         );
-        assert!(gourd_work_core::official::OFFICIAL_HOSTS
-            .iter()
-            .all(|h| h.starts_with("https://") && !h.ends_with('/')));
-        assert!(gourd_work_core::official::OFFICIAL_HOSTS
-            .contains(&"https://www.gourd-ai.cn"));
-        assert!(gourd_work_core::official::OFFICIAL_HOSTS
-            .contains(&"https://www.gourdwork.com"));
-        for h in gourd_work_core::official::OFFICIAL_HOSTS {
-            assert_eq!(request_origin(h), *h);
-        }
+        assert_eq!(request_origin(AUTH_BASE_URL), AUTH_BASE_URL);
     }
 
     /// v2 信封必须能被 admin 的 DecryptPassword 语义解开：结构 4 段、
@@ -2318,7 +2240,7 @@ mod tests {
     // ── fresh_access_token（device_link 取 token；review 修复的决策真值表）──
     //
     // 注意：fresh_access_token 本体不做集成级单测——它入口的 ensure_host 会
-    // 竞速探测 OFFICIAL_HOSTS（真实公网站点），mock 不了也不该让单测打生产。
+    // 对真实公网官方站点做 /api/status 健康检查，mock 不了也不该让单测打生产。
     // 决策逻辑已抽成 refresh_failure_action 纯函数，在此枚举全部真值组合。
 
     #[test]

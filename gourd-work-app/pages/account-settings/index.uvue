@@ -88,7 +88,6 @@
 				if (paths.length === 0) return
 				// 演示用临时路径；接口接入后应上传并换成持久 URL
 				setAvatar(paths[0])
-				uni.showToast({ title: t('settings.avatarDone'), icon: 'none' })
 			}
 		})
 	}
@@ -101,11 +100,9 @@
 		renameVisible.value = false
 		const trimmed = value.trim()
 		if (trimmed.length === 0 || trimmed === name.value) return
-		// 真实调用后台 UpdateSelf（username + display_name 一起提交），失败回显后台文案
-		updateDisplayName(trimmed).then((): void => {
-			uni.showToast({ title: t('settings.renameDone'), icon: 'none' })
-		}, (err: any): void => {
-			uni.showToast({ title: errorToMessage(err), icon: 'none' })
+		// 真实调用后台 UpdateSelf（username + display_name 一起提交）；失败静默（移动端无 toast）
+		updateDisplayName(trimmed).catch((err: any): void => {
+			console.warn('[account-settings] rename failed: ' + errorToMessage(err))
 		})
 	}
 </script>

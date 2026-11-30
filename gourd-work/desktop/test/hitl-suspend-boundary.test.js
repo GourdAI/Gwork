@@ -127,7 +127,7 @@ test('★ 后端：handle_hitl_action 的 approve 与 deny 都走 spawn_resume�
     assert.ok(aStart > 0, '共享放行尾巴缺失');
     const aEnd = prod.indexOf('fn format_answers_for_llm(', aStart);
     const aBody = prod.slice(aStart, aEnd > aStart ? aEnd : undefined);
-    assert.ok(aBody.includes('spawn_resume('), '共享尾巴必须 spawn_resume 续跑');
+    assert.ok(/spawn_resume(_with_handle)?\(/.test(aBody), '共享尾巴必须经 spawn_resume(_with_handle) 续跑（2026-11-27：句柄先于命令执行注册，带句柄变体内部同一 run_react_session）');
     assert.ok(aBody.includes('execute_approved_command('), '共享尾巴必须真实执行被批准的命令');
     assert.ok(!aBody.includes('new_run_id()'), '共享尾巴不得自行铸造 runId');
 });
@@ -201,4 +201,85 @@ test('★ 后端：spawn_resume 沿用挂起 runId 并 reopen ledger（HITL 与 
     assert.ok(!body.includes('let run_id = new_run_id();'), '恢复不得 mint 新 runId');
     assert.ok(body.includes('state.change_ledger.reopen(&session_id, &run_id)'),
         '挂起段已 finish(ready=true)，不 reopen 则恢复段写的文件永远发不出帧');
+});
+
+/* ── 2026-11 用户报障「移动端审批后，PC 端的审批卡还一直显示，没有审批状态」 ──
+ * 根因：hitl_released 帧此前只有切 full 一处发送点；approve/deny（handle_hitl_action）
+ * 只消费挂起 + spawn_resume，不广播。提交方本机靠本地闭环收卡，【他端】（手机批准、
+ * 桌面还开着那张卡）收不到任何信号 → 卡永远 hitl-pending、按钮还能点、点了 409。
+ * 修复：handle_hitl_action 消费挂起后【立刻】广播 + 落盘 hitl_released（args.approved=true/false），
+ * 再执行命令/续跑；前端 releaseHitlCards 接 decision：approved=false 渲染「已拒绝」+ 红点
+ * （与本机点拒绝同形态），approved=true 转执行中并交给 action_start 接管同一张卡
+ * （与本机点批准同形态，避免「已放行」+ 另开一张输出卡的双行）。
+ *
+ * 2026-11-27 code review 修正：广播原先排在 auto_approve_and_resume【之后】，而该函数
+ * 会 await 已批准命令直到结束（timeout 可达分钟级）→ 长命令期间他端卡仍是待审批、
+ * 按钮可点；提交方 HTTP 200 也被拖到命令结束。现改为先广播后执行。 */
+
+test('★ 后端：handle_hitl_action 必须先广播 hitl_released 再执行已批准命令', () => {
+    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const start = prod.indexOf('async fn handle_hitl_action(');
+    const end = prod.indexOf('async fn auto_approve_and_resume(', start);
+    assert.ok(start > 0 && end > start, 'handle_hitl_action 边界锚点缺失');
+    const body = prod.slice(start, end);
+    assert.ok(body.includes('Frame::hitl_released_with('),
+        '审批决策后必须发 hitl_released：漏掉则他端（手机批准/桌面看卡）的审批卡永远停在待审批');
+    assert.ok(/hitl_released_with\([\s\S]*?Some\(approved\)/.test(body),
+        '释放帧必须携带本次决策（approved），否则他端无法区分「已放行」与「已拒绝」');
+    const cAt = body.indexOf('consume_suspension(');
+    const bAt = body.indexOf('broadcast_frame(');
+    const rAt = body.indexOf('auto_approve_and_resume(');
+    const dAt = body.indexOf('spawn_resume(');
+    assert.ok(cAt > 0, '必须先消费挂起（原子）');
+    assert.ok(bAt > cAt, '广播必须在消费挂起之后（挂起已原子消费，此刻广播才安全）');
+    assert.ok(rAt > bAt, '★ 广播必须先于执行已批准命令：auto_approve_and_resume 会 await 命令到结束，帧排它之后则长命令期间他端卡仍是待审批');
+    assert.ok(dAt > bAt, '广播同样必须先于拒绝路径的 spawn_resume');
+    assert.ok(body.includes('persist_frame('), '释放帧必须落盘，回放才能把历史里的审批卡收成终态');
+    assert.ok(body.includes('sp_action_id'), '释放帧的 actionId 以挂起点为准（请求可省略 id）');
+    // 同一函数内只允许一处 broadcast_frame（旧的尾部广播必须删掉，否则帧会发两次）
+    assert.strictEqual(body.split('broadcast_frame(').length - 1, 1, 'hitl_released 只能广播一次（旧的尾部广播应随顺序调整一并删除）');
+});
+
+test('★ 后端：批准路径 running 句柄必须先于命令执行注册，且与续跑共用 cancel token', () => {
+    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const start = prod.indexOf('async fn auto_approve_and_resume(');
+    const end = prod.indexOf('async fn resume_running_handle(', start);
+    assert.ok(start > 0 && end > start, 'auto_approve_and_resume 边界锚点缺失');
+    const body = prod.slice(start, end);
+    const reg = body.indexOf('resume_running_handle(');
+    const exec = body.indexOf('execute_approved_command(');
+    assert.ok(reg > 0 && exec > reg,
+        'running 句柄必须先于 execute_approved_command 注册：否则手机 15s 看门狗在命令执行期间 replay 得 running:false，把刚续跑的 run 误收口成已完成');
+    assert.ok(/execute_approved_command\([\s\S]*?handle\.cancel\.clone\(\)/.test(body),
+        '已批准命令必须拿到与续跑 run 同一把 cancel token：Stop 既要杀命令也要停续跑');
+    assert.ok(body.includes('spawn_resume_with_handle('), '批准路径必须把已注册的句柄交给续跑（不得二次注册覆盖）');
+    const hr = prod.slice(end, prod.indexOf('async fn spawn_resume(', end));
+    assert.ok(/resume_running_handle\([\s\S]*?register_running\([\s\S]*?\.await/.test(hr),
+        'resume_running_handle 内部必须 await register_running');
+});
+
+test('★ 前端：hitl_released 帧按 args.approved 三分流（拒绝→红点 / 批准→执行中接管 / 缺字段→已放行）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-streaming.js'), 'utf8').replace(/\r\n/g, '\n');
+    // 相位映射表里还有一个同名的 `case 'hitl_released':``（更靠前），必须锚定分发 switch 那处。
+    const i = src.indexOf("case 'hitl_released':\n");
+    assert.ok(i > 0, 'hitl_released 分发分支缺失');
+    const branch = src.slice(i, src.indexOf("case 'question'", i));
+    assert.ok(/chunk\.args \? chunk\.args\.approved/.test(branch), '分发必须读帧上的 args.approved');
+    assert.ok(/=== false \? 'reject' : \(relApproved === true \? 'approve' : null\)/.test(branch),
+        'approved=false → reject；approved=true → approve（接管形态）；缺字段 → null（切 full 旧帧保持「已放行」）');
+    const msg = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-message.js'), 'utf8').replace(/\r\n/g, '\n');
+    const fnAt = msg.indexOf('function releaseHitlCards(sess, actionId, decision) {');
+    assert.ok(fnAt > 0, 'releaseHitlCards 必须接 decision 参数');
+    const fn = msg.slice(fnAt, msg.indexOf('window.releaseHitlCards = releaseHitlCards;', fnAt));
+    assert.ok(/var rejected = decision === 'reject';/.test(fn), 'releaseHitlCards 必须按 decision 判拒绝态');
+    assert.ok(/var approved = decision === 'approve';/.test(fn), 'releaseHitlCards 必须按 decision 判批准态');
+    assert.ok(/addClass\(rejected \? 'reject' : 'done'\)/.test(fn), '拒绝态必须落 reject 红点（与本机点拒绝同形态）');
+    assert.ok(/rejected\s*\n?\s*\? GourdI18n\.t\('chat\.rejected'\)/.test(fn), '拒绝态标题必须走 chat.rejected（与本机点拒绝同词条）');
+    assert.ok(/GourdI18n\.t\('app\.access_released'\)/.test(fn), '缺字段（切 full）保持「已放行」词条');
+    // ★ 他机批准 = 本机点批准同形态：loading + approvedToolCard，由 action_start 接管同一张卡
+    assert.ok(/if \(approved\) \{[\s\S]*?addClass\('loading'\)/.test(fn),
+        '他机批准必须转 loading 执行中（与本机点批准同形态），不得直接置 done 终态');
+    assert.ok(/sess\.approvedToolCard = adoptedApprovedCard/.test(fn),
+        '他机批准必须把卡登记为 sess.approvedToolCard，让随后的 action_start 接管同一张卡回填输出（否则「已放行」+ 另开一张输出卡 = 双行）');
 });

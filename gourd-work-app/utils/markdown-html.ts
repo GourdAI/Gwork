@@ -12,7 +12,10 @@
  *   渲染不出圆角/内距，自造底色块曾是用户三轮报障来源，2026-11-27 拍板去掉）；
  * - UCSS 安全：不用 margin/padding/border 简写（原生端静默失效），块间距由
  *   app-md-text 的分段容器单边 margin-bottom 承担。
- * - 引用块左侧竖线；表格边框中性半透明色（深浅主题都可读）；
+ * - 引用块左侧竖线（几何在 app-md-text 原生容器）；表格只保留内距/加粗/对齐；
+ *   【正文 HTML 零底色零边框色】native rich-text 对内联色值解析不可靠，暗色下
+ *   会落成黑块（pre 底色、行内 code 灰胶囊、表头底色、单元格边框、分隔线先后
+ *   都是同一类真因，2026-11-27~28 连续四轮报障）——几何与色块一律交给原生 view；
  * - 链接品牌蓝；图片 max-width 防溢出。
  *
  * 纯函数、零依赖（uni/vue 都不碰）：verify-mobile-fixes.cjs 直接抽出来在 node 里跑断言。
@@ -25,10 +28,15 @@
  * 圆角/内边距/竖线必须落在原生 view 容器上（app-md-text 按 kind 分派），
  * rich-text 只负责容器内部的文字排版。以下三个纯函数供组件与 verify 脚本共用。 */
 
-/** 块级载体分类：'code' = 围栏代码块；'quote' = 引用块；'rich' = 其余走 rich-text */
+/** 块级载体分类：'code' = 围栏代码块；'quote' = 引用块；'hr' = 分隔线；'rich' = 其余走 rich-text
+ *  【codereview 缺陷 B · 2026-11-28】分隔线此前留在 rich-text 里并把 border-top-width 置 0
+ *  （rich-text HTML 禁止携带边框色）——结果「什么都不画」，正文里的 --- 彻底消失。
+ *  现在独立成 'hr' 块，由 app-md-text 用原生 view 画 1px 线（色走 var(--color-border)，
+ *  PC .md-content hr = border-top:1px solid var(--border-color); margin:14px 0）。 */
 export function mdBlockKind(html: string): string {
 	if (html.indexOf('<pre>') === 0) return 'code'
 	if (html.indexOf('<blockquote>') === 0) return 'quote'
+	if (html === '<hr/>') return 'hr'
 	return 'rich'
 }
 
@@ -87,6 +95,9 @@ function isMdContainerTag(tag: string): boolean {
 /** 容器开/闭事件（位置 + 标签整串；pos<0 = 无事件）。命名类型保证 UTS 模板推导
  *  与 verify 脚本 strip TS 的可剥性（混合元组在两端都难处理）。 */
 export type MdContainerEvent = { pos: number; closed: boolean; tag: string }
+
+/** 行内 code 配对结果（close<0 = 未闭合；limit = 未闭合时内容截断终点） */
+export type MdCodeMatch = { close: number; limit: number }
 
 /** 从 from 起找下一个容器开/闭事件；无事件 pos=-1。开标签须完整（含 '>'）。 */
 function nextMdContainerEvent(source: string, from: number): MdContainerEvent {
@@ -200,9 +211,16 @@ function appendMdTagStyle(openTag: string, style: string): string {
 			return openTag.slice(0, valueEnd) + separator + style + openTag.slice(valueEnd)
 		}
 	}
+	// 自闭合标签（<hr/>、<img …/>）：属性必须插在「/」之前，否则产出 <hr/ style="…">
+	// 这种畸形标签——native rich-text 解析器对它的行为不可控（可能整块降级）。
 	const closeIndex = openTag.lastIndexOf('>')
 	if (closeIndex < 0) return openTag
-	return openTag.slice(0, closeIndex) + ' style="' + style + '"' + openTag.slice(closeIndex)
+	let insertAt = closeIndex
+	if (insertAt > 0 && openTag.charAt(insertAt - 1) === '/') insertAt -= 1
+	if (insertAt > 0 && (openTag.charAt(insertAt - 1) === ' ' || openTag.charAt(insertAt - 1) === '\t')) {
+		return openTag.slice(0, insertAt) + 'style="' + style + '"' + openTag.slice(insertAt)
+	}
+	return openTag.slice(0, insertAt) + ' style="' + style + '"' + openTag.slice(insertAt)
 }
 
 /** 把 source 里所有 <tag …> 开标签注入 style（闭合标签与文本原样保留） */
@@ -227,9 +245,24 @@ function styleMdOpenTags(source: string, tag: string, style: string): string {
 	return result
 }
 
-/** 行内 code 专用：跳过处于未闭合 <pre> 内部的 code（块内 code 已单独配色）。
+/** 行内 code 专用：pre 之外的 <code>…</code> 整体转写成 <span>（引擎支持表内的
+ *  标签），并把样式注入到 span 上；处于未闭合 <pre> 内部的 code 原样保留
+ *  （块内 code 已单独配色，且正常路径由原生容器承载，不进 rich-text）。
  *  用「扫描到当前位置时的 pre 深度」判断而不是预计算偏移——字符串在注入过程中
- *  不断变长，任何预计算区间都会错位。 */
+ *  不断变长，任何预计算区间都会错位。
+ *
+ *  【codereview 加固 · 2026-11-28 缺陷 A】旧实现取「第一个 </code>」就转写，畸形
+ *  嵌套 <code>a<code>b</code> c</code> 会产出 <span>a<code>b</span> 这类交叉配对；
+ *  未闭合的行内 code 开标签则原样漏进 rich-text。解析器正常路径只在反引号配对
+ *  成功时产出 code、内容经 mdEscape，不会产生嵌套——但这是纯字符串管道，防御
+ *  必须在此钉死：
+ *  - 深度配对：从开标签起按 <code>/</code> 计数找配对闭合；内层 code 递归转写
+ *    （span 嵌套合法，样式同款，渲染等价）；
+ *  - 未闭合兜底：pre 之外没有配对闭合的 <code> 开标签（含流式截断）一律改写为
+ *    <span>（内容保留到串尾，不泄漏 <code> 标签进引擎）；
+ *  - 孤儿 </code>（无开标签）原样保留——native 解析器对孤儿闭合的容错是丢弃，
+ *    不会画出引擎内置灰底。
+ *  目标不变量：prepareMdHtml 输出里，pre 区间之外不存在任何 <code 开标签。 */
 function styleInlineCode(source: string, style: string): string {
 	let result = ''
 	let cursor = 0
@@ -238,7 +271,7 @@ function styleInlineCode(source: string, style: string): string {
 		const codeStart = findMdOpenTag(source, 'code', cursor)
 		const preOpen = findMdOpenTag(source, 'pre', cursor)
 		const preClose = source.indexOf('</pre>', cursor)
-		// 先处理最靠前的事件（code 注入 / pre 开 / pre 闭），维护深度
+		// 先处理最靠前的事件（code 开 / pre 开 / pre 闭），维护深度
 		const next = Math.min(
 			codeStart < 0 ? Infinity : codeStart,
 			preOpen < 0 ? Infinity : preOpen,
@@ -263,12 +296,73 @@ function styleInlineCode(source: string, style: string): string {
 		}
 		const end = source.indexOf('>', codeStart)
 		if (end < 0) { result += source.slice(cursor); break }
+		if (preDepth > 0) {
+			// 围栏内部：code 原样保留（已由 styleMdOpenTagsInRanges 配色）
+			result += source.slice(cursor, end + 1)
+			cursor = end + 1
+			continue
+		}
+		// 深度配对：找到与 codeStart 配对的 </code>（越过内层嵌套；pre 边界即视为未闭合）
+		const match = mdMatchInlineCode(source, end + 1)
+		if (match.close < 0) {
+			// 未闭合兜底：开标签改写为 span，内容延伸到配对边界/串尾
+			result += source.slice(cursor, codeStart)
+			result += '<span style="' + style + '">' + source.substring(end + 1, match.limit) + '</span>'
+			cursor = match.limit
+			continue
+		}
+		// 【2026-11-28 用户报障「阴影从哪来/圆角不对齐/换行粘连」· 第十五轮真因】
+		// 前十四轮清掉的只是管道自己注入的底色/内距/圆角——native rich-text
+		// 对 <code> 标签还有【引擎内置默认样式】（浅灰底 + 小圆角；官方支持表里
+		// 根本没有 code 标签，走的是兜底渲染）：inline 跨行时每行片段各画一段
+		// 圆角灰底，首尾不接、上下贴行粘连。任何内联 style 都盖不掉它。
+		// 对策：行内 code 不再以 <code> 标签进 rich-text，整体转写为引擎明确
+		// 支持的 <span>（零内置样式），样式只留等宽字体+字号+字色。
+		// 内层若还有 code（畸形嵌套），递归转写后再注入同款 span。
 		result += source.slice(cursor, codeStart)
-		const openTag = source.slice(codeStart, end + 1)
-		result += preDepth > 0 ? openTag : appendMdTagStyle(openTag, style)
-		cursor = end + 1
+		const inner = source.substring(end + 1, match.close)
+		result += '<span style="' + style + '">' + (inner.indexOf('<code') >= 0 ? styleInlineCode(inner, style) : inner) + '</span>'
+		cursor = match.close + '</code>'.length
 	}
 	return result
+}
+
+/** 从 from 起找与刚遇到的 <code …> 配对的 </code>：深度计数越过内层 <code>；
+ *  遇 <pre 开标签、</pre> 或段落闭合 </p> 即视为未闭合（行内 code 不得跨越围栏/
+ *  段落边界——否则兜底 span 会把 </p><p> 包进去形成交叉配对）。
+ *  返回 close = 配对闭合起点（<0 = 未闭合），limit = 未闭合时内容延伸的终点。 */
+function mdMatchInlineCode(source: string, from: number): MdCodeMatch {
+	let depth = 1
+	let cursor = from
+	while (cursor < source.length) {
+		const open = findMdOpenTag(source, 'code', cursor)
+		const close = source.indexOf('</code>', cursor)
+		const preOpen = findMdOpenTag(source, 'pre', cursor)
+		const preClose = source.indexOf('</pre>', cursor)
+		const paraClose = source.indexOf('</p>', cursor)
+		const next = Math.min(
+			open < 0 ? Infinity : open,
+			close < 0 ? Infinity : close,
+			preOpen < 0 ? Infinity : preOpen,
+			preClose < 0 ? Infinity : preClose,
+			paraClose < 0 ? Infinity : paraClose)
+		if (!isFinite(next)) return { close: -1, limit: source.length } as MdCodeMatch
+		if (next === close) {
+			depth -= 1
+			if (depth === 0) return { close: close, limit: close } as MdCodeMatch
+			cursor = close + '</code>'.length
+			continue
+		}
+		if (next === open) {
+			const gt = source.indexOf('>', open)
+			depth += 1
+			cursor = gt < 0 ? source.length : gt + 1
+			continue
+		}
+		// pre / 段落边界：行内 code 跨块视为畸形，内容截断在边界之前
+		return { close: -1, limit: next } as MdCodeMatch
+	}
+	return { close: -1, limit: source.length } as MdCodeMatch
 }
 
 /** 只对落在 ranges 内的 <tag …> 开标签注入 style（与 styleMdOpenTags 的 skip 语义互补） */
@@ -345,16 +439,22 @@ export function prepareMdHtml(html: string, dark: boolean): string {
 	result = styleMdOpenTags(result, 'blockquote', 'color:' + dim + ';')
 	result = styleMdOpenTags(result, 'a', 'color:#2979ff;')
 	// 代码块（pre）：正常路径由 app-md-text 用原生 view 容器承载（圆角/内边距在
-	// native rich-text 上不渲染）。这里保留 pre 的底色/字色注入作为兜底路径
+	// native rich-text 上不渲染）。这里保留 pre 的字色注入作为兜底路径
 	// （Web/降级形态下 prepareMdHtml 单独使用仍可读）。
-	// 【主题化 · 2026-11-27 用户报障「代码块和 PC 不一致」】PC --bg-code-block
+	// 【2026-11-27 用户报障「代码块和 PC 不一致」】PC --bg-code-block
 	// 亮色 #f6f6f7 浅底 / 暗色 #0f0f11 深底，此前两端都钉死深底 #111827——
-	// 亮色主题下移动端一块突兀黑块。兜底路径与原生容器同色板（theme.scss code-block-*）。
-	const codeBg: string = dark ? '#0f0f11' : '#f6f6f7'
+	// 亮色主题下移动端一块突兀黑块。
+	// 【2026-11-28 用户报障「暗黑模式正文背景有黑色」】pre 不再注入任何底色（原因见下方）。
 	const codeText: string = dark ? '#d4d4d4' : '#24292e'
 	const blocks = preRanges(result)
 	result = styleMdOpenTagsInRanges(result, 'code', 'font-family:monospace;font-size:13px;line-height:20px;color:' + codeText + ';', blocks)
-	result = styleMdOpenTags(result, 'pre', pad(16, 18, 16, 18) + 'border-radius:10px;background-color:' + codeBg + ';color:' + codeText + ';')
+	// 【兜底路径只留字色 · 2026-11-28 用户报障「暗黑模式正文背景有黑色」】native rich-text
+	// 对 pre 注入的 background-color 十六进制色值解析不可靠（暗色值 #0f0f11 落成纯黑底，
+	// 比页面 #17171a 更黑，正文里每个围栏代码块都渲成黑块）。围栏的正常路径是
+	// app-md-text 的原生 view 容器（UCSS 的 var(--color-code-block-bg) 跨端可靠），
+	// 这里的 pre 注入只服务 Web/降级形态；无底色贴字优于一块突兀黑块。
+	// 禁止再给 pre 注入 background-color（verify 回归锁）。
+	result = styleMdOpenTags(result, 'pre', pad(16, 18, 16, 18) + 'border-radius:10px;color:' + codeText + ';')
 	// 行内 code（pre 之外）：PC .md-content code = --bg-code 底 + 5px 圆角 + 2/7 内距。
 	// 【native 实测】inline span 上的 border-radius/padding 渲染不出：padding 还会把
 	// 底色向上下撑出 4px 跨行连成一片（用户报障「换行上下连接在一起」）——自研样式
@@ -364,12 +464,22 @@ export function prepareMdHtml(html: string, dark: boolean): string {
 	// 亮暗两端一律【零底色】：只留等宽字体+字号+字色区分行内代码（围栏代码块的
 	// PC 底色/圆角/内距由 app-md-text 原生 view 容器承担，不受影响）。
 	// 禁止再给 inline code 注入 background-color/border-radius/padding（verify 回归锁）。
+	// 【第十五轮真因】灰底不是管道注入的，是 native rich-text 对 <code> 标签的
+	// 引擎内置默认样式（styleInlineCode 已把行内 code 转写为 <span>，见其注释）。
 	const inlineCode: string = 'font-family:monospace;font-size:13px;line-height:20px;color:' + text + ';'
 	result = styleInlineCode(result, inlineCode)
+	// 【2026-11-28 用户再次报障「暗黑模式正文背景还是有黑色」】pre 底色拆掉后黑块仍在：
+	// native rich-text 对内联 rgba 色值的解析同样不可靠，暗色下会落成比页面底色更黑的
+	// 色块。管道里仅剩的几处 rgba 全部清除——正文 HTML 不再携带任何底色/边框色：
+	// 表格只保留内距、加粗表头与对齐（对齐 style 由解析器产出，原样保留）；分隔线不再画线。
+	// 表格的视觉分隔若后续需要，由原生 view 容器承载（与围栏/引用同一条路径）。
+	// 禁止再给 rich-text HTML 注入 background-color / border-*-color（verify 回归锁）。
 	result = styleMdOpenTags(result, 'table', 'border-collapse:collapse;')
-	result = styleMdOpenTags(result, 'th', 'border-top-width:1px;border-right-width:1px;border-bottom-width:1px;border-left-width:1px;border-top-style:solid;border-right-style:solid;border-bottom-style:solid;border-left-style:solid;border-top-color:rgba(127,127,127,0.38);border-right-color:rgba(127,127,127,0.38);border-bottom-color:rgba(127,127,127,0.38);border-left-color:rgba(127,127,127,0.38);' + pad(6, 8, 6, 8) + 'font-weight:700;background-color:rgba(127,127,127,0.12);')
-	result = styleMdOpenTags(result, 'td', 'border-top-width:1px;border-right-width:1px;border-bottom-width:1px;border-left-width:1px;border-top-style:solid;border-right-style:solid;border-bottom-style:solid;border-left-style:solid;border-top-color:rgba(127,127,127,0.38);border-right-color:rgba(127,127,127,0.38);border-bottom-color:rgba(127,127,127,0.38);border-left-color:rgba(127,127,127,0.38);' + pad(6, 8, 6, 8))
+	result = styleMdOpenTags(result, 'th', pad(6, 8, 6, 8) + 'font-weight:700;')
+	result = styleMdOpenTags(result, 'td', pad(6, 8, 6, 8))
 	result = styleMdOpenTags(result, 'img', 'max-width:100%;')
-	result = styleMdOpenTags(result, 'hr', 'border-top-width:1px;border-top-style:solid;border-top-color:rgba(127,127,127,0.3);')
+	// <hr/> 由 mdBlockKind 分类为独立 'hr' 块（原生 view 画线），不进 rich-text；
+	// 混排在 rich 块里的 hr（防御路径）仍置 0 宽——禁止 rich-text HTML 携带边框色。
+	result = styleMdOpenTags(result, 'hr', 'border-top-width:0;')
 	return result
 }

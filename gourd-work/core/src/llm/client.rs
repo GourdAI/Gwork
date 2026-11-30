@@ -47,7 +47,7 @@ impl LlmClient {
             let key = crate::official::bearer_key()
                 .ok_or_else(|| anyhow::anyhow!("请先登录官方账号"))?;
             model.api_key = key;
-            // 无条件固定官方 relay 到「竞速探测选中的那个站点」：settings.json
+            // 无条件固定官方 relay 到编译期唯一的官方站点：settings.json
             // 里若残留/被写入了别的 apiUrl，绝不能让进程内存里的用户 key 被
             // 发到第三方 host。官方源不是可配置自定义地址（契约 C/D 节）。
             // base 自带 /v1，Dialect::OpenAiChat 据此拼 /v1/chat/completions。

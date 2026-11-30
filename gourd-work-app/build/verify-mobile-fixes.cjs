@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 /* ===== build/verify-mobile-fixes.cjs =====
  * gourd-work-app 的两处纯逻辑回归（uni-app x 组件无法在本机装载，
  * 故直接取源码中的真实实现执行，不用副本）：
@@ -164,18 +164,21 @@ assert.ok(/export function formatElapsed\(/.test(tools), 'shared elapsed formatt
 // PC 对齐后：盖子收口 label 由 closeBatch 落「执行工具 N 次 · 思考 M 次」（chat.batch_done_count /
 // chat.batch_thinking_count）。整轮摘要 2026-11 定稿：compactTurn 只落「状态+耗时」短头，
 // 分类计数由 counts 驱动气泡层「图标+数字」chips（长文本拼接是窄屏折行遮挡真因，禁止回潮）。
-// chat.turn.tools/reasons/agents/texts 键保留在语言包（chips 语义与历史口径），不再拼进 summary。
+// chat.turn.tools/reasons/agents/texts 曾是长按 chip 的 toast 文案；2026-11-30「移动端无 toast」
+// 后整段移除（见 15-g3），这里不再要求它们存在。
 assert.ok(!/'\s*项'|\"\s*项\"|项'\)/.test(bubble), 'the bubble must not hard-code the Chinese item unit');
 assert.ok(!/parts\.push\(t\('chat\.turn\./.test(SRC) && !/msg\.summary = parts\.join/.test(SRC),
     'compactTurn must not concatenate count phrases into summary (chips render counts; long text wraps and overlaps)');
-assert.ok(/texts: state\.texts/.test(SRC), 'compactTurn must persist the texts count for the process-text chip');
+/* 【2026-11-28 问答卡压正文修复】texts 不再读 state.texts 累加器（续跑翻回时清零、卡前段
+   留原位不再收口 → 永远计不回来），改按 blocks 里可见 text 段真实计数。锁新形态 + 旧形态禁用。 */
+assert.ok(/texts: textSegs/.test(SRC) && /if \(item\.kind === 'text' && hasVisibleContent\(item\.body\)\) textSegs \+= 1/.test(SRC),
+    'compactTurn must count visible text segments from blocks for the process-text chip');
+assert.ok(!/texts: state\.texts/.test(SRC), 'compactTurn must not read state.texts (reset on resume; pre-card segment never re-closed)');
 assert.ok(/chat\.batch_done_count/.test(SRC) && /chat\.batch_thinking_count/.test(SRC),
     'closeBatch must label counts via chat.batch_done_count/thinking_count (PC parity)');
 assert.equal(langFiles.length, 12, 'expected 12 locale packs');
 for (const f of langFiles) {
     const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
-    assert.ok(typeof pack['chat.turn.tools'] === 'string' && /\{n\}/.test(pack['chat.turn.tools']),
-        f + ' must define chat.turn.tools with the {n} placeholder');
     assert.ok(typeof pack['chat.batch_done_count'] === 'string' && /\{count\}/.test(pack['chat.batch_done_count']),
         f + ' must define chat.batch_done_count with the {count} placeholder');
 }
@@ -268,14 +271,22 @@ for (const f of langFiles) {
         assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, f + ' must define ' + k);
     }
 }
-// 4-h) 审批必须本地闭环，不能等 hitl_released。
-//      内核 handle_hitl_action（mod.rs:2521-2577）只 resume、不广播；
-//      core 里 hitl_released 只有 mod.rs:1568 一个发送点（切到 full access）。
-//      等帧 = 卡片永远停在「提交中」，挂起任务在手机上再也点不动。
+// 4-h) 审批必须本地闭环，不能【等】hitl_released。
+//      【2026-11 更新】内核 handle_hitl_action 现在也广播 hitl_released（带 approved，
+//      且先于已批准命令执行发出），不再是「只有切 full 一个发送点」。但本端仍不等帧：
+//      提交已 200 即本地闭环（少一个网络往返，且长命令执行期间帧与 200 几乎同时到达）；
+//      帧到达时分支按「卡仍待审批」幂等跳过，不覆写本端的「已同意/已拒绝」原文。
+//      帧的真正受众是他端（手机批准 → 桌面收卡）。
 assert.ok(/function resolveInteract/.test(SRC) && /block\.interact = 'resolved'/.test(SRC),
     'a successful submit must close the card locally');
 assert.ok(/resolveInteract\(id, block, t\(approved \?/.test(SRC),
-    'approval must close locally instead of waiting for a hitl_released frame the kernel never sends');
+    'approval must close locally on HTTP 200 (hitl_released frame is for OTHER clients and must not overwrite this text)');
+// 帧分支必须幂等：只收「仍待审批态」的卡（status 非 done/reject），不覆写本端原文。
+// 【窗口 3000】分支前的注释块较长（挂起恢复/终态闸门说明），1600 字符窗口够不到守卫；
+// 窗口只决定"在哪段文本里找"，放宽不改变锁的语义。
+const releasedBranch = SRC.slice(SRC.indexOf("kind === 'hitl_released'"));
+assert.ok(/item\.status === 'done' \|\| item\.status === 'reject'\) return/.test(releasedBranch.slice(0, 3000)),
+    'hitl_released branch must skip already-resolved cards (idempotent; never overwrite local 已同意/已拒绝)');
 assert.ok(/resolveInteract\(id, block, echo\)/.test(SRC),
     'question answers must close locally too (frame only overwrites with the authoritative text later)');
 assert.ok(/\}, \(\): void => \{\n\s*resolveInteract/.test(SRC) || /onOk != null\) onOk\(\)/.test(SRC),
@@ -289,10 +300,16 @@ console.log('PASS  interact: ask/approval cards are operable on mobile (parse, s
 // 注释里就写着 running.delete（解释为什么不能清），断言前剥掉注释只查真实代码
 const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 const resolveFn = stripComments(extractBlock('function resolveInteract('));
-assert.ok(!/running\.delete/.test(resolveFn),
+assert.ok(!/(running\.delete|unmarkRunning)/.test(resolveFn),
     'resolveInteract must NOT clear running: the kernel resumes immediately after a successful submit');
-assert.ok(/appendStreamingPlaceholder\(conv\)/.test(resolveFn),
-    'resolveInteract must reopen a streaming tail when the suspended done already closed it');
+// 【2026-11-28 反转】旧锁要求 appendStreamingPlaceholder（答完回答别消失）。实锤它是
+// 「上条盖子 → 卡 → 下条盖子」三段竖排的真因（续跑段另起新 AI 消息，卡留在上一条，
+// 与 PC 同一气泡内按锚点分段不符）。现改为把卡所在尾条翻回 processing + 清挂起摘要，
+// 续跑段并回同一气泡；「回答别消失」由 S19（终态闸门）+ S23（同一气泡断言）共同守住。
+assert.ok(!/appendStreamingPlaceholder/.test(resolveFn),
+    'resolveInteract must flip the tail back to processing instead of opening a new AI message (resume stays in the card\'s bubble, PC anchor semantics)');
+assert.ok(/msg\.status = 'processing'/.test(resolveFn) && /msg\.summary = ''/.test(resolveFn),
+    'resolveInteract must reset status + clear the suspended Compact summary so the resume done recomputes it');
 // submitInteract 不清 runId（spawn_resume 沿用原 runId，清掉会停不掉续跑）
 const submitFn = stripComments(extractBlock('function submitInteract('));
 assert.ok(!/cursor\.runId = ''/.test(submitFn),
@@ -408,7 +425,7 @@ console.log('PASS  round3: empty-text attachment frames render, echo overwrite r
 
 const homeSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'index.uvue'), 'utf8');
 const drawerSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-conv-drawer', 'app-conv-drawer.uvue'), 'utf8');
-const wsSheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-ws-sheet', 'app-ws-sheet.uvue'), 'utf8');
+const wsSheetSrc = ''; // app-ws-sheet 已删除（run-sheet 单一入口），保留变量名避免下方无关引用报错
 const viewportSrc = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useViewport.ts'), 'utf8');
 const runEnvSrc = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.ts'), 'utf8');
 const workspacesSrc = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useWorkspaces.ts'), 'utf8');
@@ -444,14 +461,25 @@ assert.ok(!/app-drawer__ws-row--on/.test(drawerSrc) && !/spaces\.setCurrent/.tes
 assert.ok(/@click\.stop="onNewInWorkspace\(ws\.root\)"/.test(drawerSrc),
 	'the workspace + must stay a per-space new-chat entry');
 
-// 8-e) 工作空间选择迁移到新对话侧：composer chip → ws sheet → env.setWorkspace；
-//      新建对话默认「对话」，侧栏＋默认对应空间
-assert.ok(/showWs/.test(composer) && /emit\('open-ws'\)/.test(composer),
-	'the welcome composer must carry a workspace chip');
-assert.ok(/app-ws-sheet/.test(homeSrc) && /openSheet\('ws'\)/.test(homeSrc) && /@select="onPickWorkspace"/.test(homeSrc),
-	'home must host the workspace picker sheet wired to the chip');
-assert.ok(/DEFAULT_WORKSPACE/.test(wsSheetSrc) && /home\.ws\.chatHint/.test(wsSheetSrc),
-	'the picker must offer the no-workspace chat row first');
+// 8-e) 【2026-11 用户报障「新增任务页无法选权限、操作比较割裂」+ WorkBuddy 三张截图定稿】
+//      头部 env-bar 的设备段与工作空间段都开【同一个】任务运行设置弹层（旧实现工作空间段
+//      另开一个 app-ws-sheet，权限藏在第二个弹层里 → 割裂）。独立 ws-sheet 已删除。
+//      composer 工具行不再放 ws chip；工作空间/权限选择经 run-sheet → env.setWorkspace / setPermission。
+const envBarSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-env-bar', 'app-env-bar.uvue'), 'utf8');
+const headerSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'components', 'home-header.uvue'), 'utf8');
+assert.ok(!/open-ws/.test(composer) && !/showWs/.test(composer) && !/wsLabel/.test(composer),
+	'the composer must not carry a workspace chip (the user moved workspace selection to the header)');
+assert.ok(!/wsSelectable|open-ws/.test(envBarSrc) && (envBarSrc.match(/emit\('open-run'\)/g) || []).length === 2,
+	'the header env-bar must route BOTH segments (device + workspace) to the single run sheet');
+assert.ok(!/open-ws|ws-selectable/.test(headerSrc) && /@open-run="emit\('open-run'\)"/.test(headerSrc),
+	'home-header must only expose open-run from the env-bar');
+assert.ok(!/app-ws-sheet|openSheet\('ws'\)/.test(homeSrc),
+	'home must not host a separate workspace sheet anymore (single run-sheet entry)');
+assert.ok(!fs.existsSync(path.join(__dirname, '..', 'components', 'app-ws-sheet')),
+	'the standalone app-ws-sheet component must be deleted (dead code after the run-sheet consolidation)');
+assert.ok(/app-run-sheet/.test(homeSrc) && /@update-workspace="onUpdateWorkspace"/.test(homeSrc)
+	&& /@update-permission="onUpdatePermission"/.test(homeSrc) && /@update-device="onUpdateDevice"/.test(homeSrc),
+	'home must wire the run sheet to setWorkspace / setPermission / setDevice');
 assert.ok(/beginNewSession\(true\)/.test(homeSrc) && /resetWorkspace/.test(runEnvSrc),
 	'new chat must reset the workspace to the global chat area (unselected = chat)');
 assert.ok(/env\.setWorkspace\(root\)/.test(homeSrc) && /@new-in-ws="onNewInWorkspace"/.test(homeSrc),
@@ -535,9 +563,10 @@ assert.ok(/showSpeechError/.test(composer) && /home\.voice\.permSettings/.test(c
 	'the composer must show a go-to-settings dialog instead of a dead-end toast on permanently denied permission');
 
 // 9-e) 权限引导词条 12 语言齐备（GWork 品牌词由 verify-i18n 另行校验）
+// home.voice.permDenied 原是 toast 文案，2026-11-30「移动端无 toast」后成死 key，不再要求
 for (const f of langFiles) {
 	const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
-	for (const k of ['home.voice.permTitle', 'home.voice.permContent', 'home.voice.permSettings', 'home.voice.permCancel', 'home.voice.permDenied']) {
+	for (const k of ['home.voice.permTitle', 'home.voice.permContent', 'home.voice.permSettings', 'home.voice.permCancel']) {
 		assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, f + ' must define ' + k);
 	}
 }
@@ -723,11 +752,15 @@ for (const [label, src] of [['chat', chatSrc], ['home', homeSrc]]) {
 	assert.ok(/sendMessage\((?:conv|created)\.id, content, (?:undefined|created\.ready), atts,/.test(src),
 		label + ' must hand pending attachments to sendMessage with a failure-restore callback');
 }
-// 技能 tag 链路必须保留（attachTag 唯一合法写入方：选技能）。
-// 技能选择改为 id + 再点取消后，写入是三元式 `cond ? t('home.skillTag',…) : ''`
-// （对象字面量里有分号），断言只钉「写入表达式含 skillTag 文案」，不锁直赋形态。
-assert.ok(/attachTag\.value = [^\n]*t\('home\.skillTag'/.test(chatSrc),
-	'the skill tag writer must survive (it is the only legitimate attachTag user)');
+// 技能 tag 链路必须保留：attachTag 唯一合法写入方是 useRunEnv 的 syncSkillTag（多选汇总）。
+// 页面/组件不得直接写 attachTag——旧实现两处宿主各写一份，多选后口径必然分叉。
+const runEnvForTag = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.ts'), 'utf8');
+assert.ok(/function syncSkillTag\(\)/.test(runEnvForTag) && /attachTag\.value = [^\n]*t\('home\.skillTag'/.test(runEnvForTag),
+	'the skill tag writer must live in useRunEnv.syncSkillTag (the only legitimate attachTag user)');
+for (const src of [chatSrc, fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'index.uvue'), 'utf8')]) {
+	assert.ok(!/attachTag\.value\s*=/.test(src),
+		'pages must not write attachTag directly (multi-select summary is centralised in the hook)');
+}
 // attach-picker：真实上传路径三要素（base64 读取、图片压缩、大小上限）
 const picker = fs.readFileSync(path.join(__dirname, '..', 'utils', 'attach-picker.ts'), 'utf8');
 assert.ok(/getFileSystemManager\(\)/.test(picker) && /readFile/.test(picker) && /base64/.test(picker),
@@ -753,13 +786,17 @@ assert.ok(/key: 'md-' \+ i\.toString\(\)/.test(mdComp),
 // prepareMdHtml：strip TS 后直接执行
 const mdUtilsSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'markdown-html.ts'), 'utf8');
 const mdUtilsJs = mdUtilsSrc
-	.replace(/export type MdPart = \{[\s\S]*?\}\n/, '')
-	.replace(/export type MdContainerEvent = \{[\s\S]*?\}\n/, '')
+	// 行尾无关（\r?\n）：源文件 LF/CRLF 均可被 strip，否则 type 别名残留导致 new Function 语法错误
+	.replace(/export type MdPart = \{[\s\S]*?\}\r?\n/, '')
+	.replace(/export type MdContainerEvent = \{[\s\S]*?\}\r?\n/, '')
+	.replace(/export type MdCodeMatch = \{[\s\S]*?\}\r?\n/, '')
 	.replace(/export /g, '')
 	.replace(/:\s*Array<\[number, number\]>/g, '')
 	.replace(/:\s*MdPart\[\]/g, '')
 	.replace(/:\s*MdContainerEvent\b/g, '')
 	.replace(/\bas MdContainerEvent\b/g, '')
+	.replace(/:\s*MdCodeMatch\b/g, '')
+	.replace(/\bas MdCodeMatch\b/g, '')
 	.replace(/\bas MdPart\b/g, '')
 	.replace(/:\s*string\[\]/g, '')
 	.replace(/:\s*string\b/g, '').replace(/:\s*number\b/g, '').replace(/:\s*boolean\b/g, '');
@@ -767,30 +804,75 @@ const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, md
 const styled = md.prepareMdHtml('<h2>真因</h2><p>这是 <strong>加粗</strong> 与 <code>inline</code></p><pre><code class="language-ts">const a = 1</code></pre>', false);
 assert.ok(/<h2 style="[^"]*font-size:18px/.test(styled), 'h2 must get the PC-aligned 18px heading style');
 assert.ok(/<strong>加粗<\/strong>/.test(styled), 'inline semantics must survive untouched');
-// 【2026-11-27 用户报障「代码块和 PC 不一致」】PC --bg-code-block 亮色 #f6f6f7 / 暗色 #0f0f11，
-// 兜底路径必须随主题翻转（此前两端钉死深底 #111827，亮色下突兀黑块）
-assert.ok(/<pre style="[^"]*background-color:#f6f6f7[^"]*"/.test(styled), 'light-mode code fences must get the PC light block background');
+// 【2026-11-28 用户报障「暗黑模式正文背景有黑色」】prepareMdHtml 的 pre 兜底注入
+// 【禁止任何 background-color】：同一份带样式 HTML 在 native rich-text 上，十六进制
+// 暗色底值解析不可靠会落成纯黑，比页面 #17171a 更黑——正文里每个围栏代码块都渲成
+// 黑块（行内 code 黑胶囊的同一类真因，第十三轮已拆）。围栏的 PC 底色/圆角/内距
+// 唯一载体是 app-md-text 的原生 view 容器（UCSS var(--color-code-block-bg)）。
+assert.ok(!/<pre style="[^"]*background-color/.test(styled) && !/<pre style="[^"]*background-color/.test(md.prepareMdHtml('<pre><code>x</code></pre>', true)),
+	'code fence fallback must inject NO background-color (native rich-text drops the hex value to pure black in dark mode)');
+assert.ok(/<pre style="[^"]*border-radius:10px/.test(styled) && /<pre style="[^"]*padding-left:18px/.test(styled),
+	'code fence fallback keeps PC geometry (10px radius / 16-18 padding) for the Web/degraded form');
 assert.ok(/<code class="language-ts" style="[^"]*color:#24292e/.test(styled),
 	'light-mode code inside pre must pin the PC dark text color (rich-text does not inherit color)');
 const styledPreDark = md.prepareMdHtml('<pre><code>x</code></pre>', true);
-assert.ok(/<pre style="[^"]*background-color:#0f0f11[^"]*"/.test(styledPreDark) && /color:#d4d4d4/.test(styledPreDark),
-	'dark-mode code fences must flip to the PC dark palette (#0f0f11 bg / #d4d4d4 text)');
+assert.ok(/color:#d4d4d4/.test(styledPreDark),
+	'dark-mode code fences must flip to the PC dark palette text (#d4d4d4)');
 // 【2026-11-27 第十三轮 · 用户拍板「阴影块修改不好就去掉」】行内 code 亮暗两端
 // 一律【零底色零几何】：native inline span 的 border-radius/padding 渲染不出
 // （padding 还会把底色向上下撑出 4px 连成一片），自造 rgba 灰胶囊在暗色深底上
 // 实测渲成黑色阴影块、亮色下直角灰块不对齐 PC 圆角——用户三轮报障的真因。
 // 行内代码只靠等宽字体+字号+字色区分；围栏代码块的 PC 几何由原生 view 容器承担。
 const styledInlineDark = md.prepareMdHtml('<p>这是 <code>inline</code> 代码</p>', true);
-assert.ok(!/<code style="[^"]*background-color/.test(styled) && !/<code style="[^"]*background-color/.test(styledInlineDark),
-	'inline code must carry NO background in either theme (fabricated chips rendered as black shadow blocks / non-PC square gray blocks)');
-assert.ok(!/<code style="[^"]*padding-(?:top|bottom)/.test(styled),
-	'inline code must NOT carry vertical padding (native span background bleeds into adjacent lines)');
-assert.ok(!/<code style="[^"]*border-radius/.test(styled) && !/<code style="[^"]*border-radius/.test(styledInlineDark),
-	'inline code must NOT carry border-radius (native inline span cannot render it; user-final: drop instead of faking)');
-assert.ok(/<code style="[^"]*color:#1f2328/.test(styled) && /<code style="[^"]*color:#e8eaed/.test(styledInlineDark),
+// 【2026-11-28 第十五轮 · 用户报障「阴影从哪来/圆角不对齐/换行粘连」真因】前十四轮
+// 清掉的只是管道自己注入的底色/内距/圆角（四个 APK 包内实测均为 0 命中），灰底仍在
+// ——来源是 native rich-text 对 <code> 标签的【引擎内置默认样式】（浅灰底+小圆角；
+// 官方支持表里根本没有 code 标签）。inline 跨行时每行片段各画一段圆角灰底：首尾
+// 不接、上下贴行粘连。对策：行内 code 不以 <code> 标签进 rich-text，整体转写为引擎
+// 明确支持的 <span>（零内置样式）。围栏内 code 仍保留（走原生容器，不进 rich-text）。
+const inlineSpan = /<span style="([^"]*)">inline<\/span>/;
+const inlineStyleLight = inlineSpan.exec(styled);
+const inlineStyleDark = inlineSpan.exec(styledInlineDark);
+assert.ok(inlineStyleLight != null && inlineStyleDark != null,
+	'inline code must render as <span>, never as a <code> tag (native rich-text paints a built-in gray chip on <code>: misaligned radius + wrapped lines glued together)');
+assert.ok(!/<code[^>]*>inline<\/code>/.test(styled) && !/<code[^>]*>inline<\/code>/.test(styledInlineDark),
+	'no inline <code> tag may leak into rich-text HTML (the engine chip cannot be overridden by any inline style)');
+[inlineStyleLight, inlineStyleDark].forEach((m) => {
+	const s = m[1];
+	assert.ok(!/background-color/.test(s), 'inline code span must carry NO background (user-final: no chip at all)');
+	assert.ok(!/padding/.test(s), 'inline code span must carry NO padding (native span background bleeds into adjacent lines)');
+	assert.ok(!/border-radius/.test(s), 'inline code span must carry NO border-radius (native inline span cannot render it)');
+	assert.ok(/font-family:monospace/.test(s), 'inline code keeps the monospace family as its only visual distinction');
+});
+assert.ok(/color:#1f2328/.test(inlineStyleLight[1]) && /color:#e8eaed/.test(inlineStyleDark[1]),
 	'inline code must pin its own themed text color (rich-text does not inherit)');
-assert.ok(/<code style="[^"]*font-family:monospace/.test(styled),
-	'inline code keeps the monospace family as its only visual distinction');
+assert.ok(/<code class="language-ts" style="[^"]*font-family:monospace/.test(styled),
+	'code inside a fence keeps its <code> tag (rendered by the native container, not rich-text)');
+// 【2026-11-28 用户再次报障「暗黑模式正文背景还是有黑色」· 第十四轮】pre 底色拆掉后
+// 黑块仍在——native rich-text 对内联 rgba 色值同样解析不可靠，暗色下落成黑块。
+// 管道里仅剩的 rgba（表头底色 .12 / 单元格四边 .38 / 分隔线 .3）全部清除。
+// 总回归锁：任何主题下，整份 rich-text HTML 不得出现 background-color / border-*-color / rgba()。
+const tableSrc = '<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table><hr/>';
+[false, true].forEach((darkMode) => {
+	const out = md.prepareMdHtml(tableSrc + '<p>这是 <code>inline</code> 与 <strong>加粗</strong></p><pre><code class="language-ts">const a = 1</code></pre>', darkMode);
+	assert.ok(!/background-color/.test(out),
+		'rich-text HTML must carry NO background-color at all (dark=' + darkMode + '; native rich-text drops rgba/hex backgrounds to black blocks)');
+	assert.ok(!/border-(?:top|right|bottom|left)-color/.test(out) && !/border-color/.test(out),
+		'rich-text HTML must carry NO border colors at all (dark=' + darkMode + '; native rich-text drops rgba borders to black blocks)');
+	assert.ok(!/rgba\(/.test(out),
+		'rich-text HTML must carry NO rgba() values at all (dark=' + darkMode + '; every rgba in this pipeline has rendered as a black block in dark mode)');
+	assert.ok(/<th style="[^"]*font-weight:700/.test(out) && /<td style="[^"]*padding-left:8px/.test(out),
+		'table keeps only padding/bold (dark=' + darkMode + ')');
+});
+assert.ok(/<th style="text-align:center;[^"]*font-weight:700/.test(md.prepareMdHtml('<table><thead><tr><th style="text-align:center;">A</th></tr></thead></table>', true)),
+	'table header alignment style produced by the parser must survive (append, not overwrite)');
+// 【第十四轮顺带修复】自闭合标签的属性注入位置：旧实现用 lastIndexOf('>') 产出
+// <hr/ style="…"> 畸形标签，native rich-text 对它行为不可控。属性必须落在「/」之前。
+const selfClosing = md.prepareMdHtml('<hr/><p><img src="https://x.dev/a.png" alt="a"/></p>', true);
+assert.ok(selfClosing.includes('<hr style="border-top-width:0;"/>') && !/\/ style=/.test(selfClosing),
+	'self-closing tags must receive style attributes before the slash (never <hr/ style=…>)');
+assert.ok(selfClosing.includes('<img src="https://x.dev/a.png" alt="a" style="max-width:100%;"/>'),
+	'img self-closing tag must carry max-width inside the tag before the slash');
 // 列表行距（PC li margin:4px 0）：单边 margin-bottom 展开，li 之间不再贴连
 assert.ok(/<li style="[^"]*margin-bottom:4px/.test(md.prepareMdHtml('<ul><li>a</li><li>b</li></ul>', false)),
 	'list items must carry single-side margin-bottom (PC 4px breathing room, shorthand silently drops)');
@@ -811,6 +893,34 @@ const mdCompSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-
 assert.ok(/index < segments\.length - 1 \? 'margin-bottom:7px;/.test(mdCompSrc),
 	'markdown block wrapper must add a single-side margin between segments (last block excluded)');
 assert.ok(/line-height:24px/.test(mdCompSrc), 'mobile body line-height must match PC breathing room');
+// 【codereview 缺陷 B · 2026-11-28 彻底修复】分隔线独立成 'hr' 块走原生 view：
+// 此前 hr 留在 rich-text 里且边框置 0 宽（rich-text HTML 禁止边框色）→ 什么都不画。
+assert.equal(md.mdBlockKind('<hr/>'), 'hr', 'thematic break must classify as the native hr container (rich-text cannot draw the line)');
+assert.ok(/v-else-if="seg\.kind === 'hr'" class="app-md-text__hr"/.test(mdCompSrc),
+	'app-md-text must render the hr block as a native view (not rich-text)');
+assert.ok(/&__hr \{[^}]*height: 1px;[^}]*margin-top: 7px;[^}]*margin-bottom: 7px;[^}]*background-color: var\(--color-border\);/.test(mdCompSrc),
+	'hr native view must be a 1px line in --color-border with 7px/7px (stacks with the 7px segment gap into the PC 14px/14px)');
+// 只禁「声明」形态 box-shadow:（<style> 内注释合法出现「禁止 box-shadow」字样）
+assert.ok(!/box-shadow\s*:/.test(mdCompSrc.slice(mdCompSrc.indexOf('<style'))), 'md-text styles must never paint a box-shadow (user-final: no shadow on mobile)');
+// 【codereview 缺陷 A · 2026-11-28 彻底修复】styleInlineCode 深度配对 + 未闭合兜底：
+// 任何输入下 pre 之外不得存在 <code 开标签（引擎对 <code> 画内置灰底，inline style 盖不掉）。
+{
+	const stripPre = (s) => s.replace(/<pre[\s\S]*?<\/pre>/g, '');
+	const noLeak = (src, name) => {
+		const out = md.prepareMdHtml(src, false);
+		assert.ok(!/<code/.test(stripPre(out)), name + ': no <code open tag may leak outside pre fences');
+		assert.ok(!/<span[^>]*>[^<]*<\/p>/.test(out) || !/<span[^>]*>[^<]*<\/p>[^<]*<\/span>/.test(out), name + ': fallback span must not cross a paragraph boundary');
+	};
+	noLeak('<p><code>a<code>b</code> c</code> d</p>', 'nested code');
+	noLeak('<p>x <code>abc</p><p>y</p>', 'unclosed code');
+	noLeak('<p>a </code> b</p>', 'orphan close');
+	noLeak('<p><code>a</p><pre><code>f</code></pre>', 'code crossing a pre boundary');
+	const nested = md.prepareMdHtml('<p><code>a<code>b</code> c</code> d</p>', false);
+	assert.ok(/<span[^>]*>a<span[^>]*>b<\/span> c<\/span> d/.test(nested),
+		'nested inline code must recurse into well-nested spans (never cross-paired tags)');
+	assert.ok(/<code[^>]*>f<\/code>/.test(md.prepareMdHtml('<p><code>a</p><pre><code>f</code></pre>', false)),
+		'fence code must keep its <code> tag while the crossing inline code is rewritten');
+}
 const styledDark = md.prepareMdHtml('<h3>x</h3><blockquote>q</blockquote>', true);
 assert.ok(/color:#e8eaed/.test(styledDark), 'dark mode headings must flip to light text');
 assert.equal(md.findMdOpenTag('<codex> <code>', 'code', 0), 8, 'tag matcher must not hit prefix collisions like <codex>');
@@ -836,6 +946,21 @@ assert.ok(!/app-md-text__code--dark/.test(mdCompSrc) && !/code-shadow/.test(mdCo
 	'the fabricated code-shadow modifier/palette references must stay deleted (PC has no code shadow)');
 assert.ok(!/^\s*\.theme-dark \.app-md-text[^\n]*\{/m.test(mdCompSrc),
 	'no descendant .theme-dark rule blocks may remain in app-md-text (silently dead in vapor mode)');
+// 【2026-11-27 用户六轮报障「暗黑模式正文背景有黑色」· 真机像素实测定案】前四轮都在
+// 清 HTML 样式管道的底色（pre/inline code/表格/分隔线），第五轮给 rich-text 声明
+// transparent——全部无效。真因：native rich-text（vapor C 实现）把正文节点区域刷成
+// #121212（Android 深色主题默认 colorBackground），且 background-color: transparent
+// 在真机上不生效（第六轮真机截图复测：段落仍 #121212 / 间隙 #17171A）。
+// 【用户拍板方案】不再与原生层对抗，暗色页面底直接与原生同色：theme.scss 'bg' 与
+// theme.json dark 段都 = #121212，bg-card/bg-hover 等差平移。下方两条锁钉死同值契约。
+// rich-text 的 transparent 声明保留（亮色下无害；若某端原生 honoring 它则更干净）。
+const richStyleRule = mdCompSrc.match(/&__rich \{[\s\S]*?\n\t\t\}/);
+assert.ok(richStyleRule != null && /background-color: transparent/.test(richStyleRule[0]),
+	'rich-text must declare background-color: transparent (kept from round 5; harmless, and the real fix is the #121212 dark bg below)');
+// 透明声明的反面锁：rich-text 规则里禁止出现任何具体色值/主题变量当底色
+// （必须透出所在容器，否则产物弹层/卡片里又会色块突兀）。
+assert.ok(richStyleRule != null && !/background-color:\s*(var\(|#|rgba?\()/.test(richStyleRule[0]),
+	'rich-text background must stay transparent only — never pin a concrete/theme color (it must reveal whatever container it sits in)');
 assert.ok(/&__code-text \{[\s\S]*?line-height: 20px/.test(mdCompSrc)
 	&& /&__code-text \{[\s\S]*?color: var\(--color-code-block-text\)/.test(mdCompSrc),
 	'code text must be a native text node with explicit line-height and themed text color');
@@ -877,6 +1002,20 @@ const themeScss = fs.readFileSync(path.join(__dirname, '..', 'styles', 'theme.sc
 	assert.equal(hits, 2, 'palette key ' + k + ' must exist in both light and dark tables (found ' + hits + ')');
 });
 assert.ok(!/'code-shadow':/.test(themeScss), 'the fabricated code-shadow palette key must stay deleted');
+// 【第六轮定案锁 · 暗色底 = 原生 rich-text 同色】native rich-text 在暗色下强制刷
+// #121212 且不认 transparent，正文段落必然是 #121212 色块——唯一稳定的消解方式是让
+// 页面底与它同色（用户拍板「全色阶平移」）。锁三层：
+//   1) theme.scss dark 'bg' === #121212；2) theme.json dark 四项 === 同值；
+//   3) 色阶关系保持 bg < bg-card < bg-hover（卡片/悬浮仍能从页面底里浮出来）。
+const darkBgMatch = themeScss.match(/'bg': (#[0-9a-fA-F]{6}),[\s\S]*?'bg-card': (#[0-9a-fA-F]{6}),[\s\S]*?'bg-hover': (#[0-9a-fA-F]{6}),/g);
+assert.ok(darkBgMatch != null && darkBgMatch.length === 2, 'theme.scss must define bg/bg-card/bg-hover in both light and dark tables');
+const darkBgTriple = darkBgMatch[1];
+assert.ok(/'bg': #121212/.test(darkBgTriple) && /'bg-card': #17171a/.test(darkBgTriple) && /'bg-hover': #1e1e20/.test(darkBgTriple),
+	'dark bg palette must stay pinned to the native rich-text color #121212 (bg), with bg-card #17171a and bg-hover #1e1e20 (user-approved full palette shift)');
+const themeJson = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'theme.json'), 'utf8'));
+['bgColor', 'bgColorBottom', 'bgColorTop', 'navBgColor'].forEach((k) => {
+	assert.equal(themeJson.dark[k], '#121212', 'theme.json dark.' + k + ' must equal theme.scss dark bg #121212 (otherwise the page/nav flashes a different dark than the body)');
+});
 assert.ok(/'code-block-bg': #f6f6f7/.test(themeScss) && /'code-block-bg': #0f0f11/.test(themeScss)
 	&& /'code-block-text': #24292e/.test(themeScss) && /'code-block-text': #d4d4d4/.test(themeScss),
 	'code palette must equal the PC --bg-code-block/--text-code values in both themes');
@@ -1231,18 +1370,15 @@ console.log('PASS  process-align: unified 15px leading slot (compact/batch/membe
 		'compact head label must be single-line ellipsis (nowrap, not the deprecated UCSS lines) and shrink to content, leaving room for chips');
 	assert.ok(/&__chip \{[\s\S]{0,200}flex-shrink: 0/.test(stylePart2) && /&__chip-icon \{[\s\S]{0,120}width: 13px/.test(stylePart2),
 		'chips must not shrink and icons need the fixed 13px slot');
-	// code review 修复：图标语义提示必须真实存在——原生 image/text 无 title 能力，
-	// 注释里声称的「title 提示」曾是空头支票；定稿为长按 chip 弹 chat.turn.* toast，
-	// .stop 阻断冒泡（长按不得顺带折叠整轮）。四类 tipKey 必须在 12 语言包里齐活。
-	assert.ok(/@longpress\.stop="onChipTip\(chip\)"/.test(bubble) && /function onChipTip\(chip: SummaryChip\)/.test(bubble)
-		&& /uni\.showToast\(\{ title: t\(chip\.tipKey, \{ n: chip\.count \}\), icon: 'none' \}\)/.test(bubble),
-		'chips must expose a real long-press tooltip toast (native views have no title attribute)');
+	// 【2026-11-30 用户明令「移动端不要有 toast 弹层」】长按 chip 的 toast 提示已整段移除：
+	// chip 不再挂手势、SummaryChip 不再有 tipKey；chat.turn.* 四词条成为死 key 一并清理
+	// （verify-i18n 的死 key 扫描兜底）。这里锁死「不许回来」。
+	assert.ok(!/@longpress\.stop="onChipTip/.test(bubble) && !/function onChipTip/.test(bubble) && !/tipKey/.test(bubble),
+		'summary chips must not bring back the long-press tooltip toast (user: no toasts on mobile)');
 	for (const tipKey of ['chat.turn.tools', 'chat.turn.reasons', 'chat.turn.agents', 'chat.turn.texts']) {
-		assert.ok(bubble.includes("tipKey: '" + tipKey + "'"), 'summary chip must carry tipKey ' + tipKey);
 		for (const f of fs.readdirSync(path.join(__dirname, '..', 'locale')).filter((n) => n.endsWith('.json'))) {
 			const pack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', f), 'utf8'));
-			assert.ok(typeof pack[tipKey] === 'string' && pack[tipKey].includes('{n}'),
-				'locale ' + f + ' must define ' + tipKey + ' with {n} placeholder (chip tooltip)');
+			assert.ok(!(tipKey in pack), 'locale ' + f + ' must drop the dead chip-tooltip key ' + tipKey);
 		}
 	}
 }
@@ -1268,12 +1404,33 @@ assert.ok(/class="iconfont home-header__menu-icon"/.test(header)
 	'home-header menu icon must pin an explicit themed color (bare .iconfont is invisible on dark bg)');
 assert.ok(/&__back \{[\s\S]*?color: var\(--color-text-secondary\)/.test(chatSrc),
 	'app-chat back/menu icon must keep its explicit themed color');
-// 14-b) run-sheet：工作空间+权限模式同组卡（细分隔线），权限行任何态可调
+// 14-b) run-sheet：【2026-11 WorkBuddy 三张截图定稿，取代旧「工作空间+权限同组一张卡」】
+//      任务运行设置主页 = 三行各自一张卡（设备 / 工作空间 / 权限模式），右侧灰字当前值 + ›；
+//      点行进二级页（‹ 返回 + ✕ 关闭 + ✓ 当前项），选中即返回主页。
+//      会话态设备/工作空间锁定：无箭头 + 行内灰字提示，点击不再 toast（旧 toast 让用户以为「选不了是报错」）。
 const runSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-run-sheet', 'app-run-sheet.uvue'), 'utf8');
-assert.ok(/class="app-run__group"/.test(runSheet) && /app-run__group-sep/.test(runSheet),
-	'workspace + permission must share one grouped card with a divider (user-final layout)');
-assert.ok(/home\.run\.workspace/.test(runSheet) && /home\.run\.permission/.test(runSheet),
-	'the grouped card must keep both rows');
+assert.ok(!/app-run__group/.test(runSheet),
+	'the old grouped workspace+permission card must be gone (user-final: three separate rows like WorkBuddy)');
+const mainView = runSheet.slice(runSheet.indexOf(`view === 'main'`), runSheet.indexOf(`view === 'device'`));
+assert.equal((mainView.match(/<rice-cell /g) || []).length, 3,
+	'the run sheet main view must be exactly three rows: device / workspace / permission');
+assert.ok(/home\.run\.device/.test(mainView) && /home\.run\.workspace/.test(mainView) && /home\.run\.permission/.test(mainView),
+	'the main view must keep all three rows');
+assert.equal((mainView.match(/arrow-direction="right"/g) || []).length, 3,
+	'all three rows must use the right-chevron (navigate into a sub page), not a down chevron');
+assert.ok(/:arrow="!lockEnv"/.test(mainView), 'locked device/workspace rows (session mode) must drop the chevron');
+assert.ok(/home\.run\.permissionRowHint/.test(mainView), 'the permission row must show a description line (WorkBuddy two-line row)');
+for (const f of langFiles) {
+	const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+	assert.ok(typeof pack['home.run.permissionRowHint'] === 'string' && pack['home.run.permissionRowHint'].length > 0,
+		f + ' must define home.run.permissionRowHint (run sheet permission row description)');
+}
+// 二级页：show-back 由 app-sheet 提供（‹ 返回主页 + ✕ 关闭），权限页任何态可进
+assert.ok(/:show-back="view !== 'main'"/.test(runSheet) && /@back="view = 'main'"/.test(runSheet),
+	'sub pages must expose a back arrow returning to the main view (WorkBuddy two-level navigation)');
+assert.ok(/@click="view = 'perm'"/.test(mainView), 'the permission row must be tappable in every mode (the reported bug)');
+assert.ok(!/uni\.showToast/.test(runSheet.slice(runSheet.indexOf('function onTapEnv'), runSheet.indexOf('function deviceNote'))),
+	'tapping a locked env row must not toast (dead-end toast read as an error)');
 // 14-c) 完全访问二次确认（showModal，取消停留原档），4 个 key × 12 语种齐备
 assert.ok(/function onPickPermission/.test(runSheet) && /uni\.showModal/.test(runSheet)
 	&& /home\.permission\.confirmTitle/.test(runSheet) && /if \(r\.confirm\)/.test(runSheet),
@@ -1289,6 +1446,27 @@ const envHook = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.t
 assert.ok(/access\/select/.test(envHook) && /accessMode/.test(envHook),
 	'permission changes must still persist via access/select and ride every input');
 console.log('PASS  permission-ux: header segment removed, workspace+permission grouped card, full-access confirm dialog (12 langs), access/select chain intact');
+/* ---------------- 14-e) 【2026-11 用户报障「移动端审批后，PC 端审批卡一直显示、没有审批状态」】
+   内核 handle_hitl_action 现在也广播 + 落盘 hitl_released（顶层 approved=true/false）。
+   移动端帧分支：① 只认仍待审批的卡（已 resolved 的跳过，不覆写本端「已同意/已拒绝」原文）；
+   ② approved=false → 「已拒绝：工具」+ reject 红点；approved=true → 「已同意」；
+   ③ 本端刚提交后的冗余帧不得清掉续跑段已开的新盖子（lidOpen 判据与 resolveInteract 同）。 */
+{
+	const conv = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+	const i = conv.indexOf("if (kind === 'question_answered' || kind === 'hitl_released') {");
+	assert.ok(i > 0, 'hitl_released frame branch missing');
+	const branch = conv.slice(i, conv.indexOf('\tif (kind === ', i + 10) > 0 ? conv.indexOf('\n\tif (kind === ', i + 10) : undefined);
+	assert.ok(/const approvedFlag = frame\['approved'\]/.test(branch), 'the branch must read the top-level approved flag');
+	assert.ok(/item\.status === 'done' \|\| item\.status === 'reject'\) return/.test(branch),
+		'an already-resolved card must be skipped (idempotent against the echo of our own approval)');
+	assert.ok(/item\.status = isRejected \? 'reject' : 'done'/.test(branch), 'rejected decisions must land the reject status dot');
+	assert.ok(/t\('chat\.interact\.approved'\)/.test(branch) && /t\('chat\.interact\.rejected'\)/.test(branch),
+		'approved / rejected echo must use the dedicated words, not the generic resolved word');
+	const j = branch.indexOf('const lidOpen');
+	assert.ok(j > 0 && /if \(!lidOpen\) \{\s*state\.batchId = ''/.test(branch),
+		'a redundant echo frame must not orphan a batch the resumed segment already opened');
+}
+console.log('PASS  hitl-echo(mobile): hitl_released echo closes cards idempotently, reject/approved states mapped, batch orphan guarded');
 
 /* ---------------- 15) codereview 修复轮（P0/P1）防回归哨兵 ---------------- */
 const pickerSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'attach-picker.ts'), 'utf8');
@@ -1340,8 +1518,8 @@ assert.ok(/let picking: boolean = false/.test(pickerSrc) && /function beginPick\
     'the picker must mutex concurrent selection flows');
 assert.ok(/export function mergeAttachments\(/.test(pickerSrc),
     'a re-validating merge entry must exist (count + total bytes against CURRENT selection)');
-assert.ok(/heicUnsupported/.test(pickerSrc) && /isHeicPath/.test(pickerSrc),
-    'HEIC that cannot be transcoded must be rejected, never passed through raw');
+assert.ok(/isHeicPath/.test(pickerSrc) && /HEIC cannot be converted/.test(pickerSrc),
+    'HEIC that cannot be transcoded must be rejected, never passed through raw (toast → silent log, 2026-11-30)');
 assert.ok(/function jpegName\(/.test(pickerSrc) && /compressed \? jpegName\(path\)/.test(pickerSrc),
     'compressed JPEG output must be renamed .jpg (name must match content)');
 
@@ -1349,34 +1527,133 @@ assert.ok(/function jpegName\(/.test(pickerSrc) && /compressed \? jpegName\(path
 assert.ok(/rawContent\.length > 0 \? skillPrefix\(\) : ''/.test(SRC),
     'attachment-only messages must not consume the skill as an empty "/id " command');
 const sendFn = extractBlock('function sendMessage(');
-assert.ok(sendFn.indexOf('loaded.add(id)') < sendFn.indexOf("env.selectedSkill.value = ''"),
+assert.ok(sendFn.indexOf('loaded.add(id)') < sendFn.indexOf("env.clearSelectedSkills()"),
     'skill selection must be consumed only after the kernel accepts the input');
 
-// 15-f) P1-7 权限/连接器失败回滚 + 代次守卫 + 离线禁用 + 成功 toast 由结果驱动
+// 15-e2) 技能/附件多选 + 加号常驻（用户报障「附件和技能不是单选的，输入文字后加号消失」）。
+// runEnvSrc 在第 8 节已读入（useRunEnv.ts）。
+assert.ok(/selectedSkills: Ref<string\[\]>/.test(runEnvSrc) && /function toggleSkill\(/.test(runEnvSrc),
+    'useRunEnv must keep a multi-select skill array with a toggle helper');
+assert.ok(/prefix \+= '\/' \+ id \+ ' '/.test(runEnvSrc),
+    'skillPrefix must emit one "/<id> " segment per selected skill (desktop multi-chip parity)');
+assert.ok(/env\.restoreSelectedSkills\(selectedSkillsAtSend\)/.test(sendFn) && /selectedSkillsAtSend\.join/.test(sendFn),
+    'send failure must restore the skill snapshot and success must not clear a changed selection');
+assert.ok(/env\.clearSelectedSkills\(\)/.test(sendFn), 'send success must consume the skill selection via the hook');
+assert.ok(/selectedSkills: string\[\]/.test(plusSheetSrc) && /\(e: 'toggle-skill', id: string\)/.test(plusSheetSrc) && !/select-skill/.test(plusSheetSrc),
+    'the plus sheet must toggle skills (multi-select) instead of single-select');
+assert.ok(/home\.plus\.done/.test(plusSheetSrc), 'the multi-select skill list needs an explicit Done row');
+assert.ok(/v-if="!processing" class="app-composer__circ app-composer__circ--gap" @click\.stop="emit\('open-plus'\)"/.test(composer) && !/v-if="!canSend"/.test(composer),
+    'the expanded composer plus button must stay while typing (attachments/skills stack with text)');
+for (const f of langFiles) {
+    const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+    assert.ok(typeof pack['home.plus.done'] === 'string' && pack['home.plus.done'].length > 0, f + ' must define home.plus.done');
+}
+
+// 15-f) P1-7 权限/连接器失败回滚 + 代次守卫 + 离线禁用
+//      【2026-11-27 用户明令】选择类（工作空间/设备/权限/技能/连接器/外观）一律不弹「已切换」toast：
+//      选择态由行内高亮/勾选体现，失败提示保留在 hook 内
 assert.ok(/permissionWriteGen/.test(envHook) && /const rollback = \(\): void =>/.test(envHook),
     'permission submit must roll back local state on failure with a generation guard');
 assert.ok(/connectorSubmitGen/.test(envHook) && /lastConnectorPrev/.test(envHook),
     'connector submit must guard rapid toggles by generation and roll back to the pre-toggle snapshot');
 assert.ok(/:disabled="!connectorSelectable \|\| !deviceOnline"/.test(plusSheetSrc),
     'connector switches must be disabled while the device is offline');
-for (const src of [homeSrc, chat]) {
-    assert.ok(/env\.toggleConnector\(id, \(on: boolean\): void =>/.test(src),
-        'the success toast must be driven by the submit result callback, not fired before the POST');
-    assert.ok(/if \(!env\.setPermission\(name\)\) return/.test(src),
-        'permission toast must only fire when the change was accepted');
+for (const [label, src] of [['home', homeSrc], ['app-chat', chat]]) {
+    for (const fn of ['onUpdatePermission', 'onToggleSkill', 'onToggleConnector', 'onUpdateDevice', 'onUpdateWorkspace']) {
+        if (src.indexOf('function ' + fn + '(') < 0) continue;
+        const block = extractBlockFrom(src, 'function ' + fn + '(');
+        assert.ok(!/uni\.showToast/.test(block), label + ' ' + fn + ' must not toast on selection (user: drop selection toasts)');
+    }
+    assert.ok(/env\.toggleConnector\(id\)/.test(src), label + ' toggleConnector must be called without a toast callback');
 }
-
-// 15-g) P2 词条 ×12 + 死 key 清理 + 新对话清附件
+for (const [label, src, fn] of [['drawer', drawerSrc, 'onSelectDevice'], ['drawer', drawerSrc, 'onPickTheme'],
+    ['mine', fs.readFileSync(path.join(__dirname, '..', 'pages', 'mine', 'index.uvue'), 'utf8'), 'onPickTheme']]) {
+    const block = extractBlockFrom(src, 'function ' + fn + '(');
+    assert.ok(!/uni\.showToast/.test(block), label + ' ' + fn + ' must not toast on selection');
+}
 for (const f of langFiles) {
     const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
-    for (const k of ['home.run.permDefault', 'home.run.permDefaultDesc', 'home.run.permFull', 'home.run.permFullDesc',
-        'home.msg.tooLarge', 'home.msg.permDenied', 'home.plus.heicUnsupported', 'home.plus.unsupported']) {
+    for (const k of ['home.device.switched', 'home.workspace.switched', 'home.permission.switched',
+        'home.skills.selected', 'home.connectors.on', 'home.connectors.off', 'conv.themeSwitched']) {
+        assert.ok(!(k in pack), f + ' must drop the dead selection-toast key ' + k);
+    }
+}
+console.log('PASS  no-selection-toasts(mobile): workspace/device/permission/skill/connector/theme selection no longer toasts; dead keys removed x12');
+
+// 15-g) P2 词条 ×12 + 死 key 清理 + 新对话清附件
+// 【2026-11-30】permDenied / heicUnsupported / unsupported / tooLarge 的 toast 已全部移除：
+// attach-picker 改为静默 + console 日志，这四个 key 不再上屏 → 死 key，12 语言一并清理。
+for (const f of langFiles) {
+    const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+    for (const k of ['home.run.permDefault', 'home.run.permDefaultDesc', 'home.run.permFull', 'home.run.permFullDesc']) {
         assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, f + ' must define ' + k);
+    }
+    for (const k of ['home.msg.tooLarge', 'home.msg.permDenied', 'home.plus.heicUnsupported', 'home.plus.unsupported',
+        'home.plus.tooMany', 'home.plus.tooBig', 'home.plus.totalTooBig', 'home.plus.readFailed']) {
+        assert.ok(!(k in pack), f + ' must drop the dead toast key ' + k);
     }
     assert.ok(!('home.run.permissionHint' in pack), f + ' must drop the dead permissionHint key');
 }
+
+// 15-g3) 【2026-11-30 用户明令】移动端无 toast：业务源码（pages/components/hooks/utils/App.uvue）
+// 不得再出现 uni.showToast。仅允许两类弹窗保留（uni.showModal）：语音权限永久被拒的「去设置」
+// 引导、「允许完全访问」二次确认。uni_modules 三方库与 build/ 脚本不在扫描范围。
+{
+    const toastFiles = [];
+    const appRootNoToast = path.join(__dirname, '..');
+    (function walk(d) {
+        for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+            const p = path.join(d, ent.name);
+            if (ent.isDirectory()) {
+                if (['node_modules', 'uni_modules', 'unpackage', 'build', '.git'].includes(ent.name)) continue;
+                walk(p);
+            } else if (/\.(uvue|ts|uts)$/.test(ent.name) && !/\.d\.ts$/.test(ent.name)) {
+                if (/uni\.showToast\(/.test(fs.readFileSync(p, 'utf8'))) toastFiles.push(path.relative(appRootNoToast, p));
+            }
+        }
+    })(appRootNoToast);
+    assert.deepEqual(toastFiles, [], 'mobile must not call uni.showToast anywhere (user: no toasts); offenders: ' + toastFiles.join(', '));
+    const appUvue = fs.readFileSync(path.join(appRootNoToast, 'App.uvue'), 'utf8');
+    assert.ok(!/firstBackTime/.test(appUvue) && !/uni\.exit\(\)\s*\}\s*\}\s*\)/.test(appUvue.slice(appUvue.indexOf('onLastPageBackPress'), appUvue.indexOf('onLastPageBackPress') + 400).replace(/uni\.exit\(\)/, '')),
+        'the double-back-to-exit toast must stay gone (last-page back now exits directly)');
+    // attach-picker：取消按 errCode 判（errMsg 只兜底）——旧实现 errMsg 不含 cancel 时
+    // 「没拍照直接返回」会被误判成权限被拒并弹 toast（用户报障真因）
+    assert.ok(/function isUserCancel/.test(picker) && /code === 1101001/.test(picker),
+        'attach-picker must detect user cancel by errCode 1101001 (errMsg wording is unreliable on Android)');
+    assert.ok(!/uni\.showToast/.test(picker), 'attach-picker must be toast-free');
+    // manifest：CAMERA 权限必须与 RECORD_AUDIO 同层（app-android.distribute.permissions）
+    assert.ok(androidNode.distribute.permissions.some((p) => typeof p === 'string'
+        && /<uses-permission\s+android:name="android\.permission\.CAMERA"\s*\/>/.test(p)),
+        'CAMERA must live under app-android.distribute.permissions as a <uses-permission/> XML fragment (camera attach path)');
+    console.log('PASS  no-toasts(mobile): zero uni.showToast in app code x' + toastFiles.length + ', camera cancel by errCode, CAMERA permission declared, dead toast keys removed x12');
+}
 assert.ok(/pendingAttachments\.value = \[\]/.test(extractBlockHome('function onNewChat(')),
     'new chat must clear the welcome-side pending attachments');
+
+// 15-g2) 聊天态头部「新建」必须沿用当前会话工作空间（用户报障：历史任务里点新建默认回「对话」，每次都要手动切）
+{
+    const chatNew = extractBlockFrom(chatSrc, 'function onNewChat(');
+    assert.ok(/emit\('new-chat', conv != null && conv\.workspace !== DEFAULT_WORKSPACE \? conv\.workspace : ''\)/.test(chatNew),
+        'app-chat onNewChat must emit new-chat with the active conversation workspace root (empty = global)');
+    assert.ok(/\(e: 'new-chat', root: string\): void/.test(chatSrc),
+        'app-chat new-chat emit must be typed with a root payload (vapor: typed emits)');
+    const homeNew = extractBlockHome('function onNewChat(');
+    assert.ok(/function onNewChat\(inheritRoot: string = ''\)/.test(homeNew),
+        'home onNewChat must default inheritRoot to empty so the drawer big button still resets to the global workspace');
+    assert.ok(/env\.beginNewSession\(true\)[\s\S]*if \(inheritRoot\.length > 0 && useWorkspaces\(\)\.projects\.value\.some\(\(item: WorkspaceOption\): boolean => item\.root === inheritRoot\)\) \{\s*env\.setWorkspace\(inheritRoot\)/.test(homeNew),
+        'home onNewChat must reset via beginNewSession(true) first, then override to the inherited root only when it is still in the project list (removed project -> fall back to global, no ghost root)');
+    assert.ok(!/uni\.showToast/.test(homeNew),
+        'home onNewChat must not toast when the inherited workspace is gone (user: no toast for this fallback)');
+    // 抽屉大按钮 / 侧栏＋语义不变：大按钮复位回「对话」，侧栏＋显式挂到该空间
+    assert.ok(/@click="onNewChat"/.test(drawerSrc) && /emit\('new-chat'\)/.test(drawerSrc),
+        'drawer big button must still emit new-chat without payload (reset to global)');
+    assert.ok(/function onNewInWorkspace\(root: string\)[\s\S]*onNewChat\(\)[\s\S]*env\.setWorkspace\(root\)/.test(homeSrc),
+        'sidebar workspace + must still reset first then set the explicit workspace');
+    // 聊天态入口：两处 app-chat（宽屏/窄屏）都必须绑到同一个 onNewChat（事件 payload 透传）
+    const chatBinds = homeSrc.match(/<app-chat[^>]*@new-chat="onNewChat"/g) || [];
+    assert.ok(chatBinds.length === 2, 'both app-chat instances must bind @new-chat="onNewChat" (got ' + chatBinds.length + ')');
+    console.log('PASS  new-chat-inherit-workspace(mobile): chat header new-chat carries the active workspace root; drawer big button still resets to global');
+}
 
 // 15-h) P1-4/8 桌面双壳：恢复销账清槽位 + ack 只认本轮 + 无 id 帧尾文本兜底
 for (const shell of ['..\\..\\gourd-work\\desktop\\ui\\js\\app-streaming.js', '..\\..\\gourd-ai-tauri\\ui\\js\\app-streaming.js']) {
@@ -2009,8 +2286,8 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(/&__member \{[\s\S]{0,80}margin-left: 26px/.test(stylePart),
             'batch members must shift one column right via wrapper margin-left 26px (PC layer-20 parity)');
         assert.ok(/function memberWrapClass\(item: ChatBlock\): string/.test(b)
-            && /item\.interact\.length === 0 && item\.kind !== 'text' && item\.kind !== 'compacted' \? 'app-chat-bubble__member' : ''/.test(b),
-            'HITL/question/resolved interact cards, text body segments AND compacted dividers must be exempt from the indent (PC parity + 2026-11-27 body flush-left)');
+            && /item\.interact\.length === 0 && item\.kind !== 'text' && item\.kind !== 'bgtask' \? 'app-chat-bubble__member' : ''/.test(b),
+            'HITL/question/resolved interact cards, text body segments and the background-task panel must be exempt from the indent; compacted dividers are batch members since 2026-11-28 (indented like the rest)');
         assert.ok((b.match(/:class="memberWrapClass\(item\)"/g) || []).length === 2,
             'both member loops (windowed + batched-flat group) must apply the indent class');
         // b) 引导线：真 view 画线（UCSS 无 ::before），absolute top:0/bottom:0 随成员伸缩；
@@ -2033,14 +2310,35 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(!/app-chat-bubble__pending/.test(b) && !/app-chat-bubble__spinner/.test(b)
             && !/t\('chat\.thinking'\)/.test(b) && !/<loading/.test(b),
             'the bouncing thinking indicator must stay retired (PC showThinking no-op parity)');
-        // e) 首帧前占位：仅 processing 且零可见内容时渲染定高 22px 空行，首帧即让位
+        // e) 首帧前等待行：仅 processing 且零可见内容时渲染定高 22px 行，首帧即让位
         assert.ok(/const showIdleSlot: ComputedRef<boolean>/.test(b)
             && /msg\.status === 'processing'/.test(b)
             && /msg\.text\.length === 0 && msg\.blocks\.length === 0 && msg\.summary\.length === 0/.test(b),
             'the idle slot must appear only before the first visible content of a processing turn');
+        // 【2026-11-27 发送即时反馈同步】定高空行升级为「状态点 + 温馨提示」（PC attachWaitTipRow 同口径）：
+        // 文案池 chat.wait_tip_0~7 与 PC 词条同源同值、随机不重复、4s 轮换；行高恒 22px，
+        // 轮换只换文字不触发布局跳动；首帧到达（showIdleSlot=false）停表、卸载停表。
         assert.ok(/v-if="showIdleSlot" class="app-chat-bubble__idle-slot"/.test(b)
-            && /&__idle-slot \{[\s\S]{0,60}height: 22px/.test(stylePart),
-            'the idle slot must be a fixed 22px row (same height as a process row head, no spinner/text)');
+            && /&__idle-slot \{[\s\S]{0,80}height: 22px/.test(stylePart)
+            && /&__idle-tip \{[\s\S]{0,200}white-space: nowrap/.test(stylePart),
+            'the idle slot must stay a fixed 22px single-line row (same height as a process row head, rotation must not change layout)');
+        assert.ok(/const WAIT_TIP_COUNT: number = 8/.test(b)
+            && /t\('chat\.wait_tip_' \+ idx\.toString\(\)\)/.test(b)
+            && /if \(WAIT_TIP_COUNT > 1 && next === last\) return \(next \+ 1\) % WAIT_TIP_COUNT/.test(b)
+            && /\}, 4000\)/.test(b),
+            'wait tips must be drawn from chat.wait_tip_0~7, never repeating the previous one, rotated every 4s (PC pickWaitTipIndex parity)');
+        assert.ok(/watch\(showIdleSlot, \(idle: boolean\): void => \{[\s\S]{0,120}if \(!idle\) \{\s*stopWaitTip\(\)/.test(b)
+            && /onUnmounted\(\(\): void => \{\s*stopWaitTip\(\)/.test(b),
+            'the wait-tip timer must stop on first frame and on unmount (no leaked interval)');
+        for (const lang of ['zh-Hans', 'zh-Hant', 'en', 'ja', 'de', 'el', 'es', 'fr', 'pt', 'ro', 'ru', 'vi']) {
+            const loc = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', lang + '.json'), 'utf8'));
+            const pool = [];
+            for (let i = 0; i < 8; i++) {
+                assert.ok(typeof loc['chat.wait_tip_' + i] === 'string' && loc['chat.wait_tip_' + i].trim(), lang + ' missing chat.wait_tip_' + i);
+                pool.push(loc['chat.wait_tip_' + i]);
+            }
+            assert.equal(new Set(pool).size, 8, lang + ' wait-tip pool has duplicates');
+        }
         // f) 三层运行反馈保留：停止按钮（composer processing）/ 盖子秒级计时 / 行状态点
         assert.ok(/function batchLabel\(item: ChatBlock\): string/.test(b) && /formatBatchElapsed\(item\.startedAt, nowTick\.value\)/.test(b),
             'the batch lid must keep its per-second elapsed label (running feedback layer 2)');
@@ -2088,8 +2386,12 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         const sinkJs = extractBlock('function sinkChangesBlocks(')
             .replace(/\(\s*msg:\s*ChatMessage\s*\)\s*:\s*void/g, '(msg)')
             .replace(/\(\s*item:\s*ChatBlock\s*\)\s*:\s*void/g, '(item)')
+            .replace(/\(\s*item:\s*ChatBlock\s*\)\s*:\s*boolean/g, '(item)')
+            .replace(/\(\s*msg: ChatMessage\s*\)\s*:\s*boolean/g, '(msg)')
             .replace(/:\s*ChatBlock\[\]/g, '').replace(/:\s*boolean/g, '').replace(/:\s*number/g, '');
-        const sink = new Function('function isChangesBlock(item) { return item.args === "fileChanges" || (item.changes || []).length > 0; }' + sinkJs + '; return sinkChangesBlocks;')();
+        const sink = new Function('function isChangesBlock(item) { return item.args === "fileChanges" || (item.changes || []).length > 0; }\n'
+            + 'function hasFatalBlock(msg) { return msg.blocks.some((b) => b.kind === "error"); }'
+            + sinkJs + '; return sinkChangesBlocks;')();
         const card = (id) => ({ id, args: 'fileChanges' });
         const row = (id) => ({ id, args: '' });
         const c1 = card('c1'), r1 = row('r1'), r2 = row('r2'), c2 = card('c2');
@@ -2108,6 +2410,20 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         const beforeC = msgC.blocks;
         sink(msgC);
         assert.ok(msgC.blocks === beforeC, 'no cards = no-op');
+        // d-0) 【报错轮不越过错误块 · code review 补洞】PC fatal 轮不重排：迟到的变更卡
+        //      必须钉到第一个 error 块之前（「正文 → 变更卡 → 错误」），绝不排到错误下方。
+        const err1 = row('e1'); err1.kind = 'error';
+        const msgE = { blocks: [r1, err1, c1] };
+        sink(msgE);
+        assert.deepEqual(msgE.blocks.map((b) => b.id), ['r1', 'c1', 'e1'],
+            'an error turn must sink late cards ABOVE the first error block (PC fatal turn keeps the error last)');
+        const beforeE = msgE.blocks;
+        sink(msgE);
+        assert.ok(msgE.blocks === beforeE, 'error turn: cards already hugging the error must cause zero writes');
+        const msgE2 = { blocks: [r1, c2, err1, c1, r2] };
+        sink(msgE2);
+        assert.deepEqual(msgE2.blocks.map((b) => b.id), ['r1', 'c2', 'c1', 'e1', 'r2'],
+            'error turn: multiple cards sink together before the error preserving order; non-card blocks are left untouched (minimal intervention, no second reorder)');
         // e) 【code review 补洞】唯一建块漏斗 ensureBlock 也必须 sink：
         //    入口 sink 只在本帧开始收敛一次，本帧内新建的 HITL/问答/notice 块
         //    （非过程帧，无后续帧纠正——挂起期可能长时间无帧）不得排到卡片之后。
@@ -2123,10 +2439,17 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         //    钉死：过程区数据必须滤掉卡片，卡片由尾部循环在最终正文之后/meta 之前渲染。
         const bubble27 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat-bubble', 'app-chat-bubble.uvue'), 'utf8');
         assert.ok(/const changesBlocks: ComputedRef<ChatBlock\[\]> = computed/.test(bubble27)
-            && /item\.args === 'fileChanges' \|\| item\.changes\.length > 0/.test(bubble27),
+            && /const isChangesCard = \(item: ChatBlock\): boolean => item\.args === 'fileChanges' \|\| item\.changes\.length > 0/.test(bubble27),
             'bubble must expose a dedicated changesBlocks list (cards are not process rows)');
-        assert.ok(/item\.args !== 'fileChanges' && item\.changes\.length === 0/.test(bubble27),
-            'visibleBlocks/segments must exclude both marker-based and data-only changes cards');
+        // f-b) 【报错轮不钉尾 · code review 补洞】PC fatal 轮不重排，变更卡按帧时序画在错误上方。
+        //       hasFatal 轮：changesBlocks 返回空、visibleBlocks 放行卡片进过程区原时序位。
+        const fatalComputed = extractBlockFrom(bubble27, 'const hasFatal: ComputedRef<boolean> = computed');
+        assert.ok(/item\.kind === 'error'/.test(fatalComputed), 'bubble hasFatal must be derived from error blocks (same anchor as the hook)');
+        const changesComputed = extractBlockFrom(bubble27, 'const changesBlocks: ComputedRef<ChatBlock[]> = computed');
+        assert.ok(/if \(hasFatal\.value\) return \[\]/.test(changesComputed),
+            'error turns must NOT pin changes cards to the tail loop (PC fatal turn = no reorder; late file_changes after error must stay above the error)');
+        assert.ok(/hasFatal\.value \|\| !isChangesCard\(item\)/.test(bubble27),
+            'visibleBlocks/segments must exclude changes cards EXCEPT on error turns (they then render in place, above the error)');
         const tailCard = bubble27.indexOf('<view v-for="item in changesBlocks"');
         const finalText = bubble27.indexOf('<app-md-text v-if="!message.thinking');
         const metaTail = bubble27.indexOf('class="app-chat-bubble__meta"');
@@ -2212,14 +2535,17 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
     }
     console.log('PASS  settled-turn-shape(mobile): summary expansion keeps batch lids folded (PC parity), text segments render as plain markdown paragraphs without row heads, backfill aligns by turn ordinal');
 
-    /* ===== 20b) 压缩分隔线 PC 对齐（2026-11-27 用户两轮报障「压缩显示和 PC 端不一致」）=====
+    /* ===== 20b) 压缩分隔线 PC 对齐（2026-11-27 报障「压缩显示和 PC 端不一致」
+       + 2026-11-28 报障「整批没有把压缩的提示收缩，应在对应批次里」）=====
        PC appendContextCompactedDivider（app-message.js）：context_compacted 帧渲染
-       「─── 已压缩上下文 ───」横向分隔线（.context-compacted-divider），非过程行：
-       ① 帧到达先收口运行中批次盖子（分隔线是压缩前/后内容分界）；
+       「─── 已压缩上下文 ───」横向分隔线（.context-compacted-divider），【批次成员】：
+       ① 不再先收口盖子（收口会把分隔线切成盖子外孤行 = 2026-11-28 报障形态）；
+          ensureProcessBatch 保证有运行盖子，分隔线入批随盖子折叠、随整轮 Compact 收起
+          （PC PROCESS_CLASSES/PROCESS_SELECTOR 含 .context-compacted-divider 同口径）；
        ② 明细只取 args.beforeMessages → afterMessages 存 compactDetail，但【不上屏】——
           PC 只把它写进 data-detail/title 悬停提示，可见文案恒为词条本身
           （第二轮报障真因之一：移动端把明细当第二段可见文本渲染，PC 没有）；
-       ③ KEEP_VISIBLE：不进批次折叠、不进整轮 Compact（折叠后仍可见）；
+       ③ 终态闸门（state.runSettled）：迟到压缩帧丢弃，不在终态消息上重开计时盖子；
        ④ 文案词条与 PC chat.context_compacted 逐语言同值（第二轮报障真因之二：
           移动端自造 chat.segment.compacted 译文，en/ja/es/fr/el 等与 PC 不一致）。
        旧移动端把它落成 notice 工具行（图标+标签+参数 dump），形态与 PC 完全不同。 */
@@ -2230,12 +2556,21 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(/'compacted'/.test(dataSrc) && /compactDetail: string/.test(dataSrc),
             'ChatBlockKind must include compacted and ChatBlock must carry compactDetail');
         const ccBranch = extractBlockFrom(hookSrc, "if (kind === 'context_compacted')");
-        assert.ok(/closeBatch\(conv, false\)/.test(ccBranch),
-            'the divider must close the running batch lid first (PC appendContextCompactedDivider)');
+        assert.ok(!/closeBatch\(conv, false\)/.test(ccBranch),
+            'the divider must NOT close the running lid first (2026-11-28: closing detaches it into a standalone orphan line)');
+        assert.ok(/ensureProcessBatch\(conv/.test(ccBranch),
+            'the divider must join the running batch (ensureProcessBatch), PC noteProcessInsert parity');
+        assert.ok(/state\.runSettled/.test(ccBranch),
+            'late compacted frames after run settlement must be dropped (no orphan ticking lid)');
         assert.ok(/'compacted:' \+ nextBlockId\(\), 'compacted'/.test(ccBranch),
             'context_compacted must land as a dedicated compacted block, not a notice row');
-        assert.ok(/block\.process = false/.test(ccBranch) && /block\.batchId = ''/.test(ccBranch),
-            'the divider is a turn-boundary marker: exempt from batch collapse and turn Compact (PC KEEP_VISIBLE)');
+        assert.ok(!/block\.process = false/.test(ccBranch) && !/block\.batchId = ''/.test(ccBranch),
+            'the divider is a batch member/process row: must NOT be forced resident (2026-11-28 user decision)');
+        // emptyBlock 默认：compacted 不再豁免 process（随整轮 Compact 折叠）
+        const ebFn = extractBlockFrom(hookSrc, 'function emptyBlock(');
+        assert.ok(/process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent' && kind !== 'bgtask',/.test(ebFn)
+            && !/kind !== 'compacted'/.test(ebFn),
+            'emptyBlock must default compacted to process=true (PC PROCESS_SELECTOR parity); bgtask (background-task panel, 2026-11-30) is a resident anchor like agent badges');
         assert.ok(/beforeMessages/.test(ccBranch) && /afterMessages/.test(ccBranch) && /' → '/.test(ccBranch),
             'detail must be the beforeMessages → afterMessages projection only');
         assert.ok(!/summarizeObject/.test(ccBranch), 'no protocol-field dump on the divider');
@@ -2264,12 +2599,12 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             'divider must be line—label—line with real 1px views (PC .ccd-line)');
         assert.ok(/&__ccd-text \{[\s\S]*?color: var\(--color-text-tertiary\)/.test(bubbleSrc),
             'divider text must use the tertiary color (PC --text-tertiary)');
-        // 成员缩进豁免：分隔线与盖子/正文同列（PC 与过程行同列，不进 26px 成员列）
+        // 成员缩进：分隔线是批次成员（2026-11-28），与其余成员同走 26px 缩进列
         const wrapFn = extractBlockFrom(bubbleSrc, 'function memberWrapClass(');
-        assert.ok(/item\.kind !== 'compacted'/.test(wrapFn),
-            'the divider must be exempt from the 26px member indent');
+        assert.ok(!/item\.kind !== 'compacted'/.test(wrapFn),
+            'the divider must take the 26px member indent like other batch members (2026-11-28)');
     }
-    console.log('PASS  compacted-divider(mobile): context_compacted renders the PC line—label—line divider, closes the running lid, stays visible through Compact, label matches PC locales in 12 languages, detail stays off-screen (PC data-detail/title only)');
+    console.log('PASS  compacted-divider(mobile): context_compacted renders the PC line—label—line divider as a batch member (folds with lid + turn Compact), late-frame gate, label matches PC locales in 12 languages, detail stays off-screen (PC data-detail/title only)');
 
 /* ===== 20c) 工具展开明细 PC 对齐（2026-11-27 第四轮报障「编辑等展开内容和 PC 全都不一样」）=====
    真因：移动端把工具结果 body 整段 dump 成纯文本 text（截断 2400），而 PC
@@ -2298,8 +2633,9 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
 	// ③ 投影模块可执行断言（strip TS 后 node 直跑）
 	const tdSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'tool-detail.ts'), 'utf8');
 	const tdJs = tdSrc
-		.replace(/export type ToolDetailRow = \{[\s\S]*?\n\}\n/, '')
-		.replace(/export type ToolDetail = \{[\s\S]*?\n\}\n/, '')
+		// 行尾无关（\r?\n）：CRLF 源文件下旧正则匹配不到 → type 别名残留 → new Function 语法错误
+		.replace(/export type ToolDetailRow = \{[\s\S]*?\r?\n\}\r?\n/, '')
+		.replace(/export type ToolDetail = \{[\s\S]*?\r?\n\}\r?\n/, '')
 		.replace(/export /g, '')
 		.replace(/:\s*ToolDetailRow\[\]\[\]/g, '').replace(/:\s*ToolDetailRow\[\]/g, '').replace(/:\s*ToolDetailRow\b/g, '')
 		.replace(/:\s*ToolDetail\b/g, '')
@@ -2475,22 +2811,23 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const loadInner = extractBlockFrom(hookSrc23, 'async function loadMessagesInner(id: string)');
         assert.ok(/await probeRunning\(id\)[\s\S]{0,600}onFrame\(id,/.test(loadInner),
             'opening a session must register a resident frame handler even when the probe misses a running run');
-        // b) user 帧自接管：不在 running 且非回放时置运行态
+        // b) user 帧自接管：不在 running 且非回放时置运行态（attached=true：真正接流，区别于列表行仅展示态）
         const userBranch23 = extractBlockFrom(hookSrc23, "if (kind === 'user' || kind === 'user_input')");
-        assert.ok(/if \(!running\.has\(sessionId\) && !historyReplay\.has\(sessionId\)\) \{[\s\S]{0,900}running\.add\(sessionId\)[\s\S]{0,900}armRunWatchdog\(sessionId\)/.test(userBranch23),
+        assert.ok(/if \(!running\.has\(sessionId\) && !historyReplay\.has\(sessionId\)\) \{[\s\S]{0,900}markRunning\(sessionId, true\)[\s\S]{0,900}armRunWatchdog\(sessionId\)/.test(userBranch23),
             'a live user frame arriving on an idle session must self-attach the run (running + watchdog)');
         // c) attachRemoteRun 是唯一接管实现，且含补帧+看门狗
         const attach = extractBlockFrom(hookSrc23, 'function attachRemoteRun(id: string, data: ApiBody)');
-        assert.ok(/running\.add\(id\)/.test(attach) && /onFrame\(id,/.test(attach)
-            && /catchUpFrames\(id\)/.test(attach) && /armRunWatchdog\(id\)/.test(attach),
+        assert.ok(/markRunning\(id, true\)/.test(attach) && /onFrame\(id,/.test(attach)
+            && /catchUpFrames\(id\)/.test(attach) && /armRunWatchdog\(id\)/.test(attach)
+            && /if \(isAttached\(id\)\) return/.test(attach),
             'attachRemoteRun must set running, register handler, catch up frames and arm the watchdog');
         assert.ok(/function probeRunning[\s\S]{0,1200}attachRemoteRun\(id, data\)/.test(hookSrc23),
             'probeRunning must delegate the attach to attachRemoteRun (single implementation)');
         assert.ok(/if \(data\.running === true\) attachRemoteRun\(id, data\)/.test(hookSrc23),
             'the idle reconciliation probe must attach when the kernel reports running');
-        // d) 切回重探：已加载空闲会话再次打开即时重探
+        // d) 切回重探：已加载空闲会话再次打开即时重探（空闲 = 未接流；列表点亮的 running 不算接流）
         const loadMsgs = extractBlockFrom(hookSrc23, 'function loadMessages(id: string)');
-        assert.ok(/loaded\.has\(id\) && !running\.has\(id\)[\s\S]{0,300}probeRunning\(id\)/.test(loadMsgs),
+        assert.ok(/loaded\.has\(id\) && !isAttached\(id\)[\s\S]{0,300}probeRunning\(id\)/.test(loadMsgs),
             're-opening a loaded idle session must re-probe immediately (do not wait for the 15s probe)');
         // 设备切换必须撤掉空闲探针定时器（旧设备对账不得写新设备会话）
         const resetDev = extractBlockFrom(hookSrc23, 'function resetForDeviceChange()');
@@ -2515,7 +2852,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const qaBranch = extractBlockFrom(hookSrc24, "if (kind === 'question_answered' || kind === 'hitl_released')");
         assert.ok(/state\.runSettled = false/.test(qaBranch),
             'resume signal frames must disarm the terminal gate (other-client answers rely on it)');
-        assert.ok(/if \(!running\.has\(sessionId\) && !historyReplay\.has\(sessionId\)\) \{[\s\S]{0,300}running\.add\(sessionId\)[\s\S]{0,300}armRunWatchdog\(sessionId\)/.test(qaBranch),
+        assert.ok(/if \(!running\.has\(sessionId\) && !historyReplay\.has\(sessionId\)\) \{[\s\S]{0,300}markRunning\(sessionId, true\)[\s\S]{0,300}armRunWatchdog\(sessionId\)/.test(qaBranch),
             'resume signal frames must restore the running state (live path only, not during replay)');
         const userBranch24 = extractBlockFrom(hookSrc24, "if (kind === 'user' || kind === 'user_input')");
         assert.ok(/const frameRunId: string = fieldString\(frame, 'runId'\)[\s\S]{0,200}if \(frameRunId\.length > 0\) c\.runId = frameRunId/.test(userBranch24),
@@ -2720,6 +3057,527 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'pending-attachment chips must use real tokens with PC .attachment-item-file geometry (bg-hover + border)');
     }
     console.log('PASS  theme-token-existence(mobile): every var(--color-*) in pages/components is defined in theme.scss; plus-sheet tiles + composer chips use real tokens');
+
+    /* ===== 29) 问答卡 PC 对齐（2026-11-28 用户报障「问答卡显示与 PC 不一致 + 卡前/卡后过程被统一折叠，
+       PC 是按顺序折叠」+「卡片文字内容被遮挡」）=====
+       真因三条：
+       ① 续跑段另起新 AI 消息：挂起 done(suspended) 把尾条收成终态后，question_answered /
+          resolveInteract 走 appendStreamingPlaceholder → 视觉上「上条盖子 → 卡 → 下条盖子」
+          三段竖排，PC 是同一气泡内按锚点分段（appendQuestionAnswerRecord → advanceBodyPointer）。
+       ② 卡后过程帧并进卡前盖子：闭环时不清 state.batchId，ensureProcessBatch 看到 batchOpen
+          仍 true 就复用旧盖子 → 卡前/卡后成员统一折叠。
+       ③ 已答回显只把答案原文拼一行灰字；PC 是 .qa-record「我的回答」记录卡。
+       ④ vapor 下 flex column 容器默认 align-items:flex-start，子 <text> 超宽被【截断而非折行】。 */
+    {
+        const hook29 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const bubble29 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat-bubble', 'app-chat-bubble.uvue'), 'utf8');
+        const card29 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-interact-card', 'app-interact-card.uvue'), 'utf8');
+        const data29 = fs.readFileSync(path.join(__dirname, '..', 'data', 'app-data.ts'), 'utf8');
+
+        // ① 续跑段并回尾条：两条闭环路径都不得再 appendStreamingPlaceholder
+        const resolveFn29 = stripComments(extractBlock('function resolveInteract('));
+        assert.ok(resolveFn29 != null && !/appendStreamingPlaceholder/.test(resolveFn29),
+            'resolveInteract must flip the tail back to processing instead of opening a new AI message (resume must stay in the card\'s bubble, PC anchor semantics)');
+        assert.ok(/msg\.status = 'processing'/.test(resolveFn29) && /msg\.summary = ''/.test(resolveFn29),
+            'resolveInteract must reset status + clear the suspended Compact summary so the resume done recomputes it');
+        const answeredBranch29 = stripComments(extractBlock("if (kind === 'question_answered' || kind === 'hitl_released')"));
+        assert.ok(answeredBranch29 != null && !/appendStreamingPlaceholder/.test(answeredBranch29),
+            'the answered-frame branch must also keep the resume segment in the same AI message');
+        assert.ok(/if \(msg != null && hit && msg\.status !== 'processing'\)/.test(answeredBranch29),
+            'the tail flip must be gated on the card actually being in this tail (hit) to avoid touching unrelated tails');
+
+        // ② 交互卡是批次边界：三条路径都清 state.batchId/batchOpen
+        const questionBranch29 = stripComments(extractBlock("if (kind === 'question' || kind === 'hitl')"));
+        assert.ok(questionBranch29 != null && /turnStateOf\(conv\.id\)\.batchId = ''/.test(questionBranch29)
+            && /turnStateOf\(conv\.id\)\.batchOpen = false/.test(questionBranch29),
+            'building a question/hitl card must cut the running batch so post-card frames open a new lid');
+        assert.ok(answeredBranch29 != null && /state\.batchId = ''/.test(answeredBranch29) && /state\.batchOpen = false/.test(answeredBranch29),
+            'closing a question/hitl card must cut the running batch (post-card frames open a new lid)');
+        assert.ok(/block\.batchId = ''/.test(questionBranch29) && /block\.process = false/.test(questionBranch29),
+            'the interact card itself must never be a batch member nor fold with the turn Compact (PC isInteractiveCard)');
+
+        // ②-b【2026-11-28 code review · 三漏洞静态锁】
+        // (a) 挂起前正文不丢：两条翻回路径都必须把挂起前 msg.text 还原成 text 段块（否则续跑收口
+        //     promoteLastTextSegment 覆写 msg.text，回答永久丢失）
+        assert.ok(/hasVisibleContent\(priorFinal\)/.test(resolveFn29) && /msg\.blocks\.splice\(at, 0, restored\)/.test(resolveFn29),
+            'resolveInteract must restore the suspended final text as a text segment before the card (resume done would otherwise overwrite it)');
+        assert.ok(/hasVisibleContent\(priorFinal\)/.test(answeredBranch29) && /msg\.blocks\.splice\(at, 0, restored\)/.test(answeredBranch29),
+            'the answered-frame branch must restore the suspended final text as a text segment before the card');
+        // (b) 卡后首 delta 不丢 / 不串段：question 帧收口正文段；两条闭环路径清 textKey
+        assert.ok(/closeTextSegment\(conv\)/.test(questionBranch29),
+            'the question/hitl frame must close the current text segment (post-card text must not reuse the pre-card textKey)');
+        assert.ok(/state\.textKey = ''/.test(answeredBranch29) && /state\.textKey = ''/.test(resolveFn29),
+            'both resume paths must clear textKey so the first post-card text delta opens a fresh segment');
+        // (c) 竞态孤儿盖子：resolveInteract 不得无条件清批次——尾条仍有 loading 盖子 = 续跑已开跑
+        assert.ok(/item\.kind === 'batch' && item\.status === 'loading'/.test(resolveFn29) && /if \(!lidOpen\)/.test(resolveFn29),
+            'resolveInteract must not clear batch state when a resume lid is already open (frame-before-HTTP race leaves an orphan lid)');
+
+        // bubble：交互卡独立成段（锚点），永不进限高滚动窗
+        const segStart29 = bubble29.indexOf('const segments: ComputedRef<BubbleSegment[]> = computed<BubbleSegment[]>((): BubbleSegment[] => {');
+        assert.ok(segStart29 >= 0, 'bubble must expose the segments computed');
+        const segEnd29 = bubble29.indexOf('\n})', segStart29);
+        const segFn29 = bubble29.substring(segStart29, segEnd29 > 0 ? segEnd29 + 3 : undefined);
+        assert.ok(/if \(item\.interact\.length > 0\) \{\s*out\.push\(\{ key: item\.id, head: null, members: \[item\]/.test(segFn29),
+            'interact cards must be emitted as standalone (head=null) segments BEFORE batch ownership, so they can never be swallowed into a batch or the capped scroll window');
+
+        // ③ 记录卡结构化：类型 + 工厂 + 三处闭环写入 + 组件渲染
+        assert.ok(/export type AskRecordItem = \{/.test(data29) && /resolvedItems: AskRecordItem\[\]/.test(data29),
+            'ChatBlock must carry resolvedItems (PC .qa-record-item projection)');
+        const emptyFn29 = stripComments(extractBlock('function emptyBlock('));
+        assert.ok(emptyFn29 != null && /resolvedItems: \[\]/.test(emptyFn29), 'emptyBlock must initialize resolvedItems');
+        assert.ok(/function askRecordItemsOf\(block: ChatBlock, frame: LinkFrame\)/.test(hook29)
+            && /function askRecordItemsFromAnswers\(block: ChatBlock\)/.test(hook29),
+            'record projection must exist for both frame-authoritative and local-submit paths');
+        assert.ok(/item\.resolvedItems = isAnswered && item\.interact === 'question' \? askRecordItemsOf\(item, frame\) : \[\]/.test(hook29),
+            'the answered frame must write structured record items (and only for question cards)');
+        assert.ok(/block\.resolvedItems = recordItems/.test(hook29),
+            'local submit must write record items optimistically (frame overwrites idempotently)');
+        // 整形纯函数与 PC 同名同义：短标题拆分 + 推荐字样剥除 + 多选 texts 反查
+        assert.ok(/function splitAskLabel\(/.test(hook29) && /function askOptionTitleDesc\(/.test(hook29) && /function stripAskRecoWord\(/.test(hook29),
+            'label shaping must mirror PC splitQuestionLabel / questionOptionView / stripQuestionRecoWord');
+        assert.ok(/const supPrefix: string = '（补充：'/.test(hook29),
+            'supplement extraction must use the backend formatAnswerText bracket form (PC formatQuestionAnswerForRecord)');
+        // 组件：记录卡三件套 + ✓/— + 多选对勾 + 伪元素替代文案
+        assert.ok(/v-else-if="resolvedItems\.length > 0"/.test(card29) && /chat\.question_record_title/.test(card29),
+            'the resolved role must render the PC qa-record head (title chat.question_record_title) when record items exist');
+        assert.ok(/rec\.skipped \? '—' : '✓'/.test(card29) && /chat\.question_skipped/.test(card29),
+            'record rows must carry the ✓ / — mark and the skipped word (PC .qa-record-a::before)');
+        assert.ok(/'（' \+ t\('chat\.question_supplement_short'\) \+ '：' \+ rec\.supplement \+ '）'/.test(card29),
+            'supplement must be rendered as（补充：…）via real text (UCSS has no ::before/::after)');
+        assert.ok(/v-if="isMulti\(qi\) && isOptionOn\(qi, o\.label\)" class="app-interact-card__opt-check"/.test(card29),
+            'multi-select must render a real ✓ glyph inside the checked box (PC .multi.selected ::after)');
+
+        // ④ 文字遮挡：flex column 容器 + 文本列显式 stretch；文本列 flex:1 + min-width:0
+        const rootBlock29 = card29.match(/\.app-interact-card \{[\s\S]*?\n\t\t\}/);
+        assert.ok(rootBlock29 != null && /align-items: stretch/.test(rootBlock29[0]) && /align-self: stretch/.test(rootBlock29[0]),
+            'the card root must stretch children (vapor flex-column defaults to flex-start → wide <text> is clipped, not wrapped)');
+        const optText29 = card29.match(/&__opt-text \{[\s\S]*?\n\t\t\}/);
+        assert.ok(optText29 != null && /flex: 1/.test(optText29[0]) && /min-width: 0/.test(optText29[0]) && /align-items: stretch/.test(optText29[0]),
+            'the option text column must be flex:1 + min-width:0 + stretch so the label wraps instead of being pushed under the recommended pill');
+        const recA29 = card29.match(/&__rec-a \{[\s\S]*?\n\t\t\t&--skipped/);
+        assert.ok(recA29 != null && /flex: 1/.test(recA29[0]) && /min-width: 0/.test(recA29[0]),
+            'record answer text must be flex:1 + min-width:0 so the ✓ mark never overlaps the answer');
+        // 不再出现「推荐」尾巴被当可见文本重复：推荐只由胶囊表达一次（词条 chat.interact.recommended）
+        assert.ok(/chat\.interact\.recommended/.test(card29), 'recommended pill keeps using the existing recommended word');
+
+        // 12 语言词条：PC 同源键同值
+        const pc29 = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'ui', 'locales', 'zh-CN.json'), 'utf8'));
+        for (const f of langFiles) {
+            const src29 = fs.readFileSync(path.join(__dirname, '..', 'locale', f), 'utf8');
+            for (const k of ['chat.question_record_title', 'chat.question_skipped', 'chat.question_supplement_short']) {
+                assert.ok(new RegExp('"' + k.replace(/\./g, '\\.') + '": "').test(src29), f + ' must define ' + k);
+            }
+            const m29 = src29.match(/"chat\.question_record_title": "([^"]*)"/);
+            if (f === 'zh-Hans.json') {
+                assert.ok(m29 != null && m29[1] === pc29.chat.question_record_title,
+                    'zh-Hans chat.question_record_title must equal the PC value (PC-sourced word)');
+            }
+        }
+        console.log('PASS  question-card-pc-parity(mobile): resume stays in the card bubble (no new AI message), interact card cuts batches + is a standalone segment, qa-record projection + shaping, text no longer clipped, PC-sourced words in 12 languages');
+    }
+    /* ---------------- 30) 列表变更推送：电脑新建任务 → 手机侧栏刷新（三端静态锁） ----------------
+     * 用户报障「移动端侧栏工作空间任务不会主动更新，电脑新建了任务侧栏不刷新」。
+     * 真因：列表只在登录/切设备/链路恢复时拉，没有任何「列表变了」的信号。
+     * 修复链（契约 §3.5）：内核广播 session_list_changed → 桌面 device_link 从「*」通道透传
+     * → 移动端 gwork-link 先于会话帧分发 → useConversations 去抖重拉。
+     * 任一环被删/被改顺序，症状就原样复发，这里逐环锁死。行为级验证见 sim S25。 */
+    {
+        const root30 = path.join(__dirname, '..', '..');
+        const linkSrc30 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-link.ts'), 'utf8');
+        const hook30 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        // 移动端链路层：提示帧必须先于「sessionId 为空即丢弃」的守卫，且在 frameHandlers 分发之前——
+        // 项目变更帧 sessionId 为空，会话级提示帧手机未必订阅；顺序错一点就静默丢弃。
+        const feIdx30 = linkSrc30.indexOf("if (kind === 'frame') {");
+        assert.ok(feIdx30 >= 0, 'gwork-link frame branch must exist');
+        const hintIdx30 = linkSrc30.indexOf("=== SESSION_LIST_CHANGED)", feIdx30);
+        const sidGuardIdx30 = linkSrc30.indexOf('if (sessionId.length === 0) return', feIdx30);
+        const handlerIdx30 = linkSrc30.indexOf('frameHandlers.get(sessionId)', feIdx30);
+        assert.ok(hintIdx30 > feIdx30 && (sidGuardIdx30 < 0 || hintIdx30 < sidGuardIdx30),
+            'session_list_changed must be dispatched BEFORE the empty-sessionId guard (project changes carry no sessionId)');
+        assert.ok(hintIdx30 < handlerIdx30, 'session_list_changed must be dispatched BEFORE per-session frame handlers');
+        assert.ok(/export function onSessionListChanged\(/.test(linkSrc30) && /export function offSessionListChanged\(/.test(linkSrc30),
+            'gwork-link must export onSessionListChanged/offSessionListChanged');
+        // 会话层：订阅 + 去抖 + 在途补拉 + 设备切换清定时器
+        assert.ok(/onSessionListChanged\(\(_reason: string\): void => \{\s*onListChangedHint\(\)/.test(hook30),
+            'useConversations must subscribe onSessionListChanged → onListChangedHint');
+        assert.ok(/LIST_HINT_DEBOUNCE_MS: number = 400/.test(hook30), 'list hint debounce window must stay 400ms');
+        // 【code review 修复】refreshConversations 的 loading 去重是「丢弃」不是「延后」：去抖层
+        // 若恰逢在途拉取（切设备/链路恢复后几秒内）还直接调它，这次提示就被吞了。
+        // 必须是：去抖回调里在途 → 只留 pending 不调；refreshConversations 收尾统一补拉。
+        const debounced30 = hook30.slice(hook30.indexOf('function onListChangedHint(): void {'), hook30.indexOf('function t(key: string'));
+        assert.ok(/if \(listLoading\.value\) return\s*listHintPending = false\s*refreshConversations\(\)/.test(debounced30),
+            'debounced hint must NOT call refreshConversations while a refresh is in flight (it would be dropped)');
+        assert.ok(!/refreshConversations\(\)\.then\(/.test(debounced30), 'debounced hint must not chain a .then refetch; the finally hook owns the catch-up');
+        const refreshTail30 = hook30.slice(hook30.indexOf('export async function refreshConversations(): Promise<void> {'), hook30.indexOf('/* ---------------- 历史懒加载'));
+        const finallyIdx30 = refreshTail30.lastIndexOf('} finally {');
+        assert.ok(finallyIdx30 >= 0 && /if \(gen === refreshGen\) \{\s*listLoading\.value = false\s*(?:\/\/[^\n]*\n\s*)*if \(listHintPending\) onListChangedHint\(\)/.test(refreshTail30.slice(finallyIdx30)),
+            'refreshConversations finally must catch up a hint that arrived mid-flight (same generation only)');
+        assert.ok(/if \(listHintTimer !== 0\) \{\s*clearTimeout\(listHintTimer\)\s*listHintTimer = 0\s*\}\s*listHintPending = false/.test(hook30),
+            'device switch must cancel the pending list-hint debounce (old device hints must not refetch the new device)');
+        // 链路恢复整体重拉：断线期间提示帧不重放，不补拉侧栏就停在断线前快照
+        const resumed30 = hook30.slice(hook30.indexOf('onLinkResumed((): void => {'), hook30.indexOf('onSessionListChanged(('));
+        assert.ok(/refreshConversations\(\)/.test(resumed30), 'onLinkResumed must refetch the conversation list');
+        // 桌面 device_link：必须订阅「*」通道并只透传提示帧
+        const dl30 = fs.readFileSync(path.join(root30, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+        assert.ok(/const SESSION_LIST_CHANGED: &str = "session_list_changed";/.test(dl30), 'device_link must name the hint frame type');
+        assert.ok(/async fn list_hint_subscription\(/.test(dl30) && /"\{\}\/web\/gate"/.test(dl30),
+            'device_link must keep a session-less (/web/gate) subscription for the * channel');
+        assert.ok(/if !is_session_list_hint\(&payload\) \{\s*continue;/.test(dl30),
+            'device_link must drop non-hint frames from the * channel (filer_change must not reach mobile)');
+        assert.ok(/list_hint_subscription\(&hint_origin, &hint_auth, hint_out, hint_cancel\)\.await;/.test(dl30),
+            'serve_connection must spawn list_hint_subscription for every backend connection');
+        // 内核：四个触发点 + 「*」通道
+        const core30 = fs.readFileSync(path.join(root30, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        assert.ok(/pub\(crate\) const SESSION_LIST_CHANGED: &str = "session_list_changed";/.test(core30), 'kernel must define the hint frame type');
+        assert.ok(/broadcast_frame\(state, "\*", session_list_changed_frame\(reason, session_id\)\)\.await;/.test(core30),
+            'kernel hint must go through the * channel (broadcast_session_list_changed)');
+        assert.ok(/if is_new_session \{\s*broadcast_session_list_changed\(&state, SessionListReason::Created, &session_id\)\.await;/.test(core30),
+            'chat_input must broadcast Created for a first-time session');
+        assert.ok(/SessionListReason::Deleted, &session_id\)\.await;/.test(core30) && /SessionListReason::Renamed, &form\.session_id\)\.await;/.test(core30),
+            'sessions/delete + rename must broadcast');
+        const proj30 = fs.readFileSync(path.join(root30, 'gourd-work', 'core', 'src', 'server', 'projects_api.rs'), 'utf8');
+        assert.ok(/SessionListReason::Project, ""\)\.await;/.test(proj30) && (proj30.match(/respond_changed\(&state, /g) || []).length === 4,
+            'projects add/create/remove/rename must all broadcast Project');
+        // 【code review 修复】loop 任务的运行时会话不经过 /web/chat/input：首轮由调度器直接落
+        // 首条 USER 行。不广播 Created → 电脑上建的定时任务首次触发后手机侧栏永远看不到。
+        const loop30 = fs.readFileSync(path.join(root30, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
+        const loopBody30 = loop30.slice(loop30.indexOf('pub async fn execute_loop_task('));
+        const probeIdx30 = loopBody30.indexOf('has_user_message(&session_id)');
+        const appendIdx30 = loopBody30.indexOf('store.append_message(');
+        const loopHintIdx30 = loopBody30.indexOf('SessionListReason::Created');
+        assert.ok(probeIdx30 >= 0 && appendIdx30 >= 0 && loopHintIdx30 >= 0 && probeIdx30 < appendIdx30 && appendIdx30 < loopHintIdx30,
+            'loop_runner must probe has_user_message BEFORE append and broadcast Created AFTER it');
+        assert.ok(/if is_new_session \{[\s\S]*?SessionListReason::Created/.test(loopBody30), 'loop Created hint must be gated on first appearance, not every tick');
+        console.log('PASS  list-change-push(mobile+desktop+kernel): kernel broadcasts session_list_changed on create(chat_input+loop)/rename/delete/project, device_link relays only that frame from the * channel, gwork-link dispatches it before per-session handlers, useConversations debounces + refetches + catches up hints that arrive mid-flight + refetches after link resume');
+    }
+
+    /* ===== 31) composer 模型 chip 长名称不得挤掉发送/停止按钮（2026-11-28 用户报障
+       「模型名太长或渠道商名长，输入框发送按钮右侧被截断遮挡」）=====
+       真因：__tools 横向 flex 行内 __model 无宽度约束，名称多长 chip 就多宽；
+       spacer 先被压到 0，随后加号/发送/停止键（默认 flex-shrink:1）一起被挤，被 box 右内边距裁掉。
+       对策对齐 PC app.css .model-selector-current（chip 封顶 + 名称单行省略）：
+       ① chip max-width + flex-shrink:0；② 名称 max-width + ellipsis；③ __circ 全部 flex-shrink:0。 */
+    {
+        const src31 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-composer', 'app-composer.uvue'), 'utf8');
+        const modelBlock31 = src31.match(/&__model \{[\s\S]*?\n\t\t\}/);
+        assert.ok(modelBlock31 != null, 'composer must keep the __model chip block');
+        assert.ok(/max-width:\s*160px/.test(modelBlock31[0]) && /flex-shrink:\s*0/.test(modelBlock31[0]),
+            'the model chip must be width-capped and never shrink (a long model/provider name must not push the send button out)');
+        // App 端行数封顶必须走 text 的 max-lines 组件属性（vapor 下 :lines/lines: 编译告警且不生效）
+        assert.ok(/<text class="app-composer__model-text" max-lines="1">\{\{ model \}\}<\/text>/.test(src31),
+            'the model name must be capped to 1 line via the vapor text max-lines component prop');
+        const modelTextBlock31 = src31.match(/&__model-text \{[\s\S]*?\n\t\t\}/);
+        assert.ok(modelTextBlock31 != null && /max-width:\s*110px/.test(modelTextBlock31[0]) && /flex-shrink:\s*1/.test(modelTextBlock31[0]) && /text-overflow:\s*ellipsis/.test(modelTextBlock31[0]) && /white-space:\s*nowrap/.test(modelTextBlock31[0]),
+            'the model name must be single-line ellipsized inside the chip (PC .model-name parity; CSS ellipsis is the H5 fallback)');
+        const circBlock31 = src31.match(/&__circ \{[\s\S]*?\n\t\t\}/);
+        assert.ok(circBlock31 != null && /flex-shrink:\s*0/.test(circBlock31[0]),
+            'every circular button in the tools row must be flex-shrink:0 so send/stop/plus are never squeezed');
+        assert.ok(/&__spacer \{[\s\S]*?flex:\s*1;/.test(src31), 'the spacer must stay the only shrinking element in the tools row');
+    }
+    /* ===== 32) 首页登录守卫 + 登录后侧栏数据链（2026-11-28 用户报障
+       「首次安装未登录进来是对话页」+「登录后侧栏不显示工作空间/对话列表，杀进程重开才有」）===== */
+    {
+        const srcHome32 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'index.uvue'), 'utf8');
+        const srcDev32 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useDevices.ts'), 'utf8');
+        const srcConv32 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        // 32-a) 首页必须自守登录态：onLoad + onShow 双检，未登录 reLaunch 登录页
+        assert.ok(/onLoad\(\(_q: OnLoadOptions\): void => \{ guardSignedIn\(\) \}\)/.test(srcHome32),
+            'home must guard the signed-in state on onLoad (a fresh install must never land on the chat page)');
+        const showIdx32 = srcHome32.indexOf('onShow((): void => {');
+        const showBlock32 = showIdx32 === -1 ? '' : srcHome32.slice(showIdx32, showIdx32 + 160);
+        assert.ok(/guardSignedIn\(\)/.test(showBlock32),
+            'home must re-check the signed-in state on onShow (returning from background/account pages)');
+        const guardBlock32 = srcHome32.match(/function guardSignedIn\(\): void \{[\s\S]*?\n\t\}/);
+        assert.ok(guardBlock32 != null && /gworkSignedIn\(\)\.value/.test(guardBlock32[0]) && /uni\.reLaunch\(\{ url: LOGIN_PAGE \}\)/.test(guardBlock32[0]),
+            'the guard must redirect to the login page when signed out');
+        assert.ok(/const LOGIN_PAGE: string = '\/pages\/login\/index'/.test(srcHome32), 'home must target the login page route');
+        // 32-b) 设备切换：只有设备真的换了才断链，且 disconnect 先于 activeDeviceId 赋值
+        //       （watch 是异步 flush:'pre'；先赋值再同步 disconnect 会让 watch 回调里起的
+        //       connect 撞上 manualClose）。注意：这不是「首次登录侧栏空」的病因，病因见 32-d。
+        const devBlock32 = srcDev32.match(/const stored: DeviceOption \| null = deviceOf\(activeDeviceId\.value\)[\s\S]*?\n\t\t\}/);
+        assert.ok(devBlock32 != null, 'useDevices must keep the stored-device reconcile branch');
+        const idxDisc32 = devBlock32[0].indexOf('disconnect()');
+        const idxAssign32 = devBlock32[0].indexOf('activeDeviceId.value = nextId');
+        assert.ok(idxDisc32 !== -1 && idxAssign32 !== -1 && idxDisc32 < idxAssign32,
+            'refreshDevices must disconnect() BEFORE assigning the new activeDeviceId (assign-first lets the id watch\'s connect race the manualClose)');
+        assert.ok(/if \(nextId !== prevId\) disconnect\(\)/.test(devBlock32[0]),
+            'refreshDevices must only tear the link down when the selected device actually changes');
+        assert.ok(!/activeDeviceId\.value = firstOnline != null \? firstOnline\.deviceId : ''/.test(srcDev32),
+            'the old assign-then-disconnect order must not come back');
+        // 32-c) 兜底：设备清单到达时若会话仍空，补拉一次（listLoading 去重保证无副作用）
+        assert.ok(/watch\(devices\.devices, \(\): void => \{[\s\S]*?conversations\.value\.length === 0\) \{\s*refreshConversations\(\)/.test(srcConv32),
+            'useConversations must re-pull the list when the device list arrives with the conversation list still empty');
+        // 32-d) 兜底：首页 onShow 时「已登录 + 有设备 + 会话空」补拉一次。onShow 必须调用它。
+        //       注意：这不是「登录后侧栏空」的已证实病因（reLaunch 后 onShow 先于设备清单返回）。
+        const warmBlock32 = srcHome32.match(/function onSidebarWarmup\(\): void \{[\s\S]*?\n\t\}/);
+        assert.ok(warmBlock32 != null, 'home must expose onSidebarWarmup (the onShow fallback for an empty sidebar)');
+        assert.ok(/gworkSignedIn\(\)\.value && devices\.activeDeviceId\.value\.length > 0 && conversations\.value\.length === 0/.test(warmBlock32[0]) && /refresh\(\)/.test(warmBlock32[0]),
+            'onSidebarWarmup must re-pull the conversation list only when signed in + device selected + list empty');
+        assert.ok(/onShow\(\(\): void => \{[\s\S]*?onSidebarWarmup\(\)[\s\S]*?\}\)/.test(srcHome32),
+            'home onShow must call onSidebarWarmup');
+    }
+    /* ===== 33) 侧栏执行中标识 + APK 瘦身（2026-11-28 用户报障「侧栏任务列表不显示哪些任务在执行」
+       +「APK 还是 30 多兆」）===== */
+    {
+        const srcConv33 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const srcRow33 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-conv-row', 'app-conv-row.uvue'), 'utf8');
+        const srcDrawer33 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-conv-drawer', 'app-conv-drawer.uvue'), 'utf8');
+        const srcHero33 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'components', 'home-hero.uvue'), 'utf8');
+        // 33-a) running 集合非响应式：所有增删必须走 markRunning/unmarkRunning/clearRunning 并推进 runningTick，
+        //       否则侧栏 isConversationRunning 不重算（标识停在旧态）。只有三个 helper 允许碰裸 Set。
+        assert.ok(/const runningTick: Ref<number> = ref<number>\(0\)/.test(srcConv33), 'runningTick must exist as the reactive trigger for the running set');
+        const rawTouch33 = srcConv33.match(/running\.(add|delete|clear)\(/g) || [];
+        assert.ok(rawTouch33.length === 3, 'only markRunning/unmarkRunning/clearRunning may touch the raw running Set (found ' + rawTouch33.length + ' raw touch points, expected 3)');
+        // 【attached 集合 · code review 2026-11-30】running 现在有两个来源：列表行 running=true
+        //   的「仅展示」态（无帧处理器/看门狗）与 sendMessage/attachRemoteRun/自接管的「已接流」态。
+        //   接流幂等守卫（probeRunning / loadMessages / attachRemoteRun / idle probe）必须查 attached，
+        //   否则点开列表点亮的会话会被当成"已在接流"而空转返回：历史空白、done 收不到、转圈不灭。
+        assert.ok(/const attached: Set<string> = new Set<string>\(\)/.test(srcConv33), 'attached set must exist to distinguish list-only running from truly attached runs');
+        assert.ok(/function markRunning\(id: string, isAttached: boolean = false\): void \{\s*if \(isAttached\) attached\.add\(id\)\s*if \(running\.has\(id\)\) return\s*running\.add\(id\)\s*runningTick\.value \+= 1/.test(srcConv33)
+            && /function unmarkRunning\(id: string\): void \{\s*attached\.delete\(id\)\s*if \(!running\.delete\(id\)\) return\s*runningTick\.value \+= 1/.test(srcConv33)
+            && /function clearRunning\(\): void \{\s*attached\.clear\(\)\s*if \(running\.size === 0\) return\s*running\.clear\(\)\s*runningTick\.value \+= 1/.test(srcConv33),
+            'markRunning/unmarkRunning/clearRunning must bump runningTick only on an actual change (idempotent) and keep `attached` in sync');
+        // 接流幂等守卫只认 attached：这四处若回退成 running.has，S29d 场景（点开列表点亮的运行中会话）立刻红。
+        const probeFn33 = extractBlockFrom(srcConv33, 'async function probeRunning(id: string): Promise<void>');
+        assert.ok(/if \(isAttached\(id\)\) return/.test(probeFn33), 'probeRunning idempotency must key on attached, not running');
+        const loadFn33 = extractBlockFrom(srcConv33, 'function loadMessages(id: string): Promise<void>');
+        assert.ok(/if \(loaded\.has\(id\) \|\| isAttached\(id\)\) \{/.test(loadFn33), 'loadMessages early-return must key on attached, not running (list-only running sessions must still load history)');
+        assert.ok(/function isConversationRunning\(id: string\): boolean \{\s*runningTick\.value\s*return running\.has\(id\)/.test(srcConv33),
+            'isConversationRunning must read runningTick (reactive dependency) then consult the running set');
+        assert.ok(/isConversationRunning: \(id: string\) => boolean/.test(srcConv33) && /\r?\n\t\tisConversationRunning,\r?\n/.test(srcConv33),
+            'isConversationRunning must be declared on the Conversations type and returned by useConversations()');
+        // 33-b) 列表行：running 必填 prop + 转圈；运行态右侧原位替换时间。
+        //       【2026-11-30 用户拍板「这好丑，只要标题黑色 + 转动图标」】回归锁：
+        //       不得染强调色、不得加「对话进行中...」文字徽标、不得打左竖条。
+        assert.ok(/^\s*running: boolean$/m.test(srcRow33) && /:running="isConversationRunning\(item\.id\)"/.test(srcDrawer33),
+            'app-conv-row must take a required running prop and the drawer must bind it from isConversationRunning');
+        assert.ok(/<view v-if="running" class="app-conv-row__spinner"><\/view>/.test(srcRow33)
+            && /<text v-else class="app-conv-row__time">/.test(srcRow33),
+            'a running row must render the spinner in place of the relative time; an idle row must show the time');
+        assert.ok(/@keyframes conv-row-spin \{\s*from \{ transform: rotate\(0deg\); \}\s*to \{ transform: rotate\(360deg\); \}/.test(srcRow33),
+            'the spinner must rotate via a real keyframe animation (UCSS has no pseudo-elements)');
+        assert.ok(!/__state\b|__name--running|stateLabel/.test(srcRow33),
+            'the running row must NOT carry a text badge or accent-colored title (2026-11-30 user ruling: black title + spinner only)');
+        // 33-c) 工作区子列表同样带运行态（否则项目下的任务无法区分执行中），同口径：只有转圈
+        const subBlock33 = srcDrawer33.match(/<view v-for="\(sub, subIndex\) in conversationsOf\(ws\.root\)"[\s\S]*?<text v-else class="app-drawer__sub-time">/);
+        assert.ok(subBlock33 != null
+            && /<view v-if="isConversationRunning\(sub\.id\)" class="app-drawer__sub-spinner"><\/view>/.test(subBlock33[0]),
+            'the workspace sub-list rows must carry the spinner (time slot swapped while running)');
+        assert.ok(!/sub-row--running|sub-name--running|__sub-state\b/.test(srcDrawer33),
+            'the workspace sub-list must NOT carry a left bar, accent title or text badge while running');
+        // 33-d) conv.running 与 PC history.streaming 同源同值（12 语言），不得自造文案
+        for (const lang of ['zh-Hans', 'zh-Hant', 'en', 'ja', 'de', 'el', 'es', 'fr', 'pt', 'ro', 'ru', 'vi']) {
+            const loc = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', lang + '.json'), 'utf8'));
+            assert.ok(typeof loc['conv.running'] === 'string' && loc['conv.running'].trim().length > 0, lang + ' missing conv.running');
+        }
+        assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', 'zh-Hans.json'), 'utf8'))['conv.running'], '对话进行中...',
+            'conv.running must equal the PC history.streaming copy (zh)');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', 'en.json'), 'utf8'))['conv.running'], 'Chat in progress…',
+            'conv.running must equal the PC history.streaming copy (en)');
+        // 33-e) 吉祥物动图是品牌资产（用户明令保留）：hero 必须用 GIF，不得以 APK 瘦身为由换成静态图或删文件
+        assert.ok(/const logoSrc: string = '\/static\/mascot-tuanzi\.gif'/.test(srcHero33),
+            'home-hero must use the brand mascot GIF (kept on purpose; never swap it for a static PNG for APK size)');
+        const gifStat33 = fs.statSync(path.join(__dirname, '..', 'static', 'mascot-tuanzi.gif'));
+        assert.ok(gifStat33.size > 1000000, 'static/mascot-tuanzi.gif must be the real animated asset, not a stub');
+        console.log('PASS  conv-running + mascot-gif(mobile): sidebar rows show running state reactively (main + workspace sub-list, PC streaming parity, 12-lang conv.running); brand mascot GIF kept in use');
+    }
+    // ===== 34) 报错轮消息顺序对齐 PC（2026-11-28 用户报障「报错后移动端显示的消息顺序和 PC 端不一致」）=====
+    // PC app-turn-display.js classifyChildren：FATAL_SELECTOR(.chunk-error) 命中 → 返回 null →
+    // compactBubble 不做任何重排，报错轮纯按帧时序、错误恒在最后。移动端模板 msg.text 恒画在
+    // 过程区之后，旧实现把错误【前】最后一段正文提升为 msg.text → 「错误 → 正文」颠倒。
+    // 契约：错误锚点收敛为单一 hasFatalBlock（code review 收敛：promote / fill / compactTurn /
+    // sinkChangesBlocks / 气泡 hasFatal 五处同源），promoteLastTextSegment 与 fillMissingFinalText
+    // 均以它为入口守卫（不提升、不回填）。断言拆为独立 test，不再把两个 guard 的相邻顺序焊死。
+    {
+        const hook34 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const promote34 = extractBlockFrom(hook34, 'function promoteLastTextSegment(');
+        const fill34 = extractBlockFrom(hook34, 'function fillMissingFinalText(');
+        // 34-a) 单一锚点函数存在，且只认 error 块
+        const fatalFn34 = stripComments(extractBlockFrom(hook34, 'function hasFatalBlock('));
+        assert.ok(/if \(msg\.blocks\[i\]\.kind === 'error'\) return true/.test(fatalFn34),
+            'hasFatalBlock must exist and key on error blocks only (single source of the fatal-turn anchor)');
+        // 34-b) promote：入口守卫 + 最后 text 段之后有交互卡即停（各自独立断言）
+        assert.ok(/if \(hasFatalBlock\(msg\)\) return/.test(promote34),
+            'promoteLastTextSegment: the fatal anchor must be a function-entry guard (no final-text promotion on error turns)');
+        assert.ok(/if \(item\.kind === 'text' && hasVisibleContent\(item\.body\)\) \{ lastIdx = i; break \}/.test(promote34),
+            'promoteLastTextSegment: must locate the last visible text segment');
+        assert.ok(/if \(item\.interact\.length > 0\) return/.test(promote34),
+            'promoteLastTextSegment: an interactive card after the last text segment must stop promotion');
+        assert.ok(!/item\.kind === 'error'\) return/.test(promote34),
+            'promoteLastTextSegment: the error anchor must live in hasFatalBlock, not as a duplicate inline guard');
+        // 34-c) fill：入口守卫 + 交互卡锚点（各自独立断言）
+        assert.ok(/if \(hasFatalBlock\(msg\)\) return/.test(fill34),
+            'fillMissingFinalText: the fatal anchor must skip the snapshot backfill (kernel error = run end; the snapshot holds the pre-error text)');
+        assert.ok(/if \(msg\.blocks\[i\]\.interact\.length > 0\) return/.test(fill34),
+            'fillMissingFinalText: an interactive card after the last text segment must skip the backfill');
+        // 34-d) compactTurn 复用同一锚点（不得再自扫 fatal）
+        const compact34 = extractBlockFrom(hook34, 'function compactTurn(');
+        assert.ok(/const fatal: boolean = hasFatalBlock\(msg\)/.test(compact34),
+            'compactTurn must derive fatal from hasFatalBlock (no independent scan)');
+        assert.ok(!/item\.kind === 'error'\) fatal = true/.test(hook34),
+            'no independent fatal scan may survive anywhere in the hook (single anchor)');
+        // 34-e) 收口路径对称：手动停止也必须补拉快照正文（done/error/finish/replay 已有）
+        const stopFn34 = extractBlockFrom(hook34, 'function markStopped(');
+        assert.ok(/fillMissingFinalText\(id, last\)/.test(stopFn34),
+            'markStopped must backfill the final text like every other settlement path (anchors guard it internally)');
+        // 错误分支本身不得把正文写进 msg.text（错误原文只在 chunk-error 块常驻）。
+        // 界定方式：从分支起点截到 consumeFrame 内下一个同级 `\t}` 行（分支闭合），不得跨出分支。
+        const hookNl34 = hook34.replace(/\r\n/g, '\n');
+        const errStart34 = hookNl34.indexOf("\tif (kind === 'error') {\n");
+        assert.ok(errStart34 >= 0, 'error frame branch must exist in consumeFrame');
+        const errEnd34 = hookNl34.indexOf('\n\t}\n', errStart34);
+        assert.ok(errEnd34 > errStart34, 'error frame branch must close');
+        const errBranch34 = hookNl34.slice(errStart34, errEnd34);
+        assert.ok(!/msg\.text\s*=/.test(errBranch34), 'the error frame branch must never write msg.text');
+        assert.ok(/compactTurn\(msg, state, 0, 'stopped'\)/.test(errBranch34), 'the error frame branch must close the turn as stopped via compactTurn (fatal → no summary, process revealed)');
+        // 回归锁：气泡模板不得为错误块另造「尾部重排」渲染（PC 报错轮不重排；正文不提升即天然时序）
+        const bubble34 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat-bubble', 'app-chat-bubble.uvue'), 'utf8');
+        assert.ok(!/tailBlocks|isTailKind|hasFinalText/.test(bubble34), 'app-chat-bubble must not reorder error blocks to the tail (PC fatal turn = no compact reorder; user-reported parity)');
+        assert.ok((bubble34.match(/app-chat-bubble__error"/g) || []).length === 3, 'exactly the 3 process-area error block renders must exist (windowed / flat / no-window member lists)');
+        // 气泡层锚点同源：hasFatal 由 error 块派生，与 hook 的 hasFatalBlock 同口径
+        assert.ok(/const hasFatal: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{[\s\S]{0,200}item\.kind === 'error'/.test(bubble34),
+            'app-chat-bubble hasFatal must be derived from error blocks (same anchor as the hook)');
+        // 34-f) 【报错后迟到变更卡丢失 · S28 实测暴露】consumeFrame 的「手动停止后在途帧不复活占位」
+        //       守卫按 tail.status==='stopped' 判定，而 error 收口同样置 stopped → 迟到的 file_changes
+        //       （run 级被动快照、变更证据唯一来源）被当在途帧丢弃，整张卡消失。守卫必须放行 file_changes。
+        assert.ok(/if \(kind !== 'file_changes' && !running\.has\(sessionId\) && !historyReplay\.has\(sessionId\) && kind !== 'done' && kind !== 'error'\) \{/.test(hook34),
+            'the stopped-turn in-flight guard must exempt file_changes (error turns settle as stopped too; late changes snapshots are run-level evidence, not in-flight frames)');
+        // sim 场景存在（行为级锁在 sim-mobile-runtime.cjs S27 实时 + 历史回放、S28 报错后迟到变更卡）
+        const sim34 = fs.readFileSync(path.join(__dirname, 'sim-mobile-runtime.cjs'), 'utf8');
+        assert.ok(/S27 报错轮顺序/.test(sim34) && /错误块恒在最后/.test(sim34), 'sim S27 (error-turn ordering parity with PC) must exist');
+        assert.ok(/S28 报错后迟到变更卡/.test(sim34), 'sim S28 (late file_changes after error must stay above the error) must exist');
+        console.log('PASS  error-turn-order(mobile): single hasFatalBlock anchor (promote/fill/compactTurn/sink/bubble), error last, late changes cards stay above it, all settlement paths backfill');
+    }
+    /* ─── 后台任务面板（2026-11-30，PC WorkBuddy 风格对齐）静态回归锁 ───
+       禁令 1：await_tasks / bash_output 不得出现在工具块渲染白名单里（它们是轮询工具，
+               由 bg_polling 驱动提示行，骨架期与 action_end 两处都要短路）；
+       禁令 2：app-bg-task-panel 不得使用后代选择器（暗色只能 isDark 修饰类直挂元素）；
+       禁令 3：bg_polling 是被动帧：不得 ensureProcessBatch / 不得触发滚动（与 agent_progress 同口径）；
+       锁 4：12 语言词条齐全 + 占位符；
+       锁 5：面板是时序锚点块：process=false、batchId=''、segments 独立成段（不进限高窗）。 */
+    {
+        const hook = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const bub = fs.readFileSync(bubblePath, 'utf8');
+        const panelPath = path.join(__dirname, '..', 'components', 'app-bg-task-panel', 'app-bg-task-panel.uvue');
+        const panel = fs.readFileSync(panelPath, 'utf8');
+        // 禁令 1：轮询工具跳过（hook 两处短路 + 常量表只许这两个）
+        assert.ok(/const POLLING_TOOLS: string\[\] = \['await_tasks', 'bash_output'\]/.test(hook),
+            'hook must keep the polling-tool table (await_tasks, bash_output) for the skip logic');
+        assert.ok((hook.match(/if \(isPollingTool\(/g) || []).length >= 2,
+            'both the skeleton branch (action_draft/start/args) and action_end must skip polling tools');
+        const bubbleToolList = bub.match(/const (?:BARE|TOOL)[A-Z_]*(?:WHITE|RENDER|ICON)[A-Z_]*[^\n]*\[[^\]]*\]/g) || [];
+        for (const l of bubbleToolList) assert.ok(!/await_tasks|bash_output/.test(l), 'polling tools must not enter the bubble tool-render list: ' + l);
+        assert.ok(!/'await_tasks'\s*,\s*'bash_output'\s*,\s*'bash'/.test(bub), 'bubble must not whitelist await_tasks/bash_output for tool rendering');
+        // 禁令 2：面板无后代选择器（选择器里不得出现空格组合 / '>'），暗色只用 --dark 修饰类
+        const panelStyle = panel.slice(panel.indexOf('<style')).replace(/^<style[^>]*>/, '').replace(/\/\*[\s\S]*?\*\//g, '');
+        const sels = (panelStyle.match(/^[ \t]*([^\s{}@\/][^\n{}]*)\{/gm) || []).map((s) => s.replace(/\{$/, '').trim());
+        for (const s of sels) {
+            assert.ok(!/[\s>+~]/.test(s), 'app-bg-task-panel must not use descendant/child selectors (vapor isDark modifier classes only): ' + s);
+            assert.ok(/^\.app-bg-task-panel(__[\w-]+)?(--[\w-]+)?$/.test(s), 'app-bg-task-panel selector must be a single BEM class: ' + s);
+        }
+        assert.ok(/:class="isDark \? 'app-bg-task-panel--dark' : ''"/.test(panel), 'panel dark mode must be an isDark modifier class on the element');
+        // 禁令 3：bg_polling 被动帧，不开盖子不滚动
+        const pollBranch = extractBlockFrom(hook, "if (kind === 'bg_polling') {");
+        assert.ok(pollBranch.length > 0 && /msg\.bgPolling = waitingRaw === true/.test(pollBranch), 'bg_polling must flip msg.bgPolling from args.waiting');
+        assert.ok(!/ensureProcessBatch|closeTextSegment|scrollTop|scrollTo/i.test(pollBranch), 'bg_polling must not open a batch lid / touch scroll (passive frame like agent_progress)');
+        // 禁令 3b：终态闸门仍在前（bg_polling 虽非 processKind，但 runSettled 后 ensureStreamingTail 只会回写尾条标记，收口已清）
+        // 锁 4：词条
+        for (const f of langFiles) {
+            const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+            for (const k of ['chat.bg_task_bash', 'chat.bg_task_all_done', 'chat.bg_task_elapsed_running', 'chat.bg_task_elapsed_done',
+                'chat.bg_task_killed', 'chat.bg_task_not_found', 'chat.bg_task_kill_failed', 'chat.wait_tip_polling', 'chat.bg_task_close']) {
+                assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, f + ' must define ' + k);
+            }
+            assert.ok(/\{n\}/.test(pack['chat.bg_task_running_count']), f + ' chat.bg_task_running_count must keep {n}');
+            assert.ok(/\{dur\}/.test(pack['chat.bg_task_elapsed_running']), f + ' chat.bg_task_elapsed_running must keep {dur}');
+        }
+        // 锁 5：时序锚点（process=false / batchId='' / 独立成段 / 不缩进）
+        assert.ok(/kind !== 'agent' && kind !== 'bgtask',[\s\S]{0,120}batchId: ''/.test(hook), 'emptyBlock: bgtask must be process=false (resident anchor)');
+        assert.ok(/if \(item\.kind === 'bgtask'\) \{\s*out\.push\(\{ key: item\.id, head: null, members: \[item\], windowed: false, estHeight: 0 \}/.test(bub),
+            'bubble segments: bgtask must be its own non-windowed segment (frame-position anchor, never lifted)');
+        // kill 通道：与 interrupt 同一内核中转（request POST /web/chat/bg/kill 表单 sessionId + taskKey）。
+        // taskKey 取 killKey 优先（子代理行 = agent_start 的 args.bgKey = 内核 bg_gate 注册键 task-<id>），
+        // 为空退回 key；行模型必须带 killKey 字段且 agent_start / bg_running 两处建行都写它。
+        const killFn = extractBlockFrom(hook, 'function killBgTask(');
+        assert.ok(/request\('POST', '\/web\/chat\/bg\/kill'/.test(killFn)
+            && /'sessionId=' \+ encodeURIComponent\(id\) \+ '&taskKey=' \+ encodeURIComponent\(killKey\)/.test(killFn)
+            && /row\.killKey\.length > 0 \? row\.killKey : row\.key/.test(killFn),
+            'killBgTask must POST /web/chat/bg/kill with form sessionId=<owner> & taskKey=<killKey||key> via the kernel relay channel');
+        const rowData = fs.readFileSync(path.join(__dirname, '..', 'data', 'app-data.ts'), 'utf8');
+        assert.ok(/^\s*killKey: string/m.test(rowData), 'BgTaskRow must declare killKey (kernel bg_gate registry key)');
+        assert.ok(/killKey: fieldString\(agentArgs, 'bgKey'\)/.test(hook), 'agent_start(bg) row must take killKey from args.bgKey');
+        assert.ok(/killKey: bgKey/.test(hook), 'bg_running row killKey must equal its bgKey');
+        assert.ok(/@kill-bg="onKillBg"/.test(fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8')),
+            'app-chat must wire bubble @kill-bg to the hook');
+        console.log('PASS  bg-task-panel(mobile): polling tools skip tool blocks; panel no descendant selectors; bg_polling passive (no lid/scroll); 12-lang keys; anchor block (process=false, own segment); kill via /web/chat/bg/kill');
+        // 【codereview P1-1/P2-3/P2-5 静态锁】bash 行只认 bg_done（按 bgKey），action_end 不得收口；
+        // kill 点击即 killed，bg_done / agent_end 不得覆盖；Stop 定格 reject；面板 watch 必须显式 import。
+        const doneBranch = extractBlockFrom(hook, "if (kind === 'bg_done') {");
+        assert.ok(/settleBgDone\(conv, fieldString\(args, 'bgKey'\), exitCode\)/.test(doneBranch), 'bg_done branch must settle by args.bgKey');
+        const settleDone = extractBlockFrom(hook, 'function settleBgDone(');
+        assert.ok(/row\.key !== bgKey \|\| row\.status !== 'loading'/.test(settleDone) && /if \(row\.killed\) continue/.test(settleDone)
+            && /exitCode === 0 \? 'done' : 'reject'/.test(settleDone),
+            'settleBgDone: match by key=bgKey, exitCode≠0 → reject, killed rows untouched');
+        const settleAgent = extractBlockFrom(hook, 'function settleBgAgentEnd(');
+        assert.ok(/row\.invocationId !== invocationId/.test(settleAgent) && /if \(row\.killed\) continue/.test(settleAgent),
+            'settleBgAgentEnd: agent_end must not overwrite killed rows');
+        assert.ok(!/settleBgTask\b/.test(hook), 'legacy settleBgTask (action_end closes bash rows) must be gone');
+        const endBranch = extractBlockFrom(hook, "if (kind === 'action_end') {");
+        assert.ok(!/settleBg/.test(endBranch), 'P1-1: action_end(toolName=bash) must NOT close bg panel rows (only bg_done does)');
+        assert.ok(/row\.killed = true/.test(extractBlockFrom(hook, 'function killBgTask(')), 'P2-3: killBgTask must mark killed immediately (before HTTP)');
+        const onStop = extractBlockFrom(hook, 'function settleBgTasksOnStop(');
+        assert.ok(/row\.status = 'reject'/.test(onStop) && !/row\.status = 'done'/.test(onStop), 'P2-5: settleBgTasksOnStop must freeze rows as reject, not done');
+        const panelSrc = fs.readFileSync(panelPath, 'utf8');
+        assert.ok(/import \{[^}]*\bwatch\b[^}]*\} from 'vue'/.test(panelSrc), 'P1-2: app-bg-task-panel uses watch → must import it from vue explicitly');
+        assert.ok(/row\.status === 'reject'\) return t\('chat\.bg_task_not_found'\)/.test(panelSrc), 'panel: reject rows show "任务已结束" (reuse bg_task_not_found), not "已完成"');
+        // sim 行为级锁：S30a 面板行 running→done / S30b bg_polling 提示行切换 / S30c kill+Stop 时序
+        const simBg = fs.readFileSync(path.join(__dirname, 'sim-mobile-runtime.cjs'), 'utf8');
+        assert.ok(/S30a bg_running → agent_start\(background\)/.test(simBg) && /agent_end\(background\) → 子代理行 done/.test(simBg)
+            && /P1-1：action_end\(toolName=bash\) 只是工具调用返回，bash 行必须仍 loading/.test(simBg)
+            && /bg_done\(exitCode=0\) → bash 行 done/.test(simBg),
+            'sim S30a (bash row stays loading after action_end; only bg_done closes) must exist');
+        assert.ok(/S30b bg_polling waiting:true→false/.test(simBg) && /bg_polling waiting:true → 提示行切/.test(simBg) && /await_tasks 不得渲染为工具块/.test(simBg),
+            'sim S30b (bg_polling tip toggle + polling tools never render tool blocks) must exist');
+        assert.ok(/S30c bg_done\(exitCode≠0\)→reject/.test(simBg) && /P2-3：agent_end\(success:false\) 不得清掉 killed/.test(simBg)
+            && /P2-5：Stop 后仍 loading 的 bash 行定格 reject/.test(simBg),
+            'sim S30c (bg_done reject / kill not overwritten / Stop freezes reject) must exist');
+    }
+    /* ─── 输入框底部空白 + 文字居中（2026-11-30 真机截图报障）静态回归锁 ───
+       禁令 1：app-chat 根节点不得再写 padding-bottom: env(safe-area-inset-bottom)——
+              根节点 .home 已让出安全区，双重叠加 = 输入框下方 26px + 2×安全区的大片空白；
+       锁 2：composer 底距必须收紧为单边 padding-bottom:12px（不再用 26px 简写）；
+       锁 3：收起态 center 不得钉死固定 height:36px（min-height 自适应，居中交给 box 的 align-items:center）；
+       锁 4：占位/按住说话 text 必须显式 line-height:20px（缺省行高各端按字体基线算，真机文字偏上）。 */
+    {
+        const chatSafe = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
+        // 剥注释后再断言：说明性注释里允许出现该写法的字面量
+        const chatRootStyle = stripComments(chatSafe.slice(chatSafe.indexOf('.app-chat {'), chatSafe.indexOf('&__head')));
+        assert.ok(!/padding-bottom:\s*env\(safe-area-inset-bottom\)/.test(chatRootStyle),
+            'app-chat root must not add a second safe-area padding (the page root .home already reserves it)');
+        assert.ok(/padding-bottom:\s*env\(safe-area-inset-bottom\)/.test(homeSrc),
+            'the page root .home must keep the single safe-area padding');
+        assert.ok(/\.app-composer \{[\s\S]*?padding-bottom:\s*12px/.test(composer) && !/padding:\s*0 18px 26px/.test(composer),
+            'composer bottom spacing must be a single-sided padding-bottom:12px (26px + safe area left a huge gap)');
+        const centerBlock = composer.slice(composer.indexOf('&__center {'), composer.indexOf('&__fake-text {'));
+        assert.ok(!/^\s*height:\s*36px/m.test(centerBlock) && /min-height:\s*36px/.test(centerBlock),
+            'collapsed center must use min-height (not a fixed height) so the text is centered by align-items:center');
+        const phBlock = composer.slice(composer.indexOf('&__fake-placeholder {'), composer.indexOf('&__input {'));
+        assert.ok(/&__fake-placeholder \{[\s\S]*?line-height:\s*20px/.test(phBlock) && /&__hold-text \{[\s\S]*?line-height:\s*20px/.test(phBlock),
+            'placeholder / hold-to-talk text must declare line-height:20px (default line-height centers unevenly on device)');
+        /* 锁 5：收起态圆钮（麦克风/加号/停止）绝对定位必须跟随垂直居中（top:50% + 负半高 margin）。
+           box--draft 随多行草稿长高，钉死 top:10px 会贴顶、与文字不居中（codereview 2026-11-30 P1）。 */
+        const circBlock = stripComments(composer.slice(composer.indexOf('&__circ {'), composer.indexOf('&__tools {')));
+        for (const mod of ['--mic', '--plus']) {
+            const re = new RegExp('&' + mod + ' \\{[^}]*top:\\s*50%[^}]*margin-top:\\s*-18px');
+            assert.ok(re.test(circBlock), `collapsed ${mod} button must be vertically centered (top:50% + margin-top:-18px, not a fixed top)`);
+        }
+        assert.ok(!/top:\s*10px/.test(circBlock), 'collapsed mic/plus must not pin a fixed top:10px (stays top-aligned when the draft grows)');
+        /* 锁 6：草稿封顶 = 20px 行高 × 3 行 + 上下 padding 12 = 72px，与模板 :max-lines=3 同口径（原 68px 裁掉第 3 行 4px）。 */
+        const draftBlock = stripComments(composer.slice(composer.indexOf('&--draft {', composer.indexOf('&__center {')), composer.indexOf('&__fake-text {')));
+        assert.ok(/max-height:\s*72px/.test(draftBlock) && !/max-height:\s*68px/.test(draftBlock),
+            'center--draft max-height must be 72px (3 lines x 20px + 12px padding, matching :max-lines=3)');
+        console.log('PASS  composer: single safe-area, 12px bottom gap, min-height center, explicit 20px line-height, centered mic/plus, 72px draft cap');
+    }
     console.log('ALL MOBILE CHECKS PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });
 

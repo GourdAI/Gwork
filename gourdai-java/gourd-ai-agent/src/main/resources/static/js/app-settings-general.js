@@ -77,7 +77,14 @@
             })(),
             apiRetries: parseNumStr($('#generalApiRetries').val().trim()),
             mcpRetries: parseNumStr($('#generalMcpRetries').val().trim()),
-            modelRetries: parseNumStr($('#generalModelRetries').val().trim())
+            modelRetries: parseNumStr($('#generalModelRetries').val().trim()),
+            // 助手名称：输入框始终回显当前设置值，故每次保存原样回传是幂等的；
+            // 空串 → null（后端 double_option 语义 = 清空回默认 GWork）。
+            assistantName: (function () {
+                var v = $('#generalAssistantName').val();
+                v = (v == null) ? '' : String(v).trim();
+                return v ? v : null;
+            })()
         };
     }
 
@@ -87,7 +94,17 @@
 
         var bodyObj = collectFormPayload(); // 发请求瞬间收集，避免陈旧快照
         $.ajax({ url: '/web/settings/general/save', method: 'POST', data: JSON.stringify(bodyObj), contentType: 'application/json', dataType: 'json' })
-            .done(function () { })
+            .done(function (resp) {
+                // 内核在 settings.json 损坏/写入失败时返回 HTTP 200 + code 500：
+                // 不检查的话页面上每个数值都显示已保存，重启后全部回退。
+                if (resp && resp.code !== 200) {
+                    showToast((resp.msg || resp.message) || '设置保存失败：本次修改未落盘', 'error');
+                    console.error('[Settings] Save refused:', resp);
+                } else if (typeof window.refreshAssistantIdentity === 'function') {
+                    // 落盘成功才刷聊天页身份头：名称缓存 + 已渲染行即时更新
+                    window.refreshAssistantIdentity(bodyObj.assistantName);
+                }
+            })
             .fail(function (jqXHR) {
                 showToast('设置保存失败', 'error');
                 console.error('[Settings] Save failed:', jqXHR.status, jqXHR.responseText);
@@ -119,7 +136,12 @@
                 localeFormReady = true;
                 layui.form.on('select(generalLocale)', function (data) {
                     if (window.GourdI18n) GourdI18n.setLocale(data.value);
-                    $.ajax({ url: '/web/settings/general/save', method: 'POST', data: JSON.stringify({ locale: data.value }), contentType: 'application/json', dataType: 'json' });
+                    $.ajax({ url: '/web/settings/general/save', method: 'POST', data: JSON.stringify({ locale: data.value }), contentType: 'application/json', dataType: 'json' })
+                        .done(function (resp) {
+                            if (resp && resp.code !== 200) {
+                                showToast((resp.msg || resp.message) || '语言设置保存失败', 'error');
+                            }
+                        });
                 });
             }
             if (done) done();
@@ -127,13 +149,23 @@
     }
 
     // ===== 数字输入框：input 事件 + 防抖 =====
-    $(document).on('input', '#generalHistoryWindowSize, #generalCompressionRatio, #generalCompressionTargetRatio, #generalCompressionReservedOutputTokens, #generalModelRetries, #generalMcpRetries, #generalApiRetries, #generalSkillListingBudgetFraction, #generalSkillListingMaxDescChars', function () {
+    $(document).on('input', '#generalHistoryWindowSize, #generalCompressionRatio, #generalCompressionTargetRatio, #generalCompressionReservedOutputTokens, #generalModelRetries, #generalMcpRetries, #generalApiRetries, #generalSkillListingBudgetFraction, #generalSkillListingMaxDescChars, #generalAssistantName', function () {
         saveGeneralSettings(false); // 防抖保存
     });
 
     function loadGeneralSettings() {
-        // 语言：优先取本地，后端有值才覆盖
-        var currentLocale = window.GourdI18n ? GourdI18n.getLocale() : 'zh-CN';
+        /* 语言：【本地 localStorage 为唯一真源】，只回显，绝不被后端值改写。
+           【2026-11 用户报障】「第一次从这里点设置，没切语言，语言也被改成英文」。
+           根因：内核 GeneralSettings.locale 的默认值是 "en"（config/mod.rs），
+           只要 settings.json 里没显式写过 locale，GET /web/settings/general 就
+           返回 "en"；而旧 loadGeneralSettings 拿到 d.locale 后无条件
+           GourdI18n.setLocale(d.locale) —— 打开一次设置页，界面就被英文默认值
+           覆盖，并把 "en" 写进了 localStorage，下次启动也是英文。
+           界面语言的真源自始是 app-i18n.js 的 localStorage(gourd_ai_locale)：
+           启动按它（或浏览器语言）选定，用户在 #generalLocale 下拉里切换时
+           才显式 setLocale + 回写后端。后端 locale 仅作模型回复语言的提示，
+           不是 UI 语言源，这里只用于校验下拉选项是否有效。 */
+        var currentLocale = (window.GourdI18n && GourdI18n.getLocale()) || 'zh-CN';
         ensureLocaleFormReady(function () {
             $('#generalLocale').val(currentLocale);
             layui.form.render('select');
@@ -151,13 +183,8 @@
                 $('#generalApiRetries').val(d.apiRetries != null ? d.apiRetries : '');
                 $('#generalMcpRetries').val(d.mcpRetries != null ? d.mcpRetries : '');
                 $('#generalModelRetries').val(d.modelRetries != null ? d.modelRetries : '');
-                if (d.locale) {
-                    if (window.GourdI18n) GourdI18n.setLocale(d.locale);
-                    ensureLocaleFormReady(function () {
-                        $('#generalLocale').val(d.locale);
-                        layui.form.render('select');
-                    });
-                }
+                $('#generalAssistantName').val(d.assistantName != null ? d.assistantName : '');
+                /* 不再用 d.locale 调 setLocale（见函数头注释）。 */
             }
         }).fail(function () { console.error('[Settings] Failed to load general settings'); });
     }

@@ -41,6 +41,7 @@
 						:custom-style="inputFlexStyle"></rice-input>
 				</view>
 				<text class="rebind__hint">{{ t('rebind.hintOld') }}</text>
+			<text v-if="hint.length > 0" class="rebind__err">{{ hint }}</text>
 				<view class="rebind__submit" :class="busy ? 'rebind__submit--busy' : ''" @click="onNext">
 					<text class="rebind__submit-text">{{ busy ? t('gwork.working') : t('rebind.next') }}</text>
 				</view>
@@ -67,6 +68,7 @@
 					</view>
 				</view>
 				<text class="rebind__hint">{{ t('rebind.hintNew') }}</text>
+				<text v-if="hint.length > 0" class="rebind__err">{{ hint }}</text>
 				<view class="rebind__submit" :class="busy ? 'rebind__submit--busy' : ''" @click="onSubmit">
 					<text class="rebind__submit-text">{{ busy ? t('gwork.working') : t('rebind.submit') }}</text>
 				</view>
@@ -110,6 +112,8 @@
 	const busy: Ref<boolean> = ref<boolean>(false)
 	const oldEmailRequired: Ref<boolean> = ref<boolean>(true)
 	const resendCooldown: Ref<number> = ref<number>(0)
+	// 行内错误提示（替代已删除的 toast）：校验/服务端失败都落这里，用户改输入或切步即清
+	const hint: Ref<string> = ref<string>('')
 	let flowToken: string = ''
 	let cooldownTimer: number | null = null
 
@@ -152,13 +156,13 @@
 	function onSendCode(): void {
 		if (busy.value || resendCooldown.value > 0 || flowToken.length === 0) return
 		busy.value = true
+		hint.value = ''
 		gworkEmailBindResend(flowToken).then((resendAt: number): void => {
 			busy.value = false
 			startCooldown(resendAt)
-			uni.showToast({ title: t('rebind.codeSent'), icon: 'none' })
 		}, (err: any): void => {
 			busy.value = false
-			uni.showToast({ title: errorToMessage(err), icon: 'none' })
+			hint.value = errorToMessage(err)
 		})
 	}
 
@@ -166,14 +170,15 @@
 	function onNext(): void {
 		if (busy.value) return
 		if (!EMAIL_PATTERN.test(newEmail.value.trim())) {
-			uni.showToast({ title: t('rebind.emailInvalid'), icon: 'none' })
+			hint.value = t('rebind.emailInvalid')
 			return
 		}
 		if (password.value.length === 0) {
-			uni.showToast({ title: t('rebind.passwordRequired'), icon: 'none' })
+			hint.value = t('rebind.passwordRequired')
 			return
 		}
 		busy.value = true
+		hint.value = ''
 		const target = newEmail.value.trim()
 		gworkVerifyForEmailBind(target, password.value).then((proof: string): Promise<EmailBindFlow> => {
 			return gworkEmailBindStart(target, proof)
@@ -183,16 +188,16 @@
 			oldEmailRequired.value = flow.oldEmailRequired
 			startCooldown(flow.resendAt)
 			step.value = 2
-			uni.showToast({ title: t('rebind.codeSent'), icon: 'none' })
 		}, (err: any): void => {
 			busy.value = false
-			uni.showToast({ title: errorToMessage(err), icon: 'none' })
+			hint.value = errorToMessage(err)
 		})
 	}
 
 	function onBackStep(): void {
 		// 返回第一步需重新验证（proof/flow 已消费或作废），清空敏感输入
 		step.value = 1
+		hint.value = ''
 		password.value = ''
 		oldCode.value = ''
 		newCode.value = ''
@@ -204,23 +209,23 @@
 	function onSubmit(): void {
 		if (busy.value || flowToken.length === 0) return
 		if (!isCodeValid(newCode.value)) {
-			uni.showToast({ title: t('rebind.codeInvalid'), icon: 'none' })
+			hint.value = t('rebind.codeInvalid')
 			return
 		}
 		if (oldEmailRequired.value && !isCodeValid(oldCode.value)) {
-			uni.showToast({ title: t('rebind.codeInvalid'), icon: 'none' })
+			hint.value = t('rebind.codeInvalid')
 			return
 		}
 		busy.value = true
+		hint.value = ''
 		gworkEmailBindFinish(flowToken, newCode.value, oldCode.value).then((): void => {
 			busy.value = false
 			// 服务端已换绑，拉 GetSelf 回写共享状态（不再本地伪造 setEmail）
 			refreshUserFromAccount()
-			uni.showToast({ title: t('rebind.success'), icon: 'none' })
 			onBack()
 		}, (err: any): void => {
 			busy.value = false
-			uni.showToast({ title: errorToMessage(err), icon: 'none' })
+			hint.value = errorToMessage(err)
 		})
 	}
 
@@ -352,6 +357,14 @@
 			font-size: 11px;
 			line-height: 18px;
 			color: var(--color-text-tertiary);
+		}
+
+		/* 行内错误（替代 toast）：与 hint 同节奏，红色 */
+		&__err {
+			margin: 6px 2px 0;
+			font-size: 12px;
+			line-height: 18px;
+			color: var(--color-error);
 		}
 
 		&__submit {

@@ -17,7 +17,6 @@
     "clippy": "cargo clippy --workspace --all-targets",
     "test": "cargo test --workspace",
     "test:js": "node --test test/*.test.js",
-    "test:ctx": "node test/e2e-context-store.probe.js",
     "test:all": "npm run test && npm run test:js"
   },
   "devDependencies": {

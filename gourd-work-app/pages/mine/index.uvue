@@ -203,7 +203,6 @@
 	function onPickTheme(mode: ThemeMode): void {
 		setThemeMode(mode)
 		themeSheetVisible.value = false
-		uni.showToast({ title: t('conv.themeSwitched'), icon: 'none' })
 	}
 
 	function onPickLocale(next: Locale): void {
@@ -214,14 +213,12 @@
 	function onNotifyGo(): void {
 		notifyVisible.value = false
 		// TODO 接入系统通知设置跳转（APP 端打开系统设置需原生插件）
-		uni.showToast({ title: t('mine.notifyDone'), icon: 'none' })
 	}
 
 	function onLogout(): void {
 		// 服务端撤销会话 + 清本地凭据；网络失败也会清本地（gworkLogout 内部保证）
 		gworkLogout().then((): void => {
 			resetUser()
-			uni.showToast({ title: t('mine.loggedOut'), icon: 'none' })
 			uni.reLaunch({ url: LOGIN_PAGE })
 		}, (): void => {
 			resetUser()

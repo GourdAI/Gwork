@@ -82,10 +82,17 @@ $theme-palette: (
 		'login-shadow': rgba(24, 24, 27, 0.18)
 	),
 	'dark': (
-		/* 背景（桌面端 bg-main #17171a / bg-card #1c1c20 / bg-hover #232327） */
-		'bg': #17171a,
-		'bg-card': #1c1c20,
-		'bg-hover': #232327,
+		/* 背景（【2026-11-27 第六轮·用户拍板「全色阶平移」】暗色底改以 Android 原生深色
+		   colorBackground #121212 为基准平移——native rich-text（vapor C 实现）会把正文
+		   节点区域刷成 #121212，且声明 background-color: transparent 在真机上无效
+		   （真机像素实测：段落 #121212 / 间隙 #17171A）。与其继续跟原生层对抗，
+		   不如让页面底与它同色：bg = #121212，bg-card / bg-hover 按原色阶等差平移
+		   （原 #17171a→#1c1c20→#232327 的 +5/+11 灰阶关系保持不变）。
+		   桌面端 bg-main 仍是 #17171a，移动端此处有意与 PC 色板分叉，不再是逐字同源。
+		   theme.json 的 dark 段必须与此处 'bg' 保持同值（verify-mobile-fixes 回归锁）。 */
+		'bg': #121212,
+		'bg-card': #17171a,
+		'bg-hover': #1e1e20,
 		/* 文字 */
 		'text': #e4e4e7,
 		'text-secondary': #8f8f96,

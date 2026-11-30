@@ -710,7 +710,22 @@ var _SANITIZE_ALLOWED_TAGS = {
     /* GFM 任务列表 `- [ ]` 渲染成 <input type="checkbox" disabled>；只放行这一种
      * input（见下方 tag === 'INPUT' 分支），其余 type 一律剔除，避免消息正文里
      * 塞一个可输入的假登录表单。 */
-    INPUT: 1
+    INPUT: 1,
+    /* 【SVG 内联渲染 · 借鉴 loopra markdown-schema】AI 回复里的 SVG 插画/动画
+     * （SMIL：animate/animateTransform/animateMotion + mpath）此前被整棵剔除，
+     * 用户看到的就是「HTML/SVG 展示不出来」。这里按 loopra 同款白名单放行
+     * 纯图形标签：SVG 子集不含 script/foreignObject/handler 属性（都不在名单），
+     * <use>/<image> 的 href 仍走 _sanitizeUrlAllowed（javascript:/data:text/html
+     * 拦截、外部引用剔除），style 里的 url() 照旧被拒 —— 注入面没有扩大。
+     * 注意：TreeWalker 的 tagName 对 SVG 子元素保留原大小写（linearGradient），
+     * 统一 toUpperCase 后匹配，故这里全用大写键。 */
+    SVG: 1, G: 1, DEFS: 1, SYMBOL: 1, USE: 1, IMAGE: 1, SWITCH: 1,
+    PATH: 1, RECT: 1, CIRCLE: 1, ELLIPSE: 1, LINE: 1, POLYLINE: 1, POLYGON: 1,
+    TEXT: 1, TSPAN: 1, TEXTPATH: 1,
+    LINEARGRADIENT: 1, RADIALGRADIENT: 1, STOP: 1, PATTERN: 1,
+    CLIPPATH: 1, MASK: 1, MARKER: 1,
+    ANIMATE: 1, ANIMATETRANSFORM: 1, ANIMATEMOTION: 1, MPATH: 1, SET: 1,
+    TITLE: 1, DESC: 1
 };
 var _SANITIZE_ALLOWED_ATTRS = {
     href: 1, title: 1, src: 1, alt: 1, 'class': 1, id: 1, lang: 1, start: 1, align: 1,
@@ -718,7 +733,38 @@ var _SANITIZE_ALLOWED_ATTRS = {
     /* 外链 guard（EXTERNAL-LINK-GUARD）依赖 `target=_blank` 与 `download` 判断
      * 是否接管点击；`rel=noopener noreferrer` 是既有外链语义。删掉它们会让
      * 下载链接被误当成普通外链打开、外链判定分支静默改变，属功能回归。 */
-    target: 1, download: 1, rel: 1, style: 1
+    target: 1, download: 1, rel: 1, style: 1,
+    /* SVG 几何/绘制属性（loopra SVG_ATTRS 同款 + 常用补齐）。全部是纯数值/
+     * 枚举/颜色/路径数据，不承载 URL 与脚本；href 复用上方既有净化分支。 */
+    viewbox: 1, d: 1, points: 1, fill: 1, 'fill-rule': 1, 'fill-opacity': 1,
+    stroke: 1, 'stroke-width': 1, 'stroke-linecap': 1, 'stroke-linejoin': 1,
+    'stroke-dasharray': 1, 'stroke-dashoffset': 1, 'stroke-opacity': 1, 'stroke-miterlimit': 1,
+    cx: 1, cy: 1, r: 1, rx: 1, ry: 1, x: 1, y: 1, x1: 1, y1: 1, x2: 1, y2: 1,
+    dx: 1, dy: 1, opacity: 1, transform: 1, 'transform-origin': 1,
+    'font-size': 1, 'font-family': 1, 'font-weight': 1, 'text-anchor': 1, 'dominant-baseline': 1,
+    'letter-spacing': 1, 'paint-order': 1, 'vector-effect': 1,
+    offset: 1, 'stop-color': 1, 'stop-opacity': 1, gradientunits: 1, gradienttransform: 1,
+    patternunits: 1, patterncontentunits: 1, clippathunits: 1, maskunits: 1, maskcontentunits: 1,
+    markerwidth: 1, markerheight: 1, refx: 1, refy: 1, orient: 1, markerunits: 1,
+    'clip-path': 1, 'clip-rule': 1, mask: 1, filter: 1,
+    'marker-start': 1, 'marker-mid': 1, 'marker-end': 1,
+    preserveaspectratio: 1, xmlns: 1, 'xmlns:xlink': 1, 'xlink:href': 1,
+    /* SMIL 动画属性（loopra：dur/begin/values/repeatCount 同款 + 补齐）。
+     * animate 的 fill="freeze" 复用上方绘制属性 fill 键。 */
+    dur: 1, begin: 1, end: 1, values: 1, 'from': 1, to: 1, by: 1,
+    repeatcount: 1, repeatdur: 1, restart: 1,
+    keytimes: 1, keysplines: 1, calcmode: 1, attributename: 1, attributetype: 1,
+    additive: 1, accumulate: 1, rotate: 1, path: 1
+};
+/* SVG 子集标签集合：这些标签上的 style/URL 净化走 SVG 专用分支 */
+var _SANITIZE_SVG_TAGS = {
+    SVG: 1, G: 1, DEFS: 1, SYMBOL: 1, USE: 1, IMAGE: 1, SWITCH: 1,
+    PATH: 1, RECT: 1, CIRCLE: 1, ELLIPSE: 1, LINE: 1, POLYLINE: 1, POLYGON: 1,
+    TEXT: 1, TSPAN: 1, TEXTPATH: 1,
+    LINEARGRADIENT: 1, RADIALGRADIENT: 1, STOP: 1, PATTERN: 1,
+    CLIPPATH: 1, MASK: 1, MARKER: 1,
+    ANIMATE: 1, ANIMATETRANSFORM: 1, ANIMATEMOTION: 1, MPATH: 1, SET: 1,
+    TITLE: 1, DESC: 1
 };
 /* 这几个属性放行但值必须受控，避免白名单变成注入面。 */
 function _sanitizeAttrAllowed(name, value) {
@@ -768,7 +814,7 @@ function gourdSanitizeHtml(html) {
     while (node) {
         var tag = String(node.tagName || '').toUpperCase();
         if (_SANITIZE_ALLOWED_TAGS[tag] !== 1) {
-            // 未白名单标签整棵丢弃（script/iframe/svg/math/form 等）
+            // 未白名单标签整棵丢弃（script/iframe/math/form/foreignObject 等；SVG 已白名单）
             doomed.push(node);
         } else if (tag === 'INPUT' && String(node.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
             // 只保留任务列表的复选框；其它 input 视同危险标签
@@ -786,8 +832,35 @@ function gourdSanitizeHtml(html) {
                     node.removeAttribute(attrs[i].name);
                     continue;
                 }
-                if (name === 'href' || name === 'src') {
-                    if (!_sanitizeUrlAllowed(value, tag === 'IMG' && name === 'src')) {
+                // SMIL 只允许动画几何/样式属性，禁 href/style/class 等可导航/外链目标
+                if (name === 'attributename' &&
+                    /^(href|xlink:href|src|style|class|on.*|formaction|action)$/i.test(String(value).trim())) {
+                    node.removeAttribute(attrs[i].name);
+                    continue;
+                }
+                // SMIL values/from/to/by 可能把 javascript: URL 动画进 href 类属性，
+                // 出现脚本协议一律剔除整个值（正常动画值不含这些子串）。
+                // 【codereview 修复】判定前先把数字字符引用（&#9;/&#x9;）还原成
+                // 真实字符、再剥空白/控制字符（与 _sanitizeUrlAllowed 同口径）：
+                // `java&#9;script:`（TAB）等混淆写法在 SVG URL 解析时会被浏览器
+                // 剥掉，不还原+不剥就放行等于给 href 动画留了绕过通道（已实证）。
+                // 正常动画值（数字/颜色/路径/rotate 列表）不含这些子串，无误杀。
+                if ((name === 'values' || name === 'from' || name === 'to' || name === 'by') &&
+                    /javascript:|vbscript:|data:text\/html/i.test(
+                        String(value)
+                            .replace(/&#x([0-9a-f]+);?/gi, function (m, h) { return String.fromCharCode(parseInt(h, 16)); })
+                            .replace(/&#(\d+);?/g, function (m, d) { return String.fromCharCode(parseInt(d, 10)); })
+                            .replace(/[\u0000-\u0020\u00a0]+/g, ''))) {
+                    node.removeAttribute(attrs[i].name);
+                    continue;
+                }
+                if (name === 'href' || name === 'src' || name === 'xlink:href') {
+                    var isImgUrl = (tag === 'IMG' || tag === 'IMAGE') && (name === 'src' || name === 'href' || name === 'xlink:href');
+                    if (!_sanitizeUrlAllowed(value, isImgUrl)) {
+                        node.removeAttribute(attrs[i].name);
+                    } else if (_SANITIZE_SVG_TAGS[tag] === 1 && String(value).charAt(0) !== '#' && String(value).indexOf('data:') !== 0) {
+                        // SVG 引用（use/image/mpath/textPath）只允许文档内 #fragment 或
+                        // data:image；外部 URL 一律剔除，杜绝经 SVG 发起的网络外带。
                         node.removeAttribute(attrs[i].name);
                     }
                 }

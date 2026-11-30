@@ -87,6 +87,13 @@ tokio-tungstenite.workspace = true
 [target.'cfg(windows)'.dependencies]
 # WSL 默认用户探测（Lxss 注册表 DefaultUid → root 特判）
 winreg = "0.52"
+# WebView2 后台内存档位（webview_mem.rs）：锁 0.39 与 wry 0.57 的传递依赖同版，
+# 保证 with_webview 回调里的 ICoreWebView2Controller 类型同源（跨版本 COM 类型
+# 不兼容）。只用 bindings，不引 callback 高层封装。
+webview2-com = "0.39"
+# COM Interface trait（cast 到 ICoreWebView2_19 需要）：锁 0.62 与 wry/webview2-com
+# 的传递依赖同版，跨版本 trait 不互认。
+windows-core = "0.62"
 
 # server.rs / remote 在 Unix 下用 libc 做进程组管理。libc 虽被 tokio 间接依赖，
 # 但间接依赖不可直接 `use`，必须显式声明，否则 macOS/Linux 编译报 E0433。

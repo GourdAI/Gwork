@@ -85,7 +85,6 @@ mod tests {
     #[test]
     fn official_http_responses_never_contain_the_key() {
         let _guard = crate::official::test_lock();
-        crate::official::reset_host_for_test();
         official::set(logged_in());
 
         let bodies = vec![
@@ -116,7 +115,6 @@ mod tests {
     #[test]
     fn official_status_reports_signed_out_with_no_credential() {
         let _guard = crate::official::test_lock();
-        crate::official::reset_host_for_test();
         official::clear();
 
         let status = tokio_test::block_on(official_status()).0;

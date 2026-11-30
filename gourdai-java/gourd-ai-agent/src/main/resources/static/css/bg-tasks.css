@@ -1,0 +1,50 @@
+/* ===== bg-tasks.css =====
+   对话气泡内的「后台任务」面板（app-bg-tasks.js）。WorkBuddy 形态：
+   头部「时钟 + N 个后台任务运行中 + ×」，每行「状态图标 + 名称/描述 + 时长 + 悬停 🗑」。
+   视觉克制：不抢正文层级，与 .agent-card 同为气泡内的一级块；左右内边距与
+   .agent-card-header（10px）对齐，保证多块并列时左缘不参差。 */
+
+.bg-task-panel { margin: 6px 0; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-secondary, transparent); font-size: 13px; color: var(--text-primary); overflow: hidden; }
+.msg-bubble > .bg-task-panel { position: relative; }
+
+/* 头部：时钟 + 文案 + 数量徽标 + 收起按钮（× 只收起，不改任务） */
+.bg-task-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: var(--text-secondary); font-size: 12px; }
+.bg-task-head-icon { display: inline-flex; align-items: center; color: var(--text-tertiary); }
+.bg-task-panel:not(.bg-all-done) .bg-task-head-icon { color: var(--accent); }
+.bg-task-head-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-task-head-count { flex: 0 0 auto; min-width: 18px; padding: 0 6px; border-radius: 9px; background: var(--border-input, rgba(127,127,127,.15)); color: var(--text-tertiary); font-size: 11px; line-height: 18px; text-align: center; }
+.bg-task-head-count:empty { display: none; }
+.bg-task-close { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-tertiary); cursor: pointer; opacity: 0; transition: opacity .15s ease, background-color .15s ease, color .15s ease; }
+/* 键盘可达：无悬停时 × 也要能 Tab 到并看见 */
+.bg-task-head:hover .bg-task-close, .bg-task-close:focus-visible, .bg-task-close:focus { opacity: 1; }
+.bg-task-close:hover { background: var(--border-input, rgba(127,127,127,.15)); color: var(--text-primary); }
+
+/* 行：状态图标 | 名称/描述（两行） | 时长 | 终止按钮 */
+.bg-task-list { padding: 0 10px; }
+.bg-task-list:empty { display: none; }
+.bg-task-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border-color); transition: opacity .4s ease; }
+.bg-task-row:first-child { border-top: 0; }
+.bg-task-row.bg-task-row-leaving { opacity: 0; }
+.bg-task-row-icon { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; color: var(--text-tertiary); }
+.bg-task-row-main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.bg-task-row-title { color: var(--text-primary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-task-row-desc { color: var(--text-tertiary); font-size: 12px; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-task-row-desc:empty { display: none; }
+.bg-task-row-elapsed { flex: 0 0 auto; color: var(--text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bg-task-kill { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-tertiary); cursor: pointer; opacity: 0; transition: opacity .15s ease, background-color .15s ease, color .15s ease; }
+.bg-task-row:hover .bg-task-kill, .bg-task-kill:focus-visible, .bg-task-kill:focus { opacity: 1; }
+.bg-task-kill:hover { background: var(--bg-danger-subtle, rgba(229,83,75,.12)); color: var(--color-danger, #e5534b); }
+.bg-task-kill:disabled { opacity: .5; cursor: default; }
+
+/* 运行中：旋转小圆环（与 .agent-status-icon.loading 的绿色同源，不用 emoji） */
+.bg-task-spinner { display: inline-block; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--color-success, #4ac26b); border-right-color: transparent; animation: spin .9s linear infinite; }
+.bg-task-mark { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 50%; }
+.bg-mark-done { color: var(--color-success, #4ac26b); }
+.bg-mark-fail { color: var(--color-danger, #e5534b); }
+.bg-task-row.bg-killed .bg-task-row-elapsed, .bg-task-row.bg-failed .bg-task-row-elapsed { color: var(--text-secondary); }
+.bg-task-row.bg-killed .bg-task-row-title { text-decoration: line-through; color: var(--text-tertiary); }
+
+@media (prefers-reduced-motion: reduce) {
+    .bg-task-spinner { animation-duration: 2.4s; }
+    .bg-task-row, .bg-task-close, .bg-task-kill { transition: none; }
+}

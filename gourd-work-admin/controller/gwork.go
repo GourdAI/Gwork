@@ -38,6 +38,10 @@ var gworkPathWhitelist = []string{
 	"/web/chat/replay",
 	"/web/chat/input",
 	"/web/chat/interrupt",
+	// v1.3: 后台任务面板的行级「终止」按钮。与 interrupt（取消整轮 run）不同，
+	// 它只取消单个 bg-xxxx / task-xxxx 的子 token；内核侧按 owner 会话校验归属，
+	// 这里的 sessionId 就是转发上下文里的那个，移动端无法替别的会话杀任务。
+	"/web/chat/bg/kill",
 	"/web/chat/models",
 	"/web/chat/models/select",
 	"/web/chat/thinking/select",

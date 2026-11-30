@@ -1200,6 +1200,34 @@ impl SessionStore {
         offload(move || load_messages_from_path(&path))
     }
 
+    /// 会话是否已有 USER 消息（流式扫到首个 USER 即停，与 `title_from_dir` 同口径）。
+    ///
+    /// 列表（`list_sessions`）只收录「有 USER 消息」的会话（空壳不显示），所以
+    /// 这也是「该会话是否已出现在侧栏」的判定。`/web/chat/input` 用它区分
+    /// 「首次出现于列表」与「续聊」：前者要向列表订阅者广播变更提示
+    /// （移动端侧栏据此刷新），后者不必。只看目录存在不够——桌面端新建会话
+    /// 可能先建目录再发首条消息，那一刻才是列表真正多出一行的时刻。
+    pub fn has_user_message(&self, id: &str) -> bool {
+        let path = self.messages_file(id);
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let reader = std::io::BufReader::new(file);
+        for line in reader.lines() {
+            let Ok(line) = line else { continue };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(m) = serde_json::from_str::<StoredMessage>(&line) else {
+                continue;
+            };
+            if m.role == "USER" {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Load all messages of a session stored under an explicit **sessions root**.
     ///
     /// `dir` is the parent of the session directory (i.e. `<dir>/<id>/` holds the
@@ -1363,6 +1391,7 @@ impl SessionStore {
         if matches!(
             frame.frame_type.as_str(),
             "action_args" | "action_draft" | "agent_progress" | "reason_start" | "tps_progress"
+                | "bg_polling" | "bg_running" | "bg_done"
         ) {
             return;
         }
@@ -2731,6 +2760,30 @@ mod tests {
         assert!(!store.delete_session("work-never-existed").unwrap());
     }
 
+    /// `has_user_message` 是「该会话是否已出现在侧栏」的判定（列表只收录有 USER
+    /// 消息的会话）。`/web/chat/input` 用它决定是否向移动端广播列表变更提示：
+    /// 判错方向会把「电脑端新建任务」漏成不刷新（用户报障），或把每次续聊都当成新建。
+    #[test]
+    fn has_user_message_matches_sidebar_visibility() {
+        let s = Scratch::new("has-user");
+        let store = SessionStore::with_base(s.0.clone());
+        // 从未落盘 / 只有空目录：都算「尚未出现」
+        assert!(!store.has_user_message("work-none"));
+        std::fs::create_dir_all(s.0.join("work-emptydir")).unwrap();
+        assert!(!store.has_user_message("work-emptydir"), "empty dir is not yet in the sidebar");
+        // 只有 AI 行（无 USER）：列表会跳过它，这里也必须为 false
+        s.session("work-aionly", &[&assistant_line("orphan answer")]);
+        assert!(!store.has_user_message("work-aionly"), "AI-only session is skipped by list_sessions");
+        // 有 USER 行（哪怕前面还有 AI 行 / 空行）：true
+        s.session("work-u1", &[&user_line("hello")]);
+        assert!(store.has_user_message("work-u1"));
+        s.session(
+            "work-mixed",
+            &["", &assistant_line("first"), &user_line("question")],
+        );
+        assert!(store.has_user_message("work-mixed"), "first USER line anywhere counts");
+    }
+
     /// Deleting through a traversal id must not touch anything outside the root.
     #[test]
     fn delete_session_cannot_escape_the_root() {
@@ -2828,11 +2881,14 @@ mod tests {
         store.append_stream_frame(id, &Frame::agent_progress(id, "explore", "d", "i1", "read"));
         store.append_stream_frame(id, &Frame::reason_start(id, 0));
         store.append_stream_frame(id, &Frame::tps_progress(id, 500, 40, Some(860)));
+        store.append_stream_frame(id, &Frame::bg_polling(id, "call_aw", 2, true));
+        store.append_stream_frame(id, &Frame::bg_running(id, "bash", "bg-ab12", "cargo build", "running"));
+        store.append_stream_frame(id, &Frame::bg_done(id, "bg-ab12", 0));
         store.append_stream_frame(id, &Frame::action_start(id, "write", "c1", serde_json::json!({})));
         store.append_stream_frame(id, &Frame::done(id));
 
         let types = persisted_types(&store, id);
-        for transient in ["action_draft", "action_args", "agent_progress", "reason_start", "tps_progress"] {
+        for transient in ["action_draft", "action_args", "agent_progress", "reason_start", "tps_progress", "bg_polling", "bg_running", "bg_done"] {
             assert!(
                 !types.contains(&transient.to_string()),
                 "{} is progress-only and must not be persisted; got {:?}",

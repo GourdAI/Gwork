@@ -66,6 +66,10 @@ const ALLOWED_PATHS: &[&str] = &[
     "/web/chat/replay",
     "/web/chat/input",
     "/web/chat/interrupt",
+    // v1.3：后台任务面板行级「终止」。与 interrupt（取消整轮 run）不同，只取消
+    // 单个 bg-xxxx / task-xxxx 的子 token；内核按 owner 会话校验归属（403），
+    // 这里的 sessionId 即转发上下文的会话，移动端无法替别的会话杀任务。
+    "/web/chat/bg/kill",
     "/web/chat/models",
     "/web/chat/models/select",
     "/web/chat/thinking/select",
@@ -235,6 +239,23 @@ pub(crate) fn parse_incoming(text: &str) -> Incoming {
 /// §2.3：把内核 gate 的每一帧原文包进 frame 信封。
 pub(crate) fn frame_envelope(session_id: &str, payload: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "type": "frame", "sessionId": session_id, "payload": payload })
+}
+
+/// §3.5：会话列表变更提示帧的类型名（内核 `server::SESSION_LIST_CHANGED`）。
+/// 内核在新建/改名/删除会话与项目注册表变化时，经 `*` 通道（会话无关订阅）广播。
+pub(crate) const SESSION_LIST_CHANGED: &str = "session_list_changed";
+
+/// `*` 通道的帧是否需要下发移动端。目前只有列表变更提示；`filer_change` 等
+/// 其余系统级广播移动端没有消费者，透传只会白耗手机流量与解析。
+pub(crate) fn is_session_list_hint(payload: &serde_json::Value) -> bool {
+    payload.get("type").and_then(|t| t.as_str()) == Some(SESSION_LIST_CHANGED)
+}
+
+/// §3.5：列表变更提示帧的移动端信封。`sessionId` 可为空（项目注册表变化
+/// 不属于任何会话），移动端按 `type` 分发，不按 sessionId 订阅。
+pub(crate) fn list_hint_envelope(payload: &serde_json::Value) -> serde_json::Value {
+    let sid = payload.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+    frame_envelope(sid, payload.clone())
 }
 
 /// §4：`POST /web/chat/input` 成功响应 `data:{sessionId}`；忙时 `data:"busy"`
@@ -844,6 +865,88 @@ impl gourd_work_core::channels::transport::WsSource for CoreSource {
 
 // ─── 后台连接循环 ────────────────────────────────────────────────────────────
 
+/// §3.5：会话无关（`*`）通道的常驻订阅——只把列表变更提示帧包信封下发。
+///
+/// 每条后台连接 spawn 一份，随 cancel 结束。内核侧断线（重启）按 2s 重试，
+/// 不做 linger：它不是会话流，没有 done/error 收尾。
+async fn list_hint_subscription(
+    kernel_origin: &str,
+    auth: &Option<(String, String)>,
+    out: tokio::sync::mpsc::UnboundedSender<String>,
+    cancel: CancellationToken,
+) {
+    let url = format!(
+        "{}/web/gate",
+        kernel_origin.trim_end_matches('/').replace("http://", "ws://").replace("https://", "wss://"),
+    );
+    let auth_header = basic_auth_header(auth);
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let connect = async {
+            match &auth_header {
+                Some(h) => {
+                    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                    let mut req = url
+                        .as_str()
+                        .into_client_request()
+                        .map_err(|e| anyhow::anyhow!("gate request: {}", e))?;
+                    let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(h)
+                        .map_err(|e| anyhow::anyhow!("gate auth header: {}", e))?;
+                    req.headers_mut().insert("Authorization", value);
+                    let (stream, _resp) = tokio_tungstenite::connect_async(req).await
+                        .map_err(|e| anyhow::anyhow!("gate connect: {}", e))?;
+                    let (sink, source) = stream.split();
+                    Ok(WsPair {
+                        sink: Box::new(CoreSink(sink)),
+                        source: Box::new(CoreSource(source)),
+                    })
+                }
+                None => gourd_work_core::channels::transport::TungsteniteWs.connect(&url).await,
+            }
+        };
+        let pair = match tokio::time::timeout(WS_CONNECT_TIMEOUT, connect).await {
+            Ok(Ok(p)) => p,
+            _ => {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(GATE_RETRY_INTERVAL) => continue,
+                }
+            }
+        };
+        let mut source = pair.source;
+        let _sink_keepalive = pair.sink;
+        loop {
+            let msg = tokio::select! {
+                _ = cancel.cancelled() => return,
+                m = source.next_msg() => m,
+            };
+            match msg {
+                Some(Ok(WsMsg::Text(text))) => {
+                    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if !is_session_list_hint(&payload) {
+                        continue; // filer_change 等：移动端无消费者
+                    }
+                    let envelope = list_hint_envelope(&payload);
+                    if out.send(envelope.to_string()).is_err() {
+                        return; // 后台连接已死，写任务已退出
+                    }
+                }
+                Some(Ok(WsMsg::Close)) | None => break,
+                Some(Ok(WsMsg::Binary(_))) => continue,
+                Some(Err(_)) => break,
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(GATE_RETRY_INTERVAL) => {}
+        }
+    }
+}
+
 /// 连接失败的分类：决定「退避重试 / 先 refresh 再重试 / 彻底停止」。
 enum LinkError {
     /// 网络/握手/心跳超时等：指数退避后重试。
@@ -890,6 +993,15 @@ async fn serve_connection(
     });
 
     let subs = Arc::new(Mutex::new(GateSubs::new()));
+    // §3.5：会话无关通道——列表变更提示（新建/改名/删除/项目注册表）下发移动端，
+    // 手机侧栏据此重拉。随本条后台连接存活，断开由 cancel 收尾。
+    let hint_cancel = cancel.clone();
+    let hint_out = out_tx.clone();
+    let hint_origin = kernel_origin.to_string();
+    let hint_auth = kernel_auth.clone();
+    let hint_task = tokio::spawn(async move {
+        list_hint_subscription(&hint_origin, &hint_auth, hint_out, hint_cancel).await;
+    });
     let mut ping_tick = tokio::time::interval(PING_INTERVAL);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_tick.tick().await; // 立即完成第一拍，之后每 25s
@@ -960,6 +1072,7 @@ async fn serve_connection(
         }
     };
     // 连接结束：整表 abort（重连后移动端靠 replay 补帧，§2.3）。
+    hint_task.abort();
     if let Ok(mut g) = subs.lock() {
         g.abort_all();
     }
@@ -1000,8 +1113,8 @@ async fn link_loop(
     //
     // tokio::sync::watch::Sender::send(true) 在没有任何 receiver 时返回 Err
     // 且**不写入新值**（1.54.1 源码：receiver_count()==0 直接 return Err）。
-    // 内核健康探针通常 ~100ms 就完成，而 auth::install 的 restore 要先跨公网
-    // 竞速选站再决定拉起 device_link —— 几乎必然晚于那次就绪广播。于是广播
+    // 健康探针通常 ~100ms 就完成，而 auth::install 的 restore 要先跨公网
+    // 做站点健康检查再决定拉起 device_link —— 几乎必然晚于那次就绪广播。于是广播
     // 被静默丢弃，随后 subscribe() 只看到 false，旧实现就永远等一次不会再来
     // 的 changed()：一次 WSS 都不发，后台 gwork_devices 表始终为空；更糟的是
     // 任务 alive 仍为 true，keeper 的幂等 start() 也不会重启它（生产事故）。
@@ -1339,6 +1452,86 @@ mod tests {
         assert_eq!(env["type"], "frame");
         assert_eq!(env["sessionId"], "work-1");
         assert_eq!(env["payload"], payload);
+    }
+
+    /// §3.5 回归锁：`*` 通道只放行列表变更提示，其余系统级广播不下发。
+    /// 用户报障「电脑新建任务，手机侧栏不刷新」的修复面就在这里——若把过滤
+    /// 放宽成「所有无 sessionId 的帧都透传」，filer_change 会随每次保存
+    /// 涌向手机；若收窄成只认 `reason` 某值，改名/删除就不触发刷新。
+    #[test]
+    fn list_hint_filter_and_envelope() {
+        let created = serde_json::json!({"type":"session_list_changed","reason":"created","sessionId":"work-1","createdAt":1});
+        let project = serde_json::json!({"type":"session_list_changed","reason":"project","createdAt":2});
+        let filer = serde_json::json!({"type":"filer_change","path":"src/a.rs","createdAt":3});
+        assert!(is_session_list_hint(&created));
+        assert!(is_session_list_hint(&project));
+        assert!(!is_session_list_hint(&filer), "filer_change must not reach mobile");
+        // 信封沿用 frame 形态；项目变更无归属会话 → sessionId 为空串而不是 null
+        // （移动端 handleEnvelope 对 sessionId 走 fieldString）。
+        let env = list_hint_envelope(&created);
+        assert_eq!(env["type"], "frame");
+        assert_eq!(env["sessionId"], "work-1");
+        assert_eq!(env["payload"]["type"], "session_list_changed");
+        assert_eq!(env["payload"]["reason"], "created");
+        let env2 = list_hint_envelope(&project);
+        assert_eq!(env2["sessionId"], "");
+        assert_eq!(env2["payload"]["reason"], "project");
+    }
+
+    /// 起一个假 `*` gate：先推一帧 filer_change（应被过滤），再推列表变更提示。
+    async fn fake_star_gate() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+        let app = axum::Router::new().route(
+            "/web/gate",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket: WebSocket| async move {
+                    let _ = socket
+                        .send(Message::Text(
+                            r#"{"type":"filer_change","path":"src/a.rs","createdAt":1}"#.into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(Message::Text(
+                            r#"{"type":"session_list_changed","reason":"created","sessionId":"work-9f","createdAt":2}"#.into(),
+                        ))
+                        .await;
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (origin, task)
+    }
+
+    #[tokio::test]
+    async fn list_hint_subscription_forwards_only_list_changes() {
+        let (origin, server) = fake_star_gate().await;
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        // tokio::spawn 要求 'static：把 origin / auth 搬进 async 块，而不是借用局部变量。
+        let auth: Option<(String, String)> = None;
+        let sub = tokio::spawn(async move {
+            list_hint_subscription(&origin, &auth, out_tx, task_cancel).await
+        });
+        let first = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("hint timeout")
+            .expect("channel closed");
+        let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(v["type"], "frame");
+        assert_eq!(v["payload"]["type"], "session_list_changed", "filer_change must be filtered out");
+        assert_eq!(v["sessionId"], "work-9f");
+        // 之后不再有帧：filer_change 已被吃掉，不是排在后面。
+        assert!(tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await.is_err());
+        cancel.cancel();
+        let _ = sub.await;
+        server.abort();
     }
 
     #[test]

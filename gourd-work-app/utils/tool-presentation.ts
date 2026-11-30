@@ -142,6 +142,23 @@ export function processTextIconUri(dark: boolean): string {
 	return svgToUri(PROCESS_TEXT_ICON_SVG, dark ? '#9ca3af' : '#6b7280')
 }
 
+/* 后台任务面板 / 提示行「正在读取任务输出」图标（PC 面板同款线性时钟）：项目 iconfont
+ *  没有时钟码位（static/iconfont/iconfont.css 只有 e602~e98b 的业务图标），禁 emoji，
+ *  走与工具图标同族的 SVG data-uri（svgToUri 缓存 + currentColor 着色）。 */
+const CLOCK_ICON_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.2"/><path d="M8 4.5V8l2.4 1.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+/** 时钟：live = 运行中 accent 绿（PC .tool-type-icon streaming 同色）；否则按主题灰 */
+export function clockIconUri(dark: boolean, live: boolean): string {
+	return svgToUri(CLOCK_ICON_SVG, live ? '#10b981' : (dark ? '#9ca3af' : '#6b7280'))
+}
+
+/* 行尾「终止」图标（PC 面板行 🗑 的线性等价物）：垃圾桶线条。仅运行中行显示。 */
+const TRASH_ICON_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3.2h3v1.3M4.5 4.5l.6 8.3h5.8l.6-8.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.8 7v3.8M9.2 7v3.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'
+/** 垃圾桶：disabled = 终止请求在途（置灰） */
+export function trashIconUri(dark: boolean, disabled: boolean): string {
+	if (disabled) return svgToUri(TRASH_ICON_SVG, dark ? '#52525b' : '#d4d4d8')
+	return svgToUri(TRASH_ICON_SVG, dark ? '#9ca3af' : '#6b7280')
+}
+
 /** 该块是否有 PC 同源 SVG 图标（工具/思考/智能体）；其余仍走 rice-icon */
 export function hasSvgIcon(kind: string): boolean {
 	return kind === 'tool' || kind === 'thinking' || kind === 'agent'

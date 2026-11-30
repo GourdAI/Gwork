@@ -267,9 +267,17 @@
     var ICON_LOGOUT = '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>';
     var ICON_LOGIN = '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>';
 
+    /* 菜单行文案走 data-i18n，而不是渲染时就把译文烧进字符串：
+       【2026-11 用户报障】「切到英文再切回中文，弹层这块没改回来」。旧实现
+       translateDOM 只认 [data-i18n]，弹层是 innerHTML 字符串、译文在渲染那一刻
+       就固化，切语言时 document 级重译根本扫不到它；而 localeChanged 回调里
+       又只是把弹层 hide() 掉 —— 再打开时 view 没变、show() 不重绘，于是英文
+       文案一直留到下次登录态翻转。现在：
+         ① 静态文案挂 data-i18n（由 i18n 引擎统一重译，和其它菜单同一机制）；
+         ② localeChanged 时弹层【若正打开】就地重译 + 刷新动态文本，不再收起。 */
     function menuItem(act, key, fallback, paths, danger) {
         return '<button class="account-pop-item' + (danger ? ' is-danger' : '') + '" type="button" data-act="' + act + '">'
-            + icon(paths) + '<span class="account-pop-item-label">' + esc(t(key, fallback)) + '</span></button>';
+            + icon(paths) + '<span class="account-pop-item-label" data-i18n="' + key + '">' + esc(t(key, fallback)) + '</span></button>';
     }
 
     /* 外观分段控件（系统 / 浅色 / 深色），与设置页共用 __themeApi；
@@ -278,11 +286,11 @@
        原生支持 system：跟随 OS 明暗），弹层不再只提供浅/深两档。 */
     function themeRow() {
         return '<div class="account-pop-item account-pop-item-theme">' + icon(ICON_THEME)
-            + '<span class="account-pop-item-label">' + esc(t('settings.tabs.appearance', '外观')) + '</span>'
-            + '<span class="account-theme-switch">'
-            + '<button class="account-theme-btn" type="button" data-mode="system" id="accountThemeSystem">' + esc(t('settings.appearance.mode.system', '系统')) + '</button>'
-            + '<button class="account-theme-btn" type="button" data-mode="light" id="accountThemeLight">' + esc(t('settings.appearance.mode.light', '浅色')) + '</button>'
-            + '<button class="account-theme-btn" type="button" data-mode="dark" id="accountThemeDark">' + esc(t('settings.appearance.mode.dark', '深色')) + '</button>'
+            + '<span class="account-pop-item-label" data-i18n="settings.tabs.appearance">' + esc(t('settings.tabs.appearance', '外观')) + '</span>'
+            + '<span class="account-theme-switch" role="group" data-i18n-title="settings.tabs.appearance">'
+            + '<button class="account-theme-btn" type="button" data-mode="system" id="accountThemeSystem" data-i18n="settings.appearance.mode.system">' + esc(t('settings.appearance.mode.system', '系统')) + '</button>'
+            + '<button class="account-theme-btn" type="button" data-mode="light" id="accountThemeLight" data-i18n="settings.appearance.mode.light">' + esc(t('settings.appearance.mode.light', '浅色')) + '</button>'
+            + '<button class="account-theme-btn" type="button" data-mode="dark" id="accountThemeDark" data-i18n="settings.appearance.mode.dark">' + esc(t('settings.appearance.mode.dark', '深色')) + '</button>'
             + '</span></div>';
     }
 
@@ -302,7 +310,7 @@
             + '<div class="account-pop-desc" id="accountPopDesc"></div>'
             + '</div>'
             + '<div class="account-pop-balance">'
-            + '<div class="account-pop-balance-label">' + esc(t('account.balance', '余额')) + '</div>'
+            + '<div class="account-pop-balance-label" data-i18n="account.balance">' + esc(t('account.balance', '余额')) + '</div>'
             + '<div class="account-pop-balance-value" id="accountPopBalance">—</div>'
             + '</div></div>';
         h += '<div class="account-pop-menu">';
@@ -363,6 +371,29 @@
             if (mode === modes[i]) b.classList.add('active');
             else b.classList.remove('active');
         }
+        syncThemeWrap();
+    }
+
+    /* 外观行的分段控件是否已被 flex-wrap 换到标签下一行？是则打 data-wrapped="1"，
+       CSS 据此让它整行铺满（而不是孤悬在右端）。纯 CSS 判断不了「有没有被换行」，
+       只能测量：比较分段控件与其所在行首个子元素（图标）的顶边。弹层隐藏时
+       getBoundingClientRect 全 0，测量无意义，故只在可见时打标记。 */
+    function syncThemeWrap() {
+        if (!popover || !isOpen() || !popover.querySelectorAll) return;
+        var rows = popover.querySelectorAll('.account-pop-item-theme');
+        for (var i = 0; i < rows.length; i++) {
+            var row = rows[i];
+            var sw = null, first = null;
+            var kids = row.children || [];
+            for (var j = 0; j < kids.length; j++) {
+                if (!sw && kids[j].classList && kids[j].classList.contains('account-theme-switch')) sw = kids[j];
+                if (!first) first = kids[j];
+            }
+            if (!sw || !first) continue;
+            var wrapped = sw.getBoundingClientRect().top > first.getBoundingClientRect().top + 4;
+            if (wrapped) sw.setAttribute('data-wrapped', '1');
+            else sw.removeAttribute('data-wrapped');
+        }
     }
 
     function refreshView() {
@@ -400,7 +431,10 @@
        插画全部为内联 SVG（无外链资源、离线可用、随主题变量换色）。 */
     function renderAuth() {
         var h = '<div class="account-auth">';
-        h += '<button class="account-close" type="button" data-act="close-modal" aria-label="' + esc(t('account.close', '关闭')) + '">'
+        /* 【code review 修复】弹框切语言时现在【保持打开】（见 localeChanged 回调），
+           故所有静态文案都必须挂 data-i18n / data-i18n-title 交给引擎重译；
+           aria-label 烧死会残留旧语言（读屏用户听到上一门语言的「关闭」）。 */
+        h += '<button class="account-close" type="button" data-act="close-modal" data-i18n-title="account.close" aria-label="' + esc(t('account.close', '关闭')) + '">'
             + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">'
             + '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>';
         /* 左：品牌视觉区。标语走 i18n（account.auth_slogan），插画纯装饰 aria-hidden。 */
@@ -416,8 +450,8 @@
             + '<span class="account-brand-name">GWork</span></div>';
         /* 副标题（登录 GWork / 创建账号）已移除：品牌标与分段控件已表意，避免重复 */
         h += '<div class="account-tabs" data-mode="' + authMode + '">'
-            + '<button class="account-tab' + (authMode === 'login' ? ' active' : '') + '" type="button" data-act="tab-login">' + esc(t('account.sign_in', '登录')) + '</button>'
-            + '<button class="account-tab' + (authMode === 'register' ? ' active' : '') + '" type="button" data-act="tab-register">' + esc(t('account.sign_up', '注册')) + '</button>'
+            + '<button class="account-tab' + (authMode === 'login' ? ' active' : '') + '" type="button" data-act="tab-login" data-i18n="account.sign_in">' + esc(t('account.sign_in', '登录')) + '</button>'
+            + '<button class="account-tab' + (authMode === 'register' ? ' active' : '') + '" type="button" data-act="tab-register" data-i18n="account.sign_up">' + esc(t('account.sign_up', '注册')) + '</button>'
             + '</div>';
         h += '<div id="accountForm"></div>';
         h += '<div class="account-hint" id="' + HINT_MODAL + '"></div>';
@@ -479,6 +513,9 @@
             emailRequired = req;
             var lbl = modal ? modal.querySelector('label[for="accountEmail"]') : null;
             if (lbl) {
+                /* 【code review 修复】标签已挂 data-i18n 交给引擎重译，key 必须随探测结果
+                   同步切换，否则下次切语言引擎会按旧 key 把标签翻回去。 */
+                lbl.setAttribute('data-i18n', req ? 'account.email_required' : 'account.email');
                 lbl.textContent = req
                     ? t('account.email_required', '电子邮件（验证必需）')
                     : t('account.email', '邮箱（可选）');
@@ -495,20 +532,25 @@
         var form = document.getElementById('accountForm');
         if (!form) return;
         var h = '';
-        function field(id, label, type) {
-            h += '<div class="account-field"><label class="account-label" for="' + id + '">' + esc(label) + '</label>'
+        /* 【code review 修复】标签挂 data-i18n：切语言保持弹框打开时由引擎就地重译。
+           邮箱标签依赖 emailRequired（后台是否强制邮箱验证）在两个 key 间切换，
+           两个候选 key 都标在 data-i18n-email-* 上，由 refreshAuthLabels 按当前态选定
+           并同步 data-i18n —— 这样引擎的 document 级重译也走同一个 key。 */
+        function field(id, label, type, i18nKey) {
+            h += '<div class="account-field"><label class="account-label" for="' + id + '"'
+                + (i18nKey ? ' data-i18n="' + i18nKey + '"' : '') + '>' + esc(label) + '</label>'
                 + '<input class="account-input" id="' + id + '" type="' + type + '" autocomplete="off"></div>';
         }
-        field('accountUsername', t('account.username', '用户名'), 'text');
-        field('accountPassword', t('account.password', '密码'), 'password');
+        field('accountUsername', t('account.username', '用户名'), 'text', 'account.username');
+        field('accountPassword', t('account.password', '密码'), 'password', 'account.password');
         if (mode === 'register') {
-            field('accountPassword2', t('account.password_confirm', '确认密码'), 'password');
+            field('accountPassword2', t('account.password_confirm', '确认密码'), 'password', 'account.password_confirm');
             /* 邮箱在后台开启邮箱验证时是【验证必需】（admin Register 强制
                email + verification_code），标签随探测结果切换；未探测到或
                探测失败时一律按「验证必需」渲染，避免漏填验证码。 */
             field('accountEmail', emailRequired
                 ? t('account.email_required', '电子邮件（验证必需）')
-                : t('account.email', '邮箱（可选）'), 'email');
+                : t('account.email', '邮箱（可选）'), 'email', emailRequired ? 'account.email_required' : 'account.email');
             /* 验证码行：输入框 + 发送按钮。data-act 只挂在按钮上——
                delegate() 会沿祖先向上找 data-act，挂外层 div 会把点击
                输入框也误触发发送。 */
@@ -663,6 +705,7 @@
         backdrop.style.display = 'block';
         popover.style.display = 'block';
         position();
+        syncThemeWrap();
         if (entry) entry.setAttribute('aria-expanded', 'true');
     }
 
@@ -940,19 +983,30 @@
         entry = document.getElementById('accountEntryBtn');
         if (!entry) return;
         entry.onclick = function () { isOpen() ? hide() : show(); };
+        window.addEventListener('resize', function () { if (isOpen()) { position(); syncThemeWrap(); } });
         document.addEventListener('keydown', function (e) {
             if (e.key !== 'Escape') return;
             /* 登录弹框优先：它盖在弹层之上 */
             if (isModalOpen()) hideModal();
             else if (isOpen()) hide();
         });
-        window.addEventListener('resize', function () { if (isOpen()) position(); });
         document.addEventListener('i18n:localeChanged', function () {
             renderCard();
-            /* 弹层/弹框内静态文案按新语言重建；正在打开时先收起，
-               避免输入到一半被清空。 */
-            if (isModalOpen()) hideModal();
-            if (isOpen()) { hide(); view = null; }
+            /* 弹层：文案已挂 data-i18n，由 i18n 引擎的 document 级重译统一刷新；
+               这里只负责【动态文本】（昵称/余额/默认「已登录」）与 aria-label，
+               并按新宽度重新定位。弹层【保持打开】，不再收起。
+               旧实现 hide() + view=null 的结果是：用户切回中文后弹层要么被关掉、
+               要么（view 未清时）带着旧语言文案直到登录态翻转 —— 即用户报障的
+               「切回中文这块没改回来」。 */
+            if (popover) {
+                popover.setAttribute('aria-label', t('account.entry', '登录'));
+                if (isOpen()) { refreshView(); position(); syncThemeWrap(); }
+            }
+            if (modal) modal.setAttribute('aria-label', t('account.entry', '登录'));
+            /* 登录弹框是表单：语言切换时输入内容按 lang 属性变化重建会清空用户
+               正在输入的内容，故仅在【未打开】时清掉缓存，下次打开按新语言渲染；
+               正打开时只刷新非输入类文案（标语/提交按钮/标签）。 */
+            if (isModalOpen()) refreshAuthLabels();
         });
         refreshStatus();
         setInterval(refreshStatus, 60000);

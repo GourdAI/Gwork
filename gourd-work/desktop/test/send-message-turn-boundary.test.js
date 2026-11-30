@@ -55,13 +55,22 @@ function assertBefore(fnSrc, needle1, needle2, label) {
 
 /* ════════════════════════════════════════════════════════════════
    1. sendMessage 路径（desktop）
+   【2026-11-27 修订】sendMessage / sendCommandSilent 不再自带 resetStreamState：
+   它们紧随其后同步调用的 sendWithFormDataGrouped 里也有一对 reset+showThinking，
+   双重建行会把第一次建的助手行（带头像）变成孤儿、第二次建的行被判为续段
+   （no-identity-head）。故收口对统一入口只保留一处；本处断言改为：
+   ① 自身不得再调 resetStreamState；② 必须经统一入口；③ 顺序不变量在入口处成立。
    ════════════════════════════════════════════════════════════════ */
+function assertViaGrouped(body, entryRe, label) {
+    assert.ok(body.indexOf('resetStreamState(sess)') < 0,
+        label + '：不得直调 resetStreamState（与统一入口重复建行，见 send-wait-feedback ★J）');
+    assert.match(body, entryRe, label + '：必须经统一发送入口');
+}
+
 test('[desktop] sendMessage：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
     const body = extractFn(STREAM_SRC, 'function sendMessage(');
-    assertBefore(body,
-        'settleSteerTurnBoundary',
-        'resetStreamState(sess)',
-        'sendMessage [desktop]');
+    assertViaGrouped(body, /sendWithFormData\(sess,/, 'sendMessage [desktop]');
+    assert.ok(body.indexOf('settleSteerTurnBoundary') >= 0, 'sendMessage [desktop]：settleSteerTurnBoundary 必须保留');
 });
 
 /* ════════════════════════════════════════════════════════════════
@@ -69,10 +78,8 @@ test('[desktop] sendMessage：settleSteerTurnBoundary 在 resetStreamState 之�
    ════════════════════════════════════════════════════════════════ */
 test('[desktop] sendCommandSilent：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
     const body = extractFn(STREAM_SRC, 'function sendCommandSilent(');
-    assertBefore(body,
-        'settleSteerTurnBoundary',
-        'resetStreamState(sess)',
-        'sendCommandSilent [desktop]');
+    assertViaGrouped(body, /sendWithFormDataGrouped\(sess,/, 'sendCommandSilent [desktop]');
+    assert.ok(body.indexOf('settleSteerTurnBoundary') >= 0, 'sendCommandSilent [desktop]：settleSteerTurnBoundary 必须保留');
 });
 
 /* ════════════════════════════════════════════════════════════════
@@ -89,20 +96,17 @@ test('[desktop] sendWithFormDataGrouped：settleSteerTurnBoundary 在 resetStrea
 /* ════════════════════════════════════════════════════════════════
    4-6. Java 镜像三处同口径
    ════════════════════════════════════════════════════════════════ */
+/* 4-6. Java 镜像三处同口径（sendMessage / sendCommandSilent 与 desktop 同样改为经统一入口） */
 test('[java] sendMessage：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
     const body = extractFn(MIRROR_SRC, 'function sendMessage(');
-    assertBefore(body,
-        'settleSteerTurnBoundary',
-        'resetStreamState(sess)',
-        'sendMessage [java]');
+    assertViaGrouped(body, /sendWithFormData\(sess,/, 'sendMessage [java]');
+    assert.ok(body.indexOf('settleSteerTurnBoundary') >= 0, 'sendMessage [java]：settleSteerTurnBoundary 必须保留');
 });
 
 test('[java] sendCommandSilent：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
     const body = extractFn(MIRROR_SRC, 'function sendCommandSilent(');
-    assertBefore(body,
-        'settleSteerTurnBoundary',
-        'resetStreamState(sess)',
-        'sendCommandSilent [java]');
+    assertViaGrouped(body, /sendWithFormDataGrouped\(sess,/, 'sendCommandSilent [java]');
+    assert.ok(body.indexOf('settleSteerTurnBoundary') >= 0, 'sendCommandSilent [java]：settleSteerTurnBoundary 必须保留');
 });
 
 test('[java] sendWithFormDataGrouped：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
@@ -118,13 +122,13 @@ test('[java] sendWithFormDataGrouped：settleSteerTurnBoundary 在 resetStreamSt
       （证明上面六条断言对该缺陷有真实判别力，而非空跑）
    ════════════════════════════════════════════════════════════════ */
 test('变异护栏：删除 settleSteerTurnBoundary 后断言正确捕获缺陷', () => {
-    /* 从 sendMessage 体里删掉 settleSteerTurnBoundary 相关行，模拟回退到旧代码 */
+    /* 从统一入口 sendWithFormDataGrouped 体里删掉 settle 调用，模拟回退到旧代码
+       （sendMessage / sendCommandSilent 的收口已统一落在该入口） */
     const mutant = STREAM_SRC.replace(
-        /\/\* 新消息发出[\s\S]*?settleSteerTurnBoundary[\s\S]*?\}\s*\n(\s*resetStreamState\(sess\);\s*\n\s*showThinking\(sess\);\s*\n\s*sendWithFormData)/,
+        /(function sendWithFormDataGrouped\([\s\S]*?)(if \(typeof settleSteerTurnBoundary === 'function'\) \{\s*\n\s*try \{ settleSteerTurnBoundary\(sess\); \} catch \(e\) \{[^\n]*\n\s*\}\s*\n)/,
         '$1'
     );
-    /* 变异后 sendMessage 体里不应再有 settleSteerTurnBoundary */
-    const mutantBody = extractFn(mutant, 'function sendMessage(');
+    const mutantBody = extractFn(mutant, 'function sendWithFormDataGrouped(');
     const hasSettle = mutantBody.indexOf('settleSteerTurnBoundary') >= 0;
     /* 若变异成功（找不到了），断言 i1 < i2 必然报错 → 我们在此验证它会被捕获 */
     if (hasSettle) {
@@ -136,7 +140,7 @@ test('变异护栏：删除 settleSteerTurnBoundary 后断言正确捕获缺陷'
         assertBefore(mutantBody,
             'settleSteerTurnBoundary',
             'resetStreamState(sess)',
-            '变异体-sendMessage');
+            '变异体-sendWithFormDataGrouped');
     } catch (e) {
         threw = true;
     }

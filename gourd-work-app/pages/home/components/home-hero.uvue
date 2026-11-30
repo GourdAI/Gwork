@@ -22,9 +22,10 @@
 
 	const { isShort } = useViewport()
 
-	// 品牌吉祥物「团子」动图（GIF 透明底，亮/暗主题通用，不再按主题切换贴图）：
+	// 品牌吉祥物「团子」动图（亮/暗主题通用，不再按主题切换贴图）：
 	// 该图仅在新建任务页（home hero）使用；会话头像 / 关于页仍用主题化的
 	// /static/logo.png 与 /static/logo-inverse.png。
+	// 【用户明令保留】mascot-tuanzi.gif（1.48MB）是品牌动图，不得以 APK 瘦身为由去掉或换成静态图。
 	const logoSrc: string = '/static/mascot-tuanzi.gif'
 
 	// 欢迎语：桌面端 20 条标语随机轮换。hero 随「新建会话/冷启动」重新挂载（v-if 切换），

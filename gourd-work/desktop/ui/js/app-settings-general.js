@@ -154,8 +154,18 @@
     });
 
     function loadGeneralSettings() {
-        // 语言：优先取本地，后端有值才覆盖
-        var currentLocale = window.GourdI18n ? GourdI18n.getLocale() : 'zh-CN';
+        /* 语言：【本地 localStorage 为唯一真源】，只回显，绝不被后端值改写。
+           【2026-11 用户报障】「第一次从这里点设置，没切语言，语言也被改成英文」。
+           根因：内核 GeneralSettings.locale 的默认值是 "en"（config/mod.rs），
+           只要 settings.json 里没显式写过 locale，GET /web/settings/general 就
+           返回 "en"；而旧 loadGeneralSettings 拿到 d.locale 后无条件
+           GourdI18n.setLocale(d.locale) —— 打开一次设置页，界面就被英文默认值
+           覆盖，并把 "en" 写进了 localStorage，下次启动也是英文。
+           界面语言的真源自始是 app-i18n.js 的 localStorage(gourd_ai_locale)：
+           启动按它（或浏览器语言）选定，用户在 #generalLocale 下拉里切换时
+           才显式 setLocale + 回写后端。后端 locale 仅作模型回复语言的提示，
+           不是 UI 语言源，这里只用于校验下拉选项是否有效。 */
+        var currentLocale = (window.GourdI18n && GourdI18n.getLocale()) || 'zh-CN';
         ensureLocaleFormReady(function () {
             $('#generalLocale').val(currentLocale);
             layui.form.render('select');
@@ -174,13 +184,7 @@
                 $('#generalMcpRetries').val(d.mcpRetries != null ? d.mcpRetries : '');
                 $('#generalModelRetries').val(d.modelRetries != null ? d.modelRetries : '');
                 $('#generalAssistantName').val(d.assistantName != null ? d.assistantName : '');
-                if (d.locale) {
-                    if (window.GourdI18n) GourdI18n.setLocale(d.locale);
-                    ensureLocaleFormReady(function () {
-                        $('#generalLocale').val(d.locale);
-                        layui.form.render('select');
-                    });
-                }
+                /* 不再用 d.locale 调 setLocale（见函数头注释）。 */
             }
         }).fail(function () { console.error('[Settings] Failed to load general settings'); });
     }

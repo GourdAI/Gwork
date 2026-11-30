@@ -92,8 +92,39 @@ export type PendingAttachment = {
 export type ChatMsgStatus = 'processing' | 'done' | 'stopped'
 
 /** 桌面端过程行的类型；气泡内按帧时序平铺，不与最终正文混成一个文本框。
- *  text 是过程中的 Markdown/正文增量块，最终态只保留最后一个 text 块常驻。 */
-export type ChatBlockKind = 'text' | 'thinking' | 'tool' | 'agent' | 'batch' | 'error' | 'retry' | 'notice' | 'qa' | 'compacted'
+ *  text 是过程中的 Markdown/正文增量块，最终态只保留最后一个 text 块常驻。
+ *  bgtask 是「后台任务面板」块（PC WorkBuddy 风格）：bg_running / 后台子代理 agent_start
+ *  帧到达时在其【帧位置】建一次，后续 action_end / agent_end 回写行状态。 */
+export type ChatBlockKind = 'text' | 'thinking' | 'tool' | 'agent' | 'batch' | 'error' | 'retry' | 'notice' | 'qa' | 'compacted' | 'bgtask'
+
+/** 后台任务面板的一行（内核 bg_running 的 args / 后台子代理 agent_start 的 args）。 */
+export type BgTaskRow = {
+	/** 行唯一键：bash 后台任务 = bgKey（bg-xxxx）；后台子代理 = invocationId。kill 实际发内核的查表键见 killKey。 */
+	key: string
+	/** 行名：后台命令（chat.bg_task_bash）或子智能体名 */
+	name: string
+	/** 行描述：命令原文或子任务描述 */
+	desc: string
+	/** 运行中 = loading；bash 行由 bg_done（按 key=bgKey）收口、子代理行由 agent_end 收口 = done；
+	 *  整轮报错/停止时仍 loading 的行定格 = reject（文案「任务已结束」，非真实完成）。
+	 *  bash 的 action_end 只代表「工具调用返回」（紧跟 bg_running），对 bash 行无效。 */
+	status: ChatBlockStatus
+	/** 开始时刻（面板每秒 tick 据此算「已运行 Xm Ys」）；0 = 未知 */
+	startedAt: number
+	/** 结束时刻（>0 时面板显示终态文案） */
+	endedAt: number
+	/** 本端刚点了终止：行尾 🗑 置灰防重复点击 */
+	killing: boolean
+	/** 已终止（本端 kill 成功）：描述位显示「已终止」；其后的 bg_done(exitCode=-1) / agent_end(success:false) 不得覆盖 */
+	killed: boolean
+	/** 子代理任务的 invocationId（与 key 同值；bash 任务为空串） */
+	invocationId: string
+	/** 内核 bg_gate 注册键（agent_start 的 args.bgKey，形如 task-xxxxxxxx），内核按它查表终止。
+	 *  旧内核不回该字段时为空串，kill 退回 key。与 key 分开存：key 还承担 bg_done / agent_end 的配对。 */
+	killKey: string
+	/** bash 后台任务：bg_running 的 actionId（仅排查用，不再参与收口配对） */
+	actionId: string
+}
 
 /** 状态点口径（桌面端 .tool-status-icon）：loading/done/warn/reject 四态 */
 export type ChatBlockStatus = 'loading' | 'done' | 'warn' | 'reject'
@@ -129,6 +160,25 @@ export type AskAnswer = {
 	skipped: boolean
 	custom: boolean
 	answered: boolean
+}
+
+/** 已闭环问答记录的一行（PC .qa-record-item 同构）：题面 + 答案展示视图。
+ *  答案 text 是「原始 label（可能拼了补充）」或自定义手写文本，直接上屏不可读，
+ *  这里存整形后的展示视图（questionOptionView / formatQuestionAnswerForRecord 口径）：
+ *  选中项反查选项取短标题 + 说明，补充单独一行；自定义原样呈现。 */
+export type AskRecordItem = {
+	/** 题面 header；无则空串（不渲染题行） */
+	header: string
+	/** 答案主文本（短标题 / 自定义文本 / 多选「a、b」） */
+	title: string
+	/** 选中项说明（label 拆出的 desc 或模型给的 description） */
+	desc: string
+	/** 补充说明（「（补充：…）」拆出） */
+	supplement: string
+	/** 本题被跳过：title/desc/supplement 全空，UI 显示「已跳过」 */
+	skipped: boolean
+	/** 自定义手写回答（未选任何选项） */
+	custom: boolean
 }
 
 /** 交互卡在气泡里的角色：
@@ -189,6 +239,10 @@ export type ChatBlock = {
 	command: string
 	/** 已闭环回显文案（resolved 卡的正文；审批「已同意」/ 作答「a、b」） */
 	resolvedText: string
+	/** 已闭环问答记录的结构化行（PC .qa-record-item 同构）：仅 interact=resolved 且
+	 *  原角色为 question 时非空；hitl 卡与僵尸收口（无答案明细）恒为空数组，此时 UI
+	 *  回落 resolvedText 单行。行序与题序一致。 */
+	resolvedItems: AskRecordItem[]
 	/** 文件变更卡（args='fileChanges' 的 notice 块）的文件行；其余块恒为空数组。
 	 *  同 run 的 file_changes 帧按 revision 整卡替换（桌面 onFileChangesChunk 同口径） */
 	changes: ChatFileChange[]
@@ -219,6 +273,8 @@ export type ChatBlock = {
 	newRaw: string
 	commandRaw: string
 	todosRaw: string
+	/** 后台任务面板行集（仅 kind=bgtask 使用；其余块恒为空数组） */
+	bgTasks: BgTaskRow[]
 }
 
 /** 文件变更卡的一行（summary.files[i] 的展示投影，只取 UI 需要的字段） */
@@ -259,6 +315,10 @@ export type ChatMessage = {
 	/** 历史回放失败后仅展示 /messages 文本快照：过程与产物卡片不可用。
 	 *  非空时气泡展示提示并提供重试入口，绝不把降级态伪装成完整消息。 */
 	degradedNotice: string
+	/** 主代理正在轮询后台任务输出（bg_polling waiting:true；await_tasks / bash_output）：
+	 *  发送后的温馨提示行切换为「正在读取任务输出」，waiting:false 复原常规轮换提示。
+	 *  内核 transient 帧不落盘，回放态恒为 false。 */
+	bgPolling: boolean
 }
 
 export type Conversation = {

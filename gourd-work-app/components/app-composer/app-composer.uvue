@@ -72,18 +72,16 @@
 					<rice-icon name="voice" size="20px" color="var(--color-text-secondary)" />
 				</view>
 				<view class="app-composer__model" @click.stop="emit('open-model')">
-					<text class="app-composer__model-text">{{ model }}</text>
+					<!-- max-lines=1 是蒸汽模式 text 的组件属性（App 端行数封顶；Web 蒸汽模式 HBuilder≥5.41 才支持，
+						故 App 端靠它 + 下面的宽度约束，H5 端靠 CSS 省略号）；名称含换行时也只取一行 -->
+					<text class="app-composer__model-text" max-lines="1">{{ model }}</text>
 					<rice-icon name="arrow-down" size="12px" color="var(--color-text-tertiary)" />
 				</view>
-				<!-- 新对话的工作空间选择（仅首页欢迎态 show-ws）：未选择=对话，选中挂对应空间 -->
-				<view v-if="showWs" class="app-composer__model" @click.stop="emit('open-ws')">
-					<text class="iconfont app-composer__ws-glyph">&#xe67c;</text>
-					<text class="app-composer__model-text">{{ wsLabel }}</text>
-					<rice-icon name="arrow-down" size="12px" color="var(--color-text-tertiary)" />
-				</view>
+				<!-- 工作空间选择不在输入框内（用户定稿）：入口在头部「设备 | 工作空间」条，点工作空间段即选 -->
 				<view class="app-composer__spacer"></view>
-				<!-- 设计稿：展开态有文字/附件时隐藏加号，只留发送 -->
-				<view v-if="!canSend" class="app-composer__circ app-composer__circ--gap" @click.stop="emit('open-plus')">
+				<!-- 加号常驻：附件/技能/连接器与正文是可叠加的多选，输入文字后仍要能再加。
+					旧实现按「有内容就隐藏」条件渲染让加号一打字就消失（用户报障）；回复中隐藏（发送位被停止按钮顶替） -->
+				<view v-if="!processing" class="app-composer__circ app-composer__circ--gap" @click.stop="emit('open-plus')">
 					<rice-icon name="plus" size="20px" color="var(--color-text-secondary)" />
 				</view>
 				<!-- 回复中：发送按钮原位换成停止按钮，禁再次发送（对齐 uni-ai-x input-tool-bar）；
@@ -139,10 +137,6 @@
 		inputId?: string
 		/** 宽屏内容列样式（width+margin-left）；窄屏传空串保持撑满 */
 		columnStyle?: string
-		/** 新对话欢迎态：工具行展示工作空间选择 chip（对话页不展示，会话归属已锁定） */
-		showWs?: boolean
-		/** 工作空间 chip 展示名（未选择=「对话」） */
-		wsLabel?: string
 		/** 待发送附件（v1.1 内联 base64）；chips 展示 + 仅附件也可发送 */
 		attachments?: PendingAttachment[]
 	}>(), {
@@ -153,8 +147,6 @@
 		processing: false,
 		inputId: 'app-composer-input',
 		columnStyle: '',
-		showWs: false,
-		wsLabel: '',
 		attachments: (): PendingAttachment[] => []
 	})
 
@@ -166,7 +158,6 @@
 		(e: 'stop'): void
 		(e: 'open-model'): void
 		(e: 'open-plus'): void
-		(e: 'open-ws'): void
 		(e: 'remove-attach', index: number): void
 	}>()
 
@@ -311,9 +302,9 @@
 	}
 
 	/**
-	 * 语音失败统一提示：权限被永久拒绝（勾「不再询问」/iOS 拒绝过）时系统不会再弹授权框，
-	 * toast「检查权限」用户无从下手——弹引导框给「去设置」直达本应用权限页；其余失败仍走 toast。
-	 * 引导框同一时间只弹一个（按住失败与松手收尾两条链路可能先后到达）。
+	 * 语音失败统一处理：权限被永久拒绝（勾「不再询问」/iOS 拒绝过）时系统不会再弹授权框——
+	 * 弹引导框给「去设置」直达本应用权限页（用户拍板保留的唯一一类弹窗）；其余失败一律静默
+	 * （移动端无 toast）。引导框同一时间只弹一个（按住失败与松手收尾两条链路可能先后到达）。
 	 */
 	let permDialogShowing = false
 	function showSpeechError(res: SpeechStartResult): void {
@@ -334,7 +325,7 @@
 			})
 			return
 		}
-		if (res.errorKey != null) uni.showToast({ title: t(res.errorKey!), icon: 'none' })
+		if (res.errorKey != null) console.warn('[app-composer] speech: ' + t(res.errorKey!))
 	}
 
 	/* ---- 键盘局部抬升：adjust-position=false 后由本组件接管。
@@ -606,10 +597,8 @@
 		const duration = holdStartedAt > 0 ? Date.now() - holdStartedAt : 0
 		holdStartedAt = 0
 		if (duration < MIN_DURATION_MS) {
-			// 首次按住被系统授权弹窗打断（touchcancel 秒收尾）时用户还没说话，不按「太短」打扰
-			const showToast = sessionPromise != null && duration >= 200
+			// 太短直接静默丢弃（移动端无 toast；首次按住被系统授权弹窗打断时尤其不该打扰）
 			abandonSpeech()
-			if (showToast) uni.showToast({ title: t('home.voice.tooShort'), icon: 'none' })
 			return
 		}
 		if (sessionPromise == null) return
@@ -629,10 +618,8 @@
 			return
 		}
 		const content: string = res.text != null ? res.text!.trim() : ''
-		if (content.length === 0) {
-			uni.showToast({ title: t('home.voice.recognizeEmpty'), icon: 'none' })
-			return
-		}
+		// 没识别到内容：静默丢弃（移动端无 toast）
+		if (content.length === 0) return
 		// 识别文本走既有 send 链路（trim/空判由父级统一兜底）；输入形态保持语音，不自动切回文字
 		emit('send', content)
 	}
@@ -642,7 +629,12 @@
 	.app-composer {
 		/* 展开态的空白点击层是绝对定位节点，输入区需要同级定位才能盖在它上面接收点击 */
 		position: relative;
-		padding: 0 18px 26px;
+		padding-left: 18px;
+		padding-right: 18px;
+		// 底距收紧：原 26px 是按「无安全区机型」给的固定留白，叠上根节点的
+		// env(safe-area-inset-bottom) 后全面屏真机输入框下方一片空。安全区由根节点让出，
+		// 这里只保留输入框自身与屏幕/安全区之间的呼吸间距
+		padding-bottom: 12px;
 
 		/* 宽屏内容列容器：columnStyle 为空时默认拉伸占满，窄屏零回归 */
 		&__col {
@@ -760,7 +752,10 @@
 		// 中央节点：文字形态是假输入（点击展开、长按下录），语音形态是按住说话热区
 		&__center {
 			flex: 1;
-			height: 36px;
+			// 不钉死固定高度：min-height 保持单行时的视觉高度，草稿多行时随内容长高；
+			// 垂直居中交给 box 的 align-items:center（center 高度=文字行高时上下均分，精确居中）
+			height: auto;
+			min-height: 36px;
 			margin-left: 45px;
 			margin-right: 45px;
 			flex-direction: column;
@@ -772,11 +767,11 @@
 				margin-left: 4px;
 			}
 
-			// 有草稿：高度放开到 3 行（20px 行高 × 3 + 上下留白），随内容自适应
+			// 有草稿：高度放开到 3 行，随内容自适应。封顶 = 行高 20 × 3 + 上下 padding 12 = 72px，
+			// 与模板 :max-lines=3 口径一致（原 68px 会把第 3 行裁掉 4px 成半行）
 			&--draft {
 				height: auto;
-				min-height: 36px;
-				max-height: 68px;
+				max-height: 72px;
 				padding: 6px 0;
 			}
 		}
@@ -803,6 +798,9 @@
 
 		&__fake-placeholder {
 			font-size: 14px;
+			// 显式行高：占位与草稿同一行高，单行时 20px 在 36px 的 center 里上下各 8px 精确居中；
+			// 缺省行高各端按字体基线算，真机上占位文字会整体偏上
+			line-height: 20px;
 			color: var(--color-text-tertiary);
 			overflow: hidden;
 			text-overflow: ellipsis;
@@ -811,6 +809,7 @@
 
 		&__hold-text {
 			font-size: 14px;
+			line-height: 20px;
 			font-weight: 600;
 			text-align: center;
 			color: var(--color-text-secondary);
@@ -833,6 +832,8 @@
 		&__circ {
 			width: 36px;
 			height: 36px;
+			// 工具行内按钮永不参与收缩：名称再长也只挤 spacer，发送/停止/加号始终完整可见
+			flex-shrink: 0;
 			align-items: center;
 			justify-content: center;
 			border-radius: 18px;
@@ -855,13 +856,17 @@
 			&--mic {
 				position: absolute;
 				left: 14px;
-				top: 10px;
+				// 跟随垂直居中：box--draft 随多行草稿长高（最高 84px），钉死 top:10px 会贴顶、与文字不居中。
+				// top:50% + 负半高 margin 自适应任意高度（不用 transform，避开蒸汽模式兼容问题）
+				top: 50%;
+				margin-top: -18px;
 			}
 
 			&--plus {
 				position: absolute;
 				right: 10px;
-				top: 10px;
+				top: 50%;
+				margin-top: -18px;
 			}
 		}
 
@@ -882,6 +887,12 @@
 			padding-right: 11px;
 			border-radius: 11px;
 			background-color: var(--color-bg-hover);
+			// 【长模型名/渠道商名截断发送键 · 2026-11-28 报障】旧实现 chip 无宽度约束，
+			// 名称多长 chip 就多宽，把右侧 spacer 压到 0 后继续挤加号/发送键，被 box 右内边距裁掉。
+			// 对齐 PC app.css .model-selector-current（chip 200px + 名称 130px + 单行省略）：
+			// 移动端可用宽度更窄，按可用空间封顶，超长名称在 chip 内省略，右侧按钮永远完整
+			max-width: 160px;
+			flex-shrink: 0;
 		}
 
 		&__model-text {
@@ -889,14 +900,16 @@
 			font-size: 12px;
 			font-weight: 700;
 			color: var(--color-text-secondary);
+			// 名称超长在 chip 内单行省略，不撑开 chip（PC .model-name 同款省略）。
+			// 蒸汽模式 text 是 flex 子项：加 flex-shrink:1 才会真正让位，否则 max-width 可能不约束内容宽
+			max-width: 110px;
+			flex-shrink: 1;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
 		}
 
-		// 工作空间 chip 的文件夹图标（iconfont 码点），颜色字号显式声明
-		&__ws-glyph {
-			margin-right: 5px;
-			font-size: 12px;
-			color: var(--color-text-secondary);
-		}
+		// 工作空间 chip 已移出输入框（入口在头部 env-bar）：文件夹图标样式随之删除
 
 		// 键盘占位：高度行内注入（keyboardheightchange 上报值），透明不拦视觉
 		&__kbd {

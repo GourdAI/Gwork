@@ -45,7 +45,8 @@ function makeDom() {
       addEventListener() {}, click() { if (typeof el.onclick === 'function') el.onclick({ target: el }); },
       focus() {},
       getBoundingClientRect() { return { left: 12, top: 600, bottom: 640, width: 240, height: 40 }; },
-      querySelectorAll(sel) { return all(el).filter(x => matchClass(x, sel)); },
+      querySelectorAll(sel) { return all(el).filter(x => matchSel(x, sel)); },
+      querySelector(sel) { return all(el).find(x => matchSel(x, sel)) || null; },
       closest(sel) { let n = el; while (n) { if (matchClass(n, sel)) return n; n = n.parentNode; } return null; }
     };
     Object.defineProperty(el, 'offsetWidth', { get() { return 320; } });
@@ -57,7 +58,7 @@ function makeDom() {
       set(html) {
         el._html = String(html == null ? '' : html);
         el.children = [];
-        const re = /<([a-zA-Z][\w-]*)([^>]*)>/g;
+        const re = /<([a-zA-Z][\w-]*)([^>]*)>([^<]*)/g;
         let m;
         while ((m = re.exec(el._html)) !== null) {
           const attrStr = m[2] || '';
@@ -67,6 +68,9 @@ function makeDom() {
           const child = mk(m[1]);
           child.id = idm ? idm[1] : '';
           child.className = clm ? clm[1] : '';
+          /* 紧随开标签的文本内容（真实浏览器会塞进 textContent）。
+             data-i18n 重译断言依赖它：没有文本，标签文案永远是空串。 */
+          child.textContent = (m[3] || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
           const am = /([\w-]+)="([^"]*)"/g;
           let a;
           while ((a = am.exec(attrStr)) !== null) child.attrs[a[1]] = a[2];
@@ -87,6 +91,15 @@ function makeDom() {
       if (s.charAt(0) === '#') return n.id === s.slice(1);
       return n.tagName === s.toUpperCase();
     });
+  }
+
+  /* 属性选择器：tag[attr="value"]（app-account.js 用 label[for="accountEmail"]）。 */
+  function matchSel(n, sel) {
+    if (!n || !sel) return false;
+    const am = /^([a-zA-Z][\w-]*)?\[([\w-]+)="([^"]*)"\]$/.exec(sel.trim());
+    if (!am) return matchClass(n, sel);
+    if (am[1] && n.tagName !== am[1].toUpperCase()) return false;
+    return n.getAttribute(am[2]) === am[3];
   }
 
   function all(node) {
@@ -134,13 +147,51 @@ function run(opts) {
     'settings.about.check_update': '检查更新', 'account.sign_out': '退出登录',
     'account.working': '请稍候…', 'account.required': '请填写用户名和密码',
     'account.password_policy': '密码长度需为 8–128 个字符',
-    'account.unavailable': '登录服务暂不可用', 'account.failed': '操作失败'
+    'account.unavailable': '登录服务暂不可用', 'account.failed': '操作失败',
+    'account.password_confirm': '确认密码', 'account.email': '邮箱（可选）', 'account.email_required': '电子邮件（验证必需）'
   };
+  const en = {
+    'account.entry': 'Sign in', 'account.sign_in': 'Sign in', 'account.sign_up': 'Sign up',
+    'account.sign_up_submit': 'Sign up & sign in', 'account.close': 'Close',
+    'account.username': 'Username', 'account.email': 'Email (optional)', 'account.password': 'Password',
+    'account.signed_in': 'Signed in', 'account.balance': 'Balance',
+    'settings.title': 'Settings', 'settings.tabs.appearance': 'Appearance',
+    'settings.appearance.mode.system': 'System',
+    'settings.appearance.mode.light': 'Light', 'settings.appearance.mode.dark': 'Dark',
+    'settings.about.check_update': 'Check for updates', 'account.sign_out': 'Sign out',
+    'account.working': 'Please wait…', 'account.required': 'Username and password required',
+    'account.password_policy': 'Password must be 8–128 characters',
+    'account.unavailable': 'Sign-in service unavailable', 'account.failed': 'Operation failed',
+    'account.password_confirm': 'Confirm password', 'account.email_required': 'Email (verification required)'
+  };
+  /* 可切换语言表：i18nStub.set('en') 之后 t() 返回英文，模拟真实
+     GourdI18n.setLocale 后 translateDOM 重译 + 派发 localeChanged 的两步。
+     测试里 dispatch 手动驱动「先重译 [data-i18n]，再派发事件」，与
+     app-i18n.js translateDOM 的真实顺序一致。 */
+  let table = zh;
+  const i18nStub = {
+    t(k) { return table[k] || k; },
+    set(locale) {
+      table = locale === 'en' ? en : zh;
+      /* 模拟 i18n 引擎的 document 级重译：把所有 [data-i18n] 的文本换成新译文 */
+      walk(dom.body, (n) => {
+        const key = n.attrs && n.attrs['data-i18n'];
+        if (key) n.textContent = table[key] || key;
+        /* 与 app-i18n.js translateDOM 同口径：data-i18n-title → aria-label */
+        const tkey = n.attrs && n.attrs['data-i18n-title'];
+        if (tkey) n.setAttribute('aria-label', table[tkey] || tkey);
+      });
+      (dom.document.docHandlers['i18n:localeChanged'] || []).forEach((fn) => fn());
+    }
+  };
+  function walk(node, fn) {
+    for (const c of node.children || []) { fn(c); walk(c, fn); }
+  }
   const sandbox = {
     document: dom.document,
     window: {
       innerWidth: 1280, innerHeight: 800,
-      GourdI18n: { t(k) { return zh[k] || k; } },
+      GourdI18n: i18nStub,
       addEventListener() {},
       __themeApi: { getThemeMode() { return 'light'; }, applyThemeMode() {} },
       openSettings() {}, openMemoryView() {}
@@ -152,8 +203,146 @@ function run(opts) {
   sandbox.window.window = sandbox.window;
   vm.createContext(sandbox);
   vm.runInContext(SRC, sandbox, { filename: 'app-account.js' });
-  return { dom, sandbox };
+  return { dom, sandbox, i18n: i18nStub };
 }
+
+/* ===== 2026-11 用户报障：切语言后弹层文案不回来 ===== */
+
+/* 护栏 A：弹层菜单/外观行的静态文案必须挂 data-i18n，交给 i18n 引擎统一重译。
+   旧实现把译文在渲染那一刻烧进 innerHTML，document 级重译扫不到它，
+   localeChanged 回调又只是把弹层关掉 —— 再打开 view 未变不重绘，英文一直留着。 */
+test('popover labels carry data-i18n so a locale change re-translates them in place', () => {
+  const { dom } = run({ ipc: null });
+  dom.entry.onclick({ target: dom.entry });
+  const pop = dom.byId['accountPopover'];
+  for (const key of ['account.entry', 'settings.title', 'settings.tabs.appearance',
+    'settings.appearance.mode.system', 'settings.appearance.mode.light', 'settings.appearance.mode.dark',
+    'settings.about.check_update']) {
+    assert.ok(pop.innerHTML.indexOf('data-i18n="' + key + '"') >= 0,
+      'popover must tag ' + key + ' with data-i18n');
+  }
+  /* 已登录 profile 视图同样覆盖（sign_out 只在该视图出现） */
+  const code = SRC.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(/menuItem\('logout',\s*'account\.sign_out'/.test(code), 'sign-out row must go through menuItem (data-i18n)');
+  /* 源码级：localeChanged 回调不得再 hide() 弹层（旧写法 view=null 后重开才重绘） */
+  const handler = code.slice(code.indexOf("document.addEventListener('i18n:localeChanged'"));
+  const body = handler.slice(0, handler.indexOf('});') + 3);
+  assert.ok(!/\bhide\(\);/.test(body) && !/view\s*=\s*null/.test(body),
+    'locale change must keep the popover open and refresh in place, not hide it');
+});
+
+/* 护栏 B（行为级）：中 → 英 → 中，弹层全程保持打开且每个标签都回到中文。 */
+test('switching zh → en → zh keeps the popover open and restores every label', () => {
+  const status = { signed_in: true, username: 'u', display_name: 'U' };
+  const { dom, i18n } = run({
+    ipc: {
+      authStatus() { return Promise.resolve(status); },
+      authSelf() { return Promise.resolve({ group: 'default', quota: 1 }); },
+      authLogin() { return Promise.resolve(status); },
+      authRegister() { return Promise.resolve(status); },
+      authLogout() { return Promise.resolve({ signed_in: false }); }
+    }
+  });
+  return Promise.resolve().then(() => {
+    dom.entry.onclick({ target: dom.entry });
+    const pop = dom.byId['accountPopover'];
+    const labels = () => pop.querySelectorAll('.account-pop-item-label, .account-theme-btn')
+      .map((n) => n.textContent);
+    assert.deepEqual(labels(), ['设置', '外观', '系统', '浅色', '深色', '检查更新', '退出登录']);
+    i18n.set('en');
+    assert.equal(pop.style.display, 'block', 'popover must stay open across a locale change');
+    assert.deepEqual(labels(), ['Settings', 'Appearance', 'System', 'Light', 'Dark', 'Check for updates', 'Sign out']);
+    i18n.set('zh-CN');
+    assert.equal(pop.style.display, 'block', 'popover must still be open after switching back');
+    assert.deepEqual(labels(), ['设置', '外观', '系统', '浅色', '深色', '检查更新', '退出登录'],
+      'every label must return to Chinese after switching back (regression)');
+  });
+});
+
+/* ===== code review 补漏（2026-11）=====
+   弹层/弹框切语言改为「保持打开、就地重译」后，所有静态文案都必须能被引擎扫到。
+   审查发现四处仍是渲染时烧死的字符串：profile 视图「余额」标签、登录弹框关闭按钮
+   aria-label、登录/注册 tab、表单 label。本组测试锁死它们随语言来回切换。 */
+
+test('profile view: the balance label follows the locale too (zh → en → zh)', () => {
+  const status = { signed_in: true, username: 'u', display_name: 'U' };
+  const { dom, i18n } = run({
+    ipc: {
+      authStatus() { return Promise.resolve(status); },
+      authSelf() { return Promise.resolve({ group: 'default', quota: 1 }); },
+      authLogout() { return Promise.resolve({ signed_in: false }); }
+    }
+  });
+  return Promise.resolve().then(() => {
+    dom.entry.onclick({ target: dom.entry });
+    const pop = dom.byId['accountPopover'];
+    const bal = () => pop.querySelector('.account-pop-balance-label');
+    assert.equal(bal().getAttribute('data-i18n'), 'account.balance', 'balance label must carry data-i18n');
+    assert.equal(bal().textContent, '余额');
+    i18n.set('en');
+    assert.equal(bal().textContent, 'Balance', 'balance label must switch to English');
+    i18n.set('zh-CN');
+    assert.equal(bal().textContent, '余额', 'balance label must switch back to Chinese');
+  });
+});
+
+test('auth modal: close aria-label, tabs and field labels follow the locale while open', () => {
+  const { dom, i18n } = run({ ipc: null });
+  dom.entry.onclick({ target: dom.entry });
+  const pop = dom.byId['accountPopover'];
+  pop.onclick({ target: pop.children.filter(c => c.attrs && c.attrs['data-act'] === 'login')[0] });
+  const modal = dom.byId['accountModal'];
+  assert.equal(modal.style.display, 'block', 'modal must be open');
+
+  const close = () => modal.querySelector('.account-close');
+  const tabs = () => modal.querySelectorAll('.account-tab').map(n => n.textContent);
+  const labelOf = (id) => { const l = modal.querySelector('label[for="' + id + '"]'); return l && l.textContent; };
+
+  assert.equal(close().getAttribute('data-i18n-title'), 'account.close', 'close button must carry data-i18n-title');
+  assert.equal(close().getAttribute('aria-label'), '关闭');
+  assert.deepEqual(tabs(), ['登录', '注册']);
+  assert.equal(labelOf('accountUsername'), '用户名');
+  assert.equal(labelOf('accountPassword'), '密码');
+
+  i18n.set('en');
+  assert.equal(modal.style.display, 'block', 'modal must stay open across a locale change');
+  assert.equal(close().getAttribute('aria-label'), 'Close', 'close aria-label must be re-translated');
+  assert.deepEqual(tabs(), ['Sign in', 'Sign up'], 'tabs must be re-translated');
+  assert.equal(labelOf('accountUsername'), 'Username');
+  assert.equal(labelOf('accountPassword'), 'Password');
+
+  i18n.set('zh-CN');
+  assert.equal(close().getAttribute('aria-label'), '关闭', 'close aria-label must switch back');
+  assert.deepEqual(tabs(), ['登录', '注册']);
+  assert.equal(labelOf('accountPassword'), '密码');
+});
+
+test('email label keeps its data-i18n key in sync with the email-required probe', () => {
+  let config = { email_verification: false };
+  const { dom, i18n } = run({
+    ipc: {
+      /* 无登录态：authStatus 返回未登录 */
+      authStatus() { return Promise.resolve({ signed_in: false }); },
+      authConfig() { return Promise.resolve(config); }
+    }
+  });
+  return Promise.resolve().then(() => {
+    dom.entry.onclick({ target: dom.entry });
+    const pop = dom.byId['accountPopover'];
+    pop.onclick({ target: pop.children.filter(c => c.attrs && c.attrs['data-act'] === 'login')[0] });
+    const modal = dom.byId['accountModal'];
+    modal.onclick({ target: modal.querySelectorAll('.account-tab')[1] });   // 注册页
+    return Promise.resolve().then(() => {
+      const lbl = () => modal.querySelector('label[for="accountEmail"]');
+      /* 探测前默认「验证必需」；探测返回 email_verification:false 后切成「可选」 */
+      assert.equal(lbl().getAttribute('data-i18n'), 'account.email', 'key must follow the probe result');
+      assert.equal(lbl().textContent, '邮箱（可选）');
+      /* 切语言后必须按新 key 重译，而不是被引擎按旧 key 翻回「验证必需」 */
+      i18n.set('en');
+      assert.equal(lbl().textContent, 'Email (optional)', 'email label must be re-translated with the probed key');
+    });
+  });
+});
 
 test('no __GOURD_IPC__: clicking the entry still opens the popover (regression for silent click)', () => {
   const { dom } = run({ ipc: null });
@@ -591,4 +780,36 @@ test('floating brand art actually stops under prefers-reduced-motion (not dead C
   assert.ok(animDecl, '未找到 .account-art-float 的动画声明（护栏取样失效）');
   assert.ok(stopBlock.at > animDecl.at,
     '停动画的 reduced-motion 块必须排在动画声明【之后】，否则同特异性下会被反超成死代码');
+});
+
+/* ===== 2026-11 用户报障：外观分段控件换行后「怪怪的」 =====
+   旧行为：窄弹层 + 长文案语言下分段控件被 flex-wrap 换到第二行，但仍带
+   margin-left:auto 孤悬右端，左侧一大片空白。现在 app-account.js 测量后打
+   data-wrapped="1"，CSS 让它整行铺满、按钮等分。锁死这条链路的两端。 */
+test('wrapped theme switch stretches to the full row instead of floating right', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'ui/css/app.css'), 'utf8');
+  /* 用 indexOf 取规则体：选择器含 [ ] " 等字符，拼进 RegExp 需转义，容易失配。 */
+  const rule = (sel) => {
+    const at = css.indexOf(sel + ' {');
+    assert.ok(at >= 0, sel + ' rule missing');
+    return css.slice(at + sel.length + 2, css.indexOf('}', at));
+  };
+  const wrapped = rule('.account-theme-switch[data-wrapped="1"]');
+  assert.ok(/flex:\s*1 1 100%/.test(wrapped), 'wrapped switch must own the whole row');
+  assert.ok(/margin-left:\s*0/.test(wrapped), 'wrapped switch must not float to the right edge');
+  const base = rule('.account-theme-switch');
+  assert.ok(/min-width:\s*0/.test(base), 'switch must be allowed to shrink so wrapping can happen');
+  const btn = rule('.account-theme-btn');
+  assert.ok(/flex:\s*1 1 0/.test(btn) && /min-width:\s*0/.test(btn), 'buttons must share the row width equally');
+  assert.ok(/white-space:\s*nowrap/.test(btn), 'button text must never wrap inside the button');
+  /* JS 侧：必须存在测量函数，且在 show()/resize/localeChanged 三处都被调用 */
+  const code = SRC.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(/function syncThemeWrap\(\)/.test(code), 'syncThemeWrap() must exist');
+  assert.ok(/data-wrapped/.test(code), 'syncThemeWrap must tag the switch with data-wrapped');
+  const showBody = code.slice(code.indexOf('function show()'), code.indexOf('function hide()'));
+  assert.ok(/syncThemeWrap\(\)/.test(showBody), 'show() must measure wrap state after positioning');
+  const resizeH = code.slice(code.indexOf("window.addEventListener('resize'"));
+  assert.ok(/syncThemeWrap\(\)/.test(resizeH.slice(0, resizeH.indexOf('});') + 3)), 'resize must re-measure wrap state');
+  const localeH = code.slice(code.indexOf("document.addEventListener('i18n:localeChanged'"));
+  assert.ok(/syncThemeWrap\(\)/.test(localeH.slice(0, localeH.indexOf('});') + 3)), 'locale change must re-measure wrap state');
 });

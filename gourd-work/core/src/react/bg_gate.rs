@@ -53,14 +53,72 @@ struct Center {
     running: HashMap<String, String>,
     /// owner → pending notices.
     notices: HashMap<String, VecDeque<String>>,
+    /// taskKey → per-task cancellation token. Populated by
+    /// [`register_killable`]; lets the UI's "terminate background task" button
+    /// cancel **one** task without cancelling the owning run (Stop).
+    killable: HashMap<String, tokio_util::sync::CancellationToken>,
 }
 
 static CENTER: once_cell::sync::Lazy<Mutex<Center>> = once_cell::sync::Lazy::new(|| {
     Mutex::new(Center {
         running: HashMap::new(),
         notices: HashMap::new(),
+        killable: HashMap::new(),
     })
 });
+
+/// Register a running background task **and** make it individually
+/// terminable. The token must be a *child* of the owning run's token so that
+/// Stop still reaches the task, while `kill` only reaches this one.
+pub async fn register_killable(owner: &str, task_key: &str, cancel: &tokio_util::sync::CancellationToken) {
+    register_running(owner, task_key).await;
+    if task_key.is_empty() {
+        return;
+    }
+    CENTER.lock().await.killable.insert(task_key.to_string(), cancel.clone());
+}
+
+/// Terminate one background task by key. Returns `false` when the key is
+/// unknown (already finished / never registered) so the API can say so.
+///
+/// Cancellation is cooperative: the bash reader and the sub-agent loop both
+/// poll their token, and both completion paths still run (notice + gate
+/// release), so the gate is never left armed by a killed task.
+pub async fn kill(task_key: &str) -> bool {
+    let token = {
+        let mut c = CENTER.lock().await;
+        c.killable.remove(task_key)
+    };
+    match token {
+        Some(t) => {
+            t.cancel();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether a task is currently registered as running (for the API's status
+/// response — the kill endpoint distinguishes "killed" from "not found").
+pub async fn is_running(task_key: &str) -> bool {
+    CENTER.lock().await.running.contains_key(task_key)
+}
+
+/// Owner session id of a running task, for the kill endpoint's ownership
+/// guard (a session may only kill tasks it started itself).
+pub async fn owner_of(task_key: &str) -> Option<String> {
+    CENTER.lock().await.running.get(task_key).cloned()
+}
+
+/// Unregister a background task (completion callback; idempotent by key).
+/// Also drops its kill token: a finished task must not be killable.
+pub async fn unregister_running(task_key: &str) {
+    if !task_key.is_empty() {
+        let mut c = CENTER.lock().await;
+        c.running.remove(task_key);
+        c.killable.remove(task_key);
+    }
+}
 
 /// Register a running background task. Must be called *before* the task can
 /// possibly finish (Java documents the same ordering hazard): a task that
@@ -72,13 +130,6 @@ pub async fn register_running(owner: &str, task_key: &str) {
         return;
     }
     CENTER.lock().await.running.insert(task_key.to_string(), owner.to_string());
-}
-
-/// Unregister a background task (completion callback; idempotent by key).
-pub async fn unregister_running(task_key: &str) {
-    if !task_key.is_empty() {
-        CENTER.lock().await.running.remove(task_key);
-    }
 }
 
 /// Whether any background task started by this session is still running, and
@@ -125,6 +176,8 @@ pub async fn discard(owner: &str) {
     let mut c = CENTER.lock().await;
     c.notices.remove(owner);
     c.running.retain(|_, o| *o != owner);
+    let live: std::collections::HashSet<String> = c.running.keys().cloned().collect();
+    c.killable.retain(|k, _| live.contains(k));
 }
 
 /// Gate-check prompt, injected when a text-only END is deferred. Wording kept
@@ -271,6 +324,43 @@ mod tests {
         discard(&o).await;
         assert_eq!(running_count(&o).await, 0);
         assert!(drain(&o).await.is_empty());
+    }
+
+    /// Kill must reach exactly one task: the sibling and the owning run both
+    /// survive, and a second kill of the same key is a no-op.
+    ///
+    /// Keys are unique to this test: the registry is process-global and the
+    /// other tests here register/unregister `k1` concurrently.
+    #[tokio::test]
+    async fn kill_cancels_only_the_target() {
+        let o = owner("kill");
+        let parent = tokio_util::sync::CancellationToken::new();
+        let k1 = parent.child_token();
+        let k2 = parent.child_token();
+        register_killable(&o, "kill-a", &k1).await;
+        register_killable(&o, "kill-b", &k2).await;
+        assert!(kill("kill-a").await);
+        assert!(k1.is_cancelled(), "target must be cancelled");
+        assert!(!k2.is_cancelled(), "sibling must survive");
+        assert!(!parent.is_cancelled(), "owning run must survive a single kill");
+        assert!(!kill("kill-a").await, "second kill of the same key is a no-op");
+        assert!(!kill("nope").await);
+        unregister_running("kill-a").await;
+        assert_eq!(running_count(&o).await, 1);
+        unregister_running("kill-b").await;
+    }
+
+    /// A finished task is no longer killable (token dropped with the entry).
+    #[tokio::test]
+    async fn unregister_drops_kill_token() {
+        let o = owner("kdrop");
+        let t = tokio_util::sync::CancellationToken::new();
+        register_killable(&o, "kdrop-only", &t).await;
+        assert!(is_running("kdrop-only").await);
+        assert_eq!(owner_of("kdrop-only").await.as_deref(), Some(o.as_str()));
+        unregister_running("kdrop-only").await;
+        assert!(!kill("kdrop-only").await, "finished task must not be killable");
+        assert!(owner_of("kdrop-only").await.is_none());
     }
 
     /// The gate prompt must keep the two-exit structure and the counter.

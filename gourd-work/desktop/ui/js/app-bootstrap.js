@@ -134,6 +134,7 @@
         '/js/app-gitdiff.js',
         '/js/app-file-changes.js',
         '/js/app-streaming.js',
+        '/js/app-bg-tasks.js',           // 气泡内「后台任务」面板：帧由 app-streaming.js 喂入（GourdBgTasks.onFrame），须在其之后；样式 bg-tasks.css
         '/js/app-access-mode.js',
         '/js/app-connector-picker.js', // 对话内连接器选择（会话级；须在 app-history 之后——setActiveSession 钩子链）
         '/js/app-todos.js',

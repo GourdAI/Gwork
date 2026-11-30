@@ -57,6 +57,49 @@
         return (msg && msg !== key) ? msg : (fallback || key);
     }
 
+    /* ── 账号错误码 → 本地化文案 ─────────────────────────────────────────
+       【2026-11 用户报障】登录失败时弹框显示的是
+         Conflict [AUTH_SESSION_LIMIT]
+       用户原话「这个提示都不知道是啥错」。根因是两段拼接都没有面向用户的
+       语义：服务端 writeAuthSessionError 把 message 写成 http.StatusText(409)
+       （就是 "Conflict"），真因只放在 code 里；而本文件的 errText 又把 Rust
+       侧的原始串直接上屏，中间少了一层 code→文案 的翻译。admin 的 web 控制台
+       之所以正常，是因为它有 serverErrorMessageKeys 这张表，桌面端没有。
+
+       所以这里补同一张表。契约是 Rust auth.rs::parse_api_response 的失败串
+       恒为 "{message} [{code}]"，方括号里的 code 取自服务端 JSON 的 code 字段
+       —— 只认这个后缀，不做宽松子串匹配，避免把正文里恰好出现的大写词当成
+       错误码而给出误导文案。映射不到时原样透出，绝不吞掉后台的真因。 */
+    var AUTH_ERROR_KEYS = {
+        AUTH_SESSION_LIMIT: 'account.err_session_limit',
+        AUTH_SESSION_ISSUANCE_LIMIT: 'account.err_issuance_limit',
+        AUTH_SESSION_MISMATCH: 'account.err_session_mismatch',
+        AUTH_REFRESH_RACE: 'account.err_refresh_race',
+        AUTH_TOKEN_EXPIRED: 'account.err_token_expired',
+        AUTH_SESSION_REVOKED: 'account.err_session_revoked',
+        AUTH_UNAUTHORIZED: 'account.err_unauthorized',
+        AUTH_INTERNAL_ERROR: 'account.err_internal'
+    };
+    /* 语言包缺键时的中文兜底（t(key, fallback) 语义）。正常 12 份语言包齐备，
+       这层只防漂移后界面出现裸键名。 */
+    var AUTH_ERROR_FALLBACK = {
+        'account.err_session_limit': '登录设备数已达上限，已自动释放最久未使用的登录；若仍无法登录，请到网页端「安全 - 登录设备」中退出其他设备',
+        'account.err_issuance_limit': '近 24 小时内登录次数过多，请稍后再试',
+        'account.err_session_mismatch': '本地登录凭证已过期或不一致，请刷新后重新登录',
+        'account.err_refresh_race': '登录状态正在刷新中，请几秒后重试',
+        'account.err_token_expired': '登录已过期，请重新登录',
+        'account.err_session_revoked': '登录已失效（例如修改过密码或在其他设备上退出），请重新登录',
+        'account.err_unauthorized': '登录凭证无效，请重新登录',
+        'account.err_internal': '登录服务暂时不可用，请稍后再试'
+    };
+
+    function authErrorKey(text) {
+        var m = /\[([A-Z][A-Z0-9_]+)\]\s*$/.exec(String(text == null ? '' : text));
+        if (!m) return null;
+        var key = AUTH_ERROR_KEYS[m[1]];
+        return key || null;
+    }
+
     function esc(s) {
         return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
             return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -71,6 +114,9 @@
         balance: '', avatar_url: ''
     };
     var selfLoaded = false;
+    /* 首帧状态是否已回显：启动恢复的 applyStatus 不算「翻转」，不派发
+       auth-changed（否则每次开应用都触发一轮官方模型强制重取）。 */
+    var statusInitialized = false;
     var entry = null;
     var backdrop = null;
     var popover = null;
@@ -79,9 +125,12 @@
     var view = null;            // 'profile' | 'menu'，决定弹层当前渲染的骨架
     var authMode = 'login';     // 'login' | 'register'
     var busy = false;
-    /* 后台能力探测结果（GET /api/status 的 email_verification）。null = 未探测/
-       探测失败：注册表单按「邮箱可选」降级渲染，后台的真实拒绝会原样回显。 */
-    var emailRequired = null;
+    /* 后台能力探测结果（GET /api/status 的 email_verification）。
+       【2026-11 注册 fail-open 修复】默认按 true（邮箱 + 验证码必填）：
+       线上后台已开启邮箱验证，探测失败/未返回时若降级成「可选」，用户会漏填
+       验证码并白白撞一次后台拒绝。只有探测**明确**返回 email_verification:false
+       才放开。当前仅探测成功会写回真实值。 */
+    var emailRequired = true;
     var codeSentOnce = false;   // 本次会话是否已发过验证码（按钮切「重新发送」）
 
     /* 提示容器 id：弹层与登录弹框【各持一个，绝不共用同 id】。
@@ -218,9 +267,17 @@
     var ICON_LOGOUT = '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>';
     var ICON_LOGIN = '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>';
 
+    /* 菜单行文案走 data-i18n，而不是渲染时就把译文烧进字符串：
+       【2026-11 用户报障】「切到英文再切回中文，弹层这块没改回来」。旧实现
+       translateDOM 只认 [data-i18n]，弹层是 innerHTML 字符串、译文在渲染那一刻
+       就固化，切语言时 document 级重译根本扫不到它；而 localeChanged 回调里
+       又只是把弹层 hide() 掉 —— 再打开时 view 没变、show() 不重绘，于是英文
+       文案一直留到下次登录态翻转。现在：
+         ① 静态文案挂 data-i18n（由 i18n 引擎统一重译，和其它菜单同一机制）；
+         ② localeChanged 时弹层【若正打开】就地重译 + 刷新动态文本，不再收起。 */
     function menuItem(act, key, fallback, paths, danger) {
         return '<button class="account-pop-item' + (danger ? ' is-danger' : '') + '" type="button" data-act="' + act + '">'
-            + icon(paths) + '<span class="account-pop-item-label">' + esc(t(key, fallback)) + '</span></button>';
+            + icon(paths) + '<span class="account-pop-item-label" data-i18n="' + key + '">' + esc(t(key, fallback)) + '</span></button>';
     }
 
     /* 外观分段控件（系统 / 浅色 / 深色），与设置页共用 __themeApi；
@@ -229,11 +286,11 @@
        原生支持 system：跟随 OS 明暗），弹层不再只提供浅/深两档。 */
     function themeRow() {
         return '<div class="account-pop-item account-pop-item-theme">' + icon(ICON_THEME)
-            + '<span class="account-pop-item-label">' + esc(t('settings.tabs.appearance', '外观')) + '</span>'
-            + '<span class="account-theme-switch">'
-            + '<button class="account-theme-btn" type="button" data-mode="system" id="accountThemeSystem">' + esc(t('settings.appearance.mode.system', '系统')) + '</button>'
-            + '<button class="account-theme-btn" type="button" data-mode="light" id="accountThemeLight">' + esc(t('settings.appearance.mode.light', '浅色')) + '</button>'
-            + '<button class="account-theme-btn" type="button" data-mode="dark" id="accountThemeDark">' + esc(t('settings.appearance.mode.dark', '深色')) + '</button>'
+            + '<span class="account-pop-item-label" data-i18n="settings.tabs.appearance">' + esc(t('settings.tabs.appearance', '外观')) + '</span>'
+            + '<span class="account-theme-switch" role="group" data-i18n-title="settings.tabs.appearance">'
+            + '<button class="account-theme-btn" type="button" data-mode="system" id="accountThemeSystem" data-i18n="settings.appearance.mode.system">' + esc(t('settings.appearance.mode.system', '系统')) + '</button>'
+            + '<button class="account-theme-btn" type="button" data-mode="light" id="accountThemeLight" data-i18n="settings.appearance.mode.light">' + esc(t('settings.appearance.mode.light', '浅色')) + '</button>'
+            + '<button class="account-theme-btn" type="button" data-mode="dark" id="accountThemeDark" data-i18n="settings.appearance.mode.dark">' + esc(t('settings.appearance.mode.dark', '深色')) + '</button>'
             + '</span></div>';
     }
 
@@ -253,7 +310,7 @@
             + '<div class="account-pop-desc" id="accountPopDesc"></div>'
             + '</div>'
             + '<div class="account-pop-balance">'
-            + '<div class="account-pop-balance-label">' + esc(t('account.balance', '余额')) + '</div>'
+            + '<div class="account-pop-balance-label" data-i18n="account.balance">' + esc(t('account.balance', '余额')) + '</div>'
             + '<div class="account-pop-balance-value" id="accountPopBalance">—</div>'
             + '</div></div>';
         h += '<div class="account-pop-menu">';
@@ -314,6 +371,29 @@
             if (mode === modes[i]) b.classList.add('active');
             else b.classList.remove('active');
         }
+        syncThemeWrap();
+    }
+
+    /* 外观行的分段控件是否已被 flex-wrap 换到标签下一行？是则打 data-wrapped="1"，
+       CSS 据此让它整行铺满（而不是孤悬在右端）。纯 CSS 判断不了「有没有被换行」，
+       只能测量：比较分段控件与其所在行首个子元素（图标）的顶边。弹层隐藏时
+       getBoundingClientRect 全 0，测量无意义，故只在可见时打标记。 */
+    function syncThemeWrap() {
+        if (!popover || !isOpen() || !popover.querySelectorAll) return;
+        var rows = popover.querySelectorAll('.account-pop-item-theme');
+        for (var i = 0; i < rows.length; i++) {
+            var row = rows[i];
+            var sw = null, first = null;
+            var kids = row.children || [];
+            for (var j = 0; j < kids.length; j++) {
+                if (!sw && kids[j].classList && kids[j].classList.contains('account-theme-switch')) sw = kids[j];
+                if (!first) first = kids[j];
+            }
+            if (!sw || !first) continue;
+            var wrapped = sw.getBoundingClientRect().top > first.getBoundingClientRect().top + 4;
+            if (wrapped) sw.setAttribute('data-wrapped', '1');
+            else sw.removeAttribute('data-wrapped');
+        }
     }
 
     function refreshView() {
@@ -351,7 +431,10 @@
        插画全部为内联 SVG（无外链资源、离线可用、随主题变量换色）。 */
     function renderAuth() {
         var h = '<div class="account-auth">';
-        h += '<button class="account-close" type="button" data-act="close-modal" aria-label="' + esc(t('account.close', '关闭')) + '">'
+        /* 【code review 修复】弹框切语言时现在【保持打开】（见 localeChanged 回调），
+           故所有静态文案都必须挂 data-i18n / data-i18n-title 交给引擎重译；
+           aria-label 烧死会残留旧语言（读屏用户听到上一门语言的「关闭」）。 */
+        h += '<button class="account-close" type="button" data-act="close-modal" data-i18n-title="account.close" aria-label="' + esc(t('account.close', '关闭')) + '">'
             + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">'
             + '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>';
         /* 左：品牌视觉区。标语走 i18n（account.auth_slogan），插画纯装饰 aria-hidden。 */
@@ -367,8 +450,8 @@
             + '<span class="account-brand-name">GWork</span></div>';
         /* 副标题（登录 GWork / 创建账号）已移除：品牌标与分段控件已表意，避免重复 */
         h += '<div class="account-tabs" data-mode="' + authMode + '">'
-            + '<button class="account-tab' + (authMode === 'login' ? ' active' : '') + '" type="button" data-act="tab-login">' + esc(t('account.sign_in', '登录')) + '</button>'
-            + '<button class="account-tab' + (authMode === 'register' ? ' active' : '') + '" type="button" data-act="tab-register">' + esc(t('account.sign_up', '注册')) + '</button>'
+            + '<button class="account-tab' + (authMode === 'login' ? ' active' : '') + '" type="button" data-act="tab-login" data-i18n="account.sign_in">' + esc(t('account.sign_in', '登录')) + '</button>'
+            + '<button class="account-tab' + (authMode === 'register' ? ' active' : '') + '" type="button" data-act="tab-register" data-i18n="account.sign_up">' + esc(t('account.sign_up', '注册')) + '</button>'
             + '</div>';
         h += '<div id="accountForm"></div>';
         h += '<div class="account-hint" id="' + HINT_MODAL + '"></div>';
@@ -419,21 +502,25 @@
     }
 
     /* 探测后台注册契约（email_verification 是否强制）。只更新邮箱标签文案，
-       绝不重建表单 —— 重建会清掉用户已输入的内容。探测失败保持降级文案。 */
+       绝不重建表单 —— 重建会清掉用户已输入的内容。探测失败保持「必填」：
+       只在线上后台明确关闭邮箱验证时才降级为可选。 */
     function probeRegisterConfig() {
         var i = ipc();
         if (!i || typeof i.authConfig !== 'function') return;
         i.authConfig().then(function (c) {
-            var req = !!(c && c.email_verification);
+            var req = !(c && c.email_verification === false);
             if (req === emailRequired) return;
             emailRequired = req;
             var lbl = modal ? modal.querySelector('label[for="accountEmail"]') : null;
             if (lbl) {
+                /* 【code review 修复】标签已挂 data-i18n 交给引擎重译，key 必须随探测结果
+                   同步切换，否则下次切语言引擎会按旧 key 把标签翻回去。 */
+                lbl.setAttribute('data-i18n', req ? 'account.email_required' : 'account.email');
                 lbl.textContent = req
                     ? t('account.email_required', '电子邮件（验证必需）')
                     : t('account.email', '邮箱（可选）');
             }
-        }, function () { /* 探测失败：保持降级文案，后台错误会原样回显 */ });
+        }, function () { /* 探测失败：沿用「邮箱+验证码必填」，后台错误会原样回显 */ });
     }
 
     function hideModal() {
@@ -445,20 +532,25 @@
         var form = document.getElementById('accountForm');
         if (!form) return;
         var h = '';
-        function field(id, label, type) {
-            h += '<div class="account-field"><label class="account-label" for="' + id + '">' + esc(label) + '</label>'
+        /* 【code review 修复】标签挂 data-i18n：切语言保持弹框打开时由引擎就地重译。
+           邮箱标签依赖 emailRequired（后台是否强制邮箱验证）在两个 key 间切换，
+           两个候选 key 都标在 data-i18n-email-* 上，由 refreshAuthLabels 按当前态选定
+           并同步 data-i18n —— 这样引擎的 document 级重译也走同一个 key。 */
+        function field(id, label, type, i18nKey) {
+            h += '<div class="account-field"><label class="account-label" for="' + id + '"'
+                + (i18nKey ? ' data-i18n="' + i18nKey + '"' : '') + '>' + esc(label) + '</label>'
                 + '<input class="account-input" id="' + id + '" type="' + type + '" autocomplete="off"></div>';
         }
-        field('accountUsername', t('account.username', '用户名'), 'text');
-        field('accountPassword', t('account.password', '密码'), 'password');
+        field('accountUsername', t('account.username', '用户名'), 'text', 'account.username');
+        field('accountPassword', t('account.password', '密码'), 'password', 'account.password');
         if (mode === 'register') {
-            field('accountPassword2', t('account.password_confirm', '确认密码'), 'password');
+            field('accountPassword2', t('account.password_confirm', '确认密码'), 'password', 'account.password_confirm');
             /* 邮箱在后台开启邮箱验证时是【验证必需】（admin Register 强制
-               email + verification_code），标签随探测结果切换；探测失败
-               降级为「可选」文案，后台的真实拒绝会原样回显。 */
+               email + verification_code），标签随探测结果切换；未探测到或
+               探测失败时一律按「验证必需」渲染，避免漏填验证码。 */
             field('accountEmail', emailRequired
                 ? t('account.email_required', '电子邮件（验证必需）')
-                : t('account.email', '邮箱（可选）'), 'email');
+                : t('account.email', '邮箱（可选）'), 'email', emailRequired ? 'account.email_required' : 'account.email');
             /* 验证码行：输入框 + 发送按钮。data-act 只挂在按钮上——
                delegate() 会沿祖先向上找 data-act，挂外层 div 会把点击
                输入框也误触发发送。 */
@@ -613,6 +705,7 @@
         backdrop.style.display = 'block';
         popover.style.display = 'block';
         position();
+        syncThemeWrap();
         if (entry) entry.setAttribute('aria-expanded', 'true');
     }
 
@@ -677,7 +770,62 @@
             if (prev !== state.signed_in) show();  // 登录态翻转：重建弹层骨架
             else refreshView();                    // 同态刷新：只更文本，不动表单
         }
+        /* 登录态翻转（侧栏登录成功 / 会话被服务端判死清理）统一在此派发事件：
+           官方模型源面板与聊天模型下拉都靠它重载。首帧（启动恢复回显）不派发，
+           避免每次开应用都白打一轮强制重取。 */
+        var flip = statusInitialized && prev !== state.signed_in;
+        statusInitialized = true;
         if (state.signed_in) refreshSelf();
+        if (flip) notifyAuthChanged();
+    }
+
+    /* 登录态变化广播：官方模型面板重载登录态与模型列表、聊天模型下拉补拉
+       /web/chat/models。接收方只做幂等重载，重复派发无副作用。 */
+    function notifyAuthChanged() {
+        try { $(document).trigger('gwork:auth-changed'); } catch (_) {}
+    }
+
+    /* 服务端登录态校验：本地 status() 只看本地 access token 过期时间，服务端
+       已撤销的会话（改密码 / 他端退出 / 绝对上限到期）在壳的 keeper 清理落地
+       前仍会显示「已登录」——侧栏假登录态的真因。
+
+       【必须走 authSelf，不能用 authRefresh】refresh() 对「access token 仍在
+       有效期内」直接本地短路返回（auth.rs REFRESH_LEAD_SECS 分支），根本不发
+       网络请求；而服务端撤销会话后本地 JWT 通常还有最长 15 分钟有效期，
+       authRefresh 校验恰好在这个假登录窗口里全程空转。authSelf →
+       authorized_get('/api/user/self') 每次都真发请求，服务端 terminal 判死
+       时壳已 mark_session_dead 清掉本地会话，回拉 authStatus 即同帧翻成
+       未登录；网络/限流类失败不动状态，等下一轮。顺带刷新余额/头像展示。 */
+    var VERIFY_MIN_INTERVAL_MS = 5 * 60 * 1000;
+    var lastVerifyAt = 0;
+    var verifying = false;
+
+    function verifyAgainstServer() {
+        var i = ipc();
+        if (!i || typeof i.authSelf !== 'function') return;
+        var nowMs = Date.now();
+        if (verifying || nowMs - lastVerifyAt < VERIFY_MIN_INTERVAL_MS) return;
+        lastVerifyAt = nowMs;
+        verifying = true;
+        i.authSelf().then(function (raw) {
+            verifying = false;
+            /* 会话被服务端认可：顺手把最新余额/头像刷进弹层（复用
+               refreshSelf 的解析纪律：只取 quota_display，不做客户端换算）。 */
+            var d = (raw && raw.data) ? raw.data : raw;
+            if (d && typeof d === 'object') {
+                if (typeof d.quota_display === 'string' && d.quota_display !== '') {
+                    state.balance = d.quota_display;
+                }
+                state.avatar_url = d.avatar_url || d.avatar || state.avatar_url;
+                renderCard();
+                if (isOpen()) refreshView();
+            }
+        }, function () {
+            verifying = false;
+            i.authStatus().then(applyStatus, function () {
+                // 状态也读不到：保留现状，下一轮轮询再试。
+            });
+        });
     }
 
     /* authSelf → invoke('auth_self') → authorized_get → parse_api_response
@@ -712,7 +860,13 @@
             applyStatus({ signed_in: false, username: '', display_name: '' });
             return Promise.resolve();
         }
-        return ipc().authStatus().then(applyStatus, function () {
+        return ipc().authStatus().then(function (s) {
+            applyStatus(s);
+            /* 本地说已登录才值得问服务端：借 authSelf 真发一次鉴权请求校验
+               会话是否仍被服务端认可（节流 5 分钟），terminal 时壳已清本地、
+               回拉即翻态。 */
+            if (s && s.signed_in) verifyAgainstServer();
+        }, function () {
             // 后台/模块暂不可用：保留上次状态，不把入口误显示成已登录。
         });
     }
@@ -759,7 +913,7 @@
             code = val('accountCode');
             /* 后台开启邮箱验证时 email + verification_code 是注册接口的硬契约
                （admin controller/user.go::Register），前端先拦一道，避免用户
-               空等一次往返；未探测到（null）时不拦，后台错误原样回显。 */
+               空等一次往返。emailRequired 默认 true，探测失败也保持必填。 */
             if (emailRequired === true) {
                 if (!email) {
                     setHint('modal', t('account.email_first', '请先填写邮箱地址'), 'error');
@@ -779,6 +933,9 @@
         call.then(function (s) {
             setBusy(false);
             authMode = 'login';
+            /* applyStatus 检测到登录态翻转会派发 gwork:auth-changed：
+               壳在 auth_login/auth_register 之后已把用户 key 与 /v1/models
+               写进内核进程内存，官方模型面板与聊天下拉据此重载。 */
             applyStatus(s);   // 内部会收起登录弹框
         }, function (e) {
             setBusy(false);
@@ -798,6 +955,8 @@
         i.authLogout().then(function (s) {
             setBusy(false);
             authMode = 'login';
+            /* applyStatus 的翻转派发会通知模型设置页回到「未登录」引导、
+               聊天下拉摘掉官方模型（内核已清掉官方凭据内存态）。 */
             applyStatus(s);
             /* 退出后弹层重建为未登录设置菜单（参考图语义：退出即回未登录态） */
             if (isOpen()) show();
@@ -809,8 +968,12 @@
 
     function errText(e) {
         if (!e) return t('account.failed', '操作失败');
-        if (typeof e === 'string') return e;
-        return String(e.message || e);
+        var raw = (typeof e === 'string') ? e : String(e.message || e);
+        /* 服务端错误码优先翻成本地化人话；映射不到就原样透出后台真因，
+           绝不退化成一句无信息量的「操作失败」，也绝不吞掉原始串。 */
+        var key = authErrorKey(raw);
+        if (key) return t(key, AUTH_ERROR_FALLBACK[key]);
+        return raw;
     }
 
     /* ---------- 初始化 ----------
@@ -820,19 +983,30 @@
         entry = document.getElementById('accountEntryBtn');
         if (!entry) return;
         entry.onclick = function () { isOpen() ? hide() : show(); };
+        window.addEventListener('resize', function () { if (isOpen()) { position(); syncThemeWrap(); } });
         document.addEventListener('keydown', function (e) {
             if (e.key !== 'Escape') return;
             /* 登录弹框优先：它盖在弹层之上 */
             if (isModalOpen()) hideModal();
             else if (isOpen()) hide();
         });
-        window.addEventListener('resize', function () { if (isOpen()) position(); });
         document.addEventListener('i18n:localeChanged', function () {
             renderCard();
-            /* 弹层/弹框内静态文案按新语言重建；正在打开时先收起，
-               避免输入到一半被清空。 */
-            if (isModalOpen()) hideModal();
-            if (isOpen()) { hide(); view = null; }
+            /* 弹层：文案已挂 data-i18n，由 i18n 引擎的 document 级重译统一刷新；
+               这里只负责【动态文本】（昵称/余额/默认「已登录」）与 aria-label，
+               并按新宽度重新定位。弹层【保持打开】，不再收起。
+               旧实现 hide() + view=null 的结果是：用户切回中文后弹层要么被关掉、
+               要么（view 未清时）带着旧语言文案直到登录态翻转 —— 即用户报障的
+               「切回中文这块没改回来」。 */
+            if (popover) {
+                popover.setAttribute('aria-label', t('account.entry', '登录'));
+                if (isOpen()) { refreshView(); position(); syncThemeWrap(); }
+            }
+            if (modal) modal.setAttribute('aria-label', t('account.entry', '登录'));
+            /* 登录弹框是表单：语言切换时输入内容按 lang 属性变化重建会清空用户
+               正在输入的内容，故仅在【未打开】时清掉缓存，下次打开按新语言渲染；
+               正打开时只刷新非输入类文案（标语/提交按钮/标签）。 */
+            if (isModalOpen()) refreshAuthLabels();
         });
         refreshStatus();
         setInterval(refreshStatus, 60000);

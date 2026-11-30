@@ -18,10 +18,9 @@
 					<view v-if="expanded" class="home__catcher" @click="onCollapse"></view>
 
 					<app-composer v-model="draft" :expanded="expanded" :model="model" :tag="attachTag"
-						:column-style="chatColumnStyle" :show-ws="true" :ws-label="workspace" :attachments="pendingAttachments"
+						:column-style="chatColumnStyle" :attachments="pendingAttachments"
 						input-id="home-composer-input" @expand="onExpand" @collapse="onCollapse" @send="onSend"
-						@open-model="openSheet('model')" @open-plus="openSheet('plus')"
-						@open-ws="openSheet('ws')" @remove-attach="onRemoveAttach"></app-composer>
+						@open-model="openSheet('model')" @open-plus="openSheet('plus')" @remove-attach="onRemoveAttach"></app-composer>
 				</view>
 
 				<view v-else class="home__chat">
@@ -45,10 +44,9 @@
 				<view v-if="expanded" class="home__catcher" @click="onCollapse"></view>
 
 				<app-composer v-model="draft" :expanded="expanded" :model="model" :tag="attachTag"
-					:column-style="chatColumnStyle" :show-ws="true" :ws-label="workspace" :attachments="pendingAttachments"
+					:column-style="chatColumnStyle" :attachments="pendingAttachments"
 					input-id="home-composer-input" @expand="onExpand" @collapse="onCollapse" @send="onSend"
-					@open-model="openSheet('model')" @open-plus="openSheet('plus')"
-					@open-ws="openSheet('ws')" @remove-attach="onRemoveAttach"></app-composer>
+					@open-model="openSheet('model')" @open-plus="openSheet('plus')" @remove-attach="onRemoveAttach"></app-composer>
 			</view>
 
 			<view v-else class="home__chat">
@@ -75,13 +73,9 @@
 		<app-model-sheet :visible="activeSheet === 'model'" :model="model" :think="think" :context="context"
 			@close="closeSheets" @change="onChangeModel"></app-model-sheet>
 
-		<app-plus-sheet :visible="activeSheet === 'plus'" :selected-skill="selectedSkill"
+		<app-plus-sheet :visible="activeSheet === 'plus'" :selected-skills="selectedSkills"
 			:connector-states="connectorStates" @close="closeSheets"
-			@select-skill="onSelectSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
-
-		<!-- 新对话的工作空间选择：未选择=对话，选中后本次新对话挂到对应空间 -->
-		<app-ws-sheet :visible="activeSheet === 'ws'" @close="closeSheets"
-			@select="onPickWorkspace"></app-ws-sheet>
+			@toggle-skill="onToggleSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
 	</view>
 </template>
 
@@ -91,12 +85,12 @@
 	import { i18n } from '@/locale/i18n.ts'
 	import { useTheme } from '@/hooks/useTheme'
 	import { useViewport, chatColumnStyle } from '@/hooks/useViewport'
-	import { useRunEnv, permissionLabel } from '@/hooks/useRunEnv'
+	import { useRunEnv } from '@/hooks/useRunEnv'
 	import { useConversations, inputWithinBudget } from '@/hooks/useConversations'
 	import { useWorkspaces } from '@/hooks/useWorkspaces'
 	import { useDevices } from '@/hooks/useDevices'
 	import { gworkSignedIn } from '@/utils/gwork-auth.ts'
-	import { onBackPress, onResize, onShow } from '@dcloudio/uni-app'
+	import { onBackPress, onLoad, onResize, onShow } from '@dcloudio/uni-app'
 	import { refreshViewport } from '@/hooks/useViewport'
 	import HomeHeader from './components/home-header.uvue'
 	import HomeHero from './components/home-hero.uvue'
@@ -104,13 +98,13 @@
 	import AppRunSheet from '@/components/app-run-sheet/app-run-sheet.uvue'
 	import AppModelSheet from '@/components/app-model-sheet/app-model-sheet.uvue'
 	import AppPlusSheet from '@/components/app-plus-sheet/app-plus-sheet.uvue'
-	import AppWsSheet from '@/components/app-ws-sheet/app-ws-sheet.uvue'
 	import AppChat from '@/components/app-chat/app-chat.uvue'
 	import AppConvDrawer from '@/components/app-conv-drawer/app-conv-drawer.uvue'
 	import { pickCamera, pickAlbum, pickFile, mergeAttachments } from '@/utils/attach-picker'
-	import type { ConnectorOption, PendingAttachment, SkillOption } from '@/data/app-data'
+	import type { PendingAttachment, WorkspaceOption } from '@/data/app-data'
 
-	type HomeSheetName = '' | 'run' | 'model' | 'plus' | 'ws'
+	type HomeSheetName = '' | 'run' | 'model' | 'plus'
+	const LOGIN_PAGE: string = '/pages/login/index'
 
 	const { themeClass } = useTheme()
 	const { isWide, sidebarWidth, safeLeft, drawerWidth } = useViewport()
@@ -124,7 +118,7 @@
 
 	const {
 		device, deviceOnline, workspace, permission,
-		model, think, context, selectedSkill, attachTag, connectorStates
+		model, think, context, selectedSkills, attachTag, connectorStates
 	} = env
 
 	const expanded: Ref<boolean> = ref<boolean>(false)
@@ -280,8 +274,25 @@
 	onResize((_e: OnResizeOptions): void => {
 		refreshViewport()
 	})
+	// 【2026-11-28 报障「首次安装未登录进来是对话页」】首页无登录守卫：
+	// pages.json 首项虽是登录页，但任何 reLaunch/系统恢复把 home 推到栈顶时，
+	// 未登录态照常渲染欢迎态+抽屉。这里 onLoad/onShow 双检：未登录一律回登录页。
+	// reLaunch 会销毁本页；同一 tick 内多次触发用 redirecting 去重。
+	let redirecting: boolean = false
+	function guardSignedIn(): void {
+		if (redirecting || gworkSignedIn().value) return
+		redirecting = true
+		uni.reLaunch({ url: LOGIN_PAGE })
+	}
+	onLoad((_q: OnLoadOptions): void => { guardSignedIn() })
 	onShow((): void => {
 		refreshViewport()
+		guardSignedIn()
+		// 【2026-11-28 报障「登录后侧栏不显示工作空间/对话列表，杀进程重开才有」】
+		// 兜底，不是已证实的病因：已登录 + 已选设备 + 会话仍空时补拉一次。注意 reLaunch
+		// 后本回调先于 fetchDevices 返回，此时 activeDeviceId 多半还是空串，对「首次安装
+		// 登录」这一步基本不起作用；它真正覆盖的是「回到前台时列表被清空」一类情形。
+		onSidebarWarmup()
 	})
 
 	// 系统返回手势/返回键：抽屉内嵌弹层 > 抽屉 > 页面弹层 > 聊天内嵌弹层 > 聊天态转出抽屉。
@@ -345,8 +356,11 @@
 	}
 
 	/** 新建会话（抽屉大按钮、详情页新建共用）：会话不预建、输入态复位，
-		工作空间复位回「对话」（未选择就是对话），发送时才真正建会话（见 onSend） */
-	function onNewChat(): void {
+	 *  发送时才真正建会话（见 onSend）。
+	 *  inheritRoot 非空 = 聊天态头部点「新建」：新任务沿用当前会话所属工作空间，
+	 *  用户不必每次手动切（旧实现一律复位回「对话」区）；
+	 *  抽屉大按钮 / 全局区会话仍复位回「对话」（未选择就是对话）。 */
+	function onNewChat(inheritRoot: string = ''): void {
 		closeDrawer()
 		inChat.value = false
 		draft.value = ''
@@ -354,6 +368,12 @@
 		// 新对话不带上一轮的待发送附件（欢迎态与聊天态各自持有，这里清欢迎态这份）
 		pendingAttachments.value = []
 		env.beginNewSession(true)
+		// beginNewSession(true) 已复位回全局区；仅在确有要沿用的项目 root 时覆盖回去。
+		// 必须先验清单：inheritRoot 来自历史会话归属，项目可能已被桌面端移除——
+		// applyWorkspace 对未知 root 会「信任并保持选中」，直接传会把新对话挂到幽灵根。
+		if (inheritRoot.length > 0 && useWorkspaces().projects.value.some((item: WorkspaceOption): boolean => item.root === inheritRoot)) {
+			env.setWorkspace(inheritRoot)
+		}
 	}
 
 	/** 侧栏工作区＋：新对话默认挂到该工作空间（beginNewSession 复位后再覆盖） */
@@ -362,10 +382,10 @@
 		env.setWorkspace(root)
 	}
 
-	/** 新对话输入区选工作空间：只影响本次新对话，发送时按当前选择建会话 */
-	function onPickWorkspace(root: string): void {
-		env.setWorkspace(root)
-		closeSheets()
+	/** 新对话选工作空间：入口在「任务运行设置」弹层的工作空间行（与设备/权限同一弹层，
+	 *  对齐 WorkBuddy）；只影响本次新对话，发送时按当前选择建会话。会话态由 lock-env 锁定。 */
+	function onUpdateWorkspace(name: string): void {
+		env.setWorkspace(name)
 	}
 
 	function onExpand(): void {
@@ -379,21 +399,21 @@
 	function onSend(text: string): void {
 		const content: string = text.trim()
 		if (content.length === 0 && pendingAttachments.value.length === 0) {
-			uni.showToast({ title: t('home.emptySend'), icon: 'none' })
+			console.warn('[index] ' + (t('home.emptySend')))
 			return
 		}
-		// 发送前置校验：未登录/无设备/设备离线先 toast 引导，不进入聊天态
+		// 发送前置校验：未登录/无设备/设备离线不进入聊天态（无 toast，静默拦截）
 		if (!gworkSignedIn().value) {
-			uni.showToast({ title: t('chat.loginRequired'), icon: 'none' })
+			console.warn('[index] ' + (t('chat.loginRequired')))
 			return
 		}
 		const devices = useDevices()
 		if (devices.activeDeviceId.value.length === 0) {
-			uni.showToast({ title: t('chat.deviceRequired'), icon: 'none' })
+			console.warn('[index] ' + (t('chat.deviceRequired')))
 			return
 		}
 		if (!devices.deviceOnline.value) {
-			uni.showToast({ title: t('chat.deviceOffline'), icon: 'none' })
+			console.warn('[index] ' + (t('chat.deviceOffline')))
 			return
 		}
 		const atts: PendingAttachment[] = pendingAttachments.value
@@ -422,29 +442,16 @@
 		inChat.value = true
 	}
 
-	function onSelectSkill(id: string): void {
-		// 再点同一技能=取消选择（桌面 chips 同口径）
-		const next: string = selectedSkill.value === id ? '' : id
-		selectedSkill.value = next
-		const found = env.skills.value.find((s: SkillOption): boolean => s.id === next)
-		attachTag.value = next.length > 0 ? t('home.skillTag', { name: found != null ? found.name : next }) : ''
-		closeSheets()
-		if (next.length > 0) {
-			uni.showToast({ title: t('home.skills.selected', { name: found != null ? found.name : next }), icon: 'none' })
-		}
+	/** 技能多选：点行切换（再点取消），弹层不关可连选；tag 由 hook 内 syncSkillTag 汇总。
+	 *  选择态由行内勾选 + 摘要行体现，不弹成功 toast（用户明令：选择类提示一律去掉） */
+	function onToggleSkill(id: string): void {
+		env.toggleSkill(id)
 	}
 
 	function onToggleConnector(id: string): void {
 		// 成功 toast 必须由提交结果驱动（onDone 仅在内核受理成功后回调）：
 		// 旧实现先弹「已开启」再异步提交，失败时用户被告知了一个没发生的状态
-		env.toggleConnector(id, (on: boolean): void => {
-			const found = env.connectors.value.find((c: ConnectorOption): boolean => c.id === id)
-			const label: string = found != null ? found.name : id
-			uni.showToast({
-				title: on ? t('home.connectors.on', { name: label }) : t('home.connectors.off', { name: label }),
-				icon: 'none'
-			})
-		})
+		env.toggleConnector(id)
 	}
 
 	/** 附件三入口：拍照/相册/文件 → 压缩 → base64 入待发送列（chips 展示，随下条消息发出）。
@@ -477,20 +484,26 @@
 		pendingAttachments.value = next
 	}
 
-	function onUpdateDevice(name: string, online: boolean): void {
-		env.setDevice(name, online)
-		uni.showToast({ title: t('home.device.switched', { name: name }), icon: 'none' })
+	/** 设备/权限：选中即生效，选择态由 env-bar 高亮体现，不弹「已切换」toast。
+	 *  工作空间走 onUpdateWorkspace（上方）。 */
+	/** 首页 onShow：已登录但侧栏仍空时补拉一次（兜底，见 onShow 注释）。
+	 *  refreshConversations 自带 listLoading 去重 + 登录/设备守卫，重复触发无副作用；
+	 *  设备清单尚未回来（activeDeviceId 为空）时由 useConversations 的 devices watch 接力。 */
+	function onSidebarWarmup(): void {
+		const devices = useDevices()
+		const { conversations, refresh } = useConversations()
+		if (gworkSignedIn().value && devices.activeDeviceId.value.length > 0 && conversations.value.length === 0) {
+			refresh()
+		}
 	}
 
-	function onUpdateWorkspace(name: string): void {
-		env.setWorkspace(name)
-		uni.showToast({ title: t('home.workspace.switched', { name: workspace.value }), icon: 'none' })
+	function onUpdateDevice(name: string, online: boolean): void {
+		env.setDevice(name, online)
 	}
 
 	function onUpdatePermission(name: string): void {
-		// 受理才提示；失败回滚与报错在 setPermission 内完成。展示名走 i18n（name 是协议码）
-		if (!env.setPermission(name)) return
-		uni.showToast({ title: t('home.permission.switched', { name: permissionLabel(name) }), icon: 'none' })
+		// 失败回滚与报错在 setPermission 内完成；展示名走 i18n（name 是协议码）
+		env.setPermission(name)
 	}
 
 	/** 选中即生效：弹层不再有「确认」，参数都是内核原始码，thinking/context 保持弹层打开可连选 */

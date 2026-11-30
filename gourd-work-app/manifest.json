@@ -2,8 +2,8 @@
 	"name": "GWork",
 	"appid": "__UNI__55E260E",
 	"description": "",
-	"versionName": "0.0.2",
-	"versionCode": "2",
+	"versionName": "0.0.9",
+	"versionCode": "9",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",
@@ -54,8 +54,13 @@
 			// 即便 --skipPrecheck 绕过，云端同样按 XML 注入 AndroidManifest，裸名会被静默忽略 → APK 缺 RECORD_AUDIO，
 			// 系统对未声明权限直接拒绝且不弹授权框，语音每次都报「麦克风不可用」。
 			// （位置也必须在 app-android.distribute.permissions 下，放 app-android 顶层同样被忽略）
+			// CAMERA：拍照附件链路（uni.chooseImage sourceType camera）依赖。不声明时部分 ROM 直接
+			// 返回「未获取权限」(1101005) 且不弹系统授权框——用户点拍照毫无反应。
+			// 只声明 CAMERA：不声明 READ_MEDIA_IMAGES / READ_EXTERNAL_STORAGE，相册走系统选择器
+			//（albumMode system，无需存储权限即可上架 Google Play）。
 			"permissions": [
-				"<uses-permission android:name=\"android.permission.RECORD_AUDIO\"/>"
+				"<uses-permission android:name=\"android.permission.RECORD_AUDIO\"/>",
+				"<uses-permission android:name=\"android.permission.CAMERA\"/>"
 			],
 			// 只打 64 位 ARM：2019 年后机型全是 arm64。
 			// 不显式声明时云打包默认带 armeabi-v7a 运行时（每 ABI 数 MB），是 APK 虚胖的来源之一

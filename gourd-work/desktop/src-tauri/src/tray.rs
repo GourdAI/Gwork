@@ -75,6 +75,8 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        // 回到前台：WebView2 内存档位恢复 NORMAL（隐藏时降到了 LOW）。
+        crate::webview_mem::on_shown(app);
     }
 }
 
@@ -86,6 +88,7 @@ fn toggle_main_window(app: &AppHandle) {
         let visible = win.is_visible().unwrap_or(false);
         if visible {
             let _ = win.hide();
+            crate::webview_mem::on_hidden(app);
         } else {
             show_main_window(app);
         }

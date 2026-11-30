@@ -85,6 +85,23 @@ gourdai-java/gourd-ai-tauri/.cache/
 .tmp-*
 .research
 
+# ── 一次性调试/探针/诊断产物（2026-11-29 清理）────────────────────────────
+# code review 期间生成的真机探针、CDP 驱动脚本、locale 修复脚本、测试输出快照，
+# 都是过程性残留，不属于产品代码。曾有 .probe-cr/ 9 个脚本、.tmp_fe.txt/.tmp_mcp.txt
+# 测试输出、根目录 review-*-probe.js 与误生成的 manifest.json 混入变更列表。
+*.probe.*
+*-probe.*
+**/.probe-cr/
+**/.probe-*/
+.tmp_*.txt
+/tmp_*.txt
+*.tmp.txt
+# 根目录 manifest.json 是 PowerShell 误生成（内容为字符串 Export-Csv），
+# 与 gourd-work-app/manifest.json（真实应用配置）无关，锚定根目录避免误伤
+/manifest.json
+# 根目录零散构建/测试日志（check-*.log、tsc.log 等已由 *.log 覆盖，此处显式声明意图）
+/*.log
+
 # ── 2026-10-26 模块迁移遗留：旧路径下的构建产物 ─────────────────────────────
 # 四个 Java 模块已迁入 gourdai-java/，但旧目录里仍残留构建产物
 # （gourd-ai-tauri/src-tauri/target 约 23.4 GB、node_modules、out、.cache、ui 等），

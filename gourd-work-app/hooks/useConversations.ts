@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 会话域模型的跨页面共享状态：会话列表、当前会话、消息、置顶。
  *
  * 真实链路（契约 .gwork/mobile-link/PROTOCOL.md §4）：列表/历史/发送/停止/改名/删除
@@ -16,7 +16,7 @@ import { i18n } from '@/locale/i18n.ts'
 import { fieldString, formatElapsed, formatBatchElapsed, formatMsgTime } from '@/utils/tools.ts'
 import { bareToolName, resolveToolLabel } from '@/utils/tool-presentation.ts'
 import { gworkSignedIn } from '@/utils/gwork-auth.ts'
-import { ensureConnected, request, kernelOk, onFrame, offFrame, onDeviceOffline, onLinkResumed } from '@/utils/gwork-link.ts'
+import { ensureConnected, request, kernelOk, onFrame, offFrame, onDeviceOffline, onLinkResumed, onSessionListChanged } from '@/utils/gwork-link.ts'
 import type { LinkFrame } from '@/utils/gwork-link.ts'
 import { useDevices } from '@/hooks/useDevices'
 import { useRunEnv, inheritSelectionToSession, skillPrefix } from '@/hooks/useRunEnv'
@@ -24,7 +24,7 @@ import type { ModelConfig } from '@/hooks/useRunEnv'
 import { useWorkspaces, setProjectRoots, clearWorkspaces } from '@/hooks/useWorkspaces'
 import { DEFAULT_WORKSPACE } from '@/data/app-data'
 import type { ApiBody } from '@/utils/request.ts'
-import type { AskAnswer, AskOption, AskQuestion, ChatBlock, ChatBlockKind, ChatBlockStatus, ChatFileChange, ChatMessage, ChatMsgStatus, Conversation, PendingAttachment, SkillOption, WorkspaceOption } from '@/data/app-data'
+import type { AskAnswer, AskOption, AskQuestion, AskRecordItem, BgTaskRow, ChatBlock, ChatBlockKind, ChatBlockStatus, ChatFileChange, ChatMessage, ChatMsgStatus, Conversation, PendingAttachment, WorkspaceOption } from '@/data/app-data'
 
 export type Conversations = {
 	conversations: Ref<Conversation[]>
@@ -41,6 +41,8 @@ export type Conversations = {
 	 *  受理后的异步失败（busy/网络）经 onFail 回调回填「当时实际发送的正文与附件」。 */
 	sendMessage: (id: string, text: string, ready?: Promise<void>, attachments?: PendingAttachment[], onFail?: (text: string, atts: PendingAttachment[]) => void) => boolean
 	stopMessage: (id: string) => void
+	/** 终止单个后台任务（面板行 🗑）：taskKey = bg-xxxx / 子代理 invocationId */
+	killBgTask: (id: string, taskKey: string) => void
 	/** 审批：同意/拒绝挂起中的 HITL（actionId 为空时按会话内最后一张待审批卡提交） */
 	approveHitl: (id: string, actionId: string, approved: boolean) => void
 	/** 问答：把整卡作答态一次性提交给内核 */
@@ -52,6 +54,8 @@ export type Conversations = {
 	/** 历史回放降级后重试：幂等清掉本次快照并重新走 replay 帧重建 */
 	retryHistory: (id: string) => void
 	toggleTurnCompact: (msg: ChatMessage) => void
+	/** 会话是否执行中（侧栏列表用，内核 replay.running 权威态；增删时响应式重算） */
+	isConversationRunning: (id: string) => boolean
 	listLoading: Ref<boolean>
 	listError: Ref<string>
 }
@@ -73,8 +77,50 @@ const loaded: Set<string> = new Set<string>()
  *  会各自清空 conv.messages、resetTurnState、replayFrom 全量回放并交错写同一数组，
  *  表现为「消息错乱 / 重复」。用 Promise 表在首个 await 之前占位即可幂等。 */
 const loadingMessages: Map<string, Promise<void>> = new Map<string, Promise<void>>()
-/** 进行中的会话（发送成功→done/error 之间），断线重连后据此 replay */
+/** 进行中的会话（发送成功→done/error 之间），断线重连后据此 replay。
+ *  Set 本身非响应式：侧栏「执行中」标识依赖 runningTick，所有增删必须经
+ *  markRunning/unmarkRunning/clearRunning（禁止直接 running.add/delete）。
+ *  【两种置位语义 · code review 2026-11-30】running 现在有两个来源：
+ *   - 仅展示：列表行 running=true（convFromSessionRow）——侧栏转圈，但没有帧处理器、
+ *     没有看门狗、没有游标。attached 集合【不含】它。
+ *   - 已接流：sendMessage / attachRemoteRun / user 帧自接管 / 作答复跑——登记了帧处理器、
+ *     武装了看门狗。attached 集合【含】它。
+ *  「是否已接流」必须查 attached，不能查 running——否则点开仅展示的会话时
+ *  probeRunning 的幂等守卫会把它当已在接流而空转返回，done 永远收不到、转圈不灭。 */
 const running: Set<string> = new Set<string>()
+const attached: Set<string> = new Set<string>()
+const runningTick: Ref<number> = ref<number>(0)
+
+function markRunning(id: string, isAttached: boolean = false): void {
+	if (isAttached) attached.add(id)
+	if (running.has(id)) return
+	running.add(id)
+	runningTick.value += 1
+}
+
+/** 会话是否已真正接流（帧处理器 + 看门狗 + 游标齐备）。 */
+function isAttached(id: string): boolean {
+	return attached.has(id)
+}
+
+function unmarkRunning(id: string): void {
+	attached.delete(id)
+	if (!running.delete(id)) return
+	runningTick.value += 1
+}
+
+function clearRunning(): void {
+	attached.clear()
+	if (running.size === 0) return
+	running.clear()
+	runningTick.value += 1
+}
+
+/** 会话是否执行中（侧栏列表用）；读 runningTick 以便 running 增删时重算 */
+function isConversationRunning(id: string): boolean {
+	runningTick.value
+	return running.has(id)
+}
 /** 已渲染/已裁决的插话键（sessionId:steerId）：实时帧 + replay 补帧/断线重叠回放会重复
  *  下发同一 steerId，不登记会重复建插话气泡（桌面 steerResolved 同语义）。
  *  【必须带会话前缀且随 rebuildHistory 清除】桌面在会话 LRU 淘汰/重建时清空
@@ -190,7 +236,7 @@ function emptyChatMessage(id: string, role: 'user' | 'ai', text: string, status:
 		id, role, text, meta: '', status, thinking,
 		blocks: [], summary: '', compactOpen: false,
 		counts: { tools: 0, reasons: 0, agents: 0, batches: 0, texts: 0 },
-		degradedNotice: '',
+		degradedNotice: '', bgPolling: false,
 		imageUrls: [],
 		steer
 	}
@@ -200,15 +246,19 @@ function emptyBlock(kind: ChatBlockKind, label: string, icon: string): ChatBlock
 	return {
 		id: nextBlockId(), kind, label, icon, args: '', preview: '', body: '',
 		status: 'loading', duration: '', startedAt: 0, failed: false,
-		// agent（子智能体徽章）与 error/retry/qa/notice/compacted 一样不随 Compact 折叠：
-		// 桌面徽章挂在气泡本体，不在 [data-turn-process] 容器内，收口后仍常驻；
-		// compacted 分隔线是轮次边界标记（PC KEEP_VISIBLE 白名单），折叠后仍应可见
-		process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent' && kind !== 'compacted',
+		// agent（子智能体徽章）与 error/retry/qa/notice 一样不随 Compact 折叠：
+		// 桌面徽章挂在气泡本体，不在 [data-turn-process] 容器内，收口后仍常驻。
+		// 【2026-11-28 用户报障「压缩提示应在对应批次里，而不是和正文同级」】
+		// compacted 分隔线已改判过程行（PC PROCESS_SELECTOR 同口径）：process=true，
+		// 随批次收口折叠、随整轮 Compact 收起，展开后按原时序位置露出
+		process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent' && kind !== 'bgtask',
+		// 后台任务面板是时序锚点（PC 面板块落在触发帧位置、不提升不回填）：像 agent 徽章
+		// 一样常驻，不进批次成员、不随 Compact 连坐隐藏——轮结束后用户仍能看到「已完成」。
 		batchId: '', batchCount: 0, batchCollapsed: false, agentName: '', actionId: '',
 		interact: '', questions: [], answers: [], submitting: false, submitError: '',
-		command: '', resolvedText: '', changes: [], changesOpen: false, rowOpen: false,
+		command: '', resolvedText: '', resolvedItems: [], changes: [], changesOpen: false, rowOpen: false,
 		bareTool: '', fileName: '', diffAdd: '', diffDel: '', thoughtTime: '', compactDetail: '',
-		diffRaw: '', oldRaw: '', newRaw: '', commandRaw: '', todosRaw: ''
+		diffRaw: '', oldRaw: '', newRaw: '', commandRaw: '', todosRaw: '', bgTasks: []
 	}
 }
 
@@ -308,6 +358,13 @@ function ensureProcessBatch(conv: Conversation, label: string): void {
  *  → ensureProcessBatch 早退，新过程成员挂到已收口盖子 id 下被折叠永久隐藏。 */
 function closeBatch(conv: Conversation, failed: boolean): void {
 	const state: TurnState = turnStateOf(conv.id)
+	/* 【报错/停止轮的后台任务行】failed=true 只来自 error 分支与手动停止：run 已终止，
+	   子 token 随父 cancel 传播，但内核不再补 agent_end 配对帧——面板行会永远停在
+	   「已运行 Ns」+ 可点 🗑（点了必 not_found）。就地定格为 reject（文案「任务已结束」，
+	   不谎称「已完成」：bash 后台命令在父 run 结束后可能仍在跑，只是本会话不再追踪）。
+	   done 轮不走这里：后台 bash / 子代理在轮结束后仍可能真在跑，等 bg_done / agent_end 收口。
+	   放在最前（含「无盖子早退」路径）：定格不依赖是否有 loading 盖子。 */
+	if (failed) settleBgTasksOnStop(conv)
 	const msg: ChatMessage | null = lastAiMessage(conv)
 	if (msg == null) {
 		state.batchOpen = false
@@ -407,7 +464,6 @@ function settleOrphanLids(conv: Conversation): void {
  *    但停止/挂起终态（endStatus !== 'done'）且无正文时返回 null。
  *  所有调用方都是终态（done/error/stopped/suspended/回放收口），故按 ended:true 处理。 */
 function compactTurn(msg: ChatMessage, state: TurnState, elapsed: number, status: 'done' | 'stopped' | 'suspended'): void {
-	let fatal: boolean = false
 	// noFinal 判定必须看到完整正文：先落账在途合帧缓冲（否则慢流收尾时
 	// msg.text 还差最后 120ms 的 delta，「无正文」误判会吞掉整轮 Compact）
 	textBufs.forEach((buf: TextBuf, id: string): void => {
@@ -420,17 +476,27 @@ function compactTurn(msg: ChatMessage, state: TurnState, elapsed: number, status
 		const conv: Conversation = conversations.value[ci]
 		if (conv.messages.indexOf(msg) >= 0) { promoteLastTextSegment(conv, msg); break }
 	}
-	msg.blocks.forEach((item: ChatBlock): void => {
-		if (item.kind === 'error') fatal = true
-	})
+	// 【code review 收敛】fatal 判定与 promoteLastTextSegment / fillMissingFinalText 的
+	// 错误锚点共用 hasFatalBlock：三处口径同源，日后改 promote 顺序不会悄悄破坏。
+	const fatal: boolean = hasFatalBlock(msg)
 	const noFinal: boolean = msg.text.trim().length === 0
+	// 轮收口即等待结束：bg_polling waiting:false 成对帧若丢在收口之后，提示行不得残留
+	msg.bgPolling = false
 	// 失败证据轮 / 无正文的停止或挂起轮：不生成整轮折叠（错误块本身常驻可见）
 	if (fatal || (noFinal && status !== 'done')) {
 		msg.summary = ''
 		msg.compactOpen = true
 		return
 	}
-	msg.counts = { tools: state.tools, reasons: state.reasons, agents: state.agents, batches: state.batches, texts: state.texts }
+	/* texts 按 blocks 真实计数：state.texts 是「经 closeTextSegment 收口」的累加器，
+	 * 问答续跑翻回 processing 时被清零，而卡前正文段此后【留在原位不再经历收口】
+	 * （锚点判定不提升 + 还原去重不重插）→ 永远计不回来。过程区里 kind='text' 的段
+	 * 数就是用户能看到的段数，直接数（与 fillMissingFinalText 重算 Compact 同口径）。 */
+	let textSegs: number = 0
+	msg.blocks.forEach((item: ChatBlock): void => {
+		if (item.kind === 'text' && hasVisibleContent(item.body)) textSegs += 1
+	})
+	msg.counts = { tools: state.tools, reasons: state.reasons, agents: state.agents, batches: state.batches, texts: textSegs }
 	// 摘要头只留「状态词 + 耗时」（如「已完成 12s」）；分类计数不再拼长文本——
 	// 窄屏下「已完成 · 102 次工具调用 · …」必然折行且与展开过程区叠字（用户报障遮挡），
 	// 改为气泡层按 counts 渲染「图标+数字」紧凑 chips（长按 chip 弹 chat.turn.* 全文案 toast）。
@@ -661,6 +727,228 @@ function resolvedAnswersText(frame: LinkFrame): string {
 	return parts.join(' / ')
 }
 
+/* ---------------- 问答记录整形（PC app-message.js questionOptionView /
+   formatQuestionAnswerForRecord 同构 · 2026-11-28 用户报障「移动端问答卡显示与
+   PC 不一致」）----------------
+
+   取证（PC 注释）：419 个选项里 90% 是「标题：解释」整段塞在 label 里，中位 40 字、
+   p90 111。原样上屏 = 一屏长段落，记录卡「选了什么」根本扫不出来。整形只作用于
+   展示：出站答案与选中判定一律用原始 label，答案协议零改动。 */
+
+/** 标题长度区间（码点）。下限 2：取证里「方案A」只有 3 字却是有意义的标题。 */
+const ASK_LABEL_TITLE_MIN = 2
+const ASK_LABEL_TITLE_MAX = 24
+/** 候选分隔符：逗号/分号刻意不入表（常出现在标题内部，按它劈会把标题切碎）。 */
+const ASK_LABEL_SEPARATORS: string[] = ['：', ':', '｜', '|', '——', '—', ' - ']
+
+/** 码点长度（CJK 一字一计）。UTS 无 Array.from 可选链兜底，按码点循环更稳。 */
+function askTextLen(text: string): number {
+	let n: number = 0
+	for (let i = 0; i < text.length; i++) {
+		const code: number = text.charCodeAt(i)
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) i += 1
+		n += 1
+	}
+	return n
+}
+
+/** 码点截取前 n 个字符（代理对不劈开）。 */
+function askCodePointSlice(text: string, n: number): string {
+	let out: string = ''
+	let count: number = 0
+	for (let i = 0; i < text.length; i++) {
+		if (count >= n) break
+		const code: number = text.charCodeAt(i)
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+			out += text.charAt(i) + text.charAt(i + 1)
+			i += 1
+		} else {
+			out += text.charAt(i)
+		}
+		count += 1
+	}
+	return out
+}
+
+/** 把「标题：解释」形态的长 label 拆成短标题 + 说明：取最靠前且标题落在
+ *  2~24 码点的分隔点。找不到合格分隔点整段作标题（短 label 不需要拆）。 */
+function splitAskLabel(label: string): AskRecordItem {
+	const text: string = label == null ? '' : label
+	let bestAt: number = -1
+	let bestSepLen: number = 0
+	for (let i = 0; i < ASK_LABEL_SEPARATORS.length; i++) {
+		const sep: string = ASK_LABEL_SEPARATORS[i]
+		const at: number = text.indexOf(sep)
+		if (at <= 0) continue
+		const headLen: number = askTextLen(text.substring(0, at))
+		if (headLen < ASK_LABEL_TITLE_MIN || headLen > ASK_LABEL_TITLE_MAX) continue
+		if (bestAt < 0 || at < bestAt) { bestAt = at; bestSepLen = sep.length }
+	}
+	if (bestAt < 0) return { header: '', title: text, desc: '', supplement: '', skipped: false, custom: false } as AskRecordItem
+	// 说明开头紧跟的破折号/空白（「标题：—— 说明」）一并吃掉
+	let desc: string = text.substring(bestAt + bestSepLen)
+	while (desc.length > 0) {
+		const c: string = desc.charAt(0)
+		if (c === ' ' || c === '\t' || c === '\n' || c === '-' || c === '—' || c === '–') desc = desc.substring(1)
+		else break
+	}
+	return { header: '', title: text.substring(0, bestAt), desc: desc, supplement: '', skipped: false, custom: false } as AskRecordItem
+}
+
+/** 剥标题自带的推荐字样（配合推荐胶囊去重；recommended 为真才剥）。
+ *  只认「推荐/推薦/recommended/rec」，不认「建议」（常是正文语义）。 */
+function stripAskRecoWord(title: string): string {
+	const raw: string = title == null ? '' : title
+	let out: string = raw.trim()
+	// 剥前导：[(【(]? 推荐 [)】)]? 及其后分隔符
+	const leadWords: string[] = ['推荐', '推薦', 'recommended', 'Recommended', 'RECOMMENDED']
+	let changed: boolean = true
+	while (changed) {
+		changed = false
+		out = out.replace(/^[\s|｜·•\-\u2014\u2013]+/, '')
+		let matched: boolean = false
+		for (let i = 0; i < leadWords.length; i++) {
+			const w: string = leadWords[i]
+			if (out.indexOf(w) !== 0) continue
+			let rest: string = out.substring(w.length)
+			rest = rest.replace(/^[\s)）\]】]*[\s:：|｜·•\-\u2014\u2013]*/, '')
+			out = rest
+			matched = true
+			break
+		}
+		if (matched) changed = true
+	}
+	// 剥结尾：分隔符 推荐括号形态（「B｜推荐」「…（推荐）」）
+	out = out.replace(/[\s,，、|｜·•\-\u2014\u2013]*[(\[【（]?\s*(推荐|推薦|recommended|rec(?![a-zA-Z]))\s*[)\]】）]?[\s.。!！?？]*$/i, '')
+	out = out.replace(/[\s:：|｜·•\-\u2014\u2013]+$/, '')
+	out = out.trim()
+	return out.length > 0 ? out : raw.trim()
+}
+
+/** 选项展示视图（PC questionOptionView）：模型给了 description 直接采用、绝不改 label；
+ *  否则按分隔符兜底拆分。返回 title = 答案主文本，desc = 说明。 */
+function askOptionTitleDesc(option: AskOption): AskRecordItem {
+	const label: string = option.label == null ? '' : option.label
+	const desc: string = option.description == null ? '' : option.description.trim()
+	let title: string = label
+	let detail: string = desc
+	if (detail.length === 0) {
+		const split: AskRecordItem = splitAskLabel(label)
+		title = split.title
+		detail = split.desc
+	}
+	if (option.recommended) {
+		title = stripAskRecoWord(title)
+		// 剥推荐字样把标题剥塌（「B｜推荐：…」→「B」）：真正的标题在说明第一句里
+		if (askTextLen(title) < ASK_LABEL_TITLE_MIN && detail.length > 0) {
+			const dot: number = detail.search(/[。．.！!？?；;\n]/)
+			if (dot > 0) {
+				const head: string = detail.substring(0, dot).replace(/[。．.！!？?；;\n]+$/, '').trim()
+				if (askTextLen(head) >= ASK_LABEL_TITLE_MIN) {
+					title = head
+					detail = detail.substring(dot + 1).trim()
+				}
+			}
+		}
+		// 说明末尾括号形态的推荐字样也要剥（推荐由胶囊统一表达一次）
+		const trimmed: string = detail.replace(/[\s,，、]*[(\[【（]\s*(推荐|推薦|recommended|rec(?![a-zA-Z]))\s*[)\]】）][\s.。!！?？]*$/i, '')
+		if (trimmed.trim().length > 0) detail = trimmed.trim()
+	}
+	return { header: '', title: title, desc: detail, supplement: '', skipped: false, custom: false } as AskRecordItem
+}
+
+/** 把一条答案整形为记录展示视图（PC formatQuestionAnswerForRecord）。
+ *  ① 点选 → 反查选项取短标题+说明，补充单独拎出；② 自定义 → 原样；
+ *  反查不到退回原文，绝不丢信息。 */
+function askRecordItemOf(question: AskQuestion | null, answerItem: ApiBody): AskRecordItem {
+	const text: string = fieldString(answerItem, 'text')
+	if (answerItem['skipped'] === true || text.trim().length === 0) {
+		return { header: '', title: '', desc: '', supplement: '', skipped: true, custom: false } as AskRecordItem
+	}
+	if (question == null) {
+		return { header: '', title: text, desc: '', supplement: '', skipped: false, custom: true } as AskRecordItem
+	}
+	const opts: AskOption[] = question.options
+	// 多选：texts 逐项反查短标题（无 texts 的旧帧回退按「、」拆 text），直接排成一串
+	if (question.multiSelect) {
+		let parts: string[] = []
+		const textsRaw = answerItem['texts']
+		if (Array.isArray(textsRaw)) {
+			const rows = textsRaw as any[]
+			for (let i = 0; i < rows.length; i++) {
+				const s: string = rows[i] == null ? '' : String(rows[i])
+				if (s.length > 0) parts.push(s)
+			}
+		} else {
+			parts = text.split('、')
+		}
+		const titles: string[] = []
+		for (let i = 0; i < parts.length; i++) {
+			const part: string = parts[i]
+			if (part.length === 0) continue
+			let title: string = part
+			for (let j = 0; j < opts.length; j++) {
+				if (opts[j].label.length > 0 && opts[j].label === part) { title = askOptionTitleDesc(opts[j]).title; break }
+			}
+			titles.push(title)
+		}
+		return { header: '', title: titles.join('、'), desc: '', supplement: '', skipped: false, custom: false } as AskRecordItem
+	}
+	const supPrefix: string = '（补充：'
+	for (let i = 0; i < opts.length; i++) {
+		const label: string = opts[i].label
+		if (label.length === 0) continue
+		let supplement: string = ''
+		if (text === label) {
+			supplement = ''
+		} else if (text.indexOf(label + supPrefix) === 0 && text.charAt(text.length - 1) === '）') {
+			supplement = text.substring(label.length + supPrefix.length, text.length - 1)
+		} else {
+			continue
+		}
+		const view: AskRecordItem = askOptionTitleDesc(opts[i])
+		return { header: '', title: view.title, desc: view.desc, supplement: supplement, skipped: false, custom: false } as AskRecordItem
+	}
+	return { header: '', title: text, desc: '', supplement: '', skipped: false, custom: true } as AskRecordItem
+}
+
+/** 从 question_answered 帧 + 卡上题面生成记录行（题面只在卡上：帧里只有 answers，
+ *  PC 同款从 _questionState 取）。帧缺题面时只渲染答案（宁可少题面，不可张冠李戴）。 */
+function askRecordItemsOf(block: ChatBlock, frame: LinkFrame): AskRecordItem[] {
+	const answers = frameArgs(frame)['answers']
+	if (!Array.isArray(answers)) return []
+	const rows = answers as ApiBody[]
+	const out: AskRecordItem[] = []
+	for (let i = 0; i < rows.length; i++) {
+		const row = rows[i]
+		if (row == null || typeof row !== 'object') continue
+		const item: ApiBody = row as ApiBody
+		const idxRaw = item['index']
+		const idx: number = typeof idxRaw === 'number' ? idxRaw as number : i
+		const q: AskQuestion | null = idx >= 0 && idx < block.questions.length ? block.questions[idx] : null
+		const rec: AskRecordItem = askRecordItemOf(q, item)
+		rec.header = q != null ? q.header : ''
+		out.push(rec)
+	}
+	return out
+}
+
+/** 本地提交成功后的记录行：直接从作答态生成（帧到达时会覆写成权威值）。 */
+function askRecordItemsFromAnswers(block: ChatBlock): AskRecordItem[] {
+	const out: AskRecordItem[] = []
+	for (let i = 0; i < block.answers.length; i++) {
+		const a: AskAnswer = block.answers[i]
+		const q: AskQuestion | null = i < block.questions.length ? block.questions[i] : null
+		const rec: AskRecordItem = askRecordItemOf(q, {
+			index: i, text: a.text, skipped: a.skipped, custom: a.custom,
+			texts: a.selectedLabels.length > 0 && q != null && q.multiSelect ? a.selectedLabels.concat(a.supplement.trim().length > 0 ? [a.supplement] : []) : undefined
+		} as ApiBody)
+		rec.header = q != null ? q.header : ''
+		out.push(rec)
+	}
+	return out
+}
+
 function agentNameOf(frame: LinkFrame): string {
 	const name = fieldString(frameArgs(frame), 'agentName')
 	return name.length > 0 ? name : fieldString(frame, 'toolName')
@@ -672,6 +960,117 @@ function agentKeyOf(frame: LinkFrame): string {
 	const name = agentNameOf(frame)
 	if (name.length === 0) return ''
 	return 'agent:' + name + ':' + agentArgDesc(frame)
+}
+
+/* ---------------- 后台任务面板（PC WorkBuddy 风格 · 2026-11-30）----------------
+ * 内核帧契约（transient 不落盘、无 phase）：
+ *   bg_running  {toolName:'bash', text:<command>, actionId, args:{bgKey, command, status}}
+ *   bg_done     {toolName:'bash', args:{bgKey, exitCode}} —— 后台命令【真正】退出时发（codereview P1-1）
+ *   bg_polling  {actionId, args:{tokens, waiting}} —— await_tasks / bash_output 的等待起止
+ *   agent_start {args:{background:true, invocationId, bgKey}} / agent_end {args:{background}} —— 后台子代理
+ * 面板块 kind=bgtask 落在【触发它的帧位置】（时序锚点，禁提升/回填），一轮只建一块，
+ * 后续任务追加为块内行；bash 行【只】由 bg_done 按 args.bgKey 收口（exitCode≠0 → reject），
+ * 【绝不】认 action_end(toolName=bash)：那个 action_end 代表「bash 工具调用返回」，紧跟
+ * bg_running 就到，不是命令跑完（旧实现据此收口 → 行一启动就「已完成」并 3 秒后消失）。
+ * 子代理行由 agent_end(args.background) 收口。kill 走 POST /web/chat/bg/kill（同 interrupt
+ * 的内核中转通道），taskKey = bgKey / args.bgKey。 */
+
+/** 轮询类工具（await_tasks / bash_output）：不渲染为工具卡/工具块。
+ *  PC 侧同样短路：它们的「等待」语义由 bg_polling 驱动提示行「正在读取任务输出」，
+ *  单独出一张工具卡只是噪音。禁止加入工具块渲染白名单（verify:fixes 静态锁）。 */
+const POLLING_TOOLS: string[] = ['await_tasks', 'bash_output']
+
+function isPollingTool(toolName: string, toolTitle: string): boolean {
+	return POLLING_TOOLS.indexOf(bareToolName(toolName, toolTitle)) >= 0
+}
+
+/** 工具骨架/收口帧（action_*）且工具是轮询类：这类帧不得开批次盖子（见 POLLING_TOOLS） */
+function isPollingFrame(kind: string, frame: LinkFrame): boolean {
+	if (kind !== 'action_draft' && kind !== 'action_start' && kind !== 'action_args' && kind !== 'action_end') return false
+	return isPollingTool(fieldString(frame, 'toolName'), fieldString(frame, 'toolTitle'))
+}
+
+/** 尾条内的后台任务面板块（只认最后一条 AI 消息，与 blockOf 同口径不跨轮） */
+function bgPanelOf(conv: Conversation): ChatBlock | null {
+	const tail: ChatMessage | null = lastAiMessage(conv)
+	if (tail == null) return null
+	for (let i = tail.blocks.length - 1; i >= 0; i--) {
+		const item: ChatBlock = tail.blocks[i]
+		if (item.kind === 'bgtask') return item
+	}
+	return null
+}
+
+/** bg_running / 后台 agent_start：保证面板存在（一轮一块，位置 = 首个任务帧），追加/复用行 */
+function ensureBgTask(conv: Conversation, row: BgTaskRow): void {
+	let panel: ChatBlock | null = bgPanelOf(conv)
+	if (panel == null) {
+		panel = ensureBlock(conv, 'bgtask:' + nextBlockId(), 'bgtask', '', 'bars')
+		// 面板是常驻锚点：不挂当前批次 id，避免被 closeBatch 连坐折叠 / 被算进成员数
+		panel.batchId = ''
+	}
+	const tasks: BgTaskRow[] = panel.bgTasks
+	for (let i = 0; i < tasks.length; i++) {
+		if (tasks[i].key === row.key) {
+			// 同 key 重发（重连补帧）：只刷新描述，不重置计时与状态
+			if (row.desc.length > 0) tasks[i].desc = row.desc
+			if (row.name.length > 0) tasks[i].name = row.name
+			return
+		}
+	}
+	panel.bgTasks.push(row)
+}
+
+/** 后台命令真正退出：bg_done{args:{bgKey, exitCode}} 按 key=bgKey 收口 bash 行。
+ *  exitCode≠0 → reject；exitCode=0 → done。未知 bgKey 不建行（回放态 / 旧内核无 bg_running）。
+ *  已 killed（本端 kill 成功）的行不得覆盖：内核 cancel 后紧跟 bg_done(exitCode=-1)。 */
+function settleBgDone(conv: Conversation, bgKey: string, exitCode: number): void {
+	if (bgKey.length === 0) return
+	const panel: ChatBlock | null = bgPanelOf(conv)
+	if (panel == null) return
+	const tasks: BgTaskRow[] = panel.bgTasks
+	for (let i = 0; i < tasks.length; i++) {
+		const row: BgTaskRow = tasks[i]
+		if (row.key !== bgKey || row.status !== 'loading') continue
+		if (row.killed) continue
+		row.status = exitCode === 0 ? 'done' : 'reject'
+		row.endedAt = Date.now()
+		row.killing = false
+	}
+}
+
+/** 子代理行收口：agent_end(args.background) 按 invocationId 配对。
+ *  【codereview P2-3】被 kill 的行保持「已终止」：内核 cancel → 子代理循环退出 →
+ *  agent_end(success:false) 紧随其后，不得把 killed 行改写成 done。 */
+function settleBgAgentEnd(conv: Conversation, invocationId: string, failed: boolean): void {
+	if (invocationId.length === 0) return
+	const panel: ChatBlock | null = bgPanelOf(conv)
+	if (panel == null) return
+	const tasks: BgTaskRow[] = panel.bgTasks
+	for (let i = 0; i < tasks.length; i++) {
+		const row: BgTaskRow = tasks[i]
+		if (row.status !== 'loading' || row.invocationId !== invocationId) continue
+		if (row.killed) continue
+		row.status = failed ? 'reject' : 'done'
+		row.endedAt = Date.now()
+		row.killing = false
+	}
+}
+
+/** 报错/停止轮：全部仍 loading 的后台任务行定格 reject（见 closeBatch 注释） */
+function settleBgTasksOnStop(conv: Conversation): void {
+	const msg: ChatMessage | null = lastAiMessage(conv)
+	if (msg == null) return
+	msg.blocks.forEach((item: ChatBlock): void => {
+		if (item.kind !== 'bgtask') return
+		item.bgTasks.forEach((row: BgTaskRow): void => {
+			if (row.status !== 'loading') return
+			row.status = 'reject'
+			row.endedAt = Date.now()
+			row.killing = false
+		})
+	})
+	msg.bgPolling = false
 }
 
 /** 归属 key 不能靠拼 desc 精确命中（Java agentDesc / Rust description 不同，且 text 帧
@@ -836,6 +1235,19 @@ function hasVisibleContent(body: string): boolean {
 	return s.length > 0
 }
 
+/** 轮内是否含错误块（PC FATAL_SELECTOR .chunk-error 命中同义）。三个消费点共用：
+ *  - compactTurn：fatal 轮不生成整轮 Compact 摘要，过程区展开、错误常驻；
+ *  - promoteLastTextSegment / fillMissingFinalText 的时序锚点扫描；
+ *  - app-chat-bubble 的 changesBlocks：报错轮变更卡不钉尾（PC 报错轮纯时序）。
+ *  注意 compactTurn 必须在 promoteLastTextSegment 【之后】调用本函数（promote 会 splice
+ *  blocks，但从不移除 error 块，故顺序对 fatal 判定无影响）。 */
+function hasFatalBlock(msg: ChatMessage): boolean {
+	for (let i = 0; i < msg.blocks.length; i++) {
+		if (msg.blocks[i].kind === 'error') return true
+	}
+	return false
+}
+
 /** 轮收口：把最后一段正文提升为 msg.text 最终正文（桌面 classifyChildren 的
  *  「最后一个非空 .md-content = final」同款）。之前的段留在过程区（process=true）。
  *  必须在 compactTurn 读 msg.text 判 noFinal 之前调用。 */
@@ -843,6 +1255,8 @@ function promoteLastTextSegment(conv: Conversation, msg: ChatMessage): void {
 	flushTextBuf(conv.id)
 	const state: TurnState = turnStateOf(conv.id)
 	state.textKey = ''
+	// 错误块即整轮锚点（与下方逐块扫描互为兜底；fillMissingFinalText 同口径）
+	if (hasFatalBlock(msg)) return
 	let lastIdx: number = -1
 	for (let i = msg.blocks.length - 1; i >= 0; i--) {
 		const item: ChatBlock = msg.blocks[i]
@@ -850,6 +1264,26 @@ function promoteLastTextSegment(conv: Conversation, msg: ChatMessage): void {
 		// （解析器整段剥离）：若被提升为 msg.text，气泡只剩「已完成」而过程区里
 		// 真正的回答被 Compact 藏起来（用户看到空回答）。跳过无可见内容的段。
 		if (item.kind === 'text' && hasVisibleContent(item.body)) { lastIdx = i; break }
+		/* 【2026-11-28 用户报障「问答卡会在上个正文上面」】时序锚点：最后一段正文
+		 * 之后若还有交互卡（待答/已答/审批），这段正文是「卡【前】的回答」，不是本轮
+		 * 最终正文。模板里 msg.text 恒渲染在过程区之后、交互卡 process=false 常驻在
+		 * 过程区——提升它就必然画成「卡 → 正文」（真实帧序是正文 → 卡）。
+		 * 挂起收口 / 续跑段无新正文 / 历史回放三条路径都会命中。
+		 * 不提升：留在过程区按原时序渲染（与 PC 同一气泡内按锚点分段一致）；
+		 * 续跑段若在卡后产出新正文，done 时它才是最后一个 text 段、照常提升。
+		 * 注意：只看「最后一个 text 段之后」有没有卡，卡后的正文不受影响。
+		 * 【错误块同为锚点 · 2026-11-28 用户报障「报错后移动端显示的消息顺序和
+		 * PC 端不一致」】PC classifyChildren 对 FATAL_SELECTOR（.chunk-error）命中
+		 * 直接返回 null → compactBubble 不做任何重排：报错轮【纯按 DOM 时序】展示
+		 * （用户 PC 截图：正文 → 执行工具 2 次 → 错误，错误恒在最后）。移动端模板把
+		 * msg.text 恒画在过程区之后，旧实现错误块 interact 为空不拦截 → 仍把错误
+		 * 【之前】的最后一段正文提升为 msg.text → 画成「错误 → 正文」（用户手机截图
+		 * 形态），与 PC 颠倒。修复：错误之后不再有最终正文（内核 error 即 run 终止，
+		 * 其后不可能再有 text 帧），不提升、msg.text 留空，正文段留在过程区原时序位。
+		 * 【code review 收敛】错误锚点升级为函数入口的 hasFatalBlock 整轮守卫（PC 命中
+		 * 任意 .chunk-error 即 null，不限尾段之后），fillMissingFinalText / compactTurn /
+		 * 模板 changesBlocks 同源复用。 */
+		if (item.interact.length > 0) return
 	}
 	if (lastIdx < 0) return
 	const last: ChatBlock = msg.blocks[lastIdx]
@@ -952,14 +1386,42 @@ function appendOwnedText(conv: Conversation, kind: ChatBlockKind, label: string,
 let watching: boolean = false
 /** 列表刷新代际：设备切换/登出后旧响应不得回写 */
 let refreshGen: number = 0
+/** 列表变更提示节流：内核一次操作可能连发多帧（新建→改名、批量删除），
+ *  每帧都重拉会把 N 个 root 的列表请求叠加到同一条中转 WS 上。
+ *  窗口内的后续提示只登记 pending，不重复起拉。 */
+let listHintTimer: number = 0
+let listHintPending: boolean = false
+const LIST_HINT_DEBOUNCE_MS: number = 400
+
+/** 收到内核「列表已变更」提示：去抖后重拉。refreshConversations 的 loading
+ *  去重是「丢弃」而不是「延后」——若提示恰逢一次在途拉取（切设备/链路恢复后
+ *  几秒内电脑新建任务），直接调它会被吞掉，本次变更就丢了（用户看到的
+ *  仍是旧快照）。所以在途时不调用、只留 pending，由 refreshConversations
+ *  收尾时统一补拉；非在途才真正发起。 */
+function onListChangedHint(): void {
+	if (!gworkSignedIn().value) return
+	if (useDevices().activeDeviceId.value.length === 0) return
+	listHintPending = true
+	if (listHintTimer !== 0) return
+	listHintTimer = setTimeout((): void => {
+		listHintTimer = 0
+		if (!listHintPending) return
+		// 在途：不调，等收尾补拉（见 refreshConversations finally）
+		if (listLoading.value) return
+		listHintPending = false
+		refreshConversations()
+	}, LIST_HINT_DEBOUNCE_MS)
+}
 
 function t(key: string, values?: Record<string, string>): string {
 	if (values == null) return i18n.global.t(key)
 	return i18n.global.t(key, values)
 }
 
+/** 【2026-11-30 用户明令】移动端不再有任何 toast 弹层：发送/删除/重命名等失败一律
+ *  静默，只留 console 日志。界面反馈由状态本身承担（乐观回滚、卡片 submitError、消息 meta）。 */
 function toast(key: string, values?: Record<string, string>): void {
-	uni.showToast({ title: t(key, values), icon: 'none' })
+	console.warn('[conversations] ' + t(key, values))
 }
 
 function readPins(): string[] {
@@ -1075,12 +1537,12 @@ export function utf8Bytes(s: string): number {
  *  留出 JSON 结构/字段名余量取 15MiB。超限在发送前明确拒绝，绝不静默踢断链路。 */
 export const INPUT_MAX_BYTES: number = 15 * 1024 * 1024
 
-/** 发送前预检：附件 base64 总量 + 正文 UTF-8 字节。超限返回 false 并 toast。 */
+/** 发送前预检：附件 base64 总量 + 正文 UTF-8 字节。超限返回 false（静默，只记日志）。 */
 export function inputWithinBudget(text: string, atts: PendingAttachment[]): boolean {
 	let total: number = utf8Bytes(text)
 	atts.forEach((a: PendingAttachment): void => { total += a.dataBase64.length })
 	if (total <= INPUT_MAX_BYTES) return true
-	uni.showToast({ title: i18n.global.t('home.msg.tooLarge'), icon: 'none' })
+	console.warn('[conversations] ' + 'input over 15MiB budget')
 	return false
 }
 
@@ -1190,8 +1652,17 @@ function upgradeUserAttachments(sessionId: string, root: string, msg: ChatMessag
 /* ---------------- 列表 ---------------- */
 
 function convFromSessionRow(row: ApiBody, root: string): Conversation | null {
+
 	const id = fieldString(row, 'sessionId')
 	if (id.length === 0) return null
+	// 【侧栏运行态 · 2026-11-30】内核列表行带 running（与 replay 同一 is_busy 权威态）：
+	// true → 置运行态，侧栏不点击该任务也转圈；false/缺字段 → 只在本端无在途发送时熄灭
+	// （在途 = sendMessage 已 markRunning 但内核尚未受理，此时快照必然还是 false）
+	if (row.running === true) {
+		markRunning(id)
+	} else if (!pendingClientMsgId.has(id)) {
+		unmarkRunning(id)
+	}
 	const timeRaw = row.time
 	const updatedAt: number = typeof timeRaw === 'number' ? timeRaw as number : Date.now()
 	const label = fieldString(row, 'label')
@@ -1344,7 +1815,13 @@ export async function refreshConversations(): Promise<void> {
 		if (gen !== refreshGen) return
 		listError.value = err instanceof Error ? err.message : t('chat.loadFailed')
 	} finally {
-		if (gen === refreshGen) listLoading.value = false
+		if (gen === refreshGen) {
+			listLoading.value = false
+			// 在途期间到达的列表变更提示（去抖层发现 listLoading 已置位而没发起）：
+			// 此刻补拉一次，保证最后一态可见。走 onListChangedHint 而不是直接
+			// refreshConversations，复用其登录/设备守卫与去抖窗口。
+			if (listHintPending) onListChangedHint()
+		}
 	}
 }
 
@@ -1409,6 +1886,20 @@ function finishProcessingTail(conv: Conversation, elapsed: number): void {
 const finalTextFetching: Set<ChatMessage> = new Set<ChatMessage>()
 function fillMissingFinalText(id: string, msg: ChatMessage): void {
 	if (msg.text.length > 0 || finalTextFetching.has(msg)) return
+	/* 【2026-11-28 问答卡压正文】最后一段正文之后有交互卡时，promoteLastTextSegment
+	 * 有意不提升（卡前回答留在过程区）。此处 msg.text 为空是【预期态】而非丢帧：
+	 * 若仍向快照回填，拿到的正是卡前那段回答，写进 msg.text 又被模板画到卡下面
+	 * ——绕过锚点判定把同一缺陷从另一条路引回来。同口径跳过。
+	 * 【错误锚点】轮内任意位置有错误块即 PC fatal 轮（hasFatalBlock，与 promote /
+	 * compactTurn 同源），一律不回填。 */
+	if (hasFatalBlock(msg)) return
+	let lastTextIdx: number = -1
+	for (let i = 0; i < msg.blocks.length; i++) {
+		if (msg.blocks[i].kind === 'text') lastTextIdx = i
+	}
+	for (let i = msg.blocks.length - 1; i > lastTextIdx; i--) {
+		if (msg.blocks[i].interact.length > 0) return
+	}
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null) return
 	finalTextFetching.add(msg)
@@ -1453,7 +1944,7 @@ function fillMissingFinalText(id: string, msg: ChatMessage): void {
 				let agents: number = 0
 				let batches: number = 0
 				let texts: number = 0
-				let fatal: boolean = false
+				// fatal 分支已由函数入口 hasFatalBlock 守卫兜住（错误轮根本不会走到回填）
 				msg.blocks.forEach((item: ChatBlock): void => {
 					if (isChangesBlock(item)) return
 					if (item.kind === 'batch') batches += 1
@@ -1461,7 +1952,6 @@ function fillMissingFinalText(id: string, msg: ChatMessage): void {
 					else if (item.kind === 'thinking') reasons += 1
 					else if (item.kind === 'agent') agents += 1
 					else if (item.kind === 'text') texts += 1
-					else if (item.kind === 'error') fatal = true
 				})
 				// 过程区里与回填正文同文的尾段删除（promote 同义：最终正文只渲染一遍）
 				for (let i = msg.blocks.length - 1; i >= 0; i--) {
@@ -1469,7 +1959,7 @@ function fillMissingFinalText(id: string, msg: ChatMessage): void {
 					if (item.kind === 'text' && item.body === finalText) { msg.blocks.splice(i, 1); texts -= 1; break }
 				}
 				msg.counts = { tools, reasons, agents, batches, texts }
-				if (!fatal) {
+				if (!hasFatalBlock(msg)) {
 					// 已有摘要头保持原状态词/耗时；缺失才补「已完成」（回放无真实耗时）
 					if (msg.summary.length === 0) msg.summary = msg.status === 'stopped' ? t('chat.turn.stopped') : t('chat.turn.doneNoTime')
 					msg.compactOpen = false
@@ -1629,11 +2119,14 @@ async function loadTextSnapshot(id: string): Promise<void> {
 function loadMessages(id: string): Promise<void> {
 	const inflight: Promise<void> | undefined = loadingMessages.get(id)
 	if (inflight != null) return inflight
-	if (loaded.has(id) || running.has(id)) {
+	// 【守卫只认已接流 · code review 2026-11-30】列表行 running=true 会把从未打开的会话
+	// 放进 running 集合。旧守卫 `loaded.has(id) || running.has(id)` 让点开这类会话时直接
+	// resolve 返回：历史一片空白（replay 一个请求都不发），更谈不上接流。
+	if (loaded.has(id) || isAttached(id)) {
 		// 【切回重探 · 2026-11-27 远端新轮接管第三道防线】已加载的空闲会话被再次打开：
 		// 离开期间桌面端可能已在本会话发起新 run。立即轻量重探一次（probeRunning 自带
-		// running 幂等守卫），命中即接管，不等 15s 空闲对账探针；同时保持空闲探针武装。
-		if (loaded.has(id) && !running.has(id)) {
+		// 接流幂等守卫），命中即接管，不等 15s 空闲对账探针；同时保持空闲探针武装。
+		if (loaded.has(id) && !isAttached(id)) {
 			probeRunning(id)
 			armIdleProbe()
 		}
@@ -1781,13 +2274,18 @@ async function loadMessagesInner(id: string): Promise<void> {
 	}
 }
 
-/** 打开会话时探测设备端是否有进行中的轮次，有则接流（replay afterSeq=0 只取运行态） */
+/** 打开会话时探测设备端是否有进行中的轮次，有则接流（replay afterSeq=0 只取运行态）
+ *  【列表标记的运行态不算已接流 · code review 2026-11-30】running 集合现在也含
+ *  「仅由列表行 running=true 点亮、从未接流」的会话（没有帧处理器、没有看门狗）。
+ *  旧守卫 `if (running.has(id)) return` 会让点开这类会话时空转返回：历史正常加载，
+ *  但 live 帧无人消费、done 永远收不到、看门狗也没武装 → 转圈永不熄灭、消息不更新。
+ *  修复：幂等守卫只认「已接流」（attached）；列表标记态直接走完整 attachRemoteRun。 */
 async function probeRunning(id: string): Promise<void> {
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null) return
 	// 已在接流（busy 分支二次进入 / 历史加载后重复探测）不重复探测：
 	// 否则会重置 startedAt 并二次 replay，耗时统计与缓冲管理都会被打乱
-	if (running.has(id)) return
+	if (isAttached(id)) return
 	try {
 		// 【探针必须轻量 · 2026-11-24】旧实现 afterSeq=0&limit=1 走 After 分支：
 		// 内核对整个流文件全量扫描 + 逐帧计数（total_after），长流上这一步就秒级；
@@ -1814,7 +2312,9 @@ async function probeRunning(id: string): Promise<void> {
 function attachRemoteRun(id: string, data: ApiBody): void {
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null) return
-	if (running.has(id)) return
+	// 幂等守卫只认「已接流」：列表行 running=true 点亮的会话也在 running 里，
+	// 但它没有帧处理器/看门狗，必须允许在此完整接管（见 probeRunning 注释）
+	if (isAttached(id)) return
 	const cursor = cursorOf(id)
 	// 【runId 空值守卫】内核只在 busy 时回 runId（mod.rs:1774 `if busy { last_run_id }`）；
 	// 极端形态（旧内核/快照异常）回空时不得把上一轮权威 runId 覆写成空串，
@@ -1822,7 +2322,7 @@ function attachRemoteRun(id: string, data: ApiBody): void {
 	const probeRunId: string = fieldString(data, 'runId')
 	if (probeRunId.length > 0) cursor.runId = probeRunId
 	cursor.startedAt = Date.now()
-	running.add(id)
+	markRunning(id, true)
 	// 新 run 接流：上一轮的「已收口」标记作废（resume/新一轮过程帧必须正常开批）
 	turnStateOf(id).runSettled = false
 	onFrame(id, (sessionId: string, frame: LinkFrame): void => {
@@ -1863,13 +2363,13 @@ function armIdleProbe(): void {
 		const id: string = activeConvId.value
 		const conv: Conversation | null = id.length > 0 ? conversationOf(id) : null
 		// 无对账目标：空转一跳（不发请求），续武装等下一个目标出现
-		if (conv == null || !loaded.has(id) || running.has(id)) {
+		if (conv == null || !loaded.has(id) || isAttached(id)) {
 			armIdleProbe()
 			return
 		}
 		request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&idleProbe=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv)).then((body: ApiBody): void => {
 			armIdleProbe()
-			if (running.has(id)) return
+			if (isAttached(id)) return
 			const current: Conversation | null = conversationOf(id)
 			if (current == null) return
 			if (kernelOk(body)) {
@@ -1916,7 +2416,12 @@ async function probePendingQuestion(id: string): Promise<void> {
 		}
 		const payload = data as ApiBody
 		const actionId: string = fieldString(payload, 'actionId')
-		const questions: AskQuestion[] = parseAskQuestions({ args: payload })
+		/* 【契约 §3.4 冻结形态】内核 mod.rs chat_pending_question：data = {actionId, questions}
+		 * ——questions 在【顶层】，没有 args 包裹（那是 question 【帧】的形态）。旧实现
+		 * 照帧形态取 payload.args.questions 永远拿到空数组 → 走 closeZombieQuestions，
+		 * 探针【从未】成功建过卡（用户报障排查时由 S26b 暴露）。顶层优先，兼容 args
+		 * 包裹形态（中转若按帧透传）。 */
+		const questions: AskQuestion[] = parseAskQuestions({ args: payload['args'] != null && typeof payload['args'] === 'object' ? payload['args'] as ApiBody : payload })
 		if (questions.length === 0) {
 			closeZombieQuestions(current)
 			return
@@ -1928,8 +2433,36 @@ async function probePendingQuestion(id: string): Promise<void> {
 		const key: string = 'notice:' + (actionId.length > 0 ? actionId : nextBlockId())
 		const inTail: ChatBlock | undefined = msg.blocks.find((item: ChatBlock): boolean => item.id === key)
 		if (inTail != null) return
+		/* 【2026-11-28 问答卡压正文】question 帧漏收（挂起时手机没开会话 / 重连补帧已翻过它）
+		 * 时，尾条已被回放收口：卡前正文若被提升成了 msg.text，探针把卡 push 到 blocks
+		 * 末尾就会画成「卡 → 正文」（模板里 msg.text 恒在过程区之后）。与 promoteLastTextSegment
+		 * 锚点判定同口径：有正文时把它还原成 text 段块留在过程区（卡在段之后 = 真实时序），
+		 * 并清 msg.text；续跑若在卡后产出新正文，done 时照常提升。无正文（纯工具轮后直接
+		 * 提问）不动。counts 文本段数同步 +1（chip 口径按 blocks 可见段计数）。 */
+		const priorFinal: string = msg.text
+		if (hasVisibleContent(priorFinal)) {
+			const restored: ChatBlock = emptyBlock('text', t('chat.segment.answer'), 'edit')
+			restored.id = 'text:' + nextBlockId()
+			restored.body = priorFinal
+			restored.preview = previewOf(priorFinal, false)
+			restored.status = 'done'
+			restored.process = true
+			msg.blocks.push(restored)
+			msg.text = ''
+			msg.counts.texts = msg.blocks.filter((item: ChatBlock): boolean =>
+				item.kind === 'text' && hasVisibleContent(item.body)).length
+			/* 等待期间回答必须可见：补卡时尾条若已被普通 done 折成 Compact（卡前回答
+			 * process=true 藏在折叠区、卡常驻 → 屏上只剩一张孤卡盖在「已完成」下），
+			 * 与实时挂起路径（无最终正文 + 挂起 → compactTurn 不折叠）同口径：展开过程区，
+			 * 清摘要（他端作答/本端作答后续跑 done 会重算）。 */
+			if (msg.summary.length > 0) {
+				msg.summary = ''
+				msg.compactOpen = true
+			}
+		}
 		const block: ChatBlock = ensureBlock(current, key, 'notice', t('chat.interact.askTitle'), 'help')
 		block.process = false
+		block.batchId = ''
 		block.actionId = actionId
 		block.status = 'warn'
 		block.interact = 'question'
@@ -1938,6 +2471,7 @@ async function probePendingQuestion(id: string): Promise<void> {
 		block.submitting = false
 		block.submitError = ''
 		block.resolvedText = ''
+		block.resolvedItems = []
 		const firstHeader: string = questions[0].header
 		block.body = firstHeader
 		block.preview = previewOf(firstHeader, false)
@@ -1956,6 +2490,7 @@ function closeZombieQuestions(conv: Conversation): void {
 			item.interact = 'resolved'
 			item.status = 'done'
 			item.resolvedText = t('chat.interact.resolved')
+			item.resolvedItems = []
 		})
 		if (msg.meta === t('chat.interact.pendingMeta') && pendingInteractBlock(conv, '') == null) msg.meta = ''
 	})
@@ -2148,6 +2683,28 @@ function sinkChangesBlocks(msg: ChatMessage): void {
 		else keep.push(item)
 	})
 	if (cards.length === 0) return
+	/* 【报错轮不越过错误块 · code review 补洞】PC fatal 轮不重排（classifyChildren
+	 * 命中 .chunk-error → null），错误恒在最后。变更帧常在 error 之后迟到，若钉到
+	 * blocks 末尾就排到错误下方 → 「错误 → 变更卡」与 PC 颠倒。报错轮把卡钉到
+	 * 第一个 error 块【之前】（错误之后不可能再有真实过程，卡归错误前的过程区尾部）。 */
+	if (hasFatalBlock(msg)) {
+		// 零写入短路：卡已全部紧贴第一个 error 块之前且保序（避免每帧重建响应式数组）
+		let cut: number = -1
+		for (let i = 0; i < msg.blocks.length; i++) {
+			if (msg.blocks[i].kind === 'error') { cut = i; break }
+		}
+		if (cut >= cards.length) {
+			let inPlace: boolean = true
+			for (let i = 0; i < cards.length; i++) {
+				if (msg.blocks[cut - cards.length + i] !== cards[i]) { inPlace = false; break }
+			}
+			if (inPlace) return
+		}
+		const firstErr: number = keep.findIndex((item: ChatBlock): boolean => item.kind === 'error')
+		// 只搬卡、不动其余块（多 error / 历史脏数据不被二次重排；PC fatal 轮口径 = 最小干预）
+		msg.blocks = keep.slice(0, firstErr).concat(cards, keep.slice(firstErr))
+		return
+	}
 	// 已全部在末尾且保序：零写入（避免每帧重建响应式数组触发无谓重渲染）
 	let tailOk: boolean = true
 	for (let i = 0; i < cards.length; i++) {
@@ -2212,7 +2769,11 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	// 手动停止后设备端仍可能吐出少量在途帧：不再复活占位（done/error 只做收口清理）
-	if (!running.has(sessionId) && !historyReplay.has(sessionId) && kind !== 'done' && kind !== 'error') {
+	// 【code review 补洞 · 报错后迟到变更卡丢失】error 收口同样把尾条置 stopped，而
+	// file_changes 是 run 级被动快照、常在 error 之后才到（且是整轮变更证据的【唯一】
+	// 来源）——若被本守卫当作「在途帧」丢弃，报错轮的变更卡整张消失（PC 不丢）。
+	// applyFileChanges 对终态尾条并回不新建占位，放行安全。
+	if (kind !== 'file_changes' && !running.has(sessionId) && !historyReplay.has(sessionId) && kind !== 'done' && kind !== 'error') {
 		const tail: ChatMessage | null = lastAiMessage(conv)
 		if (tail != null && tail.status === 'stopped') return
 	}
@@ -2302,7 +2863,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		// 【不走 attachRemoteRun】处理器已在；catchUpFrames 与 live 帧的游标推进会互抢，
 		// 缺帧由看门狗周期补拉兜底。回放路径有自己的切轮逻辑，绝不进入本分支。
 		if (!running.has(sessionId) && !historyReplay.has(sessionId)) {
-			running.add(sessionId)
+			markRunning(sessionId, true)
 			const c: StreamCursor = cursorOf(sessionId)
 			c.startedAt = Date.now()
 			// 【runId 空值守卫】内核 user_input_frame（mod.rs:2252-2265）不带 runId 字段：
@@ -2371,11 +2932,50 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	   已 closeBatch，其后迟到过程帧开的新盖子在 finishProcessingTail 只收 state
 	   不收 head，同样残留计时盖子。变更卡/trace/context_size 等非过程帧不受影响。 */
 	if (processKind && state.runSettled) return
+	/* 【bg_polling · 被动帧】await_tasks / bash_output 的等待起止：与 agent_progress 同属
+	   processKind 被动语义，但【不得】开新盖子 / 不得触发滚动（下方 ensureProcessBatch 与
+	   closeTextSegment 都绕过）：它只翻转尾条的 bgPolling 标记，驱动发送后温馨提示行
+	   切换「正在读取任务输出」/ 复原常规轮换。waiting:false 成对到达（内核每条退出路径
+	   都发），轮收口时 finishProcessingTail 兜底清标记。 */
+	if (kind === 'bg_polling') {
+		const args: ApiBody = frameArgs(frame)
+		const waitingRaw = args['waiting']
+		const msg: ChatMessage | null = ensureStreamingTail(conv)
+		if (msg == null) return
+		msg.bgPolling = waitingRaw === true
+		return
+	}
 	if (processKind) {
-		ensureProcessBatch(conv, t('chat.turn.running'))
-		// 正文段边界：收口当前正文段，后续 text 另起新段落在过程行之后
-		// （桌面「工具卡产出后新开空 .md-content」的正文指针推进同款）
+		// 【轮询工具不开盖子】await_tasks / bash_output 骨架期已跳过建卡，再开盖会留零成员 loading 壳
+		if (!isPollingFrame(kind, frame)) ensureProcessBatch(conv, t('chat.turn.running'))
 		closeTextSegment(conv)
+	}
+
+	/* 【bg_running · 后台 bash 任务开跑】面板行 key = bgKey + 命令原文（配对 bg_done 用）。
+	   不是 processKind：不进批次、不开盖子、不收正文段——面板自身是时序锚点块。
+	   内核 status 恒 'running'（transient，回放不出现）。 */
+	if (kind === 'bg_running') {
+		const args: ApiBody = frameArgs(frame)
+		const bgKey: string = fieldString(args, 'bgKey')
+		if (bgKey.length === 0) return
+		const command: string = fieldString(frame, 'text').length > 0 ? fieldString(frame, 'text') : fieldString(args, 'command')
+		ensureBgTask(conv, {
+			key: bgKey, name: t('chat.bg_task_bash'), desc: command, status: 'loading',
+			startedAt: Date.now(), endedAt: 0, killing: false, killed: false,
+			invocationId: '', actionId: fieldString(frame, 'actionId'), killKey: bgKey
+		} as BgTaskRow)
+		return
+	}
+
+	/* 【bg_done · 后台 bash 命令真正退出】（codereview P1-1）按 args.bgKey 收口面板行：
+	   exitCode=0 → done；≠0 → reject。这是 bash 行【唯一】的收口信号——紧跟 bg_running 的
+	   action_end(toolName=bash) 只是工具调用返回，不代表命令结束。不是 processKind：不建卡。 */
+	if (kind === 'bg_done') {
+		const args: ApiBody = frameArgs(frame)
+		const exitRaw = args['exitCode']
+		const exitCode: number = typeof exitRaw === 'number' ? exitRaw as number : (parseInt(fieldString(args, 'exitCode'), 10) || 0)
+		settleBgDone(conv, fieldString(args, 'bgKey'), exitCode)
+		return
 	}
 
 	if (kind === 'text') {
@@ -2455,6 +3055,9 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	if (kind === 'action_draft' || kind === 'action_start' || kind === 'action_args') {
+		// 【轮询工具不建卡】await_tasks / bash_output 的等待由 bg_polling 驱动提示行，
+		// 工具块渲染处跳过（骨架期即短路，否则 action_start 会先建一张空卡）。
+		if (isPollingTool(fieldString(frame, 'toolName'), fieldString(frame, 'toolTitle'))) return
 		const msg: ChatMessage | null = ensureStreamingTail(conv)
 		if (msg == null) return
 		msg.thinking = false
@@ -2511,10 +3114,22 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	if (kind === 'action_end') {
 		const msg: ChatMessage | null = ensureStreamingTail(conv)
 		if (msg == null) return
+		const endToolName: string = fieldString(frame, 'toolName')
+		const endToolTitle: string = fieldString(frame, 'toolTitle')
+		const endActionId: string = fieldString(frame, 'actionId')
+		// 【后台 bash 行不在此收口】（codereview P1-1）action_end(toolName=bash) 紧跟 bg_running
+		// 就到，代表的是「bash 工具调用返回」（Background task started…），不是后台命令跑完。
+		// 面板行只认 bg_done（上方分支）；这里的工具卡本身照常渲染。
+		// 【轮询工具不建卡】与骨架期同口径：action_end 单独到达（无 draft）也不得新建行。
+		if (isPollingTool(endToolName, endToolTitle)) {
+			settleThinking(conv)
+			state.reasonKey = ''
+			return
+		}
 		settleThinking(conv)
 		state.reasonKey = ''
-		const actionId: string = fieldString(frame, 'actionId')
-		const tool: string = fieldString(frame, 'toolTitle').length > 0 ? fieldString(frame, 'toolTitle') : fieldString(frame, 'toolName')
+		const actionId: string = endActionId
+		const tool: string = endToolTitle.length > 0 ? endToolTitle : endToolName
 		// 配对顺序与 draft/args 一致：actionId > 本轮当前骨架卡 > 新建
 		let key: string = ''
 		if (actionId.length > 0) key = 'tool:' + actionId
@@ -2577,6 +3192,27 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		block.process = false
 		block.agentName = name.length > 0 ? name : (state.agentKeys.get(key) ?? '')
 		block.args = desc.length > 0 ? desc : block.args
+		/* 【后台子代理进面板】args.background=true 的 task/multitask 调用：agent_start 时
+		   面板追加一行（key = invocationId，配对 agent_end），agent_end(args.background) 收口。
+		   终止键 killKey = args.bgKey（内核 agent_start_with_key 带出的 bg_gate 注册键 task-<id>，
+		   与 /web/chat/bg/kill 查表键严格一致）；旧内核不回时为空串，kill 退回 key。
+		   徽章卡本身照常（不删既有逻辑），面板只是多了可终止的运行态视图。 */
+		const agentArgs: ApiBody = frameArgs(frame)
+		const isBgAgent: boolean = agentArgs['background'] === true
+		const bgInvocation: string = fieldString(agentArgs, 'invocationId')
+		if (isBgAgent && bgInvocation.length > 0) {
+			if (kind === 'agent_end') {
+				settleBgAgentEnd(conv, bgInvocation, statusOf(frame) === 'reject')
+			} else {
+				ensureBgTask(conv, {
+					key: bgInvocation, name: name.length > 0 ? name : t('chat.segment.agentFallback'),
+					desc: agentArgDesc(frame), status: 'loading',
+					startedAt: Date.now(), endedAt: 0, killing: false, killed: false,
+					invocationId: bgInvocation, actionId: '',
+					killKey: fieldString(agentArgs, 'bgKey')
+				} as BgTaskRow)
+			}
+		}
 		if (kind === 'agent_end') {
 			const summary: string = argString(frame, 'resultSummary')
 			// 成功且已有流式正文时不再用 resultSummary 覆盖（桌面 app-message.js:3197-3204 同款）
@@ -2609,6 +3245,25 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		// 才允许刷新题面（重连补帧保留已作答内容的既有语义不变）。
 		const prior: ChatBlock | null = blockOf(conv, key)
 		if (prior != null && prior.interact === 'resolved') return
+		// 【交互卡是批次边界 · 2026-11-28 用户报障「移动端把问答卡前的过程和卡后的
+		// 过程统一折叠，PC 是按顺序折叠」】PC isInteractiveCard：待审批 HITL 卡 /
+		// 问答记录是「等用户拍板」的时序不动点——切断当前运行批次、自身永不进成员、
+		// 其后的过程行开新盖子。移动端旧实现只 closeBatch 了事：resume 续跑段并回
+		// 【同一条 AI 消息】，bubble 的 segments 按 batchId 聚合——卡前成员与卡后
+		// 成员若落在同一盖子 id 下（或 state 失配时）就被收进同一个折叠区，
+		// 卡被夹在中间，展开后时序与 PC 不一致。这里在建卡前显式切断：
+		// ① 上方 closeBatch 已把卡前批次收口折叠；② 清空 state.batchId/batchOpen，
+		//    保证卡后的首个过程帧必经 ensureProcessBatch 开【新盖子】（新 batchId），
+		//    卡前/卡后天然分属两个批次、按时间顺序各自折叠。
+		// 卡本身 process=false（下方），不进任何批次的成员统计与连坐折叠。
+		// 【code review 补洞 · 2026-11-28】同时收口当前正文段：question/hitl 不是 processKind，
+		// 上方不会走 closeTextSegment。不收口的话，续跑段首个 text 帧会复用 state.textKey
+		// 指向【卡前】那一段——实流下该段已被挂起收口的 promoteLastTextSegment 提升移除，
+		// blockOf 找不到直接 return（首个 delta 被丢）；回放路径块还在，卡后正文就拼进
+		// 卡前的段。收口后 textKey 清空，卡后正文必按当前时序另起新段落在卡之后。
+		closeTextSegment(conv)
+		turnStateOf(conv.id).batchId = ''
+		turnStateOf(conv.id).batchOpen = false
 		// 【交互卡】旧实现把 question/hitl 一律落成「等待在桌面客户端处理」只读提示行：
 		// 手机能看见挂起却点不了任何按钮。现在两者都建可作答卡（interact=hitl/question），
 		// 题面/命令原文各自解析，UI 层按 interact 渲染审批按钮或选项列表。
@@ -2616,6 +3271,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			t(isHitl ? 'chat.interact.hitlTitle' : 'chat.interact.askTitle'),
 			isHitl ? 'remind' : 'help')
 		block.process = false
+		block.batchId = ''
 		block.actionId = actionId
 		block.status = 'warn'
 		if (isHitl) {
@@ -2649,6 +3305,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		block.submitting = false
 		block.submitError = ''
 		block.resolvedText = ''
+		block.resolvedItems = []
 		msg.meta = t('chat.interact.pendingMeta')
 		return
 	}
@@ -2667,27 +3324,46 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		// ensureStreamingTail 按 running 态接管（与本端 submitInteract 作答同形态）。
 		// 回放期不置运行态（回放有自己的收口链），清标记无副作用（回放 done 分支不置位）。
 		if (!running.has(sessionId) && !historyReplay.has(sessionId)) {
-			running.add(sessionId)
+			markRunning(sessionId, true)
 			cursor.startedAt = Date.now()
 			armRunWatchdog(sessionId)
 		}
 		state.runSettled = false
 		const actionId: string = fieldString(frame, 'actionId')
-		const answeredText: string = kind === 'question_answered' ? resolvedAnswersText(frame) : ''
+		const isAnswered: boolean = kind === 'question_answered'
+		const answeredText: string = isAnswered ? resolvedAnswersText(frame) : ''
+		// 【2026-11 手机审批后 PC 卡不收】内核 handle_hitl_action 现在也广播 hitl_released
+		// （顶层 approved=true/false）。本端刚提交成功的那张卡已被 resolveInteract 本地闭环
+		// （「已同意」/「已拒绝」原文），帧随后到达时不得再用通用「已处理」覆写它——
+		// 只认「仍是待审批态」的卡，已 resolved 的直接跳过（幂等）。
+		const approvedFlag = frame['approved']
 		const msg: ChatMessage | null = lastAiMessage(conv)
+		let hit: boolean = false
 		if (msg != null) {
-			let hit: boolean = false
 			msg.blocks.forEach((item: ChatBlock): void => {
-				if (item.kind !== 'notice' || item.status !== 'warn') return
+				if (item.kind !== 'notice' || item.status === 'done' || item.status === 'reject') return
+				if (item.interact !== 'hitl' && item.interact !== 'question') return
 				if (actionId.length > 0 && item.actionId !== actionId) return
-				item.status = 'done'
-				// 闭环回显：问答卡把内核回传的答案原文常驻展示；
-				// 审批卡拒绝时 PC 标题变「已拒绝：{工具名}」+ 红点（releaseHitlCards 同口径）
-				if (kind === 'hitl_released' && frame['approved'] === false && item.bareTool.length > 0) {
+				// 审批拒绝：PC「已拒绝：{工具名}」+ 红点（releaseHitlCards reject 分支同口径）；
+				// 旧帧/切 full 无 approved 字段 → 「已放行」绿点；approved=true → 「已同意」
+				const isRejected: boolean = !isAnswered && approvedFlag === false
+				if (isRejected && item.bareTool.length > 0) {
 					item.label = t('chat.interact.rejectedTool', { name: resolveToolLabel(item.bareTool, '') })
-					item.status = 'reject'
 				}
-				item.resolvedText = answeredText.length > 0 ? answeredText : t('chat.interact.resolved')
+				item.status = isRejected ? 'reject' : 'done'
+				if (isAnswered && item.interact === 'question') {
+					item.resolvedText = answeredText.length > 0 ? answeredText : t('chat.interact.resolved')
+				} else if (isRejected) {
+					item.resolvedText = t('chat.interact.rejected')
+				} else if (item.interact === 'hitl' && approvedFlag === true) {
+					item.resolvedText = t('chat.interact.approved')
+				} else {
+					item.resolvedText = t('chat.interact.resolved')
+				}
+				// 【PC .qa-record 同构 · 2026-11-28】问答记录要带题面 + 整形后的答案视图
+				// （旧实现只把答案原文拼成一行灰字，与 PC「我的回答」记录卡完全不一致）。
+				// 只对 question 角色生成；hitl 卡保持 resolvedItems=[] 走单行回显。
+				item.resolvedItems = isAnswered && item.interact === 'question' ? askRecordItemsOf(item, frame) : []
 				item.interact = 'resolved'
 				item.submitting = false
 				item.submitError = ''
@@ -2695,6 +3371,64 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			})
 			if (hit || actionId.length === 0) msg.meta = ''
 		}
+		// 【交互卡是批次边界 · 闭环侧】他端作答 / 审批放行后内核 spawn_resume 续跑，
+		// 续跑段过程帧并回【同一条 AI 消息】。此处不清 state.batchId 的话，续跑段首个
+		// 过程帧经 ensureProcessBatch 看到 batchOpen 仍为 true 就会并进【卡前】那个
+		// 盖子——卡前/卡后成员被统一折叠进同一个盖子、卡夹在中间（2026-11-28 用户
+		// 报障「移动端把问答卡前的过程和卡后的过程统一折叠」的真因）。与 question
+		// 分支同口径清掉批次上下文：续跑段必开新盖子，两段按时间顺序各自折叠。
+		// 【本端刚提交后的冗余帧】内核现对每次审批都广播 hitl_released，本端 approve 后
+		// HTTP 200 已本地闭环（resolveInteract），帧随后到达时 hit=false 且续跑段可能已经
+		// 开了新盖子——无条件清 state 会把它成孤儿（永久「正在执行中」）。与 resolveInteract
+		// 同判据：尾条上还有 loading 盖子 = 续跑段已开跑，state 属于新盖子，不动。
+		const lidOpen: boolean = msg != null && msg.blocks.some((item: ChatBlock): boolean =>
+			item.kind === 'batch' && item.status === 'loading')
+		if (!lidOpen) {
+			state.batchId = ''
+			state.batchOpen = false
+			state.batchStartedAt = 0
+		}
+		/* 【续跑段并回卡所在尾条 · 与 resolveInteract 同口径】挂起 done(suspended) 已把
+		   尾条收成终态并生成 Compact 摘要；续跑若另起新消息，视觉上就是「上条盖子 →
+		   卡 → 下条盖子」三段竖排（PC 是同一气泡内按锚点分段）。这里把尾条翻回
+		   processing、清掉挂起收口的摘要（续跑段 done 重算），让 ensureStreamingTail
+		   复用它。只在【卡确在本尾条】时才翻：hit=false 且无 actionId 的旧快照释放
+		   分支（无卡）不动尾条状态。 */
+		if (msg != null && hit && msg.status !== 'processing') {
+			/* 把挂起前的最终正文还原成 text 段块、插回卡【之前】：续跑收口时新正文是
+			 * 最后一个 text 段并被提升，还原段留在过程区随 Compact 折叠；时序也与实际
+			 * 一致（回答 → 提问 → 新回答）。空正文/纯注释段不还原。
+			 * 【2026-11-28 问答卡压正文】msg.text 必须【无条件】清空：挂起收口若因
+			 * 「卡后无正文」未提升（promoteLastTextSegment 锚点判定），msg.text 仍是更早
+			 * 轮残留或快照回填——续跑期间模板会把它画在卡【后】，正是「同一段正文画两遍 /
+			 * 卡压正文」形态。翻回 processing 的消息不该有任何「最终正文」。
+			 * 还原只在 blocks 里确实没有这段时做（未提升过的段仍在原位，不重复插）。 */
+			const priorFinal: string = msg.text
+			msg.status = 'processing'
+			msg.thinking = false
+			msg.summary = ''
+			msg.compactOpen = false
+			msg.counts = { tools: 0, reasons: 0, agents: 0, batches: 0, texts: 0 }
+			state.texts = 0
+			msg.text = ''
+			if (hasVisibleContent(priorFinal) && !msg.blocks.some((item: ChatBlock): boolean =>
+				item.kind === 'text' && item.body === priorFinal)) {
+				let at: number = msg.blocks.length
+				for (let i = 0; i < msg.blocks.length; i++) {
+					if (msg.blocks[i].interact.length > 0) { at = i; break }
+				}
+				const restored: ChatBlock = emptyBlock('text', t('chat.segment.answer'), 'edit')
+				restored.id = 'text:' + nextBlockId()
+				restored.body = priorFinal
+				restored.preview = previewOf(priorFinal, false)
+				restored.status = 'done'
+				restored.process = true
+				msg.blocks.splice(at, 0, restored)
+				state.texts = 1
+			}
+		}
+		// 正文段上下文一并作废：续跑首个 text 帧不得复用指向卡前段的 textKey
+		state.textKey = ''
 		return
 	}
 
@@ -2727,7 +3461,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			return
 		}
 		const msg: ChatMessage | null = lastAiMessage(conv)
-		running.delete(sessionId)
+		unmarkRunning(sessionId)
 		cancelResumeRetry(sessionId)
 		clearPendingEcho(sessionId)
 		closeBatch(conv, false)
@@ -2777,7 +3511,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		if (!historyReplay.has(sessionId)) {
 			// 回放期不置终态（同 done）：错误证据块已常驻，尾条留给 user 帧 / 收尾统一收口，
 			// 且 compactTurn 会因 fatal 证据不生成摘要（桌面失败整轮否决口径）。
-			running.delete(sessionId)
+			unmarkRunning(sessionId)
 			cancelResumeRetry(sessionId)
 			clearPendingEcho(sessionId)
 			// 同 done：本轮落定，迟到过程帧不得再开 loading 盖子
@@ -2871,17 +3605,21 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	//  「压缩显示和 PC 端不一致」】此前 context_compacted 与 command/rewind 一起落成
 	//  notice 工具行（图标+标签+参数 dump），PC 实际是一条「─── 已压缩上下文 ───」
 	//  横向分隔线（.context-compacted-divider）。对齐三点：
-	//  ① 先收口运行中批次盖子——分隔线是上一段过程行的终止符，压缩前/后内容分界；
+	//  ① 批次成员（2026-11-28 用户报障「整批没有把压缩的提示收缩，应在对应批次里，
+	//    而不是和正文同级」）：不再先 closeBatch——收口旧盖子会把分隔线切成盖子外
+	//    孤行（本次报障形态）；ensureProcessBatch 保证有运行盖子（有则加入当前批，
+	//    无则自开），process=true 随批次收口折叠、随整轮 Compact 收起，
+	//    展开后按原时序位置露出（PC PROCESS_SELECTOR 含 divider 同口径）；
 	//  ② 明细只取 args.beforeMessages → afterMessages（'120 → 32'）存 compactDetail，
 	//    但【不上屏】——PC 只把它写进 data-detail/title 悬停提示，可见文案恒为
 	//    「─── 已压缩上下文 ───」（原生端无 title 能力，明细仅留数据字段）；
-	//  ③ 非成员常驻块（process=false + batchId 空）：不进批次折叠、不进整轮 Compact
-	//    （PC isProcessRow 白名单不含它，KEEP_VISIBLE 语义——轮次边界折叠后仍可见）。
+	//  ③ 终态闸门同 processKind：本轮已收口后迟到的压缩帧一律丢弃，
+	//    不得在已终态消息上重开 loading 盖子（无人再收口 → 永久计时）。
 	if (kind === 'context_compacted') {
+		if (state.runSettled) return
 		const msg: ChatMessage | null = ensureStreamingTail(conv)
 		if (msg == null) return
 		msg.thinking = false
-		closeBatch(conv, false)
 		const args: ApiBody = frameArgs(frame)
 		const bmRaw = args['beforeMessages']
 		const amRaw = args['afterMessages']
@@ -2900,9 +3638,8 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			break
 		}
 		if (dup) return
+		ensureProcessBatch(conv, t('chat.turn.running'))
 		const block: ChatBlock = ensureBlock(conv, 'compacted:' + nextBlockId(), 'compacted', t('chat.context_compacted'), 'info')
-		block.process = false
-		block.batchId = ''
 		block.compactDetail = detail
 		block.status = 'done'
 		return
@@ -2939,7 +3676,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			'agent_progress', 'agent_end', 'question', 'hitl', 'question_answered',
 			'hitl_released', 'retry', 'done', 'error', 'file_changes', 'steer_applied',
 			'steer_dropped', 'steer_cancelled', 'command', 'rewind', 'context_compacted',
-			'trace', 'context_size', 'tps_progress', 'context_length', 'user_input']
+			'trace', 'context_size', 'tps_progress', 'context_length', 'user_input', 'bg_running', 'bg_done', 'bg_polling']
 		if (kind.length > 0 && known.indexOf(kind) < 0) {
 			console.warn('[gwork] unknown stream frame type dropped:', kind, 'session:', realId)
 		}
@@ -3083,7 +3820,7 @@ async function replayFrom(id: string, afterSeq: number): Promise<boolean> {
 			if (data.running !== true && running.has(id) && !historyReplay.has(id)) {
 				// 设备端已结束但 done 帧没赶上：按 replay 结果收口（同样走 Compact）
 				const current: Conversation | null = conversationOf(id)
-				running.delete(id)
+				unmarkRunning(id)
 				cancelResumeRetry(id)
 				if (current != null) {
 					const msg: ChatMessage | null = lastAiMessage(current)
@@ -3419,9 +4156,13 @@ function scheduleResumeRetry(id: string): void {
 	}, delay))
 }
 
-/** 对进行中的会话补帧（链路恢复 / 列表刷新后调用）；失败退避重试直到拉全。 */
+/** 对进行中的会话补帧（链路恢复 / 列表刷新后调用）；失败退避重试直到拉全。
+ *  【只补已加载会话 · 2026-11-30】running 集合现在也包含「仅由列表行 running=true 标记、
+ *  用户从未打开」的会话（侧栏转圈）。这类会话没有游标/历史，补帧只会白拉一次
+ *  replay，且拉到 running=false 的旧快照时会把刚置起的侧栏转圈误熄灭。 */
 function resumeRunning(): void {
 	running.forEach((id: string): void => {
+		if (!loaded.has(id)) return
 		catchUpFrames(id).then((ok: boolean): void => {
 			if (!ok && running.has(id)) scheduleResumeRetry(id)
 			if (ok) cancelResumeRetry(id)
@@ -3531,7 +4272,7 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 	// 【消费时机】只有正文非空才注入前缀（纯附件消息发 "/id " 空命令是误消费）；
 	// 选择清除推迟到内核受理成功之后——失败/busy 时技能选择必须还在（P1）。
 	const env = useRunEnv()
-	const selectedSkillAtSend: string = env.selectedSkill.value
+	const selectedSkillsAtSend: string[] = env.selectedSkills.value
 	const prefix: string = rawContent.length > 0 ? skillPrefix() : ''
 	const content: string = prefix + rawContent
 	// 乐观气泡展示用户原文（不含 slash 前缀）；纯附件消息用占位文案（与 user 帧同口径）
@@ -3562,7 +4303,7 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 	const state: TurnState = turnStateOf(id)
 	state.startedAt = Date.now()
 	// 先占 running：连接期间 UI 立即出停止按钮，且防重复发送
-	running.add(id)
+	markRunning(id, true)
 	// 看门狗从发送起就 armed：done 帧丢失（旧桌面中转/链路抖动）时对账收口
 	armRunWatchdog(id)
 	const cursor = cursorOf(id)
@@ -3590,10 +4331,9 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 	// 失败回填闭包：把「当时实际发送的正文与附件」交还调用方（页面回填草稿/附件列），
 	// 技能选择一并恢复——链路抖一下不能让用户拍的照/选的文件/选的技能全白选。
 	const restore = (): void => {
-		if (prefix.length > 0) {
-			env.selectedSkill.value = selectedSkillAtSend
-			const found: SkillOption | undefined = env.skills.value.find((s: SkillOption): boolean => s.id === selectedSkillAtSend)
-			env.attachTag.value = t('home.skillTag', { name: found != null ? found.name : selectedSkillAtSend })
+		// 多选快照仅在发送后未被改动时回填：用户失败后已另选技能，不能拿旧快照覆盖
+		if (prefix.length > 0 && env.selectedSkills.value.length === 0) {
+			env.restoreSelectedSkills(selectedSkillsAtSend)
 		}
 		if (onFail != null) onFail(rawContent, atts)
 	}
@@ -3610,10 +4350,10 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 		// 而不是只弹提示后留一个空白会话。
 		if (typeof body.data === 'string' && body.data === 'busy') {
 			toast('chat.busySend')
-			// 【先清 running】sendMessage 早在连接前就 running.add(id)；probeRunning 开头
+			// 【先清 running】sendMessage 早在连接前就 markRunning(id)；probeRunning 开头
 			// `if (running.has(id)) return`，不清就会立刻空转返回：既不补帧、也不撤销本轮
 			// 乐观插入的 user 行与 AI 占位，running 永久残留（后续连发送都发不出去）。
-			running.delete(id)
+			unmarkRunning(id)
 			cancelRunWatchdog(id)
 			pendingUserEcho.delete(id)
 			pendingClientMsgId.delete(id)
@@ -3624,10 +4364,10 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 			return
 		}
 		loaded.add(id)
-		// 受理成功才消费技能选择（一次一消费，后续轮次不重复注入）
-		if (prefix.length > 0 && env.selectedSkill.value === selectedSkillAtSend) {
-			env.selectedSkill.value = ''
-			env.attachTag.value = ''
+		// 受理成功才消费技能选择（一次一消费，后续轮次不重复注入）；
+		// 发送后用户若已另选技能（数组已变），不清——不吞掉用户的新选择
+		if (prefix.length > 0 && env.selectedSkills.value.join('|') === selectedSkillsAtSend.join('|')) {
+			env.clearSelectedSkills()
 		}
 		optimisticUserId.delete(clientMsgId)
 	}, (err: any): void => {
@@ -3664,7 +4404,7 @@ function rollbackOptimisticSend(conv: Conversation, clientMsgId: string): void {
 }
 
 function failSend(id: string, detail: string, clientMsgId?: string): void {
-	running.delete(id)
+	unmarkRunning(id)
 	cancelResumeRetry(id)
 	// 发送失败：撤销 echo 登记，否则用户下次重发同文时回显会被误吞
 	pendingUserEcho.delete(id)
@@ -3719,8 +4459,76 @@ function stopMessage(id: string): void {
 	})
 }
 
+/** 终止单个后台任务（面板行 🗑）：POST /web/chat/bg/kill，表单 sessionId=<owner 会话> & taskKey。
+ *  与 interrupt 同一内核中转通道（gwork-link request）；内核按 owner 会话校验归属（403）。
+ *  data.status：killed → 行标 killed=true + status=done（文案「已终止」，后续 bg_done(-1) /
+ *  agent_end(success:false) 不得覆盖）；not_found → toast「任务已结束」并定格 reject；
+ *  非 200 / 网络失败 → toast「终止后台任务失败」，行保持 running（用户可重试）。
+ *  不等配对帧就本地定格：让 🗑 立刻消失、防连点；kill 在途（killing）时行保持可终止语义。 */
+function killBgTask(id: string, taskKey: string): void {
+	if (taskKey.length === 0) return
+	const conv: Conversation | null = conversationOf(id)
+	if (conv == null) return
+	const msg: ChatMessage | null = lastAiMessage(conv)
+	if (msg == null) return
+	let target: BgTaskRow | null = null
+	msg.blocks.forEach((item: ChatBlock): void => {
+		if (item.kind !== 'bgtask') return
+		item.bgTasks.forEach((row: BgTaskRow): void => {
+			if (row.key === taskKey) target = row
+		})
+	})
+	if (target == null) return
+	const row: BgTaskRow = target as BgTaskRow
+	if (row.status !== 'loading' || row.killing) return
+	/* 点击即本地置「已终止」（codereview P2-3）：内核 cancel 后 bg_done / agent_end(success:false)
+	   会紧随到达，先于 HTTP 应答——若不先标 killed，那两帧会把行改写成 reject。 */
+	row.killed = true
+	row.killing = true
+	/* 实际发给内核的查表键：子代理行优先 args.bgKey（task-<id>），为空退回 key。 */
+	const killKey: string = row.killKey.length > 0 ? row.killKey : row.key
+	const devices = useDevices()
+	if (devices.activeDeviceId.value.length === 0) {
+		row.killing = false
+		row.killed = false
+		return
+	}
+	const root: string = rootOf(conv)
+	const form: string = 'sessionId=' + encodeURIComponent(id) + '&taskKey=' + encodeURIComponent(killKey)
+	ensureConnected(devices.activeDeviceId.value).then((): Promise<ApiBody> => {
+		return request('POST', '/web/chat/bg/kill', '', form, root, 'application/x-www-form-urlencoded')
+	}).then((body: ApiBody): void => {
+		row.killing = false
+		if (!kernelOk(body)) {
+			// 终止失败：回滚为运行中（status 由配对帧收口；若配对帧已先到则 status 已非 loading，不回滚）
+			row.killed = false
+			if (row.status === 'loading') toast('chat.bg_task_kill_failed')
+			return
+		}
+		const data: ApiBody = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
+		const killed: boolean = fieldString(data, 'status') === 'killed'
+		if (killed) {
+			row.status = 'done'
+			row.endedAt = Date.now()
+			row.killed = true
+			return
+		}
+		// not_found：任务在本端不知情时已结束。若配对帧尚未到（无 bg_done 的旧内核 / 子代理），定格「任务已结束」
+		row.killed = false
+		if (row.status === 'loading') {
+			row.status = 'reject'
+			row.endedAt = Date.now()
+		}
+		toast('chat.bg_task_not_found')
+	}, (_err: any): void => {
+		row.killing = false
+		row.killed = false
+		if (row.status === 'loading') toast('chat.bg_task_kill_failed')
+	})
+}
+
 function markStopped(id: string): void {
-	running.delete(id)
+	unmarkRunning(id)
 	cancelResumeRetry(id)
 	clearPendingEcho(id)
 	const conv: Conversation | null = conversationOf(id)
@@ -3733,6 +4541,10 @@ function markStopped(id: string): void {
 		last.meta = t('chat.metaStopped')
 		const elapsed: number = cursorOf(id).startedAt > 0 ? Math.max(1, Math.round((Date.now() - cursorOf(id).startedAt) / 1000)) : 1
 		compactTurn(last, turnStateOf(id), elapsed, 'stopped')
+		// 【code review 收敛 · 收口路径对称】done / error / finishProcessingTail / replayFrom
+		// 四条收口都补拉快照正文，唯独手动停止不补——真机丢 text 帧后手动停止会永久空正文。
+		// 错误/交互卡锚点由 fillMissingFinalText 自身守卫拦住（预期态空正文不补）。
+		fillMissingFinalText(id, last)
 		// 手动停止＝本轮落定：设备端在途帧不得再开计时盖子（终态闸门）
 		turnStateOf(id).runSettled = true
 	}
@@ -3798,7 +4610,9 @@ function buildAskAnswersPayload(block: ChatBlock): string {
  *  - 不带 input 键：内核靠它的存在性区分「新一轮」与「续轮」（chat_input is_resume）；
  *  - 失败回退：解除 submitting 并保留用户已填内容，否则卡片永久禁用而任务永不恢复。
  *  payload 只放本次要提交的字段（questionAnswer 或 hitlAction + actionId）；
- *  onOk 是成功回调——审批侧靠它做本地闭环（内核不广播 hitl_released）。 */
+ *  onOk 是成功回调——审批侧靠它做本地闭环（本端先显示「已同意」/「已拒绝」原文，
+ *  内核随后广播的 hitl_released 帧只对【仍待审批态】的卡生效，不覆写它；
+ *  帧的真正受众是【他端】同会话还挂着这张卡的客户端）。 */
 function submitInteract(id: string, block: ChatBlock, payload: ApiBody, onOk?: () => void): void {
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null || block.submitting) return
@@ -3814,7 +4628,7 @@ function submitInteract(id: string, block: ChatBlock, payload: ApiBody, onOk?: (
 	block.submitting = true
 	block.submitError = ''
 	// 恢复轮立刻进入流式态：resume 一开始就吐 reason/text 帧，等响应回来再置态会漏开头
-	running.add(id)
+	markRunning(id, true)
 	// 挂起期 done 已置 runSettled（防挂起等待期迟到帧开计时盖子）：恢复即作废，
 	// 否则续跑的过程帧被终态闸门全丢（resume 后过程区空白）
 	turnStateOf(id).runSettled = false
@@ -3859,25 +4673,24 @@ function failInteract(id: string, block: ChatBlock, detail: string): void {
 		if (msg != null && msg.status === 'processing' && msg.blocks.length === 0 && msg.text.length === 0) {
 			msg.status = 'done'
 			msg.thinking = false
-			running.delete(id)
+			unmarkRunning(id)
 			cancelRunWatchdog(id)
 		} else if (msg == null) {
-			running.delete(id)
+			unmarkRunning(id)
 			cancelRunWatchdog(id)
 		}
 	} else {
-		running.delete(id)
+		unmarkRunning(id)
 		cancelRunWatchdog(id)
 	}
 }
 
 /** 提交成功后的本地闭环。
  *
- *  【为什么审批必须乐观闭环】内核 `handle_hitl_action`（mod.rs:2521-2577）只
- *  auto_approve_and_resume / spawn_resume，**不广播 hitl_released**——整个 core
- *  里 hitl_released 只有一处发送点（mod.rs:1568，切到 full access 那条路径）。
- *  桌面端因此不走帧，而是提交成功即本地移除卡片（app-message.js:3700-3736 注释
- *  「按钮已随提交移除、状态已转终态」）。手机若等帧，卡片会永远停在「提交中」。
+ *  【为什么审批仍要本地闭环】内核 `handle_hitl_action` 自 2026-11 起也广播
+ *  hitl_released（此前只有切 full 一处发送点；手机批准后桌面卡永远停在待审批）。
+ *  但本端不等帧：提交已 200 代表挂起被消费，帧到达时分支按「卡仍待审批」幂等跳过，
+ *  不会覆写这里的「已同意/已拒绝」原文。
  *
  *  问答侧 question_answered 内核确实会广播（mod.rs:2497-2502），但仍先本地闭环：
  *  提交已 200 代表挂起态被消费，等帧只会让用户多等一个网络往返才看到反应；
@@ -3899,8 +4712,58 @@ function resolveInteract(id: string, block: ChatBlock, resolvedText: string): vo
 		const msg: ChatMessage | null = lastAiMessage(conv)
 		if (msg != null) {
 			msg.meta = ''
-			// 尾条若已被挂起 done 收成终态，恢复段要重新开一条流式尾条
-			if (msg.status !== 'processing') appendStreamingPlaceholder(conv)
+			/* 【续跑段并回卡所在尾条 · 2026-11-28】旧实现「尾条已被挂起 done 收成终态 → 重新开
+			   一条流式尾条」：续跑段落进【新 AI 消息】，卡留在上一条——「上条盖子 → 卡 →
+			   下条盖子」三段竖排，与 PC「同一气泡内按锚点分段」不同。改为把卡所在尾条翻回
+			   processing 并清掉挂起收口时生成的 Compact 摘要（续跑段 done 重算）。
+			   【code review 补洞 · 挂起前正文丢失】msg.text 是挂起收口 promoteLastTextSegment
+			   提升出来的最终正文（原段块已移除）：只翻 status 的话，续跑收口再提升 blocks 里
+			   最后一段并覆写 msg.text，挂起前的回答被顶掉。与 question_answered 帧分支
+			   同口径：把挂起前正文还原成 text 段块插回卡【之前】，留在过程区随 Compact 折叠。 */
+			const state: TurnState = turnStateOf(id)
+			if (msg.status !== 'processing') {
+				const priorFinal: string = msg.text
+				msg.status = 'processing'
+				msg.thinking = false
+				msg.summary = ''
+				msg.compactOpen = false
+				msg.counts = { tools: 0, reasons: 0, agents: 0, batches: 0, texts: 0 }
+				state.texts = 0
+				// 【2026-11-28 问答卡压正文】与 question_answered 帧分支同口径：
+				// 翻回 processing 必须清 msg.text；段仍在 blocks 原位时不重复插
+				msg.text = ''
+				if (hasVisibleContent(priorFinal) && !msg.blocks.some((item: ChatBlock): boolean =>
+					item.kind === 'text' && item.body === priorFinal)) {
+					let at: number = msg.blocks.length
+					for (let i = 0; i < msg.blocks.length; i++) {
+						if (msg.blocks[i].interact.length > 0) { at = i; break }
+					}
+					const restored: ChatBlock = emptyBlock('text', t('chat.segment.answer'), 'edit')
+					restored.id = 'text:' + nextBlockId()
+					restored.body = priorFinal
+					restored.preview = previewOf(priorFinal, false)
+					restored.status = 'done'
+					restored.process = true
+					msg.blocks.splice(at, 0, restored)
+					state.texts = 1
+				}
+			}
+			/* 【交互卡是批次边界】本端作答与帧闭环同口径：清掉【卡前】批次上下文，续跑段
+			   首个过程帧开新盖子，卡前/卡后各成一段按顺序折叠。
+			   【code review 补洞 · 竞态孤儿盖子】内核「作答即广播 question_answered」且
+			   spawn_resume 立刻吐帧，帧可能【先于 HTTP 响应】到达——那条帧分支已清过批次，
+			   续跑首个过程帧经 ensureProcessBatch 开出的【新盖子】此刻 batchOpen=true。
+			   这里无条件清 state 会让它成孤儿（无人收口 → 永久「正在执行中」）。
+			   判据：尾条上还有 loading 盖子 = 续跑段已经开跑，state 属于新盖子，不动。 */
+			const lidOpen: boolean = msg.blocks.some((item: ChatBlock): boolean =>
+				item.kind === 'batch' && item.status === 'loading')
+			if (!lidOpen) {
+				state.batchId = ''
+				state.batchOpen = false
+				state.batchStartedAt = 0
+			}
+			// 正文段上下文作废：续跑首个 text 帧不得复用指向卡前段的 textKey
+			state.textKey = ''
 		}
 	}
 }
@@ -3914,7 +4777,7 @@ function approveHitl(id: string, actionId: string, approved: boolean): void {
 	if (block == null || block.interact !== 'hitl') return
 	const payload: ApiBody = { hitlAction: approved ? 'approve' : 'reject' }
 	if (actionId.length > 0) payload['actionId'] = actionId
-	// 审批不走 hitl_released（见 resolveInteract 注释），成功后由 submitInteract 回调闭环
+	// 不等帧（内核现在也广播 hitl_released，但帧可能晚于 HTTP 响应），成功后由 submitInteract 回调闭环
 	submitInteract(id, block, payload, (): void => {
 		resolveInteract(id, block, t(approved ? 'chat.interact.approved' : 'chat.interact.rejected'))
 	})
@@ -3937,16 +4800,28 @@ function answerQuestion(id: string, actionId: string): void {
 	}
 	const payload: ApiBody = { questionAnswer: buildAskAnswersPayload(block) }
 	if (actionId.length > 0) payload['actionId'] = actionId
-	// 回显文案取本地作答态（内核 question_answered 帧也会带 answers，到达时会覆写成权威值）
+	// 回显文案取本地作答态（内核 question_answered 帧也会带 answers，到达时会覆写成权威值）。
+	// 记录行同样从本地作答态生成：提交成功即刻就是 PC 同款「我的回答」记录卡，
+	// 不等帧（帧到达时 askRecordItemsOf 幂等覆写）。
+	const echo: string = localAnswersEcho(block)
+	const recordItems: AskRecordItem[] = askRecordItemsFromAnswers(block)
+	submitInteract(id, block, payload, (): void => {
+		resolveInteract(id, block, echo)
+		// resolveInteract 不动 resolvedItems；这里补上结构化记录行
+		// （它只在 interact==='question' 时计算，此时卡仍是 question 角色，顺序不能颠倒）
+		block.resolvedItems = recordItems
+	})
+}
+
+/** 本地作答态 → 回显串（「a / b」）。 */
+function localAnswersEcho(block: ChatBlock): string {
 	let echo: string = ''
 	for (let i = 0; i < block.answers.length; i++) {
 		const text: string = block.answers[i].text.trim()
 		if (text.length === 0) continue
 		echo = echo.length > 0 ? echo + ' / ' + text : text
 	}
-	submitInteract(id, block, payload, (): void => {
-		resolveInteract(id, block, echo)
-	})
+	return echo
 }
 
 /** 更新某题的作答态（UI 层选项点击 / 自由输入 / 跳过都走它）。
@@ -4047,7 +4922,7 @@ function togglePin(id: string): boolean {
 /** 删除后若是当前会话，activeConv 落到第一条（设计稿行为） */
 function removeConversation(id: string): void {
 	const conv: Conversation | null = conversationOf(id)
-	running.delete(id)
+	unmarkRunning(id)
 	cancelResumeRetry(id)
 	earlierEpoch += 1
 	earlierCursors.delete(id)
@@ -4094,7 +4969,7 @@ function resetForDeviceChange(): void {
 	running.forEach((id: string): void => {
 		offFrame(id)
 	})
-	running.clear()
+	clearRunning()
 	// 续流重试定时器随设备切换作废：留着会往新设备的会话列表里补旧设备的帧
 	resumeRetryTimers.forEach((timer: number, _id: string): void => { clearTimeout(timer) })
 	resumeRetryTimers.clear()
@@ -4114,6 +4989,12 @@ function resetForDeviceChange(): void {
 	catchingUp.clear()
 	cursors.clear()
 	loaded.clear()
+	// 列表变更提示的去抖一并作废：旧设备的提示不得往新设备列表上触发拉取
+	if (listHintTimer !== 0) {
+		clearTimeout(listHintTimer)
+		listHintTimer = 0
+	}
+	listHintPending = false
 	// 在途的历史加载必须丢弃：旧任务的 await 收尾会写回已清空/已切换设备的会话
 	loadingMessages.clear()
 	replayBuffers.clear()
@@ -4136,6 +5017,14 @@ function ensureWatchers(): void {
 	watch(devices.activeDeviceId, (_id: string): void => {
 		resetForDeviceChange()
 		if (gworkSignedIn().value && devices.activeDeviceId.value.length > 0) {
+			refreshConversations()
+		}
+	})
+	// 【2026-11-28】兜底：设备清单到达时若 id 未变而会话列表仍空，补拉一次
+	// （正常路径由上方 activeDeviceId watch 承接）。refreshConversations 自带 listLoading
+	// 去重 + 登录/设备守卫，重复触发无副作用。注意：这不是「登录后侧栏空」的已证实病因。
+	watch(devices.devices, (): void => {
+		if (gworkSignedIn().value && devices.activeDeviceId.value.length > 0 && conversations.value.length === 0) {
 			refreshConversations()
 		}
 	})
@@ -4167,6 +5056,15 @@ function ensureWatchers(): void {
 		// 只补 afterSeq 之后的帧，挂起卡不会自己冒出来——对当前会话重探一次权威挂起态。
 		const active: string = activeConvId.value
 		if (active.length > 0) probePendingQuestion(active)
+		// 断线期间桌面新建/删除的会话，恢复后列表提示帧不会重放（提示帧不持久化），
+		// 必须整体重拉一次——否则侧栏停留在断线前的快照。
+		refreshConversations()
+	})
+	// 内核「会话列表已变更」提示（契约 §3.5）：电脑新建/改名/删除任务、项目注册表
+	// 变化都会触发。旧实现没有任何主动刷新：列表只在登录/切设备/重连时拉，用户在
+	// 电脑上新建任务后手机侧栏永远停在旧快照，直到手动重启 App。
+	onSessionListChanged((_reason: string): void => {
+		onListChangedHint()
 	})
 }
 
@@ -4198,12 +5096,14 @@ export function useConversations(): Conversations {
 		removeConversation,
 		sendMessage,
 		stopMessage,
+		killBgTask,
 		approveHitl,
 		answerQuestion,
 		setQuestionAnswer,
 		refresh: refreshConversations,
 		retryHistory,
 		toggleTurnCompact,
+		isConversationRunning,
 		listLoading,
 		listError
 	}

@@ -801,3 +801,117 @@ test('★ 差分探针同纲：纯外层滚动（零增长）不得触发 wheel 
     assert.notEqual(h._winMetrics, metricsRef, '真实增长必须触发重算（探针不得因同纲修复变瞎）');
     assert.equal(h._winOverflow, ovBefore + 100, '重算吸收增长量');
 });
+
+/* ★★ 空白+外部滚动条回归锁（2026-11-28 用户报「批次下面一片空白 + 外部滚动条」）
+   三条独立真因，真机 fixture 探针逐一实锤后修复，本组钉死不回潮：
+   A) margin 缓存陈旧：paintWindow 给全部成员写显式 inline margin（!important），
+      压死兄弟折叠（max(2,2)=2 → 2+2=4）；_winMt/_winMb 若还缓存首轮折叠口径值，
+      量测模型与真实布局脱节，补偿恒欠 ~N×1.75px ⇒ 批次下方常驻空白。
+      修复：refreshWindow 清 inline margin 时同步失效缓存，当轮重新量取。
+   B) 幻影滚动区：clip-path 只裁绘制不裁可滚动溢出，pos<overflow 时被裁成员
+      布局盒仍撑大外层 scrollHeight。修复：建窗宿主（气泡/卡体）打
+      .turn-win-host（CSS overflow:clip），拆窗摘类。
+   C) 补偿陈旧空洞：成员流式长高/并行组内加卡不走 noteProcessInsert，旧实现
+      只能等秒级 ticker。修复：ResizeObserver 盯可见成员，rAF 前沿重算。 */
+test('★ 空白回归A：清补偿必须同步失效 margin 缓存（每轮重量，防折叠口径漂移）', () => {
+    const b = mkLayoutBubble();
+    const sess = mkSess(b);
+    let h = null;
+    const rows = [];
+    for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
+    /* 首轮建窗后成员已带显式 inline margin；人为把缓存污染成错误值，
+       下一轮 refreshWindow 必须丢弃缓存重量（修复前缓存永续 ⇒ 模型脱节） */
+    for (const r of rows) { r._winMt = 99; r._winMb = 99; }
+    batch.refreshWindow(h, true);
+    for (const r of rows) {
+        assert.notEqual(r._winMt, 99, '清补偿后 _winMt 必须重量（不得沿用陈旧缓存）');
+        assert.notEqual(r._winMb, 99, '清补偿后 _winMb 必须重量');
+    }
+    /* 占位恒等式仍成立：末行补偿后成员区总占位 = WIN */
+    const span = layoutSpanOf(rows);
+    assert.ok(Math.abs(span - WIN) <= 1.5, '补偿后占位恒 = 视窗高，实测 ' + span);
+});
+
+test('★ 空白回归B：建窗宿主必须打 turn-win-host（剪幻影滚动区），拆窗摘类', () => {
+    const b = mkLayoutBubble();
+    const sess = mkSess(b);
+    let h = null;
+    for (let i = 0; i < 12; i++) { h = addRow(b, sess).header; }
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
+    assert.ok(b._classes.has('turn-win-host'), '建窗宿主（气泡）必须带 turn-win-host（overflow:clip 剪可滚溢出）');
+    /* 收起拆窗：宿主类必须摘掉（overflow:clip 不得残留影响平铺态绘制） */
+    h.click();
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：收起已拆窗');
+    assert.ok(!b._classes.has('turn-win-host'), '拆窗后宿主类必须摘除');
+    /* 再展开重建：类回挂 */
+    h.click();
+    assert.ok(b._classes.has('turn-win-host'), '重建窗宿主类必须回挂');
+});
+
+test('★ 空白回归B2：CSS 必须有 .msg-bubble.turn-win-host{overflow:clip}，且【禁止】卡体 clip 规则', () => {
+    const fs = require('node:fs');
+    const css = fs.readFileSync(path.join(__dirname, '..', 'ui', 'css', 'app.css'), 'utf8');
+    assert.match(css, /\.msg-bubble\.turn-win-host\s*\{\s*overflow:\s*clip/,
+        '气泡宿主 overflow:clip 规则缺失（幻影滚动区会复活）');
+    /* 【code review 回归锁 2026-11-28】卡体自身是限高滚动容器（max-height+
+       overflow-y:auto），clip 会把它降级成非滚动容器：真机对照探针实锤
+       scrollHeight 1622→290、scrollTop 恒 0，流式置底（followAgentCardBody）
+       全部失效。CSS 不得再给 .agent-card-body 挂 turn-win-host clip 规则。 */
+    assert.doesNotMatch(css, /\.agent-card-body\.turn-win-host\s*\{[^}]*overflow:\s*clip/,
+        '卡体宿主禁止 overflow:clip（会封死卡体原生滚动与流式置底）');
+});
+
+test('★ 空白回归B3：卡体宿主（滚动容器）建窗不得打 turn-win-host；气泡宿主照打', () => {
+    /* 子代理卡体内批次（方案A 同构）：宿主 .agent-card-body 是滚动容器，
+       溢出被自身视口吞掉、不向外层贡献 scrollHeight —— 不需要也不允许 clip。 */
+    const body = el('div', ['agent-card-body'], 0);
+    const sess = { currentBubbleEl: null, _replaying: false };
+    const md = el('div', ['md-content'], 0);
+    body.appendChild(md);
+    sess.currentBubbleEl = md;
+    let h = null;
+    for (let i = 0; i < 12; i++) { h = addRow(body, sess).header; }
+    assert.ok(h && h._classes.has('turn-batch-windowed'), '前置：卡体内已建窗');
+    assert.ok(!body._classes.has('turn-win-host'),
+        '卡体宿主不得打 turn-win-host（overflow:clip 会封死原生滚动/流式置底）');
+    /* 对照：同规模批次在气泡宿主必须打类（幻影滚动区剪除不回退） */
+    const b = mkBubble();
+    const s2 = mkSess(b);
+    for (let i = 0; i < 12; i++) addRow(b, s2);
+    assert.ok(b._classes.has('turn-win-host'), '气泡宿主必须打 turn-win-host');
+});
+
+test('★ 空白回归C：环境有 ResizeObserver 时建窗必须挂成员监听，拆窗必须断开', () => {
+    const observed = [];
+    let disconnected = 0;
+    class FakeRO {
+        constructor(cb) { this.cb = cb; }
+        observe(n) { observed.push(n); }
+        disconnect() { disconnected++; }
+    }
+    const oldRO = VIEW.ResizeObserver;
+    const oldRaf = VIEW.requestAnimationFrame;
+    VIEW.ResizeObserver = FakeRO;
+    VIEW.requestAnimationFrame = (f) => { f(); return 1; };
+    try {
+        const b = mkLayoutBubble();
+        const sess = mkSess(b);
+        let h = null;
+        const rows = [];
+        for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+        assert.ok(h._winRo, '建窗必须创建 ResizeObserver（流式增长同帧重算，不等秒级 ticker）');
+        assert.ok(observed.length >= rows.length, '每个可见成员都必须被 observe');
+        /* 回调触发 → rAF 内 refreshWindow（幂等重算，占位恒等式保持） */
+        h._winRo.cb([]);
+        const span = layoutSpanOf(rows);
+        assert.ok(Math.abs(span - WIN) <= 1.5, 'RO 重算后占位仍恒 = 视窗高');
+        /* 拆窗必须 disconnect（防泄漏 + 防已拆窗盖子被幽灵回调重建） */
+        h.click();
+        assert.ok(disconnected > 0, '拆窗必须 disconnect observer');
+        assert.ok(!h._winRo, '拆窗后 observer 引用必须清空');
+    } finally {
+        if (oldRO === undefined) delete VIEW.ResizeObserver; else VIEW.ResizeObserver = oldRO;
+        if (oldRaf === undefined) delete VIEW.requestAnimationFrame; else VIEW.requestAnimationFrame = oldRaf;
+    }
+});

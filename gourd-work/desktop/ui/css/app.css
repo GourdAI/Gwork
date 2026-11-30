@@ -1215,6 +1215,25 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    因此无论在哪个相位视觉完全一致，用户无从区分「在思考」还是「在输出正文」。 */
 .thinking-phase-label { color: var(--text-secondary); font-size: 12px; opacity: 0.85; white-space: nowrap; }
 .thinking-current-timer { color: var(--text-secondary); opacity: 0.9; }
+/* ===== 发送即时反馈：温馨提示行（2026-11-27 用户拍板，WorkBuddy/Qoder 式）=====
+   随发送与助手身份头同帧出现（app-message.js showThinking → attachWaitTipRow），
+   文案从 chat.wait_tip_0~7 随机轮换。首帧到达挂 .wait-done 隐藏、收尾 purge 整行移除。
+   防跳动约束：单行省略号（轮换只换文字不改行数）、无 margin-bottom 大间距、
+   隐藏用 display:none（收尾时整行才移除，此时真实内容已顶上）。 */
+.thinking-wait-row { display: flex; align-items: center; gap: 10px; padding: 6px 0 2px; color: var(--text-secondary); font-size: 13px; animation: msg-in 0.25s ease-out; }
+.thinking-wait-row.wait-done { display: none; }
+/* 【读取后台任务输出等待态】bg_polling waiting 期间行必须重新可见：首帧后 removeThinking
+   已挂 .wait-done（display:none），后续内容帧也会再挂一次——故 .wait-polling 的显示优先级
+   必须高于 .wait-done。视觉：只显示时钟 + 固定文案，轮换圆点隐藏（时钟节点随行预建）。 */
+.thinking-wait-row.wait-polling { display: flex; }
+.thinking-wait-row .wait-tip-clock { display: none; flex: 0 0 auto; color: var(--text-secondary); }
+.thinking-wait-row.wait-polling .thinking-dots { display: none; }
+.thinking-wait-row.wait-polling .wait-tip-clock { display: inline-flex; align-items: center; }
+.thinking-wait-row.wait-polling .wait-tip-label { opacity: 1; }
+.thinking-wait-row .thinking-dots { flex: 0 0 auto; }
+.thinking-wait-row .thinking-dots span { width: 5px; height: 5px; }
+.wait-tip-label { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.85; transition: opacity 0.2s ease; }
+.wait-tip-label.tip-fading { opacity: 0; }
 .thinking-row { display: flex; gap: 0; margin-bottom: 28px; animation: msg-in 0.25s ease-out; }
 .thinking-bubble { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); font-size: 13px; padding: 10px 0; }
 .thinking-dots { display: flex; gap: 5px; }
@@ -3175,6 +3194,42 @@ pre:hover .code-copy-btn { opacity: 1; }
 .code-copy-btn:hover { background: var(--accent-light); color: var(--accent); border-color: var(--accent); }
 .code-copy-btn.copied { background: var(--color-success); color: var(--on-success); border-color: var(--color-success); }
 
+/* ===== HTML 代码块预览（sandbox iframe，借鉴 loopra） ===== */
+.code-preview-btn {
+    position: absolute;
+    top: 6px;
+    right: 64px; /* 复制按钮左侧 */
+    padding: 3px 10px;
+    font-size: 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--bg-body);
+    color: var(--text-secondary);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.2s, background 0.15s, color 0.15s;
+    z-index: 2;
+    font-family: var(--font-sans);
+}
+pre:hover .code-preview-btn { opacity: 1; }
+.code-preview-btn:hover { background: var(--accent-light); color: var(--accent); border-color: var(--accent); }
+.html-preview-frame-wrap {
+    margin: 8px 0 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    overflow: hidden;
+    background: #fff; /* 预览页按浏览器默认白底渲染，与主题无关 */
+}
+.html-preview-frame {
+    display: block;
+    width: 100%;
+    height: 420px;
+    max-height: 70vh;
+    border: 0;
+}
+/* 消息内联 SVG（AI 插画/动画）：限宽防撑爆气泡，高度自适应 */
+.md-content svg { max-width: 100%; height: auto; }
+
 /* ===== Toast Notification ===== */
 .toast-container {
     position: fixed;
@@ -4671,6 +4726,20 @@ pre:hover .code-copy-btn { opacity: 1; }
 .thinking-block.gourd-sb:hover::after,
 .agent-card.gourd-sb:hover::after,
 .gourd-sb.sb-active::after { opacity: 1; }
+/* 【幻影滚动区剪除 · 2026-11-28 用户报「批次下面一片空白 + 外部滚动条」】
+   限高窗成员的 clip-path 只裁绘制、不裁【可滚动溢出】（CSS 规范语义）：
+   pos < overflow 时被裁掉的成员布局盒仍撑大 .messages-wrap 的 scrollHeight
+   （真机探针：658→733，多出 75px 恰是被 clip 藏住的成员底），外层滚动条
+   变长、滚到底一片空白。建窗宿主由 JS 打 .turn-win-host，overflow:clip
+   在容器边界剪掉溢出 —— 与 hidden 不同，clip 不创建滚动容器。
+   【code review 修复 2026-11-28 · 只允许非滚动宿主（气泡）】子代理卡体
+   .agent-card-body 自身是限高滚动容器（:959 max-height+overflow-y:auto），
+   打 clip 会把它降级成非滚动容器（真机对照：scrollHeight 1622→290、
+   scrollTop 恒 0，流式置底全失效）；且滚动容器本就吞掉自身溢出，不需要
+   clip。JS 侧 applyWindowHostClip 已白名单只打 .msg-bubble，此处同口径
+   只留气泡选择器（防旧类残留/手滑回潮）。
+   拆窗时 JS 摘类即还原；同容器多盖子时保留到最后一个窗拆掉。 */
+.msg-bubble.turn-win-host { overflow: clip; }
 /* 成员折叠：JS 管理类的单一窄规则；:empty 的正文壳本就不占位，无需特判 */
 .msg-bubble > .turn-batch-collapsed { display: none !important; }
 /* 【方案A · 卡内批次】智能体卡体内成员折叠同口径（2026-11 用户拍板卡内与外部同构） */
@@ -4696,6 +4765,12 @@ pre:hover .code-copy-btn { opacity: 1; }
     display: flex !important;
     margin-top: 10px !important; padding-top: 6px !important;
     border-top: 0 !important;
+}
+/* 压缩分隔线（2026-11-28 改判过程行）：展开态恢复 flex —— ① 的
+   `[data-turn-process] { display:block !important }` 会把「线—文案—线」
+   三等分排成竖排三行。特异性同 0,3,0、靠后声明生效（与 batch-header 同款）。 */
+.msg-bubble.turn-compact-open > [data-turn-process="compacted"] {
+    display: flex !important;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -5087,11 +5162,21 @@ pre:hover .code-copy-btn { opacity: 1; }
 .account-pop-sep { height: 1px; background: var(--border-color); margin: 4px 8px; }
 /* 外观：系统 / 浅色 / 深色 分段控件。弹层窄（与用户卡片等宽），长文案语言
    （如 en 的 System/Light/Dark）一行放不下时允许整块换行到标签下一行并右对齐，
-   绝不把标签挤成两行或把弹层撑宽。 */
+   绝不把标签挤成两行或把弹层撑宽。
+   【2026-11 用户报障「主题切换超长换行后看起来怪怪的」】旧行为：换行后
+   .account-theme-switch 仍带 margin-left:auto，孤零零贴在第二行右端，左边一大块
+   空白，与上一行的图标标签毫无对齐关系，像两个不相干的元素。现在：
+     - 同行放得下：仍是「标签 … 右侧分段」；
+     - 放不下换行：分段控件【整行铺满】（flex-basis:100%），三个按钮等分宽度，
+       成为一条与弹层等宽、左右都与上方菜单行对齐的切换条，不再悬空。
+   按钮文案保持 nowrap（按钮内绝不折行），按钮本身 min-width:0 以便等分收缩。 */
 .account-pop-item-theme { flex-wrap: wrap; row-gap: 6px; }
 .account-pop-item-theme:hover { background: transparent; }
-.account-theme-switch { display: flex; gap: 2px; padding: 2px; margin-left: auto; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-hover); }
-.account-theme-btn { padding: 3px 9px; border: none; border-radius: 6px; background: transparent; color: var(--text-secondary); font-size: 12px; font-family: inherit; line-height: 1.5; white-space: nowrap; cursor: pointer; transition: background-color .13s ease, color .13s ease; }
+.account-theme-switch { display: flex; flex: 0 1 auto; min-width: 0; gap: 2px; padding: 2px; margin-left: auto; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-hover); }
+.account-theme-btn { flex: 1 1 0; min-width: 0; padding: 3px 9px; border: none; border-radius: 6px; background: transparent; color: var(--text-secondary); font-size: 12px; font-family: inherit; line-height: 1.5; white-space: nowrap; cursor: pointer; transition: background-color .13s ease, color .13s ease; }
+/* 已被换到标签下一行（app-account.js syncThemeWrap 测量后打 data-wrapped="1"）：
+   整行铺满、取消右贴，三个按钮等分成一条整齐的切换条。 */
+.account-theme-switch[data-wrapped="1"] { flex: 1 1 100%; margin-left: 0; }
 .account-theme-btn:hover { color: var(--text-primary); }
 .account-theme-btn.active { background: var(--bg-card); color: var(--text-primary); font-weight: 600; box-shadow: var(--shadow); }
 /* ===== 登录表单视图（独立居中弹框 .account-modal 内）=====
@@ -5249,8 +5334,10 @@ pre:hover .code-copy-btn { opacity: 1; }
 
 /* ===== 上下文压缩分隔线（context_compacted 帧）=====
    横向三等分：左线 — 图标+文案 — 右线。颜色取三级文本色（比过程行更弱一档），
-   语义是「轮次边界标记」而非内容，不得抢视觉焦点。
-   非批次成员、非整轮折叠对象：折叠历史过程行时它保持可见（边界标记的价值恰在折叠后）。 */
+   不得抢视觉焦点。
+   【2026-11-28 用户报障「压缩提示应在对应批次里，而不是和正文同级」】已改判
+   过程行：随批次折叠（.turn-batch-collapsed）、随整轮 Compact 收起
+   （data-turn-process="compacted"），展开后按原时序位置露出。 */
 .context-compacted-divider {
     display: flex;
     align-items: center;

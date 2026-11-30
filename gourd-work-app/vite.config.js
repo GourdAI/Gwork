@@ -64,31 +64,23 @@ export default defineConfig(({mode}) => {
         server: {
             base: envConfig.VITE_BASE_PATH,
             port: envConfig.VITE_PORT,
-            // 只绑回环：这个 dev server 带着双站点代理（下面 proxy 段）会把
-            // `/gwork-cn` 转发到官方 API 并镜像 Set-Cookie 到可读头，绑 0.0.0.0
+            // 只绑回环：这个 dev server 带着官方站点代理（下面 proxy 段）会把
+            // `/gwork` 转发到官方 API 并镜像 Set-Cookie 到可读头，绑 0.0.0.0
             // 等于把「用你的开发端口借道访问官方 API + 读取 refresh token」开放给
             // 同网段任何人。真机调试用 VITE_DEV_HOST 显式指定本机网卡。
             host: envConfig.VITE_DEV_HOST || "127.0.0.1",
             proxy: {
-                // GWork 官方账号双站点代理（登录/注册路由未挂 CORS，H5 直连会被浏览器拦）。
-                // 前缀与 .env.* 的 VITE_GWORK_PROXY_CN/INTL 一一对应，改一处要改两处。
+                // GWork 官方账号唯一站点代理（登录/注册路由未挂 CORS，H5 直连会被浏览器拦）。
+                // 前缀与 .env.* 的 VITE_GWORK_PROXY 一一对应，改一处要改两处。
                 // cookieDomainRewrite 置空：Set-Cookie 的 Domain 改写为当前 host，
                 // 让浏览器接受轮换后的 new_api_refresh（H5 刷新依赖它）。
-                '/gwork-cn': {
-                    target: envConfig.VITE_GWORK_HOST_CN,
+                '/gwork': {
+                    target: envConfig.VITE_GWORK_HOST,
                     // 设备中转 WS（/api/gwork/link）与 REST 同前缀转发
                     ws: true,
                     changeOrigin: true,
                     cookieDomainRewrite: '',
-                    rewrite: (path) => path.replace(/^\/gwork-cn/, ''),
-                    configure: mirrorSetCookie
-                },
-                '/gwork-intl': {
-                    target: envConfig.VITE_GWORK_HOST_INTL,
-                    ws: true,
-                    changeOrigin: true,
-                    cookieDomainRewrite: '',
-                    rewrite: (path) => path.replace(/^\/gwork-intl/, ''),
+                    rewrite: (path) => path.replace(/^\/gwork/, ''),
                     configure: mirrorSetCookie
                 }
             }

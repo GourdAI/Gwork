@@ -852,11 +852,16 @@ fn format_command_result(r: &CommandResult) -> ToolOutput {
     }
 }
 
-/// HITL approval path: no run `CancellationToken`, and a 300 s ceiling (same
+/// HITL approval path: the run's `CancellationToken` (so Stop also kills the
+/// approved command the moment the user clicks Stop), and a 300 s ceiling (same
 /// as the old `cmd.output()` timeout). Exposed crate-wide because
 /// `server::execute_approved_command` lives in another module.
-pub(crate) async fn run_command_capture(cmd: Command, timeout_ms: u64) -> String {
-    let mut r = run_command(cmd, timeout_ms, None).await;
+pub(crate) async fn run_command_capture(
+    cmd: Command,
+    timeout_ms: u64,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+) -> String {
+    let mut r = run_command(cmd, timeout_ms, cancel).await;
     // `format_command_result` is shared with the foreground tool (which keeps
     // its own timeout string); the HITL path historically reported the exact
     // 300 s ceiling, so preserve that wording with the elapsed timeout value.
@@ -1354,6 +1359,7 @@ impl Tool for BashTool {
                 temp_script,
                 cwd_file,
                 command.to_string(),
+                (&ctx.tool_call_id, ctx.frame_tx.as_ref()),
             ).await;
         }
         // Synchronous path: every remaining return path is covered by Drop.
@@ -1447,13 +1453,29 @@ pub(crate) async fn run_background(
     temp_script: Option<std::path::PathBuf>,
     cwd_file: Option<std::path::PathBuf>,
     command_line: String,
+    // `(tool_call_id, frame_tx)`: lets the UI show the task as a running row
+    // in the background-task panel. The tx is ALSO used by the spawned task
+    // to emit `bg_done` (keyed by bgKey) when the command really finishes —
+    // NOT when the bash tool call returns (see protocol::Frame::bg_done).
+    ui: (&str, Option<&tokio::sync::mpsc::UnboundedSender<crate::protocol::Frame>>),
 ) -> ToolOutput {
     let session_id_bg = format!("bg-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     // Register BEFORE the spawn can complete (a task can finish inside the
     // yield window). Pair it with `unregister_running` in the SAME spawned
     // task below on every path — including timeout / cancellation, which the
     // old implementation never reached because its pipe reader never saw EOF.
-    crate::react::bg_gate::register_running(session_id, &session_id_bg).await;
+    //
+    // Per-task child token: the task still dies when the owning run is
+    // stopped (parent cancel propagates), but the UI's "terminate this
+    // background task" button can now cancel exactly this one via
+    // `bg_gate::kill("bg-…")` without touching the run.
+    let bg_cancel = cancel.child_token();
+    crate::react::bg_gate::register_killable(session_id, &session_id_bg, &bg_cancel).await;
+    if let Some(tx) = ui.1 {
+        let _ = tx.send(crate::protocol::Frame::bg_running(
+            session_id, ui.0, &session_id_bg, &command_line, "running",
+        ));
+    }
     let buf = Arc::new(Mutex::new(String::new()));
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -1475,6 +1497,8 @@ pub(crate) async fn run_background(
     let buf2 = buf.clone();
     let fin2 = finished.clone();
     let owner_for_notice = session_id.to_string();
+    let owner_for_frame = session_id.to_string();
+    let tx_for_done = ui.1.cloned();
     let root_for_cwd = root_session_id.to_string();
     let sid_for_notice = session_id_bg.clone();
     let cmd_for_notice = command_line;
@@ -1486,11 +1510,18 @@ pub(crate) async fn run_background(
         // No wall-clock ceiling: see NO_TIMEOUT. Only Stop/cap ends it.
         // The shared buffer doubles as the live snapshot target, so bash_output
         // shows progress while the command runs, not only after it exits.
-        let r = run_command_live(cmd, NO_TIMEOUT, Some(cancel), Some(buf2.clone())).await;
+        let r = run_command_live(cmd, NO_TIMEOUT, Some(bg_cancel), Some(buf2.clone())).await;
         // Persist the working directory the background command ended in, just
         // like the foreground path (POSIX shells only; None for PowerShell).
         persist_cwd(&root_for_cwd, cwd_file).await;
         let code = r.status.and_then(|s| s.code()).unwrap_or(-1);
+        // The real "command finished" signal for the UI panel. Sent BEFORE
+        // unregister_running so a frontend that also reacts to the kill
+        // response sees the row settle at most once either way. Emitted on
+        // every exit path (exit / kill / Stop / spawn failure).
+        if let Some(tx) = tx_for_done {
+            let _ = tx.send(crate::protocol::Frame::bg_done(&owner_for_frame, &sid_for_notice, code));
+        }
         let mut text = format_command_result(&r).text;
         // Match the previous background rendering: a single combined buffer
         // with the exit code appended, ANSI stripped (UI does not interpret ESC).

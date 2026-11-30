@@ -63,8 +63,14 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     super::persist_frame(&state, &session_id, &user_frame).await;
     super::broadcast_frame(&state, &session_id, user_frame).await;
 
-    // Persist the user message (ownership-routed)
+    // Resolve the store and probe "first appearance in the sidebar" BEFORE the
+    // append: the list only carries sessions that already have a USER line, so
+    // this is exactly the moment a new row appears — same predicate the
+    // interactive `/web/chat/input` path uses.
     let store = super::store_for(&state, &session_id);
+    let is_new_session = !store.has_user_message(&session_id);
+
+    // Persist the user message (ownership-routed)
     let _ = store.append_message(
         &session_id,
         &crate::session::StoredMessage {
@@ -79,6 +85,18 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
             metadata: Some(serde_json::json!({"source": "loop", "taskId": task_id})),
         },
     );
+    // A loop task's first tick creates the runtime session's first USER line
+    // without passing through `/web/chat/input`, so the Created hint must be
+    // emitted here too — otherwise a task created on the PC (and whose first run
+    // was triggered by the scheduler) never shows up in the mobile sidebar.
+    if is_new_session {
+        super::broadcast_session_list_changed(
+            &state,
+            super::SessionListReason::Created,
+            &session_id,
+        )
+        .await;
+    }
 
     // Build history
     let run_id = format!("loop-{}", &uuid::Uuid::new_v4().to_string()[..8]);

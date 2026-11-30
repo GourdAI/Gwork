@@ -211,22 +211,21 @@ test('every t(\'account.*\') literal key in app-account.js exists in all locales
 
 test('Rust auth module keeps the long-lived session contract', () => {
   const src = read('src-tauri/src/auth.rs');
-  // 双站点竞速选路：候选 host 只由 core/official.rs 的白名单提供，桌面壳
-  // 不自己维护第二份 host 字面量；默认站直接引用 core 的单一事实源。
-  // 实测两个 www 站点的 /api/status 都是 200 JSON（同一 new-api 实例），
-  // 旧的 api.gourdwork.com 子域已下线，故不再写死单一 API 子域。
-  assert.ok(src.includes('pub const AUTH_BASE_URL: &str = gourd_work_core::official::DEFAULT_OFFICIAL_HOST;'),
-    'auth default host must come from the core official allowlist');
-  assert.ok(src.includes('pub async fn select_best_host(&self) -> Option<String>'),
-    'startup host race must exist');
+  // 唯一官方站点：host 只由 core/official.rs 的编译期常量提供，桌面壳不自己
+  // 维护 host 字面量；2026-12 起国内站 gourd-ai.cn 下线，双站竞速探测已移除。
+  assert.ok(src.includes('pub const AUTH_BASE_URL: &str = gourd_work_core::official::OFFICIAL_HOST;'),
+    'auth host must come from the core official constant');
+  assert.ok(!src.includes('select_best_host'),
+    'the dual-site startup race must be gone');
+  assert.ok(!src.includes('https://www.gourd-ai.cn'),
+    'the retired CN site must not be reachable from the desktop shell');
   assert.ok(src.includes('pub async fn ensure_host(&self) -> String'),
     'all network entry points must await the idempotent host gate');
-  // 探测全部失败时**不得**缓存选路结果：桌面往往比网络就绪更快启动，一次
-  // 「两站都连不上」若被 get_or_init 钉住，整个进程生命周期都会走默认国际站
-  // （实测 RTT 2.86s vs 国内站 0.39s），即使国内站随后完全可用也永不再探测。
+  // 健康检查失败时**不得**缓存结果：桌面往往比网络就绪更快启动，一次
+  // 「站点连不上」若被 get_or_init 钉住，整个进程生命周期都不再探测。
   assert.ok(src.includes('get_or_try_init'),
-    'failed host probe must stay uncached so the race re-runs on the next call');
-  assert.ok(src.includes('.ok_or("all official hosts unreachable; will retry on next call")'),
+    'failed host probe must stay uncached so it re-runs on the next call');
+  assert.ok(src.includes('.ok_or("official host unreachable; will retry on next call")'),
     'host probe failure must not be cached by the idempotent gate');
   // 账号 /api/... 与模型 /v1/... 必须共用同一个运行时 host（仅后缀不同）。
   assert.ok(src.includes('format!("{}/api/') && src.includes('format!("{}/v1/models"'),

@@ -148,7 +148,7 @@ function loadHook(env) {
                 useRunEnv: () => ({
                     bindSession: () => {},
                     currentConfig: () => ({}),
-                    selectedSkill: { value: '' },
+                    selectedSkills: { value: [] },
                     skills: { value: [] },
                     attachTag: { value: '' },
                     permission: { value: 'default' },
@@ -331,7 +331,7 @@ function makeDevice(clock, opts) {
             });
             return { code: 200, data: rows };
         }
-        if (apiPath === '/web/chat/pendingQuestion') return { code: 200, data: null };
+        if (apiPath === '/web/chat/pendingQuestion') return { code: 200, data: dev.pendingQuestion ?? null };
         if (apiPath === '/web/chat/attachment/meta') {
             dev.metaRequests.push({ sessionId: sid, query: query || '' });
             const items = (q.getAll('paths') || []).map((p) => ({ path: p, dataUrl: 'data:image/png;base64,AAAA' }));
@@ -340,7 +340,9 @@ function makeDevice(clock, opts) {
         if (apiPath === '/web/chat/sessions') {
             // 与真实 App 一致：会话列表包含本会话（boot refresh 重建列表对象，
             // 返回前 rt.conv 会重绑定到 api.conversations.value 里的权威对象）
-            return { code: 200, data: opts.sessionRows || [{ sessionId: opts.sessionId, label: 'sim', time: clock.now() }] };
+            // 动态读 dev.sessionRows：S25 在运行中「电脑新建任务」= 测试往这里追加一行，
+            // 再触发列表变更提示，断言手机列表重拉后出现新会话。
+            return { code: 200, data: dev.sessionRows || opts.sessionRows || [{ sessionId: opts.sessionId, label: 'sim', time: clock.now() }] };
         }
         if (apiPath === '/web/chat/projects') return { code: 200, data: [] };
         if (apiPath === '/web/chat/input') {
@@ -351,6 +353,11 @@ function makeDevice(clock, opts) {
             return { code: 200, data: { sessionId: payload.sessionId || sid } };
         }
         if (apiPath === '/web/chat/interrupt') { dev.running = false; return { code: 200, data: { status: 'interrupted' } }; }
+        // S30c：后台任务终止桩。默认 killed；dev.killStatus 可注入 'not_found' / 'failed'（非 200）
+        if (apiPath === '/web/chat/bg/kill') {
+            if (dev.killStatus === 'failed') return { code: 500, description: 'simulated kill failure' };
+            return { code: 200, data: { status: dev.killStatus || 'killed' } };
+        }
         return { code: 200, data: null };
     };
     return dev;
@@ -361,6 +368,7 @@ function makeRuntime(opts) {
     const clock = makeClock();
     const frameHandlers = new Map();
     let resumedHandler = null;
+    let listChangedHandler = null;
     const dev = makeDevice(clock, opts);
     const uniStore = new Map();
     const env = {
@@ -387,6 +395,8 @@ function makeRuntime(opts) {
             offFrame: (sid) => frameHandlers.delete(sid),
             onDeviceOffline: () => {},
             onLinkResumed: (fn) => { resumedHandler = fn; },
+            // §3.5 列表变更提示订阅（内核 → 桌面 device_link「*」通道 → 手机）
+            onSessionListChanged: (fn) => { listChangedHandler = fn; },
         },
     };
     const hooks = {
@@ -395,6 +405,8 @@ function makeRuntime(opts) {
             if (fn != null) fn(sid, frame);
         },
         resume() { if (resumedHandler != null) resumedHandler(); },
+        /** 模拟内核经 device_link 透传的列表变更提示帧 */
+        listChanged(reason) { if (listChangedHandler != null) listChangedHandler(reason || 'created'); },
     };
     const mod = loadHook(env);
     const api = mod.useConversations();
@@ -1549,11 +1561,13 @@ await scenario('S21 空壳已处理盖子清除 + 正文回填后重建整轮 Co
         '与最终正文同文的过程 text 段必须移除（不得渲染两遍）');
 });
 
-/* S22 压缩分隔线 PC 对齐（2026-11-27 用户报障「压缩显示和 PC 端不一致」）：
+/* S22 压缩分隔线 PC 对齐（2026-11-27 报障「压缩显示和 PC 端不一致」
+   + 2026-11-28 报障「整批没有把压缩的提示收缩，应在对应批次里」）：
    context_compacted 帧必须落成专用 compacted 分隔线块（PC .context-compacted-divider），
-   而不是 notice 工具行：①先收口运行中批次盖子；②明细='before → after'；
-   ③process=false + batchId 空（整轮 Compact 折叠后仍可见，PC KEEP_VISIBLE）。 */
-await scenario('S22 context_compacted 分隔线：收口盖子 + 明细投影 + Compact 后常驻', async () => {
+   而不是 notice 工具行：①批次成员——加入当前运行批次（不再先收口盖子切成孤行）；
+   ②明细='before → after'（仅数据字段不上屏）；③process=true + batchId=盖子 id
+   （随批次收口折叠、随整轮 Compact 收起，PC PROCESS_SELECTOR 同口径）。 */
+await scenario('S22 context_compacted 分隔线：入批折叠 + 明细投影 + Compact 收起', async () => {
     const sid = 'work-s22';
     const rt = await makeRuntime({ sessionId: sid });
     let s = 1;
@@ -1576,18 +1590,21 @@ await scenario('S22 context_compacted 分隔线：收口盖子 + 明细投影 + 
     // sim 的 i18n 桩恒回显 key：这里锁「取词键必须是 PC 同源 chat.context_compacted」，
     // 12 语言译文与 PC locales 逐语言同值由 verify-mobile-fixes 20b 静态断言保证
     assert.equal(ccd.label, 'chat.context_compacted', '可见文案必须取 PC 同源词条键 chat.context_compacted（不得自造 segment 键）');
-    assert.equal(ccd.process, false, '分隔线不进整轮 Compact（PC KEEP_VISIBLE）');
-    assert.equal(ccd.batchId, '', '分隔线不挂批次（不随盖子折叠）');
+    assert.equal(ccd.process, true, '分隔线是过程行：随整轮 Compact 收起（2026-11-28 用户拍板，PC PROCESS_SELECTOR 同口径）');
+    assert.ok(ccd.batchId.length > 0, '分隔线必须挂在批次盖子下（对应批次里面，而不是和正文同级）');
+    const ownerLid = ai.blocks.find((b) => b.kind === 'batch' && b.id === ccd.batchId);
+    assert.ok(ownerLid != null && ownerLid.status !== 'loading' && ownerLid.batchCollapsed,
+        '轮收口后分隔线所在盖子必须已收口折叠');
+    assert.equal(ccd.batchCollapsed, true, '分隔线随批次收口连坐折叠');
     assert.ok(!ai.blocks.some((b) => b.kind === 'notice'), '不得再落 notice 行');
-    // 帧到达先收口盖子：分隔线之前的批次必须已定格（压缩前/后分界）
-    const ccdIdx = ai.blocks.indexOf(ccd);
-    ai.blocks.slice(0, ccdIdx).filter((b) => b.kind === 'batch').forEach((b) => {
-        assert.ok(b.status !== 'loading' && b.batchCollapsed, '分隔线之前的批次盖子必须已收口折叠');
-    });
-    // 收口后 Compact 折叠态：分隔线仍可见（visibleBlocks 的 !process 过滤放行）
+    // 分隔线与压缩前的工具行同批（不再被 closeBatch 切成盖子外孤行）
+    const toolRow = ai.blocks.find((b) => b.kind === 'tool');
+    assert.ok(toolRow != null && toolRow.batchId === ccd.batchId,
+        '压缩前的工具行与分隔线必须同批（帧到达不再先收口盖子）');
+    // 收口后 Compact 折叠态：分隔线随过程区一起隐藏（不在 !process 可见集合）
     assert.ok(ai.summary.length > 0 && !ai.compactOpen, '轮收口后应处于 Compact 折叠态');
-    assert.ok(ai.blocks.filter((b) => !b.process).some((b) => b.kind === 'compacted'),
-        'Compact 折叠态下分隔线必须仍在可见集合（!process 常驻）');
+    assert.ok(!ai.blocks.filter((b) => !b.process).some((b) => b.kind === 'compacted'),
+        'Compact 折叠态下分隔线不得再浮在盖子与正文之间（本次报障形态）');
     // 无明细帧（args 缺失）：compactDetail 空串，分隔线仍渲染
     const sid2 = 'work-s22b';
     const rt2 = await makeRuntime({ sessionId: sid2 });
@@ -1626,9 +1643,891 @@ await scenario('S22 context_compacted 分隔线：收口盖子 + 明细投影 + 
     assert.equal(ccds.length, 2, '重复压缩帧必须去重（同明细相邻），真实二次压缩正常画线');
     assert.equal(ccds[0].compactDetail, '100 → 40');
     assert.equal(ccds[1].compactDetail, '90 → 30');
+    // 【2026-11-28 终态闸门】done 之后迟到的压缩帧一律丢弃：
+    // 不得新增分隔线、更不得在终态消息上重开 loading 计时盖子（无人再收口）
+    rt3.dev.append(h('context_compacted', { args: { beforeMessages: 80, afterMessages: 20 } }));
+    await rt3.clock.tick(300);
+    assert.equal(ai3.blocks.filter((b) => b.kind === 'compacted').length, 2,
+        '终态后迟到压缩帧必须丢弃（runSettled 闸门）');
+    assert.ok(!ai3.blocks.some((b) => b.kind === 'batch' && b.status === 'loading'),
+        '迟到压缩帧不得重开计时盖子');
 });
 
-/* ---------------- 汇总 ---------------- */
+/* S23 【2026-11-28 用户报障「移动端问答卡显示与 PC 不一致 + 把卡前的过程和卡后的
+   过程统一折叠，PC 是按顺序折叠」】
+   真因 ①：question 帧只 closeBatch、不清 state.batchId——续跑段并回同一条 AI 消息后，
+   bubble 按 batchId 聚合，卡前/卡后成员可能落同一盖子下被统一折叠（卡夹在中间）。
+   修复：建卡处清 state，卡后首个过程帧必开新盖子；卡 process=false 且 bubble 把交互卡
+   独立成段（锚点语义 = PC isInteractiveCard）。
+   真因 ②：已答回显只把答案原文拼一行灰字；PC 是 .qa-record「我的回答」记录卡
+   （题面 + 短标题 + 说明 + 补充 + ✓/—）。修复：resolvedItems 结构化投影
+   （questionOptionView / formatQuestionAnswerForRecord 同构）。 */
+await scenario('S23 问答卡：卡前/卡后过程分属两个盖子按顺序折叠 + 已答记录卡结构化', async () => {
+    const sid = 'work-s23';
+    const rt = await makeRuntime({ sessionId: sid });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-23', ...(extra || {}) });
+    rt.dev.running = true;
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    rt.dev.emit(f('user', { text: 'Q23' }), rt.hooks);
+    rt.dev.emit(f('reason', { text: 'think before ask' }), rt.hooks);
+    rt.dev.emit(f('action_start', { actionId: 't23a', toolName: 'bash', args: { command: 'ls' } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 't23a', toolName: 'bash', text: 'ok', durationMs: 2 }), rt.hooks);
+    // 卡前批次正在运行时到达 question 帧
+    rt.dev.emit(f('question', {
+        actionId: 'q-23', toolName: 'ask_user',
+        args: { questions: [{
+            header: '选哪个方案？', detail: '说明文字',
+            options: [
+                { label: '方案A：最小改动，只动一个文件' },
+                { label: '方案B：补齐信号源，根治（推荐）', recommended: true },
+                { label: '方案C', description: '模型直接给了说明' },
+            ],
+        }, { header: '多选哪些？', multiSelect: true, options: [{ label: 'X' }, { label: 'Y' }] }] },
+    }), rt.hooks);
+    await drainMicrotasks();
+    let tail = lastAi(rt.conv);
+    const card = tail.blocks.find((b) => b.actionId === 'q-23');
+    assert.ok(card != null && card.interact === 'question' && card.process === false, '问答卡必须待答且不进整轮折叠');
+    assert.equal(card.batchId, '', '问答卡不得挂在任何批次下（PC isInteractiveCard：永不进成员）');
+    // 卡前批次：盖子已收口折叠，卡前两个成员（思考+工具）归属该盖子
+    const lids = tail.blocks.filter((b) => b.kind === 'batch');
+    assert.equal(lids.length, 1, 'question 帧前只应有一个盖子');
+    const beforeLid = lids[0];
+    assert.ok(beforeLid.status !== 'loading' && beforeLid.batchCollapsed, '卡前盖子必须已被 closeBatch 收口折叠');
+    assert.ok(tail.blocks.filter((b) => b.kind === 'thinking' || b.kind === 'tool').every((b) => b.batchId === beforeLid.id),
+        '卡前成员必须全部归属卡前盖子');
+    // 挂起收口
+    rt.dev.running = false;
+    rt.dev.emit(f('done', { suspended: true }), rt.hooks);
+    await drainMicrotasks();
+    // 桌面端作答（带完整 answers）→ 续跑段过程帧
+    rt.dev.running = true;
+    rt.dev.emit(f('question_answered', { actionId: 'q-23', args: { answers: [
+        { index: 0, text: '方案B：补齐信号源，根治（推荐）', custom: false },
+        { index: 1, text: 'X、Y', texts: ['X', 'Y'] },
+    ] } }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    const resolved = tail.blocks.find((b) => b.actionId === 'q-23');
+    assert.equal(resolved.interact, 'resolved', '作答帧必须闭环挂起卡');
+    // 记录卡结构化投影（PC .qa-record 口径）
+    assert.equal(resolved.resolvedItems.length, 2, '记录行数必须等于题数');
+    const r0 = resolved.resolvedItems[0];
+    assert.equal(r0.header, '选哪个方案？', '记录行必须带题面');
+    assert.equal(r0.skipped, false);
+    // PC splitQuestionLabel 口径：按最靠前的合格分隔点「：」劈出「方案B」（3 码点 ≥ 下限 2），
+    // 标题合格就不从说明里 lift；说明末尾「（推荐）」剥掉（推荐只由胶囊表达一次）
+    assert.equal(r0.title, '方案B', '长 label 必须按「：」拆出短标题（PC 同口径，不 lift 合格标题）');
+    assert.equal(r0.supplement, '', '无补充时为空');
+    assert.equal(r0.desc, '补齐信号源，根治', '拆出的说明必须保留，且末尾「（推荐）」剥除（与推荐胶囊去重）');
+    const r1 = resolved.resolvedItems[1];
+    assert.equal(r1.header, '多选哪些？');
+    assert.equal(r1.title, 'X、Y', '多选记录：texts 逐项反查短标题以「、」连接');
+    // 【分段折叠核心断言】续跑段过程帧必须开【新盖子】，与卡前盖子不同 id
+    rt.dev.emit(f('reason', { text: 'think after ask' }), rt.hooks);
+    rt.dev.emit(f('action_start', { actionId: 't23b', toolName: 'bash', args: { command: 'pwd' } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 't23b', toolName: 'bash', text: 'ok', durationMs: 1 }), rt.hooks);
+    rt.dev.emit(f('text', { text: 'final body 23' }), rt.hooks);
+    await rt.clock.tick(200);
+    tail = lastAi(rt.conv);
+    const lids2 = tail.blocks.filter((b) => b.kind === 'batch');
+    if (lids2.length !== 2) {
+        console.log('S23 DEBUG all msgs:', JSON.stringify(rt.conv.messages.map((m) => ({ id: m.id, role: m.role, status: m.status, blocks: m.blocks.map((b) => b.kind + ':' + (b.actionId || b.batchId)) })), null, 0));
+    }
+    // 【同一气泡 · PC 锚点语义】续跑段必须并回卡所在的那条 AI 消息，不得另起新消息
+    // （否则视觉上是「上条盖子 → 卡 → 下条盖子」三段竖排，正是用户截图形态）
+    const aiMsgs = rt.conv.messages.filter((m) => m.role === 'ai');
+    assert.equal(aiMsgs.length, 1, '挂起续跑段必须并回卡所在尾条（同一条 AI 消息内按锚点分段，PC 同款）');
+    assert.equal(tail.blocks.indexOf(resolved) >= 0, true, '已答卡必须仍在续跑段所在的同一条消息里');
+    assert.equal(lids2.length, 2, '卡后过程帧必须开新盖子（卡前/卡后两个盖子按顺序各自折叠）');
+    const afterLid = lids2[1];
+    assert.notEqual(afterLid.id, beforeLid.id, '卡后盖子必须是新 batchId，不得并回卡前盖子');
+    const afterTool = tail.blocks.find((b) => b.kind === 'tool' && b.actionId === 't23b');
+    assert.ok(afterTool != null && afterTool.batchId === afterLid.id, '续跑段工具行必须归属卡后新盖子');
+    // blocks 时序：卡前盖子 → 卡前成员 → 卡 → 卡后盖子 → 卡后成员（卡留在原位，PC 锚点语义）
+    const iBefore = tail.blocks.indexOf(beforeLid), iCard = tail.blocks.indexOf(resolved), iAfter = tail.blocks.indexOf(afterLid);
+    assert.ok(iBefore < iCard && iCard < iAfter, '时序必须为：卡前盖子 → 卡 → 卡后盖子（不得把卡搬走或统一折叠）');
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'done', '续跑段 done 必须收口');
+    // 整轮 Compact 折叠态：卡常驻（process=false），两个盖子都收口
+    assert.ok(tail.summary.length > 0 && !tail.compactOpen, '收口后处于 Compact 折叠态');
+    assert.ok(tail.blocks.filter((b) => b.kind === 'batch').every((b) => b.status !== 'loading' && b.batchCollapsed),
+        '两个盖子必须都已收口折叠');
+    // 【回归 · 跳过态】skipped 题 → 记录行 skipped=true（UI 显示「已跳过」—）
+    rt.dev.emit(f('user', { text: 'Q23b' }), rt.hooks);
+    rt.dev.emit(f('reason', { text: 'think 23b' }), rt.hooks);
+    rt.dev.emit(f('question', { actionId: 'q-23b', toolName: 'ask_user', args: { questions: [{ header: '跳过我', options: [{ label: 'A' }] }] } }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('question_answered', { actionId: 'q-23b', args: { answers: [{ index: 0, text: '', skipped: true }] } }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    const sk = tail.blocks.find((b) => b.actionId === 'q-23b');
+    assert.ok(sk != null && sk.interact === 'resolved' && sk.resolvedItems.length === 1 && sk.resolvedItems[0].skipped === true,
+        'skipped 题必须落 skipped 记录行（UI 渲染「已跳过」）');
+});
+
+/* S24 【2026-11-28 code review · 续跑并回尾条的三个漏洞】
+   ① 挂起前正文丢失：挂起收口 promoteLastTextSegment 已把最后一段正文提升为 msg.text 并
+      从 blocks 移除；翻回 processing 后续跑收口再提升 blocks 里最后一段并覆写 msg.text，
+      挂起前的回答被顶掉。修复：翻回时把挂起前正文还原成 text 段块插回卡【之前】。
+   ② 卡后首个 text delta 被丢：question 帧不是 processKind、不收口正文段，续跑首个 text 帧
+      复用 textKey 指向【已被提升移除】的卡前段 → blockOf 为 null 直接 return。修复：question
+      帧与闭环两处都清 textKey / closeTextSegment。
+   ③ 竞态孤儿盖子：内核「作答即广播 question_answered」，帧可先于 HTTP 响应到达并开出
+      【新盖子】；resolveInteract(onOk) 若无条件清 state.batchId/batchOpen，新盖子成孤儿
+      （永久「正在执行中」）。修复：尾条仍有 loading 盖子 = 续跑已开跑，不动 state。 */
+await scenario('S24 问答续跑：挂起前正文保留 + 卡后首 delta 不丢 + 作答帧先于 HTTP 响应不留孤儿盖子', async () => {
+    const sid = 'work-s24';
+    const rt = await makeRuntime({ sessionId: sid });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-24', ...(extra || {}) });
+    rt.dev.running = true;
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    rt.dev.emit(f('user', { text: 'Q24' }), rt.hooks);
+    // 挂起前已有一段完整回答（提问前正文）
+    rt.dev.emit(f('text', { text: 'answer before ask' }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('question', { actionId: 'q-24', toolName: 'ask_user', args: { questions: [{ header: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }] } }), rt.hooks);
+    await drainMicrotasks();
+    const fillCalls0 = rt.dev.requests.filter((r) => r.path === '/web/chat/messages').length;
+    rt.dev.running = false;
+    rt.dev.emit(f('done', { suspended: true }), rt.hooks);
+    await drainMicrotasks();
+    let tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'done', '挂起收口必须落终态');
+    /* 【2026-11-28 用户报障「问答卡会在上个正文上面」契约反转】卡后无正文时，卡前正文
+       不再提升为 msg.text（模板把 msg.text 画在过程区之后 → 卡压正文）。留在过程区原位。 */
+    assert.equal(tail.text, '', '挂起收口：卡后无正文时不得把卡前正文提升为最终正文（否则画到卡下面）');
+    const card = tail.blocks.find((b) => b.actionId === 'q-24');
+    assert.ok(card != null && card.interact === 'question', '挂起卡必须待答');
+    const preSeg = tail.blocks.find((b) => b.kind === 'text' && b.body === 'answer before ask');
+    assert.ok(preSeg != null, '卡前正文必须留在过程区（按原时序渲染在卡上方）');
+    assert.ok(tail.blocks.indexOf(preSeg) < tail.blocks.indexOf(card), '过程区时序：正文段 → 卡');
+    assert.ok(preSeg.process === true, '卡前正文是过程段（随 Compact 折叠，与 PC 同口径）');
+    // 挂起轮无最终正文 → compactTurn 不折叠（桌面：停止/挂起且无正文不生成整轮摘要），
+    // 过程区展开：卡前回答在等待期间必须可见，不得被藏进折叠区
+    assert.equal(tail.summary, '', '挂起且无最终正文：不生成整轮折叠');
+    assert.deepEqual(renderOrder(tail, !tail.compactOpen && tail.summary.length > 0), ['TEXT:answer before ask', 'CARD:question'],
+        '模板垂直顺序：正文在上、卡在下；不得出现「卡 → FINAL:卡前正文」');
+
+    // ② 他端作答（帧路径）→ 续跑首个过程帧开新盖子 → 续跑正文
+    rt.dev.running = true;
+    rt.dev.emit(f('question_answered', { actionId: 'q-24', args: { answers: [{ index: 0, text: 'A' }] } }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'processing', '续跑段并回卡所在尾条');
+    assert.equal(tail.text, '', '翻回 processing 必须清掉 msg.text（否则同一段正文画两遍）');
+    const restored = tail.blocks.filter((b) => b.kind === 'text' && b.body === 'answer before ask');
+    assert.equal(restored.length, 1, '卡前正文段恰好一份（段仍在原位时不得重复插回）');
+    assert.ok(tail.blocks.indexOf(restored[0]) < tail.blocks.indexOf(card), '卡前正文段必须在卡【之前】（时序：回答 → 提问）');
+    assert.deepEqual(renderOrder(tail, false), ['TEXT:answer before ask', 'CARD:resolved'],
+        '模板垂直顺序（续跑中）：正文在上、卡在下，且正文不得重复');
+    const fillCalls1 = rt.dev.requests.filter((r) => r.path === '/web/chat/messages').length;
+    assert.equal(fillCalls1, fillCalls0, 'msg.text 为空是预期态（锚点判定未提升），挂起/续跑期间不得向快照回填卡前正文');
+    // 续跑段：工具 + 正文。首 delta 绝不能因 textKey 指向已移除段而被丢
+    rt.dev.emit(f('reason', { text: 'think after' }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 't24', toolName: 'bash', text: 'ok', durationMs: 1 }), rt.hooks);
+    rt.dev.emit(f('text', { text: 'answer after ask' }), rt.hooks);
+    await rt.clock.tick(200);
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'done', '续跑段 done 必须收口');
+    assert.equal(tail.text, 'answer after ask', '最终正文必须是续跑段新正文');
+    const kept = tail.blocks.filter((b) => b.kind === 'text');
+    assert.ok(kept.some((b) => b.body === 'answer before ask'), '挂起前回答必须留在过程区（随 Compact 折叠），不得被顶掉');
+    assert.ok(!kept.some((b) => b.body === 'answer after ask'), '最终正文不得在过程区重复渲染');
+    assert.ok(kept.every((b) => b.body === 'answer before ask'), '卡后首 delta 不得拼进卡前段（textKey 残留）');
+    assert.ok(tail.counts.texts >= 1, '卡前正文段计入 texts（Compact chips）');
+    assert.ok(tail.blocks.filter((b) => b.kind === 'batch').every((b) => b.status !== 'loading' && b.batchCollapsed),
+        '续跑段盖子必须随 done 收口折叠');
+});
+
+await scenario('S24b 本端作答：question_answered 帧先于 HTTP 响应到达，新盖子不得被 resolveInteract 清成孤儿', async () => {
+    const sid = 'work-s24b';
+    const rt = await makeRuntime({ sessionId: sid, latency: 400 });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-24b', ...(extra || {}) });
+    rt.dev.running = true;
+    // 与 S6b 同款搭建：先 append user 帧，setActive 的回放链路（延迟 400ms）消费它
+    rt.dev.append(f('user', { text: 'Q24b' }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(1600); // 首屏完成、running 接流、看门狗已武装
+    rt.dev.emit(f('question', { actionId: 'q-24b', toolName: 'ask_user', args: { questions: [{ header: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }] } }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.running = false;
+    rt.dev.emit(f('done', { suspended: true }), rt.hooks);
+    await drainMicrotasks();
+    let tail = lastAi(rt.conv);
+    assert.ok(tail != null, '回放后必须已有 AI 尾条');
+    const card = tail.blocks.find((b) => b.actionId === 'q-24b');
+    assert.ok(card != null && card.interact === 'question', '挂起卡必须待答');
+    // 本端选 A 并提交（HTTP 延迟 400ms，onOk 尚未回调）
+    rt.api.setQuestionAnswer(sid, card.actionId, 0, { index: 0, text: 'A', selectedLabel: 'A', selectedLabels: [], supplement: '', skipped: false, custom: false, answered: true });
+    rt.api.answerQuestion(sid, card.actionId);
+    assert.equal(card.submitting, true, '提交中');
+    // 内核「作答即广播」+ spawn_resume 立刻吐帧：帧先于 HTTP 响应到达
+    rt.dev.running = true;
+    rt.dev.emit(f('question_answered', { actionId: 'q-24b', args: { answers: [{ index: 0, text: 'A' }] } }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('reason', { text: 'resume think' }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    const openLid = tail.blocks.find((b) => b.kind === 'batch' && b.status === 'loading');
+    assert.ok(openLid != null, '续跑首个过程帧必须开新盖子（此时 HTTP 响应未回）');
+    const resumeTool = 't-24b';
+    rt.dev.emit(f('action_start', { actionId: resumeTool, toolName: 'bash', args: { command: 'ls' } }), rt.hooks);
+    await drainMicrotasks();
+    // HTTP 响应回来 → resolveInteract(onOk)：不得把新盖子的 state 清掉
+    await rt.clock.tick(600);
+    tail = lastAi(rt.conv);
+    assert.equal(card.interact, 'resolved', '本端作答成功后卡必须闭环');
+    const afterTool = tail.blocks.find((b) => b.actionId === resumeTool);
+    assert.ok(afterTool != null && afterTool.batchId === openLid.id, '新盖子之后的成员必须归属该新盖子（state 未被清）');
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    const lid = tail.blocks.find((b) => b.id === openLid.id);
+    assert.ok(lid != null && lid.status !== 'loading' && lid.batchCollapsed,
+        '续跑 done 必须能收口新盖子（孤儿盖子 = 永久「正在执行中」）');
+});
+
+await scenario('S25 电脑新建任务：内核列表变更提示 → 手机侧栏去抖重拉，新任务出现在列表', async () => {
+    const sid = 'work-s25';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    assert.equal(rt.api.conversations.value.length, 1, '初始只有本会话');
+    const listCalls0 = rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').length;
+    // 电脑端新建任务：内核落盘 → /web/chat/sessions 多一行 → 广播 session_list_changed(created)
+    rt.dev.sessionRows = [
+        { sessionId: 'work-pcnew', label: 'PC 新建的任务', time: rt.clock.now() + 1 },
+        { sessionId: sid, label: 'sim', time: rt.clock.now() },
+    ];
+    rt.hooks.listChanged('created');
+    // 去抖 400ms 内不拉；连发多帧（新建→改名）也只登记 pending
+    rt.hooks.listChanged('renamed');
+    const listCallsDuringDebounce = rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').length;
+    assert.equal(listCallsDuringDebounce, listCalls0, '去抖窗口内不得发起列表请求');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    const ids = rt.api.conversations.value.map((c) => c.id);
+    assert.ok(ids.includes('work-pcnew'), '提示后侧栏列表必须出现电脑新建的任务（用户报障：「电脑新建任务，侧栏不刷新」）');
+    assert.equal(rt.api.conversations.value.length, 2, '本会话仍在列表');
+    const listCalls1 = rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').length;
+    assert.ok(listCalls1 > listCalls0, '去抖窗口结束后必须重拉一次');
+    // 改名提示：标题必须跟着更新。
+    rt.dev.sessionRows = [
+        { sessionId: 'work-pcnew', label: 'PC 新建的任务（改名后）', time: rt.clock.now() + 2 },
+        { sessionId: sid, label: 'sim', time: rt.clock.now() },
+    ];
+    rt.hooks.listChanged('renamed');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    const listCalls2 = rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').length;
+    assert.ok(listCalls2 > listCalls1, '改名提示后必须重拉一次');
+    assert.equal(rt.api.conversations.value.find((c) => c.id === 'work-pcnew').title, 'PC 新建的任务（改名后）', '改名提示后标题必须更新');
+    // 删除：电脑删掉该任务 → 提示 deleted → 列表摘除
+    rt.dev.sessionRows = [{ sessionId: sid, label: 'sim', time: rt.clock.now() }];
+    rt.hooks.listChanged('deleted');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    assert.ok(!rt.api.conversations.value.some((c) => c.id === 'work-pcnew'), '删除提示后侧栏必须摘掉已删任务');
+});
+
+/* S26-PROBE 渲染层探针（2026-11-28 用户报障「问答卡会在上个正文上面」）：
+   S23/S24 只断言 blocks 数组时序，从未断言【模板垂直顺序】。这里复刻
+   app-chat-bubble.uvue 模板的分段/过滤规则（segments / visibleBlocks / changesBlocks），
+   把真实 hook 产出的消息投影成「用户自上而下看到的行序」。 */
+function renderOrder(m, collapsed) {
+    // 报错轮（hasFatal）：变更卡不钉尾，留在过程区原时序位（与 app-chat-bubble.uvue 同口径）
+    const hasFatal = m.blocks.some((b) => b.kind === 'error');
+    const visible = m.blocks.filter((b) => {
+        if (!hasFatal && (b.args === 'fileChanges' || b.changes.length > 0)) return false;
+        if (collapsed) return !b.process;
+        return b.kind === 'batch' || b.kind === 'agent' || !(m.blocks.some((h) => h.kind === 'batch' && h.id === b.batchId && h.batchCollapsed));
+    });
+    const out = [];
+    visible.forEach((b) => {
+        if (b.interact.length > 0) { out.push('CARD:' + b.interact); return; }
+        if (b.args === 'fileChanges' || b.changes.length > 0) { out.push('CHANGES:' + (b.changes.length)); return; }
+        if (b.kind === 'batch') { out.push('LID:' + (b.batchCollapsed ? 'closed' : 'open')); return; }
+        if (b.kind === 'text') { out.push('TEXT:' + b.body); return; }
+        out.push(b.kind);
+    });
+    if (!hasFatal && m.blocks.some((b) => b.args === 'fileChanges' || b.changes.length > 0)) {
+        m.blocks.filter((b) => b.args === 'fileChanges' || b.changes.length > 0).forEach((b) => out.push('CHANGES:' + b.changes.length));
+    }
+    if (!m.thinking && m.text.length > 0) out.push('FINAL:' + m.text);
+    return out;
+}
+await scenario('S26 问答卡垂直顺序：卡不得压在上一个正文上面（实时挂起/续跑/历史回放三路径）', async () => {
+    const collapsedOf = (m) => !m.compactOpen && m.summary.length > 0;
+    const sid = 'work-s26p';
+    const rt = await makeRuntime({ sessionId: sid });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-26', ...(extra || {}) });
+    rt.dev.running = true;
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    rt.dev.emit(f('user', { text: 'Q26' }), rt.hooks);
+    rt.dev.emit(f('text', { text: 'PRE' }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('question', { actionId: 'q-26', toolName: 'ask_user', args: { questions: [{ header: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }] } }), rt.hooks);
+    await drainMicrotasks();
+    assert.deepEqual(renderOrder(lastAi(rt.conv), false), ['TEXT:PRE', 'CARD:question'], '挂起中：正文在上、卡在下');
+    rt.dev.running = false;
+    rt.dev.emit(f('done', { suspended: true }), rt.hooks);
+    await drainMicrotasks();
+    let tail = lastAi(rt.conv);
+    assert.deepEqual(renderOrder(tail, collapsedOf(tail)), ['TEXT:PRE', 'CARD:question'],
+        '挂起收口：折叠态过程区展开时正文仍在卡上方；不得出现「卡 → FINAL:PRE」');
+    // 挂起轮无正文 → compactTurn 生成 suspended 摘要折叠；折叠态下过程区整体收起，只常驻卡
+    if (collapsedOf(tail)) {
+        const folded = renderOrder(tail, true);
+        assert.ok(folded.indexOf('FINAL:PRE') < 0, '折叠态绝不得把卡前正文以最终正文形态画到卡下面');
+    }
+    rt.dev.running = true;
+    rt.dev.emit(f('question_answered', { actionId: 'q-26', args: { answers: [{ index: 0, text: 'A' }] } }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    const mid = renderOrder(tail, false);
+    assert.equal(mid.filter((r) => r === 'TEXT:PRE' || r === 'FINAL:PRE').length, 1, '续跑中：卡前正文恰好渲染一次（不得段+最终正文各画一遍）');
+    assert.ok(mid.indexOf('CARD:resolved') > mid.indexOf('TEXT:PRE'), '续跑中：卡在卡前正文之下');
+    rt.dev.emit(f('text', { text: 'POST' }), rt.hooks);
+    await rt.clock.tick(200);
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.deepEqual(renderOrder(tail, collapsedOf(tail)), ['CARD:resolved', 'FINAL:POST'],
+        '续跑收口折叠态：卡前正文随过程区折叠，最终正文=卡后新正文（在卡下方，时序正确）');
+    // 复现变体 B：手机【打开已完成历史】（replay 路径，用户实机最常见形态）
+    const sidB = 'work-s26b';
+    const rtB = await makeRuntime({ sessionId: sidB, latency: 0 });
+    let s2 = 1;
+    const g = (type, extra) => ({ eventSeq: s2++, type, sessionId: sidB, runId: 'run-26b', ...(extra || {}) });
+    rtB.dev.append(g('user', { text: 'Q26b' }), rtB.hooks);
+    rtB.dev.append(g('text', { text: 'PRE-B' }), rtB.hooks);
+    rtB.dev.append(g('question', { actionId: 'q-26b', toolName: 'ask_user', args: { questions: [{ header: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }] } }), rtB.hooks);
+    rtB.dev.append(g('done', { suspended: true }), rtB.hooks);
+    rtB.api.setActive(sidB);
+    await rtB.clock.tick(300);
+    await drainMicrotasks();
+    const tailB = lastAi(rtB.conv);
+    assert.equal(tailB.status, 'done', '历史回放尾条必须收口');
+    assert.equal(tailB.text, '', '历史回放：卡后无正文时不得把卡前正文提升为 msg.text');
+    const histFolded = renderOrder(tailB, true);
+    assert.ok(histFolded.indexOf('FINAL:PRE-B') < 0, '历史折叠态：不得出现「已答卡 → 卡前正文」（用户实机报障形态）');
+    const fillCallsB = rtB.dev.requests.filter((r) => r.path === '/web/chat/messages').length;
+    // 首屏打开可能因 replay 缺正文走一次快照降级探针（rebuildHistory）；收口后不得再为「预期态空正文」补拉
+    assert.ok(fillCallsB <= 1, '历史回放：预期态空正文不得触发快照回填（至多首屏一次降级探针），实际 ' + fillCallsB);
+    // 变体 C：历史里「卡已答 + 续跑有新正文」——卡前旧正文随过程区折叠，最终正文=卡后新正文
+    const sidC = 'work-s26c';
+    const rtC = await makeRuntime({ sessionId: sidC, latency: 0 });
+    let s3 = 1;
+    const h = (type, extra) => ({ eventSeq: s3++, type, sessionId: sidC, runId: 'run-26c', ...(extra || {}) });
+    rtC.dev.append(h('user', { text: 'Q26c' }), rtC.hooks);
+    rtC.dev.append(h('text', { text: 'PRE-C' }), rtC.hooks);
+    rtC.dev.append(h('question', { actionId: 'q-26c', toolName: 'ask_user', args: { questions: [{ header: '选哪个？', options: [{ label: 'A' }] }] } }), rtC.hooks);
+    rtC.dev.append(h('question_answered', { actionId: 'q-26c', args: { answers: [{ index: 0, text: 'A' }] } }), rtC.hooks);
+    rtC.dev.append(h('text', { text: 'POST-C' }), rtC.hooks);
+    rtC.dev.append(h('done', {}), rtC.hooks);
+    rtC.api.setActive(sidC);
+    await rtC.clock.tick(300);
+    await drainMicrotasks();
+    const tailC = lastAi(rtC.conv);
+    assert.deepEqual(renderOrder(tailC, collapsedOf(tailC)), ['CARD:resolved', 'FINAL:POST-C'], '历史已答+续跑：折叠态只常驻卡 + 卡后新正文');
+    const allC = renderOrder(tailC, false);
+    assert.ok(allC.indexOf('TEXT:PRE-C') < allC.indexOf('CARD:resolved') && allC.indexOf('CARD:resolved') < allC.indexOf('FINAL:POST-C'),
+        '历史展开态完整时序：卡前正文 → 卡 → 卡后正文');
+});
+
+/* S26b 【探针补建卡路径】question 帧漏收（挂起时手机没开会话 / 重连补帧已翻过它）：
+   回放把卡前正文提升成 msg.text 并收口，随后 pendingQuestion 探针把卡 push 到 blocks
+   末尾——旧实现同样画成「卡 → 卡前正文」。修复：补卡前把正文还原为过程段 + 清 msg.text。 */
+await scenario('S26b 探针补建卡：卡前正文不得以最终正文形态画到卡下面', async () => {
+    const sid = 'work-s26d';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-26d', ...(extra || {}) });
+    // 落盘流：user → 正文 → done（无 question 帧：模拟帧漏收）
+    rt.dev.append(f('user', { text: 'Q26d' }), rt.hooks);
+    rt.dev.append(f('text', { text: 'PRE-D' }), rt.hooks);
+    rt.dev.append(f('done', { suspended: true }), rt.hooks);
+    // 内核权威态（契约 §3.4 冻结形态：顶层 questions，无 args 包裹）
+    rt.dev.pendingQuestion = { actionId: 'q-26d', questions: [{ header: '探针补建的题？', options: [{ label: 'A' }, { label: 'B' }] }] };
+    rt.api.setActive(sid);
+    await rt.clock.tick(600);
+    await drainMicrotasks();
+    const tail = lastAi(rt.conv);
+    const card = tail.blocks.find((b) => b.actionId === 'q-26d');
+    assert.ok(card != null && card.interact === 'question' && card.status === 'warn', '探针必须补建待答卡');
+    assert.equal(tail.text, '', '补卡时不得让卡前正文以 msg.text 形态留在卡下面');
+    const seg = tail.blocks.find((b) => b.kind === 'text' && b.body === 'PRE-D');
+    assert.ok(seg != null, '卡前正文必须还原为过程段');
+    assert.ok(tail.blocks.indexOf(seg) < tail.blocks.indexOf(card), '时序：卡前正文段 → 卡');
+    assert.deepEqual(renderOrder(tail, !tail.compactOpen && tail.summary.length > 0), ['TEXT:PRE-D', 'CARD:question'],
+        '模板垂直顺序：正文在上、卡在下');
+    assert.ok(tail.counts.texts >= 1, '还原段计入 texts chip');
+    // 幂等：再探一次不重复插段
+    rt.dev.pendingQuestion = null; // 他端已答 → 权威 null → 僵尸卡收口
+    await rt.clock.tick(100);
+    assert.equal(tail.blocks.filter((b) => b.kind === 'text' && b.body === 'PRE-D').length, 1, '卡前正文段恰好一份');
+});
+
+/* S27 【2026-11-28 用户报障「报错后移动端显示的消息顺序和 PC 端不一致」】
+   PC 报错轮：classifyChildren 对 .chunk-error 命中直接 null → compactBubble 不重排，
+   纯按帧时序（… → 正文 → 工具 → 错误，错误恒在最后）。移动端旧实现把错误【前】的
+   最后一段正文提升为 msg.text，模板把它画到过程区之后 → 「错误 → 正文」颠倒。
+   修复：promoteLastTextSegment / fillMissingFinalText 把错误块当时序锚点（不提升、
+   不回填），正文段留在过程区原位。实时 + 历史回放两路径都必须是「正文 → 错误」。 */
+await scenario('S27 报错轮顺序：错误块恒在最后，错误前正文不得提升为最终正文画到错误下方', async () => {
+    // 路径 A：实时流（手机开着会话）
+    const sid = 'work-s27';
+    const rt = await makeRuntime({ sessionId: sid });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-27', ...(extra || {}) });
+    rt.dev.running = true;
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    rt.dev.emit(f('user', { text: 'Q27' }), rt.hooks);
+    rt.dev.emit(f('action_start', { actionId: 'a27', toolName: 'bash', args: { command: 'ls' } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 'a27', toolName: 'bash', text: 'ok', durationMs: 30 }), rt.hooks);
+    rt.dev.emit(f('text', { text: 'BODY-A' }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('action_start', { actionId: 'a27b', toolName: 'read', args: { file_path: 'x' } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 'a27b', toolName: 'read', text: 'body', durationMs: 10 }), rt.hooks);
+    rt.dev.running = false;
+    // 【断言拆分 · code review】旧断言 fillCalls <= 1 无法区分「被锚点拦住」和「恰好只探了一次」。
+    // 改为在收口帧【之前】记基线（此时只可能有首屏 setActive 的 replay 降级探针，S26b 同口径），
+    // 收口后跨越重试窗的增量必须恒为 0 —— 任何收口后补拉都是错误锚点失效。
+    const probesBefore = rt.dev.requests.filter((r) => r.path === '/web/chat/messages').length;
+    assert.ok(probesBefore <= 1, '收口前只允许首屏降级探针（至多一次），实际 ' + probesBefore);
+    rt.dev.emit(f('error', { text: 'LLM stream timed out: no data received for 150s' }), rt.hooks);
+    await drainMicrotasks();
+    await rt.clock.tick(2000); // 越过 fillMissingFinalText 的 1.5s 重试窗
+    const tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'stopped', '错误帧收口为 stopped');
+    const err = tail.blocks.find((b) => b.kind === 'error');
+    assert.ok(err != null && err.body.indexOf('LLM stream timed out') >= 0, '错误块常驻');
+    assert.equal(tail.text, '', '错误前正文不得提升为 msg.text（否则模板画到错误下方）');
+    const seg = tail.blocks.find((b) => b.kind === 'text' && b.body === 'BODY-A');
+    assert.ok(seg != null, '错误前正文必须留在过程区原时序位');
+    assert.ok(tail.blocks.indexOf(seg) < tail.blocks.indexOf(err), 'blocks 时序：正文段 → 错误');
+    const order = renderOrder(tail, !tail.compactOpen && tail.summary.length > 0);
+    assert.equal(order[order.length - 1], 'error', '模板垂直顺序：错误块恒最后（PC 同款），实际 ' + JSON.stringify(order));
+    assert.ok(order.indexOf('TEXT:BODY-A') >= 0 && order.indexOf('TEXT:BODY-A') < order.indexOf('error'),
+        '正文在错误上方（展开态可见），实际 ' + JSON.stringify(order));
+    assert.ok(order.indexOf('FINAL:') < 0, '不得出现 FINAL:（PC 报错轮无最终正文）');
+    const fillAfter = rt.dev.requests.filter((r) => r.path === '/web/chat/messages').length - probesBefore;
+    assert.equal(fillAfter, 0, '错误锚点：收口后不得向快照回填错误前正文（收口后增量必须为 0），实际 ' + fillAfter);
+    // 路径 B：历史回放（用户手机截图形态：打开已结束会话）
+    const sidB = 'work-s27b';
+    const rtB = await makeRuntime({ sessionId: sidB, latency: 0 });
+    let s2 = 1;
+    const g = (type, extra) => ({ eventSeq: s2++, type, sessionId: sidB, runId: 'run-27b', ...(extra || {}) });
+    rtB.dev.append(g('user', { text: 'Q27b' }), rtB.hooks);
+    rtB.dev.append(g('action_start', { actionId: 'b1', toolName: 'bash', args: { command: 'ls' } }), rtB.hooks);
+    rtB.dev.append(g('action_end', { actionId: 'b1', toolName: 'bash', text: 'ok', durationMs: 30 }), rtB.hooks);
+    rtB.dev.append(g('text', { text: 'BODY-B' }), rtB.hooks);
+    rtB.dev.append(g('action_start', { actionId: 'b2', toolName: 'read', args: { file_path: 'y' } }), rtB.hooks);
+    rtB.dev.append(g('action_end', { actionId: 'b2', toolName: 'read', text: 'body', durationMs: 10 }), rtB.hooks);
+    rtB.dev.append(g('error', { text: 'LLM stream timed out' }), rtB.hooks);
+    rtB.api.setActive(sidB);
+    await rtB.clock.tick(600);
+    await drainMicrotasks();
+    const tailB = lastAi(rtB.conv);
+    const errB = tailB.blocks.find((b) => b.kind === 'error');
+    assert.ok(errB != null, '历史回放错误块齐全');
+    assert.equal(tailB.text, '', '历史回放：错误前正文不得提升为最终正文');
+    const orderB = renderOrder(tailB, !tailB.compactOpen && tailB.summary.length > 0);
+    assert.equal(orderB[orderB.length - 1], 'error', '历史回放模板顺序：错误块恒最后，实际 ' + JSON.stringify(orderB));
+    assert.ok(orderB.indexOf('FINAL:') < 0, '历史回放不得出现 FINAL:');
+});
+
+/* S28 【code review 补洞 · 报错后迟到变更卡】file_changes 是 run 级被动快照，常在
+   error / done 之后迟到。sinkChangesBlocks 旧实现把卡钉到 blocks 末尾 → 排到错误下方，
+   模板 changesBlocks 又把它画在尾部循环 → 「错误 → 变更卡」，与 PC fatal 轮纯时序
+   「正文 → 变更卡 → 错误」颠倒。修复：报错轮卡钉到第一个 error 块之前 + 模板放行卡片
+   进过程区原时序位。实时 + 历史回放两路径都必须是「正文 → 变更卡 → 错误」。 */
+await scenario('S28 报错后迟到变更卡：变更卡留在错误上方，错误仍恒在最后', async () => {
+    // 路径 A：实时流 —— error 收口后 file_changes 才到（终态闸门不得丢帧，卡须归位）
+    const sid = 'work-s28';
+    const rt = await makeRuntime({ sessionId: sid });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-28', ...(extra || {}) });
+    rt.dev.running = true;
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    rt.dev.emit(f('user', { text: 'Q28' }), rt.hooks);
+    rt.dev.emit(f('action_start', { actionId: 'a28', toolName: 'edit', args: { file_path: 'a.ts' } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 'a28', toolName: 'edit', text: 'patched', durationMs: 20 }), rt.hooks);
+    rt.dev.emit(f('text', { text: 'BODY-28' }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.running = false;
+    rt.dev.emit(f('error', { text: 'LLM stream timed out' }), rt.hooks);
+    await drainMicrotasks();
+    await rt.clock.tick(2000);
+    rt.dev.emit(f('file_changes', { args: { files: [{ path: 'a.ts', changeType: 'MODIFIED', additions: 1, deletions: 0 }] } }), rt.hooks);
+    await drainMicrotasks();
+    await rt.clock.tick(200);
+    const tail = lastAi(rt.conv);
+    const err = tail.blocks.find((b) => b.kind === 'error');
+    const card = tail.blocks.find((b) => b.args === 'fileChanges' || b.changes.length > 0);
+    assert.ok(err != null, '错误块常驻');
+    assert.ok(card != null, '终态后迟到的 file_changes 仍须落卡（终态闸门不得丢变更证据）');
+    assert.ok(tail.blocks.indexOf(card) < tail.blocks.indexOf(err), 'blocks 时序：变更卡 → 错误（实时路径），实际 ' + JSON.stringify(tail.blocks.map((b) => b.kind)));
+    assert.equal(tail.text, '', '报错轮变更卡不得诱发正文提升');
+    const order = renderOrder(tail, !tail.compactOpen && tail.summary.length > 0);
+    assert.equal(order[order.length - 1], 'error', '模板垂直顺序：错误块恒最后，实际 ' + JSON.stringify(order));
+    assert.ok(order.indexOf('CHANGES:1') >= 0 && order.indexOf('CHANGES:1') < order.indexOf('error'),
+        '报错轮变更卡必须在过程区、错误上方（不得进尾部循环画到错误下面），实际 ' + JSON.stringify(order));
+    assert.ok(order.indexOf('TEXT:BODY-28') < order.indexOf('CHANGES:1'), '正文 → 变更卡（PC fatal 轮纯时序），实际 ' + JSON.stringify(order));
+    assert.equal(tail.summary, '', 'fatal 轮不生成整轮摘要');
+    assert.equal(tail.compactOpen, true, 'fatal 轮过程区展开');
+    // 路径 B：历史回放（打开已结束会话，帧序同上）
+    const sidB = 'work-s28b';
+    const rtB = await makeRuntime({ sessionId: sidB, latency: 0 });
+    let s2 = 1;
+    const g = (type, extra) => ({ eventSeq: s2++, type, sessionId: sidB, runId: 'run-28b', ...(extra || {}) });
+    rtB.dev.append(g('user', { text: 'Q28b' }), rtB.hooks);
+    rtB.dev.append(g('text', { text: 'BODY-28B' }), rtB.hooks);
+    rtB.dev.append(g('error', { text: 'boom' }), rtB.hooks);
+    rtB.dev.append(g('file_changes', { args: { files: [{ path: 'b.ts', changeType: 'ADDED', additions: 4, deletions: 0 }] } }), rtB.hooks);
+    rtB.api.setActive(sidB);
+    await rtB.clock.tick(600);
+    await drainMicrotasks();
+    const tailB = lastAi(rtB.conv);
+    const errB = tailB.blocks.find((b) => b.kind === 'error');
+    const cardB = tailB.blocks.find((b) => b.args === 'fileChanges' || b.changes.length > 0);
+    assert.ok(errB != null && cardB != null, '历史回放错误块与变更卡齐全');
+    const orderB = renderOrder(tailB, !tailB.compactOpen && tailB.summary.length > 0);
+    assert.equal(orderB[orderB.length - 1], 'error', '历史回放模板顺序：错误块恒最后，实际 ' + JSON.stringify(orderB));
+    assert.ok(orderB.indexOf('CHANGES:1') >= 0 && orderB.indexOf('CHANGES:1') < orderB.indexOf('error'), '历史回放：变更卡在错误上方，实际 ' + JSON.stringify(orderB));
+    assert.ok(orderB.indexOf('TEXT:BODY-28B') < orderB.indexOf('CHANGES:1'), '历史回放：正文 → 变更卡，实际 ' + JSON.stringify(orderB));
+    assert.ok(orderB.indexOf('FINAL:') < 0, '历史回放不得出现 FINAL:');
+});
+
+/* S29 侧栏运行态（2026-11-30 用户报障「移动端侧栏执行中的任务，得用户点击当前任务之后才能展示
+   运行中」+「移动端自己发送消息后，和不在执行的任务显示是一样的」）。
+   真因：/web/chat/sessions 每行不带 running，移动端 running Set 只在「打开会话 probeRunning
+   命中」或「本端 sendMessage」时置位。修复：内核列表行补 running（与 replay 的 is_busy 同一
+   权威态）+ run 开始/结束广播 session_list_changed；移动端 refreshConversations 把行内 running
+   同步进 Set（服务端为权威：true → markRunning；false 仅在非本端在途发送时 unmark）。 */
+await scenario('S29a 本端发送后侧栏立刻转圈，done 后熄灭', async () => {
+    const sid = 'work-s29a';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    assert.equal(rt.api.isConversationRunning(sid), false, '空闲时不转');
+    const p = rt.api.sendMessage(sid, '你好');
+    assert.equal(rt.api.isConversationRunning(sid), true, '发送瞬间 markRunning，侧栏必须立刻转圈');
+    await drainMicrotasks();
+    assert.equal(rt.api.isConversationRunning(sid), true, '受理成功后仍在转');
+    rt.dev.running = false;
+    rt.dev.sessionRows = [{ sessionId: sid, label: 'sim', time: rt.clock.now(), running: false }];
+    rt.hooks.listChanged('renamed');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    // 内核已收口（done 帧已销账 pendingClientMsgId）→ 列表行 running=false 为权威态，转圈熄灭
+    rt.hooks.deliverFrame(sid, { type: 'done' });
+    await drainMicrotasks();
+    await rt.mod.refreshConversations();
+    assert.equal(rt.api.isConversationRunning(sid), false, '内核列表行 running=false + done 后转圈熄灭');
+    await p;
+});
+await scenario('S29b 电脑端发起的运行：列表刷新即转圈，无需点击该任务', async () => {
+    const sid = 'work-s29b';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    const other = 'work-s29b-pc';
+    assert.equal(rt.api.isConversationRunning(other), false, '初始：另一任务空闲');
+    // 电脑端在 other 上开跑：内核置 busy → 广播 session_list_changed → 手机重拉列表，行内 running=true
+    rt.dev.sessionRows = [
+        { sessionId: other, label: 'PC 正在跑的任务', time: rt.clock.now() + 1, running: true },
+        { sessionId: sid, label: 'sim', time: rt.clock.now() },
+    ];
+    rt.hooks.listChanged('renamed');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    assert.equal(rt.api.isConversationRunning(other), true, '未点击该任务，侧栏也必须转圈（用户报障主诉）');
+    // 跑完：内核清 busy → 广播 → 手机重拉，行内 running=false → 熄灭
+    rt.dev.sessionRows = [
+        { sessionId: other, label: 'PC 正在跑的任务', time: rt.clock.now() + 2 },
+        { sessionId: sid, label: 'sim', time: rt.clock.now() },
+    ];
+    rt.hooks.listChanged('renamed');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    assert.equal(rt.api.isConversationRunning(other), false, '电脑端跑完后侧栏转圈熄灭');
+});
+await scenario('S29c 列表刷新不得把本端在途发送拉回空闲', async () => {
+    const sid = 'work-s29c';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    const p = rt.api.sendMessage(sid, '在途消息');
+    // 发送在途（input 未受理，内核尚未置 busy）：此时任何列表刷新看到 running=false，
+    // 不得清掉本端乐观 running——否则「发送后和空闲任务显示一样」
+    rt.dev.sessionRows = [{ sessionId: sid, label: 'sim', time: rt.clock.now() }];
+    await rt.mod.refreshConversations();
+    assert.equal(rt.api.isConversationRunning(sid), true, '在途发送的乐观 running 不得被列表快照拉回');
+    rt.dev.running = false;
+    rt.hooks.deliverFrame(sid, { type: 'done' });
+    await drainMicrotasks();
+    await p;
+    assert.equal(rt.api.isConversationRunning(sid), false, 'done 后熄灭');
+});
+await scenario('S29d 点开「仅由列表点亮」的运行中会话：必须接流，done 后熄灭', async () => {
+    // 【code review 2026-11-30 回归锁】列表行 running=true 会 markRunning，但这类会话没有
+    // 帧处理器/看门狗。旧 probeRunning 的 `if (running.has(id)) return` 让点开它时空转返回：
+    // live 帧无人消费、done 永远收不到 → 转圈永不熄灭、消息不更新。
+    const sid = 'work-s29d';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    const other = 'work-s29d-pc';
+    let seq = seedRounds(rt.dev, other, 3);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-9';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: other, runId: 'run-9', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q9' }));
+    rt.dev.append(f('reason', { text: 'thinking' }));
+    // 电脑端开跑 → 手机重拉列表 → 侧栏转圈（用户未点开）
+    rt.dev.sessionRows = [
+        { sessionId: other, label: 'PC 正在跑', time: rt.clock.now() + 1, running: true },
+        { sessionId: sid, label: 'sim', time: rt.clock.now() },
+    ];
+    rt.hooks.listChanged('running');
+    await rt.clock.tick(450);
+    await drainMicrotasks();
+    assert.equal(rt.api.isConversationRunning(other), true, '列表点亮');
+    // 用户点开：必须登记帧订阅并补帧，而不是被 running 守卫空转拦住
+    rt.api.setActive(other);
+    await rt.clock.tick(50);
+    assert.ok(rt.frameHandlers.has(other), '点开列表点亮的运行中会话必须注册帧订阅（旧实现空转返回）');
+    // live 正文接流由 S2（运行中任务 GET 建订阅后 live 帧上屏）覆盖；本场景锁的是
+    // 「列表点亮 → 点开 → 订阅登记 + 历史加载 + done 熄灭」这条本次 review 修复的链路。
+    // （sim 零延迟下 catch-up 缓冲与 emit 的时序与真机 WS 往返不同，不在此断言正文）
+    const c9 = rt.api.conversations.value.find((x) => x.id === other);
+    assert.ok(c9.messages.length > 0, '点开必须真正加载历史（旧守卫下一个 replay 都不发）');
+    await rt.clock.tick(100);
+    rt.dev.running = false;
+    // sim 的 dev.emit 固定投递到实例主会话（opts.sessionId），非主会话的 live 帧须直接投递
+    rt.dev.append(f('done', {}));
+    rt.hooks.deliverFrame(other, { eventSeq: seq++, type: 'done', sessionId: other, runId: 'run-9' });
+    await drainMicrotasks();
+    assert.equal(rt.api.isConversationRunning(other), false, 'done 后侧栏转圈熄灭');
+});
+/* S30 后台任务面板（2026-11-30，PC WorkBuddy 风格对齐）。内核帧（transient 不落盘、无 phase）：
+   bg_running{toolName:'bash',text:<cmd>,actionId,args:{bgKey,command,status}}；
+   bg_done{toolName:'bash',args:{bgKey,exitCode}} —— 后台命令【真正】退出（codereview P1-1：bash 行只认它，
+   紧跟 bg_running 的 action_end(toolName=bash) 只是工具调用返回，不得收口）；
+   agent_start{args:{background:true,invocationId,bgKey}} / agent_progress / agent_end{args:{background,invocationId,success}}；
+   bg_polling{actionId,args:{tokens,waiting}}。面板块是时序锚点：落在触发帧位置，行 running→done；
+   bg_polling 是被动帧：只翻提示行标记，不开盖子 / 不建块 / 不滚动。 */
+await scenario('S30a bg_running → agent_start(background) → agent_progress → agent_end：面板行 running→done，位置在帧处', async () => {
+    const sid = 'work-s30a';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    let seq = seedRounds(rt.dev, sid, 2);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-30a';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-30a', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q30' }));
+    rt.dev.append(f('text', { text: '先起后台任务' }));
+    rt.dev.append(f('action_draft', { actionId: 'a-bg1', toolName: 'bash', args: { command: 'npm run build', run_in_background: true } }));
+    rt.dev.append(f('bg_running', { actionId: 'a-bg1', toolName: 'bash', text: 'npm run build', args: { bgKey: 'bg-aaaa1111', command: 'npm run build', status: 'running' } }));
+    /* 真实时序：bash 工具【立即】返回（action_end 代表「工具调用返回」，不是命令跑完）。
+       P1-1 缺陷场景：旧实现在这一帧就把行标 done → 3 秒后消失。 */
+    rt.dev.append(f('action_end', { actionId: 'a-bg1', toolName: 'bash', text: 'Background task started. session_id=bg-aaaa1111' }));
+    rt.dev.append(f('agent_start', { args: { name: 'reviewer', description: '审查 diff', background: true, invocationId: 'task-inv-77', bgKey: 'task-bgkey-77' } }));
+    rt.dev.append(f('agent_progress', { args: { invocationId: 'task-inv-77', text: 'reading' } }));
+    rt.dev.append(f('text', { text: '等它跑完' }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(80);
+    await drainMicrotasks();
+    const tail = lastAi(rt.conv);
+    const panelOf = (m) => m.blocks.filter((b) => b.kind === 'bgtask');
+    let panels = panelOf(tail);
+    assert.equal(panels.length, 1, '一轮一块面板（bg_running 与后台 agent_start 共用同一块）');
+    const panel = panels[0];
+    assert.equal(panel.process, false, '面板是常驻锚点（process=false，不随 Compact 折叠）');
+    assert.equal(panel.batchId, '', '面板不挂批次（不进成员 / 不被算进「已处理 N 项」）');
+    assert.equal(panel.bgTasks.length, 2, 'bash 行 + 子代理行');
+    const bashRow = panel.bgTasks.find((r) => r.key === 'bg-aaaa1111');
+    const agentRow = panel.bgTasks.find((r) => r.key === 'task-inv-77');
+    assert.ok(bashRow && bashRow.actionId === 'a-bg1' && bashRow.desc === 'npm run build', 'bash 行：key=bgKey，actionId 记录，desc=命令原文');
+    assert.equal(bashRow.status, 'loading', 'P1-1：action_end(toolName=bash) 只是工具调用返回，bash 行必须仍 loading（不得一启动就「已完成」）');
+    assert.equal(bashRow.killKey, 'bg-aaaa1111', 'bash 行 killKey=bgKey');
+    assert.ok(agentRow && agentRow.invocationId === 'task-inv-77' && agentRow.status === 'loading', 'agent_start(background) 后子代理行 running，agent_progress 不改行状态');
+    assert.equal(agentRow.killKey, 'task-bgkey-77', '子代理行 killKey = agent_start args.bgKey（内核 bg_gate 注册键）');
+    // 时序锚点：面板落在 bg_running 帧位置（在「先起后台任务」正文之后、「等它跑完」之前），不得提升到首 / 回填到尾
+    const kinds = tail.blocks.map((b) => b.kind);
+    const pi = kinds.indexOf('bgtask');
+    assert.ok(pi > kinds.indexOf('tool'), '面板在触发它的 bash 工具卡之后');
+    assert.ok(tail.blocks[pi - 1].kind === 'agent' || tail.blocks[pi - 1].kind === 'tool' || tail.blocks[pi - 1].kind === 'text', '面板前紧邻的是触发帧附近的块（不提升）');
+    assert.ok(tail.blocks.some((b, i) => i > pi && b.kind === 'text' && b.body.includes('等它跑完')), '面板之后的正文段仍在面板之后（不回填到尾）');
+    // 后台命令真正退出：bg_done{bgKey, exitCode:0} → bash 行 done（这是【唯一】收口信号）
+    rt.dev.emit(f('bg_done', { actionId: 'a-bg1', toolName: 'bash', args: { bgKey: 'bg-aaaa1111', exitCode: 0 } }), rt.hooks);
+    await rt.clock.tick(200);
+    await drainMicrotasks();
+    assert.equal(bashRow.status, 'done', 'bg_done(exitCode=0) → bash 行 done');
+    assert.ok(bashRow.endedAt > 0, 'done 行有结束时刻');
+    // 未知 bgKey 的 bg_done 不建行 / 不动其它行
+    rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-unknown', exitCode: 0 } }), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(panelOf(lastAi(rt.conv))[0].bgTasks.length, 2, '未知 bgKey 的 bg_done 不得建行');
+    // 子代理结束：agent_end(args.background, invocationId) → 行 done（徽章卡照常）
+    rt.dev.emit(f('agent_end', { args: { name: 'reviewer', background: true, invocationId: 'task-inv-77', success: true } }), rt.hooks);
+    await rt.clock.tick(200);
+    await drainMicrotasks();
+    assert.equal(agentRow.status, 'done', 'agent_end(background) → 子代理行 done');
+    assert.ok(agentRow.endedAt > 0, 'done 行有结束时刻');
+    assert.equal(panelOf(lastAi(rt.conv))[0], panel, '仍是同一块（不重复建面板）');
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    const tailDone = lastAi(rt.conv);
+    assert.equal(tailDone.status, 'done', 'done 收口');
+    assert.ok(panelOf(tailDone).length === 1, '收口后面板仍在（常驻锚点，用户可见「已完成」）');
+    assert.ok(panelOf(tailDone)[0].bgTasks.every((r) => r.status === 'done'), '全部行 done');
+});
+await scenario('S30c bg_done(exitCode≠0)→reject；kill 后 agent_end(success:false) 不覆盖「已终止」；Stop 定格 reject', async () => {
+    const sid = 'work-s30c';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    let seq = seedRounds(rt.dev, sid, 2);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-30c';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-30c', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q30c' }));
+    rt.dev.append(f('bg_running', { actionId: 'a-c1', toolName: 'bash', text: 'sleep 1', args: { bgKey: 'bg-c1', command: 'sleep 1', status: 'running' } }));
+    rt.dev.append(f('action_end', { actionId: 'a-c1', toolName: 'bash', text: 'Background task started.' }));
+    rt.dev.append(f('agent_start', { args: { name: 'worker', description: '后台子代理', background: true, invocationId: 'task-inv-c2', bgKey: 'task-bgkey-c2' } }));
+    rt.dev.append(f('bg_running', { actionId: 'a-c3', toolName: 'bash', text: 'sleep 3', args: { bgKey: 'bg-c3', command: 'sleep 3', status: 'running' } }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(80);
+    await drainMicrotasks();
+    const panelOf = (m) => m.blocks.find((b) => b.kind === 'bgtask');
+    let panel = panelOf(lastAi(rt.conv));
+    assert.ok(panel && panel.bgTasks.length === 3, 'S30c：三行面板');
+    const r1 = panel.bgTasks.find((r) => r.key === 'bg-c1');
+    const r2 = panel.bgTasks.find((r) => r.key === 'task-inv-c2');
+    const r3 = panel.bgTasks.find((r) => r.key === 'bg-c3');
+    // bg_done exitCode≠0 → reject（文案「任务已结束」，不是「已完成」）
+    rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-c1', exitCode: 1 } }), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(r1.status, 'reject', 'bg_done(exitCode=1) → reject');
+    assert.equal(r1.killed, false, 'exitCode≠0 不是「已终止」');
+    // kill 子代理：HTTP 在途时本端已标 killed（🗑 立刻置灰）；内核 cancel 后 agent_end(success:false) 先到 → 不得覆盖
+    assert.equal(typeof rt.api.killBgTask, 'function', 'hook 暴露 killBgTask');
+    rt.api.killBgTask(sid, 'task-inv-c2');
+    await drainMicrotasks();
+    assert.equal(r2.killed, true, 'P2-3：点击即本地 killed（不等 HTTP）');
+    assert.equal(r2.killing, true, 'kill 在途：killing=true');
+    // ensureConnected → request 需多轮微任务 + 虚拟时钟推进才会真正发出
+    await rt.clock.tick(5);
+    await drainMicrotasks();
+    const killReq = rt.dev.requests.find((q) => q.path === '/web/chat/bg/kill');
+    assert.ok(killReq && killReq.body.includes('taskKey=task-bgkey-c2'), 'kill 发内核的是 args.bgKey（task-bgkey-c2），不是 invocationId');
+    rt.dev.emit(f('agent_end', { args: { name: 'worker', background: true, invocationId: 'task-inv-c2', success: false } }), rt.hooks);
+    await drainMicrotasks();
+    // 不变量：agent_end(success:false) 绝不把 kill 中的行改写成 reject，也绝不呈现「已完成」而丢了 killed 标记
+    assert.notEqual(r2.status, 'reject', 'P2-3：agent_end(success:false) 不得把 kill 中的行改写成 reject');
+    assert.equal(r2.killed, true, 'P2-3：agent_end(success:false) 不得清掉 killed');
+    // HTTP 回包 killed → 行定格 done + killed（文案「已终止」）
+    await rt.clock.tick(20);
+    await drainMicrotasks();
+    assert.equal(r2.killing, false, 'kill 应答回来后 killing 复位');
+    assert.equal(r2.status, 'done', 'kill 应答 killed → done');
+    assert.equal(r2.killed, true, 'kill 应答 killed → killed 保留（文案「已终止」）');
+    // kill 第三条 bash：HTTP 在途时内核 cancel 后紧跟 bg_done(exitCode=-1) → 不得覆盖为 reject
+    rt.api.killBgTask(sid, 'bg-c3');
+    await drainMicrotasks();
+    assert.equal(r3.killed, true, 'bash 行点击即 killed');
+    rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-c3', exitCode: -1 } }), rt.hooks);
+    await drainMicrotasks();
+    assert.notEqual(r3.status, 'reject', 'P2-3：kill 在途时 bg_done(-1) 不得把行改写成 reject');
+    assert.equal(r3.killed, true, 'P2-3：bg_done(-1) 不得清掉 killed');
+    await rt.clock.tick(20);
+    await drainMicrotasks();
+    assert.equal(r3.status, 'done', 'kill 应答 killed → done');
+    assert.equal(r3.killed, true, 'kill 应答 killed → killed 保留');
+    // kill 失败回滚：非 200 → killed=false，行回到 running（可重试）
+    rt.dev.emit(f('bg_running', { actionId: 'a-c4', toolName: 'bash', text: 'sleep 4', args: { bgKey: 'bg-c4', command: 'sleep 4', status: 'running' } }), rt.hooks);
+    await drainMicrotasks();
+    const r4 = panelOf(lastAi(rt.conv)).bgTasks.find((r) => r.key === 'bg-c4');
+    assert.ok(r4 && r4.status === 'loading', '第四行 running');
+    rt.dev.killStatus = 'failed';
+    rt.api.killBgTask(sid, 'bg-c4');
+    await drainMicrotasks();
+    assert.equal(r4.killed, true, '点击即 killed');
+    // 等请求真正发出 + 应答回来（ensureConnected 多轮微任务 + 虚拟时钟）后再复位桩
+    await rt.clock.tick(20);
+    await drainMicrotasks();
+    assert.equal(r4.killed, false, 'kill 失败 → 回滚 killed');
+    assert.equal(r4.status, 'loading', 'kill 失败 → 行回到 running（可重试）');
+    rt.dev.killStatus = 'killed';
+    // 手动停止（markStopped → closeBatch(failed=true)）：仍 loading 的行定格 reject（不谎称「已完成」），killed 行保留
+    rt.dev.running = false;
+    rt.api.stopMessage(sid);
+    await rt.clock.tick(50);
+    await drainMicrotasks();
+    panel = panelOf(lastAi(rt.conv));
+    const s2 = panel.bgTasks.find((r) => r.key === 'task-inv-c2');
+    const s3 = panel.bgTasks.find((r) => r.key === 'bg-c3');
+    const s4 = panel.bgTasks.find((r) => r.key === 'bg-c4');
+    assert.equal(lastAi(rt.conv).status, 'stopped', 'stopMessage → stopped');
+    assert.equal(s4.status, 'reject', 'P2-5：Stop 后仍 loading 的 bash 行定格 reject（文案「任务已结束」）');
+    assert.equal(s4.killed, false, 'Stop 定格不是「已终止」');
+    assert.equal(s2.status, 'done', 'P2-5：Stop 定格不改已 kill 成功的行');
+    assert.equal(s2.killed, true, 'P2-5：Stop 定格保留 killed 标记');
+    assert.equal(s3.status, 'done', 'P2-5：Stop 定格不改已 kill 成功的 bash 行');
+    assert.equal(s3.killed, true, 'P2-5：Stop 定格保留 bash 行 killed 标记');
+});
+await scenario('S30b bg_polling waiting:true→false：提示行标记切换；await_tasks / bash_output 不建工具块；不开盖子', async () => {
+    const sid = 'work-s30b';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    let seq = seedRounds(rt.dev, sid, 2);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-30b';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-30b', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q30b' }));
+    rt.dev.append(f('text', { text: '开始等' }));
+    rt.dev.append(f('action_draft', { actionId: 'a-wait', toolName: 'await_tasks', args: { tokens: ['task-inv-1'] } }));
+    rt.dev.append(f('action_start', { actionId: 'a-wait', toolName: 'await_tasks', args: { tokens: ['task-inv-1'] } }));
+    rt.dev.append(f('bg_polling', { actionId: 'a-wait', args: { tokens: 1, waiting: true } }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(80);
+    await drainMicrotasks();
+    let tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'processing', '等待期尾条 processing');
+    assert.equal(tail.bgPolling, true, 'bg_polling waiting:true → 提示行切「正在读取任务输出」');
+    assert.ok(!tail.blocks.some((b) => b.kind === 'tool' && b.bareTool === 'await_tasks'), 'await_tasks 不得渲染为工具块（骨架期即短路）');
+    assert.ok(!tail.blocks.some((b) => b.kind === 'batch' && b.status === 'loading' && b.batchCount === 0), '轮询工具不得留下零成员 loading 盖子');
+    // 等待结束：waiting:false → 复原
+    rt.dev.emit(f('bg_polling', { actionId: 'a-wait', args: { tokens: 1, waiting: false } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 'a-wait', toolName: 'await_tasks', text: '<await_results></await_results>' }), rt.hooks);
+    rt.dev.emit(f('text', { text: '结果到手' }), rt.hooks);
+    await rt.clock.tick(200);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.equal(tail.bgPolling, false, 'waiting:false → 提示行复原');
+    assert.ok(!tail.blocks.some((b) => b.kind === 'tool' && b.bareTool === 'await_tasks'), 'action_end 单独到达也不得新建工具行');
+    assert.ok(aiTextOf(tail).includes('结果到手'), '后续正文照常');
+    // bash_output 同口径
+    rt.dev.emit(f('action_draft', { actionId: 'a-out', toolName: 'bash_output', args: { session_id: 'bg-1' } }), rt.hooks);
+    rt.dev.emit(f('action_end', { actionId: 'a-out', toolName: 'bash_output', text: 'no output yet' }), rt.hooks);
+    await rt.clock.tick(200);
+    await drainMicrotasks();
+    assert.ok(!lastAi(rt.conv).blocks.some((b) => b.kind === 'tool' && b.bareTool === 'bash_output'), 'bash_output 不建工具块');
+    // waiting:true 丢在收口前未复原：compactTurn 兜底清标记
+    rt.dev.emit(f('bg_polling', { actionId: 'a-wait2', args: { tokens: 1, waiting: true } }), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(lastAi(rt.conv).bgPolling, true, '再次等待');
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(lastAi(rt.conv).bgPolling, false, '轮收口清 bgPolling（提示行不得残留）');
+});
 const failed = results.filter(([, ok]) => !ok);
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' scenarios passed');
 if (failed.length) {

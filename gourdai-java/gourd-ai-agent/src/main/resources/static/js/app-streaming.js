@@ -578,9 +578,19 @@ function sendMessage(forceQueue) {
     if (typeof settleSteerTurnBoundary === 'function') {
         try { settleSteerTurnBoundary(sess); } catch (e) { /* 展示增强，不阻断发送 */ }
     }
-    resetStreamState(sess);
-    showThinking(sess);
-
+    /* 【2026-11-27 修复 · 发送后助手头与提示行分家】此处原有一对 resetStreamState + showThinking，
+       而紧随其后（同一同步调用栈）的 sendWithFormDataGrouped 里还有一对：
+         第一次 showThinking 建出行①（头像 + 名字 + 提示行），
+         第二次 resetStreamState 把 currentBubbleEl 置 null → 第二次 showThinking：
+           · purgeThinking 只摘提示行，行①（头像 + 名字）成为孤儿永久留在消息流里；
+           · ensureAssistantBubble 新建行②，但 assistantRowShouldShowHead 看见用户行之后
+             已有 assistant 行（行①）→ 判为「同轮续段」→ 行②挂 no-identity-head，
+             【没有头像、没有名字】只剩提示文字；
+           · 后续所有内容帧都写进行②，finishStream 的 liveFoldRow = 行②，行①永不被清扫。
+       用户看到的就是「头像一行、提示/正文另一行且没身份头」。每条发送路径只能有
+       一对 resetStreamState + showThinking：本函数这一对删除，统一由 sendWithFormDataGrouped
+       承担（它与 settleSteerTurnBoundary 同在那里，与 sendCommandSilent / HITL / 问答卡同构）。
+       同步栈内紧邻执行，不存在「先建占位再发请求」的时序收益损失。 */
     sendWithFormData(sess, text, filesToSend);
 
     // Clear input & attachment preview AFTER message is rendered and sent,
@@ -619,9 +629,8 @@ function sendCommandSilent(cmdText, onBeforeSend) {
     if (typeof settleSteerTurnBoundary === 'function') {
         try { settleSteerTurnBoundary(sess); } catch (e) { /* 展示增强，不阻断发送 */ }
     }
-    resetStreamState(sess);
-    showThinking(sess);
-
+    /* resetStreamState + showThinking 统一由 sendWithFormDataGrouped 承担（同 sendMessage：
+       本函数若也建一次，紧随其后的那次会把它变成孤儿行 + 新行 no-identity-head）。 */
     sendWithFormDataGrouped(sess, cmdText, []);
 }
 window.sendCommandSilent = sendCommandSilent;
@@ -925,6 +934,49 @@ function advanceCommitWatermark(sess, chunk) {
     }
 }
 
+/* 【2026-11-28 产物卡片落底部修复 · 行 run-id 回填】给【当前指针所在助手行】补写
+   data-run-id。背景：发送即时反馈改造后助手行在【发送时】建出（showThinking →
+   ensureAssistantBubble），那一刻新 run 尚无帧，行上没有本 run 的 run-id；而变更卡
+   宿主（app-file-changes.js runBubbleOf）靠 `.msg-row.assistant[data-run-id]` 反查
+   本轮气泡，查不到就把宿主 append 到消息容器根 —— 卡片浮在底部、不在当轮对话下。
+   只写指针所在行：不扫全容器、不改历史行；指针游离/无 closest 时静默。
+    【codereview 修复 · 只认领、不改写】行 run-id 是「这行属于哪个 run」的归属标记，行上
+    【已有】值时一律不动（相同即 no-op，不同也不抢）：
+      · 行上是别的 run（挂起恢复 / 插话续段让指针停在别的 run 行上）：改写等于把那一轮的
+        气泡整体划给当前 run，rerun 按 run-id 整批删、变更卡按 run-id 反查都会跟着串；
+      · 更常见的是【迟到帧】：子代理帧携带的是父 run 的 runId（core tools/agent.rs
+        run_id: ctx.run_id），后台子代理让 post_run_tx 保活，done 之后仍经
+        handleIdleAgentChunk → onWebChunk 推帧。用户此时已发下一条、指针在本轮新行上，
+        旧 run 的帧一到就把本轮行改盖成【上一轮的 run-id】—— 正是本次要修的
+        「行顶着陈旧 run-id」被反向制造出来，且更隐蔽（首帧时是对的，之后才被改坏）。
+    故本函数只做「空 → 有」的认领；已有值的行保持原归属。 */
+function noteRowRunId(sess, runId) {
+    if (!sess || !runId || !sess.currentBubbleEl) return;
+    var el = sess.currentBubbleEl;
+    if (!el.parentNode) return;
+    var row = null, p = el;
+    while (p) {
+        if (p.classList && p.classList.contains && p.classList.contains('msg-row')) { row = p; break; }
+        p = p.parentNode || null;
+    }
+    if (!row || !row.setAttribute) return;
+    /* 只认领无主行：行上已有 run-id（无论是否等于本次 runId）一律不改写，见上方注释。 */
+    if (row.getAttribute && row.getAttribute('data-run-id')) return;
+    row.setAttribute('data-run-id', String(runId));
+}
+
+/* 【后台任务】轮询类工具判定：await_tasks / bash_output 的 draft / start / end 帧不建工具卡。
+   展示已由两处承担——温馨提示行在 bg_polling waiting 期间切「正在读取任务输出」、
+   后台任务面板列出每个任务及状态；再建一张「查看后台输出」卡是重复信息且会与面板争位。
+   toolName 经公共展示模型取裸名（兼容 source/await_tasks 这类带前缀写法）。 */
+function isBgPollingTool(toolName, toolTitle) {
+    var bare = toolName;
+    if (typeof resolveToolPresentation === 'function') {
+        try { bare = resolveToolPresentation(toolName, toolTitle || null).bareToolName; } catch (e) { /* 展示增强 */ }
+    }
+    return bare === 'await_tasks' || bare === 'bash_output';
+}
+
 function onWebChunk(sess, chunk) {
     try {
         if (gateFrameScopeMismatch(chunk)) return;
@@ -959,6 +1011,34 @@ function onWebChunk(sess, chunk) {
             return;
         }
 
+        /* 【后台任务 · 轮询等待帧】await_tasks 开始等待后台输出时发 waiting:true，结束（含超时）发
+           waiting:false。与 agent_progress / tps_progress 同级的纯被动帧（刻意不带 phase）：
+           必须在此短路，不得刷 lastEventAt / silenceTimer（后台任务的活性不是主流活性）、
+           不得 removeInlineThinking、不得改 sess.phase、不得 scrollToBottom。
+           唯一动作：把温馨提示行切成「正在读取任务输出」/复原（setWaitTipPolling）。 */
+        if (chunk.type === 'bg_polling') {
+            if (typeof setWaitTipPolling === 'function') setWaitTipPolling(sess, !!(chunk.args && chunk.args.waiting));
+            return;
+        }
+
+        /* 【后台任务 · bash 后台启动帧】bash 以 run_in_background=true 启动时发（transient，不落盘）。
+           它早于该 bash 的 action_draft/start 到达，且后台命令执行期间主流继续推进——同样短路：
+           只喂给面板（app-bg-tasks.js 建行），不走完整路径（否则每个后台命令启动都会把
+           主代理正在输出的思考块定稿、刷主流看门狗）。面板对回放态早退。 */
+        if (chunk.type === 'bg_running') {
+            if (window.GourdBgTasks && window.GourdBgTasks.onFrame) window.GourdBgTasks.onFrame(sess, chunk);
+            return;
+        }
+
+        /* 【后台任务 · bash 后台完成帧】后台命令真正跑完（exit / 被 🗑 终止 / Stop）时由
+           spawned 任务在 unregister 前发（transient，不落盘）。与 bg_running 同口径短路：
+           只喂面板按 args.bgKey 收口，不刷主流看门狗 / 不改 phase / 不滚动。
+           它到达时主代理多半正在跑别的工具或已 done——走完整路径会把正在输出的块定稿。 */
+        if (chunk.type === 'bg_done') {
+            if (window.GourdBgTasks && window.GourdBgTasks.onFrame) window.GourdBgTasks.onFrame(sess, chunk);
+            return;
+        }
+
         // 事件活跃时间戮：看门狗/对账用它判断“是否长时间无任何事件”
         sess.lastEventAt = Date.now();
 
@@ -968,15 +1048,27 @@ function onWebChunk(sess, chunk) {
 
         removeInlineThinking(sess);
 
+        /* 【codereview 修复 · 首帧统一隐藏温馨提示】2026-11-27 发送即时反馈改造的隐藏
+           接线只落在 reason/action 类帧的收尾函数里（appendReasonChunk / ensureThinkingBlock
+           路径调 removeThinking），text 直出（不思考直接答的模型 / 插话后恢复段）、error、
+           hitl、question、trace 等首帧【不经过】这些函数 → 提示行挂 .wait-done 靠它们触发，
+           实际却全程可见：不思考直答的模型正文与「马上开始处理～」并排直到 done，且轮换
+           定时器照常每 4s 换文案。这里统一在首个【非被动】帧到达时隐藏：file_changes /
+           agent_progress / tps_progress 三个纯被动帧已在上方短路 return，不会误触；
+           回放态不建行（showThinking 对 _replaying 早退），removeThinking 对无行会话是 no-op。 */
+        if (typeof removeThinking === 'function') removeThinking(sess);
+        /* 行若正处于「正在读取任务输出」等待态（bg_polling waiting），上面 removeThinking 挂的
+           .wait-done 由 CSS 的 .wait-polling 显示优先级压住，此处无需额外处理。 */
+
         // 相位推进：优先用后端标注的真实相位，缺失时按 type 降级推断（旧历史帧）。
         // 元数据类帧（context_size / file_changes / agent_start / agent_end 等）不改变相位。
         var nextPhase = chunk.phase || inferPhaseFromType(chunk.type);
         if (nextPhase) sess.phase = nextPhase;
 
         // 相位变化后，同步刷新「已经挂在页面上」的独立等待指示器（.thinking-row）文案。
-        // 【2026-11 指示器已退役】showThinking / showInlineThinking 均为 no-op（用户拍板
-        // 「底部思考中不要再展示，页面总是一跳一跳」），新会话不再产生 thinkingEl；
-        // 本分支只剩历史残留行的文案刷新兜底，保留不删。
+        // 【2026-11-27 发送即时反馈】thinkingEl 现在是气泡内的【温馨提示行】
+        // （.thinking-wait-row，无 .thinking-phase-label），applyPhaseLabel 找不到标签即 no-op；
+        // 本分支只剩旧历史残留 .thinking-row 的文案刷新兜底，保留不删。
         if (nextPhase && sess.thinkingEl && typeof applyPhaseLabel === 'function') {
             applyPhaseLabel(sess.thinkingEl, nextPhase);
         }
@@ -988,6 +1080,14 @@ function onWebChunk(sess, chunk) {
                     && chunk.type !== 'agent_start' && chunk.type !== 'agent_end') {
                 sess.activeRunId = chunk.runId;
             }
+            /* 【2026-11-28 产物卡片落底部修复 · 行 run-id 回填】助手行现在在【发送时】
+               由 showThinking 建出（早于首帧），行上没有本 run 的 data-run-id。此处是
+               唯一能把新 runId 与当前行对上的地方：给指针所在行补写/校正 run-id，
+               app-file-changes.js 的 runBubbleOf（变更卡宿主定位）按此反查才能命中本轮
+               气泡，否则宿主落到消息容器根、卡片浮在底部（用户截图形态）。
+               只写【当前指针所在行】的【无主行】（行上已有 run-id 一律不动，迟到帧不得
+               把本轮行改盖成上一轮的 run-id）：不扫全容器、不误改历史行。 */
+            if (sess.currentBubbleEl) noteRowRunId(sess, chunk.runId);
         }
 
         switch (chunk.type) {
@@ -1023,6 +1123,13 @@ function onWebChunk(sess, chunk) {
             case 'action_end': finishThinkingBlock(sess); clearRetryChunk(sess);
                 var endOwnerState = resolveAgentState(sess, chunk.args);
                 if (endOwnerState) { finishAgentThinkingBlock(sess, endOwnerState); }
+                /* 【后台任务】轮询类工具（await_tasks / bash_output）不建卡：其信息已由提示行
+                   「正在读取任务输出」+ 后台任务面板承担；没有卡时 appendActionEndChunk 会走
+                   「兜底新建卡」分支建出孤儿完成卡——故轮询工具直接 break。
+                   【action_end 不再喂面板】run_in_background 的 bash 返回 bg-xxxx 时也会发本帧，
+                   但它代表「工具调用返回」而非「命令跑完」——用它收口会让后台行一启动就被标完成
+                   （codereview P1-1）。bash 行收口只认 bg_done（上方短路分支）。 */
+                if (isBgPollingTool(chunk.toolName, chunk.toolTitle)) break;
                 appendActionEndChunk(sess, chunk.toolName, chunk.text, chunk.args, chunk.toolTitle, chunk.actionId, chunk.truncated ? { truncated: true, seq: chunk.seq, fullLength: chunk.fullLength } : null, endOwnerState ? endOwnerState.bodyEl : null, { batchId: chunk.batchId, batchIndex: chunk.batchIndex, batchSize: chunk.batchSize }, chunk.failed === true, chunk.durationMs);
                 // 外部处理器逐个隔离：否则单个处理器抛异常会让整个 onWebChunk 进入异常分支，后续渲染全停
                 if (window._todoChunkHandlers) window._todoChunkHandlers.forEach(function(h){
@@ -1034,6 +1141,8 @@ function onWebChunk(sess, chunk) {
                 // 否则参数生成期卡片先出现在主对话、转正时又跳回卡内，会出现可见的位置跳变。
                 var draftOwnerState = resolveAgentState(sess, chunk.args);
                 if (draftOwnerState) { finishAgentThinkingBlock(sess, draftOwnerState); }
+                /* 轮询类工具不建骨架卡（收敛动作已在 case 开头照常做完）。 */
+                if (isBgPollingTool(chunk.toolName, chunk.toolTitle)) break;
                 appendActionDraftChunk(sess, chunk.toolName, chunk.toolTitle, chunk.actionId, chunk.args);
                 break;
             case 'action_args':
@@ -1052,6 +1161,8 @@ function onWebChunk(sess, chunk) {
             case 'action_start': finishThinkingBlock(sess); clearRetryChunk(sess);
                 var startOwnerState = resolveAgentState(sess, chunk.args);
                 if (startOwnerState) { finishAgentThinkingBlock(sess, startOwnerState); }
+                /* 轮询类工具不建执行卡（与 action_draft 同口径）。 */
+                if (isBgPollingTool(chunk.toolName, chunk.toolTitle)) break;
                 appendActionStartChunk(sess, chunk.toolName, chunk.args, chunk.toolTitle, chunk.actionId, startOwnerState ? startOwnerState.bodyEl : null, { batchId: chunk.batchId, batchIndex: chunk.batchIndex, batchSize: chunk.batchSize });
                 break;
             case 'agent':  finishThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess);
@@ -1081,7 +1192,10 @@ function onWebChunk(sess, chunk) {
         if (!isBgAgentFrame && !isStaleAgentFrame(sess, chunk.args)) {
             finishThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess);
         }
+        /* 后台子代理进面板：建卡之后（appendAgentBadge 会把 invocationId 写进 data-bg-key 并
+           bindCard），面板按 invocationId 建/收行；非后台帧由面板自行忽略。 */
         appendAgentBadge(sess, chunk, chunk.type === 'agent_start');
+        if (window.GourdBgTasks && window.GourdBgTasks.onFrame) window.GourdBgTasks.onFrame(sess, chunk);
         break;
     }
             case 'error':  finishThinkingBlock(sess); finishAgentThinkingBlock(sess); clearRetryChunk(sess);
@@ -1151,10 +1265,21 @@ function onWebChunk(sess, chunk) {
                 }
             }
             break;
-        // 后端解除挂起（切完全访问）：把对应审批卡收为「已放行」终态。
+        // 后端解除挂起：把对应审批卡收为终态。三条来源——切完全访问（无 decision →「已放行」）、
+        // 他机批准（args.approved=true → 转执行中并交给 action_start 接管同一张卡）、
+        // 他机拒绝（args.approved=false →「已拒绝」）。
+        // 【2026-11 手机审批】handle_hitl_action 之前不发此帧：手机批准后桌面卡永远停在待审批。
         // 回放同走此分支：已落盘的 hitl 帧重渲染出的卡会被紧随其后的释放帧收掉，
         // 历史里不再留可点的死卡（后端已无挂起任务，点批准只会 ACTION_MISMATCH）。
-        case 'hitl_released': if (typeof releaseHitlCards === 'function') releaseHitlCards(sess, chunk.actionId || null); break;
+        // 【本机刚点过的卡不吃帧】本机点击已把卡转终态并交给 action_start 接管（approvedToolCard），
+        // 帧到达时 .hitl-pending 已摘除，releaseHitlCards 按 pending 选择器自然跳过——无需额外门禁。
+        case 'hitl_released':
+            if (typeof releaseHitlCards === 'function') {
+                var relApproved = chunk.args ? chunk.args.approved : undefined;
+                releaseHitlCards(sess, chunk.actionId || null,
+                    relApproved === false ? 'reject' : (relApproved === true ? 'approve' : null));
+            }
+            break;
         case 'question': finishThinkingBlock(sess); finishAgentThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess); appendQuestionCard(sess, chunk); break;
         case 'question_answered': handleQuestionAnsweredFrame(sess, chunk); break;
             case 'trace':  finishThinkingBlock(sess); finishAgentThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess); appendTraceBadge(sess, chunk);
@@ -1183,8 +1308,17 @@ function onWebChunk(sess, chunk) {
                 }
                 break;
             case 'context_compacted':
-                // 上下文压缩分隔线：纯展示帧，不收敛思考/工具块（压缩发生在轮边界，
-                // 此刻没有在途内容会被误伤），只收口批次盖子并插入分隔线。
+                // 上下文压缩分隔线：纯展示帧，不收敛思考/工具块（此刻没有在途内容会被误伤）。
+                // 分隔线经 insertBeforeActions → noteProcessInsert 归入当前运行批次
+                // （2026-11-28 用户拍板：压缩提示进批次，不再是盖子外孤行）。
+                // 【codereview 修复 · 终态闸门】本轮已收口（finishStream 置 isStreaming=false
+                // + PHASE_DONE）后迟到的压缩帧（后台续跑/重连补帧）一律丢弃：入批改造后它会
+                // 在已 Compact 的气泡上自开 running 盖子——无人再收口 ⇒ 盖子每秒刷
+                // 「正在执行中 · Ns」，且盖子/分隔线在 compact-open 规则之外逃逸整轮折叠，
+                // 正是本次报障孤行形态的复发路径（移动端 runSettled 同口径，
+                // useConversations.ts context_compacted 分支）。回放不受影响：回放期
+                // isStreaming=false 但 phase 停在 waiting/text，done 帧才推 PHASE_DONE。
+                if (!sess.isStreaming && sess.phase === PHASE_DONE) break;
                 if (typeof appendContextCompactedDivider === 'function') {
                     appendContextCompactedDivider(sess, chunk);
                 }
@@ -1306,11 +1440,21 @@ function finishStream(sess, opts) {
     }
     // ---------------------------------------------------
 
-    removeThinking(sess);
+    if (typeof removeThinking === 'function') removeThinking(sess);
+    /* 读取后台输出等待态必须随收口一并解除：否则 .wait-polling 压过 .wait-done，
+       行在 purgeThinking 前的一瞬重新可见，且 sess._waitTipWasDone 残留到下一轮。 */
+    if (typeof setWaitTipPolling === 'function') setWaitTipPolling(sess, false);
+    // 收口即整行移除发送等待提示（幂等）：此刻气泡已有真实内容/错误块顶上，无空塌。
+    if (typeof purgeThinking === 'function') purgeThinking(sess);
     purgeInlineThinking(sess);
     finishThinkingBlock(sess);
     finishAgentThinkingBlock(sess);
     finishPendingTool(sess);
+    /* 【后台任务】done 不动 bash / 后台子代理行——真正的后台任务在 done 后仍可能运行。
+       只通知面板重绘（走表/头部计数），终态判定仍由 action_end / agent_end 帧给出。 */
+    if (window.GourdBgTasks && window.GourdBgTasks.onDone) {
+        try { window.GourdBgTasks.onDone(sess); } catch (e) { reportStreamPipelineError('GourdBgTasks.onDone', e, null); }
+    }
 
     // 孤儿骨架卡（只收到 action_draft、从未收到 action_start）直接移除，而不是标黄点。
     // 用户点停止或模型吐参数途中出错时，留一张「只有工具名、无参数、无结果」的黄点空卡，
@@ -1498,6 +1642,24 @@ function finishStream(sess, opts) {
     try {
         // 清扫遗留的视觉为空正文容器，统一卡片间隔（指针推进遗留的空 .md-content 会撑出参差间距）
         purgeEmptyMdBlocks(renderRoot(sess));
+        /* 【codereview 修复 · 空助手气泡】发送即时反馈改造后，showThinking 在发送的同一帧
+           就建出助手行（身份头 + 温馨提示行）。若本轮从未产生任何内容帧就被收尾——
+           · busy 排队（handleSendBusy → finishStream，上一任务仍在跑，本条进补发队列）；
+           · 纯斜杠命令轮（无输出）；
+           提示行虽被 purge 整行移除，但【行本身】留在消息流里：头像 + 名字 + 一个空时间戳，
+           永久悬在用户气泡下方（busy 场景尤其刺眼：补发成功后同一问题出现两次「回答头」）。
+           这里按 resetStreamState 之前的 liveFoldRow 快照判定：行内无正文/过程/错误/交互卡/
+           徽标/变更卡即整行移除。只在本轮【自己刚建】的行上判，不扫全容器，历史行不受影响。
+           挂起 done（keepBatchIndex）不动：那轮的交互卡/恢复段还要认领旧行。 */
+        if (liveFoldRow && liveFoldRow.querySelector && !keepBatchIndex && !sess._replaying
+                && typeof isDetachedRenderTarget === 'function' && !isDetachedRenderTarget(sess)) {
+            var hasRealContent = liveFoldRow.querySelector(
+                '.md-content, .thinking-block, .tool-card, .agent-card, .chunk-error, .chunk-retry,'
+                + ' .qa-record, .msg-trace, .context-compacted-divider, .fch-host, .msg-run-changes-card, .bg-task-panel');
+            /* 初始 .md-content 空壳此时已被 purgeEmptyMdBlocks 清掉；若仍留（含 data-md-raw 的
+               复制源豁免）也算有内容，不会误删。 */
+            if (!hasRealContent) $(liveFoldRow).remove();
+        }
     } catch (e) { reportStreamPipelineError('finishStream:purge', e, null); }
 
     if (sess.sessionId === activeSessionId) {

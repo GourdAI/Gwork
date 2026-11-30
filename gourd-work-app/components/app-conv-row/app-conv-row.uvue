@@ -9,7 +9,11 @@
 			<view v-if="pinned" class="app-conv-row__pin"></view>
 		</view>
 		<text class="app-conv-row__name">{{ title }}</text>
-		<text class="app-conv-row__time">{{ time }}</text>
+		<!-- 执行中：只要标题黑色 + 一个转动的加载圈（2026-11-30 用户拍板「只要标题黑色，
+			 加个闪烁或者加载转动的图标就好了」）。vapor/UCSS 不支持 ::before 伪元素与关系选择器，
+			 转圈用真实 view 承载；不染强调色、不加文字徽标、不打左竖条 -->
+		<view v-if="running" class="app-conv-row__spinner"></view>
+		<text v-else class="app-conv-row__time">{{ time }}</text>
 	</view>
 </template>
 
@@ -19,10 +23,12 @@
 		styleIsolation: 'app-and-page'
 	})
 
-	defineProps<{
+	const props = defineProps<{
 		title: string
 		time: string
 		pinned: boolean
+		/** 会话是否有进行中的轮次（内核 replay.running 权威态，hook 汇总 isConversationRunning） */
+		running: boolean
 	}>()
 
 	const emit = defineEmits<{
@@ -68,10 +74,35 @@
 			white-space: nowrap;
 		}
 
+		/* 执行中转圈：纯 CSS 边框环 + rotate 动画（PC .sidebar-item-spinner 同形态：
+		   底环 --border-color + 亮弧 --accent）。vapor/UCSS 无伪元素，环体与转轴都在
+		   真实 view 上；右侧原位替换时间。
+		   【code review 2026-11-30】旧版整圈纯 primary 实心环在亮色下是一枚纯黑实心圈
+		   原地打转——看不出在转，且比标题还抢眼。改回 PC 同款双色环后才有旋转感。 */
+		&__spinner {
+			width: 13px;
+			height: 13px;
+			margin-left: 10px;
+			border-radius: 7px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+			animation-name: conv-row-spin;
+			animation-duration: 0.8s;
+			animation-iteration-count: infinite;
+			animation-timing-function: linear;
+		}
+
 		&__time {
 			margin-left: 10px;
 			font-size: 12px;
 			color: var(--color-text-tertiary);
 		}
+	}
+
+	@keyframes conv-row-spin {
+		from { transform: rotate(0deg); }
+		to { transform: rotate(360deg); }
 	}
 </style>
