@@ -571,26 +571,41 @@ export type EmailBindFlow = {
 /** 密码校验（step-up），返回一次性安全凭证；密码加密开启时与登录同一套判定 */
 export async function gworkVerifyForEmailBind(email: string, password: string): Promise<string> {
 	const s = await ensureFresh()
-	const payload: Record<string, any> = {
-		method: 'password',
-		scope: 'account.binding.bind',
-		context: { provider: 'email', email: email.trim() }
-	}
+	// 【2026-12-01 用户报障「换绑第一步一直网络异常」真因】这是全仓唯一一处
+	// Record 内嵌匿名对象字面量的请求体（context 子对象带 provider / email 两个字段）。
+	// UTS 编到 Kotlin 时嵌套字面量会落成 UTSJSONObject 异常形态，uni.request 序列化阶段
+	// 直接抛异常走 fail 回调 —— 用户看到的是「网络异常」，服务端根本没收到请求（curl 实测
+	// /api/verify 可达、401 鉴权正常）。登录/注册请求体全是扁平 string 字段所以没事。
+	// 对策与本仓 gwork-link.ts 的 envelope 同一写法：先 JSON.stringify 成字符串，
+	// 再经 gworkRequest.postJson 以 application/json 字符串 body 发出，绕开 UTS 对嵌套字面量的序列化。
+	const passwordFields: Record<string, any> = {}
 	const decision = await loginEncryption()
 	if (decision.kind === 'plain') {
-		payload['password'] = password
+		passwordFields['password'] = password
 	} else if (decision.kind === 'unavailable') {
 		throw new Error(t('gwork.encUnknown') + decision.reason)
 	} else {
 		// #ifdef WEB
-		payload['password_encrypted'] = await encryptPasswordV2Web(password, decision.publicKey, decision.kid)
-		payload['encryption_key_id'] = decision.kid
+		passwordFields['password_encrypted'] = await encryptPasswordV2Web(password, decision.publicKey, decision.kid)
+		passwordFields['encryption_key_id'] = decision.kid
 		// #endif
 		// #ifndef WEB
 		throw new Error(t('gwork.encNativeUnsupported'))
 		// #endif
 	}
-	const res = await gworkRequest.post<ApiBody>('/api/verify', payload, {
+	const context: Record<string, any> = {}
+	context['provider'] = 'email'
+	context['email'] = email.trim()
+	const payload: Record<string, any> = {}
+	payload['method'] = 'password'
+	payload['scope'] = 'account.binding.bind'
+	payload['context'] = context
+	const passwordKeys: string[] = Object.keys(passwordFields)
+	for (let i = 0; i < passwordKeys.length; i++) {
+		payload[passwordKeys[i]] = passwordFields[passwordKeys[i]]
+	}
+	const body: string = JSON.stringify(payload)
+	const res = await gworkRequest.postJson<ApiBody>('/api/verify', body, {
 		anon: true,
 		toast: false,
 		header: sessionHeader({ 'Authorization': 'Bearer ' + s.accessToken })

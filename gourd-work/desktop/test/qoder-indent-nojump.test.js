@@ -168,8 +168,8 @@ test('★ D1 showThinking = 发送即时反馈：只在发送时建一次，首�
     assert.ok(!/thinking-row/.test(body), '不得复活旧的独立 .thinking-row（margin-bottom 28px 跳动源）');
     /* 首帧到达路径：只隐藏+停表，不整删（整删只发生在 purgeThinking） */
     const rm = fnBody(msgJs, 'removeThinking');
-    assert.match(rm, /clearInterval/, '首帧到达必须停轮换');
-    assert.match(rm, /wait-done/, '首帧到达只挂隐藏类');
+    assert.match(rm, /removeClass\('wait-done'\)/, '首帧不再隐藏：常驻提示行只摘历史残留的 wait-done');
+    assert.ok(!/addClass\('wait-done'\)/.test(rm), 'removeThinking 不得再挂隐藏类（2026-12-01 常驻改造）');
     assert.ok(!/\.remove\(\)/.test(rm), 'removeThinking 不得整行移除（收尾统一 purge）');
     const pg = fnBody(msgJs, 'purgeThinking');
     assert.match(pg, /clearInterval/, 'purge 必须停表');

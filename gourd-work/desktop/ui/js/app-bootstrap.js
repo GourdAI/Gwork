@@ -163,6 +163,7 @@
         '/js/app-terminal.js',
         '/js/app-titlebar-actions.js',  // 标题栏动作组（终端/任务监控按钮）：依赖 app-terminal 的 toggleCodeTerminal
         '/js/app-titlebar-task.js',     // 标题栏拖拽条左端「当前任务名」：读 chatHistory/sessionMap，无后端依赖
+        '/js/app-task-notify.js',       // 任务收尾提醒：消费 session_task_finished 帧，桌面壳走 notify.rs、浏览器走 Notification
         '/js/app-task-monitor.js'       // 任务监控抽屉：body 级 markup 在 index.html，依赖 app-gitdiff 的 openFileViewer
     ];
 

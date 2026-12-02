@@ -1217,14 +1217,14 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .thinking-current-timer { color: var(--text-secondary); opacity: 0.9; }
 /* ===== 发送即时反馈：温馨提示行（2026-11-27 用户拍板，WorkBuddy/Qoder 式）=====
    随发送与助手身份头同帧出现（app-message.js showThinking → attachWaitTipRow），
-   文案从 chat.wait_tip_0~7 随机轮换。首帧到达挂 .wait-done 隐藏、收尾 purge 整行移除。
+   文案从 chat.wait_tip_0~7 随机轮换。【2026-12-01 整轮常驻】首帧不隐藏，行恒在气泡底部；收尾 purge 整行移除。
+   .wait-done 规则保留仅作兼容（摘旧版本写脏的行由 removeThinking 负责，新代码不再挂它）。
    防跳动约束：单行省略号（轮换只换文字不改行数）、无 margin-bottom 大间距、
    隐藏用 display:none（收尾时整行才移除，此时真实内容已顶上）。 */
 .thinking-wait-row { display: flex; align-items: center; gap: 10px; padding: 6px 0 2px; color: var(--text-secondary); font-size: 13px; animation: msg-in 0.25s ease-out; }
 .thinking-wait-row.wait-done { display: none; }
-/* 【读取后台任务输出等待态】bg_polling waiting 期间行必须重新可见：首帧后 removeThinking
-   已挂 .wait-done（display:none），后续内容帧也会再挂一次——故 .wait-polling 的显示优先级
-   必须高于 .wait-done。视觉：只显示时钟 + 固定文案，轮换圆点隐藏（时钟节点随行预建）。 */
+/* 【读取后台任务输出等待态】bg_polling waiting 期间挂 .wait-polling；常驻改造后行本就可见，
+   该规则的 display:flex 仅作防御（压住残留 .wait-done）。视觉：只显示时钟 + 固定文案，轮换圆点隐藏（时钟节点随行预建）。 */
 .thinking-wait-row.wait-polling { display: flex; }
 .thinking-wait-row .wait-tip-clock { display: none; flex: 0 0 auto; color: var(--text-secondary); }
 .thinking-wait-row.wait-polling .thinking-dots { display: none; }

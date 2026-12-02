@@ -221,17 +221,20 @@ function buildWaitSandbox() {
     return { sess, bubbleHolder, timers, api };
 }
 
-test('★ D setWaitTipPolling(on)：摘 .wait-done 重新可见、挂 .wait-polling、文案固定、停轮换', () => {
+/* 【2026-12-01 用户拍板 · 常驻】提示行整轮常驻在本轮气泡底部，首帧不隐藏、done 才 purge。
+   bg_polling 等待期切文案/时钟，等完换一条并恢复轮换——全程可见。 */
+test('★ D setWaitTipPolling(on)：行常驻可见、挂 .wait-polling、文案固定、停轮换', () => {
     const t = buildWaitSandbox();
     t.api.showThinking(t.sess);
     const row = t.sess.thinkingEl;
     const label = row.children.find(c => c.classList.contains('wait-tip-label'));
     const clock = row.children.find(c => c.classList.contains('wait-tip-clock'));
     assert.ok(clock, '时钟节点随行预建');
-    t.api.removeThinking(t.sess);                        // 首帧后：.wait-done 隐藏 + 停表
-    assert.ok(row.classList.contains('wait-done'));
+    t.api.removeThinking(t.sess);                        // 首帧：常驻，不隐藏
+    assert.ok(!row.classList.contains('wait-done'), '首帧不再隐藏（常驻改造）');
+    assert.strictEqual(t.sess.thinkingEl, row, '行引用保留');
     t.api.setWaitTipPolling(t.sess, true);
-    assert.ok(!row.classList.contains('wait-done'), '等待期间行必须重新可见');
+    assert.ok(!row.classList.contains('wait-done'), '等待期间行必须可见');
     assert.ok(row.classList.contains('wait-polling'));
     assert.strictEqual(label.textContent, 'T<chat.wait_tip_polling>', '文案固定为「正在读取任务输出」');
     assert.strictEqual(label.getAttribute('data-i18n'), 'chat.wait_tip_polling');
@@ -239,7 +242,7 @@ test('★ D setWaitTipPolling(on)：摘 .wait-done 重新可见、挂 .wait-poll
     assert.ok(t.timers.intervals.every(i => t.timers.cleared.includes(i)), '旧表必须被清');
 });
 
-test('★ D2 setWaitTipPolling(off)：流式中复原为 .wait-done 隐藏（保持首帧后不再显示轮换提示）', () => {
+test('★ D2 setWaitTipPolling(off)：复原为轮换提示、行继续常驻可见（不再回到 wait-done）', () => {
     const t = buildWaitSandbox();
     t.api.showThinking(t.sess);
     t.api.removeThinking(t.sess);
@@ -247,9 +250,11 @@ test('★ D2 setWaitTipPolling(off)：流式中复原为 .wait-done 隐藏（保
     t.api.setWaitTipPolling(t.sess, false);
     const row = t.sess.thinkingEl;
     assert.ok(!row.classList.contains('wait-polling'));
-    assert.ok(row.classList.contains('wait-done'), 'off 分支必须恢复 wait-done');
+    assert.ok(!row.classList.contains('wait-done'), 'off 分支不得隐藏（常驻到 done）');
+    assert.ok(row.parentNode, '行仍在气泡内');
     const label = row.children.find(c => c.classList.contains('wait-tip-label'));
     assert.match(label.textContent, /^T<chat\.wait_tip_[0-7]>$/, '文案回到轮换池');
+    assert.ok(t.timers.intervals.length === 2 && t.timers.cleared.indexOf(t.timers.intervals[1]) < 0, '恢复轮换且新表未被清');
     /* 行已 purge → no-op，不抛 */
     t.api.purgeThinking(t.sess);
     t.api.setWaitTipPolling(t.sess, true);
@@ -274,8 +279,9 @@ test('★ D3 appendAgentBadge：后台 agent_start 卡片写 data-bg-key=invocat
     const fn = extractFn(msgJs, 'appendAgentBadge');
     assert.match(fn, /setAttribute\('data-bg-key', invocationId\)/);
     assert.match(fn, /GourdBgTasks\.bindCard\(sess, invocationId, card\)/);
-    const m = fn.match(/if \(invocationId && chunk\.args && chunk\.args\.background === true\)/);
-    assert.ok(m, '仅后台帧写 key');
+    /* 【codereview 2026-12-02】内核把 background 写在帧顶层，判据必须两处都读（只读 args 的
+       旧形状正是真实后台子代理永远建不出行的真因）。 */
+    assert.match(fn, /if \(invocationId && \(chunk\.background === true \|\| \(chunk\.args && chunk\.args\.background === true\)\)\)/, '仅后台帧写 key（顶层/args 两处都读）');
 });
 
 /* ── E. i18n / 引入 / 面板行为 ── */
@@ -320,7 +326,7 @@ test('★ E2 index.html 引入 bg-tasks.css；bootstrap 引入 app-bg-tasks.js �
 });
 
 /* ── 面板模块 vm 真跑：假 document（记录监听）验建行 / 回放早退 / 收口 / kill 载荷 / 语言切换 ── */
-function buildBgSandbox(killStatus) {
+function buildBgSandbox(killStatus, timers) {
     const posts = [];
     function mkEl(tag) {
         const el = {
@@ -373,7 +379,7 @@ function buildBgSandbox(killStatus) {
     const sess = { sessionId: 's1', currentBubbleEl: md, isStreaming: true };
     const sandbox = {
         document: doc, console, Math, Date, Object, Array, String, JSON,
-        setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1,
+        setInterval: () => 1, clearInterval: () => {}, setTimeout: (timers && timers.setTimeout) || (() => 1),
         GourdI18n: { t: (k, p) => 'T<' + k + (p ? ':' + JSON.stringify(p) : '') + '>' },
         resolveToolPresentation: (n) => ({ bareToolName: n }),
         isDetachedRenderTarget: () => false,
@@ -467,7 +473,53 @@ test('★ E3 GourdBgTasks.onFrame：bg_running / agent_start(bg) 建行、回放
 });
 function footerOf(bubble) { return bubble.children.find(c => c._cls.has('msg-meta-row')); }
 
-test('★ E4 🗑 点击 = POST /web/chat/bg/kill（sessionId + taskKey）；本地立即 killed，后续帧不覆盖；not_found → done', () => {
+/* 【2026-12-01 codereview P1 回归】提示行「恒在本轮气泡底部」（app-message.js 同日口径）之后，
+   ensurePanel 旧逻辑「紧随提示行之后」会把提示行挤离底部，且后续工具卡以提示行为锚时落到
+   面板上方。锁定新口径：面板插在提示行之前；无提示行时插在页脚之前。 */
+test('★ E5 面板 + 提示行 + 后续卡 顺序锁：面板在提示行之前，提示行仍是气泡底部（页脚前最后一项）', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    const waitRow = t.doc.createElement('div'); waitRow._cls.add('thinking-wait-row');
+    t.bubble.insertBefore(waitRow, footerOf(t.bubble));          // 发出即建：md > [提示行] > footer
+    t.sess.thinkingEl = waitRow;
+    api.onFrame(t.sess, { type: 'bg_running', toolName: 'bash', text: 'npm test', actionId: 'a1', args: { bgKey: 'bg-1', command: 'npm test', status: 'running' } });
+    const panel = t.bubble.children.find(c => c._cls.has('bg-task-panel'));
+    const order = t.bubble.children.map(c => [...c._cls][0]);
+    assert.ok(panel, '面板已建');
+    assert.ok(t.bubble.children.indexOf(panel) < t.bubble.children.indexOf(waitRow), '面板必须在提示行之前，不得挤到它下方');
+    assert.strictEqual(t.bubble.children[t.bubble.children.length - 2], waitRow, '提示行仍是页脚前最后一项');
+    assert.strictEqual(t.bubble.children[t.bubble.children.length - 1], footerOf(t.bubble), '页脚仍收尾');
+    assert.deepStrictEqual(order, ['md-content', 'bg-task-panel', 'thinking-wait-row', 'msg-meta-row']);
+    /* 模拟 insertBeforeActions（以提示行为锚）：后续工具卡落在面板之后、提示行之前 */
+    const toolCard = t.doc.createElement('div'); toolCard._cls.add('tool-card');
+    t.bubble.insertBefore(toolCard, waitRow);
+    assert.deepStrictEqual(t.bubble.children.map(c => [...c._cls][0]),
+        ['md-content', 'bg-task-panel', 'tool-card', 'thinking-wait-row', 'msg-meta-row'], '卡片落在面板之后、提示行仍在底部');
+    /* 二次 render 复用同一面板，不重复建、不挪位 */
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-1', exitCode: 0 } });
+    assert.strictEqual(t.bubble.children.filter(c => c._cls.has('bg-task-panel')).length, 1, '气泡内最多一块面板');
+    assert.ok(t.bubble.children.indexOf(panel) < t.bubble.children.indexOf(waitRow), '复用后位置不变');
+    /* 无提示行（已 purge / 老会话）：退回页脚之前 */
+    const t2 = buildBgSandbox('killed');
+    t2.sandbox.GourdBgTasks.onFrame(t2.sess, { type: 'bg_running', args: { bgKey: 'bg-9', status: 'running' } });
+    const p2 = t2.bubble.children.find(c => c._cls.has('bg-task-panel'));
+    assert.ok(t2.bubble.children.indexOf(p2) < t2.bubble.children.indexOf(footerOf(t2.bubble)), '无提示行时面板仍在页脚之前');
+    /* 提示行挂在别的气泡（跨 run 残留引用）：不得当锚，仍落页脚之前 */
+    const t3 = buildBgSandbox('killed');
+    const stray = t3.doc.createElement('div'); stray._cls.add('thinking-wait-row');
+    const otherBubble = t3.doc.createElement('div'); otherBubble.appendChild(stray);
+    t3.sess.thinkingEl = stray;
+    t3.sandbox.GourdBgTasks.onFrame(t3.sess, { type: 'bg_running', args: { bgKey: 'bg-8', status: 'running' } });
+    const p3 = t3.bubble.children.find(c => c._cls.has('bg-task-panel'));
+    assert.strictEqual(otherBubble.children.length, 1, '不得插进别的气泡');
+    assert.ok(t3.bubble.children.indexOf(p3) < t3.bubble.children.indexOf(footerOf(t3.bubble)), '跨气泡残留引用不当锚，落页脚之前');
+});
+
+/* 【2026-12-02 用户拍板】🗑 = 真终止 + 行保留「已终止」。点击即进入 killing（行仍 running、
+   文案「终止中…」、🗑 禁用防连点）；HTTP 回 killed → 定格 killed；内核 cancel 后的收口帧
+   （bg_done(exitCode=-1) / agent_end(success:false)）先于 HTTP 到达时同样定格 killed（内核
+   cancel 的事实就是「被终止」不是「失败」）；HTTP 失败 → 回滚 running 且 🗑 复位；not_found → done。 */
+test('★ E4 🗑 点击 = POST /web/chat/bg/kill（sessionId + taskKey）；killing → killed 定格；帧先到也定格；失败回滚复位；not_found → done', () => {
     const t = buildBgSandbox('killed');
     const api = t.sandbox.GourdBgTasks;
     api.onFrame(t.sess, { type: 'bg_running', actionId: 'a1', args: { bgKey: 'bg-1', command: 'x', status: 'running' } });
@@ -482,41 +534,213 @@ test('★ E4 🗑 点击 = POST /web/chat/bg/kill（sessionId + taskKey）；本
     assert.equal(Object.keys(t.posts[0].payload).sort().join(','), 'sessionId,taskKey');
     assert.equal(t.posts[0].payload.sessionId, 's1');
     assert.equal(t.posts[0].payload.taskKey, 'bg-1');
-    /* 点击即本地定格 killed（不等 HTTP），🗑 立即消失防连点 */
-    assert.equal(st.tasks[0].status, 'killed');
-    assert.equal(row.querySelector('.bg-task-row-elapsed').textContent, 'T<chat.bg_task_killed>');
-    /* 【P2-3 时序】内核 cancel 后 bg_done(exitCode=-1) 先于 HTTP 应答到达：不得改成 failed */
-    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-1', exitCode: -1 } });
-    assert.equal(st.tasks[0].status, 'killed', '被 kill 的行不得被 bg_done 覆盖为 failed');
+    /* 点击即「终止中」：行仍 running（计数不跳变），文案切换，🗑 禁用防连点 */
+    assert.equal(st.tasks[0].status, 'running', 'HTTP 未回前保持 running');
+    assert.equal(st.tasks[0].killing, true);
+    assert.equal(row.querySelector('.bg-task-row-elapsed').textContent, 'T<chat.bg_task_killing>');
+    assert.equal(row.querySelector('.bg-task-kill').disabled, true, 'killing 期间 🗑 禁用');
+    /* 连点：killing 中再次点击不发第二个请求 */
+    row.querySelector('.bg-task-kill').click();
+    assert.equal(t.posts.length, 1, 'killing 期间不得重复 POST');
+    /* 【时序 A】HTTP 先回 killed → 定格 killed；随后的 bg_done(exitCode=-1) 不改写 */
     t.posts[0].jq.respond();
     assert.equal(st.tasks[0].status, 'killed');
+    assert.equal(st.tasks[0].killing, false);
+    assert.equal(row.querySelector('.bg-task-row-elapsed').textContent, 'T<chat.bg_task_killed>');
+    assert.equal(row.querySelector('.bg-task-kill').style.display, 'none', '终态行隐藏 🗑');
+    assert.ok(row.parentNode, '【拍板】终态行保留，不淡出移除');
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-1', exitCode: -1 } });
+    assert.equal(st.tasks[0].status, 'killed', '被 kill 的行不得被 bg_done 覆盖为 failed');
 
-    /* 子代理被 kill：agent_end(success:false) 不得把 killed 覆盖成 failed */
+    /* 【时序 B】子代理被 kill：agent_end(success:false) 先于 HTTP 到达 → 定格 killed 而非 failed */
     api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', args: { background: true, invocationId: 'inv-9', bgKey: 'task-9' } });
     assert.equal(st.tasks[1].killKey, 'task-9', '子代理 killKey 优先 args.bgKey');
     st.tasks[1].el.querySelector('.bg-task-kill').click();
     assert.equal(t.posts[1].payload.taskKey, 'task-9');
-    assert.equal(st.tasks[1].status, 'killed');
+    assert.equal(st.tasks[1].killing, true);
     api.onFrame(t.sess, { type: 'agent_end', args: { background: true, invocationId: 'inv-9', success: false } });
-    assert.equal(st.tasks[1].status, 'killed', '被 kill 的子代理不得显示为 failed');
+    assert.equal(st.tasks[1].status, 'killed', 'killing 中的行收到 agent_end(success:false) 定格为 killed');
+    assert.equal(st.tasks[1].killing, false);
     t.posts[1].jq.respond();
+    assert.equal(st.tasks[1].status, 'killed', 'HTTP 迟到不覆盖');
 
-    /* HTTP 失败 → 回滚 running，用户可重试 */
+    /* HTTP 失败 → 回滚 running（killing=false），🗑 重新可点 */
     const f = buildBgSandbox('killed');
     f.sandbox.GourdBgTasks.onFrame(f.sess, { type: 'bg_running', actionId: 'a1', args: { bgKey: 'bg-1', command: 'x', status: 'running' } });
     const fst = f.sandbox.GourdBgTasks._sessions.s1;
     fst.tasks[0].el.querySelector('.bg-task-kill').click();
-    assert.equal(fst.tasks[0].status, 'killed');
+    assert.equal(fst.tasks[0].killing, true);
     f.posts[0].jq.reject();
     assert.equal(fst.tasks[0].status, 'running', '网络失败必须回滚为 running');
+    assert.equal(fst.tasks[0].killing, false);
     assert.equal(fst.tasks[0].el.querySelector('.bg-task-kill').style.display, '', '回滚后 🗑 重新可点');
+    assert.equal(fst.tasks[0].el.querySelector('.bg-task-kill').disabled, false, '回滚后 🗑 解禁');
+    assert.match(fst.tasks[0].el.querySelector('.bg-task-row-elapsed').textContent, /elapsed_running/, '回滚后文案回到已运行');
 
     const n = buildBgSandbox('not_found');
     n.sandbox.GourdBgTasks.onFrame(n.sess, { type: 'agent_start', toolName: 'explore', args: { background: true, invocationId: 'inv-9' } });
     const nst = n.sandbox.GourdBgTasks._sessions.s1;
     nst.tasks[0].el.querySelector('.bg-task-kill').click();
     assert.equal(n.posts[0].payload.taskKey, 'inv-9', '旧内核不回 bgKey 时退回 invocationId，不前端拼 token');
-    assert.equal(nst.tasks[0].status, 'killed', 'HTTP 未返回前先本地 killed');
+    assert.equal(nst.tasks[0].killing, true, 'HTTP 未返回前先 killing');
     n.posts[0].jq.respond();
     assert.equal(nst.tasks[0].status, 'done', 'not_found → 行置 done');
+    assert.equal(nst.tasks[0].killing, false);
+});
+
+/* 【2026-12-02 真因】内核 Frame::agent_end 把 background:true 写在【帧顶层】（chunk.background），
+   args 里没有。旧实现只读 args.background → 后台子代理永远收不了口：行永远 running、🗑 永远在、
+   头部计数永不归零。锁定：顶层 / args 两处任一为真即后台帧。 */
+test('★ E6 agent_end 的 background 在帧顶层（内核真实写法）：行收口 done / failed；killed 不被覆盖；非后台 end 不建行', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    /* 内核真实帧形状：args 无 background，顶层 background:true */
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', text: '扫目录', args: { background: true, invocationId: 'inv-top', bgKey: 'task-top' } });
+    const st = api._sessions.s1;
+    assert.equal(st.tasks[0].status, 'running');
+    api.onFrame(t.sess, { type: 'agent_end', toolName: 'explore', background: true, args: { agentName: 'explore', description: '扫目录', success: true, resultSummary: 'ok', invocationId: 'inv-top' } });
+    assert.equal(st.tasks[0].status, 'done', '顶层 background:true 的 agent_end 必须收口为 done');
+    assert.equal(st.tasks[0].el.querySelector('.bg-task-kill').style.display, 'none');
+    assert.equal(st.panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>', '头部计数归零');
+    /* success:false → failed（非 killing） */
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', args: { background: true, invocationId: 'inv-fail', bgKey: 'task-fail' } });
+    api.onFrame(t.sess, { type: 'agent_end', background: true, args: { success: false, invocationId: 'inv-fail' } });
+    assert.equal(st.tasks[1].status, 'failed');
+    assert.equal(st.tasks[1].el.querySelector('.bg-task-row-elapsed').textContent, 'T<chat.bg_task_failed>', '失败行文案「失败」而非「已完成」');
+    /* 已 killed 的行不被顶层 end 覆盖 */
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', args: { background: true, invocationId: 'inv-k', bgKey: 'task-k' } });
+    st.tasks[2].el.querySelector('.bg-task-kill').click();
+    api.onFrame(t.sess, { type: 'agent_end', background: true, args: { success: false, invocationId: 'inv-k' } });
+    assert.equal(st.tasks[2].status, 'killed');
+    /* 两处都没有 background 的 end：非后台，不建行不动表 */
+    const before = st.tasks.length;
+    api.onFrame(t.sess, { type: 'agent_end', args: { success: true, invocationId: 'inv-fg' } });
+    assert.equal(st.tasks.length, before, '非后台 agent_end 不得建行');
+});
+
+/* 【2026-12-02 用户拍板】终态行保留不淡出；onDone（本轮收口）时零可见行 → 整块移除面板，
+   有行（含终态）→ 头部「后台任务已完成」。running 行在 done 后照常保留。 */
+test('★ E7 终态行不淡出（无 setTimeout 淡出调度）；onDone：有行保留 + 头部已完成，零行整块移除', () => {
+    const timeouts = [];
+    const t = buildBgSandbox('killed', { setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; } });
+    const api = t.sandbox.GourdBgTasks;
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a1', args: { bgKey: 'bg-1', command: 'x', status: 'running' } });
+    const st = api._sessions.s1;
+    const panel = st.panel;
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-1', exitCode: 0 } });
+    assert.ok(st.tasks[0].el.parentNode, 'done 行保留在列表里');
+    assert.ok(!timeouts.some(x => x.ms === 3000 || x.ms === 400), '不得再调度 3s 淡出 / 400ms 移除');
+    assert.equal(st.panel, panel, '仍有行 → 面板保留');
+    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
+    /* 再来一条 running，然后 done 帧（主轮结束）：running 行不被置终态，面板保留 */
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a2', args: { bgKey: 'bg-2', command: 'y', status: 'running' } });
+    api.onDone(t.sess);
+    assert.equal(st.tasks[1].status, 'running', 'done 帧不得把 running 行置终态');
+    assert.ok(panel.parentNode, '仍有 running → 面板保留');
+    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_running_count:{"n":1}>');
+    /* 全部收口后再 onDone：行仍在（保留口径），头部已完成 */
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-2', exitCode: 0 } });
+    api.onDone(t.sess);
+    assert.ok(panel.parentNode, '有终态行 → 面板保留供回看');
+    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
+    /* 零可见行（任务表为空但面板残留）→ 整块移除 */
+    st.tasks.forEach(tk => { if (tk.el && tk.el.parentNode) tk.el.parentNode.removeChild(tk.el); tk.el = null; });
+    st.tasks = [];
+    api.onDone(t.sess);
+    assert.equal(panel.parentNode, null, '零行面板不得留在历史气泡里');
+    assert.equal(st.panel, null);
+});
+
+/* 【2026-12-02】面板按 run 归属：新一轮（currentRunId 变化）的 bg 帧落到本轮气泡的新面板，
+   不复用上一轮气泡里的旧面板（旧实现按会话缓存 panel → 新一轮看不到任务）。 */
+test('★ E8 runId 变化 → 新建本轮面板；旧面板仍有 running 时留在旧气泡，全部终态时就地收口', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    t.sess.currentRunId = 'run-1';
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a1', args: { bgKey: 'bg-1', command: 'x', status: 'running' } });
+    const st = api._sessions.s1;
+    const p1 = st.panel;
+    assert.equal(p1.getAttribute('data-run-id'), 'run-1');
+    /* 新一轮：主代理换气泡（模拟新助手气泡），旧面板仍在 DOM */
+    const md2 = t.doc.createElement('div'); md2._cls.add('md-content');
+    const bubble2 = t.doc.createElement('div'); bubble2._cls.add('msg-bubble');
+    const footer2 = t.doc.createElement('div'); footer2._cls.add('msg-meta-row');
+    bubble2.appendChild(md2); bubble2.appendChild(footer2);
+    t.sess.currentBubbleEl = md2;
+    t.sess.currentRunId = 'run-2';
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a2', args: { bgKey: 'bg-2', command: 'y', status: 'running' } });
+    const p2 = bubble2.children.find(c => c._cls.has('bg-task-panel'));
+    assert.ok(p2, '本轮气泡内新建面板');
+    assert.notStrictEqual(p2, p1, '不得复用上一轮面板');
+    assert.equal(p2.getAttribute('data-run-id'), 'run-2');
+    assert.ok(p1.parentNode, '旧面板仍在旧气泡（其任务表已让位）');
+    assert.equal(st.tasks.length, 1, '本轮任务表只含本轮任务');
+    assert.equal(st.tasks[0].key, 'bg-2');
+    assert.equal(p2.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_running_count:{"n":1}>', '计数不含上一轮任务');
+    /* 上一轮面板全部终态 → 保留在上一轮气泡（终态行保留供回看，面板随气泡归属），本轮另建新面板 */
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-2', exitCode: 0 } });
+    const md3 = t.doc.createElement('div'); md3._cls.add('md-content');
+    const bubble3 = t.doc.createElement('div'); bubble3._cls.add('msg-bubble');
+    const footer3 = t.doc.createElement('div'); footer3._cls.add('msg-meta-row');
+    bubble3.appendChild(md3); bubble3.appendChild(footer3);
+    t.sess.currentBubbleEl = md3;
+    t.sess.currentRunId = 'run-3';
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a3', args: { bgKey: 'bg-3', command: 'z', status: 'running' } });
+    assert.strictEqual(p2.parentNode, bubble2, '上一轮面板留在上一轮气泡（终态行保留）');
+    assert.equal(p2.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
+    assert.ok(bubble3.children.some(c => c._cls.has('bg-task-panel')), '本轮气泡新建面板');
+    assert.equal(st.tasks.length, 1, '本轮任务表只含本轮任务');
+    assert.equal(st.tasks[0].key, 'bg-3');
+});
+
+/* 【codereview 2026-12-02 · 真因】内核 Frame::agent_start_with_key 把 `background:true` 写在【帧顶层】
+   （protocol/mod.rs:409 `f.extra("background", true)`，#[serde(flatten)] 提升到顶层），args 里【没有】
+   background。上一轮只修了 agent_end 的读取，agent_start 两处仍只读 args.background → 真实后台
+   子代理【根本建不出行】（面板里只有 bash 行），E3/E6 之所以绿是因为它们喂的是臆造的
+   args.background 形状。锁定：agent_start 顶层 / args 任一为真即后台、建行 + killKey 取 bgKey。 */
+test('★ E9 agent_start 的 background 在帧顶层（内核真实写法）：必须建行，killKey 取 args.bgKey', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    /* 内核真实帧形状：顶层 background:true，args 只有 agentName/description/invocationId/bgKey */
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', text: '扫目录', background: true, args: { agentName: 'explore', description: '扫目录', invocationId: 'inv-wire', bgKey: 'task-wire' } });
+    const st = api._sessions.s1;
+    assert.equal(st.tasks.length, 1, '顶层 background:true 的 agent_start 必须建行');
+    assert.equal(st.tasks[0].key, 'inv-wire');
+    assert.equal(st.tasks[0].kind, 'agent');
+    assert.equal(st.tasks[0].killKey, 'task-wire', 'killKey 取 bg_gate 注册键');
+    assert.equal(st.tasks[0].title, 'explore');
+    assert.equal(st.tasks[0].desc, '扫目录');
+    /* 两处都没有 background：前台子代理，不建行 */
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'x', args: { invocationId: 'inv-fg' } });
+    assert.equal(st.tasks.length, 1, '非后台 agent_start 不建行');
+    /* 真实收口帧（顶层）能命中 */
+    api.onFrame(t.sess, { type: 'agent_end', toolName: 'explore', background: true, args: { success: true, invocationId: 'inv-wire' } });
+    assert.equal(st.tasks[0].status, 'done');
+    /* 旧内核兼容：args.background 形状照样建行 */
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'y', args: { background: true, invocationId: 'inv-old' } });
+    assert.equal(st.tasks.length, 2);
+    assert.equal(st.tasks[1].key, 'inv-old');
+});
+
+/* 面板归属轮换（rotateStoreForRun）也只认 args.background：顶层形状的 agent_start 是本轮第一条
+   建行帧时，必须触发轮换，否则行会被追加进上一轮气泡的旧面板（用户报障「看不到在跑的任务」）。 */
+test('★ E10 顶层 background 的 agent_start 作为本轮首帧也触发按 run 轮换面板', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    t.sess.currentRunId = 'run-1';
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a1', args: { bgKey: 'bg-1', command: 'x', status: 'running' } });
+    const st = api._sessions.s1;
+    const p1 = st.panel;
+    const md2 = t.doc.createElement('div'); md2._cls.add('md-content');
+    const bubble2 = t.doc.createElement('div'); bubble2._cls.add('msg-bubble');
+    const footer2 = t.doc.createElement('div'); footer2._cls.add('msg-meta-row');
+    bubble2.appendChild(md2); bubble2.appendChild(footer2);
+    t.sess.currentBubbleEl = md2;
+    t.sess.currentRunId = 'run-2';
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', background: true, args: { invocationId: 'inv-r2', bgKey: 'task-r2' } });
+    assert.equal(st.panelRunId, 'run-2', '面板归属已轮换到本轮');
+    assert.notStrictEqual(st.panel, p1, '不得复用上一轮面板');
+    assert.ok(bubble2.children.includes(st.panel), '新面板落在本轮气泡');
+    assert.equal(st.tasks.length, 1, '本轮表只含本轮任务');
+    assert.equal(st.tasks[0].key, 'inv-r2');
 });

@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Dừng",
     "wait_tip_polling": "Đang đọc đầu ra tác vụ",
     "bg_task_close": "Thu gọn",
+    "bg_task_killing": "Đang dừng…",
+    "bg_task_failed": "Thất bại",
     "args_streaming": "Đang tạo tham số · {size}",
     "rerun": "Chạy lại",
     "continue_run": "Tiếp tục chạy",
@@ -1544,5 +1546,18 @@
     "err_unauthorized": "Thông tin đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
     "err_internal": "Dịch vụ đăng nhập tạm thời không khả dụng. Vui lòng thử lại sau.",
     "err_session_limit": "Bạn đã đạt giới hạn số phiên đăng nhập. Phiên ít được sử dụng nhất đã được giải phóng tự động. Nếu vẫn không đăng nhập được, hãy mở mục Bảo mật > Phiên đăng nhập trong bảng điều khiển web và đăng xuất các thiết bị khác."
+  },
+  "task_notify": {
+    "completed": "Tác vụ đã hoàn thành",
+    "question": "Cần bạn trả lời",
+    "hitl": "Đang chờ phê duyệt",
+    "max_turns": "Đã đạt giới hạn lượt",
+    "error": "Tác vụ gặp lỗi",
+    "untitled": "Tác vụ chưa đặt tên",
+    "body_completed": "Nhấp để xem câu trả lời",
+    "body_question": "Tạm dừng — trả lời để tiếp tục",
+    "body_hitl": "Tạm dừng — phê duyệt thao tác để tiếp tục",
+    "body_max_turns": "Đã dừng khi đạt giới hạn lượt; bạn có thể hỏi tiếp",
+    "body_error": "Dừng do lỗi; mở phiên để xem chi tiết"
   }
 }

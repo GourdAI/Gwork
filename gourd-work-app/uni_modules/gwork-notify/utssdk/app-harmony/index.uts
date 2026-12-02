@@ -1,0 +1,104 @@
+/**
+ * 鸿蒙端：@kit.NotificationKit notificationManager 系统本地通知。
+ *
+ * 授权：鸿蒙默认不授权通知，必须先 requestEnableNotification(context) 弹系统框。
+ * 【硬坑】用户拒绝一次后再调 requestEnableNotification 不再弹框、直接 1600004；
+ * 此时唯一恢复路径是 openNotificationSettingsWithResult / 系统设置——本层如实回调 denied，
+ * 业务层据此引导。isNotificationEnabled 异步返回 bool，接口契约 IsNotifyEnabled 是同步的，
+ * 这里缓存「最后一次已知状态」（与 hans-local-notify 等社区插件同口径）。
+ *
+ * 渠道 slotType 用 SOCIAL_COMMUNICATION：只有社交通信/服务提醒两类有横幅 + 铃声 + 振动，
+ * 默认 OTHER_TYPES 只进通知中心——任务收尾提醒恰恰需要横幅。
+ */
+import { notificationManager } from '@kit.NotificationKit'
+import { BusinessError } from '@kit.BasicServicesKit'
+import { common } from '@kit.AbilityKit'
+import { NotifyPermission, NotifyShowOptions, NotifyError } from '../interface.uts'
+
+let nextId = 24001
+/** 最后一次已知的授权状态；首装未询问前按 notDetermined 处理 */
+let lastKnown: NotifyPermission = 'notDetermined'
+
+function context(): common.UIAbilityContext | null {
+	return UTSHarmony.getUIAbilityContext()
+}
+
+async function refreshEnabled(): Promise<boolean> {
+	try {
+		const enabled = await notificationManager.isNotificationEnabled()
+		// 如实降级：用户在系统设置里手动关掉通知后 enabled=false，缓存必须跟着
+		// 掉到 denied/notDetermined——否则 deliver 认为仍授权、每条收尾都走 fail 回调，
+		// 既不弹通知也不引导用户，用户无感知。
+		lastKnown = enabled ? 'granted' : (lastKnown == 'granted' ? 'denied' : (lastKnown == 'denied' ? 'denied' : 'notDetermined'))
+		return enabled
+	} catch (e) {
+		const err = e as BusinessError
+		console.error('[gwork-notify] isNotificationEnabled failed: ' + err.code + ' ' + err.message)
+		return false
+	}
+}
+
+// 模块加载时刷一次缓存：同步 isNotifyEnabled 在首装/冷启动第一次调用前就有真实值
+refreshEnabled()
+
+export function isNotifyEnabled(): NotifyPermission {
+	if (context() == null) return 'unsupported'
+	return lastKnown
+}
+
+export async function requestNotifyPermission(): Promise<NotifyPermission> {
+	const ctx = context()
+	if (ctx == null) return 'unsupported'
+	const enabled = await refreshEnabled()
+	if (enabled) {
+		lastKnown = 'granted'
+		return 'granted'
+	}
+	try {
+		await notificationManager.requestEnableNotification(ctx)
+		lastKnown = 'granted'
+		return 'granted'
+	} catch (e) {
+		const err = e as BusinessError
+		// 1600004 = 用户拒绝（含之前已拒绝、本次未弹框直接返回）；其它错误同样按 denied 回调
+		lastKnown = 'denied'
+		if (err.code != 1600004) {
+			console.error('[gwork-notify] requestEnableNotification failed: ' + err.code + ' ' + err.message)
+		}
+		return 'denied'
+	}
+}
+
+export function showNotify(opts: NotifyShowOptions): void {
+	const ctx = context()
+	if (ctx == null) {
+		const err: NotifyError = { code: 'unsupported', detail: 'no UIAbilityContext' }
+		opts.fail?.(err)
+		return
+	}
+	const id = nextId++
+	const request: notificationManager.NotificationRequest = {
+		id: id,
+		content: {
+			notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+			normal: {
+				title: opts.title,
+				text: opts.content,
+				additionalText: ''
+			}
+		},
+		slotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
+		isUnremovable: false,
+		wantAgent: undefined
+	} as notificationManager.NotificationRequest
+	notificationManager.publish(request).then(() => {
+		opts.success?.({ id } as NotifyShowResult)
+	}).catch((e: BusinessError) => {
+		// 1600004 = 未授权；其它按 unknown
+		const err: NotifyError = {
+			code: e.code == 1600004 ? 'permission' : 'unknown',
+			detail: e.code + ' ' + e.message
+		}
+		opts.fail?.(err)
+	})
+}

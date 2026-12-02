@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"compress/flate"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -72,9 +74,45 @@ var gworkPathWhitelist = []string{
 	"/web/settings/mcp/servers",
 }
 
+// gworkUpgrader upgrades both relay websockets (desktop device link, mobile
+// link). Compression is negotiated per RFC 7692 (permessage-deflate): a client
+// that does not offer the extension gets a plain connection, so this is a
+// transparent win for the mobile leg, which is the weak-network bottleneck.
+// The replay answer of a long session is a multi-MB JSON envelope of
+// repetitive `sessionId`/`eventSeq`/`phase` keys and compresses very well
+// (a synthetic 40-round stream: rounds=4 page 161 KB -> 3 KB at level 1;
+// real streams are less repetitive — expect roughly 5-10x, measure in
+// production). tokio-tungstenite 0.24 `connect_async` does not offer the
+// extension, so the desktop leg stays uncompressed — it is a server-grade
+// link and not the bottleneck. Whether uni-app's native connectSocket
+// negotiates the extension must be confirmed on a real device.
+//
+// BestSpeed rather than DefaultCompression: the relay is per-connection and
+// a 16 MB frame must not pin a server core for hundreds of milliseconds
+// when a mobile client is already waiting on a slow link. On the same
+// fixture level 1 vs level 6 differ by ~1.6x in output but ~4x in CPU.
+//
+// ── Inbound bound (code review 2026-11-30) ──
+// gorilla's SetReadLimit is enforced on the *compressed* payload
+// (`advanceFrame` sums frame-header lengths into readLength); the inflater
+// then streams into ReadMessage's buffer with no ceiling, so a small
+// compressed frame could inflate without bound. Both read loops therefore
+// go through readGworkMessage, which caps the *decompressed* message at
+// gworkMaxFrameSize + 1 bytes (the +1 lets us tell "exactly at the cap"
+// from "over the cap"). The 16 MB frame cap and the 12 MB attachment
+// budget keep their meaning: an attachment that fitted in 16 MB of JSON
+// before still fits, because the device leg negotiates no compression.
 var gworkUpgrader = websocket.Upgrader{
 	HandshakeTimeout: 15 * time.Second,
 	CheckOrigin:      func(r *http.Request) bool { return true }, // same precedent as controller/relay.go
+	EnableCompression: true,
+}
+
+// setGworkCompressionLevel applies the BestSpeed policy to an upgraded
+// connection. It must be called after Upgrade: gorilla/websocket v1.5.3 has no
+// Upgrader.CompressionLevel field, the level is per-connection.
+func setGworkCompressionLevel(ws *websocket.Conn) {
+	_ = ws.SetCompressionLevel(flate.BestSpeed)
 }
 
 type gworkDeviceView struct {
@@ -208,6 +246,28 @@ func gworkWritePump(ws *websocket.Conn, conn *service.GworkLinkConn) {
 	}
 }
 
+// readGworkMessage reads one inbound message with a hard bound on the
+// *decompressed* size. SetReadLimit only sees compressed frame bytes once
+// permessage-deflate is negotiated (see gworkUpgrader), so the bound is
+// re-applied here on the inflated stream. Over the cap the connection is
+// cut by the caller (any read error terminates the read loop), which also
+// stops a peer that keeps streaming into an inflater.
+func readGworkMessage(ws *websocket.Conn) ([]byte, error) {
+	_, r, err := ws.NextReader()
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(r, gworkMaxFrameSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > gworkMaxFrameSize {
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, ""), time.Now().Add(gworkWriteTimeout))
+		return nil, websocket.ErrReadLimit
+	}
+	return data, nil
+}
+
 // armGworkReadSide installs the 60s idle deadline, refreshed on any inbound
 // frame, and answers protocol-level pings with a pong control frame.
 func armGworkReadSide(ws *websocket.Conn, conn *service.GworkLinkConn) {
@@ -242,6 +302,7 @@ func GworkDeviceLink(c *gin.Context) {
 	if err != nil {
 		return // Upgrade already answered the handshake failure
 	}
+	setGworkCompressionLevel(ws)
 	if err := model.UpsertGworkDevice(userId, deviceId, name, platform, appVersion); err != nil {
 		common.SysError(common.LogText("gwork: failed to upsert device (user=%d device=%s): %v", userId, deviceId, err))
 		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "database error"), time.Now().Add(gworkWriteTimeout))
@@ -258,7 +319,7 @@ func GworkDeviceLink(c *gin.Context) {
 	armGworkReadSide(ws, conn)
 
 	for {
-		_, data, err := ws.ReadMessage()
+		data, err := readGworkMessage(ws)
 		if err != nil {
 			return
 		}
@@ -311,6 +372,7 @@ func GworkLink(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	setGworkCompressionLevel(ws)
 	mobileId := "mob-" + uuid.NewString()[:8]
 	conn := service.NewGworkLinkConn()
 	if !hub.RegisterMobile(userId, deviceId, mobileId, conn) {
@@ -327,7 +389,7 @@ func GworkLink(c *gin.Context) {
 	conn.Send(ready)
 
 	for {
-		_, data, err := ws.ReadMessage()
+		data, err := readGworkMessage(ws)
 		if err != nil {
 			return
 		}

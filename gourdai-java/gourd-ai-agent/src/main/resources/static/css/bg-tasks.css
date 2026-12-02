@@ -41,7 +41,11 @@
 .bg-task-mark { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 50%; }
 .bg-mark-done { color: var(--color-success, #4ac26b); }
 .bg-mark-fail { color: var(--color-danger, #e5534b); }
+/* 终态行常驻（2026-12-02 用户拍板：真终止 + 保留「已终止」）：失败/已终止用红叉、灰字区分 */
 .bg-task-row.bg-killed .bg-task-row-elapsed, .bg-task-row.bg-failed .bg-task-row-elapsed { color: var(--text-secondary); }
+.bg-mark-killed { color: var(--text-tertiary); }
+.bg-task-row.bg-failed .bg-task-row-title { color: var(--text-secondary); }
+.bg-task-kill:disabled { opacity: .35; cursor: progress; }
 .bg-task-row.bg-killed .bg-task-row-title { text-decoration: line-through; color: var(--text-tertiary); }
 
 @media (prefers-reduced-motion: reduce) {

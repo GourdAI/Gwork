@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Encerrar",
     "wait_tip_polling": "Lendo a saída da tarefa",
     "bg_task_close": "Recolher",
+    "bg_task_killing": "Encerrando…",
+    "bg_task_failed": "Falhou",
     "args_streaming": "Gerando argumentos · {size}",
     "rerun": "Reexecutar",
     "continue_run": "Continuar execução",

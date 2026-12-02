@@ -1,9 +1,10 @@
 /* ===== app-bg-tasks.js =====
-   对话气泡内的「后台任务」面板（2026-11 用户拍板：WorkBuddy 形态）。
+   对话气泡内的「后台任务」面板（2026-11 用户拍板：WorkBuddy 形态；2026-12-02 用户定口径）。
 
-   【为什么要有它】bash run_in_background 与 task/multitask background=true 提交之后，
-   主代理继续推进，用户只能从「查看后台输出」这类工具卡名猜测有东西在跑。本面板把
-   「有什么在后台、跑了多久、是否完成」收进一条助手气泡内的一块面板，并提供终止入口。
+   【定位 · 当轮反馈，不常驻】面板只反映「本轮正在执行」的后台任务：bash run_in_background 与
+   task/multitask background=true 提交之后，主代理继续推进，用户只能从「查看后台输出」这类
+   工具卡名猜测有东西在跑。本面板把「有什么在后台、跑了多久、是否完成」收进本轮助手气泡内的
+   一块面板，并提供终止入口。【用户明令】它不是全局任务列表——不常驻、不跨轮汇总。
 
    数据来源（全部由 app-streaming.js 喂入 onFrame，本模块不自己订阅流）：
      ① bg_running 帧（transient，不落盘）→ 新增 bash 行，key = args.bgKey；
@@ -14,8 +15,23 @@
         终止键 killKey = args.bgKey（内核 agent_start_with_key 带出的 bg_gate 注册键
         `task-<id>`）；旧内核不回 bgKey 时退回 invocationId，内核多半回 not_found
         → 按「任务已结束」处理，不在前端拼 token；
-     ④ agent_end（background）→ 对应行置 done / failed（已被用户终止的行保持 killed）。
-   面板 DOM：插在温馨提示行（.thinking-wait-row）之后、页脚之前，每条助手气泡最多一块。
+     ④ agent_end（后台子代理结束）→ 对应行置 done / failed（已被用户终止的行保持 killed）。
+        【2026-12-02 真因】内核 Frame::agent_end 把 `background:true` 写在【帧顶层】
+        （chunk.background），args 里没有；旧实现只读 args.background → 后台子代理的结束帧
+        永远匹配不上：行永远 running、🗑 永远在、头部计数永不归零、面板永远「N 个运行中」。
+        现两处都读（顶层优先）。
+
+   【面板归属 · 按 run 不按会话】面板缓存 st.panel 只在「同一 run」内复用：新一轮（runId
+   变化）的 bg 帧到达时若旧面板还挂在上一轮气泡里，不得复用——否则用户在新一轮看不到面板，
+   行被追加进历史气泡（用户报障「看不到有哪些在跑」的来源之一）。旧面板就地收口（见 settleStalePanel）。
+
+   【终态行 · 保留不淡出】done / failed / killed 行【不】在 3s 后淡出移除（用户拍板「真终止 +
+   行保留『已终止』」）：用户点 🗑 后要能看到结果；淡出移除还会让 tk.el=null 后被 render 重新
+   buildRow 复活（旧实现的「幽灵行」bug）。终态行随本轮收尾由 finishStream → onDone 收口：
+   全部终态时头部显示「后台任务已完成」且 × 可收起；有任务仍在跑则面板照常保留到它们收口。
+
+   面板 DOM：插在温馨提示行（.thinking-wait-row）之前、页脚之前，每条助手气泡最多一块
+   （提示行恒在气泡底部，面板不能挤到它下方；见 ensurePanel）。
    回放态（sess._replaying）不建：bg_running/bg_done 不落盘不会回放；历史里的 agent_start
    即使 background=true 任务也早已结束，建「运行中」行是谎言。
 
@@ -24,9 +40,6 @@
 (function () {
     'use strict';
 
-    /* 终态行保留时长：与用户拍板「终态后 3s 内保留，之后整行淡出」一致。 */
-    var TERMINAL_HOLD_MS = 3000;
-    var FADE_MS = 400;
     var TICK_MS = 1000;
     var DESC_MAX = 120;
     /* 旧内核不带 bgKey 时的兜底 key 序号：用计数器而不是 Date.now()——同一毫秒
@@ -35,8 +48,6 @@
 
     /* 与 app-tool-presentation.js 的图标风格一致：viewBox 16、stroke=currentColor。 */
     var SVG_CLOCK = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.5V8l2.4 1.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-    var SVG_TERMINAL = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" stroke-width="1.2"/><path d="m4.5 6 2 2-2 2M8.5 10h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-    var SVG_AGENT = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="M8 4.2V2.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="8" cy="1.9" r=".8" fill="currentColor" stroke="none"/><rect x="2.6" y="4.2" width="10.8" height="8.2" rx="2.4" stroke="currentColor" stroke-width="1.2"/><circle cx="5.9" cy="8.3" r=".9" fill="currentColor" stroke="none"/><circle cx="10.1" cy="8.3" r=".9" fill="currentColor" stroke="none"/><path d="M6.5 10.6h3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>';
     /* 🗑 用 SVG 画而不是 emoji：emoji 跨平台字形不一、无法跟 currentColor 变色。 */
     var SVG_TRASH = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M2.5 4.5h11M6.5 2.5h3M4 4.5l.7 8.3a1 1 0 0 0 1 .7h4.6a1 1 0 0 0 1-.7L12 4.5M6.6 7v3.6M9.4 7v3.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     var SVG_CLOSE = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
@@ -64,6 +75,16 @@
         s = s % 60;
         return m > 0 ? (m + 'm ' + s + 's') : (s + 's');
     }
+    /* 后台标记：内核 agent_start / agent_end 两个【生命周期帧】都把 background 写在帧【顶层】
+       （protocol/mod.rs agent_start_with_key:409 / agent_end:465 `f.extra("background", true)`，
+       #[serde(flatten)] 提升到顶层），args 里没有；只有子代理【内部帧】（它的 action/reason
+       转发）经 team/mod.rs::stamp 写 args.background。两处都读（顶层优先），不按帧型分别猜。 */
+    function isBgAgent(chunk) {
+        if (!chunk) return false;
+        if (chunk.background === true) return true;
+        var a = chunk.args || {};
+        return a.background === true;
+    }
 
     /* ===== 任务表（按会话）===== */
     var sessions = Object.create(null);
@@ -72,7 +93,7 @@
         if (!id) return null;
         var st = sessions[id];
         if (!st) {
-            st = { tasks: [], panel: null, panelRow: null, tick: null, closed: false, sess: sess };
+            st = { tasks: [], panel: null, panelRow: null, panelRunId: null, tick: null, closed: false, sess: sess };
             sessions[id] = st;
         }
         return st;
@@ -86,10 +107,9 @@
         var tk = taskByKey(st, def.key);
         if (!tk) {
             tk = { key: def.key, killKey: def.killKey || def.key, kind: def.kind, titleKey: def.titleKey || null, title: def.title || '',
-                desc: def.desc || '', actionId: def.actionId || null, startedAt: Date.now(),
-                endedAt: null, status: 'running', failed: false, el: null, card: null };
+                desc: def.desc || '', actionId: def.actionId || null, startedAt: def.startedAt || Date.now(),
+                endedAt: null, status: 'running', failed: false, killing: false, el: null, card: null, runId: st.panelRunId || null };
             st.tasks.push(tk);
-            tk.startedAt = def.startedAt || Date.now();
             return tk;
         }
         if (def.actionId) tk.actionId = tk.actionId || def.actionId;
@@ -101,6 +121,10 @@
     function storeOfTask(tk) {
         for (var id in sessions) {
             if (sessions[id].tasks.indexOf(tk) >= 0) return sessions[id];
+        }
+        /* 退役表（跨轮未结束的任务，面板仍在上一轮气泡里）：终止请求的 owner 从退役表的 sess 取。 */
+        for (var i = 0; i < retiredStores.length; i++) {
+            if (retiredStores[i].tasks.indexOf(tk) >= 0) return retiredStores[i];
         }
         return null;
     }
@@ -120,6 +144,9 @@
         if (!st) return;
         var type = chunk.type;
         var args = chunk.args || {};
+        /* 【按 run 归属 · 建行之前】runId 变化（新一轮）时旧面板留在上一轮气泡里不复用，
+           任务表清空重开——必须在 upsert 之前做，否则刚建的本轮行会被清掉。详见 ensurePanel。 */
+        if (type === 'bg_running' || (type === 'agent_start' && isBgAgent(chunk))) rotateStoreForRun(sess, st);
         if (type === 'bg_running') {
             var cmd = args.command || chunk.text || '';
             fallbackSeq++;
@@ -131,16 +158,12 @@
         if (type === 'bg_done') {
             /* 命令真正跑完（exit / 被 kill / Stop）。按 bgKey 精确收口；exitCode≠0 → failed。
                行已被用户 kill（status=killed）时不再改写——内核 kill 后本帧仍会到。 */
-            var bDone = taskByKey(st, args.bgKey || '');
-            if (bDone && bDone.status === 'running') {
-                bDone.status = (args.exitCode === 0) ? 'done' : 'failed';
-                bDone.failed = args.exitCode !== 0;
-                bDone.endedAt = Date.now();
-            }
+            var bDone = taskByKeyAny(st, args.bgKey || '');
+            settleTerminal(bDone, args.exitCode !== 0);
             render(sess, st);
             return;
         }
-        if (type === 'agent_start' && args.background === true) {
+        if (type === 'agent_start' && isBgAgent(chunk)) {
             var invId = args.invocationId;
             if (!invId) return;
             /* killKey 优先取 args.bgKey（内核 agent_start_with_key 带出的 bg_gate 注册键
@@ -151,16 +174,13 @@
             render(sess, st);
             return;
         }
-        if (type === 'agent_end' && args.background === true) {
-            /* agent_end 不带 bgKey：按 invocationId 建行时 key 就是 invocationId，直接命中。
+        if (type === 'agent_end' && isBgAgent(chunk)) {
+            /* 【2026-12-02】background 判定兼容帧顶层（内核真实写法），详见文件头 ④。
+               agent_end 不带 bgKey：按 invocationId 建行时 key 就是 invocationId，直接命中。
                被 kill 的子代理：内核 cancel 后 agent_end 带 success:false——但那是用户主动终止，
                不是失败，行保持 killed（「已终止」）。 */
-            var aEnd = taskByKey(st, args.invocationId || '');
-            if (aEnd && aEnd.status === 'running') {
-                aEnd.status = (args.success === false) ? 'failed' : 'done';
-                aEnd.failed = args.success === false;
-                aEnd.endedAt = Date.now();
-            }
+            var aEnd = taskByKeyAny(st, args.invocationId || '');
+            settleTerminal(aEnd, args.success === false);
             render(sess, st);
             return;
         }
@@ -169,46 +189,118 @@
 
     /* 把 appendAgentBadge 建出的卡片引用交给任务表（面板行与卡片的归属对齐，供后续扩展）。 */
     function bindCard(sess, invocationId, card) {
-        if (!sess || !invocationId || !card) return;
+        if (!sess || !invocationId || !card) return null;
         var st = storeOf(sess);
-        if (!st) return;
+        if (!st) return null;
         var tk = taskByKey(st, invocationId);
         if (tk) tk.card = card;
+        return tk;
     }
 
-    /* done 帧：真正的后台任务在 done 后仍可能运行，故只处理【非 background】的残留
-       （当前任务表只收后台任务，此函数留作扫尾口径与 agent-status-icon 同步的挂点）。 */
+    /* done 帧（本轮收口）：真正的后台任务在 done 后仍可能运行，故【不】把 running 行置终态。
+       本轮已无运行中任务时，面板就地收口：头部「后台任务已完成」；若连一行都没有则整块移除
+       （「N 个后台任务运行中」空面板留在历史气泡里是噪声）。 */
     function onDone(sess) {
         if (!sess) return;
         var st = sessions[sess.sessionId];
-        if (!st) return;
+        if (!st || !st.panel || !st.panel.parentNode) return;
+        settlePanel(sess, st);
+    }
+
+    /* 面板收口：按当前任务表决定保留/移除。全部终态 → 头部「已完成」；零行 → 整块移除。 */
+    function settlePanel(sess, st) {
+        var panel = st.panel;
+        if (!panel || !panel.parentNode) return;
+        var alive = 0;
+        for (var i = 0; i < st.tasks.length; i++) if (st.tasks[i].el && st.tasks[i].el.parentNode) alive++;
+        if (alive === 0) {
+            if (panel.parentNode) panel.parentNode.removeChild(panel);
+            st.panel = null; st.panelRow = null; st.panelRunId = null;
+            stopTick(sess, st);
+            return;
+        }
         render(sess, st);
+    }
+
+    /* 按 run 归属：本轮第一条建行帧到达时，若缓存面板属于别的 run：整张表（含面板）退役——
+       面板留在上一轮气泡里（终态行保留供回看；跨轮未结束的任务继续走表、可终止），本轮新面板
+       另起一张任务表。只在【建行帧】入口调用（upsert 之前），收口帧（bg_done / agent_end）不触发
+       轮换——它们属于旧 run 的收尾，必须继续命中旧任务表（taskByKeyAny 反查退役表）。
+       零可见行的空面板（极少见）才整块移除。 */
+    function rotateStoreForRun(sess, st) {
+        var runId = sess.currentRunId || null;
+        if (!st.panel || !st.panel.parentNode || st.panelRunId == null || runId == null || st.panelRunId === runId) return;
+        var alive = 0;
+        for (var i = 0; i < st.tasks.length; i++) if (st.tasks[i].el && st.tasks[i].el.parentNode) alive++;
+        if (alive === 0) { settlePanel(sess, st); return; }
+        retiredStores.push({ tasks: st.tasks, panel: st.panel, panelRow: st.panelRow, panelRunId: st.panelRunId, sess: sess });
+        if (retiredStores.length > 20) retiredStores.shift();
+        st.panel = null; st.panelRow = null; st.panelRunId = null;
+        st.tasks = [];
+        st.closed = false;
+    }
+    var retiredStores = [];
+    function retiredRunning() {
+        for (var i = 0; i < retiredStores.length; i++) if (runningCount(retiredStores[i]) > 0) return true;
+        return false;
+    }
+    /* 收口帧查行：先查当前表，再查已退役的旧 run 表（跨轮未结束任务的 bg_done / agent_end）。 */
+    function taskByKeyAny(st, key) {
+        var tk = taskByKey(st, key);
+        if (tk) return tk;
+        for (var i = retiredStores.length - 1; i >= 0; i--) {
+            tk = taskByKey(retiredStores[i], key);
+            if (tk) return tk;
+        }
+        return null;
+    }
+    /* 退役表里的行收口后重绘其所属面板（面板仍挂在旧气泡）。 */
+    function repaintRetired() {
+        for (var i = 0; i < retiredStores.length; i++) {
+            var rs = retiredStores[i];
+            var anyRunning = false;
+            for (var j = 0; j < rs.tasks.length; j++) { paintRow(rs.tasks[j]); if (rs.tasks[j].status === 'running') anyRunning = true; }
+            if (rs.panel) {
+                var headKey = anyRunning ? 'chat.bg_task_running_count' : 'chat.bg_task_all_done';
+                var headTextEl = rs.panel.querySelector('.bg-task-head-text');
+                if (headTextEl) headTextEl.textContent = anyRunning ? t(headKey, { n: runningCount(rs) }) : t(headKey);
+                var cnt = rs.panel.querySelector('.bg-task-head-count');
+                if (cnt) cnt.textContent = anyRunning ? String(runningCount(rs)) : '';
+                rs.panel.classList.toggle('bg-all-done', !anyRunning);
+            }
+        }
     }
 
     /* ===== 面板渲染 ===== */
     function ensurePanel(sess, st) {
         if (st.panel && st.panel.parentNode) return st.panel;
-        /* 落点：与提示行同口径——当前气泡内、页脚之前；提示行存在时紧随其后。 */
+        /* 落点（2026-12-01 与提示行「恒在气泡底部」口径对齐）：面板插在提示行【之前】，
+           提示行不存在时插在页脚之前。这样后续工具卡以提示行为锚插到它上方时，会
+           自然落在面板之后（md > tool > panel > [提示行] > footer），不会把面板顶离
+           内容流末尾，也不会挤走提示行的底部位置。 */
         if (!sess.currentBubbleEl || !sess.currentBubbleEl.parentNode) {
             if (typeof ensureAssistantBubble === 'function') ensureAssistantBubble(sess);
         }
         if (!sess.currentBubbleEl || !sess.currentBubbleEl.parentNode) return null;
+        var runId = sess.currentRunId || null;
         var bubble = sess.currentBubbleEl.parentNode;
         if (bubble.querySelector && bubble.querySelector('.bg-task-panel')) {
             st.panel = bubble.querySelector('.bg-task-panel');
+            st.panelRunId = runId;
             return st.panel;
         }
         var panel = document.createElement('div');
         panel.className = 'bg-task-panel';
         panel.setAttribute('data-bg-panel', '1');
-        if (sess.currentRunId) panel.setAttribute('data-run-id', sess.currentRunId);
+        if (runId) panel.setAttribute('data-run-id', runId);
         var footer = bubble.querySelector('.msg-meta-row') || bubble.querySelector('.msg-actions');
-        var waitRow = sess.thinkingEl && sess.thinkingEl.parentNode === bubble ? sess.thinkingEl : null;
-        var ref = waitRow && waitRow.nextSibling ? waitRow.nextSibling : footer;
-        bubble.insertBefore(panel, ref || null);
+        /* 锚点优先级：提示行（须仍挂在本气泡内）> 页脚 > 气泡末尾 */
+        var anchor = sess.thinkingEl && sess.thinkingEl.parentNode === bubble ? sess.thinkingEl : (footer || null);
+        bubble.insertBefore(panel, anchor);
         /* 面板自身不是过程行：不进批次成员、不被整轮 Compact 折叠（用户要随时能终止任务）。 */
         st.panel = panel;
         st.panelRow = bubble;
+        st.panelRunId = runId;
         return panel;
     }
 
@@ -250,8 +342,9 @@
             }
             paintRow(tk);
         }
-        if (!st.tick && n > 0) startTick(sess, st);
-        if (st.tick && n === 0) stopTick(sess, st);
+        if (!st.tick && (n > 0 || retiredRunning())) startTick(sess, st);
+        if (st.tick && n === 0 && !retiredRunning()) stopTick(sess, st);
+        repaintRetired();
     }
 
     function buildRow(tk) {
@@ -278,6 +371,7 @@
         var icon = row.querySelector('.bg-task-row-icon');
         if (tk.status === 'running') icon.innerHTML = '<span class="bg-task-spinner"></span>';
         else if (tk.status === 'done') icon.innerHTML = '<span class="bg-task-mark bg-mark-done">' + SVG_CHECK + '</span>';
+        else if (tk.status === 'killed') icon.innerHTML = '<span class="bg-task-mark bg-mark-killed">' + SVG_CROSS + '</span>';
         else icon.innerHTML = '<span class="bg-task-mark bg-mark-fail">' + SVG_CROSS + '</span>';
         var titleEl = row.querySelector('.bg-task-row-title');
         titleEl.textContent = tk.titleKey ? t(tk.titleKey) : tk.title;
@@ -287,41 +381,37 @@
         descEl.title = tk.desc;
         var elapsed = row.querySelector('.bg-task-row-elapsed');
         var elapsedText;
-        if (tk.status === 'running') elapsedText = t('chat.bg_task_elapsed_running', { dur: fmtDur(Date.now() - tk.startedAt) });
+        if (tk.status === 'running') {
+            elapsedText = tk.killing
+                ? t('chat.bg_task_killing')
+                : t('chat.bg_task_elapsed_running', { dur: fmtDur(Date.now() - tk.startedAt) });
+        }
         else if (tk.status === 'killed') elapsedText = t('chat.bg_task_killed');
-        else if (tk.status === 'failed') elapsedText = t('chat.bg_task_elapsed_done');
+        else if (tk.status === 'failed') elapsedText = t('chat.bg_task_failed');
         else elapsedText = t('chat.bg_task_elapsed_done');
         elapsed.textContent = elapsedText;
         var kill = row.querySelector('.bg-task-kill');
+        /* 终态行不显示 🗑；killing（已发 kill、等内核收口）期间禁用防连点。 */
         kill.style.display = tk.status === 'running' ? '' : 'none';
-        /* 终态后 3s 内保留，之后整行淡出移除（面板保留直到用户点 ×）。 */
-        if (tk.status !== 'running' && !tk._fadeScheduled) {
-            tk._fadeScheduled = true;
-            var delay = Math.max(0, TERMINAL_HOLD_MS - (Date.now() - (tk.endedAt || Date.now())));
-            setTimeout(function () {
-                if (!row.parentNode) return;
-                row.classList.add('bg-task-row-leaving');
-                setTimeout(function () {
-                    if (row.parentNode) row.parentNode.removeChild(row);
-                    tk.el = null;
-                }, FADE_MS);
-            }, delay);
-        }
+        kill.disabled = !!tk.killing;
+        /* 【2026-12-02 用户拍板】终态行保留，不淡出移除。 */
     }
 
     /* ===== 终止 ===== */
-    /* 点击即本地置 killed（不等 HTTP）：内核 cancel 后紧跟的 bg_done / agent_end(success:false)
-       代表「被终止」而不是「失败」，它们只改写 running 行，所以这里先定格就能保证终态文案
-       是「已终止」。HTTP 失败 → 回滚 running；not_found → 任务其实已结束，置 done。 */
+    /* 点击即本地置「终止中」（killing=true，行仍 running、文案「终止中…」、🗑 禁用），
+        内核 cancel 后的 bg_done / agent_end(success:false) 到达时：
+          - HTTP 已回 killed → 行定格 killed（「已终止」），后续帧不改写；
+          - HTTP 未回（慢）→ 帧到时若 killing 仍为 true，同样定格 killed（内核 cancel 的事实
+            就是「被终止」，不是「失败」）。
+        HTTP 失败 → 回滚 running（killing=false，🗑 重新可点）；not_found → 任务其实已结束，置 done。 */
     function killTask(tk, row) {
-        if (tk.status !== 'running') return;
+        if (tk.status !== 'running' || tk.killing) return;
         var btn = row.querySelector('.bg-task-kill');
         if (btn) btn.disabled = true;
         var st = storeOfTask(tk);
         var ownerSess = st && st.sess;
         var payload = { sessionId: (ownerSess && ownerSess.sessionId) || '', taskKey: tk.killKey || tk.key };
-        if (typeof $ !== 'function' || !$.post) { toast('chat.bg_task_kill_failed'); return; }
-        tk.status = 'killed';
+        if (typeof $ !== 'function' || !$.post) { toast('chat.bg_task_kill_failed'); if (btn) btn.disabled = false; return; }
         tk.killing = true;
         if (st) render(st.sess, st);
         $.post('/web/chat/bg/kill', payload)
@@ -329,7 +419,7 @@
                 var data = res && res.data ? res.data : {};
                 tk.killing = false;
                 if (res && res.code === 200 && data.status === 'killed') {
-                    tk.endedAt = Date.now();
+                    if (tk.status === 'running') { tk.status = 'killed'; tk.endedAt = Date.now(); }
                     if (st) render(st.sess, st);
                 } else if (res && res.code === 200 && data.status === 'not_found') {
                     /* 旧内核不回 bgKey 时 killKey 退回了 invocationId，查表必然不中：任务多半早已结束。 */
@@ -338,7 +428,6 @@
                     if (st) render(st.sess, st);
                     toast('chat.bg_task_not_found');
                 } else {
-                    tk.status = 'running';
                     if (st) render(st.sess, st);
                     toast('chat.bg_task_kill_failed', 'error');
                 }
@@ -346,7 +435,6 @@
             .fail(function () {
                 /* 403（非该会话的任务）与网络失败同口径：通用失败提示，不向用户暴露鉴权细节。 */
                 tk.killing = false;
-                tk.status = 'running';
                 if (st) render(st.sess, st);
                 toast('chat.bg_task_kill_failed');
             });
@@ -357,20 +445,35 @@
         else if (window.console) console.log('[bg-task]', msg);
     }
 
+    /* 收口帧（bg_done / agent_end）到达时的 killed 判定：HTTP 未回但 killing 已发 → 定格 killed。 */
+    function settleTerminal(tk, failedIfRunning) {
+        if (!tk || tk.status !== 'running') return;
+        if (tk.killing) { tk.status = 'killed'; tk.killing = false; tk.endedAt = Date.now(); return; }
+        tk.status = failedIfRunning ? 'failed' : 'done';
+        tk.failed = !!failedIfRunning;
+        tk.endedAt = Date.now();
+    }
+
     /* ===== 1s 走表 ===== */
+    function tickTable(tasks) {
+        var n = 0;
+        for (var i = 0; i < tasks.length; i++) {
+            var tk = tasks[i];
+            if (tk.status !== 'running') continue;
+            n++;
+            if (tk.el && tk.el.parentNode) {
+                tk.el.querySelector('.bg-task-row-elapsed').textContent =
+                    tk.killing ? t('chat.bg_task_killing') : t('chat.bg_task_elapsed_running', { dur: fmtDur(Date.now() - tk.startedAt) });
+            }
+        }
+        return n;
+    }
     function startTick(sess, st) {
         if (st.tick) return;
         st.tick = setInterval(function () {
-            if (!st.panel || !st.panel.parentNode) { stopTick(sess, st); return; }
-            var n = runningCount(st);
-            if (n === 0) { stopTick(sess, st); return; }
-            for (var i = 0; i < st.tasks.length; i++) {
-                var tk = st.tasks[i];
-                if (tk.status === 'running' && tk.el) {
-                    tk.el.querySelector('.bg-task-row-elapsed').textContent =
-                        t('chat.bg_task_elapsed_running', { dur: fmtDur(Date.now() - tk.startedAt) });
-                }
-            }
+            var n = tickTable(st.tasks);
+            for (var i = 0; i < retiredStores.length; i++) n += tickTable(retiredStores[i].tasks);
+            if (n === 0) stopTick(sess, st);
         }, TICK_MS);
     }
     function stopTick(sess, st) {

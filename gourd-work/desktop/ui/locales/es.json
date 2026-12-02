@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Terminar",
     "wait_tip_polling": "Leyendo la salida de la tarea",
     "bg_task_close": "Contraer",
+    "bg_task_killing": "Terminando…",
+    "bg_task_failed": "Falló",
     "args_streaming": "Generando argumentos · {size}",
     "rerun": "Reejecutar",
     "continue_run": "Continuar ejecución",
@@ -1544,5 +1546,18 @@
     "err_unauthorized": "Tu credencial de inicio de sesión no es válida. Inicia sesión de nuevo.",
     "err_internal": "El servicio de inicio de sesión no está disponible temporalmente. Inténtalo de nuevo más tarde.",
     "err_session_limit": "Has alcanzado el límite de sesiones activas. La sesión menos utilizada se ha liberado automáticamente. Si sigues sin poder iniciar sesión, abre Seguridad > Sesiones de inicio en la consola web y cierra sesión en los otros dispositivos."
+  },
+  "task_notify": {
+    "completed": "Tarea completada",
+    "question": "Necesita tu respuesta",
+    "hitl": "Esperando aprobación",
+    "max_turns": "Límite de turnos alcanzado",
+    "error": "La tarea falló",
+    "untitled": "Tarea sin título",
+    "body_completed": "Haz clic para ver la respuesta",
+    "body_question": "En pausa — responde para continuar",
+    "body_hitl": "En pausa — aprueba la acción para continuar",
+    "body_max_turns": "Se detuvo al alcanzar el límite de turnos; puedes continuar preguntando",
+    "body_error": "Se detuvo por un error; abre la sesión para ver detalles"
   }
 }

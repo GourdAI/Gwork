@@ -1067,6 +1067,8 @@
     "bg_task_kill": "终止",
     "wait_tip_polling": "正在读取任务输出",
     "bg_task_close": "收起",
+    "bg_task_killing": "终止中…",
+    "bg_task_failed": "失败",
     "args_streaming": "生成参数中 · {size}",
     "rerun": "重新运行",
     "continue_run": "继续运行",

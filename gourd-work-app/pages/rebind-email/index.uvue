@@ -4,33 +4,38 @@
 			<view class="rebind__back" @click="onBack">
 				<rice-icon name="arrow-left" size="20px" color="var(--color-text-secondary)"></rice-icon>
 			</view>
-			<text class="rebind__nav-title">{{ t('rebind.title') }}</text>
+			<text class="rebind__nav-title">{{ isBound ? t('rebind.title') : t('rebind.titleBind') }}</text>
 			<view class="rebind__nav-spacer"></view>
 		</view>
 
-		<!-- 步骤条：当前步高亮，两步之间以细线相连（原型 rb-steps） -->
+		<!-- 步骤条：当前步高亮，两步之间以细线相连（原型 rb-steps）。
+			未绑邮箱时第一步是「验证身份」而非「验证当前邮箱」：第一步实际只输新邮箱 + 验登录密码，
+			不碰当前邮箱（2026-12-01 用户报障「没绑邮箱第一步却写验证当前邮箱」）。 -->
 		<view class="rebind__steps" :style="colStyle">
 			<view class="rebind-step">
 				<text class="rebind-step__num" :class="step === 1 ? 'rebind-step__num--on' : ''">1</text>
-				<text class="rebind-step__text" :class="step === 1 ? 'rebind-step__text--on' : ''">{{ t('rebind.step1') }}</text>
+				<text class="rebind-step__text" :class="step === 1 ? 'rebind-step__text--on' : ''">{{ isBound ? t('rebind.step1') : t('rebind.step1Bind') }}</text>
 			</view>
 			<view class="rebind__line"></view>
 			<view class="rebind-step">
 				<text class="rebind-step__num" :class="step === 2 ? 'rebind-step__num--on' : ''">2</text>
-				<text class="rebind-step__text" :class="step === 2 ? 'rebind-step__text--on' : ''">{{ t('rebind.step2') }}</text>
+				<text class="rebind-step__text" :class="step === 2 ? 'rebind-step__text--on' : ''">{{ isBound ? t('rebind.step2') : t('rebind.step2Bind') }}</text>
 			</view>
 		</view>
 
 		<scroll-view class="rebind__scroll" direction="vertical" :show-scrollbar="false">
 			<!-- 第一步：输入新邮箱 + 密码验证（后台 step-up 安全流程：先验密码，再向新旧邮箱发码） -->
 			<view v-if="step === 1" class="rebind__form" :style="colStyle">
-				<text class="rebind__label">{{ t('rebind.curEmail') }}</text>
-				<view class="rebind__field rebind__field--ro">
-					<text class="rebind__ro-text">{{ email.length > 0 ? email : t('rebind.noEmail') }}</text>
-				</view>
-				<text class="rebind__label">{{ t('rebind.newEmail') }}</text>
+				<!-- 已绑邮箱才显示当前邮箱；未绑时「未绑定邮箱」占位是噪音（web 端同样只在已绑时展示） -->
+				<template v-if="isBound">
+					<text class="rebind__label">{{ t('rebind.curEmail') }}</text>
+					<view class="rebind__field rebind__field--ro">
+						<text class="rebind__ro-text">{{ email }}</text>
+					</view>
+				</template>
+				<text class="rebind__label">{{ isBound ? t('rebind.newEmail') : t('rebind.newEmailBind') }}</text>
 				<view class="rebind__field">
-					<rice-input v-model="newEmail" :placeholder="t('rebind.emailPlaceholder')" :clearable="true"
+					<rice-input v-model="newEmail" :placeholder="isBound ? t('rebind.emailPlaceholder') : t('rebind.emailPlaceholderBind')" :clearable="true"
 						clear-trigger="always" inputmode="email" border="none" height="44px" font-size="13px"
 						:custom-style="inputFlexStyle"></rice-input>
 				</view>
@@ -40,7 +45,7 @@
 						:placeholder="t('rebind.passwordPlaceholder')" border="none" height="44px" font-size="13px"
 						:custom-style="inputFlexStyle"></rice-input>
 				</view>
-				<text class="rebind__hint">{{ t('rebind.hintOld') }}</text>
+				<text class="rebind__hint">{{ isBound ? t('rebind.hintOld') : t('rebind.hintOldBind') }}</text>
 			<text v-if="hint.length > 0" class="rebind__err">{{ hint }}</text>
 				<view class="rebind__submit" :class="busy ? 'rebind__submit--busy' : ''" @click="onNext">
 					<text class="rebind__submit-text">{{ busy ? t('gwork.working') : t('rebind.next') }}</text>
@@ -70,7 +75,7 @@
 				<text class="rebind__hint">{{ t('rebind.hintNew') }}</text>
 				<text v-if="hint.length > 0" class="rebind__err">{{ hint }}</text>
 				<view class="rebind__submit" :class="busy ? 'rebind__submit--busy' : ''" @click="onSubmit">
-					<text class="rebind__submit-text">{{ busy ? t('gwork.working') : t('rebind.submit') }}</text>
+					<text class="rebind__submit-text">{{ busy ? t('gwork.working') : (isBound ? t('rebind.submit') : t('rebind.submitBind')) }}</text>
 				</view>
 				<text class="rebind__back-step" @click="onBackStep">{{ t('rebind.back') }}</text>
 			</view>
@@ -97,9 +102,17 @@
 	const { themeClass } = useTheme()
 	const { email } = useUser()
 
-	// APP 端旋转/分屏只有页面级 onResize；onShow 兜底后台期间的旋转
+	// 进页面时共享状态可能还是空的（冷启动直达 / 久未刷新），补拉一次 GetSelf，
+	// 否则已绑用户会被当成「未绑」隐藏当前邮箱行
+	onShow((): void => {
+		refreshViewport()
+		refreshUserFromAccount()
+	})
+	// APP 端旋转/分屏只有页面级 onResize
 	onResize((_e: OnResizeOptions): void => { refreshViewport() })
-	onShow((): void => { refreshViewport() })
+
+	/** 已绑邮箱 → 换绑语义；未绑 → 绑定语义（标题/步骤/提示/按钮四组词条随之切换） */
+	const isBound: ComputedRef<boolean> = computed<boolean>((): boolean => email.value.trim().length > 0)
 
 	// 宽屏内容列限宽居中（步骤条与两步表单同列；32 = form 左右 padding 16×2）
 	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))

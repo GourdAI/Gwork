@@ -15,16 +15,8 @@
 			 PC showThinking/attachWaitTipRow 同口径）：只在发送时建一次、首帧即让位，
 			 不在帧间隙重建，与「一跳一跳」根因无关。
 			 message.thinking 状态字段保留：正文分支的 !message.thinking 守卫仍依赖它。 -->
-		<!-- 【2026-11-27 发送即时反馈 · PC showThinking/attachWaitTipRow 同口径】
-			 首帧前的等待形态从「定高空行」升级为「状态点 + 温馨提示」：头像/名称随发送同帧出现
-			 （sendMessage 乐观占位），提示文案从 chat.wait_tip_0~7 随机抽取（不与上一条重复）、
-			 每 4s 换一条；首个内容帧到达即让位（showIdleSlot 变 false），此后整轮不再出现
-			 「内容→空→内容」的高度震荡。移动端一贯不用 CSS 动画（dot--loading 同为纯色），
-			 故不做淡入淡出，只换文字；行高恒 22px 与原 idle-slot 一致，轮换不改布局、不触发滚动。 -->
-		<view v-if="showIdleSlot" class="app-chat-bubble__idle-slot">
-			<view class="app-chat-bubble__idle-dot"></view>
-			<text class="app-chat-bubble__idle-tip">{{ waitTipText }}</text>
-		</view>
+		<!-- 【2026-12-01 用户拍板 · 温馨提示行恒在本轮气泡底部（PC attachWaitTipRow 同口径）】
+			 旧的顶部 idle-slot 已迁到气泡底部（变更卡之后、页脚 meta 之前，见下方 showWaitTip）。 -->
 	<!-- 桌面 .turn-compact-toggle 的移动端定稿：摘要头（状态+耗时）+ 图标数字 chips。
 			 不再拼「已完成 · N 次工具调用 · M 段思考 …」长文本——窄屏必然折行，
 			 第二行与过程区叠字（用户两轮报障「遮挡」的真因）。chips 单行恒放得下，
@@ -295,14 +287,7 @@
 				</template>
 			</template>
 		</view>
-		<!-- 【2026-11-30 bg_polling · PC 温馨提示行切换】主代理等待后台任务输出（await_tasks /
-			 bash_output 轮询期）：温馨提示行重新出现，文案切「正在读取任务输出」+ 时钟图标；
-			 waiting:false（工具返回）/ 轮收口即隐藏（PC setWaitTipPolling 同口径）。
-			 定高 22px 与 idle-slot 同款，出现/消失只在等待起止各一次，不在帧间隙反复增删。 -->
-		<view v-if="showPollingTip" class="app-chat-bubble__idle-slot app-chat-bubble__idle-slot--polling">
-			<image class="app-chat-bubble__idle-clock" :src="pollingClockSrc" mode="aspectFit"></image>
-			<text class="app-chat-bubble__idle-tip">{{ t('chat.wait_tip_polling') }}</text>
-		</view>
+		<!-- 【2026-11-30 bg_polling】轮询等待期的时钟/固定文案已并入底部常驻提示行（见 showWaitTip）。 -->
 		<!-- 插话徽标（PC .steer-note-badge 同款）：用户气泡顶部的「插话」身份胶囊，
 				 标明这条用户消息是任务运行中补发的一句话，而非空闲期发送。
 				 steer_applied 专用分支建行（PC appendSteerNote 同口径），旧的 notice
@@ -340,6 +325,15 @@
 			</view>
 			<text v-if="item.changes.length > 3" class="app-chat-bubble__changes-more"
 				@click.stop="onToggleChanges(item)">{{ item.changesOpen ? t('chat.changes.collapse') : t('chat.changes.more', { n: (item.changes.length - 3).toString() }) }}</text>
+		</view>
+		<!-- 【2026-12-01 用户拍板 · 温馨提示行恒在本轮气泡底部】AI 消息只要还在 processing 就常驻
+			 在这里（变更卡之后、页脚 meta 之前）：发出即建、后台返回的内容在它上方增长、不隐藏，
+			 任务结束（done / stopped / error）才消失。文案 chat.wait_tip_0~7 每 4s 随机轮换；
+			 bg_polling 等待期切「正在读取任务输出」+ 时钟。行高恒 22px，轮换只换文字不改布局。 -->
+		<view v-if="showWaitTip" class="app-chat-bubble__idle-slot" :class="message.bgPolling ? 'app-chat-bubble__idle-slot--polling' : ''">
+			<view v-if="!message.bgPolling" class="app-chat-bubble__idle-dot"></view>
+			<image v-else class="app-chat-bubble__idle-clock" :src="pollingClockSrc" mode="aspectFit"></image>
+			<text class="app-chat-bubble__idle-tip">{{ message.bgPolling ? t('chat.wait_tip_polling') : waitTipText }}</text>
 		</view>
 		<view v-if="message.degradedNotice.length > 0" class="app-chat-bubble__degraded">
 			<text class="app-chat-bubble__degraded-icon">!</text>
@@ -446,22 +440,18 @@
 
 	const showProcess: ComputedRef<boolean> = computed<boolean>((): boolean => visibleBlocks.value.length > 0)
 
-	/* 【2026-11 指示器退役后的首帧前占位】仅 processing 且尚无任何可见内容
-	   （无正文/无过程块/无摘要）时渲染；首帧到达即让位，
-	   此后整轮不再出现「内容→空→内容」的高度震荡（PC no-op 同口径）。 */
-	const showIdleSlot: ComputedRef<boolean> = computed<boolean>((): boolean => {
+	/* 【2026-12-01 用户拍板 · 温馨提示行恒在本轮气泡底部】AI 消息只要还在 processing 就常驻
+	   （WorkBuddy 式「等待模型响应 / 正在处理…」）：发出即建、后台返回的内容在它上方增长、
+	   不隐藏，done / stopped / error 即消失。旧口径「首帧到达即让位」在本地/快模型下一闪而过。
+	   PC app-message.js attachWaitTipRow / purgeThinking 同口径。 */
+	const showWaitTip: ComputedRef<boolean> = computed<boolean>((): boolean => {
 		const msg: ChatMessage = props.message
 		return msg.role === 'ai' && msg.status === 'processing'
-			&& msg.text.length === 0 && msg.blocks.length === 0 && msg.summary.length === 0
 	})
 
-	/* 【2026-11-30 bg_polling】轮询等待期的提示行：bgPolling 由 hook 按 bg_polling waiting 翻转
-	   （被动帧，不开盖子/不滚动），只在 processing 行显示；轮收口 hook 已清标记。
-	   与 showIdleSlot 互斥：首帧前 idle-slot 已是等待态，不叠两行。 */
-	const showPollingTip: ComputedRef<boolean> = computed<boolean>((): boolean => {
-		const msg: ChatMessage = props.message
-		return msg.role === 'ai' && msg.status === 'processing' && msg.bgPolling && !showIdleSlot.value
-	})
+	/* 【2026-11-30 bg_polling】轮询等待期文案切「正在读取任务输出」+ 时钟：bgPolling 由 hook 按
+	   bg_polling waiting 翻转（被动帧，不开盖子/不滚动），轮收口 hook 已清标记。
+	   行本身常驻（showWaitTip），这里只提供时钟图标源。 */
 	const pollingClockSrc: ComputedRef<string> = computed<string>((): string => clockIconUri(isDark.value, true))
 
 	/* ---- 后台任务面板（kind=bgtask，时序锚点块）----
@@ -486,7 +476,8 @@
 
 	/* 【2026-11-27 发送即时反馈 · 温馨提示随机轮放】PC app-message.js pickWaitTipIndex /
 	   attachWaitTipRow 同口径：文案池 chat.wait_tip_0~7（与 PC 词条同源同值），随机抽取且
-	   不与上一条重复，每 4s 换一条；只在 showIdleSlot 为真期间走表（首帧到达即停，不空转）。
+	   不与上一条重复，每 4s 换一条；只在 showWaitTip 为真（整轮 processing）期间走表，
+	   bgPolling 等待期（行显示固定时钟文案）暂停、等完换一条再续（PC setWaitTipPolling 同口径）。
 	   UTS 强类型：上一条索引用 ref<number> 保存，模块级变量在蒸汽模式下跨实例共享不可靠。 */
 	const WAIT_TIP_COUNT: number = 8
 	const waitTipIdx: Ref<number> = ref<number>(-1)
@@ -510,12 +501,8 @@
 		}
 	}
 
-	watch(showIdleSlot, (idle: boolean): void => {
-		if (!idle) {
-			stopWaitTip()
-			return
-		}
-		// 进入等待态：先抽一条（不与上一条重复），再起 4s 轮换；重复进入不叠加定时器
+	function startWaitTip(): void {
+		// 先抽一条（不与上一条重复），再起 4s 轮换；重复进入不叠加定时器
 		const picked: number = pickWaitTipIndex(lastWaitTipIdx)
 		lastWaitTipIdx = picked
 		waitTipIdx.value = picked
@@ -526,7 +513,26 @@
 				waitTipIdx.value = next
 			}, 4000)
 		}
+	}
+
+	/* 【2026-12-01 常驻】行在整轮 processing 期间常驻：进入 processing 起表，离开（done/stopped/error）停表；
+	   bgPolling 等待期行显示固定「正在读取任务输出」，停表不空转，等完换一条再续。 */
+	watch(showWaitTip, (on: boolean): void => {
+		if (!on || props.message.bgPolling) {
+			stopWaitTip()
+			return
+		}
+		startWaitTip()
 	}, { immediate: true })
+
+	watch((): boolean => props.message.bgPolling, (polling: boolean): void => {
+		if (!showWaitTip.value) return
+		if (polling) {
+			stopWaitTip()
+			return
+		}
+		startWaitTip()
+	})
 
 	onUnmounted((): void => {
 		stopWaitTip()

@@ -1,0 +1,14 @@
+{
+	"module": {
+		// name 为鸿蒙 module.json5 必填字段（字母/数字/下划线），缺失会构建失败
+		"name": "uni_modules__gwork_notify",
+		"type": "har",
+		"deviceTypes": [
+			"default",
+			"tablet",
+			"2in1"
+		]
+		// 本地通知发布（notificationManager.publish 基础文本类型）不需要 ACL 权限声明；
+		// 用户授权走 requestEnableNotification 弹框（index.uts），不是 requestPermissions 条目。
+	}
+}

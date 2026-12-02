@@ -1359,6 +1359,16 @@ function insertBeforeActions(sess, el) {
         }
     }
     var refNode = fchHost || footer;
+    /* 【2026-12-01 用户拍板 · 温馨提示行恒在本轮气泡底部】提示行（sess.thinkingEl）垫在页脚
+       之上：发出即建，后台返回内容落在它【上方】（内容增长、提示行始终在底部，不隐藏），
+       直到任务结束 purgeThinking 才整行移除。
+       因此 insertBeforeActions 以本行为锚：新内容落在它上方。若以页脚为锚，工具卡会插到
+       提示行与页脚之间，提示行不再是末尾，且工具卡前驱变成非成员行 → noteProcessInsert
+       邻接校验判批次被切断（「一轮无正文却被拆成两个折叠组」的根因）。
+       只认【本气泡内的直系子节点】，游离/已 purge 的行不作锚。变更卡宿主（fch-host）只在
+       run 收口后出现（runSettled 门禁），彼时提示行已 purge，二者不会同屏争位。 */
+    var waitRow = sess && sess.thinkingEl;
+    if (waitRow && waitRow.parentNode === bubble) refNode = waitRow;
     if (refNode) $(refNode).before(el);
     else $(bubble).append(el);
     noteBatchInsert(sess, el);
@@ -3318,7 +3328,11 @@ function updateAgentProgress(sess, chunk) {
                当判据——正常前台场景下它恒为 true，会把必要的重建一并跳过。 */
             /* agentCardStaleRun 已在删除登记之前算好（见上方注释）。切勿在此重算：
                此处卡片登记已删，重算恒为 false，会让修复静默失效。 */
-            if ((chunk.args && chunk.args.background) !== true && !agentCardStaleRun) {
+            /* 【2026-12-02 codereview】后台判定同时看帧顶层 background（内核真实写法）：真实后台
+               agent_end 的 args 里没有 background，只读 args 会把它当帧 → 重建指针 → 上面注释的
+               三重破坏（reasonBuffer 清空 / 渲染器分叉 / 正文撕裂）在后台子代理上原样复现。 */
+            var isBgEndFrame = chunk.background === true || (chunk.args && chunk.args.background === true);
+            if (!isBgEndFrame && !agentCardStaleRun) {
                 var newMdAfter = $('<div>').addClass('md-content')[0];
                 insertBeforeActions(sess, newMdAfter);
                 sess.currentBubbleEl = newMdAfter;
@@ -3342,8 +3356,10 @@ function updateAgentProgress(sess, chunk) {
     var card = $('<div>').addClass('agent-card')[0];
     if (sess.currentRunId) card.setAttribute('data-run-id', sess.currentRunId);
     /* 后台子代理：invocationId 是面板（app-bg-tasks.js）的任务 key——agent_start 帧不带 token，
-       终止时按它作 taskKey 请求 /web/chat/bg/kill。回放态也会建卡，但面板对 _replaying 早退。 */
-    if (invocationId && chunk.args && chunk.args.background === true) {
+       终止时按它作 taskKey 请求 /web/chat/bg/kill。回放态也会建卡，但面板对 _replaying 早退。
+       【2026-12-02 codereview】内核 agent_start 的 background 在帧【顶层】（args 里没有），
+       只读 args.background 会让真实后台子代理卡永远拿不到 data-bg-key、也不 bindCard。 */
+    if (invocationId && (chunk.background === true || (chunk.args && chunk.args.background === true))) {
         card.setAttribute('data-bg-key', invocationId);
         if (window.GourdBgTasks && window.GourdBgTasks.bindCard) window.GourdBgTasks.bindCard(sess, invocationId, card);
     }
@@ -3641,8 +3657,11 @@ function applyPhaseLabel(el, phase) {
 // 与已退役的「底部思考中指示器」（qoder-indent-nojump 契约 D1/D2）本质不同：
 // 旧指示器在【每个帧间隙】反复建删 + scrollToBottom，正是跳动根因；本行只在
 // 【发送时】建一次（与用户气泡同一帧出现，属新消息自身的布局），此后：
-//   · 首帧到达 → onWebChunk 入口统一调 removeThinking：挂 .wait-done（display:none）
-//     并停表，不重建（reason/action/text/error/hitl/question/trace 全部首帧同口径）；
+//   · 【2026-12-01 用户拍板 · 整轮常驻】行恒在本轮气泡底部、首帧不隐藏：后续所有内容
+//     （思考块 / 正文 / 工具卡 / 后台任务面板）都插在它【上方】（insertBeforeActions 以它为锚，
+//     app-bg-tasks.ensurePanel 同口径插它之前），后台返回多少它都不动，用户全程可见。
+//     首帧到达 → onWebChunk 入口统一调 removeThinking：只做兼容清理（摘历史残留的
+//     .wait-done），不隐藏、不停表（reason/action/text/error/hitl/question/trace 全部同口径）；
 //   · 收尾/重置（purgeThinking，resetStreamState / finishStream / 回放 endTurn 统一调用）
 //     → 整行移除，此时气泡早已有真实内容顶上，不产生空塌。
 // 轮换只换文字（单行省略号，不改行数），不触发 scrollToBottom。
@@ -3664,18 +3683,16 @@ function attachWaitTipRow(sess, bubble) {
     dots.appendChild($('<span>')[0]); dots.appendChild($('<span>')[0]); dots.appendChild($('<span>')[0]);
     var label = $('<span>').addClass('wait-tip-label')[0];
     row.appendChild(dots); row.appendChild(label);
-    // 插在初始正文容器之后、页脚（meta/actions）之前：首帧思考/工具经
-    // insertBeforeActions 以页脚为锚落在提示行上方，正文自然衔接，页脚恒在气泡底部。
+    /* 【2026-12-01 用户报障「中间没正文却被拆成两个折叠组」】提示行必须垫在页脚之前（内容流
+       末尾），且 insertBeforeActions 以它为锚（新内容落在其上方）。旧写法插在初始正文指针
+       md0 之后：思考块 placeBlock 是 $(md0).before(block)、盖子再插在思考块之前，工具卡落
+       页脚前 → DOM「盖子,思考块,md0,提示行,工具卡」，noteProcessInsert 邻接校验看到工具卡
+       前驱是提示行（非成员/非 md）→ 判批次被切断 → 开新盖子（截图「思考 1 次」+「执行工具
+       N 次」两组，A/B 探针实证 headers=2 members=1,4）。 */
     var footer = $(bubble).find('.msg-meta-row').first()[0] || $(bubble).find('.msg-actions').first()[0];
-    var md = $(bubble).find('.md-content').first()[0];
-    if (md && md.parentNode === bubble) {
-        // nextSibling 可能为 null（极简 DOM / md 恰为末子节点）：insertBefore(row, null) 即 append
-        bubble.insertBefore(row, md.nextSibling || null);
-    } else if (footer) {
-        bubble.insertBefore(row, footer);
-    } else {
-        bubble.appendChild(row);
-    }
+    if (footer) bubble.insertBefore(row, footer);
+    else bubble.appendChild(row);
+    /* 行引用；轮换表由 startWaitTipRotation 登记到 sess.thinkingTimerId，收尾 purgeThinking 统一清 */
     sess.thinkingEl = row;
     sess._waitTipIdx = pickWaitTipIndex(sess._lastWaitTipIdx);
     sess._lastWaitTipIdx = sess._waitTipIdx;
@@ -3723,17 +3740,15 @@ function WAIT_CLOCK_SVG() {
 }
 /* 等待读取后台任务输出（bg_polling 帧）：用户拍板不是独立面板，而是把现有温馨提示行
    在等待期间切成「正在读取任务输出」（chat.wait_tip_polling），等完复原。
-   · on=true：挂 .wait-polling（CSS 隐藏圆点、显示时钟）、文案固定、停轮换但记住状态
-     （_waitTipWasDone：首帧后行通常已被 removeThinking 加 .wait-done，此时必须摘掉才能重新可见）；
-   · on=false：移除 .wait-polling、恢复轮换；若会话仍在流式且此前已是 wait-done 态，
-     重新 addClass('wait-done') 隐藏——保持原语义「首帧后不再显示轮换提示」。
+   【2026-12-01 常驻改造后】行整轮可见，不再有 wait-done 态：
+   · on=true：挂 .wait-polling（CSS 隐藏圆点、显示时钟）、文案固定、停轮换；
+   · on=false：移除 .wait-polling、换一条文案、恢复轮换。
    行已被 purge（sess.thinkingEl 为 null）时 no-op。 */
 function setWaitTipPolling(sess, on) {
     if (!sess || !sess.thinkingEl || !sess.thinkingEl.parentNode) return;
     var row = sess.thinkingEl;
     var label = $(row).find('.wait-tip-label')[0];
     if (on) {
-        sess._waitTipWasDone = $(row).hasClass('wait-done');
         if (sess.thinkingTimerId) { clearInterval(sess.thinkingTimerId); sess.thinkingTimerId = null; }
         /* 淡出回调迟到也不得把轮换文案写回来：tick 与 220ms 回调均检查 .wait-polling */
         if (label) label.classList.remove('tip-fading');
@@ -3753,14 +3768,7 @@ function setWaitTipPolling(sess, on) {
         label.textContent = waitTipText(sess._waitTipIdx);
         label.setAttribute('data-i18n', 'chat.wait_tip_' + sess._waitTipIdx);
     }
-    /* 复原：流式仍在继续且首帧早已到达 → 行回到隐藏态（不再显示轮换提示）；
-       否则（极少见：bg_polling 先于任何内容帧到达）恢复轮换让提示继续可见。 */
-    if (sess._waitTipWasDone || sess.isStreaming) {
-        $(row).addClass('wait-done');
-    } else {
-        startWaitTipRotation(sess, row, label);
-    }
-    sess._waitTipWasDone = false;
+    startWaitTipRotation(sess, row, label);
 }
 function showThinking(sess) {
     purgeThinking(sess);
@@ -3788,14 +3796,16 @@ function showThinking(sess) {
     if (!bubbleEl || !bubbleEl.parentNode) return;
     attachWaitTipRow(sess, bubbleEl.parentNode);
 }
-/* 首帧到达：隐藏提示行 + 停轮换。保留 sess.thinkingEl 引用，
-   由收尾路径的 purgeThinking 统一整行移除（幂等，可反复调用）。
-   【codereview 修复 · 重入安全】onWebChunk 每个非被动帧都会调一次本函数（首帧统一
-   隐藏），必须保证重入无副作用：重复 addClass 是 no-op，定时器只在仍归属本行时清。 */
+/* 【2026-12-01 用户拍板 · 常驻】首帧到达【不再隐藏】提示行：它整轮常驻在本轮气泡底部
+   （WorkBuddy 式「等待模型响应 / 正在处理…」），文案由轮换定时器每 4s 更换、bg_polling
+   等待期切成「正在读取任务输出」，直到收尾 purgeThinking 整行移除。
+   保留本函数名与调用点（onWebChunk 入口 / 各收尾函数 / 契约锁都在调），语义收敛为：
+   兼容清理——摘掉历史可能残留的 .wait-done（旧版本/回放写脏的行），其余 no-op；
+   定时器归属不属本行时才清（重入安全）。
+   TODO(收口后): 改名为 normalizeWaitRow 之类并同步 20+ 调用点与契约锁，避免新人按字面理解成「移除」。 */
 function removeThinking(sess) {
-    if (sess.thinkingTimerId) { clearInterval(sess.thinkingTimerId); sess.thinkingTimerId = null; }
+    if (sess.thinkingEl && sess.thinkingEl.parentNode) $(sess.thinkingEl).removeClass('wait-done');
     sess.thinkingStartTime = null;
-    if (sess.thinkingEl) $(sess.thinkingEl).addClass('wait-done');
 }
 /* 整行移除 + 停表：resetStreamState / finishStream / 回放收尾等重置路径专用。 */
 function purgeThinking(sess) {
@@ -4448,7 +4458,12 @@ function applyQuestionOptionAnswer(state, index, label) {
     }
     // 改选别的选项时保留已写的补充：用户先补一句再换选项，补充不该被顶掉
     var prev = questionAnswerFor(state, index);
-    var sup = (prev && prev.supplement) ? String(prev.supplement) : '';
+    /* 【2026-12-02 用户报障「选项/补充信息丢失」】自定义回答的文本在 text 里、supplement 为空——
+       改选时只读 supplement 会把用户先手写的那段话静默顶掉（与多选 toggleQuestionMultiOption
+       「首次勾选收编 custom text」同一纪律）。此处一并收编为补充。 */
+    var sup = (prev && !prev.skipped)
+        ? String(prev.supplement || (prev.custom ? (prev.text || '') : '') || '')
+        : '';
     state.answers[index] = {
         index: index,
         text: composeQuestionAnswerText(sel, sup),
@@ -5449,49 +5464,58 @@ function applyQuestionCustomAnswerByText(sess, text) {
     return true;
 }
 
-/* 提交前收割「用户已经打了但没回车」的两处文字，全部折进当前题答案。
+/* 提交前收割「用户已经打了但没回车」的两处文字，折进对应题的答案。
 
    【为什么必须有这一步】两个真实丢字路径：
    ① 卡片内补充行打了字但直接去点「发送」（没按 Enter）—— 草稿只在 drafts 里，不入 answers；
    ② 选完选项后在底部主输入框补一句，然后点卡片「发送」—— 这条路径不经 sendMessage，
       文字既不在 answers 里也没被清空，静静留在输入框（看起来像发出去了），模型完全收不到。
-   这正是「选了选项，下面输入的内容没携带给模型」的根因。
 
-   两处同时存在时合并为一段（卡片草稿优先，再接输入框文本），不互相覆盖。
+   【2026-12-02 用户报障「选了选项→下一步→切回上一题补一句→发送，补充/选项丢失」】
+   真因（node 跑真实源码复现）：旧实现只收割 state.current【一道题】的草稿。用户在另一题打字
+   不回车、再翻回本题点「发送」，那道题的 drafts 永远没人收，出站 payload 把它当无答案
+   ——补充静默丢失。此外旧判定 `if (draft) sup = draft` 忽略「用户把补充全选删掉再发送」的
+   清空意图（drafts[idx]='' 被当成无草稿，旧补充原样发出）。现口径：
+     ① 遍历【全部题】逐题收割，底部主输入框文本只归属当前题（它是「对当前题说话」的面）；
+     ② 草稿有键即以草稿为准（含空串 = 清空），不再拿旧补充顶替；
+     ③ 已跳过的题不动（尊重放弃意图）。
    只收当前活动会话的输入框（输入框全局共享，卡片属于 sess）；附件不在收割范围内
    （答案协议只有 text 字段），保持原有暂存不动——附件留在输入框里，用户随后按 Enter
    会由 sendMessage 的问答分支落盘并排入队列（见 queueQuestionAttachments），不会丢。
    光标位置收割后还原：提交失败回退（submitted=false）时不给重试引入额外差异。 */
 function harvestQuestionInputOnSubmit(sess, state) {
     if (!sess || !state || sess.sessionId !== activeSessionId) return;
+    if (!state.questions || state.questions.length === 0) return;
 
-    var idx = state.current;
-    var applied = questionAnswerFor(state, idx);
-    // 当前题已被标记跳过（如点 X「跳过剩余直接提交」先走 fillUnansweredAsSkipped）：
-    // 尊重用户的放弃意图，输入框残留不得把一道已跳过的题偷偷改成自定义答案。
-    if (applied && applied.skipped) return;
-    var appliedSup = (applied && applied.supplement) ? String(applied.supplement).trim() : '';
-
-    /* ① 卡片内补充行的未确认草稿：它是该字段的编辑缓冲（input 事件实时回写），
-          比已入库值更新，故直接取代——不得拼接，否则同一段话会写两遍。 */
-    var sup = appliedSup;
-    if (state.drafts && Object.prototype.hasOwnProperty.call(state.drafts, idx)) {
-        var draft = String(state.drafts[idx] == null ? '' : state.drafts[idx]).trim();
-        if (draft) sup = draft;
-    }
-
-    /* ② 底部主输入框的文本：它是【另一个输入面】，追加到补充末尾（不覆盖已确认的） */
     var boxText = (typeof getInputText === 'function') ? (getInputText() || '').trim() : '';
-    if (boxText) sup = sup ? (sup + ' ' + boxText) : boxText;
-
-    if (!sup || sup === appliedSup) return;   // 无新内容，不动答案
-
     var savedCursor = state.current;
-    // 统一走 applyQuestionSupplement：已点选项→追加为补充（选项保留），未点选项→记为自定义回答
-    applyQuestionSupplement(state, idx, sup);
+    for (var idx = 0; idx < state.questions.length; idx++) {
+        var applied = questionAnswerFor(state, idx);
+        // 已被标记跳过（如点 X「跳过剩余直接提交」先走 fillUnansweredAsSkipped）：
+        // 尊重用户的放弃意图，输入框残留不得把一道已跳过的题偷偷改成自定义答案。
+        if (applied && applied.skipped) continue;
+        var appliedSup = (applied && applied.supplement) ? String(applied.supplement).trim() : '';
+
+        /* ① 卡片内补充行是该字段的编辑缓冲（input 事件实时回写），比已入库值更新，
+              故直接取代——不得拼接，否则同一段话会写两遍。空串 = 用户清空。 */
+        var sup = appliedSup;
+        var hasDraft = state.drafts && Object.prototype.hasOwnProperty.call(state.drafts, idx);
+        if (hasDraft) {
+            sup = String(state.drafts[idx] == null ? '' : state.drafts[idx]).trim();
+        }
+        /* ② 底部主输入框的文本是【另一个输入面】，只追加到当前题（用户此刻对着它说话） */
+        if (idx === savedCursor && boxText) sup = sup ? (sup + ' ' + boxText) : boxText;
+
+        if (hasDraft ? (sup === appliedSup) : (!sup || sup === appliedSup)) continue;   // 无变化，不动答案
+
+        state.current = idx;
+        // 统一走 applyQuestionSupplement：已点选项→追加为补充（选项保留），未点选项→记为自定义回答
+        applyQuestionSupplement(state, idx, sup);
+    }
     state.current = savedCursor;
     if (boxText && typeof clearInput === 'function') clearInput();
 }
+
 
 /* ===== Rewind Handling ===== */
 function handleRewind(sess, count) {

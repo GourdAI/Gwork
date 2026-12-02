@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Τερματισμός",
     "wait_tip_polling": "Ανάγνωση εξόδου εργασίας",
     "bg_task_close": "Σύμπτυξη",
+    "bg_task_killing": "Γίνεται τερματισμός…",
+    "bg_task_failed": "Απέτυχε",
     "args_streaming": "Δημιουργία παραμέτρων · {size}",
     "rerun": "Επαναεκτέλεση",
     "continue_run": "Συνέχεια εκτέλεσης",

@@ -61,13 +61,18 @@ export function startListening(opts: StartListeningOptions): void {
 			starting = false
 			return
 		}
+		// 【授权后长按不识别 · 2026-12-01 荣耀 Magic9 真机】starting 只表示「权限弹窗期间占位」，
+		// 引擎一旦交给 Kotlin 就必须翻回 false，由 Kotlin 侧 finished 守卫接管并发保护。
+		// 旧实现在已授权快路径命中后 starting 恒为 true（只有 onResult/onError 终态才翻），
+		// 用户松手时 stopListening 把它当「权限弹窗期间松手」走 cancelListening 静默丢弃——
+		// 永不 stopListening、永不出字。未授权时走 requestSystemPermission 路径反而正常，
+		// 所以「首次授权能出字、授权后长按再也不识别」正是本缺陷的指纹。
+		starting = false
 		GworkSpeechSession.start(context as Context, opts.language, opts.maxDurationMs.toLong(), (text: string) => {
 			opts.onPartial(text)
 		}, (text: string) => {
-			starting = false
 			opts.onResult(text)
 		}, (code: string, detail: string) => {
-			starting = false
 			const err: SpeechError = { code: code as SpeechErrorCode, detail: detail }
 			opts.onError(err)
 		})
@@ -104,7 +109,9 @@ export function openPermissionSettings(): void {
 }
 
 export function stopListening(): void {
-	// 权限弹窗期间松手：静默放弃（代号自增使迟到的授权链失效），Kotlin 会话尚未建立
+	// 权限弹窗期间松手：静默放弃（代号自增使迟到的授权链失效），Kotlin 会话尚未建立。
+	// starting 只在 requestSystemPermission 弹窗窗口为 true（beginEngine 已翻回 false），
+	// 引擎建立后松手一律走下方正常 stop 链路，以已有中间结果落地
 	if (starting) {
 		cancelListening()
 		return

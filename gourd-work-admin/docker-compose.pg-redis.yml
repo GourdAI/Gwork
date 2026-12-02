@@ -48,6 +48,14 @@ services:
       # 本地 compose 走 http，secure cookie 无法生效；线上反向代理部署必须设 true
       # （否则 refresh/logout 的 Origin 校验会被跳过）。
       - SESSION_COOKIE_SECURE=false
+      # 【必须固定】会话签名密钥。未设置时 common/constants.go 会退化成
+      # `uuid.New().String()`（进程启动即随机），于是每次重建容器后：
+      #   access JWT 的 HS256 签名键、refresh 哈希键(hmac(authSigningKey("refresh")))
+      #   全部换掉 —— 客户端持有的 refresh token 对不上 DB 里的 refresh_hash，
+      #   POST /api/user/auth/refresh 直接 401，客户端只能重新登录。
+      # 会话本身存在 PostgreSQL（user_sessions），跟 redis 是否重启无关；
+      # 把密钥固定在 .env 里（已 gitignore）即可只登录一次、长期不掉线。
+      - SESSION_SECRET=${GWORK_SESSION_SECRET:?GWORK_SESSION_SECRET must be set and kept stable, otherwise every redeploy logs out all clients}
     depends_on:
       redis:
         condition: service_started

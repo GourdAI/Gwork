@@ -40,6 +40,7 @@ mod device_link;
 mod external_link;
 mod ipc_bridge;
 mod logging;
+mod notify;
 mod titlebar_ui;
 mod tray;
 mod updater;
@@ -181,6 +182,9 @@ pub fn run() {
         // 而 release profile 是 panic="abort"。公钥由发版流水线产出（与旧壳同一把），
         // 本仓库不生成密钥、不产出 .sig。
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // 系统通知（任务收尾提醒，notify.rs）：前端只在窗口未聚焦时调 notify_task_finished。
+        // 只用 Rust 侧 API，不走插件的前端 JS 命令，故 capabilities 不需要 notification:* 权限。
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
 
@@ -386,6 +390,8 @@ pub fn run() {
             updater::updater_check,
             updater::updater_download,
             updater::updater_install,
+            // 系统通知（任务收尾提醒，窗口未聚焦时由前端 app-task-notify.js 触发）
+            notify::notify_task_finished,
         ])
         .build(tauri::generate_context!())
         .expect("error while running GWork desktop")

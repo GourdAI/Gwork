@@ -26,7 +26,7 @@
 					</view>
 					<view class="settings-row" @click="goRebind">
 						<text class="settings-row__label">{{ t('settings.email') }}</text>
-						<text class="settings-row__value">{{ email }}</text>
+						<text class="settings-row__value">{{ email.length > 0 ? email : t('rebind.noEmail') }}</text>
 						<rice-icon name="arrow-right" size="13px" color="var(--color-text-tertiary)"></rice-icon>
 					</view>
 				</view>
@@ -45,7 +45,7 @@
 	import { i18n } from '@/locale/i18n.ts'
 	import { useTheme } from '@/hooks/useTheme'
 	import { refreshViewport, formColumn } from '@/hooks/useViewport'
-	import { useUser } from '@/hooks/useUser'
+	import { useUser, refreshUserFromAccount } from '@/hooks/useUser'
 	import { errorToMessage } from '@/utils/tools.ts'
 	import AppInputDialog from '@/components/app-input-dialog/app-input-dialog.uvue'
 
@@ -57,7 +57,11 @@
 
 	// APP 端旋转/分屏只有页面级 onResize；onShow 兜底后台期间的旋转
 	onResize((_e: OnResizeOptions): void => { refreshViewport() })
-	onShow((): void => { refreshViewport() })
+	onShow((): void => {
+		refreshViewport()
+		// 回写一次 GetSelf：换绑成功返回 / 冷启动直达时邮箱行要反映服务端真实状态
+		refreshUserFromAccount()
+	})
 
 	// 宽屏内容列限宽居中，与「我的」页同一节奏（32 = content 左右 padding 16×2）
 	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))

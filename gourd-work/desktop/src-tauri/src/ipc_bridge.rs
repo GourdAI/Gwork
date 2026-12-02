@@ -11,6 +11,7 @@
 //! | `isDesktop`, `getBackendState`, `getBackendDetail` | boot gate; without them every startup request waits out the 65 s fallback |
 //! | `onBackendReady` / `onBackendFailed` / `onInstallMismatch` | event channels the boot gate subscribes to |
 //! | `setWindowTitle`, `pickDirectory`, `pickFile`, `getAppVersion` | backed by real Tauri APIs |
+//! | `notifyTaskFinished` | system toast (`notify.rs`), raised by the UI on `session_task_finished` when the window is unfocused |
 //!
 //! | `remote*` (9 methods + 3 event channels) | the remote-control channel subsystem
 //!   (`src/remote/`) ported from the old shell: SSH/WSL sessions, versioned deploy
@@ -215,6 +216,18 @@ const BRIDGE_JS: &str = r#"
     /* Native file picker (private-key browse etc.). A file is not a directory,
         so this cannot reuse pickDirectory. */
     pickFile: function () { return invoke('pick_file'); },
+
+    /* 系统通知（任务收尾提醒）。fire-and-forget：通知失败只 warn，不影响任务流。
+       文案由前端按 status + i18n 组好；这里只转交。 */
+    notifyTaskFinished: function (opts) {
+      send('notify_task_finished', {
+        req: {
+          title: String(opts && opts.title || ''),
+          body: String(opts && opts.body || ''),
+          sessionId: String(opts && opts.sessionId || '')
+        }
+      });
+    },
 
     /* ───────── Remote-control channel ─────────
        Ported verbatim from the old shell's bridge so app-remote.js /

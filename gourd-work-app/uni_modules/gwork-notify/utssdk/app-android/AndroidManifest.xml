@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+	<!-- Android 13+ 通知权限随插件自带（manifest merge 保证），不依赖宿主 manifest.json 配置。
+		历史事故（gwork-speech）：宿主 permissions 错放位置会静默丢弃，APK 缺权限 → 系统拒绝授权
+		且不弹框。运行时申请在 index.uts 的 requestNotifyPermission（UTSAndroid.requestSystemPermission）。 -->
+	<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+	<application>
+	</application>
+</manifest>

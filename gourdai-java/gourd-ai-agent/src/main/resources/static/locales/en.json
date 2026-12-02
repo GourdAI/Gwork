@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Terminate",
     "wait_tip_polling": "Reading task output",
     "bg_task_close": "Collapse",
+    "bg_task_killing": "Terminating…",
+    "bg_task_failed": "Failed",
     "args_streaming": "Generating arguments · {size}",
     "rerun": "Re-run",
     "continue_run": "Continue",

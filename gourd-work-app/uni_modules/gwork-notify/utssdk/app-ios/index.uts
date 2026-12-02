@@ -1,0 +1,60 @@
+/**
+ * iOS 端入口：系统通知在同目录 GworkNotifyEngine.swift（UTS 原生混编）。
+ * Swift 侧负责 UNUserNotificationCenter 的授权申请 / 状态查询 / 本地通知投递；
+ * 本文件只做类型声明与 Promise 包装转发。
+ * iOS 通知没有 Info.plist 隐私键（授权弹框由系统提供文案），故本目录无需 Info.plist；
+ * 最低部署目标 12.0（UNUserNotificationCenter 自 iOS 10 起可用）。
+ */
+// 平台入口内直接定义类型：iOS 是 JS 引擎环境，仅放在 interface.uts 的类型不参与本平台编译
+// （Android 是 Kotlin 同语言环境可直接 import interface.uts，两端规则不同，与 gwork-speech 同构）。
+// 定义须与 ../interface.uts 保持一致。
+export type NotifyPermission = 'granted' | 'denied' | 'notDetermined' | 'unsupported'
+
+export type NotifyShowOptions = {
+	title: string
+	content: string
+	success?: (res: NotifyShowResult) => void
+	fail?: (err: NotifyError) => void
+}
+
+export type NotifyShowResult = {
+	id: number
+}
+
+export type NotifyError = {
+	code: 'permission' | 'unsupported' | 'unknown'
+	detail: string
+}
+
+const engine = GworkNotifyEngine.shared
+let nextId = 24001
+
+export function isNotifyEnabled(): NotifyPermission {
+	return engine.syncPermissionStatus() as NotifyPermission
+}
+
+export async function requestNotifyPermission(): Promise<NotifyPermission> {
+	return new Promise<NotifyPermission>((resolve) => {
+		engine.requestPermission((status: string) => {
+			resolve(status as NotifyPermission)
+		})
+	})
+}
+
+export function showNotify(opts: NotifyShowOptions): void {
+	const id = nextId++
+	// 先后台刷一次授权缓存（不阻塞）：用户在系统设置里关掉通知后，失败分支能给出准确的 permission 码
+	engine.refreshPermissionStatus()
+	engine.show(id = Int32(id), title = opts.title, content = opts.content, completion = (ok: boolean) => {
+		if (ok) {
+			opts.success?.({ id } as NotifyShowResult)
+		} else {
+			// add 回调带 error 的最常见原因是未授权；读缓存（刚刷过）给出准确码
+			const status = engine.syncPermissionStatus()
+			const err: NotifyError = status == 'granted'
+				? { code: 'unknown', detail: 'UNUserNotificationCenter add failed' } as NotifyError
+				: { code: 'permission', detail: 'notification not authorized: ' + status } as NotifyError
+			opts.fail?.(err)
+		}
+	})
+}

@@ -792,6 +792,12 @@ impl ReActAgent {
         // one turn, so the allowance is spent once for the run.
         let mut corruption_retries = 0u32;
 
+        // Same run-level allowance for "tool-call arguments incomplete" with a
+        // non-`length` finish reason (dropped connection, gateway mis-framing).
+        // Before this counter the broken-args gate returned `Error` on first
+        // sight — the one failure class in this loop with no retry at all.
+        let mut broken_retries = 0u32;
+
         // There is deliberately no output-volume or "no progress" judgement
         // here. A pair of such checks lived here (P4, 2026-10-31) and was
         // removed: one killed healthy runs, the other was unreachable.
@@ -1836,8 +1842,27 @@ impl ReActAgent {
             // healthy round must not carry the previous round's timeouts.
             timeout_retries = 0;
 
-            // Filter out empty tool calls
-            tool_calls.retain(|tc| !tc.id.is_empty() && !tc.function.name.is_empty());
+            // Filter out phantom slots.
+            //
+            // 【2026-12 codereview 修复】旧实现 `retain(!id.is_empty() &&
+            // !name.is_empty())` 会把「有完整 arguments 但上游从未发 name」
+            // 的调用一并静默删掉——这正是网关 Aionly-glm-5.4 的真实形态
+            // （日志 work-mx40qe5z：全程没有一个 action_draft 帧）。删掉之后
+            // `broken_argument_calls` 看到空数组放行，`tool_calls.is_empty()`
+            // 成立，模型在调用前说的那句过渡语（"让我查一下"）被当作最终
+            // 回答直接 `done` + Completed——任务半途而废且没有任何报错，
+            // 比红字错误更隐蔽（测试 nameless_tool_call_is_retried_… 实证）。
+            //
+            // 现在只丢弃真正的幽灵槽位（无 name **且** 无 arguments）；带
+            // arguments 的无名调用保留下来，由 `broken_argument_calls` 判为
+            // "参数不完整（缺 name）"走同一条自动重试路径。
+            tool_calls.retain(|tc| {
+                // Keep anything that is either named or carries arguments. A slot
+                // with neither is a phantom the dialect never populated — drop it
+                // regardless of id, as before; keeping it would make every
+                // phantom trigger a (pointless) retry via `broken_argument_calls`.
+                !tc.function.name.is_empty() || !tc.function.arguments.is_empty()
+            });
 
             // ── Corruption gate ──────────────────────────────────────────────
             //
@@ -2034,16 +2059,74 @@ impl ReActAgent {
                 //   is a smaller argument or a larger cap. (This was the common
                 //   shape while the Anthropic default cap was 8192 instead of
                 //   Java's 32000.)
-                // - otherwise: the connection died mid-argument, or a transport
+                // - otherwise: the connection died mid-argument, the gateway
+                //   mis-framed the call (arguments before name), or a transport
                 //   retry replayed into a non-cleared accumulator. Resending is
                 //   genuinely the right move.
-                let cause = if finish_reason == "length" {
+                //
+                // 【2026-12 用户报障「正常工具错误应该自动重试才对」】旧实现
+                // 在这里无条件 `return Error`，一次重试都没有——与同一函数
+                // 里 corruption 门禁（MAX_CORRUPTION_RETRIES=2）和空输出/部分
+                // 输出分支（modelRetries 预算）形成鲜明反差。非 length 的
+                // 不完整参数本质上是上游瞬时故障，和断连同类，必须走同一条
+                // 自动重试路径：同一预算、同一 deadline、计数 attempt/max，
+                // 重新发 `stream_retry`（discardPartial）让前端回滚骨架卡。
+                // 耗尽后才报错，且文案如实说明已重试几次。
+                //
+                // `finish_reason=length` 仍然不重试：同一条消息会以同样
+                // 方式截断，重试只是烧 token。
+                let length_truncated = finish_reason == "length";
+                // A call that arrived with arguments but no name is a gateway
+                // mis-frame, never an output cap, even if `finish_reason`
+                // happens to say "length": the name is emitted before any
+                // argument byte in every well-behaved dialect.
+                let nameless_call = broken.iter().any(|b| b.starts_with("<unnamed call"));
+                let length_truncated = length_truncated && !nameless_call;
+                let retryable = !length_truncated
+                    && broken_retries < MAX_BROKEN_ARGS_RETRIES
+                    && std::time::Instant::now() <= retry_deadline
+                    && turns < max_turns;
+                if retryable {
+                    broken_retries += 1;
+                    // Same shape as the corruption retry path: drop every
+                    // accumulator so the retry cannot concatenate onto the
+                    // broken half, and tell the frontend to roll back what this
+                    // attempt already rendered.
+                    content_buf.clear();
+                    reasoning_buf.clear();
+                    tool_calls.clear();
+                    args_progress.clear();
+                    finish_reason.clear();
+                    warn!(
+                        session = %config.session_id,
+                        turn = turns,
+                        attempt = broken_retries,
+                        max = MAX_BROKEN_ARGS_RETRIES,
+                        tools = %broken.join(","),
+                        "tool-call arguments incomplete (non-length); discarding partial output and retrying clean"
+                    );
+                    emit!(Frame::stream_retry(
+                        &config.session_id,
+                        broken_retries,
+                        MAX_BROKEN_ARGS_RETRIES,
+                        &format!("工具调用参数不完整（{}），自动重试", broken.join(","))
+                    ));
+                    retry_of_same_call = true;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+
+                let cause = if nameless_call {
+                    "the upstream never sent the tool name for a call that carried arguments (a gateway mis-frame)"
+                } else if length_truncated {
                     "the model hit its maximum output token limit"
                 } else {
                     "the stream ended before the arguments were complete"
                 };
-                let remedy = if finish_reason == "length" {
+                let remedy = if length_truncated {
                     "Retry with a smaller edit (split it into several tool calls) or raise the model's maximum output tokens; resending the same request will truncate the same way."
+                } else if broken_retries > 0 {
+                    "The turn was retried automatically but the upstream kept returning incomplete calls; send the message again later or switch model/provider."
                 } else {
                     "Send the message again to retry."
                 };
@@ -2056,6 +2139,7 @@ impl ReActAgent {
                     turn = turns,
                     tools = %broken.join(","),
                     finish_reason = %finish_reason,
+                    retries = broken_retries,
                     "truncated tool-call arguments; aborting turn"
                 );
                 emit!(Frame::error(&config.session_id, &msg));
@@ -2917,6 +3001,11 @@ const MAX_EMPTY_ROUNDS: u32 = 3;
 /// must not be killed for it).
 const MAX_CORRUPTION_RETRIES: u32 = 2;
 
+/// Run-level allowance for tool calls whose streamed arguments are broken JSON
+/// with a non-`length` finish reason. Mirrors the corruption gate: the failure is
+/// a property of the upstream, not of one turn, so it is spent once per run.
+const MAX_BROKEN_ARGS_RETRIES: u32 = 2;
+
 /// P2: timeout-class failures allowed per round before the run stops
 /// honestly. Java `ReasonTask` timeout bucket: “连续两次都超时说明是系统性
 /// 原因，第三次同样会超时” — production evidence work-mua28gy6 (34 retries,
@@ -3388,14 +3477,35 @@ fn repair_tool_pairing_except(messages: &mut Vec<ChatMessage>, skip: &[String]) 
 
 /// Tool calls whose streamed arguments are not valid JSON — the signature of
 /// an output truncated mid tool-call (`finish_reason=length`, dropped
-/// connection). Extracted as a pure function so the guard that aborts the
+/// connection) — **or** whose `name` never arrived although arguments did
+/// (an OpenAI-compatible gateway that omits `function.name`; see the `retain`
+/// comment in `run`). Both mean the call must not execute and the turn should
+/// be re-sent. Extracted as a pure function so the guard that aborts the
 /// turn instead of executing `{}` is testable without a live run.
 fn broken_argument_calls(tool_calls: &[ToolCall]) -> Vec<String> {
     tool_calls
         .iter()
-        .filter(|tc| serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_err())
-        .map(|tc| tc.function.name.clone())
+        .filter(|tc| {
+            let args = tc.function.arguments.trim();
+            // No name at all (phantom slots were already dropped by `retain`,
+            // so this one carries arguments) — or an empty argument body — or
+            // a body that is not JSON.
+            tc.function.name.is_empty()
+                || args.is_empty()
+                || serde_json::from_str::<serde_json::Value>(args).is_err()
+        })
+        .map(unnamed_label)
         .collect()
+}
+
+/// Human-readable label for a call whose name never arrived; the id is the
+/// only handle the user (and the log) has.
+fn unnamed_label(tc: &ToolCall) -> String {
+    if tc.function.name.is_empty() {
+        format!("<unnamed call id={:?}>", tc.id)
+    } else {
+        tc.function.name.clone()
+    }
 }
 
 /// Corruption signatures that make a streamed fragment untrustworthy.
@@ -3826,6 +3936,23 @@ mod tests {
         let mut b = call("c2", "write");
         b.function.arguments = "{\"file_path\":\"x\"}".into();
         assert!(broken_argument_calls(&[a, b]).is_empty());
+    }
+
+    /// 【codereview】A call with arguments but no name must be reported as broken
+    /// (with a label that carries the id), not silently dropped — the dropped
+    /// form used to let a transitional sentence end the run as `Completed`.
+    #[test]
+    fn nameless_call_with_arguments_is_broken() {
+        let mut tc = call("c1", "");
+        tc.function.arguments = "{\"pattern\":\"ab\"}".into();
+        assert_eq!(
+            broken_argument_calls(&[tc]),
+            vec!["<unnamed call id=\"c1\">".to_string()]
+        );
+        // Empty argument body on a *named* call is not valid JSON either.
+        let mut tc2 = call("c2", "grep");
+        tc2.function.arguments = "   ".into();
+        assert_eq!(broken_argument_calls(&[tc2]), vec!["grep".to_string()]);
     }
 
     // ─── corruption gate (U+FFFD / leaked provider framing) ────────────────
@@ -4679,15 +4806,18 @@ mod tests {
         // call (fresh budget) or retries the current one (keep the budget), and
         // failing this test is what forces that decision.
         //
-        // The three are: the empty-output retry, the partial-output retry, and the
-        // upstream-corruption retry.
+        // The four are: the empty-output retry, the partial-output retry, the
+        // upstream-corruption retry, and (2026-12) the incomplete-tool-arguments
+        // retry — a non-`length` broken call is the same request re-sent, so it
+        // keeps the budget rather than re-arming it.
         assert_eq!(
             norm.matches("retry_of_same_call = true;").count(),
-            3,
-            "exactly the three retry-of-the-same-call branches (empty-output, \
-             partial-output, upstream-corruption) may keep the existing deadline; \
-             a fourth setter means a path that should start a fresh call does not, \
-             and a missing one means the deadline re-arms mid-call"
+            4,
+            "exactly the four retry-of-the-same-call branches (empty-output, \
+             partial-output, upstream-corruption, incomplete-tool-arguments) may \
+             keep the existing deadline; a fifth setter means a path that should \
+             start a fresh call does not, and a missing one means the deadline \
+             re-arms mid-call"
         );
 
         // Initial arm + per-turn re-arm, both through the shared helper so the
@@ -6366,6 +6496,280 @@ mod tests {
             result.turns_used <= MAX_CORRUPTION_RETRIES + 1,
             "corruption retries must be run-bounded; turns_used={}",
             result.turns_used
+        );
+    }
+
+    /// 5. 【2026-12 用户报障】"Tool-call arguments were incomplete … Send the
+///    message again to retry" used to be emitted on FIRST sight with zero
+///    retries — the only failure class in this loop that never self-healed,
+///    while dropped connections and corrupted streams right next to it both
+///    retry under a budget. A non-`length` incomplete call is a transient
+///    upstream fault (gateway mis-framing, dropped connection); the loop must
+///    retry clean and only surface the error once the run-level allowance is
+///    spent. Here attempt 1 streams a truncated argument with a clean
+///    `finish_reason=tool_calls`, attempt 2 is healthy: the run must complete
+///    and exactly one `stream_retry` frame must have been emitted.
+    #[tokio::test]
+    async fn incomplete_arguments_with_clean_stop_retry_then_succeed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HDR: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut n = 0u32;
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 16384];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        sock.read(&mut buf),
+                    )
+                    .await;
+                    n += 1;
+                    let call = if n == 1 {
+                        // Arguments cut mid-string, but the stream closes
+                        // normally: the shape the user reported (grep/write).
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"ab\"}}]}}]}\n\n".to_string()
+                            + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    } else if n == 2 {
+                        // The healthy retry: a complete call that executes.
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]}}]}\n\n".to_string()
+                            + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    } else {
+                        // Then a plain final answer so the run terminates.
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n".to_string()
+                            + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                    };
+                    let body = format!("{}Connection: close\r\n\r\n", HDR)
+                        + &call
+                        + "data: [DONE]\n\n";
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let config = corruption_itest_config(port, "work-broken-args-retry-itest", 10);
+        let agent = ReActAgent::new(std::sync::Arc::new(
+            crate::tools::ToolRegistry::default_registry(),
+        ));
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let run = agent.run(
+            &config,
+            vec![
+                crate::llm::types::ChatMessage::system("sys"),
+                crate::llm::types::ChatMessage::user("go"),
+            ],
+            frame_tx,
+            cancel,
+        );
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(f) = frame_rx.recv().await {
+                frames.push(f);
+            }
+            frames
+        });
+        let result = run.await;
+        let frames = collector.await.unwrap();
+
+        // `Frame::stream_retry` is emitted with frame_type "retry" and carries
+        // discardPartial so the frontend rolls back the skeleton card.
+        let retries: Vec<_> = frames
+            .iter()
+            .filter(|f| f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true))
+            .collect();
+        assert_eq!(
+            retries.len(),
+            1,
+            "one clean retry must be issued before giving up; frames={:?}",
+            frames.iter().map(|f| f.frame_type.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            !frames.iter().any(|f| f.frame_type == "error"),
+            "a recovered run must not surface an error bubble"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_type == "action_start" && f.tool_name.as_deref() == Some("bash")),
+            "the healthy retry's tool call must execute"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.frame_type == "action_start" && f.tool_name.as_deref() == Some("grep")),
+            "the broken call must never execute"
+        );
+        assert_eq!(result.stop_reason, StopReason::Completed);
+    }
+
+    /// 6. `finish_reason=length` is the opposite remedy: the same request will
+///    truncate identically, so the gate must NOT retry — it must stop at once
+///    with the output-cap explanation.
+    #[tokio::test]
+    async fn incomplete_arguments_from_output_cap_do_not_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HDR: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 16384];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        sock.read(&mut buf),
+                    )
+                    .await;
+                    let body = format!("{}Connection: close\r\n\r\n", HDR)
+                        + "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"file_path\\\":\\\"a\\\",\\\"content\\\":\\\"half\"}}]}}]}\n\n"
+                        + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"
+                        + "data: [DONE]\n\n";
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let config = corruption_itest_config(port, "work-broken-args-length-itest", 10);
+        let agent = ReActAgent::new(std::sync::Arc::new(
+            crate::tools::ToolRegistry::default_registry(),
+        ));
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let run = agent.run(
+            &config,
+            vec![
+                crate::llm::types::ChatMessage::system("sys"),
+                crate::llm::types::ChatMessage::user("go"),
+            ],
+            frame_tx,
+            cancel,
+        );
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(f) = frame_rx.recv().await {
+                frames.push(f);
+            }
+            frames
+        });
+        let result = run.await;
+        let frames = collector.await.unwrap();
+
+        assert_eq!(result.stop_reason, StopReason::Error);
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true)),
+            "a length-capped truncation must not be retried"
+        );
+        assert_eq!(result.turns_used, 1, "exactly one model request");
+        assert!(
+            result.final_answer.contains("maximum output token limit"),
+            "the cause must be the output cap, not a dropped stream; got {:?}",
+            result.final_answer
+        );
+    }
+
+    /// 7. 【codereview 发现】网关发 id + **合法 JSON** arguments，但整条流
+///    **从未发 name**（日志 work-mx40qe5z 的真实形态）。此时
+///    `broken_argument_calls` 不会触发（JSON 是完整的），而 L1846 的
+///    `retain(!id.is_empty() && !name.is_empty())` 会把这个调用**静默删掉**。
+///    旧实现：若模型在调用前说了一句过渡语，这句话被当成最终回答直接
+///    `done`，任务半途而废、没有任何报错——比红字错误更隐蔽。
+///    修复后：name 为空但带 arguments 的调用视为"参数不完整（上游缺 name）"，
+///    走同一条自动重试路径。
+    #[tokio::test]
+    async fn nameless_tool_call_is_retried_not_mistaken_for_final_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const HDR: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut n = 0u32;
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 16384];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        sock.read(&mut buf),
+                    )
+                    .await;
+                    n += 1;
+                    let call = if n == 1 {
+                        // A transitional sentence, then a call whose arguments
+                        // are complete JSON but whose `name` never arrives.
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Let me check.\"}}]}\n\n".to_string()
+                            + "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"ab\\\"}\"}}]}}]}\n\n"
+                            + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    } else if n == 2 {
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]}}]}\n\n".to_string()
+                            + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n".to_string()
+                            + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                    };
+                    let body = format!("{}Connection: close\r\n\r\n", HDR)
+                        + &call
+                        + "data: [DONE]\n\n";
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let config = corruption_itest_config(port, "work-nameless-call-itest", 10);
+        let agent = ReActAgent::new(std::sync::Arc::new(
+            crate::tools::ToolRegistry::default_registry(),
+        ));
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let run = agent.run(
+            &config,
+            vec![
+                crate::llm::types::ChatMessage::system("sys"),
+                crate::llm::types::ChatMessage::user("go"),
+            ],
+            frame_tx,
+            cancel,
+        );
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(f) = frame_rx.recv().await {
+                frames.push(f);
+            }
+            frames
+        });
+        let result = run.await;
+        let frames = collector.await.unwrap();
+
+        assert_eq!(
+            result.stop_reason,
+            StopReason::Completed,
+            "after a clean retry the run must finish normally; final_answer={:?}",
+            result.final_answer
+        );
+        assert!(
+            !result.final_answer.contains("Let me check."),
+            "a transitional sentence must never be surfaced as the final answer: {:?}",
+            result.final_answer
+        );
+        let retries = frames
+            .iter()
+            .filter(|f| f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true))
+            .count();
+        assert_eq!(retries, 1, "exactly one clean retry for the nameless call");
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_type == "action_start" && f.tool_name.as_deref() == Some("bash")),
+            "the healthy retry's named tool call must execute; frames={:?}",
+            frames.iter().map(|f| f.frame_type.as_str()).collect::<Vec<_>>()
         );
     }
 

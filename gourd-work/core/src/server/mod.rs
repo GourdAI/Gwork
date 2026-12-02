@@ -67,7 +67,7 @@ use tracing::info;
 
 use crate::config::Settings;
 use crate::llm::ChatMessage;
-use crate::protocol::Frame;
+use crate::protocol::{task_finished_preview, task_status, Frame};
 use crate::react::prompt::build_system_prompt;
 use crate::react::{ReActAgent, ReActConfig, StopReason, SuspensionPoint};
 use crate::session::{SessionStore, StoredMessage};
@@ -3208,6 +3208,9 @@ async fn run_react_session(
         let done = Frame::done(&session_id).run(&run_id);
         broadcast_frame(&state, &session_id, done).await;
         unregister_running(&state, &session_id).await;
+        // 这条早退路径绕过了 `ReActAgent::run`，上面的收尾广播也到不了；但用户
+        // 等来的同样是一个「任务出错结束」，各端应照样收到 error 通知。
+        broadcast_task_finished(&state, &session_id, &run_id, &StopReason::Error, "No model configured").await;
         return;
     };
 
@@ -3666,6 +3669,9 @@ async fn run_react_session(
     // Cleanup
     drop(fwd_handle);
     unregister_running(&state, &session_id).await;
+    // 任务收尾通知：放在 unregister_running 之后，与 running 翻转帧的到达顺序一致
+    // （先「不再执行中」再「已完成」），客户端据此决定是否弹系统通知。
+    broadcast_task_finished(&state, &session_id, &run_id, &result.stop_reason, &result.final_answer).await;
     info!(session = %session_id, turns = result.turns_used, stop = ?result.stop_reason, "run completed");
 }
 
@@ -3936,14 +3942,48 @@ pub(crate) fn session_list_changed_frame(
 ///
 /// 走 `broadcast_frame(state, "*", ..)` 与 watcher 的 `filer_change` 同一通道：
 /// 不持久化、不占会话 seq（无 `eventSeq`），replay 不会重放出它。
-/// 桌面页面的 `/web/gate` 不带 sessionId 时也是 `*` 订阅者，但它的
-/// `applySequencedGateChunk` 对未知类型是忽略而非报错，无需改动。
+/// 桌面页面的 `/web/gate` 不带 sessionId 时也是 `*` 订阅者：它的
+/// `dispatchGateChunk` 对本帧单列分支（`scheduleSidebarRefreshFromHint`，去抖 400ms 后
+/// 重拉 `/web/chat/sessions`），**不得**放行到通用流式分支——带 sessionId 的提示帧
+/// 落到那里会伪造一条永无 done 的流。
 pub(crate) async fn broadcast_session_list_changed(
     state: &Arc<AppState>,
     reason: SessionListReason,
     session_id: &str,
 ) {
     broadcast_frame(state, "*", session_list_changed_frame(reason, session_id)).await;
+}
+
+/// 任务收尾 → 向所有在线端广播一次「任务收尾」通知帧（`session_task_finished`）。
+///
+/// 走与列表变更提示相同的 `"*"` 通道：不持久化、不占会话 seq、回放不重放。
+/// 【为什么不能靠 `done` 帧触发通知】`done` 只发给**订阅了该会话**的客户端；
+/// 用户在 PC 上看着别的任务、或手机退到后台时没有订阅这个会话，`done` 根本
+/// 到不了——这正是「移动端任务完成后状态栏没有消息通知」的真因。
+///
+/// `StopReason::Cancelled` 不发：停止是用户自己按的，再弹一条通知只是噪音；
+/// 其余五种终态都发。标题取 `label.txt > title.txt > 首条 USER 消息`（与侧栏
+/// 同一口径）。`preview` 只在有可读正文时非空：`Completed` 带最终回答前 80 字，
+/// `Error` 带错误文本（调用方传 `error` 帧的 message）；挂起 / max_turns 为空。
+pub(crate) async fn broadcast_task_finished(
+    state: &Arc<AppState>,
+    session_id: &str,
+    run_id: &str,
+    stop_reason: &StopReason,
+    detail_text: &str,
+) {
+    let status = match stop_reason {
+        StopReason::Completed => task_status::COMPLETED,
+        StopReason::SuspendedQuestion => task_status::QUESTION,
+        StopReason::SuspendedHitl => task_status::HITL,
+        StopReason::MaxTurns => task_status::MAX_TURNS,
+        StopReason::Error => task_status::ERROR,
+        StopReason::Cancelled => return,
+    };
+    let preview = task_finished_preview(detail_text);
+    let title = store_for(state, session_id).read_title(session_id);
+    let frame = Frame::task_finished(session_id, run_id, status, &title, &preview);
+    broadcast_frame(state, "*", frame).await;
 }
 
 /// Broadcast a frame to all WS clients subscribed to a session.
@@ -3958,11 +3998,15 @@ pub(crate) async fn broadcast_frame(state: &Arc<AppState>, session_id: &str, fra
             let _ = tx.send(frame.clone());
         }
     }
-    // Also broadcast to "all" subscribers (gate without session filter)
-    if let Some(senders) = clients.get_mut("*") {
-        senders.retain(|tx| !tx.is_closed());
-        for tx in senders.iter() {
-            let _ = tx.send(frame.clone());
+    // Also broadcast to "all" subscribers (gate without session filter).
+    // Guard: when session_id itself is "*", the first block already hit that
+    // bucket; without this guard every "*" subscriber gets the frame twice.
+    if session_id != "*" {
+        if let Some(senders) = clients.get_mut("*") {
+            senders.retain(|tx| !tx.is_closed());
+            for tx in senders.iter() {
+                let _ = tx.send(frame.clone());
+            }
         }
     }
     drop(clients);
@@ -7298,6 +7342,26 @@ mod tests {
         // chat_sessions 必须把 busy 快照传进 session_item
         let list = strip_comments(&fn_body(&src, "chat_sessions"));
         assert!(list.contains("busy_ids.contains("), "chat_sessions must feed the busy snapshot into every row");
+    }
+
+    /// 「*」通道帧只能送达一次（2026-12 codereview 发现的既有缺陷）。
+    ///
+    /// `broadcast_frame` 的第一段按 `session_id` 取桶，第二段再取 `"*"` 桶"广播给
+    /// 所有人"；当 `session_id` 本身就是 `"*"` 时两段命中同一个桶，每个订阅者会
+    /// 收到**两份**帧——`session_list_changed` 因此让移动端 `onListChangedHint`
+    /// 重拉两次列表，`session_task_finished` 则靠两端按 (sessionId, runId, status)
+    /// 去重才没弹两次系统通知。修复后第二段必须带 `session_id != "*"` 守卫。
+    #[test]
+    fn star_channel_frame_is_delivered_exactly_once() {
+        let src = crate_src("src/server/mod.rs");
+        let body = strip_comments(&fn_body(&src, "broadcast_frame"));
+        let star = body.find("clients.get_mut(\"*\")").expect("broadcast_frame must fan out to the * bucket");
+        let guard = body[..star].rfind("if session_id != \"*\" {").expect(
+            "the * fan-out must be guarded by `if session_id != \"*\"`, otherwise a frame sent on the * channel is delivered twice",
+        );
+        // 守卫必须紧跟第二段（即第一段已把 session_id 桶送完之后），不能把第一段也包进去。
+        let first = body.find("clients.get_mut(session_id)").expect("first fan-out by session_id");
+        assert!(first < guard && guard < star, "guard must wrap only the * fan-out:\n{body}");
     }
 
     /// loop 任务的运行时会话不经过 `/web/chat/input`：首轮由调度器直接往会话落

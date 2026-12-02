@@ -81,7 +81,9 @@ function reconcileSessionRunning(sess, opts) {
             // 否则早前因流式态被抑制的排队消息会永远不再触发。
             sess._suppressQueueDispatch = false;
             finishStream(sess);
-            if (typeof showToast === 'function') showToast(GourdI18n.t('streaming.force_finished'), 'warning');
+            /* 内核 running 翻转提示帧触发的收口是「done 已发、只是本端没吃到」的正常路径，
+             * 不该弹「强制结束」warning 吓用户；看门狗/手动中断路径保留提示。 */
+            if (!opts.silent && typeof showToast === 'function') showToast(GourdI18n.t('streaming.force_finished'), 'warning');
         })
         .fail(function() { /* 对账失败：交给看门狗下一轮或后端 done */ });
 }
@@ -89,8 +91,13 @@ function reconcileSessionRunning(sess, opts) {
 /* ===== 流式态看门狗 =====
    全仓此前没有任何兜底收敛：一旦 done 因任何原因丢失，前端将永久停在流式态。
    看门狗周期性对账活跃流式会话：本地长时间无任何事件且服务端判定空闲 → 强制收尾。 */
-var STREAM_STALL_MS = 20000;
-var STREAM_WATCHDOG_INTERVAL = 15000;
+/* 【2026-12-01 结束态延迟收紧】原 20s/15s：done 帧一旦被吞（stale-run 分支 / _recovering
+ * 缓冲期间 WS 断线 / seq 重复丢弃），用户要等最坏 35s、平均 ~27s 才看到 spinner 停、按钮复位，
+ * 体感就是「正文都出来了，侧栏还在转十几秒」。收紧到 8s/5s：最坏 13s。
+ * 安全性：reconcileSessionRunning 只在【服务端 running=false】时才收口，内核 done 发出后
+ * 才 unregister_running，正常运行的会话对账返回 running=true 直接 return，不会被误杀。 */
+var STREAM_STALL_MS = 8000;
+var STREAM_WATCHDOG_INTERVAL = 5000;
 function startStreamWatchdog() {
     if (window._streamWatchdogTimer) return;
     window._streamWatchdogTimer = setInterval(function() {
@@ -911,7 +918,7 @@ function gateFrameScopeMismatch(chunk) {
      半成品提前锁成「已提交」，导致该回滚的回滚不掉。 */
 function advanceCommitWatermark(sess, chunk) {
     if (!sess || !chunk) return;
-    if (chunk.args && chunk.args.background) return;
+    if (chunk.background === true || (chunk.args && chunk.args.background)) return;
     try {
         if (typeof resolveAgentState === 'function' && chunk.args && resolveAgentState(sess, chunk.args)) return;
     } catch (e) { /* 归属判定失败按主线路处理，宁可多提交也不误删 */ }
@@ -1048,17 +1055,17 @@ function onWebChunk(sess, chunk) {
 
         removeInlineThinking(sess);
 
-        /* 【codereview 修复 · 首帧统一隐藏温馨提示】2026-11-27 发送即时反馈改造的隐藏
-           接线只落在 reason/action 类帧的收尾函数里（appendReasonChunk / ensureThinkingBlock
-           路径调 removeThinking），text 直出（不思考直接答的模型 / 插话后恢复段）、error、
-           hitl、question、trace 等首帧【不经过】这些函数 → 提示行挂 .wait-done 靠它们触发，
-           实际却全程可见：不思考直答的模型正文与「马上开始处理～」并排直到 done，且轮换
-           定时器照常每 4s 换文案。这里统一在首个【非被动】帧到达时隐藏：file_changes /
-           agent_progress / tps_progress 三个纯被动帧已在上方短路 return，不会误触；
-           回放态不建行（showThinking 对 _replaying 早退），removeThinking 对无行会话是 no-op。 */
+        /* 【2026-12-01 用户拍板 · 提示行整轮常驻】每个【非被动】帧到达时统一调 removeThinking。
+         *  历史背景：11-27 的发送即时反馈改造把隐藏接线只落在 reason/action 类帧的收尾函数里，
+         *  text 直出 / error / hitl / question / trace 等首帧不经过它们，于是补了「首帧统一隐藏」。
+         *  现口径已反转：removeThinking 只做兼容清理（摘历史残留的 .wait-done），不隐藏、不停
+         *  轮换；行在 done 时由 finishStream → purgeThinking 整行移除。这里的调用保留，是为了
+         *  让旧版本写脏的行在任何首帧路径下都能被立即修正为可见。
+         *  file_changes / agent_progress / tps_progress 三个纯被动帧已在上方短路 return；
+         *  回放态不建行（showThinking 对 _replaying 早退），removeThinking 对无行会话是 no-op。 */
         if (typeof removeThinking === 'function') removeThinking(sess);
-        /* 行若正处于「正在读取任务输出」等待态（bg_polling waiting），上面 removeThinking 挂的
-           .wait-done 由 CSS 的 .wait-polling 显示优先级压住，此处无需额外处理。 */
+        /* 行若正处于「正在读取任务输出」等待态（bg_polling waiting），由 setWaitTipPolling 独立
+         *  管理文案与时钟；removeThinking 不碰 .wait-polling，此处无需额外处理。 */
 
         // 相位推进：优先用后端标注的真实相位，缺失时按 type 降级推断（旧历史帧）。
         // 元数据类帧（context_size / file_changes / agent_start / agent_end 等）不改变相位。
@@ -1188,7 +1195,10 @@ function onWebChunk(sess, chunk) {
        卡片不存在（agent_start 的常态，那时还没建房）视为非陈旧，行为与改造前一致。 */
     case 'agent_start':
     case 'agent_end': {
-        var isBgAgentFrame = !!(chunk.args && chunk.args.background);
+        /* 【2026-12-02 codereview】内核两个生命周期帧的 background 都在帧【顶层】（args 里没有），
+           只读 args.background 会把真实后台帧当前台帧 → 每个后台子代理 start/end 都把主代理
+           【正在输出】的思考块强制定稿（正是上面注释描述的事故）。两处都读。 */
+        var isBgAgentFrame = chunk.background === true || !!(chunk.args && chunk.args.background);
         if (!isBgAgentFrame && !isStaleAgentFrame(sess, chunk.args)) {
             finishThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess);
         }
@@ -1374,6 +1384,39 @@ function isSuspendedDone(sess, chunk) {
 // 侧边栏流式状态刷新定时器：streaming 期间每 30s 触发一次 updateHistoryUI，
 // 保持时间小字与 spinner 的显示准确；无会话在 streaming 时自动停止。
 var _sidebarRefreshTimer = null;
+
+/* 列表变更提示帧驱动的侧栏重拉（内核 `session_list_changed`，见 dispatchGateChunk）。
+   WHY 去抖：一次运行开始会连发 Running(created→running) 多帧、项目登记变化一次发多帧、
+   移动端建会话时 created+running 几乎同到；每帧都整表重拉会让 /web/chat/sessions 与
+   /web/chat/projects 的扇出请求数翻倍（chat 模式一轮 = 1+N+M 个请求）。
+   400ms 与移动端 useConversations.onListChangedHint 同口径。
+   WHY 在途补拉：提示帧到达时若上一轮 loadSessionHistory 仍在飞（它的响应可能早于
+   本次变更落库），直接忽略会漏掉最后一态；标记 pending，在拉取落地后补一次。 */
+var _listHintTimer = null;
+var _listHintPending = false;
+var _listHintInFlight = false;
+function scheduleSidebarRefreshFromHint() {
+    if (typeof loadSessionHistory !== 'function') return;
+    if (_listHintInFlight) { _listHintPending = true; return; }
+    if (_listHintTimer) return;
+    _listHintTimer = setTimeout(function () {
+        _listHintTimer = null;
+        _listHintInFlight = true;
+        try {
+            loadSessionHistory();
+        } finally {
+            // loadSessionHistory 只发请求不同步等待；用短窗代替「响应落地」钩子，
+            // 期间到达的提示帧记 pending，窗尾统一补拉一次（服务端为准，重复拉幂等）。
+            setTimeout(function () {
+                _listHintInFlight = false;
+                if (_listHintPending) {
+                    _listHintPending = false;
+                    scheduleSidebarRefreshFromHint();
+                }
+            }, 600);
+        }
+    }, 400);
+}
 function ensureSidebarRefreshTimer() {
     if (_sidebarRefreshTimer) return;
     _sidebarRefreshTimer = setInterval(function() {
@@ -1441,8 +1484,9 @@ function finishStream(sess, opts) {
     // ---------------------------------------------------
 
     if (typeof removeThinking === 'function') removeThinking(sess);
-    /* 读取后台输出等待态必须随收口一并解除：否则 .wait-polling 压过 .wait-done，
-       行在 purgeThinking 前的一瞬重新可见，且 sess._waitTipWasDone 残留到下一轮。 */
+    /* 读取后台输出等待态必须随收口一并解除（防御）：下一行 purgeThinking 会整行移除，
+       但 setWaitTipPolling(false) 内部会清掉 sess 上的轮换表引用，先调可保证无定时器泄漏；
+       且 sess._waitTipWasDone 不得残留到下一轮。 */
     if (typeof setWaitTipPolling === 'function') setWaitTipPolling(sess, false);
     // 收口即整行移除发送等待提示（幂等）：此刻气泡已有真实内容/错误块顶上，无空塌。
     if (typeof purgeThinking === 'function') purgeThinking(sess);
@@ -2623,6 +2667,36 @@ function dispatchGateChunk(chunk) {
                 // 只有真正发起补发后才移除；若 300ms 内另一任务启动，消息不会被静默丢弃。
                 if (s2._pendingResend === pending) s2._pendingResend = null;
             }, 300);
+        }
+        return;
+    }
+
+    /* 会话列表变更提示帧（内核 broadcast_session_list_changed，走 "*" 通道，无 eventSeq、
+       不落盘）。任何端新建/改名/删除会话、项目登记变化、运行态翻转都会发它。
+       【为什么必须在这里消费】此帧带 sessionId 时（created/renamed/deleted/running）若放行到
+       下方通用分支，会被当成业务帧：getOrCreateSession + isStreaming=true + showThinking，
+       伪造一条永无 done 收尾的流（20s 后看门狗强制收口并弹「强制结束」toast）；
+       不带 sessionId 时（project）则在 `if (!sid) return` 处被静默丢弃。
+       两种情形侧栏都不会刷新——这正是「移动端发起的对话不出现在桌面端」的真因：
+       旧内核注释假设「桌面端对未知类型忽略即可」，而实际是丢弃/伪造流，没人重拉列表。
+       对策：去抖 400ms 后重拉 loadSessionHistory（列表内容以服务端为准，提示帧不带数据）。 */
+    if (chunk.type === 'session_list_changed') {
+        scheduleSidebarRefreshFromHint();
+        /* 【2026-12-01 结束态亚秒级收敛】内核在 done 发出后立刻 unregister_running 并广播
+         * reason=running 翻转帧。它是「该会话已收口」的第一手信号，比看门狗（8s 静默 + 5s 周期）
+         * 早一个量级。本地若仍把该会话当流式态（done 被吞的典型形态），立即以服务端真值对账：
+         * running=false → finishStream；running=true → 幂等 return，不动正常会话。
+         * 节流 2s：running 翻转双向广播（开始也发），避免与看门狗/断线对账叠成请求风暴。
+         * 回放中的会话不介入（与看门狗同口径，见 startStreamWatchdog 守卫）。 */
+        if (sid && chunk.reason === 'running') {
+            var hintSess = sessionMap[sid];
+            if (hintSess && hintSess.isStreaming && !hintSess._replaying) {
+                var nowMs = Date.now();
+                if (!hintSess._runningHintReconcileAt || nowMs - hintSess._runningHintReconcileAt >= 2000) {
+                    hintSess._runningHintReconcileAt = nowMs;
+                    reconcileSessionRunning(hintSess, { force: true, silent: true });
+                }
+            }
         }
         return;
     }

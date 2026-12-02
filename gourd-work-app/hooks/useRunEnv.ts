@@ -79,7 +79,7 @@ export type RunEnv = {
 	setModelConfig: (model: string, think: string, context: string) => void
 	currentConfig: () => ModelConfig
 	/** 切换会话：按真实 sessionId 回读；root 用于 X-Session-Cwd 归属，避免两份 context.json */
-	bindSession: (sessionId: string, root?: string) => void
+	bindSession: (sessionId: string, root?: string, inheritWelcome?: boolean) => void
 	/** 进入首页欢迎态：保留当前选择作为新会话继承值，后续设置不写回旧会话；
 	 *  resetWorkspace=true 时工作空间复位回全局「对话」区（新建对话默认未选择） */
 	beginNewSession: (resetWorkspace?: boolean) => void
@@ -887,18 +887,20 @@ export function useRunEnv(): RunEnv {
 		writeGeneration += 1
 		const cacheKey: string = boundSession.value.length > 0 ? boundSession.value : WELCOME_CACHE_KEY
 		const cached: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
-		if (cached != null) {
-			sessionSelectionCache.set(cacheKey, { model: cached.model, think: cached.think, context: cached.context, permission: name })
-		}
+		// 欢迎态缓存缺失（冷启动直接进欢迎页、未经 onNewChat）也要占位写入：否则下方
+		// bindSession 从 WELCOME_CACHE_KEY 恢复不到 full，新会话又落回 default。
+		sessionSelectionCache.set(cacheKey, cached != null
+			? { model: cached.model, think: cached.think, context: cached.context, permission: name }
+			: { model: selectedModelId.value, think: thinkValue.value, context: contextValue.value, permission: name })
 		const rollback = (): void => {
 			// 仅当仍是最新一次切档时回滚：晚到的旧失败不能把用户的新选择打回去
 			if (permissionWriteGen !== gen) return
 			permission.value = prev
 			permissionWriteGen = 0
 			const cur: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
-			if (cur != null) {
-				sessionSelectionCache.set(cacheKey, { model: cur.model, think: cur.think, context: cur.context, permission: prev })
-			}
+			sessionSelectionCache.set(cacheKey, cur != null
+				? { model: cur.model, think: cur.think, context: cur.context, permission: prev }
+				: { model: selectedModelId.value, think: thinkValue.value, context: contextValue.value, permission: prev })
 			console.warn('[useRunEnv] ' + (t('request.operationFailed')))
 		}
 		const sid: string = boundSession.value
@@ -932,8 +934,20 @@ export function useRunEnv(): RunEnv {
 		return true
 	}
 
-	function bindSession(sessionId: string, root?: string): void {
+	/** inheritWelcome=true 仅限「新建会话首次绑定」：把欢迎态缓存档位继承到新 id。
+	 *  切到【已有】会话（setActive）绝不能传 true——否则欢迎态选的 full 会落到已有会话的
+	 *  本地档位：在线时靠 GET 回读自愈，离线（refreshModels 早退）则残留并随 input.accessMode
+	 *  带出，正是权限 per-session 要堵的扩散。 */
+	function bindSession(sessionId: string, root?: string, inheritWelcome: boolean = false): void {
 		if (boundSession.value === sessionId && boundRoot.value === (root ?? '')) return
+		// 【新建会话例外·2026-12-01 报障「移动端新对话选了完全访问，任务却是默认权限」】
+		// createConversation 在首条消息发送前就用本函数绑定新 id，新 id 在缓存里必然没有条目；
+		// 旧实现无条件复位 default → 欢迎态用户选的 full 被抹掉，随后 inheritSelectionToSession
+		// 读 permission.value 落 access/select、input 带 accessMode 全是 default。
+		// 从欢迎态（尚未绑定且用户有本地选择）首次绑定时继承欢迎态缓存档位；
+		// 切回已有会话仍按 per-session 恢复，A 会话的 full 不会扩散到 B 会话（P0 不变）。
+		const fromWelcome: boolean = inheritWelcome && boundSession.value.length === 0 && welcomeHasLocalSelection
+		const cacheKey: string = fromWelcome ? WELCOME_CACHE_KEY : sessionId
 		boundSession.value = sessionId
 		boundRoot.value = root ?? ''
 		welcomeHasLocalSelection = false
@@ -941,7 +955,7 @@ export function useRunEnv(): RunEnv {
 		sessionGeneration += 1
 		// 【权限 per-session】切会话先恢复该会话缓存档位；无缓存复位 default 等服务端回读。
 		// 旧实现全局 permission 不动：A 会话的 full 档会带进 B 会话并随 input 静默升权（P0）。
-		const cached: ModelConfig | undefined = sessionSelectionCache.get(sessionId)
+		const cached: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
 		permission.value = cached != null ? cached.permission : PERMISSIONS[0].name
 		permissionWriteGen = 0
 		refreshModels()

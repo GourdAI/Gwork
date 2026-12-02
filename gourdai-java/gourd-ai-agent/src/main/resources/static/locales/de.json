@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Beenden",
     "wait_tip_polling": "Aufgabenausgabe wird gelesen",
     "bg_task_close": "Einklappen",
+    "bg_task_killing": "Wird beendet…",
+    "bg_task_failed": "Fehlgeschlagen",
     "args_streaming": "Parameter werden erzeugt · {size}",
     "rerun": "Neu ausführen",
     "continue_run": "Fortsetzen",

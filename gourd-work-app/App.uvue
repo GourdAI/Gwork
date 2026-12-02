@@ -5,6 +5,7 @@
 	import { gworkRestore, gworkRefresh, gworkSessionSnapshot } from '@/utils/gwork-auth.ts'
 	import { refreshUserFromAccount } from '@/hooks/useUser'
 	import { refreshAssistantIdentity } from '@/hooks/useAssistantIdentity'
+	import { setAppForeground } from '@/utils/task-notify.ts'
 
 	onLaunch(() => {
 		console.log('App Launch')
@@ -31,6 +32,8 @@
 
 	onAppShow(() => {
 		console.log('App Show')
+		// 任务收尾通知的前台判定：回前台后，正看着的会话收尾不再弹系统通知（正文就在眼前）
+		setAppForeground(true)
 		// 移动端切后台很久再回来：access token 大概率已过期，有会话时补一次保活刷新。
 		// 不用 gworkRestore（它会重读 storage，可能覆盖内存里刚登录的新会话）
 		if (gworkSessionSnapshot() != null) {
@@ -40,6 +43,7 @@
 
 	onAppHide(() => {
 		console.log('App Hide')
+		setAppForeground(false)
 	})
 
 	// #ifdef APP-ANDROID || APP-HARMONY

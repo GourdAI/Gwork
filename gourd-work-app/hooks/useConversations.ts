@@ -18,6 +18,7 @@ import { bareToolName, resolveToolLabel } from '@/utils/tool-presentation.ts'
 import { gworkSignedIn } from '@/utils/gwork-auth.ts'
 import { ensureConnected, request, kernelOk, onFrame, offFrame, onDeviceOffline, onLinkResumed, onSessionListChanged } from '@/utils/gwork-link.ts'
 import type { LinkFrame } from '@/utils/gwork-link.ts'
+import { installTaskNotify } from '@/utils/task-notify.ts'
 import { useDevices } from '@/hooks/useDevices'
 import { useRunEnv, inheritSelectionToSession, skillPrefix } from '@/hooks/useRunEnv'
 import type { ModelConfig } from '@/hooks/useRunEnv'
@@ -3867,8 +3868,20 @@ async function replayFrom(id: string, afterSeq: number): Promise<boolean> {
  *  【消费顺序】单页内部帧已按 seq 升序（内核 rounds 投影保序），先排序再统一
  *  消费（只进缓冲不消费的路径保留给更早轮前插的整页缓冲，见 loadEarlierRounds）；
  *  游标对齐 latestSeq（rounds 全文件扫描的 latest_seq=全文件最大 seq）在消费之后，
- *  供 probeRunning 续流不重复。 */
-const HISTORY_PAGE_ROUNDS: number = 10
+ *  供 probeRunning 续流不重复。
+ *
+ *  【首屏轮数 10→4 · 2026-11-30 弱网/高延迟白屏】首屏响应体是 UTS 侧同步
+ *  JSON.parse 的输入，弱网下「传输 + 解析」两段时间都白屏。实测合成长会话
+ *  （40 轮，每轮 1 段思考 + 3 次工具 + 正文）：rounds=10 响应 403KB/120 帧，
+ *  rounds=4 161KB/48 帧（-60%），剩余轮次由既有 loadEarlierRounds（3s 后）
+ *  逐页前插自动补全，历史不丢。PC 端 REPLAY_PAGE_ROUNDS 仍是 10，移动端
+ *  按链路特性单独取值。 */
+const HISTORY_PAGE_ROUNDS: number = 4
+/** 后台翻页轮数（更早轮前插 loadEarlierRounds）。与首屏分开取值：首屏要小
+ *  （白屏时长），翻页要大（往返次数）。45 轮会话：首屏 4 轮 + 5 页 × 8 轮 =
+ *  6 次往返，与旧「10+4 页」持平；若翻页也用 4 轮会翻到 11 页，高延迟链路上
+ *  后台补全时长翻倍。内核对 rounds 只要求正整数，页界以 user 帧切轮无分裂。 */
+const EARLIER_PAGE_ROUNDS: number = 8
 /** 单页 replay 响应体字节预算（2026-11-25 移动端「过程与产物暂不可用」真因之二）。
  *  中继协议把整个 replay 响应装进【单个 WS res 帧】，后台设备侧读上限 16MB：
  *  一页 rounds 的合帧投影超限即切断设备连接 → 36s 超时 → 降级纯文本快照丢全过程。
@@ -3986,7 +3999,7 @@ async function loadEarlierRounds(id: string): Promise<void> {
 			if (conv == null) return
 			const beforeSeq: number | undefined = earlierCursors.get(id)
 			if (beforeSeq == null || beforeSeq <= 0) return
-			const q: string = 'sessionId=' + encodeURIComponent(id) + '&rounds=' + HISTORY_PAGE_ROUNDS.toString() + '&beforeSeq=' + beforeSeq.toString() + '&maxBytes=' + REPLAY_MAX_BYTES.toString()
+			const q: string = 'sessionId=' + encodeURIComponent(id) + '&rounds=' + EARLIER_PAGE_ROUNDS.toString() + '&beforeSeq=' + beforeSeq.toString() + '&maxBytes=' + REPLAY_MAX_BYTES.toString()
 			const body: ApiBody = await request('GET', '/web/chat/replay', q, '', rootOf(conv))
 			if (epoch !== earlierEpoch) return
 			if (!kernelOk(body)) return
@@ -4874,8 +4887,9 @@ function createConversation(workspace: string, firstText?: string): { id: string
 	// currentConfig() 返回内核原始码（模型 name / 思考码 / 上下文 token 数），不再传 i18n 展示名。
 	const env = useRunEnv()
 	const inherited: ModelConfig = env.currentConfig()
+	// 第三参 true = 新建会话继承欢迎态档位；setActive 切已有会话【不得】传 true（权限不扩散）。
 	const root: string = workspace === DEFAULT_WORKSPACE ? '' : workspace
-	env.bindSession(conv.id, root)
+	env.bindSession(conv.id, root, true)
 	const ready: Promise<void> = inheritSelectionToSession(conv.id, inherited, root)
 	return { id: conv.id, ready }
 }
@@ -5066,6 +5080,9 @@ function ensureWatchers(): void {
 	onSessionListChanged((_reason: string): void => {
 		onListChangedHint()
 	})
+	// 内核「任务收尾」通知帧（契约 §3.5 同通道）：App 在后台 / 不在看这个会话时弹系统通知栏。
+	// 订阅放这里而不是 useConversations 返回体内：它和列表刷新一样是「装一次全局生效」的观察者。
+	installTaskNotify((): string => activeConvId.value)
 }
 
 export function useConversations(): Conversations {

@@ -1,0 +1,122 @@
+/**
+ * Android 端：android.app.NotificationManager 系统通知（零三方 SDK，不走 uni-push/个推）。
+ *
+ * - Android 13（API 33）+ 需运行时权限 POST_NOTIFICATIONS：用 UTSAndroid.requestSystemPermission
+ *   申请（与 gwork-speech 的 RECORD_AUDIO 同一套 API），拒绝后 doNotAskAgain 不再重复弹。
+ * - Android 8（API 26）+ 必须建通知渠道；用 IMPORTANCE_HIGH 保证横幅 + 声音（任务收尾提醒
+ *   正是「用户没在看」时才有价值，IMPORTANCE_DEFAULT 在很多 ROM 上只进通知中心不弹横幅）。
+ * - 小图标用应用自身图标（getApplicationInfo.icon）：通知小图标必须是本包 drawable 资源，
+ *   传第三方资源会显示成空白方块。
+ * - 不用 NotificationCompat（AndroidX）：UTS 云打包不保证宿主带 AndroidX，直接走框架
+ *   android.app.Notification.Builder（API 26+ 的 app-plus/uni-app x 项目最低 API 已 ≥ 21，
+ *   Builder(context, channelId) 自 API 26 起存在，低版本走 deprecated 的 Builder(context)）。
+ */
+import Context from 'android.content.Context'
+import NotificationManager from 'android.app.NotificationManager'
+import NotificationChannel from 'android.app.NotificationChannel'
+import Notification from 'android.app.Notification'
+import PendingIntent from 'android.app.PendingIntent'
+import Build from 'android.os.Build'
+import { NotifyPermission, NotifyShowOptions, NotifyShowResult, NotifyError } from '../interface.uts'
+
+const CHANNEL_ID = 'gwork_task_finished'
+const CHANNEL_NAME = '任务提醒'
+/** 通知 id 自增起点：避开系统/其它模块常用的小整数 id；同 id 再 show 会覆盖 */
+let nextId = 24001
+
+function manager(): NotificationManager | null {
+	const context = UTSAndroid.getAppContext()
+	if (context == null) return null
+	return context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager | null
+}
+
+/** Android 13+ 通知权限是否已授予；<13 无运行时权限，恒 true */
+function granted(): boolean {
+	if (Build.VERSION.SDK_INT < 33) return true
+	const activity = UTSAndroid.getUniActivity()
+	if (activity == null) return false
+	return UTSAndroid.checkSystemPermissionGranted(activity, ['android.permission.POST_NOTIFICATIONS'])
+}
+
+function ensureChannel(mgr: NotificationManager): void {
+	if (Build.VERSION.SDK_INT < 26) return
+	if (mgr.getNotificationChannel(CHANNEL_ID) != null) return
+	// importance=HIGH：横幅 + 声音；lockscreenVisibility=1（PRIVATE）：锁屏显示标题正文
+	const channel = new NotificationChannel(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
+	channel.enableVibration(true)
+	channel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE)
+	mgr.createNotificationChannel(channel)
+}
+
+function buildNotification(mgr: NotificationManager, title: string, content: string, id: number): Notification | null {
+	const context = UTSAndroid.getAppContext()
+	if (context == null) return null
+	ensureChannel(mgr)
+	const icon = context.getApplicationInfo().icon
+	const builder = new Notification.Builder(context, CHANNEL_ID)
+		.setContentTitle(title)
+		.setContentText(content)
+		.setSmallIcon(icon)
+		.setAutoCancel(true)
+		// Kotlin Builder.setWhen 需要 Long；UTS number 传给原生 Long 参数须显式 toLong()（同 gwork-speech known-issue #17）
+		.setWhen(Date.now().toLong())
+	// 点击通知拉起 App（回到已有任务栈，不开新页面）：PendingIntent 用应用自身 launch intent
+	const launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName())
+	if (launch != null) {
+		// PendingIntent.getActivity 的 requestCode 是 Int，UTS number 显式 toInt()
+		builder.setContentIntent(PendingIntent.getActivity(context, id.toInt(), launch, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+	}
+	return builder.build()
+}
+
+/** Android 13+ 通知权限：已授予 → granted；未授予 → notDetermined（Android 的运行时权限没有「已拒绝」
+ *  与「尚未询问」的可区分态，统一按 notDetermined 回报，由业务层在 requestNotifyPermission 返回
+ *  denied 后自己记住不再申请）。Android <13 无运行时权限，恒 granted。 */
+export function isNotifyEnabled(): NotifyPermission {
+	if (manager() == null) return 'unsupported'
+	if (granted()) return 'granted'
+	return Build.VERSION.SDK_INT < 33 ? 'granted' : 'notDetermined'
+}
+
+export async function requestNotifyPermission(): Promise<NotifyPermission> {
+	if (Build.VERSION.SDK_INT < 33) return 'granted'
+	if (granted()) return 'granted'
+	const activity = UTSAndroid.getUniActivity()
+	if (activity == null) return 'denied'
+	return new Promise<NotifyPermission>((resolve) => {
+		UTSAndroid.requestSystemPermission(activity, ['android.permission.POST_NOTIFICATIONS'], (allRight: boolean, _grantedList: string[]) => {
+			resolve(allRight ? 'granted' : 'denied')
+		}, (_doNotAskAgain: boolean, _deniedList: string[]) => {
+			resolve('denied')
+		})
+	})
+}
+
+export function showNotify(opts: NotifyShowOptions): void {
+	const mgr = manager()
+	if (mgr == null) {
+		const err: NotifyError = { code: 'unsupported', detail: 'no notification manager' }
+		opts.fail?.(err)
+		return
+	}
+	if (!granted()) {
+		const err: NotifyError = { code: 'permission', detail: 'POST_NOTIFICATIONS not granted' }
+		opts.fail?.(err)
+		return
+	}
+	const id = nextId++
+	const n = buildNotification(mgr, opts.title, opts.content, id)
+	if (n == null) {
+		const err: NotifyError = { code: 'unknown', detail: 'build notification failed' }
+		opts.fail?.(err)
+		return
+	}
+	try {
+		// NotificationManager.notify 的 id 是 Int，UTS number 显式 toInt()
+		mgr.notify(id.toInt(), n)
+		opts.success?.({ id } as NotifyShowResult)
+	} catch (e) {
+		const err: NotifyError = { code: 'unknown', detail: `${e}` }
+		opts.fail?.(err)
+	}
+}

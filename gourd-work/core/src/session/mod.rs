@@ -1425,12 +1425,10 @@ impl SessionStore {
     /// counterpart of [`Self::read_title_in`] (used by the listing, which already
     /// holds the directory). Covered by `read_title_resolves_through_session_dir`.
     ///
-    /// Kept even though no production endpoint calls it yet: it is the natural
-    /// entry point for a future single-session title lookup, and the Java kernel
-    /// exposes the same precedence rule. `#[allow(dead_code)]` because the lib
-    /// build (unlike the test build) sees no caller.
-    #[allow(dead_code)]
-    fn read_title(&self, id: &str) -> String {
+    /// Production caller: `server::broadcast_task_finished` puts the title on the
+    /// `session_task_finished` notification frame, so clients can show it in a
+    /// system notification without pulling the session list first.
+    pub(crate) fn read_title(&self, id: &str) -> String {
         self.read_title_in(&self.session_dir(id), id)
     }
 

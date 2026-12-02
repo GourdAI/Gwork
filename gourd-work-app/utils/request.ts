@@ -26,7 +26,11 @@ export type ApiRequestOptions = Omit<UniRequestOptions, 'url' | 'success' | 'fai
 /** 成功响应：与 uni.request 的 success 结果一致，data 为后端响应体 */
 export type ApiResponse<T> = Omit<UniRequestResponse, 'data'> & { data: T }
 
-export type ApiMethodFn = <T>(path: string, data?: Record<string, any> | null, options?: ApiRequestOptions) => Promise<ApiResponse<T>>
+/** 请求体：对象由 uni.request 自行 JSON 编码；字符串原样发出（嵌套对象体须先
+ *  JSON.stringify 再走字符串形态，见 gwork-request.ts postJson 的说明） */
+export type ApiRequestBody = Record<string, any> | string
+
+export type ApiMethodFn = <T>(path: string, data?: ApiRequestBody | null, options?: ApiRequestOptions) => Promise<ApiResponse<T>>
 
 export type ApiClient = {
 	request<T>(path: string, options?: ApiRequestOptions): Promise<ApiResponse<T>>

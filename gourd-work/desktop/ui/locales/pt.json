@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Encerrar",
     "wait_tip_polling": "Lendo a saída da tarefa",
     "bg_task_close": "Recolher",
+    "bg_task_killing": "Encerrando…",
+    "bg_task_failed": "Falhou",
     "args_streaming": "Gerando argumentos · {size}",
     "rerun": "Reexecutar",
     "continue_run": "Continuar execução",
@@ -1544,5 +1546,18 @@
     "err_unauthorized": "Sua credencial de login é inválida. Entre novamente.",
     "err_internal": "O serviço de login está temporariamente indisponível. Tente novamente mais tarde.",
     "err_session_limit": "Você atingiu o limite de sessões ativas. A sessão menos utilizada foi liberada automaticamente. Se ainda não conseguir entrar, abra Segurança > Sessões de login no console web e saia dos outros dispositivos."
+  },
+  "task_notify": {
+    "completed": "Tarefa concluída",
+    "question": "Precisa da sua resposta",
+    "hitl": "Aguardando aprovação",
+    "max_turns": "Limite de turnos atingido",
+    "error": "A tarefa falhou",
+    "untitled": "Tarefa sem título",
+    "body_completed": "Clique para ver a resposta",
+    "body_question": "Pausada — responda para continuar",
+    "body_hitl": "Pausada — aprove a ação para continuar",
+    "body_max_turns": "Parada ao atingir o limite de turnos; você pode continuar perguntando",
+    "body_error": "Parada por erro; abra a sessão para ver detalhes"
   }
 }

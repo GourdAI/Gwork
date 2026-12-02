@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Oprește",
     "wait_tip_polling": "Se citește rezultatul sarcinii",
     "bg_task_close": "Restrânge",
+    "bg_task_killing": "Se încheie…",
+    "bg_task_failed": "Eșuat",
     "args_streaming": "Se generează argumentele · {size}",
     "rerun": "Relansare",
     "continue_run": "Continuare execuție",

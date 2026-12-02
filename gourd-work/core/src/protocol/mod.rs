@@ -6,6 +6,10 @@
 //! agent_end, context_size, context_compacted, tps_progress, trace, retry, user_input, steer_applied/cancelled/dropped,
 //! file_changes, done, error.
 //!
+//! Plus one session-agnostic broadcast (not part of any session's stream, no
+//! `eventSeq`, never persisted): `session_task_finished`, emitted once when a
+//! run reaches a terminal state so every online client can raise a notification.
+//!
 //! Every frame carries:
 //! - `runId`    : identifies one task run (one input → one run)
 //! - `eventSeq` : session-scoped monotonically increasing sequence number, used by the
@@ -25,6 +29,44 @@ pub mod phase {
     pub const QUESTION: &str = "question";
     pub const RETRY: &str = "retry";
     pub const DONE: &str = "done";
+}
+
+/// `Frame` type of the session-agnostic「任务收尾」broadcast; see [`Frame::task_finished`].
+pub const TASK_FINISHED: &str = "session_task_finished";
+
+/// `status` values carried by [`Frame::task_finished`].
+pub mod task_status {
+    /// Model produced a final text answer.
+    pub const COMPLETED: &str = "completed";
+    /// Suspended waiting for the user's answer (`ask_user`).
+    pub const QUESTION: &str = "question";
+    /// Suspended waiting for HITL approval.
+    pub const HITL: &str = "hitl";
+    /// Hit the turn ceiling.
+    pub const MAX_TURNS: &str = "max_turns";
+    /// Unrecoverable error.
+    pub const ERROR: &str = "error";
+}
+
+/// Notification preview budget, in **characters** (not bytes): one line of a
+/// system-notification title/body on any of the three clients.
+pub const TASK_FINISHED_PREVIEW_CHARS: usize = 80;
+
+/// Truncate `text` to at most [`TASK_FINISHED_PREVIEW_CHARS`] characters,
+/// collapsing whitespace runs (the final answer is Markdown with newlines and
+/// indentation; a notification body must be a single line). Appends `…` when
+/// something was cut so the reader knows the body continues in the app.
+pub fn task_finished_preview(text: &str) -> String {
+    let collapsed: String = text
+        .split(|c: char| c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = collapsed.chars().take(TASK_FINISHED_PREVIEW_CHARS).collect();
+    if collapsed.chars().count() > TASK_FINISHED_PREVIEW_CHARS {
+        out.push('…');
+    }
+    out
 }
 
 /// A streaming frame pushed to the frontend via WebSocket.
@@ -317,12 +359,23 @@ impl Frame {
     }
 
     /// `hitl_released` carrying the explicit decision (see `hitl_released`).
+    ///
+    /// 【2026-12-01 用户报障「移动端审批授权卡片时 PC 端直接闪退」真因】旧实现第一行
+    /// 写的是 `Self::hitl_released(session, action_id)`——与上方构造器**互相调用、
+    /// 没有任何出口**：移动端批准 → `handle_hitl_action` 构造本帧 → 无限递归 →
+    /// 2MB 线程栈被 448 字节/帧 × 4500+ 层耗尽（CrashDumps 实测
+    /// `STATUS_STACK_OVERFLOW 0xC00000FD`，栈上同一返回地址重复 4542 次）→ 进程闪退。
+    /// 桌面壳静态链接 core，所以内核与桌面壳同病。改为真正构造帧，不再回调用方。
     pub fn hitl_released_with(
         session: &str,
         action_id: Option<&str>,
         approved: Option<bool>,
     ) -> Self {
-        let mut f = Self::hitl_released(session, action_id);
+        // 帧形态与改造前（04a08a8 之前）逐字一致：type + sessionId，可选 actionId。
+        let mut f = Self::new("hitl_released").session(session);
+        if let Some(id) = action_id {
+            f = f.action(id);
+        }
         if let Some(ok) = approved {
             f = f.extra("approved", serde_json::json!(ok));
         }
@@ -643,6 +696,38 @@ impl Frame {
         Self::new("done").session(session).with_phase(phase::DONE)
     }
 
+    /// 「任务收尾」通知帧（`session_task_finished`）：一次 run 走到终态后，内核经
+    /// 会话无关的 `*` 通道向**所有**在线端广播一次，供各端在「窗口未聚焦 / App 在
+    /// 后台 / 不在当前会话」时弹系统通知（PC、手机、浏览器三端同一帧）。
+    ///
+    /// 与 [`Frame::done`] 的区别：`done` 属于会话流（带 `eventSeq`、落盘、回放会
+    /// 重放），只有**订阅了该会话**的客户端才收得到——用户在 PC 上看着别的任务、
+    /// 或手机退到后台时，根本没有订阅这个会话，`done` 永远到不了通知逻辑。
+    /// 本帧不占 seq、不持久化、回放不重放：它是「此刻发生了什么」的即时提示。
+    ///
+    /// 线形态（见 `session_task_finished_frame_wire_shape`）：
+    /// - `type`        : `session_task_finished`
+    /// - `sessionId`   : 收尾的会话
+    /// - `runId`       : 收尾的 run
+    /// - `status`      : `completed` | `question` | `hitl` | `max_turns` | `error`
+    ///                   （用户主动取消不发——自己按的停止不需要再被提醒一次）
+    /// - `title`       : 会话标题（`label.txt` > `title.txt` > 首条 USER 消息），
+    ///                   通知栏显示用；客户端不必为了弹通知再拉一次列表
+    /// - `preview`     : 最终回答的前 80 字（`completed` 时才有；挂起时为空，
+    ///                   客户端按 `status` 自行组「等待你的回答 / 审批」文案）
+    ///
+    /// 【为什么 preview 在内核截断而不是传全文】通知栏只需要一行摘要；正文可能
+    /// 数千字，经 device-link 推到手机既费流量又可能把通知栏撑爆。80 字与各端
+    /// 通知 UI 的可见宽度匹配，且中英文各按字符（非字节）计数。
+    pub fn task_finished(session: &str, run_id: &str, status: &str, title: &str, preview: &str) -> Self {
+        Self::new(TASK_FINISHED)
+            .session(session)
+            .run(run_id)
+            .extra("status", serde_json::json!(status))
+            .extra("title", serde_json::json!(title))
+            .extra("preview", serde_json::json!(preview))
+    }
+
     /// A background **bash** task was started (`run_in_background=true`).
     ///
     /// The frontend renders this as a row in the background-task panel
@@ -904,6 +989,91 @@ pub enum IncomingMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `hitl_released` / `hitl_released_with` must **terminate** and keep the
+    /// pre-04a08a8 wire shape (type + sessionId + optional actionId [+ approved]).
+    ///
+    /// Regression lock for the 2026-12-01 crash "approving on the phone kills the
+    /// desktop": `hitl_released_with` called `hitl_released`, which called
+    /// `hitl_released_with` back — unbounded mutual recursion, `STATUS_STACK_OVERFLOW`
+    /// in the kernel and the statically linked desktop shell alike.
+    #[test]
+    fn hitl_released_constructors_terminate_and_match_wire_shape() {
+        let plain: serde_json::Value =
+            serde_json::from_str(&Frame::hitl_released("work-1", None).seq(3).to_json()).unwrap();
+        assert_eq!(plain["type"], "hitl_released");
+        assert_eq!(plain["sessionId"], "work-1");
+        assert_eq!(plain["eventSeq"], 3);
+        assert!(plain.get("actionId").is_none(), "no actionId when None");
+        assert!(plain.get("approved").is_none(), "legacy wording when decision unknown");
+
+        let ok: serde_json::Value = serde_json::from_str(
+            &Frame::hitl_released_with("work-1", Some("act-9"), Some(true))
+                .seq(4)
+                .to_json(),
+        )
+        .unwrap();
+        assert_eq!(ok["type"], "hitl_released");
+        assert_eq!(ok["sessionId"], "work-1");
+        assert_eq!(ok["actionId"], "act-9");
+        assert_eq!(ok["approved"], true);
+
+        let rejected: serde_json::Value = serde_json::from_str(
+            &Frame::hitl_released_with("work-1", Some("act-9"), Some(false))
+                .seq(5)
+                .to_json(),
+        )
+        .unwrap();
+        assert_eq!(rejected["approved"], false);
+        assert_eq!(rejected["actionId"], "act-9");
+    }
+
+    /// Wire contract of the「任务收尾」broadcast: all three clients (PC / mobile /
+    /// browser) build their notification from exactly these keys. No `eventSeq`
+    /// (not part of any session's stream, must never be replayed), `preview` is
+    /// present even when empty so clients never need a `undefined` branch.
+    #[test]
+    fn task_finished_frame_wire_shape() {
+        let v: serde_json::Value = serde_json::from_str(
+            &Frame::task_finished("work-1", "run-7", task_status::COMPLETED, "修复登录", "已完成…").to_json(),
+        )
+        .unwrap();
+        assert_eq!(v["type"], "session_task_finished");
+        assert_eq!(v["sessionId"], "work-1");
+        assert_eq!(v["runId"], "run-7");
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["title"], "修复登录");
+        assert_eq!(v["preview"], "已完成…");
+        assert!(v.get("eventSeq").is_none(), "must not consume a session seq");
+        assert!(v.get("phase").is_none(), "not a stream frame");
+
+        let suspended: serde_json::Value = serde_json::from_str(
+            &Frame::task_finished("work-1", "run-7", task_status::HITL, "t", "").to_json(),
+        )
+        .unwrap();
+        assert_eq!(suspended["status"], "hitl");
+        assert_eq!(suspended["preview"], "");
+    }
+
+    /// Preview is one line, ≤ 80 **characters** (CJK counts as one), and says so
+    /// when it cut something. Whitespace runs collapse: the final answer is
+    /// Markdown, and a notification body with embedded newlines is unreadable.
+    #[test]
+    fn task_finished_preview_is_one_line_and_bounded() {
+        let short = task_finished_preview("  已完成\n\n  修改了   3 个文件  ");
+        assert_eq!(short, "已完成 修改了 3 个文件");
+
+        let long = "字".repeat(100);
+        let cut = task_finished_preview(&long);
+        assert_eq!(cut.chars().count(), TASK_FINISHED_PREVIEW_CHARS + 1);
+        assert!(cut.ends_with('…'));
+
+        let exactly = "a".repeat(TASK_FINISHED_PREVIEW_CHARS);
+        assert_eq!(task_finished_preview(&exactly), exactly, "no ellipsis when nothing was cut");
+
+        assert_eq!(task_finished_preview(""), "");
+        assert_eq!(task_finished_preview("   \n\t "), "");
+    }
 
     /// Wire contract of `steer_applied` — the frame the interjection bubble is
     /// built from. Mirrors Java `WebChunk.ofSteerApplied` + `buildSteerArgs`.

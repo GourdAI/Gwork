@@ -1,0 +1,52 @@
+/**
+ * gwork-notify 跨端接口：系统通知栏本地通知（零三方 SDK，不走 uni-push / 个推）。
+ *
+ * 为什么不用 uni.createPushMessage：它属于 uni-push 模块，**必须云打包时勾选 uni-push 2.0**
+ * 才能用，会把个推 SDK 和它的隐私声明一并带进包里；而本项目只需要「本地创建通知栏」
+ * 这一个能力，自写 UTS 插件直连各端系统 API（Android NotificationManager /
+ * iOS UNUserNotificationCenter / 鸿蒙 notificationManager），与 gwork-speech 同一纪律。
+ *
+ * 会话模型：requestPermission（首次弹系统授权）→ isNotificationEnabled（查询）→
+ * show（立即发一条）。无定时 / 无进度条 / 无点击回调——本轮只做「提醒」，
+ * 用户点通知拉起 App 后由业务层按既有路径进入会话。
+ */
+
+/** 权限状态（三端归一化）：
+ *  - granted       已授权，可直接 show
+ *  - denied        用户拒绝；Android 勾「不再询问」/ iOS 拒绝过一次 / 鸿蒙 1600004 后同此态
+ *  - notDetermined 尚未询问（iOS / 鸿蒙首装；Android <13 恒 granted）
+ *  - unsupported   平台无通知能力（Web / 小程序）
+ */
+export type NotifyPermission = 'granted' | 'denied' | 'notDetermined' | 'unsupported'
+
+export type NotifyShowOptions = {
+	/** 通知标题（一行） */
+	title: string
+	/** 通知正文（一到两行，系统会按宽度截断） */
+	content: string
+	/** 成功回调（通知已交给系统） */
+	success?: (res: NotifyShowResult) => void
+	/** 失败回调（权限被拒 / 平台错误） */
+	fail?: (err: NotifyError) => void
+}
+
+export type NotifyShowResult = {
+	/** 本次通知的系统 id（同 id 再 show 会覆盖） */
+	id: number
+}
+
+export type NotifyError = {
+	/** permission：未授权或被拒；unsupported：平台无能力；unknown：其它原生错误 */
+	code: 'permission' | 'unsupported' | 'unknown'
+	/** 平台原始描述，仅日志排查用 */
+	detail: string
+}
+
+/** 申请通知权限：Android 13+ 弹 POST_NOTIFICATIONS；iOS 弹系统授权；鸿蒙 requestEnableNotification。
+ *  Android <13 无运行时权限，直接 granted。用户拒绝后再调不会重复弹框（鸿蒙 1600004 / iOS 拒绝后同），
+ *  只会把当前状态如实回调——业务层据此引导去系统设置。 */
+export type RequestNotifyPermission = () => Promise<NotifyPermission>
+/** 同步查询当前授权状态（不弹框） */
+export type IsNotifyEnabled = () => NotifyPermission
+/** 立即发一条通知；未授权时 fail(permission)，不自动申请（申请时机由业务层在用户可理解的场景触发） */
+export type ShowNotify = (options: NotifyShowOptions) => void

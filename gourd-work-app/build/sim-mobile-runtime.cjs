@@ -141,6 +141,26 @@ function loadHook(env) {
             m = { gworkSignedIn: () => ({ value: true }) };
         } else if (spec.includes('gwork-link')) {
             m = env.link;
+        } else if (spec.includes('task-notify')) {
+            // 任务收尾提醒在 sim 里是空操作：系统通知是原生能力，不在仿真范围；
+            // 但 installTaskNotify 必须存在（useConversations 顶层调用它），且订阅到的帧
+            // 落到 env.taskFinished 供 S31 断言「链路层确实把收尾帧分发出来了」。
+            m = {
+                installTaskNotify: (readActiveId) => {
+                    if (env.link && typeof env.link.onTaskFinished === 'function') {
+                        env.link.onTaskFinished((frame) => {
+                            // 与真实 task-notify.ts 同一判定：前台 + 正在看这个会话 → 不通知
+                            const key = frame.sessionId + '\u0001' + frame.runId + '\u0001' + frame.status;
+                            const dup = env.taskFinishedKeys.has(key);
+                            env.taskFinishedKeys.add(key);
+                            const viewingThis = frame.sessionId.length > 0 && frame.sessionId === readActiveId();
+                            const notify = !dup && !(viewingThis && env.appForeground);
+                            env.taskFinished.push({ frame, activeId: readActiveId(), foreground: env.appForeground, notify });
+                        });
+                    }
+                },
+                setAppForeground: (fg) => { env.appForeground = fg; },
+            };
         } else if (spec.includes('useDevices')) {
             m = { useDevices: () => env.devices };
         } else if (spec.includes('useRunEnv')) {
@@ -397,8 +417,17 @@ function makeRuntime(opts) {
             onLinkResumed: (fn) => { resumedHandler = fn; },
             // §3.5 列表变更提示订阅（内核 → 桌面 device_link「*」通道 → 手机）
             onSessionListChanged: (fn) => { listChangedHandler = fn; },
+            // §3.5 任务收尾通知订阅（同一「*」通道；真实实现在 gwork-link.ts handleEnvelope 里
+            // 先于 sessionId 守卫分发，sim 的 link 是 mock，这里直接给 task-notify 桩用）
+            onTaskFinished: (fn) => { taskFinishedHandler = fn; },
+            offTaskFinished: () => { taskFinishedHandler = null; },
         },
+        // task-notify 桩的观测点：收到的收尾帧 + 去重键集合
+        taskFinished: [],
+        taskFinishedKeys: new Set(),
+        appForeground: true,
     };
+    let taskFinishedHandler = null;
     const hooks = {
         deliverFrame(sid, frame) {
             const fn = frameHandlers.get(sid);
@@ -407,6 +436,8 @@ function makeRuntime(opts) {
         resume() { if (resumedHandler != null) resumedHandler(); },
         /** 模拟内核经 device_link 透传的列表变更提示帧 */
         listChanged(reason) { if (listChangedHandler != null) listChangedHandler(reason || 'created'); },
+        /** 模拟内核经 device_link 透传的任务收尾通知帧（S31） */
+        taskFinished(frame) { if (taskFinishedHandler != null) taskFinishedHandler(frame); },
     };
     const mod = loadHook(env);
     const api = mod.useConversations();
@@ -562,13 +593,16 @@ await scenario('S1 长会话首屏只拉一页立即上屏，更早轮 3s 后后
     const opening = rt.api.setActive(sid);
     await rt.clock.tick(1500); // 首屏链路：replay(300)+probe(300)+pendingQuestion(300)
     const visible = rt.conv.messages.length;
-    assert.ok(visible >= 14 && visible <= 22, '首屏应只有最新 10 轮(约20条)，实际 ' + visible);
-    assert.deepEqual(userTexts(rt.conv).slice(0, 1), ['Q36'], '首屏第一条应是第 36 轮的提问');
+    // 【2026-11-30 首屏轮数 10→4 · 弱网白屏】首屏响应体是 UTS 同步 JSON.parse 的输入，
+    // 轮数减半再减半换首屏时长；剩余轮次由下方 3s 后的后台翻页自动补全，历史不丢。
+    assert.ok(visible >= 6 && visible <= 10, '首屏应只有最新 4 轮(约8条)，实际 ' + visible);
+    assert.deepEqual(userTexts(rt.conv).slice(0, 1), ['Q42'], '首屏第一条应是第 42 轮的提问');
     const firstScreenAt = rt.clock.now() - t0;
     assert.ok(firstScreenAt <= 1500, '首屏必须 1.5s 内完成（旧实现全量倒拉要 45/10×300ms 以上）');
     const roundsCallsBefore = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && r.query.includes('beforeSeq')).length;
     assert.equal(roundsCallsBefore, 0, '首屏阶段绝不能发起更早轮翻页');
-    await rt.clock.tick(3000 + 300 * 6); // 3s 延迟 + 4 页翻页（每页 300ms）
+    // 45 轮 − 首屏 4 轮 = 41 轮 → 翻页 8 轮/页 → 6 页（300ms/页）；宽裕给 8 页的时钟
+    await rt.clock.tick(3000 + 300 * 8);
     assert.deepEqual(userTexts(rt.conv)[0], 'Q1', '更早轮应前插到头部且顺序正确');
     assert.deepEqual(userTexts(rt.conv), Array.from({ length: 45 }, (_, i) => 'Q' + (i + 1)), '45 轮提问必须按序齐全');
     assert.equal(rt.conv.messages.filter((m) => m.role === 'ai' && m.status === 'processing').length, 0, '历史不得残留转圈占位');
@@ -721,7 +755,7 @@ await scenario('S6a 双击打开同一会话：历史加载单飞不重复重建
     rt.api.setActive(sid);
     rt.api.setActive(sid); // 同一 id 抽屉+首页双触发
     await rt.clock.tick(2000);
-    const firstPageCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && !r.query.includes('beforeSeq') && r.query.includes('rounds=10')).length;
+    const firstPageCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && !r.query.includes('beforeSeq') && r.query.includes('rounds=4')).length;
     assert.equal(firstPageCalls, 1, 'rebuildHistory 必须单飞（两次 setActive 只拉一次首页）');
     await rt.clock.tick(10_000);
     assert.deepEqual(userTexts(rt.conv), Array.from({ length: 25 }, (_, i) => 'Q' + (i + 1)), '消息不得重复/错序');
@@ -2527,6 +2561,39 @@ await scenario('S30b bg_polling waiting:true→false：提示行标记切换；a
     rt.dev.emit(f('done', {}), rt.hooks);
     await drainMicrotasks();
     assert.equal(lastAi(rt.conv).bgPolling, false, '轮收口清 bgPolling（提示行不得残留）');
+});
+
+/* ===== S31 任务收尾通知（2026-12-01 用户报障「移动端任务完成后状态栏没有消息通知」）=====
+   内核经「*」通道广播 session_task_finished（不按 sessionId 订阅）；sim 的 link 是 mock，
+   这里直接投递到 task-notify 订阅者，验证「前台 + 正在看 → 不通知；后台 / 看别的会话 → 通知；
+   同 (sessionId, runId, status) 只算一次」。弹通知本身是原生能力，不在 sim 范围。
+   同时验证：手机**没有订阅**该会话（没点开过）也必须收到——这正是 done 帧做不到的。 */
+await scenario('S31 任务收尾通知：后台/非当前会话 → 通知；前台+当前会话 → 不通知；按身份去重；未订阅的会话也收到', async () => {
+    const sid = 'work-s31';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    assert.ok(rt.env.taskFinished != null, 'runtime 必须暴露 taskFinished 观测点');
+    const fin = (sessionId, status, runId) => ({ type: 'session_task_finished', sessionId, runId: runId || 'run-1', status, title: '任务', preview: '' });
+    // 用户点开本会话（真实 App 里 setActive 由页面挂载触发；sim 需手动置位，否则 activeConvId 为空）
+    rt.api.setActive(sid);
+    // 1) 前台 + 正在看这个会话 → 不通知（正文就在眼前）
+    rt.hooks.taskFinished(fin(sid, 'completed'));
+    assert.equal(rt.env.taskFinished.length, 1, '帧必须到达订阅者（installTaskNotify 已由 useConversations 顶层调用）');
+    assert.equal(rt.env.taskFinished[0].notify, false, '前台 + 当前会话 → 不通知');
+    // 2) App 退到后台 → 同会话收尾要通知
+    rt.env.appForeground = false;
+    rt.hooks.taskFinished(fin(sid, 'completed', 'run-2'));
+    assert.equal(rt.env.taskFinished[1].notify, true, '后台 → 通知');
+    // 3) 回前台，看别的会话（sid 不是 active）→ 通知；该会话从没被点开过、没订阅，仍必须收到
+    rt.env.appForeground = true;
+    rt.hooks.taskFinished(fin('work-other-never-opened', 'hitl', 'run-3'));
+    assert.equal(rt.env.taskFinished[2].notify, true, '非当前会话（且未订阅）→ 通知（done 帧做不到，收尾帧走 * 通道）');
+    // 4) 去重：同一帧重放（两通道各送达一次）不重复通知；同毫秒不同 run 各算各的
+    rt.hooks.taskFinished(fin('work-other-never-opened', 'hitl', 'run-3'));
+    assert.equal(rt.env.taskFinished.length, 4, '重复帧仍登记（便于断言）');
+    assert.equal(rt.env.taskFinished[3].notify, false, '重复帧 → 不通知');
+    rt.hooks.taskFinished(fin('work-other-never-opened', 'completed', 'run-4'));
+    assert.equal(rt.env.taskFinished[4].notify, true, '同会话不同 run → 另一条通知');
+    assert.equal(rt.env.taskFinished.filter((t) => t.notify).length, 3, '总计 3 条该弹的通知');
 });
 const failed = results.filter(([, ok]) => !ok);
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' scenarios passed');

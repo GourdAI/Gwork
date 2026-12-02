@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Остановить",
     "wait_tip_polling": "Чтение вывода задачи",
     "bg_task_close": "Свернуть",
+    "bg_task_killing": "Завершение…",
+    "bg_task_failed": "Ошибка",
     "args_streaming": "Генерация аргументов · {size}",
     "rerun": "Запустить заново",
     "continue_run": "Продолжить выполнение",

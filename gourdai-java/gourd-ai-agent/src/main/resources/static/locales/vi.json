@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Dừng",
     "wait_tip_polling": "Đang đọc đầu ra tác vụ",
     "bg_task_close": "Thu gọn",
+    "bg_task_killing": "Đang dừng…",
+    "bg_task_failed": "Thất bại",
     "args_streaming": "Đang tạo tham số · {size}",
     "rerun": "Chạy lại",
     "continue_run": "Tiếp tục chạy",

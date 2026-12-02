@@ -95,6 +95,9 @@ const COMMANDS: &[&str] = &[
     "updater_check",
     "updater_download",
     "updater_install",
+    // ─── 系统通知（notify.rs）────────────────────────────────────────
+    // 任务收尾提醒；前端经 __GOURD_IPC__.notifyTaskFinished 调用，窗口未聚焦时才触发。
+    "notify_task_finished",
 ];
 
 fn main() {

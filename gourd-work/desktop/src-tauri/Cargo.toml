@@ -26,6 +26,11 @@ tauri-plugin-process = "2"
 # 版本与旧 Java/Tauri 壳一致锁 2.x；pubkey 编译进客户端用于校验清单里的
 # minisign signature，私钥只在发版流水线里（本仓库不产出、不保存）。
 tauri-plugin-updater = "2"
+# 系统通知（任务收尾提醒）：只走 Rust 侧 `app.notification().builder()..show()`，
+# 由 notify.rs 的 `notify_task_finished` 命令封装给前端（经 __GOURD_IPC__）。
+# 不引入 @tauri-apps/plugin-notification JS 包：UI 是 ES5 + 无打包器，桥接走命令即可。
+# 与其它插件一致锁 2.x。
+tauri-plugin-notification = "2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

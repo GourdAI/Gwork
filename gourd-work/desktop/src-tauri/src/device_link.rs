@@ -245,14 +245,25 @@ pub(crate) fn frame_envelope(session_id: &str, payload: serde_json::Value) -> se
 /// 内核在新建/改名/删除会话与项目注册表变化时，经 `*` 通道（会话无关订阅）广播。
 pub(crate) const SESSION_LIST_CHANGED: &str = "session_list_changed";
 
-/// `*` 通道的帧是否需要下发移动端。目前只有列表变更提示；`filer_change` 等
-/// 其余系统级广播移动端没有消费者，透传只会白耗手机流量与解析。
+/// 任务收尾通知帧的类型名（内核 `protocol::TASK_FINISHED`）。一次 run 到终态时经
+/// `*` 通道广播，移动端据此在后台/非当前会话时弹系统通知栏。
+/// 【为什么必须走这条通道】`done` 帧只发给订阅了该会话的客户端；手机不在该会话
+/// 页面时根本没订阅，这就是「任务完成后状态栏没有通知」的真因。
+pub(crate) const TASK_FINISHED: &str = "session_task_finished";
+
+/// `*` 通道的帧是否需要下发移动端。只有列表变更提示与任务收尾通知；`filer_change`
+/// 等其余系统级广播移动端没有消费者，透传只会白耗手机流量与解析。
 pub(crate) fn is_session_list_hint(payload: &serde_json::Value) -> bool {
-    payload.get("type").and_then(|t| t.as_str()) == Some(SESSION_LIST_CHANGED)
+    matches!(
+        payload.get("type").and_then(|t| t.as_str()),
+        Some(SESSION_LIST_CHANGED) | Some(TASK_FINISHED)
+    )
 }
 
 /// §3.5：列表变更提示帧的移动端信封。`sessionId` 可为空（项目注册表变化
 /// 不属于任何会话），移动端按 `type` 分发，不按 sessionId 订阅。
+/// 任务收尾通知帧复用同一信封：带 sessionId 但同样按 `type` 分发——移动端不
+/// 订阅该会话也要能收到，这正是它与 `done` 的区别。
 pub(crate) fn list_hint_envelope(payload: &serde_json::Value) -> serde_json::Value {
     let sid = payload.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
     frame_envelope(sid, payload.clone())
@@ -1454,17 +1465,21 @@ mod tests {
         assert_eq!(env["payload"], payload);
     }
 
-    /// §3.5 回归锁：`*` 通道只放行列表变更提示，其余系统级广播不下发。
+    /// §3.5 回归锁：`*` 通道只放行列表变更提示与任务收尾通知，其余系统级广播不下发。
     /// 用户报障「电脑新建任务，手机侧栏不刷新」的修复面就在这里——若把过滤
     /// 放宽成「所有无 sessionId 的帧都透传」，filer_change 会随每次保存
     /// 涌向手机；若收窄成只认 `reason` 某值，改名/删除就不触发刷新。
+    /// 「移动端任务完成后状态栏没有通知」的修复面也在这里：任务收尾帧带
+    /// sessionId，但移动端不订阅该会话——必须和列表提示一样按 type 放行。
     #[test]
     fn list_hint_filter_and_envelope() {
         let created = serde_json::json!({"type":"session_list_changed","reason":"created","sessionId":"work-1","createdAt":1});
         let project = serde_json::json!({"type":"session_list_changed","reason":"project","createdAt":2});
         let filer = serde_json::json!({"type":"filer_change","path":"src/a.rs","createdAt":3});
+        let finished = serde_json::json!({"type":"session_task_finished","sessionId":"work-1","runId":"run-1","status":"completed","title":"t","preview":"p","createdAt":4});
         assert!(is_session_list_hint(&created));
         assert!(is_session_list_hint(&project));
+        assert!(is_session_list_hint(&finished), "task_finished must reach mobile even without a session subscription");
         assert!(!is_session_list_hint(&filer), "filer_change must not reach mobile");
         // 信封沿用 frame 形态；项目变更无归属会话 → sessionId 为空串而不是 null
         // （移动端 handleEnvelope 对 sessionId 走 fieldString）。
@@ -1476,9 +1491,17 @@ mod tests {
         let env2 = list_hint_envelope(&project);
         assert_eq!(env2["sessionId"], "");
         assert_eq!(env2["payload"]["reason"], "project");
+        // 任务收尾帧原样透传：status/title/preview 一个不少，通知文案全靠它们。
+        let env3 = list_hint_envelope(&finished);
+        assert_eq!(env3["type"], "frame");
+        assert_eq!(env3["sessionId"], "work-1");
+        assert_eq!(env3["payload"]["status"], "completed");
+        assert_eq!(env3["payload"]["title"], "t");
+        assert_eq!(env3["payload"]["preview"], "p");
     }
 
-    /// 起一个假 `*` gate：先推一帧 filer_change（应被过滤），再推列表变更提示。
+    /// 起一个假 `*` gate：先推一帧 filer_change（应被过滤），再推列表变更提示，
+    /// 最后推一帧任务收尾通知（第二个合法透传类型）。
     async fn fake_star_gate() -> (String, tokio::task::JoinHandle<()>) {
         use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
         use axum::routing::get;
@@ -1494,6 +1517,11 @@ mod tests {
                     let _ = socket
                         .send(Message::Text(
                             r#"{"type":"session_list_changed","reason":"created","sessionId":"work-9f","createdAt":2}"#.into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(Message::Text(
+                            r#"{"type":"session_task_finished","sessionId":"work-9f","runId":"run-1","status":"hitl","title":"修复登录","preview":"","createdAt":3}"#.into(),
                         ))
                         .await;
                     while let Some(Ok(_)) = socket.recv().await {}
@@ -1527,6 +1555,17 @@ mod tests {
         assert_eq!(v["type"], "frame");
         assert_eq!(v["payload"]["type"], "session_list_changed", "filer_change must be filtered out");
         assert_eq!(v["sessionId"], "work-9f");
+        // 任务收尾通知紧随其后到达，且 status/title 原样可读。
+        let second = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .expect("task_finished timeout")
+            .expect("channel closed");
+        let v2: serde_json::Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(v2["type"], "frame");
+        assert_eq!(v2["payload"]["type"], "session_task_finished");
+        assert_eq!(v2["sessionId"], "work-9f");
+        assert_eq!(v2["payload"]["status"], "hitl");
+        assert_eq!(v2["payload"]["title"], "修复登录");
         // 之后不再有帧：filer_change 已被吃掉，不是排在后面。
         assert!(tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await.is_err());
         cancel.cancel();

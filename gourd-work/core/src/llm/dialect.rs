@@ -879,6 +879,10 @@ pub trait StreamParser: Send {
 struct ToolAccumulator {
     /// index → (id, name)
     calls: Vec<(String, String)>,
+    /// index → whether a `ToolCallStart` has already been emitted for the slot.
+    /// Only the OpenAI chat dialect synthesises starts on argument-only frames;
+    /// it is the one that needs the guard against double-announcing.
+    announced: Vec<bool>,
     usage: Option<UsageInfo>,
     finish_reason: Option<String>,
     done: bool,
@@ -889,6 +893,7 @@ impl ToolAccumulator {
         let i = index as usize;
         while self.calls.len() <= i {
             self.calls.push((String::new(), String::new()));
+            self.announced.push(false);
         }
         i
     }
@@ -1036,21 +1041,44 @@ impl StreamParser for OpenAiChatParser {
                 for tc in tcs {
                     let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
                     let slot = self.acc.slot(idx);
+                    // The first frame of a call normally carries `id` + `name`
+                    // and every later frame only `arguments`. Some OpenAI-compatible
+                    // gateways (observed live with `Aionly-glm-5.4`) send the first
+                    // argument chunk *before* — or without — a frame that carries the
+                    // name. The react loop keys argument accumulation on a prior
+                    // `ToolCallStart`, so without one the bytes are silently dropped
+                    // and the turn aborts as "arguments incomplete" with an empty
+                    // string. Announce the call on the first frame that carries
+                    // anything identifying (id, name or arguments), once per slot;
+                    // a name that arrives later is still patched into `calls[slot]`
+                    // and re-announced so react's `retain` keeps it.
                     if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
                         if !id.is_empty() {
                             self.acc.calls[slot].0 = id.to_string();
                         }
                     }
+                    let mut announce: Option<String> = None;
                     if let Some(f) = tc.get("function") {
                         if let Some(name) = f.get("name").and_then(|n| n.as_str()) {
-                            if !name.is_empty() {
+                            if !name.is_empty() && name != self.acc.calls[slot].1 {
                                 self.acc.calls[slot].1 = name.to_string();
-                                out.push(StreamEvent::ToolCallStart {
-                                    index: idx,
-                                    id: self.acc.calls[slot].0.clone(),
-                                    name: name.to_string(),
-                                });
+                                // A (re-)announcement with a real name.
+                                announce = Some(name.to_string());
                             }
+                        }
+                        if announce.is_none() && !self.acc.announced[slot] {
+                            // Nothing names this call yet, but a frame for this
+                            // slot arrived: create the react-side slot now so the
+                            // argument bytes that follow have somewhere to land.
+                            announce = Some(String::new());
+                        }
+                        if let Some(name) = announce.take() {
+                            self.acc.announced[slot] = true;
+                            out.push(StreamEvent::ToolCallStart {
+                                index: idx,
+                                id: self.acc.calls[slot].0.clone(),
+                                name,
+                            });
                         }
                         if let Some(args) = f.get("arguments").and_then(|a| a.as_str()) {
                             if !args.is_empty() {
@@ -2287,6 +2315,65 @@ mod tests {
             .filter_map(|e| match e { StreamEvent::ReasoningDelta(s) => Some(s.as_str()), _ => None })
             .collect();
         assert_eq!(reasoning, "thinking…");
+    }
+
+    /// 【2026-12 用户报障】Some OpenAI-compatible gateways stream the first
+    /// `arguments` chunk before (or without) a frame carrying `function.name`.
+    /// Before the fix the react loop dropped every argument byte that had no
+    /// prior `ToolCallStart`, so the call arrived as an empty string, failed the
+    /// JSON guard and aborted the whole turn as "arguments incomplete". The
+    /// parser must synthesise a start on the first frame for a slot, and must not
+    /// emit a second start for subsequent argument-only frames.
+    #[test]
+    fn openai_chat_arguments_before_name_still_get_a_start() {
+        let mut p = Dialect::OpenAiChat.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"arguments\":\"{\\\"pattern\\\":\"}}]}}]}",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ab\\\"}\"}}]}}]}",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+                "data: [DONE]",
+            ],
+        );
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![("call_1".to_string(), String::new())],
+            "exactly one synthesised start, carrying the id"
+        );
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e { StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()), _ => None })
+            .collect();
+        assert_eq!(args, "{\"pattern\":\"ab\"}");
+    }
+
+    /// A name that arrives *after* the first argument chunk must re-announce the
+    /// call with the real name, so the react loop's `retain` keeps it and the
+    /// tool actually executes under its own name.
+    #[test]
+    fn openai_chat_late_name_re_announces_the_call() {
+        let mut p = Dialect::OpenAiChat.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"arguments\":\"{}\"}}]}}]}",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"grep\"}}]}}]}",
+                "data: [DONE]",
+            ],
+        );
+        let names: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e { StreamEvent::ToolCallStart { name, .. } => Some(name.clone()), _ => None })
+            .collect();
+        assert_eq!(names, vec![String::new(), "grep".to_string()]);
     }
 
     /// A provider error delivered with HTTP 200 must surface as `Error`, not as a

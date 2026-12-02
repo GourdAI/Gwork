@@ -548,6 +548,22 @@ assert.ok(/checkSystemPermissionGranted/.test(speechAndroid),
 assert.ok(/doNotAskAgain/.test(speechAndroid) && /gotoSystemPermissionActivity/.test(speechAndroid),
 	'Android must surface doNotAskAgain and expose the settings jump');
 
+// 9-c2) 【授权后长按不识别 · 2026-12-01 荣耀 Magic9 真机】starting 只表示「权限弹窗期间占位」，
+// 引擎交给 Kotlin 前必须翻回 false——否则已授权快路径命中后 starting 恒 true，松手时
+// stopListening 误判为「弹窗期间松手」走 cancelListening 静默丢弃，永不 stop、永不出字。
+// 未授权路径（requestSystemPermission）不受影响 → 「首次授权能出字、之后再也不识别」是本缺陷指纹。
+const beginEngineBody = (speechAndroid.match(/const beginEngine = \(\): void => \{([\s\S]*?)\n\t\}/) || [])[1] || '';
+assert.ok(beginEngineBody.length > 0, 'beginEngine must exist in app-android/index.uts');
+assert.ok(/starting = false\s*\n\s*GworkSpeechSession\.start\(/.test(beginEngineBody),
+	'beginEngine must clear `starting` BEFORE handing the session to Kotlin (Kotlin `finished` guard takes over)');
+assert.ok(!/\n\t\t\tstarting = false\n\t\t\topts\.onResult/.test(beginEngineBody),
+	'`starting` must not be cleared from the terminal callbacks (too late: stopListening fires before onResult)');
+// 行为级：松手 stop 不得被 starting 拦成 cancel——starting 仅在 requestSystemPermission 分支置 true 后
+// 于 beginEngine 内清零；stopListening 的 starting 拦截必须保留（弹窗期间松手仍需静默放弃）
+const speechStopBody = (speechAndroid.match(/export function stopListening\(\): void \{([\s\S]*?)\n\}/) || [])[1] || '';
+assert.ok(/if \(starting\) \{\s*cancelListening\(\)/.test(speechStopBody),
+	'stopListening must still silently abandon a session that is stuck in the permission dialog');
+
 // 9-d) 三端接线：iOS/鸿蒙也导出 openPermissionSettings；接入层透出 permissionBlocked
 const speechIos = fs.readFileSync(path.join(__dirname, '..', 'uni_modules', 'gwork-speech', 'utssdk', 'app-ios', 'index.uts'), 'utf8');
 const speechHarmony = fs.readFileSync(path.join(__dirname, '..', 'uni_modules', 'gwork-speech', 'utssdk', 'app-harmony', 'index.uts'), 'utf8');
@@ -2113,6 +2129,21 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             'history replay must use a rounds-paginated loader (kernel coalesced projection)');
         assert.ok(/'&rounds=' \+ HISTORY_PAGE_ROUNDS/.test(hookSrc),
             'the rounds loader must send rounds=N (desktop app-history.js parity)');
+        // 【2026-11-30 回归锁 · 弱网首屏】移动端首屏轮数必须 ≤4：首屏 replay 响应体
+        // 是 UTS 同步 JSON.parse 的输入，弱网下传输+解析都是白屏时长。实测 rounds=10
+        // 响应 403KB → rounds=4 161KB。剩余轮次由 loadEarlierRounds 自动翻完，历史不丢。
+        // 这个值不能被「对齐 PC 的 10」改回去：PC 走本地直连，移动端走 WS 中转。
+        assert.ok(/const HISTORY_PAGE_ROUNDS: number = 4\b/.test(hookSrc),
+            'mobile first-page rounds must stay at 4 (weak-network first paint; PC keeps 10)');
+        // 翻页轮数与首屏分开：首屏小（白屏时长），翻页大（往返次数）。
+        // 若翻页也跟着缩到 4，45 轮会话从 5 页翻到 11 页，高延迟链路后台补全翻倍。
+        const earlierSlice = hookSrc.slice(hookSrc.indexOf('async function loadEarlierRounds'), hookSrc.indexOf('let earlierEpoch'));
+        assert.ok(/'&rounds=' \+ EARLIER_PAGE_ROUNDS\.toString\(\) \+ '&beforeSeq='/.test(earlierSlice),
+            'loadEarlierRounds must page with EARLIER_PAGE_ROUNDS (not the shrunken first-page constant)');
+        assert.ok(!earlierSlice.includes('HISTORY_PAGE_ROUNDS'),
+            'loadEarlierRounds must not reuse HISTORY_PAGE_ROUNDS');
+        assert.ok(/if \(earlierMore\.has\(id\)\) \{\s*\n\s*setTimeout\(/.test(hookSrc),
+            'remaining rounds after the first page must be auto-paged by loadEarlierRounds (first page shrink must not lose history)');
         // 【2026-11-25 回归锁】每个 replay 请求都必须带字节预算：中继把整个响应
         // 装进单个 WS res 帧（设备侧读上限 16MB），超限即断链降级。rounds 首页/
         // 更早轮/rounds=1 探针/After 补帧四处一个都不能漏。
@@ -2310,26 +2341,34 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(!/app-chat-bubble__pending/.test(b) && !/app-chat-bubble__spinner/.test(b)
             && !/t\('chat\.thinking'\)/.test(b) && !/<loading/.test(b),
             'the bouncing thinking indicator must stay retired (PC showThinking no-op parity)');
-        // e) 首帧前等待行：仅 processing 且零可见内容时渲染定高 22px 行，首帧即让位
-        assert.ok(/const showIdleSlot: ComputedRef<boolean>/.test(b)
-            && /msg\.status === 'processing'/.test(b)
-            && /msg\.text\.length === 0 && msg\.blocks\.length === 0 && msg\.summary\.length === 0/.test(b),
-            'the idle slot must appear only before the first visible content of a processing turn');
+        // e) 【2026-12-01 用户拍板 · 常驻】温馨提示行恒在本轮气泡底部：AI 消息只要还在 processing 就渲染
+        //    （发出即建、内容在其上方增长、不隐藏），done/stopped/error 即消失。
+        //    旧口径「首帧前才渲染（text/blocks/summary 全空）」在本地/快模型下一闪而过，已废。
+        assert.ok(/const showWaitTip: ComputedRef<boolean>/.test(b)
+            && /return msg\.role === 'ai' && msg\.status === 'processing'\s*\}\)/.test(b)
+            && !/showIdleSlot/.test(b) && !/showPollingTip/.test(b),
+            'the wait tip row must stay visible for the whole processing turn (bottom of bubble), not only before the first frame');
         // 【2026-11-27 发送即时反馈同步】定高空行升级为「状态点 + 温馨提示」（PC attachWaitTipRow 同口径）：
         // 文案池 chat.wait_tip_0~7 与 PC 词条同源同值、随机不重复、4s 轮换；行高恒 22px，
-        // 轮换只换文字不触发布局跳动；首帧到达（showIdleSlot=false）停表、卸载停表。
-        assert.ok(/v-if="showIdleSlot" class="app-chat-bubble__idle-slot"/.test(b)
+        // 轮换只换文字不触发布局跳动；离开 processing 停表、bgPolling 期间停表、卸载停表。
+        // 位置锁：行必须落在变更卡之后、degraded/页脚 meta 之前（气泡底部），不得回到 process 之前。
+        assert.ok(/v-if="showWaitTip" class="app-chat-bubble__idle-slot"/.test(b)
             && /&__idle-slot \{[\s\S]{0,80}height: 22px/.test(stylePart)
             && /&__idle-tip \{[\s\S]{0,200}white-space: nowrap/.test(stylePart),
-            'the idle slot must stay a fixed 22px single-line row (same height as a process row head, rotation must not change layout)');
+            'the wait tip must stay a fixed 22px single-line row (same height as a process row head, rotation must not change layout)');
+        const tipAt = b.indexOf('v-if="showWaitTip"');
+        assert.ok(tipAt > b.lastIndexOf('v-if="showProcess"')
+            && tipAt < b.indexOf('class="app-chat-bubble__degraded"'),
+            'the wait tip row must sit after the process blocks and before the footer (bubble bottom)');
         assert.ok(/const WAIT_TIP_COUNT: number = 8/.test(b)
             && /t\('chat\.wait_tip_' \+ idx\.toString\(\)\)/.test(b)
             && /if \(WAIT_TIP_COUNT > 1 && next === last\) return \(next \+ 1\) % WAIT_TIP_COUNT/.test(b)
             && /\}, 4000\)/.test(b),
             'wait tips must be drawn from chat.wait_tip_0~7, never repeating the previous one, rotated every 4s (PC pickWaitTipIndex parity)');
-        assert.ok(/watch\(showIdleSlot, \(idle: boolean\): void => \{[\s\S]{0,120}if \(!idle\) \{\s*stopWaitTip\(\)/.test(b)
+        assert.ok(/watch\(showWaitTip, \(on: boolean\): void => \{[\s\S]{0,80}if \(!on \|\| props\.message\.bgPolling\) \{\s*stopWaitTip\(\)/.test(b)
+            && /watch\(\(\): boolean => props\.message\.bgPolling, \(polling: boolean\): void => \{/.test(b)
             && /onUnmounted\(\(\): void => \{\s*stopWaitTip\(\)/.test(b),
-            'the wait-tip timer must stop on first frame and on unmount (no leaked interval)');
+            'the wait-tip timer must stop when the turn leaves processing, during bg_polling and on unmount (no leaked interval)');
         for (const lang of ['zh-Hans', 'zh-Hant', 'en', 'ja', 'de', 'el', 'es', 'fr', 'pt', 'ro', 'ru', 'vi']) {
             const loc = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', lang + '.json'), 'utf8'));
             const pool = [];
@@ -3577,6 +3616,162 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/max-height:\s*72px/.test(draftBlock) && !/max-height:\s*68px/.test(draftBlock),
             'center--draft max-height must be 72px (3 lines x 20px + 12px padding, matching :max-lines=3)');
         console.log('PASS  composer: single safe-area, 12px bottom gap, min-height center, explicit 20px line-height, centered mic/plus, 72px draft cap');
+    }
+
+    /* ===== 32) 任务收尾提醒（2026-12-01 用户报障「移动端任务完成后状态栏没有消息通知」→
+       三端在线通知）=====
+       真因：done 帧只发给**订阅了该会话**的客户端；手机退到后台/看别的会话时没订阅，done 到不了通知逻辑。
+       修复链：内核 run 终态广播 `session_task_finished`（"*" 通道，不占 seq、不落盘、不回放，取消不发）
+       → device_link 从 "*" 通道按 type 透传 → gwork-link 先于 sessionId 守卫分发 → task-notify.ts
+       在「App 在后台 / 不在看这个会话」时经 gwork-notify 插件（零 SDK，不用 uni-push）弹系统通知栏。
+       桌面/浏览器共用 app-task-notify.js 走同一帧。
+       锁 1：内核三条收尾路径（交互 cleanup / 无模型早退 / loop）都广播，且 Cancelled 不发；
+       锁 2：device_link "*" 通道过滤放行 task_finished；
+       锁 3：gwork-link 分发顺序；
+       锁 4：task-notify 的「前台 + 当前会话不弹」+ 按身份去重 + 拒绝后不再申请；
+       锁 5：权限声明与插件结构（Android POST_NOTIFICATIONS 随插件 manifest、iOS 无隐私键、鸿蒙无 ACL）；
+       锁 6：12 语言词条齐全。 */
+    {
+        const root32 = path.join(__dirname, '..', '..');
+        const proto32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'protocol', 'mod.rs'), 'utf8');
+        assert.ok(/pub const TASK_FINISHED: &str = "session_task_finished";/.test(proto32), 'protocol must name the task-finished frame type');
+        assert.ok(/pub fn task_finished_preview\(text: &str\) -> String/.test(proto32) && /TASK_FINISHED_PREVIEW_CHARS: usize = 80/.test(proto32),
+            'protocol must export the 80-char single-line preview helper');
+        const core32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        const helper32 = core32.slice(core32.indexOf('pub(crate) async fn broadcast_task_finished('), core32.indexOf('pub(crate) async fn broadcast_frame('));
+        assert.ok(/StopReason::Cancelled => return,/.test(helper32), 'user-initiated cancel must NOT raise a notification');
+        for (const s of ['Completed', 'SuspendedQuestion', 'SuspendedHitl', 'MaxTurns', 'Error']) {
+            assert.ok(helper32.includes('StopReason::' + s + ' =>'), 'broadcast_task_finished must map StopReason::' + s);
+        }
+        assert.ok(/broadcast_frame\(state, "\*", frame\)\.await;/.test(helper32), 'task-finished frame must go through the * channel');
+        assert.ok(/store_for\(state, session_id\)\.read_title\(session_id\)/.test(helper32), 'frame must carry the sidebar title (label.txt > title.txt > first USER)');
+        assert.equal((core32.match(/broadcast_task_finished\(&state, &session_id, &run_id, /g) || []).length, 2,
+            'mod.rs must broadcast from exactly two completion paths: interactive cleanup + no-model early return (loop_runner is the third)');
+        const cleanup32 = core32.slice(core32.indexOf('drop(fwd_handle);'), core32.indexOf('"run completed"'));
+        assert.ok(/unregister_running\(&state, &session_id\)\.await;\s*(?:\/\/[^\n]*\n\s*)*broadcast_task_finished\(/.test(cleanup32),
+            'interactive cleanup must broadcast AFTER unregister_running (running=false lands before the toast)');
+        const loop32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
+        assert.ok(/super::broadcast_task_finished\(&state, &session_id, &config\.run_id, &result\.stop_reason, &answer\)\.await;/.test(loop32),
+            'loop runner (scheduled tasks, almost always unattended) must broadcast too');
+        // device_link
+        const dl32 = fs.readFileSync(path.join(root32, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+        assert.ok(/pub\(crate\) const TASK_FINISHED: &str = "session_task_finished";/.test(dl32), 'device_link must name the task-finished frame type');
+        assert.ok(/Some\(SESSION_LIST_CHANGED\) \| Some\(TASK_FINISHED\)/.test(dl32),
+            'is_session_list_hint must relay task_finished from the * channel (mobile does not subscribe the session)');
+        // gwork-link 分发顺序
+        const link32 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-link.ts'), 'utf8');
+        const fe32 = link32.indexOf("if (kind === 'frame') {");
+        const tf32 = link32.indexOf("=== TASK_FINISHED)", fe32);
+        const sid32 = link32.indexOf('if (sessionId.length === 0) return', fe32);
+        const fh32 = link32.indexOf('frameHandlers.get(sessionId)', fe32);
+        assert.ok(fe32 >= 0 && tf32 > fe32 && tf32 < sid32 && tf32 < fh32,
+            'session_task_finished must be dispatched BEFORE the empty-sessionId guard and per-session handlers');
+        assert.ok(/export function onTaskFinished\(/.test(link32) && /export function offTaskFinished\(/.test(link32) && /export function parseTaskFinished\(/.test(link32),
+            'gwork-link must export onTaskFinished/offTaskFinished/parseTaskFinished');
+        // task-notify.ts 消费逻辑
+        const tn32 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'task-notify.ts'), 'utf8');
+        assert.ok(/const viewingThis = frame\.sessionId\.length > 0 && frame\.sessionId === activeId\s*return !\(viewingThis && foreground\)/.test(tn32),
+            'must NOT notify when the user is viewing this very session with the app in the foreground');
+        assert.ok(/const key = frame\.sessionId \+ '\\u0001' \+ frame\.runId \+ '\\u0001' \+ frame\.status/.test(tn32),
+            'dedupe must key on (sessionId, runId, status), not on time (parallel sessions finish in the same ms)');
+        assert.ok(/if \(permissionDenied\) return/.test(tn32) && /if \(after != 'granted'\) \{\s*[\s\S]*?permissionDenied = true/.test(tn32),
+            'once the user denies, never ask again (three platforms would not re-prompt anyway)');
+        // codereview 修复：unsupported 不再每条收尾都白调原生；showNotify 的 fail 必须被消费（permission → 置位）
+        assert.ok(/status == 'denied' \|\| status == 'unsupported'\) \{\s*[\s\S]*?permissionDenied = true/.test(tn32),
+            'unsupported platform must also short-circuit permanently');
+        assert.ok(/fail: \(err: NotifyError\) => \{[\s\S]*?err\.code == 'permission'\) permissionDenied = true/.test(tn32),
+            'deliver must consume showNotify.fail and stop retrying on a permission error');
+        const tnCode32 = stripComments(tn32);
+        assert.ok(/import \{ isNotifyEnabled, requestNotifyPermission, showNotify/.test(tnCode32) && !/createPushMessage|createPushNotification/.test(tnCode32),
+            'must use the zero-SDK gwork-notify plugin, not uni-push (createPushMessage drags in the Getui SDK)');
+        assert.ok(/if \(status == 'completed'\) return preview\.length > 0 \? preview : t\('task_notify\.body_completed'\)/.test(tn32)
+            && /if \(status == 'error' && preview\.length > 0\) return preview/.test(tn32),
+            'completed → preview, error → error text, suspended → fixed guidance copy');
+        const hook32 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        assert.ok(/installTaskNotify\(\(\): string => activeConvId\.value\)/.test(hook32), 'useConversations.ensureWatchers must install the task-finished subscriber');
+        const app32 = fs.readFileSync(path.join(__dirname, '..', 'App.uvue'), 'utf8');
+        assert.ok(/onAppShow\(\(\) => \{[\s\S]*?setAppForeground\(true\)/.test(app32) && /onAppHide\(\(\) => \{[\s\S]*?setAppForeground\(false\)/.test(app32),
+            'App.uvue must feed foreground state from onAppShow/onAppHide');
+        // 插件结构 + 权限
+        const plug32 = path.join(__dirname, '..', 'uni_modules', 'gwork-notify', 'utssdk');
+        const am32 = fs.readFileSync(path.join(plug32, 'app-android', 'AndroidManifest.xml'), 'utf8');
+        assert.ok(/android\.permission\.POST_NOTIFICATIONS/.test(am32),
+            'POST_NOTIFICATIONS must ship in the plugin manifest (host manifest.json permission placement silently dropped it before — gwork-speech lesson)');
+        const and32 = fs.readFileSync(path.join(plug32, 'app-android', 'index.uts'), 'utf8');
+        assert.ok(/requestSystemPermission\(activity, \['android\.permission\.POST_NOTIFICATIONS'\]/.test(and32), 'Android must request POST_NOTIFICATIONS at runtime');
+        assert.ok(/new NotificationChannel\(CHANNEL_ID, CHANNEL_NAME, NotificationManager\.IMPORTANCE_HIGH\)/.test(and32),
+            'Android channel must be IMPORTANCE_HIGH (DEFAULT only lands in the shade, no banner)');
+        assert.ok(/return Build\.VERSION\.SDK_INT < 33 \? 'granted' : 'notDetermined';?/.test(and32),
+            'Android: not-yet-granted must read as notDetermined, not denied (else the first toast is skipped forever)');
+        const ios32 = fs.readFileSync(path.join(plug32, 'app-ios', 'index.uts'), 'utf8');
+        assert.ok(/UNUserNotificationCenter|GworkNotifyEngine/.test(ios32) && fs.existsSync(path.join(plug32, 'app-ios', 'GworkNotifyEngine.swift')),
+            'iOS must go through UNUserNotificationCenter (Swift engine)');
+        const hm32 = fs.readFileSync(path.join(plug32, 'app-harmony', 'index.uts'), 'utf8');
+        assert.ok(/notificationManager\.requestEnableNotification\(ctx\)/.test(hm32) && /SlotType\.SOCIAL_COMMUNICATION/.test(hm32),
+            'Harmony must requestEnableNotification + a banner-capable slot type');
+        const pkg32 = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'uni_modules', 'gwork-notify', 'package.json'), 'utf8'));
+        const client32 = pkg32.uni_modules.platforms.client['uni-app-x'];
+        assert.ok(client32.app.android === '√' && client32.app.ios === '√' && client32.app.harmony === '√' && client32.web.chrome === 'x',
+            'package.json must declare app-only support (android/ios/harmony √, web x)');
+        // 12 语言词条
+        for (const f of fs.readdirSync(path.join(__dirname, '..', 'locale')).filter((f) => f.endsWith('.json'))) {
+            const pack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', f), 'utf8'));
+            for (const k of ['completed', 'question', 'hitl', 'max_turns', 'error', 'untitled', 'body_completed', 'body_question', 'body_hitl', 'body_max_turns', 'body_error']) {
+                assert.equal(typeof pack['task_notify.' + k], 'string', f + ': task_notify.' + k);
+            }
+        }
+        // 桌面/浏览器端共用入口
+        const dn32 = fs.readFileSync(path.join(root32, 'gourd-work', 'desktop', 'ui', 'js', 'app-task-notify.js'), 'utf8');
+        assert.ok(/var viewingThis = \(sid && typeof activeSessionId !== 'undefined' && activeSessionId === sid\);\s*if \(viewingThis && !isBackground\(\)\) return;/.test(dn32),
+            'desktop/web: viewing this session + focused → no notification');
+        assert.ok(/if \(!desktopNotify\(title, body, sid\)\) browserNotify\(title, body\);/.test(dn32), 'desktop bridge first, browser Notification as fallback');
+        const st32 = fs.readFileSync(path.join(root32, 'gourd-work', 'desktop', 'ui', 'js', 'app-streaming.js'), 'utf8');
+        const disp32 = st32.slice(st32.indexOf('function dispatchGateChunk(chunk) {'));
+        const br32 = disp32.indexOf("chunk.type === 'session_task_finished'");
+        assert.ok(br32 > 0 && br32 < disp32.indexOf("if (!sid) return; // 无 sessionId 的消息丢弃"), 'desktop dispatchGateChunk must consume task_finished before the sessionId guard');
+        console.log('PASS  task-finished-notify(three-tier): kernel broadcasts session_task_finished on completed/question/hitl/max_turns/error (not cancel) via the * channel from all 3 exit paths, device_link relays it, gwork-link dispatches before per-session handlers, mobile task-notify (gwork-notify zero-SDK plugin, POST_NOTIFICATIONS runtime) + desktop/web app-task-notify.js raise a system notification only when backgrounded or viewing another session, identity-deduped, ask-once');
+    }
+    /* ---------------- 33) 【2026-12-01 用户报障「换绑第一步一直网络异常」+「未绑邮箱第一步写验证当前邮箱」】 ----------------
+     * 真因 A：gworkVerifyForEmailBind 的 /api/verify 请求体含嵌套对象字面量 context:{provider,email}
+     *   （全仓唯一一处）。UTS→Kotlin 下落成 UTSJSONObject 异常形态，uni.request 序列化抛异常走 fail，
+     *   用户看到「网络异常」，服务端根本没收到请求（curl 实测可达）。锁：必须走 postJson + JSON.stringify，
+     *   且禁止再出现 `context: {` 这种 Record 内嵌匿名对象字面量的请求体写法。
+     * 真因 B：未绑邮箱账号第一步文案「验证当前邮箱」与真实流程不符（第一步只输新邮箱+验登录密码）。
+     *   锁：页面按 isBound 切 step1Bind/titleBind/submitBind/hintOldBind，未绑隐藏当前邮箱行。
+     * 附带：后台 writeSecurityOperationError 的固定 code 必须 12 语言有映射，失败不再上屏英文原文。 */
+    {
+        const authSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-auth.ts'), 'utf8');
+        const verifyFn = authSrc.slice(authSrc.indexOf('export async function gworkVerifyForEmailBind('), authSrc.indexOf('export async function gworkEmailBindStart('));
+        assert.ok(verifyFn.includes("gworkRequest.postJson<ApiBody>('/api/verify'"), 'email-bind: /api/verify must go through postJson (pre-serialized string body)');
+        assert.ok(/const body: string = JSON\.stringify\(payload\)/.test(verifyFn), 'email-bind: payload must be JSON.stringify-ed before sending');
+        assert.ok(!/context:\s*\{/.test(verifyFn), 'email-bind: no nested object literal inside Record body (UTS serialization throws → uni.request fail → fake "network error")');
+        // 全仓 gwork-auth.ts 任何请求体都不允许 Record 内嵌匿名对象字面量
+        const postBodies = authSrc.match(/gworkRequest\.(post|put)<ApiBody>\('[^']+',\s*\{[^}]*\{[^}]*\}[^}]*\}/g) || [];
+        assert.equal(postBodies.length, 0, 'gwork-auth.ts: nested object literal in request body is forbidden (use postJson + JSON.stringify): ' + postBodies.join(' | '));
+        const reqSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-request.ts'), 'utf8');
+        assert.ok(/postJson:\s*async <T>\(path: string, rawBody: string/.test(reqSrc), 'gwork-request.ts must expose postJson(path, rawBody)');
+        assert.ok(/header\['Content-Type'\] = 'application\/json'/.test(reqSrc), 'postJson must set Content-Type application/json (string body is sent as-is)');
+        // 错误码映射：后台 secure_verification.go writeSecurityOperationError 的固定 code
+        for (const code of ['SECURITY_VERIFICATION_FAILED', 'SECURITY_PROOF_INVALID', 'AUTH_FLOW_INVALID', 'EMAIL_ALREADY_TAKEN', 'EMAIL_BINDING_CODE_INVALID', 'EMAIL_BINDING_RESEND_WAIT', 'EMAIL_BINDING_DELIVERY_FAILED', 'ACCOUNT_SECURITY_STATE_CHANGED']) {
+            assert.ok(reqSrc.includes("'" + code + "': '"), 'gwork-request.ts: missing i18n mapping for server code ' + code);
+        }
+        // 页面语义：未绑邮箱 → 绑定语义 + 隐藏当前邮箱行
+        const page = fs.readFileSync(path.join(__dirname, '..', 'pages', 'rebind-email', 'index.uvue'), 'utf8');
+        assert.ok(/const isBound: ComputedRef<boolean> = computed<boolean>\(/.test(page), 'rebind page: isBound computed must exist');
+        for (const k of ['rebind.titleBind', 'rebind.step1Bind', 'rebind.step2Bind', 'rebind.submitBind', 'rebind.hintOldBind', 'rebind.newEmailBind', 'rebind.emailPlaceholderBind']) {
+            assert.ok(page.includes("t('" + k + "')"), 'rebind page: must use ' + k);
+        }
+        assert.ok(/<template v-if="isBound">[\s\S]*?rebind\.curEmail[\s\S]*?<\/template>/.test(page), 'rebind page: current-email row must be wrapped in v-if="isBound"');
+        assert.ok(!/email\.length > 0 \? email : t\('rebind\.noEmail'\)/.test(page), 'rebind page: "未绑定邮箱" placeholder row must be gone (hidden, not shown)');
+        // 12 语言词条齐
+        for (const f of fs.readdirSync(path.join(__dirname, '..', 'locale')).filter((f) => f.endsWith('.json'))) {
+            const pack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', f), 'utf8'));
+            for (const k of ['rebind.titleBind', 'rebind.step1Bind', 'rebind.step2Bind', 'rebind.submitBind', 'rebind.hintOldBind', 'rebind.newEmailBind', 'rebind.emailPlaceholderBind',
+                'gwork.errVerifyFailed', 'gwork.errProofInvalid', 'gwork.errFlowInvalid', 'gwork.errEmailRejected', 'gwork.errEmailTaken', 'gwork.errBindLocked', 'gwork.errResendWait', 'gwork.errDeliveryFailed', 'gwork.errStateChanged', 'gwork.errVerifyLocked', 'gwork.errVerifyUnavailable']) {
+                assert.equal(typeof pack[k], 'string', f + ': ' + k);
+            }
+        }
+        console.log('PASS  email-bind(mobile): /api/verify nested-literal body → postJson(JSON.stringify) (UTS fail → fake network error root cause); rebind page switches bind/rebind semantics by isBound, hides current-email row when unbound; 18 server error codes + 7 bind-semantics keys × 12 langs');
     }
     console.log('ALL MOBILE CHECKS PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });

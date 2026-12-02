@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 契约测试：发送即时反馈（2026-11-27 用户拍板，WorkBuddy / Qoder 式）。
  *
  * 用户原话：「发送消息后会有一段空白时间，首字响应慢会等更久才展示助手头像、AI 消息…
@@ -88,6 +88,8 @@ function make$() {
             0: el, length: el ? 1 : 0,
             remove() { if (el && el.remove) el.remove(); return w; },
             addClass(c) { if (el && el.classList) c.split(/\s+/).forEach(x => x && el.classList.add(x)); return w; },
+            removeClass(c) { if (el && el.classList) c.split(/\s+/).forEach(x => x && el.classList.remove(x)); return w; },
+            hasClass(c) { return !!(el && el.classList && el.classList.contains(c)); },
             html(h) { if (el) el._html = h; return w; },
             append(c) { if (el && el.appendChild) el.appendChild(c && c[0] !== undefined ? c[0] : c); return w; },
             first() { return w; },
@@ -191,18 +193,23 @@ test('★ A2 随机不重复：pickWaitTipIndex 撞到上一条必换', () => {
     }
 });
 
-test('★ B 首帧到达：removeThinking 只隐藏 + 停表，不移除、可幂等重入', () => {
+test('★ B 首帧到达：removeThinking 不隐藏不停表——提示行整轮常驻，轮换继续（2026-12-01 用户拍板 WorkBuddy 式）', () => {
     const t = buildSandbox();
     t.api.showThinking(t.sess);
     const row = t.sess.thinkingEl;
     const timer = t.timers.intervals[0];
-    t.api.removeThinking(t.sess);
-    assert.ok(row.classList.contains('wait-done'), '首帧到达挂隐藏类');
+    t.api.removeThinking(t.sess);   // 首帧（每个非被动帧都会调）
+    assert.ok(!row.classList.contains('wait-done'), '首帧不得隐藏：行常驻到任务结束');
     assert.ok(row.parentNode, '不得整行移除（收尾统一 purge）');
-    assert.strictEqual(t.sess.thinkingTimerId, null, '轮换必须停');
-    assert.ok(t.timers.cleared.includes(timer), 'clearInterval 必须真调');
+    assert.strictEqual(t.sess.thinkingEl, row, '行引用保留');
+    assert.strictEqual(t.sess.thinkingTimerId, timer, '轮换不得停（整轮持续换文案）');
+    assert.ok(!t.timers.cleared.includes(timer));
     t.api.removeThinking(t.sess);   // 幂等
-    assert.ok(row.classList.contains('wait-done'));
+    assert.strictEqual(t.sess.thinkingTimerId, timer);
+    /* 历史残留（旧版本写脏的 .wait-done）必须被摘掉 */
+    row.classList.add('wait-done');
+    t.api.removeThinking(t.sess);
+    assert.ok(!row.classList.contains('wait-done'), '残留 wait-done 必须清理');
 });
 
 test('★ C 收尾：purgeThinking 整行移除 + 停表 + 清引用（幂等）', () => {
@@ -241,10 +248,11 @@ test('★ E 轮换只换文字：tick 改 textContent、不置底、不重建行
     assert.ok(!label.classList.contains('tip-fading'), '淡入恢复');
     assert.strictEqual(t.sess.thinkingEl, row, '不得重建行');
     assert.equal(t.scrolls.length, scrollsBefore, '轮换不得置底（跳动源）');
-    /* 已隐藏后 tick 自杀停表（P3：清自己的 id，且不误清 sess 上他人的表） */
-    t.api.removeThinking(t.sess);
+    /* 行被 purge 后 tick 自杀停表（P3：清自己的 id，且不误清 sess 上他人的表）；
+       常驻改造后「隐藏」不再是退出条件，退出只看行是否还在文档里 */
+    t.api.purgeThinking(t.sess);
     t.timers.intervals[0].fn();
-    assert.ok(t.timers.cleared.length >= 2, '隐藏后 tick 必须自行停表');
+    assert.ok(t.timers.cleared.length >= 2, '行移除后 tick 必须自行停表');
 });
 
 test('★ E2 跨行竞态：旧行被 purge、新行已建表后，旧 tick 不得清掉新行的定时器', () => {
@@ -350,4 +358,46 @@ test('★ J 单一路径唯一建行：sendMessage / sendCommandSilent 不得自
     const grouped = extractFn(stream, 'sendWithFormDataGrouped');
     assert.match(grouped, /resetStreamState\(sess\);\s*showThinking\(sess\);/, '统一入口必须恰好建一次（reset 紧邻 showThinking）');
     assert.equal((grouped.match(/showThinking\(sess\)/g) || []).length, 1, '统一入口只能调一次 showThinking');
+});
+test('★ K 常驻到收尾：首帧后行仍在、轮换继续；finishStream 路径 purgeThinking 才整行移除', () => {
+    const t = buildSandbox();
+    t.api.showThinking(t.sess);
+    const row = t.sess.thinkingEl;
+    /* 模拟整轮多个非被动帧（reason / action / text …）反复调 removeThinking */
+    for (let i = 0; i < 20; i++) t.api.removeThinking(t.sess);
+    assert.ok(row.parentNode && !row.classList.contains('wait-done'), '整轮常驻可见');
+    assert.ok(t.sess.thinkingTimerId, '轮换表仍在');
+    /* 收尾：finishStream / resetStreamState 调 purgeThinking → 整行移除、停表 */
+    t.api.purgeThinking(t.sess);
+    assert.strictEqual(row.parentNode, null, '任务结束整行移除');
+    assert.strictEqual(t.sess.thinkingEl, null);
+    assert.strictEqual(t.sess.thinkingTimerId, null);
+});
+
+test('★ K2 收尾接线：finishStream / resetStreamState 必须在流结束后 purgeThinking（否则行永久残留）', () => {
+    const stream = read(path.join(UI, 'js', 'app-streaming.js'));
+    const fin = extractFn(stream, 'finishStream');
+    assert.match(fin, /purgeThinking\(sess\)/, 'finishStream purge');
+    assert.match(extractFn(read(path.join(UI, 'js', 'app-base.js')), 'resetStreamState'), /purgeThinking\(sess\)/, 'resetStreamState purge');
+    /* 源码锁：removeThinking 不得再挂 .wait-done / 清轮换表（否则又变回秒隐） */
+    const rm = extractFn(msgJs, 'removeThinking');
+    assert.ok(!/addClass\('wait-done'\)/.test(rm), 'removeThinking 不得隐藏');
+    assert.ok(!/thinkingTimerId\s*=\s*null/.test(rm), 'removeThinking 不得停轮换');
+});
+
+test('★ L 提示行垫底 + insertBeforeActions 以它为锚：新内容落在其上方，不切断批次邻接', () => {
+    /* 用户报障截图：一轮中间没正文，却被拆成「思考 1 次」+「执行工具 N 次」两组。
+       真因：提示行夹在成员之间 → noteProcessInsert 邻接校验把批次切断开新盖子。
+       契约：① attachWaitTipRow 恒插在页脚之前；② insertBeforeActions 以本气泡内的提示行为锚。 */
+    const t = buildSandbox();
+    t.api.showThinking(t.sess);
+    const kids = t.bubbleHolder.bubble.children;
+    const iRow = kids.indexOf(t.sess.thinkingEl);
+    const iMeta = kids.indexOf(t.bubbleHolder.bubble.children.find(c => c.classList.contains('msg-meta-row')));
+    assert.ok(iRow >= 0 && iMeta >= 0 && iRow < iMeta, '提示行在页脚之前');
+    const at = extractFn(msgJs, 'attachWaitTipRow');
+    assert.match(at, /insertBefore\(row,\s*footer\)/, '锚点 = 页脚之前');
+    assert.ok(!/md\.nextSibling/.test(at), '不得再以 md0 为锚');
+    const ins = extractFn(msgJs, 'insertBeforeActions');
+    assert.match(ins, /waitRow\.parentNode === bubble\)\s*refNode = waitRow/, '内容以提示行为锚（落在其上方）');
 });

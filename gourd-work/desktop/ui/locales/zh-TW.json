@@ -1067,6 +1067,8 @@
     "bg_task_kill": "終止",
     "wait_tip_polling": "正在讀取任務輸出",
     "bg_task_close": "收起",
+    "bg_task_killing": "終止中…",
+    "bg_task_failed": "失敗",
     "args_streaming": "產生參數中 · {size}",
     "rerun": "重新執行",
     "continue_run": "繼續執行",
@@ -1544,5 +1546,18 @@
     "err_unauthorized": "登入憑證無效，請重新登入",
     "err_internal": "登入服務暫時無法使用，請稍後再試",
     "err_session_limit": "登入裝置數已達上限，已自動釋放最久未使用的登入；若仍無法登入，請至網頁端「安全 - 登入裝置」中登出其他裝置"
+  },
+  "task_notify": {
+    "completed": "任務已完成",
+    "question": "等你回答",
+    "hitl": "等待審批",
+    "max_turns": "已達輪次上限",
+    "error": "任務出錯",
+    "untitled": "未命名任務",
+    "body_completed": "點擊查看回覆",
+    "body_question": "任務暫停，等待你的回答後繼續",
+    "body_hitl": "任務暫停，等待你批准操作後繼續",
+    "body_max_turns": "任務因達到最大輪次而停止，可繼續追問",
+    "body_error": "任務因錯誤中止，開啟對話查看詳情"
   }
 }

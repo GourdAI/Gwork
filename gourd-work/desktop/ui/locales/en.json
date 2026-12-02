@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Terminate",
     "wait_tip_polling": "Reading task output",
     "bg_task_close": "Collapse",
+    "bg_task_killing": "Terminating…",
+    "bg_task_failed": "Failed",
     "args_streaming": "Generating arguments · {size}",
     "rerun": "Re-run",
     "continue_run": "Continue",
@@ -1544,5 +1546,18 @@
     "err_unauthorized": "Your sign-in credential is invalid. Please sign in again.",
     "err_internal": "The sign-in service is temporarily unavailable. Please try again later.",
     "err_session_limit": "You have reached the sign-in limit for this account. The least recently used sign-in was released automatically. If you still cannot sign in, open Security > Login sessions in the web console and sign out other devices."
+  },
+  "task_notify": {
+    "completed": "Task finished",
+    "question": "Needs your answer",
+    "hitl": "Awaiting approval",
+    "max_turns": "Turn limit reached",
+    "error": "Task failed",
+    "untitled": "Untitled task",
+    "body_completed": "Click to view the reply",
+    "body_question": "Paused — answer the question to continue",
+    "body_hitl": "Paused — approve the action to continue",
+    "body_max_turns": "Stopped after reaching the turn limit; you can follow up",
+    "body_error": "Stopped by an error; open the session for details"
   }
 }

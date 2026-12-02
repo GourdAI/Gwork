@@ -256,3 +256,20 @@ declare module '@/utils/markdown-parse.uts' {
 declare module '@/uni_modules/rice-ui' {
 	export function setTheme(mode: string): void
 }
+
+/** gwork-notify 插件（系统通知栏本地通知，三端 .uts 实现；tsc 不解析 .uts）。
+ *  签名须与 uni_modules/gwork-notify/utssdk/interface.uts 一致。 */
+declare module '@/uni_modules/gwork-notify' {
+	export type NotifyPermission = 'granted' | 'denied' | 'notDetermined' | 'unsupported'
+	export type NotifyShowResult = { id: number }
+	export type NotifyError = { code: 'permission' | 'unsupported' | 'unknown'; detail: string }
+	export type NotifyShowOptions = {
+		title: string
+		content: string
+		success?: (res: NotifyShowResult) => void
+		fail?: (err: NotifyError) => void
+	}
+	export function isNotifyEnabled(): NotifyPermission
+	export function requestNotifyPermission(): Promise<NotifyPermission>
+	export function showNotify(options: NotifyShowOptions): void
+}

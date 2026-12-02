@@ -1067,6 +1067,8 @@
     "bg_task_kill": "Oprește",
     "wait_tip_polling": "Se citește rezultatul sarcinii",
     "bg_task_close": "Restrânge",
+    "bg_task_killing": "Se încheie…",
+    "bg_task_failed": "Eșuat",
     "args_streaming": "Se generează argumentele · {size}",
     "rerun": "Relansare",
     "continue_run": "Continuare execuție",
@@ -1544,5 +1546,18 @@
     "err_unauthorized": "Datele tale de autentificare sunt invalide. Autentifică-te din nou.",
     "err_internal": "Serviciul de autentificare este temporar indisponibil. Încearcă din nou mai târziu.",
     "err_session_limit": "Ai atins limita de sesiuni de autentificare active. Cea mai puțin folosită sesiune a fost eliberată automat. Dacă tot nu te poți autentifica, deschide în consola web Securitate > Sesiuni de autentificare și deconectează celelalte dispozitive."
+  },
+  "task_notify": {
+    "completed": "Sarcină încheiată",
+    "question": "Necesită răspunsul tău",
+    "hitl": "Așteaptă aprobarea",
+    "max_turns": "Limita de runde atinsă",
+    "error": "Sarcina a eșuat",
+    "untitled": "Sarcină fără titlu",
+    "body_completed": "Faceți clic pentru a vedea răspunsul",
+    "body_question": "În pauză — răspundeți pentru a continua",
+    "body_hitl": "În pauză — aprobați acțiunea pentru a continua",
+    "body_max_turns": "Oprită la limita de runde; puteți continua cu o întrebare",
+    "body_error": "Oprită din cauza unei erori; deschideți sesiunea pentru detalii"
   }
 }

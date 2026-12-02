@@ -259,6 +259,10 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     let goal_achieved = answer.contains("[GOAL_ACHIEVED]");
     state.loop_scheduler.record_result(&task_id, &answer, goal_achieved).await;
 
+    // 任务收尾通知：定时任务几乎总是「用户没在看」时跑完的，这正是系统通知
+    // 最大的价值场景。与交互 run 同一帧、同一口径（见 broadcast_task_finished）。
+    super::broadcast_task_finished(&state, &session_id, &config.run_id, &result.stop_reason, &answer).await;
+
     // Optional channel notification
     if let Some(channel) = &task.channel_notify {
         let notify_text = format!("[Loop] {}\n{}", task.name.as_deref().unwrap_or(&task_id), answer.chars().take(1000).collect::<String>());

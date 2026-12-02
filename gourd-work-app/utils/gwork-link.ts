@@ -40,9 +40,22 @@ export type ResumedHandler = () => void
 /** 会话列表变更提示（契约 §3.5）：reason = created | renamed | deleted | project。
  *  只提示「列表变了」，内容由订阅方自己重拉；不按 sessionId 订阅。 */
 export type ListChangedHandler = (reason: string) => void
+/** 任务收尾通知帧（契约 §3.5 同通道）：一次 run 到终态时内核经「*」通道广播一次，
+ *  带 sessionId / runId / status（completed|question|hitl|max_turns|error）/ title / preview。
+ *  不按 sessionId 订阅——手机不在该会话页面也要能收到，这正是它与 done 帧的区别。 */
+export type TaskFinishedHandler = (frame: TaskFinishedFrame) => void
+export type TaskFinishedFrame = {
+	sessionId: string
+	runId: string
+	status: string
+	title: string
+	preview: string
+}
 
 /** 内核列表变更提示帧类型名（与 desktop device_link SESSION_LIST_CHANGED 同值） */
 const SESSION_LIST_CHANGED: string = 'session_list_changed'
+/** 内核任务收尾通知帧类型名（与 desktop device_link TASK_FINISHED 同值） */
+const TASK_FINISHED: string = 'session_task_finished'
 
 type PendingEntry = {
 	resolve: (body: ApiBody) => void
@@ -128,6 +141,7 @@ const frameHandlers: Map<string, FrameHandler> = new Map<string, FrameHandler>()
 const offlineHandlers: Set<OfflineHandler> = new Set<OfflineHandler>()
 const resumedHandlers: Set<ResumedHandler> = new Set<ResumedHandler>()
 const listChangedHandlers: Set<ListChangedHandler> = new Set<ListChangedHandler>()
+const taskFinishedHandlers: Set<TaskFinishedHandler> = new Set<TaskFinishedHandler>()
 
 function t(key: string): string {
 	return i18n.global.t(key)
@@ -206,6 +220,35 @@ export function offSessionListChanged(handler: ListChangedHandler): void {
 function notifyListChanged(reason: string): void {
 	listChangedHandlers.forEach((handler: ListChangedHandler): void => {
 		handler(reason)
+	})
+}
+
+/** 订阅任务收尾通知（契约 §3.5 同通道）。桌面 device_link 从内核「*」通道透传，
+ *  App 层据此在后台/非当前会话时弹系统通知栏（utils/task-notify.ts）。 */
+export function onTaskFinished(handler: TaskFinishedHandler): void {
+	taskFinishedHandlers.add(handler)
+}
+
+export function offTaskFinished(handler: TaskFinishedHandler): void {
+	taskFinishedHandlers.delete(handler)
+}
+
+/** 纯函数：从帧原文提取通知所需字段（字段类型不稳定，一律 fieldString 判型）。
+ *  preview 缺失/非字符串回落空串，调用方按 status 决定用不用它。 */
+export function parseTaskFinished(frame: ApiBody): TaskFinishedFrame {
+	return {
+		sessionId: fieldString(frame, 'sessionId'),
+		runId: fieldString(frame, 'runId'),
+		status: fieldString(frame, 'status'),
+		title: fieldString(frame, 'title'),
+		preview: fieldString(frame, 'preview')
+	}
+}
+
+function notifyTaskFinished(frame: ApiBody): void {
+	const parsed: TaskFinishedFrame = parseTaskFinished(frame)
+	taskFinishedHandlers.forEach((handler: TaskFinishedHandler): void => {
+		handler(parsed)
 	})
 }
 
@@ -410,6 +453,13 @@ function handleEnvelope(text: string): void {
 		// 走 frameHandlers 会查不到处理器而静默丢弃——这正是「电脑新建任务手机侧栏不刷新」的旧症状。
 		if (fieldString(payload as ApiBody, 'type') === SESSION_LIST_CHANGED) {
 			notifyListChanged(fieldString(payload as ApiBody, 'reason'))
+			return
+		}
+		// §3.5 任务收尾通知：同样不按 sessionId 订阅。手机不在该会话页面时没有订阅它，
+		// done 帧根本到不了——「任务完成后状态栏没有通知」的真因。此处先于会话帧分发，
+		// 否则 frameHandlers 查不到处理器而静默丢弃。
+		if (fieldString(payload as ApiBody, 'type') === TASK_FINISHED) {
+			notifyTaskFinished(payload as ApiBody)
 			return
 		}
 		if (sessionId.length === 0) return

@@ -13,7 +13,7 @@
  * 本实例不用工厂的 token 注入（access token 由 gwork-auth.ts 管理并在临期时
  * 先 refresh），故不配 tokenKey。
  */
-import { createApiClient, ApiError, type ApiBody, type ApiClient, type ApiRequestOptions, type ApiResponse, type ResponseVerdict } from '@/utils/request.ts'
+import { createApiClient, ApiError, type ApiBody, type ApiClient, type ApiRequestBody, type ApiRequestOptions, type ApiResponse, type ResponseVerdict } from '@/utils/request.ts'
 import { i18n } from '@/locale/i18n.ts'
 import { GWORK_BASES, GWORK_REQUEST_TIMEOUT, originOf } from '@/config/gwork-config.ts'
 
@@ -71,7 +71,24 @@ const AUTH_ERROR_I18N_KEYS: Record<string, string> = {
 	'AUTH_TOKEN_EXPIRED': 'gwork.errTokenExpired',
 	'AUTH_SESSION_REVOKED': 'gwork.errSessionRevoked',
 	'AUTH_UNAUTHORIZED': 'gwork.errUnauthorized',
-	'AUTH_INTERNAL_ERROR': 'gwork.errInternal'
+	'AUTH_INTERNAL_ERROR': 'gwork.errInternal',
+	// 邮箱换绑/安全验证（后台 writeSecurityOperationError 固定 code，HTTP 200/400/403/409 + success:false）
+	'SECURITY_VERIFICATION_FAILED': 'gwork.errVerifyFailed',
+	'SECURITY_VERIFICATION_LOCKED': 'gwork.errVerifyLocked',
+	'SECURITY_METHOD_UNAVAILABLE': 'gwork.errVerifyUnavailable',
+	'SECURITY_PROOF_INVALID': 'gwork.errProofInvalid',
+	'SECURITY_PROOF_SCOPE_MISMATCH': 'gwork.errProofInvalid',
+	'SECURITY_PROOF_METHOD_MISMATCH': 'gwork.errProofInvalid',
+	'SECURITY_CONTEXT_INVALID': 'gwork.errProofInvalid',
+	'SECURITY_VERIFICATION_FLOW_REQUIRED': 'gwork.errVerifyUnavailable',
+	'AUTH_FLOW_INVALID': 'gwork.errFlowInvalid',
+	'EMAIL_ADDRESS_REJECTED': 'gwork.errEmailRejected',
+	'EMAIL_ALREADY_TAKEN': 'gwork.errEmailTaken',
+	'EMAIL_BINDING_CODE_INVALID': 'rebind.codeInvalid',
+	'EMAIL_BINDING_LOCKED': 'gwork.errBindLocked',
+	'EMAIL_BINDING_RESEND_WAIT': 'gwork.errResendWait',
+	'EMAIL_BINDING_DELIVERY_FAILED': 'gwork.errDeliveryFailed',
+	'ACCOUNT_SECURITY_STATE_CHANGED': 'gwork.errStateChanged'
 }
 
 /**
@@ -138,7 +155,7 @@ function isAnonymousPath(path: string): boolean {
 }
 
 /** 对锁定站点发请求；未锁定时先探测 */
-async function call<T>(method: 'get' | 'post' | 'put', path: string, data?: Record<string, any> | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> {
+async function call<T>(method: 'get' | 'post' | 'put', path: string, data?: ApiRequestBody | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> {
 	if (!isAnonymousPath(path)) {
 		const header: Record<string, string> | undefined = options != null ? options.header : undefined
 		let hasAuth: boolean = false
@@ -182,14 +199,25 @@ export function sessionHeader(extra?: Record<string, string>): Record<string, st
 }
 
 export const gworkRequest = {
-	get: async <T>(path: string, data?: Record<string, any> | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
+	get: async <T>(path: string, data?: ApiRequestBody | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
 		return call<T>('get', path, data, options)
 	},
-	post: async <T>(path: string, data?: Record<string, any> | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
+	post: async <T>(path: string, data?: ApiRequestBody | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
 		return call<T>('post', path, data, options)
 	},
-	put: async <T>(path: string, data?: Record<string, any> | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
+	put: async <T>(path: string, data?: ApiRequestBody | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
 		return call<T>('put', path, data, options)
+	},
+	/** 以预序列化的 JSON 字符串发 POST。请求体含嵌套对象时必须走这里：
+	 *  UTS 编到 Kotlin 时 Record 内嵌匿名对象字面量会落成 UTSJSONObject 异常形态，
+	 *  uni.request 序列化阶段直接抛异常走 fail（用户看到「网络异常」，服务端没收到请求）。
+	 *  data 为 string 时 uni-app x 原样发出，不再二次编码。 */
+	postJson: async <T>(path: string, rawBody: string, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
+		const merged: ApiRequestOptions = options != null ? { ...options } : {}
+		const header: Record<string, string> = merged.header != null ? { ...merged.header } : {}
+		header['Content-Type'] = 'application/json'
+		merged.header = header
+		return call<T>('post', path, rawBody, merged)
 	}
 }
 
