@@ -31,11 +31,14 @@ const { spawnSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const UI = path.join(ROOT, 'gourd-work', 'desktop', 'ui');
+/* 【2026-12 CI 瘦身】原 COPIES 含 java-static / java-tauri / java-target 三份 Java 镜像：
+ *   - java-tauri/ui 被 .gitignore（prepare-ui.js 构建期拷贝），CI checkout 后不存在 → ENOENT；
+ *   - java-agent/target/classes 是 Maven 构建产物，gate 不跑 Maven → ENOENT；
+ *   - java-static 与 Rust UI 已分叉 18 文件（Java 前端自 2026-10-26 起不再维护）。
+ * 用户拍板：Rust UI 是唯一前端真源，跨壳镜像契约废止。COPIES 只留 desktop，
+ * 全部 A/B/C/D 组断言改为单源口径（循环结构保留，便于日后需要时加副本）。 */
 const COPIES = [
     { name: 'desktop', dir: UI },
-    { name: 'java-static', dir: path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static') },
-    { name: 'java-tauri', dir: path.join(ROOT, 'gourdai-java', 'gourd-ai-tauri', 'ui') },
-    { name: 'java-target', dir: path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'target', 'classes', 'static') },
 ];
 const SELF = __filename;
 
@@ -442,7 +445,7 @@ test('★ E4 上滑方向同样按余量判定：顶部上滑交给窗，中部�
     assert.equal(mid.header._winPos, 300);
 });
 
-test('★ C3 theme.css 规范本体仍在（本护栏的锚，四份同源）', () => {
+test('★ C3 theme.css 规范本体仍在（本护栏的锚；COPIES 同源）', () => {
     const themes = COPIES.map(c => norm(readRaw(path.join(c.dir, 'css', 'theme.css'))));
     for (const t of themes) {
         assert.match(t, /--scrollbar-size:\s*12px/);
@@ -455,8 +458,8 @@ test('★ C3 theme.css 规范本体仍在（本护栏的锚，四份同源）', 
     }
 });
 
-/* ===== 四、四份副本逐字同源 ===== */
-test('★ D1 四份 app.css / app-turn-display.js 逐字一致', () => {
+/* ===== 四、COPIES 副本逐字同源（当前只有 desktop 一份；加副本时自动生效） ===== */
+test('★ D1 COPIES 的 app.css / app-turn-display.js 逐字一致', () => {
     for (const f of ['css/app.css', 'js/app-turn-display.js']) {
         const base = norm(readRaw(path.join(UI, f)));
         for (let i = 1; i < COPIES.length; i++) {

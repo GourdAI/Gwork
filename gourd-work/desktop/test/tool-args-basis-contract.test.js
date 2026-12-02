@@ -36,11 +36,12 @@ const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
+/* 【2026-12 CI 瘦身】原 COPIES 含三份 Java 镜像（static / target/classes / tauri ui）：
+ *   target 与 tauri ui 在 CI checkout 后不存在（Maven 产物 / gitignore 拷贝）→ ENOENT；
+ *   static 已与 Rust UI 分叉（Java 前端 2026-10-26 起不再维护）。
+ * 用户拍板 Rust UI 为唯一前端真源，COPIES 只留 desktop，②/②b 退化为单源自检。 */
 const COPIES = [
     path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'css', 'app.css'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'target', 'classes', 'static', 'css', 'app.css'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-tauri', 'ui', 'css', 'app.css'),
 ];
 const MSG_JS = path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'js', 'app-message.js');
 // 两条 order:3 的摘要元素都必须锁死 basis:0，缺一（骨架态）就会留同类隐患
@@ -78,9 +79,8 @@ test('①b 修复注释须记录「参数串为空」例外与长参数实测数
     assert.match(head, /#FFFFFF/, '注释须如实说明白区与页面背景同色、未闭环');
 });
 
-test('② 四份 UI 副本的这两条规则逐条同源（不是整文件逐字同源）', () => {
-    // 注意：这四份 CSS 的【整份文件】并不相同（tauri 3776 行 vs 权威源 4493 行），
-    // 旧注释声称「4 副本逐字同源」是过度概括，本测试只锁这两条具体规则。
+test('② COPIES 的这两条规则逐条同源（不是整文件逐字同源；当前只有 desktop 一份）', () => {
+    // 加副本时自动生效。只锁这两条具体规则，不锁整文件。
     for (const sel of RULES) {
         const base = normalizedBody(read(COPIES[0]), sel);
         for (let i = 1; i < COPIES.length; i++) {
@@ -90,7 +90,7 @@ test('② 四份 UI 副本的这两条规则逐条同源（不是整文件逐字
     }
 });
 
-test('②b 四份副本都是 CRLF 且无 BOM（修复不得引入行尾/编码回归）', () => {
+test('②b COPIES 都是 CRLF 且无 BOM（修复不得引入行尾/编码回归）', () => {
     for (const p of COPIES) {
         const buf = fs.readFileSync(p);
         assert.ok(!(buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF),

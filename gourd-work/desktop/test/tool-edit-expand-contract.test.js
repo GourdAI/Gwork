@@ -32,9 +32,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
+/* 【2026-12 CI 瘦身】原含 java-static 镜像，已与 Rust UI 分叉且 Java 前端不再维护；
+ * 用户拍板 Rust UI 为唯一前端真源，MIRRORS 只留 desktop（循环结构保留）。 */
 const MIRRORS = [
     { name: 'desktop', js: path.join(ROOT, 'gourd-work/desktop/ui/js/app-message.js'), css: path.join(ROOT, 'gourd-work/desktop/ui/css/app.css') },
-    { name: 'java-static', js: path.join(ROOT, 'gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-message.js'), css: path.join(ROOT, 'gourdai-java/gourd-ai-agent/src/main/resources/static/css/app.css') },
 ];
 
 function read(f) { return fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n'); }
@@ -215,17 +216,8 @@ for (const m of MIRRORS) {
     });
 }
 
-/* ===== 五、双镜像一致性（单侧修复会被同步冲掉）===== */
-test('双镜像 synthesizeEditDiff 与 edit 渲染器函数体逐字一致', () => {
-    const anchors = [
-        'function synthesizeEditDiff(args, text) {',
-        'window._toolRenderers.edit = function(bodyEl, text, args, failed) {',
-    ];
-    for (const a of anchors) {
-        const bodies = MIRRORS.map(m => extractBlock(read(m.js), a, m.name));
-        assert.equal(bodies[1], bodies[0], a + ' 双镜像漂移');
-    }
-});
-test('双镜像 app.css 逐字一致（process-flat-contract ① 同口径）', () => {
-    assert.equal(read(MIRRORS[1].css), read(MIRRORS[0].css));
-});
+/* ===== 五、双镜像一致性 —— 已废止（2026-12 CI 瘦身）=====
+   原两条测试比对 desktop 与 java-static 两份 app-message.js / app.css 逐字一致。
+   Java 前端自 2026-10-26 起不再维护，static 已与 Rust UI 分叉 18 文件；用户拍板
+   Rust UI (gourd-work/desktop/ui) 为唯一前端真源，跨壳镜像契约随之废除。
+   edit 渲染器与 synthesizeEditDiff 的单源断言由本文件 ①–④ 组承担。 */

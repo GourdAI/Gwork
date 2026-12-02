@@ -2309,20 +2309,63 @@ mod tests {
 
     /// The wall-clock budget must never block the first engine, but must stop
     /// the chain before later ones once exhausted.
+    ///
+    /// Deterministic by construction: engine 1 talks to a local server that
+    /// holds the request open until the test releases it (well past the tiny
+    /// budget), so the gate at engine 2 is *guaranteed* to see the budget
+    /// spent. (The old version relied on "a refused port 1 completes within
+    /// 1 ms" — false on fast CI runners, where the refusal returns in
+    /// microseconds and engine 2 was tried too.)
     #[tokio::test]
     async fn budget_stops_the_chain_but_not_the_first_engine() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // Exactly one request may arrive (engine 2 must be cut by the gate).
+            // Accept it, wait for the test's signal, then answer with 403.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = fire_rx.await;
+            let body = "nope";
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            // Keep the listener alive briefly so a wrongly-tried engine 2 gets
+            // a connection instead of a refusal, making the assertion message
+            // unambiguous ("e2" present in per_engine).
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let url = format!("http://{}", addr);
         let targets = vec![
-            EngineTarget { id: "e1", url: "http://127.0.0.1:1/".into(), parse: parse_bing_results },
-            EngineTarget { id: "e2", url: "http://127.0.0.1:1/".into(), parse: parse_bing_results },
+            EngineTarget { id: "e1", url: url.clone(), parse: parse_bing_results },
+            EngineTarget { id: "e2", url, parse: parse_bing_results },
         ];
         let client = reqwest::Client::builder().build().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        // 1 ms budget: engine 1 is still tried (port 1 refuses instantly),
-        // engine 2 is refused at the budget gate.
-        let err = search_across_engines(&client, &targets, "budget probe", 8, &cancel, Duration::from_millis(1))
+        let budget = Duration::from_millis(20);
+        let chain = tokio::spawn({
+            let client = client.clone();
+            let cancel = cancel.clone();
+            async move {
+                search_across_engines(&client, &targets, "budget probe", 8, &cancel, budget).await
+            }
+        });
+        // Let engine 1 actually connect and sit in the server's hold.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fire_tx.send(()).ok();
+        let err = chain
             .await
-            .expect_err("nothing can answer on port 1");
+            .unwrap()
+            .expect_err("403 on engine 1 and a spent budget must fail");
+        assert!(!err.cancelled);
         assert_eq!(err.per_engine.len(), 1, "budget must cut the chain after engine 1: {:?}", err.per_engine);
+        assert!(err.per_engine[0].starts_with("e1: HTTP 403"), "{:?}", err.per_engine);
     }
 
     // ─── codesearch token clamp ──────────────────────────────────────────────
