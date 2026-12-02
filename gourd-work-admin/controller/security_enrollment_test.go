@@ -1492,7 +1492,9 @@ func TestSecurityEnrollmentDatabaseErrorsAreNotReturned(t *testing.T) {
 			assert.Equal(t, http.StatusInternalServerError, response.Code)
 			assert.False(t, body.Success)
 			assert.Equal(t, "AUTH_INTERNAL_ERROR", body.Code)
-			assert.Equal(t, "Internal Server Error", body.Message)
+			// The fixed, actionable message replaces the bare http.StatusText; the
+			// assertion below still guarantees no private detail is exposed.
+			assert.Equal(t, service.AuthSessionErrorMessage(http.StatusInternalServerError, "AUTH_INTERNAL_ERROR"), body.Message)
 			assert.NotContains(t, response.Body.String(), "private")
 			assert.NotContains(t, response.Body.String(), "SELECT")
 		})

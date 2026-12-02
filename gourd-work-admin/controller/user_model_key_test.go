@@ -355,7 +355,7 @@ func TestRegisterAutomaticallyCreatesModelKeyWithoutReturningIt(t *testing.T) {
 	common.EmailVerificationEnabled = false
 	common.QuotaForNewUser = 0
 
-	username := "registered-model-key-user"
+	username := "reg-model-key-user" // must satisfy the register Username max=20 validation
 	body := fmt.Sprintf(`{"username":%q,"password":"register-password-1"}`, username)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
