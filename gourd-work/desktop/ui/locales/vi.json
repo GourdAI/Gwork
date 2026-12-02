@@ -336,6 +336,8 @@
       "time_d": "{0}n",
       "expand_all": "Mở rộng tất cả",
       "collapse_all": "Thu gọn tất cả",
+      "show_more": "Hiện thêm {0}",
+      "show_less": "Thu gọn",
       "clear_all": "Xóa tất cả phiên",
       "confirm_clear": "Xóa tất cả phiên? Thao tác này không thể hoàn tác.",
       "remove_project": "Xóa khỏi danh sách",

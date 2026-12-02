@@ -336,6 +336,8 @@
       "time_d": "{0}T",
       "expand_all": "Alle erweitern",
       "collapse_all": "Alle einklappen",
+      "show_more": "Weitere {0} anzeigen",
+      "show_less": "Weniger anzeigen",
       "clear_all": "Alle Sitzungen löschen",
       "confirm_clear": "Alle Sitzungen löschen? Dieser Vorgang kann nicht rückgängig gemacht werden.",
       "remove_project": "Aus Liste entfernen",
@@ -1546,5 +1548,18 @@
     "err_unauthorized": "Ihre Anmeldeinformation ist ungültig. Bitte melden Sie sich erneut an.",
     "err_internal": "Der Anmeldedienst ist vorübergehend nicht verfügbar. Bitte versuchen Sie es später erneut.",
     "err_session_limit": "Die maximale Anzahl gleichzeitiger Anmeldungen ist erreicht. Die am längsten inaktive Anmeldung wurde automatisch freigegeben. Falls die Anmeldung weiterhin fehlschlägt, öffnen Sie in der Webkonsole Sicherheit > Anmeldesitzungen und melden Sie andere Geräte ab."
+  },
+  "task_notify": {
+    "completed": "Aufgabe abgeschlossen",
+    "question": "Antwort erforderlich",
+    "hitl": "Wartet auf Freigabe",
+    "max_turns": "Rundenlimit erreicht",
+    "error": "Aufgabe fehlgeschlagen",
+    "untitled": "Unbenannte Aufgabe",
+    "body_completed": "Klicken, um die Antwort anzuzeigen",
+    "body_question": "Pausiert – beantworten Sie die Frage, um fortzufahren",
+    "body_hitl": "Pausiert – genehmigen Sie die Aktion, um fortzufahren",
+    "body_max_turns": "Nach Erreichen des Rundenlimits gestoppt; Sie können nachfragen",
+    "body_error": "Durch einen Fehler gestoppt; Sitzung für Details öffnen"
   }
 }

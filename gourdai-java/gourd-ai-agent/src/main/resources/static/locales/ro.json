@@ -336,6 +336,8 @@
       "time_d": "{0}z",
       "expand_all": "Extinde tot",
       "collapse_all": "Restrânge tot",
+      "show_more": "Afișează încă {0}",
+      "show_less": "Afișează mai puțin",
       "clear_all": "Șterge toate sesiunile",
       "confirm_clear": "Ștergeți toate sesiunile? Această acțiune este ireversibilă.",
       "remove_project": "Elimină din listă",
@@ -1546,5 +1548,18 @@
     "err_unauthorized": "Datele tale de autentificare sunt invalide. Autentifică-te din nou.",
     "err_internal": "Serviciul de autentificare este temporar indisponibil. Încearcă din nou mai târziu.",
     "err_session_limit": "Ai atins limita de sesiuni de autentificare active. Cea mai puțin folosită sesiune a fost eliberată automat. Dacă tot nu te poți autentifica, deschide în consola web Securitate > Sesiuni de autentificare și deconectează celelalte dispozitive."
+  },
+  "task_notify": {
+    "completed": "Sarcină încheiată",
+    "question": "Necesită răspunsul tău",
+    "hitl": "Așteaptă aprobarea",
+    "max_turns": "Limita de runde atinsă",
+    "error": "Sarcina a eșuat",
+    "untitled": "Sarcină fără titlu",
+    "body_completed": "Faceți clic pentru a vedea răspunsul",
+    "body_question": "În pauză — răspundeți pentru a continua",
+    "body_hitl": "În pauză — aprobați acțiunea pentru a continua",
+    "body_max_turns": "Oprită la limita de runde; puteți continua cu o întrebare",
+    "body_error": "Oprită din cauza unei erori; deschideți sesiunea pentru detalii"
   }
 }

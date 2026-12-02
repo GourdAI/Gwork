@@ -336,6 +336,8 @@
       "time_d": "{0}j",
       "expand_all": "Tout développer",
       "collapse_all": "Tout réduire",
+      "show_more": "Afficher {0} de plus",
+      "show_less": "Afficher moins",
       "clear_all": "Effacer toutes les sessions",
       "confirm_clear": "Effacer toutes les sessions ? Cette action est irréversible.",
       "remove_project": "Retirer de la liste",
@@ -1546,5 +1548,18 @@
     "err_unauthorized": "Vos identifiants de connexion sont invalides. Veuillez vous reconnecter.",
     "err_internal": "Le service de connexion est temporairement indisponible. Veuillez réessayer plus tard.",
     "err_session_limit": "Vous avez atteint la limite de connexions simultanées. La connexion la moins récemment utilisée a été libérée automatiquement. Si la connexion échoue toujours, ouvrez Sécurité > Sessions de connexion dans la console web et déconnectez les autres appareils."
+  },
+  "task_notify": {
+    "completed": "Tâche terminée",
+    "question": "Réponse requise",
+    "hitl": "En attente d'approbation",
+    "max_turns": "Limite de tours atteinte",
+    "error": "Échec de la tâche",
+    "untitled": "Tâche sans titre",
+    "body_completed": "Cliquez pour voir la réponse",
+    "body_question": "En pause — répondez pour continuer",
+    "body_hitl": "En pause — approuvez l'action pour continuer",
+    "body_max_turns": "Arrêtée à la limite de tours ; vous pouvez relancer",
+    "body_error": "Arrêtée par une erreur ; ouvrez la session pour les détails"
   }
 }

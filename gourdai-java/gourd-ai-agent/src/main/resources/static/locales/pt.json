@@ -336,6 +336,8 @@
       "time_d": "{0}d",
       "expand_all": "Expandir tudo",
       "collapse_all": "Recolher tudo",
+      "show_more": "Mostrar mais {0}",
+      "show_less": "Mostrar menos",
       "clear_all": "Limpar todas as sessões",
       "confirm_clear": "Limpar todas as sessões? Esta ação não pode ser desfeita.",
       "remove_project": "Remover da lista",
@@ -1546,5 +1548,18 @@
     "err_unauthorized": "Sua credencial de login é inválida. Entre novamente.",
     "err_internal": "O serviço de login está temporariamente indisponível. Tente novamente mais tarde.",
     "err_session_limit": "Você atingiu o limite de sessões ativas. A sessão menos utilizada foi liberada automaticamente. Se ainda não conseguir entrar, abra Segurança > Sessões de login no console web e saia dos outros dispositivos."
+  },
+  "task_notify": {
+    "completed": "Tarefa concluída",
+    "question": "Precisa da sua resposta",
+    "hitl": "Aguardando aprovação",
+    "max_turns": "Limite de turnos atingido",
+    "error": "A tarefa falhou",
+    "untitled": "Tarefa sem título",
+    "body_completed": "Clique para ver a resposta",
+    "body_question": "Pausada — responda para continuar",
+    "body_hitl": "Pausada — aprove a ação para continuar",
+    "body_max_turns": "Parada ao atingir o limite de turnos; você pode continuar perguntando",
+    "body_error": "Parada por erro; abra a sessão para ver detalhes"
   }
 }

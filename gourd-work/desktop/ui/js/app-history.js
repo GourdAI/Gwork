@@ -617,10 +617,12 @@ function formatRelTime(ts) {
     return GourdI18n.t('app.sidebar.time_d', [Math.floor(h / 24)]);
 }
 
-function sidebarItemHtml(i) {
+function sidebarItemHtml(i, overflow) {
     var sess = sessionMap[chatHistory[i].sessionId];
     var streaming = sess && sess.isStreaming;
     var cls = 'sidebar-item' + (i === currentChatIndex ? ' active' : '') + (streaming ? ' streaming' : '');
+    /* 溢出折叠行：仅由 buildSidebar 按位置打标，CSS 在 .proj-sessions.overflow 下隐藏 */
+    if (overflow) cls += ' proj-overflow-row';
     /* 远端会话标识（并存语义）：合并列表后远端条目打 data-remote（CSS 小徽） */
     var isRemote = !!(chatHistory[i]._scope && chatHistory[i]._scope !== 'local');
     if (isRemote) cls += ' remote';
@@ -664,7 +666,45 @@ function sidebarItemHtml(i) {
 
 /* 项目文件夹行：chevron + folder 图标 + 名称（点击切换展开，见列表点击委托）。
    右侧悬浮操作组 .proj-actions：新建任务 / 进入专注模式 / 重命名显示名 / 从列表移除（样式见 app.css）。 */
-function projNodeHtml(path, name, expanded) {
+/* ===== 项目内会话「溢出折叠」（2026-11 用户诉求：对话一多，想找别的项目得翻半天）=====
+   每个项目默认只露最近 PROJ_SESSION_PREVIEW 条；更早的仍在 DOM 里（搜索可命中、拖拽
+   顺序不受影响），只是被 CSS 按 .proj-sessions.overflow 的后代规则隐藏，行尾再加
+   「展开更多」按钮。WHY 隐藏而不裁掉：sidebarItemHtml 的 data-idx 是 chatHistory 下标，
+   搜索过滤器（app-ui.js）按标签找行——DOM 里没有就搜不到；拖拽 rowsOf 也只认直接子节点，
+   多一个按钮不影响。 */
+var PROJ_SESSION_PREVIEW = 10;
+/* 用户手动展开/收起的项目集合（内存态）：切 tab / 列表重绘后仍保持；重启回默认折叠。
+   三态：true=手动展开（全露）；false=手动收起——此时【活动会话强制展开也失效】，否则活动
+   会话落在溢出区时点「收起」会被 idxActive 立刻顶回去、按钮像坏了一样；undefined=跟随默认
+   （活动会话在溢出区则露，否则折叠）。 */
+var _projShowAll = {};
+function projSessionsOverflow(count) { return count > PROJ_SESSION_PREVIEW; }
+function projShowMoreBtnHtml(rest) {
+    /* 之所以用 <button> 而非 div：与 .ws-group-global-head 同口径，键盘可达。
+       文案由 updateHistoryUI 之后统一按 locale 写入（applySidebarI18n 前后都可重建列表）。 */
+    return '<button type="button" class="proj-show-more" data-rest="' + rest + '" aria-expanded="false">'
+        + '<span class="proj-show-more-chevron" aria-hidden="true"></span>'
+        + '<span class="proj-show-more-text"></span>'
+        + '</button>';
+}
+/* 「展开更多」点击：该项目的溢出会话全部露出，按钮翻转为「收起」。 */
+$(document).on('click', '.proj-show-more', function (e) {
+    e.stopPropagation();
+    var $proj = $(this).closest('.proj-sessions').prev('.proj-node');
+    var p = $proj.attr('data-proj');
+    if (!p) return;
+    _projShowAll[p] = !$(this).attr('aria-expanded') || $(this).attr('aria-expanded') === 'false';
+    updateHistoryUI();
+});
+/* 展开更多按钮文案：按 locale 写入（GourdI18n.t 仅在 params 为数组/对象时替换 {0}）。 */
+function projShowMoreLabel(rest) {
+    return GourdI18n.t('app.sidebar.show_more', [rest]);
+}
+function projShowLessLabel() {
+    return GourdI18n.t('app.sidebar.show_less');
+}
+
+function projNodeHtml(path, name, expanded, sessionCount) {
     /* 远端项目行同样打 data-remote 小徽（buildSidebar 按 _scope 判断后传入）；
        title 附主机名，使「同名目录分属两台机器」在悬停时可区分。 */
     var hostLabel = projNodeHostLabel(path);
@@ -678,6 +718,8 @@ function projNodeHtml(path, name, expanded) {
         + '<svg class="proj-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>'
         + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>'
         + '<span class="proj-name">' + escapeHtml(name || '') + '</span>'
+        /* 会话计数（>0 才画）：折叠态下也能知道里面有几条对话；悬停操作组出现时让位 */
+        + (sessionCount > 0 ? '<span class="proj-count" data-count="' + sessionCount + '">' + sessionCount + '</span>' : '')
         + '<span class="proj-actions">'
         + dragHandleHtml('project', dragTitle())
         + '<button class="proj-action-btn proj-new-chat" title="' + escAttr(GourdI18n.t('app.sidebar.new_task')) + '">'
@@ -869,6 +911,17 @@ function updateHistoryUI() {
             $list.html(html);
             // 列表重建后按当前搜索关键字重新过滤，避免过滤态丢失
             if (typeof window.reapplySidebarFilter === 'function') window.reapplySidebarFilter();
+        }
+        // 「展开更多」按钮文案：按 locale 现填（列表重建即刷新，语言切换后随之更新）
+        if (historyList) {
+            var moreBtns = historyList.querySelectorAll('.proj-show-more');
+            for (var mb = 0; mb < moreBtns.length; mb++) {
+                var txtEl = moreBtns[mb].querySelector('.proj-show-more-text');
+                if (!txtEl) continue;
+                var open = moreBtns[mb].getAttribute('aria-expanded') === 'true';
+                txtEl.textContent = open ? projShowLessLabel()
+                    : projShowMoreLabel(parseInt(moreBtns[mb].getAttribute('data-rest'), 10) || 0);
+            }
         }
         // 「展开/收起全部」按钮：图标/提示/显隐随项目树状态同步（点按钮、单项目开合、新建任务后均经此处刷新）
         updateExpandAllBtn();
@@ -1082,18 +1135,39 @@ function wsGroupHtml(g) {
     });
     for (var i = 0; i < g.meta.length; i++) {
         var pm = g.meta[i];
-        html += projNodeHtml(pm.path, pm.name, !!_projExpanded[pm.path]);
+        html += projNodeHtml(pm.path, pm.name, !!_projExpanded[pm.path], pm.count);
         // 子列表始终入 DOM（收起态由 CSS 控制），保证搜索可过滤折叠项目的会话
         if (pm.count > 0) {
             /* 每个项目是独立容器：drop 时 rowsOf 只收集这个 .proj-sessions 下的行 */
-            html += '<div class="proj-sessions">';
-            html += withSessionContainer(pm.sessionKey || sessionContainerKeyFlat(), (function (s, e) {
+            /* 溢出折叠：超出预览条数的行打 .proj-overflow-row（CSS 隐藏）。
+               默认态（_projShowAll 未设）下，只有【活动会话落在溢出区】才强制全露：否则点开的
+               会话在列表里看不见，「选中项凭空消失」。落在预览区则正常折叠——按「当前会话在
+               前 10 条」也展开的话，几乎每个项目都永远全开，折叠形同虚设。
+               用户手动展开（true）全露；用户手动收起（false）则连活动会话强制展开也压掉——
+               否则活动会话在溢出区时点「收起」会被立刻顶回全露，按钮等于失效。 */
+            var manual = _projShowAll[pm.path];
+            var idxActive = false;
+            if (manual === undefined && currentChatIndex >= pm.start + PROJ_SESSION_PREVIEW && currentChatIndex < pm.start + pm.count) idxActive = true;
+            var showAll = manual === true || idxActive;
+            var overflowCls = (!showAll && projSessionsOverflow(pm.count)) ? ' overflow' : '';
+            html += '<div class="proj-sessions' + overflowCls + '">';
+            html += withSessionContainer(pm.sessionKey || sessionContainerKeyFlat(), (function (s, e, open) {
                 return function () {
                     var out = '';
-                    for (var j = s; j < s + e; j++) out += sidebarItemHtml(j);
+                    for (var j = s; j < s + e; j++) {
+                        if (!open && j - s >= PROJ_SESSION_PREVIEW) {
+                            out += sidebarItemHtml(j, true);
+                        } else {
+                            out += sidebarItemHtml(j);
+                        }
+                    }
                     return out;
                 };
-            })(pm.start, pm.count));
+            })(pm.start, pm.count, showAll));
+            if (projSessionsOverflow(pm.count)) {
+                /* 展开态按钮翻为「收起」（aria-expanded=true）；文案在 updateHistoryUI 写入 DOM 后统一填。 */
+                html += projShowMoreBtnHtml(pm.count - PROJ_SESSION_PREVIEW).replace('aria-expanded="false"', 'aria-expanded="' + (showAll ? 'true' : 'false') + '"');
+            }
             html += '</div>';
         }
     }
@@ -1271,12 +1345,26 @@ function wsAnyRowVisible(container, selector) {
 }
 function syncWsGroupFilterVisibility() {
     if (!historyList) return;
-    var groups = historyList.querySelectorAll('.ws-group');
-    if (!groups.length) return;
     /* 「过滤中」= 过滤器已在某些行上写了 inline display:none（清空/关闭搜索条时 app-ui
        会 show() 掉它们，此时本函数把组显隐一并复原，不会误判成过滤态）。 */
     var filtering = historyList.querySelectorAll(
         '.sidebar-item[style*="display: none"], .proj-node[style*="display: none"]').length > 0;
+    /* 过滤态标记给溢出折叠：搜索时按钮一并隐藏（搜索结果里它是噪声），溢出行的显隐交还给
+       过滤器写的 inline display。清空关键字后标记移除即恢复折叠。 */
+    historyList.classList.toggle('sidebar-filtering', filtering);
+    /* 非过滤态：清掉溢出行上残留的 inline display，交还给 CSS 折叠规则。
+       WHY 必须在这里清：清空搜索（restoreSidebarFilter）与「文件夹名命中」两个分支都会对所有
+       .sidebar-item 调 jQuery .show()，给溢出行写上 inline display:flex；CSS 的隐藏规则若不带
+       !important 压不过它（折叠被撑开），带 !important 又会把过滤态写的 inline display:none
+       一并压掉（未命中的溢出行全露）。故 CSS 只隐藏「无 inline display」的行
+       （:not([style*="display"])），由本函数在非过滤态把 inline 清干净。
+       放在「无分组即早退」之前：这两步与分组无关，且溢出折叠不能依赖分组是否存在。 */
+    if (!filtering) {
+        var stale = historyList.querySelectorAll('.proj-sessions.overflow .sidebar-item.proj-overflow-row[style*="display"]');
+        for (var s2 = 0; s2 < stale.length; s2++) stale[s2].style.display = '';
+    }
+    var groups = historyList.querySelectorAll('.ws-group');
+    if (!groups.length) return;
     for (var i = 0; i < groups.length; i++) {
         var keep = !filtering || wsAnyRowVisible(groups[i], '.sidebar-item, .proj-node');
         groups[i].style.display = keep ? '' : 'none';

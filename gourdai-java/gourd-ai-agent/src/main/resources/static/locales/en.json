@@ -336,6 +336,8 @@
       "time_d": "{0}d",
       "expand_all": "Expand all",
       "collapse_all": "Collapse all",
+      "show_more": "Show {0} more",
+      "show_less": "Show less",
       "clear_all": "Clear all sessions",
       "confirm_clear": "Clear all sessions? This cannot be undone.",
       "remove_project": "Remove from list",
@@ -1546,5 +1548,18 @@
     "err_unauthorized": "Your sign-in credential is invalid. Please sign in again.",
     "err_internal": "The sign-in service is temporarily unavailable. Please try again later.",
     "err_session_limit": "You have reached the sign-in limit for this account. The least recently used sign-in was released automatically. If you still cannot sign in, open Security > Login sessions in the web console and sign out other devices."
+  },
+  "task_notify": {
+    "completed": "Task finished",
+    "question": "Needs your answer",
+    "hitl": "Awaiting approval",
+    "max_turns": "Turn limit reached",
+    "error": "Task failed",
+    "untitled": "Untitled task",
+    "body_completed": "Click to view the reply",
+    "body_question": "Paused — answer the question to continue",
+    "body_hitl": "Paused — approve the action to continue",
+    "body_max_turns": "Stopped after reaching the turn limit; you can follow up",
+    "body_error": "Stopped by an error; open the session for details"
   }
 }

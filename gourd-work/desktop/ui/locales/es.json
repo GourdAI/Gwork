@@ -336,6 +336,8 @@
       "time_d": "{0}d",
       "expand_all": "Expandir todo",
       "collapse_all": "Contraer todo",
+      "show_more": "Mostrar {0} más",
+      "show_less": "Mostrar menos",
       "clear_all": "Borrar todas las sesiones",
       "confirm_clear": "¿Borrar todas las sesiones? Esta acción no se puede deshacer.",
       "remove_project": "Quitar de la lista",

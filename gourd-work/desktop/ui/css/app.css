@@ -252,6 +252,71 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .proj-new-chat:hover { background: rgba(127,127,127,0.15); color: var(--accent); }
 .proj-remove:hover { background: rgba(127,127,127,0.15); color: var(--color-danger); }
 .proj-sessions .sidebar-item { padding: 6px 8px; border-radius: 8px; }
+/* ===== 项目内会话「溢出折叠」（2026-11）=====
+   .proj-sessions.overflow 下超出预览条数的行（.proj-overflow-row）隐藏；倒数第二条（预览
+   最后一条）底部做渐隐，暗示「下面还有」。WHY 渐隐用 ::after 盖在行上而不是改行的 mask：
+   mask 会连同悬停底色/选中底色一起淡掉；盖一层与侧栏同色的渐变则只淡化文字尾部，
+   悬停时那一层移开（:hover 时 opacity 0），不遮挡操作按钮。
+   搜索过滤态（#historyList.sidebar-filtering，由 app-history.js 在过滤器写了 inline
+   display:none 时打上）：按钮隐藏；溢出行的显隐交还给过滤器写的 inline display。
+   【WHY :not([style*="display"])】隐藏规则不能加 !important：那会把过滤器写的 inline
+   display:none 一并压掉，搜索时未命中的溢出行反而全露（浏览器实证：搜 s15 露出 13 条）。
+   但不带 !important 又压不过 jQuery .show() 写的 inline display:flex——清空搜索 /
+   文件夹名命中时过滤器会给溢出行写 inline flex，折叠被撑开。两边都不能靠 CSS 单独解决：
+   CSS 只隐藏「没有 inline display」的行；syncWsGroupFilterVisibility 在非过滤态时
+   把溢出行的 inline display 清掉（见 app-history.js），两边各管一半。
+   过滤态下命中行的 inline 会被 toggle(true) 清空，又落回上一条被隐藏——故过滤态需下面
+   那条更高特异性的 flex 规则把它捞出（不带 !important，让未命中行的 inline none 仍能赢）。 */
+.proj-sessions.overflow .sidebar-item.proj-overflow-row:not([style*="display"]) { display: none; }
+/* 过滤态：溢出行整体交还给过滤器——这条特异性高于上一条且不带 !important，于是：
+   命中行（过滤器 toggle(true) 清掉 inline / 不写）→ 落到这条 flex 露出；未命中行（inline
+   display:none）→ inline 赢过非 important 规则，仍然隐藏。 */
+.sidebar-list.sidebar-filtering .proj-sessions.overflow .sidebar-item.proj-overflow-row { display: flex; }
+.sidebar-list.sidebar-filtering .proj-show-more { display: none !important; }
+.proj-show-more {
+    /* 按钮铺满缩进区：左侧留出与引导线对齐的缩进，整行可点（Fitts），文字左对齐。
+       【不可 overflow:hidden】下方 ::before 渐隐条是 top:-14px 悬在按钮盒外，加了就被整个
+       裁掉（浏览器实证：overflow:hidden 时 before 存在但完全不可见）。文字省略由
+       .proj-show-more-text 自己承担。 */
+    display: flex; align-items: center; gap: 6px; width: calc(100% - 0px);
+    margin: 2px 0 4px; padding: 5px 8px 5px 10px; border: none; cursor: pointer;
+    background: none; color: var(--text-tertiary); font-size: 12px; font-family: inherit;
+    text-align: left; border-radius: 8px; min-height: 28px; line-height: 18px;
+    position: relative; transition: color 0.15s, background 0.15s;
+}
+.proj-show-more-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proj-show-more:hover { background: var(--bg-hover); color: var(--accent); }
+.proj-show-more:focus-visible { outline: 1px solid var(--text-tertiary); outline-offset: -1px; }
+.proj-show-more:active { transform: translateY(0.5px); }
+/* 箭头：与项目行 feather chevron 同形态（粗 2 / 圆头），但用 CSS 边框画以继承颜色并做旋转。
+   折叠态朝下（展开更多）；aria-expanded=true 旋转 180° 朝上（收起）。 */
+.proj-show-more-chevron {
+    /* 显式 inline-block：它是 flex 子项本会被块化，这里只为语义清晰，不承担行为 */
+    display: inline-block; width: 7px; height: 7px; flex-shrink: 0; margin-left: 2px;
+    border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+    border-radius: 1px; transform: rotate(45deg) translate(-1px, -1px);
+    transition: transform 0.2s ease;
+}
+.proj-show-more[aria-expanded="true"] .proj-show-more-chevron { transform: rotate(-135deg) translate(-1px, 1px); }
+/* 按钮上方渐隐条：盖在预览最后一条行的底部，颜色与侧栏底色一致（半透明让文字尾部淡出，
+   不彻底遮盖——用户仍能瞥见下面还有一条，但不至于像被截断）。 */
+.proj-show-more::before {
+    content: ''; position: absolute; left: 0; right: 0; top: -14px; height: 14px; pointer-events: none;
+    background: linear-gradient(to bottom, transparent, var(--bg-sidebar));
+    opacity: 0.9;
+}
+.proj-show-more:hover::before { opacity: 0; }
+/* 项目行会话计数徽标（折叠时也知道里面有几条对话）：与 .ws-group-count 同规格，
+   悬停操作组出现时让位（操作组绝对定位盖在右侧）。 */
+.proj-count {
+    flex-shrink: 0; margin-left: 6px; padding: 0 6px; min-width: 18px; text-align: center;
+    font-size: 10.5px; line-height: 16px; border-radius: 999px;
+    color: var(--text-tertiary); background: rgba(127,127,127,0.14);
+    font-variant-numeric: tabular-nums;
+    transition: opacity 0.15s;
+}
+.proj-node.expanded .proj-count { background: transparent; padding: 0; }
+.proj-node:hover .proj-count, .proj-node:focus-within .proj-count { opacity: 0; }
 /* 会话行右侧相对时间小字 */
 .sidebar-item-time { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; margin-left: 8px; }
 /* 定时任务会话标记：条目名前时钟小图标（悬停提示「定时任务」），选中态随主题色 */

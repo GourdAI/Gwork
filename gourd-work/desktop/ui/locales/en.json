@@ -336,6 +336,8 @@
       "time_d": "{0}d",
       "expand_all": "Expand all",
       "collapse_all": "Collapse all",
+      "show_more": "Show {0} more",
+      "show_less": "Show less",
       "clear_all": "Clear all sessions",
       "confirm_clear": "Clear all sessions? This cannot be undone.",
       "remove_project": "Remove from list",

@@ -336,6 +336,8 @@
       "time_d": "{0}z",
       "expand_all": "Extinde tot",
       "collapse_all": "Restrânge tot",
+      "show_more": "Afișează încă {0}",
+      "show_less": "Afișează mai puțin",
       "clear_all": "Șterge toate sesiunile",
       "confirm_clear": "Ștergeți toate sesiunile? Această acțiune este ireversibilă.",
       "remove_project": "Elimină din listă",

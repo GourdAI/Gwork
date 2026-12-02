@@ -336,6 +336,8 @@
       "time_d": "{0}T",
       "expand_all": "Alle erweitern",
       "collapse_all": "Alle einklappen",
+      "show_more": "Weitere {0} anzeigen",
+      "show_less": "Weniger anzeigen",
       "clear_all": "Alle Sitzungen löschen",
       "confirm_clear": "Alle Sitzungen löschen? Dieser Vorgang kann nicht rückgängig gemacht werden.",
       "remove_project": "Aus Liste entfernen",

@@ -336,6 +336,8 @@
       "time_d": "{0}天",
       "expand_all": "展開全部",
       "collapse_all": "收合全部",
+      "show_more": "展開更多（還有 {0} 條）",
+      "show_less": "收合",
       "clear_all": "清空所有會話",
       "confirm_clear": "確定清空所有會話？此操作無法復原。",
       "remove_project": "從列表移除",
@@ -1546,5 +1548,18 @@
     "err_unauthorized": "登入憑證無效，請重新登入",
     "err_internal": "登入服務暫時無法使用，請稍後再試",
     "err_session_limit": "登入裝置數已達上限，已自動釋放最久未使用的登入；若仍無法登入，請至網頁端「安全 - 登入裝置」中登出其他裝置"
+  },
+  "task_notify": {
+    "completed": "任務已完成",
+    "question": "等你回答",
+    "hitl": "等待審批",
+    "max_turns": "已達輪次上限",
+    "error": "任務出錯",
+    "untitled": "未命名任務",
+    "body_completed": "點擊查看回覆",
+    "body_question": "任務暫停，等待你的回答後繼續",
+    "body_hitl": "任務暫停，等待你批准操作後繼續",
+    "body_max_turns": "任務因達到最大輪次而停止，可繼續追問",
+    "body_error": "任務因錯誤中止，開啟對話查看詳情"
   }
 }
