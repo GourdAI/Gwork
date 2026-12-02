@@ -37,7 +37,85 @@ export function mdBlockKind(html: string): string {
 	if (html.indexOf('<pre>') === 0) return 'code'
 	if (html.indexOf('<blockquote>') === 0) return 'quote'
 	if (html === '<hr/>') return 'hr'
+	if (html.indexOf('<table>') === 0) return 'table'
 	return 'rich'
+}
+
+/* ---------------- 表格投影（2026-12-02 用户报障「表格无法左右滑动查看内容」） ----------------
+ * 真因：表格整块走 native rich-text，气泡宽度 = 屏宽，列数一多每格被压成竖排折行
+ * （截图中「问题/修复」两列的右侧列被裁掉），UCSS 没有 overflow:scroll，根本滑不动。
+ * 对策：mdBlockKind 把 <table> 独立成 'table' 块，由 app-md-text 用【横向 scroll-view】
+ * 承载（唯一可靠的滚动容器），表体用原生 view/text 逐行逐格渲染（几何：表头底色/
+ * 单元格边框/内距——与围栏/引用同一条「几何落原生 view」路径）。
+ * 这里只做「表格 HTML → 行列结构」的纯字符串投影；单元格内部仍是语义 HTML，
+ * 由 prepareMdHtml 注样式后进 rich-text（只排版单元格内文字）。 */
+
+/** 单元格：cellHtml = 内部语义 HTML（渲染时过 prepareMdHtml）；align = 解析器给的 text-align */
+export type MdTableCell = { html: string; align: string }
+/** 行：header=true 为表头行 */
+export type MdTableRow = { header: boolean; cells: MdTableCell[] }
+
+/** 从 <th style="text-align:right;"> 开标签里取 align 值（无则空串） */
+function mdCellAlign(openTag: string): string {
+	const marker = 'text-align:'
+	const i = openTag.indexOf(marker)
+	if (i < 0) return ''
+	const rest = openTag.substring(i + marker.length)
+	const end = rest.indexOf(';')
+	return (end < 0 ? rest : rest.substring(0, end)).trim()
+}
+
+/** 表格 HTML → 行列投影（纯函数，组件与 verify 脚本共用）。
+ *  解析器 mdTableHtml 产出 <table><thead><tr><th>…</th></tr></thead><tbody><tr><td>…</td></tr>…</tbody></table>，
+ *  单元格内容经 mdInline 已是行内语义 HTML（strong/span/a/br 等，不含块级标签）。
+ *  流式未闭合尾块：解析器恒产出闭合壳（与围栏同口径），无需处理半截标签。 */
+export function mdTableRows(html: string): MdTableRow[] {
+	const rows: MdTableRow[] = []
+	const headerUntil = html.indexOf('</thead>')
+	// 按 <tr 切行：每行内部再切 th/td（解析器恒产出配对标签，不需处理半截）
+	let cursor = 0
+	while (cursor < html.length) {
+		const tr = findMdOpenTag(html, 'tr', cursor)
+		if (tr < 0) break
+		const trClose = html.indexOf('</tr>', tr)
+		if (trClose < 0) break
+		const rowHtml = html.substring(tr, trClose)
+		const row: MdTableRow = { header: tr < headerUntil, cells: [] as MdTableCell[] } as MdTableRow
+		let cellCursor = 0
+		while (cellCursor < rowHtml.length) {
+			const th = findMdOpenTag(rowHtml, 'th', cellCursor)
+			const td = findMdOpenTag(rowHtml, 'td', cellCursor)
+			const start = th < 0 ? td : (td < 0 ? th : Math.min(th, td))
+			if (start < 0) break
+			const open = rowHtml.indexOf('>', start)
+			if (open < 0) break
+			const closeTag = start === th ? '</th>' : '</td>'
+			const close = rowHtml.indexOf(closeTag, open + 1)
+			if (close < 0) break
+			row.cells.push({ html: rowHtml.substring(open + 1, close), align: mdCellAlign(rowHtml.substring(start, open + 1)) } as MdTableCell)
+			cellCursor = close + closeTag.length
+		}
+		if (row.cells.length > 0) rows.push(row)
+		cursor = trClose + '</tr>'.length
+	}
+	return rows
+}
+
+/** 行主序 → 列主序投影（codereview 缺陷 A：原生无 table 布局，按行渲染各列宽不齐）。
+ *  模板按「列容器」渲染，列内 align-items 默认 stretch → 该列所有格拉齐到最宽格。
+ *  不规则行（某行列数偏多）超出首行列数的格子丢弃，与解析器按表头列数截齐的口径一致。
+ *  align 随单元格保留（列内 stretch 后格宽一致，text-align 才有生效的余量）；
+ *  首行即表头（解析器恒产出 thead 一行 + tbody）。 */
+export function mdTableCols(rows: MdTableRow[]): MdTableCell[][] {
+	const head: MdTableCell[] = rows.length > 0 ? rows[0].cells : ([] as MdTableCell[])
+	const n: number = head.length
+	const cols: MdTableCell[][] = []
+	for (let c = 0; c < n; c++) cols.push([] as MdTableCell[])
+	for (let r = 0; r < rows.length; r++) {
+		const cells: MdTableCell[] = rows[r].cells
+		for (let c = 0; c < n && c < cells.length; c++) cols[c].push(cells[c])
+	}
+	return cols
 }
 
 /** HTML 实体还原（markdown-parse mdEscape 的逆变换；&amp; 必须最后还原，

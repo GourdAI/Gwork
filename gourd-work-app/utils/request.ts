@@ -157,7 +157,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
 	}
 
 	const withMethod = (method: UniMethod): ApiMethodFn => {
-		return <T>(path: string, data?: Record<string, any> | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
+		return <T>(path: string, data?: ApiRequestBody | null, options?: ApiRequestOptions): Promise<ApiResponse<T>> => {
 			return request<T>(path, { ...options, method: method, data: data ?? undefined })
 		}
 	}

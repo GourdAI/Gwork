@@ -806,17 +806,29 @@ const mdUtilsJs = mdUtilsSrc
 	.replace(/export type MdPart = \{[\s\S]*?\}\r?\n/, '')
 	.replace(/export type MdContainerEvent = \{[\s\S]*?\}\r?\n/, '')
 	.replace(/export type MdCodeMatch = \{[\s\S]*?\}\r?\n/, '')
+	.replace(/export type MdTableCell = \{[\s\S]*?\}\r?\n/, '')
+	.replace(/export type MdTableRow = \{[\s\S]*?\}\r?\n/, '')
 	.replace(/export /g, '')
 	.replace(/:\s*Array<\[number, number\]>/g, '')
+	.replace(/:\s*MdTableCell\[\]\[\]/g, '')
+	.replace(/\bas MdTableCell\[\]\[\]/g, '')
 	.replace(/:\s*MdPart\[\]/g, '')
+	.replace(/:\s*MdTableRow\[\]/g, '')
+	.replace(/:\s*MdTableCell\[\]/g, '')
+	.replace(/\bas MdTableRow\[\]/g, '')
+	.replace(/\bas MdTableCell\[\]/g, '')
 	.replace(/:\s*MdContainerEvent\b/g, '')
 	.replace(/\bas MdContainerEvent\b/g, '')
 	.replace(/:\s*MdCodeMatch\b/g, '')
 	.replace(/\bas MdCodeMatch\b/g, '')
+	.replace(/:\s*MdTableRow\b/g, '')
+	.replace(/\bas MdTableRow\b/g, '')
+	.replace(/:\s*MdTableCell\b/g, '')
+	.replace(/\bas MdTableCell\b/g, '')
 	.replace(/\bas MdPart\b/g, '')
 	.replace(/:\s*string\[\]/g, '')
 	.replace(/:\s*string\b/g, '').replace(/:\s*number\b/g, '').replace(/:\s*boolean\b/g, '');
-const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode };')();
+const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols };')();
 const styled = md.prepareMdHtml('<h2>真因</h2><p>这是 <strong>加粗</strong> 与 <code>inline</code></p><pre><code class="language-ts">const a = 1</code></pre>', false);
 assert.ok(/<h2 style="[^"]*font-size:18px/.test(styled), 'h2 must get the PC-aligned 18px heading style');
 assert.ok(/<strong>加粗<\/strong>/.test(styled), 'inline semantics must survive untouched');
@@ -912,6 +924,56 @@ assert.ok(/line-height:24px/.test(mdCompSrc), 'mobile body line-height must matc
 // 【codereview 缺陷 B · 2026-11-28 彻底修复】分隔线独立成 'hr' 块走原生 view：
 // 此前 hr 留在 rich-text 里且边框置 0 宽（rich-text HTML 禁止边框色）→ 什么都不画。
 assert.equal(md.mdBlockKind('<hr/>'), 'hr', 'thematic break must classify as the native hr container (rich-text cannot draw the line)');
+// 【2026-12-02 用户报障「表格无法左右滑动查看内容」】表格此前整块走 rich-text：气泡宽 =
+// 屏宽，列多时每格被压成竖排折行、右列被裁；UCSS 无 overflow:scroll 根本滑不动。
+// 现独立成 'table' 块：横向 scroll-view 承载 + 原生 view 逐格渲染（几何落原生 view）。
+assert.equal(md.mdBlockKind('<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>'), 'table',
+	'table blocks must classify as the native table container (rich-text cannot scroll horizontally)');
+assert.equal(md.mdBlockKind('<p>x <table></table></p>'), 'rich', 'only a block that STARTS with <table> is a table block');
+const tRows = md.mdTableRows('<table><thead><tr><th>A</th><th style="text-align:center;">B</th></tr></thead><tbody><tr><td>1</td><td style="text-align:center;">2</td></tr><tr><td><strong>x</strong></td><td></td></tr></tbody></table>');
+assert.ok(tRows.length === 3 && tRows[0].header === true && tRows[1].header === false && tRows[2].header === false,
+	'mdTableRows must project header + body rows in order');
+assert.ok(tRows[0].cells.length === 2 && tRows[0].cells[0].html === 'A' && tRows[0].cells[1].align === 'center',
+	'mdTableRows must keep cell inner HTML and the parser text-align');
+assert.ok(tRows[2].cells[0].html === '<strong>x</strong>' && tRows[2].cells[1].html === '',
+	'mdTableRows must keep inline semantics and tolerate empty cells');
+// 【codereview 缺陷 A · 2026-12-02】首版按「行」渲染：每行独立 flex row、格由内容撑宽 →
+// 同一列各行宽不同、竖线全错位（原生没有 table 布局）。改列主序：列容器内 align-items
+// 默认 stretch → 该列所有格拉齐到最宽格 = 真正的 table 列宽。
+const tCols = md.mdTableCols(tRows);
+assert.ok(tCols.length === 2 && tCols[0].length === 3 && tCols[1].length === 3,
+	'mdTableCols must transpose rows into columns (one entry per column, all rows present)');
+assert.ok(tCols[1][0].align === 'center' && tCols[1][0].html === 'B' && tCols[0][1].html === '1',
+	'mdTableCols must keep per-cell html and align while transposing');
+assert.deepEqual(md.mdTableCols([]), [], 'mdTableCols must tolerate an empty table');
+// 不规则行（某行列数多于表头）：超出首行列数的格子丢弃，与解析器按表头截齐的口径一致
+const ragged = md.mdTableCols([{ header: true, cells: [{ html: 'A', align: '' }, { html: 'B', align: '' }] }, { header: false, cells: [{ html: '1', align: '' }, { html: '2', align: '' }, { html: '3', align: '' }] }]);
+assert.ok(ragged.length === 2 && ragged[0].length === 2 && ragged[1].length === 2, 'mdTableCols must clip ragged rows to the header column count');
+assert.ok(/<scroll-view v-else-if="seg\.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"/.test(mdCompSrc),
+	'table blocks must render inside a real horizontal scroll-view (UCSS has no overflow:scroll)');
+assert.ok(/v-for="\(col, ci\) in tableCols\(seg\.rows\)"/.test(mdCompSrc) && /class="app-md-text__tcol"/.test(mdCompSrc),
+	'table must render column-major (one column container per column) so cells in a column stretch to the same width (row-major flex rows misalign columns)');
+assert.ok(/&__tcol \{[^}]*flex-direction: column;/.test(mdCompSrc), 'table column container must be a column flex box (cells stack vertically, stretch horizontally)');
+assert.ok(/&__table \{[^}]*flex-direction: row;/.test(mdCompSrc), 'table body must lay columns out in a row');
+assert.ok(!/app-md-text__trow/.test(mdCompSrc), 'row-major table rendering must not come back (columns misalign without a real table layout)');
+// 【codereview 缺陷 B】flex-shrink:0 且无上限 → 一句话格把表格拉成千像素；cell 必须封顶在格内折行
+assert.ok(/&__tcell \{[^}]*flex-shrink: 0;[^}]*max-width: 240px;/.test(mdCompSrc),
+	'table cells must not shrink but must be capped (max-width) so a long sentence wraps inside the cell instead of stretching the table');
+assert.ok(/&__table-scroll \{[^}]*width: 100%;/.test(mdCompSrc),
+	'table scroll window must span the bubble width (height grows with content)');
+// 【codereview 缺陷 C】格内文字由 rich-text 排版：不继承外层 view 的 font-weight（加粗写
+// 在 __tcell--head 上是空操作），且内联 richStyle(14px) 会盖掉 class 里的 13px。
+assert.ok(/'<span style="font-weight:600;">' \+ styled \+ '<\/span>'/.test(mdCompSrc),
+	'header cell bold must be injected INTO the rich-text HTML (native rich-text does not inherit font-weight from the wrapper view)');
+assert.ok(/function cellHtml\(cell: MdTableCell, head: boolean\)/.test(mdCompSrc) && /cellHtml\(cell, ri === 0\)/.test(mdCompSrc),
+	'cellHtml must take the header flag so only the first row of each column is bold');
+assert.ok(/&__tcell--head \{[^}]*background-color: var\(--color-bg-hover\);[^}]*\}/.test(mdCompSrc) && !/__tcell--head \{[^}]*font-weight/.test(mdCompSrc),
+	'header cell class must only carry the background color (font-weight on the view is a no-op for rich-text)');
+assert.ok(/const cellRichStyle: ComputedRef<string> = computed<string>\(\(\): string => \{\s*return 'font-size:13px;line-height:20px;/.test(mdCompSrc),
+	'cell rich-text must use a dedicated inline 13px/20px style (inline richStyle 14px would override the class font-size)');
+assert.ok(/:style="cellRichStyle \+ cellStyle\(cell\)"/.test(mdCompSrc), 'table cells must bind the dedicated 13px cellRichStyle, not the body richStyle');
+assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+	'app-md-text must consume the shared table projection helpers (single implementation)');
 assert.ok(/v-else-if="seg\.kind === 'hr'" class="app-md-text__hr"/.test(mdCompSrc),
 	'app-md-text must render the hr block as a native view (not rich-text)');
 assert.ok(/&__hr \{[^}]*height: 1px;[^}]*margin-top: 7px;[^}]*margin-bottom: 7px;[^}]*background-color: var\(--color-border\);/.test(mdCompSrc),
@@ -1040,7 +1102,7 @@ assert.ok(/'bg-code': #f4f4f5/.test(themeScss) && /'git-add-text': #22863a/.test
 	'tool-detail palette must equal the PC --bg-code/--git-line-* values in both themes');
 assert.ok(/&__quote-bar \{[\s\S]*?width: 3px/.test(mdCompSrc),
 	'quote left bar must be a real 3px view (rich-text border-left does not render)');
-assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
 	'app-md-text must consume the shared block-kind/shell-strip/split helpers (single implementation)');
 
 // 自研解析器：strip UTS 类型注解后直接执行（编写约束保证 TS/JS 双兼容子集）
