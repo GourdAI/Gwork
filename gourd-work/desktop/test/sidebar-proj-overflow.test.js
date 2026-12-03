@@ -44,11 +44,11 @@ const MUTANTS = [
     ['过滤态按钮不隐藏', 'css/app.css', '.sidebar-list.sidebar-filtering .proj-show-more { display: none !important; }', '', /过滤态必须隐藏「展开更多」/],
     /* 非过滤态不清 inline：清空搜索后溢出行被 .show() 写的 inline flex 复活 */
     ['非过滤态不清溢出行 inline', 'js/app-history.js', "for (var s2 = 0; s2 < stale.length; s2++) stale[s2].style.display = '';", "for (var s2 = 0; s2 < stale.length; s2++) stale[s2].style.display = 'flex';", /非过滤态必须清掉溢出行的 inline display/],
-    ['无分组早退挪到清 inline 之前', 'js/app-history.js', "if (!filtering) {\r\n        var stale =", "if (!historyList.querySelectorAll('.ws-group').length) return;\r\n    if (!filtering) {\r\n        var stale =", /不得有任何早退 return/],
+    ['无分组早退挪到清 inline 之前', 'js/app-history.js', "if (!filtering) {\n        var stale =", "if (!historyList.querySelectorAll('.ws-group').length) return;\n    if (!filtering) {\n        var stale =", /不得有任何早退 return/],
     ['箭头不旋转', 'css/app.css', '.proj-show-more[aria-expanded="true"] .proj-show-more-chevron { transform: rotate(-135deg) translate(-1px, 1px); }', '', /箭头必须旋转/],
     ['去掉渐隐条', 'css/app.css', '.proj-show-more::before {', '.proj-show-more-xbefore {', /渐隐条/],
     /* codereview 抓出的真缺陷：overflow:hidden 把盒外的 ::before 渐隐条整个裁掉 */
-    ['按钮加回 overflow:hidden（裁掉渐隐条）', 'css/app.css', "position: relative; transition: color 0.15s, background 0.15s;\r\n}", "position: relative; transition: color 0.15s, background 0.15s;\r\n    overflow: hidden;\r\n}", /不得 overflow:hidden/],
+    ['按钮加回 overflow:hidden（裁掉渐隐条）', 'css/app.css', "position: relative; transition: color 0.15s, background 0.15s;\n}", "position: relative; transition: color 0.15s, background 0.15s;\n    overflow: hidden;\n}", /不得 overflow:hidden/],
     ['文字子元素去掉省略', 'css/app.css', '.proj-show-more-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }', '.proj-show-more-text { flex: 1; min-width: 0; white-space: nowrap; }', /文字子元素必须自己承担省略/]
 ];
 
@@ -58,7 +58,10 @@ for (const [name, relFile, from, to, expect] of MUTANTS) {
         let fails = [];
         try {
             const file = path.join(sandbox, 'ui', relFile);
-            const orig = fs.readFileSync(file, 'utf8');
+            /* 【2026-12 CI 修复】沙箱副本先归一成 LF 再匹配：仓库 blob 是 LF，
+               Linux CI checkout 是 LF，Windows 本地靠 autocrlf 才是 CRLF。锚点统一
+               写 LF，任一行尾下都能真实命中，不会在 CI 上静默落空。 */
+            const orig = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
             assert.ok(orig.indexOf(from) >= 0, '变异锚点不存在: ' + from.slice(0, 60));
             fs.writeFileSync(file, orig.replace(from, to));
             fails = checkAll(sandbox);

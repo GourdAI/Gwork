@@ -115,15 +115,17 @@ test('② 真变异对照：把磁盘副本改回 scrollbar-width: thin，① �
     const original = fs.readFileSync(target);
     const txt = original.toString('utf8');
     /* 在事故元素的规则体里塞回标准属性（模拟当年写法回归）。
-       锚点必须用 CRLF：副本行尾是 CRLF（②b/③ 钉住），写 '\n}' 永远匹配不上，
-       变异会静默落空、② 变成空转护栏。 */
-    const ANCHOR = '    display: flex; flex-direction: column;\r\n}';
+       【2026-12 CI 修复】锚点行尾必须与工作区无关：仓库 blob 是 LF，Linux CI
+       checkout 出来就是 LF，只有 Windows 开发机靠 autocrlf=true 变成 CRLF。
+       旧写法把 '\r\n' 写死在锚点里，CI 上永远匹配不上。现先归一成 LF 再匹配。 */
+    const lf = txt.replace(/\r\n/g, '\n');
+    const ANCHOR = '    display: flex; flex-direction: column;\n}';
     /* 锚点存在性前置断言：一旦规则体重排使 replace 落空，变异体==原文件，
         后面的 notEqual 虽也会拦下但报错含糊，这里让失败信息直指原因。 */
-    assert.ok(txt.includes(ANCHOR),
+    assert.ok(lf.includes(ANCHOR),
         '变异锚点丢失：.history-rail-tip-list 规则体已重排，请同步更新 ② 的 ANCHOR');
-    const reverted = txt.replace(ANCHOR,
-        '    display: flex; flex-direction: column;\r\n    scrollbar-width: thin;\r\n}');
+    const reverted = lf.replace(ANCHOR,
+        '    display: flex; flex-direction: column;\n    scrollbar-width: thin;\n}');
     assert.notEqual(reverted, txt, '变异体必须与当前源不同（否则护栏自污染）');
     assert.ok(reverted.includes('scrollbar-width: thin'), '变异未生效');
 
@@ -165,13 +167,19 @@ test('② 真变异对照：把磁盘副本改回 scrollbar-width: thin，① �
         '变异对照不得修改生产源文件 ' + COPIES[0].rel);
 });
 
-test('③ 四份副本都是 CRLF 且无 BOM（修复不得引入行尾/编码回归）', () => {
+/* 【2026-12 CI 修复】原断言「必须是 CRLF」是把 Windows 开发机的本地工作区
+   （autocrlf=true）当成了仓库契约：blob 实际是 LF，Linux CI checkout 出来就是 LF，
+   该断言在 CI 上必然红。真正的契约是【行尾不混合 + 无 BOM】—— 全 CRLF 或全 LF
+   都合法，禁止同一文件里两种行尾并存（那才是编辑器混用造成的真实回归）。 */
+test('③ 四份副本行尾一致（无 CRLF/LF 混用）且无 BOM', () => {
     for (const c of COPIES) {
         if (!c.required && !fs.existsSync(c.abs)) continue;
         const buf = fs.readFileSync(c.abs);
         assert.ok(!(buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF), c.rel + ' 出现 BOM');
         const t = buf.toString('utf8');
-        assert.ok(t.indexOf('\r\n') > -1, c.rel + ' 不是 CRLF');
-        assert.equal((t.match(/(?<!\r)\n/g) || []).length, 0, c.rel + ' 混入裸 LF');
+        const crlf = (t.match(/\r\n/g) || []).length;
+        const bareLf = (t.match(/(?<!\r)\n/g) || []).length;
+        assert.ok(!(crlf > 0 && bareLf > 0),
+            c.rel + ' 行尾混用：CRLF=' + crlf + ' 裸LF=' + bareLf);
     }
 });

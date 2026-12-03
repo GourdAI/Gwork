@@ -42,7 +42,7 @@ const COPIES = [
 ];
 const SELF = __filename;
 
-function readRaw(f) { return fs.readFileSync(f, 'utf8'); }
+function readRaw(f) { return fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n'); }
 function norm(s) { return s.replace(/\r\n/g, '\n'); }
 function stripComments(s) { return norm(s).replace(/\/\*[\s\S]*?\*\//g, ''); }
 
@@ -493,8 +493,10 @@ const MUTATIONS = [
            全文唯一，replace 恰好命中 ::after 本体。 */
         name: '自绘滚动条退回独立 3px 圆角',
         file: 'css/app.css',
-        from: "border-right: var(--scrollbar-thumb-inset, 3px) solid transparent;\r\n    border-radius: var(--scrollbar-radius, 8px);",
-        to: "border-right: var(--scrollbar-thumb-inset, 3px) solid transparent;\r\n    border-radius: 3px;",
+        /* 【2026-12 CI 修复】锚点行尾用 LF：仓库 blob 是 LF、Linux CI checkout 是 LF，
+           旧写法写死 '\r\n' 在 CI 上永远匹配不上。沙箱副本读入时已归一成 LF。 */
+        from: "border-right: var(--scrollbar-thumb-inset, 3px) solid transparent;\n    border-radius: var(--scrollbar-radius, 8px);",
+        to: "border-right: var(--scrollbar-thumb-inset, 3px) solid transparent;\n    border-radius: 3px;",
     },
 ];
 

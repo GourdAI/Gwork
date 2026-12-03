@@ -802,14 +802,19 @@ test('⑦ 真变异对照：chip 退回附件区时护栏必须判红', { skip: 
 });
 
 /* =====================================================================
- * ⑧ 行尾/编码：修复不得引入回归（既有契约同口径）
+ * ⑧ 行尾/编码：修复不得引入回归
+ * 【2026-12 CI 修复】原断言「不得有裸 LF」是把 Windows 开发机的本地工作区
+ * （autocrlf=true）当成了仓库契约：blob 实际是 LF，Linux CI checkout 出来就是
+ * LF，该断言在 CI 上必然红。真正的契约是【同一文件行尾不混用 + 无 BOM】。
  * ===================================================================== */
-test('⑧ 被改动的文件保持 CRLF 且无 BOM', () => {
+test('⑧ 被改动的文件行尾一致（无 CRLF/LF 混用）且无 BOM', () => {
     for (const f of [HISTORY, STREAMING, AUTOMATION, CHAT_HTML, APP_CSS]) {
         const buf = fs.readFileSync(f);
         assert.notStrictEqual(buf[0], 0xEF, path.basename(f) + ' 不得带 BOM');
         const s = buf.toString('utf8');
+        const crlf = (s.match(/\r\n/g) || []).length;
         const lf = (s.match(/(?<!\r)\n/g) || []).length;
-        assert.strictEqual(lf, 0, path.basename(f) + ' 混入了裸 LF（原文件是 CRLF）');
+        assert.ok(!(crlf > 0 && lf > 0),
+            path.basename(f) + ' 行尾混用：CRLF=' + crlf + ' 裸LF=' + lf);
     }
 });

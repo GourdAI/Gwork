@@ -90,15 +90,19 @@ test('② COPIES 的这两条规则逐条同源（不是整文件逐字同源；
     }
 });
 
-test('②b COPIES 都是 CRLF 且无 BOM（修复不得引入行尾/编码回归）', () => {
+/* 【2026-12 CI 修复】原断言「必须是 CRLF」是把 Windows 开发机的本地工作区
+   （autocrlf=true）当成了仓库契约：blob 实际是 LF，Linux CI checkout 出来就是 LF，
+   该断言在 CI 上必然红。真正的契约是【同一文件行尾不混用 + 无 BOM】。 */
+test('②b COPIES 行尾一致（无 CRLF/LF 混用）且无 BOM', () => {
     for (const p of COPIES) {
         const buf = fs.readFileSync(p);
         assert.ok(!(buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF),
             path.relative(ROOT, p) + ' 出现 BOM');
         const txt = buf.toString('utf8');
-        assert.ok(txt.indexOf('\r\n') > -1, path.relative(ROOT, p) + ' 不是 CRLF');
-        assert.equal((txt.match(/(?<!\r)\n/g) || []).length, 0,
-            path.relative(ROOT, p) + ' 混入裸 LF');
+        const crlf = (txt.match(/\r\n/g) || []).length;
+        const bareLf = (txt.match(/(?<!\r)\n/g) || []).length;
+        assert.ok(!(crlf > 0 && bareLf > 0),
+            path.relative(ROOT, p) + ' 行尾混用：CRLF=' + crlf + ' 裸LF=' + bareLf);
     }
 });
 
