@@ -27,11 +27,13 @@ WORKDIR /build
 ADD go.mod go.sum ./
 ADD relaykit/go.mod ./relaykit/go.mod
 ADD tokenkit/go.mod ./tokenkit/go.mod
+# go.mod 里 replace 了 ./pluginkit，go mod download 解析时需要它的 go.mod（与生产 Dockerfile 保持一致）
+ADD pluginkit/go.mod ./pluginkit/go.mod
 RUN go mod download
 
 COPY . .
 COPY --from=builder /build/web/dist ./web/dist
-RUN go build -pgo="$(go list -m -f '{{.Dir}}' github.com/Calcium-Ion/moejs)/default.pgo" -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=$(cat VERSION)'" -o new-api
+RUN go build -pgo="$(go list -m -f '{{.Dir}}' github.com/MoeForge/moejs)/default.pgo" -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=$(cat VERSION)'" -o new-api
 
 # 运行时用本地已有的 alpine:3.21（debian:bookworm-slim 经加速器拉 blob 卡死）。
 # Go 为 CGO_ENABLED=0 静态二进制，不依赖 glibc / libasan8，运行时只需 CA 证书、时区与 wget。
