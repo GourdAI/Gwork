@@ -113,7 +113,7 @@ export function Stats(_props: StatsProps) {
   return (
     <section className='gw-section gw-section--alt'>
       <div className='gw-container'>
-        <div className='gw-stats'>
+        <div className='gw-stats gw-reveal'>
           {stats.map((stat, index) => (
             <div key={stat.label} className='gw-stat'>
               <span className='gw-stat-key'>

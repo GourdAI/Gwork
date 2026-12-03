@@ -52,12 +52,13 @@
 			<text v-else class="app-chat__empty">{{ t('chat.empty') }}</text>
 		</view>
 
-		<!-- 展开态点空白处收起；放在输入区之前，输入区靠渲染顺序盖在它上面 -->
-		<view v-if="expanded" class="app-chat__catcher" @click="expanded = false"></view>
+		<!-- 【2026-12-02 报障①】旧实现在此渲染一张 absolute 全屏 catcher（@click 收起）：键盘弹起后它盖在消息列表上，
+			 原生点击手势把纵向滑动整段吞掉——用户必须先点一下收起输入框才能滚列表。已删除；
+			 收起改为两条路径：手指落在消息列表上（onListTouchStart）或在输入盒留白处纵滑（@blank-scroll） -->
 
 		<app-composer v-model="draft" :expanded="expanded" :model="model" :tag="attachTag" :processing="processing"
 			:column-style="colStyle" input-id="app-chat-composer-input" :attachments="pendingAttachments" @expand="expanded = true"
-			@collapse="expanded = false" @send="onSend" @stop="onStop" @open-model="modelSheetVisible = true"
+			@collapse="expanded = false" @blank-scroll="expanded = false" @send="onSend" @stop="onStop" @open-model="modelSheetVisible = true"
 			@open-plus="plusSheetVisible = true" @remove-attach="onRemoveAttach"></app-composer>
 
 		<app-run-sheet :visible="runSheetVisible" :device="device" :workspace="convWorkspace" :permission="permission"
@@ -350,6 +351,9 @@
 
 	function onListTouchStart(): void {
 		listTouching.value = true
+		// 【2026-12-02 报障①】键盘弹起时手指落在消息列表上 → 收起输入框（textarea 卸载 → 键盘收起），
+		// 列表的滚动手势不受影响。旧 catcher 方案正是为了「点空白收起」而生，却把滑动整段吞掉
+		if (expanded.value) expanded.value = false
 	}
 
 	function onListTouchEnd(): void {
@@ -723,14 +727,6 @@
 			font-size: 12px;
 			text-align: center;
 			color: var(--color-text-tertiary);
-		}
-
-		&__catcher {
-			position: absolute;
-			left: 0;
-			right: 0;
-			top: 0;
-			bottom: 0;
 		}
 	}
 </style>

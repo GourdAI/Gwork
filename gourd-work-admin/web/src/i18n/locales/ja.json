@@ -11,8 +11,8 @@
     "Select a latest.json file to publish to the desktop updater.": "デスクトップ更新プログラムに公開する latest.json ファイルを選択してください。",
     "_copy": "_copy",
     "and the": "および",
-    "By clicking sign in, you agree to our": "サインインをクリックすると、以下に同意したものとみなされます：",
-    "By creating an account, you agree to our": "アカウントを作成すると、以下に同意したものとみなされます：",
+    "By clicking sign in, you agree to our": "サインインをクリックすると、以下に同意したことになります：",
+    "By creating an account, you agree to our": "アカウントを作成すると、以下に同意したことになります：",
     "Toggle password visibility": "パスワードの表示を切り替える",
     "，": "、",
     ", and": "、および",
@@ -1040,8 +1040,6 @@
     "Bulk actions for {{count}} selected records": "選択した {{count}} 件への一括操作",
     "by": "によって",
     "By category": "カテゴリ別",
-    "By clicking sign in, you agree to our": "サインインをクリックすると、以下に同意したことになります：",
-    "By creating an account, you agree to our": "アカウントを作成すると、以下に同意したことになります：",
     "By model author": "モデル提供者別",
     "By quota": "クォータ別",
     "By requests": "リクエスト数別",
@@ -7849,7 +7847,6 @@
     "Automation": "Automation",
     "Break a complex goal into a visible multi-step plan, let sub-agents collaborate, and review or take over at any point.": "複雑な目標を目に見える複数ステップの計画に分解し、サブエージェントに協働させ、いつでも確認・引き継ぎできます。",
     "Bring AI work back to": "Bring AI work back to",
-    "Built for everyday work": "日々の業務のために",
     "Built-in capabilities": "Built-in capabilities",
     "Built-in coding workspace": "Built-in coding workspace",
     "Choose the installer for your operating system.": "Choose the installer for your operating system.",
@@ -8043,6 +8040,13 @@
     "Failed to read latest.json manifest": "Failed to read latest.json manifest",
     "Failed to store latest.json manifest": "Failed to store latest.json manifest",
     "Invalid latest.json manifest: missing version": "Invalid latest.json manifest: missing version",
-    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms"
+    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms",
+    "Gitee": "Gitee",
+    "One desktop,": "ひとつのデスクトップで",
+    "every AI at hand": "すべての AI を手元に",
+    "Ask one model to draft a report, another to build the slides.": "あるモデルに報告書の下書きを頼み、別のモデルにスライドを作らせる。",
+    "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork はモデル、エージェント、スキル、ローカルファイルをひとつのデスクトップ作業場所に集め、会話もコードもドキュメントも同じ場所に保ちます。",
+    "Star on GitHub": "GitHub でスター",
+    "Star on Gitee": "Gitee でスター"
   }
 }

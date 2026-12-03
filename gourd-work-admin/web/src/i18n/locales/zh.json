@@ -11,8 +11,8 @@
     "Select a latest.json file to publish to the desktop updater.": "选择 latest.json 文件并发布给桌面客户端更新程序。",
     "_copy": "_复制",
     "and the": "和",
-    "By clicking sign in, you agree to our": "点击登录，即表示您同意我们的",
-    "By creating an account, you agree to our": "创建账户，即表示您同意我们的",
+    "By clicking sign in, you agree to our": "点击登录即表示您同意我们的",
+    "By creating an account, you agree to our": "创建账户即表示您同意我们的",
     "Toggle password visibility": "切换密码可见性",
     "，": "，",
     ", and": "，和",
@@ -1040,8 +1040,6 @@
     "Bulk actions for {{count}} selected records": "对 {{count}} 条所选记录执行批量操作",
     "by": "由",
     "By category": "按行业",
-    "By clicking sign in, you agree to our": "点击登录即表示您同意我们的",
-    "By creating an account, you agree to our": "创建账户即表示您同意我们的",
     "By model author": "按模型厂商",
     "By quota": "按额度",
     "By requests": "按请求数",
@@ -7849,7 +7847,6 @@
     "Automation": "自动化",
     "Break a complex goal into a visible multi-step plan, let sub-agents collaborate, and review or take over at any point.": "把复杂目标拆成清晰可见的多步计划，让子智能体协同推进，你随时可以复核或接手。",
     "Bring AI work back to": "把 AI 工作带回",
-    "Built for everyday work": "为日常工作而建",
     "Built-in capabilities": "内置能力",
     "Built-in coding workspace": "内置编码工作台",
     "Choose the installer for your operating system.": "选择对应操作系统的安装包。",
@@ -8043,6 +8040,13 @@
     "Failed to read latest.json manifest": "读取 latest.json 失败",
     "Failed to store latest.json manifest": "保存 latest.json 失败",
     "Invalid latest.json manifest: missing version": "无效的 latest.json：缺少 version",
-    "Invalid latest.json manifest: missing platforms": "无效的 latest.json：缺少 platforms"
+    "Invalid latest.json manifest: missing platforms": "无效的 latest.json：缺少 platforms",
+    "Gitee": "Gitee",
+    "One desktop,": "一个桌面，",
+    "every AI at hand": "装下所有 AI",
+    "Ask one model to draft a report, another to build the slides.": "让一个模型起草报告，再让另一个把幻灯片做出来。",
+    "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork 把模型、智能体、技能和本地文件装进同一个桌面工作区，对话、代码和文档始终待在同一个地方。",
+    "Star on GitHub": "在 GitHub 点星",
+    "Star on Gitee": "在 Gitee 点星"
   }
 }

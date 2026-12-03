@@ -25,9 +25,11 @@
 		</view>
 
 		<!-- 收起态整条输入栏均可长按直接进录音：长按手势发生在中央节点上，录音态不销毁节点，move/end 连续派发。
-			box 也挂 touch 系列：长按落在留白区时手势节点是 box；处理器均有 holding 幂等守卫，与 center 重复派发无副作用 -->
+			box 的 touch 系列（onBoxTouch*）：长按落在留白区时手势节点是 box，起录后 move/end 连续派发给既有 holding 处理器（幂等守卫）；
+			【2026-12-02 报障①】非录音态下在 box 上纵向滑动 → emit('blank-scroll') 让宿主收起键盘，
+			键盘弹起时不必「先点一下」才能开始滑消息列表 -->
 		<view class="app-composer__box" :class="boxClass" @click="onBoxClick" @longpress="onBoxLongPress"
-			@touchmove="onTouchMove" @touchend="onTouchEnd" @touchcancel="onTouchCancel">
+			@touchstart="onBoxTouchStart" @touchmove="onBoxTouchMove" @touchend="onBoxTouchEnd" @touchcancel="onBoxTouchCancel">
 			<!-- 中央节点：文字/语音两形态共用同一节点。文字态点击展开、长按下录；语音态按住说话。
 				子节点必须保持单 text 常驻（形态切换只改绑定，不做 v-if 分支切换）——
 				长按下录瞬间若子树重建，原生触摸流会被掐断，滑动状态与松手收尾全部失灵。
@@ -63,10 +65,15 @@
 				@click.stop="emit('stop')">
 				<view class="app-composer__stop-square"></view>
 			</view>
-			<view v-if="!expanded && !processing" v-show="!holding" class="app-composer__circ app-composer__circ--plus" @click.stop="emit('open-plus')">
+			<view v-if="!expanded && !processing && !canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus" @click.stop="emit('open-plus')">
 				<rice-icon name="plus" size="20px" color="var(--color-text-secondary)" />
 			</view>
 
+			<!-- 【2026-12-02 报障②】收起态有内容可发（文字或仅附件）：加号位原位换成发送键，一步即发（旧实现要先点开输入框再点发送）。
+				 回复中由上方停止键顶替（v-if 互斥），按住录音时隐藏。条件用 canSend 不用 hasText：仅附件时 canSend 已为 true -->
+			<view v-if="!expanded && !processing && canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus app-composer__circ--send" @click.stop="onSend">
+				<text class="iconfont app-composer__icon--send">&#xe670;</text>
+			</view>
 			<view v-if="expanded" class="app-composer__tools">
 				<view v-if="speechSupported" class="app-composer__circ" @click.stop="onVoiceClick">
 					<rice-icon name="voice" size="20px" color="var(--color-text-secondary)" />
@@ -159,6 +166,8 @@
 		(e: 'open-model'): void
 		(e: 'open-plus'): void
 		(e: 'remove-attach', index: number): void
+		/** 【2026-12-02】非录音态下在输入盒留白处纵向滑动：宿主据此收起键盘/输入框（草稿经 v-model 保留，不丢） */
+		(e: 'blank-scroll'): void
 	}>()
 
 	/** 上滑取消的位移阈值（px） */
@@ -456,6 +465,44 @@
 		holding.value = false
 		canceling.value = false
 		finishRecord(true)
+	}
+
+	/* ---- box 层触摸分发（2026-12-02）----
+	   录音态：与 center 同一套处理器（长按起录后手势节点可能是 box，move/end 连续派发，holding 幂等守卫）。
+	   非录音态：纵向滑动超阈值 → emit('blank-scroll')，宿主收起键盘/输入框；
+	   横向滑动不介入（宿主 home__narrow 右滑开抽屉手势层照常收到冒泡）。 */
+	const BLANK_SCROLL_DY = 24
+	let boxTouchY: number = 0
+	let boxTouchActive: boolean = false
+
+	function onBoxTouchStart(e: TouchEvent): void {
+		// 起点坐标任何形态都要记：长按起录后手势系统不再派发 touchstart
+		if (e.touches.length > 0) {
+			touchStartY.value = e.touches[0].clientY
+			boxTouchY = e.touches[0].clientY
+		}
+		boxTouchActive = true
+		onTouchStart(e)
+	}
+
+	function onBoxTouchMove(e: TouchEvent): void {
+		onTouchMove(e)
+		if (!boxTouchActive || holding.value || e.touches.length === 0) return
+		const dy: number = e.touches[0].clientY - boxTouchY
+		if (Math.abs(dy) >= BLANK_SCROLL_DY) {
+			boxTouchActive = false
+			emit('blank-scroll')
+		}
+	}
+
+	function onBoxTouchEnd(e: TouchEvent): void {
+		boxTouchActive = false
+		onTouchEnd(e)
+	}
+
+	function onBoxTouchCancel(e: TouchEvent): void {
+		boxTouchActive = false
+		onTouchCancel()
 	}
 
 	function onTouchStart(e: TouchEvent): void {

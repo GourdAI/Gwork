@@ -15,11 +15,12 @@
 
 					<home-hero></home-hero>
 
-					<view v-if="expanded" class="home__catcher" @click="onCollapse"></view>
+					<!-- 【2026-12-02 报障①】旧版此处有 absolute 全屏 catcher（@click 收起）：展开态它盖在 hero 上吞掉触摸，
+						 现改为输入盒留白纵滑 → @blank-scroll 收起 -->
 
 					<app-composer v-model="draft" :expanded="expanded" :model="model" :tag="attachTag"
 						:column-style="chatColumnStyle" :attachments="pendingAttachments"
-						input-id="home-composer-input" @expand="onExpand" @collapse="onCollapse" @send="onSend"
+						input-id="home-composer-input" @expand="onExpand" @collapse="onCollapse" @blank-scroll="onCollapse" @send="onSend"
 						@open-model="openSheet('model')" @open-plus="openSheet('plus')" @remove-attach="onRemoveAttach"></app-composer>
 				</view>
 
@@ -40,12 +41,12 @@
 
 				<home-hero></home-hero>
 
-				<!-- 展开态点空白处收起；放在输入区之前，输入区靠渲染顺序盖在它上面 -->
-				<view v-if="expanded" class="home__catcher" @click="onCollapse"></view>
+				<!-- 【2026-12-02 报障①】旧版此处有 absolute 全屏 catcher（@click 收起）：展开态它盖在 hero 上吞掉触摸，
+					 现改为输入盒留白纵滑 → @blank-scroll 收起 -->
 
 				<app-composer v-model="draft" :expanded="expanded" :model="model" :tag="attachTag"
 					:column-style="chatColumnStyle" :attachments="pendingAttachments"
-					input-id="home-composer-input" @expand="onExpand" @collapse="onCollapse" @send="onSend"
+					input-id="home-composer-input" @expand="onExpand" @collapse="onCollapse" @blank-scroll="onCollapse" @send="onSend"
 					@open-model="openSheet('model')" @open-plus="openSheet('plus')" @remove-attach="onRemoveAttach"></app-composer>
 			</view>
 
@@ -556,7 +557,7 @@
 			flex-direction: column;
 		}
 
-		// 首页态容器：relative 让展开态的 catcher 以它为定位父级，点击层的影响范围锁在容器内
+		// 首页态容器（旧版 relative 是为展开态 catcher 做定位父级，catcher 已删；保留 position 以免影响子级布局）
 		&__main {
 			position: relative;
 			flex: 1;
@@ -568,14 +569,6 @@
 			flex: 1;
 			min-height: 0;
 			flex-direction: column;
-		}
-
-		&__catcher {
-			position: absolute;
-			left: 0;
-			right: 0;
-			top: 0;
-			bottom: 0;
 		}
 
 		// 浮层抽屉遮罩：淡入淡出；渲染顺序在面板之前，面板盖在其上

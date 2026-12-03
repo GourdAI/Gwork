@@ -33,7 +33,7 @@ export function CTA(props: CTAProps) {
   return (
     <section id='about' className='gw-section'>
       <div className='gw-container'>
-        <div className='gw-cta'>
+        <div className='gw-cta gw-reveal'>
           <div>
             <h2>
               {t('Bring AI work back to')}

@@ -71,12 +71,12 @@ export function HowItWorks(_props: HowItWorksProps) {
   return (
     <section id='quickstart' className='gw-section gw-section--alt'>
       <div className='gw-container'>
-        <div className='gw-section-head'>
+        <div className='gw-section-head gw-reveal'>
           <span className='gw-eyebrow'>{t('Quick start')}</span>
           <h2 className='gw-h2'>{t('Three steps to your first task')}</h2>
         </div>
 
-        <ol className='gw-timeline'>
+        <ol className='gw-timeline gw-reveal'>
           {steps.map((step) => (
             <StepItem key={step.num} step={step} />
           ))}

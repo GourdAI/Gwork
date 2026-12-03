@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
+import { GWORK_GITEE_URL, GWORK_GITHUB_URL } from '@/lib/repo-links'
 import { cn } from '@/lib/utils'
 
 interface FooterLink {
@@ -201,6 +202,22 @@ export function Footer(props: FooterProps) {
           </a>
           <a href='/#quickstart' className='gw-footer-link'>
             {t('Quick start')}
+          </a>
+          <a
+            href={GWORK_GITHUB_URL}
+            target='_blank'
+            rel='noopener noreferrer'
+            className='gw-footer-link'
+          >
+            {t('GitHub')}
+          </a>
+          <a
+            href={GWORK_GITEE_URL}
+            target='_blank'
+            rel='noopener noreferrer'
+            className='gw-footer-link'
+          >
+            {t('Gitee')}
           </a>
         </nav>
 

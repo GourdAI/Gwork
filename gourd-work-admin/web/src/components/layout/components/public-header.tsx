@@ -142,6 +142,29 @@ export function PublicHeader(props: PublicHeaderProps) {
     }
   }, [mobileOpen])
 
+  // Mobile menu hygiene: close on Escape, on route change and when the viewport
+  // grows past the hamburger breakpoint (otherwise the fixed panel lingers over
+  // the desktop layout and body scroll stays locked).
+  useEffect(() => {
+    if (!mobileOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileOpen(false)
+    }
+    const onResize = () => {
+      if (window.innerWidth > 1000) setMobileOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [mobileOpen])
+
+  useEffect(() => {
+    setMobileOpen(false)
+  }, [pathname])
+
   useEffect(() => {
     if (!authPromptTarget) return
 

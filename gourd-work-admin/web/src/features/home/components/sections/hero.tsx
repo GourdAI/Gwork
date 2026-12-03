@@ -17,57 +17,73 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ArrowRight, Download } from 'lucide-react'
+import type { CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import { cn } from '@/lib/utils'
 
 import { HeroAppDemo } from '../hero-app-demo'
+import { StarLinks } from '../star-buttons'
 
 interface HeroProps {
-  className?: string
   isAuthenticated?: boolean
 }
 
+/** Fixed star ids for the twinkling backdrop (positions live in CSS nth-child). */
+const STARS = Array.from({ length: 18 }, (_, i) => `star-${i}`)
+
+/** Inline helper: attach the hero entrance stagger index to an element. */
+function stagger(i: number): CSSProperties {
+  return { '--gw-reveal-i': i } as CSSProperties
+}
+
 /**
- * Handbook-style hero: centred mark, plain two-line headline and — instead of
- * the old request/response terminal mock — the desktop app window demo from
- * https://www.gourdwork.com/ (an agent rebuilding the website, revealed on a
- * timeline). No split columns, no gradient text, no aurora glow.
+ * Hero: headline over an ambient starfield. Every entrance effect is a pure CSS
+ * keyframe (no JS needed for the first screen to be visible), staggered per
+ * element via --gw-reveal-i.
  */
-export function Hero(props: HeroProps) {
+export function Hero(_props: HeroProps) {
   const { t } = useTranslation()
 
   return (
-    <section id='top' className={cn('gw-section gw-hero', props.className)}>
-      <div className='gw-container'>
-        <div className='gw-hero-mark'>
+    <section id='top' className='gw-section gw-hero'>
+      <div className='gw-hero-sky' aria-hidden='true'>
+        <div className='gw-hero-aurora gw-hero-aurora--a' />
+        <div className='gw-hero-aurora gw-hero-aurora--c' />
+        <div className='gw-hero-aurora gw-hero-aurora--b' />
+        <div className='gw-hero-grid' />
+        <div className='gw-hero-stars'>
+          {STARS.map((id, i) => (
+            <span key={id} style={{ '--gw-star-i': i } as CSSProperties} />
+          ))}
+        </div>
+        <div className='gw-hero-beam' />
+      </div>
+
+      <div className='gw-container gw-hero-inner'>
+        <div className='gw-hero-mark gw-hero-enter' style={stagger(0)}>
+          <span className='gw-hero-mark-glow' aria-hidden='true' />
           <img src='/logo.png' alt='GWork' />
         </div>
 
-        <span className='gw-hero-badge'>
-          <span className='gw-dot' aria-hidden='true' />
-          {t('Desktop AI Workspace')}
-        </span>
-
-        <h1>
-          {t('One desktop for')}{' '}
-          <span className='gw-accent'>{t('all your AI work')}</span>
+        <h1 className='gw-hero-enter' style={stagger(1)}>
+          {t('One desktop,')}
+          <br />
+          <span className='gw-accent'>{t('every AI at hand')}</span>
         </h1>
 
-        <p className='gw-hero-tagline'>{t('Built for everyday work')}</p>
+        <p className='gw-hero-tagline gw-hero-enter' style={stagger(2)}>
+          {t('Ask one model to draft a report, another to build the slides.')}
+        </p>
 
-        <p className='gw-hero-desc'>
+        <p className='gw-hero-desc gw-hero-enter' style={stagger(3)}>
           {t(
-            'GWork brings multi-model access, agent task orchestration, a skill marketplace and a local workspace together, so conversations, coding, documents and automation all happen on your desktop.'
+            'GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.'
           )}
         </p>
 
-        <div className='gw-hero-actions'>
-          <Button
-            className='gw-btn gw-btn-lg'
-            render={<a href='#downloads' />}
-          >
+        <div className='gw-hero-actions gw-hero-enter' style={stagger(4)}>
+          <Button className='gw-btn gw-btn-lg gw-btn-hero' render={<a href='#downloads' />}>
             <Download className='mr-1.5 size-4' aria-hidden='true' />
             {t('Download GWork')}
             <ArrowRight className='ml-1.5 size-4' aria-hidden='true' />
@@ -81,22 +97,7 @@ export function Hero(props: HeroProps) {
           </Button>
         </div>
 
-        <div className='gw-hero-meta'>
-          <span className='gw-chip'>{t('Chat')}</span>
-          <span className='gw-chip'>{t('Coding')}</span>
-          <span className='gw-chip'>{t('Documents')}</span>
-          <span className='gw-chip'>{t('Automation')}</span>
-        </div>
-
-        <p className='gw-hero-note'>
-          {props.isAuthenticated
-            ? t(
-                'Already signed in? Download the desktop app and connect it to this workspace.'
-              )
-            : t(
-                'Plan, execute and review multi-step tasks without leaving your local workspace.'
-              )}
-        </p>
+        <StarLinks className='gw-hero-enter' style={stagger(5)} />
 
         <HeroAppDemo />
       </div>

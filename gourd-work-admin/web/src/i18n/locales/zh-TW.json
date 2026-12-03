@@ -11,8 +11,8 @@
     "Select a latest.json file to publish to the desktop updater.": "選擇 latest.json 檔案並發布給桌面用戶端更新程式。",
     "_copy": "_複製",
     "and the": "和",
-    "By clicking sign in, you agree to our": "點擊登入，即表示您同意我們的",
-    "By creating an account, you agree to our": "建立帳戶，即表示您同意我們的",
+    "By clicking sign in, you agree to our": "點擊登入即表示您同意我們的",
+    "By creating an account, you agree to our": "建立帳戶即表示您同意我們的",
     "Toggle password visibility": "切換密碼可見性",
     "，": "，",
     ", and": "，和",
@@ -1040,8 +1040,6 @@
     "Bulk actions for {{count}} selected records": "對 {{count}} 筆所選記錄執行批次操作",
     "by": "由",
     "By category": "按行業",
-    "By clicking sign in, you agree to our": "點擊登入即表示您同意我們的",
-    "By creating an account, you agree to our": "建立帳戶即表示您同意我們的",
     "By model author": "按模型廠商",
     "By quota": "按額度",
     "By requests": "按請求數",
@@ -7849,7 +7847,6 @@
     "Automation": "Automation",
     "Break a complex goal into a visible multi-step plan, let sub-agents collaborate, and review or take over at any point.": "把複雜目標拆成清楚可見的多步驟計畫，讓子代理協作推進，你隨時都能複核或接手。",
     "Bring AI work back to": "Bring AI work back to",
-    "Built for everyday work": "為日常工作而建",
     "Built-in capabilities": "Built-in capabilities",
     "Built-in coding workspace": "Built-in coding workspace",
     "Choose the installer for your operating system.": "Choose the installer for your operating system.",
@@ -8043,6 +8040,13 @@
     "Failed to read latest.json manifest": "讀取 latest.json 失敗",
     "Failed to store latest.json manifest": "儲存 latest.json 失敗",
     "Invalid latest.json manifest: missing version": "無效的 latest.json：缺少 version",
-    "Invalid latest.json manifest: missing platforms": "無效的 latest.json：缺少 platforms"
+    "Invalid latest.json manifest: missing platforms": "無效的 latest.json：缺少 platforms",
+    "Gitee": "Gitee",
+    "One desktop,": "一個桌面，",
+    "every AI at hand": "裝下所有 AI",
+    "Ask one model to draft a report, another to build the slides.": "讓一個模型起草報告，再讓另一個把投影片做出來。",
+    "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork 把模型、智慧體、技能和本機檔案裝進同一個桌面工作區，對話、程式碼和文件始終待在同一個地方。",
+    "Star on GitHub": "在 GitHub 點星",
+    "Star on Gitee": "在 Gitee 點星"
   }
 }

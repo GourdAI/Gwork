@@ -11,8 +11,8 @@
     "Select a latest.json file to publish to the desktop updater.": "Sélectionnez un fichier latest.json à publier pour le programme de mise à jour du client de bureau.",
     "_copy": "_copie",
     "and the": "et la",
-    "By clicking sign in, you agree to our": "En cliquant sur se connecter, vous acceptez notre",
-    "By creating an account, you agree to our": "En créant un compte, vous acceptez notre",
+    "By clicking sign in, you agree to our": "En cliquant sur se connecter, vous acceptez nos",
+    "By creating an account, you agree to our": "En créant un compte, vous acceptez nos",
     "Toggle password visibility": "Basculer la visibilité du mot de passe",
     "，": ", ",
     ", and": ", et",
@@ -1040,8 +1040,6 @@
     "Bulk actions for {{count}} selected records": "Actions groupées pour {{count}} fiches",
     "by": "par",
     "By category": "Par catégorie",
-    "By clicking sign in, you agree to our": "En cliquant sur se connecter, vous acceptez nos",
-    "By creating an account, you agree to our": "En créant un compte, vous acceptez nos",
     "By model author": "Par auteur du modèle",
     "By quota": "Par quota",
     "By requests": "Par requêtes",
@@ -7849,7 +7847,6 @@
     "Automation": "Automation",
     "Break a complex goal into a visible multi-step plan, let sub-agents collaborate, and review or take over at any point.": "Décomposez un objectif complexe en plan visible, laissez les sous-agents collaborer, et reprenez la main à tout moment.",
     "Bring AI work back to": "Bring AI work back to",
-    "Built for everyday work": "Conçu pour le travail quotidien",
     "Built-in capabilities": "Built-in capabilities",
     "Built-in coding workspace": "Built-in coding workspace",
     "Choose the installer for your operating system.": "Choose the installer for your operating system.",
@@ -8043,6 +8040,13 @@
     "Failed to read latest.json manifest": "Failed to read latest.json manifest",
     "Failed to store latest.json manifest": "Failed to store latest.json manifest",
     "Invalid latest.json manifest: missing version": "Invalid latest.json manifest: missing version",
-    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms"
+    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms",
+    "Gitee": "Gitee",
+    "One desktop,": "Un seul bureau,",
+    "every AI at hand": "toutes les IA à portée",
+    "Ask one model to draft a report, another to build the slides.": "Demandez à un modèle de rédiger un rapport, à un autre de créer les diapositives.",
+    "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork réunit modèles, agents, compétences et fichiers locaux dans un seul espace de travail, pour que la conversation, le code et les documents restent au même endroit.",
+    "Star on GitHub": "Étoile sur GitHub",
+    "Star on Gitee": "Étoile sur Gitee"
   }
 }

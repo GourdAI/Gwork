@@ -1040,8 +1040,6 @@
     "Bulk actions for {{count}} selected records": "Групповые действия для {{count}} записей",
     "by": "от",
     "By category": "По категориям",
-    "By clicking sign in, you agree to our": "Нажимая «Войти», вы соглашаетесь с нашими",
-    "By creating an account, you agree to our": "Создавая аккаунт, вы соглашаетесь с нашими",
     "By model author": "По автору модели",
     "By quota": "По квоте",
     "By requests": "По запросам",
@@ -7849,7 +7847,6 @@
     "Automation": "Automation",
     "Break a complex goal into a visible multi-step plan, let sub-agents collaborate, and review or take over at any point.": "Разбейте сложную цель на наглядный пошаговый план, поручите подзадачи субагентам и в любой момент проверьте или перехватите управление.",
     "Bring AI work back to": "Bring AI work back to",
-    "Built for everyday work": "Создано для повседневной работы",
     "Built-in capabilities": "Built-in capabilities",
     "Built-in coding workspace": "Built-in coding workspace",
     "Choose the installer for your operating system.": "Choose the installer for your operating system.",
@@ -8043,6 +8040,13 @@
     "Failed to read latest.json manifest": "Failed to read latest.json manifest",
     "Failed to store latest.json manifest": "Failed to store latest.json manifest",
     "Invalid latest.json manifest: missing version": "Invalid latest.json manifest: missing version",
-    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms"
+    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms",
+    "Gitee": "Gitee",
+    "One desktop,": "Один компьютер —",
+    "every AI at hand": "все ИИ под рукой",
+    "Ask one model to draft a report, another to build the slides.": "Попросите одну модель набросать отчёт, а другую — сделать слайды.",
+    "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork объединяет модели, агентов, навыки и локальные файлы в одном рабочем пространстве, чтобы разговор, код и документы всегда были под рукой.",
+    "Star on GitHub": "Звезда на GitHub",
+    "Star on Gitee": "Звезда на Gitee"
   }
 }

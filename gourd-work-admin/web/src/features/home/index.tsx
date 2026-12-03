@@ -27,7 +27,7 @@ import { isLikelyHtml } from '@/lib/content-format'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CTA, Downloads, Features, Hero, HowItWorks, Stats } from './components'
-import { useHomePageContent } from './hooks'
+import { useHomePageContent, useReveal } from './hooks'
 
 export function Home() {
   const { i18n, t } = useTranslation()
@@ -36,6 +36,7 @@ export function Home() {
   const { auth } = useAuthStore()
   const isAuthenticated = !!auth.user
   const { content, isLoaded, isUrl } = useHomePageContent()
+  const revealRef = useReveal<HTMLDivElement>()
 
   const syncIframePreferences = useCallback(() => {
     try {
@@ -122,12 +123,14 @@ export function Home() {
 
   return (
     <PublicLayout showMainContainer={false}>
-      <Hero isAuthenticated={isAuthenticated} />
-      <Stats />
-      <Features />
-      <HowItWorks />
-      <Downloads />
-      <CTA isAuthenticated={isAuthenticated} />
+      <div ref={revealRef}>
+        <Hero isAuthenticated={isAuthenticated} />
+        <Stats />
+        <Features />
+        <HowItWorks />
+        <Downloads />
+        <CTA isAuthenticated={isAuthenticated} />
+      </div>
       <Footer />
     </PublicLayout>
   )

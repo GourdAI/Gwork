@@ -3835,6 +3835,49 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         }
         console.log('PASS  email-bind(mobile): /api/verify nested-literal body → postJson(JSON.stringify) (UTS fail → fake network error root cause); rebind page switches bind/rebind semantics by isBound, hides current-email row when unbound; 18 server error codes + 7 bind-semantics keys × 12 langs');
     }
+    /* ---------------- 34) 【2026-12-02 用户报障「输入框展开态无法上下滑动」+「有文字时滑动后输入框变初始态，发送还得再点两下」】 ----------------
+     * 真因①：宿主在 expanded 态渲染一张 absolute 全屏 catcher（@click 收起）盖在消息列表/hero 上；
+     *   键盘弹起后原生点击手势把纵向滑动整段吞掉，用户必须先点一下收起输入框才能滚列表。
+     *   修复：删 catcher（app-chat + home 两处模板与 &__catcher 样式），收起改走两条路径——
+     *   手指落在消息列表（onListTouchStart）或输入盒留白纵滑（composer emit('blank-scroll')）。
+     * 真因②：收起态只有加号没有发送键，草稿被收起后要先点开再点发送。
+     *   修复：收起态有草稿时加号位原位换成发送键（v-if 互斥：无草稿加号 / 有草稿发送 / 回复中停止）。
+     * 锁 1：三处 catcher 不得回归（模板节点 + 样式块）；
+     * 锁 2：composer 声明 blank-scroll 事件，box 层挂 onBoxTouch* 四件套，纵滑阈值触发；
+     * 锁 3：两宿主都接 @blank-scroll；app-chat 的列表 touchstart 收起输入框；
+     * 锁 4：收起态发送键 v-if 含 !expanded && hasText 且与加号 v-if 互斥。 */
+    {
+        const chat34 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
+        const home34 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'index.uvue'), 'utf8');
+        const comp34 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-composer', 'app-composer.uvue'), 'utf8');
+        // 锁 1：catcher 节点与样式双双退场（剥注释后断言，说明性注释允许出现该词）
+        for (const [name, src] of [['app-chat', chat34], ['home', home34]]) {
+            const code = stripComments(src);
+            assert.ok(!/__catcher/.test(code), name + ': the full-screen expanded catcher (view + style) must stay deleted — it swallowed vertical scrolls over the message list');
+        }
+        // 锁 2：composer 事件 + box 层触摸四件套 + 阈值
+        assert.ok(/\(e: 'blank-scroll'\): void/.test(comp34), 'composer must declare the blank-scroll emit');
+        assert.ok(/@touchstart="onBoxTouchStart" @touchmove="onBoxTouchMove" @touchend="onBoxTouchEnd" @touchcancel="onBoxTouchCancel">/.test(comp34),
+            'composer box must route all four touch phases through onBoxTouch* (record path passthrough + vertical-scroll detect)');
+        const moveFn = comp34.slice(comp34.indexOf('function onBoxTouchMove('), comp34.indexOf('function onBoxTouchEnd('));
+        assert.ok(/if \(!boxTouchActive \|\| holding\.value \|\| e\.touches\.length === 0\) return/.test(moveFn)
+            && /Math\.abs\(dy\) >= BLANK_SCROLL_DY/.test(moveFn) && /emit\('blank-scroll'\)/.test(moveFn),
+            'vertical scroll on the composer box must emit blank-scroll once per gesture, never while recording');
+        const startFn = comp34.slice(comp34.indexOf('function onBoxTouchStart('), comp34.indexOf('function onBoxTouchMove('));
+        assert.ok(/onTouchStart\(e\)/.test(startFn), 'box touchstart must still feed the long-press record path');
+        // 锁 3：两宿主都接事件；app-chat 列表触摸收起
+        assert.equal((home34.match(/@blank-scroll="onCollapse"/g) || []).length, 2, 'home: both wide and narrow composers must handle blank-scroll');
+        assert.ok(/@blank-scroll="expanded = false"/.test(chat34), 'app-chat composer must handle blank-scroll');
+        const listTouch = chat34.slice(chat34.indexOf('function onListTouchStart('), chat34.indexOf('function onListTouchEnd('));
+        assert.ok(/if \(expanded\.value\) expanded\.value = false/.test(listTouch),
+            'touching the message list must collapse the expanded composer (unmounts textarea → keyboard closes) so the list scrolls on the first swipe');
+        // 锁 4：收起态发送键与加号互斥（canSend 口径：有文字或仅附件都可一步即发；仅附件时不得退回加号）
+        assert.ok(/v-if="!expanded && !processing && !canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus" @click\.stop="emit\('open-plus'\)"/.test(comp34),
+            'collapsed plus button must hide when there is content to send (its slot becomes the send button)');
+        assert.ok(/v-if="!expanded && !processing && canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus app-composer__circ--send" @click\.stop="onSend"/.test(comp34),
+            'collapsed state with text or attachment-only must show a one-tap send button in the plus slot (no re-expand needed)');
+        console.log('PASS  composer-scroll(mobile): full-screen catcher deleted in app-chat + home (it ate vertical scrolls), collapse via list touch + composer blank-scroll, collapsed draft shows one-tap send');
+    }
     console.log('ALL MOBILE CHECKS PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });
 

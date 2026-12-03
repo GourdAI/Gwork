@@ -168,97 +168,311 @@ For commercial licensing, please contact support@quantumnous.com
   color: var(--gw-ink-2);
 }
 
-/* ── Hero: centred, no gradient, no split columns ─────────────────────── */
+/* ── Hero: centred, ambient starfield, staggered reveal ─────────────────── */
 .gw-hero {
+  position: relative;
   padding-top: 88px;
-  padding-bottom: 64px;
+  padding-bottom: 72px;
   border-top: 0;
   text-align: center;
+  overflow: hidden;
 }
+/* Ambient backdrop: three soft aurora blobs, a dotted grid, twinkling stars and
+   a top light beam. Colours are derived from theme tokens so light/dark/system
+   modes all keep working. */
+.gw-hero-sky {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.gw-hero-aurora {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: 0.45;
+  animation: gw-aurora-drift 20s ease-in-out infinite alternate;
+  will-change: transform;
+}
+.gw-hero-aurora--a {
+  width: 640px;
+  height: 640px;
+  left: -160px;
+  top: -200px;
+  background: color-mix(in oklch, var(--primary) 60%, transparent);
+}
+.gw-hero-aurora--b {
+  width: 720px;
+  height: 720px;
+  right: -200px;
+  top: 60px;
+  background: color-mix(in oklch, var(--gw-ink-2) 38%, transparent);
+  animation-delay: -9s;
+}
+.gw-hero-aurora--c {
+  width: 520px;
+  height: 520px;
+  left: 50%;
+  top: 140px;
+  transform: translateX(-50%);
+  background: color-mix(in oklch, var(--primary) 32%, transparent);
+  animation: gw-aurora-pulse 12s ease-in-out infinite;
+}
+@keyframes gw-aurora-drift {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(50px, 30px, 0) scale(1.1); }
+}
+@keyframes gw-aurora-pulse {
+  0%, 100% { transform: translateX(-50%) scale(1); opacity: 0.3; }
+  50% { transform: translateX(-50%) scale(1.18); opacity: 0.5; }
+}
+.gw-hero-grid {
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(
+    color-mix(in oklch, var(--foreground) 16%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 28px 28px;
+  -webkit-mask-image: radial-gradient(ellipse 70% 55% at 50% 0%, black, transparent 72%);
+  mask-image: radial-gradient(ellipse 70% 55% at 50% 0%, black, transparent 72%);
+  opacity: 0.6;
+}
+/* Twinkling stars: 18 dots at pseudo-random positions (nth-child) with a
+   per-star duration offset so the field never moves in lock-step. */
+.gw-hero-stars { position: absolute; inset: 0; }
+.gw-hero-stars span {
+  position: absolute;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--gw-ink-2);
+  opacity: 0;
+  animation: gw-twinkle var(--gw-star-dur, 4s) ease-in-out infinite;
+  animation-delay: calc(var(--gw-star-i, 0) * -0.37s);
+}
+.gw-hero-stars span:nth-child(3n) { width: 2px; height: 2px; }
+.gw-hero-stars span:nth-child(5n) { width: 4px; height: 4px; }
+.gw-hero-stars span:nth-child(1) { left: 6%; top: 18%; }
+.gw-hero-stars span:nth-child(2) { left: 14%; top: 56%; --gw-star-dur: 5s; }
+.gw-hero-stars span:nth-child(3) { left: 22%; top: 30%; }
+.gw-hero-stars span:nth-child(4) { left: 31%; top: 72%; --gw-star-dur: 6s; }
+.gw-hero-stars span:nth-child(5) { left: 38%; top: 12%; }
+.gw-hero-stars span:nth-child(6) { left: 44%; top: 44%; --gw-star-dur: 3.5s; }
+.gw-hero-stars span:nth-child(7) { left: 52%; top: 26%; }
+.gw-hero-stars span:nth-child(8) { left: 58%; top: 64%; --gw-star-dur: 5.5s; }
+.gw-hero-stars span:nth-child(9) { left: 65%; top: 9%; }
+.gw-hero-stars span:nth-child(10) { left: 72%; top: 40%; --gw-star-dur: 4.5s; }
+.gw-hero-stars span:nth-child(11) { left: 78%; top: 76%; }
+.gw-hero-stars span:nth-child(12) { left: 84%; top: 22%; --gw-star-dur: 6.5s; }
+.gw-hero-stars span:nth-child(13) { left: 90%; top: 52%; }
+.gw-hero-stars span:nth-child(14) { left: 95%; top: 14%; --gw-star-dur: 4s; }
+.gw-hero-stars span:nth-child(15) { left: 10%; top: 84%; }
+.gw-hero-stars span:nth-child(16) { left: 48%; top: 88%; --gw-star-dur: 5s; }
+.gw-hero-stars span:nth-child(17) { left: 68%; top: 90%; }
+.gw-hero-stars span:nth-child(18) { left: 27%; top: 92%; --gw-star-dur: 3.8s; }
+@keyframes gw-twinkle {
+  0%, 100% { opacity: 0; transform: scale(0.6); }
+  50% { opacity: 0.7; transform: scale(1); }
+}
+.gw-hero-beam {
+  position: absolute;
+  left: 50%;
+  top: -140px;
+  width: 900px;
+  height: 520px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    ellipse at 50% 0%,
+    color-mix(in oklch, var(--primary) 22%, transparent),
+    transparent 70%
+  );
+  animation: gw-beam-breathe 10s ease-in-out infinite;
+}
+@keyframes gw-beam-breathe {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
+}
+.gw-hero-inner { position: relative; z-index: 1; }
+
+/* ── Hero entrance: pure CSS keyframes, no JS dependency ───────────────────
+   The hero is above the fold, so it must NEVER depend on the IntersectionObserver
+   hook. Each `.gw-hero-enter` child carries an explicit --gw-reveal-i so the
+   stagger is stable regardless of DOM order elsewhere on the page.
+   Each element rises + un-blurs; the headline additionally gets a word-level
+   pop so the first screen feels alive without being busy. */
+.gw-hero-enter {
+  animation: gw-hero-in 0.9s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: calc(var(--gw-reveal-i, 0) * 130ms + 60ms);
+}
+@keyframes gw-hero-in {
+  from { opacity: 0; transform: translateY(34px) scale(0.97); filter: blur(10px); }
+  60% { filter: blur(0); }
+  to { opacity: 1; transform: none; filter: blur(0); }
+}
+/* Headline: scale-up + slight overshoot, like the new-api landing hero. */
+.gw-hero h1.gw-hero-enter {
+  animation-name: gw-hero-headline;
+  animation-duration: 1.1s;
+}
+@keyframes gw-hero-headline {
+  from { opacity: 0; transform: translateY(40px) scale(0.9); filter: blur(14px); }
+  60% { filter: blur(0); }
+  to { opacity: 1; transform: none; filter: blur(0); }
+}
+/* Logo drops in from above with a soft bounce. */
+.gw-hero-mark.gw-hero-enter {
+  animation-name: gw-hero-mark-in, gw-mark-float;
+  animation-duration: 0.9s, 6s;
+  animation-delay: calc(var(--gw-reveal-i, 0) * 130ms + 60ms), 1s;
+  animation-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1), ease-in-out;
+  animation-iteration-count: 1, infinite;
+  animation-fill-mode: both, none;
+}
+@keyframes gw-hero-mark-in {
+  from { opacity: 0; transform: translateY(-28px) scale(0.8); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Staggered scroll reveal for below-the-fold sections. Elements start hidden
+   and fade+rise once they enter the viewport; respects prefers-reduced-motion. */
+.gw-reveal {
+  opacity: 0;
+  transform: translateY(18px);
+  transition: opacity 0.7s cubic-bezier(0.16, 1, 0.3, 1),
+    transform 0.7s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.gw-reveal[data-visible='true'] {
+  opacity: 1;
+  transform: none;
+}
+
 .gw-hero-mark {
-  width: 76px;
-  height: 76px;
-  margin: 0 auto 26px;
+  position: relative;
+  width: 84px;
+  height: 84px;
+  margin: 0 auto 28px;
   display: grid;
   place-items: center;
   border: 1px solid var(--gw-line);
-  border-radius: 20px;
+  border-radius: 22px;
   background: var(--gw-paper);
-  box-shadow: 0 6px 22px -14px color-mix(in oklch, var(--foreground) 45%, transparent);
+  box-shadow: 0 10px 30px -16px color-mix(in oklch, var(--foreground) 45%, transparent);
+  /* entrance + float are composed on `.gw-hero-mark.gw-hero-enter` above */
 }
-.gw-hero-mark img { width: 52px; height: 52px; object-fit: contain; border-radius: 10px; }
-.gw-hero-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 13px;
-  margin-bottom: 22px;
-  border: 1px solid var(--gw-line);
-  border-radius: 999px;
-  background: var(--gw-paper-2);
-  font-family: var(--gw-mono);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--gw-ink-2);
+.gw-hero-mark img {
+  width: 56px;
+  height: 56px;
+  object-fit: contain;
+  border-radius: 12px;
 }
-.gw-hero-badge .gw-dot {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--success, #16a34a);
+.gw-hero-mark-glow {
+  position: absolute;
+  inset: -22px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in oklch, var(--primary) 30%, transparent),
+    transparent 70%
+  );
+  animation: gw-glow-spin 14s linear infinite;
+  z-index: -1;
 }
+@keyframes gw-mark-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
+}
+@keyframes gw-glow-spin { to { transform: rotate(360deg); } }
 .gw-hero h1 {
-  font-size: clamp(2.4rem, 6vw, 4rem);
+  font-size: clamp(2.6rem, 6.4vw, 4.4rem);
   font-weight: 800;
-  letter-spacing: -0.035em;
-  line-height: 1.08;
+  letter-spacing: -0.04em;
+  line-height: 1.06;
   color: var(--gw-ink);
 }
+/* Accent line: animated gradient text that slowly shifts hue. */
 .gw-hero h1 .gw-accent {
-  color: var(--gw-ink-2);
-  border-bottom: 2px solid var(--gw-line-2);
-  padding-bottom: 2px;
+  display: inline-block;
+  background: linear-gradient(
+    120deg,
+    var(--primary) 0%,
+    color-mix(in oklch, var(--primary) 55%, #8b5cf6) 45%,
+    color-mix(in oklch, var(--primary) 35%, #ec4899) 80%,
+    var(--primary) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: gw-accent-flow 7s ease-in-out infinite;
+}
+@keyframes gw-accent-flow {
+  0%, 100% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
 }
 .gw-cta-accent { border-bottom: 2px solid var(--gw-line-2); padding-bottom: 2px; }
 .gw-hero-tagline {
-  margin-top: 16px;
-  font-size: 17px;
+  margin-top: 18px;
+  font-size: 18px;
   font-weight: 600;
-  color: var(--gw-ink-2);
+  color: var(--gw-ink);
+  letter-spacing: -0.01em;
 }
 .gw-hero-desc {
-  max-width: 660px;
-  margin: 16px auto 0;
+  max-width: 640px;
+  margin: 14px auto 0;
   font-size: 15px;
   line-height: 1.75;
   color: var(--gw-ink-2);
 }
 .gw-hero-actions {
-  margin-top: 30px;
+  margin-top: 32px;
   display: flex;
-  gap: 10px;
+  gap: 12px;
   justify-content: center;
   flex-wrap: wrap;
 }
-.gw-hero-meta {
-  margin-top: 28px;
-  display: flex;
-  gap: 8px;
-  justify-content: center;
-  flex-wrap: wrap;
+/* Primary hero button: soft shadow + shine sweep on hover. */
+.gw-btn-hero {
+  position: relative;
+  overflow: hidden;
+  box-shadow: 0 12px 30px -14px color-mix(in oklch, var(--primary) 70%, transparent);
+  transition: transform var(--gw-t), box-shadow var(--gw-t);
 }
-.gw-chip {
-  font-family: var(--gw-mono);
-  font-size: 11px;
-  color: var(--gw-ink-2);
-  padding: 5px 12px;
-  border: 1px solid var(--gw-line);
-  border-radius: 999px;
-  background: var(--gw-paper-2);
+.gw-btn-hero::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.28) 50%, transparent 70%);
+  transform: translateX(-120%);
+  transition: transform 0.7s ease;
+  pointer-events: none;
 }
-.gw-hero-note {
+.gw-btn-hero:hover { transform: translateY(-2px); box-shadow: 0 18px 36px -14px color-mix(in oklch, var(--primary) 75%, transparent); }
+.gw-btn-hero:hover::after { transform: translateX(120%); }
+/* Open-source Star links: plain icon + text, no button chrome. */
+.gw-star-links {
   margin-top: 22px;
-  font-size: 12.5px;
-  color: var(--gw-ink-3);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 22px;
+  flex-wrap: wrap;
 }
+.gw-star-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--gw-ink-2);
+  white-space: nowrap;
+  transition: color var(--gw-t), transform var(--gw-t);
+}
+.gw-star-link:hover { color: var(--gw-ink); transform: translateY(-1px); }
+.gw-star-link-icon { width: 16px; height: 16px; flex: none; }
 
 /* ── Hero app-window demo (from gourdwork.com) ──────────────────────────
    A desktop GWork window running an agent task on a timeline. All surfaces
@@ -723,10 +937,16 @@ For commercial licensing, please contact support@quantumnous.com
   box-shadow: 0 12px 28px -18px color-mix(in oklch, var(--foreground) 40%, transparent);
   padding: 14px 24px 20px;
 }
+/* The dropdown only belongs to the ≤1000px nav (where the hamburger is
+   visible). Above that breakpoint the desktop nav is shown and any still-open
+   mobile menu must not flash on screen while the viewport is resized. */
+@media (min-width: 1001px) {
+  .gw-mobile-menu { display: none; }
+}
 .gw-mobile-menu nav { display: flex; flex-direction: column; gap: 2px; }
 .gw-mobile-menu nav a { padding: 10px 12px; border-radius: 6px; font-size: 14px; font-weight: 500; color: var(--gw-ink-2); }
 .gw-mobile-menu nav a:hover { background: var(--gw-paper-2); color: var(--gw-ink); }
-.gw-mobile-menu .gw-mobile-cta { margin-top: 12px; display: flex; }
+.gw-mobile-menu .gw-mobile-cta { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
 .gw-mobile-signin {
   display: inline-flex;
   align-items: center;
@@ -759,15 +979,93 @@ For commercial licensing, please contact support@quantumnous.com
   .gw-pgroup-name { border-right: 0; border-bottom: 1px solid var(--gw-line); }
 }
 @media (max-width: 720px) {
-  .gw-section { padding: 56px 0; }
-  .gw-hero { padding-top: 56px; padding-bottom: 44px; }
+  :root { --gw-nav-h: 52px; }
+  .gw-container { padding-inline: 18px; }
+  .gw-nav-inner { padding: 0 14px 0 18px; gap: 10px; }
+  .gw-nav-mobile { gap: 4px; }
+  .gw-section { padding: 52px 0; }
+  .gw-section-head { margin-bottom: 30px; }
+  .gw-h2 { margin-top: 10px; }
+
+  /* Hero: tighter vertical rhythm, smaller type, full-width buttons */
+  .gw-hero { padding-top: 44px; padding-bottom: 40px; }
+  .gw-hero-mark { width: 64px; height: 64px; margin-bottom: 20px; border-radius: 18px; }
+  .gw-hero-mark img { width: 44px; height: 44px; }
+  .gw-hero-mark-glow { inset: -16px; }
+  .gw-hero-tagline { margin-top: 12px; font-size: 15px; }
+  .gw-hero-desc { margin-top: 12px; font-size: 14px; line-height: 1.7; }
+  .gw-hero-actions { margin-top: 24px; flex-direction: column; gap: 8px; }
+  .gw-hero-actions .gw-btn { width: 100%; }
+  .gw-star-links { margin-top: 16px; gap: 16px; }
+  .gw-star-link { font-size: 13px; }
+  .gw-hero-aurora { filter: blur(60px); }
+  .gw-hero-aurora--a { width: 380px; height: 380px; left: -160px; top: -120px; }
+  .gw-hero-aurora--b { width: 420px; height: 420px; right: -220px; top: 60px; }
+  .gw-hero-aurora--c { width: 320px; height: 320px; top: 120px; }
+  .gw-hero-beam { width: 520px; height: 360px; }
+  .gw-hero-grid { background-size: 22px 22px; }
+
+  /* App window demo */
+  .gw-app-visual { margin-top: 32px; }
+  .gw-app-window { border-radius: 12px; }
+  .gw-app-winbar { height: 40px; padding: 0 12px; }
+  .gw-app-winstatus span:last-child { display: none; }
+  .gw-app-body { height: 400px; }
+  .gw-app-chat { padding: 14px 14px; gap: 11px; }
+  .gw-app-msg { max-width: 100%; font-size: 12.5px; }
+  .gw-app-input { margin: 0 12px 12px; padding: 9px 12px; border-radius: 12px; }
+  .gw-app-input-chip { display: none; }
+
+  /* Stats: 2×2 */
   .gw-stats { grid-template-columns: repeat(2, 1fr); }
+  .gw-stat { padding: 16px 16px; }
+  .gw-stat-value { font-size: 22px; }
+  .gw-stat-label { font-size: 12px; }
   .gw-stat:nth-child(2) { border-right: 0; }
   .gw-stat:nth-child(1), .gw-stat:nth-child(2) { border-bottom: 1px solid var(--gw-line); }
-  .gw-cta { padding: 32px 24px; }
-  .gw-cta-actions { width: 100%; }
-  .gw-app-body { height: 420px; }
-  .gw-app-msg { max-width: 96%; }
+
+  /* Spec table: stack number + title, desc below */
+  .gw-spec-head { display: none; }
+  .gw-spec-row { grid-template-columns: 32px minmax(0, 1fr); gap: 6px 12px; padding: 14px 16px; }
+  .gw-spec-desc { font-size: 13px; }
+  .gw-spec-title { font-size: 14px; }
+
+  /* Timeline */
+  .gw-step { grid-template-columns: 38px minmax(0, 1fr); gap: 14px; padding-bottom: 30px; }
+  .gw-step-num { width: 36px; height: 36px; font-size: 12.5px; }
+  .gw-step::before { left: 18px; top: 38px; }
+  .gw-step-title { font-size: 15px; }
+  .gw-step-desc { font-size: 13px; }
+
+  /* Downloads */
+  .gw-pgroup-name { padding: 14px 16px; font-size: 14px; }
+  .gw-prow { padding: 12px 14px; gap: 10px; min-height: 0; }
+  .gw-prow-label { font-size: 13px; }
+  .gw-prow .gw-btn { flex: none; }
+
+  /* Open source / CTA */
+  .gw-cta { padding: 28px 18px; gap: 20px; }
+  .gw-cta h2 { font-size: 1.5rem; }
+  .gw-cta-actions { width: 100%; flex-direction: column; }
+  .gw-cta-actions .gw-btn { width: 100%; }
+
+  /* Footer */
+  .gw-footer-inner { padding: 26px 18px; gap: 14px; }
+  .gw-footer-brand { flex-wrap: wrap; }
+  .gw-footer-brand .gw-sub { width: 100%; }
+  .gw-footer-links { gap: 14px; }
+  .gw-footer-tagline { margin-left: 0; width: 100%; }
+  .gw-mobile-menu { padding: 12px 18px 18px; }
+}
+
+/* Very narrow phones (≤480px): keep everything single-column and readable */
+@media (max-width: 480px) {
+  .gw-brand .gw-wordmark { max-width: 96px; }
+  .gw-hero h1 { font-size: 2.15rem; letter-spacing: -0.035em; }
+  .gw-stats { grid-template-columns: 1fr; }
+  .gw-stat { border-right: 0; border-bottom: 1px solid var(--gw-line); }
+  .gw-stat:last-child { border-bottom: 0; }
+  .gw-footer-copy { font-size: 11.5px; }
 }
 
 /* ── Shared link primitives (used inside and outside link groups) ─────── */
@@ -816,4 +1114,12 @@ For commercial licensing, please contact support@quantumnous.com
   .gw-nav-links a, .gw-spec-row, .gw-about-card, .gw-footer-links a, .gw-footer-link { transition: none; }
   .gw-app-step { opacity: 1; transform: none; animation: none; }
   .gw-app-winstatus-busy .gw-app-statusdot, .gw-app-caret::after { animation: none; }
+  .gw-reveal { opacity: 1; transform: none; transition: none; }
+  .gw-hero-enter, .gw-hero h1.gw-hero-enter, .gw-hero-mark.gw-hero-enter { animation: none; }
+  .gw-hero-aurora, .gw-hero-beam, .gw-hero-mark-glow, .gw-hero-stars span,
+  .gw-hero h1 .gw-accent { animation: none; }
+  .gw-hero h1 .gw-accent { background-position: 0% 50%; }
+  .gw-star-link { transition: none; }
+  .gw-star-link:hover, .gw-btn-hero:hover { transform: none; }
+  .gw-btn-hero, .gw-btn-hero::after { transition: none; }
 }

@@ -210,7 +210,7 @@ export function Downloads(props: DownloadsProps) {
   return (
     <section id='downloads' className={cn('gw-section gw-section--alt', props.className)}>
       <div className='gw-container'>
-        <div className='gw-section-head'>
+        <div className='gw-section-head gw-reveal'>
           <span className='gw-eyebrow'>{t('Multi-platform downloads')}</span>
           <h2 className='gw-h2'>{t('All downloads')}</h2>
           <p>{t('Every GWork installer, for all supported platforms.')}</p>
@@ -246,7 +246,7 @@ export function Downloads(props: DownloadsProps) {
           ) : null}
         </div>
 
-        <div className='gw-ptable'>
+        <div className='gw-ptable gw-reveal'>
           {platforms.map((platform) => (
             <PlatformGroup
               key={platform.id}

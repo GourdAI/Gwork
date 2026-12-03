@@ -11,7 +11,7 @@
     "Select a latest.json file to publish to the desktop updater.": "Chọn tệp latest.json để phát hành cho trình cập nhật trên máy tính để bàn.",
     "_copy": "_bản sao",
     "and the": "và",
-    "By clicking sign in, you agree to our": "Bằng cách nhấp vào đăng nhập, bạn đồng ý với",
+    "By clicking sign in, you agree to our": "Bằng cách nhấp đăng nhập, bạn đồng ý với",
     "By creating an account, you agree to our": "Bằng cách tạo tài khoản, bạn đồng ý với",
     "Toggle password visibility": "Bật/tắt hiển thị mật khẩu",
     "，": ", ",
@@ -1040,8 +1040,6 @@
     "Bulk actions for {{count}} selected records": "Thao tác hàng loạt cho {{count}} bản ghi đã chọn",
     "by": "by",
     "By category": "Theo danh mục",
-    "By clicking sign in, you agree to our": "Bằng cách nhấp đăng nhập, bạn đồng ý với",
-    "By creating an account, you agree to our": "Bằng cách tạo tài khoản, bạn đồng ý với",
     "By model author": "Theo nhà phát triển mô hình",
     "By quota": "Theo hạn ngạch",
     "By requests": "Theo số yêu cầu",
@@ -7849,7 +7847,6 @@
     "Automation": "Automation",
     "Break a complex goal into a visible multi-step plan, let sub-agents collaborate, and review or take over at any point.": "Chia mục tiêu phức tạp thành kế hoạch nhiều bước rõ ràng, để các tác nhân phụ phối hợp và bạn có thể xem lại hoặc tiếp quản bất cứ lúc nào.",
     "Bring AI work back to": "Bring AI work back to",
-    "Built for everyday work": "Xây dựng cho công việc hằng ngày",
     "Built-in capabilities": "Built-in capabilities",
     "Built-in coding workspace": "Built-in coding workspace",
     "Choose the installer for your operating system.": "Choose the installer for your operating system.",
@@ -8043,6 +8040,13 @@
     "Failed to read latest.json manifest": "Failed to read latest.json manifest",
     "Failed to store latest.json manifest": "Failed to store latest.json manifest",
     "Invalid latest.json manifest: missing version": "Invalid latest.json manifest: missing version",
-    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms"
+    "Invalid latest.json manifest: missing platforms": "Invalid latest.json manifest: missing platforms",
+    "Gitee": "Gitee",
+    "One desktop,": "Một desktop,",
+    "every AI at hand": "mọi AI trong tầm tay",
+    "Ask one model to draft a report, another to build the slides.": "Nhờ một mô hình soạn báo cáo, rồi nhờ mô hình khác làm slide.",
+    "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork đưa mô hình, agent, kỹ năng và file cục bộ vào cùng một không gian làm việc, để hội thoại, mã nguồn và tài liệu luôn ở một chỗ.",
+    "Star on GitHub": "Sao trên GitHub",
+    "Star on Gitee": "Sao trên Gitee"
   }
 }

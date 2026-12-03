@@ -113,7 +113,7 @@ export function Features(_props: FeaturesProps) {
   return (
     <section id='features' className='gw-section'>
       <div className='gw-container'>
-        <div className='gw-section-head'>
+        <div className='gw-section-head gw-reveal'>
           <span className='gw-eyebrow'>{t('Product capabilities')}</span>
           <h2 className='gw-h2'>{t('Stay at the forefront')}</h2>
           <p>
@@ -123,7 +123,7 @@ export function Features(_props: FeaturesProps) {
           </p>
         </div>
 
-        <div className='gw-spec'>
+        <div className='gw-spec gw-reveal'>
           {features.map((feature) => (
             <SpecRow key={feature.id} feature={feature} />
           ))}
