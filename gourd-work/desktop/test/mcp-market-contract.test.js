@@ -104,7 +104,7 @@ test('③ bootstrap 加载 app-mcp-market.js，且必须在 app-skills.js 之前
   assert.match(read(path.join(ST, 'index.html')), /css\/mcp-market\.css/, 'static: 未引入市场样式');
 });
 
-test('④ 市场模块三个内置目录源（魔搭/腾讯云/Smithery），不硬编码 Token，不实现自建官方源/用户自定义源', () => {
+test('④ 市场模块四个内置目录源（精选/魔搭/腾讯云/Smithery），不硬编码 Token，不实现自建官方源/用户自定义源', () => {
   VARIANTS.forEach(v => {
     const s = read(path.join(v.base, 'js', 'app-mcp-market.js'));
     assert.match(s, /\/web\/settings\/mcp\/market\/servers/, v.tag + ': 未接后端列表端点');
@@ -112,10 +112,13 @@ test('④ 市场模块三个内置目录源（魔搭/腾讯云/Smithery），不
     /* 2026-11 集成 SolonCode v2026.11 连接器市场：三个内置目录源
      * modelscope（默认）/ tencent / smithery，源切换走 app-skills.js 二级导航
      * （与技能页「已安装/各市场」同构，用户拍板「不要再显示广场」）。
+     * 2026-12 新增 `featured`（精选，排目录源之前）：内核 mcp::featured 编译期
+     * 静态表（远程 MCP + OAuth 扫码授权），走与本文件完全同一条安装管线，
+     * 零体积。详见 ㉚ 精选护栏。
      * 已删除且不得复活的是**自建官方源**（official）与用户自定义目录源
-     * （addSource/customSource —— 用户明确否决过），与本轮三个公开目录源无关。 */
-    assert.match(s, /SOURCES\s*=\s*\['modelscope',\s*'tencent',\s*'smithery'\]/,
-      v.tag + ': 三源白名单漂移（须与后端 normalize_source 同口径）');
+     * （addSource/customSource —— 用户明确否决过），与本轮四个内置源无关。 */
+    assert.match(s, /SOURCES\s*=\s*\['featured',\s*'modelscope',\s*'tencent',\s*'smithery'\]/,
+      v.tag + ': 四源白名单漂移（须与后端 normalize_source 同口径）');
     assert.match(s, /state\.source/, v.tag + ': 缺 state.source（多源状态）');
     assert.match(s, /p\.set\('source'/, v.tag + ': 列表查询必须携带 source 参数');
     assert.match(s, /setSource/, v.tag + ': 缺 setSource（源切换入口）');
@@ -168,7 +171,7 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        *    （带 {msg} 占位）与 retry：此前错误文案硬编码中文，12 语种下
        *    英文用户会看到中文 toast。
        * 既防缺键（界面裸键）也防死键复活。 */
-      ['title', 'source_modelscope', 'source_tencent', 'source_smithery',
+      ['title', 'source_featured', 'source_modelscope', 'source_tencent', 'source_smithery',
         'search_placeholder', 'installed', 'empty', 'required',
         'verified', 'connect', 'connect_title', 'save_connect', 'cancel', 'config',
         'load_failed', 'install_failed', 'installed_names', 'detail_failed', 'retry',
@@ -187,8 +190,10 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        * 被重新引入 —— 前者是已定性的 P0 虚假内容，后者与整卡点击语义重复。 */
       assert.ok(!('try_it' in mkt), f + ': try_it 已随「试试这样用」区块删除，不得复活');
       assert.ok(!('detail' in mkt), f + ': detail 已随卡片文字按钮删除，不得复活');
-      /* 「精选」概念移除（featured_only/featured_badge 死键不得复活）。 */
-      assert.ok(!('featured_only' in mkt), f + ': featured_only 已随「精选」概念移除，不得复活');
+      /* 「精选」**概念**在 2026-12 以 `featured` 源的形式重新启用（内核静态表，
+       * 见 ㉚），但那是目录源 tab，不是卡片上的「精选」徽标/筛选勾选。
+       * featured_only/featured_badge 仍是死键，不得复活。 */
+      assert.ok(!('featured_only' in mkt), f + ': featured_only 是旧「精选」筛选勾选的死键，不得复活');
       assert.ok(!('featured_badge' in mkt), f + ': featured_badge 已随「精选」概念移除，不得复活');
       /* 自建官方源死键不得复活（source_official）。source_modelscope 在
        * SolonCode 集成轮以「三源 tab 展示名」语义回归（见上方必含键集），
@@ -240,8 +245,10 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        * /-rt_installed（运行时就绪中间态 toast 退役，成功统一报 installed_names）
        * /+rt_conn_failed（运行时装好但重连仍失败，带 {msg}）。32→31。
        * 2026-11 「加号在转」报障轮：+connecting（安装中 spinner 的 title 与
-       * 弹窗主按钮进度文案）。31→32。 */
-      assert.equal(Object.keys(mkt).length, 32, f + ': market 键数漂移，键集契约需同步更新');
+       * 弹窗主按钮进度文案）。31→32。
+       * 2026-12 精选源轮（用户拍板「开个精选，把扫码授权的加上，不影响
+       * 安装包大小」）：+source_featured（二级导航「精选」tab 展示名）。32→33。 */
+      assert.equal(Object.keys(mkt).length, 33, f + ': market 键数漂移，键集契约需同步更新');
       /* 确认门死键防复活：自动代装没有「下载并安装」确认按钮，也没有
        * 「运行环境已就绪」中间态成功 toast（装好+重连成功才报安装完成）。 */
       assert.ok(!('rt_install' in mkt), f + ': rt_install 已随确认按钮退役，不得复活');
@@ -1781,4 +1788,65 @@ test('㉞ 缺运行时零点击自动代装：装好+重连成功才报完成，
         tag + ': 用户关闭后不得再报「安装完成」');
     }
   }
+});
+
+/* ===== ㊱ 精选源（2026-12，用户拍板「开个精选，把扫码授权的加上，
+ * 只要不影响安装包大小都可以」）=====
+ *
+ * 精选 = 内核 `mcp::featured` 编译期静态表（远程 MCP + OAuth 扫码授权），
+ * 与 2026-11 删除的自建官方源**不是一回事**：不拉 admin 远程目录、不装
+ * 厂商 CLI、不打包运行时。四条红线：
+ *  A. 零体积：featured.rs 不得出现 npm install / 厂商 CLI / Node 运行时相关
+ *     字面量；安装必须复用 mcp_server_add（与魔搭同一条管线）。
+ *  B. 列表/详情/安装全部按 `featured:` id 前缀分流到本地表，不请求上游。
+ *  C. 认证链路：条目 auth 声明带 authType=oauth；授权服务器一律由标准 RFC 9728
+ *     PRM 发现，`authorizationServerIssuer` 硬编码回落已于 2026-12 删除（其前提
+ *     「腾讯文档 PRM 404」是打错 URL 的误判，PRM 是路径插入式发现），三处承载点
+ *     （sanitize 白名单 / auth_spec_for FIELDS / AuthSpec 字段）+ 回落函数都不得复活。
+ *  D. 前端：CONN_SOURCES 四源且 featured 在首位；精选条目走与魔搭同一套
+ *     cards()/showDetail/install()，不得另造一套精选专用渲染。 */
+test('㊱ 精选源：内核静态表零体积 + featured: 前缀分流 + 禁止 issuer 硬编码回落 + 前端复用同一管线', () => {
+  const core = path.join(REPO, 'gourd-work', 'core', 'src');
+  const feat = read(path.join(core, 'mcp', 'featured.rs'));
+  const api = read(path.join(core, 'server', 'mcp_market_api.rs'));
+  const auth = read(path.join(core, 'mcp', 'auth.rs'));
+  const st = read(path.join(core, 'server', 'settings_api.rs'));
+  const aa = read(path.join(core, 'server', 'mcp_auth_api.rs'));
+  const mod = read(path.join(core, 'mcp', 'mod.rs'));
+
+  // 模块注册 + 分流。
+  assert.match(mod, /pub mod featured;/, 'mcp/mod.rs 未注册 featured 模块');
+  assert.match(api, /pub const SOURCE_FEATURED: &str = "featured";/, '缺 SOURCE_FEATURED 常量');
+  assert.match(api, /SOURCE_FEATURED => SOURCE_FEATURED,/, 'normalize_source 未放行 featured');
+  assert.match(api, /starts_with\("featured:"\)[\s\S]{0,80}SOURCE_FEATURED/, 'source_of_id 未识别 featured: 前缀');
+  assert.match(api, /SOURCE_FEATURED => Ok\(crate::mcp::featured::servers\(/, '列表未分流到本地精选表');
+  assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::categories\(\)/, '分类未分流到本地精选表');
+  assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::detail\(id\)/, '详情未分流到本地精选表');
+  // A. 零体积红线。
+  /* 只钉执行面（进程/网络/运行时安装器），不钉注释文字：featured.rs 的模块文档
+   * 本来就要解释「为什么不像 veryclaw 那样 npm install 厂商 CLI」。 */
+  assert.ok(!/Command::new|std::process|reqwest::|tokio::process|runtime::|RuntimeInstaller|include_bytes!|include_str!/.test(feat),
+    'featured.rs 不得拉起进程/发网络请求/打运行时安装器/内嵌资源 —— 精选必须零体积');
+  assert.match(feat, /"type": "streamable_http"/, '精选条目必须是远程 MCP（streamable_http）');
+  // B. install 零分叉：不得出现精选专用安装分支。
+  assert.ok(!/featured_install|install_featured/.test(api), '不得另造精选专用 install（必须复用 mcp_market_install）');
+  assert.match(api, /attach_catalog_meta\(&data, &body\.id, &mut entries\)/, '精选条目也必须经 attach_catalog_meta 落 marketId');
+  // C. 禁止 issuer 硬编码回落（PRM 是授权服务器信息的唯一来源）。
+  // 只钉执行面：结构体字段 + detail() 写入；模块文档/测试里提到该 key 来说明「不得出现」是允许的。
+  assert.ok(!/pub auth_issuer: /.test(feat), 'featured.rs 不得再有 auth_issuer 字段');
+  assert.ok(!/auth\["authorizationServerIssuer"\]/.test(feat), 'featured.rs detail() 不得写 authorizationServerIssuer');
+  assert.ok(!/authorizationServerIssuer/.test(st), 'settings_api::sanitize_auth_decl 不得放行 authorizationServerIssuer');
+  assert.ok(!/authorizationServerIssuer|auth_issuer/.test(aa), 'mcp_auth_api::auth_spec_for 不得读 issuer');
+  assert.ok(!/pub auth_issuer: String|discover_authorization_server|reason\.contains\("404"\)/.test(auth), 'auth.rs 不得复活 PRM 404 → issuer 回落');
+  assert.match(auth, /fetch_protected_resource_metadata\(&client, &server_url, &resource, &challenge\)/, '浏览器/设备流都必须走标准 PRM 发现');
+  // D. 前端四源 + 复用同一管线。
+  VARIANTS.forEach(v => {
+    const sk = read(path.join(v.base, 'js', 'app-skills.js'));
+    assert.match(sk, /CONN_SOURCES = \['featured', 'modelscope', 'tencent', 'smithery'\]/,
+      v.tag + ': CONN_SOURCES 四源漂移');
+    assert.match(sk, /featured: '精选'/, v.tag + ': 缺 featured tab 兜底标签');
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+    assert.ok(!/featuredCard|renderFeatured|featured-grid/.test(mk), v.tag + ': 不得另造精选专用渲染（必须复用 cards/showDetail/install）');
+    assert.match(mk, /detail_by_id|API\.detail \+ '\?id=' \+ encodeURIComponent\(id\)/, v.tag + ': 详情必须走统一 detail 端点');
+  });
 });

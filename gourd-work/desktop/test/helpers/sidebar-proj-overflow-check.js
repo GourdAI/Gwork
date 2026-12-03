@@ -108,7 +108,11 @@ function checkAll(dir) {
     const syncFn = slice(hist, 'function syncWsGroupFilterVisibility() {', 'for (var i = 0; i < groups.length; i++) {');
     must(/if \(!filtering\) \{[\s\S]{0,400}?\.proj-sessions\.overflow \.sidebar-item\.proj-overflow-row\[style\*="display"\][\s\S]{0,200}?\.style\.display = ''/.test(syncFn),
         '非过滤态必须清掉溢出行的 inline display');
-    must(syncFn.indexOf('if (!filtering) {') < syncFn.indexOf('if (!groups.length) return;'), '清 inline 必须在「无分组早退」之前');
+    /* 统一视图（2026-12）起 syncWsGroupFilterVisibility 不再有「无分组早退」：最近区 / .ws-flat 的显隐
+       收敛与分组无关，早退已整体移除。口径改为：若早退存在则清 inline 必须在它之前；若不存在则直接满足
+       （更强的保证）。 */
+    const earlyReturnAt = syncFn.indexOf('if (!groups.length) return;');
+    must(earlyReturnAt === -1 || syncFn.indexOf('if (!filtering) {') < earlyReturnAt, '清 inline 必须在「无分组早退」之前（或早退已移除）');
     must(!/return;/.test(syncFn.slice(syncFn.indexOf('var filtering ='), syncFn.indexOf('if (!filtering) {'))), '清 inline 之前（filtering 判定之后）不得有任何早退 return');
 
     /* ⑦ CSS：隐藏规则、过滤态解除、按钮隐藏、箭头旋转、渐隐、悬停淡出。

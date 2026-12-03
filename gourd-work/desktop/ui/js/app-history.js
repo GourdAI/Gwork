@@ -30,29 +30,30 @@ function restoreActiveSession() {
        保留记录不删，切换全局/项目视图或工作空间后列表重载时会再次尝试恢复。 */
 }
 
-/* ===== 历史会话视图（tab：项目 / 对话）===== */
-/* 统一 work- 会话按有无所属根分两类：全局会话（安装目录，无根）/ 项目会话（项目根下）。
-   侧栏提供两个 tab：
-   - 项目 tab（'project'）：已登记项目为文件夹节点嵌套各自会话；绑定该项目的定时任务嵌套在对应项目节点下。
-   - 对话 tab（'global'）：仅全局会话（非工作空间下），按时间倒序平铺；未绑定项目的定时任务追加在列表尾部。
-   手动切换 tab 持久化；项目树不依赖工作空间选择。code 模式恒为项目视图（当前项目根平铺），tab 行隐藏。 */
+/* ===== 历史会话视图（统一视图：最近 + 分组）=====
+   统一 work- 会话按有无所属根分两类：全局会话（安装目录，无根）/ 项目会话（项目根下）。
+   侧栏不再分「对话 / 项目」两个 tab（2026-12 对标 WorkBuddy 用户拍板）：
+   - 「最近」区：只放本地全局（无项目）会话，按时间倒序，默认露 5 条，超出折叠为「查看更多 (N)」；
+   - 「分组」区：各项目为折叠节点（文件夹图标 + 名称）嵌套各自会话（含溢出折叠）；
+     连着远端时按机器再分一层（单台在线远端时省略这层，直接平铺项目组）。
+   旧版持久化的 'global' / 'project' 值一律视为统一视图；effectiveHistoryScope 恒返回 'project'
+   （外部模块 app-ui.js / app-workspace.js 仍以它做「新建会话后列表可见」联动，语义已天然满足）。
+   code 模式恒为项目根平铺（本模块 updateHistoryUI 的 else 分支），不走本视图。 */
 var LS_HISTORY_SCOPE = 'gourdai-history-scope';
-try { window.chatHistoryScope = localStorage.getItem(LS_HISTORY_SCOPE) || ''; } catch (e) { window.chatHistoryScope = ''; }
+try { localStorage.removeItem(LS_HISTORY_SCOPE); } catch (e) {}
+window.chatHistoryScope = 'project';
 
-/* 默认视图恒为项目 tab（项目树不依赖工作空间选择，始终可渲染） */
 function defaultHistoryScope() {
     return 'project';
 }
-/* 有效视图：code 恒项目；chat 取持久化值，缺省项目 */
+/* 有效视图：code 恒项目；chat 恒统一视图（'project'） */
 function effectiveHistoryScope() {
     if (window.appMode === 'code') return 'project';
-    return window.chatHistoryScope || defaultHistoryScope();
+    return 'project';
 }
-/* 切换视图（reload=false 供工作空间切换后由调用方统一重载列表） */
+/* 兼容旧调用方：统一视图下不再切换，只保留「重载列表」语义 */
 function setHistoryScope(scope, reload) {
-    window.chatHistoryScope = scope;
-    try { localStorage.setItem(LS_HISTORY_SCOPE, scope); } catch (e) {}
-    updateHistoryScopeBar();
+    window.chatHistoryScope = 'project';
     if (reload !== false) loadSessionHistory();
 }
 window.setHistoryScope = setHistoryScope;
@@ -62,14 +63,18 @@ function historyScopeBaseName(p) {
     var i = Math.max(t.lastIndexOf('\\'), t.lastIndexOf('/'));
     return i >= 0 ? t.substring(i + 1) : t;
 }
-/* 渲染 tab 行：按有效视图切换两个 tab 的 .active，并同步「展开/收起全部」按钮状态 */
-function updateHistoryScopeBar() {
-    var gBtn = document.getElementById('scopeGlobalBtn');
-    var pBtn = document.getElementById('scopeProjectBtn');
-    var scope = effectiveHistoryScope();
-    if (gBtn) gBtn.classList.toggle('active', scope === 'global');
-    if (pBtn) pBtn.classList.toggle('active', scope === 'project');
-    updateExpandAllBtn();
+/* 「最近」区折叠态：默认收起只露 RECENT_LIMIT 条；展开态存内存（刷新回到默认） */
+var RECENT_LIMIT = 5;
+var _recentExpanded = false;
+window.toggleRecentExpanded = function () {
+    _recentExpanded = !_recentExpanded;
+    updateHistoryUI();
+};
+/* 搜索态判定：搜索条可见且有关键字。此时「最近」区全量渲染（折叠段不在 DOM 就搜不到） */
+function recentSearching() {
+    var bar = document.getElementById('sidebarSearchBar');
+    var sIn = document.getElementById('sidebarSearchInput');
+    return !!(bar && bar.style.display !== 'none' && sIn && sIn.value && sIn.value.trim());
 }
 
 /* 是否存在收起状态的项目（仅统计有会话的项目）：
@@ -85,7 +90,7 @@ function anyProjectCollapsed() {
 }
 
 /* 「展开全部/收起全部」按钮状态感知（图标 + 提示随项目树状态翻转）：
-   - 仅「项目」tab 且存在「有会话的项目」时显示；对话 tab / code 模式 / 全部项目均无会话时隐藏，避免隐形空操作
+   - 仅存在「有会话的项目」时显示；全部项目均无会话时隐藏，避免隐形空操作
    - 存在收起（有会话的）项目 → 展示「展开全部」图标与提示；全部展开 → 翻转为「收起全部」 */
 function updateExpandAllBtn() {
     var btn = document.getElementById('expandAllBtn');
@@ -96,7 +101,7 @@ function updateExpandAllBtn() {
     for (var i = 0; i < ps.length; i++) {
         if (ps[i].sessions && ps[i].sessions.length > 0) { hasSessions = true; break; }
     }
-    var showable = window.appMode !== 'code' && effectiveHistoryScope() === 'project' && hasSessions;
+    var showable = window.appMode !== 'code' && hasSessions;
     if (!showable) {
         btn.style.display = 'none';
         return;
@@ -105,13 +110,24 @@ function updateExpandAllBtn() {
     var allExpanded = !anyProjectCollapsed();
     btn.classList.toggle('collapse-mode', allExpanded);
     var key = allExpanded ? 'app.sidebar.collapse_all' : 'app.sidebar.expand_all';
-
+    btn.title = GourdI18n.t(key);
 }
-/* tab 切换委托（新 tab 按钮保留 data-scope，选择器随类名更新） */
-$(document).on('click', '#historyScopeBar .history-tab', function () {
-    var scope = this.getAttribute('data-scope');
-    if (scope && scope !== effectiveHistoryScope()) setHistoryScope(scope);
-});
+
+/* 「最近」区标题行：「最近」+ 右侧「查看更多 (N)」/「收起」切换 */
+function recentHeaderHtml(total) {
+    var html = '<div class="sidebar-section-title sidebar-section-recent">';
+    html += '<span class="section-title-text">' + escapeHtml(GourdI18n.t('app.sidebar.section_recent')) + '</span>';
+    /* 搜索态下不画「查看更多」：此时全量渲染，按钮与实际状态不符 */
+    if (total > RECENT_LIMIT && !recentSearching()) {
+        var moreLabel = _recentExpanded
+            ? GourdI18n.t('app.sidebar.show_less')
+            : GourdI18n.t('app.sidebar.show_more', [total - RECENT_LIMIT]);
+        html += '<button type="button" class="section-more-btn" data-act="recent-toggle">'
+            + escapeHtml(moreLabel) + '</button>';
+    }
+    html += '</div>';
+    return html;
+}
 
 /* 侧栏聚合数据（chat 模式）：{ projects: [{name,path,sessions:[entry]}], global: [entry] }。
    entry = { label, sessionId, projectRoot, time }；后端各列表已按 time 倒序。 */
@@ -161,7 +177,6 @@ function finalizeSidebar(myToken, projects, globalSessions, extra) {
     chatHistory = []; // 由渲染重建
     buildSidebar();   // 同步重建 chatHistory/currentChatIndex，供下方 restoreActiveSession 遍历
     updateHistoryUI();
-    updateHistoryScopeBar();
     restoreActiveSession();
 }
 
@@ -191,7 +206,6 @@ function loadSessionHistory() {
                 if (myToken !== _sessionsReqToken) return;
                 chatHistory = toSessionEntries(resp.data, codeScope || 'local');
                 updateHistoryUI();
-                updateHistoryScopeBar();
                 restoreActiveSession();
             } catch (e) {}
         });
@@ -438,9 +452,13 @@ function ensureChatInHistory(sessionId, firstMsg, makeCurrent, opts) {
                 owner.sessions.unshift(entry);
             } else {
                 _sidebarData.global.unshift(entry);
-                // 新会话归全局而当前停在项目 tab：联动切「对话」tab 保证新建会话可见（与欢迎页视图联动同一语义）；
-                // silent 登记（自动化任务执行记录）不参与联动，避免切走用户当前视图
-                if (!silent && effectiveHistoryScope() === 'project') setHistoryScope('global', false);
+                // 统一视图（最近 + 分组）下全局会话进「最近」区，无需再联动切视图。
+                // 「最近」区按 globalByScope 分桶取数，新条目必须同步进本地桶，否则新建的会话
+                // 在刷新前列表里不可见（global 与 byScope 两份数据会错位）。
+                var lk = wsScopeKey('local');
+                if (_sidebarData.globalByScope && Array.isArray(_sidebarData.globalByScope[lk])) {
+                    _sidebarData.globalByScope[lk].unshift(entry);
+                }
             }
         }
         updateHistoryUI();
@@ -704,6 +722,11 @@ function projShowLessLabel() {
     return GourdI18n.t('app.sidebar.show_less');
 }
 
+/* 项目文件夹行：chevron + folder 图标 + 名称（点击切换展开，见列表点击委托）。
+   右侧悬停只露「⋯」（+ 拖动手柄 + 会话计数）：新建任务 / 进入专注模式 / 重命名显示名 / 从列表移除
+   全部收进弹出菜单（2026-12 对标 WorkBuddy，用户拍板「收进 ⋯ 菜单」，行内更干净）。
+   【结构纪律】.proj-node.expanded + .proj-sessions 是相邻兄弟选择器，菜单是 body 级浮层、
+   不得插在二者之间；拖动手柄塞进已有 .proj-actions 操作区，同样不新增兄弟节点。 */
 function projNodeHtml(path, name, expanded, sessionCount) {
     /* 远端项目行同样打 data-remote 小徽（buildSidebar 按 _scope 判断后传入）；
        title 附主机名，使「同名目录分属两台机器」在悬停时可区分。 */
@@ -713,6 +736,7 @@ function projNodeHtml(path, name, expanded, sessionCount) {
     var pScope = projNodeScopeOf(path);
     var pKey = projectContainerKeyOfScope(wsScopeKey(pScope));
     var pId = pathScopeKey(path) + '@' + pScope;
+    var moreTitle = GourdI18n.t('app.sidebar.more_actions');
     return '<div class="proj-node' + (expanded ? ' expanded' : '') + '" data-proj="' + escAttr(path) + '"' + (projNodeIsRemote(path) ? ' data-remote="1"' : '')
         + dragRowAttrs('project', pKey, pId) + ' title="' + escAttr(nodeTitle) + '">'
         + '<svg class="proj-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>'
@@ -722,20 +746,92 @@ function projNodeHtml(path, name, expanded, sessionCount) {
         + (sessionCount > 0 ? '<span class="proj-count" data-count="' + sessionCount + '">' + sessionCount + '</span>' : '')
         + '<span class="proj-actions">'
         + dragHandleHtml('project', dragTitle())
-        + '<button class="proj-action-btn proj-new-chat" title="' + escAttr(GourdI18n.t('app.sidebar.new_task')) + '">'
-        + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>'
-        + '</button>'
-        + '<button class="proj-action-btn proj-open-code" title="' + escAttr(GourdI18n.t('app.sidebar.open_in_code')) + '">'
-        + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>'
-        + '</button>'
-        + '<button class="proj-action-btn proj-rename" title="' + escAttr(GourdI18n.t('app.sidebar.rename_project')) + '">'
-        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>'
-        + '</button>'
-        + '<button class="proj-action-btn proj-remove" title="' + escAttr(GourdI18n.t('app.sidebar.remove_project')) + '">'
-        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+        + '<button type="button" class="proj-action-btn proj-more" title="' + escAttr(moreTitle) + '" aria-label="' + escAttr(moreTitle) + '" aria-haspopup="menu" aria-expanded="false">'
+        + '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>'
         + '</button>'
         + '</span>'
         + '</div>';
+}
+
+/* 项目「⋯」弹出菜单：body 级 fixed 浮层（复用 .remote-menu 视觉口径），四项动作按语义分组：
+   新建任务 / 进入专注模式 / 重命名（常态）｜从列表移除（危险色，仅解除登记不删磁盘）。
+   与 app-remote 的 openRemoteConnMenu 同款 toggle/outside-close 纪律：菜单开着时本次点击只关不开
+   （同事件里关旧再开新会与 outside handler 打架，表现为开-关-开闪烁）。 */
+var _projMenuAwayHandler = null;
+/* Esc 关菜单：与 outside-click 同生命周期（openProjMenu 挂、closeProjMenu 摘）。
+   isComposing 守卫与 app-remote 的 keydown 口径一致，输入法组合中的 Esc 不误触。 */
+var _projMenuEscHandler = function (ev) {
+    if (ev.key !== 'Escape' || ev.isComposing) return;
+    closeProjMenu();
+};
+function closeProjMenu() {
+    var m = document.getElementById('projActionMenu');
+    if (m) m.remove();
+    $('.proj-more[aria-expanded="true"]').attr('aria-expanded', 'false');
+    if (_projMenuAwayHandler) {
+        document.removeEventListener('click', _projMenuAwayHandler);
+        document.removeEventListener('keydown', _projMenuEscHandler);
+        _projMenuAwayHandler = null;
+    }
+}
+function openProjMenu(anchor, path) {
+    if (document.getElementById('projActionMenu')) { closeProjMenu(); return; }
+    if (!path) return;
+    var m = document.createElement('div');
+    m.id = 'projActionMenu';
+    m.className = 'remote-menu proj-action-menu';
+    m.setAttribute('role', 'menu');
+    m.innerHTML = '<div class="pam-body" data-proj="' + escAttr(path) + '">'
+        + '<button type="button" class="remote-menu-item" role="menuitem" data-act="new-chat">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>'
+        + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.new_task')) + '</span></button>'
+        + '<button type="button" class="remote-menu-item" role="menuitem" data-act="open-code">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>'
+        + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.open_in_code')) + '</span></button>'
+        + '<button type="button" class="remote-menu-item" role="menuitem" data-act="rename">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>'
+        + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.rename_project')) + '</span></button>'
+        + '<div class="pam-sep" role="separator"></div>'
+        + '<button type="button" class="remote-menu-item remote-menu-danger" role="menuitem" data-act="remove">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+        + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.remove_project')) + '</span></button>'
+        + '</div>';
+    document.body.appendChild(m);
+    var rect = anchor.getBoundingClientRect();
+    var mw = m.offsetWidth, mh = m.offsetHeight;
+    var top = rect.bottom + 4;
+    /* 贴底翻转：菜单在视口内放不下时改为在锚点上方展开（侧栏底部的项目常见） */
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, rect.top - mh - 4);
+    m.style.top = top + 'px';
+    /* 菜单左缘对齐锚点左缘；放不下（极窄侧栏）时贴视口右边收 */
+    m.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - mw - 8)) + 'px';
+    $(anchor).attr('aria-expanded', 'true');
+    m.addEventListener('click', function (e) {
+        var t = e.target.closest('.remote-menu-item');
+        if (!t) return;
+        var p = t.closest('.pam-body').getAttribute('data-proj');
+        var act = t.getAttribute('data-act');
+        closeProjMenu();
+        if (act === 'new-chat') {
+            if (typeof window.startNewChatInWorkspace === 'function') window.startNewChatInWorkspace(p);
+        } else if (act === 'open-code') {
+            if (typeof window.openProjectInCodeMode === 'function') window.openProjectInCodeMode(p);
+        } else if (act === 'rename') {
+            startProjectRename(p);
+        } else if (act === 'remove') {
+            /* 传入本侧栏已知的归属（_sidebarData 的 _scope）：app-code 的 projects 副本
+               在从未进过 code 模式时尚未加载，它会回落激活环境——删本地项目却打到远端。 */
+            if (typeof window.removeProjectFromList === 'function') window.removeProjectFromList(p, projNodeScopeOf(p));
+        }
+    });
+    _projMenuAwayHandler = function onAway(ev) {
+        var menu = document.getElementById('projActionMenu');
+        if (menu && !menu.contains(ev.target)) closeProjMenu();
+    };
+    setTimeout(function () {
+        document.addEventListener('click', _projMenuAwayHandler);
+        document.addEventListener('keydown', _projMenuEscHandler);
+    }, 0);
 }
 
 /* 项目行是否远端（buildSidebar 的 _sidebarData.projects 带 _scope；查不到视为本地） */
@@ -803,34 +899,23 @@ $(historyList).on('click', function(e) {
         loadSessionHistory();
         return;
     }
-    // 项目行「新建任务」图标：聊天工作空间切到该项目并回欢迎页开新会话（须置于 proj-node 分支之前，避免被展开/收起吸收）
-    var $newChat = $target.closest('.proj-new-chat');
-    if ($newChat.length) {
-        var np = $newChat.closest('.proj-node').attr('data-proj');
-        if (typeof window.startNewChatInWorkspace === 'function') window.startNewChatInWorkspace(np);
+    // 「最近」区「查看更多 / 收起」：只切内存态重绘，不动滚动位置之外的任何状态
+    var $recentToggle = $target.closest('.section-more-btn[data-act="recent-toggle"]');
+    if ($recentToggle.length) {
+        e.stopPropagation();
+        window.toggleRecentExpanded();
         return;
     }
-    // 项目行「在代码模式中打开」图标：进入 code 模式并定位到该项目（须置于 proj-node 分支之前，避免被展开/收起吸收）
-    var $openCode = $target.closest('.proj-open-code');
-    if ($openCode.length) {
-        var op = $openCode.closest('.proj-node').attr('data-proj');
-        if (typeof window.openProjectInCodeMode === 'function') window.openProjectInCodeMode(op);
-        return;
-    }
-    // 项目行「重命名」：原位编辑显示名（须置于 proj-node 分支之前，避免被展开/收起吸收）
-    var $projRename = $target.closest('.proj-rename');
-    if ($projRename.length) {
-        var rnp = $projRename.closest('.proj-node').attr('data-proj');
-        if (rnp) startProjectRename(rnp);
-        return;
-    }
-    // 项目行「从列表移除」：仅解除登记，不删除磁盘目录（须置于 proj-node 分支之前）
-    var $projDel = $target.closest('.proj-remove');
-    if ($projDel.length) {
-        var dp = $projDel.closest('.proj-node').attr('data-proj');
-        /* 传入本侧栏已知的归属（_sidebarData 的 _scope）：app-code 的 projects 副本
-           在从未进过 code 模式时尚未加载，它会回落激活环境——删本地项目却打到远端。 */
-        if (typeof window.removeProjectFromList === 'function') window.removeProjectFromList(dp, projNodeScopeOf(dp));
+    // 项目行「⋯」：弹出动作菜单（新建任务 / 专注模式 / 重命名 / 移除）。须置于 proj-node 分支之前，
+    // 否则点击会被当成「展开/收起」。stopPropagation 同时挡住 outside handler 把这次点击当「点别处」。
+    var $projMore = $target.closest('.proj-more');
+    if ($projMore.length) {
+        e.stopPropagation();
+        var wasOpen = $projMore.attr('aria-expanded') === 'true';
+        closeProjMenu();
+        /* 本轮原本就开着 → 已关，本次点击只关不开（toggle 语义） */
+        if (wasOpen) return;
+        openProjMenu($projMore[0], $projMore.closest('.proj-node').attr('data-proj'));
         return;
     }
     // 项目文件夹节点：切换展开/收起（置于 del/rename/item 分支之前）
@@ -885,7 +970,7 @@ function updateHistoryUI() {
         _updateHistoryUIPending = false;
         var html = '';
         if (window.appMode !== 'code' && _sidebarData) {
-            // chat 聚合视图：按 tab 渲染（项目树 / 对话平铺），内部重建 chatHistory/currentChatIndex
+            // chat 统一视图（最近 + 分组），内部重建 chatHistory/currentChatIndex
             html = buildSidebar();
         } else {
             // code 模式或聚合数据未到达：原平铺列表（同父 = 一个容器）
@@ -1050,16 +1135,20 @@ function wsGroupOrder(projects) {
 }
 
 /* 组顶「全局对话」子节（契约 §5.3）：这台远端上「没选工作区」的对话。
-   与「对话」tab 的全局列表互不影响——那边是本地+远端合并态，这边只装该连接那份。 */
-function wsGroupGlobalHtml(g) {
+   与「最近」区互不影响——那边只装本地全局会话，这边只装该连接那份。
+   withHost=true（单连接扁平时）：head 文案附机器名「全局对话 · 主机」——扁平时没有组头
+   承载机器名，远端子节若仍只写「全局对话」，用户分不清这批会话落在哪台机器上。 */
+function wsGroupGlobalHtml(g, withHost) {
     if (!g.conn || !g.globalCount) return '';
     /* 子节折叠态只存内存：契约只要求分组本身持久化，子节默认展开。 */
     var collapsed = !!_wsGlobalCollapsed[g.scopeKey];
+    var headLabel = GourdI18n.t('remote.group_global');
+    if (withHost && g.label) headLabel += ' · ' + g.label;
     var html = '<div class="ws-group-global' + (collapsed ? ' ws-group-global-collapsed' : '') + '"'
         + ' data-scope="' + escAttr(g.scopeKey) + '">'
         + '<button type="button" class="ws-group-global-head" aria-expanded="' + (collapsed ? 'false' : 'true') + '">'
         + '<span class="ws-group-caret"></span>'
-        + '<span class="ws-group-global-label">' + escapeHtml(GourdI18n.t('remote.group_global')) + '</span>'
+        + '<span class="ws-group-global-label">' + escapeHtml(headLabel) + '</span>'
         + '<span class="ws-group-count">' + g.globalCount + '</span>'
         + '</button>'
         + '<div class="ws-group-global-body">';
@@ -1133,6 +1222,24 @@ function wsGroupHtml(g) {
     html += withSessionContainer(sessionContainerKeyForScope(g.scopeKey), function () {
         return wsGroupGlobalHtml(g);
     });
+    /* 组顶「全局对话」子节：会话容器 = sessions@<scopeKey>（统一视图下本地全局会话已进「最近」区，
+       远端连接的全局会话仍按 §5.3 挂在该连接组顶——它们不属于本地「最近」的口径）。 */
+    html += wsGroupItemsHtml(g);
+    /* 在线但 0 项目的远端组：留占位而不是整组消失，否则用户分不清「这台没有工作区」
+       与「这台没连上/渲染挂了」（契约 §5.1）。本地组不占位：改造前本地空列表本就
+       什么都不画，凭空多一行灰字反而是新噪声。 */
+    if (!isLocal && !g.meta.length && !g.globalCount) {
+        html += '<div class="ws-group-empty">' + escapeHtml(GourdI18n.t('remote.group_empty')) + '</div>';
+    }
+    return html + '</div></div>';
+}
+
+/* 组内项目行 + 各自会话子列表（组头之外的公共部分）。
+   wsGroupHtml（带机器层）与 buildSidebar 的单连接扁平分支共用：保证「有/无机器层」两条路径
+   画出来的项目行逐字一致——.proj-node.expanded + .proj-sessions 相邻关系、每项目独立拖拽容器、
+   子列表始终入 DOM（收起态由 CSS 控制，搜索可过滤折叠项目的会话）、溢出折叠。 */
+function wsGroupItemsHtml(g) {
+    var html = '';
     for (var i = 0; i < g.meta.length; i++) {
         var pm = g.meta[i];
         html += projNodeHtml(pm.path, pm.name, !!_projExpanded[pm.path], pm.count);
@@ -1171,58 +1278,74 @@ function wsGroupHtml(g) {
             html += '</div>';
         }
     }
-    /* 在线但 0 项目的远端组：留占位而不是整组消失，否则用户分不清「这台没有工作区」
-       与「这台没连上/渲染挂了」（契约 §5.1）。本地组不占位：改造前本地空列表本就
-       什么都不画，凭空多一行灰字反而是新噪声。 */
-    if (!isLocal && !g.meta.length && !g.globalCount) {
-        html += '<div class="ws-group-empty">' + escapeHtml(GourdI18n.t('remote.group_empty')) + '</div>';
-    }
-    return html + '</div></div>';
+    return html;
+}
+
+/* 是否省略「机器」这一层（2026-12 用户拍板「单连接时省略机器层」）：
+   只有本地组 + 至多一条远端组、且该远端组在线时，项目折叠组直接平铺在「分组」区下，
+   与 WorkBuddy 观感一致；连接 ≥2、或有掉线连接（红点 + 置灰语义必须由组头承载）时，
+   保留机器分组，用户才能分辨「哪台机器 / 这台掉线了」。 */
+function wsShouldFlattenGroups(groups) {
+    if (groups.length <= 1) return true;
+    if (groups.length > 2) return false;
+    var first = groups[0], second = groups[1];
+    if (first.scopeKey !== 'local' || !second.conn) return false;
+    return second.state === 'connected';
 }
 
 /* 构建 chat 聚合视图，返回 html 字符串。
    副作用：按渲染顺序重建 chatHistory 平铺并按 sessionId 修正 currentChatIndex——
    必须先于 HTML 生成完成，sidebarItemHtml 依赖 currentChatIndex 判定 active 样式
    （deleteSession/selectSession 等均依赖这两个全局量）。 */
+/* 构建 chat 统一视图（最近 + 分组），返回 html 字符串。
+   副作用：按渲染顺序重建 chatHistory 平铺并按 sessionId 修正 currentChatIndex——
+   必须先于 HTML 生成完成，sidebarItemHtml 依赖 currentChatIndex 判定 active 样式
+   （deleteSession/selectSession 等均依赖这两个全局量）。
+   平铺顺序：「最近」区全局会话（本地）→ 各分组内：远端全局子节 → 各项目会话。
+   最近区被「查看更多」折叠的会话【必须】也进平铺：它们只是渲染层不画，
+   selectSession/restoreActiveSession 仍可能命中（如上次活动会话恰在第 7 条）。 */
 function buildSidebar() {
     var flat = [];
-    var scope = effectiveHistoryScope();
     var projects = (_sidebarData && _sidebarData.projects) || [];
-    var global = (_sidebarData && _sidebarData.global) || [];
+    var allGlobal = (_sidebarData && _sidebarData.global) || [];
     var groups = [];
     var i, j, k;
 
-    // —— 第一遍：按渲染顺序构建平铺（仅会话条目）——
-    if (scope === 'project') {
-        /* 项目 tab = 分组树（契约 §5.1）：组序本地第一、远端按连接表序；组内顺序 =
-           组顶「全局对话」子节在前（§5.3），其后是该 scope 的项目行。
-           平铺必须包含子节里的会话：selectSession/deleteSession/startRename 全部按
-           chatHistory 下标定位，漏进去就等于那些会话点不开、也删不掉。 */
-        groups = applyGroupOrder(wsGroupOrder(projects));
-        for (i = 0; i < groups.length; i++) {
-            var g = groups[i];
-            g.globalStart = flat.length;
-            var gl = applySessionOrder(sortSidebarEntries(g.globals || []), sessionContainerKeyForScope(g.scopeKey));
-            for (j = 0; j < gl.length; j++) flat.push(gl[j]);
-            g.globals = gl;
-            g.globalCount = gl.length;
-            /* 分组内的项目行：按该 scope 保存的顺序重排（同组内拖动） */
-            g.items = applyProjectOrder(g.items, projectContainerKeyOfScope(g.scopeKey));
-            for (j = 0; j < g.items.length; j++) {
-                var proj = g.items[j];
-                var start = flat.length;
-                // 项目内执行中的任务置顶，其余按最近活动时间倒序；再叠加用户自定义顺序
-                var ss = applySessionOrder(sortSidebarEntries(proj.sessions || []), sessionContainerKeyForProject(proj));
-                for (k = 0; k < ss.length; k++) flat.push(ss[k]);
-                g.meta.push({ path: proj.path, name: proj.name, start: start, count: ss.length,
+    /* 「最近」= 本地 scope 的全局会话（用户拍板：只放无项目的会话，不与下方分组重复）。
+       远端连接的全局会话不混进来——它们挂在各自连接组顶，否则「最近」里会出现远端条目
+       而分组区又在别处重复画一遍。 */
+    var byScope = (_sidebarData && _sidebarData.globalByScope) || {};
+    var localKey = wsScopeKey('local');
+    var recent = (byScope[localKey] || []).slice();
+    if (!recent.length && !Object.keys(byScope).length) {
+        /* 兜底路径（projects 接口失败）没有分桶：整体当本地全局 */
+        recent = allGlobal.slice();
+    }
+    recent = applySessionOrder(sortSidebarEntries(recent), sessionContainerKeyFlat());
+    var recentTotal = recent.length;
+    for (i = 0; i < recentTotal; i++) flat.push(recent[i]);
+
+    // —— 分组树：组序本地第一、远端按连接表序；组内顺序 = 组顶远端全局子节 → 该 scope 的项目行。
+    // 平铺必须包含子节里的会话：selectSession/deleteSession/startRename 全部按 chatHistory 下标定位。
+    groups = applyGroupOrder(wsGroupOrder(projects));
+    for (i = 0; i < groups.length; i++) {
+        var g = groups[i];
+        g.globalStart = flat.length;
+        var gl = applySessionOrder(sortSidebarEntries(g.globals || []), sessionContainerKeyForScope(g.scopeKey));
+        for (j = 0; j < gl.length; j++) flat.push(gl[j]);
+        g.globals = gl;
+        g.globalCount = gl.length;
+        /* 分组内的项目行：按该 scope 保存的顺序重排（同组内拖动） */
+        g.items = applyProjectOrder(g.items, projectContainerKeyOfScope(g.scopeKey));
+        for (j = 0; j < g.items.length; j++) {
+            var proj = g.items[j];
+            var start = flat.length;
+            // 项目内执行中的任务置顶，其余按最近活动时间倒序；再叠加用户自定义顺序
+            var ss = applySessionOrder(sortSidebarEntries(proj.sessions || []), sessionContainerKeyForProject(proj));
+            for (k = 0; k < ss.length; k++) flat.push(ss[k]);
+            g.meta.push({ path: proj.path, name: proj.name, start: start, count: ss.length,
                     sessionKey: sessionContainerKeyForProject(proj), scopeKey: g.scopeKey });
-            }
         }
-    } else {
-        /* 对话 tab：仅全局会话（非工作空间下），执行中的任务置顶，其余按 time 倒序。
-           【零改动 · 契约 §5.4】分组树只组织项目/工作区，全局对话仍在这里平铺。 */
-        for (i = 0; i < global.length; i++) flat.push(global[i]);
-        flat = applySessionOrder(sortSidebarEntries(flat), sessionContainerKeyFlat());
     }
 
     // —— 重建全局量并修正激活下标 ——
@@ -1235,22 +1358,48 @@ function buildSidebar() {
 
     // —— 第二遍：生成 HTML ——
     var html = '';
-    if (scope === 'project') {
-        /* 2026-10-11 用户反馈：「这个项目不要，本身上面就有项目了，下面这个重复了。
-           tab 名就叫「项目」，组头又全是机器名/本地，这行 section-title 纯重复占位，删。 */
-        /* wsGroupHtml 内部按「全局子节 / 各项目 proj-sessions」分别切换
-           __sidebarSessionKey，让共用的 sidebarItemHtml 落到正确容器。 */
-        for (i = 0; i < groups.length; i++) html += wsGroupHtml(groups[i]);
-    } else {
+    /* 「最近」区：标题行（右带 查看更多/收起）+ 会话行。当前活动会话落在折叠段时
+       强制露到它为止——否则选中项不可见、用户看到「点了没反应」。
+       搜索态（搜索条可见且有关键字）全量渲染：折叠段不在 DOM 就搜不到，与项目溢出折叠
+       （溢出行常驻 DOM、可搜）口径不一致；全量入 DOM 后由 app-ui 逐行过滤，清空关键字
+       触发 updateHistoryUI 回到折叠态。 */
+    if (recentTotal > 0) {
+        var showN = (_recentExpanded || recentSearching()) ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);
+        if (currentChatIndex >= showN && currentChatIndex < recentTotal) showN = currentChatIndex + 1;
+        html += recentHeaderHtml(recentTotal);
+        html += '<div class="sidebar-recent" data-count="' + recentTotal + '">';
         html += withSessionContainer(sessionContainerKeyFlat(), function () {
             var out = '';
-            for (var n = 0; n < flat.length; n++) out += sidebarItemHtml(n);
+            for (var n = 0; n < showN; n++) out += sidebarItemHtml(n);
             return out;
         });
+        html += '</div>';
     }
-    // 加载失败空态：当前视图一条条目都没有且此前记录过加载失败时，渲染可点击的重试提示。
-    // 默认「项目」tab 的 flat 仅由 projects 构建，projects 接口失败时旧实现留下纯空白、
-    // 全局会话兜底数据也不可见，用户无从自救（只能切 tab 碰运气）。
+    /* 「分组」区：只有机器层保留时才画「分组」小标题——扁平时项目折叠头本身就是分组，
+       再加一行「分组」纯属重复占位（2026-10-11 用户已否掉同款重复标题）。 */
+    var flatten = wsShouldFlattenGroups(groups);
+    var groupHtml = '';
+    for (i = 0; i < groups.length; i++) {
+        if (!flatten) { groupHtml += wsGroupHtml(groups[i]); continue; }
+        /* 扁平分支必须把远端组顶「全局对话」子节一并画出：wsGroupHtml 有它，这里漏掉的话
+           单连接场景下远端「没选工作区」的会话在侧栏凭空消失（平铺里有、DOM 里没有，
+           点不到也看不见）。子节 head 带机器名——扁平没有组头承载机器名。
+           会话容器与 wsGroupHtml 同为 sessions@<scopeKey>，保证拖拽排序落同一份存储。 */
+        var fg = groups[i];
+        groupHtml += '<div class="ws-flat" data-scope="' + escAttr(fg.scopeKey) + '">'
+            + withSessionContainer(sessionContainerKeyForScope(fg.scopeKey), function () {
+                return wsGroupGlobalHtml(fg, true);
+            })
+            + wsGroupItemsHtml(fg);
+        /* 在线但 0 项目的远端组：留占位而不是整组消失（口径同 wsGroupHtml，扁平时同样成立） */
+        if (fg.conn && fg.state !== 'down' && !fg.meta.length && !fg.globalCount) {
+            groupHtml += '<div class="ws-group-empty">' + escapeHtml(GourdI18n.t('remote.group_empty')) + '</div>';
+        }
+        groupHtml += '</div>';
+    }
+    if (groupHtml && !flatten) groupHtml = '<div class="sidebar-section-title sidebar-section-groups"><span class="section-title-text">' + escapeHtml(GourdI18n.t('app.sidebar.section_groups')) + '</span></div>' + groupHtml;
+    html += groupHtml;
+    // 加载失败空态：一条条目都没有且此前记录过加载失败时，渲染可点击的重试提示。
     if (_sidebarLoadFailed && flat.length === 0) {
         html += '<div class="sidebar-empty-hint sidebar-load-failed-hint" role="button" tabindex="0">'
             + escapeHtml(GourdI18n.t('app.sidebar.load_failed_retry'))
@@ -1363,8 +1512,9 @@ function syncWsGroupFilterVisibility() {
         var stale = historyList.querySelectorAll('.proj-sessions.overflow .sidebar-item.proj-overflow-row[style*="display"]');
         for (var s2 = 0; s2 < stale.length; s2++) stale[s2].style.display = '';
     }
-    var groups = historyList.querySelectorAll('.ws-group');
-    if (!groups.length) return;
+    /* 统一视图的区块容器：「最近」区与（单连接扁平时的）.ws-flat 没有 head 可收敛，
+       由本函数按「区内是否有可见行」整体显隐；.ws-group 同口径保留。 */
+    var groups = historyList.querySelectorAll('.ws-group, .ws-flat');
     for (var i = 0; i < groups.length; i++) {
         var keep = !filtering || wsAnyRowVisible(groups[i], '.sidebar-item, .proj-node');
         groups[i].style.display = keep ? '' : 'none';
@@ -1375,14 +1525,32 @@ function syncWsGroupFilterVisibility() {
             secs[s].style.display = hit ? '' : 'none';
         }
     }
+    /* 「最近」区：无命中时连标题一起藏（标题 .sidebar-section-recent 是 .sidebar-recent 的前一兄弟） */
+    var recentBox = historyList.querySelector('.sidebar-recent');
+    if (recentBox) {
+        var recentHit = !filtering || wsAnyRowVisible(recentBox, '.sidebar-item');
+        recentBox.style.display = recentHit ? '' : 'none';
+        var recentTitle = recentBox.previousElementSibling;
+        if (recentTitle && recentTitle.classList.contains('sidebar-section-recent')) {
+            recentTitle.style.display = recentHit ? '' : 'none';
+        }
+    }
+    /* 「分组」小标题：保留机器层时才有；下方一个组都不剩就藏 */
+    var groupsTitle = historyList.querySelector('.sidebar-section-groups');
+    if (groupsTitle) {
+        var anyGroup = false;
+        var gl = historyList.querySelectorAll('.ws-group, .ws-flat');
+        for (var q = 0; q < gl.length; q++) { if (gl[q].style.display !== 'none') { anyGroup = true; break; } }
+        groupsTitle.style.display = anyGroup ? '' : 'none';
+    }
 }
 document.addEventListener('input', function (e) {
     if (!e.target || e.target.id !== 'sidebarSearchInput') return;
     setTimeout(syncWsGroupFilterVisibility, 0);
 }, true);
 /* 过滤器的另外两个直接入口（清空按钮 / 搜索条开关）也要跟着复原组显隐：
-   app-ui.js 的 restoreSidebarFilter 只恢复 .sidebar-item/.proj-node，不认分组容器——
-   不补这一层，用户关一次搜索条，被过滤隐藏的组就永久回不来了。 */
+   app-ui.js 的 restoreSidebarFilter 现已自行复原 .ws-group / .ws-group-global 等分组容器，
+   本层退化为双保险——两模块各自维护时若一方漏改，组也不会永久回不来。 */
 $(document).on('click', '#filterListBtn, #sidebarSearchClear', function () {
     setTimeout(syncWsGroupFilterVisibility, 0);
 });
@@ -1491,7 +1659,7 @@ function startProjectRename(path) {
     });
 
     $nameEl.hide();
-    $node.find('.proj-rename').hide();
+    $node.find('.proj-more').hide();
     $nameEl.before($input);
     $input[0].focus();
     $input[0].select();
@@ -1517,7 +1685,7 @@ function startProjectRename(path) {
         }
         $input.remove();
         $nameEl.show();
-        $node.find('.proj-rename').show();
+        $node.find('.proj-more').show();
     }
 
     $input.on('blur', finishProjectRename);
@@ -3431,10 +3599,8 @@ function loadMessagesLegacy(sess, rootQ, historyGen) {
     sess._historyLoadXhr = legacyXhr;
 }
 
-/* Load on startup（桌面端等后端就绪再拉，避免冷启动占用连接；浏览器端立即执行）。
-   先渲染全局/项目切换条（默认跟随工作空间选择），再拉会话列表。 */
+/* Load on startup（桌面端等后端就绪再拉，避免冷启动占用连接；浏览器端立即执行）。 */
 __whenBackendReady(function () {
-    updateHistoryScopeBar();
     loadSessionHistory();
 });
 
@@ -5632,7 +5798,6 @@ document.addEventListener('i18n:localeChanged', function () {
     // 空 catch 会吞掉 renderModelUI 的异常：一旦抛错，模型按钮将永久停留旧文案且无任何线索
     if (typeof renderModelUI === 'function') { try { renderModelUI(); } catch (e) { console.error('[i18n] renderModelUI failed:', e); } }
     updateHistoryUI();
-    updateHistoryScopeBar();
 });
 
 initModelSelector('chatModelSelector', 'chatModelCurrent', 'chatModelDropdown');

@@ -40,13 +40,20 @@
     var MAIN_SKILLS = 'skills';
     var VIEW_CONNECTORS = 'connectors';
     var VIEW_INTERFACES = 'interfaces';
-    /* 连接器主 tab 内的二级视图：已安装（配置列表）+ 三个目录源直切
+    /* 连接器主 tab 内的二级视图：已安装（配置列表）+ 精选 + 三个目录源直切
      * （魔搭 / 腾讯云 / Smithery，2026-11 集成 SolonCode v2026.11 连接器市场）。
      * 用户拍板「不要再显示广场了，就按照技能那样，三个源切换」——
      * 「广场」中间层 tab 退役（conn-market / market_tab 键一并删除），
-     * 二级导航与技能页「已安装/各市场」完全同构。 */
+     * 二级导航与技能页「已安装/各市场」完全同构。
+     *
+     * 2026-12 新增 `featured`（精选，排目录源之前）：内核 `mcp::featured`
+     * 编译期硬编码的「远程 MCP + OAuth 扫码授权」连接器表（腾讯文档 /
+     * QQ邮箱 / Jira / Linear / 天眼查…）。与已删除的自建官方源不是一回事：
+     * 不拉 admin 远程目录、不装厂商 CLI、不打包运行时——只是一张本地静态
+     * 表，走与魔搭**完全同一条**卡片 → 详情弹窗 → install → authQrModal 管线。
+     * 默认进入仍为魔搭（`_connView` 初值不变），精选只是多一个 tab。 */
     var CONN_INSTALLED = 'conn-installed';
-    var CONN_SOURCES = ['modelscope', 'tencent', 'smithery'];
+    var CONN_SOURCES = ['featured', 'modelscope', 'tencent', 'smithery'];
     /* 源 tab 值加 conn-src: 前缀，避免与技能市场 name（modelscope.cn 等域名）
      * 在 switchView 的统一入口里撞名。 */
     function connSourceView(src) { return 'conn-src:' + src; }
@@ -400,7 +407,7 @@
      * （用户拍板「连接器不要显示数量」）：目录总数、已安装数都不再画在 tab 上。
      * 接口页无二级视图，wrap 由 showPane 隐藏。
      */
-    var CONN_SOURCE_LABELS = { modelscope: 'ModelScope', tencent: '腾讯云', smithery: 'Smithery' };
+    var CONN_SOURCE_LABELS = { featured: '精选', modelscope: 'ModelScope', tencent: '腾讯云', smithery: 'Smithery' };
     function renderConnTabs() {
         var html = '<button type="button" class="skills-source-tab skills-conn-tab' + (_connView === CONN_INSTALLED ? ' active' : '') + '" data-conn="' + CONN_INSTALLED + '">'
             + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>'

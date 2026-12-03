@@ -352,7 +352,10 @@
       "update_tooltip": "New version {0} available — click to update",
       "update_tooltip_downloading": "Downloading new version {0}",
       "update_tooltip_downloaded": "Version {0} is ready — click to install and restart",
-      "drag_to_sort": "Drag to reorder"
+      "drag_to_sort": "Drag to reorder",
+      "section_recent": "Recent",
+      "section_groups": "Groups",
+      "more_actions": "More actions"
     },
     "nav": {
       "connectors": "Connectors",
@@ -570,6 +573,7 @@
       "network_error": "Network error",
       "market": {
         "source_modelscope": "ModelScope",
+        "source_featured": "Featured",
         "source_tencent": "Tencent Cloud",
         "source_smithery": "Smithery",
         "title": "MCP Marketplace",

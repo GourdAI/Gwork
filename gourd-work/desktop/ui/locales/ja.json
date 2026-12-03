@@ -352,7 +352,10 @@
       "update_tooltip": "新しいバージョン {0} があります。クリックで更新",
       "update_tooltip_downloading": "新しいバージョン {0} をダウンロード中",
       "update_tooltip_downloaded": "バージョン {0} の準備完了 — クリックでインストールして再起動",
-      "drag_to_sort": "ドラッグして並べ替え"
+      "drag_to_sort": "ドラッグして並べ替え",
+      "section_recent": "最近",
+      "section_groups": "グループ",
+      "more_actions": "その他の操作"
     },
     "nav": {
       "connectors": "コネクタ",
@@ -570,6 +573,7 @@
       "network_error": "Network error",
       "market": {
         "source_modelscope": "ModelScope",
+        "source_featured": "Featured",
         "source_tencent": "Tencent Cloud",
         "source_smithery": "Smithery",
         "title": "MCP Marketplace",

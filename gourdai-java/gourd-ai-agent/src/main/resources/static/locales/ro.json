@@ -352,7 +352,10 @@
       "update_tooltip": "Versiune nouă {0} disponibilă — click pentru a actualiza",
       "update_tooltip_downloading": "Se descarcă versiunea nouă {0}",
       "update_tooltip_downloaded": "Versiunea {0} este gata — click pentru a instala și reporni",
-      "drag_to_sort": "Trage pentru a reordona"
+      "drag_to_sort": "Trage pentru a reordona",
+      "section_recent": "Recente",
+      "section_groups": "Grupuri",
+      "more_actions": "Mai multe acțiuni"
     },
     "nav": {
       "connectors": "Conectori",
@@ -570,6 +573,7 @@
       "network_error": "Network error",
       "market": {
         "source_modelscope": "ModelScope",
+        "source_featured": "Featured",
         "source_tencent": "Tencent Cloud",
         "source_smithery": "Smithery",
         "title": "MCP Marketplace",

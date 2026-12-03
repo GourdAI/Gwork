@@ -352,7 +352,10 @@
       "update_tooltip": "發現新版本 {0}，點擊即可更新",
       "update_tooltip_downloading": "新版本 {0} 正在下載",
       "update_tooltip_downloaded": "新版本 {0} 已下載完成，點擊安裝並重新啟動",
-      "drag_to_sort": "拖曳排序"
+      "drag_to_sort": "拖曳排序",
+      "section_recent": "最近",
+      "section_groups": "分組",
+      "more_actions": "更多操作"
     },
     "nav": {
       "connectors": "連接器",
@@ -562,6 +565,7 @@
       "network_error": "網路錯誤",
       "market": {
         "source_modelscope": "魔搭",
+        "source_featured": "精選",
         "source_tencent": "騰訊雲",
         "source_smithery": "Smithery",
         "title": "連接器廣場",

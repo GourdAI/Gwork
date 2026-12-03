@@ -129,10 +129,10 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .main-nav-kbd { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; }
 .sidebar-title { padding: 16px 16px 8px; font-size: 11px; color: var(--text-secondary); font-weight: 600; letter-spacing: 1px; text-transform: uppercase; }
 .sidebar-list { flex: 1; overflow-y: auto; padding: 4px 10px; }
-.sidebar-item { position: relative; padding: 10px 12px; border-radius: 10px; cursor: pointer; color: var(--text-sidebar); font-size: 13px; display: flex; align-items: center; min-height: 22px; transition: all 0.15s; margin-bottom: 2px; }
+.sidebar-item { position: relative; padding: 8px 12px; border-radius: 8px; cursor: pointer; color: var(--text-sidebar); font-size: 13px; display: flex; align-items: center; min-height: 22px; line-height: 20px; transition: background 0.15s, color 0.15s; margin-bottom: 1px; }
 .sidebar-item:hover, .sidebar-item:focus-within { background: var(--bg-hover); }
 .sidebar-item.active { background: var(--accent-light); color: var(--accent); font-weight: 500; }
-.sidebar-item-label { flex: 1; min-width: 0; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-item-label { flex: 1; min-width: 0; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* 会话行悬停操作组（重命名 / 删除）：右侧绝对定位悬浮 + 左侧渐变遮罩，与项目行 .proj-actions 同规格；
    整组 opacity 淡入淡出，悬停无布局跳动，隐藏态不可点击（键盘聚焦亦显示，兼顾可访问性）；
    按钮规格共用 .proj-action-btn（22x22 圆角），渐变遮罩色随行底色（悬停=--bg-hover，选中=--accent-light）。 */
@@ -140,18 +140,9 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .sidebar-item:hover .item-actions, .sidebar-item:focus-within .item-actions { opacity: 1; pointer-events: auto; }
 .sidebar-item.active .item-actions { background: linear-gradient(to right, transparent, var(--accent-light) 14px); }
 .sidebar-item-del:hover { background: var(--bg-danger-subtle); color: var(--color-danger); }
-/* Chat 侧栏：历史 tab 行（对话/项目两个 pill tab + 展开/过滤/清空操作按钮；code 模式隐藏整行） */
-.history-tabs-row { display: flex; align-items: center; gap: 4px; margin: 6px 10px 8px; flex-shrink: 0; }
-.history-tabs { display: flex; gap: 4px; flex: 1; min-width: 0; }
-.history-tab { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border: none; border-radius: 999px; background: transparent; color: var(--text-secondary); font-size: 12px; cursor: pointer; transition: all 0.15s; white-space: nowrap; }
-.history-tab:hover { color: var(--text-primary); }
-.history-tab.active { background: var(--bg-hover); color: var(--text-primary); font-weight: 600; }
+/* Chat 侧栏：历史区操作行（展开/过滤/清空操作按钮；2026-12 对标 WorkBuddy 去 tab 后右对齐；code 模式隐藏整行） */
+.history-tabs-row { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin: 6px 10px 4px; flex-shrink: 0; }
  .history-tab-actions { display: flex; gap: 2px; }
- /* 侧边栏被拖窄时（JS 在 app-ui.js 拖拽/恢复宽度时切换 .sidebar-narrow），
-    「对话/项目」pill 收缩为仅图标，避免与右侧展开/搜索/清空三个按钮互相覆盖。
-    注意不能用 media query：侧边栏宽度与窗口宽度无关。 */
- .sidebar.sidebar-narrow .history-tab { padding: 5px 7px; gap: 0; }
- .sidebar.sidebar-narrow .history-tab span { display: none; }
 /* 「展开全部/收起全部」按钮双态图标：存在收起项目 → 显示「展开」图标；全部展开 → 切到「收拢」图标（.collapse-mode） */
 #expandAllBtn .collapse-all-icon { display: none; }
 #expandAllBtn.collapse-mode .expand-all-icon { display: none; }
@@ -231,26 +222,35 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
     .sidebar-update-btn .sidebar-update-btn-label { display: none; }
     .sidebar-update-btn { padding: 5px 8px; }
 }
-/* Chat 聚合视图：小节标题（项目 / 任务） */
-.sidebar-section-title { padding: 10px 8px 6px; font-size: 11px; color: var(--text-tertiary); font-weight: 600; letter-spacing: 1px; }
+/* Chat 统一视图：区块标题（最近 / 分组），右侧可带「查看更多 (N)」切换按钮 */
+.sidebar-section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 8px 4px; font-size: 11px; color: var(--text-tertiary); font-weight: 600; letter-spacing: 0.2px; user-select: none; }
+.sidebar-section-title:first-child { padding-top: 12px; }
+.section-more-btn { flex-shrink: 0; border: none; background: none; padding: 2px 6px; border-radius: 6px; font-size: 11.5px; font-weight: 500; color: var(--text-secondary); cursor: pointer; font-family: inherit; transition: background 0.15s, color 0.15s; }
+.section-more-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
 /* 项目文件夹节点（可展开/收起，展开态箭头旋转 90°），其会话嵌套在下方缩进区 */
-.proj-node { position: relative; display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 8px; cursor: pointer; color: var(--text-sidebar); font-size: 13px; line-height: 20px; transition: all 0.15s; }
+.proj-node { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; color: var(--text-primary); font-size: 13px; font-weight: 500; line-height: 20px; transition: all 0.15s; }
 .proj-node:hover { background: var(--bg-hover); }
 .proj-node svg { flex-shrink: 0; }
 .proj-chevron { color: var(--text-tertiary); transition: transform 0.15s; }
 .proj-node.expanded .proj-chevron { transform: rotate(90deg); }
 .proj-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.proj-sessions { display: none; margin: 0 0 6px 15px; border-left: 1px solid var(--border-color); padding-left: 6px; }
+.proj-sessions { display: none; margin: 0 0 4px 14px; padding-left: 0; }
 .proj-node.expanded + .proj-sessions { display: block; }
-/* 项目行悬停操作组（新建任务 / 进入专注模式 / 从列表移除）：
+/* 项目行悬停操作组（拖动手柄 + 「⋯」更多菜单）：
    右侧绝对定位悬浮 + 左侧渐变遮罩（VS Code 风格），不挤压名称宽度、悬停无布局跳动；
-   整组 opacity 淡入淡出，隐藏态不可点击；按钮统一 22x22 圆角规格，hover 底色/字色按语义区分。 */
+   整组 opacity 淡入淡出，隐藏态不可点击；菜单开着时保持显示（否则锚点按钮会随鼠标移开而消失）。 */
 .proj-actions { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: flex; gap: 2px; align-items: center; padding-left: 16px; background: linear-gradient(to right, transparent, var(--bg-hover) 14px); opacity: 0; pointer-events: none; transition: opacity 0.15s; }
-.proj-node:hover .proj-actions, .proj-node:focus-within .proj-actions { opacity: 1; pointer-events: auto; }
+.proj-node:hover .proj-actions, .proj-node:focus-within .proj-actions, .proj-node:has(.proj-more[aria-expanded="true"]) .proj-actions { opacity: 1; pointer-events: auto; }
 .proj-action-btn, .item-action-btn { display: flex; flex-shrink: 0; width: 22px; height: 22px; border: none; background: none; border-radius: 6px; cursor: pointer; color: var(--text-tertiary); align-items: center; justify-content: center; transition: background 0.15s, color 0.15s; }
 .proj-action-btn:hover, .item-action-btn:hover { background: rgba(127,127,127,0.15); color: var(--text-primary); }
-.proj-new-chat:hover { background: rgba(127,127,127,0.15); color: var(--accent); }
-.proj-remove:hover { background: rgba(127,127,127,0.15); color: var(--color-danger); }
+.proj-more[aria-expanded="true"] { background: rgba(127,127,127,0.15); color: var(--text-primary); }
+/* 「⋯」弹出菜单：复用 .remote-menu 的浮层视觉，仅补本菜单特有的尺寸与排版 */
+.proj-action-menu { min-width: 168px; }
+.proj-action-menu .remote-menu-item { display: flex; align-items: center; gap: 8px; }
+.proj-action-menu .remote-menu-item svg { flex-shrink: 0; color: var(--text-tertiary); }
+.proj-action-menu .remote-menu-item:hover svg { color: inherit; }
+.proj-action-menu .remote-menu-danger svg { color: inherit; }
+.pam-sep { height: 1px; margin: 4px 6px; background: var(--border-color); }
 .proj-sessions .sidebar-item { padding: 6px 8px; border-radius: 8px; }
 /* ===== 项目内会话「溢出折叠」（2026-11）=====
    .proj-sessions.overflow 下超出预览条数的行（.proj-overflow-row）隐藏；倒数第二条（预览
@@ -317,8 +317,9 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 }
 .proj-node.expanded .proj-count { background: transparent; padding: 0; }
 .proj-node:hover .proj-count, .proj-node:focus-within .proj-count { opacity: 0; }
-/* 会话行右侧相对时间小字 */
-.sidebar-item-time { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; margin-left: 8px; }
+/* 会话行右侧相对时间小字：等宽数字防跳动；悬停/聚焦时淡出，把位置让给重命名/删除操作组 */
+.sidebar-item-time { font-size: 11px; color: var(--text-tertiary); flex-shrink: 0; margin-left: 8px; font-variant-numeric: tabular-nums; transition: opacity 0.15s; }
+.sidebar-item:hover .sidebar-item-time, .sidebar-item:focus-within .sidebar-item-time { opacity: 0; }
 /* 定时任务会话标记：条目名前时钟小图标（悬停提示「定时任务」），选中态随主题色 */
 .sidebar-item-loop { display: inline-flex; align-items: center; flex-shrink: 0; margin-right: 6px; color: var(--text-tertiary); }
 .sidebar-item.active .sidebar-item-loop { color: var(--accent); }
@@ -4297,7 +4298,7 @@ pre:hover .code-preview-btn { opacity: 1; }
 }
 .ws-group-act:hover { background: var(--bg-card); color: var(--text-primary); }
 .ws-group-act:focus-visible { outline: 1px solid var(--text-tertiary); outline-offset: 1px; }
-.ws-group-body { padding-left: 10px; }
+.ws-group-body { padding-left: 6px; }
 /* 【必须用通用兄弟 ~ 而不是相邻兄弟 +】：.ws-group-acts（组头快捷动作）是 head 的
    兄弟节点、插在 head 与 body 之间，故 body 并非 head 的「紧邻」兄弟。用 + 时本规则
    永远命中不到 → 点组头只有 caret 旋转、body 常驻展开，表现为「收缩不起来」。
@@ -5535,3 +5536,7 @@ pre:hover .code-preview-btn { opacity: 1; }
 .msg-row.assistant .msg-bubble .tool-card-body.is-edit .git-diff-line { padding-left: 14px; }
 .msg-row.assistant .msg-bubble .tool-card .grep-file { padding-left: 14px; }
 .msg-row.assistant .msg-bubble .tool-card .grep-hit { padding-left: 28px; }
+
+/* ===== 侧栏统一视图（2026-12 对标 WorkBuddy：最近 + 分组）=====
+   「最近」区容器与单连接扁平分组容器：纯语义包裹，不额外占位（间距由区块标题与各行自带）。 */
+.sidebar-recent, .ws-flat { margin: 0; padding: 0; }

@@ -29,6 +29,7 @@
 //!    `McpServerParameters.getTypeOrTransport()`.
 
 pub mod auth;
+pub mod featured;
 pub mod market;
 pub mod market_http;
 pub mod oauth;

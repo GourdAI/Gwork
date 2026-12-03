@@ -48,11 +48,14 @@ function harness(initialEntries) {
         SESSION_ID: '',
         activeSessionId: null,
         currentChatIndex: -1,
-        _sidebarData: { global: entries, projects: [project] },
+        _sidebarData: { global: entries, globalByScope: {}, projects: [project] },
+        /* 统一视图（最近 + 分组）：「最近」区按 globalByScope 分桶取数，ensureChatInHistory
+           新建全局会话时同步 unshift 进本地桶，依赖 wsScopeKey 算本地桶键。 */
+        wsScopeKey: (s) => s,
         findSidebarEntry: (sid) => entries.find((e) => e.sessionId === sid) || null,
         findSidebarProject: () => null,
         updateHistoryUI: () => {},
-        effectiveHistoryScope: () => 'global',
+        effectiveHistoryScope: () => 'project',
         setHistoryScope: () => {},
         chatHistory: [],
     };
@@ -89,11 +92,15 @@ test('a user-renamed title survives a mobile message (and a Loop registration)',
 
 test('a brand-new session is still registered with the first message as its title', () => {
     const { sandbox, entries } = harness([]);
+    /* 「最近」区从 globalByScope[local] 取数：桶存在时新会话必须同步进桶，否则刷新前不可见 */
+    sandbox._sidebarData.globalByScope.local = [];
 
     sandbox.ensureChatInHistory('work-3', '第一条消息就是标题', true);
 
     assert.equal(entries.length, 1);
     assert.equal(entries[0].label, '第一条消息就是标题', 'first registration derives the title from the first message');
+    assert.equal(sandbox._sidebarData.globalByScope.local.length, 1, 'new global session is also pushed into the local scope bucket');
+    assert.equal(sandbox._sidebarData.globalByScope.local[0].sessionId, 'work-3');
 });
 
 test('a long first message is truncated to 30 chars on first registration', () => {

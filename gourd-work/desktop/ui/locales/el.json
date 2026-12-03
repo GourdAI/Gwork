@@ -352,7 +352,10 @@
       "update_tooltip": "Διαθέσιμη νέα έκδοση {0} — κάντε κλικ για ενημέρωση",
       "update_tooltip_downloading": "Λήψη νέας έκδοσης {0}",
       "update_tooltip_downloaded": "Η έκδοση {0} είναι έτοιμη — κάντε κλικ για εγκατάσταση και επανεκκίνηση",
-      "drag_to_sort": "Σύρετε για αναδιάταξη"
+      "drag_to_sort": "Σύρετε για αναδιάταξη",
+      "section_recent": "Πρόσφατα",
+      "section_groups": "Ομάδες",
+      "more_actions": "Περισσότερες ενέργειες"
     },
     "nav": {
       "connectors": "Σύνδεσμοι",
@@ -570,6 +573,7 @@
       "network_error": "Network error",
       "market": {
         "source_modelscope": "ModelScope",
+        "source_featured": "Featured",
         "source_tencent": "Tencent Cloud",
         "source_smithery": "Smithery",
         "title": "MCP Marketplace",

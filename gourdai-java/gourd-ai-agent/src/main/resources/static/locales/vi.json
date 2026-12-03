@@ -352,7 +352,10 @@
       "update_tooltip": "Có phiên bản mới {0} — nhấp để cập nhật",
       "update_tooltip_downloading": "Đang tải phiên bản {0}",
       "update_tooltip_downloaded": "Phiên bản {0} đã sẵn sàng — nhấp để cài đặt và khởi động lại",
-      "drag_to_sort": "Kéo để sắp xếp lại"
+      "drag_to_sort": "Kéo để sắp xếp lại",
+      "section_recent": "Gần đây",
+      "section_groups": "Nhóm",
+      "more_actions": "Thao tác khác"
     },
     "nav": {
       "connectors": "Trình kết nối",
@@ -570,6 +573,7 @@
       "network_error": "Network error",
       "market": {
         "source_modelscope": "ModelScope",
+        "source_featured": "Featured",
         "source_tencent": "Tencent Cloud",
         "source_smithery": "Smithery",
         "title": "MCP Marketplace",

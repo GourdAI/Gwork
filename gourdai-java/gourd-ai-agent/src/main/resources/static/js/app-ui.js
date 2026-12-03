@@ -1743,12 +1743,22 @@ initVoice();
     var historyList = $('#historyList');
 
     /* 清空搜索时统一恢复各行可见性：会话/项目行恢复显示（清除 filter-hit 标记），
-       .proj-sessions 仅清除内联样式（是否展示交还给展开态 CSS），小节标题与空态提示恢复显示。 */
+       .proj-sessions 仅清除内联样式（是否展示交还给展开态 CSS），小节标题与空态提示恢复显示。
+       分组容器（.ws-group / 组内「全局对话」子节 .ws-group-global / 单连接扁平的 .ws-flat /
+       统一视图「最近」区 .sidebar-recent）由 app-history.js 的 syncWsGroupFilterVisibility
+       在过滤态写了 inline display:none，必须在此一并复原——恢复职责收口到本函数，
+       不再依赖对方 setTimeout 兜底（那边仍保留一层作为双保险）。 */
     function restoreSidebarFilter() {
         historyList.find('.filter-hit').removeClass('filter-hit');
         historyList.find('.sidebar-item, .proj-node').show();
         historyList.find('.proj-sessions').css('display', '');
-        historyList.find('.sidebar-section-title, .sidebar-empty-hint').show();
+        historyList.find('.sidebar-section-title, .sidebar-empty-hint, .sidebar-recent, .ws-flat, .ws-group, .ws-group-global').css('display', '');
+        /* 「最近」区搜索态是全量渲染的（折叠段不在 DOM 就搜不到），解除搜索后要重绘回
+           折叠态；只恢复显隐不重绘的话，清空关键字后最近区会一直全露到下次列表刷新。
+           updateHistoryUI 内部按 HTML 是否变化决定写不写 DOM，折叠态下本就是空操作。 */
+        var $rc = historyList.find('.sidebar-recent');
+        if ($rc.length && $rc.children('.sidebar-item').length > RECENT_LIMIT
+            && typeof updateHistoryUI === 'function') updateHistoryUI();
     }
 
     /* 过滤时同步小节标题：其下无可见条目时整体隐藏，避免只剩空壳。 */
@@ -1790,6 +1800,13 @@ initVoice();
             if (val === '') {
                 restoreSidebarFilter();
                 return;
+            }
+            // 「最近」区折叠段不在 DOM 就搜不到：先让 buildSidebar 按搜索态全量渲染，再由
+            // updateHistoryUI 写 DOM 后的 reapplySidebarFilter 重入本 handler 完成过滤（此时
+            // 折叠段已全露，下方守卫不再触发，天然只重入一次）。
+            var $recent = historyList.find('.sidebar-recent');
+            if ($recent.length && $recent.children('.sidebar-item').length < (parseInt($recent.attr('data-count'), 10) || 0)) {
+                if (typeof updateHistoryUI === 'function') { updateHistoryUI(); return; }
             }
             // 逐项按标签过滤（会话行），filter-hit 记录命中供分组统计
             historyList.find('.sidebar-item').each(function() {

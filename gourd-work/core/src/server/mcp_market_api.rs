@@ -59,11 +59,17 @@ fn smithery_market() -> &'static SmitheryMcpMarket<ReqwestSmitheryHttp> {
 pub const SOURCE_MODELSCOPE: &str = "modelscope";
 pub const SOURCE_TENCENT: &str = "tencent";
 pub const SOURCE_SMITHERY: &str = "smithery";
+/// 内置精选（`mcp::featured`）：编译期硬编码的远程 MCP + OAuth 连接器表，
+/// 不请求任何上游。与已删除的 `featured:` 自建官方源**不是同一个概念**：
+/// 那个依赖 admin 远程目录 + 厂商 CLI；这个只是本地静态数据走同一条
+/// 市场安装管线，零体积、零网络。
+pub const SOURCE_FEATURED: &str = "featured";
 
 pub fn normalize_source(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim).unwrap_or("") {
         SOURCE_TENCENT => SOURCE_TENCENT,
         SOURCE_SMITHERY => SOURCE_SMITHERY,
+        SOURCE_FEATURED => SOURCE_FEATURED,
         _ => SOURCE_MODELSCOPE,
     }
 }
@@ -75,16 +81,19 @@ pub fn source_of_id(id: &str) -> &'static str {
         SOURCE_TENCENT
     } else if t.starts_with("smithery:") {
         SOURCE_SMITHERY
+    } else if t.starts_with("featured:") {
+        SOURCE_FEATURED
     } else {
         SOURCE_MODELSCOPE
     }
 }
 
-/// 统一详情入口：按 id 前缀分流到对应适配器。返回形状三源一致。
+/// 统一详情入口：按 id 前缀分流到对应适配器。返回形状各源一致。
 async fn detail_by_id(id: &str) -> Result<Value, String> {
     match source_of_id(id) {
         SOURCE_TENCENT => TencentMcpMarket::new(ReqwestTencentHttp).detail(id).await,
         SOURCE_SMITHERY => smithery_market().detail(id).await,
+        SOURCE_FEATURED => crate::mcp::featured::detail(id).ok_or_else(|| "精选连接器不存在".to_string()),
         _ => market().detail(id).await,
     }
 }
@@ -157,6 +166,8 @@ pub async fn mcp_market_servers(Query(p): Query<ServersParams>) -> Json<Value> {
     let result = match normalize_source(p.source.as_deref()) {
         SOURCE_TENCENT => TencentMcpMarket::new(ReqwestTencentHttp).servers(&q).await,
         SOURCE_SMITHERY => smithery_market().servers(&q).await,
+        // 精选：本地静态表切片，不请求上游，不可能失败。
+        SOURCE_FEATURED => Ok(crate::mcp::featured::servers(&q.search, &q.category, q.page, q.page_size)),
         _ => market().servers(&q).await,
     };
     Json(match result {
@@ -231,6 +242,7 @@ pub async fn mcp_market_categories(Query(p): Query<ServersParams>) -> Json<Value
     let cats = match normalize_source(p.source.as_deref()) {
         SOURCE_TENCENT => crate::mcp::tencent::categories(),
         SOURCE_SMITHERY => crate::mcp::smithery::categories(),
+        SOURCE_FEATURED => crate::mcp::featured::categories(),
         _ => market().categories(),
     };
     Json(market::succeed(cats))
@@ -860,6 +872,7 @@ mod tests {
         assert_eq!(normalize_source(Some("official")), SOURCE_MODELSCOPE, "自建官方源已删除，不得复活");
         assert_eq!(normalize_source(Some("tencent")), SOURCE_TENCENT);
         assert_eq!(normalize_source(Some(" smithery ")), SOURCE_SMITHERY);
+        assert_eq!(normalize_source(Some("featured")), SOURCE_FEATURED);
     }
 
     #[test]
@@ -870,7 +883,50 @@ mod tests {
         assert_eq!(source_of_id("smithery:owner/name"), SOURCE_SMITHERY);
         // 官方源前缀已删除：不得被识别成任何特殊源（回落魔搭后按普通 id 处理）。
         assert_eq!(source_of_id("official:x"), SOURCE_MODELSCOPE);
-        assert_eq!(source_of_id("featured:x"), SOURCE_MODELSCOPE);
+        // `featured:` 前缀 2026-12 重新启用，但语义已换：不再是 admin 远程目录 +
+        // 厂商 CLI 的「自建官方源」，而是 `mcp::featured` 的编译期静态表（远程 MCP +
+        // OAuth），与 `official:` 那条已删除链路无关。见 SOURCE_FEATURED 文档。
+        assert_eq!(source_of_id("featured:x"), SOURCE_FEATURED);
+    }
+
+    /// 精选条目端到端：detail → normalize → preflight → build_entry 落盘形状。
+    ///
+    /// 钉两件事：① `authQrModal` 必须穿过 `sanitize_auth_decl` 白名单落盘，
+    /// 否则 `/auth/state` 读不到弹窗标志；② `marketId=featured:<id>` 落盘，前端
+    /// 据此判「已安装」；③ http 型不写 env。授权服务器全部走标准 PRM 发现，
+    /// 落盘条目里不得出现硬编码 issuer。整条链路与魔搭安装一字不改复用。
+    #[tokio::test]
+    async fn featured_detail_normalizes_into_a_persistable_oauth_entry() {
+        for id in ["featured:tencent-docs", "featured:linear", "featured:kling"] {
+            let data = detail_by_id(id).await.expect("featured detail must resolve locally");
+            assert!(!env_supported(&data), "远程 MCP 不得索要 env");
+            assert_http_has_no_env_schema(&data).expect("空 env_schema 必须放行");
+            let env = resolve_env(&data, None).expect("no required env");
+            assert!(env.is_empty());
+            let mut entries = normalize_server_config(&data, Some(&env)).expect("normalize");
+            assert_eq!(entries.len(), 1);
+            attach_catalog_meta(&data, id, &mut entries);
+            preflight_entries(&entries).expect("build_entry preflight");
+            let (name, body) = &entries[0];
+            let entry = build_entry(body, None).expect("persistable entry");
+            // `standardize` 把 streamable_http 规范成 streamable（与魔搭安装同一口径）。
+            assert_eq!(entry["type"], json!("streamable"));
+            assert!(entry["url"].as_str().unwrap().starts_with("https://"));
+            let auth = &entry["auth"];
+            assert_eq!(auth["authType"], json!("oauth"));
+            assert_eq!(entry["marketId"], json!(id));
+            assert_eq!(entry["displayName"].as_str().is_some(), true);
+            assert!(entry.get("env").is_none(), "http 型不得写 env");
+            assert!(auth.get("authorizationServerIssuer").is_none(), "精选不得硬编码 issuer");
+            let spec = crate::mcp::auth::AuthSpec::from_entry(&entry);
+            assert_eq!(spec.kind(), crate::mcp::auth::AuthKind::Oauth);
+            assert_eq!(name.trim(), body.name.trim());
+            // 腾讯文档授权页在 iframe 内未验证，走系统浏览器；Linear 本就是浏览器登录。
+            if id != "featured:kling" {
+                assert_eq!(spec.auth_qr_modal, false, "{} 应走系统浏览器", id);
+            }
+        }
+        assert_eq!(detail_by_id("featured:nope").await, Err("精选连接器不存在".to_string()));
     }
 
     #[test]

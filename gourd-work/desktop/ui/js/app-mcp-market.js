@@ -1,22 +1,30 @@
 ﻿/* =============================================================================
- * app-mcp-market.js — 「连接器」页目录（三个内置源：魔搭 / 腾讯云 / Smithery）
+ * app-mcp-market.js — 「连接器」页目录（四个内置源：精选 / 魔搭 / 腾讯云 / Smithery）
  *
  * 2026-11 集成 SolonCode v2026.11 连接器市场：新增腾讯云 MCP 广场（SolonCode
  * 默认源）与 Smithery 注册表两个目录源，魔搭保留为默认。源切换与技能页
- * 「已安装/各市场」同构：二级导航 = 已安装 / 魔搭 / 腾讯云 / Smithery
+ * 「已安装/各市场」同构：二级导航 = 已安装 / 精选 / 魔搭 / 腾讯云 / Smithery
  * （app-skills.js renderConnTabs），「广场」这个中间层概念退役。
  * 顶栏「+ 添加服务器」（自定义 MCP）在全部连接器视图可见（用户报障：
  * 广场视图找不到添加自定义 MCP 的入口）。
  *
- * 已删除且不得复活：自建官方源（official）、厂商 CLI 连接器流程、
- * 「精选/已托管」概念、registry_error 软失败空态。
+ * 2026-12 新增 `featured` 精选源：内核 `mcp::featured` 编译期硬编码的
+ * 「远程 MCP + OAuth 扫码授权」连接器（腾讯文档 / QQ 邮箱 / 腾讯问卷 /
+ * Teambition / Jira / Linear / 天眼查 / 哩布哩布 / 可灵）。用户拍板：
+ * * 「精选」概念在本轮**重新启用**，但语义与 2026-11 删除的那个完全不同——
+ *   旧的是 admin 远程目录 + 厂商 CLI（要 Node 运行时、要 npm install）；
+ *   新的只是一张本地静态表（id/url/issuer/文案），走本文件**一字不改**的
+ *   卡片 → showDetail → install() → /auth/state → authQrModal 管线，
+ *   安装包与用户磁盘零增量。
+ * * 不做后台 JSON 配置，跟内核一起发版。
+ * 仍不得复活：自建官方源（official）、厂商 CLI 连接器流程、registry_error 软失败空态。
  *
  * 后端：GET  /web/settings/mcp/market/servers?source=&search=&page=&pageSize=&category=
- *       GET  /web/settings/mcp/market/detail?id=   （源由 id 前缀分流：tencent:/smithery:）
+ *       GET  /web/settings/mcp/market/detail?id=   （源由 id 前缀分流：featured:/tencent:/smithery:）
  *       GET  /web/settings/mcp/market/categories?source=
  *       POST /web/settings/mcp/market/install  {id, env}
  *
- * 分页窗口按源：魔搭 100 条硬窗口；腾讯云/Smithery 无窗口（total_count 驱动）。
+ * 分页窗口按源：魔搭 100 条硬窗口；精选本地切片；腾讯云/Smithery 无窗口。
  * 不硬编码任何 Token。
  * ========================================================================== */
 (function () {
@@ -61,8 +69,10 @@
     '<path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
 
   /* 内置目录源白名单（与后端 normalize_source 同口径）。展示名走
-   * settings.mcp.market.source_* 键；未知值一律回落魔搭。 */
-  var SOURCES = ['modelscope', 'tencent', 'smithery'];
+   * settings.mcp.market.source_* 键；未知值一律回落魔搭。
+   * `featured` = 内核编译期精选表（远程 MCP + OAuth 扫码授权，见 mcp::featured），
+   * 不请求上游；列表/详情/安装全走下面同一套管线，零分叉。 */
+  var SOURCES = ['featured', 'modelscope', 'tencent', 'smithery'];
 
   var state = {
     root: null,

@@ -352,7 +352,10 @@
       "update_tooltip": "发现新版本 {0}，点击即可更新",
       "update_tooltip_downloading": "新版本 {0} 正在下载",
       "update_tooltip_downloaded": "新版本 {0} 已下载完成，点击安装并重启",
-      "drag_to_sort": "拖动排序"
+      "drag_to_sort": "拖动排序",
+      "section_recent": "最近",
+      "section_groups": "分组",
+      "more_actions": "更多操作"
     },
     "nav": {
       "connectors": "连接器",
@@ -570,6 +573,7 @@
       "network_error": "网络错误",
       "market": {
         "source_modelscope": "魔搭",
+        "source_featured": "精选",
         "source_tencent": "腾讯云",
         "source_smithery": "Smithery",
         "title": "MCP 服务市场",

@@ -352,7 +352,10 @@
       "update_tooltip": "Доступна новая версия {0} — нажмите, чтобы обновить",
       "update_tooltip_downloading": "Загрузка новой версии {0}",
       "update_tooltip_downloaded": "Версия {0} готова — нажмите, чтобы установить и перезапустить",
-      "drag_to_sort": "Перетащите для сортировки"
+      "drag_to_sort": "Перетащите для сортировки",
+      "section_recent": "Недавние",
+      "section_groups": "Группы",
+      "more_actions": "Ещё действия"
     },
     "nav": {
       "connectors": "Коннекторы",
@@ -570,6 +573,7 @@
       "network_error": "Network error",
       "market": {
         "source_modelscope": "ModelScope",
+        "source_featured": "Featured",
         "source_tencent": "Tencent Cloud",
         "source_smithery": "Smithery",
         "title": "MCP Marketplace",
