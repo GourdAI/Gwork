@@ -114,10 +114,7 @@ test('model-settings: 壳已登录但官方源未就绪时补一次强制重取�
     '自愈必须过 __whenBackendReady 门闸（与 init 预载同口径）');
 });
 
-test('双壳镜像：账号/聊天/模型设置三份 JS 与 Java 冻结壳副本逐字节一致', () => {
-  for (const f of ['app-history.js', 'app-account.js', 'app-model-settings.js']) {
-    const a = read('ui/js/' + f);
-    const b = fs.readFileSync(path.join(ROOT, '..', '..', 'gourd-ai-tauri', 'ui', 'js', f), 'utf8');
-    assert.equal(a, b, 'gourd-ai-tauri/ui/js/' + f + ' 必须同步（双壳镜像契约）');
-  }
-});
+/* 【2026-12 CI 瘦身】原「双壳镜像」测试读 ROOT/../../gourd-ai-tauri/ui——该目录已随
+   「桌面端统一 rust 内核」(7370119) 删除并被 /gourd-ai-tauri/ 忽略，CI checkout 后不存在，
+   本文件在 gate 里必 ENOENT。Rust UI (gourd-work/desktop/ui) 是唯一前端真源，
+   跨壳逐字节镜像契约随之废止；本文件只保留钉 Rust 单源的登录态翻转契约。 */

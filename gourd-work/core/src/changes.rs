@@ -1543,15 +1543,24 @@ mod tests {
         // Diagnosed from real manifests: the same session had one run recorded
         // with absolute paths and another with relative ones. Both must land on
         // one stable relative path so the outputs panel can merge them.
-        let ws = temp_workspace("abs-path");
+        //
+        // The workspace MUST NOT live under the system temp dir: on Linux that
+        // is `/tmp/...`, whose first segment is a ROOT_LEVEL_EPHEMERAL name, so
+        // `before()` would skip the path before normalisation ever runs (green
+        // on Windows where temp is `C:\Users\...\Temp`, red on the ubuntu CI).
+        // It must not sit under `target/` either — that is an EPHEMERAL_DIRS
+        // segment at any level (same failure, reproduced locally on Windows).
+        let parent = std::env::current_dir().unwrap();
+        let ws = parent.join(format!("abs-path-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
         let ledger = ChangeLedger::new(ws.clone());
         let sid = "sess-abs";
         let rid = "run-abs";
         ledger.register_run_root(sid, &ws);
         let abs = ws.join("note.txt").to_string_lossy().to_string();
-        let before = ledger.before(sid, rid, &abs).unwrap();
+        let before = ledger.before(sid, rid, &abs).expect("absolute path inside the run root must not be skipped");
         std::fs::write(ws.join("note.txt"), "hello\n").unwrap();
-        ledger.record(sid, rid, &abs, before).unwrap();
+        ledger.record(sid, rid, &abs, before).expect("record must accept the absolute path");
         let run = ledger.get_run(sid, rid);
         assert_eq!(run["files"][0]["path"], "note.txt", "absolute path must be normalised: {run:?}");
         std::fs::remove_dir_all(&ws).ok();

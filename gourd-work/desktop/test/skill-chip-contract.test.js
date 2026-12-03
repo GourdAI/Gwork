@@ -33,7 +33,10 @@ const { spawnSync } = require('child_process');
 const test = require('node:test');
 
 const desktop = path.resolve(__dirname, '..');
-const uiRoot = path.join(desktop, 'ui');
+/* 【2026-12 并行竞态修复】⑦ 的变异子进程通过 SKILL_CHIP_UI_ROOT 指向沙箱 ui 副本，
+ * 父进程只在沙箱里改写 app-history.js，权威 ui/ 全程零写入——与 sidebar-proj-overflow /
+ * expand-scroll-and-indent 同手法。正常跑测试时不设该变量，uiRoot 仍是权威源。 */
+const uiRoot = process.env.SKILL_CHIP_UI_ROOT || path.join(desktop, 'ui');
 const repoRoot = path.resolve(desktop, '..', '..');
 
 const HISTORY = path.join(uiRoot, 'js', 'app-history.js');
@@ -745,23 +748,33 @@ test('⑥ 双内核 hints 都下发 displayName，且只信市场元数据', () 
  * ⑦ 真变异对照：把 P0-1 改回附件区，①/③ 必须判红
  *    （不复用本文件的手写断言，spawn 子进程真跑一遍）
  * ===================================================================== */
-/* 子进程里跳过本用例：变异对照会改写磁盘源码，套娃执行会互相污染（还原时序打架）。 */
+/* 子进程里跳过本用例：变异对照会 spawn 下一层子进程，套娃执行会无限派生。 */
 const IN_MUTATION_CHILD = process.env.SKILL_CHIP_MUTATION_CHILD === '1';
 
 test('⑦ 真变异对照：chip 退回附件区时护栏必须判红', { skip: IN_MUTATION_CHILD }, () => {
     const ANCHOR = "return (inputEl === welcomeInput) ? '#welcomeSkillChips' : '#chatSkillChips';";
     const MUTANT = "return (inputEl === welcomeInput) ? '#welcomeAttachmentsWrap' : '#chatAttachmentsWrap';";
-    const original = fs.readFileSync(HISTORY, 'utf8');
-    assert.ok(original.indexOf(ANCHOR) >= 0, '变异锚点缺失：chipWrapFor 已被改写，本用例需同步更新');
-    let mutated = false;
+    /* 【2026-12 并行竞态修复 · 权威源零写入】
+       旧写法直接改权威 ui/js/app-history.js 再还原：node --test 按文件并行，变异窗口里
+       其它测试文件读到被改坏的 app-history.js（本地 EBUSY、干净 worktree 全量假红）。
+       现把 ui/ 复制到临时沙箱，只改沙箱副本，子进程经 SKILL_CHIP_UI_ROOT 读沙箱。 */
+    const os = require('node:os');
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'gourd-skillchip-'));
+    const sandboxUi = path.join(sandbox, 'ui');
+    fs.cpSync(path.join(desktop, 'ui'), sandboxUi, { recursive: true });
+    const sandboxHistory = path.join(sandboxUi, 'js', 'app-history.js');
     try {
-        fs.writeFileSync(HISTORY, original.replace(ANCHOR, MUTANT), 'utf8');
-        mutated = true;
+        const original = fs.readFileSync(sandboxHistory, 'utf8');
+        assert.ok(original.indexOf(ANCHOR) >= 0, '变异锚点缺失：chipWrapFor 已被改写，本用例需同步更新');
+        fs.writeFileSync(sandboxHistory, original.replace(ANCHOR, MUTANT), 'utf8');
         /* 真跑独立 node 子进程执行整份护栏（不复用本进程内已读入的 HISTORY_SRC）。
            必须从子进程 env 里删掉 NODE_TEST_CONTEXT：node:test 会在测试进程里设这个
            变量，子进程继承后 runner 判定「递归调用」直接跳过运行文件，产出的只有一句
            Warning 而非 TAP —— 于是「护栏判红」退化成「护栏什么都没跑」也报绿。 */
-        const childEnv = Object.assign({}, process.env, { SKILL_CHIP_MUTATION_CHILD: '1' });
+        const childEnv = Object.assign({}, process.env, {
+            SKILL_CHIP_MUTATION_CHILD: '1',
+            SKILL_CHIP_UI_ROOT: sandboxUi,
+        });
         delete childEnv.NODE_TEST_CONTEXT;
         const r = spawnSync(process.execPath,
             ['--test', '--test-reporter', 'tap', path.join(__dirname, 'skill-chip-contract.test.js')],
@@ -784,8 +797,7 @@ test('⑦ 真变异对照：chip 退回附件区时护栏必须判红', { skip: 
                 || /^not ok .*附件区全量重建/m.test(out),
             '判红用例未命中 P0-1 的两条核心断言，护栏没锁在该锁的地方：\n' + out.slice(0, 800));
     } finally {
-        if (mutated) fs.writeFileSync(HISTORY, original, 'utf8');   // 无条件还原
-        assert.strictEqual(fs.readFileSync(HISTORY, 'utf8'), original, '变异后必须逐字还原源文件');
+        fs.rmSync(sandbox, { recursive: true, force: true });
     }
 });
 

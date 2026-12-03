@@ -218,19 +218,7 @@ test('★ D3 运行反馈三层保留：停止按钮 / 看门狗 / 批次盖子�
     assert.match(msgClean, /function purgeInlineThinking\(sess\)/);
 });
 
-test('★ D4 权威镜像同步：app-message/app-streaming/app-turn-display/app.css 逐字一致', () => {
-    const ROOT = path.resolve(__dirname, '..', '..', '..');
-    /* 【codereview 2026-11-25】原列表里的 `ROOT/gourd-ai-tauri/ui` 是幽灵路径：
-       该目录已随「桌面端统一 rust 内核」删除，本仓 tauri 壳位于
-       gourdai-java/gourd-ai-tauri，且其 ui/ 被 .gitignore 忽略（构建期由
-       cmd/prepare-ui.js 从 static/ 拷贝生成）。故此处只钉唯一权威镜像
-       java static；构建产物的同源由 expand-scroll-and-indent D1 四份校验承担。 */
-    const mirrors = [
-        path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static')
-    ];
-    for (const m of mirrors) {
-        for (const f of ['js/app-message.js', 'js/app-streaming.js', 'js/app-turn-display.js', 'css/app.css']) {
-            assert.equal(read(path.join(UI, f)), read(path.join(m, f)), m + ' ' + f + ' 漂移');
-        }
-    }
-});
+/* ★ D4「权威镜像同步」已废止（2026-12 CI 瘦身）：原比对 Rust UI 与 java static 逐字一致，
+   但 Java 前端自 2026-10-26 起不再维护，static 已分叉 18 文件（含 app-streaming.js 的
+   恢复态对账逻辑只在 Rust 侧）。用户拍板 Rust UI 为唯一前端真源，跨壳镜像契约废除。
+   单源断言由本文件 A–D3 与 expand-scroll-and-indent 承担。 */

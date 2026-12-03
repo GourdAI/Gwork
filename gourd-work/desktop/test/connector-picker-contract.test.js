@@ -7,11 +7,16 @@
  *
  * ── 钉死的契约 ────────────────────────────────────────────────────────────
  * 前端：双宿主 DOM（欢迎页/对话页）、脚本装载顺序、会话继承与回显接线、
- *       图标降级（名字字母底 + 代理 img）、i18n 键集（12 语言 × 双壳）。
+ *       图标降级（名字字母底 + 代理 img）、i18n 键集（12 语言）。
  * 后端（源码接线断言，行为级由 Rust 单测承担）：
  *       SessionContext.mcpServers、/web/chat/mcp/select 路由、
  *       chat_models 回显、run 路径 gate 注入（Some(空)=无连接器）、
  *       ToolGate 双端（visible_mcp_tools + execute）与子代理继承。
+ *
+ * 【2026-12 CI 瘦身】原 ⑦⑧ 读 ROOT/gourd-ai-tauri/ui 做「双壳逐字节一致」——该目录
+ * 已随 7370119 删除且被 gitignore，CI checkout 后不存在；且 UI2 在模块顶层 read，
+ * ENOENT 发生在加载期会把本文件 10 个测试全部炸掉。Rust UI 是唯一前端真源，
+ * 跨壳镜像契约废止，⑦ 只保留单源键集断言。
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,7 +25,6 @@ const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const UI = path.join(ROOT, 'gourd-work', 'desktop', 'ui');
-const UI2 = path.join(ROOT, 'gourd-ai-tauri', 'ui');
 const CORE = path.join(ROOT, 'gourd-work', 'core', 'src');
 const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
 
@@ -91,14 +95,12 @@ test('⑥ 列表只列已启用连接器；管理入口直达技能页·连接�
     assert.match(skillsJs, /_pendingNavView/, 'resetAndLoad 异步回调会覆盖同步 switchView，必须走挂起目标');
 });
 
-test('⑦ i18n：conn_pick 键集 5 键 × 12 语言 × 双壳逐字节一致', () => {
+test('⑦ i18n：conn_pick 键集 5 键 × 12 语言齐全', () => {
     const KEYS = ['conn_pick_label', 'conn_pick_title', 'conn_pick_empty', 'conn_pick_manage', 'conn_pick_failed'];
     const langs = fs.readdirSync(path.join(UI, 'locales')).filter(f => f.endsWith('.json'));
     assert.equal(langs.length, 12);
     for (const f of langs) {
         const a = read(path.join(UI, 'locales', f));
-        const b = read(path.join(UI2, 'locales', f));
-        assert.equal(a, b, f + ' 双壳必须逐字节一致');
         const json = JSON.parse(a);
         for (const k of KEYS) {
             assert.ok(json.app && typeof json.app[k] === 'string' && json.app[k].length > 0,
@@ -107,11 +109,8 @@ test('⑦ i18n：conn_pick 键集 5 键 × 12 语言 × 双壳逐字节一致', 
     }
 });
 
-test('⑧ 双壳同步：涉改前端文件逐字节一致', () => {
-    for (const f of ['chat.html', 'js/app-bootstrap.js', 'js/app-history.js', 'js/app-skills.js', 'js/app-connector-picker.js', 'css/app.css']) {
-        assert.equal(read(path.join(UI, f)), read(path.join(UI2, f)), f + ' 双壳漂移');
-    }
-});
+/* ⑧「双壳同步：涉改前端文件逐字节一致」已删（2026-12）：读的是已删除的
+   gourd-ai-tauri/ui，CI 必 ENOENT。Rust UI 单源，跨壳镜像契约废止。 */
 
 test('⑨ 内核接线：context 字段 + select 路由 + models 回显 + run gate 注入', () => {
     assert.match(sessionMod, /pub mcp_servers: Option<Vec<String>>/, 'SessionContext 持久化字段');
