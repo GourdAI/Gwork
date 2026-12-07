@@ -1064,6 +1064,7 @@
     "wait_tip_7": "Đang tìm câu trả lời tốt nhất cho bạn…",
     "bg_task_bash": "Lệnh chạy nền",
     "bg_task_running_count": "{n} tác vụ nền đang chạy",
+    "bg_task_still_running": "Các tác vụ nền vẫn đang chạy",
     "bg_task_all_done": "Các tác vụ nền đã hoàn tất",
     "bg_task_elapsed_running": "Đã chạy {dur}",
     "bg_task_elapsed_done": "Đã hoàn thành",

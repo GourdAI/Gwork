@@ -1183,3 +1183,85 @@ test('★ 最终态折叠：两份 CSS 镜像都不许强制智能体卡常驻�
             rel + ' 同上（无空格变体）');
     }
 });
+
+/* 【2026-12-03 用户报障】「现在任务卡片也随正文展示，和产物卡片一样了，这个不对吧」：
+   .bg-task-panel 此前在 KEEP_VISIBLE 白名单 → 永远钉在最终正文下方。
+   【codereview 纠偏 · 按状态归类】全终态面板（.bg-all-done）是过程证据，随整轮 Compact 折叠；
+   仍有 running 行的面板（无 .bg-all-done）必须常驻：内核 bg_gate 允许「如实交代后结束」、
+   ask_user 挂起 done 不杀任务——轮结束后任务完全可能还在跑，折叠隐藏 = 失去唯一终止入口。
+   产物卡（变更卡）仍常驻。 */
+test('★ 后台任务面板按状态归类：全终态随整轮 Compact 折叠进 process；仍有 running 行则常驻不折', () => {
+    /* —— 形态 1：全终态面板在正文之前 —— */
+    const b = bubble([
+        { cls: ['thinking-block'], text: '思考' },
+        { cls: ['bg-task-panel', 'bg-all-done'], text: '后台命令 go test 已完成' },
+        { cls: ['md-content'], text: '最终正文' },
+        { cls: ['msg-run-changes-card'], text: '3 个文件' },
+        { cls: ['msg-meta-row'] }
+    ]);
+    const panel = b.children[1], card = b.children[3];
+    assert.equal(api.compactBubble(b, { ended: true }), true, '有过程行 → 折叠');
+    assert.notEqual(panel.getAttribute('data-turn-process'), null, '全终态面板必须被标 data-turn-process（随摘要折叠，不再随正文常驻）');
+    assert.equal(card.getAttribute('data-turn-process'), null, '产物卡仍常驻（白名单未误伤）');
+    const order = b.children.map(n => n.className);
+    const iToggle = order.findIndex(c => c.includes('turn-compact-toggle'));
+    const iPanel = order.findIndex(c => c.startsWith('bg-task-panel'));
+    const iFinal = order.indexOf('md-content');
+    const iCard = order.findIndex(c => c === 'msg-run-changes-card');
+    assert.ok(iToggle >= 0 && iToggle < iPanel, '摘要在面板之前');
+    assert.ok(iPanel < iFinal, '面板收拢到正文之前的过程区');
+    assert.ok(iCard > iFinal, '产物卡仍在正文之后');
+
+    /* —— 形态 2：【截图真实形态】全终态面板落在最终正文【之后】（done 前最后插入 / 迟到帧）——
+       正文【之前】的面板走 `j < lastTextIdx → process`，不经修复点；只有正文之后的面板才会掉进
+       「未知块 → keep + tail → 重排到正文后常驻」的兜底——这正是报障形态。 */
+    const b3 = bubble([
+        { cls: ['thinking-block'], text: '思考' },
+        { cls: ['md-content'], text: '最终正文' },
+        { cls: ['bg-task-panel', 'bg-all-done'], text: '后台命令 go test 已完成' },
+        { cls: ['msg-meta-row'] }
+    ]);
+    const panel3 = b3.children[2];
+    assert.equal(api.compactBubble(b3, { ended: true }), true);
+    assert.notEqual(panel3.getAttribute('data-turn-process'), null, '正文之后的全终态面板必须被标 process（不得常驻在正文下方）');
+    const o3 = b3.children.map(n => n.className);
+    assert.ok(o3.findIndex(c => c.startsWith('bg-task-panel')) < o3.indexOf('md-content'), '迟到面板收拢回过程区，不再钉在正文之后');
+
+    /* —— 形态 3：【codereview 纠偏】仍有 running 行的面板（无 .bg-all-done）在正文之后：
+       轮已 done（内核允许任务还在跑）→ 必须 keep + tail 常驻在正文之后，可终止；不得被折叠隐藏。 */
+    const b4 = bubble([
+        { cls: ['thinking-block'], text: '思考' },
+        { cls: ['md-content'], text: '最终正文（已如实交代后台任务仍在跑）' },
+        { cls: ['bg-task-panel'], text: '后台任务仍在运行' },
+        { cls: ['msg-meta-row'] }
+    ]);
+    const panel4 = b4.children[2];
+    assert.equal(api.compactBubble(b4, { ended: true }), true, '思考块是过程行 → 仍折叠');
+    assert.equal(panel4.getAttribute('data-turn-process'), null, 'running 面板不得被标 data-turn-process（否则 display:none 藏起终止入口）');
+    const o4 = b4.children.map(n => n.className);
+    assert.ok(o4.indexOf('bg-task-panel') > o4.indexOf('md-content'), 'running 面板常驻在正文之后（与页脚同侧）');
+
+    /* —— 形态 4：running 面板在正文之前，同样常驻（keep），不被收进 process 区 —— */
+    const b5 = bubble([
+        { cls: ['bg-task-panel'], text: '1 个后台任务运行中' },
+        { cls: ['tool-card'], inner: ['tool-status-icon'] },
+        { cls: ['md-content'], text: '正文' }
+    ]);
+    const panel5 = b5.children[0];
+    assert.equal(api.compactBubble(b5, { ended: true }), true);
+    assert.equal(panel5.getAttribute('data-turn-process'), null, 'running 面板不折');
+
+    /* —— 形态 5：重算幂等——同一气泡先 running 常驻，任务全终态后再 compact → 转为折叠 —— */
+    panel5._classes.add('bg-all-done');
+    assert.equal(api.compactBubble(b5, { ended: true }), true);
+    assert.notEqual(panel5.getAttribute('data-turn-process'), null, '全终态后重算：面板转为过程证据折叠（标记随状态翻转，不残留常驻）');
+
+    /* —— 形态 6：反向——已折叠的全终态面板又有 running 行（post-run 帧进了隐藏面板）→ 重算放出 —— */
+    panel5._classes.delete('bg-all-done');
+    assert.equal(api.compactBubble(b5, { ended: true }), true, '工具卡仍是过程行');
+    assert.equal(panel5.getAttribute('data-turn-process'), null, 'running 面板重算后必须摘掉 data-turn-process（app-bg-tasks.js ensureFoldRefresh 触发此重算）');
+    assert.equal(typeof api.isLiveBgPanel, 'function', 'isLiveBgPanel 导出（E11 契约）');
+    assert.equal(api.isLiveBgPanel(panel5), true);
+    panel5._classes.add('bg-all-done');
+    assert.equal(api.isLiveBgPanel(panel5), false, '全终态 → 不是 live');
+});

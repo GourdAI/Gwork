@@ -423,14 +423,30 @@ jobs:
             console.log("已同步三处版本号 → "+v);
           ' "$V"
 
+      # ── 更新包签名（tauri-plugin-updater 的 .sig）────────────────────────────
+      # bundle.createUpdaterArtifacts=true 时 tauri-cli 在**打包完成后**才校验私钥，
+      # 缺 TAURI_SIGNING_PRIVATE_KEY 会以 "A public key has been found, but no
+      # private key." 非零退出 —— 安装包已生成但整条命令算失败。本地/Fork/未配密钥
+      # 的环境只想出一个能装的包。故所有 build:* 脚本先跑 cmd/configure-updater.js：
+      # 私钥齐 → 保持 createUpdaterArtifacts=true 产出 .sig；否则用 overlay 关掉它
+      # 并删 plugins.updater（客户端因 pubkey 缺失不注册插件，自动更新静默关闭）。
+      # 这样 CI（有 Secret）出签名包，本地（无 Secret）也能正常打包。
+      #
+      # 私钥只在 Secrets 里，pubkey 已编译进 tauri.conf.json 的 plugins.updater.pubkey。
       - name: 打包（Windows nsis）
         if: matrix.platform == 'win'
         working-directory: gourd-work/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run build:win
 
       - name: 打包（Linux deb）
         if: matrix.platform == 'linux'
         working-directory: gourd-work/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run build:linux:deb
 
       # AppImage 单独一步且允许失败：它依赖 linuxdeploy 下载外部工具，
@@ -439,17 +455,21 @@ jobs:
         if: matrix.platform == 'linux'
         continue-on-error: true
         working-directory: gourd-work/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run build:linux:appimage 2>&1 | tee /tmp/gwork-appimage-build.log
 
       - name: 打包（macOS dmg 双架构）
         if: matrix.platform == 'mac'
         working-directory: gourd-work/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -e
-          for triple in x86_64-apple-darwin aarch64-apple-darwin; do
-            echo "=== 构建 $triple ==="
-            npx tauri build --ci --bundles app,dmg --target "$triple"
-          done
+          npx tauri build --ci -c src-tauri/updater.generated.conf.json --bundles app,dmg --target x86_64-apple-darwin
+          npx tauri build --ci -c src-tauri/updater.generated.conf.json --bundles app,dmg --target aarch64-apple-darwin
 
       # ── 产物上传 ────────────────────────────────────────────────────────────
       # 【路径口径·实测确认】gourd-work 是 Cargo **workspace**（根 Cargo.toml 的
@@ -462,6 +482,8 @@ jobs:
       # if-no-files-found 分级（沿用 build-tauri.yml 的口径）：
       #   安装包本体 → error（成功路径上必须存在，防 path 写错静默零产物）
       #   AppImage   → warn（可能上一步失败而 deb 已成功，不该再报一次盖掉真因）
+      #   .sig       → ignore（未配置签名 Secret 时 configure-updater.js 会关掉
+      #                 createUpdaterArtifacts，此时**本就不该有** .sig）
       - name: 上传安装包（Windows nsis）
         if: ${{ !cancelled() && matrix.platform == 'win' }}
         uses: actions/upload-artifact@v7
@@ -470,6 +492,15 @@ jobs:
           path: gourd-work/target/release/bundle/nsis/*.exe
           archive: false
           if-no-files-found: error
+
+      - name: 上传更新签名（Windows nsis）
+        if: ${{ !cancelled() && matrix.platform == 'win' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-windows-nsis-sig
+          path: gourd-work/target/release/bundle/nsis/*.exe.sig
+          archive: false
+          if-no-files-found: ignore
 
       - name: 上传安装包（Linux deb）
         if: ${{ !cancelled() && matrix.platform == 'linux' }}
@@ -488,6 +519,83 @@ jobs:
           path: gourd-work/target/release/bundle/appimage/*.AppImage
           archive: false
           if-no-files-found: warn
+
+      - name: 上传更新签名（Linux AppImage）
+        if: ${{ !cancelled() && matrix.platform == 'linux' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-linux-appimage-sig
+          path: gourd-work/target/release/bundle/appimage/*.AppImage.sig
+          archive: false
+          if-no-files-found: ignore
+
+      # macOS：.app.tar.gz 是**更新载荷**（dmg 只用于首装），两个架构的 .app.tar.gz
+      # 同名，upload-artifact 会拍平目录互相覆盖 → 必须先按架构改名归集。
+      # GWork-{x64,arm64}.app.tar.gz 同时是 latest.json 引用的真实文件名，
+      # admin 后台按 basename 绑定安装包时也用它（注意：.app.tar.gz 不进 admin
+      # 的安装包列表 —— 它不是首装格式，见 manifest job 注释）。
+      - name: 归集 macOS 更新载荷（双架构防同名覆盖）
+        if: ${{ !cancelled() && matrix.platform == 'mac' }}
+        shell: bash
+        working-directory: gourd-work/desktop
+        run: |
+          set -e
+          mkdir -p staging
+          for pair in x86_64-apple-darwin:x64 aarch64-apple-darwin:arm64; do
+            triple="${pair%%:*}"; arch="${pair##*:}"
+            b="../target/$triple/release/bundle"
+            [ -d "$b" ] || { echo "::warning::bundle 目录不存在: $b"; continue; }
+            mkdir -p "staging/$arch"
+            # 不限深度：.app.tar.gz 由 tauri-cli 的 updater 流程产出，位置随 CLI
+            # 版本可能变（bundle/macos/ 或 bundle/ 根下），按文件名找最稳。
+            # 该架构一个载荷都没有 = 私钥未配置（configure-updater.js 关掉了
+            # createUpdaterArtifacts），此时 manifest job 会因缺签名而红。
+            found=0
+            while IFS= read -r f; do
+              found=1
+              base="$(basename "$f")"
+              # GWork.app.tar.gz → GWork-x64.app.tar.gz；.sig 同步改名
+              cp "$f" "staging/$arch/${base/GWork.app.tar.gz/GWork-$arch.app.tar.gz}"
+            done < <(find "$b" \( -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \))
+            [ "$found" = 1 ] || echo "::warning::$triple 未产出 .app.tar.gz（未配置签名私钥？）"
+          done
+          find staging -type f | sort
+
+      - name: 上传更新载荷（macOS x64）
+        if: ${{ !cancelled() && matrix.platform == 'mac' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-macos-app-x64
+          path: gourd-work/desktop/staging/x64/*.app.tar.gz
+          archive: false
+          if-no-files-found: ignore
+
+      - name: 上传更新签名（macOS x64）
+        if: ${{ !cancelled() && matrix.platform == 'mac' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-macos-app-x64-sig
+          path: gourd-work/desktop/staging/x64/*.app.tar.gz.sig
+          archive: false
+          if-no-files-found: ignore
+
+      - name: 上传更新载荷（macOS arm64）
+        if: ${{ !cancelled() && matrix.platform == 'mac' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-macos-app-arm64
+          path: gourd-work/desktop/staging/arm64/*.app.tar.gz
+          archive: false
+          if-no-files-found: ignore
+
+      - name: 上传更新签名（macOS arm64）
+        if: ${{ !cancelled() && matrix.platform == 'mac' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-macos-app-arm64-sig
+          path: gourd-work/desktop/staging/arm64/*.app.tar.gz.sig
+          archive: false
+          if-no-files-found: ignore
 
       - name: 上传 AppImage 失败日志
         if: ${{ !cancelled() && matrix.platform == 'linux' }}
@@ -550,6 +658,89 @@ jobs:
           if-no-files-found: warn
 
   # ───────────────────────────────────────────────────────────────────────────
+  # 自动更新清单 latest.json
+  #
+  # 为什么 Rust 客户端此前从未有过 latest.json：
+  #   tauri.conf.json 没开 createUpdaterArtifacts、打包步骤没注入签名私钥，
+  #   三条流水线里只有旧的 Java/Tauri 壳那条会生成清单。而 Rust 客户端
+  #   updater.rs 读的是 admin 的 /api/installer-latest.json —— 那份文件由管理员
+  #   在「安装包」页手动上传，来源正是本 job 的产物。
+  #
+  # 发布链路（用户拍板）：
+  #   CI 产出带签名的 latest.json → 进 Release → 管理员下载后上传到 admin
+  #   「安装包」页 → admin 按 url 的 basename 绑定已上传的安装包、把 url 重写成
+  #   /api/installer-download/<id> → 客户端从 admin 下载更新包。
+  #
+  # tauri-plugin-updater 用的是**单个** latest.json，platforms 覆盖全平台，
+  # 必须等所有平台的 .sig 齐了才能生成。fail-fast: false 下允许部分平台失败，
+  # 此时不生成（宁可缺清单，也不产出缺平台的清单 —— 客户端会认为无更新）。
+  # ───────────────────────────────────────────────────────────────────────────
+  manifest:
+    name: 生成自动更新清单（latest.json）
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # 不写 pattern：本 workflow 所有产物都以 archive:false 上传，artifact 名就是
+      # 文件 basename，没有统一前缀。拉本次 run 全部 artifact。
+      - name: 下载全平台产物
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts-raw
+
+      # 拍平：artifacts-raw/<artifact名>/<文件> → artifacts/<文件>。
+      # generate-latest-json.js 靠「载荷旁边的同名 .sig」配对，包与签名分居两个
+      # 子目录就配不上，必须先拍平到同一层。撞名直接报错（macOS 两架构的
+      # .app.tar.gz 已在构建腿改过名，理论上不会再撞）。
+      - name: 拍平产物目录
+        shell: bash
+        run: |
+          set -e
+          mkdir -p artifacts
+          while IFS= read -r f; do
+            base="$(basename "$f")"
+            if [ -e "artifacts/$base" ]; then
+              echo "::error::同名产物冲突: $base ($f)"; exit 1
+            fi
+            cp "$f" "artifacts/$base"
+          done < <(find artifacts-raw -type f | sort)
+          ls -lh artifacts
+
+      - name: 生成 latest.json
+        shell: bash
+        working-directory: gourd-work/desktop
+        run: |
+          set -e
+          VERSION=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          ARGS=(--artifacts ../../artifacts --out ../../latest.json)
+          [ -n "$VERSION" ] && ARGS+=(--version "$VERSION")
+          # 非零退出 = 有平台缺签名或没有任何带签名的载荷。**不降级为警告**：
+          # 静默缺清单正是本次要修的问题，必须让它红。
+          node cmd/generate-latest-json.js "${ARGS[@]}"
+          echo "===== latest.json ====="
+          cat ../../latest.json
+
+      - name: 上传 latest.json
+        uses: actions/upload-artifact@v7
+        with:
+          name: latest.json
+          path: latest.json
+          archive: false
+          if-no-files-found: error
+
+  # ───────────────────────────────────────────────────────────────────────────
   # 发布到 GitHub Release。触发条件与另两条流水线同构：打 v* tag，或手动触发时
   # 勾选 publish_release。
   #
@@ -561,8 +752,9 @@ jobs:
   # 同时旧的 TAG="v${{ inputs.version }}" 在 tag 触发时会变成 TAG="v"。
   # 现改为：tag 触发用真实 tag 名，手动发布用输入框版本号拼 v<version>。
   #
-  # 不加 always()：needs: build 已保证只有打包成功才发布；一条腿失败时
-  # 不发半成品 Release（tauri 版用 always() 是因为它要给「部分平台成功」出清单）。
+  # needs 含 manifest：latest.json 必须随 Release 一起发出去，它是管理员上传到
+  # admin 的来源。manifest 红则 Release 不发 —— 没有 latest.json 的 Release 对
+  # 自动更新毫无意义，发了反而让人以为发布完整了。
   #
   # 刻意不 checkout：只需要 artifacts 与 gh CLI，省一次全仓检出。
   # 与另两条流水线共写同一个 Release，用 gh 的幂等组合避免互相踩。
@@ -572,7 +764,7 @@ jobs:
     if: |
       (startsWith(github.ref, 'refs/tags/v') ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_release))
-    needs: build
+    needs: [build, manifest]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -600,12 +792,16 @@ jobs:
           if [ -n "$dups" ]; then
             echo "::error::存在同名产物，扁平上传会互相覆盖："; echo "$dups"; exit 1
           fi
-          # 白名单：安装包（各平台格式）+ CLI 二进制（gwork-cli-*）。
+          # 白名单：安装包（各平台格式）+ CLI 二进制（gwork-cli-*）
+          #          + 自动更新三件套（latest.json / *.sig / *.app.tar.gz）。
           # **排除**内核资产 gwork-linux-x64 / gwork-linux-aarch64（无扩展名、不匹配
           # 白名单，自然排除）——那是给安装包内嵌、部署到远端的中间产物，不是用户
           # 下载物；也排除 appimage 调试日志（*.log）。
+          # macOS 的 .app.tar.gz 是 updater 的更新载荷（dmg 只用于首装），管理员
+          # 要把它连同 latest.json 一起上传到 admin，否则 macOS 端无包可下。
           find artifacts -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' \
-            -o -name '*.deb' -o -name 'gwork-cli-*' \) \
+            -o -name '*.deb' -o -name 'gwork-cli-*' -o -name 'latest.json' \
+            -o -name '*.sig' -o -name '*.app.tar.gz' \) \
             -exec cp {} release/ \;
           ls -lh release
           [ -n "$(ls -A release)" ] || { echo "::error::没有可发布的产物"; exit 1; }

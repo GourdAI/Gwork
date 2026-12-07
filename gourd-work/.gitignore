@@ -51,3 +51,10 @@ package-lock.json
 # ── OS ─────────────────────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# ── 自动更新构建期产物 ──────────────────────────────────────────────────────
+# cmd/configure-updater.js 生成的 overlay：有签名私钥时为空 {}，无则关闭
+# createUpdaterArtifacts 并删 plugins.updater。每次 build 都会重生成，不入库。
+desktop/src-tauri/updater.generated.conf.json
+# CI 的 macOS 归集暂存区（.app.tar.gz 按架构改名），本地开发不产。
+desktop/staging/

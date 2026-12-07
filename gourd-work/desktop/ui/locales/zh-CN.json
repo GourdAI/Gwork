@@ -1064,6 +1064,7 @@
     "wait_tip_7": "正在为你寻找最佳答案…",
     "bg_task_bash": "后台命令",
     "bg_task_running_count": "{n} 个后台任务运行中",
+    "bg_task_still_running": "后台任务仍在运行",
     "bg_task_all_done": "后台任务已完成",
     "bg_task_elapsed_running": "已运行 {dur}",
     "bg_task_elapsed_done": "已完成",

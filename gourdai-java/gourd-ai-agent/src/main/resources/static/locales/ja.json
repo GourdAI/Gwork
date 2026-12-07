@@ -1064,6 +1064,7 @@
     "wait_tip_7": "最適な答えを探しています…",
     "bg_task_bash": "バックグラウンドコマンド",
     "bg_task_running_count": "{n} 件のバックグラウンドタスクを実行中",
+    "bg_task_still_running": "バックグラウンドタスクは実行中",
     "bg_task_all_done": "バックグラウンドタスク完了",
     "bg_task_elapsed_running": "実行時間 {dur}",
     "bg_task_elapsed_done": "完了",

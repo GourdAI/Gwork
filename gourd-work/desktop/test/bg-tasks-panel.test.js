@@ -174,10 +174,10 @@ test('★ C agent_start / agent_end 两个 case 把帧喂给 GourdBgTasks.onFram
     assert.ok(!/runningBashByAction/.test(bgJs), '按 actionId 配对 bash 行的函数必须删除');
 });
 
-test('★ C2 finishStream：调 onDone（不扫尾后台行）、解除 polling 态、空行清扫认 .bg-task-panel', () => {
+test('★ C2 finishStream：调 onDone（不直接扫尾后台行）、解除 polling 态、空行清扫认 .bg-task-panel', () => {
     const fn = extractFn(stream, 'finishStream');
     assert.match(fn, /GourdBgTasks\.onDone\(sess\)/, 'done 帧通知面板');
-    assert.ok(!/bg-task-row|\.bg-running/.test(fn), 'finishStream 不得直接把后台行置 done（done 后任务仍可能运行）');
+    assert.ok(!/bg-task-row|\.bg-running/.test(fn), 'finishStream 不得直接把后台行置 done（收口职责在面板模块 onDone）');
     assert.match(fn, /setWaitTipPolling\(sess, false\)/, '收口必须解除「正在读取任务输出」态');
     assert.ok(fn.indexOf('setWaitTipPolling(sess, false)') < fn.indexOf('purgeThinking(sess)'), '解除必须早于整行 purge');
     assert.match(fn, /\.msg-run-changes-card, \.bg-task-panel'\)/, '空行清扫把面板算内容');
@@ -441,15 +441,21 @@ test('★ E3 GourdBgTasks.onFrame：bg_running / agent_start(bg) 建行、回放
     api.onFrame(t.sess, { type: 'action_end', toolName: 'bash', actionId: 'a1', args: { run_in_background: true } });
     assert.equal(st.tasks[0].status, 'running', 'action_end(bash) 不得收口后台行');
     assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_running_count:{"n":1}>', '头部计数仍含该 bash 行');
-    /* onDone（主轮 done）同样不改后台行 */
+    /* onDone（主轮 done）：【2026-12-03 codereview 纠偏 · 用户拍板】running 行【不动】，头部切
+       「后台任务仍在运行」，计时器继续走。内核 bg_gate 允许「如实交代后结束」/ 挂起 done 不杀
+       任务，done 时命令完全可能还在跑——上一版把它标 ✓ 已完成，迟到的 bg_done(exit≠0) 被
+       settleTerminal 忽略，失败被谎报成完成（探针实证）。 */
     api.onDone(t.sess);
-    assert.equal(st.tasks[0].status, 'running', 'done 帧不得把后台行置 done');
-    /* bg_done 才是命令真正结束：exitCode=0 → done */
+    assert.equal(st.tasks[0].status, 'running', 'done 帧不得把 running 行置终态（真在跑的任务不能谎报完成）');
+    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_still_running:{"n":1}>', 'done 后头部切「仍在运行」，与运行态区分');
+    assert.ok(!panel._cls.has('bg-all-done'), '仍有 running → 不挂 bg-all-done（classifyChildren 据此不折叠）');
+    assert.ok(st.tick, '仍有 running → 走表不停');
+    /* 真实结束帧（可在 done 之后才到）：exitCode=0 → done，头部「已完成」 */
     api.onFrame(t.sess, { type: 'bg_done', toolName: 'bash', args: { bgKey: 'bg-1', exitCode: 0 } });
     assert.equal(st.tasks[0].status, 'done');
     assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
-    assert.ok(panel._cls.has('bg-all-done'));
-    /* bg_done exitCode≠0 → failed */
+    assert.ok(panel._cls.has('bg-all-done'), '全终态 → 挂 bg-all-done（允许随整轮折叠）');
+    /* bg_done exitCode≠0 → failed（done 之后到也能如实标失败） */
     api.onFrame(t.sess, { type: 'bg_running', actionId: 'a2', args: { bgKey: 'bg-2', command: 'false', status: 'running' } });
     api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-2', exitCode: 1 } });
     assert.equal(st.tasks[2].status, 'failed');
@@ -462,9 +468,11 @@ test('★ E3 GourdBgTasks.onFrame：bg_running / agent_start(bg) 建行、回放
     /* 语言切换重绘不抛 */
     t.doc._listeners['i18n:localeChanged']();
     assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
-    /* × 只收起：display:none，任务不动 */
+    /* × 只收起：挂 bg-panel-closed 类（不用 inline style——展开态 app.css 的
+       display:block!important 会压过 inline），任务不动 */
     panel.querySelector('.bg-task-close').click();
-    assert.equal(panel.style.display, 'none');
+    assert.ok(panel._cls.has('bg-panel-closed'), '× 挂 bg-panel-closed 类');
+    assert.equal(st.closed, true);
     assert.equal(st.tasks.length, 3);
     /* 【P3】无 bgKey 的旧内核兜底 key 用计数器：同毫秒两条不撞 */
     api.onFrame(t.sess, { type: 'bg_running', actionId: 'a3', args: { command: 'x', status: 'running' } });
@@ -618,9 +626,11 @@ test('★ E6 agent_end 的 background 在帧顶层（内核真实写法）：行
     assert.equal(st.tasks.length, before, '非后台 agent_end 不得建行');
 });
 
-/* 【2026-12-02 用户拍板】终态行保留不淡出；onDone（本轮收口）时零可见行 → 整块移除面板，
-   有行（含终态）→ 头部「后台任务已完成」。running 行在 done 后照常保留。 */
-test('★ E7 终态行不淡出（无 setTimeout 淡出调度）；onDone：有行保留 + 头部已完成，零行整块移除', () => {
+/* 【2026-12-03 codereview 纠偏 · 用户拍板】终态行保留不淡出；onDone（本轮收口）【不动】running 行，
+   只把头部切「仍在运行」；killing 中的行保持「终止中」等 bg_done/HTTP 收口（done 不替用户判死活）；
+   零可见行 → 整块移除面板。上一版「done 即收口」把真在跑的命令标 ✓ 已完成（内核 bg_gate 允许
+   「如实交代后结束」/ 挂起 done 不杀任务），且吞掉迟到的 bg_done(exit≠0) —— 探针实证后废弃。 */
+test('★ E7 终态行不淡出（无 setTimeout 淡出调度）；onDone：running 行保持 running + 头部「仍在运行」、killing 不变、零行整块移除', () => {
     const timeouts = [];
     const t = buildBgSandbox('killed', { setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; } });
     const api = t.sandbox.GourdBgTasks;
@@ -632,17 +642,33 @@ test('★ E7 终态行不淡出（无 setTimeout 淡出调度）；onDone：有�
     assert.ok(!timeouts.some(x => x.ms === 3000 || x.ms === 400), '不得再调度 3s 淡出 / 400ms 移除');
     assert.equal(st.panel, panel, '仍有行 → 面板保留');
     assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
-    /* 再来一条 running，然后 done 帧（主轮结束）：running 行不被置终态，面板保留 */
+    assert.ok(panel._cls.has('bg-all-done'));
+    /* 再来一条 running + 一条 killing 中的行，然后 done 帧（主轮结束）：二者都【不】被 done 收口 */
     api.onFrame(t.sess, { type: 'bg_running', actionId: 'a2', args: { bgKey: 'bg-2', command: 'y', status: 'running' } });
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a3', args: { bgKey: 'bg-3', command: 'z', status: 'running' } });
+    st.tasks[2].el.querySelector('.bg-task-kill').click();           // killing（HTTP 未回）
+    assert.ok(panel.querySelector('.bg-task-head-text').textContent.indexOf('running_count') >= 0, 'done 前仍是运行中');
     api.onDone(t.sess);
-    assert.equal(st.tasks[1].status, 'running', 'done 帧不得把 running 行置终态');
-    assert.ok(panel.parentNode, '仍有 running → 面板保留');
-    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_running_count:{"n":1}>');
-    /* 全部收口后再 onDone：行仍在（保留口径），头部已完成 */
+    assert.equal(st.turnDone, true, 'done 帧记 turnDone');
+    assert.equal(st.tasks[1].status, 'running', 'done 帧不得把 running 行置终态（真在跑的任务不能谎报完成）');
+    assert.equal(st.tasks[2].status, 'running', 'killing 中的行保持 running（等 bg_done / HTTP 收口）');
+    assert.equal(st.tasks[2].killing, true, 'killing 标记不被 done 清掉');
+    assert.ok(panel.parentNode, '有行 → 面板保留');
+    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_still_running:{"n":2}>', 'done 后头部「仍在运行」+ 计数（与运行态 running_count 区分）');
+    assert.ok(!panel._cls.has('bg-all-done'), '仍有 running → 不挂 bg-all-done（classifyChildren 据此常驻不折叠）');
+    assert.ok(st.tick, '仍有 running → 走表继续');
+    assert.equal(st.tasks[1].el.className.indexOf('bg-running') >= 0, true, '行仍是 running 形态（🗑 可点）');
+    /* 真实收口帧到达：running → done；killing 中的 → killed（settleTerminal 口径不变） */
     api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-2', exitCode: 0 } });
-    api.onDone(t.sess);
-    assert.ok(panel.parentNode, '有终态行 → 面板保留供回看');
-    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>');
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-3', exitCode: null } });
+    assert.equal(st.tasks[1].status, 'done');
+    assert.equal(st.tasks[2].status, 'killed', 'killing 中的行收到收口帧 → killed（用户已点终止）');
+    assert.equal(st.tasks[2].killing, false);
+    assert.equal(panel.querySelector('.bg-task-head-text').textContent, 'T<chat.bg_task_all_done>', '全终态 → 头部「已完成」');
+    assert.ok(panel._cls.has('bg-all-done'));
+    assert.equal(st.tick, null, '无 running 行时走表必须停');
+    assert.equal(st.tasks[1].el.querySelector('.bg-task-row-elapsed').textContent, 'T<chat.bg_task_elapsed_done>', '行文案「已完成」');
+    assert.equal(st.tasks[2].el.querySelector('.bg-task-row-elapsed').textContent, 'T<chat.bg_task_killed>', 'killed 行文案「已终止」');
     /* 零可见行（任务表为空但面板残留）→ 整块移除 */
     st.tasks.forEach(tk => { if (tk.el && tk.el.parentNode) tk.el.parentNode.removeChild(tk.el); tk.el = null; });
     st.tasks = [];
@@ -650,6 +676,80 @@ test('★ E7 终态行不淡出（无 setTimeout 淡出调度）；onDone：有�
     assert.equal(panel.parentNode, null, '零行面板不得留在历史气泡里');
     assert.equal(st.panel, null);
 });
+
+/* 【2026-12-03 codereview · P2-1 回归】done 把全终态面板折进过程区（data-turn-process → display:none）
+   之后，内核 post_run_tx 保活又推来后台子代理帧（或挂起恢复段带同一 runId 的新任务）：行进了
+   隐藏面板 = 「还在跑却被藏起来」，用户失去终止入口。render 在有 running 行且面板带折叠标记时
+   必须经 GourdTurnCompact.refreshInteractiveBoundary 重算（classifyChildren 按 :not(.bg-all-done)
+   归 keep → 标记被清）。无折叠标记 / 无 API 时零调用。 */
+test('★ E7b 折叠联动：面板被整轮折叠后又来 running 建行帧 → 调 refreshInteractiveBoundary 放出来', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    const calls = [];
+    t.sandbox.GourdTurnCompact = { refreshInteractiveBoundary(node, opts) { calls.push({ node, opts }); } };
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a1', args: { bgKey: 'bg-1', command: 'x', status: 'running' } });
+    const st = api._sessions.s1;
+    assert.equal(calls.length, 0, '面板未带折叠标记 → 不调重算（未折过的气泡不得凭空长出摘要）');
+    api.onDone(t.sess);
+    assert.equal(calls.length, 0, 'running 行但未折叠 → 不调');
+    /* 模拟 finishStream 的 compactBubble(ended:true)：全终态时才会折；此处直接给面板打标记模拟
+       「上一条全终态面板被折后，post-run 帧又建行」——先全终态 + 打标，再来新 running 行 */
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'bg-1', exitCode: 0 } });
+    st.panel.setAttribute('data-turn-process', 'other');
+    assert.equal(calls.length, 0, '全终态面板渲染不调重算');
+    api.onFrame(t.sess, { type: 'agent_start', toolName: 'explore', text: '扫目录', args: { background: true, invocationId: 'inv-9', bgKey: 'task-9' } });
+    assert.equal(calls.length, 1, '隐藏面板里进了 running 行 → 必须重算折叠');
+    assert.equal(calls[0].node, st.panel, '重算入口是面板节点');
+    assert.equal(calls[0].opts && calls[0].opts.ended, true, '按 ended 口径重算');
+    /* 重算异常不得影响主链路 */
+    t.sandbox.GourdTurnCompact = { refreshInteractiveBoundary() { throw new Error('boom'); } };
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a2', args: { bgKey: 'bg-2', command: 'y', status: 'running' } });
+    assert.equal(st.tasks.length, 3, '重算抛错不阻断建行');
+    /* 无 API（模块缺失）→ 静默 */
+    delete t.sandbox.GourdTurnCompact;
+    api.onFrame(t.sess, { type: 'bg_running', actionId: 'a3', args: { bgKey: 'bg-3', command: 'z', status: 'running' } });
+    assert.equal(st.tasks.length, 4);
+});
+
+/* 【2026-12-03 codereview · P2-2 回归】× 收起从 inline display:none 改为 .bg-panel-closed 类：
+   展开态 app.css `.turn-compact-open > [data-turn-process]{display:block!important}` 会压过
+   inline（!important 规则 > 非 important 内联），用户点 × 面板收不起。CSS 侧 bg-panel-closed 以
+   0,4,0 + !important 反压；JS 侧不得再写 panel.style.display。 */
+test('★ E12 × 收起用 .bg-panel-closed 类（非 inline display），CSS 反压规则存在且特异性更高', () => {
+    const bgJs = read(path.join(UI, 'js', 'app-bg-tasks.js'));
+    assert.ok(!/panel\.style\.display\s*=/.test(bgJs), '面板显隐不得再用 inline style（会被 display:block!important 压过）');
+    const css = read(path.join(UI, 'css', 'bg-tasks.css'));
+    assert.match(css, /\.msg-bubble > \.bg-task-panel\.bg-panel-closed\[data-bg-panel\]\s*\{\s*display:\s*none !important/, 'bg-panel-closed 反压规则');
+    const appCss = read(path.join(UI, 'css', 'app.css'));
+    assert.match(appCss, /\.msg-bubble\.turn-compact-open > \[data-turn-process\]\s*\{\s*display:\s*block !important/, '前提：展开态确有 display:block!important（0,3,0）——反压规则必须 0,4,0');
+});
+
+/* 【2026-12-03 用户报障 · 第二问】「现在任务卡片也随正文展示，和产物卡片一样了，这个不对吧」：
+   面板此前在 app-turn-display.js 的 KEEP_VISIBLE 白名单 → 永远钉在最终正文下方。它是过程证据，
+   轮结束必须随整轮 Compact 折叠（展开才见），不在白名单；且 needsSettleAfterCard 的脏检查
+   不得再把它当「已收编」跳过（否则迟到面板逃逸折叠）。 */
+test('★ E11 后台任务面板按状态归类：不在常驻白名单；全终态归 process、running（:not(.bg-all-done)）归 keep', () => {
+    const display = read(path.join(UI, 'js', 'app-turn-display.js'));
+    const m = display.match(/var KEEP_VISIBLE_SELECTOR = ([\s\S]*?);/);
+    assert.ok(m, 'KEEP_VISIBLE_SELECTOR 缺失');
+    assert.ok(!/bg-task-panel/.test(m[1]), '面板不得在常驻白名单（否则永远随正文展示，与产物卡同级）');
+    /* 【codereview 纠偏】全终态面板才是过程证据；仍有 running 行的面板（:not(.bg-all-done)）
+       必须常驻（内核允许 done 时任务还在跑，折叠 = 失去终止入口）。按【状态】归类，不进白名单。 */
+    assert.match(display, /var BG_PANEL_LIVE_SELECTOR = '\.bg-task-panel:not\(\.bg-all-done\)';/, '按状态归类的选择器');
+    const cls = extractFn(display.replace(/\/\*[\s\S]*?\*\//g, ''), 'classifyChildren');
+    assert.match(cls, /if \(isLiveBgPanel\(el\)\) return true;/, 'isAlwaysVisible：running 面板归 keep');
+    assert.match(cls, /classList\.contains\('bg-task-panel'\)\) \{ process\.push\(el\); continue; \}/, '全终态面板显式归 process（否则落未知块兜底常驻）');
+    const ns = extractFn(display.replace(/\/\*[\s\S]*?\*\//g, ''), 'needsSettleAfterCard');
+    assert.match(ns, /if \(isLiveBgPanel\(n\)\) continue/, '脏检查：running 面板是常驻块，不算「未收编」');
+    /* 产物卡仍在白名单（本次只动面板，不误伤变更卡） */
+    assert.match(m[1], /\.msg-run-changes-card/);
+    assert.match(m[1], /\.fch-host/);
+    /* 展开态保住面板自身边框/底色（通用扁平化规则会抹掉） */
+    const css = read(path.join(UI, 'css', 'bg-tasks.css'));
+    assert.match(css, /\.msg-bubble\.turn-compact-open > \[data-turn-process\]\.bg-task-panel\s*\{[^}]*border:\s*1px solid var\(--border-color\) !important/);
+});
+
+/* 行为级（面板进 process 被折叠）在 turn-compact.test.js「★ 后台任务面板随整轮 Compact 折叠」用例中钉死。 */
 
 /* 【2026-12-02】面板按 run 归属：新一轮（currentRunId 变化）的 bg 帧落到本轮气泡的新面板，
    不复用上一轮气泡里的旧面板（旧实现按会话缓存 panel → 新一轮看不到任务）。 */

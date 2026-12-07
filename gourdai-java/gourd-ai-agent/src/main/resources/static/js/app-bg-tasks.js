@@ -23,12 +23,30 @@
 
    【面板归属 · 按 run 不按会话】面板缓存 st.panel 只在「同一 run」内复用：新一轮（runId
    变化）的 bg 帧到达时若旧面板还挂在上一轮气泡里，不得复用——否则用户在新一轮看不到面板，
-   行被追加进历史气泡（用户报障「看不到有哪些在跑」的来源之一）。旧面板就地收口（见 settleStalePanel）。
+   行被追加进历史气泡（用户报障「看不到有哪些在跑」的来源之一）。旧面板就地收口（见 rotateStoreForRun）。
+
+   【done 不收口 running 行 · 2026-12-03 用户拍板（codereview 纠偏）】上一版为修「任务都结束了
+   还显示执行中」改成「done 即把 running 行标完成」，前提是「内核有 bg_gate，能走到 done 就意味着
+   后台任务都结束了」——这个前提【是错的】（core/src/react/bg_gate.rs 原文）：门禁最多推迟
+   2 次（MAX_BG_GATE_DEFERRALS），且明确给模型第二条出路「如实交代后结束」；ask_user / HITL
+   挂起更是直接 done_suspended 返回，【不杀】后台任务。于是真实在跑的命令被标成 ✓「已完成」，
+   迟到的 bg_done(exit≠0) 又被 settleTerminal 忽略——面板把失败谎报成完成。
+   现口径：done【不动】running 行，只把头部切成「后台任务仍在运行」（bg_task_still_running），
+   行继续走表、🗑 可终止；真实终态只认 bg_done / agent_end 帧。仍全终态 → 头部「已完成」。
+   【可见性联动】有 running 行的面板【不随整轮折叠】（app-turn-display.js classifyChildren 按
+   .bg-task-panel:not(.bg-all-done) 归 keep），否则「还在跑却被藏起来」失去唯一终止入口；
+   全终态才作为过程证据折叠。done 之后又来建行帧（内核 post_run_tx 保活会继续推后台子代理
+   帧）时，若面板已被折叠，render 会经 refreshInteractiveBoundary 重算把它放出来。
 
    【终态行 · 保留不淡出】done / failed / killed 行【不】在 3s 后淡出移除（用户拍板「真终止 +
    行保留『已终止』」）：用户点 🗑 后要能看到结果；淡出移除还会让 tk.el=null 后被 render 重新
-   buildRow 复活（旧实现的「幽灵行」bug）。终态行随本轮收尾由 finishStream → onDone 收口：
-   全部终态时头部显示「后台任务已完成」且 × 可收起；有任务仍在跑则面板照常保留到它们收口。
+   buildRow 复活（旧实现的「幽灵行」bug）。终态行由 bg_done / agent_end 帧收口；本轮 done
+   到达时若已全部终态，头部显示「后台任务已完成」且 × 可收起（仍 running 的见上段）。
+
+   【折叠归属 · 2026-12-03 用户报障】「现在任务卡片也随正文展示，和产物卡片一样了，这个不对吧」：
+   全终态的面板是「本轮 agent 干了什么」的过程证据，不是常驻结论：不在 app-turn-display.js 的
+   KEEP_VISIBLE 白名单里，轮结束随过程区一起被整轮 Compact 折叠，点摘要展开才见。
+   【例外】仍有 running 行的面板不折叠（见上段「可见性联动」）：运行态它是气泡里的一级块，随时可终止。
 
    面板 DOM：插在温馨提示行（.thinking-wait-row）之前、页脚之前，每条助手气泡最多一块
    （提示行恒在气泡底部，面板不能挤到它下方；见 ensurePanel）。
@@ -93,7 +111,7 @@
         if (!id) return null;
         var st = sessions[id];
         if (!st) {
-            st = { tasks: [], panel: null, panelRow: null, panelRunId: null, tick: null, closed: false, sess: sess };
+            st = { tasks: [], panel: null, panelRow: null, panelRunId: null, tick: null, closed: false, turnDone: false, sess: sess };
             sessions[id] = st;
         }
         return st;
@@ -197,14 +215,39 @@
         return tk;
     }
 
-    /* done 帧（本轮收口）：真正的后台任务在 done 后仍可能运行，故【不】把 running 行置终态。
-       本轮已无运行中任务时，面板就地收口：头部「后台任务已完成」；若连一行都没有则整块移除
-       （「N 个后台任务运行中」空面板留在历史气泡里是噪声）。 */
+    /* done 帧（本轮收口）。【2026-12-03 用户拍板 · codereview 纠偏】只记 turnDone 标记并重绘头部，
+       【不动】任何 running 行：内核 bg_gate 最多推迟 2 次、允许「如实交代后结束」，ask_user /
+       HITL 挂起直接 done_suspended 返回且不杀任务——done 时后台任务完全可能还在跑。把它标成
+       ✓「已完成」是谎报（且迟到的 bg_done(exit≠0) 会被 settleTerminal 忽略，失败被吞成完成）。
+       上一版「done 即收口」要解决的截图报障（go test 早已结束仍「已运行 6m 58s」）真因是
+       bg_done 帧丢失/迟到，不是 done 没收口——现口径下：头部切「后台任务仍在运行」与运行态
+       区分开，行继续走表等待真实终态帧；用户仍可 🗑 终止。 */
     function onDone(sess) {
         if (!sess) return;
         var st = sessions[sess.sessionId];
-        if (!st || !st.panel || !st.panel.parentNode) return;
+        if (!st) return;
+        st.turnDone = true;
+        if (!st.panel || !st.panel.parentNode) return;
         settlePanel(sess, st);
+    }
+
+    /* 头部文案 / 计数 / bg-all-done 类的【唯一】写点：
+         · 有 running 行：主轮未 done → 「N 个后台任务运行中」+ 计数徽标；
+                       主轮已 done（turnDone / 退役表）→ 「后台任务仍在运行」+ 计数徽标；
+         · 无 running 行：「后台任务已完成」，无徽标，挂 .bg-all-done。
+       bg-all-done 同时是 app-turn-display.js 折叠归类的判据（有它才允许随整轮折叠）。 */
+    function paintHead(st, panel) {
+        if (!panel) return;
+        var n = runningCount(st);
+        var headKey = n > 0 ? (st.turnDone ? 'chat.bg_task_still_running' : 'chat.bg_task_running_count') : 'chat.bg_task_all_done';
+        var headTextEl = panel.querySelector('.bg-task-head-text');
+        if (headTextEl) {
+            headTextEl.textContent = n > 0 ? t(headKey, { n: n }) : t(headKey);
+            headTextEl.setAttribute('data-bg-i18n', headKey);
+        }
+        var cnt = panel.querySelector('.bg-task-head-count');
+        if (cnt) cnt.textContent = n > 0 ? String(n) : '';
+        panel.classList.toggle('bg-all-done', n === 0);
     }
 
     /* 面板收口：按当前任务表决定保留/移除。全部终态 → 头部「已完成」；零行 → 整块移除。 */
@@ -233,11 +276,13 @@
         var alive = 0;
         for (var i = 0; i < st.tasks.length; i++) if (st.tasks[i].el && st.tasks[i].el.parentNode) alive++;
         if (alive === 0) { settlePanel(sess, st); return; }
-        retiredStores.push({ tasks: st.tasks, panel: st.panel, panelRow: st.panelRow, panelRunId: st.panelRunId, sess: sess });
+        /* 退役表所属的轮已结束：头部按「仍在运行」口径（turnDone），其 running 行不折叠。 */
+        retiredStores.push({ tasks: st.tasks, panel: st.panel, panelRow: st.panelRow, panelRunId: st.panelRunId, sess: sess, turnDone: true });
         if (retiredStores.length > 20) retiredStores.shift();
         st.panel = null; st.panelRow = null; st.panelRunId = null;
         st.tasks = [];
         st.closed = false;
+        st.turnDone = false;
     }
     var retiredStores = [];
     function retiredRunning() {
@@ -254,20 +299,12 @@
         }
         return null;
     }
-    /* 退役表里的行收口后重绘其所属面板（面板仍挂在旧气泡）。 */
+    /* 退役表里的行收口后重绘其所属面板（面板仍挂在旧气泡，所属轮已 done）。 */
     function repaintRetired() {
         for (var i = 0; i < retiredStores.length; i++) {
             var rs = retiredStores[i];
-            var anyRunning = false;
-            for (var j = 0; j < rs.tasks.length; j++) { paintRow(rs.tasks[j]); if (rs.tasks[j].status === 'running') anyRunning = true; }
-            if (rs.panel) {
-                var headKey = anyRunning ? 'chat.bg_task_running_count' : 'chat.bg_task_all_done';
-                var headTextEl = rs.panel.querySelector('.bg-task-head-text');
-                if (headTextEl) headTextEl.textContent = anyRunning ? t(headKey, { n: runningCount(rs) }) : t(headKey);
-                var cnt = rs.panel.querySelector('.bg-task-head-count');
-                if (cnt) cnt.textContent = anyRunning ? String(runningCount(rs)) : '';
-                rs.panel.classList.toggle('bg-all-done', !anyRunning);
-            }
+            for (var j = 0; j < rs.tasks.length; j++) paintRow(rs.tasks[j]);
+            if (rs.panel) paintHead(rs, rs.panel);
         }
     }
 
@@ -297,20 +334,31 @@
         /* 锚点优先级：提示行（须仍挂在本气泡内）> 页脚 > 气泡末尾 */
         var anchor = sess.thinkingEl && sess.thinkingEl.parentNode === bubble ? sess.thinkingEl : (footer || null);
         bubble.insertBefore(panel, anchor);
-        /* 面板自身不是过程行：不进批次成员、不被整轮 Compact 折叠（用户要随时能终止任务）。 */
+        /* 面板不进批次成员（不走 noteProcessInsert）。整轮 Compact 归类在 app-turn-display.js：
+           全终态 → 过程证据随摘要折叠；仍有 running 行 → keep 常驻（终止入口）。 */
         st.panel = panel;
         st.panelRow = bubble;
         st.panelRunId = runId;
         return panel;
     }
 
+    /* 【折叠联动 · 2026-12-03】面板被整轮 Compact 标了 data-turn-process（全终态时折叠的）
+       之后又来建行帧（内核 post_run_tx 保活会在 run 结束后继续推后台子代理帧；或挂起恢复段
+       带同一 runId 的新任务），行进了隐藏面板 = 「还在跑却被藏起来」，用户失去终止入口。
+       有 running 行时必须重算所属气泡的折叠：refreshInteractiveBoundary 只对【已折过】
+       （有 .turn-compact-toggle）的气泡重跑，未折过的零改动；classifyChildren 按
+       .bg-task-panel:not(.bg-all-done) 把它归 keep。纯展示增强：异常吞掉。 */
+    function ensureFoldRefresh(panel) {
+        if (!panel || !panel.parentNode) return;
+        if (panel.getAttribute('data-turn-process') === null) return;
+        if (!window.GourdTurnCompact || typeof window.GourdTurnCompact.refreshInteractiveBoundary !== 'function') return;
+        try { window.GourdTurnCompact.refreshInteractiveBoundary(panel, { ended: true }); } catch (e) { /* 展示增强 */ }
+    }
+
     function render(sess, st) {
         var panel = ensurePanel(sess, st);
         if (!panel) return;
         var n = runningCount(st);
-        panel.classList.toggle('bg-all-done', n === 0);
-        var headKey = n > 0 ? 'chat.bg_task_running_count' : 'chat.bg_task_all_done';
-        var headText = n > 0 ? t(headKey, { n: n }) : t(headKey);
         var headTextEl = panel.querySelector('.bg-task-head-text');
         if (!headTextEl) {
             panel.innerHTML = ''
@@ -321,17 +369,17 @@
                 + '<button type="button" class="bg-task-close" data-i18n-title="chat.bg_task_close" aria-label="' + esc(t('chat.bg_task_close')) + '">' + SVG_CLOSE + '</button>'
                 + '</div>'
                 + '<div class="bg-task-list"></div>';
-            headTextEl = panel.querySelector('.bg-task-head-text');
             panel.querySelector('.bg-task-close').addEventListener('click', function () {
-                /* 只收起不改任务：用户拍板「× = 收起面板 display:none」。 */
-                panel.style.display = 'none';
+                /* 只收起不改任务。用类名而不是 inline style：展开态 app.css 的
+                   `.turn-compact-open > [data-turn-process]{display:block!important}` 会压过
+                   inline display:none（!important 规则胜过非 important 的 inline），
+                   bg-panel-closed 以更高特异性 + !important 反压（bg-tasks.css）。 */
+                panel.classList.add('bg-panel-closed');
                 st.closed = true;
             });
         }
-        headTextEl.textContent = headText;
-        headTextEl.setAttribute('data-bg-i18n', headKey);
-        panel.querySelector('.bg-task-head-count').textContent = n > 0 ? String(n) : '';
-        panel.style.display = st.closed ? 'none' : '';
+        paintHead(st, panel);
+        panel.classList.toggle('bg-panel-closed', !!st.closed);
 
         var list = panel.querySelector('.bg-task-list');
         for (var i = 0; i < st.tasks.length; i++) {
@@ -345,6 +393,7 @@
         if (!st.tick && (n > 0 || retiredRunning())) startTick(sess, st);
         if (st.tick && n === 0 && !retiredRunning()) stopTick(sess, st);
         repaintRetired();
+        if (n > 0) ensureFoldRefresh(panel);
     }
 
     function buildRow(tk) {
@@ -480,22 +529,19 @@
         if (st.tick) { clearInterval(st.tick); st.tick = null; }
     }
 
-    /* ===== 语言切换：按任务表重绘（文案只存 key） ===== */
+    /* ===== 语言切换：按任务表重绘（文案只存 key）。退役表面板同样要重绘头部。 ===== */
     document.addEventListener('i18n:localeChanged', function () {
         for (var id in sessions) {
             var st = sessions[id];
-            if (!st || !st.panel || !st.panel.parentNode) continue;
-            for (var i = 0; i < st.tasks.length; i++) paintRow(st.tasks[i]);
-            var n = runningCount(st);
-            var headKey = n > 0 ? 'chat.bg_task_running_count' : 'chat.bg_task_all_done';
-            var headTextEl = st.panel.querySelector('.bg-task-head-text');
-            if (headTextEl) {
-                headTextEl.textContent = n > 0 ? t(headKey, { n: n }) : t(headKey);
-                headTextEl.setAttribute('data-bg-i18n', headKey);
+            if (!st) continue;
+            if (st.panel && st.panel.parentNode) {
+                for (var i = 0; i < st.tasks.length; i++) paintRow(st.tasks[i]);
+                paintHead(st, st.panel);
+                var closeBtn = st.panel.querySelector('.bg-task-close');
+                if (closeBtn) closeBtn.setAttribute('aria-label', t('chat.bg_task_close'));
             }
-            var closeBtn = st.panel.querySelector('.bg-task-close');
-            if (closeBtn) closeBtn.setAttribute('aria-label', t('chat.bg_task_close'));
         }
+        repaintRetired();
     });
 
     /* 会话重置（resetStreamState / 回放 endTurn）：面板留在历史气泡里，任务表按会话 id 保留；

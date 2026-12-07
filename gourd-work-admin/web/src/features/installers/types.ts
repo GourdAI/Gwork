@@ -25,6 +25,7 @@ export const INSTALLER_KINDS = [
   'appimage',
   'deb',
   'zip',
+  'app',
 ] as const
 
 export type InstallerPlatform = (typeof INSTALLER_PLATFORMS)[number]
@@ -111,6 +112,7 @@ export const KIND_EXTENSIONS: Record<InstallerKind, string> = {
   appimage: '.AppImage',
   deb: '.deb',
   zip: '.zip',
+  app: '.tar.gz',
 }
 
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/
@@ -125,6 +127,14 @@ export interface InstallerLatestInfo {
   updated_at: string
   url: string
   api_url: string
+  /** Platform key → installer the feed URL was rewritten to (backend binding). */
+  bindings?: Record<string, InstallerLatestBinding>
+}
+
+export interface InstallerLatestBinding {
+  installer_id: number
+  file_name: string
+  version: string
 }
 
 export interface InstallerLatestInfoResponse {

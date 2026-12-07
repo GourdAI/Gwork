@@ -87,6 +87,12 @@ func TestInstallerExtensionMatches(t *testing.T) {
 		{"deb", "deb", "GWork.deb", true},
 		{"zip", "zip", "GWork.zip", true},
 		{"tar.gz is not accepted for zip", "zip", "GWork.tar.gz", false},
+		// "app" = macOS .app.tar.gz updater payload. Multi-segment extension is
+		// matched as a suffix (filepath.Ext would only see ".gz").
+		{"app tar.gz", "app", "GWork-arm64.app.tar.gz", true},
+		{"app tar.gz upper case", "app", "GWork.app.TAR.GZ", true},
+		{"app rejects dmg", "app", "GWork-arm64.dmg", false},
+		{"app rejects bare .gz", "app", "x.gz", false},
 		{"wrong extension", "exe", "GWork.dmg", false},
 		{"no extension", "exe", "GWork", false},
 		{"unknown kind", "rpm", "GWork.rpm", false},

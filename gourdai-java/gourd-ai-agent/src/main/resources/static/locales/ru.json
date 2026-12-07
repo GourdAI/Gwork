@@ -1064,6 +1064,7 @@
     "wait_tip_7": "Ищу для вас лучший ответ…",
     "bg_task_bash": "Фоновая команда",
     "bg_task_running_count": "Фоновых задач: {n} (выполняются)",
+    "bg_task_still_running": "Фоновые задачи всё ещё выполняются",
     "bg_task_all_done": "Фоновые задачи завершены",
     "bg_task_elapsed_running": "Выполняется {dur}",
     "bg_task_elapsed_done": "Завершено",

@@ -8047,6 +8047,12 @@
     "Ask one model to draft a report, another to build the slides.": "让一个模型起草报告，再让另一个把幻灯片做出来。",
     "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork 把模型、智能体、技能和本地文件装进同一个桌面工作区，对话、代码和文档始终待在同一个地方。",
     "Star on GitHub": "在 GitHub 点星",
-    "Star on Gitee": "在 Gitee 点星"
+    "Star on Gitee": "在 Gitee 点星",
+    "Before publishing": "发布前须知",
+    "Upload every installer referenced by latest.json first (same file name, same version, enabled).": "请先上传 latest.json 里引用的每一个安装包（文件名相同、版本一致、已启用）。",
+    "macOS auto-update uses the .app.tar.gz payload — upload it as kind \"macOS app.tar.gz\", not the dmg.": "macOS 自动更新用的是 .app.tar.gz 载荷——请按「macOS app.tar.gz」类型上传，而不是 dmg。",
+    "URLs in the manifest are rewritten to this site automatically; you do not need to edit latest.json.": "清单里的下载地址会自动重写为本站地址，无需手动修改 latest.json。",
+    "Bound installers": "已关联的安装包",
+    "macOS app.tar.gz (update payload)": "macOS app.tar.gz（更新载荷）"
   }
 }

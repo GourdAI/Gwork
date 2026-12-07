@@ -63,6 +63,7 @@ export const INSTALLER_KIND_OPTIONS: Option<InstallerKind>[] = [
   { value: 'appimage', labelKey: 'AppImage' },
   { value: 'deb', labelKey: 'DEB package' },
   { value: 'zip', labelKey: 'ZIP archive' },
+  { value: 'app', labelKey: 'macOS app.tar.gz (update payload)' },
 ]
 
 /** Frozen by installer contract v1 §4: kind → allowed file extension. */
@@ -73,6 +74,7 @@ export const INSTALLER_KIND_EXTENSIONS: Record<InstallerKind, string> = {
   appimage: '.AppImage',
   deb: '.deb',
   zip: '.zip',
+  app: '.tar.gz',
 }
 
 /** Backend default is 512 MB (`INSTALLER_MAX_SIZE_MB`); UI only warns early. */

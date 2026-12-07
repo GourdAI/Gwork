@@ -1064,6 +1064,7 @@
     "wait_tip_7": "Caut cel mai bun răspuns pentru tine…",
     "bg_task_bash": "Comandă în fundal",
     "bg_task_running_count": "{n} sarcini în fundal în execuție",
+    "bg_task_still_running": "Sarcinile în fundal rulează încă",
     "bg_task_all_done": "Sarcinile în fundal s-au încheiat",
     "bg_task_elapsed_running": "Rulează de {dur}",
     "bg_task_elapsed_done": "Încheiat",

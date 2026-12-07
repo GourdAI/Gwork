@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -47,6 +48,12 @@ var installerArches = map[string]struct{}{
 // installerKindExtensions is the single source of truth for accepted package
 // formats. The stored file always uses this canonical extension, never the
 // client-supplied one.
+//
+// "app" is the macOS .app.tar.gz bundle: it is NOT a first-install format
+// (dmg is), it is the payload tauri-plugin-updater downloads for macOS
+// auto-update. Admins upload it only so the latest.json binding (see
+// bindLatestPlatforms) has a downloadable file to point at; the landing page
+// download area has no entry for kind=app, so it never shows a button for it.
 var installerKindExtensions = map[string]string{
 	"exe":      ".exe",
 	"msi":      ".msi",
@@ -54,6 +61,7 @@ var installerKindExtensions = map[string]string{
 	"appimage": ".AppImage",
 	"deb":      ".deb",
 	"zip":      ".zip",
+	"app":      ".tar.gz",
 }
 
 var installerVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
@@ -98,10 +106,16 @@ func validInstallerVersion(value string) bool {
 // installerExtensionMatches reports whether an uploaded file name carries the
 // extension required by its kind. Comparison is case-insensitive because
 // .AppImage and .EXE are both common in the wild.
+//
+// Multi-segment extensions (".tar.gz") cannot use filepath.Ext, which only
+// returns the last segment; they are matched as a suffix instead.
 func installerExtensionMatches(kind string, fileName string) bool {
 	want, ok := installerKindExtensions[kind]
 	if !ok {
 		return false
+	}
+	if strings.Contains(strings.TrimPrefix(want, "."), ".") {
+		return strings.HasSuffix(strings.ToLower(fileName), strings.ToLower(want))
 	}
 	return strings.EqualFold(filepath.Ext(fileName), want)
 }
@@ -127,7 +141,12 @@ func installerFilePath(storedName string) (string, bool) {
 // It is deliberately stored as one well-known file next to the installers rather
 // than in the database: the public GET must return the uploaded bytes verbatim,
 // with no ApiSuccess envelope and no rewrite of the URLs inside it.
+// (Historical note: since 2026-12 the upload handler DOES rewrite platforms[*].url
+// to this site's download endpoint via bindLatestPlatforms before persisting; the
+// public GET then serves those stored bytes verbatim. Binding metadata lives in the
+// sidecar latest.json.meta.json and is never read on the public path.)
 const installerLatestFileName = "latest.json"
+const installerLatestMetaFileName = "latest.json.meta.json"
 const installerLatestMaxBytes int64 = 1 << 20 // 1 MiB is plenty for a manifest
 
 const installerLatestPublicPath = "/downloads/tauri/latest.json"
@@ -135,6 +154,10 @@ const installerLatestApiPath = "/api/installer-latest"
 
 func installerLatestFilePath() string {
 	return filepath.Join(installerStorageDir(), installerLatestFileName)
+}
+
+func installerLatestMetaPath() string {
+	return filepath.Join(installerStorageDir(), installerLatestMetaFileName)
 }
 
 // installerLatestPlatform mirrors one platforms[*] entry of the static
@@ -233,6 +256,118 @@ type installerLatestInfo struct {
 	UpdatedAt string   `json:"updated_at"`
 	URL       string   `json:"url"`
 	ApiURL    string   `json:"api_url"`
+	// Bindings 记录每个平台键实际绑定的安装包（键 → id/file_name），供管理员
+	// 核对「清单里引用的 url 真的能从本站下载到」。来自 sidecar 元数据，
+	// 老清单（绑定功能上线前上传的）没有这个文件，此时为空。
+	Bindings map[string]installerLatestBinding `json:"bindings,omitempty"`
+}
+
+type installerLatestBinding struct {
+	InstallerID int    `json:"installer_id"`
+	FileName    string   `json:"file_name"`
+	Version     string `json:"version"`
+}
+
+// installerLatestMeta is the sidecar written next to latest.json at upload time.
+// The public feed must not touch the database, so the binding details the admin
+// page wants are persisted here rather than reconstructed on every read.
+type installerLatestMeta struct {
+	Bindings map[string]installerLatestBinding `json:"bindings"`
+}
+
+// installerPublicBaseURL is the origin written into platforms[*].url.
+// tauri-plugin-updater deserializes url as url::Url, which rejects relative
+// paths, so the manifest must carry absolute URLs. Precedence:
+//   1. INSTALLER_PUBLIC_BASE_URL (set when the service sits behind a proxy whose
+//      Host header is internal or otherwise not the public name)
+//   2. X-Forwarded-Proto + X-Forwarded-Host (standard reverse-proxy headers)
+//   3. request scheme + Host
+// The result has no trailing slash.
+func installerPublicBaseURL(c *gin.Context) string {
+	if v := strings.TrimRight(strings.TrimSpace(os.Getenv("INSTALLER_PUBLIC_BASE_URL")), "/"); v != "" {
+		return v
+	}
+	scheme := "http"
+	if c.Request.TLS != nil {
+		scheme = "https"
+	}
+	if v := c.GetHeader("X-Forwarded-Proto"); v != "" {
+		scheme = strings.TrimSpace(strings.Split(v, ",")[0])
+	}
+	host := c.GetHeader("X-Forwarded-Host")
+	if host == "" {
+		host = c.Request.Host
+	}
+	host = strings.TrimSpace(strings.Split(host, ",")[0])
+	return scheme + "://" + host
+}
+
+// bindLatestPlatforms rewrites platforms[*].url from the nominal address the
+// release pipeline wrote to this site's download endpoint. tauri-plugin-updater
+// downloads exactly that url, so it must point at a real, downloadable file whose
+// bytes match the .sig — which can only be an installer uploaded to this site.
+//
+// Match rule: the url's basename (query/fragment stripped) equals an enabled
+// installers.file_name. CI's generate-latest-json.js writes the real artifact
+// file name into the url, and admins upload packages under their original name,
+// so the basename is the natural join key. macOS GWork-{x64,arm64}.app.tar.gz is
+// the updater payload (dmg is first-install only); admins upload it as kind=app
+// (see installerKindExtensions for the .tar.gz entry).
+//
+// Any platform without a matching package fails the whole upload: publishing a
+// manifest the client can see but not download is worse than no manifest — users
+// would hit "update failed" on every check.
+func bindLatestPlatforms(c *gin.Context, doc *installerLatestDocument) (map[string]installerLatestBinding, error) {
+	if len(doc.Platforms) == 0 {
+		return nil, fmt.Errorf("Invalid latest.json manifest: missing platforms")
+	}
+	installers, err := model.GetEnabledInstallers()
+	if err != nil {
+		return nil, fmt.Errorf("Failed to load installers for binding: %s", err.Error())
+	}
+	byName := make(map[string]*model.Installer, len(installers))
+	for _, item := range installers {
+		// 同名多次上传时保留 id 最大的（最新一次），避免绑到已被替换的旧包。
+		if prev, ok := byName[item.FileName]; !ok || item.Id > prev.Id {
+			byName[item.FileName] = item
+		}
+	}
+
+	base := installerPublicBaseURL(c)
+	declared := strings.TrimPrefix(doc.Version, "v")
+	bindings := make(map[string]installerLatestBinding, len(doc.Platforms))
+	for key, entry := range doc.Platforms {
+		parsed, perr := url.Parse(strings.TrimSpace(entry.URL))
+		if perr != nil {
+			return nil, fmt.Errorf("Invalid latest.json manifest: platform %q has an unparseable url", key)
+		}
+		name := path.Base(parsed.Path)
+		item, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf("platform %q references %q but no enabled installer with that file name has been uploaded; upload the package first, then publish latest.json", key, name)
+		}
+		// 版本必须一致：安装包版本与清单版本不一致说明管理员传错了包，客户端会
+		// 下载到与签名不匹配的字节。
+		if item.Version != declared {
+			return nil, fmt.Errorf("platform %q: installer %q is version %s but latest.json declares %s; the signature will not match", key, name, item.Version, declared)
+		}
+		entry.URL = base + fmt.Sprintf("/api/installer-download/%d", item.Id)
+		doc.Platforms[key] = entry
+		bindings[key] = installerLatestBinding{InstallerID: item.Id, FileName: name, Version: item.Version}
+	}
+	return bindings, nil
+}
+
+func readInstallerLatestMeta() map[string]installerLatestBinding {
+	raw, err := os.ReadFile(installerLatestMetaPath())
+	if err != nil {
+		return nil
+	}
+	var meta installerLatestMeta
+	if json.Unmarshal(raw, &meta) != nil {
+		return nil
+	}
+	return meta.Bindings
 }
 
 func readInstallerLatest() ([]byte, *installerLatestInfo, error) {
@@ -254,6 +389,7 @@ func readInstallerLatest() ([]byte, *installerLatestInfo, error) {
 		Size:      int64(len(body)),
 		URL:       installerLatestPublicPath,
 		ApiURL:    installerLatestApiPath,
+		Bindings:  readInstallerLatestMeta(),
 	}
 	for key := range doc.Platforms {
 		info.Platforms = append(info.Platforms, key)
@@ -672,10 +808,28 @@ func UploadInstallerLatest(c *gin.Context) {
 		common.ApiErrorMsg(c, "Latest manifest exceeds size limit")
 		return
 	}
-	if _, err = validateInstallerLatest(body); err != nil {
+	doc, err := validateInstallerLatest(body)
+	if err != nil {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
+
+	// 结构合法 ≠ 能用：每个平台的 url 必须能绑定到本站一个已上传、已启用、版本
+	// 一致的安装包，否则客户端「检查到更新、下载 404」。绑定后 url 被重写为本站
+	// 绝对地址（tauri-plugin-updater 的 url::Url 不接受相对路径）。
+	bindings, err := bindLatestPlatforms(c, &doc)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	// 以重新序列化后的字节为准（url 已改写），并保证 pub_date 等字段原样保留。
+	published, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		common.ApiErrorMsg(c, "Failed to encode latest.json manifest")
+		return
+	}
+	published = append(published, '\n')
+	metaBytes, _ := json.Marshal(installerLatestMeta{Bindings: bindings})
 
 	dir := installerStorageDir()
 	if err = os.MkdirAll(dir, 0755); err != nil {
@@ -683,38 +837,45 @@ func UploadInstallerLatest(c *gin.Context) {
 		return
 	}
 	finalPath := installerLatestFilePath()
+	finalMetaPath := installerLatestMetaPath()
 
 	// A unique temp name keeps concurrent uploads from truncating each other's
 	// file. os.Rename is atomic on the same filesystem, so a concurrent update
 	// check always sees either the previous or the new complete manifest.
-	tmp, err := os.CreateTemp(dir, "latest.json-*.tmp")
-	if err != nil {
+	writeAtomic := func(data []byte, target string) error {
+		tmp, err := os.CreateTemp(dir, filepath.Base(target)+"-*.tmp")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmp.Name()
+		// os.CreateTemp uses 0600; keep the published file readable like the
+		// installer packages so a separate static-server process can serve it.
+		if err = tmp.Chmod(0644); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		if _, err = tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		if err = tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		return os.Rename(tmpPath, target)
+	}
+	// latest.json 最后落盘：它是公开接口唯一读取的文件，先写 sidecar 再写本体，
+	// 保证客户端看到新清单时 bindings 一定已经就位（反过来的话管理页会短暂
+	// 显示空 bindings，虽然无害但会误导）。
+	if err = writeAtomic(metaBytes, finalMetaPath); err != nil {
 		common.ApiErrorMsg(c, "Failed to store latest.json manifest")
 		return
 	}
-	tmpPath := tmp.Name()
-	cleanupTmp := func() { _ = os.Remove(tmpPath) }
-	// os.CreateTemp uses 0600; keep the published file readable like the
-	// installer packages so a separate static-server process can serve it.
-	if err = tmp.Chmod(0644); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		common.ApiErrorMsg(c, "Failed to store latest.json manifest")
-		return
-	}
-	if _, err = tmp.Write(body); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		common.ApiErrorMsg(c, "Failed to store latest.json manifest")
-		return
-	}
-	if err = tmp.Close(); err != nil {
-		cleanupTmp()
-		common.ApiErrorMsg(c, "Failed to store latest.json manifest")
-		return
-	}
-	if err = os.Rename(tmpPath, finalPath); err != nil {
-		cleanupTmp()
+	if err = writeAtomic(published, finalPath); err != nil {
+		// 本体写失败时把 sidecar 回滚（删除），避免留下「有 bindings 无清单」的悬空态。
+		_ = os.Remove(finalMetaPath)
 		common.ApiErrorMsg(c, "Failed to store latest.json manifest")
 		return
 	}

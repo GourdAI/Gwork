@@ -140,6 +140,30 @@ export function InstallerLatestUploadDialog(
       }
     >
       <FieldGroup>
+        {/* 发布前置条件：每个平台的 url 必须能绑定到本站一个已上传、已启用、
+            版本一致的安装包（后端按 url 的文件名匹配并重写为本站下载地址）。
+            没绑上整个上传会被拒绝 —— 否则客户端会「检查到更新、下载 404」。 */}
+        <div className='bg-muted/40 space-y-1 rounded-md border p-3 text-sm'>
+          <p className='font-medium'>{t('Before publishing')}</p>
+          <ul className='text-muted-foreground list-disc space-y-1 pl-4'>
+            <li>
+              {t(
+                'Upload every installer referenced by latest.json first (same file name, same version, enabled).'
+              )}
+            </li>
+            <li>
+              {t(
+                'macOS auto-update uses the .app.tar.gz payload — upload it as kind "macOS app.tar.gz", not the dmg.'
+              )}
+            </li>
+            <li>
+              {t(
+                'URLs in the manifest are rewritten to this site automatically; you do not need to edit latest.json.'
+              )}
+            </li>
+          </ul>
+        </div>
+
         <div className='bg-muted/40 space-y-1 rounded-md border p-3 text-sm'>
           <p className='font-medium'>{t('Current update manifest')}</p>
           {current ? (
@@ -155,6 +179,23 @@ export function InstallerLatestUploadDialog(
                 {current.platforms.join(', ')} ·{' '}
                 {formatInstallerSize(current.size)}
               </p>
+              {current.bindings &&
+              Object.keys(current.bindings).length > 0 ? (
+                <div className='pt-1'>
+                  <p className='text-muted-foreground'>
+                    {t('Bound installers')}:
+                  </p>
+                  <ul className='text-muted-foreground space-y-0.5 pl-4 text-xs'>
+                    {Object.entries(current.bindings).map(([key, b]) => (
+                      <li key={key}>
+                        <span className='font-mono'>{key}</span> → #{b.installer_id}{' '}
+                        <span className='font-mono'>{b.file_name}</span> (v
+                        {b.version})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
             </>
           ) : (
             <p className='text-muted-foreground'>

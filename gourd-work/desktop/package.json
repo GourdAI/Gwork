@@ -7,17 +7,19 @@
   "homepage": "https://gourdwork.com",
   "scripts": {
     "dev": "tauri dev",
-    "build": "tauri build --ci",
-    "build:win": "tauri build --ci --bundles nsis",
-    "build:mac": "tauri build --ci --bundles app,dmg",
+    "preflight": "node cmd/configure-updater.js",
+    "build": "npm run preflight && tauri build --ci -c src-tauri/updater.generated.conf.json",
+    "build:win": "npm run build -- --bundles nsis",
+    "build:mac": "npm run build -- --bundles app,dmg",
     "build:linux": "npm run build:linux:deb && npm run build:linux:appimage",
-    "build:linux:deb": "tauri build --ci --bundles deb",
-    "build:linux:appimage": "tauri build --ci --bundles appimage --verbose",
+    "build:linux:deb": "npm run build -- --bundles deb",
+    "build:linux:appimage": "npm run build -- --bundles appimage --verbose",
     "check": "cargo check --workspace",
     "clippy": "cargo clippy --workspace --all-targets",
     "test": "cargo test --workspace",
     "test:js": "node --test test/*.test.js",
-    "test:all": "npm run test && npm run test:js"
+    "test:all": "npm run test && npm run test:js",
+    "latest-json": "node cmd/generate-latest-json.js"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.12.0"

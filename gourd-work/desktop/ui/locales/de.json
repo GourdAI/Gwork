@@ -1064,6 +1064,7 @@
     "wait_tip_7": "Ich suche die beste Antwort für dich…",
     "bg_task_bash": "Hintergrundbefehl",
     "bg_task_running_count": "{n} Hintergrundaufgabe(n) aktiv",
+    "bg_task_still_running": "Hintergrundaufgaben laufen noch",
     "bg_task_all_done": "Hintergrundaufgaben abgeschlossen",
     "bg_task_elapsed_running": "Läuft seit {dur}",
     "bg_task_elapsed_done": "Abgeschlossen",

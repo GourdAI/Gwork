@@ -1064,6 +1064,7 @@
     "wait_tip_7": "Finding the best answer for you…",
     "bg_task_bash": "Background command",
     "bg_task_running_count": "{n} background task(s) running",
+    "bg_task_still_running": "Background tasks still running",
     "bg_task_all_done": "Background tasks finished",
     "bg_task_elapsed_running": "Running for {dur}",
     "bg_task_elapsed_done": "Finished",

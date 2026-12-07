@@ -1514,8 +1514,9 @@ function finishStream(sess, opts) {
     finishThinkingBlock(sess);
     finishAgentThinkingBlock(sess);
     finishPendingTool(sess);
-    /* 【后台任务】done 不动 bash / 后台子代理行——真正的后台任务在 done 后仍可能运行。
-       只通知面板重绘（走表/头部计数），终态判定仍由 action_end / agent_end 帧给出。 */
+    /* 【后台任务】done 不动 bash / 后台子代理行——内核 bg_gate 允许「如实交代后结束」、挂起 done
+       不杀任务，真正的后台任务在 done 后仍可能运行。只通知面板重绘（头部切「仍在运行」/ 走表），
+       终态判定仍由 bg_done / agent_end 帧给出（2026-12-03 codereview 纠偏）。 */
     if (window.GourdBgTasks && window.GourdBgTasks.onDone) {
         try { window.GourdBgTasks.onDone(sess); } catch (e) { reportStreamPipelineError('GourdBgTasks.onDone', e, null); }
     }

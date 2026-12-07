@@ -1064,6 +1064,7 @@
     "wait_tip_7": "正在為你尋找最佳答案…",
     "bg_task_bash": "背景命令",
     "bg_task_running_count": "{n} 個背景任務執行中",
+    "bg_task_still_running": "背景任務仍在執行",
     "bg_task_all_done": "背景任務已完成",
     "bg_task_elapsed_running": "已執行 {dur}",
     "bg_task_elapsed_done": "已完成",

@@ -11,8 +11,12 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+
+	"github.com/QuantumNous/new-api/model"
 )
 
 // The shape the desktop updater expects. Kept as a literal here so a change to
@@ -28,10 +32,51 @@ const sampleLatestManifest = `{
     },
     "darwin-aarch64": {
       "signature": "untrusted comment: minisign signature\nRUQ/xYz==",
-      "url": "https://example.com/GWork_1.2.3_aarch64.app.tar.gz"
+      "url": "https://example.com/GWork-arm64.app.tar.gz"
     }
   }
 }`
+
+// setupInstallerDB swaps model.DB for an in-memory sqlite that already holds
+// the two packages sampleLatestManifest refers to. Upload/publish must never
+// succeed without them (see bindLatestPlatforms), so every round-trip test
+// needs this fixture.
+func setupInstallerDB(t *testing.T) {
+	t.Helper()
+	prevDB := model.DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Installer{}))
+	model.DB = db
+	t.Cleanup(func() { model.DB = prevDB })
+
+	require.NoError(t, model.CreateInstaller(&model.Installer{
+		Id: 11, Version: "1.2.3", Platform: "windows", Arch: "x64", Kind: "exe",
+		FileName: "GWork_1.2.3_x64-setup.exe", StoredName: "a.exe", Enabled: true,
+	}))
+	require.NoError(t, model.CreateInstaller(&model.Installer{
+		Id: 12, Version: "1.2.3", Platform: "macos", Arch: "arm64", Kind: "app",
+		FileName: "GWork-arm64.app.tar.gz", StoredName: "b.tar.gz", Enabled: true,
+	}))
+}
+
+// newMultipartRequest builds a POST whose only part is `file` with the given
+// name and content.
+func newMultipartRequest(t *testing.T, name, content string) *http.Request {
+	t.Helper()
+	var body strings.Builder
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", name)
+	require.NoError(t, err)
+	_, err = part.Write([]byte(content))
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+	req := httptest.NewRequest(http.MethodPost, "/api/installers/latest", strings.NewReader(body.String()))
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Host = "admin.example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	return req
+}
 
 func TestValidateInstallerLatest(t *testing.T) {
 	t.Run("accepts a real tauri release manifest", func(t *testing.T) {
@@ -88,10 +133,44 @@ func TestValidateInstallerLatest(t *testing.T) {
 	})
 }
 
+// (Extension matching, including the multi-segment ".tar.gz" case for kind=app,
+// lives in installer_test.go:TestInstallerExtensionMatches.)
+
+// The published feed must carry ABSOLUTE URLs (tauri-plugin-updater parses
+// url as url::Url and rejects relative paths) built from the request's
+// forwarded headers, with an env override for proxies that rewrite Host.
+func TestInstallerPublicBaseURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Run("env override wins", func(t *testing.T) {
+		t.Setenv("INSTALLER_PUBLIC_BASE_URL", "https://dl.gourdwork.com/")
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		c.Request.Host = "internal:3000"
+		assert.Equal(t, "https://dl.gourdwork.com", installerPublicBaseURL(c))
+	})
+	t.Run("forwarded headers", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		c.Request.Host = "internal:3000"
+		c.Request.Header.Set("X-Forwarded-Proto", "https, http")
+		c.Request.Header.Set("X-Forwarded-Host", "www.gourdwork.com, proxy")
+		assert.Equal(t, "https://www.gourdwork.com", installerPublicBaseURL(c))
+	})
+	t.Run("falls back to request host", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		c.Request.Host = "localhost:8080"
+		assert.Equal(t, "http://localhost:8080", installerPublicBaseURL(c))
+	})
+}
+
 func TestReadInstallerLatestInfo(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("INSTALLER_STORAGE_DIR", dir)
 	require.NoError(t, os.WriteFile(installerLatestFilePath(), []byte(sampleLatestManifest), 0644))
+	// A legacy publish (before binding existed) has no sidecar: bindings are
+	// simply absent, nothing is looked up in the database.
+	require.NoError(t, os.WriteFile(installerLatestMetaPath(), []byte(`{"bindings":{"windows-x86_64":{"installer_id":11,"file_name":"GWork_1.2.3_x64-setup.exe","version":"1.2.3"}}}`), 0644))
 
 	body, info, err := readInstallerLatest()
 	require.NoError(t, err)
@@ -103,6 +182,18 @@ func TestReadInstallerLatestInfo(t *testing.T) {
 	assert.Equal(t, "/downloads/tauri/latest.json", info.URL)
 	assert.Equal(t, "/api/installer-latest", info.ApiURL)
 	assert.NotEmpty(t, info.UpdatedAt)
+	require.Contains(t, info.Bindings, "windows-x86_64")
+	assert.Equal(t, 11, info.Bindings["windows-x86_64"].InstallerID)
+	assert.NotContains(t, info.Bindings, "darwin-aarch64")
+}
+
+func TestReadInstallerLatestInfoWithoutSidecar(t *testing.T) {
+	t.Setenv("INSTALLER_STORAGE_DIR", t.TempDir())
+	require.NoError(t, os.WriteFile(installerLatestFilePath(), []byte(sampleLatestManifest), 0644))
+
+	_, info, err := readInstallerLatest()
+	require.NoError(t, err)
+	assert.Empty(t, info.Bindings, "no sidecar → no bindings, and no error")
 }
 
 // The public handler must NOT wrap the manifest in {success,message,data}:
@@ -162,29 +253,21 @@ func TestGetInstallerLatestInfoMissingFileIsNull(t *testing.T) {
 	assert.Nil(t, resp["data"], "no upload yet is a normal state, not an error")
 }
 
-// End-to-end for the admin upload: multipart in, atomic file on disk, bare JSON
-// out of the public endpoint, and a second upload replaces it cleanly.
+// End-to-end for the admin upload: multipart in, every platform bound to an
+// uploaded installer, URLs rewritten to this site, atomic file on disk, bare
+// JSON out of the public endpoint, and a second upload replaces it cleanly.
 func TestUploadInstallerLatestRoundTrip(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	t.Setenv("INSTALLER_STORAGE_DIR", dir)
+	setupInstallerDB(t)
 
 	r := gin.New()
 	r.POST("/api/installers/latest", UploadInstallerLatest)
 	r.GET("/downloads/tauri/latest.json", GetInstallerLatest)
 
-	var body strings.Builder
-	mw := multipart.NewWriter(&body)
-	part, err := mw.CreateFormFile("file", "latest.json")
-	require.NoError(t, err)
-	_, err = part.Write([]byte(sampleLatestManifest))
-	require.NoError(t, err)
-	require.NoError(t, mw.Close())
-
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/installers/latest", strings.NewReader(body.String()))
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	r.ServeHTTP(w, req)
+	r.ServeHTTP(w, newMultipartRequest(t, "latest.json", sampleLatestManifest))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 	var uploadResp map[string]any
@@ -192,67 +275,119 @@ func TestUploadInstallerLatestRoundTrip(t *testing.T) {
 	assert.Equal(t, true, uploadResp["success"])
 	data := uploadResp["data"].(map[string]any)
 	assert.Equal(t, "/downloads/tauri/latest.json", data["url"])
+	bindings := data["bindings"].(map[string]any)
+	require.Len(t, bindings, 2, "both platforms must be bound")
+	win := bindings["windows-x86_64"].(map[string]any)
+	assert.Equal(t, float64(11), win["installer_id"])
+	assert.Equal(t, "GWork_1.2.3_x64-setup.exe", win["file_name"])
 
-	// Exactly one file, no leftover .tmp, and the bytes are the original ones.
+	// Exactly latest.json + its sidecar, no leftover .tmp.
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
-	require.Len(t, entries, 1)
+	require.Len(t, entries, 2)
 	assert.Equal(t, "latest.json", entries[0].Name())
+	assert.Equal(t, "latest.json.meta.json", entries[1].Name())
+
+	// The stored body is NOT the uploaded bytes any more: urls were rewritten
+	// to absolute addresses on this site (scheme/host from forwarded headers).
 	onDisk, err := os.ReadFile(filepath.Join(dir, "latest.json"))
 	require.NoError(t, err)
-	assert.Equal(t, sampleLatestManifest, string(onDisk))
+	var published installerLatestDocument
+	require.NoError(t, json.Unmarshal(onDisk, &published))
+	assert.Equal(t, "https://admin.example.com/api/installer-download/11", published.Platforms["windows-x86_64"].URL)
+	assert.Equal(t, "https://admin.example.com/api/installer-download/12", published.Platforms["darwin-aarch64"].URL)
+	assert.Equal(t, "untrusted comment: minisign signature\nRUB/aBc==", published.Platforms["windows-x86_64"].Signature,
+		"signature must survive the rewrite verbatim")
+	assert.Equal(t, "2026-01-02T03:04:05Z", published.PubDate, "pub_date must survive the rewrite")
 
 	public := httptest.NewRecorder()
 	r.ServeHTTP(public, httptest.NewRequest(http.MethodGet, "/downloads/tauri/latest.json", nil))
-	assert.Equal(t, sampleLatestManifest, public.Body.String())
+	assert.Equal(t, string(onDisk), public.Body.String())
 
 	// A second upload must replace the first cleanly and leave no .tmp behind.
 	// This also guards the unique-temp-name fix: two uploads used to share
 	// "latest.json.tmp" and could truncate each other.
-	var body2 strings.Builder
-	mw2 := multipart.NewWriter(&body2)
-	part2, err := mw2.CreateFormFile("file", "latest.json")
-	require.NoError(t, err)
-	_, err = part2.Write([]byte(strings.Replace(sampleLatestManifest, "1.2.3", "9.9.9", 1)))
-	require.NoError(t, err)
-	require.NoError(t, mw2.Close())
-	req2 := httptest.NewRequest(http.MethodPost, "/api/installers/latest", strings.NewReader(body2.String()))
-	req2.Header.Set("Content-Type", mw2.FormDataContentType())
 	w2 := httptest.NewRecorder()
-	r.ServeHTTP(w2, req2)
-	require.Equal(t, http.StatusOK, w2.Code, w2.Body.String())
+	r.ServeHTTP(w2, newMultipartRequest(t, "latest.json", strings.Replace(sampleLatestManifest, "1.2.3", "9.9.9", 1)))
+	// 9.9.9 has no matching installers → must be rejected, previous feed stays.
+	assert.Equal(t, http.StatusOK, w2.Code)
+	var rej map[string]any
+	require.NoError(t, json.Unmarshal(w2.Body.Bytes(), &rej))
+	assert.Equal(t, false, rej["success"], "version drift between manifest and installers must be refused")
+	assert.Contains(t, rej["message"], "declares 9.9.9")
 
 	public2 := httptest.NewRecorder()
 	r.ServeHTTP(public2, httptest.NewRequest(http.MethodGet, "/downloads/tauri/latest.json", nil))
-	assert.Contains(t, public2.Body.String(), `"version": "9.9.9"`)
-	onDisk2, err := os.ReadFile(filepath.Join(dir, "latest.json"))
-	require.NoError(t, err)
-	assert.Equal(t, public2.Body.String(), string(onDisk2))
+	assert.Equal(t, string(onDisk), public2.Body.String(), "a rejected upload must leave the previous manifest untouched")
 	entries, err = os.ReadDir(dir)
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "no leftover temp files after a second upload")
+	require.Len(t, entries, 2, "no leftover temp files after a rejected upload")
+}
+
+// The whole point of binding: a manifest whose url does not correspond to an
+// uploaded, enabled installer must be refused at publish time. Publishing it
+// would let clients see an update and then fail the download.
+func TestUploadInstallerLatestRejectsUnboundPlatforms(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	t.Setenv("INSTALLER_STORAGE_DIR", dir)
+	setupInstallerDB(t)
+
+	r := gin.New()
+	r.POST("/api/installers/latest", UploadInstallerLatest)
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "unknown file name",
+			body: `{"version":"1.2.3","platforms":{"windows-x86_64":{"url":"https://example.com/GWork_0.0.1_x64-setup.exe","signature":"sig"}}}`,
+			want: "GWork_0.0.1_x64-setup.exe",
+		},
+		{
+			name: "disabled installer is not bindable",
+			body: `{"version":"1.2.3","platforms":{"darwin-aarch64":{"url":"https://example.com/GWork-arm64.app.tar.gz","signature":"sig"}}}`,
+			want: "GWork-arm64.app.tar.gz",
+		},
+		{
+			name: "version drift",
+			body: `{"version":"1.2.4","platforms":{"windows-x86_64":{"url":"https://example.com/GWork_1.2.3_x64-setup.exe","signature":"sig"}}}`,
+			want: "declares 1.2.4",
+		},
+	}
+	// Disable the macOS package for the second case only; re-enable after.
+	require.NoError(t, model.UpdateInstaller(12, map[string]any{"enabled": false}))
+	t.Cleanup(func() { _ = model.UpdateInstaller(12, map[string]any{"enabled": true}) })
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "version drift" {
+				require.NoError(t, model.UpdateInstaller(12, map[string]any{"enabled": true}))
+			}
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, newMultipartRequest(t, "latest.json", tc.body))
+			var resp map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, false, resp["success"], "must not publish: "+w.Body.String())
+			assert.Contains(t, resp["message"], tc.want)
+		})
+	}
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "a rejected upload must not leave a file behind")
 }
 
 func TestUploadInstallerLatestRejectsWrongArtifact(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := t.TempDir()
 	t.Setenv("INSTALLER_STORAGE_DIR", dir)
+	setupInstallerDB(t)
 
 	r := gin.New()
 	r.POST("/api/installers/latest", UploadInstallerLatest)
-
-	newRequest := func(name, content string) *http.Request {
-		var body strings.Builder
-		mw := multipart.NewWriter(&body)
-		part, err := mw.CreateFormFile("file", name)
-		require.NoError(t, err)
-		_, err = part.Write([]byte(content))
-		require.NoError(t, err)
-		require.NoError(t, mw.Close())
-		req := httptest.NewRequest(http.MethodPost, "/api/installers/latest", strings.NewReader(body.String()))
-		req.Header.Set("Content-Type", mw.FormDataContentType())
-		return req
-	}
 
 	for _, tc := range []struct {
 		name    string
@@ -270,7 +405,7 @@ func TestUploadInstallerLatestRejectsWrongArtifact(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			r.ServeHTTP(w, newRequest(tc.file, tc.content))
+			r.ServeHTTP(w, newMultipartRequest(t, tc.file, tc.content))
 			var resp map[string]any
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 			assert.Equal(t, false, resp["success"], "must not publish an invalid manifest: "+w.Body.String())
@@ -280,4 +415,27 @@ func TestUploadInstallerLatestRejectsWrongArtifact(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Empty(t, entries, "a rejected upload must not leave a file behind")
+}
+
+// Same file name uploaded twice: the newer id wins, so the feed never points
+// at a package a later upload has superseded.
+func TestBindLatestPlatformsPrefersNewestDuplicate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupInstallerDB(t)
+	require.NoError(t, model.CreateInstaller(&model.Installer{
+		Id: 13, Version: "1.2.3", Platform: "windows", Arch: "x64", Kind: "exe",
+		FileName: "GWork_1.2.3_x64-setup.exe", StoredName: "c.exe", Enabled: true,
+	}))
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	c.Request.Host = "admin.example.com"
+
+	var doc installerLatestDocument
+	require.NoError(t, json.Unmarshal([]byte(sampleLatestManifest), &doc))
+	bindings, err := bindLatestPlatforms(c, &doc)
+	require.NoError(t, err)
+	assert.Equal(t, 13, bindings["windows-x86_64"].InstallerID)
+	assert.Equal(t, 12, bindings["darwin-aarch64"].InstallerID)
+	assert.True(t, strings.HasPrefix(doc.Platforms["windows-x86_64"].URL, "http://admin.example.com/api/installer-download/13"))
 }

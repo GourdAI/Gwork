@@ -6,6 +6,20 @@
 
 .bg-task-panel { margin: 6px 0; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-secondary, transparent); font-size: 13px; color: var(--text-primary); overflow: hidden; }
 .msg-bubble > .bg-task-panel { position: relative; }
+/* 【2026-12-03 面板随整轮折叠】全终态面板是过程行（data-turn-process="other"）：折叠态被
+   `.msg-bubble > [data-turn-process]{display:none}` 隐藏，展开态被通用扁平化规则
+   （`.turn-compact-open > [data-turn-process]{border:0;background:transparent}`）抹掉边框与底色，
+   行就散成一列裸文本。面板是自带边框的独立块，展开态必须保住自身样式（与 .hitl-card 等同类）。 */
+.msg-bubble.turn-compact-open > [data-turn-process].bg-task-panel {
+    border: 1px solid var(--border-color) !important;
+    border-radius: 8px !important;
+    background: var(--bg-secondary, transparent) !important;
+}
+/* 【× 收起 · 用类不用 inline】展开态 app.css 的 `.turn-compact-open > [data-turn-process]
+   {display:block !important}`（特异性 0,3,0）会压过 inline `style="display:none"`
+   （!important 规则胜过非 important 的内联）——用户点 × 面板却收不起。本规则 0,4,0 + !important
+   反压，且 bg-tasks.css 在 app.css 之后加载。 */
+.msg-bubble > .bg-task-panel.bg-panel-closed[data-bg-panel] { display: none !important; }
 
 /* 头部：时钟 + 文案 + 数量徽标 + 收起按钮（× 只收起，不改任务） */
 .bg-task-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: var(--text-secondary); font-size: 12px; }

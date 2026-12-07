@@ -20,6 +20,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "publisher": "GWork",
     "homepage": "https://gourdwork.com",
     "copyright": "Copyright © 2026 GWork contributors",

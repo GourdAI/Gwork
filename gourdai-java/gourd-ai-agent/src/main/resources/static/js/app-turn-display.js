@@ -1834,11 +1834,22 @@
        过程行（PROCESS_SELECTOR）：随批次折叠、随整轮 Compact 收起，展开后在
        过程区原时序位置露出（它标的「压缩前/后」分界只在展开态有意义；折叠态
        孤零零浮在盖子与正文之间正是本次报障形态）。
-       【后台任务面板常驻】它是「有什么在后台跑 / 跑了多久 / 可终止」的实时状态，用户拍板
-       「全部终态后面板保留直到用户点 ×」——若随过程区折叠，运行中的后台任务就失去唯一的
-       终止入口。不进批次（app-bg-tasks.js 直接插入，不走 noteProcessInsert）。 */
+        【后台任务面板 · 按状态归类 · 2026-12-03 用户报障 + codereview 纠偏】「现在任务卡片也随正文
+        展示，和产物卡片一样了，这个不对吧」。此前它在白名单里 → 永远钉在最终正文下方。
+        面板不带 .bg-all-done（仍有 running 行）时是「有什么在后台跑 / 可终止」的实时状态：
+        内核 bg_gate 允许模型「如实交代后结束」、ask_user 挂起 done 不杀任务，轮结束后完全可能
+        还在跑——此时它必须常驻（否则被折叠隐藏 = 失去唯一终止入口，且 post-run 迟到建行帧会
+        进隐藏面板）。全终态（.bg-all-done）才是过程证据：不在白名单、不在 PROCESS_SELECTOR，
+        不在下方显式归入 process 就会落到「未知块」兜底 → keep + tail → 重排到正文之后常驻。 */
     var KEEP_VISIBLE_SELECTOR = '.err-bubble, .chunk-error, .hitl-card, .question-card, '
-        + '.system-notice-bubble, .msg-run-changes-card, .fch-host, .bg-task-panel';
+        + '.system-notice-bubble, .msg-run-changes-card, .fch-host';
+    /* 仍有后台任务在跑的面板（app-bg-tasks.js paintHead 挂 .bg-all-done 表示全部终态）。 */
+    var BG_PANEL_LIVE_SELECTOR = '.bg-task-panel:not(.bg-all-done)';
+    /* 判定用 classList 而不是 matches(BG_PANEL_LIVE_SELECTOR)：语义等价，但不依赖选择器引擎
+       对 :not() 的支持（Node 契约测试的假 DOM 只认单 class 选择器）。 */
+    function isLiveBgPanel(el) {
+        return !!(el && el.classList && el.classList.contains('bg-task-panel') && !el.classList.contains('bg-all-done'));
+    }
 
     /* 【底部元信息】轮结束后的耗时徽标 / 时间 / 操作栏：必须常驻可见，且排在最终正文之后。 */
     var FOOTER_SELECTOR = '.msg-meta-row, .msg-actions, .msg-time, .msg-trace';
@@ -1948,6 +1959,10 @@
             if (el.classList && el.classList.contains('turn-compact-toggle')) return true;
             if (el.matches && el.matches(FOOTER_SELECTOR)) return true;
             if (el.matches && el.matches(KEEP_VISIBLE_SELECTOR)) return true;
+            /* 【后台任务面板 · 仍在跑】有 running 行的面板常驻（keep + tail，排到 final 之后，
+               与页脚同侧）：它是实时状态 + 唯一终止入口，折叠隐藏 = 用户无法终止任务。
+               全终态面板不带此选择器，落入 process 随整轮折叠。 */
+            if (isLiveBgPanel(el)) return true;
             /* 【交互卡边界】待审批 HITL 卡 / 问答记录：等用户拍板 / 用户已拍板的证据，
                与智能体卡同级的不动点 —— 永不进 process（否则被折叠隐藏 + 重排搬离原位，
                用户 2026-11 报「只要展示这两个页面就错乱」的直接成因之一）。 */
@@ -1993,6 +2008,11 @@
             /* 【最终态折叠】final 之后的智能体卡同样是过程证据，归入 process
                （未结束态它已在上面 isAlwaysVisible 命中，走不到这里）。 */
             if (agentFolds && el.matches && el.matches(AGENT_SELECTOR)) { process.push(el); continue; }
+            /* 【后台任务面板 · 2026-12-03】全终态面板是过程证据：不在 KEEP_VISIBLE 白名单，也不在
+               PROCESS_SELECTOR（它不进轮内批次）；不在此显式归入 process 就会落到下方「未知块」
+               兜底 → keep + tail → 重排到正文之后常驻，正是「任务卡片随正文展示」的报障形态。
+               仍有 running 行的面板已在 isAlwaysVisible（BG_PANEL_LIVE_SELECTOR）命中，走不到这里。 */
+            if (el.classList && el.classList.contains('bg-task-panel')) { process.push(el); continue; }
             keep.push(el);
             tail.push(el);
         }
@@ -2474,6 +2494,8 @@
             if (n.classList.contains('fch-host') || n.classList.contains('msg-run-changes-card')) continue;
             if (n.matches && n.matches(FOOTER_SELECTOR)) continue;
             if (n.matches && n.matches(KEEP_VISIBLE_SELECTOR)) continue;
+            /* 仍在跑的后台面板是常驻块（classifyChildren 归 keep + tail），不算「未收编」。 */
+            if (isLiveBgPanel(n)) continue;
             if (isInteractiveCard(n)) continue;
             if (n.matches && n.matches(AGENT_SELECTOR) && hasInteractiveCardInside(n)) continue;
             /* 空正文壳是流式指针（rAF 尚未落盘），不算迟到内容：给它标 process
@@ -2692,6 +2714,8 @@
         /* Part 2 整轮折叠（原 GourdTurnCompact 出口面，键名不变） */
         PROCESS_SELECTOR: PROCESS_SELECTOR,
         KEEP_VISIBLE_SELECTOR: KEEP_VISIBLE_SELECTOR,
+        BG_PANEL_LIVE_SELECTOR: BG_PANEL_LIVE_SELECTOR,
+        isLiveBgPanel: isLiveBgPanel,
         classifyChildren: classifyChildren,
         buildSummary: buildSummary,
         summaryText: summaryText,

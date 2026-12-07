@@ -1064,6 +1064,7 @@
     "wait_tip_7": "Je cherche la meilleure réponse pour toi…",
     "bg_task_bash": "Commande en arrière-plan",
     "bg_task_running_count": "{n} tâche(s) en arrière-plan en cours",
+    "bg_task_still_running": "Des tâches en arrière-plan sont encore en cours",
     "bg_task_all_done": "Tâches en arrière-plan terminées",
     "bg_task_elapsed_running": "En cours depuis {dur}",
     "bg_task_elapsed_done": "Terminé",
