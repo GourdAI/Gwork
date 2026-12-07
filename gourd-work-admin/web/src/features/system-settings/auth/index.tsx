@@ -61,6 +61,7 @@ const defaultAuthSettings: AuthSettings = {
   WeChatServerToken: '',
   WeChatAccountQRCodeImageURL: '',
   TurnstileCheckEnabled: false,
+  CaptchaProvider: 'slider',
   TurnstileSiteKey: '',
   TurnstileSecretKey: '',
   'passkey.enabled': false,

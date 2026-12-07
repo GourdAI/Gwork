@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/slidercaptcha"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -326,10 +327,23 @@ func Register(c *gin.Context) {
 		common.SysLog(common.LogText("failed to ensure initial token for user %d: %s", insertedUser.Id, err.Error()))
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	// 【注册即登录的人机校验衔接】桌面端 / 移动端注册成功后会自动用同一组凭据
+	// 调 POST /api/user/login，而登录路由挂了 CaptchaCheck。滑块模式下没有
+	// 一次性 captcha_ticket，这次自动登录必然被 CAPTCHA_REQUIRED 拒绝 —— 用户
+	// 看到的是「注册成功却登不进」。因此在这里签发一张短寿命（60s）、绑 IP、
+	// 一次性的票据随成功响应下发；web 端注册后跳登录页（用户手动过滑块），
+	// 拿到也无害（一次性 + 短 TTL + 绑 IP）。
+	// 签发失败不能影响注册本身（账号已建好），拿不到就照旧只回 success:true。
+	response := gin.H{
 		"success": true,
 		"message": "",
-	})
+	}
+	if common.SliderCaptchaEnabled() {
+		if ticket := slidercaptcha.IssueRegisterLoginTicket(c.ClientIP()); ticket != "" {
+			response["captcha_ticket"] = ticket
+		}
+	}
+	c.JSON(http.StatusOK, response)
 	return
 }
 

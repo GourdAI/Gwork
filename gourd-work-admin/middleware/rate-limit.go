@@ -107,6 +107,17 @@ func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, du
 	return allowedValue == 1, count, ttlSeconds, nil
 }
 
+// FixedWindowTake 对外暴露 Redis 固定窗口计数（Lua 原子），供 controller 层的
+// 独立限流使用。Redis 未启用或故障时返回 err，调用方自行回退内存限流。
+// 多实例部署下各节点共享同一计数器，避免单机内存计数被 N 倍放大。
+func FixedWindowTake(ctx context.Context, mark, key string, maxRequestNum int, duration int64) (bool, int64, error) {
+	if !common.RedisEnabled || common.RDB == nil {
+		return false, 0, errors.New("redis rate limit unavailable")
+	}
+	allowed, _, ttl, err := redisFixedWindowTake(ctx, redisIPRateLimitKey(mark, key), maxRequestNum, duration)
+	return allowed, ttl, err
+}
+
 func redisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
 	allowed, _, ttlSeconds, err := redisFixedWindowTake(
 		c.Request.Context(),

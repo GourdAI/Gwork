@@ -18,6 +18,15 @@ import (
 	"gorm.io/gorm"
 )
 
+// captchaProviderExplicit 记录 CaptchaProvider 是否已由显式配置写入（DB 行 / 后台保存）。
+//
+// 【为什么需要它】LoadOptionsFromDatabase 按 DB 返回顺序逐行应用配置，没有排序；
+// 旧库同时存着兼容键 TurnstileCheckEnabled 和管理员显式选择的 CaptchaProvider 时，
+// 谁后到谁赢，重启后可能静默翻成人机校验的另一种模式。显式选择必须永远优先。
+// 只能由 updateOptionMap 在同一把写锁内读写，故用 sync/atomic 不必要，普通 bool 即可
+// （写入路径均持 OptionMapRWMutex 写锁）。
+var captchaProviderExplicit bool
+
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
@@ -47,6 +56,7 @@ func InitOptionMap() {
 	common.OptionMap["TelegramOAuthEnabled"] = strconv.FormatBool(common.TelegramOAuthEnabled)
 	common.OptionMap["WeChatAuthEnabled"] = strconv.FormatBool(common.WeChatAuthEnabled)
 	common.OptionMap["TurnstileCheckEnabled"] = strconv.FormatBool(common.TurnstileCheckEnabled)
+	common.OptionMap["CaptchaProvider"] = common.CaptchaProvider
 	common.OptionMap["RegisterEnabled"] = strconv.FormatBool(common.RegisterEnabled)
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
@@ -434,7 +444,21 @@ func updateOptionMap(key string, value string) (err error) {
 		case "TelegramOAuthEnabled":
 			common.TelegramOAuthEnabled = boolValue
 		case "TurnstileCheckEnabled":
-			common.TurnstileCheckEnabled = boolValue
+			// 兼容旧开关：true → turnstile；false 且当前为 turnstile → 关闭（不覆盖 slider）
+			//
+			// 【codereview 修复·加载顺序不确定】LoadOptionsFromDatabase 按 DB 返回顺序
+			// 逐行 updateOptionMap，没有排序。旧库同时存着 TurnstileCheckEnabled（兼容键）
+			// 和 CaptchaProvider（管理员显式选择）两行时，谁后到谁赢 —— 管理员明明选了
+			// slider，一次重启就可能被旧兼容键翻成 turnstile（或反之），且没有任何日志。
+			// 这里用显式标记记录「CaptchaProvider 已由显式配置写入」，兼容键此后让位。
+			if captchaProviderExplicit {
+				break
+			}
+			if boolValue {
+				common.SetCaptchaProvider(common.CaptchaProviderTurnstile)
+			} else if common.CaptchaProvider == common.CaptchaProviderTurnstile {
+				common.SetCaptchaProvider(common.CaptchaProviderClose)
+			}
 		case "RegisterEnabled":
 			common.RegisterEnabled = boolValue
 		case "EmailDomainRestrictionEnabled":
@@ -645,6 +669,11 @@ func updateOptionMap(key string, value string) (err error) {
 		common.TurnstileSiteKey = value
 	case "TurnstileSecretKey":
 		common.TurnstileSecretKey = value
+	case "CaptchaProvider":
+		common.SetCaptchaProvider(value)
+		// 显式配置已落地：此后旧兼容键 TurnstileCheckEnabled 不得再覆盖它
+		// （见该分支注释里的加载顺序问题）
+		captchaProviderExplicit = true
 	case "QuotaForNewUser":
 		common.QuotaForNewUser, _ = strconv.Atoi(value)
 	case "QuotaForInviter":

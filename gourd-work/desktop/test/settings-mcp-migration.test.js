@@ -14,12 +14,11 @@ const path = require('node:path');
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
 const UI = path.join(REPO, 'gourd-work', 'desktop', 'ui');
-const STATIC = path.join(REPO, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static');
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：原 'static' 变体随旧壳删除而移除。
 const read = p => fs.readFileSync(p, 'utf8');
 
 const VARIANTS = [
-  { tag: 'desktop', base: UI },
-  { tag: 'static', base: STATIC },
+  { tag: 'desktop', base: UI }
 ];
 
 test('① 设置页不再留存 MCP / 接口配置的任何入口或内容', () => {
@@ -71,8 +70,4 @@ test('④ 配置模块与后端 API 全部保留（只换入口，不换能力�
   assert.match(mod, /\.route\("\/web\/settings\/openapi\//, '后端 /web/settings/openapi/* 路由必须注册');
 });
 
-test('⑤ Java static 镜像的 LSP tab 不得被误删', () => {
-  const s = read(path.join(STATIC, 'settings.html'));
-  assert.match(s, /data-tab="lsp"/, 'static 侧 LSP tab 是独立能力，迁移时不得连带删除');
-  assert.match(s, /id="lspServerList"/);
-});
+/* ⑤「Java static 镜像的 LSP tab 不得被误删」随 gourdai-java 删除而移除。 */

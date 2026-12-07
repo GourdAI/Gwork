@@ -23,10 +23,9 @@ const path   = require('node:path');
 const desktop   = path.resolve(__dirname, '..');
 const STREAM_SRC = fs.readFileSync(
     path.join(desktop, 'ui', 'js', 'app-streaming.js'), 'utf8');
-const MIRROR_SRC = fs.readFileSync(
-    path.join(__dirname, '..', '..', '..', 'gourdai-java',
-              'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js',
-              'app-streaming.js'), 'utf8');
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：原 Java static 镜像源 MIRROR_SRC 与「4-6. Java 镜像三处同口径」三条 [java]
+// 用例随旧壳删除而移除；desktop 侧同名断言已完整覆盖 sendMessage /
+// sendCommandSilent / sendWithFormDataGrouped 三条路径。
 
 /* ── helper：截取指定函数体（花括号配平） ── */
 function extractFn(src, anchor) {
@@ -93,29 +92,7 @@ test('[desktop] sendWithFormDataGrouped：settleSteerTurnBoundary 在 resetStrea
         'sendWithFormDataGrouped [desktop]');
 });
 
-/* ════════════════════════════════════════════════════════════════
-   4-6. Java 镜像三处同口径
-   ════════════════════════════════════════════════════════════════ */
-/* 4-6. Java 镜像三处同口径（sendMessage / sendCommandSilent 与 desktop 同样改为经统一入口） */
-test('[java] sendMessage：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
-    const body = extractFn(MIRROR_SRC, 'function sendMessage(');
-    assertViaGrouped(body, /sendWithFormData\(sess,/, 'sendMessage [java]');
-    assert.ok(body.indexOf('settleSteerTurnBoundary') >= 0, 'sendMessage [java]：settleSteerTurnBoundary 必须保留');
-});
-
-test('[java] sendCommandSilent：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
-    const body = extractFn(MIRROR_SRC, 'function sendCommandSilent(');
-    assertViaGrouped(body, /sendWithFormDataGrouped\(sess,/, 'sendCommandSilent [java]');
-    assert.ok(body.indexOf('settleSteerTurnBoundary') >= 0, 'sendCommandSilent [java]：settleSteerTurnBoundary 必须保留');
-});
-
-test('[java] sendWithFormDataGrouped：settleSteerTurnBoundary 在 resetStreamState 之前', () => {
-    const body = extractFn(MIRROR_SRC, 'function sendWithFormDataGrouped(');
-    assertBefore(body,
-        'settleSteerTurnBoundary',
-        'resetStreamState(sess)',
-        'sendWithFormDataGrouped [java]');
-});
+/* 4-6. Java 镜像三处同口径 —— 已随 gourdai-java 删除移除（desktop 侧 1-3 已覆盖同名三路径） */
 
 /* ════════════════════════════════════════════════════════════════
    7. 变异护栏：删除 settleSteerTurnBoundary 调用后断言必然 FAIL

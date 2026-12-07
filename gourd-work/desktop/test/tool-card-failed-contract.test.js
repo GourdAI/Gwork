@@ -27,11 +27,9 @@ const path = require('node:path');
  * __dirname = <repo>/gourd-work/desktop/test
  *   ../                     -> gourd-work/desktop
  *   ../../                  -> gourd-work
- *   ../../../               -> <repo>  (gourdai-java 在此层)
- * 前端唯一源是 gourd-work/desktop/ui；Java 侧 static 为入库的历史镜像。
- * 根级 gourd-ai-tauri/ui 是 7370119 已删除、.gitignore 忽略的构建期拷贝残骸，
- * CI checkout 后不存在，绝不作为第三份镜像锁进契约。
- * 两条相对路径均已按仓库实际层级核对。
+ *   ../../../               -> <repo>
+ * 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源（Java static 镜像与根级 gourd-ai-tauri/ui 构建残骸均已不存在），
+ * 契约收敛为单源；相对路径已按仓库实际层级核对。
  */
 const MIRRORS = [
     {
@@ -39,12 +37,6 @@ const MIRRORS = [
         streamName: 'gourd-work/desktop/ui/js/app-streaming.js',
         msg: path.resolve(__dirname, '../ui/js/app-message.js'),
         stream: path.resolve(__dirname, '../ui/js/app-streaming.js')
-    },
-    {
-        name: 'gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-message.js',
-        streamName: 'gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-streaming.js',
-        msg: path.resolve(__dirname, '../../../gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-message.js'),
-        stream: path.resolve(__dirname, '../../../gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-streaming.js')
     }
 ];
 

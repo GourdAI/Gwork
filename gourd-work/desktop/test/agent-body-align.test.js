@@ -19,10 +19,9 @@ const fs = require('fs');
 const path = require('path');
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
-const MIRRORS = [
-    path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'),
-    path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
-];
+/* 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源（原双镜像参数化收敛为单源）。
+ * 镜像一致性契约随之废止；保留读源能力供各单源断言使用。 */
+const ONLY = [path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css')];
 
 const SEL_BODY = '.msg-row.assistant .msg-bubble > .agent-card > .agent-card-body';
 const SEL_SUMMARY = '.msg-row.assistant .msg-bubble > .agent-card > .agent-card-body > .agent-result-summary';
@@ -89,7 +88,7 @@ function loadRules(rel) {
 const num = (v) => v == null ? null : parseFloat(v);
 
 test('★ 卡体缩进：两份镜像最终生效 padding-left 均为 26px，且不被注释/后发覆盖/@media 架空', () => {
-    for (const rel of MIRRORS) {
+    for (const rel of ONLY) {
         const rules = loadRules(rel);
         const v = lastDecl(rules, SEL_BODY, 'padding-left');
         assert.ok(v, rel + ' 未解析到卡体 padding-left 生效规则（注释化/塞进 @media 都会在此暴露）');
@@ -99,7 +98,7 @@ test('★ 卡体缩进：两份镜像最终生效 padding-left 均为 26px，且
 });
 
 test('★ 分列：外部正文仍为 10px，卡内 26px 与之相差 16px（不得靠改外部列来"对齐"）', () => {
-    for (const rel of MIRRORS) {
+    for (const rel of ONLY) {
         const rules = loadRules(rel);
         const outer = lastDecl(rules, SEL_OUTER, 'padding-left');
         const body = lastDecl(rules, SEL_BODY, 'padding-left');
@@ -116,7 +115,7 @@ test('★ 分列：外部正文仍为 10px，卡内 26px 与之相差 16px（不
 });
 
 test('★ 结果摘要：归零自身左内边距的生效规则存在；不再写恒真的字符串护栏', () => {
-    for (const rel of MIRRORS) {
+    for (const rel of ONLY) {
         const rules = loadRules(rel);
         const v = lastDecl(rules, SEL_SUMMARY, 'padding-left');
         assert.ok(v, rel + ' 未解析到结果摘要 padding-left 生效规则');
@@ -125,7 +124,7 @@ test('★ 结果摘要：归零自身左内边距的生效规则存在；不再�
 });
 
 test('★ 禁止装饰回潮/死规则：基于解析后的声明检查（旧版两条 !includes 恒真，从不触发）', () => {
-    for (const rel of MIRRORS) {
+    for (const rel of ONLY) {
         const rules = loadRules(rel);
         // 卡体规则内不得再出现 border-left 引导线（⑯ 已按用户要求抹平智能体卡装饰）
         for (const r of rules) {
@@ -141,11 +140,8 @@ test('★ 禁止装饰回潮/死规则：基于解析后的声明检查（旧版
     }
 });
 
-test('★ 两份镜像 app.css 仍严格一致（单侧修复会被同步冲掉）', () => {
-    const a = fs.readFileSync(path.join(REPO, MIRRORS[0]), 'utf8');
-    const b = fs.readFileSync(path.join(REPO, MIRRORS[1]), 'utf8');
-    assert.equal(a, b, '两份 app.css 镜像必须逐字一致');
-});
+/* 镜像一致性契约已废止：原「两份 app.css 逐字一致」断言随 gourdai-java 删除而移除。
+ * 单源下不存在另一侧镜像，无需（也无法）比对。 */
 
 test('★ 解析器自检：能识别注释化、后发覆盖、@media 空转（防止护栏自身退化成字符串断言）', () => {
     const probe = [
@@ -160,3 +156,4 @@ test('★ 解析器自检：能识别注释化、后发覆盖、@media 空转（
     assert.equal(num(lastDecl(r, '.y', 'padding-left')), 10, '@media 内的规则不计，后发 10px 覆盖须胜出');
     assert.equal(num(lastDecl(r, '.z', 'padding-left')), 26, 'content 里的花括号不得破坏分块');
 });
+

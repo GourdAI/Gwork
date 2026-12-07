@@ -29,15 +29,10 @@ const { spawnSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..', '..', '..');
 
-/* 四份 app.css 副本。注意 tauri 那份被 gourdai-java/gourd-ai-tauri/.gitignore 的
-   `/ui/` 忽略（构建期由 frontendDist 直接内联），CI checkout 后不存在 —— 与
-   tool-args-basis-contract.test.js 不同口径：那份把它列为必检项，这里对「不存在则跳过」
-   做显式区分，避免 CI 上整份测试因缺文件而红。 */
+/* 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：原 Java static / target/classes / gourd-ai-tauri/ui 三份 app.css 副本随旧壳
+   删除而移除，COPIES 收敛为单源（保留 required/abs 字段形状，调用点零改动）。 */
 const COPIES = [
-    { rel: path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'), required: true },
-    { rel: path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css'), required: true },
-    { rel: path.join('gourdai-java', 'gourd-ai-agent', 'target', 'classes', 'static', 'css', 'app.css'), required: false },
-    { rel: path.join('gourdai-java', 'gourd-ai-tauri', 'ui', 'css', 'app.css'), required: false },
+    { rel: path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'), required: true }
 ].map(c => ({ ...c, abs: path.join(ROOT, c.rel) }));
 
 /** 剥离 CSS 注释。注释里的 `scrollbar-width: thin` 是事故记录，不是声明，

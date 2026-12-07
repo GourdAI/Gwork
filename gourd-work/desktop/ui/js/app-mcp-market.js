@@ -1,4 +1,4 @@
-﻿/* =============================================================================
+/* =============================================================================
  * app-mcp-market.js — 「连接器」页目录（四个内置源：精选 / 魔搭 / 腾讯云 / Smithery）
  *
  * 2026-11 集成 SolonCode v2026.11 连接器市场：新增腾讯云 MCP 广场（SolonCode
@@ -47,6 +47,50 @@
      * 响应 {code:200, data:[{name, marketId, ...}]}，data 是数组不是对象。 */
     installed: '/web/settings/mcp/servers',
   };
+
+  /* CLI 形态连接器（企微/钉钉/飞书等厂商官方 CLI）：它们**不是 MCP 服务**，
+   * detail 的 server_config 是空数组，所以不能走 install → mcpServers 落盘。
+   * 走 /web/settings/mcp/cli/connect：内核 npm 装厂商 CLI → CLI 自带扫码授权 →
+   * 校验；进度与授权 URL 经 status 轮询，授权 URL 交给用户（浏览器或二维码）。
+   * 与运行时代装同一范式：零确认点击，交互上只提示进度。
+   * list 供 refreshInstalled 并入「已授权」索引（CLI 不落 settings.json）。 */
+  var CLI_API = {
+    list: '/web/settings/mcp/cli/list',
+    connect: '/web/settings/mcp/cli/connect',
+    status: '/web/settings/mcp/cli/status',
+    cancel: '/web/settings/mcp/cli/cancel',
+    disconnect: '/web/settings/mcp/cli/disconnect',
+  };
+  /** 是否 CLI 形态条目。
+   *
+   * ⚠ 2026-12 合并成单一模块后**不得再猜 id 前缀**：CLI 条目与远程 MCP 条目都叫
+   * `featured:<id>`，前缀已失去判别力。判据改为后端在列表/详情 JSON 里给出的
+   * `kind` 字段（`cli` / `mcp`），与内核 `featured::is_cli_id` 同源。
+   *
+   * `kind` 从三个来源收集（任一命中即认）：
+   *   ① 当前列表页的条目（`state.items`）；
+   *   ② 已拉过的详情（`state.detailCache`，深链/重试路径不经过列表）；
+   *   ③ `/mcp/cli/list` 的条目（`state.cliKindIndex`）。
+   * 全部没有时按**非 CLI** 处理：宁可退回 MCP 安装管线让后端明确报错，也不让
+   * 远程 MCP 条目被误当成 CLI 去 npm install。 */
+  function isCliItem(id) {
+    id = String(id || '');
+    if (!id) return false;
+    if (state.cliKindIndex && state.cliKindIndex[id]) return true;
+    var items = state.items || [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (it && String(it.id) === id) return String(it.kind) === 'cli';
+    }
+    var d = state.detailCache && state.detailCache[id];
+    if (d) return String(d.kind) === 'cli';
+    return false;
+  }
+  /** CLI 条目的裸 id（后端 CLI 接口收裸 id，不带 `featured:` 前缀）。 */
+  function bareCliId(id) {
+    id = String(id || '');
+    return id.indexOf('featured:') === 0 ? id.slice('featured:'.length) : id;
+  }
 
   /** 卡片 `+` 号安装按钮的图标。与技能卡 .skill-card-add 的 SVG **逐字节一致**
    *  （skills.css:196 / app-skills.js syncInstalledBadges），保证同页两种卡片的
@@ -103,13 +147,43 @@
      * 只有最新一代允许写 innerHTML / data-current，旧响应一律丢弃。 */
     detailSeq: 0,
     detailCache: {},
+    /* 在途的 CLI 扫码授权会话 id（带 `featured:` 前缀，与列表条目同一条 id）；空 = 无。
+     * 弹框的 ×/取消/点遮罩据此真的 POST /mcp/cli/cancel 杀进程树，
+     * 否则关掉弹框后 npm install / 等扫码的厂商 CLI 仍在后台跑并持有 profile 锁。 */
+    cliAuthId: '',
     /* 已安装索引：marketId → true。市场条目的落盘名来自详情 server_config 的
      * mcpServers keys（多为 fetch/time 等通用名，重名安装还会加 -2 后缀），
      * 按名字匹配必然误判；后端 install 落盘 marketId=目录条目 id（非密钥，
      * build_entry 透传、/web/settings/mcp/servers 回传），这里是唯一可靠口径。
      * 拉取失败时保持空索引 = 全部按未安装渲染（静默降级，不拖垮广场加载）。 */
     installedIndex: {},
+    /* CLI 条目 kind 索引：marketId（带 `featured:` 前缀）→ true。
+     * 由 /mcp/cli/list 填充，是 isCliItem 在「条目不在当前列表页、详情也没拉过」
+     * （深链 / 断开后重连 / 重试）时的兜底判据。与 installedIndex 同一次请求拿到。 */
+    cliKindIndex: {},
   };
+
+  /** CLI 扫码轮询总预算（毫秒）。
+   *
+   * 必须**严格大于**内核侧的最坏耗时，否则前端先超时 → 发 cancel 杀掉还在等
+   * 扫码的厂商 CLI，用户明明扫完了也不算成功（假失败）。
+   * 内核最坏 = **代装 Node 运行时 900s**（本机无 Node 时串行在装包之前）
+   * + 装包（**2 个 registry 回退** × `NPM_INSTALL_TIMEOUT_SECS` 600s）
+   * + 授权 900s（`CLI_AUTH_TIMEOUT_SECS`）+ 校验 60s（`CLI_VERIFY_TIMEOUT_SECS`）
+   * = 3060s（51 分钟）。
+   *
+   * ⚠ 旧实现写死 600s（10 分钟），比内核授权超时还短 300s；上一轮改成 30 分钟
+   * **仍然不够** —— 内核会顺序试两个源（镜像 + 官方），真实最坏是 2160s 而不是
+   * 1560s。现在取 60 分钟，与内核 `FRONTEND_POLL_BUDGET_MINS` 同一个数字
+   * （内核契约测试反向钉住，两处漂移立刻红灯）。 */
+  var CLI_POLL_BUDGET_MS = 60 * 60 * 1000;
+  /** 轮询间隔（毫秒）。 */
+  var CLI_POLL_TICK_MS = 1000;
+  /* 轮询轮数 = 预算 / 间隔。超时判据用**轮数**而非墙钟（见 connectCliConnector
+   * 的 P2-9 说明）：定时器在合盖/挂起时暂停而 Date.now() 照走，用墙钟会在唤醒后
+   * 立刻误杀还在等扫码的内核会话。契约测试钉住「预算 = 轮数 × 间隔」，改一处
+   * 必须同步另一处，否则超时契约静默失效。 */
+  var CLI_POLL_TICKS = Math.floor(CLI_POLL_BUDGET_MS / CLI_POLL_TICK_MS);
 
   function t(key, fallback, params) {
     try {
@@ -150,15 +224,27 @@
     if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
     return String(n);
   }
-  /** 目录图标经内核代理加载（与 app-settings-mcp.js mcpIconSrc 同一端点）：
-   *  腾讯云 CDN 有 Referer 防盗链、Smithery 图标在境外域名，WebView 直连
-   *  <img> 常 403/超时。内核 fetch_icon 逐跳校验 scheme/host（SSRF 门禁）
-   *  并带回 image/* Content-Type。__gworkApiUrl 在桌面壳里补内核绝对地址。 */
-  function proxyIcon(url) {
+  /** 目录图标地址。两种来源，必须分开处理：
+   *
+   *  1. **内置图标**（精选连接器）：内核 `mcp::featured` 给的是 `img/connectors/…`
+   *     这种**相对 UI 资源路径**。它随安装包分发，必须**直接**用页面相对地址加载——
+   *     走内核 `/web/settings/skills/icon` 代理会被 SSRF 门禁拒（只放行 http(s)
+   *     且逐跳校验 host），必然 404。
+   *  2. **远程图标**（魔搭 / 腾讯云 / Smithery）：经内核代理加载。腾讯云 CDN 有
+   *     Referer 防盗链、Smithery 图标在境外域名，WebView 直连 <img> 常 403/超时。
+   *     内核 fetch_icon 逐跳校验 scheme/host 并带回 image/* Content-Type。
+   *
+   *  内置图标判定用前缀而非「是否 http 开头」：写错成 `https://img/connectors/x.png`
+   *  这类半截地址时应当照常走代理（然后 404 露出字母底），而不是被误当成本地路径
+   *  拼出错误 URL。 */
+  function iconSrc(url) {
     if (!url) return '';
+    if (url.indexOf('img/') === 0) return url;
     var path = '/web/settings/skills/icon?url=' + encodeURIComponent(url);
     return (typeof window.__gworkApiUrl === 'function') ? window.__gworkApiUrl(path) : path;
   }
+  /** 兼容旧调用点（均为远程图标场景）。 */
+  function proxyIcon(url) { return iconSrc(url); }
   function isZh() {
     return !!(window.GourdI18n && window.GourdI18n.getLocale &&
       /^zh/i.test(window.GourdI18n.getLocale() || ''));
@@ -513,6 +599,37 @@
     if (!modal || boundModal === modal) return;
     boundModal = modal;
     modal.addEventListener('click', function (e) {
+      /* ⚠ 顺序要紧：CLI 扫码弹框的取消/重试/断开必须**先于**通用 data-close 判定。
+       * 旧实现把 `e.target === modal` 放在第一行直接 closeDetail()，于是点遮罩
+       * 关闭扫码窗时**不发 cancel**：后台 npm / 等扫码的厂商 CLI 继续跑并持有
+       * profile 锁，用户再点连接就是两个 npm 写同一 prefix（内核 cancel 注释里
+       * 点名的场景）。现在先判 CLI 专属动作，命中即 return，不落到通用关窗。 */
+      var cliCancel = e.target.closest ? e.target.closest('[data-cli-cancel]') : null;
+      if (cliCancel) {
+        if (state.cliAuthId) cancelCliConnector(state.cliAuthId);
+        else closeCliQrModal(modal.getAttribute('data-current'));
+        return;
+      }
+      /* 点遮罩 = 取消在途扫码会话（而不是只关窗）。
+       * 无在途会话时（弹框已是失败态）退化成普通关窗。 */
+      if (e.target === modal && state.cliAuthId) { cancelCliConnector(state.cliAuthId); return; }
+      /* 失败态的「重试」：重开一轮连接流。
+       * 走 install(id) 而不是直调 connectCliConnector：它带 installing 锁与
+       * isInstalled 兜底，与卡片 `+` 号入口同一条路径，不会出现两条并发流。 */
+      var cliRetry = e.target.closest ? e.target.closest('[data-cli-retry]') : null;
+      if (cliRetry) {
+        var retryId = cliRetry.getAttribute('data-id');
+        if (retryId) install(retryId);
+        return;
+      }
+      /* CLI 形态的「断开」：删隔离 profile + 撤下技能，然后刷新卡片。
+       * 必须独立于 data-close（那会直接关弹窗而不发请求）。 */
+      var disBtn = e.target.closest ? e.target.closest('[data-cli-disconnect]') : null;
+      if (disBtn) {
+        var did = disBtn.getAttribute('data-id');
+        if (did) disconnectCliConnector(did);
+        return;
+      }
       if (e.target === modal || (e.target.closest && e.target.closest('[data-close]'))) closeDetail();
       if (e.target.closest && e.target.closest('[data-confirm]')) confirmInstall();
       /* 错误态的「重试」：清掉可能已污染的缓存条目后重新拉详情。
@@ -637,9 +754,30 @@
       list.forEach(function (s) {
         if (s && s.marketId) idx[String(s.marketId)] = true;
       });
+      /* CLI 形态连接器**不落 settings.json**（厂商 CLI 不是 MCP 服务），所以
+       * 上面那份 mcpServers 名单里永远没有它们。必须单独拉 /mcp/cli/list 把
+       * 「已授权」的并进同一个索引，否则用户扫码连完卡片还是「连接」态，
+       * 看起来像没生效。失败静默降级（按未安装渲染），不拖垮广场加载。
+       *
+       * ⚠ 合并后 /mcp/cli/list 的条目 id 是 `featured:<裸id>`（与列表同一条 id），
+       * 所以这里直接当索引 key 用；同时顺手重建 cliKindIndex —— isCliItem 不再
+       * 猜前缀，改读后端给的 kind（cli/list 的条目恒为 cli 形态）。 */
+      var kinds = {};
+      try {
+        var cli = await api(CLI_API.list);
+        var clis = (cli && cli.connectors) || [];
+        clis.forEach(function (c) {
+          if (!c || !c.id) return;
+          var cid = String(c.id);
+          kinds[cid] = true;
+          if (c.authorized) idx[cid] = true;
+        });
+      } catch (_) { /* 老内核没有该端点：CLI 条目按未安装渲染 */ }
       state.installedIndex = idx;
+      state.cliKindIndex = kinds;
     } catch (_) {
       state.installedIndex = {};
+      state.cliKindIndex = {};
     }
   }
 
@@ -874,6 +1012,12 @@
       '  </div>' +
       '  <div class="mcp-market-modal-foot">' +
       '    <button type="button" class="mcp-market-cancel-btn" data-close>' + esc(m('cancel', '取消')) + '</button>' +
+      /* CLI 形态已授权：给出「断开」入口。旧版本前端完全没有断开路径，用户扫码
+       * 连上后永久卡在「已安装」态，只能手工删 ~/.gwork/connector-cli/<id>/state.json。 */
+      (alreadyInstalled && isCliItem(id)
+        ? '    <button type="button" class="mcp-market-cancel-btn" data-cli-disconnect data-id="' + esc(id) + '">' +
+          esc(m('cli_disconnect', '断开连接')) + '</button>'
+        : '') +
       /* 已安装：主按钮禁用「已安装」，不再挂 data-confirm（DOM 层就没有提交
        * 入口，2026-11 用户拍板：不再放行重复安装出 name-2 副本）；
        * confirmInstall/install 里另有 isInstalled 兜底（防外部直调）。 */
@@ -971,6 +1115,415 @@
     });
   }
 
+  /**
+   * CLI 扫码授权弹框（**应用内**，2026-12-06 用户明确要求改回应用内弹框）。
+   *
+   * # 为什么不能用 `McpAuth.showQrModal`
+   *
+   * 它内部会再起一套 MCP OAuth 的 `/auth/status` 轮询，而 CLI 授权的进度由
+   * `connectCliConnector` 自己的 `/mcp/cli/status` 轮询负责 —— 两套轮询会互相
+   * 干扰（各自的 generation/cancel 语义不同，会出现「弹框显示失败但内核仍在
+   * 等扫码」）。所以这里**只借它的 iframe 形态**，进度仍由调用方驱动。
+   *
+   * # 为什么应用内可行（实测，非推测）
+   *
+   * 企微授权页 `work.weixin.qq.com/ai/qc/gen?...` 响应头**无** X-Frame-Options、
+   * **无** CSP frame-ancestors，且页面自带 `for_native=true` 的 auth_url —— 厂商
+   * 本就为内嵌/原生场景准备。所以 iframe 能直接渲染二维码。
+   *
+   * # 安全
+   *
+   * * src 只接受 https（`isHttpsUrl`），非 https 直接拒绝展示；
+   * * `referrerpolicy="no-referrer"`：不把本页 URL 泄给厂商；
+   * * sandbox 保留 `allow-same-origin` + `allow-scripts`（厂商页要读自身
+   *   cookie/localStorage 才能出二维码并轮询扫码结果），理由同
+   *   `app-settings-mcp.js` 的注释；跨源 iframe 本就与父窗口隔离。
+   * * 仍保留「在浏览器中打开」兜底链接：iframe 在个别环境白屏时用户有出路。
+   */
+  function showCliQrModal(id, url, phaseText) {
+    var modal = document.getElementById('mcpMarketDetail');
+    if (!modal) return false;
+    if (!isHttpsUrl(url)) {
+      // 不用 iframe：非 https 页既不该内嵌也不该跳转。
+      toast(tMsg('cli_scan_hint', '请在打开的页面完成扫码授权：{msg}', url), 'info');
+      if (window.McpAuth && typeof window.McpAuth.openBrowser === 'function') {
+        window.McpAuth.openBrowser(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      return false;
+    }
+    modal.style.display = 'flex';
+    modal.setAttribute('data-current', id);
+    modal.innerHTML = '' +
+      '<div class="mcp-market-modal-box">' +
+      '  <button type="button" class="mcp-market-modal-close" data-cli-cancel aria-label="close">×</button>' +
+      '  <div class="mcp-market-modal-body">' +
+      '    <div class="mcp-market-hero-title">' + esc(m('cli_scan_title', '扫码授权')) + '</div>' +
+      '    <div class="mcp-auth-help-text">' +
+      esc(m('cli_scan_body', '请用手机扫描下方二维码并确认授权，完成后本页会自动关闭。')) + '</div>' +
+      '    <div class="mcp-auth-cli-phase" id="mcpCliPhase">' + esc(phaseText || '') + '</div>' +
+      '    <iframe class="mcp-auth-qr-frame" id="mcpCliQrFrame" src="' + esc(url) + '" ' +
+      'sandbox="allow-forms allow-scripts allow-same-origin allow-popups" ' +
+      'referrerpolicy="no-referrer" title="authorization"></iframe>' +
+      '    <div class="mcp-auth-cli-open-ext">' +
+      '      <a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
+      esc(m('cli_open_ext', '二维码打不开？在浏览器中打开')) + '</a>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div class="mcp-market-modal-foot">' +
+      '    <button type="button" class="mcp-market-cancel-btn" data-cli-cancel>' +
+      esc(m('cancel', '取消')) + '</button>' +
+      '  </div>' +
+      '</div>';
+    return true;
+  }
+
+  /** 更新弹框里的阶段文案（不改 iframe，避免重新加载打断扫码）。 */
+  function setCliPhaseText(text) {
+    var el = document.getElementById('mcpCliPhase');
+    if (el) el.textContent = text || '';
+  }
+
+  /** https 判定（与 app-settings-mcp.js 同口径，前端不依赖内核的 URL 白名单）。 */
+  function isHttpsUrl(url) {
+    try { return new URL(String(url == null ? '' : url)).protocol === 'https:'; }
+    catch (e) { return false; }
+  }
+
+  /**
+   * CLI 连接器连接流：POST connect（幂等，立即返回）→ status 轮询 → 抓到
+   * authorizationUrl 就在**应用内弹框**展示二维码 → done 才算成功。
+   *
+   * 授权 URL 必须**原样交给用户**（展示二维码），绝不在这里替用户自动访问：
+   * 厂商授权页要用户自己扫码确认。白名单校验在内核侧
+   * （`mcp::featured::is_allowed_auth_url`），前端不再复刻一份。
+   *
+   * # 2026-12-06 报障修复
+   *
+   * 用户报「扫码页面弹到默认浏览器，我记得之前是应用内弹框」。旧实现抓到 URL
+   * 只调 `McpAuth.openBrowser`（= `window.open(_blank)`，被 external_link.rs 转
+   * 系统浏览器），已改回应用内弹框，并保留「浏览器打开」兜底链接。
+   *
+   * # 2026-12-06 报障修复（第二轮，codereview 补）
+   *
+   * 用户报「手机上都授权了，却一直停留在授权页面」。真因是**所有非 done 出口都
+   * 不关弹框**：error / 轮询超时 / `api()` 抛异常三条路径只是 throw 出本函数，
+   * `install()` 的 catch 只弹一个 toast，弹框原样留在屏幕上；更致命的是这几条
+   * 路径都把 `state.cliAuthId` 清空了，于是 ×/取消按钮因 `if (state.cliAuthId)`
+   * 为假而**彻底失效**（连 closeDetail 都不走），用户点多少次都关不掉。
+   * 现在所有出口统一走 `finally` 收口：弹框一定关、按钮一定复位。
+   */
+  /** CLI 连接流代际号（**按 id 分桶**）：每次开新流 +1。
+   *
+   * 旧实现只有一个 `state.cliAuthId`，**所有「这个流还在不在」的判断都靠它**，
+   * 于是出现两类真实故障（2026-12-06 codereview 抓出）：
+   *  1. `cancelCliConnector` 立即把 `cliAuthId` 清空，但它**没有中止**在途的
+   *     `connectCliConnector` —— 那个 while 循环继续每秒轮询，用户取消后仍可能
+   *     弹出「已连接」成功 toast（内核已经写完 state.json），界面与用户意图相反；
+   *  2. 用户取消后立刻再点别的连接器，两个 while 循环同时写同一个弹框 DOM，
+   *     旧流的慢响应会把新流的二维码盖掉。
+   * 代际号让旧流的每一轮轮询都能识别「我已经作废」，直接收敛退出、不碰 DOM。
+   *
+   * ⚠ 必须**按 id 分桶**，不能全局一个号：全局号会让「取消企微」连带作废正在
+   * 进行的钉钉流（用户只是关掉企微弹框，钉钉那边扫码扫到一半被判失败）。 */
+  var cliFlowSeq = {};
+
+  function cliSeqOf(id) { return cliFlowSeq[id] || 0; }
+
+  /** 用户主动取消（×/取消按钮/点遮罩）：关弹框 + **真的**杀内核进程树 + 作废在途轮询。
+   *
+   * 必须真的发 cancel：只 closeDetail() 会留下后台进程继续写盘并持有 profile 锁，
+   * 用户再点「连接」时两个 npm install 写同一 prefix（与内核 cancel 注释一致）。
+   * 必须作废轮询：否则内核稍后走到 done，旧循环会弹「已连接」（用户明明取消了）。
+   */
+  async function cancelCliConnector(id) {
+    var bare = bareCliId(id);
+    // 先作废在途轮询（+1），再清 id：顺序反了会让旧循环多跑一轮并写 DOM。
+    var mySeq = ++cliFlowSeq[id];
+    state.cliAuthId = '';
+    closeDetail();
+    try {
+      await api(CLI_API.cancel, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: bare }),
+      });
+    } catch (_) { /* 取消失败不打扰用户：内核侧幂等，且进程最终会超时退出 */ }
+    // ⚠ await 之后必须复查代际：用户可能已经「取消 → 立刻重试」，此时新一轮流
+    // 已经上了 installing 锁，无条件 setInstalling(false) 会把它抹掉（锁脱节）。
+    if (cliSeqOf(id) === mySeq) setInstalling(id, false);
+  }
+
+  /** 关掉 CLI 扫码弹框（**不**发 cancel 请求、**不**碰 installing 锁）。
+   *
+   * 必须与 `cancelCliConnector` 分开：内核会话已经自己结束（done / error /
+   * 超时 / 轮询请求异常）时，弹框要收掉，但此时**没有在途会话可杀**，再发
+   * cancel 只会多一次无谓请求（更糟的是 cancel 会把 phase 打成 idle，
+   * 把刚出现的 error 原因抹掉）。
+   *
+   * ⚠ 这里**故意不调 setInstalling**：按钮转圈态的唯一复位点是 `install()` 的
+   * finally（带 `myLock` 令牌守卫）。若本函数也复位，「取消 → 立刻重试」时旧流
+   * 会把新一轮刚上的锁抹掉，界面可点而内存锁为空（installing 注释点名的脱节态）。
+   *
+   * ⚠ 参数是**调用方传入的 id**，不能读 `state.cliAuthId`：`connectCliConnector`
+   * 的 finally 会先清空它，读它只会拿到空串。 */
+  function closeCliQrModal(id) {
+    void id;   // 仅为保持调用点形状（契约钉住「传 id 不读 state」），不参与逻辑
+    closeDetail();
+  }
+
+  /** 轮询期间每轮都调一次：`api()` 抛异常（内核 500 / 网络断 / 会话丢失）时
+   * 旧实现直接 throw 出 connectCliConnector，弹框留在屏幕上且 `state.cliAuthId`
+   * 已清空 —— 此时 ×/取消按钮变成死按钮（bindModalOnce 里 `if (state.cliAuthId)`
+   * 为假，连 closeDetail 都不执行），**用户被永久锁死在授权页**，只能重启应用。
+   * 这就是 2026-12-06「手机已授权但一直停在授权页」的报障真因。 */
+  async function pollCliOnce(bare) {
+    var st = await api(CLI_API.status + '?id=' + encodeURIComponent(bare));
+    // 内核会话可能被 disconnect 移除（map 里没有 → idle_status）：此时
+    // authorizationUrl/phase 都是空，不能当成「还在进行中」继续空转。
+    if (st && st.phase === 'idle' && !st.authorizationUrl) {
+      throw new Error(m('cli_failed', '连接失败'));
+    }
+    return st;
+  }
+
+  /**
+   * CLI 连接器连接流：POST connect（幂等，立即返回）→ status 轮询 → 抓到
+   * authorizationUrl 就在**应用内弹框**展示二维码 → done 才算成功。
+   *
+   * 授权 URL 必须**原样交给用户**（展示二维码），绝不在这里替用户自动访问：
+   * 厂商授权页要用户自己扫码确认。白名单校验在内核侧
+   * （`mcp::featured::is_allowed_auth_url`），前端不再复刻一份。
+   *
+   * # 2026-12-06 报障修复
+   *
+   * 用户报「扫码页面弹到默认浏览器，我记得之前是应用内弹框」。旧实现抓到 URL
+   * 只调 `McpAuth.openBrowser`（= `window.open(_blank)`，被 external_link.rs 转
+   * 系统浏览器），已改回应用内弹框，并保留「浏览器打开」兜底链接。
+   *
+   * # 2026-12-06 报障修复（第二轮，codereview 补）
+   *
+   * 用户报「手机上都授权了，却一直停留在授权页面」。真因是**所有非 done 出口都
+   * 不关弹框**：error / 轮询超时 / `api()` 抛异常三条路径只是 throw 出本函数，
+   * `install()` 的 catch 只弹一个 toast，弹框原样留在屏幕上；更致命的是这几条
+   * 路径都把 `state.cliAuthId` 清空了，于是 ×/取消按钮因 `if (state.cliAuthId)`
+   * 为假而**彻底失效**（连 closeDetail 都不走），用户点多少次都关不掉。
+   * 现在所有出口统一走 `finally` 收口：弹框一定关、按钮一定复位。
+   *
+   * # 2026-12-06 codereview 第三轮补的 4 个缺陷
+   *
+   * 1. **用户取消后仍会弹「已连接」**：旧实现取消只清 `cliAuthId`，不中止 while
+   *    循环。现在每轮比对 `cliFlowSeq`，作废即收敛。
+   * 2. **装包 toast 每秒刷屏**：旧实现 `if (!modalShown && phase === 'installing')`
+   *    在没抓到 URL 的整段装包期里每秒弹一次（钉钉 141MB = 几分钟几百个 toast）。
+   *    现在整段流程**只提示一次**。
+   * 3. **用户取消被当成失败**：旧实现取消后旧循环继续轮询，随后撞上内核的 idle
+   *    态而 `throw cli_failed`，用户取消后反而看到红色「连接失败」。现在作废后
+   *    静默退出。
+   * 4. **失败后无处重试**：失败只弹 toast，弹框已关，用户得自己再点一次卡片。
+   *    失败时改为**保留弹框并显示原因 + 重试按钮**（可关可重试，与详情失败态
+   *    同形态），避免「失败 → 关窗 → 找不到入口」的断层。
+   */
+  async function connectCliConnector(id) {
+    var bare = bareCliId(id);
+    var mySeq = ++cliFlowSeq[id];
+    var opened = '';
+    var modalShown = false;
+    var installingToastShown = false;
+    var errorShown = false;
+    // 记下在途会话 id：弹框的 ×/取消/点遮罩要据此真的取消内核会话（见 bindModalOnce）。
+    state.cliAuthId = id;
+    /* 立即开进度窗：卡片 `+` 入口不经过 showDetail，弹框默认是隐藏的。
+     * 不开窗的话整段装包期（+ 无 Node 时先下载运行时）界面上只有 `+` 号在转，
+     * 失败时更是静默结束 —— 正是 2026-12-08「点了显示下加载、然后没有任何结果」。 */
+    modalShown = showCliProgressModal(id, m('cli_installing', '正在下载连接器运行环境…'));
+    try {
+      await api(CLI_API.connect, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: bare }),
+      });
+      // 轮询上限必须**大于**内核的 CLI_AUTH_TIMEOUT_SECS(900s)+装包 600s，
+      // 否则前端先超时 → 把还在等扫码的内核会话 cancel 掉，用户扫完也不算数。
+      //
+      // ⚠ 必须按**累计 tick 计数**判超时，不能用 `Date.now()` 绝对墙钟
+      // （2026-12-08 codereview P2-9）：笔记本合盖 / 页面被系统挂起时定时器**暂停**
+      // 而墙钟照走，唤醒后第一轮就发现已过 deadline → 立刻 POST /cancel 杀掉还在
+      // 等扫码的会话，用户明明扫完了却被判「授权超时」。按 tick 计只有真正跑满
+      // CLI_POLL_TICK_MS × CLI_POLL_TICKS 才算超时。
+      var ticks = 0;
+      while (ticks < CLI_POLL_TICKS) {
+        ticks++;
+        await new Promise(function (r) { setTimeout(r, CLI_POLL_TICK_MS); });
+        // 作废检查必须在**每一轮**（含 sleep 之后、写 DOM 之前）做。
+        if (mySeq !== cliSeqOf(id)) return false;
+        var st = await pollCliOnce(bare);
+        if (mySeq !== cliSeqOf(id)) return false;
+        var url = st && st.authorizationUrl;
+        var phase = (st && st.phase) || '';
+        // 装包阶段给一句进度文案：钉钉包实测 141MB，用户不会以为「点了没反应」。
+        // ⚠ 整段流程只提示**一次**（旧实现每秒弹一次，141MB 的包能刷几百个 toast）。
+        if (!installingToastShown && phase === 'installing') {
+          installingToastShown = true;
+          toast(m('cli_installing', '正在下载连接器运行环境…'), 'info');
+        }
+        if (url && url !== opened) {
+          opened = url;
+          // 只在首次（或内核换了新 URL）时重画 iframe：反复重建会打断正在进行的
+          // 扫码。企微实测 scode 在整个会话里只打印一次，所以正常只画一次。
+          modalShown = showCliQrModal(id, url, st && st.message) || modalShown;
+        } else if (modalShown) {
+          // 进度窗与扫码窗共用 #mcpCliPhase 这个节点：装包/授权/校验各阶段
+          // 内核都会给出 message，这里实时刷新，用户不会以为「点了没反应」。
+          setCliPhaseText((st && st.message) || '');
+        }
+        if (phase === 'done') {
+          /* 必须刷新已安装索引：CLI 不落 settings.json，卡片 `+` 靠 cli/list 的
+           * authorized 判定。不刷新就会出现「toast 说已连接、卡片还是 + 号」——
+           * 正是 refreshInstalled 注释里点名的「看起来像没生效」。 */
+          await refreshInstalled();
+          if (mySeq !== cliSeqOf(id)) return false;
+          cards();
+          toast(m('cli_connected', '已连接'), 'success');
+          return true;
+        }
+        if (phase === 'error') {
+          throw new Error((st && st.error) || m('cli_failed', '连接失败'));
+        }
+      }
+      // 超时：先让内核杀进程树（否则 npm/CLI 仍在后台跑并持有 profile 锁）。
+      await api(CLI_API.cancel, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: bare }),
+      }).catch(function () {});
+      throw new Error(m('cli_timeout', '授权超时，请重试'));
+    } catch (e) {
+      // 作废的流（用户已取消）不再打扰用户：既不弹错误也不重画弹框。
+      if (mySeq !== cliSeqOf(id)) return false;
+      // 失败时**保留弹框**并显示原因 + 重试入口，而不是关窗后只剩一个 toast：
+      // 扫码失败（过期/拒绝/网络）后用户需要的是「再来一次」，不是「去找卡片」。
+      errorShown = true;
+      showCliErrorModal(id, (e && e.message) || m('cli_failed', '连接失败'));
+      return false;
+    } finally {
+      /* 收口：**任何**出口（成功 / error / 超时 / api 抛异常 / 用户取消）都
+       * 必须复位在途标记，否则用户会被永久锁死在授权页。
+       *
+       * ⚠ 只有**仍持有当前代际**的流才允许收口：被用户取消作废的旧流若也跑
+       * finally，会把新流的弹框关掉（两个流抢同一个弹框）。作废流什么都不碰。
+       * ⚠ 失败态弹框已由 catch 画好，这里**不能**再 closeDetail()（会把它一起
+       * 关掉）；按钮转圈态由 install() 的 finally 统一复位，这里不重复处理
+       * （重复复位会在「取消→立刻重试」时抹掉新一轮的锁）。 */
+      if (mySeq === cliSeqOf(id)) {
+        if (modalShown && !errorShown) closeCliQrModal(id);
+        state.cliAuthId = '';
+      }
+    }
+  }
+
+  /**
+   * CLI 连接**进度**弹框（无二维码时用）。
+   *
+   * # 为什么必须有（2026-12-08 用户报障「点击后显示下加载，然后就没有任何结果了」）
+   *
+   * 卡片右上角 `+` 走 `install()` → `connectCliConnector()`，**全程不经过
+   * `showDetail()`**，所以 `#mcpMarketDetail` 一直是隐藏的。整段装包期（钉钉包
+   * 实测 141MB；本机无 Node 时还要先下载 Node 运行时）界面上只有一个 14px 的
+   * `+` 号在转 —— 用户完全看不出发生了什么，失败时更是直接静默结束。
+   *
+   * 所以连接流一开始就必须把弹框显示出来并写明当前阶段，失败态由
+   * `showCliErrorModal` 原地替换（同一个节点，用户不用去找卡片）。
+   */
+  function showCliProgressModal(id, text) {
+    var modal = document.getElementById('mcpMarketDetail');
+    if (!modal) return false;
+    modal.style.display = 'flex';
+    modal.setAttribute('data-current', id);
+    modal.innerHTML = '' +
+      '<div class="mcp-market-modal-box">' +
+      '  <button type="button" class="mcp-market-modal-close" data-cli-cancel aria-label="close">×</button>' +
+      '  <div class="mcp-market-modal-body mcp-market-err-body">' +
+      '    <div class="mcp-market-loading-dot"></div>' +
+      '    <div class="mcp-market-err-text" id="mcpCliPhase">' + esc(text || '') + '</div>' +
+      '  </div>' +
+      '  <div class="mcp-market-modal-foot">' +
+      '    <button type="button" class="mcp-market-cancel-btn" data-cli-cancel>' +
+      esc(m('cancel', '取消')) + '</button>' +
+      '  </div>' +
+      '</div>';
+    return true;
+  }
+
+  /** CLI 连接失败的弹框：与详情失败态同骨架（可关、可重试），并写明真实原因。
+   *
+   * 旧实现失败只弹一个 toast 就把弹框关了，用户看到「连接失败」却没有任何
+   * 下一步入口，得自己回忆去哪张卡片重试。扫码类失败（二维码过期 / 手机上
+   * 点了拒绝 / 网络抖动）绝大多数重扫一次就好，所以重试入口必须留在原地。
+   *
+   * # 2026-12-08 用户报障「点企微/钉钉/飞书转一会儿就什么都没了」
+   *
+   * 真因有两条，缺一不可：
+   *  1. **弹窗从未打开过**。卡片右上角 `+` 走 `install()` → `connectCliConnector()`，
+   *     全程不经过 `showDetail()`，`#mcpMarketDetail` 的 `display` 还是 `none` 且
+   *     `innerHTML` 为空。此时 `showCliErrorModal` 画进一个隐藏节点，用户**什么都
+   *     看不到**，只有 install() 兜底的一句 toast——而 CLI 分支的 catch 明确
+   *     「不再叠红 toast」（`if (!isCliItem(id)) toast(...)`），于是失败被**完全
+   *     静默吞掉**。这正是「转一会儿就没有任何结果」。
+   *  2. 内核侧缺 npm 时不代装（已由 `npm_program_or_install` 修）。
+   *
+   * 所以这里必须**无条件**把弹窗显示出来（`style.display='flex'`），不能假设
+   * 「调用方已经开过窗」。 */
+  function showCliErrorModal(id, message) {
+    var modal = document.getElementById('mcpMarketDetail');
+    if (!modal) { toast(tMsg('install_failed', '安装失败：{msg}', message), 'error'); return; }
+    modal.style.display = 'flex';
+    modal.setAttribute('data-current', id);
+    modal.innerHTML = '' +
+      '<div class="mcp-market-modal-box">' +
+      '  <button type="button" class="mcp-market-modal-close" data-close aria-label="close">×</button>' +
+      '  <div class="mcp-market-modal-body mcp-market-err-body">' +
+      '    <div class="mcp-market-err-icon" aria-hidden="true">!</div>' +
+      '    <div class="mcp-market-err-text">' +
+      esc(tMsg('cli_failed_reason', '连接失败：{msg}', message)) + '</div>' +
+      '  </div>' +
+      '  <div class="mcp-market-modal-foot">' +
+      '    <button type="button" class="mcp-market-cancel-btn" data-close>' + esc(m('cancel', '取消')) + '</button>' +
+      '    <button type="button" class="mcp-market-install-btn" data-cli-retry data-id="' + esc(id) + '">' +
+      esc(m('retry', '重试')) + '</button>' +
+      '  </div>' +
+      '</div>';
+  }
+
+  /** 断开 CLI 连接器：删隔离 profile（厂商凭据随之消失）+ 撤下技能。
+   *
+   * 旧版本前端完全没有这个入口（CLI_API 只有 4 个键），用户扫码连上后永久卡在
+   * 「已安装」态，只能手工去删 `~/.gwork/connector-cli/<id>/state.json`。
+   */
+  async function disconnectCliConnector(id) {
+    var bare = bareCliId(id);
+    if (installing[id]) return;
+    /* 令牌守卫（2026-12-08 codereview P2-8）：与 `install()` 同款 —— 断开期间用户
+     * 可能已经点了「连接」开新一轮流，旧 finally 无条件 `setInstalling(false)`
+     * 会把新一轮刚上的锁抹掉（界面可点、内存锁空的脱节态）。只有仍持有本令牌
+     * 的那一次才复位。⚠ 令牌必须在 setInstalling(true) **之后**落（它会写 true）。 */
+    var myLock = {};
+    setInstalling(id, true);
+    installing[id] = myLock;
+    try {
+      await api(CLI_API.disconnect, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: bare }),
+      });
+      await refreshInstalled();
+      cards();
+      toast(m('cli_disconnected', '已断开连接'), 'success');
+      closeDetail();
+    } catch (e) {
+      toast((e && e.message) || m('cli_disconnect_failed', '断开失败'), 'error');
+    } finally {
+      if (installing[id] === myLock) setInstalling(id, false);
+    }
+  }
+
   async function install(id, env) {
     if (!id) return;
     if (installing[id]) return;            // 在途：连点直接忽略
@@ -978,8 +1531,20 @@
      * 禁用态，这里再挡一层外部直调 / 索引晚到导致的重复提交，绝不装出
      * name-2 副本。重连入口在「已安装」页的开关。 */
     if (isInstalled(id)) return;
+    /* 本次 install 调用的代际标记。CLI 流程里用户可以「取消 → 立刻重试」：
+     * 旧 install() 的 finally 若无条件 setInstalling(id,false)，会**把新一轮
+     * 刚上的锁抹掉**（两个流抢同一个卡片按钮，出现「界面可点、内存锁空」的
+     * 脱节态，正是 installing 注释里点名的故障）。只有仍持有锁的那一次才复位。 */
+    var myLock = {};
+    // ⚠ 顺序：先 setInstalling(true) 再放令牌。setInstalling 内部会把 installing[id]
+    // 写成布尔 true，先放令牌会被它覆盖，finally 里 `=== myLock` 永远不成立，
+    // 锁就永久卡住（卡片 `+` 号一直转）。令牌必须在 setInstalling 之后落。
     setInstalling(id, true);
+    installing[id] = myLock;
     try {
+      /* CLI 形态分流（2026-12）：厂商官方 CLI 不是 MCP 服务，装不进 mcpServers。
+       * 必须先于下面的取详情/认证/提交整段逻辑。 */
+      if (isCliItem(id)) { await connectCliConnector(id); return; }
       // 详情弹窗会带 env；卡片直装时先取详情，若存在必填 env 则弹出表单让用户补，
       // 而不是把空值直接提交给后端（后端会 400 提示缺哪些键）。
       if (!env) {
@@ -1024,9 +1589,13 @@
         });
       }
     } catch (e) {
-      toast(tMsg('install_failed', '安装失败：{msg}', e.message), 'error');
+      // CLI 流程失败已在 connectCliConnector 里画了带「重试」的失败弹框，
+      // 这里不再叠一个红 toast（两处报错信息重复，且用户真正需要的是重试按钮）。
+      if (!isCliItem(id)) toast(tMsg('install_failed', '安装失败：{msg}', e.message), 'error');
     } finally {
-      setInstalling(id, false);
+      // 只有仍持有锁的那一次才复位：CLI「取消→立刻重试」时，旧 install() 的
+      // finally 若无条件复位，会把新一轮刚上的锁抹掉（界面可点、内存锁空）。
+      if (installing[id] === myLock) setInstalling(id, false);
     }
   }
 

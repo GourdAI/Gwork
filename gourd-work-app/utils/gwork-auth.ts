@@ -59,6 +59,9 @@ let session: GworkSession | null = null
 let sessionChain: Promise<any> = Promise.resolve()
 /** 注册能力（email_verification），默认必填；只有探测到显式 false 才放开 */
 let emailRequired: boolean = true
+/** 人机校验方式（与 /api/status.captcha_provider 同源）：只有显式 "slider" 才弹滑块。
+ * 未探测/探测失败按需要处理（与桌面端口径一致，宁可多弹一次）。 */
+let captchaSliderRequired: boolean = true
 let configProbedAt: number = 0
 /** 登录加密公钥缓存（5 分钟，与桌面端 / web 端一致） */
 let encKeyCache: { kid: string; publicKey: string; disabled: boolean; at: number } | null = null
@@ -198,10 +201,126 @@ export async function probeRegisterConfig(): Promise<boolean> {
 			emailRequired = data.email_verification as boolean
 			configProbedAt = now
 		}
+		// 人机校验：只有显式 "slider" 才弹滑块；turnstile 原生端无法嵌入（需浏览器 SDK），
+		// close/未知/缺字段 → 不弹，由后台决定是否放行（后台若开 turnstile 会拒绝并提示）。
+		// 仅在拿到合法 provider 时才更新：success:false / 空数据不覆盖上一次已知值。
+		const provider = data.captcha_provider
+		if (typeof provider === 'string' && provider.length > 0) {
+			captchaSliderRequired = (provider as string) === 'slider'
+		}
 	} catch (_) {
 		// 探测失败保持必填：线上后台已开启邮箱验证，降级会让用户漏填验证码
 	}
 	return emailRequired
+}
+
+/** 后台是否要求先过拼图滑块（captcha_provider == slider）。未探测/探测失败按需要处理。 */
+export function gworkCaptchaRequired(): boolean {
+	return captchaSliderRequired
+}
+
+/** 拼图滑块挑战（GET /api/captcha/slider 的 data）：答案坐标不下发。
+ * 图片 300×220 原图；tile_* 为裁剪切片的原图坐标/尺寸。 */
+export type GworkCaptchaChallenge = {
+	id: string
+	master_image: string
+	tile_image: string
+	tile_x: number
+	tile_y: number
+	tile_width: number
+	tile_height: number
+	width: number
+	height: number
+}
+
+/** 滑块挑战 GET 的最大尝试次数（含首次）。
+ * 【为什么必须重试】这是幂等 GET，重试无副作用（最坏多占一个限流名额）。线上 nginx
+ * 存在间歇性 TLS 连接重置：实测同一地址连续 13 次请求里有 4 次被 reset（连 /api/status
+ * 这种 1.4KB 小响应也会中），与请求头无关。零重试时用户点「登录」约有 30% 概率直接看到
+ * 「网络异常」而无法继续。3 次上限把「站点真的不可达」的最坏耗时压在超时 + 2×退避内。 */
+const CAPTCHA_CHALLENGE_ATTEMPTS: number = 3
+/** 重试退避（毫秒）：给对端一点恢复时间，避免连击撞上同一批连接问题 */
+const CAPTCHA_CHALLENGE_RETRY_MS: number = 400
+
+function sleep(ms: number): Promise<void> {
+	return new Promise<void>((resolve: () => void): void => {
+		setTimeout((): void => { resolve() }, ms)
+	})
+}
+
+export async function gworkCaptchaChallenge(): Promise<GworkCaptchaChallenge> {
+	await ensureGworkHost()
+	let lastErr: any = null
+	for (let attempt = 0; attempt < CAPTCHA_CHALLENGE_ATTEMPTS; attempt++) {
+		if (attempt > 0) await sleep(CAPTCHA_CHALLENGE_RETRY_MS)
+		let res: ApiResponse<ApiBody>
+		try {
+			res = await gworkRequest.get<ApiBody>('/api/captcha/slider', null, { anon: true, toast: false, header: sessionHeader() })
+		} catch (err: any) {
+			// 【codereview 修复】只重试「传输层失败」，即压根没拿到 HTTP 响应
+			// （连接重置 / 超时）。request.ts 的 fail 分支固定写 httpStatus=0。
+			//
+			// 【为什么必须按 httpStatus 区分】createApiClient 对业务失败同样 reject：
+			// interceptGworkResponse 判定 HTTP 200 + success:false（如 CAPTCHA_RATE_LIMITED /
+			// CAPTCHA_DISABLED）时走 verdict.ok=false → reject(ApiError)，httpStatus=200。
+			// 旧实现把 catch 到的所有错误都当传输失败重试，于是限流/未启用会被白重试
+			// 3 次，把限流窗口内的配额烧掉。拿到 HTTP 响应的失败（4xx/5xx/业务失败）
+			// 一律如实上报、绝不重试；非 ApiError 的本地异常（httpStatus 缺失）同样不重试。
+			const status: number = err != null && typeof err.httpStatus === 'number' ? err.httpStatus as number : -1
+			if (status !== 0) throw err
+			lastErr = err
+			continue
+		}
+		const body = res.data as ApiBody
+		// 显式 success:true 才算拿到挑战（200 的错误 JSON 不能当成功）
+		if (body.success !== true) {
+			throw new Error(fieldString(body, 'message').length > 0 ? fieldString(body, 'message') : t('gwork.captchaFailed'))
+		}
+		const data = gworkDataOf(body)
+		const id = fieldString(data, 'id')
+		if (id.length === 0 || fieldString(data, 'master_image').length === 0) {
+			throw new Error(t('gwork.captchaFailed'))
+		}
+		return {
+			id: id,
+			master_image: fieldString(data, 'master_image'),
+			tile_image: fieldString(data, 'tile_image'),
+			tile_x: Number(data.tile_x as number),
+			tile_y: Number(data.tile_y as number),
+			tile_width: Number(data.tile_width as number),
+			tile_height: Number(data.tile_height as number),
+			width: Number(data.width as number),
+			height: Number(data.height as number)
+		} as GworkCaptchaChallenge
+	}
+	// 全部尝试都是传输层失败：把最后一次的真实错误抛出去，由调用方展示
+	if (lastErr != null) throw lastErr
+	throw new Error(t('gwork.captchaFailed'))
+}
+
+/** 校验滑动坐标（原图像素）换一次性 captcha_ticket */
+export async function gworkCaptchaVerify(id: string, x: number, y: number): Promise<string> {
+	await ensureGworkHost()
+	// 必须显式标注 Record 类型，禁止嵌套匿名对象字面量（UTS 编译陷阱）
+	const payload: Record<string, any> = {}
+	payload['id'] = id
+	payload['x'] = x
+	payload['y'] = y
+	const res = await gworkRequest.post<ApiBody>('/api/captcha/slider/verify', payload, { anon: true, toast: false, header: sessionHeader() })
+	const body = res.data as ApiBody
+	const data = gworkDataOf(body)
+	const ticket = body.success === true ? fieldString(data, 'captcha_ticket') : ''
+	if (ticket.length === 0) {
+		throw new Error(fieldString(body, 'message').length > 0 ? fieldString(body, 'message') : t('gwork.captchaFailed'))
+	}
+	return ticket
+}
+
+/** 把 captcha_ticket 拼进 query（已有 ? 用 &） */
+function withCaptchaTicket(url: string, ticket: string): string {
+	if (ticket.length === 0) return url
+	const sep = url.indexOf('?') >= 0 ? '&' : '?'
+	return url + sep + 'captcha_ticket=' + encodeURIComponent(ticket)
 }
 
 /* ---------------- 登录加密 ---------------- */
@@ -291,7 +410,7 @@ function invalidateEncKeyCache(): void {
 
 /* ---------------- 登录 / 注册 / 验证码 ---------------- */
 
-export async function gworkLogin(username: string, password: string): Promise<GworkSession> {
+export async function gworkLogin(username: string, password: string, captchaTicket: string = ''): Promise<GworkSession> {
 	return serialize<GworkSession>(async (): Promise<GworkSession> => {
 		await ensureGworkHost()
 		// 本机上一份会话的快照，必须在 session = ... 覆盖之前取：覆盖之后旧
@@ -301,7 +420,8 @@ export async function gworkLogin(username: string, password: string): Promise<Gw
 		const payload = await buildLoginPayload(username, password)
 		let res: ApiResponse<ApiBody>
 		try {
-			res = await gworkRequest.post<ApiBody>('/api/user/login', payload, { anon: true, toast: false, header: sessionHeader() })
+			// 滑块人机校验一次性票据作为 query（后台中间件优先读 query）
+			res = await gworkRequest.post<ApiBody>(withCaptchaTicket('/api/user/login', captchaTicket), payload, { anon: true, toast: false, header: sessionHeader() })
 		} catch (err: any) {
 			if (payload['password_encrypted'] != null) invalidateEncKeyCache()
 			throw err
@@ -349,25 +469,33 @@ export async function gworkLogin(username: string, password: string): Promise<Gw
  * 注册若仍发明文就是一条绕过登录侧加密的明文旁路（管理员以为「密码不再明文
  * 传输」，实际上注册请求里还是明文）。因此这里复用 buildLoginPayload：
  * 明确关闭/旧版后台 → 明文；开启 → v2 信封；无法判定 → 中止（绝不静默发明文）。 */
-export async function gworkRegister(username: string, password: string, email: string, code: string): Promise<GworkSession> {
+export async function gworkRegister(username: string, password: string, email: string, code: string, captchaTicket: string = ''): Promise<GworkSession> {
 	await ensureGworkHost()
 	const payload: Record<string, any> = await buildLoginPayload(username, password)
 	if (email.trim().length > 0) payload['email'] = email.trim()
 	if (code.trim().length > 0) payload['verification_code'] = code.trim()
+	let res: ApiResponse<ApiBody> | null = null
 	try {
-		await gworkRequest.post<ApiBody>('/api/user/register', payload, { anon: true, toast: false, header: sessionHeader() })
+		res = await gworkRequest.post<ApiBody>(withCaptchaTicket('/api/user/register', captchaTicket), payload, { anon: true, toast: false, header: sessionHeader() })
 	} catch (err: any) {
 		// 注册也走信封：密钥轮换后旧 kid 会让本次及后续 5 分钟都失败，必须清缓存
 		if (payload['password_encrypted'] != null) invalidateEncKeyCache()
 		throw err
 	}
-	return gworkLogin(username, password)
+	// 滑块模式下后台随成功响应下发一张短寿命 ticket，供「注册即登录」的 login
+	// 请求通过人机校验（一次性；旧后台无该字段则空串，由后台决定是否放行）。
+	let autoTicket = ''
+	if (res != null) {
+		const regBody = res.data as ApiBody
+		if (regBody.success === true) autoTicket = fieldString(regBody, 'captcha_ticket')
+	}
+	return gworkLogin(username, password, autoTicket)
 }
 
 /** 发送注册邮箱验证码；成功返回后台 message（可能为空串，由调用方兜底文案） */
-export async function gworkSendCode(email: string): Promise<string> {
+export async function gworkSendCode(email: string, captchaTicket: string = ''): Promise<string> {
 	await ensureGworkHost()
-	const res = await gworkRequest.get<ApiBody>('/api/verification?email=' + encodeURIComponent(email.trim()), null, { anon: true, toast: false, header: sessionHeader() })
+	const res = await gworkRequest.get<ApiBody>(withCaptchaTicket('/api/verification?email=' + encodeURIComponent(email.trim()), captchaTicket), null, { anon: true, toast: false, header: sessionHeader() })
 	const body = res.data as ApiBody
 	const msg = fieldString(body, 'message')
 	return msg.length > 0 ? msg : t('gwork.codeSent')

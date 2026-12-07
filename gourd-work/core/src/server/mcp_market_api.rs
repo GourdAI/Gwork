@@ -59,10 +59,14 @@ fn smithery_market() -> &'static SmitheryMcpMarket<ReqwestSmitheryHttp> {
 pub const SOURCE_MODELSCOPE: &str = "modelscope";
 pub const SOURCE_TENCENT: &str = "tencent";
 pub const SOURCE_SMITHERY: &str = "smithery";
-/// 内置精选（`mcp::featured`）：编译期硬编码的远程 MCP + OAuth 连接器表，
-/// 不请求任何上游。与已删除的 `featured:` 自建官方源**不是同一个概念**：
-/// 那个依赖 admin 远程目录 + 厂商 CLI；这个只是本地静态数据走同一条
-/// 市场安装管线，零体积、零网络。
+/// 内置精选（`mcp::featured`）：编译期硬编码的连接器表，**不请求任何上游**。
+/// 该模块同时收录两种形态（合并后的唯一模块）：
+/// * 远程 MCP + OAuth（`kind=mcp`）——本地静态数据走同一条市场安装管线，零体积、零网络；
+/// * 厂商官方 CLI（`kind=cli`，企微/钉钉/飞书）——它们**不是 MCP 服务**，所以
+///   `detail` 返回空 `server_config`，安装不走 `mcp_market_install`，而是走
+///   `/web/settings/mcp/cli/connect`。
+///
+/// 与已删除的 `featured:` 自建官方源**不是同一个概念**：那个依赖 admin 远程目录。
 pub const SOURCE_FEATURED: &str = "featured";
 
 pub fn normalize_source(raw: Option<&str>) -> &'static str {
@@ -75,6 +79,9 @@ pub fn normalize_source(raw: Option<&str>) -> &'static str {
 }
 
 /// detail/install 的源分流：id 前缀是唯一口径（列表条目 id 由各适配器加前缀）。
+///
+/// ⚠ 合并成单一模块后**不再有 `cli:` 前缀**：CLI 形态条目也用 `featured:`，
+/// 由 `featured::is_cli_id` 区分（install 据此拦住 CLI 条目）。
 pub fn source_of_id(id: &str) -> &'static str {
     let t = id.trim();
     if t.starts_with("tencent:") {
@@ -93,6 +100,8 @@ async fn detail_by_id(id: &str) -> Result<Value, String> {
     match source_of_id(id) {
         SOURCE_TENCENT => TencentMcpMarket::new(ReqwestTencentHttp).detail(id).await,
         SOURCE_SMITHERY => smithery_market().detail(id).await,
+        // `featured::detail` 同时解析远程 MCP id 与 CLI id（两者 id 不撞，见
+        // `featured::featured_and_cli_ids_do_not_collide`）。
         SOURCE_FEATURED => crate::mcp::featured::detail(id).ok_or_else(|| "精选连接器不存在".to_string()),
         _ => market().detail(id).await,
     }
@@ -166,7 +175,9 @@ pub async fn mcp_market_servers(Query(p): Query<ServersParams>) -> Json<Value> {
     let result = match normalize_source(p.source.as_deref()) {
         SOURCE_TENCENT => TencentMcpMarket::new(ReqwestTencentHttp).servers(&q).await,
         SOURCE_SMITHERY => smithery_market().servers(&q).await,
-        // 精选：本地静态表切片，不请求上游，不可能失败。
+        // 精选：本地静态表切片，不请求上游，不可能失败。`featured::servers` 是
+        // **唯一入口**，内部同时返回远程 MCP 条目与 CLI 形态条目（企微/钉钉/飞书），
+        // 分类/搜索/分页统一由内核算好 —— 不再维护「合并两张表」的第二套逻辑。
         SOURCE_FEATURED => Ok(crate::mcp::featured::servers(&q.search, &q.category, q.page, q.page_size)),
         _ => market().servers(&q).await,
     };
@@ -242,6 +253,8 @@ pub async fn mcp_market_categories(Query(p): Query<ServersParams>) -> Json<Value
     let cats = match normalize_source(p.source.as_deref()) {
         SOURCE_TENCENT => crate::mcp::tencent::categories(),
         SOURCE_SMITHERY => crate::mcp::smithery::categories(),
+        // 分类表同样只走 `featured::categories`（内部是两张表的并集，按 key 去重）——
+        // 否则「办公」chip 在精选页筛不出企微/钉钉/飞书。
         SOURCE_FEATURED => crate::mcp::featured::categories(),
         _ => market().categories(),
     };
@@ -651,6 +664,23 @@ pub async fn mcp_market_install(
 ) -> Json<Value> {
     if body.id.trim().is_empty() {
         return Json(market::failure("id is required"));
+    }
+    // CLI 形态连接器（企微/钉钉/飞书）**不是 MCP 服务**，detail 的 server_config
+    // 是空数组。它必须走 `/web/settings/mcp/cli/connect`（装 CLI + 扫码授权），
+    // 绝不能被当成 MCP 落进 settings.json —— 空 server_config 在这里明确报错，
+    // 而不是静默装出一个永远连不上的空条目。
+    //
+    // ⚠ 合并成单一模块后 `cli:` 前缀已退役，判据改由 `featured::is_cli_id`
+    // （查表而非猜前缀）给出。这条防线**不能丢**。
+    //
+    // ⚠ 必须**先于 `detail_by_id`**（2026-12-08 codereview P2-10）：裸 id（如
+    // `wecom`）在 `source_of_id` 里不属于 `featured:`，会被打到魔搭/腾讯上游查询；
+    // 若上游恰好有同名条目，旧顺序会先把它当 MCP 取回详情 —— 这条防线就形同虚设。
+    // 先拦再取详情，既省一次上游请求，也不给「同名撞车」留任何窗口。
+    if crate::mcp::featured::is_cli_id(&body.id) {
+        return Json(market::failure(
+            "该连接器是厂商官方 CLI 形态（非 MCP 服务），请通过「连接」按钮扫码授权",
+        ));
     }
     let data = match detail_by_id(&body.id).await {
         Ok(d) => d,

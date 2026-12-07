@@ -31,6 +31,8 @@ import { EMAIL_VERIFICATION_COUNTDOWN } from '../constants'
 interface UseEmailVerificationOptions {
   turnstileToken?: string
   validateTurnstile?: () => boolean
+  /** 滑块人机校验一次性票据（captcha_provider=slider） */
+  captchaTicket?: string
 }
 
 /**
@@ -45,9 +47,10 @@ export function useEmailVerification(options?: UseEmailVerificationOptions) {
   } = useCountdown({ initialSeconds: EMAIL_VERIFICATION_COUNTDOWN })
 
   /**
-   * Send verification code to email
+   * Send verification code to email. `captchaTicket` 优先于 options 中的静态票据，
+   * 用于每次发送前先完成滑块校验拿新票据。
    */
-  const sendCode = async (email: string) => {
+  const sendCode = async (email: string, captchaTicket?: string) => {
     if (!email) {
       toast.error(i18next.t('Please enter your email first'))
       return false
@@ -60,7 +63,11 @@ export function useEmailVerification(options?: UseEmailVerificationOptions) {
 
     setIsSending(true)
     try {
-      const res = await sendEmailVerification(email, options?.turnstileToken)
+      const res = await sendEmailVerification(
+        email,
+        options?.turnstileToken,
+        captchaTicket ?? options?.captchaTicket
+      )
       if (res?.success) {
         startCountdown()
         toast.success(i18next.t('Verification email sent'))

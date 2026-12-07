@@ -109,6 +109,20 @@ test('⑦ i18n：conn_pick 键集 5 键 × 12 语言齐全', () => {
     }
 });
 
+test('⑪ 内置图标不得走内核代理（企微/钉钉/飞书在选择器里曾退回字母底）', () => {
+    // 真因：iconUrl = img/connectors/xxx 是随包分发的 UI 资源，送进内核
+    // /web/settings/skills/icon 代理会被 SSRF 门禁拒（非 http(s) 不放行）→ 404
+    // → onerror 自毁 → 对话内选择器里这三家永远只有字母底。
+    // 口径必须与 app-mcp-market.js iconSrc / app-settings-mcp.js mcpIconSrc 一致。
+    assert.match(pickerJs, /function iconSrc\(url\)/, '必须抽出统一的图标地址函数');
+    assert.match(pickerJs, /url\.indexOf\('img\/'\) === 0\) return url;/,
+        '内置图标（img/ 前缀）必须直接用页面相对地址，不得经内核代理');
+    assert.match(pickerJs, /escAttr\(iconSrc\(item\.iconUrl\)\)/,
+        'iconHtml 必须经 iconSrc 且做属性转义');
+    // 远程图标仍须走代理（不得为了修内置图标把远程的也改成直连）
+    assert.match(pickerJs, /\/web\/settings\/skills\/icon\?url=/, '远程图标仍走内核代理');
+});
+
 /* ⑧「双壳同步：涉改前端文件逐字节一致」已删（2026-12）：读的是已删除的
    gourd-ai-tauri/ui，CI 必 ENOENT。Rust UI 单源，跨壳镜像契约废止。 */
 

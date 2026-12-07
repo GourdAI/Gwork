@@ -1,4 +1,4 @@
-/*
+﻿/*
 Copyright (C) 2023-2026 QuantumNous
 
 This program is free software: you can redistribute it and/or modify
@@ -41,6 +41,7 @@ import {
   TooltipTrigger,
   TooltipProvider,
 } from '@/components/ui/tooltip'
+import { useSliderCaptcha } from '@/features/auth/hooks/use-slider-captcha'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -71,6 +72,11 @@ export function CheckinCalendarCard({
   const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
   const [initialLoaded, setInitialLoaded] = useState(false)
   const [collapsed, setCollapsed] = useState<boolean>(false)
+
+  // 【修复】POST /api/user/checkin 挂了 CaptchaCheck：滑块模式下必须先过一次拼图
+  // 滑块换一次性 captcha_ticket，否则后台必然回 CAPTCHA_REQUIRED。此前本组件只
+  // 认 Turnstile，滑块模式下签到 100% 失败且连重试都不会触发（见 doCheckin）。
+  const { isSliderCaptcha, runWithCaptcha, captchaDialog } = useSliderCaptcha()
 
   const currentMonthStr = useMemo(() => {
     const y = currentMonth.getFullYear()
@@ -133,18 +139,20 @@ export function CheckinCalendarCard({
 
   const shouldTriggerTurnstile = useCallback(
     (message?: string) => {
+      // 滑块模式下人机校验已由 runWithCaptcha 完成，Turnstile 组件不应再弹
+      if (isSliderCaptcha) return false
       if (!turnstileEnabled) return false
       if (typeof message !== 'string') return true
       return message.includes('Turnstile')
     },
-    [turnstileEnabled]
+    [isSliderCaptcha, turnstileEnabled]
   )
 
   const doCheckin = useCallback(
-    async (token?: string) => {
+    async (token?: string, captchaTicket?: string) => {
       setCheckinLoading(true)
       try {
-        const res = await performCheckin(token)
+        const res = await performCheckin(token, captchaTicket)
         if (res.success && res.data) {
           toast.success(
             `${t('Check-in successful! Received')} ${formatQuotaWithCurrency(res.data.quota_awarded)}`
@@ -173,6 +181,19 @@ export function CheckinCalendarCard({
     },
     [refetch, shouldTriggerTurnstile, t, turnstileSiteKey]
   )
+
+  /**
+   * 发起签到：滑块模式下先弹滑块换一次性 ticket，再带上它提交。
+   *
+   * 【为什么不能直接把 captchaTicket 交给 doCheckin 就完事】票据是一次性的且
+   * 短寿命（后台 5 分钟 TTL），因此 runWithCaptcha 必须在真正发请求前才拿票，
+   * 取消（返回 undefined）时静默结束，不产生任何错误提示。
+   */
+  const handleCheckin = useCallback(async () => {
+    const res = await runWithCaptcha((ticket) => doCheckin(undefined, ticket))
+    // runWithCaptcha 取消时返回 undefined；doCheckin 自己负责展示结果
+    void res
+  }, [doCheckin, runWithCaptcha])
 
   const handlePrevMonth = () => {
     setCurrentMonth(
@@ -283,6 +304,9 @@ export function CheckinCalendarCard({
         </div>
       </Dialog>
 
+      {/* 滑块模式的人机校验弹窗（turnstile 模式下为 null） */}
+      {captchaDialog}
+
       <Card data-card-hover='false' className='gap-0 overflow-hidden py-0'>
         {/* Header */}
         <div className='border-b p-4 sm:p-6'>
@@ -325,7 +349,7 @@ export function CheckinCalendarCard({
               </div>
             </button>
             <Button
-              onClick={() => doCheckin()}
+              onClick={() => handleCheckin()}
               disabled={checkinLoading || checkedToday}
               size='sm'
               className='w-full shrink-0 sm:w-auto'

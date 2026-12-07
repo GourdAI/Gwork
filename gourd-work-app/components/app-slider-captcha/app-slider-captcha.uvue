@@ -1,0 +1,350 @@
+<template>
+	<!-- 拼图滑块人机校验弹层：遮罩/卡片交给 rice-dialog，内容为原生 image 轨道 + 触摸拖动 -->
+	<rice-dialog :show="popupShow" width="320px" :title="t('gwork.captchaTitle')" :close-on-click-overlay="false"
+		:show-cancel-button="true" :confirm-button-text="t('gwork.captchaRefresh')" :cancel-button-text="t('gwork.captchaCancel')"
+		confirm-button-color="var(--color-primary)" cancel-button-color="var(--color-text-secondary)"
+		:before-close="keepOpen" @update:show="onShowChange" @confirm="onRefresh" @cancel="onCancel">
+		<view class="captcha">
+			<view class="captcha__track" id="captchaTrack" @touchstart.stop="onTouchStart" @touchmove.stop="onTouchMove"
+				@touchend.stop="onTouchEnd" @touchcancel.stop="onTouchCancel">
+				<image class="captcha__master" :src="masterImage" mode="scaleToFill" :draggable="false" @load="onMasterLoad" />
+				<image class="captcha__tile" :src="tileImage" mode="scaleToFill" :draggable="false" :style="tileStyle" />
+				<!-- 失败红条放在 working 遮罩【之后】且条件里不含 !working：load() 会在
+				     校验失败后同步置 working=true，旧条件 v-if="failed && !working" 让这条
+				     路径上的红条永远不渲染，用户只看到「验证中…」完全不知道刚才失败了。 -->
+				<view v-if="working" class="captcha__veil">
+					<text class="captcha__veil-text">{{ t('gwork.captchaWorking') }}</text>
+				</view>
+				<view v-if="failed" class="captcha__veil-error">
+					<text class="captcha__veil-text">{{ t('gwork.captchaFailed') }}</text>
+				</view>
+			</view>
+		</view>
+	</rice-dialog>
+</template>
+
+<script setup lang="ts">
+	import { computed, getCurrentInstance, onUnmounted, ref, watch } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { i18n } from '@/locale/i18n.ts'
+	import { useDelayedPopup } from '@/hooks/useDelayedPopup'
+	import { gworkCaptchaChallenge, gworkCaptchaVerify } from '@/utils/gwork-auth.ts'
+	import type { GworkCaptchaChallenge } from '@/utils/gwork-auth.ts'
+
+	defineOptions({
+		name: 'app-slider-captcha',
+		styleIsolation: 'app-and-page'
+	})
+
+	const props = withDefaults(defineProps<{
+		visible: boolean
+	}>(), {
+		visible: false
+	})
+
+	const emit = defineEmits<{
+		(e: 'verified', ticket: string): void
+		(e: 'cancel'): void
+	}>()
+
+	// 关闭动画期内重开会撞 rice-dialog 内部竞态，经 useDelayedPopup 延迟拉起
+	const { popupShow } = useDelayedPopup((): boolean => props.visible, 300)
+
+	const instance = getCurrentInstance()
+	const masterImage: Ref<string> = ref<string>('')
+	const tileImage: Ref<string> = ref<string>('')
+	const challengeId: Ref<string> = ref<string>('')
+	const failed: Ref<boolean> = ref<boolean>(false)
+	const working: Ref<boolean> = ref<boolean>(false)
+
+	/* 【P1 修复·第三处】挑战几何与缩放比【全部必须是 ref】。
+	   tileStyle 是 computed，只追踪响应式依赖。旧实现里 chTileX/chTileY/chTileW/
+	   chTileH/chWidth/scale 全是普通 number，于是「换一张」或校验失败自动重取挑战时
+	   —— 尤其 offsetX 被重置为 0 触发重算的那一刻 —— computed 读到的仍是上一张挑战
+	   的几何：切片会停留在旧挑战的位置和尺寸上，用户看到的是一张新背景图配一块
+	   旧切片，永远对不上（本次报障「滑块没居中/对不上」的移动端版本）。
+	   现全部改为 ref：任何一项变化都让 tileStyle 重新求值，画面与提交坐标同源。 */
+	const chTileX: Ref<number> = ref<number>(0)
+	const chTileY: Ref<number> = ref<number>(0)
+	const chTileW: Ref<number> = ref<number>(0)
+	const chTileH: Ref<number> = ref<number>(0)
+	const chWidth: Ref<number> = ref<number>(300)
+	// 显示：轨道实际宽度与缩放比；拖动状态（非响应式：只有 offsetX 变化需触发 tileStyle 重算）
+	const offsetX: Ref<number> = ref<number>(0)
+	const scale: Ref<number> = ref<number>(1)
+	let dragging: boolean = false
+	let startX: number = 0
+	let startOffset: number = 0
+	let settled: boolean = false
+	/* 【P1 修复】measured：缩放比是否已经量到真实轨道宽度。
+	   旧实现 measure() 拿不到 rect（dialog 尚未布局完 / image 还没挂上）时直接
+	   退回 `scale = chWidth / chWidth = 1`，而轨道实际只有约 280px（320px 弹层
+	   减内边距）、原图 300px，真实缩放比约 0.933 —— 提交时
+	   `originX = chTileX + offsetX / 1` 会比正确值系统性偏大约 7%（约 20 原图像素），
+	   表现为「明明拖对齐了却偶发验证失败并自动换一张」。
+	   故：量不到就重试，绝不静默退回 1；且未量准前不允许开始拖动/提交。 */
+	let measured: boolean = false
+	let measureTries: number = 0
+	const MEASURE_MAX_TRIES: number = 12
+	const MEASURE_RETRY_MS: number = 50
+	/* 【P2 修复】重试定时器句柄：重新 load()（换一张/校验失败）或卸载时必须清掉，
+	   否则上一轮排队的 measure() 链会继续跑，多条链交错写 measured/scale ——
+	   旧链耗尽预算后会把新轮的 scale 写成 1，正是刚修掉的坐标偏差。 */
+	let measureTimer: number = -1
+	let measureRound: number = 0
+
+	function cancelMeasure(): void {
+		if (measureTimer !== -1) {
+			clearTimeout(measureTimer)
+			measureTimer = -1
+		}
+	}
+
+	const tileStyle: ComputedRef<string> = computed<string>((): string => {
+		const s: number = scale.value
+		return 'left:' + (chTileX.value * s).toString() + 'px;top:' + (chTileY.value * s).toString() + 'px;width:'
+			+ (chTileW.value * s).toString() + 'px;height:' + (chTileH.value * s).toString() + 'px;transform:translateX('
+			+ offsetX.value.toString() + 'px);'
+	})
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	// 每次拉起：取新挑战，量轨道宽算缩放
+	watch((): boolean => props.visible, (shown: boolean): void => {
+		if (!shown) return
+		/* 新一轮拉起：允许再次发 cancel（上一轮已发过的话） */
+		cancelEmitted = false
+		failed.value = false
+		settled = false
+		offsetX.value = 0
+		load()
+	})
+
+	function load(): void {
+		working.value = true
+		/* 新一轮挑战：缩放比必须重新测量（轨道可能随上一轮弹层布局变化）。
+		   同时作废上一轮仍在排队的 measure() 链并清掉定时器。 */
+		measureRound++
+		cancelMeasure()
+		measured = false
+		measureTries = 0
+		gworkCaptchaChallenge().then((ch: GworkCaptchaChallenge): void => {
+			challengeId.value = ch.id
+			masterImage.value = ch.master_image
+			tileImage.value = ch.tile_image
+			chTileX.value = ch.tile_x
+			chTileY.value = ch.tile_y
+			chTileW.value = ch.tile_width
+			chTileH.value = ch.tile_height
+			chWidth.value = ch.width > 0 ? ch.width : 300
+			/* 挑战先到、image 后挂时 rect 为 0：先试一次，同时挂 @load 兜底重测 */
+			measure()
+			working.value = false
+		}, (): void => {
+			working.value = false
+			masterImage.value = ''
+			tileImage.value = ''
+			// 取不到挑战：标题行回显失败态，用户可「换一张」重试
+			failed.value = true
+		})
+	}
+
+	// 主图 load 完成 = 轨道一定已完成布局：这是比定时器更可靠的测量时机
+	function onMasterLoad(): void {
+		if (!measured) measure()
+	}
+
+	// 量轨道实际宽度 → 缩放比（显示像素 / 原图像素）
+	function measure(): void {
+		const round: number = measureRound
+		uni.createSelectorQuery().in(instance).select('#captchaTrack').boundingClientRect().exec((res: any): void => {
+			/* 这一轮已被换图/重新 load() 作废：旧回调不得再写 measured/scale */
+			if (round !== measureRound) return
+			const rect = res != null && res.length > 0 ? res[0] : null
+			const w: number = rect != null ? Number(rect.width) : 0
+			if (w > 0) {
+				scale.value = w / chWidth.value
+				measured = true
+				cancelMeasure()
+				return
+			}
+			/* 【P1 修复】量不到就重试，绝不静默退回 scale=1（那会让提交坐标偏大约 7%）。
+			   【P2 修复】预算耗尽也【不】再写 scale=1 + measured=true：那条兜底等于把
+			   刚修掉的坐标偏差放回来（只是概率降低）。改为保持 measured=false —— 拖动
+			   守卫会继续拒绝响应，用户仍可「换一张」或「取消」，绝不会带着错误的缩放比
+			   去提交。 */
+			if (measureTries < MEASURE_MAX_TRIES) {
+				measureTries++
+				measureTimer = setTimeout((): void => {
+					measureTimer = -1
+					if (round === measureRound) measure()
+				}, MEASURE_RETRY_MS)
+			}
+		})
+	}
+
+	function onTouchStart(e: TouchEvent): void {
+		/* 【P1 修复】缩放比没量准之前一律不响应拖动：此时提交会把显示像素
+		   按 scale=1 换算，坐标系统性偏大约 7%，用户会「拖对齐了却验证失败」。 */
+		if (working.value || settled || !measured || challengeId.value.length === 0) return
+		if (e.touches.length === 0) return
+		dragging = true
+		startX = e.touches[0].clientX
+		startOffset = offsetX.value
+	}
+
+	function onTouchMove(e: TouchEvent): void {
+		if (!dragging || e.touches.length === 0) return
+		// 拼图只沿横轴滑；滑块终点范围 [0, 原宽 - 切片宽 - 起点]
+		const max: number = (chWidth.value - chTileW.value - chTileX.value) * scale.value
+		const next: number = startOffset + (e.touches[0].clientX - startX)
+		offsetX.value = next < 0 ? 0 : (next > max ? max : next)
+	}
+
+	// 松手时位移不足此值（显示像素）不提交校验，直接回弹到起点。
+	// 否则点一下图片就松手会白白消耗一张挑战并显示「验证失败」。
+	const MIN_DRAG_PX: number = 8
+
+	function onTouchEnd(_e: TouchEvent): void {
+		// settled 是普通 boolean（非 ref），原先写成 settled.value 恒为 undefined，守卫失效
+		if (!dragging || settled) return
+		dragging = false
+		// 位移不足：不提交校验，回弹到起点，同一挑战可继续重试
+		if (offsetX.value < MIN_DRAG_PX) {
+			offsetX.value = 0
+			return
+		}
+		// 显示像素 → 原图像素；tile_x 是滑块起始横坐标
+		const originX: number = chTileX.value + Math.round(offsetX.value / scale.value)
+		const originY: number = chTileY.value
+		settled = true
+		working.value = true
+		gworkCaptchaVerify(challengeId.value, originX, originY).then((ticket: string): void => {
+			working.value = false
+			/* verified 会让父组件把 visible 置 false，弹层关闭在即：这一轮不可能再有 cancel */
+			cancelEmitted = true
+			emit('verified', ticket)
+		}, (): void => {
+			// 失败：挑战已被消费，换一张继续
+			working.value = false
+			failed.value = true
+			settled = false
+			offsetX.value = 0
+			load()
+		})
+	}
+
+	// 系统打断（来电/通知/手势被接管）≠ 用户松手：只回弹，不提交校验，不消耗挑战
+	function onTouchCancel(_e: TouchEvent): void {
+		if (!dragging) return
+		dragging = false
+		offsetX.value = 0
+	}
+
+	function onRefresh(): void {
+		if (working.value) return
+		failed.value = false
+		settled = false
+		offsetX.value = 0
+		load()
+	}
+
+	/* 【P0 修复】rice-dialog 的 confirm() 在没有 beforeClose 时会【无条件】把
+	   show 置 false 并同步 emit('update:show', false)。而「换一张」正是用 confirm
+	   按钮实现的，于是链路变成：点换一张 → 换图 + 弹层自动关闭 → onShowChange(false)
+	   → emit('cancel') → 登录页 onCaptchaCancel → resolve('') → 登录/注册/发码被整个
+	   中止。用户只是想换张图，结果整条登录流程被取消。
+	   callInterceptor（rice-ui/libs/utils/basic.uts）同步返回非 true 时只走 canceled
+	   分支、不调 done()，弹层因此保持打开；complete() 同步复位 confirmLoading，
+	   无副作用。「取消」按钮走的是 cancel()，不受影响，仍正常关闭。 */
+	function keepOpen(): boolean {
+		return false
+	}
+
+	function onCancel(): void {
+		emitCancel()
+	}
+
+	/* rice-dialog 的 cancel() 是「先 show.value=false 再 emit('cancel')」，于是
+	   update:show(false) 与 cancel 两个事件都会走到这里，cancel 会被发两次
+	   （调用方第二次空转，无害但脏）。同一轮只发一次。 */
+	let cancelEmitted: boolean = false
+	function emitCancel(): void {
+		if (cancelEmitted) return
+		cancelEmitted = true
+		emit('cancel')
+	}
+
+	function onShowChange(show: boolean): void {
+		// 物理返回等关闭：按取消处理，避免调用方 Promise 悬挂
+		if (!show && props.visible) emitCancel()
+	}
+
+	onUnmounted((): void => {
+		/* 排队的 measure() 链持有 instance，卸载后回调会打到已销毁的组件上 */
+		cancelMeasure()
+	})
+</script>
+
+<style lang="scss">
+	.captcha {
+		width: 100%;
+		padding: 4px 0;
+	}
+
+	/* 320px 弹层 - 两侧内边距 → 轨道约 280px，高按 300:220 等比 */
+	.captcha__track {
+		position: relative;
+		width: 100%;
+		height: 205px;
+		border-radius: 10px;
+		overflow: hidden;
+		background-color: var(--color-bg);
+	}
+
+	.captcha__master {
+		position: absolute;
+		left: 0;
+		top: 0;
+		width: 100%;
+		height: 100%;
+	}
+
+	.captcha__tile {
+		position: absolute;
+	}
+
+	.captcha__veil {
+		position: absolute;
+		left: 0;
+		top: 0;
+		width: 100%;
+		height: 100%;
+		background-color: var(--color-mask);
+		justify-content: center;
+		align-items: center;
+	}
+
+	.captcha__veil-text {
+		font-size: 13px;
+		color: var(--color-text-inverse);
+	}
+
+	/* 【P2 修复】失败提示条：原实现是 `.captcha__veil` + `.captcha__veil--error`
+	   两个类叠加，而 base 里写了 top:0 —— top 与 bottom 同时存在且高度固定时 top 胜出，
+	   红条实际渲染在图片【顶部】，与注释「覆盖在图片底部的红条」相反。
+	   改为【单一修饰类】直挂元素（vapor 不支持后代/关系选择器，也不支持 :not()，
+	   靠类叠加继承 base 的 top 正是这里踩的坑），只声明 bottom，语义即注释。 */
+	.captcha__veil-error {
+		position: absolute;
+		left: 0;
+		bottom: 0;
+		width: 100%;
+		height: 36px;
+		background-color: var(--color-error);
+		justify-content: center;
+		align-items: center;
+	}
+</style>

@@ -260,6 +260,15 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "Cannot enable Turnstile verification. Enter the Turnstile settings first.")
 			return
 		}
+	case "CaptchaProvider":
+		if option.Value == common.CaptchaProviderTurnstile && common.TurnstileSiteKey == "" {
+			common.ApiErrorT(c, "Cannot enable Turnstile verification. Enter the Turnstile settings first.")
+			return
+		}
+		if option.Value != common.CaptchaProviderClose && option.Value != common.CaptchaProviderTurnstile && option.Value != common.CaptchaProviderSlider {
+			common.ApiErrorT(c, "Invalid captcha provider")
+			return
+		}
 	case "TelegramOAuthEnabled":
 		if option.Value == "true" && !system_setting.GetTelegramSettings().IsConfigured() {
 			c.JSON(http.StatusOK, gin.H{

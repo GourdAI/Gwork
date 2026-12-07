@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Baixando a nova versão {0}",
       "update_tooltip_downloaded": "A versão {0} está pronta — clique para instalar e reiniciar",
       "drag_to_sort": "Arrastar para reordenar",
-      "section_recent": "Recentes",
-      "section_groups": "Grupos",
+      "section_recent": "Conversas",
+      "section_groups": "Espaços de trabalho",
       "more_actions": "Mais ações"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Ambiente instalado. Conectando o conector…",
         "rt_failed": "Falha ao instalar o ambiente: {msg}",
         "rt_conn_failed": "O ambiente foi instalado, mas o conector ainda não conseguiu conectar: {msg}",
-        "connecting": "Conectando…"
+        "connecting": "Conectando…",
+        "cli_scan_hint": "Conclua a autorização QR na página aberta: {msg}",
+        "cli_connected": "Conectado",
+        "cli_failed": "Falha na conexão",
+        "cli_failed_reason": "Falha na conexão: {msg}",
+        "cli_timeout": "A autorização expirou, tente novamente",
+        "cli_disconnect": "Desconectar",
+        "cli_disconnected": "Desconectado",
+        "cli_disconnect_failed": "Falha ao desconectar",
+        "cli_scan_body": "Digitalize o código QR abaixo com o telemóvel e confirme. Esta página fecha automaticamente.",
+        "cli_installing": "A transferir o ambiente do conector…",
+        "cli_open_ext": "O código QR não aparece? Abrir no navegador",
+        "cli_scan_title": "Digitalize para autorizar"
       },
       "title": "Servidores MCP",
       "desc": "Gerenciar servidores de ferramentas externos (arquivos, bancos de dados, navegadores)",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "Este login foi revogado, por exemplo por uma alteração de senha ou por sair em outro dispositivo. Entre novamente.",
     "err_unauthorized": "Sua credencial de login é inválida. Entre novamente.",
     "err_internal": "O serviço de login está temporariamente indisponível. Tente novamente mais tarde.",
-    "err_session_limit": "Você atingiu o limite de sessões ativas. A sessão menos utilizada foi liberada automaticamente. Se ainda não conseguir entrar, abra Segurança > Sessões de login no console web e saia dos outros dispositivos."
+    "err_session_limit": "Você atingiu o limite de sessões ativas. A sessão menos utilizada foi liberada automaticamente. Se ainda não conseguir entrar, abra Segurança > Sessões de login no console web e saia dos outros dispositivos.",
+    "captcha_title": "Verificação de segurança",
+    "captcha_refresh": "Nova imagem",
+    "captcha_cancel": "Cancelar",
+    "captcha_failed": "Falha na verificação, tente novamente"
   },
   "task_notify": {
     "completed": "Tarefa concluída",

@@ -1,4 +1,4 @@
-﻿/* ===== 连接器目录（魔搭/腾讯云/Smithery）+ 三 Tab 接线契约 =====
+/* ===== 连接器目录（魔搭/腾讯云/Smithery）+ 三 Tab 接线契约 =====
  *
  * 2026-11 SolonCode 集成轮（用户拍板）：三个内置目录源 = 魔搭 ModelScope（默认）
  * + 腾讯云 MCP 广场 + Smithery（SolonCode v2026.11 同源契约），二级导航按技能页
@@ -17,9 +17,9 @@ const path = require('node:path');
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
 const UI = path.join(REPO, 'gourd-work', 'desktop', 'ui');
-const ST = path.join(REPO, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static');
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：原 Java static 镜像变体（ST / 'static' tag）随旧壳删除而移除，契约收敛为单源。
 const read = p => fs.readFileSync(p, 'utf8');
-const VARIANTS = [{ tag: 'desktop', base: UI }, { tag: 'static', base: ST }];
+const VARIANTS = [{ tag: 'desktop', base: UI }];
 
 function flatKeys(obj, prefix, out) {
   Object.keys(obj).forEach(k => {
@@ -101,7 +101,6 @@ test('③ bootstrap 加载 app-mcp-market.js，且必须在 app-skills.js 之前
   });
   const idx = read(path.join(UI, 'index.html'));
   assert.match(idx, /css\/mcp-market\.css/, 'desktop: 未引入市场样式');
-  assert.match(read(path.join(ST, 'index.html')), /css\/mcp-market\.css/, 'static: 未引入市场样式');
 });
 
 test('④ 市场模块四个内置目录源（精选/魔搭/腾讯云/Smithery），不硬编码 Token，不实现自建官方源/用户自定义源', () => {
@@ -151,7 +150,7 @@ test('⑤ 后端注册 4 个路由且复用 mcp_server_add 持久化', () => {
 });
 
 test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
-  [path.join(UI, 'locales'), path.join(ST, 'locales')].forEach(dir => {
+  [path.join(UI, 'locales')].forEach(dir => {
     const files = fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort();
     assert.equal(files.length, 12, dir + ': 应有 12 份语言包');
     const sigs = new Set(files.map(f => [...flatKeys(JSON.parse(read(path.join(dir, f))), '', new Set())].sort().join('|')));
@@ -183,7 +182,18 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
         'rt_extracting', 'rt_done', 'rt_failed', 'rt_conn_failed',
         /* 2026-11 用户报障「加号在转」轮：安装中按钮/弹窗主按钮的进度文案
          * （安装 POST 同步等 MCP 握手，冷启动分钟级，静默等待像卡死）。 */
-        'connecting']
+        'connecting',
+        /* 2026-12 CLI 形态连接器回归（企微/钉钉/飞书官方 CLI + 扫码授权）。
+         * 上一版这 6 个键在 12 份语言包全缺，m()/tMsg() 回落到硬编码中文，
+         * 非中文用户看到中文 toast；而本文件当时用反向断言禁止任何 cli_* 键，
+         * 等于把修法锁死。现在它们是必含键。 */
+        'cli_scan_hint', 'cli_connected', 'cli_failed', 'cli_timeout',
+        'cli_disconnect', 'cli_disconnected', 'cli_disconnect_failed',
+        /* 2026-12-06 用户报障「扫码页面弹到默认浏览器，我记得之前是应用内弹框」：
+         * 扫码改回应用内 iframe 弹框，新增标题/正文/兜底外链/装包进度 4 个键。
+         * 兜底链接键刻意叫 cli_open_ext 而**不是** cli_open_browser —— 后者是
+         * 官方源时代的死键（见下方反向断言），复用会撞名并让语义混淆。 */
+        'cli_scan_title', 'cli_scan_body', 'cli_open_ext', 'cli_installing']
         .forEach(k => assert.equal(typeof mkt[k], 'string', f + ': 缺 ' + k));
       assert.ok(!('install' in mkt), f + ': install 键已废弃（UI 改用 connect/save_connect），不得复活');
       /* 死键反向断言：try_it / detail 若复活，说明「示例区」或「详情文字按钮」
@@ -205,17 +215,26 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        * qrcode_poll/qrcode/qr_poll/scan 一族归入 None（不再授权），前端徽标必须
        * 同口径删除，否则卡片画「扫码授权」却根本不走扫码 = 误导。scan_badge 死键不得复活。 */
       assert.ok(!('scan_badge' in mkt), f + ': scan_badge 已随 qrcode_poll 扫码徽标下线，不得复活');
-      /* 厂商命令行连接器（钉钉/企微/飞书/腾讯会议）整条 UI 已下线：其安装参数
-       * 100% 来自官方目录，官方源一删就没有数据来源。26 个 cli_* 键不得复活。 */
-      ['cli_badge', 'cli_connect', 'cli_connected', 'cli_disconnect', 'cli_disconnect_confirm',
-        'cli_disconnected', 'cli_disconnect_failed', 'cli_preparing_node', 'cli_installing_cli',
+      /* 2026-12 CLI 形态回归：cli_scan_hint / cli_connected / cli_failed / cli_timeout /
+       * cli_disconnect / cli_disconnected / cli_disconnect_failed 已转为必含键（见上）。
+       * 下面这批是当年「官方源」时代的 CLI 键，数据来源随官方源删除，**仍不得复活**。 */
+      ['cli_badge', 'cli_connect', 'cli_disconnect_confirm',
+        'cli_preparing_node', 'cli_installing_cli',
         'cli_installing_skills', 'cli_scan_with', 'cli_scan_generic', 'cli_open_browser',
         'cli_auth_pending', 'cli_auth_success', 'cli_auth_failed', 'cli_auth_expired',
         'cli_node_failed', 'cli_install_failed', 'cli_skills_included', 'cli_source',
         'cli_app_dingtalk', 'cli_app_wecom', 'cli_app_feishu', 'cli_app_tmeet', 'cli_qr_invalid']
         .forEach(k => assert.ok(!(k in mkt), f + ': ' + k + ' 已随官方源下线删除，不得复活'));
-      assert.ok(!Object.keys(mkt).some(k => /^cli_/.test(k)),
-        f + ': settings.mcp.market 下不得再出现任何 cli_* 键');
+      /* 白名单制：settings.mcp.market 下只允许上面登记的 cli_* 键，新增必须同步本契约。
+       * cli_failed_reason（2026-12-06 第三轮 codereview）：失败态要显示**真实原因**
+       * （二维码过期 / 手机上点了拒绝 / npm 下载失败），旧实现只有一个无占位符的
+       * cli_failed，用户看不出下一步该做什么。必须带 {msg}（见 ㊷）。 */
+      const ALLOWED_CLI_KEYS = new Set(['cli_scan_hint', 'cli_connected', 'cli_failed', 'cli_timeout',
+        'cli_disconnect', 'cli_disconnected', 'cli_disconnect_failed',
+        'cli_scan_title', 'cli_scan_body', 'cli_open_ext', 'cli_installing',
+        'cli_failed_reason']);
+      Object.keys(mkt).filter(k => /^cli_/.test(k)).forEach(k => assert.ok(ALLOWED_CLI_KEYS.has(k),
+        f + ': 未登记的 cli_* 键 ' + k + '（新增需同步本契约）'));
       /* 2026-11 codereview 轮：hosted 是「已托管」勾选退役后残留的死键
        * （前端零引用），24 份语言包一并删除，反向断言防复活。 */
       assert.ok(!('hosted' in mkt), f + ': hosted 已随「已托管」概念移除，不得复活');
@@ -247,8 +266,15 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        * 2026-11 「加号在转」报障轮：+connecting（安装中 spinner 的 title 与
        * 弹窗主按钮进度文案）。31→32。
        * 2026-12 精选源轮（用户拍板「开个精选，把扫码授权的加上，不影响
-       * 安装包大小」）：+source_featured（二级导航「精选」tab 展示名）。32→33。 */
-      assert.equal(Object.keys(mkt).length, 33, f + ': market 键数漂移，键集契约需同步更新');
+       * 安装包大小」）：+source_featured（二级导航「精选」tab 展示名）。32→33。
+       * 2026-12 CLI 形态连接器轮（企微/钉钉/飞书官方 CLI + 扫码授权）：
+       * +cli_scan_hint / cli_connected / cli_failed / cli_timeout /
+       * cli_disconnect / cli_disconnected / cli_disconnect_failed。33→40。
+       * 2026-12-06 「扫码页弹到默认浏览器」报障轮：扫码改回应用内 iframe 弹框，
+       * +cli_scan_title / cli_scan_body / cli_open_ext / cli_installing。40→44。
+       * 2026-12-06 第三轮 codereview：失败态要显示**真实原因**（二维码过期 /
+       * 手机上点了拒绝 / npm 下载失败），+cli_failed_reason（带 {msg}）。44→45。 */
+      assert.equal(Object.keys(mkt).length, 45, f + ': market 键数漂移，键集契约需同步更新');
       /* 确认门死键防复活：自动代装没有「下载并安装」确认按钮，也没有
        * 「运行环境已就绪」中间态成功 toast（装好+重连成功才报安装完成）。 */
       assert.ok(!('rt_install' in mkt), f + ': rt_install 已随确认按钮退役，不得复活');
@@ -325,8 +351,8 @@ function loadMarketModule(tag, file) {
 }
 
 test('⑦ 重复 load() 后一次点击只触发一次安装（P1 回归护栏）', async () => {
-  for (const base of [UI, ST]) {
-    const tag = base === UI ? 'desktop' : 'static';
+  for (const base of [UI]) {
+    const tag = 'desktop';
     const ctx = loadMarketModule(tag, path.join(base, 'js', 'app-mcp-market.js'));
     // 模拟用户翻 5 次页 / 切 5 次分类：每轮 load 都会 render → bind
     for (let i = 0; i < 5; i++) await ctx.market.refresh();
@@ -494,8 +520,8 @@ test('⑬ 并发 load 不吞请求，且旧响应不得覆盖新结果', async (
   }
   const ok = data => ({ ok: true, status: 200, json: async () => ({ code: 200, data }) });
 
-  for (const base of [UI, ST]) {
-    const tag = base === UI ? 'desktop' : 'static';
+  for (const base of [UI]) {
+    const tag = 'desktop';
     const calls = [];
     const pending = [];
     const els = {};
@@ -673,8 +699,8 @@ test('⑯ 搜索框是持久顶栏节点：render 不得重建/抢占它（焦�
   }
   const ok = data => ({ ok: true, status: 200, json: async () => ({ code: 200, data }) });
 
-  for (const base of [UI, ST]) {
-    const tag = base === UI ? 'desktop' : 'static';
+  for (const base of [UI]) {
+    const tag = 'desktop';
     const els = {};
     const root = mkEl('mcpMarketRoot');
     Object.defineProperty(root, 'innerHTML', {
@@ -900,11 +926,7 @@ test('⑲ env 表单可显示判据必须由内核给出，前端不得复刻 ht
   assert.match(rs, /pub fn env_supported/, 'Rust 缺 env_supported');
   assert.match(rs, /env_supported/, 'detail 接口未注入 env_supported');
   assert.match(rs, /crate::mcp::is_http_type/, 'env_supported 必须复用 mcp::is_http_type 这一唯一真源');
-  const jn = read(path.join(REPO, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'java', 'com', 'gourdai', 'core', 'portal', 'web', 'market', 'impl', 'McpMarketConfigNormalizer.java'));
-  assert.match(jn, /public static boolean envSupported/, 'Java 缺 envSupported');
-  assert.match(jn, /McpTypeResolver\.isHttpType/, 'envSupported 必须复用 McpTypeResolver.isHttpType');
-  const jm = read(path.join(REPO, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'java', 'com', 'gourdai', 'core', 'portal', 'web', 'market', 'impl', 'ModelscopeMcpMarket.java'));
-  assert.match(jm, /env_supported/, 'Java detail 接口未注入 env_supported');
+  // （Java 内核 McpMarketConfigNormalizer / ModelscopeMcpMarket 两条断言随 gourdai-java 删除移除；Rust 为唯一内核。）
   /* (d) 行为验证：http 型服务（后端标 env_supported=false）即便 env_schema 有字段，
    * 也不得渲染表单 —— 否则用户填的值会被 normalize 的 http 分支静默丢弃，
    * 却仍提示「安装成功」（P1-2 的事故链）。 */
@@ -1059,8 +1081,8 @@ test('㉑ 卡片安装入口必须与技能卡同形态（+ 号图标按钮）�
  * （原 ㉗ 中「分类表按源」部分已删除，见下方 ㉗ 保留的徽标/authType 断言。） */
 
 test('㉖ 安装在途防重：连点同一 id 只发一次安装请求（行为级回归护栏）', async () => {
-  for (const base of [UI, ST]) {
-    const tag = base === UI ? 'desktop' : 'static';
+  for (const base of [UI]) {
+    const tag = 'desktop';
     const ctx = loadMarketModule(tag, path.join(base, 'js', 'app-mcp-market.js'));
     await ctx.market.refresh();
     const fakeBtn = { getAttribute: (k) => (k === 'data-act' ? 'install' : '@a/b'), closest: function (s) { return s === '[data-act]' ? this : null; } };
@@ -1080,7 +1102,7 @@ test('㉖ 安装在途防重：连点同一 id 只发一次安装请求（行为
 });
 
 test('㉘ 语言包值契约：connect_title 无占位符、zh-TW 授权块无英文残留、双壳字节一致', () => {
-  [path.join(UI, 'locales'), path.join(ST, 'locales')].forEach(dir => {
+  [path.join(UI, 'locales')].forEach(dir => {
     const files = fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort();
     const zhCN = JSON.parse(read(path.join(dir, 'zh-CN.json'))).settings.mcp;
     const zhTW = JSON.parse(read(path.join(dir, 'zh-TW.json'))).settings.mcp;
@@ -1105,14 +1127,7 @@ test('㉘ 语言包值契约：connect_title 无占位符、zh-TW 授权块无�
       }
     });
     assert.deepStrictEqual(leftovers, [], dir + '/zh-TW.json: settings.mcp 授权块仍有英文残留');
-    /* 双壳语言包必须字节一致：两壳同份资源，漂移等于运行时界面不一致。 */
-    const other = dir.includes('desktop' + path.sep + 'ui')
-      ? path.join(ST, 'locales') : path.join(UI, 'locales');
-    files.forEach(f => {
-      const a = fs.readFileSync(path.join(dir, f));
-      const b = fs.readFileSync(path.join(other, f));
-      assert.ok(a.equals(b), f + ': 双壳语言包字节不一致');
-    });
+    /* 「双壳语言包字节一致」契约随 gourdai-java 删除而移除（单源无另一壳可比）。 */
   });
 });
 
@@ -1518,9 +1533,14 @@ test('㉝ 运行时代装：Rust typed 错误 + 3 路由 + 前端零确认自动
   const iEnv = mod.indexOf('runtime::apply_managed_env(&mut cmd');
   const iCfgEnv = mod.indexOf('for (k, v) in &config.env', iEnv);
   assert.ok(iEnv > 0 && iCfgEnv > iEnv, 'A6: 镜像注入必须先于 config.env（条目显式配置覆盖默认值）');
-  // A7: 幂等——已装（marker 在）不得重复下载。
-  assert.match(rt, /managed_marker\(id\)\.is_some\(\)[\s\S]{0,900}return Ok\(st\)/,
+  // A7: 幂等——已装（完整可用）不得重复下载。
+  // ⚠ 2026-12-08 codereview P1-5：判据从 `managed_marker(id).is_some()`（只认
+  // npx.cmd）改成 `managed_ready(id)`（探针 + npm 启动器）。旧判据下「npx.cmd 在、
+  // npm.cmd 缺」的半成品目录会被永久当成已安装，CLI 连接器链路永远无法自愈。
+  assert.match(rt, /managed_ready\(id\)[\s\S]{0,900}return Ok\(st\)/,
     'A7: start 缺已装幂等短路（重复触发同一运行时会重复下载）');
+  assert.ok(!/if managed_marker\(id\)\.is_some\(\)[\s\S]{0,200}ensure_managed_on_path/.test(rt),
+    'A7: 幂等短路不得只认 managed_marker —— 缺 npm.cmd 的目录会被永久当成已安装（CLI 链路不可自愈）');
   // A8: toggle 也走 mcp_saved_outcome（透传 missingCommand）——代装后的自动
   //     重连要据 toggle 响应判定「真的连上了 / 仍缺别的运行时」。
   const iToggle = st.indexOf('pub async fn mcp_server_toggle');
@@ -1701,8 +1721,8 @@ async function waitFor(pred, ms) {
 }
 
 test('㉞ 缺运行时零点击自动代装：装好+重连成功才报完成，重连失败不假成功', async () => {
-  for (const base of [UI, ST]) {
-    const tag = base === UI ? 'desktop' : 'static';
+  for (const base of [UI]) {
+    const tag = 'desktop';
     const file = path.join(base, 'js', 'app-mcp-market.js');
 
     // 场景1：重连成功 → 自动安装（零点击）→ 成功 toast 在 toggle-on 之后。
@@ -1816,18 +1836,83 @@ test('㊱ 精选源：内核静态表零体积 + featured: 前缀分流 + 禁止
 
   // 模块注册 + 分流。
   assert.match(mod, /pub mod featured;/, 'mcp/mod.rs 未注册 featured 模块');
+  assert.ok(!/pub mod cli_connector;/.test(mod),
+    'mcp/mod.rs 不得再注册 cli_connector —— 用户拍板「彻底合成一个模块，不要维护两套」');
   assert.match(api, /pub const SOURCE_FEATURED: &str = "featured";/, '缺 SOURCE_FEATURED 常量');
   assert.match(api, /SOURCE_FEATURED => SOURCE_FEATURED,/, 'normalize_source 未放行 featured');
   assert.match(api, /starts_with\("featured:"\)[\s\S]{0,80}SOURCE_FEATURED/, 'source_of_id 未识别 featured: 前缀');
-  assert.match(api, /SOURCE_FEATURED => Ok\(crate::mcp::featured::servers\(/, '列表未分流到本地精选表');
-  assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::categories\(\)/, '分类未分流到本地精选表');
+  // 合并后列表/分类/详情全部直连 featured 模块的单一入口，不得再有「合并两张表」的函数。
+  assert.match(api, /SOURCE_FEATURED => Ok\(crate::mcp::featured::servers\(/, '列表未直连本地精选表');
+  assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::categories\(\)/, '分类未直连本地精选表');
   assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::detail\(id\)/, '详情未分流到本地精选表');
-  // A. 零体积红线。
-  /* 只钉执行面（进程/网络/运行时安装器），不钉注释文字：featured.rs 的模块文档
-   * 本来就要解释「为什么不像 veryclaw 那样 npm install 厂商 CLI」。 */
-  assert.ok(!/Command::new|std::process|reqwest::|tokio::process|runtime::|RuntimeInstaller|include_bytes!|include_str!/.test(feat),
-    'featured.rs 不得拉起进程/发网络请求/打运行时安装器/内嵌资源 —— 精选必须零体积');
+  assert.ok(!/fn merged_featured/.test(api), '不得再有 merged_featured（两张表的合并逻辑）');
+  assert.ok(!/fn merged_featured_categories/.test(api), '不得再有 merged_featured_categories');
+  // E. CLI 形态连接器（企微/钉钉/飞书）：厂商官方 CLI **不是 MCP 服务**，必须
+  //    走独立的 connect 流，且绝不能被当成 MCP 落进 settings.json。
+  //    合并成单一模块后它们与远程 MCP 共用 `featured:` 前缀，靠 kind 字段区分。
+  assert.ok(!/SOURCE_CLI/.test(api), 'mcp_market_api.rs 不得再有 SOURCE_CLI（单一模块、单一源）');
+  assert.ok(!/starts_with\("cli:"\)/.test(api), 'mcp_market_api.rs 不得再识别 cli: 前缀（已统一为 featured:）');
+  assert.ok(!/cli_connector/.test(api), 'mcp_market_api.rs 不得再引用 cli_connector 模块');
+  assert.match(api, /crate::mcp::featured::is_cli_id\(&body\.id\)/,
+    'install 必须靠 featured::is_cli_id 拦住 CLI 条目（会装出空 mcpServers 条目）');
+  assert.match(feat, /pub static CLI_CONNECTORS/, 'featured.rs 必须收录 CLI 连接器表');
+  assert.match(feat, /pub fn is_cli_id/, 'featured.rs 必须导出 is_cli_id（install 防线的新判据）');
+  assert.match(feat, /"kind": "cli"/, 'CLI 条目必须带 kind=cli（前端 isCliItem 的唯一判据）');
+  assert.match(feat, /"kind": "mcp"/, '远程 MCP 条目必须带 kind=mcp');
+  assert.match(feat, /"id": format!\("featured:\{\}", c\.id\)/, 'CLI 条目 id 必须统一用 featured: 前缀');
+  assert.ok(!/"id": format!\("cli:\{\}"/.test(feat), 'CLI 条目不得再用 cli: 前缀');
+  // featured.rs 现在**同时**承载 CLI 执行面，所以「零体积红线」不再适用（用户已拍板
+  // 彻底合成一个模块）。但 CLI 形态仍**不得内嵌任何资源**：npm 包按需下载，安装包零增量。
+  // ⚠ 只扫生产代码段：本文件末尾 `#[cfg(test)] mod tests` 里用 `include_str!`
+  // 读源码做自审（守护测试），那是测试不是内嵌资源，必须排除，否则这条断言
+  // 会与「内核必须自测」互相锁死（两份需求都满足不了）。
+  const cliProd = feat.split('#[cfg(test)]')[0];
+  assert.ok(!/include_bytes!|include_str!/.test(cliProd),
+    'featured.rs 生产代码不得内嵌任何二进制/资源（npm 包按需下载，安装包零增量）');
+  // CLI 授权 URL 白名单：厂商 CLI 的 stdout 是不可信输入，绝不能直接 open_external。
+  assert.match(feat, /fn is_allowed_auth_url/, 'CLI 授权 URL 必须过白名单校验');
+  assert.match(feat, /pub auth_hosts: &'static \[&'static str\]/, '每个 CLI 连接器必须声明授权 host 白名单');
+
+/* F. 2026-12-06 用户报障「扫码页面弹到默认浏览器，我记得之前是应用内弹框」。
+ *
+ * 三个必须钉死的点（任一被回退，用户报障原样复现）：
+ *  1. 企微必须声明 `WECOM_CLI_CONFIG_DIR` —— 缺了它，隔离 profile 是空目录，
+ *     而 `auth show --status` 去读真实 `~/.config/wecom` **恒报 authorized**，
+ *     扫码没完成也写 state.json + 发技能（用户看到的就是「卡在授权页」）。
+ *  2. `build_command` 必须真的注入该变量（只声明字段不注入等于没修）。
+ *  3. 前端扫码必须走应用内 iframe，不得退回 `openBrowser`/`window.open`。
+ */
+assert.match(feat, /pub config_dir_env: &'static str/, '缺 config_dir_env 字段（厂商自己的配置目录变量）');
+assert.match(feat, /config_dir_env: "WECOM_CLI_CONFIG_DIR"/, '企微必须声明 WECOM_CLI_CONFIG_DIR');
+assert.match(feat, /if !c\.config_dir_env\.is_empty\(\)[\s\S]{0,200}cmd\.env\(c\.config_dir_env, vendor_config_dir\(c\)\)/,
+  'build_command 必须把 config_dir_env 注入子进程（声明了不注入 = 隔离仍失效）');
+assert.match(feat, /pub fn vendor_config_dir/, '缺 vendor_config_dir（disconnect 也要按它删凭据）');
+
+const market = read(path.join(REPO, 'gourd-work', 'desktop', 'ui', 'js', 'app-mcp-market.js'));
+assert.match(market, /function showCliQrModal/, '缺应用内扫码弹框 showCliQrModal');
+assert.match(market, /id="mcpCliQrFrame"[\s\S]{0,160}sandbox=/, '扫码 iframe 必须带 sandbox');
+assert.match(market, /referrerpolicy="no-referrer"/, '扫码 iframe 必须 no-referrer（不把本页 URL 泄给厂商）');
+assert.match(market, /function isHttpsUrl/, '扫码 URL 必须过 https 判定');
+// connectCliConnector 抓到 URL 后必须走 showCliQrModal，而不是只 openBrowser。
+assert.match(market, /modalShown = showCliQrModal\(id, url/,
+  'connectCliConnector 必须用应用内弹框展示二维码（回退 openBrowser = 用户报障复现）');
+// 弹框关闭必须真的取消内核会话，否则 npm/厂商 CLI 仍在后台跑并持有 profile 锁。
+assert.match(market, /function cancelCliConnector/, '缺 cancelCliConnector（关弹框必须杀进程树）');
+assert.match(market, /data-cli-cancel/, '扫码弹框的取消入口必须带 data-cli-cancel');
+// 合并后前端不得再靠 id 前缀猜形态：必须读后端给的 kind 字段。
+assert.match(market, /function isCliItem[\s\S]{0,600}kind/,
+  'isCliItem 必须读后端给的 kind 字段（合并后 cli: 前缀已退役，猜前缀必然误判）');
+assert.ok(!/indexOf\('cli:'\) === 0/.test(market),
+  'isCliItem 不得再判 cli: 前缀 —— CLI 与远程 MCP 现在都是 featured: 前缀');
+assert.match(market, /function bareCliId[\s\S]{0,200}featured:/,
+  'bareCliId 必须从 featured: 前缀剥出裸 id（后端 CLI 接口收裸 id）');
+
+  // A. 合并后的 featured.rs 承载 CLI 执行面，「零体积红线」已按用户拍板整体删除
+  //    （见上方 E 段的 cliProd 断言：仍禁止内嵌任何二进制/资源）。
   assert.match(feat, /"type": "streamable_http"/, '精选条目必须是远程 MCP（streamable_http）');
+  // 远程 MCP 的 detail 仍必须是 oauth；CLI 的 detail 仍必须是空 server_config。
+  assert.match(feat, /"authType": "oauth"/, '远程 MCP 条目 auth 必须是 oauth');
+  assert.match(feat, /"server_config": \[\]/, 'CLI 条目 detail 必须返回空 server_config（不落 mcpServers）');
   // B. install 零分叉：不得出现精选专用安装分支。
   assert.ok(!/featured_install|install_featured/.test(api), '不得另造精选专用 install（必须复用 mcp_market_install）');
   assert.match(api, /attach_catalog_meta\(&data, &body\.id, &mut entries\)/, '精选条目也必须经 attach_catalog_meta 落 marketId');
@@ -1849,4 +1934,394 @@ test('㊱ 精选源：内核静态表零体积 + featured: 前缀分流 + 禁止
     assert.ok(!/featuredCard|renderFeatured|featured-grid/.test(mk), v.tag + ': 不得另造精选专用渲染（必须复用 cards/showDetail/install）');
     assert.match(mk, /detail_by_id|API\.detail \+ '\?id=' \+ encodeURIComponent\(id\)/, v.tag + ': 详情必须走统一 detail 端点');
   });
+});
+test('⑳ 卡片图标底色必须走主题令牌（禁写死白，暗色透明图标不可见问题留档）', () => {
+  VARIANTS.forEach(v => {
+    const raw = read(path.join(v.base, 'css', 'mcp-market.css'));
+    const css = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+    // 图标 <img> 底色不得写死白：mcp-market.css 契约禁 background:#fff（⑩），
+    // 必须走 --bg-input-box 随主题切换。此前实现写 var(--bg-card) 而注释声称
+    // 「白底垫透明横幅」，注释与实现不符——此处钉死走令牌且不许回退。
+    assert.match(css, /\.mcp-market-logo-ph img\s*\{[^}]*background:\s*var\(--bg-input-box\)/,
+      v.tag + ': 图标底色必须走 --bg-input-box 主题令牌');
+  });
+});
+
+/* ===== ㊲ 2026-12-06 第二轮：用户报「手机上都授权了，但一直停留在授权页面」 =====
+ *
+ * 第一轮把扫码改回应用内弹框后，用户仍然卡住。真因**不是**集成问题，而是前端
+ * 三条非 done 出口都不收口（code review 逐条钉死）：
+ *
+ *  1. error / 轮询超时 / `api()` 抛异常 → 只 throw 出 connectCliConnector，
+ *     `install()` 的 catch 只弹 toast，**扫码弹框原样留在屏幕上**；
+ *  2. 更致命：这些路径都把 `state.cliAuthId` 清空了，于是 bindModalOnce 里
+ *     `if (state.cliAuthId)` 为假 → ×/取消按钮**直接 return，连 closeDetail 都
+ *     不执行** → 弹框变成关不掉的死窗，用户只能重启应用；
+ *  3. 前端轮询预算写死 600s，而内核授权超时是 900s —— 前端先超时并 POST
+ *     /cancel 杀掉还在等扫码的厂商 CLI，用户扫完了也被判「授权超时」。
+ *
+ * 下面这些断言锁住修法，任何一条被回退，用户报障原样复现。
+ */
+test('㊲ CLI 授权流：所有出口必须收口关弹框（用户报「一直停留在授权页面」的真因）', () => {
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+
+    // 1. connectCliConnector 必须有 finally 统一收口。
+    const fn = mk.match(/async function connectCliConnector\([\s\S]*?\n  \}/);
+    assert.ok(fn, v.tag + ': 无法定位 connectCliConnector 函数体');
+    const body = fn[0];
+    assert.match(body, /finally\s*\{/,
+      v.tag + ': connectCliConnector 必须有 finally —— 否则 error/超时/异常路径不关弹框，用户被永久锁死在授权页');
+    const fin = body.match(/finally\s*\{[\s\S]*?\n    \}/);
+    assert.ok(fin, v.tag + ': 无法定位 finally 块');
+    const finBody = fin[0];
+    assert.match(finBody, /closeCliQrModal\(id\)/,
+      v.tag + ': finally 里必须真的关掉扫码弹框（并传 id，不读 state）');
+    assert.match(finBody, /state\.cliAuthId\s*=\s*''/,
+      v.tag + ': cliAuthId 必须在 finally 里清空（与弹框关闭同一收口）');
+    // 顺序守护：closeCliQrModal(id) 必须在清空 cliAuthId **之前**调用。
+    // 清空后再读 state.cliAuthId 只能拿到空串。
+    const closeAt = finBody.indexOf('closeCliQrModal');
+    const clearAt = finBody.indexOf("state.cliAuthId = ''");
+    assert.ok(closeAt >= 0 && clearAt >= 0 && closeAt < clearAt,
+      v.tag + ': finally 里必须先 closeCliQrModal(id) 再清空 cliAuthId（反序会拿到空串）');
+    // 第三轮：失败态弹框必须**保留**（catch 刚画的带重试按钮的错误卡）。
+    assert.match(finBody, /!errorShown[\s\S]{0,40}closeCliQrModal/,
+      v.tag + ': finally 关窗必须排除失败态 —— 否则会把 catch 刚画的「原因+重试」错误卡一起关掉');
+    // 只有当前代际才允许收口，作废流不得碰弹框。
+    assert.match(finBody, /mySeq\s*===\s*cliSeqOf\(id\)/,
+      v.tag + ': finally 必须只在「仍持有当前代际」时收口，否则旧流会关掉新流的弹框');
+
+    // 2. ×/取消按钮在「无在途会话」时也必须能关窗（旧实现直接 return = 死窗）。
+    const modalHandler = mk.match(/modal\.addEventListener\('click', function \(e\) \{[\s\S]*?\n    \}\);/);
+    assert.ok(modalHandler, v.tag + ': 无法定位弹框委托监听');
+    const mh = modalHandler[0];
+    assert.match(mh, /cliCancel[\s\S]{0,300}closeCliQrModal\(/,
+      v.tag + ': ×/取消在无在途会话时必须关窗 —— 旧实现 cliAuthId 为空时直接 return，弹框关不掉');
+    assert.ok(!/if \(cliCancel \|\| e\.target === modal && state\.cliAuthId\) \{[\s\S]{0,120}if \(state\.cliAuthId\) cancelCliConnector\(state\.cliAuthId\);\s*return;/.test(mh),
+      v.tag + ': 不得回退成「cliAuthId 为空则什么都不做」的死窗写法');
+
+    // 3. 关窗与取消必须分开：无在途会话时不该再发 cancel（会抹掉内核的真实错误原因）。
+    assert.match(mk, /function closeCliQrModal\(id\)/,
+      v.tag + ': 缺 closeCliQrModal(id)（纯关窗，不发 cancel）');
+    // closeCliQrModal 绝不能读 state.cliAuthId（调用前已被清空 → 拿到空串）。
+    const closeFn = mk.match(/function closeCliQrModal\([\s\S]*?\n  \}/);
+    assert.ok(closeFn, v.tag + ': 无法定位 closeCliQrModal 函数体');
+    assert.ok(!/state\.cliAuthId/.test(closeFn[0]),
+      v.tag + ': closeCliQrModal 不得读 state.cliAuthId（finally 里已先清空，读它只能拿到空串，按钮永远复位不了）');
+    assert.match(mk, /async function cancelCliConnector\(/,
+      v.tag + ': 缺 cancelCliConnector（真取消内核会话 + 杀进程树）');
+
+    // 4. 内核会话消失（disconnect 移除 → idle 且无 URL）不得被当成「进行中」空转。
+    assert.match(mk, /function pollCliOnce\(/, v.tag + ': 缺 pollCliOnce');
+    assert.match(mk, /phase === 'idle' && !st\.authorizationUrl/,
+      v.tag + ': 会话消失必须判失败，不得无限空转到超时');
+
+    // 5. 兜底链接必须用活键 cli_open_ext，不得用死键 cli_open_browser。
+    assert.match(mk, /m\('cli_open_ext'/,
+      v.tag + ': 兜底链接必须走 cli_open_ext（cli_open_browser 是已下线的死键，12 语种会回落成硬编码中文）');
+    assert.ok(!/m\('cli_open_browser'/.test(mk),
+      v.tag + ': 不得复活死键 cli_open_browser');
+  });
+});
+
+test('㊳ 前后端超时契约：前端轮询预算必须大于内核最坏耗时', () => {
+  const cli = read(path.join(REPO, 'gourd-work', 'core', 'src', 'mcp', 'featured.rs'));
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+    assert.match(mk, /var CLI_POLL_BUDGET_MS\s*=/,
+      v.tag + ': 缺 CLI_POLL_BUDGET_MS（轮询预算必须是显式常量，不得散落成魔法数）');
+    const m = mk.match(/var CLI_POLL_BUDGET_MS\s*=\s*(\d+)\s*\*\s*60\s*\*\s*1000/);
+    assert.ok(m, v.tag + ': CLI_POLL_BUDGET_MS 必须写成 分钟*60*1000 的可读形状');
+    const minutes = Number(m[1]);
+    // 内核最坏 = 2 个 registry 回退 × 600s + 授权 900s + 校验 60s = 2160s。
+    // ⚠ 上一版这里按「单次 600s」算成 1560s，而内核实际会顺序试两个源 ——
+    // 30 分钟预算小于真实最坏 36 分钟，前端会先超时误杀正在等扫码的会话。
+    assert.ok(minutes * 60 > 2 * 600 + 900 + 60,
+      v.tag + ': 前端轮询预算 ' + minutes + ' 分钟必须大于内核最坏 36 分钟（装包 2×600 + 授权 900 + 校验 60），否则前端先超时误杀内核会话');
+    assert.ok(!/10 \* 60 \* 1000/.test(mk),
+      v.tag + ': 不得回退成写死的 10 分钟（比内核授权超时 900s 还短）');
+  });
+  // 内核侧必须导出最坏耗时常量与前端预算分钟数，并自测（双向钉住，两处数字不许漂移）。
+  assert.match(cli, /pub const CLI_FLOW_WORST_CASE_SECS/,
+    '内核必须导出 CLI_FLOW_WORST_CASE_SECS，前后端超时契约要有单一真源');
+  assert.match(cli, /pub const FRONTEND_POLL_BUDGET_MINS/,
+    '内核必须导出 FRONTEND_POLL_BUDGET_MINS，前端分钟数要与它一致（两处各写数字必然漂移）');
+  assert.match(cli, /fn frontend_poll_budget_must_exceed_core_worst_case/,
+    '内核必须自测「前端预算 > 内核最坏」，否则契约只靠前端注释约束不住');
+  assert.match(cli, /NPM_INSTALL_MAX_ATTEMPTS \* NPM_INSTALL_TIMEOUT_SECS/,
+    '最坏耗时必须按「源尝试次数 × 单次超时」算，否则加一个源就悄悄超预算且无测试报警');
+  // 前端分钟数必须与内核常量**逐字一致**（漂移即红灯）。
+  const coreMins = cli.match(/pub const FRONTEND_POLL_BUDGET_MINS:\s*u64\s*=\s*(\d+)/);
+  assert.ok(coreMins, '无法解析内核 FRONTEND_POLL_BUDGET_MINS');
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+    const feMins = mk.match(/var CLI_POLL_BUDGET_MS\s*=\s*(\d+)\s*\*\s*60\s*\*\s*1000/);
+    assert.equal(Number(feMins[1]), Number(coreMins[1]),
+      v.tag + ': 前端预算分钟数 ' + feMins[1] + ' 与内核 FRONTEND_POLL_BUDGET_MINS ' + coreMins[1] +
+      ' 不一致 —— 两处数字漂移会让超时契约静默失效');
+  });
+});
+
+/**
+ * 2026-12-06 第三轮 codereview 新增护栏。
+ *
+ * 第二轮只修了「弹框关不掉」，但把**并发与取消语义**整体漏掉了。真实缺陷：
+ *
+ *  1. **取消不中止轮询**：旧 `cancelCliConnector` 只清 `state.cliAuthId`，在途的
+ *     `while` 循环照常每秒轮询 —— 用户点了取消，稍后内核走到 `done` 仍会弹
+ *     「已连接」成功 toast（界面与用户意图相反），甚至把失败态弹框盖掉。
+ *  2. **取消被当成失败**：取消后内核会话变 idle，旧循环撞上 `pollCliOnce` 的
+ *     「会话消失」分支 throw，用户取消后反而看到红色「连接失败」。
+ *  3. **装包 toast 每秒刷屏**：`if (!modalShown && phase === 'installing')` 在
+ *     整个装包期（钉钉 141MB，几分钟）每秒弹一次，几百个 toast。
+ *  4. **点遮罩不发 cancel**：委托监听第一行就是 `e.target === modal → closeDetail()`，
+ *     点遮罩关掉扫码窗**不会**取消内核会话，后台 npm / 等扫码的 CLI 继续跑并持有
+ *     profile 锁，再点连接就是两个 npm 写同一 prefix。
+ *  5. **失败后无处重试**：失败只弹 toast 且弹框已关，用户得自己回忆去哪张卡片重试。
+ *  6. **两个流抢一个弹框**：取消后立刻点别的连接器，两个 while 同时写 DOM。
+ *  7. **旧流 finally 抹掉新流锁**：CLI 是「取消→立刻重试」的典型场景，旧 install()
+ *     的 finally 无条件 setInstalling(false)，把新一轮刚上的锁抹掉。
+ *  8. **代际号必须按 id 分桶**：全局一个号会让「取消企微」连带作废正在进行的钉钉流。
+ */
+test('㊵ CLI 授权流并发与取消语义（第三轮 codereview：8 个真实缺陷）', () => {
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+
+    // ① 代际号必须**按 id 分桶**（全局号会跨连接器误杀）。
+    assert.match(mk, /var cliFlowSeq\s*=\s*\{\}/,
+      v.tag + ': 代际号必须按 id 分桶 —— 全局一个号会让「取消企微」连带作废正在进行的钉钉流');
+    assert.match(mk, /function cliSeqOf\(id\)/,
+      v.tag + ': 缺 cliSeqOf(id) 读取器');
+    assert.ok(!/mySeq\s*!==\s*cliFlowSeq\b/.test(mk),
+      v.tag + ': 不得把 mySeq 与全局 cliFlowSeq 直接比较（必须走 cliSeqOf(id)）');
+    assert.ok(!/mySeq\s*===\s*cliFlowSeq\b/.test(mk),
+      v.tag + ': 不得把 mySeq 与全局 cliFlowSeq 直接比较（必须走 cliSeqOf(id)）');
+
+    // ② 作废检查必须在**每一轮轮询**做（sleep 之后 + await 之后 + 写 DOM 之前）。
+    const flow = mk.match(/async function connectCliConnector\([\s\S]*?\n  \}/);
+    assert.ok(flow, v.tag + ': 无法定位 connectCliConnector');
+    const body = flow[0];
+    const guardCount = (body.match(/mySeq\s*!==\s*cliSeqOf\(id\)/g) || []).length;
+    assert.ok(guardCount >= 3,
+      v.tag + ': 作废检查至少 3 处（sleep 后 / 轮询后 / 刷新后），实际 ' + guardCount +
+      ' —— 少了会让被取消的流继续弹「已连接」或覆盖新流的二维码');
+    // ③ 作废流必须**静默**退出，不得弹错误（用户取消 ≠ 失败）。
+    assert.match(body, /catch[\s\S]{0,200}mySeq\s*!==\s*cliSeqOf\(id\)[\s\S]{0,80}return false/,
+      v.tag + ': catch 里必须先判作废再决定是否报错 —— 否则用户取消后会看到红色「连接失败」');
+
+    // ④ 装包 toast 整段流程只弹一次。
+    assert.match(mk, /installingToastShown/,
+      v.tag + ': 装包进度 toast 必须有「只弹一次」的标记，否则 141MB 的钉钉包会每秒刷一个 toast');
+    // 判据要落在**实际代码**上：条件必须受 installingToastShown 守卫，且里面不能
+    // 再出现裸 `!modalShown`（那正是每秒弹一次的旧写法）。只看代码行，忽略注释
+    // —— 本文件与源码注释里都出现过这个旧写法做反例说明。
+    const toastLine = body.split('\n').find(l => /phase === 'installing'/.test(l) && !l.trim().startsWith('//') && !l.trim().startsWith('*'));
+    assert.ok(toastLine, v.tag + ': 找不到装包进度 toast 的判定行');
+    assert.ok(/installingToastShown/.test(toastLine),
+      v.tag + ': 装包 toast 的条件必须由 installingToastShown 守卫 —— 旧写法 `!modalShown && phase==="installing"` 在整段装包期每秒弹一次');
+    assert.ok(!/!modalShown/.test(toastLine),
+      v.tag + ': 装包 toast 条件不得再含 !modalShown（旧写法每秒弹一次）');
+
+    // ⑤ 失败态必须留在弹框里并给出「重试」，不能只剩一个 toast。
+    assert.match(mk, /function showCliErrorModal\(/,
+      v.tag + ': 缺 showCliErrorModal（失败要显示真实原因 + 重试入口，而不是关窗后只剩 toast）');
+    assert.match(mk, /data-cli-retry/,
+      v.tag + ': 失败态必须有重试按钮（扫码失败绝大多数重扫一次就好）');
+    assert.match(mk, /cli_failed_reason/,
+      v.tag + ': 失败态必须显示**真实原因**（二维码过期/拒绝/npm 失败），不能只有一句无占位符的「连接失败」');
+
+    // ⑥ 点遮罩 / × / 取消 必须**真的**取消内核会话，且必须先于通用 data-close 判定。
+    const modalHandler = mk.match(/modal\.addEventListener\('click', function \(e\) \{[\s\S]*?\n    \}\);/);
+    assert.ok(modalHandler, v.tag + ': 无法定位弹框委托监听');
+    const mh = modalHandler[0];
+    const cliCancelAt = mh.indexOf('data-cli-cancel');
+    const genericCloseAt = mh.indexOf("e.target.closest('[data-close]')");
+    assert.ok(cliCancelAt >= 0 && genericCloseAt >= 0 && cliCancelAt < genericCloseAt,
+      v.tag + ': CLI 取消判定必须**先于**通用 data-close —— 否则点遮罩只关窗不发 cancel，后台 npm 继续跑并持有 profile 锁');
+    assert.match(mh, /e\.target === modal && state\.cliAuthId[\s\S]{0,80}cancelCliConnector/,
+      v.tag + ': 点遮罩必须取消在途会话（不能只关窗）');
+
+    // ⑦ cancelCliConnector 必须作废轮询，且 await 之后复查代际再复位锁。
+    const cancel = mk.match(/async function cancelCliConnector\([\s\S]*?\n  \}/);
+    assert.ok(cancel, v.tag + ': 无法定位 cancelCliConnector');
+    assert.match(cancel[0], /\+\+cliFlowSeq\[id\]/,
+      v.tag + ': 取消必须作废在途轮询（否则内核走到 done 仍会弹「已连接」）');
+    assert.match(cancel[0], /cliSeqOf\(id\)\s*===\s*mySeq[\s\S]{0,60}setInstalling/,
+      v.tag + ': cancel 的 await 之后必须复查代际再复位锁 —— 否则「取消→立刻重试」会抹掉新一轮的锁');
+
+    // ⑧ install() 必须用令牌守卫复位锁（防旧流 finally 抹掉新流锁）。
+    const install = mk.match(/async function install\(id, env\)[\s\S]*?\n  \}/);
+    assert.ok(install, v.tag + ': 无法定位 install');
+    assert.match(install[0], /installing\[id\]\s*===\s*myLock[\s\S]{0,40}setInstalling\(id, false\)/,
+      v.tag + ': install 的 finally 必须用 myLock 令牌守卫，否则旧流会把新一轮的锁抹掉（界面可点、内存锁空）');
+    // 令牌必须在 setInstalling(true) **之后**落（否则被它覆盖，锁永久卡住）。
+    const setAt = install[0].indexOf('setInstalling(id, true)');
+    const tokenAt = install[0].indexOf('installing[id] = myLock');
+    assert.ok(setAt >= 0 && tokenAt > setAt,
+      v.tag + ': myLock 令牌必须在 setInstalling(id,true) 之后落 —— setInstalling 会把 installing[id] 写成 true，先放令牌会被覆盖，锁就永久卡住');
+  });
+});
+
+/**
+ * SKILL.md 是**模型照抄执行**的说明书，内核必须与 `build_command` 的注入集合同源。
+ *
+ * 2026-12-06 第三轮 codereview 的 P0：内核 `build_command` 注入了
+ * `WECOM_CLI_CONFIG_DIR`（企微在 Windows 上忽略 HOME/XDG，不注入它凭据就写进
+ * 真实 `~/.config/wecom`），但 `skill_md` 只写 HOME/APPDATA/DWS_*，**漏了它**。
+ * 后果：用户扫码成功、界面显示「已连接」，模型那次调用却退回读真实用户目录，
+ * 报「未授权」—— 连接器看起来完全不可用，且没有任何报错指向真因。
+ */
+test('㊶ SKILL.md 必须写明厂商配置目录变量，且内核必须能升级自己发布的技能', () => {
+  const cli = read(path.join(REPO, 'gourd-work', 'core', 'src', 'mcp', 'featured.rs'));
+  // 内核自测必须存在（真正跑过 skill_md 断言，而不是只扫字符串）。
+  assert.match(cli, /fn skill_md_declares_vendor_config_dir_env/,
+    '内核必须自测 SKILL.md 含厂商配置目录变量 —— 模型照抄这段，漏了就读真实用户目录报未授权');
+  assert.match(cli, /fn owned_skill_is_upgraded_when_content_changes/,
+    '内核必须自测「自己的技能内容变了能升级」—— 旧实现只要 SKILL.md 存在就 return，修好的注入永远写不进已发布的那份');
+  // publish_skill_in 不得「文件存在就 return」（那会把 bug 永久固化在已发布技能里）。
+  const pub = cli.match(/fn publish_skill_in\([\s\S]*?\n\}/);
+  assert.ok(pub, '无法定位 publish_skill_in');
+  assert.ok(!/if dir\.join\("SKILL\.md"\)\.is_file\(\)\s*\{\s*\n\s*return Ok\(\(\)\);/.test(pub[0]),
+    'publish_skill_in 不得「SKILL.md 存在就 return」：我们自己的技能必须能升级，否则上一版修好的内容永远写不进去');
+  // 归属标记判定必须在「是否覆盖」之前（用户自装目录一个字节都不能碰）。
+  assert.match(pub[0], /SKILL_OWNER_MARK[\s\S]{0,400}dir\.exists\(\) && !owned/,
+    '必须先判归属标记再决定是否跳过 —— 用户自装的同名技能绝不能被覆盖或补标记（补了标记 disconnect 就会删掉它）');
+  // 装包必须可取消 + 超时杀树 + 登记 PID。
+  assert.match(cli, /fn npm_install_is_cancellable_and_kills_tree/,
+    '内核必须自测「装包可取消/超时杀进程树」—— 旧 timeout(cmd.output()) 杀不掉孙进程且完全不响应取消');
+  assert.match(cli, /fn pid_slot_is_taken_not_just_read/,
+    '内核必须自测「取 PID 先 take 清槽」—— 留着已退出进程的 PID 会被 taskkill 复用误杀无关进程');
+});
+
+/**
+ * 12 语种必须都有 `cli_failed_reason`（带 {msg} 占位符）。
+ *
+ * 失败态要显示**真实原因**（二维码过期 / 手机上点了拒绝 / npm 下载失败）。
+ * 旧实现只有一个无占位符的 `cli_failed`，用户看到「连接失败」却不知道下一步
+ * 该做什么，也看不出是二维码过期还是装包失败。
+ */
+test('㊷ 失败态文案必须带真实原因（12 语种 cli_failed_reason 含 {msg}）', () => {
+  const files = fs.readdirSync(path.join(UI, 'locales')).filter(f => f.endsWith('.json'));
+  assert.ok(files.length >= 12, '语言包数量异常: ' + files.length);
+  files.forEach(f => {
+    const j = JSON.parse(read(path.join(UI, 'locales', f)));
+    const mkt = j.settings && j.settings.mcp && j.settings.mcp.market;
+    assert.ok(mkt, f + ': 缺 settings.mcp.market');
+    assert.equal(typeof mkt.cli_failed_reason, 'string', f + ': 缺 cli_failed_reason');
+    assert.ok(mkt.cli_failed_reason.indexOf('{msg}') >= 0,
+      f + ': cli_failed_reason 必须含 {msg} 占位符，否则显示不出真实失败原因');
+  });
+});
+
+
+test('㊸ 第四轮 codereview：drain 必须读完整个流 / 取消杀树 / Node 判据含 npm / 防线前置 / tick 计时', () => {
+  const feat = read(path.join(REPO, 'gourd-work', 'core', 'src', 'mcp', 'featured.rs'));
+  const rt = read(path.join(REPO, 'gourd-work', 'core', 'src', 'mcp', 'runtime.rs'));
+  const api = read(path.join(REPO, 'gourd-work', 'core', 'src', 'server', 'mcp_market_api.rs'));
+  // 只扫生产代码段（内核自测用 include_str! 读自身，断言消息里的字面量会让
+  // 「禁止出现 X」永远为假 —— 自指死锁）。
+  const prod = feat.split('#[cfg(test)]')[0];
+
+  /* P1-3：`take(N).read_to_end()` 读到上限就停、**不再读**，管道无人排空 → 子进程
+   * 写满 64KB 缓冲后阻塞在 write，我们卡在 wait()，死锁到 600s/900s 超时。 */
+  const takeCalls = prod.split('\n').filter(l => {
+    const t = l.trim();
+    return !t.startsWith('//') && /\.take\(\s*(?:\d|MAX_COLLECTED_OUTPUT)/.test(t);
+  });
+  assert.equal(takeCalls.length, 0,
+    'drain 不得用 take(N) 截断（会停止排空管道 → 子进程写满缓冲后死锁到超时）：' + takeCalls.join(' | '));
+  assert.match(prod, /async fn drain_capped</,
+    '必须有 drain_capped：把整个流读完、只保留尾部供诊断');
+  assert.match(prod, /drain_capped\(s, MAX_COLLECTED_OUTPUT\)/,
+    'npm 的 stdout/stderr 必须走 drain_capped');
+  assert.match(prod, /drain_capped\(e, MAX_COLLECTED_OUTPUT\)/,
+    'run_cli 的 stderr 必须走 drain_capped');
+  assert.match(feat, /fn drain_must_read_whole_stream_not_truncate/,
+    '内核必须自测「drain 读完整个流」');
+
+  /* P1-4：run_cli 的取消/超时必须走 kill_registered_tree（清槽 + 杀树）。 */
+  const runCli = prod.slice(prod.indexOf('async fn run_cli('));
+  const runCliBody = runCli.slice(0, runCli.indexOf('\nasync fn ') > 0 ? runCli.indexOf('\nasync fn ') : runCli.length);
+  assert.match(runCliBody, /kill_registered_tree\(pid_slot, Some\(&mut child\)\)/,
+    'run_cli 取消/超时必须杀进程树（厂商 CLI fork 的孙进程否则继续持有 profile 锁）');
+  assert.ok(!/let _ = child\.kill\(\)\.await;\s*\n\s*if let Ok\(mut g\) = pid_slot\.lock\(\)/.test(runCliBody),
+    'run_cli 不得「先清空 PID 槽再只 kill 直接子进程」—— cancel() 事后连补杀树都拿不到 PID');
+
+  /* P1-5：Node 的「已装」判据必须同时要求 npm 启动器，否则「npx.cmd 在、npm.cmd 缺」
+   * 的半成品目录会被幂等短路永久当成已安装，CLI 链路永远无法自愈。 */
+  assert.match(rt, /fn managed_ready/,
+    'runtime 必须有 managed_ready（探针 + Node 的 npm，缺一即重装）');
+  assert.match(rt, /fn npm_in/, 'runtime 必须有 npm_in（直接找 npm 启动器，兼容根目录与 bin/）');
+  const startBody = rt.slice(rt.indexOf('pub async fn start(self: &Arc<Self>'));
+  assert.match(startBody.slice(0, 1200), /managed_ready\(id\)/,
+    'RuntimeInstaller::start 的幂等短路必须用 managed_ready，不能只认 marker');
+  assert.ok(!/if managed_marker\(id\)\.is_some\(\) \{\s*\n\s*ensure_managed_on_path/.test(rt),
+    '幂等短路不得只看 managed_marker（缺 npm.cmd 的目录会被永久当成已安装）');
+  assert.match(feat, /crate::mcp::runtime::managed_npm\(\)/,
+    'npm_program 必须直接解析 npm，不得从 npx marker 推同目录');
+
+  /* P2-6：cancel()/disconnect() 不得在持有 sessions 锁时同步 taskkill+wait。 */
+  const cancelBody = prod.slice(prod.indexOf('pub async fn cancel('));
+  const cancelFn = cancelBody.slice(0, cancelBody.indexOf('\n    }') > 0 ? cancelBody.indexOf('\n    }') : cancelBody.length);
+  assert.match(cancelFn, /spawn_blocking\(move \|\| kill_process_tree\(pid\)\)/,
+    'cancel 的杀树必须放 blocking 池 —— 持锁同步 taskkill+wait 会阻塞 worker 并连带卡住其他连接器');
+  assert.match(cancelFn, /let \(pid, handle, token\) = \{/,
+    'cancel 必须先取 PID/handle 再释放锁（与 disconnect 同款），不得持锁杀进程');
+
+  /* P2-7：status 的同步 I/O 必须进 blocking 池（「放锁外」不等于不阻塞 worker）。 */
+  assert.match(prod, /spawn_blocking\(move \|\| Self::idle_status\(c\)\)/,
+    'status() 的同步读盘必须放 blocking 池 —— 旧实现只在锁外调，worker 照样被阻塞');
+
+  /* P2-10：install 的 CLI 防线必须**先于** detail_by_id（裸 id 会打到上游撞名）。 */
+  const installBody = api.slice(api.indexOf('pub async fn mcp_market_install('));
+  const guardAt = installBody.indexOf('crate::mcp::featured::is_cli_id(&body.id)');
+  const detailAt = installBody.indexOf('detail_by_id(&body.id)');
+  assert.ok(guardAt >= 0, 'install 必须保留 is_cli_id 防线');
+  assert.ok(detailAt >= 0 && guardAt < detailAt,
+    'is_cli_id 必须**先于** detail_by_id —— 裸 id 会被打到上游，同名条目会被当 MCP 取回详情，防线形同虚设');
+
+  /* P2-8/P2-9：前端。 */
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+    const conn = mk.match(/async function connectCliConnector\(id\)[\s\S]*?\n  \}/);
+    assert.ok(conn, v.tag + ': 无法定位 connectCliConnector');
+    // ⚠ 必须先剥掉注释：本函数里就有两处注释用 `Date.now()` 说明「为什么不能用它」，
+    // 朴素 includes 会让这条断言恒假（自指）。
+    const connCode = conn[0].replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    assert.ok(!/Date\.now\(\)/.test(connCode),
+      v.tag + ': 轮询超时不得用 Date.now() 墙钟 —— 合盖/挂起时定时器暂停而墙钟照走，唤醒后立刻误杀还在等扫码的会话');
+    assert.match(conn[0], /while \(ticks < CLI_POLL_TICKS\)/,
+      v.tag + ': 必须按累计 tick 计数判超时');
+    const ticks = mk.match(/var CLI_POLL_TICKS\s*=\s*Math\.floor\(CLI_POLL_BUDGET_MS\s*\/\s*CLI_POLL_TICK_MS\)/);
+    assert.ok(ticks, v.tag + ': CLI_POLL_TICKS 必须由 预算/间隔 推出，两处数字不得各写一份');
+
+    const disc = mk.match(/async function disconnectCliConnector\(id\)[\s\S]*?\n  \}/);
+    assert.ok(disc, v.tag + ': 无法定位 disconnectCliConnector');
+    assert.match(disc[0], /installing\[id\]\s*===\s*myLock[\s\S]{0,40}setInstalling\(id, false\)/,
+      v.tag + ': disconnect 的 finally 必须用 myLock 令牌守卫（与 install 同款），否则「断开期间点连接」会抹掉新一轮的锁');
+  });
+});
+
+test('㊴ 内核 CLI 流程必须有日志（本次无法定位的直接原因）', () => {
+  const cli = read(path.join(REPO, 'gourd-work', 'core', 'src', 'mcp', 'featured.rs'));
+  // 关键节点各留一条：装包开始/完成、子进程启动、取消、超时、抓到 URL、校验结果、终态。
+  const need = [
+    ['开始安装', /\[cli-connector\] \{\} 开始安装/],
+    ['安装完成', /\[cli-connector\] \{\} 安装完成/],
+    ['子进程启动', /\[cli-connector\] \{\} 执行 /],
+    ['取消', /\[cli-connector\] \{\} 已取消/],
+    ['命令超时', /\[cli-connector\] \{\} 命令超时/],
+    ['抓到授权 URL', /\[cli-connector\] \{\} 抓到授权 URL/],
+    ['校验结果', /\[cli-connector\] \{\} 授权校验结果/],
+    ['流程完成', /\[cli-connector\] \{\} 授权流程完成/],
+    ['流程失败', /\[cli-connector\] \{\} 授权流程失败/],
+    ['收到取消请求', /\[cli-connector\] \{\} 收到取消请求/],
+  ];
+  need.forEach(([name, re]) => {
+    assert.match(cli, re, '内核 CLI 流程缺「' + name + '」日志 —— 零日志会让「扫码没反应」类报障完全无法定位');
+  });
+  // 关键节点必须是 info 及以上（debug 在默认配置下看不到，等于没打）。
+  const infoCount = (cli.match(/tracing::info!\(\s*"\[cli-connector\]/g) || []).length;
+  assert.ok(infoCount >= 5, '至少 5 条 info 级日志（debug 级在默认配置下不可见 = 等于没打），实际 ' + infoCount);
 });

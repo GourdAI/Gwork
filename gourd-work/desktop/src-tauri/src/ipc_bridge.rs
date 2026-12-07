@@ -355,19 +355,32 @@ const BRIDGE_JS: &str = r#"
        这里只是把 6 个 command 暴露给 app-account.js。密码只在 invoke 参数里
        短暂出现，绝不落 localStorage / settings.json。 */
     authStatus: function () { return invoke('auth_status'); },
-    authLogin: function (username, password) {
-      return invoke('auth_login', { username: String(username || ''), password: String(password || '') });
+    /* 人机校验（滑块）：captchaRequired 判定后台是否要求；captchaChallenge 取挑战
+       （id/主图/滑块图/起始坐标，不含答案）；captchaVerify 提交拖动终点（原图像素）
+       换一次性 captcha_ticket，随后随 authLogin/authRegister/authSendCode 一起提交。 */
+    authCaptchaRequired: function () { return invoke('auth_captcha_required'); },
+    authCaptchaChallenge: function () { return invoke('auth_captcha_challenge'); },
+    authCaptchaVerify: function (id, x, y) {
+      return invoke('auth_captcha_verify', { id: String(id || ''), x: Math.round(Number(x) || 0), y: Math.round(Number(y) || 0) });
     },
-    authRegister: function (username, password, email, verificationCode) {
+    authLogin: function (username, password, captchaTicket) {
+      return invoke('auth_login', {
+        username: String(username || ''),
+        password: String(password || ''),
+        captchaTicket: captchaTicket ? String(captchaTicket) : null
+      });
+    },
+    authRegister: function (username, password, email, verificationCode, captchaTicket) {
       return invoke('auth_register', {
         username: String(username || ''),
         password: String(password || ''),
         email: String(email || ''),
-        verificationCode: String(verificationCode || '')
+        verificationCode: String(verificationCode || ''),
+        captchaTicket: captchaTicket ? String(captchaTicket) : null
       });
     },
-    authSendCode: function (email) {
-      return invoke('auth_send_code', { email: String(email || '') });
+    authSendCode: function (email, captchaTicket) {
+      return invoke('auth_send_code', { email: String(email || ''), captchaTicket: captchaTicket ? String(captchaTicket) : null });
     },
     authConfig: function () { return invoke('auth_config'); },
     authLogout: function () { return invoke('auth_logout'); },

@@ -1,4 +1,4 @@
-package middleware
+﻿package middleware
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -289,4 +290,51 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "1", webCount)
 	})
+}
+
+func TestEmailVerificationTargetRateLimitPerEmail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer, _ := useRateLimitMiniRedis(t)
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	router.GET("/verify", EmailVerificationRateLimit(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+
+	// 不同 IP、同一邮箱：IP 维度各自放行，邮箱维度累计到上限后拒绝
+	for i := 0; i < EmailVerificationTargetMaxRequests; i++ {
+		resp := performRateLimitRequest(router, "/verify?email=Victim@Example.com", "198.51.100."+strconv.Itoa(i+1)+":1234")
+		assert.Equal(t, http.StatusNoContent, resp.Code, "request %d should pass", i)
+	}
+	resp := performRateLimitRequest(router, "/verify?email=victim@example.com", "198.51.100.200:1234")
+	assert.Equal(t, http.StatusTooManyRequests, resp.Code)
+	assert.Contains(t, resp.Body.String(), "Too many verification emails for this address")
+
+	// 大小写归一：同一邮箱不同写法命中同一计数器
+	key := redisIPRateLimitKey(EmailVerificationTargetMark, "victim@example.com")
+	assert.True(t, redisServer.Exists(key))
+	count, err := redisServer.Get(key)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.Itoa(EmailVerificationTargetMaxRequests+1), count)
+}
+
+func TestEmailVerificationTargetRateLimitDoesNotBurnOnIPReject(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer, _ := useRateLimitMiniRedis(t)
+
+	router := gin.New()
+	require.NoError(t, router.SetTrustedProxies(nil))
+	router.GET("/verify", EmailVerificationRateLimit(), func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+
+	// 同一 IP 连打 3 次：第 3 次被 IP 维度拒绝，不应消耗邮箱维度名额
+	for i := 0; i < 3; i++ {
+		performRateLimitRequest(router, "/verify?email=a@example.com", "203.0.113.5:1234")
+	}
+	key := redisIPRateLimitKey(EmailVerificationTargetMark, "a@example.com")
+	count, err := redisServer.Get(key)
+	require.NoError(t, err)
+	assert.Equal(t, "2", count, "target counter must only reflect requests that passed the IP window")
 }

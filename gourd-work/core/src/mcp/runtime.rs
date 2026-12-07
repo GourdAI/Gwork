@@ -124,6 +124,63 @@ pub fn managed_marker(id: RuntimeId) -> Option<PathBuf> {
     }
 }
 
+/// 在指定根目录下找探针文件（`run_install` 校验 staging 用，避免提前落位）。
+///
+/// 兼容两种布局：Windows 发行 zip 落在根目录（`npx.cmd`），Unix tar.gz 落在
+/// `bin/` 下（`bin/npx.cmd` —— `extract_wanted_targz` 就是按后者记 got_marker 的）。
+fn marker_in(root: &Path, id: RuntimeId) -> Option<PathBuf> {
+    let m = id.marker();
+    [m.to_string(), format!("bin/{}", m)]
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.is_file())
+}
+
+/// 在指定根目录下找**可用的 npm 启动器**。
+///
+/// # 为什么必须单独判（2026-12-08 codereview P1-5）
+///
+/// CLI 连接器链路真正需要的是 **npm**（`npm install <厂商 CLI>`），而幂等探针
+/// `managed_marker(Node)` 判的是 **npx.cmd**。旧实现假定「marker 是 npx.cmd，
+/// 同目录必有 npm.cmd」——一旦出现「npx.cmd 在、npm.cmd 缺」（zip 结构变化 /
+/// 提取不完整 / 用户手删），`start()` 会因 marker 存在直接返回 done **不重装**，
+/// 而 `npm_program()` 仍解析不到 npm：用户永远卡在「Node 已安装但未找到 npm」，
+/// **无法通过自动代装修复**，只能手动装 Node —— 这正是本次报障那台无 Node
+/// 机器的残留风险。
+///
+/// 跨平台布局：Windows zip 落根目录 `npm.cmd`，Unix tar.gz 落 `bin/npm`。
+fn npm_in(root: &Path) -> Option<PathBuf> {
+    ["npm.cmd", "npm", "bin/npm.cmd", "bin/npm"]
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.is_file())
+}
+
+/// 自管目录里该运行时是否**完整可用**（探针 + Node 额外要求 npm 启动器）。
+///
+/// 这是幂等短路与落位校验的**唯一判据**：只认探针会把「装了一半」的目录
+/// 永久当成已安装（见 [`npm_in`] 的说明）。
+pub fn managed_ready(id: RuntimeId) -> bool {
+    ready_in(&runtimes_dir().join(id.as_str()), id)
+}
+
+fn ready_in(root: &Path, id: RuntimeId) -> bool {
+    if marker_in(root, id).is_none() {
+        return false;
+    }
+    match id {
+        // stdio 链路只要 npx；CLI 链路要 npm —— 这里统一按「两者都在」要求，
+        // 少一个就重装（重装成本是一次下载，卡死用户的成本是永久不可用）。
+        RuntimeId::Node => npm_in(root).is_some(),
+        RuntimeId::Uv => true,
+    }
+}
+
+/// 自管 Node 目录里的 npm 启动器（CLI 连接器链路的解析入口）。
+pub fn managed_npm() -> Option<PathBuf> {
+    npm_in(&runtimes_dir().join(RuntimeId::Node.as_str()))
+}
+
 /// 把应用自管运行时目录前置到**当前进程**的 PATH（幂等）。
 ///
 /// 只改进程环境，不落注册表 / 不改用户 PATH：代装是应用内务，卸载应用即
@@ -396,7 +453,7 @@ impl RuntimeInstaller {
             Some(s) => s.status.clone(),
             None => InstallStatus {
                 runtime: key,
-                phase: if managed_marker(id).is_some() { "done".into() } else { "idle".into() },
+                phase: if managed_ready(id) { "done".into() } else { "idle".into() },
                 received: 0,
                 total: 0,
                 error: String::new(),
@@ -415,9 +472,11 @@ impl RuntimeInstaller {
         let key = id.as_str().to_string();
         {
             let mut map = self.sessions.lock().await;
-            // 幂等：探针文件已在（本机装过/上次会话已完成）→ 直接 done，绝不重复
-            // 下载。用户修好环境后重开弹窗、或另一条目再次触发同一运行时，都秒回。
-            if managed_marker(id).is_some() {
+            // 幂等：**完整可用**（探针 + Node 的 npm）才短路，绝不重复下载。
+            // 用户修好环境后重开弹窗、或另一条目再次触发同一运行时，都秒回。
+            // ⚠ 判据不能用 `managed_marker`（只认 npx.cmd）：见 `npm_in` 的说明，
+            // 缺 npm.cmd 的半成品目录会被永久当成已安装，CLI 链路永远修不好。
+            if managed_ready(id) {
                 ensure_managed_on_path();
                 let st = InstallStatus {
                     runtime: key.clone(),
@@ -571,8 +630,14 @@ async fn run_install(id: RuntimeId, recipe: &Recipe, mgr: &Arc<RuntimeInstaller>
         }
     }
     ensure_managed_on_path();
-    if managed_marker(id).is_none() {
-        return Err(format!("安装完成但未找到 {}，安装包结构可能已变化", id.marker()));
+    // 落位后必须按「完整可用」校验：探针 + Node 的 npm 缺一即判失败（见 npm_in）。
+    // 旧实现只查探针，缺 npm.cmd 的目录会被记成 done，CLI 链路永久不可自愈。
+    if !managed_ready(id) {
+        return Err(format!(
+            "安装完成但未找到可用的 {}（探针 {} 或 npm 启动器缺失），安装包结构可能已变化",
+            id.display(),
+            id.marker()
+        ));
     }
     Ok(())
 }

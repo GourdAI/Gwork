@@ -8047,6 +8047,8 @@
     "Ask one model to draft a report, another to build the slides.": "Ask one model to draft a report, another to build the slides.",
     "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.": "GWork brings models, agents, skills and your local files into one desktop workspace, so the conversation, the code and the documents all stay in the same place.",
     "Star on GitHub": "Star on GitHub",
-    "Star on Gitee": "Star on Gitee"
+    "Star on Gitee": "Star on Gitee",
+    "Slide right to complete verification": "Slide right to complete verification",
+    "Verification failed, please try again": "Verification failed, please try again"
   }
 }

@@ -517,8 +517,15 @@
      *  页面源不是内核源，相对路径会落到 SPA fallback 拿回 index.html，图片解码
      *  失败 → onerror 移除 <img> → 图标永远只剩首字母底。kernel-bridge 注入了
      *  __gworkApiUrl 就用它取内核绝对地址；浏览器模式直接用相对路径。
-     *  必须同步拼串：innerHTML 插入的 <img> 会立刻发请求，事后改 src 已经晚了。 */
+     *  必须同步拼串：innerHTML 插入的 <img> 会立刻发请求，事后改 src 已经晚了。
+     *
+     *  ⚠ **内置图标例外**（精选连接器落盘的 `iconUrl` = `img/connectors/xxx.png`）：
+     *  它是随安装包分发的 UI 资源，必须直接用页面相对地址——塞进内核代理会被
+     *  SSRF 门禁拒（非 http(s) 一律不放行）而 404，已安装卡图标就退回字母底了。
+     *  判定用 `img/` 前缀，与 app-mcp-market.js iconSrc 完全同一口径。 */
     function mcpIconSrc(iconUrl) {
+        if (!iconUrl) return '';
+        if (iconUrl.indexOf('img/') === 0) return iconUrl;
         var path = '/web/settings/skills/icon?url=' + encodeURIComponent(iconUrl);
         return (typeof window.__gworkApiUrl === 'function') ? window.__gworkApiUrl(path) : path;
     }

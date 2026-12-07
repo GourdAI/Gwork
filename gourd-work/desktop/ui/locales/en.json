@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Downloading new version {0}",
       "update_tooltip_downloaded": "Version {0} is ready — click to install and restart",
       "drag_to_sort": "Drag to reorder",
-      "section_recent": "Recent",
-      "section_groups": "Groups",
+      "section_recent": "Chats",
+      "section_groups": "Workspaces",
       "more_actions": "More actions"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Runtime installed. Connecting the connector…",
         "rt_failed": "Runtime installation failed: {msg}",
         "rt_conn_failed": "Runtime installed, but the connector still failed to connect: {msg}",
-        "connecting": "Connecting…"
+        "connecting": "Connecting…",
+        "cli_scan_hint": "Complete the QR authorization on the opened page: {msg}",
+        "cli_connected": "Connected",
+        "cli_failed": "Connection failed",
+        "cli_failed_reason": "Connection failed: {msg}",
+        "cli_timeout": "Authorization timed out, please retry",
+        "cli_disconnect": "Disconnect",
+        "cli_disconnected": "Disconnected",
+        "cli_disconnect_failed": "Disconnect failed",
+        "cli_scan_body": "Scan the QR code below with your phone and confirm. This page closes automatically once done.",
+        "cli_installing": "Downloading connector runtime…",
+        "cli_open_ext": "QR code not showing? Open in browser",
+        "cli_scan_title": "Scan to authorize"
       },
       "title": "MCP Servers",
       "desc": "Manage external tool servers to extend file, database, browser capabilities",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "This sign-in was revoked, for example by a password change or by signing out on another device. Please sign in again.",
     "err_unauthorized": "Your sign-in credential is invalid. Please sign in again.",
     "err_internal": "The sign-in service is temporarily unavailable. Please try again later.",
-    "err_session_limit": "You have reached the sign-in limit for this account. The least recently used sign-in was released automatically. If you still cannot sign in, open Security > Login sessions in the web console and sign out other devices."
+    "err_session_limit": "You have reached the sign-in limit for this account. The least recently used sign-in was released automatically. If you still cannot sign in, open Security > Login sessions in the web console and sign out other devices.",
+    "captcha_title": "Security verification",
+    "captcha_refresh": "New image",
+    "captcha_cancel": "Cancel",
+    "captcha_failed": "Verification failed, please try again"
   },
   "task_notify": {
     "completed": "Task finished",

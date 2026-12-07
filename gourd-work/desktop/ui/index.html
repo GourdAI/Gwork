@@ -110,22 +110,9 @@
             </button>
         </div>
     </div>
-    <!-- 历史区操作行（2026-12 对标 WorkBuddy：对话/项目不再分 tab，列表统一为「最近 + 分组」）：
-         右侧为展开/收起全部、搜索、清空三个操作按钮。 -->
-    <div class="history-tabs-row" id="historyScopeBar">
-        <div class="history-tab-actions">
-            <button class="sidebar-icon-btn" id="expandAllBtn" data-i18n-title="app.sidebar.expand_all" style="display:none;">
-                <svg class="expand-all-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-                <svg class="collapse-all-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-            </button>
-            <button class="sidebar-icon-btn" id="filterListBtn" data-i18n-title="app.sidebar.search">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            </button>
-            <button class="sidebar-icon-btn" id="clearAllBtn" data-i18n-title="app.sidebar.clear_all">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-            </button>
-        </div>
-    </div>
+    <!-- 历史区操作按钮（展开/收起全部、搜索、清空）由 app-history.js 的 sidebarSectionHtml
+         直接渲染进「工作空间」区块标题行右侧（.sidebar-section-acts），节点 id 不变
+         （#expandAllBtn / #filterListBtn / #clearAllBtn），事件全部走 document 级委派。 -->
     <div class="sidebar-search-bar" id="sidebarSearchBar" style="display:none;">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <input type="text" id="sidebarSearchInput" data-i18n-placeholder="app.search_history" autocomplete="off"/>

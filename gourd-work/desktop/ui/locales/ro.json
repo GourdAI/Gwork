@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Se descarcă versiunea nouă {0}",
       "update_tooltip_downloaded": "Versiunea {0} este gata — click pentru a instala și reporni",
       "drag_to_sort": "Trage pentru a reordona",
-      "section_recent": "Recente",
-      "section_groups": "Grupuri",
+      "section_recent": "Conversații",
+      "section_groups": "Spații de lucru",
       "more_actions": "Mai multe acțiuni"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Mediu instalat. Se conectează conectorul…",
         "rt_failed": "Instalarea mediului a eșuat: {msg}",
         "rt_conn_failed": "Mediul a fost instalat, dar conectorul tot nu se poate conecta: {msg}",
-        "connecting": "Conectare…"
+        "connecting": "Conectare…",
+        "cli_scan_hint": "Finalizați autorizarea QR pe pagina deschisă: {msg}",
+        "cli_connected": "Conectat",
+        "cli_failed": "Conectare eșuată",
+        "cli_failed_reason": "Conectare eșuată: {msg}",
+        "cli_timeout": "Autorizarea a expirat, reîncercați",
+        "cli_disconnect": "Deconectare",
+        "cli_disconnected": "Deconectat",
+        "cli_disconnect_failed": "Deconectare eșuată",
+        "cli_scan_body": "Scanați codul QR de mai jos cu telefonul și confirmați. Pagina se închide automat.",
+        "cli_installing": "Se descarcă mediul de execuție…",
+        "cli_open_ext": "Codul QR nu apare? Deschideți în browser",
+        "cli_scan_title": "Scanați pentru autorizare"
       },
       "title": "Servere MCP",
       "desc": "Gestionarea serverelor externe de instrumente (fișiere, baze de date, browsere)",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "Această sesiune a fost revocată, de exemplu în urma schimbării parolei sau a deconectării de pe alt dispozitiv. Autentifică-te din nou.",
     "err_unauthorized": "Datele tale de autentificare sunt invalide. Autentifică-te din nou.",
     "err_internal": "Serviciul de autentificare este temporar indisponibil. Încearcă din nou mai târziu.",
-    "err_session_limit": "Ai atins limita de sesiuni de autentificare active. Cea mai puțin folosită sesiune a fost eliberată automat. Dacă tot nu te poți autentifica, deschide în consola web Securitate > Sesiuni de autentificare și deconectează celelalte dispozitive."
+    "err_session_limit": "Ai atins limita de sesiuni de autentificare active. Cea mai puțin folosită sesiune a fost eliberată automat. Dacă tot nu te poți autentifica, deschide în consola web Securitate > Sesiuni de autentificare și deconectează celelalte dispozitive.",
+    "captcha_title": "Verificare de securitate",
+    "captcha_refresh": "Altă imagine",
+    "captcha_cancel": "Anulează",
+    "captcha_failed": "Verificarea a eșuat, încearcă din nou"
   },
   "task_notify": {
     "completed": "Sarcină încheiată",

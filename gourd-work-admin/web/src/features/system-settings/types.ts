@@ -193,6 +193,7 @@ export type AuthSettings = {
   WeChatServerToken: string
   WeChatAccountQRCodeImageURL: string
   TurnstileCheckEnabled: boolean
+  CaptchaProvider: 'close' | 'turnstile' | 'slider'
   TurnstileSiteKey: string
   TurnstileSecretKey: string
   'passkey.enabled': boolean

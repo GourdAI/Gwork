@@ -198,28 +198,9 @@ test('浏览器端（非桌面）仍走 web_mode 文案，不被降级分支抢�
     assert.ok(!area.includes(NO_UPDATER), 'web 场景不应复用桌面降级文案');
 });
 
-/* 两侧 UI 副本的语言包必须同时有这两个键。
-   static（Java 内核）与 desktop/ui（Rust 壳）是两份真实被消费的副本；本主题最初只改了
-   desktop/ui 单侧，而两侧当时逐字节一致。降级分支对 Java 消费方虽恒不命中（Electron
-   preload 与旧 Tauri 壳都暴露 updater*，已实测），但键缺失仍会在下次整体同步时把
-   修复冲掉，故直接把「两侧都有」钉成契约。 */
-test('static 侧语言包同步这两个键（否则下次镜像同步会冲掉修复）', () => {
-    const staticLocales = path.resolve(__dirname, '..', '..', '..',
-        'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'locales');
-    if (!fs.existsSync(staticLocales)) return; // 单仓检出（无 Java 模块）：显式跳过
-    const langs = fs.readdirSync(staticLocales).filter(f => f.endsWith('.json'));
-    assert.ok(langs.length >= 12, '自证：static 语言包只找到 ' + langs.length + ' 个，路径可能错了');
-    const missing = [];
-    for (const f of langs) {
-        const j = JSON.parse(fs.readFileSync(path.join(staticLocales, f), 'utf8'));
-        const ab = (j.settings || {}).about || {};
-        ['no_updater', 'open_download_page'].forEach(k => {
-            if (typeof ab[k] !== 'string' || !ab[k].trim()) missing.push(f + ':' + k);
-        });
-    }
-    assert.deepStrictEqual(missing, [], 'static 侧缺失: ' + missing.join(', '));
-});
-
+/* 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源。
+   原「static 侧语言包同步这两个键」测试（读 Java static/locales）随 Java 壳删除而移除；
+   唯一源的语言包键完整性由下一条测试钉死。 */
 test('12 个语言包都必须有这两个键（缺一个就会在该语言下露出键名）', () => {
     const langs = fs.readdirSync(LOCALES).filter(f => f.endsWith('.json'));
     assert.strictEqual(langs.length, 12, '语言包数量变化，请同步本断言');

@@ -718,20 +718,10 @@ test('⑤g 【配色】chip 与面板技能名必须走主题令牌，不得写�
 });
 
 /* =====================================================================
- * ⑥ 后端 displayName 双内核同口径（前端展示名的唯一来源）
+ * ⑥ 后端 hints 下发 displayName，且只信市场元数据（前端展示名的唯一来源）
+ *    2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：Java WebController 断言随旧壳删除移除，Rust 为唯一内核。
  * ===================================================================== */
-test('⑥ 双内核 hints 都下发 displayName，且只信市场元数据', () => {
-    const java = path.join(repoRoot, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'java',
-        'com', 'gourdai', 'core', 'portal', 'web', 'WebController.java');
-    const javaSrc = fs.readFileSync(java, 'utf8');
-    assert.match(javaSrc, /String displayName = SkillDisplayNames\.of\(skill\.getRealPath\(\)\);/,
-        'Java hints 必须走 SkillDisplayNames 单一出口（与市场卡、任务监控同源）');
-    assert.match(javaSrc, /item\.put\("displayName", displayName\.trim\(\)\);/,
-        'Java hints 必须把 displayName 放进响应');
-    // 展示名只作展示：路由键仍是 name
-    assert.match(javaSrc, /item\.put\("name", skill\.getName\(\)\);/,
-        'name（路由键）不得被展示名替换');
-
+test('⑥ 内核 hints 下发 displayName，且只信市场元数据', () => {
     const rs = fs.readFileSync(path.join(repoRoot, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
     const rows = sliceFunction(rs, 'fn skill_hint_rows(registry: &crate::skills::SkillRegistry) -> Vec<serde_json::Value> {',
         'skill_hint_rows');

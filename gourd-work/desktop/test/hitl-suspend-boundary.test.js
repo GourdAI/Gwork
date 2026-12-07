@@ -170,11 +170,10 @@ test('★ 后端：挂起中切 full 必须自动执行并续跑（不是只收�
     assert.ok(body.includes('Frame::hitl_released('), '收卡帧仍必须发（前端收掉待审批态）');
 });
 
-test('★ 前端：hitl 帧到达时按会话档位兜底自动放行（双镜像 + 三重门禁）', () => {
+test('★ 前端：hitl 帧到达时按会话档位兜底自动放行（唯一源 + 三重门禁；2026-12-03 gourdai-java 已删除）', () => {
     const fs = require('node:fs');
     const mirrors = [
-        path.join(__dirname, '..', 'ui', 'js', 'app-streaming.js'),
-        path.join(__dirname, '..', '..', '..', 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-streaming.js')
+        path.join(__dirname, '..', 'ui', 'js', 'app-streaming.js')
     ];
     for (const f of mirrors) {
         const src = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');

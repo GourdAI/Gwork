@@ -79,6 +79,12 @@ const REFRESH_LEAD_SECS: i64 = 60;
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// 单次 HTTP 超时。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// 滑块挑战 GET 的最大尝试次数（含首次）。见 `captcha_challenge` 的说明：
+/// 线上 nginx 间歇性 reset 连接，零重试会让约三成登录直接失败。
+/// 3 次的上限把「站点真的不可达」的最坏耗时压在 20s + 2×退避，仍在用户可接受范围。
+const CAPTCHA_CHALLENGE_ATTEMPTS: usize = 3;
+/// 滑块挑战重试退避：给对端一点恢复时间，同时避免连击撞上同一批连接问题。
+const CAPTCHA_CHALLENGE_RETRY_BACKOFF: Duration = Duration::from_millis(400);
 
 /// 对外暴露的登录态（不含任何凭据）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -280,6 +286,10 @@ pub struct AuthConfig {
     pub email_verification: bool,
     /// 是否允许密码注册（admin: common.PasswordRegisterEnabled）。
     pub password_register_enabled: bool,
+    /// 人机校验方式（admin: common.CaptchaProvider）：`close` / `turnstile` / `slider`。
+    /// 旧后台无该字段 → `close`（不弹滑块）。桌面端只接自建滑块；turnstile 需
+    /// 浏览器环境，桌面端无法嵌入，按 `close` 处理并在登录时由后台拒绝提示。
+    pub captcha_provider: String,
 }
 
 /// 纯解析 `GET /api/status`：只有「HTTP 2xx + 显式 `success:true` + data 里
@@ -306,10 +316,26 @@ fn parse_status_config(status: u16, body: &str) -> Option<AuthConfig> {
         .get("password_register_enabled")
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
+    // 旧后台无 captcha_provider 字段：按 close 处理，不因此判探测失败
+    let captcha_provider = data
+        .get("captcha_provider")
+        .and_then(|x| x.as_str())
+        .map(normalize_captcha_provider)
+        .unwrap_or_else(|| "close".to_string());
     Some(AuthConfig {
         email_verification,
         password_register_enabled,
+        captcha_provider,
     })
+}
+
+/// 归一化后台 `captcha_provider`：只有 `slider` 原样保留；`turnstile` 桌面端
+/// 无法嵌入（需浏览器 JS SDK）→ 按 `close` 处理；其余（含缺省/未知）一律 `close`。
+pub fn normalize_captcha_provider(raw: &str) -> String {
+    match raw {
+        "slider" => "slider".to_string(),
+        _ => "close".to_string(),
+    }
 }
 
 /// `GET /api/user/login/encryption-key` 的响应子集。
@@ -577,18 +603,25 @@ impl AuthState {
     }
 
     /// 发送注册邮箱验证码（admin: GET /api/verification?email=...）。
-    /// 返回后台的 message（成功提示或精确错误）。
-    pub async fn send_verification_code(&self, email: &str) -> Result<String, String> {
+    /// 返回后台的 message（成功提示或精确错误）。`captcha_ticket` 为滑块校验票据。
+    pub async fn send_verification_code(
+        &self,
+        email: &str,
+        captcha_ticket: &str,
+    ) -> Result<String, String> {
         self.ensure_host().await;
         let email = email.trim();
         if email.is_empty() {
             return Err("请先填写邮箱地址".to_string());
         }
-        let url = format!(
+        let mut url = format!(
             "{}/api/verification?email={}",
             self.host(),
             urlenc(email)
         );
+        if !captcha_ticket.is_empty() {
+            url.push_str(&format!("&captcha_ticket={}", urlenc(captcha_ticket)));
+        }
         let resp = self
             .client
             .get(&url)
@@ -622,6 +655,144 @@ impl AuthState {
             msg
         })
     }
+}
+
+/// 拼图滑块挑战（admin: GET /api/captcha/slider 的 data）。答案坐标不下发。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptchaChallenge {
+    pub id: String,
+    pub master_image: String,
+    pub tile_image: String,
+    pub tile_x: i64,
+    pub tile_y: i64,
+    pub tile_width: i64,
+    pub tile_height: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// 后台 `captcha_provider` 归一化后 `== "slider"` 即需要先过滑块再提交。
+pub fn slider_captcha_required(cfg: &AuthConfig) -> bool {
+    cfg.captcha_provider == "slider"
+}
+
+impl AuthState {
+    /// 取一次拼图滑块挑战（admin: GET /api/captcha/slider）。
+    ///
+    /// 【为什么必须重试】这是**幂等 GET**，重试无副作用（最坏多占一个限流名额），
+    /// 而线上 nginx 存在**间歇性 TLS 连接重置**：实测同一地址连续 13 次请求里
+    /// 有 4 次 `Connection was reset`（连 /api/status 这种 1.4KB 的小响应也会中），
+    /// 与 Accept-Encoding / 请求头无关。旧实现零重试，于是用户点「登录」约有
+    /// 30% 概率直接看到 `error sending request for url (.../api/captcha/slider)`
+    /// 而无法继续 —— 这正是「PC 客户端登录有问题」的直接症状。
+    ///
+    /// 只重试**传输层**失败（`.send()` 报错）：一旦拿到 HTTP 响应，
+    /// 业务判定（限流 / CAPTCHA_DISABLED）必须如实上报，不能被重试掩盖。
+    pub async fn captcha_challenge(&self) -> Result<CaptchaChallenge, String> {
+        self.ensure_host().await;
+        let url = format!("{}/api/captcha/slider", self.host());
+        let mut last_err = String::new();
+        for attempt in 0..CAPTCHA_CHALLENGE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(CAPTCHA_CHALLENGE_RETRY_BACKOFF).await;
+            }
+            let sent = self
+                .client
+                .get(&url)
+                .header("Origin", request_origin(&self.host()))
+                .header("Accept", "application/json")
+                .send()
+                .await;
+            let resp = match sent {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // 传输层失败（连接重置 / 超时）：可安全重试
+                    tracing::warn!(
+                        "slider captcha challenge transport failure (attempt {}/{}): {}",
+                        attempt + 1,
+                        CAPTCHA_CHALLENGE_ATTEMPTS,
+                        e
+                    );
+                    last_err = format!("无法连接后台: {}", e);
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+            let v: serde_json::Value = serde_json::from_str(&body)
+                .map_err(|_| format!("后台返回无法解析（{}）", status.as_u16()))?;
+            if !status.is_success() || v.get("success").and_then(|x| x.as_bool()) != Some(true) {
+                // 业务失败：限流 / 未启用等，如实上报，不重试
+                let msg = v
+                    .get("message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Err(if msg.is_empty() {
+                    format!("获取人机校验失败（HTTP {}）", status.as_u16())
+                } else {
+                    msg
+                });
+            }
+            let data = v
+                .get("data")
+                .ok_or_else(|| "后台未返回人机校验数据".to_string())?;
+            return serde_json::from_value::<CaptchaChallenge>(data.clone())
+                .map_err(|_| "后台人机校验数据格式不正确".to_string());
+        }
+        Err(last_err)
+    }
+
+    /// 校验滑动坐标换取一次性 captcha_ticket（admin: POST /api/captcha/slider/verify）。
+    /// 坐标必须是**原图像素**（前端按显示缩放换算后再调用）。
+    pub async fn captcha_verify(
+        &self,
+        id: &str,
+        x: i64,
+        y: i64,
+    ) -> Result<String, String> {
+        self.ensure_host().await;
+        let url = format!("{}/api/captcha/slider/verify", self.host());
+        let resp = self
+            .client
+            .post(&url)
+            .header("Origin", request_origin(&self.host()))
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({ "id": id, "x": x, "y": y }))
+            .send()
+            .await
+            .map_err(|e| format!("无法连接后台: {}", e))?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let v: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|_| format!("后台返回无法解析（{}）", status.as_u16()))?;
+        if !status.is_success() || v.get("success").and_then(|x| x.as_bool()) != Some(true) {
+            let msg = v
+                .get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            return Err(if msg.is_empty() {
+                "验证失败，请重试".to_string()
+            } else {
+                msg
+            });
+        }
+        v.get("data")
+            .and_then(|d| d.get("captcha_ticket"))
+            .and_then(|t| t.as_str())
+            .map(|t| t.to_string())
+            .ok_or_else(|| "后台未返回验证票据".to_string())
+    }
+}
+
+/// 把 captcha_ticket 作为 query 参数拼到 URL 后（已有 `?` 时用 `&`）。
+fn with_captcha_ticket(url: &str, ticket: &str) -> String {
+    if ticket.is_empty() {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{}{}captcha_ticket={}", url, sep, urlenc(ticket))
 }
 
 /// 最小 URL 编码：邮箱只会出现 @ . _ - 与字母数字，其余按百分号编码。
@@ -1099,14 +1270,23 @@ impl AuthState {
     /// 登录。成功后写内存 + keyring，并启动保活任务。
     /// 后台开启密码加密传输时，自动取公钥并以 v2 信封提交
     /// （明文 password 在该配置下会被后台判 Invalid parameters）。
-    pub async fn login(&self, username: &str, password: &str) -> Result<AuthStatus, String> {
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        captcha_ticket: &str,
+    ) -> Result<AuthStatus, String> {
         self.ensure_host().await;
         let _guard = self.session_lock.lock().await;
         // 本机上一份会话的快照，必须在 self.store(Some(..)) 覆盖之前取：
         // 覆盖之后旧 refresh token 就永久丢失，那份 Session 在服务端会一直
         // active 到绝对上限到期。见 revoke_superseded_session_request。
         let superseded = self.snapshot();
-        let url = format!("{}/api/user/login", self.host());
+        // 滑块人机校验票据作为 query 参数（中间件优先读 query）
+        let url = with_captcha_ticket(
+            &format!("{}/api/user/login", self.host()),
+            captcha_ticket,
+        );
         let mut payload = serde_json::json!({ "username": username, "password": password });
         // 是否需要加密，只问 /api/user/login/encryption-key 这一个端点。
         // 不再依赖 /api/status 的探测结果 —— 见 login_encryption 的说明。
@@ -1192,9 +1372,13 @@ impl AuthState {
         password: &str,
         email: &str,
         verification_code: &str,
+        captcha_ticket: &str,
     ) -> Result<AuthStatus, String> {
         self.ensure_host().await;
-        let url = format!("{}/api/user/register", self.host());
+        let url = with_captcha_ticket(
+            &format!("{}/api/user/register", self.host()),
+            captcha_ticket,
+        );
         // 与登录同一套加密判定：后台开启 PASSWORD_LOGIN_ENCRYPTION 后，注册若
         // 仍发明文 `password` 就是一条绕开加密的旁路（管理员以为「密码不再明文
         // 传输」，实际上注册请求里还是明文）。
@@ -1238,7 +1422,22 @@ impl AuthState {
         let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
         // 注册响应没有 data 字段，单独按 success 判定。
         parse_register_response(status, &body)?;
-        self.login(username, password).await
+        // 滑块模式下后台随成功响应下发一张短寿命 ticket，供「注册即登录」的
+        // login 请求通过 CaptchaCheck（ticket 一次性；旧后台无该字段则为空串）。
+        let auto_ticket = Self::register_login_ticket(&body);
+        self.login(username, password, &auto_ticket).await
+    }
+
+    /// 从注册成功响应中提取后台附带的「注册即登录」captcha_ticket（无则空串）。
+    fn register_login_ticket(body: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("captcha_ticket")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
     }
 
     /// 刷新会话。成功后更新 access token **与** 轮换后的 refresh cookie，
@@ -1663,9 +1862,12 @@ pub async fn auth_login(
     app: tauri::AppHandle,
     username: String,
     password: String,
+    captcha_ticket: Option<String>,
 ) -> Result<AuthStatus, String> {
     let state = state_of(&app)?;
-    let status = state.login(&username, &password).await?;
+    let status = state
+        .login(&username, &password, captcha_ticket.as_deref().unwrap_or(""))
+        .await?;
     // 换账号 / 同账号重登：必须先清掉旧凭据再强制重取。否则 prime 的缓存
     // 命中（同 user_id 有非空 key）会跳过服务端查询，旧 key（可能已被删/
     // 重置，或干脆属于上一个账号）会一直用下去。
@@ -1683,10 +1885,17 @@ pub async fn auth_register(
     password: String,
     email: String,
     verification_code: String,
+    captcha_ticket: Option<String>,
 ) -> Result<AuthStatus, String> {
     let state = state_of(&app)?;
     let status = state
-        .register(&username, &password, &email, &verification_code)
+        .register(
+            &username,
+            &password,
+            &email,
+            &verification_code,
+            captcha_ticket.as_deref().unwrap_or(""),
+        )
         .await?;
     // 注册成功后 Register 内部会再 login 一次；新用户此时已有 admin 自动建的 key。
     gourd_work_core::official::clear();
@@ -1696,8 +1905,41 @@ pub async fn auth_register(
 }
 
 #[tauri::command]
-pub async fn auth_send_code(app: tauri::AppHandle, email: String) -> Result<String, String> {
-    state_of(&app)?.send_verification_code(&email).await
+pub async fn auth_send_code(
+    app: tauri::AppHandle,
+    email: String,
+    captcha_ticket: Option<String>,
+) -> Result<String, String> {
+    state_of(&app)?
+        .send_verification_code(&email, captcha_ticket.as_deref().unwrap_or(""))
+        .await
+}
+
+/// 滑块人机校验：取一次拼图挑战（id/主图/滑块图/起始坐标，不含答案）。
+#[tauri::command]
+pub async fn auth_captcha_challenge(app: tauri::AppHandle) -> Result<CaptchaChallenge, String> {
+    state_of(&app)?.captcha_challenge().await
+}
+
+/// 滑块人机校验：提交拖动终点（原图像素）换取一次性 captcha_ticket。
+#[tauri::command]
+pub async fn auth_captcha_verify(
+    app: tauri::AppHandle,
+    id: String,
+    x: i64,
+    y: i64,
+) -> Result<String, String> {
+    state_of(&app)?.captcha_verify(&id, x, y).await
+}
+
+/// 后台是否要求先过滑块（captcha_provider == slider）。
+#[tauri::command]
+pub async fn auth_captcha_required(app: tauri::AppHandle) -> Result<bool, String> {
+    let cfg = state_of(&app)?
+        .auth_config()
+        .await
+        .ok_or_else(|| "后台暂不可用，无法获取人机校验配置".to_string())?;
+    Ok(slider_captcha_required(&cfg))
 }
 
 #[tauri::command]

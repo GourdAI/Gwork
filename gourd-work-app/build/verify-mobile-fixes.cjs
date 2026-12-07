@@ -828,7 +828,7 @@ const mdUtilsJs = mdUtilsSrc
 	.replace(/\bas MdPart\b/g, '')
 	.replace(/:\s*string\[\]/g, '')
 	.replace(/:\s*string\b/g, '').replace(/:\s*number\b/g, '').replace(/:\s*boolean\b/g, '');
-const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols };')();
+const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols, mdTableWidths, mdCellPlain, mdCellText };')();
 const styled = md.prepareMdHtml('<h2>真因</h2><p>这是 <strong>加粗</strong> 与 <code>inline</code></p><pre><code class="language-ts">const a = 1</code></pre>', false);
 assert.ok(/<h2 style="[^"]*font-size:18px/.test(styled), 'h2 must get the PC-aligned 18px heading style');
 assert.ok(/<strong>加粗<\/strong>/.test(styled), 'inline semantics must survive untouched');
@@ -937,9 +937,11 @@ assert.ok(tRows[0].cells.length === 2 && tRows[0].cells[0].html === 'A' && tRows
 	'mdTableRows must keep cell inner HTML and the parser text-align');
 assert.ok(tRows[2].cells[0].html === '<strong>x</strong>' && tRows[2].cells[1].html === '',
 	'mdTableRows must keep inline semantics and tolerate empty cells');
-// 【codereview 缺陷 A · 2026-12-02】首版按「行」渲染：每行独立 flex row、格由内容撑宽 →
-// 同一列各行宽不同、竖线全错位（原生没有 table 布局）。改列主序：列容器内 align-items
-// 默认 stretch → 该列所有格拉齐到最宽格 = 真正的 table 列宽。
+// 【2026-12-06 真机像素取证 · 列主序被证伪】列主序（每列一个 column 容器、格靠 stretch
+// 对齐）只保证列宽一致，却让每列独立纵向堆叠 → 行高由该列内容决定，同一逻辑行的各格顶边
+// 不在一条线上（截图取证：列 0 文字带 y=252-262，列 1/列 2 在 y=240-251，后续行全错位）。
+// 正确取舍：行主序渲染（行高一致由 row 的 cross 轴 stretch 保证）+ 列宽由 mdTableWidths 算死。
+// mdTableCols 降级为「按列统计」的纯函数（供 mdTableWidths 用），不再参与渲染。
 const tCols = md.mdTableCols(tRows);
 assert.ok(tCols.length === 2 && tCols[0].length === 3 && tCols[1].length === 3,
 	'mdTableCols must transpose rows into columns (one entry per column, all rows present)');
@@ -951,29 +953,131 @@ const ragged = md.mdTableCols([{ header: true, cells: [{ html: 'A', align: '' },
 assert.ok(ragged.length === 2 && ragged[0].length === 2 && ragged[1].length === 2, 'mdTableCols must clip ragged rows to the header column count');
 assert.ok(/<scroll-view v-else-if="seg\.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"/.test(mdCompSrc),
 	'table blocks must render inside a real horizontal scroll-view (UCSS has no overflow:scroll)');
-assert.ok(/v-for="\(col, ci\) in tableCols\(seg\.rows\)"/.test(mdCompSrc) && /class="app-md-text__tcol"/.test(mdCompSrc),
-	'table must render column-major (one column container per column) so cells in a column stretch to the same width (row-major flex rows misalign columns)');
-assert.ok(/&__tcol \{[^}]*flex-direction: column;/.test(mdCompSrc), 'table column container must be a column flex box (cells stack vertically, stretch horizontally)');
-assert.ok(/&__table \{[^}]*flex-direction: row;/.test(mdCompSrc), 'table body must lay columns out in a row');
-assert.ok(!/app-md-text__trow/.test(mdCompSrc), 'row-major table rendering must not come back (columns misalign without a real table layout)');
-// 【codereview 缺陷 B】flex-shrink:0 且无上限 → 一句话格把表格拉成千像素；cell 必须封顶在格内折行
-assert.ok(/&__tcell \{[^}]*flex-shrink: 0;[^}]*max-width: 240px;/.test(mdCompSrc),
-	'table cells must not shrink but must be capped (max-width) so a long sentence wraps inside the cell instead of stretching the table');
+// 锁⑦（2026-12-06 反转）：表格必须【行主序】渲染，且列主序渲染不得复活。
+assert.ok(/v-for="\(row, ri\) in seg\.rows"[\s\S]{0,120}class="app-md-text__trow"/.test(mdCompSrc),
+	'table must render row-major (one row container per row): row-major keeps same-row cells on one baseline via cross-axis stretch');
+assert.ok(/&__trow \{[^}]*flex-direction: row;[^}]*align-items: stretch;/.test(mdCompSrc),
+	'table row container must be a row flex box with align-items:stretch (same-row cells must share one height)');
+assert.ok(/&__table \{[^}]*flex-direction: column;/.test(mdCompSrc), 'table body must stack rows vertically');
+assert.ok(!/app-md-text__tcol/.test(stripComments(mdCompSrc)) && !/tableCols\(/.test(stripComments(mdCompSrc)),
+	'column-major rendering must not come back (each column stacks independently, so same-row cells land on different baselines)');
+// 锁⑧（2026-12-06）：列宽必须由纯函数算死给到每一格（跨行必然等宽），不得再靠 stretch 猜。
+assert.ok(/:style="tableColStyle\(seg\.rows, ci\)"/.test(mdCompSrc),
+	'every cell must receive the column width style so cells in the same column are exactly equal in width');
+assert.ok(/function tableColStyle\(rows: MdTableRow\[\], ci: number\): string/.test(mdCompSrc)
+	&& /widthsMemo = mdTableWidths\(rows\)/.test(mdCompSrc),
+	'column widths must come from the shared mdTableWidths pure function (single implementation)');
+assert.ok(/import \{[^}]*mdTableWidths[^}]*\} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+	'app-md-text must import mdTableWidths from the shared table projection module');
+// 【codereview 自审】列号越界必须有兜底宽度（空串 = 该格既无 width 也无 shrink，会被压成竖排）
+assert.ok(/return 'width:56px;flex-shrink:0;'/.test(mdCompSrc),
+	'out-of-range columns must fall back to a real width (an empty style leaves the cell with no width and no flex-shrink, so it collapses into vertical wrapping)');
+// 表体必须铺满气泡宽（列宽算死 + UCSS flex-basis:none 时，grow 拿不到余量）
+assert.ok(/&__table \{[^}]*width: 100%;/.test(mdCompSrc),
+	'table body must span the bubble width (column widths are pinned and UCSS flex-basis defaults to none, so flex-grow cannot fill the remainder)');
+// 【codereview 自审 · 撤回】text-align 必须挂在文字节点上：UCSS 样式不继承，挂在单元格 view 上无效
+assert.ok(/:style="cellTextStyle \+ cellStyle\(cell\)"/.test(mdCompSrc) && /:style="cellRichStyle \+ cellStyle\(cell\)"/.test(mdCompSrc),
+	'text-align must stay on the text/rich-text nodes (UCSS does not inherit: text-align on the cell view would silently do nothing)');
+assert.ok(!/tableColStyle\(seg\.rows, ci\) \+ cellStyle\(cell\)"/.test(mdCompSrc),
+	'cellStyle must not move onto the cell view (alignment would be lost: styles do not inherit in UCSS)');
+// mdTableWidths 纯函数口径：CJK 计 2、标签不计、夹在 [56,240]、同列等宽、shrink:0 不 grow
+{
+	const wRows = [{ header: true, cells: [{ html: '连接器', align: '' }, { html: 'B', align: '' }] },
+		{ header: false, cells: [{ html: '<strong>飞书</strong>', align: '' }, { html: '很长的一个句子用来撑宽这一列的宽度上限', align: '' }] }];
+	const w = md.mdTableWidths(wRows);
+	assert.ok(w.length === 2, 'mdTableWidths must emit one width per column');
+	assert.ok(/^width:\d+px;flex-shrink:0;$/.test(w[0]) && /^width:\d+px;flex-shrink:0;$/.test(w[1]),
+		'each column width must carry px width + flex-shrink:0 (and NO flex-grow: UCSS flex-basis defaults to none so grow cannot allocate)');
+	assert.deepEqual(md.mdTableWidths(wRows), w, 'mdTableWidths must be pure (same rows -> same widths, no frame-to-frame jitter)');
+	const px = w.map((s) => parseInt(s.slice(6), 10));
+	assert.ok(px.every((n) => n >= 56 && n <= 240), 'column widths must stay clamped to [56,240]px: ' + px.join(','));
+	// 标签不得计入语义宽度：<strong>飞书</strong> 与 飞书 必须同宽
+	assert.deepEqual(md.mdTableWidths([{ header: true, cells: [{ html: '<strong>飞书</strong>', align: '' }] }]),
+		md.mdTableWidths([{ header: true, cells: [{ html: '飞书', align: '' }] }]),
+		'markup must not affect the measured column width (tags are not visible characters)');
+	assert.equal(md.mdTableWidths([]).length, 0, 'mdTableWidths must tolerate an empty table');
+}
+// 【codereview 缺陷 B】一句话格不得把表格拉成千像素：上限由 mdTableWidths 的 240px 夹逼保证，
+// 单元格 class 不得再写 max-width（会与内联 width 在 flex-grow 撑宽时打架）。
+assert.ok(!/&__tcell \{[^}]*max-width/.test(mdCompSrc),
+	'the cell class must not carry max-width any more (the 240px cap now lives in the mdTableWidths inline width; a second cap would fight flex-grow)');
 assert.ok(/&__table-scroll \{[^}]*width: 100%;/.test(mdCompSrc),
 	'table scroll window must span the bubble width (height grows with content)');
 // 【codereview 缺陷 C】格内文字由 rich-text 排版：不继承外层 view 的 font-weight（加粗写
 // 在 __tcell--head 上是空操作），且内联 richStyle(14px) 会盖掉 class 里的 13px。
-assert.ok(/'<span style="font-weight:600;">' \+ styled \+ '<\/span>'/.test(mdCompSrc),
-	'header cell bold must be injected INTO the rich-text HTML (native rich-text does not inherit font-weight from the wrapper view)');
+// 【codereview 缺陷 ① · 2026-12-05 二次修复】上一版用 <span style="font-weight:600">，
+// 但官方「支持的HTML标签和属性」里 span 的样式白名单只有 color / background-color /
+// text-decoration —— font-weight 不在其中，内联写上去同样被引擎丢弃，表头仍不加粗。
+// 锁：表头加粗必须走引擎明确支持的 <strong> 标签，且不得再用 font-weight 内联 span。
+assert.ok(/head \? '<strong>' \+ styled \+ '<\/strong>' : styled/.test(mdCompSrc),
+	'header cell bold must wrap the cell HTML in <strong> (font-weight inline style is NOT in the native span style whitelist: color/background-color/text-decoration only)');
+assert.ok(!/font-weight:600;">' \+ styled/.test(mdCompSrc),
+	'header bold must not rely on an inline font-weight span (native engine silently drops it)');
 assert.ok(/function cellHtml\(cell: MdTableCell, head: boolean\)/.test(mdCompSrc) && /cellHtml\(cell, ri === 0\)/.test(mdCompSrc),
 	'cellHtml must take the header flag so only the first row of each column is bold');
 assert.ok(/&__tcell--head \{[^}]*background-color: var\(--color-bg-hover\);[^}]*\}/.test(mdCompSrc) && !/__tcell--head \{[^}]*font-weight/.test(mdCompSrc),
 	'header cell class must only carry the background color (font-weight on the view is a no-op for rich-text)');
 assert.ok(/const cellRichStyle: ComputedRef<string> = computed<string>\(\(\): string => \{\s*return 'font-size:13px;line-height:20px;/.test(mdCompSrc),
 	'cell rich-text must use a dedicated inline 13px/20px style (inline richStyle 14px would override the class font-size)');
-assert.ok(/:style="cellRichStyle \+ cellStyle\(cell\)"/.test(mdCompSrc), 'table cells must bind the dedicated 13px cellRichStyle, not the body richStyle');
-assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+// 【2026-12-06】cellStyle（text-align）必须留在【格内文字节点】上（UCSS 样式不继承，挂在
+// 单元格 view 上对格内 text/rich-text 无效）；列宽（tableColStyle）才属于 view。
+assert.ok(/:style="cellTextStyle \+ cellStyle\(cell\)"/.test(mdCompSrc) && /:style="cellRichStyle \+ cellStyle\(cell\)"/.test(mdCompSrc),
+	'cell text/rich nodes must bind the dedicated 13px cell style plus text-align (inline richStyle 14px would override the class font-size)');
+assert.ok(/const cellRichStyle: ComputedRef<string> = computed<string>\(\(\): string => \{\s*return 'font-size:13px;line-height:20px;/.test(mdCompSrc)
+	&& /const cellTextStyle: ComputedRef<string> = cellRichStyle/.test(mdCompSrc),
+	'both cell paths must share ONE 13px/20px style source (two same-valued computeds drift and misalign mixed columns)');
+assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdCellPlain, mdCellText \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
 	'app-md-text must consume the shared table projection helpers (single implementation)');
+// 【2026-12-05 用户报障「运行态结束后折叠没内容、只剩线条」· 回归锁】
+// 真因（官方文档核实）：rich-text 的 mode 默认值是 "web"（每格一个 web-view），
+// 表格单元格是全仓唯一漏写 mode="native" 的 rich-text —— 格内文字渲染不出来，
+// 只剩原生 view 画的 1px 边框线。
+// 锁①：组件里【每一个】rich-text 都必须带 mode="native"（逐个数，不留漏网）。
+const richTextTags = mdCompSrc.match(/<rich-text[\s\S]*?>/g) || [];
+assert.ok(richTextTags.length > 0 && richTextTags.every((tag) => /mode="native"/.test(tag)),
+	'every rich-text must set mode="native" (default is web/web-view: table cells without it render no text, leaving only border lines)');
+// 锁②（codereview 反转）：表格滚动窗【禁止】再绑显式高度，也禁止量高机制复活。
+// 官方 scroll-view 文档「App 平台通用注意事项」原文：「如未给 scroll-view 设置高度，
+// 那么其高度默认与子内容相同」——不设高度时窗高恰等于表体高度，正是我们要的。
+// 上一版显式窗高是【缺陷源】而非修复：估算封顶 420px 裁掉超长表、实测落地前首帧必裁、
+// uni.getElementById 是页面级查找而几十条 AI 消息各是一个 app-md-text 实例必撞名、
+// 签名只含行数漏「格内文字变长」导致流式涨字不重量继续裁行。
+assert.ok(/<scroll-view v-else-if="seg\.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"\s+:show-scrollbar="false">/.test(mdCompSrc),
+	'table scroll-view must NOT bind an explicit height style (default height == content height, which is exactly right for a horizontal scroller)');
+assert.ok(!/tableScrollStyle|measureTable|tableHeights|tableSig|mdtb-/.test(stripComments(mdCompSrc)),
+	'the explicit-height / measure machinery must stay deleted (a fixed or measured window height clips rows: horizontal scroll-view does not scroll vertically)');
+// 锁③：纯文本格走原生 text（零 rich-text 实例），含标签格才用 rich-text。
+assert.ok(/<text v-if="mdCellPlain\(cell\.html\)" class="app-md-text__tcell-text"/.test(mdCompSrc)
+	&& /<rich-text v-else class="app-md-text__tcell-rich"[\s\S]{0,200}mode="native"/.test(mdCompSrc),
+	'plain table cells must render as native text and tagged cells as mode="native" rich-text');
+// 锁⑤（codereview 缺陷 ②）：表格 rich 格【禁止】挂 :user-select —— 官方属性表写明
+// user-select「该属性会使节点显示为 block」。纯文本格是 inline text、rich 格被强制
+// block 化，同列两种格盒模型不一致，列宽（由最宽格 stretch 决定）与折行基准会漂移。
+{
+	const tcellRichTag = (mdCompSrc.match(/<rich-text v-else class="app-md-text__tcell-rich"[\s\S]*?>/) || [''])[0];
+	assert.ok(tcellRichTag.length > 0 && !/user-select/.test(tcellRichTag),
+		'table rich-text cells must NOT set user-select (it forces the node to display:block, breaking geometry parity with the inline native-text cells in the same column)');
+}
+// 锁⑥（codereview 缺陷 ③）：两条路径的折行口径必须一致 —— 列宽由该列最宽格决定，
+// 折行规则不同会让同列混排时列宽在两套基准间漂移。
+assert.ok(/&__tcell-text \{[^}]*word-break: break-all;/.test(mdCompSrc)
+	&& /&__tcell-rich \{[^}]*word-break: break-all;/.test(mdCompSrc),
+	'both cell paths must share word-break: break-all (column width is set by the widest cell; divergent wrap rules make mixed columns drift)');
+// 锁④（codereview 缺陷 4）：两条路径的字阶必须【同源单一定义】——两份同值 computed
+// 改一处漏一处就会让同列混排的两种格字阶参差。
+assert.ok(/const cellRichStyle: ComputedRef<string> = computed<string>\(\(\): string => \{\s*return 'font-size:13px;line-height:20px;/.test(mdCompSrc)
+	&& /const cellTextStyle: ComputedRef<string> = cellRichStyle/.test(mdCompSrc),
+	'plain-cell text style must alias cellRichStyle (single source: two same-valued computeds drift and misalign mixed columns)');
+assert.ok(/&__tcell-text \{[^}]*font-size: 13px;[^}]*line-height: 20px;/.test(mdCompSrc),
+	'native table cell text must carry the 13px/20px step in CSS too (matches cellRichStyle)');
+// 纯函数层：纯文本判定 + 实体还原
+assert.equal(md.mdCellPlain('飞书'), true, 'a cell without any tag is plain text');
+assert.equal(md.mdCellPlain('<strong>x</strong>'), false, 'a cell with tags must NOT be treated as plain text');
+assert.equal(md.mdCellPlain('a &lt; b'), true, 'escaped angle brackets are plain text (no bare tag)');
+assert.equal(md.mdCellText('a &lt; b &amp; c'), 'a < b & c', 'plain cell text must unescape entities (&amp; last)');
+// 【codereview 缺陷 ④】空单元格不得判为纯文本：空 <text></text> 会渲染零内容占位节点
+// 并参与 column stretch；解析器恒产出闭合壳（流式未闭合行/缺列补齐都会产出空 td）。
+assert.equal(md.mdCellPlain(''), false, 'an empty cell must NOT take the native-text path (zero-content placeholder node would still participate in column stretch)');
 assert.ok(/v-else-if="seg\.kind === 'hr'" class="app-md-text__hr"/.test(mdCompSrc),
 	'app-md-text must render the hr block as a native view (not rich-text)');
 assert.ok(/&__hr \{[^}]*height: 1px;[^}]*margin-top: 7px;[^}]*margin-bottom: 7px;[^}]*background-color: var\(--color-border\);/.test(mdCompSrc),
@@ -1102,7 +1206,7 @@ assert.ok(/'bg-code': #f4f4f5/.test(themeScss) && /'git-add-text': #22863a/.test
 	'tool-detail palette must equal the PC --bg-code/--git-line-* values in both themes');
 assert.ok(/&__quote-bar \{[\s\S]*?width: 3px/.test(mdCompSrc),
 	'quote left bar must be a real 3px view (rich-text border-left does not render)');
-assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdCellPlain, mdCellText \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
 	'app-md-text must consume the shared block-kind/shell-strip/split helpers (single implementation)');
 
 // 自研解析器：strip UTS 类型注解后直接执行（编写约束保证 TS/JS 双兼容子集）
@@ -1733,8 +1837,9 @@ assert.ok(/pendingAttachments\.value = \[\]/.test(extractBlockHome('function onN
     console.log('PASS  new-chat-inherit-workspace(mobile): chat header new-chat carries the active workspace root; drawer big button still resets to global');
 }
 
-// 15-h) P1-4/8 桌面双壳：恢复销账清槽位 + ack 只认本轮 + 无 id 帧尾文本兜底
-for (const shell of ['..\\..\\gourd-work\\desktop\\ui\\js\\app-streaming.js', '..\\..\\gourd-ai-tauri\\ui\\js\\app-streaming.js']) {
+// 15-h) P1-4/8 桌面壳：恢复销账清槽位 + ack 只认本轮 + 无 id 帧尾文本兜底
+// （2026-12-03 旧壳 gourd-ai-tauri 已整体删除，desktop/ui 为唯一源）
+for (const shell of ['..\\..\\gourd-work\\desktop\\ui\\js\\app-streaming.js']) {
     const desktop = fs.readFileSync(path.join(__dirname, shell), 'utf8');
     assert.ok(/var isCurrentSend = recovered\.clientMessageId === sess\._pendingClientMessageId/.test(desktop),
         shell + ': recovery echo must distinguish the current send from stale ids');
@@ -3877,6 +3982,144 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/v-if="!expanded && !processing && canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus app-composer__circ--send" @click\.stop="onSend"/.test(comp34),
             'collapsed state with text or attachment-only must show a one-tap send button in the plus slot (no re-expand needed)');
         console.log('PASS  composer-scroll(mobile): full-screen catcher deleted in app-chat + home (it ate vertical scrolls), collapse via list touch + composer blank-scroll, collapsed draft shows one-tap send');
+    }
+    {
+        // ─────────────────────────────────────────────────────────────────────────────
+        // 【人机校验（拼图滑块）】登录 / 注册 / 发邮箱验证码前必须先过滑块拿一次性
+        // captcha_ticket（后台 captcha_provider=slider；/api/captcha/slider + verify）。
+        // 锁 1：gwork-auth 三个业务接口都带 ticket（query 参数，后台中间件优先读 query）；
+        //       挑战/校验显式 success:true；probe 只认显式 "slider"（turnstile 原生端无法嵌入 → 不弹）。
+        // 锁 2：登录页 runCaptcha 门禁包住 onSubmit/onSendCode，取消（空 ticket）必须回到空闲态。
+        // 锁 3：滑块组件 = 原生 image + 四件套 touch（无 DOM/无 wxs）；坐标按 tile_x + offset/scale 换算；
+        //       验证失败换一张继续（挑战已被消费）；12 语言 gwork.captcha* 词条齐全。
+        // ─────────────────────────────────────────────────────────────────────────────
+        const auth = stripComments(fs.readFileSync(path.join(__dirname, '..', 'utils/gwork-auth.ts'), 'utf8'));
+        const login = stripComments(fs.readFileSync(path.join(__dirname, '..', 'pages/login/index.uvue'), 'utf8'));
+        const captcha = stripComments(fs.readFileSync(path.join(__dirname, '..', 'components/app-slider-captcha/app-slider-captcha.uvue'), 'utf8'));
+        assert.ok(/function withCaptchaTicket\(url: string, ticket: string\): string/.test(auth)
+            && /withCaptchaTicket\('\/api\/user\/login', captchaTicket\)/.test(auth)
+            && /withCaptchaTicket\('\/api\/user\/register', captchaTicket\)/.test(auth)
+            && /withCaptchaTicket\('\/api\/verification\?email=' \+ encodeURIComponent\(email\.trim\(\)\), captchaTicket\)/.test(auth),
+            'login/register/send-code must all carry captcha_ticket as a query parameter');
+        assert.ok(/body\.success !== true/.test(auth) && /body\.success === true \? fieldString\(data, 'captcha_ticket'\) : ''/.test(auth),
+            'captcha challenge/verify must require an explicit success:true (no fail-open)');
+        assert.ok(/=== 'slider'/.test(auth) && /gworkCaptchaRequired\(\): boolean/.test(auth),
+            'only an explicit captcha_provider === "slider" must raise the slider (turnstile cannot be embedded natively)');
+        assert.ok(/fieldString\(regBody, 'captcha_ticket'\)/.test(auth) && /return gworkLogin\(username, password, autoTicket\)/.test(auth),
+            'register must forward the server-issued post-register ticket to the auto login');
+        assert.ok(/function runCaptcha\(\): Promise<string>/.test(login) && (login.match(/runCaptcha\(\)\.then/g) || []).length === 2,
+            'login page: both submit and send-code must pass through runCaptcha');
+        assert.ok(/gworkRegister\(username, password, email, code, ticket\)/.test(login) && /gworkLogin\(username, password, ticket\)/.test(login)
+            && /gworkSendCode\(email, ticket\)/.test(login),
+            'login page must hand the captcha ticket to register/login/send-code');
+        assert.equal((login.match(/if \(ticket\.length === 0 && gworkCaptchaRequired\(\)\) \{\s+(busy|codeSending)\.value = false\s+return/g) || []).length, 2,
+            'a cancelled slider must abort both submit and send-code and reset their busy flags');
+        assert.ok(/<app-slider-captcha :visible="captchaVisible" @verified="onCaptchaVerified" @cancel="onCaptchaCancel">/.test(login),
+            'login page must mount the slider and wire verified/cancel');
+        assert.ok(/@touchstart\.stop="onTouchStart" @touchmove\.stop="onTouchMove"\s+@touchend\.stop="onTouchEnd" @touchcancel\.stop="onTouchCancel">/.test(captcha)
+            && /function onTouchCancel\(_e: TouchEvent\): void \{\s+if \(!dragging\) return\s+dragging = false\s+offsetX\.value = 0\s+\}/.test(captcha)
+            && !/<canvas|wxs\./.test(captcha),
+            'slider must be native image + four touch phases (no canvas / wxs); touchcancel must only snap back (system interrupt != release, never consumes the challenge)');
+        assert.ok(/const MIN_DRAG_PX: number = 8/.test(captcha) && /if \(offsetX\.value < MIN_DRAG_PX\) \{\s+offsetX\.value = 0\s+return\s+\}/.test(captcha)
+            && !/settled\.value/.test(captcha),
+            'a tiny drag (< MIN_DRAG_PX) must snap back without submitting (a tap must not burn a challenge); settled is a plain boolean, settled.value is dead code');
+        // 阻断级回归锁：滑块接口不在匿名白名单 → 请求在本地被 fail-closed 拦截 → 滑块模式下登录/注册/发码全部不可用
+        const request = stripComments(fs.readFileSync(path.join(__dirname, '..', 'utils/gwork-request.ts'), 'utf8'));
+        assert.ok(/const GWORK_ANONYMOUS_PATHS: string\[\] = \[[^\]]*'\/api\/captcha\/slider',\s+'\/api\/captcha\/slider\/verify'/.test(request),
+            'gwork-request: both slider captcha endpoints must be in GWORK_ANONYMOUS_PATHS (they are called before login, with no Authorization header)');
+        /* 【codereview 修复】几何量改为 ref 后，这里的断言必须跟着走 .value 形式，
+           否则护栏会因「文本变了」而误报 —— 它锁的是【换算口径】不是字面量。
+           口径不变：x = tile_x + offset/scale，y = tile_y（只沿横轴滑）。
+           另加两条本次修复的回归锁（见下方 reactivity 断言）。 */
+        assert.ok(/chTileX\.value \+ Math\.round\(offsetX\.value \/ scale\.value\)/.test(captcha) && /const originY: number = chTileY\.value/.test(captcha),
+            'slider must submit original-image coordinates: x = tile_x + offset/scale, y = tile_y');
+        /* 【回归锁·切片几何必须响应式】tileStyle 是 computed，只追踪响应式依赖。
+           旧实现里 chTileX/chTileY/chTileW/chTileH/chWidth/scale 全是普通 number，
+           于是 measure() 量出真实缩放比、以及「换一张」写入新挑战几何时，computed
+           根本不会重算 —— 切片停在旧挑战的位置与尺寸上，用户看到新背景图配一块
+           旧切片，永远对不上，提交坐标却按新值换算，必然校验失败。
+           锁死：这些量必须全是 ref，且 tileStyle 必须经 .value 读它们。 */
+        for (const v of ['chTileX', 'chTileY', 'chTileW', 'chTileH', 'chWidth', 'scale']) {
+            assert.ok(new RegExp('const ' + v + ': Ref<number> = ref<number>\\(').test(captcha),
+                v + ' must be a ref — tileStyle is a computed and only recomputes on reactive deps');
+        }
+        const tileStyleBody = /const tileStyle: ComputedRef<string> = computed<string>\(\(\): string => \{([\s\S]*?)\n\t\}\)/.exec(captcha);
+        assert.ok(tileStyleBody, 'tileStyle computed must exist');
+        for (const v of ['chTileX', 'chTileY', 'chTileW', 'chTileH', 'scale']) {
+            assert.ok(tileStyleBody[1].includes(v + '.value'),
+                'tileStyle must read ' + v + '.value — reading the bare number would not register a dependency, so the tile never re-renders after measure()/换一张');
+        }
+        /* 【回归锁·量不到缩放比不得静默退回 1】轨道实际约 280px、原图 300px，
+           真实缩放比约 0.933；旧实现拿不到 rect 时直接退回 scale=1，提交坐标会
+           系统性偏大约 7%（约 20 原图像素）——「明明拖对齐了却偶发失败」的根因。
+           锁死：必须重试 + 未量准前不允许开始拖动，且不许出现 w>0?w:chWidth 式的静默兜底。
+           【第二轮 codereview 加固】预算耗尽后也【禁止】再写 scale.value = 1：
+           那条兜底等于把刚修掉的坐标偏差放回来（只是概率降低）。必须保持 measured=false，
+           让拖动守卫继续拒绝响应 —— 用户仍可「换一张」/「取消」，绝不带着错比值提交。 */
+        assert.ok(/if \(!measured\) return|!measured \|\|/.test(captcha),
+            'onTouchStart must refuse to drag until the scale has really been measured');
+        assert.ok(/measureTries < MEASURE_MAX_TRIES/.test(captcha) && /measureTimer = setTimeout/.test(captcha),
+            'measure() must retry when the track rect is not available yet (dialog still laying out)');
+        assert.ok(!/w > 0 \? w : chWidth/.test(captcha),
+            'measure() must not silently fall back to chWidth (scale=1) when the rect is 0 — that skews submitted coords by ~7%');
+        assert.ok(!/scale\.value = 1\b/.test(captcha),
+            'measure() must never write scale=1 as a fallback — it reintroduces the ~7% coordinate skew; keep measured=false and let the drag guard refuse instead');
+        /* 【回归锁·measure 重试链必须可作废】换图/重新 load() 后，上一轮排队的
+           selectorQuery 回调与定时器仍会跑；多条链交错写 measured/scale 时，旧链
+           耗尽预算的结果会污染新一轮。必须：load() 作废轮次 + 清理定时器 + 回调里比对轮次。 */
+        assert.ok(/let measureRound: number = 0/.test(captcha) && /measureRound\+\+/.test(captcha),
+            'load() must bump a measure round so stale measure chains from the previous challenge are discarded');
+        assert.ok(/function cancelMeasure\(\): void \{/.test(captcha) && /clearTimeout\(measureTimer\)/.test(captcha),
+            'the pending measure timer must be cancellable (otherwise stale chains write measured/scale on a newer round)');
+        assert.ok(/if \(round !== measureRound\) return/.test(captcha),
+            'a stale measure callback must return before touching measured/scale');
+        assert.ok(/onUnmounted\(\(\): void => \{[\s\S]{0,200}cancelMeasure\(\)/.test(captcha),
+            'the pending measure chain must be cleared on unmount (it holds `instance` and would fire into a destroyed component)');
+        /* 【P0 回归锁·「换一张」不得连带取消整个登录流程】rice-dialog 的 confirm() 在
+           没有 beforeClose 时会无条件 show.value=false 并同步 emit('update:show', false)；
+           而「换一张」正是用 confirm 按钮实现的，于是：点换一张 → 换图 + 弹层自动关闭
+           → onShowChange(false) → emit('cancel') → 登录页 resolve('') → 登录/注册/发码
+           被整个中止。必须传 before-close 拦截（同步返回 false → 只走 canceled，不关弹层）。 */
+        assert.ok(/:before-close="keepOpen"/.test(captcha),
+            'the confirm button IS 「换一张」: without before-close rice-dialog auto-closes on confirm, ' +
+            'which fires update:show(false) -> emit(cancel) -> the whole login/register/send-code flow is aborted');
+        assert.ok(/function keepOpen\(\): boolean \{\s*return false\s*\}/.test(captcha),
+            'before-close must synchronously return false so callInterceptor takes the canceled branch and the dialog stays open');
+        /* 【P1 回归锁·失败红条必须真的渲染】load() 第一行就置 working=true，而校验失败
+           路径会紧接着调 load()；旧条件 v-if="failed && !working" 让这条路径上的红条
+           永远不显示，用户只看到「验证中…」完全不知道刚才那次失败了。
+           注意：stripComments 只剥 JS 的块注释与行注释，不剥模板里的 HTML 注释，而
+           说明注释里必然会出现被禁字面量 —— 先剥 HTML 注释再断言，否则护栏会因注释误报。 */
+        const captchaTpl = captcha.replace(/<!--[\s\S]*?-->/g, '');
+        assert.ok(/<view v-if="failed" class="captcha__veil-error">/.test(captchaTpl),
+            'the failure bar must render on v-if="failed" alone — gating on !working hides it on every verify-failure path (load() sets working=true synchronously)');
+        assert.ok(!/v-if="failed && !working"/.test(captchaTpl),
+            'the failure bar must not be gated on !working: load() runs right after a failed verify and sets working=true, so the bar never appears');
+        /* 【P2 回归锁·cancel 只发一次】rice-dialog 的 cancel() 先 show.value=false 再
+           emit('cancel')，update:show(false) 与 cancel 都会走到 onCancel/onShowChange。 */
+        assert.ok(/function emitCancel\(\): void \{[\s\S]{0,120}if \(cancelEmitted\) return/.test(captcha),
+            'cancel must be emitted at most once per round (rice-dialog fires both update:show(false) and cancel)');
+        assert.ok(/cancelEmitted = false/.test(captcha),
+            'a fresh visible round must re-arm the cancel dedupe, otherwise the second弹层 can never be cancelled');
+        /* 【回归锁·成功回调只发一次 ticket】原断言锁死了「working=false 紧接 emit」的
+           字面量，但成功分支现在会先给 cancelEmitted 置位（verified 后弹层关闭在即，
+           这一轮不可能再有 cancel）。锁语义不锁行距：回调体里必须出现 emit('verified')
+           且只出现一次。 */
+        const verifyThen = /gworkCaptchaVerify\([\s\S]*?\.then\(\(ticket: string\): void => \{([\s\S]*?)\n\t\t\},/.exec(captcha);
+        assert.ok(verifyThen, 'the verify success callback must exist');
+        const emits = (verifyThen[1].match(/emit\('verified', ticket\)/g) || []).length;
+        assert.equal(emits, 1, 'a verified challenge must emit the ticket exactly once (saw ' + emits + ')');
+        assert.ok(/failed\.value = true\s+settled = false\s+offsetX\.value = 0\s+load\(\)/.test(captcha),
+            'a failed verify (challenge consumed) must reload a fresh challenge');
+        assert.ok(/const payload: Record<string, any> = \{\}/.test(auth) && !/gworkRequest\.post<ApiBody>\('\/api\/captcha\/slider\/verify', \{/.test(auth),
+            'captcha verify body must be a typed Record (nested object literal breaks uni.request under UTS)');
+        for (const f of langFiles) {
+            const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+            for (const k of ['captchaTitle', 'captchaDrag', 'captchaFailed', 'captchaWorking', 'captchaRefresh', 'captchaCancel']) {
+                assert.ok(typeof pack['gwork.' + k] === 'string' && pack['gwork.' + k].length > 0, f + ' must define gwork.' + k);
+            }
+        }
+        console.log('PASS  slider-captcha(mobile): login/register/send-code gated by runCaptcha → one-shot captcha_ticket (query); native-image slider with 4 touch phases, original-pixel coords, reload on failure; 6 keys × 12 langs');
     }
     console.log('ALL MOBILE CHECKS PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });

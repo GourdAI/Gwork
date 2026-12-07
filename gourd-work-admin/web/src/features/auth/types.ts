@@ -28,6 +28,8 @@ export interface LoginPayload {
   username: string
   password: string
   turnstile?: string
+  /** 滑块人机校验一次性票据（captcha_provider=slider） */
+  captchaTicket?: string
   passwordEncryptionEnabled?: boolean
 }
 
@@ -43,6 +45,8 @@ export interface RegisterPayload {
   verification_code?: string
   aff_code?: string
   turnstile?: string
+  /** 滑块人机校验一次性票据（captcha_provider=slider） */
+  captchaTicket?: string
   /**
    * Mirrors `LoginPayload.passwordEncryptionEnabled`: when the admin has
    * PASSWORD_LOGIN_ENCRYPTION on, the plaintext must not go on the wire here
@@ -54,11 +58,15 @@ export interface RegisterPayload {
 export interface PasswordResetPayload {
   email: string
   turnstile?: string
+  /** 滑块人机校验一次性票据（captcha_provider=slider） */
+  captchaTicket?: string
 }
 
 export interface EmailVerificationPayload {
   email: string
   turnstile?: string
+  /** 滑块人机校验一次性票据（captcha_provider=slider） */
+  captchaTicket?: string
 }
 
 export interface BindEmailPayload {
@@ -123,6 +131,7 @@ export interface SystemStatus {
     WeChatAccountQRCodeImageURL?: string
     turnstile_check?: boolean
     turnstile_site_key?: string
+    captcha_provider?: 'close' | 'turnstile' | 'slider'
     email_verification?: boolean
     self_use_mode_enabled?: boolean
     display_in_currency?: boolean

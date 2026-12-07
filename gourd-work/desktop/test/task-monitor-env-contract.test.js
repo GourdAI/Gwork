@@ -24,16 +24,13 @@ const path = require('node:path');
 const ROOT = path.join(__dirname, '..', '..', '..');
 
 const JS_COPIES = [
-    path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'js', 'app-task-monitor.js'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-task-monitor.js'),
+    path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'js', 'app-task-monitor.js')
 ];
 const CSS_COPIES = [
-    path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'css', 'task-monitor.css'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'task-monitor.css'),
+    path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'css', 'task-monitor.css')
 ];
 const LOCALE_DIRS = [
-    path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'locales'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'locales'),
+    path.join(ROOT, 'gourd-work', 'desktop', 'ui', 'locales')
 ];
 const LOCALES = ['zh-CN', 'zh-TW', 'en', 'de', 'el', 'es', 'fr', 'ja', 'pt', 'ro', 'ru', 'vi'];
 

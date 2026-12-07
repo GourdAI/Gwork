@@ -38,7 +38,7 @@ import type { UpdateOptionRequest } from '../../types'
 import { BotProtectionSection } from '../bot-protection-section'
 
 const defaults = {
-  TurnstileCheckEnabled: false,
+  CaptchaProvider: 'slider' as const,
   TurnstileSiteKey: '',
   TurnstileSecretKey: '',
 }
@@ -48,7 +48,8 @@ let testI18n: i18n
 function Fixture() {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
   const [client] = useState(
-    () => new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+    () =>
+      new QueryClient({ defaultOptions: { mutations: { retry: false } } })
   )
 
   return (
@@ -84,8 +85,8 @@ beforeEach(async () => {
   vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 })
 
-describe('Bot Protection settings saves', () => {
-  it('saves both keys before enabling Turnstile in one save', async () => {
+describe('Human Verification settings saves', () => {
+  it('saves Turnstile keys before switching provider to Turnstile', async () => {
     const savedOptions: Record<string, string | number | boolean> = {}
     const put = vi.spyOn(api, 'put').mockImplementation(async (_url, body) => {
       const request = body as UpdateOptionRequest
@@ -95,11 +96,13 @@ describe('Bot Protection settings saves', () => {
     const user = userEvent.setup()
     await renderSettings()
     await user.type(
-      screen.getByRole('textbox', { name: 'Site Key' }),
+      screen.getByRole('textbox', { name: 'Turnstile Site Key' }),
       'site-key'
     )
-    await user.type(screen.getByLabelText('Secret Key'), 'secret-key')
-    await user.click(screen.getByRole('switch', { name: 'Enable Turnstile' }))
+    await user.type(screen.getByLabelText('Turnstile Secret Key'), 'secret-key')
+    // 切换人机校验方式：Slider → Turnstile
+    await user.click(screen.getByRole('combobox'))
+    await user.click(await screen.findByText('Cloudflare Turnstile'))
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
     await waitFor(() => expect(put).toHaveBeenCalledTimes(3))
@@ -108,12 +111,20 @@ describe('Bot Protection settings saves', () => {
     ).toEqual([
       'TurnstileSiteKey',
       'TurnstileSecretKey',
-      'TurnstileCheckEnabled',
+      'CaptchaProvider',
     ])
     expect(savedOptions).toEqual({
       TurnstileSiteKey: 'site-key',
       TurnstileSecretKey: 'secret-key',
-      TurnstileCheckEnabled: true,
+      CaptchaProvider: 'turnstile',
     })
+  })
+
+  it('does not send unchanged options', async () => {
+    const put = vi.spyOn(api, 'put')
+    const user = userEvent.setup()
+    await renderSettings()
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(put).not.toHaveBeenCalled())
   })
 })

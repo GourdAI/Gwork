@@ -14,14 +14,10 @@
  * 「展开/收起」文字按钮配可旋转 chevron 也是动作型，二者均不在本次修正范围内，
  * 勿为了「看起来统一」把整卡钮改回动作型。
  *
- * ── 为什么只无条件锁「两份入库源」──────────────────────────────────────────
- * 同一份 app-message.js 的两份【入库源】是 gourd-work/desktop（Rust 桌面端）与
- * gourdai-java/gourd-ai-agent/.../static（Java 端），历史上多次出现只改一处漂移。
- * 根级 gourd-ai-tauri/ui/ 是被 .gitignore（/gourd-ai-tauri/）整体忽略、不入库的
- * 构建期拷贝残骸：CI（build-gourd-work.yml: node --test test/*.test.js）干净检出时
- * 该目录不存在。若主用例无条件 readFileSync 它，CI 必然 ENOENT 假红（本地因恰有
- * 残骸而全绿，掩盖了这一点）。故第三份放进独立 skip 子测试：仅当本地确实存在该
- * 残骸时顺带核对，不让它决定 CI 红绿（同 steer-note-collapse.test.js 的成熟做法）。
+ * ── 唯一源说明 ─────────────────────────────────────────────────────────────
+ * 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源。历史上曾锁 Java static
+ * 镜像与 gourd-ai-tauri/ui 构建残骸两份副本（多次只改一处漂移），现均随旧壳目录
+ * 删除而移除，只无条件锁 gourd-work/desktop/ui/js/app-message.js。
  */
 'use strict';
 const test = require('node:test');
@@ -30,13 +26,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const repo = path.resolve(__dirname, '..', '..', '..');
-// 两份入库源：CI 干净检出必定存在，无条件强校验。
+// 唯一入库源：CI 干净检出必定存在，无条件强校验。
 const sources = [
-    'gourd-work/desktop/ui/js/app-message.js',
-    'gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-message.js'
+    'gourd-work/desktop/ui/js/app-message.js'
 ];
-// 构建期产物（gitignore 忽略、不入库）：仅本地存在时才顺带核对。
-const tauriMirror = 'gourd-ai-tauri/ui/js/app-message.js';
 
 function assertArrowContract(rel) {
     const src = fs.readFileSync(path.join(repo, rel), 'utf8').replace(/^\uFEFF/, '');
@@ -53,16 +46,8 @@ function assertArrowContract(rel) {
         rel + '：tooltip 须保持按动作取文案');
 }
 
-test('ask 卡片折叠箭头：两份入库源均为「展开态 ∨ / 折叠态 ∧」的状态型映射', () => {
+test('ask 卡片折叠箭头：唯一入库源为「展开态 ∨ / 折叠态 ∧」的状态型映射', () => {
     for (const rel of sources) assertArrowContract(rel);
-});
-
-const mirrorPath = path.join(repo, tauriMirror);
-const mirrorSkip = fs.existsSync(mirrorPath)
-    ? false
-    : '构建期产物 gourd-ai-tauri/ui 不存在（被 .gitignore 忽略、CI 干净检出无副本）';
-test('ask 卡片折叠箭头：gourd-ai-tauri/ui 构建残骸（若存在）亦保持同映射', { skip: mirrorSkip }, () => {
-    assertArrowContract(tauriMirror);
 });
 
 test('ask 卡片折叠箭头：真实 renderQuestionCard 两态产物使用正确箭头', () => {

@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Neue Version {0} wird heruntergeladen",
       "update_tooltip_downloaded": "Version {0} bereit – klicken zum Installieren und Neustarten",
       "drag_to_sort": "Ziehen zum Sortieren",
-      "section_recent": "Zuletzt",
-      "section_groups": "Gruppen",
+      "section_recent": "Chats",
+      "section_groups": "Workspaces",
       "more_actions": "Weitere Aktionen"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Runtime installiert. Connector wird verbunden…",
         "rt_failed": "Runtime-Installation fehlgeschlagen: {msg}",
         "rt_conn_failed": "Runtime installiert, aber der Connector konnte weiterhin nicht verbunden werden: {msg}",
-        "connecting": "Verbinden…"
+        "connecting": "Verbinden…",
+        "cli_scan_hint": "Schließen Sie die QR-Autorisierung auf der geöffneten Seite ab: {msg}",
+        "cli_connected": "Verbunden",
+        "cli_failed": "Verbindung fehlgeschlagen",
+        "cli_failed_reason": "Verbindung fehlgeschlagen: {msg}",
+        "cli_timeout": "Autorisierung abgelaufen, bitte erneut versuchen",
+        "cli_disconnect": "Trennen",
+        "cli_disconnected": "Getrennt",
+        "cli_disconnect_failed": "Trennen fehlgeschlagen",
+        "cli_scan_body": "Scannen Sie den QR-Code unten mit Ihrem Telefon und bestätigen Sie. Diese Seite schließt sich automatisch.",
+        "cli_installing": "Connector-Laufzeit wird heruntergeladen…",
+        "cli_open_ext": "QR-Code wird nicht angezeigt? Im Browser öffnen",
+        "cli_scan_title": "Zum Autorisieren scannen"
       },
       "title": "MCP-Server",
       "desc": "Externe Tool-Server verwalten, Date-, Datenbank-, Browser-Tools erweitern",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "Diese Anmeldung wurde widerrufen, etwa durch eine Passwortänderung oder eine Abmeldung auf einem anderen Gerät. Bitte melden Sie sich erneut an.",
     "err_unauthorized": "Ihre Anmeldeinformation ist ungültig. Bitte melden Sie sich erneut an.",
     "err_internal": "Der Anmeldedienst ist vorübergehend nicht verfügbar. Bitte versuchen Sie es später erneut.",
-    "err_session_limit": "Die maximale Anzahl gleichzeitiger Anmeldungen ist erreicht. Die am längsten inaktive Anmeldung wurde automatisch freigegeben. Falls die Anmeldung weiterhin fehlschlägt, öffnen Sie in der Webkonsole Sicherheit > Anmeldesitzungen und melden Sie andere Geräte ab."
+    "err_session_limit": "Die maximale Anzahl gleichzeitiger Anmeldungen ist erreicht. Die am längsten inaktive Anmeldung wurde automatisch freigegeben. Falls die Anmeldung weiterhin fehlschlägt, öffnen Sie in der Webkonsole Sicherheit > Anmeldesitzungen und melden Sie andere Geräte ab.",
+    "captcha_title": "Sicherheitsprüfung",
+    "captcha_refresh": "Neues Bild",
+    "captcha_cancel": "Abbrechen",
+    "captcha_failed": "Verifizierung fehlgeschlagen, bitte erneut versuchen"
   },
   "task_notify": {
     "completed": "Aufgabe abgeschlossen",

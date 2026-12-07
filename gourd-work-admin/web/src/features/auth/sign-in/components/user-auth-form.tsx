@@ -44,6 +44,7 @@ import { LegalConsent } from '@/features/auth/components/legal-consent'
 import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { loginFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
+import { useSliderCaptcha } from '@/features/auth/hooks/use-slider-captcha'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import { beginPasskeyLogin, finishPasskeyLogin } from '@/features/auth/passkey'
 import {
@@ -102,6 +103,7 @@ export function UserAuthForm({
     setTurnstileToken,
     validateTurnstile,
   } = useTurnstile()
+  const { isSliderCaptcha, runWithCaptcha, captchaDialog } = useSliderCaptcha()
   const { handleLoginResult } = useAuthRedirect()
 
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
@@ -165,7 +167,7 @@ export function UserAuthForm({
       return
     }
 
-    if (!validateTurnstile()) return
+    if (!isSliderCaptcha && !validateTurnstile()) return
 
     const submittedTurnstileToken = turnstileToken
     if (isTurnstileEnabled) {
@@ -175,12 +177,17 @@ export function UserAuthForm({
 
     setIsLoading(true)
     try {
-      const res = await login({
-        username: data.username,
-        password: data.password,
-        turnstile: submittedTurnstileToken,
-        passwordEncryptionEnabled: passwordLoginEncryptionEnabled,
-      })
+      // 滑块模式：先弹出人机校验，拿到一次性 ticket 再提交
+      const res = await runWithCaptcha((captchaTicket) =>
+        login({
+          username: data.username,
+          password: data.password,
+          turnstile: submittedTurnstileToken,
+          captchaTicket,
+          passwordEncryptionEnabled: passwordLoginEncryptionEnabled,
+        })
+      )
+      if (!res) return
 
       if (res.success) {
         form.setValue('password', '')
@@ -428,6 +435,8 @@ export function UserAuthForm({
 
         {!hasAlternativeLogin && alternativeLoginMethods}
       </form>
+
+      {captchaDialog}
 
       {hasWeChatLogin && (
         <Dialog

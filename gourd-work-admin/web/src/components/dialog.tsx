@@ -37,6 +37,8 @@ type DialogProps = React.ComponentProps<typeof DialogRoot> & {
   footer?: React.ReactNode
   contentHeight?: React.CSSProperties['height']
   contentClassName?: string
+  /** 直接写到 DialogContent 上的内联样式；用于必须绕过 Tailwind class 优先级 disputes 的尺寸锁定 */
+  contentStyle?: React.CSSProperties
   headerClassName?: string
   titleClassName?: string
   descriptionClassName?: string
@@ -57,6 +59,7 @@ export function Dialog({
   footer,
   contentHeight = 'auto',
   contentClassName,
+  contentStyle,
   headerClassName,
   titleClassName,
   descriptionClassName,
@@ -80,6 +83,7 @@ export function Dialog({
         style={
           {
             '--dialog-content-height': contentHeight,
+            ...contentStyle,
           } as React.CSSProperties
         }
       >

@@ -67,7 +67,8 @@ export async function login(payload: LoginPayload): Promise<LoginResponse> {
       passwordFields = { password: payload.password }
     }
     const res = await api.post<LoginResponse>(
-      `/api/user/login?turnstile=${turnstile}`,
+      // captcha_ticket：滑块人机校验一次性票据（中间件优先读 query）
+      `/api/user/login?turnstile=${turnstile}&captcha_ticket=${encodeURIComponent(payload.captchaTicket ?? '')}`,
       {
         username: payload.username,
         ...passwordFields,
@@ -151,10 +152,11 @@ export async function logout(): Promise<ApiResponse> {
 // Send password reset email
 export async function sendPasswordResetEmail(
   email: string,
-  turnstile?: string
+  turnstile?: string,
+  captchaTicket?: string
 ): Promise<ApiResponse> {
   const res = await api.get('/api/reset_password', {
-    params: { email, turnstile },
+    params: { email, turnstile, captcha_ticket: captchaTicket },
   })
   return res.data
 }
@@ -264,7 +266,11 @@ export async function register(payload: RegisterPayload): Promise<ApiResponse> {
     passwordFields = { password }
   }
   const res = await api.post(`/api/user/register`, { ...rest, ...passwordFields }, {
-    params: { turnstile: payload.turnstile ?? '' },
+    // captcha_ticket：滑块人机校验一次性票据（中间件优先读 query）
+    params: {
+      turnstile: payload.turnstile ?? '',
+      captcha_ticket: payload.captchaTicket ?? '',
+    },
   })
   // A stale/rotated key makes the envelope undecryptable (server answers
   // "Invalid parameters"); drop the cache so the next attempt re-fetches it.
@@ -277,10 +283,11 @@ export async function register(payload: RegisterPayload): Promise<ApiResponse> {
 // Send email verification code
 export async function sendEmailVerification(
   email: string,
-  turnstile?: string
+  turnstile?: string,
+  captchaTicket?: string
 ): Promise<ApiResponse> {
   const res = await api.get('/api/verification', {
-    params: { email, turnstile },
+    params: { email, turnstile, captcha_ticket: captchaTicket },
   })
   return res.data
 }

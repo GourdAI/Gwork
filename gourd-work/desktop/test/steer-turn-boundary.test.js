@@ -212,12 +212,10 @@ test('★ 接线锁：appendSteerNote 在清指针前调用 settleSteerTurnBound
     assert.ok(iSettle < iClear, '收口必须在清指针之前：清了就再也找不到旧气泡');
 });
 
-/* 2026-11 契约对齐：根级 gourd-ai-tauri/ui 是 7370119 已删除、.gitignore 忽略的
-   构建期拷贝残骸，CI checkout 后不存在；只锁两份入库镜像。 */
-test('★ 两份 UI 镜像同步：gourd-work / gourdai-java 的插话收口接线', () => {
+/* 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源（根级 gourd-ai-tauri/ui 更早于 7370119 删除）；镜像同步契约收敛为单源接线锁。 */
+test('★ UI 唯一源：插话收口接线（helper / 调用 / 整轮折叠）', () => {
     const mirrors = [
-        path.join(desktop, 'ui', 'js', 'app-message.js'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-message.js')
+        path.join(desktop, 'ui', 'js', 'app-message.js')
     ];
     for (const f of mirrors) {
         assert.ok(fs.existsSync(f), '镜像缺失: ' + f);

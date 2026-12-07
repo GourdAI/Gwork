@@ -21,11 +21,11 @@ const path = require('node:path');
 
 const REPO = path.resolve(__dirname, '..', '..', '..');
 const UI = path.join(REPO, 'gourd-work', 'desktop', 'ui');
-const STATIC = path.join(REPO, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static');
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源（原 Java static 镜像 STATIC 已不存在）。
 const read = p => fs.readFileSync(p, 'utf8');
 
-const INDEXES = [path.join(UI, 'index.html'), path.join(STATIC, 'index.html')];
-const CSS_FILES = [path.join(UI, 'css', 'app.css'), path.join(STATIC, 'css', 'app.css')];
+const INDEXES = [path.join(UI, 'index.html')];
+const CSS_FILES = [path.join(UI, 'css', 'app.css')];
 
 function flatKeys(obj, prefix, out) {
   Object.keys(obj).forEach(k => {
@@ -105,8 +105,8 @@ test('③ 分隔符是文字中点 + margin 间距（不是 CSS 画的实心圆�
   });
 });
 
-test('④ 12 份桌面语言包 + static 镜像键集一致，且新增键有实际译文', () => {
-  [path.join(UI, 'locales'), path.join(STATIC, 'locales')].forEach(dir => {
+test('④ 12 份桌面语言包键集一致，且新增键有实际译文', () => {
+  [path.join(UI, 'locales')].forEach(dir => {
     assert.ok(fs.existsSync(dir), '自证：语言包目录存在 ' + dir);
     const files = fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort();
     assert.equal(files.length, 12, dir + ': 应有 12 份语言包');

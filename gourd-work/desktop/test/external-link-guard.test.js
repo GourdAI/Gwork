@@ -6,15 +6,13 @@
  * capture 阶段统一 preventDefault + window.open('_blank')，桌面壳的 on_new_window 会把
  * 它交给系统浏览器，浏览器端则开新标签，应用页面始终保留。
  *
- * 本测试把守卫代码块从三份同源 UI 里各自抽出，用最小 DOM 桩真实执行 handler，
- * 断言「该拦的拦、不该拦的放行」，并覆盖多份源码的同步性（防单点漏改）。
+ * 本测试把守卫代码块从唯一入库源里抽出，用最小 DOM 桩真实执行 handler，
+ * 断言「该拦的拦、不该拦的放行」。
  *
- * 【为什么 UI_FILES 只有两份】gourd-ai-tauri/ui/js/app-ui.js 被 .gitignore 忽略
- * （/gourd-ai-tauri/ 整目录），是 gourdai-java/gourd-ai-tauri/cmd/prepare-ui.js
- * 打包期从 static 源拷出的构建产物，干净 clone / CI 上根本不存在。若把它列进
- * UI_FILES 并直接 readFileSync，test:js 在任何干净 checkout 上都会 ENOENT 红灯
- * ——测试自己成了不可复现的假失败。故只断言两份 tracked 源，构建产物改为
- * 机会性校验：存在时比对同步性，不存在时跳过。
+ * 【唯一源说明】2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源。
+ * 历史上曾同时锁 Java static 镜像与 gourd-ai-tauri/ui 构建残骸（gitignore 忽略、
+ * 干净 checkout 不存在），现均随旧壳目录删除而移除，只锁
+ * gourd-work/desktop/ui/js/app-ui.js。
  */
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -25,10 +23,7 @@ const vm = require('node:vm');
 const ROOT = path.join(__dirname, '..', '..', '..');
 const UI_FILES = [
     'gourd-work/desktop/ui/js/app-ui.js',
-    'gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-ui.js',
 ];
-// 构建期镜像：非版本库文件，存在才校验（见文件头说明）。
-const OPTIONAL_MIRROR = 'gourd-ai-tauri/ui/js/app-ui.js';
 const START = '/*EXTERNAL-LINK-GUARD-START*/';
 const END = '/*EXTERNAL-LINK-GUARD-END*/';
 
@@ -101,22 +96,12 @@ function fire(g, a, evOpts) {
     return { prevented: ev.defaultPrevented, opens: g.opens.slice() };
 }
 
-test('两份 tracked 同源 UI 都含外链守卫且代码块完全一致', () => {
-    const blocks = UI_FILES.map(guardBlockOf);
-    for (let i = 1; i < blocks.length; i++) {
-        assert.strictEqual(
-            blocks[i].replace(/\r\n/g, '\n'), blocks[0].replace(/\r\n/g, '\n'),
-            UI_FILES[i] + ' 的守卫块与 desktop 版漂移'
-        );
+test('唯一入库源含外链守卫且代码块完整（START/END 标记齐备、非空）', () => {
+    // 2026-12-03 gourdai-java 已整体删除：原「两份 tracked 源逐字一致」契约收敛为单源存在性/完整性校验。
+    for (const rel of UI_FILES) {
+        const block = guardBlockOf(rel); // 内部已断言 START/END 标记存在且有序
+        assert.ok(block.length > END.length + START.length, rel + ' 守卫块为空');
     }
-});
-
-test('构建期镜像（被 .gitignore 忽略）：存在时须与源同步，不存在则跳过', () => {
-    const abs = path.join(ROOT, OPTIONAL_MIRROR);
-    if (!fs.existsSync(abs)) return; // 干净 checkout / CI 上没有该文件，属正常
-    const mirror = guardBlockOf(OPTIONAL_MIRROR).replace(/\r\n/g, '\n');
-    const source = guardBlockOf(UI_FILES[0]).replace(/\r\n/g, '\n');
-    assert.strictEqual(mirror, source, OPTIONAL_MIRROR + ' 与 tracked 源漂移（重跑 prepare-ui.js）');
 });
 
 for (const rel of UI_FILES) {

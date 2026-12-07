@@ -166,7 +166,7 @@ test('★ S2 回放/游离容器不得抢在 applyTurnCompact 之前折叠', () 
         '游离容器不得凭空生成整轮折叠（交给 app-history.js 统一收口）');
 });
 
-test('★ S3 接线锁：positionCard 落卡后必须调 settleTurnAfterCard；三镜像逐字一致', () => {
+test('★ S3 接线锁：positionCard 落卡后必须调 settleTurnAfterCard', () => {
     assert.match(fchJs, /placeHostInBubble\(bubble, host\);[\s\S]{0,220}settleTurnAfterCard\(sess, runKey, bubble\)/,
         '卡片落位后必须触发轮级终态兜底');
     assert.match(fchJs, /sess\._replaying \|\| sess\._runSuspended \|\| sess\.isStreaming/,
@@ -185,17 +185,8 @@ test('★ S3 接线锁：positionCard 落卡后必须调 settleTurnAfterCard；�
     assert.match(fchJs, /settleChangesCard\(bubble\)/, '必须走统一折叠模块的兜底入口');
     assert.equal(typeof api.settleChangesCard, 'function', '出口面必须导出 settleChangesCard');
 
-    const ROOT = path.resolve(__dirname, '..', '..', '..');
-    /* gourd-ai-tauri 已随「桌面端统一 rust 内核」删除（7370119），不再是镜像目标 */
-    const mirrors = [
-        path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static')
-    ];
-    const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
-    for (const m of mirrors) {
-        for (const f of ['js/app-file-changes.js', 'js/app-turn-display.js']) {
-            assert.equal(read(path.join(UI, f)), read(path.join(m, f)), m + ' ' + f + ' 漂移');
-        }
-    }
+    /* 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源；原「与 Java static
+       镜像逐字一致」比对块随旧壳删除而移除（gourd-ai-tauri 更早于 7370119 删除）。 */
 });
 
 /* ===== S7：活跃轮隔离行为级（2026-11-25 用户「产物卡出来后后续工具全不显示」）=====

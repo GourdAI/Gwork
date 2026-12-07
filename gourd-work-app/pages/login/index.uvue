@@ -21,6 +21,8 @@
 			<rice-icon v-if="isDark" name="sun" size="18px" color="var(--color-text-secondary)" />
 			<text v-else class="iconfont login__theme-glyph">&#xe6e1;</text>
 		</view>
+		<!-- 拼图滑块人机校验（后台 captcha_provider=slider 时登录/注册/发码前弹出） -->
+		<app-slider-captcha :visible="captchaVisible" @verified="onCaptchaVerified" @cancel="onCaptchaCancel"></app-slider-captcha>
 	</view>
 </template>
 
@@ -32,10 +34,42 @@
 	import { useTheme } from '@/hooks/useTheme'
 	import { useViewport, refreshViewport, formColumn } from '@/hooks/useViewport'
 	import { errorToMessage } from '@/utils/tools.ts'
-	import { gworkLogin, gworkRegister, gworkSendCode, gworkSignedIn, probeRegisterConfig } from '@/utils/gwork-auth.ts'
+	import { gworkLogin, gworkRegister, gworkSendCode, gworkSignedIn, gworkCaptchaRequired, probeRegisterConfig } from '@/utils/gwork-auth.ts'
 	import { refreshUserFromAccount } from '@/hooks/useUser'
 	import LoginBrand from './components/login-brand.uvue'
 	import LoginForm from './components/login-form.uvue'
+	import AppSliderCaptcha from '@/components/app-slider-captcha/app-slider-captcha.uvue'
+
+	/* ---------- 人机校验（拼图滑块） ----------
+	 后台 captcha_provider=slider 时，登录/注册/发验证码前必须先过一次滑块：
+	 runCaptcha() 弹层 → verified 回调拿一次性 captcha_ticket → 随业务请求提交；
+	 取消 resolve(null)，调用方回到空闲态。非滑块模式直接 resolve('')。
+	 是否需要由 probeRegisterConfig 的 /api/status 结果写入；未探测/探测失败
+	 按「需要」处理（与桌面端口径一致：宁可多弹一次，不让用户空等后台拒绝）。 */
+	const captchaVisible: Ref<boolean> = ref<boolean>(false)
+	let captchaResolver: ((ticket: string) => void) | null = null
+
+	function runCaptcha(): Promise<string> {
+		if (!gworkCaptchaRequired()) return Promise.resolve('')
+		return new Promise<string>((resolve: (ticket: string) => void): void => {
+			captchaResolver = resolve
+			captchaVisible.value = true
+		})
+	}
+
+	function onCaptchaVerified(ticket: string): void {
+		captchaVisible.value = false
+		const resolve = captchaResolver
+		captchaResolver = null
+		if (resolve != null) resolve(ticket)
+	}
+
+	function onCaptchaCancel(): void {
+		captchaVisible.value = false
+		const resolve = captchaResolver
+		captchaResolver = null
+		if (resolve != null) resolve('')
+	}
 
 	const { themeClass, isDark, setThemeMode } = useTheme()
 	const { windowHeight, isShort } = useViewport()
@@ -128,13 +162,20 @@
 		}
 		codeSending.value = true
 		hint.value = ''
-		gworkSendCode(email).then((_msg: string): void => {
-			codeSending.value = false
-			codeSentOnce.value = true
-			startCooldown()
-		}, (err: any): void => {
-			codeSending.value = false
-			hint.value = errorToMessage(err)
+		// 滑块人机校验：先拿一次性 ticket 再发码；取消则回到空闲态
+		runCaptcha().then((ticket: string): void => {
+			if (ticket.length === 0 && gworkCaptchaRequired()) {
+				codeSending.value = false
+				return
+			}
+			gworkSendCode(email, ticket).then((_msg: string): void => {
+				codeSending.value = false
+				codeSentOnce.value = true
+				startCooldown()
+			}, (err: any): void => {
+				codeSending.value = false
+				hint.value = errorToMessage(err)
+			})
 		})
 	}
 
@@ -179,15 +220,22 @@
 		}
 		busy.value = true
 		hint.value = ''
-		const pending = mode === 'register'
-			? gworkRegister(username, password, email, code)
-			: gworkLogin(username, password)
-		pending.then((): void => {
-			busy.value = false
-			enterHome()
-		}, (err: any): void => {
-			busy.value = false
-			hint.value = errorToMessage(err)
+		// 滑块人机校验：先拿一次性 ticket 再提交；取消则回到空闲态
+		runCaptcha().then((ticket: string): void => {
+			if (ticket.length === 0 && gworkCaptchaRequired()) {
+				busy.value = false
+				return
+			}
+			const pending = mode === 'register'
+				? gworkRegister(username, password, email, code, ticket)
+				: gworkLogin(username, password, ticket)
+			pending.then((): void => {
+				busy.value = false
+				enterHome()
+			}, (err: any): void => {
+				busy.value = false
+				hint.value = errorToMessage(err)
+			})
 		})
 	}
 

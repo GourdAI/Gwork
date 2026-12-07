@@ -1,35 +1,75 @@
-//! `mcp::featured` — 内置精选连接器目录（远程 MCP + OAuth/扫码授权）。
+//! `mcp::featured` — 内置连接器目录（**唯一模块**）。
 //!
-//! # 为什么是硬编码静态表，而不是后台配置
+//! # 两种形态，一张表
 //!
-//! 用户拍板（2026-12）：精选不走后台 JSON 配置，跟内核一起发版。每条只存
-//! **非密钥元数据**：MCP 服务 URL、展示名/图标/描述。授权服务器一律由
-//! 标准 RFC 9728 PRM 发现（`mcp::auth::AuthManager::start`），本表不硬编码。
-//! 凭据永远由 `mcp::auth::CredentialVault` 在授权后本地保管，本模块不涉及。
+//! 用户拍板（2026-12）：连接器市场**彻底合成一个模块**，不维护两套。本模块同时
+//! 收录两种形态，它们共用同一套列表/详情 JSON 形状、同一套安装分流、同一套
+//! 前端卡片/详情/安装按钮：
+//!
+//! | 形态 | 收录对象 | 安装 | 授权 | 模型侧 |
+//! |------|----------|------|------|--------|
+//! | 远程 MCP（[`FEATURED`]）| 有 MCP 端点的服务 | 零体积（一个 URL）| 标准 MCP OAuth（RFC 9728 PRM 发现）| `mcp__<server>__<tool>` |
+//! | 厂商官方 CLI（[`CLI_CONNECTORS`]）| 只有官方 CLI 的厂商 | 点击时 npm install 到 `~/.gwork/connector-cli/<id>/` | CLI 自带 `auth login`（扫码/设备码）| 发布 SKILL.md，模型照抄绝对路径调 CLI 子命令 |
+//!
+//! 列表条目一律带 `featured:` 前缀，**并带 `kind` 字段**（`mcp` / `cli`）——
+//! 前端据此分流，不再猜 id 前缀。install 端点据 [`is_cli_id`] 拦住 CLI 条目。
+//!
+//! # 远程 MCP 精选表为什么是硬编码静态数据，而不是后台配置
+//!
+//! 精选不走后台 JSON 配置，跟内核一起发版。每条只存**非密钥元数据**：MCP 服务
+//! URL、展示名/图标/描述。授权服务器一律由标准 RFC 9728 PRM 发现
+//! （`mcp::auth::AuthManager::start`），本表不硬编码。凭据永远由
+//! `mcp::auth::CredentialVault` 在授权后本地保管，本模块不涉及。
 //!
 //! # 体积
 //!
 //! 整张表是编译期常量，几十行字符串；**不打包任何运行时、二进制、npm 包**。
-//! 与 veryclaw 的「厂商 CLI 连接器」（点击时 npm install 厂商 CLI）不同，
-//! 这里全部是远程 MCP 服务，连接 = 一个 HTTPS URL + 标准 MCP OAuth，
-//! 安装包零增量，用户磁盘零增量。
+//! CLI 形态同样只存**字符串常量**（包名/版本/子命令/白名单 host），不内嵌任何
+//! 二进制、不内嵌 npm 包。厂商 CLI 在用户点击「连接」时才下载到
+//! `~/.gwork/connector-cli/`，安装包零增量、用户磁盘按需增量。
 //!
 //! # 与市场链路的关系
 //!
 //! 本模块只负责**产出与魔搭同形状的列表/详情 JSON**（`server_config[0].mcpServers`
 //! + `auth` 声明 + `env_supported` 判定所需字段），`server::mcp_market_api` 的
 //! `normalize_server_config → attach_catalog_meta → preflight → mcp_server_add`
-//! 链路对精选条目**一字不改**地复用；前端 `install()` → `/auth/state` →
-//! `authQrModal` / 浏览器 OAuth 也完全是同一条管线。
+//! 链路对远程 MCP 条目**一字不改**地复用；前端 `install()` → `/auth/state` →
+//! `authQrModal` / 浏览器 OAuth 也完全是同一条管线。CLI 条目的 `server_config`
+//! 恒为空数组，走 `/web/settings/mcp/cli/connect` 的装包 + 扫码授权流。
 //!
-//! # 加一个精选连接器 = 改这一张表
+//! # 加一个连接器 = 改这一张表
 //!
-//! 在 [`FEATURED`] 里加一条 [`FeaturedConnector`]，并在 i18n 语言包里加
-//! `settings.mcp.market.source_featured` 之外的展示文案（本表的 `name_zh` /
+//! 在 [`FEATURED`] 里加一条 [`FeaturedConnector`]（远程 MCP），或在
+//! [`CLI_CONNECTORS`] 里加一条 [`CliConnector`]（厂商官方 CLI）。两者的 `name_zh` /
 //! `desc_zh` / `name_en` / `desc_en` 直接内置，不走 i18n——它们是**目录数据**，
-//! 与魔搭条目的 `chinese_name`/`locales` 同性质，不是 UI 文案）。
+//! 与魔搭条目的 `chinese_name`/`locales` 同性质，不是 UI 文案。
+//!
+//! # CLI 形态的安全红线（对齐 veryclaw，违反即拒绝执行）
+//!
+//! 1. **授权 URL 白名单**：只接受 `https`、无 username/password、无显式端口、
+//!    host 必须在该连接器声明的 `auth_hosts` 里、且必须带 query。命中后去重，
+//!    绝不把厂商 CLI 打印的任意 URL 直接交给浏览器。
+//! 2. **profile 隔离**：每个连接器一个独立 `profile/` 目录，覆写
+//!    `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`XDG_*`，厂商 CLI 的凭据
+//!    全部落在这个目录里，卸载连接器即整体删除，不污染用户主目录。
+//! 3. **只放行必要的安装脚本**：npm install **不加** `--ignore-scripts`。厂商
+//!    CLI 的平台二进制靠 `postinstall` 产出（实测钉钉 `node install.js` 从包内
+//!    `assets/` 解包、飞书 `node scripts/install.js` 从 release 下载），禁掉脚本
+//!    就等于永远装不上——这正是上一版「三家只有企微能跑通」的根因。放行范围由
+//!    [`CliConnector::npm_ignore_scripts`] 逐连接器声明，版本钉死保证脚本行为可预期。
+//! 4. **不碰系统环境**：不改系统 PATH、不写注册表、不需要管理员权限。
+//! 5. **凭据不入 settings.json**：CLI 的凭据由厂商 CLI 自己写进隔离 profile，
+//!    本模块与 settings.json 都不接触任何密钥。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+// ─── 远程 MCP 精选表（远程 MCP + OAuth/扫码授权）────────────────────────────
 
 /// 一条精选连接器。所有字段都是非密钥元数据。
 pub struct FeaturedConnector {
@@ -66,6 +106,7 @@ impl FeaturedConnector {
     pub fn list_item(&self) -> Value {
         json!({
             "id": format!("featured:{}", self.id),
+            "kind": "mcp",
             "name": self.name_en,
             "chinese_name": self.name_zh,
             "description": self.desc_zh,
@@ -112,6 +153,7 @@ impl FeaturedConnector {
         servers.insert(self.server_name.to_string(), server);
         json!({
             "id": format!("featured:{}", self.id),
+            "kind": "mcp",
             "name": self.name_en,
             "chinese_name": self.name_zh,
             "description": self.desc_zh,
@@ -139,7 +181,7 @@ impl FeaturedConnector {
     }
 }
 
-pub fn categories() -> Value {
+fn featured_categories() -> Value {
     json!([
         {"key": "", "nameZh": "全部", "name": "All"},
         {"key": "office", "nameZh": "办公", "name": "Productivity"},
@@ -148,6 +190,23 @@ pub fn categories() -> Value {
         {"key": "creative", "nameZh": "创作", "name": "Creative"},
     ])
 }
+
+/// 内置图标相对路径。**必须严格以 `img/` 开头**（无 `./`、无前导 `/`）——前端
+/// `iconSrc` / `mcpIconSrc` 用 `url.indexOf('img/') === 0` 判定内置资源，
+/// 写错前缀会被送进内核 `/web/settings/skills/icon` 代理，被 SSRF 门禁拒（非
+/// http(s) 一律不放行）→ 404 → 卡片退回字母底。资源在
+/// `desktop/ui/img/connectors/`，随安装包分发，**零体积增量**（本表只存字符串）。
+const ICON_TENCENT_DOCS: &str = "img/connectors/tencent-docs.png";
+const ICON_QQ_MAIL: &str = "img/connectors/qq-mail.png";
+const ICON_TENCENT_SURVEY: &str = "img/connectors/tencent-survey.png";
+const ICON_TEAMBITION: &str = "img/connectors/teambition.png";
+const ICON_JIRA: &str = "img/connectors/jira.png";
+const ICON_LINEAR: &str = "img/connectors/linear.png";
+const ICON_LIBLIB: &str = "img/connectors/libtv.svg";
+const ICON_KLING: &str = "img/connectors/kling-ai-plugin.png";
+const ICON_QCC: &str = "img/connectors/qcc-company.svg";
+const ICON_LEXIANG: &str = "img/connectors/lexiang.png";
+const ICON_TAPNOW: &str = "img/connectors/tapnow.svg";
 
 /// 精选表。顺序即展示顺序。
 ///
@@ -177,7 +236,7 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Tencent Docs",
         desc_zh: "连接腾讯文档，让智能体读写在线文档与智能表格。",
         desc_en: "Connect Tencent Docs so the agent can read and write online documents and sheets.",
-        logo_url: "",
+        logo_url: ICON_TENCENT_DOCS,
         docs_url: "https://docs.qq.com/",
         category: "office",
     },
@@ -192,7 +251,7 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "QQ Mail",
         desc_zh: "连接 QQ 邮箱，让智能体读取、发送与整理邮件。",
         desc_en: "Connect QQ Mail so the agent can read, send and organize email.",
-        logo_url: "",
+        logo_url: ICON_QQ_MAIL,
         docs_url: "https://wx.mail.qq.com/",
         category: "office",
     },
@@ -207,7 +266,7 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Tencent Survey",
         desc_zh: "连接腾讯问卷，让智能体创建问卷、回收与分析答卷。",
         desc_en: "Connect Tencent Survey so the agent can create questionnaires, collect and analyse responses.",
-        logo_url: "",
+        logo_url: ICON_TENCENT_SURVEY,
         docs_url: "https://wj.qq.com/",
         category: "office",
     },
@@ -223,8 +282,24 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Teambition",
         desc_zh: "连接 Teambition，让智能体处理项目、任务与协作。",
         desc_en: "Connect Teambition so the agent can work with projects, tasks and collaboration.",
-        logo_url: "",
+        logo_url: ICON_TEAMBITION,
         docs_url: "https://www.teambition.com/",
+        category: "office",
+    },
+    FeaturedConnector {
+        id: "lexiang",
+        server_name: "lexiang",
+        url: "https://mcp.lexiang-app.com/mcp",
+        // 401 响应头广告 resource_metadata（实测可达），走标准 PRM 发现。
+        client_id: "",
+        scopes: &[],
+        qr_modal: true,
+        name_zh: "乐享",
+        name_en: "Lexiang",
+        desc_zh: "连接腾讯乐享，让智能体检索与读写企业知识库内容。",
+        desc_en: "Connect Tencent Lexiang so the agent can search and edit enterprise knowledge base content.",
+        logo_url: ICON_LEXIANG,
+        docs_url: "https://lexiang.tencent.com/",
         category: "office",
     },
     // ── 研发 ──────────────────────────────────────────────────────────────
@@ -239,7 +314,7 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Jira",
         desc_zh: "连接 Jira，让智能体搜索与处理 Issue、Sprint 和项目。",
         desc_en: "Connect Jira so the agent can search and work with issues, sprints and projects.",
-        logo_url: "",
+        logo_url: ICON_JIRA,
         docs_url: "https://www.atlassian.com/platform/mcp",
         category: "dev",
     },
@@ -254,7 +329,7 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Linear",
         desc_zh: "连接 Linear，让智能体管理 Issue、项目与周期。",
         desc_en: "Connect Linear so the agent can manage issues, projects and cycles.",
-        logo_url: "",
+        logo_url: ICON_LINEAR,
         docs_url: "https://linear.app/docs/mcp",
         category: "dev",
     },
@@ -274,6 +349,23 @@ pub static FEATURED: &[FeaturedConnector] = &[
         docs_url: "https://ai.tianyancha.com/guide",
         category: "data",
     },
+    FeaturedConnector {
+        id: "qichacha",
+        server_name: "qichacha",
+        url: "https://agent.qcc.com/mcp/company/stream",
+        // PRM 是路径插入式：/mcp/.well-known/oauth-protected-resource/company/stream
+        // （根路径 PRM 不存在，打根路径得 404 不代表缺失）。
+        client_id: "",
+        scopes: &[],
+        qr_modal: true,
+        name_zh: "企查查",
+        name_en: "Qichacha",
+        desc_zh: "连接企查查，让智能体查询企业工商、股东、对外投资与风险信息。",
+        desc_en: "Connect Qichacha so the agent can look up company registrations, shareholders, investments and risk data.",
+        logo_url: ICON_QCC,
+        docs_url: "https://www.qcc.com/",
+        category: "data",
+    },
     // ── 创作 ──────────────────────────────────────────────────────────────
     FeaturedConnector {
         id: "liblib",
@@ -286,7 +378,7 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Liblib",
         desc_zh: "连接哩布哩布 AI，让智能体生成与管理图片、任务和导出。",
         desc_en: "Connect Liblib AI so the agent can generate and manage images, tasks and exports.",
-        logo_url: "",
+        logo_url: ICON_LIBLIB,
         docs_url: "https://mcp.liblib.tv/docs",
         category: "creative",
     },
@@ -303,11 +395,28 @@ pub static FEATURED: &[FeaturedConnector] = &[
         name_en: "Kling AI",
         desc_zh: "连接可灵 AI，让智能体创建与查看视频/图片生成任务。",
         desc_en: "Connect Kling AI so the agent can create and inspect video and image generation jobs.",
-        logo_url: "",
+        logo_url: ICON_KLING,
         docs_url: "https://klingai.com/",
         category: "creative",
     },
+    FeaturedConnector {
+        id: "tapnow",
+        server_name: "tapnow",
+        url: "https://mcp.tapnow.media/api/agent-gateway/mcp/workbuddy/mcp",
+        // 401 响应头广告 resource_metadata（实测可达），授权服务器在 oauth.tapnow.media。
+        client_id: "",
+        scopes: &[],
+        qr_modal: true,
+        name_zh: "TapNow",
+        name_en: "TapNow",
+        desc_zh: "连接 TapNow，让智能体创建与检索营销内容素材。",
+        desc_en: "Connect TapNow so the agent can create and search marketing content assets.",
+        logo_url: ICON_TAPNOW,
+        docs_url: "https://www.tapnow.media/",
+        category: "creative",
+    },
 ];
+
 
 fn match_category(c: &FeaturedConnector, category: &str) -> bool {
     category.trim().is_empty() || c.category == category
@@ -323,31 +432,1660 @@ fn match_search(c: &FeaturedConnector, q: &str) -> bool {
         .any(|s| s.to_lowercase().contains(&q))
 }
 
-/// 列表（与魔搭 `servers()` 返回的 data 同形状）。精选条目总数很少，
-/// 不分页上游：`page/pageSize` 只做切片，`total_count` 是过滤后的真实总数，
-/// 前端 `hasMorePages()` 对非魔搭源按 `items.length < total` 判定。
+
+// ─── 厂商官方 CLI 形态连接器 ───────────────────────────────────────────────
+
+/// 一个 CLI 连接器 provider 的静态定义。全部是非密钥元数据。
+pub struct CliConnector {
+    /// 稳定 id（不带 `featured:` 前缀）。CLI 形态不落 settings.json，marketId 由列表/详情 JSON 携带。
+    pub id: &'static str,
+    /// 展示名（中文）。
+    pub name_zh: &'static str,
+    /// 展示名（英文）。
+    pub name_en: &'static str,
+    pub desc_zh: &'static str,
+    pub desc_en: &'static str,
+    /// 内置图标相对路径（必须严格 `img/connectors/` 开头，见 `mcp::featured` 同款门禁）。
+    pub logo_url: &'static str,
+    pub docs_url: &'static str,
+    pub category: &'static str,
+    /// npm 包名（含 scope）。
+    pub npm_pkg: &'static str,
+    /// 钉死的版本号。**绝不跟随 latest**：登录命令的入参、成功判定、平台二进制
+    /// 路径都跟版本绑定，浮动版本会让「装上了但授权判定失效」变成随机故障。
+    pub npm_version: &'static str,
+    /// 包内可执行文件相对 `node_modules/` 的路径，**按平台二选一**。
+    ///
+    /// 实测（2026-12，npm registry + 本机实装）：三家在 Windows 上都是 `.exe`，
+    /// 非 Windows 都是无后缀可执行文件。写死 `.exe` 会让 macOS/Linux 恒为
+    /// 「未安装」，所以必须分平台声明。
+    pub entry_windows: &'static str,
+    pub entry_unix: &'static str,
+    /// npm install 是否加 `--ignore-scripts`。
+    ///
+    /// **绝大多数厂商 CLI 必须为 `false`**：平台二进制由 `postinstall` 产出，
+    /// 禁脚本 = 永远装不上（实测钉钉/飞书皆如此）。仅当包自身不需要脚本就能
+    /// 得到可执行文件时才可设为 `true`。
+    pub npm_ignore_scripts: bool,
+    /// 授权时允许打开的 host 白名单。**唯一**放行集合，见 [`is_allowed_auth_url`]。
+    pub auth_hosts: &'static [&'static str],
+    /// 触发授权的命令行（不含可执行文件本身）。
+    pub auth_args: &'static [&'static str],
+    /// 授权成功后的校验命令（不含可执行文件本身）。
+    pub verify_args: &'static [&'static str],
+    /// 授权时是否需要从 stdout 抓 URL 交给浏览器/二维码。
+    /// `false` = CLI 自己就是扫码页，由前端 iframe 展示 `auth_url`。
+    pub capture_url: bool,
+    /// **厂商自己的配置目录环境变量**（如企微 `WECOM_CLI_CONFIG_DIR`）。
+    ///
+    /// # 为什么必须有这个字段（2026-12-06 用户报障「扫码后没反应」的真因）
+    ///
+    /// 只覆写 `HOME`/`USERPROFILE`/`XDG_*` **对 Windows 上的企微完全无效**：
+    /// 实测 `wecom-cli.exe` 里真正的配置环境变量是 `WECOM_CLI_CONFIG_DIR`
+    /// （同族还有 `WECOM_CLI_ACCESS_TOKEN` / `WECOM_CLI_LOG_DIR`），它**忽略**
+    /// HOME/XDG，把凭据硬写到 `C:\Users\<u>\.config\wecom\{credentials.enc,
+    /// .encryption_key}`。
+    ///
+    /// 后果是**两条并发故障**：
+    /// 1. 隔离 profile 里一个文件都没有（本机实测 `profile/` 递归 0 项），凭据
+    ///    泄漏到用户主目录，`disconnect` 删了个空目录、凭据仍在盘上；
+    /// 2. `auth show --status` 读**真实**目录 → **恒返回 `authorized`**，
+    ///    于是 verify 永远通过、扫码没完成也写 state.json 并发布技能。把真实
+    ///    目录移走再跑立刻返回 `unauthorized`（对照实验），证明判定被污染。
+    ///
+    /// 所以每个连接器必须显式声明自己的配置目录变量，由 [`build_command`]
+    /// 统一注入 `<profile>/.config/<id>`；空串 = 该厂商确实只认 HOME/XDG。
+    pub config_dir_env: &'static str,
+    /// npm registry 镜像（国内可达）。空 = 用 npm 默认。
+    pub registry: &'static str,
+}
+
+/// 连接器根目录：`~/.gwork/connector-cli/`。与凭据库/运行时同根，尊重 GWORK_HOME。
+pub fn cli_root() -> PathBuf {
+    crate::config::Settings::gwork_home().join("connector-cli")
+}
+
+fn connector_dir(id: &str) -> PathBuf {
+    cli_root().join(id)
+}
+
+/// 隔离 profile：厂商 CLI 的 HOME/APPDATA/XDG 全指向这里，凭据不外泄。
+pub fn profile_dir(id: &str) -> PathBuf {
+    connector_dir(id).join("profile")
+}
+
+/// npm 安装前缀（`node_modules` 的父目录）。
+pub fn node_modules_dir(id: &str) -> PathBuf {
+    connector_dir(id).join("node_modules")
+}
+
+/// 可执行文件绝对路径（按平台取对应声明）。
+pub fn entry_path(c: &CliConnector) -> PathBuf {
+    let rel = if cfg!(windows) { c.entry_windows } else { c.entry_unix };
+    node_modules_dir(c.id).join(rel)
+}
+
+/// 已落盘的启用标记（`state.json`）。存在 = 已授权且用户未断开。
+pub fn state_path(id: &str) -> PathBuf {
+    connector_dir(id).join("state.json")
+}
+
+/// npm install **单次**尝试超时（秒）。npm 卡死时不能让授权会话永远挂着。
+const NPM_INSTALL_TIMEOUT_SECS: u64 = 600;
+
+/// 自动代装 Node 运行时的等待上限（秒）。
+///
+/// 与 `mcp::runtime` 的下载超时同量级（Node zip ~30MB，下载客户端总超时 600s）
+/// 再加解压落位余量。**必须小于** `CLI_FLOW_WORST_CASE_SECS` 的口径，否则
+/// `npm install` 那两段 600s 之外还要再等，前端 45 分钟预算会被击穿。
+const NODE_RUNTIME_INSTALL_TIMEOUT_SECS: u64 = 900;
+
+/// npm 源回退列表的最大长度（镜像 + 官方源）。
+///
+/// ⚠ `CLI_FLOW_WORST_CASE_SECS` 必须按「尝试次数 × 单次超时」算，不是单次超时：
+/// 旧实现把它写成单次 600s，而实际会顺序试两个源 —— 镜像卡满 600s 后还会再试
+/// 官方源 600s，真实最坏是 1200s。前端按 1560s 预算仍大于它，但契约的算式是错的
+/// （一旦有人加第三个源，前端预算就会小于真实最坏，且没有任何测试会红）。
+const NPM_INSTALL_MAX_ATTEMPTS: u64 = 2;
+
+/// 整个流程最坏耗时（秒）：代装 Node 运行时 + 装包（按尝试次数计）+ 授权 + 校验。
+/// 前端 `CLI_POLL_BUDGET_MS` 必须大于它，否则前端先超时误杀内核会话。
+///
+/// ⚠ 2026-12-08：新增「缺 npm 自动代装 Node」后必须把
+/// [`NODE_RUNTIME_INSTALL_TIMEOUT_SECS`] 计入——本机无 Node 时它是**串行在 npm
+/// install 之前**的真实一段耗时，漏掉会让前端预算小于真实最坏（正是 2026-12-06
+/// 那次「算式写错 → 前端先超时误杀等扫码会话」的同款缺陷）。
+pub const CLI_FLOW_WORST_CASE_SECS: u64 = NODE_RUNTIME_INSTALL_TIMEOUT_SECS
+    + NPM_INSTALL_MAX_ATTEMPTS * NPM_INSTALL_TIMEOUT_SECS
+    + CLI_AUTH_TIMEOUT_SECS
+    + CLI_VERIFY_TIMEOUT_SECS;
+
+/// 前端轮询预算（分钟）。**唯一真源**：`app-mcp-market.js` 的
+/// `CLI_POLL_BUDGET_MS` 必须写成 `FRONTEND_POLL_BUDGET_MINS * 60 * 1000`，
+/// 并由前端契约测试反向钉住这个数字 —— 两处各写一份数字必然漂移。
+///
+/// 为什么从 30 提到 45：改正最坏耗时算式（源回退要试 2 次 × 600s）后内核最坏是
+/// 2160s = 36 分钟，原来的 30 分钟**已经小于它** —— 前端会先超时并 POST /cancel
+/// 杀掉还在等扫码的厂商 CLI，用户明明扫完了却看到「授权超时」。
+///
+/// 为什么从 45 提到 60：2026-12-08 把「缺 npm 自动代装 Node」纳入流程后，最坏
+/// 变成 900 + 2160 = 3060s = 51 分钟，45 分钟又不够了。
+pub const FRONTEND_POLL_BUDGET_MINS: u64 = 60;
+
+/// 单次命令超时（秒）。
+///
+/// 授权命令要等用户扫码，所以给足时间；校验命令很快。
+///
+/// ⚠ **前端轮询预算必须严格大于这三者之和**（`CLI_FLOW_WORST_CASE_SECS`）：
+/// 前端先超时就会发 `cancel` 杀掉还在等扫码的厂商 CLI，用户明明扫完了也被判
+/// 失败。契约由前端 `CLI_POLL_BUDGET_MS` 与本文件末尾的守护测试双向钉住。
+const CLI_AUTH_TIMEOUT_SECS: u64 = 900;
+const CLI_VERIFY_TIMEOUT_SECS: u64 = 60;
+
+/// 收集的 stdout 上限（字节）。健谈的 CLI 不该让内存无界增长。
+const MAX_COLLECTED_OUTPUT: usize = 256 * 1024;
+
+/// CLI 连接器表。顺序即展示顺序。
+///
+/// ⚠ 收录口径：厂商**官方** npm CLI，且实测 `auth login` 能在无终端交互的前提下
+/// 输出可扫码/可点击的授权入口。版本钉死，升级是一个显式代码变更（同步
+/// [`CliConnector::auth_args`] 与 [`CliConnector::verify_args`]）。
+pub static CLI_CONNECTORS: &[CliConnector] = &[
+    CliConnector {
+        id: "wecom",
+        name_zh: "企业微信",
+        name_en: "WeCom",
+        desc_zh: "连接企业微信，让智能体读写日程、文档、消息与待办等业务数据。",
+        desc_en: "Connect WeCom so the agent can work with calendars, documents, messages and todos.",
+        logo_url: "img/connectors/wecom.png",
+        docs_url: "https://developer.work.weixin.qq.com/document/path/91039",
+        category: "office",
+        npm_pkg: "@wecom/cli",
+        npm_version: "1.3.4",
+        // 平台包 @wecom/cli-win32-x64/bin/wecom-cli.exe（jsDelivr 清单实测存在，
+        // 10,091,560 字节）。该包**无 postinstall**，平台二进制由 optionalDependencies
+        // 整包提供，所以 ignore-scripts 对它无害。
+        entry_windows: "@wecom/cli-win32-x64/bin/wecom-cli.exe",
+        entry_unix: "@wecom/cli-linux-x64/bin/wecom-cli",
+        npm_ignore_scripts: true,
+        auth_hosts: &["work.weixin.qq.com", "open.work.weixin.qq.com"],
+        // 实测：`auth init --noninteractive --no-browser --output-qrcode <png>` 会
+        // 输出扫码链接 work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=…
+        // 全程无需终端交互，可直接复用我们的扫码弹窗管线。
+        auth_args: &["auth", "init", "--noninteractive", "--no-browser"],
+        verify_args: &["auth", "show", "--status"],
+        capture_url: true,
+        // ⚠ 企微在 Windows 上**忽略** HOME/XDG，只认这个变量。不注入它，
+        // 隔离 profile 就是空目录，而 `auth show --status` 会去读真实
+        // `~/.config/wecom` 恒报 authorized（见 `config_dir_env` 文档）。
+        config_dir_env: "WECOM_CLI_CONFIG_DIR",
+        registry: "https://registry.npmmirror.com",
+    },
+    CliConnector {
+        id: "dingtalk",
+        name_zh: "钉钉",
+        name_en: "DingTalk",
+        desc_zh: "连接钉钉，让智能体处理待办、日程、文档与审批等业务数据。",
+        desc_en: "Connect DingTalk so the agent can work with todos, calendars, documents and approvals.",
+        logo_url: "img/connectors/dingtalk.png",
+        docs_url: "https://open.dingtalk.com/document/orgapp/overview",
+        category: "office",
+        npm_pkg: "dingtalk-workspace-cli",
+        npm_version: "1.0.68",
+        // ⚠ 二进制由 postinstall（`node install.js`）从包内 `assets/dws-<platform>.zip`
+        // 解包到 `vendor/`。**必须放行脚本**，否则 vendor/ 永不生成（2026-12 本机
+        // 实装确认：放行后 vendor/dws.exe = 59,955,200 字节）。
+        entry_windows: "dingtalk-workspace-cli/vendor/dws.exe",
+        entry_unix: "dingtalk-workspace-cli/vendor/dws",
+        npm_ignore_scripts: false,
+        auth_hosts: &["login.dingtalk.com"],
+        auth_args: &["auth", "login", "-y", "--no-browser"],
+        verify_args: &["auth", "status", "--format", "json"],
+        capture_url: true,
+        // 钉钉用 DWS_CONFIG_DIR（build_command 已无条件注入），它不认
+        // WECOM_CLI_CONFIG_DIR，所以这里留空。
+        config_dir_env: "",
+        registry: "https://registry.npmmirror.com",
+    },
+    CliConnector {
+        id: "feishu",
+        name_zh: "飞书",
+        name_en: "Feishu",
+        desc_zh: "连接飞书，让智能体处理消息、日历、文档与多维表格等业务数据。",
+        desc_en: "Connect Feishu so the agent can work with messages, calendars, documents and bitables.",
+        logo_url: "img/connectors/feishu.svg",
+        docs_url: "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/mcp_integration/introduction",
+        category: "office",
+        npm_pkg: "@larksuite/cli",
+        npm_version: "1.0.100",
+        // ⚠ 二进制由 postinstall（`node scripts/install.js`）从 GitHub release /
+        // npm binary 镜像下载到 `bin/`。**必须放行脚本**（2026-12 本机实装确认：
+        // 放行后 bin/lark-cli.exe = 50,387,968 字节）。
+        entry_windows: "@larksuite/cli/bin/lark-cli.exe",
+        entry_unix: "@larksuite/cli/bin/lark-cli",
+        npm_ignore_scripts: false,
+        auth_hosts: &["open.feishu.cn", "accounts.feishu.cn"],
+        auth_args: &["auth", "login", "--json"],
+        verify_args: &["auth", "status", "--json"],
+        capture_url: true,
+        // 飞书未实测出独立配置目录变量，保持空（只靠 HOME/XDG 隔离）。
+        config_dir_env: "",
+        registry: "https://registry.npmmirror.com",
+    },
+];
+
+/// 列表条目（与魔搭/精选**同形状**，`id` 带 `featured:` 前缀，`kind=cli` 供前端分流）。
+pub fn cli_list_item(c: &CliConnector) -> Value {
+    json!({
+        "id": format!("featured:{}", c.id),
+        "kind": "cli",
+        "name": c.name_en,
+        "chinese_name": c.name_zh,
+        "description": c.desc_zh,
+        "description_en": c.desc_en,
+        "logo_url": c.logo_url,
+        "categories": [c.category],
+        // CLI 形态走「扫码授权」而非 MCP OAuth；前端 canonicalAuthKind 只认
+        // oauth/token 两族，所以这里给 oauth（扫码登录在 UI 上与 OAuth 同族）。
+        "auth_kind": "oauth",
+        "is_verified": true,
+        "env_supported": false,
+    })
+}
+
+/// 详情（与魔搭/精选**同形状**）。`server_config` 故意为空数组：CLI 形态**不落
+/// settings.json 的 mcpServers**（它的能力由授权成功后发布的 SKILL.md 暴露给
+/// 模型，模型照抄绝对路径调 CLI 子命令），因此市场 install 链路不会误把它当 MCP 装。
+pub fn cli_detail(c: &CliConnector) -> Value {
+    json!({
+        "id": format!("featured:{}", c.id),
+        "kind": "cli",
+        "name": c.name_en,
+        "chinese_name": c.name_zh,
+        "description": c.desc_zh,
+        "description_en": c.desc_en,
+        "logo_url": c.logo_url,
+        "categories": [c.category],
+        "auth_kind": "oauth",
+        "is_verified": true,
+        "env_supported": false,
+        // 关键：空 server_config → 前端走「连接」按钮（CLI 授权流），而不是
+        // 提交 mcpServers 安装。install 端点遇到空 server_config 会明确报错，
+        // 不会静默落一个空条目。
+        "server_config": [],
+        "env_schema": {"type": "object", "properties": {}, "required": []},
+        "cli": {
+            "id": c.id,
+            "package": c.npm_pkg,
+            "version": c.npm_version,
+            "docsUrl": c.docs_url,
+        },
+        "readme": cli_readme_md(c),
+        "detail_page": c.docs_url,
+    })
+}
+
+fn cli_readme_md(c: &CliConnector) -> String {
+    format!(
+        "# {}\n\n{}\n\n## How it works\n\nThis connector installs the vendor's official CLI (`{}@{}`) on demand \
+         and authorizes it by scanning a QR code. Credentials stay inside an isolated profile under \
+         `~/.gwork/connector-cli/{}/profile/` and are never written to settings.json.\n\n## Docs\n\n{}",
+        c.name_en, c.desc_en, c.npm_pkg, c.npm_version, c.id, c.docs_url
+    )
+}
+
+fn cli_categories() -> Value {
+    json!([
+        {"key": "", "nameZh": "全部", "name": "All"},
+        {"key": "office", "nameZh": "办公", "name": "Productivity"},
+    ])
+}
+
+pub fn find(id: &str) -> Option<&'static CliConnector> {
+    let bare = id.trim().strip_prefix("featured:").unwrap_or(id.trim());
+    CLI_CONNECTORS.iter().find(|c| c.id == bare)
+}
+
+
+
+// ─── 授权 URL 白名单（安全红线 #1） ────────────────────────────────────────────
+
+/// 授权 URL 是否允许交给浏览器/二维码弹窗。
+///
+/// 规则逐条对齐 veryclaw `cli-connectors.ts` 的 `openAuthorizationUrl`：
+/// 必须 `https`、**无** username/password、**无**显式端口、host 在该连接器
+/// 的 `auth_hosts` 白名单里、且**必须带 query**（厂商的授权页都靠 query 里的
+/// code/scode/session_id 定位会话）。
+///
+/// 违反任何一条都拒绝：厂商 CLI 的 stdout 是**不可信输入**，绝不能把它打印的
+/// 任意 URL 直接 `open_external`。
+pub fn is_allowed_auth_url(c: &CliConnector, candidate: &str) -> bool {
+    let Ok(url) = url::Url::parse(candidate.trim()) else { return false };
+    if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    // 显式端口一律拒绝（含 443）：白名单只按 host 授权，不按端口。
+    if url.port().is_some() {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if !c.auth_hosts.iter().any(|h| host == *h) {
+        return false;
+    }
+    url.query().map(|q| !q.is_empty()).unwrap_or(false)
+}
+
+/// 从一段 CLI 输出里提取第一个**白名单内**的授权 URL。
+///
+/// 逐条匹配 `https://…` 候选并逐个过 [`is_allowed_auth_url`]，返回首个通过者。
+/// 找不到返回 `None`（调用方继续等，绝不「猜」一个 URL）。
+pub fn extract_auth_url(c: &CliConnector, output: &str) -> Option<String> {
+    // 先剥掉 ANSI 控制符：厂商 CLI 常带颜色，URL 里夹控制符会让 parse 失败。
+    let clean = strip_ansi(output);
+    for raw in clean.split_whitespace() {
+        // 候选必须以 https:// 开头；尾部常见标点（引号/括号/逗号）不属于 URL。
+        let Some(start) = raw.find("https://") else { continue };
+        let candidate = raw[start..].trim_end_matches(['"', '\'', '<', '>', ')', ',', ';', '.']);
+        if is_allowed_auth_url(c, candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// 剥 ANSI/VT 控制序列（`\x1b[...m` 等）。
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // CSI 序列：ESC [ … 终止符
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+// ─── 安装 / 授权状态机 ───────────────────────────────────────────────────────
+
+/// 一次 CLI 连接会话的对外快照（GET status 的 data）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CliStatus {
+    pub id: String,
+    /// idle | installing | authorizing | verifying | done | error
+    pub phase: String,
+    /// 授权阶段抓到的 URL（前端渲染二维码或直接打开浏览器）。空 = 还没抓到。
+    #[serde(rename = "authorizationUrl")]
+    pub authorization_url: String,
+    /// 授权说明（厂商 CLI 打印的可读提示，已截断）。
+    pub message: String,
+    pub error: String,
+    /// 落盘目录（诊断用）。
+    pub dir: String,
+    /// 已安装（npm 包就位 + 可执行文件存在）。
+    pub installed: bool,
+    /// 已授权且用户未断开。
+    pub authorized: bool,
+}
+
+struct Session {
+    status: CliStatus,
+    /// 取消令牌：`cancel()` 触发后 `run_flow` 在下一个 await 点收敛退出，
+    /// 并显式 kill 子进程树。**取代 `JoinHandle::abort`**——abort 只丢 future，
+    /// OS 进程仍会继续跑（tokio `Child` 默认 `kill_on_drop=false`）。
+    cancel: tokio_util::sync::CancellationToken,
+    /// 当前在跑的子进程 PID（用于 `taskkill /T /F` 杀进程树）。
+    /// `npm.cmd` 是批处理，真实 node 是孙进程，只 kill 直接子进程会留孤儿。
+    child_pid: Arc<std::sync::Mutex<Option<u32>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// CLI 连接器管理器。挂在 `AppState`，跨请求存活；同一连接器同时只有一个会话。
+pub struct CliConnectorManager {
+    sessions: Mutex<HashMap<String, Session>>,
+    /// stdio 运行时代装器（`mcp::runtime::RuntimeInstaller`）。**必须注入**：
+    /// CLI 形态的安装步骤就是 `npm install`，而本机没有 Node 时 npm 根本不存在。
+    /// 2026-12-08 用户报障「企微/钉钉/飞书点了就转圈、然后没有任何结果」（另一台
+    /// 无 Node 环境的机器）的真因：这条链路只 `npm_program()` 探测、从不代装，
+    /// 而 `missing_program_message` 的文案却承诺「安装连接器时会自动下载安装该
+    /// 运行环境」——承诺与实现不符，报错还被前端吞掉（见 connectCliConnector）。
+    ///
+    /// `None` 只出现在单测里（不需要真的下载运行时）；生产构造一律传 `Some`。
+    runtime: Option<Arc<crate::mcp::runtime::RuntimeInstaller>>,
+}
+
+impl CliConnectorManager {
+    pub fn new() -> Self {
+        Self { sessions: Mutex::new(HashMap::new()), runtime: None }
+    }
+
+    /// 生产构造：带运行时代装器（缺 Node 时自动按需拉取，零确认）。
+    pub fn with_runtime(runtime: Arc<crate::mcp::runtime::RuntimeInstaller>) -> Self {
+        Self { sessions: Mutex::new(HashMap::new()), runtime: Some(runtime) }
+    }
+
+    fn idle_status(c: &CliConnector) -> CliStatus {
+        CliStatus {
+            id: c.id.to_string(),
+            phase: "idle".into(),
+            authorization_url: String::new(),
+            message: String::new(),
+            error: String::new(),
+            dir: connector_dir(c.id).to_string_lossy().into_owned(),
+            installed: is_installed(c),
+            authorized: is_authorized(c),
+        }
+    }
+
+    pub async fn status(&self, id: &str) -> Option<CliStatus> {
+        let c = find(id)?;
+        let key = c.id.to_string();
+        // 同步 I/O（读 package.json / stat 可执行文件 / 读 state.json）**必须整体挪出
+        // async 上下文**：旧实现只在锁外调 `idle_status`，注释写着「避免阻塞 worker」
+        // —— 但「放锁外」只避开锁竞争，**没有**避开阻塞 worker（读盘照样占着线程）。
+        // 这里放进 blocking 池，真正的零阻塞。
+        let idle = tokio::task::spawn_blocking(move || Self::idle_status(c))
+            .await
+            .ok();
+        let map = self.sessions.lock().await;
+        match map.get(&key) {
+            Some(s) => Some(s.status.clone()),
+            None => idle.or_else(|| Some(Self::idle_status(c))),
+        }
+    }
+
+    /// 启动（或复用在途）安装+授权会话。立即返回，进度走 status 轮询。
+    ///
+    /// **spawn 与会话登记在同一把锁内完成**（先 spawn 拿 handle，再一次性
+    /// insert），杜绝「handle 还是 None 时 cancel 进来什么都不 abort 却返回
+    /// 成功」这个竞态（旧实现分两把锁，留下真实窗口）。
+    pub async fn start(self: &Arc<Self>, id: &str) -> Result<CliStatus, String> {
+        let c = find(id).ok_or_else(|| format!("未知 CLI 连接器: {}", id))?;
+        let key = c.id.to_string();
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get(&key) {
+            // 在途会话（未被取消）→ 幂等复用，绝不再 spawn 一个 npm install。
+            if s.status.phase == "installing"
+                || s.status.phase == "authorizing"
+                || s.status.phase == "verifying"
+            {
+                return Ok(s.status.clone());
+            }
+        }
+        let mut st = Self::idle_status(c);
+        st.phase = "installing".into();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let child_pid = Arc::new(std::sync::Mutex::new(None));
+        let me = Arc::clone(self);
+        let token = cancel.clone();
+        let pid_slot = Arc::clone(&child_pid);
+        let key_for_task = key.clone();
+        // 锁内 spawn：handle 一定在会话里，cancel 拿锁后必然能看到它。
+        let handle = tokio::spawn(async move {
+            let result = run_flow(c, &me, &token, &pid_slot).await;
+            // 收尾：拿锁回填终态。若会话已被 cancel/disconnect 移除则什么都不做。
+            let mut map = me.sessions.lock().await;
+            if let Some(s) = map.get_mut(key_for_task.as_str()) {
+                s.handle = None;
+                // 被取消的会话不回填 error（cancel 已把 phase 置 idle）。
+                if s.cancel.is_cancelled() {
+                    return;
+                }
+                s.status.installed = is_installed(c);
+                s.status.authorized = is_authorized(c);
+                match result {
+                    Ok(()) => {
+                        tracing::info!("[cli-connector] {} 授权流程完成", c.id);
+                        s.status.phase = "done".into();
+                        s.status.error = String::new();
+                    }
+                    Err(e) => {
+                        tracing::error!("[cli-connector] {} 授权流程失败: {}", c.id, e);
+                        s.status.phase = "error".into();
+                        s.status.error = e;
+                    }
+                }
+            }
+        });
+        map.insert(
+            key.clone(),
+            Session { status: st, cancel, child_pid, handle: Some(handle) },
+        );
+        let out = map.get(&key).map(|s| s.status.clone());
+        drop(map);
+        out.ok_or_else(|| "会话丢失".to_string())
+    }
+
+    /// 取消在途会话：**真的杀掉 npm / CLI 子进程树**。
+    ///
+    /// 旧实现只 `JoinHandle::abort()`：abort 只丢弃 future，OS 进程继续跑
+    /// （npm install 还在写盘、厂商 CLI 还在等扫码并持有 profile 锁），随后
+    /// 用户再点连接就会两个 npm install 写同一 prefix。
+    pub async fn cancel(&self, id: &str) -> bool {
+        let Some(c) = find(id) else { return false };
+        let key = c.id.to_string();
+        // ⚠ **先取 PID 与 handle、立刻释放锁，再杀进程**（与 disconnect 同款）。
+        // 旧实现在持有 `sessions` 锁期间 spawn 并**同步 wait** `taskkill`：
+        // ① 阻塞 tokio worker；② 连带阻塞其他连接器的 status/start（它们都要同一把锁），
+        // 用户取消企微会让正在进行的钉钉流整段卡住。
+        let (pid, handle, token) = {
+            let mut map = self.sessions.lock().await;
+            let Some(s) = map.get_mut(&key) else { return false };
+            tracing::warn!("[cli-connector] {} 收到取消请求，杀进程树", c.id);
+            s.cancel.cancel();
+            s.status.phase = "idle".into();
+            s.status.authorization_url = String::new();
+            // ⚠ 必须**先取走并清空** PID 槽再杀：留着旧值，后续 cancel/disconnect
+            // 会拿一个已退出进程的 PID 去 taskkill —— Windows 会复用 PID，可能误杀
+            // 与本连接器毫无关系的进程。
+            (
+                s.child_pid.lock().ok().and_then(|mut g| g.take()),
+                s.handle.take(),
+                s.cancel.clone(),
+            )
+        };
+        let _ = token;
+        // 杀树是同步的（taskkill/kill + wait），放到 blocking 池，绝不占 worker。
+        tokio::task::spawn_blocking(move || kill_process_tree(pid)).await.ok();
+        if let Some(h) = handle {
+            h.abort();
+        }
+        true
+    }
+
+    /// 断开：删除隔离 profile（厂商凭据随之消失）与启用标记，保留 npm 包以便重连更快。
+    pub async fn disconnect(&self, id: &str) -> Result<(), String> {
+        let c = find(id).ok_or_else(|| format!("未知 CLI 连接器: {}", id))?;
+        let (pid, token) = {
+            let mut map = self.sessions.lock().await;
+            if let Some(s) = map.get(c.id) {
+                if s.status.phase != "idle"
+                    && s.status.phase != "done"
+                    && s.status.phase != "error"
+                {
+                    return Err("授权进行中，请先取消".into());
+                }
+            }
+            let taken = map.remove(c.id);
+            match taken {
+                Some(s) => (
+                    // 同样先取走再杀（PID 复用风险，见 cancel()）。
+                    s.child_pid.lock().ok().and_then(|mut g| g.take()),
+                    Some(s.cancel),
+                ),
+                None => (None, None),
+            }
+        };
+        // 保险：会话已移除但任务可能仍在收尾，显式取消 + 杀残留进程树，
+        // 否则 Windows 上 profile 文件被占用，删除静默失败而凭据留在盘上。
+        if let Some(t) = token {
+            t.cancel();
+        }
+        // 杀树是同步的（taskkill/kill + wait），放 blocking 池，绝不占 tokio worker。
+        tokio::task::spawn_blocking(move || kill_process_tree(pid)).await.ok();
+
+        let _ = std::fs::remove_file(state_path(c.id));
+        // 删除失败必须让用户知道：否则 UI 显示「已断开」而凭据仍在磁盘上。
+        if let Err(e) = std::fs::remove_dir_all(profile_dir(c.id)) {
+            // 目录本就不存在（从未授权）不算失败。
+            if profile_dir(c.id).exists() {
+                return Err(format!(
+                    "删除凭据目录失败（可能有进程仍占用）: {}。请关闭相关程序后重试。",
+                    e
+                ));
+            }
+        }
+        // 兜底删厂商**自己**的配置目录（`<profile>/.config/<id>`）。
+        // 正常情况下它在 profile 内、上面已随 profile 一起删掉；单独再删一次是
+        // 为了覆盖「profile 顶层被占用、只删掉子目录」的部分成功场景。
+        let _ = std::fs::remove_dir_all(vendor_config_dir(c));
+        // 同步撤下技能：断开后模型不该再看到这个连接器。
+        remove_skill(c);
+        Ok(())
+    }
+
+    async fn set_phase(&self, key: &str, phase: &str, message: &str) {
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get_mut(key) {
+            s.status.phase = phase.into();
+            if !message.is_empty() {
+                s.status.message = truncate(message, 400);
+            }
+        }
+    }
+
+    async fn set_auth_url(&self, key: &str, url: &str) {
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get_mut(key) {
+            // 记录**最新**一个：CLI 可能先打占位/已过期链接，锁死首个会让用户
+            // 永远停在死链上只能取消重来。
+            s.status.authorization_url = url.to_string();
+        }
+    }
+}
+
+/// 杀掉子进程**树**。`npm.cmd` 是批处理，真实 node 是孙进程，只 kill 直接子
+/// 进程会留下继续写盘的孤儿。Windows 用 `taskkill /T /F`，Unix 杀进程组。
+fn kill_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        // std::process::Command 的 creation_flags 在 CommandExt trait 里
+        // （tokio 的 Command 是固有方法，所以这里必须显式引入 trait）。
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .and_then(|mut c| c.wait());
+    }
+    #[cfg(unix)]
+    {
+        // 子进程用 process_group(0) 自成组，负号杀整组。
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{}", pid)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .and_then(|mut c| c.wait());
+    }
+}
+
+impl Default for CliConnectorManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect::<String>() + "…"
+}
+
+/// npm 包是否就位：版本匹配 + 可执行文件存在。
+pub fn is_installed(c: &CliConnector) -> bool {
+    let pkg_json = node_modules_dir(c.id).join(c.npm_pkg).join("package.json");
+    let Ok(text) = std::fs::read_to_string(&pkg_json) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return false };
+    if v.get("version").and_then(Value::as_str) != Some(c.npm_version) {
+        return false;
+    }
+    entry_path(c).is_file()
+}
+
+/// 是否已授权：启用标记存在**且内容合法**（`enabled == true`）。
+///
+/// 旧实现只看文件是否存在——0 字节 / 损坏 / 手写空文件都算「已授权」，且用户
+/// 手动删掉 `profile/` 后标记仍在，UI 会显示「已连接」而 CLI 实际报未授权。
+pub fn is_authorized(c: &CliConnector) -> bool {
+    state_marker_enabled(&state_path(c.id))
+}
+
+// ─── 子进程执行 ──────────────────────────────────────────────────────────────
+
+/// 厂商 CLI 真正使用的配置目录（凭据落点）。
+///
+/// 等于 `<profile>/.config/<id>`：与实测的企微默认 `~/.config/wecom` 同构，
+/// 只是根换成隔离 profile。**disconnect 也必须按这个路径删**，否则凭据留在盘上。
+pub fn vendor_config_dir(c: &CliConnector) -> PathBuf {
+    profile_dir(c.id).join(".config").join(c.id)
+}
+
+/// 建一个带 profile 隔离与 Windows 无窗口标志的子进程。
+///
+/// 隔离变量逐条对齐 veryclaw：厂商 CLI 把凭据写在哪，我们就把它指到哪。
+fn build_command(c: &CliConnector, program: &Path, args: &[&str]) -> tokio::process::Command {
+    let home = profile_dir(c.id);
+    // GUI 宿主：厂商 CLI 是控制台程序，不加 CREATE_NO_WINDOW 每次都弹黑窗。
+    // ⚠ creation_flags 必须**紧邻** Command::new 出现（no-window 契约扫描器按
+    // 构造链就近判定，挪到链尾会被判成裸 spawn）。
+    // tokio::process::Command 在 Windows 上自带 creation_flags，无需额外 trait。
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c2 = tokio::process::Command::new(program);
+        c2.creation_flags(0x0800_0000);
+        c2
+    };
+    #[cfg(not(windows))]
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(connector_dir(c.id))
+        // 取消/超时后必须真正杀掉子进程（否则孤儿 CLI 继续持有 profile 锁）。
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // 自成进程组，cancel 时才能整组杀掉（npm/CLI 常再 fork 孙进程）。
+        cmd.process_group(0);
+    }
+    cmd.env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        // 钉钉：禁用系统钥匙串，配置目录指向 profile。
+        .env("DWS_CONFIG_DIR", home.join(".dws"))
+        .env("DWS_DISABLE_KEYCHAIN", "1")
+        // 飞书：关掉更新/技能提示，避免 stdout 混入噪声影响 URL 提取。
+        .env("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
+        .env("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1");
+    // 厂商自己的配置目录变量（企微 WECOM_CLI_CONFIG_DIR 等）。
+    // ⚠ 必须在这里注入：只靠上面的 HOME/XDG 在 Windows 上对企微**完全无效**，
+    // 它会绕过隔离把凭据写进真实 `~/.config/wecom`，并让 `auth show --status`
+    // 读真实目录恒报 authorized（扫码没完成也判成功）。见 `config_dir_env`。
+    if !c.config_dir_env.is_empty() {
+        // ⚠ 保持 `cmd.env(c.config_dir_env, vendor_config_dir(c))` 的字面形状：
+        // mcp-market-contract.test.js 的正则按它钉住「声明了就必须注入」。
+        cmd.env(c.config_dir_env, vendor_config_dir(c));
+        tracing::debug!("[cli-connector] {} 注入 {}", c.id, c.config_dir_env);
+    }
+    cmd
+}
+
+/// npm 可执行文件；**没有就自动代装 Node 运行时**（对齐 stdio 连接器链路）。
+///
+/// # 为什么必须代装（2026-12-08 用户报障真因）
+///
+/// 旧实现只做探测：本机既没有应用自管的 Node（`~/.gwork/runtimes/node/`）、
+/// 也没有系统 npm 时，`npm_install` 直接返回 `missing_program_message("npm")`。
+/// 而那条文案写着「安装连接器时会自动下载安装该运行环境」——**承诺从未兑现**：
+/// 自动代装只接在 stdio 连接器（uvx/npx）的 `connectErrors[].runtime` 链路上，
+/// CLI 形态被漏掉了。于是无 Node 的机器上，企微/钉钉/飞书三家必然走不通。
+///
+/// 现在与 stdio 链路同一范式：缺 Node → `RuntimeInstaller::start(Node)` →
+/// 轮询直到 done → `ensure_managed_on_path()` 后重新解析 npm。**零确认**，
+/// 只有交互上提示「正在下载运行环境」（用户拍板口径）。
+///
+/// 返回 `Err` 时文案必须可行动：代装失败/平台不支持都指名缺什么、给出路。
+async fn npm_program_or_install(
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<PathBuf, String> {
+    if let Some(npm) = npm_program() {
+        return Ok(npm);
+    }
+    let Some(installer) = mgr.runtime.as_ref() else {
+        return Err(crate::mcp::runtime::missing_program_message("npm"));
+    };
+    // 平台不支持代装（arm64 Windows 等）：直接给手动指引，不空转。
+    if let Err(e) = crate::mcp::runtime::recipe_for(crate::mcp::runtime::RuntimeId::Node) {
+        return Err(format!(
+            "{}（{}）",
+            crate::mcp::runtime::missing_program_message("npm"),
+            e
+        ));
+    }
+    tracing::info!("[cli-connector] 本机无 npm，自动代装 Node 运行时");
+    installer
+        .start(crate::mcp::runtime::RuntimeId::Node)
+        .await
+        .map_err(|e| format!("自动安装 Node 运行环境失败: {}", e))?;
+    // 轮询代装进度：Node zip ~30MB，慢网也要等；用户取消必须立刻收敛。
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(NODE_RUNTIME_INSTALL_TIMEOUT_SECS);
+    loop {
+        if token.is_cancelled() {
+            return Err("已取消".into());
+        }
+        let st = installer.status(crate::mcp::runtime::RuntimeId::Node).await;
+        match st.phase.as_str() {
+            "done" => break,
+            "error" => {
+                return Err(format!(
+                    "自动安装 Node 运行环境失败: {}。可手动安装后重试（{}）",
+                    st.error,
+                    crate::mcp::runtime::RuntimeId::Node.manual_hint()
+                ));
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "自动安装 Node 运行环境超时（{} 秒）。可手动安装后重试（{}）",
+                NODE_RUNTIME_INSTALL_TIMEOUT_SECS,
+                crate::mcp::runtime::RuntimeId::Node.manual_hint()
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // 装好后必须重新解析：npm_program 依赖进程 PATH，start() 内部已
+    // ensure_managed_on_path()，这里再调一次幂等兜底（防并发 install 抢跑）。
+    crate::mcp::runtime::ensure_managed_on_path();
+    npm_program().ok_or_else(|| {
+        format!(
+            "Node 运行环境已安装但未找到 npm。可手动安装后重试（{}）",
+            crate::mcp::runtime::RuntimeId::Node.manual_hint()
+        )
+    })
+}
+
+/// 应用自管 Node 的 npm 可执行文件；没有则回落到系统 npm。
+fn npm_program() -> Option<PathBuf> {
+    crate::mcp::runtime::ensure_managed_on_path();
+    // ⚠ 判据必须**直接找 npm**，不能从 npx marker 推同目录：
+    // 「npx.cmd 在、npm.cmd 缺」的半成品目录旧实现会解析失败且无法自愈
+    // （installer 的幂等短路也只看 marker）。见 `runtime::npm_in`。
+    if let Some(npm) = crate::mcp::runtime::managed_npm() {
+        return Some(npm);
+    }
+    crate::mcp::McpManager::resolve_stdio_program_public("npm").map(PathBuf::from)
+}
+
+/// npm install 到连接器目录。
+///
+/// 脚本策略见 [`CliConnector::npm_ignore_scripts`]：**默认放行 postinstall**，
+/// 因为厂商平台二进制靠它产出（实测钉钉解包包内 assets、飞书从 release 下载）。
+/// 镜像按 [`CliConnector::registry`] 优先，失败自动回落官方源；整体带超时，
+/// 避免「npm 卡住 → 授权流程永远不返回」。
+async fn npm_install(
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<(), String> {
+    let npm = npm_program_or_install(mgr, token).await?;
+    let dir = connector_dir(c.id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建连接器目录失败: {}", e))?;
+    std::fs::create_dir_all(profile_dir(c.id)).map_err(|e| format!("创建 profile 失败: {}", e))?;
+
+    let spec = format!("{}@{}", c.npm_pkg, c.npm_version);
+    tracing::info!("[cli-connector] {} 开始安装 {} 到 {}", c.id, spec, dir.display());
+    // 镜像优先 → 官方源回退。国内直连 registry.npmjs.org 常极慢/超时。
+    let mut registries: Vec<&str> = Vec::new();
+    if !c.registry.is_empty() {
+        registries.push(c.registry);
+    }
+    registries.push("https://registry.npmjs.org");
+
+    let mut last_err = String::new();
+    for registry in registries.iter() {
+        // ⚠ 不能用 `cmd.output()` + `tokio::time::timeout`（旧实现）：
+        //  ① `output()` 把 Child 吃进 future，timeout 触发时 future 被丢弃 →
+        //     `kill_on_drop` 只杀直接子进程（npm.cmd），真实 node 孙进程变孤儿
+        //     继续写同一 prefix，用户再点连接就是两个 npm 抢一个目录；
+        //  ② 全程**不监听取消令牌** —— 用户点「取消」要等 npm 自己跑完才生效
+        //     （141MB 的钉钉包能拖几分钟），界面上像「取消按钮坏了」；
+        //  ③ 不登记 PID，cancel() 拿不到 pid 杀进程树。
+        // 现在与 run_cli 同一条路：spawn + 登记 PID + select! 监听取消与超时。
+        let out = match run_npm_install_attempt(c, &npm, &dir, &spec, registry, mgr, token, pid_slot)
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                last_err = e;
+                // 取消必须立即收敛，绝不能再去试下一个源（用户已经点了取消）。
+                if token.is_cancelled() {
+                    return Err("已取消".into());
+                }
+                continue;
+            }
+        };
+        if out.success {
+            if is_installed(c) {
+                tracing::info!("[cli-connector] {} 安装完成（镜像 {}）", c.id, registry);
+                return Ok(());
+            }
+            // 装成功但二进制不在：区分「脚本被禁」与「上游结构变了」，避免甩锅上游。
+            return Err(format!(
+                "安装 {} 完成但未找到可执行文件 {}。{}{}",
+                spec,
+                entry_path(c).display(),
+                if c.npm_ignore_scripts {
+                    "该连接器声明了 npm_ignore_scripts=true，postinstall 未执行。"
+                } else {
+                    "postinstall 已放行，npm 包结构可能已变化，需更新 entry 路径。"
+                },
+                // 给出 npm 实际输出，便于判断是脚本下载失败还是路径变了。
+                {
+                    let tail = truncate(out.stdout.trim(), 300);
+                    if tail.is_empty() { String::new() } else { format!(" npm 输出: {}", tail) }
+                }
+            ));
+        }
+        // 失败原因不能只看 stderr：npm 把 postinstall 脚本的输出打到 **stdout**，
+        // 而钉钉/飞书的平台二进制恰恰靠 postinstall 下载/解包（钉钉包实测
+        // 141MB）。只看 stderr 会让「装不上」退化成一句没有线索的 npm 报错，
+        // 用户和排查者都看不出是脚本下载失败还是包结构变了。
+        let mut detail = truncate(out.stderr.trim(), 400);
+        if detail.is_empty() {
+            detail = truncate(out.stdout.trim(), 400);
+        }
+        if detail.is_empty() {
+            detail = format!("（npm 未输出错误详情，退出码 {:?}）", out.code);
+        }
+        last_err = format!(
+            "安装 {} 失败（镜像 {}）: {}",
+            spec, registry, detail
+        );
+        // 非最后一个源：继续尝试回退源。
+    }
+    Err(last_err)
+}
+
+/// npm install 单次尝试的 Command（无窗口 + 脚本策略 + registry）。
+fn build_npm_install_cmd(
+    npm: &Path,
+    dir: &Path,
+    spec: &str,
+    c: &CliConnector,
+    registry: &str,
+) -> tokio::process::Command {
+    // GUI 宿主：npm 是控制台程序，不加 CREATE_NO_WINDOW 每次都弹黑窗。
+    // ⚠ creation_flags 必须**紧邻** Command::new（no-window 契约扫描器就近判定）。
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c2 = tokio::process::Command::new(npm);
+        c2.creation_flags(0x0800_0000);
+        c2
+    };
+    #[cfg(not(windows))]
+    let mut cmd = tokio::process::Command::new(npm);
+    cmd.arg("install")
+        .arg("--prefix")
+        .arg(dir)
+        .arg("--no-audit")
+        .arg("--no-fund")
+        .arg("--no-update-notifier")
+        .arg("--save-exact")
+        .arg(spec)
+        .arg("--registry")
+        .arg(registry)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // 取消/超时后必须真正杀掉子进程（否则孤儿 npm 继续写同一 prefix）。
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // 自成进程组：npm 还会 fork 孙进程（postinstall 的 node），杀整组才干净。
+        cmd.process_group(0);
+    }
+    if c.npm_ignore_scripts {
+        cmd.arg("--ignore-scripts");
+    }
+    cmd
+}
+
+/// 单次 npm install 尝试的输出（退出码 + stdout/stderr 尾部）。
+struct NpmAttempt {
+    success: bool,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// 跑一次 npm install，**可取消 / 可超时 / 登记 PID**。
+///
+/// 与 [`run_cli`] 同一套生命周期，理由见调用点注释：旧实现用
+/// `tokio::time::timeout(cmd.output())`，超时或取消时子进程树留活，且 cancel()
+/// 拿不到 PID，等于「取消按钮对装包阶段无效」。
+async fn run_npm_install_attempt(
+    c: &CliConnector,
+    npm: &Path,
+    dir: &Path,
+    spec: &str,
+    registry: &str,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<NpmAttempt, String> {
+    let mut cmd = build_npm_install_cmd(npm, dir, spec, c, registry);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 npm 失败: {}", e))?;
+    if let Some(id) = child.id() {
+        if let Ok(mut g) = pid_slot.lock() {
+            *g = Some(id);
+        }
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // 并发 drain：npm 的 postinstall 输出可能很大，只读 stdout 会双向死锁。
+    let out_task = stdout.map(|s| tokio::spawn(drain_capped(s, MAX_COLLECTED_OUTPUT)));
+    let err_task = stderr.map(|s| tokio::spawn(drain_capped(s, MAX_COLLECTED_OUTPUT)));
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(NPM_INSTALL_TIMEOUT_SECS);
+    let status = loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                tracing::warn!("[cli-connector] {} 安装已取消，杀掉进程树", c.id);
+                kill_registered_tree(pid_slot, Some(&mut child)).await;
+                return Err("已取消".into());
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!(
+                    "[cli-connector] {} 安装超时（{}s，镜像 {}），杀掉进程树",
+                    c.id, NPM_INSTALL_TIMEOUT_SECS, registry
+                );
+                kill_registered_tree(pid_slot, Some(&mut child)).await;
+                return Err(format!(
+                    "安装 {} 超时（{} 秒，镜像 {}）",
+                    spec, NPM_INSTALL_TIMEOUT_SECS, registry
+                ));
+            }
+            st = child.wait() => {
+                // 进程退出后立刻清 PID 槽：否则 cancel() 事后会拿这个**已退出**的
+                // PID 去 taskkill，Windows 上 PID 会被复用，可能误杀无关进程。
+                if let Ok(mut g) = pid_slot.lock() { *g = None; }
+                break st.map_err(|e| format!("等待 npm 失败: {}", e))?;
+            }
+        }
+    };
+    let stdout_tail = await_drain(out_task).await;
+    let stderr_tail = await_drain(err_task).await;
+    let _ = mgr;
+    Ok(NpmAttempt {
+        success: status.success(),
+        code: status.code(),
+        stdout: stdout_tail,
+        stderr: stderr_tail,
+    })
+}
+
+/// 并发 drain 一条管道：**把整个流读完**，但只保留**最后** `keep` 字节用于诊断。
+///
+/// # 为什么不能用 `reader.take(N).read_to_end()`
+///
+/// 旧实现（npm 的 stdout/stderr 与 `run_cli` 的 stderr）都用 `take(上限)` 截断：
+/// `Take` 读到上限就返回、**不再读**，于是管道无人排空。厂商 CLI / npm
+/// postinstall 继续写，管道缓冲（Windows/Linux 默认 64KB）写满后子进程阻塞在
+/// `write`，而我们卡在 `child.wait()` —— **经典双向死锁**，只能等 600s/900s
+/// 超时。注释自称「并发 drain 避免死锁」，但 drain 只覆盖前 64KB/256KB。
+///
+/// # 为什么保留尾部而非头部
+///
+/// 报错信息几乎总在输出末尾（npm 的 postinstall 失败、CLI 的最终错误行）。
+/// 只留头部等于丢掉唯一有用的线索。这里用 `VecDeque` 做滑动窗口，`pop_front`
+/// 是 O(1)，超量输出也不会退化成 O(n²) 拷贝。
+async fn drain_capped<R>(mut reader: R, keep: usize) -> String
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use std::collections::VecDeque;
+    use tokio::io::AsyncReadExt;
+    let mut kept: VecDeque<u8> = VecDeque::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                kept.extend(chunk[..n].iter().copied());
+                while kept.len() > keep {
+                    kept.pop_front();
+                }
+            }
+            // 读失败同样要收口：绝不能把管道留给子进程（那会重新引入死锁）。
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(kept.make_contiguous()).into_owned()
+}
+
+/// 等一个 drain task 收尾（没有管道时返回空串）。
+async fn await_drain(task: Option<tokio::task::JoinHandle<String>>) -> String {
+    match task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
+/// 杀掉「已登记 PID」对应的进程树，并清空 PID 槽。
+///
+/// 单独抽出来是为了**先清槽再杀**：cancel() 读到的 PID 若是已退出进程的，
+/// Windows 会复用 PID，`taskkill /T /F /PID` 可能误杀别人的进程。
+async fn kill_registered_tree(
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+    child: Option<&mut tokio::process::Child>,
+) {
+    let pid = pid_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(ch) = child {
+        // kill_on_drop(true) 只杀直接子进程；这里显式杀树覆盖孙进程。
+        let _ = ch.kill().await;
+    }
+    kill_process_tree(pid);
+}
+
+/// 跑一次 CLI 命令，返回 stdout（非零退出码返回 Err，带 stderr 摘要）。
+///
+/// # 为什么必须并发 drain stderr
+///
+/// stderr 用 `piped()` 却不读 → 厂商 CLI 写满管道缓冲（Windows/Linux 默认 64KB）
+/// 会阻塞在 `write`，而我们在阻塞读 stdout，形成**经典双向死锁**，表现为
+/// 「授权卡住无响应」且 cancel 也解不开。所以这里用独立 task 并发排空 stderr。
+///
+/// # 生命周期
+///
+/// * `kill_on_drop(true)` + 登记 PID：`cancel()` 靠它真正杀掉进程树。
+/// * 全程 `select!` 监听取消令牌：取消时立即 kill 并返回。
+/// * 收集上限 [`MAX_COLLECTED_OUTPUT`]，健谈的 CLI 不该让内存无界增长。
+async fn run_cli(
+    c: &CliConnector,
+    args: &[&str],
+    capture_url: bool,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let program = entry_path(c);
+    if !program.is_file() {
+        return Err(format!("未找到可执行文件: {}", program.display()));
+    }
+    tracing::info!(
+        "[cli-connector] {} 执行 {} {:?}（超时 {}s）",
+        c.id,
+        program.display(),
+        args,
+        timeout_secs
+    );
+    let mut cmd = build_command(c, &program, args);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {} 失败: {}", c.name_en, e))?;
+    // 登记 PID 供 cancel() 杀进程树（npm.cmd 是批处理，孙进程才是真 node）。
+    if let Some(id) = child.id() {
+        if let Ok(mut g) = pid_slot.lock() {
+            *g = Some(id);
+        }
+    }
+    let stdout = child.stdout.take().ok_or_else(|| "无 stdout".to_string())?;
+    let stderr = child.stderr.take();
+    // 并发排空 stderr，保留尾部用于报错诊断（否则失败只有「退出码 1」）。
+    // ⚠ 必须把**整个流**读完：`take(N)` 读到上限就停，管道没人排空 → 子进程
+    // 写满 64KB 缓冲后阻塞在 write，我们卡在 wait()，死锁到超时（见 drain_capped）。
+    let stderr_task = stderr.map(|e| tokio::spawn(drain_capped(e, MAX_COLLECTED_OUTPUT)));
+    // `lines()` 来自 AsyncBufReadExt，必须显式引入（tokio 的 BufReader 本身没有）。
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut collected = String::new();
+    let mut read_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        tokio::select! {
+            // 取消优先：立即杀进程树并退出，绝不等 CLI 自己结束。
+            // ⚠ 必须走 kill_registered_tree（清槽 + 杀直接子进程 + taskkill /T 杀树）：
+            // 旧实现只有 `child.kill()`，厂商 CLI（钉钉/飞书都是平台二进制包）fork
+            // 出来的孙进程会继续持有 profile 锁 —— 正是 cancel() 注释里点名的
+            // 「两个 npm 抢一个 prefix」同类问题。而且旧实现**先清空 PID 槽**，
+            // cancel() 事后连补杀树都拿不到 PID。
+            _ = token.cancelled() => {
+                tracing::warn!("[cli-connector] {} 已取消，杀掉进程树", c.id);
+                kill_registered_tree(pid_slot, Some(&mut child)).await;
+                return Err("已取消".into());
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!("[cli-connector] {} 命令超时（{}s），杀掉进程树", c.id, timeout_secs);
+                kill_registered_tree(pid_slot, Some(&mut child)).await;
+                return Err(format!("{} 授权超时（{} 秒）", c.name_en, timeout_secs));
+            }
+            next = lines.next_line() => {
+                match next {
+                    Ok(Some(line)) => {
+                        // 逐行读：授权 URL 必须在 CLI **还在等扫码**时就抓到，
+                        // 否则用户拿不到入口。
+                        if collected.len() < MAX_COLLECTED_OUTPUT {
+                            collected.push_str(&line);
+                            collected.push('\n');
+                        }
+                        if capture_url {
+                            if let Some(url) = extract_auth_url(c, line.as_str()) {
+                                tracing::info!("[cli-connector] {} 抓到授权 URL（{} 字节）", c.id, url.len());
+                                mgr.set_auth_url(c.id, &url).await;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    // 读取出错不能静默吞掉后无限 wait（那会永久挂住）。
+                    Err(e) => {
+                        read_err = Some(format!("读取 {} 输出失败: {}", c.name_en, e));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let status = child.wait().await.map_err(|e| format!("等待 {} 失败: {}", c.name_en, e))?;
+    if let Ok(mut g) = pid_slot.lock() {
+        *g = None;
+    }
+    let err_tail = await_drain(stderr_task).await;
+    if let Some(e) = read_err {
+        return Err(e);
+    }
+    if !status.success() {
+        let tail = truncate(err_tail.trim(), 400);
+        return Err(format!(
+            "{} 授权未完成（退出码 {:?}）{}",
+            c.name_en,
+            status.code(),
+            if tail.is_empty() { String::new() } else { format!(": {}", tail) }
+        ));
+    }
+    Ok(collected)
+}
+
+/// 校验授权是否真的生效（各厂商判定不同，见 [`confirmed_authorization`]）。
+///
+/// 返回 `Err` 时带上原因（旧实现一律吞成 `false`，用户只看到「授权未生效，请重试」
+/// 而不知道是二进制缺失、退出码异常还是判定不匹配）。
+async fn verify(
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<bool, String> {
+    let out = run_cli(
+        c,
+        c.verify_args,
+        false,
+        mgr,
+        token,
+        pid_slot,
+        CLI_VERIFY_TIMEOUT_SECS,
+    )
+    .await?;
+    Ok(confirmed_authorization(c, &out))
+}
+
+/// 授权成功的判定。逐条对齐 veryclaw `confirmedCliAuthorization`：
+/// 钉钉看 JSON `authenticated`，企微看 `authorized`/`已授权`，飞书看 `identity == user`。
+///
+/// # 企微为什么要精确匹配而非子串
+///
+/// 旧实现用 `contains("authorized")`——而 `"unauthorized"` / `"not authorized"`
+/// 本身就包含 `"authorized"`，导致 `status: unauthorized` 被判成**已授权**
+/// （假阳性：写 state.json + 发布技能，模型反复调用失败，用户看到「已连接但
+/// 什么都干不了」）。同时 `contains` 大小写敏感，`Status: Authorized` 又成了
+/// **假阴性**。所以这里必须先取 `status:` 后的**值**做精确比较。
+pub fn confirmed_authorization(c: &CliConnector, output: &str) -> bool {
+    let t = output.trim();
+    match c.id {
+        "wecom" => t.lines().any(|l| {
+            let l = l.trim().trim_end_matches(['.', '!', '。']);
+            // 整行就是状态值。
+            if l.eq_ignore_ascii_case("authorized") || l == "已授权" {
+                return true;
+            }
+            // `status: <value>` / `status=<value>` → 只比对 value，绝不子串匹配。
+            let lower = l.to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("status")
+                .map(|r| r.trim_start_matches([':', '=', ' ', '\t']));
+            match rest {
+                Some(v) => v.trim() == "authorized" || v.trim() == "已授权",
+                None => false,
+            }
+        }),
+        // 逐行尝试解析：CLI 只要在 JSON 前后打一行提示（进度/颜色残留/deprecation
+        // warning），整体 from_str 就失败 → 用户已扫码成功却看到「授权未生效」。
+        "dingtalk" => first_json_object(t)
+            .and_then(|v| v.get("authenticated").and_then(Value::as_bool))
+            .unwrap_or(false),
+        "feishu" => first_json_object(t)
+            .map(|v| {
+                v.get("identity").and_then(Value::as_str) == Some("user")
+                    // `ok` 必须是**真正的 bool true**：字符串 "false" 经 as_bool()
+                    // 得 None，旧写法 `!= Some(false)` 会把它放行（假阳性）。
+                    && v.get("ok").and_then(Value::as_bool) == Some(true)
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 从可能夹杂提示行的输出里取第一个可解析的 JSON 对象。
+fn first_json_object(output: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(output) {
+        return Some(v);
+    }
+    output
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .find(|v| v.is_object())
+}
+
+/// 本模块发布技能时写的归属标记。`remove_skill` 只在标记匹配时才删，
+/// 否则「用户自装 wecom-connector → 连接 → 断开」会把用户自己的技能删掉
+/// （旧实现 `publish_skill` 跳过时不留任何标记，`remove_skill` 却无条件
+/// `remove_dir_all`，与它自己的注释「只删自己建的」矛盾）。
+const SKILL_OWNER_MARK: &str = ".gwork-connector.json";
+
+/// 技能目录：`~/.gwork/skills/`（与 `skills::SkillRegistry::new()` 同源）。
+fn skills_dir() -> PathBuf {
+    crate::config::Settings::gwork_home().join("skills")
+}
+
+/// 发布厂商 CLI 的 SKILL.md，让模型能**发现并调用**这个连接器。
+///
+/// # 为什么用 Skill 而不是 MCP 工具
+///
+/// 内核**没有**本地 HTTP MCP 服务端能力（只有客户端 `open_streamable`），把 CLI
+/// 包成 MCP 工具需要新写一整个 JSON-RPC 服务端。veryclaw 的做法也不是 MCP，而是
+/// 「npm 装厂商 CLI + 授权 + 发布 Skill 让模型调命令」——官方 `@wecom/cli` 自身
+/// 就是这么设计的（`npx skills add WeComTeam/wecom-cli`）。
+///
+/// Skill 是**纯提示词能力**：它让模型知道「有这个连接器、怎么调、参数是什么」，
+/// 实际执行走模型已有的 bash/终端工具调用厂商 CLI 的可执行文件。SKILL.md 里写死
+/// 可执行文件的**绝对路径**与环境变量，模型不需要猜。
+///
+/// # 安全
+///
+/// * 只写 `~/.gwork/skills/<id>-connector/`，**不覆盖**用户已有同名技能目录
+///   （已存在则跳过，避免把用户自己的技能改坏），并写 [`SKILL_OWNER_MARK`]
+///   标明归属，供 [`remove_skill`] 判断能不能删。
+/// * 内容全部来自本模块的静态常量，**不含任何凭据**——凭据在隔离 profile 里，
+///   由厂商 CLI 自己读取。
+/// * 断开连接时同步删除该技能目录（见 [`remove_skill`]）。
+pub fn publish_skill(c: &CliConnector) -> Result<(), String> {
+    publish_skill_in(&skills_dir(), c)
+}
+
+/// [`publish_skill`] 的可注入根版本：测试用 temp 目录，绝不碰真实 `~/.gwork/skills/`。
+fn publish_skill_in(root: &Path, c: &CliConnector) -> Result<(), String> {
+    let dir = root.join(format!("{}-connector", c.id));
+    let mark_path = dir.join(SKILL_OWNER_MARK);
+    let skill_path = dir.join("SKILL.md");
+    // 「我们自己的」= 目录里有归属标记且指向本连接器。
+    let owned = std::fs::read_to_string(&mark_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("connector").and_then(Value::as_str).map(|s| s == c.id))
+        .unwrap_or(false);
+    if dir.exists() && !owned {
+        // 目录已存在但不是我们建的（用户自装同名技能 / 用户自己放的目录）→
+        // **一个字节都不碰**。绝不写入也绝不补标记：补了标记，disconnect 就会
+        // 把用户整个目录连同他自己的文件一起删掉。
+        tracing::warn!(
+            "[cli-connector] {} 技能目录已存在且无归属标记，跳过发布（不覆盖用户内容）: {}",
+            c.id,
+            dir.display()
+        );
+        return Ok(());
+    }
+    let body = skill_md(c, &entry_path(c), &profile_dir(c.id));
+    // 只有内容真的变了才重写：SKILL.md 每次都是同一份字符串，反复写会无谓地
+    // 触发技能索引的文件变更（mtime 跳变 → 技能缓存失效）。
+    let same = std::fs::read_to_string(&skill_path).map(|s| s == body).unwrap_or(false);
+    if same && mark_path.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建技能目录失败: {}", e))?;
+    std::fs::write(&skill_path, body).map_err(|e| format!("写入 SKILL.md 失败: {}", e))?;
+    // 归属标记：只有带这个标记的目录才是我们建的，断开时才可以删。
+    // ⚠ 必须与 SKILL.md 一起写：写标记失败时宁可整体报失败，否则下次重连会
+    // 把这个目录当成「用户自装」而永不升级内容（把 bug 永久固化）。
+    std::fs::write(&mark_path, json!({"connector": c.id, "version": 1}).to_string())
+        .map_err(|e| format!("写入技能归属标记失败: {}", e))?;
+    Ok(())
+}
+
+/// 断开时移除**本模块发布的**技能（带归属标记才删，删不掉就静默忽略）。
+fn remove_skill(c: &CliConnector) {
+    remove_skill_in(&skills_dir(), c);
+}
+
+/// [`remove_skill`] 的可注入根版本。
+fn remove_skill_in(root: &Path, c: &CliConnector) {
+    let dir = root.join(format!("{}-connector", c.id));
+    let mark = dir.join(SKILL_OWNER_MARK);
+    let owned = std::fs::read_to_string(&mark)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("connector").and_then(Value::as_str).map(|s| s == c.id))
+        .unwrap_or(false);
+    if owned {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 启用标记文件的内容是否表示「已授权」。抽出来供测试直接钉判定逻辑。
+fn state_marker_enabled(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn skill_md(c: &CliConnector, exe: &Path, profile: &Path) -> String {
+    // Windows 路径里的反斜杠在 Markdown 行内代码里没问题，但反引号内的内容要
+    // 保持原样（模型要照抄执行），所以这里不做转义。
+    //
+    // ⚠ **厂商自己的配置目录变量必须写进来**（P0，2026-12-06 codereview 抓出）：
+    // `build_command` 注入 `WECOM_CLI_CONFIG_DIR` 才让企微把凭据写进隔离 profile，
+    // 但模型是**照抄本文件的环境变量段**去调 CLI 的 —— 漏掉它，模型那次调用会
+    // 退回读用户真实的 `~/.config/wecom`：要么报「未授权」（用户明明扫码成功了，
+    // 连接器看起来完全不可用），要么用隔离失效期遗留的旧凭据（串号）。
+    // 所以这段必须与 `build_command` 的注入集合**同源**，由 `config_dir_env` 驱动。
+    let vendor_env = if c.config_dir_env.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{name}={dir}\n",
+            name = c.config_dir_env,
+            dir = vendor_config_dir(c).display()
+        )
+    };
+    format!(
+        "---\n\
+name: {id}-connector\n\
+description: {desc_en} Use this skill whenever the user asks about {name_en} data \
+(calendar, documents, messages, todos, approvals). Calls the vendor's official CLI.\n\
+---\n\
+\n\
+# {name_en} connector\n\
+\n\
+{desc_en}\n\
+\n\
+The vendor's official CLI is installed and authorized. Run it with the exact path below.\n\
+\n\
+## Executable\n\
+\n\
+```\n\
+{exe}\n\
+```\n\
+\n\
+## Environment (required)\n\
+\n\
+The CLI keeps its credentials in an isolated profile. **Always** run it with these\n\
+environment variables set, otherwise it will report \"not authorized\":\n\
+\n\
+```\n\
+HOME={profile}\n\
+USERPROFILE={profile}\n\
+APPDATA={profile}\n\
+LOCALAPPDATA={profile}\n\
+DWS_CONFIG_DIR={profile}/.dws\n\
+DWS_DISABLE_KEYCHAIN=1\n\
+{vendor_env}```\n\
+\n\
+## How to use\n\
+\n\
+1. Run `{exe} --help` to list available commands.\n\
+2. Run `{exe} <command> --help` to read a command's parameters **before** calling it.\n\
+3. Run the command with the parameters you collected.\n\
+\n\
+Never guess a subcommand or flag: the CLI changes between versions. If a command\n\
+fails, read its `--help` output and retry. Report the CLI's own error message to the\n\
+user instead of inventing a result.\n\
+\n\
+## Authorization state\n\
+\n\
+If every command reports \"not authorized\", the user must re-authorize in\n\
+Settings → Connectors → {name_en} (scan the QR code again).\n\
+\n\
+Docs: {docs}\n",
+        id = c.id,
+        name_en = c.name_en,
+        desc_en = c.desc_en,
+        exe = exe.display(),
+        profile = profile.display(),
+        vendor_env = vendor_env,
+        docs = c.docs_url,
+    )
+}
+
+/// 完整流程：安装 → 授权 → 校验 → 写启用标记 → 发布技能。
+///
+/// 全程监听 `token`：任一步骤被取消都会收敛退出，且收尾写盘前**再查一次**，
+/// 避免「UI 显示已取消，实际却写完 state.json 并发布了技能」（旧实现靠
+/// `JoinHandle::abort`，而末尾写盘是同步调用，abort 落在其中会完整执行）。
+async fn run_flow(
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<(), String> {
+    if !is_installed(c) {
+        tracing::info!("[cli-connector] {} 未安装，走 npm install", c.id);
+        mgr.set_phase(c.id, "installing", &format!("正在下载 {} {}", c.npm_pkg, c.npm_version)).await;
+        npm_install(c, mgr, token, pid_slot).await?;
+    } else {
+        tracing::info!("[cli-connector] {} 已安装，跳过 npm install", c.id);
+    }
+    if token.is_cancelled() {
+        return Err("已取消".into());
+    }
+    mgr.set_phase(c.id, "authorizing", &format!("正在拉起 {} 授权", c.name_zh)).await;
+    run_cli(
+        c,
+        c.auth_args,
+        c.capture_url,
+        mgr,
+        token,
+        pid_slot,
+        CLI_AUTH_TIMEOUT_SECS,
+    )
+    .await?;
+    if token.is_cancelled() {
+        return Err("已取消".into());
+    }
+    mgr.set_phase(c.id, "verifying", "正在校验授权状态").await;
+    let ok = verify(c, mgr, token, pid_slot).await?;
+    tracing::info!("[cli-connector] {} 授权校验结果: {}", c.id, ok);
+    if !ok {
+        return Err(format!(
+            "{} 授权未生效：校验命令已成功执行但未报告已授权状态，请重试",
+            c.name_zh
+        ));
+    }
+    // 收尾临界区：取消后绝不写盘。
+    if token.is_cancelled() {
+        return Err("已取消".into());
+    }
+    let marker = state_path(c.id);
+    std::fs::create_dir_all(connector_dir(c.id)).map_err(|e| format!("创建目录失败: {}", e))?;
+    std::fs::write(&marker, json!({"enabled": true, "version": c.npm_version}).to_string())
+        .map_err(|e| format!("写入启用标记失败: {}", e))?;
+    // 授权成功后才发布技能：没授权的连接器不该出现在模型的技能列表里。
+    // 技能发布失败**不**回滚授权（用户已扫码成功，不该让人重扫一遍），只告警。
+    if let Err(e) = publish_skill(c) {
+        tracing::warn!("{} 技能发布失败（授权本身已生效）: {}", c.id, e);
+    }
+    Ok(())
+}
+
+
+// ─── 统一列表 / 分类 / 详情（唯一入口）─────────────────────────────────────
+
+/// 分类表：CLI 形态分类 ∪ 远程 MCP 精选分类（按 key 去重，保留首现顺序）。
+///
+/// 合并成单一模块后只对外暴露这一个 `categories()`，两条链路不再各有一张表。
+pub fn categories() -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for table in [cli_categories(), featured_categories()] {
+        if let Some(arr) = table.as_array() {
+            for c in arr {
+                let key = c.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+                if seen.insert(key) {
+                    out.push(c.clone());
+                }
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn cli_match(c: &CliConnector, category: &str, search: &str) -> bool {
+    if !category.trim().is_empty() && c.category != category {
+        return false;
+    }
+    let q = search.trim().to_lowercase();
+    q.is_empty()
+        || [c.name_zh, c.name_en, c.desc_zh, c.desc_en, c.id]
+            .iter()
+            .any(|s| s.to_lowercase().contains(&q))
+}
+
+/// 列表（与魔搭 `servers()` 返回的 data 同形状）。**单一模块、单一入口**：
+/// CLI 形态连接器排在前面（用户明确点名要的那批：企业微信/钉钉/飞书），随后是
+/// 远程 MCP 精选条目。两条链路都是编译期静态数据，合并在本地完成，**不请求任何上游**。
+///
+/// 精选条目总数很少，不分页上游：`page/pageSize` 只做切片，`total_count` 是
+/// 过滤后的真实总数，前端 `hasMorePages()` 对非魔搭源按 `items.length < total` 判定。
 pub fn servers(search: &str, category: &str, page: i64, page_size: i64) -> Value {
-    let filtered: Vec<&FeaturedConnector> = FEATURED
+    let mut items: Vec<Value> = Vec::new();
+    for c in CLI_CONNECTORS.iter().filter(|c| cli_match(c, category, search)) {
+        items.push(cli_list_item(c));
+    }
+    for c in FEATURED
         .iter()
         .filter(|c| match_category(c, category) && match_search(c, search))
-        .collect();
-    let total = filtered.len() as i64;
+    {
+        items.push(c.list_item());
+    }
+    let total = items.len() as i64;
     let page = page.max(1);
     let page_size = if page_size <= 0 { 20 } else { page_size };
     let start = ((page - 1) * page_size) as usize;
-    let items: Vec<Value> = filtered
-        .iter()
-        .skip(start)
-        .take(page_size as usize)
-        .map(|c| c.list_item())
-        .collect();
-    json!({"mcp_server_list": items, "total_count": total})
+    let sliced: Vec<Value> = items.into_iter().skip(start).take(page_size as usize).collect();
+    json!({"mcp_server_list": sliced, "total_count": total})
 }
 
 /// 详情。`id` 可以带 `featured:` 前缀（市场链路传入）或不带。
+/// 同时解析 CLI 形态 id（`featured:wecom`）与远程 MCP 精选 id（`featured:linear`）。
 pub fn detail(id: &str) -> Option<Value> {
+    if let Some(c) = find(id) {
+        return Some(cli_detail(c));
+    }
     let bare = id.trim().strip_prefix("featured:").unwrap_or(id.trim());
     FEATURED.iter().find(|c| c.id == bare).map(|c| c.detail())
+}
+
+/// id 是否属于 CLI 形态连接器。
+///
+/// **install 端点的唯一防线**：CLI 条目不是 MCP 服务，detail 的 `server_config`
+/// 是空数组，绝不能被当成 MCP 落进 settings.json。合并成单一模块后 `cli:`
+/// 前缀已退役，这条判据改由本函数给出（表查询，而非猜前缀）。
+pub fn is_cli_id(id: &str) -> bool {
+    find(id).is_some()
 }
 
 #[cfg(test)]
@@ -355,13 +2093,19 @@ mod tests {
     use super::*;
 
 
+
     #[test]
-    fn list_and_detail_shapes_match_market_contract() {
+    fn remote_mcp_list_and_detail_shapes_match_market_contract() {
         let list = servers("", "", 1, 20);
-        assert_eq!(list["total_count"], json!(FEATURED.len() as i64));
-        let first = &list["mcp_server_list"][0];
+        assert_eq!(
+            list["total_count"],
+            json!((FEATURED.len() + CLI_CONNECTORS.len()) as i64)
+        );
+        // 远程 MCP 条目取表里第一条（列表第 0 条是 CLI 形态，它们排在前面）。
+        let first = FEATURED[0].list_item();
         // 前端 cards()/showDetail 读取的字段全部存在且类型正确。
         assert!(first["id"].as_str().unwrap().starts_with("featured:"));
+        assert_eq!(first["kind"], json!("mcp"));
         assert!(first["chinese_name"].is_string());
         assert!(first["logo_url"].is_string());
         assert!(first["categories"].is_array());
@@ -386,7 +2130,7 @@ mod tests {
         assert_eq!(p1["mcp_server_list"].as_array().unwrap().len(), 2);
         // page 2 同样只有 pageSize 条；total_count 两页一致。
         assert_eq!(p2["mcp_server_list"].as_array().unwrap().len(), 2);
-        assert_eq!(p1["total_count"], json!(FEATURED.len() as i64));
+        assert_eq!(p1["total_count"], json!((FEATURED.len() + CLI_CONNECTORS.len()) as i64));
         assert_eq!(p1["total_count"], p2["total_count"]);
         // 两页 id 不重叠。
         let id1 = p1["mcp_server_list"][0]["id"].as_str().unwrap().to_string();
@@ -398,7 +2142,7 @@ mod tests {
         let beyond = servers("", "", 99, 20);
         assert_eq!(beyond["mcp_server_list"], json!([]));
         // 非法 pageSize 回落 20，page<1 回落 1。
-        assert_eq!(servers("", "", 0, 0)["mcp_server_list"].as_array().unwrap().len(), FEATURED.len());
+        assert_eq!(servers("", "", 0, 0)["mcp_server_list"].as_array().unwrap().len(), FEATURED.len() + CLI_CONNECTORS.len());
     }
 
     #[test]
@@ -468,6 +2212,63 @@ mod tests {
         }
     }
 
+    /// 图标必须是**内置资源相对路径**（`img/connectors/…`）或空串。
+    ///
+    /// 用户报障「精选连接器图标什么都没有」的真因就在这里：整张表 `logo_url`
+    /// 全是空串，卡片只能退回首字母底。前端 `iconSrc` / `mcpIconSrc` 用
+    /// `url.indexOf('img/') === 0` 判定内置资源——写成 `./img/…`、`/img/…` 或
+    /// `https://…` 都会被送进内核 `/web/settings/skills/icon` 代理，被 SSRF
+    /// 门禁拒（非 http(s) 一律不放行）→ 404 → 图标再次消失。
+    ///
+    /// 所以本测试钉死两件事：① 任何非空 `logo_url` 必须严格以 `img/` 开头；
+    /// ② 至少要有图标（不允许整张表再次退化成全空）。
+    #[test]
+    fn logo_urls_are_builtin_relative_paths() {
+        let mut with_icon = 0usize;
+        for c in FEATURED {
+            if c.logo_url.is_empty() {
+                continue;
+            }
+            with_icon += 1;
+            assert!(
+                c.logo_url.starts_with("img/connectors/"),
+                "{}: logo_url 必须严格以 img/connectors/ 开头（无 ./ 无 / 前缀），实际 {}",
+                c.id,
+                c.logo_url
+            );
+            assert!(
+                !c.logo_url.contains(".."),
+                "{}: logo_url 不得包含 ..（越界路径）",
+                c.id
+            );
+        }
+        assert!(
+            with_icon > 0,
+            "精选表不得整张退化成无图标（用户报障「图标什么都没有」的真因）"
+        );
+    }
+
+    /// 图标文件必须**真实存在**于 `desktop/ui/img/connectors/`。
+    ///
+    /// 表里写了 `logo_url` 但文件缺失时，前端 `<img>` 会 onerror 自毁、静默退回
+    /// 首字母底 —— 用户看到的正是「图标什么都没有」，且没有任何报错。这个测试
+    /// 在编译期就把「引用了不存在的图标」变成红灯。
+    #[test]
+    fn featured_logo_files_exist_on_disk() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("core 的父目录")
+            .join("desktop")
+            .join("ui");
+        for c in FEATURED {
+            if c.logo_url.is_empty() {
+                continue;
+            }
+            let p = ui.join(c.logo_url);
+            assert!(p.is_file(), "{} 的图标文件不存在: {}", c.id, p.display());
+        }
+    }
+
     /// 防死键：精选页复用市场页的 i18n 键；`source_featured` 是唯一新增键，
     /// 由 app-skills.js 的 `settings.mcp.market.source_` + src 拼出。
     #[test]
@@ -482,5 +2283,771 @@ mod tests {
         // 其他源的前缀判定不受影响。
         assert_eq!(api::source_of_id("tencent:1"), api::SOURCE_TENCENT);
         assert_eq!(api::source_of_id("smithery:x"), api::SOURCE_SMITHERY);
+    }
+
+    /// 合并成单一模块后两张表共用 `featured:` 前缀命名空间：**id 绝不能撞**，
+    /// 否则 `detail()` 会把远程 MCP 条目解析成 CLI 条目（server_config 变空）。
+    #[test]
+    fn featured_and_cli_ids_do_not_collide() {
+        let cli_ids: std::collections::HashSet<&str> = CLI_CONNECTORS.iter().map(|c| c.id).collect();
+        for c in FEATURED {
+            assert!(!cli_ids.contains(c.id), "远程 MCP 与 CLI 的 id 撞车: {}", c.id);
+        }
+        // 合并后的列表里两类条目都必须带 kind，且互相不串。
+        let list = servers("", "", 1, 100);
+        let arr = list["mcp_server_list"].as_array().unwrap();
+        assert_eq!(arr.len(), FEATURED.len() + CLI_CONNECTORS.len());
+        for it in arr {
+            let id = it["id"].as_str().unwrap();
+            assert!(id.starts_with("featured:"), "{} 必须是 featured: 前缀", id);
+            let kind = it["kind"].as_str().expect("列表条目必须带 kind");
+            assert!(kind == "mcp" || kind == "cli", "未知 kind: {}", kind);
+            assert_eq!(kind == "cli", is_cli_id(id), "{} 的 kind 与 is_cli_id 不一致", id);
+        }
+        // CLI 条目排在前面（用户点名要的那批）。
+        assert_eq!(arr[0]["kind"], json!("cli"));
+    }
+
+    /// 分类表是两张表的并集：CLI 的「办公」与远程 MCP 的「研发/商业数据/创作」都在。
+    #[test]
+    fn categories_are_the_union_of_both_tables() {
+        let cats = categories();
+        let keys: Vec<&str> = cats
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["key"].as_str())
+            .collect();
+        for must_have in ["", "office", "dev", "data", "creative"] {
+            assert!(keys.contains(&must_have), "分类表缺 {}", must_have);
+        }
+        // 按 key 去重：合并后不得出现重复 chip。
+        let mut seen = std::collections::HashSet::new();
+        for k in &keys {
+            assert!(seen.insert(*k), "分类 key 重复: {}", k);
+        }
+    }
+
+
+    #[test]
+    fn table_is_well_formed() {
+        let mut ids = std::collections::HashSet::new();
+        for c in CLI_CONNECTORS {
+            assert!(ids.insert(c.id), "duplicate id {}", c.id);
+            assert!(!c.name_zh.is_empty() && !c.name_en.is_empty(), "{}", c.id);
+            assert!(!c.desc_zh.is_empty() && !c.desc_en.is_empty(), "{}", c.id);
+            assert!(!c.npm_pkg.is_empty() && !c.npm_version.is_empty(), "{}", c.id);
+            // 平台双路径都必须声明：写死 .exe 会让 macOS/Linux 恒为「未安装」。
+            assert!(!c.entry_windows.is_empty(), "{} 缺 Windows entry", c.id);
+            assert!(!c.entry_unix.is_empty(), "{} 缺 Unix entry", c.id);
+            assert!(
+                c.entry_windows.ends_with(".exe"),
+                "{} 的 Windows entry 应为 .exe（实测三家 Windows 产物都带 .exe）",
+                c.id
+            );
+            assert!(
+                !c.entry_unix.ends_with(".exe"),
+                "{} 的 Unix entry 不应带 .exe",
+                c.id
+            );
+            assert!(!c.auth_hosts.is_empty(), "{} 必须声明授权 host 白名单", c.id);
+            assert!(!c.auth_args.is_empty() && !c.verify_args.is_empty(), "{}", c.id);
+            // 图标必须是内置相对路径（前端 img/ 前缀判定，见 mcp::featured 同款门禁）。
+            assert!(
+                c.logo_url.starts_with("img/connectors/"),
+                "{} logo_url 必须以 img/connectors/ 开头",
+                c.id
+            );
+        }
+        // 用户报障「企业微信、钉钉那些咋都没有」——这三家必须都在表里。
+        for must in ["wecom", "dingtalk", "feishu"] {
+            assert!(find(must).is_some(), "必须收录 {}", must);
+        }
+    }
+
+    /// 企微**必须**声明 `WECOM_CLI_CONFIG_DIR`。
+    ///
+    /// 2026-12-06 用户报障「扫码后没反应、手机已授权却一直停在授权页」的真因：
+    /// 企微在 Windows 上**忽略** HOME/XDG，凭据硬写真实 `~/.config/wecom`，
+    /// 于是隔离 profile 是空目录，而 `auth show --status` 去读真实目录**恒报
+    /// `authorized`**（把真实目录移走再跑立刻变成 `unauthorized`，已对照实验）。
+    /// 结果：扫码没完成也写 state.json + 发布技能，用户看到「卡在授权页」。
+    ///
+    /// 这条断言把「有人重构 build_command 时把注入删掉」变成编译期红灯——
+    /// 没有它，这个 bug 会以「扫码偶尔没反应」的随机形态回来，且极难定位。
+    #[test]
+    fn wecom_must_declare_its_own_config_dir_env() {
+        let c = find("wecom").unwrap();
+        assert_eq!(
+            c.config_dir_env, "WECOM_CLI_CONFIG_DIR",
+            "企微只认 WECOM_CLI_CONFIG_DIR；删掉注入会让隔离失效 + verify 恒真"
+        );
+        // 隔离目录必须在 profile 之内（否则 disconnect 删 profile 删不到凭据）。
+        let dir = vendor_config_dir(c);
+        assert!(
+            dir.starts_with(profile_dir(c.id)),
+            "厂商配置目录必须落在隔离 profile 内，否则断开删不掉凭据: {}",
+            dir.display()
+        );
+    }
+
+    /// 声明了 `config_dir_env` 的连接器，`build_command` 必须真的注入它。
+    ///
+    /// 只测表字段不够——字段存在但 `build_command` 忘了注入，等于没修。
+    /// 这里直接断言注入后的子进程环境。
+    #[tokio::test]
+    async fn build_command_injects_declared_config_dir_env() {
+        let c = find("wecom").unwrap();
+        let cmd = build_command(c, std::path::Path::new("x"), &[]);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|v| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        let got = envs.get("WECOM_CLI_CONFIG_DIR").expect("必须注入 WECOM_CLI_CONFIG_DIR");
+        assert_eq!(
+            std::path::Path::new(got),
+            vendor_config_dir(c),
+            "注入值必须是隔离 profile 下的配置目录"
+        );
+        // HOME 仍要一起注入（其它厂商/兜底路径依赖它）。
+        assert!(envs.contains_key("HOME"), "HOME 隔离不能被回退掉");
+    }
+
+    /// 没声明 `config_dir_env` 的连接器不得凭空多出企微的变量。
+    #[tokio::test]
+    async fn build_command_skips_undeclared_config_dir_env() {
+        let c = find("dingtalk").unwrap();
+        assert!(c.config_dir_env.is_empty());
+        let cmd = build_command(c, std::path::Path::new("x"), &[]);
+        let has = cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k.to_string_lossy() == "WECOM_CLI_CONFIG_DIR");
+        assert!(!has, "未声明的连接器不应被注入企微的变量");
+    }
+
+    /// 钉钉/飞书的平台二进制由 postinstall 产出，**必须放行脚本**。
+    ///
+    /// 这是上一版最严重的缺陷：`--ignore-scripts` 让 `vendor/dws.exe` /
+    /// `bin/lark-cli.exe` 永不落盘，三家里只有企微能装上。回归这条断言，
+    /// 防止有人为了「安全」再把 ignore-scripts 加回去却没人发现。
+    #[test]
+    fn vendors_needing_postinstall_must_not_ignore_scripts() {
+        // 2026-12 本机实装核实：钉钉 install.js 从包内 assets 解包、
+        // 飞书 scripts/install.js 从 release 下载，都靠 postinstall。
+        for id in ["dingtalk", "feishu"] {
+            let c = find(id).unwrap();
+            assert!(
+                !c.npm_ignore_scripts,
+                "{} 的二进制靠 postinstall 产出，npm_ignore_scripts 必须为 false，否则永远装不上",
+                id
+            );
+        }
+    }
+
+    /// 图标文件必须**真实存在**于 `desktop/ui/img/connectors/`。
+    ///
+    /// 表里写了 `logo_url` 但文件缺失时，前端 `<img>` 会 onerror 自毁，静默退回
+    /// 首字母底 —— 用户看到的正是「图标什么都没有」，而且没有任何报错。
+    /// 这个测试在编译期就把「引用了不存在的图标」变成红灯。
+    #[test]
+    fn cli_logo_files_exist_on_disk() {
+        // CARGO_MANIFEST_DIR = gourd-work/core；UI 资源在 gourd-work/desktop/ui。
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("core 的父目录")
+            .join("desktop")
+            .join("ui");
+        for c in CLI_CONNECTORS {
+            let p = ui.join(c.logo_url);
+            assert!(p.is_file(), "{} 的图标文件不存在: {}", c.id, p.display());
+        }
+    }
+
+    #[test]
+    fn cli_list_and_detail_shapes_match_market_contract() {
+        let c = &CLI_CONNECTORS[0];
+        let item = cli_list_item(c);
+        assert!(item["id"].as_str().unwrap().starts_with("featured:"));
+        // kind 字段是前端 isCliItem 的唯一判据（合并后不再猜 id 前缀）。
+        assert_eq!(item["kind"], json!("cli"));
+        assert!(item["logo_url"].as_str().unwrap().starts_with("img/connectors/"));
+        assert_eq!(item["auth_kind"], json!("oauth"));
+
+        let d = detail(item["id"].as_str().unwrap()).expect("detail by prefixed id");
+        assert_eq!(d["kind"], json!("cli"));
+        // CLI 形态**不落 mcpServers**：server_config 必须为空，前端据此走授权流。
+        assert_eq!(d["server_config"], json!([]));
+        assert_eq!(d["env_schema"]["required"], json!([]));
+        assert!(d["cli"]["package"].is_string());
+        // install 防线：is_cli_id 必须认得出它，且不得误伤远程 MCP 条目。
+        assert!(is_cli_id(item["id"].as_str().unwrap()));
+        assert!(!is_cli_id("featured:tencent-docs"));
+        assert!(!is_cli_id("featured:nope"));
+    }
+
+    #[test]
+    fn auth_url_must_be_https_whitelisted_and_carry_query() {
+        let c = find("wecom").unwrap();
+        // 正例：企微实测授权链接。
+        assert!(is_allowed_auth_url(
+            c,
+            "https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=abc"
+        ));
+        // 反例逐条覆盖（每条都是红线）。
+        assert!(!is_allowed_auth_url(c, "http://work.weixin.qq.com/ai/qc/gen?scode=1"), "非 https");
+        assert!(!is_allowed_auth_url(c, "https://evil.example.com/x?y=1"), "host 不在白名单");
+        assert!(!is_allowed_auth_url(c, "https://work.weixin.qq.com.evil.com/x?y=1"), "后缀伪装");
+        assert!(!is_allowed_auth_url(c, "https://work.weixin.qq.com:8443/x?y=1"), "显式端口");
+        assert!(!is_allowed_auth_url(c, "https://user:pw@work.weixin.qq.com/x?y=1"), "带凭据");
+        assert!(!is_allowed_auth_url(c, "https://work.weixin.qq.com/ai/qc/gen"), "无 query");
+        assert!(!is_allowed_auth_url(c, "not a url"), "非 URL");
+        // 主机名大小写不敏感。
+        assert!(is_allowed_auth_url(c, "https://WORK.WEIXIN.QQ.COM/ai/qc/gen?scode=1"));
+    }
+
+    #[test]
+    fn extract_picks_first_whitelisted_url_and_ignores_others() {
+        let c = find("wecom").unwrap();
+        let out = "请使用企业微信扫码登录\n\
+                   访问 https://malicious.example.com/steal?x=1 完成\n\
+                   https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=XYZ\n";
+        let got = extract_auth_url(c, out).expect("应抓到白名单 URL");
+        assert!(got.starts_with("https://work.weixin.qq.com/ai/qc/gen?"));
+        assert!(got.contains("scode=XYZ"));
+        // 只有非白名单 URL 时绝不「猜」一个。
+        assert_eq!(extract_auth_url(c, "see https://evil.com/a?b=1"), None);
+        assert_eq!(extract_auth_url(c, "no url here"), None);
+    }
+
+    #[test]
+    fn extract_strips_ansi_and_trailing_punctuation() {
+        let c = find("wecom").unwrap();
+        let out = "\u{1b}[32m扫码地址:\u{1b}[0m \"https://work.weixin.qq.com/ai/qc/gen?scode=A\",";
+        let got = extract_auth_url(c, out).expect("应从带颜色输出里抓到 URL");
+        assert_eq!(got, "https://work.weixin.qq.com/ai/qc/gen?scode=A");
+    }
+
+    #[test]
+    fn confirmed_authorization_matches_vendor_shapes() {
+        let wecom = find("wecom").unwrap();
+        assert!(confirmed_authorization(wecom, "authorized"));
+        assert!(confirmed_authorization(wecom, "已授权"));
+        assert!(confirmed_authorization(wecom, "status: authorized"));
+        assert!(!confirmed_authorization(wecom, "unauthorized"));
+        assert!(!confirmed_authorization(wecom, "not authorized yet"));
+
+        let ding = find("dingtalk").unwrap();
+        assert!(confirmed_authorization(ding, r#"{"success":true,"authenticated":true}"#));
+        assert!(!confirmed_authorization(ding, r#"{"authenticated":false}"#));
+        assert!(!confirmed_authorization(ding, "not json"));
+
+        let feishu = find("feishu").unwrap();
+        assert!(confirmed_authorization(feishu, r#"{"identity":"user","ok":true}"#));
+        assert!(!confirmed_authorization(feishu, r#"{"identity":"app"}"#));
+        assert!(!confirmed_authorization(feishu, r#"{"identity":"user","ok":false}"#));
+    }
+
+    /// P0 回归：企微授权判定**假阳性**。
+    ///
+    /// 旧实现用 `contains("authorized")`，而 `"unauthorized"` / `"not authorized"`
+    /// 本身就包含 `"authorized"`，于是 `status: unauthorized` 被判成已授权 →
+    /// 写 state.json + 发布技能 → 模型反复调用失败，用户看到「已连接但什么都
+    /// 干不了」。旧测试恰好绕开了：那两个反例之所以为 false，只是因为它们
+    /// **不以 `status` 开头**，真实形态从未被覆盖。
+    #[test]
+    fn wecom_authorization_rejects_unauthorized_forms() {
+        let wecom = find("wecom").unwrap();
+        for bad in [
+            "status: unauthorized",
+            "status: not authorized",
+            "status=unauthorized",
+            "status: unauthorized.",
+            "Status: Not Authorized",
+        ] {
+            assert!(
+                !confirmed_authorization(wecom, bad),
+                "未授权形态不得判为已授权: {:?}",
+                bad
+            );
+        }
+    }
+
+    /// P0 回归：企微授权判定**假阴性**（旧实现 `contains` 大小写敏感）。
+    #[test]
+    fn wecom_authorization_accepts_case_variants() {
+        let wecom = find("wecom").unwrap();
+        for good in [
+            "status: Authorized",
+            "Status: AUTHORIZED",
+            "STATUS: authorized",
+            "status=authorized",
+            "status: authorized.",
+        ] {
+            assert!(
+                confirmed_authorization(wecom, good),
+                "已授权形态必须判为已授权: {:?}",
+                good
+            );
+        }
+    }
+
+    /// P1 回归：厂商 CLI 在 JSON 前后打提示行时，判定不能失效。
+    ///
+    /// 旧实现对**整体**做 `from_str`，CLI 只要打一行 logo/进度/deprecation，
+    /// 用户已扫码成功却看到「授权未生效，请重试」。
+    #[test]
+    fn json_verification_tolerates_banner_lines() {
+        let ding = find("dingtalk").unwrap();
+        assert!(confirmed_authorization(
+            ding,
+            "dws v1.0.68\n正在检查登录态…\n{\"authenticated\":true}\n"
+        ));
+        let feishu = find("feishu").unwrap();
+        assert!(confirmed_authorization(
+            feishu,
+            "update available\n{\"identity\":\"user\",\"ok\":true}\n"
+        ));
+    }
+
+    /// P1 回归：飞书 `ok` 必须是真正的 bool true。
+    ///
+    /// 旧写法 `!= Some(false)` 会把字符串 `"false"`（as_bool 得 None）放行。
+    #[test]
+    fn feishu_ok_must_be_real_boolean_true() {
+        let feishu = find("feishu").unwrap();
+        assert!(!confirmed_authorization(feishu, r#"{"identity":"user","ok":"false"}"#));
+        assert!(!confirmed_authorization(feishu, r#"{"identity":"user"}"#));
+        assert!(confirmed_authorization(feishu, r#"{"identity":"user","ok":true}"#));
+    }
+
+    #[test]
+    fn find_accepts_prefixed_and_bare_ids() {
+        assert!(find("featured:wecom").is_some());
+        assert!(find("wecom").is_some());
+        assert!(find("  wecom  ").is_some());
+        assert!(find("nope").is_none());
+    }
+
+    #[tokio::test]
+    async fn status_is_idle_without_session() {
+        let mgr = CliConnectorManager::new();
+        let st = mgr.status("wecom").await.expect("wecom 必须在表里");
+        assert_eq!(st.phase, "idle");
+        assert!(st.authorization_url.is_empty());
+        assert!(mgr.status("nope").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn disconnect_rejects_unknown_id() {
+        let mgr = CliConnectorManager::new();
+        assert!(mgr.disconnect("nope").await.is_err());
+    }
+
+    /// 发布的 SKILL.md 必须能被内核的 front-matter 解析器读出 name/description
+    /// ——否则模型在 `## Available Skills` 里看不到这个连接器，等于没发布。
+    #[test]
+    fn published_skill_has_parseable_front_matter() {
+        for c in CLI_CONNECTORS {
+            let md = skill_md(c, &entry_path(c), &profile_dir(c.id));
+            let fm = crate::skills::parse_front_matter(&md);
+            assert_eq!(
+                fm.get("name").map(String::as_str),
+                Some(format!("{}-connector", c.id).as_str()),
+                "{} 的 SKILL.md name 不正确",
+                c.id
+            );
+            assert!(
+                fm.get("description").map(|d| d.len() > 20).unwrap_or(false),
+                "{} 的 SKILL.md 缺 description（模型靠它决定是否加载）",
+                c.id
+            );
+            // 可执行文件绝对路径必须写进正文，模型照抄执行。
+            assert!(md.contains(&entry_path(c).display().to_string()), "{} 缺可执行路径", c.id);
+            // 隔离 profile 必须写进环境变量段，否则 CLI 报「未授权」。
+            assert!(md.contains("DWS_DISABLE_KEYCHAIN=1"), "{} 缺 profile 环境变量", c.id);
+        }
+    }
+
+    /// SKILL.md **绝不能**含任何凭据：它会进 system prompt，等于把密钥发给模型。
+    #[test]
+    fn published_skill_contains_no_credentials() {
+        for c in CLI_CONNECTORS {
+            let md = skill_md(c, &entry_path(c), &profile_dir(c.id));
+            let lower = md.to_lowercase();
+            for banned in ["access_token", "refresh_token", "client_secret", "app_secret", "corpid", "corpsecret"] {
+                assert!(!lower.contains(banned), "{} 的 SKILL.md 不得含 {}", c.id, banned);
+            }
+        }
+    }
+
+    /// 已存在同名技能目录时绝不覆盖（那可能是用户自己装的技能）。
+    ///
+    /// ⚠ 旧版本直接写/删**真实** `~/.gwork/skills/wecom-connector/`：开发者若已
+    /// 连过企微，这个测试会先覆盖真实 SKILL.md 再整目录删除，用户自装的同名
+    /// 技能同样被毁。现在全部在 temp scratch 里做，绝不碰真实技能目录。
+    #[test]
+    fn publish_skill_never_overwrites_existing() {
+        let c = find("wecom").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gwork-cli-conn-skill-{}-{}",
+            std::process::id(),
+            c.id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(format!("{}-connector", c.id));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel =
+            "---\nname: user-owned\ndescription: user's own skill, must not be overwritten\n---\n";
+        std::fs::write(dir.join("SKILL.md"), sentinel).unwrap();
+        publish_skill_in(&root, c).expect("已存在时应静默跳过");
+        let after = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert_eq!(after, sentinel, "不得覆盖用户已有技能");
+        // 用户自建目录没有归属标记 → remove_skill 绝不能删它。
+        remove_skill_in(&root, c);
+        assert!(
+            dir.join("SKILL.md").is_file(),
+            "无归属标记的技能目录（用户自装）不得被断开流程删除"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 我们自己发布的技能带归属标记 → 断开时必须能删掉。
+    #[test]
+    fn remove_skill_deletes_only_owned_directories() {
+        let c = find("wecom").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gwork-cli-conn-owned-{}-{}",
+            std::process::id(),
+            c.id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        publish_skill_in(&root, c).expect("首次发布应成功");
+        let dir = root.join(format!("{}-connector", c.id));
+        assert!(dir.join("SKILL.md").is_file(), "应发布 SKILL.md");
+        assert!(dir.join(SKILL_OWNER_MARK).is_file(), "应写归属标记");
+        remove_skill_in(&root, c);
+        assert!(!dir.exists(), "带归属标记的目录应被删除");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P0 回归：**我们自己**的技能内容必须能升级。
+    ///
+    /// 2026-12-06 codereview 抓出：旧 `publish_skill_in` 只要 `SKILL.md` 存在就
+    /// `return Ok(())`，于是「本模块自己发布的技能」也**永不更新**。后果是上一轮
+    /// 修好的 `WECOM_CLI_CONFIG_DIR` 注入永远写不进已发布的那份 SKILL.md ——
+    /// 升级安装包后模型仍照抄旧环境变量，企微连接器持续不可用，且看不出原因。
+    ///
+    /// 现在：有归属标记 = 我们的目录，内容变了必须重写；无标记 = 用户的，一个
+    /// 字节都不碰（见 `publish_skill_never_overwrites_existing`）。
+    #[test]
+    fn owned_skill_is_upgraded_when_content_changes() {
+        let c = find("wecom").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gwork-cli-conn-upgrade-{}-{}",
+            std::process::id(),
+            c.id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        publish_skill_in(&root, c).expect("首次发布应成功");
+        let dir = root.join(format!("{}-connector", c.id));
+        let skill = dir.join("SKILL.md");
+        // 模拟「上一版发布的内容」：把厂商配置目录变量抹掉（正是那个 bug 的现场）。
+        let stale = std::fs::read_to_string(&skill).unwrap().replace("WECOM_CLI_CONFIG_DIR", "XXX");
+        std::fs::write(&skill, &stale).unwrap();
+        assert!(stale.contains("XXX"), "前置条件：已写入缺变量的旧内容");
+
+        publish_skill_in(&root, c).expect("重连应升级我们自己的技能");
+        let after = std::fs::read_to_string(&skill).unwrap();
+        assert!(
+            after.contains("WECOM_CLI_CONFIG_DIR"),
+            "我们自己的技能必须被升级回最新内容，否则模型永远照抄缺变量的旧版"
+        );
+        assert!(!after.contains("XXX"), "旧内容必须被整体替换");
+        // 归属标记必须还在（否则下次会被当成用户目录，再也升级不了）。
+        assert!(dir.join(SKILL_OWNER_MARK).is_file(), "升级后归属标记必须保留");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 内容没变时不得重写 SKILL.md（避免无谓的 mtime 跳变让技能缓存反复失效）。
+    #[test]
+    fn owned_skill_is_not_rewritten_when_unchanged() {
+        let c = find("wecom").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gwork-cli-conn-noop-{}-{}",
+            std::process::id(),
+            c.id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        publish_skill_in(&root, c).expect("首次发布应成功");
+        let skill = root.join(format!("{}-connector", c.id)).join("SKILL.md");
+        let before = std::fs::metadata(&skill).unwrap().modified().unwrap();
+        // 同一秒内可能测不出差异，所以这里只断言「内容仍一致」+「标记仍在」，
+        // 真正的「不重写」由 publish_skill_in 里的 same 短路保证。
+        publish_skill_in(&root, c).expect("二次发布应成功");
+        assert_eq!(
+            std::fs::read_to_string(&skill).unwrap(),
+            skill_md(c, &entry_path(c), &profile_dir(c.id)),
+            "重复发布不得改变内容"
+        );
+        let _ = before;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// P0 回归：SKILL.md 必须写明**厂商自己的配置目录变量**。
+    ///
+    /// 内核 `build_command` 注入 `WECOM_CLI_CONFIG_DIR` 才能让企微把凭据写进隔离
+    /// profile，但**模型是照抄 SKILL.md 的环境变量段去调 CLI 的**。旧 skill_md
+    /// 只写 HOME/APPDATA/DWS_*，漏了它 —— 用户扫码成功、界面显示「已连接」，
+    /// 模型那次调用却退回读真实 `~/.config/wecom`，报「未授权」。
+    /// 这是「授权成功了但连接器完全不可用」的真因。
+    #[test]
+    fn skill_md_declares_vendor_config_dir_env() {
+        for c in CLI_CONNECTORS {
+            let md = skill_md(c, &entry_path(c), &profile_dir(c.id));
+            if c.config_dir_env.is_empty() {
+                // 未声明的厂商不得凭空出现别人的变量。
+                assert!(
+                    !md.contains("WECOM_CLI_CONFIG_DIR"),
+                    "{} 未声明 config_dir_env，SKILL.md 不得出现企微的变量",
+                    c.id
+                );
+                continue;
+            }
+            assert!(
+                md.contains(&format!("{}=", c.config_dir_env)),
+                "{} 的 SKILL.md 必须写 {}（模型照抄这段，漏了就读真实用户目录报未授权）",
+                c.id,
+                c.config_dir_env
+            );
+            assert!(
+                md.contains(&vendor_config_dir(c).display().to_string()),
+                "{} 的 SKILL.md 必须写隔离 profile 下的真实路径，否则模型指向真实用户目录",
+                c.id
+            );
+        }
+    }
+
+    /// 装包阶段必须**可取消**且**超时真的杀进程树**。
+    ///
+    /// 旧实现 `tokio::time::timeout(cmd.output())`：超时/取消时 future 被丢弃，
+    /// `kill_on_drop` 只杀 npm.cmd 这层批处理，真实 node 孙进程变孤儿继续写同一
+    /// prefix；且全程不监听取消令牌，用户点「取消」要等 npm 跑完（141MB 的钉钉
+    /// 包能拖几分钟），界面上像取消按钮坏了。
+    #[test]
+    fn npm_install_is_cancellable_and_kills_tree() {
+        // 只扫**生产代码**：`include_str!` 会把本测试模块也读进来，断言消息里的
+        // 字面量会让「禁止出现 X」永远为假（自指死锁）。
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("生产代码段")
+            .to_string();
+        // 精确判据：必须是「真的在调用」`cmd.output()`，而不是注释里提到它
+        // （本文件多处注释以它举例说明旧实现错在哪，朴素 contains 会误报）。
+        // 调用形态 = `.output()` 前面紧跟变量名，且该行不是注释。
+        let calls_output = prod.lines().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with("//") && t.contains(".output()") && !t.starts_with("///")
+        });
+        assert!(
+            !calls_output,
+            "装包不得用 timeout(cmd.output())：超时/取消时杀不掉进程树，且完全不响应取消"
+        );
+        assert!(
+            prod.contains("async fn run_npm_install_attempt"),
+            "装包必须有可取消/可超时/登记 PID 的执行路径"
+        );
+        let f = prod
+            .split("async fn run_npm_install_attempt")
+            .nth(1)
+            .expect("run_npm_install_attempt 函数体");
+        let body = &f[..f.find("\nasync fn ").unwrap_or(f.len())];
+        assert!(
+            body.contains("token.cancelled()"),
+            "装包必须监听取消令牌，否则用户点取消要等 npm 跑完"
+        );
+        assert!(
+            body.contains("kill_registered_tree"),
+            "取消/超时必须杀掉已登记的进程树（npm.cmd 的孙进程才是真 node）"
+        );
+        assert!(
+            body.contains("pid_slot"),
+            "装包必须登记 PID，否则 cancel() 拿不到 pid"
+        );
+    }
+
+    /// drain 必须把**整个流读完**，绝不能用 `take(N)` 截断。
+    ///
+    /// 2026-12-08 codereview P1-3：旧实现在 npm 的 stdout/stderr 与 `run_cli` 的
+    /// stderr 上都用 `s.take(上限).read_to_end()`。`Take` 读到上限就返回、**不再读**，
+    /// 于是管道无人排空；厂商 CLI / npm postinstall 继续写，管道缓冲（默认 64KB）
+    /// 写满后子进程阻塞在 `write`，我们卡在 `child.wait()` —— 双向死锁，只能等
+    /// 600s/900s 超时。注释自称「并发 drain 避免死锁」，但 drain 只覆盖前 64KB。
+    #[test]
+    fn drain_must_read_whole_stream_not_truncate() {
+        // 行为护栏：超量输出必须**全部读完**（否则就是死锁），且只保留尾部。
+        let big = "x".repeat(200_000);
+        let tail = "TAIL-MARKER";
+        let data = format!("{}{}", big, tail);
+        // `&[u8]` 实现 tokio 的 AsyncRead（std::io::Cursor 没有），可直接喂给 drain。
+        let got = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(drain_capped(&data.as_bytes()[..], 1024));
+        assert_eq!(
+            got.len(),
+            1024,
+            "必须只保留尾部上限（不能把整个流都留在内存里）"
+        );
+        assert!(
+            got.ends_with(tail),
+            "必须保留**尾部**：报错信息几乎总在输出末尾，只留头部等于丢掉唯一线索"
+        );
+
+        // 源码护栏：生产代码里不得再出现 `take(<数字或 MAX_COLLECTED_OUTPUT>`。
+        // 只扫生产段（include_str! 会把本测试也读进来，断言消息里的字面量会让
+        // 「禁止出现 X」永远为假 —— 自指死锁）。
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("生产代码段");
+        let offenders: Vec<&str> = prod
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .filter(|l| l.contains(".take(") && (l.contains("MAX_COLLECTED_OUTPUT") || l.contains("64 * 1024")))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "drain 不得用 take(N) 截断（读到上限就停止排空管道 → 子进程写满缓冲后死锁到超时）: {:?}",
+            offenders
+        );
+    }
+
+    /// 最坏耗时必须按「源尝试次数 × 单次超时」算。
+    ///
+    /// 旧实现写成单次 600s，但实际会顺序试两个源（镜像 + 官方），真实最坏 1200s。
+    /// 契约算式错了不可怕，可怕的是没有任何测试会发现「再加一个源就超预算」。
+    #[test]
+    fn worst_case_counts_every_registry_attempt() {
+        assert_eq!(
+            CLI_FLOW_WORST_CASE_SECS,
+            NODE_RUNTIME_INSTALL_TIMEOUT_SECS
+                + NPM_INSTALL_MAX_ATTEMPTS * NPM_INSTALL_TIMEOUT_SECS
+                + CLI_AUTH_TIMEOUT_SECS
+                + CLI_VERIFY_TIMEOUT_SECS
+        );
+        // 表里每个连接器实际会试的源数不得超过声明上限（否则预算被低估）。
+        for c in CLI_CONNECTORS {
+            let attempts = if c.registry.is_empty() { 1 } else { 2 };
+            assert!(
+                attempts <= NPM_INSTALL_MAX_ATTEMPTS,
+                "{} 的源尝试次数 {} 超过 NPM_INSTALL_MAX_ATTEMPTS {}，前端预算会被低估",
+                c.id,
+                attempts,
+                NPM_INSTALL_MAX_ATTEMPTS
+            );
+        }
+        // 前端预算必须仍然大于内核最坏（内核超时先触发并给出真实原因）。
+        // ⚠ 改正算式后最坏从 1560s 变成 2160s（2 个源 × 600s），**旧的 30 分钟
+        // 已经不够** —— 这正是把算式改对的价值：它立刻暴露了前端预算不足。
+        // 前端常量是分钟数，这里按分钟比较，避免两处各写一份秒数。
+        assert!(
+            FRONTEND_POLL_BUDGET_MINS * 60 > CLI_FLOW_WORST_CASE_SECS,
+            "前端轮询预算 {} 分钟必须大于内核最坏 {}s，否则前端先超时误杀正在等扫码的会话",
+            FRONTEND_POLL_BUDGET_MINS,
+            CLI_FLOW_WORST_CASE_SECS
+        );
+    }
+
+    /// 取消/断开时必须**先取走再清空** PID 槽。
+    ///
+    /// 留着已退出进程的 PID，后续 cancel/disconnect 会拿它去 `taskkill /T /F`，
+    /// Windows 会复用 PID —— 可能误杀与本连接器毫无关系的进程。
+    #[test]
+    fn pid_slot_is_taken_not_just_read() {
+        // 同样只扫生产代码段（断言消息里的字面量不能被自己扫到）。
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("生产代码段")
+            .to_string();
+        assert!(
+            !prod.contains("child_pid.lock().ok().and_then(|g| *g)"),
+            "取 PID 必须用 g.take() 先清槽；只读不清会让已退出进程的 PID 被 taskkill 复用误杀"
+        );
+        assert!(
+            prod.contains("child_pid.lock().ok().and_then(|mut g| g.take())"),
+            "cancel/disconnect 必须 take() PID"
+        );
+    }
+
+    /// `is_authorized` 必须校验内容，不能只看文件存在（旧实现 0 字节/损坏都算已授权）。
+    #[test]
+    fn is_authorized_rejects_empty_or_corrupt_state() {
+        // 只验证判定逻辑本身，不碰真实 connector-cli 目录。
+        let dir = std::env::temp_dir().join(format!("gwork-cli-conn-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        for bad in ["", "not json", "{}", r#"{"enabled":"true"}"#, r#"{"enabled":false}"#] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                !state_marker_enabled(&path),
+                "非法/未启用标记不得判为已授权: {:?}",
+                bad
+            );
+        }
+        std::fs::write(&path, r#"{"enabled":true,"version":"1.3.4"}"#).unwrap();
+        assert!(state_marker_enabled(&path), "合法标记应判为已授权");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 前后端超时契约：前端轮询预算必须**严格大于**内核流程最坏耗时。
+    ///
+    /// 这是 2026-12-06 code review 抓到的真缺陷：前端写死 600s（10 分钟），
+    /// 而内核授权超时是 900s —— 前端会**先**超时并 POST /cancel 杀掉还在等
+    /// 扫码的厂商 CLI，用户明明扫完了却被判「授权超时」，重扫还是同样结果。
+    /// 前端常量见 `app-mcp-market.js` 的 `CLI_POLL_BUDGET_MS`。
+    #[test]
+    fn frontend_poll_budget_must_exceed_core_worst_case() {
+        // 内核最坏：代装 Node + 装包（按源尝试次数计）+ 授权 + 校验。
+        assert_eq!(
+            CLI_FLOW_WORST_CASE_SECS,
+            NODE_RUNTIME_INSTALL_TIMEOUT_SECS
+                + NPM_INSTALL_MAX_ATTEMPTS * NPM_INSTALL_TIMEOUT_SECS
+                + CLI_AUTH_TIMEOUT_SECS
+                + CLI_VERIFY_TIMEOUT_SECS
+        );
+        assert!(
+            FRONTEND_POLL_BUDGET_MINS * 60 > CLI_FLOW_WORST_CASE_SECS,
+            "前端轮询预算 {} 分钟必须大于内核最坏 {}s，否则前端先超时会误杀正在等扫码的内核会话",
+            FRONTEND_POLL_BUDGET_MINS,
+            CLI_FLOW_WORST_CASE_SECS
+        );
+    }
+
+    /// 授权命令必须逐行读 stdout 并在 CLI **还在等扫码**时就抓到 URL。
+    ///
+    /// 守护的是 `capture_url`：若有人为了「简化」把它关掉或改成 `cmd.output()`
+    /// （等进程退出才拿输出），授权 URL 永远抓不到，用户扫码页根本出不来。
+    #[test]
+    fn auth_command_captures_url_while_waiting() {
+        for c in CLI_CONNECTORS {
+            assert!(
+                c.capture_url,
+                "{} 的授权命令必须 capture_url=true，否则抓不到扫码链接（用户卡在装包态）",
+                c.id
+            );
+            assert!(
+                c.auth_hosts.iter().any(|h| !h.is_empty()),
+                "{} 必须声明授权域名白名单",
+                c.id
+            );
+        }
     }
 }

@@ -400,6 +400,262 @@
         if (view === 'profile') refreshProfile();
     }
 
+    /* ---------- 人机校验（拼图滑块） ----------
+       后台 captcha_provider=slider 时，登录/注册/发验证码前必须先过一次滑块：
+       authCaptchaChallenge 取挑战（id/主图/滑块图/起始坐标，不含答案）→ 用户拖动
+       → authCaptchaVerify(id, x, y) 换一次性 captcha_ticket → 随业务请求提交。
+       图片 300×220 原图，前端按容器等比缩放显示，提交时换算回原图像素。
+       x = tile_x + 拖动像素/scale；y = tile_y（拼图只沿横轴滑）。
+       captchaRequired 由 probeRegisterConfig 的 authConfig 结果写入（与邮箱契约
+       同一次探测）；未探测/探测失败一律按「需要」处理：宁可多弹一次滑块，也不能让
+       用户空等一次后台拒绝。 */
+    var captchaRequired = null;   // null = 未探测
+
+    /* 返回 Promise<string>：ticket；取消则 resolve(null)。非滑块模式直接 resolve('')。 */
+    function runCaptcha() {
+        if (captchaRequired === false) return Promise.resolve('');
+        var i = ipc();
+        if (!i || typeof i.authCaptchaChallenge !== 'function' || typeof i.authCaptchaVerify !== 'function') {
+            return Promise.reject(t('account.unavailable', '登录服务暂不可用，请在桌面客户端中操作'));
+        }
+        return new Promise(function (resolve) {
+            loadCaptcha(i, resolve);
+        });
+    }
+
+    /* 滑块面板「换一张」/「取消」：面板是 Promise 回调的持有者，用 pending 闭包转发 */
+    var captchaPending = null;   // { i, resolve }
+    /* 面板的 resize 重测回调登记表：面板自己【不】addEventListener（见 renderCaptcha
+       的实现约束），由文件末尾那个既有的全局 resize 监听统一遍历调用。 */
+    var captchaResizeHooks = [];
+    /* 【P1 修复】面板内提示。失败提示原先写进 modal 的 .account-hint，但
+       .account-captcha 是 inset:0 + z-index:3 盖在整个 .account-auth-main 之上，
+       而 hint 节点在 DOM 里位于面板之后 —— 提示被面板自己盖住，用户完全看不到
+       「验证失败」。故滑块期间的提示必须写进面板内部的节点。
+       变量形式而非直接写 DOM：失败后会 loadCaptcha 重渲染面板（innerHTML 会清空
+       提示节点），所以要先存住、交给下一次 renderCaptcha 落地。 */
+    var captchaNotice = null;    // { text, kind }
+    function setCaptchaHint(text, kind) {
+        captchaNotice = { text: text || '', kind: kind || 'error' };
+        var node = document.getElementById('accountCaptchaHint');
+        if (!node) return;   // 面板尚未渲染：下一次 renderCaptcha 会消费 captchaNotice
+        node.textContent = captchaNotice.text;
+        node.className = 'account-captcha-hint' + (captchaNotice.kind ? ' account-captcha-hint-' + captchaNotice.kind : '');
+    }
+    function onCaptchaRefresh() {
+        var p = captchaPending;
+        if (!p) { closeCaptcha(); return; }
+        /* 校验在途时不允许换图：并发两个挑战会互相覆盖 captchaPending，后到的
+           响应会覆盖先到的面板，而任一失败回调都可能把另一条链路置空。
+           「取消」不受此限制 —— 用户必须随时能退出。 */
+        if (p.verifying) return;
+        /* 用户主动「换一张」= 新的一轮：上一轮的失败提示不再适用，直接清掉 */
+        captchaNotice = null;
+        loadCaptcha(p.i, p.resolve);
+    }
+    function onCaptchaCancel() {
+        var p = captchaPending;
+        captchaPending = null;
+        closeCaptcha();
+        if (p) p.resolve(null);
+    }
+
+    /* 面板盖住表单期间，底下的表单/提示/提交按钮必须从焦点序与读屏树里摘掉：
+       否则 Tab 仍能聚焦到被遮住的输入框，读屏会念出用户看不见的控件。 */
+    function setFormInert(on) {
+        var ids = ['accountForm', HINT_MODAL, 'accountSubmit'];
+        for (var k = 0; k < ids.length; k++) {
+            var n = document.getElementById(ids[k]);
+            if (!n) continue;
+            if (on) { n.setAttribute('inert', ''); n.setAttribute('aria-hidden', 'true'); }
+            else { n.removeAttribute('inert'); n.removeAttribute('aria-hidden'); }
+        }
+    }
+
+    /* 校验在途期间只置灰「换一张」（见 onCaptchaRefresh 的 verifying 守卫）。
+       【绝不能】连「取消」一起禁用：disabled 按钮不派发 click，用户会在校验往返
+       期间被短暂困住；而「取消」是注册流程唯一的无损退出通路，任何时刻都必须可点。 */
+    function setCaptchaBusy(on) {
+        var btn = document.getElementById('accountCaptchaRefresh');
+        if (!btn) return;
+        if (on) btn.setAttribute('disabled', '');
+        else btn.removeAttribute('disabled');
+    }
+
+    function loadCaptcha(i, resolve) {
+        /* 【P1 修复·轮次令牌】每次取挑战都开一个新 round。challenge/verify 的
+           回调都是异步的，回调里必须先比对 captchaPending === round 才允许动
+           面板或 resolve —— 否则「在途期间用户点了取消/换一张」会让旧回调把已
+           关闭的面板重新弹出来（失败分支无条件 loadCaptcha），而 resolve 打在
+           一个早已 settle 的 Promise 上会被静默丢弃，用户看到的是「拖对了却毫无
+           反应，登录永远不推进」。 */
+        var round = { i: i, resolve: resolve, verifying: false };
+        captchaPending = round;
+        i.authCaptchaChallenge().then(function (ch) {
+            if (captchaPending !== round) return;   // 这一轮已作废：丢弃过期响应
+            renderCaptcha(ch, round);
+        }, function (e) {
+            if (captchaPending !== round) return;
+            /* 【P1 修复】取挑战失败时面板里已经没有可用挑战，必须连面板一起关掉。
+               旧实现只置空 pending 就 resolve(null)，面板会留在屏幕上变成一块
+               「点不出结果」的死板（按钮只会空转），用户被迫按 Esc 丢掉整个表单。 */
+            captchaPending = null;
+            closeCaptcha();
+            resolve(null);
+            setHint('modal', errText(e), 'error');
+        });
+    }
+
+    function renderCaptcha(ch, round) {
+        var panel = document.getElementById('accountCaptcha');
+        if (!panel) {
+            /* 面板节点不存在 = 弹框未渲染或已被关掉。绝不能 resolve('')：空 ticket
+               在调用方语义是「本轮不需要滑块」，会带着它去打后端；且必须清掉
+               pending，否则下一轮 loadCaptcha 的失败回调会拿一个已 settle 的
+               round 继续跑。 */
+            captchaPending = null;
+            round.resolve(null);
+            return;
+        }
+        /* 【居中修复】必须写 'flex'，绝不能写 'block' —— 内联 display 会覆盖
+           .account-captcha 的 display:flex；一旦降级成 block，flex-direction/
+           align-items/justify-content 全部失效，标题、滑块图、两个按钮会一起
+           塌成「左对齐 + 顶部堆叠」的普通流，正是用户报障的「滑块和按钮没居中」。
+           关闭时 closeCaptcha 写回 'none'，与初始内联样式一致。 */
+        panel.style.display = 'flex';
+        panel.innerHTML = ''
+            + '<div class="account-captcha-title">' + esc(t('account.captcha_title', '安全验证')) + '</div>'
+            + '<div class="account-captcha-track" id="accountCaptchaTrack">'
+            + '<img class="account-captcha-master" alt="" draggable="false" src="' + esc(ch.master_image) + '">'
+            + '<img class="account-captcha-tile" id="accountCaptchaTile" alt="" draggable="false" src="' + esc(ch.tile_image) + '">'
+            + '</div>'
+            + '<div class="account-captcha-actions">'
+            + '<button class="account-captcha-btn" id="accountCaptchaRefresh" type="button" data-act="captcha-refresh">' + esc(t('account.captcha_refresh', '换一张')) + '</button>'
+            + '<button class="account-captcha-btn" type="button" data-act="captcha-cancel">' + esc(t('account.captcha_cancel', '取消')) + '</button>'
+            + '</div>'
+            /* 【P1 修复】失败提示必须落在面板内部：面板 inset:0 盖住整个 main，
+               写进 modal 的 .account-hint 会被它自己遮住。
+               role=status + aria-live=polite：失败提示是异步出现的，读屏必须能播报。 */
+            + '<div class="account-captcha-hint" id="accountCaptchaHint" role="status" aria-live="polite"></div>';
+        /* 换图重渲染会清空提示节点，故每次渲染都把暂存的提示重新落地一次 */
+        if (captchaNotice) setCaptchaHint(captchaNotice.text, captchaNotice.kind);
+        setFormInert(true);
+        var track = document.getElementById('accountCaptchaTrack');
+        var tile = document.getElementById('accountCaptchaTile');
+        var state = { ch: ch, scale: 1, offset: 0, dragging: false, startX: 0, startOffset: 0, settled: false };
+        // 容器宽度 → 缩放比（容器 CSS 定宽 ≤ 300，随弹框缩放）
+        state.scale = track.clientWidth ? (track.clientWidth / (ch.width || 300)) : 1;
+        positionTile(tile, state);
+        /* 【P2 修复·stale scale】轨道是 width:100% + max-width:300px，窗口缩放会改它的
+           实际宽度。旧实现只在渲染那一刻量一次 scale，之后窗口变化不再重测，提交时
+           仍按旧比值换算 —— 与移动端已修掉的「scale 量不准导致坐标系统性偏差」是
+           同一个缺陷。resize 时重测并重排切片，challenge 本身不变。
+           【实现约束】必须复用文件末尾那个既有的全局 resize 监听（弹层定位 +
+           syncThemeWrap），而不是自己再 addEventListener 一个：account-entry-behavior
+           的护栏用 indexOf("window.addEventListener('resize'") 取「第一个」resize 监听
+           来校验 syncThemeWrap，在这里新增一个会把它截到本面板的监听上而误报。
+           同样地，面板上的按钮已挂在 modal 的事件委托上（data-act），滑块期间的
+           Esc 也走既有的 keydown 监听 —— 本面板不新增任何 document/window 级监听。 */
+        state.onResize = function () {
+            var t = document.getElementById('accountCaptchaTrack');
+            if (!t || !t.clientWidth) return;
+            state.scale = t.clientWidth / (ch.width || 300);
+            positionTile(t.querySelector('#accountCaptchaTile') || tile, state);
+        };
+        /* 面板节点跨轮复用（renderAuth 建的），换图会重渲染 innerHTML：先摘掉上一轮
+           的回调再挂新的，否则每换一张图泄漏一个闭包（还握着上一张的 state/DOM）。 */
+        if (panel.__onResize) captchaResizeHooks.splice(captchaResizeHooks.indexOf(panel.__onResize), 1);
+        panel.__onResize = state.onResize;
+        captchaResizeHooks.push(state.onResize);
+        track.onpointerdown = function (e) {
+            if (state.settled) return;
+            state.dragging = true;
+            state.startX = e.clientX;
+            state.startOffset = state.offset;
+            if (track.setPointerCapture) try { track.setPointerCapture(e.pointerId); } catch (_) { /* noop */ }
+            e.preventDefault();
+        };
+        track.onpointermove = function (e) {
+            if (!state.dragging) return;
+            var max = ((ch.width || 300) - (ch.tile_width || 0) - (ch.tile_x || 0)) * state.scale;
+            state.offset = Math.max(0, Math.min(max, state.startOffset + (e.clientX - state.startX)));
+            tile.style.transform = 'translateX(' + state.offset + 'px)';
+        };
+        track.onpointerup = function () { finishCaptcha(round, state, false); };
+        // 系统打断（切窗/手势被接管）≠ 松手：只回弹，不提交校验、不消耗挑战
+        track.onpointercancel = function () { finishCaptcha(round, state, true); };
+    }
+
+    function positionTile(tile, st) {
+        var ch = st.ch, s = st.scale;
+        tile.style.left = (ch.tile_x * s) + 'px';
+        tile.style.top = (ch.tile_y * s) + 'px';
+        tile.style.width = (ch.tile_width * s) + 'px';
+        tile.style.height = (ch.tile_height * s) + 'px';
+        tile.style.transform = 'translateX(' + st.offset + 'px)';
+    }
+
+    // 松手时位移不足此值（显示像素）不提交校验，直接回弹到起点。
+    // 否则点一下图片就松手会白白消耗一张挑战并显示「验证失败」。
+    var CAPTCHA_MIN_DRAG_PX = 8;
+
+    function finishCaptcha(round, st, isCancel) {
+        if (!st.dragging || st.settled) return;
+        st.dragging = false;
+        // 系统打断或位移不足：不提交校验，回弹到起点，同一挑战可继续重试
+        if (isCancel || st.offset < CAPTCHA_MIN_DRAG_PX) {
+            st.offset = 0;
+            var tileEl = document.getElementById('accountCaptchaTile');
+            if (tileEl) tileEl.style.transform = 'translateX(0px)';
+            return;
+        }
+        /* 这一轮已被取消/换图作废（onCaptchaCancel 置空 pending、onCaptchaRefresh
+           开了新 round）：不再提交，避免打在已 settle 的 Promise 上。 */
+        if (captchaPending !== round) return;
+        // 显示像素 → 原图像素；tile_x 是滑块起始横坐标
+        var originX = st.ch.tile_x + Math.round(st.offset / st.scale);
+        var originY = st.ch.tile_y;
+        st.settled = true;
+        round.verifying = true;
+        setCaptchaBusy(true);
+        round.i.authCaptchaVerify(st.ch.id, originX, originY).then(function (ticket) {
+            /* 【P1 修复·轮次守卫】校验在途期间用户可能已点「取消」：此时 pending 已
+               被置空、Promise 已被 resolve(null)。若无条件往下走，面板会重新弹出来，
+               而 resolve 落在已 settle 的 Promise 上被静默丢弃 —— 用户看到的是
+               「拖对了却毫无反应，登录永远不推进」。 */
+            if (captchaPending !== round) return;
+            captchaNotice = null;   // 校验通过：清掉上一轮的失败提示
+            closeCaptcha();
+            round.resolve(ticket || '');
+        }, function (e) {
+            if (captchaPending !== round) return;
+            // 失败：提示并换一张继续（挑战已被消费，必须重取）
+            st.settled = false;
+            /* 【P1 修复】写进面板内部 hint，而不是被面板盖住的 modal hint */
+            setCaptchaHint(errText(e) || t('account.captcha_failed', '验证失败，请重试'), 'error');
+            loadCaptcha(round.i, round.resolve);
+        });
+    }
+
+    function closeCaptcha() {
+        var panel = document.getElementById('accountCaptcha');
+        if (panel) {
+            panel.style.display = 'none';
+            panel.innerHTML = '';
+            /* 面板是重建的：摘掉挂在上一次的 resize 回调，否则每换一张图就泄漏一个
+               闭包（state 里还握着 DOM 引用），且旧回调会按旧 challenge 重排切片。 */
+            if (panel.__onResize) {
+                var at = captchaResizeHooks.indexOf(panel.__onResize);
+                if (at >= 0) captchaResizeHooks.splice(at, 1);
+                panel.__onResize = null;
+            }
+        }
+        setFormInert(false);
+        captchaPending = null;
+        /* 面板每次都是重建的：残留的提示绝不能带到下一轮验证（比如取消后重新发起） */
+        captchaNotice = null;
+    }
+
     /* ---------- 独立居中登录弹框 ---------- */
 
     function ensureModal() {
@@ -454,6 +710,8 @@
             + '<button class="account-tab' + (authMode === 'register' ? ' active' : '') + '" type="button" data-act="tab-register" data-i18n="account.sign_up">' + esc(t('account.sign_up', '注册')) + '</button>'
             + '</div>';
         h += '<div id="accountForm"></div>';
+        /* 人机校验面板：覆盖在表单上方，默认隐藏；runCaptcha 时显示 */
+        h += '<div class="account-captcha" id="accountCaptcha" style="display:none"></div>';
         h += '<div class="account-hint" id="' + HINT_MODAL + '"></div>';
         h += '<button class="account-submit" id="accountSubmit" type="button" data-act="submit"></button>';
         h += '</div>';
@@ -508,6 +766,8 @@
         var i = ipc();
         if (!i || typeof i.authConfig !== 'function') return;
         i.authConfig().then(function (c) {
+            /* 人机校验方式与邮箱契约同源同缓存：captcha_provider 归一化后为 slider 即需过滑块 */
+            captchaRequired = !!(c && c.captcha_provider === 'slider');
             var req = !(c && c.email_verification === false);
             if (req === emailRequired) return;
             emailRequired = req;
@@ -520,12 +780,17 @@
                     ? t('account.email_required', '电子邮件（验证必需）')
                     : t('account.email', '邮箱（可选）');
             }
-        }, function () { /* 探测失败：沿用「邮箱+验证码必填」，后台错误会原样回显 */ });
+        }, function () {
+            /* 探测失败：邮箱沿用「必填」；人机校验按「需要」处理（宁可多弹一次滑块） */
+            captchaRequired = true;
+        });
     }
 
     function hideModal() {
         if (modal) modal.style.display = 'none';
         if (modalBackdrop) modalBackdrop.style.display = 'none';
+        /* 关闭弹框：未完成的滑块按取消处理，避免 Promise 悬挂到下次打开 */
+        onCaptchaCancel();
     }
 
     function renderForm(mode) {
@@ -629,11 +894,19 @@
         codeSending = true;
         refreshCodeBtn();
         setHint('modal', '', '');
-        i.authSendCode(email).then(function (msg) {
-            codeSending = false;
-            codeSentOnce = true;
-            startCodeCooldown();
-            setHint('modal', msg || t('account.code_sent', '验证码已发送，请查收邮箱'), 'ok');
+        /* 滑块人机校验：先拿一次性 ticket 再发码；取消则回到空闲 */
+        runCaptcha().then(function (ticket) {
+            if (ticket === null) { codeSending = false; refreshCodeBtn(); return; }
+            return i.authSendCode(email, ticket).then(function (msg) {
+                codeSending = false;
+                codeSentOnce = true;
+                startCodeCooldown();
+                setHint('modal', msg || t('account.code_sent', '验证码已发送，请查收邮箱'), 'ok');
+            }, function (e) {
+                codeSending = false;
+                refreshCodeBtn();
+                setHint('modal', errText(e), 'error');
+            });
         }, function (e) {
             codeSending = false;
             refreshCodeBtn();
@@ -658,6 +931,8 @@
 
     function switchTab(mode) {
         authMode = mode;
+        /* 切段会重建表单：未完成的滑块按取消处理，避免 Promise 悬挂 */
+        onCaptchaCancel();
         var tabs = modal ? modal.querySelectorAll('.account-tab') : [];
         for (var i = 0; i < tabs.length; i++) {
             var want = (i === 0 && mode === 'login') || (i === 1 && mode === 'register');
@@ -729,6 +1004,17 @@
         if (act === 'tab-login') { switchTab('login'); return; }
         if (act === 'tab-register') { switchTab('register'); return; }
         if (act === 'send-code') { onSendCode(); return; }
+        /* 【P0 修复】滑块面板的两个按钮必须真的接上分发。
+           此前 renderCaptcha 渲染了 data-act="captcha-refresh" / "captcha-cancel"，
+           但这里没有对应分支，点击后 delegate → onAction 走完所有 if 都不命中、
+           静默返回 ——「取消」「换一张」全是死的。后果比「按钮没反应」更严重：
+           注册页点「发送验证码」会置 codeSending=true，滑块弹出后用户既取消不掉
+           也换不了图（onCaptchaRefresh 零调用点），发送按钮永久禁用，只能按 Esc
+           关掉整个弹框、已填的注册表单全部丢失。
+           故这两个分支是注册流程「无损退出」的唯一通路，必须与 data-act 一一对应
+           （见 account-contract.test.js 的 onAction 覆盖护栏）。 */
+        if (act === 'captcha-refresh') { onCaptchaRefresh(); return; }
+        if (act === 'captcha-cancel') { onCaptchaCancel(); return; }
         if (act === 'submit') { onSubmit(); return; }
         if (act === 'login') {
             /* 登录表单是独立弹框：收起弹层再开居中弹框 */
@@ -927,16 +1213,23 @@
         }
         setBusy(true);
         setHint('modal', '', '');
-        var call = authMode === 'register'
-            ? i.authRegister(username, password, email, code)
-            : i.authLogin(username, password);
-        call.then(function (s) {
-            setBusy(false);
-            authMode = 'login';
-            /* applyStatus 检测到登录态翻转会派发 gwork:auth-changed：
-               壳在 auth_login/auth_register 之后已把用户 key 与 /v1/models
-               写进内核进程内存，官方模型面板与聊天下拉据此重载。 */
-            applyStatus(s);   // 内部会收起登录弹框
+        /* 滑块人机校验：先拿一次性 ticket 再提交；取消则静默返回 */
+        runCaptcha().then(function (ticket) {
+            if (ticket === null) { setBusy(false); return; }
+            var call = authMode === 'register'
+                ? i.authRegister(username, password, email, code, ticket)
+                : i.authLogin(username, password, ticket);
+            return call.then(function (s) {
+                setBusy(false);
+                authMode = 'login';
+                /* applyStatus 检测到登录态翻转会派发 gwork:auth-changed：
+                   壳在 auth_login/auth_register 之后已把用户 key 与 /v1/models
+                   写进内核进程内存，官方模型面板与聊天下拉据此重载。 */
+                applyStatus(s);   // 内部会收起登录弹框
+            }, function (e) {
+                setBusy(false);
+                setHint('modal', errText(e), 'error');
+            });
         }, function (e) {
             setBusy(false);
             setHint('modal', errText(e), 'error');
@@ -983,9 +1276,17 @@
         entry = document.getElementById('accountEntryBtn');
         if (!entry) return;
         entry.onclick = function () { isOpen() ? hide() : show(); };
-        window.addEventListener('resize', function () { if (isOpen()) { position(); syncThemeWrap(); } });
+        window.addEventListener('resize', function () {
+            if (isOpen()) { position(); syncThemeWrap(); }
+            /* 滑块面板的缩放比重测统一走这里（面板自己不注册监听，见 renderCaptcha） */
+            for (var r = 0; r < captchaResizeHooks.length; r++) captchaResizeHooks[r]();
+        });
         document.addEventListener('keydown', function (e) {
             if (e.key !== 'Escape') return;
+            /* 滑块面板是模态层：Esc 必须【只取消滑块】。旧实现直接 hideModal() 关掉
+               整个登录弹框，用户已填的用户名/密码/邮箱/验证码全部丢失 —— 而面板上
+               明明有「取消」按钮，Esc 却比它更暴力，属于不一致。 */
+            if (captchaPending) { onCaptchaCancel(); return; }
             /* 登录弹框优先：它盖在弹层之上 */
             if (isModalOpen()) hideModal();
             else if (isOpen()) hide();

@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "新しいバージョン {0} をダウンロード中",
       "update_tooltip_downloaded": "バージョン {0} の準備完了 — クリックでインストールして再起動",
       "drag_to_sort": "ドラッグして並べ替え",
-      "section_recent": "最近",
-      "section_groups": "グループ",
+      "section_recent": "チャット",
+      "section_groups": "ワークスペース",
       "more_actions": "その他の操作"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "ランタイムのインストール完了。コネクタに接続中…",
         "rt_failed": "ランタイムのインストールに失敗：{msg}",
         "rt_conn_failed": "ランタイムはインストールされましたが、コネクタはまだ接続できません：{msg}",
-        "connecting": "接続中…"
+        "connecting": "接続中…",
+        "cli_scan_hint": "開いたページで QR 認証を完了してください：{msg}",
+        "cli_connected": "接続済み",
+        "cli_failed": "接続に失敗しました",
+        "cli_failed_reason": "接続に失敗しました：{msg}",
+        "cli_timeout": "認証がタイムアウトしました。もう一度お試しください",
+        "cli_disconnect": "接続を解除",
+        "cli_disconnected": "接続を解除しました",
+        "cli_disconnect_failed": "接続の解除に失敗しました",
+        "cli_scan_body": "下のQRコードをスマホでスキャンし、認可を確認してください。完了すると自動で閉じます。",
+        "cli_installing": "コネクタの実行環境をダウンロード中…",
+        "cli_open_ext": "QRコードが表示されない場合はブラウザで開く",
+        "cli_scan_title": "スキャンして認可"
       },
       "title": "MCP サーバー",
       "desc": "外部ツールサーバーを管理し、ファイル・データベース・ブラウザなどのツール機能を拡張",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "このログインは無効化されました（パスワードの変更や他のデバイスでのログアウトなど）。再度ログインしてください。",
     "err_unauthorized": "ログイン資格情報が無効です。再度ログインしてください。",
     "err_internal": "ログインサービスは一時的に利用できません。しばらくしてから再試行してください。",
-    "err_session_limit": "同時ログイン数の上限に達しました。最も長く使われていないログインを自動的に解放しました。それでもログインできない場合は、Web コンソールの「セキュリティ - ログイン中のデバイス」で他のデバイスをログアウトしてください。"
+    "err_session_limit": "同時ログイン数の上限に達しました。最も長く使われていないログインを自動的に解放しました。それでもログインできない場合は、Web コンソールの「セキュリティ - ログイン中のデバイス」で他のデバイスをログアウトしてください。",
+    "captcha_title": "セキュリティ認証",
+    "captcha_refresh": "別の画像",
+    "captcha_cancel": "キャンセル",
+    "captcha_failed": "認証に失敗しました。もう一度お試しください"
   },
   "task_notify": {
     "completed": "タスク完了",

@@ -140,9 +140,10 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .sidebar-item:hover .item-actions, .sidebar-item:focus-within .item-actions { opacity: 1; pointer-events: auto; }
 .sidebar-item.active .item-actions { background: linear-gradient(to right, transparent, var(--accent-light) 14px); }
 .sidebar-item-del:hover { background: var(--bg-danger-subtle); color: var(--color-danger); }
-/* Chat 侧栏：历史区操作行（展开/过滤/清空操作按钮；2026-12 对标 WorkBuddy 去 tab 后右对齐；code 模式隐藏整行） */
-.history-tabs-row { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin: 6px 10px 4px; flex-shrink: 0; }
- .history-tab-actions { display: flex; gap: 2px; }
+/* 历史区操作按钮：节点已迁入「工作空间」区块标题行右侧（.sidebar-section-acts），
+   原 #historyScopeBar 独占行已删（2026-12 用户拍板：独占一行占一大块空白）。 */
+.history-tab-actions { display: flex; gap: 2px; }
+.sidebar-list.sidebar-section-actions-hidden .sidebar-section-acts .history-tab-actions { display: none; }
 /* 「展开全部/收起全部」按钮双态图标：存在收起项目 → 显示「展开」图标；全部展开 → 切到「收拢」图标（.collapse-mode） */
 #expandAllBtn .collapse-all-icon { display: none; }
 #expandAllBtn.collapse-mode .expand-all-icon { display: none; }
@@ -222,11 +223,26 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
     .sidebar-update-btn .sidebar-update-btn-label { display: none; }
     .sidebar-update-btn { padding: 5px 8px; }
 }
-/* Chat 统一视图：区块标题（最近 / 分组），右侧可带「查看更多 (N)」切换按钮 */
-.sidebar-section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 8px 4px; font-size: 11px; color: var(--text-tertiary); font-weight: 600; letter-spacing: 0.2px; user-select: none; }
-.sidebar-section-title:first-child { padding-top: 12px; }
-.section-more-btn { flex-shrink: 0; border: none; background: none; padding: 2px 6px; border-radius: 6px; font-size: 11.5px; font-weight: 500; color: var(--text-secondary); cursor: pointer; font-family: inherit; transition: background 0.15s, color 0.15s; }
+/* Chat 统一视图：区块标题行（对话 / 工作空间）——箭头 + 文字 + 右侧槽位。
+   head 是 <button>，右侧槽 .sidebar-section-acts 是 head 的兄弟（button 内不许再套交互元素）。
+   body（.sidebar-recent / .sidebar-groups）是标题行的下一兄弟；显隐由 CSS 按
+   [aria-expanded] 驱动，用「后续兄弟」而非紧邻选择器——见 2026-10-21 折叠失灵教训。 */
+.sidebar-section-title { display: flex; align-items: center; gap: 4px; padding: 6px 4px 4px 4px; font-size: 11px; color: var(--text-tertiary); font-weight: 600; letter-spacing: 0.2px; user-select: none; }
+.sidebar-section-title:first-child { padding-top: 6px; }
+.sidebar-section-head { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 4px 4px; border: none; border-radius: 8px; background: transparent; color: inherit; font: inherit; letter-spacing: inherit; cursor: pointer; text-align: left; transition: background 0.15s, color 0.15s; }
+.sidebar-section-head:hover { background: var(--bg-hover); color: var(--text-primary); }
+.sidebar-section-head .ws-group-caret { margin-left: 0; }
+.sidebar-section-head[aria-expanded="true"] .ws-group-caret { transform: rotate(90deg); }
+.sidebar-section-acts { display: flex; align-items: center; flex-shrink: 0; gap: 2px; }
+.sidebar-section-acts .sidebar-icon-btn { width: 26px; height: 26px; border-radius: 6px; }
+.sidebar-section-acts .sidebar-icon-btn svg { width: 15px; height: 15px; }
+/* body 是 .sidebar-section-title（div）的下一兄弟，不是 head 按钮的兄弟——故显隐按 body 自身的
+   data-collapsed 驱动（点击时 JS 就地写、首屏渲染按持久化态写），不能写 head ~ body。 */
+.sidebar-recent[data-collapsed="1"], .sidebar-groups[data-collapsed="1"] { display: none; }
+.section-title-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.section-more-btn { flex-shrink: 0; border: none; background: none; padding: 2px 6px; border-radius: 6px; font-size: 11.5px; font-weight: 500; color: var(--text-secondary); cursor: pointer; font-family: inherit; transition: background 0.15s, color 0.15s; white-space: nowrap; }
 .section-more-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.sidebar-groups { margin: 0; padding: 0; }
 /* 项目文件夹节点（可展开/收起，展开态箭头旋转 90°），其会话嵌套在下方缩进区 */
 .proj-node { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; color: var(--text-primary); font-size: 13px; font-weight: 500; line-height: 20px; transition: all 0.15s; }
 .proj-node:hover { background: var(--bg-hover); }
@@ -5307,7 +5323,13 @@ pre:hover .code-preview-btn { opacity: 1; }
 }
 /* 关闭按钮：绝对定位在弹框右上角，【不占据内容流】——旧版靠 tabs 的
    margin-right 硬给它让位，把分段控件挤偏，这是「X 挤占了」的直接成因。 */
-.account-close { position: absolute; top: 12px; right: 12px; z-index: 2; display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: none; border-radius: 8px; background: transparent; color: var(--text-secondary); cursor: pointer; transition: background-color .13s ease, color .13s ease; }
+/* 【z-index 修复】关闭按钮必须【高于】.account-captcha（z-index:3）。
+   .account-auth 是 position:relative 但 z-index:auto，不创建层叠上下文；关闭按钮与
+   captcha 面板因此处在同一层叠上下文里，而面板是 inset:0 铺满 .account-auth-main
+   的绝对定位块 —— 旧的 z-index:2 让面板压在关闭按钮之上，滑块弹出期间用户点不到
+   右上角 X；叠加「面板按钮没接线」的历史缺陷后曾造成「完全被困、只剩 Esc」的局面。
+   这里取 4（> 面板的 3）：滑块期间 X 依然可点，点它等价于「取消滑块」，不丢表单。 */
+.account-close { position: absolute; top: 12px; right: 12px; z-index: 4; display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: none; border-radius: 8px; background: transparent; color: var(--text-secondary); cursor: pointer; transition: background-color .13s ease, color .13s ease; }
 .account-close:hover { background: var(--bg-hover); color: var(--text-primary); }
 .account-close svg { width: 15px; height: 15px; }
 /* 品牌区：logo + 产品名，居中 */
@@ -5341,6 +5363,25 @@ pre:hover .code-preview-btn { opacity: 1; }
 .account-code-btn { flex: 0 0 auto; min-width: 108px; height: 40px; padding: 0 14px; border: 1px solid var(--border-input); border-radius: 10px; background: var(--bg-input-box); color: var(--text-secondary); font-size: 13px; font-family: inherit; cursor: pointer; transition: border-color .15s ease, color .15s ease, background-color .15s ease; }
 .account-code-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .account-code-btn:disabled { opacity: .55; cursor: not-allowed; }
+/* 人机校验（拼图滑块）面板：覆盖在 .account-auth-main 表单之上（main 为 position:relative） */
+.account-captcha { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 20px; background: var(--bg-primary); border-radius: inherit; }
+.account-captcha-title { font-size: 13px; color: var(--text-secondary); }
+.account-captcha-track { position: relative; width: 100%; max-width: 300px; aspect-ratio: 300 / 220; overflow: hidden; border-radius: 8px; border: 1px solid var(--border-input); user-select: none; touch-action: none; cursor: grab; }
+.account-captcha-master { display: block; width: 100%; height: 100%; pointer-events: none; }
+.account-captcha-tile { position: absolute; pointer-events: none; }
+.account-captcha-actions { display: flex; gap: 8px; }
+.account-captcha-btn { height: 32px; padding: 0 14px; border: 1px solid var(--border-input); border-radius: 8px; background: var(--bg-input-box); color: var(--text-secondary); font-size: 13px; font-family: inherit; cursor: pointer; transition: border-color .15s ease, color .15s ease; }
+.account-captcha-btn:hover { border-color: var(--accent); color: var(--accent); }
+/* 校验在途期间「换一张」置灰（JS 侧 setCaptchaBusy）。disabled 的按钮不派发
+   click，但仍可被脚本/键盘触发，故 JS 里另有一道 verifying 守卫；这里只管视觉。 */
+.account-captcha-btn:disabled { opacity: .55; cursor: not-allowed; border-color: var(--border-input); color: var(--text-secondary); }
+/* 【P1 修复】滑块失败提示必须画在面板【内部】：面板 inset:0 盖住整个
+   .account-auth-main，写进 modal 的 .account-hint 会被它自己遮住，用户看不到
+   「验证失败」；换图重渲染会清空节点，JS 侧用 captchaNotice 暂存后重新落地。
+   min-height 保留：提示为空时仍占一行高度，避免出现/消失时整个滑块上下抖动。
+   故不再写 :empty{display:none} —— 二者互为冗余，隐藏时 min-height 本就不生效。 */
+.account-captcha-hint { min-height: 18px; max-width: 300px; font-size: 12.5px; line-height: 1.5; text-align: center; color: var(--text-secondary); }
+.account-captcha-hint-error { color: var(--error-text); }
 .account-submit { width: 100%; height: 42px; padding: 0; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent); color: var(--accent-contrast); cursor: pointer; font-size: 14px; font-family: inherit; font-weight: 600; letter-spacing: -0.01em; transition: background-color .15s ease, border-color .15s ease, opacity .15s ease; }
 .account-submit:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .account-submit:active:not(:disabled) { background: var(--accent-hover); }

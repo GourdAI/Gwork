@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "新版本 {0} 正在下載",
       "update_tooltip_downloaded": "新版本 {0} 已下載完成，點擊安裝並重新啟動",
       "drag_to_sort": "拖曳排序",
-      "section_recent": "最近",
-      "section_groups": "分組",
+      "section_recent": "對話",
+      "section_groups": "工作空間",
       "more_actions": "更多操作"
     },
     "nav": {
@@ -596,7 +596,19 @@
         "rt_done": "執行環境安裝完成，正在連接連接器…",
         "rt_failed": "執行環境安裝失敗：{msg}",
         "rt_conn_failed": "執行環境已安裝，但連接器仍未連接成功：{msg}",
-        "connecting": "正在連接…"
+        "connecting": "正在連接…",
+        "cli_scan_hint": "請在開啟的頁面完成掃碼授權：{msg}",
+        "cli_connected": "已連接",
+        "cli_failed": "連接失敗",
+        "cli_failed_reason": "連線失敗：{msg}",
+        "cli_timeout": "授權逾時，請重試",
+        "cli_disconnect": "中斷連接",
+        "cli_disconnected": "已中斷連接",
+        "cli_disconnect_failed": "中斷失敗",
+        "cli_scan_body": "請用手機掃描下方二維碼並確認授權，完成後本頁會自動關閉。",
+        "cli_installing": "正在下載連接器執行環境…",
+        "cli_open_ext": "二維碼打不開？在瀏覽器中開啟",
+        "cli_scan_title": "掃碼授權"
       },
       "title": "MCP 伺服器",
       "desc": "管理外部工具伺服器，擴充檔案、資料庫、瀏覽器等工具能力",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "登入已失效（例如修改過密碼或在其他裝置上登出），請重新登入",
     "err_unauthorized": "登入憑證無效，請重新登入",
     "err_internal": "登入服務暫時無法使用，請稍後再試",
-    "err_session_limit": "登入裝置數已達上限，已自動釋放最久未使用的登入；若仍無法登入，請至網頁端「安全 - 登入裝置」中登出其他裝置"
+    "err_session_limit": "登入裝置數已達上限，已自動釋放最久未使用的登入；若仍無法登入，請至網頁端「安全 - 登入裝置」中登出其他裝置",
+    "captcha_title": "安全驗證",
+    "captcha_refresh": "換一張",
+    "captcha_cancel": "取消",
+    "captcha_failed": "驗證失敗，請重試"
   },
   "task_notify": {
     "completed": "任務已完成",

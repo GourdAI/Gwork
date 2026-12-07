@@ -32,24 +32,32 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { Switch } from '@/components/ui/switch'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 
 import {
   SettingsForm,
-  SettingsSwitchContent,
-  SettingsSwitchItem,
+  SettingsControlGroup,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
 
+export type CaptchaProviderValue = 'close' | 'turnstile' | 'slider'
+
 const botProtectionSchema = z.object({
-  TurnstileCheckEnabled: z.boolean(),
+  CaptchaProvider: z.enum(['close', 'turnstile', 'slider']),
   TurnstileSiteKey: z.string().optional(),
   TurnstileSecretKey: z.string().optional(),
 })
 
-type BotProtectionFormValues = z.infer<typeof botProtectionSchema>
+export type BotProtectionFormValues = z.infer<typeof botProtectionSchema>
 
 type BotProtectionSectionProps = {
   defaultValues: BotProtectionFormValues
@@ -75,23 +83,18 @@ export function BotProtectionSection({
       ([key, value]) =>
         value !== defaultValues[key as keyof BotProtectionFormValues]
     )
-    const turnstileEnableUpdate = updates.find(
-      ([key, value]) => key === 'TurnstileCheckEnabled' && value === true
-    )
-    const orderedUpdates = turnstileEnableUpdate
-      ? [
-          ...updates.filter(([key]) => key !== 'TurnstileCheckEnabled'),
-          turnstileEnableUpdate,
-        ]
-      : updates
-
+    // 密钥/站点键先写，再写 provider：切到 turnstile 时后端要求站点键已存在
+    const orderedUpdates = [
+      ...updates.filter(([key]) => key !== 'CaptchaProvider'),
+      ...updates.filter(([key]) => key === 'CaptchaProvider'),
+    ]
     for (const [key, value] of orderedUpdates) {
       await updateOption.mutateAsync({ key, value: value ?? '' })
     }
   }
 
   return (
-    <SettingsSection title={t('Bot Protection')}>
+    <SettingsSection title={t('Human Verification')}>
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)} autoComplete='off'>
           <SettingsPageFormActions
@@ -100,24 +103,39 @@ export function BotProtectionSection({
           />
           <FormField
             control={form.control}
-            name='TurnstileCheckEnabled'
+            name='CaptchaProvider'
             render={({ field }) => (
-              <SettingsSwitchItem>
-                <SettingsSwitchContent>
-                  <FormLabel>{t('Enable Turnstile')}</FormLabel>
+              <SettingsControlGroup>
+                <div className='space-y-1.5'>
+                  <FormLabel>{t('Verification Method')}</FormLabel>
                   <FormDescription>
                     {t(
-                      'Protect login and registration with Cloudflare Turnstile'
+                      'Protect login, registration, email verification codes and password reset from bots'
                     )}
                   </FormDescription>
-                </SettingsSwitchContent>
-                <FormControl>
-                  <Switch
-                    checked={field.value}
-                    onCheckedChange={field.onChange}
-                  />
-                </FormControl>
-              </SettingsSwitchItem>
+                </div>
+                <Select
+                  value={field.value}
+                  onValueChange={(value) =>
+                    field.onChange(value as CaptchaProviderValue)
+                  }
+                >
+                  <SelectTrigger className='w-full sm:w-64'>
+                    <SelectValue placeholder={t('Select method')} />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      <SelectItem value='slider'>
+                        {t('Slider CAPTCHA (built-in)')}
+                      </SelectItem>
+                      <SelectItem value='turnstile'>
+                        {t('Cloudflare Turnstile')}
+                      </SelectItem>
+                      <SelectItem value='close'>{t('Disabled')}</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </SettingsControlGroup>
             )}
           />
 
@@ -126,7 +144,10 @@ export function BotProtectionSection({
             name='TurnstileSiteKey'
             render={({ field }) => (
               <FormItem>
-                <FormLabel>{t('Site Key')}</FormLabel>
+                <FormLabel>{t('Turnstile Site Key')}</FormLabel>
+                <FormDescription>
+                  {t('Only required when using Cloudflare Turnstile')}
+                </FormDescription>
                 <FormControl>
                   <Input
                     placeholder={t('Your Turnstile site key')}
@@ -144,7 +165,7 @@ export function BotProtectionSection({
             name='TurnstileSecretKey'
             render={({ field }) => (
               <FormItem>
-                <FormLabel>{t('Secret Key')}</FormLabel>
+                <FormLabel>{t('Turnstile Secret Key')}</FormLabel>
                 <FormControl>
                   <Input
                     type='password'

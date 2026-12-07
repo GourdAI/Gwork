@@ -1,35 +1,92 @@
-# 本地 Docker 部署（SQLite 单容器模式）
+# 本地全栈部署（PostgreSQL + Redis），与线上 docker-compose.pg-redis.yml 完全一致。
 #
-# 依据 README「Try locally with Docker」：不设置 SQL_DSN 时后端默认使用
-# SQLite，数据库文件持久化在 ./data 目录，无需 PostgreSQL / Redis。
+# 【历史教训】此文件以前是 SQLite 单容器模式，镜像为上游 calciumion/new-api:latest，
+# 且容器名也叫 gourd-work-admin —— 一旦误执行就会把线上容器顶掉（外网/局域网
+# 全部打不开、且连的是 SQLite 而非 PG）。2026-12-04 已因此发生过一次线上事故。
 #
-# 镜像 calciumion/new-api:latest 已在本机通过镜像加速器预拉并 retag，
-# 请勿执行 `docker compose pull`（直连 Docker Hub 会超时）。
+# 启动：docker compose -f docker-compose.local.yml --env-file .env up -d --build
+# 停止：docker compose -f docker-compose.local.yml --env-file .env down
+# 日志：docker compose -f docker-compose.local.yml --env-file .env logs -f
 #
-# 启动：docker compose -f docker-compose.local.yml up -d
-# 停止：docker compose -f docker-compose.local.yml down
-# 日志：docker compose -f docker-compose.local.yml logs -f
-# 访问：http://localhost:3000 （首次进入完成初始化向导创建管理员）
+# 口令与 GWORK_SESSION_SECRET 全部来自 .env（已 gitignore），无默认值。
+# 与 docker-compose.pg-redis.yml 共用同一套变量与容器名，二者可互换使用。
 
 services:
   gourd-work-admin:
-    image: calciumion/new-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+    image: gourd-work-admin:local
     container_name: gourd-work-admin
     restart: unless-stopped
+    command: --log-dir /app/logs
     ports:
-      - "127.0.0.1:3000:3000"
+      - "${GWORK_BIND_ADDR:-127.0.0.1}:3000:3000"
     volumes:
       - ./data:/data
       - ./logs:/app/logs
     environment:
+      - SQL_DSN=postgresql://root:${GWORK_DB_PASSWORD:?GWORK_DB_PASSWORD must be set (no default dev password)}@postgres:5432/new-api
+      - REDIS_CONN_STRING=redis://:${GWORK_REDIS_PASSWORD:?GWORK_REDIS_PASSWORD must be set (no default dev password)}@redis:6379
       - TZ=Asia/Shanghai
       - ERROR_LOG_ENABLED=true
       - BATCH_UPDATE_ENABLED=true
       - NODE_NAME=gourd-work-admin-local
       - DEFAULT_LANGUAGE=zh-CN
+      - SESSION_COOKIE_SECURE=false
+      # 【必须固定】会话签名密钥。未设置时每次重建容器都会让所有客户端被强制重新登录。
+      - SESSION_SECRET=${GWORK_SESSION_SECRET:?GWORK_SESSION_SECRET must be set and kept stable, otherwise every redeploy logs out all clients}
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    networks:
+      - gourd-net
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:3000/api/status || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 20s
+      start_period: 30s
+
+  redis:
+    image: redis:latest
+    container_name: gourd-work-admin-redis
+    restart: unless-stopped
+    command: ["sh", "-c", "exec redis-server --requirepass \"$${GWORK_REDIS_PASSWORD}\""]
+    environment:
+      - GWORK_REDIS_PASSWORD=${GWORK_REDIS_PASSWORD:?GWORK_REDIS_PASSWORD must be set (no default dev password)}
+    networks:
+      - gourd-net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${GWORK_REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:15
+    container_name: gourd-work-admin-pg
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=root
+      - POSTGRES_PASSWORD=${GWORK_DB_PASSWORD:?GWORK_DB_PASSWORD must be set (no default dev password)}
+      - POSTGRES_DB=new-api
+      - GWORK_DB_PASSWORD=${GWORK_DB_PASSWORD:?GWORK_DB_PASSWORD must be set (no default dev password)}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - gourd-net
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$${GWORK_DB_PASSWORD}\" psql -h 127.0.0.1 -U root -d new-api -c 'select 1' >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pg_data:
+
+networks:
+  gourd-net:
+    driver: bridge

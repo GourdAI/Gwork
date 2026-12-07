@@ -73,6 +73,40 @@ var LinuxDOOAuthEnabled = false
 var WeChatAuthEnabled = false
 var TelegramOAuthEnabled = false
 var TurnstileCheckEnabled = false
+
+// CaptchaProvider 人机校验提供方："" / "close" 关闭，"turnstile" Cloudflare Turnstile，
+// "slider" 自建拼图滑块。TurnstileCheckEnabled 保留为兼容派生值（provider==turnstile）。
+//
+// 【为什么默认必须是 close，不能是 slider】升级路径上的安全边界：
+// 老库没有 CaptchaProvider 这一行 → LoadOptionsFromDatabase 不会覆盖本默认值。
+// 若默认 slider，则所有存量部署升级后【自动变成滑块模式】，同时
+// TurnstileCheckEnabled 被派生为 false —— 原本开着 Turnstile 的站点人机校验
+// 直接被关掉（安全降级），且管理员完全不知情。
+// 默认 close 保持与升级前一致的「不额外拦截」语义，由管理员显式切 slider。
+var CaptchaProvider = CaptchaProviderClose
+
+const (
+	CaptchaProviderClose     = "close"
+	CaptchaProviderTurnstile = "turnstile"
+	CaptchaProviderSlider    = "slider"
+)
+
+// SetCaptchaProvider 归一化并写入 provider，同时同步兼容字段 TurnstileCheckEnabled。
+func SetCaptchaProvider(provider string) {
+	switch provider {
+	case CaptchaProviderClose, CaptchaProviderTurnstile, CaptchaProviderSlider:
+	default:
+		provider = CaptchaProviderClose
+	}
+	CaptchaProvider = provider
+	TurnstileCheckEnabled = provider == CaptchaProviderTurnstile
+}
+
+// SliderCaptchaEnabled 自建拼图滑块是否启用。
+func SliderCaptchaEnabled() bool {
+	return CaptchaProvider == CaptchaProviderSlider
+}
+
 var RegisterEnabled = true
 
 var EmailDomainRestrictionEnabled = false // 是否启用邮箱域名限制

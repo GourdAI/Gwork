@@ -8054,5 +8054,7 @@
     "URLs in the manifest are rewritten to this site automatically; you do not need to edit latest.json.": "清单里的下载地址会自动重写为本站地址，无需手动修改 latest.json。",
     "Bound installers": "已关联的安装包",
     "macOS app.tar.gz (update payload)": "macOS app.tar.gz（更新载荷）"
+    "Slide right to complete verification": "向右滑动完成验证",
+    "Verification failed, please try again": "验证失败，请重试"
   }
 }

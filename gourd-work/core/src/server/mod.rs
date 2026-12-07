@@ -42,6 +42,7 @@ pub mod loop_api;
 pub mod loop_driver;
 pub mod loop_runner;
 pub mod mcp_auth_api;
+pub mod mcp_cli_api;
 pub mod mcp_market_api;
 pub mod mcp_runtime_api;
 pub mod misc_api;
@@ -104,6 +105,9 @@ pub struct AppState {
     pub mcp_auth: Arc<crate::mcp::auth::AuthManager>,
     /// stdio 运行时（uv/Node）代装会话：缺运行时自动按需拉取（零确认，交互可见），跨请求轮询进度。
     pub mcp_runtime: Arc<crate::mcp::runtime::RuntimeInstaller>,
+    /// CLI 形态连接器会话（企微/钉钉/飞书等厂商官方 CLI）：npm 安装 + 扫码授权，
+    /// 跨请求轮询阶段与授权 URL。厂商 CLI 不是 MCP 服务，所以不进 settings.json。
+    pub cli_connectors: Arc<crate::mcp::featured::CliConnectorManager>,
     /// File-change ledger for capturing write/edit operations.
     pub change_ledger: Arc<crate::changes::ChangeLedger>,
     /// Loop scheduler.
@@ -307,13 +311,20 @@ pub async fn serve_with_static(
         Some(workspace.clone()),
     ));
 
+    let mcp_runtime = Arc::new(crate::mcp::runtime::RuntimeInstaller::new());
     let state = Arc::new(AppState {
         settings: RwLock::new(settings),
         session_store: SessionStore::new(),
         registry: Arc::new(registry),
         mcp: mcp.clone(),
         mcp_auth,
-        mcp_runtime: Arc::new(crate::mcp::runtime::RuntimeInstaller::new()),
+        mcp_runtime: Arc::clone(&mcp_runtime),
+        // CLI 连接器必须拿到**同一个**运行时代装器实例：缺 npm 时它要自动
+        // 代装 Node（2026-12-08 用户报障「无 Node 机器上企微/钉钉/飞书点了没结果」
+        // 的真因是这条链路只探测不代装），与 stdio 连接器共用同一套下载会话。
+        cli_connectors: Arc::new(crate::mcp::featured::CliConnectorManager::with_runtime(
+            Arc::clone(&mcp_runtime),
+        )),
         change_ledger: Arc::new(crate::changes::ChangeLedger::new(workspace.clone())),
         loop_scheduler: Arc::new(crate::loop_task::LoopScheduler::new(workspace.clone())),
         queue_manager: Arc::new(crate::queue::QueueManager::new()),
@@ -551,6 +562,12 @@ pub async fn serve_with_static(
         .route("/web/settings/mcp/runtime/check", get(mcp_runtime_api::mcp_runtime_check))
         .route("/web/settings/mcp/runtime/install", post(mcp_runtime_api::mcp_runtime_install))
         .route("/web/settings/mcp/runtime/status", get(mcp_runtime_api::mcp_runtime_status))
+// CLI 形态连接器（厂商官方 CLI + 扫码授权）：不是 MCP 服务，不进 settings.json。
+.route("/web/settings/mcp/cli/list", get(mcp_cli_api::mcp_cli_list))
+.route("/web/settings/mcp/cli/connect", post(mcp_cli_api::mcp_cli_connect))
+.route("/web/settings/mcp/cli/status", get(mcp_cli_api::mcp_cli_status))
+.route("/web/settings/mcp/cli/cancel", post(mcp_cli_api::mcp_cli_cancel))
+.route("/web/settings/mcp/cli/disconnect", post(mcp_cli_api::mcp_cli_disconnect))
         // Connector authorization: browser OAuth (start/status/cancel), static
         // token dialog (token/clear), and one state read for the UI to decide
         // which dialog to show. Credentials never pass through settings.json.

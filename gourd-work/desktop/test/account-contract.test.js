@@ -61,6 +61,80 @@ function stripRustComments(src) {
   return out;
 }
 
+/* ── JS 注释剥离 ───────────────────────────────────────────────────────────
+   【第二轮 codereview 补】原有护栏一律用 `ui.includes(...)` 直接扫全文，而 app-account.js
+   的注释密度极高、且注释里天然会出现被禁字面量（说明「为什么不能这么写」就必须写出
+   那个写法）。变异测试实测：把 renderCaptcha 的缺失面板分支改回 `resolve('')`、把 Esc
+   分支删掉，两条新护栏都因命中注释里的字面量而【假绿】—— 这正是 M1 护栏缺口（Rust 侧
+   已修）在 JS 侧的同一个坑。
+
+   只处理 JS：块注释 + 行注释，且正确跳过字符串/模板/正则字面量里的 // 与 /*。
+   不处理 HTML 注释（ui/css 之外不涉及）。 */
+function stripJsComments(src) {
+  let out = '';
+  let i = 0;
+  let inLine = false;
+  let inBlock = false;
+  let quote = null;       // "'" | '"' | '`'
+  let inRegex = false;
+  let lastSig = '';       // 上一个有效字符，用来判定 / 是除号还是正则起点
+  while (i < src.length) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (inLine) {
+      if (c === '\n') { inLine = false; out += c; }
+      i++; continue;
+    }
+    if (inBlock) {
+      if (c === '*' && n === '/') { inBlock = false; i += 2; } else { i++; }
+      continue;
+    }
+    if (quote !== null) {
+      out += c;
+      if (c === '\\' && n !== undefined) { out += n; i += 2; continue; }
+      if (c === quote) quote = null;
+      i++; continue;
+    }
+    if (inRegex) {
+      out += c;
+      if (c === '\\' && n !== undefined) { out += n; i += 2; continue; }
+      if (c === '/') inRegex = false;
+      i++; continue;
+    }
+    if (c === '/' && n === '/') { inLine = true; i += 2; continue; }
+    if (c === '/' && n === '*') { inBlock = true; i += 2; continue; }
+    if (c === '"' || c === "'" || c === '`') { quote = c; out += c; lastSig = c; i++; continue; }
+    // 正则字面量：前一个有效字符是操作数/收括号时 / 是除号，否则是正则起点。
+    if (c === '/' && lastSig !== '' && !/[)\]}\w$]/.test(lastSig)) { inRegex = true; out += c; i++; continue; }
+    if (!/\s/.test(c)) lastSig = c;
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+test('stripJsComments keeps real code, drops comments that quote forbidden literals', () => {
+  // 自校验：剥离函数若坏了（过度剥离/剥离不尽），下游断言会假绿或误报。
+  const sample = [
+    "/* 说明里故意写着 resolve('') 与 hideModal()，绝不能被当成代码 */",
+    "var a = resolve('');   // 行尾注释里也可能写 hideModal()",
+    "var u = 'https://example.com/x';   // 字符串里的 // 不能当注释",
+    "var t = `a // b ${ resolve('') }`;",
+    "var re = /\\/api\\/x/.test(u);",
+    "var d = 10 / 2;   // 这是除号不是正则",
+  ].join('\n');
+  const s = stripJsComments(sample);
+  // 注释里的字面量必须被剥掉，代码里的必须留下。
+  assert.ok(!s.includes("说明里故意写着"), 'block comments must be stripped');
+  assert.ok(!s.includes('行尾注释里也可能写'), 'trailing line comments must be stripped');
+  assert.ok(s.includes("var a = resolve('');"), 'real code must survive');
+  assert.ok(s.includes("'https://example.com/x'"), 'a // inside a string must not start a comment');
+  assert.ok(s.includes('10 / 2'), 'a division slash must not be treated as a regex start');
+  // 关键：样本里代码与注释各出现一次 resolve('')，剥离后只应剩代码那一次。
+  assert.equal((s.match(/resolve\(''\)/g) || []).length, 2,
+    'exactly the two code occurrences (plain + template) must remain after stripping');
+});
+
 /* 取某个函数/impl 方法体的代码切片（已剥离注释）。找不到时返回 ''。 */
 function rustBody(stripped, startMarker, endMarker) {
   const s = stripped.indexOf(startMarker);
@@ -173,6 +247,9 @@ test('12 locales all carry the same account key set', () => {
     'password_confirm', 'email_required', 'code', 'code_placeholder',
     'send_code', 'code_retry', 'code_sent', 'code_required',
     'email_first', 'password_mismatch',
+    // 人机校验（拼图滑块，后台 captcha_provider=slider）：面板标题/换一张/取消/
+    // 验证失败；unavailable 为 IPC 桥缺方法时的兜底提示。
+    'captcha_title', 'captcha_refresh', 'captcha_cancel', 'captcha_failed',
     // 服务端鉴权错误码 → 文案（app-account.js AUTH_ERROR_KEYS）。这些键经变量
     // 传给 t()，静态扫不到调用点，必须在此显式登记：否则「12 份语言包同时缺该
     // 键」不会被抓到，登录失败就会退回显示裸键名——正是本轮要消灭的现象。
@@ -268,7 +345,7 @@ test('Rust auth module keeps the long-lived session contract', () => {
 test('login/register must parse the response before requiring a session cookie', () => {
   const src = stripRustComments(read('src-tauri/src/auth.rs'));
   // 注意：传入的是**已剥离注释**的源码，结束标记只能用代码，不能用 /// 文档注释。
-  const login = rustBody(src, 'pub async fn login(&self', '\n    pub async fn register(');
+  const login = rustBody(src, 'pub async fn login(', '\n    pub async fn register(');
   const iText = login.indexOf('resp.text()');
   const iParse = login.indexOf('parse_login_response(');
   const iCookie = login.indexOf('let refresh = refresh');
@@ -364,8 +441,293 @@ test('register/login payloads match the admin parameter contract', () => {
   assert.ok(ui.includes('accountCode'), 'register form must render the code input');
   assert.ok(ui.includes('accountPassword2'), 'register form must render the confirm-password input');
   assert.ok(ui.includes("data-act=\"send-code\""), 'send-code button must carry the delegate action');
-  assert.ok(ui.includes('i.authRegister(username, password, email, code)'),
-    'submit must pass email + verification code through the bridge');
+  // 人机校验：登录/注册/发码都必须先经滑块拿 ticket 再提交（后台 captcha_provider=slider）。
+  assert.ok(ui.includes('runCaptcha()'), 'submit/send-code must go through the slider captcha gate');
+  assert.ok(ui.includes('i.authRegister(username, password, email, code, ticket)'),
+    'submit must pass email + verification code + captcha ticket through the bridge');
+  assert.ok(ui.includes('i.authLogin(username, password, ticket)'),
+    'login must pass the captcha ticket through the bridge');
+  assert.ok(ui.includes('i.authSendCode(email, ticket)'),
+    'send-code must pass the captcha ticket through the bridge');
+  assert.ok(src.includes('&captcha_ticket={}'), 'verification code GET must carry captcha_ticket as query');
+  assert.ok(src.includes('fn with_captcha_ticket('), 'login/register must append captcha_ticket as query');
+  // UI 不得静默吞掉取消：runCaptcha 返回 null 时必须回到空闲态而不是继续提交
+  assert.ok(ui.includes('if (ticket === null)'), 'cancelled slider must abort the submission');
+});
+
+/* 【滑块居中护栏】用户报障「开启滑块验证码后，滑块没在空白处居中，下面两个按钮也是」。
+   根因：renderCaptcha 写内联 `display = 'block'`，内联样式压过 .account-captcha
+   的 `display:flex`，flex-direction/align-items/justify-content 全失效，标题、
+   拼图、两个按钮一起塌成「左对齐 + 顶部堆叠」的普通流。
+   护栏锁两条不变量：
+   1) 显示面板只能写 'flex'（或清空内联），绝不允许 'block'；
+   2) CSS 侧 .account-captcha 必须同时具备 display:flex + column + 居中对齐。 */
+test('slider captcha panel must stay a centered flex column', () => {
+  const ui = read('ui/js/app-account.js');
+  const css = read('ui/css/app.css');
+
+  // 显示面板的那一次赋值必须落在 renderCaptcha 里，且值不能是 block。
+  const render = ui.slice(ui.indexOf('function renderCaptcha('), ui.indexOf('function positionTile('));
+  assert.ok(render.length > 0, 'renderCaptcha must exist');
+  const shown = /panel\.style\.display\s*=\s*'([^']*)'/.exec(render);
+  assert.ok(shown, 'renderCaptcha must explicitly set the panel display');
+  assert.notEqual(shown[1], 'block',
+    "showing the captcha panel must not write display:'block' — it overrides display:flex and breaks centering");
+  assert.equal(shown[1], 'flex', "the captcha panel must be shown with display:'flex'");
+
+  // 关闭仍然必须写 none（否则面板永远盖在表单上）。
+  const close = ui.slice(ui.indexOf('function closeCaptcha('), ui.indexOf('function closeCaptcha(') + 400);
+  assert.ok(/panel\.style\.display\s*=\s*'none'/.test(close), 'closeCaptcha must hide the panel with display:none');
+
+  // CSS 侧必须真的提供居中所需的全部声明。
+  const rule = /\.account-captcha\s*\{([^}]*)\}/.exec(css);
+  assert.ok(rule, '.account-captcha rule must exist');
+  const decl = rule[1];
+  for (const need of ['display: flex', 'flex-direction: column', 'align-items: center', 'justify-content: center']) {
+    assert.ok(decl.includes(need), '.account-captcha must keep `' + need + '` for centering, missing in: ' + decl.trim());
+  }
+});
+
+/* 【P0 护栏】滑块面板渲染出的每一个 data-act 都必须在 onAction 里有分支。
+   缺陷形状：renderCaptcha 渲染了 data-act="captcha-refresh" / "captcha-cancel"，
+   但 onAction 的分发表里没有任何 captcha 分支 —— 点击后 delegate → onAction 走完
+   所有 if 都不命中、静默返回，两个按钮都是死的。后果不只是「点了没反应」：
+   注册页点「发送验证码」会置 codeSending=true，滑块弹出后用户既取消不掉也换不了图
+   （onCaptchaRefresh 零调用点），发送按钮永久禁用，只能按 Esc 关掉整个弹框、
+   已填的注册表单全部丢失 —— 注册流程没有无损退出路径。
+   782 个测试全绿却完全没抓到，正是因为旧护栏只锁 display 值、不覆盖「按钮可达」。
+   本护栏做【双向】检查：renderCaptcha 里出现的每个 data-act，onAction 必须有分支；
+   同时 onCaptchaRefresh / onCaptchaCancel 必须真的被 onAction 调用到（否则仍是死代码）。 */
+test('every data-act rendered by the captcha panel is wired in onAction', () => {
+  const ui = read('ui/js/app-account.js');
+
+  const render = ui.slice(ui.indexOf('function renderCaptcha('), ui.indexOf('function positionTile('));
+  assert.ok(render.length > 0, 'renderCaptcha must exist');
+
+  const action = ui.slice(ui.indexOf('function onAction('), ui.indexOf('function onAction(') + 2500);
+  assert.ok(action.length > 0, 'onAction must exist');
+
+  const rendered = new Set();
+  const rx = /data-act="([^"]+)"/g;
+  let m;
+  while ((m = rx.exec(render)) !== null) rendered.add(m[1]);
+  assert.ok(rendered.size > 0, 'renderCaptcha must render at least one data-act button');
+
+  for (const act of rendered) {
+    assert.ok(action.includes("act === '" + act + "'"),
+      'onAction has no branch for captcha button data-act="' + act + '" — the button is dead, ' +
+      'clicking it silently does nothing and can deadlock the register flow (codeSending never resets)');
+  }
+
+  // 光有分支不够：分支必须真的转发到实现，否则仍是死代码。
+  assert.ok(action.includes('onCaptchaRefresh()'),
+    'onAction must call onCaptchaRefresh() — 「换一张」此前零调用点，功能从未实现');
+  assert.ok(action.includes('onCaptchaCancel()'),
+    'onAction must call onCaptchaCancel() — 这是注册流程唯一的无损退出通路');
+});
+
+/* 【P0 护栏】滑块面板必须盖不住关闭按钮。
+   .account-auth 是 position:relative 但 z-index:auto（不创建层叠上下文），关闭按钮与
+   .account-captcha（inset:0 铺满 main 的绝对定位块）因此处在同一层叠上下文里；
+   关闭按钮 z-index 低于面板时，滑块弹出期间用户点不到右上角 X。 */
+test('the account close button must stack above the captcha panel', () => {
+  const css = read('ui/css/app.css');
+  const zOf = (selector) => {
+    const m = new RegExp('\\' + selector + '\\s*\\{([^}]*)\\}').exec(css);
+    assert.ok(m, selector + ' rule must exist');
+    const z = /z-index:\s*(-?\d+)/.exec(m[1]);
+    assert.ok(z, selector + ' must declare an explicit z-index');
+    return Number(z[1]);
+  };
+  const close = zOf('.account-close');
+  const panel = zOf('.account-captcha');
+  assert.ok(close > panel,
+    '.account-close z-index (' + close + ') must be greater than .account-captcha (' + panel +
+    ') — otherwise the panel covers the X and the user is trapped while the slider is up');
+  // 面板必须确实是覆盖在表单之上的绝对定位块（否则上面这条比较失去意义）。
+  assert.ok(/position:\s*absolute/.test(/.account-captcha\s*\{([^}]*)\}/.exec(css)[1]),
+    '.account-captcha must stay position:absolute so the z-index comparison is meaningful');
+});
+
+/* 【P1 护栏】滑块失败提示必须画在面板内部。
+   .account-captcha 是 inset:0 + z-index:3 盖住整个 .account-auth-main，而 modal 的
+   .account-hint 节点在 DOM 里位于面板之后 —— 写进 modal hint 的失败提示会被面板
+   自己盖住，用户完全看不到「验证失败」，只能看到图片悄悄换了一张。 */
+test('captcha failure hint must be written inside the panel, not the covered modal hint', () => {
+  const ui = read('ui/js/app-account.js');
+  const finish = ui.slice(ui.indexOf('function finishCaptcha('), ui.indexOf('function closeCaptcha('));
+  assert.ok(finish.length > 0, 'finishCaptcha must exist');
+  // 失败分支必须走面板内提示，且不得再写被遮住的 modal hint。
+  assert.ok(finish.includes('setCaptchaHint('),
+    'verify failure must surface through the in-panel hint (setCaptchaHint), not the covered modal hint');
+  assert.ok(!/setHint\(\s*'modal'/.test(finish),
+    "finishCaptcha must not write setHint('modal', ...) — .account-captcha covers that node, the user never sees it");
+  // 面板内部必须真的存在那个 hint 节点，且 CSS 有对应样式。
+  assert.ok(ui.includes('id="accountCaptchaHint"'), 'the panel must render its own hint node');
+  assert.ok(read('ui/css/app.css').includes('.account-captcha-hint'),
+    '.account-captcha-hint must be styled');
+});
+
+/* 【P1 护栏·第二轮 codereview 补】异步回调必须先校验「这一轮还活着」再动面板/resolve。
+   缺陷形状：finishCaptcha 的失败分支【无条件】loadCaptcha(i, resolve)。用户在 verify
+   在途期间点「取消」→ onCaptchaCancel 置空 pending、closeCaptcha、resolve(null)，调用方
+   复位 busy/codeSending；随后在途 verify 失败 → 面板重新弹出，而 resolve 落在一个早已
+   settle 的 Promise 上被静默丢弃 —— 用户看到「拖对了却毫无反应，登录永远不推进」。
+   护栏锁：challenge/verify 两个回调与提交前都必须比对 captchaPending === round。 */
+test('captcha async callbacks must verify the round is still current', () => {
+  const ui = read('ui/js/app-account.js');
+
+  // loadCaptcha 必须开一个带轮次令牌的 round，并在两个回调入口都做比对。
+  const load = ui.slice(ui.indexOf('function loadCaptcha('), ui.indexOf('function renderCaptcha('));
+  assert.ok(load.length > 0, 'loadCaptcha must exist');
+  assert.ok(/var round = \{[^}]*verifying/.test(load),
+    'loadCaptcha must mint a round token carrying a verifying flag');
+  const guards = (load.match(/if \(captchaPending !== round\) return;/g) || []).length;
+  assert.ok(guards >= 2,
+    'both the challenge success and failure callbacks must bail when captchaPending !== round (saw ' + guards + ')');
+
+  // finishCaptcha 的提交前与两个回调分支都必须守卫，且失败分支不得再无条件重取。
+  const finish = ui.slice(ui.indexOf('function finishCaptcha('), ui.indexOf('function closeCaptcha('));
+  assert.ok(finish.length > 0, 'finishCaptcha must exist');
+  const finishGuards = (finish.match(/if \(captchaPending !== round\) return;/g) || []).length;
+  assert.ok(finishGuards >= 3,
+    'finishCaptcha must guard before submitting and in both verify callbacks (saw ' + finishGuards + ')');
+  assert.ok(finish.includes('round.resolve(ticket'),
+    'the success branch must resolve through the round token, never a captured resolve');
+
+  // 校验在途时「换一张」必须被拒（并发挑战会互相覆盖 pending）；「取消」必须始终可用。
+  const refresh = ui.slice(ui.indexOf('function onCaptchaRefresh('), ui.indexOf('function onCaptchaCancel('));
+  assert.ok(/if \(p\.verifying\) return;/.test(refresh),
+    'onCaptchaRefresh must refuse while a verify is in flight — two concurrent challenges clobber captchaPending');
+  const busy = ui.slice(ui.indexOf('function setCaptchaBusy('), ui.indexOf('function loadCaptcha('));
+  assert.ok(busy.includes('accountCaptchaRefresh'),
+    'setCaptchaBusy must only disable 「换一张」 — disabling 「取消」 would trap the user during a verify round-trip');
+  assert.ok(!/querySelectorAll\('\.account-captcha-btn'\)/.test(busy),
+    'setCaptchaBusy must not disable every panel button: 「取消」 is the register flow\'s only lossless exit');
+});
+
+/* 【P2 护栏】面板缺失时绝不能 resolve('')。空 ticket 在调用方语义是「本轮不需要滑块」，
+   会带着它去打后端；同时必须清掉 pending，否则下一轮失败回调会拿已 settle 的 round 继续跑。 */
+test('a missing captcha panel must abort, never resolve an empty ticket', () => {
+  // 必须剥注释：renderCaptcha 的说明注释里就写着 resolve('')，直接扫全文会假绿。
+  const ui = stripJsComments(read('ui/js/app-account.js'));
+  const render = ui.slice(ui.indexOf('function renderCaptcha('), ui.indexOf('function positionTile('));
+  assert.ok(render.length > 0, 'renderCaptcha must exist');
+  const missing = /if \(!panel\) \{([\s\S]*?)\n        \}/.exec(render);
+  assert.ok(missing, 'renderCaptcha must handle a missing panel node');
+  assert.ok(missing[1].includes('round.resolve(null)'),
+    'a missing panel must resolve(null) to abort — resolve(\'\') means "no captcha needed" and would hit the backend with an empty ticket');
+  assert.ok(!/resolve\(''\)/.test(missing[1]),
+    'renderCaptcha must never resolve an empty ticket on the missing-panel path');
+  assert.ok(missing[1].includes('captchaPending = null'),
+    'the missing-panel path must clear captchaPending, or a later failure callback runs on an already-settled round');
+});
+
+/* 【P2 护栏】轨道是 width:100% + max-width:300px，窗口缩放会改它的实际宽度。
+   旧实现只在渲染那一刻量一次 scale → 提交时按旧比值换算（与移动端已修的 stale scale
+   同源缺陷）。必须重测，且换图重渲染时摘掉上一轮的回调（否则每换一张图泄漏一个握着
+   DOM 的闭包）。
+   【实现约束】面板必须复用文件末尾那个既有的全局 resize 监听（弹层定位 +
+   syncThemeWrap），自己【不得】addEventListener：account-entry-behavior 的护栏用
+   indexOf("window.addEventListener('resize'") 取「第一个」resize 监听来校验
+   syncThemeWrap，在这里新增一个会把它的取样截到本面板的监听上而误报。 */
+test('the captcha scale must be re-measured on resize and its hook cleaned up', () => {
+  const ui = stripJsComments(read('ui/js/app-account.js'));
+  const render = ui.slice(ui.indexOf('function renderCaptcha('), ui.indexOf('function positionTile('));
+  assert.ok(render.length > 0, 'renderCaptcha must exist');
+  assert.ok(/state\.onResize = function/.test(render) && /captchaResizeHooks\.push\(state\.onResize\)/.test(render),
+    'the panel must register a resize hook that re-measures the track, otherwise a stale scale skews the submitted coordinates');
+  assert.ok(!/addEventListener\('resize'/.test(render),
+    'renderCaptcha must NOT register its own resize listener — it would shadow the first-listener sampling that account-entry-behavior uses to verify syncThemeWrap');
+  assert.ok(/captchaResizeHooks\.splice\(captchaResizeHooks\.indexOf\(panel\.__onResize\), 1\)/.test(render),
+    'a re-render must detach the previous round\'s hook (each one holds a closure over the old challenge + DOM)');
+  const close = ui.slice(ui.indexOf('function closeCaptcha('), ui.indexOf('function closeCaptcha(') + 900);
+  assert.ok(/captchaResizeHooks\.splice\(at, 1\)/.test(close) && /panel\.__onResize = null/.test(close),
+    'closeCaptcha must detach the resize hook too, or it leaks past the panel lifetime');
+  // 既有全局监听必须真的遍历调用登记表，否则上面这些登记全是死代码。
+  const globalResize = ui.slice(ui.indexOf("window.addEventListener('resize'"));
+  assert.ok(/captchaResizeHooks\[r\]\(\)/.test(globalResize.slice(0, 900)),
+    'the existing global resize listener must drain captchaResizeHooks, otherwise the registered hooks never run');
+  // 弹层自身的定位/换行重测不能被这次改动挤掉。
+  assert.ok(/syncThemeWrap\(\)/.test(globalResize.slice(0, 900)),
+    'the global resize listener must still re-measure the popover wrap state');
+});
+
+/* 【P2 护栏】滑块面板是模态层，Esc 必须【只取消滑块】。
+   旧实现直接 hideModal()，用户已填的用户名/密码/邮箱/验证码全部丢失 —— 面板上明明有
+   「取消」按钮，Esc 却比它更暴力。 */
+test('Escape must cancel only the captcha while it is up', () => {
+  // 必须剥注释：Esc 分支的说明注释里就写着 hideModal()，直接扫全文会假绿。
+  const ui = stripJsComments(read('ui/js/app-account.js'));
+  const keydown = /document\.addEventListener\('keydown', function \(e\) \{([\s\S]*?)\n        \}\);/.exec(ui);
+  assert.ok(keydown, 'the Escape handler must exist');
+  assert.ok(/if \(captchaPending\) \{ onCaptchaCancel\(\); return; \}/.test(keydown[1]),
+    'Escape must cancel the captcha first — hideModal() would throw away the whole filled-in form');
+  assert.ok(keydown[1].indexOf('onCaptchaCancel') < keydown[1].indexOf('hideModal()'),
+    'the captcha branch must be checked before hideModal(), otherwise the form is destroyed while the slider is up');
+});
+
+/* 【P2 护栏】面板盖住表单期间，底下的表单/提示/提交按钮必须从焦点序与读屏树里摘掉，
+   否则 Tab 仍能聚焦到被遮住的输入框、读屏会念出用户看不见的控件；失败提示是异步出现的，
+   必须有 aria-live 才会被播报。 */
+test('the form is inert while the captcha covers it, and the hint is announced', () => {
+  const ui = read('ui/js/app-account.js');
+  const inert = ui.slice(ui.indexOf('function setFormInert('), ui.indexOf('function setCaptchaBusy('));
+  assert.ok(inert.length > 0, 'setFormInert must exist');
+  for (const id of ['accountForm', 'accountSubmit']) {
+    assert.ok(inert.includes("'" + id + "'"), 'setFormInert must cover #' + id);
+  }
+  assert.ok(/setAttribute\('inert', ''\)/.test(inert) && /removeAttribute\('inert'\)/.test(inert),
+    'the form must be marked inert while covered and restored afterwards');
+  assert.ok(/setAttribute\('aria-hidden', 'true'\)/.test(inert),
+    'aria-hidden is needed alongside inert for screen readers that ignore inert');
+  const render = ui.slice(ui.indexOf('function renderCaptcha('), ui.indexOf('function positionTile('));
+  assert.ok(/setFormInert\(true\)/.test(render), 'renderCaptcha must make the covered form inert');
+  const close = ui.slice(ui.indexOf('function closeCaptcha('), ui.indexOf('function closeCaptcha(') + 900);
+  assert.ok(/setFormInert\(false\)/.test(close), 'closeCaptcha must restore the form');
+  assert.ok(/id="accountCaptchaHint"[^>]*role="status"[^>]*aria-live="polite"/.test(render),
+    'the in-panel hint appears asynchronously, so it needs role=status + aria-live=polite to be announced');
+});
+
+/* 【人机校验护栏】后台 /api/status 的 captcha_provider 必须显式解析：
+   - 缺字段（旧后台）→ "close"（不弹滑块），但 email_verification 缺字段仍判探测失败；
+   - 只有 "slider" 原样保留，turnstile/未知 → "close"（桌面端无法嵌入 Turnstile SDK）。
+   注册响应附带的「注册即登录」ticket 必须显式解析，缺字段 → 空串（由后台决定是否放行）。 */
+test('captcha provider and post-register ticket are parsed explicitly', () => {
+  const src = stripRustComments(read('src-tauri/src/auth.rs'));
+  const probe = rustBody(src, 'fn parse_status_config(', '\n#[derive(Debug, Clone, Default, Deserialize, PartialEq)]');
+  assert.ok(probe.includes('.map(normalize_captcha_provider)'), 'captcha_provider must be normalized, never passed raw');
+  assert.ok(probe.includes('.unwrap_or_else(|| "close".to_string())'),
+    'a missing captcha_provider must default to close (old admin), not fail the whole probe');
+  const norm = rustBody(src, 'fn normalize_captcha_provider(', '\n}');
+  assert.ok(norm.includes('"slider" => "slider".to_string()'), 'only slider is kept verbatim');
+  assert.ok(norm.includes('_ => "close".to_string()'), 'turnstile/unknown must degrade to close on desktop');
+  assert.ok(src.includes('pub fn slider_captcha_required(cfg: &AuthConfig) -> bool'),
+    'the UI gate must be an explicit pure predicate');
+  const ticket = rustBody(src, 'fn register_login_ticket(', '\n    }');
+  assert.ok(ticket.includes('v.get("captcha_ticket")'), 'post-register ticket must be read from the register response');
+  assert.ok(ticket.includes('.unwrap_or_default()'), 'a missing post-register ticket must be empty, never invented');
+  // 挑战/校验接口必须显式 success:true（不能把 200 的错误 JSON 当成功）
+  for (const fn of ['pub async fn captcha_challenge(', 'pub async fn captcha_verify(']) {
+    const body = rustBody(src, fn, '\n    }\n}');
+    assert.ok(body.includes('!= Some(true)'), fn + ' must require explicit success:true');
+  }
+  assert.ok(src.includes('"{}/api/captcha/slider"'), 'challenge endpoint must match admin router');
+  assert.ok(src.includes('"{}/api/captcha/slider/verify"'), 'verify endpoint must match admin router');
+
+  // 【回归锁】挑战 GET 必须有有限重试。线上 nginx 间歇性 reset 连接（实测 13 次里 4 次，
+  // 连 1.4KB 的 /api/status 也会中），零重试会让约三成登录直接报
+  // `error sending request for url (.../api/captcha/slider)`。
+  // 只允许重试「传输层失败」：拿到 HTTP 响应后的业务失败（限流/未启用）必须如实上报，
+  // 否则限流会被重试放大、错误被掩盖。
+  assert.ok(src.includes('CAPTCHA_CHALLENGE_ATTEMPTS'), 'challenge GET must declare a bounded retry count');
+  const challenge = rustBody(src, 'pub async fn captcha_challenge(', '\n    }\n}');
+  assert.ok(/for attempt in 0\.\.CAPTCHA_CHALLENGE_ATTEMPTS/.test(challenge),
+    'challenge GET must retry within the bounded attempt budget');
+  assert.ok(challenge.includes('continue;'),
+    'transport failures must continue to the next attempt');
+  assert.ok(challenge.includes('return Err(if msg.is_empty()'),
+    'business failures (rate limit / disabled) must be reported, never retried');
 });
 
 /* 【codereview 修复：M5 护栏缺口】
@@ -410,7 +772,7 @@ test('login encryption probe must never silently fall back to plaintext', () => 
     'HTTP 200 + success:false must be treated as a failure, not as "encryption off"');
 
   // login() 对「无法判定」只能报错退出。结束标记用剥离注释后的真实代码。
-  const login = rustBody(src, 'pub async fn login(&self', '\n    pub async fn register(');
+  const login = rustBody(src, 'pub async fn login(', '\n    pub async fn register(');
   assert.ok(login.includes('LoginEncryption::Unavailable(reason) =>'),
     'login() must handle the Unavailable arm explicitly');
   assert.ok(login.includes('return Err(format!('),

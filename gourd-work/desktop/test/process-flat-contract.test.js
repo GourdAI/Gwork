@@ -15,13 +15,12 @@
  *     `.msg-row.assistant ... .agent-card` 规则里加回灰底/竖条，84 项测试全绿
  *     SURVIVED。带 !important 的展开态覆盖（.turn-compact-open / .agent-live）
  *     恰是「报错摊开 → 卡片态回潮」的第二条路径，必须被覆盖。
- *  ② JS 接线【双镜像】：compactBubble 的 !decision（失败/无正文轮）分支不得调用
+ *  ② JS 接线【唯一源】：compactBubble 的 !decision（失败/无正文轮）分支不得调用
  *     revealAll —— 那是「报错后折叠变默认展开」的直接根因；revealAll 仅保留为导出
- *     API。desktop 与 java static 两份 app-turn-display.js 逐字一致（HEAD 本一致）。
+ *     API。（2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源，原「desktop 与 java static 两份逐字一致」契约随之废止。）
  *  ③ 过程行卡体分隔线：.tool-card-body / .thinking-block-body 不得有 border-top。
  *
- * 四份 app.css 副本中只钉【两份权威镜像】（desktop 与 java static），tauri/target 副本
- * 是构建期产物（prepare-ui.js 明确 static/ 为唯一源），既有口径不作第三份 required。
+ * app.css 只钉 desktop/ui 这一唯一源（原 java static / tauri / target 副本均已随旧壳删除）。
  */
 'use strict';
 const test = require('node:test');
@@ -30,13 +29,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：两个副本数组收敛为单源。
 const CSS_FILES = [
-    path.join(__dirname, '..', 'ui', 'css', 'app.css'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+    path.join(__dirname, '..', 'ui', 'css', 'app.css')
 ];
 const DISPLAY_JS = [
-    path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'),
-    path.join(ROOT, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-turn-display.js')
+    path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js')
 ];
 
 const BASE_CLASS = /\.(tool-card|thinking-block|agent-card|tool-batch-group)(?![\w-])/;
@@ -63,14 +61,7 @@ function isCardResidue(v) {
 /* 剥块注释，避免注释里的历史声明 / 说明文字被当成规则体或选择器。 */
 function stripComments(css) { return css.replace(/\/\*[\s\S]*?\*\//g, ''); }
 
-test('① 两份权威镜像 CSS 逐字一致（单侧修复会被同步冲掉）', () => {
-    const a = fs.readFileSync(CSS_FILES[0], 'utf8');
-    const b = fs.readFileSync(CSS_FILES[1], 'utf8');
-    assert.equal(a, b, 'desktop 与 java static 的 app.css 必须逐字一致');
-    const ja = fs.readFileSync(DISPLAY_JS[0], 'utf8');
-    const jb = fs.readFileSync(DISPLAY_JS[1], 'utf8');
-    assert.equal(ja, jb, 'desktop 与 java static 的 app-turn-display.js 必须逐字一致');
-});
+/* ①「两份权威镜像逐字一致」契约随 gourdai-java 删除而废止（单源无另一侧可比）。 */
 
 test('② 全选择器扫描：过程行四基类不得有任何卡片残料（含带前缀 / !important 覆盖）', () => {
     for (const f of CSS_FILES) {

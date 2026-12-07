@@ -1,4 +1,4 @@
-<template>
+﻿<template>
 	<view class="app-md-text">
 		<!-- 全平台统一：自研纯 UTS 解析（utils/markdown-parse.uts）→ 块级 HTML →
 			 内联样式管道（utils/markdown-html.ts）→ rich-text。
@@ -50,16 +50,55 @@
 				 1500px+；cell 加 max-width 在格内折行（PC 同为格内折行）。
 				 表头底色/加粗、单元格 1px 边框 + 7/12 内距 + 13px 字号，对齐 PC
 				 .md-content table/th/td（app.css）。 -->
+			<!-- 【2026-12-05 用户报障「运行态结束后折叠没内容、只剩线条」· 真因】
+				 截图里的「线条」是本块表格的 1px 边框（原生 view 画的几何正常），丢的是
+				 【格内文字】：单元格 rich-text 漏了 mode="native"——官方文档 mode 默认是
+				 "web"（每格一个 web-view），正文其余三处 rich-text 都写了 native，唯独
+				 表格格漏了，内容渲染不出来，只剩原生 view 画的边框线。
+				 对策：① 表格 rich-text 补 mode="native"；② 纯文本格改原生 <text>（零
+				 rich-text 实例，绝大多数格都是纯文本）。
+				 【codereview · 撤回「显式窗高」】首版还给滚动窗加了「按行数估算 + 实测放大」
+				 的显式高度，官方文档原文核实后确认这是【缺陷而非修复】：「如未给 scroll-view
+				 设置高度，那么其高度默认与子内容相同」——不设高度时窗高恰等于表体高度，
+				 正是我们要的；显式给定反而引入三处回归：① 估算封顶 420px 会裁掉超长表；
+				 ② 实测落地前的首帧必裁底部行；③ 量高依赖 uni.getElementById（页面级查找），
+				 而一个会话几十条 AI 消息各是一个 app-md-text 实例，裸 id 必然撞名量到别人的
+				 表格。故整体删除量高机制，窗高交回引擎默认（= 表体高度）。 -->
+			<!-- 【2026-12-06 真机像素取证 · 表格改回行主序】
+				 截图取证：同一逻辑行的三格顶边【不在一条线上】（列 0 文字带 y=252-262，
+				 列 1/列 2 在 y=240-251），后续行全部错位、横线画不齐。
+				 真因：列主序（每列一个 column 容器、格靠 stretch 对齐）只保证列宽一致，
+				 却让每列独立纵向堆叠——行高由该列内容决定，行高一致性被彻底破坏。
+				 原生没有 table 布局，正确的取舍是【行主序 + 列宽算死】：
+				 - 行主序（每行一个 row 容器，align-items 默认 stretch）→ 同行各格等高，
+				   基线天然在一条线上（行高一致由 flex cross 轴 stretch 保证）；
+				 - 列宽一致改由 mdTableWidths 给每格显式 width + flex-shrink:0 保证
+				   （不再依赖 stretch 猜；不给 flex-grow：UCSS flex-basis 默认 none，grow 拿不到余量）；
+				 - 总宽超出视窗时溢出给横向 scroll-view 横滑，而不是把格压成竖排。 -->
 			<scroll-view v-else-if="seg.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"
 				:show-scrollbar="false">
-				<!-- 行主序数据 → 列主序投影（tableCols memo），模板逐列渲染 -->
 				<view class="app-md-text__table">
-					<view v-for="(col, ci) in tableCols(seg.rows)" :key="seg.key + '-col' + ci.toString()"
-						class="app-md-text__tcol">
-						<view v-for="(cell, ri) in col" :key="seg.key + '-c' + ri.toString() + '-' + ci.toString()"
-							class="app-md-text__tcell" :class="ri === 0 ? 'app-md-text__tcell--head' : ''">
-							<rich-text class="app-md-text__tcell-rich" :style="cellRichStyle + cellStyle(cell)"
-								:nodes="cellHtml(cell, ri === 0)" :user-select="true" @itemclick="onItemClick"></rich-text>
+					<view v-for="(row, ri) in seg.rows" :key="seg.key + '-r' + ri.toString()"
+						class="app-md-text__trow">
+						<view v-for="(cell, ci) in row.cells" :key="seg.key + '-c' + ri.toString() + '-' + ci.toString()"
+							class="app-md-text__tcell" :class="ri === 0 ? 'app-md-text__tcell--head' : ''"
+							:style="tableColStyle(seg.rows, ci)">
+							<!-- 纯文本格：原生 text 直出（不建 rich-text，零 web-view）。
+								 【codereview 自审 · 撤回】text-align 必须挂在【文字节点】上，不能挂
+								 单元格 view：UCSS 样式不继承（父 view 的 text-align 不会传给子 text/
+								 rich-text，AGENTS.md 9.2 明令逐个显式声明），本轮一度把它移到 view
+								 上导致右对齐/居中失效，已改回。列宽（tableColStyle）才属于 view。 -->
+							<text v-if="mdCellPlain(cell.html)" class="app-md-text__tcell-text"
+								:class="ri === 0 ? 'app-md-text__tcell-text--head' : ''"
+								:style="cellTextStyle + cellStyle(cell)">{{ mdCellText(cell.html) }}</text>
+							<!-- 含标签格：rich-text 必须 mode="native"（默认 web 渲染不出内容）。
+								 【codereview 缺陷 ②】此处【不得】挂 :user-select="true"：官方属性表
+								 写明 user-select「该属性会使节点显示为 block」——纯文本格是 inline
+								 text、本格被强制 block 化，同列两种格的盒模型不一致（列宽由最宽格
+								 决定，block/inline 混排会让列宽与折行基准漂移）。格内长按复制本就
+								 不可靠（原生选区跨格），保持与 text 格同一几何口径。 -->
+							<rich-text v-else class="app-md-text__tcell-rich" :style="cellRichStyle + cellStyle(cell)"
+								:nodes="cellHtml(cell, ri === 0)" mode="native" @itemclick="onItemClick"></rich-text>
 						</view>
 					</view>
 				</view>
@@ -111,7 +150,7 @@
 <script setup lang="ts">
 	import { computed, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
-	import { prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols } from '@/utils/markdown-html.ts'
+	import { prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdCellPlain, mdCellText } from '@/utils/markdown-html.ts'
 	import type { MdPart, MdTableRow, MdTableCell } from '@/utils/markdown-html.ts'
 	import { isHtmlPreviewable, mdCodeLang, HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
 	import { parseMarkdownBlocks } from '@/utils/markdown-parse.uts'
@@ -270,9 +309,13 @@
 	/** 表格单元格内容 → 带样式 HTML（渲染期调用）。
 	 *  流式尾块每帧重渲染会反复求值：以「语义 HTML + 主题 + 表头位」为键做有界 memo
 	 *  （同一表格相邻帧大部分单元格不变，命中率高；跨主题自动失效）。
-	 *  【codereview 缺陷 C】表头加粗：rich-text 不继承外层 view 的 font-weight（与
-	 *  color 同理，此前写在 __tcell--head 上是空操作）——表头格直接包一层
-	 *  <span style="font-weight:600">（PC .md-content th font-weight:600）。 */
+	 *  【codereview 缺陷 C · 表头加粗】rich-text 不继承外层 view 的 font-weight（与
+	 *  color 同理，此前写在 __tcell--head 上是空操作）。
+	 *  【codereview 缺陷 ① · 2026-12-05 二次修复】上一版改用
+	 *  `<span style="font-weight:600">` —— 但官方文档「支持的HTML标签和属性」里 span 的
+	 *  样式白名单只有 color / background-color / text-decoration，【font-weight 不在其中】，
+	 *  内联写上去同样被引擎丢弃，表头仍然不加粗。改为包一层 `<strong>`：strong 是官方
+	 *  明确支持的标签（走引擎内置加粗），且不受样式白名单限制。 */
 	type CellCacheEntry = { src: string; dark: boolean; head: boolean; html: string }
 	let cellCache: CellCacheEntry[] = []
 	const CELL_CACHE_MAX: number = 256
@@ -282,7 +325,7 @@
 			if (c.src === cell.html && c.dark === isDark.value && c.head === head) return c.html
 		}
 		const styled: string = prepareMdHtml(cell.html, isDark.value)
-		const out: string = head ? '<span style="font-weight:600;">' + styled + '</span>' : styled
+		const out: string = head ? '<strong>' + styled + '</strong>' : styled
 		if (cellCache.length >= CELL_CACHE_MAX) cellCache = []
 		cellCache.push({ src: cell.html, dark: isDark.value, head: head, html: out } as CellCacheEntry)
 		return out
@@ -294,16 +337,35 @@
 		return cell.align.length > 0 ? 'text-align:' + cell.align + ';' : ''
 	}
 
-	/** 行主序 → 列主序投影的 memo（流式尾块每帧重渲染，rows 引用随 stable 缓存
-	 *  稳定不变时直接命中；单槽即可——同一时刻只有一个表格在流式增长）。 */
-	let colsMemoRef: MdTableRow[] | null = null
-	let colsMemo: MdTableCell[][] = []
-	function tableCols(rows: MdTableRow[]): MdTableCell[][] {
-		if (colsMemoRef === rows) return colsMemo
-		colsMemo = mdTableCols(rows)
-		colsMemoRef = rows
-		return colsMemo
+	/** 表格第 ci 列的固定宽度样式（行主序渲染的列宽唯一来源）。
+	 *  【2026-12-06】列宽一致性不再依赖 column 容器的 stretch（列主序已撤销），
+	 *  改由 mdTableWidths 纯函数算死：同一列的每一格都拿到同一份 width/grow/shrink，
+	 *  跨行必然等宽；行高一致则由 row 容器的 cross 轴 stretch 保证。
+	 *  单槽 memo：rows 引用随 stable 缓存稳定不变时直接命中（同一时刻只有一个表格在流式增长）。
+	 *  【codereview 自审缺陷】列号越界（不规则行多于表头 / 空表）时必须给兜底而不是空串：
+	 *  空串意味着该格既无 width 也无 flex-shrink:0，会被 flex 压扁成竖排折行。 */
+	let widthsMemoRef: MdTableRow[] | null = null
+	let widthsMemo: string[] = []
+	function tableColStyle(rows: MdTableRow[], ci: number): string {
+		if (widthsMemoRef !== rows) {
+			widthsMemo = mdTableWidths(rows)
+			widthsMemoRef = rows
+		}
+		if (ci < widthsMemo.length) return widthsMemo[ci]
+		return 'width:56px;flex-shrink:0;'
 	}
+
+	/* 【codereview · 删除「表格量高 + 显式窗高」整块】
+	   上一轮为「线框被撑满一屏」加了显式窗高（行数估算 + uni.getElementById 实测放大）。
+	   官方 scroll-view 文档「App 平台通用注意事项」原文核实：「如未给 scroll-view 设置
+	   高度，那么其高度默认与子内容相同」——不设高度时窗高恰等于表体高度，正是我们要的；
+	   显式给定反而是【缺陷源】：
+	   ① 估算封顶 420px → 超长表格底部行被永久裁掉（横向 scroll-view 竖向不滚，裁掉即看不见）；
+	   ② 实测在 nextTick/60ms 之后才落地 → 首帧必裁底部行；
+	   ③ 量高依赖 uni.getElementById（【页面级】查找），而一个会话几十条 AI 消息各是一个
+	      app-md-text 实例，裸 'mdtb-md-0' 必然撞名 → 量到别人的表格，窗高写成别人的高度；
+	   ④ 签名只含 key+行数，漏「格内文字变长」→ 流式涨字不重量 → 窗高停在旧值 → 裁行。
+	   删干净最稳：窗高交回引擎默认（= 表体高度），四个缺陷一并归零。 */
 
 	function onItemClick(e: UniRichTextItemClickEvent): void {
 		const href = e.detail.href
@@ -331,9 +393,12 @@
 	// 表格单元格字阶（PC .md-content table font-size:13px）。
 	// 【codereview 缺陷 C】首版复用 richStyle（14px/24px）把 CSS 里的 13px 盖掉了——
 	// 内联 style 优先级高于 class，字号必须在专用的内联 style 里给。
+	// 【codereview 缺陷 4】纯文本格（原生 text）与 rich-text 格原本各留一份同值定义，
+	// 改一处漏一处就会让同列混排的两种格字阶参差——合并为单一来源，两条路径共用。
 	const cellRichStyle: ComputedRef<string> = computed<string>((): string => {
 		return 'font-size:13px;line-height:20px;color:' + (isDark.value ? '#e8eaed' : '#1f2328') + ';'
 	})
+	const cellTextStyle: ComputedRef<string> = cellRichStyle
 </script>
 
 <style lang="scss">
@@ -435,10 +500,14 @@
 			flex-direction: row;
 		}
 
-		/* 表体：row 方向按列并排（每列一个 column 容器）；宽度由内容撑开超过视窗即横滑。
+		/* 表体：column 方向按行堆叠（每行一个 row 容器，行内按列并排）。
+		   【codereview 自审】width:100% 必须在此给：列宽由 mdTableWidths 算死且 UCSS 的
+		   flex-basis 默认是 none（flex-grow 拿不到余量），表体若不铺满，窄表会缩在左侧
+		   留出右侧空白（PC .md-content table 是 width:100%）。总宽超出时仍溢出给横滑。
 		   外框 top/left 由表体画（单元格只画 right/bottom → 类 border-collapse，1px 不叠）。 */
 		&__table {
-			flex-direction: row;
+			width: 100%;
+			flex-direction: column;
 			border-top-width: 1px;
 			border-top-style: solid;
 			border-top-color: var(--color-border);
@@ -447,22 +516,23 @@
 			border-left-color: var(--color-border);
 		}
 
-		/* 列容器（codereview 缺陷 A）：column 方向，子单元格 cross 轴（水平）默认
-		   align-items:stretch → 该列所有格拉齐到最宽格的宽度 = table 列宽。 */
-		&__tcol {
-			flex-direction: column;
-			flex-shrink: 0;
+		/* 行容器（2026-12-06 真机像素取证后由列主序改回行主序）：row 方向按列并排，
+		   子单元格 cross 轴（纵向）默认 align-items:stretch → 同行各格等高，
+		   文字基线落在同一条线上（列主序会让每列独立堆叠，行高由该列内容决定而错位）。
+		   列宽一致性由 tableColStyle 显式 width 保证，不依赖此处的 stretch。 */
+		&__trow {
+			flex-direction: row;
+			align-items: stretch;
 		}
 
 		/* 单元格：1px 边框 + 7/12 内距（PC th/td border:1px solid var(--border-color);
 		   padding:7px 12px）。border-collapse 在原生不可用，相邻格边框会叠成 2px——
 		   用 border-right/bottom 单边 + 表体容器画 top/left（类 collapse）。
-		   【codereview 缺陷 B】max-width 封顶长句格（约 60% 屏宽），在格内折行而不是
-		   把表格拉成千像素；列内其余格随 stretch 对齐。
+		   【2026-12-06】列宽改由 tableColStyle 内联给（width + flex-shrink:0），
+		   此处【不再】写 max-width / flex-shrink（上限已含在内联 width 里，shrink 也已内联；
+		   在 class 里重复声明会与内联值打架，改一处漏一处）。
 		   UCSS 纪律：border/padding 拆单边；色走主题变量。 */
 		&__tcell {
-			flex-shrink: 0;
-			max-width: 240px;
 			border-right-width: 1px;
 			border-right-style: solid;
 			border-right-color: var(--color-border);
@@ -477,9 +547,36 @@
 
 		/* 表头行：底色 var(--bg-hover)（PC .md-content th background）。
 		   加粗不在此处给：格内文字由 rich-text 排版，不继承外层 view 的 font-weight
-		   （codereview 缺陷 C）——由 cellHtml 在 HTML 里包 <span style="font-weight:600">。 */
+		   （codereview 缺陷 C）——由 cellHtml 在 HTML 里包 <strong>（codereview 缺陷 ①：
+		   span 的内联 font-weight 不在引擎样式白名单内，同样无效，<strong> 才受支持）。 */
 		&__tcell--head {
 			background-color: var(--color-bg-hover);
+		}
+
+		/* 纯文本单元格文字（2026-12-05：表格格不再一律 rich-text——rich-text mode 默认
+		   是 web（web-view），漏写 mode="native" 时格内内容渲染不出来，只剩边框线）。
+		   字阶 13px/20px 与 cellRichStyle 逐字同口径（同列混排必须对齐）；加粗走
+		   --head 修饰类（原生 text 认 font-weight，rich-text 不认，所以两条路径分开给）。
+		   【codereview 缺陷 ③】word-break 必须与 rich 格【同口径】：列宽由该列最宽格
+		   决定，若两条路径折行规则不同，同列混排时列宽会随内容在两套基准间漂移。 */
+		&__tcell-text {
+			font-size: 13px;
+			line-height: 20px;
+			color: var(--color-text);
+			word-break: break-all;
+		}
+		&__tcell-text--head {
+			font-weight: 600;
+		}
+
+		/* 含标签单元格（rich-text）：几何与 __tcell-text 对齐——同字阶、同折行口径。
+		   【codereview 缺陷 ③】上一版缺 word-break，rich 格长串（URL/标识符）不折行，
+		   会把整列表格拉到极宽，与 text 格的 break-all 口径不一致。 */
+		&__tcell-rich {
+			font-size: 13px;
+			line-height: 20px;
+			color: var(--color-text);
+			word-break: break-all;
 		}
 
 		/* 代码文本：等宽 + 20px 行距（13px 字号，行间呼吸感对齐 PC pre code）。

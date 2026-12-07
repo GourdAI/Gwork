@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "新版本 {0} 正在下载",
       "update_tooltip_downloaded": "新版本 {0} 已下载完成，点击安装并重启",
       "drag_to_sort": "拖动排序",
-      "section_recent": "最近",
-      "section_groups": "分组",
+      "section_recent": "对话",
+      "section_groups": "工作空间",
       "more_actions": "更多操作"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "运行环境安装完成，正在连接连接器…",
         "rt_failed": "运行环境安装失败：{msg}",
         "rt_conn_failed": "运行环境已安装，但连接器仍未连接成功：{msg}",
-        "connecting": "正在连接…"
+        "connecting": "正在连接…",
+        "cli_scan_hint": "请在打开的页面完成扫码授权：{msg}",
+        "cli_connected": "已连接",
+        "cli_failed": "连接失败",
+        "cli_failed_reason": "连接失败：{msg}",
+        "cli_timeout": "授权超时，请重试",
+        "cli_disconnect": "断开连接",
+        "cli_disconnected": "已断开连接",
+        "cli_disconnect_failed": "断开失败",
+        "cli_scan_body": "请用手机扫描下方二维码并确认授权，完成后本页会自动关闭。",
+        "cli_installing": "正在下载连接器运行环境…",
+        "cli_open_ext": "二维码打不开？在浏览器中打开",
+        "cli_scan_title": "扫码授权"
       },
       "title": "MCP 服务器",
       "desc": "管理外部工具服务器，扩展文件、数据库、浏览器等工具能力",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "登录已失效（例如修改过密码或在其他设备上退出），请重新登录",
     "err_unauthorized": "登录凭证无效，请重新登录",
     "err_internal": "登录服务暂时不可用，请稍后再试",
-    "err_session_limit": "登录设备数已达上限，已自动释放最久未使用的登录；若仍无法登录，请到网页端「安全 - 登录设备」中退出其他设备"
+    "err_session_limit": "登录设备数已达上限，已自动释放最久未使用的登录；若仍无法登录，请到网页端「安全 - 登录设备」中退出其他设备",
+    "captcha_title": "安全验证",
+    "captcha_refresh": "换一张",
+    "captcha_cancel": "取消",
+    "captcha_failed": "验证失败，请重试"
   },
   "task_notify": {
     "completed": "任务已完成",

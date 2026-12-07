@@ -295,13 +295,23 @@ export async function getCheckinStatus(
 
 /**
  * Perform daily checkin
+ *
+ * 两种人机校验并存（后台 captcha_provider 决定实际生效哪一种）：
+ * - turnstile → `turnstile` query（Turnstile 组件回调拿到的 token）
+ * - slider    → `captcha_ticket` query（自建拼图滑块换来的一次性票据）
+ *
+ * 【为什么两者都要能传】POST /api/user/checkin 挂了 CaptchaCheck 中间件，
+ * 滑块模式下没有 captcha_ticket 必然被 CAPTCHA_REQUIRED 拒绝。此前这里只带
+ * turnstile 参数，滑块模式下签到 100% 失败且前端连重试都不会触发。
  */
 export async function performCheckin(
-  turnstileToken?: string
+  turnstileToken?: string,
+  captchaTicket?: string
 ): Promise<ApiResponse<CheckinResponse>> {
-  const url = turnstileToken
-    ? `/api/user/checkin?turnstile=${encodeURIComponent(turnstileToken)}`
-    : '/api/user/checkin'
-  const res = await api.post(url)
+  const params = new URLSearchParams()
+  if (turnstileToken) params.set('turnstile', turnstileToken)
+  if (captchaTicket) params.set('captcha_ticket', captchaTicket)
+  const query = params.toString()
+  const res = await api.post(query ? `/api/user/checkin?${query}` : '/api/user/checkin')
   return res.data
 }

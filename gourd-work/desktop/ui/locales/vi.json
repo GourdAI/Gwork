@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Đang tải phiên bản {0}",
       "update_tooltip_downloaded": "Phiên bản {0} đã sẵn sàng — nhấp để cài đặt và khởi động lại",
       "drag_to_sort": "Kéo để sắp xếp lại",
-      "section_recent": "Gần đây",
-      "section_groups": "Nhóm",
+      "section_recent": "Trò chuyện",
+      "section_groups": "Không gian làm việc",
       "more_actions": "Thao tác khác"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Đã cài môi trường. Đang kết nối trình kết nối…",
         "rt_failed": "Cài đặt môi trường thất bại: {msg}",
         "rt_conn_failed": "Môi trường đã được cài, nhưng trình kết nối vẫn chưa kết nối được: {msg}",
-        "connecting": "Đang kết nối…"
+        "connecting": "Đang kết nối…",
+        "cli_scan_hint": "Hoàn tất ủy quyền QR trên trang đã mở: {msg}",
+        "cli_connected": "Đã kết nối",
+        "cli_failed": "Kết nối thất bại",
+        "cli_failed_reason": "Kết nối thất bại: {msg}",
+        "cli_timeout": "Ủy quyền đã hết hạn, vui lòng thử lại",
+        "cli_disconnect": "Ngắt kết nối",
+        "cli_disconnected": "Đã ngắt kết nối",
+        "cli_disconnect_failed": "Ngắt kết nối thất bại",
+        "cli_scan_body": "Dùng điện thoại quét mã QR bên dưới và xác nhận. Trang sẽ tự đóng khi hoàn tất.",
+        "cli_installing": "Đang tải môi trường thực thi…",
+        "cli_open_ext": "Không thấy mã QR? Mở trong trình duyệt",
+        "cli_scan_title": "Quét mã để ủy quyền"
       },
       "title": "Máy chủ MCP",
       "desc": "Quản lý máy chủ công cụ bên ngoài (tệp, cơ sở dữ liệu, trình duyệt)",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "Phiên đăng nhập này đã bị thu hồi, ví dụ do đổi mật khẩu hoặc đăng xuất trên thiết bị khác. Vui lòng đăng nhập lại.",
     "err_unauthorized": "Thông tin đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
     "err_internal": "Dịch vụ đăng nhập tạm thời không khả dụng. Vui lòng thử lại sau.",
-    "err_session_limit": "Bạn đã đạt giới hạn số phiên đăng nhập. Phiên ít được sử dụng nhất đã được giải phóng tự động. Nếu vẫn không đăng nhập được, hãy mở mục Bảo mật > Phiên đăng nhập trong bảng điều khiển web và đăng xuất các thiết bị khác."
+    "err_session_limit": "Bạn đã đạt giới hạn số phiên đăng nhập. Phiên ít được sử dụng nhất đã được giải phóng tự động. Nếu vẫn không đăng nhập được, hãy mở mục Bảo mật > Phiên đăng nhập trong bảng điều khiển web và đăng xuất các thiết bị khác.",
+    "captcha_title": "Xác minh bảo mật",
+    "captcha_refresh": "Đổi ảnh",
+    "captcha_cancel": "Hủy",
+    "captcha_failed": "Xác minh thất bại, vui lòng thử lại"
   },
   "task_notify": {
     "completed": "Tác vụ đã hoàn thành",

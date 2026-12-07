@@ -219,6 +219,30 @@
     background: var(--bg-card);
 }
 
+/* ── CLI 连接器扫码弹框（app-mcp-market.js showCliQrModal）─────────────
+ * 2026-12-06 用户报障「扫码页弹到默认浏览器，之前是应用内弹框」后新增。
+ * iframe 复用上面的 .mcp-auth-qr-frame；这里只补阶段文案与兜底链接。
+ * ⚠ 类名必须用 .mcp-auth- 前缀（本文件契约，见 mcp-auth-contract.test.js ⑧）。 */
+.mcp-auth-cli-phase {
+  min-height: 18px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  /* 内核 message 可能很长（npm 输出摘要），截断不撑破弹框 */
+  max-height: 3em;
+  overflow: hidden;
+}
+.mcp-auth-cli-open-ext {
+  margin-top: 8px;
+  font-size: 12px;
+  text-align: center;
+}
+.mcp-auth-cli-open-ext a {
+  color: var(--text-link, var(--text-secondary));
+  text-decoration: underline;
+}
+
 /* ── 运行时（uv/Node）代装引导：下载进度条 ─────────────────────────────
  * 弹窗骨架复用上方 .mcp-auth-*（app-mcp-market.js offerRuntimeInstall），
  * 这里只补进度条两个节点。颜色全走主题令牌，禁硬编码。 */

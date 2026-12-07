@@ -40,6 +40,7 @@ import {
   forgotPasswordFormSchema,
   PASSWORD_RESET_COUNTDOWN,
 } from '@/features/auth/constants'
+import { useSliderCaptcha } from '@/features/auth/hooks/use-slider-captcha'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import { useCountdown } from '@/hooks/use-countdown'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -61,6 +62,7 @@ export function ForgotPasswordForm({
     setTurnstileToken,
     validateTurnstile,
   } = useTurnstile()
+  const { isSliderCaptcha, runWithCaptcha, captchaDialog } = useSliderCaptcha()
   const {
     secondsLeft,
     isActive,
@@ -71,14 +73,18 @@ export function ForgotPasswordForm({
     resolver: zodResolver(forgotPasswordFormSchema),
     defaultValues: { email: '' },
   })
-  const turnstileReady = !isTurnstileEnabled || Boolean(turnstileToken)
+  const turnstileReady = isSliderCaptcha || !isTurnstileEnabled || Boolean(turnstileToken)
 
   async function onSubmit(data: z.infer<typeof forgotPasswordFormSchema>) {
-    if (!validateTurnstile()) return
+    if (!isSliderCaptcha && !validateTurnstile()) return
 
     setIsLoading(true)
     try {
-      const res = await sendPasswordResetEmail(data.email, turnstileToken)
+      // 滑块模式：先弹出人机校验，拿到一次性 ticket 再发送
+      const res = await runWithCaptcha((captchaTicket) =>
+        sendPasswordResetEmail(data.email, turnstileToken, captchaTicket || undefined)
+      )
+      if (!res) return
       if (res?.success) {
         form.reset()
         startCountdown()
@@ -138,6 +144,8 @@ export function ForgotPasswordForm({
           </div>
         )}
       </form>
+
+      {captchaDialog}
     </Form>
   )
 }

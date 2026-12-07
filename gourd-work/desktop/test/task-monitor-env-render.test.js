@@ -26,7 +26,7 @@ const crypto = require('node:crypto');
 
 const ROOT = path.join(__dirname, '..');
 const REPO = path.join(__dirname, '..', '..', '..');
-const JAVA_STATIC = path.join(REPO, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static');
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：原 Java static 镜像（JAVA_STATIC）随旧壳删除而移除。
 const SRC = fs.readFileSync(path.join(ROOT, 'ui/js/app-task-monitor.js'), 'utf8');
 const ZH = JSON.parse(fs.readFileSync(path.join(ROOT, 'ui/locales/zh-CN.json'), 'utf8'));
 
@@ -177,40 +177,6 @@ const statusRoute = '/web/chat/git/status';
 const remoteRoute = '/web/chat/git/remote';
 
 /* ── 镜像一致性 ──────────────────────────────────────────────────── */
-
-/* 为什么这条断言存在：上面的运行时用例只装载 desktop/ui 那一份源码。既然仓库契约是
-   「前端唯一源 = gourd-work/desktop/ui，Java static 为镜像」（同 batch-count-contract
-   对 app-turn-display.js 的处理），那么把同一组用例对着两份【字节相同】的文件跑两遍
-   是纯冗余、零额外覆盖；真正会漏的是「只改了一份」。历史上确已发生单侧改镜像导致另一
-   份静默失真的事故，故这里直接锁死两份必须字节一致 —— 单侧改动立刻红。 */
-test('★ 两份镜像的 app-task-monitor.js / task-monitor.css 必须字节一致', () => {
-    const pairs = [
-        [path.join(ROOT, 'ui', 'js', 'app-task-monitor.js'), path.join(JAVA_STATIC, 'js', 'app-task-monitor.js')],
-        [path.join(ROOT, 'ui', 'css', 'task-monitor.css'), path.join(JAVA_STATIC, 'css', 'task-monitor.css')]
-    ];
-    for (const [desktopFile, javaFile] of pairs) {
-        for (const f of [desktopFile, javaFile]) assert.ok(fs.existsSync(f), '镜像缺失: ' + f);
-        const md5 = (f) => crypto.createHash('md5').update(fs.readFileSync(f)).digest('hex');
-        assert.equal(md5(desktopFile), md5(javaFile),
-            '两份镜像不一致（单侧改动）: ' + path.basename(desktopFile));
-    }
-});
-
-test('★ monitor 文案键在两份 locales 里取值一致（12 语种）', () => {
-    // 行为用例只用 zh-CN 断言文案，但两侧语言包若对同一 key 给出不同文案，
-    // 同一份渲染逻辑在两个宿主里就会显示不同文字。这里锁住本次涉及的键。
-    const KEYS = ['changes_count', 'no_changes', 'ahead_behind', 'synced', 'no_remote',
-        'no_upstream', 'sync_unknown', 'commit_or_push', 'env_local', 'env_remote', 'no_git'];
-    const LOCALES = ['zh-CN', 'zh-TW', 'en', 'de', 'el', 'es', 'fr', 'ja', 'pt', 'ro', 'ru', 'vi'];
-    for (const loc of LOCALES) {
-        const a = JSON.parse(fs.readFileSync(path.join(ROOT, 'ui', 'locales', loc + '.json'), 'utf8'));
-        const b = JSON.parse(fs.readFileSync(path.join(JAVA_STATIC, 'locales', loc + '.json'), 'utf8'));
-        for (const k of KEYS) {
-            assert.equal((a.monitor || {})[k], (b.monitor || {})[k],
-                loc + ' 的 monitor.' + k + ' 两份取值不一致');
-        }
-    }
-});
 
 test('装载即自动拉取环境区（链路真的跑通，不是空断言）', async () => {
     const { html, seenUrls } = await renderEnvHtml({

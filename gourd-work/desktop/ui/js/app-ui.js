@@ -1736,7 +1736,6 @@ initVoice();
     sidebar.removeClass('collapsed');
     try { localStorage.removeItem('sidebar-collapsed'); } catch (e) {}
 
-    var searchBtn = $('#filterListBtn');
     var searchBar = $('#sidebarSearchBar');
     var searchInput = $('#sidebarSearchInput');
     var searchClear = $('#sidebarSearchClear');
@@ -1752,7 +1751,7 @@ initVoice();
         historyList.find('.filter-hit').removeClass('filter-hit');
         historyList.find('.sidebar-item, .proj-node').show();
         historyList.find('.proj-sessions').css('display', '');
-        historyList.find('.sidebar-section-title, .sidebar-empty-hint, .sidebar-recent, .ws-flat, .ws-group, .ws-group-global').css('display', '');
+        historyList.find('.sidebar-section-title, .sidebar-empty-hint, .sidebar-recent, .sidebar-groups, .ws-flat, .ws-group, .ws-group-global').css('display', '');
         /* 「最近」区搜索态是全量渲染的（折叠段不在 DOM 就搜不到），解除搜索后要重绘回
            折叠态；只恢复显隐不重绘的话，清空关键字后最近区会一直全露到下次列表刷新。
            updateHistoryUI 内部按 HTML 是否变化决定写不写 DOM，折叠态下本就是空操作。 */
@@ -1775,23 +1774,23 @@ initVoice();
         });
     }
 
-    if (searchBtn.length) {
-        searchBtn.on('click', function() {
-            var visible = searchBar.is(':visible');
-            if (visible) {
-                searchBar.hide();
-                searchBtn.removeClass('active');
-                searchInput.val('');
-                searchClear.hide();
-                // Restore full history list
-                restoreSidebarFilter();
-            } else {
-                searchBar.show();
-                searchBtn.addClass('active');
-                searchInput.focus();
-            }
-        });
-    }
+    /* 搜索按钮现在由 app-history.js 渲染进「工作空间」区块标题行（列表重建会换节点），
+       直接绑定会随 innerHTML 重建丢失——改 document 级委派，与 #expandAllBtn/#clearAllBtn 同纪律。 */
+    $(document).on('click', '#filterListBtn', function() {
+        var visible = searchBar.is(':visible');
+        if (visible) {
+            searchBar.hide();
+            $(this).removeClass('active');
+            searchInput.val('');
+            searchClear.hide();
+            // Restore full history list
+            restoreSidebarFilter();
+        } else {
+            searchBar.show();
+            $(this).addClass('active');
+            searchInput.focus();
+        }
+    });
 
     if (searchInput.length) {
         searchInput.on('input', function() {

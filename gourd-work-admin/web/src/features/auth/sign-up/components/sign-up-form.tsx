@@ -48,6 +48,7 @@ import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { registerFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useEmailVerification } from '@/features/auth/hooks/use-email-verification'
+import { useSliderCaptcha } from '@/features/auth/hooks/use-slider-captcha'
 import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import {
   getAffiliateCode,
@@ -88,6 +89,7 @@ export function SignUpForm({
     setTurnstileToken,
     validateTurnstile,
   } = useTurnstile()
+  const { isSliderCaptcha, runWithCaptcha, captchaDialog } = useSliderCaptcha()
   const { redirectToLogin, handleLoginResult } = useAuthRedirect()
   const {
     isSending: isSendingCode,
@@ -96,7 +98,11 @@ export function SignUpForm({
     sendCode,
   } = useEmailVerification({
     turnstileToken,
-    validateTurnstile,
+    // 【修复】滑块模式下人机校验已由 runWithCaptcha 完成，此时 turnstile 必然
+    // 没有 token。原写法 `!isSliderCaptcha && validateTurnstile()` 在滑块模式下
+    // 恒为 false，useEmailVerification 的 sendCode 会因此短路 return false ——
+    // 用户拖完滑块、票据也拿到了，验证码却永远发不出去。必须放行。
+    validateTurnstile: () => isSliderCaptcha || validateTurnstile(),
   })
 
   const form = useForm<z.infer<typeof registerFormSchema>>({
@@ -173,19 +179,23 @@ export function SignUpForm({
       }
     }
 
-    if (!validateTurnstile()) return
+    if (!isSliderCaptcha && !validateTurnstile()) return
 
     setIsLoading(true)
     try {
-      const res = await register({
-        username: data.username,
-        password: data.password,
-        email: data.email || undefined,
-        verification_code: verificationCode || undefined,
-        aff_code: getAffiliateCode(),
-        turnstile: turnstileToken,
-        passwordEncryptionEnabled: passwordLoginEncryptionEnabled,
-      })
+      // 滑块模式：先弹出人机校验，拿到一次性 ticket 再提交
+      const res = await runWithCaptcha((captchaTicket) =>
+        register({
+          username: data.username,
+          password: data.password,
+          email: data.email || undefined,
+          verification_code: verificationCode || undefined,
+          aff_code: getAffiliateCode(),
+          turnstile: turnstileToken,
+          captchaTicket,
+          passwordEncryptionEnabled: passwordLoginEncryptionEnabled,
+        })
+      )
 
       if (res?.success) {
         toast.success(t('Account created! Please sign in'))
@@ -203,7 +213,11 @@ export function SignUpForm({
   }
 
   async function handleSendVerificationCode() {
-    if (await sendCode(emailValue || '')) {
+    // 滑块模式：先弹出人机校验，拿到一次性 ticket 再发码
+    const sent = await runWithCaptcha((captchaTicket) =>
+      sendCode(emailValue || '', captchaTicket || undefined)
+    )
+    if (sent) {
       setTurnstileToken('')
       setTurnstileWidgetKey((current) => current + 1)
     }
@@ -424,6 +438,8 @@ export function SignUpForm({
           />
         )}
       </form>
+
+      {captchaDialog}
 
       {hasWeChatLogin && (
         <Dialog

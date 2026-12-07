@@ -728,8 +728,7 @@ test('★ 接线形状锁：context_compacted 终态闸门（两份 app-streamin
     const fsx = require('node:fs');
     const repo = path.resolve(__dirname, '..', '..', '..');
     const mirrors = [
-        path.join('gourd-work', 'desktop', 'ui', 'js', 'app-streaming.js'),
-        path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-streaming.js')
+        path.join('gourd-work', 'desktop', 'ui', 'js', 'app-streaming.js')
     ];
     for (const rel of mirrors) {
         const src = fsx.readFileSync(path.join(repo, rel), 'utf8');
@@ -748,8 +747,7 @@ test('★ CSS 形状锁：展开态 divider 必须恢复 flex（两份镜像同�
     // 排成竖排三行；必须有同特异性、靠后的 [data-turn-process="compacted"] flex 块。
     const repo = path.resolve(__dirname, '..', '..', '..');
     const mirrors = [
-        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'),
-        path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css')
     ];
     const fsx = require('node:fs');
     for (const rel of mirrors) {
@@ -768,8 +766,7 @@ test('★ CSS 形状锁：accent 强调块必须带 !important 且排在 ⑭ 统
     // 修复=文件尾 ⑮ 块：同特异性 + 同 !important + 更靠后 ⇒ accent 恢复。
     const repo = path.resolve(__dirname, '..', '..', '..');
     const mirrors = [
-        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'),
-        path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css')
     ];
     const fsx = require('node:fs');
     for (const rel of mirrors) {

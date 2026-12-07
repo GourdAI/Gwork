@@ -28,9 +28,14 @@
 .mcp-market-logo { width: 38px; height: 38px; flex: 0 0 38px; border-radius: 9px; object-fit: contain; background: var(--bg-input-box); }
 /* 默认名字图标（用户拍板：与技能卡一致——名字前两字母做底，代理 <img> 叠上面，
    加载失败 onerror 自毁露出字母底）。容器化后 img 绝对定位铺满，contain 保留
-   任意宽高比 + 白底垫透明横幅（同 skills.css .skill-card-icon img 的既有口径）。 */
+   任意宽高比。底色走 --bg-input-box（亮色=#fff / 暗色=#1c1c20，随主题切换）——
+   mcp-market.css 契约禁写死白（background:#fff 会挂 mcp-market-contract ⑩），
+   故此处不能用 skills.css .skill-card-icon img 的 #fff 口径。
+   ⚠ 已知取舍：精选连接器多为**透明底**图标（实测 dingtalk/jira/linear/figma 等
+   角像素 alpha=0），暗色主题下深色图形会与深底融在一起。要彻底解决须在图标
+   资源侧垫白底（PNG 合成不透明底）或给 <img> 加 filter，CSS 侧无解。 */
 .mcp-market-logo-ph { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: var(--accent-light); color: var(--accent); font-weight: 700; font-size: 14px; }
-.mcp-market-logo-ph img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: var(--bg-card); border-radius: inherit; }
+.mcp-market-logo-ph img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: var(--bg-input-box); border-radius: inherit; }
 .mcp-market-card-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--text-primary); }
 /* 卡片安装入口：与技能卡 .skill-card-add（skills.css:196）**同形态**——
    26px 方形、透明底、hover 翻 accent 实底。用户拍板「和技能安装样式保持一致」：

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 契约测试：P2-6 按轮 Compact 折叠（app-turn-compact.js）。
  *
  * 纯函数在 Node 里真跑；DOM 副作用用极简假 DOM 验证（不引入 jsdom，保持零依赖）。
@@ -993,9 +993,9 @@ test('★ 智能体卡不参与摘要计数（未结束态锚点）：摘要只�
    注：根级 gourd-ai-tauri/ui 已删除且不入库，CI checkout 后不存在，不作第三份镜像。 */
 test('★ 折叠标头字号：两份 UI 镜像都对齐到 13px/1.6，且覆盖规则层叠生效', () => {
     const repo = path.resolve(__dirname, '..', '..', '..');
+    // 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：单源，无第二份镜像。
     const mirrors = [
-        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'),
-        path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+        path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css')
     ];
     const fix = '.turn-compact-toggle { font: 13px/1.6 var(--font-sans, inherit) !important; padding: 5px 10px !important; }';
     const prefix = '.turn-compact-toggle::before { font-size: 13px !important; }';
@@ -1021,9 +1021,9 @@ test('★ 折叠标头字号：两份 UI 镜像都对齐到 13px/1.6，且覆盖
     真因：finishStream 有调 compactBubble，但旧版「有批次组头一律让位」把 live
     收口短路；回放不建批次组头 ⇒ 只有回放能折。用户拍板：真结束时与回放一致，
     折成「一行摘要 + 最终正文」，且点开摘要后保留运行态内部批次折叠。 */
+// 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源：单源。
 const MIRRORS = [
-    path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css'),
-    path.join('gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+    path.join('gourd-work', 'desktop', 'ui', 'css', 'app.css')
 ];
 
 test('★ 结束态：有批次组头也折成一行摘要 + 最终正文，组头/成员配对不破', () => {
@@ -1142,12 +1142,7 @@ test('★ 压缩分隔线展开后仍在过程区（final 之前），不浮到�
         '重排后 divider 必须仍在最终正文之前（过程区内部原时序）');
 });
 
-test('★ 双壳一致：app-turn-display.js 桌面与 Java 镜像逐字节同源', () => {
-    const repo = path.resolve(__dirname, '..', '..', '..');
-    const a = fs.readFileSync(path.join(repo, 'gourd-work', 'desktop', 'ui', 'js', 'app-turn-display.js'));
-    const j = fs.readFileSync(path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-turn-display.js'));
-    assert.ok(a.equals(j), 'app-turn-display.js 两份镜像必须逐字节一致');
-});
+/* 「双壳一致：app-turn-display.js 与 Java 镜像逐字节同源」契约随 gourdai-java 删除而移除。 */
 
 test('★ 接线形状锁：finishStream 收口必须传 ended:true', () => {
     const f = path.join(__dirname, '..', 'ui', 'js', 'app-streaming.js');

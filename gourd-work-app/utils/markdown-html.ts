@@ -101,11 +101,11 @@ export function mdTableRows(html: string): MdTableRow[] {
 	return rows
 }
 
-/** 行主序 → 列主序投影（codereview 缺陷 A：原生无 table 布局，按行渲染各列宽不齐）。
- *  模板按「列容器」渲染，列内 align-items 默认 stretch → 该列所有格拉齐到最宽格。
- *  不规则行（某行列数偏多）超出首行列数的格子丢弃，与解析器按表头列数截齐的口径一致。
- *  align 随单元格保留（列内 stretch 后格宽一致，text-align 才有生效的余量）；
- *  首行即表头（解析器恒产出 thead 一行 + tbody）。 */
+/** 行主序 → 列主序投影（按列聚合）。
+ *  【2026-12-06 撤销列主序渲染】此前模板按「列容器」渲染、格靠 stretch 对齐，真机像素取证
+ *  证明它破坏了行高一致（同行各格顶边错位）。现在列主序只作为【按列统计】的纯函数供
+ *  mdTableWidths 使用，不再参与渲染。
+ *  不规则行（某行列数偏多）超出首行列数的格子丢弃，与解析器按表头列数截齐的口径一致。 */
 export function mdTableCols(rows: MdTableRow[]): MdTableCell[][] {
 	const head: MdTableCell[] = rows.length > 0 ? rows[0].cells : ([] as MdTableCell[])
 	const n: number = head.length
@@ -116,6 +116,82 @@ export function mdTableCols(rows: MdTableRow[]): MdTableCell[][] {
 		for (let c = 0; c < n && c < cells.length; c++) cols[c].push(cells[c])
 	}
 	return cols
+}
+
+/** 【2026-12-06 真机像素取证 · 撤销列主序】首版列主序（每列一个 column 容器、格靠 stretch
+ *  对齐）确实解决了「列宽不齐」，但真机截图证明它引入了更严重的缺陷：**同一逻辑行的各格
+ *  顶边不在一条线上**——每列独立纵向堆叠，行高由该列内容决定，列 0 首行文字带在 y=252-262
+ *  而列 1/列 2 在 y=240-251，后续行全部错位，横线也画不齐。
+ *  原生没有 table 布局，正确的取舍是【行主序渲染 + 列宽由纯函数算死】：
+ *  - 行主序（每行一个 row 容器，align-items:stretch）→ 同行各格等高，基线天然在一条线上；
+ *  - 列宽一致不再依赖 stretch，而由 mdTableWidths 给每格显式 width（px）保证；
+ *  - 溢出由横向 scroll-view 承载（sum(列宽) > 视窗即横滑）。
+ *  mdTableCols 保留为「按列聚合」的唯一实现，供 mdTableWidths 统计各列内容宽度。 */
+
+/** 单元格内容的显示宽度单位（中日韩/全角计 2，其余计 1；标签与实体不计入语义宽度）。
+ *  纯字符串扫描，不依赖 DOM/测量 API（UCSS 无可靠文本测量）。 */
+function mdTextUnits(cellHtml: string): number {
+	let units = 0
+	let inTag = false
+	for (let i = 0; i < cellHtml.length; i++) {
+		const c = cellHtml.charAt(i)
+		if (c === '<') { inTag = true; continue }
+		if (c === '>') { inTag = false; continue }
+		if (inTag) continue
+		units += c.charCodeAt(0) > 255 ? 2 : 1
+	}
+	return units
+}
+
+/** 表格每列的固定宽度样式片段（行主序渲染的列宽唯一来源）。
+ *  口径：按该列最宽格的显示宽度估算（13px 字号 ≈ 7px/单位 + 单元格左右内距 24px），
+ *  夹在 [56px, 240px] 之间（原 max-width:240px 的上限口径保留，避免长句格把表拉成千像素）。
+ *  【codereview 自审】flex-grow:1 让总宽不足视窗时各列平分余量（贴近 PC table width:100%
+ *  的铺满观感）；flex-shrink:0 保证总宽超出时溢出给横向 scroll-view 滚动而不是把格压成竖排。
+ *  【UCSS 坑 · 已核实】ucss reset 表里 `flex` 的 App 端默认值是 `none`（即 flex-basis:none），
+ *  此时 flex-grow 拿不到可分配余量，列宽会【严格等于 width】而不铺满。这不是缺陷：
+ *  表格必须先保证列宽算死可预期（PC 端 table 在窄栏里同样会溢出横滑），铺满交给
+ *  表体的 width:100% 让【表体】吃满气泡宽即可，不给每格 grow。
+ *  纯函数：同一份 rows 恒产出同一份宽度，模板每帧重渲染无抖动。 */
+export function mdTableWidths(rows: MdTableRow[]): string[] {
+	const cols: MdTableCell[][] = mdTableCols(rows)
+	const out: string[] = []
+	for (let c = 0; c < cols.length; c++) {
+		let units = 0
+		const col: MdTableCell[] = cols[c]
+		for (let r = 0; r < col.length; r++) {
+			const u = mdTextUnits(col[r].html)
+			if (u > units) units = u
+		}
+		let px = units * 7 + 24
+		if (px < 56) px = 56
+		if (px > 240) px = 240
+		out.push('width:' + px.toString() + 'px;flex-shrink:0;')
+	}
+	return out
+}
+
+/** 单元格是否「无任何标签的纯文本」（模板据此分流原生 text，避免整格起 rich-text）。
+ *  判定口径：单元格 HTML 里不含 '<'（解析器已把字面 < 转义成 &lt;，故不会有裸尖括号）。
+ *  【2026-12-05 用户报障「运行态结束后表格没有内容、只剩线条」】表格单元格原先
+ *  一律走 rich-text：一屏多格 = 多个 rich-text 实例，而 rich-text 的 mode 默认是
+ *  "web"（web-view 渲染），正文里其余三处 rich-text 都显式写了 mode="native"，
+ *  唯独表格格漏了——单元格内容渲染不出来，只剩原生 view 画的 1px 边框线。
+ *  对策两层：① 模板给表格 rich-text 补 mode="native"；② 纯文本格直接用原生
+ *  <text>（零 rich-text 实例），既省掉每格一个富文本节点，也彻底避开 web 模式。
+ *  【codereview 缺陷 ④】空单元格（解析器恒产出闭合壳，流式未闭合行/缺列补齐都会
+ *  产出空 td）必须判为【非】纯文本：空串走 <text></text> 会渲染一个零内容占位节点，
+ *  在 column 容器里仍参与 stretch，且与 rich 路径的判定口径不一致。空内容一律
+ *  走 rich-text 分支（nodes 为空串，引擎渲染为空，不产生占位节点）。
+ *  本函数是纯字符串判定，供组件与 verify 脚本共用。 */
+export function mdCellPlain(cellHtml: string): boolean {
+	return cellHtml.length > 0 && cellHtml.indexOf('<') < 0
+}
+
+/** 纯文本单元格 → 展示文本（HTML 实体还原；判定为纯文本时无标签可剥）。
+ *  与 mdCodeInner 共用同一套实体还原口径（&amp; 必须最后还原）。 */
+export function mdCellText(cellHtml: string): string {
+	return mdUnescape(cellHtml)
 }
 
 /** HTML 实体还原（markdown-parse mdEscape 的逆变换；&amp; 必须最后还原，

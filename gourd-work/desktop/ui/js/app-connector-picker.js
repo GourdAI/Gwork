@@ -74,11 +74,24 @@
 
     // 图标：与技能/连接器已安装卡同款——名字前两字母底 + 代理 img 叠上层，
     // 加载失败自毁露字母底。小尺寸（18px）由 .conn-pick-icon 控制。
+    //
+    // ⚠ **内置图标例外**（精选/CLI 连接器落盘的 `iconUrl` = `img/connectors/xxx`）：
+    // 它是随安装包分发的 UI 资源，必须直接用页面相对地址。塞进内核代理会被
+    // SSRF 门禁拒（非 http(s) 一律不放行）→ 404 → 图标退回字母底——这正是
+    // 「企微/钉钉/飞书在对话内选择器里没有图标」的真因。判定口径与
+    // app-mcp-market.js iconSrc / app-settings-mcp.js mcpIconSrc 完全一致。
+    function iconSrc(url) {
+        if (!url) return '';
+        if (url.indexOf('img/') === 0) return url;
+        var path = '/web/settings/skills/icon?url=' + encodeURIComponent(url);
+        return apiUrl(path);
+    }
+
     function iconHtml(item) {
         var displayName = item.displayName || item.name || 'M';
         var letter = displayName.substring(0, 2).toUpperCase();
         var img = item.iconUrl
-            ? '<img src="' + escAttr(apiUrl('/web/settings/skills/icon?url=' + encodeURIComponent(item.iconUrl))) + '" alt="" onerror="this.remove()">'
+            ? '<img src="' + escAttr(iconSrc(item.iconUrl)) + '" alt="" onerror="this.remove()">'
             : '';
         return '<span class="conn-pick-icon"><span>' + esc(letter) + '</span>' + img + '</span>';
     }

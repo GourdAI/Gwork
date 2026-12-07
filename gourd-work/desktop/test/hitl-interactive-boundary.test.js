@@ -265,10 +265,10 @@ test('★ rebuildBatches：交互卡是历史重建的批次边界（前后各�
     assert.equal(display.membersOf(headers[1]).length, 1);
 });
 
-test('★ CSS 形状锁：两份镜像都恢复待审批卡整圈警示边框（①-b 规则）', () => {
+test('★ CSS 形状锁：唯一源恢复待审批卡整圈警示边框（①-b 规则）', () => {
+    // 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源。
     const files = [
-        path.join(desktop, 'ui', 'css', 'app.css'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'css', 'app.css')
+        path.join(desktop, 'ui', 'css', 'app.css')
     ];
     for (const f of files) {
         const css = fs.readFileSync(f, 'utf8');
@@ -316,20 +316,17 @@ test('★ CSS 形状锁：两份镜像都恢复待审批卡整圈警示边框（
     }
 });
 
-test('★ 双镜像同步：交互卡判定 / 漏斗接线 / 接管接线（desktop 与 java static）', () => {
+test('★ 唯一源接线锁：交互卡判定 / 漏斗接线 / 接管接线（desktop/ui 唯一源，2026-12-03 gourdai-java 已删除）', () => {
     const mirrors = [
-        path.join(desktop, 'ui', 'js', 'app-message.js'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-message.js')
+        path.join(desktop, 'ui', 'js', 'app-message.js')
     ];
     const displays = [
-        path.join(desktop, 'ui', 'js', 'app-turn-display.js'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-turn-display.js')
+        path.join(desktop, 'ui', 'js', 'app-turn-display.js')
     ];
     for (const f of mirrors) {
         const src = fs.readFileSync(f, 'utf8');
-        /* 漏斗接线按基线条件断言：java static 镜像的提交基线没有运行态批次漏斗
-           （HEAD 的 app-message.js 无 noteBatchInsert，live 批次/整轮折叠只走回放路径），
-           故「有漏斗则必须带交互卡分支」；desktop 基线有漏斗，无条件断言。 */
+        /* desktop 基线有运行态批次漏斗，无条件断言；
+           「有漏斗则必须带交互卡分支」的条件写法保留（历史上 Java 镜像无漏斗）。 */
         const hasFunnel = src.includes('window.GourdTurnBatch.noteProcessInsert(sess, el)');
         if (f.indexOf('gourd-work') >= 0) {
             assert.ok(hasFunnel, 'desktop 基线必须有运行态批次漏斗: ' + f);
@@ -341,7 +338,7 @@ test('★ 双镜像同步：交互卡判定 / 漏斗接线 / 接管接线（desk
         }
     }
     for (const f of displays) {
-        /* 两份镜像行尾可能不同（CRLF/LF），字符串断言前先归一化 */
+        /* 行尾归一化后做字符串断言（历史双镜像 CRLF/LF 差异的防御性写法，保留） */
         const src = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
         assert.ok(src.includes('function isInteractiveCard(el) {'), '模块缺交互卡判定: ' + f);
         assert.ok(src.includes('isInteractiveCard: isInteractiveCard,'), '模块出口缺判定: ' + f);
@@ -473,20 +470,18 @@ test('★ refreshInteractiveBoundary 从卡内节点向上定位宿主气泡（�
     assert.equal(display.refreshInteractiveBoundary(null, { ended: true }), false);
 });
 
-test('★ 双镜像同步：hitl-pending 每个增删点都必须接 refreshHitlFoldBoundary', () => {
-    /* 【codereview 抓出的漏接】desktop 侧 restoreHitlCardPending 内部【重绑定】的
+test('★ 唯一源接线锁：hitl-pending 每个增删点都必须接 refreshHitlFoldBoundary（2026-12-03 gourdai-java 已删除）', () => {
+    /* 【codereview 抓出的漏接】restoreHitlCardPending 内部【重绑定】的
        approve/reject 处理器与 appendHitlCard 初始绑定是镜像关系（源码注释明写
        「两处如改一处必须同步另一处」），上一轮只接了初始绑定侧，漏了重绑定侧 2 处。
-       本条按【计数】锁：接线点数量必须等于增删点数量，任何一侧漏接都会红。 */
+       本条按【计数】锁：接线点数量必须等于增删点数量，任何一处漏接都会红。 */
     const mirrors = [
-        path.join(desktop, 'ui', 'js', 'app-message.js'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-message.js')
+        path.join(desktop, 'ui', 'js', 'app-message.js')
     ];
     for (const f of mirrors) {
         const src = fs.readFileSync(f, 'utf8');
         if (!src.includes('function refreshHitlFoldBoundary(card) {')) {
-            // java 侧基线无运行态批次漏斗，但 HITL 增删点与折叠模块同样存在，必须同样接线
-            assert.ok(false, '镜像缺 refreshHitlFoldBoundary 定义: ' + f);
+            assert.ok(false, '唯一源缺 refreshHitlFoldBoundary 定义: ' + f);
         }
         // 增删点：addClass/removeClass('hitl-pending...') 的全部出现
         const mutations = (src.match(/(?:addClass|removeClass)\('hitl-pending/g) || []);
@@ -515,8 +510,7 @@ test('★ noteBatchInsert 交互卡分支：宿主判定下放模块（卡内 ag
        边界分支 = 静默失效。模块 noteProcessInsert 的宿主白名单本就含 agent-card-body，
        故正确做法是整体下放，不再在 app-message.js 本地复刻宿主判定。 */
     const mirrors = [
-        path.join(desktop, 'ui', 'js', 'app-message.js'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-message.js')
+        path.join(desktop, 'ui', 'js', 'app-message.js')
     ];
     const src = fs.readFileSync(mirrors[0], 'utf8');
     assert.ok(src.includes('window.GourdTurnBatch.noteProcessInsert(sess, el);'),

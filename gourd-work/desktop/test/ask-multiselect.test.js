@@ -11,11 +11,10 @@
  * ⑤ qa-record 作答记录多选展示「label1、label2」。
  *
  * ── 手法（沿用 ask-card-collapse-arrow / hitl-suspend-boundary 的提取执行惯例）──
- * 状态机区块带注释「行为测试整段提取执行，区块内不得引用 DOM/全局」：从【两份入库源】
- * 各自切出该区块装进 node:vm 真跑（不造 DOM 桩），双源参数化断言保证 Rust 桌面端与
- * Java Web 端镜像一致；渲染层用与 ask-card-collapse-arrow.test.js 相同的最小 stub 集
- * 提取 renderQuestionCard 断言 checkbox 语义产物。B 侧无独立 js 测试基础设施
- * （gourdai-java 下无 static 测试脚本），故镜像校验由本文件的双源参数化承担。
+ * 状态机区块带注释「行为测试整段提取执行，区块内不得引用 DOM/全局」：从【唯一入库源】
+ * 切出该区块装进 node:vm 真跑（不造 DOM 桩）；渲染层用与 ask-card-collapse-arrow.test.js
+ * 相同的最小 stub 集提取 renderQuestionCard 断言 checkbox 语义产物。
+ * 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源，原双源参数化收敛为单源。
  */
 'use strict';
 const test = require('node:test');
@@ -25,10 +24,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const repo = path.resolve(__dirname, '..', '..', '..');
-// 两份入库源：CI 干净检出必定存在，无条件强校验（同 ask-card-collapse-arrow.test.js）。
+// 唯一入库源：CI 干净检出必定存在，无条件强校验（同 ask-card-collapse-arrow.test.js）。
 const SOURCES = [
-    ['Rust桌面端', 'gourd-work/desktop/ui/js/app-message.js'],
-    ['JavaWeb端', 'gourdai-java/gourd-ai-agent/src/main/resources/static/js/app-message.js']
+    ['Rust桌面端', 'gourd-work/desktop/ui/js/app-message.js']
 ];
 
 const BLOCK_START = '/* ---- 问答卡状态机（纯函数；行为测试整段提取执行，区块内不得引用 DOM/全局） ---- */';
@@ -358,16 +356,7 @@ for (const [name, rel] of SOURCES) {
     });
 }
 
-/* ── 镜像一致性：两份入库源的状态机区块必须逐字一致（B 侧无 js 测试设施，由此承担镜像校验）── */
-
-test('两份入库源的问答卡状态机区块逐字一致（含 multiSelect 改造）', () => {
-    const blocks = SOURCES.map(([, rel]) => {
-        const src = fs.readFileSync(path.join(repo, rel), 'utf8').replace(/^\uFEFF/, '');
-        const start = src.indexOf(BLOCK_START);
-        const end = src.indexOf(BLOCK_END, start);
-        assert.ok(start >= 0 && end > start, rel + '：区块标记丢失');
-        return src.slice(start, end).replace(/\r\n/g, '\n');
-    });
-    assert.equal(blocks[0], blocks[1],
-        'Rust 桌面端与 Java Web 端的状态机区块发生漂移——纯函数区块必须双份镜像逐字一致');
-});
+/* ── 镜像一致性契约已废止 ──
+ * 2026-12-03 gourdai-java 整体删除后只剩 desktop/ui 一个入库源，不存在「另一侧镜像」
+ * 可比对。原「两份入库源状态机区块逐字一致」断言随旧壳删除而移除；单源下的状态机行为
+ * 由上方参数化行为测试（for SOURCES）承担。 */

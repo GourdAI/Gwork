@@ -145,7 +145,13 @@ const GWORK_ANONYMOUS_PATHS: string[] = [
 	'/api/verification',
 	// 续期用 refresh cookie + X-Auth-Session，凭证不在 Authorization 头里；
 	// 放行它不会是漏洞（后台对 refresh 有自己的 Cookie/Origin/会话校验）。
-	'/api/user/auth/refresh'
+	'/api/user/auth/refresh',
+	// 滑块人机校验：登录/注册/发码之前调用，此时必然没有登录态。
+	// 后端对这两个接口有独立限流（每 IP 20 分钟 20/40 次），放行不会成为漏洞。
+	// 漏配的后果：滑块挑战请求在本地被 fail-closed 拦截，滑块模式下的
+	// 登录/注册/发码全部不可用（弹层只能显示「验证失败」）。
+	'/api/captcha/slider',
+	'/api/captcha/slider/verify'
 ]
 
 function isAnonymousPath(path: string): boolean {

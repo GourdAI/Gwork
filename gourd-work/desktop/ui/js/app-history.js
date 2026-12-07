@@ -63,13 +63,98 @@ function historyScopeBaseName(p) {
     var i = Math.max(t.lastIndexOf('\\'), t.lastIndexOf('/'));
     return i >= 0 ? t.substring(i + 1) : t;
 }
-/* 「最近」区折叠态：默认收起只露 RECENT_LIMIT 条；展开态存内存（刷新回到默认） */
+/* 「对话」区（原「最近」）折叠态：默认收起只露 RECENT_LIMIT 条；「展开更多」态存内存（刷新回到默认）。
+   注意区分两种「折叠」：
+   - 「展开更多 / 收起」控制的是【溢出条数】（5 条 vs 全部），对应 WorkBuddy「展开更多（还有 N 条）」；
+   - 标题行箭头控制的是【整段显隐】（标题以下全收），与下方「工作空间」区块口径一致，态持久化。 */
 var RECENT_LIMIT = 5;
 var _recentExpanded = false;
 window.toggleRecentExpanded = function () {
     _recentExpanded = !_recentExpanded;
     updateHistoryUI();
 };
+/* 区块级折叠态持久化：键 = gourdai-sidebar-section-collapsed，值为 JSON 数组 of 区块 id
+   （'recent' / 'groups'）。与 wsGroupCollapsed 同纪律：记「已折叠」而非「已展开」，
+   默认展开是常态。 */
+var LS_SIDEBAR_SECTION_COLLAPSED = 'gourdai-sidebar-section-collapsed';
+/* 进程内缓存：buildSidebar 每次重建至少查 3 次（标题 + 两个 body），流式更新期间重建频繁，
+   不能每次都 JSON.parse localStorage。只由 sidebarSectionToggle 写入并同步刷新缓存，
+   读取方拿到的永远是最新值。 */
+var _sidebarSectionCollapsedCache = null;
+function sidebarSectionCollapsedSet() {
+    if (_sidebarSectionCollapsedCache) return _sidebarSectionCollapsedCache;
+    var v;
+    try {
+        v = JSON.parse(localStorage.getItem(LS_SIDEBAR_SECTION_COLLAPSED) || '[]');
+    } catch (e) { v = []; }
+    _sidebarSectionCollapsedCache = Object.prototype.toString.call(v) === '[object Array]' ? v : [];
+    return _sidebarSectionCollapsedCache;
+}
+function sidebarSectionCollapsed(id) {
+    return sidebarSectionCollapsedSet().indexOf(id) >= 0;
+}
+/* 渲染期实际生效的折叠态：搜索态（搜索条可见且有关键字）强制展开。
+   WHY：搜索态下「对话」区全量渲染（折叠段不在 DOM 就搜不到），若仍带 data-collapsed="1"，
+   CSS 会把整个 .sidebar-recent 藏掉，命中项随之消失——用户输关键字后「对话」区一片空白。
+   持久化态本身不动：清空关键字后列表重绘，回到用户设定的折叠态。 */
+function sidebarSectionCollapsedNow(id) {
+    if (recentSearching()) return false;
+    return sidebarSectionCollapsed(id);
+}
+function sidebarSectionToggle(id) {
+    var set = sidebarSectionCollapsedSet();
+    var i = set.indexOf(id);
+    if (i >= 0) set.splice(i, 1); else set.push(id);
+    _sidebarSectionCollapsedCache = set;
+    try { localStorage.setItem(LS_SIDEBAR_SECTION_COLLAPSED, JSON.stringify(set)); } catch (e) {}
+}
+/* 区块标题行（箭头 + 文字 + 右侧槽位）：对话区右侧槽 = 「展开更多（还有 N 条）」；
+   工作空间区右侧槽 = 展开/收起全部、搜索、清空三个操作按钮。
+   head 用 <button>：开合在可访问性语义上就是按钮；aria-expanded 与折叠态同步，
+   body 显隐与箭头旋转全部由 CSS 按 [aria-expanded] 驱动（.ws-group-head 同款纪律）。 */
+var SIDEBAR_SECTION_CARET = '<span class="ws-group-caret" aria-hidden="true"></span>';
+function sidebarSectionHead(id, labelKey, actsHtml) {
+    var collapsed = sidebarSectionCollapsedNow(id);
+    return '<div class="sidebar-section-title" data-section="' + id + '">'
+        + '<button type="button" class="sidebar-section-head" data-section-toggle="' + id + '"'
+        + ' aria-expanded="' + (collapsed ? 'false' : 'true') + '">'
+        + SIDEBAR_SECTION_CARET
+        + '<span class="section-title-text">' + escapeHtml(GourdI18n.t(labelKey)) + '</span>'
+        + '</button>'
+        + '<span class="sidebar-section-acts">' + actsHtml + '</span>'
+        + '</div>';
+}
+/* 工作空间区右侧三个操作按钮：节点 id 与原 #historyScopeBar 内完全一致，
+   updateExpandAllBtn / 文档级委派 / i18n title（applySidebarI18n 按节点属性现填）均不受影响。 */
+function sidebarGroupsActsHtml() {
+    var searchTitle = GourdI18n.t('app.sidebar.search');
+    var clearTitle = GourdI18n.t('app.sidebar.clear_all');
+    return '<span class="history-tab-actions">'
+        + '<button type="button" class="sidebar-icon-btn" id="expandAllBtn" data-i18n-title="app.sidebar.expand_all" title="' + escAttr(GourdI18n.t('app.sidebar.expand_all')) + '" style="display:none;">'
+        + '<svg class="expand-all-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'
+        + '<svg class="collapse-all-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'
+        + '</button>'
+        + '<button type="button" class="sidebar-icon-btn" id="filterListBtn" data-i18n-title="app.sidebar.search" title="' + escAttr(searchTitle) + '">'
+        + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
+        + '</button>'
+        + '<button type="button" class="sidebar-icon-btn" id="clearAllBtn" data-i18n-title="app.sidebar.clear_all" title="' + escAttr(clearTitle) + '">'
+        + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+        + '</button>'
+        + '</span>';
+}
+/* 「对话」区标题行：「对话」+ 右侧「展开更多 (N)」/「收起」切换 */
+function recentHeaderHtml(total) {
+    var acts = '';
+    /* 搜索态下不画「展开更多」：此时全量渲染，按钮与实际状态不符 */
+    if (total > RECENT_LIMIT && !recentSearching()) {
+        var moreLabel = _recentExpanded
+            ? GourdI18n.t('app.sidebar.show_less')
+            : GourdI18n.t('app.sidebar.show_more', [total - RECENT_LIMIT]);
+        acts = '<button type="button" class="section-more-btn" data-act="recent-toggle">'
+            + escapeHtml(moreLabel) + '</button>';
+    }
+    return sidebarSectionHead('recent', 'app.sidebar.section_recent', acts);
+}
 /* 搜索态判定：搜索条可见且有关键字。此时「最近」区全量渲染（折叠段不在 DOM 就搜不到） */
 function recentSearching() {
     var bar = document.getElementById('sidebarSearchBar');
@@ -111,22 +196,6 @@ function updateExpandAllBtn() {
     btn.classList.toggle('collapse-mode', allExpanded);
     var key = allExpanded ? 'app.sidebar.collapse_all' : 'app.sidebar.expand_all';
     btn.title = GourdI18n.t(key);
-}
-
-/* 「最近」区标题行：「最近」+ 右侧「查看更多 (N)」/「收起」切换 */
-function recentHeaderHtml(total) {
-    var html = '<div class="sidebar-section-title sidebar-section-recent">';
-    html += '<span class="section-title-text">' + escapeHtml(GourdI18n.t('app.sidebar.section_recent')) + '</span>';
-    /* 搜索态下不画「查看更多」：此时全量渲染，按钮与实际状态不符 */
-    if (total > RECENT_LIMIT && !recentSearching()) {
-        var moreLabel = _recentExpanded
-            ? GourdI18n.t('app.sidebar.show_less')
-            : GourdI18n.t('app.sidebar.show_more', [total - RECENT_LIMIT]);
-        html += '<button type="button" class="section-more-btn" data-act="recent-toggle">'
-            + escapeHtml(moreLabel) + '</button>';
-    }
-    html += '</div>';
-    return html;
 }
 
 /* 侧栏聚合数据（chat 模式）：{ projects: [{name,path,sessions:[entry]}], global: [entry] }。
@@ -1367,7 +1436,7 @@ function buildSidebar() {
         var showN = (_recentExpanded || recentSearching()) ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);
         if (currentChatIndex >= showN && currentChatIndex < recentTotal) showN = currentChatIndex + 1;
         html += recentHeaderHtml(recentTotal);
-        html += '<div class="sidebar-recent" data-count="' + recentTotal + '">';
+        html += '<div class="sidebar-recent" data-count="' + recentTotal + '"' + (sidebarSectionCollapsedNow('recent') ? ' data-collapsed="1"' : '') + '>';
         html += withSessionContainer(sessionContainerKeyFlat(), function () {
             var out = '';
             for (var n = 0; n < showN; n++) out += sidebarItemHtml(n);
@@ -1375,8 +1444,9 @@ function buildSidebar() {
         });
         html += '</div>';
     }
-    /* 「分组」区：只有机器层保留时才画「分组」小标题——扁平时项目折叠头本身就是分组，
-       再加一行「分组」纯属重复占位（2026-10-11 用户已否掉同款重复标题）。 */
+    /* 「工作空间」区（原「分组」）：无论是否省略「机器」层都画区块标题行——
+       标题承载的是「整段折叠 + 展开全部/搜索/清空」三个入口，与机器层无关；
+       扁平时项目行直接挂在标题下，保留机器层时组头再嵌一层（2026-12 用户拍板）。 */
     var flatten = wsShouldFlattenGroups(groups);
     var groupHtml = '';
     for (i = 0; i < groups.length; i++) {
@@ -1397,8 +1467,10 @@ function buildSidebar() {
         }
         groupHtml += '</div>';
     }
-    if (groupHtml && !flatten) groupHtml = '<div class="sidebar-section-title sidebar-section-groups"><span class="section-title-text">' + escapeHtml(GourdI18n.t('app.sidebar.section_groups')) + '</span></div>' + groupHtml;
-    html += groupHtml;
+    if (groupHtml) {
+        html += sidebarSectionHead('groups', 'app.sidebar.section_groups', sidebarGroupsActsHtml());
+        html += '<div class="sidebar-groups"' + (sidebarSectionCollapsedNow('groups') ? ' data-collapsed="1"' : '') + '>' + groupHtml + '</div>';
+    }
     // 加载失败空态：一条条目都没有且此前记录过加载失败时，渲染可点击的重试提示。
     if (_sidebarLoadFailed && flat.length === 0) {
         html += '<div class="sidebar-empty-hint sidebar-load-failed-hint" role="button" tabindex="0">'
@@ -1442,6 +1514,25 @@ $(document).on('click', '.ws-group-head', function (e) {
     $(this).attr('aria-expanded', expanded ? 'false' : 'true');
     $(this).closest('.ws-group').toggleClass('ws-group-collapsed', expanded);
     wsGroupToggle(scopeKey);
+});
+/* 区块标题行（「对话」/「工作空间」）：整段折叠，态持久化。就地改属性而不整表重渲染：
+   body 显隐与箭头旋转由 CSS 按 [aria-expanded] 驱动（.sidebar-section-head[aria-expanded=false] ~ .sidebar-recent/.sidebar-groups）。
+   右侧槽位（展开更多 / 三个操作按钮）是 head 的兄弟，点击不经本委派，不需 stopPropagation 防误折叠。 */
+$(document).on('click', '.sidebar-section-head', function (e) {
+    var id = this.getAttribute('data-section-toggle');
+    if (!id) return;
+    /* 以持久化态为准取反，而非 DOM 的 aria-expanded：搜索态下渲染期强制展开（aria-expanded=true），
+       但持久化态可能是「折叠」——若按 DOM 取反会把用户本想「打开」的操作写成「折叠」。 */
+    var collapsed = sidebarSectionCollapsed(id);
+    sidebarSectionToggle(id);
+    this.setAttribute('aria-expanded', collapsed ? 'true' : 'false');
+    /* 结构：div.sidebar-section-title > (button.head + span.acts)，body(.sidebar-recent/.sidebar-groups)
+       是【标题行的下一兄弟】而非 head 的兄弟——从标题行出发向后找。 */
+    var node = this.parentElement;
+    while (node && !(node.classList.contains('sidebar-recent') || node.classList.contains('sidebar-groups'))) {
+        node = node.nextElementSibling;
+    }
+    if (node) node.setAttribute('data-collapsed', collapsed ? '0' : '1');
 });
 /* 组顶「全局对话」子节：同款就地开合（内存态，不持久化） */
 $(document).on('click', '.ws-group-global-head', function () {
@@ -1525,24 +1616,20 @@ function syncWsGroupFilterVisibility() {
             secs[s].style.display = hit ? '' : 'none';
         }
     }
-    /* 「最近」区：无命中时连标题一起藏（标题 .sidebar-section-recent 是 .sidebar-recent 的前一兄弟） */
-    var recentBox = historyList.querySelector('.sidebar-recent');
-    if (recentBox) {
-        var recentHit = !filtering || wsAnyRowVisible(recentBox, '.sidebar-item');
-        recentBox.style.display = recentHit ? '' : 'none';
-        var recentTitle = recentBox.previousElementSibling;
-        if (recentTitle && recentTitle.classList.contains('sidebar-section-recent')) {
-            recentTitle.style.display = recentHit ? '' : 'none';
+    /* 区块级（「对话」/「工作空间」）：body 容器（.sidebar-recent / .sidebar-groups）内无命中时
+       连标题（.sidebar-section-title[data-section]）一起藏；标题行右侧三个操作按钮（展开全部/搜索/清空）
+       在过滤态下藏掉——搜索结果里它们是噪声，且「清空」误点代价大。 */
+    var secs = historyList.querySelectorAll('.sidebar-recent, .sidebar-groups');
+    for (var r = 0; r < secs.length; r++) {
+        var secBox = secs[r];
+        var secHit = !filtering || wsAnyRowVisible(secBox, '.sidebar-item, .proj-node');
+        secBox.style.display = secHit ? '' : 'none';
+        var secTitle = secBox.previousElementSibling;
+        if (secTitle && secTitle.classList.contains('sidebar-section-title')) {
+            secTitle.style.display = secHit ? '' : 'none';
         }
     }
-    /* 「分组」小标题：保留机器层时才有；下方一个组都不剩就藏 */
-    var groupsTitle = historyList.querySelector('.sidebar-section-groups');
-    if (groupsTitle) {
-        var anyGroup = false;
-        var gl = historyList.querySelectorAll('.ws-group, .ws-flat');
-        for (var q = 0; q < gl.length; q++) { if (gl[q].style.display !== 'none') { anyGroup = true; break; } }
-        groupsTitle.style.display = anyGroup ? '' : 'none';
-    }
+    historyList.classList.toggle('sidebar-section-actions-hidden', filtering);
 }
 document.addEventListener('input', function (e) {
     if (!e.target || e.target.id !== 'sidebarSearchInput') return;

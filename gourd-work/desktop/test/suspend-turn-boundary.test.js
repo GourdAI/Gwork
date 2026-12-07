@@ -258,12 +258,10 @@ test('★ 接线锁：挂起分支必须在 resetStreamState 之前，且真收�
         + '此处指针已被清空，重复施加会作用到 null 或错行');
 });
 
-/* 2026-11 契约对齐：根级 gourd-ai-tauri/ui 已删除且不入库，CI checkout 后不存在；
-   只锁两份入库镜像。 */
-test('★ 两份 UI 镜像同步：helper 定义 / 插话接线 / 泛化注释', () => {
+/* 2026-12-03 gourdai-java 已整体删除，desktop/ui 为唯一源（根级 gourd-ai-tauri/ui 更早于 7370119 删除）；镜像同步契约收敛为单源接线锁。 */
+test('★ UI 唯一源：helper 定义 / 插话接线 / 泛化注释', () => {
     const mirrors = [
-        path.join(desktop, 'ui', 'js', 'app-message.js'),
-        path.join(repo, 'gourdai-java', 'gourd-ai-agent', 'src', 'main', 'resources', 'static', 'js', 'app-message.js')
+        path.join(desktop, 'ui', 'js', 'app-message.js')
     ];
     for (const f of mirrors) {
         assert.ok(fs.existsSync(f), '镜像缺失: ' + f);

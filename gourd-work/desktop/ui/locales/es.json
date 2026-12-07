@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Descargando la nueva versión {0}",
       "update_tooltip_downloaded": "La versión {0} está lista: haz clic para instalar y reiniciar",
       "drag_to_sort": "Arrastrar para reordenar",
-      "section_recent": "Recientes",
-      "section_groups": "Grupos",
+      "section_recent": "Chats",
+      "section_groups": "Espacios de trabajo",
       "more_actions": "Más acciones"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Entorno instalado. Conectando el conector…",
         "rt_failed": "Error al instalar el entorno: {msg}",
         "rt_conn_failed": "El entorno se instaló, pero el conector sigue sin conectarse: {msg}",
-        "connecting": "Conectando…"
+        "connecting": "Conectando…",
+        "cli_scan_hint": "Completa la autorización QR en la página abierta: {msg}",
+        "cli_connected": "Conectado",
+        "cli_failed": "Error de conexión",
+        "cli_failed_reason": "Error de conexión: {msg}",
+        "cli_timeout": "La autorización expiró, inténtalo de nuevo",
+        "cli_disconnect": "Desconectar",
+        "cli_disconnected": "Desconectado",
+        "cli_disconnect_failed": "Error al desconectar",
+        "cli_scan_body": "Escanea el código QR de abajo con tu teléfono y confirma. Esta página se cerrará automáticamente.",
+        "cli_installing": "Descargando el entorno del conector…",
+        "cli_open_ext": "¿No aparece el código QR? Abrir en el navegador",
+        "cli_scan_title": "Escanea para autorizar"
       },
       "title": "Servidores MCP",
       "desc": "Gestionar servidores externos de herramientas (archivos, bases de datos, navegadores)",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "Esta sesión fue revocada, por ejemplo por un cambio de contraseña o por cerrar sesión en otro dispositivo. Inicia sesión de nuevo.",
     "err_unauthorized": "Tu credencial de inicio de sesión no es válida. Inicia sesión de nuevo.",
     "err_internal": "El servicio de inicio de sesión no está disponible temporalmente. Inténtalo de nuevo más tarde.",
-    "err_session_limit": "Has alcanzado el límite de sesiones activas. La sesión menos utilizada se ha liberado automáticamente. Si sigues sin poder iniciar sesión, abre Seguridad > Sesiones de inicio en la consola web y cierra sesión en los otros dispositivos."
+    "err_session_limit": "Has alcanzado el límite de sesiones activas. La sesión menos utilizada se ha liberado automáticamente. Si sigues sin poder iniciar sesión, abre Seguridad > Sesiones de inicio en la consola web y cierra sesión en los otros dispositivos.",
+    "captcha_title": "Verificación de seguridad",
+    "captcha_refresh": "Nueva imagen",
+    "captcha_cancel": "Cancelar",
+    "captcha_failed": "Verificación fallida, inténtalo de nuevo"
   },
   "task_notify": {
     "completed": "Tarea completada",

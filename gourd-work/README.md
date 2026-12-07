@@ -7,9 +7,9 @@ GWork 的 **Rust 原生智能体内核** —— Java 内核（`gourdai-java/gour
 - **可嵌入**：内核进程内嵌于 Tauri 桌面壳，不再拉起 Java 子进程
 
 > **2026-10-26 起本模块是仓库主目录与唯一维护线。**
-> 四个 Java 模块（gourd-ai-agent / gourd-ai-desktop / gourd-ai-tauri / gourd-ai-website）
-> 已整体迁入 `gourdai-java/` 并**冻结**，仅保留用于对照与既有用户升级链，不再接受新功能。
-> 前端 UI 也已迁入本模块 `desktop/ui/` 并**入库维护**（详见下文「前端 UI」）。
+> 原 Java 模块（gourd-ai-agent / gourd-ai-desktop / gourd-ai-tauri / gourd-ai-website，
+> 曾迁入 `gourdai-java/` 冻结保留）已于 **2026-12-03 整体删除**，仓库不再有 Java 内核。
+> 前端 UI 已迁入本模块 `desktop/ui/` 并**入库维护**（详见下文「前端 UI」）。
 
 ## 目录结构
 
@@ -55,8 +55,8 @@ gourd-work/
 - CI 有「UI 完整性门禁」：文件数 ≥200、语言包 =12、HTML 入口页 =10、各语言包键数一致，
   任一不满足即红 —— 防止误加 `/ui/` 到 `.gitignore` 或误删语言包导致「打包成功但界面是坏的」
 
-> 不要照抄 `gourdai-java/gourd-ai-tauri/.gitignore` 里的 `/ui/` 规则：那边的 `ui/` 是
-> `prepare-ui.js` 的拷贝产物，这边的 `ui/` 是源码，忽略掉等于把整个前端删出仓库。
+> `ui/` 是源码不是拷贝产物：**绝不能**把 `/ui/` 加进 `.gitignore`，
+> 忽略掉等于把整个前端删出仓库（旧 Java 壳曾把 ui/ 当 prepare-ui.js 的拷贝产物忽略，勿照抄）。
 
 ## 构建
 
@@ -93,7 +93,6 @@ npm run build:linux:appimage
 > **产物路径注意**：`gourd-work` 是 Cargo **workspace**，`target/` 在 workspace 根，
 > 所以产物落在 `gourd-work/target/release/bundle/nsis/`，
 > **不是** `desktop/src-tauri/target/`（后者不存在）。
-> 这与 `gourdai-java/gourd-ai-tauri` 不同 —— 那边的 `src-tauri` 不属于任何 workspace。
 > 2026-10-26 Windows 实测：`GWork_0.3.0_x64-setup.exe` 7.75 MB，耗时约 3 分钟。
 
 CI 见 `.github/workflows/build-gourd-work.yml`（三平台桌面安装包 + 内核/CLI 门禁，

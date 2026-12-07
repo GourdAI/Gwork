@@ -353,8 +353,8 @@
       "update_tooltip_downloading": "Téléchargement de la version {0}",
       "update_tooltip_downloaded": "La version {0} est prête — cliquez pour installer et redémarrer",
       "drag_to_sort": "Glisser pour réorganiser",
-      "section_recent": "Récents",
-      "section_groups": "Groupes",
+      "section_recent": "Discussions",
+      "section_groups": "Espaces de travail",
       "more_actions": "Plus d'actions"
     },
     "nav": {
@@ -604,7 +604,19 @@
         "rt_done": "Environnement installé. Connexion du connecteur…",
         "rt_failed": "Échec de l'installation de l'environnement : {msg}",
         "rt_conn_failed": "L’environnement est installé, mais le connecteur ne parvient toujours pas à se connecter : {msg}",
-        "connecting": "Connexion…"
+        "connecting": "Connexion…",
+        "cli_scan_hint": "Terminez l'autorisation QR sur la page ouverte : {msg}",
+        "cli_connected": "Connecté",
+        "cli_failed": "Échec de la connexion",
+        "cli_failed_reason": "Échec de la connexion : {msg}",
+        "cli_timeout": "Délai d'autorisation dépassé, veuillez réessayer",
+        "cli_disconnect": "Déconnecter",
+        "cli_disconnected": "Déconnecté",
+        "cli_disconnect_failed": "Échec de la déconnexion",
+        "cli_scan_body": "Scannez le code QR ci-dessous avec votre téléphone et confirmez. Cette page se fermera automatiquement.",
+        "cli_installing": "Téléchargement de l'environnement du connecteur…",
+        "cli_open_ext": "Le code QR ne s'affiche pas ? Ouvrir dans le navigateur",
+        "cli_scan_title": "Scanner pour autoriser"
       },
       "title": "Serveurs MCP",
       "desc": "Gérer les serveurs d'outils externes (fichiers, bases de données, navigateurs)",
@@ -1552,7 +1564,11 @@
     "err_session_revoked": "Cette session a été révoquée, par exemple après un changement de mot de passe ou une déconnexion depuis un autre appareil. Veuillez vous reconnecter.",
     "err_unauthorized": "Vos identifiants de connexion sont invalides. Veuillez vous reconnecter.",
     "err_internal": "Le service de connexion est temporairement indisponible. Veuillez réessayer plus tard.",
-    "err_session_limit": "Vous avez atteint la limite de connexions simultanées. La connexion la moins récemment utilisée a été libérée automatiquement. Si la connexion échoue toujours, ouvrez Sécurité > Sessions de connexion dans la console web et déconnectez les autres appareils."
+    "err_session_limit": "Vous avez atteint la limite de connexions simultanées. La connexion la moins récemment utilisée a été libérée automatiquement. Si la connexion échoue toujours, ouvrez Sécurité > Sessions de connexion dans la console web et déconnectez les autres appareils.",
+    "captcha_title": "Vérification de sécurité",
+    "captcha_refresh": "Nouvelle image",
+    "captcha_cancel": "Annuler",
+    "captcha_failed": "Échec de la vérification, veuillez réessayer"
   },
   "task_notify": {
     "completed": "Tâche terminée",
