@@ -473,6 +473,17 @@ pub struct CliConnector {
     pub auth_args: &'static [&'static str],
     /// 授权成功后的校验命令（不含可执行文件本身）。
     pub verify_args: &'static [&'static str],
+    /// **首次使用前置步骤**（不含可执行文件本身）。空 = 无需前置。
+    ///
+    /// # 为什么需要（2026-12-07 全流程走查发现）
+    ///
+    /// 飞书 `@larksuite/cli` 在**没有应用配置**时 `auth login` 直接以退出码 3 失败：
+    /// `{"error":{"subtype":"not_configured","hint":"run lark-cli config init --new ..."}}`。
+    /// 必须先跑 `config init --new`（阻塞，用户在浏览器完成「配置应用」，URL 打在
+    /// stderr：`https://open.feishu.cn/page/cli?user_code=…`），应用就位后才能登录。
+    /// 企微/钉钉没有这一步（登录即建应用/绑定）。判定「是否需要前置」由
+    /// [`needs_setup`] 用 `verify_args` 的输出决定：出现 `not_configured` 才跑。
+    pub setup_args: &'static [&'static str],
     /// 授权时是否需要从 stdout 抓 URL 交给浏览器/二维码。
     /// `false` = CLI 自己就是扫码页，由前端 iframe 展示 `auth_url`。
     pub capture_url: bool,
@@ -614,6 +625,7 @@ pub static CLI_CONNECTORS: &[CliConnector] = &[
         // 全程无需终端交互，可直接复用我们的扫码弹窗管线。
         auth_args: &["auth", "init", "--noninteractive", "--no-browser"],
         verify_args: &["auth", "show", "--status"],
+        setup_args: &[],
         capture_url: true,
         // ⚠ 企微在 Windows 上**忽略** HOME/XDG，只认这个变量。不注入它，
         // 隔离 profile 就是空目录，而 `auth show --status` 会去读真实
@@ -641,6 +653,7 @@ pub static CLI_CONNECTORS: &[CliConnector] = &[
         auth_hosts: &["login.dingtalk.com"],
         auth_args: &["auth", "login", "-y", "--no-browser"],
         verify_args: &["auth", "status", "--format", "json"],
+        setup_args: &[],
         capture_url: true,
         // 钉钉用 DWS_CONFIG_DIR（build_command 已无条件注入），它不认
         // WECOM_CLI_CONFIG_DIR，所以这里留空。
@@ -667,6 +680,8 @@ pub static CLI_CONNECTORS: &[CliConnector] = &[
         auth_hosts: &["open.feishu.cn", "accounts.feishu.cn"],
         auth_args: &["auth", "login", "--json"],
         verify_args: &["auth", "status", "--json"],
+        // 首次使用必须先建应用（见 CliConnector::setup_args 文档）；配置 URL 在 stderr。
+        setup_args: &["config", "init", "--new"],
         capture_url: true,
         // 飞书未实测出独立配置目录变量，保持空（只靠 HOME/XDG 隔离）。
         config_dir_env: "",
@@ -821,6 +836,78 @@ fn strip_ansi(s: &str) -> String {
 
 // ─── 安装 / 授权状态机 ───────────────────────────────────────────────────────
 
+/// 会话日志最多保留多少行。**只留最近**若干行：前端滚动展示看的是「刚刚发生了
+/// 什么」，无界保留既会让 JSON 体积随会话时长线性膨胀，也会让弹窗被远古行淹没。
+const CLI_LOG_MAX_LINES: usize = 20;
+
+/// 失败时从 npm 输出尾部取多少行进日志。stdout + stderr 各取这么多，再经
+/// [`CLI_LOG_MAX_LINES`] 上限收口（总数超了丢最旧，仍然是最近 20 条）。
+const NPM_LOG_TAIL_LINES: usize = 8;
+
+/// 单条日志行的字符上限（剥完 ANSI 之后）。厂商 CLI / npm 常打超长行（JSON、
+/// 进度条、下载 URL），整行进 status 会让前端排版炸掉，也等于把半个输出塞进轮询响应。
+const CLI_LOG_LINE_MAX_CHARS: usize = 200;
+
+/// 流程固定四步的 id（顺序即前端展示顺序，**不得增删**）。
+///
+/// 拆成四步而不是继续用一句 `phase` 文案，是因为用户报障「点下去就是弹框转圈，
+/// 干等几分钟」—— 单句文案无法回答「现在到底卡在哪一步」。四步恒定存在、状态
+/// 单调推进（pending → running → done/failed/skipped），前端才能画出确定的进度条。
+const CLI_STEP_IDS: [&str; 4] = ["runtime", "install", "auth", "verify"];
+
+/// 步骤状态取值。
+const STEP_PENDING: &str = "pending";
+const STEP_RUNNING: &str = "running";
+const STEP_DONE: &str = "done";
+const STEP_FAILED: &str = "failed";
+const STEP_SKIPPED: &str = "skipped";
+
+/// 固定四步的初始形态（全部 pending）。
+fn initial_steps() -> Vec<CliStep> {
+    CLI_STEP_IDS
+        .iter()
+        .map(|id| CliStep {
+            id: (*id).to_string(),
+            state: STEP_PENDING.to_string(),
+            detail: String::new(),
+        })
+        .collect()
+}
+
+/// 推进某一步的状态。**纯函数**（不碰会话、不做 I/O），因此可以直接被单测钉住。
+///
+/// * 未知 step id → 原样返回 false：调用方拼错 id 时宁可什么都不改，也不要
+///   凭空往 status 里塞一个前端不认识的步骤。
+/// * `detail` 传空串 = **保留原 detail**：阶段推进时往往只想改状态（比如
+///   「装包中」→「已装好」），把失败原因清掉等于丢掉唯一线索。
+/// * `detail` 非空 = 覆盖，且同样受 [`CLI_LOG_LINE_MAX_CHARS`] 截断（steps 与 log
+///   同为「给人看的短文本」，超长一律截断而不是让 JSON 膨胀）。
+fn advance_step(steps: &mut [CliStep], id: &str, state: &str, detail: &str) -> bool {
+    let Some(step) = steps.iter_mut().find(|s| s.id == id) else { return false };
+    step.state = state.to_string();
+    if !detail.is_empty() {
+        step.detail = truncate(detail.trim(), CLI_LOG_LINE_MAX_CHARS);
+    }
+    true
+}
+
+/// 往会话日志追加一行可读文本（已剥 ANSI、已截断、超过上限丢最旧）。
+///
+/// 返回是否真的入列：空行/纯噪音行直接丢弃，避免前端滚动区被 `⏳`、`...` 刷屏。
+/// 纯函数，抽出来同样是为了能被单测钉住「20 条上限 + 丢最旧」这条契约。
+fn push_log_line(log: &mut Vec<String>, raw: &str) -> bool {
+    let line = truncate(strip_ansi(raw).trim(), CLI_LOG_LINE_MAX_CHARS);
+    if line.is_empty() {
+        return false;
+    }
+    log.push(line);
+    // 超过上限丢最旧：Vec::remove(0) 在 20 元素上是 O(n) 但 n 恒为 20，可忽略。
+    while log.len() > CLI_LOG_MAX_LINES {
+        log.remove(0);
+    }
+    true
+}
+
 /// 一次 CLI 连接会话的对外快照（GET status 的 data）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CliStatus {
@@ -839,6 +926,31 @@ pub struct CliStatus {
     pub installed: bool,
     /// 已授权且用户未断开。
     pub authorized: bool,
+    /// 固定四步（runtime/install/auth/verify）的进度。**只增不删**：前端按 id
+    /// 渲染进度条，与 `phase` 并存（phase 仍是唯一的「是否在途」判据）。
+    pub steps: Vec<CliStep>,
+    /// 当前下载/安装已落盘字节数（npm install 期间每 500ms 采样连接器目录）。
+    #[serde(rename = "receivedBytes")]
+    pub received_bytes: u64,
+    /// 已知总量。npm install 拿不到包体积（由 registry 元数据与 postinstall 决定），
+    /// 所以恒为 0 —— 前端必须能处理「有已下载、没总量」的进度条。
+    #[serde(rename = "totalBytes")]
+    pub total_bytes: u64,
+    /// 最近 [`CLI_LOG_MAX_LINES`] 条可读日志（已剥 ANSI、每行已截断），前端滚动展示。
+    pub log: Vec<String>,
+    /// 会话已耗时（秒）。从 `start()` 起算，status() 每次现算。
+    #[serde(rename = "elapsedSecs")]
+    pub elapsed_secs: u64,
+}
+
+/// 流程里的单步。`state` 取值见 [`STEP_PENDING`] 等常量。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CliStep {
+    pub id: String,
+    /// pending | running | done | failed | skipped
+    pub state: String,
+    /// 人类可读说明（失败时为失败原因）。
+    pub detail: String,
 }
 
 struct Session {
@@ -851,6 +963,9 @@ struct Session {
     /// `npm.cmd` 是批处理，真实 node 是孙进程，只 kill 直接子进程会留孤儿。
     child_pid: Arc<std::sync::Mutex<Option<u32>>>,
     handle: Option<tokio::task::JoinHandle<()>>,
+    /// 会话起点。`elapsed_secs` 在 status() 里现算 —— 存一个数会随轮询间隔
+    /// 「卡帧」（前端看到的耗时永远是上一轮的值），现算才是真耗时。
+    started: std::time::Instant,
 }
 
 /// CLI 连接器管理器。挂在 `AppState`，跨请求存活；同一连接器同时只有一个会话。
@@ -887,6 +1002,13 @@ impl CliConnectorManager {
             dir: connector_dir(c.id).to_string_lossy().into_owned(),
             installed: is_installed(c),
             authorized: is_authorized(c),
+            // 新字段初值必须与「没会话」语义一致：四步全 pending、日志空、字节 0、
+            // 耗时 0。前端据 steps 全 pending 判「未开始」，初值给错会让卡片误显示进度。
+            steps: initial_steps(),
+            received_bytes: 0,
+            total_bytes: 0,
+            log: Vec::new(),
+            elapsed_secs: 0,
         }
     }
 
@@ -902,7 +1024,12 @@ impl CliConnectorManager {
             .ok();
         let map = self.sessions.lock().await;
         match map.get(&key) {
-            Some(s) => Some(s.status.clone()),
+            Some(s) => {
+                let mut st = s.status.clone();
+                // 耗时现算而非存储：存值会让前端每轮看到「上一轮」的耗时（卡帧）。
+                st.elapsed_secs = s.started.elapsed().as_secs();
+                Some(st)
+            }
             None => idle.or_else(|| Some(Self::idle_status(c))),
         }
     }
@@ -922,7 +1049,11 @@ impl CliConnectorManager {
                 || s.status.phase == "authorizing"
                 || s.status.phase == "verifying"
             {
-                return Ok(s.status.clone());
+                let mut cur = s.status.clone();
+                // 与 status() 同口径：耗时现算，复用会话时也要给真值（否则前端
+                // 每次点连接都会看到耗时归零）。
+                cur.elapsed_secs = s.started.elapsed().as_secs();
+                return Ok(cur);
             }
         }
         let mut st = Self::idle_status(c);
@@ -951,6 +1082,7 @@ impl CliConnectorManager {
                         tracing::info!("[cli-connector] {} 授权流程完成", c.id);
                         s.status.phase = "done".into();
                         s.status.error = String::new();
+                        push_log_line(&mut s.status.log, "全部完成：已授权并发布技能");
                     }
                     Err(e) => {
                         tracing::error!("[cli-connector] {} 授权流程失败: {}", c.id, e);
@@ -962,7 +1094,13 @@ impl CliConnectorManager {
         });
         map.insert(
             key.clone(),
-            Session { status: st, cancel, child_pid, handle: Some(handle) },
+            Session {
+                status: st,
+                cancel,
+                child_pid,
+                handle: Some(handle),
+                started: std::time::Instant::now(),
+            },
         );
         let out = map.get(&key).map(|s| s.status.clone());
         drop(map);
@@ -1067,12 +1205,51 @@ impl CliConnectorManager {
         }
     }
 
+    /// 只更新阶段说明（不改 phase）：厂商 CLI 在等扫码期间打印的可读提示
+    /// （「请在浏览器中完成扫码授权」「⏳ 等待授权中...」）实时上屏，前端弹窗
+    /// 不再是一句写死的文案干等。空行/噪音由调用方 [`is_user_facing_hint`] 过滤。
+    async fn set_message(&self, key: &str, message: &str) {
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get_mut(key) {
+            s.status.message = truncate(message, 400);
+        }
+    }
+
     async fn set_auth_url(&self, key: &str, url: &str) {
         let mut map = self.sessions.lock().await;
         if let Some(s) = map.get_mut(key) {
             // 记录**最新**一个：CLI 可能先打占位/已过期链接，锁死首个会让用户
             // 永远停在死链上只能取消重来。
             s.status.authorization_url = url.to_string();
+        }
+    }
+
+    /// 推进固定四步里某一步的状态。
+    ///
+    /// 与 [`Self::set_phase`] 分开而不是合并：phase 是给前端判「是否在途」的粗粒度
+    /// 状态（契约测试与前端都依赖它不动），steps 才是给人看的细粒度进度。两者各写
+    /// 各的，避免「为了加进度信息」去动既有 phase 语义。
+    async fn set_step(&self, key: &str, id: &str, state: &str, detail: &str) {
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get_mut(key) {
+            advance_step(&mut s.status.steps, id, state, detail);
+        }
+    }
+
+    /// 往会话日志追加一行（已剥 ANSI、已截断、上限 [`CLI_LOG_MAX_LINES`]）。
+    async fn push_log(&self, key: &str, line: &str) {
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get_mut(key) {
+            push_log_line(&mut s.status.log, line);
+        }
+    }
+
+    /// 写下载/安装字节进度。`total` 未知一律传 0（见 [`CliStatus::total_bytes`]）。
+    async fn set_bytes(&self, key: &str, received: u64, total: u64) {
+        let mut map = self.sessions.lock().await;
+        if let Some(s) = map.get_mut(key) {
+            s.status.received_bytes = received;
+            s.status.total_bytes = total;
         }
     }
 }
@@ -1223,66 +1400,104 @@ fn build_command(c: &CliConnector, program: &Path, args: &[&str]) -> tokio::proc
 /// 只有交互上提示「正在下载运行环境」（用户拍板口径）。
 ///
 /// 返回 `Err` 时文案必须可行动：代装失败/平台不支持都指名缺什么、给出路。
+///
+/// `key` 是连接器 id：代装 Node 是「runtime」步，必须把它的 running/done/failed
+/// 实时写进会话，否则用户看到的仍是「点下去转圈」的空白弹窗（正是 2026-12 的报障）。
 async fn npm_program_or_install(
     mgr: &Arc<CliConnectorManager>,
     token: &tokio_util::sync::CancellationToken,
+    key: &str,
 ) -> Result<PathBuf, String> {
     if let Some(npm) = npm_program() {
+        // 本机已有 npm：runtime 步无需任何下载，直接 done。
+        mgr.set_step(key, "runtime", STEP_DONE, "已就绪（使用本机 Node/npm）").await;
         return Ok(npm);
     }
+    // 代装一旦要开始，runtime 步立刻 running（先于任何 await，避免弹窗空窗期）。
+    mgr.set_step(key, "runtime", STEP_RUNNING, "正在下载安装 Node 运行环境").await;
+    mgr.push_log(key, "本机未找到 npm，正在自动下载 Node 运行环境").await;
     let Some(installer) = mgr.runtime.as_ref() else {
-        return Err(crate::mcp::runtime::missing_program_message("npm"));
+        let e = crate::mcp::runtime::missing_program_message("npm");
+        mgr.set_step(key, "runtime", STEP_FAILED, &e).await;
+        mgr.push_log(key, &format!("缺少 npm：{}", e)).await;
+        return Err(e);
     };
     // 平台不支持代装（arm64 Windows 等）：直接给手动指引，不空转。
     if let Err(e) = crate::mcp::runtime::recipe_for(crate::mcp::runtime::RuntimeId::Node) {
-        return Err(format!(
+        let msg = format!(
             "{}（{}）",
             crate::mcp::runtime::missing_program_message("npm"),
             e
-        ));
+        );
+        mgr.set_step(key, "runtime", STEP_FAILED, &msg).await;
+        mgr.push_log(key, &msg).await;
+        return Err(msg);
     }
     tracing::info!("[cli-connector] 本机无 npm，自动代装 Node 运行时");
-    installer
+    if let Err(e) = installer
         .start(crate::mcp::runtime::RuntimeId::Node)
         .await
-        .map_err(|e| format!("自动安装 Node 运行环境失败: {}", e))?;
+        .map_err(|e| format!("自动安装 Node 运行环境失败: {}", e))
+    {
+        mgr.set_step(key, "runtime", STEP_FAILED, &e).await;
+        mgr.push_log(key, &e).await;
+        return Err(e);
+    }
     // 轮询代装进度：Node zip ~30MB，慢网也要等；用户取消必须立刻收敛。
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(NODE_RUNTIME_INSTALL_TIMEOUT_SECS);
     loop {
         if token.is_cancelled() {
+            mgr.set_step(key, "runtime", STEP_FAILED, "已取消").await;
+            mgr.push_log(key, "用户取消，Node 运行环境安装中止").await;
             return Err("已取消".into());
         }
         let st = installer.status(crate::mcp::runtime::RuntimeId::Node).await;
         match st.phase.as_str() {
             "done" => break,
             "error" => {
-                return Err(format!(
+                let msg = format!(
                     "自动安装 Node 运行环境失败: {}。可手动安装后重试（{}）",
                     st.error,
                     crate::mcp::runtime::RuntimeId::Node.manual_hint()
-                ));
+                );
+                mgr.set_step(key, "runtime", STEP_FAILED, &msg).await;
+                mgr.push_log(key, &msg).await;
+                return Err(msg);
             }
             _ => {}
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
+            let msg = format!(
                 "自动安装 Node 运行环境超时（{} 秒）。可手动安装后重试（{}）",
                 NODE_RUNTIME_INSTALL_TIMEOUT_SECS,
                 crate::mcp::runtime::RuntimeId::Node.manual_hint()
-            ));
+            );
+            mgr.set_step(key, "runtime", STEP_FAILED, &msg).await;
+            mgr.push_log(key, &msg).await;
+            return Err(msg);
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     // 装好后必须重新解析：npm_program 依赖进程 PATH，start() 内部已
     // ensure_managed_on_path()，这里再调一次幂等兜底（防并发 install 抢跑）。
     crate::mcp::runtime::ensure_managed_on_path();
-    npm_program().ok_or_else(|| {
-        format!(
-            "Node 运行环境已安装但未找到 npm。可手动安装后重试（{}）",
-            crate::mcp::runtime::RuntimeId::Node.manual_hint()
-        )
-    })
+    match npm_program() {
+        Some(p) => {
+            mgr.set_step(key, "runtime", STEP_DONE, "Node 运行环境已就绪").await;
+            mgr.push_log(key, "Node 运行环境已安装完成").await;
+            Ok(p)
+        }
+        None => {
+            let msg = format!(
+                "Node 运行环境已安装但未找到 npm。可手动安装后重试（{}）",
+                crate::mcp::runtime::RuntimeId::Node.manual_hint()
+            );
+            mgr.set_step(key, "runtime", STEP_FAILED, &msg).await;
+            mgr.push_log(key, &msg).await;
+            Err(msg)
+        }
+    }
 }
 
 /// 应用自管 Node 的 npm 可执行文件；没有则回落到系统 npm。
@@ -1309,13 +1524,17 @@ async fn npm_install(
     token: &tokio_util::sync::CancellationToken,
     pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
 ) -> Result<(), String> {
-    let npm = npm_program_or_install(mgr, token).await?;
+    // runtime 步由 npm_program_or_install 自己推进（探测到 npm 就 done，要代装就
+    // running），这里不预判，避免「先写 running 再立刻改 done」的假闪动。
+    let npm = npm_program_or_install(mgr, token, c.id).await?;
     let dir = connector_dir(c.id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建连接器目录失败: {}", e))?;
     std::fs::create_dir_all(profile_dir(c.id)).map_err(|e| format!("创建 profile 失败: {}", e))?;
 
     let spec = format!("{}@{}", c.npm_pkg, c.npm_version);
     tracing::info!("[cli-connector] {} 开始安装 {} 到 {}", c.id, spec, dir.display());
+    mgr.set_step(c.id, "install", STEP_RUNNING, &format!("正在下载安装 {}", spec)).await;
+    mgr.push_log(c.id, &format!("开始安装 {}（目录 {}）", spec, dir.display())).await;
     // 镜像优先 → 官方源回退。国内直连 registry.npmjs.org 常极慢/超时。
     let mut registries: Vec<&str> = Vec::new();
     if !c.registry.is_empty() {
@@ -1324,7 +1543,14 @@ async fn npm_install(
     registries.push("https://registry.npmjs.org");
 
     let mut last_err = String::new();
-    for registry in registries.iter() {
+    for (idx, registry) in registries.iter().enumerate() {
+        let has_next = idx + 1 < registries.len();
+        mgr.push_log(c.id, &format!("使用镜像源 {}", registry)).await;
+        // 换源重试时必须把**字节进度清零**：上一个源已经往目录里写了一堆垃圾，
+        // 继续累加会让前端看到「换了镜像反而进度倒退/不动」的假象。
+        if idx > 0 {
+            mgr.set_bytes(c.id, 0, 0).await;
+        }
         // ⚠ 不能用 `cmd.output()` + `tokio::time::timeout`（旧实现）：
         //  ① `output()` 把 Child 吃进 future，timeout 触发时 future 被丢弃 →
         //     `kill_on_drop` 只杀直接子进程（npm.cmd），真实 node 孙进程变孤儿
@@ -1338,10 +1564,18 @@ async fn npm_install(
         {
             Ok(o) => o,
             Err(e) => {
+                // 失败原因必须同时进 log 与 install 步 detail：只写 error 字段的话，
+                // 前端滚动区里仍是「正在下载安装」，用户看不到卡在哪。
+                mgr.push_log(c.id, &format!("安装中断（镜像 {}）: {}", registry, e)).await;
+                mgr.set_step(c.id, "install", STEP_FAILED, &e).await;
                 last_err = e;
                 // 取消必须立即收敛，绝不能再去试下一个源（用户已经点了取消）。
                 if token.is_cancelled() {
                     return Err("已取消".into());
+                }
+                if has_next {
+                    // 换源重试：install 步回到 running，否则前端会一直停在 failed。
+                    mgr.set_step(c.id, "install", STEP_RUNNING, &format!("切换镜像源重试 {}", spec)).await;
                 }
                 continue;
             }
@@ -1349,10 +1583,12 @@ async fn npm_install(
         if out.success {
             if is_installed(c) {
                 tracing::info!("[cli-connector] {} 安装完成（镜像 {}）", c.id, registry);
+                mgr.set_step(c.id, "install", STEP_DONE, &format!("{} 安装完成", spec)).await;
+                mgr.push_log(c.id, &format!("安装完成（镜像 {}）", registry)).await;
                 return Ok(());
             }
             // 装成功但二进制不在：区分「脚本被禁」与「上游结构变了」，避免甩锅上游。
-            return Err(format!(
+            let e = format!(
                 "安装 {} 完成但未找到可执行文件 {}。{}{}",
                 spec,
                 entry_path(c).display(),
@@ -1366,7 +1602,11 @@ async fn npm_install(
                     let tail = truncate(out.stdout.trim(), 300);
                     if tail.is_empty() { String::new() } else { format!(" npm 输出: {}", tail) }
                 }
-            ));
+            );
+            push_npm_output_tails(c, mgr, &out).await;
+            mgr.set_step(c.id, "install", STEP_FAILED, &e).await;
+            mgr.push_log(c.id, &e).await;
+            return Err(e);
         }
         // 失败原因不能只看 stderr：npm 把 postinstall 脚本的输出打到 **stdout**，
         // 而钉钉/飞书的平台二进制恰恰靠 postinstall 下载/解包（钉钉包实测
@@ -1379,13 +1619,53 @@ async fn npm_install(
         if detail.is_empty() {
             detail = format!("（npm 未输出错误详情，退出码 {:?}）", out.code);
         }
+        // npm 自己的输出尾部必须进 log：error 字段只留一句摘要，滚动区才是排查现场。
+        push_npm_output_tails(c, mgr, &out).await;
         last_err = format!(
             "安装 {} 失败（镜像 {}）: {}",
             spec, registry, detail
         );
+        mgr.push_log(c.id, &last_err).await;
+        mgr.set_step(c.id, "install", STEP_FAILED, &last_err).await;
         // 非最后一个源：继续尝试回退源。
+        if has_next {
+            mgr.set_step(c.id, "install", STEP_RUNNING, &format!("切换镜像源重试 {}", spec)).await;
+        }
     }
+    // 循环结束后 last_err 必非空（每条路径要么 return 要么赋值），仍兜底防呆。
+    if last_err.is_empty() {
+        last_err = format!("安装 {} 失败（无可用镜像源）", format!("{}@{}", c.npm_pkg, c.npm_version));
+    }
+    mgr.set_step(c.id, "install", STEP_FAILED, &last_err).await;
+    mgr.push_log(c.id, &last_err).await;
     Err(last_err)
+}
+
+/// 把 npm 一次尝试的 stdout/stderr **尾部**逐行送进会话日志（失败诊断用）。
+///
+/// 只在失败路径调用：成功时 npm 的输出全是进度噪音，进 log 只会淹没关键信息。
+/// 每行过 [`push_log_line`]（剥 ANSI + 截断 + 20 条上限），所以这里可以放心把
+/// 尾部整段丢进去，不需要自己再截。
+///
+/// ⚠ 这里刻意用下标循环取尾部 8 行而**不是** `lines().rev().take(8)`：契约扫描器
+/// （mcp-market-contract.test.js）禁止生产代码出现 `.take(<数字>)`（那正是历史上
+/// 截断管道导致死锁的写法），用 `.take(` 会让护栏误报。
+async fn push_npm_output_tails(
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+    out: &NpmAttempt,
+) {
+    for (name, text) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let start = lines.len().saturating_sub(NPM_LOG_TAIL_LINES);
+        for line in lines[start..].iter().rev() {
+            mgr.push_log(c.id, &format!("npm {}: {}", name, line)).await;
+        }
+    }
 }
 
 /// npm install 单次尝试的 Command（无窗口 + 脚本策略 + registry）。
@@ -1440,6 +1720,106 @@ struct NpmAttempt {
     stderr: String,
 }
 
+/// 递归统计目录已落盘字节数（含 node_modules）。
+///
+/// 为什么用目录体积当进度：npm 的进度条只写 TTY，我们拿的是管道，`--json` 之外的
+/// 进度信息一律拿不到；而「磁盘上已经装了多少字节」是唯一**真实**且不需要解析
+/// 厂商私有输出的信号（钉钉包实测 141MB，用户就是在这几分钟里看着空弹窗）。
+///
+/// * 用 `DirEntry::metadata()`（= symlink_metadata）：**不跟随软链**，否则 npm 建的
+///   链接一旦成环，扫描会无限递归把 CPU 打满。
+/// * 单个条目读不到就跳过：安装中途目录正在被写，瞬时 `NotFound`/占用是常态，
+///   绝不能因此让采样 task panic（panic 会让采样彻底消失，用户又回到干等）。
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let Ok(md) = entry.metadata() else { continue };
+            if md.is_dir() {
+                stack.push(entry.path());
+            } else if md.is_file() {
+                // saturating_add：体积再大也不能在算术上溢出 panic。
+                total = total.saturating_add(md.len());
+            }
+        }
+    }
+    total
+}
+
+/// 装包期间的落盘字节采样器。`stop()` **幂等**（取消令牌 + abort 一次）。
+struct SizeSampler {
+    token: tokio_util::sync::CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SizeSampler {
+    /// 停采样。必须在进程退出 / 取消 / 超时**三条路径**上都调用：漏一条就会留下
+    /// 一个每 500ms 扫整棵 node_modules 的后台 task，把用户磁盘 IO 打满。
+    ///
+    /// 注：`abort()` 停不掉已经在跑的 `spawn_blocking`（blocking 池不可取消），所以
+    /// 最多多扫完最后一次——有界、可接受；真正保证「不再写会话」的是 task 内部
+    /// 写之前的 `is_cancelled()` 复查。
+    fn stop(&mut self) {
+        self.token.cancel();
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+/// 起一个每 500ms 采样连接器目录体积、写入会话 `receivedBytes` 的后台 task。
+///
+/// # 为什么必须是独立 task 而不是塞进 select! 主循环
+///
+/// 主循环的三个分支（取消 / 超时 / `child.wait()`）是子进程生命周期的**唯一**控制
+/// 点，加第四个分支会改变取消与超时的先后语义。采样是纯旁路观测，独立 task 天然
+/// 不会影响主循环，也不会引入死锁：它只在 `set_bytes` 里短暂持 `sessions` 锁，而
+/// 主循环任何分支都不在持锁状态下等待它。
+///
+/// # 为什么统计必须 spawn_blocking
+///
+/// 扫 141MB 的 node_modules 是同步 IO（数万次 stat），放 async 上下文会占住 tokio
+/// worker —— 与 `status()`/`cancel()` 里同样的理由，必须挪进 blocking 池。
+fn spawn_install_size_sampler(
+    id: &str,
+    dir: &Path,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+) -> SizeSampler {
+    // child_token：外部取消（用户点取消）时采样自动停；stop() 只取消子令牌，
+    // 绝不反向影响主流程的取消语义。
+    let stop = token.child_token();
+    let stop_for_task = stop.clone();
+    let mgr2 = Arc::clone(mgr);
+    let dir2 = dir.to_path_buf();
+    let key = id.to_string();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_for_task.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            }
+            if stop_for_task.is_cancelled() {
+                break;
+            }
+            let d = dir2.clone();
+            let size = tokio::task::spawn_blocking(move || dir_size_bytes(&d)).await.ok();
+            // 写之前再查一次：stop() 之后不该再改动会话（否则会覆盖终态的字节数）。
+            if stop_for_task.is_cancelled() {
+                break;
+            }
+            if let Some(n) = size {
+                // total 未知填 0：npm 包体积由 registry 元数据 + postinstall 决定，
+                // 拿不到可信总量时**绝不编造**，前端按「只有已下载」渲染。
+                mgr2.set_bytes(&key, n, 0).await;
+            }
+        }
+    });
+    SizeSampler { token: stop, handle: Some(handle) }
+}
+
 /// 跑一次 npm install，**可取消 / 可超时 / 登记 PID**。
 ///
 /// 与 [`run_cli`] 同一套生命周期，理由见调用点注释：旧实现用
@@ -1469,12 +1849,18 @@ async fn run_npm_install_attempt(
     // 并发 drain：npm 的 postinstall 输出可能很大，只读 stdout 会双向死锁。
     let out_task = stdout.map(|s| tokio::spawn(drain_capped(s, MAX_COLLECTED_OUTPUT)));
     let err_task = stderr.map(|s| tokio::spawn(drain_capped(s, MAX_COLLECTED_OUTPUT)));
+    // 落盘字节进度采样：npm 不吐结构化进度（它的进度条是 TTY 专用的，我们拿的是
+    // 管道），唯一能诚实反映「到底装了多少」的信号就是**连接器目录的实时体积**。
+    // 采样独立成 task，绝不参与下面 select! 主循环 —— 主循环的三个分支（取消 /
+    // 超时 / wait）是子进程生命周期的唯一控制点，塞第四个分支会改变取消语义。
+    let mut sampler = spawn_install_size_sampler(c.id, dir, mgr, token);
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(NPM_INSTALL_TIMEOUT_SECS);
-    let status = loop {
+    let waited = loop {
         tokio::select! {
             _ = token.cancelled() => {
                 tracing::warn!("[cli-connector] {} 安装已取消，杀掉进程树", c.id);
+                sampler.stop();
                 kill_registered_tree(pid_slot, Some(&mut child)).await;
                 return Err("已取消".into());
             }
@@ -1483,6 +1869,7 @@ async fn run_npm_install_attempt(
                     "[cli-connector] {} 安装超时（{}s，镜像 {}），杀掉进程树",
                     c.id, NPM_INSTALL_TIMEOUT_SECS, registry
                 );
+                sampler.stop();
                 kill_registered_tree(pid_slot, Some(&mut child)).await;
                 return Err(format!(
                     "安装 {} 超时（{} 秒，镜像 {}）",
@@ -1493,10 +1880,15 @@ async fn run_npm_install_attempt(
                 // 进程退出后立刻清 PID 槽：否则 cancel() 事后会拿这个**已退出**的
                 // PID 去 taskkill，Windows 上 PID 会被复用，可能误杀无关进程。
                 if let Ok(mut g) = pid_slot.lock() { *g = None; }
-                break st.map_err(|e| format!("等待 npm 失败: {}", e))?;
+                // ⚠ 这里**不能**用 `?` 提前返回：那样会跳过下面的 sampler.stop()，
+                // 留下一个每 500ms 扫整棵 node_modules 的孤儿 task。统一先 break。
+                break st;
             }
         }
     };
+    // 进程已退出（或 wait 出错）：先停采样（否则它会继续每 500ms 扫盘），再收尾。
+    sampler.stop();
+    let status = waited.map_err(|e| format!("等待 npm 失败: {}", e))?;
     let stdout_tail = await_drain(out_task).await;
     let stderr_tail = await_drain(err_task).await;
     let _ = mgr;
@@ -1547,6 +1939,38 @@ where
     String::from_utf8_lossy(kept.make_contiguous()).into_owned()
 }
 
+/// 往「尾部保留」缓冲追加一行（上限 [`MAX_COLLECTED_OUTPUT`]，超出丢头部）。
+fn append_capped(buf: &std::sync::Mutex<String>, line: &str) {
+    if let Ok(mut g) = buf.lock() {
+        g.push_str(line);
+        g.push('\n');
+        if g.len() > MAX_COLLECTED_OUTPUT {
+            let cut = g.len() - MAX_COLLECTED_OUTPUT;
+            // 从 char 边界切，避免切坏 UTF-8。
+            let mut idx = cut;
+            while idx < g.len() && !g.is_char_boundary(idx) {
+                idx += 1;
+            }
+            let rest = g[idx..].to_string();
+            *g = rest;
+        }
+    }
+}
+
+/// 这一行是否值得作为「当前阶段提示」展示给用户（写进会话 message）。
+///
+/// 厂商 CLI 会输出大量装饰/空行/进度噪音，全部上屏会让弹窗文字乱跳。只放行
+/// 含中文或 ASCII 字母、且长度适中的「可读」行；URL 行已由 [`extract_auth_url`]
+/// 处理，不在此列。
+fn is_user_facing_hint(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.len() > 120 {
+        return false;
+    }
+    // 纯符号/进度条（如 "⠋"、"..."、"===="）不上屏。
+    t.chars().any(|ch| ch.is_alphanumeric())
+}
+
 /// 等一个 drain task 收尾（没有管道时返回空串）。
 async fn await_drain(task: Option<tokio::task::JoinHandle<String>>) -> String {
     match task {
@@ -1564,11 +1988,15 @@ async fn kill_registered_tree(
     child: Option<&mut tokio::process::Child>,
 ) {
     let pid = pid_slot.lock().ok().and_then(|mut g| g.take());
+    // ⚠ 顺序要紧：**先**按 PID 杀整棵树，再 kill 直接子进程兜底。
+    // `taskkill /T` 要遍历「以该 PID 为根」的子树，直接子进程一旦先被
+    // `ch.kill()` 杀掉，PID 已退出，Windows 找不到这棵树，孙进程 node 就成了
+    // 继续写盘的孤儿 —— 正是本函数要防的事（2026-12-08 codereview）。
+    kill_process_tree(pid);
     if let Some(ch) = child {
-        // kill_on_drop(true) 只杀直接子进程；这里显式杀树覆盖孙进程。
+        // kill_on_drop(true) 只杀直接子进程；上面已覆盖整棵树，这里只兜底。
         let _ = ch.kill().await;
     }
-    kill_process_tree(pid);
 }
 
 /// 跑一次 CLI 命令，返回 stdout（非零退出码返回 Err，带 stderr 摘要）。
@@ -1587,7 +2015,6 @@ async fn kill_registered_tree(
 async fn run_cli(
     c: &CliConnector,
     args: &[&str],
-    capture_url: bool,
     mgr: &Arc<CliConnectorManager>,
     token: &tokio_util::sync::CancellationToken,
     pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
@@ -1616,10 +2043,33 @@ async fn run_cli(
     }
     let stdout = child.stdout.take().ok_or_else(|| "无 stdout".to_string())?;
     let stderr = child.stderr.take();
-    // 并发排空 stderr，保留尾部用于报错诊断（否则失败只有「退出码 1」）。
     // ⚠ 必须把**整个流**读完：`take(N)` 读到上限就停，管道没人排空 → 子进程
     // 写满 64KB 缓冲后阻塞在 write，我们卡在 wait()，死锁到超时（见 drain_capped）。
-    let stderr_task = stderr.map(|e| tokio::spawn(drain_capped(e, MAX_COLLECTED_OUTPUT)));
+    //
+    // # stderr 必须与 stdout **同等对待**（2026-12-07 用户报障真因）
+    //
+    // 钉钉 `dws auth login -y --no-browser` 把授权 URL 打到 **stderr**（本机实测：
+    // stdout 全程为空，`https://login.dingtalk.com/oauth2/auth?...` 在 stderr）。
+    // 旧实现只把 stderr 交给 drain_capped 当「错误尾巴」，**从不抓 URL**，于是
+    // 钉钉会话永远停在 authorizing / authorizationUrl 为空，前端干等到 900s 超时。
+    // 企微恰好打在 stdout 所以从未暴露。厂商 CLI「提示走 stderr」是常见约定，
+    // 不能按流区分「数据 / 错误」。现在 stderr 逐行经 channel 送给主循环，与
+    // stdout 一样抓 URL、一样留痕；尾部仍由同一 task 维护用于报错诊断。
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let stderr_tail = Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_task = stderr.map(|e| {
+        let tail = Arc::clone(&stderr_tail);
+        let tx = err_tx;
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(e).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                append_capped(&tail, &line);
+                // channel 满时丢弃（只为实时抓 URL，丢了也不影响错误尾部）。
+                let _ = tx.try_send(line);
+            }
+        })
+    });
     // `lines()` 来自 AsyncBufReadExt，必须显式引入（tokio 的 BufReader 本身没有）。
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(stdout).lines();
@@ -1642,25 +2092,33 @@ async fn run_cli(
             _ = tokio::time::sleep_until(deadline) => {
                 tracing::warn!("[cli-connector] {} 命令超时（{}s），杀掉进程树", c.id, timeout_secs);
                 kill_registered_tree(pid_slot, Some(&mut child)).await;
-                return Err(format!("{} 授权超时（{} 秒）", c.name_en, timeout_secs));
+                // 措辞按命令族区分：verify/setup 超时不是「授权超时」，
+                // 统一说授权超时会把用户引向错误的重试方向。
+                let what = if args.first() == Some(&"auth") { "授权" } else { "执行" };
+                return Err(format!("{} {}超时（{} 秒）", c.name_en, what, timeout_secs));
+            }
+            // stderr 行：与 stdout 完全同等待遇（抓 URL + 留痕 + 可读提示上屏）。
+            Some(line) = err_rx.recv() => {
+                absorb_line(&line, &mut collected, c, mgr).await;
             }
             next = lines.next_line() => {
                 match next {
-                    Ok(Some(line)) => {
-                        // 逐行读：授权 URL 必须在 CLI **还在等扫码**时就抓到，
-                        // 否则用户拿不到入口。
-                        if collected.len() < MAX_COLLECTED_OUTPUT {
-                            collected.push_str(&line);
-                            collected.push('\n');
-                        }
-                        if capture_url {
-                            if let Some(url) = extract_auth_url(c, line.as_str()) {
-                                tracing::info!("[cli-connector] {} 抓到授权 URL（{} 字节）", c.id, url.len());
-                                mgr.set_auth_url(c.id, &url).await;
+                    Ok(Some(line)) => absorb_line(&line, &mut collected, c, mgr).await,
+                    Ok(None) => {
+                        // stdout 已结束不等于流程结束：stderr 可能还在输出（钉钉的
+                        // URL 就在 stderr）。等 stderr 也排空再退出循环。
+                        // ⚠ 必须先把 channel 里**已排队**的行逐条 absorb 完再等关闭：
+                        // 直接 `err_rx.recv().await.is_none()` 只判「channel 关了没」，
+                        // 会把排队行全部丢弃（钉钉 stdout 先 EOF、URL 还在队列里时
+                        // 恰好复现原报障）。recv_many 一次取空队列，关闭后返回 0。
+                        let mut pending = Vec::new();
+                        while err_rx.recv_many(&mut pending, 64).await > 0 {
+                            for line in pending.drain(..) {
+                                absorb_line(&line, &mut collected, c, mgr).await;
                             }
                         }
+                        break;
                     }
-                    Ok(None) => break,
                     // 读取出错不能静默吞掉后无限 wait（那会永久挂住）。
                     Err(e) => {
                         read_err = Some(format!("读取 {} 输出失败: {}", c.name_en, e));
@@ -1674,20 +2132,64 @@ async fn run_cli(
     if let Ok(mut g) = pid_slot.lock() {
         *g = None;
     }
-    let err_tail = await_drain(stderr_task).await;
+    if let Some(t) = stderr_task {
+        t.await.ok();
+    }
+    let err_tail = stderr_tail.lock().map(|g| g.clone()).unwrap_or_default();
     if let Some(e) = read_err {
         return Err(e);
     }
+    // 非零退出的错误摘要只取 stderr：stdout 现在也混有 stderr 提示行（absorb_line
+    // 统一收集），若拿 collected 兜底会把「请扫码…」这类提示当错误原因展示。
     if !status.success() {
         let tail = truncate(err_tail.trim(), 400);
         return Err(format!(
-            "{} 授权未完成（退出码 {:?}）{}",
+            "{} 命令失败（退出码 {:?}）{}",
             c.name_en,
             status.code(),
             if tail.is_empty() { String::new() } else { format!(": {}", tail) }
         ));
     }
+    // stdout 为空（钉钉 auth login 全程只写 stderr）时用 stderr 兜底：
+    // confirmed_authorization 按行找 JSON，混入的提示行会被 first_json_object 跳过；
+    // 企微 verify 的 `authorized` 判定是精确行匹配，提示行不会造成假阳性。
+    if collected.trim().is_empty() && !err_tail.trim().is_empty() {
+        return Ok(err_tail);
+    }
     Ok(collected)
+}
+
+/// 把一行 CLI 输出（stdout 或 stderr，**同等待遇**）并入 collected、抓授权 URL、
+/// 把可读提示写进会话 message 与会话日志。抽成独立函数是为了让 EOF 收尾路径与
+/// select! 主循环复用同一份逻辑（两处各写一份曾导致 EOF 路径把排队行整批丢弃）。
+async fn absorb_line(
+    line: &str,
+    collected: &mut String,
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+) {
+    if collected.len() < MAX_COLLECTED_OUTPUT {
+        collected.push_str(line);
+        collected.push('\n');
+    }
+    // 逐行读：授权 URL 必须在 CLI **还在等扫码**时就抓到，否则用户拿不到入口。
+    if c.capture_url {
+        if let Some(url) = extract_auth_url(c, line) {
+            tracing::info!("[cli-connector] {} 抓到授权 URL（{} 字节）", c.id, url.len());
+            mgr.set_auth_url(c.id, &url).await;
+            return;
+        }
+    }
+    if is_user_facing_hint(line) {
+        let hint = strip_ansi(line).trim().to_string();
+        // JSON 行不是给人看的提示（飞书 --json 的输出动辄整行 JSON），不上屏。
+        if !hint.is_empty() && !hint.starts_with('{') && !hint.starts_with('[') {
+            mgr.set_message(c.id, &hint).await;
+            // 同一行也进会话日志：message 只留**最新**一行，用户与排查者要的是
+            // 「这一路 CLI 到底说了什么」的滚动记录（授权卡住时唯一有信息量的东西）。
+            mgr.push_log(c.id, &hint).await;
+        }
+    }
 }
 
 /// 校验授权是否真的生效（各厂商判定不同，见 [`confirmed_authorization`]）。
@@ -1703,7 +2205,6 @@ async fn verify(
     let out = run_cli(
         c,
         c.verify_args,
-        false,
         mgr,
         token,
         pid_slot,
@@ -1962,39 +2463,134 @@ async fn run_flow(
     token: &tokio_util::sync::CancellationToken,
     pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
 ) -> Result<(), String> {
+    // 整个流程包一层收口：任何 Err 都要把「当前还在 running 的那一步」翻成 failed
+    // 并写上原因，否则前端看到的是「永远转圈」——正是用户报障的那一幕。
+    // `error` 字段仍由 start() 的收尾任务原样回填，这里一个字节都不碰。
+    let result = run_flow_inner(c, mgr, token, pid_slot).await;
+    if let Err(e) = &result {
+        // `e` 是 &String；Deref 到 &str 交给收口函数（不要写成 &e，那是 &&String）。
+        fail_running_step(c, mgr, e).await;
+    }
+    result
+}
+
+/// 把当前处于 running 的步骤翻成 failed，并把原因写进日志与该步 detail。
+///
+/// 只翻 running 的那一步：已经 done/skipped 的步骤不该被后续失败「连坐」，否则
+/// 用户会看到「装包失败」和「授权失败」同时亮红，完全误导排查方向。
+async fn fail_running_step(c: &CliConnector, mgr: &Arc<CliConnectorManager>, reason: &str) {
+    let mut map = mgr.sessions.lock().await;
+    if let Some(s) = map.get_mut(c.id) {
+        // 取消的会话不回填（cancel() 已把 phase 置 idle，前端要显示的是「已取消」
+        // 而不是一堆红叉）。
+        if s.cancel.is_cancelled() {
+            return;
+        }
+        let mut hit = false;
+        for step in s.status.steps.iter_mut() {
+            if step.state == STEP_RUNNING {
+                step.state = STEP_FAILED.to_string();
+                step.detail = truncate(reason.trim(), CLI_LOG_LINE_MAX_CHARS);
+                hit = true;
+                break;
+            }
+        }
+        // 没有 running 步 = 失败发生在两步之间的 await 点（如「装包失败后、授权启动前」
+        // 的取消检查）。此时把**第一个还没走完的步**标 failed，绝不能出现
+        // 「error 有值但 steps 全 pending」的自相矛盾快照。
+        if !hit {
+            if let Some(step) = s
+                .status
+                .steps
+                .iter_mut()
+                .find(|s| s.state == STEP_PENDING)
+            {
+                step.state = STEP_FAILED.to_string();
+                step.detail = truncate(reason.trim(), CLI_LOG_LINE_MAX_CHARS);
+            }
+        }
+        push_log_line(&mut s.status.log, &format!("失败: {}", reason));
+    }
+}
+
+/// [`run_flow`] 的实体。步骤推进写在每一步入口/出口，规则只有一条：
+/// **进入某步先置 running，成功置 done，出错由外层 [`fail_running_step`] 收口。**
+async fn run_flow_inner(
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
+) -> Result<(), String> {
     if !is_installed(c) {
         tracing::info!("[cli-connector] {} 未安装，走 npm install", c.id);
         mgr.set_phase(c.id, "installing", &format!("正在下载 {} {}", c.npm_pkg, c.npm_version)).await;
+        // install 步的 running/done/failed 由 npm_install 内部推进（含 runtime 步）。
         npm_install(c, mgr, token, pid_slot).await?;
     } else {
         tracing::info!("[cli-connector] {} 已安装，跳过 npm install", c.id);
+        // 已装好：两步都直接终态。runtime 记 skipped（本次会话没碰运行环境），
+        // install 记 done（包确实在盘上）。给 skipped 而不是 done，是为了让用户
+        // 一眼看出「这次没有下载任何东西」。
+        mgr.set_step(c.id, "runtime", STEP_SKIPPED, "本机已有 npm，无需准备运行环境").await;
+        mgr.set_step(c.id, "install", STEP_DONE, "已安装，跳过下载").await;
+        mgr.push_log(c.id, "检测到已安装的 CLI，跳过下载安装").await;
     }
     if token.is_cancelled() {
         return Err("已取消".into());
     }
+    // 首次使用前置：先用校验命令探测 CLI 是否「尚未配置」（飞书在没建应用时
+    // `auth login` 直接以退出码 3 失败并提示 `config init --new`）。只有声明了
+    // setup_args 且探测输出含 not_configured 才跑；已配置的老用户零影响。
+    if !c.setup_args.is_empty() {
+        // ⚠ 未配置时 `auth status` 以非零码退出，run_cli 返回 Err 并把输出带在
+        // 错误串里 —— 只看 Ok 会漏判（本机实测：飞书首装直接跳过了前置步骤）。
+        let probe = run_cli(c, c.verify_args, mgr, token, pid_slot, CLI_VERIFY_TIMEOUT_SECS).await;
+        let probe_text = match &probe {
+            Ok(out) => out.clone(),
+            Err(e) => e.clone(),
+        };
+        if probe_text.contains("not_configured") {
+            tracing::info!("[cli-connector] {} 尚未配置应用，先执行前置初始化", c.id);
+            mgr.set_phase(c.id, "authorizing", &format!("首次使用，请先完成 {} 应用配置", c.name_zh)).await;
+            // 前置初始化仍属「授权」这一步（用户要在浏览器里完成应用配置）。
+            mgr.set_step(c.id, "auth", STEP_RUNNING, &format!("首次使用，请先完成 {} 应用配置", c.name_zh)).await;
+            run_cli(c, c.setup_args, mgr, token, pid_slot, CLI_AUTH_TIMEOUT_SECS).await?;
+            if token.is_cancelled() {
+                return Err("已取消".into());
+            }
+        }
+    }
     mgr.set_phase(c.id, "authorizing", &format!("正在拉起 {} 授权", c.name_zh)).await;
+    mgr.set_step(c.id, "auth", STEP_RUNNING, &format!("等待扫码授权（{}）", c.name_zh)).await;
+    mgr.push_log(c.id, &format!("拉起 {} 授权命令，等待用户扫码", c.name_en)).await;
     run_cli(
         c,
         c.auth_args,
-        c.capture_url,
         mgr,
         token,
         pid_slot,
         CLI_AUTH_TIMEOUT_SECS,
     )
     .await?;
+    mgr.set_step(c.id, "auth", STEP_DONE, "授权命令已完成").await;
     if token.is_cancelled() {
         return Err("已取消".into());
     }
     mgr.set_phase(c.id, "verifying", "正在校验授权状态").await;
+    mgr.set_step(c.id, "verify", STEP_RUNNING, "正在校验授权状态").await;
     let ok = verify(c, mgr, token, pid_slot).await?;
     tracing::info!("[cli-connector] {} 授权校验结果: {}", c.id, ok);
     if !ok {
-        return Err(format!(
+        let e = format!(
             "{} 授权未生效：校验命令已成功执行但未报告已授权状态，请重试",
             c.name_zh
-        ));
+        );
+        // verify 步必须留 failed + 原因：这是「扫码完了却没生效」的唯一线索。
+        mgr.set_step(c.id, "verify", STEP_FAILED, &e).await;
+        mgr.push_log(c.id, &e).await;
+        return Err(e);
     }
+    mgr.set_step(c.id, "verify", STEP_DONE, "授权校验通过").await;
     // 收尾临界区：取消后绝不写盘。
     if token.is_cancelled() {
         return Err("已取消".into());
@@ -2008,6 +2604,7 @@ async fn run_flow(
     if let Err(e) = publish_skill(c) {
         tracing::warn!("{} 技能发布失败（授权本身已生效）: {}", c.id, e);
     }
+    mgr.push_log(c.id, "授权完成，已发布连接器技能").await;
     Ok(())
 }
 
@@ -2880,6 +3477,68 @@ mod tests {
         );
     }
 
+    /// 钉钉的授权 URL **只在 stderr**（2026-12-07 本机实测），`extract_auth_url`
+    /// 对 stderr 行必须同样有效；源码护栏钉住 run_cli 的 stderr 必须进主循环抓 URL。
+    #[test]
+    fn stderr_lines_must_feed_auth_url_extraction() {
+        let dingtalk = find("dingtalk").expect("钉钉必须收录");
+        // 实测 stderr 原文（去掉 callerUmt 噪音，保留形状）。
+        let line = "  https://login.dingtalk.com/oauth2/auth?caller=dws&client_id=dingxx&redirect_uri=http%3A%2F%2F127.0.0.1%3A5819%2Fcallback&response_type=code";
+        let url = extract_auth_url(dingtalk, line).expect("stderr 行里的钉钉授权 URL 必须被抓到");
+        assert!(url.starts_with("https://login.dingtalk.com/oauth2/auth"), "抓到的是 {url}");
+
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("生产代码段");
+        let run_cli = prod
+            .split("async fn run_cli(")
+            .nth(1)
+            .expect("必须有 run_cli");
+        let body = run_cli.split("\nasync fn ").next().unwrap_or(run_cli);
+        assert!(
+            body.contains("Some(line) = err_rx.recv() =>"),
+            "run_cli 必须把 stderr 逐行送进 select! 主循环（钉钉 URL 在 stderr）"
+        );
+        assert!(
+            body.contains("append_capped(&tail, &line)"),
+            "stderr 必须持续读完并保留尾部（防死锁 + 诊断）"
+        );
+        // 2026-12-08 codereview：stdout EOF 收尾曾写成 `err_rx.recv().await.is_none()`
+        // —— 那只是「等 channel 关闭」，会把**已排队**的 stderr 行整批丢弃（钉钉
+        // stdout 先 EOF、授权 URL 还在队列里时恰好复现原报障）。收尾必须用
+        // recv_many 把队列逐条 absorb 完再退出。
+        assert!(
+            body.contains("err_rx.recv_many(&mut pending, 64)"),
+            "stdout EOF 后必须把 stderr channel 里已排队的行逐条处理完（不能只等关闭丢行）"
+        );
+        assert!(
+            body.contains("absorb_line(&line, &mut collected, c, mgr)"),
+            "EOF 收尾与 select! 主循环必须复用同一份 absorb_line（两处各写一份曾导致丢行）"
+        );
+    }
+
+    /// 2026-12-08 codereview：stderr-only 的 CLI（钉钉 auth/status 全程只写 stderr）
+    /// 成功退出时 stdout 为空。run_cli 必须用 stderr 尾部兜底作为输出，否则
+    /// `confirmed_authorization` 拿到空串永远判 false —— 用户扫码成功却被判
+    /// 「授权未生效」。源码护栏钉住这个兜底分支存在。
+    #[test]
+    fn run_cli_must_fall_back_to_stderr_when_stdout_empty() {
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("生产代码段");
+        let run_cli = prod
+            .split("async fn run_cli(")
+            .nth(1)
+            .expect("必须有 run_cli");
+        let body = run_cli.split("\nasync fn ").next().unwrap_or(run_cli);
+        assert!(
+            body.contains("collected.trim().is_empty()") && body.contains("return Ok(err_tail)"),
+            "stdout 为空时必须回退 stderr 尾部（钉钉 verify 的 JSON 只在 stderr）"
+        );
+    }
+
     /// drain 必须把**整个流读完**，绝不能用 `take(N)` 截断。
     ///
     /// 2026-12-08 codereview P1-3：旧实现在 npm 的 stdout/stderr 与 `run_cli` 的
@@ -3049,5 +3708,178 @@ mod tests {
                 c.id
             );
         }
+    }
+
+    // ─── 进度可视化（steps / 字节 / 日志 / 耗时）─────────────────────────────
+
+    /// 新字段在「无会话」快照下必须是确定的空态：四步全 pending、日志空、字节 0。
+    ///
+    /// 前端用「steps 全 pending」判定「还没开始」并决定要不要画进度条；初值给错
+    /// （比如全 done）会让用户看到一张假的「已完成」清单，比没有进度更糟。
+    #[test]
+    fn idle_status_has_four_pending_steps_and_empty_progress() {
+        let c = find("wecom").expect("企微必须在表里");
+        let st = CliConnectorManager::idle_status(c);
+        assert_eq!(st.steps.len(), 4, "固定四步，一个都不能少");
+        let ids: Vec<&str> = st.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["runtime", "install", "auth", "verify"], "步骤 id 与顺序是前端契约");
+        for s in &st.steps {
+            assert_eq!(s.state, STEP_PENDING, "{} 初始必须是 pending", s.id);
+            assert!(s.detail.is_empty(), "{} 初始 detail 必须为空", s.id);
+        }
+        assert!(st.log.is_empty(), "无会话不得带日志");
+        assert_eq!(st.received_bytes, 0);
+        assert_eq!(st.total_bytes, 0);
+        assert_eq!(st.elapsed_secs, 0);
+    }
+
+    /// 序列化后新字段是驼峰，且**旧字段一个都没丢**（前端与契约测试都依赖旧形状）。
+    ///
+    /// 只做新增是硬约束：前端的 `phase === 'idle' && !st.authorizationUrl` 判据、
+    /// 契约测试对 authorizationUrl 的断言，都在旧字段上；改坏一个就是线上事故。
+    #[test]
+    fn cli_status_serializes_new_camel_fields_and_keeps_legacy_ones() {
+        let c = find("dingtalk").expect("钉钉必须在表里");
+        let v = serde_json::to_value(CliConnectorManager::idle_status(c)).expect("必须能序列化");
+
+        // 旧字段全部还在，名字与类型一字不改。
+        for k in ["id", "phase", "authorizationUrl", "message", "error", "dir", "installed", "authorized"] {
+            assert!(v.get(k).is_some(), "旧字段 {} 不得丢失", k);
+        }
+        assert_eq!(v["authorizationUrl"], json!(""));
+        assert_eq!(v["phase"], json!("idle"));
+
+        // 新字段：驼峰命名 + 正确类型。
+        assert_eq!(v["receivedBytes"], json!(0));
+        assert_eq!(v["totalBytes"], json!(0));
+        assert_eq!(v["elapsedSecs"], json!(0));
+        assert!(v["log"].as_array().expect("log 必须是数组").is_empty());
+        let steps = v["steps"].as_array().expect("steps 必须是数组");
+        assert_eq!(steps.len(), 4);
+        for s in steps {
+            assert!(s["id"].is_string() && s["state"].is_string() && s["detail"].is_string());
+        }
+        // 蛇形名**不得**出现：serde 没 rename 的话前端读到的是 received_bytes。
+        for snake in ["received_bytes", "total_bytes", "elapsed_secs"] {
+            assert!(v.get(snake).is_none(), "{} 必须被 rename 成驼峰", snake);
+        }
+    }
+
+    /// 步骤推进是纯逻辑：未知 id 不动任何东西，空 detail 保留原值，非空覆盖。
+    #[test]
+    fn advance_step_transitions_state_and_detail() {
+        let mut steps = initial_steps();
+
+        // 未知 id：返回 false 且不新增步骤（前端按固定四步渲染，多出来会错位）。
+        assert!(!advance_step(&mut steps, "nope", STEP_RUNNING, "x"));
+        assert_eq!(steps.len(), 4);
+
+        // 进入某步 → running。
+        assert!(advance_step(&mut steps, "install", STEP_RUNNING, "正在下载 dingtalk-workspace-cli@1.0.68"));
+        assert_eq!(steps[1].state, STEP_RUNNING);
+        assert!(steps[1].detail.contains("正在下载"));
+
+        // 只改状态不传 detail：必须**保留**原 detail（否则失败原因会被清掉）。
+        assert!(advance_step(&mut steps, "install", STEP_DONE, ""));
+        assert_eq!(steps[1].state, STEP_DONE);
+        assert!(steps[1].detail.contains("正在下载"), "空 detail 不得清掉已有说明");
+
+        // 失败带原因：覆盖 detail，并按上限截断。
+        let long = "e".repeat(CLI_LOG_LINE_MAX_CHARS * 3);
+        assert!(advance_step(&mut steps, "auth", STEP_FAILED, &long));
+        assert_eq!(steps[2].state, STEP_FAILED);
+        assert!(
+            steps[2].detail.chars().count() <= CLI_LOG_LINE_MAX_CHARS + 1,
+            "detail 必须截断到 {} 字符内",
+            CLI_LOG_LINE_MAX_CHARS
+        );
+
+        // 其余步骤不受影响。
+        assert_eq!(steps[0].state, STEP_PENDING);
+        assert_eq!(steps[3].state, STEP_PENDING);
+    }
+
+    /// 日志必须：剥 ANSI、逐行截断、超过 20 条丢最旧、空行直接丢。
+    ///
+    /// 丢最旧而不是丢最新是硬要求：排查装包/授权失败只看**最后**发生了什么。
+    #[test]
+    fn push_log_line_strips_ansi_truncates_and_keeps_last_twenty() {
+        let mut log: Vec<String> = Vec::new();
+        // 空行/纯空白不入列（否则滚动区被空行刷屏）。
+        assert!(!push_log_line(&mut log, "   "));
+        assert!(log.is_empty());
+
+        // ANSI 控制符必须剥掉（厂商 CLI / npm 都带颜色）。
+        assert!(push_log_line(&mut log, "\u{1b}[32m下载中\u{1b}[0m"));
+        assert_eq!(log[0], "下载中");
+
+        // 超长行截断到上限。
+        let long = "x".repeat(CLI_LOG_LINE_MAX_CHARS * 2);
+        assert!(push_log_line(&mut log, &long));
+        assert!(log[1].chars().count() <= CLI_LOG_LINE_MAX_CHARS + 1);
+
+        // 灌满 40 行：只留最近 20 条，且**最后一条**必须在。
+        for i in 0..40 {
+            push_log_line(&mut log, &format!("line-{}", i));
+        }
+        assert_eq!(log.len(), CLI_LOG_MAX_LINES, "日志必须封顶在 {} 条", CLI_LOG_MAX_LINES);
+        assert_eq!(log.last().map(String::as_str), Some("line-39"), "必须保留最新一行");
+        // 窗口首条是 line-20：灌入前已有 2 条（ANSI 行 + 超长行），总计 42 条，
+        // 保留最后 20 条即 line-20..=line-39 —— 前面那 2 条必须被丢弃。
+        assert_eq!(log.first().map(String::as_str), Some("line-20"), "必须丢弃最旧的行");
+    }
+
+    /// 字节进度必须真的在装包期间被采样（源码护栏）。
+    ///
+    /// 2026-12 用户报障「点下去就是加载弹窗干等几分钟」的真因就是这里没有进度源。
+    /// 钉住三条：采样存在、走 blocking 池（扫 node_modules 是同步 IO，占 worker 等于
+    /// 把 status 轮询一起卡住）、且必须可停（否则装完还在扫盘）。
+    #[test]
+    fn npm_install_reports_real_byte_progress() {
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("生产代码段");
+        let body = prod
+            .split("async fn run_npm_install_attempt")
+            .nth(1)
+            .expect("必须有 run_npm_install_attempt");
+        let body = &body[..body.find("\nasync fn ").unwrap_or(body.len())];
+        assert!(
+            body.contains("spawn_install_size_sampler"),
+            "装包期间必须起目录体积采样，否则 receivedBytes 永远是 0（用户只能干等）"
+        );
+        // 取消 / 超时 / 进程退出三条路径都必须停采样。
+        let stops = body.matches("sampler.stop()").count();
+        assert!(
+            stops >= 3,
+            "取消/超时/进程退出三条路径都必须 sampler.stop()（漏一条会留下常驻扫盘 task），实际 {} 处",
+            stops
+        );
+        let sampler = prod
+            .split("fn spawn_install_size_sampler")
+            .nth(1)
+            .expect("必须有 spawn_install_size_sampler");
+        // ⚠ 按函数**声明行**切边界（`\nfn ` / `\nasync fn ` / `\n///`），不能只按
+        // `\nfn ` 切 —— 本文件里 `\nfn ` 会被 `async fn ` 的后半截命中，切出来的是
+        // 错位的片段（那样 `spawn_blocking` 断言会读到下一个函数体而误判）。
+        let end = ["\nfn ", "\nasync fn ", "\n/// ", "\n///"]
+            .iter()
+            .filter_map(|m| sampler.find(m))
+            .min()
+            .unwrap_or(sampler.len());
+        let sampler = &sampler[..end];
+        assert!(
+            sampler.contains("spawn_blocking"),
+            "统计目录大小是同步 IO，必须放 spawn_blocking（否则占住 tokio worker）"
+        );
+        assert!(
+            sampler.contains("cancelled()"),
+            "采样必须监听取消令牌，否则取消/装完后仍在扫盘"
+        );
+        assert!(
+            prod.contains("fn dir_size_bytes"),
+            "必须有递归目录体积统计（npm 不吐结构化进度，这是唯一诚实的信号）"
+        );
     }
 }

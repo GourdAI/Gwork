@@ -110,16 +110,10 @@
             </button>
         </div>
     </div>
-    <!-- 历史区操作按钮（展开/收起全部、搜索、清空）由 app-history.js 的 sidebarSectionHtml
-         直接渲染进「工作空间」区块标题行右侧（.sidebar-section-acts），节点 id 不变
-         （#expandAllBtn / #filterListBtn / #clearAllBtn），事件全部走 document 级委派。 -->
-    <div class="sidebar-search-bar" id="sidebarSearchBar" style="display:none;">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="text" id="sidebarSearchInput" data-i18n-placeholder="app.search_history" autocomplete="off"/>
-        <button class="sidebar-search-clear" id="sidebarSearchClear" style="display:none;">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-    </div>
+    <!-- 历史区操作按钮与搜索框均由 app-history.js 的 buildSidebar 直接渲染进两个区块：
+         标题行右侧（.sidebar-section-acts）放「展开更多 / 搜索 / 清空」，
+         标题行【正下方】放本区块自己的搜索框（.sidebar-section-search，点了搜索按钮才出现，
+         只搜本区块内容）。原侧栏顶部那条全局 #sidebarSearchBar 已删除（2026-12 用户拍板）。 -->
     <div class="sidebar-list" id="historyList"></div>
     <div class="sidebar-footer">
         <!-- 底栏（原「设置按钮」区域）整体改为用户卡片：独立设置按钮已移除，

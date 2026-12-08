@@ -891,6 +891,12 @@ body.code-mode #chatView .tool-card-body { padding: 0; font-size: 11px; }
 body.code-mode #chatView .file-change-row { gap: 5px; padding: 5px 3px; align-items: flex-start; flex-direction: column; }
 body.code-mode #chatView .file-change-main, body.code-mode #chatView .file-change-row-actions { width: 100%; }
 body.code-mode #chatView .file-change-row-actions { padding-left: 23px; flex-wrap: wrap; }
+/* 卡片内（消息流）行按钮是【悬浮绝对定位】的：上面的 width:100%/padding-left/flex-wrap
+   属于「按钮占一整行」的旧排版，会把浮动按钮拉满整行并压住路径。
+   本选择器带 #chatView（ID）优先级高于 app.css 的浮动规则，必须在此显式放行。 */
+body.code-mode #chatView .msg-run-changes-card .file-change-row:not(.is-undone) .file-change-row-actions {
+    width: auto; padding-left: 8px; flex-wrap: nowrap; right: 3px;
+}
 body.code-mode #chatView .file-change-action span { display: none; }
 body.code-mode #chatView .file-change-action { width: 25px; min-width: 25px; padding: 3px; justify-content: center; }
 

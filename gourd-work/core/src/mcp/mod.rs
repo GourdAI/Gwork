@@ -852,6 +852,19 @@ pub fn humanize_connect_error(raw: &str, kind: &str) -> String {
     if lower.contains("closed stdout") {
         return "服务器已启动但未响应 MCP 握手（请检查命令与参数）".into();
     }
+    // 授权语义的两类 401 必须给**可行动的中文**，而不是兵底「检测失败: {raw}」：
+    // 兵底既谎报了故障性质（这不是「检测失败」，是「还没授权 / 凭据被拒」），
+    // 又把 200+ 字符的英文实现细节（OAuth 2.1 流程说明、RFC 术语、上游 body）
+    // 直接甩给用户，用户读完也不知道该点什么。英文细节留给 tracing 日志。
+    if lower.contains("insufficient scope") || lower.contains("insufficient_scope") {
+        return "Token 有效但权限范围不足：重新授权也无法解决，请在连接器设置里补充所需权限（scopes）后重新授权".into();
+    }
+    if lower.contains("requires authorization") {
+        return "需要先完成授权：点该连接器的「连接/重新连接」完成浏览器授权（或填写静态 Token）".into();
+    }
+    if lower.contains("rejected the supplied token") {
+        return "已保存的 Token 被服务端拒绝（已过期或被吊销）：请重新授权或清除后重填 Token".into();
+    }
     format!("检测失败: {}", raw)
 }
 
@@ -2145,6 +2158,20 @@ impl McpManager {
     //     announces a POST endpoint on it via an `endpoint` event, and every
     //     reply comes back over the GET stream, not the POST body.
 
+    /// 静态 token → `(头名, 头值)`。
+    ///
+    /// 头名与头值两端都要去空白：token 是从输入框/剪贴板来的，首尾换行或空格极常见，
+    /// 而 `format!("{}{}", prefix, value)` 会原样发出 `Bearer   xxx  ` —— HTTP 头里多个
+    /// 空格在服务端解析后就是另一个 token，必然 401。保存时已 trim（见 `mcp_auth_token`），
+    /// 这里是读路径的兜底：手工改过凭据文件、或旧版本存进去的脏值也要能连。
+    ///
+    /// 独立成纯函数是为了让测试直接调用**生产代码**而不是复制一份同源逻辑自测：
+    /// 早期测试自己写了一个一模一样的闭包，生产代码的 `.trim()` 被删掉它照样绿。
+    /// `prefix` 不 trim：它来自连接器配置（如 `"Bearer "`），尾部空格是有意的分隔。
+    fn static_token_header(header: &str, prefix: &str, value: &str) -> (String, String) {
+        (header.trim().to_string(), format!("{}{}", prefix, value.trim()))
+    }
+
     /// Resolve the authentication headers a connector needs right now.
     ///
     /// `authType: token` → the typed static token from the local vault.
@@ -2164,7 +2191,8 @@ impl McpManager {
         match spec.kind() {
             auth::AuthKind::Token => {
                 if let Some(t) = vault.get_static(url).await {
-                    out.insert(t.header, format!("{}{}", t.prefix, t.value));
+                    let (header, value) = Self::static_token_header(&t.header, &t.prefix, &t.value);
+                    out.insert(header, value);
                 }
             }
             auth::AuthKind::Oauth => {
@@ -2621,7 +2649,50 @@ fn build_default_headers(config: &McpServerConfig) -> anyhow::Result<reqwest::he
                 .map(|s| s.to_string());
             let text = resp.text().await.unwrap_or_default();
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                let challenge = oauth::classify_401(www.as_deref());
+                // 头 + body 双源分类：不少真实 MCP 服务（腾讯文档即是）头里只发裸
+                // `Bearer`，把真正的 RFC 6750 错误码放进 JSON body。只看头会把
+                // 「你发来的 token 被拒」误报成「还没授权，去授权」。
+                let challenge = oauth::classify_401_with_body(www.as_deref(), Some(text.as_str()));
+                // 顺序很重要：`should_authorize()` 等价于 `is_bearer()`，任何 Bearer
+                // 401 都会命中它；若它排在前面，`token_rejected()` 就是死代码，
+                // body/头里明确的 `invalid_token` 永远被误报成「需要授权」。
+                // 所以先判「token 被拒」，只有**没有** error 的 Bearer 才算
+                // 「需要先授权」。
+                if challenge.token_rejected() {
+                    tracing::info!(
+                        target: "mcp.oauth",
+                        resource_metadata = %challenge.resource_metadata.clone().unwrap_or_default(),
+                        error_description = %challenge.error_description.clone().unwrap_or_default(),
+                        "MCP server rejected the supplied token (HTTP 401 invalid_token)"
+                    );
+                    anyhow::bail!(
+                        "MCP server rejected the supplied token (HTTP 401 invalid_token). \
+                         For authType=token, clear the saved token and enter a fresh one; for \
+                         authType=oauth, click 重新连接 to re-authorize (expiring tokens are \
+                         refreshed automatically by mcp::auth::CredentialVault). {}",
+                        truncate(&text, 200)
+                    );
+                }
+                if challenge.insufficient_scope() {
+                    // 顺序同理：insufficient_scope 也是 Bearer 401，若排在
+                    // should_authorize 之后会被误报成「需要先授权」——而重新授权
+                    // 拿到的是**同样的 scope**，用户会陷入「授权→仍失败→再授权」
+                    // 的死循环（oauth.rs 对 insufficient_scope 的注释已写明）。
+                    // RFC 6750 §3.1：这是「已认证但权限不够」，必须扩 scope。
+                    tracing::info!(
+                        target: "mcp.oauth",
+                        scope = %challenge.scopes.join(" "),
+                        error_description = %challenge.error_description.clone().unwrap_or_default(),
+                        "MCP server rejected the request for insufficient scope (HTTP 401)"
+                    );
+                    anyhow::bail!(
+                        "MCP server rejected the request for insufficient scope (HTTP 401 \
+                         insufficient_scope). Re-authorizing with the same scopes cannot fix this; \
+                         add the scopes the server asked for to this connector's auth.scopes and \
+                         re-authorize. {}",
+                        truncate(&text, 200)
+                    );
+                }
                 if challenge.should_authorize() {
                     tracing::info!(
                         target: "mcp.oauth",
@@ -2635,15 +2706,6 @@ fn build_default_headers(config: &McpServerConfig) -> anyhow::Result<reqwest::he
                          (discovery / dynamic registration / PKCE / loopback callback / token refresh) \
                          is implemented in mcp::auth + mcp::oauth and wired into the request path; \
                          a pre-issued bearer token in `headers` also still works. {}",
-                        truncate(&text, 200)
-                    );
-                }
-                if challenge.token_rejected() {
-                    anyhow::bail!(
-                        "MCP server rejected the supplied token (HTTP 401 invalid_token). \
-                         For authType=token, clear the saved token and enter a fresh one; for \
-                         authType=oauth, click 重新连接 to re-authorize (expiring tokens are \
-                         refreshed automatically by mcp::auth::CredentialVault). {}",
                         truncate(&text, 200)
                     );
                 }
@@ -4141,6 +4203,109 @@ mod tests {
         assert!(humanize_connect_error("MCP server closed stdout", kind).contains("握手"));
         // Unknown errors still surface the raw text rather than being blanked.
         assert!(humanize_connect_error("weird thing happened", kind).contains("weird thing happened"));
+    }
+
+    /// `insufficient_scope` 必须与「还没授权」区分开，且文案不得叫用户去重新授权。
+    ///
+    /// RFC 6750 §3.1：这是「已认证但权限不够」。重新授权拿到的是**同样的 scope**，
+    /// 叫用户去授权会让人陷入「授权→仍失败→再授权」的死循环（旧文案正是这么写的）。
+    #[test]
+    fn humanized_insufficient_scope_never_says_reauthorize() {
+        let kind = "streamable";
+        let scoped = humanize_connect_error(
+            "MCP server rejected the request for insufficient scope (HTTP 401 insufficient_scope). \
+             Re-authorizing with the same scopes cannot fix this; add the scopes the server asked \
+             for to this connector's auth.scopes and re-authorize. {}",
+            kind,
+        );
+        assert!(scoped.contains("权限范围不足"), "{}", scoped);
+        assert!(
+            !scoped.contains("需要先完成授权"),
+            "insufficient_scope 不得被报成「需要先完成授权」——重新授权解决不了: {}",
+            scoped
+        );
+        assert!(!scoped.starts_with("检测失败"), "{}", scoped);
+        assert!(!scoped.contains("insufficient_scope"), "上游错误码只该进日志: {}", scoped);
+
+        // 分类顺序回归：Bearer + insufficient_scope 必须先于 should_authorize 命中，
+        // 否则它会落进「需要先授权」分支（should_authorize 等价于 is_bearer）。
+        let c = oauth::classify_401_with_body(
+            Some("Bearer"),
+            Some(r#"{"error":"insufficient_scope","error_description":"need mcp.write"}"#),
+        );
+        assert!(c.insufficient_scope(), "body 兜底必须让 insufficient_scope 可见");
+        assert!(!c.token_rejected());
+        // 真正「还没授权」与「token 被拒」不受影响。
+        let fresh = oauth::classify_401_with_body(Some("Bearer"), Some("{}"));
+        assert!(!fresh.insufficient_scope());
+        assert!(fresh.should_authorize());
+        let rejected = oauth::classify_401_with_body(Some("Bearer"), Some(r#"{"error":"invalid_token"}"#));
+        assert!(rejected.token_rejected());
+        assert!(!rejected.insufficient_scope());
+    }
+
+    /// 静态 token 落库/拼头都必须 trim：带首尾空白的 token 会发出
+    /// `Bearer   xxx  ` 这种非法头值，服务端必然 401，而用户看到的却是
+    /// 「Token 被服务端拒绝」——与真正的过期/吊销无法区分。
+    #[test]
+    fn static_token_header_value_is_trimmed_on_the_read_path() {
+        // 直接调用生产代码 `static_token_header`（`resolve_auth_headers` 的 Token 分支
+        // 用的就是它），不再复制一份同源逻辑自测——那样生产代码的 `.trim()` 被删掉
+        // 测试照样绿。
+        let (h, v) = McpManager::static_token_header(" Authorization ", "Bearer ", "  abc  \n");
+        assert_eq!(h, "Authorization", "头名也要 trim");
+        assert_eq!(v, "Bearer abc");
+        let (_, v) = McpManager::static_token_header("Authorization", "Bearer ", "abc");
+        assert_eq!(v, "Bearer abc");
+        // 前缀本身不带尾空格时也必须只有原样拼接：prefix 由 `AuthSpec::prefix`
+        // 产生，已经保证规范性，这里只钉住 value 不再污染头值。
+        let (_, v) = McpManager::static_token_header("X-Api-Key", "", "  raw  ");
+        assert_eq!(v, "raw");
+        // prefix 刻意不 trim：尾部空格是有意的分隔，trim 掉会拼成 `Bearerabc`。
+        let (_, v) = McpManager::static_token_header("Authorization", "Bearer ", "abc");
+        assert!(v.starts_with("Bearer "), "prefix 尾空格不得被吃掉: {:?}", v);
+    }
+
+    /// 401 授权语义错误必须走中文可行动文案，且**不带**「检测失败: 」前缀、
+    /// **不带**那 200+ 字符的英文实现细节（旧行为把 RFC 术语和上游 body 直接
+    /// 甩给用户，用户读完仍不知道该点哪里）。
+    #[test]
+    fn humanized_authorization_errors_are_chinese_and_actionable() {
+        let kind = "streamable";
+        let needs_auth = humanize_connect_error(
+            "MCP server requires authorization (HTTP 401 Bearer challenge). Open this connector's \
+             settings and click 连接/重新连接 to complete browser authorization (or enter a static \
+             token). The full OAuth 2.1 flow (discovery / dynamic registration / PKCE / loopback \
+             callback / token refresh) is implemented in mcp::auth + mcp::oauth ... {}",
+            kind,
+        );
+        assert!(needs_auth.contains("需要先完成授权"), "{}", needs_auth);
+        assert!(needs_auth.contains("连接/重新连接"), "必须给出可点击的动作: {}", needs_auth);
+        assert!(!needs_auth.starts_with("检测失败"), "授权类错误不得谎报成检测失败: {}", needs_auth);
+        assert!(!needs_auth.contains("OAuth 2.1"), "英文实现细节只该进日志: {}", needs_auth);
+        assert!(!needs_auth.contains("PKCE"), "英文实现细节只该进日志: {}", needs_auth);
+
+        let rejected = humanize_connect_error(
+            "MCP server rejected the supplied token (HTTP 401 invalid_token). For authType=token, \
+             clear the saved token and enter a fresh one; ... {\"error\":\"invalid_token\"}",
+            kind,
+        );
+        assert!(rejected.contains("Token 被服务端拒绝"), "{}", rejected);
+        assert!(rejected.contains("重新授权"), "必须给出可行动作: {}", rejected);
+        assert!(!rejected.starts_with("检测失败"), "{}", rejected);
+        assert!(!rejected.contains("invalid_token"), "上游 body 细节不得甩给用户: {}", rejected);
+
+        // 分类顺序回归：body 里的 invalid_token 必须先于 should_authorize 命中，
+        // 否则 token_rejected 是死代码、永远误报成「需要授权」。
+        let c = oauth::classify_401_with_body(
+            Some("Bearer"),
+            Some(r#"{"error":"invalid_token","error_description":"Bearer token required"}"#),
+        );
+        assert!(c.token_rejected(), "body 兜底必须让 token_rejected 可见");
+        // 而真正「还没授权」（无 error 的 Bearer）仍走授权分支。
+        let fresh = oauth::classify_401_with_body(Some("Bearer"), Some("{}"));
+        assert!(!fresh.token_rejected());
+        assert!(fresh.should_authorize());
     }
 
     // ─── cold-start latch (runs must not miss tools that arrive late) ─────

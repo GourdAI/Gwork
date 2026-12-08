@@ -9,12 +9,17 @@
      非零退出 —— 安装包其实已经生成，但整条命令算失败。任何未配置密钥的环境
      （本地开发、Fork、密钥配置前的 CI）都会撞上，而这些场景只想要一个能装的包。
 
-   策略（与 main.rs 的 fail-safe 同一思路：宁可关掉更新，不可炸掉流程）：
+   策略（与 lib.rs 的 fail-safe 同一思路：宁可关掉更新，不可炸掉流程）：
      ① 公钥已替换 + 私钥存在 → 空 overlay，保持 createUpdaterArtifacts=true，产出 .sig
      ② 其余任意一项缺失       → overlay 置 createUpdaterArtifacts=false 并把
                                 plugins.updater 置 null（RFC 7396 中 null = 删除该键），
-                                只出安装包；客户端侧 main.rs 因 pubkey 不可用而
-                                不注册插件，updater 跑 Mode::None，自动更新静默关闭。
+                                只出安装包；客户端侧 lib.rs 在编译期读到配置里没有
+                                plugins.updater.pubkey 就不注册更新插件，
+                                updater 跑 Mode::None，自动更新静默关闭。
+                                【配套约束】插件 Config.pubkey 是必填字段：配置被删
+                                却仍无条件注册插件，会在启动时反序列化失败 →
+                                panic=abort → 0xC0000409「安装后双击没反应」
+                                （2026-12-07 实测事故，勿回退 lib.rs 的条件注册）。
 
    【非破坏性】本脚本**不修改** tauri.conf.json，只生成一份 overlay 配置，由
    `tauri build -c <overlay>` 合并。早期版本曾就地改写 tauri.conf.json，风险是

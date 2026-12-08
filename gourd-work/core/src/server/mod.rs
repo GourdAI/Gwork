@@ -386,18 +386,32 @@ pub async fn serve_with_static(
     // - 启动时先对齐一次（修复上次进程在 set 与写盘之间被杀留下的漂移）；
     // - 之后登录/登出/刷新模型列表经 `official::set/clear` 的变更钩子增量同步。
     // 钩子可能在无 tokio 上下文处被调用（单测），此时跳过而不是 panic。
+    //
+    // 【时序对齐】物化是 spawn 出去的后台任务，调用方（壳的 prime / 手动刷新 /
+    // 模型列表轮询）在 hook 返回时物化**还没开始**。这里因此给出一个 Notify 句柄
+    // 并在任务结束时 notify，壳经 `official::wait_materialized()` 等到落盘后再通知
+    // 前端重载——否则用户看到的正是「点了刷新没反应、新模型不展示」。
     {
         let st = state.clone();
         crate::official::set_change_hook(Arc::new(move || {
             let st = st.clone();
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
+                    let waiter: crate::official::MaterializeWaiter =
+                        Arc::new(tokio::sync::Notify::new());
+                    let notify = waiter.clone();
                     handle.spawn(async move {
                         settings_api::sync_official_models(&st).await;
+                        // `notify_one` 而不是 `notify_waiters`：后者只唤醒**当前已
+                        // 在等**的 future，壳若在任务结束后才读到句柄就会永远挂住。
+                        // `notify_one` 会记住一次许可，迟到的等待方立刻返回。
+                        notify.notify_one();
                     });
+                    Some(waiter)
                 }
                 Err(_) => {
                     tracing::warn!("official model change outside a tokio runtime; materialization skipped");
+                    None
                 }
             }
         }));
@@ -583,6 +597,8 @@ pub async fn serve_with_static(
         .route("/web/settings/official/status", get(official_api::official_status))
         .route("/web/settings/official/models", get(official_api::official_models))
         .route("/web/settings/official/refresh", post(official_api::official_refresh))
+        // 可等待的物化：壳写回内存快照后前端调它，确保随后读到的模型表已是新值。
+        .route("/web/settings/official/sync", post(official_api::official_sync))
         .route("/web/settings/providers", get(settings_api::providers_list))
         .route("/web/settings/providers/get", get(settings_api::providers_get))
         .route("/web/settings/providers/add", post(settings_api::providers_add))

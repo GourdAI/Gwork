@@ -2530,6 +2530,15 @@ fn official_model_prefix() -> String {
     format!("{}-", crate::official::OFFICIAL_PROVIDER_NAME)
 }
 
+/// 物化串行锁。
+///
+/// 【为什么必须】物化是「读 settings.json → 改 models → 整文件写回」的读-改-写。
+/// 手动刷新、壳的定时轮询、登录/登出的 change hook 三路会并发进来；不串行化
+/// 就会出现「后写覆盖先写」——两组模型列表的并集被写丢一半，或者一个刚写完的
+/// 物化被另一个基于旧内容算出的结果整体回退。锁是 tokio 异步锁（持锁期间有
+/// 磁盘 IO 与一次 settings 回读），不阻塞 runtime。
+static OFFICIAL_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 把内存官方模型快照物化进 settings.json 的 `models` 表，并回读内存态。
 ///
 /// 由 `official::set_change_hook` 注册的回调在 tokio 任务里调用（登录/登出/
@@ -2541,6 +2550,8 @@ pub async fn sync_official_models(state: &Arc<AppState>) {
 
 /// path-taking 内层实现：单测用临时 settings.json 驱动，不碰用户真实配置。
 pub(crate) async fn sync_official_models_at(state: &Arc<AppState>, path: &std::path::Path) {
+    // 串行化读-改-写：并发物化会互相覆盖模型表（见 OFFICIAL_SYNC_LOCK）。
+    let _guard = OFFICIAL_SYNC_LOCK.lock().await;
     // 只有真正写过盘才回读内存态：no-op / refused 都不该触发一次全量 reload。
     if !materialize_official_models_at(path).wrote() {
         return;

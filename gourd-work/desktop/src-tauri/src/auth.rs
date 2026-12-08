@@ -1156,22 +1156,32 @@ async fn revoke_superseded_session_request(
 ///
 /// 【失败不破坏缓存】取 key 失败只记 warn，绝不影响「登录成功」本身，也**不
 /// 清空已有缓存**——否则一次网络抖动会把本来可用的 key 清掉、UI 误判未登录。
+/// 模型列表拉取失败同样保留同一账号已有的旧列表（见函数体内的 codereview 注释）。
 /// 只有「确认会话已不存在」才 clear。
-pub async fn prime_official_credential(state: &AuthState, force: bool) {
+///
+/// 返回 [`gourd_work_core::official::WriteOutcome`]：`written` = 本次确实写入了
+/// 快照（`false` = 缓存命中零网络 / 取 key 失败 / 被代际拒绝）；`waiter` 是本轮
+/// 物化的等待句柄（可能为 `None`）。调用方若要在写入后立刻读模型表，必须用
+/// [`official::wait_materialized`] 等它落盘，否则读到的是物化前的旧表。按值返回
+/// **本轮**的句柄而非全局「最近一次」：并发下（手动刷新 + 轮询 + 登录登出）
+/// 全局句柄会被别人覆盖，等错了对象。
+pub async fn prime_official_credential(
+    state: &AuthState,
+    force: bool,
+) -> gourd_work_core::official::WriteOutcome {
+    use gourd_work_core::official::WriteOutcome;
     let Some(s) = state.snapshot() else {
-        gourd_work_core::official::clear();
-        return;
+        return gourd_work_core::official::clear();
     };
     if s.access_token.is_empty() || s.user_id <= 0 {
-        gourd_work_core::official::clear();
-        return;
+        return gourd_work_core::official::clear();
     }
     let force = force || gourd_work_core::official::is_stale();
     if !force {
         // 缓存命中：同一账号已注入过且未标记失效 → 不再回后台。
         if let Some(existing) = gourd_work_core::official::get() {
             if existing.user_id == s.user_id && !existing.key.is_empty() {
-                return;
+                return WriteOutcome::default();
             }
         }
     }
@@ -1187,34 +1197,56 @@ pub async fn prime_official_credential(state: &AuthState, force: bool) {
             .to_string(),
         Err(e) => {
             tracing::warn!(error = %e, "official model key unavailable; login still valid");
-            return;
+            return WriteOutcome::default();
         }
     };
     if key.is_empty() {
         tracing::warn!("official model key endpoint returned an empty key");
-        return;
+        return WriteOutcome::default();
     }
-    // 官方模型列表也只拉一次。失败时保留空列表，key 仍写进内存（模型仍可调）。
-    let models = fetch_official_models(state, &key).await;
+    // 官方模型列表同样区分「本次没拉到」与「后台确实零模型」。
+    //
+    // 【codereview 修复】旧实现在这里用 `unwrap_or_default()` 把拉取失败也压成
+    // 空列表写进凭据：手动刷新按钮走的正是 `prime(force=true)`，用户多半是因为
+    // 「模型没出来」才点的，一旦此刻后台恰好抖动，这一下就把**全部**官方模型从
+    // settings.models 里摘掉——对话选择器里的官方模型当场消失。key 仍可用、旧列表
+    // 仍有效，没有任何理由清掉。因此拉取失败时沿用同一账号已有的模型列表。
+    let models = match fetch_official_models_checked(state, &key).await {
+        Some(models) => models,
+        None => {
+            tracing::debug!("official /v1/models unavailable during prime; keeping the cached model list");
+            gourd_work_core::official::get()
+                .filter(|existing| existing.user_id == s.user_id)
+                .map(|existing| existing.models)
+                .unwrap_or_default()
+        }
+    };
     // set 前复核代际：登出/换账号期间启动的旧 prime 不能覆盖新会话的凭据。
-    if !gourd_work_core::official::set_if(generation, gourd_work_core::official::OfficialCredential {
+    let outcome = gourd_work_core::official::set_if(generation, gourd_work_core::official::OfficialCredential {
         key,
         // 记录凭据是从哪个站点取的：账号链路与模型 relay 必须同一 host。
         base_url: gourd_work_core::official::base_url(),
         user_id: s.user_id,
         username: if s.display_name.is_empty() { s.username.clone() } else { s.display_name.clone() },
         models,
-    }) {
+    });
+    if !outcome.written {
         tracing::warn!("official credential prime discarded: session changed during fetch");
     }
+    outcome
 }
 
 /// 用用户 key 直调官方 `/v1/models`（Bearer sk-<key>），解析 OpenAI 兼容列表。
 /// 这是 relay 端点，响应没有 `success:true` 信封，故不走 parse_api_response。
-async fn fetch_official_models(
+///
+/// 【失败必须与「真的没有模型」区分开】返回 `None` = 本次没拉到（网络错误 /
+/// 非 2xx / 响应不是 JSON），调用方必须**保留旧列表**；`Some(vec![])` 才是后台
+/// 确实一个模型都没开。旧实现把两者都压成 `Vec::new()`，于是一次后台抖动就把
+/// 官方模型整表清空、对话选择器里的官方模型全部消失。
+async fn fetch_official_models_checked(
     state: &AuthState,
     key: &str,
-) -> Vec<gourd_work_core::official::OfficialModel> {
+) -> Option<Vec<gourd_work_core::official::OfficialModel>> {
     let url = format!("{}/v1/models", state.host());
     let resp = match state
         .client
@@ -1227,26 +1259,30 @@ async fn fetch_official_models(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "official /v1/models request failed");
-            return Vec::new();
+            return None;
         }
     };
     if !resp.status().is_success() {
         tracing::warn!(status = %resp.status(), "official /v1/models returned non-2xx");
-        return Vec::new();
+        return None;
     }
     let body = match resp.text().await {
         Ok(b) => b,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "official /v1/models body read failed");
+            return None;
+        }
     };
     let v: serde_json::Value = match serde_json::from_str(&body) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "official /v1/models response is not JSON");
+            return None;
+        }
     };
-    let arr = v
-        .get("data")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
+    // 响应体必须真带 `data` 数组。缺字段（网关错误页、鉴权失败的对象）同样按
+    // 「本次没拉到」处理，绝不能当成「后台有零个模型」把用户的模型全摘掉。
+    let arr = v.get("data").and_then(|x| x.as_array())?.clone();
     let mut out = Vec::new();
     for item in arr {
         let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
@@ -1263,7 +1299,7 @@ async fn fetch_official_models(
             owned_by,
         });
     }
-    out
+    Some(out)
 }
 
 impl AuthState {
@@ -1840,6 +1876,9 @@ pub fn install(app: &tauri::AppHandle) -> Arc<AuthState> {
             crate::device_link::start(&app_handle);
         }
     });
+    // 官方模型列表轮询：后台上新模型后桌面端自动跟上，用户无需手动刷新。
+    // 只在列表真的变了时才通知前端，常态零打扰；未登录时每轮空转不发请求。
+    start_official_models_poller(app.clone());
     state
 }
 
@@ -1960,20 +1999,120 @@ pub async fn auth_logout(app: tauri::AppHandle) -> Result<AuthStatus, String> {
     Ok(state.status())
 }
 
+/// 官方模型列表定时轮询间隔。
+///
+/// 用户口径：「后台上新模型后，我不用主动刷新，对话选择那也可以选到最新上线的
+/// 模型」。列表只在登录/手动刷新/401 自愈时取一次的旧实现满足不了——进程启动时
+/// `prime(force=false)` 命中缓存零网络，后台上新模型桌面端**永远**不会自己更新。
+/// 5 分钟足够及时（模型上新是低频事件），后台请求量只有 288 次/天，且只在已登录
+/// 时发。
+const OFFICIAL_MODELS_POLL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 只同步官方**模型列表**，不重取 key、不重新登录。
+///
+/// 复用内核进程内存里已有的 key 直调 `/v1/models`；列表有变化才写回并触发物化
+/// （`official::update_models` 内部按内容比较，没变就是零副作用）。
+///
+/// 【失败绝不清空】`fetch_official_models_checked` 在非 2xx / 网络错误时返回
+/// `None`（本次没拉到）。这里把「拉失败」与「拉成功但确实一个模型都没有」严格
+/// 分开：前者直接放弃本轮，保留旧列表；只有后者才允许把列表换成空的。
+/// `prime_official_credential`（手动刷新 / 登录）同样遵守这条口径。
+///
+/// 返回 [`gourd_work_core::official::WriteOutcome`]：`written` = 列表真的换了，
+/// 调用方等 `waiter` 落盘后通知前端重载模型下拉；没换 / 拉失败 / 未登录时
+/// `written == false`。
+async fn sync_official_model_list(
+    state: &AuthState,
+) -> gourd_work_core::official::WriteOutcome {
+    use gourd_work_core::official::WriteOutcome;
+    let Some(snapshot) = gourd_work_core::official::get() else {
+        return WriteOutcome::default(); // 未登录 / 凭据已清：没有任何 key 可用，绝不凭列表造凭据
+    };
+    if snapshot.key.trim().is_empty() || snapshot.user_id <= 0 {
+        return WriteOutcome::default();
+    }
+    let models = fetch_official_models_checked(state, &snapshot.key).await;
+    let Some(models) = models else {
+        tracing::debug!("official model list poll failed; keeping the cached list");
+        return WriteOutcome::default();
+    };
+    gourd_work_core::official::update_models(snapshot.user_id, models)
+}
+
+/// 启动官方模型列表轮询任务（进程生命周期内只起一次）。
+///
+/// 每一轮都先复核登录态：登出后 `official::get()` 为 `None`，轮询自然空转，
+/// 不发任何网络请求。轮询只在列表**真的变了**时通知前端重载，因此常态下对
+/// UI 零打扰。
+pub fn start_official_models_poller(app: tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    async_runtime::spawn(async move {
+        // 启动后先等一个完整间隔：restore 之后的 prime 已经取过一次列表，
+        // 立刻再打一次后台纯属浪费。
+        let mut ticker = tokio::time::interval(OFFICIAL_MODELS_POLL_INTERVAL);
+        ticker.tick().await; // interval 的首个 tick 立即返回，丢弃它
+        loop {
+            ticker.tick().await;
+            let state = match state_of(&app) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if !state.status().signed_in {
+                continue;
+            }
+            // 等的是**本轮**列表变更自己的物化句柄，不是全局「最近一次」：两步
+            // 之间若登录/登出/手动刷新触发了别的物化，全局句柄已被覆盖。
+            let outcome = sync_official_model_list(&state).await;
+            if outcome.written {
+                // 列表变了：内核物化是后台任务，这里再等它落盘，然后通知前端
+                // 重载模型下拉——否则用户要手动进出模型配置页才看得到新模型。
+                gourd_work_core::official::wait_materialized(outcome.waiter).await;
+                crate::ipc_bridge::emit(
+                    &app,
+                    "official-models-changed",
+                    &serde_json::json!({ "modelCount": gourd_work_core::official::models().len() }),
+                );
+            }
+        }
+    });
+}
+
 /// 官方模型凭据手动刷新（UI 刷新按钮/登录态变化）：强制重取一次。
 /// 暴露给前端的 IPC 不含 key，只返回是否已就绪。
 ///
 /// 不再「先 clear 再取」：那样一旦后台瞬时不可用，本来有效的 key 会被清掉，
 /// UI 直接变成未登录。改为 force prime，成功才用 set_if 替换，失败保留旧缓存。
+///
+/// 【时序对齐】返回前**等物化落盘**。旧实现 set_if 之后立刻返回，前端随即读
+/// `/web/settings/llm/models` 拿到的是物化前的旧表——用户看到的正是「点了刷新
+/// 没反应、新模型不展示」。等的是 prime **本轮**返回的句柄，不是全局句柄。
+///
+/// 【事件广播】刷新成功写入后同样广播 `official-models-changed`：登录/首次 prime
+/// 走的是 `set_if` 而非轮询，此前只有轮询会发这个事件，对话模型下拉在「手动刷新
+/// 拉到新模型」时收不到通知。前端各处监听都是幂等重载，多发一次无副作用。
 #[tauri::command]
 pub async fn auth_official_refresh(app: tauri::AppHandle) -> Result<bool, String> {
     let state = state_of(&app)?;
     if !state.status().signed_in {
-        gourd_work_core::official::clear();
+        let outcome = gourd_work_core::official::clear();
+        gourd_work_core::official::wait_materialized(outcome.waiter).await;
         return Ok(false);
     }
-    prime_official_credential(&state, true).await;
-    Ok(gourd_work_core::official::is_ready())
+    let outcome = prime_official_credential(&state, true).await;
+    gourd_work_core::official::wait_materialized(outcome.waiter).await;
+    let ready = gourd_work_core::official::is_ready();
+    if ready {
+        crate::ipc_bridge::emit(
+            &app,
+            "official-models-changed",
+            &serde_json::json!({ "modelCount": gourd_work_core::official::models().len() }),
+        );
+    }
+    Ok(ready)
 }
 
 #[tauri::command]

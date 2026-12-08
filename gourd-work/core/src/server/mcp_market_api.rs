@@ -657,6 +657,55 @@ pub fn collect_connect_error(name: &str, resp: &Value) -> Option<Value> {
     Some(out)
 }
 
+/// 该条目是否「声明了需要授权、但本机凭据库里还没有任何凭据」。
+///
+/// 为什么要在 install 时判它：OAuth/token 型连接器装完落盘的那一刻**必然**
+/// 还没有凭据（授权框是装完才弹的）。此时立刻 connect 只会拿到 401 →
+/// `mcp_saved` 回 `connected:false` → 这里收集成 `connectErrors` → 前端弹红色
+/// warning，与紧接着弹出的授权框自相矛盾，用户看到的是「装失败了」。
+/// 跳过 connect 后 `installed` 原样返回，卡片显示「已安装 + 待授权」。
+///
+/// 只在「**确实**需要授权且无凭据」时返回 true：声明为 none / 无 URL 的条目
+/// 一律照旧 connect，其它失败（缺运行时、命令不存在）照旧上报。
+///
+/// 判据必须与真正发请求时用的凭据库同一个：`CredentialVault::at_home()`，
+/// 键为 `oauth::credential_key(url)`（`has_oauth` / `get_static` 内部已规范化）。
+pub async fn needs_authorization_without_credential(body: &McpBody) -> bool {
+    needs_authorization_without_credential_in(body, &crate::mcp::auth::CredentialVault::at_home())
+        .await
+}
+
+/// [`needs_authorization_without_credential`] 的可测内核（凭据库可注入）。
+async fn needs_authorization_without_credential_in(
+    body: &McpBody,
+    vault: &crate::mcp::auth::CredentialVault,
+) -> bool {
+    // 认证声明与落盘层同源：build_entry 只保留 sanitize_auth_decl 的白名单键，
+    // 这里读的就是同一份声明（嵌套 `auth` 优先，其次扁平 `authType`）。
+    let mut decl = serde_json::Map::new();
+    if let Some(auth) = body.auth.as_ref().filter(|v| v.is_object()) {
+        decl.insert("auth".to_string(), auth.clone());
+    }
+    if let Some(t) = body.auth_type.as_deref().filter(|s| !s.trim().is_empty()) {
+        decl.insert("authType".to_string(), json!(t));
+    }
+    let spec = crate::mcp::auth::AuthSpec::from_entry(&Value::Object(decl));
+    if spec.kind() == crate::mcp::auth::AuthKind::None {
+        return false;
+    }
+    let url = body.url.as_deref().unwrap_or("").trim();
+    if url.is_empty() {
+        return false;
+    }
+    // 凭据文件损坏时读不出任何东西 → 视为「无凭据」→ 跳过上报。这是有意的：宁可
+    // 让用户看到「已安装，待授权」，也不要把一次必然 401 产生的红色 warning 甩给用户。
+    //
+    // ⚠ 判据与 `/auth/state` 的 `credentialUsable` **同源**（`has_usable_credential`）：
+    // 过期但可静默续期的 OAuth 凭据能正常工作，不得在安装时被当成「还没授权」而
+    // 吞掉真实的连接失败，也不得在状态接口说「需要授权」而这里却报连接失败。
+    !vault.has_usable_credential(url).await
+}
+
 /// POST /web/settings/mcp/market/install — 拉详情 → 校验 env → 复用 mcp_server_add。
 pub async fn mcp_market_install(
     State(state): State<Arc<AppState>>,
@@ -720,6 +769,10 @@ pub async fn mcp_market_install(
     // connectError），随成功响应透传，前端据此弹 warning 而非绿色假成功。
     let mut connect_errors: Vec<Value> = Vec::new();
     for (name, mcp_body) in entries {
+        // 装完必然还没授权：OAuth/token 型且本机凭据库无凭据时，这次 connect
+        // 只会拿到 401，不能把它当成「安装失败」上报（否则红色 warning 与随后
+        // 才弹的授权框自相矛盾）。判据在落盘**前**算好。
+        let pending_auth = needs_authorization_without_credential(&mcp_body).await;
         // 同一个持久化函数：去重、build_entry 校验、patch_settings、sync_engine 全部复用。
         let resp = mcp_server_add(State(state.clone()), Json(mcp_body)).await.0;
         if resp.get("code").and_then(Value::as_i64) != Some(200) {
@@ -730,7 +783,18 @@ pub async fn mcp_market_install(
                 .unwrap_or("写入 settings.json 失败");
             return Json(market::failure(format!("安装 {} 失败: {}", name, reason)));
         }
-        if let Some(err) = collect_connect_error(&name, &resp) {
+        if pending_auth {
+            // 落盘成功即「已安装」；授权尚未完成不是错误，不产生 connectErrors。
+            // 同时把这次必然失败的连线残留（health=failed + last_error）清掉，
+            // 否则卡片会一直红着，直到用户授权后由 mcp_auth_api 触发重连。
+            if resp.get("connected").and_then(Value::as_bool) == Some(false) {
+                state.mcp.forget_server(&name).await;
+                tracing::info!(
+                    server = %name,
+                    "已安装但尚未授权：跳过连接失败上报，等待用户完成授权后自动重连"
+                );
+            }
+        } else if let Some(err) = collect_connect_error(&name, &resp) {
             connect_errors.push(err);
         }
         installed.push(name);
@@ -1352,6 +1416,91 @@ mod tests {
         let mut e2 = normalize_server_config(&en, None).unwrap();
         attach_catalog_meta(&en, "", &mut e2);
         assert_eq!(e2[0].1.display_name.as_deref(), Some("fetch"));
+    }
+
+    /// 未授权的 oauth/token 条目安装落盘后**不得**产生 connectErrors。
+    ///
+    /// 判据是可注入凭据库的内核函数（真库走 `at_home()`），所以这里能真跑三种
+    /// 状态：无凭据 / 有静态 token / 有 OAuth 凭据，并钉住「声明为 none 或无 URL
+    /// 的条目一律照旧上报」这条边界（否则会把真正的连接失败一起吞掉）。
+    #[tokio::test]
+    async fn install_skips_connect_error_reporting_until_authorization_is_done() {
+        let dir = std::env::temp_dir().join(format!("gwork-mkt-cred-{}", uuid::Uuid::new_v4()));
+        let vault = crate::mcp::auth::CredentialVault::new(dir.join("mcp-credentials.json"));
+        let url = "https://mcp.example.com/mcp";
+
+        let oauth_body = McpBody {
+            name: "dnb".into(),
+            kind: "streamable".into(),
+            url: Some(url.into()),
+            auth: Some(json!({"authType": "oauth"})),
+            ..McpBody::default()
+        };
+        // 刚装完、还没授权：必须判为「待授权」→ 跳过 connectErrors。
+        assert!(needs_authorization_without_credential_in(&oauth_body, &vault).await);
+        // 扁平旧拼写同样识别。
+        let flat = McpBody {
+            name: "dnb".into(),
+            kind: "streamable".into(),
+            url: Some(url.into()),
+            auth_type: Some("token".into()),
+            ..McpBody::default()
+        };
+        assert!(needs_authorization_without_credential_in(&flat, &vault).await);
+
+        // 授权完成后（静态 token 落库）：不再跳过，连接结果照旧上报。
+        vault
+            .set_static(
+                url,
+                crate::mcp::auth::StaticToken {
+                    value: "t".into(),
+                    header: "Authorization".into(),
+                    prefix: "Bearer ".into(),
+                    stored_at: 1,
+                },
+            )
+            .await
+            .expect("写入临时凭据库");
+        assert!(!needs_authorization_without_credential_in(&oauth_body, &vault).await);
+
+        // 边界：声明为 none / 无 authType / 无 URL 的条目一律照旧 connect。
+        let plain = McpBody {
+            name: "s".into(),
+            kind: "streamable".into(),
+            url: Some("https://other.example.com/mcp".into()),
+            ..McpBody::default()
+        };
+        assert!(!needs_authorization_without_credential_in(&plain, &vault).await);
+        let no_url = McpBody {
+            name: "s".into(),
+            kind: "stdio".into(),
+            auth: Some(json!({"authType": "oauth"})),
+            ..McpBody::default()
+        };
+        assert!(!needs_authorization_without_credential_in(&no_url, &vault).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 接线钉子：install 循环必须**先**算 `pending_auth` 再调 `mcp_server_add`，
+    /// 并在 pending 时不 push connectErrors —— 只测纯函数挡不住接线被删。
+    #[test]
+    fn install_loop_suppresses_connect_errors_for_pending_authorization() {
+        let src = include_str!("mcp_market_api.rs");
+        let handler = src
+            .split("pub async fn mcp_market_install")
+            .nth(1)
+            .expect("mcp_market_install 必须存在");
+        let body = handler.split("\n#[cfg(test)]").next().unwrap_or(handler);
+        let pending_at = body
+            .find("needs_authorization_without_credential(&mcp_body)")
+            .expect("install 必须对每个条目判定是否待授权");
+        let add_at = body.find("mcp_server_add(State(state.clone())").expect("必须复用 mcp_server_add");
+        assert!(pending_at < add_at, "待授权判定必须在落盘/连接之前算好");
+        assert!(
+            body.contains("else if let Some(err) = collect_connect_error(&name, &resp)"),
+            "非待授权条目的连接失败必须照旧上报，不得被一并吞掉"
+        );
     }
 
     #[test]

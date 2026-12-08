@@ -1728,7 +1728,11 @@ bindVoiceHold(chatVoiceBtn, chatInput);
 
 initVoice();
 
-/* ===== Sidebar Search Toggle ===== */
+/* ===== Sidebar Search（分区搜索：对话区 / 工作空间区各一个框）=====
+   2026-12 用户拍板：搜索框不再固定在侧栏顶部，改为点各自标题行的搜索按钮后
+   在【本区块标题行下方】展示，只搜本区块内容；两框可同时开着、互不影响。
+   开关与关键字的内存态归 app-history.js（它负责渲染搜索框节点），本模块只负责
+   「按关键字就地过滤某个区块的 DOM」——不重建列表，输入时不丢焦点与光标。 */
 (function() {
     var sidebar = $('.sidebar');
 
@@ -1736,114 +1740,63 @@ initVoice();
     sidebar.removeClass('collapsed');
     try { localStorage.removeItem('sidebar-collapsed'); } catch (e) {}
 
-    var searchBar = $('#sidebarSearchBar');
-    var searchInput = $('#sidebarSearchInput');
-    var searchClear = $('#sidebarSearchClear');
     var historyList = $('#historyList');
 
-    /* 清空搜索时统一恢复各行可见性：会话/项目行恢复显示（清除 filter-hit 标记），
-       .proj-sessions 仅清除内联样式（是否展示交还给展开态 CSS），小节标题与空态提示恢复显示。
-       分组容器（.ws-group / 组内「全局对话」子节 .ws-group-global / 单连接扁平的 .ws-flat /
-       统一视图「最近」区 .sidebar-recent）由 app-history.js 的 syncWsGroupFilterVisibility
-       在过滤态写了 inline display:none，必须在此一并复原——恢复职责收口到本函数，
-       不再依赖对方 setTimeout 兜底（那边仍保留一层作为双保险）。 */
-    function restoreSidebarFilter() {
-        historyList.find('.filter-hit').removeClass('filter-hit');
-        historyList.find('.sidebar-item, .proj-node').show();
-        historyList.find('.proj-sessions').css('display', '');
-        historyList.find('.sidebar-section-title, .sidebar-empty-hint, .sidebar-recent, .sidebar-groups, .ws-flat, .ws-group, .ws-group-global').css('display', '');
-        /* 「最近」区搜索态是全量渲染的（折叠段不在 DOM 就搜不到），解除搜索后要重绘回
-           折叠态；只恢复显隐不重绘的话，清空关键字后最近区会一直全露到下次列表刷新。
-           updateHistoryUI 内部按 HTML 是否变化决定写不写 DOM，折叠态下本就是空操作。 */
-        var $rc = historyList.find('.sidebar-recent');
-        if ($rc.length && $rc.children('.sidebar-item').length > RECENT_LIMIT
-            && typeof updateHistoryUI === 'function') updateHistoryUI();
+    function sectionBox(id) {
+        return historyList.find(id === 'recent' ? '.sidebar-recent' : '.sidebar-groups');
     }
 
-    /* 过滤时同步小节标题：其下无可见条目时整体隐藏，避免只剩空壳。 */
-    function syncHistoryFilterGroups() {
-        historyList.find('.sidebar-section-title').each(function() {
-            var $title = $(this);
-            var hasVisible = false;
-            var $el = $title.next();
-            while ($el.length && !$el.hasClass('sidebar-section-title')) {
-                if ($el.is(':visible')) { hasVisible = true; break; }
-                $el = $el.next();
-            }
-            $title.toggle(hasVisible);
+    /* 恢复本区块：只清 inline display（交还给 CSS），不用 .show()。
+       WHY：.show() 会给溢出行写 inline display:flex，把「溢出折叠」撑开（历史缺陷，
+       由 app-history 的 syncWsGroupFilterVisibility 兜底清）；清 inline 则让折叠态、
+       组折叠态都回到 CSS 说了算，两区块互不干扰（本区块恢复时另一区块可能仍在过滤）。 */
+    function restoreSection($box) {
+        if (!$box || !$box.length) return;
+        $box.removeAttr('data-filtering');
+        $box.find('.filter-hit').removeClass('filter-hit');
+        $box.find('.sidebar-item, .proj-node, .proj-sessions, .ws-flat, .ws-group, .ws-group-global')
+            .css('display', '');
+    }
+
+    function applySectionFilter(id) {
+        var $box = sectionBox(id);
+        if (!$box.length) return;
+        var kw = (typeof window.sidebarSearchKw === 'function' ? window.sidebarSearchKw(id) : '').toLowerCase().trim();
+        if (!kw) { restoreSection($box); return; }
+        $box.attr('data-filtering', '1');
+        // 逐项按标签过滤（会话行），filter-hit 记录命中供分组统计
+        $box.find('.sidebar-item').each(function() {
+            var label = $(this).find('.sidebar-item-label').text().toLowerCase();
+            var hit = label.indexOf(kw) >= 0;
+            $(this).toggleClass('filter-hit', hit).toggle(hit);
         });
-    }
-
-    /* 搜索按钮现在由 app-history.js 渲染进「工作空间」区块标题行（列表重建会换节点），
-       直接绑定会随 innerHTML 重建丢失——改 document 级委派，与 #expandAllBtn/#clearAllBtn 同纪律。 */
-    $(document).on('click', '#filterListBtn', function() {
-        var visible = searchBar.is(':visible');
-        if (visible) {
-            searchBar.hide();
-            $(this).removeClass('active');
-            searchInput.val('');
-            searchClear.hide();
-            // Restore full history list
-            restoreSidebarFilter();
-        } else {
-            searchBar.show();
-            $(this).addClass('active');
-            searchInput.focus();
-        }
-    });
-
-    if (searchInput.length) {
-        searchInput.on('input', function() {
-            var val = this.value.toLowerCase().trim();
-            searchClear.toggle(val.length > 0);
-            if (val === '') {
-                restoreSidebarFilter();
-                return;
-            }
-            // 「最近」区折叠段不在 DOM 就搜不到：先让 buildSidebar 按搜索态全量渲染，再由
-            // updateHistoryUI 写 DOM 后的 reapplySidebarFilter 重入本 handler 完成过滤（此时
-            // 折叠段已全露，下方守卫不再触发，天然只重入一次）。
-            var $recent = historyList.find('.sidebar-recent');
-            if ($recent.length && $recent.children('.sidebar-item').length < (parseInt($recent.attr('data-count'), 10) || 0)) {
-                if (typeof updateHistoryUI === 'function') { updateHistoryUI(); return; }
-            }
-            // 逐项按标签过滤（会话行），filter-hit 记录命中供分组统计
-            historyList.find('.sidebar-item').each(function() {
-                var label = $(this).find('.sidebar-item-label').text().toLowerCase();
-                var hit = label.indexOf(val) >= 0;
-                $(this).toggleClass('filter-hit', hit).toggle(hit);
-            });
-            // 项目文件夹行：文件夹名命中或子会话命中则显示；折叠的项目在搜索时也露出命中会话
-            historyList.find('.proj-node').each(function() {
-                var $node = $(this);
-                var nameHit = $node.find('.proj-name').text().toLowerCase().indexOf(val) >= 0;
-                var $group = $node.next('.proj-sessions');
-                var hasHit = $group.length > 0 && $group.find('.sidebar-item.filter-hit').length > 0;
-                if ($group.length) {
-                    if (nameHit && !hasHit) {
-                        // 文件夹名命中：展示其下全部会话
-                        $group.find('.sidebar-item').addClass('filter-hit').show();
-                        hasHit = true;
-                    }
-                    $group.toggle(hasHit);
+        // 项目文件夹行：文件夹名命中或子会话命中则显示；折叠的项目在搜索时也露出命中会话
+        $box.find('.proj-node').each(function() {
+            var $node = $(this);
+            var nameHit = $node.find('.proj-name').text().toLowerCase().indexOf(kw) >= 0;
+            var $group = $node.next('.proj-sessions');
+            var hasHit = $group.length > 0 && $group.find('.sidebar-item.filter-hit').length > 0;
+            if ($group.length) {
+                if (nameHit && !hasHit) {
+                    // 文件夹名命中：展示其下全部会话
+                    $group.find('.sidebar-item').addClass('filter-hit').show();
+                    hasHit = true;
                 }
-                $node.toggle(nameHit || hasHit);
-            });
-            // 过滤时隐藏空态提示；空分组的小节标题同步隐藏
-            historyList.find('.sidebar-empty-hint').hide();
-            syncHistoryFilterGroups();
+                $group.toggle(hasHit);
+            }
+            $node.toggle(nameHit || hasHit);
         });
-        // 列表重建（updateHistoryUI）后按当前关键字重新过滤，避免过滤态丢失
-        window.reapplySidebarFilter = function() {
-            if (searchBar.is(':visible')) searchInput.trigger('input');
-        };
     }
 
-    if (searchClear.length) {
-        searchClear.on('click', function() {
-            searchInput.val('').trigger('input').focus();
-        });
-    }
+    /* app-history.js 的输入委派按区块调用（只过滤那一个区块） */
+    window.applySidebarSectionFilter = function(id) { applySectionFilter(id); };
+
+    /* 列表重建（updateHistoryUI）后按当前关键字重新过滤，避免过滤态丢失；
+       两个区块各自按自己的关键字重放，互不覆盖。 */
+    window.reapplySidebarFilter = function() {
+        applySectionFilter('recent');
+        applySectionFilter('groups');
+    };
 })();
 
 /* ===== Sidebar Resize ===== */
@@ -1949,14 +1902,14 @@ $(document).on('keydown', function(e) {
         e.preventDefault();
         if (typeof newChatBtn !== 'undefined') newChatBtn.click();
     }
-    // Ctrl/Cmd + K: 侧边栏搜索（搜索条已开则聚焦输入框，否则经 tab 行搜索图标展开）
+    // Ctrl/Cmd + K: 侧栏搜索（分区搜索框：已开着就聚焦，否则打开「对话」区的搜索框）
     if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
-        var $bar = $('#sidebarSearchBar');
-        if ($bar.is(':visible')) {
-            $('#sidebarSearchInput').trigger('focus');
-        } else {
-            $('#filterListBtn').trigger('click');
+        var opened = document.querySelector('.sidebar-section-search-input');
+        if (opened) {
+            opened.focus();
+        } else if (typeof window.sidebarSearchToggle === 'function') {
+            window.sidebarSearchToggle('recent');
         }
     }
     // Escape: close modals, lightbox

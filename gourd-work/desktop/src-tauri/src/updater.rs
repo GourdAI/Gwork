@@ -42,6 +42,10 @@ const UPDATER_TIMEOUT: Duration = Duration::from_secs(60);
 /// 由 lib.rs 在成功注册 tauri-plugin-updater 后置位。默认 false：
 /// 「没显式说注册过」就一律当作未注册，宁可不更新也不让 updater_builder() 因
 /// 缺少 UpdaterState 触发 panic（release profile 是 panic = "abort"）。
+/// 【2026-12-07】lib.rs 现在按编译期 plugins.updater.pubkey 是否存在决定
+/// 是否注册插件与置位本标志 —— 无签名条件的构建（configure-updater.js 的
+/// overlay 删掉 plugins.updater）不再无条件注册，否则插件配置反序列化
+/// 失败会让进程在启动时直接 abort（0xC0000409，安装后双击没反应）。
 pub static PLUGIN_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

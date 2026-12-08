@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 
 use super::AppState;
 use crate::mcp::auth::{AuthKind, AuthPhase, AuthSpec, StaticToken};
+use crate::mcp::oauth::CredentialStore;
 use crate::mcp::McpServerConfig;
 
 // ─── Query / body shapes ─────────────────────────────────────────────────────
@@ -197,12 +198,54 @@ fn now_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 授权完成后立即重连该连接器。
+///
+/// 为什么必须有这一步：授权成功只是把凭据写进了本机凭据库，而**连接对象里
+/// 缓存的 Authorization 头是连接建立时解析的**（`http_post_body` 只在
+/// `auth_kind == Oauth` 时才逐请求重读凭据库；静态 token 与「连接期已快照的
+/// 头」都不会自动更新）。不重连的话，卡片会一直停在授权前那次必然 401 留下的
+/// `failed` + 红色 `last_error`，用户看到的是「已登录但连接失败」——正是这次
+/// 报障的现象。
+///
+/// 读 entry 的写法与 `settings_api::sync_engine_outcome` 同源（`entry_to_config`
+/// → `state.mcp.connect_one(name, &cfg)`）；失败只 `tracing::warn!`，**不改变
+/// 任何 API 响应形状**——授权本身已经成功，重连是尽力而为的后续动作。
+async fn reconnect_after_authorization(state: &Arc<AppState>, name: &str) {
+    let Some(entry) = read_mcp_entry(name).await else {
+        // 授权期间用户删掉了该连接器：没有可连的东西，不是错误。
+        tracing::debug!(server = %name, "授权完成后未找到 settings 条目，跳过重连");
+        return;
+    };
+    let config = config_of(&entry);
+    if !config.enabled {
+        tracing::debug!(server = %name, "连接器处于禁用状态，授权后不自动重连");
+        return;
+    }
+    match state.mcp.connect_one(name, &config).await {
+        Ok(tools) => tracing::info!(server = %name, tools, "授权完成后已自动重连"),
+        Err(e) => tracing::warn!(
+            server = %name,
+            error = %e,
+            "授权完成后自动重连失败（凭据已保存，可稍后手动重连）"
+        ),
+    }
+}
+
 /// `/auth/state` 成功响应的唯一构造器：`connected` 与 `needsAuth` 的规则
 /// 只在这里定义一次，便于纯函数测试断言形状。
+///
+/// `credential_usable` 与 `has_credential` 的区别是这次修复的核心：
+/// `has_oauth` 只判「键存在」，一个已过期 / 被吊销 / 无 refresh token / resource
+/// 不匹配的凭据同样会让 `connected` 显示「已连接」——用户截图里「已登录却报
+/// 连接失败」正是这个假象。因此新增 `credentialUsable` 表达「现在真的能用」，
+/// 并让 `needsAuth` 以「**无可用凭据**」为准。`connected` 保持原语义不变，
+/// 不破坏前端既有分支。
+#[allow(clippy::too_many_arguments)]
 fn state_payload(
     name: &str,
     auth_type: &str,
     has_credential: bool,
+    credential_usable: bool,
     label: &str,
     help_url: &str,
     help_text: &str,
@@ -216,8 +259,9 @@ fn state_payload(
         "name": name,
         "authType": auth_type,
         "connected": has_credential,
-        "needsAuth": auth_type != "none" && !has_credential,
+        "needsAuth": auth_type != "none" && !credential_usable,
         "hasCredential": has_credential,
+        "credentialUsable": credential_usable,
         "label": label,
         "helpUrl": help_url,
         "helpText": help_text,
@@ -242,8 +286,11 @@ fn error_payload(message: impl Into<String>) -> Value {
 /// `GET /web/settings/mcp/auth/state?name=` — 认证声明 + 凭据存在性。
 ///
 /// `hasCredential` = 本机凭据库里存在该 URL 的 OAuth 凭据或静态 token；
-/// `connected` 按约定简化为与 `hasCredential` 相同；`needsAuth` 只在声明了
-/// token/oauth 且尚无凭据时为真。`phase` / `error` 在此固定为 `idle` / `null`：
+/// `connected` 按约定简化为与 `hasCredential` 相同（保持原语义，不破坏前端）；
+/// `credentialUsable` = 凭据**现在真的能用**（OAuth 未过期**或**可静默续期，且 resource 匹配）；
+/// `needsAuth` 以「无可用凭据」为准 —— 旧的 `connected == has_oauth` 会让一个
+/// 过期/被吊销/ resource 不匹配的凭据显示「已连接」，正是「已登录却连接失败」的
+/// 假象来源。`phase` / `error` 在此固定为 `idle` / `null`：
 /// 授权会话的状态由 `/auth/status` 独占轮询，避免本端点消费掉
 /// `AuthManager::status` 的终态结果（Done/Failed/Cancelled）。
 pub async fn mcp_auth_state(
@@ -262,10 +309,16 @@ pub async fn mcp_auth_state(
     let has_credential = !url.is_empty()
         && (vault.has_oauth(url).await || vault.get_static(url).await.is_some());
 
+    // 「可用」比「存在」严格，但**不是**「未过期」：access_token 过期而带 refresh
+    // token 的凭据是 OAuth 常态，请求路径会在 401 时自动续期，不需要用户重授权。
+    // 判据只有一处：`CredentialVault::has_usable_credential`（与安装接口同源）。
+    let credential_usable = !url.is_empty() && vault.has_usable_credential(url).await;
+
     Json(state_payload(
         &name,
         spec.kind().as_str(),
         has_credential,
+        credential_usable,
         &spec.token_label,
         &spec.token_help_url,
         &spec.token_help_text,
@@ -307,15 +360,95 @@ pub async fn mcp_auth_device_start(
     // re-clamps at its own consumption point for the same reason.
     let transient_budget = state.settings.read().await.general.mcp_retries.clamp(1, 10);
     match state.mcp_auth.start_device(&name, &config, &spec, transient_budget).await {
-        Ok(s) => Json(json!({
-            "ok": true,
-            "phase": "waiting_for_browser",
-            "userCode": s.user_code,
-            "verificationUri": s.verification_uri,
-            "expiresIn": s.expires_in,
-        })),
+        Ok(s) => {
+            // Device Flow 同样在后台轮询换 token；新凭据落盘后必须重连。
+            if !config.url.trim().is_empty() {
+                if let Some(generation) = state.mcp_auth.generation_of(&name).await {
+                    spawn_reconnect_after_authorization(
+                        state.clone(),
+                        name.clone(),
+                        config.url.trim().to_string(),
+                        // 设备码有效期由 AS 决定（可达一小时），这里给足观察窗口。
+                        s.expires_in.unwrap_or(600).max(600),
+                        generation,
+                    );
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "phase": "waiting_for_browser",
+                "userCode": s.user_code,
+                "verificationUri": s.verification_uri,
+                "expiresIn": s.expires_in,
+            }))
+        }
         Err(e) => Json(error_payload(e.to_string())),
     }
+}
+
+/// 授权后台任务完成后自动重连该连接器（浏览器 OAuth / Device Flow 共用）。
+///
+/// 为什么不能直接挂在 `AuthManager::start` 的 Done 分支上：那个后台任务在
+/// `mcp::auth` 内部（`finish` 写终态），本文件只能从 API 层观察。**绝不能**用
+/// `AuthManager::status()` 去轮询——它一旦读到终态就会把会话从表里删掉，而前端
+/// 正在用同一个端点轮询；谁先轮到谁消费，另一个就永远等不到 `done`（前端会
+/// 一直空转到超时）。所以这里读的是 `AuthManager::outcome_of` 那份**独立留档**。
+///
+/// 【为什么判据不能是凭据库】早期实现用 `stored_at > baseline` 猜「新凭据落盘」，
+/// 但 `with_tokens` 在**后台刷新**时同样覆写 `stored_at`（oauth.rs），授权期间
+/// 恰好发生一次刷新就会被误判成「授权已完成」并提前重连；重新授权后若仍拿到旧
+/// token 也会被误判成功。授权流程自己写的终态才是唯一权威信号。
+///
+/// 失败只 `tracing::warn!`，不改变任何 API 响应形状。
+fn spawn_reconnect_after_authorization(
+    state: Arc<AppState>,
+    name: String,
+    url: String,
+    timeout_secs: u64,
+    generation: u64,
+) {
+    tokio::spawn(async move {
+        // 换 token 那一步发生在回调之后，给它留出余量。
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(timeout_secs.saturating_add(60));
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    server = %name,
+                    "授权会话超时前未结束，跳过自动重连（用户可手动重连）"
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            match state.mcp_auth.outcome_of(&name, generation).await {
+                // 授权失败 / 被取消：重连只会再拿一次必然 401 的红色状态。
+                Some(false) => {
+                    tracing::warn!(
+                        server = %name,
+                        "授权未成功（失败或被取消），跳过自动重连（用户可手动重连）"
+                    );
+                    return;
+                }
+                Some(true) => {}
+                // 还没结束，或这一轮已被同名的新流程顶掉（代号对不上）。
+                None => continue,
+            }
+            // 终态说成功，仍要确认凭据真的可用且属于本连接器：流程返回 Ok 只保证
+            // 换到了 token，不保证它没在落盘后立刻过期。
+            let vault = crate::mcp::auth::CredentialVault::clone(state.mcp_auth.vault());
+            let Ok(Some(cred)) = vault.load(&url).await else {
+                tracing::warn!(server = %name, "授权成功但读不到凭据，跳过自动重连");
+                return;
+            };
+            let now = crate::mcp::oauth::Clock::system().now();
+            if !(cred.is_valid(now) && cred.matches_resource(&url)) {
+                tracing::warn!(server = %name, "授权成功但凭据不可用或不属于本连接器，跳过自动重连");
+                return;
+            }
+            reconnect_after_authorization(&state, &name).await;
+            return;
+        }
+    });
 }
 
 /// `POST /web/settings/mcp/auth/start` — 仅对 `authType: oauth` 启动浏览器授权。
@@ -335,17 +468,34 @@ pub async fn mcp_auth_start(
     match spec.kind() {
         AuthKind::Oauth => {
             let config = config_of(&entry);
+            let timeout_secs = crate::mcp::auth::AuthManager::auth_timeout_secs(&config);
             match state.mcp_auth.start(&name, &config, &spec).await {
-                Ok(authorization_url) => Json(json!({
-                    "ok": true,
-                    "phase": "waiting_for_browser",
-                    "authorizationUrl": authorization_url,
-                    // The backend's actual callback budget (60..=600s, user
-                    // configurable). The UI aligns its polling deadline to it
-                    // instead of a hardcoded 5-minute cap that could fire
-                    // while the backend was still legitimately waiting.
-                    "timeoutSecs": crate::mcp::auth::AuthManager::auth_timeout_secs(&config),
-                })),
+                Ok(authorization_url) => {
+                    // 授权成功后必须重连，否则卡片停在授权前那次必然 401 的红色状态。
+                    // 代号按名字取（不是全局计数器）：全局计数器在这里读会被并发的另一个
+                    // 连接器启动串走，观察者就会一直等一个不属于自己的终态。
+                    if !config.url.trim().is_empty() {
+                        if let Some(generation) = state.mcp_auth.generation_of(&name).await {
+                            spawn_reconnect_after_authorization(
+                                state.clone(),
+                                name.clone(),
+                                config.url.trim().to_string(),
+                                timeout_secs,
+                                generation,
+                            );
+                        }
+                    }
+                    Json(json!({
+                        "ok": true,
+                        "phase": "waiting_for_browser",
+                        "authorizationUrl": authorization_url,
+                        // The backend's actual callback budget (60..=600s, user
+                        // configurable). The UI aligns its polling deadline to it
+                        // instead of a hardcoded 5-minute cap that could fire
+                        // while the backend was still legitimately waiting.
+                        "timeoutSecs": timeout_secs,
+                    }))
+                }
                 Err(e) => Json(error_payload(e.to_string())),
             }
         }
@@ -396,10 +546,16 @@ pub async fn mcp_auth_token(
     State(state): State<Arc<AppState>>,
     Json(body): Json<TokenBody>,
 ) -> Json<Value> {
-    if body.token.trim().is_empty() {
+    let name = body.name.trim().to_string();
+    // 落库的值必须 trim：请求路径用 `format!("{}{}", prefix, value)` 拼头，
+    // 首尾空白会发出 `Bearer   xxx  ` 这种非法头值，服务端必然 401，而用户
+    // 看到的却是「Token 被拒绝」——与真正的过期/吊销无法区分。校验用 trim 后的
+    // 值、落库也用同一个值，两处口径一致（前端虽已 trim，接口直连/其它调用方
+    // 不保证）。
+    let token = body.token.trim().to_string();
+    if token.is_empty() {
         return Json(error_payload("token is required"));
     }
-    let name = body.name.trim().to_string();
     let Some(entry) = read_mcp_entry(&name).await else {
         return Json(error_payload("connector not found"));
     };
@@ -414,13 +570,20 @@ pub async fn mcp_auth_token(
     }
 
     let stored = StaticToken {
-        value: body.token,
+        value: token,
         header: spec.header_name(),
         prefix: spec.prefix(),
         stored_at: now_epoch_secs(),
     };
     match state.mcp_auth.vault().set_static(&config.url, stored).await {
-        Ok(()) => Json(ok_payload()),
+        Ok(()) => {
+            // 静态 token 落库后必须重连：连接对象里的 Authorization 头是连接建立
+            // 时解析的，不会因为凭据库多了条记录而自动更新。不重连的话卡片会一直
+            // 停在保存前那次必然 401 的红色状态（正是本次报障的现象）。
+            // 失败只记日志，响应形状不变（token 确实已保存）。
+            reconnect_after_authorization(&state, &name).await;
+            Json(ok_payload())
+        }
         Err(e) => Json(error_payload(e.to_string())),
     }
 }
@@ -527,6 +690,7 @@ mod tests {
                 "svc",
                 "token",
                 true,
+                true,
                 "Access Token",
                 "https://example.com/token",
                 "local only",
@@ -559,6 +723,7 @@ mod tests {
             "dnb",
             "oauth",
             false,
+            false,
             "Token",
             "https://help",
             "local",
@@ -576,6 +741,7 @@ mod tests {
                 "authQrModal",
                 "authType",
                 "connected",
+                "credentialUsable",
                 "error",
                 "hasCredential",
                 "helpText",
@@ -593,6 +759,7 @@ mod tests {
         assert_eq!(payload["connected"], json!(false));
         assert_eq!(payload["needsAuth"], json!(true));
         assert_eq!(payload["hasCredential"], json!(false));
+        assert_eq!(payload["credentialUsable"], json!(false));
         assert_eq!(payload["label"], json!("Token"));
         assert_eq!(payload["helpUrl"], json!("https://help"));
         assert_eq!(payload["helpText"], json!("local"));
@@ -601,18 +768,136 @@ mod tests {
         assert_eq!(payload["authDeviceFlow"], json!(true));
         assert_eq!(payload["authQrModal"], json!(false));
 
-        let with_credential = state_payload("dnb", "token", true, "", "", "", json!("idle"), None, false, false);
+        let with_credential = state_payload("dnb", "token", true, true, "", "", "", json!("idle"), None, false, false);
         assert_eq!(with_credential["connected"], json!(true));
         assert_eq!(with_credential["hasCredential"], json!(true));
         assert_eq!(with_credential["needsAuth"], json!(false));
 
-        let none_kind = state_payload("stdio", "none", false, "", "", "", json!("idle"), None, false, false);
+        let none_kind = state_payload("stdio", "none", false, false, "", "", "", json!("idle"), None, false, false);
         assert_eq!(none_kind["needsAuth"], json!(false));
 
-        let failed = state_payload("dnb", "oauth", false, "", "", "", json!("failed"), Some("denied".into()), false, true);
+        let failed = state_payload("dnb", "oauth", false, false, "", "", "", json!("failed"), Some("denied".into()), false, true);
         assert_eq!(failed["phase"], json!("failed"));
         assert_eq!(failed["error"], json!("denied"));
         assert_eq!(failed["authQrModal"], json!(true));
+    }
+
+    /// 「已连接」语义收紧：凭据**存在但不可用**（过期 / 被吊销 / resource 不匹配）
+    /// 时 `connected` 保持原语义（不破坏前端），但 `needsAuth` 必须为真、
+    /// `credentialUsable` 必须为假 —— 用户截图里「已登录却报连接失败」的假象就来自
+    /// 旧的 `connected == has_oauth`。
+    #[test]
+    fn state_payload_needs_auth_follows_usability_not_presence() {
+        // 凭据在、但已过期/被拒：前端必须被告知「还需要授权」。
+        let stale = state_payload(
+            "tencent-docs",
+            "oauth",
+            true,  // hasCredential：键存在
+            false, // credentialUsable：已过期或 resource 不匹配
+            "", "", "",
+            json!("idle"),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(stale["connected"], json!(true), "connected 原语义不变，不破坏前端");
+        assert_eq!(stale["hasCredential"], json!(true));
+        assert_eq!(stale["credentialUsable"], json!(false));
+        assert_eq!(stale["needsAuth"], json!(true), "无可用凭据必须 needsAuth");
+
+        // 可用 → 不需要授权。
+        let usable = state_payload("dnb", "oauth", true, true, "", "", "", json!("idle"), None, false, false);
+        assert_eq!(usable["credentialUsable"], json!(true));
+        assert_eq!(usable["needsAuth"], json!(false));
+
+        // authType=none 永远不需要授权（与旧行为一致）。
+        let none = state_payload("s", "none", true, false, "", "", "", json!("idle"), None, false, false);
+        assert_eq!(none["needsAuth"], json!(false), "none 不得因为凭据不可用而要求授权");
+    }
+
+    /// 授权完成后必须触发重连的**接线钉子**。
+    ///
+    /// 纯函数测不出「忘了调重连」：这里直接断言三个入口都真的接上了
+    /// `reconnect_after_authorization` / `spawn_reconnect_after_authorization`，
+    /// 且响应形状没有因此改变（重连失败只记日志）。
+    #[test]
+    fn authorization_success_paths_wire_an_automatic_reconnect() {
+        let src = include_str!("mcp_auth_api.rs");
+
+        let start = src
+            .split("pub async fn mcp_auth_start")
+            .nth(1)
+            .expect("mcp_auth_start 必须存在")
+            .split("\npub async fn ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            start.contains("spawn_reconnect_after_authorization"),
+            "/auth/start 授权成功后必须挂自动重连，否则卡片停在授权前的红色状态"
+        );
+
+        let device = src
+            .split("pub async fn mcp_auth_device_start")
+            .nth(1)
+            .expect("mcp_auth_device_start 必须存在")
+            .split("\npub async fn ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            device.contains("spawn_reconnect_after_authorization"),
+            "Device Flow 授权成功后同样必须重连"
+        );
+
+        let token = src
+            .split("pub async fn mcp_auth_token")
+            .nth(1)
+            .expect("mcp_auth_token 必须存在")
+            .split("\npub async fn ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            token.contains("reconnect_after_authorization(&state, &name)"),
+            "静态 token 保存成功后必须重连：连接对象里的头是连接建立时解析的"
+        );
+        assert!(
+            token.contains("Json(ok_payload())"),
+            "重连失败不得改变 /auth/token 的响应形状"
+        );
+        // 落库必须用 trim 后的值，且校验与落库用同一个变量。
+        assert!(
+            token.contains("let token = body.token.trim().to_string();"),
+            "/auth/token 必须先把 token trim 成独立变量"
+        );
+        assert!(
+            token.contains("value: token,"),
+            "落库必须用 trim 后的 token：未 trim 的值会发出 `Bearer   xxx  ` 这种非法头值，\
+             服务端必然 401，而用户看到的是「Token 被拒绝」——与真正的过期/吊销无法区分"
+        );
+        assert!(
+            !token.contains("value: body.token"),
+            "不得落库未 trim 的原始值（前端虽已 trim，接口直连/其它调用方不保证）"
+        );
+
+        // 重连必须真的走 settings → config → connect_one 这条与
+        // settings_api::sync_engine_outcome 同源的链路，而不是另造一套。
+        let reconnect = src
+            .split("async fn reconnect_after_authorization")
+            .nth(1)
+            .expect("reconnect_after_authorization 必须存在")
+            .split("\n/// ")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(reconnect.contains("read_mcp_entry(name)"), "必须从 settings 读 entry");
+        assert!(reconnect.contains("config_of(&entry)"), "必须解析成 McpServerConfig");
+        assert!(
+            reconnect.contains("state.mcp.connect_one(name, &config)"),
+            "必须复用 settings_api 同源的 connect_one"
+        );
+        assert!(reconnect.contains("tracing::warn!"), "失败只记日志");
     }
 
     #[test]

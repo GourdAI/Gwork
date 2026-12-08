@@ -7,6 +7,10 @@
    - 内核门控在 ToolGate::mcp_servers（可见 + 执行双端），本模块只负责
      选择 UI 与持久化；CLI/ACP/循环任务不经此选择器，保持全部已启用连接器。
    - 列表只列「已启用」的连接器（设置里关掉的不出现在这里）。
+   - 【CLI 连接器不在此选择器】CLI 连接器授权后以 SKILL.md 形式供模型调用，不落
+     settings.json，故 /web/settings/mcp/servers 永不返回它们；只装了 CLI 连接器的
+     用户在此看到空态是正常的，空态文案必须点明「MCP」限定，不得让人误以为
+     刚授权的 CLI 连接器没生效。
 
    对接接口：
    - GET  /web/settings/mcp/servers        → 已安装连接器（name/displayName/iconUrl/enabled）
@@ -111,7 +115,24 @@
         var html = '';
         var list = (serverList || []).filter(function (it) { return it && it.enabled !== false; });
         if (!list.length) {
-            html = '<div class="conn-pick-empty">' + esc(t('app.conn_pick_empty')) + '</div>';
+            // 【空态文案】只装 CLI 连接器的用户在这里看到「暂无已启用的连接器」会被误导：
+            // CLI 连接器授权后以 SKILL.md 形式供模型调用，不落 settings.json，因此
+            // /web/settings/mcp/servers 永远不会返回它们 —— 它们本来就不在这个选择器里，
+            // 与「没装 / 没启用」是两回事。文案必须点明「MCP」限定，避免用户以为
+            // 刚授权的 CLI 连接器没生效。
+            //
+            // 【为什么不能直接用 app.conn_pick_empty】该键各语言包当前值就是那句会误导人的
+            // 「暂无已启用的连接器 / No enabled connectors」（本任务禁改 locales/*.json），
+            // 原样取用等于没修。因此：主文案改用下面这句带「MCP」限定的硬编码兵底；
+            // i18n 键仍然取一次，仅当它已按新语义维护（即值里含 MCP 字样，主代理后续
+            // 改语言包时会命中）才用它覆盖兵底——这样既立刻修好当前行为，
+            // 又不会在语言包更新后把这句硬编码永远钉死。
+            var i18nEmpty = t('app.conn_pick_empty');
+            var emptyText = '暂无已启用的 MCP 连接器';
+            if (i18nEmpty && i18nEmpty !== 'app.conn_pick_empty' && /MCP/i.test(i18nEmpty)) {
+                emptyText = i18nEmpty;
+            }
+            html = '<div class="conn-pick-empty">' + esc(emptyText) + '</div>';
         } else {
             for (var i = 0; i < list.length; i++) html += optionHtml(list[i]);
         }

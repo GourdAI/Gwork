@@ -1,4 +1,4 @@
-/* ===== app-turn-display.js ===== */
+﻿/* ===== app-turn-display.js ===== */
 /* 统一展现折叠模块（app-turn-batch.js + app-turn-compact.js 合一，2026-11 用户拍板：
  * 「历史消息和运行态为什么搞两个文件？搞一套才好维护」）。
  *
@@ -297,7 +297,18 @@
     /* 成员几何：rect.height 与 transform/clip 无关，可直接量；margin 用
        getComputedStyle 拿【基值】（首次量测记在 el._winMt/_winMb，之后复用，
        避免把自己写上去的补偿 margin 再量进来）。
-       【布局顶必须用 offsetTop，绝不能用 rect.top（2026-11 真机探针实锤）】
+       【基值必须从元素自身读 · 2026-12-08 复核更正】上一版把基值改为读
+        `el.cloneNode(false)` 游离克隆的 computed（原注释声称「摘掉 inline 补偿后
+        自身 computed 仍返回陈旧负值」）。真机 Chromium 复测两点均不成立：
+          · 摘掉 inline 补偿后立即读自身 computed 即为样式表基值，不存在陈旧缓存；
+            22 成员 hide→show→refreshWindowsIn 6 轮、40 轮随机压力均 0 丢窗；
+          · 游离克隆不在文档内，getComputedStyle 对它返回【空串】，
+            parseFloat('')||0 把 mt/mb 恒兜成 0 —— 成员真实 margin(2px) 被当 0，
+            paintWindow 的 comp 口径与加法回落模型全部按错误基值算。
+        refreshWindow 每轮量测前已清 inline margin 并把 _winMt/_winMb 置空重读
+        （2026-11-28 修复），此刻读到的本就是自然折叠口径的基值，无需克隆。
+        桩 DOM 无 getComputedStyle → 基值 0（契约测试零布局兼容）。
+        【布局顶必须用 offsetTop，绝不能用 rect.top（2026-11 真机探针实锤）】
        Chromium 对 transform 走合成器线程：getBoundingClientRect 返回的是
        【合成器位】= 布局位 + translateY，且清掉 inline transform 后合成器
        提交有延迟 —— 同一 JS 任务内 rect.top 仍带旧 -pos 偏移（探针：清样式后
@@ -308,8 +319,8 @@
     function memberMetrics(el) {
         var r = el.getBoundingClientRect();
         if (typeof el._winMt !== 'number') {
-            var st = el.ownerDocument.defaultView.getComputedStyle
-                ? el.ownerDocument.defaultView.getComputedStyle(el) : null;
+            var view = el.ownerDocument && el.ownerDocument.defaultView;
+            var st = (view && view.getComputedStyle) ? view.getComputedStyle(el) : null;
             el._winMt = st ? parseFloat(st.marginTop) || 0 : 0;
             el._winMb = st ? parseFloat(st.marginBottom) || 0 : 0;
         }
@@ -460,6 +471,66 @@
         return d;
     }
 
+    /* 【平铺态限高探针 · 2026-12-08 用户报「运行态显示思考中时没有高度限制」】
+       只回答一个问题：这个【未建窗、open】的批次此刻是否仍装得进 WINDOW_MAX_PX。
+       与 windowExtentLive 的区别：那边消费【建窗缓存】做漂移差分（无缓存返回 null）；
+       这边针对【从未建窗】的平铺态 —— 没有 _winVisible/_winMetrics 可依赖，必须现量。
+       零样式写入：只读成员 offsetTop / rect.height（纯布局属性，读即同步布局，但不清
+       补偿、不写任何 inline 样式），未超窗时 ticker 这一秒对 DOM 零改动。
+       口径：总高 = 末成员(offsetTop + h) - 首成员 offsetTop + 首尾 margin 基值
+       （与 windowGeometry 的 total 同含首尾基值 margin，保证与建窗后的 overflow 判定同纲）。
+       隐藏会话 / 无成员 / 桩 DOM（无 offsetTop）返回 true（视为「装得下」= 不动），
+       隐藏态由切回钩子 refreshWindowsIn 负责，不在这里建窗。
+       【高度必须用 rect.height，与 memberMetrics 同纲 · 2026-12-08 code review】
+       初版用整数 offsetHeight，而 refreshWindow 的判定走小数 rect.height + 0.5 阈值：
+       总高落在 232.5±0.5 的窄带时两套口径会打架 —— 探针说「超窗」→ refreshWindow 量出
+       overflow ≤ 0.5 → 走 teardown('fits') 拆窗 → 下一秒探针仍说超窗 → 再建再拆，
+       形成每秒抖动（重复拆窗 + debug 日志刷屏）。改用同一取值源后阈值判定完全一致。 */
+    function windowFitsLive(header) {
+        if (!header || !measurable(header) || hiddenFromRoot(header)) return true;
+        var ms = [];
+        var all = membersOf(header);
+        for (var i = 0; i < all.length; i++) {
+            if (isInteractiveCard(all[i])) continue;
+            if (!(all[i].classList && all[i].classList.contains('turn-batch-collapsed'))) ms.push(all[i]);
+        }
+        if (!ms.length) return true;
+        var first = ms[0], last = ms[ms.length - 1];
+        if (typeof first.offsetTop !== 'number' || typeof last.offsetTop !== 'number') return true;
+        /* 高度取值：优先 rect.height（与 memberMetrics 同源同纲），桩 DOM 无 rect 时回落 offsetHeight */
+        var hOf = function (el) {
+            if (typeof el.getBoundingClientRect === 'function') {
+                var r = el.getBoundingClientRect();
+                if (r && typeof r.height === 'number') return r.height;
+            }
+            return typeof el.offsetHeight === 'number' ? el.offsetHeight : 0;
+        };
+        if (typeof first._winMt !== 'number' || typeof first._winMb !== 'number') {
+            var view = first.ownerDocument && first.ownerDocument.defaultView;
+            var st = (view && view.getComputedStyle) ? view.getComputedStyle(first) : null;
+            first._winMt = st ? parseFloat(st.marginTop) || 0 : 0;
+            first._winMb = st ? parseFloat(st.marginBottom) || 0 : 0;
+        }
+        var mbLast = 0;
+        if (typeof last._winMb !== 'number') {
+            var view2 = last.ownerDocument && last.ownerDocument.defaultView;
+            var st2 = (view2 && view2.getComputedStyle) ? view2.getComputedStyle(last) : null;
+            last._winMb = st2 ? parseFloat(st2.marginBottom) || 0 : 0;
+        }
+        mbLast = last._winMb;
+        /* 成员可能各自 offsetParent 不同（极少见，如成员内部含 positioned 包裹）：
+           offsetTop 换算到视口同纲后再差分，与 memberMetrics 同一换算式。 */
+        var topOf = function (el) {
+            if (el.offsetParent && typeof el.offsetParent.getBoundingClientRect === 'function') {
+                var op = el.offsetParent, opr = op.getBoundingClientRect();
+                return el.offsetTop + opr.top - (op.scrollTop || 0);
+            }
+            return el.offsetTop;
+        };
+        var total = (topOf(last) + hOf(last) + mbLast) - (topOf(first) - first._winMt);
+        return total <= WINDOW_MAX_PX + 0.5;
+    }
+
     /* inline 样式写入助手：margin-bottom 补偿必须带 !important（压过 app.css
        运行态/展开态的 margin !important，见文件头注释）；其余属性普通写入。
        桩 DOM 的 style 是裸对象（无 setProperty）→ 回落属性赋值，契约测试可量。 */
@@ -559,7 +630,7 @@
             if (!(ms[i].classList && ms[i].classList.contains('turn-batch-collapsed'))) visible.push(ms[i]);
         }
         if (!open || visible.length === 0) {
-            teardownWindow(header);
+            teardownWindow(header, open ? 'no-visible' : 'closed');
             if (!open) clearBatchGuide(header);
             return;
         }
@@ -628,7 +699,7 @@
         /* 层级引导线：平铺态（未建窗）也要画。此刻补偿已清、布局已 flush，
            metrics 是纯布局位 —— 用几何差分（末行底 - 首行顶），与窗几何同源。 */
         if (overflow <= 0.5) {
-            teardownWindow(header);
+            teardownWindow(header, 'fits', geom.total);
             var lastM = metrics[metrics.length - 1];
             var guideH = (lastM.top + lastM.h) - metrics[0].top;
             if (guideH > 0 && header.style && header.style.setProperty) {
@@ -692,8 +763,6 @@
         paintBatchGuide(header);
         bindWindowWheel(header);
         bindScrollbarDrag(header);
-        /* 成员卡体自绘 thumb 随窗几何同轮刷新（让位类刚写入，轨道位/视口高须重量） */
-        refreshInnerScrollbars(header.parentNode);
     }
 
     /* ===== 自绘滚动条（2026-11 用户报「收缩折叠固定高度，滚动条没显示」）=====
@@ -804,253 +873,21 @@
                 && y >= g.trackTop && y <= g.trackTop + WINDOW_MAX_PX);
     }
 
-    /* ===== ㉖ 过程卡体自绘滚条（唯一一套，与限高窗共用 CSS 规则与几何算式）=====
-       卡体的浏览器滚条已在 CSS 里彻底不绘制（::-webkit-scrollbar{display:none}），
-       但滚动本身仍是原生 scrollTop —— 滚轮、overscroll-behavior:contain、
-       app-message.js 的流式置底跟随 / 用户上翻停跟随判据全部零改动（这是本方案
-       刻意保留原生滚动语义的原因：换成合成游标要重写跟随判据，风险面大得多）。
-       本节只负责「把不可见的滚动位置画成统一样式的 thumb」+「让它可拖动」。
-         · 宿主 = 外层卡片（不滚动），伪元素才不会随内容滚走；
-         · 轨道顶 = 卡体 rect.top - 卡片 rect.top（标题头高度 + 边框，实测量）；
-         · 轨道高 = 卡体 clientHeight（真实视口，扣掉 padding 后的可见高）；
-         · 内容增长 / 展开收起 / resize 由秒级 ticker 与 ResizeObserver 双路刷新。 */
-    var INNER_BODY_CLASSES = ['tool-card-body', 'thinking-block-body', 'agent-card-body'];
-
-    /* 滚动体 → 画 thumb 的宿主卡片。只认【直接父级】：卡体与卡片是固定父子结构
-       （createToolCardShell / createThinkingBlockEl / 子代理卡三处建卡皆然），
-       上溯会误把嵌套外层卡当宿主（子代理卡体里还有工具卡体）。 */
-    function scrollbarHostOf(body) {
-        var host = body && body.parentNode;
-        if (!host || !host.classList || !host.style) return null;
-        if (!(host.classList.contains('tool-card') || host.classList.contains('thinking-block')
-                || host.classList.contains('agent-card'))) return null;
-        return host;
-    }
-
-    function innerBodyOf(node) {
-        var n = node;
-        while (n && n.nodeType === 1) {
-            var cls = n.classList;
-            if (cls) {
-                for (var i = 0; i < INNER_BODY_CLASSES.length; i++) {
-                    if (cls.contains(INNER_BODY_CLASSES[i])) return n;
-                }
-            }
-            n = n.parentNode;
-        }
-        return null;
-    }
-
-    /* 【㉖ code review 修复】展开态判定：收起的卡体是 display:none，但 clientHeight /
-       scrollHeight 在隐藏子树上【仍返回上次布局的旧值】（Chromium 实测非 0），
-       于是「不可滚 → 不画」这条判据拦不住它 —— 收起后 thumb 仍留在卡片右缘。
-       真机探针实证：子代理卡收起后 .gourd-sb 仍在、::after 仍占位。
-       口径：直接读【计算后 display】，none 即不画（不依赖 offsetParent，
-       桩 DOM 无 getComputedStyle(el) 时跳过此判定，契约测试零感知）。 */
-    function innerBodyVisible(body) {
-        var view = body.ownerDocument && body.ownerDocument.defaultView;
-        if (!view || !view.getComputedStyle) return true;
-        var st = view.getComputedStyle(body);
-        if (st && st.display === 'none') return false;
-        if (hiddenFromRoot(body)) return false;
-        /* 祖先收起同样要判：子代理卡收起时卡内工具卡体的 computed display 仍是
-           block（display:none 不继承），只有 rect 全 0 —— 不补这一条，外层收起后
-           内层 thumb 会留在原处（真机探针实证）。
-           【必须先判祖先卡体】隐藏子树里【后代的 rect 也全 0，但后代自己的卡体
-           display 仍是 block】，只查自身会漏判；沿父链把每一层卡体都过一遍。 */
-        var n = body.parentNode;
-        while (n && n.nodeType === 1) {
-            var cls = n.classList;
-            if (cls) {
-                for (var i = 0; i < INNER_BODY_CLASSES.length; i++) {
-                    if (cls.contains(INNER_BODY_CLASSES[i])) {
-                        var s2 = view.getComputedStyle(n);
-                        if (s2 && s2.display === 'none') return false;
-                        break;
-                    }
-                }
-            }
-            n = n.parentNode;
-        }
-        var r = body.getBoundingClientRect();
-        return !(r && r.height === 0 && r.width === 0);
-    }
-
-    /* 卡体滚动几何（纯读）。不可滚 / 隐藏 / 零布局桩 → null（不画 thumb）。 */
-    function innerScrollGeom(body) {
-        if (!body || typeof body.getBoundingClientRect !== 'function') return null;
-        if (!innerBodyVisible(body)) return null;
-        var viewH = body.clientHeight;
-        var overflow = body.scrollHeight - viewH;
-        if (!(viewH > 0) || !(overflow > 1)) return null;
-        var host = scrollbarHostOf(body);
-        if (!host || !measurable(host)) return null;
-        var br = body.getBoundingClientRect(), hr = host.getBoundingClientRect();
-        if (!(br.height > 0) || !(hr.height > 0)) return null;
-        return { host: host, body: body, trackTop: br.top - hr.top, viewH: viewH,
-                 overflow: overflow, pos: body.scrollTop };
-    }
-
-    /* 画/更新一个卡体的 thumb。返回是否处于「有滚条」态（供类增删）。 */
-    function paintInnerScrollbar(body) {
-        var g = innerScrollGeom(body);
-        var host = scrollbarHostOf(body);
-        if (!host) return false;
-        if (!g) {
-            clearInnerScrollbar(body);
-            /* 自身不可见（含祖先收起）时，后代卡体的条一并清掉 */
-            if (!innerBodyVisible(body)) clearHiddenDescendants(host);
-            return false;
-        }
-        var geom = paintScrollbar(g.host, g.trackTop, g.viewH, g.pos, g.overflow);
-        if (!geom) return false;
-        host._sbGeom = { trackTop: geom.trackTop, viewH: geom.viewH, thumbH: geom.thumbH,
-                         size: geom.size, body: body, right: laneOffset(host) };
-        if (host.classList) host.classList.add('gourd-sb');
-        bindInnerScrollbar(body);
-        /* 拖动入口：批次窗存在时由 bindScrollbarDrag 统一接管；平铺态（历史展开、
-           批次偏好关闭）没有窗，也必须能拖 —— 这里补一次同入口绑定（幂等）。 */
-        bindInnerDragHost(body);
-        return true;
-    }
-
-    function clearInnerScrollbar(body) {
-        var host = scrollbarHostOf(body);
-        if (!host) return;
-        if (host.classList) { host.classList.remove('gourd-sb'); host.classList.remove('sb-active'); }
-        host._sbGeom = undefined;
-        host._sbFp = undefined;
-        if (host.style && host.style.removeProperty) {
-            host.style.removeProperty('--win-sb-top');
-            host.style.removeProperty('--win-sb-h');
-            host.style.removeProperty('--win-sb-thumb-h');
-            host.style.removeProperty('--win-sb-thumb-y');
-        }
-    }
-
-    /* 只更新 thumb 位移（滚轮/滚动事件高频路径，零布局读取）。 */
-    function moveInnerScrollbar(body) {
-        var host = scrollbarHostOf(body);
-        var g = host && host._sbGeom;
-        if (!g || !host.style || !host.style.setProperty) return;
-        var overflow = body.scrollHeight - body.clientHeight;
-        if (!(overflow > 0)) return;
-        var y = Math.round((g.viewH - g.thumbH) * body.scrollTop / overflow);
-        host.style.setProperty('--win-sb-thumb-y', px(y));
-    }
-
-    /* 滚动/拖动中让 thumb 显形（静息态由 CSS :hover 决定），静止 900ms 后交还。 */
-    function flashInnerScrollbar(body) {
-        var host = scrollbarHostOf(body);
-        if (!host || !host.classList) return;
-        host.classList.add('sb-active');
-        if (host._sbFlashTimer) clearTimeout(host._sbFlashTimer);
-        var view = host.ownerDocument && host.ownerDocument.defaultView;
-        var later = (view && view.setTimeout) ? view.setTimeout : setTimeout;
-        host._sbFlashTimer = later(function () {
-            host._sbFlashTimer = null;
-            if (host.classList) host.classList.remove('sb-active');
-        }, 900);
-    }
-
-    /* 卡体滚动监听：原生 scrollTop 变化（滚轮 / 键盘 / 程序置底跟随）→ 同步 thumb。
-       绑在卡体自身（scroll 不冒泡），一元素一监听。 */
-    function bindInnerScrollbar(body) {
-        if (!body || body._sbBound || typeof body.addEventListener !== 'function') return;
-        body._sbBound = true;
-        body.addEventListener('scroll', function () {
-            moveInnerScrollbar(body);
-            flashInnerScrollbar(body);
-        }, { passive: true });
-    }
-
-    /* 祖先卡片收起时，其后代卡体一并清条（子代理卡体内的工具/思考卡）。
-       hiddenFromRoot 只看 inline display 与 offsetParent 链，类驱动的
-       `.agent-card:not(.expanded) > .agent-card-body{display:none}` 它看不见，
-       故这里按【宿主卡片是否仍展开】显式判定，与 CSS 的展开口径同源。 */
-    function clearHiddenDescendants(host) {
-        if (!host || !host.querySelectorAll) return;
-        var sel = INNER_BODY_CLASSES.map(function (c) { return '.' + c; }).join(', ');
-        var inner = host.querySelectorAll(sel);
-        for (var i = 0; i < inner.length; i++) {
-            if (!innerBodyVisible(inner[i])) clearInnerScrollbar(inner[i]);
-        }
-    }
-
-    /* 容器内全部卡体重算（展开/收起、流式增长、resize、会话切回）。 */
-    function refreshInnerScrollbars(container) {
-        if (!container || !container.querySelectorAll || !measurable(container)) return;
-        var sel = INNER_BODY_CLASSES.map(function (c) { return '.' + c; }).join(', ');
-        var bodies = container.querySelectorAll(sel);
-        for (var i = 0; i < bodies.length; i++) paintInnerScrollbar(bodies[i]);
-    }
-
-    /* 秒级兜底：指纹差分驱动，几何真变了才重画（静态历史零写入）。
-       指纹取「视口高 + 内容高 + 滚动位 + 轨道顶」四元组：任一变化都会让 thumb
-       长度/位置/轨道位失真，正是需要重画的全部情形。 */
-    function tickInnerScrollbars() {
-        if (typeof document === 'undefined' || !document.querySelectorAll) return;
-        var sel = INNER_BODY_CLASSES.map(function (c) { return '.gourd-sb > .' + c; }).join(', ');
-        var live = document.querySelectorAll(sel);
-        for (var i = 0; i < live.length; i++) {
-            var body = live[i];
-            var host = scrollbarHostOf(body);
-            var g = host && host._sbGeom;
-            if (!g || hiddenFromRoot(host)) continue;
-            /* 收起（display:none）必须立即清条：隐藏子树的 clientHeight/scrollHeight
-               仍是旧布局值，指纹差分永远「没变」，thumb 会一直挂在卡片右缘。 */
-            if (!innerBodyVisible(body)) { clearInnerScrollbar(body); continue; }
-            var br = body.getBoundingClientRect(), hr = host.getBoundingClientRect();
-            var fp = body.clientHeight + '/' + body.scrollHeight + '/' + Math.round(body.scrollTop)
-                + '/' + Math.round(br.top - hr.top);
-            if (host._sbFp !== fp) { host._sbFp = fp; paintInnerScrollbar(body); }
-        }
-        /* 新出现的可滚卡体（平铺态展开、流式长过限高）尚未打类，需补建一次。
-           只扫未打类的卡体，命中即建；已打类的走上面差分路径，不重复量。 */
-        var fresh = document.querySelectorAll(INNER_BODY_CLASSES.map(function (c) { return '.' + c; }).join(', '));
-        for (var j = 0; j < fresh.length; j++) {
-            var b = fresh[j];
-            var h = scrollbarHostOf(b);
-            if (!h || (h.classList && h.classList.contains('gourd-sb'))) continue;
-            if (hiddenFromRoot(h)) continue;
-            if (!innerBodyVisible(b)) continue;   /* 收起卡体的 scrollHeight 是旧布局值，不能据此建条 */
-            if (b.scrollHeight - b.clientHeight > 1) paintInnerScrollbar(b);
-        }
-    }
-
-    /* 轨道右内移量：建窗成员的卡体 thumb 让到左一列（最右列归批次窗）。
-       读 CSS 实际生效的 right（而不是自己再算一遍类名条件）—— 样式表是唯一真源，
-       JS 只消费结果，杜绝「CSS 让位了、JS 命中判定还按 right:0」的两处口径分叉
-       （真机实测：漏同步时拖卡体轨道会被判成窗轨道，内层滚不动）。 */
-    function laneOffset(host) {
-        var view = host.ownerDocument && host.ownerDocument.defaultView;
-        if (!view || !view.getComputedStyle) return 0;
-        var v = view.getComputedStyle(host, '::after').right;
-        var n = parseFloat(v);
-        return (isFinite(n) && n > 0) ? n : 0;
-    }
-
-    /* 拖动命中：宿主右缘 SB_HIT 宽 + 纵向落在轨道区间内（卡体版，与窗同口径）。 */
-    function innerScrollbarHit(host, ev) {
-        var g = host && host._sbGeom;
-        if (!g || typeof ev.clientX !== 'number' || typeof ev.clientY !== 'number') return false;
-        if (!(g.body && g.body.scrollHeight - g.body.clientHeight > 1)) return false;
-        var hr = host.getBoundingClientRect();
-        var x = ev.clientX - hr.left, y = ev.clientY - hr.top;
-        var right = g.right || 0;
-        return (x >= hr.width - right - SB_HIT && x <= hr.width - right
-                && y >= g.trackTop && y <= g.trackTop + g.viewH);
-    }
-
-    /* 落点归属：从事件目标上溯，先遇到的宿主优先（内层卡体 > 外层限高窗）。
-       返回 {host, body} 表示拖卡体；返回 {header} 表示拖窗；null = 不接管。 */
-    function scrollbarTargetFor(bubble, ev) {
-        var node = ev && ev.target;
-        while (node && node.nodeType === 1 && node !== bubble) {
-            if (node._sbGeom && innerScrollbarHit(node, ev)) return { host: node, body: node._sbGeom.body };
-            node = node.parentNode;
-        }
-        var hs = childHeadersOf(bubble);
+    /* 【㉗ 2026-12-06 用户拍板「不要自绘，直接用统一的那套滚动条」】
+   ㉖ 的「卡体自绘 thumb」整条管线已删除：三个过程卡体（工具/思考/子代理）
+   回到全站唯一的原生滚动条（theme.css *::-webkit-scrollbar-* 规范；CSS 侧
+   显式复述同一组声明以绕开 clip-path 合成层隔断）。本文件不再有
+   INNER_BODY_CLASSES / scrollbarHostOf / innerBodyOf / innerBodyVisible /
+   innerScrollGeom / paintInnerScrollbar / clearInnerScrollbar /
+   moveInnerScrollbar / flashInnerScrollbar / bindInnerScrollbar /
+   clearHiddenDescendants / refreshInnerScrollbars / tickInnerScrollbars /
+   laneOffset / innerScrollbarHit / dragInnerScrollbar / bindInnerDragHost ——
+   少一套写法，滚条观感就不可能再与统一规范分叉。滚动语义（scrollTop /
+   滚轮 / overscroll-behavior:contain / 流式置底跟随）全部保持原生，零改动。 */
+/* 落点归属：只可能是【批次限高窗】（过程卡体已回原生滚条，拖动由浏览器自己处理）。
+   返回 {header} 表示拖窗；null = 不接管。 */
+function scrollbarTargetFor(bubble, ev) {
+    var hs = childHeadersOf(bubble);
         for (var i = 0; i < hs.length; i++) {
             if (hs[i].classList && hs[i].classList.contains('turn-batch-windowed')
                     && scrollbarHit(hs[i], ev)) return { header: hs[i] };
@@ -1075,12 +912,6 @@
             if (!hit) return;
             if (ev.stopPropagation) ev.stopPropagation();
             if (ev.preventDefault) ev.preventDefault();
-            /* 卡体分支：直接写原生 scrollTop（滚动语义与滚轮完全一致，
-               app-message 的跟随判据照常按 scroll 事件工作）。 */
-            if (hit.body) {
-                dragInnerScrollbar(hit.host, hit.body, ev, bubble);
-                return;
-            }
             var h = hit.header;
             var overflow = h._winOverflow;
             var g = h._winSbGeom;
@@ -1141,77 +972,6 @@
                 if (ev.preventDefault) ev.preventDefault();
             }
         }, true);
-    }
-
-    /* 卡体 thumb 拖动：几何比例与窗同一算式（travel = 轨道高 - thumb 高），
-       写入目标是原生 scrollTop —— 浏览器随即派发 scroll，thumb 位移与
-       「用户上翻停跟随」判据都由既有 scroll 监听处理，不另立状态。
-       点击轨道空白区（落点不在 thumb 上）按「翻页」语义跳一屏，与平台一致。 */
-    function dragInnerScrollbar(host, body, ev, bubble) {
-        var g = host._sbGeom;
-        if (!g) return;
-        var doc = host.ownerDocument;
-        var overflow = body.scrollHeight - body.clientHeight;
-        if (!(overflow > 0)) return;
-        var hr = host.getBoundingClientRect();
-        var travel = g.viewH - g.thumbH;
-        if (!(travel > 0)) return;
-        var thumbTopNow = Math.round(travel * body.scrollTop / overflow);
-        var localY = ev.clientY - hr.top - g.trackTop;
-        var grabOffset;
-        if (localY >= thumbTopNow && localY <= thumbTopNow + g.thumbH) {
-            grabOffset = localY - thumbTopNow;           /* 抓住滑块：保持抓取点 */
-        } else {
-            grabOffset = g.thumbH / 2;                   /* 轨道空白：滑块中心跳到落点 */
-            var jump = Math.max(0, Math.min(overflow, (localY - grabOffset) * overflow / travel));
-            body.scrollTop = jump;
-            flashInnerScrollbar(body);
-        }
-        var startY = ev.clientY;
-        var startPos = body.scrollTop;
-        function onMove(e) {
-            var ov = body.scrollHeight - body.clientHeight;
-            var gm = host._sbGeom;
-            var tv = gm ? (gm.viewH - gm.thumbH) : travel;
-            if (ov > 0 && tv > 0) {
-                var next = Math.max(0, Math.min(ov, startPos + (e.clientY - startY) * ov / tv));
-                body.scrollTop = next;
-                flashInnerScrollbar(body);
-            }
-            bubble._winSbDragUntil = Date.now() + 250;
-            if (e.preventDefault) e.preventDefault();
-        }
-        function onUp() {
-            bubble._winSbDragUntil = Date.now() + 250;
-            if (doc && doc.removeEventListener) {
-                doc.removeEventListener('pointermove', onMove, true);
-                doc.removeEventListener('pointerup', onUp, true);
-                doc.removeEventListener('pointercancel', onUp, true);
-            }
-        }
-        bubble._winSbDragUntil = Date.now() + 250;
-        if (doc && doc.addEventListener) {
-            doc.addEventListener('pointermove', onMove, true);
-            doc.addEventListener('pointerup', onUp, true);
-            doc.addEventListener('pointercancel', onUp, true);
-        }
-        if (host.setPointerCapture && ev.pointerId !== undefined) {
-            try { host.setPointerCapture(ev.pointerId); } catch (e) { /* 桩 DOM */ }
-        }
-    }
-
-    /* 卡体滚条的拖动入口：即使该批次没有建限高窗（平铺态 / 历史展开态）也必须可拖。
-       与 bindScrollbarDrag 共用 bubble 上的同一个 _winSbDragBound 标记与 click 吞噬，
-       两者谁先绑谁生效，绝不叠两个 pointerdown 监听。 */
-    function bindInnerDragHost(body) {
-        var host = scrollbarHostOf(body);
-        var bubble = host && host.parentNode;
-        if (!bubble || typeof bubble.addEventListener !== 'function') return;
-        if (bubble._winSbDragBound) return;
-        /* 借用同一入口：造一个「零成员盖子」不现实，直接复用实现 ——
-           bindScrollbarDrag 只依赖 header.parentNode 取 bubble，这里传宿主卡片即可
-           （childHeadersOf(卡片) 为空 ⇒ 窗分支自然不命中，卡体分支照常工作）。 */
-        bindScrollbarDrag(host);
     }
 
     /* ===== 层级引导线（⑳ Qoder 缩进对齐，2026-11 用户「每个层级缩进一目了然」）=====
@@ -1325,9 +1085,25 @@
     }
 
     /* 拆窗：位移/裁剪/margin 全部还原，类与游标清除（成员回原平铺位）。 */
-    function teardownWindow(header) {
+    function teardownWindow(header, why, measuredTotal) {
         if (!header) return;
         var had = header.classList && header.classList.contains('turn-batch-windowed');
+        /* 【拆窗诊断日志 · 2026-12-08】建窗→拆窗的转变打一条 debug 日志（拆窗分支 +
+           量测总高 + 是否隐藏态），下次复现可直接从日志定位是哪条分支误判。
+           【已整体删除的「拆窗时刻 + 30s 窗口」自愈机制 · 2026-12-08 code review】初版在此
+           记拆窗时刻、ticker 在 30s 窗口内对「曾建窗」的盖子重新评估。复核结论：冗余且有害。
+             · 冗余：ticker 的平铺态探针分支（windowFitsLive）对 open 且未建窗的盖子
+               【无条件】评估，已完整覆盖「拆窗后无人管」这一场景，自愈分支零增量；
+             · 有害：它残留的唯一作用是 closed 平铺态分支的负向守卫（要求「无拆窗时刻」）——
+               「运行中建过窗 → 收口 → 用户点开且当时不超窗」的批次（= 全部实时批次）
+               会永久带着这个时刻，此后 ticker 再不评估它，异步长高（图片撑高 / 代码
+               高亮 / 字体替换 / 宽度变化）永不限高，正是本次要修的症状搬到了历史批次上。
+           故留痕、建窗清空、30s 自愈分支、负向守卫四处一并删除，只保留本条诊断日志。 */
+        if (had && typeof console !== 'undefined' && console.debug) {
+            try { console.debug('[turn-window] teardown', why || 'other', { total: measuredTotal, overflow: header._winOverflow,
+                members: header._winVisible ? header._winVisible.length : 0, open: header.getAttribute('data-batch-open'),
+                state: header.getAttribute('data-batch-state'), hidden: hiddenFromRoot(header) }); } catch (eLog) { /* 诊断静默 */ }
+        }
         clearWindowPaint(header._winVisible || membersOf(header));
         if (header.classList) header.classList.remove('turn-batch-windowed');
         unobserveWindowMembers(header);
@@ -1346,8 +1122,6 @@
         header._winMetrics = undefined;
         header._winGeom = undefined;
         header._winSbGeom = undefined;
-        /* 拆窗后卡体自绘 thumb 需按新宽度/新轨道位重画（让位类已摘） */
-        if (header.parentNode) refreshInnerScrollbars(header.parentNode);
         return had;
     }
 
@@ -1445,8 +1219,6 @@
         for (var i = 0; i < hs.length; i++) {
             if (hs[i].getAttribute('data-batch-open') === 'true') refreshWindow(hs[i], true);
         }
-        /* 平铺态（无窗）卡体同样要有统一滚条：容器级补一次，覆盖历史展开/偏好关闭 */
-        refreshInnerScrollbars(container);
     }
 
     /* 成员被回滚/purge 删除后的残窗清扫：refreshWindow 只认识还挂在 DOM 上的
@@ -2641,6 +2413,28 @@
                    差分实测：批次总高漂移超 0.5px 才真刷（流式增长场景天然满足，
                    静态历史批零成本跳过）。差分 null（隐藏/无缓存）时维持旧全量刷，
                    隐藏会话 refreshWindow 有 hiddenFromRoot 守卫自兜底。 */
+                /* 【平铺态建窗评估 · 2026-12-08】从未建窗的 open+running 批次此前没有任何
+                   周期入口：windowed 分支要求已建窗。思考流式追加（appendReasonChunkCore）
+                   / 卡体点开（notifyBatchWindowResize 旧实现）都不经过 noteProcessInsert
+                   ⇒ 平铺态批次无论长到多高都不限高，直到下一个工具事件到达才突然建窗。
+                   真机探针：思考块 124→408px，7s 内 windowed 恒 false。
+                   【归因边界 · 必须写清楚】这是一个【独立缺陷】，症状是「运行中不切会话时
+                   思考块长高也不限高」。它【不是】用户最初报的「切会话再切回后限高失效」的
+                   根因 —— 切回时 setActiveSession → refreshWindowsIn 会对容器内所有 open
+                   盖子（含平铺态）立刻调 refreshWindow，平铺态缺口在切回场景下会被兜住，
+                   不可能产生「切回后不生效、等一会儿才好」。用户那条症状的触发条件仍未
+                   捕获，靠 teardownWindow 的 [turn-window] teardown 诊断日志定位。
+                   修法：零样式写入的轻量探针 windowFitsLive（只读 offsetTop/rect.height，
+                   不清补偿、不 flush 写链）量平铺态总高，超窗才走 refreshWindow 建窗；未超窗
+                   不触碰任何样式 —— 不复活 2026-11-25 已消除的「每秒盲刷 reflow」。
+                   【无条件评估 · 不看任何历史标记】曾建窗与否一律平等评估：拆窗后
+                   「无人管」的场景天然被本分支覆盖，故「拆窗时刻」自愈机制整体删除
+                   （见 teardownWindow 注释的删除理由）。 */
+                if (hs[i].classList && !hs[i].classList.contains('turn-batch-windowed')
+                        && hs[i].getAttribute('data-batch-open') === 'true'
+                        && !windowFitsLive(hs[i])) {
+                    refreshWindow(hs[i], true);
+                }
                 if (hs[i].classList && hs[i].classList.contains('turn-batch-windowed')) {
                     var d = windowExtentLive(hs[i]);
                     if (d === null || Math.abs(d) > 0.5) refreshWindow(hs[i], true);
@@ -2655,11 +2449,15 @@
                 var dc = windowExtentLive(cs[j]);
                 if (dc === null || Math.abs(dc) > 0.5) refreshWindow(cs[j], false);
             }
-            /* 【㉖】卡体自绘 thumb 的兜底刷新：流式增长 / 展开收起 / 主题切换都不
-               经过批次窗入口（平铺态根本没有窗）。这里按【几何指纹】差分，只有
-               scrollHeight / clientHeight / scrollTop / 轨道位真变了才重画，
-               静态历史零写入（与窗的 windowExtentLive 降频同哲学）。 */
-            tickInnerScrollbars();
+            /* 平铺态 open 盖子（含 closed：用户点开历史批次的卡体）：同上探针，超窗即建窗。
+               【无条件评估 · 2026-12-08 code review】初版带「无拆窗时刻」的负向守卫，
+               缺陷实锤：「运行中建过窗 → 收口 → 用户点开且当时不超窗」的批次（= 全部
+               实时批次）收口时留痕、点开时不超窗拆窗不清痕，此后本分支恒被跳过，异步长高
+               （图片撑高 / 代码高亮 / 字体替换 / 宽度变化）永不限高。守卫已删。 */
+            var fs = document.querySelectorAll('.turn-batch-header:not(.turn-batch-windowed)[data-batch-open="true"]');
+            for (var k = 0; k < fs.length; k++) {
+                if (!windowFitsLive(fs[k])) refreshWindow(fs[k], false);
+            }
         }, 1000);
         /* 窗口 resize：宽度变化改换行高度，所有 open 窗强制重量（防抖 200ms）。 */
         if (typeof window !== 'undefined' && window.addEventListener) {
@@ -2670,9 +2468,6 @@
                     rzTimer = null;
                     var ws = document.querySelectorAll('.turn-batch-header.turn-batch-windowed');
                     for (var k = 0; k < ws.length; k++) refreshWindow(ws[k], false);
-                    /* 平铺态卡体同样随宽度改换行高度 */
-                    var wraps = document.querySelectorAll('.messages-wrap, .agent-card-body');
-                    for (var w = 0; w < wraps.length; w++) refreshInnerScrollbars(wraps[w]);
                 }, 200);
             });
         }
@@ -2703,11 +2498,9 @@
         /* 限高滚动窗（2026-11 用户拍板：约 8 行视窗 + 内部滚动 + 贴底跟随） */
         WINDOW_MAX_PX: WINDOW_MAX_PX,
         refreshWindow: refreshWindow,
+windowFitsLive: windowFitsLive,   /* 平铺态限高探针（契约测试用） */
         refreshWindowsIn: refreshWindowsIn,
         detachInteractiveMember: detachInteractiveMember,
-        /* ㉖ 过程卡体统一自绘滚条（与限高窗共用一条 CSS 规则 + 一套几何算式） */
-        refreshInnerScrollbars: refreshInnerScrollbars,
-        paintInnerScrollbar: paintInnerScrollbar,
         /* 历史重建（新增） */
         rebuildBatches: rebuildBatches,
         rebuildBatchesIn: rebuildBatchesIn,

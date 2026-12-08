@@ -140,9 +140,28 @@ test('官方刷新按钮有忙碌态：点击即加 is-loading + disabled，完�
     const handler = src.slice(src.indexOf("$('#msOfficialRefreshBtn').on('click'"), src.indexOf('// ===== 官方模型管理'));
     assert.ok(handler.includes('setOfficialRefreshBtnBusy(true)'), '点击后必须立即置忙');
     assert.ok(handler.includes("if ($btn.prop('disabled')) return;"), '进行中必须拦截重复点击');
-    // then/catch/success/error 四条收尾路径都要复原
-    const doneCalls = handler.match(/done\(\)/g) || [];
-    assert.ok(doneCalls.length >= 5, '四条收尾路径 + done 定义都要出现，实际 ' + doneCalls.length);
+    // 每一条终止路径都必须复原忙碌态（否则按钮永久卡在转圈）。
+    // 收尾统一收口到 syncThenRefresh → ajax complete 里调 done()，因此这里断言
+    // 「所有异步回调都走 syncThenRefresh，且 syncThenRefresh 内一定调 done()」，
+    // 而不是数 done() 出现次数——按次数断言会把「合并成一条 complete」这种
+    // 覆盖更全的写法误判成失败。
+    assert.ok(/function syncThenRefresh\(\)/.test(handler), '必须存在统一的收尾入口');
+    const syncBody = handler.slice(handler.indexOf('function syncThenRefresh()'));
+    assert.ok(/complete:\s*function\s*\(\)\s*\{[^}]*done\(\)/.test(syncBody),
+        '收尾入口必须在 complete 里复原（成功与失败都要复原，不能只挂在 success）');
+    // 壳内 IPC：成功与失败两条路都要进收尾入口。
+    // 2026-12-08 codereview：壳在未登录 / 重取失败时返回 Ok(false) 而不是 reject，
+    // 旧写法 `.then(syncThenRefresh, syncThenRefresh)` 对 false 不做判断，整条
+    // 链路没有失败提示。现在成功分支先判 false 提示，再进同一个收尾入口。
+    assert.ok(/authOfficialRefresh\(\)\.then\(function \(ready\) \{[\s\S]*?if \(ready === false\)[\s\S]*?syncThenRefresh\(\);[\s\S]*?\},\s*syncThenRefresh\)/.test(handler),
+        'IPC 成功分支必须识别 false 并提示，且与失败分支都进收尾入口');
+    // 无壳环境的 HTTP 回退同样必须收尾：没有 __GOURD_IPC__ 时直接走统一收尾入口
+    // （它内部调 official/sync，成功失败都在 complete 里复原）。
+    assert.ok(/else\s*\{\s*\/\/[\s\S]{0,400}?\bsyncThenRefresh\(\);/.test(handler),
+        '无壳 HTTP 回退路径也必须收尾');
+    // 收尾前必须先等物化落盘，否则重绘的是旧模型表（「点了刷新没反应」的真因）
+    assert.ok(/url:\s*'\/web\/settings\/official\/sync'/.test(syncBody),
+        '收尾前必须调用可等待的 official/sync 端点，确保读到的模型表已是新值');
     // 忙碌态实现：与「拉取」同口径（disabled + is-loading + 旋转 SVG）
     const impl = src.slice(src.indexOf('function setOfficialRefreshBtnBusy'));
     const body = impl.slice(0, impl.indexOf('\n    }'));

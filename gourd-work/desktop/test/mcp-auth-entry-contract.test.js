@@ -154,9 +154,14 @@ test('⑥ 后端闭环：白名单落盘 → 列表回传 → /auth/state 读取
   assert.match(settingsApi, /entry\["auth"\] = sanitize_auth_decl\(auth\)/, 'add 未落盘声明');
   assert.match(settingsApi, /item\["auth"\] = v\.clone\(\)/, '列表接口未回传声明（表单无法回显）');
   // /auth/state 用同一份声明判定 authType，且按声明分流
+  // 2026-12-07 收紧：needsAuth 的判据从「有没有凭据」改成「有没有**可用**凭据」。
+  // 旧口径（!has_credential）只看凭据库里有键，过期 / 被吊销 / 无 refresh_token /
+  // resource 不匹配一律显示「已连接」，用户看到绿标却一直 401（腾讯文档报障）。
+  // state_payload 因此额外回 credentialUsable，needsAuth 以它为准。
   assert.match(authApi, /fn auth_spec_for\(/, '缺声明解析');
   assert.match(authApi, /"authType": auth_type/, '/auth/state 响应未带 authType');
-  assert.match(authApi, /"needsAuth": auth_type != "none" && !has_credential/, 'needsAuth 判据不对');
+  assert.match(authApi, /"credentialUsable": credential_usable/, '/auth/state 响应未带 credentialUsable');
+  assert.match(authApi, /"needsAuth": auth_type != "none" && !credential_usable/, 'needsAuth 判据不对');
   assert.match(authApi, /AuthKind::Oauth =>/, '/auth/start 未分流 OAuth');
   assert.match(authApi, /AuthKind::Token use \/auth\/token|"use \/auth\/token"/, '/auth/start 未拒绝 token 型');
   // 请求路径真的消费声明注入 Authorization

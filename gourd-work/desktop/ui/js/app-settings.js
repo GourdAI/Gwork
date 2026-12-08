@@ -36,7 +36,16 @@
     function postJson(url, data, doneFn, alwaysFn) {
         return $.ajax({ url: url, method: 'POST', data: JSON.stringify(data), contentType: 'application/json', dataType: 'json' })
             .done(function (resp) { doneFn(resp); })
-            .fail(function () { showToast(GourdI18n.t('settings.network_error'), 'error'); })
+            .fail(function (xhr) {
+                // 【必须带出服务端原因】改前无论内核返回什么 4xx/5xx 正文，一律只弹一句
+                // 「网络错误」——用户看到「网络错误」会去查网络，而真实成因可能是
+                // 「模型已被删除 / 名称冲突 / 权限不足」，排查方向从根上就错了。
+                // 优先取 responseJSON 的 message/msg/description（内核三套错误字段都覆盖），
+                // 取不到才回落通用文案。dataType:'json' 时 jQuery 已解析好 responseJSON。
+                var body = xhr && xhr.responseJSON;
+                var detail = body && (body.message || body.msg || body.description);
+                showToast(GourdI18n.t('settings.network_error') + (detail ? ': ' + detail : ''), 'error');
+            })
             .always(function () { if (alwaysFn) alwaysFn(); });
     }
 

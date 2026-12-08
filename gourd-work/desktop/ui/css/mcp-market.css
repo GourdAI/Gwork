@@ -70,6 +70,14 @@
 .mcp-market-token-badge,
 .mcp-market-badge-token { padding: 1px 6px; border-radius: 9px; font-size: 10px; color: var(--text-secondary); background: var(--bg-hover); }
 .mcp-market-card-foot .mcp-market-badge { flex: 0 0 auto; }
+/* 连接器类型徽标（2026-12-07 用户明令「连接器 = MCP + CLI 等等」）：
+ * CLI 用强调色实底（形态特殊：扫码授权 + 发布 SKILL.md），MCP 用中性描边。
+ * 两者必须一眼可分 —— 混在一个市场里不给区分，正是用户抱怨的「定义太狭隘」。 */
+.mcp-market-badge-cli { padding: 1px 6px; border-radius: 9px; font-size: 10px; font-weight: 600; color: var(--accent-contrast, #fff); border: 1px solid var(--accent); background: var(--accent); }
+.mcp-market-badge-mcp { padding: 1px 6px; border-radius: 9px; font-size: 10px; color: var(--text-tertiary); border: 1px solid var(--border-color); background: transparent; }
+/* 「已安装」页的 CLI 类型徽标：settings.css 里没有 mcp-type-badge 家族的通用样式，
+ * 这里只补 CLI 变体（与市场卡同色），避免 CLI 卡片的类型徽标裸奔成无样式文本。 */
+.mcp-kind-badge-cli { color: var(--accent) !important; border: 1px solid var(--accent) !important; background: transparent !important; }
 .mcp-market-card-desc { flex: 1; margin: 10px 0; font-size: 11px; line-height: 1.55; color: var(--text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .mcp-market-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .mcp-market-meta { font-size: 10px; color: var(--text-tertiary); }
@@ -184,6 +192,52 @@
 /* 「已安装」徽标（卡片 foot 与详情弹窗 hero 共用），形态参考 .skill-installed-badge，
  * 颜色改走 --color-success 令牌（技能卡的 #22c55e 字面量是历史遗留，不复制）。 */
 .mcp-market-installed-badge { padding: 1px 6px; border-radius: 9px; font-size: 10px; font-weight: 500; color: var(--color-success); border: 1px solid var(--color-success); background: transparent; flex: 0 0 auto; }
+
+/* ===== CLI 连接进度面板（2026-12-07 用户报障「点击就是弹框、搞半天展示个加载弹窗」）=====
+ * 旧形态只有「转圈 + 一行字」，装钉钉（141MB）要干等几分钟，用户完全不知道在干什么。
+ * 下面这套样式服务于四个真实信息：步骤条 / 字节进度 / 实时日志 / 已耗时。
+ * 全部走主题令牌（暗色下自动跟随），不写死任何颜色字面量。 */
+.mcp-cli-progress-box { width: min(620px, 92vw); }
+.mcp-cli-progress-body { display: flex; flex-direction: column; gap: 12px; padding: 22px 24px 14px; }
+.mcp-cli-progress-head { display: flex; align-items: center; gap: 10px; }
+.mcp-cli-progress-title { flex: 1 1 auto; font-size: 14px; font-weight: 600; color: var(--text-primary); }
+/* 已耗时：等宽数字，避免每秒跳动时整行文字左右抖。 */
+.mcp-cli-progress-elapsed { flex: 0 0 auto; font-size: 12px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+.mcp-cli-elapsed-inline { margin: 2px 0 0; text-align: center; }
+
+/* 步骤条：四步纵向排列，running 高亮 + 左侧 spinner，done 打勾，failed 标红。
+ * pending 用弱化色，绝不用 display:none —— 用户要能看见「一共四步、现在在第二步」。 */
+.mcp-cli-steps { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--bg-input-box); }
+.mcp-cli-steps-compact { margin: 8px 0 2px; padding: 8px 10px; gap: 4px; }
+.mcp-cli-step { display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 1.5; color: var(--text-tertiary); }
+.mcp-cli-step-dot { flex: 0 0 12px; width: 12px; height: 12px; border: 2px solid var(--border-color); border-radius: 50%; box-sizing: border-box; }
+.mcp-cli-step-label { flex: 0 0 auto; }
+.mcp-cli-step-detail { flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-cli-step-running { color: var(--text-primary); font-weight: 600; }
+.mcp-cli-step-running .mcp-cli-step-dot { border-top-color: var(--accent); border-right-color: var(--accent); animation: mcp-market-spin 0.8s linear infinite; }
+.mcp-cli-step-done { color: var(--text-secondary); }
+.mcp-cli-step-done .mcp-cli-step-dot { border-color: var(--color-success); background: var(--color-success); }
+.mcp-cli-step-failed { color: var(--color-danger); }
+.mcp-cli-step-failed .mcp-cli-step-dot { border-color: var(--color-danger); background: var(--color-danger); }
+.mcp-cli-step-skipped { opacity: 0.6; }
+
+/* 字节进度条。总量未知时（npm 不给包大小）退化成不确定态：满宽 + 流动动画，
+ * 绝不画一个假的百分比 —— 假进度比没进度更伤信任。 */
+.mcp-cli-bytes { display: flex; flex-direction: column; gap: 6px; }
+.mcp-cli-bar { height: 6px; border-radius: 3px; background: var(--bg-hover); overflow: hidden; }
+.mcp-cli-bar-fill { height: 100%; width: 0; border-radius: 3px; background: var(--accent); transition: width 0.3s ease; }
+.mcp-cli-bar-fill.indeterminate { width: 100% !important; opacity: 0.45; background-image: linear-gradient(90deg, transparent 0%, var(--accent) 50%, transparent 100%); background-size: 40% 100%; background-repeat: no-repeat; animation: mcp-cli-bar-flow 1.2s linear infinite; }
+@keyframes mcp-cli-bar-flow { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+.mcp-cli-bytes-text { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+
+.mcp-cli-phase { max-width: none; text-align: left; }
+
+/* 实时日志：固定高度 + 内滚，终端观感（等宽字体、暗底），空态不占高度。 */
+.mcp-cli-log-title { font-size: 11px; color: var(--text-tertiary); }
+.mcp-cli-log { max-height: 132px; min-height: 0; overflow: auto; padding: 8px 10px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-code-block); font-family: var(--font-mono); font-size: 11px; line-height: 1.55; color: var(--text-secondary); white-space: pre-wrap; word-break: break-all; }
+.mcp-cli-log:empty { display: none; }
+.mcp-cli-log-compact { max-height: 84px; margin-top: 8px; }
+.mcp-cli-log-line { padding: 0; }
 
 /* 修1：warning toast（「已保存，但连接失败」半成功态）。
  * .toast-item 基础形态在 app.css（唯一真源），这里只补 warning 变体的强调边，

@@ -1,4 +1,4 @@
-/* ===== app-message.js ===== */
+﻿/* ===== app-message.js ===== */
 /* 消息渲染：消息气泡 + 思考动画 + 命令输出 + HITL + 回退 */
 /* 依赖：app-base.js */
 
@@ -842,11 +842,6 @@ function createThinkingBlockEl(sess) {
     $(block).find('.thinking-block-header').on('click', function() {
         $(block).toggleClass('expanded');
         notifyBatchWindowResize(block);   // 思考卡体展开/收起同样触发批次窗重测
-        /* 【㉖】卡体自绘滚条同刻重算（收起摘条 / 展开建条），不等秒级 ticker */
-        if (window.GourdTurnDisplay && window.GourdTurnDisplay.paintInnerScrollbar) {
-            var tb = $(block).find('.thinking-block-body')[0];
-            if (tb) window.GourdTurnDisplay.paintInnerScrollbar(tb);
-        }
     });
     return block;
 }
@@ -2601,16 +2596,22 @@ function bindToolCardToggle(card) {
         /* 【滚动窗重测】卡体展开/收起改变成员高度：closed 批次窗没有流式触发源，
            不补这一次重测，clip/overflow/负 margin 全按旧几何裁（内容被裁/重叠）。 */
         notifyBatchWindowResize(card);
-        /* 【㉖】卡体自绘滚条同刻重算：收起摘条、展开按真实视口建条（见 agent 卡同注释） */
-        if (window.GourdTurnDisplay && window.GourdTurnDisplay.paintInnerScrollbar) {
-            var tb = $(card).find('.tool-card-body')[0];
-            if (tb) window.GourdTurnDisplay.paintInnerScrollbar(tb);
-        }
     });
 }
 
 /* 成员高度变化（卡体展开/收起）后通知所属批次窗重测。
-   盖子 = 成员上方最近的 .turn-batch-header 直接兄弟；无盖子/无窗时 no-op。 */
+   盖子 = 成员上方最近的 .turn-batch-header 直接兄弟；无盖子时 no-op。
+   【2026-12-08 真机实锤 · 平铺态点开卡体永不限高】旧实现要求盖子已带
+   .turn-batch-windowed 才重算 —— 平铺态（成员总高未超 232px、从未建窗）的
+   running 批次，用户点开一张卡后批次总高 392px 远超限高，却没有任何入口重新
+   评估：本函数因无 windowed 类直接跳过，ticker 的 windowed 分支也限定已建窗。
+   真机探针：点开后 5s 内 windowed 恒 false，直到下一个工具事件 noteProcessInsert
+   才建窗。
+   【归因边界】这是「运行中不切会话时点开卡体也不限高」这一【独立缺陷】的根因，
+   【不是】用户最初报的「切会话再切回后限高失效」的根因 —— 切回时 refreshWindowsIn
+   会兜住平铺态。用户那条症状的触发条件仍未捕获，靠 teardownWindow 的
+   [turn-window] teardown 诊断日志定位。
+   修法：open 的盖子一律 refreshWindow（幂等：量测不超窗不改任何样式）。 */
 function notifyBatchWindowResize(el) {
     try {
         if (!el || !el.parentNode || typeof window === 'undefined' || !window.GourdTurnDisplay) return;
@@ -2619,7 +2620,7 @@ function notifyBatchWindowResize(el) {
         for (var i = idx - 1; i >= 0; i--) {
             var k = kids[i];
             if (k.classList && k.classList.contains('turn-batch-header')) {
-                if (k.classList.contains('turn-batch-windowed')) window.GourdTurnDisplay.refreshWindow(k, false);
+                if (k.getAttribute('data-batch-open') === 'true') window.GourdTurnDisplay.refreshWindow(k, false);
                 return;
             }
         }
@@ -3379,13 +3380,6 @@ function updateAgentProgress(sess, chunk) {
     
     $(card).find('.agent-card-header').on('click', function() {
         $(card).toggleClass('expanded');
-        /* 【㉖】展开/收起即刻重算卡体自绘滚条：收起要摘条（隐藏子树的
-           scrollHeight 仍是旧布局值，秒级 ticker 的指纹差分抓不到），
-           展开要按真实视口建条 —— 否则最长等 1s 才出现/消失。 */
-        if (window.GourdTurnDisplay && window.GourdTurnDisplay.paintInnerScrollbar) {
-            var ab = $(card).find('.agent-card-body')[0];
-            if (ab) window.GourdTurnDisplay.paintInnerScrollbar(ab);
-        }
         notifyBatchWindowResize(card);
     });
         

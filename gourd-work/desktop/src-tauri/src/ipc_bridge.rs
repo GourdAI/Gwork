@@ -190,6 +190,10 @@ const BRIDGE_JS: &str = r#"
     onBackendReady: function (cb) { on('backend-ready', cb); },
     onBackendFailed: function (cb) { on('backend-failed', cb); },
     onInstallMismatch: function (cb) { on('install-mismatch', cb); },
+    /* 官方模型列表变了：壳的定时轮询发现后台上新/下架模型，或用户手动点「刷新」
+       成功写入内核后。壳已等物化落盘才发，前端据此重载对话模型下拉与模型管理页。
+       注意：登录/登出**不走**这个事件——它们走 jQuery 的 gwork:auth-changed。 */
+    onOfficialModelsChanged: function (cb) { on('official-models-changed', cb); },
 
     /* The kernel runs in-process and is started before the window is created, so
        by the time this script executes it is either up or the app is not running

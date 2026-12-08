@@ -425,7 +425,7 @@
     var grid = document.getElementById('mcpMarketGrid');
     if (!grid) return;
     if (!state.items.length) {
-      grid.innerHTML = '<div class="mcp-market-empty">' + esc(m('empty', '未找到 MCP 服务')) + '</div>';
+      grid.innerHTML = '<div class="mcp-market-empty">' + esc(m('empty', '未找到连接器')) + '</div>';
       return;
     }
     grid.innerHTML = state.items.map(function (it) {
@@ -452,6 +452,24 @@
       /* 授权形态徽标：oauth=登录/扫码授权；token=静态 Token。魔搭条目无 auth
        * 声明则不画。qrcode_poll 一族已随官方源下线（后端归 None），不再画扫码徽标。 */
       var badges = '';
+      /* 连接器类型徽标（2026-12-07 用户明令：「连接器不仅仅是 MCP，连接器代表着
+       * MCP、CLI 等等，这些都是连接器，别把连接器的定义成 MCP，搞得这么狭隘」）。
+       *
+       * `kind` 内核早已给出（featured.rs：CLI 条目 'cli'、远程 MCP 'mcp'），前端
+       * 却只拿它做过 isCliItem 分流，**从未画到界面上** —— 于是用户看到一个把
+       * 企微/钉钉/飞书（CLI）和 MCP 服务混在一起的市场，没有任何视觉区分。
+       *
+       * 口径：魔搭 / 腾讯云 / Smithery 三个上游源不返回 kind，但它们 100% 是 MCP
+       * 服务（market.rs / smithery.rs / tencent.rs 只产 MCP 形态），因此缺 kind
+       * 一律按 MCP 渲染，不留空 —— 留空等于默认「MCP」，正是用户抱怨的狭隘口径。 */
+      var kind = String(it.kind || 'mcp');
+      if (kind === 'cli') {
+        badges += '<span class="mcp-market-badge mcp-market-badge-cli">' +
+          esc(m('kind_cli', 'CLI')) + '</span>';
+      } else {
+        badges += '<span class="mcp-market-badge mcp-market-badge-mcp">' +
+          esc(m('kind_mcp', 'MCP')) + '</span>';
+      }
       var ak = canonicalAuthKind(it.auth_kind);
       if (ak === 'oauth') {
         badges += '<span class="mcp-market-badge mcp-market-badge-oauth">' + esc(m('oauth_badge', '登录/扫码授权')) + '</span>';
@@ -982,6 +1000,15 @@
     /* 授权形态徽标：从 server_config 的 auth 声明读 authType（非密钥），
      * 让用户连接前就知道要做什么：oauth=浏览器登录/扫码，token=静态 Token。
      * qrcode_poll 一族已随官方源下线（后端归 None），不再画扫码徽标。 */
+    /* 连接器类型徽标（与卡片同口径）：详情页必须能看出「这个连接器是 MCP 服务
+     * 还是厂商 CLI」——CLI 走扫码授权 + 发布 SKILL.md，MCP 走工具门控，两者的
+     * 排障方向完全不同。缺 kind 按 MCP（三个上游源恒为 MCP）。 */
+    var detailKind = String((d && d.kind) || 'mcp');
+    if (detailKind === 'cli') {
+      badges += '<span class="mcp-market-badge mcp-market-badge-cli">' + esc(m('kind_cli', 'CLI')) + '</span>';
+    } else {
+      badges += '<span class="mcp-market-badge mcp-market-badge-mcp">' + esc(m('kind_mcp', 'MCP')) + '</span>';
+    }
     var authKind = canonicalAuthKind(detailAuthKind(d));
     if (authKind === 'oauth') badges += '<span class="mcp-market-badge-oauth">' + esc(m('oauth_badge', '登录/扫码授权')) + '</span>';
     else if (authKind === 'token') badges += '<span class="mcp-market-token-badge">' + esc(m('token_badge', 'Token')) + '</span>';
@@ -1156,12 +1183,18 @@
     modal.style.display = 'flex';
     modal.setAttribute('data-current', id);
     modal.innerHTML = '' +
-      '<div class="mcp-market-modal-box">' +
+      '<div class="mcp-market-modal-box mcp-cli-progress-box">' +
       '  <button type="button" class="mcp-market-modal-close" data-cli-cancel aria-label="close">×</button>' +
       '  <div class="mcp-market-modal-body">' +
       '    <div class="mcp-market-hero-title">' + esc(m('cli_scan_title', '扫码授权')) + '</div>' +
       '    <div class="mcp-auth-help-text">' +
       esc(m('cli_scan_body', '请用手机扫描下方二维码并确认授权，完成后本页会自动关闭。')) + '</div>' +
+      /* 扫码窗同样带步骤条与耗时：用户扫完之后厂商 CLI 还要做「校验授权」等收尾，
+       * 旧版这里只有一个二维码 + 一行字，扫完到自动关闭之间的等待完全无反馈，
+       * 用户以为卡死（2026-12-07 报障「搞半天展示个加载弹窗」的另一半）。
+       * ⚠ 只加**新节点**，绝不碰 #mcpCliQrFrame —— 重画 iframe 会打断正在进行的扫码。 */
+      '    <div class="mcp-cli-steps mcp-cli-steps-compact" id="mcpCliSteps"></div>' +
+      '    <div class="mcp-cli-progress-elapsed mcp-cli-elapsed-inline" id="mcpCliElapsed">0:00</div>' +
       '    <div class="mcp-auth-cli-phase" id="mcpCliPhase">' + esc(phaseText || '') + '</div>' +
       '    <iframe class="mcp-auth-qr-frame" id="mcpCliQrFrame" src="' + esc(url) + '" ' +
       'sandbox="allow-forms allow-scripts allow-same-origin allow-popups" ' +
@@ -1170,12 +1203,14 @@
       '      <a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
       esc(m('cli_open_ext', '二维码打不开？在浏览器中打开')) + '</a>' +
       '    </div>' +
+      '    <div class="mcp-cli-log mcp-cli-log-compact" id="mcpCliLog"></div>' +
       '  </div>' +
       '  <div class="mcp-market-modal-foot">' +
       '    <button type="button" class="mcp-market-cancel-btn" data-cli-cancel>' +
       esc(m('cancel', '取消')) + '</button>' +
       '  </div>' +
       '</div>';
+    updateCliProgressModal(id, null, 0);
     return true;
   }
 
@@ -1183,6 +1218,17 @@
   function setCliPhaseText(text) {
     var el = document.getElementById('mcpCliPhase');
     if (el) el.textContent = text || '';
+  }
+
+  /** 内核 message 为空时按 phase 给一句可读文案（与内核 phase 枚举同口径）。 */
+  function cliPhaseFallbackText(phase) {
+    switch (phase) {
+      case 'installing': return m('cli_phase_installing', '正在下载安装连接器…');
+      case 'authorizing': return m('cli_phase_authorizing', '正在等待扫码授权…');
+      case 'verifying': return m('cli_phase_verifying', '正在校验授权状态…');
+      case 'done': return m('cli_connected', '已连接');
+      default: return m('cli_connecting', '正在连接…');
+    }
   }
 
   /** https 判定（与 app-settings-mcp.js 同口径，前端不依赖内核的 URL 白名单）。 */
@@ -1329,14 +1375,20 @@
     var mySeq = ++cliFlowSeq[id];
     var opened = '';
     var modalShown = false;
-    var installingToastShown = false;
     var errorShown = false;
     // 记下在途会话 id：弹框的 ×/取消/点遮罩要据此真的取消内核会话（见 bindModalOnce）。
     state.cliAuthId = id;
     /* 立即开进度窗：卡片 `+` 入口不经过 showDetail，弹框默认是隐藏的。
      * 不开窗的话整段装包期（+ 无 Node 时先下载运行时）界面上只有 `+` 号在转，
-     * 失败时更是静默结束 —— 正是 2026-12-08「点了显示下加载、然后没有任何结果」。 */
-    modalShown = showCliProgressModal(id, m('cli_installing', '正在下载连接器运行环境…'));
+     * 失败时更是静默结束 —— 正是 2026-12-08「点了显示下加载、然后没有任何结果」。
+     *
+     * ⚠ 2026-12-07 用户报障「点了安装一直显示『正在下载连接器运行环境』，没进度，
+     * 我本机明明有 Node」：旧实现在这里把文案**写死**成「正在下载连接器运行环境…」，
+     * 而内核其实早已 npm 装完、正在等扫码 —— 文案与真实阶段完全脱节，用户自然
+     * 以为「在装 Node」。现在初始文案只写「正在连接…」，真实阶段一律由下方轮询
+     * 用内核 message 覆盖（内核给的是「正在下载 dingtalk-workspace-cli@1.0.68」
+     * 「请在浏览器中完成扫码授权」等实况）。 */
+    modalShown = showCliProgressModal(id, m('cli_connecting', '正在连接…'));
     try {
       await api(CLI_API.connect, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1360,12 +1412,19 @@
         if (mySeq !== cliSeqOf(id)) return false;
         var url = st && st.authorizationUrl;
         var phase = (st && st.phase) || '';
-        // 装包阶段给一句进度文案：钉钉包实测 141MB，用户不会以为「点了没反应」。
-        // ⚠ 整段流程只提示**一次**（旧实现每秒弹一次，141MB 的包能刷几百个 toast）。
-        if (!installingToastShown && phase === 'installing') {
-          installingToastShown = true;
-          toast(m('cli_installing', '正在下载连接器运行环境…'), 'info');
+        /* 每轮都把内核的实况文案写进弹窗（装包 / 等扫码 / 校验各阶段内核都给
+         * message，钉钉还会把 CLI 的「请在浏览器中完成扫码授权」透传上来）。
+         * 进度窗与扫码窗共用 #mcpCliPhase，一处刷新两处生效。
+         * 旧实现只在 installing 阶段弹**一次** toast，弹窗正文永远是开窗时那句
+         * 写死的「正在下载连接器运行环境…」——这正是用户误以为「在装 Node」的原因。 */
+        if (st && st.message) setCliPhaseText(st.message);
+        // 兜底：内核 message 为空时按阶段给一句可读文案，绝不留空。
+        if (!(st && st.message) && phase) {
+          setCliPhaseText(cliPhaseFallbackText(phase));
         }
+        /* 进度面板（步骤条/字节/日志/耗时）每轮原地刷新 —— 面板不在了（已换成
+         * 扫码窗或失败态）就返回 false，什么都不写。 */
+        updateCliProgressModal(id, st, ticks);
         if (url && url !== opened) {
           opened = url;
           // 只在首次（或内核换了新 URL）时重画 iframe：反复重建会打断正在进行的
@@ -1374,7 +1433,9 @@
         } else if (modalShown) {
           // 进度窗与扫码窗共用 #mcpCliPhase 这个节点：装包/授权/校验各阶段
           // 内核都会给出 message，这里实时刷新，用户不会以为「点了没反应」。
-          setCliPhaseText((st && st.message) || '');
+          // ⚠ 内核 message 为空时不能写空串把上面的兜底文案抹掉（那会让弹窗
+          // 正文瞬间变空白）；按 phase 兜底，与上面同一口径。
+          setCliPhaseText((st && st.message) || cliPhaseFallbackText(phase));
         }
         if (phase === 'done') {
           /* 必须刷新已安装索引：CLI 不落 settings.json，卡片 `+` 靠 cli/list 的
@@ -1415,7 +1476,11 @@
        * （重复复位会在「取消→立刻重试」时抹掉新一轮的锁）。 */
       if (mySeq === cliSeqOf(id)) {
         if (modalShown && !errorShown) closeCliQrModal(id);
-        state.cliAuthId = '';
+        /* ⚠ 只清**自己**的在途标记：cliAuthId 是全局单值，用户在 A 流收尾前
+         * 又点了 B 时它已经是 'B'；无条件清空会让 B 的 ×/遮罩/Esc 因
+         * `if (state.cliAuthId)` 判空而**不发 cancel**，B 的 npm/等扫码进程
+         * 留在后台并持有 profile 锁（2026-12-08 codereview）。 */
+        if (state.cliAuthId === id) state.cliAuthId = '';
       }
     }
   }
@@ -1433,23 +1498,180 @@
    * 所以连接流一开始就必须把弹框显示出来并写明当前阶段，失败态由
    * `showCliErrorModal` 原地替换（同一个节点，用户不用去找卡片）。
    */
+  /* ─── CLI 连接进度面板（2026-12-07 用户报障）───────────────────────────────
+   *
+   * 用户原话：「企微、钉钉、飞书这些 CLI 完全用不了，点击就是弹框，如果是在安装
+   * 环境或者下载 CLI，需要显示具体进度，不要搞半天展示个加载弹窗，而且这弹窗
+   * 也不好看，交互这么差」。
+   *
+   * 旧实现（`showCliProgressModal`）整个 body 只有一个转圈 + 一行文案，而钉钉包
+   * 实测 141MB、飞书要额外下载平台二进制，装包期长达数分钟 —— 用户看到的永远是
+   * 同一句话，既不知道在干什么，也不知道还要多久，更看不到 npm 到底报了什么。
+   *
+   * 现在的面板给出四件**真实**信息（全部来自内核 `GET /mcp/cli/status`）：
+   *   1. 四步步骤条（准备运行环境 → 下载安装 CLI → 扫码授权 → 校验授权），
+   *      当前步高亮、已完成打勾、失败的标红；
+   *   2. 字节进度条（内核每 500ms 统计已落盘字节；总量未知时退化为不确定态
+   *      +「已下载 X MB」，绝不伪造百分比）；
+   *   3. 实时日志（内核透传的 CLI/npm 可读输出，最多保留 20 行，自动滚到底）；
+   *   4. 已耗时（内核 elapsedSecs；老内核没有该字段时按累计轮询 tick 推算，
+   *      **刻意不用 Date.now()**：合盖/挂起时墙钟照走而定时器暂停，会把耗时
+   *      显示成几小时，误导用户以为卡死）。
+   *
+   * ⚠ 面板**必须原地更新**（按 id 改 DOM），绝不能每轮重画 innerHTML：
+   * 一来日志区会失去滚动位置，二来扫码 iframe 会被重建打断正在进行的扫码。
+   * 内核返回缺字段时（老内核 / 端点降级）一律按 phase 推算步骤，绝不留空。 */
+  var CLI_STEP_DEFS = [
+    { id: 'runtime', key: 'cli_step_runtime', label: '准备运行环境' },
+    { id: 'install', key: 'cli_step_install', label: '下载安装 CLI' },
+    { id: 'auth', key: 'cli_step_auth', label: '扫码授权' },
+    { id: 'verify', key: 'cli_step_verify', label: '校验授权' },
+  ];
+
+  /** 字节数 → 人类可读（进度面板用；0 与负数一律显示 0 B，不显示 NaN）。 */
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n <= 0) return '0 B';
+    var units = ['B', 'KB', 'MB', 'GB'];
+    var i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return (i === 0 ? String(Math.round(n)) : n.toFixed(1)) + ' ' + units[i];
+  }
+
+  /** 秒 → m:ss / h:mm:ss（已耗时；负数/NaN 归零）。 */
+  function fmtDuration(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var s = sec % 60;
+    var m = Math.floor(sec / 60) % 60;
+    var h = Math.floor(sec / 3600);
+    var pad = function (v) { return (v < 10 ? '0' : '') + v; };
+    return h > 0 ? h + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s);
+  }
+
+  /** 内核 steps 字段 → 可渲染的四步；缺字段时按 phase 推算（老内核兜底）。
+   *
+   * 内核 phase 枚举：idle | installing | authorizing | verifying | done | error。
+   * `installing` 覆盖「代装 Node 运行时」与「npm install」两段，内核给的 steps
+   * 会把它们拆成 runtime / install 两步；没有 steps 时我们只能把 installing
+   * 归到 install 步（runtime 步显示为已完成：多数机器本机就有 Node）。 */
+  function cliStepsFromStatus(st) {
+    var phase = (st && st.phase) || '';
+    var byId = {};
+    if (st && Array.isArray(st.steps)) {
+      st.steps.forEach(function (s) { if (s && s.id) byId[String(s.id)] = s; });
+    }
+    var cur = phase === 'installing' ? 1
+      : phase === 'authorizing' ? 2
+        : phase === 'verifying' ? 3 : -1;
+    return CLI_STEP_DEFS.map(function (def, i) {
+      var k = byId[def.id];
+      var state = k && k.state ? String(k.state) : '';
+      var detail = k && k.detail ? String(k.detail) : '';
+      if (!state) {
+        if (phase === 'done') state = 'done';
+        else if (phase === 'error') state = i === 0 ? 'failed' : 'pending';
+        else if (phase === 'idle' || cur < 0) state = 'pending';
+        else state = i < cur ? 'done' : (i === cur ? 'running' : 'pending');
+      }
+      return { id: def.id, label: m(def.key, def.label), state: state, detail: detail };
+    });
+  }
+
+  /** 原地刷新进度面板。返回 false = 面板已不在（已换成扫码窗 / 失败态 / 已关），
+   *  调用方据此停止写 DOM。 */
+  function updateCliProgressModal(id, st, ticks) {
+    void id;
+    var stepsEl = document.getElementById('mcpCliSteps');
+    if (!stepsEl) return false;
+    stepsEl.innerHTML = cliStepsFromStatus(st).map(function (s) {
+      return '<div class="mcp-cli-step mcp-cli-step-' + esc(s.state) + '">' +
+        '<span class="mcp-cli-step-dot"></span>' +
+        '<span class="mcp-cli-step-label">' + esc(s.label) + '</span>' +
+        (s.detail ? '<span class="mcp-cli-step-detail">' + esc(s.detail) + '</span>' : '') +
+        '</div>';
+    }).join('');
+
+    /* 字节进度：只有内核真的报出已落盘字节才显示，绝不凭空画一个 0% 的空条。
+     * total 未知（npm 不告诉我们包大小）时用不确定态 + 绝对值，百分比是假的。 */
+    var bytesWrap = document.getElementById('mcpCliBytes');
+    var got = Number(st && st.receivedBytes) || 0;
+    var total = Number(st && st.totalBytes) || 0;
+    if (bytesWrap) {
+      if (got > 0) {
+        bytesWrap.style.display = '';
+        var pct = total > 0 ? Math.min(99, Math.round(got * 100 / total)) : 0;
+        var fill = document.getElementById('mcpCliBarFill');
+        if (fill) {
+          fill.style.width = (total > 0 ? pct : 100) + '%';
+          fill.classList.toggle('indeterminate', total <= 0);
+        }
+        var bt = document.getElementById('mcpCliBytesText');
+        if (bt) {
+          bt.textContent = total > 0
+            ? fmtBytes(got) + ' / ' + fmtBytes(total) + '（' + pct + '%）'
+            : tMsg('cli_progress_downloaded', '已下载 {msg}', fmtBytes(got));
+        }
+      } else {
+        bytesWrap.style.display = 'none';
+      }
+    }
+
+    var el = document.getElementById('mcpCliElapsed');
+    if (el) {
+      var sec = (st && st.elapsedSecs != null)
+        ? Number(st.elapsedSecs)
+        : Math.round((Number(ticks) || 0) * CLI_POLL_TICK_MS / 1000);
+      el.textContent = fmtDuration(sec);
+    }
+
+    var logEl = document.getElementById('mcpCliLog');
+    if (logEl) {
+      var lines = (st && Array.isArray(st.log)) ? st.log.slice(-20) : [];
+      var html = lines.map(function (l) {
+        return '<div class="mcp-cli-log-line">' + esc(l) + '</div>';
+      }).join('');
+      /* 只在内容真的变了才写 DOM 并滚到底：每轮重写会让用户无法往上翻日志。 */
+      if (logEl._lastHtml !== html) {
+        logEl.innerHTML = html;
+        logEl._lastHtml = html;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+    return true;
+  }
+
   function showCliProgressModal(id, text) {
     var modal = document.getElementById('mcpMarketDetail');
     if (!modal) return false;
     modal.style.display = 'flex';
     modal.setAttribute('data-current', id);
     modal.innerHTML = '' +
-      '<div class="mcp-market-modal-box">' +
+      '<div class="mcp-market-modal-box mcp-cli-progress-box">' +
       '  <button type="button" class="mcp-market-modal-close" data-cli-cancel aria-label="close">×</button>' +
-      '  <div class="mcp-market-modal-body mcp-market-err-body">' +
-      '    <div class="mcp-market-loading-dot"></div>' +
-      '    <div class="mcp-market-err-text" id="mcpCliPhase">' + esc(text || '') + '</div>' +
+      '  <div class="mcp-market-modal-body mcp-cli-progress-body">' +
+      '    <div class="mcp-cli-progress-head">' +
+      '      <div class="mcp-market-loading-dot"></div>' +
+      '      <div class="mcp-cli-progress-title">' +
+      esc(m('cli_progress_title', '正在连接连接器')) + '</div>' +
+      '      <div class="mcp-cli-progress-elapsed" id="mcpCliElapsed">0:00</div>' +
+      '    </div>' +
+      '    <div class="mcp-cli-steps" id="mcpCliSteps"></div>' +
+      '    <div class="mcp-cli-bytes" id="mcpCliBytes" style="display:none">' +
+      '      <div class="mcp-cli-bar"><div class="mcp-cli-bar-fill" id="mcpCliBarFill"></div></div>' +
+      '      <div class="mcp-cli-bytes-text" id="mcpCliBytesText"></div>' +
+      '    </div>' +
+      '    <div class="mcp-market-err-text mcp-cli-phase" id="mcpCliPhase">' + esc(text || '') + '</div>' +
+      '    <div class="mcp-cli-log-title">' + esc(m('cli_progress_log', '实时日志')) + '</div>' +
+      '    <div class="mcp-cli-log" id="mcpCliLog"></div>' +
       '  </div>' +
       '  <div class="mcp-market-modal-foot">' +
       '    <button type="button" class="mcp-market-cancel-btn" data-cli-cancel>' +
       esc(m('cancel', '取消')) + '</button>' +
       '  </div>' +
       '</div>';
+    /* 立刻画一次初始步骤条：不等第一次轮询（1s 后）才出骨架，
+     * 否则开窗瞬间仍然是一个空壳，与旧版「只有转圈」观感无差别。 */
+    updateCliProgressModal(id, null, 0);
     return true;
   }
 
@@ -1934,11 +2156,16 @@
     loadMore: loadMore,
   };
 
-  // Escape 关闭弹窗（与技能详情弹窗同体验）。持久节点一次性绑定，不随 render 累积。
+  /* Escape 关闭弹窗（与技能详情弹窗同体验）。持久节点一次性绑定，不随 render 累积。
+   * ⚠ CLI 连接流在途时，Esc 必须与 ×/遮罩/取消按钮同样走 cancelCliConnector：
+   * 直接 closeDetail 只会把窗口藏起来，内核的 npm install / 等扫码进程继续跑、
+   * 轮询继续到超时，成功后还会弹「已连接」toast（2026-12-08 codereview）。 */
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') return;
     var modal = document.getElementById('mcpMarketDetail');
-    if (modal && modal.style.display !== 'none' && modal.style.display !== '') closeDetail();
+    if (!modal || modal.style.display === 'none' || modal.style.display === '') return;
+    if (state.cliAuthId) { cancelCliConnector(state.cliAuthId); return; }
+    closeDetail();
   });
 
   window.addEventListener('i18n:localeChanged', function () {

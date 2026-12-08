@@ -1406,8 +1406,18 @@ impl ReActAgent {
                                 },
                             });
                         }
-                        tool_calls[index as usize].id = id.clone();
-                        tool_calls[index as usize].function.name = name.clone();
+                        // Never clobber a real id/name with an empty one. A dialect
+                        // may announce a slot early (to give the argument bytes a
+                        // home) and re-announce once the gateway reveals the name; an
+                        // empty later frame must not erase what we already know.
+                        if !id.is_empty() {
+                            tool_calls[index as usize].id = id.clone();
+                        }
+                        if !name.is_empty() {
+                            tool_calls[index as usize].function.name = name.clone();
+                        }
+                        let known_id = tool_calls[index as usize].id.clone();
+                        let known_name = tool_calls[index as usize].function.name.clone();
 
                         // Skeleton card, emitted the moment the model names the
                         // function — before a single argument byte exists.
@@ -1425,16 +1435,42 @@ impl ReActAgent {
                         // 契约 §4.2：ask_user / complete_task 不建骨架卡（生命周期
                         // 帧抑制，见 LIFECYCLE_SUPPRESSED_TOOLS）。仍记 args_progress
                         // 以便执行段统一 remove，避免节流状态泄漏到后续轮次。
-                        if !id.is_empty() && !name.is_empty() {
+                        //
+                        // `args_progress` doubles as the "already drafted" marker, so a
+                        // dialect that re-announces a slot (the name arrived on a later
+                        // frame) cannot emit a second skeleton card or reset the
+                        // throttle mid-stream.
+                        if !known_id.is_empty() && !known_name.is_empty() && !args_progress.contains_key(&index) {
                             args_progress.insert(index, ArgsProgress::new(now_ms()));
-                            if !lifecycle_suppressed(&name) {
-                                emit!(Frame::action_draft(&config.session_id, &name, &id));
+                            if !lifecycle_suppressed(&known_name) {
+                                emit!(Frame::action_draft(&config.session_id, &known_name, &known_id));
                             }
                         }
                     }
                     StreamEvent::ToolCallArgsDelta { index, args } => {
+                        // The dialect must announce a call (`ToolCallStart`) before
+                        // its argument bytes, but a gateway that sends arguments
+                        // first — or sends `.added` without a name — would otherwise
+                        // have those bytes dropped on the floor by `get_mut` below,
+                        // leaving a nameless/empty call that `broken_argument_calls`
+                        // then reports as "arguments incomplete". Growing the vector
+                        // here is the belt-and-braces half of the fix: the dialect
+                        // synthesises the start (so the skeleton card still appears),
+                        // and even if some dialect forgets, no byte is ever silently
+                        // lost — the call surfaces as a *named-less* retry instead.
+                        while tool_calls.len() <= index as usize {
+                            tool_calls.push(ToolCall {
+                                id: String::new(),
+                                call_type: "function".into(),
+                                function: crate::llm::FunctionCall {
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                },
+                            });
+                        }
                         if let Some(tc) = tool_calls.get_mut(index as usize) {
                             tc.function.arguments.push_str(&args);
+
                             // Report progress (cumulative bytes), throttled.
                             //
                             // Every delta used to emit a frame. A model streaming a
@@ -1459,6 +1495,40 @@ impl ReActAgent {
                                 // id/name), so there is no skeleton card to
                                 // update. Emitting progress for a card that does
                                 // not exist is a no-op on the client; skip it.
+                            }
+                        }
+                    }
+                    StreamEvent::ToolCallArgsReplace { index, args } => {
+                        // Authoritative correction from the dialect: the final
+                        // `arguments` payload disagrees with what the deltas built
+                        // (truncated or mis-framed stream). **Assign** — appending
+                        // would keep the corruption this event exists to repair.
+                        while tool_calls.len() <= index as usize {
+                            tool_calls.push(ToolCall {
+                                id: String::new(),
+                                call_type: "function".into(),
+                                function: crate::llm::FunctionCall {
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                },
+                            });
+                        }
+                        if let Some(tc) = tool_calls.get_mut(index as usize) {
+                            if tc.function.arguments != args {
+                                tc.function.arguments = args;
+                                let bytes = tc.function.arguments.len() as u64;
+                                let id = tc.id.clone();
+                                // Same throttle as the delta path, so a replace
+                                // cannot become a frame storm either.
+                                if !lifecycle_suppressed(&tc.function.name) {
+                                    if let Some(p) = args_progress.get_mut(&index) {
+                                        p.bytes = bytes;
+                                        if p.should_emit(now_ms()) {
+                                            p.mark_emitted(bytes, now_ms());
+                                            emit!(Frame::action_args(&config.session_id, &id, bytes));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

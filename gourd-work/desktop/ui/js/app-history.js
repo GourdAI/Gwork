@@ -93,12 +93,35 @@ function sidebarSectionCollapsedSet() {
 function sidebarSectionCollapsed(id) {
     return sidebarSectionCollapsedSet().indexOf(id) >= 0;
 }
-/* 渲染期实际生效的折叠态：搜索态（搜索条可见且有关键字）强制展开。
+/* ── 分区搜索（2026-12 用户拍板）──────────────────────────────────────────
+   「对话」「工作空间」各自一个搜索框：位置在各自标题行【正下方】，只过滤本区块内容；
+   两框可同时打开、互不影响。原侧栏顶部那条全局 #sidebarSearchBar 已删除。
+   · 搜索框由 buildSidebar 按内存态渲染 —— 列表 innerHTML 重建后开合与关键字都不丢；
+   · 输入时只做【就地过滤】不重建 DOM（不丢焦点/光标），只有「对话」区进出搜索态
+     才重绘一次（折叠段不在 DOM 就搜不到，见 buildSidebar 的 showN）。 */
+var _sidebarSearch = { recent: { open: false, kw: '' }, groups: { open: false, kw: '' } };
+function sidebarSearchState(id) {
+    if (!_sidebarSearch[id]) _sidebarSearch[id] = { open: false, kw: '' };
+    return _sidebarSearch[id];
+}
+function sidebarSearchKw(id) { return String(sidebarSearchState(id).kw || '').trim(); }
+function sidebarSearchOpen(id) { return !!sidebarSearchState(id).open; }
+/* 搜索态 = 搜索框已打开【且】有关键字。渲染期的「全量渲染 / 强制展开」只看 open：
+   打开搜索框那一刻就把折叠段全量画进 DOM，之后输入只做就地过滤、不再重建列表
+   （重建会毁掉输入框焦点与光标位置）。 */
+function sidebarSearching(id) { return sidebarSearchOpen(id) && !!sidebarSearchKw(id); }
+function sidebarAnySearching() { return sidebarSearching('recent') || sidebarSearching('groups'); }
+window.sidebarSearchState = sidebarSearchState;
+window.sidebarSearchKw = sidebarSearchKw;
+window.sidebarSearchOpen = sidebarSearchOpen;
+window.sidebarAnySearching = sidebarAnySearching;
+
+/* 渲染期实际生效的折叠态：本区块搜索框打开时强制展开。
    WHY：搜索态下「对话」区全量渲染（折叠段不在 DOM 就搜不到），若仍带 data-collapsed="1"，
    CSS 会把整个 .sidebar-recent 藏掉，命中项随之消失——用户输关键字后「对话」区一片空白。
-   持久化态本身不动：清空关键字后列表重绘，回到用户设定的折叠态。 */
+   持久化态本身不动：关闭搜索框后列表重绘，回到用户设定的折叠态。 */
 function sidebarSectionCollapsedNow(id) {
-    if (recentSearching()) return false;
+    if (sidebarSearchOpen(id)) return false;
     return sidebarSectionCollapsed(id);
 }
 function sidebarSectionToggle(id) {
@@ -108,11 +131,12 @@ function sidebarSectionToggle(id) {
     _sidebarSectionCollapsedCache = set;
     try { localStorage.setItem(LS_SIDEBAR_SECTION_COLLAPSED, JSON.stringify(set)); } catch (e) {}
 }
-/* 区块标题行（箭头 + 文字 + 右侧槽位）：对话区右侧槽 = 「展开更多（还有 N 条）」；
-   工作空间区右侧槽 = 展开/收起全部、搜索、清空三个操作按钮。
+/* 标题行右侧槽位：对话区 = 「展开更多（还有 N 条）」+ 搜索 + 清空；工作空间区 = 展开/收起全部 + 搜索 + 清空。
    head 用 <button>：开合在可访问性语义上就是按钮；aria-expanded 与折叠态同步，
    body 显隐与箭头旋转全部由 CSS 按 [aria-expanded] 驱动（.ws-group-head 同款纪律）。 */
 var SIDEBAR_SECTION_CARET = '<span class="ws-group-caret" aria-hidden="true"></span>';
+var SIDEBAR_SEARCH_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+var SIDEBAR_TRASH_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
 function sidebarSectionHead(id, labelKey, actsHtml) {
     var collapsed = sidebarSectionCollapsedNow(id);
     return '<div class="sidebar-section-title" data-section="' + id + '">'
@@ -124,42 +148,60 @@ function sidebarSectionHead(id, labelKey, actsHtml) {
         + '<span class="sidebar-section-acts">' + actsHtml + '</span>'
         + '</div>';
 }
-/* 工作空间区右侧三个操作按钮：节点 id 与原 #historyScopeBar 内完全一致，
-   updateExpandAllBtn / 文档级委派 / i18n title（applySidebarI18n 按节点属性现填）均不受影响。 */
-function sidebarGroupsActsHtml() {
+/* 分区搜索框：渲染在【标题行与列表 body 之间】，只搜本区块。
+   打开态下标题行的搜索按钮带 .active（常显，不受 hover 隐藏影响）。 */
+function sidebarSearchBarHtml(id) {
+    var st = sidebarSearchState(id);
+    if (!st.open) return '';
+    return '<div class="sidebar-search-bar sidebar-section-search" data-search-section="' + id + '">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
+        + '<input type="text" class="sidebar-section-search-input" data-search-section="' + id + '"'
+        + ' data-i18n-placeholder="app.search_history" placeholder="' + escAttr(GourdI18n.t('app.search_history')) + '"'
+        + ' autocomplete="off" value="' + escAttr(st.kw || '') + '"/>'
+        + '<button type="button" class="sidebar-search-clear" data-search-clear="' + id + '"' + (st.kw ? '' : ' style="display:none;"') + ' aria-label="' + escAttr(GourdI18n.t('app.sidebar.search_clear')) + '">'
+        + '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+        + '</button>'
+        + '</div>';
+}
+/* 分区的「搜索」「清空」两个按钮（两区块共用同一套 DOM 形态，靠 data-section 区分作用域）。
+   id 属性已全部改为 data-*：同一页面两份，按 id 选会串区（document.getElementById 取首个）。 */
+function sidebarSectionSearchActsHtml(id, clearKey) {
     var searchTitle = GourdI18n.t('app.sidebar.search');
-    var clearTitle = GourdI18n.t('app.sidebar.clear_all');
+    var clearTitle = GourdI18n.t(clearKey);
+    var open = !!sidebarSearchState(id).open;
+    return '<button type="button" class="sidebar-icon-btn sidebar-section-search-btn' + (open ? ' active' : '') + '"'
+        + ' data-section-search="' + id + '" data-i18n-title="app.sidebar.search" title="' + escAttr(searchTitle) + '" aria-label="' + escAttr(searchTitle) + '">'
+        + SIDEBAR_SEARCH_SVG
+        + '</button>'
+        + '<button type="button" class="sidebar-icon-btn sidebar-section-clear-btn"'
+        + ' data-section-clear="' + id + '" data-i18n-title="' + clearKey + '" title="' + escAttr(clearTitle) + '" aria-label="' + escAttr(clearTitle) + '">'
+        + SIDEBAR_TRASH_SVG
+        + '</button>';
+}
+/* 工作空间区右侧三个操作按钮：展开/收起全部 + 搜索 + 清空（本区）。
+   「展开全部」节点 id 保持 #expandAllBtn（updateExpandAllBtn 按 id 刷新状态）。 */
+function sidebarGroupsActsHtml() {
     return '<span class="history-tab-actions">'
         + '<button type="button" class="sidebar-icon-btn" id="expandAllBtn" data-i18n-title="app.sidebar.expand_all" title="' + escAttr(GourdI18n.t('app.sidebar.expand_all')) + '" style="display:none;">'
         + '<svg class="expand-all-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'
         + '<svg class="collapse-all-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>'
         + '</button>'
-        + '<button type="button" class="sidebar-icon-btn" id="filterListBtn" data-i18n-title="app.sidebar.search" title="' + escAttr(searchTitle) + '">'
-        + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
-        + '</button>'
-        + '<button type="button" class="sidebar-icon-btn" id="clearAllBtn" data-i18n-title="app.sidebar.clear_all" title="' + escAttr(clearTitle) + '">'
-        + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
-        + '</button>'
+        + sidebarSectionSearchActsHtml('groups', 'app.sidebar.clear_all_workspaces')
         + '</span>';
 }
-/* 「对话」区标题行：「对话」+ 右侧「展开更多 (N)」/「收起」切换 */
+/* 「对话」区标题行：「对话」+ 右侧「展开更多 (N)」/「收起」+ 搜索 + 清空（本区） */
 function recentHeaderHtml(total) {
     var acts = '';
     /* 搜索态下不画「展开更多」：此时全量渲染，按钮与实际状态不符 */
-    if (total > RECENT_LIMIT && !recentSearching()) {
+    if (total > RECENT_LIMIT && !sidebarSearchOpen('recent')) {
         var moreLabel = _recentExpanded
             ? GourdI18n.t('app.sidebar.show_less')
             : GourdI18n.t('app.sidebar.show_more', [total - RECENT_LIMIT]);
         acts = '<button type="button" class="section-more-btn" data-act="recent-toggle">'
             + escapeHtml(moreLabel) + '</button>';
     }
-    return sidebarSectionHead('recent', 'app.sidebar.section_recent', acts);
-}
-/* 搜索态判定：搜索条可见且有关键字。此时「最近」区全量渲染（折叠段不在 DOM 就搜不到） */
-function recentSearching() {
-    var bar = document.getElementById('sidebarSearchBar');
-    var sIn = document.getElementById('sidebarSearchInput');
-    return !!(bar && bar.style.display !== 'none' && sIn && sIn.value && sIn.value.trim());
+    return sidebarSectionHead('recent', 'app.sidebar.section_recent',
+        acts + sidebarSectionSearchActsHtml('recent', 'app.sidebar.clear_all_recent'));
 }
 
 /* 是否存在收起状态的项目（仅统计有会话的项目）：
@@ -1433,9 +1475,10 @@ function buildSidebar() {
        （溢出行常驻 DOM、可搜）口径不一致；全量入 DOM 后由 app-ui 逐行过滤，清空关键字
        触发 updateHistoryUI 回到折叠态。 */
     if (recentTotal > 0) {
-        var showN = (_recentExpanded || recentSearching()) ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);
+        var showN = (_recentExpanded || sidebarSearchOpen('recent')) ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);
         if (currentChatIndex >= showN && currentChatIndex < recentTotal) showN = currentChatIndex + 1;
         html += recentHeaderHtml(recentTotal);
+        html += sidebarSearchBarHtml('recent');
         html += '<div class="sidebar-recent" data-count="' + recentTotal + '"' + (sidebarSectionCollapsedNow('recent') ? ' data-collapsed="1"' : '') + '>';
         html += withSessionContainer(sessionContainerKeyFlat(), function () {
             var out = '';
@@ -1469,6 +1512,7 @@ function buildSidebar() {
     }
     if (groupHtml) {
         html += sidebarSectionHead('groups', 'app.sidebar.section_groups', sidebarGroupsActsHtml());
+        html += sidebarSearchBarHtml('groups');
         html += '<div class="sidebar-groups"' + (sidebarSectionCollapsedNow('groups') ? ' data-collapsed="1"' : '') + '>' + groupHtml + '</div>';
     }
     // 加载失败空态：一条条目都没有且此前记录过加载失败时，渲染可点击的重试提示。
@@ -1567,7 +1611,10 @@ $(document).on('keydown', '.ws-group-act', function (e) {
    对组内所有行恒为 null，一搜索就把用户手动收起的组连 head 一起藏掉。改用「过滤器
    唯一会写的 inline display」为准，与折叠态彻底解耦。
    WHY 挂捕获阶段 + setTimeout(0)：app-ui.js 的处理器绑在输入框元素本身，捕获阶段
-   document 先于它执行，同步读到的会是上一轮过滤结果；让一拍再判定即为当轮结果。 */
+   document 先于它执行，同步读到的会是上一轮过滤结果；让一拍再判定即为当轮结果。
+
+   【2026-12 分区搜索改造】分区搜索框的输入框是动态节点（随列表重建），故本层改用
+   document 级委派（keyup 捕获 + input 捕获双通道），不再绑具体元素 id。 */
 function wsRowFilteredOut(el) {
     var node = el;
     while (node && node !== historyList) {
@@ -1583,18 +1630,34 @@ function wsAnyRowVisible(container, selector) {
     }
     return false;
 }
+/* 标题行右侧的分区操作按钮（清空 / 展开全部）在过滤态下隐藏（搜索结果里它们是噪声，
+   且「清空」误点代价大）；【搜索按钮必须留着】——它是关闭搜索框的唯一鼠标入口。
+   标题行与搜索框本身永不隐藏：搜索框是清关键字的唯一入口，藏掉就锁死了。 */
+function sidebarSectionTitleOf(box) {
+    var node = box && box.previousElementSibling;
+    while (node && !node.classList.contains('sidebar-section-title')) node = node.previousElementSibling;
+    return node;
+}
+function sidebarBoxFiltering(box) {
+    return !!(box && box.querySelectorAll(
+        '.sidebar-item[style*="display: none"], .proj-node[style*="display: none"]').length > 0);
+}
 function syncWsGroupFilterVisibility() {
     if (!historyList) return;
-    /* 「过滤中」= 过滤器已在某些行上写了 inline display:none（清空/关闭搜索条时 app-ui
-       会 show() 掉它们，此时本函数把组显隐一并复原，不会误判成过滤态）。 */
-    var filtering = historyList.querySelectorAll(
-        '.sidebar-item[style*="display: none"], .proj-node[style*="display: none"]').length > 0;
+    var groupsBox = historyList.querySelector('.sidebar-groups');
+    var recentBox = historyList.querySelector('.sidebar-recent');
+    /* 「过滤中」= 过滤器已在某些行上写了 inline display:none（清空/关闭搜索框时 app-ui
+       会清掉它们，此时本函数把组显隐一并复原，不会误判成过滤态）。
+       分区搜索下【必须按区块分别判定】：只开「对话」区搜索时工作空间区一个行都没被过滤，
+       若沿用全局口径，会把工作空间区的溢出折叠行整片放出来。 */
+    var filtering = sidebarBoxFiltering(groupsBox);
+    var recentFiltering = sidebarBoxFiltering(recentBox);
     /* 过滤态标记给溢出折叠：搜索时按钮一并隐藏（搜索结果里它是噪声），溢出行的显隐交还给
        过滤器写的 inline display。清空关键字后标记移除即恢复折叠。 */
     historyList.classList.toggle('sidebar-filtering', filtering);
     /* 非过滤态：清掉溢出行上残留的 inline display，交还给 CSS 折叠规则。
-       WHY 必须在这里清：清空搜索（restoreSidebarFilter）与「文件夹名命中」两个分支都会对所有
-       .sidebar-item 调 jQuery .show()，给溢出行写上 inline display:flex；CSS 的隐藏规则若不带
+       WHY 必须在这里清：清空搜索（restoreSection）与「文件夹名命中」两个分支都会对
+       .sidebar-item 写 inline display:flex；CSS 的隐藏规则若不带
        !important 压不过它（折叠被撑开），带 !important 又会把过滤态写的 inline display:none
        一并压掉（未命中的溢出行全露）。故 CSS 只隐藏「无 inline display」的行
        （:not([style*="display"])），由本函数在非过滤态把 inline 清干净。
@@ -1603,8 +1666,9 @@ function syncWsGroupFilterVisibility() {
         var stale = historyList.querySelectorAll('.proj-sessions.overflow .sidebar-item.proj-overflow-row[style*="display"]');
         for (var s2 = 0; s2 < stale.length; s2++) stale[s2].style.display = '';
     }
-    /* 统一视图的区块容器：「最近」区与（单连接扁平时的）.ws-flat 没有 head 可收敛，
-       由本函数按「区内是否有可见行」整体显隐；.ws-group 同口径保留。 */
+    /* 工作空间区的分组容器（.ws-group / 单连接扁平时的 .ws-flat 没有 head 可收敛）：
+       按「工作空间区是否处于过滤态」判定，区内无可见行则整体隐藏。这两个容器只存在于
+       工作空间区，所以用工作空间区的 filtering 即可，与「对话」区的过滤态无关。 */
     var groups = historyList.querySelectorAll('.ws-group, .ws-flat');
     for (var i = 0; i < groups.length; i++) {
         var keep = !filtering || wsAnyRowVisible(groups[i], '.sidebar-item, .proj-node');
@@ -1616,29 +1680,28 @@ function syncWsGroupFilterVisibility() {
             secs[s].style.display = hit ? '' : 'none';
         }
     }
-    /* 区块级（「对话」/「工作空间」）：body 容器（.sidebar-recent / .sidebar-groups）内无命中时
-       连标题（.sidebar-section-title[data-section]）一起藏；标题行右侧三个操作按钮（展开全部/搜索/清空）
-       在过滤态下藏掉——搜索结果里它们是噪声，且「清空」误点代价大。 */
-    var secs = historyList.querySelectorAll('.sidebar-recent, .sidebar-groups');
-    for (var r = 0; r < secs.length; r++) {
-        var secBox = secs[r];
-        var secHit = !filtering || wsAnyRowVisible(secBox, '.sidebar-item, .proj-node');
+    /* 区块级（「对话」/「工作空间」）：body 内无命中时整段隐藏（标题行 + 搜索框常驻，
+       见函数头注释）；标题行右侧的清空/展开全部按钮按【本区块】的过滤态各自隐藏。 */
+    var boxes = [recentBox, groupsBox];
+    var flags = [recentFiltering, filtering];
+    for (var r = 0; r < boxes.length; r++) {
+        var secBox = boxes[r];
+        if (!secBox) continue;
+        var secHit = !flags[r] || wsAnyRowVisible(secBox, '.sidebar-item, .proj-node');
         secBox.style.display = secHit ? '' : 'none';
-        var secTitle = secBox.previousElementSibling;
-        if (secTitle && secTitle.classList.contains('sidebar-section-title')) {
-            secTitle.style.display = secHit ? '' : 'none';
-        }
+        var secTitle = sidebarSectionTitleOf(secBox);
+        if (secTitle) secTitle.setAttribute('data-acts-hidden', flags[r] ? '1' : '0');
     }
-    historyList.classList.toggle('sidebar-section-actions-hidden', filtering);
 }
+/* 分区搜索框输入：捕获阶段收口（输入框是动态节点，按 class 匹配而非 id） */
 document.addEventListener('input', function (e) {
-    if (!e.target || e.target.id !== 'sidebarSearchInput') return;
+    if (!e.target || !e.target.classList || !e.target.classList.contains('sidebar-section-search-input')) return;
     setTimeout(syncWsGroupFilterVisibility, 0);
 }, true);
-/* 过滤器的另外两个直接入口（清空按钮 / 搜索条开关）也要跟着复原组显隐：
-   app-ui.js 的 restoreSidebarFilter 现已自行复原 .ws-group / .ws-group-global 等分组容器，
+/* 过滤器的另外几个直接入口（搜索框开关 / 清除关键字小按钮）也要跟着复原组显隐：
+   app-ui.js 的 restoreSection 现已自行复原 .ws-group / .ws-group-global 等分组容器，
    本层退化为双保险——两模块各自维护时若一方漏改，组也不会永久回不来。 */
-$(document).on('click', '#filterListBtn, #sidebarSearchClear', function () {
+$(document).on('click', '.sidebar-section-search-btn, .sidebar-search-clear', function () {
     setTimeout(syncWsGroupFilterVisibility, 0);
 });
 /* 列表重建（updateHistoryUI）后按当前关键字重新过滤，分组收敛必须紧随其后，
@@ -1976,7 +2039,7 @@ function openSessionById(sessionId, label, root) {
 }
 window.openSessionById = openSessionById;
 
-/* tab 行三操作按钮：展开全部/收起全部、搜索（tab 行下方展开搜索条）、清空所有会话 */
+/* tab 行三操作按钮：展开全部/收起全部、搜索（标题行下方展开本区搜索框）、清空本区会话 */
 $(document).on('click', '#expandAllBtn', function () {
     if (!_sidebarData) return;
     var ps = _sidebarData.projects || [];
@@ -1985,19 +2048,97 @@ $(document).on('click', '#expandAllBtn', function () {
     for (var j = 0; j < ps.length; j++) _projExpanded[ps[j].path] = anyCollapsed;
     updateHistoryUI();
 });
-$(document).on('click', '#clearAllBtn', function () {
-    if (!_sidebarData) return;
+
+/* 分区搜索框开关：只影响本区块（'recent' / 'groups'），两框可同时开着互不影响。
+   关闭即清空关键字并复原本区块；打开后整表重绘一次（app-ui 的 reapplySidebarFilter
+   会按新状态重新过滤），再把焦点交给新渲染出来的输入框。 */
+function sidebarSearchToggle(id) {
+    var st = sidebarSearchState(id);
+    st.open = !st.open;
+    if (!st.open) st.kw = '';
+    updateHistoryUI();
+    if (st.open) {
+        requestAnimationFrame(function () {
+            requestAnimationFrame(function () {
+                var input = historyList && historyList.querySelector('.sidebar-section-search-input[data-search-section="' + id + '"]');
+                if (input) input.focus();
+            });
+        });
+    }
+}
+window.sidebarSearchToggle = sidebarSearchToggle;
+$(document).on('click', '.sidebar-section-search-btn', function () {
+    var id = this.getAttribute('data-section-search');
+    if (id) sidebarSearchToggle(id);
+});
+/* 输入：只写内存态 + 就地过滤（过滤器在 app-ui.js），不触发重绘以免丢焦点。
+   输入框是动态节点，这里用 document 级委派（keyup 兜底：粘贴/剪切/中文输入法上屏
+   在部分内核上不派发 input）。 */
+function sidebarSearchSetKw(id, value) {
+    var st = sidebarSearchState(id);
+    var v = String(value || '');
+    var changed = st.kw !== v;
+    st.kw = v;
+    /* 清空按钮跟随关键字显隐（就地改，不重绘） */
+    var clearBtn = historyList && historyList.querySelector('.sidebar-search-clear[data-search-clear="' + id + '"]');
+    if (clearBtn) clearBtn.style.display = v ? '' : 'none';
+    if (changed && typeof window.applySidebarSectionFilter === 'function') window.applySidebarSectionFilter(id);
+}
+window.sidebarSearchSetKw = sidebarSearchSetKw;
+$(document).on('input', '.sidebar-section-search-input', function () {
+    sidebarSearchSetKw(this.getAttribute('data-search-section'), this.value);
+});
+$(document).on('keyup', '.sidebar-section-search-input', function (e) {
+    if (e.key === 'Escape') { sidebarSearchToggle(this.getAttribute('data-search-section')); return; }
+    sidebarSearchSetKw(this.getAttribute('data-search-section'), this.value);
+});
+$(document).on('click', '.sidebar-search-clear', function () {
+    var id = this.getAttribute('data-search-clear');
+    var input = historyList && historyList.querySelector('.sidebar-section-search-input[data-search-section="' + id + '"]');
+    if (input) { input.value = ''; sidebarSearchSetKw(id, ''); input.focus(); }
+});
+
+/* 分区清空（2026-12 用户拍板「各自只清本区块」）：
+   · 对话区 = 本地全局会话（无所属项目，与「对话」区渲染口径一致）；
+   · 工作空间区 = 各项目下的会话 + 远端连接组顶的全局会话。 */
+function sidebarSectionEntries(id) {
     var entries = [];
-    var i;
-    var g = _sidebarData.global || [];
-    for (i = 0; i < g.length; i++) entries.push(g[i]);
+    if (!_sidebarData) return entries;
+    var i, k, bkey, bucket;
+    if (id === 'recent') {
+        var byScope = _sidebarData.globalByScope || {};
+        var localKey = wsScopeKey('local');
+        var bucketLocal = byScope[localKey];
+        if (bucketLocal && bucketLocal.length) {
+            for (i = 0; i < bucketLocal.length; i++) entries.push(bucketLocal[i]);
+        } else if (!Object.keys(byScope).length) {
+            /* 兜底路径（projects 接口失败）没有分桶：整体当本地全局，与 buildSidebar 同口径 */
+            var g0 = _sidebarData.global || [];
+            for (i = 0; i < g0.length; i++) entries.push(g0[i]);
+        }
+        return entries;
+    }
     var ps = _sidebarData.projects || [];
     for (i = 0; i < ps.length; i++) {
         var ss = ps[i].sessions || [];
-        for (var k = 0; k < ss.length; k++) entries.push(ss[k]);
+        for (k = 0; k < ss.length; k++) entries.push(ss[k]);
     }
+    var byScope2 = _sidebarData.globalByScope || {};
+    for (bkey in byScope2) {
+        if (!Object.prototype.hasOwnProperty.call(byScope2, bkey)) continue;
+        if (bkey === wsScopeKey('local')) continue;   // 本地全局会话归「对话」区
+        bucket = byScope2[bkey] || [];
+        for (k = 0; k < bucket.length; k++) entries.push(bucket[k]);
+    }
+    return entries;
+}
+$(document).on('click', '.sidebar-section-clear-btn', function () {
+    var id = this.getAttribute('data-section-clear');
+    if (!_sidebarData || (id !== 'recent' && id !== 'groups')) return;
+    var entries = sidebarSectionEntries(id);
     if (entries.length === 0) return;
-    layConfirm(GourdI18n.t('app.sidebar.confirm_clear'), function () {
+    var confirmKey = (id === 'recent') ? 'app.sidebar.confirm_clear_recent' : 'app.sidebar.confirm_clear_workspaces';
+    layConfirm(GourdI18n.t(confirmKey), function () {
         var remaining = entries.length;
         var currentDeleted = false;
         var onOne = function (entry) {
@@ -2027,8 +2168,9 @@ $(document).on('click', '#clearAllBtn', function () {
         };
         for (var d = 0; d < entries.length; d++) {
             (function (entry) {
-                var rootQ = entry.projectRoot ? '&root=' + encodeURIComponent(entry.projectRoot) : '';
-                $.post('/web/chat/sessions/delete?sessionId=' + encodeURIComponent(entry.sessionId) + rootQ)
+                /* 归属必须按条目自身声明（sessionRootQ）：远端全局会话无 root，
+                   旧写法只带 root 不带 __scope，激活 scope 指向远端时会把本地会话删到远端去。 */
+                $.post('/web/chat/sessions/delete?sessionId=' + encodeURIComponent(entry.sessionId) + sessionRootQ(entry))
                     .always(function () { onOne(entry); });
             })(entries[d]);
         }
@@ -5898,6 +6040,15 @@ initModelSelector('welcomeModelSelector', 'welcomeModelCurrent', 'welcomeModelDr
 if (window.$ && window.$(document).on) {
     $(document).on('gwork:auth-changed', function () {
         try { reloadModels(); } catch (e) { console.error('[auth] reload models after auth change failed:', e); }
+    });
+}
+
+/* 壳的定时轮询发现后台官方模型列表变了（后台上新模型 / 下架）时推这个事件。
+   壳已等物化落盘才发，这里直接重载对话模型下拉即可——用户无需手动刷新，也不必
+   进出模型配置页。onOfficialModelsChanged 不存在（浏览器直连内核）时静默跳过。 */
+if (window.__GOURD_IPC__ && typeof window.__GOURD_IPC__.onOfficialModelsChanged === 'function') {
+    window.__GOURD_IPC__.onOfficialModelsChanged(function () {
+        try { reloadModels(); } catch (e) { console.error('[official] reload models after list change failed:', e); }
     });
 }
 

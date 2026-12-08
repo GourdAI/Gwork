@@ -80,6 +80,15 @@
         // 登录/登出后壳会刷新内核内存态；账号模块派发的事件让本页即时同步，
         // 语言切换后重绘官方模型列表里的静态文案。
         $(document).on('gwork:auth-changed', function () { loadOfficialState(maybeSelfHealOfficial); });
+        // 壳的定时轮询发现后台模型列表变了（后台上新模型 / 下架）时推这个事件。
+        // 壳已等物化落盘才发，前端这里只需重绘：官方面板行 + 聊天下拉。
+        // 事件名与壳 ipc_bridge 的 onOfficialModelsChanged 保持一致。
+        var ipcEvents = window.__GOURD_IPC__;
+        if (ipcEvents && typeof ipcEvents.onOfficialModelsChanged === 'function') {
+            ipcEvents.onOfficialModelsChanged(function () {
+                loadOfficialState(function () { refreshModelsEverywhere(); });
+            });
+        }
         $(document).on('i18n:localeChanged', function () {
             renderProviderList();
             renderOfficialModels();
@@ -102,20 +111,59 @@
             if ($btn.prop('disabled')) return;
             setOfficialRefreshBtnBusy(true);
             function done() { setOfficialRefreshBtnBusy(false); }
+            // 【必须等物化完成再重绘】内核把官方模型投影进 settings.models 是
+            // 异步 spawn 的后台任务。不等它就读模型表，拿到的是旧内容——用户看到的
+            // 正是「点了刷新没反应、新模型不展示」。official/sync 是可等待版本，
+            // 响应返回时 /web/settings/llm/models 与 /web/chat/models 一定已是新值。
+            // 成功失败都走 complete：刷新失败也要把按钮复原，不能卡在忙碌态。
+            //
+            // 【失败必须可见】改前只写 complete：200 与 4xx/5xx 行为完全一致，
+            // 刷新失败（内核未就绪 / 官方源不可用 / 会话过期）时界面毫无反馈，
+            // 用户只能反复点同一个按钮。这里补 success/error：
+            //   - success：业务码非 200（HTTP 200 但 code!=200）同样算失败，要提示；
+            //     ⚠ 文案前缀必须是「操作失败」而非「网络错误」：HTTP 200 说明网络
+            //     是通的，报网络错误会把用户引向排查代理/网络（2026-12-08 codereview）。
+            //   - error：网络层失败，优先把服务端正文里的 message 带进 toast。
+            // 无论成功失败，complete 里的重绘 + 按钮复原都必须执行（loadOfficialState
+            // 的 error 分支保留上一次成功的 officialState，不会把已登录打成未登录）。
+            function syncThenRefresh() {
+                $.ajax({
+                    url: '/web/settings/official/sync', method: 'POST',
+                    success: function (res) {
+                        if (res && res.code && res.code !== 200) {
+                            showToast(
+                                GourdI18n.t('settings.operation_failed') +
+                                (res.message || res.msg || res.description ? ': ' + (res.message || res.msg || res.description) : ''),
+                                'error'
+                            );
+                        }
+                    },
+                    error: function (xhr) {
+                        var body = xhr && xhr.responseJSON;
+                        var detail = body && (body.message || body.msg || body.description);
+                        showToast(GourdI18n.t('settings.network_error') + (detail ? ': ' + detail : ''), 'error');
+                    },
+                    complete: function () {
+                        loadOfficialState(function () { refreshModelsEverywhere(); done(); });
+                    }
+                });
+            }
             var ipc = window.__GOURD_IPC__;
             if (ipc && typeof ipc.authOfficialRefresh === 'function') {
                 // 壳内：强制重取一次用户 key + 官方模型列表。失败时保留内核
                 // 里的旧缓存，只重绘状态即可，绝不清成「未登录」。
-                ipc.authOfficialRefresh()
-                    .then(function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); })
-                    .catch(function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); });
+                // authOfficialRefresh 返回 false = 未登录或重取失败（内核保留旧缓存）。
+                // 旧实现不判断返回值，整条链路没有任何失败提示；现在先提示、再走
+                // 同一个收尾入口（按钮复原 + 状态重绘都在那里）。
+                ipc.authOfficialRefresh().then(function (ready) {
+                    if (ready === false) showToast(GourdI18n.t('settings.operation_failed'), 'error');
+                    syncThenRefresh();
+                }, syncThenRefresh);
             } else {
-                // 无壳环境（浏览器直连内核）：至少把内核内存缓存重绘一遍
-                $.ajax({
-                    url: '/web/settings/official/refresh', method: 'POST',
-                    success: function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); },
-                    error: function () { loadOfficialState(function () { refreshModelsEverywhere(); done(); }); }
-                });
+                // 无壳环境（浏览器直连内核）：内核内存里没有「拉取」能力，只能把
+                // 已有快照物化并重绘。直接调 official/sync 即可——它幂等，旧实现
+                // 先 POST official/refresh 再 POST sync，前者只回缓存、纯属白发。
+                syncThenRefresh();
             }
         });
 
@@ -143,7 +191,16 @@
         });
         $('#msOfficialSelectAll, #msOfficialSelectNone, #msOfficialInvert').on('click', function () {
             var action = this.id;
-            $('#msOfficialModelsList').find('.provider-model-toggle').each(function () {
+            var $toggles = $('#msOfficialModelsList').find('.provider-model-toggle');
+            // 兜底：入口按钮已在 renderOfficialModels 里随空列表禁用，但菜单可能
+            // 在列表变空之前就已展开（刷新/搜索过滤命中 0 条时）。此时点任何一项
+            // 都是 0 个目标的空操作，必须给一次提示而不是静默收菜单。
+            if (!$toggles.length) {
+                showToast(GourdI18n.t('settings.providers.official_no_models'), 'info');
+                $('#msOfficialActionMenu').removeClass('show');
+                return;
+            }
+            $toggles.each(function () {
                 var $toggle = $(this);
                 var nextChecked = $toggle.prop('checked');
                 if (action === 'msOfficialSelectAll') nextChecked = true;
@@ -372,31 +429,6 @@
             toggleProviderModel(modelId, enabled, llmName, isSynced);
         });
 
-        // 模型列表 - 接口类型切换（按模型，layui select）：编辑模式下即时生效
-        if (typeof layui !== 'undefined' && layui.form) {
-            layui.form.on('select(msModelStd)', function (data) {
-                var modelId = $(data.elem).data('model-id');
-                var std = data.value;
-                for (var i = 0; i < fetchedModels.length; i++) {
-                    if (fetchedModels[i].id === modelId) {
-                        fetchedModels[i].standard = std;
-                        break;
-                    }
-                }
-                if (currentProvider) {
-                    persistProvider();
-                }
-            });
-            // 官方模型行 - 接口协议切换：直接写运行时模型表（llm/models/update
-            // 即时落盘），不走自定义供应商的 persistProvider（官方虚拟条目
-            // 禁止 providers 表单写入）。内核按四值白名单尊重该覆盖。
-            layui.form.on('select(msOfficialModelStd)', function (data) {
-                var llmName = $(data.elem).data('llm-name');
-                var isSynced = $(data.elem).data('synced') === true || $(data.elem).data('synced') === 'true';
-                changeOfficialModelStandard(llmName, data.value, isSynced);
-            });
-        }
-
         // 名称：编辑模式下变更即时保存（内置连接输入框为 readonly，不会触发）
         $('#msProviderName').on('change', function () {
             if (!currentProvider) return;
@@ -496,6 +528,52 @@
             $(this).addClass('active');
             $('#' + target).val(scope);
         });
+
+        // ===== 依赖 layui 的绑定：必须放在 bindEvents 最末尾 =====
+        // 【为什么挪到这里】改前这两条 layui.form.on 夹在函数中段，且其中官方协议那条
+        // （select(msOfficialModelStd)）没有任何 typeof layui 保护。一旦本文件早于
+        // layui 就绪执行（脚本顺序/异步加载），取 layui.form 会抛 ReferenceError/
+        // TypeError，bindEvents 从那一行起全部不绑定 —— 名称/地址/密钥输入、模型搜索框、
+        // 批量菜单、作用域切换会同时失灵，而界面上没有任何报错线索。
+        // 现在：① 整段加 window.layui && layui.form 保护（与 renderOfficialModels 的
+        // layui.form.render 同口径）；② 挪到函数末尾，保证上面所有纯 DOM 绑定一定先执行，
+        // 即便 layui 缺失也只损失「协议下拉」这一项功能。
+        // 若 layui 此刻尚未就绪，后续 renderOfficialModels 里的 form.render 会随列表渲染补上，
+        // 但 form.on 的监听仍需本处注册——因此这里额外做一次延迟补绑（见 ensureLayuiFormBinds）。
+        ensureLayuiFormBinds();
+    }
+
+    /**
+     * 注册两条依赖 layui.form 的 select 监听（模型协议 / 官方模型协议）。
+     * 幂等：已注册过则直接返回，避免重复监听导致同一次切换写库两遍。
+     */
+    var layuiFormBindsDone = false;
+    function ensureLayuiFormBinds() {
+        if (layuiFormBindsDone) return;
+        if (!(window.layui && window.layui.form)) return; // layui 未就绪：保留失败余地，由调用方重试
+        layuiFormBindsDone = true;
+        // 模型列表 - 接口类型切换（按模型，layui select）：编辑模式下即时生效
+        layui.form.on('select(msModelStd)', function (data) {
+            var modelId = $(data.elem).data('model-id');
+            var std = data.value;
+            for (var i = 0; i < fetchedModels.length; i++) {
+                if (fetchedModels[i].id === modelId) {
+                    fetchedModels[i].standard = std;
+                    break;
+                }
+            }
+            if (currentProvider) {
+                persistProvider();
+            }
+        });
+        // 官方模型行 - 接口协议切换：直接写运行时模型表（llm/models/update
+        // 即时落盘），不走自定义供应商的 persistProvider（官方虚拟条目
+        // 禁止 providers 表单写入）。内核按四值白名单尊重该覆盖。
+        layui.form.on('select(msOfficialModelStd)', function (data) {
+            var llmName = $(data.elem).data('llm-name');
+            var isSynced = $(data.elem).data('synced') === true || $(data.elem).data('synced') === 'true';
+            changeOfficialModelStandard(llmName, data.value, isSynced);
+        });
     }
 
     // ==================== 视图入口（独立主视图，与自动化/技能/远控通道同构） ====================
@@ -550,6 +628,10 @@
         // 视图已关闭：在途拉取不会再有人关心，顺手复位按钮，
         // 否则下次进入本页时第一眼就是一个转着的禁用按钮
         setFetchBtnBusy(false);
+        // 官方「刷新模型」同一个坑：改前漏了这行——刷新请求在途时切走视图，
+        // 请求回来后 complete 里的 done() 虽会复原，但若请求恰好被中止（内核未就绪/
+        // 页面状态变化）按钮就永久停在转圈 + disabled，下次进入本页点不动。
+        setOfficialRefreshBtnBusy(false);
         // 通知聊天组件刷新模型下拉
         if (typeof window.reloadModels === 'function') {
             window.reloadModels();
@@ -625,7 +707,13 @@
                 if (onDone) onDone();
             },
             error: function () {
-                officialState = { signedIn: false, username: '', modelCount: 0, baseUrl: '' };
+                // 【绝不把失败写成未登录】改前这里把 officialState 伪造成
+                // {signedIn:false,...}：接口偶发失败（内核未就绪 / 网络抖动 / 壳正在重启）
+                // 就让已登录用户的面板当场翻成「尚未登录 / 0 个模型」，与
+                // auth.rs auth_official_refresh「失败时保留旧缓存，绝不清成未登录」的
+                // 契约直接冲突，用户以为账号掉了、反复重新登录。
+                // 现在：保留上一次成功的 officialState，只按旧状态重绘（列表计数等
+                // 派生展示仍需刷新），失败本身由调用方决定是否提示。
                 renderOfficialPanel();
                 renderOfficialList();
                 if (onDone) onDone();
@@ -638,8 +726,10 @@
         用户只能手动点刷新。这里在登录态变化后补一次强制重取；prime 成功过
         （officialState.signedIn=true）则什么都不做，绝不重复打后台。
         【后端就绪门闸】/web/settings/official/status 走内核 HTTP；后端未就绪
-        时 loadOfficialState 的 error 分支会把 officialState 伪造成 signedIn=false，
-        此时自愈会对一个根本没起来的内核白发强制重取。与 init 的预载同口径：
+        时接口必然失败，而 loadOfficialState 的 error 分支现在【保留上一次成功的
+        officialState】（不再伪造成 signedIn=false），因此首次启动未就绪时
+        officialState 仍是初始的未登录态、自愈判定不受影响；真正需要防的是
+        「对一个根本没起来的内核白发强制重取」，与 init 的预载同口径：
         等 __whenBackendReady 放行后再判定（ready 后同步回调，无额外延迟）。 */
     function maybeSelfHealOfficial() {
         var gate = window.__whenBackendReady;
@@ -674,7 +764,11 @@
                     renderOfficialList();
                 });
             },
-            error: function () { officialModels = []; renderOfficialModels(); }
+            error: function () {
+                // 加载失败保留上一次成功的列表（与 loadOfficialState 同口径）：
+                // 清空会让已登录用户在内核抖动时看到「0 个模型」。只重绘。
+                renderOfficialModels();
+            }
         });
     }
 
@@ -696,11 +790,16 @@
         var $searchEmpty = $('#msOfficialModelsSearchEmpty');
         var $searchBox = $('#msOfficialSearchInput').closest('.ms-model-search');
         $searchBox.toggle(officialModels.length > 0);
+        // 批量菜单入口：列表为空时没有可选目标，点开只会看到三个「点了没反应」的菜单项
+        //（全选/全不选/反选遍历 0 个开关）。直接禁用入口，从根上消除这种无声空操作；
+        // 非空时必须重新启用，否则上次刷新留下的 disabled 会一直粘住。
+        $('#msOfficialSelectToggle').prop('disabled', officialModels.length === 0);
 
         if (!officialModels.length) {
             $empty.show();
             $searchEmpty.hide();
             $list.hide().html('');
+            $('#msOfficialActionMenu').removeClass('show');
             return;
         }
         var terms = parseModelSearchTerms(officialSearchQuery);
@@ -761,6 +860,9 @@
             '</div>';
         });
         $list.html(html);
+        // 列表渲染即补绑一次：bindEvents 执行时 layui 尚未就绪（ensureLayuiFormBinds
+        // 留了余地）也不会永久失去协议下拉监听——此处幂等，重复调用无副作用。
+        ensureLayuiFormBinds();
         if (typeof layui !== 'undefined' && layui.form) {
             layui.form.render('select');
         }
@@ -869,14 +971,28 @@
             if (synced && (synced.enabled !== false) !== enabled) targets.push(llmName);
         });
         if (!targets.length) {
+            // 【无声空操作必须给反馈】改前这里只重绘列表就返回：用户拨动供应商级开关，
+            // 界面毫无反应也毫无提示，分不清是「本来就没有可改的模型」还是「点了没生效」。
+            // 两种成因（官方模型列表为空 / 全部模型已处于目标状态）都提示一次，
+            // 复用已有键 settings.providers.official_no_models（暂无可用模型），不新增 i18n 键。
+            showToast(GourdI18n.t('settings.providers.official_no_models'), 'info');
             renderOfficialList();
             return;
         }
         var idx = 0;
-        var failed = false;
+        // 【失败要能定位】改前只汇总一条通用「操作失败」，几十个模型里哪一个写库失败
+        // 完全无从查起，用户只能逐个点开关试。这里累计失败数与首个失败模型名。
+        var failedCount = 0;
+        var firstFailedName = '';
         function step() {
             if (idx >= targets.length) {
-                if (failed) showToast(GourdI18n.t('settings.loop.operation_failed'), 'error');
+                if (failedCount > 0) {
+                    showToast(
+                        GourdI18n.t('settings.loop.operation_failed') +
+                        ' (' + failedCount + '/' + targets.length + '): ' + firstFailedName,
+                        'error'
+                    );
+                }
                 if (typeof window.reloadModels === 'function') window.reloadModels();
                 loadLlmModelsCache(function () {
                     renderOfficialModels();
@@ -886,7 +1002,10 @@
             }
             var name = targets[idx++];
             postJson('/web/settings/llm/models/toggle', { name: name, enabled: enabled }, function (resp) {
-                if (!resp || resp.code !== 200) failed = true;
+                if (!resp || resp.code !== 200) {
+                    failedCount++;
+                    if (!firstFailedName) firstFailedName = name;
+                }
                 step();
             });
         }

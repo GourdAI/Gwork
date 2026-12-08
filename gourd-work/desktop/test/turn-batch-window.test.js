@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 契约测试：批次成员限高滚动窗（app-turn-display.js · 2026-11 用户拍板
  * 「正在执行中限高 + 内部滚动 + 自动跟随；历史展开也限高」）。
  *
@@ -108,6 +108,17 @@ function el(tag, classes, height) {
             return c;
         },
         removeChild(c) { const i = node.children.indexOf(c); if (i >= 0) node.children.splice(i, 1); c.parentNode = null; return c; },
+        /* 真 DOM 的 cloneNode(false) 浅克隆（通用桩能力；memberMetrics 已不再用它读 margin，见文末护栏） */
+        cloneNode(deep) {
+            const c = el(node.tagName.toLowerCase(), Array.from(node._classes), node._h);
+            c._isClone = true;
+            c._attrs = Object.assign({}, node._attrs);
+            c.parentNode = null;
+            if (deep) {
+                for (const k of node.children) c.children.push(k);
+            }
+            return c;
+        },
         addEventListener(ev, fn) { (node._listeners = node._listeners || {})[ev] = fn; },
         click() { if (node._listeners && node._listeners.click) node._listeners.click({ stopPropagation() {} }); },
         wheel(target, deltaY, deltaMode) {
@@ -915,3 +926,185 @@ test('★ 空白回归C：环境有 ResizeObserver 时建窗必须挂成员监�
         if (oldRaf === undefined) delete VIEW.requestAnimationFrame; else VIEW.requestAnimationFrame = oldRaf;
     }
 });
+
+/* ★★★ 平铺态限高评估回归锁（2026-12-08 用户报「切到别的会话再切回来，有机率限高不生效，
+    等一会儿又好了」）
+    【已撤销的误判 ①】把根因写成「摘掉 inline 补偿后自身 getComputedStyle 仍返回陈旧负值」，
+    并据此让 memberMetrics 读游离克隆。真机 Chromium 复测：自身 computed 摘补偿后即为正确
+    基值；游离克隆不在文档内，getComputedStyle 返回【空串】⇒ mt/mb 恒 0（真机实锤 mt0=0，
+    正确应为 2）。该修复无效且有害，已回滚（见下方「margin 基值」护栏）。
+    【已撤销的机制 ② · _winTornAt 自愈】曾用「拆窗时刻 + 30s 窗口」让 ticker 重评估被拆的
+    盖子。code review 结论：冗余且有害 —— 平铺态探针分支已无条件覆盖 open 未建窗的盖子，
+    自愈零增量；而它残留的 `!fs[k]._winTornAt` 负向守卫会让「运行中建过窗 → 收口 → 点开
+    且当时不超窗」的批次（= 全部实时批次）永久失去限高评估。机制已整体删除。
+    本组护栏钉死三件事：
+      1) 源码中不得再出现 _winTornAt（机制彻底移除，不留半截）；
+      2) 历史批次经历「建窗 → 收口 → 点开不超窗 → 异步长高」后必须仍能被评估并建窗；
+      3) 平铺态探针的高度取值必须与 memberMetrics 同纲（rect.height），不得用整数
+         offsetHeight（否则 232.5±0.5 窄带内探针与 refreshWindow 判定打架 ⇒ 每秒抖动）。 */
+test('★ 平铺态限高1：源码中不得残留 _winTornAt（自愈机制已整体删除，留半截会误导维护）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
+    assert.doesNotMatch(src, /_winTornAt/,
+        '_winTornAt 机制已整体删除：拆窗留痕 / 建窗清空 / 30s 自愈分支 / closed 负向守卫四处必须一并消失');
+    assert.doesNotMatch(src, /_winEverWindowed/, '死状态 _winEverWindowed 不得回潮');
+});
+
+/* ★ 平铺态限高1b（行为锁）：历史批次「运行中建过窗 → 收口 → 点开且当时不超窗 → 异步长高」
+   必须仍被评估并建窗。
+   复现的正是被删掉的 `!fs[k]._winTornAt` 守卫的缺陷：收口时 teardown(had=true) 写时间戳，
+   用户点开时量测不超窗走 teardown(had=false) 不清它，此后 closed 平铺态分支恒被跳过。 */
+test('★ 平铺态限高1b：收口后点开不超窗的历史批次，异步长高后必须仍能建窗（不得被历史标记跳过）', () => {
+    const b = mkLayoutBubble();
+    const sess = mkSess(b);
+    let h = null;
+    const rows = [];
+    for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    /* 桩 DOM 无 offsetTop/offsetParent：给成员补上（内容坐标现算），让平铺态探针可量 */
+    rows.forEach((r) => {
+        r.offsetParent = null;
+        Object.defineProperty(r, 'offsetTop', { get: () => layoutTopOf(b, r), configurable: true });
+    });
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：运行中已建窗');
+    /* 收口：applyMembers(false) → teardown(had=true) —— 旧实现在此处留「拆窗时刻」 */
+    batch.closeBatch(sess);
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：收口拆窗');
+    /* 用户点开，但成员此刻被压矮到不超窗 —— 旧实现 teardown(had=false) 不清留痕 */
+    rows.forEach((r) => { r._h = 5; });
+    h.click();
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：点开时 12×5px 不超窗，保持平铺');
+    /* 异步长高（图片撑高 / 代码高亮 / 字体替换）：ticker 的 closed 平铺态分支必须评估到它 */
+    rows.forEach((r) => { r._h = 25; });
+    assert.equal(batch.windowFitsLive(h), false, '探针必须判超窗（此路径旧实现被「无拆窗时刻」守卫永久跳过）');
+    batch.refreshWindow(h, false);   /* ticker 分支体：!windowFitsLive → refreshWindow */
+    assert.ok(h._classes.has('turn-batch-windowed'), '历史批次异步长高后必须建窗（否则永不限高）');
+    assert.ok(h._winOverflow > 0, 'overflow 必须为正，实际 ' + h._winOverflow);
+});
+
+test('★ 平铺态限高2：ticker 必须对 open 且未建窗的盖子无条件评估（不看任何历史标记）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
+    const start = src.indexOf('function startTicker()');
+    assert.ok(start > 0, 'startTicker 未找到（结构变了？请同步本护栏）');
+    const body = src.slice(start, start + 6000);
+    const flat = body.replace(/\s+/g, ' ');
+    /* running 分支：open + 未建窗 + 探针判超窗 → refreshWindow */
+    assert.ok(flat.includes("data-batch-open') === 'true' && !windowFitsLive(hs[i])) { refreshWindow(hs[i], true);"),
+        'running 盖子未建窗时必须用 windowFitsLive 探针判超窗并建窗');
+    /* closed 分支：同口径兜底，且【不得带任何历史标记守卫】 */
+    assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]/,
+        'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗）');
+    const fsIdx = body.indexOf('var fs = document.querySelectorAll');
+    assert.ok(fsIdx > 0, 'closed 平铺态分支未找到');
+    const fsBody = body.slice(fsIdx, fsIdx + 400).replace(/\s+/g, ' ');
+    assert.ok(fsBody.includes('if (!windowFitsLive(fs[k])) refreshWindow(fs[k], false);'),
+        'closed 平铺态评估必须无条件（曾建窗与否一律平等），实际：' + fsBody);
+});
+
+test('★ 拆窗诊断：teardownWindow 必须带原因打 debug 日志（下次复现可直接定位误拆分支）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
+    const start = src.indexOf('function teardownWindow(header, why, measuredTotal) {');
+    assert.ok(start > 0, 'teardownWindow 签名必须接收拆窗原因与量测总高');
+    const body = src.slice(start, src.indexOf('\n    function ', start + 10) > 0 ? src.indexOf('\n    function ', start + 10) : start + 2000);
+    assert.match(body, /console\.debug\('\[turn-window\] teardown'/, '建窗→拆窗转变必须打 [turn-window] teardown 日志');
+    assert.match(body, /hiddenFromRoot\(header\)/, '日志必须带隐藏态（切会话场景的关键上下文）');
+    const rw = src.indexOf('function refreshWindow(header, follow) {');
+    const rwBody = src.slice(rw, rw + 6000);
+    assert.match(rwBody, /teardownWindow\(header, 'fits', geom\.total\)/, '量测不超窗拆窗必须标 fits 并带量测总高');
+    assert.match(rwBody, /teardownWindow\(header, open \? 'no-visible' : 'closed'\)/, 'DOM 状态拆窗必须标 no-visible / closed');
+});
+
+test('★ margin 基值：从元素自身 getComputedStyle 读，禁止游离克隆（克隆 computed 为空串 ⇒ 基值恒 0）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
+    const start = src.indexOf('function memberMetrics(el) {');
+    const rest = src.slice(start);
+    const end = rest.indexOf('\n    function ');
+    const body = end > 0 ? rest.slice(0, end) : rest.slice(0, 2000);
+    assert.doesNotMatch(body, /cloneNode\(/,
+        'memberMetrics 不得用游离克隆读 margin：真机 Chromium 对不在文档内的克隆 getComputedStyle 返回空串，基值恒 0');
+    assert.match(body, /getComputedStyle\(el\)/, 'margin 基值必须从元素自身读');
+    /* 行为锁：桩 getComputedStyle 对克隆体返回空串（复刻真机），基值必须仍取到元素自身的 2px */
+    const oldGCS = VIEW.getComputedStyle;
+    VIEW.getComputedStyle = (node) => (node && node._isClone)
+        ? { marginTop: '', marginBottom: '' }
+        : { marginTop: '2px', marginBottom: '2px', borderTopWidth: '0px', paddingTop: '0px' };
+    try {
+        const b = mkLayoutBubble();
+        const sess = mkSess(b);
+        let r = null;
+        for (let i = 0; i < 12; i++) r = addRow(b, sess);
+        assert.equal(r.card._winMt, 2, '首成员 mt 基值必须是真实 2px（克隆读法会把它兜成 0）');
+        assert.equal(r.card._winMb, 2, '首成员 mb 基值必须是真实 2px');
+        assert.ok(r.header._classes.has('turn-batch-windowed'), '前置：已建窗');
+    } finally {
+        if (oldGCS === undefined) delete VIEW.getComputedStyle; else VIEW.getComputedStyle = oldGCS;
+    }
+});
+test('★ 平铺态限高：notifyBatchWindowResize 不得以 turn-batch-windowed 为前置（平铺态点开卡体必须触发评估）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-message.js'), 'utf8');
+    const start = src.indexOf('function notifyBatchWindowResize(el)');
+    assert.ok(start > 0, 'notifyBatchWindowResize 未找到（结构变了？请同步本护栏）');
+    const body = src.slice(start, start + 900);
+    assert.doesNotMatch(body, /contains\('turn-batch-windowed'\)/,
+        '旧实现只对已建窗盖子重算 ⇒ 平铺态 running 批次点开卡体后永不限高（真机：点开 392px 批次 5s 内 windowed 恒 false）');
+    assert.match(body, /data-batch-open'\) === 'true'/, '必须只评估 open 的盖子（收起态不建窗）');
+    assert.match(body, /refreshWindow\(k, false\)/, '评估必须走 refreshWindow（幂等：不超窗不改样式）');
+});
+
+test('★ 平铺态限高：ticker 必须对 open 且未建窗的盖子做超窗评估（思考流式长高不经过 noteProcessInsert）', () => {
+    const fs = require('node:fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
+    const start = src.indexOf('function startTicker()');
+    assert.ok(start > 0, 'startTicker 未找到');
+    const body = src.slice(start, start + 6000);
+    /* running 分支：open + 未建窗 + 探针判超窗 → refreshWindow（空白归一化后做子串锁，
+       不用正则：源文件 CRLF + 多行条件让正则反复失配，子串锁对换行/缩进免疫） */
+    const flat = body.replace(/\s+/g, ' ');
+    assert.ok(flat.includes("data-batch-open') === 'true' && !windowFitsLive(hs[i])) { refreshWindow(hs[i], true);"),
+        'running 盖子未建窗时必须用 windowFitsLive 探针判超窗并建窗（旧版只覆盖 _winTornAt 自愈分支，从未建窗的批次永不评估）');
+    /* closed 分支：同口径兜底（用户点开历史批次的卡体） */
+    assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]/,
+        'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗）');
+
+});
+test('★ windowFitsLive：零样式写入探针 —— 短批次 true、超窗 false、隐藏 true，且高度取值与 memberMetrics 同纲', () => {
+    assert.equal(typeof batch.windowFitsLive, 'function', 'windowFitsLive 必须导出供契约测试');
+    const b = mkLayoutBubble();
+    const sess = mkSess(b);
+    let r = null;
+    const rows = [];
+    for (let i = 0; i < 3; i++) { r = addRow(b, sess, 40); rows.push(r.card); }
+    const h = r.header;
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：3×40+margin 未超窗，平铺态');
+    /* 手工挂真实布局属性（桩 DOM 无 offsetTop）：3 行 40px + 折叠 margin 2px/缝 + 首尾基值 */
+    rows.forEach((c, i) => { c.offsetTop = 10 + i * 42; c.offsetHeight = 40; c.offsetParent = null; });
+    rows.forEach((c) => { c._winMt = undefined; c._winMb = undefined; });
+    const snapshot = () => rows.map((c) => Object.assign({}, c.style));
+    const before = snapshot();
+    assert.equal(batch.windowFitsLive(h), true, '3×40=126px 装得下 232px → true');
+    assert.deepEqual(snapshot(), before, '未超窗探针必须零样式写入（不得复活每秒盲刷）');
+    /* 流式长高：末成员撑到 300px → 超窗（改 _h 而非 offsetHeight：探针必须读 rect.height，
+       与 memberMetrics 同源同纲；只改 offsetHeight 探针应【看不到】变化） */
+    rows[2].offsetHeight = 300;
+    assert.equal(batch.windowFitsLive(h), true,
+        '探针不得读整数 offsetHeight（与 refreshWindow 的 rect.height + 0.5 阈值不同纲 ⇒ 232.5±0.5 窄带内每秒抖动）');
+    rows[2]._h = 300;
+    assert.equal(batch.windowFitsLive(h), false, 'rect.height 长到 300px 后总高超窗 → false（ticker 据此建窗）');
+    assert.deepEqual(snapshot(), before, '超窗判定本身也只读不写（建窗由 refreshWindow 负责）');
+    /* 隐藏会话：不评估 */
+    b.style.display = 'none';
+    assert.equal(batch.windowFitsLive(h), true, '隐藏态必须返回 true（不建窗，交给切回钩子）');
+    b.style.display = '';
+    /* 无可见成员：不评估 */
+    rows.forEach((c) => c._classes.add('turn-batch-collapsed'));
+    assert.equal(batch.windowFitsLive(h), true, '无可见成员 → true');
+});
+
+
+
+
+
+

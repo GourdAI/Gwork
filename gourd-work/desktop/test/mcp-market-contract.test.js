@@ -232,7 +232,19 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
       const ALLOWED_CLI_KEYS = new Set(['cli_scan_hint', 'cli_connected', 'cli_failed', 'cli_timeout',
         'cli_disconnect', 'cli_disconnected', 'cli_disconnect_failed',
         'cli_scan_title', 'cli_scan_body', 'cli_open_ext', 'cli_installing',
-        'cli_failed_reason']);
+        'cli_failed_reason',
+        /* 2026-12-07 「点击就是弹框、要显示具体进度」报障轮：CLI 连接进度面板。
+         * cli_progress_title/log/downloaded + 四步步骤条 cli_step_*（runtime/
+         * install/auth/verify）。下载量文案必须带 {msg}（见下方占位符断言）。 */
+        'cli_progress_title', 'cli_progress_log', 'cli_progress_downloaded',
+        'cli_step_runtime', 'cli_step_install', 'cli_step_auth', 'cli_step_verify',
+        /* 2026-12-08 codereview：这 4 个键曾误挂在语言包**根级**（代码按
+         * settings.mcp.market.<key> 取词，根级永远命中不到，非中文界面会回落
+         * 中文硬编码）。挪回 market 下并登记。 */
+        'cli_connecting', 'cli_phase_installing', 'cli_phase_authorizing', 'cli_phase_verifying']);
+      /* 反向护栏：根级不得再出现 cli_* 键（挂错层级 = 该键在所有语种失效）。 */
+      Object.keys(JSON.parse(read(path.join(dir, f)))).filter(k => /^cli_/.test(k)).forEach(k => assert.ok(false,
+        f + ': cli_* 键不得挂在语言包根级（应在 settings.mcp.market 下）: ' + k));
       Object.keys(mkt).filter(k => /^cli_/.test(k)).forEach(k => assert.ok(ALLOWED_CLI_KEYS.has(k),
         f + ': 未登记的 cli_* 键 ' + k + '（新增需同步本契约）'));
       /* 2026-11 codereview 轮：hosted 是「已托管」勾选退役后残留的死键
@@ -273,8 +285,21 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        * 2026-12-06 「扫码页弹到默认浏览器」报障轮：扫码改回应用内 iframe 弹框，
        * +cli_scan_title / cli_scan_body / cli_open_ext / cli_installing。40→44。
        * 2026-12-06 第三轮 codereview：失败态要显示**真实原因**（二维码过期 /
-       * 手机上点了拒绝 / npm 下载失败），+cli_failed_reason（带 {msg}）。44→45。 */
-      assert.equal(Object.keys(mkt).length, 45, f + ': market 键数漂移，键集契约需同步更新');
+       * 手机上点了拒绝 / npm 下载失败），+cli_failed_reason（带 {msg}）。44→45。
+       * 2026-12-07 「连接器 = MCP + CLI 等等」+「CLI 连接要显示具体进度」报障轮：
+       * +kind_cli / kind_mcp（连接器类型徽标，把内核早已给出的 kind 字段真正画出来）
+       * +cli_progress_title / cli_progress_log / cli_progress_downloaded（进度面板）
+       * +cli_step_runtime / install / auth / verify（四步步骤条）。45→54。
+       * 2026-12-08 codereview：根级误挂的 4 键挪回 market
+       * （+cli_connecting / cli_phase_installing / authorizing / verifying）。54→58。 */
+      assert.equal(Object.keys(mkt).length, 58, f + ': market 键数漂移，键集契约需同步更新');
+      /* 类型徽标是「连接器 ≠ MCP」语义的接线点：缺任一语言包键，徽标就会退回
+       * JS 兜底（中文硬编码），英文界面会突然冒中文。 */
+      ['kind_cli', 'kind_mcp', 'cli_step_runtime', 'cli_step_install',
+        'cli_step_auth', 'cli_step_verify'].forEach(k => assert.ok(
+          typeof mkt[k] === 'string' && mkt[k].length > 0, f + ': 缺连接器类型/步骤键 ' + k));
+      assert.ok(mkt.cli_progress_downloaded.includes('{msg}'),
+        f + ': cli_progress_downloaded 缺 {msg} 占位符（下载量会漏成字面量）');
       /* 确认门死键防复活：自动代装没有「下载并安装」确认按钮，也没有
        * 「运行环境已就绪」中间态成功 toast（装好+重连成功才报安装完成）。 */
       assert.ok(!('rt_install' in mkt), f + ': rt_install 已随确认按钮退役，不得复活');
@@ -446,11 +471,20 @@ test('⑩ 连接器 MCP 市场配色全部走真实主题令牌（不得用假�
       v.tag + ': 市场 CSS 残留独立 chip 样式（必须与技能分类栏统一为 .skills-category-chip）');
     assert.match(skillsCss, /\.skills-category-chip\.active/,
       v.tag + ': 技能分类 chip 激活态样式缺失（统一样式的唯一真源）');
-    /* 目录源 tabs 已退役（只剩魔搭一个源）：样式与厂商命令行连接器样式都不得残留死规则 */
+    /* 目录源 tabs 已退役：样式不得残留死规则。 */
     assert.ok(!/\.mcp-market-source-tab/.test(css),
       v.tag + ': 目录源 tabs 样式已退役，不得残留');
-    assert.ok(!/\.mcp-market-cli-|\.mcp-cli-progress/.test(css),
-      v.tag + ': 厂商命令行连接器样式已随官方源下线，不得残留死规则');
+    /* 2026-12-07 更正：厂商 CLI 连接器**并未**下线 —— 企微/钉钉/飞书 CLI 是当前
+     * 精选源的真实形态（featured::CLI_CONNECTORS），旧断言「CLI 样式已随官方源
+     * 下线、不得残留」是 2026-11 自建官方源下线时的过激清理，会把真实需要的
+     * 进度面板样式判成死规则。改为正向钉住进度面板的四件真实信息：步骤条、
+     * 字节进度、实时日志、已耗时 —— 用户报障「点击就是弹框、搞半天展示个加载弹窗」，
+     * 样式被删就等于回到只有转圈的旧形态。 */
+    assert.ok(!/\.mcp-market-cli-/.test(css),
+      v.tag + ': 旧版 .mcp-market-cli-* 样式已退役，不得复活');
+    ['.mcp-cli-step', '.mcp-cli-bar-fill', '.mcp-cli-log', '.mcp-cli-progress-elapsed']
+      .forEach(sel => assert.ok(css.includes(sel),
+        v.tag + ': CLI 连接进度面板样式缺失 ' + sel + '（会退回只有转圈的旧弹窗）'));
   });
 });
 
@@ -1183,7 +1217,7 @@ test('㉙ 空目录空态显示「未找到」，官方源专用的可重试软�
       v.tag + ': registry_error 软失败空态已随官方源下线，不得复活: ' + html);
     assert.ok(!/mcp-market-empty-err/.test(html),
       v.tag + ': 软失败专用空态 class 不得复活: ' + html);
-    assert.ok(/未找到 MCP/.test(html), v.tag + ': 空目录应显示「未找到 MCP 服务」: ' + html);
+    assert.ok(/未找到连接器/.test(html), v.tag + ': 空目录应显示「未找到连接器」: ' + html);
   }
 });
 
@@ -2110,18 +2144,26 @@ test('㊵ CLI 授权流并发与取消语义（第三轮 codereview：8 个真�
     assert.match(body, /catch[\s\S]{0,200}mySeq\s*!==\s*cliSeqOf\(id\)[\s\S]{0,80}return false/,
       v.tag + ': catch 里必须先判作废再决定是否报错 —— 否则用户取消后会看到红色「连接失败」');
 
-    // ④ 装包 toast 整段流程只弹一次。
-    assert.match(mk, /installingToastShown/,
-      v.tag + ': 装包进度 toast 必须有「只弹一次」的标记，否则 141MB 的钉钉包会每秒刷一个 toast');
-    // 判据要落在**实际代码**上：条件必须受 installingToastShown 守卫，且里面不能
-    // 再出现裸 `!modalShown`（那正是每秒弹一次的旧写法）。只看代码行，忽略注释
-    // —— 本文件与源码注释里都出现过这个旧写法做反例说明。
-    const toastLine = body.split('\n').find(l => /phase === 'installing'/.test(l) && !l.trim().startsWith('//') && !l.trim().startsWith('*'));
-    assert.ok(toastLine, v.tag + ': 找不到装包进度 toast 的判定行');
-    assert.ok(/installingToastShown/.test(toastLine),
-      v.tag + ': 装包 toast 的条件必须由 installingToastShown 守卫 —— 旧写法 `!modalShown && phase==="installing"` 在整段装包期每秒弹一次');
-    assert.ok(!/!modalShown/.test(toastLine),
-      v.tag + ': 装包 toast 条件不得再含 !modalShown（旧写法每秒弹一次）');
+    // ④ 装包/授权阶段**不弹 toast**，进度文案一律写进弹窗（2026-12-07 用户报障
+    //    「一直显示『正在下载连接器运行环境』，没进度，我本机明明有 Node」）。
+    //    旧实现开窗时把文案写死成「正在下载连接器运行环境…」，整段流程再也不更新，
+    //    用户完全看不出「npm 已装完、正在等扫码」。现在：开窗只写「正在连接…」，
+    //    每轮轮询用内核 message 覆盖 #mcpCliPhase，message 为空时按 phase 兜底。
+    assert.doesNotMatch(mk, /installingToastShown/,
+      v.tag + ': 装包进度不得再走 toast（toast 会消失、且与弹窗文案脱节）；进度必须写进弹窗');
+    const connectBody4 = body.slice(body.indexOf('async function connectCliConnector('));
+    assert.match(connectBody4, /if \(st && st\.message\) setCliPhaseText\(st\.message\)/,
+      v.tag + ': 每轮轮询必须把内核 message 写进弹窗 —— 否则文案永远停在开窗那句写死的话');
+    assert.match(connectBody4, /cliPhaseFallbackText\(phase\)/,
+      v.tag + ': 内核 message 为空时必须按 phase 给兜底文案（不能留空）');
+    assert.doesNotMatch(connectBody4, /cli_installing[\s\S]{0,40}正在下载连接器运行环境/,
+      v.tag + ': 开窗文案不得写死「正在下载连接器运行环境」（本机有 Node 时是误导）');
+    // 2026-12-08 codereview：else 分支曾写 `setCliPhaseText((st && st.message) || '')`，
+    // 内核 message 为空的瞬间会把上面刚写好的兜底文案抹成空白。必须按 phase 兜底。
+    assert.doesNotMatch(connectBody4, /setCliPhaseText\(\(st && st\.message\) \|\| ''\)/,
+      v.tag + ': message 为空时不得写空串抹掉兜底文案（弹窗正文会瞬间空白）');
+    assert.match(connectBody4, /setCliPhaseText\(\(st && st\.message\) \|\| cliPhaseFallbackText\(phase\)\)/,
+      v.tag + ': else 分支同样必须按 phase 兜底（与 message 分支同一口径）');
 
     // ⑤ 失败态必须留在弹框里并给出「重试」，不能只剩一个 toast。
     assert.match(mk, /function showCliErrorModal\(/,
@@ -2235,8 +2277,28 @@ test('㊸ 第四轮 codereview：drain 必须读完整个流 / 取消杀树 / No
     '必须有 drain_capped：把整个流读完、只保留尾部供诊断');
   assert.match(prod, /drain_capped\(s, MAX_COLLECTED_OUTPUT\)/,
     'npm 的 stdout/stderr 必须走 drain_capped');
-  assert.match(prod, /drain_capped\(e, MAX_COLLECTED_OUTPUT\)/,
-    'run_cli 的 stderr 必须走 drain_capped');
+  /* 2026-12-07 用户报障「钉钉点了安装一直停在『正在下载连接器运行环境』」：
+   * 钉钉 dws 把授权 URL 打到 **stderr**，旧实现 run_cli 只把 stderr 交给
+   * drain_capped 当错误尾巴、从不抓 URL → 永远停在 authorizing，900s 超时。
+   * 现在 stderr 必须逐行进主循环（与 stdout 同等抓 URL），同时持续排空防死锁。 */
+  const runCliForStderr = prod.slice(prod.indexOf('async fn run_cli('));
+  const runCliStderrBody = runCliForStderr.slice(0, runCliForStderr.indexOf('\nasync fn ') > 0 ? runCliForStderr.indexOf('\nasync fn ') : runCliForStderr.length);
+  assert.match(runCliStderrBody, /Some\(line\) = err_rx\.recv\(\) =>/,
+    'run_cli 的 stderr 必须逐行送进主循环 select!（钉钉的授权 URL 只在 stderr）');
+  assert.match(runCliStderrBody, /err_rx[\s\S]{0,600}extract_auth_url|absorb\(&line, &mut collected\)[\s\S]{0,200}set_auth_url|absorb_line\(&line, &mut collected, c, mgr\)/,
+    'stderr 行必须同样走 extract_auth_url → set_auth_url');
+  /* 2026-12-08 codereview：抓 URL 逻辑收敛进 absorb_line 后，护栏必须钉住
+   * absorb_line 本身真的抓 URL 并写会话，且 EOF 收尾用 recv_many 逐条处理排队行
+   * （旧收尾 `err_rx.recv().await.is_none()` 会把队列里的钉钉 URL 整批丢弃）。 */
+  const absorbBody = prod.slice(prod.indexOf('async fn absorb_line('));
+  assert.match(absorbBody.slice(0, 1200), /extract_auth_url\(c, line\)[\s\S]{0,200}set_auth_url/,
+    'absorb_line 必须抓授权 URL 并写进会话（stdout/stderr 共用这一份逻辑）');
+  assert.match(runCliStderrBody, /err_rx\.recv_many\(&mut pending, 64\)/,
+    'stdout EOF 后必须 recv_many 把 stderr 排队行逐条处理完（不能只等 channel 关闭丢行）');
+  assert.match(runCliStderrBody, /collected\.trim\(\)\.is_empty\(\)[\s\S]{0,200}return Ok\(err_tail\)/,
+    'stdout 为空时必须回退 stderr 尾部（钉钉 verify 的 JSON 只在 stderr，否则永远判未授权）');
+  assert.match(runCliStderrBody, /append_capped\(&tail, &line\)/,
+    'stderr 仍须持续读完并保留尾部（防管道写满死锁 + 失败诊断）');
   assert.match(feat, /fn drain_must_read_whole_stream_not_truncate/,
     '内核必须自测「drain 读完整个流」');
 

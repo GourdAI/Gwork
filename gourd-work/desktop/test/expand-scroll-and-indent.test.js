@@ -147,14 +147,35 @@ function checkAll(dir) {
     assert.ok(Number(gm[1]) < Number(boxRule[1]),
         '引导线 ' + gm[1] + 'px 必须严格小于展开块盒子左缘 ' + boxRule[1] + 'px');
 
-    /* C1/C2 自绘滚动条与全站同源 */
-    const sb = ruleBody(clean, '.turn-batch-header.turn-batch-windowed::after');
-    assert.ok(sb, '自绘滚动条规则缺失');
+    /* C1/C2 批次限高窗 thumb 与全站同源 —— 【㉗ 2026-12-06 用户报「内部滚动条怎么没圆角 /
+       圆角和外部不一致 / 到顶到底才有圆角且只有一头有」重写】
+       旧口径（㉓~㉖）：伪元素 = 整条轨道，滑块 = 轨道内一张 linear-gradient 背景图。
+       由此三个必然缺陷：background-clip 裁不到那张图 ⇒ 中段直角；只有贴轨道端才被元素
+       border-radius 削一头；削出的弧度形状也与原生胶囊不同。
+       新口径：伪元素【就是滑块本身】—— 四边内衬 + 自身圆角，与原生 thumb 同一手法。
+       下面断言按新口径逐条钉死，并额外锁「不得再出现 linear-gradient 背景图 / 轨道高度」，
+       因为那正是把滑块画成图片、从而丢掉圆角的根因。 */
+    const sb = rulesForPseudo(clean, '.turn-batch-header.turn-batch-windowed::after')[0];
+    assert.ok(sb, '批次窗 thumb 规则缺失');
     assert.match(sb, /width:\s*var\(--scrollbar-size/, '轨道宽必须取 --scrollbar-size');
     assert.match(sb, /border-radius:\s*var\(--scrollbar-radius/, '圆角必须取 --scrollbar-radius');
-    assert.match(sb, /border-left:\s*var\(--scrollbar-thumb-inset/, '左内衬必须取 --scrollbar-thumb-inset');
-    assert.match(sb, /border-right:\s*var\(--scrollbar-thumb-inset/, '右内衬同源');
-    assert.match(sb, /background-clip:\s*padding-box/, '必须 padding-box');
+    /* 【㉗ 核心】必须是【四边】内衬（border 简写），不能再是 border-left / border-right
+       两遍 —— 只写左右两遍时上下没有内衬，thumb 顶/底被元素边界硬切，圆角不成立。 */
+    assert.match(sb, /border:\s*var\(--scrollbar-thumb-inset,?\s*3px\)?\s*solid transparent/,
+        'thumb 必须用【四边】border 简写取 --scrollbar-thumb-inset（上下也须有内衬）');
+    assert.doesNotMatch(sb, /border-left:\s*var\(--scrollbar-thumb-inset/,
+        '旧「只写左右两遍」内衬残留：上下无内衬 ⇒ 顶底硬切、圆角不成立');
+    assert.doesNotMatch(sb, /border-right:\s*var\(--scrollbar-thumb-inset/,
+        '旧「只写左右两遍」内衬残留');
+    assert.match(sb, /background-clip:\s*padding-box/, '必须 padding-box 才能让内衬收窄可见滑块');
+    /* 【㉗ 根因锁】不得再用「轨道 + 背景渐变图」画滑块 */
+    assert.doesNotMatch(sb, /linear-gradient/, 'thumb 不得再画成背景渐变图（圆角裁不到图 ⇒ 直角）');
+    assert.doesNotMatch(sb, /background-position|background-size/, 'thumb 不得再用背景图定位/尺寸');
+    assert.match(sb, /height:\s*var\(--win-sb-thumb-h/, '伪元素高度必须是【滑块高】而非轨道高');
+    assert.doesNotMatch(sb, /height:\s*var\(--win-sb-h/, '伪元素不得再是整条轨道高度（那是 ㉓~㉖ 旧口径）');
+    assert.match(sb, /top:\s*calc\([\s\S]*?--win-sb-top[\s\S]*?\+[\s\S]*?var\(--win-sb-thumb-y/,
+        '滑块位 = 轨道顶 + thumb 位移（伪元素即滑块，无需背景图定位）');
+    assert.match(sb, /background:\s*var\(--scrollbar-thumb/, '滑块色必须取 --scrollbar-thumb');
     assert.doesNotMatch(sb, /border-radius:\s*3px/, '旧 3px 直角残留');
     assert.doesNotMatch(sb, /width:\s*6px/, '旧独立 6px 轨道宽残留');
     /* 【codereview 补】轨道右缘必须与原生同缘（right:0）。旧值 2px 会让自绘轨道
@@ -166,6 +187,32 @@ function checkAll(dir) {
     /* 【codereview 补】变量读不到时的回落值也必须等于规范值 36。变异实测：
        改成 28 时本护栏原先全绿 —— 桩 DOM / 变量缺失环境会静默退回旧几何。 */
     assert.match(js, /var SB_MIN_THUMB_FALLBACK = 36;/, 'thumb 最小高回落值必须与 --scrollbar-thumb-min 同值 36');
+
+    /* 【㉗ 用户拍板「不要自绘，直接用统一的那套」】过程卡体（工具/思考/子代理）必须回到
+       全站唯一的原生滚动条：CSS 里显式复述 theme.css 同一组声明（绕开 clip-path 合成层
+       隔断），且【不得】再隐藏浏览器滚条、不得再有 .gourd-sb 自绘宿主类。 */
+    for (const cls of INNER_SCROLLER_SELECTORS) {
+        const scrollbarRule = rulesForPseudo(clean, cls + '::-webkit-scrollbar');
+        assert.ok(scrollbarRule.length, cls + ' 必须显式复述 ::-webkit-scrollbar（合成层隔断）');
+        assert.doesNotMatch(scrollbarRule.join('\n'), /display:\s*none/,
+            cls + ' 不得再隐藏浏览器滚动条（㉗ 已回原生）');
+        assert.doesNotMatch(scrollbarRule.join('\n'), /width:\s*0\b/,
+            cls + ' 不得再把滚条宽度归零（㉗ 已回原生）');
+        const thumbRule = rulesForPseudo(clean, cls + '::-webkit-scrollbar-thumb');
+        assert.ok(thumbRule.length, cls + ' 必须显式复述 ::-webkit-scrollbar-thumb');
+        const tb = thumbRule.join('\n');
+        assert.match(tb, /background:\s*var\(--scrollbar-thumb\)/, cls + ' thumb 色必须取 --scrollbar-thumb');
+        assert.match(tb, /border-radius:\s*var\(--scrollbar-radius\)/, cls + ' thumb 圆角必须取 --scrollbar-radius');
+        assert.match(tb, /border:\s*var\(--scrollbar-thumb-inset\)\s*solid transparent/, cls + ' thumb 四边内衬同源');
+        assert.match(tb, /background-clip:\s*padding-box/, cls + ' thumb 必须 padding-box');
+    }
+    assert.doesNotMatch(clean, /\.gourd-sb/, '自绘宿主类 .gourd-sb 必须已彻底删除（㉗）');
+    assert.doesNotMatch(clean, /\.sb-active/, '自绘显形类 .sb-active 必须已彻底删除（㉗）');
+    const jsCode = js.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const fn of ['paintInnerScrollbar', 'refreshInnerScrollbars', 'tickInnerScrollbars',
+        'dragInnerScrollbar', 'bindInnerDragHost', 'innerScrollbarHit', 'laneOffset']) {
+        assert.ok(!jsCode.includes(fn), '自绘滚条函数 ' + fn + ' 必须已彻底删除（㉗）');
+    }
 
     /* ===== D 组：内部滚动体优先（㉔ 合成窗不得抢滚轮）=====
        变异实测口径：把让位判定去掉 → 本函数必须抛。 */
@@ -310,20 +357,87 @@ test('★ B3 引导线仍在 16px，且小于卡体 margin 26px（线永远在�
 });
 
 /* ===== 三、自绘滚动条与全站规范同源（问题③）===== */
-test('★ C1 自绘 thumb 全部引用 --scrollbar-* 变量，不得再写独立几何常量', () => {
+test('★ C1 批次窗 thumb 全部引用 --scrollbar-* 变量，且伪元素即滑块本体（不得再画背景图）', () => {
     for (const c of COPIES) {
         const clean = stripComments(readRaw(path.join(c.dir, 'css', 'app.css')));
-        const body = ruleBody(clean, '.turn-batch-header.turn-batch-windowed::after {');
-        assert.ok(body, `${c.name}：自绘滚动条规则缺失`);
+        const body = rulesForPseudo(clean, '.turn-batch-header.turn-batch-windowed::after')[0];
+        assert.ok(body, `${c.name}：批次窗 thumb 规则缺失`);
         assert.match(body, /width:\s*var\(--scrollbar-size/, `${c.name}：轨道宽必须取 --scrollbar-size`);
         assert.match(body, /border-radius:\s*var\(--scrollbar-radius/, `${c.name}：圆角必须取 --scrollbar-radius（两端胶囊弧度）`);
-        assert.match(body, /border-left:\s*var\(--scrollbar-thumb-inset/, `${c.name}：左透明内衬必须取 --scrollbar-thumb-inset`);
-        assert.match(body, /border-right:\s*var\(--scrollbar-thumb-inset/, `${c.name}：右透明内衬同源`);
+        /* 【㉗ 2026-12-06】必须是四边 border 简写；只写左右两遍时上下无内衬 ⇒ 顶底硬切、圆角不成立 */
+        assert.match(body, /border:\s*var\(--scrollbar-thumb-inset,?\s*3px\)?\s*solid transparent/,
+            `${c.name}：thumb 必须用【四边】border 简写取 --scrollbar-thumb-inset`);
+        assert.doesNotMatch(body, /border-(left|right):\s*var\(--scrollbar-thumb-inset/,
+            `${c.name}：旧「只写左右两遍」内衬残留`);
         assert.match(body, /background-clip:\s*padding-box/, `${c.name}：必须 padding-box 才能让内衬收窄可见滑块`);
+        /* 【㉗ 根因锁】滑块不得再画成背景渐变图（background-clip 裁不到图 ⇒ 中段直角） */
+        assert.doesNotMatch(body, /linear-gradient/, `${c.name}：thumb 不得再画成背景渐变图`);
+        assert.doesNotMatch(body, /background-position|background-size/, `${c.name}：thumb 不得再用背景图定位/尺寸`);
+        assert.match(body, /height:\s*var\(--win-sb-thumb-h/, `${c.name}：伪元素高度必须是滑块高`);
+        assert.doesNotMatch(body, /height:\s*var\(--win-sb-h/, `${c.name}：伪元素不得再是整条轨道高度`);
+        assert.match(body, /top:\s*calc\([\s\S]*?--win-sb-top[\s\S]*?\+[\s\S]*?var\(--win-sb-thumb-y/,
+            `${c.name}：滑块位 = 轨道顶 + thumb 位移`);
+        assert.match(body, /background:\s*var\(--scrollbar-thumb/, `${c.name}：滑块色必须取 --scrollbar-thumb`);
         assert.doesNotMatch(body, /border-radius:\s*3px/, `${c.name}：旧 3px 直角残留`);
         assert.doesNotMatch(body, /width:\s*6px/, `${c.name}：旧独立 6px 轨道宽残留`);
         /* codereview 补：轨道右缘与原生同缘（旧 2px 会内缩，变异曾漏抓） */
         assert.match(body, /right:\s*0(?![\d.])/, `${c.name}：轨道右缘必须 right:0`);
+    }
+});
+
+/* 取出「选择器列表里任一项等于 cls::pseudo」的规则体。
+   这三条规则在 app.css 里是【逗号合并选择器】（三个卡体一条规则），
+   rulesFor 的精确整串匹配取不到，必须按逗号拆分逐项比对。 */
+function rulesForPseudo(cleanCss, pseudo) {
+    /* 自带块扫描（不依赖 parseRules 的 selector 归一化），取不到时把候选选择器
+       全部抛出来 —— 「规则确实存在却取不到」这类护栏自身问题必须一眼可定位，
+       不能只留一句「规则缺失」让人猜。 */
+    const out = [];
+    const blocks = cleanCss.match(/[^{}]+\{[^{}]*\}/g) || [];
+    for (const b of blocks) {
+        const i = b.indexOf('{');
+        const sel = b.slice(0, i).trim().replace(/\s+/g, ' ');
+        if (sel.split(',').some(s => s.trim() === pseudo)) out.push(b.slice(i + 1, b.lastIndexOf('}')));
+    }
+    if (!out.length) {
+        const cands = blocks
+            .map(b => b.slice(0, b.indexOf('{')).trim().replace(/\s+/g, ' '))
+            .filter(s => s.includes(pseudo.split('::-')[1] || pseudo));
+        throw new Error('rulesForPseudo 取不到 ' + pseudo + '；候选=' + JSON.stringify(cands.slice(0, 8))
+            + '；总块数=' + blocks.length);
+    }
+    return out;
+}
+
+/* 【㉗ 2026-12-06 用户拍板「不要自绘，直接用统一的那套滚动条」】 */
+test('★ C1b 过程卡体回原生统一滚动条：显式复述 theme.css 同组声明，自绘宿主类/函数零残留', () => {
+    for (const c of COPIES) {
+        const css = readRaw(path.join(c.dir, 'css', 'app.css'));
+        const clean = stripComments(css);
+        const js = norm(readRaw(path.join(c.dir, 'js', 'app-turn-display.js')));
+        const jsCode = js.replace(/\/\*[\s\S]*?\*\//g, '');
+        for (const cls of INNER_SCROLLER_SELECTORS) {
+            const scrollbarRule = rulesForPseudo(clean, cls + '::-webkit-scrollbar');
+            assert.ok(scrollbarRule.length, `${c.name} ${cls}：必须显式复述 ::-webkit-scrollbar（绕开 clip-path 合成层隔断）`);
+            assert.doesNotMatch(scrollbarRule.join('\n'), /display:\s*none/,
+                `${c.name} ${cls}：不得再隐藏浏览器滚动条（㉗ 已回原生）`);
+            assert.doesNotMatch(scrollbarRule.join('\n'), /width:\s*0\b/,
+                `${c.name} ${cls}：不得再把滚条宽度归零（㉗ 已回原生）`);
+            const thumbRule = rulesForPseudo(clean, cls + '::-webkit-scrollbar-thumb');
+            assert.ok(thumbRule.length, `${c.name} ${cls}：必须显式复述 ::-webkit-scrollbar-thumb`);
+            const tb = thumbRule.join('\n');
+            assert.match(tb, /background:\s*var\(--scrollbar-thumb\)/, `${c.name} ${cls}：thumb 色同源`);
+            assert.match(tb, /border-radius:\s*var\(--scrollbar-radius\)/, `${c.name} ${cls}：thumb 圆角同源`);
+            assert.match(tb, /border:\s*var\(--scrollbar-thumb-inset\)\s*solid transparent/,
+                `${c.name} ${cls}：thumb 四边内衬同源`);
+            assert.match(tb, /background-clip:\s*padding-box/, `${c.name} ${cls}：thumb 必须 padding-box`);
+        }
+        assert.doesNotMatch(clean, /\.gourd-sb/, `${c.name}：自绘宿主类 .gourd-sb 必须已彻底删除（㉗）`);
+        assert.doesNotMatch(clean, /\.sb-active/, `${c.name}：自绘显形类 .sb-active 必须已彻底删除（㉗）`);
+        for (const fn of ['paintInnerScrollbar', 'refreshInnerScrollbars', 'tickInnerScrollbars',
+            'dragInnerScrollbar', 'bindInnerDragHost', 'innerScrollbarHit', 'laneOffset']) {
+            assert.ok(!jsCode.includes(fn), `${c.name}：自绘滚条函数 ${fn} 必须已彻底删除（㉗）`);
+        }
     }
 });
 
@@ -485,18 +599,30 @@ const MUTATIONS = [
         to: '.msg-row.assistant .msg-bubble .tool-card .grep-hit { padding-left: 64px; }',
     },
     {
-        /* 【修复 2026-11-25】锚点必须是【自绘滚动条 ::after 规则】内唯一形态：
-           'border-radius: var(--scrollbar-radius, 8px);' 在 app.css 出现 2 次（第一处
-           是 webkit-scrollbar-thumb 规则）。旧实现 String.replace（单次替换）只改到
-           第一处 —— ::after 规则原样未动，护栏断言的是 ::after，变异体静默存活
-           （实测 not ok：变异体未被抓住）。锚点补上 preceding 'border-right:' 行后
-           全文唯一，replace 恰好命中 ::after 本体。 */
+        /* 【㉗ 2026-12-06 锚点重写】旧锚点是「border-right: …」两遍内衬写法，㉗ 改成四边
+           border 简写后该串已不存在（护栏会空转）。新锚点 = 四边内衬 + 自身圆角两行，
+           在 ::after 规则内全文唯一。变异体 = 退回旧「独立 3px 圆角」口径。 */
         name: '自绘滚动条退回独立 3px 圆角',
         file: 'css/app.css',
         /* 【2026-12 CI 修复】锚点行尾用 LF：仓库 blob 是 LF、Linux CI checkout 是 LF，
            旧写法写死 '\r\n' 在 CI 上永远匹配不上。沙箱副本读入时已归一成 LF。 */
-        from: "border-right: var(--scrollbar-thumb-inset, 3px) solid transparent;\n    border-radius: var(--scrollbar-radius, 8px);",
-        to: "border-right: var(--scrollbar-thumb-inset, 3px) solid transparent;\n    border-radius: 3px;",
+        from: "border: var(--scrollbar-thumb-inset, 3px) solid transparent;\n    border-radius: var(--scrollbar-radius, 8px);",
+        to: "border: var(--scrollbar-thumb-inset, 3px) solid transparent;\n    border-radius: 3px;",
+    },
+    {
+        /* 【㉗ 2026-12-06 新增变异】把 thumb 改回「轨道 + 背景渐变图」旧口径 ——
+           这正是「中段直角 / 只有一头有圆角」的根因，护栏必须判红。 */
+        name: '批次窗 thumb 退回「轨道 + 背景渐变图」',
+        file: 'css/app.css',
+        from: "    background: var(--scrollbar-thumb, rgba(150,152,158,.35));\n    background-clip: padding-box;",
+        to: "    background: linear-gradient(var(--scrollbar-thumb, rgba(150,152,158,.35)) 0 0) 0 var(--win-sb-thumb-y, 0px) / 100% var(--win-sb-thumb-h, 40px) no-repeat;\n    background-clip: padding-box;",
+    },
+    {
+        /* 【㉗ 2026-12-06 新增变异】把过程卡体的浏览器滚条重新隐藏（回 ㉖ 自绘口径） */
+        name: '过程卡体浏览器滚条重新被隐藏',
+        file: 'css/app.css',
+        from: '.agent-card-body::-webkit-scrollbar { width: var(--scrollbar-size); height: var(--scrollbar-size); }',
+        to: '.agent-card-body::-webkit-scrollbar { display: none; width: 0; height: 0; }',
     },
 ];
 

@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -353,6 +354,39 @@ impl CredentialVault {
         self.read().await.ok().and_then(|f| f.oauth.get(&key).cloned()).is_some()
     }
 
+    /// 本连接器**现在**是否有一条能用的凭据 —— 「连接器是否还需要用户授权」的唯一判据。
+    ///
+    /// [`Self::has_oauth`] / [`Self::get_static`] 只回答「键存在」。键存在不等于能用：
+    /// 一个 access_token 已过期的 OAuth 凭据，只要还带 refresh token，请求路径会在
+    /// 401 时自动续期并重试（`oauth::bearer_header_force_refresh`），用户**不需要**
+    /// 重新授权；凭据文件损坏、resource 与本连接器不匹配（RFC 8707，请求路径会
+    /// 直接丢弃它）则确实不能用。
+    ///
+    /// 【为什么必须只有这一个判据】`/auth/state` 的 `needsAuth` 与安装接口的
+    /// 「装完还没授权，不要把必然的 401 报成安装失败」过去各算一套（前者看可用性、
+    /// 后者看存在性）。同一份过期凭据会让安装时报红色「连接失败」，而状态接口说
+    /// 「需要授权」，两个端点自相矛盾（2026-12-08 codereview）。两处都调本方法。
+    ///
+    /// 判定：
+    /// * 静态 token：没有过期概念，存了即可用；
+    /// * OAuth：未过期（含 skew 窗口）**或**可静默续期（有 refresh token 且有 token
+    ///   端点），且 resource 与本连接器匹配；
+    /// * 凭据文件读不出来：按不可用处理（宁可让用户重新授权，也不要显示「已连接」却必然 401）。
+    pub async fn has_usable_credential(&self, server_url: &str) -> bool {
+        let key = oauth::credential_key(server_url);
+        let _g = self.lock.lock().await;
+        let Ok(file) = self.read().await else {
+            return false;
+        };
+        if file.static_tokens.get(&key).is_some() {
+            return true;
+        }
+        let Some(cred) = file.oauth.get(&key) else {
+            return false;
+        };
+        cred.matches_resource(server_url) && (cred.is_valid(oauth::Clock::system().now()) || cred.can_refresh())
+    }
+
     /// Clear every credential for one server (used by "disconnect"/logout).
     pub async fn clear_all(&self, server_url: &str) -> anyhow::Result<()> {
         let key = oauth::credential_key(server_url);
@@ -484,6 +518,24 @@ pub struct AuthStatus {
 struct Session {
     status: AuthStatus,
     handle: Option<tokio::task::JoinHandle<()>>,
+    /// 这一轮流程的代号；终态留档与观察者都按它配对（见 [`FlowOutcome`]）。
+    generation: u64,
+}
+
+/// 一次授权流程的终态留档。
+///
+/// 【为什么必须有它】`status()` 一旦读到终态就把会话从表里删掉，而前端正在用同一个
+/// 端点轮询——谁先轮到谁消费，另一个永远等不到 `done`。所以外部观察者**不能**靠
+/// `status()`，只能靠一份独立留档。
+///
+/// 【为什么不能靠猜凭据】早期实现用 `StoredCredentials::stored_at > baseline` 判
+/// 「新凭据落盘」，但 `with_tokens` 在**后台刷新**时同样覆写 `stored_at`（oauth.rs），
+/// 于是授权期间恰好发生一次刷新就会让观察者误判「授权已完成」并提前重连；更糟的是
+/// 用户重新授权后若仍拿到旧 token 会被误判成功。授权流程自己写的终态是唯一权威信号。
+#[derive(Debug, Clone, Copy)]
+struct FlowOutcome {
+    generation: u64,
+    ok: bool,
 }
 
 /// Owns in-flight authorization flows, keyed by connector name.
@@ -494,15 +546,76 @@ struct Session {
 pub struct AuthManager {
     sessions: Mutex<HashMap<String, Session>>,
     vault: CredentialVault,
+    /// 每次 `start` / `start_device` 自增，保证代号全局唯一。
+    generation: AtomicU64,
+    /// 每个连接器**最近一轮**流程的代号（`name` → 代号）。
+    ///
+    /// 不能让调用方读全局计数器来认领自己那一轮：连接器 A 的 `start` 返回后、读
+    /// 计数器之前，连接器 B 可能刚好启动一轮，A 就会认领到 B 的代号，然后一直等
+    /// 一个永远不会属于自己的终态。按名字记才不会串。
+    latest: Mutex<HashMap<String, u64>>,
+    /// 终态留档（`name` → 最近一轮的结果）。与 `sessions` 分开存，因为
+    /// `status()` 会删掉终态会话，而观察者不能依赖会话表。条目在同名的下一轮
+    /// 流程开始时被清掉，因此规模被连接器数量限制住，不会无限增长。
+    outcomes: Mutex<HashMap<String, FlowOutcome>>,
 }
 
 impl AuthManager {
     pub fn new(vault: CredentialVault) -> Self {
-        Self { sessions: Mutex::new(HashMap::new()), vault }
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            vault,
+            generation: AtomicU64::new(0),
+            latest: Mutex::new(HashMap::new()),
+            outcomes: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn vault(&self) -> &CredentialVault {
         &self.vault
+    }
+
+    /// 该连接器最近一轮流程的代号。调用方在 `start` / `start_device` 成功**之后**
+    /// 读取它，就拿到了自己那一轮的代号（按名字取，不会被别的连接器串走）。
+    pub async fn generation_of(&self, name: &str) -> Option<u64> {
+        self.latest.lock().await.get(name).copied()
+    }
+
+    /// 本轮流程的终态：`Some(true)` = 换到凭据并已落盘，`Some(false)` = 失败或被
+    /// 取消，`None` = 还没结束（或这一轮已被同名的新流程顶掉）。
+    ///
+    /// 刻意**不消费**留档：观察者拿到 `true` 后还要读凭据库，万一那一刻读文件
+    /// 失败也不能把唯一的一次信号丢掉。清理交给下一轮 `start`。
+    pub async fn outcome_of(&self, name: &str, generation: u64) -> Option<bool> {
+        let outcomes = self.outcomes.lock().await;
+        outcomes.get(name).filter(|o| o.generation == generation).map(|o| o.ok)
+    }
+
+    /// 启动一轮新流程：领一个新代号，并清掉同名的旧留档（否则上一轮的 `true`
+    /// 会被本轮观察者误认成自己的成功）。
+    async fn begin_flow(&self, name: &str) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut latest = self.latest.lock().await;
+        latest.insert(name.to_string(), generation);
+        drop(latest);
+        self.outcomes.lock().await.remove(name);
+        generation
+    }
+
+    /// 领完代号后、后台任务 spawn 之前失败（PRM / metadata 拉取失败、动态注册失败、
+    /// 端口绑定失败……）时调用：把 `latest[name]` 里的孤儿代号撤掉。
+    ///
+    /// 不撤的话 `latest[name]` 会指向一轮从未真正启动的流程。目前无害（失败路径不 spawn
+    /// 观察者，`finish` 也不会被调用），但「最近一轮流程」的语义就不干净了，而且一旦
+    /// 以后有人在失败路径上 spawn 观察者，它就会等一个永远不会来的终态。
+    ///
+    /// 只在 `latest[name]` 仍等于这一代时撤：期间若有同名新流程 `begin_flow`，
+    /// 它已经写进了自己的代号，不能被这里抹掉。
+    async fn abandon_flow(&self, name: &str, generation: u64) {
+        let mut latest = self.latest.lock().await;
+        if latest.get(name).copied() == Some(generation) {
+            latest.remove(name);
+        }
     }
 
     /// The overall browser-callback budget for a connector, in seconds.
@@ -533,7 +646,31 @@ impl AuthManager {
 
         // Abort a previous attempt for the same connector first.
         self.abort(name).await;
+        // 领本轮代号（同时清掉同名旧留档）。必须在后台任务 spawn 之前领完。
+        let generation = self.begin_flow(name).await;
 
+        // 领完代号之后的任何失败都要把孤儿代号撤掉（见 `abandon_flow`）。
+        let result = self
+            .start_flow(name, config, &server_url, spec, generation)
+            .await;
+        if result.is_err() {
+            self.abandon_flow(name, generation).await;
+        }
+        result
+    }
+
+    /// [`Self::start`] 领完代号之后的主体。拆出来是为了让调用方用**一个** `Result`
+    /// 统一处理「领号后失败 → 撤孤儿代号」，不必在 8 个 `?` 上各包一层。
+    async fn start_flow(
+        self: &Arc<Self>,
+        name: &str,
+        config: &McpServerConfig,
+        server_url: &str,
+        spec: &AuthSpec,
+        generation: u64,
+    ) -> anyhow::Result<String> {
+        // 调用方已 trim 并校验过非空；这里只是把 `&str` 变成 owned 以便 move 进任务。
+        let server_url = server_url.to_string();
         let client = oauth::OAuthClient::new(config)?;
         let challenge = oauth::classify_401(None);
         let resource = oauth::resource_indicator(&server_url).unwrap_or_else(|| server_url.clone());
@@ -627,11 +764,11 @@ impl AuthManager {
                 },
             )
             .await;
-            mgr.finish(&name_owned, outcome).await;
+            mgr.finish(&name_owned, generation, outcome).await;
         });
 
         let mut sessions = self.sessions.lock().await;
-        sessions.insert(name.to_string(), Session { status, handle: Some(handle) });
+        sessions.insert(name.to_string(), Session { status, handle: Some(handle), generation });
         Ok(authorization_url)
     }
 
@@ -659,7 +796,31 @@ impl AuthManager {
             anyhow::bail!("this connector has no URL; Device Flow authorization only applies to HTTP-family MCP servers");
         }
         self.abort(name).await;
+        // 领本轮代号（同时清掉同名旧留档）。
+        let generation = self.begin_flow(name).await;
 
+        // 领完代号之后的任何失败都要把孤儿代号撤掉（见 `abandon_flow`）。
+        let result = self
+            .start_device_flow(name, config, &server_url, spec, transient_budget, generation)
+            .await;
+        if result.is_err() {
+            self.abandon_flow(name, generation).await;
+        }
+        result
+    }
+
+    /// [`Self::start_device`] 领完代号之后的主体（拆分理由同 `start_flow`）。
+    async fn start_device_flow(
+        self: &Arc<Self>,
+        name: &str,
+        config: &McpServerConfig,
+        server_url: &str,
+        spec: &AuthSpec,
+        transient_budget: u32,
+        generation: u64,
+    ) -> anyhow::Result<AuthStatus> {
+        // 调用方已 trim 并校验过非空；这里只是把 `&str` 变成 owned 以便 move 进任务。
+        let server_url = server_url.to_string();
         let client = oauth::OAuthClient::new(config)?;
         let challenge = oauth::classify_401(None);
         let resource = oauth::resource_indicator(&server_url).unwrap_or_else(|| server_url.clone());
@@ -749,11 +910,11 @@ impl AuthManager {
                 &client, &token_endpoint, &registration, &device,
                 &server_url, &issuer, &meta, store.as_ref(), poll_base, transient_budget,
             ).await;
-            mgr.finish(&name_owned, outcome).await;
+            mgr.finish(&name_owned, generation, outcome).await;
         });
 
         let mut sessions = self.sessions.lock().await;
-        sessions.insert(name.to_string(), Session { status: status.clone(), handle: Some(handle) });
+        sessions.insert(name.to_string(), Session { status: status.clone(), handle: Some(handle), generation });
         Ok(status)
     }
 
@@ -771,38 +932,91 @@ impl AuthManager {
 
     /// Cancel an in-flight flow. Aborting the task drops `RedirectListener`,
     /// which closes the loopback socket immediately.
+    ///
+    /// 还必须同步留一条失败终态：`handle.abort()` 直接丢弃任务 future，任务体里的
+    /// `mgr.finish(..)` **永远不会执行**，留档表里仍是 `None`。外部观察者（授权后自动
+    /// 重连的协程）只能等到自己的超时才退出——用户已经点了「取消」，后台却还在
+    /// 空转。取消是流程的终态之一，和成功/失败一样要留档。
     pub async fn cancel(&self, name: &str) -> bool {
         let mut sessions = self.sessions.lock().await;
         let Some(mut s) = sessions.remove(name) else { return false };
         if let Some(h) = s.handle.take() {
             h.abort();
         }
-        s.status.phase = AuthPhase::Cancelled;
+        let generation = s.generation;
+        // 释放会话锁再取留档锁：与 `begin_flow` / `finish` 保持同一把锁顺序
+        // （sessions → latest/outcomes），避免交叉持锁。
+        drop(sessions);
+        self.outcomes
+            .lock()
+            .await
+            .insert(name.to_string(), FlowOutcome { generation, ok: false });
         true
     }
 
+    /// `start` / `start_device` 开新流程前顶掉同名的旧流程。
+    ///
+    /// 与 `cancel` 同理：旧任务的 future 被直接丢弃，其 `finish` 永远不会执行，所以
+    /// 旧一轮的代号也要留一条失败终态——否则旧流程的观察者要空转到自己的超时。
+    /// 注意：随后的 `begin_flow` 会清掉同名留档再写新代号，因此这条留档的寿命极短，
+    /// 但它正好覆盖「旧观察者已读到 `None`、新流程尚未 `begin_flow`」之间的窗口。
     async fn abort(&self, name: &str) {
         let mut sessions = self.sessions.lock().await;
         if let Some(mut s) = sessions.remove(name) {
             if let Some(h) = s.handle.take() { h.abort(); }
+            let generation = s.generation;
+            // 与 `cancel` 保持同一把锁顺序（sessions → outcomes）。
+            drop(sessions);
+            self.outcomes
+                .lock()
+                .await
+                .insert(name.to_string(), FlowOutcome { generation, ok: false });
         }
     }
 
-    async fn finish(&self, name: &str, outcome: Result<(), String>) {
-        let mut sessions = self.sessions.lock().await;
-        // A cancelled session was already removed; do not resurrect it.
-        let Some(s) = sessions.get_mut(name) else { return };
-        match outcome {
-            Ok(()) => {
-                s.status.phase = AuthPhase::Done;
-                s.status.error = None;
-            }
-            Err(reason) => {
-                s.status.phase = AuthPhase::Failed;
-                s.status.error = Some(reason);
+    /// 写终态：会话表（供 `status()` 给前端）与留档表（供外部观察者）各写一份。
+    ///
+    /// 两条守卫：
+    /// * 会话表里没有这一代会话 = 它被 `cancel` 掉了，此时**不能**复活会话（前端可能
+    ///   已读到 Cancelled）；
+    /// * 这一代已不是该连接器的最新一代 = 它被同名的新流程顶掉了，此时**既不能**改新
+    ///   会话的阶段，**也不能**留档 —— 旧流程的凭据可能已被新流程覆盖，让旧观察者
+    ///   拿它去重连就是拿一份正在被替换的凭据去连；更糟的是新流程随后失败时，用户会
+    ///   看到「授权成功但连不上」。
+    async fn finish(&self, name: &str, generation: u64, outcome: Result<(), String>) {
+        let is_latest = self.latest.lock().await.get(name).copied() == Some(generation);
+        if !is_latest {
+            tracing::debug!(
+                server = %name,
+                generation,
+                "授权流程已被同名的新流程取代，丢弃其终态（不得改新会话，也不得留档）"
+            );
+            return;
+        }
+        let ok = outcome.is_ok();
+        {
+            let mut sessions = self.sessions.lock().await;
+            // A cancelled session was already removed; do not resurrect it.
+            if let Some(s) = sessions.get_mut(name) {
+                if s.generation == generation {
+                    match outcome {
+                        Ok(()) => {
+                            s.status.phase = AuthPhase::Done;
+                            s.status.error = None;
+                        }
+                        Err(reason) => {
+                            s.status.phase = AuthPhase::Failed;
+                            s.status.error = Some(reason);
+                        }
+                    }
+                    s.handle = None;
+                }
             }
         }
-        s.handle = None;
+        self.outcomes
+            .lock()
+            .await
+            .insert(name.to_string(), FlowOutcome { generation, ok });
     }
 }
 
@@ -1299,6 +1513,8 @@ mod tests {
         // 读路径降级为「无凭据」，不 panic；这是可接受的，因为不写就不会丢数据。
         assert!(vault.get_static("https://b.example/mcp").await.is_none());
         assert!(!vault.has_oauth("https://a.example/mcp").await);
+        // 「可用」判据同样 fail-closed：损坏文件不得让任何连接器显示「已连接」。
+        assert!(!vault.has_usable_credential("https://b.example/mcp").await);
 
         // 关键：此时用户给「第 4 个」连接器填 token，写入必须失败，
         // 而不是拿一个空 vault 当基础把 A/B/C 全部覆写掉。
@@ -1407,5 +1623,276 @@ mod tests {
         let rm = body.find("remove_file(&self.path)");
         assert!(rm.is_none(), "write() 不得先删除目标文件：那会在 remove 与 rename 之间崩溃时丢掉整个凭据文件");
         assert!(body.contains("tokio::fs::rename(&tmp, &self.path)"), "必须用 rename 原子安装");
+    }
+
+    /// 「可用凭据」是 `/auth/state.needsAuth` 与安装接口「待授权」的**唯一**判据，
+    /// 必须把「access_token 已过期但能静默续期」算作可用 —— 这是 OAuth 常态，
+    /// 请求路径会在 401 时自动刷新，用户不需要重授权。只看 `is_valid` 会把
+    /// 这类凭据报成「需要授权」（2026-12-08 codereview：与「已登录却报需要授权」同类）。
+    #[tokio::test]
+    async fn has_usable_credential_counts_refreshable_expired_tokens_as_usable() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-usable-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let url = "https://a.example/mcp";
+        let mk = |refresh: &str, expires_at: i64, resource: &str| serde_json::json!({
+            "access_token": "AT", "refresh_token": refresh, "token_type": "Bearer", "stored_at": 0,
+            "resource": resource, "authorization_server": "https://as.a.example",
+            "endpoints": { "token_endpoint": "https://as.a.example/token", "authorization_endpoint": "",
+                           "registration_endpoint": null, "issuer": "https://as.a.example" },
+            "client": { "client_id": "c", "client_secret": null, "token_endpoint_auth_method": "none",
+                        "redirect_uris": [], "registration_access_token": null, "registration_client_uri": null,
+                        "scope": [], "source": "registered" },
+            "capabilities": {}, "expires_at": expires_at
+        });
+        let path = dir.join("mcp-credentials.json");
+        let vault = CredentialVault::new(path.clone());
+
+        // 1) 没有凭据。
+        assert!(!vault.has_usable_credential(url).await);
+
+        // 2) 已过期 + 有 refresh token + token 端点 ⇒ 可用（会被自动续期）。
+        let expired_refreshable = serde_json::json!({ "oauth": { url: mk("RT", 1_000, url) }, "static_tokens": {} });
+        tokio::fs::write(&path, expired_refreshable.to_string()).await.unwrap();
+        assert!(vault.has_usable_credential(url).await, "过期但可续期的凭据不得要求用户重授权");
+
+        // 3) 已过期 + 无 refresh token ⇒ 不可用（真的需要重新授权）。
+        let expired_dead = serde_json::json!({ "oauth": { url: mk("", 1_000, url) }, "static_tokens": {} });
+        tokio::fs::write(&path, expired_dead.to_string()).await.unwrap();
+        assert!(!vault.has_usable_credential(url).await, "过期且不可续期必须判需要授权");
+
+        // 4) resource 不匹配（为别的服务器签发的 token）⇒ 不可用，即便未过期。
+        let wrong_resource = serde_json::json!({ "oauth": { url: mk("RT", 9_999_999_999, "https://other.example/mcp") },
+                                                   "static_tokens": {} });
+        tokio::fs::write(&path, wrong_resource.to_string()).await.unwrap();
+        assert!(!vault.has_usable_credential(url).await, "resource 不匹配的凭据请求路径会直接丢弃，不得显示已连接");
+
+        // 5) 静态 token：存了即可用。
+        tokio::fs::write(&path, "{}").await.unwrap();
+        vault
+            .set_static(url, StaticToken { value: "t".into(), header: "Authorization".into(), prefix: "Bearer ".into(), stored_at: 1 })
+            .await
+            .unwrap();
+        assert!(vault.has_usable_credential(url).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 授权流程的终态必须**独立留档**，且按代号配对。
+    ///
+    /// 三个必须同时成立、缺一不可的性质（2026-12-08 codereview）：
+    /// 1. 终态与 `sessions` 分开存 —— `status()` 读到终态就删会话，观察者靠会话表会永远等不到；
+    /// 2. 代号按**名字**取 —— 用全局计数器会被并发的另一个连接器串走；
+    /// 3. 旧留档在新流程开始时必须清掉 —— 否则上一轮的 `true` 会被本轮误认成自己的成功。
+    #[tokio::test]
+    async fn flow_outcome_is_recorded_separately_and_paired_by_generation() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-outcome-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json")));
+
+        // 没启动过任何流程：既没有代号也没有终态。
+        assert_eq!(mgr.generation_of("a").await, None);
+        assert_eq!(mgr.outcome_of("a", 1).await, None);
+
+        // 第一轮：领代号（清旧留档）+ 写成功终态。
+        let g1 = mgr.begin_flow("a").await;
+        assert_eq!(mgr.generation_of("a").await, Some(g1));
+        assert_eq!(mgr.outcome_of("a", g1).await, None, "流程未结束前不得有终态");
+        mgr.finish("a", g1, Ok(())).await;
+        assert_eq!(mgr.outcome_of("a", g1).await, Some(true), "授权成功必须留档 true");
+
+        // 第二轮：新流程开始时旧留档必须作废，否则观察者会把上一轮的 true 当成自己的。
+        let g2 = mgr.begin_flow("a").await;
+        assert_ne!(g1, g2, "代号必须递增");
+        assert_eq!(mgr.outcome_of("a", g1).await, None, "上一轮的终态不得被本轮认领");
+        assert_eq!(mgr.outcome_of("a", g2).await, None);
+        mgr.finish("a", g2, Err("denied".into())).await;
+        assert_eq!(
+            mgr.outcome_of("a", g2).await,
+            Some(false),
+            "授权失败必须留档 false，观察者要能立刻放弃而不是等到超时"
+        );
+
+        // 代号按名字隔离：另一个连接器启动不会改掉 a 的代号。
+        let g3 = mgr.begin_flow("b").await;
+        assert_eq!(mgr.generation_of("a").await, Some(g2), "别的连接器启动不得串走 a 的代号");
+        assert_eq!(mgr.generation_of("b").await, Some(g3));
+        assert_eq!(mgr.outcome_of("a", g2).await, Some(false), "a 的终态不得因 b 启动而丢失");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失败/被取消的流程即使会话已被移除，也必须留下 `false` 留档。
+    ///
+    /// 会话表里没有这一代会话 = 它被 `cancel` / 同名新流程顶掉了。此时**不能**复活会话
+    /// （前端可能已经读到 Cancelled），但留档仍要写，否则观察者分不清「授权失败」和
+    /// 「还没结束」，会一直空转到超时。
+    #[tokio::test]
+    async fn finish_records_failure_even_when_the_session_is_gone() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-finish-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json")));
+
+        let g = mgr.begin_flow("gone").await;
+        // 不往 sessions 里插任何东西，直接写终态（模拟 cancel 之后任务仍在收尾）。
+        mgr.finish("gone", g, Err("aborted".into())).await;
+        assert_eq!(mgr.outcome_of("gone", g).await, Some(false), "会话已消失也必须留档 false");
+        assert!(
+            mgr.status("gone").await.is_none(),
+            "会话已被取消时 finish 不得把会话复活出来"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧任务的终态不得污染同名的新流程。
+    ///
+    /// 场景：用户点了授权，浏览器还没回来就又点了一次 —— 新流程接管同名会话。若旧任务
+    /// 收尾时仍写 `Done`，前端会把新流程误报成已完成。
+    #[tokio::test]
+    async fn stale_finish_does_not_overwrite_a_newer_flow() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-stale-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json")));
+
+        let old = mgr.begin_flow("x").await;
+        let new = mgr.begin_flow("x").await;
+
+        // 新流程已接管同名会话。
+        {
+            let mut sessions = mgr.sessions.lock().await;
+            sessions.insert(
+                "x".to_string(),
+                Session {
+                    status: AuthStatus {
+                        phase: AuthPhase::WaitingForBrowser,
+                        authorization_url: Some("https://as.example/authorize".into()),
+                        error: None,
+                        user_code: None,
+                        verification_uri: None,
+                        expires_in: None,
+                        name: "x".into(),
+                        started_at: 0,
+                    },
+                    handle: None,
+                    generation: new,
+                },
+            );
+        }
+
+        // 旧任务收尾：不得改新会话的阶段，也不得留下会被新观察者认领的终态。
+        mgr.finish("x", old, Ok(())).await;
+        let status = mgr.status("x").await.expect("新会话必须还在");
+        assert_eq!(status.phase, AuthPhase::WaitingForBrowser, "旧任务不得把新流程打成 Done");
+        assert_eq!(mgr.outcome_of("x", old).await, None, "旧终态不得被新流程的观察者认领");
+        assert_eq!(mgr.outcome_of("x", new).await, None, "新流程尚未结束");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cancel()` 必须同步留一条失败终态。
+    ///
+    /// 【为什么】`handle.abort()` 直接丢弃任务 future，任务体里的 `mgr.finish(..)` 永远
+    /// 不会执行，留档表里仍是 `None`。授权后自动重连的观察者只能等到自己的超时才退出
+    /// —— 用户已经点了「取消」，后台却还在空转几分钟。上一条测试
+    /// `finish_records_failure_even_when_the_session_is_gone` 测的是「会话消失但 finish
+    /// 仍被调用」，与真实的 `cancel()` 路径不是一回事。
+    #[tokio::test]
+    async fn cancel_records_a_failed_outcome_without_waiting_for_the_task() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-cancel-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json")));
+
+        let g = mgr.begin_flow("c").await;
+        {
+            let mut sessions = mgr.sessions.lock().await;
+            sessions.insert(
+                "c".to_string(),
+                Session {
+                    status: AuthStatus {
+                        phase: AuthPhase::WaitingForBrowser,
+                        authorization_url: Some("https://as.example/authorize".into()),
+                        error: None,
+                        user_code: None,
+                        verification_uri: None,
+                        expires_in: None,
+                        name: "c".into(),
+                        started_at: 0,
+                    },
+                    // 一个永不结束的任务，模拟正在等浏览器回调的流程。
+                    handle: Some(tokio::spawn(std::future::pending::<()>())),
+                    generation: g,
+                },
+            );
+        }
+
+        assert!(mgr.cancel("c").await, "有在途流程时 cancel 必须返回 true");
+        assert_eq!(
+            mgr.outcome_of("c", g).await,
+            Some(false),
+            "cancel 后观察者必须能立刻读到失败终态，而不是等到超时"
+        );
+        assert!(mgr.status("c").await.is_none(), "会话必须已被移除");
+        // 留档按代号配对：不是这一代的代号读不到。
+        assert_eq!(mgr.outcome_of("c", g + 1).await, None);
+
+        // 没有在途流程时 cancel 返回 false，且不得凭空写留档。
+        assert!(!mgr.cancel("missing").await);
+        assert_eq!(mgr.outcome_of("missing", 0).await, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 领完代号后、后台任务 spawn 之前失败（PRM 拉取失败等），孤儿代号必须撤掉。
+    ///
+    /// 否则 `latest[name]` 会指向一轮从未真正启动的流程：`generation_of` 对外报一个
+    /// 「在途流程」的假象；一旦以后有人在失败路径上 spawn 观察者，它会等一个永远
+    /// 不会来的终态。
+    #[tokio::test]
+    async fn abandon_flow_removes_the_orphan_generation_only_if_it_is_still_latest() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-abandon-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json")));
+
+        let g = mgr.begin_flow("a").await;
+        assert_eq!(mgr.generation_of("a").await, Some(g));
+        mgr.abandon_flow("a", g).await;
+        assert_eq!(mgr.generation_of("a").await, None, "孤儿代号必须被撤掉");
+
+        // 同名新流程已经接管：旧流程的回滚不得抹掉新代号。
+        let g_old = mgr.begin_flow("b").await;
+        let g_new = mgr.begin_flow("b").await;
+        assert_ne!(g_old, g_new);
+        mgr.abandon_flow("b", g_old).await;
+        assert_eq!(mgr.generation_of("b").await, Some(g_new), "不得抹掉更新一代的代号");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端钉住「领号后失败 → 撤孤儿代号」的接线：`start` 在 PRM 拉取阶段失败
+    /// （用一个无法解析的主机名），返回 Err 之后 `generation_of` 必须是 `None`。
+    ///
+    /// 上一条测试只测了 `abandon_flow` 本身；这条测的是 `start` **真的调了它**。
+    #[tokio::test]
+    async fn start_rolls_back_the_generation_when_discovery_fails() {
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-startfail-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = std::sync::Arc::new(AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json"))));
+
+        let mut config = McpServerConfig::default();
+        // `.invalid` 是 RFC 2606 保留的顶级域，保证解析失败，不依赖外网。
+        config.url = "https://connector.invalid/mcp".into();
+        config.auth_type = "oauth".into();
+        let spec = AuthSpec::from_config(&config);
+
+        let err = mgr.start("rollback", &config, &spec).await.expect_err("无效主机必须失败");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            mgr.generation_of("rollback").await,
+            None,
+            "start 领号后失败必须撤掉孤儿代号，不得留下「在途流程」的假象"
+        );
+        assert_eq!(mgr.outcome_of("rollback", 1).await, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

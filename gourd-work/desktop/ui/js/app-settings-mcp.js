@@ -499,7 +499,17 @@
         if (!isRemote) $('#mcpAuthType').val('none');
     }
 
-    // ==================== MCP 管理 ====================
+    // ==================== 连接器管理（MCP 服务 + 厂商 CLI）====================
+
+    /** CLI 形态连接器缓存（来自 /web/settings/mcp/cli/list）。
+     *
+     * 2026-12-07 用户报障：「连接器不仅仅是 MCP，连接器代表着 MCP、CLI 等等」。
+     * 旧实现这个「已安装」页只拉 `/mcp/servers`（settings.json 的 mcpServers），
+     * 而企微/钉钉/飞书这类厂商 CLI **根本不落 settings.json**（授权态写在
+     * ~/.gwork/connector-cli/<id>/state.json，能力以 SKILL.md 发布），于是用户
+     * 在最常看的「已安装」页完全看不到它们 —— 只能回市场看徽标，误以为没装上。
+     * 这里把两路合并渲染：MCP 卡片沿用原交互，CLI 卡片只读 + 断开入口。 */
+    var cliCachedList = [];
 
     function loadMcpList() {
         $mcpToolsView.hide();
@@ -508,8 +518,15 @@
         $.get('/web/settings/mcp/servers', function (resp) {
             if (resp.code === 200 && resp.data) {
                 mcpCachedList = resp.data;
-                renderMcpList(resp.data);
             }
+            /* CLI 列表独立拉取：它失败绝不能连带 MCP 列表不渲染（否则一个端点
+             * 抖动整页空白）。CLI 端点缺失（老内核）时静默按「无 CLI」处理。 */
+            $.get('/web/settings/mcp/cli/list', function (cresp) {
+                cliCachedList = (cresp && cresp.code === 200 && cresp.data && Array.isArray(cresp.data.connectors))
+                    ? cresp.data.connectors : [];
+            }).always(function () {
+                renderMcpList(mcpCachedList);
+            });
         }).fail(function () { console.error('[Settings] Failed to load MCP servers'); });
     }
 
@@ -543,7 +560,16 @@
     function renderMcpList(list) {
         var html = '';
         var tWorkspace = GourdI18n.t('settings.general.scope_workspace');
-        if (!list || list.length === 0) {
+        /* 只渲染**已授权**的 CLI 连接器：未授权/安装中/失败的条目不是「已安装」，
+         * 混进来会让用户以为装好了。phase/error 只在卡片描述里透出，供排障。
+         *
+         * ⚠ 用 typeof 守卫而不是直接读模块变量：`mcp-installed-card-parity.test.js`
+         * 会用 node:vm 只抽取 renderMcpList / mcpCardIconHtml / mcpIconSrc 三个函数
+         * 源码来真跑（不加载整个模块），模块级 `var cliCachedList` 在那个沙箱里
+         * 不存在，直接读会 ReferenceError 把整条契约打红。 */
+        var cliSrc = (typeof cliCachedList !== 'undefined' && cliCachedList) ? cliCachedList : [];
+        var cliItems = cliSrc.filter(function (c) { return c && c.authorized; });
+        if ((!list || list.length === 0) && cliItems.length === 0) {
             html = '<div class="mcp-empty-state">'
                 + '<div class="mcp-empty-icon"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg></div>'
                 + '<div class="mcp-empty-title">' + GourdI18n.t('settings.mcp.empty') + '</div>'
@@ -556,7 +582,7 @@
              * iconUrl / description，见 mcp_market_api::attach_catalog_meta）；
              * 手动添加/导入的条目没有元数据，回退目录名 + 首字母底 + 地址行。
              * data-name 仍是真实目录名：编辑/删除/开关/工具面板全部按它定位。 */
-            list.forEach(function (item) {
+            (list || []).forEach(function (item) {
                 var name = item.name || '';
                 var type = item.type || 'stdio';
                 var displayName = item.displayName || name;
@@ -583,11 +609,39 @@
                     + '<button type="button" class="skill-toggle mcp-toggle' + (enabled ? ' on' : '') + '" data-name="' + escapeAttr(name) + '" data-enabled="' + (enabled ? '1' : '0') + '" title="' + escapeAttr(enabled ? GourdI18n.t('settings.loop.disable') : GourdI18n.t('settings.loop.enable')) + '" aria-pressed="' + (enabled ? 'true' : 'false') + '"></button>'
                     + '</div></div>';
             });
+            /* CLI 形态连接器卡（只读 + 断开入口）。
+             *
+             * ⚠ CLI 卡**不挂** .mcp-installed-card 的点击行为与编辑/删除/开关：
+             *   - 编辑/开关走 /mcp/servers/*（settings.json），CLI 不在其中，点了必 404；
+             *   - 工具面板走 /mcp/servers/tools，CLI 能力以 SKILL.md 发布、无工具列表；
+             *   - 唯一可操作项是「断开连接」（复用市场同款 /mcp/cli/disconnect）。
+             * 用 .mcp-cli-installed-card 独立类名，确保上面委托里的
+             * '.mcp-installed-card' 选择器一条都命中不到它。 */
+            cliItems.forEach(function (c) {
+                var cid = c.id || '';
+                var cname = c.chinese_name || c.name || cid;
+                var cdesc = c.description || '';
+                html += '<div class="skill-card skill-card-installed mcp-cli-installed-card" data-cli-id="' + escapeAttr(cid) + '">'
+                    + mcpCardIconHtml(c.logo_url || '', cname)
+                    + '<div class="skill-card-body">'
+                    + '<div class="skill-card-title"><span class="skill-card-name" title="' + escapeAttr(cname) + '">' + escapeHtml(cname) + '</span>'
+                    + '<span class="skill-installed-badge mcp-type-badge mcp-kind-badge-cli">CLI</span>'
+                    + (c.phase && c.phase !== 'done' ? '<span class="settings-scope-badge">' + escapeHtml(c.phase) + '</span>' : '')
+                    + '</div>'
+                    + '<div class="skill-card-desc" title="' + escapeAttr(cdesc) + '">' + escapeHtml(cdesc) + '</div>'
+                    + '</div>'
+                    + '<div class="skill-card-side mcp-card-side">'
+                    + '<button type="button" class="skill-uninstall-btn mcp-action-btn delete mcp-cli-disconnect-btn" data-cli-id="' + escapeAttr(cid) + '" title="' + escapeAttr(GourdI18n.t('settings.mcp.market.cli_disconnect', '断开连接')) + '">'
+                    + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+                    + '</button>'
+                    + '</div></div>';
+            });
         }
         $mcpServerList.html(html);
-        /* 连接器「已安装」二级导航徽标：列表每次重绘即上报真实数量。 */
+        /* 连接器「已安装」二级导航徽标：MCP + CLI 的真实总数（只报 MCP 会让
+         * 只装了 CLI 的用户看到「0」，误以为没装上）。 */
         if (typeof window._skillsReportMcpCount === 'function') {
-            window._skillsReportMcpCount(list ? list.length : 0);
+            window._skillsReportMcpCount((list ? list.length : 0) + cliItems.length);
         }
     }
 
@@ -602,6 +656,35 @@
             e.stopPropagation();
             var $card = $(this).closest('.mcp-installed-card');
             mcpConfirmRemoveServer($(this).attr('data-name'), $card.find('.skill-card-name').text());
+        })
+        .on('click', '.mcp-cli-disconnect-btn', function (e) {
+            e.stopPropagation();
+            var cid = $(this).attr('data-cli-id');
+            if (!cid) return;
+            var $btn = $(this);
+            if ($btn.prop('disabled')) return;
+            /* 断开即删除 ~/.gwork/connector-cli/<id>/state.json 的授权态：必须二次确认。
+             * 失败不重绘（保持原状）并解锁，让用户能重试。
+             * ⚠ disabled 只能在**确认回调内部**置位：用户点「取消」时 layConfirm
+             * 不进回调，在外面置位会让该按钮从此永久点不动（2026-12-08 codereview）。 */
+            layConfirm(GourdI18n.t('settings.mcp.market.cli_disconnect') + '：' + cid + '？', function () {
+                $btn.prop('disabled', true);
+                $.ajax({
+                    url: '/web/settings/mcp/cli/disconnect',
+                    method: 'POST',
+                    data: JSON.stringify({ id: cid }),
+                    contentType: 'application/json',
+                    dataType: 'json'
+                }).done(function (resp) {
+                    if (resp && resp.code === 200) { showToast(GourdI18n.t('settings.loop.updated'), 'info'); }
+                    else { showToast((resp && resp.message) || GourdI18n.t('settings.loop.operation_failed'), 'error'); }
+                }).fail(function () {
+                    showToast(GourdI18n.t('settings.network_error'), 'error');
+                }).always(function () {
+                    $btn.prop('disabled', false);
+                    loadMcpList();
+                });
+            });
         })
         .on('click', '.mcp-installed-card', function (e) {
             if ($(e.target).closest('.skill-card-side').length) return;
@@ -857,7 +940,10 @@
     function mcpConfirmRemoveServer(name, shownName) {
         if (!name) return;
         var label = shownName || name;
-        layConfirm(GourdI18n.t('settings.confirm_delete') + ' MCP ' + GourdI18n.t('settings.mcp.title') + ' "' + label + '"？', function () {
+        // ⚠ 不能在 t('settings.mcp.title') 前再拼裸 ' MCP '：title 已改口为「连接器」
+        // （2026-12-07 用户明令连接器 ≠ MCP），再拼就渲染成「MCP 连接器」甚至旧文案下
+        // 的「MCP MCP 服务器」。这里与 LSP / OpenAPI 两处保持同款拼接（无裸协议名）。
+        layConfirm(GourdI18n.t('settings.confirm_delete') + GourdI18n.t('settings.mcp.title') + ' "' + label + '"？', function () {
             mcpRemoveServer(name);
         });
     }
@@ -1083,12 +1169,15 @@
         var dialogHtml = '<div class="import-overlay" id="importPreviewOverlay">'
             + '<div class="import-dialog">'
             + '<div class="import-dialog-header">'
-            + '<span class="import-dialog-title">' + tImport + ' MCP ' + GourdI18n.t('settings.mcp.title') + GourdI18n.t('settings.mcp.import_beta') + '</span>'
+            // ⚠ 导入功能只吃 mcpServers JSON（见 settings.mcp.json_format_hint），
+            // 这里**必须**保留「MCP」字样 —— 改口成「连接器」会误导用户以为能导入
+            // 厂商 CLI。裸 ' MCP ' + title 的拼法已随 title 改口作废（会拼出「MCP 连接器」）。
+            + '<span class="import-dialog-title">' + tImport + ' MCP ' + GourdI18n.t('settings.mcp.import_title_suffix', '服务器配置') + GourdI18n.t('settings.mcp.import_beta') + '</span>'
             + '<button class="import-dialog-close" id="importPreviewClose">&times;</button>'
             + '</div>'
             + '<div class="import-dialog-body">'
             + '<div class="import-summary">'
-            + GourdI18n.t('settings.mcp.import') + ' <strong>' + servers.length + '</strong> ' + GourdI18n.t('settings.mcp.title') + ' ' + tImport + ' ' + formatTag
+            + GourdI18n.t('settings.mcp.import') + ' <strong>' + servers.length + '</strong> ' + GourdI18n.t('settings.mcp.import_title_suffix', '服务器配置') + ' ' + tImport + ' ' + formatTag
             + '</div>'
             + '<div class="import-preview-list">' + previewItems + '</div>'
             + '</div>'

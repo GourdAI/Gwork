@@ -379,6 +379,19 @@ pub enum StreamEvent {
     ToolCallStart { index: u32, id: String, name: String },
     /// Tool call arguments delta.
     ToolCallArgsDelta { index: u32, args: String },
+    /// **Authoritative** replacement of a call's whole argument string.
+    ///
+    /// Append-only deltas cannot express a correction: once a truncated or
+    /// mis-framed delta has been appended downstream, the only lossless repair
+    /// is to say "the arguments are exactly this". Emitted by dialects that
+    /// receive a final, complete `arguments` payload after the deltas
+    /// (OpenAI Responses `response.function_call_arguments.done` /
+    /// `response.output_item.done`) when what was streamed does **not** match
+    /// it — either a strict prefix (truncated delta) or a divergence.
+    ///
+    /// Consumers must **assign**, never append. Appending here would restore
+    /// the very corruption this event exists to repair.
+    ToolCallArgsReplace { index: u32, args: String },
     /// Stream finished.
     Done { finish_reason: String, usage: Option<UsageInfo> },
     /// The transport is re-issuing this request after a failed attempt that had

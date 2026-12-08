@@ -406,6 +406,63 @@ pub fn classify_401(www_authenticate: Option<&str>) -> UnauthorizedChallenge {
     out
 }
 
+/// [`classify_401`] plus the response **body** as a fallback source of the RFC 6750
+/// error code.
+///
+/// Why this exists: plenty of real MCP servers (Tencent Docs among them) answer a
+/// 401 with a bare `WWW-Authenticate: Bearer` and put the actual reason in the
+/// JSON body — `{"error":"invalid_token","error_description":"Bearer token required"}`.
+/// Classifying from the header alone therefore made every such 401 look like
+/// "no credential yet, go authorize", even when the server was explicitly saying
+/// *the token we sent was rejected*. That turns a re-authorize prompt into a
+/// misleading loop and hides a genuinely expired/revoked credential.
+///
+/// Rules, deliberately narrow:
+/// * the header wins — a body is only consulted when the header carried no `error`;
+/// * a body that is not a JSON object is ignored entirely (HTML error pages,
+///   plain-text proxies, empty bodies), never guessed at;
+/// * `error_description` is filled only when the header did not supply one.
+///
+/// [`classify_401`] itself is intentionally left untouched: it is the documented
+/// header-only classifier and its behaviour is pinned by existing tests.
+pub fn classify_401_with_body(
+    www_authenticate: Option<&str>,
+    body: Option<&str>,
+) -> UnauthorizedChallenge {
+    let mut out = classify_401(www_authenticate);
+    // The header already said why; never let a body override an explicit code.
+    if out.error.is_some() {
+        return out;
+    }
+    let Some(body) = body.map(str::trim).filter(|b| !b.is_empty()) else {
+        return out;
+    };
+    // 非 JSON 一律忽略：HTML 错误页 / 纯文本网关提示里没有任何可信的 error 码，
+    // 猜一个出来比不知道更糟。
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return out;
+    };
+    let Some(obj) = value.as_object() else {
+        return out;
+    };
+    let pick = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(error) = pick("error") {
+        out.error = Some(error);
+    }
+    if out.error_description.is_none() {
+        if let Some(desc) = pick("error_description") {
+            out.error_description = Some(desc);
+        }
+    }
+    out
+}
+
 /// Parse the `key=value` parameter list of an auth challenge.
 ///
 /// A hand-rolled scanner rather than a comma split, because a quoted value may
@@ -3767,6 +3824,42 @@ mod tests {
         assert_eq!(basic.scheme.as_deref(), Some("basic"));
         assert!(!basic.is_bearer());
         assert!(!basic.should_authorize());
+    }
+
+    #[test]
+    fn classify_401_with_body_fills_in_missing_error_from_json_body() {
+        // 真实故障形态（腾讯文档）：头里只有裸 Bearer，真正的错误码在 body 里。
+        let c = classify_401_with_body(
+            Some("Bearer"),
+            Some(r#"{"error":"invalid_token","error_description":"Bearer token required"}"#),
+        );
+        assert!(c.is_bearer());
+        assert_eq!(c.error.as_deref(), Some("invalid_token"));
+        assert_eq!(c.error_description.as_deref(), Some("Bearer token required"));
+        // 这正是调用方分类顺序修正后必须先命中的分支。
+        assert!(c.token_rejected(), "body 里的 invalid_token 必须被识别为「token 被拒」");
+
+        // 头里已有 error 时，body 不得覆盖（头是权威来源）。
+        let header_wins = classify_401_with_body(
+            Some("Bearer error=\"insufficient_scope\""),
+            Some(r#"{"error":"invalid_token"}"#),
+        );
+        assert_eq!(header_wins.error.as_deref(), Some("insufficient_scope"));
+        assert!(!header_wins.token_rejected());
+
+        // 非 JSON / 空 body 一律忽略，不猜。
+        for body in [None, Some(""), Some("   "), Some("<html>401</html>"), Some("[1,2]")] {
+            let ignored = classify_401_with_body(Some("Bearer"), body);
+            assert_eq!(ignored.error, None, "非 JSON body 不得产生 error: {:?}", body);
+            assert!(!ignored.token_rejected());
+        }
+
+        // 头缺失时仍可从 body 读到 error（不因此发明 OAuth 流程：scheme 仍为空）。
+        let no_header = classify_401_with_body(None, Some(r#"{"error":"invalid_token"}"#));
+        assert_eq!(no_header.error.as_deref(), Some("invalid_token"));
+        assert!(!no_header.should_authorize(), "没有 Bearer 挑战时不得声称可以走 OAuth");
+        // 旧函数保持原样（现有契约不变）。
+        assert_eq!(classify_401(Some("Bearer")).error, None);
     }
 
     #[test]

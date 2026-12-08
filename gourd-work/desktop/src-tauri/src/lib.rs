@@ -151,7 +151,7 @@ pub fn run() {
         eprintln!("warning: could not open log file; falling back to stdout");
     }
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         // 单实例锁。**必须第一个注册**（Tauri 官方要求：它要在其它插件之前
         // 抢到进程级互斥，否则第二个实例可能已经跑完部分初始化才被劝退）。
         //
@@ -174,18 +174,49 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_process::init())
-        // 自动更新插件。tauri.conf.json 的 plugins.updater 提供 endpoint + pubkey，
-        // 排在单实例锁之后（官方要求它抢到进程级互斥后再注册其它插件）。
-        // 显式置位 PLUGIN_REGISTERED：updater.rs 的 do_check 会调
-        // app.updater_builder()，插件未注册时其 state::<UpdaterState>() 会 panic，
-        // 而 release profile 是 panic="abort"。公钥由发版流水线产出（与旧壳同一把），
-        // 本仓库不生成密钥、不产出 .sig。
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+
+    // 自动更新插件 —— **必须按编译期配置决定是否注册**（2026-12-07 启动即退修复）。
+    //
+    // 事故复盘：cmd/configure-updater.js 在无签名私钥的环境（本地/未配密钥 CI）
+    // 生成 overlay 把 plugins.updater 删掉（RFC 7396 null），而这里曾无条件
+    // `.plugin(tauri_plugin_updater::Builder::new().build())`。插件初始化时
+    // 配置缺失会回退成 Null，Config.pubkey 是必填 String → 反序列化
+    // "invalid type: null" → build().expect() panic；release profile 是
+    // panic="abort"，Windows GUI 下无任何弹窗直接 0xC0000409 fastfail ——
+    // 表现为「安装后双击没反应」（WER BEX64，日志只有一行 boot marker）。
+    //
+    // generate_context! 在**编译期**合并 overlay，所以这里读到的 config 与
+    // 最终产物一致：有 pubkey（非空、非占位符）才注册；否则不注册，
+    // PLUGIN_REGISTERED 保持 false，updater.rs 跑 Mode::None 静默禁用。
+    // 注册位置仍在单实例锁之后（官方要求单实例先抢到进程级互斥）。
+    // 注意：generate_context! 必须只出现一次（它嵌入前端资产），提到函数开头
+    // 复用同一份 ctx。
+    let context = tauri::generate_context!();
+    let updater_configured = {
+        let pubkey = context
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|v| v.get("pubkey"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        !pubkey.is_empty() && pubkey != "REPLACE_WITH_TAURI_PUBLIC_KEY"
+    };
+    if updater_configured {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    } else {
+        warn!("[updater] 编译期配置缺少 plugins.updater.pubkey，本次构建不注册更新插件（自动更新禁用）");
+    }
+
+    builder
         // 系统通知（任务收尾提醒，notify.rs）：前端只在窗口未聚焦时调 notify_task_finished。
         // 只用 Rust 侧 API，不走插件的前端 JS 命令，故 capabilities 不需要 notification:* 权限。
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
 
             // Workspace: the kernel's own default location. Kept in sync with
@@ -221,11 +252,12 @@ pub fn run() {
             // 完成，否则前端首个 auth_status() 会拿到「账号模块未初始化」。
             auth::install(&handle);
 
-            // 自动更新：插件已在 Builder 上注册，此处显式置位并启动状态机
-            // （延迟首检 + 6h 复检）。必须在建窗之前：窗口创建后前端会立刻
-            // 调 updaterGetState() 拉快照，未初始化时只能拿到 mode='none'。
-            updater::PLUGIN_REGISTERED.store(true, Ordering::SeqCst);
-            {
+            // 自动更新：仅当插件真的注册了才置位并启动状态机（延迟首检 + 6h
+            // 复检）。必须在建窗之前：窗口创建后前端会立刻调 updaterGetState()
+            // 拉快照，未初始化时只能拿到 mode='none'。未注册时保持 false，
+            // updater.rs 的 do_check 走 Mode::None，不会碰 updater_builder()。
+            if updater_configured {
+                updater::PLUGIN_REGISTERED.store(true, Ordering::SeqCst);
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = updater::init(h).await {
@@ -396,7 +428,7 @@ pub fn run() {
             // 系统通知（任务收尾提醒，窗口未聚焦时由前端 app-task-notify.js 触发）
             notify::notify_task_finished,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running GWork desktop")
         .run(|app_handle, event| {
             match event {

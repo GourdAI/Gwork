@@ -6,10 +6,13 @@
 //! `refresh` 也不主动发网络请求：壳重新拉取模型后会直接 `official::set`，
 //! core 这个端点只返回当前缓存状态。
 
+use axum::extract::State;
 use axum::Json;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use crate::official;
+use crate::server::AppState;
 
 /// 统一的 `{code:200,data:...}` 包装，与 settings_api 的现有风格一致。
 fn ok(data: Value) -> Json<Value> {
@@ -57,6 +60,25 @@ pub async fn official_models() -> Json<Value> {
 /// 只回当前缓存：刷新模型列表由壳通过 IPC 触发并 `official::set` 写回，
 /// core 不主动访问 `/v1/models`。
 pub async fn official_refresh() -> Json<Value> {
+    ok(refresh_value())
+}
+
+/// POST /web/settings/official/sync
+///
+/// **可等待**的物化：把当前内存快照同步进 `settings.models` 并回读内存态，
+/// 响应返回时 `/web/settings/llm/models` 与 `/web/chat/models` 一定已经能读到
+/// 新模型。
+///
+/// 【为什么需要这个端点】`official::set` / `update_models` 触发的 change hook
+/// 是 `handle.spawn(...)` 的**后台任务**，不等待落盘。旧实现里前端在 IPC
+/// resolve 后立刻去读模型表，读到的是物化前的旧表——手动点「刷新」因此经常
+/// 看起来「点了没反应」，新模型不进对话选择器，也没人再触发一次重载。
+/// 手动刷新与壳轮询都改走本端点收尾，把竞态窗口关掉。
+///
+/// 幂等：快照与磁盘已一致时什么都不写（`Materialization::Unchanged`），直接
+/// 返回当前模型数。
+pub async fn official_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
+    crate::server::settings_api::sync_official_models(&state).await;
     ok(refresh_value())
 }
 

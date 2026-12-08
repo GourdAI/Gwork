@@ -880,8 +880,13 @@ struct ToolAccumulator {
     /// index → (id, name)
     calls: Vec<(String, String)>,
     /// index → whether a `ToolCallStart` has already been emitted for the slot.
-    /// Only the OpenAI chat dialect synthesises starts on argument-only frames;
-    /// it is the one that needs the guard against double-announcing.
+    ///
+    /// Used by every dialect that may have to announce a slot *before* the
+    /// function name is known (OpenAI chat on an argument-only first frame;
+    /// Responses on an `.added` without a name, or on a stream that skips
+    /// `output_item.added` altogether). The guard is what keeps those
+    /// synthesized announcements from duplicating on every later frame — and
+    /// what lets a late name be re-announced exactly once.
     announced: Vec<bool>,
     usage: Option<UsageInfo>,
     finish_reason: Option<String>,
@@ -1116,21 +1121,215 @@ fn strip_sse(line: &str) -> Option<&str> {
 #[derive(Default)]
 pub struct ResponsesParser {
     acc: ToolAccumulator,
-    /// call_id → index, because Responses identifies tool calls by `call_id`
-    /// rather than by a positional index.
+    /// `call_id` → call slot. Responses identifies tool calls by `call_id`, not
+    /// by a positional index.
     ids: std::collections::HashMap<String, u32>,
     next_index: u32,
+    /// `output_index` → call slot.
+    ///
+    /// This is not a gateway quirk: the official
+    /// `response.function_call_arguments.delta/.done` schema carries **only**
+    /// `item_id` + `output_index` (+ `sequence_number`) — `call_id` was never
+    /// part of those events. A parser that indexes argument events by `call_id`
+    /// therefore loses every argument on a *spec-compliant* stream, so the
+    /// structural coordinates are the primary key here, not a fallback.
+    by_output: std::collections::HashMap<u64, u32>,
+    /// `item_id` → call slot. Second structural coordinate, for streams that
+    /// keep `item_id` but omit `output_index` on the argument events.
+    by_item: std::collections::HashMap<String, u32>,
+    /// slot → the argument bytes already pushed downstream, so a final
+    /// `arguments` payload can be compared against what was streamed instead of
+    /// blindly appended (which would double every payload).
+    args_seen: std::collections::HashMap<u32, String>,
+    /// Slots that have been bound to a real `call_id`.
+    bound: std::collections::HashSet<u32>,
+    /// Slot for argument events that carry no coordinate at all. They must still
+    /// not be dropped — a dropped event is an invisible "tool call vanished" bug,
+    /// which is strictly worse than an unnamed call that gets retried.
+    unkeyed: Option<u32>,
 }
 
 impl ResponsesParser {
-    fn index_for(&mut self, call_id: &str) -> u32 {
-        if let Some(i) = self.ids.get(call_id) {
-            return *i;
+    /// Resolve (or create) the call slot for a stream event.
+    ///
+    /// Coordinate priority is deliberate: the **structural** coordinates
+    /// (`output_index`, `item_id`) come first because they are what the argument
+    /// events actually carry, and `call_id` is bound on top of them whenever it
+    /// is present. A `call_id` that arrives late — unknown to `ids`, with no
+    /// structural coordinate to match on — adopts the single slot that was
+    /// announced from an item event but never bound, instead of opening a ghost
+    /// slot that steals the arguments from the real call.
+    fn resolve_slot(&mut self, call_id: Option<&str>, output_index: Option<u64>, item_id: Option<&str>) -> u32 {
+        let cid = call_id.filter(|s| !s.is_empty());
+        let iid = item_id.filter(|s| !s.is_empty());
+
+        let known = cid
+            .and_then(|c| self.ids.get(c).copied())
+            .or_else(|| output_index.and_then(|o| self.by_output.get(&o).copied()))
+            .or_else(|| iid.and_then(|i| self.by_item.get(i).copied()))
+            .or_else(|| {
+                // A late `call_id` with no structural coordinate: adopt the one
+                // announced-but-unbound slot rather than forking a ghost.
+                if cid.is_some() && output_index.is_none() && iid.is_none() {
+                    self.unclaimed_slot()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if cid.is_none() && output_index.is_none() && iid.is_none() {
+                    self.unkeyed
+                } else {
+                    None
+                }
+            });
+
+        let idx = match known {
+            Some(i) => i,
+            None => {
+                let i = self.next_index;
+                self.next_index += 1;
+                i
+            }
+        };
+
+        if let Some(c) = cid {
+            self.ids.insert(c.to_string(), idx);
+            self.bound.insert(idx);
         }
-        let i = self.next_index;
-        self.next_index += 1;
-        self.ids.insert(call_id.to_string(), i);
-        i
+        if let Some(o) = output_index {
+            self.by_output.insert(o, idx);
+        }
+        if let Some(i) = iid {
+            self.by_item.insert(i.to_string(), idx);
+        }
+        if cid.is_none() && output_index.is_none() && iid.is_none() {
+            self.unkeyed = Some(idx);
+        }
+        idx
+    }
+
+    /// The single slot announced from an item event that has neither a `call_id`
+    /// nor any streamed argument bytes yet. `None` when there is none or when
+    /// several are ambiguous — guessing between two live calls would cross-wire
+    /// their arguments, which is worse than an extra (visible, retryable) slot.
+    fn unclaimed_slot(&self) -> Option<u32> {
+        let mut found = None;
+        for i in 0..self.next_index {
+            let slot = i as usize;
+            if self.bound.contains(&i) || self.acc.calls.get(slot).is_none() {
+                continue;
+            }
+            let has_args = self.args_seen.get(&i).is_some_and(|s| !s.is_empty());
+            let identified = self
+                .acc
+                .calls
+                .get(slot)
+                .is_some_and(|(id, name)| !id.is_empty() || !name.is_empty());
+            if has_args || !identified {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+        found
+    }
+
+    /// Fill in what the event reveals about a call's identity.
+    ///
+    /// Re-announces when the name only becomes known after the slot was already
+    /// announced (some gateways put `name` on `…arguments.done` or on the final
+    /// `output_item.done`). The react loop tolerates a second
+    /// `ToolCallStart`: it never clobbers a known id/name with an empty one and
+    /// never drafts a second skeleton card.
+    fn set_identity(&mut self, idx: u32, bind_id: Option<&str>, display_id: Option<&str>, name: Option<&str>, out: &mut Vec<StreamEvent>) {
+        let slot = self.acc.slot(idx);
+        let mut name_changed = false;
+        if let Some(c) = bind_id.filter(|s| !s.is_empty()) {
+            self.acc.calls[slot].0 = c.to_string();
+        } else if self.acc.calls[slot].0.is_empty() {
+            if let Some(d) = display_id.filter(|s| !s.is_empty()) {
+                self.acc.calls[slot].0 = d.to_string();
+            }
+        }
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            if self.acc.calls[slot].1 != n {
+                self.acc.calls[slot].1 = n.to_string();
+                name_changed = true;
+            }
+        }
+        if self.acc.announced[slot] && name_changed {
+            out.push(StreamEvent::ToolCallStart {
+                index: idx,
+                id: self.acc.calls[slot].0.clone(),
+                name: self.acc.calls[slot].1.clone(),
+            });
+        }
+    }
+
+    /// Announce the slot once, **before** any argument byte is emitted.
+    ///
+    /// The react loop accumulates arguments into a slot that a `ToolCallStart`
+    /// created, so announcing only when a name is known silently dropped every
+    /// argument byte of a call whose `.added` carried no name. Announcing early
+    /// with an empty name costs nothing (no skeleton card is drafted without an
+    /// id + name) and keeps the bytes alive.
+    fn announce(&mut self, idx: u32, out: &mut Vec<StreamEvent>) {
+        let slot = self.acc.slot(idx);
+        if !self.acc.announced[slot] {
+            self.acc.announced[slot] = true;
+            out.push(StreamEvent::ToolCallStart {
+                index: idx,
+                id: self.acc.calls[slot].0.clone(),
+                name: self.acc.calls[slot].1.clone(),
+            });
+        }
+    }
+
+    fn apply_args_delta(&mut self, idx: u32, delta: &str, out: &mut Vec<StreamEvent>) {
+        if delta.is_empty() {
+            return;
+        }
+        self.args_seen.entry(idx).or_default().push_str(delta);
+        out.push(StreamEvent::ToolCallArgsDelta { index: idx, args: delta.to_string() });
+    }
+
+    /// Apply a final, complete `arguments` payload.
+    ///
+    /// The spec sends the full string after the deltas. Appending it blindly
+    /// doubles every payload, so it is compared against what was streamed:
+    ///
+    /// - identical → emit nothing;
+    /// - nothing streamed → emit as a delta (the lossless fallback);
+    /// - **anything else** (a strict prefix from a truncated delta, or a
+    ///   divergence) → `ToolCallArgsReplace`, which the consumer assigns. The
+    ///   previous "only when zero bytes were seen" rule left the truncated-delta
+    ///   case — the most likely shape of the reported failure — unrepaired.
+    fn apply_final_args(&mut self, idx: u32, args: &str, out: &mut Vec<StreamEvent>) {
+        if args.is_empty() {
+            return;
+        }
+        let seen_empty = self.args_seen.get(&idx).map(|s| s.is_empty()).unwrap_or(true);
+        let seen_same = self.args_seen.get(&idx).is_some_and(|s| s == args);
+        if seen_same {
+            return;
+        }
+        self.args_seen.insert(idx, args.to_string());
+        if seen_empty {
+            out.push(StreamEvent::ToolCallArgsDelta { index: idx, args: args.to_string() });
+        } else {
+            out.push(StreamEvent::ToolCallArgsReplace { index: idx, args: args.to_string() });
+        }
+    }
+
+    /// Extract the coordinates of an argument event and resolve its slot.
+    fn index_for_args_event(&mut self, v: &Value) -> u32 {
+        let call_id = v.get("call_id").and_then(|c| c.as_str());
+        let output_index = v.get("output_index").and_then(|o| o.as_u64());
+        let item_id = v.get("item_id").and_then(|i| i.as_str());
+        self.resolve_slot(call_id, output_index, item_id)
     }
 }
 
@@ -1162,34 +1361,59 @@ impl StreamParser for ResponsesParser {
                     }
                 }
             }
-            "response.output_item.added" => {
-                // A function_call item announces id + name up front.
+            "response.output_item.added" | "response.output_item.done" => {
+                // A function_call item announces id + name up front (.added);
+                // .done carries the FINAL item (id/call_id/name/arguments) and is
+                // the recovery point for streams whose delta events lost their
+                // coordinates, or that never sent any delta at all.
                 if let Some(item) = v.get("item") {
                     if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
-                        let call_id = item
-                            .get("call_id")
-                            .and_then(|c| c.as_str())
-                            .or_else(|| item.get("id").and_then(|c| c.as_str()))
-                            .unwrap_or("")
-                            .to_string();
-                        let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-                        let idx = self.index_for(&call_id);
-                        let slot = self.acc.slot(idx);
-                        self.acc.calls[slot].0 = call_id;
-                        self.acc.calls[slot].1 = name.clone();
-                        if !name.is_empty() {
-                            out.push(StreamEvent::ToolCallStart { index: idx, id: self.acc.calls[slot].0.clone(), name });
+                        // `call_id` is the API-level handle the tool result must
+                        // reference; `id` is the item's own identifier. Bind the
+                        // first, display the second when `call_id` is absent.
+                        let call_id = item.get("call_id").and_then(|c| c.as_str()).filter(|s| !s.is_empty());
+                        let item_id = item.get("id").and_then(|i| i.as_str()).filter(|s| !s.is_empty());
+                        let name = item.get("name").and_then(|n| n.as_str()).filter(|s| !s.is_empty());
+                        let output_index = v.get("output_index").and_then(|o| o.as_u64());
+                        let idx = self.resolve_slot(call_id, output_index, item_id);
+                        self.set_identity(idx, call_id, item_id, name, &mut out);
+                        // Announce even without a name: the react loop needs the
+                        // slot to exist before any argument byte arrives, and an
+                        // unnamed announce costs nothing (no skeleton card).
+                        self.announce(idx, &mut out);
+                        if event_type == "response.output_item.done" {
+                            if let Some(args) = item.get("arguments").and_then(|a| a.as_str()) {
+                                self.apply_final_args(idx, args, &mut out);
+                            }
                         }
                     }
                 }
             }
             "response.function_call_arguments.delta" => {
-                let call_id = v.get("call_id").and_then(|c| c.as_str()).unwrap_or("");
-                let idx = self.index_for(call_id);
+                let idx = self.index_for_args_event(&v);
+                // Some streams skip `output_item.added` entirely. Announcing here
+                // keeps the call visible instead of dropping it on the floor.
+                self.announce(idx, &mut out);
                 if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
-                    if !d.is_empty() {
-                        out.push(StreamEvent::ToolCallArgsDelta { index: idx, args: d.to_string() });
-                    }
+                    self.apply_args_delta(idx, d, &mut out);
+                }
+            }
+            "response.function_call_arguments.done" => {
+                // The spec sends `.done` with the FULL arguments string after the
+                // deltas. It is authoritative, so it repairs a truncated delta
+                // stream instead of only filling in an empty one.
+                let idx = self.index_for_args_event(&v);
+                self.announce(idx, &mut out);
+                // `.done` also carries `name` on some gateways, which may be the
+                // first place the function name appears at all.
+                let name = v.get("name").and_then(|n| n.as_str()).filter(|s| !s.is_empty());
+                if name.is_some() {
+                    let call_id = v.get("call_id").and_then(|c| c.as_str()).filter(|s| !s.is_empty());
+                    let item_id = v.get("item_id").and_then(|i| i.as_str()).filter(|s| !s.is_empty());
+                    self.set_identity(idx, call_id, item_id, name, &mut out);
+                }
+                if let Some(args) = v.get("arguments").and_then(|a| a.as_str()) {
+                    self.apply_final_args(idx, args, &mut out);
                 }
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
@@ -2503,6 +2727,109 @@ mod tests {
         }
     }
 
+    /// Verbatim capture of a live `gpt-6.2-sol` stream from api.aionly.com
+    /// (2026-12-07, `/v1/responses`, single `get_weather` call). This is the
+    /// shape behind the "工具调用参数不完整（todoread）" report on session
+    /// work-mxd1nmrh, so the fixture is the evidence, not a hand-written guess:
+    ///
+    /// - `.added` carries `call_id` + `id` + `name` + `output_index`;
+    /// - every argument event carries **only** `item_id` + `output_index` — no
+    ///   `call_id` (which is what the official schema specifies);
+    /// - `.done` and `output_item.done` both carry the full `arguments`.
+    ///
+    /// The pre-fix parser keyed argument events on `call_id`, which resolved to
+    /// `""` here and forked a second, nameless slot for the bytes; the real
+    /// `get_weather` call kept an empty argument body and the turn aborted.
+    #[test]
+    fn responses_live_aionly_gpt62sol_capture_yields_a_complete_call() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+                r#"data: {"type":"response.in_progress","response":{"id":"resp_1","status":"in_progress"}}"#,
+                r#"data: {"type":"response.output_item.added","item":{"arguments":"","call_id":"call_bcc8bc1b774f5195a2b5f47900cba927","id":"fc_f558b9c1f9cf54bdb5a69d09e483d65a","name":"get_weather","status":"in_progress","type":"function_call"},"sequence_number":2,"output_index":0}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"{\"city\":\"Beijing","sequence_number":3,"output_index":0,"item_id":"fc_f558b9c1f9cf54bdb5a69d09e483d65a"}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"\"}","sequence_number":4,"output_index":0,"item_id":"fc_f558b9c1f9cf54bdb5a69d09e483d65a"}"#,
+                r#"data: {"type":"response.function_call_arguments.done","arguments":"{\"city\":\"Beijing\"}","sequence_number":5,"output_index":0,"item_id":"fc_f558b9c1f9cf54bdb5a69d09e483d65a"}"#,
+                r#"data: {"type":"response.output_item.done","item":{"arguments":"{\"city\":\"Beijing\"}","call_id":"call_bcc8bc1b774f5195a2b5f47900cba927","id":"fc_f558b9c1f9cf54bdb5a69d09e483d65a","name":"get_weather","status":"completed","type":"function_call"},"sequence_number":6,"output_index":0}"#,
+                r#"data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":20,"output_tokens":6}}}"#,
+            ],
+        );
+        // Exactly one tool call slot.
+        let starts: Vec<_> = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallStart { index, id, name } => Some((*index, id.clone(), name.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "argument events must land on the slot the .added created, not fork a ghost: {:?}",
+            starts
+        );
+        assert_eq!(starts[0], (0, "call_bcc8bc1b774f5195a2b5f47900cba927".to_string(), "get_weather".to_string()));
+        // Argument bytes, in order, with nothing appended from the `.done` payloads.
+        let args: String = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { index: 0, args } => Some(args.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(args, r#"{"city":"Beijing"}"#);
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })),
+            "a clean stream must not be rewritten"
+        );
+        assert!(matches!(events.last().unwrap(), StreamEvent::Done { .. }));
+    }
+
+    /// Two calls in one live-shaped stream: each argument event must land on the
+    /// call whose `output_index` it names.
+    #[test]
+    fn responses_live_capture_two_calls_keep_output_indices_apart() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_A","id":"fc_A","name":"read"},"output_index":0}"#,
+                r#"data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_B","id":"fc_B","name":"grep"},"output_index":1}"#,
+                r#"data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_C","id":"fc_C","name":"write"},"output_index":2}"#,
+                // Interleaved, and in a different order from the `.added`s, to
+                // prove the coordinate (not arrival order) picks the slot.
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"{\"pattern\":\"ab","output_index":1,"item_id":"fc_B"}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"{\"file_path\":\"a","output_index":0,"item_id":"fc_A"}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"{\"content\":\"h","output_index":2,"item_id":"fc_C"}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"c\"}","output_index":1,"item_id":"fc_B"}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":".rs\"}","output_index":0,"item_id":"fc_A"}"#,
+                r#"data: {"type":"response.function_call_arguments.delta","delta":"i\"}","output_index":2,"item_id":"fc_C"}"#,
+                r#"data: {"type":"response.function_call_arguments.done","arguments":"{\"pattern\":\"abc\"}","output_index":1,"item_id":"fc_B"}"#,
+                r#"data: {"type":"response.function_call_arguments.done","arguments":"{\"file_path\":\"a.rs\"}","output_index":0,"item_id":"fc_A"}"#,
+                r#"data: {"type":"response.function_call_arguments.done","arguments":"{\"content\":\"hi\"}","output_index":2,"item_id":"fc_C"}"#,
+                r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_A","id":"fc_A","name":"read","arguments":"{\"file_path\":\"a.rs\"}"},"output_index":0}"#,
+                r#"data: {"type":"response.completed","response":{}}"#,
+            ],
+        );
+        let idx = |want: &str| events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallStart { index, id, .. } if id == want => Some(*index),
+            _ => None,
+        }).unwrap();
+        let (a, b, c) = (idx("call_A"), idx("call_B"), idx("call_C"));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        assert_eq!((a, b, c), (0, 1, 2));
+        let args_of = |i: u32| -> String {
+            events.iter().filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { index, args } if *index == i => Some(args.clone()),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(args_of(a), r#"{"file_path":"a.rs"}"#);
+        assert_eq!(args_of(b), r#"{"pattern":"abc"}"#);
+        assert_eq!(args_of(c), r#"{"content":"hi"}"#);
+        // Exactly one start per call: no re-announce, no ghost slot.
+        assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::ToolCallStart { .. })).count(), 3);
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })));
+    }
+
     /// Reasoning deltas live in dedicated events, never in output text.
     #[test]
     fn responses_reasoning_deltas_map_to_reasoning() {
@@ -2551,6 +2878,271 @@ mod tests {
                 if args.contains("B-args") {
                     assert_eq!(*index, b_idx, "B's args went to the wrong call");
                 }
+            }
+        }
+    }
+
+    /// 【真实网关回归】api.aionly.com 的 /v1/responses 流式事件里
+    /// `response.function_call_arguments.delta/.done` **没有 call_id**，
+    /// 只带 `item_id` + `output_index`（2026-12 实测抓包）。旧解析器把所有
+    /// 无 call_id 的 delta 归到空串键：第一个调用的参数为空 → react 判
+    /// 「工具调用参数不完整」整轮中止；多个调用还会互相串参数。
+    /// 现在必须按 output_index/item_id 找回正确的调用槽位。
+    #[test]
+    fn responses_gateway_without_call_id_uses_output_index() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"todoread\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{}\"}",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{}\"}",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"todoread\",\"arguments\":\"{}\"}}",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}",
+            ],
+        );
+        // Exactly one start, with the real call_id and name.
+        let starts: Vec<_> = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallStart { index, id, name } => Some((*index, id.clone(), name.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(starts.len(), 1, "{:?}", events);
+        assert_eq!(starts[0].1, "call_A");
+        assert_eq!(starts[0].2, "todoread");
+        // Arguments must arrive exactly once ("{}"), NOT doubled by .done/.output_item.done.
+        let args: String = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(args, "{}", "arguments must not be duplicated: {:?}", events);
+    }
+
+    /// 更狠的网关形态：delta 一个都没有，只有 `.done` 携带完整 arguments。
+    /// 必须以 `.done` 兜底补发参数，而不是让调用以空参数中止。
+    #[test]
+    fn responses_arguments_done_recovers_when_no_delta_arrived() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"file_path\\\":\\\"x.rs\\\"}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        let args: String = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(args, "{\"file_path\":\"x.rs\"}");
+    }
+
+    /// 【P0-1 回归】`.added` 缺 `name` 时，参数 delta 先于任何 start 到达。
+    /// 旧实现要求 name 非空才 announce，react 的 `get_mut` 于是把先到的参数
+    /// 字节静默丢弃，调用以空参数中止。现在必须先建槽位保住字节。
+    #[test]
+    fn responses_added_without_name_keeps_argument_bytes() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"file_path\\\":\\\"x.rs\\\"}\"}",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"name\":\"read\",\"arguments\":\"{\\\"file_path\\\":\\\"x.rs\\\"}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        // A start must precede the arguments, so no byte is dropped.
+        let first_start = events.iter().position(|e| matches!(e, StreamEvent::ToolCallStart { .. }));
+        let first_args = events.iter().position(|e| matches!(e, StreamEvent::ToolCallArgsDelta { .. }));
+        assert!(first_start.is_some(), "slot must be announced: {:?}", events);
+        assert!(
+            first_start.unwrap() < first_args.unwrap(),
+            "start must precede the first argument byte: {:?}",
+            events
+        );
+        // The late name must still be announced (re-announce, once).
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { name, .. } if name == "read")),
+            "late name must be re-announced: {:?}",
+            events
+        );
+        let args: String = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(args, "{\"file_path\":\"x.rs\"}", "no byte lost, none doubled");
+    }
+
+    /// 【P0-2 回归】网关完全不发 `output_item.added`，只有 arguments 事件。
+    /// 旧实现 `index_for_args_event` 返回 None 把事件全部丢弃 → react 看到
+    /// tool_calls 为空，把模型调用前的过渡语当最终答案直接 done，任务半途
+    /// 而废且零报错。现在必须合成一个 start，调用可见。
+    #[test]
+    fn responses_stream_without_output_item_added_still_yields_a_call() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"a\\\":\"}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"1}\"}",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"name\":\"read\",\"arguments\":\"{\\\"a\\\":1}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { .. })),
+            "a call must exist even without output_item.added: {:?}",
+            events
+        );
+        let args: String = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(args, "{\"a\":1}", "no byte dropped: {:?}", events);
+    }
+
+    /// 【P1-3 回归】delta 被网关截断，`.done` 给出完整 arguments。
+    /// 旧的「只在零 delta 时兜底」救不了这条主路径；现在 `.done` 是权威值，
+    /// 必须以 Replace 事件修正而不是放任残缺参数。
+    #[test]
+    fn responses_truncated_delta_is_repaired_by_done() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"file_path\\\":\\\"x\"}",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"file_path\\\":\\\"x.rs\\\"}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        let repaired = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallArgsReplace { index, args } => Some((*index, args.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            repaired.map(|(_, a)| a),
+            Some("{\"file_path\":\"x.rs\"}".to_string()),
+            "truncated delta must be authoritatively repaired: {:?}",
+            events
+        );
+    }
+
+    /// 【P1-4 回归】`.added` 没有 call_id（按 item.id 建槽），随后 delta 才带
+    /// call_id。旧实现对未知 call_id 直接新开槽 → 参数落到幽灵槽，真实调用
+    /// 参数为空。现在必须回退认领已公告但未绑定 call_id 的槽位。
+    #[test]
+    fn responses_late_call_id_adopts_the_announced_slot() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"read\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_LATE\",\"delta\":\"{\\\"file_path\\\":\\\"x.rs\\\"}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        let start_idx = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallStart { index, .. } => Some(*index),
+            _ => None,
+        }).expect("a start must exist");
+        let arg_idx = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { index, .. } => Some(*index),
+            _ => None,
+        }).expect("arguments must arrive");
+        assert_eq!(start_idx, arg_idx, "late call_id must not open a ghost slot: {:?}", events);
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { index, .. } if *index != start_idx)),
+            "no extra ghost call may be announced: {:?}",
+            events
+        );
+    }
+
+    /// 两个调用都已公告且都未绑定 call_id 时，迟到的 call_id 不得瞎猜——
+    /// 猜错会串参数，比多一个可见可重试的槽位更糟。
+    #[test]
+    fn responses_late_call_id_never_guesses_between_two_calls() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"read\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"name\":\"grep\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_X\",\"delta\":\"{}\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        let named: Vec<u32> = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallStart { index, name, .. } if !name.is_empty() => Some(*index),
+            _ => None,
+        }).collect();
+        assert_eq!(named.len(), 2, "the two item events announce exactly two named calls: {:?}", events);
+        let arg_idx = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { index, .. } => Some(*index),
+            _ => None,
+        }).expect("arguments must not be dropped");
+        assert!(
+            !named.contains(&arg_idx),
+            "an ambiguous late call_id must not be filed into a real call (it opens its own \
+             visible, retryable slot instead): {:?}",
+            events
+        );
+    }
+
+    /// 正常路径不得被新逻辑破坏：`.done` 与已流式的内容一致时不得重复发参数。
+    #[test]
+    fn responses_final_args_identical_to_deltas_emits_nothing() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"a\\\":1}\"}",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"a\\\":1}\"}",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{\\\"a\\\":1}\"}}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })),
+            "identical final payload must not emit a replace: {:?}",
+            events
+        );
+        let args: String = events.iter().filter_map(|e| match e {
+            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(args, "{\"a\":1}", "arguments must not be duplicated");
+    }
+
+    /// 无 call_id 的两个调用必须按 output_index 分槽，不得串参数。
+    #[test]
+    fn responses_gateway_without_call_id_keeps_two_calls_apart() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_B\",\"name\":\"grep\",\"arguments\":\"\"}}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_2\",\"delta\":\"B-args\"}",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"A-args\"}",
+                "data: {\"type\":\"response.completed\",\"response\":{}}",
+            ],
+        );
+        let a_idx = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallStart { index, id, .. } if id == "call_A" => Some(*index),
+            _ => None,
+        }).unwrap();
+        let b_idx = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallStart { index, id, .. } if id == "call_B" => Some(*index),
+            _ => None,
+        }).unwrap();
+        assert_ne!(a_idx, b_idx);
+        for e in &events {
+            if let StreamEvent::ToolCallArgsDelta { index, args } = e {
+                if args.contains("A-args") { assert_eq!(*index, a_idx); }
+                if args.contains("B-args") { assert_eq!(*index, b_idx); }
             }
         }
     }
