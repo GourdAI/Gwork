@@ -264,6 +264,64 @@ pub struct DialectRequest {
 /// the budget.
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 32000;
 
+/// How a Claude model wants its thinking parameter shaped.
+///
+/// Anthropic split its thinking API in two, and the two halves are mutually
+/// exclusive — sending the wrong one is a hard 400, not a degraded mode:
+///
+/// - **Legacy** (Claude 4.5 and earlier, plus Mythos Preview): `thinking:
+///   {type:"enabled", budget_tokens:N}`. `adaptive` is a 400 here.
+/// - **Adaptive** (Claude 4.7 and later, i.e. 4.7/4.8/5.x): `thinking:
+///   {type:"adaptive"}` plus `output_config:{effort}`. `type:"enabled"` is a
+///   400 here — exactly the error this kernel was reporting on
+///   `claude-opus-5-5`:
+///   `claude-opus-5-5 requires adaptive thinking; omit thinking or use
+///   thinking.type=adaptive and output_config.effort`.
+///
+/// 4.6 sits on the boundary: it accepts both, with `budget_tokens`
+/// deprecated. It is classified adaptive so newer models are never sent a
+/// shape they reject; the deprecated shape still works there, so nothing
+/// breaks for 4.6 users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnthropicThinkingMode {
+    /// `thinking:{type:"enabled", budget_tokens:N}`.
+    BudgetTokens,
+    /// `thinking:{type:"adaptive"}` + `output_config:{effort}`.
+    Adaptive,
+}
+
+/// Decide which thinking shape a model accepts.
+///
+/// An unparsable model id deliberately falls back to [`BudgetTokens`] rather
+/// than guessing adaptive: `type:"enabled"` is what this kernel sent for every
+/// Claude model until now, so a proxy or an aliased id that the version parser
+/// cannot read keeps working instead of silently changing wire shape.
+pub fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
+    match crate::reasoning::claude_version(model) {
+        Some((major, minor)) if major > 4 || (major == 4 && minor >= 6) => {
+            AnthropicThinkingMode::Adaptive
+        }
+        _ => AnthropicThinkingMode::BudgetTokens,
+    }
+}
+
+/// Map a thinking level onto an adaptive-mode `output_config.effort`.
+///
+/// These five values are exactly what the Effort docs list as valid; anything
+/// outside them is rejected, so an unknown level yields `None` (omit the field
+/// and let the model default) rather than forwarding a literal the API
+/// refuses. `auto`/blank are already `None` by the time they reach a dialect.
+fn anthropic_effort(level: &str) -> Option<&'static str> {
+    match level.to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
 /// Map a thinking level onto Anthropic's `budget_tokens`.
 ///
 /// Anthropic expresses reasoning as a token budget, not a level, so the mapping
@@ -298,7 +356,7 @@ fn gemini_thinking_budget(level: &str) -> i64 {
 fn openai_chat_body(req: &DialectRequest) -> Value {
     let mut body = json!({
         "model": req.model,
-        "messages": req.messages,
+        "messages": openai_chat_messages(&req.messages),
         "stream": req.stream,
     });
     let obj = body.as_object_mut().unwrap();
@@ -309,7 +367,11 @@ fn openai_chat_body(req: &DialectRequest) -> Value {
         obj.insert("temperature".into(), json!(t));
     }
     if let Some(m) = req.max_tokens {
-        obj.insert("max_tokens".into(), json!(m));
+        // `max_tokens` is **deprecated** on chat completions and explicitly "not
+        // compatible with o-series models"; `max_completion_tokens` is the
+        // current field and also bounds reasoning tokens. Sending the deprecated
+        // name is what makes reasoning models reject the request.
+        obj.insert("max_completion_tokens".into(), json!(m));
     }
     // Reasoning effort. Sent only when the user picked a level: an explicit
     // `reasoning_effort` on a non-reasoning model is a 400 on most providers,
@@ -326,30 +388,121 @@ fn openai_chat_body(req: &DialectRequest) -> Value {
     body
 }
 
-/// OpenAI accepts `minimal|low|medium|high`; `xhigh` is a GWork-level concept that
-/// only some models understand, so it is clamped rather than forwarded verbatim.
+/// OpenAI's reasoning-effort enum is
+/// `none|minimal|low|medium|high|xhigh|max` (official `ReasoningEffort`,
+/// shared by chat completions' `reasoning_effort` and Responses'
+/// `reasoning.effort`). All seven values are forwarded verbatim — the previous
+/// mapping clamped `xhigh`→`high` and silently dropped `max`, so a user who
+/// picked "max" on a model whose ladder offers it got the provider default
+/// instead (the picker showed a level that never reached the wire).
+///
+/// "auto"/"" mean "provider default" and are omitted entirely: an explicit
+/// effort on a model without reasoning levels is a 400.
 fn openai_reasoning_effort(level: Option<&str>) -> Option<&'static str> {
     match level?.to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
         "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
-        "high" | "xhigh" => Some("high"),
-        // "auto"/"" mean "provider default" — omit the field entirely.
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
         _ => None,
     }
+}
+
+/// Build the `messages` array for chat completions.
+///
+/// The array used to be serialised straight from `Vec<ChatMessage>`, which has
+/// two consequences the official schema does not allow:
+///  1. `ChatCompletionRequestToolMessage.content` is
+///     `string | array of {type:"text"}` — **only** text parts are supported.
+///     A tool result carrying images (read 磁盘图片) therefore serialised an
+///     `image_url` part inside a tool message, which the API rejects with 400
+///     ("Invalid type for 'messages[N].content...': only `text` is supported").
+///     The images are moved onto a follow-up **user** message, which is the
+///     documented multimodal shape and keeps the vision channel intact.
+///  2. `content: null` is emitted for an assistant turn that only carries
+///     `tool_calls`; that is legal, but an empty-string content on an otherwise
+///     empty message is not, so empty parts are normalised away.
+fn openai_chat_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for m in messages {
+        match m.role {
+            Role::Tool => {
+                // The tool message itself stays text-only, per schema. The
+                // image parts are borrowed straight off `m.content` and moved
+                // into the follow-up user message — they are NOT cloned into an
+                // intermediate `Vec<String>` first. A `read` of a disk image
+                // carries its whole base64 payload here, and that payload is
+                // replayed in the history on every subsequent request, so
+                // cloning it would double the peak memory of each request body
+                // for no benefit.
+                let has_images = m
+                    .content
+                    .as_ref()
+                    .map(|c| c.has_images())
+                    .unwrap_or(false);
+                let mut tool_msg = json!({
+                    "role": "tool",
+                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content_text(),
+                });
+                if let Some(name) = &m.name {
+                    tool_msg["name"] = json!(name);
+                }
+                out.push(tool_msg);
+                if has_images {
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": "The tool output above includes the following image(s):",
+                    })];
+                    if let Some(MessageContent::Parts(content_parts)) = &m.content {
+                        for p in content_parts {
+                            if let ContentPart::ImageUrl { image_url } = p {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": image_url.url },
+                                }));
+                            }
+                        }
+                    }
+                    out.push(json!({ "role": "user", "content": parts }));
+                }
+            }
+            _ => out.push(serde_json::to_value(m).unwrap_or(Value::Null)),
+        }
+    }
+    out
 }
 
 // ─── OpenAI Responses ─────────────────────────────────────────────────────────
 
 /// Responses uses a flat tool shape (`{type,name,description,parameters}`) rather
 /// than chat completions' `{type,function:{…}}` nesting.
+///
+/// Official `FunctionToolParam` requires only `name` + `type`; `description`,
+/// `parameters` and `strict` are optional, and `parameters` is nullable. So:
+///   * an empty description is **omitted** rather than sent as `""` (some
+///     gateways reject an empty description with 400);
+///   * `strict: false` is stated explicitly. Official Responses semantics:
+///     "If omitted, Responses attempts to use strict validation when the schema
+///     is compatible, and falls back to non-strict validation otherwise."
+///     Leaving it out therefore makes the *server* silently upgrade our tool
+///     schemas to strict mode, which rejects any schema it cannot express
+///     (e.g. `additionalProperties`, optional fields) — a 400 on every request.
+///     These schemas come from MCP servers and are not strict-compatible.
 fn responses_tool(def: &ToolDefinition) -> Value {
-    json!({
+    let mut tool = json!({
         "type": "function",
         "name": def.function.name,
-        "description": def.function.description,
         "parameters": def.function.parameters,
-    })
+        "strict": false,
+    });
+    if !def.function.description.is_empty() {
+        tool["description"] = json!(def.function.description);
+    }
+    tool
 }
 
 fn openai_responses_body(req: &DialectRequest) -> Value {
@@ -369,11 +522,26 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
             Role::Assistant => {
                 if let Some(calls) = &m.tool_calls {
                     for c in calls {
-                        // `arguments` is a JSON *string* on the wire; Responses
-                        // wants the parsed object, and an unparseable string must
-                        // not abort the request.
-                        let args: Value = serde_json::from_str(&c.function.arguments)
-                            .unwrap_or_else(|_| json!({}));
+                        // `arguments` is a JSON **string** on the wire, in BOTH
+                        // chat completions and Responses
+                        // (`FunctionToolCall.arguments: type: string`, required).
+                        // This used to send the *parsed object*, and the API
+                        // answered 400: "Invalid type for 'input[N].arguments':
+                        // expected a string, but got an object instead."
+                        //
+                        // The string is forwarded **verbatim** (never re-encoded
+                        // from a parsed value): re-encoding would silently
+                        // normalise a model's own argument bytes, and an
+                        // unparseable payload (the model is not guaranteed to
+                        // emit valid JSON) must still be transmitted as-is
+                        // rather than replaced by `{}` — dropping the arguments
+                        // would turn a recoverable call into a wrong one.
+                        // An empty string is the wire form of "no arguments".
+                        let args = if c.function.arguments.is_empty() {
+                            "{}"
+                        } else {
+                            c.function.arguments.as_str()
+                        };
                         input.push(json!({
                             "type": "function_call",
                             "call_id": c.id,
@@ -384,17 +552,34 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
                 }
                 let text = m.content_text();
                 if !text.is_empty() {
+                    // An assistant turn replayed as input is an
+                    // `EasyInputMessage` (`role` + `content`); an
+                    // `output_text` content part is only legal on a
+                    // `ResponseOutputMessage`, which additionally **requires**
+                    // `id` and `status` and which we do not carry. So the
+                    // replayed turn must use `input_text` — `output_text`
+                    // without `id`/`status` is a 400.
                     input.push(json!({
                         "role": "assistant",
                         "type": "message",
-                        "content": [{ "type": "output_text", "text": text }],
+                        "content": [{ "type": "input_text", "text": text }],
                     }));
                 }
             }
             Role::Tool => {
-                // 视觉通道：工具消息携带图片（read 磁盘图片）时，Responses
-                // 的 function_call_output.output 允许 content parts 数组，
-                // 图片以 input_image 形式携带。纯文本消息行为不变。
+                // `FunctionCallOutputItemParam.output` is
+                // `oneOf: [string, array of InputText/InputImage/InputFile]`.
+                // The text branch must therefore stay a **string**: the old code
+                // ran `serde_json::from_str` over the observation and sent the
+                // parsed value, so any tool result that happened to be valid
+                // JSON (an object, an array, a bare number/boolean) was
+                // transmitted as a JSON object and rejected with 400. The raw
+                // text is what the tool actually produced and what the spec
+                // asks for.
+                //
+                // 视觉通道：工具消息携带图片（read 磁盘图片）时，走 content parts
+                // 数组分支，图片以 input_image 形式携带（该分支要求每个 part 都是
+                // InputText/InputImage/InputFile，所以文本 part 用 input_text）。
                 let output: Value = match m.content.as_ref() {
                     Some(MessageContent::Parts(parts)) if parts.iter().any(|p| matches!(p, ContentPart::ImageUrl { .. })) => {
                         let items: Vec<Value> = parts
@@ -406,17 +591,21 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
                                     }
                                 }
                                 ContentPart::ImageUrl { image_url } => {
-                                    Some(json!({ "type": "input_image", "image_url": image_url.url }))
+                                    Some(json!({
+                                        "type": "input_image",
+                                        "image_url": image_url.url,
+                                        // `detail` is required on `InputImageContent`
+                                        // and defaults to `auto` server-side; send it
+                                        // explicitly so proxies that validate the
+                                        // required list do not 400.
+                                        "detail": "auto",
+                                    }))
                                 }
                             })
                             .collect();
                         Value::Array(items)
                     }
-                    _ => {
-                        let args: Value = serde_json::from_str(&m.content_text())
-                            .unwrap_or_else(|_| json!(m.content_text()));
-                        args
-                    }
+                    _ => Value::String(m.content_text()),
                 };
                 input.push(json!({
                     "type": "function_call_output",
@@ -467,7 +656,11 @@ fn responses_user_item(m: &ChatMessage) -> Value {
                 .map(|p| match p {
                     ContentPart::Text { text } => json!({ "type": "input_text", "text": text }),
                     ContentPart::ImageUrl { image_url } => {
-                        json!({ "type": "input_image", "image_url": image_url.url })
+                        json!({
+                            "type": "input_image",
+                            "image_url": image_url.url,
+                            "detail": "auto",
+                        })
                     }
                 })
                 .collect();
@@ -679,17 +872,67 @@ fn anthropic_body(req: &DialectRequest) -> Value {
             json!(req.tools.iter().map(anthropic_tool).collect::<Vec<_>>()),
         );
     }
+    let mode = anthropic_thinking_mode(&req.model);
     if let Some(t) = req.temperature {
-        // Anthropic rejects `temperature` together with extended thinking.
-        if req.thinking.is_none() {
+        // Anthropic rejects `temperature` together with extended thinking on the
+        // legacy models, and rejects it on EVERY request to Claude 4.7+/5.x
+        // regardless of thinking ("non-default temperature, top_p, or top_k
+        // values return a 400 error on every request"). So on adaptive models
+        // the field is dropped unconditionally — the old `req.thinking.is_none()`
+        // test let it through on the default-depth path, which 400s.
+        if mode == AnthropicThinkingMode::BudgetTokens && req.thinking.is_none() {
             obj.insert("temperature".into(), json!(t));
         }
     }
     if let Some(level) = &req.thinking {
-        let budget = anthropic_thinking_budget(level);
-        // The budget must fit inside max_tokens or the request is rejected.
-        let budget = budget.min(max_tokens.saturating_sub(1).max(1024));
-        obj.insert("thinking".into(), json!({ "type": "enabled", "budget_tokens": budget }));
+        match mode {
+            AnthropicThinkingMode::Adaptive => {
+                // `type:"enabled"` is a 400 from Claude 4.7 onwards.
+                //
+                // `display:"summarized"` is not cosmetic: the default on Claude
+                // 4.7+/5.x is "omitted", which returns thinking blocks with an
+                // EMPTY `thinking` field. This kernel streams thinking to the UI
+                // as reasoning, so without it every reasoning card on a modern
+                // Claude would be blank while still being billed in full.
+                obj.insert(
+                    "thinking".into(),
+                    json!({ "type": "adaptive", "display": "summarized" }),
+                );
+                // Depth is steered by effort, not a token budget. An unknown
+                // level omits the field and lets the model default.
+                if let Some(effort) = anthropic_effort(level) {
+                    obj.insert("output_config".into(), json!({ "effort": effort }));
+                }
+            }
+            AnthropicThinkingMode::BudgetTokens => {
+                let budget = anthropic_thinking_budget(level);
+                // The budget must be strictly below max_tokens, and Anthropic's
+                // floor is 1024 — so the clamp is only satisfiable when
+                // max_tokens > 1024. The old `.max(1024)` produced
+                // `budget == max_tokens` for any max_tokens <= 1024, which the
+                // API rejects outright ("budget_tokens must be less than
+                // max_tokens"). In that case extended thinking is simply not
+                // available, so the field is omitted rather than sent invalid.
+                let ceiling = max_tokens.saturating_sub(1);
+                if budget.min(ceiling) >= 1024 {
+                    obj.insert(
+                        "thinking".into(),
+                        json!({ "type": "enabled", "budget_tokens": budget.min(ceiling) }),
+                    );
+                }
+            }
+        }
+    } else if mode == AnthropicThinkingMode::Adaptive {
+        // No level picked → "follow the model default". On adaptive models that
+        // is NOT the same as omitting `thinking`: without the field, Claude
+        // 4.7/4.8/4.6 answer with thinking **off** entirely. Sending
+        // `{"type":"adaptive"}` keeps the model's own default behaviour, which is
+        // what "auto" has always meant in this kernel. `display` is set for the
+        // same reason as above.
+        obj.insert(
+            "thinking".into(),
+            json!({ "type": "adaptive", "display": "summarized" }),
+        );
     }
     body
 }
@@ -985,6 +1228,34 @@ fn usage_tokens_style(v: &Value) -> Option<UsageInfo> {
         }
         u
     })
+}
+
+/// OpenAI Responses naming: `input_tokens` + `output_tokens`.
+///
+/// Responses reports prompt-cache hits under
+/// `usage.input_tokens_details.cached_tokens` — a **subset** of `input_tokens`
+/// (official `ResponseUsage`). It never emits Anthropic's sibling
+/// `cache_read_input_tokens`, so the generic [`usage_tokens_style`] always
+/// reported a 0% cache-hit rate on Responses. `cache_write_tokens` is the
+/// Responses counterpart of Anthropic's `cache_creation_input_tokens`.
+fn usage_responses(v: &Value) -> Option<UsageInfo> {
+    let mut u = usage_tokens_style(v)?;
+    if u.cache_read_tokens == 0 {
+        if let Some(d) = v.get("input_tokens_details") {
+            let cached = d.get("cached_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+            if cached > 0 {
+                u.prompt_tokens_details = Some(PromptTokensDetails { cached_tokens: cached });
+            }
+        }
+    }
+    if let Some(w) = v
+        .get("input_tokens_details")
+        .and_then(|d| d.get("cache_write_tokens"))
+        .and_then(|n| n.as_u64())
+    {
+        u.cache_creation_tokens = w;
+    }
+    Some(u)
 }
 
 // ── OpenAI chat completions ───────────────────────────────────────────────────
@@ -1425,14 +1696,64 @@ impl StreamParser for ResponsesParser {
                     if let Some(u) = resp.get("usage") {
                         // Responses uses the Anthropic-style `input_tokens` /
                         // `output_tokens` naming, NOT OpenAI's, despite being an
-                        // OpenAI endpoint.
-                        if let Some(parsed) = usage_tokens_style(u) {
+                        // OpenAI endpoint — and nests cache reads under
+                        // `input_tokens_details.cached_tokens`.
+                        if let Some(parsed) = usage_responses(u) {
                             self.acc.usage = Some(parsed);
                         }
                     }
                     if let Some(status) = resp.get("status").and_then(|s| s.as_str()) {
                         if self.acc.finish_reason.is_none() {
                             self.acc.finish_reason = Some(status.to_string());
+                        }
+                    }
+                    // A `response.failed` carries the provider's reason in
+                    // `response.error.message`. Surfacing only the bare event
+                    // name left the user with "failed" and no cause.
+                    //
+                    // `response.incomplete` is deliberately NOT routed here.
+                    // It is a **normal terminal event**, not a fault: the
+                    // official `ResponseIncompleteEvent` exists precisely to
+                    // report that the response finished as incomplete, and
+                    // `incomplete_details.reason` is `max_output_tokens`
+                    // (output truncated by the cap) or `steered` (stopped at a
+                    // safe output boundary, after which the server may emit a
+                    // successor `response.created`). Treating either as an
+                    // error would discard the already-parsed `usage`, skip
+                    // `terminal()` so no Done is ever emitted, and hand the
+                    // react loop a retryable fault for a request that is
+                    // guaranteed to truncate identically — burning the whole
+                    // modelRetries budget and then failing the run, while the
+                    // user never sees the content that *was* generated.
+                    // The reason is instead folded into `finish_reason` below,
+                    // where `length` already means "truncated, do not retry".
+                    if event_type == "response.failed" {
+                        let detail = resp
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(|m| m.as_str())
+                            .map(|s| s.to_string());
+                        if let Some(detail) = detail {
+                            out.push(StreamEvent::Error(detail));
+                            self.acc.done = true;
+                            return out;
+                        }
+                    }
+                    // Map the incomplete reason onto the kernel's own
+                    // vocabulary. `max_output_tokens` is the Responses spelling
+                    // of chat's `finish_reason: "length"`, which the react loop
+                    // reads to stop retrying a request that cannot succeed and
+                    // to report a truncated tool call as truncated. Anything
+                    // else (`steered`, or a future value) keeps the raw event
+                    // name so nothing is silently misreported.
+                    if event_type == "response.incomplete" {
+                        let reason = resp
+                            .get("incomplete_details")
+                            .and_then(|d| d.get("reason"))
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("");
+                        if reason == "max_output_tokens" {
+                            self.acc.finish_reason = Some("length".to_string());
                         }
                     }
                 }
@@ -1548,7 +1869,17 @@ impl StreamParser for AnthropicParser {
                         self.acc.finish_reason = Some(match reason {
                             "tool_use" => "tool_calls".to_string(),
                             "end_turn" | "stop_sequence" => "stop".to_string(),
-                            "max_tokens" => "length".to_string(),
+                            // Both are "the output was cut off by a limit, and
+                            // resending the same request cuts it off identically".
+                            // `model_context_window_exceeded` is new on Claude
+                            // 4.5+ (input + max_tokens over the window); mapping
+                            // it to `length` is what stops the react loop from
+                            // treating it as a transient fault and retrying a
+                            // request that cannot succeed — and from mis-reading
+                            // a truncated tool call as "the model truncated".
+                            "max_tokens" | "model_context_window_exceeded" => {
+                                "length".to_string()
+                            }
                             other => other.to_string(),
                         });
                     }
@@ -1918,10 +2249,14 @@ mod tests {
 
     /// The thinking level the user picked must actually reach the wire. Before
     /// this, `/web/chat/thinking/select` persisted a value nothing ever read.
+    ///
+    /// The Anthropic assertions use a **legacy** model id on purpose: on Claude
+    /// 4.7+ the same level travels as `output_config.effort` instead, which
+    /// `modern_claude_uses_adaptive_thinking_and_effort` covers.
     #[test]
     fn thinking_level_reaches_each_protocol() {
         let req = DialectRequest {
-            model: "m".into(),
+            model: "claude-sonnet-4-5-20250929".into(),
             messages: vec![ChatMessage::user("hi")],
             stream: true,
             thinking: Some("high".into()),
@@ -1939,8 +2274,111 @@ mod tests {
         assert!(g["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_i64().unwrap() > 0);
     }
 
-    /// `xhigh` is a GWork-level concept OpenAI does not accept; it must be clamped
-    /// rather than forwarded and rejected.
+    /// 【报障回归】Claude 4.7 及以后拒绝 `thinking:{type:"enabled"}`，必须发
+    /// `{"type":"adaptive"}` + `output_config.effort`。此前无条件发 enabled，
+    /// claude-opus-5-5 每次都 400：
+    /// `claude-opus-5-5 requires adaptive thinking; omit thinking or use
+    /// thinking.type=adaptive and output_config.effort`。
+    #[test]
+    fn modern_claude_uses_adaptive_thinking_and_effort() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+        ] {
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some("high".into()),
+                ..Default::default()
+            };
+            let b = Dialect::AnthropicMessages.request_body(&req);
+            assert_eq!(b["thinking"]["type"], "adaptive", "{model} 必须用 adaptive: {b}");
+            assert!(
+                b["thinking"].get("budget_tokens").is_none(),
+                "{model} 发 budget_tokens 会被 400: {b}"
+            );
+            assert_eq!(b["output_config"]["effort"], "high", "{model}: {b}");
+            // 默认 display 是 omitted，思考块会是空串；必须显式要摘要。
+            assert_eq!(b["thinking"]["display"], "summarized", "{model}: {b}");
+        }
+    }
+
+    /// 旧模型必须保持 budget_tokens 形状：adaptive 在 4.5 及更早是 400。
+    #[test]
+    fn legacy_claude_keeps_budget_tokens() {
+        for model in [
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-5",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some("high".into()),
+                ..Default::default()
+            };
+            let b = Dialect::AnthropicMessages.request_body(&req);
+            assert_eq!(b["thinking"]["type"], "enabled", "{model}: {b}");
+            assert!(b["thinking"]["budget_tokens"].as_u64().unwrap() > 0, "{model}: {b}");
+            assert!(b.get("output_config").is_none(), "{model} 不认 output_config: {b}");
+        }
+    }
+
+    /// 认不出的模型 id 必须回落到旧形状，而不是赌 adaptive。
+    #[test]
+    fn unparsable_claude_id_falls_back_to_budget_tokens() {
+        for model in ["claude", "claude-custom-proxy", "my-claude-alias-20250101"] {
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some("high".into()),
+                ..Default::default()
+            };
+            let b = Dialect::AnthropicMessages.request_body(&req);
+            assert_eq!(b["thinking"]["type"], "enabled", "{model}: {b}");
+        }
+    }
+
+    /// 没选档位（auto）时，现代模型也必须显式发 adaptive——省略 thinking
+    /// 字段在 4.7/4.8 上等于「关闭思考」，与 auto 的语义相反。
+    #[test]
+    fn modern_claude_without_a_level_still_asks_for_adaptive() {
+        let req = DialectRequest {
+            model: "claude-opus-5-5".into(),
+            messages: vec![ChatMessage::user("hi")],
+            thinking: None,
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        assert_eq!(b["thinking"]["type"], "adaptive", "{b}");
+        assert!(b.get("output_config").is_none(), "无档位时不应注入 effort: {b}");
+    }
+
+    /// effort 只接受文档列出的五个值；未知档位必须省略字段而不是原样透传
+    /// （原样透传是 400）。
+    #[test]
+    fn unknown_level_omits_effort_instead_of_forwarding_it() {
+        let req = DialectRequest {
+            model: "claude-opus-5-5".into(),
+            messages: vec![ChatMessage::user("hi")],
+            thinking: Some("turbo".into()),
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        assert_eq!(b["thinking"]["type"], "adaptive");
+        assert!(b.get("output_config").is_none(), "未知档位不得透传: {b}");
+    }
+
+    /// 【官方 schema】`ReasoningEffort` 已包含 `xhigh`，必须原样透传而不是钳成
+    /// `high`（钳位等于让 UI 上能选的档位永远到不了线上）。
     #[test]
     fn xhigh_is_clamped_for_openai() {
         let req = DialectRequest {
@@ -1949,7 +2387,7 @@ mod tests {
             thinking: Some("xhigh".into()),
             ..Default::default()
         };
-        assert_eq!(Dialect::OpenAiChat.request_body(&req)["reasoning_effort"], "high");
+        assert_eq!(Dialect::OpenAiChat.request_body(&req)["reasoning_effort"], "xhigh");
     }
 
     /// "auto" means provider default: the field must be absent, not `"auto"`.
@@ -1965,11 +2403,12 @@ mod tests {
     }
 
     /// Anthropic's thinking budget must fit inside `max_tokens`, or the API
-    /// rejects the request outright.
+    /// rejects the request outright. Pinned on a **legacy** model: the budget
+    /// only exists in that shape.
     #[test]
     fn anthropic_thinking_budget_fits_inside_max_tokens() {
         let req = DialectRequest {
-            model: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
             messages: vec![ChatMessage::user("hi")],
             max_tokens: Some(2000),
             thinking: Some("xhigh".into()),
@@ -2175,11 +2614,13 @@ mod tests {
         assert_eq!("text", blocks[1]["type"], "{blocks:?}");
     }
 
-    /// Anthropic rejects `temperature` alongside extended thinking.
+    /// Anthropic rejects `temperature` alongside extended thinking — and on
+    /// Claude 4.7+/5.x it rejects it on **every** request regardless of
+    /// thinking, so the legacy-only case must pin a legacy model id.
     #[test]
     fn anthropic_drops_temperature_when_thinking() {
         let req = DialectRequest {
-            model: "claude".into(),
+            model: "claude-sonnet-4-5".into(),
             messages: vec![ChatMessage::user("hi")],
             temperature: Some(0.7),
             thinking: Some("high".into()),
@@ -2192,6 +2633,63 @@ mod tests {
         let req2 = DialectRequest { thinking: None, ..req };
         let t = Dialect::AnthropicMessages.request_body(&req2)["temperature"].as_f64().unwrap();
         assert!((t - 0.7).abs() < 1e-6, "temperature {}", t);
+    }
+
+    /// 【报障回归】现代模型上 temperature 是无条件 400（与 thinking 无关）。
+    /// 旧门控 `req.thinking.is_none()` 会在默认档位下放它出去。
+    #[test]
+    fn modern_claude_never_sends_temperature() {
+        for thinking in [None, Some("high".to_string())] {
+            let req = DialectRequest {
+                model: "claude-opus-5-5".into(),
+                messages: vec![ChatMessage::user("hi")],
+                temperature: Some(0.7),
+                thinking,
+                ..Default::default()
+            };
+            let b = Dialect::AnthropicMessages.request_body(&req);
+            assert!(
+                b.get("temperature").is_none(),
+                "现代 Claude 上 temperature 必 400: {b}"
+            );
+        }
+    }
+
+    /// 预算下限 1024 与「必须小于 max_tokens」在 max_tokens<=1024 时无法同时
+    /// 满足；此时必须省略 thinking，而不是发出一个必被 400 的 body。
+    #[test]
+    fn budget_that_cannot_fit_is_omitted_rather_than_sent_invalid() {
+        let req = DialectRequest {
+            model: "claude-sonnet-4-5".into(),
+            messages: vec![ChatMessage::user("hi")],
+            max_tokens: Some(512),
+            thinking: Some("high".into()),
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        assert!(
+            b.get("thinking").is_none(),
+            "预算装不下时必须省略，否则 400: {b}"
+        );
+    }
+
+    /// `model_context_window_exceeded`（Claude 4.5+）与 `max_tokens` 同属「重发
+    /// 也一样截断」，必须映射为 length，否则 react 层会把它当瞬时故障徒劳重试。
+    #[test]
+    fn context_window_overflow_maps_to_length() {
+        let mut parser = AnthropicParser::default();
+        let mut events = parser.feed_line(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"}}",
+        );
+        events.extend(parser.feed_line("data: {\"type\":\"message_stop\"}"));
+        let done = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { finish_reason, .. } => Some(finish_reason.clone()),
+                _ => None,
+            })
+            .expect("stream must terminate");
+        assert_eq!(done, "length");
     }
 
     /// Anthropic rejects an empty content array on an assistant turn.
@@ -2248,8 +2746,10 @@ mod tests {
         assert!(b.get("messages").is_none(), "Responses has no `messages` key");
     }
 
-    /// Sending `output_text` back out is a hard 400 (Java's builder documents
-    /// this); user content must be `input_text`.
+    /// Sending `output_text` back out is a hard 400; **every** input item must
+    /// use `input_text`, including a replayed assistant turn (an
+    /// `output_text` part is only legal on a `ResponseOutputMessage`, which
+    /// additionally requires `id` + `status`).
     #[test]
     fn responses_never_sends_output_text_as_input() {
         let req = DialectRequest {
@@ -2266,8 +2766,279 @@ mod tests {
         // output_text may only appear on an assistant message item, never on input.
         let user_item = &b["input"][0];
         assert_eq!(user_item["content"][0]["type"], "input_text");
+        assert_eq!(b["input"][1]["content"][0]["type"], "input_text");
+        assert!(!s.contains("output_text"), "output_text must never be sent as input: {}", s);
         assert!(s.contains("function_call_output"), "{}", s);
         assert_eq!(b["input"][2]["call_id"], "c1");
+    }
+
+    /// 【报障回归 · 官方 schema】`FunctionToolCall.arguments` is
+    /// `type: string` (required) in both chat completions and Responses. The
+    /// old code parsed it into a JSON object and sent that, and the provider
+    /// answered 400: `Invalid type for 'input[N].arguments': expected a string,
+    /// but got an object instead.`
+    #[test]
+    fn responses_function_call_arguments_stay_a_json_string() {
+        let req = DialectRequest {
+            model: "gpt-5".into(),
+            messages: vec![
+                ChatMessage::user("q"),
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "call_1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{\"file_path\":\"a.rs\"}".into(),
+                    },
+                }]),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let call = &b["input"][1];
+        assert_eq!(call["type"], "function_call");
+        assert_eq!(call["call_id"], "call_1");
+        assert_eq!(call["name"], "read");
+        let args = &call["arguments"];
+        assert!(args.is_string(), "arguments must be a string, got: {}", args);
+        assert_eq!(args.as_str().unwrap(), "{\"file_path\":\"a.rs\"}");
+    }
+
+    /// An argument payload the model emitted that is not valid JSON must still
+    /// be transmitted verbatim — replacing it with `{}` would silently turn a
+    /// recoverable call into a wrong one.
+    #[test]
+    fn responses_function_call_arguments_survive_invalid_json() {
+        let req = DialectRequest {
+            model: "gpt-5".into(),
+            messages: vec![ChatMessage::assistant_with_tools(vec![ToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: FunctionCall { name: "read".into(), arguments: "{\"a\":".into() },
+            }])],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        assert_eq!(b["input"][0]["arguments"].as_str().unwrap(), "{\"a\":");
+    }
+
+    /// 【官方 schema】`FunctionCallOutputItemParam.output` is
+    /// `oneOf: [string, content-part array]`. A tool result that happens to be
+    /// valid JSON must stay a **string** — the old code parsed it and sent the
+    /// object, which is a 400.
+    #[test]
+    fn responses_tool_output_stays_a_string_even_when_it_is_json() {
+        let req = DialectRequest {
+            model: "gpt-5".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                }]),
+                ChatMessage::tool_result("c1", "{\"ok\":true}"),
+                ChatMessage::tool_result("c2", "42"),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let o1 = &b["input"][1]["output"];
+        assert!(o1.is_string(), "output must be a string, got: {}", o1);
+        assert_eq!(o1.as_str().unwrap(), "{\"ok\":true}");
+        let o2 = &b["input"][2]["output"];
+        assert!(o2.is_string(), "a bare number must not become a JSON number: {}", o2);
+        assert_eq!(o2.as_str().unwrap(), "42");
+    }
+
+    /// 【官方 schema】`ChatCompletionRequestToolMessage.content` only allows
+    /// `text` parts, so an image must move to a follow-up user message.
+    #[test]
+    fn openai_chat_tool_message_keeps_images_out_of_the_tool_content() {
+        let req = DialectRequest {
+            model: "gpt".into(),
+            messages: vec![ChatMessage::tool_result_with_images(
+                "c1",
+                "saw it",
+                vec!["data:image/png;base64,AAAA".into()],
+            )],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        let tool_msg = &b["messages"][0];
+        assert_eq!(tool_msg["role"], "tool");
+        assert_eq!(tool_msg["tool_call_id"], "c1");
+        // Tool content is a plain string: no image part inside it.
+        assert_eq!(tool_msg["content"], "saw it");
+        assert!(tool_msg["content"].is_string());
+        // The image rides on a user message, which is the documented shape.
+        let img_msg = &b["messages"][1];
+        assert_eq!(img_msg["role"], "user");
+        assert_eq!(img_msg["content"][1]["type"], "image_url");
+        assert_eq!(img_msg["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    /// 【官方 schema】chat completions deprecated `max_tokens` in favour of
+    /// `max_completion_tokens` ("not compatible with o-series models").
+    #[test]
+    fn openai_chat_uses_max_completion_tokens() {
+        let req = DialectRequest {
+            model: "o3".into(),
+            messages: vec![ChatMessage::user("hi")],
+            max_tokens: Some(2048),
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert_eq!(b["max_completion_tokens"], 2048);
+        assert!(b.get("max_tokens").is_none(), "deprecated field must not be sent: {}", b);
+    }
+
+    /// 【官方 schema】`ReasoningEffort` is
+    /// `none|minimal|low|medium|high|xhigh|max`; `xhigh`/`max` must reach the
+    /// wire instead of being clamped/dropped.
+    #[test]
+    fn openai_reasoning_effort_forwards_the_full_official_enum() {
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+            let req = DialectRequest {
+                model: "gpt-5.6".into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some(level.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                Dialect::OpenAiChat.request_body(&req)["reasoning_effort"],
+                level,
+                "chat completions must forward {level}"
+            );
+            assert_eq!(
+                Dialect::OpenAiResponses.request_body(&req)["reasoning"]["effort"],
+                level,
+                "Responses must forward {level}"
+            );
+        }
+    }
+
+    /// `FunctionToolParam.strict` omitted means "the server tries strict
+    /// validation", which rejects MCP-derived schemas. It must be stated.
+    #[test]
+    fn responses_tool_declares_non_strict() {
+        let req = DialectRequest {
+            model: "gpt-5".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        assert_eq!(b["tools"][0]["strict"], false);
+        assert_eq!(b["tools"][0]["type"], "function");
+        assert_eq!(b["tools"][0]["name"], "read");
+    }
+
+    /// Responses reports cache reads under `input_tokens_details.cached_tokens`;
+    /// without reading it the ledger always shows a 0% cache-hit rate.
+    #[test]
+    fn responses_usage_reads_nested_cache_details() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110,"input_tokens_details":{"cached_tokens":64,"cache_write_tokens":8}}}}"#,
+            ],
+        );
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .expect("completed event must carry usage");
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.effective_cache_read(), 64);
+        assert_eq!(usage.cache_creation_tokens, 8);
+    }
+
+    /// A `response.failed` must surface the provider's reason, not a bare
+    /// "failed".
+    #[test]
+    fn responses_failed_event_surfaces_the_provider_reason() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.failed","response":{"status":"failed","error":{"message":"upstream overloaded"}}}"#,
+            ],
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::Error(m) if m.contains("upstream overloaded"))),
+            "{:?}",
+            events
+        );
+    }
+
+    /// 【报障回归】`response.incomplete` 是**正常终止事件**，不是故障。官方
+    /// `ResponseIncompleteEvent` 用来报告「响应以 incomplete 结束」，
+    /// `incomplete_details.reason` 是 `max_output_tokens`（输出被上限截断）或
+    /// `steered`（在安全边界停止）。把它当 Error 会：丢掉已解析的 usage、
+    /// 跳过 `terminal()` 导致永远不发 Done、并让 react 层对一条「必然同样截断」
+    /// 的请求重试满 modelRetries 后整轮报错——用户永远看不到已经生成的内容。
+    #[test]
+    fn responses_incomplete_terminates_normally_instead_of_erroring() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_text.delta","delta":"partial answer"}"#,
+                r#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}"#,
+            ],
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::Error(_))),
+            "incomplete 是正常终止，不得产生 Error: {:?}",
+            events
+        );
+        let done = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { finish_reason, usage } => Some((finish_reason.clone(), usage.clone())),
+                _ => None,
+            })
+            .expect("incomplete 必须仍然发 Done，否则流永远不终止");
+        // max_output_tokens 是 Responses 的 finish_reason:"length"。
+        assert_eq!(done.0, "length", "截断必须映射为 length（react 层据此停止重试）");
+        // usage 必须在终止前送达，否则上下文计量与压缩校准拿不到真实 token 数。
+        assert_eq!(done.1.expect("incomplete 事件上的 usage 不能丢").completion_tokens, 7);
+        // 已生成的内容必须保留。
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::ContentDelta(t) if t.contains("partial answer"))),
+            "{:?}",
+            events
+        );
+    }
+
+    /// `steered` 不是输出截断，不得被误报成 `length`（那会让 react 层放弃重试
+    /// 一条本可继续的请求）；也仍然不能是 Error。
+    #[test]
+    fn responses_incomplete_steered_keeps_its_own_finish_reason() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"steered"}}}"#,
+            ],
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::Error(_))),
+            "{:?}",
+            events
+        );
+        let reason = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { finish_reason, .. } => Some(finish_reason.clone()),
+                _ => None,
+            })
+            .expect("必须终止");
+        assert_ne!(reason, "length", "steered 不是输出截断: {}", reason);
     }
 
     // ─── 视觉通道：read 磁盘图片随 tool 消息出站 ──────────────────────
@@ -2276,7 +3047,8 @@ mod tests {
     /// 这是 read 磁盘图片能力的出站半边（入站半边见 builtin read 测试）。
     #[test]
     fn openai_tool_message_with_image_serialises_natively() {
-        // OpenAI 兼容通道直接 serde 序列化 messages：Parts 即 content 数组。
+        // 官方 schema：`ChatCompletionRequestToolMessage.content` 只支持 text part，
+        // 因此工具消息本身保持纯字符串，图片改挂到紧随其后的 user 消息上。
         let req = DialectRequest {
             model: "gpt".into(),
             messages: vec![ChatMessage::tool_result_with_images(
@@ -2290,9 +3062,11 @@ mod tests {
         let m = &b["messages"][0];
         assert_eq!(m["role"], "tool");
         assert_eq!(m["tool_call_id"], "c1");
-        assert_eq!(m["content"][0]["type"], "text");
-        assert_eq!(m["content"][1]["type"], "image_url");
-        assert_eq!(m["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(m["content"], "saw it");
+        let img = &b["messages"][1];
+        assert_eq!(img["role"], "user");
+        assert_eq!(img["content"][1]["type"], "image_url");
+        assert_eq!(img["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 
     #[test]

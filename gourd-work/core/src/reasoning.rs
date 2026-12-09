@@ -48,6 +48,50 @@ fn ver(major: u32, minor: u32) -> (u32, u32) {
     (major, minor)
 }
 
+/// Parse a Claude model id into its `(major, minor)` version.
+///
+/// Claude separates version components with `-` (`claude-opus-5-5`,
+/// `claude-sonnet-4-5-20250929`) far more often than with `.`, so the generic
+/// [`model_version`] — which only understands `digits.digits` — reads
+/// `claude-opus-4-7` as `(4, 0)`. That matters beyond the picker: the wire shape
+/// of the thinking parameter flips at 4.7, so misreading 4.7 as 4.0 sends a
+/// `thinking:{type:"enabled"}` body that Claude answers with a hard 400.
+///
+/// Every digit run in the id is collected in order; the first is the major
+/// version and the second (when it is not a date) the minor. A first run of
+/// 100 or more is a date rather than a version, so the id carries no parsable
+/// version and `None` is returned — the caller then keeps the legacy shape
+/// instead of guessing.
+pub fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let lower = model.to_ascii_lowercase();
+    if !lower.contains("claude") {
+        return None;
+    }
+    let bytes = lower.as_bytes();
+    let mut runs: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(v) = lower[start..i].parse::<u32>() {
+                runs.push(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let major = *runs.first()?;
+    if major >= 100 {
+        return None;
+    }
+    // A trailing 8-digit run is the release date, never a minor version.
+    let minor = runs.get(1).copied().filter(|v| *v < 100).unwrap_or(0);
+    Some((major, minor))
+}
+
 const VER_MAX: (u32, u32) = (u32::MAX, u32::MAX);
 
 /// Whether `model` matches a pool fragment (substring, case-insensitive).
@@ -126,11 +170,31 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     }
 
     // ── Anthropic ──
+    //
+    // Claude 4.7 and later reject `thinking:{type:"enabled"}` outright and are
+    // steered by `output_config.effort` instead, so their selectable levels are
+    // the *effort* ladder rather than a budget scale. Getting this wrong is not
+    // cosmetic: the picker offers a level, the dialect forwards it as
+    // `budget_tokens`, and Claude answers 400 (`claude-opus-5-5 requires
+    // adaptive thinking; omit thinking or use thinking.type=adaptive and
+    // output_config.effort`).
     if contains(&m, "claude-opus-4-5") {
         return codes(&["low", "medium", "high"]);
     }
     if pool_hit(&m, &["claude-sonnet-4-6", "claude-opus-4-6"]) {
         return codes(&["low", "medium", "high", "max"]);
+    }
+    // Effort-capable models: every level below is a real, distinguishable effort
+    // value. `max` is deliberately NOT offered where the docs say it is
+    // unavailable — the ladder is per-model, and an unavailable value is a 400.
+    if pool_hit(&m, &["claude-opus-4-7", "claude-opus-4-8"]) {
+        return codes(&["low", "medium", "high", "xhigh", "max"]);
+    }
+    if pool_hit(&m, &["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5"]) {
+        return codes(&["low", "medium", "high", "xhigh", "max"]);
+    }
+    if pool_hit(&m, &["claude-fable-5", "claude-mythos-5", "claude-mythos-preview"]) {
+        return codes(&["low", "medium", "high", "xhigh", "max"]);
     }
     if std.contains("anthropic") || contains(&m, "claude") {
         // Family fallback: full five-level ladder.
@@ -200,5 +264,35 @@ mod tests {
     #[test]
     fn gpt_5_pro_single_level() {
         assert_eq!(selectable_codes("openai", "gpt-5-pro"), codes(&["high"]));
+    }
+
+    /// Claude writes versions with `-` (`claude-opus-5-5`), which the generic
+    /// `model_version` reads as `(5, 0)`. The thinking wire shape flips at 4.7,
+    /// so misreading 4.7 as 4.0 sends a body Claude answers with 400.
+    #[test]
+    fn claude_version_reads_dash_separated_components() {
+        assert_eq!(claude_version("claude-opus-5-5"), Some((5, 5)));
+        assert_eq!(claude_version("claude-opus-4-7"), Some((4, 7)));
+        assert_eq!(claude_version("claude-sonnet-4-6"), Some((4, 6)));
+        // A date suffix must not be mistaken for a minor version.
+        assert_eq!(claude_version("claude-sonnet-4-5-20250929"), Some((4, 5)));
+        assert_eq!(claude_version("claude-3-5-sonnet-20241022"), Some((3, 5)));
+        // No version at all, or a bare date, or not a Claude model.
+        assert_eq!(claude_version("claude"), None);
+        assert_eq!(claude_version("claude-custom-20250101"), None);
+        assert_eq!(claude_version("gpt-5.6"), None);
+    }
+
+    /// 4.7+/5.x are steered by `output_config.effort`, so the picker must offer
+    /// the effort ladder — including `max`, which the old fallback omitted.
+    #[test]
+    fn modern_claude_offers_the_effort_ladder() {
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-4-7"] {
+            assert_eq!(
+                selectable_codes("anthropic", model),
+                codes(&["low", "medium", "high", "xhigh", "max"]),
+                "{model}"
+            );
+        }
     }
 }
