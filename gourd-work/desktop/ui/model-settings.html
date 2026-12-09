@@ -1,6 +1,6 @@
 <!-- model-settings.html — 模型配置独立主视图片段（与自动化/技能/远控通道同构），由 app-bootstrap.js 装配到 .main-area -->
 <!-- 双栏 Master-Detail 布局：左栏供应商列表（自定义分组 + 状态圆点），右栏详情/表单常驻；
-      表单组件与样式复用 settings.css 组件类（form-group / provider-model-* / settings-scope-toggle 等），DOM id 统一 ms 前缀 -->
+      表单组件与样式复用 settings.css 组件类（form-group / provider-model-* 等），DOM id 统一 ms 前缀 -->
 <template data-mount=".main-area">
 <div class="model-settings-view" id="modelSettingsView">
     <div class="model-settings-scroll">
@@ -114,22 +114,6 @@
                                 <div class="form-group">
                                     <label data-i18n="settings.providers.name_label">名称 <span class="required">*</span></label>
                                     <input type="text" id="msProviderName" placeholder="GWork"/>
-                                </div>
-                                <div class="form-group">
-                                    <label data-i18n="settings.providers.scope_label">作用域</label>
-                                    <input type="hidden" id="msProviderScope" value="user"/>
-                                    <div class="settings-scope-toggle" data-target="msProviderScope">
-                                        <button class="settings-scope-btn active" data-scope="user" type="button" data-i18n="settings.general.scope_user">用户（全局）</button>
-                                        <button class="settings-scope-btn" data-scope="workspace" type="button" data-i18n="settings.general.scope_workspace">工作区（本地）</button>
-                                    </div>
-                                </div>
-                                <div class="form-group">
-                                    <label data-i18n="settings.providers.model_list_api_label">模型列表接口</label>
-                                    <div class="layui-form provider-std-form" lay-filter="msProviderStandardForm">
-                                        <input type="radio" name="msProviderStandard" value="openai" title="OpenAI" checked>
-                                        <input type="radio" name="msProviderStandard" value="anthropic" title="Anthropic">
-                                        <input type="radio" name="msProviderStandard" value="gemini" title="Gemini">
-                                    </div>
                                 </div>
                                 <div class="form-group">
                                     <label data-i18n="settings.providers.api_url_label">API 地址 <span class="required">*</span></label>

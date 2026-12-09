@@ -43,6 +43,14 @@ indexmap = { version = "2.11.4", features = ["serde"] }
 flate2 = "1.1.10"
 fancy-regex = "0.20.0"
 
+# Windows-only: the Git Bash probe reads HKLM\SOFTWARE\GitForWindows\InstallPath,
+# which is how a Git installed outside the hard-coded standard locations (e.g.
+# D:\Apps\Git) is found. Read in-process via winreg rather than shelling out to
+# reg.exe: no child process, no output parsing, no console flash. Already in
+# Cargo.lock (0.56.0), so this adds no new download.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [dev-dependencies]
 tracing-subscriber.workspace = true
 tokio-test = "0.4"

@@ -2966,42 +2966,24 @@ async fn execute_approved_command(
     // persisted cwd and capture the final one; the spawn `current_dir` stays the
     // workspace (a valid Win32 path — a persisted `/c/...` POSIX path is not).
     let start = crate::tools::builtin::start_cwd(session_id, workspace).await;
-    let prepared = match crate::tools::builtin::prepare_shell(command, &start) {
-        Ok(p) => p,
-        Err(e) => return format!("Failed to prepare shell command: {}", e),
-    };
-    let temp_script = prepared.temp_script;
-    let cwd_file = prepared.cwd_file;
-    let mut cmd = tokio::process::Command::new(&prepared.argv[0]);
-    cmd.args(&prepared.argv[1..]);
-    // GUI host: without this every approved command flashes a black console
-    // window (same defect class as gitops / terminal spawns).
-    //
-    // Attribute block, not a bare statement: `creation_flags` lives behind
-    // tokio's `cfg_windows!`, so the method does not exist on a non-Windows
-    // target, while `if cfg!(windows)` (a runtime `if`) still type-checks
-    // both arms -> E0599 on the ubuntu-latest CI gate. The attribute is
-    // stripped before type checking -- the form gitops.rs already uses.
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd.current_dir(workspace);
 
     if background {
+        let prepared = match crate::tools::builtin::prepare_shell(command, &start) {
+            Ok(p) => p,
+            Err(e) => return format!("Failed to prepare shell command: {}", e),
+        };
         // Same detached path as `BashTool::execute`: returns a session id at once
-        // and streams into bash_output. `run_background` owns the temp script and
-        // cwd capture (it guards/persists them in the spawned task), so no guard
-        // here. A fresh cancel token: the approving run is suspended, and the
-        // task is tracked by the bg gate under this session for Stop.
+        // and streams into bash_output. The job owns the temp script, cwd capture
+        // and liveness sentinel (it guards/persists them in the spawned task), so
+        // no guard here — and it carries the Git-Bash-broken fallback, so an
+        // approved background command is not the one route that still dies when
+        // Git Bash breaks. A fresh cancel token: the approving run is suspended,
+        // and the task is tracked by the bg gate under this session for Stop.
         return crate::tools::builtin::run_background(
-            cmd,
+            crate::tools::builtin::background_job(prepared, command, &start, workspace),
             session_id,
             session_id,
             cancel,
-            temp_script,
-            cwd_file,
-            command.to_string(),
             // No live UI here (approval-resume path): the row is already shown
             // by the original `action_start` and closes on `action_end`.
             ("", None),
@@ -3010,14 +2992,19 @@ async fn execute_approved_command(
         .text;
     }
 
-    // `run_command_capture` below waits for the child to exit, so the script file
-    // is no longer needed once it returns; the guard removes it on function exit,
-    // covering every early return (spawn error / timeout) without repetition.
-    let _guard = crate::tools::builtin::TempScriptGuard::new(temp_script);
     // Same bounded execution as `BashTool::execute`: file-backed stdio, stdin
-    // EOF, timeout, output ceiling and process-tree kill. Honor the model's
-    // timeout; legacy suspensions (None) keep the historical 300 s ceiling.
-    let out = crate::tools::builtin::run_command_capture(cmd, timeout_ms.unwrap_or(300_000), Some(cancel)).await;
+    // EOF, timeout, output ceiling and process-tree kill — **and the same
+    // Git-Bash-broken fallback**, so an approved command is not the one path
+    // that still dies when Git Bash breaks. Honor the model's timeout; legacy
+    // suspensions (None) keep the historical 300 s ceiling.
+    let (out, cwd_file) = crate::tools::builtin::run_approved_with_fallback(
+        command,
+        &start,
+        workspace,
+        timeout_ms.unwrap_or(300_000),
+        Some(cancel),
+    )
+    .await;
     crate::tools::builtin::persist_cwd(session_id, cwd_file).await;
     out
 }

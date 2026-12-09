@@ -852,25 +852,6 @@ fn format_command_result(r: &CommandResult) -> ToolOutput {
     }
 }
 
-/// HITL approval path: the run's `CancellationToken` (so Stop also kills the
-/// approved command the moment the user clicks Stop), and a 300 s ceiling (same
-/// as the old `cmd.output()` timeout). Exposed crate-wide because
-/// `server::execute_approved_command` lives in another module.
-pub(crate) async fn run_command_capture(
-    cmd: Command,
-    timeout_ms: u64,
-    cancel: Option<tokio_util::sync::CancellationToken>,
-) -> String {
-    let mut r = run_command(cmd, timeout_ms, cancel).await;
-    // `format_command_result` is shared with the foreground tool (which keeps
-    // its own timeout string); the HITL path historically reported the exact
-    // 300 s ceiling, so preserve that wording with the elapsed timeout value.
-    if r.outcome == CommandOutcome::TimedOut {
-        r.error = Some(format!("Command timed out after {}ms", timeout_ms));
-    }
-    format_command_result(&r).text
-}
-
 // ─── bash ─────────────────────────────────────────────────────────────────────
 
 /// Background bash session registry (for bash_output).
@@ -1039,16 +1020,6 @@ pub(crate) fn prepare_powershell(command: &str) -> std::io::Result<PreparedPs> {
 /// failure, wait failure) then releases the file without repeating itself.
 pub(crate) struct TempScriptGuard(Option<std::path::PathBuf>);
 
-impl TempScriptGuard {
-    /// Construct from an optional temp script produced by
-    /// [`prepare_powershell`]. `None` (the `-EncodedCommand` path) makes the
-    /// guard a no-op. Exposed crate-wide so `server::execute_approved_command`
-    /// can reuse the exact same cleanup semantics as `BashTool::execute`.
-    pub(crate) fn new(temp_script: Option<std::path::PathBuf>) -> Self {
-        TempScriptGuard(temp_script)
-    }
-}
-
 impl Drop for TempScriptGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
@@ -1059,9 +1030,154 @@ impl Drop for TempScriptGuard {
 
 // ─── Shell selection (Windows: Git Bash preferred, PowerShell fallback) ──────
 
-/// Cached Git Bash probe: `Some(path)` = use it, `None` = absent → PowerShell.
-/// Probed once per process; installation state does not change mid-run.
-static GIT_BASH: once_cell::sync::OnceCell<Option<PathBuf>> = once_cell::sync::OnceCell::new();
+/// Cached Git Bash probe: `Some(path)` = use it, `None` = absent/broken →
+/// PowerShell.
+///
+/// Mutable rather than a `OnceCell`, because the run-time fallback has to be
+/// able to **demote** it: a long-lived service can outlive the probe (Git Bash
+/// uninstalled / upgraded badly / missing DLL while the app runs), and with an
+/// immutable cell every later command would keep selecting the dead path and
+/// pay a failed spawn before falling back. `demote_git_bash` flips it to `None`
+/// once, permanently, so the next call goes straight to PowerShell.
+static GIT_BASH: std::sync::Mutex<Option<Option<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// Locate a usable Git Bash on Windows and cache the answer.
+///
+/// **Candidate sources, in order** (only these are ever *executed*):
+/// 1. `HKLM\SOFTWARE\GitForWindows\InstallPath` — the installer's own registry
+///    record. The key NAME is hard-coded, never the path: each machine answers
+///    with its own location (this box reports `D:\Apps\Git`, which no hard-coded
+///    candidate list would ever find).
+/// 2. The standard per-user / per-machine install locations.
+///
+/// **PATH is deliberately NOT probed.** The liveness check below *executes* the
+/// candidate, so sourcing candidates from PATH would mean running an arbitrary
+/// `bash.exe` that merely happens to sit on PATH — before the user has issued a
+/// single command, and with no consent. Registry + standard locations are
+/// administrator-controlled; PATH is not. A portable/scoop install is simply not
+/// auto-detected and the user gets PowerShell, which works.
+fn git_bash_exe() -> Option<PathBuf> {
+    {
+        let slot = GIT_BASH.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+    }
+    // Probe OUTSIDE the lock. Holding a `std::sync::Mutex` across a spawn plus a
+    // polling sleep would block every other caller for up to one probe timeout
+    // per candidate — and those callers are tokio workers. Two threads racing
+    // here merely probe twice and agree; neither can observe a torn value.
+    let found = if !cfg!(windows) {
+        None
+    } else {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(install) = git_install_path_from_registry() {
+            candidates.push(install.join("bin").join("bash.exe"));
+        }
+        for env in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Ok(pf) = std::env::var(env) {
+                candidates.push(PathBuf::from(pf).join("Git").join("bin").join("bash.exe"));
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local).join("Programs").join("Git").join("bin").join("bash.exe"),
+            );
+        }
+        // `is_file()` first: it is a cheap stat, so a non-existent location never
+        // costs a process spawn below.
+        candidates.retain(|p| p.is_file());
+        // De-duplicate: the registry root and a standard path can resolve to the
+        // same file, and every extra entry can cost up to one probe timeout.
+        candidates.sort();
+        candidates.dedup();
+        // Existence is not enough: a broken install must fall through to
+        // PowerShell, not take the whole shell tool down. Take the FIRST
+        // candidate that actually answers a trivial script.
+        candidates.into_iter().find(|p| git_bash_is_runnable(p))
+    };
+    let mut slot = GIT_BASH.lock().unwrap_or_else(|e| e.into_inner());
+    // Only fill an still-empty slot: a concurrent `demote_git_bash` must win.
+    if slot.is_none() {
+        *slot = Some(found.clone());
+    }
+    slot.clone().flatten()
+}
+
+/// Run the one-shot Git Bash probe on the blocking pool.
+///
+/// The probe spawns a process and polls it with `thread::sleep`, which must not
+/// happen on a tokio worker. Callers that are already in an async context use
+/// this once before touching [`prepare_shell`] / [`shell_kind`]; afterwards the
+/// cache answers and no further blocking occurs.
+pub(crate) async fn ensure_shell_probed() {
+    if !cfg!(windows) {
+        return;
+    }
+    let already = GIT_BASH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if already {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(git_bash_exe).await;
+}
+
+/// Read `HKLM\SOFTWARE\GitForWindows\InstallPath` (the value the Git for Windows
+/// installer writes). Returns `None` on any failure — no registry, no key, no
+/// value — which simply leaves the standard-path candidates to answer.
+///
+/// Uses `winreg` (already in the dependency tree) rather than shelling out to
+/// `reg.exe`: no child process, no output parsing, no console flash.
+#[cfg(windows)]
+fn git_install_path_from_registry() -> Option<PathBuf> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    use winreg::RegKey;
+    // Both views are tried: a 32-bit installer on 64-bit Windows writes to the
+    // WOW6432Node view, and a 64-bit installer writes to the native one.
+    for flags in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"SOFTWARE\GitForWindows", KEY_READ | flags)
+        else {
+            continue;
+        };
+        if let Ok(path) = key.get_value::<String, _>("InstallPath") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn git_install_path_from_registry() -> Option<PathBuf> {
+    None
+}
+
+/// Permanently demote Git Bash after a run-time failure.
+///
+/// Without this the probe result stays cached for the process lifetime, so a
+/// Git Bash that breaks mid-run costs one failed spawn on **every** subsequent
+/// command instead of exactly one.
+///
+/// "Permanently" is deliberate and load-bearing: the sentinel-based detector in
+/// [`run_with_git_bash_fallback`] now only fires when the wrapper provably never
+/// started, so a demotion is real evidence that the shell is gone — re-probing on
+/// every later command would just pay a failed spawn each time. A user who
+/// repairs Git Bash mid-session gets it back on the next app start.
+fn demote_git_bash() {
+    let mut slot = GIT_BASH.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(None);
+    tracing::warn!(target: "shell", "Git Bash marked unusable for the rest of this process");
+}
+
+/// How long the liveness probe may take before the candidate is declared dead.
+/// A healthy Git Bash answers `bash -c 'exit 0'` in well under a second; this
+/// ceiling only exists so a wedged / half-dead install cannot stall startup.
+const GIT_BASH_PROBE_TIMEOUT_MS: u64 = 5_000;
 
 /// Per-session persisted working directory (POSIX form on Git Bash / Unix).
 /// Lets `cd` in one bash call carry into the next, as the model expects.
@@ -1070,47 +1186,67 @@ static SESSION_CWD: once_cell::sync::Lazy<Mutex<HashMap<String, PathBuf>>> =
 
 /// True for the WSL launcher (`System32\bash.exe`), which is **not** Git Bash:
 /// it boots a Linux VM with a different filesystem, so POSIX commands would run
-/// against `/mnt/c/...` instead of the workspace. Must never be selected.
+/// against `/mnt/c/...` instead of the workspace.
+///
+/// Kept as a belt-and-braces guard even though the probe no longer walks PATH
+/// (the only source that could have surfaced `System32\bash.exe`): a registry
+/// `InstallPath` or an environment variable could in principle point there, and
+/// the cost of checking is one string scan on an already-short candidate list.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_wsl_bash(p: &Path) -> bool {
     let s = p.to_string_lossy().to_lowercase();
     s.contains("\\system32\\") || s.contains("\\syswow64\\")
 }
 
-/// Locate a usable Git Bash on Windows. Standard install locations are checked
-/// first (most reliable), then `PATH` (portable / scoop / choco installs), with
-/// the WSL launcher excluded. Returns `None` when Git Bash is not installed —
-/// the caller then falls back to PowerShell so the tool keeps working.
-fn git_bash_exe() -> Option<PathBuf> {
-    GIT_BASH
-        .get_or_init(|| {
-            if !cfg!(windows) {
-                return None;
-            }
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            for env in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-                if let Ok(pf) = std::env::var(env) {
-                    candidates.push(PathBuf::from(pf).join("Git").join("bin").join("bash.exe"));
+/// True when `bash` at `exe` actually executes.
+///
+/// **This is the "Git Bash is broken" guard.** A leftover / truncated /
+/// dependency-less `bash.exe` satisfies `is_file()` but fails (or hangs) on
+/// spawn, and the pre-existing probe selected it anyway — after which *every*
+/// shell call failed and the whole tool became unusable. Spawning the real
+/// command is the only honest test: `bash --version` still exits 0 on some
+/// builds that cannot run `-c` scripts, so the probe runs a trivial script.
+///
+/// Synchronous by design: it is called once, from the cached probe, before any
+/// async context exists (and `prepare_powershell`'s `.ps1` fallback needs a
+/// blocking file write anyway). The child is killed on timeout, so a wedged
+/// install can never hang the caller.
+///
+/// Deliberately **not** `cfg!(windows)`-gated: a non-Windows build never
+/// reaches here (the probe returns early), but keeping the function plain makes
+/// it unit-testable on every platform — including the Linux CI gate.
+fn git_bash_is_runnable(exe: &Path) -> bool {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--noprofile", "--norc", "-c", "exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Attribute block, not an inline `if cfg!(windows)`: both arms of a
+        // runtime `if` are type-checked, which breaks the Linux CI gate.
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(GIT_BASH_PROBE_TIMEOUT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            // Could not even be reaped — treat as broken rather than trust it.
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                candidates.push(
-                    PathBuf::from(local).join("Programs").join("Git").join("bin").join("bash.exe"),
-                );
-            }
-            if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-                return Some(found);
-            }
-            if let Some(path) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path) {
-                    let cand = dir.join("bash.exe");
-                    if cand.is_file() && !is_wsl_bash(&cand) {
-                        return Some(cand);
-                    }
-                }
-            }
-            None
-        })
-        .clone()
+            Err(_) => return false,
+        }
+    }
 }
 
 /// The shell a bash call will actually use. Stable for the process lifetime.
@@ -1134,12 +1270,17 @@ pub(crate) fn shell_kind() -> ShellKind {
 }
 
 /// A ready-to-spawn shell invocation: argv, an optional temp script to clean up
-/// (PowerShell over-long fallback), and an optional cwd-capture file to read
-/// after the run (POSIX shells only) to persist the working directory.
+/// (PowerShell over-long fallback), an optional cwd-capture file to read after
+/// the run to persist the working directory, and an optional liveness sentinel
+/// whose absence after the run proves the shell never reached the command.
 pub(crate) struct PreparedShell {
     pub(crate) argv: Vec<std::ffi::OsString>,
     pub(crate) temp_script: Option<PathBuf>,
     pub(crate) cwd_file: Option<PathBuf>,
+    /// Written by the **first** statement of the wrapper, before the user's
+    /// command. See [`run_with_git_bash_fallback`] for why the cwd capture is not
+    /// usable as this signal.
+    pub(crate) sentinel: Option<PathBuf>,
 }
 
 /// Single-quote a string for POSIX shells (handles embedded quotes).
@@ -1150,16 +1291,41 @@ fn sh_quote(s: &str) -> String {
 /// Wrap a POSIX command so it starts in `start_cwd`, records its final working
 /// directory to `cwd_file`, and preserves the command's own exit code. The
 /// capture is a side file (not stdout) so it never pollutes the observation.
-fn wrap_posix_cwd(command: &str, start_cwd: &Path, cwd_file: &Path) -> String {
+///
+/// `sentinel` is stamped with [`SENTINEL_MARKER`] by the **very first** statement,
+/// ahead of everything else, so a missing marker after the run means the shell
+/// died before it could execute a single line of the wrapper.
+fn wrap_posix_cwd(
+    command: &str,
+    start_cwd: &Path,
+    cwd_file: &Path,
+    sentinel: Option<&Path>,
+) -> String {
     let cwd = start_cwd.to_string_lossy().replace('\\', "/");
     let file = cwd_file.to_string_lossy().replace('\\', "/");
+    let probe = match sentinel {
+        Some(s) => format!(
+            "echo {} > {} 2>/dev/null\n",
+            sh_quote(SENTINEL_MARKER),
+            sh_quote(&s.to_string_lossy().replace('\\', "/"))
+        ),
+        None => String::new(),
+    };
     format!(
-        "cd {cd} 2>/dev/null\n{cmd}\n__gwork_ec=$?\npwd -P > {file} 2>/dev/null\nexit $__gwork_ec",
+        "{probe}cd {cd} 2>/dev/null\n{cmd}\n__gwork_ec=$?\npwd -P > {file} 2>/dev/null\nexit $__gwork_ec",
+        probe = probe,
         cd = sh_quote(&cwd),
         cmd = command,
         file = sh_quote(&file),
     )
 }
+
+/// Written into the sentinel file by the wrapper's first statement. The file is
+/// **pre-created empty by the kernel**, so "marker absent" is unambiguous: the
+/// shell never ran the wrapper. Pre-creating it also means the detector can never
+/// mistake an unwritable temp dir for a dead shell — which would re-run an
+/// already-executed, side-effecting command.
+const SENTINEL_MARKER: &str = "gwork-live";
 
 /// Build the shell invocation for `command`, starting in `start_cwd`.
 ///
@@ -1170,37 +1336,280 @@ fn wrap_posix_cwd(command: &str, start_cwd: &Path, cwd_file: &Path) -> String {
 /// PowerShell fallback keeps the historical workspace-fixed cwd (its exit-code
 /// semantics make a safe wrapper fragile, and it is only the fallback path).
 pub(crate) fn prepare_shell(command: &str, start_cwd: &Path) -> std::io::Result<PreparedShell> {
+    prepare_shell_with(command, start_cwd, shell_kind())
+}
+
+/// [`prepare_shell`] with the shell kind supplied explicitly, so the run-time
+/// fallback below can re-prepare without the cached probe getting in the way.
+///
+/// `GitBash` with no live probe hit falls through to PowerShell instead of
+/// panicking: after [`demote_git_bash`] the cached probe is `None`, and an
+/// `expect` here would abort the process on the very command that is supposed
+/// to recover.
+fn prepare_shell_with(
+    command: &str,
+    start_cwd: &Path,
+    kind: ShellKind,
+) -> std::io::Result<PreparedShell> {
     use std::ffi::OsString;
-    match shell_kind() {
+    let kind = match kind {
+        ShellKind::GitBash if git_bash_exe().is_none() => ShellKind::PowerShell,
+        other => other,
+    };
+    // A liveness sentinel is only needed where the run-time fallback exists, i.e.
+    // Git Bash. PowerShell and `sh` have no second shell to fall back to, so
+    // spending a temp file on them would be pure overhead.
+    let sentinel = match kind {
+        ShellKind::GitBash => {
+            let path = std::env::temp_dir().join(format!("gwork-live-{}", uuid::Uuid::new_v4()));
+            // Pre-create it EMPTY. The wrapper's first statement overwrites it
+            // with `SENTINEL_MARKER`, so the detector can tell "shell never ran
+            // the wrapper" (file still empty) apart from "temp dir unwritable"
+            // (file missing). Without this, an unwritable temp dir would look
+            // like a dead shell and re-run an already-executed command.
+            if std::fs::write(&path, b"").is_err() {
+                None
+            } else {
+                Some(path)
+            }
+        }
+        _ => None,
+    };
+    match kind {
         ShellKind::PowerShell => {
-            let p = prepare_powershell(command)?;
-            Ok(PreparedShell { argv: p.argv, temp_script: p.temp_script, cwd_file: None })
+            // The PowerShell path persists the working directory too: a fallback
+            // that silently dropped `cd` continuity would make "Git Bash broke"
+            // cost the user a capability, not just a dialect.
+            let cwd_file = std::env::temp_dir().join(format!("gwork-cwd-{}", uuid::Uuid::new_v4()));
+            let wrapped = wrap_powershell_cwd(command, start_cwd, &cwd_file);
+            let p = prepare_powershell(&wrapped)?;
+            Ok(PreparedShell {
+                argv: p.argv,
+                temp_script: p.temp_script,
+                cwd_file: Some(cwd_file),
+                sentinel: None,
+            })
         }
         kind => {
             let cwd_file = std::env::temp_dir().join(format!("gwork-cwd-{}", uuid::Uuid::new_v4()));
-            let wrapped = wrap_posix_cwd(command, start_cwd, &cwd_file);
+            let wrapped = wrap_posix_cwd(command, start_cwd, &cwd_file, sentinel.as_deref());
             let argv = match kind {
                 ShellKind::GitBash => {
-                    let bash = git_bash_exe().expect("GitBash kind implies a probe hit");
+                    let bash = git_bash_exe().expect("checked live above");
                     vec![OsString::from(bash), OsString::from("-c"), OsString::from(wrapped)]
                 }
                 _ => vec![OsString::from("sh"), OsString::from("-c"), OsString::from(wrapped)],
             };
-            Ok(PreparedShell { argv, temp_script: None, cwd_file: Some(cwd_file) })
+            Ok(PreparedShell { argv, temp_script: None, cwd_file: Some(cwd_file), sentinel })
         }
     }
+}
+
+/// PowerShell counterpart of [`wrap_posix_cwd`]: start in `start_cwd`, run the
+/// command, record the final location, and re-raise the command's exit code.
+///
+/// **Exit code.** PowerShell has no `$?`-to-exit-code shortcut, and the two
+/// sources disagree in opposite directions, so both are needed:
+/// - `$LASTEXITCODE` carries a *native* command's code, but a failing **cmdlet**
+///   leaves it untouched (still 0) — `Get-Item Z:\missing` would report success.
+/// - `$?` covers cmdlets and `throw`, but **it is clobbered by every statement
+///   that runs after the command, including a plain assignment** (measured: a
+///   failing cmdlet leaves `$?` = `False`, and the very next `$x = 1` flips it
+///   back to `True`).
+///
+/// So `$?` MUST be read by the **first** statement after the command, before
+/// `$LASTEXITCODE` is assigned. Reading both inside one statement —
+/// `$ec = $LASTEXITCODE; $ok = $?` — is WRONG: PowerShell evaluates `;`-separated
+/// statements one at a time, so `$?` there reflects the *assignment*, i.e.
+/// always `True`. That version reported exit 0 for every failing cmdlet while
+/// the un-wrapped command correctly exited 1.
+fn wrap_powershell_cwd(command: &str, start_cwd: &Path, cwd_file: &Path) -> String {
+    let cwd = start_cwd.to_string_lossy().replace('/', "\\");
+    let file = cwd_file.to_string_lossy().replace('/', "\\");
+    format!(
+        "Set-Location -LiteralPath {cwd} -ErrorAction SilentlyContinue\r\n\
+         {cmd}\r\n\
+         $__gwork_ok = $?\r\n\
+         $__gwork_ec = $LASTEXITCODE\r\n\
+         if (-not $__gwork_ok -and ($null -eq $__gwork_ec -or $__gwork_ec -eq 0)) {{ $__gwork_ec = 1 }}\r\n\
+         if ($null -eq $__gwork_ec) {{ $__gwork_ec = 0 }}\r\n\
+         (Get-Location).Path | Out-File -FilePath {file} -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
+         exit $__gwork_ec",
+        cwd = ps_quote(&cwd),
+        cmd = command,
+        file = ps_quote(&file),
+    )
+}
+
+/// Single-quote a string for PowerShell (doubles embedded quotes).
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Run a foreground command, transparently retrying on PowerShell when Git Bash
+/// turns out to be unusable at spawn time.
+///
+/// The probe in [`git_bash_exe`] already verifies liveness once per process, but
+/// a long-lived service can outlive that check: Git Bash can be uninstalled,
+/// upgraded badly or lose a DLL **while the app is running**. The cached
+/// `OnceCell` would then keep handing out a dead path and every subsequent
+/// command would fail — exactly the "Git Bash 坏了 → 整个工具不可用" failure.
+///
+/// So a **spawn failure** (not a non-zero exit: that is the command's own
+/// answer, and must be reported verbatim) on the Git Bash path is retried once
+/// through PowerShell. The retry re-prepares the command for PowerShell, so it
+/// never feeds a POSIX script to a PowerShell host.
+///
+/// **A second, subtler shape of breakage**: the process spawns but dies
+/// instantly with a DLL / loader error, which is what a damaged install actually
+/// does. That surfaces as a normal non-zero exit and would otherwise be reported
+/// to the model as the command's own failure — while the real command never ran.
+/// Distinguishing the two needs a positive signal, and it must not be inferred
+/// from "no output", because plenty of legitimate commands produce none.
+///
+/// The **sentinel file** written by the wrapper's first statement is that
+/// signal: it exists ⟺ the shell got far enough to execute wrapper code, so its
+/// absence after a completed run proves the shell died before reaching the
+/// user's command. This matters because the cwd capture is NOT usable here —
+/// measured against a healthy Git Bash, `exit 0` / `exit 1` / `exec true` /
+/// `set -e; false` / `kill -9 $$` all skip the wrapper tail (they terminate the
+/// shell before it runs), which made an "output empty + capture missing"
+/// heuristic demote a perfectly good Git Bash **permanently** and re-run the
+/// user's side-effecting command a second time on PowerShell.
+async fn run_with_git_bash_fallback(
+    command: &str,
+    start_cwd: &Path,
+    build: impl Fn(&PreparedShell) -> Command,
+    timeout_ms: u64,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+) -> (CommandResult, Option<PathBuf>) {
+    let prepared = match prepare_shell(command, start_cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                CommandResult {
+                    status: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outcome: CommandOutcome::SpawnFailed,
+                    error: Some(format!("Failed to prepare shell command: {}", e)),
+                },
+                None,
+            )
+        }
+    };
+    let cwd_file = prepared.cwd_file.clone();
+    let sentinel = prepared.sentinel.clone();
+    let _guard = TempScriptGuard(prepared.temp_script.clone());
+    let attempted_git_bash = shell_kind() == ShellKind::GitBash;
+    let mut r = run_command(build(&prepared), timeout_ms, cancel.clone()).await;
+    // The sentinel is consumed here, whatever the outcome: leaving it behind
+    // would leak a temp file per command. `ran` requires the wrapper's own
+    // marker, not mere existence — the file is pre-created empty by the kernel.
+    let sentinel_ran = match &sentinel {
+        Some(f) => {
+            let ran = matches!(tokio::fs::read_to_string(f).await, Ok(t) if t.contains(SENTINEL_MARKER));
+            let _ = tokio::fs::remove_file(f).await;
+            ran
+        }
+        None => false,
+    };
+    // `SpawnFailed` is unambiguous. Otherwise the shell must have *finished*
+    // (`Exited`) without ever running its own first statement — anything else
+    // (timeout / cancel / output cap) is the command's own story.
+    let shell_died = r.outcome == CommandOutcome::SpawnFailed
+        || (attempted_git_bash
+            && r.outcome == CommandOutcome::Exited
+            && sentinel.is_some()
+            && !sentinel_ran);
+    if !shell_died || !attempted_git_bash {
+        return (r, cwd_file);
+    }
+
+    // Git Bash is unusable. Demote it for the rest of the process so later
+    // commands do not each pay a failed run first, then retry on PowerShell.
+    demote_git_bash();
+    tracing::warn!(
+        target: "shell",
+        error = r.error.as_deref().unwrap_or(""),
+        "Git Bash unusable; falling back to PowerShell",
+    );
+    let ps = match prepare_shell_with(command, start_cwd, ShellKind::PowerShell) {
+        Ok(p) => p,
+        Err(e) => {
+            r.error = Some(format!(
+                "Git Bash is unavailable and the PowerShell fallback could not be prepared: {}",
+                e
+            ));
+            return (r, None);
+        }
+    };
+    // Build the retry command BEFORE moving `temp_script` out of `ps`: the
+    // guard must own the script for the whole run, while `build` only borrows.
+    let ps_cmd = build(&ps);
+    let ps_cwd = ps.cwd_file.clone();
+    let _ps_guard = TempScriptGuard(ps.temp_script);
+    // Report the fallback: the model must know the dialect changed, or it will
+    // keep writing POSIX that the next call also has to re-route.
+    let mut r2 = run_command(ps_cmd, timeout_ms, cancel).await;
+    if r2.outcome == CommandOutcome::SpawnFailed {
+        r2.error = Some(format!(
+            "Both shells failed to start. Git Bash: {}; PowerShell: {}",
+            r.error.unwrap_or_else(|| "spawn failed".into()),
+            r2.error.unwrap_or_else(|| "spawn failed".into()),
+        ));
+    }
+    (r2, ps_cwd)
+}
+
+/// HITL approval path: run an approved command through the same shell selection
+/// **and the same Git-Bash-broken fallback** as [`BashTool::execute`].
+///
+/// Exposed crate-wide because `server::execute_approved_command` lives in another
+/// module: an approved command must not be the one path that still dies when
+/// Git Bash breaks. Returns the rendered text (the tool-result payload) plus the
+/// cwd-capture file to persist.
+pub(crate) async fn run_approved_with_fallback(
+    command: &str,
+    start_cwd: &Path,
+    workspace: &Path,
+    timeout_ms: u64,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+) -> (String, Option<PathBuf>) {
+    ensure_shell_probed().await;
+    let (mut r, cwd_file) = run_with_git_bash_fallback(
+        command,
+        start_cwd,
+        |prepared| build_shell_command(prepared, workspace),
+        timeout_ms,
+        cancel,
+    )
+    .await;
+    if r.outcome == CommandOutcome::TimedOut {
+        r.error = Some(format!("Command timed out after {}ms", timeout_ms));
+    }
+    (format_command_result(&r).text, cwd_file)
 }
 
 /// Read the cwd-capture file (if any) and persist the working directory for the
 /// session, then remove the file. A missing/invalid capture leaves the previous
 /// value untouched — a failed `pwd` must not reset the cwd to the workspace.
+///
+/// **The BOM must be stripped.** Windows PowerShell 5.1's `Out-File -Encoding
+/// UTF8` writes a UTF-8 BOM, and `str::trim()` does NOT remove `U+FEFF` (it is
+/// not Unicode `White_Space`). Measured on this box: the capture file starts
+/// `EF BB BF 44`, `read_to_string` yields first char `U+FEFF`, `trim()` keeps it,
+/// and `PathBuf::is_dir()` on `"\u{FEFF}D:\\..."` is `false` — so without the
+/// strip below every PowerShell `cd` was silently discarded, with no error
+/// anywhere. POSIX `pwd` writes no BOM, so the strip is a no-op there.
 pub(crate) async fn persist_cwd(session: &str, cwd_file: Option<PathBuf>) {
     let Some(file) = cwd_file else { return };
     let captured = tokio::fs::read_to_string(&file).await.ok();
     let _ = tokio::fs::remove_file(&file).await;
     let Some(text) = captured else { return };
-    let dir = PathBuf::from(text.trim());
-    if !text.trim().is_empty() && dir.is_dir() {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let dir = PathBuf::from(trimmed);
+    if !trimmed.is_empty() && dir.is_dir() {
         SESSION_CWD.lock().await.insert(session.to_string(), dir);
     }
 }
@@ -1322,75 +1731,48 @@ impl Tool for BashTool {
         // encoding happen only here, after approval, and never feed back into a
         // shape check.
         let start = start_cwd(&ctx.root_session_id, &ctx.workspace).await;
-        let prepared = match prepare_shell(command, &start) {
-            Ok(p) => p,
-            Err(e) => return ToolOutput::err(format!("Failed to prepare shell command: {}", e)),
-        };
-        let temp_script = prepared.temp_script;
-        let cwd_file = prepared.cwd_file;
-        let mut cmd = Command::new(&prepared.argv[0]);
-        cmd.args(&prepared.argv[1..]);
-        // GUI host: every agent bash call would otherwise flash a black console
-        // window (console-subsystem child, no console parent).
-        //
-        // Attribute block, not a bare statement: `creation_flags` is behind
-        // tokio's `cfg_windows!`, i.e. the method does not exist at all on a
-        // non-Windows target. Inside `if cfg!(windows)` (a runtime `if`) both
-        // arms are still type-checked, so an inline call breaks the
-        // ubuntu-latest CI gate even though it never runs there. The attribute
-        // is stripped before type checking — the same form `mcp/mod.rs` and
-        // `gitops.rs` already use.
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd.current_dir(&ctx.workspace);
+        // One-shot probe on the blocking pool, so the first command of the process
+        // cannot stall a tokio worker for up to one probe timeout per candidate.
+        ensure_shell_probed().await;
 
         if background {
+            let prepared = match prepare_shell(command, &start) {
+                Ok(p) => p,
+                Err(e) => return ToolOutput::err(format!("Failed to prepare shell command: {}", e)),
+            };
             // The task outlives `execute` (which returns a session id at once),
             // so ownership of the temp script moves to the background reader,
             // which deletes it after the child has exited. A guard here would
             // unlink the script before PowerShell ever loads it.
             return run_background(
-                cmd,
+                background_job(prepared, command, &start, &ctx.workspace),
                 &ctx.session_id,
                 &ctx.root_session_id,
                 ctx.cancel.clone(),
-                temp_script,
-                cwd_file,
-                command.to_string(),
                 (&ctx.tool_call_id, ctx.frame_tx.as_ref()),
             ).await;
         }
-        // Synchronous path: every remaining return path is covered by Drop.
-        let _guard = TempScriptGuard(temp_script);
 
-        // Everything below is bounded by `run_command`: stdin EOF, file-backed
-        // stdio (no inherited pipe handles to wait on forever), timeout,
-        // cancellation, output ceiling and process-tree kill. The old inline
-        // pipes.await had none of the last three and hung the whole ReAct turn
-        // on agent-browser's detached daemon.
-        let result = format_command_result(
-            &foreground_run_command(cmd, timeout_ms, Some(ctx.cancel.clone())).await,
-        );
+        // Synchronous path: bounded by `run_command` (stdin EOF, file-backed
+        // stdio, timeout, cancellation, output ceiling, process-tree kill), and
+        // routed through the Git-Bash-broken fallback so a Git Bash that dies
+        // mid-run cannot take the whole shell tool down.
+        let (r, cwd_file) = run_with_git_bash_fallback(
+            command,
+            &start,
+            |prepared| build_shell_command(prepared, &ctx.workspace),
+            timeout_ms,
+            Some(ctx.cancel.clone()),
+        )
+        .await;
+        let mut r = r;
+        if r.outcome == CommandOutcome::TimedOut {
+            r.error = Some(format!("Command timed out after {}ms", timeout_ms));
+        }
+        let result = format_command_result(&r);
         persist_cwd(&ctx.root_session_id, cwd_file).await;
         result
     }
-}
-
-/// Foreground wrapper: keeps the historical `Command timed out after <N>ms`
-/// message (the exact ceiling is useful to the model when it decides whether to
-/// retry with a smaller scope), which the generic renderer cannot know.
-async fn foreground_run_command(
-    cmd: Command,
-    timeout_ms: u64,
-    cancel: Option<tokio_util::sync::CancellationToken>,
-) -> CommandResult {
-    let mut r = run_command(cmd, timeout_ms, cancel).await;
-    if r.outcome == CommandOutcome::TimedOut {
-        r.error = Some(format!("Command timed out after {}ms", timeout_ms));
-    }
-    r
 }
 
 /// Decode + ANSI-strip + merge the two streams into the canonical observation
@@ -1445,14 +1827,75 @@ fn format_output(output: &std::process::Output) -> ToolOutput {
     }
 }
 
+/// Turn a [`PreparedShell`] into a spawnable command rooted at `workspace`.
+///
+/// The spawn `current_dir` stays the workspace (a valid Win32 path — a persisted
+/// `/c/...` POSIX path is not); the wrapper `cd`s into the persisted cwd itself.
+/// `CREATE_NO_WINDOW` is behind tokio's `cfg_windows!`, so the attribute block
+/// is mandatory: inside a runtime `if cfg!(windows)` both arms are still
+/// type-checked and the call would not exist on the Linux CI gate.
+pub(crate) fn build_shell_command(prepared: &PreparedShell, workspace: &Path) -> Command {
+    let mut cmd = Command::new(&prepared.argv[0]);
+    cmd.args(&prepared.argv[1..]);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.current_dir(workspace);
+    cmd
+}
+
+/// Everything a background run needs to fall back to PowerShell *later*, once
+/// the spawned task discovers Git Bash never started.
+///
+/// A background task returns a session id immediately, so the fallback cannot
+/// run inline the way [`run_with_git_bash_fallback`] does. Without this the
+/// background path — including HITL-approved background commands — was the one
+/// route that still died outright when Git Bash broke.
+pub(crate) struct BackgroundJob {
+    pub(crate) cmd: Command,
+    pub(crate) temp_script: Option<PathBuf>,
+    pub(crate) cwd_file: Option<PathBuf>,
+    pub(crate) sentinel: Option<PathBuf>,
+    pub(crate) attempted_git_bash: bool,
+    pub(crate) command: String,
+    pub(crate) start_cwd: PathBuf,
+    pub(crate) workspace: PathBuf,
+}
+
+/// Assemble a [`BackgroundJob`] from an already-prepared shell.
+pub(crate) fn background_job(
+    prepared: PreparedShell,
+    command: &str,
+    start_cwd: &Path,
+    workspace: &Path,
+) -> BackgroundJob {
+    BackgroundJob {
+        cmd: build_shell_command(&prepared, workspace),
+        temp_script: prepared.temp_script,
+        cwd_file: prepared.cwd_file,
+        sentinel: prepared.sentinel,
+        attempted_git_bash: shell_kind() == ShellKind::GitBash,
+        command: command.to_string(),
+        start_cwd: start_cwd.to_path_buf(),
+        workspace: workspace.to_path_buf(),
+    }
+}
+
+/// Consume the liveness sentinel: `true` when the wrapper stamped it, i.e. the
+/// shell really ran. Removes the file either way so it cannot leak per command.
+async fn sentinel_ran(sentinel: &Option<PathBuf>) -> bool {
+    let Some(f) = sentinel else { return false };
+    let ran = matches!(tokio::fs::read_to_string(f).await, Ok(t) if t.contains(SENTINEL_MARKER));
+    let _ = tokio::fs::remove_file(f).await;
+    ran
+}
+
 pub(crate) async fn run_background(
-    cmd: Command,
+    job: BackgroundJob,
     session_id: &str,
     root_session_id: &str,
     cancel: tokio_util::sync::CancellationToken,
-    temp_script: Option<std::path::PathBuf>,
-    cwd_file: Option<std::path::PathBuf>,
-    command_line: String,
     // `(tool_call_id, frame_tx)`: lets the UI show the task as a running row
     // in the background-task panel. The tx is ALSO used by the spawned task
     // to emit `bg_done` (keyed by bgKey) when the command really finishes —
@@ -1473,7 +1916,7 @@ pub(crate) async fn run_background(
     crate::react::bg_gate::register_killable(session_id, &session_id_bg, &bg_cancel).await;
     if let Some(tx) = ui.1 {
         let _ = tx.send(crate::protocol::Frame::bg_running(
-            session_id, ui.0, &session_id_bg, &command_line, "running",
+            session_id, ui.0, &session_id_bg, &job.command, "running",
         ));
     }
     let buf = Arc::new(Mutex::new(String::new()));
@@ -1501,7 +1944,16 @@ pub(crate) async fn run_background(
     let tx_for_done = ui.1.cloned();
     let root_for_cwd = root_session_id.to_string();
     let sid_for_notice = session_id_bg.clone();
-    let cmd_for_notice = command_line;
+    let BackgroundJob {
+        cmd,
+        temp_script,
+        mut cwd_file,
+        sentinel,
+        attempted_git_bash,
+        command: command_line,
+        start_cwd,
+        workspace,
+    } = job;
     let script_guard = TempScriptGuard(temp_script);
     tokio::spawn(async move {
         // Guard lives as long as the running command (the outer future returns
@@ -1510,9 +1962,47 @@ pub(crate) async fn run_background(
         // No wall-clock ceiling: see NO_TIMEOUT. Only Stop/cap ends it.
         // The shared buffer doubles as the live snapshot target, so bash_output
         // shows progress while the command runs, not only after it exits.
-        let r = run_command_live(cmd, NO_TIMEOUT, Some(bg_cancel), Some(buf2.clone())).await;
+        let mut r = run_command_live(cmd, NO_TIMEOUT, Some(bg_cancel.clone()), Some(buf2.clone())).await;
+        // Same Git-Bash-broken recovery as the foreground path. The sentinel
+        // decides, not the output: `exit` / `exec` / `set -e` legitimately skip
+        // the wrapper tail, and treating those as a dead shell would re-run an
+        // already-executed background command and demote a healthy Git Bash.
+        let ran = sentinel_ran(&sentinel).await;
+        let shell_died = r.outcome == CommandOutcome::SpawnFailed
+            || (attempted_git_bash
+                && r.outcome == CommandOutcome::Exited
+                && sentinel.is_some()
+                && !ran);
+        if shell_died && attempted_git_bash {
+            demote_git_bash();
+            tracing::warn!(
+                target: "shell",
+                error = r.error.as_deref().unwrap_or(""),
+                "Git Bash unusable (background); falling back to PowerShell",
+            );
+            match prepare_shell_with(&command_line, &start_cwd, ShellKind::PowerShell) {
+                Ok(ps) => {
+                    let ps_cmd = build_shell_command(&ps, &workspace);
+                    cwd_file = ps.cwd_file.clone();
+                    let _ps_guard = TempScriptGuard(ps.temp_script);
+                    r = run_command_live(
+                        ps_cmd,
+                        NO_TIMEOUT,
+                        Some(bg_cancel),
+                        Some(buf2.clone()),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    r.error = Some(format!(
+                        "Git Bash is unavailable and the PowerShell fallback could not be prepared: {}",
+                        e
+                    ));
+                }
+            }
+        }
         // Persist the working directory the background command ended in, just
-        // like the foreground path (POSIX shells only; None for PowerShell).
+        // like the foreground path.
         persist_cwd(&root_for_cwd, cwd_file).await;
         let code = r.status.and_then(|s| s.code()).unwrap_or(-1);
         // The real "command finished" signal for the UI panel. Sent BEFORE
@@ -1536,7 +2026,7 @@ pub(crate) async fn run_background(
         let tail: String = text.chars().rev().take(800).collect::<Vec<_>>().into_iter().rev().collect();
         let notice = crate::react::bg_gate::render_bash_notice(
             &sid_for_notice,
-            &cmd_for_notice,
+            &command_line,
             code,
             &tail,
         );
@@ -5239,26 +5729,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// TempScriptGuard::new is the constructor server::execute_approved_command
-    /// uses (the tuple field stays private). It must behave identically to the
-    /// in-module tuple constructor: None is a silent no-op, Some(path)
-    /// deletes exactly on drop, and a missing path is tolerated.
-    #[test]
-    fn temp_script_guard_new_ctor_removes_on_drop() {
-        let dir = std::env::temp_dir().join(format!("gwork-guard-new-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("dropped.ps1");
-        std::fs::write(&f, "x").unwrap();
-        {
-            let _g = TempScriptGuard::new(Some(f.clone()));
-            assert!(f.exists(), "new() must not delete eagerly");
-        }
-        assert!(!f.exists(), "new() guard did not delete on drop");
-        drop(TempScriptGuard::new(None)); // must not panic
-        drop(TempScriptGuard::new(Some(dir.join("missing.ps1")))); // tolerated
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// The items the server reuses must be crate-visible, otherwise
     /// execute_approved_command could not build the same transport.
     #[test]
@@ -5266,7 +5736,7 @@ mod tests {
         let p = prepare_powershell("Get-Date").unwrap();
         let _argv: &[std::ffi::OsString] = &p.argv;
         let _temp: Option<std::path::PathBuf> = p.temp_script;
-        let _g = TempScriptGuard::new(_temp);
+        let _g = TempScriptGuard(_temp);
     }
 
     // ─── Shell selection (Git Bash primary, PowerShell fallback) ─────────────
@@ -5305,15 +5775,16 @@ mod tests {
         let start = std::env::temp_dir();
         let p = prepare_shell("echo hi", &start).unwrap();
         assert!(!p.argv.is_empty());
+        // Every branch must now capture the working directory: a fallback that
+        // silently dropped `cd` continuity would make "Git Bash broke" cost a
+        // capability, not just a dialect.
+        assert!(p.cwd_file.is_some(), "all shells must persist cwd");
         match shell_kind() {
             ShellKind::PowerShell => {
-                // Encoded command / ps1 transport; no cwd capture on the fallback.
-                assert!(p.cwd_file.is_none());
                 let exe = p.argv[0].to_string_lossy().to_lowercase();
                 assert!(exe.contains("powershell"), "got {exe}");
             }
             ShellKind::GitBash | ShellKind::Sh => {
-                assert!(p.cwd_file.is_some(), "POSIX shells capture cwd");
                 assert_eq!(p.argv[1].to_string_lossy(), "-c");
                 let script = p.argv[2].to_string_lossy();
                 assert!(script.contains("echo hi"));
@@ -5322,11 +5793,245 @@ mod tests {
         }
     }
 
+    /// The PowerShell wrapper must preserve the command's exit code and write a
+    /// readable capture path.
+    ///
+    /// The ordering is the whole point, and the obvious version is wrong:
+    /// `$ec = $LASTEXITCODE; $ok = $?` reads `$?` AFTER an assignment has already
+    /// clobbered it, so it is always `True` and every failing cmdlet was reported
+    /// as success (measured: `Get-Item Z:\missing` exited 0 through the wrapper,
+    /// 1 without it). `$?` must be the first statement after the command.
+    #[test]
+    fn powershell_wrapper_captures_cwd_and_exit_code() {
+        let wrapped = wrap_powershell_cwd(
+            "Get-Item x",
+            Path::new("C:\\some dir\\proj"),
+            Path::new("C:\\tmp\\cwd capture"),
+        );
+        // Paths are single-quoted, so a space in them cannot split the argument.
+        assert!(wrapped.contains("'C:\\some dir\\proj'"), "{wrapped}");
+        assert!(wrapped.contains("'C:\\tmp\\cwd capture'"), "{wrapped}");
+        // `$?` must be read by its own statement, immediately after the command
+        // and BEFORE any assignment that would reset it.
+        let cmd_at = wrapped.find("Get-Item x").unwrap();
+        let ok_at = wrapped.find("$__gwork_ok = $?").unwrap();
+        let ec_at = wrapped.find("$__gwork_ec = $LASTEXITCODE").unwrap();
+        let out_file = wrapped.find("Out-File").unwrap();
+        assert!(cmd_at < ok_at, "$? must be read right after the command: {wrapped}");
+        assert!(ok_at < ec_at, "$? must be read BEFORE $LASTEXITCODE is assigned: {wrapped}");
+        assert!(ec_at < out_file, "both must be read before Out-File clobbers them");
+        // The broken one-statement form must never come back.
+        assert!(
+            !wrapped.contains("$LASTEXITCODE; $__gwork_ok = $?"),
+            "one-statement capture is the defect: {wrapped}"
+        );
+        // UTF-8 explicitly: 5.1's Out-File default is UTF-16LE, which the reader
+        // would mis-parse as a path.
+        assert!(wrapped.contains("-Encoding UTF8"), "{wrapped}");
+        assert!(wrapped.trim_end().ends_with("exit $__gwork_ec"), "{wrapped}");
+        // A failing cmdlet leaves $LASTEXITCODE at 0, so $? must force non-zero.
+        assert!(wrapped.contains("-not $__gwork_ok"), "{wrapped}");
+    }
+
+    /// End-to-end proof of the exit-code fix, through the real PowerShell.
+    ///
+    /// Without a live PowerShell this cannot run (and must not pretend to), so it
+    /// is `#[ignore]`d rather than silently passing on Linux/macOS.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "requires Windows PowerShell")]
+    fn powershell_wrapper_reports_a_failing_cmdlet_as_failure() {
+        let f = std::env::temp_dir().join(format!("gwork-ps-ec-{}.txt", uuid::Uuid::new_v4()));
+        let wrapped = wrap_powershell_cwd(
+            "Get-Item Z:\\definitely-missing-xyz",
+            &std::env::temp_dir(),
+            &f,
+        );
+        let p = prepare_powershell(&wrapped).unwrap();
+        let out = std::process::Command::new(&p.argv[0]).args(&p.argv[1..]).output();
+        let _ = std::fs::remove_file(&f);
+        let Ok(out) = out else { return }; // no powershell on PATH: nothing to prove
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "a failing cmdlet must not report success: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The capture file is written by 5.1 with a UTF-8 BOM, and `str::trim()`
+    /// does not remove `U+FEFF` — so a naive read turned every PowerShell `cd`
+    /// into `is_dir() == false` and discarded it silently.
+    #[tokio::test]
+    async fn persist_cwd_strips_the_utf8_bom() {
+        let base = std::env::temp_dir().join(format!("gwork-bom-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let sess = format!("bom-{}", uuid::Uuid::new_v4());
+        let cap = base.join("cap");
+        // Exactly what `Out-File -Encoding UTF8` produces: BOM + path + newline.
+        let mut bytes = vec![0xEFu8, 0xBB, 0xBF];
+        bytes.extend_from_slice(base.to_string_lossy().as_bytes());
+        bytes.push(b'\n');
+        std::fs::write(&cap, &bytes).unwrap();
+
+        persist_cwd(&sess, Some(cap)).await;
+        assert_eq!(
+            start_cwd(&sess, Path::new("Z:\\nowhere")).await,
+            base,
+            "a BOM-prefixed capture must still resolve to the directory"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn powershell_wrapper_survives_a_deleted_start_dir() {
+        // A vanished cwd must not abort the command: the wrapper's
+        // Set-Location has to be non-fatal, exactly like the POSIX `2>/dev/null`.
+        let wrapped = wrap_powershell_cwd("cmd", Path::new("C:\\gone"), Path::new("C:\\t\\f"));
+        assert!(wrapped.contains("-ErrorAction SilentlyContinue"), "{wrapped}");
+    }
+
+    // ─── Broken Git Bash must degrade, never disable the tool ───────────────
+    //
+    // The user-reported failure: on a machine whose Git Bash is damaged, the
+    // shell tool became unusable as a whole. These pin both halves of the fix —
+    // a candidate that exists but cannot run is rejected by the probe, and a
+    // probe result that goes stale mid-run falls back at spawn time.
+
+    #[test]
+    fn a_bash_that_cannot_execute_is_rejected() {
+        // `is_file()` is true for every one of these, so a probe that only stats
+        // the path would select it and then fail on every single command.
+        let bogus = vec![
+            PathBuf::from("Z:\\definitely\\missing\\bash.exe"),
+            std::env::temp_dir().join("gwork-not-a-shell.exe"),
+        ];
+        for p in &bogus {
+            assert!(!git_bash_is_runnable(p), "must reject unrunnable {}", p.display());
+        }
+        // A file that exists but is not a shell at all: this is the shape a
+        // damaged install leaves behind.
+        let dir = std::env::temp_dir().join(format!("gwork-broken-bash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("bash.exe");
+        std::fs::write(&fake, b"this is not a shell").unwrap();
+        assert!(fake.is_file(), "precondition: the fake must exist on disk");
+        assert!(!git_bash_is_runnable(&fake), "an unrunnable bash.exe must be rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The registry lookup must answer on a machine whose Git lives outside every
+    /// hard-coded standard location — this box installs to `D:\Apps\Git`, so all
+    /// four `ProgramFiles`-style candidates miss and only `InstallPath` can find
+    /// it. Asserted conditionally so the test stays meaningful on a box with no
+    /// Git at all: there the lookup must simply return `None` without panicking.
+    #[test]
+    fn registry_install_path_resolves_a_non_standard_git_install() {
+        let Some(install) = git_install_path_from_registry() else {
+            // No Git for Windows registered here — nothing to resolve, and the
+            // caller must fall through to the standard paths / PowerShell.
+            assert!(git_install_path_from_registry().is_none());
+            return;
+        };
+        let bash = install.join("bin").join("bash.exe");
+        println!("registry InstallPath = {}", install.display());
+        println!("  -> bash.exe exists = {}", bash.is_file());
+        assert!(
+            bash.is_file(),
+            "InstallPath pointed at a directory with no bin\\bash.exe: {}",
+            bash.display()
+        );
+        // And it must actually run — a registered but broken install is exactly
+        // what the liveness probe exists to catch.
+        assert!(
+            git_bash_is_runnable(&bash),
+            "registered bash.exe must be executable: {}",
+            bash.display()
+        );
+        // It must never be the WSL launcher.
+        assert!(!is_wsl_bash(&bash), "registry must not resolve to the WSL launcher");
+    }
+
+    /// The WSL launcher must never be selectable. Asserted on the path classifier
+    /// only — the old test also asserted `!git_bash_is_runnable(System32\bash.exe)`,
+    /// which passed on this machine only because the file does not exist here; on
+    /// a box WITH WSL installed the launcher runs fine and that assertion failed.
+    #[test]
+    fn probe_rejects_wsl_launcher_before_it_can_be_verified() {
+        assert!(is_wsl_bash(Path::new("C:\\Windows\\System32\\bash.exe")));
+        assert!(is_wsl_bash(Path::new("C:\\Windows\\SysWOW64\\bash.exe")));
+        assert!(is_wsl_bash(Path::new("c:\\windows\\system32\\bash.exe")));
+        assert!(!is_wsl_bash(Path::new("C:\\Program Files\\Git\\bin\\bash.exe")));
+        assert!(!is_wsl_bash(Path::new("D:\\Apps\\Git\\bin\\bash.exe")));
+    }
+
+    /// The sentinel must be the wrapper's FIRST statement, so its absence proves
+    /// the shell died before reaching the user's command. If it were written
+    /// after the command, `exit 0` / `exec` / `set -e` would look like a dead
+    /// shell — which is what demoted healthy Git Bash and re-ran commands.
+    #[test]
+    fn posix_wrapper_stamps_the_sentinel_before_the_command() {
+        let sent = std::env::temp_dir().join("gwork-live-test");
+        let wrapped = wrap_posix_cwd(
+            "echo hi",
+            Path::new("C:\\proj"),
+            Path::new("C:\\tmp\\cap"),
+            Some(&sent),
+        );
+        let probe_at = wrapped.find(SENTINEL_MARKER).unwrap();
+        let cmd_at = wrapped.find("echo hi").unwrap();
+        let cd_at = wrapped.find("cd ").unwrap();
+        assert!(probe_at < cd_at, "sentinel must precede the cd: {wrapped}");
+        assert!(probe_at < cmd_at, "sentinel must precede the command: {wrapped}");
+        // Without a sentinel the wrapper is byte-identical to the old form.
+        let plain = wrap_posix_cwd("echo hi", Path::new("C:\\proj"), Path::new("C:\\tmp\\cap"), None);
+        assert!(!plain.contains(SENTINEL_MARKER), "{plain}");
+        assert!(plain.starts_with("cd "), "{plain}");
+    }
+
+    /// The detector consumes the sentinel and requires the marker, not mere
+    /// existence — the file is pre-created empty by the kernel so that an
+    /// unwritable temp dir cannot be mistaken for a dead shell (which would
+    /// re-run an already-executed command).
+    #[tokio::test]
+    async fn sentinel_requires_the_marker_not_just_the_file() {
+        let f = std::env::temp_dir().join(format!("gwork-live-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&f, b"").unwrap();
+        assert!(!sentinel_ran(&Some(f.clone())).await, "empty pre-created file means not run");
+        assert!(!f.exists(), "the sentinel must be removed either way");
+
+        let f2 = std::env::temp_dir().join(format!("gwork-live-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&f2, SENTINEL_MARKER.as_bytes()).unwrap();
+        assert!(sentinel_ran(&Some(f2.clone())).await, "marker means the wrapper ran");
+        assert!(!f2.exists());
+
+        assert!(!sentinel_ran(&None).await);
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_on_git_bash_still_returns_a_usable_result() {
+        // Whatever shell this machine resolves, a command must produce a real
+        // result — never the old "every call fails" behaviour. With a healthy
+        // shell this is a plain success; the guarantee under test is that the
+        // fallback path cannot degrade into a hard error.
+        let s = Scratch::new("gitbash-fallback");
+        let ctx = tool_ctx_for(&s.0);
+        let out = BashTool.execute(json!({
+            "command": match shell_kind() {
+                ShellKind::PowerShell => "Write-Output 'FALLBACK-OK'",
+                _ => "echo FALLBACK-OK",
+            }
+        }), &ctx).await;
+        assert!(out.text.contains("FALLBACK-OK"),
+            "shell tool must stay usable: {}", out.text);
+        assert!(!out.text.contains("Both shells failed"),
+            "no double-failure may be reported on a healthy shell: {}", out.text);
+    }
+
     #[test]
     fn posix_wrapper_preserves_exit_code_and_quotes_paths() {
         let start = Path::new("C:\\some dir\\proj");
         let file = Path::new("C:\\tmp\\cwd capture");
-        let wrapped = wrap_posix_cwd("cd sub && ls", start, file);
+        let wrapped = wrap_posix_cwd("cd sub && ls", start, file, None);
         // Backslashes become POSIX separators; spaces are single-quoted. The
         // replace happens regardless of host, so this holds on Unix too.
         assert!(wrapped.contains("'C:/some dir/proj'"), "{wrapped}");

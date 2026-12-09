@@ -1471,14 +1471,16 @@ fn normalize_imported_server(name: &str, cfg: &serde_json::Value) -> serde_json:
 
 // ─── Providers ───────────────────────────────────────────────────────────────
 //
-// A "provider" is a saved LLM connection (apiUrl + apiKey + protocol standard)
-// plus the model list discovered from it. `sync-models` materializes those models
+// A "provider" is a saved LLM connection (apiUrl + apiKey) plus the model list
+// discovered from it. The connection is always global (never workspace-scoped)
+// and always fetched with the default OpenAI models-list protocol; the chat
+// protocol is a per-model setting. `sync-models` materializes those models
 // into the top-level `models` map that the chat model picker reads, keyed
 // `<provider>-<modelId>`.
 //
-// Storage shape in settings.json (shared with the Java kernel):
-//   "providers": { "<name>": { "standard", "apiUrl", "apiKey", "enabled",
-//                              "scope", "timeout", "models": [ModelInfo...] } }
+// Storage shape in settings.json:
+//   "providers": { "<name>": { "apiUrl", "apiKey", "enabled", "timeout",
+//                              "models": [ModelInfo...] } }
 //
 // API keys never leave the kernel in plaintext: list/get return a masked value
 // plus a `hasKey` boolean, and `update` treats an absent `apiKey` as "keep the
@@ -1578,12 +1580,10 @@ fn official_provider_item_with_overrides(
     serde_json::json!({
         "name": crate::official::OFFICIAL_PROVIDER_NAME,
         "official": true,
-        "standard": "openai",
         "apiUrl": crate::official::base_url(),
         "apiKey": "",
         "hasKey": crate::official::is_ready(),
         "enabled": true,
-        "scope": SCOPE_USER,
         "models": models,
         "timeout": "120s",
     })
@@ -1619,12 +1619,10 @@ fn provider_item(name: &str, p: &serde_json::Value) -> serde_json::Value {
     let api_key = p.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
     let mut item = serde_json::json!({
         "name": name,
-        "standard": p.get("standard").and_then(|v| v.as_str()).unwrap_or("openai"),
         "apiUrl": p.get("apiUrl").and_then(|v| v.as_str()).unwrap_or(""),
         "apiKey": mask_api_key(api_key),
         "hasKey": !api_key.is_empty(),
         "enabled": p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
-        "scope": p.get("scope").and_then(|v| v.as_str()).unwrap_or(SCOPE_USER),
         "models": p.get("models").cloned().unwrap_or_else(|| serde_json::json!([])),
     });
     if let Some(t) = p.get("timeout") {
@@ -1673,13 +1671,11 @@ pub struct ProviderBody {
     pub name: String,
     #[serde(rename = "originalName")]
     pub original_name: String,
-    pub standard: Option<String>,
     #[serde(rename = "apiUrl")]
     pub api_url: Option<String>,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
     pub enabled: Option<bool>,
-    pub scope: Option<String>,
     pub timeout: Option<String>,
     pub models: Option<Vec<serde_json::Value>>,
     /// 官方虚拟条目标记。写操作入口用它拒绝自定义字段写入。
@@ -1729,11 +1725,9 @@ pub async fn providers_add(Json(body): Json<ProviderBody>) -> Json<serde_json::V
 
     let entry = serde_json::json!({
         "name": name,
-        "standard": body.standard.clone().unwrap_or_else(|| "openai".into()),
         "apiUrl": body.api_url.clone().unwrap_or_default(),
         "apiKey": body.api_key.clone().unwrap_or_default(),
         "enabled": body.enabled.unwrap_or(true),
-        "scope": norm_scope(body.scope.as_deref()),
         "timeout": body.timeout.clone().unwrap_or_default(),
         "models": body.models.clone().unwrap_or_default(),
     });
@@ -1789,11 +1783,9 @@ pub async fn providers_update(
 
     let entry = serde_json::json!({
         "name": name,
-        "standard": prev("standard", &body.standard),
         "apiUrl": prev("apiUrl", &body.api_url),
         "apiKey": prev("apiKey", &body.api_key),
         "enabled": body.enabled.unwrap_or_else(|| existing.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)),
-        "scope": norm_scope(body.scope.as_deref().or_else(|| existing.get("scope").and_then(|v| v.as_str()))),
         "timeout": prev("timeout", &body.timeout),
         "models": match &body.models {
             Some(m) => serde_json::json!(m),
@@ -1892,7 +1884,6 @@ pub struct ProviderFetchBody {
     pub api_url: String,
     #[serde(rename = "apiKey")]
     pub api_key: String,
-    pub standard: String,
     #[serde(rename = "providerName")]
     pub provider_name: String,
     /// 官方虚拟条目标记/名称。`providers/fetch` 会把提交的 apiKey 直接发到
@@ -2086,17 +2077,20 @@ fn apply_provider_visibility(
 
 /// POST /web/settings/providers/fetch — list models from the provider's API.
 ///
-/// Talks to the protocol-appropriate models endpoint with the matching auth
-/// header. When `apiKey` is omitted but `providerName` is given, the stored key
-/// is used — and in that case the stored `apiUrl`/`standard` are used **as a
-/// set** with it, so a caller cannot make the kernel send a saved secret to an
-/// arbitrary host.
+/// Always speaks the **default OpenAI** models-list protocol (Bearer auth,
+/// `{base}/v1/models` then `{base}/models`); the provider no longer carries a
+/// protocol of its own, so per-model `standard` is inferred from each item's
+/// `supported_endpoint_types`.
 ///
-/// The URL/path rules here mirror the Java `ModelsAdapter`s AND the chat
-/// `Dialect` used by this same kernel. Confusing the two was the original bug:
-/// chat appends `/v1/...` to a bare host (so chat worked), while the first
-/// Rust port appended only `/models`. For proxies such as `api.aionly.com` the
-/// bare `/models` is served by the website/gateway and answers **HTTP 200** with
+/// When `apiKey` is omitted but `providerName` is given, the stored key is
+/// used — and in that case the stored `apiUrl` is used **as a set** with it, so
+/// a caller cannot make the kernel send a saved secret to an arbitrary host.
+///
+/// The URL/path rules here mirror the chat `Dialect` used by this same kernel.
+/// Confusing the two was the original bug: chat appends `/v1/...` to a bare host
+/// (so chat worked), while the first Rust port appended only `/models`. For
+/// proxies such as `api.aionly.com` the bare `/models` is served by the
+/// website/gateway and answers **HTTP 200** with
 /// `{"code":401,"msg":"token 无效","data":null}`. Silently treating that as
 /// "zero models" is exactly the "服务返回空模型列表" report — Java had fixed
 /// this with `ModelsFetchReason` (see its javadoc), and the port lost the fix.
@@ -2112,11 +2106,6 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
     }
     let mut api_url = body.api_url.clone();
     let mut api_key = body.api_key.clone();
-    let mut standard = if body.standard.trim().is_empty() {
-        "openai".to_string()
-    } else {
-        body.standard.clone()
-    };
 
     if api_url.trim().is_empty() {
         return Json(fetch_fail("INVALID_URL", 0, None));
@@ -2128,17 +2117,11 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
             if !stored_key.is_empty() {
                 api_key = stored_key.to_string();
                 api_url = stored.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                standard = stored
-                    .get("standard")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("openai")
-                    .to_string();
             }
         }
     }
 
-    let std_lower = standard.to_ascii_lowercase();
-    let candidates = model_list_urls(&api_url, &std_lower);
+    let candidates = model_list_urls(&api_url);
     let Some(first) = candidates.first().cloned() else {
         return Json(fetch_fail("INVALID_URL", 0, None));
     };
@@ -2146,9 +2129,8 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         // 【安全】这个请求带用户提交的 apiKey（甚至从磁盘 provider 回退读出），
-        // 绝不跟随 3xx：reqwest 0.12 跨 host 才剥内置 Authorization，自定义
-        // x-api-key / x-goog-api-key 根本不剥，https→http 降级也不剥。
-        // 固定 /models 端点没有需要跟随的重定向。
+        // 绝不跟随 3xx：reqwest 0.12 跨 host 才剥内置 Authorization，
+        // https→http 降级也不剥。固定 /models 端点没有需要跟随的重定向。
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {
@@ -2164,23 +2146,8 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
     let mut last_failure: Option<(String, u16)> = None;
     for url in candidates {
         let mut req = client.get(&url);
-        match std_lower.as_str() {
-            "anthropic" => {
-                if !api_key.is_empty() {
-                    req = req.header("x-api-key", api_key.clone());
-                }
-                req = req.header("anthropic-version", "2023-06-01");
-            }
-            "gemini" => {
-                if !api_key.is_empty() {
-                    req = req.header("x-goog-api-key", api_key.clone());
-                }
-            }
-            _ => {
-                if !api_key.is_empty() {
-                    req = req.bearer_auth(api_key.clone());
-                }
-            }
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key.clone());
         }
 
         let resp = match req.send().await {
@@ -2213,7 +2180,7 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
             }
         };
 
-        let Some(items) = model_list_items(&payload, &std_lower) else {
+        let Some(items) = model_list_items(&payload) else {
             // e.g. `{"code":401,"msg":"token 无效","data":null}` returned with
             // HTTP 200 by the bare path, or an HTML SPA fallback. Never report
             // this as "the provider has no models".
@@ -2230,21 +2197,20 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
                 .or_else(|| it.get("name").and_then(|v| v.as_str()))
                 .unwrap_or("")
                 .to_string();
-            // Gemini's /v1beta/models lists entries as {"name":"models/gemini-x"}.
-            // The chat Dialect builds `{root}/models/{model_id}:generateContent`,
-            // so an un-stripped prefix would produce `/models/models/gemini-x:...`
-            // and every chat call would 404 after a successful fetch.
+            // Gemini-style lists answer with {"name":"models/gemini-x"}; the chat
+            // Dialect builds `{root}/models/{model_id}:generateContent`, so an
+            // un-stripped prefix would produce `/models/models/gemini-x:...` and
+            // every chat call would 404 after a successful fetch.
             let id = id.strip_prefix("models/").map(|s| s.to_string()).unwrap_or(id);
             if id.is_empty() {
                 continue;
             }
-            // Anthropic/Gemini adapters stamp their own protocol; proxies return
-            // `supported_endpoint_types` so the UI can pick the chat dialect.
-            let item_standard = infer_model_standard(it, &std_lower);
+            // 拉取恒走 OpenAI 列表协议；每个模型自己的对话协议由 `supported_endpoint_types`
+            // 推断（代理返回），缺省 openai。
             out.push(serde_json::json!({
                 "id": id,
                 "owned_by": it.get("owned_by").cloned().unwrap_or(serde_json::Value::Null),
-                "standard": item_standard,
+                "standard": infer_model_standard(it),
                 "supported_endpoint_types": it.get("supported_endpoint_types").cloned().unwrap_or(serde_json::Value::Null),
             }));
         }
@@ -2285,23 +2251,17 @@ fn http_fetch_reason(status: u16) -> &'static str {
     }
 }
 
-/// Ordered candidate URLs for the models-list request.
+/// Ordered candidate URLs for the models-list request (OpenAI protocol).
 ///
-/// Java's adapters (and this kernel's chat `Dialect`) insert `/v1` for a bare
-/// base URL; the Rust settings port did not. Both paths are attempted so a
-/// provider that genuinely serves `/models` at the root still works.
-fn model_list_urls(base: &str, standard: &str) -> Vec<String> {
+/// This kernel's chat `Dialect` inserts `/v1` for a bare base URL; the Rust
+/// settings port did not. Both paths are attempted so a provider that genuinely
+/// serves `/models` at the root still works.
+fn model_list_urls(base: &str) -> Vec<String> {
     let b = base.trim().trim_end_matches('/');
     if b.ends_with("/models") {
         return vec![b.to_string()];
     }
-    let canonical = if standard == "gemini" {
-        if b.ends_with("/v1beta") || b.ends_with("/v1") {
-            format!("{}/models", b)
-        } else {
-            format!("{}/v1beta/models", b)
-        }
-    } else if b.ends_with("/v1") || b.ends_with("/v1beta") {
+    let canonical = if b.ends_with("/v1") || b.ends_with("/v1beta") {
         format!("{}/models", b)
     } else {
         format!("{}/v1/models", b)
@@ -2316,24 +2276,22 @@ fn model_list_urls(base: &str, standard: &str) -> Vec<String> {
 
 /// Extract the model array from a provider response, or `None` when the body is
 /// not a model list at all (an error object, an HTML page, `{"data":null}`).
-fn model_list_items<'a>(payload: &'a serde_json::Value, _standard: &str) -> Option<&'a Vec<serde_json::Value>> {
-    // OpenAI/Anthropic: {"data":[{...}]}; Gemini: {"models":[{...}]}.
+fn model_list_items(payload: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    // OpenAI: {"data":[{...}]}; Gemini-style: {"models":[{...}]}.
     if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
         return Some(arr);
     }
     if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
         return Some(arr);
     }
-    // Some Gemini-compatible proxies return a bare array.
+    // Some proxies return a bare array.
     payload.as_array()
 }
 
-/// Per-model chat dialect. Mirrors Java `ModelInfo.inferStandard`, with the
-/// protocol-specific adapters' fixed values applied first.
-fn infer_model_standard(item: &serde_json::Value, standard: &str) -> String {
-    if standard == "anthropic" || standard == "gemini" {
-        return standard.to_string();
-    }
+/// Per-model chat dialect. Mirrors Java `ModelInfo.inferStandard`; the fetch
+/// itself always speaks OpenAI, so only the item's own advertised endpoints
+/// decide the protocol, defaulting to openai.
+fn infer_model_standard(item: &serde_json::Value) -> String {
     if let Some(types) = item.get("supported_endpoint_types").and_then(|v| v.as_array()) {
         for raw in types.iter().filter_map(|v| v.as_str()) {
             let t = raw.trim().to_ascii_lowercase();
@@ -2358,7 +2316,7 @@ fn infer_model_standard(item: &serde_json::Value, standard: &str) -> String {
 ///
 /// Materializes a provider's model list into the top-level `models` map that the
 /// chat picker reads, keyed `<provider>-<modelId>`. Existing entries are updated
-/// in place (url/key/standard/scope/visibility); models no longer present in the
+/// in place (url/key/standard/visibility); models no longer present in the
 /// provider's list are removed, so deleting a model upstream actually takes it out
 /// of the picker instead of leaving a stale entry behind.
 pub async fn providers_sync_models(
@@ -2392,8 +2350,6 @@ pub async fn providers_sync_models(
 
     let api_url = provider.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("");
     let api_key = provider.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
-    let p_standard = provider.get("standard").and_then(|v| v.as_str()).unwrap_or("openai");
-    let scope = provider.get("scope").and_then(|v| v.as_str()).unwrap_or(SCOPE_USER);
     let timeout = provider.get("timeout").and_then(|v| v.as_str()).unwrap_or("");
     let provider_enabled = provider.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
@@ -2428,13 +2384,13 @@ pub async fn providers_sync_models(
             let key = format!("{}{}", prefix, model_id);
             valid_keys.push(key.clone());
 
-            // Per-model standard overrides the provider's; per-model enabled is
-            // ANDed with the connection switch.
+            // Per-model protocol (default openai); per-model enabled is ANDed
+            // with the connection switch.
             let m_standard = mi
                 .get("standard")
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or(p_standard);
+                .unwrap_or("openai");
             let own_enabled = mi.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
             let visibled = provider_enabled && own_enabled;
 
@@ -2450,7 +2406,6 @@ pub async fn providers_sync_models(
                     existing["standard"] = serde_json::json!(m_standard);
                     existing["apiUrl"] = serde_json::json!(api_url);
                     existing["apiKey"] = serde_json::json!(api_key);
-                    existing["scope"] = serde_json::json!(scope);
                     existing["visibled"] = serde_json::json!(visibled);
                     if !timeout.is_empty() {
                         existing["timeout"] = serde_json::json!(timeout);
@@ -2464,7 +2419,6 @@ pub async fn providers_sync_models(
                         "standard": m_standard,
                         "apiUrl": api_url,
                         "apiKey": api_key,
-                        "scope": scope,
                         "provider": provider_name,
                         "enabled": true,
                         "visibled": visibled,
@@ -2654,7 +2608,6 @@ fn materialize_official_models_at(path: &std::path::Path) -> Materialization {
                                 "standard": "openai",
                                 "apiUrl": api_url,
                                 "apiKey": "",
-                                "scope": SCOPE_USER,
                                 "provider": official_name,
                                 "official": true,
                                 "enabled": true,
@@ -3140,12 +3093,10 @@ mod tests {
         let item = official_provider_item_with_overrides(&std::collections::HashMap::new());
         assert_eq!(item["name"], crate::official::OFFICIAL_PROVIDER_NAME);
         assert_eq!(item["official"], true);
-        assert_eq!(item["standard"], "openai");
         assert_eq!(item["apiUrl"], OFFICIAL_BASE_URL);
         assert_eq!(item["apiKey"], "");
         assert_eq!(item["hasKey"], true, "hasKey is a boolean probe, not the key");
         assert_eq!(item["enabled"], true);
-        assert_eq!(item["scope"], "user");
         assert_eq!(item["timeout"], "120s");
         assert_eq!(item["models"][0], serde_json::json!({
             "id": "gwork-x", "standard": "openai", "manual": false, "enabled": true
@@ -3570,7 +3521,7 @@ mod tests {
     #[test]
     fn bare_base_url_tries_the_v1_models_endpoint_first() {
         assert_eq!(
-            model_list_urls("https://api.example.com", "openai"),
+            model_list_urls("https://api.example.com"),
             vec![
                 "https://api.example.com/v1/models",
                 "https://api.example.com/models"
@@ -3581,7 +3532,7 @@ mod tests {
     #[test]
     fn a_base_that_already_names_v1_is_not_double_prefixed() {
         assert_eq!(
-            model_list_urls("https://api.example.com/v1/", "openai"),
+            model_list_urls("https://api.example.com/v1/"),
             vec!["https://api.example.com/v1/models"]
         );
     }
@@ -3589,16 +3540,22 @@ mod tests {
     #[test]
     fn a_full_models_url_is_used_verbatim() {
         assert_eq!(
-            model_list_urls("https://host/v1/models", "anthropic"),
+            model_list_urls("https://host/v1/models"),
             vec!["https://host/v1/models"]
         );
     }
 
+    /// 拉取恒走默认 OpenAI 协议：`/v1beta` 这类 Gemini 专属前缀不再被特判，
+    /// 一律按 OpenAI 的 `/v1/models` → `/models` 顺序尝试。
     #[test]
-    fn gemini_uses_its_own_model_endpoint() {
+    fn fetch_never_special_cases_a_gemini_style_base() {
         assert_eq!(
-            model_list_urls("https://host/v1beta", "gemini"),
+            model_list_urls("https://host/v1beta"),
             vec!["https://host/v1beta/models"]
+        );
+        assert_eq!(
+            model_list_urls("https://host"),
+            vec!["https://host/v1/models", "https://host/models"]
         );
     }
 
@@ -3608,43 +3565,41 @@ mod tests {
     #[test]
     fn an_http_200_error_object_is_not_an_empty_model_list() {
         let payload = serde_json::json!({"code": 401, "msg": "token 无效", "data": null});
-        assert!(model_list_items(&payload, "openai").is_none());
+        assert!(model_list_items(&payload).is_none());
     }
 
     #[test]
     fn a_real_empty_data_array_is_still_an_empty_list() {
         let payload = serde_json::json!({"object": "list", "data": []});
-        assert_eq!(model_list_items(&payload, "openai").unwrap().len(), 0);
+        assert_eq!(model_list_items(&payload).unwrap().len(), 0);
     }
 
     #[test]
     fn model_standard_follows_supported_endpoint_types() {
         let item = serde_json::json!({"id": "claude-x", "supported_endpoint_types": ["anthropic"]});
-        assert_eq!(infer_model_standard(&item, "openai"), "anthropic");
+        assert_eq!(infer_model_standard(&item), "anthropic");
         let item = serde_json::json!({"id": "gpt-x"});
-        assert_eq!(infer_model_standard(&item, "openai"), "openai");
-        let item = serde_json::json!({"id": "claude-y"});
-        assert_eq!(infer_model_standard(&item, "anthropic"), "anthropic");
+        assert_eq!(infer_model_standard(&item), "openai");
+        let item = serde_json::json!({"id": "gem-x", "supported_endpoint_types": ["gemini"]});
+        assert_eq!(infer_model_standard(&item), "gemini");
     }
 
-    /// Gemini lists models as `{"name":"models/gemini-x"}`. The chat Dialect
-    /// builds `{root}/models/{model}:generateContent`, so the fetch result must
-    /// strip the prefix or chat hits `/models/models/gemini-x:...` and 404s.
+    /// Gemini-style lists answer with `{"name":"models/gemini-x"}`. The chat
+    /// Dialect builds `{root}/models/{model}:generateContent`, so the fetch
+    /// result must strip the prefix or chat hits
+    /// `/models/models/gemini-x:...` and 404s.
     #[tokio::test]
-    async fn gemini_model_ids_are_stripped_of_the_models_prefix() {
+    async fn model_ids_are_stripped_of_the_models_prefix() {
         let mut routes = std::collections::HashMap::new();
         routes.insert(
-            "/v1beta/models".to_string(),
+            "/v1/models".to_string(),
             (200, r#"{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}"#.to_string()),
         );
         let base = spawn_models_mock(routes).await;
 
-        let mut body = fetch_body(base);
-        body.standard = "gemini".to_string();
-        let res = providers_fetch(Form(body)).await.0;
+        let res = providers_fetch(Form(fetch_body(base))).await.0;
         assert_eq!(res["code"], 200, "{}", res);
         assert_eq!(res["data"][0]["id"], "gemini-2.5-pro");
-        assert_eq!(res["data"][0]["standard"], "gemini");
         assert_eq!(res["data"][1]["id"], "gemini-2.5-flash");
     }
 
@@ -3706,7 +3661,6 @@ mod tests {
         ProviderFetchBody {
             api_url,
             api_key: "sk-test".to_string(),
-            standard: "openai".to_string(),
             provider_name: String::new(),
             official: None,
             name: String::new(),
