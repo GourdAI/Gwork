@@ -104,13 +104,6 @@
 							</view>
 							<view class="app-chat-bubble__ccd-line"></view>
 						</view>
-						<!-- 后台任务面板（时序锚点：按帧位置渲染不提升；收起态只留一行可点标题） -->
-						<app-bg-task-panel v-else-if="item.kind === 'bgtask' && !item.batchCollapsed" :block="item"
-							@kill="onKillBg" @close="onCollapseBg(item)"></app-bg-task-panel>
-						<view v-else-if="item.kind === 'bgtask'" class="app-chat-bubble__bg-collapsed" @click.stop="onCollapseBg(item)">
-							<image class="app-chat-bubble__bg-collapsed-icon" :src="bgClockSrc" mode="aspectFit"></image>
-							<text class="app-chat-bubble__bg-collapsed-title">{{ bgHeadTitle(item) }}</text>
-						</view>
 						<view v-else class="app-chat-bubble__row">
 							<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
 								<image v-if="useSvg(item)" class="app-chat-bubble__row-svg" :src="svgIconOf(item)" mode="aspectFit"></image>
@@ -178,13 +171,6 @@
 								</view>
 								<view class="app-chat-bubble__ccd-line"></view>
 							</view>
-							<!-- 后台任务面板（时序锚点：按帧位置渲染不提升；收起态只留一行可点标题） -->
-							<app-bg-task-panel v-else-if="item.kind === 'bgtask' && !item.batchCollapsed" :block="item"
-								@kill="onKillBg" @close="onCollapseBg(item)"></app-bg-task-panel>
-							<view v-else-if="item.kind === 'bgtask'" class="app-chat-bubble__bg-collapsed" @click.stop="onCollapseBg(item)">
-								<image class="app-chat-bubble__bg-collapsed-icon" :src="bgClockSrc" mode="aspectFit"></image>
-								<text class="app-chat-bubble__bg-collapsed-title">{{ bgHeadTitle(item) }}</text>
-							</view>
 							<view v-else class="app-chat-bubble__row">
 								<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
 									<image v-if="useSvg(item)" class="app-chat-bubble__row-svg" :src="svgIconOf(item)" mode="aspectFit"></image>
@@ -246,13 +232,6 @@
 							<text class="app-chat-bubble__ccd-text">{{ item.label }}</text>
 						</view>
 						<view class="app-chat-bubble__ccd-line"></view>
-					</view>
-					<!-- 后台任务面板（时序锚点：按帧位置渲染不提升；收起态只留一行可点标题） -->
-					<app-bg-task-panel v-else-if="item.kind === 'bgtask' && !item.batchCollapsed" :block="item"
-						@kill="onKillBg" @close="onCollapseBg(item)"></app-bg-task-panel>
-					<view v-else-if="item.kind === 'bgtask'" class="app-chat-bubble__bg-collapsed" @click.stop="onCollapseBg(item)">
-						<image class="app-chat-bubble__bg-collapsed-icon" :src="bgClockSrc" mode="aspectFit"></image>
-						<text class="app-chat-bubble__bg-collapsed-title">{{ bgHeadTitle(item) }}</text>
 					</view>
 					<view v-else class="app-chat-bubble__row">
 						<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
@@ -356,7 +335,6 @@
 	import { useAssistantIdentity } from '@/hooks/useAssistantIdentity'
 	import { toggleTurnCompact } from '@/hooks/useConversations.ts'
 	import AppInteractCard from '@/components/app-interact-card/app-interact-card.uvue'
-	import AppBgTaskPanel from '@/components/app-bg-task-panel/app-bg-task-panel.uvue'
 	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
 	import AppToolDetail from '@/components/app-tool-detail/app-tool-detail.uvue'
 
@@ -370,8 +348,6 @@
 		(e: 'answer', actionId: string): void
 		(e: 'edit', actionId: string, index: number, patch: AskAnswer): void
 		(e: 'retry-history'): void
-		/** 终止面板行后台任务（taskKey = bg-xxxx / 子代理 invocationId） */
-		(e: 'kill-bg', taskKey: string): void
 	}>()
 
 	const props = withDefaults(defineProps<{
@@ -454,25 +430,9 @@
 	   行本身常驻（showWaitTip），这里只提供时钟图标源。 */
 	const pollingClockSrc: ComputedRef<string> = computed<string>((): string => clockIconUri(isDark.value, true))
 
-	/* ---- 后台任务面板（kind=bgtask，时序锚点块）----
-	   收起/展开复用 batchCollapsed 字段（面板不挂批次，语义上等价「自身折叠态」）；
-	   头部文案与面板组件同口径（运行中计数 / 全部完成）。 */
-	const bgClockSrc: ComputedRef<string> = computed<string>((): string => clockIconUri(isDark.value, true))
-	function bgRunningCount(item: ChatBlock): number {
-		let n: number = 0
-		item.bgTasks.forEach((row): void => { if (row.status === 'loading') n += 1 })
-		return n
-	}
-	function bgHeadTitle(item: ChatBlock): string {
-		const n: number = bgRunningCount(item)
-		return n > 0 ? t('chat.bg_task_running_count', { n: n.toString() }) : t('chat.bg_task_all_done')
-	}
-	function onCollapseBg(item: ChatBlock): void {
-		item.batchCollapsed = !item.batchCollapsed
-	}
-	function onKillBg(taskKey: string): void {
-		emit('kill-bg', taskKey)
-	}
+	/* 【2026-12-08 用户拍板 · 形态迁移】后台任务面板已从气泡迁到聊天页「···」菜单的弹层
+	   （app-bg-task-sheet）：气泡内【不再】产生任何后台任务节点，也不监听 kill-bg 事件。
+	   轮询等待期的固定文案/时钟仍由底部常驻提示行承担（见 showWaitTip / pollingClockSrc）。 */
 
 	/* 【2026-11-27 发送即时反馈 · 温馨提示随机轮放】PC app-message.js pickWaitTipIndex /
 	   attachWaitTipRow 同口径：文案池 chat.wait_tip_0~7（与 PC 词条同源同值），随机抽取且
@@ -547,8 +507,7 @@
 		// 正文不是工具行，与盖子/标头左对齐（2026-11-27 用户报障「正文不应该缩进」）。
 		// 【2026-11-28 用户拍板「压缩提示应在对应批次里」】compacted 已改判批次成员：
 		// 不再豁免 26px 缩进，与其余成员同列（层级归属靠缩进+引导线表达）
-		// 后台任务面板同样豁免缩进：它是与交互卡同级的锚点块，不是工具成员行。
-		return item.interact.length === 0 && item.kind !== 'text' && item.kind !== 'bgtask' ? 'app-chat-bubble__member' : ''
+		return item.interact.length === 0 && item.kind !== 'text' ? 'app-chat-bubble__member' : ''
 	}
 
 	/* 平铺段通用循环的成员源：有成员的批次段已在上方 group 容器渲染（带引导线+缩进），
@@ -720,13 +679,8 @@
 				out.push({ key: item.id, head: null, members: [item], windowed: false, estHeight: 0 } as BubbleSegment)
 				return
 			}
-			/* 后台任务面板同为时序锚点（PC 面板块落在触发帧位置、禁提升/回填）：
-			   独立成段平铺，绝不进限高滚动窗 / 不算批次成员（hook 已置 batchId=''，
-			   这里是历史/失配数据的防御）。 */
-			if (item.kind === 'bgtask') {
-				out.push({ key: item.id, head: null, members: [item], windowed: false, estHeight: 0 } as BubbleSegment)
-				return
-			}
+			/* 【2026-12-08 用户拍板】后台任务面板已迁到「···」菜单弹层，气泡内不再有 bgtask 段：
+			   这里的独立成段分支随之删除（留着只会让「钉在正文上方、越插越长」的旧形态复活）。 */
 			const owner: BubbleSegment | undefined = item.batchId.length > 0 ? byBatch.get(item.batchId) : undefined
 			if (owner != null && item.kind !== 'agent') {
 				owner!.members.push(item)
@@ -1210,31 +1164,6 @@
 			 margin-right: 8px;
 			 width: 6px;
 			 height: 6px;
-		}
-
-		/* 后台任务面板收起态：一行「时钟 + {n} 个后台任务运行中」，点击展开整块 */
-		&__bg-collapsed {
-			flex-direction: row;
-			align-items: center;
-			align-self: stretch;
-			height: 28px;
-			margin-top: 4px;
-		}
-		&__bg-collapsed-icon {
-			flex-shrink: 0;
-			width: 14px;
-			height: 14px;
-			margin-right: 6px;
-		}
-		&__bg-collapsed-title {
-			flex: 1;
-			min-width: 0;
-			font-size: 13px;
-			line-height: 18px;
-			color: var(--color-text);
-			overflow: hidden;
-			text-overflow: ellipsis;
-			white-space: nowrap;
 		}
 
 		/* 【⑳ Qoder 层级 · 移动端】成员区容器：relative 供引导线 absolute 定位。

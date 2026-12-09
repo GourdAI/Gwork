@@ -33,7 +33,27 @@ const REPLY_OVERHEAD: i64 = 3;
 /// One turn's tool-result growth estimate (Java `TOOL_RESULT_GROWTH_ESTIMATE`).
 const TOOL_RESULT_GROWTH: i64 = 16_000;
 /// Placeholder prefix marking an already-swept tool result (Java `META_SWEPT`).
-const SWEPT_PREFIX: &str = "[早期工具结果已从上下文中清理";
+const SWEPT_PREFIX: &str = "[early tool results have been swept out of the context";
+/// The pre-2026-12 Chinese wording of [`SWEPT_PREFIX`].
+///
+/// Kept so `is_swept` still recognizes placeholders written by an older kernel.
+/// Swept tool results are persisted into the session snapshot, so a session that
+/// was compressed before the English-only switch still carries the Chinese form;
+/// dropping it would make the compressor re-sweep an already-swept message on
+/// every turn, spending context on a placeholder instead of real history.
+const SWEPT_PREFIX_LEGACY_CN: &str = "【早期工具结果已从上下文中清理";
+/// Engine injections that must never be mistaken for user intent.
+///
+/// Both the current English markers and the pre-2026-12 Chinese ones are listed:
+/// old snapshots still contain the Chinese form as persisted USER messages, and
+/// without it every legacy session would replay its loop/reflection notices into
+/// the intent chain as if the user had asked for them.
+const INJECTION_PREFIXES: &[&str] = &[
+    "[System Directive",
+    "[System Notice",
+    "【系统指令",
+    "【系统提示",
+];
 /// Characters kept per user intent in the chain (Java `INTENT_BRIEF_CHARS`).
 const INTENT_BRIEF_CHARS: usize = 150;
 
@@ -313,8 +333,12 @@ fn is_observation(msg: &ChatMessage) -> bool {
 }
 
 /// True when the message content is already a sweep placeholder.
+///
+/// Accepts the legacy Chinese prefix too, so placeholders persisted by an older
+/// kernel are not re-swept every turn.
 fn is_swept(msg: &ChatMessage) -> bool {
-    msg.content_text().starts_with(SWEPT_PREFIX)
+    let text = msg.content_text();
+    text.starts_with(SWEPT_PREFIX) || text.starts_with(SWEPT_PREFIX_LEGACY_CN)
 }
 
 /// Map `tool_call_id` → tool name.
@@ -438,7 +462,7 @@ fn truncate_head_tail(text: &str, cap: i64) -> String {
     let head: String = chars[..head_len].iter().collect();
     let tail: String = chars[chars.len() - tail_len..].iter().collect();
     format!(
-        "{}\n...[内容过长已截断，省略 {} 字符]...\n{}",
+        "{}\n...[truncated: too long, {} chars omitted]...\n{}",
         head,
         chars.len() - keep,
         tail
@@ -784,7 +808,7 @@ fn build_intent_chain(messages: &[ChatMessage], first_end: usize) -> Option<Chat
         if trimmed.is_empty() || is_observation(msg) {
             continue;
         }
-        if trimmed.starts_with("【系统指令") || trimmed.starts_with("【系统提示") {
+        if INJECTION_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
             continue;
         }
         let brief: String = trimmed.chars().take(INTENT_BRIEF_CHARS).collect();
@@ -797,7 +821,7 @@ fn build_intent_chain(messages: &[ChatMessage], first_end: usize) -> Option<Chat
         return None;
     }
     Some(ChatMessage::user(format!(
-        "【会话意图链 (Intent Chain)】\n以下是用户在本会话中先后提出的全部诉求，用于防止目标漂移。请以最后一条为当前焦点，前面的条目若已完成则不必重复处理：\n{}",
+        "[Session Intent Chain]\nBelow are all the requests the user made in this session, in order, to prevent goal drift. Treat the last one as the current focus; earlier items that are already done need not be handled again:\n{}",
         lines.join("\n")
     )))
 }
@@ -867,7 +891,7 @@ pub fn compress(
             let mut kept = swept;
             if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
                 kept.push(ChatMessage::user(format!(
-                    "【压缩聚焦 (Compact Focus)】\n用户在压缩上下文时指定了聚焦方向：{}\n请在后续推理中优先围绕该焦点推进。",
+                    "[Compact Focus]\nThe user specified a focus direction while compacting the context: {}\nPrioritize that focus in your subsequent reasoning.",
                     f
                 )));
             }
@@ -989,7 +1013,7 @@ pub fn compress(
     // final pairing guard either way.
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         compressed.push(ChatMessage::user(format!(
-            "【压缩聚焦 (Compact Focus)】\n用户在压缩上下文时指定了聚焦方向：{}\n请在后续推理中优先围绕该焦点推进。",
+            "[Compact Focus]\nThe user specified a focus direction while compacting the context: {}\nPrioritize that focus in your subsequent reasoning.",
             f
         )));
     }
@@ -1566,18 +1590,18 @@ mod tests {
             ChatMessage::system("sys"),
             ChatMessage::user("first ask"),
             ChatMessage::assistant("ok"),
-            ChatMessage::user("【系统指令：自我反思 (Self-Reflection)】blah"),
+            ChatMessage::user("[System Directive: Self-Reflection] blah"),
             ChatMessage::user("second ask"),
             ChatMessage::assistant("ok"),
-            ChatMessage::user("【系统提示：检测到潜在循环 (Loop Detected)】blah"),
+            ChatMessage::user("[System Notice: Loop Detected] blah"),
             ChatMessage::user("third ask"),
         ];
         let chain = build_intent_chain(&msgs, first_chain_end(&msgs)).expect("two real asks");
         let text = chain.content_text();
         assert!(text.contains("second ask"));
         assert!(text.contains("third ask"));
-        assert!(!text.contains("自我反思"), "engine injections are not user intent");
-        assert!(!text.contains("潜在循环"), "engine injections are not user intent");
+        assert!(!text.contains("Self-Reflection"), "engine injections are not user intent");
+        assert!(!text.contains("Loop Detected"), "engine injections are not user intent");
         // The first ask belongs to the protected first chain, so it is not
         // repeated here.
         assert!(!text.contains("first ask"));
@@ -1590,7 +1614,7 @@ mod tests {
             ChatMessage::system("sys"),
             ChatMessage::user("first ask"),
             ChatMessage::assistant("ok"),
-            ChatMessage::user("【系统指令：自我反思 (Self-Reflection)】blah"),
+            ChatMessage::user("[System Directive: Self-Reflection] blah"),
             ChatMessage::user("second ask"),
         ];
         assert!(build_intent_chain(&msgs, first_chain_end(&msgs)).is_none());
@@ -1600,6 +1624,46 @@ mod tests {
     fn intent_chain_skipped_when_no_drift_possible() {
         let msgs = vec![ChatMessage::system("sys"), ChatMessage::user("only ask")];
         assert!(build_intent_chain(&msgs, first_chain_end(&msgs)).is_none());
+    }
+
+    /// 【code review P1 · 回归】统一英文时把意图链的注入过滤从
+    /// `【系统指令`/`【系统提示` 换成了英文前缀，但**历史会话快照里仍存着中文形态**
+    /// （本机实测 8 份 snapshot 含 `【系统提示：检测到潜在循环`）。只认英文会让这些
+    /// 老会话把引擎注入当成用户诉求重放进意图链——把「检测到循环」写成用户请求，
+    /// 直接污染后续所有轮次的目标。两种形态都必须过滤。
+    #[test]
+    fn intent_chain_also_skips_legacy_chinese_injections() {
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("first ask"),
+            ChatMessage::assistant("ok"),
+            ChatMessage::user("【系统指令：自我反思 (Self-Reflection)】blah"),
+            ChatMessage::user("second ask"),
+            ChatMessage::assistant("ok"),
+            ChatMessage::user("【系统提示：检测到潜在循环 (Loop Detected)】blah"),
+            ChatMessage::user("third ask"),
+        ];
+        let chain = build_intent_chain(&msgs, first_chain_end(&msgs)).expect("two real asks");
+        let text = chain.content_text();
+        assert!(text.contains("second ask"));
+        assert!(text.contains("third ask"));
+        assert!(!text.contains("自我反思"), "legacy CN injection leaked: {text}");
+        assert!(!text.contains("潜在循环"), "legacy CN injection leaked: {text}");
+    }
+
+    /// 同样地：已清扫的工具结果会以占位符形态持久化进快照。旧内核写的是中文前缀，
+    /// 只认英文会让这些占位符每轮被当成未清扫内容重复清扫，白白占上下文。
+    #[test]
+    fn legacy_chinese_sweep_placeholder_is_still_recognized() {
+        assert!(is_swept(&ChatMessage::tool_result(
+            "id1",
+            &format!("{SWEPT_PREFIX_LEGACY_CN} · tool=read]")
+        )));
+        assert!(is_swept(&ChatMessage::tool_result(
+            "id2",
+            &format!("{SWEPT_PREFIX} · tool=read]")
+        )));
+        assert!(!is_swept(&ChatMessage::tool_result("id3", "real output")));
     }
 
     #[test]
@@ -1677,7 +1741,7 @@ mod tests {
             "the focus text must survive into the compressed history"
         );
         assert!(
-            joined.iter().any(|t| t.contains("压缩聚焦")),
+            joined.iter().any(|t| t.contains("Compact Focus")),
             "the focus turn must be labelled so the model reads it as a directive"
         );
         // It must not break the tool-call pairing invariant.
@@ -1690,7 +1754,7 @@ mod tests {
         let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), true, None);
         assert!(out.compressed);
         assert!(
-            !out.messages.iter().any(|m| m.content_text().contains("压缩聚焦")),
+            !out.messages.iter().any(|m| m.content_text().contains("Compact Focus")),
             "without a focus there must be no focus turn"
         );
     }
@@ -1702,7 +1766,7 @@ mod tests {
         let msgs = big_history("write");
         let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), true, Some("   "));
         assert!(
-            !out.messages.iter().any(|m| m.content_text().contains("压缩聚焦")),
+            !out.messages.iter().any(|m| m.content_text().contains("Compact Focus")),
             "a whitespace-only focus must not produce a focus turn"
         );
     }
@@ -1752,7 +1816,7 @@ mod tests {
             "the focus must land in the retained window even when the sweep alone suffices"
         );
         assert!(
-            out.messages.iter().any(|m| m.content_text().contains("压缩聚焦")),
+            out.messages.iter().any(|m| m.content_text().contains("Compact Focus")),
             "the focus turn must be labelled as a directive on the sweep path too"
         );
         assert_pairing(&out.messages);

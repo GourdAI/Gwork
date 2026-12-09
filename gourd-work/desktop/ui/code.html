@@ -31,6 +31,10 @@
                 <div class="git-viewer-msg" id="gitViewerMsg" style="display:none"></div>
                 <div class="git-viewer-host" id="gitViewerFileHost" style="display:none"></div>
                 <div class="git-viewer-host" id="gitViewerDiffHost" style="display:none"></div>
+                <!-- 产物预览宿主（HTML 动画 / 图片 / PDF / 音视频）。与两个 Monaco 宿主互斥：
+                     由 app-gitdiff.js 的 openArtifactPreview 填充，showViewerMsg 之外的所有
+                     渲染分支都必须先把它藏起来（见 hidePreviewHost 纪律）。 -->
+                <div class="git-viewer-host git-viewer-preview-host" id="gitViewerPreviewHost" style="display:none"></div>
             </div>
         </div>
 

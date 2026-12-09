@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +23,14 @@ const (
 	// GworkCloseDeviceOffline is the WS close code sent to mobile connections
 	// when their device goes away (protocol §3.3).
 	GworkCloseDeviceOffline = 4001
+	// GworkSignalMaxBytes bounds one signaling envelope (PROTOCOL-V2-P2P §6).
+	// SDP plus a candidate is a few KB; 256 KB leaves generous headroom while
+	// keeping the signaling path useless for smuggling 16 MB business frames.
+	GworkSignalMaxBytes = 256 << 10
+	// GworkSignalRateWindow / GworkSignalRateLimit bound how many signaling
+	// envelopes one mobile connection may send per window (PROTOCOL-V2-P2P §6).
+	GworkSignalRateWindow = 10 * time.Second
+	GworkSignalRateLimit  = 200
 )
 
 // GworkLinkConn is one live websocket (device or mobile). The controller's
@@ -98,11 +107,24 @@ type gworkPendingReq struct {
 	timer  *time.Timer
 }
 
+// gworkPeer is one mobile<->device P2P negotiation (PROTOCOL-V2-P2P §2).
+// The backend never sees keys or SDP contents beyond routing them: it only
+// remembers which mobile connection owns a peerId and which epoch is current,
+// so that late candidates of a superseded negotiation are dropped instead of
+// being delivered to the wrong generation.
+type gworkPeer struct {
+	mobile    *GworkLinkConn
+	peerId    string
+	epoch     int64
+	createdAt int64
+}
+
 type GworkHub struct {
 	mu      sync.Mutex
 	devices map[int]map[string]*GworkLinkConn            // userId -> deviceId -> device conn
 	mobiles map[int]map[string]map[string]*GworkLinkConn // userId -> deviceId -> mobileId -> conn
 	pending map[int]map[string]map[string]*gworkPendingReq
+	peers   map[int]map[string]map[string]*gworkPeer // userId -> deviceId -> peerId -> peer
 }
 
 var DefaultGworkHub = NewGworkHub()
@@ -112,6 +134,7 @@ func NewGworkHub() *GworkHub {
 		devices: map[int]map[string]*GworkLinkConn{},
 		mobiles: map[int]map[string]map[string]*GworkLinkConn{},
 		pending: map[int]map[string]map[string]*gworkPendingReq{},
+		peers:   map[int]map[string]map[string]*gworkPeer{},
 	}
 }
 
@@ -156,6 +179,11 @@ func (hub *GworkHub) UnregisterDevice(userId int, deviceId string, conn *GworkLi
 	if len(hub.pending[userId]) == 0 {
 		delete(hub.pending, userId)
 	}
+	peers := hub.peers[userId][deviceId]
+	delete(hub.peers[userId], deviceId)
+	if len(hub.peers[userId]) == 0 {
+		delete(hub.peers, userId)
+	}
 	hub.mu.Unlock()
 
 	if err := model.TouchGworkDeviceLastSeen(userId, deviceId); err != nil {
@@ -169,6 +197,19 @@ func (hub *GworkHub) UnregisterDevice(userId int, deviceId string, conn *GworkLi
 	for _, entry := range pending {
 		entry.timer.Stop()
 		gworkReplyUnavailable(entry.mobile, entry.reqId)
+	}
+	// PROTOCOL-V2-P2P §2.6: the device is gone, so every negotiation it owned is
+	// dead. Telling the mobile side explicitly lets it stop waiting for an
+	// answer that can never arrive and fall back to the relay immediately
+	// instead of burning its 15s signaling timeout.
+	for peerId, peer := range peers {
+		notice, _ := common.Marshal(map[string]any{
+			"type":   "p2p_close",
+			"peerId": peerId,
+			"epoch":  peer.epoch,
+			"reason": "device_offline",
+		})
+		peer.mobile.Send(notice)
 	}
 }
 
@@ -237,7 +278,35 @@ func (hub *GworkHub) UnregisterMobile(userId int, deviceId, mobileId string, con
 	if len(hub.pending[userId]) == 0 {
 		delete(hub.pending, userId)
 	}
+	// PROTOCOL-V2-P2P §6: a mobile connection owns at most one live negotiation.
+	// Collect its peers so the device can tear the matching peer down instead of
+	// keeping a half-open WebRTC association alive until its own idle timeout.
+	var orphans []*gworkPeer
+	for peerId, peer := range hub.peers[userId][deviceId] {
+		if peer.mobile == conn {
+			orphans = append(orphans, peer)
+			delete(hub.peers[userId][deviceId], peerId)
+		}
+	}
+	if len(hub.peers[userId][deviceId]) == 0 {
+		delete(hub.peers[userId], deviceId)
+	}
+	if len(hub.peers[userId]) == 0 {
+		delete(hub.peers, userId)
+	}
+	device := hub.devices[userId][deviceId]
 	hub.mu.Unlock()
+	if device != nil {
+		for _, peer := range orphans {
+			notice, _ := common.Marshal(map[string]any{
+				"type":   "p2p_close",
+				"peerId": peer.peerId,
+				"epoch":  peer.epoch,
+				"reason": "mobile_gone",
+			})
+			device.Send(notice)
+		}
+	}
 }
 
 // RouteReq forwards a mobile request envelope to the device and registers the
@@ -336,4 +405,180 @@ func GworkDeviceOfflineRes(reqId string) []byte {
 // gworkReplyUnavailable delivers the offline/timeout response to one mobile.
 func gworkReplyUnavailable(mobile *GworkLinkConn, reqId string) {
 	mobile.Send(GworkDeviceOfflineRes(reqId))
+}
+
+// ─── P2P signaling (PROTOCOL-V2-P2P.md §2/§6) ───────────────────────────────
+//
+// The backend stays a dumb router here as well: it never parses SDP, never
+// sees keys, and never stores them. It only guarantees three things the
+// peers cannot guarantee themselves:
+//   1. unicast delivery — a signal belongs to exactly one peer, so it must
+//      never go through BroadcastFrame (which fans out to every phone);
+//   2. epoch monotonicity — a superseded negotiation's late candidates are
+//      dropped instead of corrupting the current one;
+//   3. ownership — a mobile connection may only signal for a peerId it owns,
+//      so it can never impersonate another phone's negotiation.
+
+// ValidGworkPeerId enforces the protocol peerId shape: "peer-" plus 1..56
+// chars of [a-zA-Z0-9-_] (64 chars total, same budget as deviceId).
+func ValidGworkPeerId(peerId string) bool {
+	if !strings.HasPrefix(peerId, "peer-") {
+		return false
+	}
+	rest := peerId[len("peer-"):]
+	if len(rest) == 0 || len(peerId) > 64 {
+		return false
+	}
+	for _, r := range rest {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// GworkSignalFromMobile registers (or re-registers) a peer owned by a mobile
+// connection and forwards one mobile→device signaling envelope.
+//
+// Returns false when the envelope must not be forwarded: the device is
+// offline, the peerId is unknown for an envelope that is not a hello, or the
+// epoch is not newer than the recorded one. The caller answers the mobile
+// side itself in those cases.
+func (hub *GworkHub) GworkSignalFromMobile(userId int, deviceId, peerId string, epoch int64, mobile *GworkLinkConn, envelope []byte) bool {
+	if !ValidGworkPeerId(peerId) || epoch <= 0 || len(envelope) > GworkSignalMaxBytes {
+		return false
+	}
+	hub.mu.Lock()
+	device := hub.devices[userId][deviceId]
+	if device == nil {
+		hub.mu.Unlock()
+		return false
+	}
+	byDevice := hub.peers[userId]
+	if byDevice == nil {
+		byDevice = map[string]map[string]*gworkPeer{}
+		hub.peers[userId] = byDevice
+	}
+	byPeer := byDevice[deviceId]
+	if byPeer == nil {
+		byPeer = map[string]*gworkPeer{}
+		byDevice[deviceId] = byPeer
+	}
+	if existing, ok := byPeer[peerId]; ok {
+		// A peerId may be re-announced by the same mobile connection with a
+		// strictly newer epoch (restarted negotiation). Anything else is a
+		// stale or forged envelope: another connection claiming a peerId it
+		// does not own, or a late candidate from a superseded generation.
+		if existing.mobile != mobile || epoch <= existing.epoch {
+			hub.mu.Unlock()
+			return false
+		}
+	}
+	byPeer[peerId] = &gworkPeer{
+		mobile:    mobile,
+		peerId:    peerId,
+		epoch:     epoch,
+		createdAt: time.Now().UnixMilli(),
+	}
+	hub.mu.Unlock()
+	return device.Send(envelope)
+}
+
+// GworkSignalFromDevice forwards one device→mobile signaling envelope to the
+// mobile connection that owns the peerId. Unknown peers are dropped: a device
+// must never be able to inject signaling into a negotiation it has no record
+// of, and a closed peer has nothing left to receive.
+func (hub *GworkHub) GworkSignalFromDevice(userId int, deviceId, peerId string, envelope []byte) bool {
+	if !ValidGworkPeerId(peerId) || len(envelope) > GworkSignalMaxBytes {
+		return false
+	}
+	hub.mu.Lock()
+	peer := hub.peers[userId][deviceId][peerId]
+	hub.mu.Unlock()
+	if peer == nil {
+		return false
+	}
+	return peer.mobile.Send(envelope)
+}
+
+// GworkSignalReject answers a mobile signaling envelope that the hub refused
+// to forward, so the client can stop waiting and fall back to the relay
+// instead of sitting on its 15s timeout.
+func GworkSignalReject(mobile *GworkLinkConn, peerId string, epoch int64, reason string) {
+	notice, _ := common.Marshal(map[string]any{
+		"type":   "p2p_reject",
+		"peerId": peerId,
+		"epoch":  epoch,
+		"reason": reason,
+	})
+	mobile.Send(notice)
+}
+
+// GworkDropPeer forgets one peer and, when the device is still online, tells
+// it to tear the association down. Used when a negotiation is abandoned
+// (device-side auth failure, replaced epoch, explicit close).
+func (hub *GworkHub) GworkDropPeer(userId int, deviceId, peerId string) bool {
+	hub.mu.Lock()
+	peer := hub.peers[userId][deviceId][peerId]
+	if peer != nil {
+		delete(hub.peers[userId][deviceId], peerId)
+		if len(hub.peers[userId][deviceId]) == 0 {
+			delete(hub.peers[userId], deviceId)
+		}
+		if len(hub.peers[userId]) == 0 {
+			delete(hub.peers, userId)
+		}
+	}
+	device := hub.devices[userId][deviceId]
+	hub.mu.Unlock()
+	if peer == nil {
+		return false
+	}
+	if device != nil {
+		notice, _ := common.Marshal(map[string]any{
+			"type":   "p2p_close",
+			"peerId": peerId,
+			"epoch":  peer.epoch,
+			"reason": "closed",
+		})
+		device.Send(notice)
+	}
+	return true
+}
+
+// GworkSignalAllow reports whether one more signaling envelope may pass for
+// this connection in the current window. It is a per-connection token bucket
+// checked before forwarding, so a phone cannot use the signaling path to
+// flood a device (PROTOCOL-V2-P2P §6).
+type GworkSignalLimiter struct {
+	mu      sync.Mutex
+	window  time.Time
+	used    int
+	limit   int
+	spanDur time.Duration
+}
+
+func NewGworkSignalLimiter() *GworkSignalLimiter {
+	return &GworkSignalLimiter{
+		window:  time.Now(),
+		limit:   GworkSignalRateLimit,
+		spanDur: GworkSignalRateWindow,
+	}
+}
+
+// Allow consumes one token, returning false once the window budget is spent.
+func (l *GworkSignalLimiter) Allow() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if now.Sub(l.window) >= l.spanDur {
+		l.window = now
+		l.used = 0
+	}
+	if l.used >= l.limit {
+		return false
+	}
+	l.used++
+	return true
 }

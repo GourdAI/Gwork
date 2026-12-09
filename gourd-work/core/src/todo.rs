@@ -580,18 +580,18 @@ pub fn stale_reminder(raw: &str) -> String {
         chars.into_iter().collect()
     };
     format!(
-        "[进度提醒] 任务清单已多轮未更新。若刚才的工作使某项状态发生变化，请先用 todowrite 落盘（开始做置 [/]、拿到结果置 [x]），再继续后续动作；清单已与实际不符则清理或重构。仅在与当前工作相关时使用，这是一条温和提醒，忽略它若不合时宜。\n\n当前清单：\n{}",
+        "[Progress Reminder] The task checklist has not been updated for several turns. If the work you just did changed any item's status, record it with todowrite first (set [/] when you start, [x] once the result lands), then continue; if the checklist no longer matches reality, clean it up or rebuild it. Use this only when it is relevant to the current work — it is a gentle nudge, ignore it when it does not fit.\n\nCurrent checklist:\n{}",
         list
     )
 }
 
 /// Reply to an empty `todos` argument: nothing is written, and the model is told
 /// why. `FORMAT_WARN` is appended by the caller.
-pub const NOT_SAVED_EMPTY: &str = "TODO not saved: todos 参数为空（未改动已有清单）。";
+pub const NOT_SAVED_EMPTY: &str = "TODO not saved: the todos argument is empty (the existing checklist was left unchanged).";
 
 /// `todoread` answer when the session has no checklist yet.
 pub const EMPTY_LIST: &str =
-    "[] (当前任务清单为空。若任务复杂，请使用 `todowrite` 初始化计划。)";
+    "[] (the task checklist is empty. If the task is complex, use `todowrite` to initialize a plan.)";
 
 /// The `todos` parameter description, mirroring Java `TodoTalent.todoWrite`.
 ///
@@ -603,31 +603,17 @@ pub const EMPTY_LIST: &str =
 /// a JSON envelope and plain list items is what stops the drift at the source.
 pub const PARAM_TODOS_DESC: &str = "Task checklist. Preferred shape: a JSON array of objects - {\"content\": task text (required), \"status\": \"pending\" | \"in_progress\" | \"done\", optional \"header\"/\"group\" for a section}. Also accepted: a raw Markdown string with `##` group headings and one checkbox line per task: `- [ ]` pending, `- [/]` in progress, `- [x]` done, separated by real newlines. Plain list items without a state marker are not tracked. Never literal backslash-n, never placeholders like `placeholder`.";
 
-// English planning guide for `build_en`; the Chinese twin below is for `build_cn`.
-// Both exist because the kernel ships two system prompts and the format contract
-// has to reach the model whichever one is active.
-// 契约 §3.1 重写（EN 语义等价，CN 见下）：从 7 条 ~904 tokens 精简到 5 条；
-// 原第 4 条「下一轮首个动作必须 todowrite」放宽为「随做随记」（可同轮并行）。
-pub const PLANNING_GUIDE_EN: &str = "## Task Planning Guide
+// The single planning guide injected into the system prompt. The kernel ships an
+// English-only system prompt, so the format contract only has to reach the model
+// once — no twin to keep in sync.
+// 契约 §3.1 重写：从 7 条 ~904 tokens 精简到 5 条；原第 4 条「下一轮首个动作必须
+// todowrite」放宽为「随做随记」（可同轮并行）。
+pub const PLANNING_GUIDE: &str = "## Task Planning Guide
 1. **Format**: prefer a JSON array for todos, each item {content, status: pending|in_progress|done}, optional header/group for grouping; Markdown is also accepted (one `- [ ]`/`- [/]`/`- [x]` + text per line, real newlines). No literal backslash-n, no placeholders, no unmarked list items.
 2. **When to use**: build a checklist for complex/multi-stage/multi-deliverable tasks; not for simple Q&A or single-step operations. Keep it short, outcome-oriented and verifiable — not one entry per file or command. Rewrite it wholesale when the goal changes materially.
 3. **Status discipline**: at most one in_progress; set [/] before starting, [x] as soon as the result lands, record as you go without batching; merge items finished together into one todowrite. Update the matching item immediately after delegation results return.
 4. **Resume calibration**: after an interrupt/compression, or when the user says \"continue\", call todoread first and cross-check prior execution evidence before acting; mark genuinely finished items [x] directly — never blindly redo them.
-5. **Finish criteria**: the [进度]/[继续]/[完成] footer returned by the tool is authoritative; keep working while unfinished items remain, and stop only on a genuine blocker or when a submitted plan awaits the user's decision. Do not restate the whole checklist in prose.
-";
-
-/// Task-planning guide injected into the system prompt (Java
-/// `TodoTalent.getInstruction`).
-///
-/// 契约 §3.1 重写（CN 目标 ~450 tokens，原文 ~904）：五条规则覆盖格式、何时建
-/// 清单、状态纪律、恢复校准与收尾判据。原第 4 条「下一轮首个动作必须 todowrite」
-/// 放宽为「随做随记」，允许同轮并行更新。
-pub const PLANNING_GUIDE: &str = "## 任务规划指南 (Task Planning Guide)
-1. **格式**：todos 优先传 JSON 数组，每项 {content, status: pending|in_progress|done}，可选 header/group 分组；也接受 Markdown（每行 `- [ ]`/`- [/]`/`- [x]` + 文本，真实换行）。禁止字面反斜杠 n、占位符、无状态列表项。
-2. **何时用**：复杂/多阶段/多产出任务建清单；简单问答与单步操作不建。清单短小、面向结果、可验证，不要一文件一命令一条目。目标重大变化时整体重写。
-3. **状态纪律**：至多一项 in_progress；开始前置 [/]，结果落地即置 [x]，随做随记不攒批；多项同时完成合并为一次 todowrite。委派结果返回后立即更新对应项。
-4. **恢复校准**：中断恢复/压缩后/用户说「继续」时，先 todoread 对照历史执行证据再行动，确已完成的直接置 [x]，禁止盲目重做。
-5. **收尾判据**：以工具返回的 [进度]/[继续]/[完成] footer 为准；仍有未完成项就继续做，仅在真实阻塞或已提交方案等待用户拍板时停下。不要在正文复述整份清单。
+5. **Finish criteria**: the [Progress]/[Continue]/[Done] footer returned by the tool is authoritative; keep working while unfinished items remain, and stop only on a genuine blocker or when a submitted plan awaits the user's decision. Do not restate the whole checklist in prose.
 ";
 
 /// `todoread` reply: the stored list plus the same footer `todowrite` returns
@@ -647,14 +633,19 @@ pub fn read_reply(raw: &str, resume_hint: bool) -> String {
 ///   may be leftovers from an interrupted run.
 /// * everything `[x]` → `[完成]`.
 ///
-/// Wording matches Java `TodoTalent.buildProgressFooter`.
+/// Wording matches Java `TodoTalent.buildProgressFooter`, rendered in English to
+/// match the English-only system prompt.
 ///
-/// 契约 §3.3：`resume_hint` 门控 [提示] 行——常规 run 传 false（`[/]` 就是模型
+/// The `[Progress] total: …` tally line is parsed by the desktop task panel
+/// (`desktop/ui/js/app-todos.js`); keep the tag and the field order in sync
+/// with that regex.
+///
+/// 契约 §3.3：`resume_hint` 门控 [Hint] 行——常规 run 传 false（`[/]` 就是模型
 /// 自己刚标的进行中项，「可能是上次中断遗留」的提醒是噪声），仅 abnormal-exit
 /// 恢复校准路径的首个 run 传 true（那时清单状态确实可能滞后于实际进度）。
 pub fn progress_footer(p: &TodoProgress, resume_hint: bool) -> String {
     let mut footer = format!(
-        "\n[进度] total: {}, done: {}, in-progress: {}, pending: {}.",
+        "\n[Progress] total: {}, done: {}, in-progress: {}, pending: {}.",
         p.total, p.done, p.in_progress, p.pending
     );
 
@@ -665,7 +656,7 @@ pub fn progress_footer(p: &TodoProgress, resume_hint: bool) -> String {
 
     if unfinished > 0 {
         footer.push_str(&format!(
-            "\n[继续] 还有 {} 项未完成，任务尚未结束。禁止现在收尾或输出总结，请继续推进未完成事项。",
+            "\n[Continue] {} item(s) still unfinished, so the task is not over. Do not wrap up or output a summary now — keep working through what remains.",
             unfinished
         ));
         if let Some(first) = p.first_unfinished.as_deref() {
@@ -676,17 +667,17 @@ pub fn progress_footer(p: &TodoProgress, resume_hint: bool) -> String {
                 } else {
                     first.to_string()
                 };
-                footer.push_str(&format!("\n[待办首项] {}", next));
+                footer.push_str(&format!("\n[Next] {}", next));
             }
         }
         if p.in_progress > 0 && resume_hint {
             footer.push_str(&format!(
-                "\n[提示] 存在 {} 个 `[/]` 进行中项：若当前是中断后的恢复执行，它们可能是上次异常中断的遗留项，实际或许已经完成。请先核对历史 Observation 中是否已有对应执行结果，确已完成的直接用 todowrite 置 [x] 确认，不要盲目重做。",
+                "\n[Hint] {} item(s) are marked `[/]` in progress: if this run is resuming after an abnormal interruption, they may be leftovers from that interrupted run and may in fact be finished. Check whether earlier observations already contain the corresponding result/evidence; if so, mark them [x] with todowrite instead of redoing the work.",
                 p.in_progress
             ));
         }
     } else {
-        footer.push_str("\n[完成] 所有事项均已 [x]，可以收尾并向用户汇报结果。");
+        footer.push_str("\n[Done] Every item is [x] — you may wrap up and report the result to the user.");
     }
 
     footer
@@ -698,9 +689,9 @@ pub fn progress_footer(p: &TodoProgress, resume_hint: bool) -> String {
 /// Deliberately contains no dash + bracket-state sequence: the panel's fallback
 /// counter would otherwise read the warning itself as a task row and invent a
 /// phantom item.
-pub const FORMAT_WARN: &str = "\n[格式警告] 未能从入参中识别出任何任务行，进度统计为 0、任务面板无法展示。\
-     请传入 JSON 数组（元素为含 content 与 status 的对象），或 Markdown 原文：每条任务独占一行、以短横线开头并带方括号状态标记；\
-     使用真实换行分隔，不要把换行写成字面反斜杠 n，也不要传 placeholder 之类的占位符。";
+pub const FORMAT_WARN: &str = "\n[Format Warning] No task line could be recognized in the argument, so the progress tally is 0 and the task panel cannot render anything.\
+     Pass a JSON array (objects with content and status), or raw Markdown: one task per line, starting with a dash and carrying a bracketed state marker;\
+     separate lines with real newlines, never write a newline as a literal backslash-n, and never pass a placeholder such as `placeholder`.";
 
 /// 「恢复校准」message for a run resuming after an abnormal stop.
 ///
@@ -715,9 +706,9 @@ pub fn build_resume_calibration(content: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "[TODO 恢复校准] 上一次任务异常中断，现在是恢复执行。下方清单是 TODO.md 落盘的当前真实状态，它可能滞后于实际执行进度（中断时刻可能未及时调用 todowrite），部分标记为 `[ ]` 或 `[/]` 的项实际可能已经完成：\n\n\
+        "[TODO Resume Calibration] The previous run ended abnormally and this run is resuming it. The checklist below is the real state persisted in TODO.md, which may lag behind actual progress (the interrupted run may not have had a chance to call todowrite), so items marked `[ ]` or `[/]` may in fact already be finished:\n\n\
          <todo_snapshot>\n{}\n</todo_snapshot>\n\n\
-         要求：行动前必须逐项核对每个未完成项——检查历史 Observation 中是否已包含该项对应的执行结果/证据。确已完成的，直接用 todowrite 将其置为 `[x]` 确认状态即可，不要重新执行；只对确实未完成的部分继续推进。严禁盲目重复执行已完成的步骤。",
+         Requirement: before acting, verify every unfinished item one by one — check whether earlier observations already contain the corresponding execution result/evidence. For items that are genuinely finished, simply mark them `[x]` with todowrite to confirm; do not re-execute them. Only keep pushing the items that really remain. Never blindly repeat steps that are already done.",
         content.trim()
     ))
 }
@@ -735,7 +726,7 @@ mod tests {
     #[test]
     fn stale_reminder_carries_nudge_and_current_list() {
         let r = stale_reminder(CLEAN_TWO_ITEMS);
-        assert!(r.contains("[进度提醒]"), "must carry the nudge: {r}");
+        assert!(r.contains("[Progress Reminder]"), "must carry the nudge: {r}");
         assert!(r.contains("todowrite"), "must name the tool to update: {r}");
         assert!(r.contains("- [ ] 代码取证"), "must list the current rows: {r}");
         assert!(r.contains("- [x] 现场取证"), "must list the current rows: {r}");
@@ -747,7 +738,7 @@ mod tests {
     #[test]
     fn stale_reminder_never_orders_a_final_answer() {
         let r = stale_reminder(CLEAN_TWO_ITEMS);
-        for forbidden in ["收尾", "总结", "Final Answer", "最终答案"] {
+        for forbidden in ["wrap up", "summar", "Final Answer", "final answer"] {
             assert!(!r.contains(forbidden), "must not order convergence ({forbidden}): {r}");
         }
     }
@@ -758,7 +749,10 @@ mod tests {
         let r = stale_reminder(&long);
         // 契约 §3.2：截断收紧到 800 字符并加 …[truncated] 标记。
         assert!(r.contains("…[truncated]"), "an over-long list must carry the truncation marker: len={}", r.chars().count());
-        assert!(r.chars().count() < 1000, "nudge + 800-char capped list must stay bounded: {}", r.chars().count());
+        // The cap is what bounds the injection, not the nudge's own wording: the
+        // 800-char list plus a fixed nudge must stay well under the 1500-char
+        // budget the original (uncapped) reminder blew through.
+        assert!(r.chars().count() < 1300, "nudge + 800-char capped list must stay bounded: {}", r.chars().count());
     }
 
     /// 契约 §3.2：恰好 800 字符不截断（边界闭区间），801 才截。
@@ -1018,15 +1012,15 @@ mod tests {
     fn empty_tally_does_not_instruct_the_model_to_continue() {
         let f = progress_footer(&measure("完全不是清单"), false);
         assert!(f.contains("total: 0"), "{f}");
-        assert!(!f.contains("[继续]"), "unsatisfiable push: {f}");
-        assert!(!f.contains("[完成]"), "nothing was finished either: {f}");
+        assert!(!f.contains("[Continue]"), "unsatisfiable push: {f}");
+        assert!(!f.contains("[Done]"), "nothing was finished either: {f}");
     }
 
     #[test]
     fn footer_names_the_first_unfinished_item() {
         let f = progress_footer(&measure("- [x] A\n- [ ] 修复缺陷\n- [ ] B"), false);
-        assert!(f.contains("[待办首项] 修复缺陷"), "{f}");
-        assert!(f.contains("[继续] 还有 2 项未完成"), "{f}");
+        assert!(f.contains("[Next] 修复缺陷"), "{f}");
+        assert!(f.contains("[Continue] 2 item(s) still unfinished"), "{f}");
     }
 
     #[test]
@@ -1040,21 +1034,21 @@ mod tests {
 
     #[test]
     fn footer_warns_about_in_progress_leftovers() {
-        // 契约 §3.3：恢复语境（resume_hint=true）才注入 [提示] 行。
+        // 契约 §3.3：恢复语境（resume_hint=true）才注入 [Hint] 行。
         let f = progress_footer(&measure("- [/] A"), true);
-        assert!(f.contains("[提示] 存在 1 个"), "{f}");
+        assert!(f.contains("[Hint] 1 item(s) are marked"), "{f}");
     }
 
-    /// 契约 §3.3：常规 run（resume_hint=false）的 footer 不带恢复 [提示] 行——
+    /// 契约 §3.3：常规 run（resume_hint=false）的 footer 不带恢复 [Hint] 行——
     /// `[/]` 是模型自己刚标的进行中项，「可能是上次中断遗留」是噪声。
     #[test]
     fn footer_omits_resume_hint_on_normal_runs() {
         let f = progress_footer(&measure("- [/] A\n- [ ] B"), false);
-        assert!(!f.contains("[提示]"), "normal run must not nag about leftovers: {f}");
+        assert!(!f.contains("[Hint]"), "normal run must not nag about leftovers: {f}");
         // 其余 footer 行不受影响。
-        assert!(f.contains("[进度]"), "{f}");
-        assert!(f.contains("[继续]"), "{f}");
-        assert!(f.contains("[待办首项]"), "{f}");
+        assert!(f.contains("[Progress]"), "{f}");
+        assert!(f.contains("[Continue]"), "{f}");
+        assert!(f.contains("[Next]"), "{f}");
     }
 
     /// 契约 §3.3 源码级守护：恢复标记必须真的从 run_react_session 的
@@ -1079,8 +1073,8 @@ mod tests {
     #[test]
     fn all_done_grants_permission_to_wrap_up() {
         let f = progress_footer(&measure("- [x] A\n- [X] B"), false);
-        assert!(f.contains("[完成] 所有事项均已 [x]"), "{f}");
-        assert!(!f.contains("[继续]"), "{f}");
+        assert!(f.contains("[Done] Every item is [x]"), "{f}");
+        assert!(!f.contains("[Continue]"), "{f}");
     }
 
     #[test]
@@ -1103,7 +1097,7 @@ mod tests {
         let c = build_resume_calibration("- [x] A\n- [ ] B").unwrap();
         assert!(c.contains("<todo_snapshot>"), "{c}");
         assert!(c.contains("- [ ] B"), "{c}");
-        assert!(c.contains("严禁盲目重复执行"), "{c}");
+        assert!(c.contains("Never blindly repeat steps"), "{c}");
     }
 
     // ── line parsing ─────────────────────────────────────────────────────────
@@ -1139,13 +1133,13 @@ mod tests {
 
     // ── planning guide: the contract's only channel to the model ─────────────
 
-    /// The guides state the checkbox contract, so their own numbering has to be
+    /// The guide states the checkbox contract, so its own numbering has to be
     /// correct: a skipped or repeated number reads as a deliberate omission and
     /// the model starts treating the rules as interchangeable. `PLANNING_GUIDE`
     /// shipped as `1,2,3,4,5,7,7`, and nothing failed — that gap is the reason
     /// this is asserted rather than eyeballed.
     #[test]
-    fn planning_guides_are_numbered_consecutively_and_agree_in_count() {
+    fn planning_guide_is_numbered_consecutively() {
         fn numbers(guide: &str) -> Vec<usize> {
             guide
                 .lines()
@@ -1161,57 +1155,49 @@ mod tests {
                 })
                 .collect()
         }
-        for (name, guide) in [("cn", PLANNING_GUIDE), ("en", PLANNING_GUIDE_EN)] {
-            let got = numbers(guide);
-            let want: Vec<usize> = (1..=got.len()).collect();
-            assert_eq!(want, got, "{name} guide numbering is not consecutive");
-            assert!(got.len() >= 5, "{name} guide lost rules: {got:?}");
-        }
-        assert_eq!(
-            numbers(PLANNING_GUIDE).len(),
-            numbers(PLANNING_GUIDE_EN).len(),
-            "the two guides diverge in rule count: one prompt language is under-instructed"
-        );
+        let got = numbers(PLANNING_GUIDE);
+        let want: Vec<usize> = (1..=got.len()).collect();
+        assert_eq!(want, got, "guide numbering is not consecutive");
+        assert_eq!(5, got.len(), "guide lost or gained rules: {got:?}");
     }
 
-    /// Both guides must carry the three things the defect actually needed: the
+    /// The guide must carry the three things the defect actually needed: the
     /// checkbox syntax, the ban on a JSON envelope, and the instruction to read
     /// the list before resuming. Asserted by content because a rewrite that
     /// silently drops one of them restores the original bug while keeping
     /// plausible prose.
     #[test]
-    fn both_guides_carry_the_rules_that_were_being_broken() {
-        for (name, guide) in [("cn", PLANNING_GUIDE), ("en", PLANNING_GUIDE_EN)] {
-            assert!(guide.contains("[/]"), "{name} lost the in-progress marker");
-            assert!(guide.contains("[ ]"), "{name} lost the pending marker");
-            assert!(guide.contains("[x]"), "{name} lost the done marker");
-            assert!(
-                guide.contains("JSON") || guide.contains("json"),
-                "{name} no longer forbids the envelope form"
-            );
-            assert!(
-                guide.contains("todoread"),
-                "{name} no longer tells the model to read before acting"
-            );
-            // 契约 §3.1 重写后不再单列 [格式警告] 规则（格式契约并入第 1 条），
-            // 改为守护「禁止占位符/字面换行」这一格式纪律仍在。
-            assert!(
-                guide.contains("占位符") || guide.contains("placeholder"),
-                "{name} no longer forbids placeholder items"
-            );
-        }
+    fn guide_carries_the_rules_that_were_being_broken() {
+        let guide = PLANNING_GUIDE;
+        assert!(guide.contains("[/]"), "lost the in-progress marker");
+        assert!(guide.contains("[ ]"), "lost the pending marker");
+        assert!(guide.contains("[x]"), "lost the done marker");
+        assert!(
+            guide.contains("JSON") || guide.contains("json"),
+            "no longer forbids the envelope form"
+        );
+        assert!(
+            guide.contains("todoread"),
+            "no longer tells the model to read before acting"
+        );
+        // 契约 §3.1 重写后不再单列 [Format Warning] 规则（格式契约并入第 1 条），
+        // 改为守护「禁止占位符/字面换行」这一格式纪律仍在。
+        assert!(
+            guide.contains("placeholder"),
+            "no longer forbids placeholder items"
+        );
     }
 
-    /// 契约 §3.1 / §7：CN 指南长度上限 <1400 字符（原 ~904 tokens 的精简目标）。
+    /// 契约 §3.1 / §7：指南长度上限 <1400 字符（原 ~904 tokens 的精简目标）。
     /// 超长指南挤占每轮上下文，且规则越多模型越容易挑着执行。
     #[test]
-    fn planning_guide_cn_is_within_the_length_budget() {
+    fn planning_guide_is_within_the_length_budget() {
         let len = PLANNING_GUIDE.chars().count();
-        assert!(len < 1400, "CN planning guide too long: {len} chars");
+        assert!(len < 1400, "planning guide too long: {len} chars");
         // 五条规则齐全（重写不能丢规则）。
-        assert!(PLANNING_GUIDE.contains("随做随记"), "lost the record-as-you-go rule");
-        assert!(PLANNING_GUIDE.contains("恢复校准"), "lost the resume-calibration rule");
-        assert!(PLANNING_GUIDE.contains("收尾判据"), "lost the finish-criteria rule");
+        assert!(PLANNING_GUIDE.contains("record as you go"), "lost the record-as-you-go rule");
+        assert!(PLANNING_GUIDE.contains("Resume calibration"), "lost the resume-calibration rule");
+        assert!(PLANNING_GUIDE.contains("Finish criteria"), "lost the finish-criteria rule");
     }
 
     #[test]

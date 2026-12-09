@@ -23,6 +23,8 @@
     var UNDO_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 4 2.5 7l3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 7h5.5a4 4 0 0 1 4 4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
     var REDO_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m10.5 4 3 3-3 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M13 7H7.5a4 4 0 0 0-4 4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
     var CARET_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    /* 预览图标（眼睛）：与审查的放大镜区分 —— 审查 = 看源码差异，预览 = 看渲染结果 */
+    var EYE_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.5 8S3.9 3.8 8 3.8 14.5 8 14.5 8 12.1 12.2 8 12.2 1.5 8 1.5 8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.2"/></svg>';
 
     /* changeType → 行首状态标记（CSS 类 kind-A/kind-M/kind-D 已在 app.css 中定义） */
     var KIND_BY_CHANGE_TYPE = { ADDED: 'A', MODIFIED: 'M', DELETED: 'D' };
@@ -295,6 +297,33 @@
         button.addEventListener('click', function (event) { event.stopPropagation(); handler(button); });
         return button;
     }
+
+    /* ===== 产物预览（内容区渲染）=====
+       【2026-12 用户报障「直接预览图片、html 还是不展示」】卡片此前只有
+       「审查」= Monaco 源码 diff 与「打开」= Monaco 源码两条路：AI 写出的
+       .html / .png 在界面上没有任何入口能看到渲染结果，图片行点击更是只弹一句
+       「二进制文件无法预览」toast 就结束。这里加「预览」动作，内容区直接渲染
+       （HTML 走 sandbox srcdoc，图片/PDF/音视频走 filer/raw 的 dataUrl）。
+
+       可预览性由 app-gitdiff.js 的 artifactPreviewKind 判定（同一套扩展名表，
+       避免两处漂移）；该函数缺失时一律不给按钮（宁可少一个入口，也不给点了必报错的按钮）。 */
+    function previewKindOf(file) {
+        if (typeof window.artifactPreviewKind !== 'function') return null;
+        var name = String((file && file.path) || '').split(/[\\/]/).pop();
+        return window.artifactPreviewKind(name);
+    }
+    function canPreviewFile(file) {
+        /* 已删除的文件不在磁盘上，filer/raw 必然 404 → 不给按钮 */
+        return String((file && file.changeType) || '').toUpperCase() !== 'DELETED'
+            && !!previewKindOf(file);
+    }
+    function openPreview(sess, file) {
+        if (typeof window.openArtifactPreview !== 'function') {
+            notify('preview_failed', 'error');
+            return;
+        }
+        window.openArtifactPreview(file.path, String(file.path || '').split(/[\\/]/).pop(), rootFor(sess));
+    }
     function fileByPath(sess, runKey, path) {
         var summary = sess._fileChangesByRun && sess._fileChangesByRun[runKey];
         var files = summary && summary.files;
@@ -545,11 +574,14 @@
     };
 
     /* 行级签名：覆盖所有影响该行渲染与交互的后端字段。binary 不出现在 DOM 上，
-       但决定点击/预览走 diff 还是二进制提示，必须计入，否则复用的行会拿旧值分流。 */
+       但决定点击/预览走 diff 还是二进制提示，必须计入，否则复用的行会拿旧值分流。
+       可预览性（预览按钮是否渲染）也计入：同 path 的文件可能因 changeType 变化
+       （DELETED → 不给按钮）而需要重建行。 */
     function rowSignature(file) {
         return [file && file.path, file && file.changeType, file && file.state,
             num(file && file.additions), num(file && file.deletions),
-            file && file.binary ? 1 : 0].join('\u0001');
+            file && file.binary ? 1 : 0,
+            canPreviewFile(file) ? 1 : 0].join('\u0001');
     }
     function buildRow(sess, runKey, file) {
         var row = document.createElement('div');
@@ -563,7 +595,10 @@
         var actions = document.createElement('div');
         actions.className = 'file-change-row-actions';
         if (canUndoFile(file)) {
-            /* 未撤销：提供 打开 / 撤销文件 两枚操作（审查=行点击，不再单独占按钮） */
+            /* 未撤销：提供 预览 / 打开 / 撤销文件（审查=行点击，不再单独占按钮） */
+            if (canPreviewFile(file)) actions.appendChild(actionButton('preview', t('preview'), EYE_SVG, function () {
+                openPreview(sess, file);
+            }));
             if (canOpenFile(file)) actions.appendChild(actionButton('open', t('open'), OPEN_SVG, function () {
                 if (typeof window.openFileViewer === 'function') window.openFileViewer(file.path, (file.path || '').split(/[\\/]/).pop(), rootFor(sess));
             }));
@@ -582,6 +617,10 @@
         row.appendChild(actions);
         row.addEventListener('click', function () {
             var current = fileByPath(sess, runKey, file.path) || file;
+            /* 可预览产物（html/图片/PDF/音视频）行点击 = 预览，而非源码 diff：
+               用户点一行 html 就是想看渲染结果，不是想看 Monaco 里的源码。
+               需要看 diff 时仍可点「审查」头部入口或「打开」。 */
+            if (canPreviewFile(current)) { openPreview(sess, current); return; }
             reviewFile(sess, runKey, current, null);
         });
         return row;

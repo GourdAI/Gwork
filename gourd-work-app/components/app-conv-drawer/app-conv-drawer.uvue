@@ -27,7 +27,7 @@
 
 			<scroll-view class="app-drawer__scroll" direction="vertical" :show-scrollbar="false">
 				<view class="app-drawer__content">
-					<text v-if="remoteHint.length > 0" class="app-drawer__hint">{{ remoteHint }}</text>
+					<text v-if="remoteHint.length > 0 && !firstLoading" class="app-drawer__hint">{{ remoteHint }}</text>
 
 					<!-- 任务组：标题带箭头可整组折叠（对齐 workbuddy「任务 ⌄」） -->
 					<view class="app-drawer__group" @click="onTasksToggle">
@@ -37,15 +37,28 @@
 						</view>
 					</view>
 					<view v-if="!tasksCollapsed" class="app-drawer__sect" :class="tasksReady ? 'app-drawer__sect--on' : ''">
-						<app-conv-row v-for="(item, index) in visibleConversations" :key="item.id" :title="item.title"
-							:time="formatRelativeTime(item.updatedAt)" :pinned="item.pinned"
-							:running="isConversationRunning(item.id)"
-							@open="onOpenConv(item.id)" @longpress="onConvLongpress(item.id, index)"></app-conv-row>
-						<view v-if="defaultConversations.length > COLLAPSE_COUNT" class="app-drawer__more"
-							@click="moreExpanded = !moreExpanded">
-							<text class="app-drawer__more-text">{{ moreExpanded ? t('conv.collapse') : t('conv.expandMore') }}</text>
-							<view class="app-drawer__more-icon" :class="moreExpanded ? 'app-drawer__more-icon--up' : ''">
-								<rice-icon name="arrow-down" size="12px" color="var(--color-text-tertiary)"></rice-icon>
+						<!-- 对话区首屏加载：骨架行（与真实行同高同间距，出来时位置不跳） -->
+						<view v-if="tasksLoading" class="app-drawer__skeleton">
+							<view v-for="n in SKELETON_ROWS" :key="n" class="app-drawer__sk-row">
+								<view class="app-drawer__sk-bar" :class="'app-drawer__sk-bar--w' + n"></view>
+								<view class="app-drawer__sk-dot"></view>
+							</view>
+						</view>
+						<!-- 悬浮图标钮的定位锚：绝对定位不占行高，不把列表撑高一截（桌面端同款） -->
+						<view v-else class="app-drawer__list-anchor"
+							:class="globalFabVisible ? 'app-drawer__list-anchor--fab' : ''">
+							<app-conv-row v-for="(item, index) in visibleConversations" :key="item.id" :title="item.title"
+								:time="formatRelativeTime(item.updatedAt)" :pinned="item.pinned"
+								:running="isConversationRunning(item.id)"
+								@open="onOpenConv(item.id)" @longpress="onConvLongpress(item.id, index)"></app-conv-row>
+							<!-- 全局区「更多」：一个图标钮三态——展开已加载窗口 → 翻下一页 → 全部拉完后收起。
+								 绝不占行（桌面端今天同款：占一整行的文字按钮被用户判为「好丑」） -->
+							<view v-if="globalFabVisible" class="app-drawer__fab" @click="onGlobalFab">
+								<view v-if="globalLoadingMore()" class="app-drawer__fab-spin"></view>
+								<view v-else class="app-drawer__fab-chevron"
+									:class="globalFabCollapse ? 'app-drawer__fab-chevron--up' : ''">
+									<rice-icon name="arrow-down" size="14px" color="var(--color-text-secondary)"></rice-icon>
+								</view>
 							</view>
 						</view>
 					</view>
@@ -59,6 +72,13 @@
 						</view>
 					</view>
 					<view v-if="!spacesCollapsed" class="app-drawer__sect" :class="spacesReady ? 'app-drawer__sect--on' : ''">
+						<!-- 工作空间清单本身还在拉：骨架行 -->
+						<view v-if="spacesLoading" class="app-drawer__skeleton">
+							<view v-for="n in SKELETON_ROWS" :key="n" class="app-drawer__sk-row app-drawer__sk-row--ws">
+								<view class="app-drawer__sk-dot app-drawer__sk-dot--lead"></view>
+								<view class="app-drawer__sk-bar" :class="'app-drawer__sk-bar--w' + n"></view>
+							</view>
+						</view>
 						<view v-for="(ws, wsIndex) in projectWorkspaces" :key="ws.root" class="app-drawer__ws">
 							<view class="app-drawer__ws-row" @click="toggleWs(ws.root)"
 								@longpress="onWsLongpress(ws.name, wsIndex)">
@@ -74,16 +94,33 @@
 							</view>
 							<view v-if="openWs === ws.root" class="app-drawer__ws-sub"
 								:class="subReady ? 'app-drawer__ws-sub--on' : ''">
-								<view v-for="(sub, subIndex) in conversationsOf(ws.root)" :key="sub.id"
-									class="app-drawer__sub-row" @click="onOpenConv(sub.id)"
-									@longpress="onSubLongpress(sub.id, wsIndex, subIndex)">
-									<text class="app-drawer__sub-name">{{ sub.title }}</text>
-									<!-- 执行中：只要标题黑色 + 转动的加载圈（与主列表 app-conv-row 同口径；
-										 不打左竖条、不加状态词） -->
-									<view v-if="isConversationRunning(sub.id)" class="app-drawer__sub-spinner"></view>
-									<text v-else class="app-drawer__sub-time">{{ formatRelativeTime(sub.updatedAt) }}</text>
+								<!-- 展开即按页拉该空间的会话：首屏拉取中出骨架行 -->
+								<view v-if="workspaceFirstLoading(ws.root)" class="app-drawer__skeleton">
+									<view v-for="n in SKELETON_SUB_ROWS" :key="n" class="app-drawer__sk-row app-drawer__sk-row--sub">
+										<view class="app-drawer__sk-bar" :class="'app-drawer__sk-bar--w' + n"></view>
+									</view>
 								</view>
-								<text v-if="conversationsOf(ws.root).length === 0" class="app-drawer__sub-empty">{{ t('conv.empty') }}</text>
+								<view v-else class="app-drawer__list-anchor"
+									:class="workspaceHasMore(ws.root) ? 'app-drawer__list-anchor--fab' : ''">
+									<view v-for="(sub, subIndex) in conversationsOf(ws.root)" :key="sub.id"
+										class="app-drawer__sub-row" @click="onOpenConv(sub.id)"
+										@longpress="onSubLongpress(sub.id, wsIndex, subIndex)">
+										<text class="app-drawer__sub-name">{{ sub.title }}</text>
+										<!-- 执行中：只要标题黑色 + 转动的加载圈（与主列表 app-conv-row 同口径；
+											 不打左竖条、不加状态词） -->
+										<view v-if="isConversationRunning(sub.id)" class="app-drawer__sub-spinner"></view>
+										<text v-else class="app-drawer__sub-time">{{ formatRelativeTime(sub.updatedAt) }}</text>
+									</view>
+									<text v-if="!workspaceLoading(ws.root) && workspaceLoaded(ws.root) && conversationsOf(ws.root).length === 0"
+										class="app-drawer__sub-empty">{{ t('conv.empty') }}</text>
+									<text v-else-if="workspaceFailed(ws.root)" class="app-drawer__sub-empty app-drawer__sub-empty--tap"
+										@click="onRetryWs(ws.root)">{{ t('conv.loadFailed') }}</text>
+									<!-- 还有更早的会话：悬浮图标钮（绝对定位不占行，翻页中转圈） -->
+									<view v-if="workspaceHasMore(ws.root)" class="app-drawer__fab" @click="onLoadMoreWs(ws.root)">
+										<view v-if="workspaceLoading(ws.root)" class="app-drawer__fab-spin"></view>
+										<rice-icon v-else name="arrow-down" size="14px" color="var(--color-text-secondary)"></rice-icon>
+									</view>
+								</view>
 							</view>
 						</view>
 					</view>
@@ -191,13 +228,18 @@
 	const { name, points, avatar } = useUser()
 	const {
 		conversations, defaultConversations, conversationsOf,
-		setActive, renameConversation, togglePin, removeConversation, listError, isConversationRunning
+		setActive, renameConversation, togglePin, removeConversation, listError, isConversationRunning,
+		listLoading, listSettled, loadWorkspaceSessions, workspaceHasMore, workspaceLoading, workspaceLoaded,
+		workspaceFailed, workspaceFirstLoading, globalHasMore, globalLoadingMore
 	} = useConversations()
 	const spaces = useWorkspaces()
 	const { activeDeviceId } = useDevices()
 
 	/** 折叠阈值：默认只展示前 N 条会话 */
 	const COLLAPSE_COUNT: number = 4
+	/** 骨架行数量：与折叠阈值同量级，占位高度接近真实首屏，避免内容出来时整块下跳 */
+	const SKELETON_ROWS: number[] = [1, 2, 3, 4]
+	const SKELETON_SUB_ROWS: number[] = [1, 2, 3]
 
 	const MINE_PAGE: string = '/pages/mine/index'
 
@@ -265,6 +307,25 @@
 		if (!spacesCollapsed.value) armSpaces()
 	}
 
+	/** 骨架屏只在「还没有任何行、且从未收到过服务端响应」时出现：
+	 *  - 已有内容时刷新走原位更新，不闪骨架；
+	 *  - 已响应过之后不再闪：否则「该区确实为空」的用户每次刷新（列表变更提示/断线重连）
+	 *    都会闪 4 行骨架。骨架的语义是「正在第一次拉」，不是「这一区是空的」。
+	 *  【首屏必须真出骨架】旧判据带 `remoteHint.length === 0`，而 remoteHint 在列表为空时
+	 *  恒返回「登录后连接桌面设备…」——冷启动恰好就是「列表空 + listLoading」，
+	 *  该条件永远为假，侧栏两处骨架在最主要的那一次加载里一次都不会出现。 */
+	const tasksLoading: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return listLoading.value && !listSettled.value && defaultConversations.value.length === 0
+	})
+	const spacesLoading: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return listLoading.value && !listSettled.value && projectWorkspaces.value.length === 0
+	})
+	/** 首次加载进行中：此时不显示引导文案（否则「登录后连接桌面设备…」与骨架同屏，
+	 *  冷启动那一屏既有骨架又有一句「会话将显示在这里」，自相矛盾）。 */
+	const firstLoading: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return tasksLoading.value || spacesLoading.value
+	})
+
 	function toggleWs(root: string): void {
 		if (openWs.value === root) {
 			openWs.value = ''
@@ -280,6 +341,31 @@
 		}
 		openWs.value = root
 		armSub()
+		// 【分批加载】展开才拉该空间的会话；已拉过的不重复拉（列表变更提示会统一刷新）
+		if (!workspaceLoaded(root)) loadWorkspaceSessions(root)
+	}
+
+	function onLoadMoreWs(root: string): void {
+		loadWorkspaceSessions(root, true)
+	}
+
+	/** 全局对话区「更多」图标钮：还没展开就展开已加载窗口；已展开且还有更早的会话就翻下一页；
+	 *  全部拉完则收起（chevron 朝上）。一个钮三态，与桌面端 2026-12 拍板的口径一致。 */
+	function onGlobalFab(): void {
+		if (!moreExpanded.value) {
+			moreExpanded.value = true
+			return
+		}
+		if (globalHasMore()) {
+			loadWorkspaceSessions('', true)
+			return
+		}
+		moreExpanded.value = false
+	}
+
+	/** 工作区首屏拉取失败：整行可点重试（失败态以前是一片空白） */
+	function onRetryWs(root: string): void {
+		loadWorkspaceSessions(root)
 	}
 
 	/** 返回键拦截：抽屉内嵌弹层（重命名 > 长按菜单 > 设备 > 外观）先消化，
@@ -329,6 +415,15 @@
 		const list: Conversation[] = defaultConversations.value
 		if (moreExpanded.value) return list
 		return list.slice(0, COLLAPSE_COUNT)
+	})
+	/** 全局区图标钮是否出现：折叠着有隐藏行要展开，或已展开且还有更早的会话可翻 */
+	const globalFabVisible: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		if (!moreExpanded.value) return defaultConversations.value.length > COLLAPSE_COUNT
+		return globalHasMore()
+	})
+	/** 全部拉完后的图标钮是「收起」（chevron 朝上） */
+	const globalFabCollapse: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return moreExpanded.value && !globalHasMore()
 	})
 	/** 长按菜单用 rice-action-sheet；pin 无对应字体图标，省略 icon */
 	const menuActions: ComputedRef<ActionSheetAction[]> = computed<ActionSheetAction[]>((): ActionSheetAction[] => {
@@ -571,13 +666,37 @@
 			height: 30px;
 		}
 
-		&__more-text {
-			font-size: 14px;
-			color: var(--color-text-tertiary);
+		/* 「更多」悬浮图标钮的定位锚（桌面端 2026-12 用户拍板：不要占一整行的文字按钮）。
+		   绝对定位不占行高 → 列表不会被撑高一截；底部留 14px 让钮压在最后一行下缘，
+		   背后仍有真实文字可透，视觉上是「半透明浮在列表底部」。 */
+		&__list-anchor {
+			flex-direction: column;
+
+			&--fab {
+				position: relative;
+				padding-bottom: 14px;
+			}
 		}
 
-		&__more-icon {
-			margin-left: 4px;
+		&__fab {
+			position: absolute;
+			left: 50%;
+			bottom: 4px;
+			width: 26px;
+			height: 26px;
+			margin-left: -13px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 13px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			/* 半透明底：毛玻璃（backdrop-filter）在 UCSS 无可靠支持，改用纯色 82% 透明 */
+			background-color: var(--color-bg);
+			opacity: 0.86;
+		}
+
+		&__fab-chevron {
 			transition-property: transform;
 			transition-duration: 200ms;
 			transition-timing-function: ease;
@@ -585,6 +704,26 @@
 			&--up {
 				transform: rotate(180deg);
 			}
+		}
+
+		/* 翻页中的转圈（与 __sub-spinner 同形态：底环 border + 亮弧 primary） */
+		&__fab-spin {
+			width: 13px;
+			height: 13px;
+			border-radius: 7px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+			animation-name: drawer-sub-spin;
+			animation-duration: 0.8s;
+			animation-iteration-count: infinite;
+			animation-timing-function: linear;
+		}
+
+		&__more-text {
+			font-size: 14px;
+			color: var(--color-text-tertiary);
 		}
 
 		&__ws {
@@ -693,10 +832,79 @@
 			to { transform: rotate(360deg); }
 		}
 
+		/* 骨架屏：与真实行同高（对话 44px / 工作区 48px / 子列表 36px），内容落位时零位移。
+		   呼吸用 opacity 动画而非背景色插值——UCSS 原生端不支持 keyframes 里的颜色过渡，
+		   opacity 是唯一跨端可靠的选择。底色取 --color-bg-hover，比卡片底略深，亮暗两套都成立。 */
+		&__skeleton {
+			flex-direction: column;
+		}
+
+		&__sk-row {
+			flex-direction: row;
+			align-items: center;
+			height: 44px;
+
+			&--ws {
+				height: 48px;
+			}
+
+			&--sub {
+				height: 36px;
+			}
+		}
+
+		&__sk-bar {
+			height: 12px;
+			border-radius: 6px;
+			background-color: var(--color-bg-hover);
+			animation-name: drawer-skeleton-breathe;
+			animation-duration: 1.1s;
+			animation-iteration-count: infinite;
+			animation-timing-function: ease-in-out;
+
+			/* 四档宽度：模拟真实标题长短不齐，固定宽度会让骨架看起来像一根根等长横条 */
+			&--w1 { width: 62%; }
+			&--w2 { width: 84%; }
+			&--w3 { width: 48%; }
+			&--w4 { width: 71%; }
+		}
+
+		&__sk-dot {
+			width: 22px;
+			height: 10px;
+			margin-left: 10px;
+			border-radius: 5px;
+			background-color: var(--color-bg-hover);
+			animation-name: drawer-skeleton-breathe;
+			animation-duration: 1.1s;
+			animation-iteration-count: infinite;
+			animation-timing-function: ease-in-out;
+
+			/* 工作区行左侧图标位（与 __ws-glyph 同宽），让骨架里的条形对齐真实标题起点 */
+			&--lead {
+				width: 15px;
+				height: 15px;
+				margin-left: 0;
+				margin-right: 7px;
+				border-radius: 5px;
+			}
+		}
+
+		@keyframes drawer-skeleton-breathe {
+			0% { opacity: 1; }
+			50% { opacity: 0.45; }
+			100% { opacity: 1; }
+		}
+
 		&__sub-empty {
 			height: 30px;
 			font-size: 13px;
 			color: var(--color-text-tertiary);
+
+			/* 拉取失败：整行可点重试（失败态以前是一片空白，用户只能反复展开重试） */
+			&--tap {
+				color: var(--color-text-secondary);
+			}
 		}
 
 		&__hint {

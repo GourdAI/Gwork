@@ -33,6 +33,22 @@ export type Conversations = {
 	activeConversation: ComputedRef<Conversation | null>
 	defaultConversations: ComputedRef<Conversation[]>
 	conversationsOf: (workspace: string) => Conversation[]
+	/** 工作区会话分页拉取：展开某个工作区时调一次（首屏），点「加载更多」再调（append=true） */
+	loadWorkspaceSessions: (root: string, append?: boolean) => void
+	/** 该工作区是否还有更早的会话没拉（分页游标，hasMore 由内核给出） */
+	workspaceHasMore: (root: string) => boolean
+	/** 该工作区是否正在拉取（首屏或翻页都算） */
+	workspaceLoading: (root: string) => boolean
+	/** 该工作区是否已成功拉过至少一页（区分「还没拉」与「拉过但为空」） */
+	workspaceLoaded: (root: string) => boolean
+	/** 该工作区最近一次拉取失败且从未成功过（UI 出「加载失败 · 点击重试」） */
+	workspaceFailed: (root: string) => boolean
+	/** 该工作区首屏拉取进行中（骨架）：在途且还没有任何行可展示 */
+	workspaceFirstLoading: (root: string) => boolean
+	/** 全局对话区是否还有更早的会话没拉（侧栏「对话」组的悬浮图标钮） */
+	globalHasMore: () => boolean
+	/** 全局对话区正在翻下一页（图标钮转圈） */
+	globalLoadingMore: () => boolean
 	setActive: (id: string) => void
 	createConversation: (workspace: string, firstText?: string) => { id: string; ready: Promise<void> }
 	renameConversation: (id: string, title: string) => void
@@ -42,8 +58,12 @@ export type Conversations = {
 	 *  受理后的异步失败（busy/网络）经 onFail 回调回填「当时实际发送的正文与附件」。 */
 	sendMessage: (id: string, text: string, ready?: Promise<void>, attachments?: PendingAttachment[], onFail?: (text: string, atts: PendingAttachment[]) => void) => boolean
 	stopMessage: (id: string) => void
-	/** 终止单个后台任务（面板行 🗑）：taskKey = bg-xxxx / 子代理 invocationId */
+	/** 终止单个后台任务（弹层行 🗑）：taskKey = bg-xxxx / 子代理 invocationId */
 	killBgTask: (id: string, taskKey: string) => void
+	/** 会话级后台任务表（弹层展示序：running 置顶、终态按结束时间倒序） */
+	bgTasksOf: (conv: Conversation) => BgTaskRow[]
+	/** 清空已结束的后台任务行（running 行不动） */
+	clearFinishedBgTasks: (conv: Conversation) => void
 	/** 审批：同意/拒绝挂起中的 HITL（actionId 为空时按会话内最后一张待审批卡提交） */
 	approveHitl: (id: string, actionId: string, approved: boolean) => void
 	/** 问答：把整卡作答态一次性提交给内核 */
@@ -59,12 +79,23 @@ export type Conversations = {
 	isConversationRunning: (id: string) => boolean
 	listLoading: Ref<boolean>
 	listError: Ref<string>
+	/** 列表是否已收到过至少一次服务端响应（含失败）。首屏骨架只在它为 false 时出现：
+	 *  否则「该区确实为空」的用户每次刷新都会闪一遍骨架。 */
+	listSettled: Ref<boolean>
+	/** 当前会话是否正在拉历史（聊天内容区骨架屏；会话级，不随切会话串台） */
+	historyLoading: ComputedRef<boolean>
 }
 
 const conversations: Ref<Conversation[]> = ref<Conversation[]>([])
 const activeConvId: Ref<string> = ref<string>('')
 const listLoading: Ref<boolean> = ref<boolean>(false)
 const listError: Ref<string> = ref<string>('')
+/** 是否已收到过至少一次列表响应（成功或失败都算）。首屏骨架只在它为 false 时出，
+ *  避免「该区确实为空」的用户每次刷新都闪一遍骨架（骨架是「正在第一次拉」的语义）。 */
+const listSettled: Ref<boolean> = ref<boolean>(false)
+/** 正在拉历史的会话 id 集合。Set 本身非响应式：读它必须经 historyTick（与 runningTick 同款） */
+const historyLoadingIds: Set<string> = new Set<string>()
+const historyTick: Ref<number> = ref<number>(0)
 
 /** 每会话流式游标：eventSeq 去重 + runId 记录（interrupt 用）+ 本轮起始时刻（done 耗时） */
 type StreamCursor = { lastSeq: number; runId: string; startedAt: number }
@@ -122,6 +153,163 @@ function isConversationRunning(id: string): boolean {
 	runningTick.value
 	return running.has(id)
 }
+
+/** 标记/取消「正在拉历史」。historyTick 与 runningTick 同款：Set 非响应式，
+ *  增删必须经这里，UI 才能重算。 */
+function markHistoryLoading(id: string): void {
+	if (historyLoadingIds.has(id)) return
+	historyLoadingIds.add(id)
+	historyTick.value += 1
+}
+
+function unmarkHistoryLoading(id: string): void {
+	if (!historyLoadingIds.delete(id)) return
+	historyTick.value += 1
+}
+
+function clearHistoryLoading(): void {
+	if (historyLoadingIds.size === 0) return
+	historyLoadingIds.clear()
+	historyTick.value += 1
+}
+
+function isHistoryLoading(id: string): boolean {
+	historyTick.value
+	return historyLoadingIds.has(id)
+}
+
+/* ---------------- 工作区会话分页（侧栏「工作空间」按需加载） ---------------- */
+
+/** 每页条数：展开一个工作区只拉最新一页，点「加载更多」再拉下一页 */
+const WS_PAGE_SIZE: number = 20
+/** 工作区会话游标：root → 已拉条数（下一页 offset）与 hasMore。
+ *  paged=false 表示内核忽略了 limit/offset（老内核回全量），此时 offset 无意义、hasMore 恒 false；
+ *  total 是内核给的全量条数（老内核缺字段时按返回行数兜底），并发翻页后据此精确重算 hasMore；
+ *  failed=true 表示最近一次拉取失败（UI 出「加载失败 · 点击重试」，不再是一片空白）。 */
+type WsCursor = { offset: number; hasMore: boolean; loaded: boolean; paged: boolean; total: number; failed: boolean }
+const wsCursors: Map<string, WsCursor> = new Map<string, WsCursor>()
+/** 工作区拉取在途：root → Promise（同 root 连点不重入；与 loadingMessages 同款占位） */
+const wsLoading: Map<string, Promise<void>> = new Map<string, Promise<void>>()
+/** refresh 在途期间被拦下的拉取请求：root → append。refresh 收尾后补发，
+ *  否则「展开工作区 / 点加载更多」恰好撞上列表刷新时会被静默丢弃，用户必须再点一次。 */
+const wsPending: Map<string, boolean> = new Map<string, boolean>()
+/** 每 root 的写入版本：refresh 写回某区游标时 +1。loadWorkspaceSessions 发起时记下版本，
+ *  响应回来时版本已变说明 refresh 在途中重写了该区（按更宽窗口），本页作废不写回——
+ *  否则两处游标互相覆盖，翻出来的行会被下一次刷新按「服务端没回」整段清掉。 */
+const wsEpoch: Map<string, number> = new Map<string, number>()
+/** 已翻出首窗的会话 id：这些行不在 refresh 的重拉窗口里，refresh 归并时必须保留
+ *  （否则「翻页翻出来的历史」会被一次列表刷新整段清掉）。删除/改名由其它路径兜底。 */
+const deepIds: Set<string> = new Set<string>()
+/** 工作区加载态版本号：Map 非响应式，读它必须经 wsTick 才能让侧栏重算 */
+const wsTick: Ref<number> = ref<number>(0)
+
+function wsCursorOf(root: string): WsCursor {
+	let cursor: WsCursor | undefined = wsCursors.get(root)
+	if (cursor == null) {
+		cursor = { offset: 0, hasMore: false, loaded: false, paged: false, total: 0, failed: false }
+		wsCursors.set(root, cursor)
+	}
+	return cursor
+}
+
+function workspaceHasMore(root: string): boolean {
+	wsTick.value
+	return wsCursorOf(root).hasMore
+}
+
+function workspaceLoading(root: string): boolean {
+	wsTick.value
+	return wsLoading.has(root)
+}
+
+function workspaceLoaded(root: string): boolean {
+	wsTick.value
+	return wsCursorOf(root).loaded
+}
+
+/** 最近一次拉取失败（尚未成功过）：UI 出「加载失败 · 点击重试」，而不是空白或「暂无对话」。 */
+function workspaceFailed(root: string): boolean {
+	wsTick.value
+	const cursor: WsCursor = wsCursorOf(root)
+	return cursor.failed && !cursor.loaded
+}
+
+/** 首次拉取进行中（用于骨架）：在途且还没有任何行可展示。 */
+function workspaceFirstLoading(root: string): boolean {
+	wsTick.value
+	const cursor: WsCursor = wsCursorOf(root)
+	return wsLoading.has(root) && !cursor.loaded
+}
+
+/** 该工作区下一次要拉多少条：已翻到第 N 页就按 N 页宽度重拉首窗（窗口内 refresh 不丢行）。
+ *  老内核（paged=false）offset 恒 0 → 退化为单页宽度，与全量返回配合成「窗口即全量」。 */
+function wsWindowSize(cursor: WsCursor): number {
+	return Math.max(WS_PAGE_SIZE, cursor.offset)
+}
+
+/** 全局对话区（root=''）是否还有更早的会话没拉：侧栏「对话」组据此出悬浮「加载更多」图标钮。 */
+function globalHasMore(): boolean {
+	wsTick.value
+	return wsCursorOf('').hasMore
+}
+
+/** 全局对话区正在翻下一页（图标钮转圈）。 */
+function globalLoadingMore(): boolean {
+	wsTick.value
+	return wsLoading.has('')
+}
+
+/** 把一次 paged 响应落到游标上。total/hasMore 都缺（老内核）时按「返回的就是全量」处理：
+ *  paged=false、offset 归零、hasMore 恒 false —— 否则「加载更多」会常驻且每点一次都空转
+ *  一遍全量拉取（旧兜底「返回满页就当还有」正是这个坑）。 */
+function applyPage(cursor: WsCursor, offset: number, limit: number, items: number, body: ApiBody): void {
+	const moreRaw = body.hasMore
+	const totalRaw = body.total
+	const paged: boolean = typeof moreRaw === 'boolean' || typeof totalRaw === 'number'
+	cursor.paged = paged
+	cursor.offset = paged ? offset + limit : 0
+	cursor.total = typeof totalRaw === 'number' ? totalRaw as number : items
+	// 有 total 时以 total 为准（比 hasMore 更能自洽：并发翻页后 total 不变、窗口变宽也能算对）
+	cursor.hasMore = paged
+		? (typeof totalRaw === 'number' ? cursor.total > cursor.offset : (moreRaw as boolean))
+		: false
+	cursor.loaded = true
+	cursor.failed = false
+}
+
+/** 记录某区游标被 refresh 重写：之后回来的 loadWorkspaceSessions 响应作废（见 wsEpoch）。 */
+function bumpWsEpoch(root: string): void {
+	wsEpoch.set(root, (wsEpoch.get(root) ?? 0) + 1)
+}
+
+function wsEpochOf(root: string): number {
+	return wsEpoch.get(root) ?? 0
+}
+
+/** refresh 收尾补发：把在途期间被拦下的展开/翻页请求补发出去（用户不必再点一次）。 */
+function flushWsPending(): void {
+	if (wsPending.size === 0) return
+	const jobs: string[] = []
+	wsPending.forEach((_append: boolean, root: string): void => { jobs.push(root) })
+	const flags: Map<string, boolean> = new Map<string, boolean>(wsPending)
+	wsPending.clear()
+	jobs.forEach((root: string): void => {
+		const append: boolean = flags.get(root) === true
+		// 「展开」被拦下：refresh 已经按发起时的窗口把该区拉回来了，再补一发就是重复请求
+		if (!append && wsCursorOf(root).loaded) return
+		loadWorkspaceSessions(root, append)
+	})
+}
+
+function clearWsCursors(): void {
+	wsCursors.clear()
+	wsLoading.clear()
+	wsPending.clear()
+	wsEpoch.clear()
+	deepIds.clear()
+	wsTick.value += 1
+}
+
 /** 已渲染/已裁决的插话键（sessionId:steerId）：实时帧 + replay 补帧/断线重叠回放会重复
  *  下发同一 steerId，不登记会重复建插话气泡（桌面 steerResolved 同语义）。
  *  【必须带会话前缀且随 rebuildHistory 清除】桌面在会话 LRU 淘汰/重建时清空
@@ -252,14 +440,12 @@ function emptyBlock(kind: ChatBlockKind, label: string, icon: string): ChatBlock
 		// 【2026-11-28 用户报障「压缩提示应在对应批次里，而不是和正文同级」】
 		// compacted 分隔线已改判过程行（PC PROCESS_SELECTOR 同口径）：process=true，
 		// 随批次收口折叠、随整轮 Compact 收起，展开后按原时序位置露出
-		process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent' && kind !== 'bgtask',
-		// 后台任务面板是时序锚点（PC 面板块落在触发帧位置、不提升不回填）：像 agent 徽章
-		// 一样常驻，不进批次成员、不随 Compact 连坐隐藏——轮结束后用户仍能看到「已完成」。
+		process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent',
 		batchId: '', batchCount: 0, batchCollapsed: false, agentName: '', actionId: '',
 		interact: '', questions: [], answers: [], submitting: false, submitError: '',
 		command: '', resolvedText: '', resolvedItems: [], changes: [], changesOpen: false, rowOpen: false,
 		bareTool: '', fileName: '', diffAdd: '', diffDel: '', thoughtTime: '', compactDetail: '',
-		diffRaw: '', oldRaw: '', newRaw: '', commandRaw: '', todosRaw: '', bgTasks: []
+		diffRaw: '', oldRaw: '', newRaw: '', commandRaw: '', todosRaw: ''
 	}
 }
 
@@ -963,18 +1149,23 @@ function agentKeyOf(frame: LinkFrame): string {
 	return 'agent:' + name + ':' + agentArgDesc(frame)
 }
 
-/* ---------------- 后台任务面板（PC WorkBuddy 风格 · 2026-11-30）----------------
+/* ---------------- 后台任务（会话级列表 · 2026-12-08 用户拍板）----------------
  * 内核帧契约（transient 不落盘、无 phase）：
  *   bg_running  {toolName:'bash', text:<command>, actionId, args:{bgKey, command, status}}
  *   bg_done     {toolName:'bash', args:{bgKey, exitCode}} —— 后台命令【真正】退出时发（codereview P1-1）
  *   bg_polling  {actionId, args:{tokens, waiting}} —— await_tasks / bash_output 的等待起止
  *   agent_start {args:{background:true, invocationId, bgKey}} / agent_end {args:{background}} —— 后台子代理
- * 面板块 kind=bgtask 落在【触发它的帧位置】（时序锚点，禁提升/回填），一轮只建一块，
- * 后续任务追加为块内行；bash 行【只】由 bg_done 按 args.bgKey 收口（exitCode≠0 → reject），
+ *
+ * 【形态迁移】旧实现把面板插在助手气泡里（kind=bgtask 块，落在触发帧位置），本轮所有后台任务
+ * 都往这同一块卡片里追加——卡片钉在正文上方、越插越长（用户报障「一直在顶部这块展示，后续任务
+ * 都往这里面插入」）。现改为【会话级】列表 Conversation.bgTasks（整会话累计、跨轮不清空），
+ * 由聊天页「···」菜单的「后台任务」弹层承载；气泡内【不再】产生任何后台任务节点。
+ *
+ * 【收口口径 · 不变】bash 行【只】由 bg_done 按 args.bgKey 收口（exitCode≠0 → reject），
  * 【绝不】认 action_end(toolName=bash)：那个 action_end 代表「bash 工具调用返回」，紧跟
- * bg_running 就到，不是命令跑完（旧实现据此收口 → 行一启动就「已完成」并 3 秒后消失）。
- * 子代理行由 agent_end(args.background) 收口。kill 走 POST /web/chat/bg/kill（同 interrupt
- * 的内核中转通道），taskKey = bgKey / args.bgKey。 */
+ * bg_running 就到，不是命令跑完（旧实现据此收口 → 行一启动就「已完成」）。
+ * 子代理行由 agent_end 收口。kill 走 POST /web/chat/bg/kill（同 interrupt 的内核中转通道），
+ * taskKey = bgKey / args.bgKey。 */
 
 /** 轮询类工具（await_tasks / bash_output）：不渲染为工具卡/工具块。
  *  PC 侧同样短路：它们的「等待」语义由 bg_polling 驱动提示行「正在读取任务输出」，
@@ -991,26 +1182,15 @@ function isPollingFrame(kind: string, frame: LinkFrame): boolean {
 	return isPollingTool(fieldString(frame, 'toolName'), fieldString(frame, 'toolTitle'))
 }
 
-/** 尾条内的后台任务面板块（只认最后一条 AI 消息，与 blockOf 同口径不跨轮） */
-function bgPanelOf(conv: Conversation): ChatBlock | null {
-	const tail: ChatMessage | null = lastAiMessage(conv)
-	if (tail == null) return null
-	for (let i = tail.blocks.length - 1; i >= 0; i--) {
-		const item: ChatBlock = tail.blocks[i]
-		if (item.kind === 'bgtask') return item
-	}
-	return null
+/** 会话级后台任务表（整会话累计，跨轮不清空）。会话对象恒带 bgTasks；旧数据缺字段时按空表兜底。 */
+function bgTasksOf(conv: Conversation): BgTaskRow[] {
+	if (conv.bgTasks == null) conv.bgTasks = []
+	return conv.bgTasks
 }
 
-/** bg_running / 后台 agent_start：保证面板存在（一轮一块，位置 = 首个任务帧），追加/复用行 */
+/** bg_running / 后台 agent_start：追加 / 复用行（同 key 重发只刷新描述，不重置计时与状态） */
 function ensureBgTask(conv: Conversation, row: BgTaskRow): void {
-	let panel: ChatBlock | null = bgPanelOf(conv)
-	if (panel == null) {
-		panel = ensureBlock(conv, 'bgtask:' + nextBlockId(), 'bgtask', '', 'bars')
-		// 面板是常驻锚点：不挂当前批次 id，避免被 closeBatch 连坐折叠 / 被算进成员数
-		panel.batchId = ''
-	}
-	const tasks: BgTaskRow[] = panel.bgTasks
+	const tasks: BgTaskRow[] = bgTasksOf(conv)
 	for (let i = 0; i < tasks.length; i++) {
 		if (tasks[i].key === row.key) {
 			// 同 key 重发（重连补帧）：只刷新描述，不重置计时与状态
@@ -1019,7 +1199,7 @@ function ensureBgTask(conv: Conversation, row: BgTaskRow): void {
 			return
 		}
 	}
-	panel.bgTasks.push(row)
+	tasks.push(row)
 }
 
 /** 后台命令真正退出：bg_done{args:{bgKey, exitCode}} 按 key=bgKey 收口 bash 行。
@@ -1027,9 +1207,7 @@ function ensureBgTask(conv: Conversation, row: BgTaskRow): void {
  *  已 killed（本端 kill 成功）的行不得覆盖：内核 cancel 后紧跟 bg_done(exitCode=-1)。 */
 function settleBgDone(conv: Conversation, bgKey: string, exitCode: number): void {
 	if (bgKey.length === 0) return
-	const panel: ChatBlock | null = bgPanelOf(conv)
-	if (panel == null) return
-	const tasks: BgTaskRow[] = panel.bgTasks
+	const tasks: BgTaskRow[] = bgTasksOf(conv)
 	for (let i = 0; i < tasks.length; i++) {
 		const row: BgTaskRow = tasks[i]
 		if (row.key !== bgKey || row.status !== 'loading') continue
@@ -1040,14 +1218,12 @@ function settleBgDone(conv: Conversation, bgKey: string, exitCode: number): void
 	}
 }
 
-/** 子代理行收口：agent_end(args.background) 按 invocationId 配对。
+/** 子代理行收口：agent_end 按 invocationId 配对。
  *  【codereview P2-3】被 kill 的行保持「已终止」：内核 cancel → 子代理循环退出 →
  *  agent_end(success:false) 紧随其后，不得把 killed 行改写成 done。 */
 function settleBgAgentEnd(conv: Conversation, invocationId: string, failed: boolean): void {
 	if (invocationId.length === 0) return
-	const panel: ChatBlock | null = bgPanelOf(conv)
-	if (panel == null) return
-	const tasks: BgTaskRow[] = panel.bgTasks
+	const tasks: BgTaskRow[] = bgTasksOf(conv)
 	for (let i = 0; i < tasks.length; i++) {
 		const row: BgTaskRow = tasks[i]
 		if (row.status !== 'loading' || row.invocationId !== invocationId) continue
@@ -1060,18 +1236,39 @@ function settleBgAgentEnd(conv: Conversation, invocationId: string, failed: bool
 
 /** 报错/停止轮：全部仍 loading 的后台任务行定格 reject（见 closeBatch 注释） */
 function settleBgTasksOnStop(conv: Conversation): void {
+	const tasks: BgTaskRow[] = bgTasksOf(conv)
+	for (let i = 0; i < tasks.length; i++) {
+		const row: BgTaskRow = tasks[i]
+		if (row.status !== 'loading') continue
+		row.status = 'reject'
+		row.endedAt = Date.now()
+		row.killing = false
+	}
 	const msg: ChatMessage | null = lastAiMessage(conv)
-	if (msg == null) return
-	msg.blocks.forEach((item: ChatBlock): void => {
-		if (item.kind !== 'bgtask') return
-		item.bgTasks.forEach((row: BgTaskRow): void => {
-			if (row.status !== 'loading') return
-			row.status = 'reject'
-			row.endedAt = Date.now()
-			row.killing = false
-		})
+	if (msg != null) msg.bgPolling = false
+}
+
+/** 清空已结束（弹层按钮）：只清终态行，running 行不动。 */
+function clearFinishedBgTasks(conv: Conversation): void {
+	const tasks: BgTaskRow[] = bgTasksOf(conv)
+	const keep: BgTaskRow[] = []
+	for (let i = 0; i < tasks.length; i++) {
+		if (tasks[i].status === 'loading') keep.push(tasks[i])
+	}
+	conv.bgTasks = keep
+}
+
+/** 弹层展示序：running 置顶、终态按结束时间倒序（与桌面右栏分区同口径）。 */
+function sortedBgTasks(conv: Conversation): BgTaskRow[] {
+	const out: BgTaskRow[] = bgTasksOf(conv).slice(0)
+	out.sort((a: BgTaskRow, b: BgTaskRow): number => {
+		const ra: number = a.status === 'loading' ? 0 : 1
+		const rb: number = b.status === 'loading' ? 0 : 1
+		if (ra !== rb) return ra - rb
+		if (ra === 1) return b.endedAt - a.endedAt
+		return a.startedAt - b.startedAt
 	})
-	msg.bgPolling = false
+	return out
 }
 
 /** 归属 key 不能靠拼 desc 精确命中（Java agentDesc / Rust description 不同，且 text 帧
@@ -1207,6 +1404,59 @@ function appendFinalText(conv: Conversation, msg: ChatMessage, state: TurnState,
 
 /** 过程帧边界：收口当前正文段（后续 text 另起新段，落在过程行之后）。
  *  与桌面「工具卡/思考块产出后新开空 .md-content」同口径。 */
+/**
+ * 【2026-12-08 根治「总结输出两遍」】`text_replace` 收尾帧：把本轮【已经渲染出来的
+ * 收尾正文段】就地替换成内核下发的权威最终回答（complete_task 的 summary）。
+ *
+ * 真因：模型常见形态是先把总结当正文逐 token 流式吐完、再调 complete_task 提交同一段话
+ * （往往略有扩写）。内核在批末才知道 complete_task 到来，那时正文早已上屏——内核无法撤回
+ * 已发出的帧，旧实现只能「判重」（逐字全等才跳过补发），扩写一个词就判不等，于是
+ * 正文 + summary = 用户看到的两份。桌面端 `replaceLastTextSegment` 同款修复。
+ *
+ * 【只换收尾那一段】判据与桌面端一致：定位「本轮最后一个正文段」，但它必须是气泡尾部
+ * 那一段——若尾部是工具卡/思考块/交互卡（说明本轮没有流式收尾正文），返回 false 交给
+ * 调用方追加，绝不把工具卡之前的过程正文换成总结（那会抹掉过程并把总结塞到卡前面）。
+ *
+ * @returns 是否命中并替换；false 表示调用方应按普通 text 帧追加（不丢交付）。
+ */
+function replaceFinalText(conv: Conversation, msg: ChatMessage, state: TurnState, text: string): boolean {
+	if (text.length === 0) return false
+// 先把在途合帧缓冲落到段上：否则 bufferFinalText 里尚未 flush 的尾巴会在替换后被追加
+// 回来，把权威 summary 再缀一份旧正文尾巴（正是「两遍」的另一种形态）。
+	flushTextBuf(conv.id)
+
+// 从尾部往前：跳过无可见内容的空段与【尾部钉底的变更卡】，命中第一个有内容的 text 段；
+// 中途遇到真实过程块（工具卡/思考/交互卡/错误）即判定本轮没有流式收尾正文。
+//
+// 【2026-12-08 code review P1 修复 · 变更卡在尾时退回追加】变更卡（isChangesBlock）被
+// sinkChangesBlocks 恒钉在 blocks 末尾，而它【不只】在 done 之后到达——applyFileChanges 自己的
+// 注释就写明「上轮已实证被动快照常在思考/工具之间到达」。于是「本轮中途来了变更卡 → 模型流式
+// 吐完总结 → complete_task」这种真实形态下，尾部是 notice 块 → 原实现 break → 返回 false →
+// 调用方 appendFinalText 追加 = 正文 + summary 两份（与桌面端 P0 同款缺陷）。
+// 变更卡是 run 级快照、不是「本轮最后产出的内容」，跳过它继续往前找才是正确语义
+// （桌面端 replaceLastTextSegment 的 SKELETON_CLASSES 同口径）。
+	let idx: number = -1
+	for (let i = msg.blocks.length - 1; i >= 0; i--) {
+		const item: ChatBlock = msg.blocks[i]
+		if (isChangesBlock(item)) continue
+		if (item.kind !== 'text') break
+		if (!hasVisibleContent(item.body)) continue
+		idx = i
+		break
+	}
+	if (idx < 0) return false
+
+	const block: ChatBlock = msg.blocks[idx]
+	block.body = text
+	block.preview = previewOf(text, false)
+	block.status = 'loading'   // 与 appendFinalText 同口径：done 收尾时统一置 done
+// 替换的是已计入的那一段，不重复计数；若该段此前因空内容未计，替换后必然有内容，补上。
+	if (state.texts <= 0) state.texts = 1
+	state.textKey = block.id
+	conv.updatedAt = Date.now()
+	return true
+}
+
 function closeTextSegment(conv: Conversation): void {
 	const state: TurnState = turnStateOf(conv.id)
 	if (state.textKey.length === 0) return
@@ -1676,14 +1926,24 @@ function convFromSessionRow(row: ApiBody, root: string): Conversation | null {
 		pinned: pinnedIds.has(id),
 		updatedAt: updatedAt,
 		// 已加载的历史/进行中的流不被列表刷新覆盖
-		messages: existing != null ? existing.messages : []
+		messages: existing != null ? existing.messages : [],
+		// 会话级后台任务表同样不被列表刷新覆盖（整会话累计，丢了就回不来）
+		bgTasks: existing != null ? existing.bgTasks : []
 	}
 }
 
 /**
- * 拉全局区 + 各项目区会话。项目根路径来源：全局区行内出现过的 projectRoot
- * （内核全局列表已剔除绑定项目的会话，正常为空）+ 已知项目区清单（持久于 useWorkspaces，
- * 设备切换时清空）。任一区失败不拖垮整体，但记录 listError 供 UI 提示。
+ * 拉「工作空间清单 + 全局对话区首页」，并刷新【用户已展开过】的工作区窗口。
+ *
+ * 【2026-12-08 分批异步加载】旧实现把全部 root（全局 + 每个项目）的会话一次性
+ * 拉回：N 个项目就是 N+1 次中转往返，且每个 root 的列表在内核侧要解析全部会话标题，
+ * 消息一多侧栏首屏就线性变慢。现在拆成两条链路：
+ *   - 本函数：只拉工作空间清单 + 全局区第一页（+ 已展开工作区的当前窗口）；
+ *   - loadWorkspaceSessions：用户点开某个工作空间时才按页拉它的会话。
+ * 未展开的工作空间不再产生任何请求。
+ *
+ * 已展开的工作区按【当前窗口宽度】重拉（而不是只拉第一页），否则用户翻过页之后
+ * 一次列表刷新会把已加载的更早行整段清掉。
  */
 export async function refreshConversations(): Promise<void> {
 	const devices = useDevices()
@@ -1719,37 +1979,37 @@ export async function refreshConversations(): Promise<void> {
 		// 预置清单（只有 projects，不含 sessions 兜底 root）：只刷展示，
 		// 不在这一趟做「当前工作区是否还存在」的回落判断，避免中途把用户选中的工作区打回全局区
 		if (projectsOk) setProjectRoots([], named, true)
+		// 本轮要拉的 root：全局区必拉；项目区只拉用户已展开过的（未展开的零请求）
 		const roots: string[] = ['']
 		projects.value.forEach((item): void => {
-			roots.push(item.root)
+			if (wsCursorOf(item.root).loaded) roots.push(item.root)
 		})
 		const seenRoots: Set<string> = new Set<string>()
 		projects.value.forEach((item): void => {
 			seenRoots.add(item.root)
 		})
 		let failed: boolean = false
-		// 【2026-11-26 性能修复】各 root 的会话列表并行拉取。旧实现按 root 逐个
-		// await：每个 root 一次 WS 中转往返（手机→后台→PC→内核→回程），N 个项目
-		// 就是 N+1 次串行往返叠加，选完设备后「工作空间 + 消息」的加载时间随
-		// 项目数线性恶化（每跳 200-500ms 时 3 个项目就多出秒级等待）。
-		// 【并发上限 · code review 2026-11-26】全量 roots 一次性 Promise.all 会把
-		// N 个请求同时压到同一条中转 WS：慢网下在途帧排队 + 35s 超时连锁风险，
-		// 且设备侧内核串行处理时突发并发没有收益。分批 4 个并行：串行 N 次往返
-		// 收敛为 ceil(N/4) 批，在途压力有界。
 		// 【UTS 纪律】闭包不写共享变量（UTS/Kotlin 对闭包捕获可变外部状态的处理
 		// 不可靠）：每个 root 的结果连同「是否失败」「行内兜底 root」一并返回，
-		// 归并统一在 await 之后主线程做，语义与串行版一致（任一失败置 failed、
-		// projectRoot 兜底合并仍在本地）。
-		type PerRoot = { failed: boolean, roots: string[], convs: Conversation[] }
+		// 归并统一在 await 之后主线程做。
+		// 【并发上限】全量 roots 一次性 Promise.all 会把 N 个请求同时压到同一条中转 WS：
+		// 慢网下在途帧排队 + 35s 超时连锁风险。分批 4 个并行，在途压力有界。
+		// page = 请求时算出的窗口宽度；pageable = 内核是否真的分页了（老内核回全量、
+		// 不带 total/hasMore）。两者都带回主线程，游标只在主线程写一次（见下方归并）。
+		type PerRoot = { failed: boolean, roots: string[], convs: Conversation[], root: string, page: number, pageable: boolean, total: number }
 		const REFRESH_CONCURRENCY: number = 4
 		const fetchRoot = async (root: string): Promise<PerRoot> => {
+			const cursor = wsCursorOf(root)
+			// 已展开过的窗口按原宽度重拉，避免刷新后已翻出来的行消失
+			const limit: number = wsWindowSize(cursor)
 			try {
-				const body: ApiBody = await request('GET', '/web/chat/sessions', 'root=' + encodeURIComponent(root))
+				const body: ApiBody = await request('GET', '/web/chat/sessions',
+					'root=' + encodeURIComponent(root) + '&limit=' + limit.toString() + '&offset=0')
 				if (!kernelOk(body)) {
-					return { failed: true, roots: [], convs: [] }
+					return { failed: true, roots: [], convs: [], root: root, page: limit, pageable: false, total: 0 }
 				}
 				const rows = body.data
-				if (!Array.isArray(rows)) return { failed: false, roots: [], convs: [] }
+				if (!Array.isArray(rows)) return { failed: false, roots: [], convs: [], root: root, page: 0, pageable: false, total: 0 }
 				const items = rows as ApiBody[]
 				const convs: Conversation[] = []
 				const extraRoots: string[] = []
@@ -1761,9 +2021,15 @@ export async function refreshConversations(): Promise<void> {
 					const conv = convFromSessionRow(row, effectiveRoot)
 					if (conv != null) convs.push(conv)
 				}
-				return { failed: false, roots: extraRoots, convs: convs }
+				// 老内核（无分页参数）不回 total/hasMore：返回的就是全量，pageable=false。
+				// 「返回满页就当还有」的旧兜底会让「加载更多」常驻且每点一次空转一遍全量拉取。
+				const totalRaw = body.total
+				const moreRaw = body.hasMore
+				const pageable: boolean = typeof totalRaw === 'number' || typeof moreRaw === 'boolean'
+				const total: number = typeof totalRaw === 'number' ? totalRaw as number : items.length
+				return { failed: false, roots: extraRoots, convs: convs, root: root, page: limit, pageable: pageable, total: total }
 			} catch (_) {
-				return { failed: true, roots: [], convs: [] }
+				return { failed: true, roots: [], convs: [], root: root, page: limit, pageable: false, total: 0 }
 			}
 		}
 		const perRoot: PerRoot[] = []
@@ -1777,16 +2043,45 @@ export async function refreshConversations(): Promise<void> {
 			})
 		}
 		const collected: Conversation[] = []
+		// 本轮真正被重拉且成功的 root：只有这些区才允许按「服务端没回 = 该行没了」清行。
+		// 【P1 回归锁】同时记下每个区「刷新发起时的窗口宽度」：该区已加载的更早行（翻页翻出来的）
+		// 不在这次重拉的窗口里，绝不能按「服务端没回 = 没了」清掉——只允许删「落在窗口内」
+		// 且服务端真的没回的行。上一版按 root 一刀切，翻过页的行会在一次刷新后整段消失。
+		const refreshedRoots: Set<string> = new Set<string>()
+		const refreshedWindow: Map<string, number> = new Map<string, number>()
 		perRoot.forEach((result: PerRoot): void => {
-			if (result.failed) failed = true
+			if (result.failed) {
+				failed = true
+				return
+			}
+			refreshedRoots.add(result.root)
+			refreshedWindow.set(result.root, result.page)
 			result.roots.forEach((r: string): void => {
 				seenRoots.add(r)
 			})
 			result.convs.forEach((item: Conversation): void => {
 				collected.push(item)
 			})
+			const cursor = wsCursorOf(result.root)
+			cursor.paged = result.pageable
+			cursor.total = result.total
+			if (result.pageable) {
+				// 窗口只增不减：翻页在途时若先落地（cursor 已到 40）而本轮按发起时的 20 重拉，
+				// 收窄回 20 会让刚翻出来的行失去保护、并把 hasMore 算错。
+				cursor.offset = Math.max(cursor.offset, result.page)
+				cursor.hasMore = result.total > cursor.offset
+			} else {
+				// 老内核：窗口即全量，不再翻页
+				cursor.offset = 0
+				cursor.hasMore = false
+			}
+			cursor.loaded = true
+			cursor.failed = false
+			// 本区游标已被这次刷新重写：在途的 loadWorkspaceSessions 响应回来后据此作废
+			bumpWsEpoch(result.root)
 		})
 		if (gen !== refreshGen) return
+		wsTick.value += 1
 		const rootsList: string[] = []
 		seenRoots.forEach((root: string): void => {
 			rootsList.push(root)
@@ -1802,19 +2097,35 @@ export async function refreshConversations(): Promise<void> {
 		collected.forEach((item: Conversation): void => {
 			serverIds.add(item.id)
 		})
-		const localOnly: Conversation[] = conversations.value.filter((item: Conversation): boolean => {
-			return !serverIds.has(item.id) && (running.has(item.id) || item.messages.length > 0)
+		// 本轮重拉成功的区：服务端回了的 id 才允许从 deepIds 里销账。
+		// （deepIds 只在「翻页」时登记；refresh 窗口变宽后其中一部分会进入窗口，
+		//   那部分由 serverIds 覆盖，剩下仍在窗口外的保留。）
+		deepIds.forEach((id: string): void => {
+			if (serverIds.has(id)) deepIds.delete(id)
 		})
-		conversations.value = localOnly.concat(collected)
+		// 未在本轮重拉的工作区（用户没展开过 / 拉取失败）保留已有行，绝不因全局刷新而清空。
+		// 已重拉的区只清「服务端真的没回」的行；窗口外（翻页翻出来的更早行）不在本次响应里，
+		// 必须保留——否则一次刷新就把用户翻出来的历史整段清掉。
+		const kept: Conversation[] = conversations.value.filter((item: Conversation): boolean => {
+			if (serverIds.has(item.id)) return false
+			const root: string = rootOf(item)
+			if (!refreshedRoots.has(root)) return true
+			if (running.has(item.id) || item.messages.length > 0) return true
+			return deepIds.has(item.id)
+		})
+		conversations.value = kept.concat(collected)
 		if (activeConvId.value.length > 0 && conversationOf(activeConvId.value) == null) {
 			activeConvId.value = conversations.value.length > 0 ? conversations.value[0].id : ''
 		}
+		// 已收到过服务端响应（含全部 root 失败）：此后骨架不再出现，避免空区用户每次刷新闪骨架
+		listSettled.value = true
 		listError.value = failed ? t('chat.loadFailed') : ''
 		// 断线期间设备端可能已续跑：对进行中的会话补帧
 		resumeRunning()
 	} catch (err: any) {
 		if (gen !== refreshGen) return
 		listError.value = err instanceof Error ? err.message : t('chat.loadFailed')
+		listSettled.value = true
 	} finally {
 		if (gen === refreshGen) {
 			listLoading.value = false
@@ -1822,8 +2133,112 @@ export async function refreshConversations(): Promise<void> {
 			// 此刻补拉一次，保证最后一态可见。走 onListChangedHint 而不是直接
 			// refreshConversations，复用其登录/设备守卫与去抖窗口。
 			if (listHintPending) onListChangedHint()
+			// 在途期间被拦下的「展开工作区 / 加载更多」补发（否则用户得再点一次）
+			flushWsPending()
 		}
 	}
+}
+
+/* ---------------- 工作区会话按页加载（侧栏「工作空间」展开时） ----------------
+ * 【位置纪律】本段必须留在 refreshConversations 之后、「历史懒加载」边界之后：
+ * verify-mobile-fixes 第 30 条用 indexOf('export async function refreshConversations')
+ * 到 indexOf('/* ---------------- 历史懒加载') 切出 refresh 的函数体，再用
+ * lastIndexOf('} finally {') 定位它的收尾块。本函数自带 finally，若插进这两点之间，
+ * 锁会抓到本函数的收尾而不是 refresh 的，直接把「在途提示补拉」判成回归。 */
+
+/**
+ * 拉某个工作区（或全局对话区 root=''）的一页会话。
+ *
+ * append=false：展开/首屏，取最新一页并整体替换该区已有行；
+ * append=true：翻页，按游标续拉并追加（按 id 去重，重复页不会翻倍）。
+ *
+ * 幂等：同 root 已有在途请求时直接复用（展开动画里连点两下不会发两次请求）。
+ */
+export function loadWorkspaceSessions(root: string, append: boolean = false): void {
+	const devices = useDevices()
+	if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0) return
+	const inflight: Promise<void> | undefined = wsLoading.get(root)
+	if (inflight != null) return
+	const cursor = wsCursorOf(root)
+	if (append && !cursor.hasMore) return
+	// 【全局区走 append】全局区永远处于「已展开」态：refresh 只拉首窗，第 21 条起必须靠翻页，
+	// 否则首屏之外的历史会话在移动端不可见。append=false 的清空语义对全局区是错的。
+	const isAppend: boolean = append || root.length === 0
+	if (isAppend && !cursor.hasMore) return
+	const offset: number = isAppend ? cursor.offset : 0
+	const gen: number = refreshGen
+	const epoch: number = wsEpochOf(root)
+	// 【与 refreshConversations 互斥】两条链路都会写同一个 root 的游标与行。
+	// refresh 在途时这里不直接发请求（它的窗口宽度已在发起时定格）：否则 refresh 收尾会
+	// 用旧宽度覆盖游标、并把刚翻出来的那几页按「服务端没回 = 没了」清掉。
+	// 改为登记待办，由 refresh 收尾统一补发（见 flushWsPending），用户不必再点一次。
+	if (listLoading.value) {
+		wsPending.set(root, isAppend)
+		wsTick.value += 1
+		return
+	}
+	const task: Promise<void> = (async (): Promise<void> => {
+		try {
+			await ensureConnected(devices.activeDeviceId.value)
+			const body: ApiBody = await request('GET', '/web/chat/sessions',
+				'root=' + encodeURIComponent(root) + '&limit=' + WS_PAGE_SIZE.toString() + '&offset=' + offset.toString())
+			if (gen !== refreshGen) return
+			// 本区游标在途期间被 refresh 重写过（refresh 按发起时的窗口重拉了首窗）：
+			// 本页按旧窗口拉，叠加上去会把游标/行顺序写乱，本页作废（refresh 收尾会补发）。
+			if (wsEpochOf(root) !== epoch) return
+			if (!kernelOk(body) || !Array.isArray(body.data)) {
+				cursor.failed = true
+				return
+			}
+			const items = body.data as ApiBody[]
+			const fresh: Conversation[] = []
+			for (let i = 0; i < items.length; i++) {
+				const rowRoot: string = fieldString(items[i], 'projectRoot')
+				const effectiveRoot: string = rowRoot.length > 0 ? rowRoot : root
+				const conv: Conversation | null = convFromSessionRow(items[i], effectiveRoot)
+				if (conv != null) fresh.push(conv)
+			}
+			// 窗口按请求宽度推进（不是按返回行数）：内核会丢掉窗口内的空壳会话，
+			// 按返回行数推进会让下一页重复扫同一批空壳。老内核（无 total/hasMore）返回全量，
+			// applyPage 把它降级为「窗口即全量、不可翻页」，不再出现常驻的空转按钮。
+			applyPage(cursor, offset, WS_PAGE_SIZE, items.length, body)
+			// 翻页拿到的行都在首窗之外：登记进 deepIds，refresh 归并时据此保留
+			if (isAppend && offset > 0) {
+				fresh.forEach((item: Conversation): void => { deepIds.add(item.id) })
+			}
+			const freshIds: Set<string> = new Set<string>()
+			fresh.forEach((item: Conversation): void => { freshIds.add(item.id) })
+			if (isAppend) {
+				const rest: Conversation[] = conversations.value.filter((item: Conversation): boolean => {
+					return rootOf(item) !== root || !freshIds.has(item.id)
+				})
+				conversations.value = rest.concat(fresh)
+			} else {
+				const others: Conversation[] = conversations.value.filter((item: Conversation): boolean => {
+					return rootOf(item) !== root
+				})
+				conversations.value = others.concat(fresh)
+			}
+			if (activeConvId.value.length > 0 && conversationOf(activeConvId.value) == null) {
+				activeConvId.value = conversations.value.length > 0 ? conversations.value[0].id : ''
+			}
+		} catch (_) {
+			// 失败保留已有行（与 refreshConversations 同口径：拉取失败 ≠ 该区为空），
+			// 但要置失败态：UI 出「加载失败 · 点击重试」，否则首屏拉取失败是纯空白。
+			cursor.failed = true
+		} finally {
+			wsTick.value += 1
+		}
+	})()
+	wsLoading.set(root, task)
+	wsTick.value += 1
+	const release = (): void => {
+		if (wsLoading.get(root) === task) {
+			wsLoading.delete(root)
+			wsTick.value += 1
+		}
+	}
+	task.then(release, release)
 }
 
 /* ---------------- 历史懒加载 ---------------- */
@@ -2135,9 +2550,16 @@ function loadMessages(id: string): Promise<void> {
 	}
 	const task: Promise<void> = loadMessagesInner(id)
 	loadingMessages.set(id, task)
+	// 【历史骨架屏】首帧就要亮：loadMessagesInner 的第一个 await 之前只铺占位气泡，
+	// 真正的历史要等 replay 往返。这里在挂任务的同时置加载态，UI 立刻出骨架。
+	markHistoryLoading(id)
 	const release = (): void => {
-		// 只删自己：设备切换期间旧任务收尾时不能把新任务的占位抹掉
-		if (loadingMessages.get(id) === task) loadingMessages.delete(id)
+		// 只删自己：设备切换/重试期间旧任务收尾时不能把新任务的占位与骨架标志抹掉
+		// （retryHistory 会先 delete 再重拉，旧任务后到会把新骨架提前清掉）。
+		if (loadingMessages.get(id) === task) {
+			loadingMessages.delete(id)
+			unmarkHistoryLoading(id)
+		}
 	}
 	task.then(release, release)
 	return task
@@ -3013,6 +3435,25 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		return
 	}
 
+	if (kind === 'text_replace') {
+// 【2026-12-08 根治「总结输出两遍」】complete_task 收尾帧：整段替换本轮已渲染的收尾
+// 正文，而不是在它后面再追加一份（内核已改发本帧；桌面端 replaceLastTextSegment 同款）。
+// 命中 → 就地替换（位置不变，只剩一份）；未命中（模型没流式正文就提交）→ 退回追加。
+		const msg: ChatMessage | null = ensureStreamingTail(conv)
+		if (msg == null) return
+		msg.thinking = false
+		const text: string = fieldString(frame, 'text')
+		if (text.length === 0) return
+		closeBatch(conv, false)
+		settleThinking(conv)
+		state.reasonKey = ''
+		if (!replaceFinalText(conv, msg, state, text)) {
+			appendFinalText(conv, msg, state, text)
+		}
+		conv.updatedAt = Date.now()
+		return
+	}
+
 	if (kind === 'reason_start') {
 		// 桌面端不建 DOM：只把相位切到 thinking，后续 reason 帧才建 .thinking-block
 		const msg: ChatMessage | null = ensureStreamingTail(conv)
@@ -3672,7 +4113,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	// 异常逃逸杀死整个回放循环 → 降级文本快照 = 只剩思考+正文、过程全丢。
 	// 用 typeof 守卫：typeof 对未声明标识符永不抛（语言规范保证）。
 	if (typeof __DEV__ !== 'undefined' && __DEV__) {
-		const known: string[] = ['user', 'text', 'reason_start', 'reason', 'action_batch',
+		const known: string[] = ['user', 'text', 'text_replace', 'reason_start', 'reason', 'action_batch',
 			'action_draft', 'action_start', 'action_args', 'action_end', 'agent_start',
 			'agent_progress', 'agent_end', 'question', 'hitl', 'question_answered',
 			'hitl_released', 'retry', 'done', 'error', 'file_changes', 'steer_applied',
@@ -4054,7 +4495,8 @@ function prependRoundsPage(id: string, frames: LinkFrame[], epoch: number): void
 		workspace: realConv.workspace,
 		pinned: false,
 		updatedAt: 0,
-		messages: []
+		messages: [],
+		bgTasks: []
 	}
 	conversations.value.push(shadow)
 	historyReplay.add(shadowId)
@@ -4482,15 +4924,11 @@ function killBgTask(id: string, taskKey: string): void {
 	if (taskKey.length === 0) return
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null) return
-	const msg: ChatMessage | null = lastAiMessage(conv)
-	if (msg == null) return
 	let target: BgTaskRow | null = null
-	msg.blocks.forEach((item: ChatBlock): void => {
-		if (item.kind !== 'bgtask') return
-		item.bgTasks.forEach((row: BgTaskRow): void => {
-			if (row.key === taskKey) target = row
-		})
-	})
+	const tasks: BgTaskRow[] = bgTasksOf(conv)
+	for (let i = 0; i < tasks.length; i++) {
+		if (tasks[i].key === taskKey) target = tasks[i]
+	}
 	if (target == null) return
 	const row: BgTaskRow = target as BgTaskRow
 	if (row.status !== 'loading' || row.killing) return
@@ -4877,7 +5315,8 @@ function createConversation(workspace: string, firstText?: string): { id: string
 		workspace: workspace,
 		pinned: false,
 		updatedAt: Date.now(),
-		messages: []
+		messages: [],
+		bgTasks: []
 	}
 	conversations.value = [conv].concat(conversations.value)
 	activeConvId.value = conv.id
@@ -4901,7 +5340,7 @@ function renameConversation(id: string, title: string): void {
 	if (conv == null) return
 	conversations.value = conversations.value.map((item: Conversation): Conversation => {
 		if (item.id !== id) return item
-		return { id: item.id, title: trimmed, workspace: item.workspace, pinned: item.pinned, updatedAt: item.updatedAt, messages: item.messages }
+		return { id: item.id, title: trimmed, workspace: item.workspace, pinned: item.pinned, updatedAt: item.updatedAt, messages: item.messages, bgTasks: item.bgTasks }
 	})
 	const devices = useDevices()
 	if (devices.activeDeviceId.value.length === 0) return
@@ -4922,7 +5361,7 @@ function togglePin(id: string): boolean {
 	conversations.value = conversations.value.map((item: Conversation): Conversation => {
 		if (item.id !== id) return item
 		pinned = !item.pinned
-		return { id: item.id, title: item.title, workspace: item.workspace, pinned: pinned, updatedAt: item.updatedAt, messages: item.messages }
+		return { id: item.id, title: item.title, workspace: item.workspace, pinned: pinned, updatedAt: item.updatedAt, messages: item.messages, bgTasks: item.bgTasks }
 	})
 	if (pinned) {
 		pinnedIds.add(id)
@@ -4980,6 +5419,8 @@ function removeConversation(id: string): void {
 function resetForDeviceChange(): void {
 	refreshGen += 1
 	listLoading.value = false
+	// 新设备的首屏重新走骨架：旧设备的「已响应过」不能带到新设备上
+	listSettled.value = false
 	running.forEach((id: string): void => {
 		offFrame(id)
 	})
@@ -5011,6 +5452,10 @@ function resetForDeviceChange(): void {
 	listHintPending = false
 	// 在途的历史加载必须丢弃：旧任务的 await 收尾会写回已清空/已切换设备的会话
 	loadingMessages.clear()
+	// 历史骨架屏态一并作废：旧设备的历史拉取不得让新设备首屏卡在骨架上
+	clearHistoryLoading()
+	// 工作区分页游标与在途拉取作废：旧设备翻到一半的窗口不得套到新设备的同名工作区上
+	clearWsCursors()
 	replayBuffers.clear()
 	// 合帧定时器逐会话清掉：留着会在设备切换后往新会话列表里找不到目标空转
 	textBufs.forEach((_buf: TextBuf, id: string): void => { dropTextBuf(id) })
@@ -5096,6 +5541,13 @@ export function useConversations(): Conversations {
 		return sortInWorkspace(conversations.value.filter((item: Conversation): boolean => item.workspace === DEFAULT_WORKSPACE))
 	})
 
+	/** 当前会话是否正在拉历史：聊天内容区据此出骨架屏。
+	 *  【为什么不在「消息为空」时出骨架】loadMessagesInner 会先铺一条 AI 占位气泡，
+	 *  「消息为空」永远为假；只看 messages 长度正是「空白半天」的真因。 */
+	const historyLoadingOf: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return isHistoryLoading(activeConvId.value)
+	})
+
 	function conversationsOf(workspace: string): Conversation[] {
 		return sortInWorkspace(conversations.value.filter((item: Conversation): boolean => item.workspace === workspace))
 	}
@@ -5106,6 +5558,14 @@ export function useConversations(): Conversations {
 		activeConversation,
 		defaultConversations,
 		conversationsOf,
+		loadWorkspaceSessions,
+		workspaceHasMore,
+		workspaceLoading,
+		workspaceLoaded,
+		workspaceFailed,
+		workspaceFirstLoading,
+		globalHasMore,
+		globalLoadingMore,
 		setActive,
 		createConversation,
 		renameConversation,
@@ -5114,6 +5574,9 @@ export function useConversations(): Conversations {
 		sendMessage,
 		stopMessage,
 		killBgTask,
+		/** 会话级后台任务表（弹层展示序：running 置顶、终态按结束时间倒序） */
+		bgTasksOf: sortedBgTasks,
+		clearFinishedBgTasks,
 		approveHitl,
 		answerQuestion,
 		setQuestionAnswer,
@@ -5122,6 +5585,8 @@ export function useConversations(): Conversations {
 		toggleTurnCompact,
 		isConversationRunning,
 		listLoading,
-		listError
+		listError,
+		listSettled,
+		historyLoading: historyLoadingOf
 	}
 }

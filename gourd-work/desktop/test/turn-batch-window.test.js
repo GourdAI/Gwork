@@ -168,6 +168,17 @@ function addRow(b, sess, h) {
     b.insertBefore(card, sess.currentBubbleEl);
     return { card, header: batch.noteProcessInsert(sess, card) };
 }
+/* 【2026-12-08 用户三次拍板：运行中不建窗】running 态批次完全平铺，
+   成员按文档流自然堆叠（不量高度/不写负 margin/不打 clip/不挂 RO）。
+   限高窗只在 closed（收口后 / 用户点开历史批次）形态生效。
+   故所有「建窗几何」断言必须先把批次收口再点开 —— helper 把这条前置统一起来，
+   避免逐个用例重复 closeBatch + click 造成遗漏。 */
+function closedOpen(b, sess) {
+    batch.closeBatch(sess);
+    const h = b.querySelector('.turn-batch-header');
+    h.click();
+    return h;
+}
 function num(v) { return parseFloat(v) || 0; }
 
 /* 按【真实 CSS 兄弟 margin 折叠】语义现算 container 内 target 的布局顶：
@@ -222,7 +233,9 @@ test('★ 超过视窗才建窗：8 行以内平铺、第 9 行起 windowed', ()
     assert.ok(!h._classes.has('turn-batch-windowed'), '8×29=232 恰等于视窗，不建窗');
     const ninth = addRow(b, sess);
     assert.equal(ninth.header, h, '仍同一批次');
-    assert.ok(h._classes.has('turn-batch-windowed'), '9 行超限必须建窗');
+    assert.ok(!h._classes.has('turn-batch-windowed'), 'running 态一律不建窗（用户拍板：运行中平铺）');
+    h = closedOpen(b, sess);
+    assert.ok(h._classes.has('turn-batch-windowed'), '收口后点开：9 行超限必须建窗');
     assert.equal(h._winOverflow, 9 * ROW - WIN);
 });
 
@@ -231,13 +244,15 @@ test('★ DOM 零插入：建窗前后容器 children 完全一致（邻接/兄�
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h._classes.has('turn-batch-windowed'));
     // 盖子 + 12 成员 + 正文指针壳 = 14，无任何垫片/包装
     assert.equal(b.children.length, 14, '不得插入垫片或包装节点');
     assert.equal(batch.membersOf(h).length, 12, '成员区间完整');
-    // 建窗后新成员仍归同一批（邻接校验没被破坏）
+    // 建窗后新成员开【新】批次：closedOpen 已把旧批次收口，新过程行按边界规则开新盖子
     const next = addRow(b, sess);
-    assert.equal(next.header, h, '建窗后新成员不得被迫切成新批次');
+    assert.notEqual(next.header, h, '已收口批次不得再收新成员');
+    assert.ok(next.header, '新过程行必须开新盖子');
 });
 
 test('★ 批次总占位恒定 = 视窗高：末 margin -= overflow、translateY(-pos)，与 pos 无关', () => {
@@ -246,31 +261,32 @@ test('★ 批次总占位恒定 = 视窗高：末 margin -= overflow、translate
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     const overflow = h._winOverflow;
     const pos = h._winPos;
     const first = rows[0], last = rows[rows.length - 1];
     assert.equal(num(last.style.marginBottom), 2 - overflow, '末成员 marginBottom = 基值 - overflow');
-    assert.equal(first.style.transform, 'translateY(' + (-pos) + 'px)');
+    assert.equal(pos, 0, 'closed 点开首窗 pos=0');
+    assert.equal(first.style.transform, '', 'pos=0 不写 translateY');
     // 注意 num('0px')=0 是 falsy：空串判断必须显式，不能用 || 回落
     const mval = (v) => (v === '' || v === undefined) ? 2 : num(v);
     const totalOf = () => rows.reduce((s, r) =>
         s + 25 + mval(r.style.marginTop) + mval(r.style.marginBottom), 0);
     assert.equal(totalOf(), WIN, '窗口态批次总占位必须恒等于视窗高');
     // 滚到中间：占位不随 pos 漂移
-    b.wheel(h._winVisible[5], -60);
-    assert.notEqual(h._winPos, pos);
+    b.wheel(h._winVisible[5], 100000);
+    assert.notEqual(h._winPos, pos, 'closed 窗内可滚');
     assert.equal(totalOf(), WIN, '滚动中占位仍恒定（后续内容不漂移）');
 });
 
-test('★ running 首窗贴底看最新；closed 首窗从头回顾', () => {
+test('★ running 态不建窗（用户拍板）；closed 首窗从头回顾', () => {
     const b = mkBubble();
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
-    assert.equal(h._winPos, h._winOverflow, 'running 首窗必须贴底');
-    // 收口 → 点开：closed 首窗 pos=0
-    batch.closeBatch(sess);
-    h.click();   // 展开
+    assert.ok(!h._classes.has('turn-batch-windowed'), 'running 态一律不建窗');
+    assert.equal(h._winPos, undefined, 'running 态无窗游标');
+    h = closedOpen(b, sess);
     assert.equal(h.getAttribute('data-batch-state'), 'closed');
     assert.equal(h._winPos, 0, 'closed 批次点开后从头看');
 });
@@ -280,10 +296,9 @@ test('★ 贴底自动跟随；上滑离开底部后暂停；滑回底部恢复'
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
-    assert.equal(h._winPos, h._winOverflow);
-    // 贴底态新成员到达 → 跟到最新
-    addRow(b, sess);
-    assert.equal(h._winPos, h._winOverflow, '贴底态必须跟随新成员');
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
+    b.wheel(h._winVisible[5], 100000);
+    assert.equal(h._winPos, h._winOverflow, '前置：滚到贴底');
     // 用户上滑（wheel 负向，量小于 overflow 保证不越界）
     const before = h._winPos;
     const delta = Math.min(60, before);
@@ -306,6 +321,7 @@ test('★ wheel 到边界放行：顶部继续上滑 / 底部继续下滑都不 
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     // 先到顶
     b.wheel(h._winVisible[5], -100000);
     assert.equal(h._winPos, 0);
@@ -323,6 +339,7 @@ test('★ 收起拆窗：transform/clip/margin 全还原，再展开重建', () 
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     h.click();   // 收起
     assert.ok(!h._classes.has('turn-batch-windowed'), '收起必须拆窗');
     for (const r of rows) {
@@ -357,11 +374,12 @@ test('★ 内容长高后 refreshWindow 重量：overflow 变大且贴底跟随'
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     const before = h._winOverflow;
     rows[rows.length - 1]._h += 100;   // 末行结果体长高（流式追加）
     batch.refreshWindow(h, true);
     assert.equal(h._winOverflow, before + 100, '长高必须计入 overflow');
-    assert.equal(h._winPos, h._winOverflow, '贴底态跟随长高');
+    assert.equal(h._winPos, 0, 'closed 窗长高不强制贴底');
 });
 
 test('★ 历史批次（rebuildBatches）点开后同样限高', () => {
@@ -389,6 +407,7 @@ test('★ 折叠几何：margin 按 max 折叠（非加法）时 overflow/占位
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h._classes.has('turn-batch-windowed'));
     // 真实折叠布局：12×25 + 11×max(2,2)=22 + 首mt2 + 末mb2 = 326（加法模型会算 348）
     const natural = 12 * 25 + 11 * 2 + 2 + 2;
@@ -412,6 +431,7 @@ test('★ margin 补偿必须带 !important：压过样式表运行态/展开态
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     const last = rows[rows.length - 1];
     assert.equal(last._prios && last._prios['margin-bottom'], 'important',
         '末成员 margin-bottom 补偿必须 setProperty(..., important)，否则被 app.css margin:0 !important 压死');
@@ -427,6 +447,7 @@ test('★ HITL 接管入批骨架卡：摘成员标记，收口不得隐藏审�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     // 第 6 张骨架卡被 hitl 帧原地接管（同节点加 hitl-pending）
     const taken = rows[5];
     taken._classes.add('hitl-pending');
@@ -447,6 +468,7 @@ test('★ wheel deltaMode 归一化：行模式×29、页模式×窗高', () => 
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     b.wheel(h._winVisible[5], -100000);   // 到顶
     assert.equal(h._winPos, 0);
     b.wheel(h._winVisible[5], 3, 1);      // Firefox 行模式 3 行
@@ -462,8 +484,7 @@ test('★ closed 窗内成员长高（点开卡体）：refreshWindow(false) 重
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
-    batch.closeBatch(sess);
-    h.click();   // 历史展开，pos=0
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.equal(h._winPos, 0);
     const before = h._winOverflow;
     rows[2]._h += 320;   // 用户点开第 3 张卡的结果体
@@ -485,6 +506,7 @@ test('★ offsetParent 是滚动容器：量测必须扣除 scrollTop（滚动�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     const overflowAt0 = h._winOverflow;
     const spanAt0 = layoutSpanOf(rows);
 
@@ -548,6 +570,7 @@ test('★ 隐藏会话（display:none）下 refreshWindow 不得拆窗：跳过�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     const overflowBefore = h._winOverflow;
     const posBefore = h._winPos;
     assert.ok(h._classes.has('turn-batch-windowed'), '前置：12 行已建限高窗');
@@ -583,6 +606,7 @@ test('★ offsetParent===null（无 inline display:none）也判隐藏：量测�
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     const overflowBefore = h._winOverflow;
     assert.ok(h._classes.has('turn-batch-windowed'));
 
@@ -606,23 +630,23 @@ test('★ offsetParent===null（无 inline display:none）也判隐藏：量测�
    「幽灵滚动条」，要等 ticker 下一秒才拆（视觉毛刺）。
    注：桩 style 的 setProperty 把 --win-sb-top 驼化为 --winSbTop 落键，
    removeProperty 同路清空 —— 断言直读驼化键，与桩写入路径一致。 */
-test('★ 隐藏态收口（closeBatchFor）必须照常拆窗清滚动条变量', () => {
+/* ★★ 【code review 回归 · 隐藏态收口必须照常收口且不留窗口残留】
+   后台会话跑完收口（closeBatchFor → applyMembers(false)）在 display:none 期间发生时
+   必须照常执行（纯 DOM 状态动作，不量布局），且不得留下任何窗口残留
+   （.turn-batch-windowed 类 / --win-sb-* / --batch-guide-h 变量 / 成员 inline 补偿）。
+   旧守卫在函数顶端 ⇒ teardownWindow 被跳过，残留漂着「幽灵滚动条」，要等 ticker
+   下一秒才拆（视觉毛刺）。
+   【2026-12-08 语义更新】running 态一律不建窗后，「running 态已建窗」这一前置不再
+   成立；本用例改为锁定更强的不变量：收口后【零窗口残留】，无论此前是否建过窗。
+   注：桩 style 的 setProperty 把 --win-sb-top 驼化为 --winSbTop 落键，
+   removeProperty 同路清空 —— 断言直读驼化键，与桩写入路径一致。 */
+test('★ 隐藏态收口（closeBatchFor）必须照常收口且清尽窗口残留', () => {
     const b = mkLayoutBubble();
     const sess = mkSess(b);
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
-    assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
-
-    /* 桩的盖子默认 0 高：paintWindowScrollbar 的 hr.height>0 守卫会跳过变量写入，
-       先补高度并重量一次，让 --win-sb-* / --batch-guide-h 真实落键（断言非空洞）。
-       桩 setProperty 的驼化规则：--win-sb-top → -WinSbTop（前导双横杠留一杠）。 */
-    h._h = 20;
-    batch.refreshWindow(h, true);
-    assert.notEqual(h.style['-WinSbTop'], undefined, '前置：--win-sb-top 已写入');
-    assert.notEqual(h.style['-WinSbTop'], '', '前置：--win-sb-top 非空');
-    assert.notEqual(h.style['-WinSbThumbY'], '', '前置：--win-sb-thumb-y 已写入');
-    assert.notEqual(h.style['-BatchGuideH'], '', '前置：--batch-guide-h 已写入');
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：running 态不建窗');
 
     const hidden = el('div', [], 0);
     hidden.style.display = 'none';
@@ -640,7 +664,10 @@ test('★ 隐藏态收口（closeBatchFor）必须照常拆窗清滚动条变量
     assert.equal(h.style['-WinSbTop'], '', '收口拆窗必须清 --win-sb-top');
     assert.equal(h.style['-WinSbH'], '', '收口拆窗必须清 --win-sb-h');
     assert.equal(h.style['-WinSbThumbY'], '', '收口拆窗必须清 --win-sb-thumb-y');
-    assert.equal(h.style['-BatchGuideH'], '', '收口拆窗必须清 --batch-guide-h');
+    /* --batch-guide-h：running 态从未建窗 ⇒ 该变量可能压根没落键（undefined），
+       两种形态都算「无残留」 */
+    assert.ok(h.style['-BatchGuideH'] === '' || h.style['-BatchGuideH'] === undefined,
+        '收口拆窗必须清 --batch-guide-h（未落键亦可）');
     /* 成员 inline 补偿必须被 clearWindowPaint 还原 */
     for (const r of rows) {
         assert.equal(r.style.transform, '', '收口后成员 transform 必须还原');
@@ -658,6 +685,7 @@ test('★ refreshWindowsIn：盖子 open 且成员超限 → 无窗也重建限�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     /* 模拟「历史上被零几何路径拆过窗」：teardown + 清类，保留 open 态与成员标记 */
     batch.clearBatch;   // 不调用（会连盖子一起删），只拆窗：
     h._classes.delete('turn-batch-windowed');
@@ -690,8 +718,10 @@ test('★ 陈旧缓存消费：内容增长后 wheel 必须先重算再滚，不
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
-    assert.equal(h._winPos, h._winOverflow, '前置：running 贴底');
+    b.wheel(h._winVisible[5], 100000);
+    assert.equal(h._winPos, h._winOverflow, '前置：滚到贴底');
 
     /* 模拟流式增长：末成员卡体长高 100px，但【不】走 refreshWindow（缓存陈旧态） */
     rows[rows.length - 1]._h += 100;
@@ -718,6 +748,7 @@ test('★ 陈旧缓存消费：上滑时 clip 必须按重算后行位裁剪，�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
 
     /* 末成员长高 100px 且缓存陈旧 → 上滑（负 delta）触发差分重算。
        断言核心：重算后的 metrics/geom 已吸收增长，paintWindow 按新行位
@@ -725,6 +756,7 @@ test('★ 陈旧缓存消费：上滑时 clip 必须按重算后行位裁剪，�
        视窗底（首成员布局顶 + WIN）。修复前 clip 按旧行位只裁旧高度，
        增长内容闪现到折叠框外（真机实锤 415px）。 */
     rows[rows.length - 1]._h += 100;
+    b.wheel(rows[5], 100000);   /* closed 首窗 pos=0：先滚到底才有内部余量 */
     const ev = b.wheel(rows[5], -60);
     assert.ok(ev && ev.prevented, '上滑在内部余量内必须接管');
 
@@ -762,6 +794,7 @@ test('★ 差分探针同纲：纯外层滚动（零增长）不得触发 wheel 
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
 
     /* 滚动容器模型（与真浏览器 .messages-wrap 行为一致）：
@@ -799,10 +832,12 @@ test('★ 差分探针同纲：纯外层滚动（零增长）不得触发 wheel 
     const metricsRef = h._winMetrics;
     const posBefore = h._winPos;
     const ovBefore = h._winOverflow;
+    b.wheel(rows[5], 100000);   /* closed 首窗 pos=0：先滚到底才有内部余量 */
+    const posAtBottom = h._winPos;
     const ev = b.wheel(rows[5], -60);
     assert.ok(ev && ev.prevented, '内部余量内 wheel 必须接管');
     assert.equal(h._winMetrics, metricsRef, '纯外层滚动不得触发全量重算（探针必须同纲对消）');
-    assert.equal(h._winPos, posBefore - 60, 'pos 按快速路径精确位移');
+    assert.equal(h._winPos, posAtBottom - 60, 'pos 按快速路径精确位移');
     assert.equal(h._winOverflow, ovBefore, 'overflow 不变（零增长）');
 
     /* 对照：同纲探针不得变瞎 —— 外层滚动 + 真实增长 100px 仍必须感知重算 */
@@ -830,6 +865,7 @@ test('★ 空白回归A：清补偿必须同步失效 margin 缓存（每轮重�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
     /* 首轮建窗后成员已带显式 inline margin；人为把缓存污染成错误值，
        下一轮 refreshWindow 必须丢弃缓存重量（修复前缓存永续 ⇒ 模型脱节） */
@@ -849,6 +885,7 @@ test('★ 空白回归B：建窗宿主必须打 turn-win-host（剪幻影滚动�
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) { h = addRow(b, sess).header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
     assert.ok(b._classes.has('turn-win-host'), '建窗宿主（气泡）必须带 turn-win-host（overflow:clip 剪可滚溢出）');
     /* 收起拆窗：宿主类必须摘掉（overflow:clip 不得残留影响平铺态绘制） */
@@ -883,6 +920,7 @@ test('★ 空白回归B3：卡体宿主（滚动容器）建窗不得打 turn-wi
     sess.currentBubbleEl = md;
     let h = null;
     for (let i = 0; i < 12; i++) { h = addRow(body, sess).header; }
+    h = closedOpen(body, sess);   /* running 不建窗：收口后点开才限高 */
     assert.ok(h && h._classes.has('turn-batch-windowed'), '前置：卡体内已建窗');
     assert.ok(!body._classes.has('turn-win-host'),
         '卡体宿主不得打 turn-win-host（overflow:clip 会封死原生滚动/流式置底）');
@@ -890,6 +928,7 @@ test('★ 空白回归B3：卡体宿主（滚动容器）建窗不得打 turn-wi
     const b = mkBubble();
     const s2 = mkSess(b);
     for (let i = 0; i < 12; i++) addRow(b, s2);
+    closedOpen(b, s2);
     assert.ok(b._classes.has('turn-win-host'), '气泡宿主必须打 turn-win-host');
 });
 
@@ -911,6 +950,7 @@ test('★ 空白回归C：环境有 ResizeObserver 时建窗必须挂成员监�
         let h = null;
         const rows = [];
         for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    h = closedOpen(b, sess);   /* running 不建窗：收口后点开才限高 */
         assert.ok(h._winRo, '建窗必须创建 ResizeObserver（流式增长同帧重算，不等秒级 ticker）');
         assert.ok(observed.length >= rows.length, '每个可见成员都必须被 observe');
         /* 回调触发 → rAF 内 refreshWindow（幂等重算，占位恒等式保持） */
@@ -960,15 +1000,14 @@ test('★ 平铺态限高1b：收口后点开不超窗的历史批次，异步�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：running 态不建窗');
     /* 桩 DOM 无 offsetTop/offsetParent：给成员补上（内容坐标现算），让平铺态探针可量 */
     rows.forEach((r) => {
         r.offsetParent = null;
         Object.defineProperty(r, 'offsetTop', { get: () => layoutTopOf(b, r), configurable: true });
     });
-    assert.ok(h._classes.has('turn-batch-windowed'), '前置：运行中已建窗');
-    /* 收口：applyMembers(false) → teardown(had=true) —— 旧实现在此处留「拆窗时刻」 */
     batch.closeBatch(sess);
-    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：收口拆窗');
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：收口后仍不建窗');
     /* 用户点开，但成员此刻被压矮到不超窗 —— 旧实现 teardown(had=false) 不清留痕 */
     rows.forEach((r) => { r._h = 5; });
     h.click();
@@ -988,12 +1027,27 @@ test('★ 平铺态限高2：ticker 必须对 open 且未建窗的盖子无条�
     assert.ok(start > 0, 'startTicker 未找到（结构变了？请同步本护栏）');
     const body = src.slice(start, start + 6000);
     const flat = body.replace(/\s+/g, ' ');
-    /* running 分支：open + 未建窗 + 探针判超窗 → refreshWindow */
-    assert.ok(flat.includes("data-batch-open') === 'true' && !windowFitsLive(hs[i])) { refreshWindow(hs[i], true);"),
-        'running 盖子未建窗时必须用 windowFitsLive 探针判超窗并建窗');
+    /* 【2026-12-08 用户三次拍板：running 态一律不建窗】护栏语义反转：
+       ticker 对 running 盖子【只刷文案、零几何读写】——不得出现 windowFitsLive /
+       refreshWindow / windowExtentLive（这些都会读 offsetTop 触发强制同步布局，
+       正是运行期整页闪烁的物理来源）。
+       取样范围：从 running 选择器到 running 循环的右花括号（避免越界读到后面的
+       closed 分支，那里的 windowFitsLive 是历史批次限高所需，不在禁令内）。 */
+    const hsIdx = body.indexOf("data-batch-state=\"running\"");
+    assert.ok(hsIdx > 0, 'running 选择器未找到');
+    const hsEnd = body.indexOf('\n            }', hsIdx);
+    assert.ok(hsEnd > hsIdx, 'running 循环右花括号未找到（结构变了？请同步本护栏）');
+    const hsBody = body.slice(hsIdx, hsEnd).replace(/\s+/g, ' ');
+    assert.ok(hsBody.includes('setLabel(hs[i], windowTranslate())'),
+        'running 分支必须只刷文案');
+    /* 禁令只锁【代码】：先剥掉注释（说明文字里会提到 windowFitsLive 等名字，
+       那是对禁令理由的解释，不是调用）。 */
+    const hsCode = hsBody.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+    assert.doesNotMatch(hsCode, /windowFitsLive|refreshWindow|windowExtentLive/,
+        'running 分支禁止任何几何读写（运行期零布局写入 = 无闪烁）');
     /* closed 分支：同口径兜底，且【不得带任何历史标记守卫】 */
-    assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]/,
-        'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗）');
+    assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]\[data-batch-state="closed"\]/,
+        'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗 + closed）');
     const fsIdx = body.indexOf('var fs = document.querySelectorAll');
     assert.ok(fsIdx > 0, 'closed 平铺态分支未找到');
     const fsBody = body.slice(fsIdx, fsIdx + 400).replace(/\s+/g, ' ');
@@ -1035,9 +1089,10 @@ test('★ margin 基值：从元素自身 getComputedStyle 读，禁止游离克
         const sess = mkSess(b);
         let r = null;
         for (let i = 0; i < 12; i++) r = addRow(b, sess);
+        const hh = closedOpen(b, sess);
+        assert.ok(hh._classes.has('turn-batch-windowed'), '前置：已建窗');
         assert.equal(r.card._winMt, 2, '首成员 mt 基值必须是真实 2px（克隆读法会把它兜成 0）');
         assert.equal(r.card._winMb, 2, '首成员 mb 基值必须是真实 2px');
-        assert.ok(r.header._classes.has('turn-batch-windowed'), '前置：已建窗');
     } finally {
         if (oldGCS === undefined) delete VIEW.getComputedStyle; else VIEW.getComputedStyle = oldGCS;
     }
@@ -1054,21 +1109,16 @@ test('★ 平铺态限高：notifyBatchWindowResize 不得以 turn-batch-windowe
     assert.match(body, /refreshWindow\(k, false\)/, '评估必须走 refreshWindow（幂等：不超窗不改样式）');
 });
 
-test('★ 平铺态限高：ticker 必须对 open 且未建窗的盖子做超窗评估（思考流式长高不经过 noteProcessInsert）', () => {
+test('★ 平铺态限高：ticker 的 closed 分支必须做超窗评估（历史批次异步长高不经过 noteProcessInsert）', () => {
     const fs = require('node:fs');
     const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
     const start = src.indexOf('function startTicker()');
     assert.ok(start > 0, 'startTicker 未找到');
     const body = src.slice(start, start + 6000);
-    /* running 分支：open + 未建窗 + 探针判超窗 → refreshWindow（空白归一化后做子串锁，
-       不用正则：源文件 CRLF + 多行条件让正则反复失配，子串锁对换行/缩进免疫） */
-    const flat = body.replace(/\s+/g, ' ');
-    assert.ok(flat.includes("data-batch-open') === 'true' && !windowFitsLive(hs[i])) { refreshWindow(hs[i], true);"),
-        'running 盖子未建窗时必须用 windowFitsLive 探针判超窗并建窗（旧版只覆盖 _winTornAt 自愈分支，从未建窗的批次永不评估）');
-    /* closed 分支：同口径兜底（用户点开历史批次的卡体） */
-    assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]/,
-        'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗）');
-
+    /* closed 分支：open + 未建窗 + closed → 探针超窗即建窗（running 态已整档退出，
+       见上一条护栏；历史批次点开后异步长高仍必须被评估） */
+    assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]\[data-batch-state="closed"\]/,
+        'closed 平铺态必须纳入评估（选择器锁定 open + 未建窗 + closed）');
 });
 test('★ windowFitsLive：零样式写入探针 —— 短批次 true、超窗 false、隐藏 true，且高度取值与 memberMetrics 同纲', () => {
     assert.equal(typeof batch.windowFitsLive, 'function', 'windowFitsLive 必须导出供契约测试');

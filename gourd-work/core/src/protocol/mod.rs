@@ -248,6 +248,51 @@ impl Frame {
         Self::new("text").session(session).text(text).with_phase(phase::TEXT)
     }
 
+    /// **Replace** the final answer already rendered for this run with `text`.
+    ///
+    /// ## Why this frame exists (2026-12-08)
+    ///
+    /// `complete_task`'s `summary` is the authoritative final answer, but the
+    /// model commonly streams that same text as prose first and then submits it
+    /// through the tool. By the time the kernel sees `complete_task` (batch end)
+    /// the prose has already been delivered token by token and drawn on screen,
+    /// so the old code had two options and picked the worse one: re-send the
+    /// summary whenever it differed by even one word from what was streamed,
+    /// which renders the answer **twice**. A dedupe comparison cannot fix that —
+    /// the kernel cannot un-send frames it already emitted.
+    ///
+    /// This frame closes the loop instead: the client swaps the answer segment
+    /// it already rendered for the authoritative text, in place, at the same
+    /// position in the bubble. One answer, always the model's chosen one.
+    ///
+    /// ## Wire contract
+    ///
+    /// - `type`      : `text_replace`
+    /// - `text`      : the complete replacement answer (never a delta)
+    /// - `phase`     : `text` — same phase a `text` delta carries, so the
+    ///                 client's phase machine and commit watermark treat it as
+    ///                 content, not as metadata
+    ///
+    /// It is **not** a delta: it never takes part in delta coalescing (see
+    /// `session::delta_kind_of`, which only recognises `text`/`reason`), so it
+    /// is persisted as its own durable line and replays as an ordinary frame.
+    /// Replay therefore reproduces the replacement exactly — the streamed
+    /// segment is replaced on the way back too, so history and live agree.
+    ///
+    /// ## Client contract (both desktop and mobile)
+    ///
+    /// Replace **only the last text segment of the current run's answer**, and
+    /// leave every earlier segment (text emitted before a tool call) alone.
+    /// When there is no such segment — the model submitted without streaming
+    /// any prose — append the text as a new segment, which is exactly the old
+    /// `text` behaviour.
+    pub fn text_replace(session: &str, text: &str) -> Self {
+        Self::new("text_replace")
+            .session(session)
+            .text(text)
+            .with_phase(phase::TEXT)
+    }
+
     /// Tool call started (with full args once known).
     pub fn action_start(session: &str, tool_name: &str, action_id: &str, args: serde_json::Value) -> Self {
         Self::new("action_start")
@@ -1053,6 +1098,25 @@ mod tests {
         .unwrap();
         assert_eq!(suspended["status"], "hitl");
         assert_eq!(suspended["preview"], "");
+    }
+
+    /// Wire contract of `text_replace`: it must look like content (type +
+    /// sessionId + full `text` + phase `text`), never like a delta — the
+    /// durable log keys delta coalescing off the type, so a `text` type here
+    /// would merge this frame into an adjacent delta run and replay it as a
+    /// *append* instead of a *replacement*, putting the answer back on screen
+    /// twice.
+    #[test]
+    fn text_replace_frame_wire_shape() {
+        let v: serde_json::Value =
+            serde_json::from_str(&Frame::text_replace("work-1", "## 完成\n全绿。").seq(7).to_json())
+                .unwrap();
+        assert_eq!(v["type"], "text_replace");
+        assert_eq!(v["sessionId"], "work-1");
+        assert_eq!(v["eventSeq"], 7);
+        assert_eq!(v["text"], "## 完成\n全绿。");
+        assert_eq!(v["phase"], "text", "must carry the text phase, not be metadata");
+        assert!(v.get("seqs").is_none(), "not a coalesced delta line");
     }
 
     /// Preview is one line, ≤ 80 **characters** (CJK counts as one), and says so

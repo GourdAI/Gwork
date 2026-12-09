@@ -189,19 +189,29 @@ function sidebarGroupsActsHtml() {
         + sidebarSectionSearchActsHtml('groups', 'app.sidebar.clear_all_workspaces')
         + '</span>';
 }
-/* 「对话」区标题行：「对话」+ 右侧「展开更多 (N)」/「收起」+ 搜索 + 清空（本区） */
-function recentHeaderHtml(total) {
-    var acts = '';
-    /* 搜索态下不画「展开更多」：此时全量渲染，按钮与实际状态不符 */
+/* 「对话」区标题行：「对话」+ 右侧 搜索 + 清空（本区）。
+   【2026-12 用户拍板】「加载更多」不再放标题行——原先的文字按钮占着标题行右侧槽位，
+   文案又长（还带「（还有 N 条）」），把标题行挤得很满。
+   改为【悬浮在本区列表底部】的半透明毛玻璃图标钮，见 recentMoreBtnHtml。 */
+function recentHeaderHtml() {
+    return sidebarSectionHead('recent', 'app.sidebar.section_recent',
+        sidebarSectionSearchActsHtml('recent', 'app.sidebar.clear_all_recent'));
+}
+/* 「对话」区底部「加载更多 / 收起」图标钮：绝对定位悬浮在 .sidebar-recent 底部，不占行高；
+   文案只进 title / aria-label（图标钮不显示文字，鼠标悬停可见、读屏可播报）。
+   搜索态下不画：此时全量渲染，按钮与实际状态不符。 */
+function recentMoreBtnHtml(total) {
     if (total > RECENT_LIMIT && !sidebarSearchOpen('recent')) {
-        var moreLabel = _recentExpanded
+        var label = _recentExpanded
             ? GourdI18n.t('app.sidebar.show_less')
             : GourdI18n.t('app.sidebar.show_more', [total - RECENT_LIMIT]);
-        acts = '<button type="button" class="section-more-btn" data-act="recent-toggle">'
-            + escapeHtml(moreLabel) + '</button>';
+        return '<button type="button" class="section-more-btn" data-act="recent-toggle"'
+            + ' aria-expanded="' + (_recentExpanded ? 'true' : 'false') + '"'
+            + ' title="' + escAttr(label) + '" aria-label="' + escAttr(label) + '">'
+            + SIDEBAR_MORE_CHEVRON_SVG
+            + '</button>';
     }
-    return sidebarSectionHead('recent', 'app.sidebar.section_recent',
-        acts + sidebarSectionSearchActsHtml('recent', 'app.sidebar.clear_all_recent'));
+    return '';
 }
 
 /* 是否存在收起状态的项目（仅统计有会话的项目）：
@@ -808,12 +818,16 @@ var PROJ_SESSION_PREVIEW = 10;
    （活动会话在溢出区则露，否则折叠）。 */
 var _projShowAll = {};
 function projSessionsOverflow(count) { return count > PROJ_SESSION_PREVIEW; }
+/* 「加载更多 / 收起」图标：单折 chevron（展开态由 CSS 旋转 180° 指向上）。
+   2026-12 用户拍板：按钮从「占一行的文字」改为【悬浮在列表底部的半透明毛玻璃图标钮】，
+   文字只进 title / aria-label（悬停可见、读屏可播报），不再占视觉行。 */
+var SIDEBAR_MORE_CHEVRON_SVG = '<svg class="proj-show-more-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
 function projShowMoreBtnHtml(rest) {
     /* 之所以用 <button> 而非 div：与 .ws-group-global-head 同口径，键盘可达。
-       文案由 updateHistoryUI 之后统一按 locale 写入（applySidebarI18n 前后都可重建列表）。 */
+       文案由 updateHistoryUI 之后统一按 locale 写入 title / aria-label
+       （applySidebarI18n 前后都可重建列表）。 */
     return '<button type="button" class="proj-show-more" data-rest="' + rest + '" aria-expanded="false">'
-        + '<span class="proj-show-more-chevron" aria-hidden="true"></span>'
-        + '<span class="proj-show-more-text"></span>'
+        + SIDEBAR_MORE_CHEVRON_SVG
         + '</button>';
 }
 /* 「展开更多」点击：该项目的溢出会话全部露出，按钮翻转为「收起」。 */
@@ -1108,15 +1122,16 @@ function updateHistoryUI() {
             // 列表重建后按当前搜索关键字重新过滤，避免过滤态丢失
             if (typeof window.reapplySidebarFilter === 'function') window.reapplySidebarFilter();
         }
-        // 「展开更多」按钮文案：按 locale 现填（列表重建即刷新，语言切换后随之更新）
+        // 「加载更多」图标钮文案：按 locale 现填进 title / aria-label（图标钮不显示文字；
+        // 列表重建即刷新，语言切换后随之更新）
         if (historyList) {
             var moreBtns = historyList.querySelectorAll('.proj-show-more');
             for (var mb = 0; mb < moreBtns.length; mb++) {
-                var txtEl = moreBtns[mb].querySelector('.proj-show-more-text');
-                if (!txtEl) continue;
                 var open = moreBtns[mb].getAttribute('aria-expanded') === 'true';
-                txtEl.textContent = open ? projShowLessLabel()
+                var moreLabel = open ? projShowLessLabel()
                     : projShowMoreLabel(parseInt(moreBtns[mb].getAttribute('data-rest'), 10) || 0);
+                moreBtns[mb].setAttribute('title', moreLabel);
+                moreBtns[mb].setAttribute('aria-label', moreLabel);
             }
         }
         // 「展开/收起全部」按钮：图标/提示/显隐随项目树状态同步（点按钮、单项目开合、新建任务后均经此处刷新）
@@ -1477,7 +1492,7 @@ function buildSidebar() {
     if (recentTotal > 0) {
         var showN = (_recentExpanded || sidebarSearchOpen('recent')) ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);
         if (currentChatIndex >= showN && currentChatIndex < recentTotal) showN = currentChatIndex + 1;
-        html += recentHeaderHtml(recentTotal);
+        html += recentHeaderHtml();
         html += sidebarSearchBarHtml('recent');
         html += '<div class="sidebar-recent" data-count="' + recentTotal + '"' + (sidebarSectionCollapsedNow('recent') ? ' data-collapsed="1"' : '') + '>';
         html += withSessionContainer(sessionContainerKeyFlat(), function () {
@@ -1485,6 +1500,9 @@ function buildSidebar() {
             for (var n = 0; n < showN; n++) out += sidebarItemHtml(n);
             return out;
         });
+        /* 底部悬浮「加载更多 / 收起」图标钮（2026-12 用户拍板）：放 body 末尾、由 CSS 绝对定位
+           贴在列表底部，不占行高；它不是 .sidebar-item，不参与搜索过滤。 */
+        html += recentMoreBtnHtml(recentTotal);
         html += '</div>';
     }
     /* 「工作空间」区（原「分组」）：无论是否省略「机器」层都画区块标题行——

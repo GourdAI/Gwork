@@ -1554,11 +1554,16 @@
     };
 
     // ---------- 二进制文件预览（图片/PDF/音视频，Chromium 原生渲染，无额外依赖） ----------
-    // 可预览扩展名按类划分；SVG 保留 Monaco 可编辑文本，不在此列
+    /* 可预览扩展名按类划分；SVG 保留 Monaco 可编辑文本，不在此列。
+       【必须 ⊆ 内核 mime_of 覆盖集】dataUrl 的 mime 由内核 filer::mime_of 决定
+       （core/src/filer.rs），它不认的扩展名回落 application/octet-stream →
+       <img>/<audio> 拿到该 dataUrl 必然解码失败、且不抛 error 事件 = 静默白屏。
+       故 avif / ogg / m4a / aac / flac 这类「浏览器支持但内核不认」的扩展名
+       不进表：走 Monaco 文本或二进制占位，优于一个必然坏掉的预览。 */
     var PREVIEW_KINDS = {
-        image: { png: 1, jpg: 1, jpeg: 1, gif: 1, webp: 1, bmp: 1, ico: 1, avif: 1 },
+        image: { png: 1, jpg: 1, jpeg: 1, gif: 1, webp: 1, bmp: 1, ico: 1 },
         pdf: { pdf: 1 },
-        audio: { mp3: 1, wav: 1, ogg: 1, m4a: 1, aac: 1, flac: 1 },
+        audio: { mp3: 1, wav: 1 },
         video: { mp4: 1, webm: 1 }
     };
     function previewKindOf(fileName) {
@@ -1571,50 +1576,100 @@
 
     // 预览用原始字节流地址（附时间戳破缓存：外部修改后刷新即可见新内容）
     //
-    // 必须经 __gworkApiUrl 取内核绝对地址：这个 URL 只用于 <img>/<iframe>/
-    // <audio>/<video> 的 src 属性，不走 fetch/XHR/WebSocket，kernel-bridge 的
-    // 三层改写拦不到。桌面壳（asset 协议）下相对路径会落到 tauri.localhost 的
-    // SPA fallback，拿回 200 + index.html：图片解码失败、PDF 预览变成整个应用
-    // 套娃、音视频静默不播。浏览器模式没有该 helper，兜底相对路径。
+    // 必须经 __gworkApiUrl 取内核绝对地址：这个地址用于 fetch 取内核 JSON。
+    // 桌面壳（asset 协议）下相对路径会落到 tauri.localhost 的 SPA fallback，
+    // 拿回 200 + index.html。浏览器模式没有该 helper，兜底相对路径。
     function rawUrl(path) {
         var url = '/web/chat/filer/raw?path=' + encodeURIComponent(path) + rootQuery() + '&_t=' + Date.now();
         return (typeof window.__gworkApiUrl === 'function') ? window.__gworkApiUrl(url) : url;
+    }
+
+    /* 【2026-12 契约修复 · 图片/PDF/音视频预览全废的真因】
+       内核 filer/raw 返回的是 **JSON 包 base64**，不是字节流：
+         {"code":200,"data":{"mime":"image/png","dataUrl":"data:image/png;base64,...","size":N}}
+       （core/src/server/filer_api.rs 的 `raw` → Json<serde_json::Value>；实测运行中
+       内核确认）。旧实现把这个 URL 直接塞给 <img>/<iframe>/<audio>/<video> 的 src，
+       浏览器拿到 application/json 必然解码失败 → 四种预览**全部**落到「加载失败」占位。
+       源码注释里的「Java ctx.output(bytes)」是 Java 内核的老契约，切到 Rust 统一内核后
+       前端没跟着改。改为 fetch 取 JSON → 用 data.dataUrl 渲染。 */
+    /* 预览请求代次：showPreview 会被 activateFile / handleDiskChanged 连续触发，
+       慢响应回来时用户可能已切到别的标签；只有最后一次请求可以落到预览层。 */
+    var previewSeq = 0;
+
+    /* 【注入面收口】dataUrl 来自内核 JSON，拼进 innerHTML 的 src="..." 会让「上游
+       返回含 `"` 的值」变成属性截断/标签逃逸（当前内核只回 base64，安全，但这是单点
+       依赖上游白名单）。改为白名单校验 + DOM 属性赋值，值永远不参与 HTML 解析。 */
+    var SAFE_DATA_URL_RE = /^data:(?:image\/[a-z0-9.+-]+|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+|application\/pdf);base64,[A-Za-z0-9+/=]*$/i;
+    function isSafeDataUrl(value) {
+        return typeof value === 'string' && value.length > 0 && SAFE_DATA_URL_RE.test(value);
     }
 
     // 渲染指定文件的预览层，并与编辑器宿主互斥显示
     function showPreview(path) {
         var st = docs[path];
         if (!previewHost || !st || !st.preview) return;
-        var url = rawUrl(path);
+        var seq = ++previewSeq;
         var name = escAttr(baseName(path));
-        var html = '';
-        if (st.preview === 'image') {
-            html = '<div class="code-preview-stage"><img class="code-preview-img" src="' + url + '" alt="' + name + '" /></div>';
-        } else if (st.preview === 'pdf') {
-            html = '<iframe class="code-preview-frame" src="' + url + '" title="' + name + '"></iframe>';
-        } else if (st.preview === 'audio') {
-            html = '<div class="code-preview-stage"><audio class="code-preview-media" controls src="' + url + '"></audio></div>';
-        } else if (st.preview === 'video') {
-            html = '<div class="code-preview-stage"><video class="code-preview-media" controls src="' + url + '"></video></div>';
-        } else {
-            // binary 占位：不可预览的二进制文件（zip/exe/字体等）
-            html = '<div class="code-preview-stage"><div class="code-preview-binary">'
-                + binaryIcon()
-                + '<div class="code-preview-binary-title">' + GourdI18n.t('code.preview_binary_title') + '</div>'
-                + '<div class="code-preview-binary-name">' + escHtml(baseName(path)) + '</div>'
-                + '<div class="code-preview-binary-desc">' + GourdI18n.t('code.preview_binary_desc') + '</div>'
-                + '</div></div>';
+
+        function paint(kind, dataUrl) {
+            if (seq !== previewSeq) return;      // 已被更新的请求接管
+            var stage = document.createElement('div');
+            stage.className = 'code-preview-stage';
+            var media = null;
+            if (kind === 'image') {
+                media = document.createElement('img');
+                media.className = 'code-preview-img';
+                media.setAttribute('alt', name);
+            } else if (kind === 'pdf') {
+                media = document.createElement('iframe');
+                media.className = 'code-preview-frame';
+                media.setAttribute('title', name);
+            } else if (kind === 'audio' || kind === 'video') {
+                media = document.createElement(kind);
+                media.className = 'code-preview-media';
+                media.setAttribute('controls', '');
+            } else {
+                // binary 占位：不可预览的二进制文件（zip/exe/字体等）
+                stage.innerHTML = '<div class="code-preview-binary">'
+                    + binaryIcon()
+                    + '<div class="code-preview-binary-title">' + GourdI18n.t('code.preview_binary_title') + '</div>'
+                    + '<div class="code-preview-binary-name">' + escHtml(baseName(path)) + '</div>'
+                    + '<div class="code-preview-binary-desc">' + GourdI18n.t('code.preview_binary_desc') + '</div>'
+                    + '</div>';
+            }
+            if (media) {
+                media.src = dataUrl;   // 属性赋值：不参与 HTML 解析
+                stage.appendChild(media);
+            }
+            previewHost.innerHTML = '';
+            previewHost.appendChild(stage);
+            previewHost.style.display = 'flex';
+            if (editorHost) editorHost.style.display = 'none';
+            // 媒体加载失败（dataUrl 损坏/类型不匹配）：降级为通用「加载失败」占位
+            if (media) media.addEventListener('error', function () {
+                if (seq === previewSeq) previewLoadFailed();
+            });
         }
-        previewHost.innerHTML = html;
-        previewHost.style.display = 'flex';
-        if (editorHost) editorHost.style.display = 'none';
-        // 媒体加载失败：降级为通用「加载失败」占位
-        var media = previewHost.querySelector('img, audio, video');
-        if (media) media.addEventListener('error', function () { previewLoadFailed(); });
+
+        // binary 占位不需要拉数据：直接渲染
+        if (st.preview === 'binary') { paint('binary', ''); return; }
+
+        fetch(rawUrl(path)).then(function (r) { return r.json(); }).then(function (res) {
+            if (seq !== previewSeq) return;
+            var d = (res && res.code === 200 && res.data) ? res.data : null;
+            /* 双重校验：取数处就卡白名单，不把不合格的值传下去 */
+            if (!d || !isSafeDataUrl(d.dataUrl)) { previewLoadFailed(); return; }
+            paint(st.preview, d.dataUrl);
+        }).catch(function () {
+            if (seq !== previewSeq) return;
+            previewLoadFailed();
+        });
     }
 
     // 关闭预览层（停止音视频播放），恢复编辑器宿主显示
     function hidePreview() {
+        // 作废在途预览请求：否则慢响应回来会把内容画回已关闭的预览层
+        previewSeq++;
         if (!previewHost) return;
         var wasVisible = previewHost.style.display !== 'none';
         previewHost.innerHTML = '';
@@ -1630,6 +1685,8 @@
             + binaryIcon()
             + '<div class="code-preview-binary-title">' + GourdI18n.t('code.preview_load_failed') + '</div>'
             + '</div></div>';
+        previewHost.style.display = 'flex';
+        if (editorHost) editorHost.style.display = 'none';
     }
 
     function binaryIcon() {

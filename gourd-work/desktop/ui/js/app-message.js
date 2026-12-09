@@ -2839,6 +2839,105 @@ function appendContentChunk(sess, text, append) {
     });
 }
 
+/**
+ * `text_replace` 收尾：把本轮【已经渲染出来的最后一段正文】就地替换成内核下发的
+ * 权威最终回答（complete_task 的 summary）。
+ *
+ * <p><b>为什么需要它</b>：模型常见形态是先把总结当正文逐 token 流式吐完、再调
+ * `complete_task` 提交同一段话（往往略有扩写）。等内核在批末看到 `complete_task`
+ * 时，那段正文早已画在屏幕上——内核无法撤回已发出的帧，旧实现只能「判重」，而
+ * 判重在扩写一个词时就失效，于是正文 + summary = 用户看到的<b>两份总结</b>。
+ * 本函数让前端把最后一段正文整段换成权威版本，位置不变，只剩一份。</p>
+ *
+ * <p><b>只换「收尾那一段」</b>：一轮里工具卡之前吐出的过程正文（产物链接、解释性
+ * 说明）属于真实过程证据，绝不能被收尾覆盖——它们不是「最终回答」。判据因此不是
+ * 「最后一个有内容的 .md-content」（那会在「过程正文 → 工具卡 → 直接 complete_task」
+ * 的形态下把过程正文换成总结，抹掉过程并把总结塞到工具卡前面），而是<b>气泡里最后
+ * 一个非空【内容】块</b>：只有它本身就是正文段时，那段才是模型流式吐出的最终回答；
+ * 尾部是工具卡/思考块时说明本轮没有收尾正文，返回 false 交给调用方追加。</p>
+ *
+ * <p><b>骨架块必须先跳过</b>：真实气泡恒为「[内容块…, 页脚骨架]」（ensureAssistantBubble
+ * 的 innerHTML），尾部还可能钉着温馨提示行 / 变更卡宿主 / 后台任务面板——它们恒在内容流
+ * 末尾、页脚之前。尾部扫描若不跳过它们，第一个撞上的 .msg-actions 就会让本函数恒返回
+ * false，修复等于空转（2026-12-08 code review P0 实证）。</p>
+ *
+ * <p><b>找不到就退回追加</b>：模型没流式任何正文就提交时，气泡尾部没有正文段，
+ * 此时按普通 text 帧追加——等价于旧的「补发」，不会丢交付。</p>
+ *
+ * <p><b>替换必须走渲染器的 replace()</b>：直接改 innerHTML 会留下一个 active 的
+ * `_streamMd`（其 buf 仍是旧正文），后续任何 finish()/append() 都会把旧内容再画回来。</p>
+ */
+function replaceLastTextSegment(sess, text) {
+    if (!sess) return false;
+    var clean = clearThinkTags(text || '');
+    if (!clean) return false;
+
+    var row = sess.currentBubbleEl ? $(sess.currentBubbleEl).closest('.msg-row')[0] : null;
+    if (!row) row = $(renderRoot(sess)).find('.msg-row.assistant').last()[0] || null;
+    if (!row) return false;
+    var bubble = $(row).find('.msg-bubble').last()[0];
+    if (!bubble) return false;
+
+    // 【2026-12-08 code review P0 修复】真实气泡恒为「[内容块…, 页脚骨架]」，尾部扫描必须先
+    // 跳过骨架块，否则第一个撞上的 .msg-actions 就让本函数恒返回 false —— 修复等于空转，
+    // 屏幕上是 正文 + summary 两份（与修复前完全一样），且回放走同一路径同样两份。
+    // 骨架块白名单（都不是「内容」，跳过它们继续往前找才是正确语义）：
+    //   · .msg-meta-row / .msg-actions / .msg-time / .msg-trace —— 页脚骨架
+    //     （与 app-turn-display.js 的 FOOTER_SELECTOR 同口径）；
+    //   · .thinking-wait-row —— 发送即建的温馨提示行，恒钉在页脚之前、内容流末尾
+    //     （insertBeforeActions / app-bg-tasks.ensurePanel 都以它为锚）；
+    //   · .fch-host / .msg-run-changes-card —— 变更卡宿主，恒在内容流末尾、页脚之前。
+    var SKELETON_CLASSES = ['msg-meta-row', 'msg-actions', 'msg-time', 'msg-trace',
+        'thinking-wait-row', 'fch-host', 'msg-run-changes-card'];
+    function isTailSkeleton(el) {
+        if (!el) return false;
+        if (el.matches) {
+            try { if (el.matches('.' + SKELETON_CLASSES.join(', .'))) return true; } catch (e) { /* 假 DOM：走类名兜底 */ }
+        }
+        var cl = el.classList;
+        if (!cl || !cl.contains) return false;
+        for (var s = 0; s < SKELETON_CLASSES.length; s++) { if (cl.contains(SKELETON_CLASSES[s])) return true; }
+        return false;
+    }
+    // 从气泡尾部往前：跳过页脚/提示行/变更卡等骨架块与正文指针推进留下的空壳
+    // （isVisuallyEmptyMd 口径，含带 data-md-raw 的复制源壳），遇到第一个非空内容块即定案。
+    var target = null;
+    var kids = bubble.children ? bubble.children : [];
+    for (var i = kids.length - 1; i >= 0; i--) {
+        var el = kids[i];
+        if (isTailSkeleton(el)) continue;                // 骨架块：不是内容，继续往前
+        if (!el || !el.classList || !el.classList.contains('md-content')) {
+            // 尾部是工具卡/思考块/批次盖子等真实过程块 → 本轮没有流式收尾正文。
+            target = null;
+            break;
+        }
+        if (isVisuallyEmptyMd(el)) continue;   // 空壳，继续往前
+        target = el;
+        break;
+    }
+    if (!target) return false;
+
+    // 先收尾旧渲染器再整段替换：finish() 会全量重建并释放 buf，避免旧 buf 残留导致
+    // 后续任何 finish()/append() 把旧正文再画回来（重复正文）。
+    var prevMd = target._streamMd;
+    try { if (prevMd && prevMd.active) prevMd.finish(); } catch (e) { /* 收尾失败不阻断替换 */ }
+
+    var r = getStreamMd(target);
+    r.afterRender = function() {
+        if (typeof addCodeBlockButtons === 'function') addCodeBlockButtons(target);
+        if (sess.sessionId === activeSessionId && !sess._skipScroll) scrollToBottom();
+    };
+    r.replace(clean);
+    sess.currentBubbleEl = target;
+    sess.reasonBuffer = clean;
+
+    // 正文段落边界：换完之后本轮不再有正文，工具卡/思考块不得再往它后面插。
+    if (typeof window !== 'undefined' && window.GourdTurnBatch) {
+        try { window.GourdTurnBatch.closeBatch(sess); } catch (e) { /* 展示增强 */ }
+    }
+    return true;
+}
+
 function appendErrorChunk(sess, text) {
     ensureAssistantBubble(sess);
     var errEl = $('<div>').addClass('chunk-error').text(text)[0];
@@ -3356,13 +3455,14 @@ function updateAgentProgress(sess, chunk) {
     // 创建容器型智能体卡片
     var card = $('<div>').addClass('agent-card')[0];
     if (sess.currentRunId) card.setAttribute('data-run-id', sess.currentRunId);
-    /* 后台子代理：invocationId 是面板（app-bg-tasks.js）的任务 key——agent_start 帧不带 token，
-       终止时按它作 taskKey 请求 /web/chat/bg/kill。回放态也会建卡，但面板对 _replaying 早退。
+    /* 后台子代理：invocationId 仍是右栏「后台任务」分区（app-bg-tasks.js）的任务 key——agent_start
+       帧不带 token，终止时按它作 taskKey 请求 /web/chat/bg/kill。回放态也会建卡，但分区对 _replaying 早退。
        【2026-12-02 codereview】内核 agent_start 的 background 在帧【顶层】（args 里没有），
-       只读 args.background 会让真实后台子代理卡永远拿不到 data-bg-key、也不 bindCard。 */
+       只读 args.background 会让真实后台子代理卡永远拿不到 data-bg-key。
+       【2026-12-08 用户拍板 · 分区迁右栏】后台任务不再进气泡：卡上只留 data-bg-key 供样式/排查，
+       没有任何面板要 bindCard（分区自己按帧建行），故不再调 bindCard。 */
     if (invocationId && (chunk.background === true || (chunk.args && chunk.args.background === true))) {
         card.setAttribute('data-bg-key', invocationId);
-        if (window.GourdBgTasks && window.GourdBgTasks.bindCard) window.GourdBgTasks.bindCard(sess, invocationId, card);
     }
     
     var statusClass = isStart ? 'loading' : 'done';

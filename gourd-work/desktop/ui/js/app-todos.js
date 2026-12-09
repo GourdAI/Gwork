@@ -266,10 +266,11 @@
 
             // 直接从 chunk.text 提取统计，避免二次请求。
             // 注意：action_end 的 text 是工具**返回值**，而后端 buildProgressFooter 输出的
-            // 是「[进度] total: N, done: N, in-progress: N, pending: N.」（无括号）；
+            // 是「[Progress] total: N, done: N, in-progress: N, pending: N.」（无括号）；
             // 旧正则只认带括号形态，从未命中过，导致 stats.total 恒为 0、todowrite 后
             // chip 被误隐藏（并连带关掉面板）。两种形态现在都兼容。
-            var match = rawText.match(/\[\u8fdb\u5ea6\]\s*total:\s*(\d+),\s*done:\s*(\d+),\s*in-progress:\s*(\d+),\s*pending:\s*(\d+)/)
+            // 后端 footer 已统一英文（2026-12），同时保留旧中文标记以兼容历史流。
+            var match = rawText.match(/\[(?:Progress|\u8fdb\u5ea6)\]\s*total:\s*(\d+),\s*done:\s*(\d+),\s*in-progress:\s*(\d+),\s*pending:\s*(\d+)/)
                      || rawText.match(/\(total:\s*(\d+),\s*done:\s*(\d+),\s*in-progress:\s*(\d+),\s*pending:\s*(\d+)\)/);
             var stats;
             if (match) {

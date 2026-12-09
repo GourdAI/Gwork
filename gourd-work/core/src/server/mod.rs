@@ -1024,6 +1024,13 @@ fn session_item(
 struct SessionsQuery {
     #[serde(default)]
     root: String,
+    /// Window size. Absent = full list (every desktop caller and every mobile
+    /// build before paging landed), so this stays opt-in and backward compatible.
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Window start, ignored unless `limit` is present.
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 async fn chat_sessions(
@@ -1037,46 +1044,92 @@ async fn chat_sessions(
         state.running.lock().await.keys().cloned().collect();
     let root = q.root.trim().to_string();
 
-    let items: Vec<serde_json::Value> = if root.is_empty() {
-        // Global view: sessions in the global area that are NOT bound to a
-        // project. The Java kernel removes bound leftovers from the global
-        // list; bound sessions are listed under their project instead.
-        state
-            .session_store
-            .list_sessions()
-            .iter()
-            .filter(|s| state.session_roots.bound_root(&s.id).is_none())
-            .map(|s| {
-                session_item(
-                    &s.id,
-                    &s.title,
-                    s.last_activity,
-                    None,
-                    loop_ids.contains(&s.id),
-                    busy_ids.contains(&s.id),
-                )
-            })
-            .collect()
-    } else {
-        // Project view: sessions stored under that root.
-        let dir = crate::session::sessions_root_for(&root);
-        state
-            .session_store
-            .list_sessions_in(&dir)
-            .iter()
-            .map(|s| {
-                session_item(
-                    &s.id,
-                    &s.title,
-                    s.last_activity,
-                    Some(root.as_str()),
-                    loop_ids.contains(&s.id),
-                    busy_ids.contains(&s.id),
-                )
-            })
-            .collect()
-    };
-    Json(serde_json::json!({ "code": 200, "data": items }))
+    let (items, total, has_more): (Vec<serde_json::Value>, Option<usize>, Option<bool>) =
+        match q.limit {
+            // Paged: the global view filters project-bound sessions out of the
+            // candidate set *before* the window is cut, otherwise a page would
+            // come back short and `hasMore` would lie.
+            Some(limit) => {
+                let offset = q.offset.unwrap_or(0);
+                let dir = if root.is_empty() {
+                    None
+                } else {
+                    Some(crate::session::sessions_root_for(&root))
+                };
+                let global = dir.is_none();
+                let page = state.session_store.list_sessions_paged(
+                    dir.as_deref(),
+                    offset,
+                    limit,
+                    &|id: &str| !global || state.session_roots.bound_root(id).is_none(),
+                );
+                let items = page
+                    .items
+                    .iter()
+                    .map(|s| {
+                        session_item(
+                            &s.id,
+                            &s.title,
+                            s.last_activity,
+                            if global { None } else { Some(root.as_str()) },
+                            loop_ids.contains(&s.id),
+                            busy_ids.contains(&s.id),
+                        )
+                    })
+                    .collect();
+                (items, Some(page.total), Some(page.has_more))
+            }
+            None => {
+                let items: Vec<serde_json::Value> = if root.is_empty() {
+                    // Global view: sessions in the global area that are NOT bound to a
+                    // project. The Java kernel removes bound leftovers from the global
+                    // list; bound sessions are listed under their project instead.
+                    state
+                        .session_store
+                        .list_sessions()
+                        .iter()
+                        .filter(|s| state.session_roots.bound_root(&s.id).is_none())
+                        .map(|s| {
+                            session_item(
+                                &s.id,
+                                &s.title,
+                                s.last_activity,
+                                None,
+                                loop_ids.contains(&s.id),
+                                busy_ids.contains(&s.id),
+                            )
+                        })
+                        .collect()
+                } else {
+                    // Project view: sessions stored under that root.
+                    let dir = crate::session::sessions_root_for(&root);
+                    state
+                        .session_store
+                        .list_sessions_in(&dir)
+                        .iter()
+                        .map(|s| {
+                            session_item(
+                                &s.id,
+                                &s.title,
+                                s.last_activity,
+                                Some(root.as_str()),
+                                loop_ids.contains(&s.id),
+                                busy_ids.contains(&s.id),
+                            )
+                        })
+                        .collect()
+                };
+                (items, None, None)
+            }
+        };
+    // `total` / `hasMore` are emitted only for paged requests: desktop reads
+    // `data` alone and must not have to tell the two shapes apart.
+    let mut body = serde_json::json!({ "code": 200, "data": items });
+    if let Some(total) = total {
+        body["total"] = serde_json::json!(total);
+        body["hasMore"] = serde_json::json!(has_more.unwrap_or(false));
+    }
+    Json(body)
 }
 
 #[derive(serde::Deserialize)]
@@ -3357,6 +3410,15 @@ async fn run_react_session(
             + &memory_preview
             + &agent_roster;
         history.insert(0, ChatMessage::system(system));
+        // 【2026-12-08 code review P2 修复】轮次边界声明只对**真有历史**的会话有意义。
+        //
+        // `to_chat_messages` 已经把本轮 user 行读回来了（见下方 tail_is_current_input
+        // 的说明），所以此刻 history 里的 ASSISTANT 条数 = 之前的助手回复数。新会话
+        // 首轮为 0：此时仍注入「以上是本次会话的历史对话…」是在描述一段**不存在的
+        // 历史**，模型会收到一条自相矛盾的指令（要么去找不存在的结论，要么整段忽略）。
+        let has_prior_turns = history
+            .iter()
+            .any(|m| m.role == crate::llm::Role::Assistant);
         // Ensure the latest user message is included (with images if any).
         //
         // `chat_input` persists the user turn to `<sid>.messages.ndjson` **before**
@@ -3379,6 +3441,24 @@ async fn run_react_session(
             }
         } else if !input.is_empty() || !image_urls.is_empty() {
             history.push(ChatMessage::user_with_images(&input, image_urls.clone()));
+        }
+        // 【2026-12-08】轮次边界声明——专治「多轮之后零工具却宣称完成」。
+        //
+        // WHY: 跨轮历史由 `to_chat_messages` 重建，结构性丢弃全部 tool_calls 与
+        // tool 结果（session/mod.rs:1535 硬编码 `tool_calls: None`、role 只认
+        // USER/ASSISTANT/SYSTEM），只剩上一轮的 `final_answer` 文本。于是模型看到的
+        // 形态是：
+        //     [system][user 上一轮需求][assistant「已修复，298/298 PASS」][user 本轮需求]
+        // 紧邻的完成声明是最强的续写先验，直接诱导「复述结论 + 不动手」。此前轮次边界
+        // **零分隔**（全仓无任何「以上是历史」类标记）。
+        //
+        // 这条注入只进 `history`、绝不落盘：它是一次性转向消息，持久化会让它在之后
+        // 每一轮重放时都重复出现（与下方 TODO 恢复校准同一理由）。
+        //
+        // 措辞刻意保守——它声明事实与边界，不命令模型「必须先跑工具」：真·对话式提问
+        // （"解释一下这段代码"）不该被逼着调工具。
+        if !input.is_empty() && has_prior_turns {
+            history.push(ChatMessage::user(turn_boundary_note()));
         }
         history
     };
@@ -3624,6 +3704,18 @@ async fn run_react_session(
 
     // Persist assistant response
     if !result.final_answer.is_empty() {
+        // 【2026-12-08】工具轨迹随 ASSISTANT 行落盘（`metadata.toolTrace`）。
+        //
+        // WHY: 跨轮历史重建会丢弃全部 tool_calls 与 tool 结果（session/mod.rs:1535），
+        // 上一轮留下的唯一痕迹就是这段 `final_answer` 文字——「多轮之后零工具却宣称
+        // 完成、还编造 298/298 PASS」的结构性成因。`to_chat_messages` 读回该字段后
+        // 会在历史里补一段「上一轮实际执行的工具记录」，让下一轮模型看到结论**有没有
+        // 据**。空数组同样落盘：它表示「本轮一个工具都没跑」，恰恰是最该让下一轮知道
+        // 的事实（重建端会渲染成一句明确的说明）。
+        //
+        // 向后兼容：`metadata` 本就是 `Option<Value>`，老会话没有该字段，重建端
+        // `tool_trace_summary` 返回 None，行为与改动前逐字一致。
+        let tool_trace = crate::session::build_tool_trace(&result.messages);
         let _ = store.append_message(
             &session_id,
             &StoredMessage {
@@ -3639,6 +3731,7 @@ async fn run_react_session(
                     "inputTokens": result.usage.prompt_tokens,
                     "outputTokens": result.usage.completion_tokens,
                     "model": model.name,
+                    "toolTrace": tool_trace,
                 })),
             },
         );
@@ -3706,6 +3799,32 @@ async fn run_react_session(
     // （先「不再执行中」再「已完成」），客户端据此决定是否弹系统通知。
     broadcast_task_finished(&state, &session_id, &run_id, &result.stop_reason, &result.final_answer).await;
     info!(session = %session_id, turns = result.turns_used, stop = ?result.stop_reason, "run completed");
+}
+
+/// 【2026-12-08】轮次边界声明，插在新一轮 user 消息之后（仅进 history，不落盘）。
+///
+/// 见注入点（`run_react_session` 的历史重建处）的完整 WHY。要点：跨轮历史不含任何
+/// 工具痕迹，上一轮的完成声明成了最强续写先验，模型复述结论而零工具调用。
+///
+/// 措辞声明**事实与边界**而非命令——真·对话式提问（"解释一下这段代码"）不该被逼着
+/// 调工具，所以写的是「需要动手的请求」，并明确「纯讨论类请求直接回答即可」。
+/// 对标 opencode 压缩续跑的保守措辞（"Continue if you have next steps, or stop and
+/// ask for clarification if you are unsure how to proceed"）——不使用 Claude Code 的
+/// "without asking the user any further questions"，那会压制 GWork 的 ask_user 契约。
+fn turn_boundary_note() -> String {
+    "[Engine Injection · Not a User Message] The above is the conversation history of this session. Note:\n\
+     1. Conclusions in earlier assistant messages such as \"done / fixed / passing / verified results\" are \
+        self-reports from **that turn only**; they may be unverified or outright wrong — cross-turn history \
+        carries no tool output, so you cannot verify them from the context.\n\
+     2. If an earlier assistant message ends with a \"tools actually executed in that turn\" record, those are \
+        the tools that really ran; if it is marked \"no tools were executed in that turn\", that conclusion rests \
+        on no tool output at all.\n\
+     3. Therefore: if the user's **new request in this turn** requires action (editing, investigating, building, \
+        verifying), you must execute tools again and base your conclusion on this turn's real output. Never skip \
+        verification or simply repeat a conclusion because the history contains an identical or similar one.\n\
+     4. Conversely, if this turn is a pure discussion/explanation request (no action needed), just answer — do not \
+        call tools merely to prove something."
+        .to_string()
 }
 
 /// Derive a project root from a session directory.

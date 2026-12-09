@@ -240,6 +240,17 @@
             </button>
             <div class="tm-sec-body" id="tmSkillsBody"></div>
         </section>
+        <!-- 后台任务（2026-12-08 用户拍板：从对话气泡迁到右栏）。整会话累计 + 「清空已结束」；
+             本会话一条后台任务都没有时整块 hidden（由 app-bg-tasks.js 控制）。 -->
+        <section class="tm-section" id="tmSecBgTasks" hidden>
+            <button class="tm-sec-head" type="button" id="tmBgTasksToggle" data-tm-sec="bgtasks" aria-expanded="true">
+                <span class="tm-sec-title" data-i18n="monitor.bg_tasks">后台任务</span>
+                <span class="tm-sec-count" id="tmBgTasksCount"></span>
+                <svg class="tm-sec-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div class="tm-sec-body" id="tmBgTasksBody"></div>
+            <button class="tm-sec-clear" type="button" id="tmBgTasksClear" data-i18n="chat.bg_task_clear_done" hidden>清空已结束</button>
+        </section>
         <!-- 记忆行固定在最底部（参照稿形态）：状态点 + 跳转记忆视图 -->
         <div class="tm-memory-row" id="tmMemoryRow">
             <span class="tm-memory-label" id="tmMemoryLabel" data-i18n="monitor.memory_not_updated">记忆未更新</span>

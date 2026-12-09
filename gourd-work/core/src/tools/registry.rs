@@ -307,7 +307,7 @@ pub fn mcp_definitions_for_stage(
         }
         McpFoldStage::Search => {
             let workflow = format!(
-                "{} MCP tools are visible. Workflow: 先 search_tools → get_tool_detail 取 schema → call_tool 执行. \
+                "{} MCP tools are visible. Workflow: search_tools first, then get_tool_detail for the schema, then call_tool to execute. \
                  Individual schemas are hidden until get_tool_detail asks for one.",
                 visible.len()
             );

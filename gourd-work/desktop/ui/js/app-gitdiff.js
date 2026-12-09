@@ -592,10 +592,23 @@
     var gitViewerMsg = document.getElementById('gitViewerMsg');
     var gitViewerFileHost = document.getElementById('gitViewerFileHost');
     var gitViewerDiffHost = document.getElementById('gitViewerDiffHost');
+    /* 产物预览宿主（HTML/图片/PDF/音视频）。与两个 Monaco 宿主互斥：
+       任何走 Monaco 或消息占位的分支都必须先调 clearArtifactPreview()，
+       否则上一次预览的 iframe 会残留在查看器里与新内容叠在一起。 */
+    var gitViewerPreviewHost = document.getElementById('gitViewerPreviewHost');
+
+    /* 清空预览宿主：innerHTML='' 会让 iframe 卸载文档（动画停止、音视频停止播放），
+       关闭查看器 / 切到别的模式时必须调用，否则后台还在跑动画占 CPU。 */
+    function clearArtifactPreview() {
+        if (!gitViewerPreviewHost) return;
+        gitViewerPreviewHost.innerHTML = '';
+        gitViewerPreviewHost.style.display = 'none';
+    }
 
     // 消息占位（loading/错误/无差异等）：隐藏两个 Monaco 宿主
     function showViewerMsg(text, isError) {
         if (!gitViewerMsg) return;
+        clearArtifactPreview();
         gitViewerMsg.innerHTML = '<div class="git-viewer-msg-inner"' + (isError ? ' style="color:var(--color-danger)"' : '') + '>'
             + escapeHtml(text) + '</div>';
         gitViewerMsg.style.display = 'block';
@@ -771,6 +784,7 @@
             + '</div>';
         if (gitViewerInfoBar) { gitViewerInfoBar.innerHTML = infoHtml; gitViewerInfoBar.style.display = ''; }
         if (gitViewerMsg) gitViewerMsg.style.display = 'none';
+        clearArtifactPreview();
         if (gitViewerFileHost) gitViewerFileHost.style.display = 'block';
         if (gitViewerDiffHost) gitViewerDiffHost.style.display = 'none';
 
@@ -1036,6 +1050,7 @@
 
         if (gitViewerInfoBar) gitViewerInfoBar.style.display = 'none';
         if (gitViewerMsg) gitViewerMsg.style.display = 'none';
+        clearArtifactPreview();
         if (gitViewerFileHost) gitViewerFileHost.style.display = 'none';
         if (gitViewerDiffHost) gitViewerDiffHost.style.display = 'block';
         de.layout();
@@ -1058,6 +1073,9 @@
         // 释放 Monaco model（大文件内存及时回收）
         releaseFileViewerModel();
         releaseDiffViewerModels();
+
+        /* 卸载预览宿主：iframe 里的动画/音视频必须随关闭停掉，否则关掉查看器后台还在跑 */
+        clearArtifactPreview();
 
         // 解除对编辑器列的接管（code 模式下让 #codeEditorPane 重新显示）
         try { document.body.classList.remove('viewer-open'); } catch (e) {}
@@ -1356,6 +1374,9 @@
         if (gitViewerInfoBar) gitViewerInfoBar.style.display = 'none';
         if (gitViewerFileHost) gitViewerFileHost.style.display = 'none';
         if (gitViewerDiffHost) gitViewerDiffHost.style.display = 'none';
+        /* 【code review 补漏】轮文件列表也是查看器的一个渲染态：漏清预览宿主会让
+           上一次预览的 iframe 叠在列表上（动画还在跑、盖住列表）。四宿主必须两两互斥。 */
+        clearArtifactPreview();
     }
     function showRunListBackAction() {
         clearViewerActions();
@@ -1418,12 +1439,204 @@
             });
     }
 
+    /* ====================================================================
+       产物预览（内容区渲染）：HTML 动画 / 图片 / PDF / 音视频
+       --------------------------------------------------------------------
+       【为什么需要】产物卡片（app-file-changes.js）此前只有「审查」= Monaco 源码
+       diff 与「打开」= Monaco 源码，AI 写出的 .html/.png 在界面上没有任何一条路能
+       直接看到渲染结果。Codex / WorkBuddy 都是在内容区直接展示，这里对齐。
+
+       【契约：filer/raw 返回 JSON 而非字节流】Rust 内核（core/src/server/filer_api.rs
+       的 `raw`）返回 `{"code":200,"data":{"mime","dataUrl","size"}}`，dataUrl 是
+       base64。实测 127.0.0.1 内核确认。因此预览一律用 fetch 取 JSON 再用 dataUrl
+       渲染，绝不把该 URL 直接塞给 <img>/<iframe> 的 src（那会拿到 JSON → 解码失败）。
+
+       【root 透传】产物 path 是【会话工作区根】的相对路径，与 openFileViewer 同纪律：
+       会话根 ≠ 当前项目根时不传 root 必然 404。rootOverride 优先，缺省用 gitRoot()。
+
+       【HTML 走 srcdoc 而非 URL】AI 产出的 html 常引用同目录相对资源（./x.js、./x.png），
+       内核没有按路径服务静态资源的端点，走 srcdoc 至少内联脚本/样式/SVG 动画能跑起来。
+       srcdoc + sandbox="allow-scripts"（无 allow-same-origin）= 不透明 origin：脚本可执行，
+       但拿不到宿主 cookie/storage/Tauri IPC。tauri.conf 的 frame-src 已放行。
+
+       【代次纪律】内容为异步 fetch，回调返回时用户可能已切到别的文件或关掉查看器，
+       所有回调必须先 viewerStale(gen) 校验，否则慢响应会把新内容顶掉。 */
+    /* 【扩展名表必须 ⊆ 内核 mime_of 覆盖集】dataUrl 的 mime 由内核 filer::mime_of
+       决定（core/src/filer.rs），它不认的扩展名一律回落到 application/octet-stream，
+       那样 <img>/<audio> 拿到 data:application/octet-stream 必然解码失败 → 静默白屏。
+       故 avif/ogg/m4a/aac/flac 这类「浏览器支持但内核不认」的扩展名**不能**进表：
+       不给按钮优于给一个必然报错的按钮。回归测试锁住这一子集关系。 */
+    var ARTIFACT_PREVIEW_KINDS = {
+        image: { png: 1, jpg: 1, jpeg: 1, gif: 1, webp: 1, bmp: 1, ico: 1, svg: 1 },
+        pdf: { pdf: 1 },
+        audio: { mp3: 1, wav: 1 },
+        video: { mp4: 1, webm: 1 },
+        /* html 不走 filer/raw（走 filer/read 取文本 → srcdoc），故不受 mime_of 限制 */
+        html: { html: 1, htm: 1, xhtml: 1 }
+    };
+    function artifactPreviewKind(name) {
+        var ext = String(name || '').toLowerCase().split('.').pop();
+        for (var k in ARTIFACT_PREVIEW_KINDS) {
+            if (ARTIFACT_PREVIEW_KINDS[k][ext]) return k;
+        }
+        return null;
+    }
+    /* 供卡片行判断「这一行能不能预览」，避免渲染一个点了必然报错的按钮 */
+    window.artifactPreviewKind = artifactPreviewKind;
+
+    /* URL 统一过 __gworkApiUrl（与 app-code.js 的 rawUrl 同纪律）：虽然 kernel-bridge
+       已 patch window.fetch 兜底，但显式过 bridge 才是本 codebase 的统一口径 ——
+       一旦有人把这里的 URL 改去喂 <img src>/<a href>（不经 fetch），裸相对路径会落到
+       桌面壳 tauri.localhost 的 SPA fallback，拿回 200 + index.html 静默失效。 */
+    function apiUrl(url) {
+        return (typeof window.__gworkApiUrl === 'function') ? window.__gworkApiUrl(url) : url;
+    }
+    function artifactRawUrl(path, rootOverride) {
+        var root = rootOverride || gitRoot();
+        return apiUrl('/web/chat/filer/raw?path=' + encodeURIComponent(path)
+            + (root ? '&root=' + encodeURIComponent(root) : '')
+            + '&_t=' + Date.now());
+    }
+    function artifactReadUrl(path, rootOverride) {
+        var root = rootOverride || gitRoot();
+        return apiUrl('/web/chat/filer/read?path=' + encodeURIComponent(path)
+            + (root ? '&root=' + encodeURIComponent(root) : ''));
+    }
+
+    /* 渲染占位/错误：与 Monaco 宿主互斥 */
+    function showPreviewMsg(text, isError) {
+        if (!gitViewerPreviewHost) return;
+        gitViewerPreviewHost.innerHTML = '<div class="git-viewer-preview-msg"'
+            + (isError ? ' style="color:var(--color-danger)"' : '') + '>' + escapeHtml(text) + '</div>';
+        gitViewerPreviewHost.style.display = 'flex';
+        if (gitViewerMsg) gitViewerMsg.style.display = 'none';
+        if (gitViewerInfoBar) gitViewerInfoBar.style.display = 'none';
+        if (gitViewerFileHost) gitViewerFileHost.style.display = 'none';
+        if (gitViewerDiffHost) gitViewerDiffHost.style.display = 'none';
+    }
+
+    /* 【注入面收口】dataUrl 来自内核 JSON，原本拼进 innerHTML 的 src="..." 字符串：
+       只要内核（或被复用的其他端点）返回含 `"` 的值就能截断属性、逃逸出 src 注入任意
+       属性/标签。当前内核只回 base64（安全），但这是「单点依赖上游白名单」的写法。
+       改为：① 白名单校验 dataUrl 前缀（只认 data:<image|audio|video|application/pdf>）；
+       ② 一律 createElement + src 属性赋值，值永远不参与 HTML 解析。 */
+    var SAFE_DATA_URL_RE = /^data:(?:image\/[a-z0-9.+-]+|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+|application\/pdf);base64,[A-Za-z0-9+/=]*$/i;
+    function isSafeDataUrl(value) {
+        return typeof value === 'string' && value.length > 0 && SAFE_DATA_URL_RE.test(value);
+    }
+
+    /* 渲染具体内容。dataUrl 来自 filer/raw；html 文本来自 filer/read。 */
+    function renderArtifactPreview(kind, payload, name, gen) {
+        if (!gitViewerPreviewHost) return;
+        /* 非 html 一律先过 dataUrl 白名单，不合格直接报错（不渲染半个元素） */
+        if (kind !== 'html' && !isSafeDataUrl(payload)) {
+            showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
+            return;
+        }
+        var stage = document.createElement('div');
+        stage.className = 'git-viewer-preview-stage';
+        var media = null;
+        if (kind === 'image') {
+            media = document.createElement('img');
+            media.className = 'git-viewer-preview-img';
+        } else if (kind === 'pdf') {
+            media = document.createElement('iframe');
+            media.className = 'git-viewer-preview-frame';
+        } else if (kind === 'audio') {
+            media = document.createElement('audio');
+            media.className = 'git-viewer-preview-media';
+            media.setAttribute('controls', '');
+        } else if (kind === 'video') {
+            media = document.createElement('video');
+            media.className = 'git-viewer-preview-media';
+            media.setAttribute('controls', '');
+        } else if (kind === 'html') {
+            media = document.createElement('iframe');
+            media.className = 'git-viewer-preview-frame';
+            media.setAttribute('sandbox', 'allow-scripts');
+        } else {
+            showPreviewMsg(GourdI18n.t('file_changes.preview_unsupported'), true);
+            return;
+        }
+        /* 属性赋值：值不参与 HTML 解析，含 `"`/`<`/`>` 都不会逃逸 */
+        if (kind === 'html') media.srcdoc = payload; else media.src = payload;
+        media.setAttribute('title', name || '');
+        if (kind === 'image') media.setAttribute('alt', name || '');
+        stage.appendChild(media);
+
+        gitViewerPreviewHost.innerHTML = '';
+        gitViewerPreviewHost.appendChild(stage);
+        gitViewerPreviewHost.style.display = 'flex';
+        if (gitViewerMsg) gitViewerMsg.style.display = 'none';
+        if (gitViewerInfoBar) gitViewerInfoBar.style.display = 'none';
+        if (gitViewerFileHost) gitViewerFileHost.style.display = 'none';
+        if (gitViewerDiffHost) gitViewerDiffHost.style.display = 'none';
+
+        /* 媒体加载失败（dataUrl 损坏/类型不匹配）：降级成显式错误而非静默空白。
+           必须过代次门禁：否则慢失败会覆盖用户后来切到的 Monaco 内容。 */
+        media.addEventListener('error', function () {
+            if (gen && viewerStale(gen)) return;
+            showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
+        });
+    }
+
+    /* 入口：path=相对会话根的路径，name=文件名，rootOverride=会话工作区根。
+       onOpened 在内容落位后回调（轮文件列表入口用它挂「返回列表」）。 */
+    function openArtifactPreview(path, name, rootOverride, onOpened) {
+        if (!gitDiffViewer || !gitViewerPreviewHost) return;
+        var fileName = name || String(path || '').split(/[\\/]/).pop();
+        var kind = artifactPreviewKind(fileName);
+        viewerMode = 'preview';
+        var gen = beginViewerRequest();
+        /* 预览与 Monaco 互斥：两个 model 都释放，避免旧大文件常驻 */
+        releaseFileViewerModel();
+        releaseDiffViewerModels();
+        clearViewerActions();
+        clearArtifactPreview();
+        showViewer();
+        if (gitViewerLabel) gitViewerLabel.textContent = GourdI18n.t('file_changes.preview');
+        if (gitViewerFile) gitViewerFile.textContent = path || '';
+        if (!kind) { showPreviewMsg(GourdI18n.t('file_changes.preview_unsupported'), true); return; }
+        showPreviewMsg(GourdI18n.t('git.loading'));
+
+        /* html 走 filer/read 取文本（要 srcdoc）；其余走 filer/raw 取 dataUrl */
+        var url = (kind === 'html') ? artifactReadUrl(path, rootOverride) : artifactRawUrl(path, rootOverride);
+        fetch(url)
+            .then(function (r) { return r.json(); })
+            .then(function (res) {
+                if (viewerStale(gen)) return;
+                if (!res || res.code !== 200 || !res.data) {
+                    showPreviewMsg((res && res.description) || GourdI18n.t('code.preview_load_failed'), true);
+                    return;
+                }
+                var payload;
+                if (kind === 'html') {
+                    payload = res.data.content || '';
+                    if (!payload.trim()) { showPreviewMsg(GourdI18n.t('file_changes.preview_empty'), true); return; }
+                } else {
+                    /* 双重校验：取数处就卡 dataUrl 白名单，不把不合格的值传下去 */
+                    payload = res.data.dataUrl || '';
+                    if (!isSafeDataUrl(payload)) {
+                        showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
+                        return;
+                    }
+                }
+                renderArtifactPreview(kind, payload, fileName, gen);
+                if (typeof onOpened === 'function') onOpened();
+            })
+            .catch(function () {
+                if (viewerStale(gen)) return;
+                showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
+            });
+    }
+
     // 暴露全局（供 app-filer.js / app-message.js / app-file-changes.js 调用）
     window.loadGitStatus = loadGitStatus;
     window.openFileViewer = openFileViewer;
     window.openSnapshotDiffViewer = openSnapshotDiffViewer;
     window.openUnifiedDiffViewer = openUnifiedDiffViewer;
     window.openRunChangesViewer = openRunChangesViewer;
+    window.openArtifactPreview = openArtifactPreview;
     window.closeDiffViewer = closeDiffViewer;
     window.guessLang = guessLang;
 })();

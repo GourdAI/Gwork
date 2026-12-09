@@ -199,24 +199,64 @@ impl AcpAgent {
         history.push(ChatMessage::user_with_images(&user_text, image_urls));
 
         // Frame bridge: convert ReAct frames → ACP session/update notifications
+        //
+        // 【2026-12-08 code review P2 修复 · ACP 侧不再看到两份总结】
+        // ACP 协议没有 replace 类 update，`text_replace` 只能映射成追加语义的
+        // `agent_message_chunk` —— 直接转发会让 ACP 客户端与修复前一样拿到
+        // 「流式正文 + summary」两份。所以 bridge 在这里【缓冲本轮的 text / text_replace】：
+        // text 帧不再逐块转发（协议允许 agent 在一次 prompt 内合并消息），
+        // text_replace 帧到达时用它【顶掉】缓冲里已攒的正文，批末一次性交付权威答案。
+        // 纯文本路径（模型没调 complete_task）行为不变：缓冲全量在 prompt 结束时交付。
         let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Frame>();
         let sid = session_id.clone();
         let writer = self.writer.clone();
         let bridge = tokio::spawn(async move {
+            let mut pending = String::new();
             while let Some(frame) = frame_rx.recv().await {
-                let update = frame_to_acp_update(&sid, &frame);
-                if let Some(update) = update {
-                    let notification = json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": update
-                    });
-                    let mut line = serde_json::to_string(&notification).unwrap_or_default();
-                    line.push('\n');
-                    let mut w = writer.lock().await;
-                    let _ = w.write_all(line.as_bytes()).await;
-                    let _ = w.flush().await;
+                match frame.frame_type.as_str() {
+                    "text" => {
+                        if let Some(t) = frame.text.as_deref() {
+                            pending.push_str(t);
+                        }
+                    }
+                    "text_replace" => {
+                        // 权威最终答案：顶掉已攒的流式正文（等价于前端的「就地替换」）。
+                        pending = frame.text.clone().unwrap_or_default();
+                    }
+                    _ => {
+                        if let Some(update) = frame_to_acp_update(&sid, &frame) {
+                            let notification = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": update
+                            });
+                            let mut line = serde_json::to_string(&notification).unwrap_or_default();
+                            line.push('\n');
+                            let mut w = writer.lock().await;
+                            let _ = w.write_all(line.as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    }
                 }
+            }
+            // 批末交付：只发一份权威答案。
+            if !pending.is_empty() {
+                let notification = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": pending }
+                        }
+                    }
+                });
+                let mut line = serde_json::to_string(&notification).unwrap_or_default();
+                line.push('\n');
+                let mut w = writer.lock().await;
+                let _ = w.write_all(line.as_bytes()).await;
+                let _ = w.flush().await;
             }
         });
 
@@ -304,6 +344,11 @@ impl AcpAgent {
 }
 
 /// Convert a ReAct protocol frame to an ACP session/update params object.
+///
+/// `text` / `text_replace` are **not** handled here any more: the prompt bridge
+/// buffers them and delivers one authoritative answer at the end of the turn
+/// (see `handle_session_prompt`). They stay in this function's match only as a
+/// defensive fallback, so a direct caller still gets a usable update.
 fn frame_to_acp_update(session_id: &str, frame: &Frame) -> Option<Value> {
     match frame.frame_type.as_str() {
         "text" => {
@@ -328,6 +373,24 @@ fn frame_to_acp_update(session_id: &str, frame: &Frame) -> Option<Value> {
                 "sessionId": session_id,
                 "update": {
                     "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": text }
+                }
+            }))
+        }
+        // `text_replace` carries the authoritative final answer that replaces the
+        // prose already streamed (complete_task wrap-up). ACP has no
+        // replace-a-previous-chunk update, so the only faithful mapping is to
+        // deliver the final text itself — dropping the frame would lose the
+        // answer entirely when the model streamed nothing before submitting.
+        "text_replace" => {
+            let text = frame.text.as_deref().unwrap_or("");
+            if text.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
                     "content": { "type": "text", "text": text }
                 }
             }))

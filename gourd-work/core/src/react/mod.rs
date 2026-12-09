@@ -841,6 +841,20 @@ impl ReActAgent {
         // prompt is injected, consumed by the text-only branch below.
         let mut converge_pending = false;
         let mut converge_deferred = 0u32;
+        // 【2026-12-08】本 run 内**实际执行成功**的工具调用数（不含 complete_task /
+        // ask_user / todowrite 这类生命周期与记账工具——它们不产出任何关于外部世界的
+        // 证据）。
+        //
+        // WHY: 用户报障「多轮对话后再次让模型干活，什么工具都没执行就说自己干完了」，
+        // 并编造 `mvn EXIT=0` `298/298 PASS`。零 tool_call 路径（`if tool_calls.is_empty()`）
+        // 此前**无任何门禁**：converge_pending 初始为 false 且 4 个 arm 点全在本 run 内部
+        // （rethink / steer / 后台通知 / 循环提醒），新一轮追问永远 unarmed → 第一句纯文本
+        // 直接 `StopReason::Completed`。这个计数是「零工具却宣称完成」的唯一可判定信号。
+        let mut evidence_calls = 0u32;
+        // 证据门禁独立计数：它与 converge 门禁的触发条件不同（前者看「本轮有没有工具
+        // 证据」，后者看「有没有注入过收敛类提示」），共用一个计数器会让两者互相吃掉
+        // 对方的额度。
+        let mut evidence_deferred = 0u32;
         // P3: background-gate deferral counter (Java `bgGateDeferredCount`).
         // Run-scoped like the converge counter; the gate consumes it only at the
         // text-answer END.
@@ -2015,7 +2029,7 @@ impl ReActAgent {
                         corruption_retries,
                         MAX_CORRUPTION_RETRIES,
                         &format!(
-                            "上游返回的数据已损坏（{}）",
+                            "upstream returned corrupted data ({})",
                             if corrupt_tools.is_empty() {
                                 prose_hits.join(",")
                             } else {
@@ -2101,7 +2115,7 @@ impl ReActAgent {
                     emit!(Frame::error(
                         &config.session_id,
                         &format!(
-                            "上游返回的数据存在损坏（{}），以下内容可能包含乱码。",
+                            "upstream returned corrupted data ({}); the content below may contain garbled text.",
                             prose_hits.join(", ")
                         ),
                     ));
@@ -2179,7 +2193,7 @@ impl ReActAgent {
                         &config.session_id,
                         broken_retries,
                         MAX_BROKEN_ARGS_RETRIES,
-                        &format!("工具调用参数不完整（{}），自动重试", broken.join(","))
+                        &format!("tool call arguments are incomplete ({}), retrying automatically", broken.join(","))
                     ));
                     retry_of_same_call = true;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2333,6 +2347,40 @@ impl ReActAgent {
                         // the cap is reached.
                         continue;
                     }
+                }
+
+                // 【2026-12-08】证据门禁（Evidence Gate）——专治「零工具却宣称完成」。
+                //
+                // WHY: 见 `evidence_calls` 的声明处。跨轮历史由 `to_chat_messages`
+                // 重建时**结构性丢弃全部 tool_calls 与 tool 结果**（session/mod.rs
+                // :1535-1563 硬编码 `tool_calls: None`、role 只认 USER/ASSISTANT/
+                // SYSTEM），只剩上一轮的 `final_answer`。于是新一轮模型面对的历史是
+                // 「这件事已经做完了」，它复述结论并零工具调用——这不是偷懒，是内核给它
+                // 的上下文在结构上就这么声明的。旧的收敛门禁对此**完全 unarmed**：
+                // `converge_pending` 初始 false，4 个 arm 点全在本 run 内部。
+                //
+                // 判据只做一件事：**本轮零工具证据 + 回答含完成式断言** → 拦一次，要求
+                // 逐项给出证据。它不判长度：本轮有工具证据时**一律放行、绝不拦第二次**
+                // ——从设计上根除「总结输出两遍」（门禁打回重写正是那个 bug 的成因）。
+                //
+                // 上限 MAX_EVIDENCE_DEFERRALS = 1：拦一次就够。真正的对话式提问
+                // （"帮我看看这个方案"）不是完成式断言，`claims_completion` 判不出，
+                // 直接放行；模型若确实无工具可用（NO_TOOLS_NOTICE 场景）也只会被拦一次。
+                if evidence_calls == 0
+                    && evidence_deferred < MAX_EVIDENCE_DEFERRALS
+                    && claims_completion(&answer)
+                {
+                    evidence_deferred += 1;
+                    warn!(
+                        session = %config.session_id,
+                        turn = turns,
+                        "evidence gate deferred implicit END: completion claimed with zero tool evidence this run"
+                    );
+                    // 回答必须入史，否则校验提示紧跟在上一条 user 消息后面，
+                    // 模型看不到自己刚说了什么（与收敛/后台门禁同一处理）。
+                    messages.push(ChatMessage::assistant(answer.clone()));
+                    messages.push(ChatMessage::user(evidence_check_prompt(evidence_deferred)));
+                    continue;
                 }
 
                 // P3: background-task gate (Java `bgGateArmed`, three END points
@@ -2787,6 +2835,13 @@ impl ReActAgent {
                 if !output.is_error && STATE_MUTATING_TOOLS.contains(&tc.function.name.as_str()) {
                     round_mutated = true;
                 }
+                // 【2026-12-08】证据计数：只有真正观测外部世界的工具算证据。
+                // 生命周期/记账类工具（complete_task 提交总结、ask_user 提问、
+                // todowrite/todoread 改清单）无论成功与否都不构成「我验证过」的依据——
+                // 否则模型只需先 todowrite 再宣称完成就能骗过证据门禁。
+                if !output.is_error && !NON_EVIDENCE_TOOLS.contains(&tc.function.name.as_str()) {
+                    evidence_calls += 1;
+                }
 
                 // Add tool result to messages.
                 //
@@ -2850,28 +2905,67 @@ impl ReActAgent {
 
             // 契约 §4.2：complete_task 成功执行后的直通 END。
             //
-            // summary 就是用户看到的最终回答：发一个 text 帧（整段，不逐 token
-            // 流式——它不是模型增量输出，重复流式只会渲染两遍）+ trace + done，
-            // StopReason::Completed。跳过收敛门禁与后台门禁——模型已显式声明
-            // 完成并交付总结，再注入校验提示就是逼它写第二份。
+            // summary 就是用户看到的最终回答：发一个 text_replace 帧（整段替换，不逐
+            // token 流式——它不是模型增量输出）+ trace + done，StopReason::Completed。
+            // 跳过收敛门禁与后台门禁——模型已显式声明完成并交付总结，再注入校验提示
+            // 就是逼它写第二份。
             //
             // 放在批末而非 complete_task 执行点：同批其他调用的 tool result 必须
             // 先配对入史（complete_task 已被 order_complete_task_last 排到批尾，
             // 此处所有调用都已处理完）。
             if let Some(summary) = completed_summary {
-                steer_exit!(Frame::steer_dropped, true);
-                // 契约 §4.2「若 summary 未曾流式输出」判重（自审修复 D2）：
-                // 模型有时先把总结作为正文流式输出、再调 complete_task 提交
-                // 同一段文字。此时正文已经逐 token 发过 text 帧，再整段补发
-                // 就是用户看到的第二份总结。判重口径：去除首尾空白后与本轮
-                // 已流式正文（content_buf）完全相同 → 跳过补发；不同（哪怕
-                // 只是扩写）仍补发——summary 是模型钦定的最终回答，宁可多一
-                // 段也不丢交付。Java finishByCompleteTask 同口径。
-                if summary.trim() != content_buf.trim() {
-                    // 整段一个 text 帧（phase=TEXT），不逐 token 流式：summary 不是
-                    // 模型增量输出，重复流式只会渲染两遍。
-                    emit!(Frame::text_delta(&config.session_id, &summary));
+                // 【2026-12-08 code review P1 修复】证据门禁必须同样覆盖本路径。
+                //
+                // WHY: 证据门禁此前只写在 `tool_calls.is_empty()` 的纯文本 END 分支里，而
+                // 这里走批末早退、注释明写「跳过收敛门禁与后台门禁」——证据门禁一起被跳过了。
+                // 提示词现在恰恰**推荐** `complete_task`（"自然完成时调用 complete_task"），
+                // 所以最典型的假完成形态「"已修复，298/298 PASS" + 同轮调 complete_task」
+                // **一个都拦不住**，门禁形同虚设。
+                //
+                // 为什么收敛/后台门禁仍然跳过而证据门禁不能跳：前两者问的是「你确定说完
+                // 了吗」（重复问会逼出第二份总结），后者问的是「你本轮到底有没有动过手」
+                // ——零工具却宣称完成是**事实错误**，与总结写几遍无关，必须拦。
+                //
+                // 判据与纯文本分支完全同口径（零工具证据 + 完成式断言 + 只拦一次），且共用
+                // 同一个 `evidence_deferred` 计数器：一次 run 里证据门禁总共最多拦一次，
+                // 从设计上不可能产生两遍总结。complete_task 是该批最后一个调用（已由
+                // `order_complete_task_last` 保证），此刻批内其它调用的结果都已入史，
+                // 所以 `evidence_calls` 已是本轮最终值。
+                if evidence_calls == 0
+                    && evidence_deferred < MAX_EVIDENCE_DEFERRALS
+                    && claims_completion(&summary)
+                {
+                    evidence_deferred += 1;
+                    warn!(
+                        session = %config.session_id,
+                        turn = turns,
+                        "evidence gate deferred complete_task END: completion claimed with zero tool evidence this run"
+                    );
+                    // 回答必须入史，否则校验提示紧跟在上一条 user 消息后面，模型看不到
+                    // 自己刚交付了什么（与纯文本分支同一处理）。
+                    messages.push(ChatMessage::assistant(summary.clone()));
+                    messages.push(ChatMessage::user(evidence_check_prompt(evidence_deferred)));
+                    continue;
                 }
+                steer_exit!(Frame::steer_dropped, true);
+                // 【2026-12-08 根治「总结输出两遍」】无条件发 `text_replace`，把本轮
+                // 已渲染的最终正文整段替换成 summary。
+                //
+                // 旧实现是「判重」：只有 summary 与已流式正文逐字相同时才跳过补发。
+                // 那治不了本问题——模型常见形态是先流式输出总结正文、再调 complete_task
+                // 提交同一段话的扩写版，多一个词就判不等，于是正文（已逐 token 渲染）
+                // + summary（整段补发）= 用户看到的两份。内核单侧无法丢弃已发出去的帧，
+                // 必须靠一个 replace 类帧让前端就地替换。
+                //
+                // 为什么现在能做了：`Frame::text_replace` 已就位，桌面端与移动端都在
+                // 收帧侧实现了「定位本轮最后一个正文段 → 就地替换」。替换位置不变，
+                // 早前在工具卡之前吐出的过程正文段一律不动（只换最后一段）。
+                //
+                // 覆盖两种旧分支：① summary 与正文相同 → 替换成等价内容（幂等，屏幕
+                // 无变化）；② 模型没流式任何正文 → 前端找不到可替换的段，按追加处理
+                // （见 `text_replace` 的 Client contract），等价于旧的补发。因此这里
+                // 不再需要 `content_buf` 比较，也不会再出现第二份。
+                emit!(Frame::text_replace(&config.session_id, &summary));
                 emit!(Frame::trace(
                     &config.session_id,
                     &config.model.name,
@@ -2933,7 +3027,7 @@ impl ReActAgent {
 /// Deliberately tells the model *not* to blindly re-run the call: the reason it
 /// has no result is usually that the user pressed Stop, and re-executing a write
 /// or a bash command that already ran once can double-apply its side effects.
-const INTERRUPTED_MARKER: &str = "[该工具调用因任务中断/取消未执行完成，无输出结果。请勿直接重复执行同一调用；若确实需要该结果，请先评估副作用再决定。]";
+const INTERRUPTED_MARKER: &str = "[This tool call did not finish because the task was interrupted/cancelled, so it produced no output. Do not blindly re-run the same call; if you really need the result, evaluate the side effects first.]";
 
 /// Escalating reminder thresholds on the *consecutive* repeat chain, ported
 /// from DSH `repeat-tool-reminder` (defaults `[3, 5, 8]`). At each threshold a
@@ -3186,7 +3280,7 @@ fn order_complete_task_last(tool_calls: Vec<ToolCall>) -> Vec<(usize, ToolCall)>
 /// 不 END），让模型先等回应或撤回完成声明。文案双内核逐字一致（自审对齐：旧版
 /// Rust 带前缀后缀、Java 只有中段，且 HITL 场景提 ask_user 语义错位，统一为现版）。
 const COMPLETE_TASK_WITH_ASK_ERROR: &str =
-    "complete_task 未结束任务：本批含待用户回应的挂起操作（提问或审批），不能同时提交完成。请先等待用户回应，再决定是否收尾。";
+    "complete_task did not end the task: this batch contains a suspended operation awaiting the user's response (a question or an approval), so completion cannot be submitted at the same time. Wait for the user's response first, then decide whether to wrap up.";
 
 /// Canonical argument string for fingerprinting: parse the JSON, sort keys,
 /// include values **in full**, and emit the result via serde_json so every
@@ -3260,13 +3354,13 @@ fn simple_hash(s: &str) -> u64 {
 /// reflection variant merged for fully empty rounds (`:712-719`).
 fn empty_response_prompt(turn: u32, attempt: u32) -> String {
     format!(
-        "【系统指令：输出格式修正 (Format Correction)】\n\
-         您在第 {turn} 轮中返回了空响应（无思考内容、无行动、无最终答案）（第 {attempt}/{MAX_EMPTY_ROUNDS} 次尝试）。\n\n\
-         请立即启动自我反思：\n\
-         1. **回溯任务目标**：重新审视您最初被分配的任务核心目标，检查是否偏离了主线。\n\
-         2. **审视历史轨迹**：回顾最近的 Observation 和之前的思考链，定位导致空响应的原因。\n\
-         3. **策略修正**：若当前路径受阻，请果断切换思路或拆分为更小的子任务推进。\n\n\
-         请输出下一步行动（工具调用）或面向用户的最终回答。"
+        "[System Directive: Format Correction]\n\
+         You returned an empty response on turn {turn} (no reasoning, no action, no final answer) — attempt {attempt}/{MAX_EMPTY_ROUNDS}.\n\n\
+         Start a self-review immediately:\n\
+         1. **Re-check the goal**: revisit the core objective you were originally given and check whether you have drifted off the main line.\n\
+         2. **Review the trajectory**: look back at the recent observations and your earlier reasoning to locate what caused the empty response.\n\
+         3. **Adjust the strategy**: if the current path is blocked, switch approach decisively or split the work into smaller sub-tasks.\n\n\
+         Output your next action (a tool call) or the final user-facing answer."
     )
 }
 
@@ -3274,12 +3368,12 @@ fn empty_response_prompt(turn: u32, attempt: u32) -> String {
 /// (Java `ReasonTask` auto-rethink, wording kept identical).
 fn rethink_prompt(turn: u32) -> String {
     format!(
-        "【系统指令：自我反思 (Self-Reflection)】\n\
-         当前任务已执行至第 {turn} 回合。为了确保任务准确高效完成，请立即启动自审程序：\n\n\
-         1. **核心目标检查**：重新审视用户最初提出的核心问题和当前要解决的任务，评估你当前的方向是否偏离了主线？\n\
-         2. **有效性评估**：检查历史 Observation。如果最近的尝试没有带来有效新线索，说明当前策略已失效，请必须更换思路或换个角度切入。\n\
-         3. **强制收敛**：若评估判定由于客观限制确实无法达成，请梳理已知线索，并在 Final Answer 中向用户复盘并申请协助。\n\n\
-         根据新策略决定下一步行动，或输出 Final Answer 结束任务"
+        "[System Directive: Self-Reflection]\n\
+         The task has reached turn {turn}. To keep it accurate and efficient, start a self-review now:\n\n\
+         1. **Core goal check**: revisit the user's original core problem and the task at hand, and judge whether your current direction has drifted off the main line.\n\
+         2. **Effectiveness review**: inspect the recent observations. If the latest attempts produced no new leads, the current strategy has failed and you must switch approach or attack from another angle.\n\
+         3. **Forced convergence**: if an objective limitation truly prevents progress, summarize the known leads and report back to the user in the final answer, asking for help.\n\n\
+         Decide the next action under the new strategy, or output the final answer to end the task."
     )
 }
 
@@ -3307,6 +3401,102 @@ fn converge_release(answer: &str, todo_raw: Option<&str>) -> bool {
 /// 契约 §2.1 的「回答已成规模」阈值（去除空白后的字符数）。
 const CONVERGE_RELEASE_ANSWER_CHARS: usize = 400;
 
+/// 【2026-12-08】证据门禁最多拦几次。**只拦一次**：注入的校验要求「逐项给证据」，
+/// 模型要么补上真实工具调用（此时 `evidence_calls > 0`，门禁自然放行），要么仍
+/// 纯文本作答——那说明它确实无工具可用或判断任务无需工具，尊重它。
+///
+/// 刻意不设 2 次：门禁每多拦一次，就是多逼模型重写一遍总结，那正是「总结输出两遍」
+/// 的历史成因（见 `completion_check_prompt` 的注释）。
+const MAX_EVIDENCE_DEFERRALS: u32 = 1;
+
+/// 【2026-12-08】不构成「我验证过外部世界」的工具。
+///
+/// 生命周期与记账类工具：提交总结、提问、维护清单。它们无论成功与否都不产出关于
+/// 代码/文件/命令结果的任何证据。必须排除，否则模型只需先 `todowrite` 再宣称完成
+/// 就能骗过证据门禁（`evidence_calls` 会变成 1）。
+const NON_EVIDENCE_TOOLS: [&str; 5] = [
+    "complete_task",
+    "ask_user",
+    "todowrite",
+    "todoread",
+    "recall_history",
+];
+
+/// 【2026-12-08】回答是否含**完成式断言**（纯函数，表驱动可测）。
+///
+/// 判据故意保守——**宁可漏判，不可误伤**。只认「我做了/我验证了」这类自述完成态的
+/// 措辞，不认「建议」「可以」「看起来」这类讨论态。一个真正的对话式提问（「帮我看看
+/// 这个方案怎么样」）不该被拦，那会把门禁变成噪音。
+///
+/// 与 [`converge_release`] 的关键区别：那个判长度（长即放行），这个判**语义**——一段
+/// 编造的详细报告可以很长，但只要含完成式断言且本轮零工具证据就会被拦。
+///
+/// 【2026-12-08 code review P2 修复 · 词表收窄】原词表里的「没有问题」「确认无误」
+/// 「查过」在**纯讨论**回答里极其常见（"这个方案没有问题" / "我查过文档"），会把门禁
+/// 变成稳定制造一轮无效往返的噪音源。它们已全部移除或改成带动作完成态的组合词
+/// （「查过并确认」「验证无误」）。宁可漏掉几个漏网形态，也不误伤正常讨论——误伤
+/// 的代价是每个纯讨论轮次都白跑一轮，而漏判的代价只是那一轮少了一道校验。
+fn claims_completion(answer: &str) -> bool {
+    // 数组长度交给编译器推断：手工写死 `[&str; N]` 会在增删词条时静默失配
+    // （首轮就踩了一次，报 E0308）。
+    const MARKERS: &[&str] = &[
+        // 中文完成态
+        "已完成", "已修复", "已验证", "已通过", "已解决", "已实现", "已改好", "已生效",
+        "已全部", "均已", "都已",
+        // 中文动作自述（"我改了/我跑了/我测试了"）——「已X」前缀本身即完成态
+        "已修改", "已更新", "已提交", "已执行", "已运行", "已测试", "已编译", "已构建",
+        // 「跑过/跑完/试过」类完成自述——用户报障的原话形态（"我已经跑过测试了"），
+        // 不补这一组会让最典型的假完成漏网（首轮实测漏判，已由单测钉住）。
+        // 【code review P2】只用「跑过/跑完」这类**执行动作**的完成态；
+        // 「查过」「看过」单独出现太泛（"我查过文档"），已移除。
+        "跑过", "跑完", "试过",
+        // 「验证无误」保留（自带验证语义）；裸的「没有问题」「确认无误」已移除
+        // ——「这个方案没有问题」是纯讨论里的高频句，误伤成本高于漏判收益。
+        "验证无误", "查过并确认", "看过并确认",
+        // 英文完成态（系统提示词已统一英文，模型回复随之转为英文，这一组必须覆盖
+        // 「I fixed / I verified / tests pass」等典型假完成形态）
+        "all pass", "all tests pass", "build success", "exit=0", "exit code 0",
+        "is fixed", "are fixed", "has been fixed", "have been fixed",
+        "is done", "are done", "has been completed", "have been completed",
+        "is verified", "are verified", "has been verified", "have been verified",
+        "is complete", "are complete", "i fixed", "i've fixed", "i verified",
+        "i've verified", "i ran the tests", "i've run the tests", "tests passed",
+        "now works", "working now",
+    ];
+    let lower = answer.to_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// 【2026-12-08】证据门禁注入的校验提示。
+///
+/// 措辞刻意**要求逐项列出证据**（仿 Claude Code 验证子代理的 `Command run` /
+/// `Output observed` / `Result` 三段式），而不是笼统的「请确认」——笼统确认只会让
+/// 模型再写一遍同样的话。同时给出明确出路：本轮如果其实不需要工具（比如纯讨论），
+/// 说明理由即可放行，不会死循环。
+///
+/// 与 `completion_check_prompt` 一样采用「补缺式」而非「重写式」：**严禁复述**已交付
+/// 内容。
+fn evidence_check_prompt(deferred: u32) -> String {
+    format!(
+        "[System Notice: Missing Tool Evidence (Evidence Check)]\n\
+         Your last reply claimed the task was done / fixed / verified, but **no observational tool** \
+         (reading a file, searching, running a command, ...) has been executed **in this run**. \
+         A conclusion from an earlier turn is not evidence for this one — cross-turn history carries no \
+         tool output, so that conclusion may itself be wrong.\n\n\
+         Pick one of the two:\n\
+         1. **Supply the evidence**: actually run tools now to verify your claim, then give the basis \
+         item by item in this three-part form, each item traceable to text in this turn's tool output:\n\
+            - What command you ran / what file you read (Command run)\n\
+            - The real output you observed (Output observed: exit code, test pass count, current file content)\n\
+            - The conclusion you draw from it (Result)\n\
+            Never invent numbers. Any test count, exit code or timing you cite must be verbatim from this turn's tool output.\n\
+         2. **Say so honestly**: if this turn genuinely needs no tools (pure discussion, a conceptual question), \
+         state in one sentence why no verification is needed and end — do not run meaningless tool calls just to pass the check.\n\n\
+         Only supply the evidence or the explanation; do not repeat a summary you already delivered.\
+         (check {deferred}/{MAX_EVIDENCE_DEFERRALS}; afterwards it is treated as an ordinary final answer)"
+    )
+}
+
 /// Completion-check prompt injected when the convergence gate defers an implicit
 /// end (Java `completionCheckPromptFor`, wording kept identical).
 ///
@@ -3315,12 +3505,12 @@ const CONVERGE_RELEASE_ANSWER_CHARS: usize = 400;
 /// 继续做；已完整直接确认结束；有遗漏只补遗漏，严禁复述。
 fn completion_check_prompt(deferred: u32) -> String {
     format!(
-        "【系统提示：任务完成校验 (Completion Check)】\n\
-         你刚才的纯文本回复可能是过渡性意图声明而非最终回答。请核验：\n\
-         1. 若任务清单仍有未完成事项：继续执行它们，不要停止；\n\
-         2. 若上一条回复已是面向用户的完整回答：直接确认结束，不要重复输出已说过的内容；\n\
-         3. 若确有遗漏：只补充遗漏部分（验证结果、遗留事项），严禁复述已交付的总结。\n\
-         （第 {deferred}/{MAX_CONVERGE_DEFERRALS} 次校验，之后将按普通最终回答处理）"
+        "[System Notice: Completion Check]\n\
+         Your last plain-text reply may be a transitional statement of intent rather than a final answer. Verify:\n\
+         1. If the task checklist still has unfinished items: keep executing them, do not stop;\n\
+         2. If the previous reply already was a complete user-facing answer: simply confirm and end, do not repeat what you already said;\n\
+         3. If something really is missing: add only the missing part (verification results, outstanding items), never restate a summary you already delivered.\n\
+         (check {deferred}/{MAX_CONVERGE_DEFERRALS}; afterwards it is treated as an ordinary final answer)"
     )
 }
 
@@ -3335,19 +3525,19 @@ fn completion_check_prompt(deferred: u32) -> String {
 fn loop_detected_prompt(count: u32) -> String {
     if count <= LOOP_REMINDER_THRESHOLDS[0] {
         format!(
-            "【系统提示：检测到潜在循环 (Loop Detected)】\n\
-             系统检测到您已连续 {count} 次执行完全相同的工具调用（参数与结果均未变化），可能存在\"原地打转\"的情况。\n\n\
-             请审视历史 Observation：如果最近的尝试没有带来有效新线索，请更换思路或换个角度切入；不要重复执行已执行过且未产生新信息的操作。\n\
-             若确认任务已全部完成，可给出面向用户的总结作为最终回答；若尚未完成，请继续执行未完成事项。"
+            "[System Notice: Loop Detected]\n\
+             The system detected that you have made the exact same tool call {count} times in a row (arguments and results unchanged), which suggests going in circles.\n\n\
+             Review your recent observations: if the latest attempts produced no new leads, switch approach or attack from another angle; do not repeat an operation you already ran that produced no new information.\n\
+             If the task really is fully complete, you may give the user-facing summary as the final answer; otherwise keep executing what remains."
         )
     } else {
         format!(
-            "【系统提示：检测到潜在循环 (Loop Detected)】\n\
-             您已连续 {count} 次执行完全相同的工具调用（参数与结果均未变化）。重复同一调用不会产生新信息。\n\n\
-             请不要再以完全相同的参数调用该工具。请执行以下步骤：\n\
-             1. **有效性评估**：当前策略已失效，必须更换思路或换个角度切入（换工具、换参数、换排查方向）。\n\
-             2. **阻塞上报**：若客观限制导致无法推进，请向用户说明卡点与已排除的方向，请求协助。\n\
-             3. **任务完成校验**：若确认任务已全部完成，可给出面向用户的总结作为最终回答；若尚未完成，请继续执行未完成事项。"
+            "[System Notice: Loop Detected]\n\
+             You have made the exact same tool call {count} times in a row (arguments and results unchanged). Repeating the same call produces no new information.\n\n\
+             Do not call that tool again with identical arguments. Follow these steps:\n\
+             1. **Effectiveness review**: the current strategy has failed; you must switch approach or attack from another angle (different tool, different arguments, different investigation direction).\n\
+             2. **Report the blocker**: if an objective limitation prevents progress, tell the user where you are stuck and which directions you have ruled out, and ask for help.\n\
+             3. **Completion check**: if the task really is fully complete, you may give the user-facing summary as the final answer; otherwise keep executing what remains."
         )
     }
 }
@@ -3441,12 +3631,12 @@ fn queued_message_text(item: &crate::queue::QueuedMessage) -> String {
     let mut text = item.content.clone();
     if !item.image_paths.is_empty() {
         text.push_str(&format!(
-            "\n[用户附带图片: {}]",
+            "\n[user attached image: {}]",
             item.image_paths.join(", ")
         ));
     }
     if !item.file_paths.is_empty() {
-        text.push_str(&format!("\n[用户附带文件: {}]", item.file_paths.join(", ")));
+        text.push_str(&format!("\n[user attached file: {}]", item.file_paths.join(", ")));
     }
     text
 }
@@ -3855,7 +4045,7 @@ mod tests {
         );
         // Layer 3: a genuinely empty list is an explicit, honest state.
         assert!(crate::react::prompt::tool_roster_prompt(None).is_empty());
-        assert!(crate::react::prompt::NO_TOOLS_NOTICE.contains("无可用工具"));
+        assert!(crate::react::prompt::NO_TOOLS_NOTICE.contains("no tools are available"));
     }
 
     /// Source pin: the guard must be wired into `run_inner`, not left as an
@@ -4200,7 +4390,7 @@ mod tests {
         let last = &msgs[3];
         assert_eq!(last.role, Role::Tool);
         assert_eq!(last.tool_call_id.as_deref(), Some("c1"));
-        assert!(last.content_text().contains("未执行完成"));
+        assert!(last.content_text().contains("did not finish because the task was interrupted"));
     }
 
     #[test]
@@ -4319,14 +4509,14 @@ mod tests {
         // with 0/10 TODOs done. The reminder may only suggest a different angle.
         let p = loop_detected_prompt(3);
         assert!(p.contains("Loop Detected"));
-        assert!(p.contains("更换思路"));
+        assert!(p.contains("switch approach"));
         assert!(
-            !p.contains("直接输出 Final Answer"),
+            !p.contains("output your Final Answer"),
             "must not force convergence"
         );
         // It must still offer both exits, so a genuinely finished task can end.
-        assert!(p.contains("若确认任务已全部完成"));
-        assert!(p.contains("若尚未完成"));
+        assert!(p.contains("If the task really is fully complete"));
+        assert!(p.contains("otherwise keep executing"));
     }
 
     #[test]
@@ -4336,24 +4526,24 @@ mod tests {
         let p = completion_check_prompt(1);
         assert!(p.contains("Completion Check"));
         assert!(
-            p.contains("继续执行它们，不要停止"),
+            p.contains("keep executing them, do not stop"),
             "must allow continuing"
         );
         assert!(
-            p.contains("直接确认结束，不要重复输出已说过的内容"),
+            p.contains("simply confirm and end, do not repeat"),
             "must allow ending without repeating"
         );
-        assert!(p.contains("只补充遗漏部分"), "must allow gap-filling only");
+        assert!(p.contains("add only the missing part"), "must allow gap-filling only");
         assert!(
-            p.contains("严禁复述已交付的总结"),
+            p.contains("never restate a summary you already delivered"),
             "must forbid re-summarising"
         );
         assert!(
-            !p.contains("完整总结报告"),
-            "旧「重新输出完整总结」文案必须消失"
+            !p.contains("full summary report"),
+            "the old re-output-the-full-summary wording must be gone"
         );
         assert!(p.contains("1/2"), "must show the deferral counter");
-        assert!(!p.contains("直接输出 Final Answer"));
+        assert!(!p.contains("output your Final Answer"));
     }
 
     // ─── 契约 §2.1：收敛门禁放行判据 ─────────────────────────────────────────
@@ -4417,9 +4607,218 @@ mod tests {
     fn rethink_prompt_carries_the_turn_number() {
         let p = rethink_prompt(17);
         assert!(p.contains("Self-Reflection"));
-        assert!(p.contains("第 17 回合"));
-        assert!(p.contains("核心目标检查"));
-        assert!(p.contains("强制收敛"));
+        assert!(p.contains("turn 17"));
+        assert!(p.contains("Core goal check"));
+        assert!(p.contains("Forced convergence"));
+    }
+
+    // ─── 【2026-12-08】证据门禁：专治「多轮之后零工具却宣称完成」 ────────────────
+
+    /// 完成式断言能被识别，非完成态措辞不被误伤（宁可漏判不可误伤）。
+    #[test]
+    fn claims_completion_detects_done_assertions_only() {
+        // 典型假完成：零工具却宣称已验证
+        assert!(claims_completion("已修复：5 探针 123/123 PASS"));
+        assert!(claims_completion("所有测试已通过，mvn EXIT=0"));
+        assert!(claims_completion("我已经跑过测试了，没有问题"));
+        assert!(claims_completion("All tests pass"));
+        assert!(claims_completion("build success, exit code 0"));
+        // 讨论态 / 提问态 / 计划态 —— 绝不能被拦，否则门禁变成噪音
+        assert!(!claims_completion("帮我看看这个方案怎么样"));
+        assert!(!claims_completion("我建议先改这里，然后重新测试"));
+        assert!(!claims_completion("这个函数的作用是解析配置"));
+        assert!(!claims_completion("接下来我会去执行测试"));
+        // 【code review P2】纯讨论里的高频句：原词表含「没有问题」「确认无误」「查过」，
+        // 会让每个正常讨论轮次白跑一轮无效往返。收窄后必须放行。
+        assert!(!claims_completion("这个方案没有问题，结构清晰"));
+        assert!(!claims_completion("我查过官方文档，这个 API 是这样用的"));
+        assert!(!claims_completion("读下来确认无误，可以按这个思路走"));
+        // 但自带验证语义的组合词仍然要拦
+        assert!(claims_completion("我查过并确认过，输出与预期一致"));
+        assert!(claims_completion("本地验证无误"));
+    }
+
+    /// 门禁只拦一次：每多拦一次就是多逼模型重写一遍总结，那正是「总结输出两遍」
+    /// 的历史成因。
+    #[test]
+    fn evidence_gate_is_bounded_to_one_deferral() {
+        assert_eq!(MAX_EVIDENCE_DEFERRALS, 1);
+    }
+
+    /// 生命周期/记账类工具绝不能算证据——否则模型只需先 todowrite 再宣称完成
+    /// 就能骗过门禁（`evidence_calls` 会变成 1）。
+    #[test]
+    fn lifecycle_tools_never_count_as_evidence() {
+        for name in ["complete_task", "ask_user", "todowrite", "todoread", "recall_history"] {
+            assert!(
+                NON_EVIDENCE_TOOLS.contains(&name),
+                "{name} 必须被排除在证据之外"
+            );
+        }
+        // 反向：真正的观测类工具不能被误排除
+        for name in ["read", "grep", "bash", "edit", "write", "glob"] {
+            assert!(
+                !NON_EVIDENCE_TOOLS.contains(&name),
+                "{name} 是观测/变更类工具，必须算证据"
+            );
+        }
+    }
+
+    /// 校验提示必须**要求逐项给证据**并给出明确出路（不需要工具时说明理由即可），
+    /// 且严禁复述——这三点任一缺失都会让门禁退化成「逼模型再写一遍」。
+    #[test]
+    fn evidence_check_prompt_demands_evidence_and_offers_an_exit() {
+        let p = evidence_check_prompt(1);
+        assert!(p.contains("Command run"), "必须要求三段式证据");
+        assert!(p.contains("Output observed"));
+        assert!(p.contains("Result"));
+        assert!(p.contains("Never invent numbers"), "must forbid inventing numbers");
+        assert!(p.contains("Say so honestly"), "must offer the no-tools exit");
+        assert!(p.contains("do not repeat a summary you already delivered"), "must forbid restating delivered content");
+    }
+
+    /// 源码级守护：门禁分支必须真的接上判据（本仓库踩过纯函数全绿但调用点漏接的坑）。
+    #[test]
+    fn evidence_gate_call_site_is_wired() {
+        let src = include_str!("mod.rs");
+        let norm: String = src.split_whitespace().collect();
+        assert!(
+            norm.contains("evidence_calls==0&&evidence_deferred<MAX_EVIDENCE_DEFERRALS&&claims_completion(&answer)"),
+            "证据门禁必须同时判定「本轮零工具证据」与「回答含完成式断言」"
+        );
+        assert!(
+            norm.contains("evidence_check_prompt(evidence_deferred)"),
+            "门禁必须注入证据校验提示"
+        );
+        // 回答必须先入史，否则校验提示紧跟上一条 user 消息，模型看不到自己说了什么。
+        assert!(
+            norm.contains("messages.push(ChatMessage::assistant(answer.clone()));messages.push(ChatMessage::user(evidence_check_prompt"),
+            "被拦的回答必须先入史再注入校验"
+        );
+    }
+
+    /// 工具轨迹必须排除生命周期类工具，且空轨迹要能落盘（空 = 本轮一个工具都没跑，
+    /// 恰恰是下一轮最该知道的事实）。
+    #[test]
+    fn tool_trace_excludes_lifecycle_tools() {
+        use crate::llm::{ChatMessage, FunctionCall, Role, ToolCall};
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            call_type: "function".into(),
+            function: FunctionCall { name: name.into(), arguments: "{}".into() },
+        };
+        // todowrite 不算证据
+        let mut msgs = vec![ChatMessage {
+            role: Role::Assistant,
+            content: None,
+            tool_calls: Some(vec![call("c1", "todowrite")]),
+            tool_call_id: None,
+            name: None,
+        }];
+        assert!(
+            crate::session::build_tool_trace(&msgs).is_empty(),
+            "todowrite 不构成跨轮工具证据"
+        );
+        // read 算证据
+        msgs.push(ChatMessage {
+            role: Role::Assistant,
+            content: None,
+            tool_calls: Some(vec![call("c2", "read")]),
+            tool_call_id: None,
+            name: None,
+        });
+        let trace = crate::session::build_tool_trace(&msgs);
+        assert_eq!(trace.len(), 1, "read 必须进入轨迹");
+        assert_eq!(trace[0]["tool"], "read");
+        // 空消息 → 空轨迹（调用方仍要落盘，重建端渲染成「本轮未执行任何工具」）
+        assert!(crate::session::build_tool_trace(&[]).is_empty());
+    }
+
+    /// 【2026-12-08 code review P2】轨迹的成功/失败判定必须认 bash 的**真实**输出格式。
+    ///
+    /// 旧判据是 `contains("[exit_code=1]")`，而 bash 写的是 `[exit code: N]`（带空格、
+    /// 冒号）——那个串永远匹配不到，于是任何非零退出码都被记成「成功」，注入给下一轮
+    /// 模型的证据方向是反的（比不注入更糟）。
+    #[test]
+    fn tool_trace_failure_detection_matches_real_bash_output() {
+        use crate::llm::{ChatMessage, FunctionCall, Role, ToolCall};
+        let trace_of = |result: &str| {
+            let call = ToolCall {
+                id: "c1".into(),
+                call_type: "function".into(),
+                function: FunctionCall { name: "bash".into(), arguments: "{}".into() },
+            };
+            crate::session::build_tool_trace(&[
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: Some(vec![call]),
+                    tool_call_id: None,
+                    name: None,
+                },
+                ChatMessage::tool_result("c1", result),
+            ])
+        };
+
+        // 真实 bash 格式（tools/builtin/mod.rs format_output）。
+        for code in [1, 2, 127, 130] {
+            let t = trace_of(&format!("npm test\nFAILED\n[exit code: {code}]"));
+            assert_eq!(
+                t[0]["ok"], false,
+                "退出码 {code} 必须记为失败（真实格式 [exit code: N]，旧判据只认不存在的 [exit_code=1]）"
+            );
+        }
+        let t = trace_of("BUILD SUCCESS\n[exit code: 0]");
+        assert_eq!(t[0]["ok"], true, "退出码 0 必须记为成功");
+        // 没有退出码的非 bash 工具：只认最稳的错误前缀，不做全量猜测。
+        assert_eq!(trace_of("operation failed: disk full")[0]["ok"], false);
+        assert_eq!(trace_of("文件内容……")[0]["ok"], true);
+    }
+
+    /// 【2026-12-08 code review P2】摘要必须取**尾部**（结论所在），不是头部。
+    #[test]
+    fn tool_trace_summary_keeps_the_tail_verdict() {
+        let noise = "下载依赖…\n".repeat(200);
+        let text = format!("{noise}Tests run: 298, Failures: 0\nBUILD SUCCESS\n[exit code: 0]");
+        let summary = crate::session::tool_result_tail_summary(&text, 200);
+        assert!(
+            summary.contains("[exit code: 0]") && summary.contains("BUILD SUCCESS"),
+            "尾部结论必须保留在摘要里: {summary}"
+        );
+        // 变异护栏：旧实现取头部 200 字符，结论整段丢失。
+        let head_only: String = text.replace('\n', " ").chars().take(200).collect();
+        assert!(
+            !head_only.contains("[exit code: 0]"),
+            "对照前提：头部 200 字符里没有结论（否则这条护栏测不出差异）"
+        );
+        assert!(
+            !summary.starts_with(&head_only),
+            "摘要不得退化为头部截断（那正是旧实现：模型看到一墙日志、看不到退出码）"
+        );
+        // 短输出原样返回，不加省略号。
+        assert_eq!(crate::session::tool_result_tail_summary("ok", 200), "ok");
+    }
+
+    /// 【2026-12-08 code review P1】证据门禁必须同时接在 complete_task 直通 END 上。
+    ///
+    /// 旧实现只在纯文本 END 分支里判，而 complete_task 走批末早退、连门禁都跳过了；
+    /// 提示词恰恰推荐 complete_task，于是最典型的假完成形态一个都拦不住。
+    #[test]
+    fn evidence_gate_covers_the_complete_task_path() {
+        let src = include_str!("mod.rs");
+        let norm: String = src.split_whitespace().collect();
+        assert!(
+            norm.contains("evidence_calls==0&&evidence_deferred<MAX_EVIDENCE_DEFERRALS&&claims_completion(&summary)"),
+            "complete_task 直通 END 必须同样过证据门禁（判据同纯文本分支）"
+        );
+        assert!(
+            norm.contains("evidence_gate_deferred_complete_task"),
+            "被拦时必须留下可核查的日志"
+        );
+        assert!(
+            norm.contains("messages.push(ChatMessage::assistant(summary.clone()));messages.push(ChatMessage::user(evidence_check_prompt"),
+            "被拦的 summary 必须先入史再注入校验（否则模型看不到自己刚交付了什么）"
+        );
     }
 
     #[test]
@@ -5385,14 +5784,14 @@ mod tests {
     #[test]
     fn empty_response_prompt_offers_both_exits_and_counts() {
         let p = empty_response_prompt(12, 2);
-        assert!(p.contains("空响应"));
+        assert!(p.contains("empty response"));
         assert!(p.contains("2/3"), "must show the retry counter");
         assert!(
-            p.contains("回溯任务目标"),
+            p.contains("Re-check the goal"),
             "reflection body (Java :712-719)"
         );
         assert!(
-            p.contains("工具调用"),
+            p.contains("a tool call"),
             "must ask for an action OR an answer"
         );
     }
@@ -7227,7 +7626,7 @@ mod tests {
             req.len()
         );
         assert!(
-            req_text.contains("压缩聚焦"),
+            req_text.contains("Compact Focus"),
             "the focus turn must be labelled as a directive in the request body"
         );
     }
@@ -7515,7 +7914,7 @@ mod tests {
     }
 
     /// 契约 §4.2：complete_task 成功 → summary 作为 final_answer 直通 END，
-    /// 发 text+trace+done，StopReason::Completed，且无 complete_task 工具卡。
+    /// 发 text_replace+trace+done，StopReason::Completed，且无 complete_task 工具卡。
     #[tokio::test]
     async fn complete_task_success_streams_summary_and_ends() {
         let summary = "## 完成\n改动已落地，测试全绿。";
@@ -7531,12 +7930,21 @@ mod tests {
         let (result, frames) = run_complete_task_scenario(vec![resp], "ct-direct").await;
         assert_eq!(result.stop_reason, StopReason::Completed);
         assert_eq!(result.final_answer, summary);
-        // text 帧整段呈现 summary（不逐 token）。
+        // summary 整段由一个 text_replace 帧交付（不是逐 token 的 text delta）。
         assert!(
             frames
                 .iter()
-                .any(|f| f.frame_type == "text" && f.text.as_deref() == Some(summary)),
-            "summary must be delivered as one text frame: {:?}",
+                .any(|f| f.frame_type == "text_replace" && f.text.as_deref() == Some(summary)),
+            "summary must be delivered as one text_replace frame: {:?}",
+            frames
+                .iter()
+                .map(|f| f.frame_type.as_str())
+                .collect::<Vec<_>>()
+        );
+        // 收尾段不得再补发 text delta：那正是「总结输出两遍」的成因。
+        assert!(
+            !frames.iter().any(|f| f.frame_type == "text"),
+            "the wrap-up must not append a text delta on top of the replace: {:?}",
             frames
                 .iter()
                 .map(|f| f.frame_type.as_str())
@@ -7642,12 +8050,13 @@ mod tests {
         );
     }
 
-    /// 自审修复 D2（契约 §4.2「若 summary 未曾流式输出」）：模型先把总结作为
-    /// 正文流式输出、再调 complete_task 提交同一段文字 → 不得整段补发第二份。
+    /// 【2026-12-08 根治】模型先把总结作为正文流式输出、再调 complete_task 提交
+    /// 同一段文字 → 收尾段必须发**一个** text_replace 替换它，绝不再整段补发第二份
+    /// text delta（那正是用户看到「总结输出两遍」的真因）。
     #[tokio::test]
     async fn complete_task_summary_identical_to_streamed_text_is_not_resent() {
         let summary = "## 完成\n改动已落地，测试全绿。";
-        // 正文先逐段流式输出同一段总结（含首尾空白差异，判重按 trim 口径）
+        // 正文先逐段流式输出同一段总结（含首尾空白差异）
         let text_delta = |t: &str| {
             format!(
                 "data: {}\n\n",
@@ -7668,7 +8077,16 @@ mod tests {
         let (result, frames) = run_complete_task_scenario(vec![resp], "ct-dup").await;
         assert_eq!(result.stop_reason, StopReason::Completed);
         assert_eq!(result.final_answer, summary);
-        // 整段 summary 的 text 帧不得出现（正文已逐 token 流式交付）。
+        // 收尾段只允许一个 text_replace 携带 summary。
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f.frame_type == "text_replace" && f.text.as_deref() == Some(summary))
+                .count(),
+            1,
+            "exactly one text_replace must carry the summary"
+        );
+        // 整段 summary 绝不能再作为 text delta 出现（正文已逐 token 流式交付）。
         assert!(
             !frames
                 .iter()
@@ -7678,8 +8096,9 @@ mod tests {
         assert!(frames.iter().any(|f| f.frame_type == "done"));
     }
 
-    /// 自审修复 D2（对照）：summary 与已流式正文不同（扩写）→ 仍整段补发，
-    /// 宁可多一段也不丢模型钦定的最终交付。
+    /// 【2026-12-08 根治 · 对照】summary 与已流式正文不同（扩写）→ 仍然只发一个
+    /// text_replace，**不得**再补发 text delta：前端就地替换那最后一段，用户看到
+    /// 的是一份（模型钦定的那份），而不是「正文 + 扩写版」两份。
     #[tokio::test]
     async fn complete_task_summary_different_from_streamed_text_is_emitted() {
         let streamed = "改完了。";
@@ -7702,8 +8121,44 @@ mod tests {
         assert!(
             frames
                 .iter()
+                .any(|f| f.frame_type == "text_replace" && f.text.as_deref() == Some(summary)),
+            "an extended summary must be delivered as text_replace"
+        );
+        assert!(
+            !frames
+                .iter()
                 .any(|f| f.frame_type == "text" && f.text.as_deref() == Some(summary)),
-            "a summary that extends the streamed text must still be delivered"
+            "the extended summary must replace, not append — a second copy is the bug"
+        );
+    }
+
+    /// 【2026-12-08 根治 · 无正文路径】模型没有流式任何正文就直接 complete_task →
+    /// 仍然发 text_replace；前端找不到可替换的段时按追加处理，等价于旧的补发。
+    /// 内核这一侧不区分两种形态（判据在前端），保证只有一条收尾通道。
+    #[tokio::test]
+    async fn complete_task_without_streamed_text_still_emits_text_replace() {
+        let summary = "## 完成\n没有流式正文。";
+        let resp = format!(
+            "{SSE_HDR}{}{SSE_FINISH_TOOLS}{SSE_DONE}",
+            sse_tool_call(
+                0,
+                "ct-bare",
+                "complete_task",
+                &serde_json::json!({"summary": summary})
+            )
+        );
+        let (result, frames) = run_complete_task_scenario(vec![resp], "ct-bare").await;
+        assert_eq!(result.stop_reason, StopReason::Completed);
+        assert_eq!(result.final_answer, summary);
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_type == "text_replace" && f.text.as_deref() == Some(summary)),
+            "the wrap-up channel must be text_replace even with no streamed prose"
+        );
+        assert!(
+            !frames.iter().any(|f| f.frame_type == "text"),
+            "no text delta at all: there is only one wrap-up channel"
         );
     }
 
@@ -7797,7 +8252,7 @@ mod tests {
                 .messages
                 .iter()
                 .any(|m| m.tool_call_id.as_deref() == Some("ct-x")
-                    && m.content_text().contains("不能同时提交完成")),
+                    && m.content_text().contains("completion cannot be submitted at the same time")),
             "complete_task must get the mutual-exclusion error result"
         );
         // ask_user 的 question 帧照常发。

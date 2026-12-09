@@ -879,6 +879,8 @@ function inferPhaseFromType(type) {
         // 会一直显示「等待响应」并从头累加计时，可后端其实早已开始响应。
         case 'reason_start': return PHASE_THINKING;
         case 'text': return PHASE_TEXT;
+        // 收尾替换帧承载的是正文本身（不是元数据），相位与 text 同。
+        case 'text_replace': return PHASE_TEXT;
         case 'action_start': return PHASE_TOOL;
         // 骨架帧：模型已确定函数名 / 参数正在生成，语义就是「已进入工具相位」。
         // 归入 PHASE_TOOL 后底部指示器自动让位（showPhaseIndicator 对 PHASE_TOOL 短路）——
@@ -1147,6 +1149,22 @@ function onWebChunk(sess, chunk) {
                     appendContentChunk(sess, chunk.text, true);
                 }
                 break;
+            case 'text_replace':
+                /* 【2026-12-08 根治「总结输出两遍」】complete_task 收尾帧：把本轮已渲染的
+                   最后一段正文【就地替换】成内核下发的权威最终回答。
+                   · 命中已有正文段 → 替换（位置不变，只剩一份）；
+                   · 气泡里没有可替换的段（模型没流式正文就提交）→ 退回 appendContentChunk，
+                     等价于旧的「补发」，绝不丢交付。
+                   收敛动作与 'text' 分支同口径（思考块/待定工具/重试提示都要收），否则
+                   替换后的正文会被一个仍开着的思考块压在下面。 */
+                finishThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess);
+                var replaced = false;
+                if (typeof replaceLastTextSegment === 'function') {
+                    try { replaced = replaceLastTextSegment(sess, chunk.text); }
+                    catch (e) { reportStreamPipelineError('replaceLastTextSegment', e, chunk); }
+                }
+                if (!replaced) appendContentChunk(sess, chunk.text, true);
+                break;
             case 'action_end': finishThinkingBlock(sess); clearRetryChunk(sess);
                 var endOwnerState = resolveAgentState(sess, chunk.args);
                 if (endOwnerState) { finishAgentThinkingBlock(sess, endOwnerState); }
@@ -1222,8 +1240,8 @@ function onWebChunk(sess, chunk) {
         if (!isBgAgentFrame && !isStaleAgentFrame(sess, chunk.args)) {
             finishThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess);
         }
-        /* 后台子代理进面板：建卡之后（appendAgentBadge 会把 invocationId 写进 data-bg-key 并
-           bindCard），面板按 invocationId 建/收行；非后台帧由面板自行忽略。 */
+        /* 后台子代理进右栏「后台任务」分区：分区自己按 invocationId 建/收行（建卡只留
+           data-bg-key 供排查）；非后台帧由分区自行忽略。 */
         appendAgentBadge(sess, chunk, chunk.type === 'agent_start');
         if (window.GourdBgTasks && window.GourdBgTasks.onFrame) window.GourdBgTasks.onFrame(sess, chunk);
         break;
@@ -1720,7 +1738,7 @@ function finishStream(sess, opts) {
                 && typeof isDetachedRenderTarget === 'function' && !isDetachedRenderTarget(sess)) {
             var hasRealContent = liveFoldRow.querySelector(
                 '.md-content, .thinking-block, .tool-card, .agent-card, .chunk-error, .chunk-retry,'
-                + ' .qa-record, .msg-trace, .context-compacted-divider, .fch-host, .msg-run-changes-card, .bg-task-panel');
+                + ' .qa-record, .msg-trace, .context-compacted-divider, .fch-host, .msg-run-changes-card');
             /* 初始 .md-content 空壳此时已被 purgeEmptyMdBlocks 清掉；若仍留（含 data-md-raw 的
                复制源豁免）也算有内容，不会误删。 */
             if (!hasRealContent) $(liveFoldRow).remove();

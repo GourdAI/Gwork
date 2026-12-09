@@ -189,13 +189,13 @@ pub async fn discard(owner: &str) {
 /// 两个动作，模型上一轮已如实交代过后台任务时仍会再写一遍相同内容。
 pub fn background_gate_prompt(deferred: u32, running_count: usize) -> String {
     format!(
-        "【系统提示：后台任务收尾校验 (Background Task Gate)】\n\
-         检测到您准备结束回合，但本会话仍有 {} 个运行中的后台任务（bash 后台命令或后台子代理）。\n\
-         回合一旦结束就没有执行体能消费它们的完成通知，「结束后会自动收到通知并继续」这类承诺无法兑现。请二选一：\n\
-         1. **当场核实**：用 bash_output / await_tasks 查询后台任务状态与结果，拿到结论后再决定是否结束；\n\
-         2. **如实交代后结束**：在最终回答中明确告知用户哪些后台任务仍在运行、用户下一步应如何让你继续（如发送「继续」），不得暗示你会自动跟进。\n\
-         若上一条回复已完整交代上述情况，直接结束即可，不要重复输出相同内容。\n\
-         （第 {}/{} 次校验，之后将按普通最终回答处理）",
+        "[System Notice: Background Task Gate]\n\
+         You are about to end the turn, but this session still has {} running background task(s) (background bash commands or background sub-agents).\n\
+         Once the turn ends there is no executor left to consume their completion notices, so promises like \"you will be notified automatically and I will continue\" cannot be honoured. Pick one of the two:\n\
+         1. **Verify now**: use bash_output / await_tasks to query the status and result of the background tasks, and decide whether to end only after you have a conclusion;\n\
+         2. **Account honestly, then end**: state clearly in the final answer which background tasks are still running and what the user should do next to let you continue (for example send \"continue\"); never imply that you will follow up automatically.\n\
+         If your previous reply already covered all of the above, just end — do not output the same content again.\n\
+         (check {}/{}; afterwards it is treated as an ordinary final answer)",
         running_count, deferred, MAX_BG_GATE_DEFERRALS
     )
 }
@@ -205,11 +205,11 @@ pub fn background_gate_prompt(deferred: u32, running_count: usize) -> String {
 pub fn render_bash_notice(session_id: &str, command: &str, exit_code: i32, tail: &str) -> String {
     let status = if exit_code == -1 { "unknown" } else { "finished" };
     let mut s = format!(
-        "[后台任务完成] session_id={} status={} exit_code={}\ncommand: {}\n",
+        "[background task finished] session_id={} status={} exit_code={}\ncommand: {}\n",
         session_id, status, exit_code, command
     );
     if tail.is_empty() {
-        s.push_str("(无输出)\n");
+        s.push_str("(no output)\n");
     } else {
         s.push_str("tail output:\n");
         s.push_str(tail);
@@ -217,7 +217,7 @@ pub fn render_bash_notice(session_id: &str, command: &str, exit_code: i32, tail:
             s.push('\n');
         }
     }
-    s.push_str("如需完整输出，可用 bash_output 查询该 session_id。");
+    s.push_str("For the full output, query that session_id with bash_output.");
     s
 }
 
@@ -232,7 +232,7 @@ pub fn render_subagent_notice(
     summary: &str,
 ) -> String {
     let mut s = format!(
-        "[后台子代理完成] token={}{} agent_name={} status={}\n",
+        "[background sub-agent finished] token={}{} agent_name={} status={}\n",
         token,
         index.map(|i| format!(" index={}", i)).unwrap_or_default(),
         agent_name,
@@ -242,7 +242,7 @@ pub fn render_subagent_notice(
         s.push_str(&format!("description: {}\n", description));
     }
     if summary.is_empty() {
-        s.push_str("(无结果内容)\n");
+        s.push_str("(no result content)\n");
     } else {
         s.push_str("result:\n");
         s.push_str(summary);
@@ -250,7 +250,7 @@ pub fn render_subagent_notice(
             s.push('\n');
         }
     }
-    s.push_str("如需完整结果，可用 await_tasks 传入该 token 收取；无需轮询。");
+    s.push_str("For the full result, pass that token to await_tasks; no polling needed.");
     s
 }
 
@@ -367,13 +367,13 @@ mod tests {
     #[test]
     fn gate_prompt_offers_both_exits_and_counts() {
         let p = background_gate_prompt(1, 2);
-        assert!(p.contains("2 个运行中的后台任务"));
-        assert!(p.contains("当场核实"));
-        assert!(p.contains("如实交代后结束"));
+        assert!(p.contains("2 running background task(s)"));
+        assert!(p.contains("Verify now"));
+        assert!(p.contains("Account honestly, then end"));
         assert!(p.contains("1/2"), "must show the deferral counter");
         // 契约 §2.3：两出路后的去重行必须逐字存在。
         assert!(
-            p.contains("若上一条回复已完整交代上述情况，直接结束即可，不要重复输出相同内容。"),
+            p.contains("If your previous reply already covered all of the above, just end"),
             "§2.3 anti-repeat line missing: {}",
             p
         );

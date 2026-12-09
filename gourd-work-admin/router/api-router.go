@@ -188,6 +188,9 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			gworkRoute.GET("/devices", controller.GetGworkDevices)
 			gworkRoute.DELETE("/devices/:deviceId", controller.DeleteGworkDevice)
+			// PROTOCOL-V2-P2P §2.8: short-lived TURN credentials for the
+			// WebRTC data channel. Session-only like the rest of /api/gwork.
+			gworkRoute.GET("/turn-credentials", controller.GetGworkTurnCredentials)
 		}
 		gworkWsRoute := apiRouter.Group("/gwork")
 		{

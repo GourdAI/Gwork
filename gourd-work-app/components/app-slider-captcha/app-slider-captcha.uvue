@@ -1,4 +1,4 @@
-<template>
+﻿<template>
 	<!-- 拼图滑块人机校验弹层：遮罩/卡片交给 rice-dialog，内容为原生 image 轨道 + 触摸拖动 -->
 	<rice-dialog :show="popupShow" width="320px" :title="t('gwork.captchaTitle')" :close-on-click-overlay="false"
 		:show-cancel-button="true" :confirm-button-text="t('gwork.captchaRefresh')" :cancel-button-text="t('gwork.captchaCancel')"
@@ -24,7 +24,7 @@
 </template>
 
 <script setup lang="ts">
-	import { computed, getCurrentInstance, onUnmounted, ref, watch } from 'vue'
+	import { computed, onUnmounted, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
 	import { i18n } from '@/locale/i18n.ts'
 	import { useDelayedPopup } from '@/hooks/useDelayedPopup'
@@ -50,12 +50,18 @@
 	// 关闭动画期内重开会撞 rice-dialog 内部竞态，经 useDelayedPopup 延迟拉起
 	const { popupShow } = useDelayedPopup((): boolean => props.visible, 300)
 
-	const instance = getCurrentInstance()
 	const masterImage: Ref<string> = ref<string>('')
 	const tileImage: Ref<string> = ref<string>('')
 	const challengeId: Ref<string> = ref<string>('')
 	const failed: Ref<boolean> = ref<boolean>(false)
 	const working: Ref<boolean> = ref<boolean>(false)
+	/* 【P0 修复·触摸滑不动】量轨道的方式必须与全工程其它地方一致。
+	   旧实现用 `uni.createSelectorQuery().in(instance).select('#captchaTrack').boundingClientRect().exec(...)`
+	   —— 全工程只有这一处这么写（app-chat:355 / app-chat-bubble:791,801,816 以及 rice-ui 全家
+	   （rice-slider/rate/progress/notice-bar…）一律是 uni.getElementById + getBoundingClientRect()）。
+	   在 uvue(vapor) + rice-dialog 插槽语境下 selectorQuery 的回调要么不回来、要么返回空 rect，
+	   于是 measured 永远停在 false，而 onTouchStart 第一道门禁就是 `!measured → return`，
+	   用户表现就是【触摸完全没反应，滑块纹丝不动】。这里改为同款 getElementById 口径。 */
 
 	/* 【P1 修复·第三处】挑战几何与缩放比【全部必须是 ref】。
 	   tileStyle 是 computed，只追踪响应式依赖。旧实现里 chTileX/chTileY/chTileW/
@@ -113,7 +119,24 @@
 
 	// 每次拉起：取新挑战，量轨道宽算缩放
 	watch((): boolean => props.visible, (shown: boolean): void => {
-		if (!shown) return
+		if (!shown) {
+			/* 【codereview 修复】弹层关闭即作废在途 load() 回包：否则关闭后迟到的
+			   挑战会写图/置 working=false，并在下次拉起前留下脏状态。 */
+			loadRound++
+			/* 【codereview 二轮】verify 在途回包同样要作废：关闭后迟到的成功包会
+			   emit('verified') 把过期 ticket 塞给调用方；迟到的失败包会 load() 让
+			   已关闭的弹层在后台取新挑战。用同一个 loadRound 当「交互代」守卫。 */
+			verifyRound++
+			/* 【codereview 二轮】拖动中被外部关闭（物理返回等）：复位拖动状态。
+			   否则 dragging 悬挂为 true，关闭后到达的 touchend 仍会走提交分支。 */
+			dragging = false
+			/* 【codereview 二轮】在途 measure() 重试链一并作废（与 load() 同口径），
+			   不让旧链在弹层关闭后继续写 measured/scale。 */
+			measureRound++
+			cancelMeasure()
+			measured = false
+			return
+		}
 		/* 新一轮拉起：允许再次发 cancel（上一轮已发过的话） */
 		cancelEmitted = false
 		failed.value = false
@@ -122,15 +145,53 @@
 		load()
 	})
 
+	/* 【codereview 修复】load 轮次守卫：校验失败路径会在 working=true 时立刻 load() 换图；
+	   若此时用户点「取消」，弹层关闭但上一张挑战的在途请求返回后仍会写图、置
+	   working=false —— 新一轮 visible 拉起时旧请求的迟到回包会覆盖新挑战。
+	   loadRound 在每次 load() 递增，回调比对轮次，旧轮回包直接丢弃。
+	   弹层关闭场景：visible→false 时同步作废（弹层不可见时任何回包都不得改状态）。 */
+	let loadRound: number = 0
+	/* 【codereview 二轮】verify 交互代：每次提交校验递增，弹层关闭时同步递增作废。
+	   then/fail 两个回调都必须比对，防止关闭后迟到回包 emit verified / 触发 load()。 */
+	let verifyRound: number = 0
+
+	/* 【codereview 修复】挑战几何合法性：gwork-auth.ts 只校验 id/master_image 非空，
+	   tile_x / tile_y / tile_width / tile_height / width / height 是 Number(x as number)
+	   直转 —— 缺字段/坏数据会得到 NaN 或负值。
+	   （注意：块注释里绝不能出现「星号紧跟斜杠」的字符序列——那会提前闭合注释，
+	   后续文字变成裸代码直接编译报错；本注释上一版就踩了这个坑。）
+	   NaN 会毒进 tileStyle（切片错位不可见）和 onTouchEnd 的 Math.round(offsetX/NaN)
+	   （提交坐标变 NaN）；chWidth 为 0 时 scale=w/0=Infinity。这里整包判非法即按失败
+	   处理（清图 + 红条），用户可换一张，绝不带着坏几何进交互。
+	   注：!(x >= 0) / !(x > 0) 同时拦住 NaN、负值与 0（NaN 参与比较恒 false）。 */
+	function isChallengeValid(ch: GworkCaptchaChallenge): boolean {
+		if (!(ch.width > 0) || !(ch.height > 0)) return false
+		if (!(ch.tile_x >= 0) || !(ch.tile_y >= 0)) return false
+		if (!(ch.tile_width > 0) || !(ch.tile_height > 0)) return false
+		// tile_x + tile_width 不得超出原图（服务端数据异常时不猜、直接按失败处理）
+		if (ch.tile_x + ch.tile_width > ch.width) return false
+		return true
+	}
+
 	function load(): void {
 		working.value = true
 		/* 新一轮挑战：缩放比必须重新测量（轨道可能随上一轮弹层布局变化）。
 		   同时作废上一轮仍在排队的 measure() 链并清掉定时器。 */
+		loadRound++
 		measureRound++
 		cancelMeasure()
 		measured = false
 		measureTries = 0
+		const round: number = loadRound
 		gworkCaptchaChallenge().then((ch: GworkCaptchaChallenge): void => {
+			/* 已被更新的 load() 或弹层关闭取代：丢弃这次回包 */
+			if (round !== loadRound) return
+			/* 【codereview 修复】几何非法防护：坏数据不得进交互（见 isChallengeValid 注释） */
+			if (!isChallengeValid(ch)) {
+				working.value = false
+				failed.value = true
+				return
+			}
 			challengeId.value = ch.id
 			masterImage.value = ch.master_image
 			tileImage.value = ch.tile_image
@@ -138,11 +199,13 @@
 			chTileY.value = ch.tile_y
 			chTileW.value = ch.tile_width
 			chTileH.value = ch.tile_height
-			chWidth.value = ch.width > 0 ? ch.width : 300
+			chWidth.value = ch.width
 			/* 挑战先到、image 后挂时 rect 为 0：先试一次，同时挂 @load 兜底重测 */
 			measure()
 			working.value = false
 		}, (): void => {
+			// 已被更新的 load() 取代：旧轮的失败不回写状态
+			if (round !== loadRound) return
 			working.value = false
 			masterImage.value = ''
 			tileImage.value = ''
@@ -159,33 +222,39 @@
 	// 量轨道实际宽度 → 缩放比（显示像素 / 原图像素）
 	function measure(): void {
 		const round: number = measureRound
-		uni.createSelectorQuery().in(instance).select('#captchaTrack').boundingClientRect().exec((res: any): void => {
-			/* 这一轮已被换图/重新 load() 作废：旧回调不得再写 measured/scale */
-			if (round !== measureRound) return
-			const rect = res != null && res.length > 0 ? res[0] : null
-			const w: number = rect != null ? Number(rect.width) : 0
-			if (w > 0) {
-				scale.value = w / chWidth.value
-				measured = true
-				cancelMeasure()
-				return
-			}
-			/* 【P1 修复】量不到就重试，绝不静默退回 scale=1（那会让提交坐标偏大约 7%）。
-			   【P2 修复】预算耗尽也【不】再写 scale=1 + measured=true：那条兜底等于把
-			   刚修掉的坐标偏差放回来（只是概率降低）。改为保持 measured=false —— 拖动
-			   守卫会继续拒绝响应，用户仍可「换一张」或「取消」，绝不会带着错误的缩放比
-			   去提交。 */
-			if (measureTries < MEASURE_MAX_TRIES) {
-				measureTries++
-				measureTimer = setTimeout((): void => {
-					measureTimer = -1
-					if (round === measureRound) measure()
-				}, MEASURE_RETRY_MS)
-			}
-		})
+		/* 【P2 修复】这一轮已被换图/重新 load() 作废：旧链不得再写 measured/scale。
+		   旧实现靠 selectorQuery 的异步回调天然延迟才需要这行；改成同步 getElementById 后
+		   仍必须保留 —— 否则上一轮排队的定时器链会污染新一轮的缩放比。 */
+		if (round !== measureRound) return
+		const el: UniElement | null = uni.getElementById('captchaTrack')
+		const rect: DOMRect | null = el != null ? el.getBoundingClientRect() : null
+		const w: number = rect != null ? Number(rect.width) : 0
+		if (w > 0) {
+			scale.value = w / chWidth.value
+			measured = true
+			cancelMeasure()
+			return
+		}
+		/* 【P1 修复】量不到就重试，绝不静默退回 scale=1（那会让提交坐标偏大约 7%）。
+		   【P2 修复】预算耗尽也【不】再写 scale.value = 1 + measured=true：那条兜底等于把
+		   刚修掉的坐标偏差放回来（只是概率降低）。改为保持 measured=false —— 拖动
+		   守卫会继续拒绝响应，用户仍可「换一张」或「取消」，绝不会带着错误的缩放比
+		   去提交。 */
+		if (measureTries < MEASURE_MAX_TRIES) {
+			measureTries++
+			cancelMeasure()
+			measureTimer = setTimeout((): void => {
+				measureTimer = -1
+				if (round === measureRound) measure()
+			}, MEASURE_RETRY_MS)
+		}
 	}
 
 	function onTouchStart(e: TouchEvent): void {
+		/* 【P0 修复】上次没量准就先补量一次再决定要不要拒绝 —— 旧实现量不到就永远
+		   measured=false，onTouchStart 第一道门禁直接 return，用户「怎么摸都没反应」。
+		   补量一次能救回绝大多数情况（此时弹层早已布局完成）。 */
+		if (!measured) measure()
 		/* 【P1 修复】缩放比没量准之前一律不响应拖动：此时提交会把显示像素
 		   按 scale=1 换算，坐标系统性偏大约 7%，用户会「拖对齐了却验证失败」。 */
 		if (working.value || settled || !measured || challengeId.value.length === 0) return
@@ -201,6 +270,11 @@
 		const max: number = (chWidth.value - chTileW.value - chTileX.value) * scale.value
 		const next: number = startOffset + (e.touches[0].clientX - startX)
 		offsetX.value = next < 0 ? 0 : (next > max ? max : next)
+		/* 【P0 修复】不 preventDefault 时横滑会被系统手势识别器（返回手势/侧滑导航）抢走，
+		   touchmove 被截断甚至转成 touchcancel，表现为「拖一半就断 / 拖不动」。
+		   rice-ui 所有可拖动组件（rice-slider / rice-color-picker / rice-signature）都在
+		   touchmove 里调 e.preventDefault()，这里必须对齐。 */
+		e.preventDefault()
 	}
 
 	// 松手时位移不足此值（显示像素）不提交校验，直接回弹到起点。
@@ -221,12 +295,18 @@
 		const originY: number = chTileY.value
 		settled = true
 		working.value = true
+		verifyRound++
+		const vRound: number = verifyRound
 		gworkCaptchaVerify(challengeId.value, originX, originY).then((ticket: string): void => {
+			/* 弹层已关闭（取消/物理返回）：迟到成功包不得把过期 ticket 发给调用方 */
+			if (vRound !== verifyRound) return
 			working.value = false
 			/* verified 会让父组件把 visible 置 false，弹层关闭在即：这一轮不可能再有 cancel */
 			cancelEmitted = true
 			emit('verified', ticket)
 		}, (): void => {
+			/* 弹层已关闭：迟到失败包不得在后台 load() 取新挑战 */
+			if (vRound !== verifyRound) return
 			// 失败：挑战已被消费，换一张继续
 			working.value = false
 			failed.value = true
@@ -283,7 +363,7 @@
 	}
 
 	onUnmounted((): void => {
-		/* 排队的 measure() 链持有 instance，卸载后回调会打到已销毁的组件上 */
+		/* 卸载时作废仍在排队的 measure() 重试链（定时器回调不得打到已销毁的组件上） */
 		cancelMeasure()
 	})
 </script>

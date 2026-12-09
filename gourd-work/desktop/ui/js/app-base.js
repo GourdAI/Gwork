@@ -467,6 +467,11 @@ function setActiveSession(sessionId) {
        监控内容等 2-3 秒才刷新」的根因。事件驱动后切会话即刷新（<300ms）。
        同 updateMessageQueueUI 纪律：typeof 守卫（app-task-monitor 晚于本文件装载）。 */
     if (switching && typeof window.refreshTaskMonitor === 'function') window.refreshTaskMonitor();
+    /* 右栏「后台任务」分区归属活动会话：切会话即按新会话任务表重绘（app-bg-tasks 晚于本文件装载，
+       typeof 守卫同纪律）。 */
+    if (switching && window.GourdBgTasks && typeof window.GourdBgTasks.refresh === 'function') {
+        try { window.GourdBgTasks.refresh(); } catch (eBg) { /* 纯展示增强失败静默 */ }
+    }
     // 切换完成后回收较早会话的 DOM 与草稿（当前会话已置为 active，不会被误淘汰）
     evictInactiveSessions();
     pruneSessionDrafts();

@@ -217,82 +217,82 @@ fn dotnet_match(dir: &Path) -> bool {
 // ─── Command text (verbatim from the Java providers) ──────────────────────────
 
 fn cmd_maven_root(b: &mut String) {
-    b.push_str("### 根项目 (Maven)\n- 构建: `mvn clean compile`\n- 全量测试: `mvn test`\n- 单测执行: `mvn test -Dtest=ClassName` (替换为实际类名)\n\n");
+    b.push_str("### Root project (Maven)\n- Build: `mvn clean compile`\n- Full test run: `mvn test`\n- Single test: `mvn test -Dtest=ClassName` (replace with the real class name)\n\n");
 }
 fn cmd_maven_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Maven)\n- 构建: `cd {} && mvn clean compile`\n- 全量测试: `cd {} && mvn test`\n- 单测执行: `cd {} && mvn test -Dtest=ClassName` (替换为实际类名)\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (Maven)\n- Build: `cd {} && mvn clean compile`\n- Full test run: `cd {} && mvn test`\n- Single test: `cd {} && mvn test -Dtest=ClassName` (replace with the real class name)\n\n", m, m, m, m));
 }
 
 fn cmd_gradle_root(b: &mut String) {
-    b.push_str("### 根项目 (Gradle)\n- 构建: `./gradlew build` (或 `gradle build`)\n- 全量测试: `./gradlew test`\n- 单测执行: `./gradlew test --tests \"ClassName\"` (替换为实际类名)\n\n");
+    b.push_str("### Root project (Gradle)\n- Build: `./gradlew build` (or `gradle build`)\n- Full test run: `./gradlew test`\n- Single test: `./gradlew test --tests \"ClassName\"` (replace with the real class name)\n\n");
 }
 fn cmd_gradle_mod(b: &mut String, m: &str) {
     // Gradle addresses sub-projects by `:`-separated path, not a filesystem path.
     let g = m.replace('/', ":");
-    b.push_str(&format!("### 模块 (Module): {} (Gradle)\n- 构建: `./gradlew :{}:build`\n- 全量测试: `./gradlew :{}:test`\n- 单测执行: `./gradlew :{}:test --tests \"ClassName\"`\n\n", m, g, g, g));
+    b.push_str(&format!("### Module: {} (Gradle)\n- Build: `./gradlew :{}:build`\n- Full test run: `./gradlew :{}:test`\n- Single test: `./gradlew :{}:test --tests \"ClassName\"`\n\n", m, g, g, g));
 }
 
 fn cmd_node_root(b: &mut String) {
-    b.push_str("### 根项目 (Node/TS)\n- 安装: `npm install`\n- 构建: `npm run build`\n- 全量测试: `npm test`\n- 单文件测试: `npm test -- path/to/file.test.ts` (替换为实际文件路径)\n\n");
+    b.push_str("### Root project (Node/TS)\n- Install: `npm install`\n- Build: `npm run build`\n- Full test run: `npm test`\n- Single file test: `npm test -- path/to/file.test.ts` (replace with the real file path)\n\n");
 }
 fn cmd_node_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Node/TS)\n- 安装: `cd {} && npm install`\n- 构建: `cd {} && npm run build`\n- 全量测试: `cd {} && npm test`\n- 单文件测试: `cd {} && npm test -- path/to/file.test.ts` (替换为实际文件路径)\n\n", m, m, m, m, m));
+    b.push_str(&format!("### Module: {} (Node/TS)\n- Install: `cd {} && npm install`\n- Build: `cd {} && npm run build`\n- Full test run: `cd {} && npm test`\n- Single file test: `cd {} && npm test -- path/to/file.test.ts` (replace with the real file path)\n\n", m, m, m, m, m));
 }
 
 fn cmd_go_root(b: &mut String) {
-    b.push_str("### 根项目 (Go)\n- 依赖同步: `go mod tidy`\n- 构建: `go build ./...`\n- 全量测试: `go test ./...`\n- 单测执行: `go test -v -run TestName ./...` (替换 TestName 为实际函数名)\n\n");
+    b.push_str("### Root project (Go)\n- Sync dependencies: `go mod tidy`\n- Build: `go build ./...`\n- Full test run: `go test ./...`\n- Single test: `go test -v -run TestName ./...` (replace TestName with the real function name)\n\n");
 }
 fn cmd_go_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Go)\n- 构建: `cd {} && go build`\n- 全量测试: `cd {} && go test ./...`\n- 单测执行: `cd {} && go test -v -run TestName` (替换 TestName 为实际函数名)\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (Go)\n- Build: `cd {} && go build`\n- Full test run: `cd {} && go test ./...`\n- Single test: `cd {} && go test -v -run TestName` (replace TestName with the real function name)\n\n", m, m, m, m));
 }
 
 fn cmd_python_root(b: &mut String) {
-    b.push_str("### 根项目 (Python)\n- 环境: 优先检查并激活 `venv` 或 `.venv`\n- 依赖: `pip install -r requirements.txt` (或使用 poetry/pdm)\n- 全量测试: `pytest` 或 `python -m unittest discover`\n- 单文件测试: `pytest -m path/to/test_file.py` (替换为实际路径)\n\n");
+    b.push_str("### Root project (Python)\n- Environment: check and activate `venv` or `.venv` first\n- Dependencies: `pip install -r requirements.txt` (or use poetry/pdm)\n- Full test run: `pytest` or `python -m unittest discover`\n- Single file test: `pytest -m path/to/test_file.py` (replace with the real path)\n\n");
 }
 fn cmd_python_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Python)\n- 环境: 优先检查并激活 `venv` 或 `.venv`\n- 依赖: `cd {} && pip install -r requirements.txt`\n- 全量测试: `cd {} && pytest`\n- 单文件测试: `cd {} && pytest path/to/test_file.py` (替换为实际路径)\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (Python)\n- Environment: check and activate `venv` or `.venv` first\n- Dependencies: `cd {} && pip install -r requirements.txt`\n- Full test run: `cd {} && pytest`\n- Single file test: `cd {} && pytest path/to/test_file.py` (replace with the real path)\n\n", m, m, m, m));
 }
 
 fn cmd_rust_root(b: &mut String) {
-    b.push_str("### 根项目 (Rust)\n- 构建: `cargo build`\n- 全量测试: `cargo test`\n- 运行: `cargo run`\n- 单项测试: `cargo test -- test_name` (替换为实际模块或函数名)\n\n");
+    b.push_str("### Root project (Rust)\n- Build: `cargo build`\n- Full test run: `cargo test`\n- Run: `cargo run`\n- Single test: `cargo test -- test_name` (replace with the real module or function name)\n\n");
 }
 fn cmd_rust_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Rust)\n- 构建: `cd {} && cargo build`\n- 全量测试: `cd {} && cargo test`\n- 单项测试: `cd {} && cargo test -- test_name` (替换为实际模块或函数名)\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (Rust)\n- Build: `cd {} && cargo build`\n- Full test run: `cd {} && cargo test`\n- Single test: `cd {} && cargo test -- test_name` (replace with the real module or function name)\n\n", m, m, m, m));
 }
 
 fn cmd_cangjie_root(b: &mut String) {
-    b.push_str("### 根项目 (Cangjie)\n- 构建: `cjpm build`\n- 全量测试: `cjpm test`\n- 运行: `cjpm run`\n- 单项测试: `cjpm test --filter <test_case>` (替换为实际测试用例名)\n\n");
+    b.push_str("### Root project (Cangjie)\n- Build: `cjpm build`\n- Full test run: `cjpm test`\n- Run: `cjpm run`\n- Single test: `cjpm test --filter <test_case>` (replace with the real test case name)\n\n");
 }
 fn cmd_cangjie_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Cangjie)\n- 构建: `cd {} && cjpm build`\n- 全量测试: `cd {} && cjpm test`\n- 单项测试: `cd {} && cjpm test --filter <test_case>`\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (Cangjie)\n- Build: `cd {} && cjpm build`\n- Full test run: `cd {} && cjpm test`\n- Single test: `cd {} && cjpm test --filter <test_case>`\n\n", m, m, m, m));
 }
 
 fn cmd_cmake_root(b: &mut String) {
-    b.push_str("### 根项目 (C/C++)\n- 构建: `mkdir -p build && cd build && cmake .. && make`\n- 全量测试: `cd build && ctest`\n- 单项测试: `cd build && ctest -R <test_name_regexp>` (替换为正则过滤)\n\n");
+    b.push_str("### Root project (C/C++)\n- Build: `mkdir -p build && cd build && cmake .. && make`\n- Full test run: `cd build && ctest`\n- Single test: `cd build && ctest -R <test_name_regexp>` (replace with the regex filter)\n\n");
 }
 fn cmd_cmake_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (C/C++)\n- 构建: `cd {} && mkdir -p build && cd build && cmake .. && make`\n- 全量测试: `cd {}/build && ctest`\n- 单项测试: `cd {}/build && ctest -R <test_name_regexp>`\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (C/C++)\n- Build: `cd {} && mkdir -p build && cd build && cmake .. && make`\n- Full test run: `cd {}/build && ctest`\n- Single test: `cd {}/build && ctest -R <test_name_regexp>`\n\n", m, m, m, m));
 }
 
 fn cmd_flutter_root(b: &mut String) {
-    b.push_str("### 根项目 (Flutter/Dart)\n- 依赖: `flutter pub get`\n- 全量测试: `flutter test`\n- 单文件测试: `flutter test path/to/test_file.dart` (替换为实际路径)\n\n");
+    b.push_str("### Root project (Flutter/Dart)\n- Dependencies: `flutter pub get`\n- Full test run: `flutter test`\n- Single file test: `flutter test path/to/test_file.dart` (replace with the real path)\n\n");
 }
 fn cmd_flutter_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (Flutter/Dart)\n- 依赖: `cd {} && flutter pub get`\n- 全量测试: `cd {} && flutter test`\n- 单文件测试: `cd {} && flutter test path/to/test_file.dart`\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (Flutter/Dart)\n- Dependencies: `cd {} && flutter pub get`\n- Full test run: `cd {} && flutter test`\n- Single file test: `cd {} && flutter test path/to/test_file.dart`\n\n", m, m, m, m));
 }
 
 fn cmd_php_root(b: &mut String) {
-    b.push_str("### 根项目 (PHP/Composer)\n- 依赖: `composer install`\n- 全量测试: `./vendor/bin/phpunit`\n- 单文件测试: `./vendor/bin/phpunit path/to/TestFile.php` (替换为实际路径)\n\n");
+    b.push_str("### Root project (PHP/Composer)\n- Dependencies: `composer install`\n- Full test run: `./vendor/bin/phpunit`\n- Single file test: `./vendor/bin/phpunit path/to/TestFile.php` (replace with the real path)\n\n");
 }
 fn cmd_php_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (PHP/Composer)\n- 依赖: `cd {} && composer install`\n- 全量测试: `cd {} && ./vendor/bin/phpunit`\n- 单文件测试: `cd {} && ./vendor/bin/phpunit path/to/TestFile.php`\n\n", m, m, m, m));
+    b.push_str(&format!("### Module: {} (PHP/Composer)\n- Dependencies: `cd {} && composer install`\n- Full test run: `cd {} && ./vendor/bin/phpunit`\n- Single file test: `cd {} && ./vendor/bin/phpunit path/to/TestFile.php`\n\n", m, m, m, m));
 }
 
 fn cmd_dotnet_root(b: &mut String) {
-    b.push_str("### 根项目 (C#/.NET)\n- 还原: `dotnet restore`\n- 构建: `dotnet build`\n- 全量测试: `dotnet test`\n- 单测执行: `dotnet test --filter FullyQualifiedName=Namespace.ClassName` (替换为实际类名)\n\n");
+    b.push_str("### Root project (C#/.NET)\n- Restore: `dotnet restore`\n- Build: `dotnet build`\n- Full test run: `dotnet test`\n- Single test: `dotnet test --filter FullyQualifiedName=Namespace.ClassName` (replace with the real class name)\n\n");
 }
 fn cmd_dotnet_mod(b: &mut String, m: &str) {
-    b.push_str(&format!("### 模块 (Module): {} (C#/.NET)\n- 还原: `cd {} && dotnet restore`\n- 构建: `cd {} && dotnet build`\n- 全量测试: `cd {} && dotnet test`\n- 单测执行: `cd {} && dotnet test --filter FullyQualifiedName=Namespace.ClassName` (替换为实际类名)\n\n", m, m, m, m, m));
+    b.push_str(&format!("### Module: {} (C#/.NET)\n- Restore: `cd {} && dotnet restore`\n- Build: `cd {} && dotnet build`\n- Full test run: `cd {} && dotnet test`\n- Single test: `cd {} && dotnet test --filter FullyQualifiedName=Namespace.ClassName` (replace with the real class name)\n\n", m, m, m, m, m));
 }
 
 /// The provider table, in Java's registration order (`CodeTalent` constructor).
@@ -300,17 +300,17 @@ fn cmd_dotnet_mod(b: &mut String, m: &str) {
 /// several, and the order stacks are listed in the result message.
 fn providers() -> Vec<Provider> {
     vec![
-        Provider { id: "Maven", type_name: "Maven 模块", markers: &["pom.xml"], ignore_folders: &["target"], custom_match: None, detect_version: ver_maven, root_commands: cmd_maven_root, module_commands: cmd_maven_mod },
-        Provider { id: "Gradle", type_name: "Gradle 模块", markers: &["build.gradle", "build.gradle.kts", "settings.gradle"], ignore_folders: &["build", ".gradle"], custom_match: None, detect_version: ver_gradle, root_commands: cmd_gradle_root, module_commands: cmd_gradle_mod },
-        Provider { id: "Node", type_name: "Node 项目", markers: &["package.json"], ignore_folders: &["node_modules"], custom_match: None, detect_version: ver_node, root_commands: cmd_node_root, module_commands: cmd_node_mod },
-        Provider { id: "Go", type_name: "Go 模块", markers: &["go.mod"], ignore_folders: &["vendor"], custom_match: None, detect_version: ver_go, root_commands: cmd_go_root, module_commands: cmd_go_mod },
-        Provider { id: "Python", type_name: "Python 项目", markers: &["requirements.txt", "pyproject.toml", "setup.py"], ignore_folders: &["venv", ".venv", "__pycache__"], custom_match: None, detect_version: ver_python, root_commands: cmd_python_root, module_commands: cmd_python_mod },
-        Provider { id: "Rust", type_name: "Rust 项目", markers: &["Cargo.toml"], ignore_folders: &["target"], custom_match: None, detect_version: ver_rust, root_commands: cmd_rust_root, module_commands: cmd_rust_mod },
-        Provider { id: "Cangjie", type_name: "仓颉项目", markers: &["cjpm.toml"], ignore_folders: &["target", ".cjpm"], custom_match: None, detect_version: ver_cangjie, root_commands: cmd_cangjie_root, module_commands: cmd_cangjie_mod },
-        Provider { id: "CMake", type_name: "C/C++ 项目", markers: &["CMakeLists.txt"], ignore_folders: &["build", "CMakeFiles", ".cmake"], custom_match: None, detect_version: ver_cmake, root_commands: cmd_cmake_root, module_commands: cmd_cmake_mod },
-        Provider { id: "Flutter", type_name: "Flutter 项目", markers: &["pubspec.yaml"], ignore_folders: &[".dart_tool", ".packages", "build"], custom_match: None, detect_version: ver_flutter, root_commands: cmd_flutter_root, module_commands: cmd_flutter_mod },
-        Provider { id: "PHP", type_name: "PHP 项目", markers: &["composer.json"], ignore_folders: &["vendor"], custom_match: None, detect_version: ver_php, root_commands: cmd_php_root, module_commands: cmd_php_mod },
-        Provider { id: "C#/.NET", type_name: "C# 项目", markers: &[], ignore_folders: &["obj", "bin"], custom_match: Some(dotnet_match), detect_version: ver_dotnet, root_commands: cmd_dotnet_root, module_commands: cmd_dotnet_mod },
+        Provider { id: "Maven", type_name: "Maven module", markers: &["pom.xml"], ignore_folders: &["target"], custom_match: None, detect_version: ver_maven, root_commands: cmd_maven_root, module_commands: cmd_maven_mod },
+        Provider { id: "Gradle", type_name: "Gradle module", markers: &["build.gradle", "build.gradle.kts", "settings.gradle"], ignore_folders: &["build", ".gradle"], custom_match: None, detect_version: ver_gradle, root_commands: cmd_gradle_root, module_commands: cmd_gradle_mod },
+        Provider { id: "Node", type_name: "Node project", markers: &["package.json"], ignore_folders: &["node_modules"], custom_match: None, detect_version: ver_node, root_commands: cmd_node_root, module_commands: cmd_node_mod },
+        Provider { id: "Go", type_name: "Go module", markers: &["go.mod"], ignore_folders: &["vendor"], custom_match: None, detect_version: ver_go, root_commands: cmd_go_root, module_commands: cmd_go_mod },
+        Provider { id: "Python", type_name: "Python project", markers: &["requirements.txt", "pyproject.toml", "setup.py"], ignore_folders: &["venv", ".venv", "__pycache__"], custom_match: None, detect_version: ver_python, root_commands: cmd_python_root, module_commands: cmd_python_mod },
+        Provider { id: "Rust", type_name: "Rust project", markers: &["Cargo.toml"], ignore_folders: &["target"], custom_match: None, detect_version: ver_rust, root_commands: cmd_rust_root, module_commands: cmd_rust_mod },
+        Provider { id: "Cangjie", type_name: "Cangjie project", markers: &["cjpm.toml"], ignore_folders: &["target", ".cjpm"], custom_match: None, detect_version: ver_cangjie, root_commands: cmd_cangjie_root, module_commands: cmd_cangjie_mod },
+        Provider { id: "CMake", type_name: "C/C++ project", markers: &["CMakeLists.txt"], ignore_folders: &["build", "CMakeFiles", ".cmake"], custom_match: None, detect_version: ver_cmake, root_commands: cmd_cmake_root, module_commands: cmd_cmake_mod },
+        Provider { id: "Flutter", type_name: "Flutter project", markers: &["pubspec.yaml"], ignore_folders: &[".dart_tool", ".packages", "build"], custom_match: None, detect_version: ver_flutter, root_commands: cmd_flutter_root, module_commands: cmd_flutter_mod },
+        Provider { id: "PHP", type_name: "PHP project", markers: &["composer.json"], ignore_folders: &["vendor"], custom_match: None, detect_version: ver_php, root_commands: cmd_php_root, module_commands: cmd_php_mod },
+        Provider { id: "C#/.NET", type_name: "C# project", markers: &[], ignore_folders: &["obj", "bin"], custom_match: Some(dotnet_match), detect_version: ver_dotnet, root_commands: cmd_dotnet_root, module_commands: cmd_dotnet_mod },
     ]
 }
 
@@ -327,7 +327,7 @@ fn append_versions(buf: &mut String, versions: &[(String, String)]) {
     if versions.is_empty() {
         return;
     }
-    buf.push_str("## 环境版本 (Environment Versions)\n\n> 以下为项目配置文件中**声明**的版本（非本机安装版本），写代码时请对齐该版本的语法特性。\n\n");
+    buf.push_str("## Environment Versions\n\n> These are the versions **declared** in the project configuration files (not the versions installed on this machine); align your code with the syntax features of that version.\n\n");
     for (k, v) in versions {
         buf.push_str(&format!("- {}: {}\n", k, v));
     }
@@ -335,15 +335,15 @@ fn append_versions(buf: &mut String, versions: &[(String, String)]) {
 }
 
 fn append_guidelines(buf: &mut String) {
-    buf.push_str("## 工程规约 (Guidelines)\n\n");
-    buf.push_str("- **读前必改**: 在进行任何修改前，务必完整阅读相关文件内容。\n");
-    buf.push_str("- **原子作业**: 每次仅实现一个功能或修复一个 Bug。\n");
-    buf.push_str("- **验证驱动**: 任务完成前必须运行测试进行验证。\n");
-    buf.push_str("- **路径规范**: 仅使用相对路径（例如：`src/main/java/App.java`，严禁使用 `./src/...`）。\n");
-    buf.push_str("- **风格对齐**: 必须遵循代码库中已有的编码风格和设计模式。\n");
-    buf.push_str("- **版本对齐**: 参考「环境版本」章节声明的版本，不要使用超过该版本的语法特性；若未列出版本，应从配置文件或构建工具复核后再决定。\n");
-    buf.push_str("- **环境感知**: 利用你对各语言默认本地仓库路径（如 Maven、Node）的知识，协助排查依赖问题或进行源码分析。\n");
-    buf.push_str("- **临时文件**: 验证脚本、探测代码、对比截图等一次性文件放到工作区根的 `.tmp/` 目录下（例：`.tmp/probe.js`），用完可以删，**不删也不影响交付**：`.tmp/` 已被版本控制忽略，且不会出现在变更列表里。**严禁**把 `verify_*.js`、`probe_*.js`、`*.log`、临时截图这类文件放到 `src/`、项目根或任何会被提交的位置。若确需保留持久化的中间产物，先征得用户同意并加入忽略清单。\n\n");
+    buf.push_str("## Guidelines\n\n");
+    buf.push_str("- **Read before editing**: read the relevant files in full before making any change.\n");
+    buf.push_str("- **Atomic work**: implement one feature or fix one bug at a time.\n");
+    buf.push_str("- **Verification-driven**: you must run the tests to verify before a task is done.\n");
+    buf.push_str("- **Path convention**: use relative paths only (for example `src/main/java/App.java`; never `./src/...`).\n");
+    buf.push_str("- **Style alignment**: follow the coding style and design patterns already present in the code base.\n");
+    buf.push_str("- **Version alignment**: follow the versions declared in the Environment Versions section and never use syntax features newer than them; if no version is listed, re-check the configuration file or build tool before deciding.\n");
+    buf.push_str("- **Environment awareness**: use what you know about each language's default local repository paths (Maven, Node, ...) to help diagnose dependency problems or analyze source code.\n");
+    buf.push_str("- **Temporary files**: put throwaway files such as verification scripts, probe code and comparison screenshots under `.tmp/` at the workspace root (for example `.tmp/probe.js`); you may delete them afterwards, but **leaving them does not affect delivery**: `.tmp/` is ignored by version control and never shows up in the change list. **Never** put `verify_*.js`, `probe_*.js`, `*.log` or temporary screenshots into `src/`, the project root, or any location that gets committed. If a persistent intermediate artifact really must be kept, ask the user first and add it to the ignore list.\n\n");
 }
 
 /// Bounded (depth ≤ `max_depth`) directory walk from `root`, pruning ignored
@@ -388,7 +388,7 @@ struct ScanResult {
 /// Generate the WORK.md body for `root` (Java `CodeTalent.init`).
 fn scan_project(root: &Path) -> ScanResult {
     let providers = providers();
-    let mut content = String::from("## 构建与测试指令 (Build and Test Commands)\n\n");
+    let mut content = String::from("## Build and Test Commands\n\n");
     let mut stacks: Vec<String> = Vec::new();
     // Insertion-ordered version map (Java uses a LinkedHashMap).
     let mut versions: Vec<(String, String)> = Vec::new();
@@ -429,14 +429,14 @@ fn scan_project(root: &Path) -> ScanResult {
                 }
             } else {
                 if !has_submodules_section {
-                    content.push_str("### 子模块与子项目 (Sub-modules & Sub-projects)\n");
+                    content.push_str("### Sub-modules & Sub-projects\n");
                     has_submodules_section = true;
                 }
                 content.push_str(&format!("- {}: {}", rel, p.type_name));
                 if let Some(v) = ver {
                     content.push_str(&format!("（{}）", v));
                 }
-                content.push_str("。受根项目指令统一控制。\n");
+                content.push_str(". Controlled uniformly by the root project commands.\n");
             }
             break; // one directory claims exactly one primary language
         }
@@ -499,13 +499,13 @@ pub struct CodeTool;
 impl Tool for CodeTool {
     fn name(&self) -> &str { "code" }
     fn description(&self) -> &str {
-        "代码专家：扫描项目、自动识别技术栈，并生成/更新 `.gwork/WORK.md` 工程规约（含各模块的构建与测试指令、声明的语言版本）。在接手一个陌生代码库、需要确认如何构建和测试时调用。"
+        "Code expert: scan the project, detect its tech stack automatically, and generate/update the `.gwork/WORK.md` engineering conventions (build and test commands per module, declared language versions). Call it when taking over an unfamiliar code base and you need to know how to build and test it."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "要扫描的项目根目录（相对工作区或绝对路径）。默认工作区根。"}
+                "path": {"type": "string", "description": "The project root to scan (relative to the workspace or absolute). Defaults to the workspace root."}
             },
             "required": []
         })
@@ -520,7 +520,7 @@ impl Tool for CodeTool {
         };
         let root = root.canonicalize().unwrap_or(root);
         if !root.is_dir() {
-            return ToolOutput::err(format!("目录不存在或不可读：{}", root.display()));
+            return ToolOutput::err(format!("directory does not exist or is not readable: {}", root.display()));
         }
 
         // The walk touches the filesystem; keep it off the async worker. It only
@@ -538,28 +538,28 @@ impl Tool for CodeTool {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 if let Err(e) = std::fs::write(&target, &scan.content) {
-                    return ToolOutput::err(format!("写入 WORK.md 失败：{}", e));
+                    return ToolOutput::err(format!("failed to write WORK.md: {}", e));
                 }
             }
             ensure_git_exclude(&root_for_task, ".gwork/");
             ensure_git_exclude(&root_for_task, ".tmp/");
 
-            let mut msg = String::from(if updated { "已更新" } else { "已验证" });
-            msg.push_str("项目工程规范");
+            let mut msg = String::from(if updated { "Updated" } else { "Verified" });
+            msg.push_str(" the project engineering conventions");
             if scan.stacks.is_empty() {
-                msg.push_str(" (未检测到明确的技术栈)");
+                msg.push_str(" (no clear tech stack detected)");
             } else {
-                msg.push_str(&format!(" (检测到技术栈: {})", scan.stacks.join(", ")));
+                msg.push_str(&format!(" (detected tech stack: {})", scan.stacks.join(", ")));
             }
             if !scan.versions.is_empty() {
-                msg.push_str(&format!(" (环境版本: {})", scan.versions.join(", ")));
+                msg.push_str(&format!(" (environment versions: {})", scan.versions.join(", ")));
             }
-            msg.push_str(&format!("\n规约文件：{}", target.display()));
+            msg.push_str(&format!("\nconventions file: {}", target.display()));
             ToolOutput::ok(msg)
         });
         match handle.await {
             Ok(out) => out,
-            Err(e) => ToolOutput::err(format!("项目扫描失败：{}", e)),
+            Err(e) => ToolOutput::err(format!("project scan failed: {}", e)),
         }
     }
 }
@@ -625,7 +625,7 @@ mod tests {
         s.write("gourdai-java/pom.xml", "<project><properties><java.version>17</java.version></properties></project>");
         let r = scan_project(&s.0);
         assert!(r.stacks.contains(&"gourdai-java(Maven)".to_string()), "{:?}", r.stacks);
-        assert!(r.content.contains("### 模块 (Module): gourdai-java (Maven)"), "{}", r.content);
+        assert!(r.content.contains("### Module: gourdai-java (Maven)"), "{}", r.content);
         assert!(r.content.contains("cd gourdai-java && mvn test"), "{}", r.content);
         assert!(r.versions.iter().any(|v| v == "Java 17"), "{:?}", r.versions);
     }
@@ -638,9 +638,9 @@ mod tests {
         s.write("Cargo.toml", "[workspace]\n");
         s.write("crates/inner/Cargo.toml", "[package]\nname=\"inner\"\nedition=\"2021\"\n");
         let r = scan_project(&s.0);
-        assert!(r.content.contains("### 子模块与子项目"), "{}", r.content);
-        assert!(r.content.contains("crates/inner: Rust 项目"), "{}", r.content);
-        assert!(!r.content.contains("### 模块 (Module): crates/inner"), "homogeneous sub must not get its own block: {}", r.content);
+        assert!(r.content.contains("### Sub-modules & Sub-projects"), "{}", r.content);
+        assert!(r.content.contains("crates/inner: Rust project"), "{}", r.content);
+        assert!(!r.content.contains("### Module: crates/inner"), "homogeneous sub must not get its own block: {}", r.content);
     }
 
     #[test]
@@ -660,8 +660,10 @@ mod tests {
         // Rust-specific.
         s.write("node_modules/pkg/package.json", "{}");
         let r = scan_project(&s.0);
-        assert!(!r.content.contains("dep"), "target/ subtree must be pruned: {}", r.content);
-        assert!(!r.content.contains("pkg"), "node_modules/ subtree must be pruned: {}", r.content);
+        // Assert on the pruned *paths*, not on a bare substring: the English
+        // command text legitimately contains "dep" (Dependencies) and "pkg".
+        assert!(!r.content.contains("target/dep"), "target/ subtree must be pruned: {}", r.content);
+        assert!(!r.content.contains("node_modules/pkg"), "node_modules/ subtree must be pruned: {}", r.content);
     }
 
     #[test]
@@ -691,8 +693,8 @@ mod tests {
         let r = scan_project(&s.0);
         assert!(r.stacks.is_empty());
         // The guidelines and the header are always present so the file is never empty.
-        assert!(r.content.contains("工程规约"), "{}", r.content);
-        assert!(r.content.contains("构建与测试指令"), "{}", r.content);
+        assert!(r.content.contains("## Guidelines"), "{}", r.content);
+        assert!(r.content.contains("## Build and Test Commands"), "{}", r.content);
     }
 
     #[test]

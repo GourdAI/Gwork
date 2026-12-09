@@ -329,6 +329,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// logging an undeclared-route error.
 	"GET /api/gwork/devices":              accessTokenSessionRule,
 	"DELETE /api/gwork/devices/:deviceId": accessTokenSessionRule,
+	// PROTOCOL-V2-P2P §2.8: mints short-lived TURN credentials for the
+	// caller's own account. Must stay session-only: a PAT must not be able to
+	// obtain relay credentials that let it reach a desktop peer directly.
+	"GET /api/gwork/turn-credentials":     accessTokenSessionRule,
 	"GET /api/gwork/device/link":          accessTokenSessionRule,
 	"GET /api/gwork/link":                 accessTokenSessionRule,
 

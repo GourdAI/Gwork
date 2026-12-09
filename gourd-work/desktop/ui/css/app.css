@@ -145,7 +145,8 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    【hover 才显现】标题行平时只留箭头 + 文字，鼠标移上去（或键盘聚焦到标题行内）才露出
    「搜索 / 清空 / 展开全部」——列表更干净。按住的位置不跳变：按钮用 opacity + visibility，
    始终占位。搜索框已打开时该区的搜索按钮常显（.active），否则用户没法再点它关掉。
-   「展开更多（还有 N 条）」是内容提示（.section-more-btn），不在此列、始终常显。
+   「展开更多（还有 N 条）」是内容提示（.section-more-btn），【2026-12 起已移出标题行】：
+   改为悬浮在所属列表底部的毛玻璃图标钮（见下方「加载更多」区块），标题行右侧不再有它。
    无 hover 能力的设备（触摸）用 @media (hover: none) 兜底为常显。 */
 .history-tab-actions { display: flex; gap: 2px; }
 .sidebar-section-acts .sidebar-icon-btn { opacity: 0; visibility: hidden; transition: opacity 0.15s, visibility 0.15s, background 0.15s, color 0.15s; }
@@ -257,8 +258,6 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    data-collapsed 驱动（点击时 JS 就地写、首屏渲染按持久化态写），不能写 head ~ body。 */
 .sidebar-recent[data-collapsed="1"], .sidebar-groups[data-collapsed="1"] { display: none; }
 .section-title-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.section-more-btn { flex-shrink: 0; border: none; background: none; padding: 2px 6px; border-radius: 6px; font-size: 11.5px; font-weight: 500; color: var(--text-secondary); cursor: pointer; font-family: inherit; transition: background 0.15s, color 0.15s; white-space: nowrap; }
-.section-more-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
 .sidebar-groups { margin: 0; padding: 0; }
 /* 项目文件夹节点（可展开/收起，展开态箭头旋转 90°），其会话嵌套在下方缩进区 */
 .proj-node { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; cursor: pointer; color: var(--text-primary); font-size: 13px; font-weight: 500; line-height: 20px; transition: all 0.15s; }
@@ -305,40 +304,106 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    命中行（过滤器 toggle(true) 清掉 inline / 不写）→ 落到这条 flex 露出；未命中行（inline
    display:none）→ inline 赢过非 important 规则，仍然隐藏。 */
 .sidebar-list.sidebar-filtering .proj-sessions.overflow .sidebar-item.proj-overflow-row { display: flex; }
-.sidebar-list.sidebar-filtering .proj-show-more { display: none !important; }
-.proj-show-more {
-    /* 按钮铺满缩进区：左侧留出与引导线对齐的缩进，整行可点（Fitts），文字左对齐。
-       【不可 overflow:hidden】下方 ::before 渐隐条是 top:-14px 悬在按钮盒外，加了就被整个
-       裁掉（浏览器实证：overflow:hidden 时 before 存在但完全不可见）。文字省略由
-       .proj-show-more-text 自己承担。 */
-    display: flex; align-items: center; gap: 6px; width: calc(100% - 0px);
-    margin: 2px 0 4px; padding: 5px 8px 5px 10px; border: none; cursor: pointer;
-    background: none; color: var(--text-tertiary); font-size: 12px; font-family: inherit;
-    text-align: left; border-radius: 8px; min-height: 28px; line-height: 18px;
-    position: relative; transition: color 0.15s, background 0.15s;
+/* 过滤态隐藏「加载更多」——【必须按区块分别判定】。
+   【WHY 不用全局 .sidebar-filtering】那个类只跟「工作空间」区的过滤态走（app-history.js
+   syncWsGroupFilterVisibility），用它藏「对话」区按钮会让【只搜工作空间】时对话区的
+   「加载更多」凭空消失（codereview 抓出的功能回归）。改用 app-ui.js applySectionFilter
+   就地写在【本区块 box】上的 data-filtering="1"（restoreSection 清关键字时一并移除）：
+   哪个区在搜就只藏哪个区的按钮，两区互不影响。 */
+.sidebar-groups[data-filtering="1"] .proj-show-more,
+.sidebar-recent[data-filtering="1"] > .section-more-btn { display: none !important; }
+/* ===== 「加载更多」= 列表底部悬浮的半透明毛玻璃图标钮（2026-12 用户拍板）=====
+   原先是「占一整行的文字按钮」，用户报障「好丑，直接占用一行了，我要的是那种图标的，
+   在对应底部展示，半透明毛玻璃效果，然后点击加载更多」。
+   现口径：图标钮（单折 chevron）+ backdrop-filter 毛玻璃 + 半透明底 + 细边，
+   绝对定位悬浮在所属列表【底部居中】，不占行高、不参与文档流，因此不会把列表撑高一截。
+   两个入口共用同一套外观：
+     .proj-show-more  —— 项目内溢出折叠，锚点 = 所属 .proj-sessions（position:relative）
+     .section-more-btn —— 「对话」区折叠，锚点 = .sidebar-recent（position:relative）
+   【结构纪律】按钮必须留在各自容器内（.proj-sessions / .sidebar-recent 末尾）：拖拽排序的
+   rowsOf 只认直接子节点的 data-drag-type，按钮没有该属性，天然不参与排序；不新增兄弟节点，
+   .proj-node.expanded + .proj-sessions 相邻兄弟选择器不受影响。
+   【不能 overflow:hidden】渐隐条与按钮都在容器盒内但贴边，裁掉会连按钮一起裁；
+   更关键的是【绝不能给容器加 overflow】——那会把 backdrop-filter 的 backdrop root 变成
+   容器自身，按钮就模糊不到下面兄弟行的文字了（毛玻璃直接失效）。
+   【图标钮不显示文字】文案只进 title / aria-label（见 app-history.js），读屏仍可播报。 */
+.proj-show-more, .section-more-btn {
+    position: absolute; left: 50%; bottom: 4px; transform: translateX(-50%);
+    z-index: 3; display: flex; align-items: center; justify-content: center;
+    width: 26px; height: 26px; padding: 0; margin: 0; border: 1px solid var(--border-color);
+    border-radius: 999px; cursor: pointer; font-family: inherit; color: var(--text-secondary);
+    /* 半透明底 + 毛玻璃：底色取侧栏色的 62% 不透明度，叠在列表文字上仍可透出下方笔画；
+       backdrop-filter 负责把下方内容模糊化——这是「毛玻璃」观感的来源，不可省。
+       @supports 兜底：不支持 backdrop-filter 的内核退回更实的底色，保证文字仍可读。 */
+    background: color-mix(in srgb, var(--bg-sidebar) 62%, transparent);
+    -webkit-backdrop-filter: blur(10px) saturate(160%);
+    backdrop-filter: blur(10px) saturate(160%);
+    box-shadow: var(--shadow);
+    transition: color 0.15s, background 0.15s, border-color 0.15s, opacity 0.2s, transform 0.15s;
+    /* 【点击命中区：按钮不得拦掉最后一行（codereview P3）】
+       按钮骑在最后一行下缘才能让 backdrop 有文字可模糊，但按钮整体可点就会拦掉该行中段
+       下缘的点击（实测：点最后一行中点偏下 3px 命中的是按钮，选不中会话）。
+       解法：按钮元素本身 pointer-events:none，改由 ::before 伪元素承担命中区——伪元素只覆盖
+       【按钮下半部分 + 向下延伸出的一截透明区】，按钮上沿的点击自然穿透到会话行。
+       视觉/毛玻璃完全不变；点击事件照常冒泡到 button，键盘可达不变。 */
+    pointer-events: none;
 }
-.proj-show-more-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.proj-show-more:hover { background: var(--bg-hover); color: var(--accent); }
-.proj-show-more:focus-visible { outline: 1px solid var(--text-tertiary); outline-offset: -1px; }
-.proj-show-more:active { transform: translateY(0.5px); }
-/* 箭头：与项目行 feather chevron 同形态（粗 2 / 圆头），但用 CSS 边框画以继承颜色并做旋转。
-   折叠态朝下（展开更多）；aria-expanded=true 旋转 180° 朝上（收起）。 */
-.proj-show-more-chevron {
-    /* 显式 inline-block：它是 flex 子项本会被块化，这里只为语义清晰，不承担行为 */
-    display: inline-block; width: 7px; height: 7px; flex-shrink: 0; margin-left: 2px;
-    border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
-    border-radius: 1px; transform: rotate(45deg) translate(-1px, -1px);
-    transition: transform 0.2s ease;
+/* 命中区：按钮下半 12px + 向下延伸 12px（透明，不影响观感）——把「可点面积」补到 24px 高，
+   而按钮背后那半截仍留给会话行。上沿 14px 完全不拦截（见上）。 */
+.proj-show-more::before, .section-more-btn::before {
+    content: ''; position: absolute; left: 0; right: 0; bottom: -12px;
+    height: calc(12px + 12px); pointer-events: auto;
 }
-.proj-show-more[aria-expanded="true"] .proj-show-more-chevron { transform: rotate(-135deg) translate(-1px, 1px); }
-/* 按钮上方渐隐条：盖在预览最后一条行的底部，颜色与侧栏底色一致（半透明让文字尾部淡出，
-   不彻底遮盖——用户仍能瞥见下面还有一条，但不至于像被截断）。 */
-.proj-show-more::before {
-    content: ''; position: absolute; left: 0; right: 0; top: -14px; height: 14px; pointer-events: none;
-    background: linear-gradient(to bottom, transparent, var(--bg-sidebar));
-    opacity: 0.9;
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .proj-show-more, .section-more-btn { background: var(--bg-sidebar); }
 }
-.proj-show-more:hover::before { opacity: 0; }
+/* 图标钮自身不可见文字（title/aria-label 承担语义），SVG 尺寸由规则锁死防继承漂移 */
+.proj-show-more svg, .section-more-btn svg { width: 14px; height: 14px; flex-shrink: 0; pointer-events: none; }
+.proj-show-more:hover, .section-more-btn:hover {
+    color: var(--accent); border-color: var(--accent);
+    background: color-mix(in srgb, var(--bg-sidebar) 82%, transparent);
+}
+.proj-show-more:focus-visible, .section-more-btn:focus-visible { outline: 1px solid var(--text-tertiary); outline-offset: 2px; }
+.proj-show-more:active, .section-more-btn:active { transform: translateX(-50%) translateY(0.5px); }
+/* chevron 双态：折叠态朝下（加载更多）；aria-expanded=true 旋转 180° 朝上（收起）。 */
+.proj-show-more-chevron { transition: transform 0.2s ease; }
+.proj-show-more[aria-expanded="true"] .proj-show-more-chevron,
+.section-more-btn[aria-expanded="true"] .proj-show-more-chevron { transform: rotate(180deg); }
+/* 底部留白 + 渐隐条：只在【确有折叠钮】的容器上生效（:has）。
+   【几何恒等式（实测标定，别再凭感觉调）】
+   行盒高 36px = 上 padding 8 + 文字 20 + 下 padding 8；按钮高 26px、距容器底 4px。
+   设容器留白 P、按钮下移量 B，则 按钮背后文字高度 = 18 + B − P，
+   按钮落在行下 padding（纯空白）里、不与文字重叠的部分 = P − B，二者之和恒为 18px。
+   → 想要毛玻璃（背后有字）就得牺牲可点面积，反之亦然，没有免费午餐。
+   【为什么 P=20 / B=0】按钮上沿压住文字下缘 2px：背后几乎没有内容可模糊（实测截图
+   就是一个「稍亮的实心圆」），可点区 20px。上一轮正是这个取值。
+   现口径把 P 调到 14 / B 不变：背后文字 6px（blur 真正有东西可糊），纯空白可点区缩到 14px，
+   再用 ::before 向下延伸 12px 透明命中区补回 24px（见上），两头都不亏。 */
+.proj-sessions:has(> .proj-show-more), .sidebar-recent:has(> .section-more-btn) { position: relative; padding-bottom: 14px; }
+.proj-sessions:has(> .proj-show-more)::after, .sidebar-recent:has(> .section-more-btn)::after {
+    content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 20px; pointer-events: none;
+    background: linear-gradient(to bottom, transparent, var(--bg-sidebar) 90%);
+    /* 中间挖空给按钮（±17px），渐隐只在按钮两侧生效，按钮背后保留真实文字供模糊 */
+    -webkit-mask: linear-gradient(to right, #000 calc(50% - 17px), transparent calc(50% - 17px), transparent calc(50% + 17px), #000 calc(50% + 17px));
+    mask: linear-gradient(to right, #000 calc(50% - 17px), transparent calc(50% - 17px), transparent calc(50% + 17px), #000 calc(50% + 17px));
+    z-index: 1;
+    transition: opacity 0.15s;
+}
+/* 悬停/聚焦按钮时渐隐条让开（codereview P2）：渐隐条是容器的伪元素，按钮的 :hover 影响不到
+   祖先伪元素，必须用 :has 从容器一侧写。 */
+.proj-sessions:has(> .proj-show-more:hover)::after, .proj-sessions:has(> .proj-show-more:focus-visible)::after,
+.sidebar-recent:has(> .section-more-btn:hover)::after, .sidebar-recent:has(> .section-more-btn:focus-visible)::after { opacity: 0; }
+/* 展开态（按钮翻为「收起」）撤掉渐隐条：已经没有「下面还有」的暗示，留着只会把最后一行
+   文字尾部淡掉。渐隐条绝对定位不占高，撤掉不影响列表高度（按钮与留白保持，不跳变）。 */
+.proj-sessions:has(> .proj-show-more[aria-expanded="true"])::after,
+.sidebar-recent:has(> .section-more-btn[aria-expanded="true"])::after { display: none; }
+/* 过滤态撤掉留白与渐隐条——按【本区块】判定（app-ui.js applySectionFilter 写在 box 上的
+   data-filtering），不用全局 .sidebar-filtering：只搜工作空间时不得波及对话区。 */
+.sidebar-groups[data-filtering="1"] .proj-sessions:has(> .proj-show-more),
+.sidebar-recent[data-filtering="1"]:has(> .section-more-btn) { padding-bottom: 0; }
+.sidebar-groups[data-filtering="1"] .proj-sessions:has(> .proj-show-more)::after,
+.sidebar-recent[data-filtering="1"]:has(> .section-more-btn)::after { display: none; }
+.proj-show-more[aria-expanded="true"], .section-more-btn[aria-expanded="true"] { opacity: 0.75; }
 /* 项目行会话计数徽标（折叠时也知道里面有几条对话）：与 .ws-group-count 同规格，
    悬停操作组出现时让位（操作组绝对定位盖在右侧）。 */
 .proj-count {
@@ -3348,6 +3413,58 @@ pre:hover .code-preview-btn { opacity: 1; }
 }
 /* 消息内联 SVG（AI 插画/动画）：限宽防撑爆气泡，高度自适应 */
 .md-content svg { max-width: 100%; height: auto; }
+
+/* ===== 产物预览（内容区查看器）：HTML 动画 / 图片 / PDF / 音视频 =====
+   宿主铺满查看器内容区，舞台居中承载媒体。html 预览按浏览器默认白底渲染
+   （AI 产物页自带背景色，与主题无关），图片/PDF 给中性深底衬出透明区域。 */
+.git-viewer-preview-host {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+    background: var(--bg-secondary, #1e1e1e);
+}
+.git-viewer-preview-stage {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: auto;
+    padding: 12px;
+}
+/* html 预览：铺满整个内容区（动画页需要整幅画面），白底与浏览器一致 */
+.git-viewer-preview-stage:has(.git-viewer-preview-frame) { padding: 0; background: #fff; }
+.git-viewer-preview-frame {
+    display: block;
+    width: 100%;
+    height: 100%;
+    min-height: 320px;
+    border: 0;
+    background: #fff;
+}
+.git-viewer-preview-img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 6px;
+    /* 透明 PNG 在深底上看不清轮廓：给一层棋盘格衬底（不改变图像本身） */
+    background-color: rgba(255,255,255,0.04);
+    background-image:
+        linear-gradient(45deg, rgba(127,127,127,0.18) 25%, transparent 25%, transparent 75%, rgba(127,127,127,0.18) 75%),
+        linear-gradient(45deg, rgba(127,127,127,0.18) 25%, transparent 25%, transparent 75%, rgba(127,127,127,0.18) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 8px 8px;
+}
+.git-viewer-preview-media { max-width: 100%; max-height: 100%; }
+.git-viewer-preview-msg {
+    margin: auto;
+    padding: 24px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    text-align: center;
+}
 
 /* ===== Toast Notification ===== */
 .toast-container {

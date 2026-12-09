@@ -1,0 +1,92 @@
+# GWork P2P 信令与中继后台 —— coturn（STUN/TURN）部署配置
+#
+# 配套文档：.gwork/mobile-link/PROTOCOL-V2-P2P.md（§2.8 TURN 凭据 / §7.2 ICE 采集）
+#
+# ── 为什么需要它 ────────────────────────────────────────────────────────────
+# 桌面端 WebRTC（str0m）**不做** STUN 查询与 TURN 分配（官方文档明确：地址发现由调用方
+# 负责）。因此 STUN/TURN 必须由本服务提供：
+#   - STUN（3478/udp）：让两端拿到各自的 NAT 映射地址（srflx candidate）
+#   - TURN（3478/udp + 3478/tcp + 5349/tls）：两端都是对称 NAT / 严格企业防火墙时的兜底
+# 若不部署 TURN，P2P 只在「至少一侧非对称 NAT」时成功，其余情况自动回落后台中继
+# （功能不受损，只是没省下中继带宽）。
+#
+# ── 凭据模型（关键）─────────────────────────────────────────────────────────
+# 本文件用 coturn 的 `use-auth-secret`（即 REST API / 长期共享密钥方案）：
+#   username   = "<expiry-unix>:<userId>"            （由后台 /api/gwork/turn-credentials 铸造）
+#   credential = base64(HMAC-SHA1(secret, username))  （同上）
+# coturn 自行校验 HMAC 与过期时间，**客户端永远拿不到长期密码**。
+# 后台只需配置与本文件 `static-auth-secret` 完全一致的 GWORK_TURN_SECRET。
+#
+# ── 部署步骤 ────────────────────────────────────────────────────────────────
+# 1. 生成一个强随机 secret（**必须与后台 GWORK_TURN_SECRET 一致**）：
+#      openssl rand -hex 32
+# 2. 改下面 `static-auth-secret=` 的占位值，以及 `external-ip=`（服务器公网 IP；云厂商
+#    后面还有一层 NAT 时写成 `公网IP/内网IP`，如 `203.0.113.7/10.0.0.5`）。
+# 3. 放行防火墙/安全组：
+#      3478/udp   STUN + TURN/UDP（**必须**）
+#      3478/tcp   TURN/TCP（对称 NAT / UDP 被封时的兜底）
+#      5349/tcp   TURN/TLS（严格企业网络兜底，可选但强烈建议）
+#      49152-65535/udp   relay 端口段（**必须**，与 `min-port`/`max-port` 一致）
+# 4. 后台（gourd-work-admin）环境变量：
+#      GWORK_STUN_URLS=stun:turn.example.com:3478
+#      GWORK_TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp,turns:turn.example.com:5349?transport=tcp
+#      GWORK_TURN_SECRET=<第 1 步生成的同一个 secret>
+# 5. 自检：
+#      docker compose -f docker-compose.turn.yml up -d
+#      docker logs gwork-coturn          # 期望看到 "listener opened successfully"
+#      # 用 turnutils_uclient 验证（需 coturn 自带工具）：
+#      turnutils_uclient -u "<expiry>:<uid>" -w "<credential>" turn.example.com
+#
+# ── 安全注意 ────────────────────────────────────────────────────────────────
+# - **绝不要**把 `static-auth-secret` 提交进仓库；本文件用占位值，生产用环境变量注入。
+# - TURN 是**带宽放大器**：relay 流量全部走服务器出口。务必：
+#   a. `user-quota` / `total-quota` 限制单用户与全局并发分配数；
+#   b. 用 `denied-peer-ip` 拒绝内网段，防止 TURN 被当作内网探测跳板（SSRF 类风险）；
+#   c. 监控出口带宽，必要时调小 `max-port`-`min-port` 区间。
+# - `no-multicast-peers` / `no-loopback-peers` 必须开启（同上，防内网探测）。
+
+services:
+  coturn:
+    image: coturn/coturn:4.6.3
+    container_name: gwork-coturn
+    restart: always
+    # host 网络：TURN 需要看到真实的客户端源地址与公网 IP，bridge 模式会破坏
+    # `external-ip` 的映射语义并导致 relay 候选不可达。
+    network_mode: host
+    command:
+      - --listening-port=3478
+      - --tls-listening-port=5349
+      # ── 鉴权：长期共享密钥（REST API 方案）──
+      - --use-auth-secret
+      - --static-auth-secret=CHANGE_ME_RUN_OPENSSL_RAND_HEX_32
+      - --realm=turn.example.com
+      # ── relay 端口段（必须与防火墙放行范围一致）──
+      - --min-port=49152
+      - --max-port=65535
+      # ── 公网地址映射（云主机后面还有 NAT 时写成 公网IP/内网IP）──
+      - --external-ip=CHANGE_ME_PUBLIC_IP
+      # ── 安全加固 ──
+      - --no-multicast-peers
+      - --no-loopback-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      # ── 配额：TURN 是带宽放大器，必须限 ──
+      - --user-quota=12
+      - --total-quota=1200
+      # ── 移动端弱网：允许 TCP 中继兜底 ──
+      - --no-tcp-relay=false
+      - --no-cli
+      # ── 日志（不含凭据）──
+      - --log-file=stdout
+      - --verbose=false
+    # TLS 证书（5349 turns: 才需要；只用 3478 时可留空）
+    # volumes:
+    #   - ./certs/fullchain.pem:/etc/coturn/certs/fullchain.pem:ro
+    #   - ./certs/privkey.pem:/etc/coturn/certs/privkey.pem:ro
+    # 注：cert/pkey 若启用，请把下面两行加入 command：
+    #   - --cert=/etc/coturn/certs/fullchain.pem
+    #   - --pkey=/etc/coturn/certs/privkey.pem

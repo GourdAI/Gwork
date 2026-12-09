@@ -133,7 +133,7 @@ function checkAll(dir) {
     must(/input\.value = ''; sidebarSearchSetKw\(id, ''\); input\.focus\(\);/.test(clearHandler), '清除按钮必须清 input + setKw(空) + 回焦');
 
     /* 渲染：搜索框画在标题行之后、body 之前；open 时「对话」区全量渲染且不带折叠 */
-    must(/html \+= recentHeaderHtml\(recentTotal\);\s*html \+= sidebarSearchBarHtml\('recent'\);\s*html \+= '<div class="sidebar-recent"/.test(hist),
+    must(/html \+= recentHeaderHtml\(\);\s*html \+= sidebarSearchBarHtml\('recent'\);\s*html \+= '<div class="sidebar-recent"/.test(hist),
         'recent 区顺序必须：标题行 → 搜索框 → body');
     must(/html \+= sidebarSectionHead\('groups'[^\n]*\n\s*html \+= sidebarSearchBarHtml\('groups'\);\s*html \+= '<div class="sidebar-groups"/.test(hist),
         'groups 区顺序必须：标题行 → 搜索框 → body');
@@ -141,7 +141,19 @@ function checkAll(dir) {
         'recent 区搜索框打开时必须全量渲染（折叠段进 DOM 才搜得到）');
     must(/if \(sidebarSearchOpen\(id\)\) return false;/.test(hist), '搜索框打开时本区不得带 data-collapsed（CSS 会整段藏掉命中项）');
     must(/if \(!st\.open\) return '';/.test(hist), '搜索框未打开时不渲染');
-    must(/if \(total > RECENT_LIMIT && !sidebarSearchOpen\('recent'\)\) \{/.test(hist), 'recent 区搜索框打开时不画「展开更多」');
+    must(/if \(total > RECENT_LIMIT && !sidebarSearchOpen\('recent'\)\) \{/.test(hist), 'recent 区搜索框打开时不画「加载更多」');
+    /* 「加载更多」已从标题行移到列表底部（2026-12 用户拍板：图标钮 + 毛玻璃），标题行右侧只剩 搜索 + 清空 */
+    const headerFn = slice(hist, 'function recentHeaderHtml() {', '/* 「对话」区底部');
+    must(!/section-more-btn/.test(headerFn), '「加载更多」不得画在标题行（只在列表底部）');
+    must(/html \+= recentMoreBtnHtml\(recentTotal\);/.test(hist), '「加载更多」必须画在 .sidebar-recent 末尾（底部悬浮）');
+    /* codereview P0：对话区按钮的隐藏必须跟【本区块】过滤态走。
+       app-ui.js applySectionFilter 把 data-filtering="1" 写在【本区块 box】上，restoreSection 移除；
+       若 CSS 改用全局 .sidebar-filtering（只跟工作空间区走），只搜工作空间时对话区按钮会被误杀。 */
+    must(/\$box\.attr\('data-filtering', '1'\);/.test(ui), 'applySectionFilter 必须给本区块 box 打 data-filtering');
+    must(/\.sidebar-recent\[data-filtering="1"\] > \.section-more-btn \{ display: none !important; \}/.test(cssNoCmt),
+        '对话区按钮隐藏必须按 .sidebar-recent[data-filtering] 判定（不得用全局 sidebar-filtering）');
+    must(!/\.sidebar-list\.sidebar-filtering[^{}]*\.section-more-btn/.test(cssNoCmt),
+        '对话区按钮不得被全局 .sidebar-filtering 隐藏（只搜工作空间时会被误杀）');
     /* 两区按钮 id 全改 data-*，按 id 选会串区 */
     must(!/id="sidebarSectionSearchBtn"/.test(hist) && !/id="sidebarSectionClearBtn"/.test(hist), '两区共用按钮不得用 id（必须 data-*）');
 

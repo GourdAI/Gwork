@@ -91,9 +91,21 @@ function checkAll(dir) {
     must(/\$\(document\)\.on\('click', '\.proj-show-more',[\s\S]{0,400}?_projShowAll\[p\] = /.test(hist), '「展开更多」点击必须切换 _projShowAll');
     must(/\$\(document\)\.on\('click', '\.proj-show-more',[\s\S]{0,500}?updateHistoryUI\(\)/.test(hist), '点击后必须 updateHistoryUI 重绘');
 
-    /* ⑤ 文案按 locale 现填（展开=收起文案；折叠=「还有 N 条」） */
+    /* ⑤ 文案按 locale 现填（展开=收起文案；折叠=「还有 N 条」）；
+       2026-12 起按钮改为图标钮，文字只进 title / aria-label（不再有 .proj-show-more-text）。 */
     must(/projShowLessLabel\(\)/.test(hist) && /projShowMoreLabel\(parseInt\(moreBtns\[mb\]\.getAttribute\('data-rest'\), 10\)/.test(hist),
         '按钮文案必须按 aria-expanded 与 data-rest 现填');
+    must(/moreBtns\[mb\]\.setAttribute\('title', moreLabel\);/.test(hist)
+        && /moreBtns\[mb\]\.setAttribute\('aria-label', moreLabel\);/.test(hist),
+        '图标钮文案必须写进 title + aria-label（不显示文字但读屏/悬停可达）');
+    must(/SIDEBAR_MORE_CHEVRON_SVG = '<svg class="proj-show-more-chevron"/.test(hist),
+        '按钮必须是 chevron 图标（svg），不再是文字');
+    must(!/proj-show-more-text/.test(hist), '图标钮不得再有文字子元素（文案只进 title/aria-label）');
+    /* 「对话」区底部图标钮：文案同样只进 title / aria-label（悬停可见、读屏可播报） */
+    const recentBtnFn = slice(hist, 'function recentMoreBtnHtml(total) {', '/* 是否存在收起状态的项目');
+    must(/class="section-more-btn"/.test(recentBtnFn) && /title="' \+ escAttr\(label\) \+ '" aria-label="' \+ escAttr\(label\) \+ '"/.test(recentBtnFn),
+        '对话区按钮文案必须写进 title + aria-label');
+    must(/SIDEBAR_MORE_CHEVRON_SVG/.test(recentBtnFn), '对话区按钮必须复用同一个 chevron 图标');
     for (const f of fs.readdirSync(LOCALES)) {
         const j = JSON.parse(fs.readFileSync(path.join(LOCALES, f), 'utf8'));
         must(typeof j.app.sidebar.show_more === 'string' && j.app.sidebar.show_more.indexOf('{0}') >= 0, f + ' 缺 app.sidebar.show_more(含 {0})');
@@ -144,19 +156,85 @@ function checkAll(dir) {
        且不得 !important：要让未命中行的 inline display:none 仍然赢。 */
     const filterShow = rules('.sidebar-list.sidebar-filtering .proj-sessions.overflow .sidebar-item.proj-overflow-row');
     must(/display:\s*flex/.test(filterShow) && !/!important/.test(filterShow), '过滤态必须有「露出溢出行」规则（flex，不带 !important）');
-    must(/display:\s*none\s*!important/.test(rules('.sidebar-list.sidebar-filtering .proj-show-more')), '过滤态必须隐藏「展开更多」');
+    /* 过滤态隐藏按钮——【必须按区块】判定（codereview P0 回归）：全局 .sidebar-filtering 只跟
+       工作空间区走，用它藏对话区按钮会让「只搜工作空间」时对话区按钮凭空消失。
+       口径：app-ui.js applySectionFilter 就地写在本区块 box 上的 data-filtering="1"。 */
+    must(/display:\s*none\s*!important/.test(rules('.sidebar-groups[data-filtering="1"] .proj-show-more')),
+        '工作空间区过滤态必须隐藏「展开更多」（按 .sidebar-groups[data-filtering] 判定）');
+    must(/display:\s*none\s*!important/.test(rules('.sidebar-recent[data-filtering="1"] > .section-more-btn')),
+        '对话区过滤态必须隐藏「加载更多」（按 .sidebar-recent[data-filtering] 判定）');
+    /* 反向锁：不得再用全局 .sidebar-filtering 藏对话区按钮（否则只搜工作空间就误杀对话区） */
+    must(!/\.sidebar-list\.sidebar-filtering[^{}]*\.section-more-btn/.test(cssNoCmt),
+        '对话区按钮不得被全局 .sidebar-filtering 隐藏（只搜工作空间时会被误杀）');
     const chev = rules('.proj-show-more[aria-expanded="true"] .proj-show-more-chevron');
     must(/transform:\s*rotate\(/.test(chev), 'aria-expanded=true 时箭头必须旋转（展开↔收起双态）');
+    must(/transform:\s*rotate\(/.test(rules('.section-more-btn[aria-expanded="true"] .proj-show-more-chevron')),
+        '对话区按钮 aria-expanded=true 时箭头必须旋转');
+
+    /* ⑦b 「加载更多」= 列表底部悬浮的半透明毛玻璃图标钮（2026-12 用户拍板，取代原「占一行的文字按钮」）。
+       两个入口（.proj-show-more / .section-more-btn）必须共用同一套外观：
+       绝对定位贴底 + 圆形图标 + backdrop-filter 毛玻璃 + 半透明底 + chevron 图标。 */
     const btnCss = rules('.proj-show-more');
-    must(/transition:/.test(btnCss) && /display:\s*flex/.test(btnCss), '按钮必须 flex 布局且有过渡');
-    /* 按钮不可 overflow:hidden：渐隐条 ::before 是 top:-14px 悬在盒外，加了就被整个裁掉
-       （浏览器实证：before 存在但不可见，上一轮截图里的「渐隐」是误读）。 */
-    must(!/overflow:\s*hidden/.test(btnCss), '按钮不得 overflow:hidden（会裁掉盒外的 ::before 渐隐条）');
-    must(/overflow:\s*hidden/.test(rules('.proj-show-more-text')), '文字子元素必须自己承担省略（overflow:hidden）');
+    const secCss = rules('.section-more-btn');
+    for (const [name, rule] of [['项目内按钮', btnCss], ['对话区按钮', secCss]]) {
+        must(/position:\s*absolute/.test(rule) && /bottom:\s*\d+px/.test(rule), name + '必须绝对定位悬浮在列表底部（不占行高）');
+        must(/backdrop-filter:\s*blur\(/.test(rule), name + '必须有 backdrop-filter 毛玻璃');
+        must(/color-mix\(in srgb, var\(--bg-sidebar\) \d+%, transparent\)/.test(rule), name + '底色必须是半透明（color-mix + transparent）');
+        must(/border-radius:\s*999px/.test(rule) && /width:\s*\d+px/.test(rule) && /height:\s*\d+px/.test(rule), name + '必须是圆形图标钮');
+        must(/display:\s*flex/.test(rule) && /transition:/.test(rule), name + '必须 flex 布局且有过渡');
+        /* 按钮不可 overflow:hidden：悬浮钮与渐隐条都在容器内，裁掉会连按钮一起裁 */
+        must(!/overflow:\s*hidden/.test(rule), name + '不得 overflow:hidden');
+        /* codereview P3：按钮元素自身必须 pointer-events:none，命中区交给 ::before ——
+           否则按钮上沿会拦掉最后一行中段下缘的点击（实测点行中点偏下 3px 命中的是按钮）。 */
+        must(/pointer-events:\s*none/.test(rule), name + '自身必须 pointer-events:none（不得拦掉最后一行的点击）');
+    }
+    /* 命中区必须由 ::before 承担且向下延伸（只覆盖不与最后一行重叠的部分） */
+    const hitCss = rules('.proj-show-more::before');
+    must(/pointer-events:\s*auto/.test(hitCss) && /bottom:\s*-\d+px/.test(hitCss) && /height:/.test(hitCss),
+        '命中区必须由 ::before 承担并向下延伸（按钮上沿点击穿透到会话行）');
+    must(/pointer-events:\s*auto/.test(rules('.section-more-btn::before')), '对话区按钮命中区必须由 ::before 承担');
+    must(rules('.proj-show-more-text') === '', '图标钮不得再有文字子元素样式（文字只进 title/aria-label）');
     must(/color:\s*var\(--accent\)/.test(rules('.proj-show-more:hover')), '按钮悬停必须变主题色');
-    const before = rules('.proj-show-more::before');
-    must(/linear-gradient\(/.test(before) && /var\(--bg-sidebar\)/.test(before), '按钮上方必须有与侧栏同色的渐隐条');
-    must(/opacity:\s*0/.test(rules('.proj-show-more:hover::before')), '悬停按钮时渐隐条必须移开');
+    must(/color:\s*var\(--accent\)/.test(rules('.section-more-btn:hover')), '对话区按钮悬停必须变主题色');
+    /* 底部渐隐 + 留白：挂在【确有按钮】的容器上（:has），按钮消失（过滤态）时一并撤掉。
+       留白与渐隐高度的具体像素【不锁】（视觉调优不该让测试变红）；只锁语义：
+       容器要 relative、要有底部留白、渐隐条要与侧栏同色且【必须 mask 掉按钮背后那一段】
+       ——渐隐条若横贯按钮背后，backdrop-filter 模糊的是「渐隐条 + 文字」，毛玻璃直接失效
+       （codereview P1）。 */
+    const anchorCss = rules('.proj-sessions:has(> .proj-show-more)');
+    must(/position:\s*relative/.test(anchorCss) && /padding-bottom:\s*[1-9]\d*px/.test(anchorCss),
+        '有按钮的 .proj-sessions 必须 relative + 底部留白（按钮骑在最后一行下缘才看得出毛玻璃）');
+    const anchorRecent = rules('.sidebar-recent:has(> .section-more-btn)');
+    must(/position:\s*relative/.test(anchorRecent) && /padding-bottom:\s*[1-9]\d*px/.test(anchorRecent),
+        '有按钮的 .sidebar-recent 必须 relative + 底部留白（按钮骑在最后一行下缘才看得出毛玻璃）');
+    const fade = rules('.proj-sessions:has(> .proj-show-more)::after');
+    must(/linear-gradient\(/.test(fade) && /var\(--bg-sidebar\)/.test(fade), '列表底部必须有与侧栏同色的渐隐条');
+    for (const [name, f] of [['项目内渐隐条', fade], ['对话区渐隐条', rules('.sidebar-recent:has(> .section-more-btn)::after')]]) {
+        must(/mask:\s*linear-gradient\(to right/.test(f), name + '必须用 mask 在中间挖空按钮背后那一段（否则毛玻璃被渐隐条吃掉）');
+        must(/pointer-events:\s*none/.test(f), name + '不得拦截点击');
+    }
+    /* codereview P2：悬停/聚焦按钮时渐隐条必须让开（按钮 :hover 影响不到祖先伪元素，必须用 :has） */
+    must(/opacity:\s*0/.test(rules('.proj-sessions:has(> .proj-show-more:hover)::after')),
+        '悬停项目内按钮时渐隐条必须让开（:has 写祖先侧）');
+    must(/opacity:\s*0/.test(rules('.sidebar-recent:has(> .section-more-btn:hover)::after')),
+        '悬停对话区按钮时渐隐条必须让开（:has 写祖先侧）');
+    /* 展开态不再有「下面还有」的暗示 → 渐隐条撤掉 */
+    must(/display:\s*none/.test(rules('.proj-sessions:has(> .proj-show-more[aria-expanded="true"])::after')),
+        '展开态必须撤掉渐隐条（已无「下面还有」暗示，留着只会淡掉最后一行文字）');
+    /* 过滤态撤留白/渐隐：按【本区块】判定，不得用全局 .sidebar-filtering */
+    must(/padding-bottom:\s*0/.test(rules('.sidebar-groups[data-filtering="1"] .proj-sessions:has(> .proj-show-more)')),
+        '工作空间区过滤态必须撤掉底部留白');
+    must(/padding-bottom:\s*0/.test(rules('.sidebar-recent[data-filtering="1"]:has(> .section-more-btn)')),
+        '对话区过滤态必须撤掉底部留白');
+    must(/display:\s*none/.test(rules('.sidebar-groups[data-filtering="1"] .proj-sessions:has(> .proj-show-more)::after')),
+        '工作空间区过滤态必须撤掉渐隐条（按钮已隐藏，不留死白）');
+    must(/display:\s*none/.test(rules('.sidebar-recent[data-filtering="1"]:has(> .section-more-btn)::after')),
+        '对话区过滤态必须撤掉渐隐条（按钮已隐藏，不留死白）');
+
+    /* ⑦c 对话区「加载更多」必须在列表底部（body 末尾），不得再挤在标题行里 */
+    must(/html \+= recentMoreBtnHtml\(recentTotal\);/.test(hist), '对话区「加载更多」必须渲染在 .sidebar-recent 末尾（底部）');
+    const headerFn = slice(hist, 'function recentHeaderHtml() {', '/* 「对话」区底部');
+    must(!/section-more-btn/.test(headerFn), '「加载更多」不得再塞进标题行右侧槽位');
     /* 按钮不得是 .sidebar-item（否则搜索过滤器会把它当会话行按标签过滤掉） */
     must(!/class="sidebar-item proj-show-more/.test(hist), '「展开更多」按钮不能带 .sidebar-item');
     return fails;

@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 /* ===== build/verify-mobile-fixes.cjs =====
  * gourd-work-app 的两处纯逻辑回归（uni-app x 组件无法在本机装载，
  * 故直接取源码中的真实实现执行，不用副本）：
@@ -2484,8 +2484,8 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(/&__member \{[\s\S]{0,80}margin-left: 26px/.test(stylePart),
             'batch members must shift one column right via wrapper margin-left 26px (PC layer-20 parity)');
         assert.ok(/function memberWrapClass\(item: ChatBlock\): string/.test(b)
-            && /item\.interact\.length === 0 && item\.kind !== 'text' && item\.kind !== 'bgtask' \? 'app-chat-bubble__member' : ''/.test(b),
-            'HITL/question/resolved interact cards, text body segments and the background-task panel must be exempt from the indent; compacted dividers are batch members since 2026-11-28 (indented like the rest)');
+            && /item\.interact\.length === 0 && item\.kind !== 'text' \? 'app-chat-bubble__member' : ''/.test(b),
+            'HITL/question/resolved interact cards and text body segments must be exempt from the indent; compacted dividers are batch members since 2026-11-28 (indented like the rest). The background-task panel left the bubble on 2026-12-08 (moved to the "···" menu sheet) so it no longer has an indent exemption');
         assert.ok((b.match(/:class="memberWrapClass\(item\)"/g) || []).length === 2,
             'both member loops (windowed + batched-flat group) must apply the indent class');
         // b) 引导线：真 view 画线（UCSS 无 ::before），absolute top:0/bottom:0 随成员伸缩；
@@ -2774,9 +2774,9 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             'the divider is a batch member/process row: must NOT be forced resident (2026-11-28 user decision)');
         // emptyBlock 默认：compacted 不再豁免 process（随整轮 Compact 折叠）
         const ebFn = extractBlockFrom(hookSrc, 'function emptyBlock(');
-        assert.ok(/process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent' && kind !== 'bgtask',/.test(ebFn)
+        assert.ok(/process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent',/.test(ebFn)
             && !/kind !== 'compacted'/.test(ebFn),
-            'emptyBlock must default compacted to process=true (PC PROCESS_SELECTOR parity); bgtask (background-task panel, 2026-11-30) is a resident anchor like agent badges');
+            'emptyBlock must default compacted to process=true (PC PROCESS_SELECTOR parity); agent badges stay resident. bgtask is gone since 2026-12-08 (panel moved to the "···" menu sheet, no longer a bubble block)');
         assert.ok(/beforeMessages/.test(ccBranch) && /afterMessages/.test(ccBranch) && /' → '/.test(ccBranch),
             'detail must be the beforeMessages → afterMessages projection only');
         assert.ok(!/summarizeObject/.test(ccBranch), 'no protocol-field dump on the divider');
@@ -3654,18 +3654,28 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/S28 报错后迟到变更卡/.test(sim34), 'sim S28 (late file_changes after error must stay above the error) must exist');
         console.log('PASS  error-turn-order(mobile): single hasFatalBlock anchor (promote/fill/compactTurn/sink/bubble), error last, late changes cards stay above it, all settlement paths backfill');
     }
-    /* ─── 后台任务面板（2026-11-30，PC WorkBuddy 风格对齐）静态回归锁 ───
+    /* ─── 后台任务（2026-12-08 用户拍板：气泡面板 → 会话级列表 + 「···」菜单弹层）静态回归锁 ───
+       【形态迁移】旧实现把面板插在助手气泡里（kind=bgtask 块），本轮所有后台任务都往这同一块
+       卡片里追加——卡片钉在正文上方、越插越长（用户报障「一直在顶部这块展示，后续任务都往
+       这里面插入」）。现改为 Conversation.bgTasks 会话级列表，由聊天页「···」菜单的
+       「后台任务」弹层（app-bg-task-sheet）承载；气泡内【不再】产生任何后台任务节点，
+       组件 app-bg-task-panel 已删除。
        禁令 1：await_tasks / bash_output 不得出现在工具块渲染白名单里（它们是轮询工具，
                由 bg_polling 驱动提示行，骨架期与 action_end 两处都要短路）；
-       禁令 2：app-bg-task-panel 不得使用后代选择器（暗色只能 isDark 修饰类直挂元素）；
+       禁令 2：app-bg-task-sheet 不得使用后代选择器（暗色只能 isDark 修饰类直挂元素）；
        禁令 3：bg_polling 是被动帧：不得 ensureProcessBatch / 不得触发滚动（与 agent_progress 同口径）；
        锁 4：12 语言词条齐全 + 占位符；
-       锁 5：面板是时序锚点块：process=false、batchId=''、segments 独立成段（不进限高窗）。 */
+       锁 5：气泡内【零】后台任务节点：块类型、缩进豁免、分段锚点、kill-bg 事件全部不得复活；
+       锁 6：会话级累计：跨轮不清空、清空已结束只动终态行、弹层展示序 running 置顶。 */
     {
         const hook = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
         const bub = fs.readFileSync(bubblePath, 'utf8');
-        const panelPath = path.join(__dirname, '..', 'components', 'app-bg-task-panel', 'app-bg-task-panel.uvue');
-        const panel = fs.readFileSync(panelPath, 'utf8');
+        const chat = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
+        const sheetPath = path.join(__dirname, '..', 'components', 'app-bg-task-sheet', 'app-bg-task-sheet.uvue');
+        const sheet = fs.readFileSync(sheetPath, 'utf8');
+        // 旧面板组件必须已删除（留着就是旧形态的复活入口）
+        assert.ok(!fs.existsSync(path.join(__dirname, '..', 'components', 'app-bg-task-panel', 'app-bg-task-panel.uvue')),
+            'app-bg-task-panel must be deleted (panel moved to the "···" menu sheet)');
         // 禁令 1：轮询工具跳过（hook 两处短路 + 常量表只许这两个）
         assert.ok(/const POLLING_TOOLS: string\[\] = \['await_tasks', 'bash_output'\]/.test(hook),
             'hook must keep the polling-tool table (await_tasks, bash_output) for the skip logic');
@@ -3674,33 +3684,49 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const bubbleToolList = bub.match(/const (?:BARE|TOOL)[A-Z_]*(?:WHITE|RENDER|ICON)[A-Z_]*[^\n]*\[[^\]]*\]/g) || [];
         for (const l of bubbleToolList) assert.ok(!/await_tasks|bash_output/.test(l), 'polling tools must not enter the bubble tool-render list: ' + l);
         assert.ok(!/'await_tasks'\s*,\s*'bash_output'\s*,\s*'bash'/.test(bub), 'bubble must not whitelist await_tasks/bash_output for tool rendering');
-        // 禁令 2：面板无后代选择器（选择器里不得出现空格组合 / '>'），暗色只用 --dark 修饰类
-        const panelStyle = panel.slice(panel.indexOf('<style')).replace(/^<style[^>]*>/, '').replace(/\/\*[\s\S]*?\*\//g, '');
-        const sels = (panelStyle.match(/^[ \t]*([^\s{}@\/][^\n{}]*)\{/gm) || []).map((s) => s.replace(/\{$/, '').trim());
+        // 禁令 2：弹层无后代选择器（选择器里不得出现空格组合 / '>'），暗色只用 isDark 修饰类
+        const sheetStyle = sheet.slice(sheet.indexOf('<style')).replace(/^<style[^>]*>/, '').replace(/\/\*[\s\S]*?\*\//g, '');
+        const sels = (sheetStyle.match(/^[ \t]*([^\s{}@\/][^\n{}]*)\{/gm) || []).map((s) => s.replace(/\{$/, '').trim());
+        assert.ok(sels.length > 0, 'app-bg-task-sheet must declare styles');
         for (const s of sels) {
-            assert.ok(!/[\s>+~]/.test(s), 'app-bg-task-panel must not use descendant/child selectors (vapor isDark modifier classes only): ' + s);
-            assert.ok(/^\.app-bg-task-panel(__[\w-]+)?(--[\w-]+)?$/.test(s), 'app-bg-task-panel selector must be a single BEM class: ' + s);
+            assert.ok(!/[\s>+~]/.test(s), 'app-bg-task-sheet must not use descendant/child selectors (vapor isDark modifier classes only): ' + s);
+            assert.ok(/^\.app-bg-task-sheet(__[\w-]+)?(--[\w-]+)?$/.test(s), 'app-bg-task-sheet selector must be a single BEM class: ' + s);
         }
-        assert.ok(/:class="isDark \? 'app-bg-task-panel--dark' : ''"/.test(panel), 'panel dark mode must be an isDark modifier class on the element');
         // 禁令 3：bg_polling 被动帧，不开盖子不滚动
         const pollBranch = extractBlockFrom(hook, "if (kind === 'bg_polling') {");
         assert.ok(pollBranch.length > 0 && /msg\.bgPolling = waitingRaw === true/.test(pollBranch), 'bg_polling must flip msg.bgPolling from args.waiting');
         assert.ok(!/ensureProcessBatch|closeTextSegment|scrollTop|scrollTo/i.test(pollBranch), 'bg_polling must not open a batch lid / touch scroll (passive frame like agent_progress)');
-        // 禁令 3b：终态闸门仍在前（bg_polling 虽非 processKind，但 runSettled 后 ensureStreamingTail 只会回写尾条标记，收口已清）
-        // 锁 4：词条
+        // 锁 4：词条（含三个新键）
         for (const f of langFiles) {
             const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
             for (const k of ['chat.bg_task_bash', 'chat.bg_task_all_done', 'chat.bg_task_elapsed_running', 'chat.bg_task_elapsed_done',
-                'chat.bg_task_killed', 'chat.bg_task_not_found', 'chat.bg_task_kill_failed', 'chat.wait_tip_polling', 'chat.bg_task_close']) {
+                'chat.bg_task_killed', 'chat.bg_task_not_found', 'chat.bg_task_kill_failed', 'chat.wait_tip_polling',
+                'chat.bg_task_empty', 'chat.bg_task_clear_done', 'chat.menu.bgTasks']) {
                 assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, f + ' must define ' + k);
             }
             assert.ok(/\{n\}/.test(pack['chat.bg_task_running_count']), f + ' chat.bg_task_running_count must keep {n}');
             assert.ok(/\{dur\}/.test(pack['chat.bg_task_elapsed_running']), f + ' chat.bg_task_elapsed_running must keep {dur}');
+            assert.ok(!/\{/.test(pack['chat.bg_task_clear_done']), f + ' chat.bg_task_clear_done must not carry a placeholder');
         }
-        // 锁 5：时序锚点（process=false / batchId='' / 独立成段 / 不缩进）
-        assert.ok(/kind !== 'agent' && kind !== 'bgtask',[\s\S]{0,120}batchId: ''/.test(hook), 'emptyBlock: bgtask must be process=false (resident anchor)');
-        assert.ok(/if \(item\.kind === 'bgtask'\) \{\s*out\.push\(\{ key: item\.id, head: null, members: \[item\], windowed: false, estHeight: 0 \}/.test(bub),
-            'bubble segments: bgtask must be its own non-windowed segment (frame-position anchor, never lifted)');
+        // 锁 5：气泡内零后台任务节点（剥注释后源码里不得再出现旧形态的任何字面量）
+        const noBlockComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '');
+        const bubCode = noBlockComments(bub);
+        assert.ok(!/bgtask|bg-task-panel|bg-collapsed|kill-bg|AppBgTaskPanel/.test(bubCode),
+            'app-chat-bubble must not render / import / emit anything background-task related (panel moved to the "···" menu sheet)');
+        const rowData = fs.readFileSync(path.join(__dirname, '..', 'data', 'app-data.ts'), 'utf8');
+        assert.ok(!/'bgtask'/.test(noBlockComments(rowData)), 'ChatBlockKind must not declare bgtask anymore');
+        assert.ok(/^\s*bgTasks: BgTaskRow\[\]/m.test(rowData), 'Conversation must declare the session-level bgTasks table');
+        // 弹层入口：菜单项按需出（一条后台任务都没有时不提供入口）+ 打开/关闭 + 返回键拦截
+        assert.ok(/if \(hasBgTasks\.value\) actions\.push\(\{ name: t\('chat\.menu\.bgTasks'\), value: 'bgTasks' \}\)/.test(chat),
+            'app-chat must add the 后台任务 menu entry only when the session has background tasks');
+        assert.ok(/<app-bg-task-sheet v-if="bgTaskSheetVisible" :visible="bgTaskSheetVisible" :rows="bgTaskRows"/.test(chat)
+            && /@kill="onKillBg" @clear-finished="onClearFinishedBg"/.test(chat),
+            'app-chat must mount the background-task sheet and wire kill / clear-finished');
+        assert.ok(/if \(key === 'bgTasks'\) \{\s*bgTaskSheetVisible\.value = true/.test(chat), 'menu select must open the sheet');
+        assert.ok(/if \(bgTaskSheetVisible\.value\) \{\s*bgTaskSheetVisible\.value = false\s*return true/.test(chat),
+            'handleBack must digest the background-task sheet');
+        assert.ok(/bgTaskSheetVisible\.value = false\s*\}\)/.test(chat), 'switching conversation must close the sheet (session-scoped list)');
+        assert.ok(!/@kill-bg="onKillBg"/.test(chat), 'app-chat must not wire the bubble kill-bg event anymore');
         // kill 通道：与 interrupt 同一内核中转（request POST /web/chat/bg/kill 表单 sessionId + taskKey）。
         // taskKey 取 killKey 优先（子代理行 = agent_start 的 args.bgKey = 内核 bg_gate 注册键 task-<id>），
         // 为空退回 key；行模型必须带 killKey 字段且 agent_start / bg_running 两处建行都写它。
@@ -3709,15 +3735,15 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             && /'sessionId=' \+ encodeURIComponent\(id\) \+ '&taskKey=' \+ encodeURIComponent\(killKey\)/.test(killFn)
             && /row\.killKey\.length > 0 \? row\.killKey : row\.key/.test(killFn),
             'killBgTask must POST /web/chat/bg/kill with form sessionId=<owner> & taskKey=<killKey||key> via the kernel relay channel');
-        const rowData = fs.readFileSync(path.join(__dirname, '..', 'data', 'app-data.ts'), 'utf8');
         assert.ok(/^\s*killKey: string/m.test(rowData), 'BgTaskRow must declare killKey (kernel bg_gate registry key)');
         assert.ok(/killKey: fieldString\(agentArgs, 'bgKey'\)/.test(hook), 'agent_start(bg) row must take killKey from args.bgKey');
         assert.ok(/killKey: bgKey/.test(hook), 'bg_running row killKey must equal its bgKey');
-        assert.ok(/@kill-bg="onKillBg"/.test(fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8')),
-            'app-chat must wire bubble @kill-bg to the hook');
-        console.log('PASS  bg-task-panel(mobile): polling tools skip tool blocks; panel no descendant selectors; bg_polling passive (no lid/scroll); 12-lang keys; anchor block (process=false, own segment); kill via /web/chat/bg/kill');
+        // kill 在会话级表里按 key 定位（不再扫尾条 blocks）
+        assert.ok(/const tasks: BgTaskRow\[\] = bgTasksOf\(conv\)/.test(killFn),
+            'killBgTask must locate the row in the session-level table, not in tail message blocks');
+        console.log('PASS  bg-task(mobile): session-level list + "···" menu sheet; bubble has zero background-task DOM; polling tools skip tool blocks; sheet has no descendant selectors; bg_polling passive (no lid/scroll); 12-lang keys; kill via /web/chat/bg/kill');
         // 【codereview P1-1/P2-3/P2-5 静态锁】bash 行只认 bg_done（按 bgKey），action_end 不得收口；
-        // kill 点击即 killed，bg_done / agent_end 不得覆盖；Stop 定格 reject；面板 watch 必须显式 import。
+        // kill 点击即 killed，bg_done / agent_end 不得覆盖；Stop 定格 reject；弹层 watch 必须显式 import。
         const doneBranch = extractBlockFrom(hook, "if (kind === 'bg_done') {");
         assert.ok(/settleBgDone\(conv, fieldString\(args, 'bgKey'\), exitCode\)/.test(doneBranch), 'bg_done branch must settle by args.bgKey');
         const settleDone = extractBlockFrom(hook, 'function settleBgDone(');
@@ -3729,14 +3755,26 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'settleBgAgentEnd: agent_end must not overwrite killed rows');
         assert.ok(!/settleBgTask\b/.test(hook), 'legacy settleBgTask (action_end closes bash rows) must be gone');
         const endBranch = extractBlockFrom(hook, "if (kind === 'action_end') {");
-        assert.ok(!/settleBg/.test(endBranch), 'P1-1: action_end(toolName=bash) must NOT close bg panel rows (only bg_done does)');
+        assert.ok(!/settleBg/.test(endBranch), 'P1-1: action_end(toolName=bash) must NOT close bg rows (only bg_done does)');
         assert.ok(/row\.killed = true/.test(extractBlockFrom(hook, 'function killBgTask(')), 'P2-3: killBgTask must mark killed immediately (before HTTP)');
         const onStop = extractBlockFrom(hook, 'function settleBgTasksOnStop(');
         assert.ok(/row\.status = 'reject'/.test(onStop) && !/row\.status = 'done'/.test(onStop), 'P2-5: settleBgTasksOnStop must freeze rows as reject, not done');
-        const panelSrc = fs.readFileSync(panelPath, 'utf8');
-        assert.ok(/import \{[^}]*\bwatch\b[^}]*\} from 'vue'/.test(panelSrc), 'P1-2: app-bg-task-panel uses watch → must import it from vue explicitly');
-        assert.ok(/row\.status === 'reject'\) return t\('chat\.bg_task_not_found'\)/.test(panelSrc), 'panel: reject rows show "任务已结束" (reuse bg_task_not_found), not "已完成"');
-        // sim 行为级锁：S30a 面板行 running→done / S30b bg_polling 提示行切换 / S30c kill+Stop 时序
+        assert.ok(/import \{[^}]*\bwatch\b[^}]*\} from 'vue'/.test(sheet), 'P1-2: app-bg-task-sheet uses watch → must import it from vue explicitly');
+        assert.ok(/row\.status === 'reject'\) return t\('chat\.bg_task_not_found'\)/.test(sheet), 'sheet: reject rows show "任务已结束" (reuse bg_task_not_found), not "已完成"');
+        // 锁 6：会话级累计 + 清空已结束 + 展示序
+        const clearFn = extractBlockFrom(hook, 'function clearFinishedBgTasks(');
+        assert.ok(/if \(tasks\[i\]\.status === 'loading'\) keep\.push\(tasks\[i\]\)/.test(clearFn) && /conv\.bgTasks = keep/.test(clearFn),
+            'clearFinishedBgTasks must keep running rows and drop only finished ones');
+        const sortFn = extractBlockFrom(hook, 'function sortedBgTasks(');
+        assert.ok(/a\.status === 'loading' \? 0 : 1/.test(sortFn) && /return b\.endedAt - a\.endedAt/.test(sortFn),
+            'sortedBgTasks: running rows on top, finished rows newest-first');
+        assert.ok(/bgTasksOf: sortedBgTasks/.test(hook) && /clearFinishedBgTasks,/.test(hook), 'hook must expose bgTasksOf / clearFinishedBgTasks');
+        // 会话对象在列表刷新 / 改名 / 置顶时都不得丢表
+        assert.ok(/bgTasks: existing != null \? existing\.bgTasks : \[\]/.test(hook), 'convFromSessionRow must preserve the session bg-task table');
+        for (const fn of ['function renameConversation(', 'function togglePin(']) {
+            assert.ok(/bgTasks: item\.bgTasks/.test(extractBlockFrom(hook, fn)), fn + ' must preserve the session bg-task table');
+        }
+        // sim 行为级锁：S30a 行 running→done / S30b bg_polling 提示行切换 / S30c kill+Stop 时序 / S30d 会话累计+清空
         const simBg = fs.readFileSync(path.join(__dirname, 'sim-mobile-runtime.cjs'), 'utf8');
         assert.ok(/S30a bg_running → agent_start\(background\)/.test(simBg) && /agent_end\(background\) → 子代理行 done/.test(simBg)
             && /P1-1：action_end\(toolName=bash\) 只是工具调用返回，bash 行必须仍 loading/.test(simBg)
@@ -3747,6 +3785,8 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/S30c bg_done\(exitCode≠0\)→reject/.test(simBg) && /P2-3：agent_end\(success:false\) 不得清掉 killed/.test(simBg)
             && /P2-5：Stop 后仍 loading 的 bash 行定格 reject/.test(simBg),
             'sim S30c (bg_done reject / kill not overwritten / Stop freezes reject) must exist');
+        assert.ok(/S30d 会话级累计/.test(simBg) && /气泡内零后台任务块/.test(simBg) && /清空已结束只清终态行/.test(simBg),
+            'sim S30d (session-level accumulation; zero bgtask blocks in the bubble; clear-finished keeps running rows) must exist');
     }
     /* ─── 输入框底部空白 + 文字居中（2026-11-30 真机截图报障）静态回归锁 ───
        禁令 1：app-chat 根节点不得再写 padding-bottom: env(safe-area-inset-bottom)——
@@ -4073,8 +4113,80 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'the pending measure timer must be cancellable (otherwise stale chains write measured/scale on a newer round)');
         assert.ok(/if \(round !== measureRound\) return/.test(captcha),
             'a stale measure callback must return before touching measured/scale');
+        /* 【P0 回归锁·触摸完全滑不动】2026-12 用户报障「移动端滑块触摸无法滑动」。
+           真因：measure() 用 uni.createSelectorQuery().in(instance).select('#captchaTrack') —— 全工程
+           唯一一处这么写；uvue(vapor)+rice-dialog 插槽语境下该回调不回来/返回空 rect，measured 永远
+           false，而 onTouchStart 第一道门禁就是 `!measured → return`，于是触摸毫无反应。
+           锁死：①量轨道必须走全工程统一口径 uni.getElementById + getBoundingClientRect()，
+           且不得再用 createSelectorQuery；②onTouchStart 必须先补量一次再决定拒绝（避免一次量不到
+           就永久锁死）；③touchmove 必须 preventDefault()（否则横滑被系统手势抢走→touchcancel）。 */
+        assert.ok(/uni\.getElementById\('captchaTrack'\)/.test(captcha)
+            && /getBoundingClientRect\(\)/.test(captcha),
+            'the track must be measured with uni.getElementById + getBoundingClientRect() (the convention used by app-chat/app-chat-bubble/rice-ui)');
+        assert.ok(!/createSelectorQuery/.test(captcha),
+            'measure() must not use uni.createSelectorQuery().in(instance) — in uvue(vapor) + rice-dialog slot it never resolves a real rect, so measured stays false forever and onTouchStart refuses every touch');
+        assert.ok(/if \(!measured\) measure\(\)/.test(captcha),
+            'onTouchStart must re-attempt measure() before refusing — otherwise one failed measurement permanently locks out dragging');
+        assert.ok(/e\.preventDefault\(\)/.test(captcha),
+            'onTouchMove must call e.preventDefault() — without it the system gesture recognizer steals the horizontal drag (touchmove truncated / turned into touchcancel)');
         assert.ok(/onUnmounted\(\(\): void => \{[\s\S]{0,200}cancelMeasure\(\)/.test(captcha),
-            'the pending measure chain must be cleared on unmount (it holds `instance` and would fire into a destroyed component)');
+            'the pending measure chain must be cleared on unmount (a stray timer must not fire into a destroyed component)');
+        /* 【codereview 回归锁】measure 改同步 getElementById 后 instance 已无用，
+           不得留下 getCurrentInstance 死代码（UTS 严格模式下未用变量也是负担）。 */
+        assert.ok(!/getCurrentInstance/.test(captcha),
+            'no dead getCurrentInstance may remain after the selectorQuery removal');
+        /* 【codereview 回归锁·load 轮次守卫】校验失败路径 working=true 时立刻 load() 换图，
+           此时用户取消 → 旧在途回包迟到写图/置 working=false，会污染下一轮。必须：
+           loadRound 每次 load() 递增 + visible→false 同步作废 + 成功/失败回调都比对轮次。 */
+        assert.ok(/let loadRound: number = 0/.test(captcha) && /loadRound\+\+/.test(captcha),
+            'load() must bump a round counter so stale challenge responses are discarded');
+        assert.ok(/watch\(\(\): boolean => props\.visible, \(shown: boolean\): void => \{\s*if \(!shown\) \{[\s\S]{0,200}loadRound\+\+/.test(captcha),
+            'closing the dialog (visible -> false) must void any in-flight load() response');
+        const loadBody = /gworkCaptchaChallenge\(\)\.then\(\(ch: GworkCaptchaChallenge\): void => \{([\s\S]*?)\n\t\t\}, \(\): void => \{([\s\S]*?)\n\t\t\}\)/.exec(captcha);
+        assert.ok(loadBody, 'the challenge then/fail handlers must exist');
+        for (const branch of [1, 2]) {
+            assert.ok(loadBody[branch].includes('if (round !== loadRound) return'),
+                'both the success and failure challenge handlers must drop responses from stale rounds');
+        }
+        /* 【codereview 回归锁·几何非法防护】gwork-auth.ts 只校验 id/master_image 非空，
+           tile/width 字段直转 Number —— NaN/负值/0 会毒进 tileStyle 与提交坐标
+           （Math.round(offsetX/NaN)）、scale=w/0=Infinity。必须在进交互前整包判非法。 */
+        assert.ok(/function isChallengeValid\(ch: GworkCaptchaChallenge\): boolean \{/.test(captcha)
+            && /if \(!isChallengeValid\(ch\)\)/.test(captcha),
+            'a challenge with NaN/negative/zero geometry must be rejected as failed instead of entering the drag/submit path');
+        assert.ok(!/ch\.width > 0 \? ch\.width : 300/.test(captcha),
+            'the width fallback to 300 is dead code once isChallengeValid guarantees width > 0 — remove it');
+        /* 【codereview 二轮回归锁·注释里的闭合序列】上一轮 isChallengeValid 的
+           注释写了 tile 通配字段名接 /width，其中「星号紧跟斜杠」把块注释提前闭合，
+           后面的中文变成裸代码 —— 组件必然编译失败（.cjs 的字符串断言根本看不到）。
+           锁死：整个 .uvue 的 script 块里块注释必须配对。 */
+        {
+            const scriptBody = /<script setup lang="ts">([\s\S]*?)<\/script>/.exec(captcha);
+            assert.ok(scriptBody, 'the captcha script block must exist');
+            const opens = (scriptBody[1].match(/\/\*/g) || []).length;
+            const closes = (scriptBody[1].match(/\*\//g) || []).length;
+            assert.ok(opens === closes,
+                'block comments in the captcha script must be balanced — a stray star-slash sequence inside a comment ' +
+                'terminates it early and turns the rest of the comment into bare code (compile error)');
+        }
+        /* 【codereview 二轮回归锁·verify 在途回包必须可作废】load 有轮次守卫而 verify 没有：
+           用户松手提交后立刻取消（弹层关闭），迟到的成功包仍会 emit('verified') 把过期
+           ticket 塞给调用方；迟到的失败包会 load() 让已关闭的弹层在后台取新挑战。
+           必须：verifyRound 提交时递增 + visible→false 同步作废 + 两个回调都比对。 */
+        assert.ok(/let verifyRound: number = 0/.test(captcha) && /verifyRound\+\+/.test(captcha),
+            'verify must have its own round counter so a late verify response after dialog close is discarded');
+        assert.ok(/if \(!shown\) \{[\s\S]{0,600}verifyRound\+\+/.test(captcha),
+            'closing the dialog must void any in-flight verify response (late success must not emit a stale ticket)');
+        const verifyBody = /gworkCaptchaVerify\(challengeId\.value, originX, originY\)\.then\(\(ticket: string\): void => \{([\s\S]*?)\n\t\t\}, \(\): void => \{([\s\S]*?)\n\t\t\}\)/.exec(captcha);
+        assert.ok(verifyBody, 'the verify then/fail handlers must exist');
+        for (const branch of [1, 2]) {
+            assert.ok(verifyBody[branch].includes('if (vRound !== verifyRound) return'),
+                'both the success and failure verify handlers must drop responses from voided rounds');
+        }
+        /* 【codereview 二轮回归锁·拖动中被关闭】visible→false 时 dragging 必须复位，
+           否则悬挂为 true，关闭后到达的 touchend 仍会走提交分支。 */
+        assert.ok(/if \(!shown\) \{[\s\S]{0,800}dragging = false/.test(captcha),
+            'closing the dialog mid-drag must reset dragging — a dangling true lets a late touchend submit after close');
         /* 【P0 回归锁·「换一张」不得连带取消整个登录流程】rice-dialog 的 confirm() 在
            没有 beforeClose 时会无条件 show.value=false 并同步 emit('update:show', false)；
            而「换一张」正是用 confirm 按钮实现的，于是：点换一张 → 换图 + 弹层自动关闭
@@ -4120,6 +4232,300 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             }
         }
         console.log('PASS  slider-captcha(mobile): login/register/send-code gated by runCaptcha → one-shot captcha_ticket (query); native-image slider with 4 touch phases, original-pixel coords, reload on failure; 6 keys × 12 langs');
+    }
+    /* ---- text_replace 收尾替换（2026-12-08 根治「总结输出两遍」）----
+       模型常见形态：先把总结当正文逐 token 流式吐完、再调 complete_task 提交同一段话
+       （往往略有扩写）。内核在批末才知道 complete_task 到来，那时正文早已上屏——
+       内核无法撤回已发出的帧，旧实现只能「判重」（逐字全等才跳过补发），扩写一个词
+       就判不等，于是 正文 + summary = 两份。内核已改发 text_replace 帧整段替换，
+       移动端本函数负责「就地把收尾正文段换成权威版本」。
+       这里真跑源码钉死语义，不锁字面量。 */
+    {
+        const raw = extractBlock('function replaceFinalText(');
+        // 去 TS 注解 → 可执行 JS（与 loadSortInWorkspace 同款手法）
+        const js = raw
+            .replace(/function replaceFinalText\([\s\S]*?\)\s*:\s*boolean\s*\{/, 'function replaceFinalText(conv, msg, state, text) {')
+            .replace(/:\s*ChatBlock\[\]/g, '')
+            .replace(/:\s*ChatBlock\s*\|\s*null/g, '')
+            .replace(/:\s*ChatBlock/g, '')
+            .replace(/:\s*TurnState/g, '')
+            .replace(/:\s*Conversation/g, '')
+            .replace(/:\s*ChatMessage/g, '')
+            .replace(/:\s*string/g, '')
+            .replace(/:\s*number/g, '')
+            .replace(/:\s*boolean/g, '');
+        /* 依赖桩：flushTextBuf / hasVisibleContent / previewOf / blockOf 同口径 */
+        const hasVisibleContent = (body) => String(body || '').trim().length > 0;
+        const previewOf = (s) => String(s || '').slice(0, 40);
+        const flushTextBuf = () => {};
+        /* 【2026-12-08 code review P1】源码新增 isChangesBlock 依赖（尾部钉底的变更卡必须跳过）。
+           桩必须与源码同语义：args === 'fileChanges' || changes.length > 0。 */
+        const isChangesBlock = (item) => item.args === 'fileChanges' || (Array.isArray(item.changes) && item.changes.length > 0);
+        // eslint-disable-next-line no-new-func
+        const replaceFinalText = new Function(
+            'flushTextBuf', 'hasVisibleContent', 'previewOf', 'isChangesBlock',
+            js + '; return replaceFinalText;'
+        )(flushTextBuf, hasVisibleContent, previewOf, isChangesBlock);
+
+        const mkBlock = (kind, body) => ({ kind, body, preview: '', status: 'done', id: kind + ':' + Math.random().toString(36).slice(2, 7) });
+        const mkChangesBlock = () => Object.assign(mkBlock('notice', '+3 -1'), { args: 'fileChanges', changes: [{ path: 'a.txt' }] });
+        const mkMsg = (blocks) => ({ blocks });
+        const mkState = () => ({ textKey: '', texts: 0 });
+        const mkConv = () => ({ id: 'c1', updatedAt: 0 });
+
+        // ① 命中收尾正文段 → 就地替换，过程正文原样保留（不产生第二份）
+        {
+            const proc = mkBlock('text', '先看这个文件。');
+            const fin = mkBlock('text', '## 完成\n改动已落地。');
+            const msg = mkMsg([proc, mkBlock('tool', 'read'), fin]);
+            const state = mkState(); state.texts = 2;
+            const conv = mkConv();
+            assert.equal(replaceFinalText(conv, msg, state, '## 完成\n改动已落地，测试全绿。'), true,
+                'must hit the trailing answer segment');
+            assert.equal(fin.body, '## 完成\n改动已落地，测试全绿。', 'the trailing segment is replaced in place');
+            assert.equal(proc.body, '先看这个文件。', 'process prose before the tool card must never be overwritten');
+            assert.equal(msg.blocks.filter((b) => b.kind === 'text').length, 2,
+                'replacement must not append a second answer block');
+            assert.equal(state.textKey, fin.id, 'the replaced segment becomes the current text segment');
+        }
+
+        // ② 尾部是工具卡（本轮没有流式收尾正文）→ false，交调用方追加；过程正文不得被覆盖
+        {
+            const proc = mkBlock('text', '先看这个文件。');
+            const msg = mkMsg([proc, mkBlock('tool', 'bash')]);
+            const state = mkState(); state.texts = 1;
+            const conv = mkConv();
+            assert.equal(replaceFinalText(conv, msg, state, '权威总结。'), false,
+                'a tool card at the tail means there is no streamed closing answer to replace');
+            assert.equal(proc.body, '先看这个文件。',
+                'process prose must not be swapped for the summary (would erase the process and move the answer before the card)');
+        }
+
+        // ③ 尾部是空段（正文指针推进留下的空壳）→ 跳过它继续往前
+        {
+            const fin = mkBlock('text', '## 完成');
+            const empty = mkBlock('text', '');
+            const msg = mkMsg([fin, empty]);
+            const state = mkState(); state.texts = 1;
+            const conv = mkConv();
+            assert.equal(replaceFinalText(conv, msg, state, '权威总结。'), true,
+                'an empty tail shell is not an answer segment; must keep scanning backwards');
+            assert.equal(fin.body, '权威总结。', 'the replacement lands on the segment that has content');
+            assert.equal(empty.body, '', 'the empty shell stays empty');
+        }
+
+        // ④ 空 summary → 不动作
+        {
+            const fin = mkBlock('text', '## 完成');
+            const msg = mkMsg([fin]);
+            const state = mkState(); state.texts = 1;
+            const conv = mkConv();
+            assert.equal(replaceFinalText(conv, msg, state, ''), false, 'empty summary must not trigger a replacement');
+            assert.equal(fin.body, '## 完成', 'existing answer must not be cleared');
+        }
+
+        /* ⑤ 【2026-12-08 code review P1 回归锁】尾部钉着变更卡时必须跳过它继续往前找。
+           变更卡被 sinkChangesBlocks 恒钉在 blocks 末尾，而它【不只】在 done 之后到达
+           （applyFileChanges 自己的注释：被动快照常在思考/工具之间到达）。于是
+           「本轮中途来了变更卡 → 流式吐完总结 → complete_task」这种真实形态下，尾部是
+           notice 块 —— 旧实现 break → 返回 false → 调用方追加 = 正文 + summary 两份。 */
+        {
+            const proc = mkBlock('text', '先看这个文件。');
+            const fin = mkBlock('text', '## 完成\n改动已落地。');
+            const card = mkChangesBlock();
+            const msg = mkMsg([proc, mkBlock('tool', 'read'), fin, card]);
+            const state = mkState(); state.texts = 2;
+            const conv = mkConv();
+            assert.equal(replaceFinalText(conv, msg, state, '权威总结。'), true,
+                'a pinned changes card at the tail is a run-level snapshot, not this turn\'s last output — must be skipped');
+            assert.equal(fin.body, '权威总结。', 'the replacement lands on the real trailing answer segment');
+            assert.equal(proc.body, '先看这个文件。', 'process prose untouched');
+            assert.equal(card.args, 'fileChanges', 'the changes card itself must not be touched');
+            assert.equal(msg.blocks.filter((b) => b.kind === 'text').length, 2, 'no second answer block appended');
+        }
+        /* ⑤-b 变更卡之外没有可替换的收尾正文（过程正文 + 工具卡 + 变更卡）→ 仍然 false，
+           绝不把工具卡之前的过程正文换成总结。 */
+        {
+            const proc = mkBlock('text', '先看这个文件。');
+            const msg = mkMsg([proc, mkBlock('tool', 'bash'), mkChangesBlock()]);
+            const state = mkState(); state.texts = 1;
+            const conv = mkConv();
+            assert.equal(replaceFinalText(conv, msg, state, '权威总结。'), false,
+                'skipping the card must not make a process segment look like a closing answer');
+            assert.equal(proc.body, '先看这个文件。', 'process prose must never be swapped for the summary');
+        }
+
+        /* ⑤ 帧分支接线：text_replace 必须走 replaceFinalText，且未命中时退回 appendFinalText
+           （模型没流式正文就提交时不能丢交付）；known 名单必须含 text_replace，否则每轮告警。 */
+        assert.ok(/if \(kind === 'text_replace'\) \{[\s\S]{0,900}?replaceFinalText\(conv, msg, state, text\)[\s\S]{0,300}?appendFinalText\(conv, msg, state, text\)/.test(SRC),
+            'the text_replace branch must try replaceFinalText and fall back to appendFinalText');
+        assert.ok(/const known: string\[\] = \[[^\]]*'text_replace'/.test(SRC),
+            "text_replace must be in the known-frame list or every turn logs an unknown-frame warning");
+
+        console.log('PASS  text-replace-final-answer(mobile): complete_task wrap-up replaces the trailing answer segment in place (process prose + tool cards untouched, no second copy); tool-card tail falls back to append; empty tail shells skipped; wired branch + known list');
+    }
+
+    /* ---------------- 41) 侧栏/内容区：分批异步加载 + 三处骨架屏（2026-12-08） ----------------
+     * 用户报障：「侧栏消息加载是一个接口统一加载的，消息一多接口性能肯定很差」+「刚进去加载历史
+     * 消息没有加载动画，空白显示半天才出来」。
+     * 修复链必须整体存活，任何一环被改回去，症状原样复发：
+     *   内核 sessions 支持 limit/offset（且无参仍全量，桌面端不受影响）
+     *   → 移动端 refreshConversations 只拉「工作空间清单 + 全局首页 + 已展开工作区的窗口」
+     *   → 未展开的工作空间零请求；展开才按页拉；翻页续拉
+     *   → 侧栏对话区/工作区清单/工作区子列表三处骨架屏，聊天内容区历史骨架屏。 */
+    {
+        const root41 = path.join(__dirname, '..', '..');
+        const hook41 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const drawer41 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-conv-drawer', 'app-conv-drawer.uvue'), 'utf8');
+        const chat41 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
+        const server41 = fs.readFileSync(path.join(root41, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        const session41 = fs.readFileSync(path.join(root41, 'gourd-work', 'core', 'src', 'session', 'mod.rs'), 'utf8');
+
+        /* ① 内核：分页参数是 opt-in（无参 = 全量）。桌面端与旧移动端都不传 limit，
+           一旦改成「必须传 limit」或把全量分支删掉，桌面侧栏会直接空掉。 */
+        assert.ok(/struct SessionsQuery \{[\s\S]{0,400}?limit: Option<usize>[\s\S]{0,200}?offset: Option<usize>/.test(server41),
+            'kernel SessionsQuery must accept optional limit/offset');
+        assert.ok(/Some\(limit\) => \{[\s\S]{0,1200}?list_sessions_paged\(/.test(server41),
+            'kernel must route paged requests through list_sessions_paged');
+        assert.ok(/None => \{[\s\S]{0,2400}?list_sessions_in\(&dir\)/.test(server41),
+            'kernel must keep the un-paged full listing branch (desktop calls sessions without limit)');
+        assert.ok(/None => \{[\s\S]{0,2400}?\(items, None, None\)/.test(server41),
+            'the un-paged branch must report no paging fields, so desktop reads `data` alone as before');
+        assert.ok(/body\["total"\] = serde_json::json!\(total\);\s*body\["hasMore"\] = serde_json::json!\(has_more\.unwrap_or\(false\)\);/.test(server41),
+            'kernel must report total/hasMore so the client can size its load-more affordance');
+        /* 分页必须先过滤再切窗：全局区要剔除绑定项目的会话，若先切窗再过滤，
+           页面会变短且 hasMore 撒谎。 */
+        assert.ok(/list_sessions_paged\([\s\S]{0,300}?bound_root\(id\)\.is_none\(\)/.test(server41),
+            'paged global listing must filter project-bound sessions BEFORE the window is cut');
+        /* 排序必须有 id 兜底：read_dir 顺序随机，同毫秒的两条若顺序不定，翻页会出现重复或漏行。 */
+        assert.ok(/entries\.sort_by\(\|a, b\| b\.2\.cmp\(&a\.2\)\.then_with\(\|\| a\.0\.cmp\(&b\.0\)\)\)/.test(session41),
+            'paged listing must sort by (last_activity desc, id asc) so pages never duplicate or drop a row');
+        assert.ok(/pub struct SessionPage \{[\s\S]{0,200}?pub has_more: bool/.test(session41),
+            'SessionPage must expose has_more');
+        for (const t41 of ['paging_walks_every_session_exactly_once', 'paged_total_counts_filtered_candidates_and_window_is_full',
+            'paged_offset_past_the_end_is_empty_and_terminal', 'paged_listing_of_a_missing_dir_is_empty_not_an_error',
+            'paged_listing_still_skips_empty_shells']) {
+            assert.ok(session41.includes('fn ' + t41 + '()'), 'kernel paging test must survive: ' + t41);
+        }
+
+        /* ② 移动端 refresh：禁止回到「每个 root 都拉」。roots 只能是全局 + 已展开的工作区。 */
+        const refresh41 = hook41.slice(hook41.indexOf('export async function refreshConversations(): Promise<void> {'),
+            hook41.indexOf('/* ---------------- 工作区会话按页加载'));
+        assert.ok(/const roots: string\[\] = \[''\]\s*projects\.value\.forEach\(\(item\): void => \{\s*if \(wsCursorOf\(item\.root\)\.loaded\) roots\.push\(item\.root\)/.test(refresh41),
+            'refreshConversations must only fetch the global area plus workspaces the user already expanded');
+        assert.ok(!/projects\.value\.forEach\(\(item\): void => \{\s*roots\.push\(item\.root\)/.test(refresh41),
+            'refreshConversations must NOT fetch every workspace root up front (that is the perf regression this fix removed)');
+        assert.ok(/'root=' \+ encodeURIComponent\(root\) \+ '&limit=' \+ limit\.toString\(\) \+ '&offset=0'/.test(refresh41),
+            'refreshConversations must request a paged window, not the full list');
+        /* 刷新已展开的工作区要按「当前窗口宽度」重拉，否则翻过页的行会在一次刷新后整段消失。
+           实现已把宽度计算抽成 wsWindowSize(cursor)（refresh 与展开/翻页共用同一口径），
+           锁两条：①fetchRoot 必须用该 helper 算 limit；②helper 本体必须是
+           Math.max(WS_PAGE_SIZE, cursor.offset)。 */
+        assert.ok(/const limit: number = wsWindowSize\(cursor\)/.test(refresh41),
+            'refreshing an expanded workspace must re-fetch its current window width via wsWindowSize(cursor) (not just the first page)');
+        assert.ok(/function wsWindowSize\(cursor: WsCursor\): number \{\s*return Math\.max\(WS_PAGE_SIZE, cursor\.offset\)\s*\}/.test(hook41),
+            'wsWindowSize must return Math.max(WS_PAGE_SIZE, cursor.offset) — a refreshed window narrower than the loaded pages would drop earlier rows');
+        /* 游标推进按请求宽度而非返回行数：内核会丢窗口内的空壳会话。
+           实现已抽成 applyPage(cursor, offset, limit, items, body)：翻页游标
+           offset+limit；refresh 归并里窗口只增不减（翻页先落地时不得收窄）。 */
+        assert.ok(/cursor\.offset = paged \? offset \+ limit : 0/.test(hook41),
+            'paging cursor must advance by the requested window (offset + limit), not by returned rows (shells are dropped inside the window)');
+        assert.ok(/cursor\.offset = Math\.max\(cursor\.offset, result\.page\)/.test(refresh41),
+            'refresh must never narrow an already-wider window (a page landing mid-refresh must not be clamped back)');
+        assert.ok(/if \(append && !cursor\.hasMore\) return/.test(hook41), 'load-more must stop at the end of the list');
+        assert.ok(/if \(inflight != null\) return/.test(hook41), 'a second tap on a loading workspace must not fire a duplicate request');
+
+        /* ②-b 【code review P1】老内核（忽略 limit/offset、不回 total/hasMore）不得常驻
+           「加载更多」空转：旧兜底「返回满页就当还有」会让按钮永远在、每点一次全量重拉。 */
+        assert.ok(/const paged: boolean = typeof moreRaw === 'boolean' \|\| typeof totalRaw === 'number'/.test(hook41),
+            'pagination must be detected from the kernel response (no total/hasMore = legacy kernel = no paging)');
+        assert.ok(!/items\.length >= limit/.test(hook41) && !/items\.length >= WS_PAGE_SIZE/.test(hook41),
+            'the "full page means there is more" fallback must be gone — it made load-more spin forever against a legacy kernel');
+
+        /* ②-c 【code review P1】refresh 与翻页并发：翻出来的更早行不得被「服务端没回 = 没了」清掉。
+           deepIds 登记翻页得到的行，refresh 归并据此保留。 */
+        assert.ok(/deepIds\.add\(item\.id\)/.test(hook41) && /return deepIds\.has\(item\.id\)/.test(refresh41),
+            'rows fetched by paging live outside the refresh window and must survive a concurrent refresh (deepIds)');
+        assert.ok(/wsPending\.set\(root, isAppend\)/.test(hook41) && /flushWsPending\(\)/.test(refresh41),
+            'a load-more tapped while a refresh is in flight must be queued and flushed, not silently dropped');
+        assert.ok(/if \(wsEpochOf\(root\) !== epoch\) return/.test(hook41),
+            'a page whose cursor was rewritten by a concurrent refresh must be discarded, not merged into a narrower window');
+
+        /* ③ 展开才加载：侧栏 toggleWs 必须触发首屏拉取，且已拉过的不重复拉。 */
+        assert.ok(/if \(!workspaceLoaded\(root\)\) loadWorkspaceSessions\(root\)/.test(drawer41),
+            'expanding a workspace must trigger its first page (and only when not loaded yet)');
+        assert.ok(/onLoadMoreWs[\s\S]{0,80}?loadWorkspaceSessions\(root, true\)/.test(drawer41),
+            'the load-more affordance must append the next page');
+        assert.ok(/v-if="workspaceFirstLoading\(ws\.root\)"[\s\S]{0,400}?app-drawer__sk-row--sub/.test(drawer41),
+            'the workspace sub-list must show skeleton rows while its first page is loading');
+        /* 【code review P1】全局对话区也必须能翻页：refresh 只拉首窗，第 21 条起若没有入口
+           就在移动端永久不可见（上一版是功能回退）。 */
+        assert.ok(/const globalFabVisible: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{[\s\S]{0,260}?globalHasMore\(\)/.test(drawer41),
+            'the global area must expose a load-more affordance gated on globalHasMore() (rows past the first window must be reachable)');
+        assert.ok(/v-if="globalFabVisible" class="app-drawer__fab" @click="onGlobalFab"/.test(drawer41),
+            'the global conversation area must render the floating load-more chip');
+        assert.ok(/onGlobalFab[\s\S]{0,200}?loadWorkspaceSessions\('', true\)/.test(drawer41),
+            'tapping the global load-more chip must fetch the next page of the global area');
+        /* 「加载更多」是悬浮图标钮（桌面端 2026-12 拍板：不要占一整行的文字按钮）。 */
+        assert.ok(/&__fab \{[\s\S]{0,200}?position: absolute;[\s\S]{0,120}?bottom: 4px;/.test(drawer41),
+            'the load-more chip must float at the bottom of its list (absolute), not occupy a row');
+        assert.ok(!/app-drawer__more-text/.test(drawer41) || !/v-if="workspaceHasMore\(ws\.root\)" class="app-drawer__more"/.test(drawer41),
+            'load-more must not regress to a full-width text row');
+        /* 【code review P2】工作区拉取失败要有可重试的失败态，而不是一片空白。 */
+        assert.ok(/workspaceFailed\(ws\.root\)[\s\S]{0,300}?onRetryWs\(ws\.root\)/.test(drawer41),
+            'a failed workspace load must render a tappable retry row (it used to be blank)');
+        /* 【code review P0】首屏骨架必须真的出现：旧判据带 remoteHint.length === 0，而
+           remoteHint 在列表为空时恒返回引导文案 —— 冷启动恰好「列表空 + loading」，条件永假，
+           侧栏两处骨架在最主要的那一次加载里一次都不会出现。 */
+        assert.ok(/const tasksLoading: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*return listLoading\.value && !listSettled\.value && defaultConversations\.value\.length === 0/.test(drawer41),
+            'the conversation skeleton must be gated on listLoading + never-settled (NOT on remoteHint being empty — that made it never fire on cold start)');
+        assert.ok(/const spacesLoading: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*return listLoading\.value && !listSettled\.value && projectWorkspaces\.value\.length === 0/.test(drawer41),
+            'the workspace-list skeleton must be gated on listLoading + never-settled');
+        assert.ok(!/listLoading\.value && defaultConversations\.value\.length === 0 && remoteHint/.test(drawer41),
+            'the remoteHint gate must be gone (it is always truthy on an empty list)');
+        assert.ok(/v-if="remoteHint\.length > 0 && !firstLoading"/.test(drawer41),
+            'the guide hint must be suppressed while the first-load skeleton is showing');
+        /* 【code review P2】骨架是「正在第一次拉」的语义：已响应过之后不得每次刷新闪骨架。 */
+        assert.ok(/const listSettled: Ref<boolean> = ref<boolean>\(false\)/.test(hook41) && /listSettled\.value = true/.test(refresh41),
+            'listSettled must flip after the first response so an empty area does not flash skeletons on every refresh');
+        assert.ok(/listSettled\.value = false/.test(hook41), 'device switch must reset listSettled so the new device shows a first-load skeleton');
+        assert.ok(/v-if="tasksLoading"[\s\S]{0,400}?app-drawer__sk-row/.test(drawer41), 'the conversation area must render skeleton rows while loading');
+        assert.ok(/v-if="spacesLoading"[\s\S]{0,400}?app-drawer__sk-row--ws/.test(drawer41), 'the workspace list must render skeleton rows while loading');
+        /* 骨架底色必须是主题 token：写死色值在暗色模式下会变成一块亮斑。 */
+        assert.ok(!/#(?:[0-9a-fA-F]{3,8})\b/.test(drawer41.slice(drawer41.indexOf('&__skeleton'), drawer41.indexOf('@keyframes drawer-skeleton-breathe'))),
+            'drawer skeleton styles must use theme tokens, not hard-coded colors');
+        assert.ok(/animation-name: drawer-skeleton-breathe/.test(drawer41) && /@keyframes drawer-skeleton-breathe/.test(drawer41),
+            'drawer skeleton must animate (opacity breathing)');
+
+        /* ④ 聊天内容区：历史骨架必须盖过占位气泡。
+           真因：loadMessagesInner 会先铺一条 AI 占位气泡，「消息为空」永远为假，
+           所以按 messages.length 出骨架永远不会触发——这正是「空白半天」的成因。 */
+        assert.ok(/v-if="historyLoading"[\s\S]{0,600}?app-chat__sk-row/.test(chat41),
+            'the chat body must render a history skeleton while history is loading');
+        assert.ok(/v-else-if="messages\.length > 0"/.test(chat41),
+            'the message list must be v-else-if so the skeleton and the list are never both visible');
+        assert.ok(/markHistoryLoading\(id\)/.test(hook41) && /unmarkHistoryLoading\(id\)/.test(hook41),
+            'history loading must be tracked per session');
+        assert.ok(/const historyLoadingOf: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*return isHistoryLoading\(activeConvId\.value\)/.test(hook41),
+            'historyLoading must be derived from the active session id (not from message length)');
+        /* 【code review P2】重试期间旧任务收尾不得清掉新任务刚置上的骨架。 */
+        assert.ok(/if \(loadingMessages\.get\(id\) === task\) \{\s*loadingMessages\.delete\(id\)\s*unmarkHistoryLoading\(id\)/.test(hook41),
+            'releasing a history task must only clear the flag when it still owns the slot (retry deletes then re-requests)');
+        assert.ok(/clearHistoryLoading\(\)/.test(hook41), 'device switch must drop stale history-loading flags');
+        assert.ok(/clearWsCursors\(\)/.test(hook41), 'device switch must drop stale workspace paging cursors');
+        assert.ok(/animation-name: chat-skeleton-breathe/.test(chat41) && /@keyframes chat-skeleton-breathe/.test(chat41),
+            'chat skeleton must animate (opacity breathing)');
+        assert.ok(!/#(?:[0-9a-fA-F]{3,8})\b/.test(chat41.slice(chat41.indexOf('&__skeleton'), chat41.indexOf('@keyframes chat-skeleton-breathe'))),
+            'chat skeleton styles must use theme tokens, not hard-coded colors');
+
+        /* ⑤ 新增文案必须在 12 份语言包里齐活。 */
+        for (const f41 of ['zh-Hans.json', 'zh-Hant.json', 'en.json', 'ja.json', 'de.json', 'el.json', 'es.json', 'fr.json', 'pt.json', 'ro.json', 'ru.json', 'vi.json']) {
+            const pack41 = fs.readFileSync(path.join(__dirname, '..', 'locale', f41), 'utf8');
+            assert.ok(/"conv\.loadMore":\s*"[^"]+"/.test(pack41), 'conv.loadMore must exist in ' + f41);
+            assert.ok(/"conv\.loadFailed":\s*"[^"]+"/.test(pack41), 'conv.loadFailed must exist in ' + f41);
+        }
+
+        console.log('PASS  paged-lazy-load(mobile+kernel): kernel sessions take limit/offset (un-paged stays full for desktop); refresh fetches only global + expanded workspaces; expand triggers first page, load-more appends (global area included); floating icon chip, not a row; skeletons fire on cold start and never re-flash; legacy kernel cannot spin load-more; concurrent refresh cannot wipe paged rows; failed workspace load is retryable; 12-lang copy');
     }
     console.log('ALL MOBILE CHECKS PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });

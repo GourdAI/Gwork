@@ -634,6 +634,25 @@
             if (!open) clearBatchGuide(header);
             return;
         }
+        /* 【运行中一律不建窗 · 2026-12-08 用户三次拍板】
+           用户原话：「为什么要建窗啊，默认不都是折叠起来的嘛，不用去考虑高度啊」「就真实的
+           和别的工具一样显示不行嘛？只不过思考是流式加内容的而已，现在搞得这么复杂」。
+           此前我按「单成员不建窗 / 多成员建窗」分档做过两轮真机实测，两轮都被判为负优化并
+           回退（单成员版 CLS 0.0079→0.0228 反而差 3 倍）。本轮按用户指令直接取最简形态：
+           running 态批次【完全平铺】——成员像任何普通工具卡一样按文档流自然堆叠，不量高度、
+           不写负 margin、不打 clip、不画自绘滚动条、不挂 ResizeObserver。
+           为什么这一档与前两档不同：前两档仍保留「已建窗则继续维护」的路径，实测往复正是
+           发生在【建窗态的每一次内容增长】里（清补偿→flush→重量→写补偿，末成员负 margin 与
+           scrollToBottom 置底互相打架）。整档拿掉后，运行期对 DOM 的几何写入恒为零，
+           往复在物理上无从产生。
+           closed（收口后 / 用户点开历史批次）仍建窗：内容不再增长，补偿稳定，限高才有意义，
+           用户拍板的「历史批次展开限高 + 内部滚动」形态不受影响。 */
+        if (header.getAttribute('data-batch-state') === 'running') {
+            if (header.classList && header.classList.contains('turn-batch-windowed')) {
+                teardownWindow(header, 'running-flat');
+            }
+            return;
+        }
         /* 【隐藏会话不量测 · 2026-11-25 用户报障「切到别的任务再切回来，限高窗没了，
            过一会儿才恢复」】切走的会话容器 display:none（setActiveSession 只 hide 不卸 DOM），
            ticker 每秒仍会对全部 windowed 盖子调 refreshWindow —— 隐藏态量几何全是 0/折叠值，
@@ -2399,62 +2418,27 @@ function scrollbarTargetFor(bubble, ev) {
         setInterval(function () {
             var hs = document.querySelectorAll('.turn-batch-header[data-batch-state="running"]');
             for (var i = 0; i < hs.length; i++) {
+                /* 【running 态整档不建窗 · 2026-12-08 用户三次拍板】见 refreshWindow 的
+                   running-flat 分支：运行中批次完全平铺，成员按文档流自然堆叠。
+                   ticker 对 running 盖子【只刷文案、零几何读写】——既不评估平铺探针
+                   （windowFitsLive 会读 offsetTop 强制同步布局），也不做建窗差分。
+                   这条是「每秒盲刷 reflow」问题的彻底解：运行期不碰任何布局属性。 */
                 setLabel(hs[i], windowTranslate());
-                /* 运行窗随内容长高：思考/工具正文流式增长不触发 noteProcessInsert
-                   （同一节点内追加），只有周期重量才能把新高度算进 overflow。
-                   贴底跟随/上滑暂停语义由 refreshWindow 内部维护。
-                   【盲刷 → 差分变化驱动 · 2026-11-25】旧实现每秒无条件 refreshWindow：
-                   清光全部补偿再重量，即使几何一像素未变。paintWindow 写放大已抑制
-                   （值未变跳过写入），真正没抑制的是【清补偿 → flush → 重量】这段
-                   读写链本身：每秒一次强制同步 reflow（真机实测 Chromium layout
-                   计数随秒线性上涨，长会话多批并行时 CPU 空转），且隐藏/压缩恢复等
-                   边缘路径若量出与缓存相同的 total，全部成员的 clip 会按【平铺零位移】
-                   重画一遍（视觉无感但 transform 缓存被重写）。改为 windowExtentLive
-                   差分实测：批次总高漂移超 0.5px 才真刷（流式增长场景天然满足，
-                   静态历史批零成本跳过）。差分 null（隐藏/无缓存）时维持旧全量刷，
-                   隐藏会话 refreshWindow 有 hiddenFromRoot 守卫自兜底。 */
-                /* 【平铺态建窗评估 · 2026-12-08】从未建窗的 open+running 批次此前没有任何
-                   周期入口：windowed 分支要求已建窗。思考流式追加（appendReasonChunkCore）
-                   / 卡体点开（notifyBatchWindowResize 旧实现）都不经过 noteProcessInsert
-                   ⇒ 平铺态批次无论长到多高都不限高，直到下一个工具事件到达才突然建窗。
-                   真机探针：思考块 124→408px，7s 内 windowed 恒 false。
-                   【归因边界 · 必须写清楚】这是一个【独立缺陷】，症状是「运行中不切会话时
-                   思考块长高也不限高」。它【不是】用户最初报的「切会话再切回后限高失效」的
-                   根因 —— 切回时 setActiveSession → refreshWindowsIn 会对容器内所有 open
-                   盖子（含平铺态）立刻调 refreshWindow，平铺态缺口在切回场景下会被兜住，
-                   不可能产生「切回后不生效、等一会儿才好」。用户那条症状的触发条件仍未
-                   捕获，靠 teardownWindow 的 [turn-window] teardown 诊断日志定位。
-                   修法：零样式写入的轻量探针 windowFitsLive（只读 offsetTop/rect.height，
-                   不清补偿、不 flush 写链）量平铺态总高，超窗才走 refreshWindow 建窗；未超窗
-                   不触碰任何样式 —— 不复活 2026-11-25 已消除的「每秒盲刷 reflow」。
-                   【无条件评估 · 不看任何历史标记】曾建窗与否一律平等评估：拆窗后
-                   「无人管」的场景天然被本分支覆盖，故「拆窗时刻」自愈机制整体删除
-                   （见 teardownWindow 注释的删除理由）。 */
-                if (hs[i].classList && !hs[i].classList.contains('turn-batch-windowed')
-                        && hs[i].getAttribute('data-batch-open') === 'true'
-                        && !windowFitsLive(hs[i])) {
-                    refreshWindow(hs[i], true);
-                }
-                if (hs[i].classList && hs[i].classList.contains('turn-batch-windowed')) {
-                    var d = windowExtentLive(hs[i]);
-                    if (d === null || Math.abs(d) > 0.5) refreshWindow(hs[i], true);
-                }
             }
-            /* 【code review 修复 2026-11】历史（closed）展开窗也要周期重量：
-               用户点开窗内工具卡/思考卡看结果（+320px 卡体）不经过任何批次入口，
-               旧实现 metrics/overflow 一次定格 → 展开内容被裁/后续内容重叠且永不自愈。
-               follow=false：历史回顾不强制贴底，只更新几何。同上差分降频。 */
+            /* 历史（closed）展开窗周期重量：用户点开窗内工具卡/思考卡看结果（+320px 卡体）
+               不经过任何批次入口，metrics/overflow 一次定格 → 展开内容被裁/后续内容重叠且
+               永不自愈。follow=false：历史回顾不强制贴底，只更新几何。
+               【running 已整档退出本循环】——running 态不建窗，见 refreshWindow 的
+               running-flat 分支与上方 ticker 首循环的说明。 */
             var cs = document.querySelectorAll('.turn-batch-header.turn-batch-windowed[data-batch-state="closed"]');
             for (var j = 0; j < cs.length; j++) {
                 var dc = windowExtentLive(cs[j]);
                 if (dc === null || Math.abs(dc) > 0.5) refreshWindow(cs[j], false);
             }
-            /* 平铺态 open 盖子（含 closed：用户点开历史批次的卡体）：同上探针，超窗即建窗。
-               【无条件评估 · 2026-12-08 code review】初版带「无拆窗时刻」的负向守卫，
-               缺陷实锤：「运行中建过窗 → 收口 → 用户点开且当时不超窗」的批次（= 全部
-               实时批次）收口时留痕、点开时不超窗拆窗不清痕，此后本分支恒被跳过，异步长高
-               （图片撑高 / 代码高亮 / 字体替换 / 宽度变化）永不限高。守卫已删。 */
-            var fs = document.querySelectorAll('.turn-batch-header:not(.turn-batch-windowed)[data-batch-open="true"]');
+            /* 平铺态 closed 盖子（用户点开历史批次、当时不超窗）：探针超窗即建窗。
+               仅 closed —— running 态一律不建窗，故选择器显式排除，避免每 tick 对
+               运行中盖子读 offsetTop（强制同步布局）。 */
+            var fs = document.querySelectorAll('.turn-batch-header:not(.turn-batch-windowed)[data-batch-open="true"][data-batch-state="closed"]');
             for (var k = 0; k < fs.length; k++) {
                 if (!windowFitsLive(fs[k])) refreshWindow(fs[k], false);
             }

@@ -1,54 +1,54 @@
 /* ===== bg-tasks.css =====
-   对话气泡内的「后台任务」面板（app-bg-tasks.js）。WorkBuddy 形态：
-   头部「时钟 + N 个后台任务运行中 + ×」，每行「状态图标 + 名称/描述 + 时长 + 悬停 🗑」。
-   视觉克制：不抢正文层级，与 .agent-card 同为气泡内的一级块；左右内边距与
-   .agent-card-header（10px）对齐，保证多块并列时左缘不参差。 */
+   右侧任务监控栏的「后台任务」分区（app-bg-tasks.js）。
+   【2026-12-08 用户拍板】旧形态是钉在对话气泡里的卡片（本轮所有后台任务往同一块里追加，
+   越插越长、压住正文），现整体迁到右栏：气泡内不再产生任何后台任务 DOM，本文件不再有
+   任何 .msg-bubble / 折叠态相关规则。
 
-.bg-task-panel { margin: 6px 0; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-secondary, transparent); font-size: 13px; color: var(--text-primary); overflow: hidden; }
-.msg-bubble > .bg-task-panel { position: relative; }
-/* 【2026-12-03 面板随整轮折叠】全终态面板是过程行（data-turn-process="other"）：折叠态被
-   `.msg-bubble > [data-turn-process]{display:none}` 隐藏，展开态被通用扁平化规则
-   （`.turn-compact-open > [data-turn-process]{border:0;background:transparent}`）抹掉边框与底色，
-   行就散成一列裸文本。面板是自带边框的独立块，展开态必须保住自身样式（与 .hitl-card 等同类）。 */
-.msg-bubble.turn-compact-open > [data-turn-process].bg-task-panel {
-    border: 1px solid var(--border-color) !important;
-    border-radius: 8px !important;
-    background: var(--bg-secondary, transparent) !important;
+   分区骨架复用 task-monitor.css 的 .tm-section / .tm-sec-head / .tm-sec-body（折叠由
+   app-task-monitor.js 的 initSections 统一接管）；本文件只管：标题右侧运行中计数徽标、
+   「清空已结束」按钮、任务行（状态图标 | 名称/描述 | 时长 | 悬停 🗑）。 */
+
+.tm-sec-count {
+    min-width: 16px; padding: 0 5px; margin-left: 2px; border-radius: 8px;
+    background: var(--border-input, rgba(127,127,127,.15)); color: var(--text-tertiary);
+    font-size: 11px; font-weight: 500; line-height: 16px; text-align: center;
+    font-variant-numeric: tabular-nums;
 }
-/* 【× 收起 · 用类不用 inline】展开态 app.css 的 `.turn-compact-open > [data-turn-process]
-   {display:block !important}`（特异性 0,3,0）会压过 inline `style="display:none"`
-   （!important 规则胜过非 important 的内联）——用户点 × 面板却收不起。本规则 0,4,0 + !important
-   反压，且 bg-tasks.css 在 app.css 之后加载。 */
-.msg-bubble > .bg-task-panel.bg-panel-closed[data-bg-panel] { display: none !important; }
+.tm-sec-count:empty { display: none; }
 
-/* 头部：时钟 + 文案 + 数量徽标 + 收起按钮（× 只收起，不改任务） */
-.bg-task-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: var(--text-secondary); font-size: 12px; }
-.bg-task-head-icon { display: inline-flex; align-items: center; color: var(--text-tertiary); }
-.bg-task-panel:not(.bg-all-done) .bg-task-head-icon { color: var(--accent); }
-.bg-task-head-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bg-task-head-count { flex: 0 0 auto; min-width: 18px; padding: 0 6px; border-radius: 9px; background: var(--border-input, rgba(127,127,127,.15)); color: var(--text-tertiary); font-size: 11px; line-height: 18px; text-align: center; }
-.bg-task-head-count:empty { display: none; }
-.bg-task-close { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-tertiary); cursor: pointer; opacity: 0; transition: opacity .15s ease, background-color .15s ease, color .15s ease; }
-/* 键盘可达：无悬停时 × 也要能 Tab 到并看见 */
-.bg-task-head:hover .bg-task-close, .bg-task-close:focus-visible, .bg-task-close:focus { opacity: 1; }
-.bg-task-close:hover { background: var(--border-input, rgba(127,127,127,.15)); color: var(--text-primary); }
+/* 「清空已结束」：分区正文下方的低强调文字按钮（无终态行时 hidden，不占位） */
+.tm-sec-clear {
+    display: block; margin: 0 12px 4px; padding: 3px 8px; border: 0; border-radius: 5px;
+    background: none; color: var(--text-tertiary); font-size: 11.5px; cursor: pointer; text-align: left;
+}
+.tm-sec-clear[hidden] { display: none; }
+.tm-sec-clear:hover { background: var(--bg-hover); color: var(--text-primary); }
 
 /* 行：状态图标 | 名称/描述（两行） | 时长 | 终止按钮 */
-.bg-task-list { padding: 0 10px; }
-.bg-task-list:empty { display: none; }
-.bg-task-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border-color); transition: opacity .4s ease; }
-.bg-task-row:first-child { border-top: 0; }
-.bg-task-row.bg-task-row-leaving { opacity: 0; }
+#tmBgTasksBody { padding: 0 12px 2px; }
+#tmBgTasksBody:empty { display: none; }
+.bg-task-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 4px; border-radius: 7px; min-width: 0;
+}
+.bg-task-row:hover { background: var(--bg-hover); }
+.bg-task-row + .bg-task-row { border-top: 1px solid var(--border-color); border-radius: 0 0 7px 7px; }
 .bg-task-row-icon { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; color: var(--text-tertiary); }
 .bg-task-row-main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.bg-task-row-title { color: var(--text-primary); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bg-task-row-desc { color: var(--text-tertiary); font-size: 12px; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-task-row-title { color: var(--text-primary); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-task-row-desc { color: var(--text-tertiary); font-size: 11px; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bg-task-row-desc:empty { display: none; }
-.bg-task-row-elapsed { flex: 0 0 auto; color: var(--text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.bg-task-kill { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--text-tertiary); cursor: pointer; opacity: 0; transition: opacity .15s ease, background-color .15s ease, color .15s ease; }
+.bg-task-row-elapsed { flex: 0 0 auto; color: var(--text-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bg-task-kill {
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent;
+    color: var(--text-tertiary); cursor: pointer; opacity: 0;
+    transition: opacity .15s ease, background-color .15s ease, color .15s ease;
+}
+/* 键盘可达：无悬停时 🗑 也要能 Tab 到并看见 */
 .bg-task-row:hover .bg-task-kill, .bg-task-kill:focus-visible, .bg-task-kill:focus { opacity: 1; }
 .bg-task-kill:hover { background: var(--bg-danger-subtle, rgba(229,83,75,.12)); color: var(--color-danger, #e5534b); }
-.bg-task-kill:disabled { opacity: .5; cursor: default; }
+.bg-task-kill:disabled { opacity: .35; cursor: progress; }
 
 /* 运行中：旋转小圆环（与 .agent-status-icon.loading 的绿色同源，不用 emoji） */
 .bg-task-spinner { display: inline-block; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--color-success, #4ac26b); border-right-color: transparent; animation: spin .9s linear infinite; }
@@ -59,10 +59,9 @@
 .bg-task-row.bg-killed .bg-task-row-elapsed, .bg-task-row.bg-failed .bg-task-row-elapsed { color: var(--text-secondary); }
 .bg-mark-killed { color: var(--text-tertiary); }
 .bg-task-row.bg-failed .bg-task-row-title { color: var(--text-secondary); }
-.bg-task-kill:disabled { opacity: .35; cursor: progress; }
 .bg-task-row.bg-killed .bg-task-row-title { text-decoration: line-through; color: var(--text-tertiary); }
 
 @media (prefers-reduced-motion: reduce) {
     .bg-task-spinner { animation-duration: 2.4s; }
-    .bg-task-row, .bg-task-close, .bg-task-kill { transition: none; }
+    .bg-task-row, .bg-task-kill { transition: none; }
 }

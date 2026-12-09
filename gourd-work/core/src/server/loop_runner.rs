@@ -207,6 +207,14 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
 
     let answer = result.final_answer.clone();
     if !answer.is_empty() {
+        // 【2026-12-08 code review P2 修复】定时任务会话同样落盘工具轨迹。
+        //
+        // WHY: `metadata.toolTrace` 是跨轮唯一留存的工具证据（`to_chat_messages` 会丢掉
+        // 全部 tool_calls 与 tool 结果）。交互式 `run_react_session` 已写入本字段，
+        // 而这里没写 —— 于是**每一条定时任务会话**的下一轮都拿不到轨迹，历史里只剩
+        // 一句「已完成」，正是「多轮之后零工具却宣称完成」的结构性成因。定时任务反复
+        // 在同一个会话里跑（同一 taskId），受此影响最重。
+        let tool_trace = crate::session::build_tool_trace(&result.messages);
         let _ = store.append_message(
             &session_id,
             &crate::session::StoredMessage {
@@ -217,7 +225,11 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
                 text: Some(answer.clone()),
                 blocks: None,
                 created_at: chrono::Utc::now().timestamp_millis(),
-                metadata: Some(serde_json::json!({"source": "loop", "taskId": task_id})),
+                metadata: Some(serde_json::json!({
+                    "source": "loop",
+                    "taskId": task_id,
+                    "toolTrace": tool_trace,
+                })),
             },
         );
     }

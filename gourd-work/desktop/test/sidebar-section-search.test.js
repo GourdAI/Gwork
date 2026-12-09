@@ -52,12 +52,18 @@ const MUTANTS = [
     ['restoreSection 不移除 data-filtering', UI, "$box.removeAttr('data-filtering');", "", /restoreSection 必须移除 data-filtering/],
     ['reapply 只重放一区', UI, "applySectionFilter('recent');\n        applySectionFilter('groups');", "applySectionFilter('recent');", /reapplySidebarFilter 必须两区各自重放/],
     /* 渲染顺序与全量渲染 */
-    ['recent 搜索框画在标题行之前', HIST, "html += recentHeaderHtml(recentTotal);\n        html += sidebarSearchBarHtml('recent');", "html += sidebarSearchBarHtml('recent');\n        html += recentHeaderHtml(recentTotal);", /recent 区顺序必须/],
+    ['recent 搜索框画在标题行之前', HIST, "html += recentHeaderHtml();\n        html += sidebarSearchBarHtml('recent');", "html += sidebarSearchBarHtml('recent');\n        html += recentHeaderHtml();", /recent 区顺序必须/],
     ['groups 搜索框画在 body 之后', HIST, "html += sidebarSearchBarHtml('groups');\n        html += '<div class=\"sidebar-groups\"'", "html += '<div class=\"sidebar-groups\"'\n        html += sidebarSearchBarHtml('groups');", /groups 区顺序必须/],
     ['recent 区搜索框打开仍折叠渲染', HIST, "var showN = (_recentExpanded || sidebarSearchOpen('recent')) ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);", "var showN = _recentExpanded ? recentTotal : Math.min(RECENT_LIMIT, recentTotal);", /recent 区搜索框打开时必须全量渲染/],
     ['搜索框打开仍带 data-collapsed', HIST, "if (sidebarSearchOpen(id)) return false;", "", /搜索框打开时本区不得带 data-collapsed/],
     ['搜索框未打开也渲染', HIST, "if (!st.open) return '';", "", /搜索框未打开时不渲染/],
-    ['搜索态仍画「展开更多」', HIST, "if (total > RECENT_LIMIT && !sidebarSearchOpen('recent')) {", "if (total > RECENT_LIMIT) {", /recent 区搜索框打开时不画「展开更多」/],
+    ['搜索态仍画「展开更多」', HIST, "if (total > RECENT_LIMIT && !sidebarSearchOpen('recent')) {", "if (total > RECENT_LIMIT) {", /recent 区搜索框打开时不画「加载更多」/],
+    /* 「加载更多」不得回到标题行（2026-12 用户拍板：底部图标钮） */
+    ['加载更多塞回标题行', HIST, "function recentHeaderHtml() {\n    return sidebarSectionHead('recent', 'app.sidebar.section_recent',", "function recentHeaderHtml() {\n    return sidebarSectionHead('recent', 'app.sidebar.section_recent',\n        '<button type=\"button\" class=\"section-more-btn\" data-act=\"recent-toggle\"></button>' +", /「加载更多」不得画在标题行/],
+    ['加载更多不画在列表底部', HIST, "html += recentMoreBtnHtml(recentTotal);", "", /「加载更多」必须画在 \.sidebar-recent 末尾/],
+    /* codereview P0：对话区按钮隐藏必须按本区块 data-filtering，不得用全局 sidebar-filtering */
+    ['对话区按钮改回全局 sidebar-filtering 隐藏（P0 回归）', CSS, '.sidebar-groups[data-filtering="1"] .proj-show-more,\n.sidebar-recent[data-filtering="1"] > .section-more-btn { display: none !important; }', '.sidebar-list.sidebar-filtering .proj-show-more,\n.sidebar-list.sidebar-filtering .section-more-btn { display: none !important; }', /对话区按钮不得被全局 \.sidebar-filtering 隐藏|对话区按钮隐藏必须按/],
+    ['applySectionFilter 不打 data-filtering', UI, "$box.attr('data-filtering', '1');", "", /applySectionFilter 必须给本区块 box 打 data-filtering/],
     /* 两区按钮改回 id（串区） */
     ['搜索按钮改回 id', HIST, "+ ' data-section-search=\"' + id + '\" data-i18n-title=\"app.sidebar.search\"", "+ ' id=\"sidebarSectionSearchBtn\" data-section-search=\"' + id + '\" data-i18n-title=\"app.sidebar.search\"", /两区共用按钮不得用 id/],
     /* 顶部全局搜索框复活 */

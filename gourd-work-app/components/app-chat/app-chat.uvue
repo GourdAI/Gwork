@@ -25,8 +25,31 @@
 		</view>
 
 		<view class="app-chat__body">
+			<!-- 历史加载骨架：会话首屏历史要等 replay 往返，期间旧实现是整片空白。
+				 骨架与真实气泡同节奏（AI 行左对齐、用户行右对齐），内容落位时位置不跳 -->
+			<view v-if="historyLoading" class="app-chat__skeleton" :style="msgColStyle">
+				<view class="app-chat__sk-row">
+					<view class="app-chat__sk-bar app-chat__sk-bar--w3"></view>
+					<view class="app-chat__sk-bar app-chat__sk-bar--w1"></view>
+				</view>
+				<view class="app-chat__sk-row app-chat__sk-row--user">
+					<view class="app-chat__sk-bubble app-chat__sk-bubble--w2"></view>
+				</view>
+				<view class="app-chat__sk-row">
+					<view class="app-chat__sk-bar app-chat__sk-bar--w2"></view>
+					<view class="app-chat__sk-bar app-chat__sk-bar--w4"></view>
+					<view class="app-chat__sk-bar app-chat__sk-bar--w3"></view>
+				</view>
+				<view class="app-chat__sk-row app-chat__sk-row--user">
+					<view class="app-chat__sk-bubble app-chat__sk-bubble--w1"></view>
+				</view>
+				<view class="app-chat__sk-row">
+					<view class="app-chat__sk-bar app-chat__sk-bar--w1"></view>
+					<view class="app-chat__sk-bar app-chat__sk-bar--w3"></view>
+				</view>
+			</view>
 			<!-- list-view 原生回收列表，结构对齐 uni-ai-x 的 uni-ai-chat.uvue -->
-			<list-view v-if="messages.length > 0" id="app-chat-list" :key="activeId" direction="vertical" class="app-chat__scroll"
+			<list-view v-else-if="messages.length > 0" id="app-chat-list" :key="activeId" direction="vertical" class="app-chat__scroll"
 				:show-scrollbar="false" :initial-scroll-bottom="initialScrollBottom" :scroll-anchoring="true"
 				:scroll-top="scrollTop" :scroll-into-view="scrollIntoViewId" :lower-threshold="48"
 				@scroll="onListScroll" @scrolltolower="onListLower" @scrollend="onListScrollEnd"
@@ -39,7 +62,7 @@
 							:class="msg.role === 'user' ? 'app-chat__bubble-wrap--user' : 'app-chat__bubble-wrap--ai'">
 							<app-chat-bubble :message="msg" :show-head="headIds.indexOf(msg.id) >= 0"
 								@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
-								@retry-history="onRetryHistory" @kill-bg="onKillBg"></app-chat-bubble>
+								@retry-history="onRetryHistory"></app-chat-bubble>
 						</view>
 					</view>
 				</list-item>
@@ -76,6 +99,11 @@
 			:root="artifactRoot" @close="artifactSheetVisible = false"
 			@retry="onReloadArtifacts"></app-artifact-sheet>
 
+		<!-- 后台任务弹层（2026-12-08 用户拍板：从气泡迁到「···」菜单）。会话级累计，
+		     本会话一条后台任务都没有时不提供入口（menuActions 里按需出项）。 -->
+		<app-bg-task-sheet v-if="bgTaskSheetVisible" :visible="bgTaskSheetVisible" :rows="bgTaskRows"
+			@close="bgTaskSheetVisible = false" @kill="onKillBg" @clear-finished="onClearFinishedBg"></app-bg-task-sheet>
+
 		<!-- APP 端禁用原生 dialogPage：其关闭动画期内重开会叠开原生页，滞留的透明页会吞掉全屏点击 -->
 		<rice-action-sheet v-model:show="menuVisible" :actions="menuActions" :use-dialog-page="false"
 			:custom-style="sheetStyle" :cancel-text="t('conv.cancel')" @select="onMenuSelect"></rice-action-sheet>
@@ -101,6 +129,7 @@
 	import AppModelSheet from '@/components/app-model-sheet/app-model-sheet.uvue'
 	import AppPlusSheet from '@/components/app-plus-sheet/app-plus-sheet.uvue'
 	import AppArtifactSheet from '@/components/app-artifact-sheet/app-artifact-sheet.uvue'
+	import AppBgTaskSheet from '@/components/app-bg-task-sheet/app-bg-task-sheet.uvue'
 	import AppInputDialog from '@/components/app-input-dialog/app-input-dialog.uvue'
 	import AppChatBubble from '@/components/app-chat-bubble/app-chat-bubble.uvue'
 	import type { ActionSheetAction } from '@/uni_modules/rice-ui/components/rice-action-sheet/type.uts'
@@ -108,6 +137,7 @@
 	import { DEFAULT_WORKSPACE } from '@/data/app-data'
 	import { pickCamera, pickAlbum, pickFile, mergeAttachments } from '@/utils/attach-picker'
 	import type { AskAnswer, ChatBlock, ChatMessage, PendingAttachment } from '@/data/app-data'
+	import type { BgTaskRow } from '@/data/app-data'
 
 	defineOptions({
 		name: 'app-chat',
@@ -146,7 +176,8 @@
 	const {
 		activeConversation,
 		renameConversation, togglePin, removeConversation, sendMessage, stopMessage,
-		approveHitl, answerQuestion, setQuestionAnswer, retryHistory, killBgTask
+		approveHitl, answerQuestion, setQuestionAnswer, retryHistory,
+		killBgTask, bgTasksOf, clearFinishedBgTasks, historyLoading
 	} = useConversations()
 
 	const {
@@ -175,6 +206,7 @@
 	const modelSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const plusSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const artifactSheetVisible: Ref<boolean> = ref<boolean>(false)
+	const bgTaskSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const renameVisible: Ref<boolean> = ref<boolean>(false)
 	const menuVisible: Ref<boolean> = ref<boolean>(false)
 	const scrollTop: Ref<number> = ref<number>(0)
@@ -254,13 +286,21 @@
 		const conv = activeConversation.value
 		return conv != null && conv.pinned
 	})
+	/* 后台任务（会话级，2026-12-08 用户拍板：从气泡迁到「···」菜单）：
+	   整会话累计、跨轮不清空；running 置顶、终态按结束时间倒序。
+	   一条后台任务都没有时不提供菜单项（空入口是纯噪音）。 */
+	const bgTaskRows: ComputedRef<BgTaskRow[]> = computed<BgTaskRow[]>((): BgTaskRow[] => {
+		const conv = activeConversation.value
+		return conv != null ? bgTasksOf(conv) : []
+	})
+	const hasBgTasks: ComputedRef<boolean> = computed<boolean>((): boolean => bgTaskRows.value.length > 0)
 	const menuActions: ComputedRef<ActionSheetAction[]> = computed<ActionSheetAction[]>((): ActionSheetAction[] => {
-		return [
-			{ name: t('chat.menu.artifacts'), value: 'artifacts' },
-			{ name: t('conv.menu.rename'), value: 'rename', icon: 'edit' },
-			{ name: pinned.value ? t('conv.menu.unpin') : t('conv.menu.pin'), value: 'pin' },
-			{ name: t('conv.menu.remove'), value: 'remove', icon: 'delete', color: 'var(--color-error)' }
-		]
+		const actions: ActionSheetAction[] = [{ name: t('chat.menu.artifacts'), value: 'artifacts' }]
+		if (hasBgTasks.value) actions.push({ name: t('chat.menu.bgTasks'), value: 'bgTasks' })
+		actions.push({ name: t('conv.menu.rename'), value: 'rename', icon: 'edit' })
+		actions.push({ name: pinned.value ? t('conv.menu.unpin') : t('conv.menu.pin'), value: 'pin' })
+		actions.push({ name: t('conv.menu.remove'), value: 'remove', icon: 'delete', color: 'var(--color-error)' })
+		return actions
 	})
 
 	// 切换会话时让 list-view 整体重建并从底部开始（对齐 uni-ai-x：空列表不开 initial-scroll-bottom，
@@ -275,6 +315,8 @@
 		listViewport = 0
 		// 产物清单按会话隔离：切走必须失效，否则上一条会话的产物会冒充当前会话
 		resetArtifacts()
+		// 后台任务弹层同理按会话隔离：切走必须关掉，否则上一会话的任务行冒充当前会话
+		bgTaskSheetVisible.value = false
 	})
 
 	// 助手名称（桌面上可在「设置 → 通用」改名）：设备上线后再拉一次，
@@ -388,7 +430,7 @@
 		if (scrollFixTimer !== -1) clearTimeout(scrollFixTimer)
 	})
 
-	/** 返回键拦截：聊天态内嵌弹层（重命名 > 长按菜单 > 产物 > 加号 > 模型 > 运行环境）先消化，
+	/** 返回键拦截：聊天态内嵌弹层（重命名 > 长按菜单 > 后台任务 > 产物 > 加号 > 模型 > 运行环境）先消化，
 	 *  宿主 onBackPress 经 ref 调用；返回 true 表示已消费。
 	 *  不做这一环时返回键会直接把会话抽屉盖上来，z-index 更高的弹层成孤儿浮在抽屉上 */
 	function handleBack(): boolean {
@@ -398,6 +440,10 @@
 		}
 		if (menuVisible.value) {
 			menuVisible.value = false
+			return true
+		}
+		if (bgTaskSheetVisible.value) {
+			bgTaskSheetVisible.value = false
 			return true
 		}
 		if (artifactSheetVisible.value) {
@@ -463,6 +509,10 @@
 			loadArtifacts(conv)
 			return
 		}
+		if (key === 'bgTasks') {
+			bgTaskSheetVisible.value = true
+			return
+		}
 		if (key === 'rename') {
 			renameVisible.value = true
 			return
@@ -523,12 +573,19 @@
 		stopMessage(conv.id)
 	}
 
-	/* 后台任务面板行 🗑：终止单个后台任务（POST /web/chat/bg/kill，与 interrupt 同一中转
+	/* 后台任务弹层行 🗑：终止单个后台任务（POST /web/chat/bg/kill，与 interrupt 同一中转
 	   通道）。只取消该任务的子 token，不动整轮 run；结果 toast 由 hook 统一处理。 */
 	function onKillBg(taskKey: string): void {
 		const conv = activeConversation.value
 		if (conv == null) return
 		killBgTask(conv.id, taskKey)
+	}
+
+	/* 「清空已结束」：只清终态行，running 行不动（hook 内按会话表重写）。 */
+	function onClearFinishedBg(): void {
+		const conv = activeConversation.value
+		if (conv == null) return
+		clearFinishedBgTasks(conv)
 	}
 
 	/* ---- 交互卡（ask 问答 / HITL 审批）：气泡转发上来的三项操作，
@@ -727,6 +784,58 @@
 			font-size: 12px;
 			text-align: center;
 			color: var(--color-text-tertiary);
+		}
+
+		/* 历史加载骨架：行节奏对齐真实消息（AI 左 / 用户右），落位零位移。
+		   呼吸只动 opacity——原生端 keyframes 里插值颜色不可靠。 */
+		&__skeleton {
+			flex-direction: column;
+			padding-top: 18px;
+		}
+
+		&__sk-row {
+			flex-direction: column;
+			margin-bottom: 22px;
+
+			/* 用户行：靠右的一枚气泡块（真实用户消息是右对齐的定宽气泡） */
+			&--user {
+				align-items: flex-end;
+			}
+		}
+
+		&__sk-bar {
+			height: 12px;
+			margin-bottom: 10px;
+			border-radius: 6px;
+			background-color: var(--color-bg-hover);
+			animation-name: chat-skeleton-breathe;
+			animation-duration: 1.1s;
+			animation-iteration-count: infinite;
+			animation-timing-function: ease-in-out;
+
+			&--w1 { width: 78%; }
+			&--w2 { width: 92%; }
+			&--w3 { width: 64%; }
+			&--w4 { width: 56%; }
+		}
+
+		&__sk-bubble {
+			height: 38px;
+			border-radius: 16px;
+			background-color: var(--color-bg-hover);
+			animation-name: chat-skeleton-breathe;
+			animation-duration: 1.1s;
+			animation-iteration-count: infinite;
+			animation-timing-function: ease-in-out;
+
+			&--w1 { width: 46%; }
+			&--w2 { width: 58%; }
+		}
+
+		@keyframes chat-skeleton-breathe {
+			0% { opacity: 1; }
+			50% { opacity: 0.45; }
+			100% { opacity: 1; }
 		}
 	}
 </style>

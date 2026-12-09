@@ -184,13 +184,13 @@ pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBod
     let Some(model) = model else {
         return Json(serde_json::json!({
             "code": 500,
-            "description": "生成摘要失败: no model configured"
+            "description": "failed to generate summary: no model configured"
         }));
     };
 
     let (combined_diff, stat_info) = gitops::collect_diff_for_summary(&repo, &files);
     let prompt = format!(
-        "请根据以下 Git diff 变更内容，生成提交信息摘要。\n\n变更统计：{}\n\n--- Diff 内容 ---\n{}",
+        "Generate a commit message summary from the following Git diff.\n\nChange statistics: {}\n\n--- Diff content ---\n{}",
         stat_info, combined_diff
     );
 
@@ -198,7 +198,7 @@ pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBod
         Ok(c) => c,
         Err(e) => return Json(serde_json::json!({
             "code": 500,
-            "description": format!("生成摘要失败: {}", e)
+            "description": format!("failed to generate summary: {}", e)
         })),
     };
     // The system prompt is load-bearing, not decoration. The Java kernel runs this
@@ -226,13 +226,13 @@ pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBod
             if is_tool_call_hallucination(&summary) {
                 return Json(serde_json::json!({
                     "code": 500,
-                    "description": "生成摘要失败: 模型返回了工具调用而非提交信息，请重试"
+                    "description": "failed to generate summary: the model returned a tool call instead of a commit message, please retry"
                 }));
             }
             if summary.trim().is_empty() {
                 return Json(serde_json::json!({
                     "code": 500,
-                    "description": "生成摘要失败: 模型返回空内容，请重试"
+                    "description": "failed to generate summary: the model returned empty content, please retry"
                 }));
             }
             Json(serde_json::json!({
@@ -242,7 +242,7 @@ pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBod
         }
         Err(e) => Json(serde_json::json!({
             "code": 500,
-            "description": format!("生成摘要失败: {}", e)
+            "description": format!("failed to generate summary: {}", e)
         })),
     }
 }
@@ -250,18 +250,18 @@ pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBod
 /// System prompt for commit-message generation, mirroring the output rules of
 /// the Java kernel's `git-summary.md` agent definition.
 const GIT_SUMMARY_SYSTEM_PROMPT: &str = "\
-你是一位版本控制分析专家，任务是根据给定的 Git diff 生成一条提交信息。
+You are a version-control analysis expert. Your task is to generate one commit message from the given Git diff.
 
-重要约束：
-- diff 内容已完整提供在用户消息中。你没有被授予任何工具，也无法执行命令；\
-不要尝试调用工具、不要输出任何形式的工具调用或函数调用标记、不要要求执行 git 命令。
-- 所有结论必须来自给定的 diff 内容，严禁凭文件名臆测改动。
+Important constraints:
+- The diff is provided in full in the user message. You have been granted no tools and cannot run commands; \
+do not attempt to call tools, do not output tool-call or function-call markup of any kind, and do not ask for git commands to be run.
+- Every conclusion must come from the given diff. Never guess what changed from a file name.
 
-提交信息规范：
-- 格式为 `<type>: <description>`，必要时空一行后补充正文。
-- type 取值：feat、fix、refactor、docs、test、chore、perf、ci。
-- 只输出提交信息本身，不得附加署名、生成工具标记、代码围栏或任何元信息。
-- 语言精准克制，严禁使用表情符号。";
+Commit message format:
+- Format: `<type>: <description>`, optionally followed by a blank line and a body.
+- Allowed types: feat, fix, refactor, docs, test, chore, perf, ci.
+- Output the commit message itself only — no signature, no generator tag, no code fence, no metadata of any kind.
+- Precise, restrained language. Never use emoji.";
 
 /// Detect a reply that is a tool/function call rather than prose.
 ///
@@ -464,9 +464,9 @@ mod tests {
     #[test]
     fn system_prompt_forbids_tool_calls_and_pins_format() {
         let p = GIT_SUMMARY_SYSTEM_PROMPT;
-        assert!(p.contains("没有被授予任何工具"), "must state no tools are available");
-        assert!(p.contains("不要尝试调用工具"), "must forbid attempting tool calls");
+        assert!(p.contains("granted no tools"), "must state no tools are available");
+        assert!(p.contains("do not attempt to call tools"), "must forbid attempting tool calls");
         assert!(p.contains("<type>: <description>"), "must pin the commit-message format");
-        assert!(p.contains("只输出提交信息本身"), "must forbid meta-commentary");
+        assert!(p.contains("Output the commit message itself only"), "must forbid meta-commentary");
     }
 }

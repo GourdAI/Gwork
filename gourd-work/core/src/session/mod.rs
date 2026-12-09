@@ -338,7 +338,12 @@ struct StreamIndex {
     /// rescan the whole file on **every** re-open of a finished session — the
     /// exact mobile symptom this cache exists to remove.
     mtime: Option<std::time::SystemTime>,
-    probes: Vec<CachedProbe>,
+    /// Shared so committing an index never memcpy's 548k probes (≈27 MB) while
+    /// holding the **process-wide** cache mutex. That clone was measured to
+    /// stretch an 8-way concurrent replay from 0.55 s to 1.86 s: every other
+    /// session's scan blocked on a lock held for a pure memory copy. With
+    /// `Arc` the commit is an atomic increment.
+    probes: std::sync::Arc<Vec<CachedProbe>>,
     /// `latest_seq` / `last_run_id` of the covered prefix.
     latest_seq: i64,
     last_run_id: Option<String>,
@@ -347,6 +352,213 @@ struct StreamIndex {
 
 const INDEX_CACHE_MAX_ENTRIES: usize = 64;
 const INDEX_CACHE_MAX_BYTES: u64 = 64 << 20;
+
+// ── On-disk index sidecar ────────────────────────────────────────────────
+//
+// WHY (measured, 2026-12-08, real 80.5 MB / 548k-line session): the in-memory
+// index cache only helps a process that has ALREADY scanned the file. The
+// desktop kernel restarts (and a phone opening a session after one) pay the
+// full 1.95 s cold scan again, and the mobile request shape
+// (`rounds=4&maxBytes=8MB`, 157 ms warm) is dominated by it at 2.16 s cold.
+// Persisting the index next to the stream turns that into a ~40 ms sidecar
+// read, so the cold path stops scaling with stream size at all.
+//
+// The sidecar is strictly a cache: every field is re-validated against the
+// live file, and anything that does not match exactly falls back to the full
+// scan. It is written atomically (temp file + rename) so a crash can never
+// leave a half-written index that would be trusted.
+const INDEX_SIDECAR_SUFFIX: &str = ".idx";
+const INDEX_SIDECAR_MAGIC: &[u8; 8] = b"GWKIDX01";
+/// Bump when `CachedProbe`'s meaning or layout changes, so a sidecar written
+/// by an older kernel is rejected instead of mis-paged.
+const INDEX_SIDECAR_VERSION: u32 = 1;
+
+fn index_sidecar_path(stream: &PathBuf) -> PathBuf {
+    let mut s = stream.as_os_str().to_os_string();
+    s.push(INDEX_SIDECAR_SUFFIX);
+    PathBuf::from(s)
+}
+
+fn system_time_to_nanos(t: Option<std::time::SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// FNV-1a over the payload: a corrupt or truncated sidecar must never be
+/// trusted, because a wrong index silently mis-pages history.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// Write the index sidecar atomically. Best-effort: a failure here only costs
+/// the next process its cold scan, so it must never fail a replay request.
+fn write_index_sidecar(
+    stream: &PathBuf,
+    covered_len: u64,
+    mtime: Option<std::time::SystemTime>,
+    probes: &[CachedProbe],
+    latest_seq: i64,
+    last_run_id: Option<&str>,
+) {
+    use std::io::Write;
+    let mut payload: Vec<u8> = Vec::with_capacity(probes.len() * 24 + 32);
+    let put = |payload: &mut Vec<u8>, v: u64| payload.extend_from_slice(&v.to_le_bytes());
+    put(&mut payload, latest_seq as u64);
+    put(&mut payload, covered_len);
+    put(&mut payload, system_time_to_nanos(mtime));
+    let run = last_run_id.unwrap_or("");
+    put(&mut payload, run.len() as u64);
+    payload.extend_from_slice(run.as_bytes());
+    put(&mut payload, probes.len() as u64);
+    for p in probes {
+        payload.push(match p.kind {
+            None => 0u8,
+            Some("text") => 1,
+            Some("reason") => 2,
+            Some(_) => 0,
+        });
+        payload.push(u8::from(p.is_user));
+        payload.extend_from_slice(&p.owner.to_le_bytes());
+        // `None` seq is encoded as i64::MIN + 1 so 0 stays a real seq.
+        payload.extend_from_slice(&p.seq.unwrap_or(i64::MIN + 1).to_le_bytes());
+        payload.extend_from_slice(&(p.subs.as_ref().map(|s| s.len()).unwrap_or(0) as u64).to_le_bytes());
+        payload.extend_from_slice(&p.off.to_le_bytes());
+        payload.extend_from_slice(&(p.len as u64).to_le_bytes());
+        if let Some(subs) = p.subs.as_ref() {
+            for s in subs.iter() {
+                payload.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(payload.len() + 32);
+    out.extend_from_slice(INDEX_SIDECAR_MAGIC);
+    out.extend_from_slice(&INDEX_SIDECAR_VERSION.to_le_bytes());
+    out.extend_from_slice(&fnv1a(&payload).to_le_bytes());
+    out.extend_from_slice(&payload);
+
+    let target = index_sidecar_path(stream);
+    let tmp = target.with_extension("idx.tmp");
+    let ok = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&out))
+        .and_then(|_| std::fs::rename(&tmp, &target));
+    if ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Read and fully validate a persisted index. Returns `None` on ANY doubt —
+/// bad magic, wrong version, checksum mismatch, truncation, or a probe whose
+/// recorded offset/length does not match the live file — so the caller falls
+/// back to a real scan. A stale sidecar can only ever cost time, never
+/// correctness.
+fn read_index_sidecar(
+    stream: &PathBuf,
+    file_len: u64,
+    mtime: Option<std::time::SystemTime>,
+) -> Option<(Vec<CachedProbe>, i64, Option<String>, u64)> {
+    let raw = std::fs::read(index_sidecar_path(stream)).ok()?;
+    if raw.len() < 8 + 4 + 8 {
+        return None;
+    }
+    if &raw[..8] != INDEX_SIDECAR_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    if version != INDEX_SIDECAR_VERSION {
+        return None;
+    }
+    let stored_sum = u64::from_le_bytes(raw[12..20].try_into().ok()?);
+    let payload = &raw[20..];
+    if fnv1a(payload) != stored_sum {
+        return None;
+    }
+
+    let mut at = 0usize;
+    // An explicit cursor rather than a closure: the loop below reads `at`
+    // between reads, which a closure capturing `&mut at` forbids.
+    fn take(payload: &[u8], at: &mut usize, n: usize) -> Option<u64> {
+        let end = at.checked_add(n)?;
+        let slice = payload.get(*at..end)?;
+        *at = end;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(slice);
+        Some(u64::from_le_bytes(b))
+    }
+    let latest_seq = take(payload, &mut at, 8)? as i64;
+    let covered_len = take(payload, &mut at, 8)?;
+    let stored_mtime = take(payload, &mut at, 8)?;
+    let run_len = take(payload, &mut at, 8)? as usize;
+    let run_bytes = payload.get(at..at.checked_add(run_len)?)?;
+    at += run_len;
+    let last_run_id = std::str::from_utf8(run_bytes).ok().map(|s| s.to_string());
+    let count = take(payload, &mut at, 8)? as usize;
+
+    // The sidecar may only cover a prefix of the live file (append-only
+    // growth). A shrink or a same-length rewrite is a rewrite we cannot
+    // distinguish from an append, so the conservative rule rebuilds.
+    if covered_len > file_len {
+        return None;
+    }
+    if covered_len == file_len && stored_mtime != system_time_to_nanos(mtime) {
+        return None;
+    }
+    // Bound the work a corrupt `count` could cause before allocating.
+    if count > (payload.len() / 38).max(1) + 1 {
+        return None;
+    }
+
+    let mut probes: Vec<CachedProbe> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let meta = payload.get(at..at.checked_add(2 + 8 + 8 + 8 + 8 + 8)?)?;
+        at += 2 + 8 + 8 + 8 + 8 + 8;
+        let kind = match meta[0] {
+            1 => Some("text"),
+            2 => Some("reason"),
+            _ => None,
+        };
+        let is_user = meta[1] != 0;
+        let rd = |o: usize| -> u64 {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&meta[o..o + 8]);
+            u64::from_le_bytes(b)
+        };
+        let owner = rd(2);
+        let raw_seq = rd(10) as i64;
+        let seq = if raw_seq == i64::MIN + 1 { None } else { Some(raw_seq) };
+        let subs_len = rd(18) as usize;
+        let off = rd(26);
+        let len = rd(34) as u32;
+        let subs = if subs_len == 0 {
+            None
+        } else {
+            let bytes = subs_len.checked_mul(8)?;
+            let s = payload.get(at..at.checked_add(bytes)?)?;
+            at += bytes;
+            let v: Vec<i64> = s
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap_or([0; 8])))
+                .collect();
+            Some(std::sync::Arc::new(v))
+        };
+        // A probe may never point past the bytes the sidecar claims to cover:
+        // pass 2 seeks to `[off, off+len)` and would read another line.
+        if off.checked_add(len as u64)? > covered_len {
+            return None;
+        }
+        probes.push(CachedProbe { seq, kind, owner, is_user, subs, off, len });
+    }
+    if at != payload.len() {
+        return None;
+    }
+    Some((probes, latest_seq, last_run_id, covered_len))
+}
 
 fn stream_index_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, StreamIndex>> {
     static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, StreamIndex>>> =
@@ -591,12 +803,12 @@ fn split_coalesced_delta(v: &serde_json::Value) -> Option<Vec<serde_json::Value>
 /// - Commit never overwrites an entry that already covers more bytes (two
 ///   concurrent scans of the same file: the longer coverage wins; the other's
 ///   work is discarded, never mixed in).
-fn probe_index(path: &PathBuf) -> (Vec<CachedProbe>, i64, Option<String>) {
+fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option<String>) {
     let Ok(file) = std::fs::File::open(path) else {
-        return (Vec::new(), 0, None);
+        return (std::sync::Arc::new(Vec::new()), 0, None);
     };
     let Ok(meta) = file.metadata() else {
-        return (Vec::new(), 0, None);
+        return (std::sync::Arc::new(Vec::new()), 0, None);
     };
     let len = meta.len();
 
@@ -630,13 +842,69 @@ fn probe_index(path: &PathBuf) -> (Vec<CachedProbe>, i64, Option<String>) {
         })
     };
 
+    // Prefix reuse without copying: the cached `Arc` is shared, and only a
+    // file that actually grew needs a fresh vector (`Arc::make_mut` clones
+    // once, when the prefix is still referenced).
     let mut probes: Vec<CachedProbe> = Vec::new();
     let mut agg: (i64, Option<String>) = (0, None);
     let mut covered: u64 = 0;
-    if let Some(e) = cached {
-        probes = e.probes;
+    let mut shared: Option<std::sync::Arc<Vec<CachedProbe>>> = None;
+    let mut cached = cached;
+    if cached.is_none() {
+        // No in-process entry — this process has never scanned the file. Try
+        // the persisted sidecar before paying the full scan: a desktop restart
+        // or a phone's first open is exactly this path, and it measured 1.95 s
+        // cold on a real 80.5 MB / 548k-line session versus ~40 ms to read the
+        // sidecar back.
+        //
+        // The sidecar is a PREFIX, exactly like an in-memory entry: it feeds the
+        // normal reuse path below rather than returning early, so a file that
+        // grew since the sidecar was written still gets its tail scanned and
+        // its index advanced. (Returning early here would freeze the index at
+        // the persisted coverage and silently drop every later frame.)
+        if let Some((p, latest, run, cov)) = read_index_sidecar(path, len, meta.modified().ok()) {
+            cached = Some(StreamIndex {
+                covered_len: cov,
+                mtime: meta.modified().ok(),
+                probes: std::sync::Arc::new(p),
+                latest_seq: latest,
+                last_run_id: run,
+                last_used: std::time::Instant::now(),
+            });
+        }
+    }
+    if let Some(e) = cached.take() {
         agg = (e.latest_seq, e.last_run_id);
         covered = e.covered_len;
+        if covered >= len {
+            // Unchanged (or a shrink we cannot trust — but `cached` was already
+            // filtered to append-growth/same-len-same-mtime, so this is the
+            // hot re-open path): return the shared index as-is, zero copies.
+            let latest = agg.0;
+            let run = agg.1;
+            let arc = e.probes;
+            // Re-insert under the lock so the entry keeps its LRU position.
+            let mtime = e.mtime;
+            let mut guard = stream_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let keep_existing = guard
+                .get(path)
+                .map(|existing| existing.covered_len >= covered)
+                .unwrap_or(false);
+            if !keep_existing {
+                guard.insert(
+                    path.clone(),
+                    StreamIndex { covered_len: covered, mtime, probes: arc.clone(), latest_seq: latest, last_run_id: run.clone(), last_used: std::time::Instant::now() },
+                );
+            }
+            return (arc, latest, run);
+        }
+        shared = Some(e.probes);
+    }
+    if let Some(arc) = shared.take() {
+        probes = match std::sync::Arc::try_unwrap(arc) {
+            Ok(v) => v,
+            Err(a) => (*a).clone(),
+        };
     }
 
     // `None` = do not store (seek failed, or the tail exceeded the memory
@@ -702,6 +970,10 @@ fn probe_index(path: &PathBuf) -> (Vec<CachedProbe>, i64, Option<String>) {
         }
     }
     let (latest_seq, last_run_id) = (agg.0, agg.1);
+    let probes = std::sync::Arc::new(probes);
+    // Whether THIS scan is the one that advanced the cached coverage, and
+    // therefore the one allowed to persist the sidecar.
+    let mut persist: Option<(u64, Option<std::time::SystemTime>)> = None;
     if let Some(covered_len) = new_covered {
         let now = std::time::Instant::now();
         // Fresh mtime at commit (not the pre-scan one): if a writer appended
@@ -718,17 +990,23 @@ fn probe_index(path: &PathBuf) -> (Vec<CachedProbe>, i64, Option<String>) {
             .map(|existing| existing.covered_len >= covered_len)
             .unwrap_or(false);
         if !keep_existing {
+            // `Arc::clone` is a refcount bump: the 27 MB / 548k-probe memcpy the
+            // old `probes.clone()` did **while holding this process-wide mutex**
+            // is gone. That copy was the measured reason an 8-way concurrent
+            // replay degraded 0.55 s → 1.86 s — every other session waited on a
+            // lock held for nothing but a memory copy.
             guard.insert(
                 path.clone(),
                 StreamIndex {
                     covered_len,
                     mtime,
-                    probes: probes.clone(),
+                    probes: std::sync::Arc::clone(&probes),
                     latest_seq,
                     last_run_id: last_run_id.clone(),
                     last_used: now,
                 },
             );
+            persist = Some((covered_len, mtime));
         }
         if guard.len() > INDEX_CACHE_MAX_ENTRIES {
             // Evict least-recently-used entries until back under the cap.
@@ -741,87 +1019,25 @@ fn probe_index(path: &PathBuf) -> (Vec<CachedProbe>, i64, Option<String>) {
                 guard.remove(k);
             }
         }
+        // The guard drops here, before any disk write below.
+        drop(guard);
+    }
+    // 【2026-12-08 code review P1】Persist the sidecar **after** releasing the
+    // process-wide cache mutex. It used to be written while still holding it:
+    // serialising 548k probes (~23 MB) + write + rename under a global lock is
+    // strictly worse than the 27 MB memcpy this change set out to remove — it
+    // re-introduced exactly the "every other session waits on a lock held for
+    // something that is not the cache" stall, with a disk write on top.
+    //
+    // Correctness does not depend on the in-memory entry and the sidecar being
+    // written in lockstep: the sidecar is re-validated on every read (magic,
+    // version, checksum, coverage vs. live length/mtime, per-probe bounds), so
+    // a reader can only ever see a valid-but-older prefix — which the normal
+    // append-reuse path then extends — or reject it and rescan.
+    if let Some((covered_len, mtime)) = persist {
+        write_index_sidecar(path, covered_len, mtime, &probes, latest_seq, last_run_id.as_deref());
     }
     (probes, latest_seq, last_run_id)
-}
-
-/// Coalesce a run of consecutive delta frames from one owner bucket into one.
-///
-/// `text`/`reason` are append-only on the frontend (`appendContentChunk(...,
-/// true)` / `appendReasonChunk`), so concatenating N deltas into one frame is
-/// an exact projection. Owner fields (`phase`, `runId`, `createdAt`, `args`)
-/// come from the **first** frame; `eventSeq` comes from the **last** frame,
-/// so the frontend's `lastEventSeq` cursor still covers every seq in the run
-/// and the live gate (`seq <= lastEventSeq → drop`) deduplicates correctly.
-fn push_coalesced(out: &mut Vec<serde_json::Value>, run: &mut Vec<serde_json::Value>) {
-    if run.is_empty() {
-        return;
-    }
-    if run.len() == 1 {
-        let only = run.pop().expect("non-empty");
-        out.push(only);
-        return;
-    }
-    let mut text = String::new();
-    let mut max_seq = 0i64;
-    // Sub-frame bookkeeping of the durable line (`seqs`/`lens`/`seqFrom`, see
-    // `append_stream_frame`): a run may span both new coalesced lines and old
-    // per-token lines, so the projection concatenates whatever each member
-    // carries — a member without the arrays is one sub-frame of its own.
-    let mut seqs: Vec<serde_json::Value> = Vec::new();
-    let mut lens: Vec<serde_json::Value> = Vec::new();
-    let mut merged_count = 0usize;
-    for f in run.iter() {
-        if let Some(t) = f.get("text").and_then(|v| v.as_str()) {
-            text.push_str(t);
-        }
-        if let Some(s) = f.get("eventSeq").and_then(|v| v.as_i64()) {
-            max_seq = max_seq.max(s);
-        }
-        let member_count = f
-            .get("coalesced")
-            .and_then(|v| v.as_u64())
-            .map(|c| c as usize)
-            .unwrap_or(1);
-        merged_count += member_count;
-        match (
-            f.get("seqs").and_then(|v| v.as_array()).cloned(),
-            f.get("lens").and_then(|v| v.as_array()).cloned(),
-        ) {
-            (Some(s), Some(l)) if s.len() == l.len() && !s.is_empty() => {
-                seqs.extend(s);
-                lens.extend(l);
-            }
-            // No bookkeeping (a raw per-token line, or a hand-written test
-            // line): derive it from the frame itself.
-            _ => {
-                if let Some(s) = f.get("eventSeq").and_then(|v| v.as_i64()) {
-                    seqs.push(serde_json::json!(s));
-                }
-                lens.push(serde_json::json!(
-                    f.get("text").and_then(|v| v.as_str()).map(|t| t.len()).unwrap_or(0)
-                ));
-            }
-        }
-    }
-    let mut first = run[0].clone();
-    if let Some(obj) = first.as_object_mut() {
-        obj.insert("text".into(), serde_json::Value::String(text));
-        if max_seq > 0 {
-            obj.insert("eventSeq".into(), serde_json::json!(max_seq));
-        }
-        // Derived-view marker: the durable log is never rewritten. The
-        // frontend ignores unknown fields.
-        obj.insert("coalesced".into(), serde_json::json!(merged_count));
-        // Keep the sub-frame arrays consistent with the merged text so the
-        // result can be re-projected (older page / second pass) losslessly.
-        if !seqs.is_empty() {
-            obj.insert("seqs".into(), serde_json::Value::Array(seqs));
-            obj.insert("lens".into(), serde_json::Value::Array(lens));
-        }
-    }
-    out.push(first);
-    run.clear();
 }
 
 /// The scan behind [`SessionStore::load_replay_window`].
@@ -904,18 +1120,15 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
                 read_end = last_idx + 1;
             }
         }
-        let lines = read_probe_range(path, &probes, begin, read_end);
-        let mut idx = begin;
         let mut taken: usize = 0;
         let mut used: u64 = 0;
-        for line in lines {
+        read_probe_range(path, &probes, begin, read_end, |line, idx| {
             let p = &probes[idx];
-            idx += 1;
             if subs_after(p) == 0 {
-                continue;
+                return;
             }
             if taken >= take {
-                continue; // still counted in total_after, just not returned
+                return; // still counted in total_after, just not returned
             }
             if let Some(budget) = max_bytes {
                 let need = used + p.len as u64;
@@ -924,12 +1137,12 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
                 // `total_after > events.len()` keeps hasMore truthful so the
                 // paging loop resumes exactly where the budget stopped.
                 if need > budget && taken > 0 {
-                    break;
+                    return;
                 }
                 used = need;
             }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                return;
             };
             // A merged line: keep only the sub-frames past the cursor, so a
             // client that resumed mid-batch gets exactly what it has not
@@ -947,7 +1160,7 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
                 out.events.push(sub);
                 taken += 1;
             }
-        }
+        });
         return out;
     }
 
@@ -1051,89 +1264,317 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
     // run of consecutive deltas with the same (kind, owner) is coalesced; any
     // other frame or a different owner flushes the run first, preserving
     // ordering and round boundaries exactly.
-    let lines = read_probe_range(path, &probes, page_start, end);
-    let mut delta_run: Vec<serde_json::Value> = Vec::new();
+    //
+    // WHY NOT "parse every line, then merge" (measured, 2026-12-08, 80.5 MB /
+    // 548k-line real stream, debug build): pass 1 cold was 2.04 s and warm
+    // 20 ms, yet a full `Rounds` window still cost **4.89 s warm** — i.e. the
+    // bottleneck was never the scan, it was building a `serde_json::Value`
+    // tree for every line of the window only to merge most of them away. A
+    // coalesced delta run of N lines keeps ONE head `Value` and concatenates
+    // the rest as raw text, so only the run head (plus every non-delta frame)
+    // is ever parsed. `DeltaRun` keeps the identical projection contract as
+    // `push_coalesced` — same `text`, same max `eventSeq`, same `coalesced`
+    // count, same `seqs`/`lens` — it just gets there without the intermediate
+    // trees.
+    let mut run = DeltaRun::default();
     let mut delta_kind: Option<&'static str> = None;
     let mut delta_owner: u64 = 0;
-    let mut idx = page_start;
-    for line in lines {
-        let p = &probes[idx];
-        idx += 1;
+    read_probe_range(path, &probes, page_start, end, |line, i| {
+        let p = &probes[i];
         if let Some(b) = before_seq {
             if !p.seq.map(|s| s < b).unwrap_or(false) {
-                continue;
+                return;
             }
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
         if p.kind != delta_kind || (p.kind.is_some() && p.owner != delta_owner) {
-            push_coalesced(&mut out.events, &mut delta_run);
+            run.flush(&mut out.events);
             delta_kind = p.kind;
             delta_owner = p.owner;
         }
         if p.kind.is_some() {
-            delta_run.push(v);
+            run.push(line, p);
         } else {
-            out.events.push(v);
+            // A non-delta frame must never be merged, so the run is already
+            // flushed above; parse it as its own event.
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                out.events.push(v);
+            }
         }
-    }
-    push_coalesced(&mut out.events, &mut delta_run);
+    });
+    run.flush(&mut out.events);
     out
 }
 
-/// Read the raw lines covering probe indices `[begin, end)` with one
+/// The `text` of a delta line, borrowed from the input when it has no escapes.
+///
+/// `serde_json` hands back `Cow::Borrowed` for an escape-free string (the
+/// common case for a token delta) and `Cow::Owned` only when it actually has to
+/// unescape — so this is both **correct** for `\"` / `\n` / `\uXXXX` and
+/// allocation-free on the hot path. A substring scan would have been faster
+/// still, but it returns the *raw* (still-escaped) bytes and would corrupt
+/// every frame containing an escape.
+#[derive(serde::Deserialize)]
+struct TextOnly<'a> {
+    #[serde(borrow, default)]
+    text: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// The fields of a **non-head** delta member that the coalesced projection
+/// needs. Deserialising into this instead of a `serde_json::Value` is the whole
+/// point: serde skips every other field with `IgnoredAny` (no allocation, no
+/// tree), so the 548k lines that used to each build a `Value` — 2-4x the raw
+/// JSON in size — now cost one small struct.
+#[derive(serde::Deserialize)]
+struct DeltaMember {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    seqs: Option<Vec<i64>>,
+    #[serde(default)]
+    lens: Option<Vec<u64>>,
+    #[serde(default)]
+    coalesced: Option<u64>,
+}
+
+/// Streaming accumulator for one run of consecutive same-owner deltas.
+///
+/// Replaces the old "parse every line into a `Vec<Value>`, then merge" shape
+/// (measured 4.89 s warm on an 80.5 MB / 548k-line real stream, while pass 1
+/// was only 20 ms). Only the run **head** is parsed into a `Value` — it
+/// carries the owner fields (`phase`, `runId`, `createdAt`, `args`) every
+/// member would otherwise duplicate — and every following member contributes
+/// just its text and bookkeeping. The emitted frame is identical to what
+/// `push_coalesced` produced from fully parsed trees.
+#[derive(Default)]
+struct DeltaRun {
+    head: Option<serde_json::Value>,
+    /// Members seen so far — NOT the same as `merged_count`, which sums each
+    /// member's own `coalesced` sub-frame count.
+    members: usize,
+    text: String,
+    max_seq: i64,
+    merged_count: usize,
+    seqs: Vec<serde_json::Value>,
+    lens: Vec<serde_json::Value>,
+}
+
+impl DeltaRun {
+    fn push(&mut self, line: &str, p: &CachedProbe) {
+        // A durable **merged** line (the index flagged it via `subs`) carries
+        // its own `seqs`/`lens`/`coalesced`, so it needs the typed parse. Every
+        // other line is a single sub-frame of its own: its `seqs`/`lens` entries
+        // are derived from the probe and its `text` from a typed borrow, so the
+        // wider deserialise (which allocates up to two `Vec`s per line) is
+        // skipped. That is the 548k-line path this exists for.
+        if p.subs.is_none() {
+            self.merged_count += 1;
+            self.members += 1;
+            if let Some(s) = p.seq {
+                self.seqs.push(serde_json::json!(s));
+            }
+            let text = serde_json::from_str::<TextOnly>(line).ok().and_then(|m| m.text);
+            self.lens.push(serde_json::json!(text.as_deref().map(|t| t.len()).unwrap_or(0)));
+            if self.head.is_none() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    // The head contributes every owner field; its `text` is
+                    // re-assembled in `flush` from `text` + the appended tail.
+                    self.head = Some(v);
+                    if let Some(s) = p.seq {
+                        self.max_seq = s;
+                    }
+                }
+                return;
+            }
+            if let Some(t) = text {
+                self.text.push_str(&t);
+            }
+            if let Some(s) = p.seq {
+                self.max_seq = self.max_seq.max(s);
+            }
+            return;
+        }
+
+        let member = serde_json::from_str::<DeltaMember>(line).ok();
+        let member_count = member
+            .as_ref()
+            .and_then(|m| m.coalesced)
+            .map(|c| c as usize)
+            .unwrap_or(1);
+        self.merged_count += member_count;
+        self.members += 1;
+
+        match member.as_ref().and_then(|m| m.seqs.as_ref().zip(m.lens.as_ref())) {
+            Some((s, l)) if s.len() == l.len() && !s.is_empty() => {
+                self.seqs.extend(s.iter().map(|x| serde_json::json!(x)));
+                self.lens.extend(l.iter().map(|x| serde_json::json!(x)));
+            }
+            // Bookkeeping present but inconsistent: derive it from the frame.
+            _ => {
+                if let Some(s) = p.seq {
+                    self.seqs.push(serde_json::json!(s));
+                }
+                let text_len = member
+                    .as_ref()
+                    .and_then(|m| m.text.as_deref())
+                    .map(|t| t.len())
+                    .unwrap_or(0);
+                self.lens.push(serde_json::json!(text_len));
+            }
+        }
+
+        if self.head.is_none() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                // The head contributes every owner field; its `text` is
+                // re-assembled in `flush` from `text` + the appended tail.
+                self.head = Some(v);
+                if let Some(s) = p.seq {
+                    self.max_seq = s;
+                }
+            }
+            return;
+        }
+        // Non-head member: append its unescaped text and move the run cursor.
+        if let Some(t) = member.as_ref().and_then(|m| m.text.as_deref()) {
+            self.text.push_str(t);
+        }
+        if let Some(s) = p.seq {
+            self.max_seq = self.max_seq.max(s);
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<serde_json::Value>) {
+        let Some(mut first) = self.head.take() else {
+            *self = DeltaRun::default();
+            return;
+        };
+        // A single-member run is emitted unchanged — exactly what
+        // `push_coalesced` did with `run.len() == 1` (no `coalesced` marker,
+        // no `seqs`/`lens`, no text rewrite).
+        if self.members <= 1 {
+            out.push(first);
+            *self = DeltaRun::default();
+            return;
+        }
+        if let Some(obj) = first.as_object_mut() {
+            let mut text = String::new();
+            if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+                text.push_str(t);
+            }
+            text.push_str(&self.text);
+            obj.insert("text".into(), serde_json::Value::String(text));
+            if self.max_seq > 0 {
+                obj.insert("eventSeq".into(), serde_json::json!(self.max_seq));
+            }
+            // Derived-view marker: the durable log is never rewritten. The
+            // frontend ignores unknown fields.
+            obj.insert("coalesced".into(), serde_json::json!(self.merged_count));
+            // Keep the sub-frame arrays consistent with the merged text so the
+            // result can be re-projected (older page / second pass) losslessly.
+            if !self.seqs.is_empty() {
+                obj.insert("seqs".into(), serde_json::Value::Array(std::mem::take(&mut self.seqs)));
+                obj.insert("lens".into(), serde_json::Value::Array(std::mem::take(&mut self.lens)));
+            }
+        }
+        out.push(first);
+        *self = DeltaRun::default();
+    }
+}
+
+/// Walk the raw lines covering probe indices `[begin, end)` with one
 /// contiguous seek+read: the stream file is written in probe order, so the
 /// window is a single byte range `[probes[begin].off, probes[end-1].off +
 /// probes[end-1].len)`. Lines that are not valid UTF-8 are skipped exactly as
 /// the historical `BufReader::lines()` pass did (they could never parse as
 /// JSON either), and the index walk stays in lockstep because the scan that
 /// built the index skipped them too.
-fn read_probe_range(
-    path: &PathBuf,
-    probes: &[CachedProbe],
-    begin: usize,
-    end: usize,
-) -> Vec<String> {
+///
+/// Streaming (`FnMut(&str, usize)`) rather than returning a `Vec<String>`:
+/// the old shape allocated a `String` per line — a full `clone` of the read
+/// buffer plus the `Vec` holding all of them — before the caller parsed a
+/// single one. On an 80.5 MB window that is 548k allocations and a second full
+/// copy of the payload, for lines that are then mostly merged away. `i` is the
+/// probe index of the line, so callers pair each line with its probe without a
+/// second walk.
+///
+/// ## Pairing is by BYTE OFFSET, never by counting
+///
+/// 【2026-12-08 code review P0】This used to pair the Nth physical line with
+/// `probes[begin + N]`. That is only correct while every physical line has a
+/// probe, and pass 1 deliberately does NOT give one to an **empty** line
+/// (`if text.is_empty() { continue; }` — it cannot start with `{`) nor to an
+/// **invalid-UTF-8** line. A single blank line anywhere in the window therefore
+/// shifted every later line onto its neighbour's probe: a `text` delta got a
+/// `reason` probe's `kind`/`owner`/`seq`, so runs merged across owners and the
+/// cursor moved wrong — and at the end of the range the index ran past
+/// `probes.len()` and **panicked** (`index out of bounds: the len is 5 but the
+/// index is 5`), taking down the request.
+///
+/// The probe's own `off` is the authoritative anchor: it is the exact file
+/// offset pass 1 recorded for that line, so walking by offset can never
+/// desync no matter what pass 1 chose to skip. Offsets are monotonic, so this
+/// is an O(1) advance per line with no extra scan.
+fn read_probe_range<F>(path: &PathBuf, probes: &[CachedProbe], begin: usize, end: usize, mut f: F)
+where
+    F: FnMut(&str, usize),
+{
     if begin >= end || begin >= probes.len() {
-        return Vec::new();
+        return;
     }
     let end_idx = end.min(probes.len()) - 1;
     let from = probes[begin].off;
     let to = probes[end_idx].off + probes[end_idx].len as u64;
     let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
+        return;
     };
     let mut reader = BufReader::new(file);
     {
         use std::io::{Seek, SeekFrom};
         if reader.seek(SeekFrom::Start(from)).is_err() {
-            return Vec::new();
+            return;
         }
     }
-    let mut out: Vec<String> = Vec::new();
     let mut off = from;
+    // Cursor into `probes`, advanced by matching `probes[idx].off` against the
+    // offset of the line just read. Starts at `begin`, whose probe is by
+    // construction the one anchored at `from`.
+    let mut idx = begin;
     let mut buf: Vec<u8> = Vec::new();
     while off < to {
         buf.clear();
+        let line_off = off;
         let n = match std::io::BufRead::read_until(&mut reader, b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n as u64,
         };
         off += n;
-        let mut line = buf.clone();
-        while matches!(line.last(), Some(&b'\n') | Some(&b'\r')) {
-            line.pop();
+        // Trim the terminator in place: no allocation, the same buffer serves
+        // the next line.
+        let mut len = buf.len();
+        while len > 0 && (buf[len - 1] == b'\n' || buf[len - 1] == b'\r') {
+            len -= 1;
         }
-        let Ok(text) = String::from_utf8(line) else {
+        // Skip forward to the probe that actually owns this byte offset. A
+        // line pass 1 refused to index (empty, invalid UTF-8, or a partial
+        // tail) simply has no probe at `line_off`, so this advances past it
+        // instead of consuming a probe that belongs to a later line.
+        while idx < probes.len() && probes[idx].off < line_off {
+            idx += 1;
+        }
+        if idx >= probes.len() || probes[idx].off != line_off {
+            // No probe anchors this exact offset: pass 1 skipped this line, so
+            // there is nothing to pair it with. Do NOT consume a probe.
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf[..len]) else {
             continue;
         };
         if text.is_empty() {
             continue;
         }
-        out.push(text);
+        let i = idx;
+        idx += 1;
+        f(text, i);
     }
-    out
 }
 
 /// Unified session directory prefix, identical to the Java kernel's
@@ -1239,6 +1680,189 @@ pub struct SessionMeta {
     pub last_activity: i64,
 }
 
+/// One page of a paged session listing (see [`SessionStore::list_sessions_paged`]).
+///
+/// `total` counts every session the filter admitted, so a client can size its
+/// "load more" affordance without walking the rest of the list.
+#[derive(Debug, Clone)]
+pub struct SessionPage {
+    pub items: Vec<SessionMeta>,
+    /// Sessions admitted by the filter, before the window was cut.
+    pub total: usize,
+    /// More sessions remain after this window.
+    pub has_more: bool,
+}
+
+/// 【2026-12-08】把一条 ASSISTANT 行的 `metadata.toolTrace` 渲染成注入历史的文本。
+///
+/// 返回 None 的三种情况（全部退化为改动前的逐字行为）：
+/// 1. 非 ASSISTANT 行；
+/// 2. 老会话——该字段在改动前不存在；
+/// 3. 轨迹为空数组（本轮一个工具都没调）——**这恰恰是最该让模型知道的事实**，
+///    所以空数组也要渲染成一句明确的「本轮未执行任何工具」，不能静默丢弃。
+///
+/// 文案刻意写成**事实陈述**而非指令：模型需要的只是「上一轮到底跑没跑工具」这个
+/// 客观记录，指令性内容（必须重新验证）由轮次边界注入统一负责（见
+/// `server/mod.rs` 的 `turn_boundary_note`）。
+fn tool_trace_summary(m: &StoredMessage) -> Option<String> {
+    if m.role != "ASSISTANT" {
+        return None;
+    }
+    let trace = m.metadata.as_ref()?.get("toolTrace")?;
+    let arr = trace.as_array()?;
+    let mut lines = Vec::with_capacity(arr.len());
+    for item in arr.iter().take(TOOL_TRACE_MAX_ENTRIES) {
+        let name = item.get("tool").and_then(|v| v.as_str()).unwrap_or("?");
+        let ok = item.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+        let summary = item.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+        let mark = if ok { "成功" } else { "失败" };
+        if summary.is_empty() {
+            lines.push(format!("- {name}（{mark}）"));
+        } else {
+            lines.push(format!("- {name}（{mark}）：{summary}"));
+        }
+    }
+    let overflow = arr.len().saturating_sub(TOOL_TRACE_MAX_ENTRIES);
+    if overflow > 0 {
+        lines.push(format!("- ……另有 {overflow} 次工具调用未列出"));
+    }
+    let body = if lines.is_empty() {
+        "（本轮未执行任何工具——上面的结论没有任何工具输出作为依据）".to_string()
+    } else {
+        lines.join("\n")
+    };
+    Some(format!(
+        "【上一轮实际执行的工具记录】以下是本条回复生成时真实调用过的工具及其结果摘要，\
+         供你判断上面的结论是否有据：\n{body}"
+    ))
+}
+
+/// 【2026-12-08】注入历史的工具轨迹最多列几条。
+///
+/// 逐条列全会在 30 条历史窗口里吃掉大量 token（每条轨迹都带一段结果摘要），
+/// 而模型真正需要的是「有没有证据、大概是什么工具、结果如何」这个量级。超出的
+/// 部分只给计数。
+const TOOL_TRACE_MAX_ENTRIES: usize = 12;
+
+/// 【2026-12-08】每条轨迹保留多少字符的结果摘要。
+const TOOL_TRACE_SUMMARY_CHARS: usize = 200;
+
+/// 【2026-12-08】从一次 run 结束时的 `messages` 派生工具轨迹，写入 ASSISTANT 行的
+/// `metadata.toolTrace`。
+///
+/// WHY 走 `messages` 而不是给 `ReActResult` 加字段：`ReActResult` 有 17 处构造点，
+/// 加字段要把每一条 return 都补一遍，漏一处就是编译错误或静默丢数据。而从消息数组
+/// 派生是**无损**的——`to_chat_messages` 重建的历史里 `tool_calls` 恒为 None，所以
+/// 任何带 `tool_calls` 的消息必然来自本次真实执行。
+///
+/// 生命周期/记账类工具（complete_task / ask_user / todowrite / todoread /
+/// recall_history）被排除：它们不观测外部世界，记进去会让「我 todowrite 了所以我
+/// 验证过」这种误判成立。
+///
+/// 调用方负责在**本轮新增**的消息范围内调用——历史前缀可能含上一轮 resume 带回的
+/// 真实 tool_calls，重复计入会让轨迹虚增。
+pub fn build_tool_trace(messages: &[crate::llm::ChatMessage]) -> Vec<serde_json::Value> {
+    const NON_EVIDENCE: [&str; 5] = [
+        "complete_task",
+        "ask_user",
+        "todowrite",
+        "todoread",
+        "recall_history",
+    ];
+    // tool_call_id → (工具名, 是否成功, 结果摘要)，按调用顺序保留。
+    let mut order: Vec<(String, String, bool, String)> = Vec::new();
+    for m in messages {
+        if let Some(calls) = m.tool_calls.as_ref() {
+            for tc in calls {
+                if NON_EVIDENCE.contains(&tc.function.name.as_str()) {
+                    continue;
+                }
+                order.push((tc.id.clone(), tc.function.name.clone(), false, String::new()));
+            }
+        }
+        // tool 结果消息：按 tool_call_id 回填。`content` 是工具输出正文。
+        if m.role == crate::llm::Role::Tool {
+            let id = m.tool_call_id.clone().unwrap_or_default();
+            let text = m.content_text();
+            let failed = tool_result_looks_failed(&text);
+            let summary = tool_result_tail_summary(&text, TOOL_TRACE_SUMMARY_CHARS);
+            for entry in order.iter_mut() {
+                if entry.0 == id {
+                    entry.2 = !failed;
+                    entry.3 = summary.clone();
+                    break;
+                }
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|(_, name, ok, summary)| {
+            serde_json::json!({ "tool": name, "ok": ok, "summary": summary })
+        })
+        .collect()
+}
+
+/// 【2026-12-08 code review P2 修复】工具结果是否看起来失败。
+///
+/// 旧实现是 `text.contains("[exit_code=1]") || starts_with("错误"/"Error"/"error:")`，
+/// 有两个硬缺陷：
+/// 1. **bash 根本不发那个串**。`tools/builtin/mod.rs` 的 `format_output` /
+///    `run_background` 写的是 `[exit code: N]`（带空格、冒号），所以 `contains` 永远
+///    匹配不到 —— 任何非零退出码都被记成「成功」。`=2` / `=127` 同理全漏。
+/// 2. **`starts_with` 猜字符串**只覆盖了极少数文案（内置工具的错误前缀是
+///    `operation failed:` / `Read failed:` / `Write failed:` / `File not found:` …），
+///    一样全漏。
+///
+/// 注入给下一轮模型的是**方向性证据**，标错比不注入更糟（模型会以为上次验证通过了）。
+/// 这里改为认 bash 的真实格式并解析退出码数字，**任何非 0 都算失败**（不再只认 1）。
+/// 内置工具的错误文案只保留最稳的一条前缀匹配，不做全量猜测。
+pub(crate) fn tool_result_looks_failed(text: &str) -> bool {
+    if let Some(code) = parse_exit_code(text) {
+        return code != 0;
+    }
+    // 无退出码的非 bash 工具：只认最稳的两条错误前缀（宁漏勿误判）。
+    text.starts_with("错误") || text.starts_with("operation failed:")
+}
+
+/// 解析 bash 观测里的 `[exit code: N]`。只认最后一次出现（`run_background` 可能
+/// 先由 `format_command_result` 写一次、再补一次），找不到返回 None。
+fn parse_exit_code(text: &str) -> Option<i64> {
+    const OPEN: &str = "[exit code:";
+    let mut found = None;
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        rest = &rest[at + OPEN.len()..];
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if let Ok(code) = digits.parse::<i64>() {
+            found = Some(code);
+        }
+    }
+    found
+}
+
+/// 【2026-12-08 code review P2 修复】结果摘要取**尾部**而非头部。
+///
+/// 旧实现取头部 200 字符——那是最没信息量的部分（`compress.rs` 自己写明「工具结论在
+/// 尾部：`[exit_code=N]`、`BUILD SUCCESS`、`Tests run:`」，并为此把 tail 权重设得比 head
+/// 高）。摘要的作用是让下一轮模型判断「上次这个工具到底成没成」，所以必须给结论那一段。
+pub(crate) fn tool_result_tail_summary(text: &str, max_chars: usize) -> String {
+    let flat = text.replace('\n', " ");
+    let total = flat.chars().count();
+    if total <= max_chars {
+        return flat;
+    }
+    let tail: String = flat
+        .chars()
+        .skip(total - max_chars)
+        .collect();
+    format!("…{tail}")
+}
+
 /// Session manager handling persistence.
 #[derive(Clone)]
 pub struct SessionStore {
@@ -1334,6 +1958,77 @@ impl SessionStore {
         // request in the kernel, and the sidebar fires it on every load
         // concurrently with a dozen project-scoped variants. Off the worker.
         offload(move || self.list_sessions_in_blocking(dir))
+    }
+
+    /// Paged listing: only the requested window pays the title-resolution cost.
+    ///
+    /// ## Why this exists
+    ///
+    /// `list_sessions_in` resolves a title for **every** session on every call
+    /// (`label.txt` probe, else a streaming scan of the ndjson). Mobile used to
+    /// call it once per workspace root up front, so opening the sidebar cost
+    /// `N_roots × N_sessions` file reads before a single row could render.
+    ///
+    /// Paging keeps the cheap part (a `read_dir` plus four `stat` calls per
+    /// session) but defers title resolution to the window actually returned:
+    /// the sidebar renders the newest `limit` rows immediately and pulls the
+    /// rest on demand.
+    ///
+    /// `include` is applied **before** the window is cut, so a filtered-out
+    /// session never consumes a slot and pages stay exactly `limit` long.
+    /// An "empty shell" (no USER message) is still dropped after the cut — it
+    /// cannot be detected without reading the ndjson — so a page may come back
+    /// slightly short; `has_more` remains exact either way.
+    ///
+    /// `dir: None` lists the store's own base directory (the global area).
+    ///
+    /// The sort key is `(last_activity desc, id asc)`. The id tiebreak is not
+    /// cosmetic: `read_dir` order is arbitrary, so two sessions sharing a
+    /// millisecond could swap between two calls and make a row appear on both
+    /// pages (or neither).
+    pub fn list_sessions_paged(
+        &self,
+        dir: Option<&std::path::Path>,
+        offset: usize,
+        limit: usize,
+        include: &dyn Fn(&str) -> bool,
+    ) -> SessionPage {
+        offload(move || self.list_sessions_paged_blocking(dir, offset, limit, include))
+    }
+
+    fn list_sessions_paged_blocking(
+        &self,
+        dir: Option<&std::path::Path>,
+        offset: usize,
+        limit: usize,
+        include: &dyn Fn(&str) -> bool,
+    ) -> SessionPage {
+        let dir = dir.unwrap_or(&self.base_dir);
+        let mut entries: Vec<(String, std::path::PathBuf, i64)> = Vec::new();
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return SessionPage { items: Vec::new(), total: 0, has_more: false };
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if !path.is_dir() { continue; }
+            let id = entry.file_name().to_string_lossy().to_string();
+            if !id.starts_with(PREFIX_WORK) { continue; }
+            if !Self::is_valid_id(&id) { continue; }
+            if !include(&id) { continue; }
+            let last_activity = last_activity_of(&path, &id);
+            entries.push((id, path, last_activity));
+        }
+        entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let total = entries.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let mut items = Vec::new();
+        for (id, path, last_activity) in entries.into_iter().skip(start).take(end - start) {
+            // `None` = empty shell, skipped exactly as `list_sessions_in` skips it.
+            let Some(title) = self.title_from_dir(&path, &id) else { continue };
+            items.push(SessionMeta { id, title, last_activity });
+        }
+        SessionPage { items, total, has_more: end < total }
     }
 
     fn list_sessions_in_blocking(&self, dir: &std::path::Path) -> Vec<SessionMeta> {
@@ -1532,6 +2227,15 @@ impl SessionStore {
     }
 
     /// Convert stored messages to LLM ChatMessages (for feeding into ReAct).
+    ///
+    /// 【2026-12-08】每条 ASSISTANT 行现在会附带 `metadata.toolTrace` —— 该轮**实际
+    /// 执行过**的工具轨迹（工具名 / 是否成功 / 结果摘要）。这是跨轮唯一留存的工具
+    /// 证据：本函数把 `tool_calls` 与 `Role::Tool` 全部丢弃（见下），若不再补这一段，
+    /// 新一轮模型看到的历史就只剩「用户问了什么 + 助手答了什么」，结构上等于声明
+    /// 「这件事已经做完了」——用户报障的「多轮之后零工具却宣称完成、还编造
+    /// `298/298 PASS`」正是这么来的。
+    ///
+    /// 老会话没有该字段 → `tool_trace_summary` 返回 None → 行为与改动前逐字一致。
     pub fn to_chat_messages(&self, id: &str, window: usize) -> Vec<ChatMessage> {
         let stored = self.load_messages(id);
         let start = stored.len().saturating_sub(window);
@@ -1551,9 +2255,17 @@ impl SessionStore {
                 if m.is_pending_notice() { return None; }
                 let body = m.body();
                 if body.is_empty() { return None; }
+                // 【2026-12-08】把工具轨迹接回正文尾部。刻意用「说明性文字 + 列表」
+                // 而不是重建 tool_calls/tool_result 消息对：后者会引入 provider
+                // 配对校验、悬挂 tool_call 400、以及与压缩器配对逻辑的三重耦合，
+                // 而我们需要的只是「让模型知道上一轮真的跑过工具」这一个事实。
+                let with_trace = match tool_trace_summary(m) {
+                    Some(trace) => format!("{body}\n\n{trace}"),
+                    None => body.to_string(),
+                };
                 Some(ChatMessage {
                     role,
-                    content: Some(crate::llm::MessageContent::Text(body.to_string())),
+                    content: Some(crate::llm::MessageContent::Text(with_trace)),
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
@@ -2769,6 +3481,105 @@ mod tests {
         assert_eq!(list[0].id, "work-f2");
     }
 
+    // ── Paged listing ─────────────────────────────────────────────────────
+
+    /// Walking every page must reproduce the full listing exactly once — no
+    /// duplicate and no dropped row. `read_dir` order is arbitrary and
+    /// `last_activity` is a millisecond timestamp, so without the id tiebreak
+    /// two sessions sharing a millisecond could land on both pages (or neither)
+    /// between two calls.
+    #[test]
+    fn paging_walks_every_session_exactly_once() {
+        let s = Scratch::new("paging-walk");
+        for n in 0..7 {
+            s.session(&format!("work-p{n}"), &[&user_line(&format!("会话 {n}"))]);
+        }
+        let store = SessionStore::with_base(s.0.clone());
+        let all = store.list_sessions_in(&s.0);
+        assert_eq!(all.len(), 7);
+
+        let mut walked: Vec<String> = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let page = store.list_sessions_paged(Some(&s.0), offset, 3, &|_id: &str| true);
+            page.items.iter().for_each(|m| walked.push(m.id.clone()));
+            assert!(page.items.len() <= 3, "a page must never exceed the limit");
+            if !page.has_more {
+                break;
+            }
+            offset += 3;
+        }
+
+        let mut expected: Vec<String> = all.iter().map(|m| m.id.clone()).collect();
+        expected.sort();
+        walked.sort();
+        assert_eq!(walked, expected);
+    }
+
+    /// `total` counts what the filter admitted (not the window), and the filter
+    /// runs before the cut so a rejected session never eats a slot.
+    #[test]
+    fn paged_total_counts_filtered_candidates_and_window_is_full() {
+        let s = Scratch::new("paging-filter");
+        for n in 0..5 {
+            s.session(&format!("work-q{n}"), &[&user_line(&format!("会话 {n}"))]);
+        }
+        let store = SessionStore::with_base(s.0.clone());
+
+        let page = store.list_sessions_paged(Some(&s.0), 0, 2, &|id: &str| id != "work-q0");
+
+        assert_eq!(page.total, 4, "total counts admitted sessions, not the window");
+        assert_eq!(page.items.len(), 2, "a rejected session must not consume a slot");
+        assert!(page.has_more);
+        assert!(page.items.iter().all(|m| m.id != "work-q0"));
+    }
+
+    /// An offset past the end is an empty page, not a panic, and `has_more`
+    /// stays false so a client paging to the end stops instead of looping.
+    #[test]
+    fn paged_offset_past_the_end_is_empty_and_terminal() {
+        let s = Scratch::new("paging-past-end");
+        s.session("work-r0", &[&user_line("唯一会话")]);
+        let store = SessionStore::with_base(s.0.clone());
+
+        let page = store.list_sessions_paged(Some(&s.0), 50, 10, &|_id: &str| true);
+
+        assert!(page.items.is_empty());
+        assert!(!page.has_more);
+        assert_eq!(page.total, 1);
+    }
+
+    /// A missing sessions directory must degrade to an empty page rather than
+    /// an error — mobile lists a workspace the moment it appears in the project
+    /// registry, before any session has ever been written under it.
+    #[test]
+    fn paged_listing_of_a_missing_dir_is_empty_not_an_error() {
+        let s = Scratch::new("paging-missing");
+        let store = SessionStore::with_base(s.0.clone());
+        let gone = s.0.join("never-created");
+
+        let page = store.list_sessions_paged(Some(&gone), 0, 10, &|_id: &str| true);
+
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, 0);
+        assert!(!page.has_more);
+    }
+
+    /// Empty shells are still skipped in a paged listing — the sidebar must
+    /// never show "New Session" ghosts just because paging deferred the read.
+    #[test]
+    fn paged_listing_still_skips_empty_shells() {
+        let s = Scratch::new("paging-shell");
+        std::fs::create_dir_all(s.0.join("work-s1")).unwrap();
+        s.session("work-s2", &[&user_line("real")]);
+        let store = SessionStore::with_base(s.0.clone());
+
+        let page = store.list_sessions_paged(Some(&s.0), 0, 10, &|_id: &str| true);
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "work-s2");
+    }
+
     // ── Path-traversal defence ────────────────────────────────────────────
 
     #[test]
@@ -3296,6 +4107,51 @@ mod tests {
     // the replay *projection* (must still be lossless and in order) and the
     // `After` *cursor* (must still be exact per logical frame). These pin both.
 
+    /// `text_replace` is durable and **never** a delta: it must land as its own
+    /// line on disk, must not be merged into an adjacent `text` delta run, and
+    /// must survive a replay in the same order. If it were treated as a delta
+    /// it would be absorbed into the preceding prose and replayed as an
+    /// *append*, putting the answer back on screen twice — the exact defect this
+    /// frame exists to remove.
+    #[test]
+    fn text_replace_is_durable_and_never_coalesced_with_text_deltas() {
+        let s = Scratch::new("text-replace-durable");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-replace";
+
+        store.append_stream_frame(
+            id,
+            &Frame::new("text").session(id).text("改完了。").seq(1),
+        );
+        store.append_stream_frame(
+            id,
+            &Frame::text_replace(id, "## 完成\n改动已落地，测试全绿。").seq(2),
+        );
+        store.append_stream_frame(
+            id,
+            &Frame::new("text").session(id).text("补充一句。").seq(3),
+        );
+
+        // `persisted_lines` flushes the delta buffer first; the two `text`
+        // deltas must stay on separate lines with the replacement between them,
+        // which is only true if `text_replace` broke the coalescing run (a
+        // delta kind would have absorbed seq 1 and 3 into one line).
+        let lines = persisted_lines(&store, id);
+        assert_eq!(
+            lines
+                .iter()
+                .filter_map(|l| l.get("type").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>(),
+            vec!["text", "text_replace", "text"],
+            "text_replace must be its own durable line and must break the delta run"
+        );
+        // Order is preserved and the replacement keeps its own text and seq.
+        assert_eq!(lines[1]["text"], "## 完成\n改动已落地，测试全绿。");
+        assert_eq!(lines[1]["eventSeq"], 2);
+        assert_eq!(lines[0]["text"], "改完了。");
+        assert_eq!(lines[2]["text"], "补充一句。");
+    }
+
     /// Raw persisted lines of a session, parsed.
     fn persisted_lines(store: &SessionStore, id: &str) -> Vec<serde_json::Value> {
         store.flush_stream_deltas(id);
@@ -3514,6 +4370,127 @@ mod tests {
         assert_ne!(run("thinking", Some("a")), run("thinking", Some("b")));
         assert_ne!(run("thinking", None), run("thinking", Some("a")));
         assert_eq!(run("thinking", None), run("thinking", None));
+    }
+
+    /// Phase-split benchmark against a REAL stream file, measuring the two
+    /// costs `load_replay_window_at` actually pays — pass 1 (index build) and
+    /// pass 2 (window read + parse) — separately, cold and warm, plus the
+    /// 8-way concurrent contention that the global cache mutex causes.
+    ///
+    /// Run with:
+    /// ```text
+    /// GWORK_BENCH_STREAM=<path>.stream.ndjson cargo test --lib --release -- --ignored bench_replay_phases --nocapture
+    /// ```
+    #[test]
+    #[ignore]
+    fn bench_replay_phases() {
+        let Ok(src) = std::env::var("GWORK_BENCH_STREAM") else { return };
+        let src = PathBuf::from(src);
+        if !src.exists() { return; }
+        let size = std::fs::metadata(&src).unwrap().len();
+        let clear = || stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // ── pass 1 only: cold index build ──
+        // Start from a genuinely cold process: no in-memory entry AND no
+        // sidecar, so this measures the full scan the first ever open pays.
+        let _ = std::fs::remove_file(index_sidecar_path(&src));
+        clear();
+        let t = std::time::Instant::now();
+        let (probes, _, _) = probe_index(&src);
+        let pass1_cold = t.elapsed();
+        let n = probes.len();
+
+        // ── pass 1 after a "process restart": memory empty, sidecar present ──
+        clear();
+        let t = std::time::Instant::now();
+        let _ = probe_index(&src);
+        let pass1_restart = t.elapsed();
+
+        // ── pass 1 warm: cached index, no scan ──
+        let t = std::time::Instant::now();
+        let _ = probe_index(&src);
+        let pass1_warm = t.elapsed();
+
+        // ── control: raw I/O only, no probe / parse at all ──
+        // Isolates how much of the warm cost is unavoidable disk read vs. the
+        // probe walk and the per-line parse on top of it.
+        let t = std::time::Instant::now();
+        let mut raw = 0usize;
+        {
+            use std::io::Read;
+            let mut f = std::fs::File::open(&src).unwrap();
+            let mut chunk = vec![0u8; 1 << 20];
+            loop {
+                match f.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw += n,
+                }
+            }
+        }
+        let io_only = t.elapsed();
+
+        // ── control: window bytes actually covered by pass 2 ──
+        let (probes2, _, _) = probe_index(&src);
+        let window_bytes: u64 = probes2.iter().map(|p| p.len as u64).sum();
+
+        // ── the shape the MOBILE client actually sends ──
+        // `useConversations.ts` opens a session with `rounds=4&maxBytes=8MB`
+        // (HISTORY_PAGE_ROUNDS / REPLAY_MAX_BYTES). The unbounded `rounds=10`
+        // window above is a worst case, not what a phone pays.
+        let mobile = ReplayMode::Rounds {
+            before_seq: None,
+            rounds: 4,
+            max_bytes: Some(8 * 1024 * 1024),
+        };
+        clear();
+        let t = std::time::Instant::now();
+        let wm = load_replay_window_at(&src, mobile);
+        let mobile_cold = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = load_replay_window_at(&src, mobile);
+        let mobile_warm = t.elapsed();
+
+        // ── the mobile shape after a "process restart" (sidecar only) ──
+        clear();
+        let t = std::time::Instant::now();
+        let _ = load_replay_window_at(&src, mobile);
+        let mobile_restart = t.elapsed();
+
+        // ── full window, cold / warm ──
+        clear();
+        let t = std::time::Instant::now();
+        let w = load_replay_window_at(&src, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let full_cold = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = load_replay_window_at(&src, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let full_warm = t.elapsed();
+
+        // ── 8-way concurrent cold: cache-mutex contention ──
+        clear();
+        let t = std::time::Instant::now();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = src.clone();
+                std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    let _ = load_replay_window_at(&p, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+                    t.elapsed()
+                })
+            })
+            .collect();
+        let per: Vec<std::time::Duration> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let wall = t.elapsed();
+        let worst = per.iter().max().unwrap();
+
+        eprintln!(
+            "PHASES size={:.1}MB lines={} | pass1 cold={:?} restart={:?} warm={:?} | full cold={:?} warm={:?} events={} | io_only={:?} raw={}MB window={:.1}MB | 8-way wall={:?} worst={:?}",
+            size as f64 / 1048576.0, n, pass1_cold, pass1_restart, pass1_warm, full_cold, full_warm, w.events.len(),
+            io_only, raw / 1048576, window_bytes as f64 / 1048576.0, wall, worst
+        );
+        eprintln!(
+            "MOBILE rounds=4 maxBytes=8MB | cold={:?} restart={:?} warm={:?} events={} truncated={} remaining={}",
+            mobile_cold, mobile_restart, mobile_warm, wm.events.len(), wm.truncated, wm.remaining_rounds
+        );
     }
 
     /// End-to-end benchmark against a REAL legacy stream file. Ignored by
@@ -4011,6 +4988,89 @@ mod tests {
         let none = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: Some(1), rounds: 10, max_bytes: None });
         assert_eq!(none.total_rounds, 0);
         assert!(none.events.is_empty());
+    }
+
+    /// The persisted index must give a **byte-identical** window to a real
+    /// scan, and must be rejected outright when it is corrupt. This is the
+    /// safety net for the sidecar: a wrong index would silently mis-page
+    /// history, so anything doubtful has to fall back to scanning.
+    #[test]
+    fn index_sidecar_round_trips_and_corruption_is_rejected() {
+        let lines = vec![
+            frame("user", "问1", 1),
+            frame("reason", "思", 2),
+            frame("reason", "考", 3),
+            frame("action_start", "read", 4),
+            frame("text", "答", 5),
+            frame("done", "", 6),
+        ];
+        let f = StreamScratch::new("sidecar", &lines);
+        let mode = ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None };
+
+        // Reference: a real scan, with the sidecar removed first.
+        let _ = std::fs::remove_file(index_sidecar_path(&f.0));
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let scanned = load_replay_window_at(&f.0, mode);
+        assert!(index_sidecar_path(&f.0).exists(), "a scan must persist the index");
+
+        // Drop every in-process cache: the next read must come from the sidecar.
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let persisted = load_replay_window_at(&f.0, mode);
+        assert_eq!(persisted.events, scanned.events, "sidecar window must match the scan exactly");
+        assert_eq!(persisted.latest_seq, scanned.latest_seq);
+        assert_eq!(persisted.total_rounds, scanned.total_rounds);
+
+        // Corruption: flip one payload byte → checksum mismatch → full rescan,
+        // and the answer must still be right.
+        let side = index_sidecar_path(&f.0);
+        let mut raw = std::fs::read(&side).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&side, &raw).unwrap();
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let after_corruption = load_replay_window_at(&f.0, mode);
+        assert_eq!(after_corruption.events, scanned.events, "a corrupt sidecar must never be trusted");
+
+        // Truncation must be rejected too.
+        std::fs::write(&side, &raw[..raw.len() / 2]).unwrap();
+        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(load_replay_window_at(&f.0, mode).events, scanned.events);
+    }
+
+    /// 【code review】An **empty line** inside the stream must not desync pass 2
+    /// from the index. Pass 1 drops an empty line WITHOUT pushing a probe, while
+    /// pass 2 walks `[begin, end)` by reading every physical line and pairing it
+    /// with `probes[idx]`. If pass 2 also skipped the empty line without
+    /// advancing `idx`, every later line would be paired with the WRONG probe
+    /// (its neighbour's `kind`/`owner`/`seq`), silently mis-projecting history.
+    #[test]
+    fn blank_line_does_not_desync_probe_walk() {
+        let lines = vec![
+            frame("user", "问", 1),
+            frame("reason", "思", 2),
+            String::new(), // an empty physical line — no probe in pass 1
+            frame("reason", "考", 3),
+            frame("text", "答", 4),
+            frame("done", "", 5),
+        ];
+        // `StreamScratch` joins with "\n" + a trailing "\n", so the blank entry
+        // really is an empty line on disk.
+        assert!(lines[2].is_empty());
+        let f = StreamScratch::new("blank-desync", &lines);
+        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+
+        let texts: Vec<String> = w
+            .events
+            .iter()
+            .filter_map(|e| e.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .collect();
+        // `思考` is the proof the pairing is right: the two `reason` deltas sit
+        // on either side of the blank line, so they only merge if each was
+        // paired with its OWN probe. Under the old count-based walk the second
+        // one inherited the `text` probe's kind/owner and landed in the wrong
+        // bucket. The trailing `""` is the `done` frame.
+        assert_eq!(texts, vec!["问", "思考", "答", ""], "blank line must not shift the probe pairing");
+        assert_eq!(w.latest_seq, 5);
     }
 
     #[test]

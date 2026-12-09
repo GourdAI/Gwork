@@ -362,7 +362,20 @@ function makeDevice(clock, opts) {
             // 返回前 rt.conv 会重绑定到 api.conversations.value 里的权威对象）
             // 动态读 dev.sessionRows：S25 在运行中「电脑新建任务」= 测试往这里追加一行，
             // 再触发列表变更提示，断言手机列表重拉后出现新会话。
-            return { code: 200, data: dev.sessionRows || opts.sessionRows || [{ sessionId: opts.sessionId, label: 'sim', time: clock.now() }] };
+            const all = dev.sessionRows || opts.sessionRows || [{ sessionId: opts.sessionId, label: 'sim', time: clock.now() }];
+            // 【分页契约】真内核 list_sessions_paged：按 (time desc, id asc) 排序，
+            // limit/offset 是 opt-in——不传就返回全量且【不带 total/hasMore】（桌面端口径）。
+            // 老内核（dev.legacySessions）忽略 limit/offset 回全量且不带分页字段，
+            // 用来锁「客户端不得把满页当成『还有』而空转」。
+            const root = q.get('root') || '';
+            const rows = all.filter((r) => (r.projectRoot || '') === root)
+                .slice()
+                .sort((a, b) => (Number(b.time || 0) - Number(a.time || 0)) || String(a.sessionId).localeCompare(String(b.sessionId)));
+            if (dev.legacySessions === true || !q.has('limit')) return { code: 200, data: rows };
+            const limit = Number(q.get('limit') || '20');
+            const offset = Number(q.get('offset') || '0');
+            const page = rows.slice(offset, offset + limit);
+            return { code: 200, data: page, total: rows.length, hasMore: offset + limit < rows.length };
         }
         if (apiPath === '/web/chat/projects') return { code: 200, data: [] };
         if (apiPath === '/web/chat/input') {
@@ -450,7 +463,10 @@ function makeRuntime(opts) {
     return (async () => {
         const wantLatency = dev.latency;
         dev.latency = 0;
-        await drainMicrotasks();
+        // 冷启动那次 fire-and-forget 的 refresh 必须先收尾：它把 listLoading 置真，
+        // 在途期间 refreshConversations 会直接 return、loadWorkspaceSessions 会被拦成待办。
+        // 场景要自己控制「谁在途」，就不能留一个不可控的在途请求在背景里。
+        for (let i = 0; i < 40 && api.listLoading.value; i++) await drainMicrotasks();
         dev.latency = wantLatency;
         if (!api.conversations.value.some((c) => c.id === opts.sessionId)) {
             api.conversations.value = [{
@@ -2359,14 +2375,14 @@ await scenario('S29d 点开「仅由列表点亮」的运行中会话：必须�
    agent_start{args:{background:true,invocationId,bgKey}} / agent_progress / agent_end{args:{background,invocationId,success}}；
    bg_polling{actionId,args:{tokens,waiting}}。面板块是时序锚点：落在触发帧位置，行 running→done；
    bg_polling 是被动帧：只翻提示行标记，不开盖子 / 不建块 / 不滚动。 */
-await scenario('S30a bg_running → agent_start(background) → agent_progress → agent_end：面板行 running→done，位置在帧处', async () => {
+await scenario('S30a bg_running → agent_start(background) → bg_done(exitCode=0) / agent_end(background) → 子代理行 done；气泡内零后台任务块', async () => {
     const sid = 'work-s30a';
     const rt = await makeRuntime({ sessionId: sid, latency: 0 });
     let seq = seedRounds(rt.dev, sid, 2);
     rt.dev.running = true;
     rt.dev.runId = 'run-30a';
     const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-30a', ...(extra || {}) });
-    rt.dev.append(f('user', { text: 'Q30' }));
+    rt.dev.append(f('user', { text: 'Q30a' }));
     rt.dev.append(f('text', { text: '先起后台任务' }));
     rt.dev.append(f('action_draft', { actionId: 'a-bg1', toolName: 'bash', args: { command: 'npm run build', run_in_background: true } }));
     rt.dev.append(f('bg_running', { actionId: 'a-bg1', toolName: 'bash', text: 'npm run build', args: { bgKey: 'bg-aaaa1111', command: 'npm run build', status: 'running' } }));
@@ -2380,26 +2396,17 @@ await scenario('S30a bg_running → agent_start(background) → agent_progress �
     await rt.clock.tick(80);
     await drainMicrotasks();
     const tail = lastAi(rt.conv);
-    const panelOf = (m) => m.blocks.filter((b) => b.kind === 'bgtask');
-    let panels = panelOf(tail);
-    assert.equal(panels.length, 1, '一轮一块面板（bg_running 与后台 agent_start 共用同一块）');
-    const panel = panels[0];
-    assert.equal(panel.process, false, '面板是常驻锚点（process=false，不随 Compact 折叠）');
-    assert.equal(panel.batchId, '', '面板不挂批次（不进成员 / 不被算进「已处理 N 项」）');
-    assert.equal(panel.bgTasks.length, 2, 'bash 行 + 子代理行');
-    const bashRow = panel.bgTasks.find((r) => r.key === 'bg-aaaa1111');
-    const agentRow = panel.bgTasks.find((r) => r.key === 'task-inv-77');
+    // 【2026-12-08 用户拍板】后台任务不再进气泡：整轮 blocks 里不得有任何 bgtask 块
+    assert.equal(tail.blocks.filter((b) => b.kind === 'bgtask').length, 0, '气泡内零后台任务块');
+    const rows = rt.api.bgTasksOf(rt.conv);
+    assert.equal(rows.length, 2, '会话级表两行：bash 行 + 子代理行');
+    const bashRow = rows.find((r) => r.key === 'bg-aaaa1111');
+    const agentRow = rows.find((r) => r.key === 'task-inv-77');
     assert.ok(bashRow && bashRow.actionId === 'a-bg1' && bashRow.desc === 'npm run build', 'bash 行：key=bgKey，actionId 记录，desc=命令原文');
     assert.equal(bashRow.status, 'loading', 'P1-1：action_end(toolName=bash) 只是工具调用返回，bash 行必须仍 loading（不得一启动就「已完成」）');
     assert.equal(bashRow.killKey, 'bg-aaaa1111', 'bash 行 killKey=bgKey');
     assert.ok(agentRow && agentRow.invocationId === 'task-inv-77' && agentRow.status === 'loading', 'agent_start(background) 后子代理行 running，agent_progress 不改行状态');
     assert.equal(agentRow.killKey, 'task-bgkey-77', '子代理行 killKey = agent_start args.bgKey（内核 bg_gate 注册键）');
-    // 时序锚点：面板落在 bg_running 帧位置（在「先起后台任务」正文之后、「等它跑完」之前），不得提升到首 / 回填到尾
-    const kinds = tail.blocks.map((b) => b.kind);
-    const pi = kinds.indexOf('bgtask');
-    assert.ok(pi > kinds.indexOf('tool'), '面板在触发它的 bash 工具卡之后');
-    assert.ok(tail.blocks[pi - 1].kind === 'agent' || tail.blocks[pi - 1].kind === 'tool' || tail.blocks[pi - 1].kind === 'text', '面板前紧邻的是触发帧附近的块（不提升）');
-    assert.ok(tail.blocks.some((b, i) => i > pi && b.kind === 'text' && b.body.includes('等它跑完')), '面板之后的正文段仍在面板之后（不回填到尾）');
     // 后台命令真正退出：bg_done{bgKey, exitCode:0} → bash 行 done（这是【唯一】收口信号）
     rt.dev.emit(f('bg_done', { actionId: 'a-bg1', toolName: 'bash', args: { bgKey: 'bg-aaaa1111', exitCode: 0 } }), rt.hooks);
     await rt.clock.tick(200);
@@ -2409,22 +2416,22 @@ await scenario('S30a bg_running → agent_start(background) → agent_progress �
     // 未知 bgKey 的 bg_done 不建行 / 不动其它行
     rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-unknown', exitCode: 0 } }), rt.hooks);
     await drainMicrotasks();
-    assert.equal(panelOf(lastAi(rt.conv))[0].bgTasks.length, 2, '未知 bgKey 的 bg_done 不得建行');
-    // 子代理结束：agent_end(args.background, invocationId) → 行 done（徽章卡照常）
+    assert.equal(rt.api.bgTasksOf(rt.conv).length, 2, '未知 bgKey 的 bg_done 不得建行');
+    // 子代理结束：agent_end(background, invocationId) → 行 done（徽章卡照常）
     rt.dev.emit(f('agent_end', { args: { name: 'reviewer', background: true, invocationId: 'task-inv-77', success: true } }), rt.hooks);
     await rt.clock.tick(200);
     await drainMicrotasks();
     assert.equal(agentRow.status, 'done', 'agent_end(background) → 子代理行 done');
     assert.ok(agentRow.endedAt > 0, 'done 行有结束时刻');
-    assert.equal(panelOf(lastAi(rt.conv))[0], panel, '仍是同一块（不重复建面板）');
     rt.dev.running = false;
     rt.dev.emit(f('done', {}), rt.hooks);
     await drainMicrotasks();
     const tailDone = lastAi(rt.conv);
     assert.equal(tailDone.status, 'done', 'done 收口');
-    assert.ok(panelOf(tailDone).length === 1, '收口后面板仍在（常驻锚点，用户可见「已完成」）');
-    assert.ok(panelOf(tailDone)[0].bgTasks.every((r) => r.status === 'done'), '全部行 done');
+    assert.equal(tailDone.blocks.filter((b) => b.kind === 'bgtask').length, 0, '收口后气泡内仍零后台任务块');
+    assert.ok(rt.api.bgTasksOf(rt.conv).every((r) => r.status === 'done'), '全部行 done');
 });
+
 await scenario('S30c bg_done(exitCode≠0)→reject；kill 后 agent_end(success:false) 不覆盖「已终止」；Stop 定格 reject', async () => {
     const sid = 'work-s30c';
     const rt = await makeRuntime({ sessionId: sid, latency: 0 });
@@ -2440,12 +2447,11 @@ await scenario('S30c bg_done(exitCode≠0)→reject；kill 后 agent_end(success
     rt.api.setActive(sid);
     await rt.clock.tick(80);
     await drainMicrotasks();
-    const panelOf = (m) => m.blocks.find((b) => b.kind === 'bgtask');
-    let panel = panelOf(lastAi(rt.conv));
-    assert.ok(panel && panel.bgTasks.length === 3, 'S30c：三行面板');
-    const r1 = panel.bgTasks.find((r) => r.key === 'bg-c1');
-    const r2 = panel.bgTasks.find((r) => r.key === 'task-inv-c2');
-    const r3 = panel.bgTasks.find((r) => r.key === 'bg-c3');
+    const rowsOf = () => rt.api.bgTasksOf(rt.conv);
+    assert.ok(rowsOf().length === 3, 'S30c：三行');
+    const r1 = rowsOf().find((r) => r.key === 'bg-c1');
+    const r2 = rowsOf().find((r) => r.key === 'task-inv-c2');
+    const r3 = rowsOf().find((r) => r.key === 'bg-c3');
     // bg_done exitCode≠0 → reject（文案「任务已结束」，不是「已完成」）
     rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-c1', exitCode: 1 } }), rt.hooks);
     await drainMicrotasks();
@@ -2488,7 +2494,7 @@ await scenario('S30c bg_done(exitCode≠0)→reject；kill 后 agent_end(success
     // kill 失败回滚：非 200 → killed=false，行回到 running（可重试）
     rt.dev.emit(f('bg_running', { actionId: 'a-c4', toolName: 'bash', text: 'sleep 4', args: { bgKey: 'bg-c4', command: 'sleep 4', status: 'running' } }), rt.hooks);
     await drainMicrotasks();
-    const r4 = panelOf(lastAi(rt.conv)).bgTasks.find((r) => r.key === 'bg-c4');
+    const r4 = rowsOf().find((r) => r.key === 'bg-c4');
     assert.ok(r4 && r4.status === 'loading', '第四行 running');
     rt.dev.killStatus = 'failed';
     rt.api.killBgTask(sid, 'bg-c4');
@@ -2505,10 +2511,9 @@ await scenario('S30c bg_done(exitCode≠0)→reject；kill 后 agent_end(success
     rt.api.stopMessage(sid);
     await rt.clock.tick(50);
     await drainMicrotasks();
-    panel = panelOf(lastAi(rt.conv));
-    const s2 = panel.bgTasks.find((r) => r.key === 'task-inv-c2');
-    const s3 = panel.bgTasks.find((r) => r.key === 'bg-c3');
-    const s4 = panel.bgTasks.find((r) => r.key === 'bg-c4');
+    const s2 = rowsOf().find((r) => r.key === 'task-inv-c2');
+    const s3 = rowsOf().find((r) => r.key === 'bg-c3');
+    const s4 = rowsOf().find((r) => r.key === 'bg-c4');
     assert.equal(lastAi(rt.conv).status, 'stopped', 'stopMessage → stopped');
     assert.equal(s4.status, 'reject', 'P2-5：Stop 后仍 loading 的 bash 行定格 reject（文案「任务已结束」）');
     assert.equal(s4.killed, false, 'Stop 定格不是「已终止」');
@@ -2517,6 +2522,56 @@ await scenario('S30c bg_done(exitCode≠0)→reject；kill 后 agent_end(success
     assert.equal(s3.status, 'done', 'P2-5：Stop 定格不改已 kill 成功的 bash 行');
     assert.equal(s3.killed, true, 'P2-5：Stop 定格保留 bash 行 killed 标记');
 });
+
+await scenario('S30d 会话级累计：跨轮不清空、气泡内零后台任务块、清空已结束只清终态行', async () => {
+    const sid = 'work-s30d';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    let seq = seedRounds(rt.dev, sid, 1);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-d1';
+    const f = (type, extra, runId) => ({ eventSeq: seq++, type, sessionId: sid, runId: runId || 'run-d1', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q30d-1' }));
+    rt.dev.append(f('bg_running', { actionId: 'a-d1', toolName: 'bash', text: 'first', args: { bgKey: 'bg-d1', command: 'first', status: 'running' } }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(60);
+    await drainMicrotasks();
+    rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-d1', exitCode: 0 } }), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(rt.api.bgTasksOf(rt.conv).length, 1, '第一轮一条，已结束');
+    // 第一轮正常收口（后台任务行不得因轮结束被清空/改写）
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(rt.api.bgTasksOf(rt.conv).length, 1, '轮收口后任务表仍在');
+    // 第二轮（新 runId）：又来一条 running —— 任务表【不】清空（整会话累计）
+    // 注意：会话已 gate 订阅，第二轮帧必须走 emit 实时投递（append 只写日志不投递）
+    rt.dev.runId = 'run-d2';
+    rt.dev.running = true;
+    rt.dev.emit(f('user', { text: 'Q30d-2' }, 'run-d2'), rt.hooks);
+    rt.dev.emit(f('bg_running', { actionId: 'a-d2', toolName: 'bash', text: 'second', args: { bgKey: 'bg-d2', command: 'second', status: 'running' } }, 'run-d2'), rt.hooks);
+    await rt.clock.tick(60);
+    await drainMicrotasks();
+    const rows = rt.api.bgTasksOf(rt.conv);
+    assert.equal(rows.length, 2, '跨轮累计：第二轮不清空');
+    // 展示序：running 置顶、终态在后
+    assert.deepEqual(rows.map((r) => r.key), ['bg-d2', 'bg-d1'], 'running 置顶');
+    // 气泡内零后台任务块（两轮都是）
+    for (const m of rt.conv.messages) {
+        if (m.role !== 'ai') continue;
+        assert.equal(m.blocks.filter((b) => b.kind === 'bgtask').length, 0, '气泡内零后台任务块');
+    }
+    // 清空已结束：只清终态行，running 行不动
+    rt.api.clearFinishedBgTasks(rt.conv);
+    const after = rt.api.bgTasksOf(rt.conv);
+    assert.equal(after.length, 1, '清空已结束只清终态行');
+    assert.equal(after[0].key, 'bg-d2', 'running 行保留');
+    // running 收口后再清空 → 零行（弹层入口随之消失）
+    rt.dev.emit(f('bg_done', { toolName: 'bash', args: { bgKey: 'bg-d2', exitCode: 0 } }), rt.hooks);
+    await drainMicrotasks();
+    rt.api.clearFinishedBgTasks(rt.conv);
+    assert.equal(rt.api.bgTasksOf(rt.conv).length, 0, '全部清空');
+});
+
 await scenario('S30b bg_polling waiting:true→false：提示行标记切换；await_tasks / bash_output 不建工具块；不开盖子', async () => {
     const sid = 'work-s30b';
     const rt = await makeRuntime({ sessionId: sid, latency: 0 });
@@ -2594,6 +2649,144 @@ await scenario('S31 任务收尾通知：后台/非当前会话 → 通知；前
     rt.hooks.taskFinished(fin('work-other-never-opened', 'completed', 'run-4'));
     assert.equal(rt.env.taskFinished[4].notify, true, '同会话不同 run → 另一条通知');
     assert.equal(rt.env.taskFinished.filter((t) => t.notify).length, 3, '总计 3 条该弹的通知');
+});
+
+/* ===== S32 侧栏分批异步加载（2026-12-08 code review 回归锁）=====
+   上一轮的实现只有 verify-mobile-fixes 的文本正则锁，sim 的 sessions 桩回全量且不认
+   limit/offset——分页链路的行为级缺口就在这里。上面已把桩换成真分页契约，本组场景锁：
+   ① 首屏只拉一页、全局区第 21 条起必须靠翻页才可见（上一版是永久不可见的功能回退）；
+   ② 未展开的工作空间零请求，展开才按页拉；
+   ③ 翻页与列表刷新并发时不得互相覆盖游标、不得把翻出来的行清掉；
+   ④ 老内核（回全量、无分页字段）不得常驻「加载更多」空转；
+   ⑤ 失败要有可重试的失败态，而不是一片空白。
+   【settle】一次 drainMicrotasks（60 轮）不够让一次请求收尾：ensureConnected 与
+   dev.request 各自都吃掉 60 轮微任务。不推进虚拟时钟（定时器不会误触发），只多排几轮。 */
+const settle = async () => { for (let i = 0; i < 8; i++) await drainMicrotasks(); };
+
+await scenario('S32a 全局对话区：首屏只拉一页，翻页才看得到第 21 条及更早', async () => {
+    const sid = 'work-s32a';
+    const rows = [];
+    for (let i = 0; i < 45; i++) rows.push({ sessionId: 'work-g' + (100 - i), label: 'G' + i, time: 1_700_000_000_000 + (100 - i) * 1000 });
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    rt.dev.sessionRows = rows;
+    await rt.api.refresh();
+    await settle();
+    const listCalls = () => rt.dev.requests.filter((r) => r.path === '/web/chat/sessions');
+    assert.equal(rt.api.defaultConversations.value.length, 20, '首屏只能是第一页（20 条），不得全量');
+    assert.ok(listCalls().every((r) => String(r.query).includes('limit=20')), '列表请求必须带 limit（否则就是全量拉）');
+    assert.equal(rt.api.globalHasMore(), true, '还有更早的会话 → 图标钮必须出现');
+    assert.equal(rt.api.globalLoadingMore(), false, '空闲时不转圈');
+    const newest = rt.api.defaultConversations.value[0].id;
+    assert.equal(newest, 'work-g100', '排序：最后活跃的排最前');
+    rt.api.loadWorkspaceSessions('', true);
+    await settle();
+    assert.equal(rt.api.defaultConversations.value.length, 40, '翻一页追加 20 条，实际 ' + rt.api.defaultConversations.value.length
+        + ' | reqs=' + JSON.stringify(listCalls().map((r) => r.query)));
+    assert.equal(rt.api.globalHasMore(), true, '45 条翻到 40，还有 5 条');
+    rt.api.loadWorkspaceSessions('', true);
+    await settle();
+    assert.equal(rt.api.defaultConversations.value.length, 45, '翻到底共 45 条，无重复');
+    assert.equal(new Set(rt.api.defaultConversations.value.map((c) => c.id)).size, 45, '翻页不得产生重复行');
+    assert.equal(rt.api.globalHasMore(), false, '到底后图标钮必须消失（否则是常驻空转按钮）');
+    const before = listCalls().length;
+    rt.api.loadWorkspaceSessions('', true);
+    await settle();
+    assert.equal(listCalls().length, before, '到底后再点不得再发请求');
+});
+
+await scenario('S32b 未展开的工作空间零请求；展开才按页拉；翻页与刷新并发不丢行', async () => {
+    const sid = 'work-s32b';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    const wsRows = [];
+    for (let i = 0; i < 30; i++) wsRows.push({ sessionId: 'work-w' + i, label: 'W' + i, time: 1_700_000_000_000 + i, projectRoot: '/proj/a' });
+    rt.dev.sessionRows = [{ sessionId: sid, label: 'sim', time: 1_700_000_000_999 }, ...wsRows];
+    await rt.api.refresh();
+    await settle();
+    const wsCalls = () => rt.dev.requests.filter((r) => r.path === '/web/chat/sessions' && String(r.query).includes('root=%2Fproj%2Fa'));
+    assert.equal(wsCalls().length, 0, '未展开的工作空间不得产生任何请求（这就是本次性能改造的核心）');
+    assert.equal(rt.api.workspaceLoaded('/proj/a'), false, '未展开 = 未拉过');
+    rt.api.loadWorkspaceSessions('/proj/a');
+    await settle();
+    assert.equal(wsCalls().length, 1, '展开才发一次请求，实际 ' + wsCalls().length
+        + ' | listLoading=' + rt.api.listLoading.value
+        + ' | allreqs=' + JSON.stringify(rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').map((r) => r.query)));
+    assert.equal(rt.api.conversationsOf('/proj/a').length, 20, '首屏一页 20 条');
+    assert.equal(rt.api.workspaceHasMore('/proj/a'), true, '还有更早的会话');
+    // 翻页在途 → 列表刷新并发发起（上一版这里会把第 21-30 行整段清掉）
+    rt.api.loadWorkspaceSessions('/proj/a', true);
+    const refreshing = rt.api.refresh();
+    await settle();
+    await refreshing;
+    await settle();
+    const ids = rt.api.conversationsOf('/proj/a').map((c) => c.id);
+    assert.equal(ids.length, 30, '并发后 30 行必须全部保留（翻出来的第 21-30 行不得被刷新清掉），实际 ' + ids.length);
+    assert.equal(new Set(ids).size, 30, '并发不得产生重复行');
+    for (let i = 20; i < 30; i++) {
+        assert.ok(ids.includes('work-w' + i), '翻页得到的第 ' + (i + 1) + ' 行必须在刷新后仍然存在');
+    }
+    assert.equal(rt.api.workspaceHasMore('/proj/a'), false, '30 条全部加载 → 不得再报「还有」');
+});
+
+await scenario('S32c 老内核（回全量、无分页字段）不得常驻「加载更多」空转', async () => {
+    const sid = 'work-s32c';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    rt.dev.legacySessions = true;
+    const rows = [];
+    for (let i = 0; i < 25; i++) rows.push({ sessionId: 'work-l' + i, label: 'L' + i, time: 1_700_000_000_000 + i });
+    rt.dev.sessionRows = rows;
+    await rt.api.refresh();
+    await settle();
+    assert.equal(rt.api.defaultConversations.value.length, 25, '老内核回全量，客户端不得截断');
+    assert.equal(rt.api.globalHasMore(), false, '老内核没有分页字段 → 不得出现「加载更多」（否则每点一次都空转全量）');
+    const before = rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').length;
+    rt.api.loadWorkspaceSessions('', true);
+    await settle();
+    assert.equal(rt.dev.requests.filter((r) => r.path === '/web/chat/sessions').length, before, '老内核下点「加载更多」不得再发请求');
+});
+
+await scenario('S32d 工作区拉取失败 → 失败态可重试，不再是一片空白', async () => {
+    const sid = 'work-s32d';
+    const rt = await makeRuntime({ sessionId: sid, latency: 0 });
+    let failOnce = true;
+    const realRequest = rt.dev.request;
+    rt.dev.request = async (method, apiPath, query, body, root) => {
+        if (apiPath === '/web/chat/sessions' && String(query).includes('root=%2Fproj%2Fb') && failOnce) {
+            failOnce = false;
+            throw new Error('simulated network failure');
+        }
+        return realRequest(method, apiPath, query, body, root);
+    };
+    rt.api.loadWorkspaceSessions('/proj/b');
+    await settle();
+    assert.equal(rt.api.workspaceFailed('/proj/b'), true, '拉取失败必须暴露失败态（UI 出「加载失败 · 点击重试」），实际 loaded='
+        + rt.api.workspaceLoaded('/proj/b') + ' loading=' + rt.api.workspaceLoading('/proj/b'));
+    assert.equal(rt.api.workspaceLoaded('/proj/b'), false, '失败不算已加载');
+    rt.dev.sessionRows = [{ sessionId: 'work-b1', label: 'B1', time: 1_700_000_000_000, projectRoot: '/proj/b' }];
+    rt.api.loadWorkspaceSessions('/proj/b');
+    await settle();
+    assert.equal(rt.api.workspaceFailed('/proj/b'), false, '重试成功后失败态必须清除');
+    assert.equal(rt.api.workspaceLoaded('/proj/b'), true, '重试成功 = 已加载');
+    assert.equal(rt.api.conversationsOf('/proj/b').length, 1, '重试成功要出真实行');
+});
+
+await scenario('S32e 历史骨架：加载态驱动，且旧任务收尾不得清掉新任务的骨架', async () => {
+    const sid = 'work-s32e';
+    const rt = await makeRuntime({ sessionId: sid, latency: 20 });
+    rt.dev.append({ eventSeq: 1, type: 'user', sessionId: sid, runId: 'run-1', text: 'Q' });
+    rt.dev.append({ eventSeq: 2, type: 'text', sessionId: sid, runId: 'run-1', text: 'A' });
+    rt.api.setActive(sid);
+    // 首帧（任何 await 之前）就必须置加载态：loadMessagesInner 会先铺占位气泡，
+    // 按「消息为空」出骨架永远不会触发——这正是「空白半天」的成因。
+    assert.equal(rt.api.historyLoading.value, true, '点开会话的第一帧必须置历史加载态（骨架立即亮）');
+    await rt.clock.tick(200);
+    await drainMicrotasks();
+    assert.equal(rt.api.historyLoading.value, false, '历史回放完成后骨架必须撤掉');
+    // 重试：旧任务后到不得把新任务刚置上的骨架清掉
+    rt.api.retryHistory(sid);
+    assert.equal(rt.api.historyLoading.value, true, '重试必须重新出骨架');
+    await rt.clock.tick(300);
+    await drainMicrotasks();
+    assert.equal(rt.api.historyLoading.value, false, '重试完成后骨架撤掉');
 });
 const failed = results.filter(([, ok]) => !ok);
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' scenarios passed');

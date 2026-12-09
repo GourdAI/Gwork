@@ -93,11 +93,15 @@ export type ChatMsgStatus = 'processing' | 'done' | 'stopped'
 
 /** 桌面端过程行的类型；气泡内按帧时序平铺，不与最终正文混成一个文本框。
  *  text 是过程中的 Markdown/正文增量块，最终态只保留最后一个 text 块常驻。
- *  bgtask 是「后台任务面板」块（PC WorkBuddy 风格）：bg_running / 后台子代理 agent_start
- *  帧到达时在其【帧位置】建一次，后续 action_end / agent_end 回写行状态。 */
-export type ChatBlockKind = 'text' | 'thinking' | 'tool' | 'agent' | 'batch' | 'error' | 'retry' | 'notice' | 'qa' | 'compacted' | 'bgtask'
+ *
+ *  【2026-12-08 用户拍板 · 形态迁移】原「后台任务面板」块 kind=bgtask 已删除：面板钉在气泡里、
+ *  本轮所有后台任务往同一块卡片里追加（越插越长、压住正文），现改为【会话级】列表
+ *  （Conversation.bgTasks），由聊天页「···」菜单的「后台任务」弹层承载。气泡内不再产生
+ *  任何后台任务节点。 */
+export type ChatBlockKind = 'text' | 'thinking' | 'tool' | 'agent' | 'batch' | 'error' | 'retry' | 'notice' | 'qa' | 'compacted'
 
-/** 后台任务面板的一行（内核 bg_running 的 args / 后台子代理 agent_start 的 args）。 */
+/** 后台任务列表的一行（内核 bg_running 的 args / 后台子代理 agent_start 的 args）。
+ *  【2026-12-08 用户拍板】挂在【会话】上（Conversation.bgTasks，整会话累计），不再进气泡块。 */
 export type BgTaskRow = {
 	/** 行唯一键：bash 后台任务 = bgKey（bg-xxxx）；后台子代理 = invocationId。kill 实际发内核的查表键见 killKey。 */
 	key: string
@@ -273,8 +277,6 @@ export type ChatBlock = {
 	newRaw: string
 	commandRaw: string
 	todosRaw: string
-	/** 后台任务面板行集（仅 kind=bgtask 使用；其余块恒为空数组） */
-	bgTasks: BgTaskRow[]
 }
 
 /** 文件变更卡的一行（summary.files[i] 的展示投影，只取 UI 需要的字段） */
@@ -328,6 +330,10 @@ export type Conversation = {
 	pinned: boolean
 	updatedAt: number
 	messages: ChatMessage[]
+	/** 后台任务列表（整会话累计，跨轮不清空 · 2026-12-08 用户拍板）：
+	 *  运行中置顶、终态按结束时间倒序；「清空已结束」只清终态行。
+	 *  由聊天页「···」菜单的「后台任务」弹层承载，气泡内不再出现后台任务节点。 */
+	bgTasks: BgTaskRow[]
 }
 
 /** 会话产出文件（数据源 = 内核 GET /web/chat/changes/session，与桌面任务监控「产出」区同源）。

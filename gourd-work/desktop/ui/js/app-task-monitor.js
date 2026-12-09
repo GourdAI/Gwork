@@ -476,6 +476,11 @@
         drawer.setAttribute('aria-hidden', 'false');
         if (opts && opts.user) { try { localStorage.setItem('tm-default-open', '1'); } catch (e) {} }
         loadAll();
+        /* 右栏「后台任务」分区：打开即按当前任务表重绘（app-bg-tasks 早于本文件装载）。
+           用户拍板「隐藏了看不见就看不见呗，再打开的时候能看见」——不自动弹开、不加角标。 */
+        if (window.GourdBgTasks && typeof window.GourdBgTasks.refresh === 'function') {
+            try { window.GourdBgTasks.refresh(); } catch (eBg) { /* 纯展示增强失败静默 */ }
+        }
         if (!pollTimer) pollTimer = setInterval(function () { if (isOpen()) loadAll(); }, POLL_MS);
     }
     function closeMonitor(opts) {

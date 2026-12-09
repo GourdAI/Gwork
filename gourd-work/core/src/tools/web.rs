@@ -1223,7 +1223,7 @@ async fn crawl_direct_attempt(
     let text = html_to_text(&body);
     if is_empty_shell(&body, &text) {
         return Err(AttemptError::transport(
-            "页面正文为空（JS 渲染壳或反爬拦截页）",
+            "the page body is empty (a JS-rendered shell or an anti-bot block page)",
         ));
     }
     Ok(text.chars().take(80_000).collect::<String>())
@@ -1368,15 +1368,15 @@ impl Tool for CodeSearchTool {
         // prompt, so every saved byte is paid back on every turn. The old
         // nine-bullet marketing copy cost ~200 tokens/turn and added no
         // decision-relevant information.
-        "搜索编程上下文：库/SDK/API 的代码示例与技术文档（Exa）。示例：'React useState 示例'、'Express 中间件'。"
+        "Search programming context: code examples and technical documentation for libraries/SDKs/APIs (Exa). Examples: 'React useState example', 'Express middleware'."
     }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "搜索查询词，如 'React useState 钩子示例'、'Python pandas 数据框过滤'"},
-                "tokensNum": {"type": "integer", "description": "返回 Token 数 (1000-50000)，默认 5000"}
+                "query": {"type": "string", "description": "The search query, e.g. 'React useState hook example', 'Python pandas dataframe filtering'"},
+                "tokensNum": {"type": "integer", "description": "Number of tokens to return (1000-50000), default 5000"}
             },
             "required": ["query"]
         })
@@ -1425,7 +1425,7 @@ impl Tool for CodeSearchTool {
             // outage — same wording as Java `CodeSearchTalent.java:127-128`.
             Some(text) if !text.trim().is_empty() => ToolOutput::ok(text),
             Some(_) => ToolOutput::ok(
-                "未找到相关的代码片段或文档。请尝试更换查询词，明确具体的库或编程概念，并检查框架名称拼写是否正确。",
+                "No relevant code snippets or documentation were found. Try a different query, name a concrete library or programming concept, and check the framework name spelling.",
             ),
             None => retry_failure("Code search", out),
         }
@@ -1526,7 +1526,7 @@ async fn jina_attempt(
     let body = read_body_capped(resp, 1_048_576).await?;
     if body.trim().is_empty() {
         mark_jina_failed();
-        return Err(AttemptError::transport("目标页面返回空内容"));
+        return Err(AttemptError::transport("the target page returned empty content"));
     }
     // Only a genuinely usable response clears an earlier failure.
     JINA_FAILED_AT.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1559,14 +1559,14 @@ async fn crawl_attempt(
 impl Tool for CrawlUrlTool {
     fn name(&self) -> &str { "crawl_url" }
     fn description(&self) -> &str {
-        "读取并分析指定 URL 网页的详细内容，返回降噪后的正文（保留标题、列表与代码块结构）。优先直连，直连失败或页面为 JS 空壳时再走 Jina Reader。"
+        "Read and analyze the detailed content of the given URL and return the denoised body text (keeping headings, lists and code-block structure). Try a direct fetch first; fall back to Jina Reader only when the direct fetch fails or the page is an empty JS shell."
     }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "要抓取的完整 URL（必须以 http:// 或 https:// 开头）"}
+                "url": {"type": "string", "description": "The full URL to crawl (must start with http:// or https://)"}
             },
             "required": ["url"]
         })
@@ -1574,7 +1574,7 @@ impl Tool for CrawlUrlTool {
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         let url = args["url"].as_str().unwrap_or_default().trim();
         if !url.starts_with("http://") && !url.starts_with("https://") {
-            return ToolOutput::err("错误：URL 无效（必须以 http:// 或 https:// 开头）。");
+            return ToolOutput::err("Error: invalid URL (it must start with http:// or https://).");
         }
 
         let jina_client = shared_client(ctx, JINA_UA);
@@ -1594,7 +1594,7 @@ impl Tool for CrawlUrlTool {
                 // Same as webfetch: pick up a system proxy toggled during this
                 // failing attempt without waiting out AUTO_PROXY_CLIENT_TTL.
                 invalidate_auto_proxy_clients();
-                retry_failure("抓取", out)
+                retry_failure("crawl", out)
             }
         }
     }

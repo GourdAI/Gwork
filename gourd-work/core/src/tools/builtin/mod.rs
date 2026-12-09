@@ -269,7 +269,7 @@ impl Tool for ReadTool {
             return match read_image_data_url(&path) {
                 Ok(Some(data_url)) => ToolOutput::ok_with_images(
                     format!(
-                        "--- Image: {} (Size: {:.2} KB, MIME: {}) ---\n该图片内容已作为视觉块随本结果附上，请直接依据图像内容分析与回答。",
+                        "--- Image: {} (Size: {:.2} KB, MIME: {}) ---\nThe image content is attached to this result as a visual block; analyze and answer directly from what you see.",
                         raw,
                         std::fs::metadata(&path).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0),
                         mime
@@ -277,7 +277,7 @@ impl Tool for ReadTool {
                     vec![data_url],
                 ),
                 Ok(None) => ToolOutput::err(format!(
-                    "错误：图片超过单次读取上限 {}MB。请先压缩或改走附件通道，不要对同一文件重试 read。",
+                    "Error: the image exceeds the {}MB single-read limit. Compress it first or use the attachment channel; do not retry read on the same file.",
                     MAX_IMAGE_READ_BYTES / 1024 / 1024
                 )),
                 Err(e) => ToolOutput::err(format!("Read failed: {}", e)),
@@ -2143,7 +2143,7 @@ pub struct TodoReadTool;
 #[async_trait]
 impl Tool for TodoReadTool {
     fn name(&self) -> &str { "todoread" }
-    fn description(&self) -> &str { "读取任务清单。用于同步执行进度，确认下一步操作。" }
+    fn description(&self) -> &str { "Read the task checklist. Use it to sync execution progress and confirm the next step." }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type": "object", "properties": {}, "required": []})
@@ -2202,9 +2202,9 @@ pub(crate) fn has_renderable_question(args: &serde_json::Value) -> bool {
 
 /// 非法 questions 的错误回执（语义对齐 Java `INVALID_QUESTIONS_RESULT`，契约 §1.4）：
 /// 说明未挂起、给正确调用形态、给「无需作答就别调」的退路。
-pub(crate) const INVALID_QUESTIONS_RESULT: &str = "ask_user 未挂起任务：questions 参数非法（需为非空数组，且至少一条含非空白 header）。\
-正确形态：{\"questions\":[{\"header\":\"一句话问题\",\"options\":[{\"label\":\"短标题\",\"description\":\"取舍说明\"}]}]}。\
-若无需用户作答即可自行推进，请不要调用本工具，直接继续执行。";
+pub(crate) const INVALID_QUESTIONS_RESULT: &str = "ask_user did not suspend the task: the questions argument is invalid (it must be a non-empty array, and at least one question must have a non-blank header).\
+Correct shape: {\"questions\":[{\"header\":\"one-sentence question\",\"options\":[{\"label\":\"short title\",\"description\":\"trade-off\"}]}]}.\
+If you can proceed without the user's answer, do not call this tool — just keep executing.";
 
 pub struct AskUserTool;
 
@@ -2212,34 +2212,34 @@ pub struct AskUserTool;
 impl Tool for AskUserTool {
     fn name(&self) -> &str { "ask_user" }
     fn description(&self) -> &str {
-        // 契约 §1.1 CN 主文案（Java 现有文案去重精简版，Rust 直接采用，逐字一致）。
-        "向用户发起结构化提问并等待回答。用户可点击选项、自由输入或跳过；任务挂起直到回答后自动恢复。\n\
-【必须使用】准备在正文列出多个方案让用户挑选，或以「请选择/请确认/你拍板」等措辞收尾等待时，一律改为调用本工具，把每个方案作为一个 option 传入；需要用户无法自行查询/推断的关键信息（凭据、业务口径、目标取舍）时同样必须调用。\n\
-纪律：1) 多个问题一次调用成组提出（1-4 个）；2) 最佳实践项标 recommended=true，不要把「推荐」写进 label；3) 能自行查询/推断的信息不要问；4) 呈现简洁：header 一句话（建议≤30字），label 短标题（建议≤12字），取舍写进 description（建议≤40字），长篇背景写正文；5) 选项互斥单选；仅当选项可同时成立时传 multiSelect=true；6) 不要自造「其他/自定义」选项，界面自动提供自由输入；7) 选项不要包含时间估计。"
+        // 契约 §1.1 主文案（Java 现有文案去重精简版，Rust 直接采用）。
+        "Ask the user a structured question and wait for the answer. The user can click an option, type freely, or skip; the task stays suspended and resumes automatically once they answer.\n\
+[Must use] Whenever you are about to list several options in prose for the user to pick from, or end with wording like \"please choose / please confirm / you decide\" and wait, call this tool instead and pass each option as one option entry; the same applies when you need critical information you cannot query or infer yourself (credentials, business rules, goal trade-offs).\n\
+Discipline: 1) group several questions into one call (1-4); 2) flag the best practice with recommended=true and never put \"recommended\" into the label; 3) do not ask for anything you can query or infer yourself; 4) keep it concise: header is a one-sentence question (suggested ≤30 chars), label is a short title (suggested ≤12 chars), put the trade-off in description (suggested ≤40 chars), and put long background in your message; 5) options are mutually exclusive single-choice unless they can all hold at once, in which case set multiSelect=true; 6) do not invent an \"other / custom\" option — the UI provides free input; 7) options must not contain time estimates."
     }
     fn parameters_schema(&self) -> serde_json::Value {
-        // 各字段 description 为契约口径的中文引导（字数均为「建议」，不做硬校验）。
+        // 各字段 description 为契约口径的引导（字数均为「建议」，不做硬校验）。
         json!({
             "type": "object",
             "properties": {
                 "questions": {
                     "type": "array",
-                    "description": "一次成组提出的问题（1-4 个）；每个问题一项。",
+                    "description": "The questions to ask as one group (1-4); one entry per question.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "header": {"type": "string", "description": "一句话问题（建议≤30字）。"},
-                            "detail": {"type": "string", "description": "补充背景；长篇背景写正文，此处从简。"},
-                            "multiSelect": {"type": "boolean", "description": "选项可同时成立时置 true 允许多选；互斥选项保持默认单选。"},
+                            "header": {"type": "string", "description": "A one-sentence question (suggested ≤30 chars)."},
+                            "detail": {"type": "string", "description": "Extra background; put long background in your message and keep this brief."},
+                            "multiSelect": {"type": "boolean", "description": "Set true to allow multiple selections when the options can all hold at once; otherwise it stays single-choice."},
                             "options": {
                                 "type": "array",
-                                "description": "每个方案一个 option；不要自造「其他/自定义」项，界面自动提供自由输入。",
+                                "description": "One option per alternative; do not invent an \"other / custom\" entry — the UI provides free input.",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "label": {"type": "string", "description": "短标题（建议≤12字）；不要把「推荐」写进 label。"},
-                                        "description": {"type": "string", "description": "取舍说明（建议≤40字）。"},
-                                        "recommended": {"type": "boolean", "description": "最佳实践项置 true。"}
+                                        "label": {"type": "string", "description": "Short title (suggested ≤12 chars); never put \"recommended\" into the label."},
+                                        "description": {"type": "string", "description": "The trade-off this option implies (suggested ≤40 chars)."},
+                                        "recommended": {"type": "boolean", "description": "Set true for the best-practice option."}
                                     },
                                     "required": ["label"]
                                 }
@@ -2283,13 +2283,13 @@ impl Tool for CompleteTaskTool {
     fn name(&self) -> &str { "complete_task" }
     fn description(&self) -> &str {
         // 契约 §4.1 CN 文案（逐字一致）。
-        "提交面向用户的最终总结并结束本次任务。仅当全部工作完成（或遇到无法自行解决的阻塞需向用户交代）时调用。summary 就是用户看到的最终回答：一次写全（结论、验证结果、遗留事项），调用后不要再输出重复总结。仍有未完成工作、或需要用户选择/确认时不要调用本工具——继续执行或改用 ask_user。"
+        "Submit the final user-facing summary and end this task. Call it only when all work is finished (or when you hit a blocker you cannot resolve and must report to the user). summary IS the final answer the user sees: write it in full once (conclusion, verification results, outstanding items), and do not output a duplicate summary afterwards. Do not call this tool while work remains unfinished or while a user choice/confirmation is pending — keep executing, or use ask_user instead."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "summary": {"type": "string", "description": "最终回答全文（Markdown）"}
+                "summary": {"type": "string", "description": "The full final answer (Markdown)"}
             },
             "required": ["summary"]
         })
@@ -2299,7 +2299,7 @@ impl Tool for CompleteTaskTool {
         // final_answer 直通 END（契约 §4.2）。空 summary 视为非法，返回错误不结束。
         let summary = args.get("summary").and_then(|s| s.as_str()).unwrap_or_default();
         if summary.trim().is_empty() {
-            return ToolOutput::err("complete_task 未结束任务：summary 为空。请写入面向用户的最终回答全文（结论、验证结果、遗留事项）。");
+            return ToolOutput::err("complete_task did not end the task: summary is empty. Write the full final answer for the user (conclusion, verification results, outstanding items).");
         }
         ToolOutput::ok(summary)
     }
@@ -2551,16 +2551,16 @@ pub struct MemoryConsolidateTool;
 impl Tool for MemoryConsolidateTool {
     fn name(&self) -> &str { "memory_consolidate" }
     fn description(&self) -> &str {
-        "认知升维：将多个低层事实碎片整合为高层偏好模型，并清理冗余碎片。new_title 必须是自然语言短标题，不得复制 Key 或使用 snake_case。"
+        "Cognitive synthesis: merge several low-level fact fragments into a higher-level preference model and prune the redundant fragments. new_title must be a short natural-language title; never copy the key or use snake_case."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "keys_to_merge": {"type": "array", "items": {"type": "string"}, "description": "要合并的旧碎片 Key 列表"},
-                "new_key": {"type": "string", "description": "整合后的新 Key"},
-                "new_title": {"type": "string", "description": "整合后洞察的自然语言可读标题，建议 8-30 字"},
-                "evolved_insight": {"type": "string", "description": "升维后的高层洞察正文"}
+                "keys_to_merge": {"type": "array", "items": {"type": "string"}, "description": "The keys of the old fragments to merge"},
+                "new_key": {"type": "string", "description": "The key of the merged entry"},
+                "new_title": {"type": "string", "description": "A natural-language readable title for the merged insight, suggested 8-30 chars"},
+                "evolved_insight": {"type": "string", "description": "The body of the higher-level insight"}
             },
             "required": ["keys_to_merge", "new_key", "new_title", "evolved_insight"]
         })
@@ -2578,13 +2578,13 @@ impl Tool for MemoryConsolidateTool {
         // never retried or reconsidered — the failure signal existed only as
         // text the model was free to ignore.
         if new_key.is_empty() {
-            return ToolOutput::err("【合并异常】new_key 不能为空，旧碎片保留。");
+            return ToolOutput::err("[Merge Error] new_key must not be empty; the old fragments were kept.");
         }
         // De-dup while preserving order (Java uses a LinkedHashSet).
         let mut keys_to_merge: Vec<String> = Vec::new();
         let raw = args["keys_to_merge"].as_array().cloned().unwrap_or_default();
         if raw.is_empty() {
-            return ToolOutput::err("【合并异常】keys_to_merge 不能为空，旧碎片保留。");
+            return ToolOutput::err("[Merge Error] keys_to_merge must not be empty; the old fragments were kept.");
         }
         for v in &raw {
             let k = v.as_str().unwrap_or_default().trim().to_string();
@@ -2592,14 +2592,14 @@ impl Tool for MemoryConsolidateTool {
                 continue;
             }
             if k == new_key {
-                return ToolOutput::err("【合并异常】keys_to_merge 不得包含 new_key，旧碎片保留。");
+                return ToolOutput::err("[Merge Error] keys_to_merge must not contain new_key; the old fragments were kept.");
             }
             if !keys_to_merge.contains(&k) {
                 keys_to_merge.push(k);
             }
         }
         if keys_to_merge.is_empty() {
-            return ToolOutput::err("【合并异常】keys_to_merge 不得只包含空值，旧碎片保留。");
+            return ToolOutput::err("[Merge Error] keys_to_merge must not contain only empty values; the old fragments were kept.");
         }
 
         let store = ctx.memory_store();
@@ -2621,7 +2621,7 @@ impl Tool for MemoryConsolidateTool {
         };
         if let Err(e) = store.store(&entry) {
             // Same rule: the write failed, nothing was merged, this is an error.
-            return ToolOutput::err(format!("【合并异常】新洞察写入失败，旧碎片保留：{}", e));
+            return ToolOutput::err(format!("[Merge Error] writing the new insight failed, so the old fragments were kept: {}", e));
         }
 
         // Step 2: prune each old fragment. One failure does not stop the rest.
@@ -2634,7 +2634,7 @@ impl Tool for MemoryConsolidateTool {
 
         if failed.is_empty() {
             ToolOutput::ok(format!(
-                "【心智进化成功】已将碎片认知升维为核心洞察，删除了{}条冗余记录。",
+                "[Merge Succeeded] The fragments were synthesized into a core insight and {} redundant records were deleted.",
                 keys_to_merge.len()
             ))
         } else {
@@ -2645,7 +2645,7 @@ impl Tool for MemoryConsolidateTool {
             // copy of the new insight — worse than the dangling fragments it
             // already knows how to prune. So: `ok`, with the actionable detail.
             ToolOutput::ok(format!(
-                "【心智进化部分成功】新洞察已写入，但以下碎片清理失败：{:?}。可再次调用 memory_prune 清理。",
+                "[Merge Partially Succeeded] The new insight was written, but pruning these fragments failed: {:?}. Call memory_prune again to clean them up.",
                 failed
             ))
         }
@@ -2660,15 +2660,15 @@ pub struct RecallHistoryTool;
 impl Tool for RecallHistoryTool {
     fn name(&self) -> &str { "recall_history" }
     fn description(&self) -> &str {
-        "回溯本会话中早前的历史细节、事实或长消息。当需要找回早前对话里出现过的具体信息、ID 或数据时使用。"
+        "Look back at earlier details, facts or long messages from this session. Use it when you need to recover specific information, IDs or data that appeared earlier in the conversation."
     }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "检索关键词或核心短语"},
-                "limit": {"type": "integer", "description": "返回记忆片段的数量", "default": 3}
+                "query": {"type": "string", "description": "Search keyword or core phrase"},
+                "limit": {"type": "integer", "description": "How many memory fragments to return", "default": 3}
             },
             "required": ["query"]
         })
@@ -2676,7 +2676,7 @@ impl Tool for RecallHistoryTool {
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         let query = args["query"].as_str().unwrap_or_default().trim().to_string();
         if query.is_empty() {
-            return ToolOutput::ok("请提供具体的关键词以进行历史回溯。");
+            return ToolOutput::ok("Provide a concrete keyword to look back through the history.");
         }
         let limit = args["limit"].as_u64().unwrap_or(3).clamp(1, 50) as usize;
 
@@ -2689,7 +2689,7 @@ impl Tool for RecallHistoryTool {
         let (root, session_id) = match (ctx.session_dir.as_ref(), ctx.session_dir.as_ref().and_then(|d| d.parent())) {
             (Some(_), Some(parent)) => (parent.to_path_buf(), ctx.session_id.clone()),
             _ => {
-                return ToolOutput::ok("当前会话没有可回溯的持久化历史。");
+                return ToolOutput::ok("This session has no persisted history to look back through.");
             }
         };
 
@@ -2701,7 +2701,7 @@ impl Tool for RecallHistoryTool {
         let matches = search_history(&messages, &query, limit);
         if matches.is_empty() {
             return ToolOutput::ok(format!(
-                "记忆库中暂未找到关于 '{}' 的相关记录。可能是该话题未被归档，或关键词不匹配。",
+                "No related record about '{}' was found in memory. The topic may not have been archived, or the keyword does not match.",
                 query
             ));
         }
@@ -2848,14 +2848,14 @@ pub struct SkillSearchTool;
 impl Tool for SkillSearchTool {
     fn name(&self) -> &str { "skillsearch" }
     fn description(&self) -> &str {
-        "在本地技能库中搜索关键字。支持空格分隔多个词。"
+        "Search the local skill library by keyword. Multiple words separated by spaces are supported."
     }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "搜索关键字，空格分隔多个词"}
+                "query": {"type": "string", "description": "Search keywords, space separated"}
             },
             "required": ["query"]
         })
@@ -2879,7 +2879,7 @@ fn search_visible_skills(registry: &crate::skills::SkillRegistry, query: &str) -
     let skills = registry.load_enabled();
     let matches = search_skills(&skills, query);
     if matches.is_empty() {
-        return "未找到匹配技能。".to_string();
+        return "No matching skills found.".to_string();
     }
     let mut out = String::from("<skill_list>\n");
     for s in &matches {
@@ -4213,8 +4213,8 @@ mod tests {
             .await;
         assert!(out.is_error, "oversize must be an error, not a silent drop");
         assert!(out.image_urls.is_empty());
-        assert!(out.text.contains("上限"), "must explain the cap: {}", out.text);
-        assert!(out.text.contains("附件"), "must point at the attachment channel: {}", out.text);
+        assert!(out.text.contains("single-read limit"), "must explain the cap: {}", out.text);
+        assert!(out.text.contains("attachment channel"), "must point at the attachment channel: {}", out.text);
     }
 
     /// 二进制文件明确拒绝（不再 lossy 解码出乱码），文本文件行为不变（回归锚）。
@@ -4806,7 +4806,7 @@ mod tests {
             .await;
 
         assert!(!out.is_error, "{}", out.text);
-        assert!(out.text.contains("心智进化成功"), "{}", out.text);
+        assert!(out.text.contains("Merge Succeeded"), "{}", out.text);
         // Two fragments gone, one insight written.
         assert_eq!(store.count(), 1, "fragments must be pruned, insight kept");
         let merged = store.search("evolved", 10);
@@ -4835,7 +4835,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.text.contains("new_key 不能为空"), "{}", out.text);
+        assert!(out.text.contains("new_key must not be empty"), "{}", out.text);
         assert!(
             out.is_error,
             "a rejected merge must carry is_error=true — with ok the model read \
@@ -4861,7 +4861,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.text.contains("不得包含 new_key"), "{}", out.text);
+        assert!(out.text.contains("must not contain new_key"), "{}", out.text);
         assert!(out.is_error, "self-referential merge is a rejection, hence an error");
         assert_eq!(store.count(), 1, "self-referential merge must be refused whole");
     }
@@ -4884,7 +4884,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.text.contains("keys_to_merge 不能为空"), "{}", out.text);
+        assert!(out.text.contains("keys_to_merge must not be empty"), "{}", out.text);
         assert!(out.is_error, "empty merge list is a rejection, hence an error");
         // Only-blank values.
         let out2 = MemoryConsolidateTool
@@ -4896,7 +4896,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out2.text.contains("不得只包含空值"), "{}", out2.text);
+        assert!(out2.text.contains("must not contain only empty values"), "{}", out2.text);
         assert_eq!(store.count(), 1, "no insight written on a rejected merge");
     }
 
@@ -4918,7 +4918,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.text.contains("部分成功"), "{}", out.text);
+        assert!(out.text.contains("Partially Succeeded"), "{}", out.text);
         // Deliberately NOT is_error: the insight IS persisted; an error flag would
         // make the model re-run the whole merge and write a second copy.
         assert!(!out.is_error, "partial success must stay ok — retry would double-write the insight");
@@ -4945,7 +4945,7 @@ mod tests {
             )
             .await;
         // The success message counts the de-duplicated set (1), not the raw 3.
-        assert!(out.text.contains("删除了1条"), "{}", out.text);
+        assert!(out.text.contains("1 redundant records were deleted"), "{}", out.text);
     }
 
     #[tokio::test]
@@ -4986,8 +4986,8 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.text.contains("写入失败"), "a failed write must be reported: {}", out.text);
-        assert!(!out.text.contains("心智进化成功"), "must not claim success: {}", out.text);
+        assert!(out.text.contains("writing the new insight failed"), "a failed write must be reported: {}", out.text);
+        assert!(!out.text.contains("Merge Succeeded"), "must not claim success: {}", out.text);
 
         // The fragment must survive untouched: the failed write aborted BEFORE any
         // prune. Read it straight off disk (the store dir now holds a bogus
@@ -5478,7 +5478,7 @@ mod tests {
         assert!(saved.contains('\n'), "still one line: {saved}");
         assert!(!saved.contains("\"todos\""), "envelope left behind: {saved}");
         assert!(result.contains("total: 2"), "{result}");
-        assert!(!result.contains("[格式警告]"), "{result}");
+        assert!(!result.contains("[Format Warning]"), "{result}");
     }
 
     /// The exact defect: an argument with no recognisable task line must not be
@@ -5488,10 +5488,10 @@ mod tests {
         let s = TodoScratch::new("warn");
         let result = write_todos(&s, serde_json::json!("随便一句话，没有任务行")).await;
 
-        assert!(result.contains("[格式警告]"), "{result}");
+        assert!(result.contains("[Format Warning]"), "{result}");
         assert!(result.contains("total: 0"), "{result}");
-        assert!(!result.contains("[继续]"), "unsatisfiable push is back: {result}");
-        assert!(!result.contains("[完成]"), "{result}");
+        assert!(!result.contains("[Continue]"), "unsatisfiable push is back: {result}");
+        assert!(!result.contains("[Done]"), "{result}");
     }
 
     /// An empty argument used to truncate TODO.md and still report success:
@@ -5505,7 +5505,7 @@ mod tests {
         for blank in ["", "   \n  "] {
             let result = write_todos(&s, serde_json::json!(blank)).await;
             assert!(result.contains("TODO not saved"), "{result}");
-            assert!(result.contains("[格式警告]"), "{result}");
+            assert!(result.contains("[Format Warning]"), "{result}");
             assert_eq!(keep, s.saved(), "list clobbered by {:?}", blank);
         }
     }
@@ -5532,8 +5532,8 @@ mod tests {
 
         assert_eq!(ok, s.saved());
         assert!(result.contains("total: 3"), "{result}");
-        assert!(result.contains("[继续] 还有 2 项未完成"), "{result}");
-        assert!(result.contains("[待办首项] 进行中"), "{result}");
+        assert!(result.contains("[Continue] 2 item(s) still unfinished"), "{result}");
+        assert!(result.contains("[Next] 进行中"), "{result}");
     }
 
     /// Literal `\r\n` sequences collapse into real lines the panel can read.
@@ -5569,7 +5569,7 @@ mod tests {
         assert!(saved.contains("- [x] 现场取证"), "{saved}");
         assert!(saved.contains("- [/] 代码取证"), "{saved}");
         assert!(result.contains("total: 3"), "{result}");
-        assert!(!result.contains("[格式警告]"), "{result}");
+        assert!(!result.contains("[Format Warning]"), "{result}");
     }
 
     /// The screenshot defect end to end: a degenerate envelope whose items are
@@ -5603,7 +5603,7 @@ mod tests {
         .unwrap();
 
         let out = TodoReadTool.execute(json!({}), &s.0).await;
-        assert!(out.text.contains("[进度] total: 2"), "{}", out.text);
+        assert!(out.text.contains("[Progress] total: 2"), "{}", out.text);
         assert!(out.text.contains("- [x] 读取源码"), "{}", out.text);
         let saved = s.saved();
         assert_eq!(2, crate::todo::count_checkbox_lines(&saved), "{saved}");
@@ -5617,8 +5617,8 @@ mod tests {
         std::fs::write(s.todo_path(), "- [x] A\n- [ ] B\n").unwrap();
 
         let out = TodoReadTool.execute(json!({}), &s.0).await;
-        assert!(out.text.contains("[进度] total: 2"), "{}", out.text);
-        assert!(out.text.contains("[继续]"), "{}", out.text);
+        assert!(out.text.contains("[Progress] total: 2"), "{}", out.text);
+        assert!(out.text.contains("[Continue]"), "{}", out.text);
         assert!(out.text.contains("- [ ] B"), "{}", out.text);
     }
 
@@ -5653,12 +5653,15 @@ mod tests {
             "/tmp/ws",
             true,
         );
+        // The prompt is English for every locale now; the guide must be there
+        // regardless of the user's language choice.
         let mut cn_settings = crate::config::Settings::default();
         cn_settings.general.locale = "zh-CN".into();
         let cn = crate::react::prompt::build_system_prompt(&cn_settings, "/tmp/ws", true);
 
         assert!(en.contains("Task Planning Guide"), "EN guide missing");
-        assert!(cn.contains("任务规划指南"), "CN guide missing");
+        assert!(cn.contains("Task Planning Guide"), "guide missing for a zh-CN user");
+        assert!(!cn.contains("任务规划指南"), "the Chinese guide must be gone");
         // The format contract is the whole point.
         assert!(en.contains("[ ]") && cn.contains("[ ]"));
     }
@@ -5713,7 +5716,7 @@ mod tests {
             let out = AskUserTool.execute(bad.clone(), &ctx).await;
             assert!(out.suspend.is_none(), "must NOT suspend on {bad}");
             assert!(out.is_error, "must be an error on {bad}");
-            assert!(out.text.contains("未挂起"), "must say not suspended: {}", out.text);
+            assert!(out.text.contains("did not suspend"), "must say not suspended: {}", out.text);
             assert!(out.text.contains("questions"), "must give the correct shape: {}", out.text);
         }
     }
@@ -5741,8 +5744,8 @@ mod tests {
     #[test]
     fn ask_user_description_and_schema_match_contract() {
         let desc = AskUserTool.description();
-        assert!(desc.contains("向用户发起结构化提问并等待回答"), "{desc}");
-        assert!(desc.contains("【必须使用】"), "{desc}");
+        assert!(desc.contains("Ask the user a structured question"), "{desc}");
+        assert!(desc.contains("[Must use]"), "{desc}");
         assert!(desc.contains("multiSelect=true"), "{desc}");
         let schema = AskUserTool.parameters_schema();
         let ms = &schema["properties"]["questions"]["items"]["properties"]["multiSelect"];
@@ -5773,11 +5776,11 @@ mod tests {
     fn complete_task_definition_matches_contract() {
         assert_eq!(CompleteTaskTool.name(), "complete_task");
         let desc = CompleteTaskTool.description();
-        assert!(desc.contains("提交面向用户的最终总结并结束本次任务"), "{desc}");
-        assert!(desc.contains("summary 就是用户看到的最终回答"), "{desc}");
+        assert!(desc.contains("Submit the final user-facing summary"), "{desc}");
+        assert!(desc.contains("summary IS the final answer"), "{desc}");
         let schema = CompleteTaskTool.parameters_schema();
         assert_eq!(schema["properties"]["summary"]["type"], "string");
-        assert_eq!(schema["properties"]["summary"]["description"], "最终回答全文（Markdown）");
+        assert_eq!(schema["properties"]["summary"]["description"], "The full final answer (Markdown)");
         assert_eq!(schema["required"], json!(["summary"]));
     }
 
@@ -5857,7 +5860,7 @@ mod tests {
             !out.contains("off-skill") && !out.contains("hidden"),
             "disabled skill leaked into the model through skillsearch: {out}"
         );
-        assert_eq!(search_visible_skills(&reg, "hidden"), "未找到匹配技能。");
+        assert_eq!(search_visible_skills(&reg, "hidden"), "No matching skills found.");
         crate::skills::invalidate_cache();
     }
 

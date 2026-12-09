@@ -583,18 +583,18 @@ fn render_agent_markdown(
 impl Tool for GenerateTool {
     fn name(&self) -> &str { "generate" }
     fn description(&self) -> &str {
-        "动态构建一个具备特定专家知识和工具权限的子代理。用于将复杂大任务拆解给垂直领域的'虚拟专家'执行。\n- 只有当'当前可用代理列表'中无匹配项时，才允许调用此工具。\n- 创建前应查阅相关知识库和技能，以确保 systemPrompt 的专业性。"
+        "Dynamically build a sub-agent with specific expert knowledge and tool permissions. Use it to split a large complex task across domain-specific 'virtual experts'.\n- Call this tool only when no entry in the 'currently available agents' list fits.\n- Consult the relevant knowledge base and skills before creating one, so that systemPrompt is genuinely expert."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "子代理的唯一英文标识符（如 code_reviewer）"},
-                "description": {"type": "string", "description": "对该代理职能的精炼描述，便于主代理后续识别和调用"},
-                "systemPrompt": {"type": "string", "description": "核心指令集。需包含角色身份、技能范畴、输出格式规范及负面约束（避免废话）"},
-                "tools": {"type": "array", "items": {"type": "string"}, "description": "赋予子代理的工具权限（严禁全选，仅勾选任务相关项）。从给定列表中选择：read/write/edit/glob/grep/list/bash/skill/code/todo/webfetch/websearch/codesearch/pi/task/*"},
-                "skills": {"type": "array", "items": {"type": "string"}, "description": "子代理具备的特定专家能力标识列表"},
-                "saveToFile": {"type": "boolean", "description": "是否持久化为可跨项目复用的全局代理。true=全局（~/.gwork/agents，所有项目可见）；false=项目局部（<workspace>/.gwork/agents）。默认 false。"}
+                "name": {"type": "string", "description": "Unique English identifier of the sub-agent (e.g. code_reviewer)"},
+                "description": {"type": "string", "description": "A concise description of this agent's role, so the main agent can recognize and call it later"},
+                "systemPrompt": {"type": "string", "description": "The core instruction set. It must cover the role identity, skill scope, output format rules and negative constraints (no filler)"},
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "Tool permissions granted to the sub-agent (never select everything — only what the task needs). Choose from: read/write/edit/glob/grep/list/bash/skill/code/todo/webfetch/websearch/codesearch/pi/task/*"},
+                "skills": {"type": "array", "items": {"type": "string"}, "description": "Identifiers of the specific expert skills this sub-agent has"},
+                "saveToFile": {"type": "boolean", "description": "Whether to persist it as a global agent reusable across projects. true=global (~/.gwork/agents, visible to every project); false=project-local (<workspace>/.gwork/agents). Defaults to false."}
             },
             "required": ["name", "description", "systemPrompt"]
         })
@@ -605,15 +605,15 @@ impl Tool for GenerateTool {
         // coexist would make a later save silently overwrite the other's file.
         let name = args["name"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
         if name.is_empty() {
-            return ToolOutput::err("ERROR: name 不能为空。");
+            return ToolOutput::err("ERROR: name must not be empty.");
         }
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || name.len() > 64 {
             return ToolOutput::err(
-                "ERROR: name 标识符不合法，仅允许英文字符、数字、下划线或中划线，且长度不超过 64。",
+                "ERROR: the name identifier is invalid; only English letters, digits, underscores and hyphens are allowed, and the length must not exceed 64.",
             );
         }
         if is_win_reserved_name(&name) {
-            return ToolOutput::err("ERROR: name 使用了系统保留名称，请改用其它标识符。");
+            return ToolOutput::err("ERROR: name uses a system-reserved name; pick a different identifier.");
         }
 
         let description = args["description"].as_str().unwrap_or_default().trim().to_string();
@@ -633,7 +633,7 @@ impl Tool for GenerateTool {
         // (`AgentFactory` gates the whole tool-assembly block on a non-empty list).
         if tools.is_empty() {
             return ToolOutput::err(
-                "ERROR: 必须至少指定一个工具（tools），否则子代理没有任何执行能力。",
+                "ERROR: at least one tool must be specified (tools), otherwise the sub-agent has no execution capability.",
             );
         }
         let skills: Vec<String> = args["skills"]
@@ -653,7 +653,7 @@ impl Tool for GenerateTool {
         // hijack in one step.
         if crate::team::resolve_definition(&ctx.workspace, &name).is_some() {
             return ToolOutput::err(format!(
-                "ERROR: 子代理 '{}' 已存在，不可覆盖，请改用其它标识符。",
+                "ERROR: sub-agent '{}' already exists and cannot be overwritten; pick a different identifier.",
                 name
             ));
         }
@@ -675,20 +675,20 @@ impl Tool for GenerateTool {
         let markdown = render_agent_markdown(&name, &description, &system_prompt, &tools, &skills);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return ToolOutput::err(format!(
-                "ERROR: 创建子代理失败（无法创建目录），详情见服务端日志。{}",
+                "ERROR: failed to create the sub-agent (could not create the directory); see the server log for details. {}",
                 e
             ));
         }
         if let Err(e) = std::fs::write(&path, &markdown) {
             return ToolOutput::err(format!(
-                "ERROR: 创建子代理失败（无法写入定义文件），详情见服务端日志。{}",
+                "ERROR: failed to create the sub-agent (could not write the definition file); see the server log for details. {}",
                 e
             ));
         }
 
-        let scope_label = if save_global { "全局" } else { "项目局部" };
+        let scope_label = if save_global { "global" } else { "project-local" };
         ToolOutput::ok(format!(
-            "[OK] 子代理创建成功（{}作用域）！\n\n**标识**: {}\n**描述**: {}\n\n现在可以使用 `task(agent_name=\"{}\", description=\"...\", prompt=\"...\")` 来调用。",
+            "[OK] Sub-agent created successfully ({} scope)!\n\n**name**: {}\n**description**: {}\n\nYou can now call it with `task(agent_name=\"{}\", description=\"...\", prompt=\"...\")`.",
             scope_label, name, description, name
         ))
     }
@@ -997,7 +997,7 @@ mod tests {
             )
             .await;
         assert!(!out.is_error, "{}", out.text);
-        assert!(out.text.contains("项目局部"), "{}", out.text);
+        assert!(out.text.contains("project-local"), "{}", out.text);
         // Default scope is workspace, not global.
         assert!(ws.join(".gwork").join("agents").join("helper.md").exists());
         let _ = std::fs::remove_dir_all(&ws);
@@ -1016,7 +1016,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("至少指定一个工具"), "{}", out.text);
+        assert!(out.is_error && out.text.contains("at least one tool"), "{}", out.text);
 
         // Illegal characters.
         let out = GenerateTool
@@ -1025,7 +1025,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("不合法"), "{}", out.text);
+        assert!(out.is_error && out.text.contains("identifier is invalid"), "{}", out.text);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1043,7 +1043,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("已存在"), "{}", out.text);
+        assert!(out.is_error && out.text.contains("already exists"), "{}", out.text);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
