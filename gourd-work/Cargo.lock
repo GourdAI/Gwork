@@ -2040,6 +2040,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "winreg 0.56.0",
 ]
 
 [[package]]

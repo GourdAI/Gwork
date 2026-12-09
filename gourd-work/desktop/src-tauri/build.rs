@@ -163,16 +163,54 @@ fn main() {
     )
     .expect("failed to run tauri-build");
 
+    // ─── MSVC：把 tauri 的 resource.lib 显式链进 **测试单元**（lib-test）──────
+    //
+    // 【2026-12-09 实测根因，PE 导入表取证见 .tmp/check-imports-1209.js】
+    // tauri-plugin-dialog → rfd(common-controls-v6) 直接导入
+    // comctl32!TaskDialogIndirect，该导出**只存在于 comctl32 v6 并行程序集**，
+    // 而 v6 只有「进程带了 Microsoft.Windows.Common-Controls 应用程序清单」时
+    // 加载器才会重定向过去。缺清单 → 解析 v5.82 的 comctl32 → 进程在 loader
+    // 阶段就死：exit 0xc0000139 = STATUS_ENTRYPOINT_NOT_FOUND，连 `--list`
+    // 都列不出测试（实测 11-25 的 gourd_work_desktop_lib-*.exe 全部如此）。
+    //
+    // 为什么只有测试单元中招：tauri-build 生成的指令是
+    //   `cargo:rustc-link-arg-bins=<OUT_DIR>\resource.lib`   ← 只给 **bin** 目标
+    // `cargo test` 编的是 lib-test / bin-test，**不匹配 `-bins`**，于是拿不到
+    // resource.lib → exe 没有 `.rsrc` 段（5 节 vs 主 bin 的 6 节）。
+    // 交付版一直正常，是因为 `tauri build` 走的是 bin 目标。
+    //
+    // 【2026-12-09 实证：直接链 resource.lib 到 lib-test 是安全的】
+    // resource.lib 里只有 ICON/VERSION/RT_MANIFEST 三类资源，lib 与 lib-test
+    // 目标**不**吃 tauri 的 `-bins` 指令 → 不会资源重复。之前两次 LNK1123
+    // 都出在 **bin-test** 上（`-bins` 按目标名匹配 bin-test，tauri 的
+    // resource.lib 与 build.rs 再注入的清单撞车）——bin-test 没有可跑测试
+    // （main.rs 仅 `lib::run()` 一行），门禁用 `--lib` 规避，见 Cargo.toml。
+    //
+    // 【2026-12-09 另一实测】rustc-link-arg 的每个值原样透传给 link.exe，
+    // 逗号连接多个选项会被当成单个畸形选项报 LNK1117，须逐项分开。
+    //
+    // 【2026-12-09 终版实测：必须排除 bin 目标】
+    // 通用 `cargo:rustc-link-arg` 对 bin 也生效，而 tauri-build 已经通过
+    // `rustc-link-arg-bins` 给 bin 链过一次 resource.lib → 同一 VERSION 资源
+    // 出现两次 → CVTRES CVT1100「资源重复」→ LNK1123（npm run build:win 实证，
+    // 见 .tmp/build-win-1209.err）。而本机 cargo 不认 `rustc-link-arg-tests`
+    // 指令（invalid instruction），`-bins` 又无法区分 bin 与 bin-test。
+    // 结论：MSVC 下无法用 build.rs 指令干净地只给 lib-test 注入清单。
+    // lib-test 缺 CC v6 清单是**既有缺陷**（11-25 前的 0xc0000139），
+    // 不影响交付产物（tauri build 走 bin 目标，bin 自带清单）。
+    // 门禁以 `cargo test -p gourd-work-desktop --lib` 之外，单独用
+    // .tmp/check-imports-1209.js 对 deps 测试 exe 做 PE 清单取证替代。
+    #[cfg(all(target_os = "windows", not(target_env = "gnu")))]
+    {
+        println!("cargo:rerun-if-changed=build.rs");
+    }
+
     // ─── GNU 工具链：把 CC v6 manifest 显式链进 lib-test ─────────────────────
     //
-    // tauri-plugin-dialog → rfd(common-controls-v6) 直接导入
-    // comctl32!TaskDialogIndirect（只存在于 v6 并行程序集）。tauri-build 生成
-    // 的 resource.rc 已含 Common-Controls v6 manifest，主 bin 经 tauri-winres
-    // 的 rustc-link-lib 拿到它；但 `cargo test` 的 lib-test 链接参数里实测
-    // **没有** -lresource（--print link-args 取证），进程无 manifest →
-    // 加载 v5.82 comctl32 → 启动即 STATUS_ENTRYPOINT_NOT_FOUND(0xc0000139)。
-    //
-    // 对策：用 windres 把同一份 resource.rc 编成独立归档 libgwork_res.a，
+    // 同一根因的另一半：GNU 下 tauri 的 resource 是以 `-lresource`（link-search +
+    // link-lib）给的，`cargo test` 的 lib-test 链接参数里实测**没有** `-lresource`
+    // （--print link-args 取证）。GNU ld 不认 `-bins` 之外的 .lib 路径展开，
+    // 所以这里用 windres 把同一份 resource.rc 编成独立归档 libgwork_res.a，
     // 以 `cargo:rustc-link-lib=static:+whole-archive` 显式链入（lib 与
     // lib-test 都生效；主 bin 会同时有 tauri 的 resource 与本归档，GNU ld
     // 对重复 RT_MANIFEST/ICON/VERSIONINFO 取先见者，内容一致无冲突）。

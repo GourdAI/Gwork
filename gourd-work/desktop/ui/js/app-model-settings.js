@@ -444,17 +444,7 @@
             persistProvider();
         });
 
-        // 连接基础字段（作用域/模型列表接口/API 地址/密钥/超时）：编辑模式下变更即时保存；新增模式仍走保存按钮
-        $('.settings-scope-toggle[data-target="msProviderScope"]').on('click', '.settings-scope-btn', function () {
-            if (currentProvider) {
-                // 先同步隐藏域，再持久化（通用作用域切换 handler 在 app-settings.js，两者幂等）
-                $('#msProviderScope').val($(this).data('scope'));
-                persistProvider();
-            }
-        });
-        $('input[name="msProviderStandard"]').on('change', function () {
-            if (currentProvider) persistProvider();
-        });
+        // 连接基础字段（API 地址/密钥/超时）：编辑模式下变更即时保存；新增模式仍走保存按钮
         // 密钥输入框：任何真实键入都标记为「用户已编辑」，persistProvider 据此决定是否提交 apiKey 字段
         //（用 input 而非 change：用户输入后又删空也要算编辑过，空串=主动清空密钥）
         $('#msProviderApiKey').on('input', function () {
@@ -518,23 +508,12 @@
             $('#msProviderModelsActionMenu').removeClass('show');
         });
 
-        // 作用域切换（app-settings.js 的通用 handler 仅管 active 态与隐藏域同步，
-        // 此处自绑一份保证主视图独立可用，与设置弹框原行为一致）
-        $('.settings-scope-toggle[data-target="msProviderScope"]').on('click', '.settings-scope-btn', function () {
-            var $toggle = $(this).closest('.settings-scope-toggle');
-            var target = $toggle.data('target');
-            var scope = $(this).data('scope');
-            $toggle.find('.settings-scope-btn').removeClass('active');
-            $(this).addClass('active');
-            $('#' + target).val(scope);
-        });
-
         // ===== 依赖 layui 的绑定：必须放在 bindEvents 最末尾 =====
         // 【为什么挪到这里】改前这两条 layui.form.on 夹在函数中段，且其中官方协议那条
         // （select(msOfficialModelStd)）没有任何 typeof layui 保护。一旦本文件早于
         // layui 就绪执行（脚本顺序/异步加载），取 layui.form 会抛 ReferenceError/
         // TypeError，bindEvents 从那一行起全部不绑定 —— 名称/地址/密钥输入、模型搜索框、
-        // 批量菜单、作用域切换会同时失灵，而界面上没有任何报错线索。
+        // 批量菜单会同时失灵，而界面上没有任何报错线索。
         // 现在：① 整段加 window.layui && layui.form 保护（与 renderOfficialModels 的
         // layui.form.render 同口径）；② 挪到函数末尾，保证上面所有纯 DOM 绑定一定先执行，
         // 即便 layui 缺失也只损失「协议下拉」这一项功能。
@@ -1232,7 +1211,7 @@
             return {
                 id: m.id,
                 manual: m.manual || false,
-                standard: m.standard || (provider.standard || DEFAULT_STANDARD),
+                standard: m.standard || DEFAULT_STANDARD,
                 enabled: m.enabled !== false
             };
         }) : [];
@@ -1249,29 +1228,15 @@
         // 填充表单
         // 名称：可改名（后端 update 支持 originalName 迁移）
         $('#msProviderName').val(provider ? provider.name : 'GWork');
-        var stdVal = provider ? (provider.standard || DEFAULT_STANDARD) : DEFAULT_STANDARD;
-        $('input[name="msProviderStandard"]').prop('checked', false)
-            .filter('[value="' + stdVal + '"]').prop('checked', true);
         $('#msProviderApiUrl').val(provider ? provider.apiUrl : 'https://www.gourdwork.com');
         // 密钥不回显到输入框：后端返回的 provider.apiKey 是脱敏值（如 sk-a****wxyz），
         // 一旦进入输入框就会被即时保存当成真实密钥写回，污染配置。改用 placeholder 提示「已配置」，
         // 输入框保持空；用户真正输入过才提交 apiKey（见 persistProvider）
         $('#msProviderApiKey').val('').attr('placeholder', keyPlaceholder(provider));
         $('#msProviderTimeout').val(provider && provider.timeout ? provider.timeout : '');
-        $('#msProviderScope').val(provider ? (provider.scope || 'user') : 'user');
 
         // 编辑态显示删除按钮（新增态隐藏）
         $('#msProviderFormActions').toggle(!!provider);
-
-        // 设置作用域按钮状态
-        var scope = provider ? (provider.scope || 'user') : 'user';
-        $('.settings-scope-toggle[data-target="msProviderScope"] .settings-scope-btn').removeClass('active');
-        $('.settings-scope-toggle[data-target="msProviderScope"] .settings-scope-btn[data-scope="' + scope + '"]').addClass('active');
-
-        // 渲染"模型列表接口" layui 单选，使皮肤与选中态同步
-        if (typeof layui !== 'undefined' && layui.form) {
-            layui.form.render('radio', 'msProviderStandardForm');
-        }
 
         // 编辑模式：页面内操作均即时生效，隐藏提交行（新增模式保留「添加供应商」按钮）
         $('#msProviderFormSubmitRow').toggle(!provider);
@@ -1451,7 +1416,6 @@
     function fetchModels() {
         var apiUrl = $('#msProviderApiUrl').val();
         var apiKey = $('#msProviderApiKey').val();
-        var standard = $('input[name="msProviderStandard"]:checked').val() || DEFAULT_STANDARD;
 
         if (!apiUrl) {
             showToast(GourdI18n.t('settings.providers.field_required', [GourdI18n.t('settings.providers.api_url')]), 'error');
@@ -1462,7 +1426,6 @@
         var requestSelectedName = selectedName;
         var requestProviderName = currentProvider && currentProvider.name;
         var requestApiUrl = apiUrl;
-        var requestStandard = standard;
 
         setFetchBtnBusy(true);
 
@@ -1472,15 +1435,14 @@
             data: {
                 apiUrl: apiUrl,
                 apiKey: apiKey,
-                standard: standard,
                 // 输入框留空时后端按该名称回落到已保存的真实密钥（前端已不再持有明文），
                 // 否则编辑既有连接时不重新输入密钥就无法拉取模型
                 providerName: (currentProvider && currentProvider.name) || ''
             },
             success: function (res) {
                 // 复原必须【无条件】执行 —— 否则本按钮会永久停在 spinner + disabled。
-                // 改前它写在下面那条「表单是否被改动」守卫之后：用户在等待期间改了 API 地址、
-                // 切了接口类型或离开视图，success 就直接 return，按钮再也不复原
+                // 改前它写在下面那条「表单是否被改动」守卫之后：用户在等待期间改了 API 地址
+                // 或离开视图，success 就直接 return，按钮再也不复原
                 // （实测 3 秒后仍在转、click 不再触发，只能刷新整页恢复）。
                 // 本处与 closeModelSettings 的兜底是两个正交的落定点：请求有结果就归本处
                 //（守卫不成立也要先复原，再 return）；视图先被关闭（请求注定无人接收）就归那处。
@@ -1488,8 +1450,7 @@
                 if (requestId === fetchRequestId) setFetchBtnBusy(false);
                 if (requestId !== fetchRequestId || selectedName !== requestSelectedName
                         || (currentProvider && currentProvider.name) !== requestProviderName
-                        || $('#msProviderApiUrl').val() !== requestApiUrl
-                        || ($('input[name="msProviderStandard"]:checked').val() || DEFAULT_STANDARD) !== requestStandard) {
+                        || $('#msProviderApiUrl').val() !== requestApiUrl) {
                     return; // Provider/表单已切换，丢弃旧请求结果
                 }
                 if (res.code === 200) {
@@ -1816,10 +1777,8 @@
         // 官方源是内核内置的只读虚拟条目：没有表单字段，也绝不允许被自定义保存覆盖。
         if (selectedName === OFFICIAL_NAME || (currentProvider && currentProvider.official === true)) return;
         var name = $('#msProviderName').val();
-        var standard = $('input[name="msProviderStandard"]:checked').val() || DEFAULT_STANDARD;
         var apiUrl = $('#msProviderApiUrl').val();
         var apiKey = $('#msProviderApiKey').val();
-        var scope = $('#msProviderScope').val();
         var timeout = ($('#msProviderTimeout').val() || '').trim();
         var models = fetchedModels.map(function (m) {
             return { id: m.id, manual: m.manual || false, standard: m.standard || DEFAULT_STANDARD, enabled: m.enabled !== false };
@@ -1836,10 +1795,8 @@
 
         var data = {
             name: name,
-            standard: standard,
             apiUrl: apiUrl,
             apiKey: apiKey,
-            scope: scope,
             timeout: normalizeTimeout(timeout),
             models: models,
             // 编辑模式沿用当前连接的启用状态，避免即时保存时把已禁用的连接误开启
@@ -1884,12 +1841,10 @@
                             target.hasKey = !!apiKey;
                             target.apiKey = '';
                         }
-                        // 本地同步左栏缓存（模型数/接口/地址/超时/作用域/启用态）并重绘左栏，
+                        // 本地同步左栏缓存（模型数/地址/超时/启用态）并重绘左栏，
                         // 不走整体 loadProvidersList，避免右栏重新渲染打断即时编辑
                         target.models = models;
-                        target.standard = standard;
                         target.apiUrl = apiUrl;
-                        target.scope = scope;
                         target.timeout = data.timeout;
                         target.enabled = data.enabled;
                         target.name = data.name; // 改名成功后缓存切到新名称

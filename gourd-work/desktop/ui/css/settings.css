@@ -67,17 +67,6 @@
 .settings-scope-btn.disabled, .settings-scope-toggle.disabled .settings-scope-btn { opacity: 0.55; cursor: not-allowed; pointer-events: none; }
 .settings-scope-toggle.readonly-gray { background: var(--bg-hover, #f5f5f5) !important; opacity: 0.85; }
 
-/* ===== 模型列表接口：在 layui radio 基础上覆盖主题色（绿→主题色，暗色随变量自动适配） ===== */
-.provider-std-form { display: flex; gap: 4px; flex-wrap: wrap; }
-/* 未选中：圆点走边框色、文字走次要色 */
-.provider-std-form .layui-form-radio > i { color: var(--border-input, var(--border-color)); }
-.provider-std-form .layui-form-radio > * { color: var(--text-secondary); font-size: 13px; }
-/* hover 与选中：统一用主题强调色，取代 layui 默认绿 #16b777 */
-.provider-std-form .layui-form-radio:hover > *,
-.provider-std-form .layui-form-radioed,
-.provider-std-form .layui-form-radioed > i { color: var(--accent) !important; }
-
-
 /* ===== Settings utility classes ===== */
 .settings-title-row { display: flex; align-items: center; gap: 8px; }
 .settings-header-icon-actions { display: flex; gap: 6px; }
