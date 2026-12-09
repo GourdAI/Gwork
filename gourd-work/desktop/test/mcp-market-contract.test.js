@@ -2387,3 +2387,103 @@ test('㊴ 内核 CLI 流程必须有日志（本次无法定位的直接原因�
   const infoCount = (cli.match(/tracing::info!\(\s*"\[cli-connector\]/g) || []).length;
   assert.ok(infoCount >= 5, '至少 5 条 info 级日志（debug 级在默认配置下不可见 = 等于没打），实际 ' + infoCount);
 });
+
+test('㊵ 轮询体必须捕获 authorizationUrl，且不得残留调试探针（2026-12-09「完全无法安装/扫码、卡在弹框」真因）', () => {
+  /* 真因（实锤，非推测）：上一轮排查时留下的三行 `[PROBE]` console.log 调试探针
+   * 未清理就随包发出，其中一行**顶替掉了** `var url = st && st.authorizationUrl;`。
+   * 于是每一轮轮询都在 `if (url && ...)` 处抛 `ReferenceError: url is not defined`
+   *（文件是 IIFE + 'use strict'，且全局无同名兜底 → 必然抛，不是 undefined）。
+   *
+   * 后果与用户报障逐条对上：connectCliConnector 的 catch 捕获该异常 → 画失败态
+   * 弹框并保留在屏幕上 → 表现就是「一直卡在这个弹框」；而二维码**永远画不出来**
+   * （showCliQrModal 一次都没被调到）→「完全无法扫码授权」；流程在第一轮就中断，
+   * 连装包/代装 Node 都没走完 → 「完全无法安装」。
+   *
+   * 关键教训：**这类故障在 40 条契约全绿的情况下照样发版** —— 既有契约只钉了
+   * finally 收口、超时预算、并发语义，没有任何一条钉住「轮询体必须真的读到 URL」。
+   * 所以这里必须双向钉死：① 捕获行必须在；② 调试探针不得残留。 */
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+
+    // ① 整份文件不得残留调试探针（发版前清理是硬约束）。
+    assert.ok(!/\[PROBE\]/.test(mk),
+      v.tag + ': 残留 [PROBE] 调试探针 —— 上一次就是它顶掉了 url 捕获行导致扫码弹框永不出现');
+
+    // ② 轮询体必须真的捕获 authorizationUrl（少这一行 = ReferenceError = 流程第一轮就死）。
+    const fn = mk.match(/async function connectCliConnector\([\s\S]*?\n  \}/);
+    assert.ok(fn, v.tag + ': 无法定位 connectCliConnector 函数体');
+    assert.match(fn[0], /var\s+url\s*=\s*st\s*&&\s*st\.authorizationUrl/,
+      v.tag + ': 轮询体必须保留 `var url = st && st.authorizationUrl;` —— ' +
+      '删掉后 `if (url && ...)` 抛 ReferenceError，扫码窗永不出现且失败态弹框留在屏幕上（用户被卡死）');
+
+    // ③ 抓到 URL 必须真的画扫码窗（捕获了但没接线同样是「无法扫码」）。
+    assert.match(fn[0], /showCliQrModal\(id,\s*url/,
+      v.tag + ': 捕获到 URL 后必须调 showCliQrModal(id, url) 展示二维码');
+
+    // ④ 顺序守护：捕获行必须在**使用**之前（探针顶替位置就在这两行之间）。
+    const capAt = fn[0].indexOf('var url = st && st.authorizationUrl');
+    const useAt = fn[0].indexOf('showCliQrModal(id, url');
+    assert.ok(capAt >= 0 && useAt >= 0 && capAt < useAt,
+      v.tag + ': url 捕获必须先于 showCliQrModal 使用');
+  });
+});
+
+test('㊶ 第五轮 codereview：扫码窗不许重建 iframe / 语言切换不许吃掉 CLI 窗 / cliKindIndex 不许被清空', () => {
+  /* 2026-12-09 第二轮 codereview（子代理双路深审 + 主代理逐条复核代码后确认）。
+   * 这三条都是「连接器 CLI 完全无法安装 / 扫码、一直卡在弹框」的直接成因：
+   *
+   * ① **URL 变化时重建整个 innerHTML** → #mcpCliQrFrame 被销毁重建，用户正在扫的
+   *    二维码当场作废。内核 `set_auth_url` 明确「记录最新一个」且 absorb_line 对
+   *    **每一行** CLI 输出都尝试抓 URL，厂商 CLI 只要重复打印一次链接就会触发。
+   *
+   * ② **语言切换无条件 showDetail(id)** → 扫码窗/进度窗/失败窗同样是
+   *    display='flex' + data-current，showDetail 会把弹框换成详情页：iframe 销毁、
+   *    且 state.cliAuthId 残留 → 详情页的 × 是 data-close 只关窗**不发 cancel**，
+   *    内核 npm/等扫码进程继续跑并持有 profile 锁。
+   *
+   * ③ **refreshInstalled 外层 catch 顺带清空 cliKindIndex** → isCliItem() 变 false
+   *    → install() 走 MCP 管线 → 后端 400「该连接器是厂商官方 CLI 形态，请通过
+   *    连接按钮扫码授权」。用户点的明明就是连接按钮，却看到「完全无法安装」。 */
+  VARIANTS.forEach(v => {
+    const mk = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+
+    // ① URL 变更只能原地改 iframe 的 src，绝不能重建窗体。
+    const fn = mk.match(/async function connectCliConnector\([\s\S]*?\n  \}/);
+    assert.ok(fn, v.tag + ': 无法定位 connectCliConnector 函数体');
+    const urlBranch = fn[0].match(/if \(url && url !== opened\) \{[\s\S]*?\n        \} else if/);
+    assert.ok(urlBranch, v.tag + ': 无法定位 URL 变更分支');
+    /* showCliQrModal 只能在「窗还没开 / 首次抓 URL」时调；**窗已开**时必须走
+     * updateCliQrFrameUrl。钉的是守卫形状：`if (!modalShown || firstTime) { show… } else { update… }`。
+     * （不能简单禁掉 showCliQrModal —— 首次开窗本来就该调它。） */
+    assert.match(urlBranch[0], /if \(!modalShown \|\| firstTime\) \{\s*modalShown = showCliQrModal\(/,
+      v.tag + ': showCliQrModal 必须被 `!modalShown || firstTime` 守卫 —— 它会重写 innerHTML ' +
+      '销毁 #mcpCliQrFrame，正在扫的二维码当场作废（内核每行输出都可能更新 URL）');
+    assert.match(urlBranch[0], /\} else \{\s*updateCliQrFrameUrl\(url\);/,
+      v.tag + ': 窗已开时 URL 变更必须走 updateCliQrFrameUrl(url) 只改 iframe 的 src');
+    assert.match(mk, /function updateCliQrFrameUrl\(url\)/,
+      v.tag + ': 缺 updateCliQrFrameUrl（只换 src、不重建 innerHTML）');
+    const updFn = mk.match(/function updateCliQrFrameUrl\(url\) \{[\s\S]*?\n  \}/);
+    assert.ok(updFn, v.tag + ': 无法定位 updateCliQrFrameUrl 函数体');
+    assert.ok(!/innerHTML\s*=/.test(updFn[0]),
+      v.tag + ': updateCliQrFrameUrl 绝不许写 innerHTML —— 重建就是打断扫码');
+
+    // ② 语言切换必须整段跳过 CLI 窗。
+    const i18n = mk.match(/window\.addEventListener\('i18n:localeChanged', function \(\) \{[\s\S]*?\n  \}\);/);
+    assert.ok(i18n, v.tag + ': 无法定位 i18n:localeChanged 监听');
+    assert.match(i18n[0], /if \(state\.cliAuthId\) return;/,
+      v.tag + ': 语言切换必须先判 state.cliAuthId 直接 return —— 否则 showDetail 会把 ' +
+      '扫码窗换成详情页、销毁 iframe，且详情页的 × 只关窗不发 cancel（内核进程继续跑）');
+    assert.match(i18n[0], /mcpCliSteps/,
+      v.tag + ': 还必须挡住失败态/进度态残留的 CLI 骨架（含 #mcpCliSteps），不能重绘成详情页');
+
+    // ③ cliKindIndex 绝不能在外层 catch 里被清空。
+    const ri = mk.match(/async function refreshInstalled\(\) \{[\s\S]*?\n  \}/);
+    assert.ok(ri, v.tag + ': 无法定位 refreshInstalled 函数体');
+    const outerCatch = ri[0].slice(ri[0].lastIndexOf('} catch (_) {'));
+    assert.ok(outerCatch.includes('state.installedIndex = {}'),
+      v.tag + ': 外层 catch 仍应清空 installedIndex（降级为全部未安装）');
+    assert.ok(!outerCatch.includes('state.cliKindIndex'),
+      v.tag + ': 外层 catch 绝不许清 cliKindIndex —— 它是 isCliItem() 的唯一分流依据，' +
+      '清空后 CLI 卡片会走 MCP 管线并报「请通过连接按钮扫码授权」（用户点的就是连接按钮）');
+  });
+});

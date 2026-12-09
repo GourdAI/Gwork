@@ -955,6 +955,11 @@ pub struct CliStep {
 
 struct Session {
     status: CliStatus,
+    /// 本会话的代际号。收尾/失败写盘前必须比对，**不匹配就一个字都不许写**：
+    /// 旧流（已被取消）在 `cancel()` 移除会话后，`start()` 可能已经把一个**全新**
+    /// 会话放回同一个 key；旧流若仍按 key 写盘，就会把新流的 phase 打成 error、
+    /// 把新流的 handle 清成 None（之后 cancel 再也 abort 不掉它）。
+    gen: u64,
     /// 取消令牌：`cancel()` 触发后 `run_flow` 在下一个 await 点收敛退出，
     /// 并显式 kill 子进程树。**取代 `JoinHandle::abort`**——abort 只丢 future，
     /// OS 进程仍会继续跑（tokio `Child` 默认 `kill_on_drop=false`）。
@@ -971,6 +976,10 @@ struct Session {
 /// CLI 连接器管理器。挂在 `AppState`，跨请求存活；同一连接器同时只有一个会话。
 pub struct CliConnectorManager {
     sessions: Mutex<HashMap<String, Session>>,
+    /// 会话代际号：每次 `start()` 自增。**旧流的收尾写盘必须用代际号守卫**，
+    /// 否则「取消 → 立刻重试」时旧流会把新流的会话当成自己的来改写。
+    /// （2026-12-09 codereview P0，见 `start()` 收尾段与 `fail_running_step`。）
+    seq: std::sync::atomic::AtomicU64,
     /// stdio 运行时代装器（`mcp::runtime::RuntimeInstaller`）。**必须注入**：
     /// CLI 形态的安装步骤就是 `npm install`，而本机没有 Node 时 npm 根本不存在。
     /// 2026-12-08 用户报障「企微/钉钉/飞书点了就转圈、然后没有任何结果」（另一台
@@ -984,12 +993,20 @@ pub struct CliConnectorManager {
 
 impl CliConnectorManager {
     pub fn new() -> Self {
-        Self { sessions: Mutex::new(HashMap::new()), runtime: None }
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            runtime: None,
+        }
     }
 
     /// 生产构造：带运行时代装器（缺 Node 时自动按需拉取，零确认）。
     pub fn with_runtime(runtime: Arc<crate::mcp::runtime::RuntimeInstaller>) -> Self {
-        Self { sessions: Mutex::new(HashMap::new()), runtime: Some(runtime) }
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            runtime: Some(runtime),
+        }
     }
 
     fn idle_status(c: &CliConnector) -> CliStatus {
@@ -1064,12 +1081,25 @@ impl CliConnectorManager {
         let token = cancel.clone();
         let pid_slot = Arc::clone(&child_pid);
         let key_for_task = key.clone();
+        let my_gen = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // 锁内 spawn：handle 一定在会话里，cancel 拿锁后必然能看到它。
         let handle = tokio::spawn(async move {
             let result = run_flow(c, &me, &token, &pid_slot).await;
             // 收尾：拿锁回填终态。若会话已被 cancel/disconnect 移除则什么都不做。
             let mut map = me.sessions.lock().await;
             if let Some(s) = map.get_mut(key_for_task.as_str()) {
+                // ⚠ 代际守卫（2026-12-09 codereview P0）：会话被取消后 `start()` 可能
+                // 已把**全新**会话放回同一个 key。旧流按 key 写盘会把新流打成
+                // error 并清掉新流的 handle（之后 cancel 再也 abort 不掉它）。
+                if s.gen != my_gen {
+                    tracing::warn!(
+                        "[cli-connector] {} 旧会话（gen {}）收尾，已被新会话（gen {}）取代，丢弃",
+                        c.id,
+                        my_gen,
+                        s.gen
+                    );
+                    return;
+                }
                 s.handle = None;
                 // 被取消的会话不回填 error（cancel 已把 phase 置 idle）。
                 if s.cancel.is_cancelled() {
@@ -1096,6 +1126,7 @@ impl CliConnectorManager {
             key.clone(),
             Session {
                 status: st,
+                gen: my_gen,
                 cancel,
                 child_pid,
                 handle: Some(handle),
@@ -1121,17 +1152,15 @@ impl CliConnectorManager {
         // 用户取消企微会让正在进行的钉钉流整段卡住。
         let (pid, handle, token) = {
             let mut map = self.sessions.lock().await;
-            let Some(s) = map.get_mut(&key) else { return false };
+            let Some(s) = map.remove(&key) else { return false };
             tracing::warn!("[cli-connector] {} 收到取消请求，杀进程树", c.id);
             s.cancel.cancel();
-            s.status.phase = "idle".into();
-            s.status.authorization_url = String::new();
             // ⚠ 必须**先取走并清空** PID 槽再杀：留着旧值，后续 cancel/disconnect
             // 会拿一个已退出进程的 PID 去 taskkill —— Windows 会复用 PID，可能误杀
             // 与本连接器毫无关系的进程。
             (
                 s.child_pid.lock().ok().and_then(|mut g| g.take()),
-                s.handle.take(),
+                s.handle,
                 s.cancel.clone(),
             )
         };
@@ -2128,12 +2157,35 @@ async fn run_cli(
             }
         }
     }
-    let status = child.wait().await.map_err(|e| format!("等待 {} 失败: {}", c.name_en, e))?;
+    // ⚠ **绝不能裸 `child.wait().await`**（2026-12-09 codereview P0）：上面的
+    // select! 循环只在 stdout/stderr 还在产出时才会跑到 deadline 与 token 分支。
+    // 一旦 stdout 先 EOF（厂商 CLI 关闭管道但进程仍在跑：转后台轮询 / 起本地回调
+    // 服务 / 只是不再打印），循环 break 走到这里，`wait()` **没有任何超时与取消
+    // 监听** —— 整个流程永久挂住，phase 永远停在 authorizing，前端干等到 60 分钟
+    // tick 预算耗尽才 POST /cancel。这正是「一直卡在弹框」的内核侧成因之一。
+    let status = tokio::select! {
+        r = child.wait() => {
+            r.map_err(|e| format!("等待 {} 失败: {}", c.name_en, e))?
+        }
+        _ = token.cancelled() => {
+            tracing::warn!("[cli-connector] {} 等待退出期间被取消，杀掉进程树", c.id);
+            kill_registered_tree(pid_slot, Some(&mut child)).await;
+            return Err("已取消".into());
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            tracing::warn!("[cli-connector] {} 等待退出超时（{}s），杀掉进程树", c.id, timeout_secs);
+            kill_registered_tree(pid_slot, Some(&mut child)).await;
+            let what = if args.first() == Some(&"auth") { "授权" } else { "执行" };
+            return Err(format!("{} {}超时（{} 秒）", c.name_en, what, timeout_secs));
+        }
+    };
     if let Ok(mut g) = pid_slot.lock() {
         *g = None;
     }
+    // stderr 排空任务同样可能挂住（子进程继承了 stderr 写端但永不关闭）。给它一个
+    // 短宽限期，超时就丢弃 —— 真正的错误摘要已由 err_tail 兜底，不能为它卡死流程。
     if let Some(t) = stderr_task {
-        t.await.ok();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), t).await;
     }
     let err_tail = stderr_tail.lock().map(|g| g.clone()).unwrap_or_default();
     if let Some(e) = read_err {
@@ -2469,7 +2521,7 @@ async fn run_flow(
     let result = run_flow_inner(c, mgr, token, pid_slot).await;
     if let Err(e) = &result {
         // `e` 是 &String；Deref 到 &str 交给收口函数（不要写成 &e，那是 &&String）。
-        fail_running_step(c, mgr, e).await;
+        fail_running_step(c, mgr, token, e).await;
     }
     result
 }
@@ -2478,12 +2530,17 @@ async fn run_flow(
 ///
 /// 只翻 running 的那一步：已经 done/skipped 的步骤不该被后续失败「连坐」，否则
 /// 用户会看到「装包失败」和「授权失败」同时亮红，完全误导排查方向。
-async fn fail_running_step(c: &CliConnector, mgr: &Arc<CliConnectorManager>, reason: &str) {
+async fn fail_running_step(
+    c: &CliConnector,
+    mgr: &Arc<CliConnectorManager>,
+    token: &tokio_util::sync::CancellationToken,
+    reason: &str,
+) {
     let mut map = mgr.sessions.lock().await;
     if let Some(s) = map.get_mut(c.id) {
         // 取消的会话不回填（cancel() 已把 phase 置 idle，前端要显示的是「已取消」
         // 而不是一堆红叉）。
-        if s.cancel.is_cancelled() {
+        if s.cancel.is_cancelled() || token.is_cancelled() {
             return;
         }
         let mut hit = false;
@@ -2521,6 +2578,15 @@ async fn run_flow_inner(
     token: &tokio_util::sync::CancellationToken,
     pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
 ) -> Result<(), String> {
+    // ⚠ 隔离 profile 必须**无条件**先建好（2026-12-09 codereview P1）：它原本只在
+    // npm_install 里创建，而「已安装」分支会整段跳过 npm_install。disconnect() 删掉
+    // profile 却**保留 node_modules**（为了重连更快），于是「连过 → 断开 → 再连」时
+    // CLI 会被 spawn 到一个**不存在**的 HOME/XDG/WECOM_CLI_CONFIG_DIR 上：要么厂商 CLI
+    // 直接以非零码退出（表现为「点了没反应 / 装不上」），要么凭据静默写到隔离边界之外。
+    std::fs::create_dir_all(profile_dir(c.id))
+        .map_err(|e| format!("创建 profile 失败: {}", e))?;
+    std::fs::create_dir_all(vendor_config_dir(c))
+        .map_err(|e| format!("创建厂商配置目录失败: {}", e))?;
     if !is_installed(c) {
         tracing::info!("[cli-connector] {} 未安装，走 npm install", c.id);
         mgr.set_phase(c.id, "installing", &format!("正在下载 {} {}", c.npm_pkg, c.npm_version)).await;
@@ -3227,6 +3293,73 @@ mod tests {
         assert!(find("wecom").is_some());
         assert!(find("  wecom  ").is_some());
         assert!(find("nope").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_must_remove_session_so_old_flow_cannot_clobber_a_new_one() {
+        // 2026-12-09 codereview P0：cancel() 旧实现只把 phase 置 idle、**保留** map 里的
+        // 会话；随后 start() 用 map.insert 把**全新**会话放回同一个 key。旧流的收尾
+        // （按 key 查）就会写到新会话上：把新流 phase 打成 error、并清掉新流的 handle
+        // （之后 cancel 再也 abort 不掉它）。现在 cancel 必须把会话**移除**，且收尾必须
+        // 核对代际号 —— 这里钉住「移除」这一半（代际守卫由 gen 字段 + 收尾比对保证）。
+        let mgr = CliConnectorManager::new();
+        let me = Arc::new(mgr);
+        me.start("wecom").await.expect("start 必须成功");
+        assert!(me.sessions.lock().await.contains_key("wecom"), "start 后必须在途");
+        assert!(me.cancel("wecom").await, "cancel 在途会话必须返回 true");
+        assert!(
+            !me.sessions.lock().await.contains_key("wecom"),
+            "cancel 必须把会话从 map 移除 —— 留着它，旧流的收尾就会改写随后 start() 建的新会话"
+        );
+        // 取消后再点连接：必须是一个全新的代际，而不是复用那个已死的会话。
+        let again = me.start("wecom").await.expect("取消后必须能重新 start");
+        assert_eq!(again.phase, "installing");
+        let gen = me.sessions.lock().await.get("wecom").map(|s| s.gen).unwrap();
+        assert!(gen >= 1, "新会话必须带新代际号（gen={}）", gen);
+        me.cancel("wecom").await;
+    }
+
+    #[tokio::test]
+    async fn profile_must_exist_before_any_cli_spawn() {
+        // 2026-12-09 codereview P1：profile 只在 npm_install 里创建，而「已安装」分支
+        // 整段跳过 npm_install。disconnect() 删 profile 却保留 node_modules，于是
+        // 「连过 → 断开 → 再连」会把 CLI spawn 到不存在的 HOME/XDG/WECOM_CLI_CONFIG_DIR。
+        // 钉住：run_flow_inner 必须在分支**之前**无条件建好 profile 与厂商配置目录。
+        let src = include_str!("featured.rs");
+        let fn_body = src
+            .split("async fn run_flow_inner(")
+            .nth(1)
+            .expect("必须能找到 run_flow_inner");
+        let head = fn_body.split("if !is_installed(c)").next().expect("必须有 is_installed 分支");
+        assert!(
+            head.contains("create_dir_all(profile_dir(c.id))"),
+            "run_flow_inner 必须在 is_installed 分支**之前**无条件 create_dir_all(profile_dir)"
+        );
+        assert!(
+            head.contains("create_dir_all(vendor_config_dir(c))"),
+            "run_flow_inner 必须在 is_installed 分支**之前**无条件 create_dir_all(vendor_config_dir)"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_loop_wait_must_stay_bounded_and_cancellable() {
+        // 2026-12-09 codereview P0：select! 循环 break（stdout EOF）之后若是裸
+        // `child.wait().await`，厂商 CLI 关管道但不退出时整个流程永久挂住，phase 永远
+        // 停在 authorizing —— 正是「一直卡在弹框」的内核侧成因。钉住收尾段必须
+        // 仍然受 token / deadline 约束。
+        let src = include_str!("featured.rs");
+        let fn_body = src
+            .split("async fn run_cli(")
+            .nth(1)
+            .expect("必须能找到 run_cli");
+        assert!(
+            !fn_body.contains("let status = child.wait().await"),
+            "run_cli 收尾绝不许裸 `child.wait().await` —— 必须包在 select! 里同时监听 token.cancelled() 与 deadline"
+        );
+        assert!(
+            fn_body.contains("r = child.wait() =>"),
+            "run_cli 收尾必须用 tokio::select! 包裹 child.wait()"
+        );
     }
 
     #[tokio::test]

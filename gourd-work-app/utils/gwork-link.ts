@@ -27,6 +27,8 @@ import { gworkRequest, gworkOrigin, gworkHostIndex, sessionHeader, ensureGworkHo
 import { GWORK_BASES } from '@/config/gwork-config.ts'
 import type { ApiBody } from '@/utils/request.ts'
 import type { DeviceOption } from '@/data/app-data'
+import { P2pSession } from '@/utils/gwork-p2p-session.ts'
+import type { P2pState } from '@/utils/gwork-p2p.ts'
 
 export type LinkState = 'disconnected' | 'connecting' | 'ready'
 
@@ -344,6 +346,9 @@ function scheduleReconnect(): void {
  */
 export function disconnect(): void {
 	manualClose = true
+	// v2：主动断开时立刻降级回中继并清理 P2P（§8.2「退后台/切设备主动降级」）。
+	// 放在最前面：后面会 rejectAllPending，先让 p2p 停掉可避免它继续往死 socket 发信令。
+	stopP2p()
 	// 代次自增：所有在途 connect 闭包立即失效，不会再改状态/不会再 settle 到全局
 	connectGen += 1
 	cancelReconnect()
@@ -411,7 +416,61 @@ function socketUrl(token: string, deviceId: string): string {
 	return url
 }
 
+// ─── v2 P2P（PROTOCOL-V2-P2P §5）──────────────────────────────────────────────
+//
+// 直连是**可选优化**：任何失败都只是回落中继，业务功能不受损。
+// 因此这里的接线全部是「能挂就挂，挂不上就算了」，没有任何一处会让链路不可用。
+
+/** 当前 P2P 会话；null 表示未启用（未连 / 平台不支持 / 已 stop）。 */
+let p2p: P2pSession | null = null
+
+/**
+ * 链路 ready 后调用：尝试升级为 P2P 直连。
+ *
+ * `sendSignal` 复用**当前中继 socket**（信令仍走后台单播，业务帧才走直连）。
+ * socket 已死时返回 false → P2pSession 自己 fail 并退避重试。
+ */
+function startP2p(deviceId: string): void {
+	if (p2p != null) return
+	p2p = new P2pSession(
+		(envelope: string): boolean => {
+			const live = socket
+			if (live == null) return false
+			try {
+				live.send({ data: envelope, fail: (): void => { } })
+				return true
+			} catch (_) {
+				return false
+			}
+		},
+		// 直连收到业务信封 → 喂给同一个 handleEnvelope（res/frame 分发零改动）。
+		(text: string): void => { handleEnvelope(text) },
+		// 状态变化：当前只用于日志/诊断，不影响业务。
+		(state: P2pState): void => {
+			try {
+				console.info('[gwork] p2p state → ' + state)
+			} catch (_) { }
+		}
+	)
+	p2p.start(deviceId)
+}
+
+/** 断开 / 切设备 / 退后台：立刻降级回中继（§8.2）。 */
+function stopP2p(): void {
+	if (p2p == null) return
+	try {
+		p2p.stop()
+	} catch (_) { }
+	p2p = null
+}
+
 function handleEnvelope(text: string): void {
+	// v2：P2P 信令优先分流（p2p_accept/answer/candidate/reject/close）。
+	// 这些 type 不属于业务信封，交给 P2pSession 后必须 return，
+	// 否则会掉进下面的未知 type 分支（虽无害，但会白跑一遍解析）。
+	// 【顺序很关键】必须在业务分支之前：信令与业务帧走同一个 socket。
+	if (p2p != null && p2p.handleSignalEnvelope(text)) return
+
 	let env: ApiBody | null = null
 	try {
 		env = JSON.parse(text) as ApiBody
@@ -426,6 +485,8 @@ function handleEnvelope(text: string): void {
 		if (entry == null) return
 		pending.delete(reqId)
 		clearTimeout(entry.timer)
+		// 直连在途额度归还（P2P 出站时 +1；这里 -1）。与中继无关，纯记账。
+		if (p2p != null) p2p.releaseInflight()
 		const statusRaw = env.status
 		const status: number = typeof statusRaw === 'number' ? statusRaw as number : 0
 		const bodyText = fieldString(env, 'body')
@@ -685,6 +746,9 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 						live.send({ data: '{"type":"ping"}', fail: (): void => { } })
 					} catch (_) { }
 				}, HEARTBEAT_MS)
+				// v2：中继 ready 后尝试升级为 P2P 直连（§5「每次链路 ready 后发 p2p_hello」）。
+				// 失败/不支持只是保持中继，不影响本次 succeed()。
+				startP2p(deviceId)
 				succeed()
 			})
 			task.onMessage((res): void => {
@@ -777,9 +841,21 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 			}, REQUEST_TIMEOUT_MS)
 			const entry: PendingEntry = { resolve: resolve, reject: reject, timer: timer, owner: task }
 			pending.set(reqId, entry)
+			const text: string = JSON.stringify(envelope)
+
+			// v2：直连可用时优先走 DataChannel（省掉中继带宽与延迟）。
+			//
+			// 【安全要点】写在 `pending.set` 之后：P2pSession.send 成功即认为「已投递」，
+			// 失败返回 false 则**继续走中继**——绝不因为直连写失败就丢帧。
+			// 反过来，也绝不把「已写进直连」的帧标记为 undelivered 去重放：
+			// 直连是有序可靠通道，写成功即对端已受理，重放写请求会命中 busy 分支。
+			if (p2p != null && p2p.isReady() && p2p.send(text)) {
+				return
+			}
+
 			try {
 				task.send({
-					data: JSON.stringify(envelope),
+					data: text,
 					fail: (): void => {
 						const current = pending.get(reqId)
 						if (current == null) return

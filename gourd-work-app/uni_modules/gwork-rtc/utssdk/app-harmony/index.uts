@@ -1,0 +1,182 @@
+/**
+ * 鸿蒙端入口：`@ohos/webrtc`（Google WebRTC 的 OpenHarmony 移植）。
+ *
+ * ## 为什么鸿蒙能跑 P2P
+ * 原协议文档写「鸿蒙 ArkTS 侧 WebRTC 能力未核实，按不实现 P2P、固定走中继处理」——
+ * 该结论已作废。鸿蒙没有官方 WebRTC API，但有两条成熟路径：
+ *   ① ArkWeb 内嵌页（Chromium 支持 W3C RTCDataChannel）——受坚盾守护模式影响；
+ *   ② **`@ohos/webrtc`**（ohpm 仓库 CPF-ApplicationTPC/ohos_webrtc）——与
+ *      Android/iOS 同一套 PeerConnection + DataChannel API 形状。
+ * 本项目取 ②，因此三端都是「原生 PeerConnection + DataChannel」，一份逻辑三端复用。
+ *
+ * ## 降级
+ * 目标机器没装 `@ohos/webrtc` 时 import 失败 → 构建期报错（必须在 oh-package.json5
+ * 声明依赖），运行时任何失败 → `create` reject → P2pSession 回落中继，业务不受影响。
+ *
+ * ## 事件桥
+ * 统一走 `globalThis.__gworkRtcEmit(kind, sessionId, payload)`（三端同形，见 ../interface.uts）。
+ */
+import { RTCPeerConnection, RTCDataChannel, RTCSessionDescription, RTCIceCandidate } from '@ohos/webrtc'
+import { RtcCreateResult } from '../interface.uts'
+
+/** sessionId → 会话。 */
+class Session {
+	id: string = ''
+	pc: RTCPeerConnection | null = null
+	dc: RTCDataChannel | null = null
+	closed: boolean = false
+}
+
+const sessions = new Map<string, Session>()
+
+function emit(kind: string, sessionId: string, payload: any): void {
+	try {
+		const g: any = globalThis as any
+		const fn: any = g.__gworkRtcEmit
+		if (typeof fn === 'function') fn(kind, sessionId, payload)
+	} catch (_) {
+		// 事件派发失败绝不能让原生层崩掉。
+	}
+}
+
+/** 解析 ICE server JSON（非法配置退化为只有 host candidate，不致命）。 */
+function parseIceServers(json: string): any[] {
+	try {
+		const arr = JSON.parse(json)
+		return Array.isArray(arr) ? arr : []
+	} catch (_) {
+		return []
+	}
+}
+
+export function create(configJson: string, dcProtocol: string): Promise<RtcCreateResult> {
+	return new Promise<RtcCreateResult>((resolve, reject): void => {
+		try {
+			const sid = 'rtc-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+			const s = new Session()
+			s.id = sid
+
+			const pc = new RTCPeerConnection({ iceServers: parseIceServers(configJson) } as any)
+			s.pc = pc
+
+			pc.onicecandidate = (ev: any): void => {
+				const c = ev?.candidate
+				if (c == null) return
+				// trickle：立刻经后台信令单播给桌面（§2.5）。
+				emit('candidate', sid, JSON.stringify({
+					candidate: c.candidate ?? '',
+					sdpMid: c.sdpMid ?? '0',
+					sdpMLineIndex: c.sdpMLineIndex ?? 0
+				}))
+			}
+			pc.onicegatheringstatechange = (): void => {
+				if (pc.iceGatheringState === 'complete') {
+					// end-of-candidates（§2.5）：让桌面停止等待，而不是干等到超时。
+					emit('candidate', sid, JSON.stringify({ candidate: '', sdpMid: '0', sdpMLineIndex: 0 }))
+				}
+			}
+			pc.oniceconnectionstatechange = (): void => {
+				const st = pc.iceConnectionState
+				if (st === 'failed' || st === 'closed') emit('close', sid, null)
+			}
+
+			// 手机是 offerer：主动建 DataChannel（ordered + reliable，与桌面 write(false,..) 对齐）。
+			const dc = pc.createDataChannel('gwork', { ordered: true, protocol: dcProtocol } as any)
+			s.dc = dc
+			dc.onopen = (): void => { emit('open', sid, null) }
+			dc.onclose = (): void => { if (!s.closed) emit('close', sid, null) }
+			dc.onmessage = (ev: any): void => {
+				// 契约：TS 侧只发字符串，因此只处理文本帧。
+				const d = ev?.data
+				if (typeof d === 'string') emit('message', sid, d)
+			}
+
+			pc.createOffer({} as any).then((offer: RTCSessionDescription): void => {
+				pc.setLocalDescription(offer).then((): void => {
+					sessions.set(sid, s)
+					resolve({ sessionId: sid, sdp: offer.sdp ?? '' } as RtcCreateResult)
+				}).catch((e: any): void => { reject(e) })
+			}).catch((e: any): void => { reject(e) })
+		} catch (e) {
+			// 抛错 → P2pSession fail() → 回落中继，业务不受影响。
+			reject(e)
+		}
+	})
+}
+
+export function setAnswer(sessionId: string, sdp: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			const s = sessions.get(sessionId)
+			if (s == null || s.pc == null) { reject(new Error('no such session')); return }
+			const desc = new RTCSessionDescription({ type: 'answer', sdp: sdp } as any)
+			s.pc.setRemoteDescription(desc).then((): void => { resolve() }).catch((e: any): void => { reject(e) })
+		} catch (e) {
+			reject(e)
+		}
+	})
+}
+
+export function addCandidate(sessionId: string, candidate: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			const s = sessions.get(sessionId)
+			if (s == null || s.pc == null) { reject(new Error('no such session')); return }
+			const trimmed = candidate.trim()
+			if (trimmed.length === 0) { resolve(); return } // end-of-candidates
+			// 本项目只有一条 application m-line，sdpMid/mLineIndex 固定 0。
+			const c = new RTCIceCandidate({ candidate: trimmed, sdpMid: '0', sdpMLineIndex: 0 } as any)
+			s.pc.addIceCandidate(c)
+			resolve()
+		} catch (e) {
+			reject(e)
+		}
+	})
+}
+
+export function send(sessionId: string, text: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			const s = sessions.get(sessionId)
+			const dc = s?.dc
+			if (dc == null) { reject(new Error('no such session')); return }
+			if (dc.readyState !== 'open') {
+				// 通道未开/已关 → 抛错让上层按 undelivered 处理（§5 铁律）。
+				reject(new Error('datachannel not open'))
+				return
+			}
+			dc.send(text)
+			resolve()
+		} catch (e) {
+			reject(e)
+		}
+	})
+}
+
+export function bufferedAmount(sessionId: string): number {
+	const s = sessions.get(sessionId)
+	const dc = s?.dc
+	if (dc == null) return 0
+	const v: any = (dc as any).bufferedAmount
+	return typeof v === 'number' ? v : 0
+}
+
+export function close(sessionId: string): void {
+	const s = sessions.get(sessionId)
+	if (s == null) return
+	sessions.delete(sessionId)
+	s.closed = true
+	try { s.dc?.close() } catch (_) { }
+	try { s.pc?.close() } catch (_) { }
+	s.dc = null
+	s.pc = null
+}
+
+/** 平台是否具备 WebRTC 能力（设置页诊断；false 时业务层固定走中继）。 */
+export function available(): boolean {
+	try {
+		return typeof RTCPeerConnection === 'function'
+	} catch (_) {
+		return false
+	}
+}

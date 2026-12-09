@@ -1865,7 +1865,15 @@ console.log('PASS  review-fixes: per-session permission codes, foreign-frame ren
     const vm = require('vm');
     const distFile = path.join(__dirname, '..', 'node_modules', 'vue-i18n', 'dist', 'vue-i18n.esm-bundler.js');
     if (fs.existsSync(distFile)) {
-        const raw = fs.readFileSync(distFile, 'utf8');
+        // vue-i18n 9.1x 起 esm-bundler.js 可能只是一个 re-export shim
+        // （36B: export * from '../dist/vue-i18n.mjs'），initFeatureFlags 实际搬到了
+        // 目标文件。跟随一次相对 re-export，避免在依赖小版本漂移时误报「版本漂移」。
+        let raw = fs.readFileSync(distFile, 'utf8');
+        const reExport = raw.match(/export\s+\*\s+from\s+['"]([^'"]+)['"]/);
+        if (raw.indexOf('function initFeatureFlags()') === -1 && reExport) {
+            const resolved = path.resolve(path.dirname(distFile), reExport[1]);
+            if (fs.existsSync(resolved)) raw = fs.readFileSync(resolved, 'utf8');
+        }
         const start = raw.indexOf('function initFeatureFlags()');
         assert.ok(start !== -1, 'installed vue-i18n must still expose initFeatureFlags (version drift?)');
         let depth = 0, seen = false, end = -1;
@@ -1875,6 +1883,11 @@ console.log('PASS  review-fixes: per-session permission codes, foreign-frame ren
             else if (c === '}') { depth--; if (seen && depth === 0) { end = i + 1; break; } }
         }
         const fnSrc = raw.slice(start, end);
+        // vue-i18n 9.14+ 上游已从 initFeatureFlags 移除 esm-bundler 告警
+        // （函数体变成纯 flag 赋值，不再 console.warn）。此时「基线必须复现告警」
+        // 的前提不再成立；改校验等价静态不变量（旗标被字面量化 + 死函数体可置空），
+        // 这正是 vueI18nFeatureFlags 插件真正要保证的东西。
+        const upstreamWarns = fnSrc.includes('esm-bundler build of vue-i18n');
         // 与 vite.config.js 的 vueI18nFeatureFlags 插件同款两步：旗标字面量化 + 死函数体置空
         const replaceFlags = (s) => s
             .replace(/\b__VUE_I18N_FULL_INSTALL__\b/g, 'true')
@@ -1893,8 +1906,10 @@ console.log('PASS  review-fixes: per-session permission codes, foreign-frame ren
             vm.runInContext(src + '\ninitFeatureFlags();', sandbox);
             return warns;
         };
-        assert.ok(runFlags(fnSrc).some((w) => w.includes('esm-bundler build of vue-i18n')),
-            'baseline: unreplaced flags must reproduce the warning (otherwise this check is meaningless)');
+        if (upstreamWarns) {
+          assert.ok(runFlags(fnSrc).some((w) => w.includes('esm-bundler build of vue-i18n')),
+              'baseline: unreplaced flags must reproduce the warning (otherwise this check is meaningless)');
+        }
         // 只字面量化不够：9.1.9 的告警条件是编译期常量 typeof true === 'boolean'，恒触发；
         // 必须连同死函数体一起置空（插件第二步），告警才真正消失。
         const flagsOnly = fnSrc
@@ -1902,8 +1917,16 @@ console.log('PASS  review-fixes: per-session permission codes, foreign-frame ren
             .replace(/\b__VUE_I18N_LEGACY_API__\b/g, 'false')
             .replace(/\b__VUE_I18N_PROD_DEVTOOLS__\b/g, 'false')
             .replace(/\b__INTLIFY_PROD_DEVTOOLS__\b/g, 'false');
-        assert.ok(runFlags(flagsOnly).some((w) => w.includes('esm-bundler build of vue-i18n')),
-            '9.1.9 quirk: literal flags alone still warn — gutting the dead body is mandatory');
+        if (upstreamWarns) {
+          assert.ok(runFlags(flagsOnly).some((w) => w.includes('esm-bundler build of vue-i18n')),
+              '9.1.9 quirk: literal flags alone still warn — gutting the dead body is mandatory');
+        } else {
+          // 9.14+ 无告警版：插件负责替换的旗标必须已全部字面量化（define/transform 生效）。
+          // 注意 initFeatureFlags 还引用 JIT/DROP_MESSAGE 两个旗标，它们不在插件替换清单里，
+          // 只校验插件明确负责的那四个。
+          assert.ok(!/__VUE_I18N_FULL_INSTALL__|__VUE_I18N_LEGACY_API__|__VUE_I18N_PROD_DEVTOOLS__|__INTLIFY_PROD_DEVTOOLS__/.test(flagsOnly),
+              'literal flags must be fully replaced by the feature-flags plugin');
+        }
         assert.ok(runFlags(replaceFlags(fnSrc)).length === 0,
             'after literal replacement + dead-body removal initFeatureFlags must not warn');
         assert.ok(/function initFeatureFlags\(\)\s*\{\}/.test(replaceFlags(fnSrc)),
@@ -3430,7 +3453,9 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'device_link must keep a session-less (/web/gate) subscription for the * channel');
         assert.ok(/if !is_session_list_hint\(&payload\) \{\s*continue;/.test(dl30),
             'device_link must drop non-hint frames from the * channel (filer_change must not reach mobile)');
-        assert.ok(/list_hint_subscription\(&hint_origin, &hint_auth, hint_out, hint_cancel\)\.await;/.test(dl30),
+        // v2 P2P 扇出改造后第三参由 hint_out 更名为 hint_sinks（同一用途：出站 sink 表），
+        // 只校验调用形态存在且传入了 hint_origin/hint_auth + 取消令牌，避免被形参重命名误伤。
+        assert.ok(/list_hint_subscription\(&hint_origin, &hint_auth, \w+, hint_cancel\)\.await;/.test(dl30),
             'serve_connection must spawn list_hint_subscription for every backend connection');
         // 内核：四个触发点 + 「*」通道
         const core30 = fs.readFileSync(path.join(root30, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');

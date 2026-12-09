@@ -26,26 +26,23 @@
 
 		<view class="app-chat__body">
 			<!-- 历史加载骨架：会话首屏历史要等 replay 往返，期间旧实现是整片空白。
-				 骨架与真实气泡同节奏（AI 行左对齐、用户行右对齐），内容落位时位置不跳 -->
+				 骨架与真实气泡同节奏（AI 行左对齐 + 身份头、用户行右对齐气泡），内容落位时位置不跳。
+				 【2026-12-09 用户报障「加载显示只有上半部分，看着难受」】旧实现是写死的 5 行、容器不撑高，
+				 长屏上骨架只占上半屏、下半屏整片黑。现在：行数按视口高度生成（宁多勿少）+ 容器 flex:1 撑满
+				 并 overflow:hidden 裁掉溢出部分，保证骨架铺满整块消息区，任何屏高都不留半屏空白。 -->
 			<view v-if="historyLoading" class="app-chat__skeleton" :style="msgColStyle">
-				<view class="app-chat__sk-row">
-					<view class="app-chat__sk-bar app-chat__sk-bar--w3"></view>
-					<view class="app-chat__sk-bar app-chat__sk-bar--w1"></view>
-				</view>
-				<view class="app-chat__sk-row app-chat__sk-row--user">
-					<view class="app-chat__sk-bubble app-chat__sk-bubble--w2"></view>
-				</view>
-				<view class="app-chat__sk-row">
-					<view class="app-chat__sk-bar app-chat__sk-bar--w2"></view>
-					<view class="app-chat__sk-bar app-chat__sk-bar--w4"></view>
-					<view class="app-chat__sk-bar app-chat__sk-bar--w3"></view>
-				</view>
-				<view class="app-chat__sk-row app-chat__sk-row--user">
-					<view class="app-chat__sk-bubble app-chat__sk-bubble--w1"></view>
-				</view>
-				<view class="app-chat__sk-row">
-					<view class="app-chat__sk-bar app-chat__sk-bar--w1"></view>
-					<view class="app-chat__sk-bar app-chat__sk-bar--w3"></view>
+				<view v-for="row in skeletonRows" :key="row.key" class="app-chat__sk-row"
+					:class="row.user ? 'app-chat__sk-row--user' : ''">
+					<view v-if="row.head" class="app-chat__sk-head">
+						<view class="app-chat__sk-avatar" :class="'app-chat__sk-ph--d' + row.delay"></view>
+						<view class="app-chat__sk-name" :class="'app-chat__sk-ph--d' + row.delay"></view>
+					</view>
+					<view v-if="row.user" class="app-chat__sk-bubble"
+						:class="'app-chat__sk-bubble--' + row.widths[0] + ' app-chat__sk-ph--d' + row.delay"></view>
+					<view v-else class="app-chat__sk-lines">
+						<view v-for="w in row.widths" :key="w" class="app-chat__sk-bar"
+							:class="'app-chat__sk-bar--' + w + ' app-chat__sk-ph--d' + row.delay"></view>
+					</view>
 				</view>
 			</view>
 			<!-- list-view 原生回收列表，结构对齐 uni-ai-x 的 uni-ai-chat.uvue -->
@@ -158,7 +155,7 @@
 		hideMenu: false
 	})
 
-	const { chatColumnStyle, paneWidth, sheetShellStyle } = useViewport()
+	const { chatColumnStyle, paneWidth, sheetShellStyle, windowHeight } = useViewport()
 	// 消息流/头部/输入列共用的限宽居中样式（窄屏为空串，保持原有撑满布局）
 	const colStyle: ComputedRef<string> = chatColumnStyle
 	// rice-action-sheet 外壳：宽屏限宽居中 + 矮视口限高
@@ -170,6 +167,54 @@
 		const col: number = Math.min(CHAT_COLUMN_WIDTH + 36, pane)
 		const margin: number = Math.round((pane - col) / 2)
 		return 'width:' + col.toString() + 'px;margin-left:' + margin.toString() + 'px;'
+	})
+
+	/* 历史加载骨架的行模型（2026-12-09：骨架必须铺满整块消息区）。
+	   旧实现写死 5 行且容器不撑高 → 长屏上只占上半屏、下半屏整片黑（用户报障「只有上半部分，看着难受」）。
+	   现在按视口高度累加估算行高直到盖满，行数宁多勿少：多出的行由容器 overflow:hidden 裁掉，
+	   保证任何屏高（手机竖屏 / 平板 / 横屏矮视口）都不会露出半屏空白。 */
+	type SkeletonRow = {
+		key: string
+		user: boolean
+		head: boolean
+		delay: number
+		widths: string[]
+	}
+	/** 骨架节奏模板：AI 行（带头）→ 用户气泡 → AI 续段，循环铺排，与真实会话的左右节奏一致 */
+	const SKELETON_PATTERN: SkeletonRow[] = [
+		{ key: 'a1', user: false, head: true, delay: 0, widths: ['w2', 'w1', 'w3'] },
+		{ key: 'u1', user: true, head: false, delay: 1, widths: ['w2'] },
+		{ key: 'a2', user: false, head: true, delay: 2, widths: ['w1', 'w4'] },
+		{ key: 'u2', user: true, head: false, delay: 3, widths: ['w1'] },
+		{ key: 'a3', user: false, head: false, delay: 0, widths: ['w2', 'w3', 'w4'] },
+		{ key: 'u3', user: true, head: false, delay: 1, widths: ['w2'] },
+		{ key: 'a4', user: false, head: true, delay: 2, widths: ['w3', 'w1'] },
+		{ key: 'a5', user: false, head: false, delay: 3, widths: ['w2', 'w4', 'w1'] }
+	]
+	/** 单行估算高（与样式里的尺寸同源）：条 12+10、身份头 22+6、行间距 22、用户气泡 38 */
+	function skeletonRowHeight(row: SkeletonRow): number {
+		if (row.user) return 38 + 22
+		return (row.head ? 28 : 0) + row.widths.length * 22 + 22
+	}
+	const skeletonRows: ComputedRef<SkeletonRow[]> = computed<SkeletonRow[]>((): SkeletonRow[] => {
+		// 视口高度即消息区上限（头部与输入区会再吃掉一截），按它累加必然溢出，溢出部分裁掉
+		const target: number = windowHeight.value > 0 ? windowHeight.value : 800
+		const rows: SkeletonRow[] = []
+		let total: number = 0
+		let i: number = 0
+		while (total < target && i < 64) {
+			const tpl: SkeletonRow = SKELETON_PATTERN[i % SKELETON_PATTERN.length]
+			rows.push({
+				key: tpl.key + '-' + i.toString(),
+				user: tpl.user,
+				head: tpl.head,
+				delay: tpl.delay,
+				widths: tpl.widths
+			})
+			total += skeletonRowHeight(tpl)
+			i++
+		}
+		return rows
 	})
 
 	const env = useRunEnv()
@@ -786,21 +831,69 @@
 			color: var(--color-text-tertiary);
 		}
 
-		/* 历史加载骨架：行节奏对齐真实消息（AI 左 / 用户右），落位零位移。
-		   呼吸只动 opacity——原生端 keyframes 里插值颜色不可靠。 */
+		/* 历史加载骨架：行节奏对齐真实消息（AI 左 + 身份头 / 用户右气泡），落位零位移。
+		   呼吸只动 opacity——原生端 keyframes 里插值颜色不可靠。
+		   【2026-12-09】容器必须 flex:1 撑满 + overflow:hidden：行数按视口高度生成（宁多勿少），
+		   多出的行裁掉，任何屏高都铺满整块消息区（旧实现写死 5 行只占上半屏）。 */
 		&__skeleton {
+			flex: 1;
+			min-height: 0;
 			flex-direction: column;
 			padding-top: 18px;
+			overflow: hidden;
 		}
 
 		&__sk-row {
 			flex-direction: column;
+			flex-shrink: 0;
 			margin-bottom: 22px;
 
 			/* 用户行：靠右的一枚气泡块（真实用户消息是右对齐的定宽气泡） */
 			&--user {
 				align-items: flex-end;
 			}
+		}
+
+		/* 错峰呼吸相位。必须挂在**块元素自身**（avatar/name/bar/bubble）而不是行容器上：
+		   animation-delay 不可继承，挂在行上对子节点零作用（旧写法会让整屏骨架同步闪烁，像一块会呼吸的灰板）。
+		   四档相位让波自上而下传，视觉上就是「内容正在一条条到位」。 */
+		&__sk-ph--d0 { animation-delay: 0s; }
+		&__sk-ph--d1 { animation-delay: 0.18s; }
+		&__sk-ph--d2 { animation-delay: 0.36s; }
+		&__sk-ph--d3 { animation-delay: 0.54s; }
+
+		/* 身份头骨架：对齐真实气泡的 22px 圆形头像 + 名称行，让首屏骨架看起来像「消息在加载」而非「排版坏了」 */
+		&__sk-head {
+			flex-direction: row;
+			align-items: center;
+			margin-bottom: 6px;
+		}
+
+		&__sk-avatar {
+			width: 22px;
+			height: 22px;
+			margin-right: 8px;
+			border-radius: 11px;
+			background-color: var(--color-bg-hover);
+			animation-name: chat-skeleton-breathe;
+			animation-duration: 1.1s;
+			animation-iteration-count: infinite;
+			animation-timing-function: ease-in-out;
+		}
+
+		&__sk-name {
+			width: 72px;
+			height: 12px;
+			border-radius: 6px;
+			background-color: var(--color-bg-hover);
+			animation-name: chat-skeleton-breathe;
+			animation-duration: 1.1s;
+			animation-iteration-count: infinite;
+			animation-timing-function: ease-in-out;
+		}
+
+		&__sk-lines {
+			flex-direction: column;
 		}
 
 		&__sk-bar {

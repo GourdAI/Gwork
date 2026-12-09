@@ -1,0 +1,109 @@
+/**
+ * iOS 端入口：WebRTC.framework PeerConnection + DataChannel。
+ *
+ * 引擎在同目录 GworkRtcEngine.swift（UTS 原生混编）：RTCPeerConnectionDelegate /
+ * RTCDataChannelDelegate 是多方法 ObjC 协议且 createOffer 异步，Swift 侧直写最稳。
+ * 本文件只做会话表管理、事件桥注入与统一接口转发。
+ *
+ * 平台入口内直接定义类型：iOS 是 JS 引擎环境，仅放在 interface.uts 的类型不参与
+ * 本平台编译（Android 是 Kotlin 同语言环境可直接 import，两端规则不同）。
+ * 定义须与 ../interface.uts 保持一致。
+ */
+export type RtcCreateResult = {
+	sessionId: string
+	sdp: string
+}
+
+export type RtcEventPayload = any
+
+/** sessionId → 引擎实例。 */
+const engines = new Map<string, GworkRtcEngine>()
+
+/**
+ * 事件桥：把 Swift 侧事件转成 `globalThis.__gworkRtcEmit`。
+ *
+ * 幂等安装：同一 App 进程只装一次（重复 create 不会叠加回调）。
+ */
+function installEmitter(): void {
+	const g: any = globalThis as any
+	if (g.__gworkRtcInstalled === true) return
+	g.__gworkRtcInstalled = true
+	GworkRtcEmitter.shared.handler = (kind: string, sessionId: string, payload: any): void => {
+		const emit: any = g.__gworkRtcEmit
+		if (typeof emit === 'function') emit(kind, sessionId, payload)
+	}
+}
+
+export function create(configJson: string, dcProtocol: string): Promise<RtcCreateResult> {
+	return new Promise<RtcCreateResult>((resolve, reject): void => {
+		try {
+			installEmitter()
+			const sid = 'rtc-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
+			const engine = new GworkRtcEngine(sessionId = sid, dcProtocol = dcProtocol)
+			const sdp = engine.create(iceServersJson = configJson)
+			engines.set(sid, engine)
+			resolve({ sessionId: sid, sdp: sdp } as RtcCreateResult)
+		} catch (e) {
+			// 抛错 → P2pSession fail() → 回落中继，业务不受影响。
+			reject(e)
+		}
+	})
+}
+
+export function setAnswer(sessionId: string, sdp: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			const e = engines.get(sessionId)
+			if (e == null) { reject(new Error('no such session')); return }
+			e.setAnswer(sdp = sdp)
+			resolve()
+		} catch (err) {
+			reject(err)
+		}
+	})
+}
+
+export function addCandidate(sessionId: string, candidate: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			const e = engines.get(sessionId)
+			if (e == null) { reject(new Error('no such session')); return }
+			e.addCandidate(candidate = candidate)
+			resolve()
+		} catch (err) {
+			reject(err)
+		}
+	})
+}
+
+export function send(sessionId: string, text: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			const e = engines.get(sessionId)
+			if (e == null) { reject(new Error('no such session')); return }
+			// 返回 false = 通道未开/已关 → 抛错让上层按 undelivered 处理（§5 铁律）。
+			if (!e.send(text = text)) { reject(new Error('datachannel not open')); return }
+			resolve()
+		} catch (err) {
+			reject(err)
+		}
+	})
+}
+
+export function bufferedAmount(sessionId: string): number {
+	const e = engines.get(sessionId)
+	if (e == null) return 0
+	return e.bufferedAmount()
+}
+
+export function close(sessionId: string): void {
+	const e = engines.get(sessionId)
+	if (e == null) return
+	engines.delete(sessionId)
+	e.close()
+}
+
+/** 平台是否具备 WebRTC 能力（设置页诊断；false 时业务层固定走中继）。 */
+export function available(): boolean {
+	return GworkRtcEngine.probe()
+}

@@ -1,0 +1,64 @@
+/**
+ * gwork-rtc 跨端接口：WebRTC PeerConnection + DataChannel（仅 APP 端）。
+ *
+ * ## 为什么需要它
+ * P2P 直连（PROTOCOL-V2-P2P §8.1）在 WEB 端用浏览器原生 RTCPeerConnection；
+ * Android / iOS / 鸿蒙没有可用的 JS WebRTC，必须走原生库。三端各自引入
+ * libwebrtc（Android AAR / iOS WebRTC.framework / 鸿蒙 @ohos/webrtc），
+ * 但对外暴露**完全相同的一组方法**，因此 `gwork-p2p-session` 一份逻辑三端复用。
+ *
+ * ## 会话模型
+ * `create(configJson)` 建会话并返回 **offerer** 的 SDP offer（本项目手机永远是 offerer，
+ * 桌面是 answerer）。之后：
+ *   `setAnswer(sid, sdp)` → `addCandidate(sid, candidate)` → 事件 `open`
+ *   → `send(sid, text)` / `message` 事件 … → `close(sid)`
+ *
+ * ## 事件桥
+ * 原生侧统一回调 `globalThis.__gworkRtcEmit(kind, sessionId, payload)`，
+ * kind ∈ `candidate` / `open` / `message` / `close` / `error`。
+ * 用全局函数而不是插件回调参数，是为了让**三端原生代码完全同形**
+ * （UTS 插件的回调参数形状在三端差异极大，全局函数是最小公共面）。
+ *
+ * ## DataChannel 契约（与桌面 str0m 对齐）
+ * - ordered = true、reliable（与桌面 `write(false, ..)` 语义一致）；
+ * - `protocol` 必须等于传入的 `dcProtocol`（桌面据此拒绝非本协议连接，§3）；
+ * - 单次 `send` 的字符串长度由 TS 侧保证 ≤64KB（分片在 TS 层做，§4）。
+ */
+
+/** create() 的配置。 */
+export type RtcConfig = {
+	/**
+	 * ICE 服务器 JSON 数组（标准 RTCIceServer 形状）：
+	 * `[{"urls":["stun:..."]},{"urls":["turn:..."],"username":"..","credential":".."}]`
+	 */
+	iceServers: string
+	/** DataChannel 的 protocol 字段（契约值 `gwork-v2`）。 */
+	dcProtocol: string
+}
+
+/** create() 的返回值。 */
+export type RtcCreateResult = {
+	/** 会话代号；后续所有方法与事件都按它路由。 */
+	sessionId: string
+	/** offerer 的 SDP offer（已 setLocalDescription）。 */
+	sdp: string
+}
+
+/** 事件 kind 的取值。 */
+export type RtcEventKind = 'candidate' | 'open' | 'message' | 'close' | 'error'
+
+/**
+ * 事件 payload：
+ * - `candidate` → `RTCIceCandidateInit` 形状 `{candidate, sdpMid, sdpMLineIndex}`
+ * - `message`   → DataChannel 收到的字符串
+ * - `error`     → 错误描述字符串
+ * - `open` / `close` → 空
+ */
+export type RtcEventPayload = any
+
+export type Create = (configJson: string, dcProtocol: string) => Promise<RtcCreateResult>
+export type SetAnswer = (sessionId: string, sdp: string) => Promise<void>
+export type AddCandidate = (sessionId: string, candidate: string) => Promise<void>
+export type Send = (sessionId: string, text: string) => Promise<void>
+export type BufferedAmount = (sessionId: string) => number
+export type Close = (sessionId: string) => void

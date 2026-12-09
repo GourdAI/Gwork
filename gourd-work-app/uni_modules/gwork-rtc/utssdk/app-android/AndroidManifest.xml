@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+	<!-- WebRTC 数据通道必需：建连走 UDP/STUN/TURN，缺 INTERNET 权限则一切候选都失败。 -->
+	<uses-permission android:name="android.permission.INTERNET" />
+	<!-- 读取网络状态：libwebrtc 借它判断网络切换（WiFi↔蜂窝）并触发 ICE restart。 -->
+	<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+	<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+	<!-- 允许绑定多播/UDP 收发（部分 ROM 对后台 UDP 有限制）。 -->
+	<uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+	<application>
+	</application>
+</manifest>

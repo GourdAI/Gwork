@@ -1,0 +1,7 @@
+{
+	"dependencies": [
+		"org.webrtc:google-webrtc:1.0.32006"
+	],
+	"minSdkVersion": 21,
+	"abis": ["arm64-v8a", "armeabi-v7a"]
+}

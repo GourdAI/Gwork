@@ -89,7 +89,31 @@ lazy_static = "1"
 uuid.workspace = true
 tokio-tungstenite.workspace = true
 
+# ─── P2P 直连（p2p.rs：手机 ⇄ 桌面 WebRTC DataChannel，后台仅做信令）───────
+#
+# 【选型实证 2026-12】协议文档 §7.1.2 曾记录「str0m 在 windows-gnu 下不可编译」，
+# 该结论**只对默认 feature 成立**（default = ["aws-lc-rs", "examples"]，aws-lc-rs
+# 需要 C 工具链）。实测 `default-features = false` + 纯后端 feature 即可编译：
+#   · rust-crypto 仍强制拉 aws-lc-rs（str0m-rust-crypto → dimpl/rcgen → aws-lc-rs，
+#     feature 是并集语义，下游关不掉），不可用；
+#   · **wincrypto 走 Windows CNG，依赖树里完全没有 aws-lc-rs**（`cargo tree -i
+#     aws-lc-rs` → did not match any packages），实测 cargo check 24.73s 通过。
+# 故 Windows 用 wincrypto（零 C 工具链依赖，CI/云打包友好）。
+# macOS/Linux 走 rust-crypto（那两个平台没有 CNG）。
+#
+# X25519 ECDH（会话密钥协商，§1.1）+ HKDF/HMAC（密钥派生与首帧鉴权）。
+# x25519-dalek 纯 Rust、无 C 依赖。钉 2.0 线是因为 2.x 的 StaticSecret 与
+# workspace 的 rand 0.8 兼容（3.x 要 rand_core 0.9）。
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+hmac = "0.12"
+# STUN 报文编解码（srflx 候选探测，§7.2）。str0m 不 re-export `is::stun`
+# （str0m::net 只导出 io 层类型），故直接依赖；版本锁与 str0m 0.26 的传递依赖
+# 同为 0.12，避免两份 `is` 各编一次。
+is = "0.12"
+
 [target.'cfg(windows)'.dependencies]
+str0m = { version = "0.26", default-features = false, features = ["wincrypto"] }
 # WSL 默认用户探测（Lxss 注册表 DefaultUid → root 特判）
 winreg = "0.52"
 # WebView2 后台内存档位（webview_mem.rs）：锁 0.39 与 wry 0.57 的传递依赖同版，
@@ -99,6 +123,9 @@ webview2-com = "0.39"
 # COM Interface trait（cast 到 ICoreWebView2_19 需要）：锁 0.62 与 wry/webview2-com
 # 的传递依赖同版，跨版本 trait 不互认。
 windows-core = "0.62"
+
+[target.'cfg(not(windows))'.dependencies]
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 
 # server.rs / remote 在 Unix 下用 libc 做进程组管理。libc 虽被 tokio 间接依赖，
 # 但间接依赖不可直接 `use`，必须显式声明，否则 macOS/Linux 编译报 E0433。

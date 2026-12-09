@@ -1,0 +1,11 @@
+{
+	"modelVersion": "5.0.1",
+	"name": "gwork-rtc",
+	"description": "P2P 直连用的 WebRTC 数据通道（@ohos/webrtc 移植）",
+	"version": "1.0.0",
+	"author": "",
+	"license": "",
+	"dependencies": {
+		"@ohos/webrtc": "^1.0.0"
+	}
+}

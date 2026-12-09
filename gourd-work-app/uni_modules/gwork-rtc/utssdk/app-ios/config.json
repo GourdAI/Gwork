@@ -1,0 +1,4 @@
+{
+	"frameworks": ["WebRTC.framework"],
+	"deploymentTarget": "13.0"
+}

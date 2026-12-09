@@ -142,12 +142,16 @@
 	})
 
 	// 遮罩类：animOn 淡入；closing 期尺寸归零（透明化动画照走，但不再拦截主页面点击）
+	// 【2026-12-09 用户报障「点输入框后模型选择/侧栏、所有点击全部无反应」】
+	// 真因：遮罩是 position:fixed 满视口 + z-index:90 的节点，v-show 只看 drawerMounted。
+	// 只要 mounted=true 而 drawerClosing=false，它就以 opacity:0 铺满全屏——画面上完全看不出来，
+	// 却吞掉每一个点击（模型 chip、侧栏、头部按钮全失灵），正是用户描述的「只有输入框能用」。
+	// 旧实现只在 closeDrawer() 里翻 drawerClosing，openDrawer() 走 mounted=true 分支时会把它清回 false，
+	// 于是「打开过抽屉但没走完关闭」就永久停在透明全屏吞点击态。
+	// 现在把「是否拦截点击」改成由 drawerAnimOn 单一决定：只有真正在展开态才铺满，其余一律尺寸归零。
 	const drawerMaskClass: ComputedRef<string> = computed<string>((): string => {
-		let cls: string = drawerAnimOn.value ? 'home__drawer-mask--on' : ''
-		if (drawerClosing.value) {
-			cls = cls.length > 0 ? cls + ' home__drawer-mask--off' : 'home__drawer-mask--off'
-		}
-		return cls
+		if (!drawerAnimOn.value) return 'home__drawer-mask--off'
+		return drawerClosing.value ? 'home__drawer-mask--on home__drawer-mask--off' : 'home__drawer-mask--on'
 	})
 
 	function openDrawer(): void {

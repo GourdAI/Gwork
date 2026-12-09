@@ -794,8 +794,15 @@
       state.installedIndex = idx;
       state.cliKindIndex = kinds;
     } catch (_) {
+      /* ⚠ 只清 installedIndex，**绝不顺带清 cliKindIndex**（2026-12-09 codereview P2）：
+       * cliKindIndex 决定 isCliItem()，是「这条走 CLI 扫码管线还是 MCP 安装管线」的
+       * 唯一分流依据，与「是否已安装」完全无关。旧实现在这里把它一起清空，于是
+       * /mcp/servers 一次抖动（内核重启/网络抖动/与 load() 并发）就让 CLI 卡片
+       * isCliItem() 变 false → install() 走 MCP 管线 → 后端 400「该连接器是厂商
+       * 官方 CLI 形态，请通过连接按钮扫码授权」→ 用户点的明明就是连接按钮，
+       * 却看到「完全无法安装」。形态判据只在 /mcp/cli/list 成功时刷新，
+       * 那条请求的失败本就有独立的静默降级分支。 */
       state.installedIndex = {};
-      state.cliKindIndex = {};
     }
   }
 
@@ -1214,6 +1221,20 @@
     return true;
   }
 
+  /** 只换 iframe 的 src（URL 变了但窗已开着）。**绝不重建 innerHTML**：
+   *  重建会销毁 #mcpCliQrFrame，用户正在扫的二维码当场作废。
+   *  节点不在（窗已被换成失败态/详情页）时静默跳过。 */
+  function updateCliQrFrameUrl(url) {
+    var frame = document.getElementById('mcpCliQrFrame');
+    if (!frame) return false;
+    if (!isHttpsUrl(url)) return false;
+    if (frame.getAttribute('src') === url) return true;
+    frame.setAttribute('src', url);
+    var ext = document.querySelector('.mcp-auth-cli-open-ext a');
+    if (ext) ext.setAttribute('href', url);
+    return true;
+  }
+
   /** 更新弹框里的阶段文案（不改 iframe，避免重新加载打断扫码）。 */
   function setCliPhaseText(text) {
     var el = document.getElementById('mcpCliPhase');
@@ -1426,10 +1447,24 @@
          * 扫码窗或失败态）就返回 false，什么都不写。 */
         updateCliProgressModal(id, st, ticks);
         if (url && url !== opened) {
+          /* ⚠ 扫码窗已开时**绝不能**再调 showCliQrModal：它会整块重写 modal.innerHTML，
+           * 把 #mcpCliQrFrame 这个 iframe 销毁重建 —— 用户正在扫的二维码直接作废。
+           *
+           * 内核 `set_auth_url` 明确「记录**最新**一个」且 `absorb_line` 对**每一行**
+           * CLI 输出都尝试抓 URL，所以厂商 CLI 在等扫码期间只要再打印一行含白名单
+           * URL 的提示（重复打 scode / 刷新提示 / JSON 里带链接），URL 就会变。
+           * 旧实现在这里 `showCliQrModal(...)` → iframe 每变一次就重载一次，
+           * 表现就是「二维码一直闪、扫了没反应、反复要重扫」。
+           *
+           * 现在：首次抓到的 URL 正常开窗；之后 URL 变了只**原地改 iframe 的 src**，
+           * 窗体骨架 / 步骤条 / 日志 / 耗时全部保留，不打断流程。 */
+          var firstTime = !opened;
           opened = url;
-          // 只在首次（或内核换了新 URL）时重画 iframe：反复重建会打断正在进行的
-          // 扫码。企微实测 scode 在整个会话里只打印一次，所以正常只画一次。
-          modalShown = showCliQrModal(id, url, st && st.message) || modalShown;
+          if (!modalShown || firstTime) {
+            modalShown = showCliQrModal(id, url, st && st.message) || modalShown;
+          } else {
+            updateCliQrFrameUrl(url);
+          }
         } else if (modalShown) {
           // 进度窗与扫码窗共用 #mcpCliPhase 这个节点：装包/授权/校验各阶段
           // 内核都会给出 message，这里实时刷新，用户不会以为「点了没反应」。
@@ -2171,11 +2206,22 @@
   window.addEventListener('i18n:localeChanged', function () {
     if (state.root) render();
     /* 弹窗已提升为持久节点，render() 不再重建它 —— 语言切换后若弹窗正开着，
-     * 里面的名称/描述/readme 会停留在旧语言。用 detailCache 就地重绘（不重发请求）。 */
+     * 里面的名称/描述/readme 会停留在旧语言。用 detailCache 就地重绘（不重发请求）。
+     *
+     * ⚠ **CLI 弹框在途时必须整段跳过**（2026-12-09 codereview P2）：进度窗/扫码窗/
+     * 失败窗同样是 display='flex' + data-current=<id>，无条件 showDetail(id) 会
+     * ① 把 #mcpCliQrFrame 销毁 → 用户正在扫的二维码当场作废；
+     * ② 把弹框换成详情页，而 state.cliAuthId 仍留着 → 详情页的 × 是 data-close，
+     *    只关窗**不发 cancel**，内核的 npm/等扫码进程继续跑并持有 profile 锁。
+     * CLI 窗里的文案本来就是内核实时给的 message，下一轮轮询会覆盖成新语言，
+     * 这里不重绘没有任何语言滞留问题。 */
+    if (state.cliAuthId) return;
     var modal = document.getElementById('mcpMarketDetail');
-    if (modal && modal.style.display === 'flex') {
-      var id = modal.getAttribute('data-current');
-      if (id) showDetail(id);
-    }
+    if (!modal || modal.style.display !== 'flex') return;
+    /* 失败态/进度态残留的 CLI 骨架（含 #mcpCliSteps）同样不能换成详情页：
+     * 它们不是详情页，重绘会丢掉错误原因与重试入口。 */
+    if (modal.querySelector('#mcpCliSteps, #mcpCliQrFrame')) return;
+    var id = modal.getAttribute('data-current');
+    if (id) showDetail(id);
   });
 })();

@@ -624,12 +624,29 @@ impl ReActAgent {
         // Append to the existing system message (callers always build one) or
         // create it when a caller handed us history without one. Mutating in
         // place keeps message count, role order and replay byte-identical.
-        let sys_text = messages
+        let raw_sys_text = messages
             .first()
             .filter(|m| m.role == Role::System)
             .map(|m| m.content_text())
             .unwrap_or_default();
-        let sys_text = format!("{}{}", sys_text, visibility_note);
+        // 【2026-12-09】回复语言尾锚点必须拼在 tool roster **之后**：server 会在
+        // base prompt 后面继续拼 skills 摘要 / 记忆预览 / 代理花名册，这里再拼 tool
+        // roster，锚点只有落在最后才是真正的近因位置（长会话英文语料稀释首行指令的
+        // 修复，见 `prompt::reply_language_anchor`）。与首行同源，不会两处不一致。
+        //
+        // 【code review P0】必须**先剥再拼**：`ReActResult.messages` 会被序列化进
+        // `SuspensionPoint.messages_json`，恢复时原样喂回本函数，而 resume 分支跳过
+        // `insert(0, system)` —— 不剥的话每恢复一次附录（tool roster + 尾锚点）整体
+        // 翻倍一次，实测 643 → 1305 字符。剥掉后重新拼，而不是「有就跳过」，是为了让
+        // locale 与工具集反映**当前**状态：用户完全可能在悬挂期间改过它们。
+        let base_sys_text = crate::react::prompt::strip_recency_appendix(&raw_sys_text);
+        let sys_text = format!(
+            "{}{}{}{}",
+            base_sys_text,
+            crate::react::prompt::RECENCY_APPENDIX_SENTINEL,
+            visibility_note,
+            crate::react::prompt::reply_language_anchor(&config.settings)
+        );
         if messages.first().is_some_and(|m| m.role == Role::System) {
             messages[0] = ChatMessage::system(sys_text);
         } else {
@@ -8292,6 +8309,302 @@ mod tests {
             .iter()
             .any(|m| m.tool_call_id.as_deref() == Some("ct-b")));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    // ─── 回复语言双锚点（2026-12-09）───────────────────────────────────────
+    //
+    // 长会话英文漂移的修复要靠「首行 + 末尾」两个锚点，而末尾锚点必须在
+    // `run_inner` 拼完 tool roster 之后才成立。纯函数测试无法证明它真的上了
+    // wire —— `reply_language_anchor` 写对了但调用点没接上，所有单元测试照样全绿。
+    // 所以这里驱动**真实的 loop**，抓取 mock provider 实际收到的请求体断言。
+
+    /// 抓取真实上 wire 的请求体，返回其中 system message 的全文。
+    async fn capture_system_message_on_wire(locale: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 16384];
+                    for _ in 0..32 {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(300),
+                            sock.read(&mut buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => req.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    let _ = seen_tx.send(req.clone());
+                    let body = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Connection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let mut config = corruption_itest_config(port, "lang-anchor", 2);
+        config.settings.general.locale = locale.into();
+        let registry = std::sync::Arc::new(crate::tools::ToolRegistry::default_registry());
+        let agent = ReActAgent::new(registry);
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // 走**真实**的提示词拼装链，而不是塞一个假的 system 进去：只有这样
+        // 才能证明尾锚点确实落在 skills/记忆/花名册/tool roster **之后**。
+        let system = crate::react::prompt::build_system_prompt(
+            &config.settings,
+            "/ws",
+            crate::react::prompt::ask_user_visible(&config.settings.permission),
+        );
+        let history = vec![ChatMessage::system(system), ChatMessage::user("go")];
+        let collector = tokio::spawn(async move { while frame_rx.recv().await.is_some() {} });
+        let _ = agent.run(&config, history, frame_tx, cancel).await;
+        let _ = collector.await;
+
+        let raw = seen_rx
+            .recv()
+            .await
+            .expect("the loop must have sent at least one request");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        // 剥掉 HTTP 头，只留 JSON body。
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or(&text).to_string();
+        let v: serde_json::Value = serde_json::from_str(body.trim())
+            .unwrap_or_else(|e| panic!("request body must be JSON, got {e}: {body}"));
+        v["messages"][0]["content"]
+            .as_str()
+            .expect("first message must be the system message")
+            .to_string()
+    }
+
+    /// 整条上 wire 的 system message 必须恰好携带 **2** 条回复语言指令：
+    /// 首行一句（首因）+ 末尾一段（近因），且末尾那段在最后。
+    #[tokio::test]
+    async fn wire_system_message_carries_exactly_two_reply_language_anchors() {
+        let sys = capture_system_message_on_wire("zh-CN").await;
+        assert_eq!(
+            sys.matches("Reply to the user in ").count(),
+            2,
+            "the model must receive exactly two reply-language directives \
+             (head + tail); got {} in: {sys}",
+            sys.matches("Reply to the user in ").count()
+        );
+        assert!(
+            sys.contains("Reply to the user in Simplified Chinese."),
+            "both anchors must name Simplified Chinese: {sys}"
+        );
+        // 关键：尾锚点必须在 tool roster 之后 —— 否则它就不是近因位置。
+        let tail_at = sys
+            .rfind("## Reply Language")
+            .expect("tail anchor section must be present");
+        let roster_at = sys
+            .find("Available tools")
+            .expect("tool roster must be present on the wire");
+        assert!(
+            tail_at > roster_at,
+            "the tail anchor must come AFTER the tool roster (recency position); \
+             tail_at={tail_at} roster_at={roster_at}"
+        );
+        // 末尾 400 字符内必须还能看到它：证明没有被后续拼接挤出近因窗口。
+        assert!(
+            sys.len() - tail_at < 400,
+            "tail anchor drifted {} chars from the end of the system message: {sys}",
+            sys.len() - tail_at
+        );
+    }
+
+    /// 双锚点必须随 locale 变化，且两处同值（不允许首行中文、尾锚点回退英文）。
+    #[tokio::test]
+    async fn wire_anchors_follow_the_locale_and_agree_with_each_other() {
+        for (locale, lang) in [
+            ("zh-CN", "Simplified Chinese"),
+            ("zh-TW", "Traditional Chinese"),
+            ("ja", "Japanese"),
+            ("en", "English"),
+        ] {
+            let sys = capture_system_message_on_wire(locale).await;
+            assert_eq!(
+                sys.matches(&format!("Reply to the user in {lang}.")).count(),
+                2,
+                "both anchors must name {lang} for locale {locale}: {sys}"
+            );
+            // 不得出现任何其它语言名（防止首尾不一致）。
+            for other in ["Simplified Chinese", "Traditional Chinese", "Japanese", "English"] {
+                if other != lang {
+                    assert!(
+                        !sys.contains(&format!("Reply to the user in {other}.")),
+                        "locale {locale} leaked a conflicting directive for {other}: {sys}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 【code review P0 回归】悬挂 → 恢复后，上 wire 的 system message 必须**仍然**
+    /// 恰好携带 2 条回复语言指令、1 份 tool roster、1 个附录哨兵。
+    ///
+    /// 上一版只覆盖首轮，所以「每恢复一次附录整体翻倍」能在全套测试全绿的情况下溜过去
+    /// （实测 643 → 1305 字符）。这里真实走「ask_user 挂起 → 把 `result.messages` 原样
+    /// 喂回 run_inner」，正是 server resume 的形状，并且**连恢复两次**——单次恢复绿了
+    /// 也挡不住 N 次累积。
+    #[tokio::test]
+    async fn resume_after_suspension_does_not_duplicate_the_recency_appendix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 起一个 mock provider：第一次回复发 ask_user 工具调用（触发挂起），
+        // 之后每次都回纯文本（让恢复后的 run 走到下一次模型请求）。
+        let port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let ask = format!(
+                "{SSE_HDR}{}{SSE_FINISH_TOOLS}{SSE_DONE}",
+                sse_tool_call(
+                    0,
+                    "ask-probe",
+                    "ask_user",
+                    &serde_json::json!({"questions":[{"header":"选哪个？","options":[{"label":"A"}]}]})
+                )
+            );
+            tokio::spawn(async move {
+                let mut served = 0u32;
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 16384];
+                    for _ in 0..32 {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(300),
+                            sock.read(&mut buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => req.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    let body = if served == 0 {
+                        ask.clone()
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        .to_string()
+                    };
+                    served += 1;
+                    let _ = req;
+                    let _ = sock
+                        .write_all(
+                            concat!(
+                                "HTTP/1.1 200 OK\r\n",
+                                "Content-Type: text/event-stream\r\n",
+                                "Connection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            port
+        };
+
+        let mut config = corruption_itest_config(port, "resume-anchor", 4);
+        config.settings.general.locale = "zh-CN".into();
+        let registry = std::sync::Arc::new(crate::tools::ToolRegistry::default_registry());
+        let agent = ReActAgent::new(registry);
+
+        // 走**真实**的提示词拼装链（首行锚点来自 build_system_prompt），
+        // 而不是塞字面量 "sys" —— 否则挂起态里根本没有首行锚点，断言 2 条就是错的。
+        let system = crate::react::prompt::build_system_prompt(
+            &config.settings,
+            "/ws",
+            crate::react::prompt::ask_user_visible(&config.settings.permission),
+        );
+        let history = vec![ChatMessage::system(system), ChatMessage::user("do the work")];
+
+        // ── 阶段 1：首轮，模型发 ask_user → 挂起 ──
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let collector = tokio::spawn(async move { while frame_rx.recv().await.is_some() {} });
+        let result = agent.run(&config, history, frame_tx, cancel).await;
+        let _ = collector.await;
+
+        let sys1 = result
+            .messages
+            .iter()
+            .find(|m| m.role == Role::System)
+            .map(|m| m.content_text())
+            .unwrap_or_default();
+        assert_eq!(
+            sys1.matches("Reply to the user in ").count(),
+            2,
+            "premise: a suspended history carries head + tail = 2 directives: {sys1}"
+        );
+
+        // ── 阶段 2/3：模拟 server resume，把 result.messages 原样喂回，连恢复两次 ──
+        let mut resumed = result.messages.clone();
+        for round in 1..=2u32 {
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let collector = tokio::spawn(async move { while frame_rx.recv().await.is_some() {} });
+            let next = agent.run(&config, resumed.clone(), frame_tx, cancel).await;
+            let _ = collector.await;
+            let sys_n = next
+                .messages
+                .iter()
+                .find(|m| m.role == Role::System)
+                .map(|m| m.content_text())
+                .unwrap_or_default();
+
+            assert_eq!(
+                sys_n.matches("## Reply Language").count(),
+                1,
+                "resume #{round} must not duplicate the tail anchor: {sys_n}"
+            );
+            assert_eq!(
+                sys_n.matches("## Available tools").count(),
+                1,
+                "resume #{round} must not duplicate the tool roster: {sys_n}"
+            );
+            assert_eq!(
+                sys_n.matches("Reply to the user in ").count(),
+                2,
+                "resume #{round}: head + tail = exactly two directives, same as a fresh run: {sys_n}"
+            );
+            assert_eq!(
+                sys_n.matches(crate::react::prompt::RECENCY_APPENDIX_SENTINEL.trim()).count(),
+                1,
+                "resume #{round}: the appendix sentinel must appear exactly once: {sys_n}"
+            );
+            let tail_at = sys_n.rfind("## Reply Language").unwrap();
+            assert!(
+                sys_n.len() - tail_at < 400,
+                "resume #{round}: the tail anchor must stay in the recency window: {sys_n}"
+            );
+            // 附录之外的内容必须与首轮逐字节一致：剥附录不得改写别人的正文。
+            assert!(
+                sys_n.starts_with(crate::react::prompt::strip_recency_appendix(&sys1)),
+                "resume #{round}: stripping the appendix must not rewrite the base prompt: {sys_n}"
+            );
+            resumed = next.messages;
+        }
     }
 }
 

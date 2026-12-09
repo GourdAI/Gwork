@@ -217,6 +217,10 @@ pub(crate) enum Incoming {
     Req(ReqEnvelope),
     Ping,
     Pong,
+    /// v2：P2P 信令（`p2p_hello`/`p2p_offer`/`p2p_candidate`）。
+    /// v1 客户端永远不会收到这些（后台不会转发给 v1 移动端），v1 设备端
+    /// 也不会解析出这个变体 —— 后向兼容零影响。
+    Signal(crate::p2p::SignalIn),
     Other,
 }
 
@@ -232,6 +236,13 @@ pub(crate) fn parse_incoming(text: &str) -> Incoming {
         },
         Some("ping") => Incoming::Ping,
         Some("pong") => Incoming::Pong,
+        // v2 P2P 信令（PROTOCOL-V2-P2P §2）。peerId 缺失的畸形信令直接丢弃。
+        Some("p2p_hello") | Some("p2p_offer") | Some("p2p_candidate") => {
+            match serde_json::from_value::<crate::p2p::SignalIn>(v) {
+                Ok(s) if !s.peer_id.is_empty() => Incoming::Signal(s),
+                _ => Incoming::Other,
+            }
+        }
         _ => Incoming::Other,
     }
 }
@@ -652,6 +663,83 @@ fn kernel_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+// ─── 出站扇出表（v2 P2P 改造，§7.4）──────────────────────────────────────────
+
+/// 传输无关的出站 sink 注册表：内核 gate 帧 / 列表提示 / req 响应都经它**扇出**
+/// 给当前所有可用传输，而不是绑死「这条后台连接」。
+///
+/// **Why this exists（v2 结构性改动）**：v1 的语义是「后台连接＝唯一传输」，所以
+/// `GateSubs::ensure` 只吃一个 `out_tx`，一条 gate 订阅把帧写给「该设备的所有
+/// 手机」（后台负责广播）。P2P 引入后同一时刻存在**多条并行传输**——后台中继
+/// （兜底）+ 每台手机一条 DataChannel——必须改成按 peer 扇出：每个 sink 各收一份。
+///
+/// 语义不变的部分：一条 gate 订阅对应一个 sessionId，重复 ensure 幂等；
+/// 订阅任务持有 sink 表的 `Arc` 克隆，因此**sink 的增减不影响已建订阅**
+/// （手机重连/P2P 升级后新 sink 自动拿到后续帧，无需重建订阅）。
+///
+/// 发送失败的 sink 会被就地剔除（对端已死），全部剔除后 `send_all` 返回 false，
+/// 调用方据此结束订阅任务——与 v1「写失败即 return」同口径。
+#[derive(Clone, Default)]
+pub(crate) struct PeerSinks {
+    inner: Arc<Mutex<Vec<Sink>>>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// 一条出站通道。`id` 由 `PeerSinks::add` 分配，用于 `remove` 精确摘除
+/// （P2P peer 断开时只摘自己，不会误伤中继 sink）。
+pub(crate) struct Sink {
+    id: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+/// `PeerSinks::add` 返回的句柄；Drop 时不自动摘除（摘除是显式的，见 `remove`），
+/// 因为 sink 的生命周期由「写任务退出 / peer 断开」决定，不由句柄作用域决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SinkId(u64);
+
+impl PeerSinks {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册一条出站通道。
+    pub(crate) fn add(&self, tx: tokio::sync::mpsc::UnboundedSender<String>) -> SinkId {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.push(Sink { id, tx });
+        }
+        SinkId(id)
+    }
+
+    /// 精确摘除一条通道（幂等：已被剔除则无事发生）。
+    pub(crate) fn remove(&self, id: SinkId) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.retain(|s| s.id != id.0);
+        }
+    }
+
+    /// 当前存活通道数（单测断言用）。
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// 把一条文本扇出给所有存活通道。
+    ///
+    /// 返回 `false` 表示**已无任何存活通道**（调用方应结束自己的循环）。
+    /// 单条 sink 写失败只剔除它自己，不影响其余通道 —— 这正是 P2P 降级时
+    /// 「中继 sink 仍在、DataChannel sink 已死」必须成立的行为。
+    pub(crate) fn send_all(&self, text: &str) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        g.retain(|s| s.tx.send(text.to_string()).is_ok());
+        !g.is_empty()
+    }
+}
+
 // ─── gate 订阅表（§2.3）──────────────────────────────────────────────────────
 
 /// 每条后台连接一份订阅表；连接结束（重连/登出）整表 abort ——
@@ -671,7 +759,7 @@ impl GateSubs {
         session_id: &str,
         kernel_origin: &str,
         auth: &Option<(String, String)>,
-        out: &tokio::sync::mpsc::UnboundedSender<String>,
+        sinks: &PeerSinks,
         cancel: &CancellationToken,
     ) {
         if !valid_session_id(session_id) {
@@ -690,10 +778,10 @@ impl GateSubs {
         );
         let sid = session_id.to_string();
         let auth = auth.clone();
-        let out = out.clone();
+        let sinks = sinks.clone();
         let cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            gate_subscription(url, sid, auth, out, cancel).await;
+            gate_subscription(url, sid, auth, sinks, cancel).await;
         });
         self.map.insert(session_id.to_string(), handle);
     }
@@ -718,7 +806,7 @@ async fn gate_subscription(
     url: String,
     session_id: String,
     auth: Option<(String, String)>,
-    out: tokio::sync::mpsc::UnboundedSender<String>,
+    sinks: PeerSinks,
     cancel: CancellationToken,
 ) {
     let transport = gourd_work_core::channels::transport::TungsteniteWs;
@@ -802,8 +890,8 @@ async fn gate_subscription(
                         Some("done") | Some("error")
                     );
                     let envelope = frame_envelope(&session_id, payload);
-                    if out.send(envelope.to_string()).is_err() {
-                        return; // 后台连接已死，写任务已退出
+                    if !sinks.send_all(&envelope.to_string()) {
+                        return; // 已无任何存活 sink（后台连接死且无 P2P peer）
                     }
                     if is_terminal_frame {
                         // §2.3：done/error 后保留 60s（迟续帧），再关。
@@ -883,7 +971,7 @@ impl gourd_work_core::channels::transport::WsSource for CoreSource {
 async fn list_hint_subscription(
     kernel_origin: &str,
     auth: &Option<(String, String)>,
-    out: tokio::sync::mpsc::UnboundedSender<String>,
+    sinks: PeerSinks,
     cancel: CancellationToken,
 ) {
     let url = format!(
@@ -942,8 +1030,8 @@ async fn list_hint_subscription(
                         continue; // filer_change 等：移动端无消费者
                     }
                     let envelope = list_hint_envelope(&payload);
-                    if out.send(envelope.to_string()).is_err() {
-                        return; // 后台连接已死，写任务已退出
+                    if !sinks.send_all(&envelope.to_string()) {
+                        return; // 已无任何存活 sink
                     }
                 }
                 Some(Ok(WsMsg::Close)) | None => break,
@@ -968,6 +1056,134 @@ enum LinkError {
     Terminal(String),
 }
 
+/// 传输无关的会话处理器（v2 §7.4）。
+///
+/// v1 把「解析信封 → 转发内核 → 回 res」写死在 `serve_connection` 的 WS 读循环里，
+/// 因此只有「后台中继」一种传输能用。P2P 引入后，同一套业务逻辑必须同时服务
+/// **后台 WS** 与 **每台手机一条 WebRTC DataChannel**，所以把它抽出来：
+/// - 入站：一条已解封的文本（v1 信封原文），来自哪种传输调用方不关心；
+/// - 出站：`reply` 是**该条传输自己的**发送端 —— `res` 必须只回到发请求的那台手机，
+///   绝不能扇出（扇出只用于 gate 帧/列表提示，见 `PeerSinks`）。
+///
+/// 安全红线不变：`forward_to_kernel` 内部仍强制 `ALLOWED_PATHS` / `ROOT_SCOPED_PATHS`
+/// / `root_scope_allowed`，P2P 的 req 与中继的 req 走**完全相同**的校验函数。
+pub(crate) struct PeerSession {
+    client: reqwest::Client,
+    kernel_origin: String,
+    kernel_auth: Option<(String, String)>,
+    subs: Arc<Mutex<GateSubs>>,
+    sinks: PeerSinks,
+    cancel: CancellationToken,
+    /// v2：P2P 信令入口。`None` 表示本次会话未启用 P2P（降级为纯中继）。
+    p2p: std::sync::OnceLock<Arc<crate::p2p_session::P2pHub>>,
+}
+
+impl PeerSession {
+    pub(crate) fn new(
+        kernel_origin: &str,
+        kernel_auth: &Option<(String, String)>,
+        client: &reqwest::Client,
+        sinks: PeerSinks,
+        cancel: &CancellationToken,
+    ) -> Self {
+        Self {
+            client: client.clone(),
+            kernel_origin: kernel_origin.to_string(),
+            kernel_auth: kernel_auth.clone(),
+            subs: Arc::new(Mutex::new(GateSubs::new())),
+            sinks,
+            cancel: cancel.clone(),
+            p2p: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// 挂上 P2P 子系统（幂等；只生效一次，避免两条后台连接各建一套 peer 表）。
+    pub(crate) fn attach_p2p(&self, hub: Arc<crate::p2p_session::P2pHub>) {
+        let _ = self.p2p.set(hub);
+    }
+
+    /// 出站扇出表（P2P peer 注册/摘除自己的 sink 用）。
+    pub(crate) fn sinks(&self) -> &PeerSinks {
+        &self.sinks
+    }
+
+    /// 处理一条入站业务信封。`reply` 是**本条传输**的发送端（res 只回给它）。
+    ///
+    /// `ping`/`pong`/未知 type 在此统一处理，因此中继与 P2P 的心跳口径一致。
+    pub(crate) fn dispatch(
+        &self,
+        text: &str,
+        reply: &tokio::sync::mpsc::UnboundedSender<String>,
+    ) {
+        match parse_incoming(text) {
+            Incoming::Ping => {
+                let _ = reply.send(r#"{"type":"pong"}"#.to_string());
+            }
+            Incoming::Pong | Incoming::Other => {}
+            Incoming::Signal(sig) => {
+                // v2：P2P 信令交给 P2P 子系统。业务帧不经过这里——
+                // 鉴权通过后 peer 的 DataChannel 直接调 dispatch。
+                if let Some(hub) = self.p2p.get() {
+                    let hub = hub.clone();
+                    let out = reply.clone();
+                    tokio::spawn(async move {
+                        hub.on_signal(crate::p2p_session::Signal {
+                            envelope: sig,
+                            out,
+                        })
+                        .await;
+                    });
+                }
+                // 未挂 P2P（hub 为 None）：静默丢弃。手机侧靠 15s 超时回落中继。
+            }
+            Incoming::Req(req) => {
+                let client = self.client.clone();
+                let origin = self.kernel_origin.clone();
+                let kauth = self.kernel_auth.clone();
+                let out = reply.clone();
+                // gate 订阅的帧要扇出给**所有**传输，所以传 sinks；
+                // 而 res 只回到发起请求的这条传输（下面用 out 单播）。
+                let sinks = self.sinks.clone();
+                let subs = self.subs.clone();
+                let cancel2 = self.cancel.clone();
+                tokio::spawn(async move {
+                    let is_input = req.path == "/web/chat/input";
+                    // 请求自带 sessionId（续聊 POST body / 会话级
+                    // GET query）：先确保订阅，内核开始跑时帧才
+                    // 不会漏（§2.3）。GET replay 也 ensure——移动端
+                    // 打开他端运行中的会话全靠这条路径建 gate 订阅
+                    // （ensure 幂等，重复 GET 不会叠连接）。
+                    let sid = session_from_req_body(&req)
+                        .or_else(|| query_session_of(&req.query));
+                    if let Some(sid) = sid {
+                        if let Ok(mut g) = subs.lock() {
+                            g.ensure(&sid, &origin, &kauth, &sinks, &cancel2);
+                        }
+                    }
+                    let res = forward_to_kernel(&client, &origin, &kauth, &req).await;
+                    // 新任务：input 成功响应的 data.sessionId
+                    // 才是权威 id（请求可能没带）。
+                    if is_input && res.status == 200 {
+                        if let Some(sid) = input_session_from_res(&res.body) {
+                            if let Ok(mut g) = subs.lock() {
+                                g.ensure(&sid, &origin, &kauth, &sinks, &cancel2);
+                            }
+                        }
+                    }
+                    let _ = out.send(serde_json::to_string(&res).unwrap_or_default());
+                });
+            }
+        }
+    }
+
+    /// 连接结束：整表 abort（重连后移动端靠 replay 补帧，§2.3）。
+    fn shutdown(&self) {
+        if let Ok(mut g) = self.subs.lock() {
+            g.abort_all();
+        }
+    }
+}
+
 /// 一次连接从建立到断开的完整服务。返回 Err 交给外层退避。
 ///
 /// 并发模型：
@@ -981,7 +1197,9 @@ async fn serve_connection(
     kernel_origin: &str,
     kernel_auth: &Option<(String, String)>,
     client: &reqwest::Client,
+    sinks: &PeerSinks,
     cancel: &CancellationToken,
+    p2p_hub: Option<&Arc<crate::p2p_session::P2pHub>>,
 ) -> Result<(), LinkError> {
     let WsPair { mut sink, mut source } = pair;
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1003,15 +1221,23 @@ async fn serve_connection(
         let _ = sink.send(WsMsg::Close).await;
     });
 
-    let subs = Arc::new(Mutex::new(GateSubs::new()));
+    // 本条后台连接在扇出表里注册为一个 sink：gate 帧与列表提示经它下发。
+    // P2P peer 各自再注册自己的 sink，两类传输并行存在。
+    let relay_sink = sinks.add(out_tx.clone());
+    let session = Arc::new(PeerSession::new(kernel_origin, kernel_auth, client, sinks.clone(), cancel));
+    // v2：把 P2P 子系统挂到本次会话上（OnceLock 幂等：后台重连后复用同一套 hub，
+    // 因此已建立的直连不会被后台 WS 重连掀掉）。
+    if let Some(hub) = p2p_hub {
+        session.attach_p2p(hub.clone());
+    }
     // §3.5：会话无关通道——列表变更提示（新建/改名/删除/项目注册表）下发移动端，
     // 手机侧栏据此重拉。随本条后台连接存活，断开由 cancel 收尾。
     let hint_cancel = cancel.clone();
-    let hint_out = out_tx.clone();
+    let hint_sinks = sinks.clone();
     let hint_origin = kernel_origin.to_string();
     let hint_auth = kernel_auth.clone();
     let hint_task = tokio::spawn(async move {
-        list_hint_subscription(&hint_origin, &hint_auth, hint_out, hint_cancel).await;
+        list_hint_subscription(&hint_origin, &hint_auth, hint_sinks, hint_cancel).await;
     });
     let mut ping_tick = tokio::time::interval(PING_INTERVAL);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1032,46 +1258,9 @@ async fn serve_connection(
                 match msg {
                     Some(Ok(WsMsg::Text(text))) => {
                         last_frame = tokio::time::Instant::now();
-                        match parse_incoming(&text) {
-                            Incoming::Ping => {
-                                let _ = out_tx.send(r#"{"type":"pong"}"#.to_string());
-                            }
-                            Incoming::Pong | Incoming::Other => {}
-                            Incoming::Req(req) => {
-                                let client = client.clone();
-                                let origin = kernel_origin.to_string();
-                                let kauth = kernel_auth.clone();
-                                let out = out_tx.clone();
-                                let subs = subs.clone();
-                                let cancel2 = cancel.clone();
-                                tokio::spawn(async move {
-                                    let is_input = req.path == "/web/chat/input";
-                                    // 请求自带 sessionId（续聊 POST body / 会话级
-                                    // GET query）：先确保订阅，内核开始跑时帧才
-                                    // 不会漏（§2.3）。GET replay 也 ensure——移动端
-                                    // 打开他端运行中的会话全靠这条路径建 gate 订阅
-                                    // （ensure 幂等，重复 GET 不会叠连接）。
-                                    let sid = session_from_req_body(&req)
-                                        .or_else(|| query_session_of(&req.query));
-                                    if let Some(sid) = sid {
-                                        if let Ok(mut g) = subs.lock() {
-                                            g.ensure(&sid, &origin, &kauth, &out, &cancel2);
-                                        }
-                                    }
-                                    let res = forward_to_kernel(&client, &origin, &kauth, &req).await;
-                                    // 新任务：input 成功响应的 data.sessionId
-                                    // 才是权威 id（请求可能没带）。
-                                    if is_input && res.status == 200 {
-                                        if let Some(sid) = input_session_from_res(&res.body) {
-                                            if let Ok(mut g) = subs.lock() {
-                                                g.ensure(&sid, &origin, &kauth, &out, &cancel2);
-                                            }
-                                        }
-                                    }
-                                    let _ = out.send(serde_json::to_string(&res).unwrap_or_default());
-                                });
-                            }
-                        }
+                        // v2：入站业务信封交给传输无关的 PeerSession 处理，
+                        // 与 P2P DataChannel 上的同一批信封走同一条代码路径。
+                        session.dispatch(&text, &out_tx);
                     }
                     Some(Ok(WsMsg::Close)) | None => {
                         break Err(LinkError::Transient("backend closed connection".into()));
@@ -1082,11 +1271,10 @@ async fn serve_connection(
             }
         }
     };
-    // 连接结束：整表 abort（重连后移动端靠 replay 补帧，§2.3）。
+    // 连接结束：整表 abort（重连后移动端靠 replay 补帧，§2.3），并摘掉本连接的 sink。
     hint_task.abort();
-    if let Ok(mut g) = subs.lock() {
-        g.abort_all();
-    }
+    session.shutdown();
+    sinks.remove(relay_sink);
     writer.abort();
     result
 }
@@ -1190,6 +1378,43 @@ async fn link_loop(
     let client = kernel_client();
     let transport = gourd_work_core::channels::transport::TungsteniteWs;
     let mut backoff = Backoff::new(BACKOFF_BASE, BACKOFF_MAX);
+    // v2：跨后台重连**共享**的出站扇出表。P2P peer 的 sink 挂在这张表上，
+    // 因此后台 WS 重连不会把已建立的 P2P 直连一起掀掉（反过来，P2P 断开也
+    // 只摘自己的 sink，中继不受影响）。连接结束由各自 owner 负责 remove。
+    let sinks = PeerSinks::new();
+    // v2：P2P 子系统跨后台重连**共享**。已建立的直连在后台 WS 重连期间继续可用
+    // （它们不依赖后台传业务帧，只在建立阶段用后台做信令）。
+    let session_for_p2p = Arc::new(PeerSession::new(
+        &kernel_origin,
+        &kernel_basic_auth(),
+        &client,
+        sinks.clone(),
+        &cancel,
+    ));
+    // TURN 短期凭据（§7.2 第 3 层）。取不到 = 空表，P2P 退化为 host+srflx，
+    // 绝不因此阻断 device link 建立。
+    let turn_servers = {
+        let base = auth.ensure_host().await;
+        match auth.fresh_access_token(false).await {
+            Ok(token) => fetch_turn_servers(&client, &base, &token).await,
+            Err(e) => {
+                debug!("device link: turn-credentials skipped (no token): {}", e);
+                Vec::new()
+            }
+        }
+    };
+    if !turn_servers.is_empty() {
+        info!("device link: {} TURN server(s) available for p2p relay", turn_servers.len());
+    }
+    let p2p_hub = Arc::new(crate::p2p_session::P2pHub::new(
+        sinks.clone(),
+        session_for_p2p.clone(),
+        &cancel,
+        &identity.device_id,
+        stun_server(),
+        turn_servers,
+    ));
+    session_for_p2p.attach_p2p(p2p_hub.clone());
     // 连续失败计数：debug 级不落盘会让「一直连不上」在日志里完全隐形
     // （生产事故教训）。第 3 次起升 warn，此后每 10 次再报一次，避免刷屏。
     let mut consecutive_failures: u32 = 0;
@@ -1231,7 +1456,9 @@ async fn link_loop(
                     &kernel_origin,
                     &kernel_auth,
                     &client,
+                    &sinks,
                     &cancel,
+                    Some(&p2p_hub),
                 )
                 .await
                 {
@@ -1384,6 +1611,94 @@ fn is_running() -> bool {
 }
 
 // ─── Tauri command（§3 状态查询；v1 无 UI，只注册命令）────────────────────────
+
+/// P2P 用的 STUN 服务器（拿 srflx 候选）。
+///
+/// 优先读 `GWORK_STUN_URLS`（与后台同名的部署变量，逗号分隔，取第一个），
+/// 否则用公共 STUN。解析失败返回 None —— 只用 host candidate，**不算错误**
+/// （§7.2：P2P 打不通就回落中继，功能不受损）。
+/// 向后台取 TURN 短期凭据（PROTOCOL-V2-P2P §7.2 第 3 层）。
+///
+/// 后台用 coturn 的 `use-auth-secret` 签发**短期**凭据（1h 过期），
+/// 客户端因此**永不持有长期密钥**。返回后台下发的 ICE server JSON，
+/// 由 `p2p_turn::parse_turn_servers` 挑出 TURN 项。
+///
+/// ## 失败语义
+/// 任何失败（网络 / 401 / 部署未开 TURN）都返回空表 —— **不是错误**：
+/// P2P 退化为 host+srflx，最差回落后台中继，业务不受影响。
+pub(crate) async fn fetch_turn_servers(
+    client: &reqwest::Client,
+    account_base: &str,
+    token: &str,
+) -> Vec<crate::p2p_turn::TurnServer> {
+    if token.trim().is_empty() {
+        return Vec::new();
+    }
+    let url = format!("{}/api/gwork/turn-credentials", account_base.trim_end_matches('/'));
+    // 凭据是敏感信息：绝不连 token 一起打日志。
+    let resp = match client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            debug!("device link: turn-credentials request failed: {}", e);
+            return Vec::new();
+        }
+    };
+    if !resp.status().is_success() {
+        debug!("device link: turn-credentials http {}", resp.status());
+        return Vec::new();
+    }
+    let body = match resp.text().await {
+        Ok(b) => b,
+        Err(e) => {
+            debug!("device link: turn-credentials body read failed: {}", e);
+            return Vec::new();
+        }
+    };
+    let servers = extract_ice_servers(&body);
+    crate::p2p_turn::parse_turn_servers(&servers)
+}
+
+/// 从 turn-credentials 响应体里取出 `iceServers` 数组的 JSON 文本。
+///
+/// 兼容 `{"data":{"iceServers":[...]}}` / `{"iceServers":[...]}` / 裸数组三种形状。
+/// 取不到就原样返回（`parse_turn_servers` 对非法输入返回空表，不会 panic）。
+fn extract_ice_servers(body: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.to_string();
+    };
+    if let Some(arr) = v.pointer("/data/iceServers") {
+        return arr.to_string();
+    }
+    if let Some(arr) = v.pointer("/iceServers") {
+        return arr.to_string();
+    }
+    if v.is_array() {
+        return v.to_string();
+    }
+    String::new()
+}
+
+pub(crate) fn stun_server() -> Option<std::net::SocketAddr> {
+    let raw = std::env::var("GWORK_STUN_URLS").ok();
+    let first = raw
+        .as_deref()
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("stun.l.google.com:19302");
+    // 允许 "stun:host:port" / "stun://host:port" / "host:port"。
+    let hostport = first
+        .trim_start_matches("stun:")
+        .trim_start_matches("stun://");
+    // 只接受字面量 IP：避免引入 DNS 解析（异步依赖 + 阻塞 socket 的取舍）。
+    hostport.parse::<std::net::SocketAddr>().ok()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceLinkStatus {
@@ -1540,12 +1855,14 @@ mod tests {
     async fn list_hint_subscription_forwards_only_list_changes() {
         let (origin, server) = fake_star_gate().await;
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sinks = PeerSinks::new();
+        sinks.add(out_tx);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         // tokio::spawn 要求 'static：把 origin / auth 搬进 async 块，而不是借用局部变量。
         let auth: Option<(String, String)> = None;
         let sub = tokio::spawn(async move {
-            list_hint_subscription(&origin, &auth, out_tx, task_cancel).await
+            list_hint_subscription(&origin, &auth, sinks, task_cancel).await
         });
         let first = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
             .await
@@ -1706,6 +2023,43 @@ mod tests {
     // ── URL 构造 ──
 
     #[test]
+    // ── TURN 凭据响应形状解析 ──
+
+    #[test]
+    fn extract_ice_servers_accepts_all_backend_shapes() {
+        // 后台统一响应包装：{"code":0,"data":{"iceServers":[...]}}
+        let wrapped = r#"{"code":0,"data":{"iceServers":[{"urls":["turn:t:3478"],"username":"u","credential":"c"}]}}"#;
+        assert!(extract_ice_servers(wrapped).contains("turn:t:3478"));
+        // 未包装：{"iceServers":[...]}
+        let direct = r#"{"iceServers":[{"urls":["turn:t:3478"],"username":"u","credential":"c"}]}"#;
+        assert!(extract_ice_servers(direct).contains("turn:t:3478"));
+        // 裸数组
+        let bare = r#"[{"urls":["turn:t:3478"],"username":"u","credential":"c"}]"#;
+        assert!(extract_ice_servers(bare).contains("turn:t:3478"));
+    }
+
+    /// 部署未开 TURN / 响应异常都**不能** panic 或误报 —— 只会退化为无 relay。
+    #[test]
+    fn extract_ice_servers_degrades_safely() {
+        assert_eq!(extract_ice_servers("not json"), "not json");
+        assert_eq!(extract_ice_servers(r#"{"code":500}"#), "");
+        assert_eq!(extract_ice_servers(r#"{"data":{}}"#), "");
+        assert!(crate::p2p_turn::parse_turn_servers(&extract_ice_servers(r#"{"code":500}"#)).is_empty());
+    }
+
+    /// 端到端：后台真实形状 → parse_turn_servers 拿到可用 TURN。
+    #[test]
+    fn turn_credentials_round_trip_from_backend_envelope() {
+        let body = r#"{"code":0,"data":{"iceServers":[
+            {"urls":["stun:s.example:3478"]},
+            {"urls":["turn:t.example:3478"],"username":"u1","credential":"c1"}
+        ]}}"#;
+        let v = crate::p2p_turn::parse_turn_servers(&extract_ice_servers(body));
+        assert_eq!(v.len(), 1, "only the TURN entry has credentials");
+        assert_eq!(v[0].username, "u1");
+        assert_eq!(v[0].credential, "c1");
+    }
+
     fn link_url_maps_scheme_and_encodes_query() {
         let id = DeviceIdentity { device_id: "dev-ab12cd34".into() };
         let u = link_url("https://www.gourdwork.com", "jwt.tok+en/x", &id, "MY PC", "windows", "0.3.0").unwrap();
@@ -1996,9 +2350,11 @@ mod tests {
     async fn gate_subscription_forwards_frames_in_envelopes() {
         let (origin, server) = fake_gate().await;
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sinks = PeerSinks::new();
+        sinks.add(out_tx.clone());
         let cancel = CancellationToken::new();
         let mut subs = GateSubs::new();
-        subs.ensure("work-1", &origin, &None, &out_tx, &cancel);
+        subs.ensure("work-1", &origin, &None, &sinks, &cancel);
         let first = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
             .await
             .expect("frame timeout")
@@ -2024,21 +2380,128 @@ mod tests {
     #[tokio::test]
     async fn gate_subs_are_idempotent_and_abort_all_clears() {
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let sinks = PeerSinks::new();
+        sinks.add(out_tx.clone());
         let cancel = CancellationToken::new();
         let mut subs = GateSubs::new();
         // 指向一个不存在的内核端口：订阅任务会进入重试循环但不 panic。
-        subs.ensure("work-1", "http://127.0.0.1:1", &None, &out_tx, &cancel);
+        subs.ensure("work-1", "http://127.0.0.1:1", &None, &sinks, &cancel);
         assert_eq!(subs.map.len(), 1);
-        subs.ensure("work-1", "http://127.0.0.1:1", &None, &out_tx, &cancel);
+        subs.ensure("work-1", "http://127.0.0.1:1", &None, &sinks, &cancel);
         assert_eq!(subs.map.len(), 1, "ensure must be idempotent");
         // 非法 sessionId 不建订阅。
-        subs.ensure("../evil", "http://127.0.0.1:1", &None, &out_tx, &cancel);
+        subs.ensure("../evil", "http://127.0.0.1:1", &None, &sinks, &cancel);
         assert_eq!(subs.map.len(), 1);
         subs.abort_all();
         assert!(subs.map.is_empty());
         cancel.cancel();
-        drop(out_tx);
-        assert!(out_rx.recv().await.is_none());
+        // v2：`sinks` 自己也持有 sender 克隆，因此单靠 drop(out_tx) 通道不会关闭。
+        // 这里断言的是「订阅表已清空、没有任何存活订阅再往这条通道写帧」——
+        // 用 try_recv 立即取，通道里不该再有东西，且绝不能 await（会永久挂起）。
+        assert!(out_rx.try_recv().is_err(), "no subscription may still be writing frames");
+    }
+
+    // ── v2：出站扇出（§7.4）回归锁 ──
+    //
+    // 这组测试锁的是「中继 sink 与 P2P sink 并存时各自收到一份」以及
+    // 「单条 sink 死掉只剔除它自己」——若实现退化成 v1 的单一 out_tx，
+    // P2P 升级后内核帧就再也到不了手机（或反过来把 P2P 帧灌进后台中继）。
+
+    #[test]
+    fn fan_out_delivers_to_every_registered_sink() {
+        let sinks = PeerSinks::new();
+        let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        sinks.add(a_tx);
+        sinks.add(b_tx);
+        assert_eq!(sinks.len(), 2);
+        assert!(sinks.send_all("{\"type\":\"frame\"}"));
+        assert_eq!(a_rx.try_recv().unwrap(), "{\"type\":\"frame\"}");
+        assert_eq!(b_rx.try_recv().unwrap(), "{\"type\":\"frame\"}", "P2P sink must also get the frame");
+    }
+
+    #[test]
+    fn dead_sink_is_dropped_without_affecting_the_others() {
+        let sinks = PeerSinks::new();
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        sinks.add(dead_tx);
+        sinks.add(live_tx);
+        drop(dead_rx); // P2P 断开：对端接收端消失
+        assert!(sinks.send_all("x"), "live sink remains");
+        assert_eq!(sinks.len(), 1, "dead sink must be evicted");
+        assert_eq!(live_rx.try_recv().unwrap(), "x");
+    }
+
+    #[test]
+    fn remove_evicts_exactly_one_sink_and_is_idempotent() {
+        let sinks = PeerSinks::new();
+        let (a_tx, mut a_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (b_tx, mut b_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let a = sinks.add(a_tx);
+        let b = sinks.add(b_tx);
+        sinks.remove(a);
+        sinks.remove(a); // 幂等
+        assert_eq!(sinks.len(), 1);
+        assert!(sinks.send_all("y"));
+        assert!(a_rx.try_recv().is_err(), "removed sink must not receive");
+        assert_eq!(b_rx.try_recv().unwrap(), "y");
+        sinks.remove(b);
+        assert!(!sinks.send_all("z"), "no sink left → send_all reports false");
+    }
+
+    #[test]
+    fn send_all_reports_false_when_no_sink_survives() {
+        let sinks = PeerSinks::new();
+        assert!(!sinks.send_all("nobody"), "empty table must report false");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        sinks.add(tx);
+        drop(rx);
+        assert!(!sinks.send_all("gone"));
+        assert_eq!(sinks.len(), 0);
+    }
+
+    /// P2P 的 req 与中继的 req 必须走同一个 `PeerSession`（同一套白名单校验），
+    /// 且 `res` 只回到发请求的那条传输——**绝不**扇出给其它 sink。
+    #[tokio::test]
+    async fn res_replies_only_to_the_originating_transport() {
+        let session = PeerSession::new(
+            "http://127.0.0.1:1",
+            &None,
+            &kernel_client(),
+            PeerSinks::new(),
+            &CancellationToken::new(),
+        );
+        let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (_relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // 白名单外的路径：应回 403，且只回到 p2p。
+        session.dispatch(
+            r#"{"type":"req","reqId":"r-1","method":"GET","path":"/web/chat/filer/raw"}"#,
+            &p2p_tx,
+        );
+        let res = tokio::time::timeout(Duration::from_secs(5), p2p_rx.recv())
+            .await
+            .expect("res timeout")
+            .expect("channel closed");
+        let v: serde_json::Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(v["type"], "res");
+        assert_eq!(v["reqId"], "r-1");
+        assert_eq!(v["status"], 403, "non-whitelisted path must be refused on P2P too");
+        assert!(relay_rx.try_recv().is_err(), "res must not fan out to other transports");
+    }
+
+    #[tokio::test]
+    async fn ping_is_answered_on_the_same_transport() {
+        let session = PeerSession::new(
+            "http://127.0.0.1:1",
+            &None,
+            &kernel_client(),
+            PeerSinks::new(),
+            &CancellationToken::new(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        session.dispatch(r#"{"type":"ping"}"#, &tx);
+        assert_eq!(rx.recv().await.unwrap(), r#"{"type":"pong"}"#);
     }
 
     // ── 错误分类 ──

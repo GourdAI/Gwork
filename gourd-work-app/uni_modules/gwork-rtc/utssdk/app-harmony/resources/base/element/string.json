@@ -1,0 +1,8 @@
+{
+	"string": [
+		{
+			"name": "gwork_rtc_net_reason",
+			"value": "用于建立设备间 P2P 直连数据通道"
+		}
+	]
+}

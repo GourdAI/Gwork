@@ -10,5 +10,8 @@
 	},
 	"devDependencies": {
 		"typescript": "^5.6.3"
+	},
+	"dependencies": {
+		"tweetnacl": "^1.0.3"
 	}
 }

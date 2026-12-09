@@ -111,9 +111,15 @@
 
 		<!-- 录音手势捕获层：按住期间浮满视口，手指滑出输入栏后 move/end 仍派发到本层，
 			上滑变红/松开收尾才可靠；置尾保证盖在输入栏之上，处理器带 holding 幂等守卫；
-			.stop 防止冒泡给宿主右滑手势层被中途抢流 -->
+			.stop 防止冒泡给宿主右滑手势层被中途抢流。
+			【2026-12-09 用户报障「点输入框后模型选择/侧栏/所有点击全部无反应」】
+			本层是 position:fixed 满视口 + z-index:999 的**纯透明**节点，一旦 holding 卡在 true，
+			它会盖住全屏并吞掉每一个点击（模型 chip、侧栏、头部按钮全部失灵），而画面上什么都看不出来。
+			旧实现只有 touchend/touchcancel 两条收尾路径 + 65s 看门狗：touchend 一旦丢失
+			（系统弹窗/页面切换/手势被抢），就是整整一分钟的全屏输入锁死。
+			现在补第三条路径：层上直接挂 click，任何一次点击都立即释放（与 onBoxClick 同款兜底）。 -->
 		<view v-show="holding" class="app-composer__gesture-mask" @touchmove.stop="onTouchMove" @touchend.stop="onTouchEnd"
-			@touchcancel.stop="onTouchCancel"></view>
+			@touchcancel.stop="onTouchCancel" @click.stop="onMaskClick"></view>
 	</view>
 </template>
 
@@ -176,8 +182,11 @@
 	const MAX_DURATION_MS = 60000
 	/** 短于该时长视为误触，丢弃 */
 	const MIN_DURATION_MS = 600
-	/** 按住 watchdog：touchend/touchcancel 丢失时强制结束识别会话，避免浮层滞留 */
-	const HOLD_WATCHDOG_MS = MAX_DURATION_MS + 5000
+	/** 按住 watchdog：touchend/touchcancel 丢失时强制结束识别会话，避免浮层滞留。
+	 *  【2026-12-09】上限从「单段识别上限 + 5s」（65s）压到 12s：holding 卡住时手势层是满视口
+	 *  透明层，会吞掉全屏每一个点击（用户报障「所有点击都没反应」）。65s 意味着整整一分钟
+	 *  完全不可操作；真实按住时长由引擎自己到时收尾，这里只是「手势事件丢了」的兜底，不该那么久。 */
+	const HOLD_WATCHDOG_MS = 12000
 
 	const text: WritableComputedRef<string> = computed<string>({
 		get: (): string => props.modelValue,
@@ -409,6 +418,20 @@
 		// 语音模式点输入条不展开为文字输入，避免打断录音模式
 		if (voiceMode.value) return
 		emit('expand')
+	}
+
+	/**
+	 * 【2026-12-09 用户报障「点输入框后模型选择/侧栏/所有点击全部无反应」】
+	 * 手势层的释放兜底：touchend/touchcancel 丢失（系统弹窗、页面切换、手势被宿主抢流）
+	 * 时 holding 会一直停在 true，而手势层是满视口透明层 —— 全屏点击被吞且画面无任何异常。
+	 * 在层上挂 click 后，用户「点了没反应」的那一下本身就把它释放掉，不会锁死第二次点击。
+	 */
+	function onMaskClick(): void {
+		if (!holding.value) return
+		holding.value = false
+		stopHoldWatchdog()
+		finishRecord(canceling.value)
+		canceling.value = false
 	}
 
 	function onSend(): void {

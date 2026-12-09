@@ -1,0 +1,90 @@
+/**
+ * Android 端入口：libwebrtc PeerConnection + DataChannel。
+ *
+ * 引擎在同目录 GworkRtcEngine.kt（UTS 原生混编）：PeerConnection.Observer /
+ * DataChannel.Observer / SdpObserver 都是多方法 Java 接口，且 createOffer /
+ * setLocalDescription 是异步回调，Kotlin 侧直写规避 UTS 翻译层的不确定性。
+ * 本文件只做参数校验与统一接口转发。
+ *
+ * 事件统一经 `globalThis.__gworkRtcEmit(kind, sessionId, payload)` 派发
+ * （三端同形，见 ../interface.uts）。
+ */
+import Context from 'android.content.Context'
+import { RtcCreateResult, RtcConfig } from '../interface.uts'
+
+/** 解析 create 的配置 JSON（非法 ICE 配置不致命：退化为只有 host candidate）。 */
+function parseConfig(configJson: string, dcProtocol: string): RtcConfig {
+	return { iceServers: configJson, dcProtocol: dcProtocol } as RtcConfig
+}
+
+export function create(configJson: string, dcProtocol: string): Promise<RtcCreateResult> {
+	return new Promise<RtcCreateResult>((resolve, reject): void => {
+		try {
+			const context = UTSAndroid.getAppContext()
+			if (context == null) {
+				reject(new Error('no context'))
+				return
+			}
+			const cfg = parseConfig(configJson, dcProtocol)
+			const r = GworkRtcEngine.create(context as Context, cfg.iceServers, cfg.dcProtocol)
+			resolve({ sessionId: r.getString('sessionId'), sdp: r.getString('sdp') } as RtcCreateResult)
+		} catch (e) {
+			// 抛错 → P2pSession fail() → 回落中继，业务不受影响。
+			reject(e)
+		}
+	})
+}
+
+export function setAnswer(sessionId: string, sdp: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			GworkRtcEngine.setAnswer(sessionId, sdp)
+			resolve()
+		} catch (e) {
+			reject(e)
+		}
+	})
+}
+
+export function addCandidate(sessionId: string, candidate: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			GworkRtcEngine.addCandidate(sessionId, candidate)
+			resolve()
+		} catch (e) {
+			reject(e)
+		}
+	})
+}
+
+export function send(sessionId: string, text: string): Promise<void> {
+	return new Promise<void>((resolve, reject): void => {
+		try {
+			// 返回 false = 通道未开/已关 → 抛错让上层按 undelivered 处理（§5 铁律）。
+			if (!GworkRtcEngine.send(sessionId, text)) {
+				reject(new Error('datachannel not open'))
+				return
+			}
+			resolve()
+		} catch (e) {
+			reject(e)
+		}
+	})
+}
+
+export function bufferedAmount(sessionId: string): number {
+	return GworkRtcEngine.bufferedAmount(sessionId)
+}
+
+export function close(sessionId: string): void {
+	GworkRtcEngine.close(sessionId)
+}
+
+/** 平台是否具备 WebRTC 能力（供设置页诊断；false 时业务层固定走中继）。 */
+export function available(): boolean {
+	try {
+		return GworkRtcEngine.probe(UTSAndroid.getAppContext() as Context)
+	} catch (_) {
+		return false
+	}
+}
