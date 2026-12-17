@@ -535,10 +535,17 @@ $('#chatImageInput').on('change', function(e) {
 (function() {
     var $plusWraps = $('.plus-menu-wrap');
     if (!$plusWraps.length) return;
+    function setSubmenuExpanded($triggers, expanded) {
+        $triggers.attr('aria-expanded', expanded ? 'true' : 'false').each(function () {
+            // 工具栏的连接器摘要与原菜单入口指向同一面板，共用开关状态。
+            $('.conn-picked-summary[data-panel="' + $(this).attr('data-submenu') + '"]')
+                .attr('aria-expanded', expanded ? 'true' : 'false');
+        });
+    }
     function closeSubmenus($wrap) {
         $wrap.find('.plus-submenu').removeClass('open opens-left opens-down').attr('aria-hidden', 'true').css('max-height', '');
         $wrap.find('.plus-btn').attr('aria-expanded', $wrap.hasClass('open') ? 'true' : 'false');
-        $wrap.find('.plus-submenu-trigger').attr('aria-expanded', 'false');
+        setSubmenuExpanded($wrap.find('.plus-submenu-trigger'), false);
     }
     function layoutSubmenu($trigger, $panel) {
         if (!$trigger.length || !$panel.length) return;
@@ -575,7 +582,7 @@ $('#chatImageInput').on('change', function(e) {
         var $panel = $('#' + panelId);
         if (!$panel.length) return;
         $panel.addClass('open').attr('aria-hidden', 'false');
-        $trigger.attr('aria-expanded', 'true');
+        setSubmenuExpanded($trigger, true);
         layoutSubmenu($trigger, $panel);
         $(document).trigger('plus:submenu-open', [panelId]);
         var $search = $panel.find('.plus-submenu-search-input').first();
@@ -622,11 +629,15 @@ $('#chatImageInput').on('change', function(e) {
             closeSubmenus($wrap);
             $wrap.removeClass('open').find('.plus-btn').attr('aria-expanded', 'false');
         });
+        $('.conn-picked-summary').attr('aria-expanded', 'false');
     }
+    window.closePlusMenus = closePlusMenus;
     // 点击菜单外部关闭
     $(document).on('mousedown', function(e) {
-        if (!$(e.target).closest('.plus-menu-wrap').length) closePlusMenus(null);
+        // 摘要属于同一个面板入口，保留其 click 前的展开状态，已打开时再点即可收起。
+        if (!$(e.target).closest('.plus-menu-wrap, .conn-picked-summary').length) closePlusMenus(null);
     });
+
     $(document).on('click', '.plus-submenu-manage[data-skills-view="connectors"]', function(e) {
         e.preventDefault();
         e.stopPropagation();

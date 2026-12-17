@@ -79,6 +79,14 @@ test('③ 默认不启用：空选择不得回退成"全部"，勾选走 toggle+
     assert.match(pickerJs, /SELECT_URL = '\/web\/chat\/mcp\/select'/);
     // 归属头与档位选择器同口径（缺头会写出第二份 context.json）
     assert.match(pickerJs, /window\.sessionCwdHeaders\(session\)/);
+    // 提交必须按会话串行：后端 /web/chat/mcp/select 是 last-write-wins，没有版本号，
+    // 并发 POST 乱序到达会把旧快照写回去，界面与内核门控相反。
+    assert.match(pickerJs, /if \(!st \|\| st\.inFlight \|\| !st\.pending\) return;/,
+        '同一会话同时最多一个在途 POST');
+    assert.match(pickerJs, /st\.pending = \{ seq: st\.seq, picked: normalizePicked\(picked\) \};/,
+        '在途期间只保留最新一份快照');
+    assert.match(pickerJs, /if \(!ok\) revertFailedPersist\(session, st\);/,
+        '最终快照失败必须回滚，不能停在没写进去的乐观值');
 });
 
 test('④ 会话继承与回显接线：inheritSelectionToSession + refreshSessionModel 双路径', () => {
@@ -86,8 +94,18 @@ test('④ 会话继承与回显接线：inheritSelectionToSession + refreshSessi
         '新建会话必须继承选择（含空选择），否则欢迎页勾选带不过去');
     assert.match(historyJs, /GourdConnPicker\.applyServerSelection\(sessionId, data\.mcpServers\)/,
         '刷新后回显走 /web/chat/models 同一响应，不另发请求');
-    // 本端缓存优先：后端回填不得覆盖刚做的本地选择
-    assert.match(pickerJs, /if \(sessionPickMap\[sessionId\]\) return;/);
+    // 本端已有权威基线时，后端回填不得覆盖刚做的本地选择。
+    assert.match(pickerJs, /if \(sessionBackfilled\[sessionId\]\) return;/);
+    // ⚠ 2026-12 codereview：旧判据 `if (sessionPickMap[sessionId]) return;` 会把
+    // 「回填未到时先点的那一下」当成会话真源，回填到达后被丢弃 → 该会话原有的其他
+    // 选择被整份覆盖。回填前必须只记增量，到达后以服务端值为基线重放并补写。
+    assert.match(pickerJs, /pendingToggles\[session\] = pendingToggles\[session\] \|\| \[\]/,
+        '回填前的勾选必须记成增量');
+    assert.match(pickerJs, /if \(deltas\.length && !sameList\(merged, base\)\) persist\(sessionId, merged\.slice\(\)\);/,
+        '合并结果必须补写回服务端');
+    // 提交失败后的权威重同步必须与 refreshSessionModel 同一 URL 口径（含 __scope 段）。
+    assert.match(historyJs, /window\.__gworkSessionModelsUrl = function \(sessionId\)/);
+    assert.match(pickerJs, /window\.__gworkSessionModelsUrl/);
 });
 
 test('⑤ 图标降级与技能/连接器卡同款：字母底 + 内核代理 img + onerror 自毁', () => {
@@ -160,8 +178,12 @@ test('⑫ CLI 连接器与 MCP 同列表可勾选（不得再出现只读行/分
     assert.match(pickerJs, /CLI_LIST_URL = '\/web\/settings\/mcp\/cli\/list'/);
     assert.match(pickerJs, /function loadCliServers\(\)/, '必须独立拉 CLI 清单');
     // ④ 失败降级为空数组，不得抛给 MCP 那一路
-    assert.match(pickerJs, /cliList = \(resp && resp\.code === 200 && resp\.data && Array\.isArray\(resp\.data\.connectors\)\)/);
-    assert.match(pickerJs, /\.fail\(function \(\) \{\s*\n\s*cliList = \[\];/, 'CLI 端点失败必须静默按无 CLI 处理');
+    assert.match(pickerJs, /function loadCliServers\(\) \{[\s\S]*?resp\.code !== 200 \|\| !resp\.data \|\| !Array\.isArray\(resp\.data\.connectors\)/,
+        'CLI 清单必须校验业务响应结构并保留失败时的旧缓存');
+    assert.match(pickerJs, /function loadServers\(pruneSelection\)[\s\S]*?shouldPrune && mcpSucceeded && cliLoad\.succeeded\(\)/,
+        '两路连接器清单都成功才可修剪会话选择');
+    assert.match(pickerJs, /pruneSession === currentSession && loadSession === currentSession[\s\S]*?loadSessionSeq === sessionSwitchSeq/,
+        '清单请求期间切换会话后不得把旧请求结果用于修剪新会话');
     // 只渲染已授权、已启用且内核给了 pick_key 的
     assert.match(pickerJs, /cliList\.filter\(function \(it\) \{ return it && it\.authorized && it\.enabled !== false && it\.pick_key; \}\)/);
     assert.match(pickerJs, /function cliOptionHtml\(item\)/, '必须产出可勾选项');

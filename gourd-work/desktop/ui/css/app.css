@@ -1606,7 +1606,8 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    位于工具栏【左区】，气泡向上弹出且左对齐 —— 因此严禁套用
    `.toolbar-right .model-dropdown { left: auto; right: 0; }` 那条右对齐规则。
    full 档位高亮：按钮文字用 --color-danger（红字警示，见下方 is-full 规则）；下拉选中项用 --color-warning。 */
-.access-selector { position: relative; display: flex; align-items: center; flex-shrink: 0; }
+
+.access-selector { position: relative; display: flex; align-items: center; flex: 0 1 auto; min-width: 0; }
 /* 文本按钮形态（参照稿）：无边框无底色，与托盘条/工具栏的安静语言一致；
    保留 1px 透明边框维持几何稳定（hover/full 态加底时不跳动）。 */
 .access-selector-current { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 13px; cursor: pointer; transition: all 0.2s; white-space: nowrap; max-width: 160px; }
@@ -1661,6 +1662,15 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 /* 图标：名字前两字母底 + 代理 img 叠上层（技能/连接器卡同款降级），18px 小尺寸 */
 .conn-pick-icon { position: relative; width: 18px; height: 18px; border-radius: 5px; background: var(--bg-card); overflow: hidden; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 8px; font-weight: 700; color: var(--text-secondary); }
 .conn-pick-icon img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+/* 工具栏摘要独立于 + 菜单与访问档位：固定最多三个图标，计数取完整会话选择数。 */
+.conn-picked-summary { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex: 0 1 auto; max-width: 88px; min-width: 0; height: 28px; padding: 0 5px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; line-height: 1; white-space: nowrap; }
+.conn-picked-summary[hidden] { display: none !important; }
+.conn-picked-summary:hover, .conn-picked-summary:focus-visible { background: var(--bg-hover); color: var(--text-primary); }
+.conn-picked-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.conn-picked-icons { display: inline-flex; align-items: center; flex: 0 0 auto; }
+.conn-picked-icons .conn-pick-icon { width: 17px; height: 17px; border: 1px solid var(--bg-input-box); border-radius: 5px; }
+.conn-picked-icons .conn-pick-icon + .conn-pick-icon { margin-left: -5px; }
+.conn-picked-count { display: block; flex: 0 0 auto; max-width: 30px; overflow: hidden; text-overflow: ellipsis; color: var(--accent); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .conn-pick-empty { padding: 10px 12px; font-size: 12px; color: var(--text-secondary); }
 .conn-pick-sep { height: 1px; background: var(--border-color); margin: 4px 6px; }
 .conn-pick-manage { display: flex; align-items: center; gap: 7px; width: 100%; padding: 7px 10px; border: none; background: transparent; border-radius: 7px; color: var(--text-secondary); font-size: 12px; cursor: pointer; transition: background 0.15s; text-align: left; }
@@ -1674,7 +1684,8 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    【为什么开启态不铺底色】原先铺 --bg-warning-subtle：12% 琥珀叠在暗色底上是一块脏橄榄色
    实心块（用户报「这选过的展现形式也好丑」）。改为与同族 .access-selector.is-full 完全同构的
    「纯色文字 + 字重」语言——状态只靠颜色与字重表达，底色只在 hover 时出现。 */
-.computer-selector { position: relative; display: flex; align-items: center; flex-shrink: 0; }
+
+.computer-selector { position: relative; display: flex; align-items: center; flex: 0 1 auto; min-width: 0; }
 .computer-selector-current { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 13px; cursor: pointer; transition: color .2s ease, background-color .2s ease; white-space: nowrap; max-width: 160px; font-family: inherit; }
 /* 文案必须自己裁切：按钮 max-width:160px 只限按钮盒，flex 子项默认 min-width:auto，
    长语言（ru「Управление компьютером ВКЛ」/ el「Έλεγχος υπολογιστή ΕΝΕΡΓΟΣ」）会把
@@ -1750,8 +1761,10 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .input-box { position: relative; }
 
 /* Toolbar left section */
-.toolbar-left { display: flex; align-items: center; gap: 2px; }
-.toolbar-right { display: flex; align-items: center; gap: 4px; }
+.toolbar-left { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.toolbar-right { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.welcome-toolbar, .input-toolbar { min-width: 0; }
+.welcome-toolbar > .toolbar-left, .input-toolbar > .toolbar-left { overflow: hidden; }
 
 /* User message attachment images wrap */
 .user-attach-imgs {

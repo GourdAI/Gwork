@@ -244,8 +244,15 @@ assert.ok(/function failInteract/.test(SRC) && /block\.submitting = false/.test(
 // 4-e) 挂起卡兜底：帧窗口翻过去后靠 pendingQuestion 探针补卡
 assert.ok(/probePendingQuestion/.test(SRC) && /\/web\/chat\/pendingQuestion/.test(SRC),
     'a pendingQuestion probe must backfill cards the frame replay window missed');
-assert.ok(/await probePendingQuestion\(id\)/.test(SRC),
+assert.ok(/probePendingQuestion\(id\)/.test(SRC),
     'the probe must run when a conversation is opened');
+const firstScreenLoad = extractBlock('async function loadMessagesInner(');
+assert.ok(/probeRunning\(id\)/.test(firstScreenLoad) && /probePendingQuestion\(id\)/.test(firstScreenLoad),
+    'running and pending-question state must still be probed during open');
+assert.ok(!/await\s+probe(?:Running|PendingQuestion)\(id\)/.test(firstScreenLoad),
+    'status probes must not hold the first-screen history loading state');
+assert.ok(firstScreenLoad.indexOf('onFrame(id,') < firstScreenLoad.indexOf('probeRunning(id)'),
+    'the resident frame handler must be registered before background status probes start');
 
 // 4-f) UI 接线：交互卡分支必须在通用过程行之前，且事件一路透传到 hook
 assert.ok(/app-interact-card/.test(bubbleSrc) && /item\.interact\.length > 0/.test(bubbleSrc),
@@ -375,7 +382,7 @@ assert.ok(/chat\.interact\.pendingMeta/.test(SRC) && /chat\.turn\.suspended/.tes
 // 5-c) 权威 null 收僵尸卡：他端已答/挂起过期后，本地未提交问答卡必须闭环
 assert.ok(/function closeZombieQuestions/.test(SRC),
     'a null pendingQuestion probe must close stale local question cards');
-const probeFn = stripComments(extractBlock('async function probePendingQuestion('));
+const probeFn = stripComments(extractBlock('async function probePendingQuestionInner('));
 assert.ok(/closeZombieQuestions\(current\)/.test(probeFn),
     'the probe must invoke zombie cleanup on authoritative null');
 assert.ok(!/if \(running\.has\(id\)\) return/.test(probeFn),
@@ -2269,7 +2276,9 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
     assert.ok(/hasReplayContent\(conversationOf\(id\)\)/.test(loadInnerHistory) && /await loadTextSnapshot\(id\)/.test(loadInnerHistory),
         'text snapshot is only allowed when no replay content was rendered');
     assert.ok(!/for \(;;\)/.test(rebuildFn), 'rebuildHistory must NOT serially back-page the whole history before first paint (the extreme-slowness bug)');
-    const probeRunFn = extractBlock('async function probeRunning(');
+    // 【2026-12 首屏非阻塞重构】probeRunning 变成单飞包装（返回在途 Promise），
+    // 真正的探测体改名 probeRunningInner：下面的委托/轻量探针断言随之指向内层实现。
+    const probeRunFn = extractBlock('async function probeRunningInner(');
     // 补帧失败退避重试/看门狗武装现在位于 attachRemoteRun（probeRunning 命中后委托的
     // 唯一接管实现；2026-11-27 远端新轮接管重构抽出）
     const attachRunFn = extractBlock('function attachRemoteRun(');
@@ -2305,6 +2314,11 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
 
     // 行为级验证：真实源码 + 可控内核桩（复刻 chat_replay After 分支契约：
     // seq > afterSeq、limit 截断、hasMore = total_after > 本页数）。
+    // 单页帧数上限是具名常量（2026-12 由 500 放大到 5000，减少串行往返）：从源码里读，
+    // 场景按它推页数，避免常量再变时锁与实现各说各话。
+    const afterPageMatch = /const AFTER_PAGE_FRAMES: number = (\d+)/.exec(SRC);
+    assert.ok(afterPageMatch != null, 'replayFrom must page with the named AFTER_PAGE_FRAMES constant');
+    const AFTER_PAGE = Number(afterPageMatch[1]);
     const mkEnv = (totalFrames, opts) => {
         const o = opts || {};
         const consumed = [];
@@ -2344,6 +2358,15 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             running, historyReplay,
             lastAiMessage: () => null,
             closeBatch: () => {}, compactTurn: () => {}, turnStateOf: () => ({}),
+            // 【2026-12 补齐】迟到守卫改认「设备/历史代次/补帧代次」后，replayFrom
+            // 新增了这些绑定；缺一个就会 ReferenceError，锁直接跑不到断言。
+            useDevices: () => ({ activeDeviceId: { value: 'dev-1' } }),
+            historyEpochs: new Map(),
+            catchUpRunEpochs: new Map(),
+            // 单页帧数上限现在是具名常量（500 → 5000），抽出的源码里必须带上它。
+            AFTER_PAGE_FRAMES: AFTER_PAGE,
+            settleLoadingHeadsOf: () => {}, unmarkRunning: () => {}, cancelResumeRetry: () => {},
+            fillMissingFinalText: () => {}, settleOrphanLids: () => {},
             t: (k) => k
         };
         const fn = new Function(...Object.keys(env),
@@ -2362,14 +2385,16 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
     }
     // b) 中途单页失败：返回 false、游标停在已消费处、缓冲必须撤掉（可重试续拉）
     {
-        const e = mkEnv(3000, { failAt: 3 });
+        // 失败必须落在第 3 页：总帧数取「两页满页 + 2000」，页数与单页上限无关。
+        const total = AFTER_PAGE * 2 + 2000;
+        const e = mkEnv(total, { failAt: 3 });
         const ok = await e.fn('s', -1);
         assert.equal(ok, false, 'a mid-stream page failure must be reported, not swallowed');
-        assert.equal(e.cursor.lastSeq, 999, 'the cursor must stay at the last consumed frame so a retry can resume');
+        assert.equal(e.cursor.lastSeq, AFTER_PAGE * 2 - 1, 'the cursor must stay at the last consumed frame so a retry can resume');
         assert.ok(!e.buffers.has('s'), 'the buffer must be released even on failure');
         const ok2 = await e.fn('s', e.cursor.lastSeq);
         assert.equal(ok2, true, 'the retry must resume from the cursor and complete');
-        assert.equal(e.consumed.length, 3001, 'resume must not lose or duplicate frames (seq 0..3000)');
+        assert.equal(e.consumed.length, total + 1, 'resume must not lose or duplicate frames (seq 0..total)');
     }
     // c) 零进展病态流（hasMore=true 但整页无有效 seq）：护栏必须退出而不是死循环
     {
@@ -2386,6 +2411,11 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             safeConsumeFrame: (_id, f) => consumed.push(f),
             cursorOf: () => cursor, fieldString: () => '',
             replayBuffers: buffers, running: new Set(), historyReplay: new Set(),
+            useDevices: () => ({ activeDeviceId: { value: 'dev-1' } }),
+            historyEpochs: new Map(), catchUpRunEpochs: new Map(),
+            AFTER_PAGE_FRAMES: AFTER_PAGE,
+            settleLoadingHeadsOf: () => {}, unmarkRunning: () => {}, cancelResumeRetry: () => {},
+            fillMissingFinalText: () => {}, settleOrphanLids: () => {},
             lastAiMessage: () => null, closeBatch: () => {}, compactTurn: () => {}, turnStateOf: () => ({}), t: (k) => k
         };
         const fn = new Function(...Object.keys(env), stripTs(replayFnSrc) + '; return replayFrom;')(...Object.values(env));
@@ -3512,10 +3542,12 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
        d) 切回重探：loadMessages 对已加载空闲会话即时重探一次。 */
     {
         const hookSrc23 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
-        // a) 打开会话即常驻订阅（在 probeRunning 之后兜底登记，幂等覆盖）
-        const loadInner = extractBlockFrom(hookSrc23, 'async function loadMessagesInner(id: string)');
-        assert.ok(/await probeRunning\(id\)[\s\S]{0,600}onFrame\(id,/.test(loadInner),
-            'opening a session must register a resident frame handler even when the probe misses a running run');
+        // a) 首屏回放结束前先登记常驻订阅，状态探测并行后台执行且不得拖住骨架屏
+        const loadInner = extractBlockFrom(hookSrc23, 'async function loadMessagesInner(');
+        assert.ok(/onFrame\(id,[\s\S]{0,300}probeRunning\(id\)[\s\S]{0,200}probePendingQuestion\(id\)/.test(loadInner),
+            'opening a session must register a resident frame handler before starting both background probes');
+        assert.ok(!/await\s+probe(?:Running|PendingQuestion)\(id\)/.test(loadInner),
+            'status probes must not hold the first-screen history loading state');
         // b) user 帧自接管：不在 running 且非回放时置运行态（attached=true：真正接流，区别于列表行仅展示态）
         const userBranch23 = extractBlockFrom(hookSrc23, "if (kind === 'user' || kind === 'user_input')");
         assert.ok(/if \(!running\.has\(sessionId\) && !historyReplay\.has\(sessionId\)\) \{[\s\S]{0,900}markRunning\(sessionId, true\)[\s\S]{0,900}armRunWatchdog\(sessionId\)/.test(userBranch23),
@@ -3526,7 +3558,9 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             && /catchUpFrames\(id\)/.test(attach) && /armRunWatchdog\(id\)/.test(attach)
             && /if \(isAttached\(id\)\) return/.test(attach),
             'attachRemoteRun must set running, register handler, catch up frames and arm the watchdog');
-        assert.ok(/function probeRunning[\s\S]{0,1200}attachRemoteRun\(id, data\)/.test(hookSrc23),
+        assert.ok(/function probeRunning\(id: string\): Promise<void> \{[\s\S]{0,400}probeRunningInner\(id\)/.test(hookSrc23),
+            'probeRunning must be a single-flight wrapper around the one inner implementation');
+        assert.ok(/async function probeRunningInner[\s\S]{0,1600}attachRemoteRun\(id, data\)/.test(hookSrc23),
             'probeRunning must delegate the attach to attachRemoteRun (single implementation)');
         assert.ok(/if \(data\.running === true\) attachRemoteRun\(id, data\)/.test(hookSrc23),
             'the idle reconciliation probe must attach when the kernel reports running');
@@ -3603,7 +3637,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const doneBranch = extractBlockFrom(hookSrc25, "if (kind === 'done')");
         assert.ok(/settleLoadingHeadsOf\(msg\)/.test(doneBranch),
             'the live done branch must sweep residual lids even when the tail is already terminal');
-        const replayFn25 = extractBlockFrom(hookSrc25, 'async function replayFrom(id: string, afterSeq: number)');
+        const replayFn25 = extractBlockFrom(hookSrc25, 'async function replayFrom(id: string, afterSeq: number');
         assert.ok(/settleLoadingHeadsOf\(msg\)/.test(replayFn25),
             'the replay running=false fallback settle must sweep residual lids too');
         // settleTerminalBatchHeads（file_changes 路径）复用同一助手，口径唯一
@@ -4045,8 +4079,11 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             && /function clearRunning\(\): void \{\s*attached\.clear\(\)\s*if \(running\.size === 0\) return\s*running\.clear\(\)\s*runningTick\.value \+= 1/.test(srcConv33),
             'markRunning/unmarkRunning/clearRunning must bump runningTick only on an actual change (idempotent) and keep `attached` in sync');
         // 接流幂等守卫只认 attached：这四处若回退成 running.has，S29d 场景（点开列表点亮的运行中会话）立刻红。
-        const probeFn33 = extractBlockFrom(srcConv33, 'async function probeRunning(id: string): Promise<void>');
-        assert.ok(/if \(isAttached\(id\)\) return/.test(probeFn33), 'probeRunning idempotency must key on attached, not running');
+        // 【2026-12 首屏非阻塞重构】probeRunning 变为单飞包装，探测体改名 probeRunningInner：
+        // 幂等守卫断言指向内层实现。
+        const probeFn33 = extractBlockFrom(srcConv33, 'async function probeRunningInner(id: string): Promise<void>');
+        assert.ok(/if \(conv == null \|\| isAttached\(id\)/.test(probeFn33) && !/if \(running\.has\(id\)\) return/.test(probeFn33),
+            'probeRunning idempotency must key on attached, not running');
         const loadFn33 = extractBlockFrom(srcConv33, 'function loadMessages(id: string): Promise<void>');
         assert.ok(/if \(loaded\.has\(id\) \|\| isAttached\(id\)\) \{/.test(loadFn33), 'loadMessages early-return must key on attached, not running (list-only running sessions must still load history)');
         assert.ok(/function isConversationRunning\(id: string\): boolean \{\s*runningTick\.value\s*return running\.has\(id\)/.test(srcConv33),

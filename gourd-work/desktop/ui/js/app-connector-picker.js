@@ -41,8 +41,26 @@
     var currentSession = '';
     // 会话级缓存 { sessionId: [names] }
     var sessionPickMap = {};
-    // 已启用连接器清单缓存（打开下拉时刷新；安装/开关后下次打开自然更新）
+    // 该会话是否已有**权威基线**（后端回填 / 新建继承）。false = 服务端值还没到，
+    // 此时的本地选择只是「基线未知的乐观值」，不能当成会话真源。
+    var sessionBackfilled = {};
+    // 回填到达**之前**用户先做的勾选增量 { sessionId: [{ name, on }] }。
+    // 回填到达时以服务端值为基线重放，避免「先点一下」把会话原有选择整份覆盖。
+    var pendingToggles = {};
+    // 每会话一条串行提交链 { sessionId: { seq, inFlight, pending, base, baseKnown,
+    // confirmed, confirmedKnown } }。后端 /web/chat/mcp/select 是 last-write-wins、
+    // 没有版本号，所以顺序只能由前端保证：同一会话同时最多一个在途 POST，
+    // 期间的新快照只保留最新一份。
+    var persistState = {};
+    // 已启用连接器清单缓存（首屏加载图标元信息；每次打开面板再刷新）
     var serverList = null;
+    var listLoadInFlight = false;
+    var listLoadInFlightPrunes = false;
+    var listLoadRefreshQueued = false;
+    var listLoadPruneSession = '';
+    var listLoadPruneSequence = 0;
+    var sessionSwitchSeq = 0;
+
     // 已授权的 CLI 形态连接器（企微/钉钉/飞书…）。它们**不落 settings.json**，
     // 永远不在 serverList 里，但用户装了就得看得见 —— 2026-12-12 报障「连接器装了，
     // 创建任务时却选不到」的真因就是这里只有 MCP 一路。
@@ -181,6 +199,47 @@
         if (typeof window.repositionPlusSubmenus === 'function') window.repositionPlusSubmenus();
     }
 
+    // 摘要只显示选择本身的前三个图标，数量始终是完整选择总数（绝不是剩余项数）。
+    // 未加载元信息或清单请求失败时仍用选择键生成字母底；清单稍后到达会原位补齐图标。
+    function pickedIconItem(name) {
+        for (var i = 0; i < (serverList || []).length; i++) {
+            var server = serverList[i];
+            if (server && server.name === name && server.enabled !== false) return server;
+        }
+        for (var j = 0; j < cliList.length; j++) {
+            var cli = cliList[j];
+            if (cli && cli.pick_key === name && cli.authorized && cli.enabled !== false) {
+                return {
+                    name: name,
+                    displayName: cli.chinese_name || cli.name || cli.id || name,
+                    iconUrl: cli.logo_url
+                };
+            }
+        }
+        return { name: name, displayName: name };
+    }
+
+    function renderPickedSummary() {
+        var count = currentPicked.length;
+        var label = t('app.conn_pick_label') + ' · ' + count;
+        $('.conn-picked-summary').each(function () {
+            var $button = $(this);
+            $button.prop('hidden', count === 0);
+            if (!count) {
+                $button.html('').attr('aria-label', t('app.conn_pick_label')).attr('title', t('app.conn_pick_label'));
+                return;
+            }
+            var icons = '';
+            for (var i = 0; i < Math.min(3, count); i++) {
+                icons += iconHtml(pickedIconItem(currentPicked[i]));
+            }
+            $button.html('<span class="conn-picked-icons" aria-hidden="true">' + icons + '</span>'
+                + '<span class="conn-picked-count" aria-hidden="true">' + count + '</span>')
+                .attr('aria-label', label)
+                .attr('title', label);
+        });
+    }
+
     function renderLabel() {
         var n = currentPicked.length;
         $('.plus-submenu-trigger[data-submenu$="ConnectorPanel"]').each(function () {
@@ -197,46 +256,184 @@
 
     function render() {
         renderLabel();
+        renderPickedSummary();
         renderDropdown();
     }
 
     /* ===== 选择与持久化 ===== */
+
+    function sameList(a, b) {
+        if (a.length !== b.length) return false;
+        for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+    }
+
+    function persistStateFor(session) {
+        return persistState[session] || (persistState[session] = {
+            seq: 0,
+            inFlight: false,
+            pending: null,
+            base: null,          // 最近一次后端回填的服务端值
+            baseKnown: false,
+            confirmed: null,     // 最近一次服务端确认（HTTP+业务 code 200）写入的值
+            confirmedKnown: false
+        });
+    }
+
+    function setLocalSelection(session, picked) {
+        sessionPickMap[session] = picked.slice();
+        if (session === currentSession) currentPicked = picked.slice();
+    }
+
     function persist(session, picked) {
         if (!session) return;
+        var st = persistStateFor(session);
+        st.seq++;
+        // 只保留最新一份快照：在途期间的中间态既不该发出去，也不该排在旧快照后面。
+        st.pending = { seq: st.seq, picked: normalizePicked(picked) };
+        pumpPersist(session);
+    }
+
+    function pumpPersist(session) {
+        var st = persistState[session];
+        if (!st || st.inFlight || !st.pending) return;
+        var job = st.pending;
+        var picked = job.picked;
+        st.pending = null;
+        st.inFlight = true;
+        var settled = false;
+        function settle(ok) {
+            if (settled) return;
+            settled = true;
+            st.inFlight = false;
+            if (ok) {
+                st.confirmed = job.picked.slice();
+                st.confirmedKnown = true;
+            }
+            // 期间又产生了新快照 → 串行续发（服务端只会按点击顺序看到快照）。
+            if (st.pending) { pumpPersist(session); return; }
+            if (!ok) revertFailedPersist(session, st);
+        }
         $.ajax({
             url: SELECT_URL,
             type: 'POST',
             // 与模型/档位选择器同一归属口径：缺头会写出第二份 context.json
             headers: (typeof window.sessionCwdHeaders === 'function') ? window.sessionCwdHeaders(session) : {},
             data: { sessionId: session, servers: JSON.stringify(picked) }
+        }).done(function (resp) {
+            // HTTP 200 ≠ 业务成功：code!=200（载荷被拒）时服务端什么都没写，必须按失败回滚。
+            if (resp && resp.code === 200) { settle(true); return; }
+            console.error('[conn-picker] select rejected:', resp && resp.code);
+            if (typeof window.showToast === 'function') window.showToast(t('app.conn_pick_failed'), 'error');
+            settle(false);
         }).fail(function (err) {
             console.error('[conn-picker] select failed:', err && err.status);
             if (typeof window.showToast === 'function') window.showToast(t('app.conn_pick_failed'), 'error');
+            settle(false);
         });
+    }
+
+    // 提交失败后界面不能停在没写进去的乐观值：回滚到服务端真实状态。
+    function revertFailedPersist(session, st) {
+        if (st.confirmedKnown) {
+            setLocalSelection(session, st.confirmed);
+        } else if (st.baseKnown) {
+            setLocalSelection(session, st.base);
+        } else {
+            // 服务端状态完全未知（回填未到 + 首次写入就失败）：丢掉回填前的本地增量，
+            // 允许在途回填按服务端基线生效，并主动重拉一次权威值。
+            delete pendingToggles[session];
+            delete sessionBackfilled[session];
+            delete sessionPickMap[session];
+            if (session === currentSession) currentPicked = [];
+            resyncSelection(session);
+        }
+        render();
+    }
+
+    // 权威重同步：与 refreshSessionModel 同一 URL 口径（同一 __scope 段），只取 mcpServers。
+    function resyncSelection(session) {
+        var url = (typeof window.__gworkSessionModelsUrl === 'function')
+            ? window.__gworkSessionModelsUrl(session)
+            : '/web/chat/models?sessionId=' + encodeURIComponent(session);
+        $.ajax({
+            url: apiUrl(url),
+            type: 'GET',
+            headers: (typeof window.sessionCwdHeaders === 'function') ? window.sessionCwdHeaders(session) : {}
+        }).done(function (resp) {
+            if (!resp || resp.code !== 200 || !resp.data) return;
+            applyAuthoritativeSelection(session, resp.data.mcpServers);
+        });
+    }
+
+    function applyAuthoritativeSelection(sessionId, picked) {
+        if (!sessionId) return;
+        var st = persistState[sessionId];
+        // 重同步在途期间用户又改了选择 / 还有写入没落地：以用户操作为准，不覆盖。
+        if (pendingToggles[sessionId] || (st && (st.inFlight || st.pending))) return;
+        var value = normalizePicked(picked);
+        sessionBackfilled[sessionId] = true;
+        setLocalSelection(sessionId, value);
+        var state = persistStateFor(sessionId);
+        state.base = value.slice();
+        state.baseKnown = true;
+        state.confirmed = value.slice();
+        state.confirmedKnown = true;
+        render();
     }
 
     function toggle(name) {
         if (!name) return;
+        var session = currentSessionId();
         var idx = currentPicked.indexOf(name);
-        if (idx >= 0) currentPicked.splice(idx, 1);
-        else currentPicked.push(name);
-        currentSession = currentSessionId();
-        if (currentSession) sessionPickMap[currentSession] = currentPicked.slice();
+        var on = idx < 0;
+        if (on) currentPicked.push(name);
+        else currentPicked.splice(idx, 1);
+        currentSession = session;
+        if (session) {
+            sessionPickMap[session] = currentPicked.slice();
+            if (!sessionBackfilled[session]) {
+                // 该会话的服务端基线还没回填：先记增量，回填到达后以基线重放。
+                // 否则这一下点击提交的快照不含会话原有选择，会把它们整份覆盖掉。
+                (pendingToggles[session] = pendingToggles[session] || []).push({ name: name, on: on });
+            }
+        }
         render();
-        persist(currentSession, currentPicked.slice());
+        persist(session, currentPicked.slice());
     }
 
     /* ===== 会话联动（与 app-access-mode.js 同构） ===== */
 
-    // 后端回填：refreshSessionModel 同一响应调用；本端已有认知时不覆盖。
+    // 后端回填：refreshSessionModel 同一响应调用。
+    // 已有权威基线的会话不覆盖（本地选择优先）；回填前用户先点过的那几下，
+    // 以服务端值为基线重放，并把合并结果补写回服务端。
     function applyServerSelection(sessionId, picked) {
         if (!sessionId) return;
-        if (sessionPickMap[sessionId]) return;
-        sessionPickMap[sessionId] = normalizePicked(picked); // null → []
+        if (sessionBackfilled[sessionId]) return;
+        var base = normalizePicked(picked); // null → []
+        sessionBackfilled[sessionId] = true;
+        var deltas = pendingToggles[sessionId] || [];
+        delete pendingToggles[sessionId];
+        var merged = base.slice();
+        for (var i = 0; i < deltas.length; i++) {
+            var at = merged.indexOf(deltas[i].name);
+            if (deltas[i].on && at < 0) merged.push(deltas[i].name);
+            if (!deltas[i].on && at >= 0) merged.splice(at, 1);
+        }
+        sessionPickMap[sessionId] = merged.slice();
+        var st = persistStateFor(sessionId);
+        st.base = base.slice();
+        st.baseKnown = true;
+        if (!st.inFlight && !st.pending) {
+            st.confirmed = base.slice();
+            st.confirmedKnown = true;
+        }
         if (sessionId === currentSessionId() && currentSession === sessionId) {
-            currentPicked = sessionPickMap[sessionId].slice();
+            currentPicked = merged.slice();
             render();
         }
+        // 回填前点过：先发出去的那份快照不含基线，必须把合并结果补写回去。
+        if (deltas.length && !sameList(merged, base)) persist(sessionId, merged.slice());
     }
 
     // 新建会话继承（inheritSelectionToSession 调用）：写缓存 + 异步落盘。
@@ -245,11 +442,23 @@
         if (!newSessionId) return;
         var picked = currentPicked.slice();
         sessionPickMap[newSessionId] = picked;
+        sessionBackfilled[newSessionId] = true;
+        delete pendingToggles[newSessionId];
         persist(newSessionId, picked);
     }
 
     function onSessionSwitch(sessionId) {
         sessionId = sessionId || currentSessionId();
+        if (sessionId !== currentSession) {
+            sessionSwitchSeq++;
+            if (listLoadInFlightPrunes && listLoadPruneSession !== sessionId) {
+                listLoadInFlightPrunes = false;
+                listLoadRefreshQueued = true;
+                listLoadPruneSequence = sessionSwitchSeq;
+            } else if (listLoadRefreshQueued) {
+                listLoadPruneSequence = sessionSwitchSeq;
+            }
+        }
         currentSession = sessionId;
         currentPicked = (sessionId && sessionPickMap[sessionId]) ? sessionPickMap[sessionId].slice() : [];
         render();
@@ -275,28 +484,61 @@
      * 它的勾选值（`pick_key`）与 MCP 服务器名进同一个 currentPicked 数组，由内核统一
      * 解释——前端不区分形态，只提交选择。 */
     function loadCliServers() {
-        return $.get(apiUrl(CLI_LIST_URL), function (resp) {
-            cliList = (resp && resp.code === 200 && resp.data && Array.isArray(resp.data.connectors))
-                ? resp.data.connectors : [];
+        var succeeded = false;
+        var request = $.get(apiUrl(CLI_LIST_URL), function (resp) {
+            if (!resp || resp.code !== 200 || !resp.data || !Array.isArray(resp.data.connectors)) {
+                // 响应结构异常 ≠「没有 CLI」：保留上一份缓存（与 MCP 分支同口径），
+                // 否则一次抖动就让 CLI 选项整体消失、已选摘要退回字母底。
+                return;
+            }
+            cliList = resp.data.connectors;
+            succeeded = true;
         }).fail(function () {
-            cliList = [];
+            // 网络失败同样保留最近一份 CLI 元信息；succeeded 保持 false，本次不参与修剪。
         });
+        return { request: request, succeeded: function () { return succeeded; } };
     }
 
-    function loadServers(cb) {
-        // 两路并行，渲染以**都回来**为准（否则会先画一次缺 CLI 的中间态再闪一下）。
-        var cliDone = loadCliServers();
-        $.get(apiUrl(SERVERS_URL), function (resp) {
-            serverList = (resp && resp.code === 200 && Array.isArray(resp.data)) ? resp.data : [];
-            cliDone.always(function () {
-                // 选择项与清单对齐：连接器被删除/停用后，label 的「· N」不得虚计，
-                // 否则用户以为它还生效（实际内核已无此服务器）。仅修剪显示与内存，
-                // 持久化留给下一次用户操作——打开下拉这种读动作不产生写副作用。
-                //
-                // ⚠ 存活集合必须是**两路清单的并集**：CLI 的勾选值（`cli:<id>`）
-                // 永远不在 settings.json 的 MCP 清单里，若只按 MCP 清单修剪，用户
-                // 一打开下拉勾选就被清空，label 的数字也随之消失。
-                // 两路都空（请求竞态/一个都没装）时不修剪，避免误清空。
+    function loadServers(pruneSelection) {
+        // init 正在拉图标元信息时用户打开了面板，则在首轮响应后再做一次权威刷新；
+        // 若在途请求本身就是打开面板的刷新，则后续打开直接合并。
+        if (listLoadInFlight) {
+            if (pruneSelection && !listLoadInFlightPrunes) {
+                listLoadRefreshQueued = true;
+                listLoadPruneSequence = sessionSwitchSeq;
+            }
+            return;
+        }
+        listLoadInFlight = true;
+        listLoadInFlightPrunes = !!pruneSelection;
+        listLoadPruneSession = pruneSelection ? currentSession : '';
+        listLoadPruneSequence = pruneSelection ? sessionSwitchSeq : 0;
+
+        var cliLoad = loadCliServers();
+        var loadSession = currentSession;
+        var loadSessionSeq = sessionSwitchSeq;
+        var mcpFinished = false;
+        var cliFinished = false;
+        var mcpSucceeded = false;
+        var finished = false;
+
+        function finish() {
+            if (finished || !mcpFinished || !cliFinished) return;
+            finished = true;
+            var shouldPrune = listLoadInFlightPrunes;
+            var pruneSession = listLoadPruneSession;
+            var pruneSequence = listLoadPruneSequence;
+            var queuedSequence = listLoadRefreshQueued ? listLoadPruneSequence : -1;
+            listLoadInFlight = false;
+            listLoadInFlightPrunes = false;
+            listLoadPruneSession = '';
+            listLoadPruneSequence = 0;
+
+            // 初始元信息读取只为摘要图标服务，不触碰 selection/sessionPickMap；只有用户主动
+            // 打开选择面板触发的刷新，才保留既有「清单对齐」语义。
+            if (shouldPrune && mcpSucceeded && cliLoad.succeeded()
+                && pruneSession === currentSession && loadSession === currentSession
+                && loadSessionSeq === sessionSwitchSeq && pruneSequence === sessionSwitchSeq) {
                 var alive = {};
                 for (var i = 0; i < serverList.length; i++) {
                     var it = serverList[i];
@@ -306,22 +548,40 @@
                     var c = cliList[j];
                     if (c && c.authorized && c.enabled !== false && c.pick_key) alive[c.pick_key] = true;
                 }
-                if (serverList.length || cliList.length) {
-                    var pruned = currentPicked.filter(function (n) { return alive[n]; });
-                    if (pruned.length !== currentPicked.length) {
-                        currentPicked = pruned;
-                        if (currentSession) sessionPickMap[currentSession] = currentPicked.slice();
-                    }
+                var pruned = currentPicked.filter(function (n) { return alive[n]; });
+                if (pruned.length !== currentPicked.length) {
+                    currentPicked = pruned;
+                    if (currentSession) sessionPickMap[currentSession] = currentPicked.slice();
+                    // 修剪必须落盘：只改前端的话服务端仍留着已失效的选择，
+                    // 连接器重新启用后会在下一轮自己「复活」。两路清单都成功返回空
+                    // 数组同样要修剪（那时所有选择都已失效），不能再用长度短路跳过。
+                    persist(currentSession, currentPicked.slice());
                 }
-                render();
-                if (cb) cb();
-            });
-        }).fail(function () {
-            serverList = [];
-            cliDone.always(function () {
-                render();
-                if (cb) cb();
-            });
+            }
+            render();
+            if (listLoadRefreshQueued) {
+                listLoadRefreshQueued = false;
+                listLoadInFlightPrunes = false;
+                if (queuedSequence === sessionSwitchSeq) loadServers(true);
+                else listLoadPruneSequence = 0;
+            }
+        }
+
+        var mcpRequest = $.get(apiUrl(SERVERS_URL), function (resp) {
+            if (!resp || resp.code !== 200 || !Array.isArray(resp.data)) return;
+            serverList = resp.data;
+            mcpSucceeded = true;
+        });
+        mcpRequest.fail(function () {
+            // 保留最近一份 MCP 元信息；网络失败不能让会话摘要丢失或触发清理。
+        });
+        mcpRequest.always(function () {
+            mcpFinished = true;
+            finish();
+        });
+        cliLoad.request.always(function () {
+            cliFinished = true;
+            finish();
         });
     }
 
@@ -331,7 +591,7 @@
         $(document).on('plus:submenu-open', function (e, panelId) {
             if (panelId !== 'welcomeConnectorPanel' && panelId !== 'chatConnectorPanel') return;
             render();
-            loadServers(); // 每次打开连接器面板刷新可用列表
+            loadServers(true); // 每次打开面板刷新列表，并按活跃集合修剪已失效选择
         });
         $(document).on('input', '.plus-submenu-connectors .plus-submenu-search-input', function () {
             var $list = $(this).closest('.plus-submenu').find('.conn-submenu-list');
@@ -355,6 +615,24 @@
             var index = $items.index(this) + (e.key === 'ArrowDown' ? 1 : -1);
             if (index < 0) $(this).closest('.plus-submenu').find('.plus-submenu-search-input').trigger('focus');
             else $items.eq(Math.min(index, $items.length - 1)).trigger('focus');
+        });
+        // 摘要复用原始 + 菜单入口，避免第二套弹层状态与 aria-expanded 状态机。
+        // ⚠ 不得在 mousedown 里先 closePlusMenus：app-ui 的「点击外部关闭」已经放行摘要，
+        // 提前关闭会把原 trigger 的 aria-expanded 抹成 false，随后的 click 就把「已打开」
+        // 误判成「未打开」而重新打开 —— 摘要永远收不起来。开合判定统一放在 click。
+        $(document).on('click', '.conn-picked-summary', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var panel = this.getAttribute('data-panel');
+            var $trigger = $('.plus-submenu-trigger[data-submenu="' + panel + '"]').first();
+            if (!$trigger.length) return;
+            // 展开态必须在关闭之前读：closePlusMenus 会把所有 trigger 抹成 false。
+            var wasOpen = $trigger.attr('aria-expanded') === 'true';
+            if (typeof window.closePlusMenus === 'function') window.closePlusMenus(null);
+            // 同面板已开 → 上面已经把整套 + 菜单收掉，这里直接结束（toggle 关闭）；
+            // 未开 → 走原 trigger 的打开逻辑，状态机与 + 菜单完全一致。
+            if (wasOpen) return;
+            $trigger.trigger('click');
         });
         $('.conn-selector').each(function () {
             var el = this;
@@ -397,6 +675,7 @@
         });
 
         $(document).on('mousedown', function (e) {
+            if ($(e.target).closest('.conn-picked-summary').length) return;
             var inside = $(e.target).closest('.conn-selector')[0];
             $('.conn-selector').each(function () {
                 if (this !== inside) $(this).removeClass('open');
@@ -416,6 +695,9 @@
             currentPicked = sessionPickMap[currentSession].slice();
         }
         render();
+        // 首屏主动加载两路图标元信息：刷新后会话选择由 models 回填，不能等用户先打开 + 面板。
+        // 请求只在 init 与打开面板时发起，不放进 render，避免状态更新导致重复请求。
+        loadServers();
     }
 
     bindUI();

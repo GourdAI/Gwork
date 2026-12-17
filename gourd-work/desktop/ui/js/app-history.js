@@ -5594,6 +5594,13 @@ function modelsScopeSegment(scope) {
         : '__scope=local';
 }
 
+/* 会话上下文回显地址（唯一口径）。连接器选择提交失败后需要向内核重拉一次权威值，
+   必须与 refreshSessionModel 用同一 URL（含 __scope 段，否则远端路由会取错树）；
+   只暴露地址，不触碰模型/上下文缓存，避免把重同步变成第二次模型加载。 */
+window.__gworkSessionModelsUrl = function (sessionId) {
+    return '/web/chat/models?' + ['sessionId=' + encodeURIComponent(sessionId), modelsScopeSegment(modelsRequestScope())].join('&');
+};
+
 // Load model list (once) + selected model for given session
 function loadModels(sessionId, callback) {
     var scope = modelsRequestScope();

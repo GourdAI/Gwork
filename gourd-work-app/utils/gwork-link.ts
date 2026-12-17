@@ -86,6 +86,17 @@ function isUndelivered(err: any): boolean {
 
 /** 后台超时 35s，本地略放宽避免与后台的 502 res 竞争 */
 const REQUEST_TIMEOUT_MS: number = 36000
+/**
+ * 本进程唯一的 reqId 后缀。
+ *
+ * 【为什么不能只用自增序号 · 2026-12 排查】reqId 是后台 `pending` 表的键，而那张表
+ * 按 (userId, deviceId, reqId) 索引、**不含 mobileId**：同一账号的两台手机各自从
+ * `m-1` 开始编号，第二台发出 `m-1` 时会覆盖第一台的条目并 Stop 掉它的 35s 定时器；
+ * 设备对两条请求各回一个 `res(m-1)`，第一个被投递给后一台，前一台的响应被静默丢弃
+ * —— 那台手机只能等自己 36s 的超时，表现为「打开会话一直转圈」。加一段进程内随机
+ * 后缀让 reqId 全局唯一，碰撞不再可能发生（后台无需改动）。
+ */
+const REQ_ID_SUFFIX: string = Math.random().toString(36).slice(2, 8)
 const HEARTBEAT_MS: number = 25000
 const CONNECT_TIMEOUT_MS: number = 15000
 /** 自动重连退避（毫秒），最后一档保持 */
@@ -975,7 +986,7 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 			return Promise.reject(linkFailure(t('link.disconnected'), true))
 		}
 		reqSeq += 1
-		const reqId: string = 'm-' + reqSeq.toString()
+		const reqId: string = 'm-' + reqSeq.toString() + '-' + REQ_ID_SUFFIX
 		const envelope: ApiBody = {
 			type: 'req',
 			reqId: reqId,

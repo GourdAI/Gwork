@@ -407,6 +407,18 @@ body.code-mode .chat-view { container-type: inline-size; container-name: codecha
     .input-toolbar .model-selector-current {
         gap: 0; padding: 5px 7px;
     }
+    /* 320px 最小对话栏也保留连接器摘要：图标与会话档位/电脑控制文案允许收缩，
+       右侧模型/发送区不被工具栏撑宽。摘要仍保留前三图标和完整数字。 */
+    .input-toolbar .toolbar-left { min-width: 0; gap: 0; }
+    .input-toolbar .access-selector, .input-toolbar .computer-selector { flex: 1 1 0; min-width: 0; }
+    .input-toolbar .access-selector-current, .input-toolbar .computer-selector-current { max-width: 100%; min-width: 0; gap: 3px; padding-left: 4px; padding-right: 4px; }
+    .input-toolbar .access-selector-current .access-label, .input-toolbar .computer-selector-current .computer-label { min-width: 0; }
+    .input-toolbar .conn-picked-summary { flex: 0 1 auto; max-width: 72px; gap: 2px; padding-left: 2px; padding-right: 2px; }
+    .input-toolbar .conn-picked-icons .conn-pick-icon { width: 15px; height: 15px; }
+    .input-toolbar .conn-picked-icons .conn-pick-icon + .conn-pick-icon { margin-left: -5px; }
+    /* 计数必须容得下三位数（11px tabular-nums ≈ 6.6px/位）：16px 会把 100+ 截成「10…」，
+       「数量始终是完整总数」的契约在窄栏失效。 */
+    .input-toolbar .conn-picked-count { flex: 0 0 auto; max-width: 24px; }
     /* 窄到放不下三段提示时，只保留最关键的 Enter/Tab 两条，隐去第二个分隔点与换行提示。
        （子节点均为 span，:last-of-type 按标签名匹配不到 .run-hint-sep，故用 nth-child） */
     .run-hint > :nth-child(n+4) {

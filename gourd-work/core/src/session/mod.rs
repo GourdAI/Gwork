@@ -396,6 +396,54 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
+/// Sidecar write throttle.
+///
+/// 【为什么必须限频 · 2026-12 排查】`persist` 只在「本次扫描推进了覆盖」时置位，而
+/// **运行中的会话每帧都在让文件变长**：于是每一次 replay / meta=1 探针 / afterSeq 补帧
+/// 都会把整份 sidecar 重写一遍（548k probe ≈ 23 MB 序列化 + 整份拷贝 + 落盘 + rename），
+/// 就在请求线程上，与真正的扫描抢同一块磁盘；桌面端 15s 一次的运行态对账探针同样中招。
+///
+/// sidecar 只是一个**前缀缓存**，读回时逐字段重新校验（magic/版本/校验和/覆盖长度/
+/// 逐 probe 边界），落后只会让下次冷启动多扫一段尾巴，**永远不会读出错数据**——所以
+/// 跳过写入永远是安全的。规则：无 sidecar 时必写（那正是它存在的理由：把 1.95s 冷扫
+/// 变成 ~40ms 读回）；已有 sidecar 时，只有覆盖推进 ≥ 8 MiB 或距上次落盘 ≥ 120s 才重写。
+const SIDECAR_MIN_ADVANCE_BYTES: u64 = 8 << 20;
+const SIDECAR_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Cap on the throttle bookkeeping map (see `should_persist_sidecar`).
+const SIDECAR_WRITE_LOG_MAX_ENTRIES: usize = 1024;
+
+fn sidecar_write_log() -> &'static Mutex<std::collections::HashMap<PathBuf, (u64, std::time::Instant)>> {
+    static LOG: OnceLock<Mutex<std::collections::HashMap<PathBuf, (u64, std::time::Instant)>>> = OnceLock::new();
+    LOG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Whether this coverage advance is worth rewriting the whole sidecar for.
+/// Always true when no sidecar exists yet (cold-restart path), otherwise
+/// throttled by `SIDECAR_MIN_ADVANCE_BYTES` / `SIDECAR_MIN_INTERVAL`.
+fn should_persist_sidecar(stream: &PathBuf, covered_len: u64) -> bool {
+    if !index_sidecar_path(stream).exists() {
+        return true;
+    }
+    let now = std::time::Instant::now();
+    let mut guard = sidecar_write_log().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_len, last_at)) = guard.get(stream) {
+        let advanced = covered_len.saturating_sub(*last_len);
+        if advanced < SIDECAR_MIN_ADVANCE_BYTES && now.duration_since(*last_at) < SIDECAR_MIN_INTERVAL {
+            return false;
+        }
+    }
+    guard.insert(stream.clone(), (covered_len, now));
+    // Bound the log: one entry per stream path ever persisted, and a desktop
+    // process can touch thousands of sessions over a long run. Losing the
+    // throttle state only costs one extra sidecar write, so dropping it is
+    // strictly cheaper than an unbounded map.
+    if guard.len() > SIDECAR_WRITE_LOG_MAX_ENTRIES {
+        guard.clear();
+        guard.insert(stream.clone(), (covered_len, now));
+    }
+    true
+}
+
 /// Write the index sidecar atomically. Best-effort: a failure here only costs
 /// the next process its cold scan, so it must never fail a replay request.
 fn write_index_sidecar(
@@ -1035,7 +1083,9 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
     // a reader can only ever see a valid-but-older prefix — which the normal
     // append-reuse path then extends — or reject it and rescan.
     if let Some((covered_len, mtime)) = persist {
-        write_index_sidecar(path, covered_len, mtime, &probes, latest_seq, last_run_id.as_deref());
+        if should_persist_sidecar(path, covered_len) {
+            write_index_sidecar(path, covered_len, mtime, &probes, latest_seq, last_run_id.as_deref());
+        }
     }
     (probes, latest_seq, last_run_id)
 }
@@ -1122,6 +1172,12 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
         }
         let mut taken: usize = 0;
         let mut used: u64 = 0;
+        // 【预算只能截尾，绝不能留洞】`read_probe_range` 的闭包无法中止迭代：超预算
+        // 那一行被跳过后 `used` 不再增长，后面任何「放得下剩余预算」的小行都会被重新
+        // 收进来，于是这一页在中间缺帧；而客户端按本页最大 seq 续拉（补帧链靠 seq
+        // 连续推进），缺的那几帧永久丢失——正是「中间一段消息永远加载不出来」的形态。
+        // 因此一旦超预算就整页截断成**连续前缀**，hasMore 仍由 total_after 保持诚实。
+        let mut budget_exhausted = false;
         read_probe_range(path, &probes, begin, read_end, |line, idx| {
             let p = &probes[idx];
             if subs_after(p) == 0 {
@@ -1131,12 +1187,16 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
                 return; // still counted in total_after, just not returned
             }
             if let Some(budget) = max_bytes {
+                if budget_exhausted {
+                    return;
+                }
                 let need = used + p.len as u64;
                 // Keep at least the head frame: an empty recovery page stalls
                 // the client's zero-progress guard worse than a fat one, and
                 // `total_after > events.len()` keeps hasMore truthful so the
                 // paging loop resumes exactly where the budget stopped.
                 if need > budget && taken > 0 {
+                    budget_exhausted = true;
                     return;
                 }
                 used = need;
@@ -4562,6 +4622,47 @@ mod tests {
         assert_eq!(two.events[0]["text"], "一");
         assert_eq!(two.events[1]["text"], "二");
         assert_eq!(two.total_after, 5, "four sub-frames + done");
+    }
+
+    /// 【回归护栏 · 2026-12 code review】After 的字节预算只能把这一页截成**连续前缀**。
+    ///
+    /// 旧实现超预算时只是 `return`（跳过这一行），而 `read_probe_range` 的闭包无法中止
+    /// 迭代：`used` 不再增长，后面任何「放得下剩余预算」的小行都会被重新收进来，页面
+    /// 中间就缺了帧。客户端按本页最大 seq 续拉，缺的那几帧永久丢失。
+    /// 移动端把 After 单页帧数从 500 放大到 5000 后，字节预算成为真正的约束条件，
+    /// 这条路径从「几乎碰不到」变成「长轮次必然碰到」，必须有护栏。
+    #[test]
+    fn after_budget_truncates_to_a_contiguous_prefix() {
+        let s = Scratch::new("after-budget");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-after-budget";
+        let path = store.stream_file(id);
+        let big = "x".repeat(4000);
+        write_stream_line(
+            &path,
+            &format!(r#"{{"type":"text","sessionId":"{id}","eventSeq":1,"text":"a"}}"#),
+        );
+        write_stream_line(
+            &path,
+            &format!(r#"{{"type":"text","sessionId":"{id}","eventSeq":2,"text":"{big}"}}"#),
+        );
+        // 放得下剩余预算的小行：旧实现会把它收进来，在 seq 2 处留洞。
+        write_stream_line(
+            &path,
+            &format!(r#"{{"type":"text","sessionId":"{id}","eventSeq":3,"text":"b"}}"#),
+        );
+
+        let w = load_replay_window_at(
+            &path,
+            ReplayMode::After { after_seq: 0, limit: None, max_bytes: Some(500) },
+        );
+        let seqs: Vec<i64> = w
+            .events
+            .iter()
+            .map(|e| e["eventSeq"].as_i64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![1], "预算截断必须留下连续前缀，绝不能在中间缺帧");
+        assert_eq!(w.total_after, 3, "total_after 保持诚实 → hasMore 仍为真");
     }
 
     /// The `Rounds` projection over a merged line is lossless and keeps the

@@ -133,6 +133,60 @@ const loadingMessages: Map<string, Promise<void>> = new Map<string, Promise<void
 const running: Set<string> = new Set<string>()
 const attached: Set<string> = new Set<string>()
 const runningTick: Ref<number> = ref<number>(0)
+/** 当前请求代次让设备切换、重建及本地/实时状态推进使迟到探测失效。 */
+const runningProbeEpochs: Map<string, number> = new Map<string, number>()
+const pendingProbeEpochs: Map<string, number> = new Map<string, number>()
+let probeEpochSeq: number = 0
+/** 打开时两探针可并发取数，但挂起结果要等 running 决议和补帧完成才能落卡。 */
+const runningProbeTasks: Map<string, Promise<void>> = new Map<string, Promise<void>>()
+const pendingProbes: Set<string> = new Set<string>()
+const pendingProbeTasks: Map<string, Promise<void>> = new Map<string, Promise<void>>()
+const historyEpochs: Map<string, number> = new Map<string, number>()
+let historyEpochSeq: number = 0
+const catchUpRunEpochs: Map<string, number> = new Map<string, number>()
+const probeResumeRequested: Set<string> = new Set<string>()
+/** 打开会话的加载代次：重试/设备切换后，旧 loadMessagesInner 的迟到写入全部作废。 */
+const loadEpochs: Map<string, number> = new Map<string, number>()
+let loadEpochSeq: number = 0
+
+function nextProbeEpoch(): number {
+	probeEpochSeq += 1
+	return probeEpochSeq
+}
+
+function invalidateRunningProbe(id: string): void {
+	runningProbeEpochs.set(id, nextProbeEpoch())
+	// 旧 Promise 仍可结束，但代次检查会禁止它回写。
+}
+
+function invalidatePendingProbe(id: string): void {
+	pendingProbeEpochs.set(id, nextProbeEpoch())
+	if (!pendingProbes.has(id)) return
+	// 【作废必须有人接手 · 2026-12 code review】在途快照被作废后若无人重问，权威挂起卡
+	// 就可能永远补不上：done/error 帧到达时最危险——question 帧若已翻过帧窗口，探针兜底
+	// 是唯一来源（见 probePendingQuestion 注释的三种漏卡）。因此只要有探针在途就登记
+	// 「收尾后重探」；补帧在途时由 catchUpFrames 的收尾接手，否则由本探针自己的收尾接手。
+	// 不会成环：每次重探都需要一次新的帧/历史事件来再次作废。
+	pendingQuestionAfterCatchUp.add(id)
+	probeResumeRequested.add(id)
+}
+
+function invalidateSessionProbes(id: string): void {
+	invalidateRunningProbe(id)
+	invalidatePendingProbe(id)
+}
+
+function invalidateHistory(id: string): void {
+	historyEpochSeq += 1
+	historyEpochs.set(id, historyEpochSeq)
+	invalidateSessionProbes(id)
+}
+
+/** 本端发送/作答/实时帧推进：作废在途的运行态与挂起态探针（它们的结果已过期）。 */
+function advanceLocalRun(id: string): void {
+	invalidateSessionProbes(id)
+}
+
 
 function markRunning(id: string, isAttached: boolean = false): void {
 	if (isAttached) attached.add(id)
@@ -2505,6 +2559,7 @@ function messageFromHistoryRow(row: ApiBody): ChatMessage {
 async function rebuildHistory(id: string): Promise<HistoryResult> {
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null) return { ok: false, degraded: false } as HistoryResult
+	invalidateHistory(id)
 	const devices = useDevices()
 	if (devices.activeDeviceId.value.length === 0) return { ok: false, degraded: false } as HistoryResult
 	// 旧翻页链作废：重建后消息数组已清空，迟到的更早段前插会拼进错序历史
@@ -2637,7 +2692,10 @@ function loadMessages(id: string): Promise<void> {
 		}
 		return Promise.resolve()
 	}
-	const task: Promise<void> = loadMessagesInner(id)
+	loadEpochSeq += 1
+	const loadEpoch: number = loadEpochSeq
+	loadEpochs.set(id, loadEpoch)
+	const task: Promise<void> = loadMessagesInner(id, loadEpoch)
 	loadingMessages.set(id, task)
 	// 【历史骨架屏】首帧就要亮：loadMessagesInner 的第一个 await 之前只铺占位气泡，
 	// 真正的历史要等 replay 往返。这里在挂任务的同时置加载态，UI 立刻出骨架。
@@ -2670,6 +2728,7 @@ function hasReplayContent(conv: Conversation | null): boolean {
 /** 用户点降级提示：清 loaded / in-flight，再走同一套幂等 replay 重建过程与产物卡。 */
 function retryHistory(id: string): void {
 	if (id.length === 0 || conversationOf(id) == null) return
+	invalidateHistory(id)
 	loaded.delete(id)
 	loadingMessages.delete(id)
 	earlierEpoch += 1
@@ -2684,7 +2743,7 @@ function retryHistory(id: string): void {
 	loadMessages(id)
 }
 
-async function loadMessagesInner(id: string): Promise<void> {
+async function loadMessagesInner(id: string, loadEpoch: number): Promise<void> {
 	const devices = useDevices()
 	if (devices.activeDeviceId.value.length === 0) return
 	const conv: Conversation | null = conversationOf(id)
@@ -2701,6 +2760,8 @@ async function loadMessagesInner(id: string): Promise<void> {
 		// ④ loaded 标记：确保所有路径都执行，包括异常处理中
 
 		let built: HistoryResult = await rebuildHistory(id)
+		// 迟到守卫：等待期间被重试/设备切换接管时，本任务不得再写会话状态
+		if (loadEpochs.get(id) !== loadEpoch) return
 		const firstDegraded: boolean = built.degraded
 		const firstHasContent: boolean = hasReplayContent(conversationOf(id))
 		
@@ -2726,6 +2787,7 @@ async function loadMessagesInner(id: string): Promise<void> {
 				// messages 已被二次清空，游标也已更新，不还原，接纳二次状态
 				built = retryBuilt
 			}
+			if (loadEpochs.get(id) !== loadEpoch) return
 			// 否则两次都是完全失败（ok=false, degraded=false），conv.messages=[]，后续走快照兜底
 		}
 		
@@ -2737,6 +2799,7 @@ async function loadMessagesInner(id: string): Promise<void> {
 		if (!hasAnyContent) {
 			await loadTextSnapshot(id)
 			textSnapshotLoaded = true
+			if (loadEpochs.get(id) !== loadEpoch) return
 		}
 		
 		// 【修复 P1-④ loaded 标记】确保正常路径都标记，catch 中也会标记
@@ -2744,28 +2807,24 @@ async function loadMessagesInner(id: string): Promise<void> {
 		// 本会话进入「已加载且空闲」形态：武装空闲运行态对账探针
 		//（桌面端随后在本会话发新消息时，移动端必须能发现并接管，见 armIdleProbe 注释）
 		armIdleProbe()
-		// 设备端仍在进行中的轮次：接 live 流并补帧（replay 已把可见历史铺好）。
-		// 【先接流，再翻更早轮】接流只需要一次轻量探针 + 从游标续拉；更早轮翻页
-		// 是纯展示性补全，绝不能挡在 live 订阅前面（旧实现全量倒拉历史阻塞接流，
-		// 运行中任务「进去一直卡住不动」的直接原因）。
-		await probeRunning(id)
-		// 【空闲会话常驻订阅 · 2026-11-27 远端新轮接管帧级防线】probeRunning 只在命中
-		// running 时登记帧处理器：打开时已完成的会话没有任何订阅，桌面端随后在本会话
-		// 发起新 run 时，内核广播的帧经桌面中转到达手机却无人消费（用户报障真因）。
-		// 常驻登记后，新轮第一条 user 帧即触发 consumeFrame user 分支的远端自接管，
-		// 零延迟长出运行态。onFrame 幂等（Map.set），probeRunning 已登记时原样覆盖。
+		// 【首屏先显示 · 2026-12】历史回放完成即解除首屏加载：运行态和挂起态
+		// 探测在下方启动，不等待其额外中继往返；运行态命中仍由 attachRemoteRun
+		// 完成接流/补帧/看门狗，挂起卡由探针补齐。
+		// 空闲会话在此常驻接收实时帧；历史 replay 已返回，故不会拦住首屏。
+		// probeRunning 命中时 attachRemoteRun 会幂等复用同一处理器。
 		onFrame(id, (sessionId: string, frame: LinkFrame): void => {
 			handleStreamFrame(sessionId, frame)
 		})
-		// 挂起卡兜底：帧窗口可能已翻过 question 帧（见 probePendingQuestion 注释），
-		// 放在 probeRunning 之后——运行中不可能是挂起态，两者互斥，顺序无副作用
-		await probePendingQuestion(id)
+		probeRunning(id)
+		probePendingQuestion(id)
 		// 【2026-12-12 用户拍板：按用户消息分段，到顶才加载】更早轮不再自动翻完。
 		// 旧实现 3s 后 fire-and-forget 连环翻页：长会话十几页的 WS 往返 + 解压 +
 		// 影子渲染 + 整段前插全在用户读最新消息时挤占 UI 线程（「加载还是很慢」主因）。
 		// 现在 hasMore 只驱动聊天顶部的到顶加载（earlierHasMore），
 		// 用户上滑到顶 / 首屏没铺满时每次只拉一页（loadEarlierRounds），历史按需补全。
 	} catch (_) {
+		// 已被重试/设备切换接管：迟到的异常收尾同样不得写回会话
+		if (loadEpochs.get(id) !== loadEpoch) return
 		const current: Conversation | null = conversationOf(id)
 		if (current == null) {
 			loaded.add(id)
@@ -2793,21 +2852,40 @@ async function loadMessagesInner(id: string): Promise<void> {
  *  旧守卫 `if (running.has(id)) return` 会让点开这类会话时空转返回：历史正常加载，
  *  但 live 帧无人消费、done 永远收不到、看门狗也没武装 → 转圈永不熄灭、消息不更新。
  *  修复：幂等守卫只认「已接流」（attached）；列表标记态直接走完整 attachRemoteRun。 */
-async function probeRunning(id: string): Promise<void> {
+function probeRunning(id: string): Promise<void> {
+	const inflight: Promise<void> | undefined = runningProbeTasks.get(id)
+	if (inflight != null) return inflight
+	const task: Promise<void> = probeRunningInner(id)
+	runningProbeTasks.set(id, task)
+	const release = (): void => {
+		if (runningProbeTasks.get(id) === task) runningProbeTasks.delete(id)
+	}
+	task.then(release, release)
+	return task
+}
+
+async function probeRunningInner(id: string): Promise<void> {
 	const conv: Conversation | null = conversationOf(id)
-	if (conv == null) return
-	// 已在接流（busy 分支二次进入 / 历史加载后重复探测）不重复探测：
-	// 否则会重置 startedAt 并二次 replay，耗时统计与缓冲管理都会被打乱
-	if (isAttached(id)) return
+	// 【不能再加「已有探针在途就跳过」的守卫 · 2026-12 code review】空闲对账探针（每 15s
+	// 一跳、每次一整趟中继往返）曾经与本函数共用一个在途标记，却不登记 runningProbeTasks：
+	// 它正在飞时，打开会话的 probeRunning 会被短路成空转——首屏探针根本没发，只能等下一跳
+	// 空闲对账（最多 15s）才接上运行态，正是「打开后一直不显示运行中」。单飞已由外层
+	// probeRunning 的 runningProbeTasks 保证；与空闲探针并发是幂等的（attachRemoteRun /
+	// unmarkRunning 都有守卫），代次只让后发的那条说了算。在途标记因此整体删除。
+	if (conv == null || isAttached(id)) return
+	const epoch: number = nextProbeEpoch()
+	runningProbeEpochs.set(id, epoch)
+	const deviceId: string = useDevices().activeDeviceId.value
 	try {
-		// 【探针必须轻量 · 2026-11-24】旧实现 afterSeq=0&limit=1 走 After 分支：
-		// 内核对整个流文件全量扫描 + 逐帧计数（total_after），长流上这一步就秒级；
 		// rounds=1 只解析末轮窗口，latestSeq 同样是全文件最大 seq，开销有界。
 		const body: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&meta=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv))
+		// 【迟到守卫只认代次/设备/会话存续】会话对象会被改名/置顶/列表刷新整体换新
+		// （messages 数组原样保留），按对象或数组身份判过期会把正常探针全部吞掉。
+		if (runningProbeEpochs.get(id) !== epoch || conversationOf(id) == null || useDevices().activeDeviceId.value !== deviceId || isAttached(id)) return
 		if (!kernelOk(body)) return
 		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
-		if (data.running !== true) return
-		attachRemoteRun(id, data)
+		if (data.running === true) attachRemoteRun(id, data)
+		else if (running.has(id) && !isAttached(id)) unmarkRunning(id)
 	} catch (_) {
 		// 探测失败不打扰：用户发送时会再走 ensureConnected
 	}
@@ -2828,6 +2906,7 @@ function attachRemoteRun(id: string, data: ApiBody): void {
 	// 幂等守卫只认「已接流」：列表行 running=true 点亮的会话也在 running 里，
 	// 但它没有帧处理器/看门狗，必须允许在此完整接管（见 probeRunning 注释）
 	if (isAttached(id)) return
+	invalidateRunningProbe(id)
 	const cursor = cursorOf(id)
 	// 【runId 空值守卫】内核只在 busy 时回 runId（mod.rs:1774 `if busy { last_run_id }`）；
 	// 极端形态（旧内核/快照异常）回空时不得把上一轮权威 runId 覆写成空串，
@@ -2875,19 +2954,26 @@ function armIdleProbe(): void {
 		idleProbeTimer = 0
 		const id: string = activeConvId.value
 		const conv: Conversation | null = id.length > 0 ? conversationOf(id) : null
-		// 无对账目标：空转一跳（不发请求），续武装等下一个目标出现
+		const deviceId: string = useDevices().activeDeviceId.value
+		// 无对账目标：空转一跳（不发请求），续武装等下一个目标出现。
+		// 【代次必须放在这一跳之后 · 2026-12 code review】空转跳若先推进代次，就会把
+		// 正在飞的打开探针结果作废、却又不发自己的探针——那一轮没有任何人接运行态，
+		// 用户看到的就是「打开会话后迟迟不显示运行中」。
 		if (conv == null || !loaded.has(id) || isAttached(id)) {
 			armIdleProbe()
 			return
 		}
+		const epoch: number = nextProbeEpoch()
+		runningProbeEpochs.set(id, epoch)
 		request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&rounds=1&meta=1&idleProbe=1&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(conv)).then((body: ApiBody): void => {
 			armIdleProbe()
-			if (isAttached(id)) return
-			const current: Conversation | null = conversationOf(id)
-			if (current == null) return
+			// 同 probeRunningInner：只按代次/设备/会话存续判迟到，不按对象身份。
+			const stale: boolean = runningProbeEpochs.get(id) !== epoch || conversationOf(id) == null || useDevices().activeDeviceId.value !== deviceId
+			if (stale || isAttached(id)) return
 			if (kernelOk(body)) {
 				const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
 				if (data.running === true) attachRemoteRun(id, data)
+				else if (running.has(id)) unmarkRunning(id)
 			}
 		}, (): void => {
 			// 探针失败不打扰：下一跳再试
@@ -2908,18 +2994,51 @@ function armIdleProbe(): void {
  *
  *  只处理 question：HITL 挂起不在该端点范围（内核 mod.rs:3907 明确 return null），
  *  审批卡靠 hitl 帧 + hitl_released 帧配对，没有权威探针可用。 */
-async function probePendingQuestion(id: string): Promise<void> {
+function probePendingQuestion(id: string): void {
+	if (pendingProbes.has(id)) return
+	pendingProbes.add(id)
+	const task = probePendingQuestionInner(id)
+	pendingProbeTasks.set(id, task)
+	const release = (): void => {
+		if (pendingProbeTasks.get(id) !== task) return
+		pendingProbeTasks.delete(id)
+		pendingProbes.delete(id)
+		if (probeResumeRequested.has(id) && !catchingUp.has(id) && conversationOf(id) != null) {
+			probeResumeRequested.delete(id)
+			pendingQuestionAfterCatchUp.delete(id)
+			probePendingQuestion(id)
+		}
+	}
+	void task.then(release, release)
+}
+
+async function probePendingQuestionInner(id: string): Promise<void> {
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null) return
+	const epoch: number = nextProbeEpoch()
+	pendingProbeEpochs.set(id, epoch)
+	const deviceId: string = useDevices().activeDeviceId.value
+	const runningDecision: Promise<void> | undefined = runningProbeTasks.get(id)
 	try {
 		const body: ApiBody = await request('GET', '/web/chat/pendingQuestion', 'sessionId=' + encodeURIComponent(id), '', rootOf(conv))
+		// 请求并行，应用串到运行态决议/补帧之后；等待只在后台，不延长首屏骨架。
+		if (runningDecision != null) await runningDecision
+		const catchUp: Promise<boolean> | undefined = catchingUp.get(id)
+		if (catchUp != null) {
+			await catchUp
+			if (pendingProbeEpochs.get(id) !== epoch) return
+		}
+		// 【迟到守卫只认代次/设备/会话存续】会话对象会被改名/置顶/列表刷新整体换新
+		// （messages 原样保留），按对象或数组身份判过期会把权威挂起卡整个吞掉。
+		if (pendingProbeEpochs.get(id) !== epoch || conversationOf(id) == null || useDevices().activeDeviceId.value !== deviceId) return
 		if (!kernelOk(body)) return
-		// await 期间会话可能被删/设备切换，放弃回写。
-		// 【不要按 running 短路】挂起期间 running 本来就可能为 true（sendMessage 置起、
-		// done(suspended) 不清），按它拦会把「发送后挂起」这个最常见场景的兜底整个废掉。
-		// 重复建卡由下面「同 actionId 已有卡」守卫兜住（帧链与探针用同一个 notice:<id> 键）。
+		// 不按 running 短路：挂起期间 running 本来就可能为 true；探测开始后发生实时帧时
+		// 由代次（advanceLocalRun/invalidatePendingProbe）作废，不写回快照。
 		const current: Conversation | null = conversationOf(id)
 		if (current == null) return
+		const recovery: Promise<boolean> | undefined = catchingUp.get(id)
+		if (recovery != null && !await recovery) return
+		if (pendingProbeEpochs.get(id) !== epoch || conversationOf(id) == null || useDevices().activeDeviceId.value !== deviceId) return
 		const data = body.data
 		if (data == null || typeof data !== 'object') {
 			// 权威 null：本地还挂着未提交的问答卡 = 僵尸卡（他端已答/挂起过期被清）。
@@ -2991,6 +3110,8 @@ async function probePendingQuestion(id: string): Promise<void> {
 		msg.meta = t('chat.interact.pendingMeta')
 	} catch (_) {
 		// 探针失败不打扰用户：下一次进会话会重试
+	} finally {
+		// catch-up 使在途 pending 快照失效时，catch-up 的 release 会在本请求完成后重探。
 	}
 }
 
@@ -3258,9 +3379,11 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	// eventSeq 去重（replay 与 live 重叠、多端广播重复）
 	if (seq > 0 && seq <= cursor.lastSeq) return
 	if (seq > 0) cursor.lastSeq = seq
+	const kind = fieldString(frame, 'type')
+	const isHistoryFrame: boolean = historyReplay.has(sessionId)
+	if (!isHistoryFrame && (kind === 'user' || kind === 'user_input')) advanceLocalRun(sessionId)
 	const runId = fieldString(frame, 'runId')
 	if (runId.length > 0) cursor.runId = runId
-	const kind = fieldString(frame, 'type')
 	const state: TurnState = turnStateOf(sessionId)
 	// 非 text 帧到达先落账在途正文（工具卡插入/收口/用户插话前正文必须完整可见，
 	// 否则过程行挤进正文前面时最后 120ms 的 delta 还悬在缓冲里）
@@ -3355,6 +3478,8 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		//    按他端消息正常插入。
 		const echo: string | undefined = pendingUserEcho.get(sessionId)
 		if (!historyReplay.has(sessionId) && echoMsgId.length === 0 && echo != null && echo === displayText) {
+			invalidateRunningProbe(sessionId)
+			invalidatePendingProbe(sessionId)
 			// 【不能要求全文相等】sendMessage 已把本地 user 行插入列表，内核回显的 text
 			// 却可能被改写（附件 [附件:xxx] 前缀 / Loop 的 loopFilePrefix / 插话合成）。
 			// 旧实现用 echo === text 精确比对：一旦前缀存在就判为「不是本端 echo」，
@@ -3801,6 +3926,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	if (kind === 'question' || kind === 'hitl') {
+		if (kind === 'question') advanceLocalRun(sessionId)
 		const actionId: string = fieldString(frame, 'actionId')
 		const key: string = 'notice:' + (actionId.length > 0 ? actionId : nextBlockId())
 		const isHitl: boolean = kind === 'hitl'
@@ -3899,6 +4025,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	if (kind === 'question_answered' || kind === 'hitl_released') {
+		if (kind === 'question_answered' || kind === 'hitl_released') advanceLocalRun(sessionId)
 		// 内核 WebChunk.java:688-691/715-720：actionId 用于精确回到「那一道题/那次审批」。
 		// 不带 id 时（旧快照恢复）才降级为释放全部挂起卡。
 		// 【挂起恢复 · 终态闸门清零 · 2026-11-27 code review 修复】这两条帧是内核权威
@@ -4058,6 +4185,8 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	if (kind === 'done') {
+		invalidateRunningProbe(sessionId)
+		invalidatePendingProbe(sessionId)
 		if (historyReplay.has(sessionId)) {
 			// 【回放期 done 不是终态】桌面 app-history.js replaySession 里 done 只走 endTurn，
 			// 不 finishStream、不置消息终态。尤其 done(suspended) 之后同一 runId 还会继续
@@ -4104,6 +4233,8 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	if (kind === 'error') {
+		invalidateRunningProbe(sessionId)
+		invalidatePendingProbe(sessionId)
 		const msg: ChatMessage | null = ensureStreamingTail(conv)
 		closeBatch(conv, true)
 		const desc: string = fieldString(frame, 'text')
@@ -4344,6 +4475,8 @@ const replayBuffers: Map<string, LinkFrame[]> = new Map<string, LinkFrame[]>()
  *  两条 replayFrom 并发会互相覆盖 replayBuffers、交错消费同一游标（帧丢失/错序）。
  *  已在途时后来者直接共享同一 Promise。 */
 const catchingUp: Map<string, Promise<boolean>> = new Map<string, Promise<boolean>>()
+/** catch-up 结束后再应用挂起问答快照，避免卡落在旧 AI 尾条或被补帧后的收口状态清掉。 */
+const pendingQuestionAfterCatchUp: Set<string> = new Set<string>()
 
 /** 【逐帧故障隔离 · 2026-11-26 移动端「正文/过程全空只剩已完成」真因修复】
  *  真机（UTS→Kotlin 运行时）对动态 JSON 的取值/转型比纯 JS 严格：单帧消费抛异常时，
@@ -4386,10 +4519,23 @@ function handleStreamFrame(id: string, frame: LinkFrame): void {
 function catchUpFrames(id: string): Promise<boolean> {
 	const inflight: Promise<boolean> | undefined = catchingUp.get(id)
 	if (inflight != null) return inflight
-	const task: Promise<boolean> = replayFrom(id, cursorOf(id).lastSeq)
+	const runEpoch: number = (catchUpRunEpochs.get(id) ?? 0) + 1
+	catchUpRunEpochs.set(id, runEpoch)
+	if (pendingProbes.has(id)) {
+		pendingQuestionAfterCatchUp.add(id)
+		probeResumeRequested.add(id)
+	}
+	const task: Promise<boolean> = replayFrom(id, cursorOf(id).lastSeq, runEpoch)
 	catchingUp.set(id, task)
 	const release = (): void => {
-		if (catchingUp.get(id) === task) catchingUp.delete(id)
+		if (catchingUp.get(id) !== task) return
+		catchingUp.delete(id)
+		if (pendingQuestionAfterCatchUp.has(id) && !pendingProbes.has(id)) {
+			pendingQuestionAfterCatchUp.delete(id)
+			probePendingQuestion(id)
+		} else if (pendingQuestionAfterCatchUp.has(id)) {
+			probeResumeRequested.add(id)
+		}
 	}
 	task.then(release, release)
 	return task
@@ -4406,16 +4552,26 @@ function catchUpFrames(id: string): Promise<boolean> {
  * 消息不加载」的真因：旧实现 40 页硬上限静默截断（长任务流轻松超 2 万帧，
  * 内核注释实测单文件 115k 行），截断后 probeRunning 又因 running=true 早退，
  * 中间整段历史永久缺失，只剩尾部 live 帧往「思考中」占位上贴。 */
-async function replayFrom(id: string, afterSeq: number): Promise<boolean> {
+async function replayFrom(id: string, afterSeq: number, catchUpRunEpoch?: number): Promise<boolean> {
+	if (conversationOf(id) == null) return false
+	const deviceId = useDevices().activeDeviceId.value
+	const historyEpoch = historyEpochs.get(id) ?? 0
+	// 只有经 catchUpFrames 进来的调用参与补帧代次校验；历史兜底 replayFrom(id, 0) 不参与。
+	const catchUpEpoch: number = catchUpRunEpoch ?? -1
 	let cursorSeq: number = afterSeq
 	replayBuffers.set(id, [])
 	try {
 		// 无页数上限（桌面同款）：护栏只防「零进展死循环」——hasMore=true 但整页
 		// 无有效 eventSeq（病态流/坏文件）时游标推不动，再拉也是同一页，必须退出。
 		for (;;) {
-			const pageConv: Conversation | null = conversationOf(id)
-			if (pageConv == null) return false
-			const body: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&afterSeq=' + cursorSeq.toString() + '&limit=500&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(pageConv))
+			const currentBeforeRequest: Conversation | null = conversationOf(id)
+			// 【迟到守卫只认四件事】会话已删 / 设备已切 / 历史已重建 / 更新的补帧已接管。
+			// 绝不按会话对象或 messages 数组身份判过期：改名、置顶、列表刷新都会整体
+			// 换新会话对象（messages 原样保留），按身份判会把正常补帧中途打断，
+			// 中间段永久缺失（正是「消息加载不出来」的形态）。
+			if (currentBeforeRequest == null || useDevices().activeDeviceId.value !== deviceId || (historyEpochs.get(id) ?? 0) !== historyEpoch || (catchUpEpoch >= 0 && (catchUpRunEpochs.get(id) ?? 0) !== catchUpEpoch)) return false
+			const body: ApiBody = await request('GET', '/web/chat/replay', 'sessionId=' + encodeURIComponent(id) + '&afterSeq=' + cursorSeq.toString() + '&limit=' + AFTER_PAGE_FRAMES.toString() + '&maxBytes=' + REPLAY_MAX_BYTES.toString(), '', rootOf(currentBeforeRequest))
+			if (conversationOf(id) == null || useDevices().activeDeviceId.value !== deviceId || (historyEpochs.get(id) ?? 0) !== historyEpoch || (catchUpEpoch >= 0 && (catchUpRunEpochs.get(id) ?? 0) !== catchUpEpoch)) return false
 			if (!kernelOk(body)) return false
 			const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
 			const events = data.events
@@ -4538,6 +4694,17 @@ const EARLIER_PAGE_ROUNDS: number = 8
  *  巨轮（一次工具输出几十万行），无预算会直接撞 16MB 墙断连降级，比慢更糟。
  *  留 24MB：常规会话永远碰不到它（94/94 零截断），极端会话仍能安全切页。 */
 const REPLAY_MAX_BYTES: number = 24 * 1024 * 1024
+/**
+ * After 分页单页帧数上限（补帧 / 无头流兜底共用）。
+ *
+ * 【为什么从 500 放大 · 2026-12 排查】After 分页是**串行**的：每页一次
+ * 手机 → 后台 → 设备 → 内核 的完整往返，内核侧还要为每页重新统计 `total_after`
+ * 并推进索引覆盖。500 帧/页在长流上意味着几十次串行往返（用户报障的「打开要十几秒」
+ * 正是这种形态），而字节预算（24MB 原始行）远在 500 帧之前就够不着——真正卡住分页的
+ * 一直是这个帧数上限。放大到 5000 后，页数降一个数量级，单页体积仍由 maxBytes 兜底
+ * （内核按原始行字节计费，超预算即截断并保持 hasMore 诚实），不会撞 16MB 中继帧墙。
+ */
+const AFTER_PAGE_FRAMES: number = 5000
 /** 更早轮翻页游标（sessionId → 下一页 beforeSeq）与剩余标记 */
 const earlierCursors: Map<string, number> = new Map<string, number>()
 const earlierMore: Set<string> = new Set<string>()
@@ -4578,6 +4745,9 @@ const lastPageRunning: Map<string, boolean> = new Map<string, boolean>()
 const lastPageEmptyWithFrames: Map<string, boolean> = new Map<string, boolean>()
 
 async function replayRoundsPage(id: string): Promise<boolean> {
+	if (conversationOf(id) == null) return false
+	const deviceIdAtStart: string = useDevices().activeDeviceId.value
+	const historyEpochAtStart: number = historyEpochs.get(id) ?? 0
 	replayBuffers.set(id, [])
 	earlierCursors.delete(id)
 	earlierMore.delete(id)
@@ -4596,6 +4766,10 @@ async function replayRoundsPage(id: string): Promise<boolean> {
 		if (pageConv == null) return false
 		const q: string = 'sessionId=' + encodeURIComponent(id) + '&rounds=' + HISTORY_PAGE_ROUNDS.toString() + '&maxBytes=' + REPLAY_MAX_BYTES.toString()
 		const body: ApiBody = await request('GET', '/web/chat/replay', q, '', rootOf(pageConv))
+		// 【迟到守卫只认会话已删/设备已切/历史已重建】不按会话对象或 messages 数组
+		// 身份判过期：改名/置顶/列表刷新会整体换新对象，按身份判会让首屏回放整页作废
+		// → 退化成文本快照/二次重试，正是「打开要等十几秒」的最坏路径。
+		if (conversationOf(id) == null || useDevices().activeDeviceId.value !== deviceIdAtStart || (historyEpochs.get(id) ?? 0) !== historyEpochAtStart) return false
 		if (!kernelOk(body)) return false
 		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
 		if (data.running === true) lastPageRunning.set(id, true)
@@ -4657,7 +4831,8 @@ async function replayRoundsPage(id: string): Promise<boolean> {
 	} catch (_) {
 		return false
 	} finally {
-		replayBuffers.delete(id)
+		// 只在历史未被重建时撤缓冲：重建后的新页可能已建好缓冲，旧页迟到收尾不得清掉它
+		if ((historyEpochs.get(id) ?? 0) === historyEpochAtStart) replayBuffers.delete(id)
 	}
 }
 
@@ -5128,6 +5303,7 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 		}
 	})
 	conv.messages.push(userMsg)
+	advanceLocalRun(id)
 	conv.updatedAt = Date.now()
 	// 登记本端发出的文本：live 流的 user 回显按这条精确去重（不再全文匹配历史）。
 	// 内核 user 帧 text 是带前缀的 wire 文本，登记 wire 口径才能对上。
@@ -5464,6 +5640,7 @@ function submitInteract(id: string, block: ChatBlock, payload: ApiBody, onOk?: (
 		toast('chat.deviceOffline')
 		return
 	}
+	advanceLocalRun(id)
 	block.submitting = true
 	block.submitError = ''
 	// 恢复轮立刻进入流式态：resume 一开始就吐 reason/text 帧，等响应回来再置态会漏开头
@@ -5780,9 +5957,16 @@ function removeConversation(id: string): void {
 	earlierLoadTokens.delete(id)
 	earlierTick.value += 1
 	catchingUp.delete(id)
+	pendingQuestionAfterCatchUp.delete(id)
+	probeResumeRequested.delete(id)
+	catchUpRunEpochs.delete(id)
+	invalidateSessionProbes(id)
 	cursors.delete(id)
 	loaded.delete(id)
 	loadingMessages.delete(id)
+	// 在途加载代次一并作废：被删会话的迟到首屏/快照不得写回（会话对象可能已重建）
+	loadEpochSeq += 1
+	loadEpochs.delete(id)
 	replayBuffers.delete(id)
 	dropTextBuf(id)
 	offFrame(id)
@@ -5817,6 +6001,17 @@ function removeConversation(id: string): void {
 /** 设备切换/登出：清会话缓存与流订阅，再按新设备拉列表（useDevices 单向驱动，无循环依赖） */
 function resetForDeviceChange(): void {
 	refreshGen += 1
+	probeEpochSeq += 1
+	runningProbeEpochs.clear()
+	pendingProbeEpochs.clear()
+	runningProbeTasks.clear()
+	pendingProbes.clear()
+	pendingProbeTasks.clear()
+	probeResumeRequested.clear()
+	historyEpochSeq += 1
+	historyEpochs.clear()
+	catchUpRunEpochs.clear()
+	pendingQuestionAfterCatchUp.clear()
 	listLoading.value = false
 	// 新设备的首屏重新走骨架：旧设备的「已响应过」不能带到新设备上
 	listSettled.value = false
@@ -5847,6 +6042,9 @@ function resetForDeviceChange(): void {
 	earlierLoadTokens.clear()
 	earlierTick.value += 1
 	catchingUp.clear()
+	catchUpRunEpochs.clear()
+	pendingQuestionAfterCatchUp.clear()
+	probeResumeRequested.clear()
 	cursors.clear()
 	loaded.clear()
 	// 列表变更提示的去抖一并作废：旧设备的提示不得往新设备列表上触发拉取
@@ -5857,6 +6055,8 @@ function resetForDeviceChange(): void {
 	listHintPending = false
 	// 在途的历史加载必须丢弃：旧任务的 await 收尾会写回已清空/已切换设备的会话
 	loadingMessages.clear()
+	loadEpochSeq += 1
+	loadEpochs.clear()
 	// 历史骨架屏态一并作废：旧设备的历史拉取不得让新设备首屏卡在骨架上
 	clearHistoryLoading()
 	// 工作区分页游标与在途拉取作废：旧设备翻到一半的窗口不得套到新设备的同名工作区上

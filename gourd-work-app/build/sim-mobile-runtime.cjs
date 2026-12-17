@@ -16,6 +16,7 @@
  *  S6 竞态：双击打开单飞；设备切换作废迟到翻页页/看门狗/补帧。
  *  S7 影子前插附件走真实会话 id（本轮 review 修复）：meta 请求不得打向 id#earlier。
  *  S8 已闭环问答卡对重放帧幂等（不翻回待答态）。
+ *  S33 慢/失败探针与接流竞态：首屏不等探针，catch-up 期间挂起卡安全补建，迟到结果不回写。
  *
  * 运行：node build/sim-mobile-runtime.cjs
  */
@@ -250,7 +251,11 @@ function makeDevice(clock, opts) {
         // 「无 user 帧会话（纯图/续跑/截断流）首屏空 → 快照降级 → 过程卡全丢」的真 bug。
         kernelStrictRounds: opts.kernelStrictRounds === true,
         latency: opts.latency || 0,              // 每次请求的虚拟延迟 ms
+        requestLatency: opts.requestLatency || null, // (path, query, nth) => 独立请求延迟 ms
         failReplay: opts.failReplay || null,     // (query, nth) => boolean 编排失败
+        failRequest: opts.failRequest || null,   // (path, query, nth) => boolean 编排失败
+        pathRequestCounts: new Map(),
+        pendingQuestions: new Map(),
         requests: [],                            // 审计：{method, path, query, at}
         subscribers: new Set(),                  // gate 订阅（sessionId）
         metaRequests: [],
@@ -264,14 +269,22 @@ function makeDevice(clock, opts) {
         }
     };
     dev.request = async (method, apiPath, query, body, root) => {
-        dev.requests.push({ method, path: apiPath, query: query || '', body: body || '', at: clock.now() });
+        const requestInfo = { method, path: apiPath, query: query || '', body: body || '', at: clock.now() };
+        dev.requests.push(requestInfo);
         // 【延迟必须是独立虚拟定时器】不能在请求协程里调 clock.tick：tick 会顺带
         // 执行其它到期业务定时器（3s 翻页/15s 看门狗），造成「响应未回、翻页先跑、
         // epoch 先自增」的假时序，被测代码的防串页守卫会（正确地）丢弃首屏页。
         // 真实世界里请求延迟与定时器互不驱动——这里用一次性 timer + Promise 挂起。
-        if (dev.latency > 0) await clock.sleep(dev.latency); else await drainMicrotasks();
+        const delay = dev.requestLatency ? dev.requestLatency(apiPath, query || '', dev.requests.length) : dev.latency;
+        requestInfo.delay = delay;
+        if (delay > 0) await clock.sleep(delay); else await drainMicrotasks();
         const q = new URLSearchParams(query || '');
         const sid = q.get('sessionId') || '';
+        const requestN = (dev.pathRequestCounts.get(apiPath) || 0) + 1;
+        dev.pathRequestCounts.set(apiPath, requestN);
+        if (dev.failRequest && dev.failRequest(apiPath, query || '', requestN)) {
+            return { code: 504, description: 'simulated request timeout' };
+        }
         if (apiPath === '/web/chat/replay') {
             dev.replayCalls += 1;
             if (dev.failReplay && dev.failReplay(query || '', dev.replayCalls)) {
@@ -279,7 +292,7 @@ function makeDevice(clock, opts) {
             }
             // GET replay 即 ensure gate 订阅（新桌面 device_link.rs 行为；旧桌面 gateEnabled=false 不建）
             if (dev.gateEnabled && sid) dev.subscribers.add(sid);
-            const all = dev.events;
+            const all = dev.events.filter((e) => !e.sessionId || e.sessionId === sid);
             const latestSeq = all.length ? all[all.length - 1].eventSeq : 0;
             if (q.has('afterSeq')) {
                 const after = Number(q.get('afterSeq'));
@@ -357,13 +370,15 @@ function makeDevice(clock, opts) {
         }
         if (apiPath === '/web/chat/messages') {
             const rows = [];
-            dev.events.forEach((e) => {
+            dev.events.filter((e) => !e.sessionId || e.sessionId === sid).forEach((e) => {
                 if (e.type === 'user') rows.push({ role: 'USER', content: e.text || '' });
                 if (e.type === 'text') rows.push({ role: 'ASSISTANT', content: e.text || '' });
             });
             return { code: 200, data: rows };
         }
-        if (apiPath === '/web/chat/pendingQuestion') return { code: 200, data: dev.pendingQuestion ?? null };
+        if (apiPath === '/web/chat/pendingQuestion') {
+            return { code: 200, data: (dev.pendingQuestions && dev.pendingQuestions.get(sid)) ?? dev.pendingQuestion ?? null };
+        }
         if (apiPath === '/web/chat/attachment/meta') {
             dev.metaRequests.push({ sessionId: sid, query: query || '' });
             const items = (q.getAll('paths') || []).map((p) => ({ path: p, dataUrl: 'data:image/png;base64,AAAA' }));
@@ -619,20 +634,36 @@ if (process.env.SIM_DUMP != null && process.env.SIM_DUMP.length > 0) { await dum
 /* S1 首屏一页上屏 + 更早轮【按需】前插（2026-12-12 用户驱动分页） */
 await scenario('S1 长会话首屏只拉一页立即上屏，更早轮由用户触发按页前插', async () => {
     const sid = 'work-s1';
-    const rt = await makeRuntime({ sessionId: sid, latency: 300 });
+    const rt = await makeRuntime({
+        sessionId: sid,
+        requestLatency: (requestPath, query) => requestPath === '/web/chat/replay'
+            ? (query.includes('meta=1') ? 10_000 : 300)
+            : requestPath === '/web/chat/pendingQuestion' ? 10_000 : 0,
+    });
     seedRounds(rt.dev, sid, 45); // 45 轮 × 7 帧 = 315 帧
     const t0 = rt.clock.now();
-    const opening = rt.api.setActive(sid);
-    await rt.clock.tick(1500); // 首屏链路：replay(300)+probe(300)+pendingQuestion(300)
+    rt.api.setActive(sid);
+    await rt.clock.tick(400); // replay(300) 后首屏已显示；两个状态探测此时仍在并行途中
     const visible = rt.conv.messages.length;
+    assert.equal(rt.api.historyLoading.value, false, '首屏回放结束后不得等待运行态/挂起态探测撤骨架');
+    assert.ok(userTexts(rt.conv).length > 0, '首屏历史必须已可见');
+    const runProbe = rt.dev.requests.find((r) => r.path === '/web/chat/replay' && r.query.includes('rounds=1&meta=1'));
+    const questionProbe = rt.dev.requests.find((r) => r.path === '/web/chat/pendingQuestion');
+    assert.ok(runProbe != null && questionProbe != null, '运行态与挂起态兜底探测仍须发起');
+    assert.equal(runProbe.at, questionProbe.at, '两个状态探测必须并行发起，不能串行多付一次中继 RTT');
+    const firstScreenAt = rt.clock.now() - t0;
+    assert.ok(firstScreenAt <= 400, '首屏必须在历史回放返回后立即解除加载态，不能等两个后台探测');
+    assert.equal(rt.dev.requests.find((r) => r.path === '/web/chat/pendingQuestion').delay, 10_000,
+        '探针模拟的真实迟延应远大于首屏回放延迟');
+    await rt.clock.tick(300); // 探针尚未返回，首屏内容保持可见
     // 【2026-12-12 首屏轮数 4→1 · 实测定案】首屏只拉【最新一轮】：响应体是 UTS 同步
     // JSON.parse 的输入，弱网下传输+解析都是白屏时长；且实测 rounds=4&maxBytes=8MB 在
     // 94 条真实会话里有 10 条首屏丢掉了用户自己最后一句提问。rounds=1 让「最新一轮」
     // 成为原子单位，天然保证首屏 = 你的提问 + AI 完整回答；更早轮由用户到顶/点击前插。
     assert.ok(visible >= 2 && visible <= 3, '首屏应只有最新 1 轮(用户行+AI 行)，实际 ' + visible);
     assert.deepEqual(userTexts(rt.conv), ['Q45'], '首屏必须且只有最后一句提问（不得被预算切掉）');
-    const firstScreenAt = rt.clock.now() - t0;
-    assert.ok(firstScreenAt <= 1500, '首屏必须 1.5s 内完成（旧实现全量倒拉要 45/10×300ms 以上）');
+    const initialScreenElapsed = rt.clock.now() - t0;
+    assert.ok(initialScreenElapsed <= 1500, '首屏必须 1.5s 内完成（旧实现全量倒拉要 45/10×300ms 以上）');
     // 【2026-12-12 回归锁】没有用户触发就绝不自动翻页：等 10s 也不得多发一次请求
     await rt.clock.tick(10_000);
     const autoCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && r.query.includes('beforeSeq')).length;
@@ -986,6 +1017,105 @@ await scenario('S9 旧桌面+仍在跑：看门狗必须周期拉增量上屏，
     assert.ok(aiTextOf(tail).includes('final-4'), '收口时补回最后一段正文');
 });
 
+/* S37 探针慢/失败、常驻实时接管与 catch-up/挂起卡竞态（真实 hook + 可编程链路）。 */
+await scenario('S37 状态探针延迟/失败不阻塞首屏，catch-up 与挂起卡/实时事件及设备切换竞态安全', async () => {
+    const sid = 'work-s37';
+    const rt = await makeRuntime({
+        sessionId: sid,
+        requestLatency: (requestPath, query) => {
+            if (requestPath === '/web/chat/pendingQuestion') return 10_000;
+            if (requestPath === '/web/chat/replay' && query.includes('meta=1')) return 10_000;
+            if (requestPath === '/web/chat/replay' && query.includes('afterSeq=')) return 20_000;
+            return 300;
+        },
+    });
+    seedRounds(rt.dev, sid, 2);
+    const seq = rt.dev.events.length + 1;
+    rt.dev.running = true;
+    rt.dev.append({ eventSeq: seq, type: 'user', sessionId: sid, runId: 'run-s33', text: 'catch-up user' });
+    rt.dev.append({ eventSeq: seq + 1, type: 'text', sessionId: sid, runId: 'run-s33', text: 'catch-up body' });
+    rt.dev.append({ eventSeq: seq + 2, type: 'question', sessionId: sid, runId: 'run-s33', actionId: 'q-s33', args: { questions: [{ header: 'catch-up question?', options: [{ label: 'A' }] }] } });
+    rt.dev.append({ eventSeq: seq + 3, type: 'done', sessionId: sid, runId: 'run-s33', suspended: true });
+    rt.dev.pendingQuestions.set(sid, { actionId: 'q-s33', questions: [{ header: 'catch-up question?', options: [{ label: 'A' }] }] });
+    const startedAt = rt.clock.now();
+    rt.api.setActive(sid);
+    await rt.clock.tick(400);
+    assert.equal(rt.api.historyLoading.value, false, '首屏回放(300ms)结束立即撤骨架，不等两个10秒探针');
+    assert.ok(rt.conv.messages.some((m) => m.role === 'user'), '首屏已有回放消息');
+    const runProbe = rt.dev.requests.find((r) => r.path === '/web/chat/replay' && r.query.includes('meta=1'));
+    const questionProbe = rt.dev.requests.find((r) => r.path === '/web/chat/pendingQuestion');
+    assert.ok(runProbe && questionProbe && runProbe.at === questionProbe.at, '两探针同刻并行启动');
+    assert.equal(rt.clock.now() - startedAt, 400, '首屏不随探针耗时增长');
+
+    // 未完成探针期间常驻 user/text/done 帧接管；再打开 catch-up 让挂起探针先返回。
+    await rt.clock.tick(200);
+    const liveUser = { eventSeq: seq + 4, type: 'user', sessionId: sid, runId: 'run-s34', text: 'live takeover' };
+    rt.dev.running = true;
+    rt.dev.emit(liveUser, rt.hooks);
+    rt.dev.emit({ eventSeq: seq + 5, type: 'text', sessionId: sid, runId: 'run-s34', text: 'live body' }, rt.hooks);
+    rt.dev.emit({ eventSeq: seq + 6, type: 'done', sessionId: sid, runId: 'run-s34' }, rt.hooks);
+    rt.dev.running = false;
+    await drainMicrotasks();
+    assert.ok(userTexts(rt.conv).includes('live takeover'), '未完成运行态探针不能阻止常驻 user 帧接管');
+    assert.ok(rt.conv.messages.some((m) => m.role === 'ai' && aiTextOf(m).includes('live body')), '常驻 text 帧应实时入流');
+
+    // catch-up 在途时挂起快照不得抢跑落卡：pendingQuestion(10s) 先回，补帧(20s) 后回。
+    rt.dev.running = true;
+    rt.dev.pendingQuestions.set(sid, { actionId: 'q-race', questions: [{ header: 'new pending?', options: [{ label: 'B' }] }] });
+    const base = rt.dev.events[rt.dev.events.length - 1].eventSeq + 1;
+    // 先发一条 live user 帧让常驻处理器接管（置运行态）；其余帧只落盘不投递，
+    // 必须靠 catch-up 从游标拉回（游标已推进到 base，帧序必须在其后）。
+    rt.dev.emit({ eventSeq: base, type: 'user', sessionId: sid, runId: 'run-race', text: 'start race' }, rt.hooks);
+    rt.dev.append({ eventSeq: base + 1, type: 'text', sessionId: sid, runId: 'run-race', text: 'race answer' });
+    rt.dev.append({ eventSeq: base + 2, type: 'question', sessionId: sid, runId: 'run-race', actionId: 'q-race', args: { questions: [{ header: 'new pending?', options: [{ label: 'B' }] }] } });
+    rt.dev.append({ eventSeq: base + 3, type: 'done', sessionId: sid, runId: 'run-race', suspended: true });
+    await drainMicrotasks();
+    rt.hooks.resume();
+    await rt.clock.tick(500);
+    const afterSeqProbe = rt.dev.requests.find((r) => r.path === '/web/chat/replay' && r.query.includes('afterSeq='));
+    assert.ok(afterSeqProbe != null, '挂起卡竞态必须先真正发出 catch-up 请求');
+    await rt.clock.tick(10_000); // pendingQuestion 已返回，但 catch-up(20s) 仍在途
+    await drainMicrotasks();
+    assert.equal(rt.conv.messages.flatMap((m) => m.blocks).filter((b) => b.actionId === 'q-race').length, 0,
+        '补帧在途时挂起快照不得抢跑落卡（会锚到旧 AI 尾条）');
+    await rt.clock.tick(15_000); // 补帧完成
+    await drainMicrotasks();
+    const cardAfterCatchUp = rt.conv.messages.flatMap((m) => m.blocks).find((b) => b.actionId === 'q-race');
+    assert.ok(cardAfterCatchUp && cardAfterCatchUp.interact === 'question', 'catch-up 后必须存在新挂起卡');
+    assert.ok(cardAfterCatchUp.status === 'warn', '迟到探针不得把挂起卡收成僵尸');
+    assert.ok(rt.conv.messages.some((m) => aiTextOf(m).includes('race answer')), '补帧卡前正文必须保留');
+    // 探针请求失败不得清掉既有首屏消息；强制一个新会话打开并使状态探测失败。
+    const sidFail = 'work-s37-fail';
+    seedRounds(rt.dev, sidFail, 1); // 有历史可看，探针失败不得把它清掉
+    rt.api.conversations.value.push({ id: sidFail, title: 'fail', workspace: '__chat__', pinned: false, updatedAt: 0, messages: [] });
+    rt.dev.failRequest = (requestPath) => requestPath === '/web/chat/pendingQuestion';
+    rt.api.setActive(sidFail);
+    await rt.clock.tick(1000);
+    assert.equal(rt.api.historyLoading.value, false, '挂起探针超时/失败不得遮挡已有消息或骨架态');
+    assert.ok(rt.conv.messages.length >= 1, '探针失败不得清掉已有首屏消息');
+
+    // 切设备后旧同 sid 的迟到运行态/挂起探针均不能回写新设备会话。
+    const sidSwitch = 'work-s37-switch';
+    seedRounds(rt.dev, sidSwitch, 1);
+    rt.api.conversations.value.push({ id: sidSwitch, title: 'switch', workspace: '__chat__', pinned: false, updatedAt: 0, messages: [] });
+    rt.dev.pendingQuestions.set(sidSwitch, { actionId: 'old-q', questions: [{ header: 'old device?', options: [{ label: 'A' }] }] });
+    rt.api.setActive(sidSwitch);
+    await rt.clock.tick(1000);
+    const oldConv = rt.api.conversations.value.find((m) => m.id === sidSwitch);
+    assert.ok(oldConv != null, '设备切换前保留旧对象供迟到响应断言');
+    const oldPendingProbe = rt.dev.requests.find((r) => r.path === '/web/chat/pendingQuestion' && r.query.includes('sessionId=' + encodeURIComponent(sidSwitch)));
+    assert.ok(oldPendingProbe != null, '切设备竞态必须先发出旧设备挂起探针');
+    rt.env.devices.activeDeviceId.value = 'dev-2'; // mock 的 vue.watch 是 no-op：守卫按 deviceId 判定
+    rt.api.removeConversation(sidSwitch);
+    rt.dev.pendingQuestions.delete(sidSwitch); // 新设备侧不再有挂起题，迟到探针必须被守卫拦掉
+    rt.api.conversations.value.push({ id: sidSwitch, title: 'switch-new', workspace: '__chat__', pinned: false, updatedAt: 0, messages: [] });
+    rt.api.setActive(sidSwitch);
+    await rt.clock.tick(20_000);
+    const newConv = rt.api.conversations.value.find((m) => m.id === sidSwitch);
+    assert.ok(newConv != null && newConv !== oldConv, '新设备应创建新的同 sid 会话对象');
+    assert.equal(newConv.messages.flatMap((m) => m.blocks).filter((b) => b.actionId === 'old-q').length, 0, '旧设备迟到挂起探针不得回写新同 sid 会话');
+});
+
 /* S10 旧内核空信封（无 user 帧的流）：绝不降级纯文本快照丢过程轨迹。
  * rebuildHistory 检测「events 空但 latestSeq>0」→ After 全量兜底。 */
 await scenario('S10 旧内核无 user 帧回空信封：After 兜底保住过程轨迹，不降级快照', async () => {
@@ -1050,23 +1180,29 @@ await scenario('S11 真实落盘流回放：过程块/用户行/正文齐全（�
     for (const root of candidates) {
         if (!fs.existsSync(root)) continue;
         const dirs = fs.readdirSync(root).filter((d) => d.startsWith('work-'));
-        // 找一个「多 user 帧 + 多工具帧 + 已完成」的中等规模流（<8MB，避免测试过慢）
+        // 找一个「多 user 帧 + 多工具帧 + 已完成」的流；真实最大文件支持更早轮分页回归。
+        // 【末轮必须有正文】有的真实会话最后一轮只有 retry/done（模型没吐出正文），
+        // 首屏 rounds=1 天然没有正文可看——那是数据形态，不是回放缺陷；拿它断言
+        // 「正文必须可见」会变成随机失败。只选末轮确有 text 帧的会话。
         for (const d of dirs) {
             const p = path.join(root, d, d + '.stream.ndjson');
             if (!fs.existsSync(p)) continue;
             const st = fs.statSync(p);
-            if (st.size < 50_000 || st.size > 8_000_000) continue;
+            if (st.size < 50_000) continue;
             const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/).filter(Boolean);
-            let users = 0, tools = 0, hasDone = false;
+            let users = 0, tools = 0, hasDone = false, lastUser = -1;
+            const parsed = [];
             for (const l of lines) {
                 try {
                     const fr = JSON.parse(l);
-                    if (fr.type === 'user') users++;
+                    parsed.push(fr);
+                    if (fr.type === 'user') { users++; lastUser = parsed.length - 1; }
                     if (fr.type === 'action_end') tools++;
                     if (fr.type === 'done') hasDone = true;
                 } catch (_) {}
             }
-            if (users >= 2 && tools >= 5 && hasDone) { streamFile = { p, lines }; break; }
+            const tailHasText = parsed.slice(lastUser + 1).some((fr) => fr.type === 'text' && (fr.text || '').length > 0);
+            if (users >= 2 && tools >= 5 && hasDone && tailHasText) { streamFile = { p, lines }; break; }
         }
         if (streamFile) break;
     }

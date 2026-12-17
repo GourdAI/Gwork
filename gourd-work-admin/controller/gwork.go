@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,6 +26,10 @@ const (
 	gworkReadTimeout  = 60 * time.Second // §2.4: no frame for 60s means dead
 	gworkPingInterval = 25 * time.Second // §2.4: protocol-level ping every 25s
 	gworkWriteTimeout = 10 * time.Second
+	// Upper bound for the size-scaled write deadline (see
+	// gworkWriteDeadlineFor): a stuck peer must still be cut, just not after
+	// 10s when the frame it is waiting for is legitimately several MB.
+	gworkMaxWriteTimeout = 90 * time.Second
 	// v1.1: /web/chat/input carries inline base64 attachments (<=12MB encoded),
 	// so the frame cap moved from 4MB to 16MB. Keep in sync with the desktop
 	// device_link read limit and PROTOCOL.md §2.1.
@@ -253,6 +258,22 @@ func authenticateGworkWs(c *gin.Context) (int, bool) {
 	return identity.UserID, true
 }
 
+// gworkWriteDeadlineFor scales the per-frame write deadline with the payload
+// size. A flat 10s is fine for control frames but not for a multi-MB replay
+// answer: on a weak mobile link a 7MB res legitimately needs longer than 10s,
+// and missing the deadline tore the whole link down (every in-flight request
+// rejected, 15s of reconnect backoff on the phone, first screen re-fetched).
+// The floor stays 10s for small frames; large frames get one extra second per
+// 64KB (≈64KB/s floor) and are capped at gworkMaxWriteTimeout so a dead peer
+// still gets cut.
+func gworkWriteDeadlineFor(size int) time.Time {
+	deadline := gworkWriteTimeout + time.Duration(size/65536)*time.Second
+	if deadline > gworkMaxWriteTimeout {
+		deadline = gworkMaxWriteTimeout
+	}
+	return time.Now().Add(deadline)
+}
+
 // gworkWritePump is the sole writer goroutine of one websocket: queued text
 // frames plus a 25s protocol-level ping, honoring gorilla's single-writer
 // rule. When conn is closed (hub kick, device offline, buffer overflow) it
@@ -263,7 +284,7 @@ func gworkWritePump(ws *websocket.Conn, conn *service.GworkLinkConn) {
 	defer ticker.Stop()
 	defer ws.Close()
 	writeText := func(payload []byte) bool {
-		_ = ws.SetWriteDeadline(time.Now().Add(gworkWriteTimeout))
+		_ = ws.SetWriteDeadline(gworkWriteDeadlineFor(len(payload)))
 		return ws.WriteMessage(websocket.TextMessage, payload) == nil
 	}
 	for {
@@ -299,6 +320,90 @@ func gworkWritePump(ws *websocket.Conn, conn *service.GworkLinkConn) {
 			}
 		}
 	}
+}
+
+// gworkEnvelopeHead is the only part of an inbound envelope the relay needs to
+// route it. Decoding into it lets the JSON engine skip `body` / `bodyGz` /
+// `payload` instead of materialising them: a replay `res` is several MB and is
+// forwarded byte-for-byte, so decoding it into a map[string]any just to read
+// `type` / `reqId` was pure CPU + GC on the read loop (and it head-of-line
+// blocked every frame queued behind it).
+type gworkEnvelopeHead struct {
+	Type  string `json:"type"`
+	ReqId string `json:"reqId"`
+	Path  string `json:"path"`
+	From  string `json:"from"`
+	// hasFrom is not decoded from JSON: the fallback below sets it when the
+	// frame carries a `from` member of a non-string type, so the caller can
+	// still take the overwrite path instead of injecting a duplicate key.
+	hasFrom bool
+}
+
+// decodeGworkHead reads the routing fields of one envelope.
+//
+// 【为什么不能只解结构体】结构体解码在字段类型不匹配时整帧报错（实测：
+// `{"type":"frame","reqId":{"a":1}}` → "cannot unmarshal object into Go struct
+// field"），而旧实现解 map[string]any 对任何合法 JSON 对象都成功。直接 `continue`
+// 会把这类帧**静默丢弃**：设备的 frame 不再广播（手机缺帧），手机的 req 不再回 403
+// 而是干等 36s 超时——正是「打开会话一直转圈」的形态。因此结构体失败时回落到
+// map 解码 + 类型断言，行为与优化前逐字节一致；只有两条路都失败（根本不是 JSON）
+// 才丢弃。
+func decodeGworkHead(data []byte) (gworkEnvelopeHead, bool) {
+	var head gworkEnvelopeHead
+	if common.Unmarshal(data, &head) == nil {
+		return head, true
+	}
+	var envelope map[string]any
+	if common.Unmarshal(data, &envelope) != nil {
+		return head, false
+	}
+	head.Type, _ = envelope["type"].(string)
+	head.ReqId, _ = envelope["reqId"].(string)
+	head.Path, _ = envelope["path"].(string)
+	head.From, _ = envelope["from"].(string)
+	_, head.hasFrom = envelope["from"]
+	return head, true
+}
+
+// injectGworkFrom returns data with a `"from":"<mobileId>"` member added,
+// without decoding and re-encoding the envelope. /web/chat/input carries up to
+// 12MB of inline base64 attachments, and the old decode → set → encode round
+// trip held three copies of that body on the read loop. The head decode has
+// already proven the frame is JSON; only an object can take a member, and an
+// empty object needs no trailing comma.
+func injectGworkFrom(data []byte, mobileId string) ([]byte, bool) {
+	start := 0
+	for start < len(data) && isGworkJSONSpace(data[start]) {
+		start++
+	}
+	if start >= len(data) || data[start] != '{' {
+		return nil, false
+	}
+	rest := start + 1
+	for rest < len(data) && isGworkJSONSpace(data[rest]) {
+		rest++
+	}
+	quoted := strconv.Quote(mobileId)
+	if rest < len(data) && data[rest] == '}' {
+		// `{}` (or `{ }`): a member with no comma.
+		out := make([]byte, 0, len(data)+len(quoted)+8)
+		out = append(out, data[:start+1]...)
+		out = append(out, `"from":`...)
+		out = append(out, quoted...)
+		out = append(out, data[rest:]...)
+		return out, true
+	}
+	out := make([]byte, 0, len(data)+len(quoted)+9)
+	out = append(out, data[:start+1]...)
+	out = append(out, `"from":`...)
+	out = append(out, quoted...)
+	out = append(out, ',')
+	out = append(out, data[start+1:]...)
+	return out, true
+}
+
+func isGworkJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 // readGworkMessage reads one inbound message with a hard bound on the
@@ -358,16 +463,20 @@ func GworkDeviceLink(c *gin.Context) {
 		return // Upgrade already answered the handshake failure
 	}
 	setGworkCompressionLevel(ws)
-	if err := model.UpsertGworkDevice(userId, deviceId, name, platform, appVersion); err != nil {
-		common.SysError(common.LogText("gwork: failed to upsert device (user=%d device=%s): %v", userId, deviceId, err))
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "database error"), time.Now().Add(gworkWriteTimeout))
-		_ = ws.Close()
-		return
-	}
-
 	conn := service.NewGworkLinkConn()
 	hub := service.DefaultGworkHub
+	// Register before the DB upsert: the upsert is a synchronous write, and
+	// until it returns the device was invisible to the hub, so a phone that
+	// connected inside that window got 404 DEVICE_OFFLINE and fell into its
+	// reconnect backoff (1+2+4+8s). The DB row only carries name/platform for
+	// the device list; routing has always been hub-memory.
 	hub.RegisterDevice(userId, deviceId, conn)
+	if err := model.UpsertGworkDevice(userId, deviceId, name, platform, appVersion); err != nil {
+		// A DB hiccup must not take a healthy link down: the link is the
+		// authoritative online state, and closing it here used to turn one
+		// failed write into "device offline" + a phone-side reconnect storm.
+		common.SysError(common.LogText("gwork: failed to upsert device (user=%d device=%s): %v", userId, deviceId, err))
+	}
 	defer hub.UnregisterDevice(userId, deviceId, conn)
 	defer conn.Close(websocket.CloseNormalClosure, "")
 	go gworkWritePump(ws, conn)
@@ -380,17 +489,16 @@ func GworkDeviceLink(c *gin.Context) {
 		}
 		conn.Touch()
 		_ = ws.SetReadDeadline(time.Now().Add(gworkReadTimeout))
-		var envelope map[string]any
-		if common.Unmarshal(data, &envelope) != nil {
+		head, ok := decodeGworkHead(data)
+		if !ok {
 			continue
 		}
-		switch envelope["type"] {
+		switch head.Type {
 		case "ping":
 			conn.Send([]byte(`{"type":"pong"}`))
 		case "res":
-			reqId, _ := envelope["reqId"].(string)
-			if reqId != "" {
-				hub.RouteRes(userId, deviceId, reqId, data)
+			if head.ReqId != "" {
+				hub.RouteRes(userId, deviceId, head.ReqId, data)
 			}
 		case "frame":
 			hub.BroadcastFrame(userId, deviceId, data)
@@ -450,32 +558,48 @@ func GworkLink(c *gin.Context) {
 		}
 		conn.Touch()
 		_ = ws.SetReadDeadline(time.Now().Add(gworkReadTimeout))
-		var envelope map[string]any
-		if common.Unmarshal(data, &envelope) != nil {
+		head, ok := decodeGworkHead(data)
+		if !ok {
 			continue
 		}
-		switch envelope["type"] {
+		switch head.Type {
 		case "ping":
 			conn.Send([]byte(`{"type":"pong"}`))
 		case "req":
-			reqId, _ := envelope["reqId"].(string)
-			if reqId == "" {
+			if head.ReqId == "" {
 				continue
 			}
-			path, _ := envelope["path"].(string)
-			if !slices.Contains(gworkPathWhitelist, path) {
+			if !slices.Contains(gworkPathWhitelist, head.Path) {
 				body, _ := common.Marshal(map[string]any{"code": 403, "description": "path not allowed"})
-				res, _ := common.Marshal(map[string]any{"type": "res", "reqId": reqId, "status": 403, "body": string(body)})
+				res, _ := common.Marshal(map[string]any{"type": "res", "reqId": head.ReqId, "status": 403, "body": string(body)})
 				conn.Send(res)
 				continue
 			}
-			envelope["from"] = mobileId
-			forwarded, err := common.Marshal(envelope)
-			if err != nil {
+			forwarded, injected := injectGworkFrom(data, mobileId)
+			if head.From != "" || head.hasFrom {
+				// The client must not choose its own routing id (protocol
+				// §3.1: `from` is relay-assigned). Byte injection would leave
+				// the client's key in place as a duplicate, so the rare frame
+				// that carries one (any type, including null / "" / a number)
+				// still takes the decode → overwrite → encode path, exactly as
+				// before this optimisation.
+				var envelope map[string]any
+				if common.Unmarshal(data, &envelope) != nil {
+					continue
+				}
+				envelope["from"] = mobileId
+				var err error
+				forwarded, err = common.Marshal(envelope)
+				if err != nil {
+					continue
+				}
+				injected = true
+			}
+			if !injected {
 				continue
 			}
-			if !hub.RouteReq(userId, deviceId, mobileId, conn, reqId, forwarded) {
-				conn.Send(service.GworkDeviceOfflineRes(reqId))
+			if !hub.RouteReq(userId, deviceId, mobileId, conn, head.ReqId, forwarded) {
+				conn.Send(service.GworkDeviceOfflineRes(head.ReqId))
 			}
 		default:
 			// Mobile connections may only send req/ping (protocol §3.1).
