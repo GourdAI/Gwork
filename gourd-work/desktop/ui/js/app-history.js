@@ -4163,6 +4163,9 @@ function clearSkillChips(fromWelcome) {
 window.getSkillChipIds = getSkillChipIds;
 window.getSkillChips = getSkillChips;
 window.clearSkillChips = clearSkillChips;
+/* 对外暴露挂卡入口：技能二级面板（app-skill-picker.js）点选时直接调它，
+   与 `/` 补全选中技能走的是同一个函数 —— 重复挂卡被拒、chip 显隐同步都只有一份实现。 */
+window.addSkillChip = addSkillChip;
 
 /* chip 的删除按钮：委托到 document，删后同步所属容器可见性 */
 $(document).on('click', '.skill-chip-x', function (e) {
@@ -4345,10 +4348,13 @@ function triggerCmdComplete(inputEl, completeEl, prefix) {
 }
 
 
-$('#welcomeSkillBtn, #welcomeAgentBtn').on('click', function() {
+/* 「子代理」菜单项仍直开 `/` 补全（它只有 @ 路由一种形态，没有二级列表可画）。
+   「技能」自 2026-12-17 起改为二级面板（见 app-skill-picker.js）：面板与连接器同构
+   （搜索 + 列表 + 管理入口），点选走 addSkillChip —— 同一个挂卡函数，仍可用 `/` 快捷触发。 */
+$('#welcomeAgentBtn').on('click', function() {
     triggerCmdComplete(welcomeInput, $welcomeCmdComplete[0], '/');
 });
-$('#chatSkillBtn, #chatAgentBtn').on('click', function() {
+$('#chatAgentBtn').on('click', function() {
     triggerCmdComplete(chatInput, $chatCmdComplete[0], '/');
 });
 
@@ -4397,13 +4403,13 @@ $chatCmdComplete.on('click', function(e) {
 });
 
 // Hide on outside click
-/* 「技能」与「子代理」两个菜单项现在都直接开同一个 / 面板（本文件的按钮 handler 先跑，
-   随后事件冒泡到这里），所以两者都必须排除在外 —— 漏掉任何一个，面板都会「刚打开就被
-   这次点击关掉」，表现就是点了没反应。 */
+/* 「子代理」菜单项直接开 `/` 面板（本文件的按钮 handler 先跑，随后事件冒泡到这里），
+   所以必须排除在外 —— 漏掉它，面板会「刚打开就被这次点击关掉」，表现就是点了没反应。
+   「技能」菜单项自 2026-12-17 起改为二级面板（app-skill-picker.js），不再开 `/` 面板，
+   因此从这份排除名单里移除（留着无害但会掩盖「面板其实不该由它打开」这个事实）。 */
 $(document).on('click', function(e) {
     var $target = $(e.target);
     if (!$target.closest('.cmd-complete').length && !$target.closest('textarea').length
-            && !$target.closest('#welcomeSkillBtn').length && !$target.closest('#chatSkillBtn').length
             && !$target.closest('#welcomeAgentBtn').length && !$target.closest('#chatAgentBtn').length) {
         hideCmdComplete();
     }

@@ -30,6 +30,8 @@ const CORE = path.join(ROOT, 'gourd-work', 'core', 'src');
 const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
 
 const computerJs = read(path.join(UI, 'js', 'app-computer-use.js'));
+/* 【2026-12-17 公共封装】风险确认弹窗已收敛到 app-composer-kit.js（聊天页与定时任务页共用）。 */
+const kitJs = read(path.join(UI, 'js', 'app-composer-kit.js'));
 const chatHtml = read(path.join(UI, 'chat.html'));
 const bootstrap = read(path.join(UI, 'js', 'app-bootstrap.js'));
 const historyJs = read(path.join(UI, 'js', 'app-history.js'));
@@ -54,18 +56,24 @@ const I18N_KEYS = [
 ];
 
 test('① 双宿主 DOM：欢迎页托盘 + 对话页工具栏各有一个开关，id 不重复', () => {
+    /* 【2026-12-17 用户拍板「整个对话框抽成公共的，三处共用一个组件」】
+       骨架已收进 app-composer-dom.js，chat.html 里换成占位节点。断言改读公共组件的
+       **真实产出** —— 钉的是「节点存在、唯一、且位置与现状一致」，不是文件位置。 */
+    const composerDom = require(path.join(UI, 'js', 'app-composer-dom.js'));
+    const welcome = composerDom.html(composerDom.CONFIGS.welcome);
+    const chat = composerDom.html(composerDom.CONFIGS.chat);
     for (const id of ['welcomeComputerSelector', 'welcomeComputerCurrent', 'chatComputerSelector', 'chatComputerCurrent']) {
-        const n = chatHtml.split('id="' + id + '"').length - 1;
+        const n = (welcome + chat).split('id="' + id + '"').length - 1;
         assert.equal(n, 1, id + ' 必须恰好出现一次');
     }
-    assert.match(chatHtml, /class="computer-selector composer-tray-item" id="welcomeComputerSelector"/,
+    assert.match(welcome, /class="computer-selector composer-tray-item" id="welcomeComputerSelector"/,
         '欢迎页宿主在 composer-tray 内（与项目/权限/连接器选择器并排）');
-    assert.match(chatHtml, /class="computer-selector composer-tray-item" id="chatComputerSelector"/,
+    assert.match(chat, /class="computer-selector composer-tray-item" id="chatComputerSelector"/,
         '对话页宿主在 input-toolbar 左区');
     // 静态 label 带 data-i18n（首帧翻译），开/关文案由 JS 动态改写
-    assert.match(chatHtml, /class="computer-label" data-i18n="app\.computer_off"/);
+    assert.match(welcome + chat, /class="computer-label" data-i18n="app\.computer_off"/);
     // 无障碍：开关必须暴露按压态
-    assert.match(chatHtml, /aria-pressed="false"/);
+    assert.match(welcome + chat, /aria-pressed="false"/);
 });
 
 test('② 脚本装载：app-computer-use.js 在 app-access-mode / app-connector-picker 之后', () => {
@@ -75,32 +83,40 @@ test('② 脚本装载：app-computer-use.js 在 app-access-mode / app-connector
     assert.ok(at > bootstrap.indexOf('/js/app-connector-picker.js'), '须在连接器之后（同族钩子链）');
 });
 
-test('③ 打开必须过风险确认，且必须勾选后才可点', () => {
-    assert.match(computerJs, /function openConfirm\(/, '必须有确认弹窗');
-    // 确认按钮初始禁用，勾选后才放开
-    assert.match(computerJs, /access-allow-btn" disabled/, '确认按钮初始必须禁用');
-    assert.match(computerJs, /\$allow\.prop\('disabled', !this\.checked\)/, '勾选才启用');
-    // 兜底路径不许静默打开：layer 不可用时也必须过一道确认，绝不能直接 apply(true)
-    assert.match(computerJs, /if \(!layer\) \{[\s\S]{0,700}?return;/,
+test('③ 打开必须过风险确认，且必须勾选后才可点（弹窗本体在公共层）', () => {
+    // 本文件仍必须有 openConfirm，且它**只**把「同意」回调交给公共层
+    assert.match(computerJs, /function openConfirm\(\)/, '必须有确认入口');
+    assert.match(computerJs, /GourdComposerKit\.openComputerConfirm\(function \(\) \{ apply\(true\); \}\)/,
+        '同意回调必须挂在公共层确认框上（裸调 apply(true) = 静默交出键鼠）');
+    // 公共层缺席（装载顺序被改坏）时绝不放行：宁可点不动，也不能没有确认就交出键鼠
+    const tail = computerJs.slice(computerJs.indexOf('function openConfirm()'));
+    assert.match(tail, /GourdComposerKit\.openComputerConfirm[\s\S]*?return;/,
+        '公共层可用时走公共层并 return');
+    assert.match(tail, /console\.error\([\s\S]{0,160}?拒绝静默开启/, '公共层缺席时必须留痕并拒绝开启');
+    // 确认按钮初始禁用，勾选后才放开（公共层）
+    assert.match(kitJs, /access-allow-btn" disabled/, '确认按钮初始必须禁用');
+    assert.match(kitJs, /\$allow\.prop\('disabled', !this\.checked\)/, '勾选才启用');
+    // 兜底路径不许静默打开：layer 不可用时也必须过一道确认，绝不能直接 onAllow()
+    assert.match(kitJs, /if \(!layer\) \{[\s\S]{0,700}?return;/,
         'layer 不可用时必须走兜底分支并 return');
-    const noLayer = computerJs.slice(computerJs.indexOf('if (!layer)'), computerJs.indexOf('if (!layer)') + 700);
-    /* apply(true) 只能出现在确认框的回调里（function () { apply(true); }），
-       直接裸调 = 静默交出键鼠。逐处核对：不是回调里的那处即判红。 */
-    for (const m of noLayer.matchAll(/apply\(true\)/g)) {
-        const before = noLayer.slice(Math.max(0, m.index - 20), m.index);
-        assert.match(before, /function \(\) \{\s*$/,
-            '兜底分支里 apply(true) 必须挂在确认回调上（裸调 = 静默开启）：' + before);
+    const noLayer = kitJs.slice(kitJs.indexOf('if (!layer)'), kitJs.indexOf('if (!layer)') + 700);
+    for (const m of noLayer.matchAll(/onAllow()/g)) {
+        // onAllow() 只能出现在某个回调体内部：从最近的 `function () {` 到调用点之间
+        // 不允许出现语句结束（;）或块结束（}）——否则就是裸调 = 静默交出键鼠。
+        const head = noLayer.slice(0, m.index);
+        const open = head.lastIndexOf('function () {');
+        assert.ok(open >= 0, '兜底分支里 onAllow() 必须挂在确认回调上：' + head.slice(-40));
+        const between = head.slice(open);
+        assert.doesNotMatch(between, /[;}]/, 'onAllow() 前不得有语句边界（裸调 = 静默开启）：' + between);
     }
-    // 【2026-12-15 code review 修正】兜底必须是「另一道确认门」，不能是死按钮：
-    // 旧实现只调 window.showToast 报错，而全端已禁 toast（showToast 只写控制台），
-    // 用户点下去界面毫无反应 = 死按钮。必须降级到 layConfirm（与「完全访问」同范式）。
+    // 【2026-12-15 code review 修正】兜底必须是「另一道确认门」，不能是死按钮
     assert.match(noLayer, /window\.layConfirm\(/,
         'layer 不可用时必须降级到 layConfirm（应用内确认框），不能只写控制台变成死按钮');
     assert.match(noLayer, /console\.error\(/,
         'layConfirm 也不可用时必须 console.error 留痕并拒绝开启（绝不静默交出键鼠）');
-    // 三条风险必须都在
+    // 三条风险必须都在（公共层渲染；用 includes 判字面量，避免正则转义歧义）
     for (const k of ['screen', 'click', 'key']) {
-        assert.match(computerJs, new RegExp("riskItemHtml\\('" + k + "'\\)"), '风险项 ' + k + ' 必须展示');
+        assert.ok(kitJs.includes("riskItemHtml('" + k + "')"), '风险项 ' + k + ' 必须展示');
     }
     // 关闭不需要确认
     assert.match(computerJs, /if \(enabled\) \{ apply\(false\); return; \}/, '关闭直接生效');

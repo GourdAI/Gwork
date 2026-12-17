@@ -225,6 +225,9 @@
     "conn_pick_label": "Conectores",
     "conn_pick_title": "Escolha conectores para esta conversa",
     "conn_pick_empty": "Nenhum conector ativado",
+    "skill_pick_empty": "Nenhuma habilidade ativada",
+    "skill_pick_no_match": "Nenhuma habilidade encontrada",
+    "skill_pick_manage": "Gerenciar habilidades",
     "conn_pick_manage": "Gerenciar conectores",
     "conn_pick_failed": "Falha ao salvar a seleção de conectores",
     "voice_input": "Entrada de voz",
@@ -1404,6 +1407,9 @@
     "ttl_days": "Restam {n} dias",
     "ttl_hours": "Restam {n} horas",
     "ttl_minutes": "Restam {n} minutos",
+    "kind_user_preference": "Preferência do usuário",
+    "kind_project_rule": "Regra do projeto",
+    "kind_experience": "Experiência",
     "workspace_aliased": "O isolamento de memória está desativado: a memória do espaço de trabalho é global e compartilhada. Mude para Global e confirme explicitamente a limpeza."
   },
   "memory_view": {

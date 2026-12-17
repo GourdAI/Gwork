@@ -212,6 +212,13 @@ pub struct LoopTask {
     /// `Some(list)` = 只放行 list 里的连接器（空表 = 一个都不放行）。
     #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<String>>,
+    /// 电脑控制开关（与聊天输入框下方那个开关同一语义，任务级）。
+    ///
+    /// 缺省 / `Some(false)` = 本任务**不交出键鼠**（默认必须安全）；
+    /// 只有用户在定时任务表单里显式打开（并过了风险确认）才是 `Some(true)`。
+    /// 旧任务反序列化时由 `#[serde(default)]` 补 `None`，行为不变。
+    #[serde(rename = "computerUse", skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<bool>,
     #[serde(rename = "boundSessionId", skip_serializing_if = "Option::is_none")]
     pub bound_session_id: Option<String>,
     /// 任务生效起点（RFC3339）。缺省 = 创建时刻，语义与旧行为完全一致。
@@ -256,6 +263,7 @@ impl Default for LoopTask {
             context_length: None,
             access_mode: None,
             mcp_servers: None,
+            computer_use: None,
             bound_session_id: None,
             start_at: String::new(),
             attachment_paths: None,
@@ -330,6 +338,14 @@ impl LoopScheduler {
 
     fn loop_dir(&self, task_id: &str) -> PathBuf {
         self.workspace.join(".gwork").join("loops").join(task_id)
+    }
+
+    /// 任务自己的状态/附件目录（`.gwork/loops/<taskId>/`）。
+    ///
+    /// 附件落盘与运行时读取都走这一处：此前只有本模块内部用，HTTP 层要存附件时
+    /// 只能自己拼一遍路径 —— 两处拼法一旦漂移，任务建好了附件却读不到。
+    pub fn loop_dir_pub(&self, task_id: &str) -> PathBuf {
+        self.loop_dir(task_id)
     }
 
     /// Load tasks from disk (called on startup).
@@ -431,6 +447,29 @@ impl LoopScheduler {
 
     /// Update an existing task's mutable fields.
     pub async fn update(&self, task_id: &str, patch: serde_json::Value) -> bool {
+        /* 【codereview 2026-12-17 · P0 半应用】非法字段的校验必须**全部前置**。
+           旧实现是「边改边校验」：prompt 等字段已经写进内存里的 task，之后遇到非法的
+           `mcpServers` / `contextLength` 才 `return false`。那一刻内存中的任务停在
+           「改了一半」的状态（重启前一直生效），磁盘上却是旧值；而 HTTP 层拿到 false
+           会回 404「任务不存在」—— 用户看到的是「任务没了」，实际是提交了一个格式
+           错误的字段。先校验、后应用，保证失败时任务一个字节都不变。 */
+        let next_mcp_servers = match patch.get("mcpServers") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(None),
+            Some(v) => match serde_json::from_value::<Option<Vec<String>>>(v.clone()) {
+                Ok(names) => Some(names),
+                Err(_) => return false,
+            },
+        };
+        let next_context_length = match patch.get("contextLength") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(None),
+            Some(v) => match v.as_i64() {
+                Some(n) => Some(Some(n)),
+                None => return false,
+            },
+        };
+
         let mut tasks = self.tasks.lock().await;
         let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) else {
             return false;
@@ -444,8 +483,132 @@ impl LoopScheduler {
         if let Some(v) = patch.get("runNow").and_then(|v| v.as_bool()) { task.run_now = Some(v); }
         if let Some(v) = patch.get("modelName").and_then(|v| v.as_str()) { task.model_name = Some(v.to_string()); }
         if let Some(v) = patch.get("thinkingDepth").and_then(|v| v.as_str()) { task.thinking_depth = Some(v.to_string()); }
+        /* 上下文窗口（2026-12-17）：此前 `LoopUpdateForm` 收了这个字段、loop_api 也把它
+           写进了 patch，但这里**没有对应分支** —— patch 被静默丢弃，「编辑定时任务时改
+           上下文长度」永远不生效（用户改了、保存成功、运行时仍按旧值）。
+           `null` = 显式清除（回到「跟随默认 256K」）；缺字段 = 不改。值已在上方校验。 */
+        if let Some(v) = next_context_length { task.context_length = v; }
         if let Some(v) = patch.get("accessMode").and_then(|v| v.as_str()) { task.access_mode = Some(v.to_string()); }
         if let Some(v) = patch.get("boundSessionId").and_then(|v| v.as_str()) { task.bound_session_id = Some(v.to_string()); }
+        /* 连接器选集 / 电脑控制开关（2026-12-17）：此前 update 一律不接这两个字段，
+           于是「编辑定时任务时改连接器」永远不生效（patch 被静默丢弃），用户在
+           表单里改了选择、保存成功，运行时仍按旧选集跑。这里与 add 同口径：
+           · `mcpServers` 必须是 JSON 数组（`null` = 清除选集 = 回到「全开」历史行为）；
+           · `computerUse` 是 bool，缺字段 = 不改（optional patch）。
+           非法输入在上方前置校验里直接拒绝 —— 悄悄丢掉会让用户以为改成功了。 */
+        if let Some(v) = next_mcp_servers { task.mcp_servers = v; }
+        if let Some(v) = patch.get("computerUse").and_then(|v| v.as_bool()) { task.computer_use = Some(v); }
+
+        /* 附件（2026-12-17）：编辑态的语义是「保留清单 + 新增」——
+           · `attachmentKeepPaths` 缺失 = 不动既有附件；给了清单（可为空数组）就以清单为准，
+             被移除的旧附件连字节一起删（否则任务目录里会越堆越多没人读的孤儿文件）；
+           · `attachmentPaths` / `attachmentTypes` 是本次新传的，**追加**在保留清单之后。
+           前端在「清空全部旧附件」时发哨兵 `'.'` —— 这里按非法路径丢弃，得到空清单 = 显式清空。
+
+           ⚠ 【codereview 2026-12-17 · P0 数据丢失】新附件的字节是在 HTTP 层**先落盘**
+           （`loop_api::save_task_attachments`）、之后才进到这里的。若新文件与「被移除的旧
+           文件」同名，落盘已经**覆盖**了旧字节，而下面的删除又按旧清单把它删掉 —— 结果
+           `attachment_paths` 里留着一条指向**已删除文件**的记录，任务运行时读不到任何字节，
+           且界面上仍显示该附件。删除前必须先排除本次新传的同名路径。 */
+        let incoming_paths: Vec<String> = patch
+            .get("attachmentPaths")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        if let Some(keep) = patch.get("attachmentKeepPaths").and_then(|v| v.as_array()) {
+            let kept: Vec<String> = keep
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|p| crate::attachments::resolve_attachment_path(&self.loop_dir(task_id), p))
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|n| format!("{}/{}", crate::attachments::UPLOADS_DIR, n)))
+                .collect();
+            let mut types: Vec<String> = Vec::with_capacity(kept.len());
+            for p in &kept {
+                let ext = crate::attachments::ext_of_name(p);
+                let declared = task
+                    .attachment_types
+                    .as_ref()
+                    .and_then(|old| {
+                        task.attachment_paths
+                            .as_ref()
+                            .and_then(|paths| paths.iter().position(|x| x == p))
+                            .and_then(|i| old.get(i).cloned())
+                    })
+                    .unwrap_or_else(|| "file".into());
+                types.push(if crate::attachments::is_image_attachment(&ext, &declared) { "image".into() } else { "file".into() });
+            }
+            // 不在保留清单里的旧附件：连字节一起删（只删能解析回本任务 uploads/ 的）。
+            // ⚠ 本次新传的同名路径必须跳过：新字节已覆盖旧字节，删它等于删掉刚上传的文件。
+            /* 【codereview 2026-12-17 · P1】同名判定必须按**文件系统**的等价口径，不能按
+               字节串相等：NTFS/APFS 大小写不敏感（`Report.txt` 与 `report.txt` 是同一个
+               文件），Windows 还会在解析时丢掉尾随的点与空格（`a.txt.` → `a.txt`）。
+               旧写法 `n == &p` 在这些情况下判不等 → 旧记录 `uploads/Report.txt` 被
+               `remove_file` 删掉，而新传的 `uploads/report.txt` 在 NTFS 上正是同一个文件 ——
+               结果 `attachment_paths` 留着一条指向**已删除文件**的记录，界面仍显示该附件，
+               运行时读不到任何字节。 */
+            let same_path = |a: &str, b: &str| -> bool {
+                if a == b {
+                    return true;
+                }
+                #[cfg(windows)]
+                {
+                    // Windows：大小写不敏感 + 尾随点/空格被解析时丢弃
+                    let norm = |s: &str| s.trim_end_matches(['.', ' ']).to_lowercase();
+                    norm(a) == norm(b)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (a, b);
+                    false
+                }
+            };
+            if let Some(old_paths) = task.attachment_paths.clone() {
+                for p in old_paths {
+                    if kept.iter().any(|k| same_path(k, &p)) { continue; }
+                    if incoming_paths.iter().any(|n| same_path(n, &p)) { continue; }
+                    if let Some(abs) = crate::attachments::resolve_attachment_path(&self.loop_dir(task_id), &p) {
+                        let _ = std::fs::remove_file(abs);
+                    }
+                }
+            }
+            task.attachment_paths = if kept.is_empty() { None } else { Some(kept) };
+            task.attachment_types = if types.is_empty() { None } else { Some(types) };
+        }
+        if let Some(new_paths) = patch.get("attachmentPaths").and_then(|v| v.as_array()) {
+            let new_types: Vec<String> = patch
+                .get("attachmentTypes")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let mut paths = task.attachment_paths.take().unwrap_or_default();
+            let mut types = task.attachment_types.take().unwrap_or_default();
+            for (i, v) in new_paths.iter().enumerate() {
+                let Some(p) = v.as_str() else { continue };
+                // 同名覆盖：重传同名文件不该堆出两条指向同一份字节的记录。
+                // （Windows 下同样按文件系统等价口径判同名，否则会堆出两条指向同一文件的记录）
+                let existing = paths.iter().position(|x| {
+                    x == p || {
+                        #[cfg(windows)]
+                        {
+                            x.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(p.trim_end_matches(['.', ' ']))
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            false
+                        }
+                    }
+                });
+                if let Some(pos) = existing {
+                    if let Some(t) = new_types.get(i) { types[pos] = t.clone(); }
+                    continue;
+                }
+                paths.push(p.to_string());
+                types.push(new_types.get(i).cloned().unwrap_or_else(|| "file".into()));
+            }
+            task.attachment_paths = if paths.is_empty() { None } else { Some(paths) };
+            task.attachment_types = if types.is_empty() { None } else { Some(types) };
+        }
+
         let snapshot = tasks.clone();
         drop(tasks);
         self.persist_blocking(&snapshot);
@@ -817,6 +980,20 @@ mod tests {
         none_allowed.mcp_servers = Some(vec![]);
         let round: LoopTask = serde_json::from_str(&serde_json::to_string(&none_allowed).unwrap()).unwrap();
         assert_eq!(round.mcp_servers, Some(vec![]));
+    }
+
+    /// 电脑控制开关（2026-12-17）：老任务必须默认关闭，序列化键名 `computerUse`。
+    #[test]
+    fn test_computer_use_legacy_defaults_off() {
+        let legacy: LoopTask = serde_json::from_str(r#"{"id":"a","prompt":"p"}"#).unwrap();
+        assert_eq!(legacy.computer_use, None, "老任务不得默认交出键鼠");
+
+        let mut t = LoopTask::default();
+        t.computer_use = Some(true);
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(json.contains("\"computerUse\":true"), "{}", json);
+        let back: LoopTask = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.computer_use, Some(true));
     }
 
     #[test]
@@ -1245,6 +1422,106 @@ mod tests {
             Some("No model configured"),
             "没有正文时必须把错误原因写进 lastResult（否则界面上这次执行一片空白）"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-17 · P0 数据丢失】新附件同名覆盖旧字节后，不得被 keep 清单删除。
+    ///
+    /// 缺陷机制：新字节在 HTTP 层**先落盘**（覆盖同名旧文件），随后 update 才按
+    /// `attachmentKeepPaths` 清理「被移除的旧附件」。若两者同名，删除会命中刚写入的
+    /// 新字节 —— `attachment_paths` 留着一条指向**已删除文件**的记录，运行时读不到
+    /// 任何内容，而界面仍显示该附件。
+    #[tokio::test]
+    async fn incoming_attachment_survives_keep_list_cleanup() {
+        let dir = tmp_loop_dir("attach-collision");
+        let sched = LoopScheduler::new(dir.clone());
+
+        let mut task = LoopTask::default();
+        task.prompt = "p".into();
+        task.attachment_paths = Some(vec!["uploads/a.txt".into(), "uploads/old.txt".into()]);
+        task.attachment_types = Some(vec!["file".into(), "file".into()]);
+        let id = sched.add(task).await.unwrap();
+
+        let uploads = sched.loop_dir_pub(&id).join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        std::fs::write(uploads.join("a.txt"), b"OLD").unwrap();
+        std::fs::write(uploads.join("old.txt"), b"OLD").unwrap();
+
+        // 模拟 HTTP 层已把新字节覆盖到同名路径（a.txt = NEW）。
+        std::fs::write(uploads.join("a.txt"), b"NEW").unwrap();
+
+        // 用户移除了旧附件 old.txt，且重传了同名 a.txt（keep 清单里没有它）。
+        let patch = serde_json::json!({
+            "attachmentKeepPaths": [],
+            "attachmentPaths": ["uploads/a.txt"],
+            "attachmentTypes": ["file"],
+        });
+        assert!(sched.update(&id, patch).await);
+
+        assert!(
+            uploads.join("a.txt").is_file(),
+            "本次新传的同名附件不得被 keep 清理误删（否则任务指向不存在的文件）"
+        );
+        assert_eq!(
+            std::fs::read(uploads.join("a.txt")).unwrap(),
+            b"NEW",
+            "留下必须是刚上传的新字节"
+        );
+        assert!(!uploads.join("old.txt").exists(), "被移除的旧附件仍应连字节一起删");
+        assert_eq!(
+            sched.get(&id).await.unwrap().attachment_paths,
+            Some(vec!["uploads/a.txt".to_string()]),
+            "清单必须与磁盘上真实存在的字节一致"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-17 · P0】编辑态改上下文长度必须真的落盘。
+    ///
+    /// 缺陷机制：`LoopUpdateForm` 收了 `contextLength`、loop_api 也写进了 patch，
+    /// 但 update 此前**没有对应分支** —— patch 被静默丢弃，用户改了、保存成功、
+    /// 运行时仍按旧值。`null` = 显式清除（跟随默认），缺字段 = 不改。
+    #[tokio::test]
+    async fn update_applies_and_clears_context_length() {
+        let dir = tmp_loop_dir("ctxlen");
+        let sched = LoopScheduler::new(dir.clone());
+        let mut task = LoopTask::default();
+        task.prompt = "p".into();
+        task.context_length = Some(128_000);
+        let id = sched.add(task).await.unwrap();
+
+        assert!(sched.update(&id, serde_json::json!({"contextLength": 200_000})).await);
+        assert_eq!(sched.get(&id).await.unwrap().context_length, Some(200_000), "显式值必须落盘");
+
+        assert!(sched.update(&id, serde_json::json!({"contextLength": null})).await);
+        assert_eq!(sched.get(&id).await.unwrap().context_length, None, "null = 显式清除");
+
+        assert!(sched.update(&id, serde_json::json!({"prompt": "q"})).await);
+        assert_eq!(sched.get(&id).await.unwrap().context_length, None, "缺字段 = 不改");
+
+        // 非法值必须拒绝整个 patch，而不是静默丢弃（与 mcpServers 同口径）
+        assert!(!sched.update(&id, serde_json::json!({"contextLength": "abc"})).await);
+        assert_eq!(sched.get(&id).await.unwrap().prompt, "q", "非法 patch 不得半途生效");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-17 · P0】非法 `mcpServers` 不得让整个 patch 静默消失。
+    ///
+    /// 旧实现返回 `false`，HTTP 层据此回 **404「任务不存在」** —— 用户看到的是「任务没了」，
+    /// 而实际是提交了一个格式错误的字段（真正的 404 语义应是任务不存在）。
+    #[tokio::test]
+    async fn invalid_mcp_servers_rejects_without_half_applying() {
+        let dir = tmp_loop_dir("mcp-invalid");
+        let sched = LoopScheduler::new(dir.clone());
+        let mut task = LoopTask::default();
+        task.prompt = "p".into();
+        let id = sched.add(task).await.unwrap();
+
+        assert!(!sched.update(&id, serde_json::json!({"prompt": "q", "mcpServers": 123})).await);
+        assert_eq!(sched.get(&id).await.unwrap().prompt, "p", "非法 patch 不得半途生效");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -11,6 +11,12 @@ const vm = require('node:vm');
 
 const UI = path.join(__dirname, '..', 'ui');
 const pickerSource = fs.readFileSync(path.join(UI, 'js', 'app-connector-picker.js'), 'utf8');
+/* 【2026-12-17 公共封装】picker 的清单拉取 / 图标 / 选项渲染 / 存活集合已收敛到
+   app-composer-kit.js（定时任务页复用同一份），picker 不再自带这套实现。
+   这里装载**真实的 kit 源码**而不是 stub：stub 会让「两页共用一份实现」这件事在
+   测试里失去约束（kit 改了行为，测试照样绿）。kit 只用 $ / window / console，
+   harness 的最小 jQuery 足以驱动它。 */
+const kitSource = fs.readFileSync(path.join(UI, 'js', 'app-composer-kit.js'), 'utf8');
 const chatHtml = fs.readFileSync(path.join(UI, 'chat.html'), 'utf8');
 
 function harness(sessionId = 'session-a') {
@@ -181,6 +187,8 @@ function harness(sessionId = 'session-a') {
         }
     } });
     const sandbox = { window, document, $, console, setTimeout, clearTimeout };
+    // 装载顺序与 app-bootstrap.js 的 APP_SCRIPTS 一致：kit 必须先于 picker 就位。
+    vm.runInNewContext(kitSource, sandbox, { filename: 'app-composer-kit.js' });
     vm.runInNewContext(pickerSource, sandbox, { filename: 'app-connector-picker.js' });
 
     function pendingRequest(urlPart, index = 0) {
@@ -254,12 +262,22 @@ function loadMetadata(h) {
 }
 
 test('欢迎页和聊天页均有独立隐藏摘要宿主；原 + 菜单连接器入口仍是唯一面板', () => {
+    /* 【2026-12-17 公共封装】chat.html 里的 composer 已换成占位节点，真实骨架由
+       app-composer-dom.js 统一产出（欢迎页 / 对话页 / 定时任务页共用同一份）。
+       故这里断言**公共组件的真实产出**，而不是在 chat.html 里找静态标签 ——
+       钉的是「这两个宿主各有一个隐藏摘要按钮」这个行为，与它写在哪无关。 */
+    const composerDom = require(path.join(UI, 'js', 'app-composer-dom.js'));
     for (const [panel, id] of [['welcomeConnectorPanel', 'welcome'], ['chatConnectorPanel', 'chat']]) {
-        const tag = chatHtml.match(new RegExp('<button[^>]*class="conn-picked-summary"[^>]*data-panel="' + panel + '"[^>]*>'));
+        const html = composerDom.html(composerDom.CONFIGS[id]);
+        const tag = html.match(new RegExp('<button[^>]*class="conn-picked-summary"[^>]*data-panel="' + panel + '"[^>]*>'));
         assert.ok(tag, panel + ' 摘要按钮缺失');
         assert.match(tag[0], /\bhidden\b/, '空态必须隐藏而不占位');
-        assert.match(chatHtml, new RegExp('id="' + id + 'ConnectorBtn"[^>]*data-submenu="' + panel + '"'));
+        // 摘要不得自带面板：它只复用原 + 菜单入口（data-panel 指向原 trigger 的面板）
+        assert.match(html, new RegExp('id="' + id + 'ConnectorBtn"[^>]*data-submenu="' + panel + '"'));
     }
+    // 任务页不产摘要（任务级选集由 app-automation.js 画在菜单标签上）
+    assert.doesNotMatch(composerDom.html(composerDom.CONFIGS.auto), /conn-picked-summary/,
+        '定时任务页不得产出没人写的摘要按钮');
     assert.doesNotMatch(chatHtml, /class="conn-selector/, '不能新增第二个选择器/面板');
 });
 

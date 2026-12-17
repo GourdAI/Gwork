@@ -24,7 +24,12 @@ impl DirectSubagent {
         Self::from_roster(name, prompt, &AgentManager::load(Some(workspace)))
     }
 
-    pub(super) fn split(input: &str) -> Option<(&str, &str)> {
+    /// 只做**形态**判定（行首 `@name` + 空白 + 非空正文），不查花名册。
+    ///
+    /// `pub(crate)`：定时任务路径要在**不解析路由**的前提下判断「这条指令有没有行首
+    /// @agent」，好决定附件前缀能不能前置（前置会把 `@name` 挤出首位 → 委派静默失效）。
+    /// 判定口径必须与 [`Self::parse`] 逐字同源，所以复用这一个函数而不是在调用方另写一份。
+    pub(crate) fn split(input: &str) -> Option<(&str, &str)> {
         let rest = input.strip_prefix('@')?;
         let end = rest.find(char::is_whitespace)?;
         let name = &rest[..end];

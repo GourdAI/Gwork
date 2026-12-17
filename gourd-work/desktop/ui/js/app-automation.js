@@ -33,6 +33,16 @@
         thinking: 'auto',
         contextLength: '',  // '' = 未显式设置，运行时跟随默认（256K）/绑定会话
         accessMode: '',     // '' = 未设置（跟随会话已存档位）；'default' / 'full'
+        /* 连接器选集（2026-12-17，与聊天输入框的「+ 面板 → 连接器」同一语义）。
+           **三态**，`null` 与 `[]` 语义不同，绝不能合并：
+             · null = 任务从未设置过选集 → 内核沿用历史行为「放行全部已启用连接器」
+                     （桌面端此前根本没有这个入口，老任务全是这一态；编辑它们时若默默
+                     收窄成「一个都不给」就是静默改行为）；
+             · []   = 显式选集，且一个连接器都不给（与聊天页「默认不启用」一致）；
+             · [..] = 只放行勾选的这些。
+           用户一旦勾选/取消任何一项就从 null 转成显式数组；「全部可用」按钮把它放回 null。 */
+        mcpServers: null,
+        computerUse: false, // 电脑控制（任务级）：默认关，打开必须过风险确认
         intervalUnit: 'm',  // 间隔单位（同上）
         projects: [],       // [{name, path}]
         models: [],         // [{name, provider, standard}]
@@ -825,6 +835,32 @@
         if (body) body.scrollTop = 0;
     }
 
+    /* 二级面板清单缓存（表单级：随弹层关闭作废，下一次展开面板重新拉）。
+       刻意声明在 closeModal 之前：closeModal 里会清它们，声明在后会踩 TDZ。 */
+    var autoConnServers = null;
+    var autoConnClis = [];
+    var autoSkills = null;
+    /* 【codereview 2026-12-17 · P1】清单的**在途请求**也必须随表单作废。
+       旧实现只清缓存、不动作废在途回调，于是：任务 A 展开连接器面板 → 关弹层 → 打开任务 B
+       → A 的迟到响应把 autoConnServers 写成旧值并重画 B 的面板；期间用户在设置里启停了
+       连接器的话，B 画出的就是过期选项，勾选后内核会落盘一个已不存在的连接器名。
+       generation 每次重置都递增：只有与发起时一致的回调允许写。
+       两个 loading 标志是 in-flight 去重：连点两下触发器会并发两次请求，响应顺序不定 ——
+       「成功先到、失败后到」会把真列表覆盖成空列表（用户以为连接器/技能被卸载了）。
+       与聊天页 app-connector-picker.js 的 listLoadInFlight 同一意图。 */
+    var autoListGeneration = 0;
+    var autoConnLoading = false;
+    var autoSkillLoading = false;
+
+    function resetAutoListCache() {
+        autoListGeneration++;
+        autoConnLoading = false;
+        autoSkillLoading = false;
+        autoConnServers = null;
+        autoConnClis = [];
+        autoSkills = null;
+    }
+
     /** 关闭弹层并复位表单态。
      *  取消 / 右上角关闭 / Esc / 点遮罩 / 保存成功后统一走这里，避免各出口状态不一致。 */
     function closeModal() {
@@ -837,6 +873,8 @@
         cleanupLaydate();           // 时间面板挂在 body 上，不随表单 DOM 一起走
         autoAttachVersion++;          // 作废在途的 FileReader 回调
         autoAttachments.length = 0;
+        // 二级面板清单缓存与在途请求随表单一起作废：下一个任务打开面板时重新拉。
+        resetAutoListCache();
         $modal().removeClass('show');
         // 清空内容：迟到的 api('get') / 列表响应不得再写进已关闭的弹层
         $('#autoFormBody').empty();
@@ -857,7 +895,18 @@
 
     /** @param tplKey 可选：模板 key，仅新建（editId 为空）时生效 */
     function showForm(tplKey) {
+        /* 【codereview 2026-12-17 · P3】公共骨架可用性必须在**开弹层之前**判。
+           旧位置在 openModalShell() 之后：弹层已经 .show、formGeneration 已递增，
+           才 `return` —— 于是 $c().html(html) 与页脚渲染都没跑到，用户看到的是一个
+           只有标题、连「取消」都没有的空白弹层，只能靠 Esc / 点遮罩退出。
+           脚本装载顺序被破坏时这正是用户会撞上的画面，故提前到入口拦截。 */
+        if (!window.GourdComposerDom) {
+            console.error('[automation] GourdComposerDom 不可用（app-composer-dom.js 未装载），拒绝打开空表单');
+            return;
+        }
         var generation = ++formGeneration;
+        // 清单缓存与在途请求随表单一起作废（不关弹层直接换任务时也必须作废）。
+        resetAutoListCache();
         var taskId = editId;
         formMode = true;
         // 仅新建时重置：编辑态下真实值要等 api('get') 异步回来，
@@ -869,6 +918,10 @@
             formState.contextLength = '';
             formState.accessMode = '';
             formState.intervalUnit = 'm';
+            // 连接器 / 电脑控制：新建一律回到「未设置」——连接器 null = 内核沿用历史行为
+            // （全部已启用连接器），电脑控制永远默认关（默认必须安全）。
+            formState.mcpServers = null;
+            formState.computerUse = false;
         }
         // 附件一律先清空（不分新建/编辑）：它是本页局部态，不进 formState。
         // 编辑态看似应「等 api('get') 回来再填」，但残留的是【上一个任务】的 chips，
@@ -926,93 +979,32 @@
         html += '</div>';
         html += '</div>';
 
-        // ===== 指令区（首页欢迎态形态：附件条 + 命令补全 + 工具条 + 工作空间/权限托盘） =====
-        // 外层与工具条保留 auto- 自有类，视觉对齐 .welcome-input-box / .welcome-toolbar，
-        // 不接首页聊天输入、发送或工作空间的全局事件；保存 / 试跑仍由表单页脚负责。
-        // 仅保留任务 API 可完整保存的入口，不渲染连接器 / 电脑控制。
+        // ===== 指令区（与欢迎页 / 对话页同一份公共骨架，见下方注释） =====
+        /* 【2026-12-17 用户拍板「整个对话框抽成公共的，三处共用一个组件」】
+           骨架由 GourdComposerDom（app-composer-dom.js）统一产出 —— 与欢迎页 / 对话页
+           同一份实现、同一套类名与结构。此前本页用字符串另拼一份（约 119 行），
+           两份骨架必然漂移：连接器面板多了状态说明行与「全部可用」按钮、托盘少图标、
+           类名换了一套（.auto-ws-*）…… 于是「连接器展示和外面对话的不一样」。
+           现在本页只持有**任务级状态**（工作空间 / 权限 / 电脑控制 / 连接器选集），
+           骨架与渲染全部走公共层；事件仍委托在 #automationView（见文件头原则 1）。
+           公共层缺席时宁可报错也不自拼一份 —— 那正是漂移的源头。
+           ⚠ 可用性判定已在 showForm 入口（openModalShell 之前）完成：这里若再 return，
+             弹层已开着而表单没写，用户会看到一个连「取消」都没有的空白弹层。 */
         html += '<div class="auto-form-group"><label>' + escapeHtml(t('automation.instruction')) + ' <span class="auto-required">*</span></label>';
-        html += '<div class="auto-composer" id="autoComposer">';
-        // 已选附件（结构与首页 .attachments-wrap 同构，chip 类名直接复用全局样式）
-        html += '<div class="attachments-wrap" id="autoAttachmentsWrap"></div>';
-        html += '<div style="position:relative">';
-        // 命令补全面板（/ 技能、@ 子代理）：由 app-history.js 导出的 GourdCmdComplete 驱动
-        html += '<div class="cmd-complete" id="autoCmdComplete"></div>';
-        // 与首页同用 rows=1 起步；最小高度由 CSS 控制，长指令由本页 autoGrowPrompt 自适应。
-        html += '<textarea id="autoPrompt" class="auto-composer-textarea" rows="1" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="autoCmdComplete" aria-expanded="false" placeholder="'
-            + escapeHtml(t('settings.loop.task_prompt_placeholder')) + '"></textarea>';
-        html += '</div>';
-        html += '<div class="auto-composer-toolbar">';
-        html += '<div class="toolbar-left">';
-        // + 聚合菜单（与首页同构；开关由本页自绑——app-ui.js 的绑定是初始化时的 DOM 快照）
-        html += '<div class="plus-menu-wrap" id="autoPlusWrap">';
-        html += '<button type="button" class="plus-btn" id="autoPlusBtn" title="' + escapeHtml(t('app.plus_more')) + '">';
-        html += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
-        html += '</button>';
-        html += '<div class="plus-menu">';
-        html += '<button type="button" class="plus-menu-item" id="autoAttachBtn">';
-        html += '<svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
-        html += '<span>' + escapeHtml(t('app.attach_file')) + '</span></button>';
-        html += '<button type="button" class="plus-menu-item" id="autoImageBtn">';
-        html += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>';
-        html += '<span>' + escapeHtml(t('app.attach_image')) + '</span></button>';
-        html += '<div class="plus-menu-sep"></div>';
-        html += '<button type="button" class="plus-menu-item" id="autoSkillBtn">';
-        html += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><text x="4" y="18" font-size="18" font-weight="bold" font-family="monospace" fill="currentColor" stroke="none">/</text></svg>';
-        html += '<span>' + escapeHtml(t('app.skills')) + '</span></button>';
-        html += '<button type="button" class="plus-menu-item" id="autoAgentBtn">';
-        html += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/><line x1="19" y1="2" x2="19" y2="6"/><line x1="17" y1="4" x2="21" y2="4"/></svg>';
-        html += '<span>' + escapeHtml(t('app.subagent')) + '</span></button>';
-        html += '</div></div>';
-        html += '<input type="file" class="attach-input" id="autoAttachInput" multiple accept="*/*"/>';
-        html += '<input type="file" class="attach-input" id="autoImageInput" multiple accept="image/*"/>';
-        html += '</div>';   // toolbar-left
-        html += '<div class="toolbar-right">';
-        // 模型 + 思考（沿用 .model-selector 视觉类，id 唯一）
-        html += '<div class="model-selector auto-model-selector" id="autoModelSelector">';
-        html += '<div class="model-selector-current" id="autoModelCurrent">';
-        html += '<span class="model-name" id="autoModelName"></span>';
-        html += '<span class="model-thinking-tag" id="autoModelThinkingTag" style="display:none"></span>';
-        html += '<span class="model-context-tag" id="autoModelContextTag" style="display:none"></span>';
-        html += '<svg class="model-arrow" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-        html += '</div>';
-        // 骨架重建（进表单页）：搜索框与关键词状态由公共组件在每次打开时重置
-        html += '<div class="model-dropdown has-search" id="autoModelDropdown">';
-        html += GourdModelDropdown.searchHtml(t('history.model_search_placeholder'));
-        html += '<div class="model-dropdown-list" id="autoModelList"></div>';
-        html += '</div>';
-        html += '</div>';
-        html += '</div>';   // toolbar-right
-        html += '</div>';   // auto-composer-toolbar
-        // 托盘与首页同序：工作空间 + 权限（保留任务自己的「跟随会话」档位）。
-        html += '<div class="composer-tray auto-composer-tray">';
-        // 自有 class 规避 app-workspace.js 全局委托，只更新任务表单态。
-        html += '<div class="auto-ws-selector composer-tray-item" id="autoWsSelector">';
-        html += '<div class="auto-ws-current" id="autoWsCurrent" title="' + escapeHtml(t('app.chat_workspace.switch')) + '">';
-        html += '<svg class="auto-ws-folder-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
-        html += '<button type="button" class="auto-ws-clear" id="autoWsClear" title="' + escapeHtml(t('app.chat_workspace.clear')) + '">';
-        html += '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-        html += '</button>';
-        html += '<span class="auto-ws-name" id="autoWsName"></span>';
-        html += '<svg class="auto-ws-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-        html += '</div>';
-        html += '<div class="auto-ws-dropdown" id="autoWsDropdown"></div>';
-        html += '</div>';
-        html += '<div class="access-selector auto-access-selector composer-tray-item" id="autoAccessSelector">';
-        html += '<div class="access-selector-current" id="autoAccessCurrent" title="' + escapeHtml(t('app.access_title')) + '">';
-        html += '<svg class="access-icon access-icon-shield" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
-        html += '<svg class="access-icon access-icon-alert" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
-        html += '<span class="access-label" id="autoAccessLabel"></span>';
-        html += '<svg class="model-arrow" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
-        html += '</div>';
-        html += '<div class="access-dropdown" id="autoAccessDropdown"></div>';
-        html += '</div></div>';
-        html += '</div></div>';   // composer / form-group
+        html += window.GourdComposerDom.html(window.GourdComposerDom.CONFIGS.auto);
+        html += '</div>';   // form-group
 
         $c().html(html);
 
         // 操作区（弹层页脚，不随表单内容滚动）
         var foot = '';
         foot += '<button class="auto-btn-ghost" id="autoCancelBtn" type="button">' + escapeHtml(t('common.cancel')) + '</button>';
+        /* 保存失败说明条（2026-12-17 用户报障「定时任务保存不了」P0）。
+           放在取消与操作按钮之间、页脚内常驻：校验失败 / 内核拒绝 / 网络错误都在这里
+           说清楚，页脚不随表单滚动所以不会被滚出视野。默认隐藏（无 .show）。
+           刻意不用 toast —— 全端已禁（app-base.js showToast 只写控制台），那正是
+           「点了保存毫无反应」的直接原因。 */
+        foot += '<div class="auto-form-error" id="autoFormError" role="alert" aria-live="polite"></div>';
         foot += '<div class="auto-form-actions">';
         foot += '<button class="auto-btn-secondary" id="autoTriggerBtn" type="button" style="display:' + (editId ? 'inline-flex' : 'none') + '">'
             + escapeHtml(t('settings.loop.test_run')) + '</button>';
@@ -1036,6 +1028,11 @@
         renderAccessUI();
         renderAutoAttachments();
         bindComposerEvents();
+        /* 连接器 / 电脑控制 / 技能的初始渲染（2026-12-17）。
+           清单一律**等用户真的展开面板才拉**（与聊天页 picker 同口径），这里只把
+           已有状态画出来：新建态 = 连接器未设置（标签无数字）+ 电脑控制关。 */
+        renderAutoConnectorLabel();
+        renderComputerUI();
         loadProjects(function () { renderWorkspaceUI(); });
         loadModels(function () { refreshAutoSelector(); });
 
@@ -1257,7 +1254,37 @@
         if (!html) {
             html = '<div class="auto-ws-empty">' + escapeHtml(t('code.no_projects')) + '</div>';
         }
+        /* 【2026-12-17 用户报障「工作空间怎么无法选择文件夹，只能选择已有项目」】
+           列表底部常驻「打开文件夹」入口，与聊天页工作空间下拉同一个动作、同一个文案键。
+           之前这里只有已登记项目 —— 想给任务挂一个没登记过的目录完全无路可走。
+           登记链路复用 app-workspace.js 暴露的 window.pickAndRegisterLocalWorkspace
+           （选目录 → /web/chat/projects/add → 校 code → 广播），本页绝不另抄一份内联 ajax。 */
+        html += '<button type="button" class="auto-ws-add-btn" id="autoWsAddBtn">'
+            + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>'
+            + '<span>' + escapeHtml(t('code.open_folder')) + '</span>'
+            + '</button>';
         $('#autoWsDropdown').html(html);
+    }
+
+    /** 打开文件夹（任务级）：复用聊天页的登记链路，登记成功后把它选为本任务的工作空间。
+     *
+     *  ⚠ 登记只写「项目登记表」，**不动聊天页当前工作空间**（pickAndRegisterLocalWorkspace
+     *  的 autoSelect 恒为 false）—— 用户只是配一个定时任务，不该被切走聊天环境。
+     *  失败（目录不存在 / 请求失败 / 公共入口缺席）一律收起下拉、保持原选择不变；
+     *  全端已禁 toast，故不在此处弹任何提示条。 */
+    function addWorkspaceFromFolder() {
+        if (typeof window.pickAndRegisterLocalWorkspace !== 'function') {
+            console.error('[automation] pickAndRegisterLocalWorkspace 不可用（app-workspace.js 未装载）');
+            return;
+        }
+        $('#autoWsSelector').removeClass('open');
+        window.pickAndRegisterLocalWorkspace(function (picked) {
+            if (!picked) return;
+            formState.workspace = toSelection(picked);
+            // 登记表已变：作废缓存重拉，让新目录立刻出现在下拉里（并带上登记名）
+            formState.projectsLoaded = false;
+            loadProjects(function () { renderWorkspaceUI(); });
+        });
     }
 
     /** 模板预填：写入名称/指令，并把 cron 交给 fillForm 同一套反解析，避免两套调度回填逻辑 */
@@ -1371,10 +1398,11 @@
         body.scrollTop = Math.max(0, body.scrollTop - (over + 8));
     }
 
-    /** 收起本页所有浮层（+菜单 / 工作空间 / 模型 / 权限 / 命令补全），except 除外。
-     *  浮层互斥统一走这里：权限下拉在托盘条、+菜单在工作条，彼此不能同时展开。 */
+    /** 收起本页所有浮层（+菜单 / 二级面板 / 工作空间 / 模型 / 权限 / 电脑控制 / 命令补全），
+     *  except 除外。浮层互斥统一走这里。 */
     function closeAutoPanels(except) {
         if (except !== 'plus') $('#autoPlusWrap').removeClass('open');
+        if (except !== 'submenu') closeAutoSubmenus();
         if (except !== 'ws') $('#autoWsSelector').removeClass('open');
         if (except !== 'model') $('#autoModelSelector').removeClass('open');
         if (except !== 'access') $('#autoAccessSelector').removeClass('open');
@@ -1383,6 +1411,217 @@
             var completeEl = document.getElementById('autoCmdComplete');
             if (completeEl && window.GourdCmdComplete) window.GourdCmdComplete.hide(completeEl);
         }
+    }
+
+    /* ===================== 二级面板（技能 / 连接器）=====================
+       与聊天页的 + 菜单同构：`.plus-submenu-trigger[data-submenu]` → `#<panelId>`。
+       app-ui.js 的二级面板开合是初始化时对 $('.plus-menu-wrap') 的**快照**绑定，
+       本页 DOM 后建（且每次重建）不在那份快照里，必须本页自绑 —— 与 + 菜单同理。 */
+
+    function closeAutoSubmenus() {
+        $('#autoPlusWrap').find('.plus-submenu')
+            .removeClass('open opens-left opens-down').attr('aria-hidden', 'true').css({ maxHeight: '', left: '', top: '', width: '' });
+        $('#autoPlusWrap').find('.plus-submenu-trigger').attr('aria-expanded', 'false');
+    }
+
+    /** 二级面板定位：与 app-ui.js 的 layoutSubmenu 同一套算法（固定定位、贴父菜单右/左侧、
+     *  视口内夹紧）。父菜单是 `.plus-menu`，在弹层的滚动容器里，量它的真实 rect 即可。 */
+    function layoutAutoSubmenu($trigger, $panel) {
+        if (!$trigger.length || !$panel.length) return;
+        var rect = $trigger[0].getBoundingClientRect();
+        var margin = 12;
+        var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        var menu = $trigger.closest('.plus-menu')[0];
+        var anchor = menu ? menu.getBoundingClientRect() : rect;
+        var width = Math.max(0, Math.min(320, vw - margin * 2));
+        var maxHeight = Math.max(0, Math.min(440, vh - margin * 2));
+        $panel.css({ width: width + 'px', maxHeight: maxHeight + 'px' });
+        var panelWidth = $panel.outerWidth() || width;
+        var panelHeight = Math.min($panel.outerHeight() || maxHeight, maxHeight);
+        var openLeft = anchor.right + panelWidth + 8 > vw - margin && anchor.left - panelWidth - 8 >= margin;
+        var left = openLeft ? anchor.left - panelWidth - 8 : anchor.right + 8;
+        left = Math.max(margin, Math.min(left, vw - panelWidth - margin));
+        var top = Math.max(margin, Math.min(rect.top, vh - panelHeight - margin));
+        $panel.toggleClass('opens-left', openLeft).css({ left: left + 'px', right: 'auto', top: top + 'px', bottom: 'auto' });
+    }
+
+    function openAutoSubmenu($trigger) {
+        var panelId = $trigger.attr('data-submenu');
+        if (!panelId) return;
+        var $wrap = $('#autoPlusWrap');
+        closeAutoPanels('submenu');
+        $wrap.addClass('open');
+        closeAutoSubmenus();
+        var $panel = $('#' + panelId);
+        if (!$panel.length) return;
+        $panel.addClass('open').attr('aria-hidden', 'false');
+        $trigger.attr('aria-expanded', 'true');
+        layoutAutoSubmenu($trigger, $panel);
+        if (panelId === 'autoSkillPanel') {
+            renderAutoSkillList();
+            loadAutoSkills();
+        } else if (panelId === 'autoConnectorPanel') {
+            renderAutoConnectorList();
+            loadAutoConnectors();
+        }
+        var $search = $panel.find('.plus-submenu-search-input').first();
+        if ($search.length) setTimeout(function () { $search.trigger('focus'); }, 0);
+    }
+
+    // ===================== 连接器（任务级）=====================
+
+
+    function kit() { return window.GourdComposerKit; }
+
+    function autoConnectorQuery() {
+        return $('#autoConnectorSearch').val() || '';
+    }
+
+    function renderAutoConnectorList() {
+        var $list = $('#autoConnectorList');
+        if (!$list.length) return;
+        /* 【codereview 2026-12-17 · P1】公共层缺席时不得静默 return：面板照样能展开，
+           列表空白且没有任何提示 = 一个「点了没反应」的死控件。画一行可见错误。 */
+        if (!kit()) {
+            $list.html('<div class="conn-pick-empty">' + escapeHtml(t('code.dir_load_failed')) + '</div>');
+            return;
+        }
+        $list.html(kit().renderConnectorOptions({
+            servers: autoConnServers || [],
+            clis: autoConnClis || [],
+            picked: formState.mcpServers || [],
+            query: autoConnectorQuery()
+        }));
+    }
+
+    function loadAutoConnectors() {
+        if (!kit() || autoConnLoading) return; // in-flight 去重（见 autoListGeneration 注释）
+        autoConnLoading = true;
+        var generation = autoListGeneration;
+        kit().loadConnectorLists(function (servers, clis) {
+            // 表单已关 / 已换任务：迟到的响应作废，且**不动** loading 标志（那是新表单那一次的状态）
+            if (generation !== autoListGeneration) return;
+            autoConnLoading = false;
+            autoConnServers = servers;
+            autoConnClis = clis;
+            renderAutoConnectorList();
+        });
+    }
+
+    /** 菜单项标签：显式选集显示「连接器 · N」；null（未设置 = 全部可用）不加数字。
+     *
+     *  ⚠ 标签文字写在 `<span data-i18n="app.conn_pick_label">` 上（公共骨架产出，与聊天页
+     *  同构），本页**不再给 span 挂 id**：聊天页 app-connector-picker.js 的 renderLabel()
+     *  按 `.plus-submenu-trigger[data-submenu$="ConnectorPanel"]` 找触发器写文案，
+     *  两页同一份骨架后，靠类名与结构就能定位，不需要各自再留一个 id。
+     *  这里仍需一个稳定锚点刷新「· N」，故按触发器内的 span 取（与聊天页同口径）。 */
+    function renderAutoConnectorLabel() {
+        var $btn = $('#autoConnectorBtn');
+        if (!$btn.length) return;
+        var $label = $btn.children('span').first();
+        var n = Array.isArray(formState.mcpServers) ? formState.mcpServers.length : 0;
+        $btn.toggleClass('has-picked', n > 0);
+        if (n > 0) {
+            $label.removeAttr('data-i18n').text(t('app.conn_pick_label') + ' · ' + n);
+        } else {
+            $label.attr('data-i18n', 'app.conn_pick_label').text(t('app.conn_pick_label'));
+        }
+    }
+
+    /* 【2026-12-17 用户拍板「两页完全一致，统一按照对话的那个」】
+       原先任务页的连接器面板比聊天页多两样：顶部一行状态说明（null=全部可用 / 已选），
+       以及 footer 的「全部可用」按钮 —— 这正是用户看到的「连接器展示和外面的不一样」。
+       骨架收进公共组件后两页同一份，这两样一并移除。
+       ⚠ 语义没有丢：null（未设置 = 内核放行全部已启用连接器）与 []（一个都不给）在
+       **保存口径**上仍然严格区分（见 doSave 的 mcpServers 分支与 fillForm），
+       只是不再在面板里画额外 UI；面板形态与聊天页完全一致。 */
+    function toggleAutoConnector(name) {
+        if (!name) return;
+        // 从「未设置」起，第一次勾选/取消都转成显式选集（null → [] 再操作），
+        // 语义从此明确，不再依赖「历史行为」。
+        var picked = Array.isArray(formState.mcpServers) ? formState.mcpServers.slice() : [];
+        var idx = picked.indexOf(name);
+        if (idx >= 0) picked.splice(idx, 1);
+        else picked.push(name);
+        formState.mcpServers = picked;
+        renderAutoConnectorLabel();
+        renderAutoConnectorList();
+    }
+
+    // ===================== 技能（任务级二级面板）=====================
+
+
+    function autoSkillQuery() { return $('#autoSkillSearch').val() || ''; }
+
+    /** 定时任务没有 chip 行：技能以 `/id ` 文本形态留在指令里（applyCmdSelection 对非聊天
+     *  宿主走文本回填）。所以「已选」判据就是当前指令里有没有 `/id ` 前缀。 */
+    function autoAttachedSkillIds() {
+        var text = $('#autoPrompt').val() || '';
+        var out = [];
+        (autoSkills || []).forEach(function (it) {
+            if (!it || !it.name) return;
+            if (text.indexOf('/' + it.name + ' ') >= 0 || text.indexOf('/' + it.name + '\n') >= 0
+                || text.trim() === '/' + it.name) out.push(String(it.name));
+        });
+        return out;
+    }
+
+    function renderAutoSkillList() {
+        var $list = $('#autoSkillList');
+        if (!$list.length) return;
+        // 公共层缺席时画可见错误，不留空白死面板（同 renderAutoConnectorList）
+        if (!kit()) {
+            $list.html('<div class="conn-pick-empty">' + escapeHtml(t('code.dir_load_failed')) + '</div>');
+            return;
+        }
+        $list.html(kit().renderSkillOptions({
+            skills: autoSkills || [],
+            attached: autoAttachedSkillIds(),
+            query: autoSkillQuery(),
+            loading: autoSkills === null,
+            emptyKey: 'app.skill_pick_empty'
+        }));
+    }
+
+    function loadAutoSkills() {
+        if (!kit() || autoSkillLoading) return; // in-flight 去重（见 autoListGeneration 注释）
+        autoSkillLoading = true;
+        var generation = autoListGeneration;
+        kit().loadSkillHints(function (skills) {
+            if (generation !== autoListGeneration) return; // 表单已关 / 已换任务：作废
+            autoSkillLoading = false;
+            autoSkills = skills;
+            renderAutoSkillList();
+        });
+    }
+
+    /** 点技能行：把 `/id ` 写进指令（与 `/` 补全对非聊天宿主的行为一致），
+     *  面板保持打开，可连选多个。 */
+    function pickAutoSkill(id) {
+        if (!id) return;
+        var el = autoPromptEl();
+        if (!el) return;
+        var value = el.value || '';
+        var token = '/{id} '.replace('{id}', id);
+        if (value.indexOf(token) >= 0) return; // 已在指令里，不重复插
+        var sep = (value.length && !/\s$/.test(value)) ? ' ' : '';
+        el.value = value + sep + token;
+        autoGrowPrompt();
+        renderAutoSkillList();
+    }
+
+    // ===================== 电脑控制（任务级）=====================
+
+    function renderComputerUI() {
+        var $sel = $('#autoComputerSelector');
+        if (!$sel.length) return;
+        var on = formState.computerUse === true;
+        var labelKey = on ? 'app.computer_on' : 'app.computer_off';
+        $sel.toggleClass('is-on', on);
+        // data-i18n 同步改写：否则语言切换时 translateDOM 会把 label 翻回另一个状态文案
+        $sel.find('.computer-label').attr('data-i18n', labelKey).text(t(labelKey));
+        $sel.find('.computer-selector-current').attr('aria-pressed', on ? 'true' : 'false');
     }
 
     /** 绑定权限选择器事件（委托到 #automationView，表单骨架重建后依然有效；只绑一次）。
@@ -1456,9 +1695,17 @@
         formState.contextLength = x.contextLength || '';
         // 权限档位：缺省（null）表示跟随会话已存档位，表单存 '' 保持同语义
         formState.accessMode = x.accessMode || '';
+        /* 连接器选集：必须区分「没这个键 / null」（未设置 → 内核沿用全开历史行为）与
+           「显式数组（含空数组 = 一个都不给）」。老任务没有 mcpServers 键 → null，
+           此时若默认成 [] 就等于把历史任务悄悄改成「一个连接器都不给」。 */
+        formState.mcpServers = Array.isArray(x.mcpServers) ? x.mcpServers.slice() : null;
+        // 电脑控制：缺省 / false 一律关（默认必须安全）
+        formState.computerUse = x.computerUse === true;
         renderSelects();
         renderWorkspaceUI();
         renderAccessUI();
+        renderAutoConnectorLabel();
+        renderComputerUI();
         // 旧附件回填（无本地字节：chip 显示图标 + 名称 + 大小，删除 = 从保留清单移除）
         restoreAutoAttachments(x);
         refreshAutoSelector();
@@ -1582,17 +1829,40 @@
         });
     }
 
+    /** 表单错误提示条（弹层页脚内，持久可见，直到下一次保存尝试）。
+     *
+     *  【为什么必须有，2026-12-17 用户报障「定时任务保存不了」P0】
+     *  全端已按用户明令禁掉 toast（app-base.js showToast 只写控制台），而本页的
+     *  `toast()` 也刻意只写控制台。于是**校验失败（没填任务名 / 没填指令 / 没选时间）
+     *  与后端拒绝（400 / 404 / 网络错误）时界面上一个像素都不会变** —— 用户点「保存」
+     *  看到的就是「按钮没反应、任务没建」，与真实的失败原因完全脱节。
+     *  这不是提示风格问题，是失败不可见：表单页脚常驻一行错误说明是唯一能自证的口径。
+     *  刻意不用 toast / layer.msg（自动消失的顶部横条，全端已禁），也不用 alert。 */
+    function showFormError(msg, fieldId) {
+        var $bar = $('#autoFormError');
+        if (!$bar.length) return;
+        if (!msg) { $bar.removeClass('show').text(''); return; }
+        $bar.text(msg).addClass('show');
+        // 校验类错误：把焦点送到出错的那个输入框，键盘用户不用自己找
+        if (fieldId) {
+            var el = document.getElementById(fieldId);
+            if (el && el.focus) { try { el.focus(); } catch (e) { /* 不可聚焦则忽略 */ } }
+        }
+    }
+
     function doSave() {
         var $saveBtn = $('#autoSaveBtn');
         if ($saveBtn.prop('disabled')) return;
+        // 每次重新提交都先清上一轮的报错（否则旧错误会一直挂着，用户以为这次也没成功）
+        showFormError('');
 
         var name = $('#autoName').val().trim();
-        if (!name) { toast(t('settings.loop.please_input_name'), 'error'); return; }
+        if (!name) { showFormError(t('settings.loop.please_input_name'), 'autoName'); return; }
         var prompt = $('#autoPrompt').val().trim();
-        if (!prompt) { toast(t('settings.loop.please_input_prompt'), 'error'); return; }
+        if (!prompt) { showFormError(t('settings.loop.please_input_prompt'), 'autoPrompt'); return; }
         var activeTab = $c().find('.loop-schedule-tab.active').data('sched');
         var cronVal = buildCron(activeTab);
-        if (!cronVal) { toast(t('settings.loop.please_fill_time'), 'error'); return; }
+        if (!cronVal) { showFormError(t('settings.loop.please_fill_time'), 'autoCron'); return; }
 
         var intervalVal = null;
         if (activeTab === 'interval') {
@@ -1615,13 +1885,28 @@
             // 空串 = 清除任务级上下文（跟随默认）；后端空串归一为 null
             contextLength: formState.contextLength || '',
             // 空串 = 清除任务级权限（跟随会话已存档位）；后端空串归一为 null
-            accessMode: formState.accessMode || ''
+            accessMode: formState.accessMode || '',
+            /* 连接器选集（2026-12-17）：必须区分「未设置」与「显式空选集」，两者语义相反：
+               · null（任务从未设置过 / 用户点「全部可用」）→ 不传 → 内核沿用「放行全部已启用连接器」；
+               · []（用户一个都没勾）→ 传 "[]" → 内核一个连接器都不给；
+               · [..] → 只放行这些。
+               apiPostForm 对 null 不 append，正好落在「add 缺字段 = None」；update 侧
+               `mcpServers` 字段缺失 = 不改，所以编辑老任务（null）不会悄悄收窄它的能力。 */
+            mcpServers: Array.isArray(formState.mcpServers) ? JSON.stringify(formState.mcpServers) : null,
+            // 电脑控制：显式传 true/false（内核 fail-closed，只认明确真值）
+            computerUse: formState.computerUse === true ? 'true' : 'false'
         };
 
         var generation = formGeneration;
         var taskId = editId;
         var action = taskId ? 'update' : 'add';
-        if (taskId) params.taskId = taskId;
+        if (taskId) {
+            params.taskId = taskId;
+            /* 编辑态必须**显式**表达「未设置」：update 的 `mcpServers` 字段缺失 = 不改，
+               而用户可能刚把选集改回「全部可用」（null）。此时发空串 → 内核写 null，
+               语义正好等于「放行全部已启用连接器」，对老任务（本来就是 null）幂等。 */
+            if (params.mcpServers === null) params.mcpServers = '';
+        }
         apiPostForm(action, params, function (r) {
             var current = isCurrentForm(generation, taskId);
             if (r && r.code === 200) {
@@ -1631,7 +1916,14 @@
                 if ($('#automationView').hasClass('active')) showList();
             } else if (current) {
                 $saveBtn.prop('disabled', false).text(t('settings.loop.save'));
-                toast((r && r.description) || t(action === 'update' ? 'settings.loop.update_failed' : 'settings.loop.create_failed'), 'error');
+                /* 【2026-12-17 用户报障「保存不了」P0】失败必须写在弹层里让用户看见。
+                   r 为 null = 网络层失败（apiPostForm 的 error 回调只写控制台）；
+                   r.code 非 200 = 内核业务拒绝（如 mcpServers 格式非法 / 任务已被删）。
+                   两者都把后端给的原因（description）原样透出来，没有原因才回落到通用文案。 */
+                showFormError(
+                    (r && r.description)
+                    || t(action === 'update' ? 'settings.loop.update_failed' : 'settings.loop.create_failed')
+                );
             }
         });
     }
@@ -1701,8 +1993,13 @@
             $('#autoPlusWrap').toggleClass('open', opening);
             if (opening) keepPanelInView($('#autoPlusWrap .plus-menu'));
         });
-        // 菜单项点击后统一收起（setTimeout 保证晚于同一元素上的动作处理器）
-        $view.on('click', '#autoPlusWrap .plus-menu-item', function () {
+        /* 菜单项点击后统一收起（setTimeout 保证晚于同一元素上的动作处理器）。
+           ⚠ 必须排除 `.plus-submenu-trigger`：它同时匹配 `.plus-menu-item`，而两个委托
+           处理器都挂在 #automationView 上、**都会触发**。不排除的话，二级面板刚展开，
+           这里的 setTimeout 就在下一帧把父菜单的 `open` 摘掉 —— 面板是 position:fixed
+           还能看见，但父菜单已经收起、`aria-expanded` 与实际状态不符，Esc 的两级语义
+           也随之失效。与 app-ui.js 的 `.plus-menu-item:not(.plus-submenu-trigger)` 同口径。 */
+        $view.on('click', '#autoPlusWrap .plus-menu-item:not(.plus-submenu-trigger)', function () {
             setTimeout(function () { $('#autoPlusWrap').removeClass('open'); }, 0);
         });
 
@@ -1731,9 +2028,75 @@
             removeAutoAttachment(parseInt($(this).attr('data-idx'), 10));
         });
 
-        // ---- 技能 / 子代理：统一通过 / 打开补全 ----
+        // ---- 技能 / 连接器：二级面板（与聊天页同构；触发器保持父菜单打开） ----
+        $view.on('click', '#autoPlusWrap .plus-submenu-trigger', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var $trigger = $(this);
+            if ($trigger.attr('aria-expanded') === 'true') {
+                closeAutoSubmenus();
+            } else {
+                openAutoSubmenu($trigger);
+            }
+        });
+        // 二级面板内的搜索框：只重画本面板（与聊天页 picker 同款）
+        $view.on('input', '#autoSkillSearch', function () { renderAutoSkillList(); });
+        $view.on('input', '#autoConnectorSearch', function () { renderAutoConnectorList(); });
+        // 键盘：Enter / ↓ 落到第一个选项（与连接器面板同款）
+        $view.on('keydown', '#autoSkillSearch, #autoConnectorSearch', function (e) {
+            if (e.key !== 'ArrowDown' && e.key !== 'Enter') return;
+            e.preventDefault();
+            var $panel = $(this).closest('.plus-submenu');
+            var $first = $panel.find('.skill-pick-option, .conn-pick-option').first();
+            if (!$first.length) return;
+            if (e.key === 'Enter') $first.trigger('click');
+            else $first.trigger('focus');
+        });
+        // 点技能行：把 `/id ` 写进指令（面板保持打开，可连选）
+        $view.on('click', '#autoSkillList .skill-pick-option', function (e) {
+            e.stopPropagation();
+            pickAutoSkill($(this).attr('data-skill-id') || '');
+        });
+        // 点连接器行：勾选/取消（任务级选集，保存时随表单落盘）
+        $view.on('click', '#autoConnectorList .conn-pick-option', function (e) {
+            e.stopPropagation();
+            toggleAutoConnector($(this).attr('data-name') || '');
+            // 勾完把焦点还给同一个选项（键盘可连续操作）
+            var name = $(this).attr('data-name');
+            $('#autoConnectorList .conn-pick-option').filter(function () {
+                return $(this).attr('data-name') === name;
+            }).trigger('focus');
+        });
+        // 「管理技能 / 管理连接器」：直达技能页对应视图（与聊天页 footer 同入口）
+        $view.on('click', '#autoPlusWrap .plus-submenu-manage[data-skills-view]', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var view = $(this).attr('data-skills-view') || 'installed';
+            closeAutoPanels(null);
+            if (typeof window.openSkills === 'function') window.openSkills();
+            if (typeof window.switchSkillsView === 'function') window.switchSkillsView(view);
+        });
+        // 「全部可用」按钮已随骨架统一移除（2026-12-17 用户要求两页完全一致）：
+        // 面板里不再有它，绑定一并删掉，避免留一个永远点不到的委托。
+
+        // ---- 子代理：统一通过 / 打开补全 ----
         // stopPropagation 防止 document 级外部收起器立即清空候选集。
-        $view.on('click', '#autoSkillBtn, #autoAgentBtn', function (e) { e.stopPropagation(); triggerAutoCmd('/'); });
+        $view.on('click', '#autoAgentBtn', function (e) { e.stopPropagation(); triggerAutoCmd('/'); });
+
+        // ---- 电脑控制（任务级）：打开必须过风险确认（公共层，与聊天页同一个弹窗） ----
+        $view.on('click', '#autoComputerCurrent', function (e) {
+            e.stopPropagation();
+            if (formState.computerUse === true) { formState.computerUse = false; renderComputerUI(); return; }
+            if (window.GourdComposerKit && typeof window.GourdComposerKit.openComputerConfirm === 'function') {
+                window.GourdComposerKit.openComputerConfirm(function () {
+                    formState.computerUse = true;
+                    renderComputerUI();
+                });
+            } else {
+                // 公共层缺席时绝不放行：宁可点不动，也不能没有确认就把键鼠交出去。
+                console.error('[automation] GourdComposerKit 不可用，拒绝静默开启电脑控制');
+            }
+        });
 
         // ---- textarea：命令补全接线 ----
         // 刻意不在这里另绑一个 input：initEvents 已在 #automationView 上绑了同选择器的
@@ -1757,13 +2120,21 @@
             if (el && el.focus) el.focus();
         });
 
-        // ---- 点击外部 / Esc 收起（+菜单与补全面板；权限气泡由 bindAccessEvents 自管） ----
+        // ---- 点击外部 / Esc 收起（+菜单 / 二级面板 / 补全面板；权限气泡由 bindAccessEvents 自管） ----
         // 这三个留在 document：它们是「点哪儿都要收」的全局语义，且只读不写共享状态
         $(document).on('mousedown.autoComposer', function (e) {
-            if (!$(e.target).closest('#autoPlusWrap').length) $('#autoPlusWrap').removeClass('open');
+            if (!$(e.target).closest('#autoPlusWrap').length) {
+                $('#autoPlusWrap').removeClass('open');
+                closeAutoSubmenus();
+            }
         });
         $(document).on('keydown.autoComposer', function (e) {
             if (e.key !== 'Escape') return;
+            // Esc 先收二级面板，再收父菜单（与聊天页 app-ui.js 的两级语义一致）。
+            if ($('#autoPlusWrap .plus-submenu.open').length) {
+                closeAutoSubmenus();
+                return;
+            }
             $('#autoPlusWrap').removeClass('open');
             // 仅在自动化表单真的挂着时才收面板：表单未挂载时 autoCmdEl() 为 null，
             // 而 hide(null) 会退化成全局 hideCmdComplete() —— 那会把聊天页正在用的
@@ -1945,6 +2316,11 @@
             formState.workspace = $(this).attr('data-path') || '';
             $('#autoWsSelector').removeClass('open');
             renderWorkspaceUI();
+        });
+        // 「打开文件夹」（2026-12-17 用户报障「选不了文件夹」）：登记新目录并选为本任务工作空间
+        $view.on('click', '#autoWsAddBtn', function (e) {
+            e.stopPropagation();
+            addWorkspaceFromFolder();
         });
 
         // ---- 模型选择器：开合/搜索/分组/档位/上下文 chips 全部由公共组件接管 ----

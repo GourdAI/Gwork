@@ -81,10 +81,24 @@
             + '</button>';
     }
 
+    /* 【codereview 2026-12-17 · P1】任务级闸：定时任务页的 `#autoAccessSelector`
+       （公共骨架 app-composer-dom.js 产出，类名同为 `.access-selector`）与本页两处宿主
+       同处一个文档，而 render() 是**全文档**按类名扫的。不排除的话，init / 会话切换 /
+       后端回显 / 语言切换每一次 render() 都会用**聊天会话的**档位改写任务页的
+       `#autoAccessLabel` 与 `is-full`：用户在任务表单里设了「完全访问」，只要切一次聊天
+       会话，任务页标签就变回「默认权限」——表单显示与 `formState.accessMode` 的实际值
+       相反，保存后语义与所见不符。
+       与 app-computer-use.js / app-connector-picker.js / app-skill-picker.js 同一判据：
+       锚在任务页自己的 id 上（`closest` 含自身），任务级一律由 app-automation.js 自己画。 */
+    function isTaskLevel(el) {
+        return !!(el && el.closest && el.closest('#autoAccessSelector'));
+    }
+
     function render() {
         var isFull = (currentMode === MODE_FULL);
         var labelKey = isFull ? 'app.access_full' : 'app.access_default';
         $('.access-selector').each(function () {
+            if (isTaskLevel(this)) return; // 任务级档位由 app-automation.js 自己画
             var $sel = $(this);
             $sel.toggleClass('is-full', isFull);
             // data-i18n 同步改写：否则语言切换时 translateDOM 会把 label 翻回另一个档位文案

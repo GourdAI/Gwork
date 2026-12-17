@@ -225,6 +225,9 @@
     "conn_pick_label": "Conectori",
     "conn_pick_title": "Alege conectorii pentru această conversație",
     "conn_pick_empty": "Niciun conector activat",
+    "skill_pick_empty": "Nicio abilitate activată",
+    "skill_pick_no_match": "Nicio abilitate găsită",
+    "skill_pick_manage": "Gestionare abilități",
     "conn_pick_manage": "Gestionare conectori",
     "conn_pick_failed": "Salvarea selecției de conectori a eșuat",
     "voice_input": "Introducere vocală",
@@ -1404,6 +1407,9 @@
     "ttl_days": "Au rămas {n} zile",
     "ttl_hours": "Au rămas {n} ore",
     "ttl_minutes": "Au rămas {n} minute",
+    "kind_user_preference": "Preferință utilizator",
+    "kind_project_rule": "Regulă proiect",
+    "kind_experience": "Experiență",
     "workspace_aliased": "Izolarea memoriei este dezactivată: memoria spațiului de lucru este memorie globală partajată. Comutați la Global și confirmați explicit ștergerea."
   },
   "memory_view": {

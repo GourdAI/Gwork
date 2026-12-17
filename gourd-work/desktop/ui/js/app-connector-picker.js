@@ -19,21 +19,28 @@
    - CLI/ACP/循环任务不经此选择器，保持全部已启用连接器。
 
    对接接口：
-   - GET  /web/settings/mcp/servers        → 已安装连接器（name/displayName/iconUrl/enabled）
-   - GET  /web/settings/mcp/cli/list       → CLI 连接器（authorized/enabled/logo_url/pick_key）
    - POST /web/chat/mcp/select             表单 { sessionId, servers: JSON数组 } → 持久化
    - GET  /web/chat/models?sessionId=      data.mcpServers 回显（null=从未选过=无）
+   （清单两路 GET /web/settings/mcp/servers 与 /web/settings/mcp/cli/list 已收敛到公共层）
 
    会话语义与 app-access-mode.js 同构：本端缓存 sessionPickMap 优先，
    刷新后由 refreshSessionModel 的同一响应回填（applyServerSelection）；
    新建会话在 inheritSelectionToSession 里继承当前选择（含空选择）。
 
+   【2026-12-17 公共封装 + 上游功能合并】本文件与上游同日的大改（串行提交链、失败回滚、
+   权威重同步、会话切换竞态防护、工具条「已选连接器摘要」）合并后，职责边界是：
+     · **交给公共层** `GourdComposerKit`（app-composer-kit.js，定时任务页复用同一份）：
+       两路清单拉取、图标口径、选项 HTML、空态文案、存活集合 —— 纯「取」与「画」。
+     · **留在本页**：一切**会话级**语义 —— 选集真源、会话继承与回显、串行持久化与失败
+       回滚、清单请求的竞态防护与「两路都成功才修剪」的判定。两条都与会话强耦合，
+       定时任务页有自己的一套（任务级选集落 LoopTask，不是会话 context）。
+   ⚠ 公共层缺席时本文件**不可用**（kit() 返回 undefined 会在首次 render 就抛）——
+   装载顺序由 app-bootstrap.js 的 APP_SCRIPTS 保证（kit 在本文件之前）。
+
    浮层互斥：开合走 closeAllToolbarPanels 同款协议；点击外部/Esc 关闭。 */
 (function () {
     'use strict';
 
-    var SERVERS_URL = '/web/settings/mcp/servers';
-    var CLI_LIST_URL = '/web/settings/mcp/cli/list';
     var SELECT_URL = '/web/chat/mcp/select';
 
     // 当前会话生效选择（内存真源；null = 从未选过，语义同空数组）
@@ -66,18 +73,27 @@
     // 创建任务时却选不到」的真因就是这里只有 MCP 一路。
     var cliList = [];
 
+    function kit() { return window.GourdComposerKit; }
+
+    /* ⚠ 【codereview 2026-12-17 · P0】本页的委托挂在 document 上、按**类名**匹配，而定时
+       任务页的二级面板（#autoConnectorPanel）为了复用同一套样式与渲染，带了**完全相同**的
+       `.plus-submenu-connectors` / `.conn-submenu-list` / `.conn-pick-option` 类名。两页同处
+       一个文档，于是任务表单里的搜索框一打字，本页的 input 委托就被触发，用**聊天会话的**
+       选集重画任务面板（勾选态与实际要保存的完全无关）。click 路径目前靠任务页自己的
+       stopPropagation 挡住，但那是隐式依赖 —— 这里显式排除，任务级面板一律由
+       app-automation.js 自己处理。 */
+    function isTaskLevel(el) {
+        /* 【codereview 2026-12-17 · P0】`el` 是 jQuery 委托回调里的 `this` —— **原生 DOM
+           元素**，`Element.closest()` 返回 `Element` 或 `null`，都没有 `.length`。原写法
+           在聊天页元素上读 `null.length` 抛 TypeError（连接器搜索 / 键盘 / 点选落盘全部
+           静默失效），在任务页元素上恒为 false（闸门形同虚设）。与 app-skill-picker.js
+           同一判据。 */
+        return !!(el && el.closest && el.closest('#autoPlusWrap'));
+    }
+
     function t(key) {
         if (window.GourdI18n && typeof window.GourdI18n.t === 'function') return window.GourdI18n.t(key);
         return key;
-    }
-
-    function esc(s) {
-        if (typeof window.escapeHtml === 'function') return window.escapeHtml(s);
-        return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }
-
-    function escAttr(s) {
-        return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     function currentSessionId() {
@@ -90,6 +106,13 @@
         return (typeof window.__gworkApiUrl === 'function') ? window.__gworkApiUrl(path) : path;
     }
 
+    /* 图标：口径在公共层（app-composer-kit.js 的 iconHtml —— 内置 `img/` 直连、远程走内核
+     * 代理、字母底 + onerror 自毁），本页只做转发。摘要按钮的图标由这里产出，
+     * 与面板里选项的图标必须逐字同源，否则「摘要里有图标、面板里退回字母底」。 */
+    function iconHtml(item) {
+        return kit().iconHtml(item);
+    }
+
     function normalizePicked(v) {
         if (!Array.isArray(v)) return [];
         var out = [];
@@ -100,93 +123,15 @@
         return out;
     }
 
-    function isPicked(name) {
-        return currentPicked.indexOf(name) >= 0;
-    }
-
-    /* ===== 渲染 ===== */
-
-    // 图标：与技能/连接器已安装卡同款——名字前两字母底 + 代理 img 叠上层，
-    // 加载失败自毁露字母底。小尺寸（18px）由 .conn-pick-icon 控制。
-    //
-    // ⚠ **内置图标例外**（精选/CLI 连接器落盘的 `iconUrl` = `img/connectors/xxx`）：
-    // 它是随安装包分发的 UI 资源，必须直接用页面相对地址。塞进内核代理会被
-    // SSRF 门禁拒（非 http(s) 一律不放行）→ 404 → 图标退回字母底——这正是
-    // 「企微/钉钉/飞书在对话内选择器里没有图标」的真因。判定口径与
-    // app-mcp-market.js iconSrc / app-settings-mcp.js mcpIconSrc 完全一致。
-    function iconSrc(url) {
-        if (!url) return '';
-        if (url.indexOf('img/') === 0) return url;
-        var path = '/web/settings/skills/icon?url=' + encodeURIComponent(url);
-        return apiUrl(path);
-    }
-
-    function iconHtml(item) {
-        var displayName = item.displayName || item.name || 'M';
-        var letter = displayName.substring(0, 2).toUpperCase();
-        var img = item.iconUrl
-            ? '<img src="' + escAttr(iconSrc(item.iconUrl)) + '" alt="" onerror="this.remove()">'
-            : '';
-        return '<span class="conn-pick-icon"><span>' + esc(letter) + '</span>' + img + '</span>';
-    }
-
-    function optionHtml(item) {
-        var name = item.name || '';
-        var displayName = item.displayName || name;
-        var picked = isPicked(name);
-        return '<button type="button" role="option" aria-selected="' + (picked ? 'true' : 'false') + '" class="conn-pick-option' + (picked ? ' picked' : '') + '" data-name="' + escAttr(name) + '">'
-            + iconHtml(item)
-            + '<span class="conn-pick-name" title="' + escAttr(displayName) + '">' + esc(displayName) + '</span>'
-            + '<svg class="conn-pick-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>'
-            + '</button>';
-    }
-
-    /* CLI 形态连接器行：**与 MCP 完全同款的可勾选项**。
-     *
-     * 2026-12 用户拍板「连接器逻辑都是一致的，只有选择使用连接器后才会生效」：
-     * 此前这里把 CLI 渲染成只读行并标「全局生效」，与该语义直接冲突——不勾选
-     * 的会话模型照样能调企微/钉钉/飞书的 CLI。现在它们和 MCP 走同一条勾选与
-     * 持久化链路，由内核在技能注入 + skillread/refresh/search 四处按会话选择过滤。
-     *
-     * ⚠ `data-name` 必须是内核下发的 `pick_key`（`cli:<id>`），**绝不能**用裸 id：
-     * 勾选值与 MCP 服务器名共用同一个数组，裸 id 会让一个恰好叫 `wecom` 的 MCP
-     * 服务器连带开启企微连接器。内核不发 `pick_key`（老内核）时该条目不渲染——
-     * 宁可少一行，也不能提交一个内核不认的值。 */
-    function cliOptionHtml(item) {
-        var key = item.pick_key || '';
-        if (!key) return '';
-        var displayName = item.chinese_name || item.name || item.id || '';
-        // enabled=false = 用户在技能页·连接器里关掉了它（授权与凭据仍在）。它与
-        // MCP 的「已停用」同义：不在这里出现，用户重新打开即可再见。
-        if (item.enabled === false) return '';
-        return optionHtml({
-            name: key,
-            displayName: displayName,
-            iconUrl: item.logo_url
-        });
-    }
+    /* ===== 渲染（清单 / 图标 / 选项全部交给公共层） ===== */
 
     function renderOptions(query) {
-        query = String(query || '').trim().toLowerCase();
-        var servers = (serverList || []).filter(function (it) { return it && it.enabled !== false; });
-        var clis = cliList.filter(function (it) { return it && it.authorized && it.enabled !== false && it.pick_key; });
-        function matches(name, display, description) {
-            return !query || [name, display, description || ''].some(function (value) {
-                return String(value || '').toLowerCase().indexOf(query) >= 0;
-            });
-        }
-        var filteredServers = servers.filter(function (it) { return matches(it.name, it.displayName || it.name, it.description); });
-        var filteredClis = clis.filter(function (it) { return matches(it.pick_key, it.chinese_name || it.name || it.id, it.description); });
-        if (!filteredServers.length && !filteredClis.length) {
-            var key = query ? 'settings.mcp.market.empty' : 'app.conn_pick_empty';
-            var text = t(key);
-            if (!text || text === key) text = query ? '未找到连接器' : '暂无已启用的连接器';
-            return '<div class="conn-pick-empty">' + esc(text) + '</div>';
-        }
-        var html = '';
-        for (var i = 0; i < filteredServers.length; i++) html += optionHtml(filteredServers[i]);
-        for (var j = 0; j < filteredClis.length; j++) html += cliOptionHtml(filteredClis[j]);
-        return html;
+        return kit().renderConnectorOptions({
+            servers: serverList || [],
+            clis: cliList || [],
+            picked: currentPicked,
+            query: query
+        });
     }
 
     function renderDropdown() {
@@ -223,6 +168,13 @@
         var count = currentPicked.length;
         var label = t('app.conn_pick_label') + ' · ' + count;
         $('.conn-picked-summary').each(function () {
+            /* 【codereview 2026-12-17 · P1】与 renderLabel 同一类跨页污染，必须同样设闸。
+               当前 CONFIGS.auto 没开 showConnSummary（任务页不产出摘要按钮），所以 DOM 里没有
+               任务页摘要 —— 但那是靠「配置里没写」守住的，不是靠判据。一旦有人给任务页打开，
+               聊天页每次 render() 都会用**会话选集**重画任务级摘要（两个数字语义完全不同）。
+               ⚠ 判据比 isTaskLevel 更宽：摘要按钮在 toolbar-left，**不在** #autoPlusWrap 内，
+               故这里锚任务视图根 #automationView（聊天页两处宿主都不在它里面）。 */
+            if (this.closest && this.closest('#automationView')) return;
             var $button = $(this);
             $button.prop('hidden', count === 0);
             if (!count) {
@@ -242,7 +194,13 @@
 
     function renderLabel() {
         var n = currentPicked.length;
+        /* ⚠ 必须跳过定时任务页的 #autoConnectorBtn：它的 data-submenu 恰好也以
+           "ConnectorPanel" 结尾，会被这个后缀选择器命中 —— 于是聊天页每次 render()
+           都会用**聊天会话的**勾选数覆盖任务级标签（两个数字语义完全不同）。
+           用与 bindUI 四处委托**同一个** `isTaskLevel` 守卫，而不是给这里单写一个
+           `.not('#autoConnectorBtn')`：判据只有一份，将来任务页换 id 也不用回来改。 */
         $('.plus-submenu-trigger[data-submenu$="ConnectorPanel"]').each(function () {
+            if (isTaskLevel(this)) return;
             var $trigger = $(this);
             var $label = $trigger.children('span').first();
             $trigger.toggleClass('has-picked', n > 0);
@@ -476,29 +434,16 @@
         };
     }
 
-    /* ===== 列表加载 ===== */
+    /* ===== 列表加载（两路拉取交给公共层，竞态与修剪判定留在本页） ===== */
 
-    /* CLI 形态连接器清单：与 MCP 清单**分两路独立拉取**（它们不落 settings.json，
-     * 永远不在 serverList 里）。它失败绝不能连带 MCP 列表不渲染（否则一个端点抖动
-     * 整个下拉空白）；老内核没有该端点时静默按「无 CLI」处理。
-     * 它的勾选值（`pick_key`）与 MCP 服务器名进同一个 currentPicked 数组，由内核统一
-     * 解释——前端不区分形态，只提交选择。 */
-    function loadCliServers() {
-        var succeeded = false;
-        var request = $.get(apiUrl(CLI_LIST_URL), function (resp) {
-            if (!resp || resp.code !== 200 || !resp.data || !Array.isArray(resp.data.connectors)) {
-                // 响应结构异常 ≠「没有 CLI」：保留上一份缓存（与 MCP 分支同口径），
-                // 否则一次抖动就让 CLI 选项整体消失、已选摘要退回字母底。
-                return;
-            }
-            cliList = resp.data.connectors;
-            succeeded = true;
-        }).fail(function () {
-            // 网络失败同样保留最近一份 CLI 元信息；succeeded 保持 false，本次不参与修剪。
-        });
-        return { request: request, succeeded: function () { return succeeded; } };
-    }
-
+    /* CLI 形态连接器清单与 MCP 清单**分两路独立拉取**（CLI 不落 settings.json，永远
+     * 不在 serverList 里）。它失败绝不能连带 MCP 列表不渲染（否则一个端点抖动整个
+     * 下拉空白）；它的勾选值（`pick_key`）与 MCP 服务器名进同一个 currentPicked 数组，
+     * 由内核统一解释——前端不区分形态，只提交选择。
+     *
+     * 【2026-12-17 公共封装】两路的**请求**收敛到 `GourdComposerKit.loadConnectorLists`
+     * （定时任务页复用同一份），本函数只持有本页独有的部分：竞态防护（会话切换序号、
+     * 在途合并）与「两路都成功才修剪」的判定 —— 这两条与会话级选集强耦合，留在本页。 */
     function loadServers(pruneSelection) {
         // init 正在拉图标元信息时用户打开了面板，则在首轮响应后再做一次权威刷新；
         // 若在途请求本身就是打开面板的刷新，则后续打开直接合并。
@@ -514,17 +459,13 @@
         listLoadPruneSession = pruneSelection ? currentSession : '';
         listLoadPruneSequence = pruneSelection ? sessionSwitchSeq : 0;
 
-        var cliLoad = loadCliServers();
         var loadSession = currentSession;
         var loadSessionSeq = sessionSwitchSeq;
-        var mcpFinished = false;
-        var cliFinished = false;
-        var mcpSucceeded = false;
-        var finished = false;
 
-        function finish() {
-            if (finished || !mcpFinished || !cliFinished) return;
-            finished = true;
+        kit().loadConnectorLists(function (servers, clis, ok) {
+            serverList = servers;
+            cliList = clis;
+
             var shouldPrune = listLoadInFlightPrunes;
             var pruneSession = listLoadPruneSession;
             var pruneSequence = listLoadPruneSequence;
@@ -536,18 +477,12 @@
 
             // 初始元信息读取只为摘要图标服务，不触碰 selection/sessionPickMap；只有用户主动
             // 打开选择面板触发的刷新，才保留既有「清单对齐」语义。
-            if (shouldPrune && mcpSucceeded && cliLoad.succeeded()
+            // 两路都成功才可修剪：失败的一路给的是上一份缓存，拿它修剪会把「端点抖了一下」
+            // 当成「连接器被删了」，直接清掉用户的选择。
+            if (shouldPrune && ok && ok.mcp && ok.cli
                 && pruneSession === currentSession && loadSession === currentSession
                 && loadSessionSeq === sessionSwitchSeq && pruneSequence === sessionSwitchSeq) {
-                var alive = {};
-                for (var i = 0; i < serverList.length; i++) {
-                    var it = serverList[i];
-                    if (it && it.name && it.enabled !== false) alive[it.name] = true;
-                }
-                for (var j = 0; j < cliList.length; j++) {
-                    var c = cliList[j];
-                    if (c && c.authorized && c.enabled !== false && c.pick_key) alive[c.pick_key] = true;
-                }
+                var alive = kit().aliveSet(serverList, cliList);
                 var pruned = currentPicked.filter(function (n) { return alive[n]; });
                 if (pruned.length !== currentPicked.length) {
                     currentPicked = pruned;
@@ -565,23 +500,6 @@
                 if (queuedSequence === sessionSwitchSeq) loadServers(true);
                 else listLoadPruneSequence = 0;
             }
-        }
-
-        var mcpRequest = $.get(apiUrl(SERVERS_URL), function (resp) {
-            if (!resp || resp.code !== 200 || !Array.isArray(resp.data)) return;
-            serverList = resp.data;
-            mcpSucceeded = true;
-        });
-        mcpRequest.fail(function () {
-            // 保留最近一份 MCP 元信息；网络失败不能让会话摘要丢失或触发清理。
-        });
-        mcpRequest.always(function () {
-            mcpFinished = true;
-            finish();
-        });
-        cliLoad.request.always(function () {
-            cliFinished = true;
-            finish();
         });
     }
 
@@ -594,11 +512,13 @@
             loadServers(true); // 每次打开面板刷新列表，并按活跃集合修剪已失效选择
         });
         $(document).on('input', '.plus-submenu-connectors .plus-submenu-search-input', function () {
+            if (isTaskLevel(this)) return;
             var $list = $(this).closest('.plus-submenu').find('.conn-submenu-list');
             $list.html(renderOptions($(this).val()));
             if (typeof window.repositionPlusSubmenus === 'function') window.repositionPlusSubmenus();
         });
         $(document).on('keydown', '.plus-submenu-connectors .plus-submenu-search-input', function (e) {
+            if (isTaskLevel(this)) return;
             if (e.key === 'ArrowDown' || e.key === 'Enter') {
                 e.preventDefault();
                 var $option = $(this).closest('.plus-submenu').find('.conn-pick-option').first();
@@ -609,6 +529,7 @@
             }
         });
         $(document).on('keydown', '.plus-submenu-connectors .conn-pick-option', function (e) {
+            if (isTaskLevel(this)) return;
             if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
             e.preventDefault();
             var $items = $(this).closest('.conn-submenu-list').find('.conn-pick-option');
@@ -653,6 +574,7 @@
 
         // 面板选项与旧选择器共用 DOM delegate、toggle、session persistence 和 pick_key。
         $(document).on('click', '.conn-pick-option', function (e) {
+            if (isTaskLevel(this)) return; // 任务级选集归 app-automation.js，不写聊天会话
             e.stopPropagation();
             var $option = $(this);
             var name = $option.attr('data-name');

@@ -225,6 +225,9 @@
     "conn_pick_label": "Konnektoren",
     "conn_pick_title": "Konnektoren für diese Unterhaltung auswählen",
     "conn_pick_empty": "Keine aktivierten Konnektoren",
+    "skill_pick_empty": "Keine aktivierten Fähigkeiten",
+    "skill_pick_no_match": "Keine Fähigkeiten gefunden",
+    "skill_pick_manage": "Fähigkeiten verwalten",
     "conn_pick_manage": "Konnektoren verwalten",
     "conn_pick_failed": "Konnektorauswahl konnte nicht gespeichert werden",
     "voice_input": "Spracheingabe",
@@ -1404,6 +1407,9 @@
     "ttl_days": "Noch {n} Tage",
     "ttl_hours": "Noch {n} Stunden",
     "ttl_minutes": "Noch {n} Minuten",
+    "kind_user_preference": "Benutzereinstellung",
+    "kind_project_rule": "Projektregel",
+    "kind_experience": "Erfahrung",
     "workspace_aliased": "Die Speicherisolation ist deaktiviert: Arbeitsbereichsspeicher ist global geteilt. Wechseln Sie zu „Global“ und bestätigen Sie das Löschen ausdrücklich."
   },
   "memory_view": {

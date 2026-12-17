@@ -220,6 +220,9 @@
     "conn_pick_label": "連接器",
     "conn_pick_title": "選擇本會話可用的連接器",
     "conn_pick_empty": "暫無已啟用的連接器",
+    "skill_pick_empty": "暫無已啟用的技能",
+    "skill_pick_no_match": "未找到技能",
+    "skill_pick_manage": "管理技能",
     "conn_pick_manage": "管理連接器",
     "conn_pick_failed": "連接器選擇儲存失敗",
     "voice_input": "語音輸入",
@@ -1404,6 +1407,9 @@
     "ttl_days": "剩餘 {n} 天",
     "ttl_hours": "剩餘 {n} 小時",
     "ttl_minutes": "剩餘 {n} 分鐘",
+    "kind_user_preference": "使用者偏好",
+    "kind_project_rule": "專案規則",
+    "kind_experience": "經驗",
     "workspace_aliased": "記憶隔離已關閉：工作空間記憶實際為全域共享記憶。請切換到「全域」並明確確認清空。"
   },
   "memory_view": {

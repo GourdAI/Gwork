@@ -127,6 +127,39 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
 
     let access_mode = task.access_mode.clone().unwrap_or_else(|| "full".into());
     let prompt = crate::loop_task::LoopScheduler::build_effective_prompt(&task);
+    /* 附件（2026-12-17）：任务自带的附件必须真的进这一轮 —— 此前 LoopTask 存了
+       `attachment_paths` 却没有任何消费点，用户在定时任务表单里挂了文件，运行时模型
+       完全不知道有这回事。与交互路径 `/web/chat/input` 同口径：
+       · 图片 → 内联 data URL（多模态）；
+       · 其它文件 → `[附件: uploads/<name>]` 文本前缀，让模型能按路径读。
+       任务目录（`.gwork/loops/<taskId>/`）就是这份附件的根，与 HTTP 层落盘处一致。 */
+    let loop_dir = state.loop_scheduler.loop_dir_pub(&task_id);
+    let (file_refs, image_urls) = task_attachment_inputs(&task, &loop_dir);
+    let attach_prefix = file_refs
+        .iter()
+        .map(|n| format!("[附件: {}]", n))
+        .collect::<Vec<_>>()
+        .join("\n");
+    /* 【codereview 2026-12-17 · P1】附件前缀的挂法必须由**同一次解析结果**决定。
+       旧实现用 `DirectSubagent::split()`（只看形态）决定「不前置，交给 with_prefix 挂」，
+       而真正挂前缀的是 `parse()`（还要查花名册、要求 enabled）。指令以未注册/已停用的
+       `@name` 开头时（人名、邮箱、任意 @ 文本），`split` 为真而 `parse` 返回 None ——
+       前缀两头都没挂上，附件**整段静默消失**，只有运行时才暴露。
+       统一成：解析一次，`Some` → 前缀交给 `with_prefix`（保住行首 @agent）；
+       `None` → 前缀直接前置到 prompt。
+       `run_workspace` 在这里**一次算好**（后面 ReActConfig 直接拿走，不再重复解析），
+       因此解析必须发生在它被 config 拿走之前 —— 下面的形状锁测试钉的就是这一点。 */
+    let run_workspace = super::resolve_run_workspace(
+        state.session_roots.bound_root(&session_id).as_deref(),
+        &state.workspace,
+    );
+    let direct_subagent = crate::react::DirectSubagent::parse(&prompt, &run_workspace)
+        .map(|request| request.with_prefix(&attach_prefix));
+    let prompt = if direct_subagent.is_some() || attach_prefix.is_empty() {
+        prompt
+    } else {
+        format!("{}\n{}", attach_prefix, prompt)
+    };
 
     // The session's authoritative seq counter. Resolved before the first frame is
     // built, because every frame this function hands to `persist_frame` directly
@@ -165,7 +198,13 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
             })]),
             text: None,
             created_at: chrono::Utc::now().timestamp_millis(),
-            metadata: Some(serde_json::json!({"source": "loop", "taskId": task_id})),
+            // 附件按路径计数（与交互路径同口径）：字节读不回来时也如实记「挂了几个」。
+            metadata: Some(serde_json::json!({
+                "source": "loop",
+                "taskId": task_id,
+                "images": image_urls.len(),
+                "files": file_refs.clone(),
+            })),
         },
     );
     // A loop task's first tick creates the runtime session's first USER line
@@ -208,11 +247,16 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     if let Some(trace) = store.last_tool_trace(&session_id, window) {
         history.push(ChatMessage::user(super::turn_boundary_note(Some(&trace))));
     }
-    // 会话上下文窗口（per-session 覆盖 → 全局默认）。技能清单预算按它算，
+    // 会话上下文窗口（任务级覆盖 → per-session 覆盖 → 全局默认）。技能清单预算按它算，
     // 所以必须在拼 system prompt 之前取到（原先在拼完之后才算，见下方原位置）。
-    let context_length = store
-        .read_context(&session_id)
+    /* 【codereview 2026-12-17 · P1】任务级 `context_length` 此前**只落盘、没人读**：
+       表单能选、列表卡片显示 tag、add/update 都校验并写盘，但运行器这里只取
+       `store.read_context(session).context_length`（会话级）→ 用户在任务里选「512K」，
+       运行时仍按会话/全局的 256K 跑（技能清单预算、压缩阈值全部按旧值）。
+       优先级与 `model_name` / `thinking_depth` 一致：任务级显式设置 > 会话级 > 全局。 */
+    let context_length = task
         .context_length
+        .or_else(|| store.read_context(&session_id).context_length)
         .unwrap_or(settings.general.context_length);
     // ── 技能清单（2026-12-15）──
     // 【用户报障「定时任务创建面板要和输入框一样能选技能/连接器」】交互聊天一直会把
@@ -295,18 +339,35 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     // shared ChangeLedger the same root — otherwise the ledger keeps the
     // interactive run's registration and records before/after in a tree the
     // loop tools never wrote to, producing empty change cards.
-    let run_workspace = super::resolve_run_workspace(
-        state.session_roots.bound_root(&session_id).as_deref(),
-        &state.workspace,
-    );
+    // `run_workspace` 已在上方解析 @agent 时算好，这里只登记给 ChangeLedger。
     state.change_ledger.register_run_root(&session_id, &run_workspace);
     /* 定时任务的指令区与聊天输入框共用同一个 `/` 补全：选中子代理会把 "@name " 写到
        指令行首。这条路径原先只调 `agent.run(...)`，于是行首的 @name 被当成普通提示词
        整串发给主代理 —— 界面上明明选了子代理，实际一次都没委派（与交互路径
        `chat_input` 里 `DirectSubagent::parse` 缺失时的表现同型）。这里按交互路径同口径
        解析：只认【行首】、已注册、已启用的代理，其余一律当文本（prose / 邮箱 / `/skill`）。
-       必须在 `run_workspace` 被 config 拿走之前解析。 */
-    let direct_subagent = crate::react::DirectSubagent::parse(&prompt, &run_workspace);
+       【codereview 2026-12-17】解析已在上方完成（附件前缀的挂法取决于解析结果），
+       这里直接复用那一份结果 —— 解析两次会让「谁决定前缀」与「谁真的委派」重新分叉。 */
+    /* 工具门（2026-12-17 与聊天输入框对齐）：
+       · 连接器选集 —— 任务自带选集时收窄；没带（历史任务）保持 `None` = 全部已启用连接器。
+       · 电脑控制 —— 只有用户在定时任务表单里显式打开（并过了风险确认）才交出键鼠；
+         缺省 / false 一律不给（`ToolGate::from_permission` 本来就是关的，这里只是把
+         任务级开关折进去）。任务跑在没人看着的时段，默认必须安全。
+       · 两条轴必须**同一个 gate 实例**：definitions（可见）与 execute（执行）共用它，
+         才不会出现「模型看得见却调不动 / 调得动却看不见」的错配。 */
+    let computer_allowed = task.computer_use.unwrap_or(false);
+    let gate = {
+        let base = crate::tools::ToolGate::from_permission(&settings.permission)
+            .with_computer(computer_allowed);
+        match task.mcp_servers.as_ref() {
+            Some(names) => Some(std::sync::Arc::new(
+                base.with_mcp_servers(Some(names.iter().cloned().collect())),
+            )),
+            // 没带连接器选集但开了电脑控制：仍必须建 gate，否则电脑控制开关无处可挂。
+            None if computer_allowed => Some(std::sync::Arc::new(base)),
+            None => None,
+        }
+    };
     let config = ReActConfig {
         access_override: None,
         session_id: session_id.clone(),
@@ -322,14 +383,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         run_id: run_id.clone(),
         start_seq,
         hitl_approved: true, // loop tasks run without approval gates
-        // 连接器选集（2026-12-15）：任务自带选集时与聊天同口径收窄工具门；
-        // 没带选集（历史任务 / 桌面端创建）保持旧行为 gate: None = 全部已启用连接器。
-        gate: task.mcp_servers.as_ref().map(|names| {
-            std::sync::Arc::new(
-                crate::tools::ToolGate::from_permission(&settings.permission)
-                    .with_mcp_servers(Some(names.iter().cloned().collect())),
-            )
-        }),
+        gate,
         change_ledger: Some(state.change_ledger.clone()),
         // Loop tasks are top-level runs.
         subagent_depth: 0,
@@ -347,9 +401,30 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     };
     let agent = ReActAgent::new(state.registry.clone());
     let cancel = CancellationToken::new();
+    // 图片附件作为多模态输入挂在本轮 user 消息上（与交互路径同口径）。
+    let history = if image_urls.is_empty() {
+        history
+    } else {
+        let mut out = history;
+        out.push(ChatMessage::user_with_images(
+            "（本轮定时任务附带的图片附件）",
+            image_urls.clone(),
+        ));
+        out
+    };
     let result = agent
         .run_with_direct_subagent(&config, history, frame_tx, cancel, direct_subagent)
         .await;
+
+    /* 电脑控制收尾（与交互路径 `run_react_session` 同款兜底）：
+       `left_mouse_down` 会让真实鼠标键跨 tool_call 保持按下，模型漏掉配对的 up /
+       任务报错结束时，用户鼠标会一直处于按下状态（拖任何东西都变成拖拽）。
+       定时任务几乎总是在没人看着时跑完，这个兜底比交互路径更必要。
+       只在 `computer_allowed` 为真时执行：没开过电脑控制的 run 里没有任何工具能按住
+       东西，而对用户的真实键盘注入一次 keyup 是有副作用的。 */
+    if computer_allowed {
+        crate::computer::imp::release_all().await;
+    }
 
     // Advance the counter, never rewind it — see the matching comment in
     // `run_react_session`. `result.next_seq` counts only ReAct's own frames and is
@@ -493,6 +568,37 @@ fn loop_history_has_answer(history: &[ChatMessage], answer: &str) -> bool {
             body.contains(&needle)
         }
     })
+}
+
+/// 任务自带附件 → 本轮输入（`file_refs` 走文本前缀，`image_urls` 走多模态）。
+///
+/// 与交互路径 `/web/chat/input` 的分类口径逐字一致：
+/// · 声明为 image **且**扩展名在白名单 → 读成 data URL（超 8MB 读不回来就退化成
+///   文本引用，绝不静默丢掉 —— 用户明确挂了这张图）；
+/// · 其余一律作为 `[附件: uploads/<name>]` 文本引用，保留完整相对路径，模型才能
+///   用 `read` 真的读到字节（只给文件名的话工作区里根本没有这个名字）。
+fn task_attachment_inputs(
+    task: &LoopTask,
+    loop_dir: &std::path::Path,
+) -> (Vec<String>, Vec<String>) {
+    let paths = task.attachment_paths.clone().unwrap_or_default();
+    let types = task.attachment_types.clone().unwrap_or_default();
+    let mut file_refs: Vec<String> = Vec::new();
+    let mut image_urls: Vec<String> = Vec::new();
+    for (i, rel) in paths.iter().enumerate() {
+        let declared = types.get(i).map(|s| s.as_str()).unwrap_or("file");
+        let ext = crate::attachments::ext_of_name(rel);
+        if declared == "image" && crate::attachments::is_image_attachment(&ext, "image") {
+            match crate::attachments::read_image_data_url(loop_dir, rel) {
+                Some(url) => image_urls.push(url),
+                // 读不回来（超限 / 文件已被删）时退回文本引用，不能当它不存在。
+                None => file_refs.push(rel.clone()),
+            }
+        } else {
+            file_refs.push(rel.clone());
+        }
+    }
+    (file_refs, image_urls)
 }
 
 /// 上一次执行结果的引擎注记（user 角色注入，与 `turn_boundary_note` 同一范式）。

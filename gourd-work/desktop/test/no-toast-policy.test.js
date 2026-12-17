@@ -270,10 +270,17 @@ test('⑥ 保留的两类弹窗必须还在（风险确认框 layer.open + .acce
     const base = stripComments(read(path.join(JS_DIR, 'app-base.js')));
     assert.match(base, /function layConfirm\(/, '二次确认框（用户必须做决定的门）不得被误删');
     assert.match(base, /lay\.open\(/, 'layConfirm 必须仍走 layer.open');
+    /* 【2026-12-17】风险确认框本体已收敛到公共层 app-composer-kit.js（聊天页开关与
+       定时任务页开关共用同一份），断言跟随**归属**而不是文件位置：
+       - 公共层必须仍走 layer.open（保留的是「用户必须做决定的门」，不是提示条）；
+       - app-computer-use.js 不得自己再造一个确认框（否则两页确认门会漂移）。 */
+    const kit = stripComments(read(path.join(JS_DIR, 'app-composer-kit.js')));
+    assert.match(kit, /layer\.open\(/, '电脑控制风险确认框必须仍走 layer.open');
+    assert.match(kit, /access-confirm/, '风险确认框内容必须仍挂 .access-confirm');
+    assert.match(kit, /access-allow-btn" disabled/, '确认按钮初始必须禁用（勾选才放开）');
     const computer = stripComments(read(path.join(JS_DIR, 'app-computer-use.js')));
-    assert.match(computer, /layer\.open\(/, '电脑控制风险确认框必须仍走 layer.open');
-    assert.match(computer, /access-confirm/, '风险确认框内容必须仍挂 .access-confirm');
-    assert.match(computer, /access-allow-btn" disabled/, '确认按钮初始必须禁用（勾选才放开）');
+    assert.doesNotMatch(computer, /layer\.open\(/, '确认框本体只能在公共层，本文件不得再造一份');
+    assert.match(computer, /GourdComposerKit\.openComputerConfirm/, '本文件必须复用公共层确认门');
     const appCss = stripComments(read(path.join(CSS_DIR, 'app.css')));
     assert.match(appCss, /\.access-confirm\s*\{/, '.access-confirm 样式不得被误删');
 });

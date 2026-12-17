@@ -127,6 +127,10 @@ const INDIRECT_KEYS = [
   'account.err_session_mismatch', 'account.err_refresh_race',
   'account.err_token_expired', 'account.err_session_revoked',
   'account.err_unauthorized', 'account.err_internal',
+  // app-composer-kit.js renderSkillOptions：键由 loading/query 条件选出后经变量传给 t()，
+  // 静态扫不到调用点。必须登记：否则「12 份同时缺该键」不会被键集一致断言抓到，技能面板
+  // 空态就会退回硬编码中文（正是本轮 review 抓到的现象）。
+  'app.skill_pick_empty', 'app.skill_pick_no_match',
 ];
 
 function collectRefs() {

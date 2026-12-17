@@ -18,8 +18,9 @@
      关闭时后端同时清空该会话的截图注册表并释放所有按住的键/鼠标键。
    - GET  /web/chat/models  data.computerUse 初始化回显。
 
-   风险确认：打开**必须**过弹窗并勾选确认（与「完全访问」同范式，复用 layer +
-   kd-layer skin + .access-confirm 样式族）；关闭不需要确认。 */
+   风险确认：打开**必须**过弹窗并勾选确认；关闭不需要确认。
+   弹窗本体已收敛到公共层 GourdComposerKit.openComputerConfirm（2026-12-17）——
+   定时任务页的电脑控制开关复用同一份，两页不再各写一份确认框。 */
 (function () {
     'use strict';
 
@@ -38,11 +39,6 @@
         return key;
     }
 
-    function esc(s) {
-        if (typeof window.escapeHtml === 'function') return window.escapeHtml(s);
-        return String(s);
-    }
-
     function currentSessionId() {
         if (typeof window.SESSION_ID === 'string' && window.SESSION_ID) return window.SESSION_ID;
         if (typeof window.activeSessionId === 'string' && window.activeSessionId) return window.activeSessionId;
@@ -58,9 +54,25 @@
 
     /* ===== 渲染 ===== */
 
+    /* ⚠ 必须排除定时任务页的 `#autoComputerSelector`：它为了复用聊天页样式，带了
+       **完全相同**的 `.computer-selector` / `.computer-selector-current` / `.computer-label`
+       类名，而本页的 render() 与点击委托都是 document 级按类名匹配的。不排除的话：
+         · 聊天页每次 render() 都会用**聊天会话的**开关状态覆盖任务级开关的显示；
+         · 点任务级开关会连带触发本页的 openConfirm() → apply(true) → 把
+           `computerUse=true` 落盘到**当前聊天会话**（用户只想给某个定时任务开电脑控制，
+           结果当前对话也交出了键鼠）。 */
+    function isTaskLevel(el) {
+        /* 【codereview 2026-12-17 · P0】`el` 是 jQuery 回调里的 `this` —— 原生 DOM 元素。
+           `Element.closest()` 返回 `Element` 或 `null`，都没有 `.length`：聊天页元素上
+           读 `null.length` 抛 TypeError（电脑控制开关点不动，永远走不到 openConfirm），
+           任务页元素上恒为 false（聊天会话状态会覆盖任务级开关的显示）。 */
+        return !!(el && el.closest && el.closest('#autoComputerSelector'));
+    }
+
     function render() {
         var labelKey = enabled ? 'app.computer_on' : 'app.computer_off';
         $('.computer-selector').each(function () {
+            if (isTaskLevel(this)) return; // 任务级开关由 app-automation.js 自己画
             var $sel = $(this);
             $sel.toggleClass('is-on', enabled);
             // data-i18n 同步改写：否则语言切换时 translateDOM 会把 label 翻回另一个状态文案
@@ -125,100 +137,18 @@
         }
     }
 
-    /* ===== 打开前的风险确认（复用 layer + kd-layer，与「完全访问」同范式） ===== */
+    /* ===== 打开前的风险确认 =====
 
-    function getLayer() {
-        if (window.layer) return window.layer;
-        if (window.layui && window.layui.layer) return window.layui.layer;
-        return null;
-    }
-
-    var RISK_ICONS = {
-        screen: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
-        click: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>',
-        key: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6.01" y2="9"/><line x1="10" y1="9" x2="10.01" y2="9"/><line x1="14" y1="9" x2="14.01" y2="9"/><line x1="18" y1="9" x2="18.01" y2="9"/><line x1="7" y1="15" x2="17" y2="15"/></svg>'
-    };
-
-    // 弹窗左上角的警示徽标（标题旁的语义锚点：一眼看出这是「交出键鼠」级别的授权）
-    var BADGE_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-
-    function riskItemHtml(kind) {
-        var nameKey = 'app.computer_risk_' + kind;
-        var descKey = nameKey + '_desc';
-        return '<div class="access-risk-item">'
-            + '<span class="access-risk-icon">' + (RISK_ICONS[kind] || '') + '</span>'
-            + '<div class="access-risk-body">'
-            + '<div class="access-risk-name" data-i18n="' + nameKey + '">' + esc(t(nameKey)) + '</div>'
-            + '<div class="access-risk-desc" data-i18n="' + descKey + '">' + esc(t(descKey)) + '</div>'
-            + '</div></div>';
-    }
-
+       弹窗本体已收敛到公共层 GourdComposerKit.openComputerConfirm（聊天页开关与定时任务页
+       开关共用同一份）：三条风险 + 必须勾选才可点 + layer 不可用时降级到 layConfirm，
+       绝不静默开启。本文件只保留「会话级」的开关语义与落盘。 */
     function openConfirm() {
-        var layer = getLayer();
-        if (!layer) {
-            /* 极端兜底（layer 未就绪）：降级为应用内通用确认框（与「完全访问」openFullConfirm 同范式）。
-               【为什么不能只写控制台】全端已禁 toast（app-base.js showToast 只写控制台），
-               原实现走 window.showToast 报错 → 界面上什么都没有 = 用户点了按钮毫无反应的死按钮。
-               底线不变：仍然必须过一道确认才允许打开，绝不静默开启。 */
-            if (typeof window.layConfirm === 'function') {
-                window.layConfirm(t('app.computer_confirm_title') + '\n' + t('app.computer_ack'), function () { apply(true); });
-            } else {
-                console.error('[computer] layer 与 layConfirm 均不可用，拒绝静默开启电脑控制');
-            }
+        if (window.GourdComposerKit && typeof window.GourdComposerKit.openComputerConfirm === 'function') {
+            window.GourdComposerKit.openComputerConfirm(function () { apply(true); });
             return;
         }
-
-        var html = '<div class="access-confirm">'
-            + '<div class="access-confirm-head">'
-            + '<span class="access-confirm-badge">' + BADGE_ICON + '</span>'
-            + '<div class="access-confirm-heading">'
-            + '<div class="access-confirm-title" data-i18n="app.computer_confirm_title">' + esc(t('app.computer_confirm_title')) + '</div>'
-            + '<div class="access-confirm-desc" data-i18n="app.computer_confirm_desc">' + esc(t('app.computer_confirm_desc')) + '</div>'
-            + '</div></div>'
-            + '<div class="access-risk-list">'
-            + riskItemHtml('screen')
-            + riskItemHtml('click')
-            + riskItemHtml('key')
-            + '</div>'
-            + '<label class="access-ack">'
-            + '<input type="checkbox" class="access-ack-checkbox"/>'
-            + '<span class="access-ack-box" aria-hidden="true"></span>'
-            + '<span class="access-ack-text" data-i18n="app.computer_ack">' + esc(t('app.computer_ack')) + '</span>'
-            + '</label>'
-            + '<div class="access-confirm-btns">'
-            + '<button class="kd-btn access-cancel-btn" data-i18n="app.computer_cancel">' + esc(t('app.computer_cancel')) + '</button>'
-            + '<button class="kd-btn access-allow-btn" disabled>'
-            + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
-            + '<span data-i18n="app.computer_allow">' + esc(t('app.computer_allow')) + '</span></button>'
-            + '</div>'
-            + '</div>';
-
-        var idx = layer.open({
-            type: 1,
-            content: html,
-            title: false,
-            closeBtn: 0,
-            shade: 0.3,
-            shadeClose: false,
-            skin: 'kd-layer',
-            area: 'auto',
-            success: function (layero) {
-                var $ack = layero.find('.access-ack-checkbox');
-                var $allow = layero.find('.access-allow-btn');
-                var $ackRow = layero.find('.access-ack');
-                // 未勾选风险确认时按钮保持 ghost 禁用态；勾选后才亮起为危险实底
-                $ack.on('change', function () {
-                    $allow.prop('disabled', !this.checked);
-                    $ackRow.toggleClass('is-checked', this.checked);
-                });
-                $allow.on('click', function () {
-                    if ($ack.length && !$ack.prop('checked')) return;
-                    layer.close(idx);
-                    apply(true);
-                });
-                layero.find('.access-cancel-btn').on('click', function () { layer.close(idx); });
-            }
-        });
+        /* 公共层缺席（装载顺序被改坏）时绝不放行：宁可点不动，也不能没有确认就把键鼠交出去。 */
+        console.error('[computer] GourdComposerKit 不可用，拒绝静默开启电脑控制');
     }
 
     /* ===== 会话联动 ===== */
@@ -283,6 +213,9 @@
         // 两处宿主（欢迎页 / 对话页）都是同一个按钮：点一下切状态。
         // 打开要走确认弹窗；关闭直接生效（关掉永远不该有摩擦）。
         $(document).on('click', '.computer-selector-current', function (e) {
+            // 任务级开关（#autoComputerSelector）走 app-automation.js 自己的处理：
+            // 它持有的是表单态，不是会话态，绝不能由这里改聊天会话。
+            if (isTaskLevel(this)) return;
             e.stopPropagation();
             if (enabled) { apply(false); return; }
             openConfirm();

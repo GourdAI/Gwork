@@ -225,6 +225,9 @@
     "conn_pick_label": "コネクタ",
     "conn_pick_title": "この会話で使うコネクタを選択",
     "conn_pick_empty": "有効なコネクタがありません",
+    "skill_pick_empty": "有効なスキルがありません",
+    "skill_pick_no_match": "スキルが見つかりません",
+    "skill_pick_manage": "スキルを管理",
     "conn_pick_manage": "コネクタを管理",
     "conn_pick_failed": "コネクタ選択の保存に失敗しました",
     "voice_input": "音声入力",
@@ -1404,6 +1407,9 @@
     "ttl_days": "残り {n} 日",
     "ttl_hours": "残り {n} 時間",
     "ttl_minutes": "残り {n} 分",
+    "kind_user_preference": "ユーザー設定",
+    "kind_project_rule": "プロジェクトルール",
+    "kind_experience": "経験",
     "workspace_aliased": "記憶の分離が無効です。ワークスペースの記憶はグローバル共有です。「グローバル」に切り替えて削除を明示的に確認してください。"
   },
   "memory_view": {

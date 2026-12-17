@@ -491,8 +491,20 @@ pub async fn serve_with_static(
         .route("/web/chat/loop/history", get(loop_api::history))
         .route("/web/chat/loop/run", get(loop_api::run))
         .route("/web/chat/loop-run", get(chat_loop_run))
-        .route("/web/chat/loop/add", post(loop_api::add))
-        .route("/web/chat/loop/update", post(loop_api::update))
+        // 定时任务表单**带附件**（multipart）：axum 的 `Multipart::from_request` 走
+        // `req.with_limited_body()`（axum-0.7.9/src/extract/multipart.rs:76），默认上限
+        // 2MB（axum-core-0.4.5/src/ext_traits/request.rs:325 `DEFAULT_LIMIT = 2_097_152`）。
+        // 不放开的话，传一个 3MB 的附件会在报文解析中途抛 LengthLimitError —— 而旧的
+        // LoopPayload 用 `while let Ok(Some(field))` 把这个错误当成「正常结束」，任务照样
+        // 建、附件凭空消失。与 `/web/chat/input` 同口径放 16MB。
+        .route(
+            "/web/chat/loop/add",
+            post(loop_api::add).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/web/chat/loop/update",
+            post(loop_api::update).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/web/chat/loop/remove", post(loop_api::remove))
         .route("/web/chat/loop/toggle", post(loop_api::toggle))
         .route("/web/chat/loop/trigger", post(loop_api::trigger))

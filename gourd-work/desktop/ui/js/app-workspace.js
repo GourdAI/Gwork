@@ -333,7 +333,10 @@
         }).done(function (resp) {
             /* Solon Result：失败也回 HTTP 200，业务码在 body.code。不校验就会
                静默选中一个后端不存在的路径 */
-            if (resp && resp.code !== 200) {
+            /* 【codereview 2026-12-17 · P2】必须连 `resp` 本身一起判：HTTP 200 但 body 为空
+               （resp 为 null / undefined）时 `resp && …` 为 false，会**继续当登记成功**往下走，
+               把一个后端并不存在的目录选成当前工作空间。 */
+            if (!resp || resp.code !== 200) {
                 if (typeof showToast === 'function') showToast(GourdI18n.t('code.add_failed_no_dir'), 'error');
                 return;
             }
@@ -631,6 +634,39 @@
         }
         fallbackInputPicker(onPicked);
     }
+
+    /* 【2026-12-17 用户报障「工作空间只能选已有项目，选不了文件夹」】
+       定时任务表单的工作空间下拉此前只渲染已登记项目，没有「打开文件夹」入口 ——
+       用户想给任务挂一个没登记过的目录时完全无路可走。
+       登记链路（选目录 → /web/chat/projects/add → 校 code → 补 _scope → 广播）在本模块里
+       已有唯一实现，绝不能在定时任务页再抄一份内联 ajax（历史上「同一条缺陷的两个副本」
+       就是这么来的）。这里只把**本地**登记流程暴露出去：
+         · scopeId 恒为 null（__scope=local）——定时任务页选的是本机目录，
+           声明本地才不会在激活 scope 指向远端时去远端校验本地路径（必然失败）；
+         · autoSelect 恒为 false —— 只登记，绝不动**聊天页**当前工作空间
+           （选任务的工作空间 ≠ 换聊天环境，否则用户只是想配个任务就被切走了）。
+       定时任务页拿到已登记的路径后自己写 formState.workspace 并重拉列表。 */
+    window.pickAndRegisterLocalWorkspace = function (onRegistered) {
+        if (typeof onRegistered !== 'function') return;
+        pickSystemFolder(function (picked) {
+            if (!picked) return;
+            var q = '?__scope=local';
+            $.ajax({
+                url: '/web/chat/projects/add' + q, method: 'POST', contentType: 'application/json',
+                data: JSON.stringify({ path: picked })
+            }).done(function (resp) {
+                /* Solon Result：失败也回 HTTP 200，业务码在 body.code。不校验就会
+                   把一个后端不存在的路径交给调用方 */
+                /* 【codereview 2026-12-17 · P2】同 registerWorkspacePath：空响应体也必须按失败
+                   处理，否则定时任务页会拿到一个后端并不存在的路径写进 formState.workspace，
+                   保存后运行期必然失败，且全端禁 toast 用户全程看不见。 */
+                if (!resp || resp.code !== 200) { onRegistered(null); return; }
+                registerProjectScope(picked, 'local');
+                if (typeof window.notifyProjectsChanged === 'function') window.notifyProjectsChanged();
+                onRegistered(picked);
+            }).fail(function () { onRegistered(null); });
+        });
+    };
 
     /* 把工作区归属告知桌面壳（按工作区分流，方案 §十二）：这个目录属于本地还是当前远端连接。
        为什么必需：代理看到带 X-Session-Cwd 的请求无法从路径形状判断归属，而两个方向猜错

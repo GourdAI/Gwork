@@ -29,6 +29,9 @@ const CORE = path.join(ROOT, 'gourd-work', 'core', 'src');
 const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
 
 const pickerJs = read(path.join(UI, 'js', 'app-connector-picker.js'));
+/* 【2026-12-17 公共封装】清单拉取 / 图标 / 选项渲染 / 存活集合已收敛到 app-composer-kit.js，
+   本文件的「图标 / CLI 行 / 修剪」类断言改为读公共层 —— 断言的是**行为归属**，不是文件位置。 */
+const kitJs = read(path.join(UI, 'js', 'app-composer-kit.js'));
 const chatHtml = read(path.join(UI, 'chat.html'));
 const bootstrap = read(path.join(UI, 'js', 'app-bootstrap.js'));
 const historyJs = read(path.join(UI, 'js', 'app-history.js'));
@@ -38,29 +41,48 @@ const sessionMod = read(path.join(CORE, 'session', 'mod.rs'));
 const registryRs = read(path.join(CORE, 'tools', 'registry.rs'));
 const teamRs = read(path.join(CORE, 'team', 'mod.rs'));
 
-test('① 技能入口统一 / 补全；连接器二级面板保留搜索功能', () => {
-    for (const id of ['welcomeConnectorPanel', 'chatConnectorPanel']) {
-        assert.equal(chatHtml.split('id="' + id + '"').length - 1, 1, id + ' 必须恰好出现一次');
+test('① 技能与连接器都是二级面板；两者都保留搜索功能', () => {
+    /* 【2026-12-17 用户拍板「整个对话框抽成公共的，三处共用一个组件」】
+       骨架已收进 app-composer-dom.js，chat.html 里换成占位节点。断言改为读公共组件的
+       **真实产出**（welcome / chat 两个宿主各渲染一次）—— 钉的是「节点存在且唯一」，
+       不是「字符串写在哪个文件」。 */
+    const composerDom = require(path.join(UI, 'js', 'app-composer-dom.js'));
+    const welcome = composerDom.html(composerDom.CONFIGS.welcome);
+    const chat = composerDom.html(composerDom.CONFIGS.chat);
+    const both = welcome + chat;
+    for (const id of ['welcomeConnectorPanel', 'chatConnectorPanel', 'welcomeSkillPanel', 'chatSkillPanel']) {
+        assert.equal(both.split('id="' + id + '"').length - 1, 1, id + ' 必须恰好出现一次');
     }
-    for (const id of ['welcomeSkillPanel', 'chatSkillPanel', 'welcomeSkillSearch', 'chatSkillSearch']) {
-        assert.doesNotMatch(chatHtml, new RegExp('id="' + id + '"'), id + ' 不应保留技能子面板');
+    /* 【2026-12-17 用户拍板】技能选择改成二级页面（和连接器一样），`/` 快捷触发保留。
+       因此技能按钮与连接器按钮同构：都是 plus-submenu-trigger + data-submenu。 */
+    for (const id of ['welcomeSkillBtn', 'chatSkillBtn', 'welcomeConnectorBtn', 'chatConnectorBtn']) {
+        const tag = both.match(new RegExp('<button[^>]*id="' + id + '"[^>]*>'));
+        assert.ok(tag && /class="[^"]*plus-submenu-trigger/.test(tag[0]), id + ' 必须打开二级面板');
+        assert.match(tag[0], new RegExp('data-submenu="' + id.replace('Btn', 'Panel') + '"'));
     }
-    for (const id of ['welcomeSkillBtn', 'chatSkillBtn', 'welcomeAgentBtn', 'chatAgentBtn']) {
-        const tag = chatHtml.match(new RegExp('<button[^>]*id="' + id + '"[^>]*>'));
+    // 子代理只有 @ 路由一种形态，没有二级列表可画：仍是普通菜单项
+    for (const id of ['welcomeAgentBtn', 'chatAgentBtn']) {
+        const tag = both.match(new RegExp('<button[^>]*id="' + id + '"[^>]*>'));
         assert.ok(tag, '缺少 #' + id);
         assert.doesNotMatch(tag[0], /plus-submenu-trigger|data-submenu=/);
     }
-    for (const id of ['welcomeConnectorBtn', 'chatConnectorBtn']) {
-        const tag = chatHtml.match(new RegExp('<button[^>]*id="' + id + '"[^>]*>'));
-        assert.ok(tag && /class="[^"]*plus-submenu-trigger/.test(tag[0]), id + ' 必须打开连接器二级面板');
-        assert.match(tag[0], new RegExp('data-submenu="' + id.replace('Btn', 'Panel') + '"'));
-    }
     for (const id of ['welcomeConnectorSearch', 'chatConnectorSearch']) {
-        assert.match(chatHtml, new RegExp('<input type="search"[^>]*id="' + id + '"[^>]*aria-label="搜索连接器"'));
+        assert.match(both, new RegExp('<input type="search"[^>]*id="' + id + '"[^>]*aria-label="搜索连接器"'));
     }
-    assert.match(chatHtml, /data-skills-view="connectors"/);
-    assert.doesNotMatch(chatHtml, /class="conn-selector/, '连接器不得在托盘保留重复入口');
-    for (const id of ['welcomeSkillChips', 'chatSkillChips']) assert.match(chatHtml, new RegExp('id="' + id + '"'));
+    for (const id of ['welcomeSkillSearch', 'chatSkillSearch']) {
+        assert.match(both, new RegExp('<input type="search"[^>]*id="' + id + '"[^>]*aria-label="搜索技能"'));
+    }
+    assert.match(both, /data-skills-view="connectors"/);
+    assert.match(both, /data-skills-view="installed"/, '技能面板必须有「管理技能」入口');
+    assert.doesNotMatch(both, /class="conn-selector/, '连接器不得在托盘保留重复入口');
+    for (const id of ['welcomeSkillChips', 'chatSkillChips']) assert.match(both, new RegExp('id="' + id + '"'));
+
+    /* chat.html 仍是宿主：占位节点必须留着，且 bootstrap 必须在应用脚本之前把它们渲染掉
+       （app-base.js 等模块在解析期按 id 抓 composer 内部元素）。 */
+    assert.match(chatHtml, /data-composer="welcome"/, 'chat.html 必须留欢迎页占位节点');
+    assert.match(chatHtml, /data-composer="chat"/, 'chat.html 必须留对话页占位节点');
+    assert.doesNotMatch(chatHtml, /id="welcomeInput"|id="chatInput"/,
+        'chat.html 不得再写死 composer 骨架（否则又回到三份漂移）');
 });
 
 test('② 脚本装载：picker 在 app-history 之后（setActiveSession 钩子链）、随 access-mode 相邻', () => {
@@ -109,17 +131,18 @@ test('④ 会话继承与回显接线：inheritSelectionToSession + refreshSessi
 });
 
 test('⑤ 图标降级与技能/连接器卡同款：字母底 + 内核代理 img + onerror 自毁', () => {
-    assert.match(pickerJs, /displayName\.substring\(0, 2\)\.toUpperCase\(\)/);
-    assert.match(pickerJs, /\/web\/settings\/skills\/icon\?url=/);
-    assert.match(pickerJs, /onerror="this\.remove\(\)"/);
-    assert.match(pickerJs, /window\.__gworkApiUrl === 'function'/, '桌面壳必须取内核绝对地址');
+    // 图标口径已收敛到公共层（聊天页与定时任务页共用），断言读 kitJs
+    assert.match(kitJs, /displayName\.substring\(0, 2\)\.toUpperCase\(\)/, '字母底在公共层（两页共用）');
+    assert.match(kitJs, /\/web\/settings\/skills\/icon\?url=/);
+    assert.match(kitJs, /onerror="this\.remove\(\)"/, '图标口径在公共层（两页共用）');
+    assert.match(kitJs, /window\.__gworkApiUrl === 'function'/, '桌面壳必须取内核绝对地址');
     // CSS：图标容器化（img 叠上层），不得写死白底
     assert.match(appCss, /\.conn-pick-icon \{ position: relative;/);
     assert.doesNotMatch(/\.conn-pick-icon[^}]*\}/.exec(appCss)[0], /#fff/, '图标底禁写死白色');
 });
 
 test('⑥ 列表只列已启用连接器；管理入口直达技能页·连接器（挂起导航防异步覆盖）', () => {
-    assert.match(pickerJs, /it\.enabled !== false/);
+    assert.match(kitJs, /it\.enabled !== false/, '只列已启用的（公共层过滤）');
     assert.match(pickerJs, /window\.switchSkillsView\('connectors'\)/);
     const skillsJs = read(path.join(UI, 'js', 'app-skills.js'));
     assert.match(skillsJs, /window\.switchSkillsView = function/, '导航入口必须存在');
@@ -145,13 +168,14 @@ test('⑪ 内置图标不得走内核代理（企微/钉钉/飞书在选择器�
     // /web/settings/skills/icon 代理会被 SSRF 门禁拒（非 http(s) 不放行）→ 404
     // → onerror 自毁 → 对话内选择器里这三家永远只有字母底。
     // 口径必须与 app-mcp-market.js iconSrc / app-settings-mcp.js mcpIconSrc 一致。
-    assert.match(pickerJs, /function iconSrc\(url\)/, '必须抽出统一的图标地址函数');
-    assert.match(pickerJs, /url\.indexOf\('img\/'\) === 0\) return url;/,
+    // 【2026-12-17】该口径已收敛到公共层 kitJs（聊天页与定时任务页共用同一份）。
+    assert.match(kitJs, /function iconSrc\(url\)/, '必须抽出统一的图标地址函数');
+    assert.match(kitJs, /url\.indexOf\('img\/'\) === 0\) return url;/,
         '内置图标（img/ 前缀）必须直接用页面相对地址，不得经内核代理');
-    assert.match(pickerJs, /escAttr\(iconSrc\(item\.iconUrl\)\)/,
+    assert.match(kitJs, /escAttr\(iconSrc\(item\.iconUrl\)\)/,
         'iconHtml 必须经 iconSrc 且做属性转义');
     // 远程图标仍须走代理（不得为了修内置图标把远程的也改成直连）
-    assert.match(pickerJs, /\/web\/settings\/skills\/icon\?url=/, '远程图标仍走内核代理');
+    assert.match(kitJs, /\/web\/settings\/skills\/icon\?url=/, '远程图标仍走内核代理');
 });
 
 /* ⑧「双壳同步：涉改前端文件逐字节一致」已删（2026-12）：读的是已删除的
@@ -174,45 +198,52 @@ test('⑪ 内置图标不得走内核代理（企微/钉钉/飞书在选择器�
      ⑤ 修剪 currentPicked 的存活集合必须是**两路清单的并集**，否则一打开下拉
         CLI 的勾选就被 MCP 清单判成「不存在」而清空。 */
 test('⑫ CLI 连接器与 MCP 同列表可勾选（不得再出现只读行/分组/全局生效）', () => {
-    // ① 必须有独立的 CLI 清单来源
-    assert.match(pickerJs, /CLI_LIST_URL = '\/web\/settings\/mcp\/cli\/list'/);
-    assert.match(pickerJs, /function loadCliServers\(\)/, '必须独立拉 CLI 清单');
-    // ④ 失败降级为空数组，不得抛给 MCP 那一路
-    assert.match(pickerJs, /function loadCliServers\(\) \{[\s\S]*?resp\.code !== 200 \|\| !resp\.data \|\| !Array\.isArray\(resp\.data\.connectors\)/,
+    // ① 必须有独立的 CLI 清单来源（清单拉取已收敛到公共层 kitJs）
+    assert.match(kitJs, /CLI_LIST_URL = '\/web\/settings\/mcp\/cli\/list'/);
+    assert.match(kitJs, /function loadCliServers\(\)/, '必须独立拉 CLI 清单');
+    // ④ CLI 端点失败**保留上一份缓存**（绝不清空）：响应结构异常 ≠「没有 CLI」，
+    // 清空会让 CLI 选项整体消失、已选摘要退回字母底，用户以为连接器被卸载了。
+    // 清单拉取在公共层（定时任务页复用同一份），故断言读 kitJs。
+    assert.match(kitJs, /function loadCliServers\(\) \{[\s\S]*?resp\.code !== 200 \|\| !resp\.data \|\| !Array\.isArray\(resp\.data\.connectors\)/,
         'CLI 清单必须校验业务响应结构并保留失败时的旧缓存');
-    assert.match(pickerJs, /function loadServers\(pruneSelection\)[\s\S]*?shouldPrune && mcpSucceeded && cliLoad\.succeeded\(\)/,
+    assert.match(kitJs, /return \{ request: request, succeeded: function \(\) \{ return succeeded; \} \};/,
+        'CLI 一路必须暴露「本次是否成功」，调用方据此判断能否修剪');
+    // 两路都成功才可修剪：失败的一路给的是上一份缓存，拿它修剪会把「端点抖了一下」
+    // 当成「连接器被删了」，直接清掉用户的选择。竞态判定与会话强耦合，留在 picker。
+    assert.match(pickerJs, /function loadServers\(pruneSelection\)[\s\S]*?shouldPrune && ok && ok\.mcp && ok\.cli/,
         '两路连接器清单都成功才可修剪会话选择');
     assert.match(pickerJs, /pruneSession === currentSession && loadSession === currentSession[\s\S]*?loadSessionSeq === sessionSwitchSeq/,
         '清单请求期间切换会话后不得把旧请求结果用于修剪新会话');
     // 只渲染已授权、已启用且内核给了 pick_key 的
-    assert.match(pickerJs, /cliList\.filter\(function \(it\) \{ return it && it\.authorized && it\.enabled !== false && it\.pick_key; \}\)/);
-    assert.match(pickerJs, /function cliOptionHtml\(item\)/, '必须产出可勾选项');
-    const row = /function cliOptionHtml\(item\) \{[\s\S]*?\n    \}/.exec(pickerJs);
+    assert.match(kitJs, /it && it\.authorized && it\.enabled !== false && it\.pick_key/);
+    assert.match(kitJs, /function cliOptionHtml\(item/, '必须产出可勾选项');
+    const row = /function cliOptionHtml\(item[\s\S]*?\n    \}/.exec(kitJs);
     assert.ok(row, '无法提取 cliOptionHtml');
     // ① 必须复用 optionHtml（同一交互），且只用 pick_key 作为 data-name
     assert.match(row[0], /optionHtml\(\{/, 'CLI 必须复用与 MCP 同一套选项渲染');
     assert.match(row[0], /var key = item\.pick_key \|\| '';/, '勾选值必须取内核下发的 pick_key');
     assert.match(row[0], /if \(!key\) return '';/, '无 pick_key（老内核）不得渲染，避免提交内核不认的值');
     // ① 不得再有只读行 / 分组 / 状态徽标
-    assert.ok(!pickerJs.includes('cliRowHtml'), '只读行渲染函数必须已移除');
-    assert.ok(!pickerJs.includes('conn-pick-cli-badge'), '不得再有 CLI 状态徽标');
-    assert.ok(!pickerJs.includes('conn-pick-group'), '不得再有形态分组标题');
-    assert.ok(!pickerJs.includes('conn_pick_cli_active'), '不得再引用「全局生效」文案');
+    assert.ok(!kitJs.includes('cliRowHtml'), '只读行渲染函数必须已移除');
+    assert.ok(!kitJs.includes('conn-pick-cli-badge'), '不得再有 CLI 状态徽标');
+    assert.ok(!kitJs.includes('conn-pick-group'), '不得再有形态分组标题');
+    assert.ok(!kitJs.includes('conn_pick_cli_active'), '不得再引用「全局生效」文案');
     // 「全局生效」只允许出现在**注释**里解释历史，不得作为渲染文案：
     // 拆掉引号/标签包裹的判据，命中即说明它又被写回了 HTML。
-    assert.ok(!/['">]全局生效/.test(pickerJs),
+    assert.ok(!/['">]全局生效/.test(kitJs),
         '「全局生效」不得作为用户可见文案重新渲染（注释里解释历史不算）');
     // 空态判据必须同时看两路：只装 CLI 的用户不能再看到「暂无」空态
-    assert.match(pickerJs, /if \(!filteredServers\.length && !filteredClis\.length\)/, '空态判据必须包含 MCP 与 CLI，并允许搜索过滤');
+    assert.match(kitJs, /if \(!servers\.length && !clis\.length\)/, '空态判据必须包含 MCP 与 CLI，并允许搜索过滤');
 });
 
 test('⑬ CLI 与 MCP 共用同一勾选与持久化链路，且修剪用两路并集', () => {
     // 同一委托、同一个 toggle、同一个 servers 数组——前端不区分形态
     assert.match(pickerJs, /\$\(document\)\.on\('click', '\.conn-pick-option'/);
     assert.match(pickerJs, /servers: JSON\.stringify\(picked\)/);
-    // ⑤ 存活集合必须并入 CLI 的 pick_key
-    assert.match(pickerJs, /if \(c && c\.authorized && c\.enabled !== false && c\.pick_key\) alive\[c\.pick_key\] = true;/,
+    // ⑤ 存活集合必须并入 CLI 的 pick_key（公共层 aliveSet）
+    assert.match(kitJs, /alive\[c\[j\]\.pick_key\] = true;/,
         '修剪的存活集合必须包含 CLI，否则打开下拉就把 CLI 勾选清空');
+    assert.match(pickerJs, /kit\(\)\.aliveSet\(/, '选择器必须用公共层算存活集合');
     assert.match(pickerJs, /var pruned = currentPicked\.filter\(function \(n\) \{ return alive\[n\]; \}\);/);
 });
 

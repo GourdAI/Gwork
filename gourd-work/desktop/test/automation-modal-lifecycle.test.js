@@ -21,6 +21,7 @@ function harness(multipart = true) {
             value: attrs.value || '', disabled: false, text: '', html: '',
             classes: new Set((attrs.class || '').split(/\s+/).filter(Boolean)),
             focus() { document.activeElement = this; },
+            getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 220, height: 40 }; },
             contains(other) { return other === this || descendants(this).includes(other); }
         };
     }
@@ -91,7 +92,43 @@ function harness(multipart = true) {
             on(event, selector, fn) { return change(el => el.handlers.push({ event: event.split('.')[0], selector, fn })); },
             hide() { return change(el => { el.style.display = 'none'; }); },
             show() { return change(el => { el.style.display = ''; }); },
-            is() { return false; }
+            is() { return false; },
+            /* 【2026-12-17】定时任务页新增二级面板（技能 / 连接器 / 电脑控制）后本页用到的
+               jQuery 方法；桩必须补齐，否则整页脚本一加载就抛，生命周期用例全部假红。
+               每个方法都真改状态（不做空桩），定位与勾选行为才能被断言。 */
+            css(key, value) {
+                const style = typeof key === 'object' ? key : { [key]: value };
+                return change(el => Object.assign(el.style, style));
+            },
+            first() { return wrap(elements.slice(0, 1)); },
+            /* 【2026-12-17】连接器标签改按「触发器内的第一个 span」定位（与聊天页同口径，
+               两页共用同一份骨架后不再各自留 id），故桩需要 children()。 */
+            children(selector) {
+                const kids = elements.flatMap(el => (el.children || []).filter(k => !selector || matches(k, selector)));
+                return wrap(kids);
+            },
+            closest(selector) {
+                const found = elements.map(el => {
+                    let cur = el;
+                    while (cur) { if (matches(cur, selector)) return cur; cur = cur.parentNode; }
+                    return null;
+                }).filter(Boolean);
+                return wrap(found);
+            },
+            filter(fn) { return wrap(elements.filter((el, i) => fn.call(el, i, el))); },
+            index(target) { return elements.indexOf(target); },
+            trigger(event) {
+                const name = event.split('.')[0];
+                elements.forEach(el => {
+                    el.handlers.filter(h => h.event === name).forEach(h => {
+                        h.fn.call(el, { target: el, stopPropagation() {}, preventDefault() {} });
+                    });
+                });
+                return result;
+            },
+            focus() { if (elements[0]) elements[0].focus(); return result; },
+            outerWidth() { return elements[0]?.style?.width ? parseFloat(elements[0].style.width) : 220; },
+            outerHeight() { return elements[0]?.style?.height ? parseFloat(elements[0].style.height) : 40; }
         });
         return result;
     }
@@ -117,10 +154,28 @@ function harness(multipart = true) {
         if (action === 'list') options.success({ code: 200, data: [task('A'), task('B')] });
     };
     const sandbox = {
-        $, document, SESSION_ID: 'test-session', console: { log() {} },
+        $, document, SESSION_ID: 'test-session', console: { log() {}, error() {} },
         GourdI18n: { t: key => key },
         GourdModelDropdown: { searchHtml: () => '' },
         GourdModelSelector: { create: () => ({ update() {}, destroy() {} }) },
+        /* 公共层：与真实页面同构地提供二级面板渲染 / 电脑控制确认框（外部依赖，不参与被测逻辑）。
+           openComputerConfirm 的回调**不会**被桩自动触发——它只在用户勾选并点「允许」后才跑，
+           这里保持「不自动放行」以免把「静默开启」洗成绿灯。 */
+        GourdComposerKit: {
+            loadSkillHints() {},
+            loadConnectorLists() {},
+            renderSkillOptions() { return ''; },
+            renderConnectorOptions() { return ''; },
+            openComputerConfirm() {}
+        },
+        /* 【2026-12-17】对话框骨架唯一真源：app-automation.js 不再自己拼骨架，改调它。
+           这里挂**真实实现**（require 同一份 app-composer-dom.js）而不是空桩 ——
+           空桩会让表单里一个 composer 节点都没有，生命周期用例就全成了假红。 */
+        GourdComposerDom: require(path.join(UI, 'js/app-composer-dom.js')),
+        GourdCmdComplete: { navigate: () => false, hide() {}, show() {} },
+        openSkills() {},
+        switchSkillsView() {},
+        sessionCwdHeaders: () => ({}),
         setTimeout(fn) { const id = ++timerId; timers.set(id, fn); return id; },
         clearTimeout(id) { timers.delete(id); }
     };

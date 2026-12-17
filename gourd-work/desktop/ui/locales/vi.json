@@ -225,6 +225,9 @@
     "conn_pick_label": "Trình kết nối",
     "conn_pick_title": "Chọn trình kết nối cho cuộc trò chuyện này",
     "conn_pick_empty": "Không có trình kết nối nào được bật",
+    "skill_pick_empty": "Không có kỹ năng nào được bật",
+    "skill_pick_no_match": "Không tìm thấy kỹ năng",
+    "skill_pick_manage": "Quản lý kỹ năng",
     "conn_pick_manage": "Quản lý trình kết nối",
     "conn_pick_failed": "Lưu lựa chọn trình kết nối thất bại",
     "voice_input": "Nhập thoại",
@@ -1404,6 +1407,9 @@
     "ttl_days": "Còn {n} ngày",
     "ttl_hours": "Còn {n} giờ",
     "ttl_minutes": "Còn {n} phút",
+    "kind_user_preference": "Tùy chọn người dùng",
+    "kind_project_rule": "Quy tắc dự án",
+    "kind_experience": "Kinh nghiệm",
     "workspace_aliased": "Đã tắt cô lập bộ nhớ: bộ nhớ không gian làm việc thực tế là bộ nhớ dùng chung toàn cục. Hãy chuyển sang Toàn cục và xác nhận xóa rõ ràng."
   },
   "memory_view": {

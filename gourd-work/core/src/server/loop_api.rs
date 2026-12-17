@@ -1,10 +1,22 @@
 //! Loop task HTTP endpoints (list/get/add/update/remove/toggle/trigger/history/run).
+//!
+//! 【2026-12-17 提交通道修复 · P0】
+//! 桌面端定时任务表单**一律**用 `FormData` 提交（`app-automation.js` 的 `apiPostForm`：
+//! 带附件时文件字节进不了普通表单编码，所以有 FormData 就统一走它）。而 add / update
+//! 此前用的是 axum 的 `Form<T>` —— 它只认 `application/x-www-form-urlencoded`，遇到
+//! multipart 直接 **415 InvalidFormContentType**。表现是：界面照常走「保存成功」分支，
+//! 实际请求被内核拒绝，任务根本没建 / 没改；连接器选集、电脑控制这些新字段更是从来
+//! 没进过内核。
+//! 现改为本文件自带的 `LoopPayload<T>`：JSON / urlencoded 走 `FlexBody`（三通道同一套
+//! 解码口径），multipart 自己解析 —— 文本字段照旧解码，文件 part 的字节落盘到任务
+//! 自己的附件目录。
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{FromRequest, Multipart, Query, Request, State};
 use axum::{Form, Json};
 
+use super::flex_body::{FlexBody, FlexBodyRejection};
 use super::AppState;
 use crate::loop_task::LoopTask;
 
@@ -25,6 +37,18 @@ fn invalid_session() -> Json<serde_json::Value> {
 
 fn valid_session(id: &str) -> bool {
     !id.is_empty() && !id.contains("..") && !id.contains('/') && !id.contains('\\')
+}
+
+/// `taskId` 会被直接拼成 `<workspace>/.gwork/loops/<taskId>/` 当目录名，且 update 的
+/// 附件**先落盘再进 scheduler**（见 `save_task_attachments`）—— 不校验的话
+/// `taskId=../../..` 能把上传的字节写到 `.gwork/loops/` 之外的任意可写目录。
+/// 与 `valid_session` 同一口径（禁 `..` / `/` / `\`），外加 Windows 盘符冒号。
+fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains(':')
 }
 
 /// GET /web/chat/loop/list
@@ -146,13 +170,19 @@ pub struct LoopAddForm {
     #[serde(rename = "thinkingDepth", default)]
     pub thinking_depth: Option<String>,
     #[serde(rename = "contextLength", default)]
-    pub context_length: Option<i64>,
+    pub context_length: Option<String>,
     #[serde(rename = "accessMode", default)]
     pub access_mode: Option<String>,
     /// 连接器选集（JSON 数组字符串，与 /web/chat/mcp/servers 同格式）。
     /// 不传 / 空串 = 沿用旧行为（本次运行可达全部已启用连接器）。
     #[serde(rename = "mcpServers", default)]
     pub mcp_servers: Option<String>,
+    /// 电脑控制开关（任务级，与聊天输入框下方那个开关同一语义）。
+    ///
+    /// 缺字段 = 不交出键鼠（默认必须安全）；只有用户在风险确认框里显式同意后
+    /// 前端才发 `"true"`。判定与 `/web/chat/computer/select` 逐字同口径（fail-closed）。
+    #[serde(rename = "computerUse", default)]
+    pub computer_use: Option<String>,
     #[serde(rename = "boundSessionId", default)]
     pub bound_session_id: Option<String>,
     /// 生效起点（RFC3339，可空）。空 = 立即生效（桌面端旧行为不变）。
@@ -168,8 +198,9 @@ pub struct LoopAddForm {
 /// POST /web/chat/loop/add
 pub async fn add(
     State(state): State<Arc<AppState>>,
-    Form(form): Form<LoopAddForm>,
+    payload: LoopPayload<LoopAddForm>,
 ) -> Json<serde_json::Value> {
+    let LoopPayload { form, files, .. } = payload;
     if !valid_session(&form.session_id) {
         return invalid_session();
     }
@@ -187,7 +218,11 @@ pub async fn add(
     task.workspace = form.task_workspace;
     task.model_name = form.model_name;
     task.thinking_depth = form.thinking_depth;
-    task.context_length = form.context_length;
+    // 空串 = 未设置（跟随默认 256K）；非法数字直接 400，不静默丢弃。
+    match parse_context_length_field(form.context_length.as_deref()) {
+        Ok(v) => task.context_length = v,
+        Err(msg) => return Json(serde_json::json!({"code": 400, "description": msg})),
+    }
     task.access_mode = form.access_mode;
     task.bound_session_id = form.bound_session_id;
     // 连接器选集：必须走 JSON 数组字符串，非法输入直接 400 拒绝——静默丢成 None
@@ -198,6 +233,8 @@ pub async fn add(
             return Json(serde_json::json!({"code": 400, "description": msg}));
         }
     }
+    // 电脑控制：缺字段 = None = 不交出键鼠；只有显式真值才开。
+    task.computer_use = parse_computer_use_field(form.computer_use.as_deref());
     if let Some(v) = form.start_at {
         if !v.trim().is_empty() {
             task.start_at = v;
@@ -217,9 +254,101 @@ pub async fn add(
         }
     }
 
+    /* 附件落盘（任务自己的 uploads/）。必须**先于** scheduler.add 完成才能把路径写进任务，
+       因此 add 失败时这里已经写了字节 —— 必须在 Err 分支把它们删掉（见下方）。
+       【codereview 2026-12-17 · P1】任何一个 part 落盘失败都整体拒绝，不建这个任务：
+       用户传了 3 个附件、只存上 2 个却回 200，比直接失败更糟（用户无从发现少了东西）。 */
+    let loop_dir = state.loop_scheduler.loop_dir_pub(&task.id);
+    let (paths, types) = match save_task_attachments(&state, &task.id, &files) {
+        Ok(v) => v,
+        Err(msg) => return Json(serde_json::json!({"code": 400, "description": msg})),
+    };
+    task.attachment_paths = paths;
+    task.attachment_types = types;
+    // add 失败时要删的清单必须**在 move 之前**取出来（task 整个交给 scheduler.add 了）
+    let saved_paths = task.attachment_paths.clone().unwrap_or_default();
+
     match state.loop_scheduler.add(task).await {
         Ok(id) => Json(serde_json::json!({"code": 200, "data": id})),
-        Err(e) => Json(serde_json::json!({"code": 400, "description": e})),
+        Err(e) => {
+            // 【codereview 2026-12-17 · P1】任务没建成（唯一失败原因是超过 100 个上限），
+            // 刚落盘的附件字节没有任何人引用 —— 删掉，否则 `.gwork/loops/<id>/uploads/`
+            // 会随每次失败的创建越堆越多。
+            cleanup_saved_attachments(&loop_dir, &saved_paths);
+            Json(serde_json::json!({"code": 400, "description": e}))
+        }
+    }
+}
+
+/// `contextLength` 表单字段 → 任务级上下文窗口。
+///
+///   · 字段缺失 / 空串 → `Ok(None)`：未设置，运行时跟随默认（256K）/ 绑定会话；
+///   · 合法整数 → `Ok(Some(n))`；
+///   · 其它任何输入 → `Err(msg)`：调用方回 400。
+///
+/// 【codereview 2026-12-17 · P0】字段类型**不能**声明成 `Option<i64>`：前端在「未设置」
+/// 时发的是空串，而 `serde_urlencoded` 对 `Option<T>` 一律 `visit_some` 再 `parse::<T>`，
+/// 空串解析 i64 必失败 → 整个请求 400。也就是说「没设上下文长度」这个**最常见**的默认态
+/// 会让保存直接失败。改成 `Option<String>` 交给这里判，非法值再显式 400。
+fn parse_context_length_field(raw: Option<&str>) -> Result<Option<i64>, String> {
+    const ERR: &str = "contextLength must be an integer";
+    let v = raw.unwrap_or("").trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    v.parse::<i64>().map(Some).map_err(|_| ERR.to_string())
+}
+
+/// `true` / `1` / `on` / `yes`（大小写不敏感）才算开；其余一律关。
+///
+/// 与 `/web/chat/computer/select` 的判定逐字同口径（见 mod.rs `chat_computer_select`）：
+/// fail-closed —— 任何含糊的输入都必须落在「关」上。宁可少给能力，绝不多交出键鼠。
+/// 字段缺失返回 `None`，调用方据此区分「没表态」（add → 不交出；update → 不改）。
+fn parse_computer_use_field(raw: Option<&str>) -> Option<bool> {
+    let v = raw?.trim().to_ascii_lowercase();
+    Some(matches!(v.as_str(), "true" | "1" | "on" | "yes"))
+}
+
+/// 把 multipart 里的文件 part 存进任务自己的附件目录（`.gwork/loops/<taskId>/uploads/`）。
+///
+/// 返回 `(paths, types)`：两者按序一一对应，路径是 session-relative 的 `uploads/<name>`，
+/// 与聊天附件同一套读取口径（运行时按 `resolve_attachment_path` 就能解析到）。
+///
+/// 【codereview 2026-12-17 · P1】用户传了 N 个文件就必须落盘 N 个 —— 一个都不能少。
+/// 旧实现「单个失败不致命，continue 跳过」，于是传 3 个文件只存上 2 个时接口照样回 200，
+/// 界面显示「保存成功、三个附件都在」，而任务里只有两个：这种静默丢失比直接失败更糟，
+/// 因为用户无从发现。任何一个 part 落盘失败都整体拒绝（调用方回 400，任务不创建）。
+/// `files` 为空 → `(None, None)`，与「没传附件」不可区分 —— 绝不能写空数组把旧附件清掉。
+fn save_task_attachments(
+    state: &Arc<AppState>,
+    task_id: &str,
+    files: &[(String, String, Vec<u8>)],
+) -> Result<(Option<Vec<String>>, Option<Vec<String>>), String> {
+    if files.is_empty() {
+        return Ok((None, None));
+    }
+    let loop_dir = state.loop_scheduler.loop_dir_pub(task_id);
+    let mut paths: Vec<String> = Vec::with_capacity(files.len());
+    let mut types: Vec<String> = Vec::with_capacity(files.len());
+    for (name, declared, bytes) in files {
+        let safe = crate::attachments::truncate_attachment_name(name);
+        let Some(saved) = crate::attachments::save_attachment(&loop_dir, &safe, declared, bytes) else {
+            // 已落盘的前几个要清掉：否则这次被拒的请求会在任务目录里留下没人引用的孤儿文件。
+            cleanup_saved_attachments(&loop_dir, &paths);
+            return Err(format!("cannot save attachment `{}`", name));
+        };
+        paths.push(saved.path);
+        types.push(saved.attach_type);
+    }
+    Ok((Some(paths), Some(types)))
+}
+
+/// 删掉本次请求刚落盘、随后因整体失败而作废的附件字节（只删本次写下的那几个）。
+fn cleanup_saved_attachments(loop_dir: &std::path::Path, paths: &[String]) {
+    for p in paths {
+        if let Some(abs) = crate::attachments::resolve_attachment_path(loop_dir, p) {
+            let _ = std::fs::remove_file(abs);
+        }
     }
 }
 
@@ -277,8 +406,19 @@ pub struct LoopUpdateForm {
     pub model_name: Option<String>,
     #[serde(rename = "thinkingDepth", default)]
     pub thinking_depth: Option<String>,
+    #[serde(rename = "contextLength", default)]
+    pub context_length: Option<String>,
     #[serde(rename = "accessMode", default)]
     pub access_mode: Option<String>,
+    /// 连接器选集（JSON 数组字符串）。
+    ///
+    /// 字段**缺失** = 不改（optional patch）；空串 = 显式清除选集（回到「放行全部
+    /// 已启用连接器」的历史行为）；JSON 数组 = 整体替换。
+    #[serde(rename = "mcpServers", default)]
+    pub mcp_servers: Option<String>,
+    /// 电脑控制开关。字段缺失 = 不改；`"true"` / `"false"` = 显式设置。
+    #[serde(rename = "computerUse", default)]
+    pub computer_use: Option<String>,
     #[serde(rename = "boundSessionId", default)]
     pub bound_session_id: Option<String>,
 }
@@ -286,10 +426,26 @@ pub struct LoopUpdateForm {
 /// POST /web/chat/loop/update
 pub async fn update(
     State(state): State<Arc<AppState>>,
-    Form(form): Form<LoopUpdateForm>,
+    payload: LoopPayload<LoopUpdateForm>,
 ) -> Json<serde_json::Value> {
+    let LoopPayload { form, files, keep_paths } = payload;
     if !valid_session(&form.session_id) {
         return invalid_session();
+    }
+    /* 【codereview 2026-12-17 · P0】taskId 必须先过形态闸，再碰磁盘。
+       本次新增的附件落盘发生在 `state.loop_scheduler.update(...)` **之前**
+       （见下方 save_task_attachments），而 update 内部才按 id 找任务 —— 也就是说
+       「任务不存在」这个判断来得比「字节已经写盘」晚。`taskId` 会被直接拼成
+       `<workspace>/.gwork/loops/<taskId>/uploads/<name>`，不校验的话
+       `taskId=../../../..` 能把上传内容写到 `.gwork/loops/` 之外的任意可写目录。
+       正确性上还有第二层收益：附件落盘后若任务不存在，update 回 404，但字节已经
+       留下且没有任何人引用它（孤儿文件）。 */
+    if !valid_task_id(&form.task_id) {
+        return Json(serde_json::json!({"code": 400, "description": "Invalid taskId"}));
+    }
+    // 任务必须已存在才允许落盘：否则 update 回 404 而字节已写进一个没人认领的目录。
+    if state.loop_scheduler.get(&form.task_id).await.is_none() {
+        return Json(serde_json::json!({"code": 404, "description": "Task not found"}));
     }
     let mut patch = serde_json::Map::new();
     if let Some(v) = form.prompt { patch.insert("prompt".into(), serde_json::json!(v)); }
@@ -301,13 +457,170 @@ pub async fn update(
     if let Some(v) = form.run_now { patch.insert("runNow".into(), serde_json::json!(v)); }
     if let Some(v) = form.model_name { patch.insert("modelName".into(), serde_json::json!(v)); }
     if let Some(v) = form.thinking_depth { patch.insert("thinkingDepth".into(), serde_json::json!(v)); }
+    /* 上下文窗口（2026-12-17）：字段缺失 = 不改；空串 = 显式清除（跟随默认）；
+       数字 = 设置。非法值 400 —— 与 mcpServers 同口径，不静默丢弃。 */
+    if form.context_length.is_some() {
+        match parse_context_length_field(form.context_length.as_deref()) {
+            Ok(Some(n)) => { patch.insert("contextLength".into(), serde_json::json!(n)); }
+            Ok(None) => { patch.insert("contextLength".into(), serde_json::Value::Null); }
+            Err(msg) => return Json(serde_json::json!({"code": 400, "description": msg})),
+        }
+    }
     if let Some(v) = form.access_mode { patch.insert("accessMode".into(), serde_json::json!(v)); }
     if let Some(v) = form.bound_session_id { patch.insert("boundSessionId".into(), serde_json::json!(v)); }
 
+    /* 连接器选集（2026-12-17）：此前 update 完全不接这个字段，于是「编辑定时任务时
+       改连接器」永远不生效（patch 被静默丢弃），用户在表单里改了选择、保存成功，
+       运行时仍按旧选集跑。
+       字段缺失 = 不改（optional patch）；空串 = 显式清除选集（回到「全开」历史行为）；
+       JSON 数组 = 整体替换。非法输入直接 400 —— 悄悄丢掉会让用户以为改成功了。 */
+    if form.mcp_servers.is_some() {
+        let raw = form.mcp_servers.as_deref().unwrap_or("").trim().to_string();
+        match parse_mcp_servers_field(Some(&raw)) {
+            Ok(Some(names)) => { patch.insert("mcpServers".into(), serde_json::json!(names)); }
+            // 空串 = 显式清除：patch 里写 null，scheduler 据此把选集置回 None
+            Ok(None) => { patch.insert("mcpServers".into(), serde_json::Value::Null); }
+            Err(msg) => return Json(serde_json::json!({"code": 400, "description": msg})),
+        }
+    }
+    // 电脑控制：字段缺失 = 不改（optional patch）；给了值就显式写（含显式关闭）。
+    if form.computer_use.is_some() {
+        let on = parse_computer_use_field(form.computer_use.as_deref()).unwrap_or(false);
+        patch.insert("computerUse".into(), serde_json::json!(on));
+    }
+
+    /* 附件（编辑态）：先给「保留清单」（决定旧附件去留），再追加本次新传的。
+       keep 清单缺失 = 不动既有附件；给了清单就以清单为准（前端清空时发哨兵 `'.'`，
+       这里按非法名丢弃 → 空清单 = 显式清空）。
+       【codereview 2026-12-17 · P1】新附件落盘失败必须整体拒绝：否则用户明明挂了文件、
+       接口却回 200，任务里一个附件都没有。落盘的字节也要清掉（任务没改，字节没人引用）。 */
+    if let Some(keep) = keep_paths {
+        patch.insert("attachmentKeepPaths".into(), serde_json::json!(keep));
+    }
+    let loop_dir = state.loop_scheduler.loop_dir_pub(&form.task_id);
+    let mut freshly_saved: Vec<String> = Vec::new();
+    if !files.is_empty() {
+        match save_task_attachments(&state, &form.task_id, &files) {
+            Ok((Some(paths), types)) => {
+                patch.insert("attachmentPaths".into(), serde_json::json!(paths));
+                patch.insert("attachmentTypes".into(), serde_json::json!(types.unwrap_or_default()));
+                freshly_saved = paths;
+            }
+            // save_task_attachments 对 files 非空只会返回 Some（要么全成功要么 Err）
+            Ok((None, _)) => {}
+            Err(msg) => {
+                return Json(serde_json::json!({"code": 400, "description": msg}));
+            }
+        }
+    }
+
+    /* scheduler.update 返回 false 有两种原因：任务不存在（已在入口拦过）与 patch 里
+       有非法字段（前置校验拒绝）。两者都意味着「任务一个字节都没改」，但上面刚落的
+       附件字节已经写盘 —— 必须清掉，否则任务目录里会留下没人引用的孤儿文件。 */
     if state.loop_scheduler.update(&form.task_id, serde_json::Value::Object(patch)).await {
         Json(serde_json::json!({"code": 200}))
     } else {
+        cleanup_saved_attachments(&loop_dir, &freshly_saved);
         Json(serde_json::json!({"code": 404, "description": "Task not found"}))
+    }
+}
+
+/// 表单提交体：文本字段走 `FlexBody`（JSON / urlencoded / multipart 三通道同口径），
+/// multipart 的**文件字节**与「保留旧附件」清单由这里自己收。
+///
+/// 【为什么不能只用 `FlexBody`】它的 multipart 分支刻意跳过 file part（服务的是纯文本
+/// DTO），而定时任务必须把附件字节存下来；`attachmentKeepPaths` 还是同名键多次 append，
+/// `serde_urlencoded` 天生建不出序列（见 `flex_body::flex_vec_string` 的说明），只能自己收。
+pub struct LoopPayload<T> {
+    form: T,
+    files: Vec<(String, String, Vec<u8>)>,
+    /// 编辑态「保留的旧附件」路径清单；`None` = 本次没声明（不动既有附件）。
+    keep_paths: Option<Vec<String>>,
+}
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for LoopPayload<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+    S: Send + Sync,
+{
+    type Rejection = FlexBodyRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let content_type = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if !content_type.contains("multipart/form-data") {
+            let FlexBody(form) = FlexBody::<T>::from_request(req, state).await?;
+            return Ok(Self { form, files: Vec::new(), keep_paths: None });
+        }
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut files: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut declared_types: Vec<String> = Vec::new();
+        let mut keep_paths: Option<Vec<String>> = None;
+        let mut mp = Multipart::from_request(req, state)
+            .await
+            .map_err(|e| FlexBodyRejection(format!("multipart parse failed: {}", e)))?;
+        /* 【codereview 2026-12-17 · P0】报文解析错误必须**中止**本次请求，绝不能当成
+           「正常读到末尾」。旧写法是 `while let Ok(Some(field)) = mp.next_field().await`：
+           · body 超限（LengthLimitError）/ 报文截断 / 客户端断连都会让 next_field 返回 Err；
+           · Err 落进 `while let` 的 else 分支 = 跳出循环，与 `Ok(None)`（读完了）**完全不可区分**；
+           · 结果是请求带着「只解析了一半的字段」继续往下走并回 200 —— 用户传了 3MB 的附件、
+             内核只收到半截，任务照建、附件凭空消失，且界面上一切正常。
+           现在任何解析错误都直接 400，让「保存失败」在界面上真的发生而不是静默成功。 */
+        loop {
+            let field = mp
+                .next_field()
+                .await
+                .map_err(|e| FlexBodyRejection(format!("multipart parse failed: {}", e)))?;
+            let Some(field) = field else { break };
+            let name = field.name().unwrap_or_default().to_string();
+            if let Some(file_name) = field.file_name().map(|s| s.to_string()) {
+                /* 【codereview 2026-12-17 · P1】`unwrap_or_default()` 会把「读字节失败」
+                   变成「一个 0 字节的合法文件」并照常保存 —— 模型随后拿到一份空附件，
+                   没有任何信号表明它本来该有内容。读失败必须整体拒绝。 */
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| FlexBodyRejection(format!("cannot read uploaded file: {}", e)))?
+                    .to_vec();
+                files.push((file_name, String::new(), bytes));
+                continue;
+            }
+            if name.is_empty() {
+                continue;
+            }
+            let value = field
+                .text()
+                .await
+                .map_err(|e| FlexBodyRejection(format!("cannot read form field `{}`: {}", name, e)))?;
+            match name.as_str() {
+                // 与文件 part 按序一一对应，单独收（进 pairs 会被当成普通文本字段）。
+                "attachmentTypes" => declared_types.push(value),
+                // 同名键多次 append = 数组；serde_urlencoded 建不出序列，必须自己收。
+                "attachmentKeepPaths" => keep_paths.get_or_insert_with(Vec::new).push(value),
+                _ => pairs.push((name, value)),
+            }
+        }
+
+        let encoded = serde_urlencoded::to_string(&pairs)
+            .map_err(|e| FlexBodyRejection(format!("cannot encode form fields: {}", e)))?;
+        let form = serde_urlencoded::from_str::<T>(&encoded)
+            .map_err(|e| FlexBodyRejection(format!("invalid form body: {}", e)))?;
+        let files = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, _, bytes))| {
+                let declared = declared_types.get(i).cloned().unwrap_or_else(|| "file".into());
+                (name, declared, bytes)
+            })
+            .collect();
+        Ok(Self { form, files, keep_paths })
     }
 }
 

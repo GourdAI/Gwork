@@ -305,10 +305,14 @@ function makeDom() {
  * ① 容器归属：chip 必须住在独立 chip 行，不得回到附件区
  * ===================================================================== */
 test('① chip 容器是独立的 .skill-chips 行，不寄生附件区', () => {
-    // chat.html 两个输入框各有一行独立容器
+    /* 【2026-12-17 用户拍板「整个对话框抽成公共的，三处共用一个组件」】
+       骨架已收进 app-composer-dom.js，chat.html 里换成占位节点。断言改读公共组件的真实产出。 */
+    const composerDom = require(path.join(uiRoot, 'js', 'app-composer-dom.js'));
+    const welcome = composerDom.html(composerDom.CONFIGS.welcome);
+    const chat = composerDom.html(composerDom.CONFIGS.chat);
     for (const id of ['welcomeSkillChips', 'chatSkillChips']) {
         const re = new RegExp('<div class="skill-chips" id="' + id + '"></div>');
-        assert.ok(re.test(CHAT_HTML_SRC), 'chat.html 缺少独立 chip 容器 #' + id);
+        assert.ok(re.test(welcome + chat), '公共骨架缺少独立 chip 容器 #' + id);
     }
     // 归属函数指向新容器；一旦有人改回附件区，①/③ 立刻判红
     assert.match(HISTORY_SRC, /return \(inputEl === welcomeInput\) \? '#welcomeSkillChips' : '#chatSkillChips';/,

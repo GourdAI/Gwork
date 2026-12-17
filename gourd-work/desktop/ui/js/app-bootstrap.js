@@ -139,7 +139,11 @@
         '/js/app-streaming.js',
         '/js/app-bg-tasks.js',           // 右栏「后台任务」分区：帧由 app-streaming.js 喂入（GourdBgTasks.onFrame），须在其之后；样式 bg-tasks.css
         '/js/app-access-mode.js',
+        /* 输入框共享能力层（连接器清单/渲染 + 电脑控制风险确认）：聊天页选择器与定时任务页
+           共用同一份实现，避免两份漂移。必须在两个消费方之前装载。 */
+        '/js/app-composer-kit.js',
         '/js/app-connector-picker.js', // 对话内连接器选择（会话级；须在 app-history 之后——setActiveSession 钩子链）
+        '/js/app-skill-picker.js',     // 对话内技能二级面板（依赖 app-history 导出的 addSkillChip + 公共层 kit）
         '/js/app-computer-use.js',    // 电脑控制开关（会话级，默认关；同样挂 setActiveSession 钩子链）
         '/js/app-todos.js',
         '/js/app-memory.js',
@@ -449,6 +453,31 @@
         });
     }
 
+    /* 对话框骨架渲染（2026-12-17 用户拍板「整个对话框抽成公共的，三处共用一个组件」）。
+       chat.html 里的 composer 已换成占位节点 `<div data-composer="welcome|chat">`，
+       真实骨架由 /js/app-composer-dom.js 统一产出（欢迎页 / 对话页 / 定时任务页同一份）。
+
+       【为什么必须在 loadAppScripts() 之前同步完成】
+       app-base.js 第 8-11 行在**解析期**就 `document.getElementById('welcomeInput')` 等
+       一批 composer 内部节点（app-history / app-streaming / app-ui / app-code 同样如此）。
+       骨架晚一步出现，这些模块抓到的就是 null，整页塌掉。
+       故这里用**同步**的 <script>（不带 async）加载并立即 mountAll()，
+       成功后才放行应用脚本；失败则给出可见错误而不是留一个空壳界面。 */
+    function mountComposers() {
+        return new Promise(function (resolve, reject) {
+            if (window.GourdComposerDom) { resolve(); return; }
+            var s = document.createElement('script');
+            s.src = '/js/app-composer-dom.js';
+            s.onload = function () { resolve(); };
+            s.onerror = function () { reject(new Error('app-composer-dom.js 加载失败')); };
+            document.body.appendChild(s);
+        }).then(function () {
+            var n = window.GourdComposerDom.mountAll();
+            if (!n) throw new Error('未找到任何 data-composer 占位节点');
+            return n;
+        });
+    }
+
     // 并行拉取片段，按 FRAGMENTS 顺序注入，再跑初始化，最后按序加载应用脚本
     Promise.all(FRAGMENTS.map(function (url) {
         return fetch(url).then(function (r) {
@@ -457,6 +486,8 @@
         });
     })).then(function (texts) {
         texts.forEach(injectFragment);   // texts 与 FRAGMENTS 同序
+        return mountComposers();          // 必须在 loadAppScripts 之前：解析期抓 DOM 的模块等不起
+    }).then(function () {
         // 片段注入后确保翻译一遍 DOM（settings.html 等异步注入的元素才能拿到正确语言文本）
         if (window.GourdI18n) GourdI18n.translateDOM();
         runInlineInit();
