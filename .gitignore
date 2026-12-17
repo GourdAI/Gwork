@@ -105,3 +105,31 @@ _scratch/
 /gourd-ai-tauri/
 /gourdai-java/
 
+# ── 本地环境配置与一次性产物（绝不应入库）──────────────────────────────────
+# 本机 cargo 配置：.cargo/config.toml 内是 C:/Apps/mingw64 的绝对链接器路径，换机器即失效
+/.cargo/
+# Go 模块缓存（实测约 2.6 GB，可 go mod download 重建）
+/build/gomodcache/
+# APK 解包核验中间产物
+/build/apk-check/
+# 版本绑定的一次性脚本：打包轮询 / APK 对比 / 页面基准，只对某次 0.0.4x 构建有效
+/build/poll-pack-*.ps1
+/build/check-marker-*.ps1
+/build/compare-apk-*.ps1
+/build/bench-*.cjs
+# 页面快照（约 1 MB 的诊断数据，非源码）
+/build/replay-page.json
+# 仓库根的桌面安装包（发布产物，约 12 MB）
+/*-setup.exe
+# 前端本地临时工作目录（usedkeys 等中间记录）
+gourd-work-app/.tmpwork/
+# tab 图标预览图（由 gen-tab-icons.cjs 生成，源码已入库，预览图不入库）
+gourd-work-app/build/tab-icons-preview.png
+# 根目录误落的 PowerShell 残片（内容只有一行残缺赋值，不是可执行脚本）
+/wrap.ps1
+# 工具/系统在仓库根误建的缓存：Qoder 粘贴图缓存、PowerShell 模块分析缓存。
+# 注意：这两项历史上已被误提交进 HEAD，本规则只阻止再次入暂存，
+# 要彻底停止跟踪还需执行 `git rm --cached`（本次未改动索引）。
+/.qoder-input-images/
+/Microsoft/
+

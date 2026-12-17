@@ -50,6 +50,25 @@ fancy-regex = "0.20.0"
 # Cargo.lock (0.56.0), so this adds no new download.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+# 电脑控制（Computer Use）的 Win32 平台层：GDI BitBlt 截图 + SendInput 输入 +
+# 虚拟桌面/安全桌面/DPI 自检。直接调 Win32 而不引 enigo/xcap：
+#   ① 本仓库是 windows-gnu 工具链，enigo/xcap 的依赖链在此未验证过；
+#   ② 这两个 crate 已在 Cargo.lock 里（0.61.2 / png 0.18.1），零新增下载，
+#      离线构建不受影响；
+#   ③ UIPI 静默丢输入、安全桌面、DPI 虚拟化这些坑必须自己判错（见
+#      core/src/computer/platform.rs），用现成库反而拿不到判定点。
+# features 只开实际用到的模块，避免 windows-sys 全量 feature 的编译膨胀。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_System_StationsAndDesktops",
+] }
+# 截图编码：GDI 给的是 BGRA 原始位图，必须编码成 PNG/JPEG 才能作为
+# data URL 进模型的视觉通道。png 0.18.1 已在 lock（image 0.25 的依赖），零新增下载。
+png = "0.18"
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

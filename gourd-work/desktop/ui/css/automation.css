@@ -4,39 +4,62 @@
  */
 
 /* ===== 视图容器（照 .chat-view 模式：基线 none + .active 显示） ===== */
-.automation-view { flex: 1; display: none; flex-direction: column; min-height: 0; overflow: hidden; }
+/* 2026-12-16：视图改为「左任务列表 + 右运行记录」两栏，故主轴从 column 改 row。
+   右侧栏由 .auto-runs-panel 占位（无选中任务时整栏隐藏，主区回退成单栏）。 */
+.automation-view { flex: 1; display: none; flex-direction: row; min-height: 0; overflow: hidden; }
 .automation-view.active { display: flex; }
 body.code-mode .automation-view { display: none !important; }
 
-.automation-scroll { flex: 1; overflow-y: auto; padding: 28px 24px 40px; }
+.automation-scroll { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 28px 24px 40px; }
 .automation-inner { max-width: 860px; margin: 0 auto; }
 
-/* ===== 页头 ===== */
-.automation-header { margin-bottom: 22px; }
-.automation-title { font-size: 26px; font-weight: 600; color: var(--text-primary); letter-spacing: .3px; }
+/* ===== 页头（标题区 + 主操作按钮） ===== */
+.automation-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 22px; }
+.automation-header-text { min-width: 0; }
+.automation-title { font-size: 22px; font-weight: 600; color: var(--text-primary); letter-spacing: .2px; line-height: 1.3; }
 .automation-desc { margin-top: 6px; font-size: 13px; color: var(--text-tertiary); }
-.automation-back-btn {
-    margin-top: 10px; display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px 4px 6px; font-size: 13px; cursor: pointer;
-    background: transparent; border: 1px solid var(--border-color); border-radius: 7px;
-    color: var(--text-secondary); transition: background .15s, color .15s;
+
+/* 新建任务主按钮：图标 + 文案的实心主色按钮（原先只有 "+ 文字" 的小胶囊、
+   字号 12px 且无图标，视觉重量和页面主操作不匹配） */
+.automation-add-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    flex: 0 0 auto; height: 36px; padding: 0 16px; margin-top: 2px;
+    font-size: 13px; font-weight: 500; font-family: inherit; white-space: nowrap;
+    color: var(--accent-contrast); background: var(--accent);
+    border: 1px solid transparent; border-radius: 10px; cursor: pointer;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .16), 0 8px 20px -10px rgba(var(--accent-rgb), .65);
+    transition: transform .12s ease, filter .15s ease, box-shadow .15s ease;
 }
-.automation-back-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.automation-add-btn svg { flex: 0 0 auto; }
+.automation-add-btn:hover {
+    filter: brightness(1.07);
+    transform: translateY(-1px);
+    box-shadow: 0 2px 4px rgba(0, 0, 0, .18), 0 12px 24px -10px rgba(var(--accent-rgb), .7);
+}
+.automation-add-btn:active { transform: translateY(0) scale(.985); filter: brightness(.98); }
+.automation-add-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ===== 区块 ===== */
-.automation-section {
-    background: var(--bg-card, var(--bg-main)); border: 1px solid var(--border-color);
-    border-radius: 12px; padding: 18px 20px;
-}
-.automation-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+/* 区块不再套外框：外框 + 任务卡自身边框会叠成「卡中卡」，
+   任务卡直接铺在主区背景上（自带 --bg-main 底色与边框，明暗色下均有对比）。 */
+.automation-section { padding: 0; }
+.automation-section-head { display: flex; align-items: center; gap: 8px; }
 .automation-section-title { font-size: 14px; font-weight: 600; color: var(--text-primary); }
-.automation-add-btn {
-    padding: 5px 12px; font-size: 12px; cursor: pointer; white-space: nowrap;
-    background: var(--accent); color: var(--accent-contrast); border: none; border-radius: 7px;
-    transition: filter .15s;
+.automation-count {
+    font-size: 11px; line-height: 16px; padding: 0 7px; border-radius: 999px;
+    background: var(--bg-hover); color: var(--text-tertiary);
 }
-.automation-add-btn:hover { filter: brightness(1.08); }
-.automation-empty { padding: 40px 0; text-align: center; color: var(--text-tertiary); font-size: 13px; }
+.automation-empty {
+    padding: 44px 20px 46px; text-align: center;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+}
+.automation-empty-icon {
+    width: 46px; height: 46px; border-radius: 50%; margin-bottom: 4px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--bg-hover); color: var(--text-tertiary);
+}
+.automation-empty-title { font-size: 14px; font-weight: 500; color: var(--text-secondary); }
+.automation-empty-hint { font-size: 12px; line-height: 1.6; color: var(--text-tertiary); max-width: 360px; }
 
 /* ===== 任务卡片 ===== */
 .automation-task-list { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
@@ -75,7 +98,6 @@ body.code-mode .automation-view { display: none !important; }
     font-size: 10px; padding: 1px 6px; border-radius: 4px;
     background: var(--bg-hover); color: var(--text-tertiary);
 }
-.auto-task-tag.accent { background: var(--accent-light); color: var(--accent); }
 .auto-task-result {
     margin-top: 8px; padding: 6px 8px; font-size: 11px; line-height: 1.5;
     border-radius: 6px; background: var(--bg-hover); color: var(--text-tertiary);
@@ -114,62 +136,52 @@ body.code-mode .automation-view { display: none !important; }
 .auto-sched-pane { margin-top: 10px; }
 .auto-interval-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-primary); }
 
-/* ===== 指令区（完全对齐首页 composer） =====
- * 容器 class 刻意不写 .input-box / .welcome-input-box：app-streaming.js 在这两个 class 上
- * 绑了「点击容器即聚焦聊天输入框」，套上会把焦点从表单抢走。
- * 因此视觉靠本块【抄 .input-box 的值】实现（app.css:958-960）：底色 --bg-input-box、
- * 边框 --border-input、圆角 12px、投影 --shadow，聚焦态换成 --accent 边框。
- * 内层元素（.attachments-wrap / .attachment-item* / .input-toolbar / .toolbar-left|right /
- * .plus-menu* / .cmd-complete / .model-selector* / .access-* / .composer-tray）全部复用全局类，
- * 这里只补自动化页特有的尺寸差。 */
+/* ===== 指令区（首页欢迎态 composer 视觉，任务表单独立事件） =====
+ * 不套 .input-box / .welcome-input-box，避免全局点击逻辑聚焦聊天输入框。
+ * 外框、textarea 与工具条的值对齐 app.css 的 .welcome-input-box / .welcome-toolbar；
+ * 附件、补全、菜单、模型和权限沿用公共视觉类，不接聊天发送链路。 */
 .auto-composer {
-    position: relative; display: flex; flex-direction: column;
+    position: relative; display: flex; flex-direction: column; width: 100%;
     background: var(--bg-input-box); border: 1px solid var(--border-input);
-    border-radius: 12px; box-shadow: var(--shadow);
+    border-radius: 12px; box-shadow: var(--shadow-lg), 0 0 0 3px rgba(var(--accent-rgb), .07);
     transition: all 0.25s;
 }
 .auto-composer:focus-within {
     border-color: var(--accent);
-    box-shadow: var(--shadow), 0 0 0 3px rgba(var(--accent-rgb), 0.06);
+    box-shadow: var(--shadow-lg), 0 0 0 4px rgba(var(--accent-rgb), .08);
 }
-/* textarea 字号/行高/内边距对齐首页 .input-box textarea（app.css:960），
-   仅保留自动化页原有的 92px 最小高度（表单里指令通常更长）与 resize:none */
 .auto-composer-textarea {
-    width: 100%; min-height: 92px; max-height: 320px; padding: 12px 14px 4px;
-    font-size: 14px; line-height: 1.6; font-family: var(--font-sans);
+    width: 100%; min-height: 56px; max-height: 320px; padding: 14px 16px 6px;
+    font-size: 13px; line-height: 1.6; font-family: var(--font-sans);
     background: transparent; color: var(--text-primary);
     border: none; outline: none; box-sizing: border-box;
-    /* resize:none —— 原生手柄会在圆角边框右下角露出一个灰色小三角，
-       且与下方 toolbar 视觉冲突；高度改由 JS autoGrowPrompt() 自适应 */
+    /* 高度由本页 autoGrowPrompt 自适应，不复用首页拖动/聊天输入事件。 */
     resize: none; overflow-y: hidden;
 }
 .auto-composer-textarea::placeholder { color: var(--text-secondary); }
-/* 附件条：全局 .attachments-wrap 的内边距是 8px 14px 0，与本页容器内边距一致，无需覆写 */
-/* 工具条：沿用全局 .input-toolbar 的 flex/space-between/padding，本页仅收紧左区间距
-   （+菜单 / 工作空间 / 模型选择器三者并排，全局 gap 在窄表单里偏松） */
-.auto-composer-toolbar .toolbar-left { gap: 4px; flex-wrap: wrap; }
-/* 托盘条：全局 .composer-tray 自带 max-width:680px 与 --bg-secondary 底色，
-   但它在首页是「输入框外的底座」（与输入框分离）；本页它嵌在 .auto-composer 内部，
-   故取消宽度上限、去掉底色与上外边距，改用一条分隔线作为「输入框底座」视觉。 */
-.auto-composer-tray {
-    max-width: none; margin-top: 0; padding: 4px 8px;
-    background: transparent; border-radius: 0;
-    border-top: 1px solid var(--border-color);
+/* 左区仅 + 菜单，右区模型；没有发送按钮，操作保留在表单页脚。 */
+.auto-composer-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px; gap: 6px;
 }
-/* 权限气泡向上弹出（全局 .access-dropdown 已是 bottom:100%），托盘在最底行，
-   向上弹刚好落在输入区内，不会被表单下缘裁切 */
+/* 同首页内嵌托盘：工作空间 + 权限，无分隔线，底色与圆角沿用公共 composer-tray。 */
+.auto-composer-tray { max-width: none; flex-wrap: wrap; }
 .auto-composer-tray .access-dropdown { left: 0; right: auto; }
 
 /* ---- 工作空间选择器（自有命名，规避 app-workspace.js 的 document 委托） ---- */
 .auto-ws-selector { position: relative; display: flex; }
 .auto-ws-current {
     display: flex; align-items: center; gap: 5px; max-width: 200px;
-    padding: 4px 10px; font-size: 12px; cursor: pointer;
+    padding: 6px 8px; font-size: 13px; cursor: pointer; white-space: nowrap;
     background: transparent; color: var(--text-secondary);
-    border: 1px solid var(--border-color); border-radius: 7px;
+    border: 1px solid transparent; border-radius: 8px;
     transition: background .15s, color .15s;
 }
 .auto-ws-current:hover { background: var(--bg-hover); color: var(--text-primary); }
+.auto-ws-selector.open .auto-ws-current { background: var(--bg-hover); color: var(--text-primary); }
+.auto-ws-selector.ws-has-selection .auto-ws-current { color: var(--accent); }
+.auto-ws-selector.ws-has-selection .auto-ws-current:hover { color: var(--accent); }
+.auto-composer-tray .auto-ws-selector { margin: 0; }
 .auto-ws-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auto-ws-arrow { width: 12px; height: 12px; flex-shrink: 0; transition: transform .18s; }
 .auto-ws-selector.open .auto-ws-arrow { transform: rotate(180deg); }
@@ -203,7 +215,7 @@ body.code-mode .automation-view { display: none !important; }
 
 /* ===== 定时任务模板区 ===== */
 .automation-tpl-wrap { margin-top: 26px; }
-.automation-tpl-head { margin-bottom: 12px; font-size: 13px; color: var(--text-tertiary); }
+.automation-tpl-head { margin-bottom: 12px; font-size: 14px; font-weight: 600; color: var(--text-primary); }
 .automation-tpl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .auto-tpl-card {
     padding: 14px 16px; cursor: pointer;
@@ -229,27 +241,220 @@ body.code-mode .automation-view { display: none !important; }
 .auto-model-selector .model-selector-current { max-width: 220px; }
 .auto-model-selector .model-dropdown { min-width: var(--dropdown-w-md); max-width: var(--dropdown-w-max); }
 
-/* ===== 高级 / 操作区 ===== */
-.auto-advanced-toggle {
-    display: inline-flex; align-items: center; gap: 5px; margin: 2px 0 10px;
-    font-size: 12px; color: var(--text-secondary); cursor: pointer; user-select: none;
-}
-.auto-advanced-toggle:hover { color: var(--text-primary); }
-.auto-advanced-toggle svg { transition: transform .18s; }
-.auto-advanced-toggle.collapsed svg { transform: rotate(-90deg); }
+/* ===== 表单操作区 ===== */
 .auto-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
-.auto-btn-primary, .auto-btn-secondary {
+.auto-btn-primary, .auto-btn-secondary, .auto-btn-ghost {
     display: inline-flex; align-items: center; justify-content: center;
-    padding: 7px 16px; font-size: 13px; cursor: pointer; border-radius: 7px;
-    transition: filter .15s, background .15s;
+    height: 34px; padding: 0 16px; font-size: 13px; font-family: inherit;
+    cursor: pointer; border-radius: 8px; white-space: nowrap;
+    transition: filter .15s, background .15s, color .15s, border-color .15s;
 }
-.auto-btn-primary { background: var(--accent); color: var(--accent-contrast); border: none; }
+.auto-btn-primary { background: var(--accent); color: var(--accent-contrast); border: 1px solid transparent; font-weight: 500; }
 .auto-btn-primary:hover { filter: brightness(1.08); }
 .auto-btn-primary:disabled { opacity: .6; cursor: not-allowed; }
 .auto-btn-secondary {
     background: transparent; color: var(--text-secondary); border: 1px solid var(--border-color);
 }
 .auto-btn-secondary:hover { background: var(--bg-hover); color: var(--text-primary); }
+.auto-btn-ghost {
+    background: transparent; color: var(--text-secondary); border: 1px solid transparent;
+}
+.auto-btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
+.auto-btn-primary:focus-visible, .auto-btn-secondary:focus-visible, .auto-btn-ghost:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+/* ===== 新建 / 编辑定时任务弹层 =====
+ * 表单从「内页内容区」搬到弹层：列表页保持干净，表单一屏内可专心填完。
+ * 弹层 DOM 挂在 #automationView 内部（见 automation.html 注释），position:fixed 覆盖全屏；
+ * 祖先链上没有 transform/filter，故不受 .automation-view 的 overflow:hidden 裁切。 */
+.auto-modal-overlay {
+    position: fixed; inset: 0; z-index: 9000;
+    display: none; align-items: center; justify-content: center;
+    padding: 24px 20px; background: rgba(0, 0, 0, .52);
+    -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+    animation: auto-modal-fade .16s ease-out;
+}
+.auto-modal-overlay.show { display: flex; }
+@keyframes auto-modal-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.auto-modal {
+    display: flex; flex-direction: column;
+    width: min(860px, 100%); max-height: min(88vh, 920px); min-height: 0;
+    background: var(--bg-main); border: 1px solid var(--border-color);
+    border-radius: 16px; box-shadow: 0 24px 64px -16px rgba(0, 0, 0, .5);
+    overflow: hidden;
+    animation: auto-modal-pop .2s cubic-bezier(.2, .8, .3, 1);
+}
+@keyframes auto-modal-pop { from { opacity: 0; transform: translateY(14px) scale(.985); } to { opacity: 1; transform: none; } }
+
+.auto-modal-head {
+    flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    padding: 15px 18px 14px 22px; border-bottom: 1px solid var(--border-color);
+}
+.auto-modal-heading { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.auto-modal-title { font-size: 16px; font-weight: 600; color: var(--text-primary); letter-spacing: .2px; }
+.auto-modal-sub {
+    font-size: 12px; color: var(--text-tertiary);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.auto-modal-close {
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; padding: 0; cursor: pointer;
+    background: transparent; border: none; border-radius: 8px; color: var(--text-secondary);
+    transition: background .15s, color .15s;
+}
+.auto-modal-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+.auto-modal-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* 表单主体：独立滚动，页脚不跟着滚 */
+.auto-modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 18px 22px 6px; }
+.auto-modal-body > .auto-form-group:last-child { margin-bottom: 12px; }
+
+/* 页脚操作区：取消贴左，试跑 / 保存贴右 */
+.auto-modal-foot {
+    flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 13px 20px; border-top: 1px solid var(--border-color);
+    background: var(--bg-main);
+}
+.auto-modal-foot .auto-form-actions { margin-top: 0; }
+
+@media (max-width: 760px) {
+    .auto-modal-overlay { padding: 12px 10px; }
+    .auto-modal { max-height: 92vh; border-radius: 14px; }
+    .auto-modal-body { padding: 14px 14px 6px; }
+    .auto-modal-head { padding: 12px 12px 11px 16px; }
+    .auto-modal-foot { padding: 11px 14px; }
+    .auto-composer-toolbar .toolbar-left { gap: 2px; }
+    .auto-composer-tray { gap: 0; padding-left: 4px; padding-right: 4px; }
+    .auto-composer-tray .auto-ws-current, .auto-composer-tray .access-selector-current { padding-left: 5px; padding-right: 5px; font-size: 12px; }
+    .auto-composer-tray .auto-ws-current { max-width: 180px; }
+    .auto-composer-tray .access-selector-current { max-width: 140px; }
+    .automation-header { flex-wrap: wrap; }
+    .automation-add-btn { margin-top: 0; }
+}
 
 /* ===== 侧栏导航选中态（app.css 只有 :hover，无 .active） ===== */
 .main-nav-item.active { background: var(--bg-hover); color: var(--text-primary); }
+
+/* ===== 右侧栏：运行记录（2026-12-16） =====
+   一条 = 一次执行。没有选中任务时整栏 display:none（主区自然占满整宽）。
+   面板与主区之间用 1px 边框分隔，不描边不套卡片，与 .chat-view 的同级分栏同一视觉。 */
+.auto-runs-panel {
+    flex: 0 0 340px; width: 340px; min-width: 0; min-height: 0;
+    display: none; flex-direction: column;
+    border-left: 1px solid var(--border-color); background: var(--bg-main);
+}
+.auto-runs-panel.show { display: flex; }
+
+.auto-runs-head {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+    padding: 16px 12px 12px 16px; border-bottom: 1px solid var(--border-color);
+}
+.auto-runs-title {
+    flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 600; color: var(--text-primary);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.auto-runs-back, .auto-runs-close {
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 26px; padding: 0; cursor: pointer;
+    background: transparent; border: none; border-radius: 7px; color: var(--text-secondary);
+    transition: background .15s, color .15s;
+}
+.auto-runs-back:hover, .auto-runs-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+.auto-runs-back[hidden] { display: none; }
+
+.auto-runs-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px; }
+
+/* 空态 / 加载态：安静的一行说明，不画图标堆 */
+.auto-runs-empty {
+    padding: 32px 12px; text-align: center; font-size: 12px; line-height: 1.7;
+    color: var(--text-tertiary);
+}
+
+/* ── 运行记录列表项 ── */
+.auto-run-item {
+    padding: 10px 12px; cursor: pointer; border-radius: 10px;
+    border: 1px solid var(--border-color); background: var(--bg-main);
+    transition: border-color .15s, background .15s;
+}
+.auto-run-item + .auto-run-item { margin-top: 10px; }
+.auto-run-item:hover { border-color: var(--accent); }
+.auto-run-item.active { border-color: var(--accent); background: var(--accent-light); }
+.auto-run-item-head { display: flex; align-items: center; gap: 8px; }
+.auto-run-time { font-size: 12px; font-weight: 600; color: var(--text-primary); }
+.auto-run-iter { font-size: 11px; color: var(--text-tertiary); }
+.auto-run-badge {
+    margin-left: auto; flex: 0 0 auto; font-size: 10px; line-height: 16px;
+    padding: 0 7px; border-radius: 999px; white-space: nowrap;
+    background: var(--bg-hover); color: var(--text-tertiary);
+}
+.auto-run-badge.completed { color: #22c55e; background: rgba(34, 197, 94, .12); }
+.auto-run-badge.interrupted { color: #f59e0b; background: rgba(245, 158, 11, .14); }
+.auto-run-badge.error { color: #ef4444; background: rgba(239, 68, 68, .12); }
+.auto-run-badge.running { color: var(--accent); background: var(--accent-light); }
+.auto-run-summary {
+    margin-top: 6px; font-size: 12px; line-height: 1.55; color: var(--text-secondary);
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    word-break: break-word;
+}
+.auto-run-dur { margin-top: 6px; font-size: 10px; color: var(--text-tertiary); }
+
+/* ── 单次执行详情 ── */
+.auto-run-detail { display: flex; flex-direction: column; gap: 14px; }
+.auto-run-detail-meta {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+    font-size: 11px; color: var(--text-tertiary);
+}
+.auto-run-detail-meta .auto-run-badge { margin-left: 0; }
+.auto-run-section-title {
+    font-size: 11px; font-weight: 600; letter-spacing: .04em;
+    color: var(--text-tertiary); margin-bottom: 6px;
+}
+.auto-run-md { font-size: 13px; line-height: 1.72; color: var(--text-primary); word-break: break-word; }
+.auto-run-md p { margin: 0 0 8px; }
+.auto-run-md pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--bg-hover); overflow-x: auto; }
+.auto-run-md code { font-size: 12px; }
+.auto-run-md table { border-collapse: collapse; width: 100%; font-size: 12px; }
+.auto-run-md th, .auto-run-md td { border: 1px solid var(--border-color); padding: 5px 8px; text-align: left; }
+.auto-run-prompt {
+    font-size: 12px; line-height: 1.65; color: var(--text-secondary);
+    white-space: pre-wrap; word-break: break-word;
+    padding: 8px 10px; border-radius: 8px; background: var(--bg-hover);
+    max-height: 180px; overflow-y: auto;
+}
+.auto-run-step {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 6px 9px; border-radius: 8px; background: var(--bg-hover);
+    font-size: 11px; line-height: 1.5;
+}
+.auto-run-step + .auto-run-step { margin-top: 6px; }
+.auto-run-step-dot {
+    flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; margin-top: 5px; background: #22c55e;
+}
+.auto-run-step.failed .auto-run-step-dot { background: #ef4444; }
+.auto-run-step-name { flex: 0 0 auto; font-weight: 600; color: var(--text-primary); }
+.auto-run-step-sum { min-width: 0; color: var(--text-tertiary); word-break: break-all; }
+.auto-run-open-chat {
+    align-self: flex-start; display: inline-flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 12px; cursor: pointer; font-size: 12px; font-family: inherit;
+    color: var(--text-primary); background: transparent;
+    border: 1px solid var(--border-color); border-radius: 8px;
+    transition: background .15s, border-color .15s;
+}
+.auto-run-open-chat:hover { background: var(--bg-hover); border-color: var(--accent); }
+
+/* 被选中的任务卡：左侧一条主色竖线 + 边框高亮（右侧栏此时展示它的运行记录） */
+.auto-task-item.selected { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+
+@media (max-width: 1100px) {
+    .auto-runs-panel { flex: 0 0 300px; width: 300px; }
+}
+@media (max-width: 880px) {
+    /* 窄窗：右栏盖在主区之上（否则两栏挤到无法阅读） */
+    .auto-runs-panel {
+        position: absolute; top: 0; right: 0; bottom: 0; width: 320px; flex: none;
+        box-shadow: -12px 0 32px -18px rgba(0, 0, 0, .45); z-index: 5;
+    }
+    .automation-view { position: relative; }
+}

@@ -87,6 +87,7 @@ body.code-mode .memory-view:not(.memory-overlay) { display: none !important; }
 .memory-item-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; min-width: 0; }
 .memory-item-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .memory-item-ttl { flex-shrink: 0; font-size: 11px; color: var(--text-secondary); background: var(--bg-secondary); border-radius: 999px; padding: 1px 7px; }
+.memory-item-kind { flex-shrink: 0; font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border-color); border-radius: 999px; padding: 1px 7px; }
 /* 重要度徽章：分级配色（imp 数值 → 核心/重要/普通/次要 易懂文案，见 app-memory.js） */
 .memory-item-imp { flex-shrink: 0; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border-color); color: var(--text-secondary); background: var(--bg-secondary); cursor: default; }
 .memory-item-imp.imp-critical { color: #c2410c; border-color: rgba(194,65,12,.35); background: rgba(194,65,12,.08); }
@@ -100,6 +101,8 @@ body.code-mode .memory-view:not(.memory-overlay) { display: none !important; }
     display: flex; align-items: center; justify-content: center; transition: all .15s;
 }
 .memory-item-delete:hover { background: var(--bg-hover); color: var(--color-danger, #e5484d); }
+.memory-item-delete:disabled { opacity: .45; cursor: not-allowed; }
+.memory-aliased-notice { padding: 10px 12px; border: 1px solid rgba(180,83,9,.3); border-radius: 8px; background: rgba(180,83,9,.08); color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
 .memory-item-content { font-size: 13px; line-height: 1.6; color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; }
 
 .memory-empty { padding: 32px 12px; text-align: center; color: var(--text-tertiary); font-size: 13px; }

@@ -68,9 +68,12 @@
 			<rice-checkbox v-model="agreed" shape="round" icon-size="16px" checked-color="var(--color-primary)">
 				<view class="login-form__agree-lines">
 					<text class="login-form__agree-text">{{ t('login.agreePrefix') }}</text>
-					<text class="login-form__agree-link">{{ t('login.userAgreement') }}</text>
+					<!-- 协议名可点击：.stop 必须挂在这两个 text 上，否则点击会冒泡到
+						 rice-checkbox 根节点变成「切换勾选」，用户永远打不开协议。
+						 勾选本身仍由左侧圆形框承担（协议名不是勾选入口）。 -->
+					<text class="login-form__agree-link" @click.stop="emit('openLegal', 'agreement')">{{ t('login.userAgreement') }}</text>
 					<text class="login-form__agree-text">{{ t('login.and') }}</text>
-					<text class="login-form__agree-link">{{ t('login.privacyPolicy') }}</text>
+					<text class="login-form__agree-link" @click.stop="emit('openLegal', 'privacy')">{{ t('login.privacyPolicy') }}</text>
 				</view>
 			</rice-checkbox>
 		</view>
@@ -107,6 +110,8 @@
 		(e: 'submit', mode: string, username: string, password: string, password2: string, email: string, code: string, agreed: boolean): void
 		(e: 'sendCode', email: string): void
 		(e: 'modeChange', mode: string): void
+		/** 打开协议正文（'agreement' | 'privacy'），页面负责跳转与取数 */
+		(e: 'openLegal', doc: string): void
 	}>()
 
 	const tabIndex: Ref<number> = ref<number>(0)

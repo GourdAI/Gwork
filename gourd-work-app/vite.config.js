@@ -98,6 +98,16 @@ export default defineConfig(({mode}) => {
             __VUE_I18N_LEGACY_API__: false,
             __VUE_I18N_PROD_DEVTOOLS__: false,
             __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: false,
+            // 【2026-12-10 真机实证的黑屏根因】@intlify 新版产物里引用了
+            // `__INTLIFY_JIT_COMPILATION__`，它既不在 vue-i18n 官方旗标表里，
+            // 也没被下方 transform 兜底覆盖 → define 与 transform 双双漏掉 →
+            // 打包出的 app-service.js 在**求值阶段**直接抛
+            //   ReferenceError: __INTLIFY_JIT_COMPILATION__ is not defined
+            // 整个应用脚本挂掉（MuMu logcat: V8JSException Evaluate app-service），
+            // 表现为「启动图卡很久 → 长时间黑屏」。这里按 @intlify 默认值 false 注入。
+            __INTLIFY_JIT_COMPILATION__: false,
+            __INTLIFY_PROD_DEVTOOLS__: false,
+            self: 'globalThis',
             // 一次性把全部环境变量注入到全局 __ENV__
             __ENV__: JSON.stringify(envConfig)
         }
@@ -124,6 +134,10 @@ const vueI18nFeatureFlags = {
             .replace(/\b__VUE_I18N_LEGACY_API__\b/g, 'false')
             .replace(/\b__VUE_I18N_PROD_DEVTOOLS__\b/g, 'false')
             .replace(/\b__INTLIFY_PROD_DEVTOOLS__\b/g, 'false')
+            // 【2026-12-10 真机黑屏根因】@intlify 新版引用的这个旗标原先两边都漏了，
+            // 打包产物求值期抛 ReferenceError → 整个 app-service.js 挂掉 → 黑屏。
+            // define 与 transform 必须同时覆盖（双保险，同上其余旗标）。
+            .replace(/\b__INTLIFY_JIT_COMPILATION__\b/g, 'false')
         // 旗标已字面量化后，initFeatureFlags 里恒假的 typeof 分支与 needWarn 告警块是死代码，
         // 整函数体置空（仅 esm-bundler 产物含此函数）。不依赖 minifier 的 DCE 能力，
         // dev / 生产任何构建下都保证不再打这条告警。

@@ -143,19 +143,28 @@ function mdTextUnits(cellHtml: string): number {
 	return units
 }
 
-/** 表格每列的固定宽度样式片段（行主序渲染的列宽唯一来源）。
- *  口径：按该列最宽格的显示宽度估算（13px 字号 ≈ 7px/单位 + 单元格左右内距 24px），
- *  夹在 [56px, 240px] 之间（原 max-width:240px 的上限口径保留，避免长句格把表拉成千像素）。
- *  【codereview 自审】flex-grow:1 让总宽不足视窗时各列平分余量（贴近 PC table width:100%
- *  的铺满观感）；flex-shrink:0 保证总宽超出时溢出给横向 scroll-view 滚动而不是把格压成竖排。
- *  【UCSS 坑 · 已核实】ucss reset 表里 `flex` 的 App 端默认值是 `none`（即 flex-basis:none），
- *  此时 flex-grow 拿不到可分配余量，列宽会【严格等于 width】而不铺满。这不是缺陷：
- *  表格必须先保证列宽算死可预期（PC 端 table 在窄栏里同样会溢出横滑），铺满交给
- *  表体的 width:100% 让【表体】吃满气泡宽即可，不给每格 grow。
- *  纯函数：同一份 rows 恒产出同一份宽度，模板每帧重渲染无抖动。 */
-export function mdTableWidths(rows: MdTableRow[]): string[] {
+/** 列宽下限（px）：再窄格内就只剩一两个字，读不成了 */
+const MD_COL_MIN = 56
+/** 列宽上限（px）：一句话格不得把整表拉成千像素（PC max-width:240px 同口径） */
+const MD_COL_MAX = 240
+
+/* 【codereview 缺陷 ① · 2026-12-12】列宽/表体宽必须把【边框】算进去，否则表体实际占位
+ * 恒大于给定宽度 → 撑满分支下右边缘被裁（用户报障「内容没显示全」的残留真因）。
+ * 口径：单元格显式 box-sizing:border-box（见 app-md-text __tcell），内联 width 已含
+ * 左右内距 12+12 与右边框 1px；表体同样 border-box，其左边框 1px 另计。
+ * 这两个常量与 app-md-text 的 class 逐字对应，改一处必须同改另一处（verify 有锁）。 */
+/** 单元格左右内距之和（__tcell padding-left/right 12px ×2） */
+const MD_CELL_PAD = 24
+/** 单元格右边框宽（__tcell border-right-width 1px） */
+const MD_CELL_BORDER = 1
+/** 表体左边框宽（__table border-left-width 1px） */
+const MD_BODY_BORDER = 1
+
+/** 各列的自然宽度（按最宽格估算，13px 字号 ≈ 7px/单位 + 单元格左右内距 + 右边框），
+ *  夹在 [MD_COL_MIN, MD_COL_MAX]。纯函数，不随视窗变化。 */
+function mdTableNatural(rows: MdTableRow[]): number[] {
 	const cols: MdTableCell[][] = mdTableCols(rows)
-	const out: string[] = []
+	const out: number[] = []
 	for (let c = 0; c < cols.length; c++) {
 		let units = 0
 		const col: MdTableCell[] = cols[c]
@@ -163,12 +172,103 @@ export function mdTableWidths(rows: MdTableRow[]): string[] {
 			const u = mdTextUnits(col[r].html)
 			if (u > units) units = u
 		}
-		let px = units * 7 + 24
-		if (px < 56) px = 56
-		if (px > 240) px = 240
-		out.push('width:' + px.toString() + 'px;flex-shrink:0;')
+		let px = units * 7 + MD_CELL_PAD + MD_CELL_BORDER
+		if (px < MD_COL_MIN) px = MD_COL_MIN
+		if (px > MD_COL_MAX) px = MD_COL_MAX
+		out.push(px)
 	}
 	return out
+}
+
+/** 各列最终宽度（px）：自然宽度按【可用宽度 avail】做一次等比伸缩。
+ *  【2026-12-11 用户报障「表格内容没显示全 + 滑动时整体都在滑动」· 真因】
+ *  旧实现恒用自然宽度且表体写死 width:100%：
+ *  ① 两列各 240px 就已超出手机气泡宽（≈320px），右侧列被屏幕裁掉且看不到；
+ *  ② 横向 scroll-view 的子节点宽度恰等于视窗宽 → 可滚动范围为 0，表格根本滑不动，
+ *     横滑手势只能被外层列表/全屏右滑手势接走（整体滑动 + 侧栏被划出）。
+ *  现在：总宽 > avail 时按比例压缩（不低于下限，格内已 word-break 折行），
+ *  压完仍超宽（列多）才溢出给横向滚动；总宽 < avail 时按比例撑满气泡（贴近 PC
+ *  table width:100% 的观感）。avail<=0 表示未知视窗，退回自然宽度。
+ *
+ *  【codereview 缺陷 ① · 2026-12-12】两处口径修正（都是「表体实际占位 > 给定宽度 →
+ *  右边缘被裁」的残留真因）：
+ *  ① 列宽预算必须先扣掉表体左边框 MD_BODY_BORDER（它不在任何列宽里）；
+ *  ② 逐列取整会让 列宽之和 偏离预算（round 可超出、floor 会留白）——压缩分支用
+ *     floor + 余量补回（sum 精确等于预算，绝不溢出被裁），撑满分支同样把余量补回
+ *     （不留右侧白条）。压缩时若任何一列触发 56px 下限，则放弃补余量：此时表格
+ *     必然超出视窗，交给横向滚动而不是把格压成竖排。 */
+function mdTableFinalPx(rows: MdTableRow[], avail: number): number[] {
+	const natural: number[] = mdTableNatural(rows)
+	const n: number = natural.length
+	if (n === 0 || avail <= 0) return natural
+	// 表体左边框不在任何列宽里：列宽预算先扣掉它，否则撑满时表体占位恒超视窗 1px
+	const budget: number = avail - MD_BODY_BORDER
+	let total = 0
+	for (let i = 0; i < n; i++) total += natural[i]
+	const out: number[] = []
+	if (total > budget) {
+		// 压到下限也放不下（列太多）：整表溢出给横向滚动，保持自然宽度
+		if (budget < n * MD_COL_MIN) return natural
+		const ratio: number = budget / total
+		let clamped: boolean = false
+		let sum: number = 0
+		for (let i = 0; i < n; i++) {
+			let px: number = Math.floor(natural[i] * ratio)
+			if (px < MD_COL_MIN) { px = MD_COL_MIN; clamped = true }
+			out.push(px)
+			sum += px
+		}
+		// 未触发下限时把 floor 留出的余量（< n px）补回最靠左的列：列宽之和精确等于
+		// 预算 —— 既不超出被裁，也不留右侧白条
+		if (!clamped) {
+			let left: number = budget - sum
+			for (let i = 0; i < n && left > 0; i++) {
+				if (out[i] < natural[i]) { out[i] += 1; left -= 1 }
+			}
+		}
+		return out
+	}
+	if (total < budget) {
+		const extra: number = budget - total
+		let sum: number = 0
+		for (let i = 0; i < n; i++) {
+			const px: number = natural[i] + Math.floor(extra * natural[i] / total)
+			out.push(px)
+			sum += px
+		}
+		// 同上：把按比例分配留出的余量补回，铺满气泡（对齐 PC table width:100%）
+		let left: number = budget - sum
+		for (let i = 0; i < n && left > 0; i++) { out[i] += 1; left -= 1 }
+		return out
+	}
+	return natural
+}
+
+/** 表格每列的固定宽度样式片段（行主序渲染的列宽唯一来源）。
+ *  列宽算死给到每一格（跨行必然等宽），flex-shrink:0 保证总宽超出时溢出给横向
+ *  scroll-view 滚动而不是把格压成竖排。纯函数：同一份 rows + avail 恒产出同一份
+ *  宽度，模板每帧重渲染无抖动。 */
+export function mdTableWidths(rows: MdTableRow[], avail: number = 0): string[] {
+	const px: number[] = mdTableFinalPx(rows, avail)
+	const out: string[] = []
+	for (let c = 0; c < px.length; c++) {
+		out.push('width:' + px[c].toString() + 'px;flex-shrink:0;')
+	}
+	return out
+}
+
+/** 表体显式宽度（= 各列最终宽度之和 + 表体左边框）。
+ *  【关键】横向 scroll-view 必须拿到一个【大于视窗】的子节点才有可滚动范围：
+ *  表体写死 width:100% 时子宽恒等于视窗宽 → scrollWidth == clientWidth → 永远滑不动，
+ *  右侧列被永久裁掉（用户报障「内容没显示全」的真因）。表体宽度必须与列宽同源算出。
+ *  【codereview 缺陷 ①】表体是 border-box（见 app-md-text __table），其 1px 左边框
+ *  落在内联 width 之内：这里必须把它加回，否则列宽之和会溢出表体 1px（末列右边缘
+ *  被裁 1px，撑满分支下恰好是「贴边被切」的观感）。 */
+export function mdTableBodyWidth(rows: MdTableRow[], avail: number = 0): string {
+	const px: number[] = mdTableFinalPx(rows, avail)
+	let total = MD_BODY_BORDER
+	for (let i = 0; i < px.length; i++) total += px[i]
+	return 'width:' + total.toString() + 'px;flex-shrink:0;'
 }
 
 /** 单元格是否「无任何标签的纯文本」（模板据此分流原生 text，避免整格起 rich-text）。

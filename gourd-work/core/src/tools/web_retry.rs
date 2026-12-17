@@ -27,7 +27,7 @@
 //!
 //! All delays are computed as pure values so they can be unit-tested without
 //! sleeping (Windows `tokio::time::sleep` granularity is ~15 ms, which makes
-//! elapsed-time assertions unreliable here — see `channels::runner::Backoff`).
+//! elapsed-time assertions unreliable here — see `tools::web_retry::backoff_delay`).
 
 use std::future::Future;
 use std::time::{Duration, Instant};

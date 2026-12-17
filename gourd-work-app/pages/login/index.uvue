@@ -9,7 +9,7 @@
 					</view>
 					<login-form :busy="busy" :hint="hint" :email-required="emailRequired" :code-cooldown="codeCooldown"
 						:code-sending="codeSending" :code-sent-once="codeSentOnce" @submit="onSubmit"
-						@send-code="onSendCode" @mode-change="onModeChange"></login-form>
+						@send-code="onSendCode" @mode-change="onModeChange" @open-legal="onOpenLegal"></login-form>
 				</view>
 			</view>
 		</scroll-view>
@@ -96,6 +96,7 @@
 
 	const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 	const HOME_PAGE = '/pages/home/index'
+	const LEGAL_PAGE = '/pages/legal/index'
 	/** 验证码冷却 60s：后台限流同 IP 30s 内 2 次，客户端更宽松（与桌面端一致） */
 	const CODE_COOLDOWN_SECS = 60
 
@@ -242,6 +243,13 @@
 	/** 临时入口：便于在登录页直接验证亮 / 暗两种样式 */
 	function toggleTheme(): void {
 		setThemeMode(isDark.value ? 'light' : 'dark')
+	}
+
+	/** 打开协议正文（用户服务协议 / 隐私政策）；正文由 pages/legal 按 doc 取后台配置。
+	 *  doc 一律 encodeURIComponent（与本仓其它带参跳转同一口径），即使当前取值只有
+	 *  'agreement' / 'privacy' 两个纯字母值，也不给将来加带分隔符的取值留注入面。 */
+	function onOpenLegal(doc: string): void {
+		uni.navigateTo({ url: LEGAL_PAGE + '?doc=' + encodeURIComponent(doc) })
 	}
 
 	onUnmounted((): void => {

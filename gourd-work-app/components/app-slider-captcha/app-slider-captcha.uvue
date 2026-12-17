@@ -5,9 +5,10 @@
 		confirm-button-color="var(--color-primary)" cancel-button-color="var(--color-text-secondary)"
 		:before-close="keepOpen" @update:show="onShowChange" @confirm="onRefresh" @cancel="onCancel">
 		<view class="captcha">
-			<view class="captcha__track" id="captchaTrack" @touchstart.stop="onTouchStart" @touchmove.stop="onTouchMove"
+			<view class="captcha__track" id="captchaTrack" :style="'height:' + trackHeight.toString() + 'px'"
+				@touchstart.stop="onTouchStart" @touchmove.stop="onTouchMove"
 				@touchend.stop="onTouchEnd" @touchcancel.stop="onTouchCancel">
-				<image class="captcha__master" :src="masterImage" mode="scaleToFill" :draggable="false" @load="onMasterLoad" />
+				<image class="captcha__master" :src="masterImage" mode="aspectFill" :draggable="false" @load="onMasterLoad" />
 				<image class="captcha__tile" :src="tileImage" mode="scaleToFill" :draggable="false" :style="tileStyle" />
 				<!-- 失败红条放在 working 遮罩【之后】且条件里不含 !working：load() 会在
 				     校验失败后同步置 working=true，旧条件 v-if="failed && !working" 让这条
@@ -75,9 +76,36 @@
 	const chTileW: Ref<number> = ref<number>(0)
 	const chTileH: Ref<number> = ref<number>(0)
 	const chWidth: Ref<number> = ref<number>(300)
+	const chHeight: Ref<number> = ref<number>(220)
 	// 显示：轨道实际宽度与缩放比；拖动状态（非响应式：只有 offsetX 变化需触发 tileStyle 重算）
 	const offsetX: Ref<number> = ref<number>(0)
 	const scale: Ref<number> = ref<number>(1)
+	/* 【根因修复·切片上下错位】背景图原为 scaleToFill 拉伸到「轨道实际尺寸」，而切片只按
+	   单一 scale（仅量轨道宽）定位。轨道高曾固定 205px，与宽缩放比必然不相等
+	   （scaleX≠scaleY），于是背景图自身被非等比拉伸，切片 top 用 scaleX 定位就产生
+	   tile_y×(scaleX−scaleY) 的垂直偏差：切片越靠下错位越大（底部约 11px），靠上时
+	   碰巧接近 —— 即「有时上下对不上」的移动端版本。web 端按 300×220 原图 1:1 渲染
+	   （scale≡1）所以没这问题。
+	   修复：轨道高改为按实际宽等比跟随（trackHeight = 宽 × 220/300），scale 仍取宽比；
+	   此时 scaleX==scaleY，背景图不再变形（轨道比例恒等于原图比例，aspectFill 等价于
+	   等比铺满），切片与背景同源对齐，垂直方向天然对上。 */
+	/* 初值按默认布局估（320px 弹层减内边距 ≈ 288px 宽 × 原图默认比例 220/300）；
+	   measure() 量到真实轨道宽后、以及主图 @load 拿到真实图片尺寸后都会再校正。 */
+	const trackHeight: Ref<number> = ref<number>(288 * 220 / 300)
+	/* 【codereview 修复】失败红条的最小可见时长（毫秒）。verify 失败回调里
+	   failed=true 与 load() 的 working=true 落在同一同步块，vapor 渲染只刷最终快照，
+	   「验证中」遮罩（DOM 在前红条在后）会立刻把红条盖住 —— 13-15 行注释声称修掉的
+	   「用户不知道刚才失败了」在这条路径上其实还在。红条先亮 failFlashMs 再换图，
+	   且这条提示链同样挂 loadRound 轮次守卫：弹层关闭 / 换一张时作废，不得迟到触发。 */
+	const FAIL_FLASH_MS: number = 900
+	let failFlashTimer: number = -1
+
+	function cancelFailFlash(): void {
+		if (failFlashTimer !== -1) {
+			clearTimeout(failFlashTimer)
+			failFlashTimer = -1
+		}
+	}
 	let dragging: boolean = false
 	let startX: number = 0
 	let startOffset: number = 0
@@ -123,6 +151,9 @@
 			/* 【codereview 修复】弹层关闭即作废在途 load() 回包：否则关闭后迟到的
 			   挑战会写图/置 working=false，并在下次拉起前留下脏状态。 */
 			loadRound++
+			/* 【codereview 三轮】失败红条的延迟换图链同样作废：弹层关闭后不得
+			   在后台再 load() 取新挑战（loadRound 守卫兜底，这里连定时器一并清）。 */
+			cancelFailFlash()
 			/* 【codereview 二轮】verify 在途回包同样要作废：关闭后迟到的成功包会
 			   emit('verified') 把过期 ticket 塞给调用方；迟到的失败包会 load() 让
 			   已关闭的弹层在后台取新挑战。用同一个 loadRound 当「交互代」守卫。 */
@@ -175,6 +206,9 @@
 
 	function load(): void {
 		working.value = true
+		/* 【codereview 三轮】进入新一轮：上一轮失败红条的延迟换图链作废
+		   （防「换一张」后红条链迟到再 load() 一次）。 */
+		cancelFailFlash()
 		/* 新一轮挑战：缩放比必须重新测量（轨道可能随上一轮弹层布局变化）。
 		   同时作废上一轮仍在排队的 measure() 链并清掉定时器。 */
 		loadRound++
@@ -200,6 +234,7 @@
 			chTileW.value = ch.tile_width
 			chTileH.value = ch.tile_height
 			chWidth.value = ch.width
+			chHeight.value = ch.height
 			/* 挑战先到、image 后挂时 rect 为 0：先试一次，同时挂 @load 兜底重测 */
 			measure()
 			working.value = false
@@ -214,9 +249,29 @@
 		})
 	}
 
+	/* 【codereview 三轮】事件参数类型用 UniImageLoadEvent —— 官方文档里该类型在
+	   uvue 各端（含 vapor）均为 UniImageLoadEvent；hello-uvue 示例里的 ImageLoadEvent
+	   只是示例局部命名，并非全局类型。 */
 	// 主图 load 完成 = 轨道一定已完成布局：这是比定时器更可靠的测量时机
-	function onMasterLoad(): void {
+	function onMasterLoad(e: UniImageLoadEvent): void {
+		/* 【codereview 三轮】实测背景图真实比例并纠偏 trackHeight。
+		   修复的几何前提是「轨道比例 == 原图比例」，但 ch.width/ch.height 只是服务端
+		   声明值，真实图片可能与之不符（数据异常）；此时 aspectFill 会在高差里静默
+		   居中裁剪，切片按声明比例定位就会错位 —— 正是本次要修的「上下对不上」。
+		   这里用 load 事件带回的真实尺寸把轨道高再校一次，几何口径始终与画面同源。
+		   【不】校验宽高比是否等于声明值：官方文档明确 app-android 默认开启图片
+		   缩放，load 事件返回的可能已是按组件尺寸缩放后的尺寸而非原图尺寸，比例
+		   比对不可靠；而 trackHeight 的用途只是「让容器比例跟随图片实际比例」，
+		   直接用真实 w/h 校正即可，无需比对。 */
 		if (!measured) measure()
+		const iw: number = e.detail.width
+		const ih: number = e.detail.height
+		if (iw > 0 && ih > 0) {
+			const el: UniElement | null = uni.getElementById('captchaTrack')
+			const rect: DOMRect | null = el != null ? el.getBoundingClientRect() : null
+			const tw: number = rect != null ? Number(rect.width) : 0
+			if (tw > 0) trackHeight.value = tw * ih / iw
+		}
 	}
 
 	// 量轨道实际宽度 → 缩放比（显示像素 / 原图像素）
@@ -231,6 +286,9 @@
 		const w: number = rect != null ? Number(rect.width) : 0
 		if (w > 0) {
 			scale.value = w / chWidth.value
+			// 轨道高按原图比例跟随实际宽：保证 scaleX==scaleY，背景图不被拉伸变形，
+			// 切片垂直方向与背景同源对齐（见 trackHeight 注释）。
+			trackHeight.value = w * chHeight.value / chWidth.value
 			measured = true
 			cancelMeasure()
 			return
@@ -307,12 +365,22 @@
 		}, (): void => {
 			/* 弹层已关闭：迟到失败包不得在后台 load() 取新挑战 */
 			if (vRound !== verifyRound) return
-			// 失败：挑战已被消费，换一张继续
+			// 失败：挑战已被消费，换一张继续。
+			/* 【codereview 修复】不能同步 load()：load() 第一行 working=true 与
+			   failed=true 同 tick 落地，渲染层只见最终快照，「验证中」遮罩会立刻盖住
+			   红条，用户看不到失败提示。先亮红条 FAIL_FLASH_MS 再换图；
+			   loadRound 在此捕获，关闭/换一张作废这条延迟链。 */
 			working.value = false
 			failed.value = true
 			settled = false
 			offsetX.value = 0
-			load()
+			const round: number = loadRound
+			cancelFailFlash()
+			failFlashTimer = setTimeout((): void => {
+				failFlashTimer = -1
+				if (round !== loadRound) return
+				load()
+			}, FAIL_FLASH_MS)
 		})
 	}
 
@@ -363,8 +431,10 @@
 	}
 
 	onUnmounted((): void => {
-		/* 卸载时作废仍在排队的 measure() 重试链（定时器回调不得打到已销毁的组件上） */
+		/* 卸载时作废仍在排队的 measure() 重试链与失败红条延迟换图链
+		   （定时器回调不得打到已销毁的组件上） */
 		cancelMeasure()
+		cancelFailFlash()
 	})
 </script>
 
@@ -374,11 +444,12 @@
 		padding: 4px 0;
 	}
 
-	/* 320px 弹层 - 两侧内边距 → 轨道约 280px，高按 300:220 等比 */
+	/* 320px 弹层 - 两侧内边距 → 轨道约 288px 宽；高度由内联 style 按原图比例
+	   （宽 × 220/300）动态绑定，见脚本 trackHeight 注释 —— 固定死高度会让
+	   scaleX≠scaleY，背景图被拉伸、切片垂直错位（「有时上下对不上」的根因）。 */
 	.captcha__track {
 		position: relative;
 		width: 100%;
-		height: 205px;
 		border-radius: 10px;
 		overflow: hidden;
 		background-color: var(--color-bg);

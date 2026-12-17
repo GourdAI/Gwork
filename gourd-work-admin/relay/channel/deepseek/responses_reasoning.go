@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/url"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -16,15 +14,16 @@ import (
 // FinalizeResponsesRequest normalizes the effective history and thinking mode
 // after channel parameter overrides, preserving unrelated raw JSON fields.
 func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
-	baseURL := "https://api.deepseek.com"
-	if info != nil && info.ChannelMeta != nil && info.ChannelBaseUrl != "" {
-		baseURL = info.ChannelBaseUrl
-	}
-	upstream, parseErr := url.Parse(baseURL)
-	official := parseErr == nil && upstream.Scheme == "https" &&
-		strings.EqualFold(upstream.Hostname(), "api.deepseek.com") &&
-		(upstream.Port() == "" || upstream.Port() == "443")
-	if !official || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	return FinalizeResponsesBody(info, body)
+}
+
+// FinalizeResponsesBody repairs a Responses wire body for DeepSeek's official
+// endpoint. It is keyed on the upstream host, not on the channel type: an
+// OpenAI-type channel pointed straight at https://api.deepseek.com never
+// reaches this package's Adaptor, yet DeepSeek's stateless Responses rules
+// apply to its body all the same.
+func FinalizeResponsesBody(info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+	if !isOfficialDeepSeekEndpoint(info) || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
 		return body, nil
 	}
 	input := []byte(gjson.GetBytes(body, "input").Raw)

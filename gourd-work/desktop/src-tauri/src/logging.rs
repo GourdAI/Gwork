@@ -37,7 +37,7 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// very log file (`grep 'api/gwork' ~/.gwork/logs/gwork-desktop.log`), and it
 /// was re-written on **every** reconnect, i.e. the file always held a token
 /// that was valid at that moment. Fixing the message at the source
-/// (`channels::transport::redact_url`) covers the known site; this filter is
+/// (`link_ws::redact_url`) covers the known site; this filter is
 /// the belt-and-braces for any future caller that logs a URL or header.
 const SENSITIVE_KEYS: [&str; 12] = [
     "token",

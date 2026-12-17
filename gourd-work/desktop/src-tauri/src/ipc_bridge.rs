@@ -220,6 +220,11 @@ const BRIDGE_JS: &str = r#"
     /* Native file picker (private-key browse etc.). A file is not a directory,
         so this cannot reuse pickDirectory. */
     pickFile: function () { return invoke('pick_file'); },
+    /* 在系统文件管理器里打开一个本机文件夹（侧栏项目「⋯」菜单的「打开文件夹」）。
+       入参是本地绝对路径；远端工作区不适用，调用方须先按 _scope 过滤。 */
+    openLocalFolder: function (path) {
+      return invoke('open_local_folder', { path: String(path || '') });
+    },
 
     /* 系统通知（任务收尾提醒）。fire-and-forget：通知失败只 warn，不影响任务流。
        文案由前端按 status + i18n 组好；这里只转交。 */

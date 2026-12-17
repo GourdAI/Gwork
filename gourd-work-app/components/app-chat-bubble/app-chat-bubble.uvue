@@ -48,7 +48,7 @@
 						 label 运行中「正在执行中」常规文字色（PC 恒二级灰，不 primary 高亮），
 						 耗时跟排在 label 后（PC labelText「正在执行中 · Ns」同款）。
 						 【缩进修复】label 不再自带 margin-left——盖子文本列必须与
-						 __compact-label / __row-label（前导件统一右缘 15px）同列，
+						 __compact-label（盖子文本列恒 13px = 箭头 7 + mr 6）同列，
 						 否则成员行比盖子左缩 7px（用户报障「下面的缩进都在上面的前面」）。 -->
 					<view class="app-chat-bubble__batch-main">
 						<text class="app-chat-bubble__batch-label">{{ batchLabel(seg.head!) }}</text>
@@ -58,7 +58,7 @@
 					 【不能靠 max-height 自然收缩】uni-app x 纵向 scroll-view 无确定高度时
 					 按默认高度布局，成员少时留一大段空白（用户实机报障真因），必须显式给高 -->
 				<!-- 【⑳ Qoder 层级 · 移动端】引导线+成员区包进 group 容器：1px 极淡竖线
-					 贴盖子箭头中列（left 7px），absolute top:0/bottom:0 自动随成员增减伸缩
+					 贴盖子箭头中列（left 3px），absolute top:0/bottom:0 自动随成员增减伸缩
 					 （UCSS 无 ::before/无 JS 量高，真 view 画线是唯一可靠路径）。
 					 scroll-view 高度仍由 windowStyle 显式给定，限高/贴底几何零改动。 -->
 				<view v-if="seg.windowed && seg.members.length > 0" class="app-chat-bubble__group">
@@ -74,7 +74,8 @@
 					<view :id="'tbcont-' + seg.key" class="app-chat-bubble__group-body">
 					<view v-for="item in seg.members" :key="item.id" :class="memberWrapClass(item)">
 						<app-interact-card v-if="item.interact.length > 0" :block="item"
-							@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"></app-interact-card>
+							@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
+							@input-keyboard="onInteractKeyboard"></app-interact-card>
 						<view v-else-if="item.args === 'fileChanges' || item.changes.length > 0" class="app-chat-bubble__changes">
 							<view class="app-chat-bubble__changes-head">
 								<text class="iconfont app-chat-bubble__changes-icon">&#xe69f;</text>
@@ -143,7 +144,8 @@
 					<view class="app-chat-bubble__group-body">
 						<view v-for="item in seg.members" :key="item.id" :class="memberWrapClass(item)">
 							<app-interact-card v-if="item.interact.length > 0" :block="item"
-								@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"></app-interact-card>
+								@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
+								@input-keyboard="onInteractKeyboard"></app-interact-card>
 							<view v-else-if="item.args === 'fileChanges' || item.changes.length > 0" class="app-chat-bubble__changes">
 								<view class="app-chat-bubble__changes-head">
 									<text class="iconfont app-chat-bubble__changes-icon">&#xe69f;</text>
@@ -199,7 +201,8 @@
 						 必须排在通用过程行分支之前——notice 帧原本走 else 只渲染一行摘要，
 						 卡片永远只是「等待在桌面客户端处理」，点不了任何按钮。 -->
 					<app-interact-card v-if="item.interact.length > 0" :block="item"
-						@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"></app-interact-card>
+						@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
+						@input-keyboard="onInteractKeyboard"></app-interact-card>
 					<!-- 文件变更卡：对齐桌面 .msg-run-changes-card——头部「已编辑 N 个文件 +x -y」，
 						 body 是 A/M/D 徽标 + 路径 + 增删统计的文件行（默认 3 行，超出折叠）。
 						 绝不 dump 内核 manifest 原文（status/runId/revision… 是协议字段不是给人看的） -->
@@ -237,7 +240,7 @@
 						<view v-if="item.kind !== 'text'" class="app-chat-bubble__row-head" @click.stop="onToggleRow(item)">
 							<image v-if="useSvg(item)" class="app-chat-bubble__row-svg" :src="svgIconOf(item)" mode="aspectFit"></image>
 							<!-- 字体图标钉进 13×13 定宽槽：字形实际宽随字体漂移，不定宽时
-								 同批行文本列参差（与 __row-svg 同槽位，右缘恒 15px） -->
+								 同批行文本列参差（与 __row-svg 同槽位，右缘恒 13px） -->
 							<view v-else class="app-chat-bubble__row-icon"><rice-icon :name="iconOf(item)" size="13px" color="var(--color-text-tertiary)" /></view>
 							<!-- 主区吃满剩余宽度（UCSS 不认 margin-left:auto）：label+args/preview 挤在中间，
 								 状态点钉在行尾固定槽位，不随内容长度漂移 -->
@@ -347,6 +350,10 @@
 		(e: 'approve', actionId: string, approved: boolean): void
 		(e: 'answer', actionId: string): void
 		(e: 'edit', actionId: string, index: number, patch: AskAnswer): void
+		/** 交互卡内输入框的键盘状态（state: focus | blur | height；height 单位 px），
+		 *  原样转发给 app-chat：卡片输入框已关掉系统整页顶起，键盘位移由宿主统一接管。
+		 *  inputId 是具体输入框的 DOM id（多题卡有多个输入框，宿主要靠它识别帧归属）。 */
+		(e: 'input-keyboard', actionId: string, inputId: string, state: string, height: number): void
 		(e: 'retry-history'): void
 	}>()
 
@@ -377,7 +384,7 @@
 	   「卡片 → 正文」，上一版只改 hook 的 sinkChangesBlocks 改错了层级。
 	   这里把卡片从过程区数据里摘出，改由尾部 changesBlocks 在最终正文之后、
 	   meta 之前常驻渲染（折叠态也常驻，与 PC KEEP_VISIBLE 白名单同口径），
-	   同时不再污染批次分段 / 限高滚动窗 / 26px 成员缩进。 */
+	   同时不再污染批次分段 / 限高滚动窗 / 16px 成员缩进。 */
 	/* 【报错轮变更卡不钉尾 · code review 补洞】PC fatal 轮（classifyChildren 命中
 	   .chunk-error → null）不做任何重排，变更卡按帧时序画在错误【上方】。移动端
 	   变更帧常在 error 之后迟到（run 级被动快照），若仍钉到尾部循环就画成
@@ -498,15 +505,15 @@
 		stopWaitTip()
 	})
 
-	/* 【⑳ Qoder 层级 · 移动端】批次成员整体右移一列（PC app.css ⑳ 26px 同口径）：
-	   盖子/摘要头保持第一列（前导件右缘 15px），成员 wrapper 加 margin-left 26px。
+	/* 【⑳ Qoder 层级 · 移动端】批次成员整体右移一列（2026-12-13 收紧为 16px）：
+	   盖子/摘要头保持第一列（前导件贴左缘），成员 wrapper 加 margin-left 16px。
 	   UCSS 不认 :not() 复合选择器，HITL/问答/已闭环交互卡的豁免在这里按数据判定
 	   （PC :not(.hitl-pending) 同语义）；agent 徽章是常驻段（head=null）天然不缩进。 */
 	function memberWrapClass(item: ChatBlock): string {
 		// 交互卡豁免（PC :not(.hitl-pending)）；text 正文段同样豁免——
 		// 正文不是工具行，与盖子/标头左对齐（2026-11-27 用户报障「正文不应该缩进」）。
 		// 【2026-11-28 用户拍板「压缩提示应在对应批次里」】compacted 已改判批次成员：
-		// 不再豁免 26px 缩进，与其余成员同列（层级归属靠缩进+引导线表达）
+		// 不再豁免 16px 缩进，与其余成员同列（层级归属靠缩进+引导线表达）
 		return item.interact.length === 0 && item.kind !== 'text' ? 'app-chat-bubble__member' : ''
 	}
 
@@ -552,8 +559,6 @@
 		head: ChatBlock | null
 		members: ChatBlock[]
 		windowed: boolean
-		/** 内容估算高度（未封顶）：windowStyle 取 min(est, WINDOW_MAX_PX) 作显式高度 */
-		estHeight: number
 	}
 
 	/* 【2026-11-27 用户报障「展开后大片空白」修复】旧估算「每 40 字符一行 18px」
@@ -562,11 +567,18 @@
 	   现在展开卡体走 utils/tool-detail.ts toolDetailHeight——与 app-tool-detail
 	   渲染几何同源（同一投影行集 + 每类行字号/行高/折行/内外边距），估算即渲染。 */
 
-	/** 卡体可用宽：窗宽 - 成员缩进 26（memberWrapClass）。窗宽未实测时按
-	 *  屏宽 - 消息行内距 36 兜底（窄屏消息列恒撑满）。 */
-	function detailAvailWidth(): number {
+	/** 气泡内容可用宽（无成员缩进）：交互卡 / 过程正文段等【不套 __member】的块用它。
+	 *  窗宽未实测时按屏宽 - 消息行内距 36 兜底（窄屏消息列恒撑满）。 */
+	function bubbleAvailWidth(): number {
 		const w: number = bubbleWidth > 0 ? bubbleWidth : uni.getWindowInfo().windowWidth - 36
-		return Math.max(120, w - 26)
+		return Math.max(120, w)
+	}
+
+	/** 卡体可用宽：窗宽 - 成员缩进 16（memberWrapClass，2026-12-13 由 26 收紧）。
+	 *  仅用于【套了 __member】的成员行（工具行/思考行/错误块/变更卡/压缩分隔线）；
+	 *  交互卡与过程正文段豁免缩进，走 bubbleAvailWidth()。 */
+	function detailAvailWidth(): number {
+		return Math.max(120, bubbleAvailWidth() - 16)
 	}
 
 	/** 行内文本折行数（13px 中文 ≈ 13px/字符、英文 ≈ 7px，统一按 8px 保守折算） */
@@ -575,12 +587,25 @@
 		return Math.max(1, Math.ceil(len / perLine))
 	}
 
-	/** 交互卡估算（app-interact-card.uvue 几何）：外距 8 + 内距 24 + 边框 2；
-	 *  question 每题 = 题面/详情 + 选项（19px 标签 + 17px 描述折行 + 18 内距 + 6 外距）
-	 *  + 输入框 40 + 题间距 12；按钮排 34；hitl = 命令体折行 + 内距 18 + 10 + 34；
-	 *  resolved = 回显折行。失败提示 +25。 */
+	/** 交互卡估算（app-interact-card.uvue 几何，2026-12-14 code review 按现渲染几何逐项校准）：
+	 *  外距 8 + 内距 24 + 边框 2；
+	 *  question 每题 = 题面(20+4) + 详情(19+8) + 选项（标签 19 折行 + 18 内距 + 6 外距；
+	 *  描述 17 折行 + 2 外距）+ 输入框 41（38 + mt2 + 边框2）+ 题间距 12；按钮排 34；
+	 *  hitl = 头部 27（18 徽标 + mb8）+ 命令体折行 + cmd 内距 18 + mb10 + 按钮排 34；
+	 *  已闭环审批记录（hitlDecision 非空）= 头部 27 + 工具名 24（18+6，按 bareTool 判定）
+	 *  + 命令体折行 + cmd 内距 18（--resolved 无 mb）；
+	 *  已闭环问答记录（resolvedItems 非空）= 头部 24（18+6）+ 每题：题面 20（18+2）
+	 *  + 答案行 20 + 说明 18 折行 + 补充 18 折行，题间 divided 17（mt8+pt8+虚线1）；
+	 *  resolved = 回显折行。失败提示 +25。
+	 *  【code review 修复 · 用卡自己的宽度】交互卡【不套 __member】（memberWrapClass 豁免），
+	 *  所以它的可用宽是整个气泡宽，不能像成员卡体那样减成员缩进。上一轮把 26 收紧成 16
+	 *  时这里没跟着区分，估算一直偏窄 16px（命令/题面折行多数估）。
+	 *  【code review 修复 · 低估裁卡】hitl/审批记录/问答记录的估算此前与渲染几何脱节
+	 *  （缺头部 mb8、输入框少 1px、问答记录整支漏估按 resolvedText 单行算）——估算恒低于
+	 *  实际渲染高度，限高窗按估算给高就会把卡片裁成半张（「卡片显示一半」）。估算宁缺毋滥
+	 *  的前提是「估 >= 实」，这里逐项对齐后由 measureContent 实测取 min 收紧虚高。 */
 	function interactHeight(item: ChatBlock): number {
-		const w: number = detailAvailWidth()
+		const w: number = bubbleAvailWidth()
 		let h: number = 34
 		if (item.interact === 'question') {
 			for (let i = 0; i < item.questions.length; i++) {
@@ -593,12 +618,33 @@
 					qh += wrapLines(o.label.length, w - 80) * 19 + 24
 					if (o.description.length > 0) qh += wrapLines(o.description.length, w - 80) * 17 + 2
 				}
-				qh += 40
+				qh += 41
 				h += qh
 			}
 			h += 34
 		} else if (item.interact === 'hitl') {
-			h += wrapLines(Math.max(item.command.length, 12), w - 44) * 20 + 28 + 34
+			h += 27 + wrapLines(Math.max(item.command.length, 12), w - 44) * 20 + 28 + 34
+		} else if (item.hitlDecision.length > 0) {
+			// 已闭环审批记录卡：头部 27（18 徽标 + mb8）+ 工具名行（18+6）+ 命令代码块（内距 18，无按钮排）
+			h += 27 + (item.bareTool.length > 0 ? 24 : 0) + wrapLines(Math.max(item.command.length, 12), w - 44) * 20 + 18
+		} else if (item.resolvedItems.length > 0) {
+			/* 【2026-12-14 code review 补洞】已闭环问答记录此前落入 resolvedText 分支，
+			   按单行回显估算——实际渲染是「头部 + 每题四段」的长列表，低估可达数百 px。
+			   折行宽度口径与待答选项一致（答案行前导 ✓ 占 19px，说明/补充全宽折行）。 */
+			h += 24
+			for (let i = 0; i < item.resolvedItems.length; i++) {
+				const rec = item.resolvedItems[i]
+				let rh: number = 0
+				if (rec.header.length > 0) rh += wrapLines(rec.header.length, w - 24) * 18 + 2
+				rh += wrapLines(Math.max(rec.title.length, 1), w - 43) * 20
+				if (!rec.skipped) {
+					if (rec.desc.length > 0) rh += wrapLines(rec.desc.length, w - 24) * 18
+					if (rec.supplement.length > 0) rh += wrapLines(rec.supplement.length + 14, w - 24) * 18
+				}
+				// 题间分隔（divided）：mt8 + pt8 + 虚线 1
+				if (i > 0) rh += 17
+				h += rh
+			}
 		} else {
 			h += wrapLines(Math.max(item.resolvedText.length, 8), w - 24) * 19
 		}
@@ -617,8 +663,10 @@
 		if (item.kind === 'error') return wrapLines(item.body.length, detailAvailWidth() - 22) * 19 + 24
 		let h: number = 29
 		if (item.kind === 'text') {
-			/* 过程正文段恒渲染 markdown：正文 14px/22px 行高，按 8px/字符保守折行 */
-			if (item.body.length > 0) h += wrapLines(Math.min(item.body.length, 2400), detailAvailWidth()) * 22 + 8
+			/* 过程正文段恒渲染 markdown：正文 14px/22px 行高，按 8px/字符保守折行。
+			   【code review 修复】正文段与交互卡同属 memberWrapClass 豁免（不缩进），
+			   必须用气泡全宽，不能减成员缩进（否则折行数多估一档）。 */
+			if (item.body.length > 0) h += wrapLines(Math.min(item.body.length, 2400), bubbleAvailWidth()) * 22 + 8
 			return h
 		}
 		/* 展开卡体：v-if 同条件 rowOpen && body 非空（bash 空输出 no_output 特例
@@ -643,8 +691,17 @@
 	   实测偏小也不放大（宁可差半行由 +2 容差兜底，也不回弹空白）。 */
 	const winContentHeights: Ref<Map<string, number>> = ref<Map<string, number>>(new Map<string, number>())
 
+	/* 【2026-12-14 用户报障「卡片显示一半」真因修复 · estHeight 落段缓存已删】
+	   旧实现把估算写进 BubbleSegment.estHeight 缓存：① windowStyle 在响应式 computed
+	   重算【之后】才跑，读到的可能是旧成员集的旧估算；② watch(windowSig) 触发重测时
+	   windowStyle 因段对象未变而不重跑 → 显式窗高停在旧值，卡内容已换/已长高却被
+	   旧窗高裁成「显示一半」；③ 折叠不清该缓存，残留估算跨折叠复用。
+	   现在：估算在 windowStyle 内【按当前 members 实时求和】——members 变化即重渲染
+	   即重估，无缓存可污染；实测表 winContentHeights 保留（取 min 收紧防估算虚高），
+	   其失效仍由 onToggleBatch 折叠清理保证。 */
 	function windowStyle(seg: BubbleSegment): string {
-		let est: number = seg.estHeight + 2
+		let est: number = 2
+		seg.members.forEach((item: ChatBlock): void => { est += memberHeight(item) })
 		const measured: number | undefined = winContentHeights.value.get(seg.key)
 		if (measured != null && measured! > 0 && measured! + 2 < est) est = measured! + 2
 		const h: number = Math.min(est, WINDOW_MAX_PX)
@@ -663,7 +720,7 @@
 		const byBatch: Map<string, BubbleSegment> = new Map<string, BubbleSegment>()
 		visibleBlocks.value.forEach((item: ChatBlock): void => {
 			if (item.kind === 'batch') {
-				const seg: BubbleSegment = { key: item.id, head: item, members: [], windowed: false, estHeight: 0 } as BubbleSegment
+				const seg: BubbleSegment = { key: item.id, head: item, members: [], windowed: false } as BubbleSegment
 				out.push(seg)
 				byBatch.set(item.id, seg)
 				return
@@ -676,7 +733,7 @@
 			   收卡后的成员，hook 侧已保证两段不同 batchId。防御：即便 batchId 失配
 			   （历史旧数据），锚点判定也先于批次归属，不会再被吞进任一批次。 */
 			if (item.interact.length > 0) {
-				out.push({ key: item.id, head: null, members: [item], windowed: false, estHeight: 0 } as BubbleSegment)
+				out.push({ key: item.id, head: null, members: [item], windowed: false } as BubbleSegment)
 				return
 			}
 			/* 【2026-12-08 用户拍板】后台任务面板已迁到「···」菜单弹层，气泡内不再有 bgtask 段：
@@ -686,7 +743,7 @@
 				owner!.members.push(item)
 				return
 			}
-			out.push({ key: item.id, head: null, members: [item], windowed: false, estHeight: 0 } as BubbleSegment)
+			out.push({ key: item.id, head: null, members: [item], windowed: false } as BubbleSegment)
 		})
 		out.forEach((seg: BubbleSegment): void => {
 			/* 【阈值口径】按估算高度而非行数：3 个长 body 成员也能超 232px。
@@ -695,7 +752,7 @@
 			if (seg.head == null || seg.head!.batchCollapsed) { seg.windowed = false; return }
 			let est: number = 0
 			seg.members.forEach((item: ChatBlock): void => { est += memberHeight(item) })
-			seg.estHeight = est
+			// 估算只用于 windowed 判定，不再回写缓存（缓存即裁卡真因，见 windowStyle 注释）
 			// 空成员批次不建窗：group 容器/引导线只包真实成员（⑳ 层级），
 			// 也避免 2px 空 scroll-view 白占一条缝
 			seg.windowed = seg.members.length > 0 && (est > WINDOW_MAX_PX || seg.members.length >= WINDOW_MIN_ROWS)
@@ -784,7 +841,13 @@
 		const measured: number | undefined = winHeights.get(key)
 		if (measured != null) return measured!
 		const seg: BubbleSegment | undefined = segments.value.find((s: BubbleSegment): boolean => s.key === key)
-		if (seg != null) return Math.min(seg!.estHeight + 2, WINDOW_MAX_PX)
+		if (seg != null) {
+			let est: number = 2
+			seg.members.forEach((item: ChatBlock): void => { est += memberHeight(item) })
+			const measured: number | undefined = winContentHeights.value.get(key)
+			if (measured != null && measured! > 0 && measured! + 2 < est) est = measured! + 2
+			return Math.min(est, WINDOW_MAX_PX)
+		}
 		return WINDOW_MAX_PX
 	}
 	function measureWindow(key: string): void {
@@ -820,7 +883,13 @@
 	}
 
 	/* 内容签名：段内成员数 + 各行 body/preview 长度。任何可见高度变化都触发
-	   贴底跟随（新步骤到达 / 工具结果长高）；用户上滑（pinned=false）时不动。 */
+	   贴底跟随（新步骤到达 / 工具结果长高）；用户上滑（pinned=false）时不动。
+	   【code review 修复 · 交互卡内容计入签名】交互卡内容变化此前完全不在签名里：
+	   多题问答逐题作答推进、已答记录（resolvedItems）填充、审批记录卡（hitlDecision）
+	   回填都会让卡长高，但签名不变 → watch 不触发 → measureContent 不重测 →
+	   显式窗高停在旧值 → 限高窗把长高的卡裁成半张（「卡片显示一半」的另一条触发路径）。
+	   这里把 interact 卡的题面/选项/入参/记录字段全部计入（交互卡无折叠态，整卡高度
+	   都在渲染，不存在虚高问题）。 */
 	const windowSig: ComputedRef<string> = computed<string>((): string => {
 		const parts: string[] = []
 		segments.value.forEach((seg: BubbleSegment): void => {
@@ -834,6 +903,19 @@
 				// 只看 body 会漏掉「diff 流式长高」的跟随触发
 				if (item.rowOpen) w += item.diffRaw.length + item.oldRaw.length + item.newRaw.length + item.commandRaw.length + item.todosRaw.length
 				w += item.preview.length + item.args.length + (item.changesOpen ? 1000 : 0)
+				if (item.interact.length > 0) {
+					w += item.questions.length + item.command.length + item.hitlDecision.length
+					for (let i = 0; i < item.questions.length; i++) {
+						w += item.questions[i].header.length + item.questions[i].detail.length
+						for (let j = 0; j < item.questions[i].options.length; j++) {
+							w += item.questions[i].options[j].label.length + item.questions[i].options[j].description.length
+						}
+					}
+					for (let i = 0; i < item.resolvedItems.length; i++) {
+						const rec = item.resolvedItems[i]
+						w += rec.header.length + rec.title.length + rec.desc.length + rec.supplement.length
+					}
+				}
 			})
 			parts.push(seg.key + ':' + w.toString())
 		})
@@ -1021,6 +1103,11 @@
 		emit('edit', actionId, index, patch)
 	}
 
+	/** 交互卡输入框键盘状态：原样透传给 app-chat（气泡不做任何几何处理） */
+	function onInteractKeyboard(actionId: string, inputId: string, state: string, height: number): void {
+		emit('input-keyboard', actionId, inputId, state, height)
+	}
+
 	/** 附件缩略图点击：系统大图预览（同张消息内全部图一起预览，可滑动切换）。
 	 *  必须用 props.message——script setup 无裸 message 标识符（codereview P1）。 */
 	function onPreviewAttach(url: string): void {
@@ -1175,11 +1262,11 @@
 			align-self: stretch;
 		}
 
-		/* 引导线：贴盖子箭头中列（盖子 padding-left 2 + ml 2 + 箭头半宽 3 ≈ 7px），
+		/* 引导线：贴盖子箭头中列（前导件归零后 = 箭头半宽 3.5 ≈ 3px），
 		   1px 极淡（PC --border-color + opacity .6 同口径，用 border-light 变量等效）。 */
 		&__group-guide {
 			position: absolute;
-			left: 7px;
+			left: 3px;
 			top: 0;
 			bottom: 0;
 			width: 1px;
@@ -1192,11 +1279,15 @@
 			align-self: stretch;
 		}
 
-		/* 成员整体右移一列：26px = 盖子箭头列宽（PC ⑳ padding-left 26px 同口径）。
+		/* 成员整体右移一列。【2026-12-13 用户报障「竖线与工具/思考缩进间距太大」】
+		   旧 26px（PC ⑳ 盒子列照搬）在手机窄屏上：线 x7 → 图标 x26（空 18px）、
+		   文字 x46，层级间距过散。收紧为 16px（线同步移到 x3）：线 x3 → 图标 x16
+		   （13px 呼吸）、文字 x36，仍保留「盖子 0 / 线 3 / 图标 16 / 文字 36」四级阶梯。
 		   margin 写在 wrapper 上而非行头 padding：行内前导件/文本列几何零改动，
-		   限高窗估算高度（memberHeight）也不受影响。交互卡豁免见 memberWrapClass。 */
+		   限高窗估算高度（memberHeight）不受影响；卡体可用宽同步见 detailAvailWidth。
+		   交互卡豁免见 memberWrapClass。 */
 		&__member {
-			margin-left: 26px;
+			margin-left: 16px;
 		}
 
 		/* 桌面端 .turn-compact-toggle：透明底、无边框、13px/1.6 单行摘要 */
@@ -1208,7 +1299,8 @@
 			margin-bottom: 6px;
 			padding-top: 4px;
 			padding-bottom: 4px;
-			padding-left: 2px;
+			/* 箭头贴正文左缘（2026-12-13 对齐修复）：左内距归零 */
+			padding-left: 0;
 			padding-right: 2px;
 		}
 
@@ -1219,7 +1311,10 @@
 			width: 7px;
 			height: 7px;
 			margin-right: 6px;
-			margin-left: 2px;
+			/* 【2026-12-13 用户报障「折叠箭头好像有缩进」】ml 2 + 行 pl 2 = 4px 左偏，
+			   箭头比正文左缘右缩一截。前导件统一归零（本 ml + compact/batch/row-head
+			   的 padding-left），箭头左缘即正文左缘（x=0），运行态/历史态同路径同修。 */
+			margin-left: 0;
 			flex-shrink: 0;
 			border-right-width: 1.5px;
 			border-right-style: solid;
@@ -1237,10 +1332,15 @@
 				transform: rotate(45deg);
 			}
 
-			/* 批次盖子用小一号箭头，与 13px 标签更协调 */
+			/* 批次盖子用小一号箭头，与 13px 标签更协调。
+			   【code review 修复 · 前导件右缘必须恒 13px】小箭头宽 6 + base 的 mr 6 = 12px，
+			   而摘要头箭头是 7 + 6 = 13px——上一轮把行 padding-left 归零后，盖子 label
+			   比摘要头 label 仍左偏 1px（注释与回归锁都声称「盖子文本列恒 13px」，实际不是）。
+			   这里把 mr 补到 7px，让两种前导件的文本列右缘真的一致（6+7 = 7+6 = 13px）。 */
 			&--sm {
 				width: 6px;
 				height: 6px;
+				margin-right: 7px;
 			}
 		}
 
@@ -1300,14 +1400,16 @@
 			border-width: 0;
 		}
 
-		/* 过程行：严格对齐 PC「无竖条 / 无圆角 / 透明底 / 紧凑单行」契约 */
+		/* 过程行：严格对齐 PC「无竖条 / 无圆角 / 透明底 / 紧凑单行」契约。
+		   【2026-12-13 对齐修复】padding-left 归零：盖子箭头/成员图标贴所属列左缘，
+		   箭头列与正文左对齐；行内文本列 = 前导件右缘（盖子 13px / 成员 20px）。 */
 		&__batch,
 		&__row-head {
 			flex-direction: row;
 			align-items: center;
 			padding-top: 4px;
 			padding-bottom: 4px;
-			padding-left: 2px;
+			padding-left: 0;
 			padding-right: 2px;
 			min-height: 22px;
 		}
@@ -1340,7 +1442,7 @@
 
 		/* PC .tool-batch-label：11.5px 常规字重二级灰（手机 ×1.17 ≈ 13px），
 		   运行中不 primary 高亮（PC 恒二级灰）；耗时跟排在 label 内，单行截断。
-		   【缩进修复】文本列与 __compact-label / __row-label 同列（前导件右缘恒 15px）：
+		   【缩进修复】文本列与 __compact-label 同列（盖子前导件右缘恒 13px）：
 		   字号/字重/行高补齐共享规则拆分后的缺口，且不得再加 margin-left。 */
 		&__batch-label {
 			font-size: 13px;
@@ -1423,7 +1525,7 @@
 			flex-shrink: 0;
 		}
 
-		/* 字体图标定宽槽：与 __row-svg 同 13×13，保证行文本列右缘恒 15px 不随字形漂移 */
+		/* 字体图标定宽槽：与 __row-svg 同 13×13，保证行文本列右缘恒 13px 不随字形漂移 */
 		&__row-icon {
 			width: 13px;
 			height: 13px;
@@ -1517,7 +1619,7 @@
 
 		/* 过程正文段容器：markdown 渲染态（app-md-text 自带字号/行距/主题变量）。
 		   【正文对齐 · 2026-11-27 用户报障「正文不应该缩进，应和折叠标头对齐」】
-		   旧 margin-left:20px 叠加成员 wrapper 26px，过程正文比盖子缩进 46px。
+		   旧 margin-left:20px 叠加成员 wrapper 缩进，过程正文比盖子缩进一大截。
 		   正文段不是工具行，不参与「成员右移一列」：margin-left 归零，wrapper
 		   对 text 块同步豁免 __member（memberWrapClass），与盖子/标头左对齐。 */
 		&__process-md {

@@ -5,14 +5,24 @@
 	import { gworkRestore, gworkRefresh, gworkSessionSnapshot } from '@/utils/gwork-auth.ts'
 	import { refreshUserFromAccount } from '@/hooks/useUser'
 	import { refreshAssistantIdentity } from '@/hooks/useAssistantIdentity'
-	import { setAppForeground } from '@/utils/task-notify.ts'
+	import { setAppForeground } from '@/utils/app-foreground.ts'
 
 	onLaunch(() => {
 		console.log('App Launch')
+		// 【冷启动排查】此前这里没有 success/fail 回调：字体加载失败/超时完全静默，
+		// 冷启动卡在启动图时无法判断是不是这一句拖住的。加上回调与耗时日志，
+		// 真机 logcat 直接可读（成功也会打一行，便于与「卡启动图」时间戳对照）。
+		const fontAt: number = Date.now()
 		uni.loadFontFace({
             global: true,
             family: 'iconfont',
-            source: "url('/static/iconfont/iconfont.ttf')"
+            source: "url('/static/iconfont/iconfont.ttf')",
+            success: (_res: any): void => {
+                console.log('[boot] loadFontFace ok ' + (Date.now() - fontAt).toString() + 'ms')
+            },
+            fail: (err: any): void => {
+                console.error('[boot] loadFontFace failed ' + (Date.now() - fontAt).toString() + 'ms', err)
+            }
         })
 		// 主题必须在首帧前恢复，否则会先按默认亮色渲染再跳变
 		initTheme()

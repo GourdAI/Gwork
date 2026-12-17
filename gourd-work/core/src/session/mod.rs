@@ -1693,17 +1693,71 @@ pub struct SessionPage {
     pub has_more: bool,
 }
 
-/// 【2026-12-08】把一条 ASSISTANT 行的 `metadata.toolTrace` 渲染成注入历史的文本。
+/// 【2026-12-13】引擎工具记录的标题行。
 ///
-/// 返回 None 的三种情况（全部退化为改动前的逐字行为）：
+/// 这个字符串是**注入侧与剥离侧的契约锚点**：注入端（轮次边界注记）用它开头，
+/// 剥离端（[`strip_engine_tool_trace`]）用它定位整块并删除。
+pub const ENGINE_TOOL_TRACE_MARKER: &str = "【上一轮实际执行的工具记录】";
+
+/// 【2026-12-13】剥离侧的判据短语——刻意不含【】，这样模型把标题写成
+/// `**【上一轮实际执行的工具记录】**`、`上一轮实际执行的工具记录：` 等各种变体也能命中。
+const ENGINE_TOOL_TRACE_PHRASE: &str = "上一轮实际执行的工具记录";
+
+/// 【2026-12-13】把「引擎工具记录」整块从**模型输出/落盘正文**里剥掉。
+///
+/// WHY 必须有这一层（用户报障「有时回答最后会输出这种的，不需要输出这种」）：
+/// 2026-12-08 的假完成修复把 `metadata.toolTrace` 渲染成一段「【上一轮实际执行的
+/// 工具记录】…」**直接粘在 ASSISTANT 正文尾巴上**再进历史。模型读到的就是「我自己
+/// 上一轮的回复长这样」——纯粹的 in-context 格式模仿，于是它在下一轮回复末尾照样
+/// 吐一段同款记录（实锤：`.gwork/sessions/work-mxndpzjc`、`work-mxg17j9h`、
+/// `work-mxesgqwk` 的 ASSISTANT 行正文里都有这段，work-mxg17j9h 里出现 4 次）。
+/// 更糟的是它会**落盘**：落盘后的正文又成了下一轮的被注入对象，于是越滚越多。
+///
+/// 注入点已迁到 user 角色的引擎注记（见 `server/mod.rs::turn_boundary_note`），
+/// 这一层是防复发的兜底：模型偶尔仍会仿写时，正文与落盘里一律不留痕迹。
+///
+/// 保守规则：只删「标题行 + 紧跟的 `- ` 列表行 / 空轨迹说明行」，块外的正文原样保留
+/// （模型可能在块后面又写了几句真话，不能整段砍掉）。没有该短语时逐字节零改动。
+pub fn strip_engine_tool_trace(text: &str) -> String {
+    if !text.contains(ENGINE_TOOL_TRACE_PHRASE) {
+        return text.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.contains(ENGINE_TOOL_TRACE_PHRASE) {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            // 列表项（`- bash（成功）：…`）与空轨迹说明（`（本轮未执行任何工具…）`）
+            // 属于同一块；块在第一条别的正文行处结束。
+            if t.starts_with("- ") || t.starts_with("（本轮未执行任何工具") {
+                continue;
+            }
+            skipping = false;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim_end().to_string()
+}
+
+/// 【2026-12-08】把一条 ASSISTANT 行的 `metadata.toolTrace` 渲染成**引擎注记**文本。
+///
+/// 返回 None 的两种情况（都退化为改动前的逐字行为）：
 /// 1. 非 ASSISTANT 行；
-/// 2. 老会话——该字段在改动前不存在；
-/// 3. 轨迹为空数组（本轮一个工具都没调）——**这恰恰是最该让模型知道的事实**，
-///    所以空数组也要渲染成一句明确的「本轮未执行任何工具」，不能静默丢弃。
+/// 2. 老会话——该字段在改动前不存在。
+///
+/// 空数组**不是** None：它表示「上一轮一个工具都没跑」，恰恰是最该让模型知道的事实，
+/// 所以渲染成一句明确的「本轮未执行任何工具」，不能静默丢弃。
 ///
 /// 文案刻意写成**事实陈述**而非指令：模型需要的只是「上一轮到底跑没跑工具」这个
 /// 客观记录，指令性内容（必须重新验证）由轮次边界注入统一负责（见
 /// `server/mod.rs` 的 `turn_boundary_note`）。
+///
+/// 【2026-12-13】这段文字**只允许出现在 user 角色的引擎注记里**，绝不能再拼回
+/// ASSISTANT 正文——那正是模型照着仿写「上一轮实际执行的工具记录」的示范源。
 fn tool_trace_summary(m: &StoredMessage) -> Option<String> {
     if m.role != "ASSISTANT" {
         return None;
@@ -1732,9 +1786,31 @@ fn tool_trace_summary(m: &StoredMessage) -> Option<String> {
         lines.join("\n")
     };
     Some(format!(
-        "【上一轮实际执行的工具记录】以下是本条回复生成时真实调用过的工具及其结果摘要，\
-         供你判断上面的结论是否有据：\n{body}"
+        "{ENGINE_TOOL_TRACE_MARKER}以下是上一轮（本条回复生成时）真实调用过的工具及其结果摘要，\
+         供你判断上面的结论是否有据：\n{body}\n\
+         （本段是内核自动附加的历史注记，不是你写过的文字：不得在你的回复里复述标题、\
+         引用这份列表或仿写这种记录格式。）"
     ))
+}
+
+/// 【2026-12 DeepSeek】把落盘的 `metadata.reasoningContent` 还原成消息上的
+/// `reasoning_content`。
+///
+/// WHY 必须还原：官方 thinking mode 规定，带 tools 的请求要把**所有先前轮次**的
+/// `reasoning_content` 完整回传，缺一条就 400（`The reasoning_content in the
+/// thinking mode must be passed back to the API`）。而跨轮历史是本函数重建的——
+/// 若这里恒为 `None`，用户直接配官方 API 时**第二句话**就会 400，与用不用中转无关。
+///
+/// 老会话没有该字段 → `None` → wire 上逐字节零变化。非 ASSISTANT 行也恒为 `None`：
+/// 思维链只可能由 assistant 产出，user/system 行带它只会被严格网关判未知字段。
+fn stored_reasoning(m: &StoredMessage) -> Option<String> {
+    if m.role != "ASSISTANT" {
+        return None;
+    }
+    let raw = m.metadata.as_ref()?.get("reasoningContent")?.as_str()?;
+    // 空串按「没有」处理：写入侧已经跳过空值，这里再兜一次，保证任何来源的
+    // 空值都不会变成一个 `reasoning_content: ""` 字段发出去。
+    (!raw.is_empty()).then(|| raw.to_string())
 }
 
 /// 【2026-12-08】注入历史的工具轨迹最多列几条。
@@ -2228,14 +2304,23 @@ impl SessionStore {
 
     /// Convert stored messages to LLM ChatMessages (for feeding into ReAct).
     ///
-    /// 【2026-12-08】每条 ASSISTANT 行现在会附带 `metadata.toolTrace` —— 该轮**实际
-    /// 执行过**的工具轨迹（工具名 / 是否成功 / 结果摘要）。这是跨轮唯一留存的工具
-    /// 证据：本函数把 `tool_calls` 与 `Role::Tool` 全部丢弃（见下），若不再补这一段，
-    /// 新一轮模型看到的历史就只剩「用户问了什么 + 助手答了什么」，结构上等于声明
-    /// 「这件事已经做完了」——用户报障的「多轮之后零工具却宣称完成、还编造
-    /// `298/298 PASS`」正是这么来的。
+    /// 【2026-12-08】每条 ASSISTANT 行带 `metadata.toolTrace` —— 该轮**实际执行过**的
+    /// 工具轨迹（工具名 / 是否成功 / 结果摘要）。这是跨轮唯一留存的工具证据：本函数把
+    /// `tool_calls` 与 `Role::Tool` 全部丢弃（见下），若不再补这段事实，新一轮模型看到
+    /// 的历史就只剩「用户问了什么 + 助手答了什么」，结构上等于声明「这件事已经做完
+    /// 了」——用户报障的「多轮之后零工具却宣称完成、还编造 `298/298 PASS`」正是这么
+    /// 来的。
     ///
-    /// 老会话没有该字段 → `tool_trace_summary` 返回 None → 行为与改动前逐字一致。
+    /// 【2026-12-13】但这段轨迹**绝不能再拼回 ASSISTANT 正文**（旧实现就是
+    /// `format!("{body}\n\n{trace}")`）。拼回正文后模型读到的是「我自己上一轮的回复
+    /// 长这样」，于是照着在回复末尾派发一段同款「上一轮实际执行的工具记录」——
+    /// 用户报障「有时最后会输出这种的，不需要输出这种」。现在由
+    /// [`SessionStore::last_tool_trace`] 交给轮次边界的 **user 角色引擎注记**承载
+    /// （`server/mod.rs::turn_boundary_note`），assistant 正文保持纯模型输出。
+    ///
+    /// 同时把老会话（已被污染落盘）正文里的记录块剥掉：否则那份落盘正文既会被模型
+    /// 继续仿写，又会被下一轮的注入再加一次（实锤 `.gwork/sessions/work-mxg17j9h`
+    /// 单条会话里出现 4 次）。
     pub fn to_chat_messages(&self, id: &str, window: usize) -> Vec<ChatMessage> {
         let stored = self.load_messages(id);
         let start = stored.len().saturating_sub(window);
@@ -2253,25 +2338,46 @@ impl SessionStore {
                 // gateways (400 prefill) and pollutes the model's view of the
                 // conversation. Same rule as Java PendingNoticeFilter.
                 if m.is_pending_notice() { return None; }
-                let body = m.body();
-                if body.is_empty() { return None; }
-                // 【2026-12-08】把工具轨迹接回正文尾部。刻意用「说明性文字 + 列表」
-                // 而不是重建 tool_calls/tool_result 消息对：后者会引入 provider
-                // 配对校验、悬挂 tool_call 400、以及与压缩器配对逻辑的三重耦合，
-                // 而我们需要的只是「让模型知道上一轮真的跑过工具」这一个事实。
-                let with_trace = match tool_trace_summary(m) {
-                    Some(trace) => format!("{body}\n\n{trace}"),
-                    None => body.to_string(),
+                // 【2026-12-13】历史重放同样剥离引擎记录块（用户行不改：只有模型输出
+                // 才可能被污染，而 user 行的引擎注记是内核自己写的、本就要给模型看）。
+                let body = if role == Role::Assistant {
+                    strip_engine_tool_trace(m.body())
+                } else {
+                    m.body().to_string()
                 };
+                if body.is_empty() { return None; }
                 Some(ChatMessage {
                     role,
-                    content: Some(crate::llm::MessageContent::Text(with_trace)),
+                    content: Some(crate::llm::MessageContent::Text(body)),
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    reasoning_content: stored_reasoning(m),
                 })
             })
             .collect()
+    }
+
+    /// 【2026-12-13】历史窗口里**上一条真实回复**的工具记录，渲染成可直接塞进 user
+    /// 角色引擎注记的文本（见 [`tool_trace_summary`]）。
+    ///
+    /// 语义要精确到「上一轮」而不是「窗口里最近一条带轨迹的行」：
+    /// - 只认窗口内**最后一条非占位 ASSISTANT 行**（`is_pending_notice` 的挂起占位行
+    ///   在 `to_chat_messages` 里本就被丢弃，模型看不见它们）；
+    /// - 该行没有 `toolTrace`（老会话 / 短于该特性的历史）→ `None`，绝不回退去拿更早
+    ///   某轮的数据冒充「上一轮」。谎报比不给更坏：注记会被模型当成本轮事实的依据。
+    ///
+    /// 为什么只取一条：轮次边界注记要回答的问题只有一个——「上一轮到底跑没跑工具」。
+    /// 把 30 条历史里的每条轨迹都塞进同一条注记，等于把整个上下文窗口再抄一遍（每条
+    /// 都带结果摘要），token 成本与噪声都不可接受。
+    pub fn last_tool_trace(&self, id: &str, window: usize) -> Option<String> {
+        let stored = self.load_messages(id);
+        let start = stored.len().saturating_sub(window);
+        let last_reply = stored[start..]
+            .iter()
+            .rev()
+            .find(|m| m.role == "ASSISTANT" && !m.is_pending_notice())?;
+        tool_trace_summary(last_reply)
     }
 
     /// Delete a session.
@@ -2835,6 +2941,10 @@ impl ToolUsageStats {
             self.memory.record(tool);
             return;
         }
+        // `skillsearch` / `skillrefresh` / `skilllist` stay in the match even
+        // though no such tool exists any more: usage rows are replayed from
+        // historical sessions, and dropping the names would lose the recorded
+        // call facts for those older runs.
         if matches!(tool, "skillread" | "skillsearch" | "skillrefresh" | "skilllist") {
             let skill = args
                 .and_then(|a| {
@@ -3002,6 +3112,15 @@ pub struct SessionContext {
     ///   `ToolGate::mcp_servers`.
     #[serde(rename = "mcpServers", default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<String>>,
+    /// 电脑控制（Computer Use）在本会话是否打开——输入框下方那个开关。
+    ///
+    /// **默认关闭**（`None` 与 `Some(false)` 等价）：它能点用户的屏幕、敲用户的
+    /// 键盘，爆炸半径是整台机器而不是工作区，所以必须由用户显式打开。
+    ///
+    /// 与 `mcp_servers` 同样的持久化理由：开关状态必须活过内核重启，否则用户
+    /// 重启后看到开关是灭的、而会话还带着上次的能力——或者反过来。
+    #[serde(rename = "computerUse", default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<bool>,
 }
 
 /// Serialises `context.json` read-modify-write across the whole process.
@@ -3387,6 +3506,139 @@ mod tests {
             "createdAt": 1_700_000_000_001_i64
         })
         .to_string()
+    }
+
+    /// 带 `metadata.toolTrace` 的 ASSISTANT 行（2026-12-08 起的落盘形态）。
+    fn assistant_line_with_trace(text: &str, trace: serde_json::Value) -> String {
+        serde_json::json!({
+            "role": "ASSISTANT",
+            "text": text,
+            "content": text,
+            "createdAt": 1_700_000_000_001_i64,
+            "metadata": { "toolTrace": trace }
+        })
+        .to_string()
+    }
+
+    // ── 2026-12-13：引擎工具记录不再进 ASSISTANT 正文 ──────────────────────
+
+    /// 模型仿写出来的「【上一轮实际执行的工具记录】…」必须整块剥掉，正文原样保留。
+    ///
+    /// 实锤样本取自 `.gwork/sessions/work-mxndpzjc` 的 ASSISTANT 行。
+    #[test]
+    fn strip_engine_tool_trace_removes_the_echoed_record_only() {
+        let echoed = "正文末句。\n\n【上一轮实际执行的工具记录】以下是本条回复生成时真实调用过的工具及其\
+                     结果摘要，供你判断上面的结论是否有据：\n- bash（成功）：gourdwork.com [exit code: 0]\n\
+                     - websearch（成功）：Gwork 官网\n- ……另有 3 次工具调用未列出";
+        assert_eq!(
+            strip_engine_tool_trace(echoed),
+            "正文末句。",
+            "整块记录（含标题与列表）必须消失，正文原样保留"
+        );
+        // 变体：markdown 加粗标题 / 块后还有正文 —— 只删块，块后的正文要留下。
+        let variant = "**上一轮实际执行的工具记录**：\n- bash（成功）：x\n收尾一句话。";
+        assert_eq!(strip_engine_tool_trace(variant), "收尾一句话。");
+        // 空轨迹说明行同理。
+        let empty_trace = "已修复。\n\n上一轮实际执行的工具记录：\n（本轮未执行任何工具——上面的结论没有\
+                           任何工具输出作为依据）";
+        assert_eq!(strip_engine_tool_trace(empty_trace), "已修复。");
+        // 没有该短语时逐字节零改动（老会话与正常回答不受影响）。
+        let clean = "普通回答，结尾一句。\n- 一个不属于任何记录的列表项";
+        assert_eq!(strip_engine_tool_trace(clean), clean);
+    }
+
+    /// 历史重建（`to_chat_messages`）不得再把 `metadata.toolTrace` 拼进 ASSISTANT 正文
+    /// —— 那正是模型照着仿写的样板来源；同时老会话里已被污染的正文要被剥干净。
+    #[test]
+    fn to_chat_messages_keeps_the_trace_out_of_the_assistant_body() {
+        let s = Scratch::new("trace-not-in-body");
+        let store = SessionStore::with_base(s.0.clone());
+        s.session(
+            "work-trace",
+            &[
+                &user_line("帮我查一下 gourdwork.com"),
+                &assistant_line_with_trace(
+                    "查完了。",
+                    serde_json::json!([{ "tool": "bash", "ok": true, "summary": "nslookup … [exit code: 0]" }]),
+                ),
+                // 老会话：记录已被模型仿写进正文（work-mxg17j9h 的形态）。
+                &assistant_line(
+                    "已核对。\n\n【上一轮实际执行的工具记录】以下是本条回复生成时真实调用过的工具及其\
+                     结果摘要，供你判断上面的结论是否有据：\n- bash（成功）：ls",
+                ),
+            ],
+        );
+
+        let hist = store.to_chat_messages("work-trace", 10);
+        let bodies: Vec<String> = hist.iter().map(|m| m.content_text()).collect();
+        assert!(
+            !bodies.iter().any(|b| b.contains("上一轮实际执行的工具记录")),
+            "ASSISTANT 正文里不能再出现引擎记录块: {bodies:?}"
+        );
+        assert!(
+            !bodies.iter().any(|b| b.contains("nslookup")),
+            "toolTrace 不得再被拼进正文: {bodies:?}"
+        );
+        assert_eq!(bodies[1], "查完了。");
+        assert_eq!(bodies[2], "已核对。");
+
+        // 记录改由 `last_tool_trace` 取（轮次边界把 user 角色引擎注记拼在它里面）。
+        s.session(
+            "work-note",
+            &[
+                &user_line("帮我查一下 gourdwork.com"),
+                &assistant_line_with_trace(
+                    "查完了。",
+                    serde_json::json!([{ "tool": "bash", "ok": true, "summary": "nslookup … [exit code: 0]" }]),
+                ),
+            ],
+        );
+        let note = store
+            .last_tool_trace("work-note", 10)
+            .expect("上一轮带 toolTrace 的 ASSISTANT 行必须能渲染出注记");
+        assert!(note.starts_with(ENGINE_TOOL_TRACE_MARKER), "{note}");
+        assert!(note.contains("nslookup"), "轨迹内容要保留给模型看: {note}");
+        assert!(
+            note.contains("不得在你的回复里复述"),
+            "注记自身要带「这不是你写的」约束: {note}"
+        );
+        // 上一条回复没有 toolTrace（老会话 / 无该字段的落盘行）→ None，绝不回退去拿
+        // 更早某轮的轨迹冒充「上一轮」；调用方按改动前行为逐字退化。
+        assert!(
+            store.last_tool_trace("work-trace", 10).is_none(),
+            "work-trace 的最后一条回复没有 toolTrace，不得拿上一轮的冒充"
+        );
+        s.session("work-legacy", &[&user_line("hi"), &assistant_line("hello")]);
+        assert!(store.last_tool_trace("work-legacy", 10).is_none());
+
+        // 「上一轮」的判据与模型看到的历史**同一口径**：挂起占位行（is_pending_notice）
+        // 在 `to_chat_messages` 里本就被丢弃、模型看不见，所以它后面的「上一轮」就是
+        // 占位行之前那条真实回复——轨迹必须跟着一起命中它。
+        // 反过来（见上方 work-trace）：最后一条回复若没有 toolTrace，就只能给 None，
+        // 不能回退去拿更早某轮的数据冒充「上一轮」。
+        s.session(
+            "work-suspended",
+            &[
+                &user_line("帮我改代码"),
+                &assistant_line_with_trace(
+                    "第一轮改完了。",
+                    serde_json::json!([{ "tool": "bash", "ok": true, "summary": "cargo test" }]),
+                ),
+                &user_line("那就接着跑"),
+                &serde_json::json!({
+                    "role": "ASSISTANT",
+                    "text": "等待用户回答",
+                    "content": "等待用户回答",
+                    "createdAt": 1_700_000_000_002_i64,
+                    "metadata": { "_pendingNotice": 1 }
+                })
+                .to_string(),
+            ],
+        );
+        let note = store
+            .last_tool_trace("work-suspended", 10)
+            .expect("占位行前的最后一条真实回复仍应被采纳");
+        assert!(note.contains("cargo test"), "{note}");
     }
 
     /// Regression guard for the doubled-path bug: `read_title_in` is handed the

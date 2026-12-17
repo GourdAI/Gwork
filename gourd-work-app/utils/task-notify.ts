@@ -19,20 +19,15 @@
  */
 import { i18n } from '@/locale/i18n.ts'
 import { onTaskFinished, offTaskFinished, TaskFinishedFrame } from '@/utils/gwork-link.ts'
+import { isAppForeground } from '@/utils/app-foreground.ts'
 // #ifdef APP
 import { isNotifyEnabled, requestNotifyPermission, showNotify, NotifyPermission, NotifyShowOptions, NotifyError } from '@/uni_modules/gwork-notify'
 // #endif
 
-/** App 前台态：App.uvue 的 onAppShow / onAppHide 写入。Web 端无此生命周期，恒 true。 */
-let appForeground: boolean = true
 /** 去重：同一 (sessionId, runId, status) 只算一次（两通道各送达一次的防御），保留最近 32 条 */
 const seenKeys: Set<string> = new Set<string>()
 const seenOrder: string[] = []
 let handlerInstalled: ((frame: TaskFinishedFrame) => void) | null = null
-
-export function setAppForeground(foreground: boolean): void {
-	appForeground = foreground
-}
 
 function t(key: string): string {
 	const v = i18n.global.t(key)
@@ -114,7 +109,7 @@ export function installTaskNotify(readActiveId: () => string): void {
 	if (handlerInstalled != null) return
 	const handler = (frame: TaskFinishedFrame): void => {
 		const activeId = readActiveId()
-		if (!shouldNotify(frame, appForeground, activeId)) return
+		if (!shouldNotify(frame, isAppForeground(), activeId)) return
 		// #ifdef APP
 		deliver(frame)
 		// #endif

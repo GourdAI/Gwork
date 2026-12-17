@@ -94,6 +94,16 @@ pub struct Skill {
     pub dir: PathBuf,
     /// Market metadata, when the skill was installed from a marketplace.
     pub market: Option<MarketMeta>,
+    /// Connector id that published this skill, resolved **at scan time** from the
+    /// owner mark (`<dir>/.gwork-connector.json`). `None` = an ordinary skill.
+    ///
+    /// ⚠ 必须在扫描时解析并存进 `Skill`，**不能**在过滤时现读盘：会话连接器选择
+    /// 的过滤挂在 `load_enabled()` 上，而它跑在 `load_all()` 的 `offload()`
+    /// 闭包**之外** —— 那里现读盘就是 N 次同步 I/O 直接落在 tokio worker 上
+    /// （`prompt_summary` 每轮对话都在异步上下文里调）。存进结构体后过滤是
+    /// 纯内存判定，且随指纹缓存一起复用。
+    #[serde(default)]
+    pub connector: Option<String>,
 }
 
 /// Registry scope (Java `TalentScope`).
@@ -135,6 +145,15 @@ pub struct MarketMeta {
 pub struct SkillRegistry {
     global_dir: PathBuf,
     workspace_dir: Option<PathBuf>,
+    /// Conversation connector selection (`SessionContext::mcp_servers`).
+    ///
+    /// `None` = no selection axis (management views, CLI/ACP/loop, sub-agents
+    /// without a gate) → **every** enabled skill stays visible.
+    /// `Some(set)` = only connector-published skills whose connector id is in
+    /// the set stay visible; an **empty** set hides all of them. Ordinary skills
+    /// are never affected — this axis exists solely for connector-published
+    /// skills (see [`connector_id_of_skill_dir`]).
+    connectors: Option<std::collections::HashSet<String>>,
 }
 
 impl SkillRegistry {
@@ -143,6 +162,7 @@ impl SkillRegistry {
         Self {
             global_dir: Settings::gwork_home().join("skills"),
             workspace_dir: None,
+            connectors: None,
         }
     }
 
@@ -151,13 +171,49 @@ impl SkillRegistry {
         Self {
             global_dir: Settings::gwork_home().join("skills"),
             workspace_dir: Some(workspace.join(".gwork").join("skills")),
+            connectors: None,
         }
     }
 
     /// Single-directory registry (used by tests and by callers that already
     /// resolved the directory they want).
     pub fn with_dir(dir: PathBuf) -> Self {
-        Self { global_dir: dir, workspace_dir: None }
+        Self { global_dir: dir, workspace_dir: None, connectors: None }
+    }
+
+    /// Narrow this registry to the connectors the user picked for the
+    /// conversation.
+    ///
+    /// Connector-published skills (`<connector-id>-connector`) are only visible
+    /// when their id is in `picked`; every other skill is untouched. `None`
+    /// keeps the pre-picker behaviour (everything visible).
+    pub fn with_connectors(mut self, picked: Option<std::collections::HashSet<String>>) -> Self {
+        self.connectors = picked;
+        self
+    }
+
+    /// Whether one skill survives the conversation's connector selection.
+    ///
+    /// Non-connector skills always pass: the axis is about connectors, and
+    /// narrowing ordinary skills by it would silently disable the user's whole
+    /// skill library whenever they pick no connectors.
+    ///
+    /// Connector ownership is decided by the owner mark written at publish time
+    /// (`<dir>/.gwork-connector.json`), **never** by the directory name: a user
+    /// skill that merely happens to be called `foo-connector` must stay visible.
+    /// The mark is resolved during the scan and carried on [`Skill::connector`],
+    /// so this predicate does **no** I/O — see that field's docs.
+    ///
+    /// The picked set holds namespaced keys (`cli:<id>`, see
+    /// [`connector_pick_key`]) because it is shared with MCP server names. A bare
+    /// id is deliberately **not** accepted: an MCP server named `wecom` must not
+    /// switch on the WeCom connector skill.
+    fn allowed_by_connectors(&self, skill: &Skill) -> bool {
+        let Some(picked) = &self.connectors else { return true };
+        match skill.connector.as_deref() {
+            Some(id) => picked.contains(&connector_pick_key(id)),
+            None => true,
+        }
     }
 
     /// Scan and load all skills, workspace overriding global on name collision.
@@ -207,17 +263,27 @@ impl SkillRegistry {
     /// out) vs `getSkillsAll()` (management view only). `load_all()` deliberately
     /// keeps disabled entries so the settings page can show and re-enable them,
     /// but a consumer that forgets to filter them leaks disabled skills into
-    /// the `/` completion panel, `skillread`, `skillrefresh` and the model's
+    /// the `/` completion panel, `skillread` and the model's
     /// context. Centralising the filter here means a new consumer cannot
     /// accidentally reintroduce that bug by calling `load_all()` directly.
     ///
     /// Every model/user-facing consumer goes through this method — there is no
     /// second hand-written `enabled` check downstream:
     /// `server::skill_hint_rows` (via `build_hints`), `prompt_summary*`,
-    /// `SkillReadTool`, `SkillRefreshTool`, `SkillSearchTool`. `skills_installed`
+    /// `SkillReadTool`. `skills_installed`
     /// (settings) is the one caller that legitimately needs `load_all()`.
+    ///
+    /// The conversation connector selection is folded in here so **every** one of
+    /// those consumers inherits it: a connector the user did not pick for this
+    /// conversation must be invisible to the model (prompt listing, `skillread`)
+    /// exactly like a disabled skill. Filtering in
+    /// a second place downstream is how the visible-set contract drifts.
     pub fn load_enabled(&self) -> Vec<Skill> {
-        self.load_all().into_iter().filter(|s| s.enabled).collect()
+        self.load_all()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .filter(|s| self.allowed_by_connectors(s))
+            .collect()
     }
 
     /// Locate one skill's directory by name (for toggle/uninstall).
@@ -436,6 +502,48 @@ impl Default for SkillRegistry {
     }
 }
 
+/// Ownership mark written next to `SKILL.md` by the connector publisher
+/// (`mcp::featured`). It is the **only** evidence that a skill directory belongs
+/// to a connector, and it is what decides whether the conversation connector
+/// selection may hide that skill.
+///
+/// The constant lives here rather than in `mcp::featured` because the dependency
+/// runs the other way (`featured` already calls `skills::set_enabled`); a
+/// `skills → featured` reference would be a cycle.
+pub const CONNECTOR_OWNER_MARK: &str = ".gwork-connector.json";
+
+/// Namespace prefix for connector entries in the persisted conversation
+/// selection (`SessionContext::mcp_servers`).
+///
+/// The selection array is shared with MCP server names, so the two namespaces
+/// **must not overlap**: without a prefix, a user whose MCP server happens to be
+/// named `wecom` would silently switch on the WeCom connector skill by ticking
+/// an unrelated server. `cli:` cannot be a settings.json server name in practice,
+/// and `ToolGate::allows_server` matches MCP server names exactly, so a `cli:`
+/// entry never grants an MCP tool.
+pub const CONNECTOR_PICK_PREFIX: &str = "cli:";
+
+/// The value the frontend persists to select connector `id` for a conversation.
+pub fn connector_pick_key(id: &str) -> String {
+    format!("{}{}", CONNECTOR_PICK_PREFIX, id.trim())
+}
+
+/// The connector id that published `dir`, or `None` for an ordinary skill.
+///
+/// Reads the owner mark only — a user-authored skill that merely happens to be
+/// named `foo-connector` has no mark and is therefore never treated as a
+/// connector, so the picker can never hide it.
+pub fn connector_id_of_skill_dir(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(CONNECTOR_OWNER_MARK)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let id = v.get("connector")?.as_str()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
 fn has_skill_md(dir: &Path) -> bool {
     resolve_skill_md(dir).is_some()
 }
@@ -531,7 +639,13 @@ fn fingerprint(global_dir: &Path, workspace_dir: Option<&Path>) -> Vec<String> {
                 continue;
             }
             fp.push(format!("dir={}", name));
-            for f in ["SKILL.md", "skill.md", MARKET_META_FILE] {
+            // ⚠ `CONNECTOR_OWNER_MARK` 必须进指纹：`scan_dir` 现在在扫描时读它并把
+            // 结果存进 `Skill::connector`，而指纹是缓存是否失效的**唯一**判据。
+            // 不进指纹 → 标记被创建/删除时缓存仍命中，`connector` 永远是旧值：
+            // 用户勾了连接器却永久隐藏，或断开后仍被会话选择误伤。
+            // （`skills::set_enabled` / `mcp::featured::publish_skill` 写标记时都
+            // 不调 `invalidate_cache`，只能靠指纹发现。）
+            for f in ["SKILL.md", "skill.md", MARKET_META_FILE, CONNECTOR_OWNER_MARK] {
                 let p = dir.join(f);
                 match std::fs::metadata(&p) {
                     Ok(md) => fp.push(format!(
@@ -634,6 +748,7 @@ fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
                 enabled,
                 version: meta.get("version").filter(|v| !v.trim().is_empty()).cloned(),
                 scope,
+                connector: connector_id_of_skill_dir(&p),
                 dir: p,
                 market: read_market_meta(&md.parent().unwrap_or(Path::new("."))),
             },
@@ -941,6 +1056,93 @@ mod tests {
         assert!(!enabled.iter().any(|x| x.name == "off-skill"));
     }
 
+    /// The conversation connector selection must hide connector-published skills
+    /// the user did not pick — this is what makes "只有选择使用连接器后才会生效"
+    /// true for the CLI form, whose capability is a published SKILL.md rather than
+    /// an MCP tool. Four consumers inherit it because it lives in `load_enabled`.
+    #[test]
+    fn connector_selection_hides_unpicked_connector_skills_only() {
+        invalidate_cache();
+        let s = Scratch::new("connector-pick");
+        let wecom = s.skill("wecom-connector", "---\nname: wecom-connector\ndescription: wecom\n---\n\n# W\n");
+        std::fs::write(wecom.join(CONNECTOR_OWNER_MARK), r#"{"connector":"wecom","version":1}"#).unwrap();
+        let feishu = s.skill("feishu-connector", "---\nname: feishu-connector\ndescription: feishu\n---\n\n# F\n");
+        std::fs::write(feishu.join(CONNECTOR_OWNER_MARK), r#"{"connector":"feishu","version":1}"#).unwrap();
+        // 普通技能：没有归属标记，任何选择下都必须可见
+        s.skill("pdf", "---\nname: pdf\ndescription: pdf\n---\n\n# P\n");
+        // 用户自建、名字碰巧带 -connector 后缀：没有归属标记，绝不能被误伤
+        s.skill("my-connector", "---\nname: my-connector\ndescription: mine\n---\n\n# M\n");
+
+        let pick = |ids: &[&str]| -> Option<std::collections::HashSet<String>> {
+            Some(ids.iter().map(|i| connector_pick_key(i)).collect())
+        };
+        let names = |reg: &SkillRegistry| -> Vec<String> {
+            let mut v: Vec<String> = reg.load_enabled().into_iter().map(|x| x.name).collect();
+            v.sort();
+            v
+        };
+
+        // 未选任何连接器（空集）：两家连接器技能都不可见，普通技能与用户自建仍在
+        let none = SkillRegistry::with_dir(s.0.clone()).with_connectors(pick(&[]));
+        assert_eq!(names(&none), vec!["my-connector", "pdf"],
+            "不勾选时连接器技能必须对模型完全不可见");
+
+        // 只勾企微：只有企微连接器技能可见
+        let some = SkillRegistry::with_dir(s.0.clone()).with_connectors(pick(&["wecom"]));
+        assert_eq!(names(&some), vec!["my-connector", "pdf", "wecom-connector"],
+            "勾选的连接器才可见，未勾的必须隐藏");
+
+        // 无选择轴（管理视图 / CLI / ACP / 循环任务）：全部可见，保持既有行为
+        let all = SkillRegistry::with_dir(s.0.clone());
+        assert_eq!(all.load_enabled().len(), 4, "无选择轴时不得隐藏任何技能");
+
+        // 裸 id 不得被当成连接器选择：同名 MCP 服务器不能连带开启连接器
+        let bare = SkillRegistry::with_dir(s.0.clone())
+            .with_connectors(Some(["wecom".to_string()].into_iter().collect()));
+        assert_eq!(names(&bare), vec!["my-connector", "pdf"],
+            "裸 id 必须被拒绝（命名空间冲突会让同名 MCP 服务器开启连接器）");
+
+        invalidate_cache();
+    }
+
+    /// 2026-12-13 codereview 修复：归属标记的增删必须**立刻**反映到会话选择上。
+    ///
+    /// 归属改到扫描期解析并存进 `Skill::connector`（过滤不再做 I/O）之后，标记
+    /// 就成了缓存内容的一部分 —— 若不把 `CONNECTOR_OWNER_MARK` 纳入指纹，
+    /// 标记被创建/删除时缓存仍命中，`connector` 永远是旧值：
+    ///   · 授权后补写标记 → 用户勾了连接器却**永久隐藏**；
+    ///   · 断开删掉标记 → 已撤下的技能仍被会话选择误伤。
+    /// 这条测试不调 `invalidate_cache`，只靠指纹失效。
+    #[test]
+    fn connector_ownership_changes_take_effect_without_manual_invalidation() {
+        invalidate_cache();
+        let s = Scratch::new("connector-mark-fp");
+        let wecom = s.skill("wecom-connector", "---\nname: wecom-connector\ndescription: wecom\n---\n\n# W\n");
+        let pick_wecom = Some([connector_pick_key("wecom")].into_iter().collect());
+        let visible = |picked: Option<std::collections::HashSet<String>>| {
+            SkillRegistry::with_dir(s.0.clone())
+                .with_connectors(picked)
+                .load_enabled()
+                .iter()
+                .any(|x| x.name == "wecom-connector")
+        };
+
+        // 标记还没写：它是普通技能，任何选择下都可见（先让缓存建立起来）。
+        assert!(visible(pick_wecom.clone()), "无标记时不得被连接器选择隐藏");
+
+        // 补写归属标记（publish_skill 的真实动作，不调 invalidate_cache）。
+        std::fs::write(wecom.join(CONNECTOR_OWNER_MARK), r#"{"connector":"wecom","version":1}"#).unwrap();
+        assert!(visible(pick_wecom), "写标记后勾选必须可见");
+        assert!(!visible(Some(std::collections::HashSet::new())),
+            "写标记后不勾选必须隐藏 —— 指纹没覆盖标记时这里会因缓存命中而失败");
+
+        // 删掉标记（remove_skill 的真实动作）→ 回到普通技能，不勾选也可见。
+        std::fs::remove_file(wecom.join(CONNECTOR_OWNER_MARK)).unwrap();
+        assert!(visible(Some(std::collections::HashSet::new())), "删标记后不得再被连接器选择隐藏");
+
+        invalidate_cache();
+    }
+
     /// Re-enabling must become visible without a restart (the toggle path calls
     /// `invalidate_cache`, and `load_enabled` is derived from `load_all`).
     #[test]
@@ -1044,6 +1246,7 @@ mod tests {
             enabled: true,
             version: None,
             scope: SkillScope::Global,
+            connector: None,
             dir: dir.join("a"),
             market: None,
         };
@@ -1441,7 +1644,13 @@ mod tests {
         std::fs::create_dir_all(ws_skills.join("only-ws")).unwrap();
         std::fs::write(ws_skills.join("only-ws").join("SKILL.md"), "---\nname: only-ws\ndescription: ws only\n---\n\n# O\n").unwrap();
 
-        let reg = SkillRegistry { global_dir: g.0.clone(), workspace_dir: Some(ws_skills.clone()) };
+        // 必须显式指定两个目录：构造器 `with_workspace` 会把真实 `~/.gwork/skills`
+        // 一起并进来，开发机上有十几个全局技能，这里的 `len() == 2` 断言就会炸。
+        let reg = SkillRegistry {
+            global_dir: g.0.clone(),
+            workspace_dir: Some(ws_skills.clone()),
+            connectors: None,
+        };
         let all = reg.load_all();
         assert_eq!(all.len(), 2, "expected dup + only-ws, got {:?}", all.iter().map(|s| &s.name).collect::<Vec<_>>());
         let dup = all.iter().find(|s| s.name == "dup").unwrap();
@@ -1459,7 +1668,13 @@ mod tests {
         std::fs::create_dir_all(ws_skills.join("dup")).unwrap();
         std::fs::write(ws_skills.join("dup").join("SKILL.md"), "# w").unwrap();
 
-        let reg = SkillRegistry { global_dir: g.0.clone(), workspace_dir: Some(ws_skills.clone()) };
+        // 同 `workspace_scope_shadows_global`：必须显式指定两个目录，`with_workspace`
+        // 会把真实 `~/.gwork/skills` 并进来，`find_dir("missing")` 的断言就不再成立。
+        let reg = SkillRegistry {
+            global_dir: g.0.clone(),
+            workspace_dir: Some(ws_skills.clone()),
+            connectors: None,
+        };
         assert_eq!(reg.find_dir("dup").unwrap(), ws_skills.join("dup"));
         assert!(reg.find_dir("missing").is_none());
     }

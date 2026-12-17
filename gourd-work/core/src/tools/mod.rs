@@ -5,7 +5,7 @@
 
 pub mod agent;
 pub mod builtin;
-pub mod code;
+pub mod computer;
 pub mod filestate;
 pub mod output;
 pub mod registry;

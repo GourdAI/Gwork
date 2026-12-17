@@ -1,11 +1,7 @@
 <template>
 	<view class="mine" :class="themeClass">
 		<view class="mine__nav">
-			<view class="mine__back" @click="onBack">
-				<rice-icon name="arrow-left" size="20px" color="var(--color-text-secondary)"></rice-icon>
-			</view>
 			<text class="mine__nav-title">{{ t('mine.title') }}</text>
-			<view class="mine__nav-spacer"></view>
 		</view>
 
 		<scroll-view class="mine__scroll" direction="vertical" :show-scrollbar="false">
@@ -38,10 +34,6 @@
 					<view class="mine-row mine-row--btn mine-row--divided" @click="langSheetVisible = true">
 						<text class="mine-row__label">{{ t('mine.language') }}</text>
 						<text class="mine-row__value">{{ langLabel }}</text>
-						<rice-icon name="arrow-right" size="13px" color="var(--color-text-tertiary)"></rice-icon>
-					</view>
-					<view class="mine-row mine-row--btn mine-row--divided" @click="notifyVisible = true">
-						<text class="mine-row__label">{{ t('mine.notify') }}</text>
 						<rice-icon name="arrow-right" size="13px" color="var(--color-text-tertiary)"></rice-icon>
 					</view>
 					<view class="mine-row mine-row--btn mine-row--divided" @click="aboutVisible = true">
@@ -95,32 +87,31 @@
 
 		<about-sheet :visible="aboutVisible" @close="aboutVisible = false"></about-sheet>
 
-		<mine-message-dialog :visible="notifyVisible" :title="t('mine.notifyTitle')"
-			:message="t('mine.notifyDesc')" :confirm-text="t('mine.notifyGo')" :show-cancel="true"
-			@close="notifyVisible = false" @confirm="onNotifyGo"></mine-message-dialog>
+		<app-tab-bar active="mine" @select="onTabSelect"></app-tab-bar>
 	</view>
 </template>
 
 <script setup lang="ts">
 	import { computed, ref } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
-	import { onResize, onShow } from '@dcloudio/uni-app'
+	import { onBackPress, onResize, onShow } from '@dcloudio/uni-app'
 	import { i18n } from '@/locale/i18n.ts'
 	import { useTheme } from '@/hooks/useTheme'
 	import type { ThemeMode } from '@/hooks/useTheme'
-	import { refreshViewport, formColumn } from '@/hooks/useViewport'
+	import { refreshViewport, formColumn, switchTabPage, guardTabSignedIn, resetTabGuard } from '@/hooks/useViewport'
 	import { useLocale } from '@/hooks/useLocale'
 	import type { Locale } from '@/hooks/useLocale'
 	import { useUser, resetUser } from '@/hooks/useUser'
-	import { gworkLogout } from '@/utils/gwork-auth.ts'
+	import { gworkLogout, gworkSignedIn } from '@/utils/gwork-auth.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
 	import AboutSheet from './components/about-sheet.uvue'
-	import MineMessageDialog from './components/mine-message-dialog.uvue'
+	import AppTabBar from '@/components/app-tab-bar/app-tab-bar.uvue'
 
-	const VERSION: string = '1.0.0'
+	// 版本号取原生运行时 versionName（manifest），避免手写常量与实际包版本漂移；
+	// H5 预览无 plus 全局，回退占位值（check-uvue 不处理条件编译，故用运行时判断而非 #ifdef）
+	const VERSION: string = (typeof plus !== 'undefined') ? plus.runtime.version : '0.0.0'
 	const LOGIN_PAGE: string = '/pages/login/index'
 	const ACCOUNT_PAGE: string = '/pages/account-settings/index'
-	const HOME_PAGE: string = '/pages/home/index'
 
 	type ThemeOption = { value: ThemeMode; label: string; desc: string; icon: string | null; glyph: string | null }
 	/** 语言名是固定原名（中文 / English / Deutsch…），不随当前语言翻译，故不走 locale；顺序与桌面端一致 */
@@ -150,9 +141,13 @@
 
 	const { themeClass, currentMode, setThemeMode } = useTheme()
 
-	// APP 端旋转/分屏只有页面级 onResize；onShow 兜底后台期间的旋转
+	// APP 端旋转/分屏只有页面级 onResize；onShow 兜底后台期间的旋转。
+	// 未登录守卫与 home 同口径：token 过期/登出残留 reLaunch 到本 tab 时一律回登录页
 	onResize((_e: OnResizeOptions): void => { refreshViewport() })
-	onShow((): void => { refreshViewport() })
+	onShow((): void => {
+		refreshViewport()
+		guardTabSignedIn(gworkSignedIn().value)
+	})
 
 	// 宽屏内容列限宽居中：设置行不再横向拉满整块平板屏（32 = content 左右 padding 16×2）
 	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))
@@ -162,7 +157,6 @@
 	const themeSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const langSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const aboutVisible: Ref<boolean> = ref<boolean>(false)
-	const notifyVisible: Ref<boolean> = ref<boolean>(false)
 
 	const themeLabel: ComputedRef<string> = computed<string>((): string => {
 		if (currentMode.value === 'light') return t('theme.light')
@@ -188,12 +182,19 @@
 		return i18n.global.t(key, values)
 	}
 
-	function onBack(): void {
-		uni.navigateBack({
-			fail: () => {
-				uni.reLaunch({ url: HOME_PAGE })
-			}
-		})
+	// 返回键：优先让页内弹层（外观/语言/关于）消化，否则退出应用
+	// （mine 是底栏根级 tab 页，reLaunch 进入后栈里只有本页，navigateBack 必失败；
+	//   「回任务页」由底栏页签承担，返回键不再劫持去 reLaunch home——那会销毁
+	//   本页且与登录守卫/返回退出语义打架）
+	onBackPress((): boolean => {
+		if (themeSheetVisible.value) { themeSheetVisible.value = false; return true }
+		if (langSheetVisible.value) { langSheetVisible.value = false; return true }
+		if (aboutVisible.value) { aboutVisible.value = false; return true }
+		return false
+	})
+
+	function onTabSelect(key: string): void {
+		switchTabPage(key)
 	}
 
 	function goAccount(): void {
@@ -210,18 +211,17 @@
 		langSheetVisible.value = false
 	}
 
-	function onNotifyGo(): void {
-		notifyVisible.value = false
-		// TODO 接入系统通知设置跳转（APP 端打开系统设置需原生插件）
-	}
-
 	function onLogout(): void {
-		// 服务端撤销会话 + 清本地凭据；网络失败也会清本地（gworkLogout 内部保证）
+		// 服务端撤销会话 + 清本地凭据；网络失败也会清本地（gworkLogout 内部保证）。
+		// 先复位 tab 守卫再 reLaunch：本页是守卫拦截点之一，复位后登录失败
+		// 留在登录页、再切 tab 的链路才能重新受守卫保护
 		gworkLogout().then((): void => {
 			resetUser()
+			resetTabGuard()
 			uni.reLaunch({ url: LOGIN_PAGE })
 		}, (): void => {
 			resetUser()
+			resetTabGuard()
 			uni.reLaunch({ url: LOGIN_PAGE })
 		})
 	}
@@ -231,7 +231,7 @@
 	.mine {
 		flex: 1;
 		flex-direction: column;
-		/* H5 下 --status-bar-height 为 0，APP 下取系统状态栏高度 */
+		/* H5 下 --status-bar-height 为 0，APP 下取系统状态栏高度；底部安全区由根节点让出（底栏组件不再重复让，避免双让） */
 		padding-top: var(--status-bar-height);
 		padding-bottom: env(safe-area-inset-bottom);
 		background-color: var(--color-bg);
@@ -243,25 +243,12 @@
 			padding: 0 14px;
 		}
 
-		&__back {
-			width: 32px;
-			height: 32px;
-			align-items: center;
-			justify-content: center;
-			border-radius: 10px;
-		}
-
 		&__nav-title {
 			flex: 1;
 			margin-left: 4px;
 			font-size: 16px;
 			font-weight: 720;
 			color: var(--color-text);
-		}
-
-		&__nav-spacer {
-			width: 32px;
-			height: 32px;
 		}
 
 		&__scroll {

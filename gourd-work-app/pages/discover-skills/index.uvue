@@ -1,0 +1,947 @@
+<template>
+	<view class="dskills" :class="themeClass">
+		<!-- 导航：返回 / 标题 / 搜索 -->
+		<view class="dskills__nav">
+			<view class="dskills__nav-btn" @click="onBack">
+				<rice-icon name="left" size="20px" color="var(--color-text)"></rice-icon>
+			</view>
+			<text class="dskills__nav-title">{{ mineOpen ? t('discover.mySkills') : t('discover.skills') }}</text>
+			<view v-if="!mineOpen" class="dskills__nav-btn" @click="onToggleSearch">
+				<rice-icon name="search" size="19px" color="var(--color-text)"></rice-icon>
+			</view>
+		</view>
+
+		<!-- 搜索条：点右上角搜索才出现（对齐原型：默认无输入框） -->
+		<view v-if="searchOpen && !mineOpen" class="dskills__search">
+			<rice-icon name="search" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+			<input class="dskills__search-input" v-model="query" :placeholder="t('discover.searchPlaceholder')"
+				:placeholder-style="placeholderStyle" :adjust-position="false" @confirm="onSearch" />
+			<text v-if="query.length > 0" class="dskills__search-clear" @click="onClearQuery">{{ t('discover.clear') }}</text>
+		</view>
+
+		<!-- 我的技能（已安装）：整卡可点，进入管理 -->
+		<view v-if="!mineOpen" class="dskills__mine" @click="onOpenMine">
+			<view class="dskills__mine-add">
+				<rice-icon name="plus" size="20px" color="var(--color-text)"></rice-icon>
+			</view>
+			<view class="dskills__mine-texts">
+				<text class="dskills__mine-title">{{ t('discover.mySkills') }}</text>
+				<text class="dskills__mine-desc">{{ t('discover.mySkillsDesc', { n: installed.length.toString() }) }}</text>
+			</view>
+			<rice-icon name="right" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+		</view>
+
+		<!-- 渠道商切换（对齐桌面端二级源切换：SkillHub / ClawHub / ModelScope）
+		     【用户报障「不同渠道商切换的怎么没了」】旧版只把 markets[0] 当默认源，
+		     marketLabel 把 description 画成一行死文字，全页没有任何可点的切换入口。
+		     内核 /web/settings/skills/markets 是动态适配器表，源清单必须来自接口，
+		     不得在前端硬编码三个名字（新增市场要能自动出现）。 -->
+		<!-- 【用户报障「分类无法左右滑动」】横向 scroll-view 的可滚动范围 = 子内容宽度 − 视窗宽度。
+		     scroll-view 自身的 flex-direction 默认是 column，旧版把胶囊包在一个 __srcs-row / __cats-row
+		     wrapper 里 —— wrapper 会被拉成「恰好等于视窗宽」，于是 scrollWidth == clientWidth，
+		     可滚动范围为 0：溢出视窗的分类（截图里「办公效率」右边的那些）被永久裁掉，怎么划都不动。
+		     官方示例的形态是【scroll-view 自己 flex-direction: row + 子项直接挂载】，
+		     子项 flex-shrink: 0、宽度由内容撑开，总宽超过视窗时才真正产生滚动范围。
+		     左右 16px 内边距改由首尾两个占位块（__row-pad）给：padding 挂在横滑容器上会让
+		     滚动内容在原生端被裁到 padding 区里。末枚胶囊自带 margin-right: 8px，故尾部占位
+		     只给 8px（__row-pad--end）—— 8 + 8 才等于左侧的 16px，否则右端会多空 8px。 -->
+		<scroll-view v-if="!mineOpen && markets.length > 0" class="dskills__srcs" direction="horizontal" :show-scrollbar="false">
+			<view class="dskills__row-pad"></view>
+			<view v-for="m in markets" :key="'s-' + m.name" class="dskills__src"
+				:class="marketName == m.name ? 'dskills__src--on' : ''" @click="onSource(m.name)">
+				<text class="dskills__src-text" :class="marketName == m.name ? 'dskills__src-text--on' : ''">{{ sourceLabel(m.name) }}</text>
+			</view>
+			<view class="dskills__row-pad dskills__row-pad--end"></view>
+		</scroll-view>
+		<scroll-view v-if="categories.length > 0 && !mineOpen" class="dskills__cats" direction="horizontal" :show-scrollbar="false">
+			<view class="dskills__row-pad"></view>
+			<view v-for="cat in categoryTabs" :key="'c-' + cat.key" class="dskills__cat"
+				:class="category == cat.key ? 'dskills__cat--on' : ''" @click="onCategory(cat.key)">
+				<text class="dskills__cat-text" :class="category == cat.key ? 'dskills__cat-text--on' : ''">{{ cat.label }}</text>
+			</view>
+			<view class="dskills__row-pad dskills__row-pad--end"></view>
+		</scroll-view>
+
+		<!-- 错误行内提示（项目纪律：无 toast） -->
+		<view v-if="errorMsg.length > 0" class="dskills__error">
+			<text class="dskills__error-text">{{ errorMsg }}</text>
+			<text class="dskills__error-retry" @click="onRetry">{{ t('discover.retry') }}</text>
+		</view>
+
+		<scroll-view class="dskills__scroll" direction="vertical" :show-scrollbar="false"
+			@scrolltolower="onLoadMore">
+			<view class="dskills__content" :style="colStyle">
+				<!-- 我的技能管理（点「我的技能」进入，同页内切换，保持返回键可退） -->
+				<block v-if="mineOpen">
+					<view v-if="installed.length == 0 && !loading" class="dskills__empty">
+						<text class="dskills__empty-text">{{ t('discover.noSkills') }}</text>
+					</view>
+					<view v-for="skill in installed" :key="'m-' + skill.name" class="dskills__card" @click="onOpenInstalled(skill)">
+						<view class="dskills__card-icon">
+							<rice-image v-if="skill.iconUrl.length > 0" :src="skill.iconUrl" width="44px" height="44px"
+								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
+							<text v-else class="dskills__card-letter">{{ firstLetter(skill.displayName) }}</text>
+						</view>
+						<view class="dskills__card-texts">
+							<text class="dskills__card-name" max-lines="1">{{ skill.displayName }}</text>
+							<text class="dskills__card-desc" max-lines="2">{{ skill.description }}</text>
+							<view class="dskills__card-tags">
+								<text class="dskills__card-tag">{{ scopeLabel(skill.scope) }}</text>
+								<text v-if="skill.version.length > 0" class="dskills__card-tag">{{ skill.version }}</text>
+							</view>
+						</view>
+						<view class="dskills__card-side">
+							<rice-switch :model-value="skill.enabled" :disabled="busyKey == 't-' + skill.name"
+								@change="onToggle(skill, $event)"></rice-switch>
+							<text class="dskills__card-remove" @click.stop="onUninstall(skill)">{{ t('discover.uninstall') }}</text>
+						</view>
+					</view>
+				</block>
+
+				<!-- 市场推荐列表 -->
+				<block v-else>
+					<view v-if="market.length == 0 && !loading" class="dskills__empty">
+						<text class="dskills__empty-text">{{ t('discover.emptyMarket') }}</text>
+					</view>
+					<view v-for="item in market" :key="item.slug" class="dskills__card" @click="onOpenDetail(item)">
+						<view class="dskills__card-icon">
+							<rice-image v-if="item.iconUrl.length > 0" :src="item.iconUrl" width="44px" height="44px"
+								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
+							<text v-else class="dskills__card-letter">{{ firstLetter(item.displayName) }}</text>
+						</view>
+						<view class="dskills__card-texts">
+							<text class="dskills__card-name" max-lines="1">{{ item.displayName }}</text>
+							<!-- 【用户报障「太丑」】描述必须走 text 的 max-lines 组件属性：
+							     旧版把 `max-lines: 2` 写进 CSS，而项目自己的注释（app-composer.uvue:40）
+							     早已写明「max-lines 是蒸汽模式 text 的组件属性，UCSS 下不生效」——
+							     于是全文展开，卡片被撑成截图里那种一屏只放得下两张的巨高形态。 -->
+							<text class="dskills__card-desc" max-lines="2">{{ item.summary }}</text>
+							<!-- 元信息行（对齐桌面端 .skill-card-meta：下载量 / 星标 / 作者） -->
+							<view v-if="item.installs > 0 || item.stars > 0 || item.owner.length > 0" class="dskills__card-meta">
+								<view v-if="item.installs > 0" class="dskills__card-meta-item">
+									<rice-icon name="download" size="11px" color="var(--color-text-tertiary)"></rice-icon>
+									<text class="dskills__card-meta-text">{{ compactNum(item.installs) }}</text>
+								</view>
+								<view v-if="item.stars > 0" class="dskills__card-meta-item">
+									<rice-icon name="star" size="11px" color="var(--color-text-tertiary)"></rice-icon>
+									<text class="dskills__card-meta-text">{{ compactNum(item.stars) }}</text>
+								</view>
+								<text v-if="item.owner.length > 0" class="dskills__card-meta-text" max-lines="1">{{ item.owner }}</text>
+							</view>
+						</view>
+						<view class="dskills__card-side">
+							<view v-if="isInstalled(item.slug)" class="dskills__card-installed">
+								<text class="dskills__card-installed-text">{{ t('discover.installedBadge') }}</text>
+							</view>
+							<view v-else class="dskills__card-add" :class="busyKey == 'i-' + item.slug ? 'dskills__card-add--busy' : ''"
+								@click.stop="onInstall(item)">
+								<rice-icon name="plus" size="18px" color="var(--color-text)"></rice-icon>
+							</view>
+						</view>
+					</view>
+					<view v-if="loading" class="dskills__loading">
+						<view class="dskills__loading-spin"></view>
+					</view>
+					<view v-if="!loading && market.length > 0 && nextCursor.length == 0" class="dskills__no-more">
+						<text class="dskills__no-more-text">{{ t('discover.noMore') }}</text>
+					</view>
+				</block>
+				<view class="dskills__bottom-space"></view>
+			</view>
+		</scroll-view>
+
+		<app-skill-detail-sheet :visible="detailVisible" :market="detailMarket" :slug="detailSlug"
+			:fallback-name="detailName" :fallback-summary="detailSummary" :fallback-icon="detailIcon"
+			:installed="detailInstalled" @close="onCloseDetail" @installed="onDetailInstalled"></app-skill-detail-sheet>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { computed, ref } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { onBackPress, onLoad, onResize } from '@dcloudio/uni-app'
+	import { i18n } from '@/locale/i18n.ts'
+	import { useTheme } from '@/hooks/useTheme'
+	import { refreshViewport, formColumn } from '@/hooks/useViewport'
+	import { useDevices } from '@/hooks/useDevices.ts'
+	import { errorToMessage } from '@/utils/tools.ts'
+	import {
+		fetchInstalledSkills, fetchSkillMarkets, fetchSkillPage, fetchSkillCategories,
+		installSkill, toggleSkill, uninstallSkill, skillMarketLabel
+	} from '@/utils/gwork-discover.ts'
+	import AppSkillDetailSheet from '@/components/app-skill-detail-sheet/app-skill-detail-sheet.uvue'
+	import type { InstalledSkill, MarketSkill, MarketCategory, SkillMarket } from '@/utils/gwork-discover.ts'
+
+	const { themeClass } = useTheme()
+
+	const devices = useDevices()
+
+	type CatTab = { key: string; label: string }
+
+	const installed: Ref<InstalledSkill[]> = ref<InstalledSkill[]>([])
+	const market: Ref<MarketSkill[]> = ref<MarketSkill[]>([])
+	const markets: Ref<SkillMarket[]> = ref<SkillMarket[]>([])
+	const categories: Ref<MarketCategory[]> = ref<MarketCategory[]>([])
+	const marketName: Ref<string> = ref<string>('')
+	const category: Ref<string> = ref<string>('')
+	const nextCursor: Ref<string> = ref<string>('')
+	const query: Ref<string> = ref<string>('')
+	const searchOpen: Ref<boolean> = ref<boolean>(false)
+	const mineOpen: Ref<boolean> = ref<boolean>(false)
+	const loading: Ref<boolean> = ref<boolean>(false)
+	const busyKey: Ref<string> = ref<string>('')
+	/**
+	 * 错误分两槽，【code review 修复】不能再共用一个：
+	 * 旧实现只有 `errorMsg`，而 `loadMarket` 进函数就无条件 `errorMsg = ''`。
+	 * bootstrap 里三路并发时，「市场页签 / 已安装 / 分类」任一失败刚写进 errorMsg，
+	 * 就会被另一路 loadMarket 的清空动作抹掉 —— 用户看到的是「转圈结束、列表空、
+	 * 没有任何报错」，只能反复点重试猜原因。
+	 */
+	const pageError: Ref<string> = ref<string>('')
+	const marketError: Ref<string> = ref<string>('')
+	/** 展示口径：市场列表错误优先（它离列表最近，用户刚点的就是它） */
+	const errorMsg: ComputedRef<string> = computed<string>((): string =>
+		marketError.value.length > 0 ? marketError.value : pageError.value)
+	/** 本地分页游标：内核给 nextCursor 时才有下一页 */
+	let loadedOnce: boolean = false
+	/** 市场请求代次：丢弃乱序到达的旧响应（见 loadMarket） */
+	let marketGeneration: number = 0
+
+	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);')
+	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))
+
+	/** 渠道商展示名：市场 name 是域名（skillhub.cn），直接展示会很难看（与桌面端 MARKET_LABELS 同口径） */
+	function sourceLabel(name: string): string {
+		return skillMarketLabel(name)
+	}
+
+	/** 数字紧凑展示：12345 -> 12.3k（与桌面端 compactNum 同口径） */
+	function compactNum(n: number): string {
+		if (n <= 0) return ''
+		if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M'
+		if (n >= 1000) return (n / 1000).toFixed(1) + 'k'
+		return n.toString()
+	}
+
+	/** 分类条：技能市场的第一项固定是「全部」（内核分类表不含空 key） */
+	const categoryTabs: ComputedRef<CatTab[]> = computed<CatTab[]>((): CatTab[] => {
+		const tabs: CatTab[] = [{ key: '', label: t('discover.categoryAll') }]
+		for (let i = 0; i < categories.value.length; i++) {
+			const c: MarketCategory = categories.value[i]
+			const label: string = c.nameZh.length > 0 ? c.nameZh : c.name
+			if (label.length === 0) continue
+			tabs.push({ key: c.key, label: label })
+		}
+		return tabs
+	})
+
+	onResize((_e: OnResizeOptions): void => { refreshViewport() })
+	onLoad((): void => {
+		refreshViewport()
+		void bootstrap()
+	})
+
+	/* ---------------- 详情弹层（点市场卡片看 SKILL.md 正文再决定装不装） ---------------- */
+	const detailVisible: Ref<boolean> = ref<boolean>(false)
+	const detailMarket: Ref<string> = ref<string>('')
+	const detailSlug: Ref<string> = ref<string>('')
+	const detailName: Ref<string> = ref<string>('')
+	const detailSummary: Ref<string> = ref<string>('')
+	const detailIcon: Ref<string> = ref<string>('')
+
+	function onOpenDetail(item: MarketSkill): void {
+		detailMarket.value = marketName.value
+		detailSlug.value = item.slug
+		detailName.value = item.displayName
+		detailSummary.value = item.summary
+		detailIcon.value = item.iconUrl
+		detailVisible.value = true
+	}
+
+	/** 已安装技能：有市场身份（market + marketSlug）时也能看正文；本地技能没有来源，点了不开 */
+	function onOpenInstalled(skill: InstalledSkill): void {
+		if (skill.marketSlug.length === 0) return
+		detailMarket.value = skill.market
+		detailSlug.value = skill.marketSlug
+		detailName.value = skill.displayName
+		detailSummary.value = skill.description
+		detailIcon.value = skill.iconUrl
+		detailVisible.value = true
+	}
+
+	function onCloseDetail(): void {
+		detailVisible.value = false
+	}
+
+	/** 弹层里装成功：刷新已安装清单（卡片徽标随之变「已安装」，弹层按钮也随之置灰） */
+	function onDetailInstalled(_slug: string): void {
+		void loadInstalled()
+	}
+
+	/** 弹层是否显示「已安装」：随 installed 实时判定，装完立刻翻转 */
+	const detailInstalled: ComputedRef<boolean> = computed<boolean>((): boolean => isInstalled(detailSlug.value))
+
+	onBackPress((): boolean => {
+		// 详情弹层优先：先关弹层再退页面
+		if (detailVisible.value) {
+			detailVisible.value = false
+			return true
+		}
+		// 先收起「我的技能」管理态，再退页面
+		if (mineOpen.value) {
+			mineOpen.value = false
+			return true
+		}
+		if (searchOpen.value && query.value.length > 0) {
+			onClearQuery()
+			return true
+		}
+		return false
+	})
+
+	function t(key: string, values?: Record<string, string>): string {
+		if (values == null) return i18n.global.t(key)
+		return i18n.global.t(key, values)
+	}
+
+	function onBack(): void {
+		if (mineOpen.value) {
+			mineOpen.value = false
+			return
+		}
+		const pages = getCurrentPages()
+		if (pages.length > 1) {
+			uni.navigateBack()
+		} else {
+			// 兜底：极端情况下本页是栈底（reLaunch 进来）时回发现页
+			uni.reLaunch({ url: '/pages/discover/index' })
+		}
+	}
+
+	function firstLetter(text: string): string {
+		const trimmed: string = text.trim()
+		if (trimmed.length === 0) return '?'
+		return trimmed.substring(0, 1).toUpperCase()
+	}
+
+	/**
+	 * 市场条目是否已安装。判据与桌面端 `findInstalledForMarket` 同口径：
+	 * ① 优先「市场名 + 市场 slug」精确命中（marketSlug 只有装了才存在）；
+	 * ② 回退按本地目录名匹配，候选**按 slug 形态隔离**——`name` 是本地目录名，
+	 *    与市场 slug 不一定同名（内核 installDirName 会把 `@owner/s` 落成 `@owner_s`）。
+	 *
+	 * 【code review 自我纠正】上一版我在 ① 里加了 `market === 当前源`，那是**错的**，
+	 * 依据是内核 install_sync：`target = skills_dir.join(dir_name)`，**目录名只由 slug
+	 * 决定、与市场无关**，且 `if target.exists() { rename 到 backup }` 后直接换上新包。
+	 * 也就是说「A 市场的 foo」与「B 市场的 foo」**共用同一个磁盘槽位**，从 B 再装一次
+	 * 会静默覆盖 A 的安装并把 `.skill-market.json` 改写成 B 的。
+	 * 按市场隔离后，B 的卡片会显示「+」，用户点下去就毁掉 A 的安装 —— 这比误亮徽标
+	 * 严重得多。桌面端从未按市场隔离过目录名回退（name 索引对全部记录建），
+	 * 移动端必须同源，否则两端对同一磁盘状态给出相反结论。
+	 *
+	 * 真正需要隔离的是**形态**：限定 slug（`@owner/s`）绝不能回退到裸尾名 `s`，
+	 * 否则同名不同作者的技能会互相误认（桌面端为此把回退候选限定为
+	 * `[slug, slug 把 @/ 换 _]`，并对裸 slug 额外做字符剥离）。
+	 */
+	function isInstalled(slug: string): boolean {
+		const list: InstalledSkill[] = installed.value
+		const market: string = marketName.value
+		for (let i = 0; i < list.length; i++) {
+			if (list[i].marketSlug.length > 0 && list[i].marketSlug === slug && list[i].market === market) return true
+		}
+		// 目录名回退对**全部**记录生效（与桌面端 name 索引同口径），
+		// 判据是「这个磁盘槽位是否已被占用」——占用了就必须显示已安装，
+		// 否则用户点「+」会静默覆盖另一个市场的同槽位安装。
+		const qualified: boolean = slug.charAt(0) === '@' && slug.indexOf('/') > 0
+		// 限定形态：@owner/s → _owner_s（与内核 default_install_dir_name 同口径）；
+		// 裸 slug：内核会剥掉 [a-zA-Z0-9._-] 之外的字符，目录名可能比 slug 短。
+		const dirName: string = qualified ? slug.replace(/[@/]/g, '_') : slug.replace(/[^a-zA-Z0-9._-]/g, '')
+		for (let i = 0; i < list.length; i++) {
+			if (list[i].name === slug || (dirName.length > 0 && list[i].name === dirName)) return true
+		}
+		return false
+	}
+
+	async function bootstrap(): Promise<void> {
+		if (devices.activeDeviceId.value.length === 0) {
+			pageError.value = t('discover.deviceRequired')
+			return
+		}
+		loading.value = true
+		pageError.value = ''
+		marketError.value = ''
+		try {
+			markets.value = await fetchSkillMarkets()
+			if (markets.value.length > 0 && marketName.value.length === 0) {
+				marketName.value = markets.value[0].name
+			}
+		} catch (err) {
+			pageError.value = errorToMessage(err as Error)
+		}
+		// 记录本轮 loadMarket 的代次：bootstrap 期间用户可能已经点了分类/搜索，
+		// 触发了更新的 loadMarket —— 那种情况下本轮收尾**不得**清 loading，
+		// 否则新请求还在飞、加载态却被提前清掉（用户看到空白以为加载完了）。
+		const generationBefore: number = marketGeneration
+		// 【code review 修复 P0】三个子加载全部经 safe() 包一层：旧实现直接
+		// `Promise.all([...])`，只要 loadCategories 抛出（prep() 的未登录/无设备/
+		// 链路未就绪、或 request 超时），整条 Promise.all 立刻 reject →
+		// bootstrap 在 `await` 处抛出 → 后面 `loading.value = false` 与
+		// `loadedOnce = true` **永远不执行**。用户看到的是「整页永久转圈、点重试
+		// 也没反应」。Promise.all 一处失败必须只影响它自己那一路。
+		await Promise.all([safe(loadInstalled), safe(loadCategories), safe(() => loadMarket(true))])
+		if (generationBefore == marketGeneration) loading.value = false
+		loadedOnce = true
+	}
+
+	/** 子加载统一兜底：失败只写入页面错误槽，绝不让异常逃出 Promise.all */
+	async function safe(fn: () => Promise<void>): Promise<void> {
+		try {
+			await fn()
+		} catch (err) {
+			pageError.value = errorToMessage(err as Error)
+		}
+	}
+
+	async function loadInstalled(): Promise<void> {
+		try {
+			installed.value = await fetchInstalledSkills()
+		} catch (err) {
+			pageError.value = errorToMessage(err as Error)
+		}
+	}
+
+	async function loadCategories(): Promise<void> {
+		if (marketName.value.length === 0) return
+		// 【code review 修复 P1】代次守卫：快速连点两个渠道商时会有两个 loadCategories
+		// 在飞，源 A 的慢响应晚到会把分类表写回 A 的 —— 而此时列表已经是源 B 的，
+		// 用户看到的是「B 的列表配 A 的分类」，点哪个分类都筛不出东西。
+		// 判据必须是「发起时的源 == 当前源」，而不是「最新的 loadCategories 胜出」
+		// （同一源重试不该被自己上一次的结果覆盖）。
+		const forMarket: string = marketName.value
+		// 分类拉不到就隐藏筛选条，不算错误（降级为「全部」）；必须在函数内自兜底，
+		// 否则一次分类接口抖动就会把整页打成错误态。
+		try {
+			const list: MarketCategory[] = await fetchSkillCategories(forMarket)
+			if (forMarket != marketName.value) return
+			categories.value = list
+		} catch (_) {
+			if (forMarket != marketName.value) return
+			categories.value = []
+		}
+	}
+
+	async function loadMarket(reset: boolean): Promise<void> {
+		if (marketName.value.length === 0) return
+		if (reset) {
+			market.value = []
+			nextCursor.value = ''
+		}
+		// 【code review 修复】请求代次守卫：切分类/搜索/重试会并发发出多个 loadMarket，
+		// 网络乱序时慢的旧响应会覆盖新结果，并把 nextCursor 写回旧游标（表现为
+		// 「点了新分类却显示旧列表」+「上拉又加载出上一个分类的下一页」）。
+		// 每次进入自增代次，回包时不再是最新的那个就直接丢弃，loading 也只由最新代次收尾。
+		marketGeneration += 1
+		const generation: number = marketGeneration
+		loading.value = true
+		// 只清市场自己的槽：清 pageError 会抹掉并发兄弟加载刚写下的错误
+		marketError.value = ''
+		try {
+			const page = await fetchSkillPage(marketName.value, query.value.trim(), nextCursor.value, category.value)
+			if (generation != marketGeneration) return
+			const merged: MarketSkill[] = reset ? [] : market.value.slice()
+			for (let i = 0; i < page.items.length; i++) {
+				// 分页边界去重：上游游标偶尔会重复吐同一个 slug
+				const item: MarketSkill = page.items[i]
+				let dup: boolean = false
+				for (let j = 0; j < merged.length; j++) {
+					if (merged[j].slug === item.slug) { dup = true; break }
+				}
+				if (!dup) merged.push(item)
+			}
+			market.value = merged
+			nextCursor.value = page.nextCursor
+		} catch (err) {
+			if (generation != marketGeneration) return
+			marketError.value = errorToMessage(err as Error)
+		}
+		if (generation == marketGeneration) loading.value = false
+	}
+
+	function onLoadMore(): void {
+		if (loading.value || mineOpen.value) return
+		if (nextCursor.value.length === 0) return
+		void loadMarket(false)
+	}
+
+	function onRetry(): void {
+		pageError.value = ''
+		marketError.value = ''
+		void bootstrap()
+	}
+
+	function onToggleSearch(): void {
+		searchOpen.value = !searchOpen.value
+		if (!searchOpen.value) onClearQuery()
+	}
+
+	function onSearch(): void {
+		void loadMarket(true)
+	}
+
+	function onClearQuery(): void {
+		query.value = ''
+		if (loadedOnce) void loadMarket(true)
+	}
+
+	function onCategory(key: string): void {
+		if (category.value === key) return
+		category.value = key
+		void loadMarket(true)
+	}
+
+	/**
+	 * 切换渠道商。
+	 *
+	 * 切换源时必须**同时重置分类与搜索词**：分类表是按源给的（各市场分类 key 互不相通，
+	 * 带着上一个源的 category 去新源会筛出空列表），搜索词跨源携带也会让用户以为
+	 * 「这个渠道商里搜不到」。与桌面端 switchView 的清空口径一致。
+	 *
+	 * 分类表要在切源后重拉（loadCategories），且必须与 loadMarket 并发而不是串行等它 ——
+	 * 串行会让列表晚一整个往返才出现。
+	 */
+	function onSource(name: string): void {
+		if (marketName.value === name) return
+		marketName.value = name
+		category.value = ''
+		query.value = ''
+		categories.value = []
+		void Promise.all([safe(loadCategories), safe(() => loadMarket(true))])
+	}
+
+	function onOpenMine(): void {
+		mineOpen.value = true
+	}
+
+	/** 作用域标签：内核给的是原始码 global/workspace，直接画出来是英文（与桌面端「全局」文案不同口径） */
+	function scopeLabel(scope: string): string {
+		return scope == 'workspace' ? t('discover.scopeWorkspace') : t('discover.scopeGlobal')
+	}
+
+	function onToggle(skill: InstalledSkill, value: boolean): void {
+		const key: string = 't-' + skill.name
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		// scope 必须传（见 gwork-discover.ts toggleSkill）：不传时项目级技能会去
+		// 全局目录找一个不存在的目录，内核回 404「Skill not found」。
+		toggleSkill(skill.name, value, skill.scope).then((): void => {
+			busyKey.value = ''
+			void loadInstalled()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+			// 失败必须把开关拨回去，否则 UI 骗人
+			void loadInstalled()
+		})
+	}
+
+	function onInstall(item: MarketSkill): void {
+		const key: string = 'i-' + item.slug
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		installSkill(item.slug, marketName.value).then((): void => {
+			busyKey.value = ''
+			void loadInstalled()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+		})
+	}
+
+	function onUninstall(skill: InstalledSkill): void {
+		const key: string = 'u-' + skill.name
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		// scope 必须传（见 gwork-discover.ts toggleSkill）：不传时项目级技能会去
+		// 全局目录找一个不存在的目录，内核回 404「Skill not found」。
+		uninstallSkill(skill.name, skill.scope).then((): void => {
+			busyKey.value = ''
+			void loadInstalled()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+		})
+	}
+</script>
+
+<style lang="scss">
+	.dskills {
+		flex: 1;
+		flex-direction: column;
+		padding-top: var(--status-bar-height);
+		padding-bottom: env(safe-area-inset-bottom);
+		background-color: var(--color-bg);
+
+		&__nav {
+			flex-direction: row;
+			align-items: center;
+			height: 54px;
+			padding: 0 10px;
+		}
+
+		&__nav-btn {
+			width: 40px;
+			height: 40px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 20px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__nav-title {
+			flex: 1;
+			text-align: center;
+			font-size: 17px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&__search {
+			flex-direction: row;
+			align-items: center;
+			margin: 0 16px 10px;
+			padding: 0 12px;
+			height: 42px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__search-input {
+			flex: 1;
+			margin-left: 8px;
+			font-size: 14px;
+			color: var(--color-text);
+		}
+
+		&__search-clear {
+			margin-left: 8px;
+			font-size: 13px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__mine {
+			flex-direction: row;
+			align-items: center;
+			margin: 2px 16px 10px;
+			padding: 12px 14px;
+			border-radius: 18px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__mine-add {
+			width: 46px;
+			height: 46px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+		}
+
+		&__mine-texts {
+			flex: 1;
+			min-width: 0;
+			margin-left: 12px;
+		}
+
+		&__mine-title {
+			font-size: 16px;
+			font-weight: 700;
+			color: var(--color-text);
+		}
+
+		&__mine-desc {
+			margin-top: 2px;
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		/* 渠道商切换条：与桌面端 .skills-source-tab 同形态（胶囊 + 选中高亮）。
+		   视觉上必须明显区别于下面的分类条 —— 分类是「当前源内的筛选」，
+		   渠道商是「换整个数据源」，两者同款会被用户当成同一种东西。
+		   【横滑】flex-direction: row 必须写在 scroll-view 自己身上（见模板注释）：
+		   它是横滑容器的内容主轴方向，写在里层 wrapper 上不会产生滚动范围。 */
+		&__srcs {
+			flex-direction: row;
+			align-items: center;
+			/* 官方示例给横滑容器显式 width: 100%：不写时它会按内容撑开，
+			   一旦父容器是 align-items: center/flex-start，横滑视窗就等于内容宽 → 又滑不动 */
+			width: 100%;
+			margin: 2px 0 10px;
+		}
+
+		/* 首尾 16px 内边距占位（替代横滑容器上的 padding）。
+		   尾部只给 8px：末枚胶囊的 margin-right: 8px 也算在滚动内容里，8 + 8 = 左侧 16px。 */
+		&__row-pad {
+			width: 16px;
+			flex-shrink: 0;
+
+			&--end {
+				width: 8px;
+			}
+		}
+
+		&__src {
+			flex-shrink: 0;
+			margin-right: 8px;
+			padding: 7px 14px;
+			border-radius: 999px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: var(--color-bg-card);
+
+			&--on {
+				background-color: var(--color-brand-soft);
+				border-color: var(--color-primary);
+			}
+		}
+
+		&__src-text {
+			font-size: 13px;
+			color: var(--color-text-secondary);
+
+			&--on {
+				color: var(--color-text);
+				font-weight: 700;
+			}
+		}
+
+		&__cats {
+			flex-direction: row;
+			align-items: center;
+			width: 100%;
+			margin-bottom: 10px;
+		}
+
+		&__cat {
+			flex-shrink: 0;
+			margin-right: 8px;
+			padding: 8px 14px;
+			border-radius: 12px;
+			background-color: var(--color-bg-card);
+
+			&--on {
+				background-color: var(--color-bg-hover);
+			}
+		}
+
+		&__cat-text {
+			font-size: 14px;
+			color: var(--color-text-secondary);
+
+			&--on {
+				color: var(--color-text);
+				font-weight: 700;
+			}
+		}
+
+		&__error {
+			flex-direction: row;
+			align-items: center;
+			margin: 0 16px 10px;
+			padding: 10px 12px;
+			border-radius: 12px;
+			background-color: var(--color-danger-bg);
+		}
+
+		&__error-text {
+			flex: 1;
+			font-size: 12px;
+			color: var(--color-error);
+		}
+
+		&__error-retry {
+			margin-left: 10px;
+			font-size: 12px;
+			font-weight: 700;
+			color: var(--color-primary);
+		}
+
+		&__scroll {
+			flex: 1;
+			min-height: 0;
+		}
+
+		&__content {
+			padding: 0 16px 20px;
+		}
+
+		&__empty {
+			padding: 48px 0;
+			align-items: center;
+		}
+
+		&__empty-text {
+			font-size: 13px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__loading {
+			padding: 16px 0;
+			align-items: center;
+		}
+
+		/* 列表加载中转圈：必须是全站那一枚（消息翻页 app-chat__earlier-spin / 侧栏翻页 /
+		   执行中同款）—— 纯 CSS 双色环 + rotate：底环 --color-border、亮弧 --color-primary。
+		   【用户报障「怎么是蓝色转圈，和消息的加载更多不统一」】旧版用 rice-loading：
+		   ① 默认色写死 #1989fa（支付宝蓝），与主题色系无关，亮暗两套主题下都是那抹蓝；
+		   ② 蒸汽模式下它落到原生 loading 组件上，形态/节奏也与全站 CSS 环对不上。
+		   vapor/UCSS 无伪元素，环体与转轴都落在真实 view 上。 */
+		&__loading-spin {
+			width: 16px;
+			height: 16px;
+			border-radius: 8px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+			animation-name: dskills-spin;
+			animation-duration: 0.8s;
+			animation-iteration-count: infinite;
+			animation-timing-function: linear;
+		}
+
+		&__no-more {
+			padding: 14px 0;
+			align-items: center;
+		}
+
+		&__no-more-text {
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__bottom-space {
+			height: 20px;
+		}
+	}
+
+	.dskills__card {
+		flex-direction: row;
+		align-items: center;
+		margin-bottom: 10px;
+		padding: 14px;
+		border-radius: 18px;
+		background-color: var(--color-bg-card);
+
+		&-icon {
+			width: 44px;
+			height: 44px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+			overflow: hidden;
+		}
+
+		&-letter {
+			font-size: 18px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&-texts {
+			flex: 1;
+			min-width: 0;
+			margin-left: 12px;
+		}
+
+		&-name {
+			font-size: 15px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		/* ⚠ 行数封顶只走模板里的 text max-lines 组件属性（蒸汽模式）；
+		   写在这里的 max-lines 是无效 UCSS（详见模板注释与 app-composer.uvue:40），
+		   留着只会让人误以为已经截断了。 */
+		&-desc {
+			margin-top: 4px;
+			font-size: 13px;
+			line-height: 19px;
+			color: var(--color-text-secondary);
+		}
+
+		&-meta {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 6px;
+		}
+
+		&-meta-item {
+			flex-direction: row;
+			align-items: center;
+			margin-right: 12px;
+		}
+
+		&-meta-text {
+			margin-left: 3px;
+			font-size: 11px;
+			color: var(--color-text-tertiary);
+		}
+
+		&-tags {
+			flex-direction: row;
+			margin-top: 6px;
+		}
+
+		&-tag {
+			margin-right: 6px;
+			padding: 2px 6px;
+			border-radius: 6px;
+			font-size: 10px;
+			color: var(--color-text-tertiary);
+			background-color: var(--color-bg-hover);
+		}
+
+		&-side {
+			margin-left: 10px;
+			align-items: center;
+		}
+
+		&-add {
+			width: 40px;
+			height: 40px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+
+			&--busy {
+				opacity: 0.5;
+			}
+		}
+
+		&-installed {
+			padding: 6px 10px;
+			border-radius: 10px;
+			background-color: var(--color-bg-hover);
+		}
+
+		&-installed-text {
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&-remove {
+			margin-top: 8px;
+			font-size: 12px;
+			color: var(--color-error);
+		}
+	}
+
+	/* 列表加载转圈的转轴（与消息翻页 chat-earlier-spin 同一节奏：0.8s linear 无限转） */
+	@keyframes dskills-spin {
+		from { transform: rotate(0deg); }
+		to { transform: rotate(360deg); }
+	}
+</style>

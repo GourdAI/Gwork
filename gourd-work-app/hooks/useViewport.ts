@@ -94,6 +94,51 @@ export function formColumn(inset: number): string {
 /** 无内边距容器的默认表单列样式 */
 export const formColumnStyle = computed<string>((): string => formColumn(0))
 
+/** 底部主导航页签对应的页面（底栏四个 tab 的路由表）。
+ *  任务 = home；我的 = mine 页内自带底栏（与旧「侧栏进我的」跳转共用同一页面）。 */
+export const TAB_PAGE_URLS: Record<string, string> = {
+	'tasks': '/pages/home/index',
+	'scheduled': '/pages/scheduled-tasks/index',
+	'discover': '/pages/discover/index',
+	'mine': '/pages/mine/index'
+}
+
+/** 登录守卫（review 修复）：tab 页是 reLaunch 可达的根级页面，未登录态
+ *  （token 过期/登出残留）落到这些页会渲染成无数据的可交互页，必须一律回登录页。
+ *  去重纪律（缺一即出问题，均有对应报障链路）：
+ *  1. 同 tick 多次 onShow 用 redirecting 标记去重；
+ *  2. 标记必须在「真正离开本页」时才复位——冷启动/后台恢复时 App.onLaunch 的
+ *     gworkRestore() 是异步的，onShow 先于它落地时 signedIn 还是初始 false，
+ *     若在发起 reLaunch 时就复位，登录页 onShow 的 enterHome → reLaunch(home)
+ *     会在 restore 落地前重进 home，守卫第二次误判又把用户弹回登录页（死循环）；
+ *  3. 复位点放 switchTabPage（tab 切换）与 resetTabGuard（登出），登录成功
+ *     （enterHome）不复位：用户从登录页主动进 home 时 restore 必然已落地。 */
+const LOGIN_PAGE: string = '/pages/login/index'
+let tabGuardRedirecting = false
+export function guardTabSignedIn(signedIn: boolean): void {
+	if (signedIn) return
+	if (tabGuardRedirecting) return
+	tabGuardRedirecting = true
+	uni.reLaunch({ url: LOGIN_PAGE })
+}
+
+/** 守卫复位：仅「主动离开被守卫拦下的页」时调用——切 tab 与登出。
+ *  不复位的后果：一次误拦（restore 未落地）之后守卫永久失效，
+ *  真正未登录时 tab 页不再回登录页。 */
+export function resetTabGuard(): void {
+	tabGuardRedirecting = false
+}
+
+/** 底栏页签切换：tab 页都是根级页面，统一 reLaunch——栈里只保留当前页，
+ *  返回键行为与各页 onBackPress 兜底（reLaunch 回 home）才自洽；
+ *  切到 home 会销毁并重建页面（会话态复位回欢迎页），与「回任务 tab」的预期一致 */
+export function switchTabPage(key: string): void {
+	const url: string | undefined = TAB_PAGE_URLS[key]
+	if (url == null) return
+	resetTabGuard()
+	uni.reLaunch({ url: url })
+}
+
 function readWindow(): void {
 	const info = uni.getWindowInfo()
 	windowWidth.value = info.windowWidth

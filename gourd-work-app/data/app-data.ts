@@ -241,6 +241,12 @@ export type ChatBlock = {
 	submitError: string
 	/** hitl 卡的命令原文（审批卡正文；question 卡为空串） */
 	command: string
+	/** 审批决策（仅 hitl 卡）：'approved' | 'rejected' | ''（未决/非审批卡）。
+	 *  【2026-12-10 用户报障「移动端审批显示有问题，审了啥都不知道」】旧实现闭环后
+	 *  只回显一行 resolvedText（「已同意执行」），命令原文与工具名全部不上屏——
+	 *  用户批完根本不知道自己放行了什么。UI 靠本字段判定「这是一张已闭环的审批卡」，
+	 *  从而把 决策 + 工具名 + 命令原文 完整回显成记录卡。 */
+	hitlDecision: string
 	/** 已闭环回显文案（resolved 卡的正文；审批「已同意」/ 作答「a、b」） */
 	resolvedText: string
 	/** 已闭环问答记录的结构化行（PC .qa-record-item 同构）：仅 interact=resolved 且

@@ -314,6 +314,13 @@ body > .mcp-import-menu { z-index: 1600; }
  * 双类选择器压过 .skill-card-installed 的 72px，不依赖样式表加载顺序。 */
 #skillsPaneConnectors .skill-card.mcp-installed-card { --side-gutter: 110px; }
 #skillsPaneConnectors .mcp-card-side { width: 104px; }
+/* CLI 连接器卡：断开按钮必须常驻可见。旧规则
+ * `#skillsPaneConnectors .mcp-action-btn{opacity:0}` 的显形入口只认 .mcp-server-item，
+ * CLI 卡是 .mcp-cli-installed-card，不显式恢复 opacity 就会永远隐形（与上面新卡同款坑）。 */
+#skillsPaneConnectors .mcp-cli-installed-card .mcp-action-btn { opacity: 1; }
+/* CLI 卡只有「断开 + 开关」两件套（26 + 36 + gap8 = 70px），标题预留按两件套算。 */
+#skillsPaneConnectors .skill-card.mcp-cli-installed-card { --side-gutter: 76px; }
+#skillsPaneConnectors .mcp-cli-installed-card .mcp-card-side { width: 70px; justify-content: flex-end; }
 /* 编辑按钮复用卸载按钮的悬浮显形形态，但 hover 不变红（编辑非破坏性操作）。 */
 #skillsPaneConnectors .mcp-installed-card:hover .mcp-edit-btn,
 #skillsPaneConnectors .mcp-installed-card:focus-within .mcp-edit-btn { visibility: visible; }

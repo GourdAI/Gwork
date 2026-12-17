@@ -41,16 +41,12 @@ mod external_link;
 mod ipc_bridge;
 mod logging;
 mod notify;
-mod p2p;
-mod p2p_crypto;
-mod p2p_session;
-mod p2p_turn;
 mod titlebar_ui;
 mod tray;
 mod updater;
 mod webview_mem;
 
-// ─── 远控通道子系统（自 gourd-ai-tauri 移植）───────────────────────────────
+// ─── 远程工作区子系统（自 gourd-ai-tauri 移植）─────────────────────────────
 // paths   : 全局路径解析单一来源（~/.gwork、extraResources 候选排序）
 // server  : REMOTE_ROUTE 路由表 —— 远程工作区数据面的分流真值源
 //           （register/bind_scope/unregister/reset 四个入口被 remote/ 调用）
@@ -389,11 +385,12 @@ pub fn run() {
             commands::set_window_title,
             commands::pick_directory,
             commands::pick_file,
+            commands::open_local_folder,
             titlebar_ui::window_minimize,
             titlebar_ui::window_toggle_maximize,
             titlebar_ui::window_close,
             titlebar_ui::window_get_chrome,
-            // ─── 远控通道（9 个，与 build.rs 的 COMMANDS 及 capabilities 一一对应）───
+            // ─── 远程工作区（9 个，与 build.rs 的 COMMANDS 及 capabilities 一一对应）───
             remote::remote_connect,
             remote::remote_disconnect,
             remote::remote_reconnect,

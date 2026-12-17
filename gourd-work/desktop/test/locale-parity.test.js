@@ -264,9 +264,11 @@ test('已删除的孤儿键不得复活（对应功能在 Rust 内核不存在�
 });
 
 test('中文/英文界面功能键齐全（技能清单预算卡片）', () => {
+  // 卡片底部的长段说明（settings.general.skills.hint）已按用户要求从界面移除，
+  // 12 份语言包同步删键，这里不再校验 hint。
   for (const file of ['zh-CN.json', 'zh-TW.json', 'en.json']) {
     const set = keySets.get(file);
-    for (const k of ['title', 'budget_fraction', 'budget_fraction_placeholder', 'max_desc_chars', 'max_desc_chars_placeholder', 'hint']) {
+    for (const k of ['title', 'budget_fraction', 'budget_fraction_placeholder', 'max_desc_chars', 'max_desc_chars_placeholder']) {
       assert.ok(set.has('settings.general.skills.' + k), file + ' 缺 settings.general.skills.' + k);
     }
   }

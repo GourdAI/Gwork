@@ -2,8 +2,8 @@
 	"name": "GWork",
 	"appid": "__UNI__55E260E",
 	"description": "",
-	"versionName": "0.0.21",
-	"versionCode": "21",
+	"versionName": "0.0.41",
+	"versionCode": "41",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",
@@ -47,6 +47,7 @@
 		}
 	},
 	"app-android": {
+		"packageName": "com.gourdai.gwork",
 		"distribute": {
 			// 录音权限：gwork-speech 系统语音识别依赖；运行时授权由插件内 UTSAndroid.requestSystemPermission 拉起。
 			// 值必须是 <uses-permission/> XML 片段，不是裸权限名字符串：

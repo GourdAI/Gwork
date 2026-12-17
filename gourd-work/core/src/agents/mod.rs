@@ -155,6 +155,10 @@ impl AgentDefinition {
             // Conversation connector selection is inherited from the parent
             // run's gate in `team::execute_task`, not from the definition.
             mcp_servers: None,
+            // 子代理**不能自己打开**电脑控制：父 run 的开关由 `team::execute_task`
+            // 显式继承（`ParentRun::computer_use`）。定义文件里的工具白名单
+            // 也管不到它——`computer_allowed` 是独立轴，必须由调用方显式给。
+            computer_allowed: false,
         }
     }
 }
@@ -508,11 +512,15 @@ fn unquote(v: &str) -> String {
 // | Java            | Rust                                   |
 // |-----------------|----------------------------------------|
 // | `list`          | `ls`                                   |
-// | `skill`         | `skillread` + `skillrefresh`           |
+// | `skill`         | `skillread`                            |
 // | `todo`          | `todowrite` + `todoread`               |
 // | `task`          | `task` + `multitask` + `await_tasks`   |
-// | `memory`        | `memory_extract/search/recall/prune`   |
-// | `code`, `codesearch`, `lsp`, `generate`, `openapi`, `hitl` | *no such tool* |
+// | `memory`        | `memory_extract/search/recall`         |
+// | `code`, `skillsearch`, `skillrefresh`, `memory_prune`, `memory_consolidate`, `add_model`, `lsp`, `openapi`, `hitl` | *no such tool* |
+//
+// `codesearch` and `generate` are spelled the same in both kernels and have real
+// tools here (`web::CodeSearchTool` / `agent::GenerateTool`), so they belong in
+// the "already correct" arm below, not in the no-such-tool row.
 //
 // Applying the whitelist literally would therefore strip `explore` of every tool
 // it declares except `read`/`grep`/`glob`/`webfetch`/`websearch`, and `bash` of
@@ -531,7 +539,7 @@ fn expand_one(name: &str) -> Vec<String> {
         "pi" => s(&TOOL_PI),
 
         "list" | "ls" => s(&["ls"]),
-        "skill" => s(&["skillread", "skillrefresh", "skillsearch"]),
+        "skill" | "skillread" => s(&["skillread"]),
         "todo" | "todowrite" | "todoread" => s(&["todowrite", "todoread"]),
         // Java's PlanTalent (`create_plan` / `update_plan_progress` /
         // `revise_plan`) is a *separate* mechanism there, gated behind
@@ -545,27 +553,21 @@ fn expand_one(name: &str) -> Vec<String> {
         "create_plan" | "update_plan_progress" | "revise_plan" => s(&["todowrite", "todoread"]),
         "task" | "subagent" => s(&["task", "multitask", "await_tasks"]),
         "generate" => s(&["generate"]),
-        "code" => s(&["code"]),
         "crawl_url" => s(&["crawl_url"]),
-        "memory" => s(&[
-            "memory_extract", "memory_search", "memory_recall", "memory_prune",
-            "memory_consolidate",
-        ]),
+        "memory" => s(&["memory_extract", "memory_search", "memory_recall"]),
         "codesearch" => s(&["codesearch"]),
         "recall_history" => s(&["recall_history"]),
-        "skillsearch" => s(&["skillsearch"]),
-        "memory_consolidate" => s(&["memory_consolidate"]),
 
         // Already correct (names shared by both kernels, or Rust-native names a
         // user definition may spell directly).
         //
         // `todowrite`/`todoread` are deliberately absent: the `todo` alias arm
         // above already matches them, and repeating them here is an unreachable
-        // pattern the compiler warns about.
+        // pattern the compiler warns about. Same for `skillread`: the `skill`
+        // arm above already covers it.
         "read" | "write" | "edit" | "bash" | "bash_output" | "glob" | "grep" | "websearch"
-        | "webfetch" | "now" | "add_model" | "skillread" | "skillrefresh"
-        | "multitask" | "await_tasks" | "memory_extract" | "memory_search" | "memory_recall"
-        | "memory_prune" => s(&[name]),
+        | "webfetch" | "now" | "multitask" | "await_tasks"
+        | "memory_extract" | "memory_search" | "memory_recall" => s(&[name]),
 
         // 契约 §1.5 / §4.1：`ask_user` 与 `complete_task` 是主代理专属——子代理
         // 即使显式声明也剔除（不只是 `**` 展开不含）。question 帧被转发层丢弃，
@@ -580,11 +582,12 @@ fn expand_one(name: &str) -> Vec<String> {
 
 /// Java `TOOL_ALL_PUBLIC`, translated to the names that exist here, plus `now`.
 ///
-/// `code` and `codesearch` are in Java's array and now exist here too, so they are
-/// included. `lsp` is in Java's array but deliberately absent here (the LSP
-/// integration is out of scope for this kernel); `expand_one` drops it. `crawl_url`
-/// is not in either Java wildcard array (its `WebCrawlerDriverTalent` is never
-/// assembled there), so it is reachable only when an agent names it explicitly.
+/// `codesearch` is in Java's array and exists here too, so it is included. `code`
+/// is in Java's array but has no tool here any more (the `code` tool was removed
+/// with the other low-traffic tools), so it is absent; `lsp` likewise. `expand_one`
+/// drops both. `crawl_url` is not in either Java wildcard array (its
+/// `WebCrawlerDriverTalent` is never assembled there), so it is reachable only
+/// when an agent names it explicitly.
 ///
 /// `now` is not in Java's array because `AgentFactory` adds `ClockTalent`
 /// **unconditionally** whenever any tools were declared — every Java sub-agent
@@ -592,15 +595,15 @@ fn expand_one(name: &str) -> Vec<String> {
 /// editing the shared `.md` files keeps the definitions byte-identical to Java's.
 const TOOL_ALL_PUBLIC: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "ls", "bash", "bash_output",
-    "skillread", "skillrefresh", "skillsearch", "todowrite", "todoread",
-    "websearch", "webfetch", "codesearch", "task", "multitask", "await_tasks", "code", "now",
+    "skillread", "todowrite", "todoread",
+    "websearch", "webfetch", "codesearch", "task", "multitask", "await_tasks", "now",
 ];
 
-/// Java `TOOL_ALL_FULL` translated the same way. Adds memory (including
-/// `memory_consolidate`), `add_model`, `generate`, `crawl_url` and
-/// `recall_history` over `TOOL_ALL_PUBLIC`. `mcp`/`openapi`/`hitl` have no tool
-/// counterpart (`mcp` is handled as a separate flag, HITL is an access-mode
-/// concern, and the OpenAPI gateway is not ported); `lsp` is out of scope.
+/// Java `TOOL_ALL_FULL` translated the same way. Adds memory, `generate`,
+/// `crawl_url` and `recall_history` over `TOOL_ALL_PUBLIC`. `mcp`/`openapi`/`hitl`
+/// have no tool counterpart (`mcp` is handled as a separate flag, HITL is an
+/// access-mode concern, and the OpenAPI gateway is not ported); `lsp` is out of
+/// scope.
 ///
 /// 契约 §1.5：`ask_user` 从 `**` 展开中剔除（Java `TOOL_ALL_FULL` 原有，此处
 /// 刻意不同步）。子代理的 question 帧会被转发层丢弃（team/mod.rs 的帧过滤），
@@ -609,10 +612,10 @@ const TOOL_ALL_PUBLIC: &[&str] = &[
 /// 父代理的机制不变，显式收尾是主代理专属语义）。
 const TOOL_ALL_FULL: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "ls", "bash", "bash_output",
-    "skillread", "skillrefresh", "skillsearch", "todowrite", "todoread",
-    "websearch", "webfetch", "codesearch", "task", "multitask", "await_tasks", "code", "now",
-    "memory_extract", "memory_search", "memory_recall", "memory_prune", "memory_consolidate",
-    "recall_history", "add_model", "generate", "crawl_url",
+    "skillread", "todowrite", "todoread",
+    "websearch", "webfetch", "codesearch", "task", "multitask", "await_tasks", "now",
+    "memory_extract", "memory_search", "memory_recall",
+    "recall_history", "generate", "crawl_url",
 ];
 
 /// Java `TOOL_PI`.
@@ -761,45 +764,39 @@ mod tests {
         }
     }
 
-    /// `explore` declares `skill`, which is two tools here.
+    /// `explore` declares `skill`, which is `skillread` alone now that
+    /// `skillrefresh` / `skillsearch` are gone.
     #[test]
-    fn skill_alias_expands_to_both_skill_tools() {
+    fn skill_alias_expands_to_skillread() {
         let m = builtins();
         let a = m.get("explore").unwrap();
         assert!(a.tools.contains(&"skillread".to_string()), "{:?}", a.tools);
-        assert!(a.tools.contains(&"skillrefresh".to_string()), "{:?}", a.tools);
+        assert!(
+            !a.tools.contains(&"skillrefresh".to_string())
+                && !a.tools.contains(&"skillsearch".to_string()),
+            "removed skill tools must not reappear in a whitelist: {:?}",
+            a.tools
+        );
     }
 
     /// An agent declaring a Java-vocabulary tool this kernel does not implement
     /// must have it dropped silently — erroring would make the agent unusable,
     /// and keeping the literal name would put a tool in the whitelist that the
     /// registry cannot execute. `lsp` is the standing example: it is in Java's
-    /// `TOOL_ALL_FULL` and is deliberately not ported here.
-    ///
-    /// `code` and `codesearch` used to be in that same boat; both now have real
-    /// tools and `expand_one` arms. `code` was however REMOVED from explore.md:
-    /// the `code` tool writes `.gwork/WORK.md` and `.git/info/exclude` on every
-    /// run, and `explore` promises the model "没有文件写权限" — the whitelist
-    /// would have made that promise false (review finding P1-⑤). It stays on
-    /// the general agent, which makes no such promise. `codesearch` is a pure
-    /// query tool and stays.
+    /// `TOOL_ALL_FULL` and is deliberately not ported here. `code` joined it when
+    /// the `code` tool was removed.
     #[test]
     fn unknown_java_tools_are_dropped_but_implemented_ones_survive() {
         // `lsp` has no counterpart and no `expand_one` arm → dropped.
         assert!(expand_one("lsp").is_empty(), "lsp must not resolve to any tool");
+        // `code` is gone as a tool, so its arm is gone too → dropped.
+        assert!(expand_one("code").is_empty(), "code must not resolve to any tool");
 
         let m = builtins();
         let a = m.get("explore").unwrap();
         // explore.md declares `codesearch` (pure query, no writes) — implemented,
         // so it must survive the expansion.
         assert!(a.tools.contains(&"codesearch".to_string()), "{:?}", a.tools);
-        // …but NOT `code`: it writes WORK.md/.git/info/exclude, and explore
-        // promises no write access.
-        assert!(
-            !a.tools.contains(&"code".to_string()),
-            "explore promises 没有文件写权限 but its whitelist contains the writing `code` tool: {:?}",
-            a.tools
-        );
         // …and the agent still has the tools that always existed.
         assert!(a.tools.contains(&"grep".to_string()));
         assert!(a.tools.contains(&"websearch".to_string()));

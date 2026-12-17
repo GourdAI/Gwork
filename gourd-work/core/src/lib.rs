@@ -35,9 +35,12 @@ pub mod official;
 pub mod attachments;
 pub mod changes;
 pub mod compress;
+pub mod computer;
 pub mod ephemeral;
 pub mod loop_task;
-pub mod channels;
+/// 设备中转（device_link）的 WS 传输层 + 重连退避：原住在已删除的
+/// `channels`（IM 通道）模块里，但桌面壳 device_link.rs 依赖它。
+pub mod link_ws;
 pub mod acp;
 pub mod projects;
 pub mod filer;

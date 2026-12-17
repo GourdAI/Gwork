@@ -131,7 +131,7 @@
             $toolbar.hide();
             html = '<div class="mcp-empty-state">'
                 + '<div class="mcp-empty-icon"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></div>'
-                + '<div class="mcp-empty-title">' + GourdI18n.t('settings.channel.channel_status_not_connected') + '</div>'
+                + '<div class="mcp-empty-title">' + GourdI18n.t('settings.mcp.not_connected') + '</div>'
                 + '<div class="mcp-empty-desc">' + GourdI18n.t('settings.openapi.desc') + '</div></div>';
         } else if (apis.length === 0) {
             $toolbar.hide();

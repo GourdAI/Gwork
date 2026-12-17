@@ -14,7 +14,7 @@
 //! The old Tauri shell (`gourd-ai-tauri/src-tauri/src/window.rs`) did install
 //! both handlers. Porting the kernel to Rust dropped them, which silently broke
 //! all 31 `target="_blank"` sites in `ui/` (`app-settings-about.js`,
-//! `app-channel-config.js`, `chat.html`, …).
+//! `chat.html`, …).
 //!
 //! # Deliberate divergence from the old shell
 //!
@@ -129,18 +129,47 @@ pub fn is_external_openable(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
 
+/// A log-safe URL label: only the parsed scheme, host, and optional port.
+/// Never include userinfo, path, query, or fragment (OAuth URLs contain state
+/// and PKCE parameters in the query string).
+fn safe_url_label(url: &Url) -> String {
+    let raw_host = match url.host_str() {
+        Some(host) => host,
+        None => return url.scheme().to_string(),
+    };
+    // host_str serializes IPv6 literals with brackets on current `url` versions;
+    // retain them if present and add brackets if the returned representation is bare.
+    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+        format!("[{}]", raw_host)
+    } else {
+        raw_host.to_string()
+    };
+    match url.port() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
+    }
+}
+
 /// Open an external URL in the system browser, if the scheme guard allows it.
 pub fn open_external(app: &AppHandle, url: &Url) {
+    let label = safe_url_label(url);
     if !is_external_openable(url) {
         warn!(
             "[external-link] refusing to hand a non-http(s) URL to the OS: {}",
-            url
+            label
         );
         return;
     }
-    info!("[external-link] opening in system browser: {}", url);
-    if let Err(e) = tauri_plugin_shell::ShellExt::shell(app).open(url.as_str(), None) {
-        warn!("[external-link] failed to open {}: {}", url, e);
+    info!("[external-link] opening in system browser: {}", label);
+    if tauri_plugin_shell::ShellExt::shell(app)
+        .open(url.as_str(), None)
+        .is_err()
+    {
+        // Shell errors may echo the full argument (including OAuth query data).
+        warn!(
+            "[external-link] failed to open {}: shell open operation failed",
+            label
+        );
     }
 }
 
@@ -249,6 +278,65 @@ mod tests {
 
     /* The scheme guard is what keeps a cancelled `file://` navigation from
     launching the file's associated program. */
+    #[test]
+    fn safe_url_label_drops_userinfo_path_query_and_fragment() {
+        let url = u(
+            "https://alice:password@oauth.example:8443/sensitive/path?state=state-secret&code_challenge=pkce-secret#fragment-secret",
+        );
+        assert_eq!(safe_url_label(&url), "https://oauth.example:8443");
+        for secret in [
+            "alice",
+            "password",
+            "sensitive",
+            "path",
+            "state-secret",
+            "pkce-secret",
+            "fragment-secret",
+        ] {
+            assert!(
+                !safe_url_label(&url).contains(secret),
+                "label leaked {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_url_label_preserves_ipv6_host_and_nondefault_port() {
+        let url = u("https://user:password@[2001:db8::1]:8443/private?token=secret#fragment");
+        assert_eq!(safe_url_label(&url), "https://[2001:db8::1]:8443");
+    }
+
+    #[test]
+    fn safe_url_label_omits_default_ports() {
+        assert_eq!(
+            safe_url_label(&u("http://example.com:80/path")),
+            "http://example.com"
+        );
+        assert_eq!(
+            safe_url_label(&u("https://example.com:443/path")),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn safe_url_label_keeps_nondefault_ports() {
+        assert_eq!(
+            safe_url_label(&u("http://example.com:8080/path")),
+            "http://example.com:8080"
+        );
+    }
+
+    #[test]
+    fn safe_url_label_for_hostless_schemes_contains_only_scheme() {
+        for (input, expected) in [
+            ("file:///private/secret.txt", "file"),
+            ("mailto:user@example.com?subject=secret", "mailto"),
+            ("javascript:alert(1)", "javascript"),
+        ] {
+            assert_eq!(safe_url_label(&u(input)), expected);
+        }
+    }
+
     #[test]
     fn only_http_schemes_may_be_handed_to_the_os() {
         for s in ["https://www.gourdwork.com/", "http://example.com/"] {

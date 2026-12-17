@@ -191,6 +191,9 @@
         net: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>'
     };
 
+    // 弹窗左上角的警示徽标（与电脑控制确认框同族：一眼看出这是不可逆授权）
+    var BADGE_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+
     function riskItemHtml(kind) {
         var nameKey = 'app.access_risk_' + kind;
         var descKey = nameKey + '_desc';
@@ -216,8 +219,12 @@
         }
 
         var html = '<div class="access-confirm">'
+            + '<div class="access-confirm-head">'
+            + '<span class="access-confirm-badge">' + BADGE_ICON + '</span>'
+            + '<div class="access-confirm-heading">'
             + '<div class="access-confirm-title" data-i18n="app.access_confirm_title">' + esc(t('app.access_confirm_title')) + '</div>'
             + '<div class="access-confirm-desc" data-i18n="app.access_confirm_desc">' + esc(t('app.access_confirm_desc')) + '</div>'
+            + '</div></div>'
             + '<div class="access-risk-list">'
             + riskItemHtml('file')
             + riskItemHtml('cmd')
@@ -225,6 +232,7 @@
             + '</div>'
             + '<label class="access-ack">'
             + '<input type="checkbox" class="access-ack-checkbox"/>'
+            + '<span class="access-ack-box" aria-hidden="true"></span>'
             + '<span class="access-ack-text" data-i18n="app.access_ack">' + esc(t('app.access_ack')) + '</span>'
             + '</label>'
             + '<div class="access-confirm-btns">'
@@ -248,9 +256,11 @@
             success: function (layero) {
                 var $ack = layero.find('.access-ack-checkbox');
                 var $allow = layero.find('.access-allow-btn');
-                // 未勾选风险确认时，「允许完全访问」置灰禁用；勾选后才可点
+                var $ackRow = layero.find('.access-ack');
+                // 未勾选风险确认时按钮保持 ghost 禁用态；勾选后才亮起为危险实底
                 $ack.on('change', function () {
                     $allow.prop('disabled', !this.checked);
+                    $ackRow.toggleClass('is-checked', this.checked);
                 });
                 $allow.on('click', function () {
                     if ($ack.length && !$ack.prop('checked')) return;

@@ -100,6 +100,7 @@ function compileCjs(absPath) {
     return out.outputText;
 }
 
+let fgMod = null;
 function loadHook(env) {
     const code = compileCjs(HOOK_PATH);
     const mod = { exports: {} };
@@ -114,6 +115,7 @@ function loadHook(env) {
             .replace('function prependRoundsPage(id, frames, epoch) {', 'function prependRoundsPage(id, frames, epoch) { console.error("PREPEND enter", id, frames.length, epoch, earlierEpoch);')
             .replace(/if \(segment\.length === 0\) return;/g, 'if (segment.length === 0) { console.error("PREPEND empty segment", id); return; }')
             .replace('if (current == null || epoch !== earlierEpoch) return;', 'if (current == null || epoch !== earlierEpoch) { console.error("PREPEND stale", id, epoch, earlierEpoch, current == null); return; }')
+            .replace('const realId: string = realSessionIdOf(id)', 'console.error("FILL enter id=" + id + " msgText=" + JSON.stringify(msg.text) + " inShadow=" + (conv.messages.indexOf(msg) >= 0)); const realId: string = realSessionIdOf(id)')
             .replace('current.messages = segment.concat(current.messages);', 'console.error("PREPEND concat", id, segment.length, current.messages.length, current === conversations.value.find((c) => c.id === id)); current.messages = segment.concat(current.messages); console.error("PREPEND after", conversations.value.find((c) => c.id === id).messages.length);');
     }
     const req = (spec) => {
@@ -139,6 +141,16 @@ function loadHook(env) {
             m = { bareToolName: (n) => n || '', resolveToolLabel: (n, title) => title || n || 'tool' };
         } else if (spec.includes('gwork-auth')) {
             m = { gworkSignedIn: () => ({ value: true }) };
+        } else if (spec.includes('app-foreground')) {
+            // 【真实模块直装】app-foreground.ts 零依赖，直接 transpile 执行：
+            // 「后台→前台」跃迁才通知订阅者的语义必须与真机逐字一致，不做 mock。
+            if (fgMod == null) {
+                const fgCode = compileCjs(path.join(APP, 'utils', 'app-foreground.ts'));
+                const fg = { exports: {} };
+                new Function('module', 'exports', fgCode)(fg, fg.exports);
+                fgMod = fg.exports;
+            }
+            m = fgMod;
         } else if (spec.includes('gwork-link')) {
             m = env.link;
         } else if (spec.includes('task-notify')) {
@@ -432,6 +444,7 @@ function makeRuntime(opts) {
             onSessionListChanged: (fn) => { listChangedHandler = fn; },
             // §3.5 任务收尾通知订阅（同一「*」通道；真实实现在 gwork-link.ts handleEnvelope 里
             // 先于 sessionId 守卫分发，sim 的 link 是 mock，这里直接给 task-notify 桩用）
+            reviveLink: () => { env.reviveCalls = (env.reviveCalls || 0) + 1; },
             onTaskFinished: (fn) => { taskFinishedHandler = fn; },
             offTaskFinished: () => { taskFinishedHandler = null; },
         },
@@ -447,6 +460,9 @@ function makeRuntime(opts) {
             if (fn != null) fn(sid, frame);
         },
         resume() { if (resumedHandler != null) resumedHandler(); },
+        /** 模拟 App 退后台 / 回前台（走真实 app-foreground 模块的跃迁语义） */
+        background() { fgMod.setAppForeground(false); },
+        foreground() { fgMod.setAppForeground(true); },
         /** 模拟内核经 device_link 透传的列表变更提示帧 */
         listChanged(reason) { if (listChangedHandler != null) listChangedHandler(reason || 'created'); },
         /** 模拟内核经 device_link 透传的任务收尾通知帧（S31） */
@@ -600,8 +616,8 @@ async function scenario(name, fn) {
 
 async function main() {
 if (process.env.SIM_DUMP != null && process.env.SIM_DUMP.length > 0) { await dumpDiag(); return; }
-/* S1 首屏一页上屏 + 更早轮延迟前插 + 接流不被翻页阻塞 */
-await scenario('S1 长会话首屏只拉一页立即上屏，更早轮 3s 后后台前插', async () => {
+/* S1 首屏一页上屏 + 更早轮【按需】前插（2026-12-12 用户驱动分页） */
+await scenario('S1 长会话首屏只拉一页立即上屏，更早轮由用户触发按页前插', async () => {
     const sid = 'work-s1';
     const rt = await makeRuntime({ sessionId: sid, latency: 300 });
     seedRounds(rt.dev, sid, 45); // 45 轮 × 7 帧 = 315 帧
@@ -609,21 +625,43 @@ await scenario('S1 长会话首屏只拉一页立即上屏，更早轮 3s 后后
     const opening = rt.api.setActive(sid);
     await rt.clock.tick(1500); // 首屏链路：replay(300)+probe(300)+pendingQuestion(300)
     const visible = rt.conv.messages.length;
-    // 【2026-11-30 首屏轮数 10→4 · 弱网白屏】首屏响应体是 UTS 同步 JSON.parse 的输入，
-    // 轮数减半再减半换首屏时长；剩余轮次由下方 3s 后的后台翻页自动补全，历史不丢。
-    assert.ok(visible >= 6 && visible <= 10, '首屏应只有最新 4 轮(约8条)，实际 ' + visible);
-    assert.deepEqual(userTexts(rt.conv).slice(0, 1), ['Q42'], '首屏第一条应是第 42 轮的提问');
+    // 【2026-12-12 首屏轮数 4→1 · 实测定案】首屏只拉【最新一轮】：响应体是 UTS 同步
+    // JSON.parse 的输入，弱网下传输+解析都是白屏时长；且实测 rounds=4&maxBytes=8MB 在
+    // 94 条真实会话里有 10 条首屏丢掉了用户自己最后一句提问。rounds=1 让「最新一轮」
+    // 成为原子单位，天然保证首屏 = 你的提问 + AI 完整回答；更早轮由用户到顶/点击前插。
+    assert.ok(visible >= 2 && visible <= 3, '首屏应只有最新 1 轮(用户行+AI 行)，实际 ' + visible);
+    assert.deepEqual(userTexts(rt.conv), ['Q45'], '首屏必须且只有最后一句提问（不得被预算切掉）');
     const firstScreenAt = rt.clock.now() - t0;
     assert.ok(firstScreenAt <= 1500, '首屏必须 1.5s 内完成（旧实现全量倒拉要 45/10×300ms 以上）');
-    const roundsCallsBefore = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && r.query.includes('beforeSeq')).length;
-    assert.equal(roundsCallsBefore, 0, '首屏阶段绝不能发起更早轮翻页');
-    // 45 轮 − 首屏 4 轮 = 41 轮 → 翻页 8 轮/页 → 6 页（300ms/页）；宽裕给 8 页的时钟
-    await rt.clock.tick(3000 + 300 * 8);
+    // 【2026-12-12 回归锁】没有用户触发就绝不自动翻页：等 10s 也不得多发一次请求
+    await rt.clock.tick(10_000);
+    const autoCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && r.query.includes('beforeSeq')).length;
+    assert.equal(autoCalls, 0, '更早轮绝不能后台自动翻页（用户驱动分页）');
+    assert.equal(rt.api.earlierHasMore(sid), true, 'hasMore 必须驱动顶部「加载更早」入口');
+    // 用户触发：每次一页 8 轮。45−1=44 轮 → 6 页（8×5+4）
+    for (let page = 0; page < 6; page++) {
+        assert.equal(rt.api.earlierIsLoading(sid), false, '页间不得残留在途标记');
+        rt.api.loadEarlier(sid);
+        await rt.clock.tick(400); // 单页 300ms RTT + 余量
+    }
     assert.deepEqual(userTexts(rt.conv)[0], 'Q1', '更早轮应前插到头部且顺序正确');
     assert.deepEqual(userTexts(rt.conv), Array.from({ length: 45 }, (_, i) => 'Q' + (i + 1)), '45 轮提问必须按序齐全');
+    assert.equal(rt.api.earlierHasMore(sid), false, '翻尽后入口必须消失');
     assert.equal(rt.conv.messages.filter((m) => m.role === 'ai' && m.status === 'processing').length, 0, '历史不得残留转圈占位');
     assert.ok(!rt.conv.messages.some((m) => m.id.includes('#earlier')), '影子会话不得泄漏进真实列表');
     assert.ok(!rt.api.conversations.value.some((c) => c.id.includes('#earlier')), '影子会话必须从列表移除');
+    // 单飞：在途时连点不得叠请求
+    const rt2 = await makeRuntime({ sessionId: 'work-s1b', latency: 300 });
+    seedRounds(rt2.dev, 'work-s1b', 20);
+    rt2.api.setActive('work-s1b');
+    await rt2.clock.tick(1500);
+    const before = rt2.dev.requests.filter((r) => r.query.includes('beforeSeq')).length;
+    rt2.api.loadEarlier('work-s1b');
+    rt2.api.loadEarlier('work-s1b');
+    rt2.api.loadEarlier('work-s1b');
+    await rt2.clock.tick(600);
+    const after = rt2.dev.requests.filter((r) => r.query.includes('beforeSeq')).length;
+    assert.equal(after - before, 1, '在途单飞：连点只发一页请求');
 });
 
 /* S2 新桌面：运行中任务 live 帧驱动正文与 done 收口 */
@@ -665,6 +703,63 @@ await scenario('S2 运行中任务：GET 建订阅后 live 帧上屏，done 收�
     const calls = watchdogProbes();
     await rt.clock.tick(60_000);
     assert.equal(watchdogProbes(), calls, '终态后看门狗不得再发探针');
+});
+
+/* S2b Responses 空白正文帧：纯空白 text 不是批次边界（桌面 blank-text-not-batch-boundary 同款） */
+await scenario('S2b Responses 空白 text 帧不收口批次，真正文才收口', async () => {
+    const sid = 'work-s2b';
+    const rt = await makeRuntime({ sessionId: sid });
+    let seq = 1;
+    rt.dev.running = true;
+    rt.dev.runId = 'run-2b';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-2b', ...(extra || {}) });
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    assert.ok(rt.frameHandlers.has(sid), '回归场景必须先建立 live 订阅');
+
+    // Responses output_text.delta 的真实形态：推理回合开头可能连续下发纯空白 text。
+    rt.dev.emit(f('user', { text: 'Q2b' }), rt.hooks);
+    rt.dev.emit(f('action_start', { actionId: 'blank-a1', toolName: 'bash', args: { command: 'printf ok' } }), rt.hooks);
+    rt.dev.emit(f('text', { text: ' ' }), rt.hooks);
+    rt.dev.emit(f('text', { text: '\n\t' }), rt.hooks);
+    rt.dev.emit(f('reason', { text: '仍在思考' }), rt.hooks);
+    await rt.clock.tick(200);
+
+    let tail = lastAi(rt.conv);
+    let lids = tail.blocks.filter((b) => b.kind === 'batch');
+    assert.equal(lids.length, 1, '连续空白正文帧不得拆出第二个批次');
+    assert.equal(lids[0].status, 'loading', '空白正文后原批次必须仍在运行态');
+    assert.ok(tail.blocks.some((b) => b.kind === 'tool' && b.actionId === 'blank-a1' && b.batchId === lids[0].id),
+        '空白正文后的工具行必须继续归入原批次');
+    assert.ok(tail.blocks.some((b) => b.kind === 'thinking' && b.batchId === lids[0].id),
+        '空白正文后的思考行必须继续归入原批次');
+
+    // 真正可见正文仍是边界：收口第一批；下一工具开第二批。
+    rt.dev.emit(f('text', { text: '可见正文' }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    lids = tail.blocks.filter((b) => b.kind === 'batch');
+    assert.equal(lids.length, 1, '真正文到达前仍只有第一批');
+    assert.notEqual(lids[0].status, 'loading', '真正文必须收口第一批');
+
+    rt.dev.emit(f('action_start', { actionId: 'blank-a2', toolName: 'read', args: { file_path: 'x.ts' } }), rt.hooks);
+    rt.dev.emit(f('text', { text: ' ' }), rt.hooks);
+    rt.dev.emit(f('text', { text: '\r\n' }), rt.hooks);
+    await rt.clock.tick(200);
+    tail = lastAi(rt.conv);
+    lids = tail.blocks.filter((b) => b.kind === 'batch');
+    assert.equal(lids.length, 2, '真正文后的新工具必须开启第二批');
+    assert.equal(lids[1].status, 'loading', '第二批中的空白正文不得提前收口');
+    assert.ok(tail.blocks.some((b) => b.kind === 'tool' && b.actionId === 'blank-a2' && b.batchId === lids[1].id),
+        '第二批工具行必须归入新批次');
+
+    rt.dev.emit(f('text', { text: '第二段正文' }), rt.hooks);
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.ok(tail.blocks.filter((b) => b.kind === 'batch').every((b) => b.status !== 'loading'),
+        '场景收尾后不得残留 loading 批次');
 });
 
 /* S3 旧桌面兜底：无 live 帧，看门狗 15s 对账收口 */
@@ -771,9 +866,15 @@ await scenario('S6a 双击打开同一会话：历史加载单飞不重复重建
     rt.api.setActive(sid);
     rt.api.setActive(sid); // 同一 id 抽屉+首页双触发
     await rt.clock.tick(2000);
-    const firstPageCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && !r.query.includes('beforeSeq') && r.query.includes('rounds=4')).length;
+    // 【首屏轮数 2026-12-12 定案 = 1】首屏请求形态必须是 rounds=1 且不带 beforeSeq。
+    // 注意必须与看门狗探针（同样 rounds=1 但带 meta=1）区分开，否则会把探针误计成首页。
+    const firstPageCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && !r.query.includes('beforeSeq') && !r.query.includes('meta=1') && !r.query.includes('afterSeq') && /rounds=1($|&)/.test(r.query)).length;
     assert.equal(firstPageCalls, 1, 'rebuildHistory 必须单飞（两次 setActive 只拉一次首页）');
-    await rt.clock.tick(10_000);
+    // 按需分页（2026-12-12）：25−1=24 轮 → 3 页（8+8+8），逐页触发
+    for (let p = 0; p < 3; p++) {
+        rt.api.loadEarlier(sid);
+        await rt.clock.tick(400);
+    }
     assert.deepEqual(userTexts(rt.conv), Array.from({ length: 25 }, (_, i) => 'Q' + (i + 1)), '消息不得重复/错序');
 });
 
@@ -809,7 +910,12 @@ await scenario('S7 更早轮带图前插：meta 请求必须打真实会话 id�
     q2.text = '';
     q2.imagePaths = ['attachments/pic.png'];
     rt.api.setActive(sid);
-    await rt.clock.tick(3000 + 50 * 10 + 500);
+    await rt.clock.tick(50 * 10 + 500);
+    // 带图轮 Q2 在更早页：按需分页（2026-12-12），14−4=10 轮 → 2 页（8+2）
+    rt.api.loadEarlier(sid);
+    await rt.clock.tick(50 * 10 + 500);
+    rt.api.loadEarlier(sid);
+    await rt.clock.tick(50 * 10 + 500);
     const userRow = rt.conv.messages.find((m) => m.role === 'user' && m.imageUrls.length > 0);
     assert.ok(userRow != null, '更早轮的图片必须升级成 dataUrl 可见');
     assert.ok(rt.dev.metaRequests.length > 0, '应发起 meta 请求');
@@ -1021,8 +1127,11 @@ await scenario('S11 真实落盘流回放：过程块/用户行/正文齐全（�
     assert.ok(totalBlocks > 0, '真实流回放必须还原过程块（工具/思考/批次），不得只剩正文');
     assert.ok(aiMsgs.some((m) => m.text.length > 0 || m.blocks.some((b) => b.kind === 'text')), '正文必须可见');
     assert.equal(msgs.filter((m) => m.role === 'ai' && m.status === 'processing').length, 0, '已完成流不得残留转圈');
-    // 翻更早轮后用户行总数应与流内 user 帧数一致（去重口径下）
-    await rt.clock.tick(3000 + 200 * 30);
+    // 按需翻更早轮（2026-12-12 用户驱动）：逐页触发直到翻尽，用户行不得丢
+    for (let p = 0; p < 40 && rt.api.earlierHasMore(sid); p++) {
+        rt.api.loadEarlier(sid);
+        await rt.clock.tick(300);
+    }
     const realUserCount = realEvents.filter((e) => e.type === 'user' && (e.text || '').length > 0).length;
     const shownUsers = rt.conv.messages.filter((m) => m.role === 'user').length;
     assert.ok(shownUsers >= Math.min(realUserCount, usersInPage.length), '更早轮前插不得丢用户行');
@@ -1166,11 +1275,19 @@ await scenario('S15 展开摘要见全过程+回填按轮序数不串轮', async
     ].forEach((fr) => rt.dev.append(fr));
     rt.api.setActive(sid);
     await rt.clock.tick(800);
+    // 【首屏 rounds=1 · 2026-12-12】首屏只有最新一轮，轮1 必须由用户翻页带回来。
+    rt.api.loadEarlier(sid);
+    await rt.clock.tick(800);
     const ais = rt.conv.messages.filter((m) => m.role === 'ai');
     assert.equal(ais.length, 2, 'replay must render two turns (got ' + ais.length + ')');
     const turn1 = ais[0];
     const turn2 = ais[1];
-    assert.equal(turn1.text, 'final-A', 'turn-1 backfill at turn-switch must take the snapshot row of its own ordinal (no cross-turn bleed)');
+    // 【2026-12-12 锚点改按提问文本】旧「按会话内第 k 条 AI 行取快照第 k 行」的两个前提
+    // 都被实测推翻：快照行与轮不是 1:1（work-mv9jmo50 4 轮 8 条 ASSISTANT 行），且分段
+    // 加载后屏幕上的第 k 条不是全会话第 k 条 —— rounds=1 后首屏 k=0 会把第一条正文写进末轮。
+    // 现在按本轮提问文本定位快照，取该轮之后最后一条非空 ASSISTANT；同文多候选无法唯一
+    // 消歧时放弃回填（错轮正文比空正文更糟）。这里 Q15a 唯一命中 → 取 final-A，不得取 final-B。
+    assert.equal(turn1.text, 'final-A', 'backfill must anchor on this turn own prompt text and never bleed another turn body');
     assert.equal(turn2.text, 'live body B', 'turn-2 replayed text must not be overwritten by backfill');
     const lids = () => turn2.blocks.filter((b) => b.kind === 'batch');
     assert.ok(lids().length > 0 && lids().every((b) => b.batchCollapsed), 'settlement must collapse batch lids');
@@ -1335,7 +1452,11 @@ await scenario('S18 已完成任务停留中桌面端发新消息：移动端必
     await drainMicrotasks();
     tail = lastAi(rt.conv);
     assert.equal(tail.status, 'done', '新轮 done 必须收口');
-    assert.deepEqual(userTexts(rt.conv)[0], 'Q1', '历史轮次不得被新轮接管打乱');
+    // 【首屏 rounds=1 · 2026-12-12】首屏只有 Q2，Q1 由用户翻页带回；翻页后历史轮次
+    // 仍必须保持在头部、新轮 Q3 在尾部——前插不得打乱既有顺序。
+    rt.api.loadEarlier(sid);
+    await rt.clock.tick(500);
+    assert.deepEqual(userTexts(rt.conv), ['Q1', 'Q2', 'Q3'], '历史轮次不得被新轮接管打乱');
 
     // ② 旧桌面（gate 不建订阅，帧不达）：空闲对账探针 15s 发现 running=true →
     //    attachRemoteRun 补帧上屏；结束后看门狗收口
@@ -1457,6 +1578,9 @@ await scenario('S20 孤儿盖子：done/切轮后任何消息不得残留「正�
     ].forEach((fr) => rt.dev.append(fr));
     rt.api.setActive(sid);
     await rt.clock.tick(2000);
+    // 【首屏 rounds=1 · 2026-12-12】首屏只有最后一轮，轮1 必须由用户翻页带回来。
+    rt.api.loadEarlier(sid);
+    await rt.clock.tick(1000);
     const allAi = rt.conv.messages.filter((m) => m.role === 'ai');
     assert.ok(allAi.length >= 2, '两轮 AI 消息都必须回放出来');
     allAi.forEach((m, i) => {
@@ -2788,6 +2912,238 @@ await scenario('S32e 历史骨架：加载态驱动，且旧任务收尾不得�
     await drainMicrotasks();
     assert.equal(rt.api.historyLoading.value, false, '重试完成后骨架撤掉');
 });
+/* S33 【2026-12-11 用户报障】运行中任务 → App 切后台 → 再切回来：
+ * 后台期间 live 帧全部丢失（链路/定时器被系统冻结），且没有任何 resumed 事件。
+ * 回前台这一刻必须主动补帧，把后台期间设备端新产出的帧补进消息里，
+ * 否则用户看到的就是「运行中信息不再加载，只有顶部执行时间在跳」。 */
+await scenario('S33 回前台必须主动补帧（不依赖链路 resumed 事件）', async () => {
+    const sid = 'work-s33';
+    const rt = await makeRuntime({ sessionId: sid });
+    let seq = seedRounds(rt.dev, sid, 3);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-4';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-4', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q4' }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(200);
+    assert.ok(rt.frameHandlers.has(sid), '运行中会话必须已接流');
+    const before = aiTextOf(lastAi(rt.conv));
+
+    // ── 退后台 ──
+    rt.hooks.background();
+    // 后台期间设备端继续产出：帧落盘（dev.append）但 live 投递一律丢失
+    const bg1 = f('action_start', { actionId: 'a4', toolName: 'bash', args: { command: 'ls' } });
+    const bg2 = f('action_end', { actionId: 'a4', toolName: 'bash', text: 'ok', durationMs: 80 });
+    const bg3 = f('text', { text: '后台期间产出的正文' });
+    rt.dev.append(bg1); rt.dev.append(bg2); rt.dev.append(bg3);
+    assert.ok(!aiTextOf(lastAi(rt.conv)).includes('后台期间产出的正文'), '后台期间 live 帧本端收不到（前提）');
+
+    // ── 回前台（链路没有发任何 resumed 事件）──
+    rt.hooks.foreground();
+    await rt.clock.tick(500);
+
+    assert.ok(rt.env.reviveCalls >= 1, '回前台必须复验链路（reviveLink）');
+    const tail = lastAi(rt.conv);
+    assert.ok(aiTextOf(tail).includes('后台期间产出的正文'),
+        '回前台必须把后台期间落盘的帧补进消息里（实际正文：' + JSON.stringify(aiTextOf(tail).slice(-60)) + '）');
+    assert.ok(tail.blocks.some((b) => b.kind === 'tool' && b.actionId === 'a4'), '后台期间的工具卡也必须补回来');
+    assert.equal(tail.status, 'processing', '仍在运行的会话必须保持运行态');
+    assert.ok(aiTextOf(tail).includes(before) || before.length === 0, '补帧不得破坏已有正文');
+
+    // 之后 live 帧照常驱动（补帧不得让会话变成「不再接流」）
+    rt.dev.emit(f('text', { text: ' | 回前台后的增量' }), rt.hooks);
+    await rt.clock.tick(300);
+    assert.ok(aiTextOf(lastAi(rt.conv)).includes('回前台后的增量'), '回前台后 live 帧必须继续上屏');
+});
+
+/* S33b 回前台补帧不得重复渲染（后台期间已经上屏的帧不会被再消费一遍） */
+await scenario('S33b 回前台补帧幂等：不得把已有历史重复渲染一遍', async () => {
+    const sid = 'work-s33b';
+    const rt = await makeRuntime({ sessionId: sid });
+    let seq = seedRounds(rt.dev, sid, 3);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-4';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-4', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q4' }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(200);
+    const usersBefore = userTexts(rt.conv).length;
+    const msgCountBefore = rt.conv.messages.length;
+    rt.hooks.background();
+    rt.hooks.foreground();
+    await rt.clock.tick(500);
+    assert.equal(userTexts(rt.conv).length, usersBefore, '补帧不得让用户行重复');
+    assert.equal(rt.conv.messages.length, msgCountBefore, '没有新帧时补帧不得增加任何消息');
+});
+
+/* S34 【2026-12-11 用户报障「不切后台、跑久了运行中信息也不再加载，只有顶部计时在跳」】
+ * 真因：resumeRunning / 退避重试在「补帧成功」时调 cancelResumeRetry，而它连同
+ * 【运行看门狗】一起撤掉且永不重武装 → 之后 live 帧一旦漏收就再没有任何机制发现
+ * 设备端的新帧 / 结束态。补帧成功 ≠ 会话终态：仍在 running 的会话看门狗必须在位。 */
+await scenario('S34 补帧成功后看门狗必须仍在位：live 断流后仍能对账补帧并收口', async () => {
+    const sid = 'work-s34';
+    const rt = await makeRuntime({ sessionId: sid });
+    let seq = seedRounds(rt.dev, sid, 3);
+    rt.dev.running = true;
+    rt.dev.runId = 'run-4';
+    const f = (type, extra) => ({ eventSeq: seq++, type, sessionId: sid, runId: 'run-4', ...(extra || {}) });
+    rt.dev.append(f('user', { text: 'Q4' }));
+    rt.api.setActive(sid);
+    await rt.clock.tick(200);
+    assert.equal(lastAi(rt.conv).status, 'processing', '运行中会话尾条必须 processing');
+
+    // ── 一次成功的补帧（列表变更提示 → refresh → resumeRunning → catchUpFrames ok）──
+    // 旧实现在这里就把看门狗撤了。
+    // 【列表行必须带内核权威 running=true】真实 /web/chat/sessions 行带 running
+    // （与 replay 同一 is_busy 权威态）；缺字段时 convFromSessionRow 会 unmarkRunning，
+    // 那是模拟失真、不是被测缺陷——这里按真实契约给行带上 running。
+    rt.dev.sessionRows = [{ sessionId: sid, label: 'sim', time: rt.clock.now(), running: true }];
+    rt.hooks.listChanged('created');
+    await rt.clock.tick(1000);
+
+    // ── live 链路断流：桌面 gate 订阅没了（重连/旧桌面/弱网丢帧），帧只落盘不到手机 ──
+    rt.dev.gateEnabled = false;
+    rt.dev.subscribers.clear();
+    rt.dev.append(f('text', { text: '断流期间产出的正文' }));
+    rt.dev.append(f('done', {}));
+    rt.dev.running = false;
+    // 断流后 live 帧确实到不了（前提），只能靠看门狗对账补帧
+    assert.ok(!aiTextOf(lastAi(rt.conv)).includes('断流期间产出的正文'), 'live 断流后帧本端收不到（前提）');
+
+    // ── 看门狗 15s 周期必须仍在跑：探针 + 补帧 + 收口 ──
+    await rt.clock.tick(15_000 + 2000);
+    const tail = lastAi(rt.conv);
+    assert.ok(aiTextOf(tail).includes('断流期间产出的正文'),
+        '补帧成功后看门狗不得被撤：断流期间落盘的正文必须被补回来（实际：' + JSON.stringify(aiTextOf(tail).slice(-60)) + '）');
+    assert.equal(tail.status, 'done', '看门狗必须把已结束的轮收口（否则永久「思考中」+ 计时空跳）');
+});
+
+/* S35 挂起多卡时序（2026-12-14 用户报障「问答卡画在审批卡下面」回归场景）：
+   一轮内先 HITL 审批挂起 → 批 → 续跑吐正文 → 再 ask_user 挂起 → 答 → 续跑吐正文。
+   两张卡与各自正文必须同气泡按帧序垂直排列；旧缺陷形态：续跑段被 ensureStreamingTail
+   新建气泡接管（尾条已被 done(suspended) 收成终态），问答卡落进新气泡画在审批卡下面。 */
+await scenario('S35 挂起多卡时序：审批卡→续跑正文→问答卡→续跑正文 同气泡按帧序', async () => {
+    const sid = 'work-s35';
+    const rt = await makeRuntime({ sessionId: sid });
+    let s = 1;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-35', ...(extra || {}) });
+    rt.dev.running = true;
+    rt.api.setActive(sid);
+    await rt.clock.tick(50);
+    rt.dev.emit(f('user', { text: 'Q35' }), rt.hooks);
+    rt.dev.emit(f('text', { text: 'PRE-A' }), rt.hooks);
+    await drainMicrotasks();
+    // ① HITL 审批挂起（内核帧序：hitl 帧先于 done(suspended)，react/mod.rs 挂起分支）
+    rt.dev.emit(f('hitl', { actionId: 'h-35', toolName: 'bash', command: 'npm install -g qhkit' }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.running = false;
+    rt.dev.emit(f('done', { suspended: true }), rt.hooks);
+    await drainMicrotasks();
+    let tail = lastAi(rt.conv);
+    assert.equal(tail.status, 'done', '挂起收口必须落终态');
+    const hitlCard = tail.blocks.find((b) => b.actionId === 'h-35');
+    assert.ok(hitlCard != null && hitlCard.interact === 'hitl' && hitlCard.status === 'warn', '审批卡必须待审批');
+    // ② 本端批准 → 续跑（必须锚定回卡所在尾条，不得新建气泡）
+    rt.api.approveHitl(sid, 'h-35', true);
+    await drainMicrotasks();
+    rt.dev.running = true;
+    rt.dev.emit(f('hitl_released', { actionId: 'h-35', approved: true }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('text', { text: 'MID-A' }), rt.hooks);
+    await rt.clock.tick(200);
+    // ③ 同一 run 续跑中再次 ask_user 挂起
+    rt.dev.emit(f('question', { actionId: 'q-35', toolName: 'ask_user', args: { questions: [{ header: '译文确认', options: [{ label: '按方案执行' }, { label: '暂不' }] }] } }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.running = false;
+    rt.dev.emit(f('done', { suspended: true }), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    const qCard = tail.blocks.find((b) => b.actionId === 'q-35');
+    assert.ok(qCard != null, '问答卡必须建在审批卡所在尾条（不得落进新气泡）');
+    assert.equal(rt.conv.messages.filter((m) => m.role === 'ai').length, 1,
+        '整轮必须保持单气泡（续跑/再挂起不得拆出第二条 AI 消息）');
+    // 垂直时序（展开态）：卡前正文 → 已闭环审批卡 → 续跑正文 → 待答问答卡
+    const order = renderOrder(tail, false);
+    const iPre = order.indexOf('TEXT:PRE-A');
+    const iHitl = order.indexOf('CARD:resolved');
+    const iMid = order.indexOf('TEXT:MID-A');
+    const iQ = order.indexOf('CARD:question');
+    assert.ok(iPre >= 0 && iHitl > iPre && iMid > iHitl && iQ > iMid,
+        '垂直时序必须是 正文→审批卡→续跑正文→问答卡（实际：' + JSON.stringify(order) + '）');
+    // ④ 作答第二段 → 续跑收口：最终正文 = 卡后新正文，已闭环卡常驻
+    rt.dev.running = true;
+    rt.api.answerQuestion(sid, 'q-35');
+    await drainMicrotasks();
+    rt.dev.emit(f('question_answered', { actionId: 'q-35', args: { answers: [{ index: 0, text: '按方案执行' }] } }), rt.hooks);
+    await drainMicrotasks();
+    rt.dev.emit(f('text', { text: 'POST-A' }), rt.hooks);
+    await rt.clock.tick(200);
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    tail = lastAi(rt.conv);
+    assert.equal(rt.conv.messages.filter((m) => m.role === 'ai').length, 1, '收口后仍必须单气泡');
+    assert.equal(tail.text, 'POST-A', '最终正文必须是最后一段续跑正文');
+    const finalOrder = renderOrder(tail, !tail.compactOpen && tail.summary.length > 0);
+    const iResolved = finalOrder.indexOf('CARD:resolved');
+    assert.ok(iResolved >= 0 && finalOrder.indexOf('FINAL:POST-A') > iResolved,
+        '收口折叠态：已闭环卡常驻、最终正文在卡后（实际：' + JSON.stringify(finalOrder) + '）');
+});
+
+/* S36 user 帧文本兜底竞态守卫（codereview 2026-12-14 修复的回归锁）：
+   本端 sendMessage 后登记（pendingUserEcho）还挂着时，到达的无 clientMessageId
+   user 帧若文本与登记【不等】（旧设备端把续跑/他端消息改写成别的文本），
+   不得被当本端 echo 误吞——必须按他端消息正常插入新轮，本地行文本不得被改写。
+   旧缺陷形态：本地提问行被续跑帧覆写成「作答前原文」，用户看到提问被回滚。 */
+await scenario('S36 在途发送期间文本不匹配的无 id user 帧：不得被 echo 兜底误吞', async () => {
+    const sid = 'work-s36';
+    const rt = await makeRuntime({ sessionId: sid });
+    await rt.clock.tick(300);
+    // 本端发送「继续」：乐观 user 行已插入，pendingUserEcho/pendingClientMsgId 已登记。
+    // 必须等 input POST 受理完成（dev.running 由 input 桩置 true），否则 mock 返回 busy
+    // 会回滚乐观行并清掉登记（sendMessage 的 busy 分支），竞态前提不成立
+    const p = rt.api.sendMessage(sid, '继续');
+    for (let i = 0; i < 40 && !rt.dev.running; i++) await drainMicrotasks();
+    await drainMicrotasks();
+    assert.equal(rt.dev.running, true, '前提：input 已受理（dev.running 置位）');
+    const localRow = rt.conv.messages.filter((m) => m.role === 'user').pop();
+    assert.ok(localRow != null && localRow.text === '继续', '本端乐观行必须是「继续」');
+    // 旧设备端续跑/他端消息：无 clientMessageId 且文本 ≠ 登记（改写文本）
+    rt.dev.running = true;
+    let s = 100;
+    const f = (type, extra) => ({ eventSeq: s++, type, sessionId: sid, runId: 'run-36', ...(extra || {}) });
+    rt.dev.emit(f('user', { text: '他端改写文本' }), rt.hooks);
+    await drainMicrotasks();
+    assert.equal(localRow.text, '继续', '本地行文本不得被文本不匹配的无 id 帧覆写');
+    assert.ok(rt.conv.messages.some((m) => m.role === 'user' && m.text === '他端改写文本'),
+        '文本不匹配的无 id 帧必须按他端消息正常插入（不得被 echo 兜底误吞）');
+    rt.dev.running = false;
+    rt.dev.emit(f('done', {}), rt.hooks);
+    await drainMicrotasks();
+    await p;
+
+    // 对照分支：本端 echo 回显帧（无 clientMessageId 的旧内核路径）且文本与登记精确
+    // 相等 → 仍必须走文本兜底覆盖销账，不得插入第二条用户行（旧语义保持）
+    const sid2 = 'work-s36b';
+    const rt2 = await makeRuntime({ sessionId: sid2 });
+    await rt2.clock.tick(300);
+    const p2 = rt2.api.sendMessage(sid2, '继续');
+    for (let i = 0; i < 40 && !rt2.dev.running; i++) await drainMicrotasks();
+    await drainMicrotasks();
+    const echoRow = rt2.conv.messages.filter((m) => m.role === 'user').pop();
+    assert.ok(echoRow != null && echoRow.text === '继续', '本端乐观行必须是「继续」');
+    const g = (type, extra) => ({ eventSeq: 200, type, sessionId: sid2, runId: 'run-36b', ...(extra || {}) });
+    rt2.dev.emit(g('user', { text: '继续' }), rt2.hooks);
+    await drainMicrotasks();
+    const userRows = rt2.conv.messages.filter((m) => m.role === 'user');
+    assert.equal(userRows.length, 1, 'echo 回显帧（文本与登记相等）不得插入第二条用户行');
+    assert.equal(userRows[0].text, '继续', 'echo 销账后本地行文本保持');
+    rt2.dev.running = false;
+    rt2.dev.emit(g('done', {}), rt2.hooks);
+    await drainMicrotasks();
+    await p2;
+});
+
 const failed = results.filter(([, ok]) => !ok);
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' scenarios passed');
 if (failed.length) {

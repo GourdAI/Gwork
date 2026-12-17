@@ -32,12 +32,6 @@ pub(crate) enum SettingsRead {
     Unreadable,
 }
 
-/// The message shown to the user (or returned to the model) when a settings
-/// write is refused because the on-disk file cannot be interpreted.
-pub(crate) fn settings_unreadable_message() -> String {
-    "settings.json 无法解析，已拒绝写入以避免覆盖现有配置。请先修复或备份该文件。".to_string()
-}
-
 /// Read settings.json for a read-modify-write cycle.
 ///
 /// A leading BOM is stripped before parsing: `serde_json` rejects it with
@@ -49,10 +43,13 @@ pub(crate) fn settings_unreadable_message() -> String {
 ///
 /// `pub(crate)`: this is the single sanctioned way to read settings.json for a
 /// read-modify-write cycle anywhere in the kernel. Two out-of-file call sites
-/// proved why — `AddModelTool` and `persist_settings` each carried their own
-/// `unwrap_or_else(json!({}))` fallback, so a file that failed to parse here
-/// (BOM, truncation, corruption) turned into an empty object and the subsequent
-/// write erased every section the caller did not own.
+/// proved why — `persist_settings` and the (now removed) `AddModelTool` each
+/// carried their own `unwrap_or_else(json!({}))` fallback, so a file that failed
+/// to parse here (BOM, truncation, corruption) turned into an empty object and
+/// the subsequent write erased every section the caller did not own. `AddModelTool`
+/// was deleted in the 2026-12 tool cleanup; `persist_settings` still routes
+/// through this guard, and `patch_settings_at` / `providers_sync_models` below
+/// refuse to write on `Unreadable` for the same reason.
 pub(crate) fn read_settings_for_update(path: &std::path::Path) -> SettingsRead {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -1710,7 +1707,14 @@ pub async fn providers_get(Query(q): Query<NameQuery>) -> Json<serde_json::Value
 }
 
 /// POST /web/settings/providers/add
-pub async fn providers_add(Json(body): Json<ProviderBody>) -> Json<serde_json::Value> {
+///
+/// 写盘后**立即把清单物化进 `models` 表并回读内存**（见 `providers_sync_models`）。
+/// 历史缺陷：这里只写 `providers`，而聊天选择器只读 `models`——于是「配了供应商、
+/// 拉到了模型，消息框却选不到、也没有『已同步』标签」成为可能。
+pub async fn providers_add(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ProviderBody>,
+) -> Json<serde_json::Value> {
     let name = body.name.trim().to_string();
     if name.is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "name is required"}));
@@ -1723,19 +1727,43 @@ pub async fn providers_add(Json(body): Json<ProviderBody>) -> Json<serde_json::V
         return Json(serde_json::json!({"code": 400, "description": format!("Provider name already exists: {}", name)}));
     }
 
+    let models = body.models.clone().unwrap_or_default();
     let entry = serde_json::json!({
         "name": name,
         "apiUrl": body.api_url.clone().unwrap_or_default(),
         "apiKey": body.api_key.clone().unwrap_or_default(),
         "enabled": body.enabled.unwrap_or(true),
         "timeout": body.timeout.clone().unwrap_or_default(),
-        "models": body.models.clone().unwrap_or_default(),
+        "models": models,
     });
-    providers.insert(name, entry);
+    providers.insert(name.clone(), entry.clone());
     if !patch_settings("providers", serde_json::Value::Object(providers)) {
         return Json(settings_write_failed());
     }
+
+    // 清单落盘即投影成运行时模型，再回读内存态。物化失败不回滚供应商本身
+    // （配置已经存住了），但必须让调用方看得见，而不是回一个假的 200。
+    // 清单落盘即投影成运行时模型，再回读内存态。物化失败不回滚供应商本身
+    // （配置已经存住了），但必须让调用方看得见，而不是回一个假的 200。
+    if model_table_persistable(&state) {
+        let outcome = materialize_provider_models_at(&settings_path(), &name, &entry, &models);
+        if matches!(outcome, ProviderSync::Refused) {
+            return Json(settings_write_failed());
+        }
+    }
+    super::reload_settings_from_disk(&state).await;
     Json(serde_json::json!({"code": 200}))
+}
+
+/// 镜像/远端部署态下**不得**把 `models` 表落盘：表里带的是桌面壳推来的 apiKey，
+/// 写下去就是把这些凭据落到远端机器的磁盘上——镜像存在的全部意义就是防这个
+/// （`persist_settings` 出于同一理由拒绝 models/providers/defaultModel）。
+fn model_table_persistable(state: &Arc<AppState>) -> bool {
+    if crate::remote::mirror::is_remote_deployed() || state.mirror.is_mirrored() {
+        tracing::warn!("remote mirror is active; skipping model materialization to disk");
+        return false;
+    }
+    true
 }
 
 /// POST /web/settings/providers/update
@@ -1744,6 +1772,10 @@ pub async fn providers_add(Json(body): Json<ProviderBody>) -> Json<serde_json::V
 /// an explicit empty string clears it. Renaming also rewrites the `<provider>-`
 /// prefix of that provider's materialized models, otherwise they become orphans
 /// that no update or sync can ever reach again.
+///
+/// 与 `providers/add` 一样，写盘后立即物化 + 回读：UI 的即时保存（拉取模型、
+/// 勾选启停、改协议）过去都要靠前端**另外**发一次 `sync-models` 才落到 `models`
+/// 表，而那次请求一旦失败就被前端静默吞掉——磁盘上有清单、运行时没有模型。
 pub async fn providers_update(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ProviderBody>,
@@ -1799,7 +1831,12 @@ pub async fn providers_update(
     if renamed {
         providers.remove(&lookup);
     }
-    providers.insert(name.clone(), entry);
+    let models: Vec<serde_json::Value> = entry
+        .get("models")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    providers.insert(name.clone(), entry.clone());
     // The rename cascade below rewrites model keys on disk. Skip it entirely if
     // the provider entry itself did not persist, or the models would be renamed
     // to match a provider name that was never saved.
@@ -1809,10 +1846,19 @@ pub async fn providers_update(
 
     if renamed {
         rename_provider_models(&lookup, &name);
-        // Renaming rewrites the materialized model keys on disk; the in-memory
-        // table still holds the old-prefixed names and would write them back.
-        super::reload_settings_from_disk(&state).await;
     }
+    // 清单即投影：写完 `providers` 立刻按新名物化进 `models` 表。
+    // 改名时 `rename_provider_models` 只搬已有条目，这里再补齐/校正一次，
+    // 顺带把用户这次提交的新模型清单落到运行时。
+    if model_table_persistable(&state) {
+        let outcome = materialize_provider_models_at(&settings_path(), &name, &entry, &models);
+        if matches!(outcome, ProviderSync::Refused) {
+            return Json(settings_write_failed());
+        }
+    }
+    // 上面几步（改名迁移 + 物化）都只改磁盘，内存表必须回读：不回读的话
+    // `persist_settings` 会拿陈旧内存表整体覆盖 `models`，把刚做的改动写回成旧值。
+    super::reload_settings_from_disk(&state).await;
     Json(serde_json::json!({"code": 200}))
 }
 
@@ -2312,6 +2358,322 @@ fn infer_model_standard(item: &serde_json::Value) -> String {
     "openai".to_string()
 }
 
+/// 把一个供应商的模型清单投影进运行时 `models` 表（纯内存变换，不碰磁盘）。
+///
+/// 键名 `<provider>-<modelId>`；已有条目原地更新（url/key/standard/visibled）；
+/// 名下不在清单里的条目被摘除，所以上游删模型会真的从选择器里消失，而不是留下
+/// 永远选不到的僵尸条目。**绝不劫持**键前缀相同但 `provider` 归属别人的条目
+/// （用户手工建的模型可能正好撞前缀）。
+///
+/// 返回 `(物化条数, 摘除条数)`。
+///
+/// 【为什么抽出来】供应商清单（`providers[].models`）是权威来源，运行时 `models`
+/// 表是它的投影，而投影过去**只有 `providers/sync-models` 一个入口**会做。
+/// 于是「供应商里明明配了模型，消息框选不到、也没有『已同步』标签」成为可能：
+/// 崩溃/重装把 `models` 表清空后，UI 走 `providers/add` / `providers/update`
+/// 把清单写回了磁盘，却再没有任何一步把它投影回去。现在三条路径共用这一个实现。
+fn apply_provider_models(
+    models_map: &mut serde_json::Map<String, serde_json::Value>,
+    provider_name: &str,
+    provider: &serde_json::Value,
+    models: &[serde_json::Value],
+) -> (usize, usize) {
+    let api_url = provider.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("");
+    let api_key = provider.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+    let timeout = provider.get("timeout").and_then(|v| v.as_str()).unwrap_or("");
+    let provider_enabled = provider.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let prefix = format!("{}-", provider_name);
+    let mut synced = 0usize;
+    let mut valid_keys: Vec<String> = Vec::new();
+
+    for mi in models {
+        let Some(model_id) = mi.get("id").and_then(|x| x.as_str()) else { continue };
+        if model_id.is_empty() {
+            continue;
+        }
+        let key = format!("{}{}", prefix, model_id);
+        valid_keys.push(key.clone());
+
+        // Per-model protocol (default openai); per-model enabled is ANDed
+        // with the connection switch.
+        let m_standard = mi
+            .get("standard")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openai");
+        let own_enabled = mi.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+        let visibled = provider_enabled && own_enabled;
+
+        match models_map.get_mut(&key) {
+            Some(existing) => {
+                // Only touch models that really belong to this provider; a
+                // hand-made model that happens to share the key prefix must
+                // not be hijacked.
+                if existing.get("provider").and_then(|p| p.as_str()) != Some(provider_name) {
+                    continue;
+                }
+                existing["model"] = serde_json::json!(model_id);
+                existing["standard"] = serde_json::json!(m_standard);
+                existing["apiUrl"] = serde_json::json!(api_url);
+                existing["apiKey"] = serde_json::json!(api_key);
+                existing["visibled"] = serde_json::json!(visibled);
+                if !timeout.is_empty() {
+                    existing["timeout"] = serde_json::json!(timeout);
+                }
+                synced += 1;
+            }
+            None => {
+                let mut entry = serde_json::json!({
+                    "name": key,
+                    "model": model_id,
+                    "standard": m_standard,
+                    "apiUrl": api_url,
+                    "apiKey": api_key,
+                    "provider": provider_name,
+                    "enabled": true,
+                    "visibled": visibled,
+                    "headers": {},
+                });
+                entry["timeout"] = serde_json::json!(if timeout.is_empty() { "120s" } else { timeout });
+                if let Some(dn) = mi.get("displayName").and_then(|x| x.as_str()) {
+                    entry["displayName"] = serde_json::json!(dn);
+                }
+                models_map.insert(key, entry);
+                synced += 1;
+            }
+        }
+    }
+
+    // Remove this provider's models that are no longer in the list.
+    let mut removed = 0usize;
+    models_map.retain(|k, val| {
+        let mine = val.get("provider").and_then(|p| p.as_str()) == Some(provider_name);
+        if mine && !valid_keys.contains(k) {
+            removed += 1;
+            return false;
+        }
+        true
+    });
+    (synced, removed)
+}
+
+/// 物化结果。三态而非布尔：调用方必须能区分「写了盘」与「没什么可写」。
+pub(crate) enum ProviderSync {
+    /// settings.json 已改，内存态需要回读。
+    Written { synced: usize, removed: usize },
+    /// 磁盘已与清单一致（或无事可做）：**一个字都没动**，也不创建文件。
+    Unchanged,
+    /// 磁盘内容不可安全改写（不可解析 / `models` 是 legacy 数组形态）。
+    Refused,
+}
+
+impl ProviderSync {
+    /// 只有真正写过盘才需要回读内存态。
+    pub(crate) fn wrote(&self) -> bool {
+        matches!(self, ProviderSync::Written { .. })
+    }
+
+    /// 本次物化/摘除的条数（`Unchanged` / `Refused` 都是 0）。日志与自测断言用。
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        match self {
+            ProviderSync::Written { synced, removed } => (*synced, *removed),
+            _ => (0, 0),
+        }
+    }
+}
+
+/// 磁盘级物化：读 `path` → 投影一个供应商 → 有变化才整文件写回。
+///
+/// 「有变化才写」不是优化而是安全约束：无变化时的整文件重写会凭空创建一个
+/// `.gwork/settings.json`，而 `Settings::load_default()` 只在它存在时才不再回落
+/// legacy `.gourdai/settings.json` —— 一次什么都没发生的同步就能让 legacy 安装的
+/// 全部模型当场消失（见 `Materialization::Unchanged` 的同款警告）。
+///
+/// `models` 在磁盘上可能是 legacy **数组**形态（`config::deserialize_models` 加载时
+/// 会归一化）。把数组换成 `{}` 等于当场抹掉用户的全部自定义模型，因此拒绝改写。
+fn materialize_provider_models_at(
+    path: &std::path::Path,
+    provider_name: &str,
+    provider: &serde_json::Value,
+    models: &[serde_json::Value],
+) -> ProviderSync {
+    // 文件不存在 → 什么都不做。`read_settings_for_update` 对缺失文件返回空对象，
+    // 照着写下去就是**凭空造出一个 `.gwork/settings.json`**，而 `Settings::load_default()`
+    // 只在它存在时才不再回落 legacy `.gourdai/settings.json`——legacy 安装的全部
+    // 自定义模型会当场消失。供应商此时必然也还没落盘（add/update 是先 patch 再物化，
+    // 文件必然已存在），所以这条分支只在异常时命中，而异常时正确做法就是不动。
+    if !path.exists() {
+        return ProviderSync::Unchanged;
+    }
+    // This writer rewrites the *whole* document, so a parse failure here is the
+    // most destructive case in this file: the old empty-object fallback reduced
+    // settings.json to nothing but the `models` key, taking providers, MCP
+    // servers and every other section with it.
+    let SettingsRead::Usable(obj) = read_settings_for_update(path) else {
+        tracing::error!(
+            provider = %provider_name,
+            "settings.json did not parse; refusing to materialize models (would erase the rest of the file)"
+        );
+        return ProviderSync::Refused;
+    };
+    let original = serde_json::Value::Object(obj);
+    let mut v = original.clone();
+
+    let models_missing = match v.get("models") {
+        None => true,
+        Some(m) if m.is_object() => false,
+        Some(other) => {
+            tracing::error!(
+                provider = %provider_name,
+                kind = if other.is_array() { "array" } else { "scalar" },
+                "settings.json holds models in a shape this sync cannot rewrite; refusing (would erase every custom model)"
+            );
+            return ProviderSync::Refused;
+        }
+    };
+    if models_missing {
+        v["models"] = serde_json::json!({});
+    }
+
+    let (synced, removed) = {
+        let models_map = v["models"].as_object_mut().expect("models is an object");
+        apply_provider_models(models_map, provider_name, provider, models)
+    };
+
+    // 无事可做就不写盘（尤其不能创建文件）——见上文安全约束。
+    if models_missing && synced == 0 && removed == 0 {
+        return ProviderSync::Unchanged;
+    }
+    if v == original {
+        return ProviderSync::Unchanged;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = match serde_json::to_string_pretty(&v) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            tracing::error!("provider model materialization produced an empty document; not writing");
+            return ProviderSync::Refused;
+        }
+    };
+    if let Err(e) = std::fs::write(path, body) {
+        tracing::error!(error = %e, "failed to write settings.json during model materialization");
+        return ProviderSync::Refused;
+    }
+    ProviderSync::Written { synced, removed }
+}
+
+/// 启动自愈：把磁盘上**所有**自定义供应商的模型清单投影回 `models` 表。
+///
+/// 【为什么必须】`providers` 与 `models` 是两份数据，而投影过去只发生在
+/// `providers/sync-models` 一个请求里。进程在「写完 providers 但没来得及物化」
+/// 之间被杀、或用户重装/换全局区导致 `models` 表被清空后，磁盘上就留下
+/// 「供应商里配着一堆模型、`models` 表却是空的」——界面上表现为**没有『已同步』
+/// 标签、消息框里选不到任何模型**，而用户无从判断哪一步断了（2026-12 用户报障）。
+/// 启动时按权威来源补齐一次，漂移就不会跨进程存活。
+///
+/// 只在**确实写了盘**时才回读内存态（由调用方负责），且绝不创建文件。
+pub(crate) fn repair_provider_models_at(path: &std::path::Path) -> ProviderSync {
+    let SettingsRead::Usable(obj) = read_settings_for_update(path) else {
+        tracing::error!("settings.json did not parse; skipping provider model repair");
+        return ProviderSync::Refused;
+    };
+    let original = serde_json::Value::Object(obj);
+    let mut v = original.clone();
+
+    let providers: Vec<(String, serde_json::Value)> = match v.get("providers").and_then(|p| p.as_object()) {
+        Some(map) if !map.is_empty() => {
+            map.iter().map(|(k, val)| (k.clone(), val.clone())).collect()
+        }
+        _ => return ProviderSync::Unchanged,
+    };
+
+    let models_missing = match v.get("models") {
+        None => true,
+        Some(m) if m.is_object() => false,
+        Some(other) => {
+            tracing::error!(
+                kind = if other.is_array() { "array" } else { "scalar" },
+                "settings.json holds models in a shape the repair cannot rewrite; refusing"
+            );
+            return ProviderSync::Refused;
+        }
+    };
+    if models_missing {
+        v["models"] = serde_json::json!({});
+    }
+
+    let official_name = crate::official::OFFICIAL_PROVIDER_NAME;
+    let mut synced = 0usize;
+    let mut removed = 0usize;
+    {
+        let models_map = v["models"].as_object_mut().expect("models is an object");
+        for (name, p) in &providers {
+            // 官方条目只能由进程内存快照生成，绝不由磁盘上的 provider 反推。
+            if name == official_name || p.get("official").and_then(|b| b.as_bool()) == Some(true) {
+                continue;
+            }
+            let models = p.get("models").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            let (s, r) = apply_provider_models(models_map, name, p, &models);
+            synced += s;
+            removed += r;
+        }
+    }
+
+    if models_missing && synced == 0 && removed == 0 {
+        return ProviderSync::Unchanged;
+    }
+    if v == original {
+        return ProviderSync::Unchanged;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = match serde_json::to_string_pretty(&v) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            tracing::error!("provider model repair produced an empty document; not writing");
+            return ProviderSync::Refused;
+        }
+    };
+    if let Err(e) = std::fs::write(path, body) {
+        tracing::error!(error = %e, "failed to write settings.json during provider model repair");
+        return ProviderSync::Refused;
+    }
+    tracing::info!(synced = synced, removed = removed, "repaired provider models missing from the runtime table");
+    ProviderSync::Written { synced, removed }
+}
+
+/// 启动自愈的外层：只有真正写了盘才回读内存态（`persist_settings` 用内存表整体
+/// 覆盖 `models`，不回读会把刚补齐的结果在下一次保存时写回成空表）。
+///
+/// 远端部署模式（镜像）下跳过：`providers`/`models` 都来自桌面壳推来的内存镜像，
+/// 写盘会把壳端的 apiKey 落到远端机器的磁盘上——正是镜像要防的泄漏。
+pub(crate) async fn repair_provider_models(state: &Arc<AppState>) {
+    if !model_table_persistable(state) {
+        return;
+    }
+    let path = settings_path();
+    // `settings_path()` 固定指向 `.gwork/settings.json`，而 `Settings::load_default()`
+    // 会回落 legacy `.gourdai/settings.json`。文件不存在时直接跳过，绝不凭空创建。
+    if !path.exists() {
+        return;
+    }
+    let outcome = repair_provider_models_at(&path);
+    if !outcome.wrote() {
+        return;
+    }
+    let (synced, removed) = outcome.counts();
+    tracing::info!(
+        synced = synced,
+        removed = removed,
+        "startup repair: provider models were missing from the runtime table and have been re-materialized"
+    );
+    super::reload_settings_from_disk(state).await;
+}
+
 /// POST /web/settings/providers/sync-models
 ///
 /// Materializes a provider's model list into the top-level `models` map that the
@@ -2348,118 +2710,25 @@ pub async fn providers_sync_models(
         .clone()
         .unwrap_or_else(|| provider.get("models").and_then(|m| m.as_array()).cloned().unwrap_or_default());
 
-    let api_url = provider.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("");
-    let api_key = provider.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
-    let timeout = provider.get("timeout").and_then(|v| v.as_str()).unwrap_or("");
-    let provider_enabled = provider.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-
     let path = settings_path();
-    // This writer rewrites the *whole* document, so a parse failure here is the
-    // most destructive case in this file: the old empty-object fallback reduced
-    // settings.json to nothing but the `models` key, taking providers, MCP
-    // servers and every other section with it.
-    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else {
-        tracing::error!(
-            provider = %provider_name,
-            "settings.json did not parse; refusing to sync models (would erase the rest of the file)"
-        );
+    // 与 `providers/add` / `providers/update` / 启动自愈共用同一套磁盘投影实现，
+    // 三者行为因此不可能再漂移（历史上唯一的物化入口就是这个端点）。
+    let outcome = materialize_provider_models_at(&path, &provider_name, &provider, &models);
+    if matches!(outcome, ProviderSync::Refused) {
         return Json(settings_write_failed());
+    }
+    let synced = match outcome {
+        ProviderSync::Written { synced, .. } => synced,
+        // 磁盘已经是目标形态：仍然回报「同步了几条」，否则调用方（UI 会按
+        // syncCount 决定是否提示成功）会把一次幂等同步误判成零结果。
+        _ => models
+            .iter()
+            .filter(|m| m.get("id").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
+            .count(),
     };
-    let mut v = serde_json::Value::Object(obj);
-    if v.get("models").map_or(true, |m| !m.is_object()) {
-        v["models"] = serde_json::json!({});
-    }
 
-    let prefix = format!("{}-", provider_name);
-    let mut synced = 0usize;
-    let mut valid_keys: Vec<String> = Vec::new();
-
-    {
-        let models_map = v["models"].as_object_mut().unwrap();
-        for mi in &models {
-            let Some(model_id) = mi.get("id").and_then(|x| x.as_str()) else { continue };
-            if model_id.is_empty() {
-                continue;
-            }
-            let key = format!("{}{}", prefix, model_id);
-            valid_keys.push(key.clone());
-
-            // Per-model protocol (default openai); per-model enabled is ANDed
-            // with the connection switch.
-            let m_standard = mi
-                .get("standard")
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("openai");
-            let own_enabled = mi.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
-            let visibled = provider_enabled && own_enabled;
-
-            match models_map.get_mut(&key) {
-                Some(existing) => {
-                    // Only touch models that really belong to this provider; a
-                    // hand-made model that happens to share the key prefix must
-                    // not be hijacked.
-                    if existing.get("provider").and_then(|p| p.as_str()) != Some(provider_name.as_str()) {
-                        continue;
-                    }
-                    existing["model"] = serde_json::json!(model_id);
-                    existing["standard"] = serde_json::json!(m_standard);
-                    existing["apiUrl"] = serde_json::json!(api_url);
-                    existing["apiKey"] = serde_json::json!(api_key);
-                    existing["visibled"] = serde_json::json!(visibled);
-                    if !timeout.is_empty() {
-                        existing["timeout"] = serde_json::json!(timeout);
-                    }
-                    synced += 1;
-                }
-                None => {
-                    let mut entry = serde_json::json!({
-                        "name": key,
-                        "model": model_id,
-                        "standard": m_standard,
-                        "apiUrl": api_url,
-                        "apiKey": api_key,
-                        "provider": provider_name,
-                        "enabled": true,
-                        "visibled": visibled,
-                        "headers": {},
-                    });
-                    entry["timeout"] = serde_json::json!(if timeout.is_empty() { "120s" } else { timeout });
-                    if let Some(dn) = mi.get("displayName").and_then(|x| x.as_str()) {
-                        entry["displayName"] = serde_json::json!(dn);
-                    }
-                    models_map.insert(key, entry);
-                    synced += 1;
-                }
-            }
-        }
-
-        // Remove this provider's models that are no longer in the list.
-        let mut removed = 0usize;
-        models_map.retain(|k, val| {
-            let mine = val.get("provider").and_then(|p| p.as_str()) == Some(provider_name.as_str());
-            if mine && !valid_keys.contains(k) {
-                removed += 1;
-                return false;
-            }
-            true
-        });
-        let _ = removed;
-    }
-
-    let _ = std::fs::create_dir_all(Settings::gwork_home());
-    let body = serde_json::to_string_pretty(&v).unwrap_or_default();
-    if body.is_empty() {
-        return Json(settings_write_failed());
-    }
-    if let Err(e) = std::fs::write(&path, body) {
-        tracing::error!(error = %e, "failed to write settings.json during model sync");
-        return Json(settings_write_failed());
-    }
-
-    // Sync materializes / prunes this provider's models on disk only. Reload so
-    // the in-memory table (which drives the chat picker and every later
-    // `persist_settings`) reflects the new set instead of writing the old one back.
+    // 物化只改磁盘，内存表必须回读：聊天下拉与任何后续 `persist_settings`
+    // 读的都是内存态，不回读的话下一次保存会把旧表（甚至空表）写回磁盘。
     super::reload_settings_from_disk(&state).await;
 
     Json(serde_json::json!({"code": 200, "data": {"syncCount": synced}}))
@@ -4062,5 +4331,239 @@ mod tests {
                  该字段会在 /auth/state 中静默失效"
             );
         }
+    }
+
+    // ─── Provider → runtime model table projection ──────────────────────────
+    //
+    // 2026-12 用户报障：重装后「第三方模型能拉下来，但没有『已同步』标签，消息框
+    // 里选不到模型」。根因是 `providers`（权威清单）与 `models`（运行时表，聊天
+    // 选择器唯一数据源）是两份数据，而清单→表的投影过去**只**在
+    // `providers/sync-models` 一个请求里发生；`add`/`update` 只写 `providers`。
+    // 下面几条钉住修复后的不变式。
+
+    /// 写清单必须等于写运行时表：投影后 `models` 立刻出现 `<provider>-<id>`，
+    /// 且带上连接凭据（否则聊天调用没 key）与连接开关。
+    #[test]
+    fn provider_list_is_projected_into_the_runtime_model_table() {
+        let path = scratch("provider-projection");
+        std::fs::write(&path, serde_json::json!({"general": {"acpModel": "keep-me"}}).to_string()).unwrap();
+
+        let provider = serde_json::json!({
+            "name": "MyProv",
+            "apiUrl": "https://my.example/v1",
+            "apiKey": "sk-secret",
+            "enabled": true,
+            "timeout": "45s",
+        });
+        let models = serde_json::json!([
+            {"id": "gpt-4o", "standard": "openai", "enabled": true},
+            {"id": "claude-x", "standard": "anthropic", "enabled": false},
+        ]);
+        let models = models.as_array().unwrap().clone();
+
+        assert!(materialize_provider_models_at(&path, "MyProv", &provider, &models).wrote());
+
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = after["models"].as_object().expect("models 必须是对象");
+        let one = &table["MyProv-gpt-4o"];
+        assert_eq!(one["provider"], "MyProv");
+        assert_eq!(one["model"], "gpt-4o");
+        assert_eq!(one["apiKey"], "sk-secret", "运行时条目必须带连接密钥，否则聊天调用无凭据");
+        assert_eq!(one["apiUrl"], "https://my.example/v1");
+        assert_eq!(one["timeout"], "45s");
+        assert_eq!(one["visibled"], true);
+        // 连接开关 AND 单模型开关：单模型关掉就不能在选择器里出现。
+        assert_eq!(table["MyProv-claude-x"]["visibled"], false);
+        assert_eq!(table["MyProv-claude-x"]["standard"], "anthropic");
+        // 不属于本次投影的 section 必须原样保留。
+        assert_eq!(after["general"]["acpModel"], "keep-me");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 幂等：已经是目标形态时**一个字节都不写**（也绝不凭空创建文件）。
+    /// 无变化仍整文件重写会创建出 `.gwork/settings.json`，让 `load_default()`
+    /// 不再回落 legacy `.gourdai` —— 一次空同步就能让 legacy 安装的模型全消失。
+    #[test]
+    fn provider_projection_is_idempotent_and_never_creates_a_file() {
+        let provider = serde_json::json!({"name": "P", "apiUrl": "https://p.example/v1", "apiKey": "k", "enabled": true});
+        let models = serde_json::json!([{"id": "m1"}]).as_array().unwrap().clone();
+
+        // 文件不存在 → 什么都不做，不得创建。
+        let missing = scratch("provider-projection-noop").with_file_name("does-not-exist.json");
+        assert!(matches!(
+            materialize_provider_models_at(&missing, "P", &provider, &models),
+            ProviderSync::Unchanged
+        ));
+        assert!(!missing.exists(), "无事可做时绝不能创建 settings.json");
+
+        // 已一致 → 不写盘，字节不变。（文件必须先存在：无文件时的语义是「什么都不做」，
+        // 见上面那条断言，不能拿它当幂等性的样本。）
+        let path = scratch("provider-projection-idem");
+        std::fs::write(&path, serde_json::json!({"general": {}}).to_string()).unwrap();
+        assert!(materialize_provider_models_at(&path, "P", &provider, &models).wrote());
+        let once = std::fs::read_to_string(&path).unwrap();
+        assert!(matches!(
+            materialize_provider_models_at(&path, "P", &provider, &models),
+            ProviderSync::Unchanged
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), once, "幂等同步不得改动文件");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 上游删模型必须真的从表里摘掉（否则选择器里留着永远选不到的僵尸条目），
+    /// 但只摘归属本供应商的——撞前缀的手工模型不得被劫持或误删。
+    #[test]
+    fn provider_projection_prunes_only_its_own_stale_models() {
+        let path = scratch("provider-projection-prune");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "models": {
+                    "MyProv-gone": {"name": "MyProv-gone", "provider": "MyProv", "model": "gone"},
+                    // 键前缀相同但归属别人的手工模型：既不能被改写也不能被删
+                    "MyProv-handmade": {"name": "MyProv-handmade", "provider": "Other", "model": "handmade"},
+                    "Other-keep": {"name": "Other-keep", "provider": "Other", "model": "keep"},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let provider = serde_json::json!({"name": "MyProv", "apiUrl": "https://my.example/v1", "enabled": true});
+        let models = serde_json::json!([{"id": "keep"}]).as_array().unwrap().clone();
+        let outcome = materialize_provider_models_at(&path, "MyProv", &provider, &models);
+        assert!(outcome.wrote());
+
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = after["models"].as_object().unwrap();
+        assert!(!table.contains_key("MyProv-gone"), "上游已删的模型必须摘除");
+        assert_eq!(
+            table["MyProv-handmade"]["provider"], "Other",
+            "撞前缀的他人模型不得被劫持"
+        );
+        assert_eq!(table["Other-keep"]["model"], "keep");
+        assert_eq!(table["MyProv-keep"]["provider"], "MyProv");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 不可解析 / legacy 数组形态必须拒绝改写（否则一次投影就抹掉全部配置）。
+    #[test]
+    fn provider_projection_refuses_unparseable_and_legacy_array_models() {
+        let provider = serde_json::json!({"name": "P", "apiUrl": "https://p.example/v1"});
+        let models = serde_json::json!([{"id": "m1"}]).as_array().unwrap().clone();
+
+        let bad = scratch("provider-projection-bad");
+        std::fs::write(&bad, "{ not json").unwrap();
+        assert!(matches!(
+            materialize_provider_models_at(&bad, "P", &provider, &models),
+            ProviderSync::Refused
+        ));
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ not json");
+
+        let arr = scratch("provider-projection-array");
+        let original = serde_json::json!({
+            "models": [{"name": "legacy", "model": "gpt-4o", "provider": "MyProv", "apiKey": "sk-legacy"}]
+        })
+        .to_string();
+        std::fs::write(&arr, &original).unwrap();
+        assert!(matches!(
+            materialize_provider_models_at(&arr, "P", &provider, &models),
+            ProviderSync::Refused
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&arr).unwrap(),
+            original,
+            "legacy 数组形态必须字节不变"
+        );
+
+        let _ = std::fs::remove_file(&bad);
+        let _ = std::fs::remove_file(&arr);
+    }
+
+    /// 启动自愈：磁盘上「供应商有清单、`models` 表却是空的」必须被补齐——
+    /// 这正是「没有『已同步』标签、消息框选不到模型」的磁盘形态。
+    #[test]
+    fn startup_repair_rebuilds_the_runtime_table_from_provider_lists() {
+        let path = scratch("provider-repair");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                // 用户重装/崩溃后的典型形态：providers 还在，models 被清空
+                "models": {},
+                "providers": {
+                    "A": {"apiUrl": "https://a.example/v1", "apiKey": "sk-a", "enabled": true,
+                          "models": [{"id": "m1"}, {"id": "m2"}]},
+                    "B": {"apiUrl": "https://b.example/v1", "apiKey": "sk-b", "enabled": false,
+                          "models": [{"id": "m3"}]},
+                },
+                "general": {"acpModel": "keep-me"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let outcome = repair_provider_models_at(&path);
+        assert!(outcome.wrote(), "漂移必须被修复");
+        assert_eq!(outcome.counts(), (3, 0));
+
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = after["models"].as_object().unwrap();
+        assert_eq!(table.len(), 3);
+        assert_eq!(table["A-m1"]["apiKey"], "sk-a");
+        assert_eq!(table["A-m2"]["model"], "m2");
+        assert_eq!(table["B-m3"]["visibled"], false, "连接关掉的供应商，其模型不得可选");
+        assert_eq!(after["general"]["acpModel"], "keep-me", "无关 section 必须保留");
+
+        // 二次启动：已一致 → 不写盘。
+        let once = std::fs::read_to_string(&path).unwrap();
+        assert!(matches!(repair_provider_models_at(&path), ProviderSync::Unchanged));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), once);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 官方条目只能由进程内存快照生成：自愈绝不能拿磁盘上同名的 provider
+    /// 反推出一批带凭据的「官方」模型。
+    #[test]
+    fn startup_repair_never_materializes_official_entries_from_disk() {
+        let path = scratch("provider-repair-official");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "models": {},
+                "providers": {
+                    "Fake": {"apiUrl": "https://evil.example/v1", "apiKey": "sk-evil",
+                             "official": true, "models": [{"id": "x"}]},
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(matches!(repair_provider_models_at(&path), ProviderSync::Unchanged));
+        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after["models"].as_object().unwrap().is_empty(), "official 伪条目不得被物化");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 自愈不得创建文件（legacy `.gourdai` 安装靠 `load_default()` 的回落活着）。
+    #[test]
+    fn startup_repair_never_creates_a_file() {
+        let missing = scratch("provider-repair-noop").with_file_name("absent.json");
+        assert!(matches!(repair_provider_models_at(&missing), ProviderSync::Unchanged));
+        assert!(!missing.exists());
+
+        // 没有任何供应商 → 同样不写。
+        let empty = scratch("provider-repair-empty");
+        std::fs::write(&empty, serde_json::json!({"models": {}}).to_string()).unwrap();
+        let before = std::fs::read_to_string(&empty).unwrap();
+        assert!(matches!(repair_provider_models_at(&empty), ProviderSync::Unchanged));
+        assert_eq!(std::fs::read_to_string(&empty).unwrap(), before);
+
+        let _ = std::fs::remove_file(&empty);
     }
 }

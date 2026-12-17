@@ -44,11 +44,11 @@
         'low': ''
     };
 
+    /* 提示消息统一只写控制台（用户明令全端禁 toast，见 app-base.js showToast 注释）。
+       不再走 layer.msg / layAlert：二者同样是自动消失的顶部提示条。 */
     function showToast(msg, type) {
-        if (typeof layer !== 'undefined' && layer.msg) {
-            layer.msg(msg, { icon: type === 'error' ? 2 : 1, time: 2500, offset: '120px' });
-        } else if (typeof window.layAlert === 'function') {
-            window.layAlert(msg);   // 桌面端规约禁原生 alert
+        if (typeof console !== 'undefined' && console.log) {
+            console.log('[permission:' + (type === 'error' ? 'error' : 'info') + '] ' + msg);
         }
     }
 

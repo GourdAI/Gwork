@@ -2,15 +2,9 @@ package controller
 
 import (
 	"compress/flate"
-	"crypto/hmac"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -65,6 +59,13 @@ var gworkPathWhitelist = []string{
 	// string envelope; mobile attachments ride inline in /web/chat/input.
 	"/web/chat/mcp/select",
 	"/web/chat/attachment/meta",
+	// 电脑控制（Computer Use）会话级开关。内核侧路由早已存在
+	// （POST /web/chat/computer/select），此前不在白名单里 → 移动端请求在后台就被 403，
+	// 表现为「手机上根本选不了电脑控制」。与 access/select 同级：账号 token 即授权凭据，
+	// 放行的只有「开关」本身，没有任何能直接驱动键鼠的端点（截图/输入注入只能由
+	// 内核工具调用发起，且受 ToolGate::computer_allowed 双端门控）。
+	// 设备侧 device_link.rs 的 ALLOWED_PATHS 必须同步增删。
+	"/web/chat/computer/select",
 	// v1.2: 会话产物流（对话「全部产物」弹层 = 桌面任务监控「产出」区同源）。
 	// changes/session 跨该会话全部 run 合并出「至今改过哪些文件」，是只读查询；
 	// 移动端不再使用演示数据，必须能真取到 PC 端的产物账本。
@@ -78,6 +79,54 @@ var gworkPathWhitelist = []string{
 	"/web/chat/filer/read",
 	"/web/settings/skills/installed",
 	"/web/settings/mcp/servers",
+	// ── 定时任务（Loop）────────────────────────────────────────────────────
+	// 任务本身是全局的，sessionId 仅作内核合法性校验。设备侧（device_link.rs 的
+	// ALLOWED_PATHS）另有一道同名单闸门，两端必须同步增删。
+	// 2026-12-13：移动端「新建定时任务」上线，放行 loop/add；仍不含 loop/update。
+	"/web/chat/loop/list",
+	"/web/chat/loop/add",
+	"/web/chat/loop/toggle",
+	"/web/chat/loop/remove",
+	"/web/chat/loop/trigger",
+	// 2026-12-17：移动端定时任务页的「运行记录」（历史索引 + 本次执行详情）。
+	// 与设备侧 ALLOWED_PATHS 同步增删：均为只读 JSON，taskId 由内核校验存在性、
+	// runId 经净化，无写操作、无任意路径读取。
+	"/web/chat/loop/history",
+	"/web/chat/loop/run",
+	// ── 技能市场（发现页 → 技能页）──────────────────────────────────────────
+	// 市场类 GET 都是只读代理（内核代抓上游，移动端不直连外网市场）；
+	// 安装/卸载/启停语义与桌面端「技能管理」一致（装到全局 ~/.gwork/skills）。
+	"/web/settings/skills/markets",
+	"/web/settings/skills/proxy",
+	"/web/settings/skills/detail",
+	"/web/settings/skills/categories",
+	"/web/settings/skills/install",
+	"/web/settings/skills/uninstall",
+	"/web/settings/skills/toggle",
+	// icon 是字节流端点，转发链路只回字符串信封（图片字节经 UTS 字符串会乱码），
+	// 但语义是无副作用的只读代理（内核 fetch_icon 逐跳校验非私网地址），
+	// 与设备侧 device_link.rs 的放行口径保持一致。
+	"/web/settings/skills/icon",
+	// ── 连接器市场（发现页 → 连接器页）──────────────────────────────────────
+	// CLI 形态（企微/钉钉/飞书）刻意不含 connect/auth/*：扫码授权是桌面端原生流程。
+	"/web/settings/mcp/market/servers",
+	"/web/settings/mcp/market/detail",
+	"/web/settings/mcp/market/categories",
+	"/web/settings/mcp/market/install",
+	"/web/settings/mcp/cli/list",
+	"/web/settings/mcp/cli/toggle",
+	"/web/settings/mcp/servers/toggle",
+	"/web/settings/mcp/servers/remove",
+	// ── 连接器授权配置（移动端「连接器详情 → 授权」）────────────────────────
+	// 与设备侧 device_link.rs 逐条同步：token 型连接器填接口令牌、OAuth 型
+	// 起授权会话并轮询、清除凭据。凭据只落桌面端本机凭据库，响应不含 token 值。
+	"/web/settings/mcp/auth/state",
+	"/web/settings/mcp/auth/start",
+	"/web/settings/mcp/auth/device/start",
+	"/web/settings/mcp/auth/status",
+	"/web/settings/mcp/auth/cancel",
+	"/web/settings/mcp/auth/token",
+	"/web/settings/mcp/auth/clear",
 }
 
 // gworkUpgrader upgrades both relay websockets (desktop device link, mobile
@@ -184,85 +233,6 @@ func validGworkDeviceId(deviceId string) bool {
 		return false
 	}
 	return true
-}
-
-// ─── TURN credentials (PROTOCOL-V2-P2P §2.8) ────────────────────────────────
-//
-// P2P needs a relay for the cases STUN cannot solve (symmetric NAT on both
-// sides, strict corporate firewalls). coturn's `use-auth-secret` scheme lets
-// the backend mint short-lived credentials without ever handing a long-lived
-// password to a client: username = "<expiry-unix>:<userId>" and
-// credential = base64(HMAC-SHA1(secret, username)). coturn validates both the
-// expiry and the HMAC, so a leaked credential dies on its own.
-
-const (
-	// gworkTurnTtl is how long one minted credential stays valid. Short enough
-	// that a leaked credential is not worth much, long enough that a single
-	// P2P session does not have to refresh mid-flight.
-	gworkTurnTtl = 3600
-	// gworkTurnRefreshSkew is how early a client should refresh; kept in the
-	// response so clients do not hardcode the number.
-	gworkTurnRefreshSkew = 300
-)
-
-// gworkSplitUrls reads a comma separated env value into a trimmed list.
-func gworkSplitUrls(raw string) []string {
-	out := make([]string, 0, 4)
-	for _, part := range strings.Split(raw, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
-}
-
-type gworkIceServer struct {
-	Urls       []string `json:"urls"`
-	Username   string   `json:"username,omitempty"`
-	Credential string   `json:"credential,omitempty"`
-}
-
-// GetGworkTurnCredentials mints short-lived TURN credentials for the caller's
-// own account. STUN URLs are returned unauthenticated; TURN URLs carry an
-// HMAC credential that expires in gworkTurnTtl seconds.
-//
-// A deployment without TURN configured is **not** an error: it returns STUN
-// only (or an empty list) so P2P still works on the networks where STUN alone
-// succeeds, and the client simply falls back to the relay elsewhere.
-func GetGworkTurnCredentials(c *gin.Context) {
-	userId := c.GetInt("id")
-	iceServers := make([]gworkIceServer, 0, 2)
-	if stunUrls := gworkSplitUrls(os.Getenv("GWORK_STUN_URLS")); len(stunUrls) > 0 {
-		iceServers = append(iceServers, gworkIceServer{Urls: stunUrls})
-	}
-	turnUrls := gworkSplitUrls(os.Getenv("GWORK_TURN_URLS"))
-	secret := strings.TrimSpace(os.Getenv("GWORK_TURN_SECRET"))
-	if len(turnUrls) > 0 && secret != "" {
-		expiry := time.Now().Unix() + gworkTurnTtl
-		username := strconv.FormatInt(expiry, 10) + ":" + strconv.Itoa(userId)
-		mac := hmac.New(sha1.New, []byte(secret))
-		mac.Write([]byte(username))
-		credential := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-		iceServers = append(iceServers, gworkIceServer{
-			Urls:       turnUrls,
-			Username:   username,
-			Credential: credential,
-		})
-	} else if len(turnUrls) > 0 {
-		// Misconfiguration (URLs without a secret) must be loud: the client
-		// would otherwise wait for TURN candidates that can never authenticate.
-		common.SysError(common.LogText("gwork: GWORK_TURN_URLS is set but GWORK_TURN_SECRET is empty; TURN disabled"))
-	}
-	if len(iceServers) == 0 {
-		common.SysError(common.LogText("gwork: neither GWORK_STUN_URLS nor GWORK_TURN_URLS configured; P2P will fall back to the relay"))
-	}
-	common.ApiSuccess(c, gin.H{
-		"iceServers": iceServers,
-		"ttl":        gworkTurnTtl,
-		"expiresAt":  (time.Now().Unix() + gworkTurnTtl) * 1000,
-		"refreshIn":  gworkTurnTtl - gworkTurnRefreshSkew,
-	})
 }
 
 // authenticateGworkWs validates the query access token exactly like the
@@ -402,9 +372,6 @@ func GworkDeviceLink(c *gin.Context) {
 	defer conn.Close(websocket.CloseNormalClosure, "")
 	go gworkWritePump(ws, conn)
 	armGworkReadSide(ws, conn)
-	// PROTOCOL-V2-P2P §6: device→mobile signaling is rate limited per
-	// connection, mirroring the mobile side.
-	signalLimiter := service.NewGworkSignalLimiter()
 
 	for {
 		data, err := readGworkMessage(ws)
@@ -427,26 +394,6 @@ func GworkDeviceLink(c *gin.Context) {
 			}
 		case "frame":
 			hub.BroadcastFrame(userId, deviceId, data)
-		case "p2p_accept", "p2p_reject", "p2p_answer", "p2p_candidate", "p2p_close":
-			// PROTOCOL-V2-P2P §2: device→mobile signaling is unicast to the
-			// mobile connection that owns the peerId. v1 clients never send
-			// these, and v1 mobiles never receive them (they land in their
-			// own default branch), so v1 behaviour is unchanged.
-			if !signalLimiter.Allow() {
-				continue
-			}
-			peerId, _ := envelope["peerId"].(string)
-			kind, _ := envelope["type"].(string)
-			if peerId == "" || len(data) > service.GworkSignalMaxBytes {
-				continue
-			}
-			if kind == "p2p_close" {
-				// A device-initiated close ends the negotiation on both
-				// sides; the mobile side is notified by the forwarded frame.
-				hub.GworkDropPeer(userId, deviceId, peerId)
-				continue
-			}
-			hub.GworkSignalFromDevice(userId, deviceId, peerId, data)
 		default:
 			// Unknown device frames are dropped: the backend is a router,
 			// not a business peer (protocol §0).
@@ -495,9 +442,6 @@ func GworkLink(c *gin.Context) {
 
 	ready, _ := common.Marshal(map[string]any{"type": "ready", "deviceId": deviceId, "name": device.Name})
 	conn.Send(ready)
-	// PROTOCOL-V2-P2P §6: signaling is rate limited per mobile connection so
-	// a phone cannot use this path to flood a device.
-	signalLimiter := service.NewGworkSignalLimiter()
 
 	for {
 		data, err := readGworkMessage(ws)
@@ -533,46 +477,10 @@ func GworkLink(c *gin.Context) {
 			if !hub.RouteReq(userId, deviceId, mobileId, conn, reqId, forwarded) {
 				conn.Send(service.GworkDeviceOfflineRes(reqId))
 			}
-		case "p2p_hello", "p2p_offer", "p2p_candidate":
-			// PROTOCOL-V2-P2P §2: mobile→device signaling. The hub only
-			// routes it; keys and SDP stay opaque to the backend.
-			peerId, _ := envelope["peerId"].(string)
-			epoch := gworkEpochOf(envelope["epoch"])
-			if peerId == "" || epoch <= 0 || len(data) > service.GworkSignalMaxBytes {
-				continue
-			}
-			if !signalLimiter.Allow() {
-				service.GworkSignalReject(conn, peerId, epoch, "rate_limited")
-				continue
-			}
-			if !hub.GworkSignalFromMobile(userId, deviceId, peerId, epoch, conn, data) {
-				service.GworkSignalReject(conn, peerId, epoch, "device_offline")
-			}
 		default:
-			// Mobile connections may only send req/ping (protocol §3.1),
-			// plus the v2 signaling envelopes above.
+			// Mobile connections may only send req/ping (protocol §3.1).
 		}
 	}
-}
-
-// gworkEpochOf reads a signaling epoch, which JSON may carry as a number or a
-// numeric string. Anything else is invalid (0) so the caller rejects it.
-func gworkEpochOf(raw any) int64 {
-	switch v := raw.(type) {
-	case float64:
-		if v > 0 && v == float64(int64(v)) {
-			return int64(v)
-		}
-	case json.Number:
-		if n, err := v.Int64(); err == nil && n > 0 {
-			return n
-		}
-	case string:
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			return n
-		}
-	}
-	return 0
 }
 
 func truncateGworkMeta(value string, maxLen int) string {

@@ -63,7 +63,8 @@ pub fn start(state: Arc<AppState>) {
                 let state_clone = state.clone();
                 let task_clone = task.clone();
                 tokio::spawn(async move {
-                    super::loop_runner::execute_loop_task(state_clone, task_id, task_clone).await;
+                    // claimed=false：占位由执行体自己做（调度器不看 running，只看间隔）
+                    super::loop_runner::execute_loop_task(state_clone, task_id, task_clone, false).await;
                 });
             }
         }

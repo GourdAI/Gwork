@@ -241,7 +241,12 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
         /* 2026-12-08 codereview：这 4 个键曾误挂在语言包**根级**（代码按
          * settings.mcp.market.<key> 取词，根级永远命中不到，非中文界面会回落
          * 中文硬编码）。挪回 market 下并登记。 */
-        'cli_connecting', 'cli_phase_installing', 'cli_phase_authorizing', 'cli_phase_verifying']);
+        'cli_connecting', 'cli_phase_installing', 'cli_phase_authorizing', 'cli_phase_verifying',
+        /* 2026-12-10 「飞书一直卡在弹框」报障轮：授权页不可内嵌时跳系统浏览器。
+         * 飞书 `open.feishu.cn/page/cli` 实测 `X-Frame-Options: SAMEORIGIN`，内嵌
+         * iframe 必然白屏禁号；内核实探 `authorizationEmbeddable=false` 后前端改
+         * 走浏览器态弹框（标题/正文/重新打开链接）。 */
+        'cli_browser_title', 'cli_browser_body', 'cli_browser_reopen']);
       /* 反向护栏：根级不得再出现 cli_* 键（挂错层级 = 该键在所有语种失效）。 */
       Object.keys(JSON.parse(read(path.join(dir, f)))).filter(k => /^cli_/.test(k)).forEach(k => assert.ok(false,
         f + ': cli_* 键不得挂在语言包根级（应在 settings.mcp.market 下）: ' + k));
@@ -291,13 +296,19 @@ test('⑥ 24 份语言包含 settings.mcp.market.* 且键集一致', () => {
        * +cli_progress_title / cli_progress_log / cli_progress_downloaded（进度面板）
        * +cli_step_runtime / install / auth / verify（四步步骤条）。45→54。
        * 2026-12-08 codereview：根级误挂的 4 键挪回 market
-       * （+cli_connecting / cli_phase_installing / authorizing / verifying）。54→58。 */
-      assert.equal(Object.keys(mkt).length, 58, f + ': market 键数漂移，键集契约需同步更新');
+       * （+cli_connecting / cli_phase_installing / authorizing / verifying）。54→58。
+       * 2026-12-10 「飞书一直卡在弹框」报障轮：授权页 `X-Frame-Options: SAMEORIGIN`
+       * 禁内嵌（内核实探 `authorizationEmbeddable`），不可内嵌时跳系统浏览器，
+       * +cli_browser_title / cli_browser_body / cli_browser_reopen。58→61。 */
+      assert.equal(Object.keys(mkt).length, 61, f + ': market 键数漂移，键集契约需同步更新');
       /* 类型徽标是「连接器 ≠ MCP」语义的接线点：缺任一语言包键，徽标就会退回
        * JS 兜底（中文硬编码），英文界面会突然冒中文。 */
       ['kind_cli', 'kind_mcp', 'cli_step_runtime', 'cli_step_install',
         'cli_step_auth', 'cli_step_verify'].forEach(k => assert.ok(
           typeof mkt[k] === 'string' && mkt[k].length > 0, f + ': 缺连接器类型/步骤键 ' + k));
+      /* 浏览器授权态三键：授权页不可内嵌时整屏只有这三句，缺任一键英文界面会冒中文。 */
+      ['cli_browser_title', 'cli_browser_body', 'cli_browser_reopen'].forEach(k => assert.ok(
+        typeof mkt[k] === 'string' && mkt[k].length > 0, f + ': 缺浏览器授权态键 ' + k));
       assert.ok(mkt.cli_progress_downloaded.includes('{msg}'),
         f + ': cli_progress_downloaded 缺 {msg} 占位符（下载量会漏成字面量）');
       /* 确认门死键防复活：自动代装没有「下载并安装」确认按钮，也没有
@@ -477,14 +488,21 @@ test('⑩ 连接器 MCP 市场配色全部走真实主题令牌（不得用假�
     /* 2026-12-07 更正：厂商 CLI 连接器**并未**下线 —— 企微/钉钉/飞书 CLI 是当前
      * 精选源的真实形态（featured::CLI_CONNECTORS），旧断言「CLI 样式已随官方源
      * 下线、不得残留」是 2026-11 自建官方源下线时的过激清理，会把真实需要的
-     * 进度面板样式判成死规则。改为正向钉住进度面板的四件真实信息：步骤条、
-     * 字节进度、实时日志、已耗时 —— 用户报障「点击就是弹框、搞半天展示个加载弹窗」，
-     * 样式被删就等于回到只有转圈的旧形态。 */
+     * 进度面板样式判成死规则。正向钉住进度面板的三件真实信息：步骤条、
+     * 字节进度、实时日志 —— 用户报障「点击就是弹框、搞半天展示个加载弹窗」，
+     * 样式被删就等于回到只有转圈的旧形态。
+     * 2026-12-09 用户报障「时间和关闭的×都挤一起了，那个时间干嘛的，没用就去掉」：
+     * 已耗时显示整体移除，反向钉死不得复活（DOM 与 CSS 两处都钉）。 */
     assert.ok(!/\.mcp-market-cli-/.test(css),
       v.tag + ': 旧版 .mcp-market-cli-* 样式已退役，不得复活');
-    ['.mcp-cli-step', '.mcp-cli-bar-fill', '.mcp-cli-log', '.mcp-cli-progress-elapsed']
+    ['.mcp-cli-step', '.mcp-cli-bar-fill', '.mcp-cli-log']
       .forEach(sel => assert.ok(css.includes(sel),
         v.tag + ': CLI 连接进度面板样式缺失 ' + sel + '（会退回只有转圈的旧弹窗）'));
+    assert.ok(!css.includes('.mcp-cli-progress-elapsed') && !css.includes('.mcp-cli-elapsed-inline'),
+      v.tag + ': 已耗时样式已按用户要求移除（与关闭×重叠），不得复活');
+    const marketJs = read(path.join(v.base, 'js', 'app-mcp-market.js'));
+    assert.ok(!/id="mcpCliElapsed"/.test(marketJs),
+      v.tag + ': 弹窗不得再渲染 #mcpCliElapsed（用户拍板去掉耗时显示）');
   });
 });
 
@@ -2185,9 +2203,11 @@ test('㊵ CLI 授权流并发与取消语义（第三轮 codereview：8 个真�
       v.tag + ': 点遮罩必须取消在途会话（不能只关窗）');
 
     // ⑦ cancelCliConnector 必须作废轮询，且 await 之后复查代际再复位锁。
+    //    ⚠ 2026-12-10 真因：旧断言钉的是**手段**（`++cliFlowSeq[id]`），而那个手段
+    //    恰恰是故障本身（`++undefined` → NaN）。改钉**意图**（走 nextCliSeq 唯一入口）。
     const cancel = mk.match(/async function cancelCliConnector\([\s\S]*?\n  \}/);
     assert.ok(cancel, v.tag + ': 无法定位 cancelCliConnector');
-    assert.match(cancel[0], /\+\+cliFlowSeq\[id\]/,
+    assert.match(cancel[0], /mySeq\s*=\s*nextCliSeq\(id\)/,
       v.tag + ': 取消必须作废在途轮询（否则内核走到 done 仍会弹「已连接」）');
     assert.match(cancel[0], /cliSeqOf\(id\)\s*===\s*mySeq[\s\S]{0,60}setInstalling/,
       v.tag + ': cancel 的 await 之后必须复查代际再复位锁 —— 否则「取消→立刻重试」会抹掉新一轮的锁');
@@ -2374,7 +2394,9 @@ test('㊴ 内核 CLI 流程必须有日志（本次无法定位的直接原因�
     ['子进程启动', /\[cli-connector\] \{\} 执行 /],
     ['取消', /\[cli-connector\] \{\} 已取消/],
     ['命令超时', /\[cli-connector\] \{\} 命令超时/],
-    ['抓到授权 URL', /\[cli-connector\] \{\} 抓到授权 URL/],
+    // 2026-12-10 起改为「抓到**新**授权 URL」：只有 URL 真的变了才记一条（去重，
+    // 否则 CLI 反复打印同一链接会刷屏并反复起探测 task）。两种措辞都认。
+    ['抓到授权 URL', /\[cli-connector\] \{\} 抓到(新)?授权 URL/],
     ['校验结果', /\[cli-connector\] \{\} 授权校验结果/],
     ['流程完成', /\[cli-connector\] \{\} 授权流程完成/],
     ['流程失败', /\[cli-connector\] \{\} 授权流程失败/],
@@ -2450,16 +2472,35 @@ test('㊶ 第五轮 codereview：扫码窗不许重建 iframe / 语言切换不�
     // ① URL 变更只能原地改 iframe 的 src，绝不能重建窗体。
     const fn = mk.match(/async function connectCliConnector\([\s\S]*?\n  \}/);
     assert.ok(fn, v.tag + ': 无法定位 connectCliConnector 函数体');
-    const urlBranch = fn[0].match(/if \(url && url !== opened\) \{[\s\S]*?\n        \} else if/);
-    assert.ok(urlBranch, v.tag + ': 无法定位 URL 变更分支');
-    /* showCliQrModal 只能在「窗还没开 / 首次抓 URL」时调；**窗已开**时必须走
-     * updateCliQrFrameUrl。钉的是守卫形状：`if (!modalShown || firstTime) { show… } else { update… }`。
+    /* 2026-12-10 起分支条件多了两条守卫：
+     *   `if (url && embeddable !== null && (url !== opened || embeddable !== shownEmbeddable))`
+     * ① 探测中（null）时**既不能开 iframe 也不能跳浏览器** —— 飞书授权页
+     *    `X-Frame-Options: SAMEORIGIN`，探测完成前就开 iframe 会得到一个白屏禁号
+     *    弹框（正是「一直卡在弹框」的成因）。
+     * ② 结论**变化**也要重走分支（`embeddable !== shownEmbeddable`）：否则
+     *    「URL 没变但结论从 null 变 true」会卡在浏览器态永远不显示二维码。
+     * 「窗已开不许重建 iframe」的守卫本身一条都不能松。 */
+    const urlBranch = fn[0].match(/if \(url && embeddable !== null && \(url !== opened \|\| embeddable !== shownEmbeddable\)\) \{[\s\S]*?\n        \} else if/);
+    assert.ok(urlBranch, v.tag + ': 无法定位 URL 变更分支（必须带 embeddable 守卫）');
+    /* showCliQrModal 只能在「窗还没开 / 首次抓 URL / 当前是浏览器态」时调；
+     * **iframe 窗已开**时必须走 updateCliQrFrameUrl。钉的是守卫形状：
+     * `if (!modalShown || firstTime || browserOpened) { show… } else { update… }`。
      * （不能简单禁掉 showCliQrModal —— 首次开窗本来就该调它。） */
-    assert.match(urlBranch[0], /if \(!modalShown \|\| firstTime\) \{\s*modalShown = showCliQrModal\(/,
-      v.tag + ': showCliQrModal 必须被 `!modalShown || firstTime` 守卫 —— 它会重写 innerHTML ' +
-      '销毁 #mcpCliQrFrame，正在扫的二维码当场作废（内核每行输出都可能更新 URL）');
+    assert.match(urlBranch[0], /\} else if \(!modalShown \|\| firstTime \|\| browserOpened\) \{\s*(?:\/\/[^\n]*\n\s*)*modalShown = showCliQrModal\(/,
+      v.tag + ': showCliQrModal 必须被 `!modalShown || firstTime || browserOpened` 守卫 —— 它会重写 innerHTML ' +
+      '销毁 #mcpCliQrFrame，正在扫的二维码当场作废（内核每行输出都可能更新 URL）；' +
+      'browserOpened 是唯一允许重画的理由（从浏览器态换回 iframe 态，此时没有正在扫的码）');
     assert.match(urlBranch[0], /\} else \{\s*updateCliQrFrameUrl\(url\);/,
-      v.tag + ': 窗已开时 URL 变更必须走 updateCliQrFrameUrl(url) 只改 iframe 的 src');
+      v.tag + ': iframe 窗已开时 URL 变更必须走 updateCliQrFrameUrl(url) 只改 iframe 的 src');
+    /* 不可内嵌（embeddable === false）必须跳系统浏览器，且**只跳一次**
+     * （browserOpened 守卫）—— 反复 window.open 会弹一串浏览器标签。 */
+    assert.match(urlBranch[0], /if \(embeddable === false\) \{[\s\S]*?if \(!browserOpened\) \{[\s\S]*?showCliBrowserModal\(/,
+      v.tag + ': 授权页不可内嵌时必须走 showCliBrowserModal，且被 browserOpened 守卫（只开一次浏览器）');
+    assert.match(urlBranch[0], /updateCliBrowserLink\(url\)/,
+      v.tag + ': 浏览器态下 URL 变了只能更新链接，不许重开浏览器标签');
+    /* 形态变化必须记到 shownEmbeddable，否则下一轮又会重画（反复销毁 iframe）。 */
+    assert.match(urlBranch[0], /shownEmbeddable = embeddable;/,
+      v.tag + ': 必须记录当前窗体所依据的结论，否则每轮都重画窗体（反复打断扫码）');
     assert.match(mk, /function updateCliQrFrameUrl\(url\)/,
       v.tag + ': 缺 updateCliQrFrameUrl（只换 src、不重建 innerHTML）');
     const updFn = mk.match(/function updateCliQrFrameUrl\(url\) \{[\s\S]*?\n  \}/);
@@ -2486,4 +2527,70 @@ test('㊶ 第五轮 codereview：扫码窗不许重建 iframe / 语言切换不�
       v.tag + ': 外层 catch 绝不许清 cliKindIndex —— 它是 isCliItem() 的唯一分流依据，' +
       '清空后 CLI 卡片会走 MCP 管线并报「请通过连接按钮扫码授权」（用户点的就是连接按钮）');
   });
+});
+
+/* ===== ㊶ 代际号自增语义（2026-12-10 真机报障：弹框永远停在初始骨架）=====
+ *
+ * 用户报障：「连接器一直卡在『正在连接连接器』弹框」。内核侧完全正常
+ * （直接打运行中内核的 /web/settings/mcp/cli/status，2 秒就出扫码 URL），
+ * 前端却连**一轮** status 轮询都没发 —— 只发出 connect 就静默退出了。
+ *
+ * 真因（真实页面 + 真实内核实测，非代码推测）：
+ *   `var mySeq = ++cliFlowSeq[id]` 首次点击时桶里是 undefined →
+ *   `++undefined` === **NaN**（并把 NaN 写回桶里）；
+ *   而 `cliSeqOf(id)` 是 `cliFlowSeq[id] || 0`，NaN 是 falsy → 恒返回 **0**。
+ *   于是第一轮作废检查 `NaN !== 0` **恒为真** → 流在 1 秒后静默 `return false`，
+ *   finally 的 `NaN === 0` 也恒假，连收口都不做 → 弹框永远停在初始骨架。
+ *
+ * ⚠ 上一轮契约测试**钉的是手段**（断言源码里有 `++cliFlowSeq[id]`），而那个手段
+ * 恰恰就是故障本身 —— 这正是「光跑单测发现不了问题」的教科书案例：字符串断言
+ * 永远为真，语义从未被执行过。本组测试改为**真正执行**代际号语义。
+ */
+test('㊶ 代际号自增绝不产生 NaN（真实执行语义，非源码字符串断言）', () => {
+  // 与 app-mcp-market.js 的实现同构（被测语义，而非被测写法）。
+  const src = read(path.join(UI, 'js', 'app-mcp-market.js'));
+  assert.match(src, /function nextCliSeq\(id\)/,
+    '必须存在 nextCliSeq(id) —— 代际自增的唯一入口');
+  /* ⚠ 只查**可执行代码**：注释里保留着旧写法 `++cliFlowSeq[id]` 作为事故记录，
+   * 那是给人看的、不是会被执行的行；把它算进断言会让本测试假红。 */
+  const codeOnly = src.split('\n')
+    .filter(l => !/^\s*(\/\*|\*|\/\/)/.test(l))
+    .join('\n');
+  assert.ok(!/\+\+cliFlowSeq\[/.test(codeOnly),
+    '可执行代码里禁止对可能 undefined 的桶直接前缀自增：`++undefined` === NaN，会让首轮轮询把自己作废');
+
+  // 把生产实现原样抽出来执行（不是复刻一份，是跑真代码）。
+  const cliSeqOfSrc = src.match(/function cliSeqOf\(id\) \{[\s\S]*?\n  \}/)[0];
+  const nextCliSeqSrc = src.match(/function nextCliSeq\(id\) \{[\s\S]*?\n  \}/)[0];
+  const cliFlowSeq = {};
+  // eslint-disable-next-line no-new-func
+  const cliSeqOf = new Function('cliFlowSeq', cliSeqOfSrc + '; return cliSeqOf;')(cliFlowSeq);
+  // eslint-disable-next-line no-new-func
+  const nextCliSeq = new Function('cliFlowSeq', 'cliSeqOf',
+    nextCliSeqSrc + '; return nextCliSeq;')(cliFlowSeq, cliSeqOf);
+
+  // ① 首次开流：必须拿到有限正整数，且**不被自己作废**（这正是旧实现的故障点）。
+  const mySeq = nextCliSeq('featured:wecom');
+  assert.ok(Number.isInteger(mySeq) && mySeq > 0,
+    '首次开流的代际号必须是有限正整数，实际 ' + mySeq + '（NaN 就是本轮报障的真因）');
+  assert.strictEqual(mySeq, cliSeqOf('featured:wecom'),
+    '首次开流后作废检查必须为假（自己不能作废自己）—— 旧实现这里恒为真，流立刻退出');
+
+  // ② 取消作废：老一代必须被识别为作废，新一代必须仍有效。
+  const cancelSeq = nextCliSeq('featured:wecom');
+  assert.notStrictEqual(mySeq, cancelSeq, '取消必须推进代际（否则在途轮询不会被作废）');
+  assert.ok(mySeq !== cliSeqOf('featured:wecom'), '被取消的旧流必须判为作废');
+  assert.strictEqual(cancelSeq, cliSeqOf('featured:wecom'), '取消方自己不能被判为作废');
+
+  // ③ 分桶隔离：取消企微不得作废正在进行的钉钉流。
+  const dingSeq = nextCliSeq('featured:dingtalk');
+  nextCliSeq('featured:wecom');
+  assert.strictEqual(dingSeq, cliSeqOf('featured:dingtalk'),
+    '代际号必须按 id 分桶 —— 取消企微不能连带作废钉钉流');
+
+  // ④ 桶被污染成 NaN（历史脏数据）后也必须能自愈。
+  cliFlowSeq['featured:feishu'] = NaN;
+  const recovered = nextCliSeq('featured:feishu');
+  assert.ok(Number.isInteger(recovered) && recovered > 0,
+    '桶里残留 NaN 时必须自愈为正整数，实际 ' + recovered);
 });

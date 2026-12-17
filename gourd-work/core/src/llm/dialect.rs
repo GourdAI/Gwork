@@ -264,6 +264,15 @@ pub struct DialectRequest {
 /// the budget.
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 32000;
 
+/// Filler for an Anthropic assistant turn that carries neither text nor tool
+/// use (e.g. a round whose entire output was `reasoning_content`).
+///
+/// It must be **non-whitespace**: Anthropic rejects an empty `text` block
+/// ("text content blocks must contain non-whitespace text"), which is the same
+/// rejection the image-only user message used to trigger. A gateway in front of
+/// Anthropic reports both as MiniMax MaaS `400001 invalid_request_error`.
+const ANTHROPIC_EMPTY_ASSISTANT_FILLER: &str = "(no answer was produced for this turn)";
+
 /// How a Claude model wants its thinking parameter shaped.
 ///
 /// Anthropic split its thinking API in two, and the two halves are mutually
@@ -356,7 +365,12 @@ fn gemini_thinking_budget(level: &str) -> i64 {
 fn openai_chat_body(req: &DialectRequest) -> Value {
     let mut body = json!({
         "model": req.model,
-        "messages": openai_chat_messages(&req.messages),
+        // 【2026-12 DeepSeek】`reasoning_content` 回放只随 tools 一起发——官方
+        // thinking mode 规定带 tools 必须完整回传（否则 400），不带 tools 则不需要。
+        // 判据是**本请求是否携带 tools**，不是模型名或 base_url：同一个 DeepSeek
+        // 端点在两种请求下规则相反，而按模型名硬编码会把第三方网关（同样返回
+        // `reasoning_content`）判错。
+        "messages": openai_chat_messages(&req.messages, !req.tools.is_empty()),
         "stream": req.stream,
     });
     let obj = body.as_object_mut().unwrap();
@@ -425,19 +439,45 @@ fn openai_reasoning_effort(level: Option<&str>) -> Option<&'static str> {
 ///  2. `content: null` is emitted for an assistant turn that only carries
 ///     `tool_calls`; that is legal, but an empty-string content on an otherwise
 ///     empty message is not, so empty parts are normalised away.
-fn openai_chat_messages(messages: &[ChatMessage]) -> Vec<Value> {
+/// Emit one user message carrying every image deferred by the tool run that just
+/// ended, then clear the queue.
+///
+/// The images are borrowed straight off `messages[idx]` — they are NOT cloned
+/// into an intermediate `Vec<String>` first. A `read` of a disk image carries its
+/// whole base64 payload there, and that payload is replayed in the history on
+/// every subsequent request, so an extra copy would raise the peak memory of each
+/// request body for no benefit.
+fn flush_tool_images(out: &mut Vec<Value>, messages: &[ChatMessage], pending: &mut Vec<usize>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": "The tool output above includes the following image(s):",
+    })];
+    for idx in pending.drain(..) {
+        if let Some(MessageContent::Parts(content_parts)) = &messages[idx].content {
+            for p in content_parts {
+                if let ContentPart::ImageUrl { image_url } = p {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": image_url.url },
+                    }));
+                }
+            }
+        }
+    }
+    out.push(json!({ "role": "user", "content": parts }));
+}
+
+fn openai_chat_messages(messages: &[ChatMessage], replay_reasoning: bool) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    for m in messages {
+    // Indices of the tool messages in the **current contiguous run** that carry
+    // images. Flushed only once that run ends — see the contract note above.
+    let mut pending_images: Vec<usize> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
         match m.role {
             Role::Tool => {
-                // The tool message itself stays text-only, per schema. The
-                // image parts are borrowed straight off `m.content` and moved
-                // into the follow-up user message — they are NOT cloned into an
-                // intermediate `Vec<String>` first. A `read` of a disk image
-                // carries its whole base64 payload here, and that payload is
-                // replayed in the history on every subsequent request, so
-                // cloning it would double the peak memory of each request body
-                // for no benefit.
                 let has_images = m
                     .content
                     .as_ref()
@@ -453,26 +493,39 @@ fn openai_chat_messages(messages: &[ChatMessage]) -> Vec<Value> {
                 }
                 out.push(tool_msg);
                 if has_images {
-                    let mut parts = vec![json!({
-                        "type": "text",
-                        "text": "The tool output above includes the following image(s):",
-                    })];
-                    if let Some(MessageContent::Parts(content_parts)) = &m.content {
-                        for p in content_parts {
-                            if let ContentPart::ImageUrl { image_url } = p {
-                                parts.push(json!({
-                                    "type": "image_url",
-                                    "image_url": { "url": image_url.url },
-                                }));
-                            }
-                        }
-                    }
-                    out.push(json!({ "role": "user", "content": parts }));
+                    pending_images.push(i);
                 }
             }
-            _ => out.push(serde_json::to_value(m).unwrap_or(Value::Null)),
+            _ => {
+                // The tool run is over: its images must land **before** this
+                // message, never between two tool results.
+                flush_tool_images(&mut out, messages, &mut pending_images);
+                let mut msg = serde_json::to_value(m).unwrap_or(Value::Null);
+                // 【2026-12 DeepSeek thinking mode】`reasoning_content` 只在请求**带
+                // tools** 时回传。官方规则（thinking_mode · Input and Output
+                // Parameters）：带 tools → 「the reasoning_content of all previous
+                // turns should be passed back and will be concatenated into the
+                // context」；不带 tools → 「does not need to be passed back; even
+                // if passed to the API, it will be ignored」。
+                //
+                // 不带 tools 时主动剥离而不是照发：官方说「忽略」是 DeepSeek 自己的
+                // 行为，而 OpenAI 生态里严格按 schema 校验的网关会把 assistant 消息
+                // 上的未知字段判 400。不带 tools 的请求没有必须回传的理由，剥掉是
+                // 零收益零风险的那一侧。
+                //
+                // 剥离在序列化后的 `Value` 上做，而不是先 clone `ChatMessage` 再置
+                // None：工具消息里的磁盘图片 base64 会被整段重放，克隆一次等于把每次
+                // 请求的峰值内存翻倍。
+                if !replay_reasoning {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.remove("reasoning_content");
+                    }
+                }
+                out.push(msg);
+            }
         }
     }
+    flush_tool_images(&mut out, messages, &mut pending_images);
     out
 }
 
@@ -740,17 +793,28 @@ fn push_turn(messages: &mut Vec<Value>, role: &str, content: Value) {
 }
 
 /// Anthropic content block for a message.
+///
+/// Empty text parts are dropped: Anthropic rejects a `text` block whose text is
+/// empty ("text content blocks must contain non-whitespace text"), and an
+/// image-only user message (`user_with_images("", urls)` — the shape the send
+/// path builds when the user attaches pictures without typing anything) is
+/// exactly that. A gateway in front of Anthropic reports the same rejection as
+/// the generic MiniMax MaaS `400001 invalid_request_error`.
 fn anthropic_content(m: &ChatMessage) -> Value {
     match &m.content {
         Some(MessageContent::Parts(parts)) => {
             let blocks: Vec<Value> = parts
                 .iter()
-                .map(|p| match p {
-                    ContentPart::Text { text } => json!({ "type": "text", "text": text }),
-                    ContentPart::ImageUrl { image_url } => anthropic_image(&image_url.url),
+                .filter_map(|p| match p {
+                    ContentPart::Text { text } => {
+                        if text.trim().is_empty() { None } else {
+                            Some(json!({ "type": "text", "text": text }))
+                        }
+                    }
+                    ContentPart::ImageUrl { image_url } => Some(anthropic_image(&image_url.url)),
                 })
                 .collect();
-            json!(blocks)
+            if blocks.is_empty() { json!(m.content_text()) } else { json!(blocks) }
         }
         _ => json!(m.content_text()),
     }
@@ -804,9 +868,21 @@ fn anthropic_body(req: &DialectRequest) -> Value {
                     }
                 }
                 // An assistant turn with neither text nor tool use is invalid;
-                // Anthropic rejects an empty content array.
+                // Anthropic rejects an empty content array. The filler must be
+                // **non-whitespace**: Anthropic rejects a `text` block whose text
+                // is empty or blank ("text content blocks must contain
+                // non-whitespace text"), and a gateway in front of it reports that
+                // as the generic MiniMax MaaS `400001 invalid_request_error`.
+                //
+                // This turn is reachable in practice: a round whose whole output
+                // was `reasoning_content` (a long-thinking model that burned its
+                // budget thinking and emitted no answer) produces an assistant
+                // message with `content: None` and no tool calls.
                 if blocks.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": "" }));
+                    blocks.push(json!({
+                        "type": "text",
+                        "text": ANTHROPIC_EMPTY_ASSISTANT_FILLER,
+                    }));
                 }
                 push_turn(&mut messages, "assistant", Value::Array(blocks));
             }
@@ -816,40 +892,47 @@ fn anthropic_body(req: &DialectRequest) -> Value {
                 // Anthropic rejects two user turns in a row.
                 //
                 // Vision: when the tool message carries image parts (read on a
-                // disk image), Anthropic accepts them as first-class
-                // `tool_result.content` image blocks.
-                let tool_content: Value = match m.content.as_ref() {
-                    Some(MessageContent::Parts(parts)) => {
-                        let items: Vec<Value> = parts
-                            .iter()
-                            .filter_map(|p| match p {
-                                ContentPart::Text { text } => {
-                                    if text.is_empty() { None } else {
-                                        Some(json!({ "type": "text", "text": text }))
-                                    }
-                                }
-                                ContentPart::ImageUrl { image_url } => Some({
-                                    let src = anthropic_image(&image_url.url)["source"].clone();
-                                    json!({ "type": "image", "source": src })
-                                }),
-                            })
-                            .collect();
-                        if items.is_empty() { json!(m.content_text()) } else { Value::Array(items) }
-                    }
-                    _ => json!(m.content_text()),
-                };
-                let block = json!({
+                // disk image), the images are emitted as **sibling** image blocks
+                // of the same user turn, right after the `tool_result` block —
+                // never nested inside `tool_result.content`.
+                //
+                // WHY NOT NESTED: Anthropic itself documents image blocks inside
+                // `tool_result.content`, but that is the *loosest* part of the
+                // schema and the one every Anthropic-compatible gateway
+                // reimplements. MiniMax's MaaS (reached through an
+                // Anthropic-protocol relay) rejects the nested form outright:
+                // `400001 invalid_request_error "the request was rejected by an
+                // internal MaaS component"`, observed on every turn that
+                // followed a `read` of an image. The sibling form is accepted by
+                // both the official API and the gateways, and keeps the vision
+                // channel intact.
+                //
+                // Ordering is load-bearing: `tool_result` must stay first so it
+                // still pairs with the `tool_use` in the assistant turn above
+                // (`push_turn` re-applies that partition when merging).
+                let mut blocks: Vec<Value> = Vec::new();
+                let text = m.content_text();
+                // `tool_result.content` is text-only here, so it is always the
+                // plain string form — the shape every gateway accepts.
+                blocks.push(json!({
                     "type": "tool_result",
                     "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                    "content": tool_content,
-                });
+                    "content": text,
+                }));
+                if let Some(MessageContent::Parts(parts)) = m.content.as_ref() {
+                    for p in parts {
+                        if let ContentPart::ImageUrl { image_url } = p {
+                            blocks.push(anthropic_image(&image_url.url));
+                        }
+                    }
+                }
                 // Tool results are a user turn, so they go through the same merge.
                 // The hand-rolled version this replaces appended to the end of an
                 // existing block array (putting a `tool_result` *after* text, which
                 // breaks the pairing contract) and silently gave up when the previous
                 // turn held a bare string rather than an array — which is exactly how
                 // two consecutive user turns survived to the wire.
-                push_turn(&mut messages, "user", json!([block]));
+                push_turn(&mut messages, "user", Value::Array(blocks));
             }
         }
     }
@@ -964,6 +1047,26 @@ fn gemini_body(req: &DialectRequest) -> Value {
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
 
+    // `tool_call_id` → function name, from every assistant turn in this request.
+    //
+    // Gemini keys a `functionResponse` by **name**, not by call id, and this
+    // kernel never populates `ChatMessage::name` on a tool message (no producer
+    // sets it — `ChatMessage::tool_result` hardcodes `name: None`). So
+    // `m.name.unwrap_or_default()` sent `"name": ""` on every tool round, and
+    // Gemini answers 400 `INVALID_ARGUMENT` — the function response cannot be
+    // matched to any `functionCall`. Recovering the name from the id keeps the
+    // internal representation (id-paired, OpenAI-shaped) unchanged.
+    let mut names_by_id: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for m in &req.messages {
+        if let Some(calls) = &m.tool_calls {
+            for c in calls {
+                if !c.id.is_empty() && !c.function.name.is_empty() {
+                    names_by_id.insert(c.id.as_str(), c.function.name.as_str());
+                }
+            }
+        }
+    }
+
     for m in &req.messages {
         match m.role {
             Role::System => system_parts.push(json!({ "text": m.content_text() })),
@@ -983,8 +1086,11 @@ fn gemini_body(req: &DialectRequest) -> Value {
                         }));
                     }
                 }
+                // An empty `parts` array is rejected; so is an empty `text`
+                // part ("text should not be empty"), so the filler is
+                // non-whitespace for the same reason as Anthropic's.
                 if parts.is_empty() {
-                    parts.push(json!({ "text": "" }));
+                    parts.push(json!({ "text": ANTHROPIC_EMPTY_ASSISTANT_FILLER }));
                 }
                 push_gemini_turn(&mut contents, "model", parts);
             }
@@ -1034,7 +1140,13 @@ fn gemini_body(req: &DialectRequest) -> Value {
                     "user",
                     vec![json!({
                         "functionResponse": {
-                            "name": m.name.clone().unwrap_or_default(),
+                            // Resolved by id from the assistant turn above; an
+                            // explicit `m.name` still wins for callers that set it.
+                            "name": m.name.clone().filter(|n| !n.is_empty()).or_else(|| {
+                                m.tool_call_id
+                                    .as_deref()
+                                    .and_then(|id| names_by_id.get(id).map(|n| n.to_string()))
+                            }).unwrap_or_default(),
                             "response": response,
                         }
                     })],
@@ -1306,12 +1418,26 @@ impl StreamParser for OpenAiChatParser {
             }
             // DeepSeek and some proxies use `reasoning_content`; OpenAI's own
             // reasoning models surface summaries here too.
-            for key in ["reasoning_content", "reasoning"] {
-                if let Some(r) = delta.get(key).and_then(|c| c.as_str()) {
-                    if !r.is_empty() {
-                        out.push(StreamEvent::ReasoningDelta(r.to_string()));
-                    }
-                }
+            //
+            // 【2026-12】两者不再是等价来源：只有 `reasoning_content` 是 DeepSeek
+            // 请求 schema 认的回放字段（官方 `Assistant message.reasoning_content`，
+            // string nullable）。`reasoning` 是网关自己的键，回放它等于给一个不认识
+            // 该字段的 provider 多发一个未知字段——那正是会让原本正常的模型报 400 的
+            // 路径。所以 `replayable` 逐键区分，而不是按「是不是思考」区分。
+            //
+            // 同时存在时只取 `reasoning_content`：旧实现两个键各推一个 delta，同一段
+            // 思考会被渲染两遍、缓冲区翻倍。
+            let own = delta.get("reasoning_content").and_then(|c| c.as_str());
+            let borrowed = delta.get("reasoning").and_then(|c| c.as_str());
+            let (text, replayable) = match own {
+                Some(t) => (t, true),
+                None => match borrowed {
+                    Some(t) => (t, false),
+                    None => ("", false),
+                },
+            };
+            if !text.is_empty() {
+                out.push(StreamEvent::ReasoningDelta { text: text.to_string(), replayable });
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                 for tc in tcs {
@@ -1628,7 +1754,7 @@ impl StreamParser for ResponsesParser {
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                 if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
                     if !d.is_empty() {
-                        out.push(StreamEvent::ReasoningDelta(d.to_string()));
+                        out.push(StreamEvent::ReasoningDelta { text: d.to_string(), replayable: false });
                     }
                 }
             }
@@ -1837,7 +1963,7 @@ impl StreamParser for AnthropicParser {
                         Some("thinking_delta") => {
                             if let Some(t) = delta.get("thinking").and_then(|t| t.as_str()) {
                                 if !t.is_empty() {
-                                    out.push(StreamEvent::ReasoningDelta(t.to_string()));
+                                    out.push(StreamEvent::ReasoningDelta { text: t.to_string(), replayable: false });
                                 }
                             }
                         }
@@ -1987,7 +2113,10 @@ impl StreamParser for GeminiParser {
                 if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
                     if !text.is_empty() {
                         out.push(if is_thought {
-                            StreamEvent::ReasoningDelta(text.to_string())
+                            // Gemini's `thought` part is display-only: Gemini has no
+                            // `reasoning_content` request field, so replaying it back
+                            // would be an unknown field on the next request.
+                            StreamEvent::ReasoningDelta { text: text.to_string(), replayable: false }
                         } else {
                             StreamEvent::ContentDelta(text.to_string())
                         });
@@ -2699,13 +2828,134 @@ mod tests {
             model: "claude".into(),
             messages: vec![
                 ChatMessage::user("hi"),
-                ChatMessage { role: Role::Assistant, content: None, tool_calls: None, tool_call_id: None, name: None },
+                ChatMessage { role: Role::Assistant, content: None, tool_calls: None, tool_call_id: None, name: None, reasoning_content: None },
             ],
             ..Default::default()
         };
         let b = Dialect::AnthropicMessages.request_body(&req);
         let assistant = &b["messages"][1];
         assert!(!assistant["content"].as_array().unwrap().is_empty(), "{}", assistant);
+    }
+
+    /// 【回归 · MiniMax MaaS 400001】空 assistant 回合的填充块**不得**是空文本。
+    ///
+    /// Anthropic 明令拒绝空白 `text` 块（"text content blocks must contain
+    /// non-whitespace text"），网关统一报成 400001。该回合真实可达：整轮输出只有
+    /// `reasoning_content`（长思考模型把预算烧在思考上、没吐出答案）时，assistant
+    /// 消息就是 `content: None` + 无 tool_calls，正好落进 `blocks.is_empty()` 分支。
+    #[test]
+    fn anthropic_empty_assistant_turn_uses_non_blank_filler() {
+        let req = DialectRequest {
+            model: "minimax-m4".into(),
+            messages: vec![
+                ChatMessage::user("hi"),
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_content: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        let blocks = b["messages"][1]["content"].as_array().expect("content must be a block array");
+        assert_eq!(blocks.len(), 1, "{}", b);
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().expect("filler must be a string");
+        assert!(
+            !text.trim().is_empty(),
+            "Anthropic rejects a blank text block; this is a 400001 through a gateway: {}",
+            b
+        );
+    }
+
+    /// 【回归 · Gemini `functionResponse.name` 恒为空】名字必须从 tool_call_id 反查。
+    ///
+    /// Gemini 用**函数名**而非 call id 配对 `functionResponse`，而本内核从不给 tool
+    /// 消息设 `name`（`ChatMessage::tool_result` 硬编码 `None`），旧实现
+    /// `unwrap_or_default()` 于是每轮工具结果都发 `"name": ""` —— Gemini 判 400
+    /// `INVALID_ARGUMENT`（找不到对应的 `functionCall`）。
+    #[test]
+    fn gemini_function_response_resolves_name_from_tool_call_id() {
+        let req = DialectRequest {
+            model: "gemini".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                }]),
+                ChatMessage::tool_result("c1", "file body"),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        let name = &b["contents"][1]["parts"][0]["functionResponse"]["name"];
+        assert_eq!(name, "read", "name must be recovered from the call id: {}", b);
+    }
+
+    /// 显式 `name` 仍然优先于反查（不破坏未来可能设置 name 的调用方）。
+    #[test]
+    fn gemini_function_response_prefers_an_explicit_name() {
+        let mut tool_msg = ChatMessage::tool_result("c1", "file body");
+        tool_msg.name = Some("explicit".into());
+        let req = DialectRequest {
+            model: "gemini".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                }]),
+                tool_msg,
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        assert_eq!(
+            b["contents"][1]["parts"][0]["functionResponse"]["name"],
+            "explicit"
+        );
+    }
+
+    /// 带图片的工具结果同样要拿到名字（视觉通道与配对修复必须同时成立）。
+    #[test]
+    fn gemini_function_response_with_images_also_resolves_name() {
+        let req = DialectRequest {
+            model: "gemini".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                }]),
+                ChatMessage::tool_result_with_images(
+                    "c1",
+                    "saw it",
+                    vec!["data:image/png;base64,AAAA".into()],
+                ),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        let fr = &b["contents"][1]["parts"][0]["functionResponse"];
+        assert_eq!(fr["name"], "read", "{}", b);
+        assert_eq!(fr["response"]["inlineData"]["mimeType"], "image/png");
+    }
+
+    /// 孤儿 tool 结果（找不到对应 tool_call）行为不变：不编造名字。
+    #[test]
+    fn gemini_function_response_without_a_matching_call_stays_empty() {
+        let req = DialectRequest {
+            model: "gemini".into(),
+            messages: vec![ChatMessage::tool_result("orphan", "file body")],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        assert_eq!(b["contents"][0]["parts"][0]["functionResponse"]["name"], "");
     }
 
     /// Data URLs must be split: Anthropic does not accept `data:` URLs.
@@ -3090,12 +3340,164 @@ mod tests {
         let b = Dialect::AnthropicMessages.request_body(&req);
         let tool_turn = &b["messages"][1];
         assert_eq!(tool_turn["role"], "user");
-        assert_eq!(tool_turn["content"][0]["type"], "tool_result");
-        let inner = &tool_turn["content"][0]["content"];
-        assert_eq!(inner[0]["type"], "text");
-        assert_eq!(inner[1]["type"], "image");
-        assert_eq!(inner[1]["source"]["media_type"], "image/png");
-        assert_eq!(inner[1]["source"]["data"], "AAAA");
+        // `tool_result` must stay first (it pairs with the `tool_use` above) and
+        // its `content` must be the plain string form — no nested image block.
+        let result_block = &tool_turn["content"][0];
+        assert_eq!(result_block["type"], "tool_result");
+        assert_eq!(result_block["content"], "saw it", "tool_result.content must stay a plain string: {}", result_block);
+        // The image rides as a **sibling** block of the same user turn.
+        let img = &tool_turn["content"][1];
+        assert_eq!(img["type"], "image");
+        assert_eq!(img["source"]["media_type"], "image/png");
+        assert_eq!(img["source"]["data"], "AAAA");
+    }
+
+    /// 【回归 · MiniMax MaaS 400001】图片块**不得**嵌在 `tool_result.content` 里。
+    ///
+    /// Anthropic 官方文档允许嵌套，但那是整份 schema 里最宽松、也最常被各家
+    /// Anthropic 兼容网关重写的一处：MiniMax 的 MaaS（经 anthropic 协议中转）
+    /// 直接拒收，报 `400001 invalid_request_error "the request was rejected by
+    /// an internal MaaS component"`。实测每一次 `read` 磁盘图片之后的下一轮请求
+    /// 都被拒，且 payload 恒定 → 重试 10 次全部同样失败。
+    #[test]
+    fn anthropic_tool_result_never_nests_image_blocks() {
+        let req = DialectRequest {
+            model: "minimax-m4".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                }]),
+                ChatMessage::tool_result_with_images(
+                    "c1",
+                    "saw it",
+                    vec!["data:image/png;base64,AAAA".into()],
+                ),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        let s = b.to_string();
+        // No image block anywhere inside a tool_result payload.
+        let result_block = &b["messages"][1]["content"][0];
+        assert!(
+            !result_block["content"].to_string().contains("\"image\""),
+            "image must not be nested in tool_result.content: {}",
+            result_block
+        );
+        assert!(result_block["content"].is_string(), "{}", result_block);
+        // …but the vision channel is still open: the image is present in the turn.
+        assert!(s.contains("\"type\":\"image\""), "image must survive as a sibling block: {}", b);
+    }
+
+    /// 【回归 · MiniMax MaaS 400001】带图片的插话不得产生空 text 块。
+    ///
+    /// 纯图片提交（用户只贴图不打字）走 `user_with_images("", urls)`，旧实现会
+    /// 发出 `{type:"text", text:""}`——Anthropic 明令拒绝空文本块
+    /// （"text content blocks must contain non-whitespace text"），网关则统一报
+    /// 成 400001。过滤后该消息只剩 image 块。
+    #[test]
+    fn anthropic_drops_empty_text_blocks_from_image_only_messages() {
+        let req = DialectRequest {
+            model: "minimax-m4".into(),
+            messages: vec![ChatMessage::user_with_images(
+                "",
+                vec!["data:image/png;base64,AAAA".into()],
+            )],
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        let blocks = b["messages"][0]["content"].as_array().expect("content must be a block array");
+        assert!(
+            !blocks.iter().any(|x| x["type"] == "text"),
+            "empty text block must not reach the wire: {}",
+            b
+        );
+        assert_eq!(blocks.len(), 1, "only the image block remains: {}", b);
+        assert_eq!(blocks[0]["type"], "image");
+    }
+
+    /// 【回归 · MiniMax `2013 tool call result does not follow tool call`】
+    /// 多个并行工具结果都带图片时，图片 user 消息**不得**插进 tool 消息中间。
+    ///
+    /// 旧实现每处理完一个带图的 tool 消息就立刻 push 一条 user 消息，于是
+    /// `tool(c1), user(图), tool(c2), user(图), tool(c3)` —— `tool(c2)` 不再
+    /// 紧随其 `tool_call`，官方与 MiniMax 都直接 400。修复后整组 tool 结果
+    /// 连续排完，图片合并成**一条** user 消息跟在其后。
+    #[test]
+    fn openai_chat_keeps_tool_results_contiguous_when_images_follow() {
+        let req = DialectRequest {
+            model: "minimax-m4".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        call_type: "function".into(),
+                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        call_type: "function".into(),
+                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    },
+                    ToolCall {
+                        id: "c3".into(),
+                        call_type: "function".into(),
+                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    },
+                ]),
+                ChatMessage::tool_result_with_images("c1", "pic 1", vec!["data:image/png;base64,AAAA".into()]),
+                ChatMessage::tool_result_with_images("c2", "pic 2", vec!["data:image/jpeg;base64,BBBB".into()]),
+                ChatMessage::tool_result_with_images("c3", "pic 3", vec!["data:image/png;base64,CCCC".into()]),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        let msgs = b["messages"].as_array().unwrap();
+        // msgs[0] = assistant(tool_calls); the three tool results must follow
+        // it with nothing in between.
+        assert_eq!(msgs[0]["role"], "assistant");
+        for (i, id) in ["c1", "c2", "c3"].iter().enumerate() {
+            let m = &msgs[1 + i];
+            assert_eq!(m["role"], "tool", "msg {} must be a tool result: {}", 1 + i, b);
+            assert_eq!(m["tool_call_id"], *id, "tool results must keep declaration order: {}", b);
+        }
+        // All three images ride ONE user message after the whole tool run.
+        let img_msg = &msgs[4];
+        assert_eq!(img_msg["role"], "user", "{}", b);
+        let parts = img_msg["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 4, "1 text + 3 images: {}", img_msg);
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(parts[2]["image_url"]["url"], "data:image/jpeg;base64,BBBB");
+        assert_eq!(parts[3]["image_url"]["url"], "data:image/png;base64,CCCC");
+        assert_eq!(msgs.len(), 5, "no extra messages: {}", b);
+    }
+
+    /// 插话（steer）落在 tool 结果组**之后**时，图片消息必须先于插话发出，
+    /// 否则插话会把 tool 结果组截断成两段。
+    #[test]
+    fn openai_chat_flushes_images_before_a_following_user_interjection() {
+        let req = DialectRequest {
+            model: "minimax-m4".into(),
+            messages: vec![
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                }]),
+                ChatMessage::tool_result_with_images("c1", "pic", vec!["data:image/png;base64,AAAA".into()]),
+                ChatMessage::user("插话：顺便看下这个"),
+            ],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        let msgs = b["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[2]["role"], "user", "image message must come first: {}", b);
+        assert_eq!(msgs[2]["content"][1]["type"], "image_url");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "插话：顺便看下这个");
     }
 
     #[test]
@@ -3259,7 +3661,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ReasoningDelta(s) => Some(s.as_str()),
+                StreamEvent::ReasoningDelta { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()
@@ -3310,7 +3712,7 @@ mod tests {
         assert_eq!(texts(&events), "answer");
         let reasoning: String = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ReasoningDelta(s) => Some(s.as_str()), _ => None })
+            .filter_map(|e| match e { StreamEvent::ReasoningDelta { text, .. } => Some(text.as_str()), _ => None })
             .collect();
         assert_eq!(reasoning, "thinking…");
     }
@@ -3450,7 +3852,7 @@ mod tests {
             ],
         );
         assert_eq!(texts(&events), "ok");
-        assert!(matches!(&events[0], StreamEvent::ReasoningDelta(s) if s == "hmm"));
+        assert!(matches!(&events[0], StreamEvent::ReasoningDelta { text, .. } if text == "hmm"));
     }
 
     /// `end_turn` → `stop`, `max_tokens` → `length`.
@@ -3934,7 +4336,7 @@ mod tests {
         );
         // A `thought` part must not become answer text.
         assert_eq!(texts(&events), "Hi");
-        assert!(matches!(&events[1], StreamEvent::ReasoningDelta(s) if s == "pondering"));
+        assert!(matches!(&events[1], StreamEvent::ReasoningDelta { text, .. } if text == "pondering"));
         assert!(matches!(&events[2], StreamEvent::ToolCallStart { name, .. } if name == "read"));
         // Gemini sends args whole, so they must still arrive as a delta.
         let args: String = events
@@ -4070,5 +4472,224 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, vec![(0, "read".to_string()), (1, "grep".to_string())]);
+    }
+
+    // ─── DeepSeek thinking-mode CoT replay（2026-12）──────────────────────────
+    //
+    // 官方规则（api-docs.deepseek.com/guides/thinking_mode）：带 tools 的请求必须把
+    // **所有先前轮次**的 `reasoning_content` 完整回传，否则 400；不带 tools 时不需要
+    // 回传。内核此前根本没有这个字段，于是每个带 tools 的多轮请求都被判 400。
+
+    fn ds_tool_def() -> ToolDefinition {
+        ToolDefinition::new(
+            "read",
+            "read a file",
+            serde_json::json!({ "type": "object", "properties": {} }),
+        )
+    }
+
+    /// 一个「带 CoT 的 assistant 轮 + 工具结果」的最小多轮历史。
+    fn history_with_reasoning() -> Vec<ChatMessage> {
+        let mut assistant = ChatMessage::assistant_with_reasoning("let me look", "I should read it");
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+        }]);
+        vec![
+            ChatMessage::user("task"),
+            assistant,
+            ChatMessage::tool_result("c1", "ok"),
+        ]
+    }
+
+    /// 带 tools → CoT 必须逐字回传。这是 400 的直接触发条件。
+    #[test]
+    fn chat_replays_reasoning_content_when_tools_are_present() {
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: history_with_reasoning(),
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert_eq!(
+            b["messages"][1]["reasoning_content"], "I should read it",
+            "带 tools 时缺 reasoning_content 即 400"
+        );
+    }
+
+    /// 不带 tools → 官方说会被忽略；主动剥离，避免严格网关判未知字段。
+    #[test]
+    fn chat_strips_reasoning_content_without_tools() {
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: history_with_reasoning(),
+            tools: Vec::new(),
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert!(
+            b["messages"][1].get("reasoning_content").is_none(),
+            "不带 tools 时不应回传: {}",
+            b["messages"][1]
+        );
+    }
+
+    /// 上游没产出思维链的模型，wire 上逐字节零变化——绝不能凭空塞一个字段。
+    #[test]
+    fn chat_emits_no_reasoning_field_when_there_was_none() {
+        let req = DialectRequest {
+            model: "gpt-4o-mini".into(),
+            messages: vec![ChatMessage::user("hi"), ChatMessage::assistant("hello")],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert!(
+            b["messages"][1].get("reasoning_content").is_none(),
+            "无 CoT 的 assistant 不应带字段: {}",
+            b["messages"][1]
+        );
+    }
+
+    /// 空串必须按「没有」处理：写入侧与重建侧都过滤，但 wire 层再兜一次。
+    #[test]
+    fn chat_treats_empty_reasoning_as_absent() {
+        let msg = ChatMessage::assistant_with_reasoning("hi", "");
+        assert!(msg.reasoning_content.is_none(), "构造器不得为空调生字段");
+    }
+
+    /// 其他方言绝不能带上这个 OpenAI 专有字段：它们的消息是逐字段手写构造的，
+    /// 但任何一条未来改动把它泄漏出去都只会换来一个 400。
+    #[test]
+    fn non_openai_dialects_never_leak_reasoning_content() {
+        let req = DialectRequest {
+            model: "m".into(),
+            messages: history_with_reasoning(),
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        for (name, body) in [
+            ("anthropic", Dialect::AnthropicMessages.request_body(&req)),
+            ("gemini", Dialect::GeminiGenerate.request_body(&req)),
+            ("responses", Dialect::OpenAiResponses.request_body(&req)),
+        ] {
+            let text = body.to_string();
+            assert!(
+                !text.contains("reasoning_content"),
+                "{name} 方言不得出现 reasoning_content: {text}"
+            );
+        }
+    }
+
+    // ── 「别的模型会不会因此报错」的回归防线 ────────────────────────────────
+    //
+    // 回放只允许发生在两个条件同时成立时：请求带 tools，且该轮 CoT 确实来自
+    // `reasoning_content` 键。任何其它来源的思考文本都只显示、不回放——否则就是给
+    // 一个不认识该字段的 provider 多发未知字段，把原本正常的模型弄成 400。
+
+    fn reasoning_events(line: &str) -> Vec<StreamEvent> {
+        let mut p = Dialect::OpenAiChat.parser();
+        collect(p.as_mut(), &[line, "data: [DONE]"])
+    }
+
+    /// 只有 `reasoning_content` 键来的思考才可回放。
+    #[test]
+    fn only_reasoning_content_key_is_replayable() {
+        let own = reasoning_events(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"cot\"}}]}",
+        );
+        assert!(
+            own.iter().any(|e| matches!(
+                e,
+                StreamEvent::ReasoningDelta { text, replayable: true } if text == "cot"
+            )),
+            "reasoning_content 来的必须可回放: {own:?}"
+        );
+
+        // 只用 `reasoning` 键的网关：照常显示，但绝不可回放。
+        let borrowed =
+            reasoning_events("data: {\"choices\":[{\"delta\":{\"reasoning\":\"summary\"}}]}");
+        assert!(
+            borrowed.iter().any(|e| matches!(
+                e,
+                StreamEvent::ReasoningDelta { text, replayable: false } if text == "summary"
+            )),
+            "reasoning 键来的必须显示但不可回放: {borrowed:?}"
+        );
+    }
+
+    /// 两键同时出现时只推一个 delta。旧实现各推一个，同一段思考被渲染两遍。
+    #[test]
+    fn both_keys_present_yield_a_single_delta() {
+        let events = reasoning_events(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"a\",\"reasoning\":\"b\"}}]}",
+        );
+        let n = events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::ReasoningDelta { .. }))
+            .count();
+        assert_eq!(n, 1, "同一帧不得推两个思考 delta: {events:?}");
+    }
+
+    /// Anthropic / Responses 的 thinking 一律不可回放——它们的请求 schema 里根本没有
+    /// `reasoning_content`，回放即未知字段。
+    #[test]
+    fn other_dialects_emit_non_replayable_reasoning() {
+        let mut a = Dialect::AnthropicMessages.parser();
+        let anthropic = collect(
+            a.as_mut(),
+            &[
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}",
+                "data: [DONE]",
+            ],
+        );
+        assert!(
+            anthropic
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ReasoningDelta { replayable: false, .. })),
+            "Anthropic thinking 不可回放: {anthropic:?}"
+        );
+
+        let mut r = Dialect::OpenAiResponses.parser();
+        let responses = collect(
+            r.as_mut(),
+            &[
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hmm\"}",
+                "data: [DONE]",
+            ],
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ReasoningDelta { replayable: false, .. })),
+            "Responses reasoning summary 不可回放: {responses:?}"
+        );
+    }
+
+    /// 不产出思维链的模型，wire 逐字节零变化——这是「别的模型不会因此报错」的根本保证。
+    #[test]
+    fn models_without_reasoning_keep_the_wire_unchanged() {
+        let req = DialectRequest {
+            model: "gpt-4o".into(),
+            messages: vec![
+                ChatMessage::system("sys"),
+                ChatMessage::user("hi"),
+                ChatMessage::assistant("hello"),
+            ],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let text = Dialect::OpenAiChat.request_body(&req).to_string();
+        assert!(
+            !text.contains("reasoning_content"),
+            "无 CoT 的请求不得出现该字段: {text}"
+        );
     }
 }

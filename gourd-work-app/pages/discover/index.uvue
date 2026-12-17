@@ -1,0 +1,162 @@
+<template>
+	<view class="discover" :class="themeClass">
+		<view class="discover__nav">
+			<text class="discover__nav-title">{{ t('tab.discover') }}</text>
+		</view>
+
+		<scroll-view class="discover__scroll" direction="vertical" :show-scrollbar="false">
+			<view class="discover__content" :style="colStyle">
+				<!-- 入口页：只做「选能力」，具体内容在各自的独立页里（对齐原型：资料库 / 专家 / 技能 / 连接器 / 项目）。
+					 资料库 / 专家 / 项目暂无对应页面，刻意不列：放一个点了没反应的入口比不放更糟。 -->
+				<view class="discover__group">
+					<view class="discover__entry" @click="onEntry('skills')">
+						<view class="discover__entry-icon">
+							<rice-icon name="app" size="20px" color="var(--color-text)"></rice-icon>
+						</view>
+						<view class="discover__entry-texts">
+							<text class="discover__entry-name">{{ t('discover.skills') }}</text>
+							<text class="discover__entry-desc">{{ t('discover.skillsDesc') }}</text>
+						</view>
+						<rice-icon name="right" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+					</view>
+
+					<view class="discover__entry" @click="onEntry('connectors')">
+						<view class="discover__entry-icon">
+							<text class="iconfont discover__entry-glyph">&#xe62b;</text>
+						</view>
+						<view class="discover__entry-texts">
+							<text class="discover__entry-name">{{ t('discover.connectors') }}</text>
+							<text class="discover__entry-desc">{{ t('discover.connectorsDesc') }}</text>
+						</view>
+						<rice-icon name="right" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+					</view>
+				</view>
+			</view>
+		</scroll-view>
+
+		<app-tab-bar active="discover" @select="onTabSelect"></app-tab-bar>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { computed } from 'vue'
+	import type { ComputedRef } from 'vue'
+	import { onBackPress, onResize, onShow } from '@dcloudio/uni-app'
+	import { i18n } from '@/locale/i18n.ts'
+	import { useTheme } from '@/hooks/useTheme'
+	import { refreshViewport, formColumn, switchTabPage, guardTabSignedIn } from '@/hooks/useViewport'
+	import { gworkSignedIn } from '@/utils/gwork-auth.ts'
+	import AppTabBar from '@/components/app-tab-bar/app-tab-bar.uvue'
+
+	const { themeClass } = useTheme()
+
+	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))
+
+	/** 入口 → 独立页。用 navigateTo 而不是 reLaunch：子页要保留返回键回到发现页，
+	 *  且不能把底栏 tab 栈冲掉（切 tab 统一走 switchTabPage 的 reLaunch）。 */
+	const ENTRY_PAGES: Record<string, string> = {
+		skills: '/pages/discover-skills/index',
+		connectors: '/pages/discover-connectors/index'
+	}
+
+	onResize((_e: OnResizeOptions): void => { refreshViewport() })
+	onShow((): void => {
+		refreshViewport()
+		guardTabSignedIn(gworkSignedIn().value)
+	})
+
+	onBackPress((): boolean => {
+		// discover 是根级 tab 页（reLaunch 进入，栈里只有本页）：
+		// 返回键不劫持，交给系统退出应用；切页由底栏承担
+		return false
+	})
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	function onTabSelect(key: string): void {
+		switchTabPage(key)
+	}
+
+	function onEntry(key: string): void {
+		const url: string | undefined = ENTRY_PAGES[key]
+		if (url == null) return
+		uni.navigateTo({ url: url })
+	}
+</script>
+
+<style lang="scss">
+	.discover {
+		flex: 1;
+		flex-direction: column;
+		/* H5 下 --status-bar-height 为 0，APP 下取系统状态栏高度；底部安全区由根节点让出（底栏组件不再重复让，避免双让） */
+		padding-top: var(--status-bar-height);
+		padding-bottom: env(safe-area-inset-bottom);
+		background-color: var(--color-bg);
+
+		&__nav {
+			flex-direction: row;
+			align-items: center;
+			justify-content: center;
+			height: 54px;
+		}
+
+		&__nav-title {
+			font-size: 17px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&__scroll {
+			flex: 1;
+			min-height: 0;
+		}
+
+		&__content {
+			padding: 4px 16px 20px;
+		}
+
+		/* 一组入口合成一张卡（对齐原型：技能/连接器同处一张圆角卡） */
+		&__group {
+			padding: 4px 16px;
+			border-radius: 18px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__entry {
+			flex-direction: row;
+			align-items: center;
+			height: 60px;
+		}
+
+		&__entry-icon {
+			width: 34px;
+			height: 34px;
+			align-items: center;
+			justify-content: center;
+		}
+
+		&__entry-glyph {
+			font-size: 20px;
+			color: var(--color-text);
+		}
+
+		&__entry-texts {
+			flex: 1;
+			min-width: 0;
+			margin-left: 10px;
+		}
+
+		&__entry-name {
+			font-size: 16px;
+			color: var(--color-text);
+		}
+
+		&__entry-desc {
+			margin-top: 2px;
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+	}
+</style>

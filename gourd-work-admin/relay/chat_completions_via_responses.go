@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -154,6 +155,18 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 			if err != nil {
 				return nil, newAPIErrorFromParamOverride(err)
 			}
+		}
+	}
+	// A chat request upgraded to Responses is still bound for the channel's
+	// upstream, so DeepSeek's stateless Responses rules apply exactly as on the
+	// native route — keyed on the host, not on the adaptor type.
+	if jsonData, err = deepseek.FinalizeResponsesBody(info, jsonData); err != nil {
+		return nil, newConvertRequestFailedError(c, info, err)
+	}
+	if finalizer, ok := adaptor.(channel.ResponsesRequestFinalizer); ok {
+		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
+		if err != nil {
+			return nil, newConvertRequestFailedError(c, info, err)
 		}
 	}
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {

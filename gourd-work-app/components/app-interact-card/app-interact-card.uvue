@@ -27,13 +27,22 @@
 					</view>
 				</view>
 				<!-- 自由输入：始终可见（不折叠），对应「其他/自定义」这类没有选项也要能答的场景。
-				     保留系统 adjust-position（默认 true）：它只把页面推起到「输入框露出键盘」的最小距离，
-				     卡片在消息流中部时通常是列表内滚动而非整屏顶起；cursor-spacing 追加 16px 余量。
-				     不能学 composer 关 adjust-position——卡片无键盘高度占位机制，关了输入框会被键盘盖住 -->
-				<input class="app-interact-card__input" :value="answerOf(qi).supplement"
+				     【2026-12-10 用户报障「点 ask 的输入框，页面会闪来闪去」】
+				     旧实现保留系统 adjust-position（默认 true）：键盘弹起时系统把【整页】上推/平移去够输入框，
+				     而本项目 composer 早已改成 adjust-position=false + 自垫占位（见 app-composer 注释），
+				     聊天页同时还存在 list-view 的 scroll-anchoring 与程序 scrollTop——三套位移互相抢，
+				     输入框在消息流中部时系统反复「顶起→回落→再顶起」，表现就是整屏闪来闪去。
+				     现在与 composer 同口径：关掉系统整页顶起，键盘高度由 keyboardheightchange 上报给宿主，
+				     宿主在列表尾部垫等高占位，并把【这个输入框】抬到键盘正上方（按实测差值滚，不无条件滚到底）。 -->
+				<!-- 【2026-12-10 code review】输入框带 DOM id（ask-input-<块id>-<题序>）：
+				     宿主据此 ① 区分「哪个输入框」——多题卡有多个输入框，跨输入框切换焦点时
+				     迟到的 blur 不得清掉新焦点的占位；② 抬升时按 id 实测它的几何位置。 -->
+				<input :id="inputId(qi)" class="app-interact-card__input" :value="answerOf(qi).supplement"
 					:placeholder="t('chat.interact.placeholder')" :placeholder-style="placeholderStyle"
-					:confirm-type="'done'" :cursor-spacing="16"
-					@input="onSupplementInput(qi, $event)" />
+					:confirm-type="'done'" :adjust-position="false"
+					@input="onSupplementInput(qi, $event)"
+					@focus="onInputFocus(qi)" @blur="onInputBlur(qi)"
+					@keyboardheightchange="onInputKeyboard(qi, $event)" />
 			</view>
 			<view class="app-interact-card__acts">
 				<view class="app-interact-card__btn app-interact-card__btn--primary"
@@ -43,8 +52,16 @@
 			</view>
 		</block>
 
-		<!-- 待审批：命令原文 + 同意/拒绝 -->
+		<!-- 待审批：工具名 + 命令原文 + 同意/拒绝。
+			 【2026-12-10 用户报障「移动端审批显示有问题，审了啥都不知道」】旧卡只有一段命令原文，
+			 不知道是哪个工具在申请；标题行补「需要授权：{工具本地化名}」（PC .tool-name 同口径）。 -->
 		<block v-else-if="interact === 'hitl'">
+			<view class="app-interact-card__head">
+				<view class="app-interact-card__head-icon" :class="submitting ? '' : 'app-interact-card__head-icon--warn'">
+					<text class="app-interact-card__head-glyph">!</text>
+				</view>
+				<text class="app-interact-card__head-title">{{ hitlTitle }}</text>
+			</view>
 			<text class="app-interact-card__cmd">{{ command.length > 0 ? command : t('chat.interact.hitlUnknown') }}</text>
 			<view class="app-interact-card__acts">
 				<view class="app-interact-card__btn app-interact-card__btn--danger"
@@ -56,6 +73,23 @@
 					<text class="app-interact-card__btn-text app-interact-card__btn-text--primary">{{ submitting ? t('chat.interact.submitting') : t('chat.interact.approve') }}</text>
 				</view>
 			</view>
+		</block>
+
+		<!-- 已闭环 · 审批记录（2026-12-10 新增）：决策 + 工具名 + 命令原文全部回显。
+			 旧实现闭环后只回显一行「已同意执行」，命令原文与工具名全丢——用户批完
+			 根本不知道自己放行了什么。这里按 PC 审批卡「原地复用为工具结果卡片」的
+			 形态：保留命令代码块，只把按钮区换成决策徽标。 -->
+		<block v-else-if="hitlDecision.length > 0">
+			<view class="app-interact-card__head">
+				<view class="app-interact-card__head-icon"
+					:class="hitlDecision === 'rejected' ? 'app-interact-card__head-icon--reject' : 'app-interact-card__head-icon--ok'">
+					<text class="app-interact-card__head-glyph">{{ hitlDecision === 'rejected' ? '✕' : '✓' }}</text>
+				</view>
+				<text class="app-interact-card__head-title"
+					:class="hitlDecision === 'rejected' ? 'app-interact-card__head-title--reject' : ''">{{ hitlRecordTitle }}</text>
+			</view>
+			<text v-if="hitlTool.length > 0" class="app-interact-card__tool">{{ hitlTool }}</text>
+			<text class="app-interact-card__cmd app-interact-card__cmd--resolved">{{ command.length > 0 ? command : t('chat.interact.hitlUnknown') }}</text>
 		</block>
 
 		<!-- 已闭环 · 问答记录（PC .qa-record 同构）：头部「✓ 我的回答」+ 每题「题面(灰小字) / 答案(粗体+✓|—) / 说明 / 补充」 -->
@@ -92,9 +126,10 @@
 
 <script setup lang="ts">
 	import type { ComputedRef } from 'vue'
-	import { computed } from 'vue'
+	import { computed, onBeforeUnmount, watch } from 'vue'
 	import type { AskAnswer, AskQuestion, AskRecordItem, ChatBlock } from '@/data/app-data'
 	import { i18n } from '@/locale/i18n.ts'
+	import { resolveToolLabel } from '@/utils/tool-presentation'
 
 	defineOptions({
 		name: 'app-interact-card',
@@ -111,10 +146,24 @@
 		(e: 'approve', actionId: string, approved: boolean): void
 		(e: 'answer', actionId: string): void
 		(e: 'edit', actionId: string, index: number, patch: AskAnswer): void
+		/** 卡内输入框聚焦/失焦/键盘高度变化（单位 px，收起为 0）：宿主据此垫占位并把卡片滚到键盘上方。
+		 *  系统整页顶起（adjust-position）已在模板里关掉，这里是唯一的键盘位移来源。
+		 *  inputId 是【具体输入框】的 DOM id：多题卡有多个输入框，跨输入框切焦点时宿主要靠它
+		 *  识别「这帧属于谁」，否则迟到的 blur 会把新焦点刚垫起的占位清掉。 */
+		(e: 'input-keyboard', actionId: string, inputId: string, state: string, height: number): void
 	}>()
 
-	function t(key: string): string {
-		return i18n.global.t(key)
+	/* 【code review P0 修复 · 2026-12-10】签名必须带 values：上一轮把标题改成了
+	   t('chat.interact.needAuthTool', { name: tool })，但这里的 t() 只接一个参数，
+	   第二个实参被【静默丢弃】——vue-i18n 拿到没有命名参数的值，'{name}' 占位被替换成
+	   空串，标题永久渲染成「需要授权：」「已同意执行：」（工具名全丢）。
+	   报障「审了啥都不知道」在标题这一环【根本没被修好】，而且全绿的四项自检抓不到：
+	   verify:i18n 只查词条存在、verify:fixes 只查源码里出现了 hitlTitle 字面量，
+	   没有任何一环真正【执行】过带参调用。运行时实测：cardT(key,{name}) → "需要授权："。
+	   与 app-chat / app-chat-bubble / app-artifact-sheet 的两参 t() 保持同口径。 */
+	function t(key: string, values?: Record<string, string>): string {
+		if (values == null) return i18n.global.t(key)
+		return i18n.global.t(key, values)
 	}
 
 	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);font-size:13px')
@@ -126,6 +175,25 @@
 	const submitError: ComputedRef<string> = computed<string>((): string => props.block.submitError)
 	const resolvedText: ComputedRef<string> = computed<string>((): string => props.block.resolvedText)
 	const resolvedItems: ComputedRef<AskRecordItem[]> = computed<AskRecordItem[]>((): AskRecordItem[] => props.block.resolvedItems)
+	/** 审批决策：'' = 非审批卡/未决；'approved' | 'rejected'。UI 据此把闭环审批卡渲染成完整记录卡。 */
+	const hitlDecision: ComputedRef<string> = computed<string>((): string => props.block.hitlDecision)
+	/** 工具本地化名（block.label 已是「需要授权：xxx」/「已拒绝：xxx」成品文案，这里剥出工具名） */
+	const hitlTool: ComputedRef<string> = computed<string>((): string => {
+		const name: string = props.block.bareTool
+		return name.length > 0 ? resolveToolLabel(name, '') : ''
+	})
+	/** 待审批卡标题：「需要授权：{工具}」；无工具名时退回通用「需要你确认的操作」。 */
+	const hitlTitle: ComputedRef<string> = computed<string>((): string => {
+		const tool: string = hitlTool.value
+		if (tool.length === 0) return t('chat.interact.hitlTitle')
+		return t('chat.interact.needAuthTool', { name: tool })
+	})
+	/** 已闭环审批卡标题：「已同意执行：{工具}」/「已拒绝执行：{工具}」，工具名缺失时只出决策。 */
+	const hitlRecordTitle: ComputedRef<string> = computed<string>((): string => {
+		const tool: string = hitlTool.value
+		if (tool.length === 0) return t(props.block.hitlDecision === 'rejected' ? 'chat.interact.rejected' : 'chat.interact.approved')
+		return t(props.block.hitlDecision === 'rejected' ? 'chat.interact.rejectedTool' : 'chat.interact.approvedTool', { name: tool })
+	})
 
 	const actionId: ComputedRef<string> = computed<string>((): string => props.block.actionId)
 
@@ -252,6 +320,64 @@
 		if (!canSubmit.value) return
 		emit('answer', actionId.value)
 	}
+
+	/* ---- 卡内输入框的键盘上报（宿主 app-chat 据此垫占位 + 滚到可见）----
+	   state: 'focus' | 'blur' | 'height'。高度帧【含 0】一律转发：键盘被系统收起而输入框仍聚焦时
+	   宿主要把占位清掉；迟到的非零帧由宿主按「非聚焦态只接受 0」的既有纪律丢弃
+	   （blur 后个别机型还会补发一帧非零，采纳它会把已清零的占位重新顶起来且无人再清）。
+	   每一帧都带【具体输入框】的 id：多题卡有多个输入框，从第 1 题直接点到第 2 题时，
+	   第 1 题的 blur 可能晚于第 2 题的 focus 到达，宿主只认「当前焦点输入框」的帧。 */
+
+	/** 输入框 DOM id（块 id + 题序）：宿主靠它识别帧归属，也用它反查元素是否还在 */
+	function inputId(index: number): string {
+		return 'ask-input-' + props.block.id + '-' + index.toString()
+	}
+
+	/** 当前聚焦的题序（-1 = 无）：卸载 / 题区被 v-if 移除时据此补发 blur */
+	let focusedIndex: number = -1
+
+	function onInputFocus(index: number): void {
+		focusedIndex = index
+		emit('input-keyboard', actionId.value, inputId(index), 'focus', 0)
+	}
+
+	function onInputBlur(index: number): void {
+		if (focusedIndex === index) focusedIndex = -1
+		emit('input-keyboard', actionId.value, inputId(index), 'blur', 0)
+	}
+
+	function onInputKeyboard(index: number, e: UniInputKeyboardHeightChangeEvent): void {
+		const h: number = e != null && e.detail != null ? e.detail.height : 0
+		emit('input-keyboard', actionId.value, inputId(index), 'height', h)
+	}
+
+	/** 输入框还聚焦着就被移除 → 补发一次 blur。
+	 *  【code review P0】提交作答后 interact 变 resolved，题区（含输入框）被 v-if 整块移除；
+	 *  原生控件被直接摘掉时【不保证】派发 blur，宿主收不到「收起」就会把键盘等高占位
+	 *  永久留在列表尾部（用户看到消息末尾多出一大块空白、且再也滚不到底）。
+	 *  list-view 回收 / 切会话导致卡片整体卸载走 onBeforeUnmount 同款兜底。 */
+	function releaseFocusIfRemoved(): void {
+		if (focusedIndex < 0) return
+		const id: string = inputId(focusedIndex)
+		focusedIndex = -1
+		emit('input-keyboard', actionId.value, id, 'blur', 0)
+	}
+
+	/* 【必须 onBeforeUnmount 而不是 onUnmounted】Vue 3.5 的 emit() 头一行就是
+	   `if (instance.isUnmounted) return`（node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:4653），
+	   而 isUnmounted 在 beforeUnmount 钩子跑完之后才置 true（同文件 7053）。onUnmounted 里 emit
+	   是死代码，宿主一个字节都收不到。 */
+	onBeforeUnmount((): void => {
+		releaseFocusIfRemoved()
+	})
+
+	/* 【提交成功后输入框被 v-if 摘掉、卡片本身仍挂载】interact 从 question 变 resolved/resolvedItems，
+	   题区整块消失但组件没卸载，onBeforeUnmount 不会触发——这条路径必须单独兜。
+	   提交在途（submitting=true）时 interact 还没变，输入框仍在，此时补发 blur 是错的，
+	   所以只在角色真的离开 question 时才释放。 */
+	watch(interact, (now: string, before: string): void => {
+		if (before === 'question' && now !== 'question') releaseFocusIfRemoved()
+	})
 </script>
 
 <style lang="scss">
@@ -429,6 +555,74 @@
 			border-radius: 9px;
 			background-color: var(--color-bg);
 			margin-bottom: 10px;
+			align-self: stretch;
+
+			/* 已闭环审批记录：命令原文仍是主体，只是没有按钮可点，底色更淡、外距收窄 */
+			&--resolved {
+				margin-bottom: 0;
+				color: var(--color-text-secondary);
+			}
+		}
+
+		/* ── 审批卡头部（待审批 + 已闭环记录共用）：状态徽标 + 标题 ── */
+		&__head {
+			flex-direction: row;
+			align-items: center;
+			align-self: stretch;
+			margin-bottom: 8px;
+		}
+
+		&__head-icon {
+			width: 18px;
+			height: 18px;
+			border-radius: 5px;
+			align-items: center;
+			justify-content: center;
+			flex-shrink: 0;
+			background-color: var(--color-text-tertiary);
+
+			&--warn {
+				background-color: var(--color-warning);
+			}
+
+			&--ok {
+				background-color: var(--color-success);
+			}
+
+			&--reject {
+				background-color: var(--color-error);
+			}
+		}
+
+		&__head-glyph {
+			font-size: 11px;
+			font-weight: 700;
+			line-height: 14px;
+			/* 压在 warning/success/error 彩色实底上：必须用 on-solid（暗色主题 text-inverse 是深色，
+			   压在彩色实底上不可读）。 */
+			color: var(--color-on-solid);
+		}
+
+		&__head-title {
+			flex: 1;
+			min-width: 0;
+			margin-left: 6px;
+			font-size: 13px;
+			font-weight: 600;
+			line-height: 19px;
+			color: var(--color-text);
+
+			&--reject {
+				color: var(--color-error);
+			}
+		}
+
+		/* 已闭环记录里的工具名行（命令原文之上，一眼看出批的是哪个工具） */
+		&__tool {
+			font-size: 12px;
+			line-height: 18px;
+			color: var(--color-text-secondary);
+			margin-bottom: 6px;
 			align-self: stretch;
 		}
 

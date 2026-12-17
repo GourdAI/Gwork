@@ -913,6 +913,11 @@ function openProjMenu(anchor, path) {
         + '<button type="button" class="remote-menu-item" role="menuitem" data-act="open-code">'
         + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>'
         + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.open_in_code')) + '</span></button>'
+        /* 「打开文件夹」只对本机项目渲染：远端工作区不在本地文件系统，
+           openLocalFolder 必失败（Rust 侧也会二次拒绝），不画比点了报错干净。 */
+        + (projNodeIsRemote(path) ? '' : '<button type="button" class="remote-menu-item" role="menuitem" data-act="open-folder">'
+        + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M2 10h20"/></svg>'
+        + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.open_folder')) + '</span></button>')
         + '<button type="button" class="remote-menu-item" role="menuitem" data-act="rename">'
         + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>'
         + '<span>' + escapeHtml(GourdI18n.t('app.sidebar.rename_project')) + '</span></button>'
@@ -941,6 +946,17 @@ function openProjMenu(anchor, path) {
             if (typeof window.startNewChatInWorkspace === 'function') window.startNewChatInWorkspace(p);
         } else if (act === 'open-code') {
             if (typeof window.openProjectInCodeMode === 'function') window.openProjectInCodeMode(p);
+        } else if (act === 'open-folder') {
+            /* 桌面壳（Tauri）才有本地文件管理器可开。
+               【用户报障：这条动作的提示消息全部去掉】
+               成功时系统文件管理器窗口本身就会弹出，再回一条「已打开文件夹」纯属多余；
+               失败（路径已删等）也不弹 toast，只记控制台——点菜单后任何提示条都显得突兀。 */
+            var ipc = window.__GOURD_IPC__;
+            if (ipc && typeof ipc.openLocalFolder === 'function') {
+                Promise.resolve(ipc.openLocalFolder(p))['catch'](function (err) {
+                    console.warn('[sidebar] openLocalFolder failed:', err);
+                });
+            }
         } else if (act === 'rename') {
             startProjectRename(p);
         } else if (act === 'remove') {
@@ -3864,12 +3880,12 @@ if (window.__GOURD_IPC__ && typeof window.__GOURD_IPC__.onBackendReady === 'func
 /* ===== Command System ===== */
 var commandList = []; // [{name, description, type}, ...]
 var commandsLoaded = false;
-var cmdTrigger = null; // '/' for skills, '@' for subagents
+var cmdTrigger = null; // '/' shows skills, subagents and built-in commands; '@' remains a legacy subagent alias
 
 function loadCommands() {
     $.get('/web/chat/hints', function(resp) {
         try {
-            commandList = resp.data || [];
+            commandList = (resp && Array.isArray(resp.data)) ? resp.data : [];
             commandsLoaded = true;
         } catch (e) {}
     });
@@ -3885,6 +3901,54 @@ var cmdVisibleItems = [];
 // 多宿主复用后必须记住「这份状态属于谁」：否则自动化页收起自己的面板时
 // 会把聊天页正在展示的候选集一并清空（反之亦然）。
 var cmdActivePanel = null;
+var cmdActiveInput = null;
+
+/* 面板只在已显示后量几何：同时考虑视口与 overflowY 非 visible 的祖先裁切区，
+   挑可用空间更大的一侧；安全余量包含面板与输入框间距，max-height 不超过 320px。 */
+function layoutCmdCompletePanel(inputEl, panelEl) {
+    if (!inputEl || !panelEl || !inputEl.getBoundingClientRect) return;
+    var inputRect = inputEl.getBoundingClientRect();
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    var clipTop = 0;
+    var clipBottom = viewportHeight;
+    var ancestor = inputEl.parentElement;
+    while (ancestor) {
+        var style = getComputedStyle(ancestor);
+        if (style && style.overflowY && style.overflowY !== 'visible') {
+            var rect = ancestor.getBoundingClientRect();
+            var innerTop = rect.top + (ancestor.clientTop || 0);
+            clipTop = Math.max(clipTop, innerTop);
+            clipBottom = Math.min(clipBottom, innerTop + ancestor.clientHeight);
+        }
+        if (ancestor === document.body) break;
+        ancestor = ancestor.parentElement;
+    }
+    clipTop = Math.max(0, clipTop);
+    clipBottom = Math.min(viewportHeight, clipBottom);
+
+    var gap = 6;
+    var safety = 4;
+    var above = Math.max(0, inputRect.top - clipTop - gap - safety);
+    var below = Math.max(0, clipBottom - inputRect.bottom - gap - safety);
+    var opensDown = below > above;
+    var available = opensDown ? below : above;
+    panelEl.classList.toggle('opens-down', opensDown);
+    panelEl.style.maxHeight = Math.max(0, Math.min(320, available)) + 'px';
+}
+
+function resetCmdCompleteHost(inputEl, panelEl) {
+    if (panelEl) {
+        var hostInput = inputEl || panelEl._cmdCompleteInput;
+        $(panelEl).find('.cmd-complete-item').removeClass('active').attr('aria-selected', 'false');
+        $(panelEl).removeClass('show opens-down');
+        panelEl.style.maxHeight = '';
+        if (hostInput) {
+            hostInput.setAttribute('aria-expanded', 'false');
+            hostInput.removeAttribute('aria-activedescendant');
+        }
+        panelEl._cmdCompleteInput = null;
+    }
+}
 
 function getActiveCmdComplete() {
     return inChatMode ? $chatCmdComplete[0] : $welcomeCmdComplete[0];
@@ -3901,8 +3965,9 @@ function closeAllToolbarPanels() {
     $('#chatModelDropdown, #welcomeModelDropdown').removeClass('show');
     // 访问控制档位气泡（工具栏左区，与其余浮层互斥）
     $('.access-selector').removeClass('open');
-    // 连接器选择器气泡（同族；模型/档位/任务面板任一打开都收起它）
-    $('.conn-selector').removeClass('open');
+    // + 菜单与二级面板（模型/档位/任务面板等其他浮层打开时一并收起）
+    if (typeof window.closePlusSubmenus === 'function') window.closePlusSubmenus();
+    $('.plus-menu-wrap').removeClass('open').find('.plus-btn').attr('aria-expanded', 'false');
     // 任务面板
     if (typeof window.hideTodoPanel === 'function') window.hideTodoPanel();
     // 队列面板
@@ -3911,37 +3976,73 @@ function closeAllToolbarPanels() {
 window.closeAllToolbarPanels = closeAllToolbarPanels;
 
 function showCmdComplete(inputEl, completeEl, prefix) {
-    if (!commandsLoaded || commandList.length === 0) return;
+    if (!commandsLoaded || commandList.length === 0) {
+        if (completeEl) hideCmdCompleteFor(completeEl);
+        return;
+    }
+    if (inputEl && inputEl.value && inputEl.selectionStart > 0) {
+        var activeToken = findCmdTriggerToken(inputEl);
+        if (activeToken) prefix = inputEl.value.substring(activeToken.start, activeToken.end);
+    }
     closeAllToolbarPanels();
-    var trigger = prefix.charAt(0);
+    prefix = prefix || '/';
+    var trigger = prefix.charAt(0) === '@' ? '@' : '/';
     var query = prefix.substring(1).toLowerCase();
-    /* 「/」专属于技能（2026-10 收敛）：它是最显眼、最不用切换键盘的符号，
-       内建命令（/clear /compact …）仍可手写，但不再占用补全面板——
-       面板一开就只给用户看他要找的技能，不用先在一堆命令里排除。
-       「$」入口已删除（旧习惯者输入 $xxx 会当普通文本，不上技能）。 */
-    var filterType = (trigger === '@') ? 'subagent' : 'skill';
+    /* 统一入口为 /：技能、子代理和内建命令在同一列表中按类型分区；@ 保留为
+       旧习惯兼容入口（只看子代理）。类别顺序固定，键盘导航仍按实际 option 顺序遍历。 */
+    var types = (trigger === '@') ? ['subagent'] : ['skill', 'subagent', 'command'];
+    var typeTitles = {
+        skill: GourdI18n.t('app.skills'),
+        subagent: GourdI18n.t('app.subagent'),
+        command: GourdI18n.t('automation.instruction')
+    };
     cmdVisibleItems = [];
     var html = '';
 
-    for (var i = 0; i < commandList.length; i++) {
-        var cmd = commandList[i];
-        // Filter by type based on trigger
-        if (cmd.type !== filterType) continue;
-        /* 技能行展示「显示名」而非目录 id（如 _user_xxx_pdf）：id 对用户不可读，
-           与市场卡片也对不上。displayName 由后端按市场元数据口径给出，缺失时回退 id。
-           过滤同时匹配 id 与显示名：面板改成显示名后，只按 id 过滤会让中文输入永远筛不中。 */
-        var display = (cmd.type === 'skill' && cmd.displayName) ? cmd.displayName : cmd.name;
-        if (cmd.name.toLowerCase().indexOf(query) === 0
-                || display.toLowerCase().indexOf(query) === 0
-                || query.length === 0) {
+    for (var tIndex = 0; tIndex < types.length; tIndex++) {
+        var type = types[tIndex];
+        var rows = [];
+        for (var i = 0; i < commandList.length; i++) {
+            var cmd = commandList[i];
+            if (cmd.type !== type || !cmd.name) continue;
+            var name = String(cmd.name);
+            var display = String(cmd.displayName || name);
+            if (name.toLowerCase().indexOf(query) >= 0 || display.toLowerCase().indexOf(query) >= 0) {
+                rows.push({ cmd: cmd, display: display });
+            }
+        }
+        if (rows.length === 0) continue;
+
+        html += '<div class="cmd-complete-group cmd-complete-group-' + type + '">'
+            + '<div class="cmd-complete-group-title" aria-hidden="true">' + escapeHtml(typeTitles[type])
+            + ' <span class="cmd-complete-group-count">(' + rows.length + ')</span></div>';
+
+        for (var rIndex = 0; rIndex < rows.length; rIndex++) {
+            var row = rows[rIndex];
+            var cmd = row.cmd;
+            var display = row.display;
+            var itemIndex = cmdVisibleItems.length;
             cmdVisibleItems.push(cmd);
-            var nameClass = (trigger === '@') ? 'cmd-name subagent' : 'cmd-name skill';
-            html += '<div class="cmd-complete-item" data-index="' + (cmdVisibleItems.length - 1) + '">'
-                + '<span class="' + nameClass + '">' + escapeHtml(trigger + display) + '</span>'
-                + (cmd.type === 'skill' ? '<span class="cmd-id-tag" title="' + escapeAttr(cmd.name) + '">' + escapeHtml(cmd.name) + '</span>' : '')
-                + '<span class="cmd-desc">' + escapeHtml(cmd.description || '') + '</span>'
+            var nameClass = 'cmd-name ' + (type === 'skill' ? 'skill' : type === 'subagent' ? 'subagent' : 'command');
+            var marker = display;
+            var icon = type === 'skill'
+                ? '<svg class="cmd-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>'
+                : type === 'subagent'
+                    ? '<svg class="cmd-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 21v-2a7 7 0 0 1 14 0v2M19 5v6m-3-3h6"/></svg>'
+                    : '<svg class="cmd-item-icon cmd-item-icon-command" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg>';
+            var title = (type === 'skill') ? display : cmd.name;
+            var desc = cmd.description || '';
+            html += '<div class="cmd-complete-item" id="' + completeEl.id + '-option-' + itemIndex
+                + '" role="option" aria-selected="false" data-index="' + itemIndex + '" data-type="' + type + '">'
+                + '<span class="cmd-item-icon-wrap">' + icon + '</span>'
+                + '<span class="cmd-item-copy">'
+                + '<span class="cmd-name ' + nameClass.replace('cmd-name ', '') + '" title="' + escapeAttr(title) + '">' + escapeHtml(type === 'command' ? '/' + marker : trigger + marker) + '</span>'
+                + '<span class="cmd-desc" title="' + escapeAttr(desc) + '">' + escapeHtml(desc) + '</span>'
+                + '</span>'
+                + (type === 'skill' ? '<span class="cmd-id-tag" title="' + escapeAttr(cmd.name) + '">' + escapeHtml(cmd.name) + '</span>' : '')
                 + '</div>';
         }
+        html += '</div>';
     }
 
     if (cmdVisibleItems.length === 0) {
@@ -3952,16 +4053,23 @@ function showCmdComplete(inputEl, completeEl, prefix) {
     cmdTrigger = trigger;
     cmdActiveIndex = -1;
     cmdActivePanel = completeEl;
-    $(completeEl).html(html).addClass('show');
+    cmdActiveInput = inputEl;
+    $(completeEl).html(html).attr('role', 'listbox').addClass('show');
+    completeEl._cmdCompleteInput = inputEl;
+    inputEl.setAttribute('aria-controls', completeEl.id);
+    inputEl.setAttribute('aria-expanded', 'true');
+    inputEl.removeAttribute('aria-activedescendant');
+    layoutCmdCompletePanel(inputEl, completeEl);
 }
 
 function hideCmdComplete() {
-    $welcomeCmdComplete.removeClass('show');
-    $chatCmdComplete.removeClass('show');
+    resetCmdCompleteHost(welcomeInput, $welcomeCmdComplete[0]);
+    resetCmdCompleteHost(chatInput, $chatCmdComplete[0]);
     cmdActiveIndex = -1;
     cmdVisibleItems = [];
     cmdTrigger = null;
     cmdActivePanel = null;
+    cmdActiveInput = null;
 }
 
 /**
@@ -3974,12 +4082,14 @@ function hideCmdComplete() {
  */
 function hideCmdCompleteFor(el) {
     if (!el) { hideCmdComplete(); return; }
-    $(el).removeClass('show');
+    var hostInput = (cmdActivePanel === el) ? cmdActiveInput : null;
+    resetCmdCompleteHost(hostInput, el);
     if (!cmdActivePanel || cmdActivePanel === el) {
         cmdActiveIndex = -1;
         cmdVisibleItems = [];
         cmdTrigger = null;
         cmdActivePanel = null;
+        cmdActiveInput = null;
     }
 }
 
@@ -4063,23 +4173,24 @@ $(document).on('click', '.skill-chip-x', function (e) {
     syncSkillChipsVisibility($wrap);
 });
 
-/* 用 replacement 替换输入框中的触发段 [token.start, token.end)，光标停在替换文本末尾。
-   技能选中后 replacement 为空串（触发段消失，技能以 chip 形式存在）；
-   子代理选中后为 "@name"（保留旧的文本协议）。 */
 function replaceCmdToken(inputEl, token, replacement) {
-    var val = inputEl.value;
-    var before = val.substring(0, token.start);
-    var after = val.substring(token.end);
-    /* 回填文本后必须留一个空格分隔，且【after 为空串时同样要补】—— 这正是子代理
-       选完就失效的病根：后端子代理路由（WebGate/WsGate/CliShell）一律按
-       `input.startsWith("@")` + `indexOf(" ")` 剥 agentName，剥不出就当普通文本。
-       旧条件多写了一个 `after &&`，而选完候选时光标通常在末尾（after === ''，falsy）
-       → 不补空格 → 用户接着输入就粘成 "@general帮我查一下" → 后端 indexOf(" ") == -1
-       → agentName 恒为 null，子代理从未被调用，整串还被当提示词发给主代理。 */
+    var before = inputEl.value.substring(0, token.start);
+    var after = inputEl.value.substring(token.end);
     if (replacement && !/^\s/.test(after)) replacement += ' ';
     inputEl.value = before + replacement + after;
     var pos = before.length + replacement.length;
     inputEl.setSelectionRange(pos, pos);
+    autoResize(inputEl);
+}
+
+function replaceSubagentRoute(inputEl, token, name) {
+    var value = inputEl.value;
+    var body = token ? value.substring(0, token.start) + value.substring(token.end) : value;
+    body = body.replace(/^\s*@\S+(?:\s+|$)/, '').replace(/^\s+/, '');
+    var route = '@' + name;
+    inputEl.value = route + ' ' + body;
+    var position = route.length + 1;
+    inputEl.setSelectionRange(position, position);
     autoResize(inputEl);
 }
 
@@ -4096,14 +4207,13 @@ function applyCmdSelection(inputEl, completeEl) {
             // textarea 保持干净，可继续输入请求内容、可再触发第二个技能
             addSkillChip(inputEl, cmd);
             if (token) replaceCmdToken(inputEl, token, '');
+        } else if (cmd.type === 'subagent') {
+            replaceSubagentRoute(inputEl, token, cmd.name);
         } else if (token) {
-            /* 回填符号取 token.trigger（现算），不取 cmdTrigger（面板弹出时缓存）：
-               面板开着时点击 textarea 移动光标并不触发 input，cmdTrigger 不会刷新，
-               用缓存值会把 '@agent' 的候选以 '/' 插进新位置的触发段。 */
-            replaceCmdToken(inputEl, token, token.trigger + cmd.name);
+            var replacement = cmd.type === 'command' ? '/' + cmd.name : token.trigger + cmd.name;
+            replaceCmdToken(inputEl, token, replacement);
         } else {
-            // 兜底：面板在无触发段的情况下被 apply（外部宿主直接调用），按旧语义前插
-            var trigger = cmdTrigger || '/';
+            var trigger = cmd.type === 'command' ? '/' : (cmdTrigger || '/');
             inputEl.value = trigger + cmd.name + ' ' + inputEl.value;
             inputEl.setSelectionRange(trigger.length + cmd.name.length + 1, trigger.length + cmd.name.length + 1);
             autoResize(inputEl);
@@ -4126,7 +4236,7 @@ function navigateCmdComplete(e, inputEl, completeEl) {
 
         // Remove old active
         if (cmdActiveIndex >= 0 && $items[cmdActiveIndex]) {
-            $items.eq(cmdActiveIndex).removeClass('active');
+            $items.eq(cmdActiveIndex).removeClass('active').attr('aria-selected', 'false');
         }
 
         if (e.key === 'ArrowDown') {
@@ -4135,7 +4245,8 @@ function navigateCmdComplete(e, inputEl, completeEl) {
             cmdActiveIndex = cmdActiveIndex <= 0 ? $items.length - 1 : cmdActiveIndex - 1;
         }
 
-        $items.eq(cmdActiveIndex).addClass('active');
+        $items.eq(cmdActiveIndex).addClass('active').attr('aria-selected', 'true');
+        if (inputEl) inputEl.setAttribute('aria-activedescendant', $items[cmdActiveIndex].id);
         $items[cmdActiveIndex].scrollIntoView({ block: 'nearest' });
         return true;
     }
@@ -4213,29 +4324,32 @@ function triggerCmdComplete(inputEl, completeEl, prefix) {
     var textBefore = inputEl.value.substring(0, cursorPos);
     var textAfter = inputEl.value.substring(cursorPos);
 
-    /* 光标前已贴着同种触发符（连点两次按钮）时不重复插入，只开面板；
-       否则「+ 菜单 → 技能」连点会堆出 "/ / " 这样的垃圾 token。 */
-    if (textBefore.charAt(textBefore.length - 1) !== prefix) {
-        // 在光标位置插入前缀（不补空格：补了空格 token 即被截断，面板会立刻收起）
-        inputEl.value = textBefore + prefix + textAfter;
-        var newCursorPos = cursorPos + prefix.length;
-        inputEl.setSelectionRange(newCursorPos, newCursorPos);
+    var existingToken = findCmdTriggerToken(inputEl);
+    if (existingToken) {
+        if (existingToken.trigger !== prefix) {
+            inputEl.value = inputEl.value.substring(0, existingToken.start) + prefix
+                + inputEl.value.substring(existingToken.start + 1);
+        }
+        inputEl.setSelectionRange(cursorPos, cursorPos);
+        showCmdComplete(inputEl, completeEl, inputEl.value.substring(existingToken.start, cursorPos));
+    } else {
+        if (textBefore.charAt(textBefore.length - 1) !== prefix) {
+            inputEl.value = textBefore + prefix + textAfter;
+            var newCursorPos = cursorPos + prefix.length;
+            inputEl.setSelectionRange(newCursorPos, newCursorPos);
+        }
+        showCmdComplete(inputEl, completeEl, prefix);
     }
 
     inputEl.focus();
-    showCmdComplete(inputEl, completeEl, prefix);
 }
-$('#welcomeSkillBtn').on('click', function() {
+
+
+$('#welcomeSkillBtn, #welcomeAgentBtn').on('click', function() {
     triggerCmdComplete(welcomeInput, $welcomeCmdComplete[0], '/');
 });
-$('#chatSkillBtn').on('click', function() {
+$('#chatSkillBtn, #chatAgentBtn').on('click', function() {
     triggerCmdComplete(chatInput, $chatCmdComplete[0], '/');
-});
-$('#welcomeAgentBtn').on('click', function() {
-    triggerCmdComplete(welcomeInput, $welcomeCmdComplete[0], '@');
-});
-$('#chatAgentBtn').on('click', function() {
-    triggerCmdComplete(chatInput, $chatCmdComplete[0], '@');
 });
 
 $(welcomeInput).on('input', handleInputForCommands);
@@ -4283,9 +4397,14 @@ $chatCmdComplete.on('click', function(e) {
 });
 
 // Hide on outside click
+/* 「技能」与「子代理」两个菜单项现在都直接开同一个 / 面板（本文件的按钮 handler 先跑，
+   随后事件冒泡到这里），所以两者都必须排除在外 —— 漏掉任何一个，面板都会「刚打开就被
+   这次点击关掉」，表现就是点了没反应。 */
 $(document).on('click', function(e) {
     var $target = $(e.target);
-    if (!$target.closest('.cmd-complete').length && !$target.closest('textarea').length && !$target.closest('#welcomeAgentBtn').length && !$target.closest('#chatAgentBtn').length && !$target.closest('#welcomeSkillBtn').length && !$target.closest('#chatSkillBtn').length) {
+    if (!$target.closest('.cmd-complete').length && !$target.closest('textarea').length
+            && !$target.closest('#welcomeSkillBtn').length && !$target.closest('#chatSkillBtn').length
+            && !$target.closest('#welcomeAgentBtn').length && !$target.closest('#chatAgentBtn').length) {
         hideCmdComplete();
     }
 });
@@ -5660,6 +5779,11 @@ function refreshSessionModel(sessionId) {
                 if (window.GourdConnPicker && typeof window.GourdConnPicker.applyServerSelection === 'function') {
                     window.GourdConnPicker.applyServerSelection(sessionId, data.mcpServers);
                 }
+                // 电脑控制开关回显（会话级）：同一响应携带 computerUse（布尔）。
+                // 与档位/连接器同一处回填，避免为拿一个开关再发一次 /web/chat/models。
+                if (window.GourdComputerUse && typeof window.GourdComputerUse.applyServerState === 'function') {
+                    window.GourdComputerUse.applyServerState(sessionId, data.computerUse === true);
+                }
                 // Loop 执行取证提示条恢复：执行会话 composer 回显的是会话自己的旧值（任务参数
                 // transient 不写会话），刷新后/任意入口打开执行会话都靠这里从 /web/chat/loop-run
                 // 拉「最近一次 Loop 执行的实际生效参数」重建提示条；无取证则清除。
@@ -5852,17 +5976,55 @@ function renderThinkingUI() {
    时才绑定项目根、把上下文写进项目那份 —— 同一会话两份 context.json（实测两份字段互相
    缺失）。回显的 /web/chat/models 读的是已绑定后的项目那份，thinking / context_length
    不在里面就回退成「默认」+ 256K。所以四个 select 都必须与 app-streaming 的发送请求
-   携带同一归属头（同一真源：会话自己的 projectRoot，回退当前所选工作区）。
+   携带同一归属头（同一真源：会话自己的 projectRoot）。
    未选择工作区时 getSessionCwd() 为空串 → 不带头，与发送路径「空 cwd 不带头」的既有
-   约定逐字一致（裸放路径也不行：中文工作区会让 setRequestHeader 直接抛异常）。 */
+   约定逐字一致（裸放路径也不行：中文工作区会让 setRequestHeader 直接抛异常）。
+
+   【2026-12-13 报障修复：回退只允许发生在「尚未落盘的新会话」上】
+   旧实现在 sessionMap[sid].projectRoot 为空时**无条件**回退 getSessionCwd()（当前所选
+   工作区）。而 projectRoot 为空正是「全局区已有会话」在会话表里的常态 —— 于是用户
+   「选着项目 A，点开一个全局会话并改模型/思考档」就把那个全局会话按 A 发了归属头。
+   内核据此把会话绑到 A 的根，出现「数据在全局区、绑定指向项目根」的错位态：该会话
+   在 /web/chat/sessions 的全局视图（按 bound_root(id).is_none() 过滤）与项目视图
+   （只列该项目目录）里都不出现，用户侧就是「历史会话在桌面端找不到了」。
+   内核侧已加守卫（已有落盘内容的会话不再改绑、也不按头改路由），这里同步收紧客户端：
+   回退仅用于还没有任何落盘内容的新会话（首条消息发出前），已有会话一律按它自己的
+   projectRoot 发，空就不带 —— 宁可不带，也不得替它声明一个不属于它的根。
+
+   【判定：会话表 + lastEventSeq 双条件，缺一不可】
+   - 「不在 sessionMap 里」**不等于**新会话：`inheritSelectionToSession(newSessionId)` 在
+     `setActiveSession` **之前**调用（app-ui.js switchToWelcomeMode / app-code.js
+     startFreshSession），此刻新 id 还没有 SessionState。上一版把「无 SessionState」判成
+     「非新会话 → 不回退」，于是**新建会话的继承 select 全都不带归属头**：选择写进全局
+     context.json，而首条消息的 /web/chat/input 带 X-Session-Cwd 绑到项目根 —— 正是本段
+     注释要杜绝的「同一会话两份 context.json」。所以无 SessionState 必须按新会话处理。
+   - 反过来，「有 SessionState 且 lastEventSeq 还是 0」也**不等于**新会话：刚点开一个已有
+     会话、回放帧还没到时 lastEventSeq 仍是 0，若此时改模型就会误发当前工作区的头。
+     因此再查会话表 `chatHistory`：列表只收录「有 USER 消息」的会话，出现在表里即已落盘。
+   内核侧守卫（已有归属的会话不被 header 改绑/改路由）是最终兜底，这里是客户端不主动
+   声明错误归属的第一道防线。 */
 function sessionCwdHeaders(sid) {
     var cwd = '';
-    if (typeof getOrCreateSession === 'function' && sid && typeof sessionMap !== 'undefined' && sessionMap[sid]) {
-        cwd = sessionMap[sid].projectRoot || '';
+    var sess = (typeof sessionMap !== 'undefined' && sid) ? sessionMap[sid] : null;
+    if (sess) cwd = sess.projectRoot || '';
+    if (!cwd && typeof getSessionCwd === 'function' && isBrandNewSession(sid, sess)) {
+        cwd = getSessionCwd() || '';
     }
-    if (!cwd && typeof getSessionCwd === 'function') cwd = getSessionCwd() || '';
     var enc = (typeof encodeSessionCwdHeader === 'function') ? encodeSessionCwdHeader(cwd) : '';
     return enc ? { 'X-Session-Cwd': enc } : {};
+}
+
+/* 该会话是否「服务端从未落盘过」——只有它才允许回退到当前所选工作区。
+   判据：不在会话表里（chatHistory 只收录有 USER 消息的会话）且服务端未产出过任何帧。 */
+function isBrandNewSession(sid, sess) {
+    if (!sid) return false;
+    if (typeof chatHistory !== 'undefined' && chatHistory && chatHistory.length) {
+        for (var i = 0; i < chatHistory.length; i++) {
+            var e = chatHistory[i];
+            if (e && e.sessionId === sid) return false;   // 已落盘 → 归属已定
+        }
+    }
+    return !(sess && sess.lastEventSeq > 0);
 }
 
 function selectModel(modelName) {

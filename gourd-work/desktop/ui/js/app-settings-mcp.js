@@ -609,19 +609,28 @@
                     + '<button type="button" class="skill-toggle mcp-toggle' + (enabled ? ' on' : '') + '" data-name="' + escapeAttr(name) + '" data-enabled="' + (enabled ? '1' : '0') + '" title="' + escapeAttr(enabled ? GourdI18n.t('settings.loop.disable') : GourdI18n.t('settings.loop.enable')) + '" aria-pressed="' + (enabled ? 'true' : 'false') + '"></button>'
                     + '</div></div>';
             });
-            /* CLI 形态连接器卡（只读 + 断开入口）。
+            /* CLI 形态连接器卡（只读 + 断开入口 + 启停开关）。
              *
-             * ⚠ CLI 卡**不挂** .mcp-installed-card 的点击行为与编辑/删除/开关：
-             *   - 编辑/开关走 /mcp/servers/*（settings.json），CLI 不在其中，点了必 404；
+             * ⚠ CLI 卡**不挂** .mcp-installed-card 的点击行为与编辑/删除：
+             *   - 编辑走 /mcp/servers/*（settings.json），CLI 不在其中，点了必 404；
              *   - 工具面板走 /mcp/servers/tools，CLI 能力以 SKILL.md 发布、无工具列表；
-             *   - 唯一可操作项是「断开连接」（复用市场同款 /mcp/cli/disconnect）。
+             *   - 可操作项是「断开连接」（/mcp/cli/disconnect）与「启停开关」（/mcp/cli/toggle）。
              * 用 .mcp-cli-installed-card 独立类名，确保上面委托里的
-             * '.mcp-installed-card' 选择器一条都命中不到它。 */
+             * '.mcp-installed-card' 选择器一条都命中不到它。
+             *
+             * 2026-12-12 用户报障「连接器装了却没有启禁用」：CLI 卡此前只有断开按钮，
+             * 想临时停掉某家连接器只能断开（删凭据），再打开还得重扫码。现在补开关，
+             * 停用**保留授权与凭据**。开关类名必须独立（.mcp-cli-toggle），绝不能复用
+             * .mcp-toggle —— 那个委托打的是 /mcp/servers/toggle（settings.json），
+             * CLI 不在其中，点了必 404 且会把按钮锁死。 */
             cliItems.forEach(function (c) {
                 var cid = c.id || '';
                 var cname = c.chinese_name || c.name || cid;
                 var cdesc = c.description || '';
-                html += '<div class="skill-card skill-card-installed mcp-cli-installed-card" data-cli-id="' + escapeAttr(cid) + '">'
+                /* enabled 缺省视为启用：老内核没有该字段时不能让开关默认落在「关」上，
+                 * 那会把用户已连好的连接器显示成停用（实际仍生效）。 */
+                var cEnabled = c.enabled !== false;
+                html += '<div class="skill-card skill-card-installed mcp-cli-installed-card' + (cEnabled ? '' : ' skill-card-disabled') + '" data-cli-id="' + escapeAttr(cid) + '">'
                     + mcpCardIconHtml(c.logo_url || '', cname)
                     + '<div class="skill-card-body">'
                     + '<div class="skill-card-title"><span class="skill-card-name" title="' + escapeAttr(cname) + '">' + escapeHtml(cname) + '</span>'
@@ -634,6 +643,7 @@
                     + '<button type="button" class="skill-uninstall-btn mcp-action-btn delete mcp-cli-disconnect-btn" data-cli-id="' + escapeAttr(cid) + '" title="' + escapeAttr(GourdI18n.t('settings.mcp.market.cli_disconnect', '断开连接')) + '">'
                     + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
                     + '</button>'
+                    + '<button type="button" class="skill-toggle mcp-cli-toggle' + (cEnabled ? ' on' : '') + '" data-cli-id="' + escapeAttr(cid) + '" data-enabled="' + (cEnabled ? '1' : '0') + '" title="' + escapeAttr(cEnabled ? GourdI18n.t('settings.loop.disable') : GourdI18n.t('settings.loop.enable')) + '" aria-pressed="' + (cEnabled ? 'true' : 'false') + '"></button>'
                     + '</div></div>';
             });
         }
@@ -702,6 +712,20 @@
                 .attr('aria-pressed', enabled ? 'true' : 'false').prop('disabled', true);
             syncMcpCardDisabled($btn, enabled);
             mcpToggleServer($btn.attr('data-name'), enabled, $btn);
+        })
+        /* CLI 连接器启停开关。类名必须独立于 .mcp-toggle：那个委托打 settings.json
+         * 的 /mcp/servers/toggle，CLI 不在其中，误命中必 404 且按钮会被锁死。 */
+        .on('click', '.mcp-cli-toggle', function (e) {
+            e.stopPropagation();
+            var $btn = $(this);
+            if ($btn.prop('disabled')) return;
+            var cid = $btn.attr('data-cli-id');
+            if (!cid) return;
+            var enabled = $btn.attr('data-enabled') !== '1';
+            $btn.toggleClass('on', enabled).attr('data-enabled', enabled ? '1' : '0')
+                .attr('aria-pressed', enabled ? 'true' : 'false').prop('disabled', true);
+            syncCliCardDisabled($btn, enabled);
+            cliToggleServer(cid, enabled, $btn);
         });
 
     // MCP 工具列表查看
@@ -747,7 +771,7 @@
             $toolbar.hide();
             $mcpToolsList.html('<div class="mcp-empty-state">'
                 + '<div class="mcp-empty-icon"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div>'
-                + '<div class="mcp-empty-title">' + GourdI18n.t('settings.channel.channel_status_not_connected') + '</div>'
+                + '<div class="mcp-empty-title">' + GourdI18n.t('settings.mcp.not_connected') + '</div>'
                 + '<div class="mcp-empty-desc">' + GourdI18n.t('settings.mcp.desc') + '</div></div>');
             return;
         }
@@ -969,6 +993,29 @@
                 .attr('data-enabled', enabled ? '0' : '1')
                 .attr('aria-pressed', enabled ? 'false' : 'true');
             syncMcpCardDisabled($btn, !enabled);
+        });
+    }
+
+    /* CLI 连接器启停：只翻已发布 SKILL.md 的 enabled，**不删授权与凭据**。
+     * 与 mcpToggleServer 分开实现（端点与整卡定位都不同），失败回滚口径保持一致：
+     * always 回调解锁 + 回滚乐观翻转，否则开关会永久卡在 disabled。 */
+    function syncCliCardDisabled($btn, enabled) {
+        $btn.closest('.mcp-cli-installed-card').toggleClass('skill-card-disabled', !enabled);
+    }
+
+    function cliToggleServer(cid, enabled, $btn) {
+        postJson('/web/settings/mcp/cli/toggle', { id: cid, enabled: enabled }, function (resp) {
+            if (!resp || resp.code !== 200) {
+                showToast(GourdI18n.t('settings.loop.operation_failed') + ': ' + ((resp && (resp.description || resp.message)) || GourdI18n.t('common.unknown_error')), 'error');
+            }
+            // 无论成败都刷新列表，终态以服务端为准
+            loadMcpList();
+        }, function () {
+            if (!$btn || !$btn.length || !$.contains(document.body, $btn[0])) return; // 已被重绘替换
+            $btn.prop('disabled', false).toggleClass('on', !enabled)
+                .attr('data-enabled', enabled ? '0' : '1')
+                .attr('aria-pressed', enabled ? 'false' : 'true');
+            syncCliCardDisabled($btn, !enabled);
         });
     }
 

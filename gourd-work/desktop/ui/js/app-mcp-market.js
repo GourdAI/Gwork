@@ -1159,11 +1159,17 @@
    * 干扰（各自的 generation/cancel 语义不同，会出现「弹框显示失败但内核仍在
    * 等扫码」）。所以这里**只借它的 iframe 形态**，进度仍由调用方驱动。
    *
-   * # 为什么应用内可行（实测，非推测）
+   * # 能不能内嵌由**内核实探**说了算（2026-12-10 报障修复）
    *
-   * 企微授权页 `work.weixin.qq.com/ai/qc/gen?...` 响应头**无** X-Frame-Options、
-   * **无** CSP frame-ancestors，且页面自带 `for_native=true` 的 auth_url —— 厂商
-   * 本就为内嵌/原生场景准备。所以 iframe 能直接渲染二维码。
+   * 旧实现按厂商写死「一律应用内 iframe」，注释里还写着「企微授权页无
+   * X-Frame-Options 所以可行」——那只对企微成立。2026-12-10 用户报「飞书一直
+   * 卡在弹框」，实机取证：`open.feishu.cn/page/cli` 返回
+   * **`X-Frame-Options: SAMEORIGIN`**，跨源 iframe 必然被浏览器拒绝，弹框里
+   * 只有一个禁号图标 + 白屏，用户只能干等到二维码过期。
+   *
+   * 现在内核对抓到的授权 URL 实探响应头（`authorizationEmbeddable` 三态）：
+   * `true` → 应用内 iframe（这里）；`false` → 走系统浏览器（`showCliBrowserModal`）；
+   * `null`（探测中）→ 保持进度窗，**绝不开 iframe**，避免又出现白屏弹框。
    *
    * # 安全
    *
@@ -1196,12 +1202,14 @@
       '    <div class="mcp-market-hero-title">' + esc(m('cli_scan_title', '扫码授权')) + '</div>' +
       '    <div class="mcp-auth-help-text">' +
       esc(m('cli_scan_body', '请用手机扫描下方二维码并确认授权，完成后本页会自动关闭。')) + '</div>' +
-      /* 扫码窗同样带步骤条与耗时：用户扫完之后厂商 CLI 还要做「校验授权」等收尾，
+      /* 扫码窗带步骤条：用户扫完之后厂商 CLI 还要做「校验授权」等收尾，
        * 旧版这里只有一个二维码 + 一行字，扫完到自动关闭之间的等待完全无反馈，
        * 用户以为卡死（2026-12-07 报障「搞半天展示个加载弹窗」的另一半）。
-       * ⚠ 只加**新节点**，绝不碰 #mcpCliQrFrame —— 重画 iframe 会打断正在进行的扫码。 */
+       * ⚠ 只加**新节点**，绝不碰 #mcpCliQrFrame —— 重画 iframe 会打断正在进行的扫码。
+       * ⚠ 2026-12-09 用户报障「时间和关闭的×都挤一起了，那个时间干嘛的，没用就去掉」：
+       * 已耗时显示**整体移除**（进度窗与扫码窗都不再渲染 #mcpCliElapsed）。
+       * 步骤条 + 阶段文案已足够表达「还在推进」，耗时与右上角悬浮 × 视觉重叠。 */
       '    <div class="mcp-cli-steps mcp-cli-steps-compact" id="mcpCliSteps"></div>' +
-      '    <div class="mcp-cli-progress-elapsed mcp-cli-elapsed-inline" id="mcpCliElapsed">0:00</div>' +
       '    <div class="mcp-auth-cli-phase" id="mcpCliPhase">' + esc(phaseText || '') + '</div>' +
       '    <iframe class="mcp-auth-qr-frame" id="mcpCliQrFrame" src="' + esc(url) + '" ' +
       'sandbox="allow-forms allow-scripts allow-same-origin allow-popups" ' +
@@ -1221,9 +1229,74 @@
     return true;
   }
 
+  /**
+   * 授权页**不可内嵌**时的弹框：直接跳系统浏览器，窗内只留状态与入口。
+   *
+   * # 为什么必须有（2026-12-10 用户拍板）
+   *
+   * 用户原话：「不行就别内嵌了，直接跳到默认浏览器，然后能授权回来就行」。
+   * 飞书授权页 `X-Frame-Options: SAMEORIGIN`，内嵌 iframe 必然白屏禁号；
+   * 之前用户只能干等到二维码过期（企微实测 300s）后看一句英文尾巴。
+   *
+   * # 为什么授权能「回来」
+   *
+   * 内核的授权命令（`dws auth login` / `lark-cli` / `wecom-cli auth init`）此时
+   * **仍在后台挂着等扫码**：它起本地回调服务（钉钉 `redirect_uri=http://127.0.0.1:
+   * <port>/callback`）或直接轮询厂商接口。用户在系统浏览器里扫完，厂商把结果回给
+   * 那个仍在运行的 CLI 进程 → 内核走到 verify → phase=done → 本弹框自动关闭并提示
+   * 已连接。所以跳出去**不会丢授权**，真正不能做的是「跳出去就不管了」。
+   *
+   * # 幂等
+   *
+   * 只在**首次**判定不可内嵌时调用 `openCliBrowser`；之后 URL 变化（CLI 刷新
+   * scode）只更新链接与文案，绝不反复 `window.open`（会弹一串浏览器标签）。
+   */
+  function showCliBrowserModal(id, url, phaseText, alreadyOpened) {
+    var modal = document.getElementById('mcpMarketDetail');
+    if (!modal) return false;
+    modal.style.display = 'flex';
+    modal.setAttribute('data-current', id);
+    modal.innerHTML = '' +
+      '<div class="mcp-market-modal-box mcp-cli-progress-box" data-cli-browser="1">' +
+      '  <button type="button" class="mcp-market-modal-close" data-cli-cancel aria-label="close">×</button>' +
+      '  <div class="mcp-market-modal-body">' +
+      '    <div class="mcp-market-hero-title">' +
+      esc(m('cli_browser_title', '已在浏览器中打开授权页')) + '</div>' +
+      '    <div class="mcp-auth-help-text">' +
+      esc(m('cli_browser_body', '该厂商的授权页不允许在应用内显示，已为你打开系统浏览器。请在浏览器里完成扫码或登录，授权成功后本页会自动关闭。')) +
+      '</div>' +
+      '    <div class="mcp-cli-steps mcp-cli-steps-compact" id="mcpCliSteps"></div>' +
+      '    <div class="mcp-auth-cli-phase" id="mcpCliPhase">' + esc(phaseText || '') + '</div>' +
+      '    <div class="mcp-auth-cli-open-ext">' +
+      '      <a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
+      esc(m('cli_browser_reopen', '没打开？点此重新打开授权页')) + '</a>' +
+      '    </div>' +
+      '    <div class="mcp-cli-log mcp-cli-log-compact" id="mcpCliLog"></div>' +
+      '  </div>' +
+      '  <div class="mcp-market-modal-foot">' +
+      '    <button type="button" class="mcp-market-cancel-btn" data-cli-cancel>' +
+      esc(m('cancel', '取消')) + '</button>' +
+      '  </div>' +
+      '</div>';
+    updateCliProgressModal(id, null, 0);
+    if (!alreadyOpened) openCliBrowser(url);
+    return true;
+  }
+
+  /** 打开系统浏览器（桌面壳 `on_new_window` 把 `_blank` 转交系统浏览器）。 */
+  function openCliBrowser(url) {
+    if (!isHttpsUrl(url)) return false;
+    if (window.McpAuth && typeof window.McpAuth.openBrowser === 'function') {
+      window.McpAuth.openBrowser(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+    return true;
+  }
+
   /** 只换 iframe 的 src（URL 变了但窗已开着）。**绝不重建 innerHTML**：
    *  重建会销毁 #mcpCliQrFrame，用户正在扫的二维码当场作废。
-   *  节点不在（窗已被换成失败态/详情页）时静默跳过。 */
+   *  节点不在（窗已被换成失败态/详情页/浏览器态）时静默跳过。 */
   function updateCliQrFrameUrl(url) {
     var frame = document.getElementById('mcpCliQrFrame');
     if (!frame) return false;
@@ -1232,6 +1305,17 @@
     frame.setAttribute('src', url);
     var ext = document.querySelector('.mcp-auth-cli-open-ext a');
     if (ext) ext.setAttribute('href', url);
+    return true;
+  }
+
+  /** 授权页不可内嵌时，只更新浏览器态弹框里的「重新打开」链接（不重开浏览器标签）。 */
+  function updateCliBrowserLink(url) {
+    if (!isHttpsUrl(url)) return false;
+    var box = document.querySelector('[data-cli-browser]');
+    if (!box) return false;
+    var a = box.querySelector('.mcp-auth-cli-open-ext a');
+    if (!a) return false;
+    a.setAttribute('href', url);
     return true;
   }
 
@@ -1293,10 +1377,37 @@
    * 代际号让旧流的每一轮轮询都能识别「我已经作废」，直接收敛退出、不碰 DOM。
    *
    * ⚠ 必须**按 id 分桶**，不能全局一个号：全局号会让「取消企微」连带作废正在
-   * 进行的钉钉流（用户只是关掉企微弹框，钉钉那边扫码扫到一半被判失败）。 */
+   * 进行的钉钉流（用户只是关掉企微弹框，钉钉那边扫码扫到一半被判失败）。
+   *
+   * # 2026-12-10 真因修复：++undefined === NaN，第一轮就把自己作废
+   *
+   * 旧实现两处都直接写 `var mySeq = ++cliFlowSeq[id]`。**首次**点某连接器时
+   * `cliFlowSeq[id]` 是 `undefined`，`++undefined` 得到 `NaN` 并把 NaN 写回桶里；
+   * 而 `cliSeqOf(id)` 是 `cliFlowSeq[id] || 0`，NaN 是 falsy → 恒返回 `0`。
+   * 于是第一轮轮询的作废检查 `NaN !== 0` **恒为真**，流在发出 connect 请求 1 秒后
+   * 就静默 `return false`（finally 的 `NaN === 0` 也恒假，连收口都不做）。
+   *
+   * 用户看到的就是本轮报障：「弹框永远停在初始骨架（四步全 pending、日志空、
+   * 文案停在『正在连接…』）」—— 内核侧完全正常（实测 2 秒就出扫码 URL），
+   * 是前端自己把自己作废了。**单测/契约测试发现不了**：它们只做源码字符串断言，
+   * 从不真正执行 `++undefined`。必须在真实页面里跑一遍才暴露。
+   *
+   * 修法：唯一入口 [`nextCliSeq`]，先按 [`cliSeqOf`] 归一成数字再 +1，绝不允许
+   * 对可能 undefined 的桶直接做前缀自增。 */
   var cliFlowSeq = {};
 
-  function cliSeqOf(id) { return cliFlowSeq[id] || 0; }
+  /** 当前代际（缺失 / 非法值一律归 0，**绝不**让 NaN 参与比较）。 */
+  function cliSeqOf(id) {
+    var n = Number(cliFlowSeq[id]);
+    return (isFinite(n) && n > 0) ? n : 0;
+  }
+
+  /** 开启新一代并返回它。**所有**代际自增都必须走这里（连接流与取消流共 2 处）。 */
+  function nextCliSeq(id) {
+    var next = cliSeqOf(id) + 1;
+    cliFlowSeq[id] = next;
+    return next;
+  }
 
   /** 用户主动取消（×/取消按钮/点遮罩）：关弹框 + **真的**杀内核进程树 + 作废在途轮询。
    *
@@ -1307,7 +1418,7 @@
   async function cancelCliConnector(id) {
     var bare = bareCliId(id);
     // 先作废在途轮询（+1），再清 id：顺序反了会让旧循环多跑一轮并写 DOM。
-    var mySeq = ++cliFlowSeq[id];
+    var mySeq = nextCliSeq(id);
     state.cliAuthId = '';
     closeDetail();
     try {
@@ -1393,10 +1504,15 @@
    */
   async function connectCliConnector(id) {
     var bare = bareCliId(id);
-    var mySeq = ++cliFlowSeq[id];
+    var mySeq = nextCliSeq(id);
     var opened = '';
     var modalShown = false;
     var errorShown = false;
+    // 授权页不可内嵌时是否已经跳过一次系统浏览器（只跳一次，URL 刷新只更新链接）。
+    var browserOpened = false;
+    // 当前窗体是按哪个可内嵌结论画的（iframe 态 / 浏览器态）。结论变化要重画窗体，
+    // 否则「URL 没变但结论从 null 变 true」会卡在浏览器态永远不显示二维码。
+    var shownEmbeddable;
     // 记下在途会话 id：弹框的 ×/取消/点遮罩要据此真的取消内核会话（见 bindModalOnce）。
     state.cliAuthId = id;
     /* 立即开进度窗：卡片 `+` 入口不经过 showDetail，弹框默认是隐藏的。
@@ -1446,7 +1562,29 @@
         /* 进度面板（步骤条/字节/日志/耗时）每轮原地刷新 —— 面板不在了（已换成
          * 扫码窗或失败态）就返回 false，什么都不写。 */
         updateCliProgressModal(id, st, ticks);
-        if (url && url !== opened) {
+        /* 授权页能不能内嵌由**内核实探**说了算（`authorizationEmbeddable` 三态）：
+         *   * true  → 应用内 iframe 扫码窗；
+         *   * false → 跳系统浏览器（`showCliBrowserModal`）；
+         *   * null  → 探测中，**什么都不开**：既不开 iframe（否则可能白屏禁号，
+         *             正是 2026-12-10 飞书那个「一直卡在弹框」），也不跳浏览器
+         *             （可内嵌的厂商上会把用户赶出应用）。保持进度窗等下一轮。
+         * 老内核没有这个字段（undefined）→ 按旧行为走 iframe（向后兼容）。 */
+        /* 授权页能不能内嵌由**内核实探**说了算（`authorizationEmbeddable` 三态）：
+         *   * true  → 应用内 iframe 扫码窗；
+         *   * false → 跳系统浏览器（`showCliBrowserModal`）；
+         *   * null  → 探测中，**什么都不开**：既不开 iframe（否则可能白屏禁号，
+         *             正是 2026-12-10 飞书那个「一直卡在弹框」），也不跳浏览器
+         *             （可内嵌的厂商上会把用户赶出应用）。保持进度窗等下一轮。
+         * 老内核没有这个字段（undefined）→ 按旧行为走 iframe（向后兼容）。
+         *
+         * ⚠ 分支条件必须带 `opened !== url`：URL 变了**必须**重新走形态判定 ——
+         * 探测结论是与 URL 绑定的（内核 set_auth_url 在 URL 变化时把 embeddable
+         * 打回 null 再重探）。若按「URL 变了才进分支」之外还要求 embeddable 非空，
+         * 而形态已经开过窗，就会出现「第一个 URL 禁嵌 → 跳了浏览器；第二个 URL
+         * 可内嵌 → 却进不了分支」的互斥死角（URL 相同但结论从 null 变 true 时
+         * 同样卡住）。所以这里把「URL 变了」与「结论已定」都作为进入条件。 */
+        var embeddable = st ? st.authorizationEmbeddable : undefined;
+        if (url && embeddable !== null && (url !== opened || embeddable !== shownEmbeddable)) {
           /* ⚠ 扫码窗已开时**绝不能**再调 showCliQrModal：它会整块重写 modal.innerHTML，
            * 把 #mcpCliQrFrame 这个 iframe 销毁重建 —— 用户正在扫的二维码直接作废。
            *
@@ -1456,11 +1594,23 @@
            * 旧实现在这里 `showCliQrModal(...)` → iframe 每变一次就重载一次，
            * 表现就是「二维码一直闪、扫了没反应、反复要重扫」。
            *
-           * 现在：首次抓到的 URL 正常开窗；之后 URL 变了只**原地改 iframe 的 src**，
-           * 窗体骨架 / 步骤条 / 日志 / 耗时全部保留，不打断流程。 */
+           * 现在：**形态没变**时，URL 变了只原地改 src / 链接，窗体骨架 / 步骤条 /
+           * 日志全部保留，不打断流程；**形态变了**（iframe ↔ 浏览器）才重画窗体 ——
+           * 这时本来也没有正在扫的二维码可打断。 */
           var firstTime = !opened;
           opened = url;
-          if (!modalShown || firstTime) {
+          shownEmbeddable = embeddable;
+          if (embeddable === false) {
+            /* 不可内嵌：跳系统浏览器。形态已是浏览器态时只更新链接，
+             * **绝不**再开一次浏览器标签（会弹一串）。 */
+            if (!browserOpened) {
+              browserOpened = true;
+              modalShown = showCliBrowserModal(id, url, st && st.message, false) || modalShown;
+            } else {
+              updateCliBrowserLink(url);
+            }
+          } else if (!modalShown || firstTime || browserOpened) {
+            // browserOpened 说明当前是浏览器态窗体，URL/结论变了要换回 iframe 态。
             modalShown = showCliQrModal(id, url, st && st.message) || modalShown;
           } else {
             updateCliQrFrameUrl(url);
@@ -1543,15 +1693,14 @@
    * 实测 141MB、飞书要额外下载平台二进制，装包期长达数分钟 —— 用户看到的永远是
    * 同一句话，既不知道在干什么，也不知道还要多久，更看不到 npm 到底报了什么。
    *
-   * 现在的面板给出四件**真实**信息（全部来自内核 `GET /mcp/cli/status`）：
+   * 现在的面板给出三件**真实**信息（全部来自内核 `GET /mcp/cli/status`）：
    *   1. 四步步骤条（准备运行环境 → 下载安装 CLI → 扫码授权 → 校验授权），
    *      当前步高亮、已完成打勾、失败的标红；
    *   2. 字节进度条（内核每 500ms 统计已落盘字节；总量未知时退化为不确定态
    *      +「已下载 X MB」，绝不伪造百分比）；
-   *   3. 实时日志（内核透传的 CLI/npm 可读输出，最多保留 20 行，自动滚到底）；
-   *   4. 已耗时（内核 elapsedSecs；老内核没有该字段时按累计轮询 tick 推算，
-   *      **刻意不用 Date.now()**：合盖/挂起时墙钟照走而定时器暂停，会把耗时
-   *      显示成几小时，误导用户以为卡死）。
+   *   3. 实时日志（内核透传的 CLI/npm 可读输出，最多保留 20 行，自动滚到底）。
+   * 「已耗时」曾是被障点：2026-12-09 用户拍板「那个时间没用就去掉」（与关闭×
+   * 重叠），已从进度窗与扫码窗整体移除；内核 elapsedSecs 字段保留（诊断用）。
    *
    * ⚠ 面板**必须原地更新**（按 id 改 DOM），绝不能每轮重画 innerHTML：
    * 一来日志区会失去滚动位置，二来扫码 iframe 会被重建打断正在进行的扫码。
@@ -1651,6 +1800,9 @@
       }
     }
 
+    /* 已耗时节点已按用户要求（2026-12-09「那个时间没用就去掉」）整体移除。
+     * 这里保留防御性写法：万一未来有别的视图重新放了 #mcpCliElapsed，
+     * 也按内核 elapsedSecs 刷新（缺字段时用累计 tick 推算，绝不用 Date.now()）。 */
     var el = document.getElementById('mcpCliElapsed');
     if (el) {
       var sec = (st && st.elapsedSecs != null)
@@ -1684,11 +1836,14 @@
       '<div class="mcp-market-modal-box mcp-cli-progress-box">' +
       '  <button type="button" class="mcp-market-modal-close" data-cli-cancel aria-label="close">×</button>' +
       '  <div class="mcp-market-modal-body mcp-cli-progress-body">' +
+      /* 2026-12-09：标题行不再放「已耗时」。它与右上角悬浮的 × 挤在一起
+       * （用户报障原话），且对「还要等多久」没有真实指导意义——装包时长由
+       * 网络与包体积决定，秒表只会让人误以为卡死。真实进度看步骤条、
+       * 字节进度与实时日志。 */
       '    <div class="mcp-cli-progress-head">' +
       '      <div class="mcp-market-loading-dot"></div>' +
       '      <div class="mcp-cli-progress-title">' +
       esc(m('cli_progress_title', '正在连接连接器')) + '</div>' +
-      '      <div class="mcp-cli-progress-elapsed" id="mcpCliElapsed">0:00</div>' +
       '    </div>' +
       '    <div class="mcp-cli-steps" id="mcpCliSteps"></div>' +
       '    <div class="mcp-cli-bytes" id="mcpCliBytes" style="display:none">' +

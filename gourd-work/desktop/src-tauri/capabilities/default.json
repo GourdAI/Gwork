@@ -38,6 +38,7 @@
     "allow-set-window-title",
     "allow-pick-directory",
     "allow-pick-file",
+    "allow-open-local-folder",
     "allow-window-minimize",
     "allow-window-toggle-maximize",
     "allow-window-close",

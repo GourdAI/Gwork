@@ -85,6 +85,15 @@ pub struct ParentRun {
     /// `disallowedTools` fold at the gate build site. `None` = parent had no
     /// selection axis (CLI/ACP/loop keep every enabled connector).
     pub mcp_servers: Option<std::collections::HashSet<String>>,
+    /// Whether the parent conversation has computer control switched on.
+    ///
+    /// Inherited as a **fact**, never as a permission: a delegated run may use
+    /// computer control only if the user turned it on for the conversation that
+    /// delegated. The sub-agent's own definition can neither grant nor revoke
+    /// it — `AgentDefinition::tool_gate` hardcodes `computer_allowed: false`
+    /// precisely so a file in a project directory cannot hand a sub-agent the
+    /// user's keyboard and mouse.
+    pub computer_use: bool,
 }
 
 /// Result from a sub-agent execution.
@@ -227,7 +236,9 @@ impl TeamOrchestrator {
         let gate: Arc<ToolGate> = Arc::new(
             def.tool_gate()
                 .with_extra_disallowed(settings.permission.disallowed_tools.iter().cloned())
-                .with_mcp_servers(parent.mcp_servers.clone()),
+                .with_mcp_servers(parent.mcp_servers.clone())
+                // 电脑控制：只继承，不授权。父会话开着就跟着开，父会话关着就关着。
+                .with_computer(parent.computer_use),
         );
 
         let run_id = format!("sub-{}", task.id);

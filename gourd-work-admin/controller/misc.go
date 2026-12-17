@@ -43,10 +43,12 @@ func GetStatus(c *gin.Context) {
 
 	cs := console_setting.GetConsoleSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
+	// 快照访问器内部自己 RLock，必须在下面这把锁之外取（与 PasskeySettingsSnapshot
+	// 同位）。放进临界区会造成递归读锁 —— RWMutex 在有写者等待时第二次 RLock 会阻塞，
+	// 而第一次 RLock 尚未释放，直接死锁。
+	legalSetting := system_setting.LegalSettingsSnapshot()
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
-
-	legalSetting := system_setting.GetLegalSettings()
 
 	data := gin.H{
 		"version":                     common.Version,
@@ -193,11 +195,13 @@ func GetAbout(c *gin.Context) {
 }
 
 func GetUserAgreement(c *gin.Context) {
-	serveRevalidatedJSON(c, system_setting.GetLegalSettings().UserAgreement)
+	// 读侧必须走带锁访问器：写侧（保存设置 / 启动加载 / 多节点同步）用反射原地改
+	// 同一份结构体，无锁直读会拿到撕裂的 string（详见 legal.go 的说明）。
+	serveRevalidatedJSON(c, system_setting.UserAgreementContent())
 }
 
 func GetPrivacyPolicy(c *gin.Context) {
-	serveRevalidatedJSON(c, system_setting.GetLegalSettings().PrivacyPolicy)
+	serveRevalidatedJSON(c, system_setting.PrivacyPolicyContent())
 }
 
 func GetMidjourney(c *gin.Context) {

@@ -273,3 +273,14 @@ declare module '@/uni_modules/gwork-notify' {
 	export function requestNotifyPermission(): Promise<NotifyPermission>
 	export function showNotify(options: NotifyShowOptions): void
 }
+
+declare interface UniImageLoadEventDetail {
+	width: number
+	height: number
+}
+
+/** image @load 事件参数（本项目 app-slider-captcha 用到 detail.width/height） */
+declare interface UniImageLoadEvent {
+	detail: UniImageLoadEventDetail
+	[k: string]: any
+}

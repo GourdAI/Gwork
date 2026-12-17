@@ -57,7 +57,9 @@ const COMMANDS: &[&str] = &[
     // native pickers
     "pick_directory",
     "pick_file",
-    // ─── 远控通道（remote/ 子系统）───────────────────────────────────
+    // open a local folder in the system file manager (sidebar project menu)
+    "open_local_folder",
+    // ─── 远程工作区（remote/ 子系统）───────────────────────────────────
     // 与 src/remote/mod.rs 的 #[tauri::command] 一一对应，共 9 个。
     //
     // 【移植修正】旧壳（gourd-ai-tauri）的 build.rs COMMANDS 与

@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>压缩分隔线缩进探针（两态，真实 app.css）</title>
+<!-- 【code review · 2026-12-15 订正】旧版本在 <style> 里自造了
+     `.msg-row.assistant .msg-bubble { padding: 10px 14px }`，而 app.css 的
+     .msg-bubble 根本没有内边距（:616 / :626 只定 max-width）。那 14px 让上一版
+     量测出「成员列 41px / 分隔线 24px / 修后 40px 差 1px」三个假数 —— 差值结论
+     （分隔线比成员列左凸）是对的，绝对像素是编的。现版本不写任何气泡内边距，
+     一切几何都来自真实 app.css，并且把【两种真实可见态】都测了：
+       · agent-live 运行态（实时流式）
+       · turn-compact-open 历史展开态
+     跑法（Git Bash）：
+       chrome.exe --headless=new --disable-gpu --dump-dom \
+         file:///.../desktop/test/fixtures/probe-ccd.html
+     读 <pre id="PROBE"> 的输出。期望：两态 iconLeft == ccdLineLeft == 26.0px。 -->
+<link rel="stylesheet" href="../../ui/css/app.css">
+<style>
+  /* 只做容器几何（真实应用里由 #chatView / .messages-wrap 提供），不碰气泡自身盒模型 */
+  html, body { height: 100%; overflow: hidden; }
+  body { margin: 0; width: 1200px; }
+  #chatView { width: 1200px; display: block; }
+  #messagesWrap { padding: 0 24px; }
+</style>
+</head>
+<body>
+<div id="chatView">
+  <div id="messagesWrap" class="messages-wrap">
+
+    <!-- 状态 1：运行态（.msg-row.assistant.agent-live）—— 实时流式 -->
+    <div class="msg-row assistant agent-live">
+      <div class="msg-bubble" id="bubbleLive">
+        <button class="turn-batch-header turn-batch-open" type="button" aria-expanded="true"
+                data-batch-state="running" data-batch-open="true" data-batch-start="0">
+          <span class="turn-batch-chevron"></span><span class="turn-batch-label">正在执行中</span>
+        </button>
+        <div class="tool-card" data-turn-batch="1">
+          <div class="tool-card-header"><span class="tool-type-icon">◇</span><span class="tool-name">读取 a.py</span></div>
+        </div>
+        <div class="context-compacted-divider" data-turn-batch="1" role="separator">
+          <span class="ccd-line" aria-hidden="true"></span>
+          <span class="ccd-label"><span class="ccd-icon" aria-hidden="true"></span><span class="ccd-text">已压缩上下文</span></span>
+          <span class="ccd-line" aria-hidden="true"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 状态 2：历史展开态（.msg-bubble.turn-compact-open，无 agent-live） -->
+    <div class="msg-row assistant">
+      <div class="msg-bubble turn-compact-open" id="bubbleHist">
+        <button class="turn-batch-header turn-batch-open" type="button" aria-expanded="true"
+                data-batch-state="closed" data-batch-open="true">
+          <span class="turn-batch-chevron"></span><span class="turn-batch-label">已处理 2 项</span>
+        </button>
+        <div class="tool-card" data-turn-batch="1" data-turn-process="tool">
+          <div class="tool-card-header"><span class="tool-type-icon">◇</span><span class="tool-name">读取 a.py</span></div>
+        </div>
+        <div class="context-compacted-divider" data-turn-batch="1" data-turn-process="compacted" role="separator">
+          <span class="ccd-line" aria-hidden="true"></span>
+          <span class="ccd-label"><span class="ccd-icon" aria-hidden="true"></span><span class="ccd-text">已压缩上下文</span></span>
+          <span class="ccd-line" aria-hidden="true"></span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+<script>
+(function () {
+  function measure(bubbleId, tag) {
+    var bubble = document.getElementById(bubbleId);
+    var br = bubble.getBoundingClientRect();
+    function L(el) { return (el.getBoundingClientRect().left - br.left).toFixed(1); }
+    var card = bubble.querySelector('.tool-card');
+    var head = card.querySelector('.tool-card-header');
+    var icon = card.querySelector('.tool-type-icon');
+    var div = bubble.querySelector('.context-compacted-divider');
+    var line = div.querySelector('.ccd-line');
+    var lines = [
+      '[' + tag + '] bubbleW=' + bubble.offsetWidth
+        + ' bubblePadL=' + getComputedStyle(bubble).paddingLeft
+        + ' cardBorderL=' + getComputedStyle(card).borderLeftWidth,
+      '  headPadL=' + getComputedStyle(head).paddingLeft + ' iconLeft=' + L(icon),
+      '  divPadL=' + getComputedStyle(div).paddingLeft + ' divDisplay=' + getComputedStyle(div).display
+        + ' lineW=' + line.offsetWidth
+        + ' ccdLineLeft=' + L(line)
+        + ' ccdLineRight=' + (line.getBoundingClientRect().right - br.left).toFixed(1),
+      '  guide: left=' + getComputedStyle(bubble.querySelector('.turn-batch-header'), '::before').left
+    ];
+    return lines.join('\n');
+  }
+  var probe = document.createElement('pre');
+  probe.id = 'PROBE';
+  probe.textContent = measure('bubbleLive', 'agent-live') + '\n' + measure('bubbleHist', 'turn-compact-open');
+  document.body.appendChild(probe);
+})();
+</script>
+</body>
+</html>

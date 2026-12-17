@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -84,6 +85,12 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		if err != nil {
 			return nil, nil, nil, newAPIErrorFromParamOverride(err)
 		}
+	}
+	// DeepSeek's stateless Responses rules belong to the upstream host, not to
+	// the channel type, so this runs whatever adaptor produced the body. The
+	// optional interface hook stays for adaptors with their own rules.
+	if jsonData, err = deepseek.FinalizeResponsesBody(info, jsonData); err != nil {
+		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
 	}
 	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
 		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)

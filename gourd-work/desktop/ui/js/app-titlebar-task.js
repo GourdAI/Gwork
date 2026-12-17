@@ -21,7 +21,7 @@
      用户明确要求标题栏不出现「新对话」字样，因此这里【没有任何占位回落文案】：
      宁可不显示，也不拿一个假名字顶在标题栏上。发第一条消息 → ensureChatInHistory
      以首句登记并经 updateHistoryUI 收敛到 render()，真名随即出现。
-   - 【覆盖视图开启 → hidden】技能/自动化/远控通道/使用统计/模型配置/记忆这六个
+   - 【覆盖视图开启 → hidden】技能/自动化/使用统计/模型配置/记忆这五个
      独立主视图只隐藏 #chatView、不清 activeSessionId（会话仍活着，切回即恢复），
      于是旧口径下标题栏会一直挂着「上一个任务」的名字——用户 2026-11-12 报的
      「切到上面的菜单，头部还有之前任务的标头」。主区已经整个换页，标题却还指着
@@ -37,9 +37,9 @@
    4) i18n:localeChanged（app-i18n.js 派发）——名称真源是 chatHistory.label（非 i18n），
       故该触发点是防御性的：文案口径若将来改回 i18n 派生，不重取就会留着旧语言的字样。
       保留成本为零（render 内部幂等，内容未变不写 DOM）。
-   5) 六个覆盖视图节点的 class 属性变化（MutationObserver）——openX/closeX 只改
-      视图 class、不派发任何事件，也没有共同汇聚点可挂（六个 open 函数分属六个文件，
-      逐个挂钩等于把标题栏逻辑撒进六个模块）；观察 class 是唯一单点收口。
+   5) 五个覆盖视图节点的 class 属性变化（MutationObserver）——openX/closeX 只改
+      视图 class、不派发任何事件，也没有共同汇聚点可挂（五个 open 函数分属五个文件，
+      逐个挂钩等于把标题栏逻辑撒进五个模块）；观察 class 是唯一单点收口。
       render 幂等（lastKey 哨兵），观察器空转成本为零。 */
 (function () {
     'use strict';
@@ -49,10 +49,10 @@
     if (!chip || !labelEl) return; // 骨架缺失静默降级（与 app-titlebar-actions.js 同纪律）
 
     /* 独立主视图（覆盖视图）节点 id：与 usage.html/skills.html/automation.html/
-       channel.html/model-settings.html/memory.html 六个片段的根节点逐字一致。
+       model-settings.html/memory.html 五个片段的根节点逐字一致。
        它们的 openX() 都会 $('#chatView').removeClass('active') 并给自己加 .active，
        但都不动 activeSessionId——标题栏必须自己识别这层覆盖。 */
-    var OVERLAY_VIEW_IDS = ['skillsView', 'automationView', 'channelView',
+    var OVERLAY_VIEW_IDS = ['skillsView', 'automationView',
         'usageView', 'modelSettingsView', 'memoryView'];
 
     var lastKey; // undefined=尚未首帧；幂等：内容无变化不写 DOM（updateHistoryUI 每帧 rAF 都会调进来）

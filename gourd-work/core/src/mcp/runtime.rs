@@ -644,6 +644,17 @@ async fn run_install(id: RuntimeId, recipe: &Recipe, mgr: &Arc<RuntimeInstaller>
 
 /// 依次尝试候选 URL，返回首个成功的 (字节, 实际 URL)。全部失败时把每个源的
 /// 错误都带上（用户网络到底堵在哪一段，一眼可见）。
+///
+/// # 慢源快速切换（2026-12-10 用户报障「卡在下载页面不动」的真因之一）
+///
+/// 旧实现给每个源 10 分钟总超时（600s），两个源最坏要等 20 分钟才报错。
+/// 用户看到的就是「一直卡在下载页面不动」。现在改为：
+/// - **连接超时** 15s（不变）；
+/// - **单源读超时** 120s（2 分钟没收到任何字节就判死，换下一个源）；
+/// - **单源总超时** 300s（5 分钟，大包慢网的合理上限）；
+/// - 两个源最坏 10 分钟，与外层 `NODE_RUNTIME_INSTALL_TIMEOUT_SECS` 对齐。
+///
+/// 进度回调 `on_progress` 在每个 chunk 到达时调用，让上层能实时看到字节前进。
 async fn download_first(
     urls: &[String],
     cap: usize,
@@ -652,12 +663,18 @@ async fn download_first(
     let client = reqwest::Client::builder()
         .user_agent(super::market_http::USER_AGENT)
         .connect_timeout(std::time::Duration::from_secs(15))
-        // 大包慢网：总超时给足 10 分钟（Node zip ~30MB）。
-        .timeout(std::time::Duration::from_secs(600))
+        // 单源总超时 5 分钟（Node zip ~30MB，正常网络 1-2 分钟；慢网 5 分钟
+        // 还没下完就判死换源，不让用户干等 10 分钟）。
+        .timeout(std::time::Duration::from_secs(300))
+        // 读超时：2 分钟没收到任何字节就断（防「连上了但服务端不吐数据」的
+        // 假死连接——旧实现这种连接会一直挂着直到 600s 总超时）。
+        .read_timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| format!("HTTP 客户端构建失败: {}", e))?;
     let mut errors: Vec<String> = Vec::new();
     for url in urls {
+        // 换源时把字节进度清零（否则上层看到「换了源反而进度倒退」的假象）。
+        on_progress(0, 0);
         match download_one(&client, url, cap, &mut on_progress).await {
             Ok(bytes) => return Ok((bytes, url.clone())),
             Err(e) => {

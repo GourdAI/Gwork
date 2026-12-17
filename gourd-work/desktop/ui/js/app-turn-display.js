@@ -318,11 +318,19 @@
        桩 DOM 无 offsetTop（undefined）→ 回落 rect.top（契约测试零布局兼容）。 */
     function memberMetrics(el) {
         var r = el.getBoundingClientRect();
-        if (typeof el._winMt !== 'number') {
+        if (typeof el._winMt !== 'number' || typeof el._winMb !== 'number'
+                || el._winMt < 0 || el._winMb < 0) {
+            /* 【污染兜底 · 2026-12-08 真机实测】样式表给成员的 margin 基值恒 ≥ 0，
+               读到负值只可能是上一轮自己写上去的补偿被当成了基值（缓存污染）。
+               实测污染时末成员 _winMb=-426.09 而非基值 8px，下一轮补偿翻倍
+               （写成 -860.18px）⇒ 成员整体溢出窗外。根上兜底：不依赖任何调用方
+               纪律，读到负值即重读 computed；重读仍负 → 回落 0。 */
             var view = el.ownerDocument && el.ownerDocument.defaultView;
             var st = (view && view.getComputedStyle) ? view.getComputedStyle(el) : null;
-            el._winMt = st ? parseFloat(st.marginTop) || 0 : 0;
-            el._winMb = st ? parseFloat(st.marginBottom) || 0 : 0;
+            var mt = st ? parseFloat(st.marginTop) : NaN;
+            var mb = st ? parseFloat(st.marginBottom) : NaN;
+            el._winMt = (mt >= 0) ? mt : 0;
+            el._winMb = (mb >= 0) ? mb : 0;
         }
         /* offsetTop 相对 offsetParent（最近 positioned 祖先）的 padding 边。
            同一批成员都是宿主容器直接子级、自身 static ⇒ 共享同一 offsetParent，
@@ -505,17 +513,21 @@
             }
             return typeof el.offsetHeight === 'number' ? el.offsetHeight : 0;
         };
-        if (typeof first._winMt !== 'number' || typeof first._winMb !== 'number') {
+        if (typeof first._winMt !== 'number' || typeof first._winMb !== 'number'
+                || first._winMt < 0 || first._winMb < 0) {
             var view = first.ownerDocument && first.ownerDocument.defaultView;
             var st = (view && view.getComputedStyle) ? view.getComputedStyle(first) : null;
-            first._winMt = st ? parseFloat(st.marginTop) || 0 : 0;
-            first._winMb = st ? parseFloat(st.marginBottom) || 0 : 0;
+            var fmt = st ? parseFloat(st.marginTop) : NaN;
+            var fmb = st ? parseFloat(st.marginBottom) : NaN;
+            first._winMt = (fmt >= 0) ? fmt : 0;
+            first._winMb = (fmb >= 0) ? fmb : 0;
         }
         var mbLast = 0;
-        if (typeof last._winMb !== 'number') {
+        if (typeof last._winMb !== 'number' || last._winMb < 0) {
             var view2 = last.ownerDocument && last.ownerDocument.defaultView;
             var st2 = (view2 && view2.getComputedStyle) ? view2.getComputedStyle(last) : null;
-            last._winMb = st2 ? parseFloat(st2.marginBottom) || 0 : 0;
+            var lmb = st2 ? parseFloat(st2.marginBottom) : NaN;
+            last._winMb = (lmb >= 0) ? lmb : 0;
         }
         mbLast = last._winMb;
         /* 成员可能各自 offsetParent 不同（极少见，如成员内部含 positioned 包裹）：
@@ -584,9 +596,14 @@
                不该再压一次），末行 mb 写 mbLast - (overflow - mt0)。
                additive 桩无折叠，mt0 不吸收，保持原式。 */
             var comp = g.additive ? overflow : Math.max(0, overflow - metrics[0].mt);
-            var mb = isLast
-                ? (Math.round((m.mb - comp) * 100) / 100) + 'px'
-                : px(m.mb);
+            /* 【非末成员绝不写 inline margin · 2026-12-08 真机实测缺陷】
+               旧实现给每个非末成员写显式 margin-bottom = 基值（!important）。
+               真机实测：相邻兄弟 margin 本应折叠成 max(2,2)=2，写死后变成 2+2=4，
+               于是【量测态（清补偿后自然折叠）与绘制态（显式不折叠）是两套布局】：
+               metrics/clip/overflow 全按折叠口径算，像素按不折叠画 ⇒ 成员必然
+               「超出高度」（真机实测成员高度和 545.5 而 ov+232=674.1，偏差 -128.6px）。
+               只写末成员的补偿即可：其余成员的 margin 交还样式表，量测与绘制同纲。 */
+            var mb = isLast ? (Math.round((m.mb - comp) * 100) / 100) + 'px' : '';
             var cache = el._winPaint || (el._winPaint = {});
             if (cache.tf !== tf) { setStyle(el, 'transform', tf, false); cache.tf = tf; }
             if (cache.cp !== cp) { setStyle(el, 'clip-path', cp, false); cache.cp = cp; }
@@ -634,25 +651,15 @@
             if (!open) clearBatchGuide(header);
             return;
         }
-        /* 【运行中一律不建窗 · 2026-12-08 用户三次拍板】
-           用户原话：「为什么要建窗啊，默认不都是折叠起来的嘛，不用去考虑高度啊」「就真实的
-           和别的工具一样显示不行嘛？只不过思考是流式加内容的而已，现在搞得这么复杂」。
-           此前我按「单成员不建窗 / 多成员建窗」分档做过两轮真机实测，两轮都被判为负优化并
-           回退（单成员版 CLS 0.0079→0.0228 反而差 3 倍）。本轮按用户指令直接取最简形态：
-           running 态批次【完全平铺】——成员像任何普通工具卡一样按文档流自然堆叠，不量高度、
-           不写负 margin、不打 clip、不画自绘滚动条、不挂 ResizeObserver。
-           为什么这一档与前两档不同：前两档仍保留「已建窗则继续维护」的路径，实测往复正是
-           发生在【建窗态的每一次内容增长】里（清补偿→flush→重量→写补偿，末成员负 margin 与
-           scrollToBottom 置底互相打架）。整档拿掉后，运行期对 DOM 的几何写入恒为零，
-           往复在物理上无从产生。
-           closed（收口后 / 用户点开历史批次）仍建窗：内容不再增长，补偿稳定，限高才有意义，
-           用户拍板的「历史批次展开限高 + 内部滚动」形态不受影响。 */
-        if (header.getAttribute('data-batch-state') === 'running') {
-            if (header.classList && header.classList.contains('turn-batch-windowed')) {
-                teardownWindow(header, 'running-flat');
-            }
-            return;
-        }
+        /* 【运行中同样限高 · 2026-12-13 用户拍板恢复】
+           2026-12-08 曾按当时的口径把 running 态整档退出建窗（完全平铺），结果运行中批次
+           随工具/思考行不断堆高、整屏被过程行占满（用户截图「正在执行中」下十几行无任何
+           高度限制），而移动端一直是 232px scroll-view 限高 —— 双端形态不一致。
+           现恢复：running 与 closed 一视同仁走同一套限高窗（超 232px 才建窗、窗内滚动、
+           贴底跟随、上滑暂停）。当年促成回退的「思考超出高度 + 闪烁」真因并不在限高窗
+           本身，而是量测模型与真实布局脱节（见 paintWindow 的非末成员 margin 与
+           refreshWindow 的缓存失效修复）：非末成员写显式 margin-bottom 压死兄弟折叠、
+           补偿缓存未失效导致翻倍。本轮把这两处一并修掉，运行期几何写入才与量测同纲。 */
         /* 【隐藏会话不量测 · 2026-11-25 用户报障「切到别的任务再切回来，限高窗没了，
            过一会儿才恢复」】切走的会话容器 display:none（setActiveSession 只 hide 不卸 DOM），
            ticker 每秒仍会对全部 windowed 盖子调 refreshWindow —— 隐藏态量几何全是 0/折叠值，
@@ -704,6 +711,12 @@
         }
         for (var c2 = 0; c2 < visible.length; c2++) {
             if (toClear.indexOf(visible[c2]) >= 0) continue;
+            /* 【新成员入窗同样失效缓存 · 2026-12-08 真机实测缺陷】本分支只清 inline
+               margin 却不失效 _winMt/_winMb；若某成员曾被别的路径写过补偿（缓存里留着
+               负值），memberMetrics 会把那个负值当基值 ⇒ 补偿翻倍、成员整体溢出窗外。
+               与上面的 toClear 分支同口径：清 margin 必失效缓存。 */
+            visible[c2]._winMt = undefined;
+            visible[c2]._winMb = undefined;
             setStyle(visible[c2], 'margin-top', '', true);
             setStyle(visible[c2], 'margin-bottom', '', true);
             setStyle(visible[c2], 'transform', '', false);
@@ -1624,23 +1637,13 @@ function scrollbarTargetFor(bubble, ev) {
        应该在对应批次里面，而不是和正文同级」】.context-compacted-divider 已改判
        过程行（PROCESS_SELECTOR）：随批次折叠、随整轮 Compact 收起，展开后在
        过程区原时序位置露出（它标的「压缩前/后」分界只在展开态有意义；折叠态
-       孤零零浮在盖子与正文之间正是本次报障形态）。
-        【后台任务面板 · 按状态归类 · 2026-12-03 用户报障 + codereview 纠偏】「现在任务卡片也随正文
-        展示，和产物卡片一样了，这个不对吧」。此前它在白名单里 → 永远钉在最终正文下方。
-        面板不带 .bg-all-done（仍有 running 行）时是「有什么在后台跑 / 可终止」的实时状态：
-        内核 bg_gate 允许模型「如实交代后结束」、ask_user 挂起 done 不杀任务，轮结束后完全可能
-        还在跑——此时它必须常驻（否则被折叠隐藏 = 失去唯一终止入口，且 post-run 迟到建行帧会
-        进隐藏面板）。全终态（.bg-all-done）才是过程证据：不在白名单、不在 PROCESS_SELECTOR，
-        不在下方显式归入 process 就会落到「未知块」兜底 → keep + tail → 重排到正文之后常驻。 */
+       孤零零浮在盖子与正文之间正是本次报障形态）。 */
     var KEEP_VISIBLE_SELECTOR = '.err-bubble, .chunk-error, .hitl-card, .question-card, '
         + '.system-notice-bubble, .msg-run-changes-card, .fch-host';
-    /* 仍有后台任务在跑的面板（app-bg-tasks.js paintHead 挂 .bg-all-done 表示全部终态）。 */
-    var BG_PANEL_LIVE_SELECTOR = '.bg-task-panel:not(.bg-all-done)';
-    /* 判定用 classList 而不是 matches(BG_PANEL_LIVE_SELECTOR)：语义等价，但不依赖选择器引擎
-       对 :not() 的支持（Node 契约测试的假 DOM 只认单 class 选择器）。 */
-    function isLiveBgPanel(el) {
-        return !!(el && el.classList && el.classList.contains('bg-task-panel') && !el.classList.contains('bg-all-done'));
-    }
+    /* 【后台任务面板已整体迁右栏 · 2026-12-08 用户拍板】气泡内不再产生 .bg-task-panel，
+       本分类器也随之删掉「live 面板常驻 / 全终态面板归过程」两条分支（见
+       test/bg-tasks-panel.test.js 的 F1、test/turn-compact.test.js 的右栏迁移契约）。
+       遗留脏 DOM 落到下面「未知块」兜底，不会再被强行常驻到正文之后。 */
 
     /* 【底部元信息】轮结束后的耗时徽标 / 时间 / 操作栏：必须常驻可见，且排在最终正文之后。 */
     var FOOTER_SELECTOR = '.msg-meta-row, .msg-actions, .msg-time, .msg-trace';
@@ -1750,10 +1753,6 @@ function scrollbarTargetFor(bubble, ev) {
             if (el.classList && el.classList.contains('turn-compact-toggle')) return true;
             if (el.matches && el.matches(FOOTER_SELECTOR)) return true;
             if (el.matches && el.matches(KEEP_VISIBLE_SELECTOR)) return true;
-            /* 【后台任务面板 · 仍在跑】有 running 行的面板常驻（keep + tail，排到 final 之后，
-               与页脚同侧）：它是实时状态 + 唯一终止入口，折叠隐藏 = 用户无法终止任务。
-               全终态面板不带此选择器，落入 process 随整轮折叠。 */
-            if (isLiveBgPanel(el)) return true;
             /* 【交互卡边界】待审批 HITL 卡 / 问答记录：等用户拍板 / 用户已拍板的证据，
                与智能体卡同级的不动点 —— 永不进 process（否则被折叠隐藏 + 重排搬离原位，
                用户 2026-11 报「只要展示这两个页面就错乱」的直接成因之一）。 */
@@ -1799,11 +1798,6 @@ function scrollbarTargetFor(bubble, ev) {
             /* 【最终态折叠】final 之后的智能体卡同样是过程证据，归入 process
                （未结束态它已在上面 isAlwaysVisible 命中，走不到这里）。 */
             if (agentFolds && el.matches && el.matches(AGENT_SELECTOR)) { process.push(el); continue; }
-            /* 【后台任务面板 · 2026-12-03】全终态面板是过程证据：不在 KEEP_VISIBLE 白名单，也不在
-               PROCESS_SELECTOR（它不进轮内批次）；不在此显式归入 process 就会落到下方「未知块」
-               兜底 → keep + tail → 重排到正文之后常驻，正是「任务卡片随正文展示」的报障形态。
-               仍有 running 行的面板已在 isAlwaysVisible（BG_PANEL_LIVE_SELECTOR）命中，走不到这里。 */
-            if (el.classList && el.classList.contains('bg-task-panel')) { process.push(el); continue; }
             keep.push(el);
             tail.push(el);
         }
@@ -2285,8 +2279,6 @@ function scrollbarTargetFor(bubble, ev) {
             if (n.classList.contains('fch-host') || n.classList.contains('msg-run-changes-card')) continue;
             if (n.matches && n.matches(FOOTER_SELECTOR)) continue;
             if (n.matches && n.matches(KEEP_VISIBLE_SELECTOR)) continue;
-            /* 仍在跑的后台面板是常驻块（classifyChildren 归 keep + tail），不算「未收编」。 */
-            if (isLiveBgPanel(n)) continue;
             if (isInteractiveCard(n)) continue;
             if (n.matches && n.matches(AGENT_SELECTOR) && hasInteractiveCardInside(n)) continue;
             /* 空正文壳是流式指针（rAF 尚未落盘），不算迟到内容：给它标 process
@@ -2418,26 +2410,39 @@ function scrollbarTargetFor(bubble, ev) {
         setInterval(function () {
             var hs = document.querySelectorAll('.turn-batch-header[data-batch-state="running"]');
             for (var i = 0; i < hs.length; i++) {
-                /* 【running 态整档不建窗 · 2026-12-08 用户三次拍板】见 refreshWindow 的
-                   running-flat 分支：运行中批次完全平铺，成员按文档流自然堆叠。
-                   ticker 对 running 盖子【只刷文案、零几何读写】——既不评估平铺探针
-                   （windowFitsLive 会读 offsetTop 强制同步布局），也不做建窗差分。
-                   这条是「每秒盲刷 reflow」问题的彻底解：运行期不碰任何布局属性。 */
                 setLabel(hs[i], windowTranslate());
+                /* 运行窗随内容长高：思考/工具正文流式增长不触发 noteProcessInsert
+                   （同一节点内追加），只有周期重量才能把新高度算进 overflow。
+                   贴底跟随/上滑暂停语义由 refreshWindow 内部维护。
+                   【盲刷 → 差分变化驱动 · 2026-11-25】旧实现每秒无条件 refreshWindow：
+                   清光全部补偿再重量，即使几何一像素未变。paintWindow 写放大已抑制
+                   （值未变跳过写入），真正没抑制的是【清补偿 → flush → 重量】这段
+                   读写链本身：每秒一次强制同步 reflow。改为 windowExtentLive
+                   差分实测：批次总高漂移超 0.5px 才真刷（流式增长场景天然满足，
+                   静态历史批零成本跳过）。
+                   【running 同样限高 · 2026-12-13 用户拍板恢复】running 与 closed
+                   一视同仁：平铺态走零样式写入的探针 windowFitsLive（超窗才建窗），
+                   已建窗走差分维护。未超窗时对 DOM 零改动，不复活「每秒盲刷 reflow」。 */
+                if (hs[i].classList && !hs[i].classList.contains('turn-batch-windowed')
+                        && hs[i].getAttribute('data-batch-open') === 'true'
+                        && !windowFitsLive(hs[i])) {
+                    refreshWindow(hs[i], true);
+                }
+                if (hs[i].classList && hs[i].classList.contains('turn-batch-windowed')) {
+                    var d = windowExtentLive(hs[i]);
+                    if (d === null || Math.abs(d) > 0.5) refreshWindow(hs[i], true);
+                }
             }
             /* 历史（closed）展开窗周期重量：用户点开窗内工具卡/思考卡看结果（+320px 卡体）
                不经过任何批次入口，metrics/overflow 一次定格 → 展开内容被裁/后续内容重叠且
-               永不自愈。follow=false：历史回顾不强制贴底，只更新几何。
-               【running 已整档退出本循环】——running 态不建窗，见 refreshWindow 的
-               running-flat 分支与上方 ticker 首循环的说明。 */
+               永不自愈。follow=false：历史回顾不强制贴底，只更新几何。同上差分降频。 */
             var cs = document.querySelectorAll('.turn-batch-header.turn-batch-windowed[data-batch-state="closed"]');
             for (var j = 0; j < cs.length; j++) {
                 var dc = windowExtentLive(cs[j]);
                 if (dc === null || Math.abs(dc) > 0.5) refreshWindow(cs[j], false);
             }
-            /* 平铺态 closed 盖子（用户点开历史批次、当时不超窗）：探针超窗即建窗。
-               仅 closed —— running 态一律不建窗，故选择器显式排除，避免每 tick 对
-               运行中盖子读 offsetTop（强制同步布局）。 */
+            /* 平铺态 open 盖子（含 closed：用户点开历史批次当时不超窗、此后异步长高）：
+               同上探针，超窗即建窗。【无条件评估】曾建窗与否一律平等。 */
             var fs = document.querySelectorAll('.turn-batch-header:not(.turn-batch-windowed)[data-batch-open="true"][data-batch-state="closed"]');
             for (var k = 0; k < fs.length; k++) {
                 if (!windowFitsLive(fs[k])) refreshWindow(fs[k], false);
@@ -2491,8 +2496,6 @@ windowFitsLive: windowFitsLive,   /* 平铺态限高探针（契约测试用） 
         /* Part 2 整轮折叠（原 GourdTurnCompact 出口面，键名不变） */
         PROCESS_SELECTOR: PROCESS_SELECTOR,
         KEEP_VISIBLE_SELECTOR: KEEP_VISIBLE_SELECTOR,
-        BG_PANEL_LIVE_SELECTOR: BG_PANEL_LIVE_SELECTOR,
-        isLiveBgPanel: isLiveBgPanel,
         classifyChildren: classifyChildren,
         buildSummary: buildSummary,
         summaryText: summaryText,

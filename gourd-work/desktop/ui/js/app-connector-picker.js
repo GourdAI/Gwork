@@ -2,18 +2,25 @@
    对话内连接器选择器（WorkBuddy 式，2026-11 用户拍板「默认不启用」）。
 
    语义（关键，勿改）：
-   - 选择随会话走：勾选哪些连接器，本会话的模型才能看到/调用它们的工具。
-     不选 = 本会话没有任何连接器工具（新会话默认干净起步）。
-   - 内核门控在 ToolGate::mcp_servers（可见 + 执行双端），本模块只负责
-     选择 UI 与持久化；CLI/ACP/循环任务不经此选择器，保持全部已启用连接器。
+   - 选择随会话走：勾选哪些连接器，本会话的模型才能看到/调用它们的能力。
+     不选 = 本会话没有任何连接器（新会话默认干净起步）。
+   - 【两种形态同一逻辑，2026-12 用户拍板】MCP 与厂商 CLI 连接器在同一个列表里、
+     同一个勾选交互、同一个持久化数组里，**只有勾了才生效**：
+     · MCP 的能力是工具，由 ToolGate::mcp_servers 在可见 + 执行双端门控；
+     · CLI 的能力是内核发布的 SKILL.md，由内核在技能注入与 `skillread`
+       两处按同一个会话选择过滤（`ToolContext::skill_registry`，2026-12 工具
+       收敛后 `skillrefresh` / `skillsearch` 已移除，原「四处」只剩这两处）。
+     此前 CLI 被渲染成只读行并标「全局生效」（技能全局注入、不经会话门控），
+     与该语义直接冲突：不勾选的会话模型照样能调企微/钉钉/飞书。本轮已修掉。
+   - CLI 勾选值必须用内核下发的 `pick_key`（`cli:<id>`），绝不能用裸 id：
+     它与 MCP 服务器名共用同一个数组，裸 id 会让恰好同名（如 `wecom`）的 MCP
+     服务器连带开启对应连接器。老内核不发 `pick_key` 时该条目不渲染。
    - 列表只列「已启用」的连接器（设置里关掉的不出现在这里）。
-   - 【CLI 连接器不在此选择器】CLI 连接器授权后以 SKILL.md 形式供模型调用，不落
-     settings.json，故 /web/settings/mcp/servers 永不返回它们；只装了 CLI 连接器的
-     用户在此看到空态是正常的，空态文案必须点明「MCP」限定，不得让人误以为
-     刚授权的 CLI 连接器没生效。
+   - CLI/ACP/循环任务不经此选择器，保持全部已启用连接器。
 
    对接接口：
    - GET  /web/settings/mcp/servers        → 已安装连接器（name/displayName/iconUrl/enabled）
+   - GET  /web/settings/mcp/cli/list       → CLI 连接器（authorized/enabled/logo_url/pick_key）
    - POST /web/chat/mcp/select             表单 { sessionId, servers: JSON数组 } → 持久化
    - GET  /web/chat/models?sessionId=      data.mcpServers 回显（null=从未选过=无）
 
@@ -26,6 +33,7 @@
     'use strict';
 
     var SERVERS_URL = '/web/settings/mcp/servers';
+    var CLI_LIST_URL = '/web/settings/mcp/cli/list';
     var SELECT_URL = '/web/chat/mcp/select';
 
     // 当前会话生效选择（内存真源；null = 从未选过，语义同空数组）
@@ -35,6 +43,10 @@
     var sessionPickMap = {};
     // 已启用连接器清单缓存（打开下拉时刷新；安装/开关后下次打开自然更新）
     var serverList = null;
+    // 已授权的 CLI 形态连接器（企微/钉钉/飞书…）。它们**不落 settings.json**，
+    // 永远不在 serverList 里，但用户装了就得看得见 —— 2026-12-12 报障「连接器装了，
+    // 创建任务时却选不到」的真因就是这里只有 MCP 一路。
+    var cliList = [];
 
     function t(key) {
         if (window.GourdI18n && typeof window.GourdI18n.t === 'function') return window.GourdI18n.t(key);
@@ -104,54 +116,78 @@
         var name = item.name || '';
         var displayName = item.displayName || name;
         var picked = isPicked(name);
-        return '<button type="button" class="conn-pick-option' + (picked ? ' picked' : '') + '" data-name="' + escAttr(name) + '">'
+        return '<button type="button" role="option" aria-selected="' + (picked ? 'true' : 'false') + '" class="conn-pick-option' + (picked ? ' picked' : '') + '" data-name="' + escAttr(name) + '">'
             + iconHtml(item)
             + '<span class="conn-pick-name" title="' + escAttr(displayName) + '">' + esc(displayName) + '</span>'
             + '<svg class="conn-pick-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>'
             + '</button>';
     }
 
-    function renderDropdown() {
-        var html = '';
-        var list = (serverList || []).filter(function (it) { return it && it.enabled !== false; });
-        if (!list.length) {
-            // 【空态文案】只装 CLI 连接器的用户在这里看到「暂无已启用的连接器」会被误导：
-            // CLI 连接器授权后以 SKILL.md 形式供模型调用，不落 settings.json，因此
-            // /web/settings/mcp/servers 永远不会返回它们 —— 它们本来就不在这个选择器里，
-            // 与「没装 / 没启用」是两回事。文案必须点明「MCP」限定，避免用户以为
-            // 刚授权的 CLI 连接器没生效。
-            //
-            // 【为什么不能直接用 app.conn_pick_empty】该键各语言包当前值就是那句会误导人的
-            // 「暂无已启用的连接器 / No enabled connectors」（本任务禁改 locales/*.json），
-            // 原样取用等于没修。因此：主文案改用下面这句带「MCP」限定的硬编码兵底；
-            // i18n 键仍然取一次，仅当它已按新语义维护（即值里含 MCP 字样，主代理后续
-            // 改语言包时会命中）才用它覆盖兵底——这样既立刻修好当前行为，
-            // 又不会在语言包更新后把这句硬编码永远钉死。
-            var i18nEmpty = t('app.conn_pick_empty');
-            var emptyText = '暂无已启用的 MCP 连接器';
-            if (i18nEmpty && i18nEmpty !== 'app.conn_pick_empty' && /MCP/i.test(i18nEmpty)) {
-                emptyText = i18nEmpty;
-            }
-            html = '<div class="conn-pick-empty">' + esc(emptyText) + '</div>';
-        } else {
-            for (var i = 0; i < list.length; i++) html += optionHtml(list[i]);
+    /* CLI 形态连接器行：**与 MCP 完全同款的可勾选项**。
+     *
+     * 2026-12 用户拍板「连接器逻辑都是一致的，只有选择使用连接器后才会生效」：
+     * 此前这里把 CLI 渲染成只读行并标「全局生效」，与该语义直接冲突——不勾选
+     * 的会话模型照样能调企微/钉钉/飞书的 CLI。现在它们和 MCP 走同一条勾选与
+     * 持久化链路，由内核在技能注入 + skillread/refresh/search 四处按会话选择过滤。
+     *
+     * ⚠ `data-name` 必须是内核下发的 `pick_key`（`cli:<id>`），**绝不能**用裸 id：
+     * 勾选值与 MCP 服务器名共用同一个数组，裸 id 会让一个恰好叫 `wecom` 的 MCP
+     * 服务器连带开启企微连接器。内核不发 `pick_key`（老内核）时该条目不渲染——
+     * 宁可少一行，也不能提交一个内核不认的值。 */
+    function cliOptionHtml(item) {
+        var key = item.pick_key || '';
+        if (!key) return '';
+        var displayName = item.chinese_name || item.name || item.id || '';
+        // enabled=false = 用户在技能页·连接器里关掉了它（授权与凭据仍在）。它与
+        // MCP 的「已停用」同义：不在这里出现，用户重新打开即可再见。
+        if (item.enabled === false) return '';
+        return optionHtml({
+            name: key,
+            displayName: displayName,
+            iconUrl: item.logo_url
+        });
+    }
+
+    function renderOptions(query) {
+        query = String(query || '').trim().toLowerCase();
+        var servers = (serverList || []).filter(function (it) { return it && it.enabled !== false; });
+        var clis = cliList.filter(function (it) { return it && it.authorized && it.enabled !== false && it.pick_key; });
+        function matches(name, display, description) {
+            return !query || [name, display, description || ''].some(function (value) {
+                return String(value || '').toLowerCase().indexOf(query) >= 0;
+            });
         }
-        // 管理入口：跳技能页·连接器 tab（安装/开关都在那里）
-        html += '<div class="conn-pick-sep"></div>'
-            + '<button type="button" class="conn-pick-manage">'
-            + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>'
-            + '<span>' + esc(t('app.conn_pick_manage')) + '</span></button>';
-        $('#welcomeConnDropdown, #chatConnDropdown').html(html);
+        var filteredServers = servers.filter(function (it) { return matches(it.name, it.displayName || it.name, it.description); });
+        var filteredClis = clis.filter(function (it) { return matches(it.pick_key, it.chinese_name || it.name || it.id, it.description); });
+        if (!filteredServers.length && !filteredClis.length) {
+            var key = query ? 'settings.mcp.market.empty' : 'app.conn_pick_empty';
+            var text = t(key);
+            if (!text || text === key) text = query ? '未找到连接器' : '暂无已启用的连接器';
+            return '<div class="conn-pick-empty">' + esc(text) + '</div>';
+        }
+        var html = '';
+        for (var i = 0; i < filteredServers.length; i++) html += optionHtml(filteredServers[i]);
+        for (var j = 0; j < filteredClis.length; j++) html += cliOptionHtml(filteredClis[j]);
+        return html;
+    }
+
+    function renderDropdown() {
+        $('#welcomeConnectorList, #chatConnectorList').each(function () {
+            var $list = $(this);
+            var query = $list.closest('.plus-submenu').find('.plus-submenu-search-input').val() || '';
+            $list.html(renderOptions(query));
+        });
+        // 兼容旧宿主页；chat.html 不再渲染重复选择器。
+        if (typeof window.repositionPlusSubmenus === 'function') window.repositionPlusSubmenus();
     }
 
     function renderLabel() {
         var n = currentPicked.length;
-        $('.conn-selector').each(function () {
-            var $sel = $(this);
-            $sel.toggleClass('has-picked', n > 0);
-            var $label = $sel.find('.conn-label');
+        $('.plus-submenu-trigger[data-submenu$="ConnectorPanel"]').each(function () {
+            var $trigger = $(this);
+            var $label = $trigger.children('span').first();
+            $trigger.toggleClass('has-picked', n > 0);
             if (n > 0) {
-                // 有选择：显示「连接器 · N」（数字动态，无静态 i18n 键）
                 $label.removeAttr('data-i18n').text(t('app.conn_pick_label') + ' · ' + n);
             } else {
                 $label.attr('data-i18n', 'app.conn_pick_label').text(t('app.conn_pick_label'));
@@ -165,7 +201,6 @@
     }
 
     /* ===== 选择与持久化 ===== */
-
     function persist(session, picked) {
         if (!session) return;
         $.ajax({
@@ -234,37 +269,93 @@
 
     /* ===== 列表加载 ===== */
 
+    /* CLI 形态连接器清单：与 MCP 清单**分两路独立拉取**（它们不落 settings.json，
+     * 永远不在 serverList 里）。它失败绝不能连带 MCP 列表不渲染（否则一个端点抖动
+     * 整个下拉空白）；老内核没有该端点时静默按「无 CLI」处理。
+     * 它的勾选值（`pick_key`）与 MCP 服务器名进同一个 currentPicked 数组，由内核统一
+     * 解释——前端不区分形态，只提交选择。 */
+    function loadCliServers() {
+        return $.get(apiUrl(CLI_LIST_URL), function (resp) {
+            cliList = (resp && resp.code === 200 && resp.data && Array.isArray(resp.data.connectors))
+                ? resp.data.connectors : [];
+        }).fail(function () {
+            cliList = [];
+        });
+    }
+
     function loadServers(cb) {
+        // 两路并行，渲染以**都回来**为准（否则会先画一次缺 CLI 的中间态再闪一下）。
+        var cliDone = loadCliServers();
         $.get(apiUrl(SERVERS_URL), function (resp) {
             serverList = (resp && resp.code === 200 && Array.isArray(resp.data)) ? resp.data : [];
-            // 选择项与清单对齐：连接器被删除/停用后，label 的「· N」不得虚计，
-            // 否则用户以为它还生效（实际内核已无此服务器）。仅修剪显示与内存，
-            // 持久化留给下一次用户操作——打开下拉这种读动作不产生写副作用。
-            // 清单为空（未装任何连接器/请求竞态）时不修剪，避免误清空。
-            if (serverList.length) {
-                var enabled = {};
+            cliDone.always(function () {
+                // 选择项与清单对齐：连接器被删除/停用后，label 的「· N」不得虚计，
+                // 否则用户以为它还生效（实际内核已无此服务器）。仅修剪显示与内存，
+                // 持久化留给下一次用户操作——打开下拉这种读动作不产生写副作用。
+                //
+                // ⚠ 存活集合必须是**两路清单的并集**：CLI 的勾选值（`cli:<id>`）
+                // 永远不在 settings.json 的 MCP 清单里，若只按 MCP 清单修剪，用户
+                // 一打开下拉勾选就被清空，label 的数字也随之消失。
+                // 两路都空（请求竞态/一个都没装）时不修剪，避免误清空。
+                var alive = {};
                 for (var i = 0; i < serverList.length; i++) {
                     var it = serverList[i];
-                    if (it && it.name && it.enabled !== false) enabled[it.name] = true;
+                    if (it && it.name && it.enabled !== false) alive[it.name] = true;
                 }
-                var pruned = currentPicked.filter(function (n) { return enabled[n]; });
-                if (pruned.length !== currentPicked.length) {
-                    currentPicked = pruned;
-                    if (currentSession) sessionPickMap[currentSession] = currentPicked.slice();
+                for (var j = 0; j < cliList.length; j++) {
+                    var c = cliList[j];
+                    if (c && c.authorized && c.enabled !== false && c.pick_key) alive[c.pick_key] = true;
                 }
-            }
-            render();
-            if (cb) cb();
+                if (serverList.length || cliList.length) {
+                    var pruned = currentPicked.filter(function (n) { return alive[n]; });
+                    if (pruned.length !== currentPicked.length) {
+                        currentPicked = pruned;
+                        if (currentSession) sessionPickMap[currentSession] = currentPicked.slice();
+                    }
+                }
+                render();
+                if (cb) cb();
+            });
         }).fail(function () {
             serverList = [];
-            render();
-            if (cb) cb();
+            cliDone.always(function () {
+                render();
+                if (cb) cb();
+            });
         });
     }
 
     /* ===== DOM 绑定 ===== */
 
     function bindUI() {
+        $(document).on('plus:submenu-open', function (e, panelId) {
+            if (panelId !== 'welcomeConnectorPanel' && panelId !== 'chatConnectorPanel') return;
+            render();
+            loadServers(); // 每次打开连接器面板刷新可用列表
+        });
+        $(document).on('input', '.plus-submenu-connectors .plus-submenu-search-input', function () {
+            var $list = $(this).closest('.plus-submenu').find('.conn-submenu-list');
+            $list.html(renderOptions($(this).val()));
+            if (typeof window.repositionPlusSubmenus === 'function') window.repositionPlusSubmenus();
+        });
+        $(document).on('keydown', '.plus-submenu-connectors .plus-submenu-search-input', function (e) {
+            if (e.key === 'ArrowDown' || e.key === 'Enter') {
+                e.preventDefault();
+                var $option = $(this).closest('.plus-submenu').find('.conn-pick-option').first();
+                if ($option.length) {
+                    if (e.key === 'Enter') $option.trigger('click');
+                    else $option.trigger('focus');
+                }
+            }
+        });
+        $(document).on('keydown', '.plus-submenu-connectors .conn-pick-option', function (e) {
+            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+            e.preventDefault();
+            var $items = $(this).closest('.conn-submenu-list').find('.conn-pick-option');
+            var index = $items.index(this) + (e.key === 'ArrowDown' ? 1 : -1);
+            if (index < 0) $(this).closest('.plus-submenu').find('.plus-submenu-search-input').trigger('focus');
+            else $items.eq(Math.min(index, $items.length - 1)).trigger('focus');
+        });
         $('.conn-selector').each(function () {
             var el = this;
             var $sel = $(el);
@@ -273,7 +364,6 @@
                 var opening = !$sel.hasClass('open');
                 $('.conn-selector').not(el).removeClass('open');
                 $('.access-selector').removeClass('open');
-                $('.plus-menu-wrap').removeClass('open');
                 if (opening && typeof window.closeAllToolbarPanels === 'function') window.closeAllToolbarPanels();
                 if (opening) {
                     render();
@@ -283,13 +373,22 @@
             });
         });
 
-        // 选项勾选（委托，重建后依然有效）；下拉保持打开支持连续多选
+        // 面板选项与旧选择器共用 DOM delegate、toggle、session persistence 和 pick_key。
         $(document).on('click', '.conn-pick-option', function (e) {
             e.stopPropagation();
-            toggle($(this).attr('data-name'));
+            var $option = $(this);
+            var name = $option.attr('data-name');
+            var fromSubmenu = $option.closest('.plus-submenu-connectors').length > 0;
+            toggle(name);
+            if (fromSubmenu) {
+                var $list = $option.closest('.conn-submenu-list');
+                $list.find('.conn-pick-option').filter(function () {
+                    return $(this).attr('data-name') === name;
+                }).trigger('focus');
+            }
         });
 
-        // 管理入口：跳技能页·连接器（已安装视图）
+        // 旧选择器保留时的兼容管理入口；当前界面由 + 面板 footer 接管。
         $(document).on('click', '.conn-pick-manage', function (e) {
             e.stopPropagation();
             $('.conn-selector').removeClass('open');

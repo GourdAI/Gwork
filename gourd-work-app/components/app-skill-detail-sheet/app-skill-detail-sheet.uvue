@@ -1,0 +1,375 @@
+<template>
+	<!-- 技能详情弹层（发现页 → 技能市场卡片点击）。
+	     【为什么需要它】市场卡片只显示 summary 一行，装之前用户看不到正文（SKILL.md
+	     的描述）、标签、版本与作者 —— 桌面端点卡片直接开详情弹窗，移动端此前点了没反应。 -->
+	<app-sheet :visible="visible" :title="sheetTitle" :inline-close="true" :hide-grabber="true" :tall="true"
+		@close="emit('close')">
+		<view class="skdet">
+			<!-- 头部：图标 + 名称 + 作者 -->
+			<view class="skdet__head">
+				<view class="skdet__logo">
+					<rice-image v-if="detail.iconUrl.length > 0" :src="detail.iconUrl" width="52px" height="52px"
+						:radius="14" :show-error="true" error-icon="app" icon-size="24px"></rice-image>
+					<text v-else class="skdet__logo-letter">{{ firstLetter(detail.displayName) }}</text>
+				</view>
+				<view class="skdet__head-texts">
+					<text class="skdet__name" max-lines="2">{{ detail.displayName }}</text>
+					<text v-if="detail.ownerHandle.length > 0" class="skdet__owner">{{ detail.ownerHandle }}</text>
+				</view>
+			</view>
+
+			<!-- 元信息：下载 / 星标 / 版本 -->
+			<view v-if="detail.installs > 0 || detail.stars > 0 || detail.version.length > 0" class="skdet__meta">
+				<view v-if="detail.installs > 0" class="skdet__meta-item">
+					<rice-icon name="download" size="12px" color="var(--color-text-tertiary)"></rice-icon>
+					<text class="skdet__meta-text">{{ compactNum(detail.installs) }}</text>
+				</view>
+				<view v-if="detail.stars > 0" class="skdet__meta-item">
+					<rice-icon name="star" size="12px" color="var(--color-text-tertiary)"></rice-icon>
+					<text class="skdet__meta-text">{{ compactNum(detail.stars) }}</text>
+				</view>
+				<text v-if="detail.version.length > 0" class="skdet__meta-text">v{{ detail.version }}</text>
+			</view>
+
+			<!-- 标签 -->
+			<view v-if="detail.tags.length > 0" class="skdet__tags">
+				<text v-for="tag in detail.tags" :key="'tag-' + tag" class="skdet__tag">{{ tag }}</text>
+			</view>
+
+			<!-- 简介（详情的 summary 或降级的卡片 summary） -->
+			<text v-if="intro.length > 0" class="skdet__intro">{{ intro }}</text>
+
+			<!-- 正文（markdown） -->
+			<view v-if="loading" class="skdet__loading">
+				<view class="skdet__loading-spin"></view>
+			</view>
+			<view v-else-if="loadError.length > 0" class="skdet__error">
+				<text class="skdet__error-text">{{ loadError }}</text>
+				<text class="skdet__error-retry" @click="onReload">{{ t('discover.retry') }}</text>
+			</view>
+			<app-md-text v-else-if="body.length > 0" :text="body" :complete="true"></app-md-text>
+		</view>
+
+		<template #footer>
+			<view class="skdet__footer">
+				<view class="skdet__btn skdet__btn--ghost" @click="emit('close')">
+					<text class="skdet__btn-text">{{ t('conv.cancel') }}</text>
+				</view>
+				<view v-if="installed" class="skdet__btn skdet__btn--done">
+					<text class="skdet__btn-text skdet__btn-text--done">{{ t('discover.installedBadge') }}</text>
+				</view>
+				<view v-else class="skdet__btn skdet__btn--solid" :class="busy ? 'skdet__btn--busy' : ''"
+					@click="onInstall">
+					<text class="skdet__btn-text skdet__btn-text--solid">{{ busy ? t('discover.installing') : t('discover.install') }}</text>
+				</view>
+			</view>
+		</template>
+	</app-sheet>
+</template>
+
+<script setup lang="ts">
+	import { computed, ref, watch } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { i18n } from '@/locale/i18n.ts'
+	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
+	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
+	import { errorToMessage } from '@/utils/tools.ts'
+	import { fetchSkillDetail, installSkill } from '@/utils/gwork-discover.ts'
+	import type { SkillDetail } from '@/utils/gwork-discover.ts'
+
+	defineOptions({
+		name: 'app-skill-detail-sheet',
+		styleIsolation: 'app-and-page'
+	})
+
+	const props = defineProps<{
+		visible: boolean
+		/** 技能市场名（slug 在该市场内唯一，跨市场会撞名） */
+		market: string
+		slug: string
+		/** 卡片上已有的展示名（详情未到达时先占位，避免标题闪空） */
+		fallbackName: string
+		/** 卡片上的 summary（详情 summary 为空时兜底） */
+		fallbackSummary: string
+		/** 卡片上的图标（详情 iconUrl 为空时兜底） */
+		fallbackIcon: string
+		/** 是否已安装（列表页的 isInstalled 判定，详情装完后由页面回传） */
+		installed: boolean
+	}>()
+
+	const emit = defineEmits<{
+		(e: 'close'): void
+		/** 安装成功：页面重拉已安装清单（卡片徽标随之变「已安装」） */
+		(e: 'installed', slug: string): void
+	}>()
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	function emptyDetail(): SkillDetail {
+		const out: SkillDetail = {
+			slug: '',
+			displayName: '',
+			summary: '',
+			description: '',
+			ownerHandle: '',
+			installs: 0,
+			stars: 0,
+			iconUrl: '',
+			category: '',
+			version: '',
+			tags: []
+		}
+		return out
+	}
+
+	const detail: Ref<SkillDetail> = ref<SkillDetail>(emptyDetail())
+	const loading: Ref<boolean> = ref<boolean>(false)
+	const loadError: Ref<string> = ref<string>('')
+	const busy: Ref<boolean> = ref<boolean>(false)
+	/** 请求代次：弹层快速换技能时丢弃乱序旧响应 */
+	let generation: number = 0
+
+	const sheetTitle: ComputedRef<string> = computed<string>((): string => t('discover.skillDetail'))
+
+	const intro: ComputedRef<string> = computed<string>((): string => {
+		const d: string = detail.value.summary
+		return d.length > 0 ? d : props.fallbackSummary
+	})
+
+	/** 正文：详情 description（SKILL.md 正文），空串时不画空块 */
+	const body: ComputedRef<string> = computed<string>((): string => detail.value.description)
+
+	function firstLetter(text: string): string {
+		const trimmed: string = text.trim()
+		if (trimmed.length === 0) return '?'
+		return trimmed.substring(0, 1).toUpperCase()
+	}
+
+	function compactNum(n: number): string {
+		if (n >= 10000) return (Math.round(n / 1000) / 10).toString() + 'w'
+		if (n >= 1000) return (Math.round(n / 100) / 10).toString() + 'k'
+		return n.toString()
+	}
+
+	/** 拉详情：先用卡片上的字段占位，再把详情写回 */
+	async function load(): Promise<void> {
+		generation += 1
+		const generation0: number = generation
+		// 占位值：详情未到达/失败时界面也不空白
+		const seed: SkillDetail = emptyDetail()
+		seed.slug = props.slug
+		seed.displayName = props.fallbackName.length > 0 ? props.fallbackName : props.slug
+		seed.summary = props.fallbackSummary
+		seed.iconUrl = props.fallbackIcon
+		detail.value = seed
+		loadError.value = ''
+		if (props.slug.length === 0) return
+		loading.value = true
+		try {
+			const d: SkillDetail = await fetchSkillDetail(props.market, props.slug)
+			if (generation0 != generation) return
+			// 字段兜底：详情缺失的名字/图标退回卡片值
+			if (d.displayName.length === 0) d.displayName = seed.displayName
+			if (d.iconUrl.length === 0) d.iconUrl = seed.iconUrl
+			detail.value = d
+		} catch (err) {
+			if (generation0 != generation) return
+			loadError.value = errorToMessage(err as Error)
+		}
+		if (generation0 == generation) loading.value = false
+	}
+
+	function onReload(): void {
+		void load()
+	}
+
+	function onInstall(): void {
+		if (busy.value) return
+		busy.value = true
+		const slug: string = props.slug
+		installSkill(slug, props.market).then((): void => {
+			busy.value = false
+			emit('installed', slug)
+		}, (err: Error): void => {
+			busy.value = false
+			// 安装失败写在正文错误槽（项目纪律：无 toast，错误就地展示）
+			loadError.value = errorToMessage(err)
+		})
+	}
+
+	watch((): boolean => props.visible, (now: boolean, before: boolean): void => {
+		if (now && !before) {
+			void load()
+			return
+		}
+		if (!now && before) {
+			// 关闭：作废在途响应，避免下次打开闪旧内容
+			generation += 1
+			loading.value = false
+			busy.value = false
+		}
+	})
+</script>
+
+<style lang="scss">
+	.skdet {
+		&__head {
+			flex-direction: row;
+			align-items: center;
+		}
+
+		&__logo {
+			width: 52px;
+			height: 52px;
+			border-radius: 14px;
+			align-items: center;
+			justify-content: center;
+			background-color: var(--color-bg-card);
+		}
+
+		&__logo-letter {
+			font-size: 20px;
+			font-weight: 700;
+			color: var(--color-text-secondary);
+		}
+
+		&__head-texts {
+			flex: 1;
+			margin-left: 12px;
+		}
+
+		&__name {
+			font-size: 16px;
+			font-weight: 700;
+			color: var(--color-text);
+		}
+
+		&__owner {
+			margin-top: 3px;
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__meta {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 12px;
+		}
+
+		&__meta-item {
+			flex-direction: row;
+			align-items: center;
+			margin-right: 14px;
+		}
+
+		&__meta-text {
+			margin-left: 4px;
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__tags {
+			flex-direction: row;
+			flex-wrap: wrap;
+			margin-top: 10px;
+		}
+
+		&__tag {
+			margin-right: 8px;
+			margin-bottom: 6px;
+			padding: 3px 9px;
+			border-radius: 8px;
+			font-size: 11px;
+			color: var(--color-text-secondary);
+			background-color: var(--color-bg-card);
+		}
+
+		&__intro {
+			margin-top: 12px;
+			font-size: 13.5px;
+			line-height: 21px;
+			color: var(--color-text-secondary);
+		}
+
+		&__loading {
+			margin-top: 18px;
+			align-items: center;
+		}
+
+		&__loading-spin {
+			width: 22px;
+			height: 22px;
+			border-radius: 11px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+		}
+
+		&__error {
+			margin-top: 14px;
+			flex-direction: row;
+			align-items: center;
+		}
+
+		&__error-text {
+			flex: 1;
+			font-size: 13px;
+			color: var(--color-error);
+		}
+
+		&__error-retry {
+			margin-left: 10px;
+			font-size: 13px;
+			color: var(--color-primary);
+		}
+
+		&__footer {
+			flex-direction: row;
+			align-items: center;
+			padding: 10px 16px 14px 16px;
+		}
+
+		&__btn {
+			flex: 1;
+			height: 46px;
+			border-radius: 23px;
+			align-items: center;
+			justify-content: center;
+
+			&--ghost {
+				background-color: var(--color-bg-card);
+			}
+
+			&--solid {
+				margin-left: 10px;
+				background-color: var(--color-primary);
+			}
+
+			&--busy {
+				opacity: 0.6;
+			}
+
+			&--done {
+				margin-left: 10px;
+				background-color: var(--color-bg-card);
+			}
+		}
+
+		&__btn-text {
+			font-size: 15px;
+			font-weight: 600;
+			color: var(--color-text);
+
+			&--solid {
+				color: var(--color-text-inverse);
+			}
+
+			&--done {
+				color: var(--color-text-tertiary);
+			}
+		}
+	}
+</style>

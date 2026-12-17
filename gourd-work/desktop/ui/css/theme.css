@@ -472,6 +472,11 @@
 .kd-confirm-msg {
     font-size: 14px; color: var(--text-primary); line-height: 1.65;
     margin-bottom: 22px; word-break: break-word;
+    /* 【2026-12-15 code review 修正】三个调用点靠 '\n' 表达多行（access-mode / automation /
+       computer-use 的「标题 + 风险确认」兜底文案），而此处在修之前会把 \n 渲染成一个空格，
+       标题与正文粘成一句。pre-line：保留换行、其余空白照常折叠、照样自动折行，
+       单行文案（无 \n）观感完全不变。 */
+    white-space: pre-line;
 }
 .kd-confirm-btns { display: flex; gap: 8px; justify-content: flex-end; }
 
@@ -515,17 +520,8 @@
     border-radius: 14px; box-shadow: var(--shadow-modal);
     animation: kd-dialog-in .18s cubic-bezier(.2, .8, .24, 1) both;
 }
-.kd-fallback-toast {
-    position: fixed; top: 120px; left: 50%; transform: translateX(-50%); z-index: 10001;
-    background: var(--bg-primary); color: var(--text-primary);
-    border: 1px solid var(--border-color); border-radius: 10px;
-    box-shadow: var(--shadow-lg); padding: 10px 16px; font-size: 13px; max-width: 420px;
-}
-
-/* layer.msg（轻提示） */
-.kd-layer-msg.layui-layer { border-radius: 10px !important; background: var(--bg-primary) !important; border: 1px solid var(--border-color) !important; box-shadow: var(--shadow-lg) !important; color: var(--text-primary) !important; }
-.kd-layer-msg .layui-layer-content { color: var(--text-primary) !important; background: transparent !important; }
-
-/* 旧遗留覆盖：原写死 #2a2d33 / #444（非全站 zinc 色阶）→ 改走令牌，
-   否则暗色下这一类 msg 与其余弹窗不同色系。 */
-[data-theme="dark"] .layui-layer-msg { background: var(--bg-card); border-color: var(--border-color); color: var(--text-primary); }
+/* 提示消息（toast / layer.msg / 兜底条）样式已随「全端禁 toast」整体删除
+   （2026-12-15 用户明令）：app-base.js 的 showToast / layAlert / fallbackAlert 均只写控制台，
+   app-automation.js 与 app-settings-permission.js 不再回落 layer.msg。
+   保留的两类弹窗是 layer.open + .kd-layer（风险确认框）与 .kd-confirm（二次确认框），
+   二者都是用户必须做决定的门，不属「提示消息」。 */

@@ -964,27 +964,23 @@ function clearInput(fromWelcome) {
     }
 }
 
-/* ===== Toast Notification ===== */
-var toastContainer = null;
+/* ===== Toast Notification =====
+   【2026-12-15 用户明令 · 全端禁 toast】用户报「我之前不是说了嘛，不要再展示这些提示消息了，
+   怎么现在还是有」——排查确认：移动端早已按同一口径把 uni.showToast 全量清零（并有回归锁），
+   但 PC 端这条 showToast 一直没清，PC 上所有操作反馈（开关切换、保存成功、校验失败……）
+   都会在顶部弹一条 3 秒的横条。
+
+   本函数保留**签名与全局名**（全仓约 200 个调用点分布在 20+ 个模块里，逐个删调用会漏、
+   还会把「操作失败」这类分支改出空函数体），但实现降级为【只写控制台】：
+   界面上不再产生任何 DOM。所有调用方的分支结构、return/rollback 语义完全不变。
+
+   保留的两类弹窗（与移动端口径一致）：风险确认框（layer.open + .access-confirm）、
+   二次确认框（layConfirm）。二者都不是「提示消息」，是用户必须做决定的门。
+   回归锁：desktop/test/no-toast-policy.test.js（扫 ui/js 全仓，任何 DOM 构造都会判红）。 */
 function showToast(message, type, duration) {
-    if (!toastContainer) {
-        toastContainer = $('<div>')[0];
-        $(toastContainer).addClass('toast-container');
-        $('body').append(toastContainer);
+    if (typeof console !== 'undefined' && console.log) {
+        console.log('[toast:' + (type || 'info') + '] ' + message);
     }
-    var item = $('<div>')[0];
-    $(item).addClass('toast-item ' + (type || 'info'));
-    /* warning：市场安装「已保存但连接失败」等半成功态。类名原样透传
-     * （.toast-item.warning 的强调边见 mcp-market.css），图标缺省回落 info。 */
-    var icons = { success: '\u2714', error: '\u2716', info: '\u2139', warning: '\u26A0' };
-    $(item).html('<span>' + (icons[type] || icons.info) + '</span><span>' + escapeHtml(message) + '</span>');
-    $(toastContainer).append(item);
-    setTimeout(function() {
-        $(item).addClass('leaving');
-        setTimeout(function() {
-            if (item.parentNode) $(item).remove();
-        }, 250);
-    }, duration || 3000);
 }
 
 /* ===== Network Status Bar ===== */
@@ -1047,10 +1043,10 @@ function layConfirm(msg, yesFn, noFn) {
     });
 }
 
+/* layAlert 与 fallbackAlert：同属「提示消息」，与 showToast 一并降级为只写控制台
+   （用户明令全端禁 toast，见上方 showToast 注释）。签名与全局名保留：app-gitdiff / app-memory / app-model-settings / app-settings* 都有调用点。 */
 function layAlert(msg) {
-    var lay = getLayerRef();
-    if (!lay) { fallbackAlert(msg); return; }
-    lay.msg(msg, { icon: 2, time: 3000, skin: 'kd-layer-msg' });
+    if (typeof console !== 'undefined' && console.log) console.log('[alert] ' + msg);
 }
 
 /* ===== 无 layer 兜底（DOM 自建，样式复用 .kd-confirm / .kd-layer 令牌，跟随主题） =====
@@ -1106,11 +1102,7 @@ function fallbackConfirm(msg, yesFn, noFn) {
     okBtn.focus();
 }
 
+/* fallbackAlert 同属提示消息，一并降级为只写控制台（不再自建 .kd-fallback-toast 节点）。 */
 function fallbackAlert(msg) {
-    if (typeof window.showToast === 'function') { window.showToast(msg, 'error'); return; }
-    var el = document.createElement('div');
-    el.className = 'kd-fallback-toast';
-    el.textContent = msg;
-    document.body.appendChild(el);
-    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 3000);
+    if (typeof console !== 'undefined' && console.log) console.log('[alert] ' + msg);
 }

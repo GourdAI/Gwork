@@ -151,7 +151,12 @@ const GWORK_ANONYMOUS_PATHS: string[] = [
 	// 漏配的后果：滑块挑战请求在本地被 fail-closed 拦截，滑块模式下的
 	// 登录/注册/发码全部不可用（弹层只能显示「验证失败」）。
 	'/api/captcha/slider',
-	'/api/captcha/slider/verify'
+	'/api/captcha/slider/verify',
+	// 用户服务协议 / 隐私政策：登录页的协议链接在注册前就要能点开（后台这两条路由
+	// 本就匿名可读，见 router/api-router.go）。漏配的后果：点协议链接时请求在本地被
+	// fail-closed 拦截，用户只看到「加载失败」而正文永远出不来。
+	'/api/user-agreement',
+	'/api/privacy-policy'
 ]
 
 function isAnonymousPath(path: string): boolean {

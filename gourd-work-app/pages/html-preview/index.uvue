@@ -15,7 +15,7 @@
 		<!-- web-view 常挂（v-show 控制）：元素不存在时 createWebViewContext 拿不到
 			 实例；空态用覆盖层遮在上面（vapor 不支持 v-if/v-else 兄弟组） -->
 		<view class="hpreview__body">
-			<web-view v-show="loaded" id="hpreview-web" class="hpreview__web" :src="aboutBlank"></web-view>
+			<web-view v-show="loaded" id="hpreview-web" class="hpreview__web" :src="webSrc"></web-view>
 			<view v-show="!loaded" class="hpreview__empty-wrap">
 				<text class="hpreview__empty">{{ t('chat.htmlPreview.empty') }}</text>
 			</view>
@@ -38,8 +38,12 @@
 
 	const pageTitle: Ref<string> = ref<string>('')
 	const loaded: Ref<boolean> = ref<boolean>(false)
-	// web-view src 必须给初值（空串部分平台报错）；真实内容由 loadData 注入
-	const aboutBlank: string = 'about:blank'
+	// web-view src 必须给初值（空串部分平台报错）；html 载荷由 loadData 注入，
+	// 外链载荷（协议被后台配成完整 URL）直接交给 src —— 两种载荷共用本页，
+	// 避免为「打开一个网页」再开一个页面
+	const webSrc: Ref<string> = ref<string>('about:blank')
+	/** 外链载荷已生效：src 交给 web-view 后不再需要 loadData，onReady 必须据此跳过 */
+	let externalActive: boolean = false
 
 	let webContext: WebViewContext | null = null
 
@@ -51,6 +55,7 @@
 		pageTitle.value = t('chat.htmlPreview.title')
 		let payloadHtml: string = ''
 		let payloadTitle: string = ''
+		let payloadSrc: string = ''
 		try {
 			const raw = uni.getStorageSync(HTML_PREVIEW_KEY)
 			if (typeof raw === 'string' && (raw as string).length > 0) {
@@ -59,15 +64,25 @@
 					const body = obj as UTSJSONObject
 					const h = body['html']
 					const n = body['title']
+					const s = body['src']
 					if (typeof h === 'string') payloadHtml = h as string
 					if (typeof n === 'string') payloadTitle = n as string
+					if (typeof s === 'string') payloadSrc = s as string
 				}
 			}
 		} catch (_e) {
 			// 载荷损坏按空态处理（不白屏、不崩溃）
 		}
 		if (payloadTitle.length > 0) pageTitle.value = payloadTitle
-		if (payloadHtml.length > 0) {
+		if (payloadSrc.length > 0) {
+			// 外链载荷：src 只认 http(s)，其余（脏数据）按空态处理，绝不把任意协议交给 web-view
+			const lower: string = payloadSrc.trim().toLowerCase()
+			if (lower.startsWith('http://') || lower.startsWith('https://')) {
+				loaded.value = true
+				externalActive = true
+				webSrc.value = payloadSrc.trim()
+			}
+		} else if (payloadHtml.length > 0) {
 			loaded.value = true
 			pendingHtml = payloadHtml
 		}
@@ -76,7 +91,9 @@
 	// loadData 必须等 web-view 元素挂载后再调；onReady 时机在 APP 端可靠
 	let pendingHtml: string = ''
 	onReady((): void => {
-		if (!loaded.value || pendingHtml.length === 0) return
+		// 外链载荷已由 src 承载，没有可注入的 HTML；不得进入下面的 try
+		// （否则 createWebViewContext 失败会把 loaded 打回 false，外链整页被遮成空态）
+		if (!loaded.value || externalActive || pendingHtml.length === 0) return
 		try {
 			webContext = uni.createWebViewContext('hpreview-web')
 			const ctx = webContext
@@ -97,6 +114,8 @@
 	onUnload((): void => {
 		webContext = null
 		pendingHtml = ''
+		externalActive = false
+		webSrc.value = 'about:blank'
 	})
 
 	function onBack(): void {

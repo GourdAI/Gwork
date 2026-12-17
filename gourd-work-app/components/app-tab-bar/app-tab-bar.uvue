@@ -1,0 +1,129 @@
+<template>
+	<view class="app-tab-bar">
+		<view class="app-tab-bar__inner">
+			<view v-for="item in TABS" :key="item.key" class="app-tab-bar__item" @click="onTap(item)">
+				<!-- 图标两条来源，语义都是「未选中 = 线性 / 选中 = 实心」：
+					 ① image（定时任务 / 发现）：自绘 PNG —— 项目 iconfont.ttf 只有 18 个字形（键盘/菜单/文件夹…），
+					    没有时钟与指南针；rice-ui 的 calendar（格子日历）/ trend（柱状趋势图）语义不对口
+					    （用户 2026-12-14 报障「图标太丑」）。按桌面端定时任务同款 feather clock /
+					    feather compass 几何自绘，生成脚本 build/gen-tab-icons.cjs，亮暗各一套按主题选图。
+					 ② rice-icon（任务 / 我的）：字体自带 comments-fill 实心变体，沿用原写法。 -->
+				<image v-if="item.image != null" class="app-tab-bar__icon" :src="iconSrc(item)" mode="aspectFit"></image>
+				<rice-icon v-else :name="active == item.key ? (item.iconFill ?? '') : (item.icon ?? '')" size="23px"
+					:color="active == item.key ? 'var(--color-text)' : 'var(--color-text-tertiary)'"></rice-icon>
+				<text class="app-tab-bar__label"
+					:class="active == item.key ? 'app-tab-bar__label--on' : ''">{{ t(item.label) }}</text>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { i18n } from '@/locale/i18n.ts'
+	import { useTheme } from '@/hooks/useTheme'
+
+	defineOptions({
+		name: 'app-tab-bar',
+		styleIsolation: 'app-and-page'
+	})
+
+	type TabKey = 'tasks' | 'scheduled' | 'discover' | 'mine'
+
+	type TabItem = {
+		key: TabKey
+		/** rice-icon 字体图标名（未选中态）；image 存在时为 null（不留死数据） */
+		icon: string | null
+		/** rice-icon 实心变体（选中态）；image 存在时为 null */
+		iconFill: string | null
+		/** 自绘 PNG 图标基名（static/tab-icons/<基名>-{off|on}[-dark].png）；null = 走 rice-icon */
+		image: string | null
+		label: string
+	}
+
+	const TABS: TabItem[] = [
+		{ key: 'tasks', icon: 'comments', iconFill: 'comments-fill', image: null, label: 'tab.tasks' },
+		{ key: 'scheduled', icon: null, iconFill: null, image: 'clock', label: 'tab.scheduled' },
+		{ key: 'discover', icon: null, iconFill: null, image: 'compass', label: 'tab.discover' },
+		// 【codereview P2 · 2026-12-14】rice-ui 字体（122 个字形，已逐个核对）只有 `user`，
+		// 没有 `user-fill` 实心变体 —— iconFill 写 'user' 会让「选中/未选中」图标完全相同，
+		// 选中态只能靠文字加粗+变色区分。iconFill 保持 null：模板里 ?? '' 只在选中态生效，
+		// 这里改为与未选中同字形是【如实声明】而非遗漏（不写不存在的 'user-fill' 制造假变体）。
+		{ key: 'mine', icon: 'user', iconFill: 'user', image: null, label: 'tab.mine' }
+	]
+
+	const props = defineProps<{
+		/** 当前选中的页签（与页面一一对应） */
+		active: string
+	}>()
+
+	const emit = defineEmits<{
+		(e: 'select', key: string): void
+	}>()
+
+	// 自绘 PNG 的颜色是烘焙进去的（UCSS 没有 image tint / filter，<image> 也不吃 var()），
+	// 所以亮暗各出一套，由主题状态选图；色值仍只在 theme.scss 一处维护（生成脚本读同一组值）。
+	const { isDark } = useTheme()
+
+	function iconSrc(item: TabItem): string {
+		// 只在 item.image != null 的分支里被调用；这里再取一次非空值，避免 string | null 参与拼接
+		const base: string = item.image != null ? item.image : ''
+		const state: string = props.active == item.key ? 'on' : 'off'
+		const suffix: string = isDark.value ? '-dark' : ''
+		return '/static/tab-icons/' + base + '-' + state + suffix + '.png'
+	}
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	function onTap(item: TabItem): void {
+		if (item.key == props.active) return
+		emit('select', item.key)
+	}
+</script>
+
+<style lang="scss">
+	.app-tab-bar {
+		background-color: var(--color-bg);
+		/* 【2026-12-14 用户报障「输入框不同形态会把底栏导航挤下去」】底栏是全屏导航，
+		   任何情况下都不得被同级内容顶走或压扁：flex-shrink:0 钉住自身高度，
+		   收缩量全部由上方 hero（min-height:0）吸收。 */
+		flex-shrink: 0;
+
+		&__inner {
+			flex-direction: row;
+			align-items: stretch;
+			height: 52px;
+			/* 安全区不在本组件让出：home 根节点已有 env(safe-area-inset-bottom)
+			   （键盘弹起时输入盒自己让出，双让会双重留白）；
+			   scheduled/discover/mine 由各自根节点让出 */
+		}
+
+		&__item {
+			flex: 1;
+			align-items: center;
+			justify-content: center;
+			flex-direction: column;
+		}
+
+		// 自绘 PNG 图标：与 rice-icon 的 23px 字号同视觉尺寸（rice-icon 字形在 23px 里
+		// 实际占约 22px，PNG 源图自带 0.55 单位边距，等比即可），不参与收缩
+		&__icon {
+			width: 23px;
+			height: 23px;
+			flex-shrink: 0;
+		}
+
+		&__label {
+			margin-top: 3px;
+			font-size: 10px;
+			font-weight: 600;
+			color: var(--color-text-tertiary);
+
+			&--on {
+				color: var(--color-text);
+				font-weight: 700;
+			}
+		}
+	}
+</style>

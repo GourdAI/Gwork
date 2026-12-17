@@ -154,9 +154,10 @@ Loop 定时调度、附件、Git、项目管理、临时产物过滤、变更账
 8. **子代理编排退化** —— `multitask` 前台分支是串行的（描述却写 "in parallel"），
    子代理拿不到 MCP 工具；`team/mod.rs` 与 `server/loop_runner.rs` 硬编码
    `hitl_approved: true`，子代理与 Loop 任务完全绕过审批门
-9. **IM 通道传输层未接通** —— 13 个端点已按契约返回，但飞书/钉钉的 WebSocket Stream
-   与微信的 ilinkai 轮询尚未实现（宁可返回 501 也不返回假 `bound:true`）
-10. **远控通道未移植** —— 旧壳的 9 个 `remote_*` 命令（SSH/WSL/deploy/tunnel/mirror/secrets，
+9. **IM 通道（微信/飞书/钉钉）已整体移除** —— 2026-12 用户拍板不需要该能力：
+   前端 `channel.html` / `app-channel-config.js` / `channel.css`、内核 `core/src/channels`
+   与 `server/channels_api.rs`、定时任务的「推送通道」字段与通知全部删除
+10. **远程工作区（SSH/WSL）** —— 旧壳的 9 个 `remote_*` 命令（SSH/WSL/deploy/tunnel/mirror/secrets，
     约 8185 行 Rust）尚未搬进新壳，前端调用报 `Command remote_list not allowed by ACL`
 
 ### 2026-10-27 已修复（本轮）
@@ -192,7 +193,13 @@ Loop 定时调度、附件、Git、项目管理、临时产物过滤、变更账
   导致 debug 诊断无法开启
 
 **整块缺失的能力域**：OpenAPI 网关、LSP、技能市场安装链、7 种团队协作协议、
-CodeTalent 的 11 个语言 Provider、`memory_consolidate`、后台通知中心。
+CodeTalent 的 11 个语言 Provider、后台通知中心。
+
+**已移除的工具**（2026-12 对齐 SolonCode v2026.12.12 的工具收敛）：`add_model`
+（0 次调用，桌面 UI「模型与服务」已有完整添加入口）、`skillrefresh`（列表已在
+系统提示词注入，纯冗余）、`skillsearch`（24 次）、`memory_prune`（13 次，记忆面板
+已有删除入口）、`memory_consolidate`（6 次）、`code`（5 次，WORK.md 不再自动维护）。
+子智能体仍保留 `generate`。
 
 **降级实现**：`websearch` 从 Exa MCP API 降为 DuckDuckGo HTML 抓取（改版即静默失效）；
 `webfetch` 从 markdown + YAML Front Matter 降为纯文本去标签。

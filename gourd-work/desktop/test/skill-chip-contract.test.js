@@ -81,7 +81,7 @@ function sliceFunction(src, signature, label) {
    getSkillChipIds / clearSkillChips / window 导出 / 删除按钮委托。 */
 function sliceChipBlock(src) {
     const BEGIN = '/* ===== 技能小卡片（chip）=====';
-    const END = '/* 用 replacement 替换输入框中的触发段';
+    const END = 'function replaceCmdToken(inputEl, token, replacement) {';
     const a = src.indexOf(BEGIN);
     const b = src.indexOf(END);
     assert.ok(a >= 0, 'app-history.js 缺少 chip 区块起始注释');
@@ -594,27 +594,43 @@ test('⑤b 聊天页与 automation 页共用同一触发判定，不再各写一
 
 test('⑤c 面板展示名 + id 小标签：主视觉是可读名，id 只作核对', () => {
     const show = sliceFunction(HISTORY_SRC, 'function showCmdComplete(inputEl, completeEl, prefix) {', 'showCmdComplete');
-    assert.match(show, /var display = \(cmd\.type === 'skill' && cmd\.displayName\) \? cmd\.displayName : cmd\.name;/,
-        '技能行主视觉必须是 displayName，缺失回退 id');
-    assert.match(show, /escapeHtml\(trigger \+ display\)/, '渲染出去的是展示名，不是 id');
+    assert.match(show, /var display = String\(cmd\.displayName \|\| name\);/,
+        '技能显示名优先使用 displayName，缺失回退 id');
+    assert.match(show, /escapeHtml\(type === 'command' \? '\/' \+ marker : trigger \+ marker\)/,
+        '内建命令只显示一个 /，其他类型使用当前触发符');
+    assert.match(show, /activeToken = findCmdTriggerToken\(inputEl\)/,
+        '按钮触发时必须从光标位置读取现有 token，避免拼出 //command');
     assert.match(show, /class="cmd-id-tag"/, 'id 小标签仍要在，供用户核对到底选了哪个技能');
     // 过滤必须同时吃 id 与展示名：面板改成中文名后，只按 id 过滤会让中文输入永远筛不中
-    assert.match(show, /display\.toLowerCase\(\)\.indexOf\(query\) === 0/,
-        '过滤必须同时匹配展示名，否则中文输入筛不出任何技能');
+    assert.match(show, /name\.toLowerCase\(\)\.indexOf\(query\) >= 0 \|\| display\.toLowerCase\(\)\.indexOf\(query\) >= 0/,
+        '过滤需按 name 或展示名任意包含匹配');
     assert.match(show, /var query = prefix\.substring\(1\)\.toLowerCase\(\);/,
         'show 自己剥触发符：调用方传整段 token 才对得上');
 });
 
-test('⑤d 回填符号取现算的 token.trigger，不取缓存的 cmdTrigger', () => {
-    const apply = sliceFunction(HISTORY_SRC, 'function applyCmdSelection(inputEl, completeEl) {', 'applyCmdSelection');
-    assert.match(apply, /replaceCmdToken\(inputEl, token, token\.trigger \+ cmd\.name\);/,
-        '回填必须用 token.trigger（现算）');
-    assert.ok(apply.indexOf("replaceCmdToken(inputEl, token, (cmdTrigger || '/') + cmd.name)") < 0,
-        '不得用缓存 cmdTrigger：面板开着时移动光标不触发 input，缓存值会把 @候选以 / 插入');
-    // chip 只属于聊天页两个输入框；automation 的 prompt 存在表单里，发送不经 sendMessage
-    assert.match(apply, /var useChip = \(inputEl === welcomeInput \|\| inputEl === chatInput\);/,
-        'chip 形态必须按宿主判定，外部宿主仍走文本回填');
-    assert.match(apply, /if \(cmd\.type === 'skill' && useChip\) \{/, '技能 + 聊天页才走 chip');
+test('⑤d 自动化宿主中命令单斜线、代理置于行首并替换旧路由', () => {
+    const sandbox = {
+        welcomeInput: {}, chatInput: {}, cmdActiveIndex: 0, cmdVisibleItems: [], cmdTrigger: '/',
+        autoResize() {}, hideCmdCompleteFor() {}, addSkillChip() {}
+    };
+    vm.createContext(sandbox);
+    const signatures = [
+        'function findCmdTriggerToken(inputEl) {',
+        'function replaceCmdToken(inputEl, token, replacement) {',
+        'function replaceSubagentRoute(inputEl, token, name) {',
+        'function applyCmdSelection(inputEl, completeEl) {'
+    ];
+    const source = signatures.map(signature => sliceFunction(HISTORY_SRC, signature, signature)).join('\n')
+        + '\nthis.apply = applyCmdSelection; this.pick = function(input, item) { cmdVisibleItems = [item]; cmdActiveIndex = 0; applyCmdSelection(input, {}); };';
+    vm.runInContext(source, sandbox);
+    const pick = (value, type, name) => {
+        const input = { value, selectionStart: value.length, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } };
+        sandbox.pick(input, { type, name });
+        return input.value;
+    };
+    assert.equal(pick('/co', 'command', 'compact'), '/compact ');
+    assert.equal(pick('later /ag', 'subagent', 'agent'), '@agent later ');
+    assert.equal(pick('@old body /ag', 'subagent', 'agent'), '@agent body ');
 });
 
 /* =====================================================================
@@ -706,8 +722,8 @@ test('⑤g 【配色】chip 与面板技能名必须走主题令牌，不得写�
     assert.match(rule, /background: var\(--accent-light\)/, 'chip 底色必须走 --accent-light');
     assert.match(rule, /border: 1px solid rgba\(var\(--accent-rgb\)/, 'chip 描边必须走 --accent-rgb（半透明叠色）');
     // 面板里的技能名同口径（.cmd-name.subagent 本来就是 var(--accent)）
-    assert.match(APP_CSS_SRC, /\.cmd-complete-item \.cmd-name\.skill \{ color: var\(--accent\); \}/,
-        '补全面板的技能名必须走 --accent，与子代理名同色系');
+    assert.match(APP_CSS_SRC, /\.cmd-complete-item \.cmd-name\.skill, \.cmd-complete-item \.cmd-name\.subagent \{ color: var\(--text-primary\); \}/,
+        '补全面板的技能和子代理名称使用主文字色，图标负责类型识别');
     // 断掉写死色值回流：两处都不得再出现 cyan-600
     const skillBlock = APP_CSS_SRC.slice(APP_CSS_SRC.indexOf('/* ===== 技能小卡片（chip）====='));
     const chipRules = skillBlock.slice(0, skillBlock.indexOf('/* ===== Content History Rail'));

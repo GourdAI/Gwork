@@ -78,6 +78,14 @@
 <style lang="scss">
 	.home-hero {
 		flex: 1;
+		/* 【2026-12-14 用户报障「输入框不同形态会把底栏导航挤下去」】hero 必须能收缩到底：
+		   UCSS flex 子项默认 min-height:auto（= 内容高 ≈ 吉祥物 88 + 标题 68 + 副标题 30 + 留白），
+		   输入框任一形态（展开态 textarea、附件 chips、录音波形、键盘占位）长高时 hero 拒绝收缩，
+		   超出部分就把同级的输入区与底栏导航一起顶出屏幕。
+		   min-height:0 放开收缩 + overflow:hidden 裁掉溢出：内容被裁是「布局内可见的取舍」，
+		   底栏被顶走是「整条导航消失」，前者永远优于后者。 */
+		min-height: 0;
+		overflow: hidden;
 		align-items: center;
 		justify-content: center;
 		padding: 0 16px 18px;
@@ -90,6 +98,9 @@
 		&__logo {
 			// 吉祥物动图自带约 15% 的透明留白（跳跃帧上下更甚），故比原 74px 的实底方标放大一档，
 			// 让肉眼看到的「团子」体积与旧 logo 相当；aspectFit 保证任何一帧都不被裁切
+			// 【2026-12-14】自身不参与收缩：hero 收缩时由外层 overflow:hidden 裁切，
+			// 而不是把 88px 的图压成扁条（图片压扁比裁掉更难看）
+			flex-shrink: 0;
 			width: 88px;
 			height: 88px;
 			margin-bottom: 16px;
@@ -103,6 +114,10 @@
 
 		&__title {
 			// 定高两行：标语长短不一，轮播换文时不推挤副标题与输入条
+			// 【codereview P1 · 2026-12-14】hero 放开收缩（min-height:0）后，text 节点默认
+			// flex-shrink:1 会被压成「半行」（字形被纵向压扁，比被裁掉更难看）。
+			// 钉住自身高度，让外层 overflow:hidden 整块裁切而不是压扁文字。
+			flex-shrink: 0;
 			height: 68px;
 			font-size: 24px;
 			line-height: 34px;
@@ -127,6 +142,8 @@
 		}
 
 		&__sub {
+			// 【codereview P1 · 2026-12-14】同 __title：钉住高度，hero 收缩时整块裁切而非压扁
+			flex-shrink: 0;
 			margin-top: 10px;
 			font-size: 14px;
 			line-height: 20px;

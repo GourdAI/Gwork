@@ -27,8 +27,7 @@ import { gworkRequest, gworkOrigin, gworkHostIndex, sessionHeader, ensureGworkHo
 import { GWORK_BASES } from '@/config/gwork-config.ts'
 import type { ApiBody } from '@/utils/request.ts'
 import type { DeviceOption } from '@/data/app-data'
-import { P2pSession } from '@/utils/gwork-p2p-session.ts'
-import type { P2pState } from '@/utils/gwork-p2p.ts'
+import { gunzipBase64ToText } from '@/utils/gwork-inflate.ts'
 
 export type LinkState = 'disconnected' | 'connecting' | 'ready'
 
@@ -89,8 +88,6 @@ function isUndelivered(err: any): boolean {
 const REQUEST_TIMEOUT_MS: number = 36000
 const HEARTBEAT_MS: number = 25000
 const CONNECT_TIMEOUT_MS: number = 15000
-/** 连续这么久没有任何入站数据判死：后台 60s 无帧即断，必须更早发现才能主动重建 */
-const IDLE_DEAD_MS: number = 75000
 /** 自动重连退避（毫秒），最后一档保持 */
 const RECONNECT_BACKOFF_MS: number[] = [1000, 2000, 4000, 8000, 15000]
 /**
@@ -122,6 +119,36 @@ let reqSeq: number = 0
 let heartbeatTimer: number = 0
 /** 看门狗：最后一次收到任何入站数据的时刻（毫秒） */
 let lastInboundAt: number = 0
+/**
+ * 连续多少跳心跳「发了 ping 却零入站」。
+ *
+ * 【为什么判死必须用它，而不是 lastInboundAt 的墙钟时间差 · 2026-12-12 code review 修复】
+ * 旧判据是 `Date.now() - lastInboundAt > IDLE_DEAD_MS`。但 App 切后台期间系统会
+ * **冻结 JS 定时器**：心跳与看门狗一起停摆，而墙钟照走。于是回到前台的第一跳，
+ * 这个差值等于「后台时长」而不是「链路静默时长」—— 后台超过 75s 的用户，健康的
+ * socket 会在回前台瞬间被误判死亡并拆链重建，连带 reject 掉这条连接上所有在途请求。
+ *
+ * 改成**计数**后天然冻结安全：冻结期间定时器根本不触发，计数不会涨；只有真的
+ * 「发出去 ping、等了整整一个心跳周期、零入站」才 +1，涨满阈值才是 75s 的
+ * **已验证**静默。任何入站（pong/ready/res/frame）立即清零。
+ */
+let pingMisses: number = 0
+/** 连续多少跳零入站即判死：3 × 25s = 75s，与旧 IDLE_DEAD_MS 等值 */
+const PING_MISS_LIMIT: number = 3
+/** 回前台/超时探活窗口：发出 ping 后等这么久，没有任何入站即判死 */
+const LINK_PROBE_MS: number = 5000
+/** 回前台探活窗口的定时器（0 = 无）；连接变更时必须清掉，绝不允许它误拆新连接 */
+let reviveProbeTimer: number = 0
+/** 探活代次：只有最新一次探活有权裁决链路 */
+let reviveGen: number = 0
+/**
+ * 入站**计数器**（每收到任何入站 +1）。
+ *
+ * 【为什么探活必须比计数而不是比时间戳】时间戳是毫秒级的：pong 在与发 ping
+ * 同一毫秒内到达时，`lastInboundAt > probeInboundAt` 为 false，会把一条**刚刚
+ * 证明存活**的链路误判死亡。计数严格单调，同毫秒也能正确区分。
+ */
+let inboundSeq: number = 0
 /** 自动重连定时器（0 = 未安排）；主动 disconnect 必须清掉 */
 let reconnectTimer: number = 0
 let reconnectAttempt: number = 0
@@ -271,6 +298,121 @@ function cancelReconnect(): void {
 }
 
 /**
+ * 【死链裁决 · 2026-12-11 用户报障「有运行中任务时切后台再切回来，运行中信息不再
+ * 加载，只有顶部执行时间在持续活动」】
+ *
+ * 真因链：手机切后台期间系统会冻结 JS 定时器（心跳 25s / 活性看门狗 75s 一起停），
+ * 回到前台时这条 socket 往往【已经死了但 onClose 永不回调】（NAT 超时 / 系统在后台
+ * 悄悄关掉 socket / 中继侧早已把它摘掉）。而此前对「链路已死」只有两个发现渠道，
+ * 且都有洞：
+ *  1) 看门狗（75s 无入站）：只 `live.close()`，而半开连接上 close **不回调 onClose**，
+ *     于是既不 notifyOffline 也不 scheduleReconnect —— 链路永久停在「ready 但已死」，
+ *     之后的请求全部写进死 socket：send 成功、永远等不到 res。
+ *  2) 请求超时（36s）：只 reject 调用方，**从不拆链**。调用方（useConversations 的
+ *     catchUpFrames / replayFrom）拿到失败后退避重试，重试还是发往同一条死 socket
+ *     —— 表现为「运行中信息不再加载」；而 UI 的批次计时靠本地 setInterval 照跳，
+ *     正是用户看到的「只有上面的执行时间在持续活动」。
+ *
+ * 所以：任何一次「请求超时」或「看门狗判定无入站」都必须【主动拆掉这条 socket 并
+ * 进入自愈】，绝不能只把错误抛给上层了事。幂等 GET 由调用方按既有纪律重试。
+ *
+ * 【只拆链，不重发】这里绝不替调用方重发任何帧：写请求可能已被设备受理。
+ */
+function dropDeadLink(reason: string): void {
+	if (manualClose) return
+	const dead: UniSocketTask | null = socket
+	if (dead == null) return
+	if (socket !== dead) return
+	socket = null
+	linkedDeviceId = ''
+	linkState.value = 'disconnected'
+	stopHeartbeat()
+	cancelReviveProbe()
+	// 这些帧都写进过（死）socket：对端可能已受理，一律 undelivered=false，
+	// 非幂等写请求绝不会被重放（与 rejectAllPending 同口径）。
+	rejectAllPending(reason, dead)
+	try {
+		dead.close({ code: 1000, complete: (): void => { } })
+	} catch (_) { }
+	// 曾经连上过、现在掉了：走离线通知 + 退避自愈（与 onClose 分支同口径）
+	notifyOffline()
+	scheduleReconnect()
+}
+
+/** 撤掉回前台探活窗口（连接易主/断开时必须调，否则它会误拆新连接或空转） */
+function cancelReviveProbe(): void {
+	reviveGen += 1
+	if (reviveProbeTimer !== 0) {
+		clearTimeout(reviveProbeTimer)
+		reviveProbeTimer = 0
+	}
+}
+
+/**
+ * 这条 socket 上是否【还有别的在途请求】（不含刚超时的那个，它已被调用方移除）。
+ *
+ * 【为什么超时裁决必须以它为前提 · 2026-12-12 code review 修复】
+ * 旧实现「任何一次请求 36s 超时就无条件拆链」。但请求超时与链路死亡不是一回事：
+ * 内核跑长任务时单个 GET 完全可能超过 36s，而链路本身健康（心跳 pong 一直在回、
+ * 其它请求正常往返）。此时无条件拆链会 ① 把健康链路拆掉重建 ② 连带 reject 同一条
+ * 连接上其它**正常在途**的请求 ③ 触发离线提示与 resumed 闪动 —— 用户看到的是
+ * 「跑着跑着提示离线、消息乱序/重复」，比不拆链更糟。
+ *
+ * 有别的在途请求还在飞 ⇒ 链路是通的（只是这个请求慢），只 reject 这一个，绝不拆链。
+ */
+function hasOtherInflight(owner: UniSocketTask): boolean {
+	let found: boolean = false
+	pending.forEach((entry: PendingEntry, _reqId: string): void => {
+		if (entry.owner === owner) found = true
+	})
+	return found
+}
+
+/**
+ * 主动探活：发一个 ping，等 LINK_PROBE_MS，期间有**任何入站**即证明链路活着；
+ * 零入站才判死拆链。
+ *
+ * 【为什么不能用墙钟时间差判死】后台冻结 JS 定时器时墙钟照走，任何
+ * `Date.now() - lastInboundAt` 的判据都会把「后台时长」误当成「静默时长」，
+ * 回前台必然误杀健康连接并连带 reject 在途请求。探活窗口是**事件驱动**的：
+ * 冻结期间它根本没启动；启动后只有真的收不到 pong 才会裁决。
+ *
+ * 【绝不重发任何帧】这里只处理连接；只发协议层 ping。
+ * 【代次保护】窗口内连接若已易主/已断开，立即作废，绝不误拆新连接。
+ */
+function probeLinkThenJudge(reason: string, onAlive?: () => void): void {
+	const target: UniSocketTask | null = socket
+	if (target == null) return
+	// 已有探活在跑：让它裁决，不叠窗口
+	if (reviveProbeTimer !== 0) return
+	reviveGen += 1
+	const gen: number = reviveGen
+	// 水位用【计数器】而非时间戳：pong 与 ping 落在同一毫秒时时间戳比不出大小，
+	// 会把一条刚刚证明存活的链路误判死亡
+	const watermark: number = inboundSeq
+	try {
+		target.send({ data: '{"type":"ping"}', fail: (): void => { } })
+	} catch (_) {
+		// send 同步抛错＝这条 socket 确实不可用，直接裁决
+		if (socket === target) dropDeadLink(reason)
+		return
+	}
+	reviveProbeTimer = setTimeout((): void => {
+		reviveProbeTimer = 0
+		// 窗口内连接已易主/已断开：这次探活作废，绝不误拆新连接
+		if (gen !== reviveGen || socket !== target) return
+		if (inboundSeq > watermark) {
+			// 有新入站：链路健康。计数清零，交给调用方补帧
+			pingMisses = 0
+			if (onAlive != null) onAlive()
+			return
+		}
+		// 发了 ping 却零入站：这条 socket 已死
+		dropDeadLink(reason)
+	}, LINK_PROBE_MS)
+}
+
+/**
  * 清掉在途请求。owner 非空时只清这条 socket 发出的帧：force 重建/切换设备时
  * 绝不能连带 reject 新连接上刚发出的请求（旧实现是全局清空）。
  * 这里的帧都已写进过 socket，故一律标记 undelivered=false（对端可能已受理），
@@ -346,15 +488,13 @@ function scheduleReconnect(): void {
  */
 export function disconnect(): void {
 	manualClose = true
-	// v2：主动断开时立刻降级回中继并清理 P2P（§8.2「退后台/切设备主动降级」）。
-	// 放在最前面：后面会 rejectAllPending，先让 p2p 停掉可避免它继续往死 socket 发信令。
-	stopP2p()
 	// 代次自增：所有在途 connect 闭包立即失效，不会再改状态/不会再 settle 到全局
 	connectGen += 1
 	cancelReconnect()
 	reconnectAttempt = 0
 	degraded = false
 	stopHeartbeat()
+	cancelReviveProbe()
 	rejectAllPending(t('link.disconnected'))
 	// 【必须主动 settle 在途 connect】连接尚未 open 时多数平台不会回调 onClose，
 	// 只把 connecting 置 null 会让返回的 Promise 永久 pending，上层
@@ -416,61 +556,7 @@ function socketUrl(token: string, deviceId: string): string {
 	return url
 }
 
-// ─── v2 P2P（PROTOCOL-V2-P2P §5）──────────────────────────────────────────────
-//
-// 直连是**可选优化**：任何失败都只是回落中继，业务功能不受损。
-// 因此这里的接线全部是「能挂就挂，挂不上就算了」，没有任何一处会让链路不可用。
-
-/** 当前 P2P 会话；null 表示未启用（未连 / 平台不支持 / 已 stop）。 */
-let p2p: P2pSession | null = null
-
-/**
- * 链路 ready 后调用：尝试升级为 P2P 直连。
- *
- * `sendSignal` 复用**当前中继 socket**（信令仍走后台单播，业务帧才走直连）。
- * socket 已死时返回 false → P2pSession 自己 fail 并退避重试。
- */
-function startP2p(deviceId: string): void {
-	if (p2p != null) return
-	p2p = new P2pSession(
-		(envelope: string): boolean => {
-			const live = socket
-			if (live == null) return false
-			try {
-				live.send({ data: envelope, fail: (): void => { } })
-				return true
-			} catch (_) {
-				return false
-			}
-		},
-		// 直连收到业务信封 → 喂给同一个 handleEnvelope（res/frame 分发零改动）。
-		(text: string): void => { handleEnvelope(text) },
-		// 状态变化：当前只用于日志/诊断，不影响业务。
-		(state: P2pState): void => {
-			try {
-				console.info('[gwork] p2p state → ' + state)
-			} catch (_) { }
-		}
-	)
-	p2p.start(deviceId)
-}
-
-/** 断开 / 切设备 / 退后台：立刻降级回中继（§8.2）。 */
-function stopP2p(): void {
-	if (p2p == null) return
-	try {
-		p2p.stop()
-	} catch (_) { }
-	p2p = null
-}
-
 function handleEnvelope(text: string): void {
-	// v2：P2P 信令优先分流（p2p_accept/answer/candidate/reject/close）。
-	// 这些 type 不属于业务信封，交给 P2pSession 后必须 return，
-	// 否则会掉进下面的未知 type 分支（虽无害，但会白跑一遍解析）。
-	// 【顺序很关键】必须在业务分支之前：信令与业务帧走同一个 socket。
-	if (p2p != null && p2p.handleSignalEnvelope(text)) return
-
 	let env: ApiBody | null = null
 	try {
 		env = JSON.parse(text) as ApiBody
@@ -485,11 +571,29 @@ function handleEnvelope(text: string): void {
 		if (entry == null) return
 		pending.delete(reqId)
 		clearTimeout(entry.timer)
-		// 直连在途额度归还（P2P 出站时 +1；这里 -1）。与中继无关，纯记账。
-		if (p2p != null) p2p.releaseInflight()
 		const statusRaw = env.status
 		const status: number = typeof statusRaw === 'number' ? statusRaw as number : 0
-		const bodyText = fieldString(env, 'body')
+		// v1.4 §2.2：bodyGz 优先——设备端把大响应体 gzip 后放这里（body 置空），
+		// 后台纯字节转发故本端直接可解。解压失败**不静默产出空 body**：
+		// 那会让业务层看到「code=200 但没有 data」的诡异状态，必须 reject 让它重试。
+		let bodyText: string = fieldString(env, 'body')
+		// 【必须按「键是否存在」判定，而不是按值是否为 null】
+		// 契约 §2.2：`bodyGz` **存在** ⇒ `body` 恒为空串，内容全在压缩体里。
+		// 旧实现用 fieldString 取值，它对非字符串一律返回 ''，于是
+		// `bodyGz: null / 123 / {}` 都会被当成「这条响应没压缩」，接着拿空 body
+		// 继续走 → status=200 + body={} 被业务层当成内核成功响应（静默降级，
+		// 用户看到「成功但没有数据」）。设备端从不发 bodyGz 键（None 时
+		// skip_serializing_if 直接不出字段），所以「键存在」本身就是压缩声明，
+		// 解析不出内容必须 reject 让上层重试。
+		if (env.bodyGz !== undefined) {
+			const gzRaw = env.bodyGz
+			const inflated: string | null = typeof gzRaw === 'string' ? gunzipBase64ToText(gzRaw) : null
+			if (inflated == null) {
+				entry.reject(new Error(t('link.requestFailed')))
+				return
+			}
+			bodyText = inflated
+		}
 		let body: ApiBody = {}
 		if (bodyText.length > 0) {
 			try {
@@ -590,6 +694,8 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 		socket = null
 		linkedDeviceId = ''
 		stopHeartbeat()
+		// 旧连接上的回前台探活窗口一并作废：它认的是旧 socket，绝不能去裁决新连接
+		cancelReviveProbe()
 		rejectAllPending(t('link.disconnected'), stale)
 		if (stale != null) {
 			try {
@@ -728,32 +834,39 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 				}
 				// 后台连上即回 ready 信封，但 onOpen 已可收发；以 open 为准就绪
 				lastInboundAt = Date.now()
+				pingMisses = 0
 				stopHeartbeat()
 				heartbeatTimer = setInterval((): void => {
 					const live = socket
 					if (live == null) return
 					// 活性看门狗：后台 60s 收不到帧就断连，而 onClose 在半开连接上
-					// 可能长时间不触发（移动网络 NAT 超时/切网最典型）。连续 75s
-					// 没有任何入站数据即判定已死，主动关闭以触发自愈重建，
-					// 而不是让用户对着一个「状态 ready、实际已死」的链路反复发送失败。
-					if (Date.now() - lastInboundAt > IDLE_DEAD_MS) {
-						try {
-							live.close({ code: 1000, complete: (): void => { } })
-						} catch (_) { }
+					// 可能长时间不触发（移动网络 NAT 超时/切网最典型）。
+					// 【判据是「连续几跳零入站」的计数，不是墙钟时间差 · 2026-12-12 code review 修复】
+					//  后台冻结 JS 定时器时墙钟照走、定时器不触发：任何 `Date.now() - lastInboundAt`
+					//  的判据都会把「后台时长」误当「静默时长」，回前台必然误杀健康链路。
+					//  计数天然冻结安全（冻结期间不涨），且任何入站立即清零（见 onMessage）。
+					pingMisses += 1
+					if (pingMisses > PING_MISS_LIMIT) {
+						// 【必须走 dropDeadLink】半开连接上 close 常常永不回调 onClose：
+						// 只 close 的话既不 notifyOffline 也不 scheduleReconnect，
+						// 链路永久停在「ready 但已死」，后续请求全部写进死 socket。
+						dropDeadLink(t('link.disconnected'))
 						return
 					}
 					try {
 						live.send({ data: '{"type":"ping"}', fail: (): void => { } })
 					} catch (_) { }
 				}, HEARTBEAT_MS)
-				// v2：中继 ready 后尝试升级为 P2P 直连（§5「每次链路 ready 后发 p2p_hello」）。
-				// 失败/不支持只是保持中继，不影响本次 succeed()。
-				startP2p(deviceId)
 				succeed()
 			})
 			task.onMessage((res): void => {
 				// 任何入站数据都算链路活着（后台的 pong / ready / res / frame）
 				lastInboundAt = Date.now()
+				// 入站计数器 +1：探活窗口靠它判定「窗口内有没有新入站」。
+				// 用计数而不是时间戳——pong 与 ping 落在同一毫秒时时间戳比不出大小。
+				inboundSeq += 1
+				// 连续零入站计数立即清零：链路已证明存活，不得累积到判死
+				pingMisses = 0
 				// v1 只处理文本帧；ArrayBuffer（协议层 ping 等）忽略
 				if (typeof res.data === 'string') handleEnvelope(res.data as string)
 			})
@@ -794,6 +907,45 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 	return connecting
 }
 
+/**
+ * 【回前台复验 · 2026-12-11 同报障的第二道防线】
+ *
+ * App 退到后台时系统会冻结 JS 定时器：心跳与活性看门狗一起停摆，socket 在这期间
+ * 死掉也【不会】有任何回调。于是回到前台的第一时间，链路层可能处于「状态 ready、
+ * 实际已死」，而没有任何东西会去戳破它。
+ *
+ * 【判据必须是主动探活，绝不能用墙钟时间差 · 2026-12-12 code review 修复】
+ * 旧实现是 `Date.now() - lastInboundAt > HEARTBEAT_MS` 就判死。**后台时长在这里被
+ * 直接当成了静默时长**：用户只要在后台停留超过一个心跳周期（25s），回前台瞬间
+ * 健康的 socket 就会被拆链重建，连带 reject 掉这条连接上所有在途请求、触发离线
+ * 提示 —— 这本身就是一个「新引入的用户可见故障」，且恰好发生在用户切回来的那一刻。
+ *
+ * 改为事件驱动探活：发一个 ping，等 LINK_PROBE_MS；期间有**任何入站**即证明链路
+ * 活着（什么都不做，业务层自己的补帧会跑）；零入站才判死并立即重建。
+ *
+ * 【绝不重发任何帧】这里只处理连接，不碰在途请求的语义。
+ * 【不得叠连接】有在途 connect 时直接让位（connect 内部单飞）。
+ */
+export function reviveLink(): void {
+	if (manualClose) return
+	if (!gworkSignedIn().value) return
+	const target: string = targetDevice()
+	if (target.length === 0) return
+	// 有在途 connect：它自己会收尾，这里只让位，绝不叠第二条 socket
+	if (connecting != null) return
+	const task: UniSocketTask | null = socket
+	if (task != null && linkState.value === 'ready') {
+		// 冻结期间计数没涨，链路可能是活的也可能是死的：只有探活能区分。
+		// 判死后由 dropDeadLink 走离线通知 + 自愈，与看门狗同口径。
+		probeLinkThenJudge(t('link.disconnected'))
+		return
+	}
+	// disconnected / 退避中：撤掉退避定时器立即重连
+	cancelReconnect()
+	reconnectAttempt = 0
+	connect(target, false).then((): void => { }, (): void => { scheduleReconnect() })
+}
+
 /** 发送前确保链路可用：同设备已连直接过，否则重连 */
 export async function ensureConnected(deviceId: string): Promise<void> {
 	if (deviceId.length === 0) throw new Error(t('chat.deviceRequired'))
@@ -832,26 +984,37 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 			query: query,
 			cwd: cwd,
 			body: body,
-			contentType: contentType
+			contentType: contentType,
+			// v1.4 §2.2：声明本端能解 `bodyGz`。设备端**只在看到它时**才压缩，
+			// 故旧版桌面端（不认识该字段）不会压缩、新版桌面端不会给旧手机压缩——
+			// 两端版本差任意组合都安全。
+			acceptGz: true
 		}
 		return new Promise<ApiBody>((resolve, reject) => {
 			const timer: number = setTimeout((): void => {
+				const stale: PendingEntry | undefined = pending.get(reqId)
 				pending.delete(reqId)
+				// 【超时必须裁决链路，但不能误杀】帧已写进 socket 却 36s 没有回包，
+				// 这条 socket 可能已死（半开 / 后台被系统掐断）—— 不裁决的话调用方的
+				// 每一次重试都还是发往同一条死 socket，用户看到的就是「运行中信息不再
+				// 加载，只有计时在跳」。
+				//
+				// 【2026-12-12 code review 修复：慢请求 ≠ 死链路】旧实现无条件
+				// dropDeadLink。但内核跑长任务时单个 GET 完全可能超过 36s 而链路健康，
+				// 无条件拆链会连带 reject 同连接上其它**正常在途**的请求、触发离线提示
+				// 闪动 —— 比不拆链更糟。因此：
+				//  1) 这条连接上还飞着别的请求 ⇒ 链路是通的，只 reject 这一个，绝不拆链；
+				//  2) 否则主动探活（ping + 窗口）：有入站=链路活着，只 reject 这一个；
+				//     零入站=链路真死，拆链自愈。
+				if (stale != null && stale.owner != null && stale.owner === socket) {
+					const owner: UniSocketTask = stale.owner
+					if (!hasOtherInflight(owner)) probeLinkThenJudge(t('link.disconnected'))
+				}
 				reject(new Error(t('link.requestTimeout')))
 			}, REQUEST_TIMEOUT_MS)
 			const entry: PendingEntry = { resolve: resolve, reject: reject, timer: timer, owner: task }
 			pending.set(reqId, entry)
 			const text: string = JSON.stringify(envelope)
-
-			// v2：直连可用时优先走 DataChannel（省掉中继带宽与延迟）。
-			//
-			// 【安全要点】写在 `pending.set` 之后：P2pSession.send 成功即认为「已投递」，
-			// 失败返回 false 则**继续走中继**——绝不因为直连写失败就丢帧。
-			// 反过来，也绝不把「已写进直连」的帧标记为 undelivered 去重放：
-			// 直连是有序可靠通道，写成功即对端已受理，重放写请求会命中 busy 分支。
-			if (p2p != null && p2p.isReady() && p2p.send(text)) {
-				return
-			}
 
 			try {
 				task.send({

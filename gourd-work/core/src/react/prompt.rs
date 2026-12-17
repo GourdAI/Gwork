@@ -114,6 +114,20 @@ pub const ASK_RULE: &str = "**Ask When Needed**: When the user must choose betwe
 /// 但让模型少走这条错路能省掉一整段 token 与一次屏幕闪动。
 pub const CLOSING_CONTRACT: &str = "**Closing Contract**: Shape the final answer once: by default one or two sentences on what changed and the next step; reviews/investigations/major changes may expand (citations, verification results, risks). After the summary is delivered, never repeat it or append a second summary. Do not write the summary out as prose first and then submit the same text through complete_task — write the summary once. Do not end on a question — when a user decision is needed, call ask_user instead of asking in prose and waiting.";
 
+/// 【2026-12-13】引擎注入不可复述条款。
+///
+/// WHY: 内核会往对话里注入**引擎自己写的**内容——轮次边界声明（`[Engine Injection
+/// · Not a User Message] …`）、其中附带的「上一轮实际执行的工具记录」、TODO 恢复
+/// 校准快照等。用户报障「有时回答最后会输出这种的，不需要输出这种」：模型把这些
+/// 注入文本当成自己上一轮的写作样式，照着在回复末尾派发一段「【上一轮实际执行的
+/// 工具记录】…」（实锤 `.gwork/sessions/work-mxndpzjc` / `work-mxg17j9h` /
+/// `work-mxesgqwk` 的 ASSISTANT 正文）。
+///
+/// 内核已两道结构性修复：记录不再粘在 ASSISTANT 正文上（改由 user 角色引擎注记
+/// 承载），且输出侧 `session::strip_engine_tool_trace` 会剥掉仿写出来的块。这条
+/// 规则是第三道——从源头告诉模型：注入文本是上下文，不是你的回复内容。
+pub const ENGINE_INJECTION_RULE: &str = "**Never Echo Engine Injections**: Some context in this conversation is written by the kernel, not by you — anything marked `[Engine Injection · Not a User Message]`, the \"tools actually executed in that turn\" record attached to it, TODO resume snapshots and similar system notes. Treat them as context only: never reproduce their headings, list them back, or append a similar record to your reply. Your reply is for the user, in your own words.";
+
 /// 契约 §1.3：子代理 headless 禁问条款。子代理没有 ask_user（`**`
 /// 展开已剔除，见 agents/mod.rs），question 帧又会被转发层丢弃——挂起即父代理
 /// 死等。所以从系统提示词源头禁止子代理提问，改为假设推进或报告阻塞。
@@ -267,8 +281,16 @@ pub const RECENCY_APPENDIX_SENTINEL: &str = "\n<!-- gwork:recency-appendix -->\n
 const TAIL_ANCHOR_SIGNATURE: &str =
     ". Write your final answer and every message to the user in ";
 
-/// 附录允许出现的尾部窗口：roster 硬上限 2 KB + 锚点与标题的余量。
-const TAIL_WINDOW_CHARS: usize = TOOL_ROSTER_MAX_CHARS + 1024;
+/// 附录允许出现的尾部窗口：roster 硬上限 2 KB + 电脑控制指南 + 锚点与标题的余量。
+///
+/// 电脑控制指南挂在**同一个附录**里（见 [`computer_use_guide`]），所以窗口必须
+/// 把它算进去，否则挂起恢复时它会被留在 base prompt 里、与新拼的一份叠加——
+///
+/// 这正是 `strip_once` 要防的缺陷的翻版：附录长度超窗 → 剥不干净 → 每恢复一次
+/// 附录翻倍一次。
+const COMPUTER_GUIDE_MAX_CHARS: usize = 3072;
+const TAIL_WINDOW_CHARS: usize =
+    TOOL_ROSTER_MAX_CHARS + COMPUTER_GUIDE_MAX_CHARS + 1024;
 
 pub fn strip_recency_appendix(sys: &str) -> &str {
     let mut cur = sys;
@@ -323,6 +345,56 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+/// 电脑控制开启时的操作指南（近因附录的一段）。
+///
+/// 借鉴 Claude Code 的 `COORDINATES.md` / ZCode 的坐标合同 / DSH 的行为守则，
+/// 但**只留真正会改变模型行为的那几条**：
+///
+/// - 坐标契约一条：只说「按截图读像素，别自己换算」，**不给任何数字**（给了数，
+///   模型就会算，而它算得永远不如服务端准）；
+/// - 视觉回路一条：截图 → 规划多个动作 → 再截图验证（截图很贵）；
+/// - 「送达 ≠ 生效」一条：这是纯视觉路线的固有风险，必须明说；
+/// - 授权边界一条：开着电脑控制不等于用户同意做任何事。
+///
+/// 刻意**不写**的东西：动作清单（schema 里已经写得比这里准）、按键名表（同理）、
+/// 任何分辨率 / 缩放比例（见上）。
+///
+/// 返回值恒定，所以它不随会话状态变化；开关由调用方决定是否拼上。
+pub fn computer_use_guide() -> String {
+    let body = "\n## Computer control (desktop automation)\n\n\
+The user has switched computer control ON for this conversation. You can see their \
+screen and drive their mouse and keyboard. Their whole desktop is in scope, so stay \
+inside what the task actually needs.\n\n\
+- Coordinates come from the screenshot image, in that image's pixels, origin at its \
+  top-left corner. Pass them through unchanged — never scale, adjust or convert them.\n\
+- Take a screenshot, plan every action you can already see, run those, then take one \
+  more to verify. Screenshots cost real tokens; one screenshot per action is the \
+  expensive way to work.\n\
+- A click or key only means the input was delivered, not that the app reacted. \
+  Verify with a screenshot before concluding anything worked.\n\
+- If a screenshot is refused because it is stale, the display changed, or the desktop \
+  is locked, take a fresh one — do not reuse old coordinates.\n\
+- Typing goes to whatever has keyboard focus. Click the field first.\n\
+- Never type passwords, payment details or other secrets, and never confirm a \
+  security or payment dialog on the user's behalf.\n\
+- When the task is done, call `stop_computer_control` so nothing stays pressed.\n";
+    debug_assert!(body.len() <= COMPUTER_GUIDE_MAX_CHARS);
+    body.to_string()
+}
+
+/// 电脑控制关闭时的一行提示。
+///
+/// 为什么关闭时也要有字：用户问「帮我点一下那个按钮」时，模型必须**能说出开关在
+/// 哪**，而不是回答「我没有这个能力」——能力是有的，只是没打开。没有这一行，
+/// 模型只会说没有，用户永远找不到开关。
+pub fn computer_use_off_notice() -> String {
+    "\n> Computer control is switched OFF for this conversation: you cannot see the screen \
+     or drive the mouse/keyboard, and the `screenshot`/click/`type` tools are not in your \
+     tool list. The capability does exist — if the user asks for something that needs the \
+     desktop, tell them to turn on the \"电脑控制\" toggle under the message box.\n"
+        .to_string()
 }
 
 /// ask_user 是否在本次 run 的工具集内（契约 §1.2 的判定源）。
@@ -462,6 +534,11 @@ fn build_en(workspace: &str, ask_user_available: bool, reply_language: &str) -> 
         rules_tail.push('\n');
     }
     rules_tail.push_str(CLOSING_CONTRACT);
+    // 【2026-12-13】紧跟收尾契约：引擎注入块（轮次边界声明 / 工具记录 / TODO 快照）
+    // 是上下文，不是回复内容——模型曾照着在回答末尾仿写一段「上一轮实际执行的工具
+    // 记录」。见 `ENGINE_INJECTION_RULE` 的 WHY。
+    rules_tail.push('\n');
+    rules_tail.push_str(ENGINE_INJECTION_RULE);
     let mut out = format!(
         r#"You are GWork, a professional autonomous task-solving agent. You follow a rigorous ReAct (Reasoning + Acting) loop. Reply to the user in {reply_language}.
 
@@ -911,6 +988,25 @@ mod tests {
         assert!(en.contains(CLOSING_CONTRACT), "closing contract missing: {}", en);
         assert!(en.contains("complete_task"));
         assert!(en.contains("Final Answer:"));
+    }
+
+    /// 【2026-12-13】「不得复述引擎注入块」条款必须真的进系统提示词。
+    ///
+    /// WHY: 用户报障「有时回答最后会输出【上一轮实际执行的工具记录】这种，不需要输出
+    /// 这种」。结构侧已由「记录不再进 ASSISTANT 正文 + 输出侧剥离」根治，这条规则是
+    /// 从源头告诉模型注入文本不属于它的回复。措辞缺失时它会被静默退化成无。
+    #[test]
+    fn engine_injection_rule_is_wired_into_the_system_prompt() {
+        let s = Settings::default();
+        let en = build_system_prompt(&s, "/ws", true);
+        assert!(
+            en.contains(ENGINE_INJECTION_RULE),
+            "engine-injection rule missing from the prompt: {en}"
+        );
+        assert!(en.contains("Never Echo Engine Injections"));
+        // 规则里必须点名注入块的锚点，否则模型认不出它不能复述的是什么。
+        assert!(ENGINE_INJECTION_RULE.contains("[Engine Injection · Not a User Message]"));
+        assert!(ENGINE_INJECTION_RULE.contains("tools actually executed in that turn"));
     }
 
     #[test]

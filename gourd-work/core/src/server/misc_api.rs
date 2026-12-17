@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Query, RawForm, State};
 use axum::{Form, Json};
 
-use super::{bind_session_cwd, AppState};
+use super::AppState;
 
 #[derive(serde::Deserialize, Default)]
 pub struct SessionQuery {
@@ -23,16 +23,21 @@ fn valid_session(id: &str) -> bool {
 /// The queue lives at `<sessionDir>/queue.json` (Java `QueueFileHelper`), and the
 /// session directory depends on the project binding: a project session's queue is
 /// under `<projectRoot>/.gwork/sessions/<sid>/`, a global one under
-/// `~/.gwork/sessions/<sid>/`. Resolving through `bind_session_cwd` keeps the two
-/// kernels reading and writing the *same* file, so a message queued by one is
-/// visible to the other (the frontend explicitly supports that cross-instance
-/// case). Skipping the header would silently split the queue across two files.
+/// `~/.gwork/sessions/<sid>/`. Resolving through the **read-only** routing twin
+/// keeps the two kernels reading and writing the *same* file, so a message queued
+/// by one is visible to the other (the frontend explicitly supports that
+/// cross-instance case). Skipping the header would silently split the queue across
+/// two files.
+///
+/// 【2026-12-13 为什么不能走 `bind_session_cwd`】它是「绑定 + 立即持久化到
+/// `session-roots.json`」的写操作，而 `queue_list` 是桌面端轮询的**读接口**：
+/// 带着陈旧/错误 root 的一次轮询就能把一个已有会话改绑到别的项目根，造成
+/// 「数据在 A 目录、绑定指向 B 根」的错位态。该会话在 `chat_sessions` 的全局视图
+/// （按 `bound_root(id).is_none()` 过滤）与项目视图（只列该项目目录）里都不出现，
+/// 用户侧就是「历史会话在桌面端找不到了」。GET 必须按已有归属路由。
 fn queue_dir(state: &AppState, session_id: &str, headers: &axum::http::HeaderMap) -> std::path::PathBuf {
-    let cwd = headers
-        .get("x-session-cwd")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let store = bind_session_cwd(state, session_id, cwd.as_deref());
+    let cwd = super::cwd_header_of(headers);
+    let store = super::route_session_cwd(state, session_id, cwd.as_deref());
     store.session_dir_pub(session_id)
 }
 

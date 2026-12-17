@@ -10,6 +10,8 @@
 //! batch frames for parallel tool calls, and context_size reporting.
 
 pub mod prompt;
+mod direct;
+pub use direct::DirectSubagent;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -305,6 +307,7 @@ pub struct ReActConfig {
     /// 置位；透传到 `ToolContext`，让 todo 工具 footer 的恢复 [提示] 行只在校准
     /// 语境出现。常规 run（含 ask_user/HITL 的正常挂起恢复）保持 false。
     pub resume_calibration: bool,
+
 }
 
 /// Model first-token latency (ms): model-call request start → first upstream frame.
@@ -323,6 +326,17 @@ fn ttft_ms_since(
 ) -> Option<u64> {
     let first = first_frame?;
     Some(first.saturating_duration_since(started_at).as_millis() as u64)
+}
+
+/// Hide long-term-memory capabilities from the model when memory is disabled.
+fn filter_memory_tool_definitions(
+    mut defs: Vec<crate::llm::ToolDefinition>,
+    enabled: bool,
+) -> Vec<crate::llm::ToolDefinition> {
+    if !enabled {
+        defs.retain(|def| !def.function.name.starts_with("memory_"));
+    }
+    defs
 }
 
 /// Why the run stopped.
@@ -361,6 +375,17 @@ pub struct ReActResult {
     /// For suspension: the tool_call_id of the tool that triggered it.
     /// Needed on resume to inject a proper `tool` role message.
     pub pending_tool_call_id: Option<String>,
+    /// Chain-of-thought of the turn that produced `final_answer`, for the
+    /// persisted ASSISTANT row.
+    ///
+    /// 【2026-12 DeepSeek】末轮答案**不进** `messages`（run 在 END 处直接 return），
+    /// 所以它那一轮的 `reasoning_content` 无法从消息数组派生——而官方要求带 tools
+    /// 时回传**所有先前轮次**的 CoT。少了这个字段，跨轮重建出的历史里上一轮答案就是
+    /// 一条裸 assistant 文本，下一轮请求必然 400。
+    ///
+    /// 正常 END 与门禁打回共用同一个来源：打回时 CoT 随消息入史（回放已由消息数组
+    /// 承担），此处只在**真正 END** 的两条路径上填，避免同一轮 CoT 落盘两次。
+    pub final_reasoning: Option<String>,
 }
 
 impl ReActResult {
@@ -391,8 +416,22 @@ impl ReActAgent {
         frame_tx: mpsc::UnboundedSender<Frame>,
         cancel: CancellationToken,
     ) -> ReActResult {
+        self.run_with_direct_subagent(config, history, frame_tx, cancel, None)
+            .await
+    }
+
+    /// A fresh submission may request one deterministic foreground delegation.
+    /// Ordinary turns and suspension resumes use `run`, never infer it from history.
+    pub async fn run_with_direct_subagent(
+        &self,
+        config: &ReActConfig,
+        history: Vec<ChatMessage>,
+        frame_tx: mpsc::UnboundedSender<Frame>,
+        cancel: CancellationToken,
+        direct_subagent: Option<DirectSubagent>,
+    ) -> ReActResult {
         let mut result = self
-            .run_inner(config, history, frame_tx.clone(), cancel)
+            .run_inner(config, history, frame_tx.clone(), cancel, direct_subagent)
             .await;
 
         // SINGLE TERMINAL GATE. Every abnormal exit inside `run_inner` emits an
@@ -502,6 +541,7 @@ impl ReActAgent {
         history: Vec<ChatMessage>,
         frame_tx: mpsc::UnboundedSender<Frame>,
         cancel: CancellationToken,
+        direct_subagent: Option<DirectSubagent>,
     ) -> ReActResult {
         // 官方模型未登录时构造失败：发一个 error 帧并走统一的 done 出口，
         // 不能 panic，也不能拿空 key 向官方 relay 发请求。
@@ -527,6 +567,7 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
+                    final_reasoning: None,
                 };
             }
         };
@@ -589,6 +630,10 @@ impl ReActAgent {
             .registry
             .definitions_async(&config.settings.permission, Some(&gate))
             .await;
+        let tool_defs = filter_memory_tool_definitions(
+            tool_defs,
+            config.settings.general.memory_enabled,
+        );
         // ── Tool-visibility guard (Qoder / ZCode / Java parity) ──────────────
         // The wire `tools` field is the ONLY schema source; the system prompt
         // gets a compact NAME-ONLY roster derived from this exact same list,
@@ -640,11 +685,21 @@ impl ReActAgent {
         // 翻倍一次，实测 643 → 1305 字符。剥掉后重新拼，而不是「有就跳过」，是为了让
         // locale 与工具集反映**当前**状态：用户完全可能在悬挂期间改过它们。
         let base_sys_text = crate::react::prompt::strip_recency_appendix(&raw_sys_text);
+        // 电脑控制指南拼在 roster **之前**、尾锚点**之后**都不对：它和 roster 同属
+        // 「当前 run 的能力」段，但尾锚点必须是最后一个近因位置。所以顺序是
+        // roster → 指南 → 尾锚点。三者同属一份附录，一起被 `strip_recency_appendix`
+        // 剥掉再重拼，挂起恢复多少次都只有一份。
+        let computer_note = if gate.computer_allowed {
+            crate::react::prompt::computer_use_guide()
+        } else {
+            crate::react::prompt::computer_use_off_notice()
+        };
         let sys_text = format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
             base_sys_text,
             crate::react::prompt::RECENCY_APPENDIX_SENTINEL,
             visibility_note,
+            computer_note,
             crate::react::prompt::reply_language_anchor(&config.settings)
         );
         if messages.first().is_some_and(|m| m.role == Role::System) {
@@ -935,6 +990,70 @@ impl ReActAgent {
             }};
         }
 
+
+        // Consume the composer route once, outside all model turns/retries. Both
+        // execution paths share this context and the registry's existing gate.
+        let tool_context = |tool_call_id: &str| ToolContext {
+            workspace: config.workspace.clone(),
+            session_dir: config.session_dir.clone(),
+            session_id: config.session_id.clone(),
+            // Stamp this invocation's tool_call_id so suspension frames
+            // carry the same actionId the resume path persists.
+            tool_call_id: tool_call_id.to_owned(),
+            run_id: config.run_id.clone(),
+            frame_tx: Some(frame_tx.clone()),
+            access_mode: config.access_mode.clone(),
+            // Live tier handle: the gates re-resolve per invocation so a
+            // mid-run picker switch takes effect on the very next tool call.
+            access_override: config.access_override.clone(),
+            cancel: cancel.clone(),
+            hitl_approved: config.hitl_approved,
+            change_ledger: config.change_ledger.clone(),
+            // Raw configured literals, resolved at judgement time so `~`
+            // and environment variables follow runtime changes (Java
+            // `HitlStrategy.java:492`).
+            bash_exempt_dirs: config.settings.permission.bash_exempt_dirs.clone(),
+            resume_calibration: config.resume_calibration,
+            gate: Some(gate.clone()),
+            subagent_depth: config.subagent_depth,
+            root_session_id: config.root_session_id.clone(),
+            thinking: config.thinking.clone(),
+            // Model and settings of *this* run, so `task`/`multitask`
+            // delegate on what the conversation actually selected rather
+            // than re-deriving a global default (see `ToolContext::model`).
+            model: run_model.clone(),
+            settings: run_settings.clone(),
+        };
+
+        if let Some(request) = direct_subagent {
+            let call_id = format!("direct-{}", uuid::Uuid::new_v4());
+            let tool_ctx = tool_context(&call_id);
+            if let Err((stop_reason, message)) = direct::execute(
+                &self.registry, request, config, &tool_ctx, &mut messages, &mut seq,
+            ).await {
+                if stop_reason == StopReason::Cancelled {
+                    steer_exit!(Frame::steer_cancelled, false);
+                    emit!(Frame::done(&config.session_id));
+                } else {
+                    emit!(Frame::error(&config.session_id, &message));
+                }
+                return ReActResult {
+                    final_answer: message,
+                    turns_used: turns,
+                    usage: total_usage,
+                    stop_reason,
+                    next_seq: seq,
+                    messages,
+                    pending_command: None,
+                    pending_timeout_ms: None,
+                    pending_background: false,
+                    pending_tool_call_id: None,
+                    final_reasoning: None,
+                };
+            }
+            evidence_calls += 1;
+        }
+
         loop {
             // 【2026-11 用户决策】重试不再烧轮次：同一次模型调用的重试
             // （retry_of_same_call）不递增 turns。旧实现 turns += 1 无条件
@@ -977,6 +1096,7 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
+                    final_reasoning: None,
                 };
             }
 
@@ -1086,6 +1206,7 @@ impl ReActAgent {
                             pending_timeout_ms: None,
                             pending_background: false,
                             pending_tool_call_id: None,
+                            final_reasoning: None,
                         };
                     }
                     // Java: `addTurns = max(10, initialMaxTurns / 2)`
@@ -1122,6 +1243,7 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
+                    final_reasoning: None,
                 };
             }
 
@@ -1228,24 +1350,39 @@ impl ReActAgent {
                         pending_timeout_ms: None,
                         pending_background: false,
                         pending_tool_call_id: None,
+                        final_reasoning: None,
                     };
                 }
             };
 
             // Accumulate the response
             let mut content_buf = String::new();
-            // Thinking/reasoning text of this round, accumulated for the
-            // **corruption gate only** — never fed back into `messages`
-            // (`ChatMessage` has no reasoning field; Java keeps its
-            // `streamedReasoningBuf` for replay suppression, not history).
+            // Thinking/reasoning text of this round, for **display + the corruption
+            // gate**. Every thinking delta lands here regardless of which wire key
+            // carried it.
             //
-            // It must exist because `ReasoningDelta` is emit-only: without a
+            // The gate needs it because `ReasoningDelta` is emit-only: without a
             // buffer the gate can only see `content_buf`, so a turn whose
             // damage lands in the *thinking* block passes as clean. That is the
             // reported "思考也有乱码" case — long-thinking models emit minutes of
             // reasoning with zero content, so on those runs the gate would have
             // had nothing to look at at all.
             let mut reasoning_buf = String::new();
+            // The subset of `reasoning_buf` that arrived on `reasoning_content` —
+            // the **only** key DeepSeek's request schema accepts back. This, not
+            // `reasoning_buf`, is what gets attached to the assistant message.
+            //
+            // 【2026-12 DeepSeek】回放是**协议要求**而非上下文增强：官方 thinking
+            // mode 规定带 tools 的请求必须把每一轮 `reasoning_content` 完整回传，
+            // 否则 400；而内核此前根本没有这个字段，注释还明写「never fed back into
+            // messages」，于是每个带 tools 的多轮请求都被判 400，重试同一 payload
+            // 永远无法自愈。
+            //
+            // 刻意与 `reasoning_buf` 分开：一个只用 `reasoning` 键的网关（或
+            // Anthropic / Gemini / Responses 的 thinking）产生的文本仍然要显示、仍然
+            // 要过腐蚀门禁，但**绝不能回放**——给不认识该字段的 provider 多发一个未知
+            // 字段，正是会让原本正常的模型报 400 的路径。
+            let mut replay_buf = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             let mut stream_error: Option<String> = None;
             // P2 caps 1+2 start when the first byte of *this* stream is
@@ -1371,6 +1508,7 @@ impl ReActAgent {
                             messages,
                             pending_command: None, pending_timeout_ms: None, pending_background: false,
                             pending_tool_call_id: None,
+                            final_reasoning: None,
                         };
                     }
                 };
@@ -1406,8 +1544,15 @@ impl ReActAgent {
                             ));
                         }
                     }
-                    StreamEvent::ReasoningDelta(delta) => {
+                    StreamEvent::ReasoningDelta { text: delta, replayable } => {
+                        // Display buffer always takes every thinking delta (the
+                        // corruption gate must see all of it). The replay buffer
+                        // takes **only** text that arrived on a key DeepSeek's
+                        // request schema accepts back — see `ReasoningDelta`.
                         reasoning_buf.push_str(&delta);
+                        if replayable {
+                            replay_buf.push_str(&delta);
+                        }
                         emit!(Frame::reason(&config.session_id, &delta));
                         let now = std::time::Instant::now();
                         if first_content_at.is_none() {
@@ -1639,6 +1784,7 @@ impl ReActAgent {
                         );
                         content_buf.clear();
                         reasoning_buf.clear();
+                        replay_buf.clear();
                         tool_calls.clear();
                         // A transport retry discards the partial deltas: the timed
                         // decode segment of the aborted attempt must start over too.
@@ -1858,6 +2004,7 @@ impl ReActAgent {
                             pending_timeout_ms: None,
                             pending_background: false,
                             pending_tool_call_id: None,
+                            final_reasoning: None,
                         };
                     }
                 } else {
@@ -1896,6 +2043,7 @@ impl ReActAgent {
                         // only thing left on screen from this attempt.
                         content_buf.clear();
                         reasoning_buf.clear();
+                        replay_buf.clear();
                         tool_calls.clear();
                         args_progress.clear();
                         finish_reason.clear();
@@ -1934,6 +2082,7 @@ impl ReActAgent {
                         pending_timeout_ms: None,
                         pending_background: false,
                         pending_tool_call_id: None,
+                        final_reasoning: None,
                     };
                 }
             }
@@ -2029,6 +2178,7 @@ impl ReActAgent {
                     // concatenate-onto-garbage bug.
                     content_buf.clear();
                     reasoning_buf.clear();
+                    replay_buf.clear();
                     tool_calls.clear();
                     args_progress.clear();
                     finish_reason.clear();
@@ -2110,6 +2260,7 @@ impl ReActAgent {
                         pending_timeout_ms: None,
                         pending_background: false,
                         pending_tool_call_id: None,
+                        final_reasoning: None,
                     };
                 }
 
@@ -2195,6 +2346,7 @@ impl ReActAgent {
                     // attempt already rendered.
                     content_buf.clear();
                     reasoning_buf.clear();
+                    replay_buf.clear();
                     tool_calls.clear();
                     args_progress.clear();
                     finish_reason.clear();
@@ -2255,12 +2407,20 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
+                    final_reasoning: None,
                 };
             }
 
             if tool_calls.is_empty() {
                 // No tool calls → final answer
-                let answer = content_buf.trim().to_string();
+                //
+                // 【2026-12-13】先剥掉引擎工具记录块（`strip_engine_tool_trace`）：模型
+                // 有时会仿写一段「【上一轮实际执行的工具记录】…」贴在回复末尾（用户
+                // 报障「有时最后会输出这种的，不需要输出这种」）。它是内核的历史注记，
+                // 不属于给用户看的回答——不剥掉就会被落盘、被下一轮再注入、越滚越多。
+                // 保底的 `text_replace` 在 END 处发（见下方）。
+                let raw_answer = content_buf.trim().to_string();
+                let answer = crate::session::strip_engine_tool_trace(&raw_answer);
 
                 // P1: empty-output handling. Neither text nor tool calls can
                 // never be progress; the old code fell straight through to
@@ -2310,6 +2470,7 @@ impl ReActAgent {
                         pending_timeout_ms: None,
                         pending_background: false,
                         pending_tool_call_id: None,
+                        final_reasoning: None,
                     };
                 }
                 empty_rounds = 0;
@@ -2356,7 +2517,15 @@ impl ReActAgent {
                         // The declaration must enter history, otherwise the check
                         // prompt follows the previous user message and the model
                         // cannot see what it just said.
-                        messages.push(ChatMessage::assistant(answer.clone()));
+                        //
+                        // 【2026-12 DeepSeek】带 CoT 入史：这条路径 `continue` 后会在
+                        // 同 run 内再次请求，而带 tools 的请求必须回传**每一轮**的
+                        // `reasoning_content`，否则 400（见
+                        // `ChatMessage::reasoning_content`）。
+                        messages.push(ChatMessage::assistant_with_reasoning(
+                            answer.clone(),
+                            &replay_buf,
+                        ));
                         messages.push(ChatMessage::user(completion_check_prompt(
                             converge_deferred,
                         )));
@@ -2395,7 +2564,14 @@ impl ReActAgent {
                     );
                     // 回答必须入史，否则校验提示紧跟在上一条 user 消息后面，
                     // 模型看不到自己刚说了什么（与收敛/后台门禁同一处理）。
-                    messages.push(ChatMessage::assistant(answer.clone()));
+                    //
+                    // 【2026-12 DeepSeek】带 CoT 入史：此处 `continue` 后会在同 run 内
+                    // 再次请求，而带 tools 的请求必须回传**每一轮**的
+                    // `reasoning_content`，否则 400。
+                    messages.push(ChatMessage::assistant_with_reasoning(
+                        answer.clone(),
+                        &replay_buf,
+                    ));
                     messages.push(ChatMessage::user(evidence_check_prompt(evidence_deferred)));
                     continue;
                 }
@@ -2423,7 +2599,13 @@ impl ReActAgent {
                     );
                     // The reply must enter history, or the check prompt follows the
                     // previous user message and the model cannot see what it said.
-                    messages.push(ChatMessage::assistant(answer.clone()));
+                    //
+                    // 【2026-12 DeepSeek】带 CoT 入史（同上：此处 `continue` 后会在同
+                    // run 内再次请求，带 tools 时缺 `reasoning_content` 即 400）。
+                    messages.push(ChatMessage::assistant_with_reasoning(
+                        answer.clone(),
+                        &replay_buf,
+                    ));
                     messages.push(ChatMessage::user(bg_gate::background_gate_prompt(
                         bg_deferred,
                         running,
@@ -2432,6 +2614,12 @@ impl ReActAgent {
                 }
 
                 let elapsed = started_at.elapsed().as_millis() as u64;
+                // 【2026-12-13】正文已被逐 token 渲染，若上面剥掉了引擎工具记录块，
+                // 这里就地 replace 一次：整段替换成本轮最后一个正文段（与 complete_task
+                // 收尾同一契约），屏幕上不留那段记录。未剥到东西时一个帧都不多发。
+                if answer != raw_answer {
+                    emit!(Frame::text_replace(&config.session_id, &answer));
+                }
                 emit!(Frame::trace(
                     &config.session_id,
                     &config.model.name,
@@ -2458,6 +2646,11 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
+                    // 【2026-12 DeepSeek】末轮答案不入 `messages`，它的 CoT 只能从
+                    // `reasoning_buf` 取——落盘后由 `to_chat_messages` 还原，下一轮
+                    // 带 tools 的请求才不会因缺这一轮的 `reasoning_content` 而 400。
+                    final_reasoning: (!replay_buf.is_empty())
+                        .then(|| replay_buf.clone()),
                 };
             }
 
@@ -2502,6 +2695,13 @@ impl ReActAgent {
             }
 
             // Add the assistant message with tool_calls to history
+            //
+            // 【2026-12 DeepSeek thinking mode】本轮的 `reasoning_content` 必须随
+            // assistant 消息一起入史：官方规定带 tools 的请求要把**所有先前轮次**的
+            // `reasoning_content` 完整回传，否则直接 400（见
+            // `ChatMessage::reasoning_content`）。这里挂了字段，下一轮请求才可能带上它。
+            //
+            // 上游没产出思维链时保持 `None`（而不是空串），wire 上逐字节零变化。
             let assistant_msg = ChatMessage {
                 role: Role::Assistant,
                 content: if content_buf.is_empty() {
@@ -2512,6 +2712,7 @@ impl ReActAgent {
                 tool_calls: Some(tool_calls.clone()),
                 tool_call_id: None,
                 name: None,
+                reasoning_content: (!replay_buf.is_empty()).then(|| replay_buf.clone()),
             };
             messages.push(assistant_msg);
 
@@ -2588,6 +2789,7 @@ impl ReActAgent {
                         pending_timeout_ms: None,
                         pending_background: false,
                         pending_tool_call_id: None,
+                        final_reasoning: None,
                     };
                 }
 
@@ -2635,37 +2837,7 @@ impl ReActAgent {
                 let output = if tc.function.name == "complete_task" && batch_has_ask {
                     ToolOutput::err(COMPLETE_TASK_WITH_ASK_ERROR)
                 } else {
-                    let tool_ctx = ToolContext {
-                        workspace: config.workspace.clone(),
-                        session_dir: config.session_dir.clone(),
-                        session_id: config.session_id.clone(),
-                        // Stamp this invocation's tool_call_id so suspension frames
-                        // carry the same actionId the resume path persists.
-                        tool_call_id: tc.id.clone(),
-                        run_id: config.run_id.clone(),
-                        frame_tx: Some(frame_tx.clone()),
-                        access_mode: config.access_mode.clone(),
-                        // Live tier handle: the gates re-resolve per invocation so a
-                        // mid-run picker switch takes effect on the very next tool call.
-                        access_override: config.access_override.clone(),
-                        cancel: cancel.clone(),
-                        hitl_approved: config.hitl_approved,
-                        change_ledger: config.change_ledger.clone(),
-                        // Raw configured literals, resolved at judgement time so `~`
-                        // and environment variables follow runtime changes (Java
-                        // `HitlStrategy.java:492`).
-                        bash_exempt_dirs: config.settings.permission.bash_exempt_dirs.clone(),
-                        resume_calibration: config.resume_calibration,
-                        gate: Some(gate.clone()),
-                        subagent_depth: config.subagent_depth,
-                        root_session_id: config.root_session_id.clone(),
-                        thinking: config.thinking.clone(),
-                        // Model and settings of *this* run, so `task`/`multitask`
-                        // delegate on what the conversation actually selected rather
-                        // than re-deriving a global default (see `ToolContext::model`).
-                        model: run_model.clone(),
-                        settings: run_settings.clone(),
-                    };
+                    let tool_ctx = tool_context(&tc.id);
 
                     let started = std::time::Instant::now();
                     // Cancellation must race the **whole tool execution**, not merely be
@@ -2739,6 +2911,7 @@ impl ReActAgent {
                                 messages,
                                 pending_command: None, pending_timeout_ms: None, pending_background: false,
                                 pending_tool_call_id: None,
+                                final_reasoning: None,
                             };
                         }
                         output = self.registry.execute(&tc.function.name, args, &tool_ctx) => output,
@@ -2779,6 +2952,7 @@ impl ReActAgent {
                                 pending_timeout_ms: None,
                                 pending_background: false,
                                 pending_tool_call_id: Some(tc.id.clone()),
+                                final_reasoning: None,
                             };
                         }
                         crate::tools::SuspendKind::Hitl => {
@@ -2808,6 +2982,7 @@ impl ReActAgent {
                                 pending_timeout_ms: suspend.timeout_ms,
                                 pending_background: suspend.background,
                                 pending_tool_call_id: Some(tc.id.clone()),
+                                final_reasoning: None,
                             };
                         }
                     }
@@ -2840,7 +3015,9 @@ impl ReActAgent {
                 // tool result（ok(summary)）仍照常入史，保证 tool_call→result 配对
                 // 完整；summary 的呈现走批末的 text 帧，不走 action_end。
                 if tc.function.name == "complete_task" && !output.is_error {
-                    completed_summary = Some(output.text.clone());
+                    // 【2026-12-13】summary 是交付给用户的最终回答，同样要剥掉引擎工具
+                    // 记录块——模型可能把它塞进 summary 里（与纯文本 END 同一处理）。
+                    completed_summary = Some(crate::session::strip_engine_tool_trace(&output.text));
                 }
 
                 // Loop-guard evidence (progress awareness): hash the *full*
@@ -2960,7 +3137,13 @@ impl ReActAgent {
                     );
                     // 回答必须入史，否则校验提示紧跟在上一条 user 消息后面，模型看不到
                     // 自己刚交付了什么（与纯文本分支同一处理）。
-                    messages.push(ChatMessage::assistant(summary.clone()));
+                    //
+                    // 【2026-12 DeepSeek】带 CoT 入史（同上：此处 `continue` 后会在同
+                    // run 内再次请求，带 tools 时缺 `reasoning_content` 即 400）。
+                    messages.push(ChatMessage::assistant_with_reasoning(
+                        summary.clone(),
+                        &replay_buf,
+                    ));
                     messages.push(ChatMessage::user(evidence_check_prompt(evidence_deferred)));
                     continue;
                 }
@@ -3004,6 +3187,11 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
+                    // 【2026-12 DeepSeek】同上：落盘的 ASSISTANT 行是 `summary`，
+                    // 而产生它的这一轮 CoT 只在 `reasoning_buf` 里（`messages` 中的
+                    // tool_calls 不跨轮落盘），必须显式带出来。
+                    final_reasoning: (!replay_buf.is_empty())
+                        .then(|| replay_buf.clone()),
                 };
             }
 
@@ -3864,7 +4052,42 @@ fn corrupt_argument_calls(tool_calls: &[ToolCall]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{FunctionCall, ToolCall};
+    use crate::llm::{ChatMessage, FunctionCall, Role, ToolCall};
+
+    #[test]
+    fn direct_subagent_parser_requires_a_registered_visible_line_prefix() {
+        use crate::agents::AgentManager;
+        use crate::react::DirectSubagent;
+
+        let manager = AgentManager::builtin();
+        let parse = |s: &str| {
+            let (name, prompt) = DirectSubagent::split(s)?;
+            DirectSubagent::from_roster(name, prompt, &manager)
+        };
+        let selected = parse("@explore inspect this").expect("visible built-in is selectable");
+        assert_eq!(selected.agent_name, "explore");
+        assert_eq!(selected.prompt, "inspect this");
+
+        let skill = parse("@explore /audit inspect this").unwrap();
+        assert_eq!(skill.prompt, "/audit inspect this", "slash skill text must be preserved");
+        let with_attachment = skill.with_prefix("[附件: uploads/spec.pdf]");
+        assert!(with_attachment.prompt.starts_with("[附件: uploads/spec.pdf]\n/audit inspect this"));
+
+        assert!(parse("@unknown inspect this").is_none(), "unknown agent remains ordinary text");
+        assert!(parse("@bash inspect this").is_some(), "registered hidden agents may be explicitly selected");
+        for input in [
+            "send to alice@example.org",
+            "prefix @explore inspect",
+            "\n@explore inspect",
+            "@ explore inspect",
+            "@explore",
+            "@explore-name! inspect",
+            "/explore inspect",
+        ] {
+            assert!(DirectSubagent::split(input).is_none(), "must not parse {input:?}");
+        }
+    }
+
 
     // ─── TTFT (time to first token) ─────────────────────────────────────────
 
@@ -4023,6 +4246,7 @@ mod tests {
             tool_calls: Some(ids.iter().map(|(id, n)| call(id, n)).collect()),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -4099,6 +4323,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn memory_tool_definitions_follow_feature_switch() {
+        let defs = || {
+            vec![
+                crate::llm::ToolDefinition::new("memory_extract", "extract", serde_json::json!({})),
+                crate::llm::ToolDefinition::new("memory_search", "search", serde_json::json!({})),
+                crate::llm::ToolDefinition::new("memory_recall", "recall", serde_json::json!({})),
+                crate::llm::ToolDefinition::new("memory_custom", "custom", serde_json::json!({})),
+                crate::llm::ToolDefinition::new("read", "read", serde_json::json!({})),
+            ]
+        };
+        fn names(defs: &[crate::llm::ToolDefinition]) -> Vec<String> {
+            defs.iter()
+                .map(|def| def.function.name.clone())
+                .collect()
+        }
+
+        let disabled = filter_memory_tool_definitions(defs(), false);
+        assert_eq!(names(&disabled), vec!["read".to_string()]);
+
+        let enabled = defs();
+        let original_names = names(&enabled);
+        let enabled = filter_memory_tool_definitions(enabled, true);
+        assert_eq!(names(&enabled), original_names);
+    }
+
+    /// Pin the actual run path: filtering must happen after the async registry
+    /// snapshot but before wire tools, the system roster, and token accounting.
+    #[test]
+    fn memory_tool_filter_is_wired_before_visibility_and_token_estimation() {
+        let src = include_str!("mod.rs");
+        let product = src.split("#[cfg(test)]").next().unwrap_or("");
+        let run_inner = product
+            .split_once("async fn run_inner(")
+            .and_then(|(_, rest)| rest.split_once("/// Marker written for a tool call").map(|(body, _)| body))
+            .expect("run_inner body must be locatable");
+
+        let definitions = run_inner
+            .find(".definitions_async(")
+            .expect("async registry definitions must be requested");
+        let filter = run_inner
+            .find("let tool_defs = filter_memory_tool_definitions(")
+            .expect("memory definitions must be filtered in run_inner");
+        let wire_tools = run_inner
+            .find("let tools =")
+            .expect("wire tools must be built");
+        let roster = run_inner
+            .find("tool_roster_prompt(tools.as_deref())")
+            .expect("roster must use the filtered tools");
+        let token_estimate = run_inner
+            .find("estimate_tools_tokens(&tool_defs)")
+            .expect("token estimation must use the filtered definitions");
+
+        assert!(definitions < filter, "filter must follow registry definitions");
+        assert!(filter < wire_tools, "filter must precede wire tools");
+        assert!(filter < roster, "filter must precede the tool roster");
+        assert!(filter < token_estimate, "filter must precede token estimation");
+        assert!(
+            run_inner.contains("config.settings.general.memory_enabled"),
+            "the filter must use the run's memory_enabled setting"
+        );
+    }
+
     // ─── terminal done gate (abnormal exits must close the UI) ───────────
 
     /// Every `Error` / `MaxTurns` return inside `run_inner` emits `error` but
@@ -4153,8 +4440,8 @@ mod tests {
         );
         let done_in_inner = inner.matches("emit!(Frame::done(").count();
         assert!(
-            done_in_inner == 6,
-            "only the 4 cancel paths + completion + complete_task direct-through should own a done; got {done_in_inner}"
+            done_in_inner == 7,
+            "only the 4 existing cancel paths + direct-route cancellation + completion + complete_task direct-through should own a done; got {done_in_inner}"
         );
         // Wiring guard: the pure function below is unit-tested, but that proves
         // nothing about whether `run()` actually calls it. A mutation that
@@ -4708,9 +4995,12 @@ mod tests {
             "门禁必须注入证据校验提示"
         );
         // 回答必须先入史，否则校验提示紧跟上一条 user 消息，模型看不到自己说了什么。
+        // 【2026-12 DeepSeek】入史的 assistant 必须带本轮 `reasoning_content`（带 tools
+        // 的请求缺它即 400），所以断言的是 `assistant_with_reasoning` 而不是裸
+        // `assistant`——后者会把回放能力从这一处悄悄拿掉。
         assert!(
-            norm.contains("messages.push(ChatMessage::assistant(answer.clone()));messages.push(ChatMessage::user(evidence_check_prompt"),
-            "被拦的回答必须先入史再注入校验"
+            norm.contains("messages.push(ChatMessage::assistant_with_reasoning(answer.clone(),&replay_buf,));messages.push(ChatMessage::user(evidence_check_prompt"),
+            "被拦的回答必须先入史（含 CoT）再注入校验"
         );
     }
 
@@ -4731,6 +5021,7 @@ mod tests {
             tool_calls: Some(vec![call("c1", "todowrite")]),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }];
         assert!(
             crate::session::build_tool_trace(&msgs).is_empty(),
@@ -4743,6 +5034,7 @@ mod tests {
             tool_calls: Some(vec![call("c2", "read")]),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         });
         let trace = crate::session::build_tool_trace(&msgs);
         assert_eq!(trace.len(), 1, "read 必须进入轨迹");
@@ -4772,6 +5064,7 @@ mod tests {
                     tool_calls: Some(vec![call]),
                     tool_call_id: None,
                     name: None,
+                    reasoning_content: None,
                 },
                 ChatMessage::tool_result("c1", result),
             ])
@@ -4833,8 +5126,8 @@ mod tests {
             "被拦时必须留下可核查的日志"
         );
         assert!(
-            norm.contains("messages.push(ChatMessage::assistant(summary.clone()));messages.push(ChatMessage::user(evidence_check_prompt"),
-            "被拦的 summary 必须先入史再注入校验（否则模型看不到自己刚交付了什么）"
+            norm.contains("messages.push(ChatMessage::assistant_with_reasoning(summary.clone(),&replay_buf,));messages.push(ChatMessage::user(evidence_check_prompt"),
+            "被拦的 summary 必须先入史（含 CoT）再注入校验（否则模型看不到自己刚交付了什么）"
         );
     }
 
@@ -5404,8 +5697,8 @@ mod tests {
             "gate must arm only when tasks run AND deferrals remain (M-pin: cap dropped → model can never stop)"
         );
         assert!(
-            norm.contains("messages.push(ChatMessage::assistant(answer.clone()));"),
-            "the deferred reply must enter history before the check prompt"
+            norm.contains("messages.push(ChatMessage::assistant_with_reasoning("),
+            "the deferred reply must enter history before the check prompt (with CoT — see the DeepSeek note)"
         );
         assert!(
             norm.contains("bg_gate::background_gate_prompt("),
@@ -6017,8 +6310,8 @@ mod tests {
             }
         }
         assert_eq!(
-            done_seen, 6,
-            "3 boundary cancel paths + the in-flight-tool cancel + completion + complete_task direct-through emit `done`"
+            done_seen, 7,
+            "3 boundary cancel paths + the in-flight-tool cancel + direct-route cancellation + completion + complete_task direct-through emit `done`"
         );
     }
 
@@ -6214,7 +6507,7 @@ mod tests {
 
         // And they must actually reach the context the tools read.
         let ctx_literal = setup
-            .split_once("let tool_ctx = ToolContext {")
+            .split_once("let tool_context = |tool_call_id: &str| ToolContext {")
             .expect("tool context literal present")
             .1
             .split_once("};")
@@ -6649,6 +6942,7 @@ mod tests {
             force_compact: false,
             compact_focus: None,
             resume_calibration: false,
+
             subagent_depth: 0,
             root_session_id: "work-retry-itest".into(),
             thinking: None,
@@ -7499,6 +7793,7 @@ mod tests {
             force_compact: false,
             compact_focus: None,
             resume_calibration: false,
+
             subagent_depth: 0,
             root_session_id: id.into(),
             thinking: None,
@@ -7611,6 +7906,7 @@ mod tests {
             force_compact: true,
             compact_focus: Some("prioritise rust-remediation notes".into()),
             resume_calibration: false,
+
             subagent_depth: 0,
             root_session_id: "work-itest".into(),
             thinking: None,
@@ -7743,6 +8039,7 @@ mod tests {
             force_compact: false,
             compact_focus: None,
             resume_calibration: false,
+
             subagent_depth: 0,
             root_session_id: "work-queued-403".into(),
             thinking: None,

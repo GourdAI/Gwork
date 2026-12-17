@@ -555,17 +555,16 @@
         });
     }
 
-    // ==================== 视图入口（独立主视图，与自动化/技能/远控通道同构） ====================
+    // ==================== 视图入口（独立主视图，与自动化/技能同构） ====================
 
     /** 打开模型配置视图（由左侧栏「模型配置」导航触发） */
     function openModelSettings() {
-        // 与聊天/欢迎/自动化/技能/远控通道视图互斥：隐藏它们，显示本视图
+        // 与聊天/欢迎/自动化/技能视图互斥：隐藏它们，显示本视图
         if (typeof window.exitCodeMode === 'function' && window.appMode === 'code') {
             window.exitCodeMode();
         }
         if (typeof window.closeAutomation === 'function') window.closeAutomation();
         if (typeof window.closeSkills === 'function') window.closeSkills();
-        if (typeof window.closeChannel === 'function') window.closeChannel();
         if (typeof window.closeMemoryView === 'function') window.closeMemoryView();
         if (typeof window.closeUsage === 'function') window.closeUsage();
         $('#welcomeView').hide();
@@ -1873,10 +1872,18 @@
                             });
                         });
                     } else {
-                        syncModelsToLlm(data, null);
                         // 新增成功：左栏刷新并选中新增项，右栏切换为其编辑详情（用户已切走则不抢选中）
                         if (stillEditing) selectedName = data.name;
-                        loadProvidersList();
+                        // 新增分支过去只发 sync-models、**不刷新运行时缓存**，于是右栏
+                        // 渲染时 llmModelsCache 里还没有刚同步出来的条目 —— 用户看到的
+                        // 就是「模型拉下来了，但一行都没有『已同步』标签」。这里与编辑
+                        // 分支同口径：同步后必须重载缓存再重绘。
+                        syncModelsToLlm(data, function () {
+                            loadProvidersList();
+                            loadLlmModelsCache(function () {
+                                if (currentProvider && currentProvider.name === data.name) renderModelsList();
+                            });
+                        });
                     }
                 } else {
                     showToast(res.msg || GourdI18n.t('settings.save_failed'), 'error');
@@ -1906,7 +1913,14 @@
     }
 
     function syncModelsToLlm(providerData, onDone) {
-        // 调用后端接口同步模型
+        // 调用后端接口同步模型。
+        //
+        // 【为什么失败必须留痕】供应商清单（providers[].models）是权威来源，聊天
+        // 选择器读的却是运行时 `models` 表，后者只由这个请求投影产生。同步一旦失败
+        // 又没有任何提示，用户看到的就是「模型明明拉下来了，没有『已同步』标签、
+        // 消息框里也选不到」，却无从判断断在哪一步（2026-12 报障）。全端禁 toast
+        // （2026-12-15 用户明令），所以失败一律写控制台并带上后端给的 description。
+        // 后端现已改为在 providers/add|update 内部就完成物化，这个请求退化为幂等补偿。
         $.ajax({
             url: '/web/settings/providers/sync-models',
             method: 'POST',
@@ -1921,10 +1935,13 @@
                     if (typeof window.reloadModels === 'function') {
                         window.reloadModels();
                     }
+                } else {
+                    console.error('[model-settings] 模型同步到运行时表失败: ' + (res.description || res.msg || res.message || '未知错误'));
                 }
                 if (onDone) onDone();
             },
-            error: function () {
+            error: function (xhr) {
+                console.error('[model-settings] 模型同步请求失败（运行时表未更新）: ' + (xhr && xhr.status ? 'HTTP ' + xhr.status : '网络错误'));
                 if (onDone) onDone();
             }
         });

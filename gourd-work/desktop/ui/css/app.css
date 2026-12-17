@@ -504,63 +504,6 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .main-header.filer-collapsed { padding-right: 52px; }
 .theme-toggle { background: none; border: 1px solid var(--border-color); border-radius: 10px; padding: 6px 10px; cursor: pointer; color: var(--text-secondary); font-size: 16px; transition: all 0.2s; display: flex; align-items: center; gap: 4px; }
 .theme-toggle:hover { background: var(--bg-hover); color: var(--text-primary); }
-.wechat-btn-header { background: none; border: 1px solid var(--border-color); border-radius: 10px; padding: 6px 10px; cursor: pointer; color: var(--text-secondary); font-size: 16px; transition: all 0.2s; display: flex; align-items: center; gap: 4px; }
-.wechat-btn-header:hover { background: var(--bg-hover); color: var(--text-primary); }
-.wechat-btn-header.bound { background: none; border: 1px solid var(--color-wechat); color: var(--color-wechat); }
-.wechat-btn-header .wechat-label { font-size: 12px; }
-
-/* ===== IM Buttons (Feishu / DingTalk) ===== */
-.im-btn-header { border: 1px solid var(--border-color); border-radius: 10px; padding: 6px 10px; background: transparent; color: var(--text-secondary); display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 16px; transition: all 0.2s; }
-.im-btn-header:hover { background: var(--bg-hover); color: var(--text-primary); }
-.im-btn-header .im-label { font-size: 12px; }
-
-/* Feishu */
-.feishu-btn-header { background: none; border-color: var(--border-color); color: var(--text-secondary); }
-.feishu-btn-header:hover { background: var(--bg-hover); color: var(--text-primary); }
-.feishu-btn-header.bound { background: none; border: 1px solid var(--color-success); color: var(--color-success); }
-
-/* DingTalk */
-.dingtalk-btn-header { background: none; border-color: var(--border-color); color: var(--text-secondary); }
-.dingtalk-btn-header:hover { background: var(--bg-hover); color: var(--text-primary); }
-.dingtalk-btn-header.bound { background: none; border: 1px solid var(--color-success); color: var(--color-success); }
-
-/* WeChat QR Modal */
-.wechat-modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 9999; display: flex; align-items: center; justify-content: center; animation: modal-fade-in 0.2s ease-out; }
-@keyframes modal-fade-in { from { opacity: 0; } to { opacity: 1; } }
-.wechat-modal { background: var(--bg-input-box); border-radius: 16px; padding: 28px 32px; min-width: 320px; max-width: 400px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); text-align: center; }
-.wechat-modal-title { font-size: 18px; font-weight: 600; margin-bottom: 6px; color: var(--text-primary); }
-.wechat-modal-subtitle { font-size: 13px; color: var(--text-secondary); margin-bottom: 20px; }
-.wechat-qr-wrap { width: 220px; height: 220px; margin: 0 auto 20px; background: #fff; border-radius: 12px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-.wechat-qr-wrap img { max-width: 200px; max-height: 200px; }
-.wechat-status { font-size: 14px; color: var(--text-secondary); margin-bottom: 16px; }
-.wechat-status.scanned { color: var(--color-wechat); }
-.wechat-status.error { color: var(--color-danger); }
-.wechat-modal-close { margin-top: 8px; padding: 8px 24px; border: 1px solid var(--border-color); border-radius: 8px; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 13px; transition: all 0.15s; }
-.wechat-modal-close:hover { background: var(--bg-hover); color: var(--text-primary); }
-
-/* ===== IM Bind Modal (Feishu / DingTalk) ===== */
-.im-bind-modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 9999; display: flex; align-items: center; justify-content: center; animation: modal-fade-in 0.2s ease-out; }
-.im-bind-modal { background: var(--bg-input-box); border-radius: 16px; padding: 28px 32px; min-width: 320px; max-width: 400px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); text-align: center; }
-.im-bind-modal-title { font-size: 18px; font-weight: 600; margin-bottom: 6px; color: var(--text-primary); }
-.im-bind-modal-subtitle { font-size: 13px; color: var(--text-secondary); margin-bottom: 20px; }
-.im-bind-status { font-size: 14px; color: var(--text-secondary); margin-bottom: 16px; }
-.im-bind-status.scanned { color: var(--color-success); }
-.im-bind-status.error { color: var(--color-danger); }
-.im-bind-modal-close { margin-top: 8px; padding: 8px 24px; border: 1px solid var(--border-color); border-radius: 8px; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 13px; transition: all 0.15s; }
-.im-bind-modal-close:hover { background: var(--bg-hover); color: var(--text-primary); }
-
-/* IM Bind Input & Confirm */
-.im-bind-input-group { margin-bottom: 12px; }
-.im-bind-input-label { font-size: 13px; color: var(--text-secondary); margin-bottom: 4px; display: block; }
-.im-bind-input { width: 100%; padding: 10px 14px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-input-box); color: var(--text-primary); font-size: 14px; outline: none; margin: 8px 0 16px; box-sizing: border-box; }
-.im-bind-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(var(--accent-rgb),0.08); }
-.im-bind-input::placeholder { color: var(--text-secondary); }
-.im-bind-confirm-btn { padding: 10px 0; width: 100%; border: none; border-radius: 8px; font-size: 14px; font-weight: 500; cursor: pointer; transition: all 0.2s; margin-top: 4px; }
-.im-bind-confirm-btn.feishu { background: var(--color-feishu); color: var(--on-feishu); }
-.im-bind-confirm-btn.feishu:hover { background: var(--color-feishu-hover); color: var(--on-feishu-hover); }
-.im-bind-confirm-btn.dingtalk { background: var(--color-dingtalk); color: var(--on-dingtalk); }
-.im-bind-confirm-btn.dingtalk:hover { background: var(--color-dingtalk-hover); color: var(--on-dingtalk-hover); }
-.im-bind-hint { font-size: 12px; color: var(--text-secondary); margin-top: 12px; line-height: 1.6; text-align: left; }
 
 /* ===== Welcome ===== */
 .welcome-view { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; justify-content: safe center; overflow-y: auto; padding: 0 24px 80px; }
@@ -1634,6 +1577,29 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .plus-menu-item:hover svg { color: var(--accent); }
 .plus-menu-item[disabled] { opacity: 0.35; cursor: not-allowed; pointer-events: none; }
 .plus-menu-sep { height: 1px; background: var(--border-color); margin: 4px 6px; }
+.plus-menu-item.plus-submenu-trigger { position: relative; padding-right: 30px; }
+.plus-menu-item .plus-menu-chevron { width: 13px; height: 13px; margin-left: auto; color: var(--text-tertiary, var(--text-secondary)); }
+.plus-menu-wrap.open .plus-menu { display: block; }
+.plus-menu-wrap.open:has(.plus-submenu.open) .plus-menu { display: block; }
+.plus-menu-item.has-picked { color: var(--accent); }
+.plus-submenu { position: fixed; display: none; z-index: 1200; width: 320px; max-width: calc(100vw - 24px); max-height: min(440px, calc(100vh - 24px)); flex-direction: column; overflow: hidden; background: var(--bg-input-box); border: 1px solid var(--border-color); border-radius: 12px; box-shadow: var(--shadow-lg); }
+.plus-submenu.open { display: flex; animation: plus-submenu-in .14s ease-out; }
+@keyframes plus-submenu-in { from { opacity: 0; transform: translateX(-4px) scale(.99); } to { opacity: 1; transform: none; } }
+.plus-submenu-heading { flex: 0 0 auto; padding: 13px 14px 8px; color: var(--text-primary); font-size: 13px; font-weight: 600; }
+.plus-submenu-search { flex: 0 0 auto; padding: 6px 12px 10px; border-bottom: 1px solid var(--border-color); }
+.plus-submenu-search-input { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--border-color); border-radius: 8px; outline: none; background: var(--bg-card); color: var(--text-primary); font: inherit; font-size: 12px; }
+.plus-submenu-search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(var(--accent-rgb), .12); }
+.plus-submenu-list { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 6px; overscroll-behavior: contain; }
+.plus-submenu-empty { padding: 18px 12px; color: var(--text-secondary); text-align: center; font-size: 12px; }
+.plus-submenu-footer { flex: 0 0 auto; padding: 6px; border-top: 1px solid var(--border-color); background: var(--bg-input-box); }
+.plus-submenu-manage { display: flex; align-items: center; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.plus-submenu-manage:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+.plus-submenu .conn-pick-option { padding: 8px 9px; }
+.plus-submenu .conn-pick-sep, .plus-submenu .conn-pick-manage { display: none; }
+@media (max-width: 768px) {
+    .plus-submenu { width: min(320px, calc(100vw - 24px)); max-height: calc(100vh - 24px); }
+}
 
 /* 访问控制档位选择器（会话级：默认权限 / 完全访问）
    形态与 .model-selector 同族（根 + -current + -dropdown），但独立类名。
@@ -1699,6 +1665,26 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .conn-pick-sep { height: 1px; background: var(--border-color); margin: 4px 6px; }
 .conn-pick-manage { display: flex; align-items: center; gap: 7px; width: 100%; padding: 7px 10px; border: none; background: transparent; border-radius: 7px; color: var(--text-secondary); font-size: 12px; cursor: pointer; transition: background 0.15s; text-align: left; }
 .conn-pick-manage:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+/* ── 电脑控制开关（app-computer-use.js，会话级，默认关）─────────────────────
+   与 .access-selector / .conn-selector 同族的「无边框文本按钮」，但**没有下拉气泡**：
+   它只有开/关两态，点击即切换（打开走风险确认弹窗，关闭直接生效）。
+   开启态刻意用警示色而不是 accent——这个能力动的是用户的整台机器，
+   「已开启」必须一眼看得出来，不能和「启用了一个连接器」长得一样。
+   【为什么开启态不铺底色】原先铺 --bg-warning-subtle：12% 琥珀叠在暗色底上是一块脏橄榄色
+   实心块（用户报「这选过的展现形式也好丑」）。改为与同族 .access-selector.is-full 完全同构的
+   「纯色文字 + 字重」语言——状态只靠颜色与字重表达，底色只在 hover 时出现。 */
+.computer-selector { position: relative; display: flex; align-items: center; flex-shrink: 0; }
+.computer-selector-current { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-secondary); font-size: 13px; cursor: pointer; transition: color .2s ease, background-color .2s ease; white-space: nowrap; max-width: 160px; font-family: inherit; }
+/* 文案必须自己裁切：按钮 max-width:160px 只限按钮盒，flex 子项默认 min-width:auto，
+   长语言（ru「Управление компьютером ВКЛ」/ el「Έλεγχος υπολογιστή ΕΝΕΡΓΟΣ」）会把
+   文字顶出按钮外并挤掉右侧相邻控件。与同族 .access-label 完全同构。 */
+.computer-selector-current .computer-icon { width: 14px; height: 14px; flex-shrink: 0; }
+.computer-selector-current .computer-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.computer-selector-current:hover { background: var(--bg-hover); color: var(--text-primary); }
+.computer-selector.is-on .computer-selector-current { color: var(--color-warning, #e8a33d); font-weight: 500; }
+.computer-selector.is-on .computer-selector-current:hover { background: var(--bg-hover); color: var(--color-warning, #e8a33d); }
+.computer-selector.is-on .computer-icon { color: var(--color-warning, #e8a33d); }
 @media (max-width: 768px) {
     .conn-dropdown { min-width: 0; max-width: calc(100vw - 24px); }
     .conn-selector-current { max-width: 132px; padding-left: 7px; padding-right: 7px; }
@@ -1715,27 +1701,45 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
     .access-selector-current { max-width: 132px; padding-left: 7px; padding-right: 7px; }
 }
 
-/* 完全访问确认弹窗：内容挂在 layer（skin: kd-layer）内，与 .kd-confirm 同族但自带风险清单。
-   风险清单为「图标行」形态（参照稿）：28px 圆角图标块 + 名称/说明两行，行间不再叠卡片底色——
-   卡片会在弹窗底上再叠一层盒子（三层盒子读作「告警墙」），扁平图标行更贴近参照稿的安静语言。 */
-.access-confirm { padding: 20px 22px 18px; min-width: 300px; max-width: 380px; }
-.access-confirm-title { font-size: 15px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px; }
-.access-confirm-desc { font-size: 13px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 14px; }
-.access-risk-list { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
-.access-risk-item { display: flex; align-items: flex-start; gap: 10px; }
-.access-risk-icon { width: 28px; height: 28px; border-radius: 8px; background: var(--bg-warning-subtle); color: var(--color-warning, #e8a33d); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+/* 风险确认弹窗（电脑控制 / 完全访问共用同一族）：内容挂在 layer（skin: kd-layer）内，与 .kd-confirm 同族。
+   结构 = 警示徽标 + 标题/说明 → 描边风险清单卡（条目间分隔线）→ 整行可点的同意条 → 右对齐按钮组。
+   【为什么不再用「裸图标行」】扁平排布下三段说明连成一片没有边界的灰字，用户要逐行找重点；
+   收进一张描边卡片后每条风险各有呼吸空间，主次一眼可辨（定宽 420px，避免长句在 380px 里折成碎行）。
+   【为什么自绘勾选框】原生 checkbox 在暗色主题下是一个纯白方块——全弹窗最抢眼的元素
+   却是信息权重最低的那个；改为随主题的中性描边方框，勾中才取危险实底。 */
+.access-confirm { padding: 22px 24px 20px; width: 420px; max-width: calc(100vw - 32px); box-sizing: border-box; }
+.access-confirm-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+.access-confirm-badge { width: 34px; height: 34px; border-radius: 10px; background: var(--bg-warning-subtle); color: var(--color-warning, #e8a33d); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.access-confirm-heading { min-width: 0; }
+.access-confirm-title { font-size: 15px; font-weight: 600; color: var(--text-primary); line-height: 1.4; margin-bottom: 4px; }
+.access-confirm-desc { font-size: 13px; color: var(--text-secondary); line-height: 1.6; }
+.access-risk-list { display: flex; flex-direction: column; margin-bottom: 14px; padding: 2px 14px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-secondary); }
+.access-risk-item { display: flex; align-items: flex-start; gap: 12px; padding: 12px 0; }
+.access-risk-item + .access-risk-item { border-top: 1px solid var(--border-color); }
+.access-risk-icon { width: 30px; height: 30px; border-radius: 9px; background: var(--bg-warning-subtle); color: var(--color-warning, #e8a33d); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .access-risk-body { min-width: 0; }
-.access-risk-name { font-size: 13px; font-weight: 600; color: var(--text-primary); margin-bottom: 2px; }
-.access-risk-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
-.access-ack { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 16px; cursor: pointer; user-select: none; }
-.access-ack-checkbox { margin-top: 2px; flex-shrink: 0; accent-color: var(--accent); cursor: pointer; }
-.access-ack-text { font-size: 12px; color: var(--text-primary); line-height: 1.5; }
+.access-risk-name { font-size: 13px; font-weight: 600; color: var(--text-primary); margin-bottom: 3px; }
+.access-risk-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.6; }
+/* 同意条：整行可点（原来只有 12px 文字旁的小方块能点，命中区太小） */
+.access-ack { position: relative; display: flex; align-items: center; gap: 10px; padding: 11px 12px; margin-bottom: 18px; border: 1px solid var(--border-color); border-radius: 10px; cursor: pointer; user-select: none; transition: background-color .15s ease, border-color .15s ease; }
+.access-ack:hover { background: var(--bg-hover); }
+.access-ack.is-checked { border-color: var(--border-input); background: var(--bg-secondary); }
+/* 原生 input 仍留在 DOM 里（保留可聚焦/可勾选语义），视觉由 .access-ack-box 承担 */
+.access-ack-checkbox { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.access-ack-box { width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid var(--border-input); background: var(--bg-primary); flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; transition: background-color .15s ease, border-color .15s ease, box-shadow .15s ease; }
+/* 勾中取 --color-danger-solid（明暗同值）而非 --color-danger：暗色提亮档上白勾只有 2.77:1，
+   实心档 #ef4444 上白勾 3.76 才过图形门槛（见 theme.css on-* 段）。 */
+.access-ack-checkbox:checked + .access-ack-box { background: var(--color-danger-solid); border-color: var(--color-danger-solid); }
+.access-ack-checkbox:checked + .access-ack-box::after { content: ''; width: 4px; height: 8px; margin-top: -2px; border: solid var(--on-danger-icon); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.access-ack-checkbox:focus-visible + .access-ack-box { box-shadow: 0 0 0 2px var(--bg-primary), 0 0 0 4px var(--accent); }
+.access-ack-text { font-size: 13px; color: var(--text-primary); line-height: 1.5; }
 .access-confirm-btns { display: flex; gap: 8px; justify-content: flex-end; }
-/* 「允许完全访问」= 危险色实底按钮 + 内嵌警示图标：这是弹窗里唯一的不可逆动作，须取警示语义。 */
+/* 「开启」= 危险色实底按钮 + 内嵌警示图标：这是弹窗里唯一的不可逆动作，须取警示语义。 */
 .access-confirm-btns .access-allow-btn { display: inline-flex; align-items: center; gap: 6px; background: var(--color-danger); border-color: var(--color-danger); color: var(--on-danger); }
 .access-confirm-btns .access-allow-btn:hover { background: var(--color-danger-hover); border-color: var(--color-danger-hover); color: var(--on-danger-hover); }
-/* 未勾选风险确认时置灰禁用 */
-.access-confirm-btns .kd-btn[disabled] { opacity: 0.45; cursor: not-allowed; filter: grayscale(0.6); }
+/* 未勾选风险确认时：退回 ghost 次操作形态。原来的 opacity+grayscale 会把红底压成一坨脏粉色，
+   既不像禁用也不像可点；勾选后「亮起」成危险实底，这一下切换本身就是「我已授权」的确认反馈。 */
+.access-confirm-btns .access-allow-btn[disabled] { background: transparent; border-color: var(--border-color); color: var(--text-tertiary); cursor: not-allowed; }
 
 /* Drop Overlay (drag & drop file upload) */
 .drop-overlay { display: none; position: absolute; inset: 0; z-index: 50; background: var(--bg-input-box); border: 2.5px dashed var(--accent); border-radius: 14px; align-items: center; justify-content: center; opacity: 0; transition: opacity 0.2s ease; pointer-events: none; }
@@ -1890,19 +1894,29 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .voice-btn.hidden { display: none; }
 @keyframes voice-pulse { 0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(239,68,68,0.4); } 50% { transform: scale(1.08); box-shadow: 0 0 0 8px rgba(239,68,68,0); } }
 
-/* Command Completion（现只服务两种候选项：/ 技能与 @ 子代理；
-   内建命令仍可手写但不再进面板，见 app-history.js showCmdComplete） */
-.cmd-complete { position: absolute; bottom: 100%; left: 0; right: 0; margin-bottom: 4px; background: var(--bg-input-box); border: 1px solid var(--border-color); border-radius: 10px; box-shadow: var(--shadow-lg); max-height: 240px; overflow-y: auto; display: none; z-index: 100; animation: drop-up 0.15s ease-out; }
+/* Slash completion：单一 / 面板按技能、子代理、内建命令分区；@ 作为兼容触发仍只看子代理。 */
+.cmd-complete { position: absolute; bottom: 100%; left: 0; right: 0; margin-bottom: 6px; padding: 6px 8px; background: var(--bg-input-box); border: 1px solid var(--border-color); border-radius: 12px; box-shadow: var(--shadow-lg); max-height: 320px; overflow-y: auto; overflow-x: hidden; display: none; z-index: 100; animation: drop-up 0.15s ease-out; }
 .cmd-complete.show { display: block; }
-.cmd-complete-item { padding: 10px 14px; cursor: pointer; font-size: 13px; transition: background 0.15s; display: flex; align-items: flex-start; gap: 10px; }
+.cmd-complete.opens-down { top: 100%; bottom: auto; margin-top: 6px; margin-bottom: 0; }
+.cmd-complete-group + .cmd-complete-group { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border-color); }
+.cmd-complete-group-title { display: flex; align-items: center; gap: 5px; padding: 2px 9px 6px; color: var(--text-tertiary, var(--text-secondary)); font-size: 11px; font-weight: 500; line-height: 1.4; }
+.cmd-complete-group-count { opacity: .7; }
+.cmd-complete-item { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 5px 8px; border-radius: 7px; cursor: pointer; font-size: 13px; transition: background 0.15s; }
 .cmd-complete-item:hover, .cmd-complete-item.active { background: var(--bg-hover); }
-.cmd-complete-item .cmd-name { font-weight: 600; color: var(--accent); white-space: nowrap; font-family: var(--font-mono); font-size: 13px; }
-.cmd-complete-item .cmd-name.subagent { color: var(--accent); }
-.cmd-complete-item .cmd-name.skill { color: var(--accent); }
-.cmd-complete-item .cmd-desc { color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
+.cmd-complete-item.active { box-shadow: inset 2px 0 0 var(--accent); }
+.cmd-complete-item .cmd-item-icon-wrap { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; flex: 0 0 17px; color: var(--text-secondary); }
+.cmd-complete-item .cmd-item-icon { display: block; width: 16px; height: 16px; }
+.cmd-complete-group-skill .cmd-item-icon-wrap, .cmd-complete-group-subagent .cmd-item-icon-wrap { color: var(--accent); }
+.cmd-complete-item .cmd-item-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
+.cmd-complete-item .cmd-name { min-width: 0; flex: 0 1 auto; overflow: hidden; color: var(--text-primary); font-size: 13px; font-weight: 600; line-height: 1.45; white-space: nowrap; text-overflow: ellipsis; }
+.cmd-complete-item .cmd-name.skill, .cmd-complete-item .cmd-name.subagent { color: var(--text-primary); }
+.cmd-complete-item .cmd-name.command { color: var(--accent); font-family: var(--font-mono); font-size: 12px; }
+.cmd-complete-item .cmd-desc { min-width: 0; flex: 1 1 auto; overflow: hidden; color: var(--text-secondary); font-size: 12px; line-height: 1.45; white-space: nowrap; text-overflow: ellipsis; }
+.cmd-complete-item .cmd-desc:empty { display: none; }
 .cmd-complete-item .cmd-args { color: var(--text-secondary); font-size: 11px; font-family: var(--font-mono); white-space: nowrap; flex-shrink: 0; margin-top: 1px; }
-/* 技能行右侧的 id 小标签：主视觉是展示名，id 只作核对用（灰、小、等宽） */
-.cmd-complete-item .cmd-id-tag { color: var(--text-tertiary, var(--text-secondary)); font-size: 11px; font-family: var(--font-mono); white-space: nowrap; flex-shrink: 0; margin-top: 1px; opacity: 0.75; }
+/* skill id 是内部路由键，保留在悬停/键盘选中时供核对，默认不占布局空间。 */
+.cmd-complete-item .cmd-id-tag { display: none; flex: 0 1 auto; flex-shrink: 3; min-width: 0; max-width: 32%; margin-left: auto; color: var(--text-tertiary, var(--text-secondary)); font-size: 10px; font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.7; }
+.cmd-complete-item:hover .cmd-id-tag, .cmd-complete-item.active .cmd-id-tag { display: block; }
 
 /* ===== 技能小卡片（chip）=====
    输入框上方独立一行：表面显示名、内部 data-skill-id 隐藏真实 id，
@@ -3466,38 +3480,9 @@ pre:hover .code-preview-btn { opacity: 1; }
     text-align: center;
 }
 
-/* ===== Toast Notification ===== */
-.toast-container {
-    position: fixed;
-    top: 20px;
-    left: 50%;
-    transform: translateX(-50%);
-    z-index: 10000;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    pointer-events: none;
-}
-.toast-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 18px;
-    border-radius: 8px;
-    font-size: 13px;
-    color: var(--text-primary);
-    background: var(--bg-input-box);
-    border: 1px solid var(--border-color);
-    box-shadow: 0 4px 16px rgba(0,0,0,0.25);
-    pointer-events: auto;
-    animation: toast-in 0.25s ease;
-}
-.toast-item.success { border-left: 3px solid var(--color-success); }
-.toast-item.error { border-left: 3px solid var(--color-danger); }
-.toast-item.info { border-left: 3px solid var(--accent); }
-.toast-item.leaving { animation: toast-out 0.25s ease forwards; }
-@keyframes toast-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
-@keyframes toast-out { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(12px); } }
+/* Toast 样式已随「全端禁 toast」整体删除（2026-12-15 用户明令）：app-base.js 的
+   showToast 不再构造任何 DOM，.toast-container / .toast-item / toast-in / toast-out 全部无主。
+   回归锁见 desktop/test/no-toast-policy.test.js。 */
 
 /* ===== Image Lightbox ===== */
 .lightbox-overlay {
@@ -3540,51 +3525,6 @@ pre:hover .code-preview-btn { opacity: 1; }
 .network-bar.disconnected { background: var(--color-danger); }
 .network-bar.reconnecting { background: var(--color-warning); }
 
-/* ===== IM Channel Cards (settings tab) ===== */
-.channel-cards-desc { font-size: 13px; color: var(--text-secondary); padding: 16px 20px 8px; }
-.channel-cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; padding: 8px 20px 20px; }
-.channel-card { border: 1px solid var(--border-color); border-radius: 10px; padding: 16px; background: var(--bg-body); transition: box-shadow 0.15s; display: flex; flex-direction: column; }
-.channel-card:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
-.channel-card-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.channel-card-icon { width: 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center; }
-.channel-card-icon.wechat { background: var(--brand-wechat); color: var(--on-wechat); }
-.channel-card-icon.feishu { background: var(--brand-feishu); color: var(--on-feishu-icon); }
-.channel-card-icon.dingtalk { background: var(--brand-dingtalk); color: var(--on-dingtalk-icon); }
-.channel-card-name { font-weight: 600; font-size: 14px; }
-.channel-card-badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--accent); color: var(--accent-contrast); }
-.channel-card-desc { font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; line-height: 1.5; flex: 1; }
-.channel-card-status { font-size: 11px; color: var(--text-secondary); margin-bottom: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.channel-card-action { font-size: 12px; padding: 5px 14px; border-radius: 6px; border: 1px solid var(--border-color); background: transparent; color: var(--text-primary); cursor: pointer; transition: background 0.15s; }
-.channel-card-action:hover { background: var(--bg-hover); }
-.channel-card-action.connected { border-color: var(--accent); color: var(--accent); }
-/* Channel Detail */
-.channel-detail { padding: 0; }
-.channel-detail .settings-section-header { margin-bottom: 16px; }
-.channel-detail-body { max-width: 420px; }
-.channel-detail-identity { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-.channel-detail-name { font-size: 15px; font-weight: 600; color: var(--text-primary); }
-.channel-detail-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin-bottom: 20px; }
-.channel-detail-tip { font-size: 11.5px; color: var(--text-secondary); line-height: 1.6; margin-top: 16px; opacity: 0.8; }
-.channel-detail-tip a { color: var(--accent); text-decoration: none; }
-.channel-detail-tip a:hover { text-decoration: underline; }
-.channel-status-badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: var(--bg-hover); color: var(--text-secondary); font-weight: 500; }
-.channel-status-badge.connected { background: rgba(34,197,94,0.1); color: #22c55e; }
-.channel-detail-section { margin-bottom: 16px; }
-.channel-field-label { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; font-weight: 500; }
-.channel-cred-form { display: flex; flex-direction: column; gap: 4px; max-width: 360px; }
-.channel-input { width: 100%; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-input-box); color: var(--text-primary); font-size: 13px; outline: none; transition: border-color 0.2s; box-sizing: border-box; font-family: inherit; }
-.channel-input:focus { border-color: var(--accent); }
-.channel-input::placeholder { color: var(--text-secondary); opacity: 0.6; }
-.channel-config-action { font-size: 13px; padding: 8px 20px; border-radius: 8px; border: none; background: var(--accent); color: var(--accent-contrast); cursor: pointer; transition: opacity 0.15s; }
-.channel-config-action:hover { opacity: 0.85; }
-.channel-config-action:disabled { opacity: 0.5; cursor: not-allowed; }
-.channel-unbind-action { font-size: 13px; padding: 8px 20px; border-radius: 8px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer; transition: all 0.15s; }
-.channel-unbind-action:hover { border-color: #ef4444; color: #ef4444; background: rgba(239,68,68,0.06); }
-.channel-unbind-action:disabled { opacity: 0.5; cursor: not-allowed; }
-/* QR Code */
-.channel-qr-wrap { display: flex; flex-direction: column; align-items: flex-start; padding: 20px 0; }
-.channel-qr-img { width: 180px; height: 180px; border: 1px solid var(--border-color); border-radius: 8px; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #fff; }
-.channel-qr-hint { margin-top: 10px; font-size: 12px; color: var(--text-secondary); }
 
 /* ===== Mobile Overlay ===== */
 .mobile-overlay {
@@ -5223,6 +5163,33 @@ pre:hover .code-preview-btn { opacity: 1; }
 .msg-bubble.turn-compact-open > .tool-batch-group[data-turn-batch="1"] .batch-tool-items > .tool-card:not(.hitl-pending) > .tool-card-header {
     padding-left: 26px !important;
 }
+/* 【2026-12-15 用户报障「已压缩上下文分隔线超出了（红框：左侧引导线那一列）」，截图
+   + 无头 Chrome 实测】分隔线早在 2026-11-28 就被判为过程证据、归入批次
+   （PROCESS_CLASSES 含 .context-compacted-divider），但⑳ 的 26px 成员缩进只写在
+   三种 header 上，分隔线自身 padding 仍是 10px。真实 app.css 下的几何（无头 Chrome
+   实测，见 test/fixtures/probe-ccd.html）：
+     · .msg-bubble 没有内边距（:616 / :626 只定 max-width），.tool-card 的 1px 透明边框
+       （:675）在两种可见态都被 ① 归零（agent-live :4623、turn-compact-open :4633）
+       ⇒ 成员内容列（header 内容 / 类型图标左缘）= 气泡内容盒 26px；
+     · 分隔线左横线起点 = 自身 padding-left 10px ⇒ 比成员列【左凸 16px】，
+       一头扎进层级引导线那一列（引导线 left:16px，:5153-5155）。
+   修法与 ⑳ 同口径：批次内分隔线 padding-left 10→26px。改后实测（同一夹具两态）：
+     agent-live 运行态：iconLeft 26.0px / ccdLineLeft 26.0px
+     turn-compact-open 历史展开态：iconLeft 26.0px / ccdLineLeft 26.0px
+   两态【严格同列】（不是 1px 近似，先前注释里的 41/24/40 是夹具自造 14px 气泡内边距
+   算出来的假数，已随夹具一并订正）。右横线末缘仍 10px，与正文 .md-content 右内边距同列。
+   展开态三列布局不会被 ① 摊平：:4923 的 [data-turn-process="compacted"]
+   { display:flex !important } 仍在（否则「线—文案—线」会竖排三行）。
+   特异性 0,5,0 高于基础层 .context-compacted-divider（0,1,0，:5535），无需 !important；
+   批次外分隔线（历史无批次标记/偏好关闭）零命中，仍按 10px 与一级过程行同列。
+   第 2 条选择器与第 1 条同源（assistant 气泡恒在 .msg-row.assistant 内，app-message.js
+   :718），保留为展开态兜底；第 3 条（agent-card-body）当前主线路不写入分隔线
+   （appendContextCompactedDivider 只走主 sess 的当前气泡），按⑳三种宿主口径防御性保留。 */
+.msg-row.assistant .msg-bubble > .context-compacted-divider[data-turn-batch="1"],
+.msg-bubble.turn-compact-open > .context-compacted-divider[data-turn-batch="1"],
+.msg-row.assistant .msg-bubble .agent-card-body > .context-compacted-divider[data-turn-batch="1"] {
+    padding-left: 26px;
+}
 /* 引导线：盖子 ::before，宽 1px、贴盖子 chevron 中列（left 16px ≈ chevron 中心），
    高度由 JS 下发；未下发（--batch-guide-h 缺省 0）时不渲染，桩/偏好关闭零残留。
    position:relative 全展开态常驻（windowed 规则只覆盖建窗态，历史展开批次也要定位参照）。 */
@@ -5606,7 +5573,9 @@ pre:hover .code-preview-btn { opacity: 1; }
    不得抢视觉焦点。
    【2026-11-28 用户报障「压缩提示应在对应批次里，而不是和正文同级」】已改判
    过程行：随批次折叠（.turn-batch-collapsed）、随整轮 Compact 收起
-   （data-turn-process="compacted"），展开后按原时序位置露出。 */
+   （data-turn-process="compacted"），展开后按原时序位置露出。
+   【2026-12-15 用户报障「分隔线超出了」】批次内（data-turn-batch="1"）本行左内边距
+   改 26px 与成员图标列同列 —— 见 ⑳ 块末尾的分隔线缩进规则（此处 10px 只服务批次外）。 */
 .context-compacted-divider {
     display: flex;
     align-items: center;

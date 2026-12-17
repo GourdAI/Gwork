@@ -233,10 +233,12 @@ test('★ 超过视窗才建窗：8 行以内平铺、第 9 行起 windowed', ()
     assert.ok(!h._classes.has('turn-batch-windowed'), '8×29=232 恰等于视窗，不建窗');
     const ninth = addRow(b, sess);
     assert.equal(ninth.header, h, '仍同一批次');
-    assert.ok(!h._classes.has('turn-batch-windowed'), 'running 态一律不建窗（用户拍板：运行中平铺）');
+    assert.ok(h._classes.has('turn-batch-windowed'), '第 9 行超限：running 态同样建窗（用户拍板：运行中限高）');
+    assert.equal(h._winOverflow, 9 * ROW - WIN);
+    assert.equal(h._winPos, h._winOverflow, 'running 首窗贴底看最新');
     h = closedOpen(b, sess);
     assert.ok(h._classes.has('turn-batch-windowed'), '收口后点开：9 行超限必须建窗');
-    assert.equal(h._winOverflow, 9 * ROW - WIN);
+    assert.equal(h._winPos, 0, 'closed 点开从头看');
 });
 
 test('★ DOM 零插入：建窗前后容器 children 完全一致（邻接/兄弟区间不破）', () => {
@@ -279,13 +281,14 @@ test('★ 批次总占位恒定 = 视窗高：末 margin -= overflow、translate
     assert.equal(totalOf(), WIN, '滚动中占位仍恒定（后续内容不漂移）');
 });
 
-test('★ running 态不建窗（用户拍板）；closed 首窗从头回顾', () => {
+test('★ running 态同样限高（用户 2026-12-13 拍板恢复）；closed 首窗从头回顾', () => {
     const b = mkBubble();
     const sess = mkSess(b);
     let h = null;
     for (let i = 0; i < 12; i++) h = addRow(b, sess).header;
-    assert.ok(!h._classes.has('turn-batch-windowed'), 'running 态一律不建窗');
-    assert.equal(h._winPos, undefined, 'running 态无窗游标');
+    assert.equal(h.getAttribute('data-batch-state'), 'running');
+    assert.ok(h._classes.has('turn-batch-windowed'), 'running 态超窗必须建窗（与移动端 232px 限高同口径）');
+    assert.equal(h._winPos, h._winOverflow, 'running 首窗贴底看最新');
     h = closedOpen(b, sess);
     assert.equal(h.getAttribute('data-batch-state'), 'closed');
     assert.equal(h._winPos, 0, 'closed 批次点开后从头看');
@@ -636,8 +639,8 @@ test('★ offsetParent===null（无 inline display:none）也判隐藏：量测�
    （.turn-batch-windowed 类 / --win-sb-* / --batch-guide-h 变量 / 成员 inline 补偿）。
    旧守卫在函数顶端 ⇒ teardownWindow 被跳过，残留漂着「幽灵滚动条」，要等 ticker
    下一秒才拆（视觉毛刺）。
-   【2026-12-08 语义更新】running 态一律不建窗后，「running 态已建窗」这一前置不再
-   成立；本用例改为锁定更强的不变量：收口后【零窗口残留】，无论此前是否建过窗。
+   【2026-12-13 语义更新】running 态恢复限高后，「running 态已建窗」这一前置重新成立：
+   本用例锁定的更强不变量不变 —— 收口后【零窗口残留】，无论此前是否建过窗。
    注：桩 style 的 setProperty 把 --win-sb-top 驼化为 --winSbTop 落键，
    removeProperty 同路清空 —— 断言直读驼化键，与桩写入路径一致。 */
 test('★ 隐藏态收口（closeBatchFor）必须照常收口且清尽窗口残留', () => {
@@ -646,7 +649,7 @@ test('★ 隐藏态收口（closeBatchFor）必须照常收口且清尽窗口残
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
-    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：running 态不建窗');
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：running 态 12 行已建窗');
 
     const hidden = el('div', [], 0);
     hidden.style.display = 'none';
@@ -1000,14 +1003,14 @@ test('★ 平铺态限高1b：收口后点开不超窗的历史批次，异步�
     let h = null;
     const rows = [];
     for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
-    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：running 态不建窗');
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：running 态 12 行已建窗');
     /* 桩 DOM 无 offsetTop/offsetParent：给成员补上（内容坐标现算），让平铺态探针可量 */
     rows.forEach((r) => {
         r.offsetParent = null;
         Object.defineProperty(r, 'offsetTop', { get: () => layoutTopOf(b, r), configurable: true });
     });
     batch.closeBatch(sess);
-    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：收口后仍不建窗');
+    assert.ok(!h._classes.has('turn-batch-windowed'), '前置：收口即拆窗');
     /* 用户点开，但成员此刻被压矮到不超窗 —— 旧实现 teardown(had=false) 不清留痕 */
     rows.forEach((r) => { r._h = 5; });
     h.click();
@@ -1020,31 +1023,33 @@ test('★ 平铺态限高1b：收口后点开不超窗的历史批次，异步�
     assert.ok(h._winOverflow > 0, 'overflow 必须为正，实际 ' + h._winOverflow);
 });
 
-test('★ 平铺态限高2：ticker 必须对 open 且未建窗的盖子无条件评估（不看任何历史标记）', () => {
+test('★ 平铺态限高2：ticker 必须对 open 且未建窗的盖子无条件评估（running / closed 一视同仁）', () => {
     const fs = require('node:fs');
     const src = fs.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'), 'utf8');
     const start = src.indexOf('function startTicker()');
     assert.ok(start > 0, 'startTicker 未找到（结构变了？请同步本护栏）');
     const body = src.slice(start, start + 6000);
     const flat = body.replace(/\s+/g, ' ');
-    /* 【2026-12-08 用户三次拍板：running 态一律不建窗】护栏语义反转：
-       ticker 对 running 盖子【只刷文案、零几何读写】——不得出现 windowFitsLive /
-       refreshWindow / windowExtentLive（这些都会读 offsetTop 触发强制同步布局，
-       正是运行期整页闪烁的物理来源）。
-       取样范围：从 running 选择器到 running 循环的右花括号（避免越界读到后面的
-       closed 分支，那里的 windowFitsLive 是历史批次限高所需，不在禁令内）。 */
+    /* 【2026-12-13 用户拍板：running 态恢复限高】护栏语义再反转：
+       running 与 closed 一视同仁 —— 平铺态走零样式写入探针 windowFitsLive
+       （超窗才建窗），已建窗走 windowExtentLive 差分维护（漂移超 0.5px 才重算）。
+       未超窗时对 DOM 零改动，不复活「每秒盲刷 reflow」。
+       取样范围：从 running 选择器到 running 循环的右花括号。 */
     const hsIdx = body.indexOf("data-batch-state=\"running\"");
     assert.ok(hsIdx > 0, 'running 选择器未找到');
     const hsEnd = body.indexOf('\n            }', hsIdx);
     assert.ok(hsEnd > hsIdx, 'running 循环右花括号未找到（结构变了？请同步本护栏）');
     const hsBody = body.slice(hsIdx, hsEnd).replace(/\s+/g, ' ');
     assert.ok(hsBody.includes('setLabel(hs[i], windowTranslate())'),
-        'running 分支必须只刷文案');
-    /* 禁令只锁【代码】：先剥掉注释（说明文字里会提到 windowFitsLive 等名字，
-       那是对禁令理由的解释，不是调用）。 */
+        'running 分支必须刷文案（秒级计时）');
+    /* 禁令只锁【代码】：先剥掉注释。 */
     const hsCode = hsBody.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
-    assert.doesNotMatch(hsCode, /windowFitsLive|refreshWindow|windowExtentLive/,
-        'running 分支禁止任何几何读写（运行期零布局写入 = 无闪烁）');
+    assert.match(hsCode, /!windowFitsLive\(hs\[i\]\)/,
+        'running 平铺态必须过探针（超窗才建窗 —— 这是运行中限高的唯一周期入口）');
+    assert.match(hsCode, /windowExtentLive\(hs\[i\]\)/,
+        'running 已建窗必须走差分维护（流式增长/并行组加卡不经过 noteProcessInsert）');
+    assert.match(hsCode, /Math\.abs\(d\) > 0\.5/,
+        '已建窗维护必须差分驱动（漂移超 0.5px 才重算，静态批零成本跳过）');
     /* closed 分支：同口径兜底，且【不得带任何历史标记守卫】 */
     assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]\[data-batch-state="closed"\]/,
         'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗 + closed）');
@@ -1151,6 +1156,55 @@ test('★ windowFitsLive：零样式写入探针 —— 短批次 true、超窗 
     /* 无可见成员：不评估 */
     rows.forEach((c) => c._classes.add('turn-batch-collapsed'));
     assert.equal(batch.windowFitsLive(h), true, '无可见成员 → true');
+});
+
+/* ═══ 2026-12-13 恢复 running 限高时一并修掉的两个真机缺陷 ═══
+   这两条是当年把 running 限高判成「负优化」的真因，与限高窗本身无关：
+   ① 非末成员写显式 margin-bottom（!important）压死兄弟 margin 折叠 ⇒
+      量测态（清补偿后自然折叠）与绘制态（显式不折叠）是两套布局，
+      成员必然「超出高度」（真机实测成员高度和 545.5 而 ov+232=674.1）。
+   ② 补偿缓存污染：_winMt/_winMb 里留着上一轮自己写的负补偿被当基值
+      ⇒ 补偿翻倍（真机实测写成 -860.18px，应为 -426.09px），成员整体溢出窗外。 */
+test('★ 缺陷①回归：非末成员绝不得写 inline margin（压死兄弟折叠 ⇒ 量测与绘制脱节）', () => {
+    const b = mkLayoutBubble();
+    const sess = mkSess(b);
+    let h = null;
+    const rows = [];
+    for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：running 12 行已建窗');
+    for (let i = 0; i < rows.length - 1; i++) {
+        assert.equal(rows[i].style.marginBottom, '',
+            '第 ' + (i + 1) + ' 行（非末成员）不得写 inline margin-bottom，margin 交还样式表');
+        assert.equal(rows[i].style.marginTop, '', '非末成员不得写 inline margin-top');
+    }
+    /* 末成员必须写补偿（!important），且占位恒等式成立 */
+    const last = rows[rows.length - 1];
+    assert.ok(last.style.marginBottom !== '', '末成员必须写 margin-bottom 补偿');
+    assert.equal(last._prios && last._prios['margin-bottom'], 'important');
+    assert.ok(Math.abs(layoutSpanOf(rows) - WIN) <= 1.5,
+        '折叠几何下批次占位恒 = 视窗高，实测 ' + layoutSpanOf(rows));
+});
+
+test('★ 缺陷②回归：margin 缓存被负补偿污染时必须重读（不得把上一轮补偿当基值）', () => {
+    const b = mkLayoutBubble();
+    const sess = mkSess(b);
+    let h = null;
+    const rows = [];
+    for (let i = 0; i < 12; i++) { const r = addRow(b, sess); rows.push(r.card); h = r.header; }
+    assert.ok(h._classes.has('turn-batch-windowed'), '前置：已建窗');
+    const last = rows[rows.length - 1];
+    /* 人为污染：把上一轮自己写的负补偿塞进基值缓存（真机上就是这么发生的） */
+    last._winMb = -426.09;
+    rows[0]._winMt = -99;
+    batch.refreshWindow(h, true);
+    assert.equal(last._winMb, 2, '末成员 _winMb 必须重读回样式表基值 2px（污染值 -426.09 不得当基值）');
+    assert.equal(rows[0]._winMt, 2, '首成员 _winMt 必须重读回基值（负值必为污染）');
+    assert.ok(Math.abs(layoutSpanOf(rows) - WIN) <= 1.5,
+        '污染清除后占位恒等式必须恢复，实测 ' + layoutSpanOf(rows));
+    /* 多轮往复不得漂移（当年补偿翻倍就是逐轮累加出来的） */
+    for (let round = 0; round < 6; round++) batch.refreshWindow(h, true);
+    assert.equal(last._winMb, 2, '6 轮往复后基值仍为 2px（不得把补偿累加进基值）');
+    assert.ok(Math.abs(layoutSpanOf(rows) - WIN) <= 1.5, '6 轮往复后占位仍恒定');
 });
 
 

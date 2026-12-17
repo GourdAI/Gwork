@@ -834,6 +834,209 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+// ─── 授权页可内嵌探测（iframe 白屏的根治）──────────────────────────────────
+
+/// 按响应头判定一个页面能否被**跨源** iframe 内嵌。
+///
+/// # 为什么需要（2026-12-10 用户报障「飞书一直卡在弹框」实测）
+///
+/// 扫码弹框是应用内 iframe。企微授权页 `work.weixin.qq.com/ai/qc/gen` 实测**无**
+/// `X-Frame-Options`、**无** CSP `frame-ancestors`（厂商本就为内嵌/原生场景准备，
+/// 页面自带 `for_native=true`），所以 iframe 一直能出二维码；
+/// 而飞书 `open.feishu.cn/page/cli` 实测返回 **`X-Frame-Options: SAMEORIGIN`**，
+/// 跨源内嵌**必然**被浏览器拒绝 —— 弹框里是一个「禁止」图标 + 白屏，用户只能干等。
+/// 钉钉 `login.dingtalk.com` 走 302 到 `challenge.htm`，响应头同样可能随时加禁嵌。
+///
+/// 厂商随时可能给授权页加禁嵌头，所以**不能按厂商写死**，必须对抓到的 URL 实探。
+///
+/// # 判定规则
+///
+/// * `X-Frame-Options: DENY` / `SAMEORIGIN`（大小写不敏感）→ 不可内嵌。
+///   （`ALLOW-FROM <uri>` 早已被现代浏览器移除支持，按不可内嵌处理。）
+/// * CSP 里出现 `frame-ancestors`：只有显式列了 `*` 或我们自己的源才可内嵌；
+///   `'self'` / 具体白名单 / `'none'` 一律不可内嵌。
+/// * 两者都没有 → 可内嵌。
+pub fn frame_policy_allows_embedding(
+    x_frame_options: Option<&str>,
+    content_security_policy: Option<&str>,
+) -> bool {
+    if let Some(xfo) = x_frame_options {
+        let v = xfo.trim().to_ascii_lowercase();
+        // `ALLOW-FROM <uri>` 已无浏览器支持：保守判不可内嵌（宁可开浏览器）。
+        if v.starts_with("deny") || v.starts_with("sameorigin") || v.starts_with("allow-from") {
+            return false;
+        }
+    }
+    if let Some(csp) = content_security_policy {
+        // CSP 可含多条策略、每条含多个指令；只关心 frame-ancestors。
+        for directive in csp.split(';') {
+            let d = directive.trim();
+            let mut parts = d.split_whitespace();
+            if parts.next().map(|n| n.eq_ignore_ascii_case("frame-ancestors")) != Some(true) {
+                continue;
+            }
+            let sources: Vec<String> = parts.map(|s| s.to_ascii_lowercase()).collect();
+            if sources.is_empty() {
+                // `frame-ancestors` 空 = 等价 `'none'`。
+                return false;
+            }
+            // ⚠ 源匹配必须按**主机精确比较**，不能用 `contains`：
+            //   * 攻击者域名只要含 "localhost"（`localhost.evil.com` /
+            //     `evil-localhost.com` / `tauri.localhost.evil.com`）就会被误判成
+            //     「放开了我们的源」，把一个禁嵌页判成可内嵌 → 用户又拿到白屏弹框。
+            //   * 我们的源是 `http://tauri.localhost`（Windows frontendDist）。
+            let open = sources.iter().any(|s| source_allows_our_origin(s));
+            if !open {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// CSP `frame-ancestors` 的单个源是否放开了**我们自己的源**。
+///
+/// 我们的源 = `http://tauri.localhost`（Windows）或 `tauri://localhost`（macOS/Linux），
+/// 开发态还有 `http://localhost:<port>` / `http://127.0.0.1:<port>` / `http://[::1]:<port>`。
+///
+/// **必须按主机精确匹配**：这里曾用 `contains("localhost")`，攻击者只要把
+/// `localhost` 塞进自己域名的前后缀就能骗过判定，把一个禁嵌页判成可内嵌 ——
+/// 结果就是用户又拿到一个白屏弹框（2026-12-10 自查修掉的越权放行）。
+fn source_allows_our_origin(source: &str) -> bool {
+    let s = source.trim();
+    if s == "*" {
+        return true;
+    }
+    // 剥掉 scheme（`*://` 通配形式也认），再取 authority（host[:port]）。
+    let after_scheme = s.split_once("://").map(|(_, rest)| rest).unwrap_or(s);
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    // 去掉 userinfo（`user@host`）。
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    // IPv6 字面量 `[::1]:8080` 必须整段取到 `]`，不能按 ':' 切（会把 host 切成 "["）。
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| format!("{}]", h))
+            .unwrap_or_else(|| authority.to_string())
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    let host = host.to_ascii_lowercase();
+    host == "tauri.localhost"
+        || host.ends_with(".tauri.localhost")
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "[::1]"
+}
+
+/// 对抓到的授权 URL 实探一次可内嵌性，结果写回会话。
+///
+/// # 契约
+///
+/// * **必须跟随重定向**（最多 5 跳）并对**每一跳**的响应头都做判定，任一跳禁嵌
+///   即不可内嵌。iframe 实际加载的是**最终**那一页：钉钉授权页首跳 302 →
+///   `challenge.htm`，真正决定能否内嵌的是目标页的头，只看首跳会漏判。
+///   （2026-12-10 实测：钉钉两跳都只有 `Content-Security-Policy-Report-Only`，
+///   不含 `frame-ancestors`，可内嵌。）
+/// * **失败一律判不可内嵌**：超时 / 网络异常 / 非 2xx 都返回 `false`。宁可多开一次
+///   系统浏览器，也绝不给用户一个永远白屏的弹框。
+/// * **多重头从严**：浏览器对多个 `X-Frame-Options` / 多条 CSP 是「任一禁嵌即拒」，
+///   所以这里必须遍历**全部**头值逐个判，不能只取第一个（`headers.get` 只返回首个，
+///   会漏掉第二个 `SAMEORIGIN`）。
+/// * 探测结果与 URL 绑定：写回前比对会话里的 URL，若 CLI 又打了新链接（会话 URL
+///   已变）则丢弃本次结论，避免把旧页的结论写到新页上。
+/// * 全程**不阻塞**授权主循环（独立 task，10s 超时）。
+fn spawn_embeddable_probe(c: &CliConnector, mgr: &Arc<CliConnectorManager>, url: String) {
+    let mgr = Arc::clone(mgr);
+    let id = c.id;
+    tokio::spawn(async move {
+        let embeddable = probe_embeddable(&url).await;
+        // 会话里 URL 已被更新的链接取代 → 结论作废（`set_auth_url` 也会把
+        // embeddable 重置成 None，这里只是不写回过期值）。
+        match mgr.auth_url(id).await {
+            Some(cur) if cur == url => {
+                tracing::info!(
+                    "[cli-connector] {} 授权页可内嵌={}（{}）",
+                    id,
+                    embeddable,
+                    url
+                );
+                mgr.set_auth_embeddable(id, embeddable).await;
+            }
+            _ => {
+                tracing::warn!("[cli-connector] {} 授权 URL 已变，丢弃探测结论", id);
+            }
+        }
+    });
+}
+
+/// 厂商扫码二维码的有效期（秒）。企微实测：授权命令挂着等扫码，**300s 没人扫**
+/// 它就自己以退出码 1 结束（stderr 尾巴只有「T 企业微信机器人配置」这种无信息量
+/// 英文）。据此把「跑满有效期后非零退出」判定为**过期**而不是授权失败。
+const QR_EXPIRY_SECS: u64 = 300;
+
+/// 该会话是否已经发出过授权 URL（发过二维码才会「过期」）。
+async fn auth_url_was_issued(mgr: &Arc<CliConnectorManager>, id: &str) -> bool {
+    mgr.auth_url(id).await.is_some()
+}
+
+/// 实探一个 URL 能否被 iframe 内嵌。**任何**异常都返回 `false`（保守）。
+///
+/// 实现要点见 [`spawn_embeddable_probe`] 的契约：跟随重定向（≤5 跳）、每一跳都判、
+/// 多重头从严、失败保守。
+async fn probe_embeddable(url: &str) -> bool {
+    let client = match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        // ⚠ 必须**跟随**重定向：iframe 最终加载的是重定向后的那一页，只看首跳会漏判
+        // （钉钉首跳 302 → challenge.htm）。上限 5 跳防重定向环。
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) GWork/0.3")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("[cli-connector] 探测 client 构建失败（按不可内嵌处理）: {}", e);
+            return false;
+        }
+    };
+    let resp = match client.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("[cli-connector] 授权页探测失败（按不可内嵌处理）: {}", e);
+            return false;
+        }
+    };
+    // ⚠ 最终页必须 2xx：非 2xx（403/404/5xx）时 iframe 里同样不会是可用授权页。
+    if !resp.status().is_success() {
+        tracing::warn!(
+            "[cli-connector] 授权页探测状态异常 {}（按不可内嵌处理）",
+            resp.status()
+        );
+        return false;
+    }
+    let headers = resp.headers();
+    // ⚠ **多重头从严**：`headers.get()` 只返回第一个值，而浏览器对多个
+    // X-Frame-Options 是「任一禁嵌即拒」。必须遍历全部头值。
+    for v in headers.get_all(reqwest::header::X_FRAME_OPTIONS) {
+        let Ok(s) = v.to_str() else { return false };
+        if !frame_policy_allows_embedding(Some(s), None) {
+            tracing::warn!("[cli-connector] 授权页 X-Frame-Options: {} → 不可内嵌", s);
+            return false;
+        }
+    }
+    for v in headers.get_all(reqwest::header::CONTENT_SECURITY_POLICY) {
+        let Ok(s) = v.to_str() else { return false };
+        if !frame_policy_allows_embedding(None, Some(s)) {
+            tracing::warn!("[cli-connector] 授权页 CSP 禁内嵌 → 不可内嵌");
+            return false;
+        }
+    }
+    // `Content-Security-Policy-Report-Only` **不生效**（只上报不拦截），故意不看：
+    // 钉钉授权页带的就是它（含 frame-src 'self' https:），若误当成生效策略会误判禁嵌。
+    true
+}
+
 // ─── 安装 / 授权状态机 ───────────────────────────────────────────────────────
 
 /// 会话日志最多保留多少行。**只留最近**若干行：前端滚动展示看的是「刚刚发生了
@@ -917,6 +1120,20 @@ pub struct CliStatus {
     /// 授权阶段抓到的 URL（前端渲染二维码或直接打开浏览器）。空 = 还没抓到。
     #[serde(rename = "authorizationUrl")]
     pub authorization_url: String,
+    /// 授权页**是否允许被应用内 iframe 内嵌**。内核对抓到的授权 URL 实探响应头
+    /// （`X-Frame-Options` / CSP `frame-ancestors`）得出，三态：
+    ///   * `None`（JSON `null`）= 还没探完（或刚换了新 URL 正在重探）。前端此时
+    ///     **既不能开 iframe 也不能跳浏览器** —— 开 iframe 会白屏（飞书实测
+    ///     `X-Frame-Options: SAMEORIGIN`，内嵌必然是禁号图标），跳浏览器又会在
+    ///     可内嵌的厂商上把用户赶出应用。
+    ///   * `Some(true)` = 可内嵌，前端开应用内扫码窗。
+    ///   * `Some(false)` = **不可内嵌**，前端必须直接跳系统浏览器（用户拍板：
+    ///     「不行就别内嵌了，直接跳到默认浏览器，然后能授权回来就行」）。
+    ///
+    /// 探测失败（超时 / 网络异常 / 非 2xx）一律判 **不可内嵌**：宁可多开一次浏览器，
+    /// 也不能给用户一个永远白屏的弹框。
+    #[serde(rename = "authorizationEmbeddable")]
+    pub authorization_embeddable: Option<bool>,
     /// 授权说明（厂商 CLI 打印的可读提示，已截断）。
     pub message: String,
     pub error: String,
@@ -1014,6 +1231,7 @@ impl CliConnectorManager {
             id: c.id.to_string(),
             phase: "idle".into(),
             authorization_url: String::new(),
+            authorization_embeddable: None,
             message: String::new(),
             error: String::new(),
             dir: connector_dir(c.id).to_string_lossy().into_owned(),
@@ -1224,6 +1442,32 @@ impl CliConnectorManager {
         Ok(())
     }
 
+    /// 启停已授权连接器（保留授权与凭据，只改技能 front matter `enabled`）。
+    ///
+    /// 与 `disconnect` 的区别是**不删任何东西**：用户关掉开关后重新打开即可
+    /// 立刻恢复，不需要重新扫码。正在授权中的会话一律拒绝，避免和收尾写盘打架。
+    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let c = find(id).ok_or_else(|| format!("未知 CLI 连接器: {}", id))?;
+        {
+            let map = self.sessions.lock().await;
+            if let Some(s) = map.get(c.id) {
+                if s.status.phase != "idle"
+                    && s.status.phase != "done"
+                    && s.status.phase != "error"
+                {
+                    return Err("授权进行中，请先取消".into());
+                }
+            }
+        }
+        if !is_authorized(c) {
+            return Err(format!("{} 尚未完成授权，无法{}", c.name_zh, if enabled { "启用" } else { "停用" }));
+        }
+        // 写盘是同步 I/O，放 blocking 池（同 status() 口径）。
+        tokio::task::spawn_blocking(move || set_skill_enabled(c, enabled))
+            .await
+            .map_err(|e| format!("任务调度失败: {}", e))?
+    }
+
     async fn set_phase(&self, key: &str, phase: &str, message: &str) {
         let mut map = self.sessions.lock().await;
         if let Some(s) = map.get_mut(key) {
@@ -1244,12 +1488,44 @@ impl CliConnectorManager {
         }
     }
 
-    async fn set_auth_url(&self, key: &str, url: &str) {
+    /// 记录抓到的授权 URL。返回**是否真的变了**（调用方据此决定要不要重新探测）。
+    ///
+    /// ⚠ 必须去重：厂商 CLI 在等扫码期间可能反复打印同一个链接（absorb_line 对
+    /// **每一行**输出都尝试抓 URL），不去重会给同一个 URL 起 N 个探测 task
+    /// （每个最多 10s），还会把已探明的结论反复打回 null，让前端在「探测中」
+    /// 进度态里来回抖动。
+    async fn set_auth_url(&self, key: &str, url: &str) -> bool {
+        let mut map = self.sessions.lock().await;
+        let Some(s) = map.get_mut(key) else {
+            return false;
+        };
+        // 记录**最新**一个：CLI 可能先打占位/已过期链接，锁死首个会让用户
+        // 永远停在死链上只能取消重来。
+        if s.status.authorization_url == url {
+            return false;
+        }
+        // URL 变了 → 之前的可内嵌结论作废，回到「待探测」。
+        s.status.authorization_embeddable = None;
+        s.status.authorization_url = url.to_string();
+        true
+    }
+
+    /// 写回授权页的可内嵌探测结论（见 [`CliStatus::authorization_embeddable`]）。
+    async fn set_auth_embeddable(&self, key: &str, embeddable: bool) {
         let mut map = self.sessions.lock().await;
         if let Some(s) = map.get_mut(key) {
-            // 记录**最新**一个：CLI 可能先打占位/已过期链接，锁死首个会让用户
-            // 永远停在死链上只能取消重来。
-            s.status.authorization_url = url.to_string();
+            s.status.authorization_embeddable = Some(embeddable);
+        }
+    }
+
+    /// 当前会话抓到的授权 URL（探测前先读一次；会话不存在/未抓到返回 None）。
+    async fn auth_url(&self, key: &str) -> Option<String> {
+        let map = self.sessions.lock().await;
+        let url = map.get(key)?.status.authorization_url.clone();
+        if url.is_empty() {
+            None
+        } else {
+            Some(url)
         }
     }
 
@@ -1416,6 +1692,16 @@ fn build_command(c: &CliConnector, program: &Path, args: &[&str]) -> tokio::proc
 
 /// npm 可执行文件；**没有就自动代装 Node 运行时**（对齐 stdio 连接器链路）。
 ///
+/// # 设计原则（2026-12-10 用户拍板）
+///
+/// **只用应用自管的 Node**（`~/.gwork/runtimes/node/`），绝不混用系统 Node
+/// （nvm / fnm / 官方安装目录等）。理由：
+/// - 系统 Node 版本不可控（nvm 切版本、fnm multishell 路径漂移），不同机器
+///   行为不一致，出问题无法复现；
+/// - 自管 Node 版本固定（[`NODE_VERSION`]）、下载源固定、SHASUMS 校验，
+///   任何机器装出来的都是同一套，可复现可诊断；
+/// - 用户明确说「不要和别的混用」。
+///
 /// # 为什么必须代装（2026-12-08 用户报障真因）
 ///
 /// 旧实现只做探测：本机既没有应用自管的 Node（`~/.gwork/runtimes/node/`）、
@@ -1438,13 +1724,13 @@ async fn npm_program_or_install(
     key: &str,
 ) -> Result<PathBuf, String> {
     if let Some(npm) = npm_program() {
-        // 本机已有 npm：runtime 步无需任何下载，直接 done。
-        mgr.set_step(key, "runtime", STEP_DONE, "已就绪（使用本机 Node/npm）").await;
+        // 自管目录已有完整 npm：runtime 步无需任何下载，直接 done。
+        mgr.set_step(key, "runtime", STEP_DONE, "已就绪（使用应用自管 Node）").await;
         return Ok(npm);
     }
     // 代装一旦要开始，runtime 步立刻 running（先于任何 await，避免弹窗空窗期）。
     mgr.set_step(key, "runtime", STEP_RUNNING, "正在下载安装 Node 运行环境").await;
-    mgr.push_log(key, "本机未找到 npm，正在自动下载 Node 运行环境").await;
+    mgr.push_log(key, "应用自管目录未找到 Node，正在自动下载").await;
     let Some(installer) = mgr.runtime.as_ref() else {
         let e = crate::mcp::runtime::missing_program_message("npm");
         mgr.set_step(key, "runtime", STEP_FAILED, &e).await;
@@ -1462,7 +1748,7 @@ async fn npm_program_or_install(
         mgr.push_log(key, &msg).await;
         return Err(msg);
     }
-    tracing::info!("[cli-connector] 本机无 npm，自动代装 Node 运行时");
+    tracing::info!("[cli-connector] 自管目录无 Node，自动代装 Node 运行时");
     if let Err(e) = installer
         .start(crate::mcp::runtime::RuntimeId::Node)
         .await
@@ -1473,8 +1759,16 @@ async fn npm_program_or_install(
         return Err(e);
     }
     // 轮询代装进度：Node zip ~30MB，慢网也要等；用户取消必须立刻收敛。
+    // ⚠ 2026-12-10 用户报障「找不到 nvm 怎么会一直卡在下载页面不动」的真因：
+    // 旧实现只轮询 phase（idle/downloading/extracting/done/error），**不读
+    // received/total 字节进度**，也不把 installer 的实时状态写进会话日志。
+    // 用户看到的永远是「正在下载安装 Node 运行环境」一句话，不知道下载了
+    // 多少、是否卡住、卡在哪个源。现在每轮把 installer.status() 的字节进度
+    // 与 phase 变化实时写进会话，用户看得见「下载了 X/Y MB」或「正在解压」。
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(NODE_RUNTIME_INSTALL_TIMEOUT_SECS);
+    let mut last_phase = String::new();
+    let mut last_received: u64 = 0;
     loop {
         if token.is_cancelled() {
             mgr.set_step(key, "runtime", STEP_FAILED, "已取消").await;
@@ -1495,6 +1789,35 @@ async fn npm_program_or_install(
                 return Err(msg);
             }
             _ => {}
+        }
+        // 实时进度透传：phase 变化或字节数前进时写日志，让用户看得见进展。
+        if st.phase != last_phase {
+            let detail = match st.phase.as_str() {
+                "downloading" => {
+                    if st.total > 0 {
+                        format!("正在下载 Node 运行环境… {:.1}/{:.1} MB",
+                            st.received as f64 / 1_048_576.0,
+                            st.total as f64 / 1_048_576.0)
+                    } else {
+                        "正在下载 Node 运行环境…".into()
+                    }
+                }
+                "extracting" => "正在解压 Node 运行环境".into(),
+                _ => format!("Node 运行环境安装中（{}）", st.phase),
+            };
+            mgr.set_step(key, "runtime", STEP_RUNNING, &detail).await;
+            mgr.push_log(key, &detail).await;
+            last_phase = st.phase.clone();
+            last_received = st.received;
+        } else if st.received > last_received {
+            // 字节前进但 phase 没变：只更新 step detail（不刷日志，避免刷屏）。
+            if st.total > 0 {
+                let detail = format!("正在下载 Node 运行环境… {:.1}/{:.1} MB",
+                    st.received as f64 / 1_048_576.0,
+                    st.total as f64 / 1_048_576.0);
+                mgr.set_step(key, "runtime", STEP_RUNNING, &detail).await;
+            }
+            last_received = st.received;
         }
         if tokio::time::Instant::now() >= deadline {
             let msg = format!(
@@ -1529,16 +1852,19 @@ async fn npm_program_or_install(
     }
 }
 
-/// 应用自管 Node 的 npm 可执行文件；没有则回落到系统 npm。
+/// 应用自管 Node 的 npm 可执行文件。
+///
+/// **只认自管目录**（`~/.gwork/runtimes/node/`），绝不回落到系统 Node
+/// （nvm / fnm / 官方安装目录等）。理由见 [`npm_program_or_install`] 的设计原则。
+/// 找不到就返回 `None`，由调用方触发自动代装。
 fn npm_program() -> Option<PathBuf> {
     crate::mcp::runtime::ensure_managed_on_path();
     // ⚠ 判据必须**直接找 npm**，不能从 npx marker 推同目录：
     // 「npx.cmd 在、npm.cmd 缺」的半成品目录旧实现会解析失败且无法自愈
     // （installer 的幂等短路也只看 marker）。见 `runtime::npm_in`。
-    if let Some(npm) = crate::mcp::runtime::managed_npm() {
-        return Some(npm);
-    }
-    crate::mcp::McpManager::resolve_stdio_program_public("npm").map(PathBuf::from)
+    let npm = crate::mcp::runtime::managed_npm()?;
+    tracing::info!("[cli-connector] 使用自管 Node npm: {}", npm.display());
+    Some(npm)
 }
 
 /// npm install 到连接器目录。
@@ -1564,6 +1890,10 @@ async fn npm_install(
     tracing::info!("[cli-connector] {} 开始安装 {} 到 {}", c.id, spec, dir.display());
     mgr.set_step(c.id, "install", STEP_RUNNING, &format!("正在下载安装 {}", spec)).await;
     mgr.push_log(c.id, &format!("开始安装 {}（目录 {}）", spec, dir.display())).await;
+    // npm 可执行文件的真实路径必须进会话日志（2026-12-09「三家全不通」排查教训：
+    // 弹窗只显示「正在下载安装」，用户与排查者都看不到**用的是哪台 Node/npm**——
+    // 自管代装的、PATH 里的、还是兜底扫到的系统 Node，出问题时这是第一线索）。
+    mgr.push_log(c.id, &format!("使用 npm: {}", npm.display())).await;
     // 镜像优先 → 官方源回退。国内直连 registry.npmjs.org 常极慢/超时。
     let mut registries: Vec<&str> = Vec::new();
     if !c.registry.is_empty() {
@@ -2227,8 +2557,12 @@ async fn absorb_line(
     // 逐行读：授权 URL 必须在 CLI **还在等扫码**时就抓到，否则用户拿不到入口。
     if c.capture_url {
         if let Some(url) = extract_auth_url(c, line) {
-            tracing::info!("[cli-connector] {} 抓到授权 URL（{} 字节）", c.id, url.len());
-            mgr.set_auth_url(c.id, &url).await;
+            // 只在 URL **真的变了**时才探测：CLI 可能反复打印同一个链接，
+            // 每次都探会给同一页发 N 个请求，还会把已探明的结论反复打回 null。
+            if mgr.set_auth_url(c.id, &url).await {
+                tracing::info!("[cli-connector] {} 抓到新授权 URL（{} 字节）", c.id, url.len());
+                spawn_embeddable_probe(c, mgr, url);
+            }
             return;
         }
     }
@@ -2327,7 +2661,12 @@ fn first_json_object(output: &str) -> Option<Value> {
 /// 否则「用户自装 wecom-connector → 连接 → 断开」会把用户自己的技能删掉
 /// （旧实现 `publish_skill` 跳过时不留任何标记，`remove_skill` 却无条件
 /// `remove_dir_all`，与它自己的注释「只删自己建的」矛盾）。
-const SKILL_OWNER_MARK: &str = ".gwork-connector.json";
+///
+/// ⚠ 必须引用 `skills::CONNECTOR_OWNER_MARK` 而不是自己再写一份字面量：
+/// 会话连接器选择（`skills::connector_id_of_skill_dir`）按**同一个**标记判断
+/// 一个技能是否属于连接器，两处各写一份字符串一旦漂移，用户勾选就再也管不住
+/// 已发布的连接器技能（要么永远隐藏，要么永远全局生效）。
+const SKILL_OWNER_MARK: &str = crate::skills::CONNECTOR_OWNER_MARK;
 
 /// 技能目录：`~/.gwork/skills/`（与 `skills::SkillRegistry::new()` 同源）。
 fn skills_dir() -> PathBuf {
@@ -2424,6 +2763,77 @@ fn state_marker_enabled(path: &Path) -> bool {
         .ok()
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
         .unwrap_or(false)
+}
+
+/// 该连接器发布的技能目录（`~/.gwork/skills/<id>-connector`）。
+fn connector_skill_dir(root: &Path, c: &CliConnector) -> PathBuf {
+    root.join(format!("{}-connector", c.id))
+}
+
+/// 目录是否**本模块发布**（带 [`SKILL_OWNER_MARK`] 且指向本连接器）。
+///
+/// 与 [`publish_skill_in`] / [`remove_skill_in`] 同一口径：用户自装的同名技能
+/// 一个字节都不碰——所以「启停」也只对带标记的目录生效。
+fn skill_owned(dir: &Path, c: &CliConnector) -> bool {
+    std::fs::read_to_string(dir.join(SKILL_OWNER_MARK))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("connector").and_then(Value::as_str).map(|s| s == c.id))
+        .unwrap_or(false)
+}
+
+/// 已发布技能当前是否启用（front matter `enabled`，缺省 true）。
+///
+/// 目录不存在 / 不是本模块发布的 → `false`：这种状态下连接器没有受我们管控的
+/// 技能，前端不该给它画一个可用的开关。
+fn skill_enabled_in(root: &Path, c: &CliConnector) -> bool {
+    let dir = connector_skill_dir(root, c);
+    if !skill_owned(&dir, c) {
+        return false;
+    }
+    let Some(md) = crate::skills::resolve_skill_md(&dir) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&md) else {
+        return false;
+    };
+    crate::skills::parse_front_matter(&text)
+        .get("enabled")
+        .map(|v| !matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no" | "off"))
+        .unwrap_or(true)
+}
+
+/// [`skill_enabled_in`] 的生产根版本。
+pub fn skill_enabled(c: &CliConnector) -> bool {
+    skill_enabled_in(&skills_dir(), c)
+}
+
+/// 启停已发布技能：**只改 SKILL.md 的 front matter `enabled`**，不动 `state.json`
+/// 与隔离 profile —— 授权与凭据必须保留，用户关掉再打开不该被迫重扫码。
+///
+/// 停用后 `skills::load_enabled()` 会把它整个滤掉，模型既看不到也 `skillread`
+/// 不到，等价于 MCP 侧的「不勾选」；已安装页仍能看到并重新打开。
+///
+/// 与 [`publish_skill_in`] 同一条红线：目录不是本模块发布的，一个字节都不碰。
+fn set_skill_enabled_in(root: &Path, c: &CliConnector, enabled: bool) -> Result<(), String> {
+    let dir = connector_skill_dir(root, c);
+    if !skill_owned(&dir, c) {
+        return Err(format!(
+            "{} 的技能目录不存在或不由连接器管理，无法{}",
+            c.name_zh,
+            if enabled { "启用" } else { "停用" }
+        ));
+    }
+    match crate::skills::set_enabled(&dir, enabled) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("{} 的技能文件缺失，无法{}", c.name_zh, if enabled { "启用" } else { "停用" })),
+        Err(e) => Err(format!("写入 {} 技能开关失败: {}", c.name_zh, e)),
+    }
+}
+
+/// [`set_skill_enabled_in`] 的生产根版本。
+pub fn set_skill_enabled(c: &CliConnector, enabled: bool) -> Result<(), String> {
+    set_skill_enabled_in(&skills_dir(), c, enabled)
 }
 
 fn skill_md(c: &CliConnector, exe: &Path, profile: &Path) -> String {
@@ -2629,7 +3039,11 @@ async fn run_flow_inner(
     mgr.set_phase(c.id, "authorizing", &format!("正在拉起 {} 授权", c.name_zh)).await;
     mgr.set_step(c.id, "auth", STEP_RUNNING, &format!("等待扫码授权（{}）", c.name_zh)).await;
     mgr.push_log(c.id, &format!("拉起 {} 授权命令，等待用户扫码", c.name_en)).await;
-    run_cli(
+    // 记录「授权命令开始」的时刻：非零退出时若**已经跑满二维码有效期**
+    // （企微实测 300s 没人扫 → CLI 自己退出码 1，日志只有「T 企业微信机器人配置」
+    // 这种英文尾巴），说明是**二维码过期**而不是授权失败 —— 措辞必须可行动。
+    let auth_started = std::time::Instant::now();
+    let auth_res = run_cli(
         c,
         c.auth_args,
         mgr,
@@ -2637,7 +3051,29 @@ async fn run_flow_inner(
         pid_slot,
         CLI_AUTH_TIMEOUT_SECS,
     )
-    .await?;
+    .await;
+    if let Err(e) = auth_res {
+        // 「已取消」原样上抛（cancel 语义不能被二次解释成过期）。
+        if e == "已取消" || token.is_cancelled() {
+            return Err(e);
+        }
+        let elapsed = auth_started.elapsed().as_secs();
+        let expired = auth_url_was_issued(mgr, c.id).await && elapsed + 30 >= QR_EXPIRY_SECS;
+        if expired {
+            // ⚠ 文案必须与失败态弹框上**真实存在的按钮**一致：按钮文案是「重试」
+            // （m('retry')，见 app-mcp-market.js showCliErrorModal），不是「重新连接」。
+            // 写一个不存在的按钮名会让用户找不到入口。
+            let msg = format!(
+                "{} 授权二维码已过期（约 {} 秒未完成扫码，厂商 CLI 自行退出）。请点「重试」并在 {} 秒内用手机完成扫码。",
+                c.name_zh, elapsed, QR_EXPIRY_SECS
+            );
+            tracing::warn!("[cli-connector] {} 授权失败判定为二维码过期（{}s）: {}", c.id, elapsed, e);
+            mgr.set_step(c.id, "auth", STEP_FAILED, "二维码已过期").await;
+            mgr.push_log(c.id, &msg).await;
+            return Err(msg);
+        }
+        return Err(e);
+    }
     mgr.set_step(c.id, "auth", STEP_DONE, "授权命令已完成").await;
     if token.is_cancelled() {
         return Err("已取消".into());
@@ -2755,7 +3191,57 @@ pub fn is_cli_id(id: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// 2026-12-10 用户拍板「只用自管 Node，不混用系统 Node」的钉桩：
+    /// npm 解析**只认自管目录**，找不到就代装，绝不回落到 nvm/fnm/官方目录。
+    /// 旧实现的 system_node_dirs 兜底扫描已删除（用户明确反对混用）。
+    #[test]
+    fn npm_program_only_uses_managed_node() {
+        let src = include_str!("featured.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        // npm_program 必须存在且只走 managed_npm（单一解析入口）。
+        assert!(
+            prod.contains("fn npm_program() -> Option<PathBuf>"),
+            "npm_program 必须保持单一解析入口"
+        );
+        assert!(
+            prod.contains("crate::mcp::runtime::managed_npm()"),
+            "npm_program 必须通过 managed_npm 解析自管 Node"
+        );
+        // 系统 Node 兜底扫描必须已删除（用户明确反对混用）。
+        assert!(
+            !prod.contains("fn system_node_dirs()"),
+            "system_node_dirs 已删除，npm_program 不得回落到系统 Node"
+        );
+        assert!(
+            !prod.contains("NVM_HOME"),
+            "npm_program 不得读 NVM_HOME（不混用 nvm）"
+        );
+        // npm 真实路径必须进会话日志（排查「用的哪台 Node」的第一线索）。
+        assert!(prod.contains("使用 npm: {}"), "npm_install 必须把 npm 路径写进会话日志");
+    }
 
+    /// 2026-12-10 用户报障「卡在下载页面不动」的钉桩：代装轮询必须实时
+    /// 透传 installer 的字节进度与 phase 变化，不能只轮询 phase 不读字节。
+    #[test]
+    fn runtime_install_progress_is_surfaced() {
+        let src = include_str!("featured.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        // 轮询体必须读 st.received / st.total（字节进度）。
+        assert!(
+            prod.contains("st.received") && prod.contains("st.total"),
+            "代装轮询必须读 installer 的字节进度（received/total）"
+        );
+        // phase 变化必须写进会话日志（用户看得见「正在下载/正在解压」）。
+        assert!(
+            prod.contains("st.phase != last_phase"),
+            "代装轮询必须在 phase 变化时更新会话（不能只 sleep 不写）"
+        );
+        // 字节前进时必须更新 step detail（用户看得见 MB 数）。
+        assert!(
+            prod.contains("st.received > last_received"),
+            "代装轮询必须在字节前进时更新 step detail"
+        );
+    }
 
     #[test]
     fn remote_mcp_list_and_detail_shapes_match_market_contract() {
@@ -3896,6 +4382,222 @@ mod tests {
         for snake in ["received_bytes", "total_bytes", "elapsed_secs"] {
             assert!(v.get(snake).is_none(), "{} 必须被 rename 成驼峰", snake);
         }
+        // 2026-12-10 新增：授权页可内嵌三态。初始必须是 null（探测中），
+        // 绝不能是 false —— false 会让前端**立刻**跳浏览器，而企微/钉钉的授权页
+        // 其实可内嵌，用户会被无故赶出应用。
+        assert_eq!(v["authorizationEmbeddable"], json!(null));
+        assert!(
+            v.get("authorization_embeddable").is_none(),
+            "必须 rename 成驼峰 authorizationEmbeddable"
+        );
+    }
+
+    /// 帧策略判定：这是「飞书白屏弹框」的根因判定，必须逐条钉死。
+    ///
+    /// 实测样本（2026-12-10，curl 抓响应头）：
+    /// * 飞书 `open.feishu.cn/page/cli` → `X-Frame-Options: SAMEORIGIN` → 不可内嵌；
+    /// * 企微 `work.weixin.qq.com/ai/qc/gen` → 两个头都没有 → 可内嵌；
+    /// * 钉钉 `login.dingtalk.com/oauth2/auth` → 302 到 challenge.htm，首跳无禁嵌头。
+    #[test]
+    fn frame_policy_matches_vendor_headers() {
+        // 飞书：禁内嵌（SAMEORIGIN，跨源 iframe 必然被拒 → 必须跳浏览器）。
+        assert!(!frame_policy_allows_embedding(Some("SAMEORIGIN"), None));
+        assert!(!frame_policy_allows_embedding(Some("sameorigin"), None));
+        assert!(!frame_policy_allows_embedding(Some("DENY"), None));
+        // ALLOW-FROM 已被现代浏览器移除，按不可内嵌保守处理。
+        assert!(!frame_policy_allows_embedding(Some("ALLOW-FROM https://x"), None));
+        // 企微 / 钉钉：无头 → 可内嵌。
+        assert!(frame_policy_allows_embedding(None, None));
+        assert!(frame_policy_allows_embedding(Some(""), None));
+        // CSP frame-ancestors：'self' / 具体白名单 / 'none' 都禁；
+        // 只有显式放开（* 或我们的源）才允许。
+        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors 'self'")));
+        assert!(!frame_policy_allows_embedding(None, Some("default-src 'self'; frame-ancestors 'none'")));
+        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://a.com")));
+        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors *")));
+        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors https://tauri.localhost")));
+        // 指令名大小写不敏感；无关 CSP 指令不参与判定。
+        assert!(!frame_policy_allows_embedding(None, Some("FRAME-ANCESTORS 'self'")));
+        assert!(frame_policy_allows_embedding(None, Some("default-src 'self'; img-src *")));
+        // ⚠ 源匹配必须按主机**精确**比较（2026-12-10 自查修掉的越权放行）：
+        // 攻击者把 "localhost" 塞进自己域名的前后缀，若用 contains 会被误判成
+        // 「放开了我们的源」，把一个禁嵌页判成可内嵌 → 用户又拿到白屏弹框。
+        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://localhost.evil.com")));
+        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://evil-localhost.com")));
+        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://tauri.localhost.evil.com")));
+        // 我们的源（Windows frontendDist / 开发态）必须被认出来。
+        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors http://tauri.localhost")));
+        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors https://a.com http://localhost:1420")));
+        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors *://tauri.localhost")));
+    }
+
+    /// 源匹配函数的独立单测（防「域名里带 localhost 就放行」这类越权）。
+    #[test]
+    fn source_allows_our_origin_is_exact() {
+        assert!(source_allows_our_origin("*"));
+        assert!(source_allows_our_origin("http://tauri.localhost"));
+        assert!(source_allows_our_origin("https://app.tauri.localhost"));
+        assert!(source_allows_our_origin("http://localhost:1420"));
+        assert!(source_allows_our_origin("http://127.0.0.1:25366"));
+        assert!(source_allows_our_origin("*://tauri.localhost"));
+        // 攻击者域名一律不放行。
+        assert!(!source_allows_our_origin("https://localhost.evil.com"));
+        assert!(!source_allows_our_origin("https://evil-localhost.com"));
+        assert!(!source_allows_our_origin("https://tauri.localhost.evil.com"));
+        assert!(!source_allows_our_origin("https://notlocalhost"));
+        assert!(!source_allows_our_origin("'self'"));
+        assert!(!source_allows_our_origin("'none'"));
+    }
+
+    /// 探测必须**跟随重定向**、多重头从严、失败保守判不可内嵌。
+    ///
+    /// ⚠ 只读**生产段**（`#[cfg(test)]` 之前）：测试模块里同样有
+    /// `async fn probe_embeddable(` / `fn spawn_embeddable_probe(` 字样（测试自己的
+    /// split 锚点），拿全文件 split 会切到测试代码上 —— 断言变成「测试证明自己」
+    /// 的假绿（2026-12-10 自查抓到的真问题）。
+    #[test]
+    fn probe_follows_redirects_and_fails_closed() {
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("必须有生产段");
+        let body = prod
+            .split("async fn probe_embeddable(")
+            .nth(1)
+            .expect("必须有 probe_embeddable");
+        let body = &body[..body.find("\n/// ").unwrap_or(body.len())];
+        assert!(
+            body.contains("redirect::Policy::limited(5)"),
+            "探测必须跟随重定向（钉钉首跳 302 → challenge.htm，iframe 实际加载的是最终页）"
+        );
+        assert!(
+            !body.contains("redirect::Policy::none()"),
+            "禁重定向会漏判最终页的禁嵌头"
+        );
+        // 多重头必须遍历全部：get() 只返回首个值，浏览器是「任一禁嵌即拒」。
+        assert!(
+            body.contains("get_all(reqwest::header::X_FRAME_OPTIONS)"),
+            "必须遍历全部 X-Frame-Options 头（只取首个会漏掉第二个 SAMEORIGIN）"
+        );
+        assert!(
+            body.contains("get_all(reqwest::header::CONTENT_SECURITY_POLICY)"),
+            "必须遍历全部 CSP 头"
+        );
+        // 最终页必须 2xx：非 2xx 时 iframe 里同样不是可用授权页。
+        assert!(
+            body.contains("if !resp.status().is_success()"),
+            "最终页非 2xx 必须判不可内嵌"
+        );
+        // Report-Only 不生效，故意不看（钉钉授权页带的就是它，误当生效策略会误判禁嵌）。
+        assert!(
+            !body.contains("CONTENT_SECURITY_POLICY_REPORT_ONLY"),
+            "Content-Security-Policy-Report-Only 只上报不拦截，不得参与判定（钉钉实测带此头）"
+        );
+        // 失败分支必须保守：client 构建失败 / 请求失败 / 状态异常 / 头值非 UTF-8。
+        let fails = body.matches("return false;").count();
+        assert!(
+            fails >= 5,
+            "探测失败必须一律判不可内嵌（宁可多开一次浏览器，也不给白屏弹框），实际 return false {} 处",
+            fails
+        );
+        // 结论写回前必须比对会话当前 URL，防止把旧页结论写到新页上。
+        let spawn = prod
+            .split("fn spawn_embeddable_probe(")
+            .nth(1)
+            .expect("必须有 spawn_embeddable_probe");
+        assert!(
+            spawn.contains("mgr.auth_url(id)"),
+            "写回前必须比对会话当前 URL（CLI 可能已打出新链接）"
+        );
+    }
+
+    /// 授权 URL 一变，可内嵌结论必须作废（回到 null 等重探）；URL 没变则**不许**作废。
+    #[test]
+    fn new_auth_url_resets_embeddable_verdict() {
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("必须有生产段");
+        let body = prod
+            .split("async fn set_auth_url(")
+            .nth(1)
+            .expect("必须有 set_auth_url");
+        let body = &body[..body.find("\n    /// ").unwrap_or(body.len())];
+        assert!(
+            body.contains("authorization_embeddable = None"),
+            "URL 变了必须把 embeddable 重置为 None，否则新页沿用旧页结论"
+        );
+        // 只有 URL **真的变了**才重置：CLI 重复打印同一个链接时若也打回 null，
+        // 前端会反复回到「探测中」进度态，永远开不出扫码窗。
+        assert!(
+            body.contains("if s.status.authorization_url == url"),
+            "URL 没变必须**提前 return false**（不得重置 embeddable，也不得触发重新探测）"
+        );
+        assert!(
+            body.contains("-> bool"),
+            "set_auth_url 必须返回「是否真的变了」，调用方据此决定要不要重新探测"
+        );
+        // 调用方必须真的用这个返回值去重（否则 N 次打印 = N 个探测 task）。
+        assert!(
+            prod.contains("if mgr.set_auth_url(c.id, &url).await {"),
+            "absorb_line 必须只在 URL 变了时才起探测 task"
+        );
+    }
+
+    /// 过期判定：授权命令跑满二维码有效期后非零退出，必须报「二维码已过期」
+    /// 而不是甩一句厂商英文尾巴（2026-12-10 实测企微 300s 退出码 1）。
+    #[test]
+    fn auth_expiry_is_reported_as_expiry() {
+        // ⚠ 只读生产段：测试模块里同样有 `let auth_started` 这个锚点字面量，
+        // 拿全文件 split 会切到测试代码上（假绿）。
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("必须有生产段");
+        let body = prod
+            .split("let auth_started = std::time::Instant::now();")
+            .nth(1)
+            .expect("授权命令必须记录起始时刻");
+        assert!(
+            body.contains("QR_EXPIRY_SECS"),
+            "过期判定必须基于二维码有效期常量"
+        );
+        assert!(
+            body.contains("二维码已过期"),
+            "过期必须给可读中文原因，不能只透传英文尾巴"
+        );
+        assert!(
+            body.contains("auth_url_was_issued"),
+            "只有真的发过二维码才可能是过期（没发 URL 就退出是别的错）"
+        );
+        assert!(
+            body.contains("已取消") || body.contains("is_cancelled"),
+            "取消不能被二次解释成过期"
+        );
+        // ⚠ 过期必须**同时**把 auth 步骤标成 failed，否则前端步骤条一直转圈
+        // （run_flow 的 fail_running_step 只翻 running 的那一步，若这里先一步
+        // 标了 failed，用户看到的仍是「等待扫码」）。
+        assert!(
+            body.contains("set_step(c.id, \"auth\", STEP_FAILED"),
+            "过期必须把 auth 步骤标成 failed（否则步骤条永远转圈）"
+        );
+    }
+
+    /// 过期阈值必须留余量（`elapsed + 30 >= QR_EXPIRY_SECS`）：CLI 自带的过期
+    /// 计时与内核计时有偏差，卡在 300s 边界上时必须判过期，否则用户又只看到
+    /// 一句厂商英文尾巴。
+    #[test]
+    fn qr_expiry_threshold_has_slack() {
+        let prod = include_str!("featured.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("必须有生产段");
+        assert!(
+            prod.contains("elapsed + 30 >= QR_EXPIRY_SECS"),
+            "过期判定必须留 30s 余量（CLI 与内核计时有偏差）"
+        );
+        // 常量必须与实测一致（企微 300s 没人扫 → 退出码 1）。
+        assert_eq!(QR_EXPIRY_SECS, 300);
     }
 
     /// 步骤推进是纯逻辑：未知 id 不动任何东西，空 detail 保留原值，非空覆盖。
@@ -4014,5 +4716,64 @@ mod tests {
             prod.contains("fn dir_size_bytes"),
             "必须有递归目录体积统计（npm 不吐结构化进度，这是唯一诚实的信号）"
         );
+    }
+
+    /// 2026-12-12 用户报障「连接器装了，创建任务时却选不到，已安装页也没有
+    /// 启禁用」——CLI 形态的启停必须真正生效，且绝不能毁掉授权。
+    ///
+    /// 语义钉死：
+    ///   ① 停用只改 SKILL.md 的 front matter `enabled`，**不删 state.json 与
+    ///      profile**（重新打开即可恢复，不能逼用户重扫码）；
+    ///   ② 授权态与启停态是两个字段（`authorized` 恒为真直到 disconnect）；
+    ///   ③ 不是本模块发布的目录（用户自装同名技能）一个字节都不碰。
+    #[test]
+    fn toggle_keeps_authorization_and_only_flips_skill_enabled() {
+        let c = find("wecom").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gwork-cli-conn-toggle-{}-{}",
+            std::process::id(),
+            c.id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        publish_skill_in(&root, c).expect("首次发布应成功");
+        let dir = root.join(format!("{}-connector", c.id));
+        assert!(skill_enabled_in(&root, c), "刚发布的技能必须是启用态");
+
+        set_skill_enabled_in(&root, c, false).expect("停用应成功");
+        assert!(!skill_enabled_in(&root, c), "停用后必须读回 false");
+        assert!(dir.join("SKILL.md").is_file(), "停用不得删除 SKILL.md");
+        assert!(dir.join(SKILL_OWNER_MARK).is_file(), "停用不得删归属标记");
+        let md = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(md.contains("enabled: false"), "必须写进 front matter");
+        assert!(md.contains("## Executable"), "停用不得改动正文");
+
+        set_skill_enabled_in(&root, c, true).expect("重新启用应成功");
+        assert!(skill_enabled_in(&root, c), "重新启用后必须读回 true");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 用户自装的同名技能：既不能停用，也不能被当成「我们的」上报启用态。
+    #[test]
+    fn toggle_refuses_to_touch_user_owned_skill_dir() {
+        let c = find("wecom").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "gwork-cli-conn-toggle-user-{}-{}",
+            std::process::id(),
+            c.id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(format!("{}-connector", c.id));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = "---\nname: user-owned\ndescription: user's own skill, must not be rewritten\n---\n";
+        std::fs::write(dir.join("SKILL.md"), sentinel).unwrap();
+
+        assert!(!skill_enabled_in(&root, c), "非本模块发布的目录不得报启用");
+        assert!(set_skill_enabled_in(&root, c, false).is_err(), "必须拒绝停用");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+            sentinel,
+            "用户自装技能一个字节都不能碰"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

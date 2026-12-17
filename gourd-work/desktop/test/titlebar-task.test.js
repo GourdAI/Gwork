@@ -93,7 +93,7 @@ test('绝不用 sessionId 兜底：内部键不得出现在标题栏', () => {
 });
 
 /* 用户 2026-11-12 报障：切到侧栏上方菜单（使用统计等）后，头部仍挂着上一个
- * 任务名。根因：六个覆盖视图只隐藏 #chatView、不清 activeSessionId，而标题栏
+ * 任务名。根因：五个覆盖视图只隐藏 #chatView、不清 activeSessionId，而标题栏
  * 只认 activeSessionId。契约：覆盖视图 .active 期间整块隐藏；关闭后恢复真名。 */
 test('覆盖视图开启（使用统计等）→ 隐藏，不残留上一个任务名', () => {
     assert.deepStrictEqual(
@@ -117,8 +117,8 @@ test('覆盖视图关闭（class 摘除）→ 恢复真实任务名', () => {
     );
 });
 
-test('六个覆盖视图 id 全部识别（漏一个即重现残留标头）', () => {
-    for (const vid of ['skillsView', 'automationView', 'channelView',
+test('五个覆盖视图 id 全部识别（漏一个即重现残留标头）', () => {
+    for (const vid of ['skillsView', 'automationView',
         'usageView', 'modelSettingsView', 'memoryView']) {
         const r = render({
             activeSessionId: 'work-abc123',
@@ -140,9 +140,9 @@ test('记忆专注模式弹层（.memory-overlay）不隐藏标题：底层会�
     );
 });
 
-test('覆盖视图判定必须读六个视图节点的 class，且由 class 观察器驱动重绘', () => {
+test('覆盖视图判定必须读五个视图节点的 class，且由 class 观察器驱动重绘', () => {
     assert.match(SRC, /OVERLAY_VIEW_IDS/, '必须有覆盖视图 id 清单');
-    for (const vid of ['skillsView', 'automationView', 'channelView',
+    for (const vid of ['skillsView', 'automationView',
         'usageView', 'modelSettingsView', 'memoryView']) {
         assert.ok(SRC.includes("'" + vid + "'"), '清单必须含 ' + vid);
     }

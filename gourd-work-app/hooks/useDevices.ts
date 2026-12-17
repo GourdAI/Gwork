@@ -12,7 +12,7 @@ import type { ComputedRef, Ref } from 'vue'
 import { i18n } from '@/locale/i18n.ts'
 import { formatRelativeTime } from '@/utils/tools.ts'
 import { gworkSignedIn } from '@/utils/gwork-auth.ts'
-import { fetchDevices, disconnect, onDeviceOffline, onLinkResumed, setLinkTarget, useLinkState } from '@/utils/gwork-link.ts'
+import { fetchDevices, connect, disconnect, onDeviceOffline, onLinkResumed, setLinkTarget, useLinkState } from '@/utils/gwork-link.ts'
 import type { LinkState } from '@/utils/gwork-link.ts'
 import type { DeviceOption } from '@/data/app-data'
 
@@ -100,6 +100,15 @@ export function selectDevice(deviceId: string): void {
 	// 先 disconnect 再同步意图目标：切换后 request() 的透明自愈必须回新设备，
 	// 绝不会回到刚被切走的旧设备（旧实现在这里让 lastDeviceId 归零，自愈直接放弃）。
 	setLinkTarget(deviceId)
+	// 【2026-12-10 P0 修复 · 切设备后必须主动建链】
+	// disconnect() 会置 manualClose=true 并断链，而本函数**只切状态不建链**：
+	// 旧实现要等用户下一次发消息（request → reconnectAndSend）才被动重连。
+	// 后果：切到另一台设备后链路长期 disconnected，直到下次发送才恢复。
+	// 这里主动建链一次：connect() 内部会清 manualClose。失败不打扰
+	// （自愈与 scheduleReconnect 仍兜底）。
+	if (gworkSignedIn().value) {
+		connect(deviceId).catch((_err: any): void => { })
+	}
 }
 
 /** 后台通知设备离线：本地在线态即时置灰（发送入口据此拦截） */

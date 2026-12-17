@@ -54,7 +54,9 @@
 		(e: 'close'): void
 	}>()
 
-	const VERSION: string = '1.0.0'
+	// 版本号取原生运行时 versionName（manifest），避免手写常量与实际包版本漂移；
+	// H5 预览无 plus 全局，回退占位值（check-uvue 不处理条件编译，故用运行时判断而非 #ifdef）
+	const VERSION: string = (typeof plus !== 'undefined') ? plus.runtime.version : '0.0.0'
 
 	const { isDark } = useTheme()
 

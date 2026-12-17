@@ -212,6 +212,11 @@ pub fn estimate_text_tokens(text: &str) -> i64 {
 /// serialised into the request too, and omitting them systematically
 /// under-counts assistant turns that call tools with large arguments (a `write`
 /// with a whole file in it).
+///
+/// 【2026-12 DeepSeek】`reasoning_content` 同样计入：它现在**随每个请求重放**
+/// （官方 thinking mode 的硬性要求），而长思考模型的 CoT 可以比正文长一个数量级。
+/// 不计它，压缩阈值就会在一个看不见的负载上被系统性低估，触发晚于真实窗口——
+/// 结果是请求被判上下文超限 400，而压缩器以为还有余量。
 fn estimate_message(msg: &ChatMessage) -> i64 {
     let mut t = match &msg.content {
         Some(MessageContent::Text(s)) => estimate_text_tokens(s),
@@ -232,6 +237,9 @@ fn estimate_message(msg: &ChatMessage) -> i64 {
         }
         None => 0,
     };
+    if let Some(reasoning) = &msg.reasoning_content {
+        t += estimate_text_tokens(reasoning);
+    }
     if let Some(calls) = &msg.tool_calls {
         for tc in calls {
             t += estimate_text_tokens(&tc.function.name);
@@ -426,6 +434,17 @@ fn last_tool_call_group_start(messages: &[ChatMessage]) -> usize {
 /// everything else still leaves that one message overflowing the request, so it
 /// is capped first, establishing the invariant that no single message can own
 /// more than its share of the window.
+///
+/// 【2026-12 DeepSeek · code review 结论：刻意不管 `reasoning_content`】
+///
+/// 本函数**只截 content，从不碰 `reasoning_content`**，这是有意的，不是遗漏。
+/// DeepSeek 要求带 tools 时**完整回传** `reasoning_content`，于是：
+///   · 从一条**仍留在历史里**的 assistant 消息上摘掉 CoT → 该消息缺字段 → 正是
+///     用户报的那个 400（`reasoning_content … must be passed back`），等于自造缺陷；
+///   · 截断它 → 「完整回传」被破坏，语义错乱的回放同样不可接受。
+/// 唯一合法的省法是**整条消息不留在历史里**（压缩器的正常动作）——消息不存在，
+/// 就没有字段可校验。`estimate_message` 已把 CoT 计入体积，所以压缩阈值看得见
+/// 这部分负载，只是不在这里削它。
 fn enforce_per_message_cap(messages: &mut Vec<ChatMessage>, budget: i64) -> bool {
     let cap = (budget / 2).max(2_000);
     let mut changed = false;
@@ -578,6 +597,67 @@ pub fn sanitise_observation(text: &str, cap: usize) -> String {
 ///
 /// Tool results are typically 70%+ of a coding agent's context, so most
 /// compressions are satisfied here without spending anything.
+/// Drop the image payloads of **screenshots** that are no longer the newest one.
+///
+/// # Why this exists
+///
+/// A `screenshot` result carries a base64 PNG (typically 200–500 KB) inside its
+/// message content, and **every later request replays it verbatim** — images
+/// are not swept, not truncated (`enforce_per_message_cap` skips `Parts` on
+/// purpose) and `SWEEPABLE_TOOLS` does not list `screenshot` because it cannot
+/// be re-run. So a computer-use run that takes twenty screenshots sends ~8 MB
+/// of dead images on **every** request, until the provider rejects the body.
+///
+/// The frames themselves stay in the registry, so dropping the *pixels* from
+/// old results loses nothing the model can still act on: coordinates belong to
+/// the newest frame (or an explicit `frame:` id, which resolves to that frame's
+/// frozen geometry — the image being gone from context does not invalidate it).
+/// What the model loses is the ability to *look at* an old screen, which it
+/// never needs: it can only click what it can currently see.
+///
+/// # Only screenshots — `read` images are a different thing
+///
+/// The first version dropped the payload of **every** tool result carrying an
+/// image. But `read` on a PNG returns one too (`builtin::ReadTool` →
+/// `ok_with_images`), and there the replacement text was simply **false**: it
+/// told the model "this screenshot is no longer the newest one, its coordinates
+/// are still valid" about a file it read off disk. A screenshot has coordinates;
+/// a diagram a user asked to be analyzed does not. Worse, the bytes were gone
+/// for good, so the model could no longer answer anything about an image the
+/// user explicitly asked it to look at — and `read` is sweepable, so the
+/// ordinary sweep tier already handles old `read` results when the context is
+/// actually under pressure.
+///
+/// So the predicate is the tool's own name, recovered the same way the sweep
+/// tier recovers it ([`tool_name_index`]): it is the only thing that can tell a
+/// live desktop frame from a file on disk. A result whose tool name cannot be
+/// recovered is left alone — this function's whole job is to be sure about what
+/// it is throwing away.
+fn drop_stale_tool_images(messages: &mut [ChatMessage], protect_from: usize) -> bool {
+    let names = tool_name_index(messages);
+    let mut changed = false;
+    for (i, msg) in messages.iter_mut().enumerate() {
+        if i >= protect_from {
+            break;
+        }
+        let Some(MessageContent::Parts(parts)) = &msg.content else { continue };
+        if !parts.iter().any(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. })) {
+            continue;
+        }
+        if tool_name_of(msg, &names) != "screenshot" {
+            continue;
+        }
+        let text = msg.content_text();
+        msg.content = Some(MessageContent::Text(format!(
+            "{text}\n[image payload dropped: this screenshot is no longer the newest one, so its \
+             pixels are not replayed. Coordinates from it are still valid (the frame's geometry \
+             is frozen on the server). Call `screenshot` again if you need to look at the screen.]"
+        )));
+        changed = true;
+    }
+    changed
+}
+
 fn sweep_stale_tool_results(messages: &[ChatMessage], cfg: &CompressionConfig) -> Option<Vec<ChatMessage>> {
     let names = tool_name_index(messages);
     // Protect the recent tail: observations the current task is relying on.
@@ -853,6 +933,23 @@ pub fn compress(
     // 0. Per-message cap first: it is the only thing that can fix a single
     //    message larger than the window.
     enforce_per_message_cap(&mut messages, budget);
+
+    // 0.1 Stale screenshot pixels, **unconditionally** — before the budget
+    //     early-return below.
+    //
+    // WHY NOT INSIDE THE OVER-BUDGET PATH: image payloads are replayed on every
+    // request, so the cost is paid even when the estimated token count is still
+    // comfortably under the threshold (the estimator charges a flat 1000 tokens
+    // per image, while the real wire cost is hundreds of KB each). A run that
+    // never crosses the compression threshold would still grow the request body
+    // without bound. Dropping them costs the model nothing it can still use —
+    // the newest screenshot stays, and older frames' coordinates remain valid
+    // because geometry is frozen server-side.
+    let image_protect_from = messages
+        .len()
+        .saturating_sub(cfg.min_reserved_messages.max(cfg.max_messages / 2))
+        .min(last_tool_call_group_start(&messages));
+    drop_stale_tool_images(&mut messages, image_protect_from);
 
     let raw = estimate_tokens(&messages, system_tokens, tools_tokens);
     let current = calibrate(&messages, raw, cal, system_tokens, tools_tokens);
@@ -1325,6 +1422,7 @@ mod tests {
             tool_calls: Some(vec![call(id, name, "{}")]),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -1411,6 +1509,7 @@ mod tests {
             tool_calls: Some(ids.iter().map(|id| call(id, "read", "{}")).collect()),
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         });
         for id in &ids {
             msgs.push(tool_msg(id, &"z".repeat(3_000)));
@@ -1692,6 +1791,7 @@ mod tests {
                 tool_calls: Some(vec![call("a", "read", "{}"), call("b", "read", "{}")]),
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             },
             tool_msg("a", "only one result"),
         ];
@@ -1820,5 +1920,167 @@ mod tests {
             "the focus turn must be labelled as a directive on the sweep path too"
         );
         assert_pairing(&out.messages);
+    }
+
+    // ─── Stale screenshot pixels ─────────────────────────────────────────────
+
+    /// 一条携带图片的 tool 结果（截图）。
+    fn shot_result(id: &str, text: &str) -> ChatMessage {
+        ChatMessage::tool_result_with_images(
+            id,
+            text,
+            vec!["data:image/png;base64,AAAA".into()],
+        )
+    }
+
+    /// 旧截图的像素必须被丢掉，即使**完全没有超预算**。
+    ///
+    /// WHY 这是真缺陷而不是优化：图片 payload **每轮请求都整段重放**，而压缩器
+    /// 既不 sweep 它（`SWEEPABLE_TOOLS` 里没有 `screenshot`，截图不可重跑）也不
+    /// 截断它（`enforce_per_message_cap` 刻意跳过 `Parts`）。更糟的是 token 估算
+    /// 对每张图只收固定 1000 token，而线上真实成本是几百 KB——所以一条「估算远
+    /// 低于阈值」的电脑控制会话，会在压缩器始终不触发的情况下把请求体撑到被
+    /// provider 拒绝。修法必须在预算早退**之前**生效。
+    #[test]
+    fn stale_screenshot_pixels_are_dropped_even_under_budget() {
+        let mut msgs = vec![ChatMessage::user("look at the screen")];
+        // 12 组「截图 → 动作」，每张图都是几百 KB 的 base64。
+        for i in 0..12 {
+            msgs.push(ChatMessage::assistant_with_tools(vec![call(
+                &format!("c{i}"),
+                "screenshot",
+                "{}",
+            )]));
+            msgs.push(shot_result(&format!("c{i}"), &format!("frame {i}")));
+        }
+        let before_images: usize = msgs.iter().filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false)).count();
+        assert_eq!(before_images, 12);
+
+        // 不 force：预算远未超限，早退分支必须也照样清理。
+        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+
+        let after_images: usize = out
+            .messages
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        assert!(
+            after_images < before_images,
+            "old screenshot payloads must be dropped: {before_images} -> {after_images}"
+        );
+        assert!(after_images > 0, "the newest screenshots must survive: {after_images}");
+        // 替代文本必须说清发生了什么，否则模型会以为它还看得见那块屏幕。
+        assert!(
+            out.messages.iter().any(|m| m.content_text().contains("image payload dropped")),
+            "the model must be told the pixels are gone"
+        );
+        assert_pairing(&out.messages);
+    }
+
+    /// 丢掉像素不得破坏 tool_call → tool_result 配对（provider 会因孤儿 400）。
+    #[test]
+    fn dropping_stale_images_preserves_tool_pairing() {
+        let mut msgs = vec![ChatMessage::user("go")];
+        for i in 0..8 {
+            msgs.push(ChatMessage::assistant_with_tools(vec![call(&format!("c{i}"), "screenshot", "{}")]));
+            msgs.push(shot_result(&format!("c{i}"), "frame"));
+        }
+        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        assert_pairing(&out.messages);
+        // 每条 tool 结果仍然存在（只是变成纯文本），id 不变。
+        let tool_ids: Vec<String> = out
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        assert_eq!(tool_ids.len(), 8, "every tool result must survive: {tool_ids:?}");
+    }
+
+    /// 没有图片的消息必须逐字节不变——这个函数只该动带图的消息。
+    #[test]
+    fn text_only_messages_are_untouched_by_the_image_drop() {
+        let msgs = vec![
+            ChatMessage::user("plain question"),
+            ChatMessage::assistant("plain answer"),
+            ChatMessage::tool_result("c1", "plain observation"),
+        ];
+        let out = compress(msgs.clone(), &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        assert_eq!(out.messages.len(), msgs.len());
+        for (a, b) in out.messages.iter().zip(msgs.iter()) {
+            assert_eq!(a.content_text(), b.content_text(), "text-only content must not change");
+        }
+    }
+
+    /// `read` 读出来的磁盘图片**不能**被当成过期截图丢掉。
+    ///
+    /// WHY: 第一版按「tool 结果带图」判定，于是 `read` 一张 PNG 也会被剥掉像素，
+    /// 并且替换文案是**假的**——它告诉模型「这是过期截图，它的坐标仍然有效」，
+    /// 而那是一张用户明确要求分析的图片，既没有坐标，字节也没了。`read` 本来就在
+    /// `SWEEPABLE_TOOLS` 里，压力大时由常规 sweep 处理即可。
+    #[test]
+    fn read_images_are_never_treated_as_stale_screenshots() {
+        let mut msgs = vec![ChatMessage::user("看这张图")];
+        for i in 0..12 {
+            msgs.push(ChatMessage::assistant_with_tools(vec![call(
+                &format!("r{i}"),
+                "read",
+                "{\"file_path\":\"a.png\"}",
+            )]));
+            msgs.push(ChatMessage::tool_result_with_images(
+                format!("r{i}"),
+                "--- Image: a.png ---",
+                vec!["data:image/png;base64,AAAA".into()],
+            ));
+        }
+        let before: usize = msgs
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        assert_eq!(before, 12);
+
+        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+
+        let after: usize = out
+            .messages
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        assert_eq!(after, before, "read images must survive the screenshot drop: {before} -> {after}");
+        assert!(
+            !out.messages.iter().any(|m| m.content_text().contains("image payload dropped")),
+            "no read result may be told it was a stale screenshot"
+        );
+        assert_pairing(&out.messages);
+    }
+
+    /// 恢复出来的旧截图（丢了 `tool_calls` 的 assistant 行）同样不得被误伤。
+    ///
+    /// WHY: `tool_name_of` 靠 assistant 行的 `tool_calls` 反查工具名。压缩器重建
+    /// 出来的窗口、或从挂起点恢复的历史里，这个反查可能落空——那时 `name` 是空串。
+    /// 「认不出是什么」必须等于「不动它」，绝不能等于「当它是截图，剥了再说」。
+    #[test]
+    fn an_unidentifiable_image_result_is_left_alone() {
+        let mut msgs = vec![ChatMessage::user("go")];
+        for i in 0..12 {
+            // 故意不给 assistant 行的 tool_calls：tool_name_of 拿不到名字。
+            msgs.push(ChatMessage::assistant("…"));
+            msgs.push(ChatMessage::tool_result_with_images(
+                format!("u{i}"),
+                "mystery image",
+                vec!["data:image/png;base64,AAAA".into()],
+            ));
+        }
+        let before: usize = msgs
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let after: usize = out
+            .messages
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        assert_eq!(after, before, "an image whose tool cannot be identified must be kept: {before} -> {after}");
     }
 }

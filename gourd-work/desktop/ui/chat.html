@@ -38,33 +38,49 @@
             <div class="input-resize-handle" data-i18n-title="app.resize_input"></div>
             <div style="position:relative">
                 <div class="cmd-complete" id="welcomeCmdComplete"></div>
-                <textarea id="welcomeInput" data-i18n-placeholder="app.placeholder_welcome" rows="1" autofocus style="width: 100%;"></textarea>
+                <textarea id="welcomeInput" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="welcomeCmdComplete" aria-expanded="false" data-i18n-placeholder="app.placeholder_welcome" rows="1" autofocus style="width: 100%;"></textarea>
             </div>
             <div class="welcome-toolbar">
                 <div class="toolbar-left">
                     <div class="plus-menu-wrap">
-                        <button class="plus-btn" id="welcomePlusBtn" data-i18n-title="app.plus_more">
+                        <button type="button" class="plus-btn" id="welcomePlusBtn" aria-haspopup="menu" aria-expanded="false" data-i18n-title="app.plus_more">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                         </button>
-                        <div class="plus-menu">
-                            <button class="plus-menu-item" id="welcomeAttachBtn">
+                        <div class="plus-menu" role="menu">
+                            <button type="button" class="plus-menu-item" id="welcomeAttachBtn" role="menuitem">
                                 <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                                 <span data-i18n="app.attach_file">附加文件</span>
                             </button>
-                            <button class="plus-menu-item" id="welcomeImageBtn">
+                            <button type="button" class="plus-menu-item" id="welcomeImageBtn" role="menuitem">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
                                 <span data-i18n="app.attach_image">附加图片</span>
                             </button>
                             <div class="plus-menu-sep"></div>
-                            <button class="plus-menu-item" id="welcomeSkillBtn">
+                            <button type="button" class="plus-menu-item" id="welcomeSkillBtn" role="menuitem">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><text x="4" y="18" font-size="18" font-weight="bold" font-family="monospace" fill="currentColor" stroke="none">/</text></svg>
                                 <span data-i18n="app.skills">技能</span>
                             </button>
-                            <button class="plus-menu-item" id="welcomeAgentBtn">
+                            <button type="button" class="plus-menu-item plus-submenu-trigger" id="welcomeConnectorBtn" role="menuitem" aria-haspopup="true" aria-expanded="false" data-submenu="welcomeConnectorPanel">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v6"/><path d="M15 2v6"/><path d="M6 8h12v4a6 6 0 0 1-12 0z"/><path d="M12 18v4"/></svg>
+                                <span data-i18n="app.conn_pick_label">连接器</span>
+                                <svg class="plus-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+                            </button>
+                            <div class="plus-menu-sep"></div>
+                            <button type="button" class="plus-menu-item" id="welcomeAgentBtn" role="menuitem">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/><line x1="19" y1="2" x2="19" y2="6"/><line x1="17" y1="4" x2="21" y2="4"/></svg>
                                 <span data-i18n="app.subagent">子代理</span>
                             </button>
                         </div>
+                        <section class="plus-submenu plus-submenu-connectors" id="welcomeConnectorPanel" data-i18n-title="app.conn_pick_label" role="region" aria-label="连接器" aria-hidden="true">
+                            <div class="plus-submenu-heading" data-i18n="app.conn_pick_label">连接器</div>
+                            <div class="plus-submenu-search">
+                                <input type="search" class="plus-submenu-search-input" id="welcomeConnectorSearch" data-i18n-placeholder="settings.mcp.market.search_placeholder" data-i18n-title="settings.mcp.market.search_placeholder" autocomplete="off" spellcheck="false" aria-label="搜索连接器" aria-controls="welcomeConnectorList">
+                            </div>
+                            <div class="plus-submenu-list conn-submenu-list" id="welcomeConnectorList" role="listbox" aria-label="连接器列表"></div>
+                            <div class="plus-submenu-footer">
+                                <button type="button" class="plus-submenu-manage" data-skills-view="connectors" data-i18n="app.conn_pick_manage">管理连接器</button>
+                            </div>
+                        </section>
                     </div>
                     <input type="file" class="attach-input" id="welcomeAttachInput" multiple accept="*/*"/>
                     <input type="file" class="attach-input" id="welcomeImageInput" multiple accept="image/*"/>
@@ -125,16 +141,14 @@
                     </div>
                     <div class="access-dropdown" id="welcomeAccessDropdown"></div>
                 </div>
-                <!-- 连接器选择（会话级，WorkBuddy 式；默认不启用）：勾选本会话可用的连接器，
-                     内核按 ToolGate::mcp_servers 双端门控。结构同 .access-selector，逻辑见
-                     app-connector-picker.js；两套 DOM（欢迎页/对话页）id 不同。 -->
-                <div class="conn-selector composer-tray-item" id="welcomeConnSelector">
-                    <div class="conn-selector-current" id="welcomeConnCurrent" data-i18n-title="app.conn_pick_title">
-                        <svg class="conn-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6"/><path d="M15 2v6"/><path d="M6 8h12v4a6 6 0 0 1-12 0z"/><path d="M12 18v4"/></svg>
-                        <span class="conn-label" data-i18n="app.conn_pick_label">连接器</span>
-                        <svg class="model-arrow" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-                    </div>
-                    <div class="conn-dropdown" id="welcomeConnDropdown"></div>
+
+                <!-- 电脑控制（Computer Use，会话级，默认关）：内核按 ToolGate::computer_allowed 双端门控。
+                     与访问档位刻意分开——切「完全访问」不会顺带交出键鼠，反之亦然。逻辑见 app-computer-use.js。 -->
+                <div class="computer-selector composer-tray-item" id="welcomeComputerSelector">
+                    <button type="button" class="computer-selector-current" id="welcomeComputerCurrent" aria-pressed="false" data-i18n-title="app.computer_title">
+                        <svg class="computer-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                        <span class="computer-label" data-i18n="app.computer_off">电脑控制</span>
+                    </button>
                 </div>
             </div>
         </div>
@@ -238,33 +252,49 @@
                 <div class="input-resize-handle" data-i18n-title="app.resize_input"></div>
                 <div style="position:relative;">
                     <div class="cmd-complete" id="chatCmdComplete"></div>
-                    <textarea id="chatInput" data-i18n-placeholder="app.placeholder_chat" rows="1" style="width:100%"></textarea>
+                    <textarea id="chatInput" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="chatCmdComplete" aria-expanded="false" data-i18n-placeholder="app.placeholder_chat" rows="1" style="width:100%"></textarea>
                 </div>
                 <div class="input-toolbar">
                     <div class="toolbar-left">
                         <div class="plus-menu-wrap">
-                            <button class="plus-btn" id="chatPlusBtn" data-i18n-title="app.plus_more">
+                            <button type="button" class="plus-btn" id="chatPlusBtn" aria-haspopup="menu" aria-expanded="false" data-i18n-title="app.plus_more">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                             </button>
-                            <div class="plus-menu">
-                                <button class="plus-menu-item" id="chatAttachBtn">
+                            <div class="plus-menu" role="menu">
+                                <button type="button" class="plus-menu-item" id="chatAttachBtn" role="menuitem">
                                     <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                                     <span data-i18n="app.attach_file">附加文件</span>
                                 </button>
-                                <button class="plus-menu-item" id="chatImageBtn">
+                                <button type="button" class="plus-menu-item" id="chatImageBtn" role="menuitem">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
                                     <span data-i18n="app.attach_image">附加图片</span>
                                 </button>
                                 <div class="plus-menu-sep"></div>
-                                <button class="plus-menu-item" id="chatSkillBtn">
+                                <button type="button" class="plus-menu-item" id="chatSkillBtn" role="menuitem">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><text x="4" y="18" font-size="18" font-weight="bold" font-family="monospace" fill="currentColor" stroke="none">/</text></svg>
                                     <span data-i18n="app.skills">技能</span>
                                 </button>
-                                <button class="plus-menu-item" id="chatAgentBtn">
+                                <button type="button" class="plus-menu-item plus-submenu-trigger" id="chatConnectorBtn" role="menuitem" aria-haspopup="true" aria-expanded="false" data-submenu="chatConnectorPanel">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v6"/><path d="M15 2v6"/><path d="M6 8h12v4a6 6 0 0 1-12 0z"/><path d="M12 18v4"/></svg>
+                                    <span data-i18n="app.conn_pick_label">连接器</span>
+                                    <svg class="plus-menu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+                                </button>
+                                <div class="plus-menu-sep"></div>
+                                <button type="button" class="plus-menu-item" id="chatAgentBtn" role="menuitem">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/><line x1="19" y1="2" x2="19" y2="6"/><line x1="17" y1="4" x2="21" y2="4"/></svg>
                                     <span data-i18n="app.subagent">子代理</span>
                                 </button>
                             </div>
+                            <section class="plus-submenu plus-submenu-connectors" id="chatConnectorPanel" data-i18n-title="app.conn_pick_label" role="region" aria-label="连接器" aria-hidden="true">
+                                <div class="plus-submenu-heading" data-i18n="app.conn_pick_label">连接器</div>
+                                <div class="plus-submenu-search">
+                                    <input type="search" class="plus-submenu-search-input" id="chatConnectorSearch" data-i18n-placeholder="settings.mcp.market.search_placeholder" data-i18n-title="settings.mcp.market.search_placeholder" autocomplete="off" spellcheck="false" aria-label="搜索连接器" aria-controls="chatConnectorList">
+                                </div>
+                                <div class="plus-submenu-list conn-submenu-list" id="chatConnectorList" role="listbox" aria-label="连接器列表"></div>
+                                <div class="plus-submenu-footer">
+                                    <button type="button" class="plus-submenu-manage" data-skills-view="connectors" data-i18n="app.conn_pick_manage">管理连接器</button>
+                                </div>
+                            </section>
                         </div>
                         <!-- 访问控制档位（会话级）：结构同欢迎页 .access-selector，id 前缀换为 chat；见 composer-tray 注释。 -->
                         <div class="access-selector" id="chatAccessSelector">
@@ -276,15 +306,14 @@
                             </div>
                             <div class="access-dropdown" id="chatAccessDropdown"></div>
                         </div>
-                        <!-- 连接器选择（会话级）：结构同欢迎页 .conn-selector，id 前缀换为 chat；
-                             见 composer-tray 注释与 app-connector-picker.js。 -->
-                        <div class="conn-selector" id="chatConnSelector">
-                            <div class="conn-selector-current" id="chatConnCurrent" data-i18n-title="app.conn_pick_title">
-                                <svg class="conn-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6"/><path d="M15 2v6"/><path d="M6 8h12v4a6 6 0 0 1-12 0z"/><path d="M12 18v4"/></svg>
-                                <span class="conn-label" data-i18n="app.conn_pick_label">连接器</span>
-                                <svg class="model-arrow" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-                            </div>
-                            <div class="conn-dropdown" id="chatConnDropdown"></div>
+
+                        <!-- 电脑控制（Computer Use，会话级，默认关）：内核按 ToolGate::computer_allowed 双端门控。
+                             与访问档位刻意分开——切「完全访问」不会顺带交出键鼠，反之亦然。逻辑见 app-computer-use.js。 -->
+                        <div class="computer-selector composer-tray-item" id="chatComputerSelector">
+                            <button type="button" class="computer-selector-current" id="chatComputerCurrent" aria-pressed="false" data-i18n-title="app.computer_title">
+                                <svg class="computer-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                                <span class="computer-label" data-i18n="app.computer_off">电脑控制</span>
+                            </button>
                         </div>
                         <input type="file" class="attach-input" id="chatAttachInput" multiple accept="*/*"/>
                         <input type="file" class="attach-input" id="chatImageInput" multiple accept="image/*"/>

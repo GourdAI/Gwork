@@ -130,6 +130,7 @@
 	import { isSpeechSupported, setSpeechLanguage, startSpeechSession, stopSpeechSession, cancelSpeechSession, openSpeechPermissionSettings } from '@/utils/speech-recognizer.uts'
 	import type { SpeechStartResult } from '@/utils/speech-recognizer.uts'
 	import { useLocale } from '@/hooks/useLocale.ts'
+	import { setComposerFocused } from '@/hooks/useInputFocused.ts'
 	import type { Locale } from '@/hooks/useLocale.ts'
 	import AppVoiceWave from '@/components/app-voice-wave/app-voice-wave.uvue'
 	import type { PendingAttachment } from '@/data/app-data'
@@ -305,8 +306,14 @@
 			// 收起即清键盘占位：textarea 随 v-if 卸载不一定派发 blur，占位滞留会把输入区顶在半空
 			inputFocused = false
 			rawKbd = 0
+			kbdFrameSeen = false
 			focusWindowHeight = -1
 			keyboardHeight.value = 0
+			// 【codereview 2026-12-15】收起路径也必须复位共享的「键盘弹着」标志：
+			// 收起时 textarea 是随 v-if 卸载的，blur 不保证派发（见上一条注释），
+			// 旧实现只清了组件内 inputFocused —— 残留的 true 会让页面根节点永久撤掉底部安全区，
+			// 底栏又掉回 Home Indicator 底下（正是用户 2026-12-15 报障的形态）。
+			publishKeyboardUp()
 			return
 		}
 		nextTick((): void => {
@@ -353,6 +360,15 @@
 	// 聚焦标志：blur/收起后个别机型还会补发一帧非零 keyboardheightchange（派发顺序不保证），
 	// 无条件采纳会把已清零的占位重新顶起来且无人再清——非聚焦态只接受 0 帧
 	let inputFocused: boolean = false
+	// 【codereview 2026-12-15】本次聚焦是否已收到过键盘帧。
+	// 页面根节点撤/让底部安全区（pages/home/index.uvue 的 home--with-safe-area）唯一认这一份：
+	//   · 聚焦只是键盘的「起点」，不等于键盘此刻弹着：系统返回键/手势收起键盘时
+	//     输入框仍然保持焦点（IME 隐藏并不清焦点），只认焦点会把安全区永久卡在撤销态，
+	//     底栏掉回 Home Indicator 底下 —— 正是用户 2026-12-15 报障的形态。
+	//   · 但键盘帧可能晚于 focus 到达，此刻就判「键盘没弹着」会在输入盒与键盘之间
+	//     露一条安全区空白带（2026-12-13 老报障）。所以聚焦瞬间按「弹着」算，
+	//     之后每一帧 keyboardheightchange 校正（高度 0 = 键盘真的收起了）。
+	let kbdFrameSeen: boolean = false
 	// 【双抬真因 · 2026-11-24 三轮报障「点输入框后停止按钮被遮挡」】部分机型
 	// （华为 EMUI 等）在 adjust-position=false 下仍压缩 WebView 视口（等效
 	// adjustResize）：页面已变矮、输入区本来就在键盘上方，再垫 keyboardHeight
@@ -376,9 +392,18 @@
 		keyboardHeight.value = rawKbd
 	}
 
+	/** 把「键盘是否真的弹着」同步给页面根节点（唯一判据，见 hooks/useInputFocused.ts）。
+	 *  聚焦后尚未收到键盘帧 = 按弹着算（帧可能晚到）；收到过帧就以帧为准（0 帧 = 已收起）。 */
+	function publishKeyboardUp(): void {
+		setComposerFocused(inputFocused && (!kbdFrameSeen || rawKbd > 0))
+	}
+
 	function onKeyboardHeight(e: UniInputKeyboardHeightChangeEvent): void {
 		if (!inputFocused && e.detail.height > 0) return
 		rawKbd = e.detail.height
+		kbdFrameSeen = true
+		// 返回键/手势收键盘时输入框并不失焦，只有这一帧能把安全区还回去
+		publishKeyboardUp()
 		applyKbdHeight()
 	}
 
@@ -394,13 +419,19 @@
 
 	function onBlur(): void {
 		inputFocused = false
+		// 失焦 = 键盘收起：通知页面恢复底部安全区留白（见 hooks/useInputFocused.ts）
 		rawKbd = 0
+		kbdFrameSeen = false
+		publishKeyboardUp()
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
 	}
 
 	function onFocus(): void {
 		inputFocused = true
+		// 聚焦 = 键盘即将弹起：页面根节点先撤掉底部安全区留白，避免输入盒与键盘间留白带
+		kbdFrameSeen = false
+		publishKeyboardUp()
 		focusWindowHeight = uni.getWindowInfo().windowHeight
 		emit('expand')
 	}
@@ -619,6 +650,9 @@
 		abandonSpeech()
 		inputFocused = false
 		rawKbd = 0
+		kbdFrameSeen = false
+		// 卸载同样要复位：留下 true 会让页面根节点永久撤掉底部安全区
+		publishKeyboardUp()
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
 	})
@@ -699,6 +733,12 @@
 	.app-composer {
 		/* 展开态的空白点击层是绝对定位节点，输入区需要同级定位才能盖在它上面接收点击 */
 		position: relative;
+		/* 【2026-12-14 用户报障「输入框不同形态会把底栏导航挤下去」】输入区永不被压缩：
+		   它是 flex 子项，默认 min-height:auto + flex-shrink:1 —— 附件 chips / 多行草稿 /
+		   展开态 textarea / 录音波形 / 键盘占位任一形态长高时，本节点若参与收缩就会被压扁
+		   （输入盒被裁、发送键消失）；反之若不收缩又会把同级的底栏顶走。正确分工是
+		   「输入区钉死（flex-shrink:0）+ 上方 hero 吸收全部收缩量（min-height:0）」。 */
+		flex-shrink: 0;
 		padding-left: 18px;
 		padding-right: 18px;
 		// 底距收紧：原 26px 是按「无安全区机型」给的固定留白，叠上根节点的
@@ -847,7 +887,7 @@
 		}
 
 		&__fake-text {
-			/* 草稿预览最多 3 行（模板 :max-lines=3 管 App 端；下面 #ifndef APP 是 H5 兜底），
+			/* 草稿预览最多 3 行（模板 :max-lines=3 管 App 端；下面那段平台排除是 H5 兜底），
 			   不再单行省略——收起态也要能看清自己写了什么 */
 			font-size: 14px;
 			line-height: 20px;

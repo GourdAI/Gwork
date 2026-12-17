@@ -143,8 +143,13 @@ test('★ 后端：run 内档位活读——ReActConfig.access_override 必须�
     const reactSrc = fs.readFileSync(path.join(__dirname, '..', '..', 'core', 'src', 'react', 'mod.rs'), 'utf8');
     const prod = reactSrc.split('#[cfg(test)]')[0];
     assert.ok(/pub access_override:/.test(prod), 'ReActConfig 缺活读句柄字段');
-    const i = prod.indexOf('let tool_ctx = ToolContext {');
-    assert.ok(i > 0, 'tool_ctx 构造点缺失');
+    /* ToolContext 的构造点有两种历史形态：旧的是每次工具调用就地 `let tool_ctx = ToolContext {…}`，
+       直调子代理落地后改成一次闭包 `let tool_context = |tool_call_id: &str| ToolContext {…}`
+       （直调与普通工具调用必须共用同一份上下文，否则 @agent 委派会绕过档位门控）。
+       这里两种锚点都认，但断言不变：无论哪种形态，access_override 都必须真的传进去。 */
+    const anchors = ['let tool_ctx = ToolContext {', 'let tool_context = |tool_call_id: &str| ToolContext {'];
+    const i = Math.max(...anchors.map(a => prod.indexOf(a)));
+    assert.ok(i > 0, 'ToolContext 构造点缺失');
     const lit = prod.slice(i, prod.indexOf('};', i));
     assert.ok(lit.includes('access_override: config.access_override.clone()'),
         '活读句柄没有传进 ToolContext：门控仍读启动快照，切档对运行中 run 不生效');

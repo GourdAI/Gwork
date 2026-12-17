@@ -294,6 +294,57 @@ assert.ok(/\}, \(\): void => \{\n\s*resolveInteract/.test(SRC) || /onOk != null\
 
 console.log('PASS  interact: ask/approval cards are operable on mobile (parse, submit, fail-recovery, probe)');
 
+// ===== 4-i) ask 卡输入框键盘接管（2026-12-10 用户报障「点 ask 的输入框，页面会闪来闪去」+ code review）=====
+// 真因：卡片输入框保留系统 adjust-position，键盘弹出时系统整页平移，与 list-view 的
+// scroll-anchoring / 程序 scrollTop 抢位移。现在卡片关掉系统顶起，由 app-chat 统一接管。
+// 以下断言锁死 code review 修掉的四个缺陷，任何一条回退都会让闪烁/空白/盖住输入框复发。
+// （stripComments 在下方 5-a 才定义，这里自带一份同算法副本，避免 TDZ）
+const stripC = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+const cardCode = stripC(card);
+const chatCode = stripC(chat);
+const bubbleCode = stripC(bubbleSrc);
+
+// ① 系统整页顶起必须关掉（唯一位移来源是宿主）
+assert.ok(/:adjust-position="false"/.test(cardCode) && !/:adjust-position="true"/.test(cardCode),
+    'the card input must stop letting the system push the whole page up');
+// ② 帧必须带【具体输入框】的 id：多题卡多个输入框，旧输入框迟到的 blur 不得清掉新焦点的占位
+assert.ok(/:id="inputId\(qi\)"/.test(cardCode) && /'ask-input-' \+ props\.block\.id/.test(cardCode),
+    'every card input needs its own DOM id (block id + question index)');
+assert.ok(/\(e: 'input-keyboard', actionId: string, inputId: string, state: string, height: number\): void/.test(cardCode)
+    && /\(e: 'input-keyboard', actionId: string, inputId: string, state: string, height: number\): void/.test(bubbleCode),
+    'input-keyboard must carry the focused input id through card -> bubble -> chat');
+assert.ok(/cardFocusInputId = inputId/.test(chatCode) && /inputId !== cardFocusInputId\) return/.test(chatCode),
+    'chat must drop frames belonging to an input that is no longer the focused one');
+// ③ 输入框被摘掉/卡片卸载时必须补发 blur，否则宿主占位永久滞留（列表尾部一大块空白）
+//    【必须 onBeforeUnmount】Vue 3.5 的 emit() 在 instance.isUnmounted 时直接 return，
+//    onUnmounted 里 emit 是死代码。
+assert.ok(/onBeforeUnmount\(\(\): void => \{[\s\S]{0,80}releaseFocusIfRemoved\(\)/.test(cardCode)
+    && !/onUnmounted\(/.test(cardCode),
+    'card must release keyboard focus in onBeforeUnmount (emit() is a no-op once isUnmounted is set)');
+assert.ok(/watch\(interact, \(now: string, before: string\): void => \{[\s\S]{0,120}releaseFocusIfRemoved\(\)/.test(cardCode),
+    'card must release keyboard focus when the question area is v-if\'d away (submit -> resolved)');
+// ④ 抬升必须是「实测几何 + 只滚差值」，绝不能无条件滚到底
+//    （滚到底会把用户正在看的历史拽走；卡后还有内容时输入框照样被键盘盖住；
+//      每次都滚 = 与 scroll-anchoring 持续抢位移）
+assert.ok(/function revealCardInput\(\)/.test(chatCode)
+    && /getElementById\(cardFocusInputId\)/.test(chatCode)
+    && /inputBottom \+ CARD_INPUT_GAP - visibleBottom/.test(chatCode)
+    && /if \(delta <= 1\) return/.test(chatCode),
+    'the lift must measure the focused input and scroll only the measured delta (idempotent)');
+assert.ok(!/cardScrollTimer = setTimeout[\s\S]{0,400}scrollTop\.value \+ 100000/.test(chatCode),
+    'keyboard handling must never fall back to the unconditional scroll-to-bottom oscillation');
+// ⑤ 占位节点常驻（无键盘时高度 0），不随键盘 v-if 增删
+assert.ok(/<list-item :style="cardKbdStyle"><\/list-item>/.test(chat),
+    'the keyboard spacer must stay a permanent list-item whose height comes from cardKbdStyle');
+// ⑥ 卸载/切会话必须清 timer 与状态（项目 timer 纪律）
+assert.ok(/function resetCardKbd\(\)/.test(chatCode) && /clearTimeout\(cardScrollTimer\)/.test(chatCode)
+    && /resetCardKbd\(\)/.test(chatCode.split('watch(activeId')[1] || ''),
+    'switching conversations must reset the keyboard spacer state and its pending scroll timer');
+assert.ok(/onUnmounted/.test(chatCode) && /clearTimeout\(cardScrollTimer\)/.test(chatCode),
+    'app-chat must clear the keyboard scroll timer on unmount');
+
+console.log('PASS  ask-keyboard: system page push off, per-input frame ownership, focus release on removal, measured-delta lift');
+
 // ===== 5) 二轮评审修复：续跑运行态 / 挂起文案 / 僵尸卡 / 全量词条 =====
 // 5-a) resolveInteract 绝不能清 running：内核提交后立即 spawn_resume（同 runId），
 //      清掉会让恢复段开头帧被「非运行态」守卫丢弃、或并进已折叠旧轮（答完回答消失）。
@@ -827,8 +878,9 @@ const mdUtilsJs = mdUtilsSrc
 	.replace(/\bas MdTableCell\b/g, '')
 	.replace(/\bas MdPart\b/g, '')
 	.replace(/:\s*string\[\]/g, '')
+	.replace(/:\s*number\[\]/g, '')
 	.replace(/:\s*string\b/g, '').replace(/:\s*number\b/g, '').replace(/:\s*boolean\b/g, '');
-const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols, mdTableWidths, mdCellPlain, mdCellText };')();
+const md = new Function(mdUtilsJs + '\nreturn { prepareMdHtml, findMdOpenTag, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableCols, mdTableWidths, mdTableBodyWidth, mdCellPlain, mdCellText };')();
 const styled = md.prepareMdHtml('<h2>真因</h2><p>这是 <strong>加粗</strong> 与 <code>inline</code></p><pre><code class="language-ts">const a = 1</code></pre>', false);
 assert.ok(/<h2 style="[^"]*font-size:18px/.test(styled), 'h2 must get the PC-aligned 18px heading style');
 assert.ok(/<strong>加粗<\/strong>/.test(styled), 'inline semantics must survive untouched');
@@ -965,22 +1017,58 @@ assert.ok(!/app-md-text__tcol/.test(stripComments(mdCompSrc)) && !/tableCols\(/.
 assert.ok(/:style="tableColStyle\(seg\.rows, ci\)"/.test(mdCompSrc),
 	'every cell must receive the column width style so cells in the same column are exactly equal in width');
 assert.ok(/function tableColStyle\(rows: MdTableRow\[\], ci: number\): string/.test(mdCompSrc)
-	&& /widthsMemo = mdTableWidths\(rows\)/.test(mdCompSrc),
+	&& /widthsMemo = mdTableWidths\(rows, tableAvail\.value\)/.test(mdCompSrc),
 	'column widths must come from the shared mdTableWidths pure function (single implementation)');
 assert.ok(/import \{[^}]*mdTableWidths[^}]*\} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
 	'app-md-text must import mdTableWidths from the shared table projection module');
 // 【codereview 自审】列号越界必须有兜底宽度（空串 = 该格既无 width 也无 shrink，会被压成竖排）
 assert.ok(/return 'width:56px;flex-shrink:0;'/.test(mdCompSrc),
 	'out-of-range columns must fall back to a real width (an empty style leaves the cell with no width and no flex-shrink, so it collapses into vertical wrapping)');
-// 表体必须铺满气泡宽（列宽算死 + UCSS flex-basis:none 时，grow 拿不到余量）
-assert.ok(/&__table \{[^}]*width: 100%;/.test(mdCompSrc),
-	'table body must span the bubble width (column widths are pinned and UCSS flex-basis defaults to none, so flex-grow cannot fill the remainder)');
+// 【2026-12-11 用户报障「表格内容没显示全 + 滑动时整体都在滑动」· 回归锁】
+// 真因：表体写死 width:100% → 横向 scroll-view 的子节点宽恰等于视窗宽 → 可滚动范围 0，
+// 右侧列被永久裁掉且滑不动；横滑手势只能被外层全屏右滑接走（整体滑动 + 侧栏被划出）。
+// 锁①：表体 class 禁止再写 width:100%，宽度必须由 tableBodyStyle 内联（= 列宽之和）。
+assert.ok(!/&__table \{[^}]*width: 100%;/.test(mdCompSrc),
+	'table body must NOT be pinned to width:100% (a child exactly as wide as the scroll-view viewport has zero scrollable range, so the right columns stay clipped forever)');
+assert.ok(/:style="tableBodyStyle\(seg\.rows\)"/.test(mdCompSrc)
+	&& /function tableBodyStyle\(rows: MdTableRow\[\]\): string/.test(mdCompSrc)
+	&& /bodyMemo = mdTableBodyWidth\(rows, tableAvail\.value\)/.test(mdCompSrc),
+	'the table body must receive an explicit width summed from the column widths (same source as tableColStyle)');
+assert.ok(/export function mdTableBodyWidth\(rows: MdTableRow\[\], avail: number = 0\): string/.test(mdUtilsSrc),
+	'mdTableBodyWidth must be the shared pure source of the body width (sum of final column widths)');
+assert.ok(/&__table \{[^}]*flex-shrink: 0;/.test(mdCompSrc),
+	'table body must not be squeezed back to the viewport width by the scroll-view');
+// 【codereview 缺陷 ② · 2026-12-12】盒模型必须显式：内联 width 已含 padding + 边框（与
+// mdTableWidths 同源口径），若引擎默认 content-box 则每格实际占位多出 25px → 右侧整列被裁。
+assert.ok(/&__tcell \{[^}]*box-sizing: border-box;/.test(mdCompSrc),
+	'cells must declare box-sizing:border-box explicitly (the inline width already includes padding + 1px right border)');
+assert.ok(/&__table \{[^}]*box-sizing: border-box;/.test(mdCompSrc),
+	'the table body must declare box-sizing:border-box explicitly (the inline width already includes its 1px left border)');
+// 锁②：表格内横滑必须广播给页面级手势，侧栏右滑据此让位（否则读表格必被拉出侧栏）。
+assert.ok(/@touchstart="onTableTouchStart"[\s\S]{0,120}@touchmove="onTableTouchMove"/.test(mdCompSrc)
+	&& /uni\.\$emit\('md-table-pan', true\)/.test(mdCompSrc),
+	'table blocks must broadcast md-table-pan so the page-level right-swipe drawer gesture yields to table panning');
+assert.ok(/uni\.\$on\('md-table-pan', onTablePan\)/.test(homeSrc) && /uni\.\$off\('md-table-pan', onTablePan\)/.test(homeSrc),
+	'home must subscribe/unsubscribe the table-pan lock (no leaked listeners)');
+assert.ok(/tablePanLocked/.test(homeSrc) && /SWIPE_EDGE_RATIO/.test(homeSrc) && /gestureVertical/.test(homeSrc),
+	'the right-swipe drawer gesture must be gated by the table-pan lock, a left-edge start band and a direction lock');
+assert.ok(/const SWIPE_OPEN_DX = 90/.test(homeSrc),
+	'the drawer open threshold must stay at 90px (60px fired on ordinary reading scrolls)');
+// 【codereview 缺陷 ③ · 2026-12-12】方向锁必须带死区：裸判 |dy| > dx 时，起手 1px 纵向抖动
+// 就在第一个 touchmove 把整次手势永久锁死（右滑开侧栏偶发失灵）。
+assert.ok(/const SWIPE_LOCK_MIN = 12/.test(homeSrc)
+	&& /if \(Math\.abs\(dx\) < SWIPE_LOCK_MIN && Math\.abs\(dy\) < SWIPE_LOCK_MIN\) return/.test(homeSrc),
+	'the direction lock must have a dead zone (a 1px vertical jitter on touch-start must not kill the whole swipe)');
+// 视口未就绪（windowWidth=0）时不得判边缘带，否则 gestureX > 0 恒真 → 右滑永远开不了抽屉。
+assert.ok(/windowWidth\.value > 0 && gestureX > windowWidth\.value \* SWIPE_EDGE_RATIO/.test(homeSrc),
+	'the edge-band check must be skipped while the viewport width is unknown (0 width would reject every swipe)');
 // 【codereview 自审 · 撤回】text-align 必须挂在文字节点上：UCSS 样式不继承，挂在单元格 view 上无效
 assert.ok(/:style="cellTextStyle \+ cellStyle\(cell\)"/.test(mdCompSrc) && /:style="cellRichStyle \+ cellStyle\(cell\)"/.test(mdCompSrc),
 	'text-align must stay on the text/rich-text nodes (UCSS does not inherit: text-align on the cell view would silently do nothing)');
 assert.ok(!/tableColStyle\(seg\.rows, ci\) \+ cellStyle\(cell\)"/.test(mdCompSrc),
 	'cellStyle must not move onto the cell view (alignment would be lost: styles do not inherit in UCSS)');
-// mdTableWidths 纯函数口径：CJK 计 2、标签不计、夹在 [56,240]、同列等宽、shrink:0 不 grow
+// mdTableWidths 纯函数口径：CJK 计 2、标签不计、夹在 [56,240]、同列等宽、shrink:0 不 grow；
+// 传入 avail（可用宽度）时按比例伸缩——窄屏表格不再溢出被裁，宽屏表格铺满气泡。
 {
 	const wRows = [{ header: true, cells: [{ html: '连接器', align: '' }, { html: 'B', align: '' }] },
 		{ header: false, cells: [{ html: '<strong>飞书</strong>', align: '' }, { html: '很长的一个句子用来撑宽这一列的宽度上限', align: '' }] }];
@@ -996,6 +1084,37 @@ assert.ok(!/tableColStyle\(seg\.rows, ci\) \+ cellStyle\(cell\)"/.test(mdCompSrc
 		md.mdTableWidths([{ header: true, cells: [{ html: '飞书', align: '' }] }]),
 		'markup must not affect the measured column width (tags are not visible characters)');
 	assert.equal(md.mdTableWidths([]).length, 0, 'mdTableWidths must tolerate an empty table');
+	// 【2026-12-11】avail 夹逼：两列各 240px 的表在 320px 气泡里必须压进视窗（原来必然被裁）
+	const wideRows = [{ header: true, cells: [{ html: '很长很长很长很长很长很长很长很长很长很长很长', align: '' }, { html: '很长很长很长很长很长很长很长很长很长很长很长', align: '' }] }];
+	const squeezed = md.mdTableWidths(wideRows, 320).map((s) => parseInt(s.slice(6), 10));
+	assert.ok(squeezed.reduce((a, b) => a + b, 0) <= 320,
+		'columns must shrink into the available width so the table fits the bubble on a phone: got ' + squeezed.join('+'));
+	assert.ok(squeezed.every((n) => n >= 56), 'squeezed columns must still respect the 56px floor');
+	assert.ok(/^width:\d+px;flex-shrink:0;$/.test(md.mdTableBodyWidth(wideRows, 320)),
+		'the body width must be an explicit px width (not a percentage) so the horizontal scroll-view gets a real scrollable range');
+	// avail 大于自然宽度时按比例撑满气泡（贴近 PC table width:100% 的观感）
+	const stretched = md.mdTableWidths(wRows, 700).map((s) => parseInt(s.slice(6), 10));
+	assert.ok(stretched.reduce((a, b) => a + b, 0) > px.reduce((a, b) => a + b, 0),
+		'columns must grow to fill a wider bubble instead of leaving a blank strip on the right');
+	// avail 未知（0）时退回自然宽度，不抖动
+	assert.deepEqual(md.mdTableWidths(wRows, 0), w, 'unknown available width must fall back to natural widths');
+	// 【codereview 缺陷 ① · 2026-12-12】表体占位 = 列宽之和 + 表体左边框 1px，必须【精确】等于
+	// avail：既不被裁（超出 → 末列右边缘切掉）也不留白（不足 → 右侧空白条）。这是「内容没显示全」
+	// 在撑满分支下的残留真因——旧实现逐列 round/floor，列宽之和与 avail 无关。
+	for (const avail of [320, 360, 500, 700, 800]) {
+		const cols = md.mdTableWidths(wRows, avail).map((s) => parseInt(s.slice(6), 10));
+		const body = parseInt(md.mdTableBodyWidth(wRows, avail).slice(6), 10);
+		assert.equal(body, cols.reduce((a, b) => a + b, 0) + 1,
+			'body width must be exactly sum(columns)+1px (left border) at avail=' + avail);
+		assert.equal(body, avail,
+			'the table body must fill the available width exactly at avail=' + avail + ' (got ' + body + '): over = clipped right edge, under = blank strip');
+	}
+	// 列多到压不下（预算 < 列数 × 56px 下限）时必须溢出给横向滚动，而不是把格压成竖排
+	const manyCols = [{ header: true, cells: Array.from({ length: 8 }, (_, i) => ({ html: '列' + i, align: '' })) }];
+	const many = md.mdTableWidths(manyCols, 320).map((s) => parseInt(s.slice(6), 10));
+	assert.ok(many.every((n) => n >= 56), 'when the columns cannot be squeezed into the viewport, the 56px floor must win (overflow to horizontal scroll)');
+	assert.ok(parseInt(md.mdTableBodyWidth(manyCols, 320).slice(6), 10) > 320,
+		'a table that cannot fit must keep a body WIDER than the viewport (that is what gives the scroll-view a scrollable range)');
 }
 // 【codereview 缺陷 B】一句话格不得把表格拉成千像素：上限由 mdTableWidths 的 240px 夹逼保证，
 // 单元格 class 不得再写 max-width（会与内联 width 在 flex-grow 撑宽时打架）。
@@ -1026,7 +1145,7 @@ assert.ok(/:style="cellTextStyle \+ cellStyle\(cell\)"/.test(mdCompSrc) && /:sty
 assert.ok(/const cellRichStyle: ComputedRef<string> = computed<string>\(\(\): string => \{\s*return 'font-size:13px;line-height:20px;/.test(mdCompSrc)
 	&& /const cellTextStyle: ComputedRef<string> = cellRichStyle/.test(mdCompSrc),
 	'both cell paths must share ONE 13px/20px style source (two same-valued computeds drift and misalign mixed columns)');
-assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdCellPlain, mdCellText \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdTableBodyWidth, mdCellPlain, mdCellText \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
 	'app-md-text must consume the shared table projection helpers (single implementation)');
 // 【2026-12-05 用户报障「运行态结束后折叠没内容、只剩线条」· 回归锁】
 // 真因（官方文档核实）：rich-text 的 mode 默认值是 "web"（每格一个 web-view），
@@ -1042,7 +1161,8 @@ assert.ok(richTextTags.length > 0 && richTextTags.every((tag) => /mode="native"/
 // 上一版显式窗高是【缺陷源】而非修复：估算封顶 420px 裁掉超长表、实测落地前首帧必裁、
 // uni.getElementById 是页面级查找而几十条 AI 消息各是一个 app-md-text 实例必撞名、
 // 签名只含行数漏「格内文字变长」导致流式涨字不重量继续裁行。
-assert.ok(/<scroll-view v-else-if="seg\.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"\s+:show-scrollbar="false">/.test(mdCompSrc),
+assert.ok(/<scroll-view v-else-if="seg\.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"\s+:show-scrollbar="false"[^>]*>/.test(mdCompSrc)
+	&& !/<scroll-view v-else-if="seg\.kind === 'table'"[^>]*:style=/.test(mdCompSrc),
 	'table scroll-view must NOT bind an explicit height style (default height == content height, which is exactly right for a horizontal scroller)');
 assert.ok(!/tableScrollStyle|measureTable|tableHeights|tableSig|mdtb-/.test(stripComments(mdCompSrc)),
 	'the explicit-height / measure machinery must stay deleted (a fixed or measured window height clips rows: horizontal scroll-view does not scroll vertically)');
@@ -1206,7 +1326,7 @@ assert.ok(/'bg-code': #f4f4f5/.test(themeScss) && /'git-add-text': #22863a/.test
 	'tool-detail palette must equal the PC --bg-code/--git-line-* values in both themes');
 assert.ok(/&__quote-bar \{[\s\S]*?width: 3px/.test(mdCompSrc),
 	'quote left bar must be a real 3px view (rich-text border-left does not render)');
-assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdCellPlain, mdCellText \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
+assert.ok(/import \{ prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdTableBodyWidth, mdCellPlain, mdCellText \} from '@\/utils\/markdown-html\.ts'/.test(mdCompSrc),
 	'app-md-text must consume the shared block-kind/shell-strip/split helpers (single implementation)');
 
 // 自研解析器：strip UTS 类型注解后直接执行（编写约束保证 TS/JS 双兼容子集）
@@ -1429,10 +1549,18 @@ assert.ok(/function hasVisibleContent\(body: string\): boolean/.test(convSrc)
 	&& /if \(hasVisibleContent\(block!\.body\)\) state\.texts \+= 1/.test(convSrc),
 	'promotion/counting must skip comment-only text segments (visible-content check)');
 // 12-e5) 【评审修复】'text' 过程正文段恒渲染（不随 rowOpen 折叠）：
-// 滚动窗高度估算与内容签名都必须始终计入其 body，否则长正文段误走平铺撑爆气泡
-assert.ok(/if \(item\.kind === 'text'\) \{[\s\S]{0,220}wrapLines\(Math\.min\(item\.body\.length, 2400\), detailAvailWidth\(\)\) \* 22/.test(bubble)
+// 滚动窗高度估算与内容签名都必须始终计入其 body，否则长正文段误走平铺撑爆气泡。
+// 【2026-12-13 code review 修正】正文段在 memberWrapClass 里【豁免成员缩进】，
+// 估算必须用气泡全宽 bubbleAvailWidth()，不能减成员缩进（否则折行数多估一档）。
+assert.ok(/if \(item\.kind === 'text'\) \{[\s\S]{0,260}wrapLines\(Math\.min\(item\.body\.length, 2400\), bubbleAvailWidth\(\)\) \* 22/.test(bubble)
 	&& /if \(item\.rowOpen \|\| item\.kind === 'text'\) w \+= Math\.min\(item\.body\.length, 2400\)/.test(bubble),
 	'always-rendered text segments must count toward window height estimate and follow signature');
+// 12-e6) 【2026-12-13 code review 回归锁】交互卡同样豁免成员缩进，估算必须走气泡全宽；
+// 只有【套了 __member】的成员行才减成员缩进。三处宽度口径不得再混用。
+assert.ok(/function interactHeight\(item: ChatBlock\): number \{\s*\n\s*const w: number = bubbleAvailWidth\(\)/.test(bubble),
+	'interact cards are exempt from the member indent, so their height estimate must use the full bubble width');
+assert.ok(/function detailAvailWidth\(\): number \{\s*\n\s*return Math\.max\(120, bubbleAvailWidth\(\) - 16\)/.test(bubble),
+	'detailAvailWidth must subtract the member indent from the shared bubble width (single source of truth)');
 
 // 12-f) 包体瘦身：无引用的重型模块必须不存在；manifest 锁定 arm64
 // uni-ai-md（10.8MB 原生 so/har）已随自研解析器落地整体移除：标准基座不生效 + iOS 无实现
@@ -1479,8 +1607,34 @@ assert.ok(/:id="'tbcont-' \+ seg\.key"/.test(bubble)
 	'the window content layer must be measured (tbcont-) and shrink the explicit height when the estimate overshoots');
 assert.ok(/measureContent\(seg\.key\)/.test(bubble) && /winContentHeights\.value\.delete\(key\)/.test(bubble),
 	'content measurement must run in the follow-watch and be cleared on batch collapse (no stale heights)');
+// 【2026-12-14 用户报障「卡片显示一半」回归锁 · estHeight 落段缓存必须保持删除】
+// 旧缓存三宗罪：① windowStyle 读到的可能是旧成员集的旧估算；② watch(windowSig) 重测时
+// 段对象未变 windowStyle 不重跑，显式窗高停在旧值 → 卡内容长高被旧窗高裁成半张；
+// ③ 折叠不清缓存，残留估算跨折叠复用。估算必须在 windowStyle / winHeightOf 内
+// 按当前 members 实时求和（无缓存可污染），实测表 winContentHeights 仍允许存在（min 收紧）。
+assert.ok(!/estHeight: number/.test(bubble) && !/seg\.estHeight/.test(bubble) && !/estHeight: 0 \}/.test(bubble),
+	'the per-segment estHeight cache must stay deleted: a stale estimate frozen into a segment is the half-cut card (windowStyle must estimate from the CURRENT members every render)');
+assert.ok(/function windowStyle\(seg: BubbleSegment\): string \{\s*\n\s*let est: number = 2\s*\n\s*seg\.members\.forEach\(\(item: ChatBlock\): void => \{ est \+= memberHeight\(item\) \}\)/.test(bubble),
+	'windowStyle must re-sum memberHeight over the current members on every call (no cached estimate)');
+assert.ok(/function winHeightOf\(key: string\): number/.test(bubble)
+	&& /seg\.members\.forEach\(\(item: ChatBlock\): void => \{ est \+= memberHeight\(item\) \}\)/.test(bubble),
+	'winHeightOf (scroll gap fallback) must use the same live estimate, not a cached segment field');
 assert.ok(!/max-height: 232px/.test(bubble),
 	'max-height alone leaves the scroll-view at its default height (the big blank gap between batch headers)');
+// 【2026-12-14 code review 补洞回归锁 · 交互卡估算低估裁卡】两条独立的「显示一半」路径：
+// ① 交互卡估算与渲染几何脱节（hitl 缺头部 mb8、问答记录整支漏估按单行算）→ 估算恒低于
+//    实际渲染高 → 窗高按估算给就裁卡。resolvedItems 分支必须存在（问答记录不再落
+//    resolvedText 单行分支），且估算必须用 bubbleAvailWidth（交互卡不套 __member）。
+// ② windowSig 不含交互卡内容 → 多题作答/记录填充让卡长高时 watch 不触发、
+//    measureContent 不重测 → 显式窗高停在旧值裁卡。签名必须计入 questions/command/
+//    hitlDecision/resolvedItems。
+assert.ok(/else if \(item\.resolvedItems\.length > 0\)/.test(bubble),
+	'the resolved question-record card must have its own estimate branch (it renders a long record list, not a one-line resolvedText)');
+assert.ok(/function interactHeight\(item: ChatBlock\): number \{\s*\n\s*const w: number = bubbleAvailWidth\(\)/.test(bubble),
+	'interact cards are exempt from the __member indent, their estimate must use the full bubble width');
+assert.ok(/if \(item\.interact\.length > 0\) \{\s*\n\s*w \+= item\.questions\.length \+ item\.command\.length \+ item\.hitlDecision\.length/.test(bubble)
+	&& /item\.resolvedItems\.length; i\+\+\)/.test(bubble),
+	'windowSig must include interact-card content (questions/command/hitlDecision/resolvedItems) so growing cards re-trigger measureContent instead of staying cut at the old window height');
 // 13-b) 常驻行绝不进滚动窗：agent 徽章/无归属行独立成段
 assert.ok(/item\.kind !== 'agent'/.test(bubble),
 	'agent badges must never be swallowed into the batch scroll window');
@@ -1498,8 +1652,9 @@ console.log('PASS  batch-window: segments + capped scroll-view (232px), pinned a
 
 /* ---------------- 13-e) 过程区列对齐 + 展开缩进（2026-11 用户报障「总折叠有遮挡、
    展开后下面的缩进都在上面的前面」）：
-   ① 摘要行/批次盖子/成员行的文本列必须同列——前导件（箭头 7×7+ml2+mr6 / 图标槽 13）
-     右缘恒 15px，label 不得再各自加 margin-left；
+   ① 摘要行/批次盖子文本列同列——前导件（箭头 7×7+ml0+mr6 / 图标槽 13）
+     右缘恒 13px（2026-12-13 用户报障「折叠箭头有缩进」：行 pl2+箭头 ml2 归零，
+     箭头左缘贴正文左缘），label 不得再各自加 margin-left；
    ② 展开的 row-body 左缩进（margin-left）必须真实生效——UCSS 下 margin/padding
      简写解析不可靠（同 margin-left:auto 教训），简写静默失效时全文从屏缘顶格、
      与上一行行头叠成一团（截图「遮挡」的来源），故钉死单边写法；
@@ -1510,11 +1665,22 @@ console.log('PASS  batch-window: segments + capped scroll-view (232px), pinned a
 	const batchLabelRule = stylePart.slice(stylePart.indexOf('&__batch-label {'));
 	const batchLabelBody = batchLabelRule.slice(0, batchLabelRule.indexOf('}'));
 	assert.ok(!/margin-left/.test(batchLabelBody),
-		'batch head label must not add margin-left: its text column must align with compact/member labels (leading slot ends at 15px)');
+		'batch head label must not add margin-left: its text column must align with the compact label (leading slot ends at 13px)');
 	assert.ok(/font-size: 13px/.test(batchLabelBody) && /line-height: 21px/.test(batchLabelBody),
 		'batch head label must keep 13px/21px typography after the shared rule split');
 	assert.ok(/&__row-label \{[\s\S]{0,120}margin-left: 7px/.test(stylePart),
-		'member row label keeps margin-left 7px after the 13px icon slot (text column at 22px)');
+		'member row label keeps margin-left 7px after the 13px icon slot (text column at member indent + 20px)');
+	// 【2026-12-13 对齐修复回归锁】箭头贴正文左缘：compact/batch/row-head 左内距
+	// 与 chevron margin-left 必须归零（旧 pl2+ml2=4px 左偏即「箭头有缩进」的真因）。
+	const compactRule = stylePart.slice(stylePart.indexOf('&__compact {'));
+	assert.ok(/padding-left: 0/.test(compactRule.slice(0, compactRule.indexOf('}'))),
+		'compact toggle must have zero left padding (chevron flush with body text left edge)');
+	const chevronRule = stylePart.slice(stylePart.indexOf('&__chevron {'));
+	assert.ok(/margin-left: 0/.test(chevronRule.slice(0, chevronRule.indexOf('/* 右向'))),
+		'chevron must have zero left margin (old ml2+pl2 made the arrow look indented vs body text)');
+	const batchRowRule = stylePart.slice(stylePart.indexOf('&__batch,'));
+	assert.ok(/padding-left: 0/.test(batchRowRule.slice(0, batchRowRule.indexOf('}'))),
+		'batch lid / row head must have zero left padding (arrow/icon flush with their column edge)');
 	// ② 展开明细已迁至 app-tool-detail 组件（PC 专用渲染器等价物）：
 	//    气泡内不得回潮整段 dump 的 row-body 纯文本节点；四值简写禁令保持。
 	assert.ok(!/__row-body/.test(stylePart) && !/displayText\(item\.body\)/.test(bubble),
@@ -1529,7 +1695,7 @@ console.log('PASS  batch-window: segments + capped scroll-view (232px), pinned a
 	assert.ok(!/<rice-icon v-else/.test(bubble) && (bubble.match(/class="app-chat-bubble__row-icon"/g) || []).length === 3,
 		'all three render paths (windowed + batched-flat group + resident-flat) must wrap rice-icon in the fixed slot');
 }
-console.log('PASS  process-align: unified 15px leading slot (compact/batch/member), single-side margins keep expanded body indented, fixed font-icon slot');
+console.log('PASS  process-align: zero-indent leading slot flush with body text (compact/batch 13px column), single-side margins keep expanded body indented, fixed font-icon slot');
 
 /* ---------------- 13-f) 摘要 chips 定稿（2026-11 用户拍板「前面用图标，后面加上对应数字」）：
    ① compactTurn 只落状态+耗时短头；counts 必须含 texts（过程文本 chip 数据源）；
@@ -1650,6 +1816,112 @@ console.log('PASS  permission-ux: header segment removed, workspace+permission g
 }
 console.log('PASS  hitl-echo(mobile): hitl_released echo closes cards idempotently, reject/approved states mapped, batch orphan guarded');
 
+/* ---------------- 14-f) 【2026-12-10 用户报障「移动端审批显示有问题，审了啥都不知道」】
+   真因：审批卡闭环后只回显一行 resolvedText（「已同意执行」），命令原文与工具名全部
+   不上屏——用户批完根本不知道自己放行了什么。修法：ChatBlock 增设 hitlDecision，
+   本端 approveHitl 与 hitl_released 帧分支都写它，UI 据此把闭环审批卡渲染成
+   「决策 + 工具名 + 命令原文」完整记录卡；待审批卡同时补「需要授权：{工具}」标题行。
+   以下断言锁死这条链路，任何一环回退都会让「审了啥都不知道」复发。 */
+{
+	const conv14 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+	const card14 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-interact-card', 'app-interact-card.uvue'), 'utf8');
+	const bubble14 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat-bubble', 'app-chat-bubble.uvue'), 'utf8');
+	const model14 = fs.readFileSync(path.join(__dirname, '..', 'data', 'app-data.ts'), 'utf8');
+
+	// ① 数据模型：字段必须存在，且 emptyBlock 也要初始化（漏初始化 = UTS 未定义读）
+	assert.ok(/hitlDecision:\s*string/.test(model14), 'ChatBlock must carry hitlDecision');
+	assert.ok(/command: '', hitlDecision: ''/.test(conv14), 'emptyBlock must initialize hitlDecision');
+
+	// ② 两条闭环路径都必须写决策：本端提交成功 + 他端 hitl_released 帧
+	assert.ok(/block\.hitlDecision = approved \? 'approved' : 'rejected'/.test(conv14),
+		'the local approval submit must record the decision');
+	assert.ok(/item\.hitlDecision = isRejected \? 'rejected' : 'approved'/.test(conv14),
+		'the hitl_released frame branch must record the decision too (other clients decide)');
+	// ③ 拒绝必须落 reject 状态（本端提交后 resolveInteract 一律置 done，必须覆写回 reject）
+	assert.ok(/block\.status = approved \? 'done' : 'reject'/.test(conv14),
+		'a locally rejected card must land the reject status (resolveInteract sets done unconditionally)');
+
+	// ④ UI：闭环审批卡必须真的把命令原文 + 工具名画出来（这是报障本体）
+	assert.ok(/v-else-if="hitlDecision\.length > 0"/.test(card14),
+		'the closed approval card must have its own branch (never fall back to the one-line echo)');
+	assert.ok(/app-interact-card__cmd--resolved/.test(card14) && /app-interact-card__tool/.test(card14),
+		'the closed approval card must render the command text and the tool name');
+	// ⑤ 待审批卡也要出工具名标题（批之前就知道是哪个工具）
+	assert.ok(/app-interact-card__head-title/.test(card14) && /hitlTitle/.test(card14),
+		'the pending approval card must show which tool is asking');
+
+	// ⑥ 高度估算必须认识新形态，否则闭环记录卡被裁 / 留大片空白
+	assert.ok(/item\.hitlDecision\.length > 0/.test(bubble14),
+		'interactHeight must estimate the closed approval record card');
+
+	// ⑦ 12 语言词条齐备（缺词条界面直接显示原始 key）
+	for (const f14 of ['zh-Hans.json', 'zh-Hant.json', 'en.json', 'ja.json', 'de.json', 'el.json',
+		'es.json', 'fr.json', 'pt.json', 'ro.json', 'ru.json', 'vi.json']) {
+		const pack14 = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', f14), 'utf8'));
+		for (const k14 of ['chat.interact.approvedTool', 'chat.interact.rejectedTool', 'chat.interact.needAuthTool']) {
+			assert.ok(typeof pack14[k14] === 'string' && pack14[k14].includes('{name}'),
+				f14 + ' must define ' + k14 + ' with a {name} placeholder');
+		}
+	}
+
+	// ⑧ 【code review P0 · 上一轮漏网】带 {name} 占位的词条必须真的能被填上参数。
+	// 上一轮把标题改成 t('chat.interact.needAuthTool', { name: tool })，而本卡片的 t() 签名
+	// 当时只有 (key) ——第二个实参被【静默丢弃】，vue-i18n 把 '{name}' 替换成空串，标题永久渲染成
+	// 「需要授权：」「已同意执行：」，工具名一个都出不来。报障本体在这一环根本没修好，而 ①~⑦
+	// 全绿（它们只查词条存在 + 源码里出现过类名/字面量，没有任何一环【执行】过带参调用）。
+	// 这里做真正的语义锁：卡片里的 t() 必须能接 values 并透传给 i18n。
+	const cardT = /function t\(key: string, values\?: Record<string, string>\): string \{[\s\S]*?\n\t\}/.exec(card14);
+	assert.ok(cardT != null,
+		'app-interact-card t() must accept an optional values bag — a single-arg t() silently drops {name} and renders 「需要授权：」');
+	assert.ok(/i18n\.global\.t\(key, values\)/.test(cardT[0]),
+		'app-interact-card t() must forward values to i18n (otherwise the placeholder resolves to an empty string)');
+	// 词条带占位符 ⇒ 本文件里任何 t('...') 调用它的地方都必须带第二参
+	for (const k14 of ['chat.interact.needAuthTool', 'chat.interact.approvedTool', 'chat.interact.rejectedTool']) {
+		const bare = new RegExp('t\\(\'' + k14.replace(/\./g, '\\.') + '\'\\s*\\)').test(card14);
+		assert.ok(!bare, 't(\'' + k14 + '\') must pass { name } — this locale string carries a {name} placeholder');
+	}
+}
+console.log('PASS  hitl-record(mobile): a closed approval card echoes decision + tool + command text (pending card names the tool too); 12-lang copy');
+
+/* ---------------- 14-g) 【code review P0 · 全仓通用锁】t() 实参个数必须与签名匹配。
+   本轮真因：app-interact-card 的 t() 是单参版本，却有 5 处两参调用，第二参被静默丢弃——
+   这类「签名少一个参数」的错在 JS/UTS 里【不会报错、不会警告】，编译与静态检查全绿，
+   只有真机跑起来才看到文案缺一半。这里把全仓每个 .uvue 的 t() 签名与其实参个数对齐检查，
+   任何新增的单参 t() 配两参调用都会当场失败。 */
+{
+	const roots = ['components', 'pages', 'hooks', 'utils'];
+	const files = [];
+	const walk = (dir) => {
+		for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+			const p = path.join(dir, ent.name);
+			if (ent.isDirectory()) { if (ent.name !== 'node_modules' && ent.name !== 'unpackage') walk(p); }
+			else if (/\.(uvue|uts|ts)$/.test(ent.name)) files.push(p);
+		}
+	};
+	for (const r of roots) { const d = path.join(__dirname, '..', r); if (fs.existsSync(d)) walk(d); }
+
+	let checked = 0;
+	for (const f of files) {
+		const src = fs.readFileSync(f, 'utf8');
+		// 只看「局部 t() 包装器」：function t(...) 或 const t = (...) => i18n...t
+		const sig = /function t\(([^)]*)\)/.exec(src);
+		if (sig == null) continue;
+		const params = sig[1].split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+		if (params.length >= 2) continue;   // 已支持 values，交给 14-f ⑧ 的语义锁
+		// 单参 t()：任何【裸】t('key', {...}) 两参调用都是丢参。
+		// 必须排除 i18n.global.t( / obj.t( —— 那是直接调 vue-i18n 本身，本来就支持两参
+		// （app-model-sheet 就是有意绕开本地单参 t() 直接用 i18n.global.t 传参，注释写明）。
+		// 用 (?<![\w.$]) 而不是 \b：'.' 后面同样满足 \b，会把 i18n.global.t( 误判成裸 t(。
+		const bad = src.match(/(?<![\w.$])t\('[^']*'\s*,\s*\{/g);
+		assert.ok(bad == null,
+			path.relative(path.join(__dirname, '..'), f) + ' calls its local single-arg t() with a values bag — ' +
+			'the second argument is silently dropped and {placeholders} render empty: ' + bad);
+		checked++;
+	}
+	assert.ok(checked > 0, 'the single-arg t() audit must actually scan files');
+	console.log('  (14-g) single-arg t() audit clean: ' + checked + ' wrapper(s) with no values bag');
+}
+
 /* ---------------- 15) codereview 修复轮（P0/P1）防回归哨兵 ---------------- */
 const pickerSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'attach-picker.ts'), 'utf8');
 const plusSheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
@@ -1673,10 +1945,19 @@ assert.ok(/permissionLabel\(permission\)/.test(runSheet), 'run sheet must render
 
 // 15-b) P0-2 文本兜底仅限无 id 帧：带 id 且不等的 user 帧必须渲染（他端消息不可吞）。
 // 注意第一个 pendingUserEcho.get 是身份分支的 sentText 覆盖读取，文本兜底是第二个。
-const fallbackAt = userBranch.indexOf('const echo: string | undefined = pendingUserEcho.get(sessionId)');
-const noIdGateAt = userBranch.indexOf('echoMsgId.length === 0');
-assert.ok(noIdGateAt !== -1 && fallbackAt !== -1 && noIdGateAt < fallbackAt,
+// 【codereview 2026-12-14 演进】兜底条件从「无 id」升级为「无 id + 文本与登记精确相等」：
+// 他端/续跑帧被旧设备端改写成别的文本且不带 id 时，不得被当本端 echo 误吞（S36 行为锁）。
+// 旧断言按「声明在前、gate 在后」的顺序匹配，升级后两者合并成同一行 if（gate 在前），
+// 故改为：文本兜底分支必须同时含 echoMsgId 守卫与 echo === displayText 精确匹配，
+// 且两者都落在文本兜底块内（以 pendingUserEcho.delete 为块尾锚点）。
+const fallbackBlock = userBranch.slice(userBranch.indexOf('const echo: string | undefined = pendingUserEcho.get(sessionId)'));
+const fallbackBlockEnd = fallbackBlock.indexOf('pendingUserEcho.delete(sessionId)');
+assert.ok(fallbackBlockEnd !== -1, 'text fallback branch must exist and clear the echo registration');
+const fbScope = fallbackBlock.slice(0, fallbackBlockEnd);
+assert.ok(fbScope.indexOf('echoMsgId.length === 0') !== -1,
     'the text fallback must be gated on echoMsgId.length === 0 (frames with a different id are foreign messages)');
+assert.ok(fbScope.indexOf('echo != null && echo === displayText') !== -1,
+    'the text fallback must ALSO require exact text match (a foreign/rewritten frame without an id must render, never be swallowed as the local echo — S36)');
 
 // 15-c) P1-1/3 失败回填 + 按行 id 回滚：sendMessage 带 onFail；rollback 按 optimisticUserId 定位
 assert.ok(/onFail\?: \(text: string, atts: PendingAttachment\[\]\) => void/.test(SRC),
@@ -1748,8 +2029,7 @@ for (const [label, src] of [['home', homeSrc], ['app-chat', chat]]) {
     }
     assert.ok(/env\.toggleConnector\(id\)/.test(src), label + ' toggleConnector must be called without a toast callback');
 }
-for (const [label, src, fn] of [['drawer', drawerSrc, 'onSelectDevice'], ['drawer', drawerSrc, 'onPickTheme'],
-    ['mine', fs.readFileSync(path.join(__dirname, '..', 'pages', 'mine', 'index.uvue'), 'utf8'), 'onPickTheme']]) {
+for (const [label, src, fn] of [['drawer', drawerSrc, 'onSelectDevice'], ['mine', fs.readFileSync(path.join(__dirname, '..', 'pages', 'mine', 'index.uvue'), 'utf8'), 'onPickTheme']]) {
     const block = extractBlockFrom(src, 'function ' + fn + '(');
     assert.ok(!/uni\.showToast/.test(block), label + ' ' + fn + ' must not toast on selection');
 }
@@ -1762,6 +2042,14 @@ for (const f of langFiles) {
 }
 console.log('PASS  no-selection-toasts(mobile): workspace/device/permission/skill/connector/theme selection no longer toasts; dead keys removed x12');
 
+// 【2026-12-15 用户报障「移动端侧栏底部不要显示任何东西」】抽屉底栏（原「外观」太阳图标 + 分隔线）
+// 整块删除，外观入口只在「我的 → 外观」。模板/脚本/样式三处一起断言，防止只删模板留下死代码
+// 或行号式删除把邻居（menuVisible / handleBack 的 return false）带下去。
+assert.ok(drawerSrc.indexOf('app-drawer__foot') < 0, 'drawer must not render a bottom foot row (user: nothing at the sidebar bottom)');
+assert.ok(drawerSrc.indexOf("theme.title") < 0, 'drawer must not host the appearance sheet anymore');
+assert.ok(drawerSrc.indexOf('__opt-glyph') < 0, 'drawer must drop the appearance-sheet glyph style');
+assert.ok(drawerSrc.indexOf('const menuVisible: Ref<boolean> = ref<boolean>(false)') > 0, 'drawer must keep the long-press menu state');
+assert.ok(drawerSrc.indexOf('themeSheetVisible') < 0, 'drawer must drop the appearance sheet state');
 // 15-g) P2 词条 ×12 + 死 key 清理 + 新对话清附件
 // 【2026-11-30】permDenied / heicUnsupported / unsupported / tooLarge 的 toast 已全部移除：
 // attach-picker 改为静默 + console 日志，这四个 key 不再上屏 → 死 key，12 语言一并清理。
@@ -1857,6 +2145,20 @@ console.log('PASS  review-fixes: per-session permission codes, foreign-frame ren
     assert.ok(/__VUE_I18N_FULL_INSTALL__:\s*true/.test(viteCfg), 'define must keep the vue-i18n full-install flag');
     assert.ok(/__VUE_I18N_LEGACY_API__:\s*false/.test(viteCfg), 'legacy flag must stay false (locale/i18n.ts uses legacy:false)');
     assert.ok(/__VUE_I18N_PROD_DEVTOOLS__:\s*false/.test(viteCfg), 'prod devtools flag must stay false');
+    // 【2026-12-10 真机实证黑屏根因的回归锁】
+    // @intlify/core-base 9.14.4 的 esm-bundler 产物里有**裸引用**
+    //   `if ((__INTLIFY_JIT_COMPILATION__ && !__INTLIFY_DROP_MESSAGE_COMPILER__))`
+    // 只有第一处 `typeof __INTLIFY_JIT_COMPILATION__ !== 'boolean'` 有守卫 → 一旦这个旗标
+    // 没被 define/transform 替换成字面量，打包出的 app-service.js 在**求值阶段**直接抛
+    //   ReferenceError: __INTLIFY_JIT_COMPILATION__ is not defined
+    // （MuMu logcat 实测：V8JSException Evaluate app-service），整个应用脚本挂掉 →
+    // 表现为「启动图卡很久 → 长时间黑屏」。define 与 transform 必须同时覆盖。
+    assert.ok(/__INTLIFY_JIT_COMPILATION__:\s*false/.test(viteCfg),
+        'define must literalize __INTLIFY_JIT_COMPILATION__ (bare reference in @intlify crashes app-service → black screen)');
+    assert.ok(/\.replace\(\/\\b__INTLIFY_JIT_COMPILATION__\\b\/g,\s*'false'\)/.test(viteCfg),
+        'the transform fallback must also replace __INTLIFY_JIT_COMPILATION__ (HBuilderX define coverage is not guaranteed)');
+    assert.ok(/__INTLIFY_PROD_DEVTOOLS__:\s*false/.test(viteCfg) || /__INTLIFY_PROD_DEVTOOLS__\b.*'false'/.test(viteCfg),
+        'prod devtools flag for @intlify must stay false');
     assert.ok(/vueI18nFeatureFlags/.test(viteCfg) && /enforce:\s*'pre'/.test(viteCfg),
         'the transform-layer fallback plugin must stay registered (HBuilderX define coverage is not guaranteed)');
 
@@ -2097,10 +2399,13 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
     {
         const schedSrc = extractBlock('function scheduleResumeRetry(');
         const cancelSrc = extractBlock('function cancelResumeRetry(');
+        const clearOnlySrc = extractBlock('function clearResumeRetryOnly(');
+        const afterOkSrc = extractBlock('function afterCatchUpOk(');
         const timers = new Map(); const counts = new Map();
         let now = 0; let nextHandle = 1; const scheduled = [];
         const running = new Set(['s']);
         let replayResult = false; const replayCalls = [];
+        let watchdogCancelled = 0; let watchdogArmed = 0;
         const env = {
             resumeRetryTimers: timers, resumeRetryCounts: counts,
             clearTimeout: (h) => { const i = scheduled.findIndex((x) => x.handle === h); if (i >= 0) scheduled.splice(i, 1); },
@@ -2110,10 +2415,11 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             // 2026-11-24 单飞重构：重试链统一走 catchUpFrames（内部仍是 replayFrom）
             catchUpFrames: async (id) => { replayCalls.push(42); return replayResult; },
             // cancelResumeRetry 现在同时撤运行态看门狗（done 帧丢失自愈链）
-            cancelRunWatchdog: () => {}
+            cancelRunWatchdog: () => { watchdogCancelled++; },
+            armRunWatchdog: () => { watchdogArmed++; },
         };
         const api = new Function(...Object.keys(env),
-            stripTs(cancelSrc + '\n' + schedSrc) + '; return { scheduleResumeRetry, cancelResumeRetry };')(...Object.values(env));
+            stripTs(cancelSrc + '\n' + clearOnlySrc + '\n' + afterOkSrc + '\n' + schedSrc) + '; return { scheduleResumeRetry, cancelResumeRetry };')(...Object.values(env));
         api.scheduleResumeRetry('s');
         api.scheduleResumeRetry('s'); // 单飞：已有定时器等就不叠加
         assert.equal(scheduled.length, 1, 'retry scheduling must be single-flight');
@@ -2129,12 +2435,20 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(replayCalls.every((s) => s === 42), 'each retry must resume from the persisted cursor');
         // 成功后不再排；终态撤单后定时器清零
         replayResult = true;
+        watchdogArmed = 0; watchdogCancelled = 0;
         const job = scheduled.shift(); now = job.at; job.cb();
         await Promise.resolve(); await Promise.resolve();
         assert.equal(scheduled.length, 0, 'a successful catch-up must stop the retry chain');
+        // 【2026-12-11 报障回归锁】补帧成功 ≠ 会话终态：仍在 running 的会话，
+        // 运行看门狗必须【保持在位】。旧实现在这里调 cancelResumeRetry 把看门狗一起撤掉
+        // 且永不重武装 —— 之后 live 帧一漏收就彻底失聪（「跑久了不加载，只有计时在跳」）。
+        assert.equal(watchdogCancelled, 0, 'a successful catch-up must NOT cancel the run watchdog of a still-running session');
+        assert.equal(watchdogArmed, 1, 'a successful catch-up must guarantee the run watchdog is armed while the session is still running');
         api.scheduleResumeRetry('s');
+        watchdogCancelled = 0;
         api.cancelResumeRetry('s');
         assert.equal(scheduled.length, 0, 'terminal states must be able to cancel a pending retry');
+        assert.equal(watchdogCancelled, 1, 'the terminal-state cancel must still tear the run watchdog down');
     }
     /* ---------------- 22) 产物弹层：真实数据链路（禁止演示数据回流） ---------------- */
     {
@@ -2319,30 +2633,164 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             'history replay must use a rounds-paginated loader (kernel coalesced projection)');
         assert.ok(/'&rounds=' \+ HISTORY_PAGE_ROUNDS/.test(hookSrc),
             'the rounds loader must send rounds=N (desktop app-history.js parity)');
-        // 【2026-11-30 回归锁 · 弱网首屏】移动端首屏轮数必须 ≤4：首屏 replay 响应体
-        // 是 UTS 同步 JSON.parse 的输入，弱网下传输+解析都是白屏时长。实测 rounds=10
-        // 响应 403KB → rounds=4 161KB。剩余轮次由 loadEarlierRounds 自动翻完，历史不丢。
-        // 这个值不能被「对齐 PC 的 10」改回去：PC 走本地直连，移动端走 WS 中转。
-        assert.ok(/const HISTORY_PAGE_ROUNDS: number = 4\b/.test(hookSrc),
-            'mobile first-page rounds must stay at 4 (weak-network first paint; PC keeps 10)');
-        // 翻页轮数与首屏分开：首屏小（白屏时长），翻页大（往返次数）。
-        // 若翻页也跟着缩到 4，45 轮会话从 5 页翻到 11 页，高延迟链路后台补全翻倍。
+        // 【2026-12-12 回归锁 · 首屏必须保住用户最后一句提问】移动端首屏轮数必须 =1。
+        // 实测 94 条真实会话（流 3~80MB）直连内核：rounds=4&maxBytes=8MB（旧线上）有 10 条
+        // 首屏【丢掉用户自己最后一句提问】、41 条被预算截断，平均响应 1.66MB；
+        // rounds=1 是 0 丢失 / 0 截断 / 0.83MB（更小更快）。
+        // 真因：内核 max_bytes 按【原始行字节】计，响应体只有它的 1/6~1/8，预算被浪费约 8 倍，
+        // 窗口被切得远比预期狠，最新 user 帧先被切掉 → 用户第一眼看到的是 AI 回答的尾巴。
+        // rounds=1 让「最新一轮」成为原子单位，天然保证首屏 = 你的提问 + AI 完整回答。
+        // 这个值不能被「对齐 PC 的 10」或「首屏多给点上下文」改回去：PC 走本地直连，
+        // 移动端走 WS 中转，且改回去会直接复活「首屏丢提问」。
+        assert.ok(/const HISTORY_PAGE_ROUNDS: number = 1\b/.test(hookSrc),
+            'mobile first-page rounds must stay at 1 (keeps the latest user prompt on the first screen; 94-session sweep: 0 lost vs 10 lost at rounds=4)');
+        // 翻页轮数与首屏分开：首屏小（白屏时长），单页翻页大（用户翻同样历史的点击次数少）。
         const earlierSlice = hookSrc.slice(hookSrc.indexOf('async function loadEarlierRounds'), hookSrc.indexOf('let earlierEpoch'));
         assert.ok(/'&rounds=' \+ EARLIER_PAGE_ROUNDS\.toString\(\) \+ '&beforeSeq='/.test(earlierSlice),
             'loadEarlierRounds must page with EARLIER_PAGE_ROUNDS (not the shrunken first-page constant)');
         assert.ok(!earlierSlice.includes('HISTORY_PAGE_ROUNDS'),
             'loadEarlierRounds must not reuse HISTORY_PAGE_ROUNDS');
-        assert.ok(/if \(earlierMore\.has\(id\)\) \{\s*\n\s*setTimeout\(/.test(hookSrc),
-            'remaining rounds after the first page must be auto-paged by loadEarlierRounds (first page shrink must not lose history)');
+        // 【2026-12-12 回归锁 · 按用户消息分段加载】更早历史绝不能后台自动翻完：
+        // 旧实现首屏 3s 后 for(;;) 连环翻页，长会话十几页 WS 往返+解压+影子渲染
+        // 全在用户读最新消息时挤占 UI 线程（「消息加载还是很慢」主因）。
+        assert.ok(!/if \(earlierMore\.has\(id\)\) \{\s*\n\s*setTimeout\(/.test(hookSrc),
+            'earlier rounds must NOT be auto-paged after the first screen (user-driven paging only)');
+        assert.ok(!/for \(;;\)/.test(earlierSlice),
+            'loadEarlierRounds must fetch exactly ONE page per call (no auto-drain loop)');
+        assert.ok(/earlierHasMore/.test(hookSrc) && /earlierIsLoading/.test(hookSrc) && /loadEarlier:/.test(hookSrc),
+            'the hook must expose earlierHasMore/earlierIsLoading/loadEarlier for the user-driven entry');
+        // 【code review 回归锁 · 失败与翻尽必须可见】失败态与已翻尽态各有独立标记与文案：
+        // 旧实现失败后只是静默保留游标，用户看到「转了一圈什么也没多」，与「已翻到最早」
+        // 在视觉上无法区分，弱网下会反复上滑反复空转。
+        assert.ok(/earlierIsFailed/.test(hookSrc) && /earlierIsExhausted/.test(hookSrc),
+            'the hook must expose earlierIsFailed/earlierIsExhausted so failure and exhaustion are distinguishable');
+        assert.ok(/earlierFailed\.add\(id\)/.test(hookSrc) && /earlierExhausted\.add\(id\)/.test(hookSrc),
+            'a failed page must set the failed flag; an exhausted chain must set the exhausted flag');
+        // 失败绝不能收口头部：sealEarlierHead 会把头部 processing 占位定死，
+        // 无头流下 conv.messages[0] 就是当前 live 尾条，会让运行中任务突然不更新。
+        const earlierFnFail = extractBlockFrom(hookSrc, 'async function loadEarlierRounds(');
+        assert.ok(/if \(!kernelOk\(body\)\) \{[\s\S]{0,400}?earlierFailed\.add\(id\)\s*\r?\n\s*return/.test(earlierFnFail),
+            '!kernelOk must set the failed flag and return without sealing the head');
+        assert.ok(!/catch \(_\) \{[\s\S]{0,200}?sealEarlierHead/.test(earlierFnFail),
+            'the catch path must NOT seal the head (a failed page is not "exhausted")');
+        // 收口只在「翻尽」语义下发生，且必须跳过仍在运行的会话（live 尾条不能被定死）。
+        const sealFn = extractBlockFrom(hookSrc, 'function sealEarlierHead(');
+        assert.ok(/running\.has\(id\) \|\| isAttached\(id\)\) return/.test(sealFn),
+            'sealEarlierHead must never settle the head of a still-running session');
+        // 翻页游标必须取本页【真实最小 seq】：合帧帧的 eventSeq 是该 run 的 max_seq
+        // （内核 DeltaRun::flush），直接当 beforeSeq 会让下一页把同一段正文重发一遍。
+        assert.ok(/earliestSeqOf\(frames\)/.test(earlierFnFail)
+            && /function earliestSeqOf\(frames: LinkFrame\[\]\): number/.test(hookSrc)
+            && /Array\.isArray\(seqsRaw\)/.test(hookSrc),
+            'the paging cursor must use the real minimum seq (seqs[0] of coalesced frames), not data.firstSeq');
+        // 前插失败不得推进游标（会话已删 / 段为空 / 代次过期都会静默丢页）。
+        assert.ok(/const prepended: boolean = frames\.length === 0 \? true : prependRoundsPage\(id, frames, epoch\)/.test(earlierFnFail)
+            && /if \(!prepended\) \{[\s\S]{0,120}?return/.test(earlierFnFail)
+            && /function prependRoundsPage\(id: string, frames: LinkFrame\[\], epoch: number\): boolean/.test(hookSrc),
+            'a page that failed to prepend must not advance the cursor (that page would be lost forever)');
+        // 单飞令牌：finally 只能删【自己】的在途标记，否则设备切换后旧请求 settle
+        // 会误删新请求的标记 → 两个 prependRoundsPage 并发前插同一会话头部。
+        assert.ok(/earlierLoadTokens\.get\(id\) === token/.test(earlierFnFail)
+            && /earlierLoadTokens\.clear\(\)/.test(hookSrc),
+            'the in-flight flag must be token-guarded so a stale request cannot clear a newer one');
+        // 重建/重试/删除必须一并清在途标记，否则入口永久转圈且新点击全被单飞守卫吞掉。
+        const rebuildFn = extractBlockFrom(hookSrc, 'async function rebuildHistory(');
+        const retryFn = extractBlockFrom(hookSrc, 'function retryHistory(');
+        const removeFn = extractBlockFrom(hookSrc, 'function removeConversation(');
+        assert.ok(/earlierLoading\.delete\(id\)/.test(rebuildFn) && /earlierLoading\.delete\(id\)/.test(retryFn)
+            && /earlierLoading\.delete\(id\)/.test(removeFn),
+            'rebuild/retry/remove must clear the in-flight earlier flag (otherwise the entry spins forever)');
+        const chatSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
+        assert.ok(chatSrc.includes('earlierMoreVisible') && chatSrc.includes('onLoadEarlier')
+            && chatSrc.includes('loadEarlier(activeId.value)'),
+            'reaching the top must trigger loadEarlier for the active session');
+        // 【code review 回归锁 · fling 到顶必须能触发】到顶判定必须是【真实位移】
+        // （本帧 ≤24 且上一帧 >24），不能挂在「手势期间」门禁上：快速甩动到顶通常
+        // 耗时 0.5~2s，到顶那一帧早已超出 300ms 惯性窗，旧实现等于「滑到顶什么也没发生」。
+        // 位移判定天然排除了 scroll-anchoring 的「内容长高」帧（那种帧 scrollTop 只跳大）。
+        assert.ok(chatSrc.includes('const arrivedAtTop: boolean = listScrollTop <= 24 && prevScrollTop > 24'),
+            'reaching the top must be detected by real displacement (fling to top must trigger a page)');
+        assert.ok(!chatSrc.includes('earlierMoreVisible.value && !earlierLoadingNow.value && gesturingNow'),
+            'the top-arrival trigger must NOT be gated on the gesture window (fling would never load)');
+        const scrollEndFn = extractBlockFrom(chatSrc, 'function onListScrollEnd(');
+        assert.ok(scrollEndFn.includes('arrivedAtTop') && scrollEndFn.includes('earlierAutoArmed'),
+            'scrollend must also fall back to the same top-arrival trigger');
+        // 【2026-12-12 回归锁 · 连环抽干护栏】到顶自动触发一次后必须撤防，只有手势把列表
+        // 带离顶部（>120px）才重新武装。页面前插后 scroll-anchoring 把视口钉在原处，
+        // 手指还按着/惯性未停时后续 scroll 事件会继续命中「到顶」——旧实现会一页接一页
+        // 把整段历史连环拉完，正是分段加载要消灭的渲染风暴。
+        assert.ok(chatSrc.includes('let earlierAutoArmed: boolean = true')
+            && chatSrc.includes('if (listScrollTop > 120) earlierAutoArmed = true')
+            && chatSrc.includes('arrivedAtTop && earlierAutoArmed && earlierMoreVisible.value && !earlierLoadingNow.value')
+            && chatSrc.includes('earlierAutoArmed = false'),
+            'auto-load-at-top must disarm after one page and re-arm only after the list leaves the top (>120px); otherwise one scroll drains the whole history');
+        // 【code review 回归锁 · 入口节点常驻】入口 item 不做 v-if 增删：翻尽瞬间摘掉首项
+        // 会让 scroll-anchoring 失去锚点，用户刚读完的那一屏往上窜一截。
+        assert.ok(chatSrc.includes('<list-item :type="3">')
+            && chatSrc.includes('app-chat__earlier--hidden')
+            && !chatSrc.includes('<list-item v-if="earlierLoadingNow" :type="3">')
+            && !chatSrc.includes('<list-item v-if="earlierEntryVisible" :type="3">'),
+            'the earlier entry item must stay mounted (collapse to 0 height instead of v-if removal)');
+        // 【2026-12-13 用户拍板 · 无按钮无文字】顶部只能是加载动画：不得再出现可点胶囊、
+        // 任何文案、任何翻尽/失败提示；转圈只在拉这一页时出现。
+        assert.ok(/app-chat__earlier-spin/.test(chatSrc) && /chat-earlier-spin/.test(chatSrc),
+            'the top affordance must keep the CSS spinner while a page is loading');
+        const entrySlice = chatSrc.slice(chatSrc.indexOf('<list-item :type="3">'), chatSrc.indexOf('<list-item v-for="msg in messages"'));
+        assert.ok(entrySlice.includes('earlierLoadingNow') && entrySlice.includes('app-chat__earlier-spin'),
+            'the top entry must be driven by earlierLoadingNow and render the spinner');
+        for (const banned of ['earlierLabel', 'chat.earlier', 'app-chat__earlier-pill', 'app-chat__earlier-text', '@click="onLoadEarlier"']) {
+            assert.ok(!entrySlice.includes(banned), 'the top entry must not carry "' + banned + '" (no button, no copy)');
+        }
+        for (const banned of ['earlierLabel', 'earlierFailedNow', 'earlierExhaustedNow', 'earlierEntryVisible',
+            'chat.earlier', 'app-chat__earlier-pill', 'app-chat__earlier-text']) {
+            assert.ok(!chatSrc.includes(banned), 'app-chat must not keep "' + banned + '" (no pill / no copy / no dead state)');
+        }
+        assert.ok(chatSrc.includes(':class="earlierLoadingNow ? \'\' : \'app-chat__earlier--hidden\'"'),
+            'the spinner row must collapse to 0 height whenever nothing is loading (idle / exhausted / failed all hidden)');
+        // 翻尽后不再发请求：触发条件仍必须挂在 earlierMoreVisible 上
+        assert.ok(chatSrc.includes('arrivedAtTop && earlierAutoArmed && earlierMoreVisible.value && !earlierLoadingNow.value'),
+            'top-arrival paging must stay gated on earlierMoreVisible (no request once history is exhausted)');
+        // 【code review P1 回归锁 · 首屏不足一屏必须补页】入口胶囊已删除后，「上滑到顶」是
+        // 翻更早历史的唯一路径；而首屏 rounds=1 只渲染最新一轮，短会话撑不满一屏 → 列表
+        // 不可滚动 → scrollTop 恒为 0 → 到顶位移判定永远命中不了 → 更早历史被永久锁死。
+        // 没有这段补页逻辑，用户既滑不出内容也没有按钮可点（弱网下连重试入口都没有）。
+        assert.ok(chatSrc.includes('function contentShorterThanViewport()') && chatSrc.includes('function tryFillViewport()')
+            && chatSrc.includes('function scheduleFillCheck('),
+            'a first screen shorter than the viewport must be back-filled (the list cannot scroll, so the top-arrival trigger never fires)');
+        // 补页必须受配额封顶：它是「把首屏铺满」，不是「把历史翻完」；无上限会复活
+        // 「后台连环翻页把整段历史拉完」这个已被定案消灭的渲染风暴（弱网必失败时更糟）。
+        assert.ok(/const EARLIER_FILL_MAX_ATTEMPTS: number = 4/.test(chatSrc)
+            && /if \(earlierFillAttempts >= EARLIER_FILL_MAX_ATTEMPTS\) return/.test(chatSrc)
+            && /earlierFillAttempts \+= 1/.test(chatSrc),
+            'viewport back-fill must be capped by EARLIER_FILL_MAX_ATTEMPTS (success and failure share the quota; no infinite retry)');
+        // 补页必须自己量几何、且只在列表停在顶部时生效：长会话贴着底时最后一条气泡
+        // 天然高出列表底边（底部留白 item），只看几何会把长会话误判成没铺满而多拉一页。
+        assert.ok(chatSrc.includes('if (listScrollTop > 0) return false')
+            && chatSrc.includes("uni.getElementById('bub-' + list[i].id)")
+            && chatSrc.includes('listBottom - (rect.top + rect.height) > 24'),
+            'viewport back-fill must measure real bubble geometry and bail out once the list can scroll');
+        // 补页不得绕过翻尽/在途闸门（否则翻尽后仍会发请求、在途时叠加请求）
+        assert.ok(chatSrc.includes('if (!earlierMoreVisible.value || earlierLoadingNow.value) return'),
+            'viewport back-fill must respect the exhausted / in-flight guards');
+        // 切会话必须重置补页配额与定时器；卸载必须清定时器（项目 timer 纪律）
+        assert.ok(/earlierFillAttempts = 0/.test(chatSrc) && /earlierFillTimer !== -1\) clearTimeout\(earlierFillTimer\)/.test(chatSrc),
+            'switching sessions must reset the back-fill quota and cancel its pending timer');
         // 【2026-11-25 回归锁】每个 replay 请求都必须带字节预算：中继把整个响应
-        // 装进单个 WS res 帧（设备侧读上限 16MB），超限即断链降级。rounds 首页/
-        // 更早轮/rounds=1 探针/After 补帧四处一个都不能漏。
+        // 装进单个 WS res 帧（Go 中继 gworkMaxFrameSize 与设备侧读上限均 16MB），超限即
+        // 断链 → 36s 超时 → 降级纯文本快照丢全过程。rounds 首页/更早轮/rounds=1 探针/
+        // After 补帧四处一个都不能漏。
         const replayCallSites = (hookSrc.match(/'GET', '\/web\/chat\/replay'/g) || []).length;
         const maxBytesSites = (hookSrc.match(/maxBytes=' \+ REPLAY_MAX_BYTES\.toString\(\)/g) || []).length;
         assert.ok(replayCallSites >= 4 && maxBytesSites >= replayCallSites,
             'every /web/chat/replay request must carry the maxBytes byte budget (' + replayCallSites + ' sites, ' + maxBytesSites + ' budgeted)');
-        assert.ok(/const REPLAY_MAX_BYTES: number = 8 \* 1024 \* 1024/.test(hookSrc),
-            'the byte budget must stay at 8MB (half the 16MB relay frame cap)');
+        // 【2026-12-12 定案】预算 = 安全阀，不是常规切分手段，必须留在 24MB。
+        //  实测 94 条真实会话（流 3~80MB）：24MB 下 0 截断 / 0 首屏丢提问，最大单页 9.15MB
+        //  （墙的 57%）；完全不设预算同样 0 截断，但最大单页 15.71MB —— 明文走 WS 帧时
+        //  已是墙的 98%，一条更大的单轮（或压缩降级退明文）就直接撞墙断链降级。
+        //  代价仅是整链多 9 页上滑（16→25），换掉「撞墙丢全过程」这个不可逆损害。
+        // 【不要改回 8MB】8MB 会让 41/94 会话被截断、10/94 首屏丢掉用户最后一句提问。
+        assert.ok(/const REPLAY_MAX_BYTES: number = 24 \* 1024 \* 1024/.test(hookSrc),
+            'the byte budget must stay at 24MB (safety valve only: 94/94 sessions never hit it, worst page 57% of the 16MB wall vs 98% uncapped)');
         assert.ok(/'&beforeSeq=' \+ beforeSeq\.toString\(\)/.test(hookSrc),
             'earlier-rounds pagination must advance via beforeSeq, not re-pull from the top');
         const rbAt = hookSrc.indexOf('async function rebuildHistory');
@@ -2351,17 +2799,19 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             'rebuildHistory must call replayRoundsPage — afterSeq=-1 full replay is the slow-load root cause');
         assert.ok(!/replayFrom\(id, -1\)/.test(rbSlice),
             'rebuildHistory must NOT fall back to afterSeq=-1 frame-for-frame replay (O(pages × full-file rescans))');
-        // 零进展护栏仍在（rounds 翻页不能死循环）。2026-11-24 重构后更早轮翻页
-        // 独立成 loadEarlierRounds：退出前收口头部悬空占位（sealEarlierHead），
-        // 不再是 return false（首页已上屏，翻页失败只保留已展示部分）。
+        // 零进展护栏仍在（翻页不能死循环）。2026-12-12 按需分页后护栏命中即
+        // 终结翻页链（earlierMore 清掉、入口消失），并收口头部悬空占位。
         const earlierFn = extractBlockFrom(hookSrc, 'async function loadEarlierRounds(');
-        assert.ok(/first <= 0\) \{ sealEarlierHead\(id, epoch\); return \}/.test(earlierFn)
-            && /first >= beforeSeq\) \{ sealEarlierHead\(id, epoch\); return \}/.test(earlierFn),
-            'the earlier-rounds pager must keep the zero-progress guard');
-        // 首屏一页即上屏：更早轮 fire-and-forget，绝不阻塞 probeRunning 接流
+        assert.ok(/first <= 0\) \{ earlierMore\.delete\(id\); earlierCursors\.delete\(id\); earlierExhausted\.add\(id\); earlierTick\.value \+= 1; sealEarlierHead\(id, epoch\); return \}/.test(earlierFn)
+            && /first >= beforeSeq\) \{ earlierMore\.delete\(id\); earlierCursors\.delete\(id\); earlierExhausted\.add\(id\); earlierTick\.value \+= 1; sealEarlierHead\(id, epoch\); return \}/.test(earlierFn)
+            && /earlierMore\.delete\(id\)\s*\r?\n\s*earlierCursors\.delete\(id\)\s*\r?\n\s*earlierExhausted\.add\(id\)/.test(earlierFn),
+            'the earlier-rounds pager must keep the zero-progress guard and end the paging chain on hit (marking it exhausted so the entry stays put)');
+        // 首屏一页即上屏：loadMessagesInner 不得再触发更早轮翻页（按需分页由 UI 驱动）
         const loadInnerFn = extractBlockFrom(hookSrc, 'async function loadMessagesInner(');
-        assert.ok(loadInnerFn.indexOf('probeRunning(id)') < loadInnerFn.indexOf('loadEarlierRounds(id)'),
-            'live-stream attach (probeRunning) must happen BEFORE earlier-rounds back-paging (the frozen-running-task bug)');
+        assert.ok(loadInnerFn.includes('probeRunning(id)'),
+            'loadMessagesInner must attach the live stream via probeRunning');
+        assert.ok(!loadInnerFn.includes('loadEarlierRounds('),
+            'loadMessagesInner must NOT kick off earlier-rounds paging (user-driven only, 2026-12-12)');
         // 更早轮前插绝不走真实会话的单调游标（影子会话渲染），翻页代号防迟到页串会话
         assert.ok(/epoch !== earlierEpoch/.test(earlierFn),
             'stale earlier pages must be discarded via the paging epoch (rebuild/device-switch invalidates)');
@@ -2502,10 +2952,16 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
     {
         const b = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat-bubble', 'app-chat-bubble.uvue'), 'utf8');
         const stylePart = b.slice(b.indexOf('<style'));
-        // a) 成员整体右移一列：wrapper margin-left 26px（PC ⑳ padding-left 26px 同口径），
+        // a) 成员整体右移一列：wrapper margin-left 16px（2026-12-13 用户报障
+        //    「竖线与工具/思考缩进间距太大」由 26 收紧；线 x3 → 图标 x16 → 文字 x36），
         //    写在 wrapper 上而非行头 padding——行内前导件/文本列几何与限高估算零改动
-        assert.ok(/&__member \{[\s\S]{0,80}margin-left: 26px/.test(stylePart),
-            'batch members must shift one column right via wrapper margin-left 26px (PC layer-20 parity)');
+        assert.ok(/&__member \{[\s\S]{0,80}margin-left: 16px/.test(stylePart),
+            'batch members must shift one column right via wrapper margin-left 16px (tightened 2026-12-13: rail-to-icon gap was too wide at 26px)');
+        // 卡体可用宽估算必须与成员缩进同值（否则展开卡体折行/限高估算与渲染脱节）。
+        // 【2026-12-13 code review】宽度口径拆成两个函数：成员行减缩进、豁免块（交互卡/
+        // 正文段）用气泡全宽；缩进值仍是 16，两处必须同源。
+        assert.ok(/return Math\.max\(120, bubbleAvailWidth\(\) - 16\)/.test(b),
+            'detailAvailWidth must subtract the SAME member indent (16px) the wrapper applies');
         assert.ok(/function memberWrapClass\(item: ChatBlock\): string/.test(b)
             && /item\.interact\.length === 0 && item\.kind !== 'text' \? 'app-chat-bubble__member' : ''/.test(b),
             'HITL/question/resolved interact cards and text body segments must be exempt from the indent; compacted dividers are batch members since 2026-11-28 (indented like the rest). The background-task panel left the bubble on 2026-12-08 (moved to the "···" menu sheet) so it no longer has an indent exemption');
@@ -2515,8 +2971,8 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         //    两条路径（滚动窗 group / 平铺 group）都有，且只在有真实成员时渲染
         assert.ok((b.match(/class="app-chat-bubble__group-guide"/g) || []).length === 2,
             'both group paths must paint the guide line');
-        assert.ok(/&__group-guide \{[\s\S]{0,220}position: absolute;[\s\S]{0,120}left: 7px;[\s\S]{0,80}top: 0;[\s\S]{0,80}bottom: 0;[\s\S]{0,80}width: 1px;/.test(stylePart),
-            'the guide must be a 1px absolute rail at the chevron column (left 7px), auto-stretching with members');
+        assert.ok(/&__group-guide \{[\s\S]{0,220}position: absolute;[\s\S]{0,120}left: 3px;[\s\S]{0,80}top: 0;[\s\S]{0,80}bottom: 0;[\s\S]{0,80}width: 1px;/.test(stylePart),
+            'the guide must be a 1px absolute rail at the chevron center column (left 3px after the zero-indent fix), auto-stretching with members');
         assert.ok(/v-if="seg\.windowed && seg\.members\.length > 0" class="app-chat-bubble__group"/.test(b)
             && /v-if="seg\.head != null && seg\.members\.length > 0" class="app-chat-bubble__group"/.test(b),
             'guide groups must render only for batches with real members (collapsed/empty batches leave no rail)');
@@ -2757,12 +3213,32 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         const fillFn = extractBlockFrom(hookSrc, 'function fillMissingFinalText(');
         assert.ok(!/for \(let i = rows\.length - 1; i >= 0; i--\)/.test(fillFn),
             'backfill must NOT scan backwards from the snapshot tail (cross-turn bleed at turn-switch settlement)');
-        assert.ok(/seen === targetIdx/.test(fillFn) && /if \(m\.role === 'ai'\) aiOrdinal \+= 1/.test(fillFn),
-            'backfill must align the target message by AI-row ordinal against ASSISTANT snapshot rows');
+        // 【2026-12-12 锚点换锚：序数 → 本轮提问文本】旧的「按会话内第 k 条 AI 行取快照
+        // 第 k 条 ASSISTANT 行」两个前提都被实测推翻：① 快照行与轮【不是 1:1】
+        // （work-mv9jmo50 4 轮却有 8 条 ASSISTANT 行，work-mw6lx7wo 4 轮只有 3 条）；
+        // ② 分段加载后屏幕上只有最新 N 轮，屏幕上的第 k 条不是全会话第 k 条 —— rounds=1
+        // 后首屏 k=0 会把【全会话第一条】的正文写进最后一轮（跨轮污染）。
+        // 实测 4/4 会话 replay 的 user 帧文本与快照 USER 行精确命中，故按提问文本锚定。
+        assert.ok(/fieldString\(rows\[i\], 'content'\)\.trim\(\) !== prompt/.test(fillFn),
+            'backfill must anchor the snapshot row by THIS turn own prompt text (ordinal alignment is invalid: snapshot rows are not 1:1 with turns)');
+        assert.ok(!/seen === targetIdx/.test(fillFn) && !/aiOrdinal \+= 1/.test(fillFn),
+            'backfill must NOT align by AI-row ordinal any more (cross-turn pollution once the screen holds only the newest rounds)');
+        assert.ok(/if \(anchor < 0\) return/.test(fillFn),
+            'ambiguous anchor (same prompt asked several times) must skip the backfill: a wrong-turn body is worse than an empty one');
         assert.ok(/finalTextFetching: Set<ChatMessage>/.test(hookSrc) && /finalTextFetching\.has\(msg\)/.test(fillFn),
             'the in-flight backfill lock must be per message object (multi-turn settlements must not starve each other)');
+        // 【2026-12-12 S15 实锤缺陷】翻页页尾那一轮后面没有 user 帧，触发不了
+        // finishProcessingTail，走 prependRoundsPage 的就地收口路径——那条路径原本从不调
+        // fillMissingFinalText，病态流下历史轮正文永久空白。rounds=1 后所有历史轮都走它。
+        const prependFn = extractBlockFrom(hookSrc, 'function prependRoundsPage(');
+        const concatPos = prependFn.indexOf('current.messages = segment.concat(current.messages)');
+        const fillPos = prependFn.indexOf('fillMissingFinalText(id, msg)');
+        assert.ok(concatPos > 0 && fillPos > concatPos,
+            'the page-tail turn must get a text backfill AFTER the concat (no later user frame settles it): found concat=' + concatPos + ' fill=' + fillPos);
+        assert.ok(/const realId: string = realSessionIdOf\(id\)/.test(fillFn) && /function realSessionIdOf\(/.test(hookSrc),
+            'backfill must map the shadow session id back to the real one (a request against "id#earlier" always fails)');
     }
-    console.log('PASS  settled-turn-shape(mobile): summary expansion keeps batch lids folded (PC parity), text segments render as plain markdown paragraphs without row heads, backfill aligns by turn ordinal');
+    console.log('PASS  settled-turn-shape(mobile): summary expansion keeps batch lids folded (PC parity), text segments render as plain markdown paragraphs without row heads, backfill anchors on own prompt text and covers page-tail turns');
 
     /* ===== 20b) 压缩分隔线 PC 对齐（2026-11-27 报障「压缩显示和 PC 端不一致」
        + 2026-11-28 报障「整批没有把压缩的提示收缩，应在对应批次里」）=====
@@ -3453,7 +3929,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'device_link must keep a session-less (/web/gate) subscription for the * channel');
         assert.ok(/if !is_session_list_hint\(&payload\) \{\s*continue;/.test(dl30),
             'device_link must drop non-hint frames from the * channel (filer_change must not reach mobile)');
-        // v2 P2P 扇出改造后第三参由 hint_out 更名为 hint_sinks（同一用途：出站 sink 表），
+        // 中继扇出改造后第三参由 hint_out 更名为 hint_sinks（同一用途：出站 sink 表），
         // 只校验调用形态存在且传入了 hint_origin/hint_auth + 取消令牌，避免被形参重命名误伤。
         assert.ok(/list_hint_subscription\(&hint_origin, &hint_auth, \w+, hint_cancel\)\.await;/.test(dl30),
             'serve_connection must spawn list_hint_subscription for every backend connection');
@@ -3814,19 +4290,73 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'sim S30d (session-level accumulation; zero bgtask blocks in the bubble; clear-finished keeps running rows) must exist');
     }
     /* ─── 输入框底部空白 + 文字居中（2026-11-30 真机截图报障）静态回归锁 ───
-       禁令 1：app-chat 根节点不得再写 padding-bottom: env(safe-area-inset-bottom)——
-              根节点 .home 已让出安全区，双重叠加 = 输入框下方 26px + 2×安全区的大片空白；
+       禁令 1：app-chat 根节点【本体】不得再写 padding-bottom: env(safe-area-inset-bottom)——
+              双重叠加 = 输入框下方 26px + 2×安全区的大片空白。
+              【2026-12-13 修订】安全区改由 --with-safe-area 修饰类承载（键盘弹起时整段撤掉，
+              见下条新锁），根节点本体仍禁止直接写死。
        锁 2：composer 底距必须收紧为单边 padding-bottom:12px（不再用 26px 简写）；
        锁 3：收起态 center 不得钉死固定 height:36px（min-height 自适应，居中交给 box 的 align-items:center）；
        锁 4：占位/按住说话 text 必须显式 line-height:20px（缺省行高各端按字体基线算，真机文字偏上）。 */
     {
         const chatSafe = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
-        // 剥注释后再断言：说明性注释里允许出现该写法的字面量
-        const chatRootStyle = stripComments(chatSafe.slice(chatSafe.indexOf('.app-chat {'), chatSafe.indexOf('&__head')));
-        assert.ok(!/padding-bottom:\s*env\(safe-area-inset-bottom\)/.test(chatRootStyle),
-            'app-chat root must not add a second safe-area padding (the page root .home already reserves it)');
-        assert.ok(/padding-bottom:\s*env\(safe-area-inset-bottom\)/.test(homeSrc),
-            'the page root .home must keep the single safe-area padding');
+        /* 【codereview P0 · 2026-12-14】底部安全区的让渡责任收归 .home（底栏导航的宿主）：
+           app-chat 是底栏 app-tab-bar 的【兄弟】节点，在它里面让安全区 = 安全区落在
+           「输入区与底栏之间」，底栏仍贴屏幕底、全面屏聊天态被 Home Indicator 压住标签。
+           旧实现 home 判 `expanded || inChat`、app-chat 判 expanded，两个状态不同源
+           （聊天态 home.expanded 恒 false）——聊天态弹键盘时没有任何一层撤安全区。
+           现在：app-chat 完全不再让安全区，只把展开态上抛；.home 按
+           `expanded || chatExpanded`（键盘可能弹着）撤，其余一律让。
+           锁 1：app-chat 整份源码（剥注释）不得再出现任何 safe-area 让渡；
+           锁 2：.home 安全区收进 --with-safe-area（base padding-bottom:0）；
+           锁 3：.home 模板按 expanded || chatExpanded 挂类，且 inChat 不得再出现在条件里；
+           锁 4：app-chat 声明 expand-change 并由 watch 上抛，两处宿主都接 @expand-change；
+           锁 5：进入/退出聊天态必须复位 chatExpanded（app-chat 每次都是新实例，内部从 false 起）。
+           （锁 C：app-sheet 键盘弹起时关掉 rice-popup 的 safe-area-inset-bottom，
+             该锁在 45 号块统一断言——sheet45 在那里读取。） */
+        assert.ok(!/safe-area-inset-bottom/.test(stripComments(chatSafe)),
+            'app-chat must not reserve the bottom safe area at all any more: it is a sibling of the tab bar, so padding here lands between the composer and the navigation (tab bar stays under the Home Indicator)');
+        assert.ok(/\.home \{[\s\S]*?padding-bottom:\s*0;[\s\S]*?&--with-safe-area \{\s*padding-bottom:\s*env\(safe-area-inset-bottom\)/.test(homeSrc),
+            'home root safe-area must live in --with-safe-area (base padding-bottom:0), so the keyboard can drop it');
+        /* 【2026-12-15 用户报障「首页/对话页输入框是展开形态时底部导航栏被挤下去」】
+           上面这条锁原来的判据还是「输入盒展开态」——展开态在键盘收起后依旧保持，于是安全区跟着
+           一起被撤掉，底栏掉到 Home Indicator 底下被压/裁（用户截图：标签被切一半）。
+           新锁：唯一同源判据 = composerFocused（输入框焦点 = 键盘生命周期，见 hooks/useInputFocused.ts）。
+           锁 A：.home 的类只认 composerFocused；锁 B：该标志来自共享单例；
+           锁 C：app-composer 在 onFocus / onBlur / onUnmounted 三处同步（少一处就把安全区卡在撤销态）。 */
+        assert.ok(/:class="\[themeClass, composerFocused \? '' : 'home--with-safe-area'\]"/.test(homeSrc),
+            'home must drop the safe-area padding only while the composer is focused (keyboard lifecycle), not while the box merely stays expanded');
+        assert.ok(!/expanded \|\| chatExpanded \? '' : 'home--with-safe-area'/.test(homeSrc),
+            'the safe-area condition must not key on the expanded box state: it survives the keyboard, which drops the tab bar under the Home Indicator');
+        assert.ok(/import \{ useComposerFocused \} from '@\/hooks\/useInputFocused'/.test(homeSrc)
+            && /const composerFocused = useComposerFocused\(\)/.test(homeSrc),
+            'home must read the shared composer-focus flag from hooks/useInputFocused');
+        /* 【codereview 2026-12-15】判据再收紧一格：焦点 ≠ 键盘弹着
+           ① 系统返回键/手势收起键盘时输入框**并不失焦**（IME 隐藏不清焦点）——只认焦点会把安全区永久撤掉；
+           ② 收起是 textarea 随 v-if 卸载，blur 不保证派发（app-composer 自己就写着这句注释）。
+           所以由组件内 publishKeyboardUp() 单点发布：
+             键盘弹着 = 聚焦 && （还没收到键盘帧 || 最后一帧高度 > 0）。
+           聚焦后先按「弹着」算（键盘帧可能晚到，否则会露一条安全区空白带），
+           收到 keyboardheightchange 后一律以帧为准（0 帧 = 键盘真收起了），失焦/收起/卸载一律归零。 */
+        assert.ok(/setComposerFocused\(inputFocused && \(!kbdFrameSeen \|\| rawKbd > 0\)\)/.test(composer),
+            'app-composer must publish the safe-area decision through one place: composerFocused = focused AND (no keyboard frame yet OR last frame height > 0)');
+        assert.equal((composer.match(/^\s*publishKeyboardUp\(\)$/gm) || []).length, 5,
+            'publishKeyboardUp() must be called on every path that changes keyboard visibility: focus, blur, keyboard frame, collapse (v-if unmount) and unmount');
+        const kbdFrame = composer.slice(composer.indexOf('function onKeyboardHeight('), composer.indexOf('function onBlur('));
+        assert.ok(/kbdFrameSeen = true/.test(kbdFrame) && /publishKeyboardUp\(\)/.test(kbdFrame),
+            'a keyboardheightchange frame must both mark kbdFrameSeen and republish (h=0 is the ONLY signal when the system hides the IME without blurring the input)');
+        const collapseBranch = composer.slice(composer.indexOf('if (!expanded) {'), composer.indexOf('nextTick((): void => {'));
+        assert.ok(/kbdFrameSeen = false/.test(collapseBranch) && /publishKeyboardUp\(\)/.test(collapseBranch),
+            'collapsing the composer must republish too: the textarea is unmounted by v-if and blur is not guaranteed (a stale true strips the safe area for good)');
+        assert.ok(!/expanded \|\| inChat \? '' : 'home--with-safe-area'/.test(homeSrc),
+            'the safe-area condition must not key on inChat: dropping the safe area in chat state leaves the tab bar under the Home Indicator');
+        assert.ok(/\(e: 'expand-change', expanded: boolean\): void/.test(chatSafe)
+            && /watch\(expanded,[\s\S]{0,160}?emit\('expand-change', next\)/.test(chatSafe),
+            'app-chat must declare expand-change and emit it from a watch on its own expanded state (so the host learns when the chat keyboard is up)');
+        assert.equal((homeSrc.match(/@expand-change="onChatExpandChange"/g) || []).length, 2,
+            'both the wide and the narrow app-chat instance must hand its expanded state to the host');
+        assert.ok(/chatExpanded\.value = false[\s\S]{0,80}?inChat\.value = true/.test(homeSrc)
+            && /inChat\.value = false[\s\S]{0,200}?chatExpanded\.value = false/.test(homeSrc),
+            'entering and leaving chat must reset chatExpanded (app-chat remounts from false; a stale true would strip the safe area for good)');
         assert.ok(/\.app-composer \{[\s\S]*?padding-bottom:\s*12px/.test(composer) && !/padding:\s*0 18px 26px/.test(composer),
             'composer bottom spacing must be a single-sided padding-bottom:12px (26px + safe area left a huge gap)');
         const centerBlock = composer.slice(composer.indexOf('&__center {'), composer.indexOf('&__fake-text {'));
@@ -3924,6 +4454,20 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const app32 = fs.readFileSync(path.join(__dirname, '..', 'App.uvue'), 'utf8');
         assert.ok(/onAppShow\(\(\) => \{[\s\S]*?setAppForeground\(true\)/.test(app32) && /onAppHide\(\(\) => \{[\s\S]*?setAppForeground\(false\)/.test(app32),
             'App.uvue must feed foreground state from onAppShow/onAppHide');
+        // 【冷启动回归锁 2026-12-09】App 入口必须从零依赖的 app-foreground.ts 取前台标志。
+        // 旧实现 import 自 task-notify.ts → 把 gwork-link 整条中继链拖进
+        // 首帧前的模块求值期（冷启动「卡启动图 + 黑屏」的可疑放大器）。App.uvue 不得再 import task-notify。
+        assert.ok(/from '@\/utils\/app-foreground\.ts'/.test(app32),
+            'App.uvue must import setAppForeground from the zero-dependency app-foreground.ts (cold-start import fan-out)');
+        assert.ok(!/import \{[^}]*\} from '@\/utils\/task-notify\.ts'/.test(app32),
+            'App.uvue must NOT import task-notify.ts (it drags the whole gwork-link relay chain into pre-first-frame evaluation)');
+        const fg32 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'app-foreground.ts'), 'utf8');
+        assert.ok(/export function setAppForeground/.test(fg32) && /export function isAppForeground/.test(fg32),
+            'app-foreground.ts must export setAppForeground/isAppForeground');
+        assert.ok(!/^\s*import /m.test(fg32),
+            'app-foreground.ts must stay import-free (that is the whole point of the split)');
+        assert.ok(/isAppForeground\(\)/.test(tn32) && !/let appForeground/.test(tn32),
+            'task-notify.ts must read the shared foreground flag via isAppForeground()');
         // 插件结构 + 权限
         const plug32 = path.join(__dirname, '..', 'uni_modules', 'gwork-notify', 'utssdk');
         const am32 = fs.readFileSync(path.join(plug32, 'app-android', 'AndroidManifest.xml'), 'utf8');
@@ -4246,8 +4790,44 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(verifyThen, 'the verify success callback must exist');
         const emits = (verifyThen[1].match(/emit\('verified', ticket\)/g) || []).length;
         assert.equal(emits, 1, 'a verified challenge must emit the ticket exactly once (saw ' + emits + ')');
-        assert.ok(/failed\.value = true\s+settled = false\s+offsetX\.value = 0\s+load\(\)/.test(captcha),
-            'a failed verify (challenge consumed) must reload a fresh challenge');
+        /* 【codereview 三轮·口径更新】失败换图从「同步 load()」改为「红条先亮
+           FAIL_FLASH_MS 再延迟 load()」：同步 load() 的 working=true 与 failed=true
+           同 tick 落地，渲染层只见最终快照，「验证中」遮罩立刻盖住红条，
+           失败提示实际不可见。锁语义：失败路径必须先置 failed/settled/offsetX 复位，
+           再经可作废定时器延迟 load()，且延迟链必须挂 loadRound 轮次守卫；
+           定时器必须在关闭分支与 load() 入口、onUnmounted 三处作废。 */
+        assert.ok(/failed\.value = true\s+settled = false\s+offsetX\.value = 0/.test(captcha)
+            && /cancelFailFlash\(\)\s+failFlashTimer = setTimeout\(\(\): void => \{[\s\S]*?if \(round !== loadRound\) return\s+load\(\)\s+\}, FAIL_FLASH_MS\)/.test(captcha),
+            'a failed verify must flash the red bar (FAIL_FLASH_MS) before reloading a fresh challenge — a synchronous load() lands working=true in the same tick and the veil hides the red bar; the delayed reload must be guarded by the load round');
+        assert.ok(/function cancelFailFlash\(\): void \{/.test(captcha) && /clearTimeout\(failFlashTimer\)/.test(captcha),
+            'the fail-flash timer must be cancellable');
+        const closeBranch = /if \(!shown\) \{([\s\S]*?)\n\t\t\}/.exec(captcha);
+        assert.ok(closeBranch && /cancelFailFlash\(\)/.test(closeBranch[1]) && /cancelMeasure\(\)/.test(closeBranch[1]),
+            'closing the dialog must cancel both the measure retry chain and the fail-flash delayed reload');
+        const captchaLoadBody = /function load\(\): void \{([\s\S]*?)\n\t\}/.exec(captcha);
+        assert.ok(captchaLoadBody && /cancelFailFlash\(\)/.test(captchaLoadBody[1]),
+            'load() must cancel a pending fail-flash chain (换一张 must not be followed by a late delayed load)');
+        assert.ok(/onUnmounted\(\(\): void => \{[\s\S]{0,300}cancelFailFlash\(\)/.test(captcha),
+            'the fail-flash timer must be cleared on unmount');
+        /* 【回归锁·等比轨道】背景图曾以 scaleToFill 拉伸到固定 205px 高的轨道，
+           而切片只按宽比 scale 定位 —— scaleX≠scaleY 使背景被非等比拉伸，
+           切片越靠下垂直错位越大（「有时上下对不上」的根因）。锁死：
+           ①轨道高必须内联按原图比例跟随实测宽（trackHeight = w × chH/chW）；
+           ②CSS 里不得再出现固定死的轨道高度；③背景图必须 aspectFill；
+           ④主图 @load 用真实图片尺寸再校正一次轨道高（声明几何≠真实图片比例时
+           aspectFill 会静默裁剪，切片就会与画面错位）。 */
+        assert.ok(/:style="'height:' \+ trackHeight\.toString\(\) \+ 'px'"/.test(captcha),
+            'the track height must be bound inline from trackHeight (measured width × image ratio)');
+        assert.ok(/trackHeight\.value = w \* chHeight\.value \/ chWidth\.value/.test(captcha),
+            'measure() must derive trackHeight from the measured width and the challenge ratio so scaleX==scaleY');
+        assert.ok(/mode="aspectFill"/.test(captcha),
+            'the master image must render with aspectFill (scaleToFill stretches it when the track ratio mismatches)');
+        assert.ok(/\.captcha__track \{[\s\S]*?\}/.test(captcha) && !/\.captcha__track \{[^}]*height:\s*\d+px/.test(captcha),
+            'the track CSS must not carry a fixed height — a fixed height breaks scaleX==scaleY and reintroduces the vertical misalignment');
+        const masterLoad = /function onMasterLoad\(e: UniImageLoadEvent\): void \{([\s\S]*?)\n\t\}/.exec(captcha);
+        assert.ok(masterLoad && /if \(!measured\) measure\(\)/.test(masterLoad[1])
+            && /trackHeight\.value = tw \* ih \/ iw/.test(masterLoad[1]),
+            'onMasterLoad must still re-measure the track and correct trackHeight with the real image size (declared ch.width/height may not match the actual image)');
         assert.ok(/const payload: Record<string, any> = \{\}/.test(auth) && !/gworkRequest\.post<ApiBody>\('\/api\/captcha\/slider\/verify', \{/.test(auth),
             'captcha verify body must be a typed Record (nested object literal breaks uni.request under UTS)');
         for (const f of langFiles) {
@@ -4552,6 +5132,1393 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
 
         console.log('PASS  paged-lazy-load(mobile+kernel): kernel sessions take limit/offset (un-paged stays full for desktop); refresh fetches only global + expanded workspaces; expand triggers first page, load-more appends (global area included); floating icon chip, not a row; skeletons fire on cold start and never re-flash; legacy kernel cannot spin load-more; concurrent refresh cannot wipe paged rows; failed workspace load is retryable; 12-lang copy');
     }
+    /* ── 42. 切设备必须主动建链（否则链路永远起不来）── */
+    {
+        const dev42 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useDevices.ts'), 'utf8');
+        const body42 = dev42.slice(dev42.indexOf('export function selectDevice'), dev42.indexOf('/** 后台通知设备离线'));
+        assert.ok(/disconnect\(\)/.test(body42), 'selectDevice must disconnect the old link first');
+        assert.ok(/setLinkTarget\(deviceId\)/.test(body42), 'selectDevice must sync the intent target');
+        /* disconnect() 置 manualClose 并断链；只切状态不建链的话，
+           新的中继连接要等用户下次发消息才被建立 —— 真机表现为
+           「切设备后链路永远不恢复」。必须在这里主动 connect 一次。 */
+        assert.ok(/connect\(deviceId\)/.test(body42),
+            'selectDevice must actively connect the new device (otherwise the relay link never comes back until the next send)');
+        assert.ok(/gworkSignedIn\(\)\.value/.test(body42), 'the active connect must be gated on signed-in state');
+        assert.ok(/import \{[^}]*\bconnect\b[^}]*\} from '@\/utils\/gwork-link\.ts'/.test(dev42),
+            'useDevices must import connect from gwork-link');
+        console.log('PASS  device-switch-relink(mobile): selectDevice disconnects, syncs intent target and actively connects the new device so the relay link is ready right after the switch (not only on the next send)');
+    }
+    /* ── 44. 后台/长跑运行中信息不再加载（2026-12-11 用户报障）三条链路活性防线 ──
+     *  ① 链路层：看门狗判死 / 请求超时必须【拆链自愈】（只 close 半开连接不回调 onClose
+     *     ⇒ 链路永久停在 ready-but-dead，后续请求全写进死 socket）；
+     *  ② 回前台：必须主动复验链路 + 主动补帧（后台期间 JS 定时器被冻结，socket 死了
+     *     也没有任何回调，会话层补帧原本只挂在链路 resumed 事件上）；
+     *  ③ 会话层：补帧成功【不得】撤掉仍在运行会话的运行看门狗（旧实现 resumeRunning
+     *     走 cancelResumeRetry 连看门狗一起撤且永不重武装 ⇒ 之后 live 帧一漏收就彻底失聪，
+     *     正是「不切后台、跑久了也不加载，只有顶部计时在跳」的真因）。
+     *  行为级证明在 build/sim-link-liveness.cjs（S1-S6）与 build/sim-mobile-runtime.cjs
+     *  （S33/S33b/S34）；这里锁源码结构，防止有人把三条防线之一改回去。 */
+    {
+        const link44 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-link.ts'), 'utf8');
+        const conv44 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const fg44 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'app-foreground.ts'), 'utf8');
+
+        // ① 死链必须裁决
+        assert.ok(/function dropDeadLink\(reason: string\): void \{/.test(link44), 'gwork-link must have a dropDeadLink() that tears the socket down and self-heals');
+        /* 【2026-12-12 code review 修复】看门狗判据从「墙钟时间差」改成「连续零入站计数」。
+         * 旧判据 `Date.now() - lastInboundAt > IDLE_DEAD_MS` 在后台冻结 JS 定时器时会把
+         * 「后台时长」当成「静默时长」，回前台必然误杀健康链路。计数天然冻结安全。 */
+        const link44Code = link44.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        assert.ok(/pingMisses \+= 1[\s\S]{0,400}?pingMisses > PING_MISS_LIMIT[\s\S]{0,300}?dropDeadLink\(/.test(link44),
+            'the liveness watchdog must count consecutive missed heartbeats (wall-clock deltas misread background time as link silence) and route a dead link through dropDeadLink');
+        assert.ok(!/Date\.now\(\) - lastInboundAt > IDLE_DEAD_MS/.test(link44Code),
+            'the watchdog must NOT judge liveness by a wall-clock delta since the last inbound: a frozen background timer makes it equal the background duration and kills healthy links');
+        assert.ok(!/Date\.now\(\) - lastInboundAt <= HEARTBEAT_MS/.test(link44Code) && /probeLinkThenJudge\(t\('link\.disconnected'\)\)/.test(link44),
+            'reviveLink must probe actively; judging by time-since-last-inbound kills a healthy link for anyone who stayed in the background longer than one heartbeat');
+        assert.ok(/inboundSeq \+= 1/.test(link44) && /pingMisses = 0/.test(link44),
+            'every inbound must reset the miss counter and advance the inbound counter (the probe window compares counters, not millisecond timestamps)');
+        /* 请求超时仍必须裁决链路，但【慢请求 ≠ 死链路】：同连接还有别的在途请求 ⇒ 链路是通的，
+         * 只 reject 这一个，绝不拆链（否则会连带 reject 正常在途请求并触发离线提示闪动）。 */
+        assert.ok(/if \(!hasOtherInflight\(owner\)\) probeLinkThenJudge\(/.test(link44),
+            'a request timeout must adjudicate the link ONLY when no other request is in flight (a slow request is not a dead link)');
+        assert.ok(/function hasOtherInflight\(owner: UniSocketTask\): boolean \{/.test(link44),
+            'the timeout path needs an in-flight check so a slow kernel response cannot tear down a healthy link');
+        /* 探活必须是事件驱动的窗口，绝不能靠时间差 */
+        assert.ok(/function probeLinkThenJudge\(reason: string, onAlive\?: \(\) => void\): void \{[\s\S]{0,900}?inboundSeq > watermark[\s\S]{0,400}?dropDeadLink\(reason\)/.test(link44),
+            'the probe must send a ping and judge by whether ANY inbound arrived during the window (counter-based), tearing down only on zero inbound');
+        assert.ok(/if \(gen !== reviveGen \|\| socket !== target\) return/.test(link44),
+            'a probe window must be invalidated if the connection changed hands (it must never tear down the NEW connection)');
+        assert.ok(/export function reviveLink\(\): void \{/.test(link44), 'gwork-link must export reviveLink() for the foreground re-check');
+        // ② 回前台
+        assert.ok(/export function onAppForeground\(handler: \(\) => void\)/.test(fg44) && /foregroundHandlers\.forEach\(/.test(fg44),
+            'app-foreground must offer a zero-dependency foreground subscription that fires on the background→foreground transition');
+        assert.ok(/if \(next && !was\) \{/.test(fg44), 'the subscription must only fire on background→foreground (cold-start onAppShow must not re-run it)');
+        assert.ok(/onAppForeground\(\(\): void => \{[\s\S]{0,400}?reviveLink\(\)[\s\S]{0,400}?resumeRunning\(\)/.test(conv44),
+            'useConversations must, on foreground, both revive the link and catch up running sessions (catch-up must not depend on a link-resumed event)');
+        assert.ok(/onAppForeground\(\(\): void => \{[\s\S]{0,600}?armRunWatchdog\(id\)[\s\S]{0,600}?armIdleProbe\(\)/.test(conv44),
+            'useConversations must re-arm the run watchdogs and the idle probe on foreground (frozen timers may be dropped by the OS)');
+        // ③ 补帧成功不得撤看门狗
+        assert.ok(/function clearResumeRetryOnly\(id: string\): void \{/.test(conv44) && /function afterCatchUpOk\(id: string\): void \{/.test(conv44),
+            'catch-up success must have its own settlement that leaves the run watchdog alone');
+        assert.ok(/function afterCatchUpOk\(id: string\): void \{[\s\S]{0,300}?clearResumeRetryOnly\(id\)[\s\S]{0,300}?armRunWatchdog\(id\)/.test(conv44),
+            'afterCatchUpOk must clear the retry backoff AND guarantee the run watchdog is armed while the session is still running');
+        const resumeBody44 = conv44.slice(conv44.indexOf('function resumeRunning(): void {'), conv44.indexOf('/* ---------------- 运行态看门狗'));
+        assert.ok(/if \(ok\) afterCatchUpOk\(id\)/.test(resumeBody44),
+            'resumeRunning must settle a successful catch-up via afterCatchUpOk');
+        assert.ok(!/cancelResumeRetry\(id\)/.test(resumeBody44),
+            'resumeRunning must NOT call cancelResumeRetry: it tears the run watchdog down and never re-arms it, so any later live-frame loss is terminal');
+        const retryBody44 = conv44.slice(conv44.indexOf('function scheduleResumeRetry(id: string): void {'), conv44.indexOf('function resumeRunning(): void {'));
+        assert.ok(/if \(ok\) \{[\s\S]{0,200}?afterCatchUpOk\(id\)/.test(retryBody44) && !/cancelResumeRetry\(id\)/.test(retryBody44),
+            'the backoff-retry success path must also keep the run watchdog armed');
+
+        console.log('PASS  long-run-liveness(mobile): dead links are adjudicated (watchdog + request timeout → dropDeadLink), foreground re-checks the link and catches up, and a successful catch-up never disarms the run watchdog of a still-running session');
+    }
+    /* ── 43. 模型弹层：渠道分组必须与桌面同口径（按渠道归并，不按相邻分段），
+     *     且渠道商 / 模型两级的图标与层级必须可区分、模型行够大好点 ── */
+    {
+        const sheet43 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-model-sheet', 'app-model-sheet.uvue'), 'utf8');
+        const tpl43 = sheet43.slice(0, sheet43.indexOf('</template>'));
+
+        /* UTS → 可执行 JS：用 typescript.transpileModule 真实转译（只去类型，逻辑一字不改），
+         * 不用正则剥类型——正则漏一个注解整段就 eval 不出来，等于把哨兵变成摆设。 */
+        const ts43 = require('typescript');
+        const transpile43 = (needle) => {
+            const block = extractBlockFrom(sheet43, needle);
+            const out = ts43.transpileModule(block, {
+                compilerOptions: { target: ts43.ScriptTarget.ES2020 }
+            }).outputText;
+            assert.ok(out.length > 0 && !/:\s*(?:string|number|boolean)\b/.test(out.split('\n')[0]),
+                'transpiling ' + needle + ' produced no usable JS — check the extracted block');
+            return out;
+        };
+        const computed43 = (fn) => ({ value: fn() });
+        const providerIdOf = new Function(transpile43('function providerIdOf(') + '\nreturn providerIdOf;')();
+        const findCurrentEntry = new Function(transpile43('function findCurrentEntry(') + '\nreturn findCurrentEntry;')();
+        const allGroupsOf = new Function('computed', 'modelList', 'providerIdOf', 'providerNameOf', 'collapsedGroups', 'currentModel', 'findCurrentEntry',
+            transpile43('const allGroups') + '\nreturn allGroups;');
+        const visibleGroupsOf = new Function('computed', 'allGroups', 'search',
+            transpile43('const visibleGroups') + '\nreturn visibleGroups;');
+        const emptyTextOf = new Function('computed', 'search', 't',
+            transpile43('const emptyText') + '\nreturn emptyText;');
+
+        const mk43 = (provider, model, providerId) => ({
+            name: provider + '-' + model, model, desc: '', provider,
+            providerId: providerId == null ? '' : providerId, standard: '', thinkingLevels: [], hasThinkingLevels: false
+        });
+        const run43 = (models, opts) => {
+            const o = opts || {};
+            const names = {};
+            models.forEach((m) => { if (m.provider && !names[providerIdOf(m)]) names[providerIdOf(m)] = m.provider; });
+            const allGroups = allGroupsOf(computed43, { value: models }, providerIdOf,
+                (id) => (id === '__other__' ? '其他' : (names[id] || id)),
+                { value: o.collapsed || {} }, { value: o.current || '' }, findCurrentEntry);
+            const visibleGroups = visibleGroupsOf(computed43, { value: allGroups.value }, { value: o.query || '' });
+            return { groups: allGroups.value, visible: visibleGroups.value };
+        };
+
+        /* a) 同渠道被其它渠道隔开 → 只出一个标题、计数合并、组内保持接口顺序（桌面 toSegments 同款） */
+        const r43a = run43([mk43('Aionly', 'm1'), mk43('Aionly', 'm2'), mk43('Gourd', 'g1'),
+            mk43('Aionly', 'm3'), mk43('Aionly', 'm4'), mk43('Aionly', 'm5'), mk43('Aionly', 'm6')]);
+        assert.deepEqual(r43a.groups.map((g) => [g.name, g.count]), [['Aionly', 6], ['Gourd', 1]],
+            'the same provider split by another provider must merge into ONE group with the total count (PC parity)');
+        assert.deepEqual(r43a.groups[0].models.map((m) => m.model), ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'],
+            'merged group must keep the interface order');
+        assert.equal(new Set(r43a.groups.map((g) => g.key)).size, r43a.groups.length,
+            'group keys must be unique (key === provider id)');
+
+        /* b) 组的位置 = 渠道首次出现处 */
+        const r43b = run43([mk43('A', 'a1'), mk43('B', 'b1'), mk43('C', 'c1'), mk43('A', 'a2'), mk43('B', 'b2')]);
+        assert.deepEqual(r43b.groups.map((g) => [g.name, g.count]), [['A', 2], ['B', 2], ['C', 1]]);
+
+        /* c) providerId 优先：同 id 不同展示名归一组（标题取首次出现），同展示名不同 id 必须是两组 */
+        const r43c = run43([mk43('OldName', 'x1', '7'), mk43('Other', 'y1', '9'), mk43('NewName', 'x2', '7')]);
+        assert.deepEqual(r43c.groups.map((g) => [g.name, g.count]), [['OldName', 2], ['Other', 1]]);
+        const r43c2 = run43([mk43('Same', 'p1', '1'), mk43('Same', 'p2', '2')]);
+        assert.equal(r43c2.groups.length, 2, 'same display name with different providerId must stay two groups');
+
+        /* d) 空 provider 归「其他」 */
+        const r43d = run43([mk43('', 'z1'), mk43('', 'z2')]);
+        assert.deepEqual(r43d.groups.map((g) => [g.name, g.count]), [['其他', 2]]);
+
+        /* e) 折叠默认策略：≥3 家渠道时只展开当前模型所在渠道；用户记忆值优先 */
+        const three43 = [mk43('A', 'a1'), mk43('B', 'b1'), mk43('C', 'c1')];
+        const r43e = run43(three43, { current: 'B-b1' });
+        assert.deepEqual(r43e.groups.map((g) => g.collapsed), [true, false, true],
+            'with >=3 providers only the group holding the current model stays expanded');
+        const r43e2 = run43(three43.slice(0, 2), { current: 'A-a1' });
+        assert.deepEqual(r43e2.groups.map((g) => g.collapsed), [false, false],
+            'with <3 providers everything stays expanded');
+        const r43e3 = run43(three43, { current: 'B-b1', collapsed: { A: false, B: true } });
+        assert.deepEqual(r43e3.groups.map((g) => g.collapsed), [false, true, true],
+            'an explicit user toggle must win over the default policy');
+
+        /* f) 搜索：同渠道不拆组、命中组一律展开 */
+        const r43f = run43([mk43('Aionly', 'old-1'), mk43('Aionly', 'old-2'), mk43('Gourd', 'g-1'),
+            mk43('Aionly', 'new-1'), mk43('Aionly', 'new-2')], { current: 'Gourd-g-1', query: 'new-' });
+        assert.deepEqual(r43f.visible.map((g) => [g.name, g.count, g.collapsed]), [['Aionly', 2, false]],
+            'searching must not split a provider into two groups and must expand every hit group');
+        const r43g = run43([mk43('Aionly', 'm1'), mk43('Gourd', 'g1')], { query: 'aionly' });
+        assert.deepEqual(r43g.visible.map((g) => [g.name, g.count]), [['Aionly', 1]],
+            'a provider-name hit must keep the whole group');
+        /* 命中组「必须展开」只能用 ≥3 家渠道的用例锁：2 家时默认策略本就全展开，
+         * 即使搜索不再强制展开也测不出来（变异测试实测漏抓）。 */
+        const r43h = run43([mk43('A', 'a1'), mk43('B', 'b1'), mk43('C', 'c1')], { current: 'B-b1', query: 'a1' });
+        assert.deepEqual(r43h.visible.map((g) => [g.name, g.collapsed]), [['A', false]],
+            'a hit group must be expanded during search even though the default policy would collapse it');
+        assert.equal(r43h.groups.find((g) => g.name === 'A').collapsed, true,
+            'the underlying group must still be collapsed (search must not overwrite the persisted state)');
+
+        /* g) UI 层级：渠道商用实底徽标图标，模型行不再挂同款图标；行高/字号够大可点 */
+        assert.ok(!/<rice-icon name="app"/.test(tpl43),
+            'the ambiguous "app" icon must be gone — provider headers and model rows used the same glyph');
+        const badge43 = /class="app-model__group-badge"[\s\S]{0,600}?name="app-fill"\s+size="15px"\s+color="([^"]+)"/.exec(tpl43);
+        assert.ok(badge43 != null,
+            'the provider header must own a filled badge icon (provider vs model must be distinguishable at a glance)');
+        /* 【code review P0】徽标图标压在 --color-primary 实底上：主色随主题反转
+           （亮 #18181b / 暗 #e4e4e7），而 --color-on-solid 恒为 #fff —— 暗色下白图标压近白底，
+           对比度 1.16:1 等于看不见。必须用 --color-text-inverse。 */
+        assert.equal(badge43[1], 'var(--color-text-inverse)',
+            'the badge glyph sits on a --color-primary fill, so it must use text-inverse (on-solid is always #fff → invisible in dark mode)');
+        assert.ok(/&__group-badge \{[\s\S]{0,300}?background-color:\s*var\(--color-primary\)/.test(sheet43),
+            'the badge fill is --color-primary — the contrast rule above depends on it');
+        assert.ok(/class="app-model__row-texts"[\s\S]{0,400}?app-model__row-name/.test(tpl43),
+            'model rows must render name (+desc) as text only, no provider-like icon');
+        assert.ok(/:tall="view === 'list'"/.test(tpl43), 'the model list must use the taller sheet so more rows are reachable');
+        const rowBlock43 = sheet43.match(/&__row \{[\s\S]*?\n\t\t\}/);
+        assert.ok(rowBlock43 != null && /min-height:\s*(?:4[89]|5\d)px/.test(rowBlock43[0]),
+            'a model row must be at least 48px tall (touch target)');
+        /* 【code review P1】模型行边框必须是 --color-border：--color-border-light 在亮色下与
+           --color-bg-card 同为 #f4f4f5、暗色下同为 #27272a，边框与卡片底同色 = 1px 白画。 */
+        const rowDecl43 = /&__row \{([\s\S]*?)\n\t\t\}/.exec(sheet43)[1].replace(/\/\*[\s\S]*?\*\//g, '');
+        assert.ok(/border-color:\s*var\(--color-border\)/.test(rowDecl43),
+            'the model row border must use --color-border (border-light == bg-card in both themes, so the outline is invisible)');
+        assert.ok(!/border-color:\s*var\(--color-border-light\)/.test(rowDecl43),
+            'the model row border must not fall back to --color-border-light');
+        /* 【code review P1】列表 key 必须是 item.name（settings.models 的 key，全局唯一）：
+           用裸 model id 时，两个渠道卖同一个模型会造成 key 重复、列表复用错节点。 */
+        assert.ok(/v-for="item in group\.models"\s+:key="item\.name"/.test(tpl43),
+            'model rows must be keyed by item.name (the bare model id is not unique across providers)');
+        /* 字号断言必须锚定在【&__row-name 自己的块内】：跨块 [\s\S]*? 会一路匹配到别处的 14px，
+         * 把 13.5px 的回退漏过去（变异测试实测漏抓）。 */
+        const rowName43 = /&__row-name \{([^}]*)\}/.exec(sheet43);
+        assert.ok(rowName43 != null, 'the model row name style block must exist');
+        const rowNameSize43 = /font-size:\s*(\d+(?:\.\d+)?)px/.exec(rowName43[1]);
+        assert.ok(rowNameSize43 != null && parseFloat(rowNameSize43[1]) >= 14,
+            'model names must be rendered at >=14px (the old 13.5px was too small to pick from)');
+        const groupName43 = /&__group-name \{([^}]*)\}/.exec(sheet43);
+        assert.ok(groupName43 != null && /font-weight:\s*700/.test(groupName43[1]) && /&__group-badge \{/.test(sheet43),
+            'provider headers must stay visually heavier than model rows (bold title + filled badge)');
+        const headBlock43 = /&__group-head \{([^}]*)\}/.exec(sheet43);
+        assert.ok(headBlock43 != null && /min-height:\s*(?:4[4-9]|5\d)px/.test(headBlock43[1]),
+            'the provider header must also be a full-size touch target (tap to expand/collapse)');
+
+        /* h) 【code review P1】选中态唯一：name 精确命中优先，全清单无 name 命中才退回裸 model。
+              改前「name 或 model 任一命中都算选中」，A 渠道的 name="A-gpt-4o" 与 B 渠道的
+              裸 model="gpt-4o" 会同时打勾，当前渠道也按先命中的那条算。 */
+        const dup43 = [
+            { name: 'A-gpt-4o', model: 'gpt-4o', desc: '', provider: 'A', providerId: '1', standard: '', thinkingLevels: [], hasThinkingLevels: false },
+            { name: 'B-gpt-4o', model: 'gpt-4o', desc: '', provider: 'B', providerId: '2', standard: '', thinkingLevels: [], hasThinkingLevels: false },
+            { name: 'C-solo', model: 'solo', desc: '', provider: 'C', providerId: '3', standard: '', thinkingLevels: [], hasThinkingLevels: false }
+        ];
+        const entryByName43 = findCurrentEntry(dup43, 'B-gpt-4o');
+        assert.equal(entryByName43.name, 'B-gpt-4o',
+            'an exact name hit must win over a bare-model hit on a different provider (only one row may be checked)');
+        const entryBare43 = findCurrentEntry(dup43, 'solo');
+        assert.equal(entryBare43.name, 'C-solo', 'a bare model id must still resolve when no name matches');
+        assert.equal(findCurrentEntry(dup43, 'nope'), undefined, 'an unknown current value must resolve to nothing');
+        assert.equal(findCurrentEntry(dup43, ''), undefined, 'an empty current value must resolve to nothing');
+        /* 当前渠道（默认展开哪一组）必须与打勾的行是同一个：name 命中 B 时展开的必须是 B 组。 */
+        const r43i = run43(dup43, { current: 'B-gpt-4o' });
+        assert.deepEqual(r43i.groups.map((g) => [g.name, g.collapsed]), [['A', true], ['B', false], ['C', true]],
+            'the auto-expanded group must be the one holding the name-matched current model');
+        /* 打勾判定本身（模板用的是 isCurrent）也必须唯一：早前它是 name||model 双命中，
+           上面 findCurrentEntry 的用例锁不住它——必须直接跑 isCurrent。
+           isCurrent 读的是 currentEntry.value，所以这里要包成 ref 再传。 */
+        const currentEntryOf = new Function('computed', 'modelList', 'currentModel', 'findCurrentEntry',
+            transpile43('const currentEntry') + '\nreturn currentEntry;');
+        const isCurrent43 = new Function('currentEntry', transpile43('function isCurrent(') + '\nreturn isCurrent;');
+        const check43 = (current) => {
+            const entryRef = currentEntryOf(computed43, { value: dup43 }, { value: current }, findCurrentEntry);
+            const fn = isCurrent43(entryRef);
+            return dup43.map((m) => fn(m));
+        };
+        assert.deepEqual(check43('B-gpt-4o'), [false, true, false],
+            'exactly one row may be checked when two providers share the same bare model id');
+        assert.deepEqual(check43('nope'), [false, false, false],
+            'nothing may be checked when the current model is not in the list');
+        assert.deepEqual(check43(''), [false, false, false],
+            'nothing may be checked when the current model is empty');
+
+        /* i) 【code review P1】空态文案必须区分「列表为空」与「搜索无命中」
+              （桌面 app-history.js:5757-5759 同款）。 */
+        const t43 = (k) => k;
+        const emptyOf = (q) => emptyTextOf(computed43, { value: q }, t43).value;
+        assert.equal(emptyOf(''), 'model.empty', 'an empty list must show model.empty');
+        assert.equal(emptyOf('   '), 'model.empty', 'a whitespace-only query is not a search');
+        assert.equal(emptyOf('zzz'), 'model.searchEmpty', 'a search with no hits must show model.searchEmpty, not "connect a device"');
+        assert.ok(/v-if="visibleGroups\.length === 0"[\s\S]{0,400}?\{\{ emptyText \}\}/.test(tpl43),
+            'the empty state must render the computed emptyText');
+        for (const f43 of ['zh-Hans.json', 'zh-Hant.json', 'en.json', 'ja.json', 'de.json', 'el.json', 'es.json', 'fr.json', 'pt.json', 'ro.json', 'ru.json', 'vi.json']) {
+            const pack43 = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', f43), 'utf8'));
+            assert.ok(typeof pack43['model.searchEmpty'] === 'string' && pack43['model.searchEmpty'].length > 0,
+                'model.searchEmpty must exist in ' + f43);
+        }
+
+        /* j) 【code review P2】搜索分词对齐桌面 parseQuery（按任意空白切分）：连续空格 / 制表符 /
+              全角空格都算分隔。改前只 split(' ')，「gpt   4o」会切出空串、整段当一个词搜不到。 */
+        const r43j = run43([mk43('A', 'gpt-4o'), mk43('A', 'claude-3')], { query: 'gpt   4o' });
+        assert.deepEqual(r43j.visible.map((g) => [g.name, g.count]), [['A', 1]],
+            'consecutive spaces must collapse into one separator (PC parseQuery parity)');
+        const r43k = run43([mk43('A', 'gpt-4o')], { query: '  a  gpt\t4o ' });
+        assert.deepEqual(r43k.visible.map((g) => [g.name, g.count]), [['A', 1]],
+            'tabs / leading / trailing whitespace must be treated as separators, terms still AND-matched');
+
+        console.log('PASS  model-sheet-parity(mobile): providers merge by providerId like PC toSegments (one title, merged count, first-seen position, interface order), default/memorized collapse, search never splits a group; provider badge vs icon-less 48px+ model rows; review fixes: badge glyph legible in dark mode, visible row border, unique row keys, single current entry, search-vs-empty copy, whitespace tokenizing');
+    }
+
+    /* ── 45. 2026-12-13 用户报障三连：空侧栏不显示「对话」分组 / 搜索框外围灰底 / 键盘遮挡列表 ── */
+    {
+        /* a) 侧栏「对话」分组：没有会话时不显示标题（也不显示空列表），有才显示。
+              判据必须同时放行「首屏加载中」——冷启动恰好是「列表空 + loading」，
+              只判「有会话」会让骨架屏永远等不到挂载点。 */
+        const drawer45 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-conv-drawer', 'app-conv-drawer.uvue'), 'utf8');
+        const code45 = drawer45.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        assert.ok(/const tasksGroupVisible: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{/.test(code45),
+            'the conversation group must have a dedicated visibility computed');
+        assert.ok(/<view v-if="tasksGroupVisible" class="app-drawer__group" @click="onTasksToggle">/.test(code45),
+            'the conversation group header must be gated on tasksGroupVisible');
+        assert.ok(/<view v-if="tasksGroupVisible && !tasksCollapsed" class="app-drawer__sect"/.test(code45),
+            'the conversation section must be gated on tasksGroupVisible (never render an empty list)');
+        assert.ok(!/<view class="app-drawer__group" @click="onTasksToggle">/.test(code45),
+            'the conversation group header must not be rendered unconditionally');
+        // 可执行断言：把真实的 computed 体抽出来跑真值表
+        const visBlock = extractBlockFrom(code45, 'const tasksGroupVisible: ComputedRef<boolean>');
+        const visJs = visBlock
+            .replace(/const tasksGroupVisible: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{/, '')
+            .replace(/\}\s*$/, '');
+        const visibleOf = (loading, count) => new Function('tasksLoading', 'defaultConversations',
+            visJs + '; return tasksGroupVisible.value;')({ value: loading }, { value: new Array(count).fill({}) });
+        assert.equal(visibleOf(false, 0), false, 'no conversations and no loading: the group must be hidden');
+        assert.equal(visibleOf(true, 0), true, 'cold start (empty + loading): the group must stay for the skeleton');
+        assert.equal(visibleOf(false, 3), true, 'with conversations: the group must show');
+        assert.equal(visibleOf(true, 3), true, 'refreshing with rows already shown: the group must stay');
+
+        /* b) 技能/连接器搜索：不得再用 rice-search（其根节点带 --rice-search-background，
+              暗色下比弹层底亮一档 → 用户报障「点击外部有底色」）；自绘容器必须显式透明。 */
+        const plus45 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
+        const plusCode45 = plus45.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        assert.ok(!/<rice-search\b/.test(plusCode45),
+            'the plus sheet must not use rice-search (its root paints --rice-search-background, a grey slab in dark mode)');
+        assert.ok((plusCode45.match(/class="app-plus__search"/g) || []).length === 2,
+            'both the skills and connectors views must render the in-house search bar');
+        const searchCss = plusCode45.slice(plusCode45.indexOf('&__search {'));
+        assert.ok(/background-color:\s*transparent;/.test(searchCss.slice(0, searchCss.indexOf('&__search-bar'))),
+            'the search container must be explicitly transparent (no slab behind the pill)');
+        assert.ok(/&__search-bar \{[\s\S]{0,240}?background-color:\s*var\(--color-bg-card\);/.test(searchCss),
+            'only the pill itself may carry a background');
+
+        /* c) 键盘不得遮挡列表：搜索输入框关掉系统整页顶起，高度上报给 app-sheet 抬升。
+              且必须带 composer 同款「视口已压缩则不抬」双抬防护。 */
+        assert.ok((plusCode45.match(/:adjust-position="false"/g) || []).length === 2,
+            'both search inputs must disable the system whole-page push');
+        assert.ok(/@keyboardheightchange="onSearchKeyboard"/.test(plusCode45) && /@focus="onSearchFocus"/.test(plusCode45)
+            && /@blur="onSearchBlur"/.test(plusCode45),
+            'the search inputs must report focus / blur / keyboard height');
+        assert.ok(/:keyboard-height="keyboardHeight"/.test(plusCode45),
+            'the plus sheet must hand the measured keyboard height to app-sheet');
+        assert.ok(/if \(!searchInputFocused && h > 0\) return/.test(plusCode45),
+            'a late non-zero frame after blur must be dropped (same discipline as app-composer)');
+        assert.ok(/focusWindowHeight - now > Math\.max\(40, h \/ 2\)/.test(plusCode45),
+            'the viewport-compressed (adjustResize) device must not be lifted twice');
+        assert.ok(/searchInputFocused = false[\s\S]{0,120}?keyboardHeight\.value = 0/.test(plusCode45),
+            'resetSearch must clear the lift (a v-if unmount is not guaranteed to fire blur)');
+        // 点放大镜收起搜索栏（onSearch 的两个分支）同样必须清抬升：输入框被 v-if 摘掉不一定发 blur
+        const onSearch45 = extractBlockFrom(plusCode45, 'function onSearch(');
+        assert.equal((onSearch45.match(/keyboardHeight\.value = 0/g) || []).length, 2,
+            'toggling the search bar off must clear the lift in both the skills and connectors branch');
+        // 声明顺序：resetSearch 在 watch / openView / onBack 里被调用，早于声明读到 const 即未初始化访问
+        assert.ok(plusCode45.indexOf('const keyboardHeight: Ref<number>') < plusCode45.indexOf('function resetSearch('),
+            'keyboardHeight must be declared before resetSearch (TDZ: resetSearch is called from watch/openView/onBack)');
+
+        const sheet45 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-sheet', 'app-sheet.uvue'), 'utf8');
+        const sheetCode45 = sheet45.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        /* 【2026-12-13 用户报障「点输入框弹出输入法后下面留一大空」】键盘弹起时弹层贴在
+           键盘顶边，底部安全区已不存在——rice-popup 的 safeAreaInsetBottom 内边距必须撤掉，
+           否则弹层内容与键盘之间多出一条 20~34px 的同宽空白带。 */
+        assert.ok(/:safe-area-inset-bottom="kbd == 0"/.test(sheet45),
+            'app-sheet must disable the rice-popup bottom safe-area while the keyboard is up (blank strip above the keyboard)');
+        /* 【2026-12-13 用户报障「模型弹层标题顶着面板顶边」】hideGrabber 的弹层没有把手行，
+           标题行必须有顶部留白（14px，与 margin-bottom 对称）。 */
+        assert.ok(/&__head \{[\s\S]{0,600}?padding-top:\s*14px/.test(sheet45),
+            'the sheet title row must keep a 14px top breathing room (grabber-less sheets left the title glued to the panel top edge)');
+        assert.ok(/keyboardHeight\?: number/.test(sheetCode45) && /keyboardHeight: 0/.test(sheetCode45),
+            'app-sheet must accept an optional keyboard height defaulting to 0 (old behaviour unchanged)');
+        assert.ok(/style\['margin-bottom'\] = kbdHeight\.toString\(\) \+ 'px'/.test(sheetCode45),
+            'the sheet must be lifted above the keyboard');
+        assert.ok(/Math\.round\(windowH \* shellRatio\) - kbdHeight/.test(sheetCode45),
+            'the sheet height cap must shrink by the keyboard height so the list stays fully visible');
+        // 可执行断言：把 shellStyleOf 这段【真实实现】抽出来跑真值表
+        const shellBlock = extractBlockFrom(sheetCode45, 'function shellStyleOf(')
+            .replace(/function shellStyleOf\([^)]*\): UTSJSONObject \{/, 'function shellStyleOf(windowH, tall, kbdHeight, wide, windowW) {')
+            .replace(/const shellRatio: number =/, 'const shellRatio =')
+            .replace(/const style: UTSJSONObject = \{\}/, 'const style = {}')
+            .replace(/const width: number =/, 'const width =')
+            // 【code review 修正 · 横屏溢出】实现新增了 avail/want/limit 三个带类型标注的局部变量，
+            // 不剥掉会让 new Function 直接语法错误（Missing initializer），必须同步抽取规则。
+            .replace(/const avail: number =/, 'const avail =')
+            .replace(/const want: number =/, 'const want =')
+            .replace(/const limit: number =/, 'const limit =');
+        const shellStyleOf = new Function('SHEET_MAX_WIDTH', shellBlock + '; return shellStyleOf;')(560);
+        const noKbd = shellStyleOf(2000, true, 0, false, 400);
+        assert.ok(noKbd['margin-bottom'] == null, 'no keyboard: the sheet must not be lifted at all');
+        assert.equal(noKbd['max-height'], '1840px', 'no keyboard: the height cap must be the plain 92% of the window');
+        const withKbd = shellStyleOf(2000, true, 700, false, 400);
+        assert.equal(withKbd['margin-bottom'], '700px', 'keyboard up: the sheet must sit right above the keyboard');
+        assert.equal(withKbd['max-height'], '1140px', 'keyboard up: the cap must shrink by the keyboard height');
+        const wideKbd = shellStyleOf(2000, true, 700, true, 1200);
+        assert.equal(wideKbd['width'], '560px', 'wide screen: the lifted sheet stays width-capped and centred');
+        assert.equal(wideKbd['margin-left'], '320px', 'wide screen: centring must survive the lift');
+
+        // 【code review 修正 · 横屏/矮屏顶部溢出】限高下限原先写死 Math.max(200, ...)：
+        // 横屏矮屏（窗高 420 + 键盘 300）可用高度只剩 120px，兜底值 200 反而大于可用高度，
+        // 叠加 margin-bottom 抬升 300 → 上边缘 = 420-300-200 = -80px，标题栏被顶出屏幕。
+        // 竖屏（可用 552px）不受影响，故只在横屏/分屏矮屏复现。
+        // 锁：任何机型下「弹层上边缘 = 窗高 - 抬升 - 限高」必须 >= 0。
+        for (const [label, windowH, kbdHeight] of [
+            ['landscape-short', 420, 300],
+            ['landscape', 420, 250],
+            ['split-short', 480, 280],
+            ['small-568', 568, 216],
+            ['iphone-se', 667, 260],
+            ['xiaomi-1080p', 892, 340]
+        ]) {
+            const s = shellStyleOf(windowH, true, kbdHeight, false, 400);
+            const limit = parseInt(s['max-height'], 10);
+            const top = windowH - kbdHeight - limit;
+            assert.ok(top >= 0,
+                'the sheet top must never be pushed off-screen (' + label + ': top=' + top + 'px, limit=' + limit + 'px)');
+            assert.ok(limit <= windowH - kbdHeight,
+                'the height cap must never exceed the height left above the keyboard (' + label + ': limit=' + limit + ' > avail=' + (windowH - kbdHeight) + ')');
+        }
+        // 面板（内层）同样不得用写死的 160 下限：可用高度只有 120 时面板也会溢出
+        assert.ok(/const avail: number = Math\.max\(0, windowHeight\.value - kbd\.value\)/.test(sheetCode45)
+            && /Math\.min\(Math\.max\(want, Math\.min\(160, avail\)\), avail\)/.test(sheetCode45),
+            'the inner panel height must be clamped to the available height too (a hard-coded 160 floor overflows on short landscape screens)');
+
+        console.log('PASS  drawer-empty-group + search-bar-bg + keyboard-lift(mobile): empty conversation group is hidden (skeleton still fires on cold start); plus sheet search is self-drawn with a transparent container (no rice-search grey slab in dark mode); search input disables the system page push and hands the measured keyboard height to app-sheet, which lifts and shrinks so the list is never covered (viewport-compressed devices are not lifted twice)');
+    }
+
+    /* ── 46. 模型弹层头部与搜索键盘（2026-12 用户报障三连）：
+     *     ① 顶部拖拽把手（那条无功能的横杠）必须可移除；
+     *     ② 标题/设置/关闭收进同一行，右上角悬浮 ✕ 撤掉（不许出现两个 ✕）；
+     *     ③ 搜索框不得再用 rice-input（内部 adjust-position=true 会整页顶起、键盘盖列表），
+     *        改自绘胶囊条 + 键盘高度上报 app-sheet 抬升，且带双抬防护与重开清零纪律。 ── */
+    {
+        const sheet46 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-sheet', 'app-sheet.uvue'), 'utf8');
+        // ① 把手可关：show-drag-bar 不再硬编码 true，由 hideGrabber 驱动
+        assert.ok(/:show-drag-bar="showGrabber"/.test(sheet46),
+            'the drag-bar (useless top grabber row) must be switchable via hideGrabber');
+        assert.ok(/hideGrabber\?: boolean/.test(sheet46) && /hideGrabber: false/.test(sheet46),
+            'app-sheet must expose hideGrabber defaulting to false (other sheets keep their grabber)');
+        // ② ✕ 入标题行：inlineClose 开启时渲染行内 ✕ 且关掉 rice-popup 的悬浮 ✕（两个并存 = 重复入口）
+        assert.ok(/:closeable="showCloseButton"/.test(sheet46),
+            'the floating rice-popup close button must be tied to showCloseButton, not hardcoded true');
+        assert.ok(/const showCloseButton: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => !props\.inlineClose\)/.test(sheet46),
+            'inlineClose must turn OFF the floating ✕ (two close buttons side by side is a defect)');
+        assert.ok(/v-if="inlineClose"[\s\S]{0,200}?@click="emit\('close'\)"/.test(sheet46),
+            'the inline ✕ must sit in the title row and go through the close chain');
+        assert.ok(/&--inline \{[\s\S]{0,80}?padding-right: 0/.test(sheet46),
+            'with the ✕ inline the title row must not reserve the floating-button gutter');
+
+        const model46 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-model-sheet', 'app-model-sheet.uvue'), 'utf8');
+        const modelCode46 = model46.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        // 模型弹层必须同时关掉把手、启用行内 ✕
+        assert.ok(/:hide-grabber="true"/.test(modelCode46) && /:inline-close="true"/.test(modelCode46),
+            'the model sheet must hide the grabber and use the inline close button');
+        // ③ 搜索框：不得再有 rice-input；自绘胶囊条 + 键盘接管三件套 + 双抬防护 + 重开清零
+        assert.ok(!/<rice-input\b/.test(modelCode46),
+            'the model search must not use rice-input (its input keeps the system page push → keyboard covers the list)');
+        assert.ok(/class="app-model__search-bar"/.test(modelCode46) && /app-model__search-input/.test(modelCode46),
+            'the model search must be a self-drawn pill bar');
+        assert.ok(/:adjust-position="false"/.test(modelCode46),
+            'the model search input must disable the system whole-page push');
+        assert.ok(/@keyboardheightchange="onSearchKeyboard"/.test(modelCode46) && /@focus="onSearchFocus"/.test(modelCode46)
+            && /@blur="onSearchBlur"/.test(modelCode46),
+            'the model search input must report focus / blur / keyboard height');
+        assert.ok(/:keyboard-height="keyboardHeight"/.test(modelCode46),
+            'the model sheet must hand the measured keyboard height to app-sheet (lift + shrink)');
+        assert.ok(/if \(!searchInputFocused && h > 0\) return/.test(modelCode46),
+            'a late non-zero keyboard frame after blur must be dropped (composer discipline)');
+        assert.ok(/focusWindowHeight - now > Math\.max\(40, h \/ 2\)/.test(modelCode46),
+            'a viewport-compressed (adjustResize) device must not be lifted twice');
+        assert.ok(/searchInputFocused = false[\s\S]{0,200}?keyboardHeight\.value = 0/.test(modelCode46),
+            'reopening the sheet must clear the lift (an unmounted input is not guaranteed to fire blur)');
+        // 搜索栏样式：容器透明、只有胶囊有底色（与 plus-sheet 同款视觉纪律）
+        const searchCss46 = modelCode46.slice(modelCode46.indexOf('&__search {'));
+        assert.ok(/background-color:\s*transparent;/.test(searchCss46.slice(0, searchCss46.indexOf('&__search-bar'))),
+            'the search container must be transparent (no slab behind the pill)');
+        assert.ok(/&__search-bar \{[\s\S]{0,240}?background-color:\s*var\(--color-bg-card\);/.test(searchCss46),
+            'only the pill itself may carry a background');
+
+        console.log('PASS  model-sheet-header + search-keyboard(mobile): grabber hidden and close folded into the title row (no floating X duplicate); the model search is a self-drawn pill that disables the system page push and lifts the sheet via the reported keyboard height (double-lift guarded, cleared on reopen)');
+    }
+    /* ── 47. 模型弹层 code review 三连修：
+     *     ① 关闭动画期间键盘不得继续压着弹层（基座在收起时把抬升清零并回写宿主）；
+     *     ② 返回键收整个弹层时输入框仍聚焦 → 重开自动弹键盘（handleBack 必须先收聚焦）；
+     *     ③ inlineClose 撤掉 34px 悬浮槽后标题行图标不得零间距贴边。 ── */
+    {
+        const sheet47 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-sheet', 'app-sheet.uvue'), 'utf8');
+        const sheetCode47 = sheet47.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        // ① 基座：emit 声明含 update:keyboardHeight；onShowChange 收起时先清抬升再 emit close
+        assert.ok(/\(e: 'update:keyboardHeight', value: number\): void/.test(sheetCode47),
+            'app-sheet must declare update:keyboardHeight so the lift can be zeroed on close (v-model back-write)');
+        const showChange47 = extractBlockFrom(sheetCode47, 'function onShowChange(');
+        assert.ok(/if \(!show && props\.keyboardHeight > 0\) emit\('update:keyboardHeight', 0\)/.test(showChange47),
+            'on close the base must zero the keyboard lift BEFORE the close chain runs');
+        assert.ok(showChange47.indexOf("emit('update:keyboardHeight', 0)") < showChange47.indexOf("emit('close')"),
+            'the lift must be zeroed before emit(close) — otherwise the slide-down animation still rides the stale margin-bottom with the keyboard pressing it');
+        // 宿主侧：两个用键盘抬升的弹层都必须 v-model:keyboard-height（否则回写丢失，抬升残留）
+        const model47 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-model-sheet', 'app-model-sheet.uvue'), 'utf8');
+        const plus47 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
+        // 注意：v-model:keyboard-height 展开后本身就含 :keyboard-height="..." 子串，
+        // 「不得再有单绑」只能查 v-model 之外的裸绑定
+        assert.ok(/v-model:keyboard-height="keyboardHeight"/.test(model47)
+            && !model47.replace(/v-model:keyboard-height="keyboardHeight"/g, '').includes(':keyboard-height="keyboardHeight"'),
+            'the model sheet must bind keyboard-height with v-model (the base zeroing must reach the host ref)');
+        assert.ok(/v-model:keyboard-height="keyboardHeight"/.test(plus47)
+            && !plus47.replace(/v-model:keyboard-height="keyboardHeight"/g, '').includes(':keyboard-height="keyboardHeight"'),
+            'the plus sheet must bind keyboard-height with v-model too (same stale-lift hole)');
+
+        // ② handleBack 在一级（收整个弹层）分支必须先收聚焦与抬升，再 return false 交回宿主
+        const back47 = extractBlockFrom(model47, 'function handleBack(');
+        assert.ok(/searchFocused\.value = false[\s\S]{0,300}?searchInputFocused = false[\s\S]{0,200}?keyboardHeight\.value = 0[\s\S]{0,80}?return false/.test(back47),
+            'collapsing the whole sheet via the back key must clear focus + lift first (an unmounted input does not fire blur; :focus would re-pop the keyboard on the next open)');
+
+        // ③ 标题行右侧图标（搜索/设置/行内 ✕）统一带 --gap class，且样式里真有 4px 间距
+        const gapCount = (sheet47.match(/app-sheet__icon app-sheet__icon--gap/g) || []).length;
+        assert.equal(gapCount, 3,
+            'every right-side title icon (search / setting / inline close) must carry the gap class');
+        assert.ok(/&--gap \{[\s\S]{0,60}?margin-left: 4px/.test(sheet47),
+            'the title-row icon gap must be a real 4px margin-left (UCSS-safe class, not an adjacent-sibling selector)');
+
+        console.log('PASS  model-sheet-review-trio(mobile): the keyboard lift is zeroed the moment the sheet starts collapsing (v-model back-write, hosts converted); the back key clears focus/lift before handing the close back; title-row icons keep a real 4px gap after the floating-X gutter was removed');
+    }
+
+    /* ===== 48) 输入框各形态不得把底栏导航挤下去 + 底栏两枚新图标（2026-12-14 用户报障）=====
+       报障①「输入框不同形态有的时候会把底栏导航挤下去」：
+         真因是 flex 收缩链断在首页：.home-hero 只有 flex:1、没有 min-height:0（UCSS flex 子项默认
+         min-height:auto = 内容高），输入框任一形态（展开态 textarea / 附件 chips / 录音波形 /
+         键盘占位）长高时 hero 拒绝收缩，超出部分把同级的输入区与底栏导航一起顶出屏幕。
+         修复分工：hero 放开收缩并裁切（min-height:0 + overflow:hidden）、输入区与底栏钉死
+         （flex-shrink:0）—— 收缩量全部由 hero 吸收，谁都不许再被顶走或压扁。
+       报障②「定时任务/发现图标太丑」：
+         项目 iconfont.ttf 只有 18 个字形，没有时钟与指南针；rice-ui 的 calendar（格子日历）/
+         trend（柱状趋势图）语义不对口。改为按桌面端定时任务同款 feather clock / feather compass
+         自绘 PNG（static/tab-icons，亮暗 × 选中/未选中共 8 张），生成脚本 build/gen-tab-icons.cjs
+         直接读 theme.scss 色板，不写死第二份色值。 */
+    {
+        const hero48 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'components', 'home-hero.uvue'), 'utf8');
+        const tabBar48 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-tab-bar', 'app-tab-bar.uvue'), 'utf8');
+        const gen48 = fs.readFileSync(path.join(__dirname, 'gen-tab-icons.cjs'), 'utf8');
+
+        // 48-a) hero 必须能收缩到底并裁切溢出（缺 min-height:0 = 回到「底栏被顶走」）
+        const heroRoot48 = stripComments(hero48.slice(hero48.indexOf('.home-hero {'), hero48.indexOf('&--short {')));
+        assert.ok(/min-height:\s*0/.test(heroRoot48) && /overflow:\s*hidden/.test(heroRoot48),
+            'home-hero must allow shrinking (min-height:0) and clip the overflow — otherwise a taller composer pushes the tab bar off screen');
+        // 吉祥物自身不参与收缩：被压成扁条比被裁掉更难看
+        const logo48 = stripComments(hero48.slice(hero48.indexOf('&__logo {'), hero48.indexOf('&__title {')));
+        assert.ok(/flex-shrink:\s*0/.test(logo48),
+            'the mascot image must not shrink (hero clips it instead of squashing the GIF)');
+        // 【codereview P1 · 2026-12-14】hero 放开收缩后，文字节点默认 flex-shrink:1 会被压成「半行」
+        // （字形纵向压扁，比整块裁掉更难看）——标题与副标题都必须钉住自身高度。
+        // 注意：&--short 在本文件里出现两次（根级修饰类在前、&__sub 内嵌在后），
+        // 切片终点必须从各自的起点之后再找，否则会切到空串导致假失败。
+        const titleStart48 = hero48.indexOf('&__title {');
+        const subStart48 = hero48.indexOf('&__sub {');
+        const title48 = stripComments(hero48.slice(titleStart48, subStart48));
+        assert.ok(/flex-shrink:\s*0/.test(title48),
+            'the greeting title must not shrink (a squashed half-line of text is worse than being clipped by the hero overflow)');
+        const sub48 = stripComments(hero48.slice(subStart48, hero48.indexOf('&--short {', subStart48)));
+        assert.ok(/flex-shrink:\s*0/.test(sub48),
+            'the subtitle must not shrink either (same reason as the title)');
+
+        // 48-b) 输入区与底栏钉死：谁都不许被压缩
+        const composerRoot48 = stripComments(composer.slice(composer.indexOf('.app-composer {'), composer.indexOf('&__col {')));
+        assert.ok(/flex-shrink:\s*0/.test(composerRoot48),
+            'the composer must never be squeezed (flex-shrink:0): every composer form keeps its full height');
+        const tabRoot48 = stripComments(tabBar48.slice(tabBar48.indexOf('.app-tab-bar {'), tabBar48.indexOf('&__inner {')));
+        assert.ok(/flex-shrink:\s*0/.test(tabRoot48),
+            'the tab bar must never be squeezed or pushed away (flex-shrink:0): it is the app-wide navigation');
+
+        // 48-c) 定时任务 = 时钟、发现 = 指南针；旧的 calendar / trend 不得回潮
+        assert.ok(/key: 'scheduled'[^\n]*image: 'clock'/.test(tabBar48),
+            "the scheduled tab must use the self-drawn clock icon (image: 'clock')");
+        assert.ok(/key: 'discover'[^\n]*image: 'compass'/.test(tabBar48),
+            "the discover tab must use the self-drawn compass icon (image: 'compass')");
+        const tabCode48 = stripComments(tabBar48);
+        assert.ok(!/icon: 'calendar'|iconFill: 'calendar-fill'/.test(tabCode48)
+            && !/icon: 'trend'|iconFill: 'trend-fill'/.test(tabCode48),
+            'the tab bar must not fall back to the rice-icon calendar/trend glyphs (the ones the user called ugly)');
+        // 选图必须同时跟随「选中态」与「主题」两个维度
+        assert.ok(/const state: string = props\.active == item\.key \? 'on' : 'off'/.test(tabCode48)
+            && /const suffix: string = isDark\.value \? '-dark' : ''/.test(tabCode48)
+            && /'\/static\/tab-icons\/' \+ base \+ '-' \+ state \+ suffix \+ '\.png'/.test(tabCode48),
+            'the icon src must combine selected state (on/off) and theme (-dark)');
+
+        // 48-d) 8 张产物真实存在且为 96×96 RGBA（缺图 = 真机白块）
+        const iconDir48 = path.join(__dirname, '..', 'static', 'tab-icons');
+        for (const base of ['clock', 'compass']) {
+            for (const variant of ['off', 'on', 'off-dark', 'on-dark']) {
+                const file48 = path.join(iconDir48, `${base}-${variant}.png`);
+                assert.ok(fs.existsSync(file48), 'missing tab icon: ' + path.basename(file48));
+                const png48 = fs.readFileSync(file48);
+                assert.ok(png48.readUInt32BE(16) === 96 && png48.readUInt32BE(20) === 96 && png48[25] === 6,
+                    path.basename(file48) + ' must be a 96x96 RGBA PNG');
+            }
+        }
+
+        // 48-e) 生成脚本不得写死色值（色值只在 theme.scss 一处维护）
+        const colorsBlock48 = gen48.slice(gen48.indexOf('const COLORS = {'), gen48.indexOf('};', gen48.indexOf('const COLORS = {')));
+        assert.ok(!/#[0-9a-fA-F]{6}/.test(colorsBlock48) && /paletteColor\('light', 'text-tertiary'\)/.test(colorsBlock48)
+            && /paletteColor\('dark', 'text'\)/.test(colorsBlock48),
+            'gen-tab-icons.cjs must read its colours from styles/theme.scss, never a second hard-coded copy');
+
+        console.log('PASS  composer-vs-tabbar(mobile): hero shrinks and clips (min-height:0 + overflow:hidden), composer and tab bar are pinned (flex-shrink:0) so no composer form can push the navigation off screen; scheduled/discover use self-drawn feather clock/compass PNGs (8 files, 96x96 RGBA, colours read from theme.scss)');
+    }
+
+    /* ===== 49) 发现页（技能 / 连接器）+ 定时任务页的 code review 修复 =====
+     * 这几处都是「用户点了没反应 / 文案缺数字 / 图标破图」级别的问题，
+     * 纯逻辑可在 Node 里钉死，无需真机。
+     */
+    {
+        const skillsSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'discover-skills', 'index.uvue'), 'utf8');
+        const connSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'discover-connectors', 'index.uvue'), 'utf8');
+        const schedSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+        const discoverTs = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
+        const zh = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', 'zh-Hans.json'), 'utf8'));
+
+        // 49-a) 已安装项不得出现在市场页外层：只能点「我的技能/我的连接器」进入
+        for (const [name, src] of [['discover-skills', skillsSrc], ['discover-connectors', connSrc]]) {
+            assert.ok(/v-if="mineOpen"/.test(src), name + ': 已安装管理块必须由 mineOpen 门控（点击后才展示）');
+            assert.ok(!/stripItems|__strip/.test(src), name + ': 顶部「已安装横向卡」必须已删除');
+            assert.ok(!/onScrollToMarket/.test(src), name + ': 无效的 onScrollToMarket 必须已删除');
+        }
+
+        // 49-b) Promise.all 必须逐路兜底，否则任一子加载抛出 → 整页永久 loading
+        for (const [name, src] of [['discover-skills', skillsSrc], ['discover-connectors', connSrc]]) {
+            assert.ok(/async function safe\(/.test(src), name + ': 必须有 safe() 兜底');
+            const boot = src.slice(src.indexOf('async function bootstrap('), src.indexOf('/** 子加载统一兜底'));
+            assert.ok(/Promise\.all\(\[safe\(/.test(boot), name + ': bootstrap 的每一路都必须包 safe()');
+            assert.ok(!/Promise\.all\(\[loadInstalled\(\)/.test(boot), name + ': 裸调用 Promise.all 会让 loading 永远不清');
+        }
+
+        // 49-c) 错误分槽：loadMarket 不得清掉并发兄弟加载刚写下的错误
+        for (const [name, src] of [['discover-skills', skillsSrc], ['discover-connectors', connSrc]]) {
+            assert.ok(/const pageError: Ref<string>/.test(src) && /const marketError: Ref<string>/.test(src),
+                name + ': 必须拆成 pageError / marketError 两个槽');
+            const lm = src.slice(src.indexOf('async function loadMarket('), src.indexOf('function onLoadMore('));
+            assert.ok(!/pageError\.value = ''/.test(lm), name + ': loadMarket 不得清空 pageError（会抹掉兄弟加载的错误）');
+            assert.ok(/marketError\.value = ''/.test(lm), name + ': loadMarket 只清自己的 marketError');
+        }
+
+        // 49-d) i18n 占位符：t(key) 单参重载会先把 {n} 吃掉，.replace 必然失效
+        //        全项目（含定时任务页）不得再出现 t(...).replace('{')
+        for (const [name, src] of [['discover-skills', skillsSrc], ['discover-connectors', connSrc], ['scheduled-tasks', schedSrc]]) {
+            assert.ok(/function t\(key: string, values\?: Record<string, string>\)/.test(src),
+                name + ': t() 必须支持 values 重载');
+            assert.ok(!/t\('[^']+'\)\.replace\('\{/.test(src),
+                name + ': 禁止 t(key).replace(\'{..}\') —— 占位符已被 vue-i18n 吃掉，replace 永远打不到');
+        }
+
+        // 49-e) 真实执行验证：用 vue-i18n 实跑，证明带参重载能填上、replace 方式填不上
+        const { createI18n } = require('vue-i18n');
+        const i18n = createI18n({ legacy: false, locale: 'zh-Hans', fallbackLocale: 'en', messages: { 'zh-Hans': zh } });
+        const tt = i18n.global.t;
+        assert.equal(tt('discover.mySkillsDesc', { n: '5' }), '使用过和我安装的技能 · 5 个',
+            '带参重载必须真正填入 {n}');
+        assert.equal(tt('scheduled.everyMinutes', { n: '30' }), '每 30 分钟',
+            '定时任务页的间隔文案必须带上数字');
+        assert.equal(tt('scheduled.onceAt', { date: '12-25', time: '09:30' }), '12-25 09:30（单次）',
+            '单次任务文案必须同时带上日期与时刻');
+        // 反证：旧写法确实填不上（这条钉住的是缺陷本身，防止有人「顺手改回去」）
+        assert.equal(tt('scheduled.everyMinutes').replace('{n}', '30'), '每  分钟',
+            '旧写法 t(key).replace 必须被证明无效——若此断言失败，说明 vue-i18n 行为变了，需重新评估');
+
+        // 49-f) CLI 形态连接器不得给出「+」安装入口（内核 is_cli_id 必拦，移动端无扫码流程）
+        assert.ok(/function isCli\(kind: string\)/.test(connSrc), '连接器页必须有 isCli(kind) 判据（读内核给的 kind，不猜前缀）');
+        const marketCard = connSrc.slice(connSrc.indexOf('<!-- 市场推荐列表 -->'), connSrc.indexOf('dconn__loading'));
+        assert.ok(/v-if="isCli\(item\.kind\)"/.test(marketCard), '市场卡必须先判 CLI 形态，CLI 条目不得渲染「+」');
+        assert.ok(/function isInstalled\(marketId: string\)/.test(connSrc), '连接器 isInstalled 必须存在');
+        const isInst = connSrc.slice(connSrc.indexOf('function isInstalled('), connSrc.indexOf('function isCli('));
+        assert.ok(/cliList\.value/.test(isInst), 'isInstalled 必须把 CLI 套件按 authorized 并入（它们不落 mcpServers）');
+
+        // 49-g) 技能 isInstalled 必须优先用市场元数据精确命中。
+        // ⚠ 这里原本还有一条 `marketSlug.length > 0) continue`（要求「有市场元数据的记录
+        // 不得回退到目录名匹配」），**已被第二轮 review 推翻并删除**：
+        // 内核 install_sync 的目标目录只由 slug 决定（`skills_dir.join(dir_name)`）、
+        // 与市场无关，且目标已存在时会被 rename 到 backup 后覆盖 —— 两个市场的同 slug
+        // 技能共用同一个磁盘槽位。按市场隔离回退会让 B 市场卡片显示「+」，
+        // 用户点下去静默毁掉 A 市场的安装。正确判据见下方 51-f。
+        const skIsInst = skillsSrc.slice(skillsSrc.indexOf('function isInstalled('), skillsSrc.indexOf('async function bootstrap('));
+        assert.ok(/marketSlug/.test(skIsInst), '技能 isInstalled 必须优先用 marketSlug');
+
+        // 49-h) 内置图标：内核给的是桌面包内相对路径 img/...，移动端必须映射到 /static/ 且资源在包内
+        assert.ok(/export function iconSrc\(/.test(discoverTs), 'gwork-discover.ts 必须导出 iconSrc');
+        assert.ok(/indexOf\('img\/'\) === 0/.test(discoverTs) && /'\/static\/' \+ trimmed/.test(discoverTs),
+            'iconSrc 必须把 img/ 前缀映射到 /static/（桌面 asset 协议路径在移动端不存在）');
+        assert.equal((discoverTs.match(/iconSrc\(strOf\(/g) || []).length, 6,
+            '市场/已安装的技能与连接器 + 技能详情/连接器详情 六处图标都必须过 iconSrc');
+
+        // 49-h2) 【2026-12-14 真机实测缺陷】前置失败必须走 i18n。
+        //   真机截图取证：未登录时错误条原样显示英文 `not signed in`。
+        //   真因：prep() 抛的是硬编码英文，而 UI 侧 errorToMessage 对 Error 直接回 err.message。
+        //   守卫钉住「不得出现硬编码英文抛出」+「必须翻译」，防止有人顺手改回去。
+        const prepBlock = discoverTs.slice(discoverTs.indexOf('async function prep('), discoverTs.indexOf('/* ---------------- 技能市场'));
+        assert.ok(prepBlock.length > 0, 'gwork-discover.ts 必须保留 prep() 前置校验');
+        assert.ok(!/throw new Error\('not signed in'\)/.test(prepBlock) && !/throw new Error\('device required'\)/.test(prepBlock),
+            'prep() 不得抛硬编码英文（真机实测会原样显示给中文用户），必须经 i18n');
+        assert.ok(/prepError\('chat\.loginRequired'\)/.test(prepBlock) && /prepError\('chat\.deviceRequired'\)/.test(prepBlock),
+            'prep() 的登录/设备前置必须走 i18n 键（复用 chat.loginRequired / chat.deviceRequired）');
+        assert.ok(/import \{ i18n \} from '@\/locale\/i18n\.ts'/.test(discoverTs),
+            'gwork-discover.ts 必须 import i18n（prepError 依赖它）');
+        // 两个键在 12 语言里都必须真实存在（缺键 = 回退成键名，比英文更糟）
+        for (const lang of ['zh-Hans', 'zh-Hant', 'en', 'ja', 'ru', 'de', 'el', 'es', 'fr', 'pt', 'ro', 'vi']) {
+            const j = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', lang + '.json'), 'utf8'));
+            for (const k of ['chat.loginRequired', 'chat.deviceRequired']) {
+                assert.ok(typeof j[k] === 'string' && j[k].length > 0, lang + ' 缺 i18n 键 ' + k);
+            }
+        }
+        const featuredRs = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'mcp', 'featured.rs'), 'utf8');
+        const builtin = [...new Set(featuredRs.match(/img\/connectors\/[a-z0-9.-]+/g) || [])];
+        assert.ok(builtin.length > 0, '内核精选表必须仍带内置图标（否则本检查失去意义）');
+        for (const rel of builtin) {
+            assert.ok(fs.existsSync(path.join(__dirname, '..', 'static', rel)),
+                '内置图标缺失，移动端会破图：static/' + rel);
+        }
+
+        // 49-i) 已安装技能卡必须用内核返回的 iconUrl（与市场卡同款，不退回首字母）
+        const mineBlock = skillsSrc.slice(skillsSrc.indexOf('<block v-if="mineOpen">'), skillsSrc.indexOf('<!-- 市场推荐列表 -->'));
+        assert.ok(/skill\.iconUrl/.test(mineBlock), '已安装技能卡必须渲染 iconUrl');
+
+        /* ===== 50) 发现页「渠道商 / 渠道源切换」回归 + 卡片行数封顶（2026-12 用户报障）
+         * 「上面那个不同渠道商切换的怎么没了」+「移动端现在这也太丑了」。
+         * 两处都是「看起来只是样式问题、实际是结构性缺失」级别，必须钉死。 */
+        {
+            const kernelMarketApi = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'mcp_market_api.rs'), 'utf8');
+            const kernelSkillsMarket = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'skills', 'market.rs'), 'utf8');
+
+            // 50-a) 技能页：必须存在渠道商切换条，且源清单来自接口（不得硬编码三个名字）
+            assert.ok(/class="dskills__srcs"/.test(skillsSrc), '技能页必须渲染渠道商切换条（用户报障「渠道商切换没了」）');
+            assert.ok(/v-for="m in markets"/.test(skillsSrc), '渠道商清单必须 v-for markets（内核动态适配器表），不得硬编码');
+            assert.ok(/@click="onSource\(m\.name\)"/.test(skillsSrc), '渠道商 chip 必须可点（onSource）');
+            assert.ok(/function onSource\(name: string\)/.test(skillsSrc), '技能页必须有 onSource');
+            // 旧实现把 markets[0] 当默认源后画成一行死文字 —— 那种形态不得回潮。
+            // 判据必须是**声明/绑定**而不是裸字符串：模板注释里提到旧名不该误报，
+            // 否则守卫一加就红、只能被注释掉，等于没有守卫。
+            assert.ok(!/dskills__reco-market/.test(skillsSrc), '旧的「推荐 + 一行死文字」不得复活（那正是没有切换入口的形态）');
+            assert.ok(!/(const|let|var)\s+marketLabel\b/.test(skillsSrc), '旧的 marketLabel 计算属性（description 当标题）不得复活');
+            assert.ok(!/\{\{\s*marketLabel\s*\}\}/.test(skillsSrc), '模板不得再绑定 marketLabel');
+
+            // 50-b) 技能页切源必须重置分类/搜索词，否则跨源带着 category 会筛出空列表
+            const skOnSource = skillsSrc.slice(skillsSrc.indexOf('function onSource('), skillsSrc.indexOf('function onOpenMine('));
+            assert.ok(/category\.value = ''/.test(skOnSource), '切渠道商必须清空分类（各市场分类 key 互不相通）');
+            assert.ok(/query\.value = ''/.test(skOnSource), '切渠道商必须清空搜索词（否则用户以为「这个源搜不到」）');
+            assert.ok(/safe\(loadCategories\)/.test(skOnSource), '切渠道商必须重拉分类表（新源的分类与旧源不同）');
+
+            // 50-c) 连接器页：源必须是响应式状态，旧实现是模块级硬编码常量
+            assert.ok(!/const SOURCE\s*:/.test(connSrc), '连接器页不得再有模块级硬编码 SOURCE 常量（那正是「切换没了」的真因）');
+            assert.ok(/const source: Ref<string>/.test(connSrc), '连接器源必须是响应式状态');
+            assert.ok(/class="dconn__srcs"/.test(connSrc), '连接器页必须渲染渠道源切换条');
+            assert.ok(/v-for="src in sources"/.test(connSrc), '渠道源必须 v-for sources');
+            assert.ok(/@click="onSource\(src\.id\)"/.test(connSrc), '渠道源 chip 必须可点（onSource）');
+            assert.ok(/fetchConnectorMarket\(source\.value/.test(connSrc), '市场列表必须用当前源（不得写死）');
+            // 分类表必须用当前源。判据接受「直接传 source.value」与「先存进变量再传」
+            // 两种形态 —— 后者是为代次守卫服务的（见 review 修复 51-b：发起时快照源，
+            // 回包时比对，丢弃切源前的旧响应），它同样没有写死源。
+            // 但**绝不允许**出现字面量源（'featured' 等），那才是这条守卫要防的回潮。
+            const cnLoadCats = connSrc.slice(connSrc.indexOf('async function loadCategories('), connSrc.indexOf('async function loadMarket('));
+            assert.ok(cnLoadCats.length > 0, '连接器页必须有 loadCategories');
+            assert.ok(/fetchConnectorCategories\(\s*(source\.value|forSource)\s*\)/.test(cnLoadCats),
+                '分类表必须用当前源（不得写死）；实际: ' + cnLoadCats.slice(0, 200));
+            assert.ok(/const forSource: string = source\.value/.test(cnLoadCats),
+                'loadCategories 必须快照发起时的源（否则快速切源时旧响应会覆盖新源的分类表）');
+            assert.ok(!/fetchConnectorCategories\(\s*'/.test(cnLoadCats), '分类表不得传字面量源');
+            const cnOnSource = connSrc.slice(connSrc.indexOf('function onSource('), connSrc.indexOf('function onOpenMine('));
+            assert.ok(/category\.value = ''/.test(cnOnSource) && /query\.value = ''/.test(cnOnSource),
+                '切渠道源必须清空分类与搜索词');
+            assert.ok(/safe\(loadCategories\)/.test(cnOnSource), '切渠道源必须重拉分类表');
+
+            // 50-d) 源 id 必须逐字落在内核白名单内 —— 未知值内核会「静默」回落 modelscope，
+            //       拼错只会「点了腾讯云却看到魔搭」，不报错，所以只能靠这条钉死。
+            const whitelist = [...kernelMarketApi.matchAll(/pub const SOURCE_[A-Z]+: &str = "([a-z]+)";/g)].map((m) => m[1]);
+            assert.ok(whitelist.length >= 4, '内核源白名单解析失败（本检查失去意义）：' + whitelist.join(','));
+            const srcList = discoverTs.slice(discoverTs.indexOf('export const CONNECTOR_SOURCES'), discoverTs.indexOf('/* ---------------- 技能市场'));
+            const ids = [...srcList.matchAll(/\{ id: '([a-z]+)'/g)].map((m) => m[1]);
+            assert.ok(ids.length >= 4, 'CONNECTOR_SOURCES 至少 4 个源（精选 + 三个目录源）');
+            for (const id of ids) {
+                assert.ok(whitelist.includes(id), '源 id "' + id + '" 不在内核 normalize_source 白名单 [' + whitelist.join(',') + '] —— 内核会静默回落到 modelscope');
+            }
+            assert.equal(ids[0], 'featured', '默认源必须是 featured（本地静态表，离线可用，不请求上游）');
+
+            // 50-e) 技能渠道商展示名必须与内核适配器表逐字对齐（域名 → 品牌名）
+            for (const name of ['skillhub.cn', 'clawhub.ai', 'modelscope.cn']) {
+                assert.ok(new RegExp('"' + name.replace('.', '\\.') + '"').test(kernelSkillsMarket),
+                    '内核适配器表已无 ' + name + '（本检查失去意义）');
+                assert.ok(new RegExp("name === '" + name.replace('.', '\\.') + "'").test(discoverTs),
+                    'skillMarketLabel 必须覆盖内核市场 ' + name);
+            }
+
+            // 50-f) 卡片行数封顶：必须走 text 的 max-lines 组件属性，CSS 里的 max-lines 是无效 UCSS
+            //       （项目自己的 app-composer.uvue:40 注释早已写明）。这条是「太丑」的真因。
+            //       判据只查【<style> 块】：模板注释里引用旧写法是在解释缺陷本身，
+            //       不该被当成回潮（守卫一加就红就只能被注释掉，等于没有守卫）。
+            for (const [name, src, cls] of [['discover-skills', skillsSrc, 'dskills'], ['discover-connectors', connSrc, 'dconn']]) {
+                const styleBlock = src.slice(src.lastIndexOf('<style'), src.lastIndexOf('</style>'));
+                assert.ok(styleBlock.length > 0, name + ': 找不到 <style> 块');
+                assert.ok(!/max-lines\s*:/.test(styleBlock), name + ': <style> 里的 max-lines 是无效 UCSS，不得回潮（真机截断静默失效）');
+                const descs = [...src.matchAll(new RegExp('<text class="' + cls + '__card-desc"([^>]*)>', 'g'))].map((m) => m[1]);
+                assert.ok(descs.length > 0, name + ': 必须能找到卡片描述 text');
+                for (const attrs of descs) {
+                    assert.ok(/max-lines="2"/.test(attrs), name + ': 每张卡的描述都必须带 max-lines="2" 组件属性，实际: ' + attrs);
+                }
+                const names = [...src.matchAll(new RegExp('<text class="' + cls + '__card-name"([^>]*)>', 'g'))].map((m) => m[1]);
+                assert.ok(names.length > 0, name + ': 必须能找到卡片名 text');
+                for (const attrs of names) {
+                    assert.ok(/max-lines="1"/.test(attrs), name + ': 卡片名必须带 max-lines="1"，实际: ' + attrs);
+                }
+            }
+
+            // 50-g) 连接器形态徽标：内核早已返回 kind / auth_kind，前端从未画出来
+            assert.ok(/authKind: strOf\(item, 'auth_kind'\)/.test(discoverTs), '市场连接器必须解析 auth_kind（否则徽标无数据源）');
+            const connMarketCard = connSrc.slice(connSrc.indexOf('<!-- 市场推荐列表 -->'), connSrc.indexOf('dconn__loading'));
+            assert.ok(/discover\.kindCli/.test(connMarketCard) && /discover\.kindMcp/.test(connMarketCard),
+                '市场卡必须画 MCP / CLI 形态徽标（缺 kind 一律按 MCP，不留空）');
+
+            // 50-h) 词条必须真的在 12 语言里（防止只改代码忘补语言包 → 真机显示裸 key）
+            for (const k of ['discover.srcFeatured', 'discover.srcModelscope', 'discover.srcTencent', 'discover.srcSmithery',
+                'discover.kindCli', 'discover.kindMcp', 'discover.oauthBadge', 'discover.tokenBadge']) {
+                assert.ok(typeof zh[k] === 'string' && zh[k].length > 0, 'zh-Hans 缺词条 ' + k);
+            }
+            const labelKeys = [...srcList.matchAll(/labelKey: '([^']+)'/g)].map((m) => m[1]);
+            assert.equal(labelKeys.length, ids.length, '每个源都必须有 labelKey');
+            for (const k of labelKeys) {
+                assert.ok(typeof zh[k] === 'string', '源的 labelKey ' + k + ' 在 zh-Hans 里不存在（真机会显示裸 key）');
+            }
+
+            console.log('PASS  discover-source-switch(mobile): 技能页渠道商切换恢复（源清单来自接口，' +
+                '切源重置分类/搜索并重拉分类表）; 连接器源从硬编码常量改为响应式状态（' + ids.join('/') +
+                '，逐字对齐内核 normalize_source 白名单 [' + whitelist.join(',') + ']）; 卡片描述/名称行数封顶改走 text max-lines 组件属性（CSS max-lines 是无效 UCSS，正是「太丑」真因）; 连接器补 MCP/CLI + OAuth/Token 形态徽标');
+        }
+
+        // ── 51) 第二轮 code review 修复的防回归守卫 ──────────────────────────────
+        // 每一轮 review 修的缺陷都必须钉死，否则下一次「顺手改回去」不会有任何提示。
+        // 判据一律读【真实源码 + 内核契约】，内核侧断言用于防止守卫自己失去意义。
+        {
+            const kernelSettingsApi = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'settings_api.rs'), 'utf8');
+            const kernelMcpMarket = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'mcp', 'market.rs'), 'utf8');
+            // 连接器页 loadCategories 块（50-c 在上一个块作用域里声明，这里按需重取，
+            // 不能靠跨块引用 —— 那会随守卫顺序调整而静默炸掉）。
+            const cnLoadCats = connSrc.slice(connSrc.indexOf('async function loadCategories('), connSrc.indexOf('async function loadMarket('));
+
+            // 51-a) 技能启停/卸载必须带 scope —— 缺了项目级技能必然 404「Skill not found」
+            // 内核契约：resolve_dir 只认 scope=="workspace"，其余（含空串）都落全局目录。
+            assert.ok(/if self\.scope == "workspace"/.test(kernelSettingsApi),
+                '内核 resolve_dir 的 scope 判据已变（本检查失去意义）—— 请重新核对移动端是否仍需传 scope');
+            assert.ok(/pub scope: String/.test(kernelSettingsApi), '内核 SkillNameForm 必须仍有 scope 字段');
+            assert.ok(/export async function toggleSkill\(name: string, enabled: boolean, scope: string\)/.test(discoverTs),
+                'toggleSkill 必须接收 scope（不传则项目级技能会打到全局目录，内核回 404）');
+            assert.ok(/export async function uninstallSkill\(name: string, scope: string\)/.test(discoverTs),
+                'uninstallSkill 必须接收 scope');
+            for (const fn of ['toggleSkill', 'uninstallSkill']) {
+                const at = discoverTs.indexOf('export async function ' + fn + '(');
+                const body = discoverTs.slice(at, discoverTs.indexOf('\n}', at));
+                assert.ok(/'&scope=' \+ encodeURIComponent\(scope\)/.test(body),
+                    fn + ' 的 form 必须真的带上 scope（只加形参不拼串等于没修）');
+            }
+            assert.ok(/toggleSkill\(skill\.name, value, skill\.scope\)/.test(skillsSrc), '页面必须把 skill.scope 传给 toggleSkill');
+            assert.ok(/uninstallSkill\(skill\.name, skill\.scope\)/.test(skillsSrc), '页面必须把 skill.scope 传给 uninstallSkill');
+            assert.ok(!/toggleSkill\(skill\.name, value\)/.test(skillsSrc) && !/uninstallSkill\(skill\.name\)/.test(skillsSrc),
+                '不得回退到不传 scope 的调用形态');
+
+            // 51-b) 分类表必须有代次守卫：快速切源时旧响应不得覆盖新源的分类表
+            const skLoadCats = skillsSrc.slice(skillsSrc.indexOf('async function loadCategories('), skillsSrc.indexOf('async function loadMarket('));
+            assert.ok(/const forMarket: string = marketName\.value/.test(skLoadCats),
+                '技能页 loadCategories 必须快照发起时的源');
+            assert.ok(/forMarket != marketName\.value\) return/.test(skLoadCats),
+                '技能页 loadCategories 回包必须比对当前源（否则切源前的慢响应会覆盖新分类表）');
+            assert.ok(/forSource != source\.value\) return/.test(cnLoadCats),
+                '连接器页 loadCategories 回包必须比对当前源');
+            // 两条都要「成功与失败两个分支都守卫」—— 只守成功分支的话，失败回包仍会清空新源的分类表
+            assert.ok((skLoadCats.match(/forMarket != marketName\.value\) return/g) || []).length >= 2,
+                '技能页 loadCategories 的成功与失败分支都必须守卫（只守一边等于没修）');
+            assert.ok((cnLoadCats.match(/forSource != source\.value\) return/g) || []).length >= 2,
+                '连接器页 loadCategories 的成功与失败分支都必须守卫');
+
+            // 51-c) 连接器翻页必须看 total_count：魔搭内核钳页码，第 6 页起与第 5 页逐字相同
+            assert.ok(/pub const MAX_SCAN: i64 = 100/.test(kernelMcpMarket) && /fn clamp_paging/.test(kernelMcpMarket),
+                '内核分页钳制已变（本检查失去意义）—— 请重新核对翻页判据');
+            assert.ok(/export type ConnectorPage/.test(discoverTs) && /totalCount: number/.test(discoverTs),
+                'fetchConnectorMarket 必须返回 ConnectorPage（含 totalCount）');
+            assert.ok(/return \{ items: out, totalCount: numOf\(data, 'total_count'\) \}/.test(discoverTs),
+                '必须真的把内核 total_count 解析出来');
+            const cnLoadMarket = connSrc.slice(connSrc.indexOf('async function loadMarket('), connSrc.indexOf('function onLoadMore('));
+            assert.ok(/result\.totalCount > 0 && merged\.length >= result\.totalCount/.test(cnLoadMarket),
+                '翻页必须以 total_count 判末页（否则钳页后无限重复请求）');
+            assert.ok(/!reset && !grew/.test(cnLoadMarket),
+                '翻页必须有「本页零新增即末页」的兜底（钳页/上游游标重复的通用判据）');
+            assert.ok(!/const items: MarketConnector\[\] = await fetchConnectorMarket/.test(cnLoadMarket),
+                '不得回退到只接 items 的旧形态');
+
+            // 51-d) 「我的连接器」计数不得把未授权的 CLI 算进去（cli/list 是编译期全表）
+            const kernelCliApi = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'mcp_cli_api.rs'), 'utf8');
+            assert.ok(/for \(i, c\) in featured::CLI_CONNECTORS\.iter\(\)\.enumerate\(\)/.test(kernelCliApi),
+                '内核 cli/list 已改为按实际安装过滤（本检查失去意义）—— 请重新核对计数口径');
+            assert.ok(/const myConnectorCount: ComputedRef<number>/.test(connSrc), '必须有用 myConnectorCount 计算属性');
+            const cnt = connSrc.slice(connSrc.indexOf('const myConnectorCount'), connSrc.indexOf('const categoryTabs'));
+            assert.ok(/cliList\.value\[i\]\.installed && cliList\.value\[i\]\.authorized/.test(cnt),
+                '计数只算已安装且已授权的 CLI 套件');
+            assert.ok(/n: myConnectorCount\.toString\(\)/.test(connSrc), '入口卡必须绑定 myConnectorCount');
+            assert.ok(!/n: \(installed\.length \+ cliList\.length\)/.test(connSrc),
+                '不得回退到 installed.length + cliList.length（未授权 CLI 也会被计入）');
+
+            // 51-e) 作用域标签不得直接画内核原始码 global/workspace
+            assert.ok(/function scopeLabel\(scope: string\)/.test(skillsSrc), '必须有 scopeLabel 归一');
+            assert.ok(/\{\{ scopeLabel\(skill\.scope\) \}\}/.test(skillsSrc), '卡片必须用 scopeLabel 而不是裸 scope');
+            assert.ok(!/skill\.scope\.length > 0 \? skill\.scope/.test(skillsSrc), '不得回退到直接画内核原始码');
+            for (const l of ['zh-Hans', 'zh-Hant', 'en', 'de', 'ja', 'ru', 'el', 'es', 'fr', 'pt', 'ro', 'vi']) {
+                const pack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', l + '.json'), 'utf8'));
+                assert.ok(typeof pack['discover.scopeWorkspace'] === 'string' && pack['discover.scopeWorkspace'].length > 0,
+                    l + ' 缺 discover.scopeWorkspace（真机会显示裸 key）');
+            }
+
+            // 51-f) 技能 isInstalled：① 市场名+slug 精确命中；② 目录名回退对【全部】记录生效
+            //       —— 内核 install 目标只由 slug 决定、与市场无关且同名覆盖，
+            //       按市场隔离回退会让「+」静默毁掉另一个市场的同槽位安装。
+            const skIsInst2 = skillsSrc.slice(skillsSrc.indexOf('function isInstalled('), skillsSrc.indexOf('async function bootstrap('));
+            assert.ok(/list\[i\]\.marketSlug === slug && list\[i\]\.market === market/.test(skIsInst2),
+                'isInstalled 的精确命中必须同时比 marketSlug 与 market（只比 slug 则跨市场同 slug 全部误亮）');
+            assert.ok(/const market: string = marketName\.value/.test(skIsInst2), 'isInstalled 必须取当前源');
+            assert.ok(!/marketSlug\.length > 0\) continue/.test(skIsInst2),
+                '目录名回退不得跳过有市场元数据的记录（内核 install 目标与市场无关，按市场隔离会让「+」覆盖另一市场的安装）');
+            assert.ok(skIsInst2.includes("slug.replace(/[^a-zA-Z0-9._-]/g, '')"),
+                '裸 slug 的目录名候选必须按内核 strip_to_slug_chars 剥离非法字符（判据用字面量 includes，避免正则转义误伤）');
+            // 内核契约：install 目标目录只由 slug 决定，且已存在时会被替换
+            const kernelSkillsMarket2 = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'skills', 'market.rs'), 'utf8');
+            assert.ok(/let target = skills_dir\.join\(dir_name\)/.test(kernelSkillsMarket2),
+                '内核 install 目标已变（本检查失去意义）—— 请重新核对 isInstalled 的槽位语义');
+            assert.ok(/if target\.exists\(\)/.test(kernelSkillsMarket2) && /rename\(&target, &backup\)/.test(kernelSkillsMarket2),
+                '内核不再覆盖同名目标（本检查失去意义）—— 请重新核对 isInstalled 的槽位语义');
+
+            console.log('PASS  discover-review-2(mobile): 技能启停/卸载补传 scope（内核只认 workspace，缺省必 404）; ' +
+                'isInstalled 精确命中按「市场名+slug」双维、目录名回退按槽位占用（内核 install 目标与市场无关且同名覆盖，' +
+                '上一轮按市场隔离回退的写法已被本轮推翻——它会让「+」静默毁掉另一市场的同槽位安装）; ' +
+                '分类表加快照代次守卫（切源前慢响应不再覆盖新源分类）; ' +
+                '连接器翻页改看 total_count + 零新增兜底（魔搭钳页后不再无限空转）; ' +
+                '「我的连接器」计数只算已授权 CLI（cli/list 是编译期全表）; 作用域标签不再直出内核原始码');
+        }
+
+        console.log('PASS  discover-review(mobile): 已安装项仅在「我的技能/连接器」内展示; bootstrap 逐路兜底不再永久 loading; 错误分槽不被并发抹掉; i18n 占位符改走带参重载（定时任务页 7 处一并修复，真实 vue-i18n 实跑验证）; CLI 条目不给「+」且按 authorized 计入已安装; 技能 isInstalled 按市场隔离; 内置图标 ' + builtin.length + ' 个全部入包并映射 /static/');
+    }
+    /* ─── 定时任务新建面板：模型 / 技能 / 连接器与输入框同口径（2026-12-15 用户报障） ───
+       旧实现只有一个自带的模型 action-sheet（技能 / 连接器根本选不了），且模型清单走另一套 UI。
+       现在面板复用首页同一套 app-model-sheet / app-plus-sheet（宿主 = 定时任务页），提交时：
+       技能拼成 「/<id> 」 前缀（与输入框 skillPrefix 同构，内核按 prompt 文本识别技能意图）；
+       连接器**所见即所提交**：面板勾着哪些这次任务就能用哪些（初值取自输入框，空勾 = 一个都不给）；
+       锁 1：面板不再自带模型 action-sheet；
+       锁 2：面板声明 open-model / open-plus 与受控 props，提交带 thinkingDepth / contextLength / mcpServers；
+       锁 3：宿主页渲染两张选择器并接事件，打开表单时把上次选择清干净；
+       锁 4：addLoopTask 把三个新字段写进 form（mcpServers 走 JSON 数组串）；
+       锁 5：内核 LoopTask 落 mcpServers，非法输入 400 拒绝（不静默退化成全开）。 */
+    {
+        const loopSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-loop-task-sheet', 'app-loop-task-sheet.uvue'), 'utf8');
+        const schedPage = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+        const discoverSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
+        const kernel = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'loop_task.rs'), 'utf8');
+        const kernelApi = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'loop_api.rs'), 'utf8');
+        assert.ok(loopSheet.indexOf('modelSheetVisible') < 0 && loopSheet.indexOf('modelActions') < 0,
+            'loop task sheet must drop its private model action-sheet (skills/connectors were unreachable)');
+        assert.ok(/\(e: 'open-model'\): void/.test(loopSheet) && /\(e: 'open-plus'\): void/.test(loopSheet),
+            'loop task sheet must ask the host to open the shared model / plus pickers');
+        assert.ok(/props\.selectedSkills\.forEach/.test(loopSheet) && /prefix \+= '\/' \+ id \+ ' '/.test(loopSheet),
+            'loop task sheet must fold selected skills into the same slash prefix the composer sends');
+        assert.ok(/thinkingDepth: props\.think/.test(loopSheet) && /contextLength: isNaN\(ctx\) \? 0 : ctx/.test(loopSheet)
+            && /mcpServers: names/.test(loopSheet),
+            'loop task submit must carry thinkingDepth / contextLength / mcpServers');
+        /* 【codereview 2026-12-15】三处「面板和输入框说的不是一回事」的修正锁：
+           锁 A：连接器所见即所提交（旧实现 untouched → 不带选集 = 内核全开，而面板初值取自输入框、
+                 聊天会话默认一个都没勾 → 界面零勾选、任务却全开）；
+           锁 B：模型选择器在定时任务里必须是受控模式（detached）—— 旧实现读全局 env，
+                 打勾打的是聊天会话的模型，点一下模型还把聊天的思考档/上下文一起钉进任务；
+           锁 C：宿主只回写用户点中的那一项（kind）。 */
+        assert.ok(loopSheet.indexOf('connectorDirty') < 0,
+            'the loop sheet must not keep the "untouched picker = unrestricted" third state: what the picker shows is what the task gets');
+        const pickBlock = loopSheet.slice(loopSheet.indexOf('const names: string[] = []'), loopSheet.indexOf('const ctx: number = parseInt'));
+        assert.ok(/Object\.keys\(props\.connectorStates\)\.forEach/.test(pickBlock)
+            && /props\.connectorStates\[key\] === true/.test(pickBlock) && !/picked/.test(pickBlock),
+            'the loop sheet must always build mcpServers from the picker state (no opt-in bypass)');
+        assert.ok(schedPage.indexOf(':detached="true" :model="loopModel"') > 0,
+            'the scheduled-tasks page must drive app-model-sheet in detached (props-controlled) mode: task picks must not read/write the chat session selection');
+        assert.ok(/if \(kind === 'model' \|\| kind === 'all'\) loopModel\.value = model/.test(schedPage)
+            && /if \(kind === 'think' \|\| kind === 'all'\) loopThink\.value = think/.test(schedPage)
+            && /if \(kind === 'context' \|\| kind === 'all'\) loopContext\.value = context/.test(schedPage),
+            'onLoopModelChange must only take the field the user actually picked (kind): the picker echoes the other two verbatim');
+        assert.ok(/loopConnectors\.value = syncConnectorsFromInput\(\)/.test(schedPage)
+            && (schedPage.match(/syncConnectorsFromInput\(\)/g) || []).length >= 3,
+            'the form must seed the connector selection from the composer both when it opens AND when the picker opens (otherwise "never opened the picker" = no connectors while the input shows some)');
+        assert.ok(schedPage.indexOf('<app-model-sheet :visible="loopModelSheetVisible"') > 0
+            && schedPage.indexOf('<app-plus-sheet :visible="loopPlusSheetVisible"') > 0,
+            'scheduled-tasks page must host the same model / plus pickers the home composer uses');
+        assert.ok(schedPage.indexOf('@open-model="onOpenLoopModel"') > 0 && schedPage.indexOf('@open-plus="onOpenLoopPlus"') > 0,
+            'the loop sheet must be wired to the page-hosted pickers');
+        assert.ok(/loopSkills\.value = \[\]/.test(schedPage) && /loopConnectors\.value = syncConnectorsFromInput\(\)/.test(schedPage),
+            'opening the form must reset the previous model/skill/connector picks (connectors re-seeded from the composer, not left from the last task)');
+        assert.ok(/if \(task\.thinkingDepth\.length > 0\)/.test(discoverSrc) && /task\.contextLength\.toString\(\)/.test(discoverSrc)
+            && /JSON\.stringify\(task\.mcpServers as string\[\]\)/.test(discoverSrc),
+            'addLoopTask must post thinkingDepth / contextLength / mcpServers');
+        assert.ok(/pub mcp_servers: Option<Vec<String>>/.test(kernel),
+            'kernel LoopTask must persist the connector selection (mcpServers)');
+        assert.ok(/mcpServers must be a JSON array of names/.test(kernelApi),
+            'kernel loop/add must reject a malformed mcpServers instead of silently running unrestricted');
+        assert.ok(/fn parse_mcp_servers_field\(raw: Option<&str>\) -> Result<Option<Vec<String>>, String>/.test(kernelApi)
+            && /None => return Err\(ERR\.to_string\(\)\)/.test(kernelApi),
+            'kernel loop/add must reject non-string elements too (["a",1] silently degrading to ["a"] / [] flips a picker selection into "no connectors")');
+        assert.ok(/match parse_mcp_servers_field\(form\.mcp_servers\.as_deref\(\)\) \{[\s\S]{0,200}?"code": 400/.test(kernelApi),
+            'kernel loop/add must answer 400 when the mcpServers field is malformed (never silently fall back to unrestricted)');
+        /* 内核定时任务路径的「连接器轴」必须与工具门同义（mod.rs 对交互路径的硬要求）：
+           任务没带选集 = gate: None = 放行全部已启用连接器 → 技能清单也必须是「没有选择轴」(None)。
+           旧实现给的是 Some(空集)（= 一个连接器都不许），于是工具全开、连接器名下的技能却被抹掉。 */
+        const loopRunner = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
+        assert.equal((loopRunner.match(/with_connectors\(connector_axis\.clone\(\)\)/g) || []).length, 2,
+            'loop_runner must hand the skills registry the same connector axis the tool gate uses (Option: Some = task pick, None = unrestricted)');
+        assert.ok(!/with_connectors\(Some\(picked_connectors/.test(loopRunner),
+            'loop_runner must not collapse a missing selection into Some(empty) for the skills listing (gate stays None = unrestricted)');
+        assert.ok(/\.mcp_servers\s*\n?\s*\.as_ref\(\)\s*\n?\s*\.map\(\|names\| names\.iter\(\)\.cloned\(\)\.collect\(\)\)/.test(loopRunner),
+            'loop_runner must build the axis with .as_ref().map(...) so None stays None');
+        console.log('PASS  loop-sheet-parity(mobile): 定时任务新建面板复用输入框的模型/技能/连接器选择器（模型选择器受控、只回写点中的那一项）；技能走 /id 前缀、连接器所见即所提交（与输入框同一份初值，不再有「没动过就全开」的第三态）、内核 loop/add 落 mcpServers 且非法输入 400');
+    }
+
+    // ===== 报障「技能/连接器分类条无法左右滑动」+「加载转圈是蓝色，和消息的加载更多不统一」=====
+    {
+        const pageChars = [
+            ['discover-skills', readUvue('pages', 'discover-skills')],
+            ['discover-connectors', readUvue('pages', 'discover-connectors')],
+            ['scheduled-tasks', readUvue('pages', 'scheduled-tasks')]
+        ];
+        const chatRef = readUvue('components', 'app-chat');
+        /* 参照实现（消息顶部「加载更多」的那枚转圈）必须仍是双色环 + 0.8s linear 无限转，
+           否则本节的「统一」口径就失去基准。 */
+        const chatSpin = cssRule(chatRef, '&__earlier-spin');
+        assert.ok(/border-color: var\(--color-border\);/.test(chatSpin)
+            && /border-top-color: var\(--color-primary\);/.test(chatSpin)
+            && /animation-duration: 0\.8s;/.test(chatSpin)
+            && /animation-iteration-count: infinite;/.test(chatSpin)
+            && /animation-timing-function: linear;/.test(chatSpin),
+            'app-chat__earlier-spin 变了：它是全站转圈的基准形态（底环 --color-border + 亮弧 --color-primary，0.8s linear 无限转）');
+        for (const [name, src] of pageChars) {
+            /* ① 转圈统一：rice-loading 的默认色写死 #1989fa（支付宝蓝），蒸汽模式下还会落到原生
+               loading 组件上 —— 与消息翻页那枚纯 CSS 双色环不是一套视觉，用户一眼就看出来。 */
+            assert.ok(!/<rice-loading/.test(src),
+                name + ' 不得再渲染 rice-loading 转圈（默认色写死 #1989fa 蓝，与消息「加载更多」的 CSS 双色环不统一）');
+            const spin = cssRule(src, '&__loading-spin');
+            assert.ok(spin.length > 0, name + ' 的列表加载态必须渲染 __loading-spin');
+            assert.ok(/border-color: var\(--color-border\);/.test(spin) && /border-top-color: var\(--color-primary\);/.test(spin),
+                name + ' 的加载转圈必须是双色环（底环 --color-border + 亮弧 --color-primary），与消息翻页同款');
+            assert.ok(/animation-duration: 0\.8s;/.test(spin) && /animation-iteration-count: infinite;/.test(spin)
+                && /animation-timing-function: linear;/.test(spin),
+                name + ' 的加载转圈节奏必须是 0.8s linear 无限转（与消息翻页同节奏）');
+            const keyName = (spin.match(/animation-name:\s*([A-Za-z0-9_-]+);/) || [])[1];
+            assert.ok(keyName != null && new RegExp('@keyframes ' + keyName + '\\s*\\{').test(src),
+                name + ' 的 animation-name(' + keyName + ') 必须有同名 @keyframes，否则只有一枚静止的环');
+            assert.ok(new RegExp('class="[a-z]+__loading-spin"').test(src),
+                name + ' 模板里必须真的渲染出 __loading-spin 节点（只有样式没有节点 = 加载态空白）');
+        }
+        for (const [name, prefix] of [['discover-skills', 'dskills'], ['discover-connectors', 'dconn']]) {
+            const src = readUvue('pages', name);
+            /* ② 横滑：横向 scroll-view 的可滚动范围 = 子内容宽度 − 视窗宽度。scroll-view 自身
+               flex-direction 默认 column，旧版把胶囊包在 __srcs-row / __cats-row 里 —— 这层 wrapper
+               被拉成「恰好等于视窗宽」→ scrollWidth == clientWidth → 溢出视窗的分类永久滑不到。 */
+            assert.ok(!new RegExp(prefix + '__(srcs|cats)-row').test(src),
+                name + ' 不得再给横滑条套内层 wrapper：wrapper 会被拉成视窗宽，scrollWidth == clientWidth 就再也滑不动');
+            for (const cls of ['srcs', 'cats']) {
+                const row = cssRule(src, '&__' + cls);
+                assert.ok(/flex-direction: row;/.test(row),
+                    name + ' __' + cls + '（横滑 scroll-view 自己）必须 flex-direction: row —— 那才是横滑容器的主轴方向');
+                /* 视窗宽必须显式：不写 width 时容器按内容撑开，父容器一旦 align-items: center/flex-start
+                   就会把横滑视窗撑成内容宽 → scrollWidth == clientWidth，又滑不动（官方示例同样写 width: 100%）。 */
+                assert.ok(/width: 100%;/.test(row),
+                    name + ' __' + cls + ' 必须显式 width: 100%（视窗宽 = 父宽，才保证有滚动范围）');
+            }
+            for (const item of ['&__src', '&__cat']) {
+                assert.ok(/flex-shrink: 0;/.test(cssRule(src, item)),
+                    name + ' 的 ' + item + ' 必须 flex-shrink: 0，否则标签被压回视窗宽、依旧不溢出');
+            }
+            const pad = cssRule(src, '&__row-pad');
+            assert.ok(/width: 16px;/.test(pad) && /flex-shrink: 0;/.test(pad),
+                name + ' 的首尾 16px 内边距占位块（__row-pad）必须定宽且不收缩');
+            /* 末枚胶囊自带 margin-right: 8px 也计入滚动内容 → 尾部占位必须只给 8px，
+               否则滚动到最右时右边空 24px、左侧却只有 16px（左右不对称）。 */
+            assert.ok(/&--end\s*\{[\s\S]{0,80}?width: 8px;/.test(pad),
+                name + ' 尾部占位块（__row-pad--end）必须是 8px —— 末枚胶囊的 margin-right: 8px 已占 8px，左右才对称');
+            assert.equal((src.match(new RegExp('class="' + prefix + '__row-pad"', 'g')) || []).length, 2,
+                name + ' 两条横滑条的首端各需一块 __row-pad（共 2 块）');
+            assert.equal((src.match(new RegExp('class="' + prefix + '__row-pad ' + prefix + '__row-pad--end"', 'g')) || []).length, 2,
+                name + ' 两条横滑条的尾端各需一块 __row-pad--end（共 2 块）');
+            /* 子项必须直接挂在 scroll-view 上：横滑容器只认自己的直接子节点宽度。 */
+            const srcRow = src.slice(src.indexOf('class="' + prefix + '__srcs"'), src.indexOf('class="' + prefix + '__cats"'));
+            assert.ok(/_row-pad"><\/view>[\s\S]*v-for/.test(srcRow),
+                name + ' 渠道商胶囊必须直接作为横滑 scroll-view 的子节点渲染');
+        }
+        console.log('PASS  discover-scroll-spin(mobile): 技能/连接器两条横滑条（渠道源 + 分类）改回官方形态——flex-direction: row 写在 scroll-view 自己身上、胶囊直接挂载且 flex-shrink: 0（旧版 wrapper 被拉成视窗宽，scrollWidth == clientWidth 导致溢出分类永久滑不到），左右 16px 内边距改由首尾占位块给；技能/连接器/定时任务三页的加载转圈全部换成消息「加载更多」同款纯 CSS 双色环（0.8s linear 无限转），rice-loading 的写死 #1989fa 蓝 + 原生 loading 组件已清除');
+    }
+
+    // ===== 定时任务「运行记录」（2026-12-17：右栏/弹层展示执行记录，而非把历次执行塞进运行时会话）=====
+    {
+        const root = path.join(__dirname, '..', '..');
+        const kernelTask = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'loop_task.rs'), 'utf8');
+        const kernelLoopApi = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'loop_api.rs'), 'utf8');
+        const kernelMod = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        const kernelRunner = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
+        const deviceLink = fs.readFileSync(path.join(root, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+        const adminGo = fs.readFileSync(path.join(root, 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
+        const runsSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-loop-runs-sheet', 'app-loop-runs-sheet.uvue'), 'utf8');
+        const sched = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+        const discover = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
+
+        /* ① 数据源：内核两条 GET 端点（索引 + 单次详情），且索引里不带答复全文
+              （否则列表响应直接把右栏/弹层撑爆）。 */
+        assert.ok(/\.route\("\/web\/chat\/loop\/history", get\(loop_api::history\)\)/.test(kernelMod)
+            && /\.route\("\/web\/chat\/loop\/run", get\(loop_api::run\)\)/.test(kernelMod),
+            'kernel must expose GET /web/chat/loop/history and GET /web/chat/loop/run');
+        assert.ok(/pub async fn history\(/.test(kernelLoopApi) && /pub async fn run\(/.test(kernelLoopApi),
+            'loop_api.rs must implement history() and run() handlers');
+
+        /* ② 两处中转白名单必须同时放行：移动端/桌面走 device_link 中转，网页端走 admin 中转。
+              漏一处 = 端点上「404」，用户看到的是「运行记录加载失败」。 */
+        for (const [name, src] of [['device_link.rs', deviceLink], ['gwork.go', adminGo]]) {
+            assert.ok(src.indexOf('"/web/chat/loop/history"') > 0 && src.indexOf('"/web/chat/loop/run"') > 0,
+                name + ' must whitelist both /web/chat/loop/history and /web/chat/loop/run (a missing entry 404s the runs panel)');
+        }
+
+        /* ③ 每次执行携带上次结果：内核把上一次的答复摘要注入本轮指令（WorkBuddy 同款语义）。 */
+        assert.ok(kernelRunner.indexOf('【上次执行结果】') > 0,
+            'loop_runner must inject the previous run summary into the next run (【上次执行结果】)');
+        assert.ok(/一次都没跑过 → None/.test(kernelTask),
+            'loop_task must not inject a "previous result" note on the very first run (nothing ran yet)');
+
+        /* ④ 移动端 API 层：GET（不是 POST，内核白名单按方法）+ 两个路径 + running 字段。
+              旧实现只读 loop/list 的 lastResult（一句话、最多 500 字、只有最后一次），
+              既看不到历次执行，也点不进某一次到底跑了什么。 */
+        assert.ok(/request\('GET', '\/web\/chat\/loop\/history'/.test(discover)
+            && /request\('GET', '\/web\/chat\/loop\/run'/.test(discover),
+            'mobile gwork-discover must fetch /web/chat/loop/history and /web/chat/loop/run via GET');
+        assert.ok(/out\.running = payload\['running'\] === true/.test(discover),
+            'mobile history wrapper must carry the running flag (it drives the 运行中 placeholder + polling)');
+        assert.ok(/1 => 'completed'|status\.length === 0\) status = item\['completed'\] !== false \? 'completed' : 'interrupted'/.test(discover),
+            'mobile run row parsing must fall back to completed/interrupted for legacy records without a status key');
+
+        /* ⑤ 运行记录弹层：列表 → 详情两态；详情要打 run 端点，且带在途代次守卫。 */
+        assert.ok(runsSheet.indexOf('<app-sheet') > 0 && runsSheet.indexOf(':show-back="detailRunId.length > 0"') > 0,
+            'app-loop-runs-sheet must be a two-level sheet (list → detail) with the back arrow switched on in detail mode');
+        assert.ok(/fetchLoopHistory\(props\.taskId\)/.test(runsSheet) && /fetchLoopRun\(props\.taskId, runId\)/.test(runsSheet),
+            'the runs sheet must load the index for the list and /loop/run for a single record');
+        assert.ok(runsSheet.indexOf('listSeq') > 0 && runsSheet.indexOf('detailSeq') > 0,
+            'the runs sheet must drop late responses (list/detail sequence guards): quick task switches must not paint the previous task');
+        assert.ok(/if \(h\.running\) schedulePoll\(\)/.test(runsSheet) && /clearTimeout\(pollTimer\)/.test(runsSheet),
+            'the runs sheet must poll only while the task is running and must clear the timer when it stops/unmounts');
+        assert.ok(/return cur\.answer\.length > 0 \? cur\.answer : cur\.result/.test(runsSheet),
+            'the detail answer must fall back to result for legacy records (they only carried result)');
+        /* 老索引条目没有 runId：旧实现直接 return（点了没反应），而 /loop/run 对空 runId 只会回最新一条
+           （点 A 显示 B）。现在本地把这条索引当详情渲染，并且不再发请求。 */
+        assert.ok(/function legacyDetailOf\(row: LoopRunRow\): LoopRunDetail/.test(runsSheet)
+            && /detailRunId\.value = LOCAL_DETAIL_MARK/.test(runsSheet)
+            && /detailRunId\.value === LOCAL_DETAIL_MARK/.test(runsSheet),
+            'legacy index rows (no runId) must open a locally-built detail instead of being a dead tap');
+        assert.ok(/v-for="\(row, ri\) in runs" :key="'run-' \+ row\.runId \+ '-' \+ ri"/.test(runsSheet),
+            'the runs list key must include the index: legacy records share an empty runId and would collide');
+        assert.ok(runsSheet.indexOf('v-html') < 0 && runsSheet.indexOf('<app-md-text') > 0,
+            'the detail answer must render through app-md-text (no raw v-html in uvue)');
+
+        /* ⑧ 行数封顶只走 text 的 max-lines 组件属性（CSS 里的 max-lines 是无效 UCSS）。 */
+        for (const [name, src] of [['app-loop-runs-sheet.uvue', runsSheet], ['scheduled-tasks/index.uvue', sched]]) {
+            const styleBlock = src.slice(src.lastIndexOf('<style'), src.lastIndexOf('</style>'));
+            assert.ok(!/max-lines\s*:/.test(styleBlock),
+                name + ': <style> 里的 max-lines 是无效 UCSS，不得回潮（真机截断静默失效）');
+        }
+        assert.ok(/<text class="app-loop-runs__summary" max-lines="3">/.test(runsSheet),
+            'runs sheet: 摘要必须带 max-lines="3" 组件属性');
+        assert.ok(/<text class="scheduled__card-prompt" max-lines="2">/.test(sched)
+            && /<text class="scheduled__card-result" max-lines="6">/.test(sched),
+            'scheduled-tasks: 指令/结果卡的截断必须走 text max-lines 组件属性（2 行 / 6 行）');
+
+        /* ⑥ 任务卡 / 结果卡 / ⋯ 菜单三处入口，+ 返回键先关弹层。 */
+        assert.ok(/@click="onOpenRuns\(task\)"/.test(sched)
+            && (sched.match(/@click="onOpenRuns\(task\)"/g) || []).length >= 2,
+            'both the task card and the result card must open the runs sheet on tap');
+        assert.ok(/@click\.stop="onOpenMenu\(task\)"/.test(sched),
+            'the ⋯ button must stop propagation, otherwise opening the menu also opens the runs sheet');
+        assert.ok(/\{ name: t\('scheduled\.runs\.title'\), value: 'runs'/.test(sched) && /key === 'runs'\) onOpenRuns\(task\)/.test(sched),
+            'the card ⋯ menu must also offer 运行记录 (discoverable entry)');
+        assert.ok(/if \(runsVisible\.value\) \{[\s\S]{0,300}?return true/.test(sched),
+            'onBackPress must close the runs sheet before falling through to the system back');
+        /* 弹层内部还有一级（列表 → 某次执行详情）：返回键必须先让详情退回列表（handleBack），
+           否则一按返回连列表一起丢；组件侧要真暴露 handleBack，宿主侧要真调到。 */
+        assert.ok(/defineExpose\(\{ handleBack \}\)/.test(runsSheet) && /function handleBack\(\): boolean/.test(runsSheet),
+            'app-loop-runs-sheet must expose handleBack() so the host back key can step detail → list');
+        assert.ok(/runsSheetRef\.value[\s\S]{0,80}?inst\.handleBack\(\)/.test(sched)
+            && /ref="runsSheetRef"/.test(sched),
+            'scheduled-tasks onBackPress must consult the sheet handleBack() (and it must be bound with a ref)');
+        assert.ok(/<app-loop-runs-sheet :visible="runsVisible" :task-id="runsTaskId" :task-name="runsTaskName"/.test(sched),
+            'scheduled-tasks page must host app-loop-runs-sheet');
+        assert.ok(/onCloseRuns\(\): void \{[\s\S]{0,200}?void loadAll\(\)/.test(sched),
+            'closing the runs sheet must refetch the task list (a run may have just finished)');
+        /* 返回键关闭弹层这条出口也必须走 onCloseRuns()：直接置 false 会跳过重拉，
+           卡片上的「运行中」徽标 / 上次执行时间就永远停在上一次快照上。 */
+        assert.ok(/inst\.handleBack\(\)\) return true[\s\S]{0,400}?onCloseRuns\(\)[\s\S]{0,40}?return true/.test(sched),
+            'the back-key close path must go through onCloseRuns() (it refetches the task list), not just flip runsVisible');
+        assert.ok(/v-if="task\.running" class="scheduled__card-running"/.test(sched),
+            'the task card must show the running badge from loop/list.running');
+
+        /* ⑨ 两种 404 必须各有收尾（重试永远不会成功，不能给死循环的错误页）：
+              · 任务已被内核移除（目标达成 / 跑满轮次，连运行记录一起删）→ 整层收起；
+              · 这一次执行已被挤出索引（详情文件被 prune 删掉）→ 退回列表重拉。
+           内核用 description 区分（Task not found / Run not found），API 层翻成可辨识标记。 */
+        assert.ok(/export const LOOP_TASK_GONE/.test(discover) && /export const LOOP_RUN_GONE/.test(discover)
+            && /export function isLoopTaskGone/.test(discover) && /export function isLoopRunGone/.test(discover),
+            'gwork-discover must expose distinguishable markers for the two 404s (task gone / run gone)');
+        assert.ok(/String\(body\.code \?\? ''\) === '404'\) throw new Error\(LOOP_TASK_GONE\)/.test(discover),
+            'fetchLoopHistory must translate 404 into LOOP_TASK_GONE (task auto-removed by the kernel)');
+        assert.ok(/desc === 'Task not found'\) throw new Error\(LOOP_TASK_GONE\)[\s\S]{0,80}?throw new Error\(LOOP_RUN_GONE\)/.test(discover),
+            'fetchLoopRun must split the two 404s by the kernel description (Task not found / Run not found)');
+        assert.ok(/if \(isLoopTaskGone\(err\)\) \{[\s\S]{0,120}?emit\('close'\)/.test(runsSheet)
+            && /if \(isLoopRunGone\(err\)\) \{[\s\S]{0,120}?closeDetail\(\)/.test(runsSheet),
+            'the sheet must close itself when the task is gone and fall back to the list when the run is gone');
+        assert.ok(/if \(isLoopTaskGone\(err\)\) \{[\s\S]{0,160}?emit\('close'\)/.test(runsSheet)
+            && /if \(isLoopRunGone\(err\)\) \{[\s\S]{0,160}?closeDetail\(\)/.test(runsSheet),
+            'both the list load and the detail load must handle the 404s (not just one of them)');
+        /* 内核 lastResult 必须保持旧口径（答复正文前 500 字），不能换成 160 字的摘要：
+           移动端「结果」页签整段渲染它，桌面端任务卡靠它找 [GOAL_ACHIEVED]。 */
+        assert.ok(/task\.last_result = Some\(last_result_text\.chars\(\)\.take\(500\)\.collect\(\)\)/.test(kernelTask)
+            && /let last_result_text = if run\.answer\.trim\(\)\.is_empty\(\)/.test(kernelTask),
+            'kernel lastResult must stay the first 500 chars of the ANSWER (not the 160-char summary)');
+
+        /* ⑦ 12 语言词条：键集合齐全 + 具名占位符一致（{n}/{d}）。 */
+        const langs = ['zh-Hans', 'zh-Hant', 'en', 'de', 'ja', 'ru', 'el', 'es', 'fr', 'pt', 'ro', 'vi'];
+        const need = ['title', 'empty', 'loading', 'loadFailed', 'detailFailed', 'justNow', 'runningHint',
+            'statusCompleted', 'statusInterrupted', 'statusError', 'statusRunning', 'iteration', 'duration',
+            'goalAchieved', 'prompt', 'result', 'noResult', 'steps', 'stepsEmpty', 'open'];
+        const base = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', 'zh-Hans.json'), 'utf8'));
+        const ph = (v) => (v.match(/\{[A-Za-z]+\}/g) || []).sort().join(',');
+        for (const l of langs) {
+            const pack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', l + '.json'), 'utf8'));
+            for (const k of need) {
+                const key = 'scheduled.runs.' + k;
+                assert.ok(typeof pack[key] === 'string' && pack[key].length > 0,
+                    l + '.json is missing ' + key + ' (runs sheet / task card would show the raw key)');
+                assert.equal(ph(pack[key]), ph(base[key]),
+                    l + '.json ' + key + ' placeholder mismatch vs zh-Hans');
+            }
+        }
+        console.log('PASS  loop-runs(mobile+kernel+relay): 定时任务改为「运行记录」——内核 /loop/history（轻量索引 + running）与 /loop/run（单次详情）两条 GET、device_link 与 admin 两处中转白名单同时放行；移动端新增 app-loop-runs-sheet（列表 → 点开某一次的执行详情：指令/答复全文/工具步骤，四个状态三档徽标 + 运行中占位卡 + 4s 轮询 + 在途代次守卫），任务卡与结果卡点击进入、⋯ 菜单补「运行记录」、返回键先关弹层；内核每轮注入【上次执行结果】携带上次执行结果；12 语言 20 词条补齐');
+    }
+
+    // ===== 移动端「电脑控制」入口与风险确认（2026-12-17 code review）=====
+    // 时序/状态归属类缺陷由 build/sim-computer-use.cjs 的行为级仿真覆盖（12 场景）；
+    // 这里只钉「形态」：入口接线、护栏不被绕过、失败必须可见、白名单两端同步。
+    {
+        const root = path.join(__dirname, '..', '..');
+        const plusSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
+        const deviceLink = fs.readFileSync(path.join(root, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+        const adminGo = fs.readFileSync(path.join(root, 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
+        const kernelMod = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        const sched = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+        const chat = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
+        const plusCode = plusSheet.slice(plusSheet.indexOf('<script'), plusSheet.indexOf('</script>'));
+
+        /* ① 入口必须真的接上（首页 + 对话页），定时任务面板必须整行隐藏（内核 loop/add 无此入参）。 */
+        assert.ok(/:show-computer="true"/.test(homeSrc) && /:show-computer="true"/.test(chat),
+            '首页与对话页都必须挂 show-computer=true（否则手机上根本看不到电脑控制入口）');
+        assert.ok(/:show-computer="false"/.test(sched),
+            '定时任务面板必须 show-computer=false：内核 loop/add 没有电脑控制入参，不给点了没反应的假入口');
+        assert.ok(/<view v-if="showComputer" class="app-plus__opt">/.test(plusSheet),
+            '入口行必须由 showComputer 控制');
+
+        /* ② 打开必须过风险确认：勾选 + 有会话 + 在线 + 内核支持，四者缺一不可，且模板上必须真的禁用。 */
+        assert.ok(/computerAck\.value && hasSession\.value && deviceOnline\.value && computerSelectable\.value/.test(plusCode),
+            'canTurnOn 必须同时要求勾选/有会话/在线/内核支持');
+        assert.ok(/if \(!canTurnOn\.value\) return/.test(plusCode),
+            'onComputerOn 必须有 canTurnOn 兜底（按钮置灰之外再挡一层）');
+        assert.ok(/v-model="computerAck"/.test(plusSheet) && /home\.computer\.ack/.test(plusSheet),
+            '必须真的渲染风险确认勾选框');
+        /* 勾选态每次进入都要清零：确认是「这一次开启」的授权，上一轮勾过不能替这一轮背书。 */
+        assert.ok(/computerAck\.value = false/.test(plusCode) && /function resetSearch\(\)/.test(plusCode)
+            && /resetSearch\(\)[\s\S]{0,80}?openView|openView\(next: SheetView\): void \{[\s\S]{0,80}?resetSearch\(\)/.test(plusCode),
+            '进入二级页 / 返回一级 / 重开弹层都必须经 resetSearch 清掉勾选态');
+
+        /* ③ 失败必须可见：移动端 2026-11-30 起禁用 toast，hook 的 console.warn 用户看不见。
+              未受理时上方三条 hint 已经解释了原因，不得再弹「切换失败」造成误导。 */
+        assert.ok(/const computerError: Ref<string> = ref<string>\(''\)/.test(plusCode)
+            && /v-if="computerError\.length > 0"/.test(plusSheet),
+            '必须有行内错误位（禁用 toast 后失败只能落在这里）');
+        assert.ok(/let accepted: boolean = false/.test(plusCode) && /accepted = true/.test(plusCode),
+            '未受理时 hook 会同步回调 onDone(false)：必须用「先置 false 的 let」，'
+            + '否则回调里读到尚未初始化的 const 会抛 TDZ ReferenceError');
+        assert.ok(/if \(accepted\) computerError\.value = t\('home\.computer\.failed'\)/.test(plusCode),
+            '只有「受理后失败」才报通用失败文案；未受理时原因已由 readonly/needSession/deviceOffline 提示');
+        assert.ok(/view\.value = 'main'[\s\S]{0,10}?return|if \(ok\) \{[\s\S]{0,120}?view\.value = 'main'/.test(plusCode),
+            '只有成功才允许回一级页；未受理/失败必须留在本页（否则用户点了「关闭」却像什么都没发生）');
+        assert.ok(/if \(computerBusy\.value\) return/.test(plusCode) && /:disabled="computerBusy"/.test(plusSheet),
+            '提交在途必须禁用（连点会让第二次提交读到已乐观翻转的 prev，回滚值失真）');
+
+        /* ④ 白名单两端必须同步：后台 gwork.go 与设备侧 device_link.rs 差一条就是 403。
+              逐条比对两份名单，不允许任何一侧单独增删。 */
+        const goBlock = adminGo.slice(adminGo.indexOf('var gworkPathWhitelist'), adminGo.indexOf('\n}', adminGo.indexOf('var gworkPathWhitelist')));
+        const rsBlock = deviceLink.slice(deviceLink.indexOf('const ALLOWED_PATHS'), deviceLink.indexOf('];', deviceLink.indexOf('const ALLOWED_PATHS')));
+        const goPaths = [...goBlock.matchAll(/"(\/web[^"]+)"/g)].map((m) => m[1]);
+        const rsPaths = [...rsBlock.matchAll(/"(\/web[^"]+)"/g)].map((m) => m[1]);
+        assert.ok(goPaths.includes('/web/chat/computer/select') && rsPaths.includes('/web/chat/computer/select'),
+            '/web/chat/computer/select 必须在后台与设备侧两份白名单里');
+        assert.deepEqual(goPaths.filter((p) => !rsPaths.includes(p)), [],
+            '后台白名单里有设备侧没有的路径 → 移动端请求在设备侧被 403');
+        assert.deepEqual(rsPaths.filter((p) => !goPaths.includes(p)), [],
+            '设备侧白名单里有后台没有的路径 → 请求在后台就被 403');
+        assert.deepEqual(goPaths.filter((p, i) => goPaths.indexOf(p) !== i), [], '后台白名单不得有重复项');
+
+        /* ⑤ 内核侧契约：fail-closed 解析（只有显式肯定值才开启）+ 关闭时必须释放键鼠并清截图注册表。 */
+        assert.ok(/route\("\/web\/chat\/computer\/select", post\(chat_computer_select\)\)/.test(kernelMod),
+            '内核必须注册 /web/chat/computer/select');
+        assert.ok(/"true" \| "1" \| "on" \| "yes"/.test(kernelMod),
+            '内核必须 fail-closed：只有显式肯定值才开启，任何无法识别的值都不得打开');
+        assert.ok(/crate::tools::computer::set_live\(&form\.session_id, enabled\)/.test(kernelMod)
+            && /crate::computer::imp::release_all\(\)\.await/.test(kernelMod),
+            '关闭必须立刻改 live 表（否则在途 run 仍能继续驱动键鼠）并释放所有按住的键鼠');
+
+        console.log('PASS  computer-use(mobile+relay+kernel): 移动端电脑控制入口接线（首页/对话页接上、定时任务面板整行隐藏）、风险确认护栏（勾选+会话+在线+内核支持四者缺一不可、勾选每次重置）、失败可见（行内错误 + 受理/未受理分流 + TDZ 防护 + 在途禁用）、后台与设备侧白名单逐条一致、内核 fail-closed 解析与关闭即释放键鼠；时序类缺陷由 build/sim-computer-use.cjs 行为级仿真覆盖');
+    }
+
+    /* ===== 53) 移动端「技能/连接器详情 + 连接器授权」（2026-12 用户报障：手机上装完没法授权）
+     * 四件事必须钉死：①卡片点击真的能开详情；②授权状态/令牌/OAuth 全走内核既有端点，
+     * 且按 ok 布尔判成败（内核这套接口**不走** {code,data} 信封，用 code==200 判会把
+     * 每一次成功都当失败）；③明文令牌不许留内存；④设备码流的验证页要有可点入口。 */
+    {
+        const cdet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-connector-detail-sheet', 'app-connector-detail-sheet.uvue'), 'utf8');
+        const discTs = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
+        const connPage = fs.readFileSync(path.join(__dirname, '..', 'pages', 'discover-connectors', 'index.uvue'), 'utf8');
+        const skillPage = fs.readFileSync(path.join(__dirname, '..', 'pages', 'discover-skills', 'index.uvue'), 'utf8');
+        const devLink = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+        const admGo = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
+
+        // 53-a) 卡片点击必须开详情（此前点了没反应，用户只能跑去电脑端）
+        assert.ok(connPage.indexOf('<app-connector-detail-sheet') > 0, '连接器页必须挂上详情弹层');
+        assert.ok(skillPage.indexOf('<app-skill-detail-sheet') > 0, '技能页必须挂上详情弹层');
+        for (const opener of ['onOpenCli(', 'onOpenInstalled(', 'onOpenMarket(']) {
+            assert.ok(connPage.indexOf(opener) > 0, '连接器卡片点击必须开详情：' + opener + ' 缺失');
+        }
+        assert.ok(skillPage.indexOf('onOpenDetail(') > 0, '技能卡片必须可点开详情（onOpenDetail）');
+
+        // 53-b) 授权类端点判成败必须看 ok 布尔，不能看 code==200（内核 mcp_auth_api 不用信封）
+        const authOkBlock = discTs.slice(discTs.indexOf('function authOk('), discTs.indexOf('function authError('));
+        assert.ok(authOkBlock.length > 0, 'gwork-discover.ts 必须有 authOk(body)');
+        assert.ok(authOkBlock.indexOf("body['ok'] === true") > 0, 'authOk 必须按 ok 布尔判定（不得用 code==200）');
+        for (const pair of [
+            ['fetchConnectorAuthState', '/web/settings/mcp/auth/state'],
+            ['saveConnectorToken', '/web/settings/mcp/auth/token'],
+            ['startConnectorOAuth', '/web/settings/mcp/auth/start'],
+            ['startConnectorDeviceAuth', '/web/settings/mcp/auth/device/start'],
+            ['pollConnectorAuthStatus', '/web/settings/mcp/auth/status'],
+            ['cancelConnectorAuth', '/web/settings/mcp/auth/cancel'],
+            ['clearConnectorCredential', '/web/settings/mcp/auth/clear']
+        ]) {
+            const at = discTs.indexOf('export async function ' + pair[0] + '(');
+            assert.ok(at > 0, 'gwork-discover.ts 必须导出 ' + pair[0]);
+            const fnBody = discTs.slice(at, at + 900);
+            assert.ok(fnBody.indexOf("'" + pair[1] + "'") > 0, pair[0] + ' 必须打 ' + pair[1]);
+        }
+
+        // 53-c) 明文令牌不进内存/日志：保存成功后立刻清空输入框
+        const saveTok = cdet.slice(cdet.indexOf('function onSaveToken('), cdet.indexOf('/* ---------- oauth 型'));
+        assert.ok(saveTok.length > 0, '组件必须有 onSaveToken');
+        assert.ok(saveTok.indexOf("tokenInput.value = ''") > 0, '保存令牌成功后必须立刻清空输入框（明文不留内存）');
+        assert.ok(!/console\.(log|warn|error)\([^)]*[Tt]oken/.test(cdet), '组件不得把令牌写日志');
+
+        // 53-d) 设备码流（RFC 8628）：验证页必须有可点入口，否则用户拿到验证码也没地方输
+        assert.ok(cdet.indexOf('onOpenVerify') > 0, '设备码流必须有「打开授权页」处理函数');
+        assert.ok(cdet.indexOf("discover.authOpenPage") > 0, '设备码流必须渲染「打开授权页」入口（verificationUri 不能只取不用）');
+        const zhPack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', 'zh-Hans.json'), 'utf8'));
+        assert.ok(typeof zhPack['discover.authOpenPage'] === 'string' && zhPack['discover.authOpenPage'].length > 0,
+            'discover.authOpenPage 必须在语言包里');
+
+        // 53-e) 浏览器 OAuth 的回调落在**桌面内核**的 127.0.0.1 回环上 → 手机开浏览器也收不到，
+        //       必须由设备侧代开桌面端系统浏览器。这条链路断了，手机上点「登录授权」永远超时。
+        assert.ok(devLink.indexOf('fn open_auth_url_on_desktop(') > 0, 'device_link.rs 必须由设备侧代开系统浏览器');
+        assert.ok(devLink.indexOf('open_auth_url_on_desktop(&req.path, res.status, &res.body)') > 0,
+            '转发内核响应后必须调用 open_auth_url_on_desktop（否则手机上点「登录授权」没人开浏览器）');
+        assert.ok(devLink.indexOf('DESKTOP_APP.set(app.clone())') > 0, 'start(app) 必须把 AppHandle 存进 DESKTOP_APP');
+        assert.ok(devLink.indexOf('pub(crate) fn oauth_url_from_res(') > 0, 'oauth_url_from_res 必须存在（单测锚点）');
+        assert.ok(devLink.indexOf('fn oauth_url_from_res_accepts_only_https_success(') > 0,
+            '必须有 oauth_url_from_res 的单测钉住「只认 https + ok:true」');
+
+        // 53-f) 授权端点必须在后台与设备侧两份白名单里逐条存在（少一条就是 403）
+        const goFrom = admGo.indexOf('var gworkPathWhitelist');
+        const goBlock = admGo.slice(goFrom, admGo.indexOf('\n}', goFrom));
+        const rsFrom = devLink.indexOf('const ALLOWED_PATHS');
+        const rsBlock = devLink.slice(rsFrom, devLink.indexOf('];', rsFrom));
+        for (const authPath of ['/web/settings/mcp/auth/state', '/web/settings/mcp/auth/start', '/web/settings/mcp/auth/device/start',
+            '/web/settings/mcp/auth/status', '/web/settings/mcp/auth/cancel', '/web/settings/mcp/auth/token', '/web/settings/mcp/auth/clear']) {
+            assert.ok(goBlock.indexOf('"' + authPath + '"') > 0, '后台白名单缺 ' + authPath);
+            assert.ok(rsBlock.indexOf('"' + authPath + '"') > 0, '设备侧白名单缺 ' + authPath);
+        }
+
+        // 53-g) 详情接口与授权状态各自独立取数，弹层打开即拉（已安装才有授权区）
+        assert.ok(discTs.indexOf('export async function fetchConnectorDetail(') > 0, 'gwork-discover.ts 必须导出 fetchConnectorDetail');
+        assert.ok(discTs.indexOf('export async function fetchSkillDetail(') > 0, 'gwork-discover.ts 必须导出 fetchSkillDetail');
+        assert.ok(discTs.indexOf('mcp/market/detail') > 0, '连接器详情必须走内核 market/detail');
+        assert.ok(discTs.indexOf('skills/detail') > 0, '技能详情必须走内核 skills/detail');
+        assert.ok(cdet.indexOf('v-if="serverName.length > 0 && authLoaded"') > 0,
+            '授权区只能在「已安装 + 授权状态已到」时渲染（未安装时按落盘名查授权必错）');
+
+        console.log('PASS  discover-detail-auth(mobile+desktop): 技能/连接器卡片点击开详情（介绍 + 官方 readme）；授权区走内核既有端点（state/token/start/device/status/cancel/clear）且按 ok 布尔判成败；明文令牌保存后立即清空；设备码流补「打开授权页」入口；浏览器 OAuth 由设备侧代开桌面端系统浏览器（回调落桌面 127.0.0.1 回环，手机自己收不到）+ oauth_url_from_res 单测钉住只认 https；授权端点逐条在后台与设备侧白名单里');
+    }
+
     console.log('ALL MOBILE CHECKS PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });
 
@@ -4568,4 +6535,33 @@ function extractBlockFrom(src, needle) {
     throw new Error('unbalanced braces: ' + needle);
 }
 function extractBlockEnv(needle) { return extractBlockFrom(envHook, needle); }
+
+/* 读 pages/<name>/index.uvue 或 components/<name>/<name>.uvue 的源码 */
+function readUvue(dir, name) {
+    const file = dir === 'pages'
+        ? path.join(__dirname, '..', 'pages', name, 'index.uvue')
+        : path.join(__dirname, '..', 'components', name, name + '.uvue');
+    return fs.readFileSync(file, 'utf8');
+}
+
+/* 取一条 SCSS 规则块（从选择器到配对的右花括号）。选择器后面必须紧跟 `{`，
+   否则 '&__src' 会误命中 '&__srcs' —— 缺这条约束断言会静默地校验错对象。 */
+function cssRule(src, needle) {
+    let from = 0;
+    while (true) {
+        const at = src.indexOf(needle, from);
+        if (at === -1) return '';
+        if (/^\s*\{/.test(src.slice(at + needle.length))) {
+            let depth = 0;
+            for (let i = at + needle.length; i < src.length; i++) {
+                const c = src[i];
+                if (c === '{') depth++;
+                else if (c === '}') { depth--; if (depth === 0) return src.slice(at, i + 1); }
+            }
+            return '';
+        }
+        from = at + needle.length;
+    }
+}
+
 function extractBlockHome(needle) { return extractBlockFrom(homeSrc, needle); }

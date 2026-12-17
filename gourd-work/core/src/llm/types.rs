@@ -71,11 +71,40 @@ pub struct ChatMessage {
     /// Optional name (for tool messages in some APIs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Chain-of-thought this assistant turn was produced with, replayed verbatim
+    /// on every later request.
+    ///
+    /// 【2026-12 DeepSeek thinking mode 硬性要求】官方文档
+    /// (`api-docs.deepseek.com/guides/thinking_mode` · Tool Calls)：
+    ///
+    /// > for requests carrying the tools parameter, the reasoning_content must
+    /// > be fully passed back to the API in all subsequent requests — even for
+    /// > turns where the model did not perform a tool call. If your code does
+    /// > not correctly pass back reasoning_content, the API will return a 400.
+    ///
+    /// 这不是可选的上下文增强，是**协议要求**：内核此前根本没有这个字段
+    /// （`react` 里的 `reasoning_buf` 注释明写「never fed back into messages」，
+    /// 只喂腐蚀门禁），于是每一个带 tools 的多轮请求都被官方判 400
+    /// `The reasoning_content in the thinking mode must be passed back to the API`，
+    /// 且重试永远无法自愈——同一个 payload 每次都被拒。
+    ///
+    /// 字段只在**上游真的产出过** `reasoning_content` 时才非 `None`，所以对
+    /// 任何不返回思维链的模型/网关，wire 上逐字节零变化；序列化与反序列化都
+    /// 带 `default`，老会话落盘数据与旧 `messages_json` 照常读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
     fn plain(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: Some(MessageContent::Text(content.into())), tool_calls: None, tool_call_id: None, name: None }
+        Self {
+            role,
+            content: Some(MessageContent::Text(content.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }
     }
 
     pub fn system(content: impl Into<String>) -> Self {
@@ -105,6 +134,7 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            reasoning_content: None,
         }
     }
 
@@ -132,15 +162,47 @@ impl ChatMessage {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             name: None,
+            reasoning_content: None,
         }
     }
 
     pub fn assistant_with_tools(tool_calls: Vec<ToolCall>) -> Self {
-        Self { role: Role::Assistant, content: None, tool_calls: Some(tool_calls), tool_call_id: None, name: None }
+        Self {
+            role: Role::Assistant,
+            content: None,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }
+    }
+
+    /// Assistant turn carrying the chain-of-thought it was produced with.
+    ///
+    /// 【2026-12 DeepSeek】带 tools 的请求必须把每一轮 assistant 的
+    /// `reasoning_content` 原样回传，否则官方直接 400（见
+    /// [`ChatMessage::reasoning_content`]）。`reasoning` 为空串时与
+    /// [`Self::assistant`] 完全等价——上游没产出思维链的模型不会因此多出字段。
+    pub fn assistant_with_reasoning(content: impl Into<String>, reasoning: &str) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: Some(MessageContent::Text(content.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: (!reasoning.is_empty()).then(|| reasoning.to_string()),
+        }
     }
 
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { role: Role::Tool, content: Some(MessageContent::Text(content.into())), tool_calls: None, tool_call_id: Some(tool_call_id.into()), name: None }
+        Self {
+            role: Role::Tool,
+            content: Some(MessageContent::Text(content.into())),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: None,
+            reasoning_content: None,
+        }
     }
 
     /// Convenience: text content or empty string.
@@ -374,7 +436,16 @@ pub enum StreamEvent {
     /// Text content delta.
     ContentDelta(String),
     /// Reasoning/thinking content delta (reasoning_content field, e.g. DeepSeek/Claude thinking).
-    ReasoningDelta(String),
+    ///
+    /// `replayable` says whether this text arrived on a wire key that DeepSeek's
+    /// own **request** schema accepts back (`reasoning_content`). Only those
+    /// texts may be attached to an assistant message for replay; text read off
+    /// a provider-specific key (`reasoning` on some OpenAI-compatible gateways,
+    /// Anthropic `thinking`, Gemini `thought`, Responses reasoning summaries) is
+    /// display-only and must never be echoed back, or the next request carries a
+    /// field that provider does not define — a 400 on the very models that were
+    /// working before.
+    ReasoningDelta { text: String, replayable: bool },
     /// Tool call started (id + function name).
     ToolCallStart { index: u32, id: String, name: String },
     /// Tool call arguments delta.

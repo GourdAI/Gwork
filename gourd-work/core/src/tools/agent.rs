@@ -74,6 +74,8 @@ fn parent_run_with_cancel(ctx: &ToolContext, cancel: CancellationToken) -> crate
         // sub-agent must not reach connectors the user did not pick for this
         // conversation (the definition's own mcp_allowed still applies on top).
         mcp_servers: ctx.gate.as_ref().and_then(|g| g.mcp_servers.clone()),
+        // 电脑控制跟随会话开关：父 run 的 gate 说什么就是什么，子代理不能自己打开。
+        computer_use: ctx.gate.as_ref().map(|g| g.computer_allowed).unwrap_or(false),
     }
 }
 

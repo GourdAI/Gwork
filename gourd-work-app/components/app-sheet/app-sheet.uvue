@@ -1,21 +1,36 @@
 <template>
 	<!-- 底部弹层基座：遮罩/定位/圆角/关闭按钮/把手/安全区/动画交给 rice-popup，这里只保留头部与滚动区 -->
 	<!-- bg-color 是 UTS 写到根元素的内联样式，原生端 var() 不可靠，传 JS 字面量（与 --color-bg 同源）；样式表内的 var 不受影响 -->
-	<rice-popup :show="visible" position="bottom" :show-drag-bar="true" :closeable="true"
-		:close-on-click-overlay="true" :radius="26"
+	<!-- safe-area-inset-bottom：键盘弹起时必须撤掉。键盘顶边贴着屏幕底，
+	     弹层被抬到键盘上方后底部安全区（全面屏 20~34px）已不存在，再垫一层
+	     = 输入区/列表与键盘之间一条同宽空白带（2026-12-13 用户报障「点输入框
+	     弹键盘后下面留一大空」的根因之一）。无键盘时行为不变（贴底仍让出安全区）。 -->
+	<rice-popup :show="visible" position="bottom" :show-drag-bar="showGrabber" :closeable="showCloseButton"
+		:close-on-click-overlay="true" :radius="26" :safe-area-inset-bottom="kbd == 0"
 		bg-color="var(--color-bg)"
 		overlay-bg-color="var(--color-sheet-mask)" drag-bar-class="app-sheet__grabber"
 		drag-wrap-class="app-sheet__dragwrap"
 		:custom-style="popupStyle"
 		@update:show="onShowChange" @click-overlay="emit('close')">
 		<view class="app-sheet" :style="panelStyle">
-			<view class="app-sheet__head" :class="compact ? 'app-sheet__head--compact' : ''">
+			<view class="app-sheet__head"
+				:class="[inlineClose ? 'app-sheet__head--inline' : '', compact ? 'app-sheet__head--compact' : '']">
 				<view v-if="showBack" class="app-sheet__icon app-sheet__icon--back" @click="emit('back')">
 					<rice-icon name="arrow-left" size="16px" color="var(--color-text-secondary)"></rice-icon>
 				</view>
 				<text class="app-sheet__title">{{ title }}</text>
-				<view v-if="showSearch" class="app-sheet__icon" @click="emit('search')">
+				<!-- 标题行右侧图标统一带 gap class（与面板右缘/彼此之间留 4px）：
+				     inlineClose 撤掉 34px 悬浮槽后，原先这些图标零间距贴边 -->
+				<view v-if="showSearch" class="app-sheet__icon app-sheet__icon--gap" @click="emit('search')">
 					<rice-icon name="search" size="16px" color="var(--color-text-secondary)"></rice-icon>
+				</view>
+				<view v-if="showSetting" class="app-sheet__icon app-sheet__icon--gap" @click="emit('setting')">
+					<rice-icon name="set" size="17px" color="var(--color-text-secondary)"></rice-icon>
+				</view>
+				<!-- 关闭按钮入标题行（inlineClose）：标题/操作/关闭一行收齐，替代右上角悬浮 X。
+				     点 ✕ 直接走关闭链路：宿主收回 visible → rice-popup 播收起动画 → close -->
+				<view v-if="inlineClose" class="app-sheet__icon app-sheet__icon--gap" @click="emit('close')">
+					<rice-icon name="cross" size="16px" color="var(--color-text-secondary)"></rice-icon>
 				</view>
 			</view>
 			<scroll-view class="app-sheet__body" direction="vertical" :show-scrollbar="false">
@@ -44,49 +59,113 @@
 		title: string
 		showBack?: boolean
 		showSearch?: boolean
+		/** 标题行右侧的设置入口（模型弹层：进「模型配置」二级页） */
+		showSetting?: boolean
 		compact?: boolean
 		tall?: boolean
+		/**
+		 * 弹层内输入框弹起的键盘高度（px）。宿主关掉系统整页顶起（adjust-position=false）后
+		 * 必须自己把弹层抬到键盘上方，否则键盘会把列表整个盖住，用户没法选。
+		 * 默认 0（无键盘）时行为与旧版完全一致。
+		 */
+		keyboardHeight?: number
+		/** 隐藏顶部拖拽把手（grabber）：无下拖关闭手势需求、或头部要自行收排时用 */
+		hideGrabber?: boolean
+		/** 关闭按钮渲染在标题行内（与标题/设置同行），替代 rice-popup 右上角悬浮 X。
+		 *  开启后 rice-popup 的 closeable 自动关闭，避免两个 ✕。 */
+		inlineClose?: boolean
 	}>(), {
 		visible: false,
 		title: '',
 		showBack: false,
 		showSearch: false,
+		showSetting: false,
 		compact: false,
-		tall: false
+		tall: false,
+		keyboardHeight: 0,
+		hideGrabber: false,
+		inlineClose: false
 	})
 
+	/** keyboardHeight 走 v-model（update:keyboardHeight）：弹层进入收起动画时基座把抬升清零，
+	 *  宿主的 ref 随之归零，避免输入框卸载后抬升残留在键盘上（见 onShowChange）。 */
 	const emit = defineEmits<{
 		(e: 'close'): void
 		(e: 'back'): void
 		(e: 'search'): void
+		(e: 'setting'): void
+		(e: 'update:keyboardHeight', value: number): void
 	}>()
 
-	const { windowWidth, windowHeight, isWide, sheetShellStyle } = useViewport()
+	const { windowWidth, windowHeight, isWide } = useViewport()
+
+	/** 把手与悬浮关闭按钮的开关：inlineClose 开启时右上角 ✕ 必须撤掉（标题行已有 ✕，两个并存是重复入口） */
+	const showGrabber: ComputedRef<boolean> = computed<boolean>((): boolean => !props.hideGrabber)
+	const showCloseButton: ComputedRef<boolean> = computed<boolean>((): boolean => !props.inlineClose)
+
+	/** 键盘占掉的底部高度（px）：宿主上报 0 时等价旧行为 */
+	const kbd: ComputedRef<number> = computed<number>((): number => {
+		const h: number = props.keyboardHeight
+		return h > 0 ? Math.round(h) : 0
+	})
 
 	// UCSS 的 max-height 只接受像素值，按窗口高度换算设计稿的 80% / 88%；
-	// 窗口尺寸取响应式单例，旋转/分屏后已打开的弹层高度即时跟随
+	// 窗口尺寸取响应式单例，旋转/分屏后已打开的弹层高度即时跟随。
+	// 键盘弹起后可用高度要扣掉键盘，否则弹层被键盘顶出屏外、列表整片看不见。
+	// 【code review 修正】与 shellStyleOf 同款缺陷：固定下限 160 在横屏矮屏（可用仅 120px）时
+	// 反而大于可用高度，面板同样会被顶出屏幕。下限必须夹在可用高度内。
 	const panelStyle: ComputedRef<string> = computed<string>((): string => {
 		const ratio: number = props.tall ? 0.88 : 0.8
-		const height: number = Math.round(windowHeight.value * ratio)
+		const avail: number = Math.max(0, windowHeight.value - kbd.value)
+		const want: number = Math.round(windowHeight.value * ratio) - kbd.value
+		const height: number = Math.min(Math.max(want, Math.min(160, avail)), avail)
 		return 'max-height:' + height.toString() + 'px;'
 	})
 
-	// 弹层外壳（rice-popup 根节点）：宽屏限宽居中 + 高度上限，逻辑与 action-sheet 共用同一份；
-	// tall 形态（连接器/运行环境等长列表）上限放宽到 92%
-	const popupStyle: ComputedRef<UTSJSONObject> = computed<UTSJSONObject>((): UTSJSONObject => {
-		if (!props.tall) return sheetShellStyle.value
+	/** 弹层外壳行内样式（rice-popup 根节点）。
+	 *  宽屏限宽居中 + 高度上限，逻辑与 action-sheet 共用同一份；tall 形态上限放宽到 92%。
+	 *  【2026-12-13 用户报障「技能/连接器一点搜索，输入框就把列表全遮住了」】rice-popup 是
+	 *  position:fixed;bottom:0，宿主关掉系统整页顶起后键盘直接盖在弹层上。这里按键盘高度
+	 *  抬升（margin-bottom）+ 同步压缩高度上限，列表始终完整露在键盘上方。
+	 *  抽成纯函数（不读响应式）：回归脚本 build/verify-mobile-fixes.cjs 直接执行这段真实实现。
+	 *
+	 *  【code review 修正 · 横屏/矮屏顶部溢出】限高兜底原先是固定 Math.max(200, ...)。
+	 *  横屏矮屏（窗高 420 + 键盘 300）时可用高度只剩 120px，兜底值 200 反而【大于】可用高度，
+	 *  再叠加 margin-bottom 抬升 300px → 弹层上边缘 = 420-300-200 = -80px，标题栏被顶出屏幕。
+	 *  竖屏（892/340 → 可用 552）不受影响，所以只在横屏/分屏矮屏复现。
+	 *  现在兜底改为「不超过可用高度」：limit = min(按比例算的值, 可用高度)，且下限随可用高度收缩，
+	 *  保证弹层上边缘恒 >= 0。 */
+	function shellStyleOf(windowH: number, tall: boolean, kbdHeight: number, wide: boolean, windowW: number): UTSJSONObject {
+		const shellRatio: number = tall ? 0.92 : 0.85
 		const style: UTSJSONObject = {}
-		style['max-height'] = Math.round(windowHeight.value * 0.92).toString() + 'px'
-		if (isWide.value) {
-			const width: number = Math.min(SHEET_MAX_WIDTH, windowWidth.value - 48)
+		// 键盘弹起后真正可用的窗口高度：限高绝不能超过它，否则弹层顶端被顶出屏幕
+		const avail: number = Math.max(0, windowH - kbdHeight)
+		const want: number = Math.round(windowH * shellRatio) - kbdHeight
+		// 下限也必须夹在可用高度内：avail 只有 120 时，写死 200 就会溢出 80px
+		const limit: number = Math.min(Math.max(want, Math.min(200, avail)), avail)
+		style['max-height'] = limit.toString() + 'px'
+		if (kbdHeight > 0) {
+			style['margin-bottom'] = kbdHeight.toString() + 'px'
+		}
+		if (wide) {
+			const width: number = Math.min(SHEET_MAX_WIDTH, windowW - 48)
 			style['width'] = width.toString() + 'px'
-			style['margin-left'] = Math.round((windowWidth.value - width) / 2).toString() + 'px'
+			style['margin-left'] = Math.round((windowW - width) / 2).toString() + 'px'
 		}
 		return style
+	}
+
+	const popupStyle: ComputedRef<UTSJSONObject> = computed<UTSJSONObject>((): UTSJSONObject => {
+		return shellStyleOf(windowHeight.value, props.tall, kbd.value, isWide.value, windowWidth.value)
 	})
 
 	// rice-popup 的关闭（自带 X / 点遮罩 / 下滑）最终都走关闭动画，结束时统一让页面收起弹层
 	function onShowChange(show: boolean): void {
+		// 【code review 修正】键盘还撑着时点 ✕/遮罩：宿主收回 visible → 弹层进入收起动画，
+		// 但输入框因 v-if 直接卸载、不保证派发 blur——宿主的 keyboardHeight 会一直停在非零，
+		// margin-bottom 抬升在整段收起动画里仍生效，键盘正好压住正在下滑的弹层。
+		// 关闭即清零（宿主对「已经是 0」再写 0 无副作用），弹层贴底收起，键盘自然落下。
+		if (!show && props.keyboardHeight > 0) emit('update:keyboardHeight', 0)
 		if (!show) emit('close')
 	}
 </script>
@@ -101,8 +180,21 @@
 			flex-direction: row;
 			align-items: center;
 			margin-bottom: 14px;
-			/* 右上角关闭按钮来自 rice-popup，标题行留出其位置 */
+			/* 顶部留白：hideGrabber 的弹层（模型弹层）撤掉了把手行，标题紧贴面板圆角顶边
+			   「顶着前面」（2026-12-13 用户报障）。给 14px 呼吸间距——与底部内容距
+			   （head 的 margin-bottom:14px）对称。有把手的弹层不受影响：把手行
+			   （min-height:32px）本身已提供顶部空间。 */
+			padding-top: 14px;
+			/* 右上角关闭按钮来自 rice-popup，标题行留出其位置；inlineClose 时 ✕ 已收进标题行，不再预留 */
 			padding-right: 34px;
+
+			/* 【code review 修正】inlineClose 只取消「为悬浮 ✕ 预留的 34px 槽位」，
+			   但标题行右侧的图标（设置/搜索/行内 ✕）彼此之间仍需间距：
+			   原先直接 padding-right:0，最后一个图标与面板右缘、以及图标之间都零间距。
+			   用行内 ✕ 自己的 class 而非相邻兄弟选择器：UCSS 对 + 选择器支持不保证。 */
+			&--inline {
+				padding-right: 0;
+			}
 
 			&--compact {
 				margin-bottom: 10px;
@@ -115,6 +207,11 @@
 			align-items: center;
 			justify-content: center;
 			border-radius: 10px;
+
+			/* 标题行右侧图标间距：与彼此/面板右缘留 4px（inlineClose 撤掉 34px 悬浮槽后不再贴边） */
+			&--gap {
+				margin-left: 4px;
+			}
 
 			&--back {
 				margin-left: -6px;

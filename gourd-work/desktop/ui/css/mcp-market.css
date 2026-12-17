@@ -195,15 +195,14 @@
 
 /* ===== CLI 连接进度面板（2026-12-07 用户报障「点击就是弹框、搞半天展示个加载弹窗」）=====
  * 旧形态只有「转圈 + 一行字」，装钉钉（141MB）要干等几分钟，用户完全不知道在干什么。
- * 下面这套样式服务于四个真实信息：步骤条 / 字节进度 / 实时日志 / 已耗时。
- * 全部走主题令牌（暗色下自动跟随），不写死任何颜色字面量。 */
+ * 下面这套样式服务于三个真实信息：步骤条 / 字节进度 / 实时日志。
+ * 全部走主题令牌（暗色下自动跟随），不写死任何颜色字面量。
+ * 2026-12-09 用户报障「时间和关闭的×都挤一起了，没用就去掉」：已耗时样式
+ * （.mcp-cli-progress-elapsed / .mcp-cli-elapsed-inline）已删除，契约测试反向钉死。 */
 .mcp-cli-progress-box { width: min(620px, 92vw); }
 .mcp-cli-progress-body { display: flex; flex-direction: column; gap: 12px; padding: 22px 24px 14px; }
-.mcp-cli-progress-head { display: flex; align-items: center; gap: 10px; }
+.mcp-cli-progress-head { display: flex; align-items: center; gap: 10px; padding-right: 36px; }
 .mcp-cli-progress-title { flex: 1 1 auto; font-size: 14px; font-weight: 600; color: var(--text-primary); }
-/* 已耗时：等宽数字，避免每秒跳动时整行文字左右抖。 */
-.mcp-cli-progress-elapsed { flex: 0 0 auto; font-size: 12px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
-.mcp-cli-elapsed-inline { margin: 2px 0 0; text-align: center; }
 
 /* 步骤条：四步纵向排列，running 高亮 + 左侧 spinner，done 打勾，failed 标红。
  * pending 用弱化色，绝不用 display:none —— 用户要能看见「一共四步、现在在第二步」。 */
@@ -239,8 +238,5 @@
 .mcp-cli-log-compact { max-height: 84px; margin-top: 8px; }
 .mcp-cli-log-line { padding: 0; }
 
-/* 修1：warning toast（「已保存，但连接失败」半成功态）。
- * .toast-item 基础形态在 app.css（唯一真源），这里只补 warning 变体的强调边，
- * 与 success/error/info 的 border-left 形态同构。showToast 的类名是原样透传
- * （app-base.js `toast-item ' + type`），warning 类天然生效。 */
-.toast-item.warning { border-left: 3px solid var(--color-warning); }
+/* warning toast 变体已随「全端禁 toast」删除（2026-12-15 用户明令）：app-base.js 的
+   showToast 不再构造 DOM，.toast-item 基础形态已从 app.css 移除，这里同删。 */

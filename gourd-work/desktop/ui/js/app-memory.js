@@ -93,7 +93,6 @@
         }
         if (typeof window.closeAutomation === 'function') window.closeAutomation();
         if (typeof window.closeSkills === 'function') window.closeSkills();
-        if (typeof window.closeChannel === 'function') window.closeChannel();
         if (typeof window.closeModelSettings === 'function') window.closeModelSettings();
         if (typeof window.closeUsage === 'function') window.closeUsage();
         $('#welcomeView').hide();
@@ -140,6 +139,13 @@
             data: JSON.stringify(body),
             contentType: 'application/json',
             dataType: 'json'
+        }).done(function (res) {
+            if (!res || res.code !== 200) {
+                loadSwitches(); // HTTP 200 也可能是业务失败，按服务端当前值恢复开关态
+                return;
+            }
+            // 隔离改变实际存储域，重拉列表并同步 aliased 清空保护状态。
+            if (field === 'memoryIsolation') loadMemories();
         }).fail(function () {
             loadSwitches(); // 保存失败回滚开关态
         });
@@ -335,18 +341,26 @@
         }
 
         var html = '';
+        if (currentAliased) {
+            html += '<div class="memory-aliased-notice" role="status">'
+                + escHtml(text('memory.workspace_aliased', '记忆隔离已关闭：工作空间记忆实际为全局共享记忆。请切换到“全局”并明确确认清空。'))
+                + '</div>';
+        }
         var nowMs = Date.now();
         for (var i = 0; i < items.length; i++) {
             var it = items[i];
             var info = impInfo(it.importance);
             var tip = t('memory.imp_tip').replace('{n}', String(Math.round(Number(it.importance) || 0)));
+            var kindKey = ({user_preference: 'memory.kind_user_preference', project_rule: 'memory.kind_project_rule', experience: 'memory.kind_experience'})[it.kind] || 'memory.kind_experience';
+            var kindLabel = text(kindKey, it.kind || '经验');
             html += '<div class="memory-item">' +
                 '<div class="memory-item-head">' +
                     '<span class="memory-item-title">' + escHtml(it.title || text('memory.untitled', '未命名记忆')) + '</span>' +
+                    '<span class="memory-item-kind">' + escHtml(kindLabel) + '</span>' +
                     '<span class="memory-item-imp ' + info.cls + '" title="' + escHtml(tip) + '">' + escHtml(info.label) + '</span>' +
                     '<span class="memory-item-ttl">' + escHtml(remainingTtl(it, nowMs)) + '</span>' +
                     '<span class="memory-item-time">' + escHtml(it.time || '') + '</span>' +
-                    '<button class="memory-item-delete" data-key="' + escHtml(it.key) + '" title="' + escHtml(t('memory.delete')) + '">' +
+                    '<button class="memory-item-delete" data-key="' + escHtml(it.key) + '" title="' + escHtml(t('memory.delete')) + '"' + (currentAliased ? ' disabled aria-disabled="true"' : '') + '>' +
                         '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>' +
                     '</button>' +
                 '</div>' +
@@ -373,7 +387,10 @@
                 body: JSON.stringify({ scope: snapshot.scope, key: key })
             })
                 .then(parseResult)
-                .then(function () {
+                .then(function (res) {
+                    if (res.data && res.data.deleted === false) {
+                        throw new Error(text('memory.delete_not_found', '该记忆已不存在或路径不匹配'));
+                    }
                     if (isCurrentSnapshot(snapshot)) loadMemories();
                 })
                 .catch(function (error) {

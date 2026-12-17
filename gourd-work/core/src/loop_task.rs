@@ -17,6 +17,152 @@ use tokio::sync::Mutex;
 const EXPIRE_DAYS: i64 = 7;
 const MAX_TASKS: usize = 100;
 const TASKS_FILE: &str = "global-loop-tasks.json";
+/// history.json 只保留最近这么多次执行索引；被挤出去的 `runs/<runId>.json`
+/// 详情文件由 `prune_run_details` 同步删除（索引多大，详情就多大）。
+const MAX_RUN_HISTORY: usize = 200;
+
+/// 一次执行的三档结论（UI 的「运行记录」按它上色）。
+const RUN_STATUS_COMPLETED: &str = "completed";
+const RUN_STATUS_INTERRUPTED: &str = "interrupted";
+const RUN_STATUS_ERROR: &str = "error";
+
+/// 归一次执行状态：只认三档，其它输入一律当「中断」。
+fn normalize_run_status(raw: &str) -> &'static str {
+    match raw.trim() {
+        RUN_STATUS_COMPLETED | "success" | "ok" => RUN_STATUS_COMPLETED,
+        RUN_STATUS_ERROR | "failed" | "failure" => RUN_STATUS_ERROR,
+        _ => RUN_STATUS_INTERRUPTED,
+    }
+}
+
+/// runId 会直接当文件名用（`runs/<runId>.json`）：只留字母数字与 `-_`，
+/// 空串 / `..` / 斜杠全部替换掉，杜绝路径穿越。
+fn sanitize_run_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        "run".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 原子写 JSON（tmp + rename）。
+///
+/// history.json 一旦被中途崩溃截断，`from_str` 失败会退化成空列表 —— 该任务的
+/// **全部**运行记录就此消失（比这次没写更糟）。与任务列表 `persist_blocking` 同口径。
+fn write_json_atomic(path: &Path, body: &str) {
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// 删掉 `runs/` 下不再被索引引用的详情文件。
+///
+/// 【codereview 2026-12-16】`history.json` 有上限（MAX_RUN_HISTORY），详情文件原先
+/// 没有：被挤出索引的那些执行，答案正文仍原封不动躺在 `runs/` 里，界面上再也
+/// 看不到、却永远不删。每 5 分钟跑一次的定时任务一年能攒十万个文件、数百 MB。
+/// 索引裁到什么，详情就跟着裁到什么（保留集就是当前索引里的 runId）。
+fn prune_run_details(dir: &Path, history: &[serde_json::Value]) {
+    let runs_dir = dir.join("runs");
+    let Ok(entries) = std::fs::read_dir(&runs_dir) else { return };
+    let keep: std::collections::HashSet<String> = history
+        .iter()
+        .filter_map(|e| e.get("runId").and_then(|v| v.as_str()))
+        .filter(|id| !id.trim().is_empty())
+        .map(sanitize_run_id)
+        .collect();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if !keep.contains(stem) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// 列表用的一句话摘要：压掉换行、折叠空白，超长截断。
+/// 空答复（中断 / 出错）返回空串，由调用方决定兜底文案。
+pub fn summarize_run_text(text: &str) -> String {
+    const MAX: usize = 160;
+    let flat: String = text
+        .replace('\r', "")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= MAX {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(MAX).collect();
+    out.push('…');
+    out
+}
+
+/// 一次执行的轻量索引（`history.json` 的每一条）。
+///
+/// 键名刻意与前端 / 旧格式对齐：`time` 是完成时刻（旧字段）、`result` 是老格式
+/// 落在这里的完整答复（新记录留空，正文进 `runs/<runId>.json`）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LoopRunRecord {
+    #[serde(rename = "runId")]
+    pub run_id: String,
+    pub iteration: u32,
+    pub time: String,
+    #[serde(rename = "startedAt")]
+    pub started_at: String,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: i64,
+    /// completed | interrupted | error
+    pub status: String,
+    #[serde(rename = "stopReason")]
+    pub stop_reason: String,
+    #[serde(rename = "goalAchieved")]
+    pub goal_achieved: bool,
+    pub completed: bool,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "modelName", skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub summary: String,
+    pub result: String,
+    #[serde(rename = "stepCount")]
+    pub step_count: usize,
+}
+
+/// 一次执行的完整产物（由 `record_run` 写进 `runs/<runId>.json`）。
+#[derive(Debug, Clone, Default)]
+pub struct LoopRunOutcome {
+    pub run_id: String,
+    /// completed | interrupted | error
+    pub status: String,
+    pub stop_reason: String,
+    /// 生效指令（含 goal 包装后的文本）
+    pub prompt: String,
+    /// 最终答复全文
+    pub answer: String,
+    /// 一句话摘要（空则从答复首行派生）
+    pub summary: String,
+    pub goal_achieved: bool,
+    pub started_at: String,
+    pub duration_ms: i64,
+    pub session_id: String,
+    pub model_name: Option<String>,
+    pub error: Option<String>,
+    /// 工具步骤：[{tool, ok, summary}]
+    pub steps: Vec<serde_json::Value>,
+}
 
 /// A loop task definition (serializable, persisted).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,10 +206,21 @@ pub struct LoopTask {
     pub context_length: Option<i64>,
     #[serde(rename = "accessMode", skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<String>,
-    #[serde(rename = "channelNotify", skip_serializing_if = "Option::is_none")]
-    pub channel_notify: Option<String>,
+    /// 连接器选集（与聊天输入框的「+ 面板 → 连接器」同一语义）。
+    ///
+    /// 缺省 = 本次运行可达全部已启用连接器（历史任务 / 桌面端创建的老行为不变）；
+    /// `Some(list)` = 只放行 list 里的连接器（空表 = 一个都不放行）。
+    #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<String>>,
     #[serde(rename = "boundSessionId", skip_serializing_if = "Option::is_none")]
     pub bound_session_id: Option<String>,
+    /// 任务生效起点（RFC3339）。缺省 = 创建时刻，语义与旧行为完全一致。
+    ///
+    /// 移动端「新建定时任务」的有效期区间用它表达：开始日期选未来某天时，
+    /// 任务在那天之前不触发（`is_active` 判 false），到点后按 cron/间隔照常跑。
+    /// 桌面端不传此字段，历史任务反序列化时 `#[serde(default)]` 补空串。
+    #[serde(rename = "startAt", default)]
+    pub start_at: String,
     #[serde(rename = "attachmentPaths", skip_serializing_if = "Option::is_none")]
     pub attachment_paths: Option<Vec<String>>,
     #[serde(rename = "attachmentTypes", skip_serializing_if = "Option::is_none")]
@@ -98,8 +255,9 @@ impl Default for LoopTask {
             thinking_depth: None,
             context_length: None,
             access_mode: None,
-            channel_notify: None,
+            mcp_servers: None,
             bound_session_id: None,
+            start_at: String::new(),
             attachment_paths: None,
             attachment_types: None,
             running: false,
@@ -114,8 +272,19 @@ impl LoopTask {
             .unwrap_or(false)
     }
 
+    /// 生效起点是否已到。空串 / 非法时间 = 立即生效（历史任务与桌面端创建的
+    /// 任务都不带 `startAt`，必须保持「建了就跑」的旧行为）。
+    pub fn is_started(&self) -> bool {
+        if self.start_at.trim().is_empty() {
+            return true;
+        }
+        chrono::DateTime::parse_from_rfc3339(&self.start_at)
+            .map(|t| chrono::Utc::now() >= t.with_timezone(&chrono::Utc))
+            .unwrap_or(true)
+    }
+
     pub fn is_active(&self) -> bool {
-        !self.cancelled && !self.is_expired()
+        !self.cancelled && !self.is_expired() && self.is_started()
     }
 
     pub fn is_max_iterations_reached(&self) -> bool {
@@ -125,8 +294,18 @@ impl LoopTask {
     }
 
     /// Serialize to the frontend-facing JSON map (loop/list shape).
+    ///
+    /// 【codereview 2026-12-17】`running` 在 derive 上是 `skip_serializing`（瞬态字段，
+    /// 不落盘），于是 serde 这条路把它整个丢掉 → 前端 `x.running` 恒为 `undefined`：
+    /// `taskCardHtml` 的「运行中」状态、`.auto-task-dot.running` / `.auto-task-status.running`
+    /// 两条 CSS 全是死分支 —— 右侧栏正在显示「运行中」占位卡，旁边那张任务卡却写着
+    /// 「就绪」。面向界面的 JSON 在这里把 `running` 补回来（落盘仍走 serde，磁盘格式不变）。
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or(serde_json::json!({}))
+        let mut v = serde_json::to_value(self).unwrap_or(serde_json::json!({}));
+        if let serde_json::Value::Object(ref mut map) = v {
+            map.insert("running".into(), serde_json::json!(self.running));
+        }
+        v
     }
 }
 
@@ -195,16 +374,31 @@ impl LoopScheduler {
     }
 
     /// List all tasks (including disabled), optionally filtered by bound session.
+    ///
+    /// 【2026-12-13 code review P0 修复】`runtime_session_id` **不得**参与过滤。
+    ///
+    /// 旧实现把「已有 runtimeSessionId」的任务排除在「无绑定」之外，于是
+    /// **任何任务一旦被调度器跑过一次**（`runtime_session_id()` 在首次执行时
+    /// 自动生成 `work-xxxx`），它就同时不满足三条判据、从 `loop/list` 里彻底消失：
+    ///   · boundSessionId == sessionId → 否（移动端建的任务刻意不绑定）
+    ///   · runtimeSessionId == sessionId → 否（`work-xxxx` 永远不等于调用方的会话 id）
+    ///   · 两者皆 None → 否（runtime 已被填上）
+    /// 移动端「新建定时任务」因此是「建完能看见，一执行就消失」；桌面端
+    /// `app-automation.js` 的 `sid()` 同样传当前会话 id，症状一致。
+    ///
+    /// 语义上 `runtime_session_id` 是**执行产物**（内核自己生成的运行会话），不是
+    /// 归属声明；真正表达「这个任务属于某个会话」的是 `bound_session_id`（用户在
+    /// 桌面端显式绑定）。因此过滤只看 `bound_session_id`：
+    ///   · 显式绑定到别的会话 → 不返回（桌面端按会话隔离的行为保持不变）；
+    ///   · 未绑定 → 全局任务，一律返回（与 `app-automation.js` 里
+    ///     「定时任务是全局的，sessionId 仅用于后端校验」的注释同一口径）。
     pub async fn list_all(&self, session_id: &str) -> Vec<LoopTask> {
         let tasks = self.tasks.lock().await;
         tasks
             .iter()
-            .filter(|t| {
-                // Tasks belong to a session if boundSessionId matches, or if they
-                // have no binding (global) and the requesting session is the runtime.
-                t.bound_session_id.as_deref() == Some(session_id)
-                    || t.runtime_session_id.as_deref() == Some(session_id)
-                    || (t.bound_session_id.is_none() && t.runtime_session_id.is_none())
+            .filter(|t| match t.bound_session_id.as_deref() {
+                Some(bound) => bound == session_id,
+                None => true,
             })
             .cloned()
             .collect()
@@ -251,7 +445,6 @@ impl LoopScheduler {
         if let Some(v) = patch.get("modelName").and_then(|v| v.as_str()) { task.model_name = Some(v.to_string()); }
         if let Some(v) = patch.get("thinkingDepth").and_then(|v| v.as_str()) { task.thinking_depth = Some(v.to_string()); }
         if let Some(v) = patch.get("accessMode").and_then(|v| v.as_str()) { task.access_mode = Some(v.to_string()); }
-        if let Some(v) = patch.get("channelNotify").and_then(|v| v.as_str()) { task.channel_notify = Some(v.to_string()); }
         if let Some(v) = patch.get("boundSessionId").and_then(|v| v.as_str()) { task.bound_session_id = Some(v.to_string()); }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -286,40 +479,130 @@ impl LoopScheduler {
         Some(new_state)
     }
 
-    /// Record a run result into history.json and update task counters.
-    pub async fn record_result(&self, task_id: &str, result: &str, goal_achieved: bool) {
+    /// Record one completed/failed run.
+    ///
+    /// 【2026-12-16 运行记录】旧 `record_result(task_id, answer, goal)` 只留了一句
+    /// `result`：桌面端右侧栏既拿不到「这次任务分别跑过哪几次」，也拿不到状态 /
+    /// 耗时 / 工具步骤 —— 于是界面只能把整个运行时**会话**当执行记录打开，同一任务
+    /// 的历次执行全挤在同一个会话内容区里（用户报障原话：「所有会话展示在一个会话
+    /// 内容区」）。这里把一次执行落成两份数据：
+    ///   · `history.json` 追加一条**轻量索引**（runId / 时间 / 状态 / 耗时 / 摘要）；
+    ///   · `runs/<runId>.json` 落**完整产物**（生效指令 + 完整答复 + 工具步骤）。
+    /// 列表接口只搬索引，点开某一次才读详情，答复再长也不会把列表接口撑爆。
+    pub async fn record_run(&self, task_id: &str, run: LoopRunOutcome) {
         let mut tasks = self.tasks.lock().await;
+        // 【codereview 2026-12-17】任务在运行途中被删掉了（`remove()` 已经
+        // `remove_dir_all` 掉 `.gwork/loops/<taskId>/`）：这里必须立刻收手。否则下面那行
+        // `create_dir_all` 会把刚删掉的目录原地复活 —— 列表里已经没有这个任务，
+        // `/history`、`/run` 都够不着它（两个入口都先查存在性），盘上却留下一份永远
+        // 没人读、也没人会删的 history.json + runs/。
+        if !tasks.iter().any(|t| t.id == task_id) {
+            return;
+        }
         if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
             task.current_iteration += 1;
-            task.last_result = Some(result.chars().take(500).collect());
+            // 【codereview 2026-12-17】`lastResult` 必须沿用旧口径（答复正文前 500 字），
+            // 不能换成 `summary`（折叠空白后只留 160 字）。两处界面直接吃这个字段：
+            //   · 移动端「结果」页签整段渲染它（原来能看到 500 字，换成摘要只剩 160 字）；
+            //   · 桌面端任务卡靠 `lastResult.indexOf('[GOAL_ACHIEVED]')` 上色 —— 目标标记
+            //     出现在第 160 字之后时就会漏判（原来是 500 字）。
+            // 答复为空（中断 / 出错）时退回 `summary`：错误原因（如「未配模型」）本来就
+            // 只在 summary 里，旧实现也是把那句原因写进 lastResult 的。
+            let last_result_text = if run.answer.trim().is_empty() {
+                run.summary.clone()
+            } else {
+                run.answer.clone()
+            };
+            task.last_result = Some(last_result_text.chars().take(500).collect());
             task.last_executed_at = Some(chrono::Utc::now().to_rfc3339());
-            task.running = false;
         }
         let snapshot = tasks.clone();
         drop(tasks);
         self.persist_blocking(&snapshot);
 
-        // Append to history.json
-        let history_path = self.loop_dir(task_id).join("history.json");
-        let mut history: Vec<serde_json::Value> = std::fs::read_to_string(&history_path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default();
         let iteration = snapshot
             .iter()
             .find(|t| t.id == task_id)
             .map(|t| t.current_iteration)
             .unwrap_or(0);
-        let stop_reason = if goal_achieved { "GOAL_ACHIEVED" } else { "NONE" };
-        history.push(serde_json::json!({
-            "iteration": iteration,
-            "time": chrono::Utc::now().to_rfc3339(),
-            "result": result,
-            "completed": true,
-            "goalAchieved": goal_achieved,
-            "stopReason": stop_reason,
-        }));
-        let _ = std::fs::write(&history_path, serde_json::to_string_pretty(&history).unwrap_or_default());
+        let goal_achieved = run.goal_achieved;
+        let finished_at = chrono::Utc::now().to_rfc3339();
+        let status = normalize_run_status(&run.status);
+        let record = LoopRunRecord {
+            run_id: run.run_id.clone(),
+            iteration,
+            time: finished_at.clone(),
+            started_at: run.started_at.clone(),
+            duration_ms: run.duration_ms.max(0),
+            status: status.to_string(),
+            stop_reason: if run.stop_reason.is_empty() { "NONE".to_string() } else { run.stop_reason.clone() },
+            goal_achieved,
+            completed: status == RUN_STATUS_COMPLETED,
+            session_id: run.session_id.clone(),
+            model_name: run.model_name.clone(),
+            error: run.error.clone(),
+            // 摘要缺省由答复派生（错误/中断时答复为空，摘要也空 → 由界面按状态兜底文案）
+            summary: if run.summary.trim().is_empty() {
+                summarize_run_text(&run.answer)
+            } else {
+                run.summary.clone()
+            },
+            // 新记录不再把整段答复塞进索引（正文在 runs/<runId>.json）：旧格式的
+            // `result` 键仍保留，读老记录时不至于缺字段。
+            result: String::new(),
+            step_count: run.steps.len(),
+        };
+
+        let dir = self.loop_dir(task_id);
+        let history_path = dir.join("history.json");
+        let mut history: Vec<serde_json::Value> = std::fs::read_to_string(&history_path)
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default();
+        if let Ok(v) = serde_json::to_value(&record) {
+            history.push(v);
+        }
+        // 只留最近 MAX_RUN_HISTORY 条：定时任务一周能跑上百次，索引文件不能无限长。
+        if history.len() > MAX_RUN_HISTORY {
+            let drop_n = history.len() - MAX_RUN_HISTORY;
+            history.drain(..drop_n);
+        }
+        if let Some(parent) = history_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        write_json_atomic(&history_path, &serde_json::to_string_pretty(&history).unwrap_or_default());
+
+        // 单次执行的完整产物（列表接口不读它，只在这个 run 被点开时才读）
+        if !run.run_id.is_empty() {
+            let runs_dir = dir.join("runs");
+            let _ = std::fs::create_dir_all(&runs_dir);
+            let mut detail = serde_json::to_value(&record).unwrap_or_else(|_| serde_json::json!({}));
+            if let serde_json::Value::Object(ref mut map) = detail {
+                map.insert("prompt".into(), serde_json::json!(run.prompt));
+                map.insert("answer".into(), serde_json::json!(run.answer));
+                map.insert("steps".into(), serde_json::json!(run.steps));
+            }
+            write_json_atomic(
+                &runs_dir.join(format!("{}.json", sanitize_run_id(&run.run_id))),
+                &serde_json::to_string_pretty(&detail).unwrap_or_default(),
+            );
+        }
+        // 索引裁到 MAX_RUN_HISTORY 条之后，被挤出去的详情文件同步删除（否则 runs/ 无上限增长）
+        prune_run_details(&dir, &history);
+
+        // 【codereview 2026-12-17】`running` 必须在记录落盘**之后**才清。
+        //
+        // 界面靠「running=false」判定「跑完了，把刚写的那条刷出来」，并据此停掉轮询。
+        // 原先在函数开头就清标记，于是存在一个窗口：写盘还没完成、`running` 已经是
+        // false → 这一次轮询拿到的仍是旧列表，并且因为 running=false **停掉轮询** ——
+        // 刚跑完的那次执行就再也刷不出来了（要等用户手动再点一次任务卡）。
+        // 反过来（先落盘、后清标记）保证不变式：看到 running=false 就一定读得到这条记录。
+        {
+            let mut tasks = self.tasks.lock().await;
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+                t.running = false;
+            }
+        }
 
         // If goal achieved or max iterations reached, auto-remove
         let should_remove = goal_achieved
@@ -327,6 +610,95 @@ impl LoopScheduler {
         if should_remove {
             self.remove(task_id).await;
         }
+    }
+
+    /// 某任务的历次执行索引（新的在前）。
+    ///
+    /// 索引文件按「追加」写（老在前），这里反转成「最新在前」给界面用 ——
+    /// 右侧栏要的是「最近一次在最上面」，与 WorkBuddy 的运行记录同序。
+    pub async fn history(&self, task_id: &str) -> Vec<serde_json::Value> {
+        let history_path = self.loop_dir(task_id).join("history.json");
+        let mut list: Vec<serde_json::Value> = std::fs::read_to_string(&history_path)
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default();
+        list.reverse();
+        list
+    }
+
+    /// 读取一次执行的完整产物。
+    ///
+    /// 老记录（本版本之前落的 history.json 条目：只有 `result`，没有 `runs/` 详情）
+    /// 退化成「用索引字段拼一份详情」，而不是返回 404 —— 用户点历史那一条不该看到空白。
+    pub async fn run_detail(&self, task_id: &str, run_id: &str) -> Option<serde_json::Value> {
+        let dir = self.loop_dir(task_id);
+        if !run_id.is_empty() {
+            let detail_path = dir.join("runs").join(format!("{}.json", sanitize_run_id(run_id)));
+            if let Some(v) = std::fs::read_to_string(&detail_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            {
+                return Some(v);
+            }
+        }
+        // 退化路径：从索引里找这一条
+        let history: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("history.json"))
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())?;
+        let entry = history.into_iter().rev().find(|e| {
+            if run_id.is_empty() {
+                true
+            } else {
+                e.get("runId").and_then(|v| v.as_str()) == Some(run_id)
+            }
+        })?;
+        let answer = entry.get("result").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut detail = entry.clone();
+        if let serde_json::Value::Object(ref mut map) = detail {
+            map.entry("answer".to_string()).or_insert_with(|| serde_json::json!(answer));
+            map.entry("steps".to_string()).or_insert_with(|| serde_json::json!([]));
+            map.entry("prompt".to_string()).or_insert_with(|| serde_json::json!(""));
+        }
+        Some(detail)
+    }
+
+    /// 【2026-12-16 跨轮携带】上一次执行的最终答复（`(runId, answer)`）。
+    ///
+    /// 定时任务每次跑完会落一次结果；WorkBuddy 那边的行为是「每次执行带上上次的
+    /// 结果」。运行时**会话**里虽然已经留着上一次的问答，但那是 `history_window_size`
+    /// 截断过的（默认 30 条）、也会被压缩吃掉；一旦上一次的答复被挤掉，或上次是
+    /// 中断（没有正文），这一轮就完全看不见上一轮做到哪儿了。所以这里给出「上一次
+    /// 的最终答复」本身，由运行器决定要不要补注入（历史里已经有的不重复注入）。
+    pub async fn last_run_answer(&self, task_id: &str) -> Option<(String, String)> {
+        let history_path = self.loop_dir(task_id).join("history.json");
+        let history: Vec<serde_json::Value> = std::fs::read_to_string(&history_path)
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default();
+        for entry in history.iter().rev() {
+            let run_id = entry.get("runId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            // 优先读详情文件里的 `answer`（新格式），退回索引里的 `result`（老格式）
+            let mut answer = String::new();
+            if !run_id.is_empty() {
+                let detail_path = self
+                    .loop_dir(task_id)
+                    .join("runs")
+                    .join(format!("{}.json", sanitize_run_id(&run_id)));
+                if let Some(v) = std::fs::read_to_string(&detail_path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                {
+                    answer = v.get("answer").and_then(|a| a.as_str()).unwrap_or("").to_string();
+                }
+            }
+            if answer.trim().is_empty() {
+                answer = entry.get("result").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            }
+            if !answer.trim().is_empty() {
+                return Some((run_id, answer));
+            }
+        }
+        None
     }
 
     /// Mark a task as running (returns false if already running).
@@ -340,6 +712,24 @@ impl LoopScheduler {
         }
         task.running = true;
         true
+    }
+
+    /// 复位运行态标记（幂等；`running` 不落盘，故无需 persist）。
+    ///
+    /// 【codereview 2026-12-16】`running` 一旦漏复位，该任务此后每次 `try_start` 都被
+    /// 拒（调度器看着像「任务再也不跑了」），右侧栏也会永久停在「运行中」占位卡上。
+    /// 正常出口由 `record_run` 清；提前 return / panic 两条出口由 `loop_runner` 的
+    /// Drop 守卫走这里兜底。
+    pub async fn clear_running(&self, task_id: &str) -> bool {
+        let mut tasks = self.tasks.lock().await;
+        match tasks.iter_mut().find(|t| t.id == task_id) {
+            Some(t) => {
+                let was = t.running;
+                t.running = false;
+                was
+            }
+            None => false,
+        }
     }
 
     /// Get the runtime session id for a task (creating one if needed).
@@ -407,6 +797,28 @@ mod tests {
         assert_eq!(t.interval_minutes, 5);
     }
 
+    /// 连接器选集（2026-12-15）：JSON 键名 `mcpServers`，与聊天门同口径。
+    /// 老任务（没有该键）反序列化必须是 None —— None 表示「放行全部已启用连接器」，
+    /// 若补成 Some(vec![]) 就会把历史任务悄悄改成「一个连接器都不给」。
+    #[test]
+    fn test_mcp_servers_round_trip_and_legacy_default() {
+        let legacy: LoopTask = serde_json::from_str(r#"{"id":"a","prompt":"p"}"#).unwrap();
+        assert!(legacy.mcp_servers.is_none(), "legacy tasks must stay unrestricted");
+
+        let mut t = LoopTask::default();
+        t.mcp_servers = Some(vec!["memory".into(), "deepwiki".into()]);
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(json.contains("\"mcpServers\":[\"memory\",\"deepwiki\"]"), "{}", json);
+        let back: LoopTask = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mcp_servers, Some(vec!["memory".to_string(), "deepwiki".to_string()]));
+
+        // 显式空表 = 明确「一个都不放行」，必须与 None 区分开
+        let mut none_allowed = LoopTask::default();
+        none_allowed.mcp_servers = Some(vec![]);
+        let round: LoopTask = serde_json::from_str(&serde_json::to_string(&none_allowed).unwrap()).unwrap();
+        assert_eq!(round.mcp_servers, Some(vec![]));
+    }
+
     #[test]
     fn test_max_iterations() {
         let mut t = LoopTask::default();
@@ -432,5 +844,408 @@ mod tests {
         let mut t = LoopTask::default();
         t.interval_minutes = 10;
         assert_eq!(LoopScheduler::next_delay(&t), std::time::Duration::from_secs(600));
+    }
+
+    /// 移动端「有效期」起点：未来某天开始的任务在那天之前不触发。
+    #[test]
+    fn test_start_at_gates_activation() {
+        let mut t = LoopTask::default();
+        // 历史任务 / 桌面端建的任务不带 startAt：必须保持「建了就跑」
+        assert!(t.is_started(), "empty start_at must stay immediately active");
+        assert!(t.is_active());
+
+        t.start_at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        assert!(!t.is_started(), "a future start_at must hold the task back");
+        assert!(!t.is_active());
+
+        t.start_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        assert!(t.is_started());
+        assert!(t.is_active());
+    }
+
+    /// 非法 start_at 不能把任务永久卡死：解析失败一律按「立即生效」处理。
+    #[test]
+    fn test_invalid_start_at_is_treated_as_started() {
+        let mut t = LoopTask::default();
+        t.start_at = "not-a-timestamp".into();
+        assert!(t.is_started());
+        assert!(t.is_active());
+    }
+
+    /// 旧任务落盘文件没有 start_at 字段：反序列化必须成功且默认立即生效。
+    #[test]
+    fn test_legacy_task_without_start_at_deserializes() {
+        let legacy = serde_json::json!({
+            "id": "abc12345",
+            "prompt": "check status",
+            "intervalMinutes": 5,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "expireAt": "2099-01-01T00:00:00Z",
+            "cancelled": false,
+            "enabled": true,
+            "currentIteration": 0
+        });
+        let t: LoopTask = serde_json::from_value(legacy).expect("legacy task must deserialize");
+        assert_eq!(t.start_at, "");
+        assert!(t.is_active());
+    }
+
+    /// 【P0 回归锁】任务一旦执行过（内核自动生成 `runtimeSessionId`）必须仍在
+    /// `loop/list` 里可见。
+    ///
+    /// 用户侧症状：移动端新建的定时任务「建完能看见，一执行就消失」。旧 `list_all`
+    /// 把 `runtime_session_id` 当归属判据，而它对**任何**调用方 sessionId 都匹配不上，
+    /// 于是任务跑完一次就三条判据全不满足、被过滤掉。
+    #[tokio::test]
+    async fn executed_task_stays_visible_in_list() {
+        let dir = std::env::temp_dir().join(format!("gwork-loop-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sched = LoopScheduler::new(dir.clone());
+
+        let mut task = LoopTask::default();
+        task.prompt = "daily report".into();
+        let id = sched.add(task).await.unwrap();
+
+        // 新建、未执行：对任意会话可见
+        assert_eq!(sched.list_all("any-session").await.len(), 1, "新建任务必须可见");
+        assert_eq!(sched.list_all("gwork-mobile").await.len(), 1, "移动端占位 sid 也必须可见");
+
+        // 调度器首次执行会生成 runtimeSessionId（work-xxxx）
+        let runtime = sched.runtime_session_id(&id).await.expect("runtime session must be assigned");
+        assert!(runtime.starts_with("work-"), "runtime id 由内核生成，不是调用方会话");
+
+        // 【核心断言】执行过之后仍然可见 —— 旧实现在这里返回空
+        assert_eq!(
+            sched.list_all("any-session").await.len(),
+            1,
+            "执行过一次的任务不得从 loop/list 消失（runtime_session_id 不是归属判据）"
+        );
+        assert_eq!(sched.list_all("gwork-mobile").await.len(), 1, "移动端建的任务执行后必须仍可见");
+
+        // 显式绑定的任务仍按会话隔离（桌面端行为不变）
+        let mut bound = LoopTask::default();
+        bound.prompt = "bound".into();
+        bound.bound_session_id = Some("sess-A".into());
+        sched.add(bound).await.unwrap();
+        assert_eq!(sched.list_all("sess-A").await.len(), 2, "绑定到本会话的任务可见");
+        assert_eq!(sched.list_all("sess-B").await.len(), 1, "绑定到别的会话的任务不可见（保持隔离）");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /* ───────────── 运行记录（右侧栏）契约 ───────────── */
+
+    fn tmp_loop_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gwork-loop-runs-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn outcome(run_id: &str, answer: &str, status: &str) -> LoopRunOutcome {
+        LoopRunOutcome {
+            run_id: run_id.to_string(),
+            status: status.to_string(),
+            stop_reason: "Completed".into(),
+            prompt: "daily review".into(),
+            answer: answer.to_string(),
+            summary: summarize_run_text(answer),
+            goal_achieved: false,
+            started_at: "2026-12-16T10:00:00Z".into(),
+            duration_ms: 1234,
+            session_id: "work-abc12345".into(),
+            model_name: Some("m".into()),
+            error: None,
+            steps: vec![serde_json::json!({"tool":"bash","ok":true,"summary":"ls"})],
+        }
+    }
+
+    /// 【2026-12-16】一次执行必须落成「索引 + 详情」两份：右侧栏列表读索引（新的在前），
+    /// 点开某一次才读详情（含答复全文与工具步骤）。
+    #[tokio::test]
+    async fn run_history_index_and_detail_round_trip() {
+        let dir = tmp_loop_dir("roundtrip");
+        let sched = LoopScheduler::new(dir.clone());
+        let mut task = LoopTask::default();
+        task.prompt = "daily review".into();
+        let id = sched.add(task).await.unwrap();
+
+        sched.record_run(&id, outcome("loop-aaaa1111", "第一次答复", "completed")).await;
+        sched.record_run(&id, outcome("loop-bbbb2222", "第二次答复", "interrupted")).await;
+
+        let runs = sched.history(&id).await;
+        assert_eq!(runs.len(), 2, "两次执行 = 两条索引");
+        assert_eq!(runs[0]["runId"], "loop-bbbb2222", "最新一条必须在最前面");
+        assert_eq!(runs[1]["runId"], "loop-aaaa1111");
+        // 索引只留摘要，不再搬答复全文（列表接口不能被长答复撑爆）
+        assert_eq!(runs[0]["result"], "", "索引不带答复全文");
+        assert_eq!(runs[0]["status"], "interrupted");
+        assert_eq!(runs[1]["status"], "completed");
+        assert_eq!(runs[0]["summary"], "第二次答复");
+        assert_eq!(runs[0]["stepCount"], 1);
+        assert_eq!(runs[0]["durationMs"], 1234);
+        assert_eq!(runs[0]["iteration"], 2);
+        assert_eq!(runs[0]["sessionId"], "work-abc12345");
+
+        let detail = sched.run_detail(&id, "loop-aaaa1111").await.expect("详情必须能读");
+        assert_eq!(detail["answer"], "第一次答复");
+        assert_eq!(detail["prompt"], "daily review");
+        assert_eq!(detail["steps"][0]["tool"], "bash");
+
+        // 不存在的 runId → None（接口据此回 404，而不是编一条空的）
+        assert!(sched.run_detail(&id, "loop-nope").await.is_none());
+
+        // 任务级 last_result / 迭代计数照旧更新
+        let t = sched.get(&id).await.unwrap();
+        assert_eq!(t.current_iteration, 2);
+        assert_eq!(t.last_result.as_deref(), Some("第二次答复"));
+        assert!(!t.running, "跑完必须清掉 running，否则右侧栏会一直显示「运行中」");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 老格式（本版本之前落的 history.json 条目：只有 `result`、没有 runId / runs 目录）
+    /// 点开必须仍然有内容 —— 退化拼详情，而不是 404 空白。
+    #[tokio::test]
+    async fn legacy_history_entry_degrades_to_detail() {
+        let dir = tmp_loop_dir("legacy");
+        let sched = LoopScheduler::new(dir.clone());
+        let task = LoopTask::default();
+        let id = sched.add(task).await.unwrap();
+
+        let legacy = serde_json::json!([{
+            "iteration": 1,
+            "time": "2026-12-01T10:00:00Z",
+            "result": "老记录的答复",
+            "completed": true,
+            "goalAchieved": false,
+            "stopReason": "NONE"
+        }]);
+        std::fs::write(
+            dir.join(".gwork").join("loops").join(&id).join("history.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let runs = sched.history(&id).await;
+        assert_eq!(runs.len(), 1);
+        let detail = sched.run_detail(&id, "").await.expect("老记录也要能点开");
+        assert_eq!(detail["answer"], "老记录的答复");
+        assert_eq!(detail["steps"], serde_json::json!([]));
+        // 跨轮携带用得到：老记录同样要能取到上次答复
+        let (_, answer) = sched.last_run_answer(&id).await.expect("老记录也要能携带");
+        assert_eq!(answer, "老记录的答复");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 跨轮携带取「最近一次有正文的答复」：中断/出错那次没有正文时不能把携带断掉。
+    #[tokio::test]
+    async fn last_run_answer_skips_empty_runs() {
+        let dir = tmp_loop_dir("carry");
+        let sched = LoopScheduler::new(dir.clone());
+        let id = sched.add(LoopTask::default()).await.unwrap();
+
+        sched.record_run(&id, outcome("loop-11111111", "上一轮的结论", "completed")).await;
+        // 这一轮中断（没有答复正文）
+        sched.record_run(&id, outcome("loop-22222222", "", "interrupted")).await;
+
+        let (run_id, answer) = sched.last_run_answer(&id).await.expect("必须跳到有正文的那次");
+        assert_eq!(run_id, "loop-11111111");
+        assert_eq!(answer, "上一轮的结论");
+
+        // 一次都没跑过 → None（首轮不该注入「上次执行结果」）
+        let fresh = sched.add(LoopTask::default()).await.unwrap();
+        assert!(sched.last_run_answer(&fresh).await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 摘要：折叠换行/多空白并截断；runId 当文件名，必须挡路径穿越。
+    #[test]
+    fn summary_and_run_id_sanitize() {
+        assert_eq!(summarize_run_text("  第一行\n\n  第二行  "), "第一行 第二行");
+        let long = "字".repeat(300);
+        let s = summarize_run_text(&long);
+        assert!(s.chars().count() <= 161, "{}", s.chars().count());
+        assert!(s.ends_with('…'));
+        assert_eq!(summarize_run_text("   "), "");
+
+        assert_eq!(sanitize_run_id("../../etc/passwd"), "______etc_passwd");
+        assert_eq!(sanitize_run_id("loop-ab12"), "loop-ab12");
+        assert_eq!(sanitize_run_id(""), "run");
+    }
+
+    /// 索引有上限：跑了很多次也不能让 history.json 无限长（最新的一定留下）。
+    #[tokio::test]
+    async fn run_history_is_capped() {
+        let dir = tmp_loop_dir("cap");
+        let sched = LoopScheduler::new(dir.clone());
+        let id = sched.add(LoopTask::default()).await.unwrap();
+
+        for i in 0..(MAX_RUN_HISTORY + 5) {
+            let rid = format!("loop-{:08}", i);
+            sched.record_run(&id, outcome(&rid, "x", "completed")).await;
+        }
+        let runs = sched.history(&id).await;
+        assert_eq!(runs.len(), MAX_RUN_HISTORY);
+        assert_eq!(runs[0]["runId"], format!("loop-{:08}", MAX_RUN_HISTORY + 4), "最新的必须还在");
+
+        // 【codereview 2026-12-16】详情文件必须跟着索引一起裁：被挤出索引的那几次
+        // 界面上再也看不到，文件却会永远留在 runs/ 里（无上限增长）。
+        let runs_dir = dir.join(".gwork").join("loops").join(&id).join("runs");
+        let files: Vec<String> = std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(files.len(), MAX_RUN_HISTORY, "runs/ 必须与索引同宽，实际 {} 个文件", files.len());
+        assert!(
+            !files.contains(&"loop-00000000.json".to_string()),
+            "被挤出索引的那一次详情必须删掉"
+        );
+        // 留下的每一条都还能点开（保留集 = 当前索引）
+        assert!(sched.run_detail(&id, "loop-00000000").await.is_none(), "删掉的 runId 必须查不到");
+        assert_eq!(
+            sched.run_detail(&id, &format!("loop-{:08}", MAX_RUN_HISTORY + 4)).await.unwrap()["answer"],
+            "x",
+            "最新那条的详情必须还在"
+        );
+        // 原子写不留中间文件
+        assert!(
+            std::fs::read_dir(dir.join(".gwork").join("loops").join(&id))
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+            "原子写（tmp + rename）不得留下 .tmp 残留"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-17】`to_json` 必须带上 `running`（derive 上它是 `skip_serializing`）。
+    ///
+    /// 少了它前端 `x.running` 恒为 `undefined`：任务卡的「运行中」状态与两条 CSS
+    /// 都是死分支，右栏正显示「运行中」占位卡、旁边的任务卡却写着「就绪」。
+    #[tokio::test]
+    async fn list_json_exposes_running_flag() {
+        let dir = tmp_loop_dir("runningjson");
+        let sched = LoopScheduler::new(dir.clone());
+        let id = sched.add(LoopTask::default()).await.unwrap();
+
+        assert_eq!(
+            sched.list_all("any").await[0].to_json()["running"],
+            false,
+            "空闲时也要显式给 false（键必须在，前端才不用猜）"
+        );
+
+        assert!(sched.try_start(&id).await);
+        assert_eq!(
+            sched.list_all("any").await[0].to_json()["running"],
+            true,
+            "运行中的任务卡必须拿得到 running（否则「运行中」状态是死分支）"
+        );
+        assert_eq!(sched.get(&id).await.unwrap().to_json()["running"], true, "loop/get 同口径");
+
+        // 落盘格式不得跟着变：running 仍是瞬态字段，不进 global-loop-tasks.json
+        sched.persist().await;
+        let disk = std::fs::read_to_string(
+            dir.join(".gwork").join("sessions").join("global-loop-tasks.json"),
+        )
+        .unwrap();
+        assert!(!disk.contains("\"running\""), "running 不得落盘: {}", disk);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-17】`record_run` 的两条不变式：
+    ///   1) 记录**落盘之后**才清 `running` —— 界面见 running=false 就会把这一轮刷出来的
+    ///      列表当最终态并停掉轮询，若那时记录还没落盘，这次执行就再也刷不出来；
+    ///   2) 任务已被删除时，迟到的收尾不得把 `.gwork/loops/<taskId>/` 在磁盘上复活。
+    #[tokio::test]
+    async fn record_run_clears_running_after_write_and_never_resurrects_removed_task() {
+        let dir = tmp_loop_dir("recordrunorder");
+        let sched = LoopScheduler::new(dir.clone());
+        let id = sched.add(LoopTask::default()).await.unwrap();
+        assert!(sched.try_start(&id).await);
+
+        sched.record_run(&id, outcome("loop-order", "x", "completed")).await;
+        assert!(!sched.get(&id).await.unwrap().running, "record_run 收尾必须清 running");
+        assert_eq!(sched.history(&id).await.len(), 1, "记录必须已经落盘");
+
+        // 运行途中被删：remove() 已经把目录删掉，迟到的 record_run 不得再写回来
+        assert!(sched.remove(&id).await);
+        let loop_dir = dir.join(".gwork").join("loops").join(&id);
+        assert!(!loop_dir.exists(), "remove 之后状态目录应已删除");
+        sched.record_run(&id, outcome("loop-late", "迟到的一次", "completed")).await;
+        assert!(
+            !loop_dir.exists(),
+            "已删除任务的迟到收尾不得把状态目录复活（盘上会留下一份永远没人读的 history.json + runs/）: {:?}",
+            loop_dir
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-16】`clear_running` 必须幂等且只影响目标任务：
+    /// 它是 `running` 漏复位（提前 return / panic）时的兜底复位入口。
+    #[tokio::test]
+    async fn clear_running_resets_only_the_target_task() {
+        let dir = tmp_loop_dir("clearrunning");
+        let sched = LoopScheduler::new(dir.clone());
+        let a = sched.add(LoopTask::default()).await.unwrap();
+        let b = sched.add(LoopTask::default()).await.unwrap();
+
+        assert!(sched.try_start(&a).await, "首次占用必须成功");
+        assert!(!sched.try_start(&a).await, "运行中不得二次进入");
+        assert!(sched.try_start(&b).await);
+
+        assert!(sched.clear_running(&a).await, "返回「之前确实是 running」");
+        assert!(!sched.clear_running(&a).await, "重复调用幂等");
+        assert!(sched.try_start(&a).await, "复位后必须能再次启动（否则任务永远不再跑）");
+        assert!(sched.get(&b).await.unwrap().running, "不得误清别的任务");
+        assert!(!sched.clear_running("no-such-task").await, "不存在的任务返回 false 而不是 panic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12-17】`lastResult` 必须保持旧口径（答复正文前 500 字），不得换成摘要。
+    ///
+    /// 改用 `summary` 会同时打坏两处界面：移动端「结果」页签整段渲染它（500 字 → 160 字），
+    /// 桌面端任务卡靠 `indexOf('[GOAL_ACHIEVED]')` 上色（标记在 160 字之后就会漏判）。
+    #[tokio::test]
+    async fn last_result_keeps_the_answer_body_not_the_summary() {
+        let dir = tmp_loop_dir("lastresult");
+        let sched = LoopScheduler::new(dir.clone());
+        let id = sched.add(LoopTask::default()).await.unwrap();
+
+        // 答复比 lastResult 上限（500 字）长，且目标标记落在摘要上限（160 字）之后
+        let mut answer = "字".repeat(300);
+        answer.push_str("[GOAL_ACHIEVED]");
+        answer.push_str(&"尾".repeat(300));
+        sched.record_run(&id, outcome("loop-lastresult", &answer, "completed")).await;
+
+        let t = sched.get(&id).await.unwrap();
+        let last = t.last_result.expect("lastResult 必须写");
+        assert_eq!(last.chars().count(), 500, "仍是答复正文前 500 字（旧口径）: {}", last.chars().count());
+        assert!(
+            last.contains("[GOAL_ACHIEVED]"),
+            "任务卡靠这个标记上色：标记在第 160 字之后时不得被摘要口径吞掉"
+        );
+        // 索引里的摘要仍是 160 字上限（列表只搬摘要，两条口径互不影响）
+        assert!(sched.history(&id).await[0]["summary"].as_str().unwrap().chars().count() <= 161);
+
+        // 答复为空（中断 / 出错）时退回 summary：错误原因只写在 summary 里
+        let mut failed = outcome("loop-noresult", "", "error");
+        failed.summary = "No model configured".into();
+        sched.record_run(&id, failed).await;
+        assert_eq!(
+            sched.get(&id).await.unwrap().last_result.as_deref(),
+            Some("No model configured"),
+            "没有正文时必须把错误原因写进 lastResult（否则界面上这次执行一片空白）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

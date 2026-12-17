@@ -116,7 +116,10 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err := applyDeepSeekV4OpenAIThinkingSuffix(info, request); err != nil {
 		return nil, err
 	}
-
+	// The thinking-mode reasoning replay is NOT applied here: the same 400 hits
+	// OpenAI-type channels pointed at api.deepseek.com, which never reach this
+	// adaptor. It runs on the final wire body instead — see
+	// FinalizeChatRequest, called by the chat relay handler.
 	return request, nil
 }
 

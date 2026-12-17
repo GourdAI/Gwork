@@ -93,6 +93,43 @@ const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 
 /// Default TTL in seconds when a file omits it (30 days, Java parity).
 const DEFAULT_TTL: i64 = 2_592_000;
+/// Legacy negative TTLs are treated as records with a 90-day maximum lifetime.
+pub const LEGACY_PERMANENT_TTL: i64 = 90 * 24 * 60 * 60;
+
+/// Classification for a memory record. Stored as optional YAML metadata so old
+/// Java/Rust files remain readable without a format migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryKind {
+    UserPreference,
+    ProjectRule,
+    Experience,
+}
+
+impl MemoryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserPreference => "user_preference",
+            Self::ProjectRule => "project_rule",
+            Self::Experience => "experience",
+        }
+    }
+
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("user_preference") => Self::UserPreference,
+            Some("project_rule") => Self::ProjectRule,
+            _ => Self::Experience,
+        }
+    }
+
+    pub fn ttl_seconds(self) -> i64 {
+        match self {
+            Self::UserPreference => 365 * 24 * 60 * 60,
+            Self::ProjectRule => 180 * 24 * 60 * 60,
+            Self::Experience => 90 * 24 * 60 * 60,
+        }
+    }
+}
 
 /// A single memory entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,8 +142,10 @@ pub struct MemoryEntry {
     pub importance: i64,
     /// Fact time as written in the front matter (display string).
     pub time: String,
-    /// TTL in seconds; negative means "never expires".
+    /// TTL in seconds. Entries exposed by the store always have a finite TTL.
     pub ttl: i64,
+    /// Classification. Missing/invalid persisted values are interpreted as experience.
+    pub kind: MemoryKind,
     /// Whether an expiry could be determined at all (needs a parsable
     /// `stored_at`). The UI renders "unknown" rather than a bogus countdown.
     pub ttl_known: bool,
@@ -115,14 +154,41 @@ pub struct MemoryEntry {
 }
 
 /// Memory store bound to one domain directory.
+#[derive(Debug, Clone)]
 pub struct MemoryStore {
     dir: PathBuf,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GLOBAL_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-local test routing, never an environment/process-global mutation.
+#[cfg(test)]
+pub(crate) struct TestGlobalMemory(Option<PathBuf>, std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(test)]
+impl Drop for TestGlobalMemory {
+    fn drop(&mut self) {
+        TEST_GLOBAL_DIR.with(|dir| *dir.borrow_mut() = self.0.take());
+    }
 }
 
 impl MemoryStore {
     /// Global memory store (`~/.gwork/memory`).
     pub fn global() -> Self {
+        #[cfg(test)]
+        if let Some(dir) = TEST_GLOBAL_DIR.with(|slot| slot.borrow().clone()) {
+            return Self { dir };
+        }
         Self { dir: Settings::gwork_home().join("memory") }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_test_global(dir: PathBuf) -> TestGlobalMemory {
+        let previous = TEST_GLOBAL_DIR.with(|slot| slot.borrow_mut().replace(dir));
+        TestGlobalMemory(previous, std::marker::PhantomData)
     }
 
     /// Workspace-scoped memory store (`<workspace>/.gwork/memory`).
@@ -153,19 +219,60 @@ impl MemoryStore {
         Some(path)
     }
 
-    /// Store or overwrite an entry.
+    /// Store or overwrite an entry. Lossy aliases of an existing on-disk key
+    /// are rejected to avoid silently replacing another record.
     pub fn store(&self, entry: &MemoryEntry) -> anyhow::Result<()> {
         let Some(path) = self.file_for(&entry.key) else {
             anyhow::bail!("invalid memory key: {:?}", entry.key);
         };
         self.ensure_dir();
+        let canonical_key = strip_namespace(
+            &path.file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("invalid memory key: {:?}", entry.key))?;
+        if entry.key.trim() != canonical_key {
+            anyhow::bail!(
+                "memory key {:?} is not canonical after filename normalization (use {:?})",
+                entry.key,
+                canonical_key
+            );
+        }
+
+        // The on-disk format stores the sanitized/truncated key. Two different
+        // caller keys (e.g. `team:api` and `team_api`) can map to the same path;
+        // reject that lossy collision instead of silently overwriting the other
+        // record. Exact repeats of the canonical key remain update-in-place.
+        let disk_key = if path.exists() {
+            match load_file(&path) {
+                LoadOutcome::Entry(existing) => existing.key,
+                _ => canonical_key.clone(),
+            }
+        } else {
+            canonical_key.clone()
+        };
+        if entry.key.trim() != canonical_key && entry.key.trim() != disk_key {
+            anyhow::bail!(
+                "memory key {:?} collides with existing key {:?} after filename normalization",
+                entry.key,
+                disk_key
+            );
+        }
         let md = build_md(entry);
-        // Write via a temp file then rename, so a crash mid-write cannot leave a
-        // truncated entry that later parses as empty (Java does the same).
-        let tmp = self.dir.join(format!(".{}.tmp", sanitize_segment(&store_key_of(&entry.key).unwrap_or_default())));
-        std::fs::write(&tmp, md)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        // A unique same-directory temp path keeps concurrent writes from sharing
+        // an intermediate file. Atomic replacement itself is platform-dependent;
+        // if another writer wins first, return its rename error rather than
+        // corrupting its file.
+        let nonce = uuid::Uuid::new_v4();
+        let tmp = self.dir.join(format!(".{}.{}.tmp", sanitize_segment(&canonical_key), nonce));
+        let write_result = (|| -> anyhow::Result<()> {
+            std::fs::write(&tmp, md)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_result
     }
 
     /// Load every non-expired entry, highest importance first.
@@ -273,7 +380,16 @@ impl MemoryStore {
     ///   1.0 maximum): identifier lookups must not be out-ranked by prose that
     ///   happens to share words.
     pub fn search(&self, query: &str, top_k: usize) -> Vec<MemoryEntry> {
-        let all = self.load_all();
+        Self::search_entries(self.load_all(), query, top_k)
+    }
+
+    /// Apply the same ranking after scopes have been merged and deduplicated.
+    pub fn search_entries(mut all: Vec<MemoryEntry>, query: &str, top_k: usize) -> Vec<MemoryEntry> {
+        all.sort_by(|a, b| {
+            b.importance.cmp(&a.importance)
+                .then_with(|| b.time.cmp(&a.time))
+                .then_with(|| a.key.cmp(&b.key))
+        });
         let trimmed = query.trim();
         if trimmed == "*" || trimmed.is_empty() {
             return all.into_iter().take(top_k).collect();
@@ -509,23 +625,30 @@ fn load_file(path: &Path) -> LoadOutcome {
     };
 
     let importance = meta.get("importance").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let ttl = meta.get("ttl").and_then(|v| v.parse::<i64>().ok()).unwrap_or(DEFAULT_TTL);
+    let stored_ttl = meta.get("ttl").and_then(|v| v.parse::<i64>().ok()).unwrap_or(DEFAULT_TTL);
     let time = meta.get("time").cloned().unwrap_or_default();
 
     // stored_at falls back to `time`, then to the file mtime (Java
     // `resolveStoredTime`), so legacy entries still get a usable expiry.
+    // Old negative TTLs are read as a finite 90-day lease without rewriting the
+    // corpus; when the metadata is malformed, mtime is the last-resort origin.
     let stored_at = meta
         .get("stored_at")
         .filter(|s| parse_time(s).is_some())
         .or_else(|| meta.get("time").filter(|s| parse_time(s).is_some()))
         .cloned()
         .or_else(|| mtime_string(path));
-
+    let ttl = if stored_ttl < 0 { LEGACY_PERMANENT_TTL } else { stored_ttl };
+    // Every exposed entry has a finite lease. New/legacy Markdown can carry no
+    // `stored_at`; the mtime fallback above is the last trustworthy origin. If
+    // the timestamp is unavailable or arithmetic overflows, fail closed rather
+    // than accidentally turning malformed metadata into a permanent memory.
     let expires_at_epoch_ms = stored_at.as_deref().and_then(|s| expires_at(ttl, s));
-    if let Some(exp) = expires_at_epoch_ms {
-        if now_millis() >= exp {
-            return LoadOutcome::Expired;
-        }
+    let Some(exp) = expires_at_epoch_ms else {
+        return LoadOutcome::Expired;
+    };
+    if now_millis() >= exp {
+        return LoadOutcome::Expired;
     }
 
     let title = meta
@@ -541,7 +664,8 @@ fn load_file(path: &Path) -> LoadOutcome {
         importance,
         time,
         ttl,
-        ttl_known: expires_at_epoch_ms.is_some() || ttl < 0,
+        kind: MemoryKind::parse(meta.get("kind").map(String::as_str)),
+        ttl_known: expires_at_epoch_ms.is_some(),
         expires_at_epoch_ms,
     })
 }
@@ -643,6 +767,7 @@ fn build_md(entry: &MemoryEntry) -> String {
     s.push_str(&format!("time: \"{}\"\n", escape_yaml(&entry.time)));
     s.push_str(&format!("importance: {}\n", entry.importance));
     s.push_str(&format!("ttl: {}\n", entry.ttl));
+    s.push_str(&format!("kind: {}\n", entry.kind.as_str()));
     s.push_str(&format!("stored_at: \"{}\"\n", escape_yaml(&stored_at)));
     s.push_str(DELIMITER);
     s.push_str("\n\n");
@@ -738,19 +863,17 @@ fn parse_time(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s.trim(), TIME_FORMAT).ok()
 }
 
-/// `stored_at + ttl` in epoch millis; None when ttl is negative (never expires)
-/// or the timestamp cannot be parsed.
+/// `stored_at + ttl` in epoch millis; None when the timestamp cannot be parsed.
 fn expires_at(ttl: i64, stored_at: &str) -> Option<i64> {
-    if ttl < 0 {
-        return None;
-    }
     let dt = parse_time(stored_at)?;
     let millis = dt
         .and_local_timezone(chrono::Local)
         .single()
         .map(|z| z.timestamp_millis())
         .or_else(|| Some(dt.and_utc().timestamp_millis()))?;
-    Some(millis + ttl * 1000)
+    let ttl_millis = ttl.checked_mul(1000)?;
+    millis.checked_add(ttl_millis)
+        .filter(|expires| chrono::DateTime::from_timestamp_millis(*expires).is_some())
 }
 
 fn mtime_string(path: &Path) -> Option<String> {
@@ -788,6 +911,20 @@ mod tests {
         fn write_raw(&self, file_name: &str, body: &str) {
             std::fs::write(self.0.join(file_name), body).unwrap();
         }
+        fn write_raw_live(&self, file_name: &str, body: &str) {
+            let now = now_string();
+            let body = body.replace("__NOW__", &now);
+            self.write_raw(file_name, &body);
+        }
+        fn set_mtime_days_ago(&self, file_name: &str, days: u64) {
+            let path = self.0.join(file_name);
+            let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        }
+    }
+
+    fn days_ago(days: i64) -> String {
+        (chrono::Local::now() - chrono::Duration::days(days)).format(TIME_FORMAT).to_string()
     }
 
     impl Drop for Scratch {
@@ -821,6 +958,7 @@ mod tests {
         assert_eq!(e.importance, 9);
         assert_eq!(e.ttl, 2592000);
         assert_eq!(e.time, ts);
+        assert_eq!(e.kind, MemoryKind::Experience, "legacy files default to experience");
         assert!(e.content.starts_with("【正文】第一行"), "content={:?}", e.content);
         assert!(e.content.contains("第二行"), "multi-line body must survive");
     }
@@ -830,9 +968,10 @@ mod tests {
     #[test]
     fn body_delimiter_does_not_truncate_the_entry() {
         let s = Scratch::new("body-delim");
-        s.write_raw(
+        let ts = now_string();
+        s.write_raw_live(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\nstored_at: \"2026-01-01 00:00:00\"\n---\n\nbefore\n\n---\n\nafter\n",
+            &format!("---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"{ts}\"\nimportance: 5\nttl: -1\nstored_at: \"{ts}\"\n---\n\nbefore\n\n---\n\nafter\n"),
         );
         let all = s.store().load_all();
         assert_eq!(all.len(), 1);
@@ -843,27 +982,117 @@ mod tests {
     #[test]
     fn quoted_values_are_unescaped() {
         let s = Scratch::new("unescape");
-        s.write_raw(
+        s.write_raw_live(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"a \\\"quoted\\\" \\\\ title\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 3\nttl: -1\n---\n\nbody\n",
+            "---\nname: \"shared__k\"\ntitle: \"a \\\"quoted\\\" \\\\ title\"\ntime: \"__NOW__\"\nimportance: 3\nttl: -1\n---\n\nbody\n",
         );
         let all = s.store().load_all();
         assert_eq!(all[0].title, "a \"quoted\" \\ title");
     }
 
-    /// `ttl: -1` means permanent: known, but with no expiry instant.
+    /// Old negative TTL entries are exposed with a 90-day TTL and physically
+    /// removed once the original stored_at timestamp is older than that window.
     #[test]
-    fn negative_ttl_is_permanent_and_known() {
-        let s = Scratch::new("ttl-neg");
+    fn legacy_negative_ttl_expires_and_is_deleted_after_90_days() {
+        let s = Scratch::new("legacy-90-day");
+        let expired = days_ago(91);
+        for (key, negative_ttl) in [("expired", -1_i64), ("also_expired", -17_i64)] {
+            s.write_raw(
+                &format!("shared__{}.md", key),
+                &format!("---\nname: \"shared__{key}\"\ntitle: \"expired\"\ntime: \"{t}\"\nimportance: 1\nttl: {ttl}\nstored_at: \"{t}\"\n---\n\nold body\n", t = expired, key = key, ttl = negative_ttl),
+            );
+        }
+        let fresh = now_string();
         s.write_raw(
-            "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"2020-01-01 00:00:00\"\nimportance: 1\nttl: -1\nstored_at: \"2020-01-01 00:00:00\"\n---\n\nbody\n",
+            "shared__fresh.md",
+            &format!("---\nname: \"shared__fresh\"\ntitle: \"fresh\"\ntime: \"{t}\"\nimportance: 1\nttl: -1\nstored_at: \"{t}\"\n---\n\nfresh body\n", t = fresh),
         );
-        let all = s.store().load_all();
-        assert_eq!(all.len(), 1, "a permanent entry must never expire");
-        assert_eq!(all[0].ttl, -1);
-        assert!(all[0].ttl_known);
-        assert_eq!(all[0].expires_at_epoch_ms, None);
+        let entries = s.store().load_all();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, "fresh");
+        assert_eq!(entries[0].ttl, LEGACY_PERMANENT_TTL);
+        assert!(entries[0].ttl_known);
+        assert!(entries[0].expires_at_epoch_ms.is_some());
+        assert!(!s.0.join("shared__expired.md").exists(), "expired legacy file must be physically removed");
+        assert!(!s.0.join("shared__also_expired.md").exists(), "any negative legacy TTL must expire by the same limit");
+        assert!(s.0.join("shared__fresh.md").exists());
+    }
+
+    #[test]
+    fn legacy_negative_ttl_uses_time_then_mtime_and_get_cleans_expired_file() {
+        let s = Scratch::new("legacy-fallback");
+        let old = days_ago(91);
+        s.write_raw(
+            "shared__time_fallback.md",
+            &format!("---\nname: \"shared__time_fallback\"\ntitle: \"time\"\ntime: \"{t}\"\nimportance: 1\nttl: -2\n---\n\nbody\n", t = old),
+        );
+        s.write_raw(
+            "shared__mtime_fallback.md",
+            "---\nname: \"shared__mtime_fallback\"\ntitle: \"mtime\"\ntime: \"not-a-time\"\nimportance: 1\nttl: -9\n---\n\nbody\n",
+        );
+        s.set_mtime_days_ago("shared__mtime_fallback.md", 91);
+
+        let store = s.store();
+        assert!(store.get("time_fallback").is_none());
+        assert!(!s.0.join("shared__time_fallback.md").exists(), "get physically deletes expired legacy files");
+        assert!(store.load_all().is_empty());
+        assert!(!s.0.join("shared__mtime_fallback.md").exists(), "mtime fallback must be the expiry origin and load_all must clean it");
+    }
+
+    #[test]
+    fn legacy_negative_ttl_uses_mtime_when_time_is_missing() {
+        let s = Scratch::new("legacy-mtime-missing-time");
+        for key in ["mtime_old", "mtime_live"] {
+            s.write_raw(
+                &format!("shared__{}.md", key),
+                &format!("---\nname: \"shared__{}\"\ntitle: \"mtime\"\nimportance: 1\nttl: -3\n---\n\nbody\n", key),
+            );
+        }
+        s.set_mtime_days_ago("shared__mtime_old.md", 91);
+        s.set_mtime_days_ago("shared__mtime_live.md", 56);
+        let live_origin = mtime_string(&s.0.join("shared__mtime_live.md")).unwrap();
+        let expected_expiry = expires_at(LEGACY_PERMANENT_TTL, &live_origin).unwrap();
+
+        let entries = s.store().load_all();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, "mtime_live");
+        assert_eq!(entries[0].expires_at_epoch_ms, Some(expected_expiry));
+        assert!(!s.0.join("shared__mtime_old.md").exists(), "91-day mtime must expire and be deleted");
+        assert!(s.0.join("shared__mtime_live.md").exists(), "56-day mtime remains within its 90-day lease");
+    }
+
+    #[test]
+    fn legacy_negative_ttl_prefers_valid_stored_at_over_time() {
+        let s = Scratch::new("legacy-stored-at-priority");
+        let stored_at = days_ago(56);
+        let older_time = days_ago(91);
+        s.write_raw(
+            "shared__priority.md",
+            &format!("---\nname: \"shared__priority\"\ntitle: \"priority\"\ntime: \"{time}\"\nimportance: 1\nttl: -4\nstored_at: \"{stored}\"\n---\n\nbody\n", time = older_time, stored = stored_at),
+        );
+        let entry = s.store().get("priority").expect("valid stored_at prevents fallback to expired time");
+        assert_eq!(entry.expires_at_epoch_ms, expires_at(LEGACY_PERMANENT_TTL, &stored_at));
+        assert!(s.0.join("shared__priority.md").exists());
+    }
+
+    #[test]
+    fn legacy_entry_56_days_old_has_fixed_expiry_and_read_does_not_rewrite_file() {
+        let s = Scratch::new("legacy-56-days");
+        let stored = days_ago(56);
+        let time = now_string();
+        let fixture = format!("---\nname: \"shared__old_but_live\"\ntitle: \"live\"\ntime: \"{time}\"\nimportance: 1\nttl: -1\nstored_at: \"{stored}\"\n---\n\nbody\n", time = time, stored = stored);
+        s.write_raw("shared__old_but_live.md", &fixture);
+        let path = s.0.join("shared__old_but_live.md");
+        let original = std::fs::read(&path).unwrap();
+        let store = s.store();
+        let first = store.get("old_but_live").expect("56-day legacy entry is within the 90-day lease");
+        let expected = expires_at(LEGACY_PERMANENT_TTL, &stored).unwrap();
+        assert_eq!(first.ttl, LEGACY_PERMANENT_TTL);
+        assert_eq!(first.expires_at_epoch_ms, Some(expected));
+        assert!(store.load_all().iter().any(|entry| entry.key == "old_but_live"));
+        let second = store.get("old_but_live").unwrap();
+        assert_eq!(second.expires_at_epoch_ms, Some(expected), "expiry must stay anchored to original stored_at");
+        assert_eq!(std::fs::read(path).unwrap(), original, "read paths must not rewrite legacy files");
     }
 
     /// Expired entries are dropped **and deleted**, matching the Java loader.
@@ -899,13 +1128,49 @@ mod tests {
         assert!(exp > now_millis(), "expiry should be in the future");
     }
 
+    #[test]
+    fn expiry_is_exclusive_at_the_exact_boundary() {
+        let s = Scratch::new("expiry-boundary");
+        let timestamp = now_string();
+        assert!(expires_at(0, &timestamp).unwrap() <= now_millis());
+        s.write_raw(
+            "shared__boundary.md",
+            &format!("---\nname: \"shared__boundary\"\ntitle: \"boundary\"\ntime: \"{t}\"\nimportance: 1\nttl: 0\nstored_at: \"{t}\"\n---\n\nbody\n", t = timestamp),
+        );
+        let path = s.0.join("shared__boundary.md");
+        assert!(s.store().get("boundary").is_none(), "now >= expiry is expired");
+        assert!(!path.exists(), "an entry at its zero-TTL expiry is physically removed");
+    }
+
+    #[test]
+    fn expiry_rejects_unrepresentable_ttl_instead_of_overflowing() {
+        assert_eq!(expires_at(i64::MAX, "2026-12-17 00:00:00"), None);
+        assert_eq!(expires_at(i64::MIN, "2026-12-17 00:00:00"), None);
+    }
+
+    #[test]
+    fn finite_positive_ttl_is_preserved_and_anchored_to_stored_at() {
+        let s = Scratch::new("finite-ttl");
+        let stored = days_ago(2);
+        let ttl = 30 * 24 * 60 * 60;
+        s.write_raw(
+            "shared__finite.md",
+            &format!("---\nname: \"shared__finite\"\ntitle: \"finite\"\ntime: \"{t}\"\nimportance: 1\nttl: {ttl}\nstored_at: \"{t}\"\n---\n\nbody\n", t = stored, ttl = ttl),
+        );
+        let entry = s.store().get("finite").expect("unexpired finite TTL remains readable");
+        assert_eq!(entry.ttl, ttl, "only negative TTLs receive legacy normalization");
+        assert_eq!(entry.expires_at_epoch_ms, expires_at(ttl, &stored));
+        assert!(entry.expires_at_epoch_ms.unwrap() > now_millis());
+    }
+
     /// `stored_at` missing → fall back to `time` (legacy files).
     #[test]
     fn stored_at_falls_back_to_time() {
         let s = Scratch::new("fallback");
+        let old = days_ago(2);
         s.write_raw(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"2000-01-01 00:00:00\"\nimportance: 1\nttl: 60\n---\n\nbody\n",
+            &format!("---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"{time}\"\nimportance: 1\nttl: 60\n---\n\nbody\n", time = old),
         );
         assert!(s.store().load_all().is_empty(), "must expire via the `time` fallback");
     }
@@ -923,9 +1188,9 @@ mod tests {
     #[test]
     fn mismatched_name_field_is_skipped() {
         let s = Scratch::new("mismatch");
-        s.write_raw(
+        s.write_raw_live(
             "shared__real.md",
-            "---\nname: \"shared__other\"\ntitle: \"t\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 1\nttl: -1\n---\n\nbody\n",
+            "---\nname: \"shared__other\"\ntitle: \"t\"\ntime: \"__NOW__\"\nimportance: 1\nttl: -1\n---\n\nbody\n",
         );
         assert!(s.store().load_all().is_empty());
     }
@@ -934,9 +1199,9 @@ mod tests {
     #[test]
     fn legacy_file_without_name_uses_the_file_stem() {
         let s = Scratch::new("legacy");
-        s.write_raw(
+        s.write_raw_live(
             "shared__legacy.md",
-            "---\ntitle: \"old\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 2\nttl: -1\n---\n\nbody\n",
+            "---\ntitle: \"old\"\ntime: \"__NOW__\"\nimportance: 2\nttl: -1\n---\n\nbody\n",
         );
         let all = s.store().load_all();
         assert_eq!(all.len(), 1);
@@ -946,9 +1211,9 @@ mod tests {
     #[test]
     fn empty_content_is_skipped() {
         let s = Scratch::new("empty");
-        s.write_raw(
+        s.write_raw_live(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 1\nttl: -1\n---\n\n   \n",
+            "---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"__NOW__\"\nimportance: 1\nttl: -1\n---\n\n   \n",
         );
         assert!(s.store().load_all().is_empty());
     }
@@ -956,9 +1221,9 @@ mod tests {
     #[test]
     fn title_falls_back_to_the_first_body_line() {
         let s = Scratch::new("title-fallback");
-        s.write_raw(
+        s.write_raw_live(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 1\nttl: -1\n---\n\n第一行就是标题\n第二行\n",
+            "---\nname: \"shared__k\"\ntime: \"__NOW__\"\nimportance: 1\nttl: -1\n---\n\n第一行就是标题\n第二行\n",
         );
         let all = s.store().load_all();
         assert_eq!(all[0].title, "第一行就是标题");
@@ -968,10 +1233,10 @@ mod tests {
     fn entries_are_ordered_by_importance_desc() {
         let s = Scratch::new("order");
         for (k, imp) in [("a", 3), ("b", 9), ("c", 6)] {
-            s.write_raw(
+            s.write_raw_live(
                 &format!("shared__{}.md", k),
                 &format!(
-                    "---\nname: \"shared__{k}\"\ntitle: \"{k}\"\ntime: \"2026-01-01 00:00:00\"\nimportance: {imp}\nttl: -1\n---\n\nbody {k}\n",
+                    "---\nname: \"shared__{k}\"\ntitle: \"{k}\"\ntime: \"__NOW__\"\nimportance: {imp}\nttl: -1\n---\n\nbody {k}\n",
                     k = k,
                     imp = imp
                 ),
@@ -985,6 +1250,90 @@ mod tests {
     /// Round-trip through the writer must produce a file the reader (and the Java
     /// kernel) accepts.
     #[test]
+    fn memory_kind_values_round_trip_and_invalid_legacy_values_default_to_experience() {
+        assert_eq!(MemoryKind::parse(Some("user_preference")), MemoryKind::UserPreference);
+        assert_eq!(MemoryKind::parse(Some("project_rule")), MemoryKind::ProjectRule);
+        assert_eq!(MemoryKind::parse(Some("experience")), MemoryKind::Experience);
+        assert_eq!(MemoryKind::parse(Some("unknown")), MemoryKind::Experience);
+        assert_eq!(MemoryKind::UserPreference.ttl_seconds(), 365 * 86400);
+        assert_eq!(MemoryKind::ProjectRule.ttl_seconds(), 180 * 86400);
+        assert_eq!(MemoryKind::Experience.ttl_seconds(), LEGACY_PERMANENT_TTL);
+
+        let s = Scratch::new("kind-round-trip");
+        for (key, kind) in [
+            ("preference", MemoryKind::UserPreference),
+            ("rule", MemoryKind::ProjectRule),
+            ("experience", MemoryKind::Experience),
+        ] {
+            let mut entry = entry_with(key, key, "typed body");
+            entry.kind = kind;
+            entry.ttl = kind.ttl_seconds();
+            s.store().store(&entry).unwrap();
+            let loaded = s.store().get(key).expect("stored kind");
+            assert_eq!(loaded.kind, kind, "kind must survive store -> load");
+            assert_eq!(loaded.ttl, kind.ttl_seconds());
+        }
+
+        s.write_raw_live(
+            "shared__missing_kind.md",
+            "---\nname: \"shared__missing_kind\"\ntitle: \"legacy\"\ntime: \"__NOW__\"\nimportance: 1\nttl: 2592000\n---\n\nbody\n",
+        );
+        s.write_raw_live(
+            "shared__invalid_kind.md",
+            "---\nname: \"shared__invalid_kind\"\ntitle: \"legacy\"\ntime: \"__NOW__\"\nimportance: 1\nttl: 2592000\nkind: nonsense\n---\n\nbody\n",
+        );
+        assert_eq!(s.store().get("missing_kind").unwrap().kind, MemoryKind::Experience);
+        assert_eq!(s.store().get("invalid_kind").unwrap().kind, MemoryKind::Experience);
+    }
+
+    #[test]
+    fn store_rejects_lossy_key_aliases_and_allows_canonical_updates() {
+        let s = Scratch::new("key-collision");
+        let store = s.store();
+        store.store(&entry_with("team_api", "team_api", "first fact")).unwrap();
+        assert_eq!(store.get("team_api").unwrap().content, "first fact");
+        assert!(store.store(&entry_with("team:api", "team:api", "ambiguous fact")).is_err());
+
+        store.store(&entry_with("team_api", "team_api", "second fact")).unwrap();
+        assert_eq!(store.get("team_api").unwrap().content, "second fact");
+
+        let truncated = "x".repeat(128);
+        let long_key = "x".repeat(129);
+        assert!(store.store(&entry_with(&long_key, "long", "ambiguous long fact")).is_err());
+        store.store(&entry_with(&truncated, "long", "long fact")).unwrap();
+        assert_eq!(store.get(&truncated).unwrap().content, "long fact");
+    }
+
+    #[test]
+    fn concurrent_same_key_writes_leave_a_complete_entry() {
+        let scratch = Scratch::new("concurrent-write");
+        let store = scratch.store();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+        for (title, body) in [("writer-a", "complete-a"), ("writer-b", "complete-b")] {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let entry = entry_with("same_key", title, body);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.store(&entry)
+            }));
+        }
+        barrier.wait();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(results.iter().all(Result::is_ok), "same-key updates should be atomic and independent: {results:?}");
+        let loaded = store.get("same_key").expect("one complete final entry must remain");
+        assert!(
+            (loaded.title == "writer-a" && loaded.content == "complete-a")
+                || (loaded.title == "writer-b" && loaded.content == "complete-b"),
+            "file must contain one whole writer version, not interleaved data: {loaded:?}"
+        );
+        assert!(std::fs::read_dir(&scratch.0).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")
+        }), "temporary files must be cleaned up after successful writes");
+    }
+
+    #[test]
     fn store_then_load_round_trips() {
         let s = Scratch::new("roundtrip");
         let entry = MemoryEntry {
@@ -993,7 +1342,8 @@ mod tests {
             content: "第一行\n第二行\n\n---\n\n分隔线之后".into(),
             importance: 7,
             time: now_string(),
-            ttl: -1,
+            ttl: 30 * 24 * 60 * 60,
+            kind: MemoryKind::Experience,
             ttl_known: true,
             expires_at_epoch_ms: None,
         };
@@ -1017,7 +1367,8 @@ mod tests {
             content: "body".into(),
             importance: 1,
             time: now_string(),
-            ttl: -1,
+            ttl: 30 * 24 * 60 * 60,
+            kind: MemoryKind::Experience,
             ttl_known: true,
             expires_at_epoch_ms: None,
         };
@@ -1039,7 +1390,8 @@ mod tests {
                 content: "body".into(),
                 importance: 1,
                 time: now_string(),
-                ttl: -1,
+                ttl: 30 * 24 * 60 * 60,
+                kind: MemoryKind::Experience,
                 ttl_known: true,
                 expires_at_epoch_ms: None,
             };
@@ -1055,13 +1407,13 @@ mod tests {
     #[test]
     fn search_matches_key_title_and_content() {
         let s = Scratch::new("search");
-        s.write_raw(
+        s.write_raw_live(
             "shared__alpha.md",
-            "---\nname: \"shared__alpha\"\ntitle: \"构建脚本\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\nnpm run build 的坑\n",
+            "---\nname: \"shared__alpha\"\ntitle: \"构建脚本\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nnpm run build 的坑\n",
         );
-        s.write_raw(
+        s.write_raw_live(
             "shared__beta.md",
-            "---\nname: \"shared__beta\"\ntitle: \"无关\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\n完全别的内容\n",
+            "---\nname: \"shared__beta\"\ntitle: \"无关\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\n完全别的内容\n",
         );
         let store = s.store();
         assert_eq!(store.search("构建", 10).len(), 1, "title match");
@@ -1074,48 +1426,28 @@ mod tests {
 
     // ─── P0-1: exact-key recall must not depend on search ───────────────────
 
-    /// The regression `get` exists for. A key is sanitized on the way in
-    /// (`:` → `_`, because Windows forbids `:` in a file name), so the key read
-    /// back out of the file is NOT the key the caller passed. The old recall did
-    /// `search(key, 100).find(|e| e.key == key)` and that compare can never
-    /// succeed here — the entry exists on disk, yet the tool answered
-    /// "Memory not found: a:b".
+    /// A legacy caller can still recall a lossy alias when its normalized key is
+    /// unambiguous; newly written entries use the normalized key returned by the
+    /// store and no longer create additional aliases.
     #[test]
     fn get_resolves_a_key_that_was_sanitized_on_the_way_in() {
         let s = Scratch::new("get-sanitized");
         let store = s.store();
-        store
-            .store(&entry_with("a:b", "标题", "正文内容"))
-            .expect("write");
-
-        // Proof the on-disk key really did change shape.
-        let all = store.load_all();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].key, "a_b", "fixture: `:` must be sanitized to `_`");
-
-        // The old lookup path: exact compare against what search returns.
-        let via_search = store.search("a:b", 100).iter().any(|e| e.key == "a:b");
-        assert!(!via_search, "old recall path cannot see this entry");
-
-        // The new one.
-        let got = store.get("a:b").expect("get must resolve the sanitized key");
+        store.store(&entry_with("a_b", "标题", "正文内容")).expect("write");
+        let got = store.get("a:b").expect("get must resolve the normalized key");
         assert_eq!(got.title, "标题");
         assert_eq!(got.content, "正文内容");
     }
 
-    /// Same failure, second trigger: keys longer than the 128-char filename cap
-    /// are truncated when written, so the stored key no longer equals the
-    /// requested one.
+    /// The legacy read path still resolves keys longer than the 128-char
+    /// filename cap when their truncated key is unambiguous.
     #[test]
     fn get_resolves_a_key_truncated_by_the_filename_cap() {
         let s = Scratch::new("get-truncated");
         let store = s.store();
         let long_key = "k".repeat(200);
-        store.store(&entry_with(&long_key, "t", "body")).expect("write");
-
-        let stored = &store.load_all()[0].key;
-        assert!(stored.len() < long_key.len(), "fixture: key must be truncated");
-
+        let stored_key = "k".repeat(128);
+        store.store(&entry_with(&stored_key, "t", "body")).expect("write");
         let got = store.get(&long_key).expect("get must resolve the truncated key");
         assert_eq!(got.content, "body");
     }
@@ -1142,9 +1474,9 @@ mod tests {
     #[test]
     fn get_skips_a_file_whose_name_field_disagrees() {
         let s = Scratch::new("get-mismatch");
-        s.write_raw(
+        s.write_raw_live(
             "shared__real.md",
-            "---\nname: \"shared__other\"\ntitle: \"t\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 1\nttl: -1\n---\n\nbody\n",
+            "---\nname: \"shared__other\"\ntitle: \"t\"\ntime: \"__NOW__\"\nimportance: 1\nttl: -1\n---\n\nbody\n",
         );
         assert!(s.store().get("real").is_none());
     }
@@ -1159,9 +1491,9 @@ mod tests {
     #[test]
     fn multi_word_query_finds_the_entry_the_substring_filter_missed() {
         let s = Scratch::new("multiword");
-        s.write_raw(
+        s.write_raw_live(
             "shared__credential_affinity.md",
-            "---\nname: \"shared__credential_affinity\"\ntitle: \"凭证级亲和与重试\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 8\nttl: -1\n---\n\nretryCodes 命中 429 与 529 时走同渠道重试。\n",
+            "---\nname: \"shared__credential_affinity\"\ntitle: \"凭证级亲和与重试\"\ntime: \"__NOW__\"\nimportance: 8\nttl: -1\n---\n\nretryCodes 命中 429 与 529 时走同渠道重试。\n",
         );
         let store = s.store();
 
@@ -1183,13 +1515,13 @@ mod tests {
     #[test]
     fn more_matching_words_rank_higher() {
         let s = Scratch::new("ranking");
-        s.write_raw(
+        s.write_raw_live(
             "shared__one.md",
-            "---\nname: \"shared__one\"\ntitle: \"只提到构建\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\n构建相关。\n",
+            "---\nname: \"shared__one\"\ntitle: \"只提到构建\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\n构建相关。\n",
         );
-        s.write_raw(
+        s.write_raw_live(
             "shared__two.md",
-            "---\nname: \"shared__two\"\ntitle: \"构建脚本与缓存\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\n构建时清理缓存。\n",
+            "---\nname: \"shared__two\"\ntitle: \"构建脚本与缓存\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\n构建时清理缓存。\n",
         );
         let hits = s.store().search("构建 缓存", 10);
         assert_eq!(hits.len(), 2);
@@ -1202,13 +1534,13 @@ mod tests {
     #[test]
     fn exact_key_match_outranks_prose_hits() {
         let s = Scratch::new("pin");
-        s.write_raw(
+        s.write_raw_live(
             "shared__build_cache.md",
-            "---\nname: \"shared__build_cache\"\ntitle: \"无关标题\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 1\nttl: -1\n---\n\n只有一行。\n",
+            "---\nname: \"shared__build_cache\"\ntitle: \"无关标题\"\ntime: \"__NOW__\"\nimportance: 1\nttl: -1\n---\n\n只有一行。\n",
         );
-        s.write_raw(
+        s.write_raw_live(
             "shared__other.md",
-            "---\nname: \"shared__other\"\ntitle: \"构建缓存构建缓存构建缓存\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 10\nttl: -1\n---\n\n构建缓存构建缓存构建缓存，反复提到构建和缓存。\n",
+            "---\nname: \"shared__other\"\ntitle: \"构建缓存构建缓存构建缓存\"\ntime: \"__NOW__\"\nimportance: 10\nttl: -1\n---\n\n构建缓存构建缓存构建缓存，反复提到构建和缓存。\n",
         );
         let hits = s.store().search("build_cache", 10);
         assert!(!hits.is_empty());
@@ -1222,9 +1554,9 @@ mod tests {
     #[test]
     fn title_only_term_is_found() {
         let s = Scratch::new("title-only");
-        s.write_raw(
+        s.write_raw_live(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"滚动条统一方案\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 6\nttl: -1\n---\n\n正文完全没有提到那个词。\n",
+            "---\nname: \"shared__k\"\ntitle: \"滚动条统一方案\"\ntime: \"__NOW__\"\nimportance: 6\nttl: -1\n---\n\n正文完全没有提到那个词。\n",
         );
         let hits = s.store().search("滚动条统一", 10);
         assert_eq!(hits.len(), 1, "a title-only term must be findable");
@@ -1236,13 +1568,13 @@ mod tests {
     #[test]
     fn partial_fragment_demotes_rather_than_drops() {
         let s = Scratch::new("partial");
-        s.write_raw(
+        s.write_raw_live(
             "shared__a.md",
-            "---\nname: \"shared__a\"\ntitle: \"构建脚本\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
+            "---\nname: \"shared__a\"\ntitle: \"构建脚本\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
         );
-        s.write_raw(
+        s.write_raw_live(
             "shared__b.md",
-            "---\nname: \"shared__b\"\ntitle: \"构建\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
+            "---\nname: \"shared__b\"\ntitle: \"构建\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
         );
         let hits = s.store().search("构建脚", 10);
         assert!(!hits.is_empty(), "a near-miss fragment must still find the entry");
@@ -1255,9 +1587,9 @@ mod tests {
     #[test]
     fn single_character_query_falls_back_to_substring() {
         let s = Scratch::new("single-char");
-        s.write_raw(
+        s.write_raw_live(
             "shared__k.md",
-            "---\nname: \"shared__k\"\ntitle: \"abc\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
+            "---\nname: \"shared__k\"\ntitle: \"abc\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
         );
         assert_eq!(s.store().search("b", 10).len(), 1);
     }
@@ -1267,12 +1599,14 @@ mod tests {
     #[test]
     fn equal_scores_are_ordered_deterministically() {
         let s = Scratch::new("determinism");
+        let time = now_string();
         for k in ["zzz", "aaa", "mmm"] {
             s.write_raw(
                 &format!("shared__{}.md", k),
                 &format!(
-                    "---\nname: \"shared__{k}\"\ntitle: \"同样的标题\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\n同样的正文\n",
-                    k = k
+                    "---\nname: \"shared__{k}\"\ntitle: \"同样的标题\"\ntime: \"{time}\"\nimportance: 5\nttl: -1\n---\n\n同样的正文\n",
+                    k = k,
+                    time = time
                 ),
             );
         }
@@ -1298,9 +1632,9 @@ mod tests {
     #[test]
     fn search_folds_case_but_get_does_not() {
         let s = Scratch::new("case");
-        s.write_raw(
+        s.write_raw_live(
             "shared__mixed_case_key.md",
-            "---\nname: \"shared__mixed_case_key\"\ntitle: \"Rust Kernel\"\ntime: \"2026-01-01 00:00:00\"\nimportance: 5\nttl: -1\n---\n\nTokio runtime notes.\n",
+            "---\nname: \"shared__mixed_case_key\"\ntitle: \"Rust Kernel\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nTokio runtime notes.\n",
         );
         let store = s.store();
         assert_eq!(store.search("RUST KERNEL", 10).len(), 1, "search folds case");
@@ -1316,7 +1650,8 @@ mod tests {
             content: content.to_string(),
             importance: 5,
             time: now_string(),
-            ttl: -1,
+            ttl: 30 * 24 * 60 * 60,
+            kind: MemoryKind::Experience,
             ttl_known: true,
             expires_at_epoch_ms: None,
         }

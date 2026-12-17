@@ -1,0 +1,960 @@
+<template>
+	<!-- 连接器详情弹层（发现页 → 连接器市场卡片 / 我的连接器卡片点击进入）。
+	     【它解决什么】
+	     ① 卡片只有两行简介，装之前看不到「连接器介绍」与官方 readme；
+	     ② 移动端此前完全没有授权入口 —— token 型连接器（鹄得SCRM 等）填不了接口令牌，
+	        OAuth 型（音为有数 等）点不了「登录授权」，用户只能跑去电脑端配置。
+	     授权链路全部走内核既有端点（auth/state · auth/token · auth/start ·
+	     auth/device/start · auth/status · auth/clear），凭据只落桌面端本机凭据库，
+	     响应里永远不会有 token 值，本组件也不缓存任何明文（保存后立即清空输入框）。 -->
+	<app-sheet :visible="visible" :title="t('discover.connectors')" :inline-close="true" :hide-grabber="true"
+		:tall="true" v-model:keyboard-height="keyboardHeight" @close="emit('close')">
+		<view class="cdet">
+			<!-- 头部：logo + 「连接 XXX」 -->
+			<view class="cdet__hero">
+				<view class="cdet__logo">
+					<rice-image v-if="logoOf.length > 0" :src="logoOf" width="52px" height="52px" :radius="14"
+						:show-error="true" error-icon="app" icon-size="24px"></rice-image>
+					<text v-else class="cdet__logo-letter">{{ firstLetter(nameOf) }}</text>
+				</view>
+				<text class="cdet__title" max-lines="2">{{ t('discover.connectTitle', { name: nameOf }) }}</text>
+				<view class="cdet__badges">
+					<text class="cdet__badge">{{ isCli ? t('discover.kindCli') : t('discover.kindMcp') }}</text>
+					<text v-if="authKindOf == 'oauth'" class="cdet__badge cdet__badge--oauth">{{ t('discover.oauthBadge') }}</text>
+					<text v-else-if="authKindOf == 'token'" class="cdet__badge cdet__badge--token">{{ t('discover.tokenBadge') }}</text>
+				</view>
+			</view>
+
+			<!-- 安装失败（页面回传）：写在正文里，不用 toast -->
+			<text v-if="installError.length > 0" class="cdet__error-text">{{ installError }}</text>
+
+			<!-- 连接器介绍 -->
+			<view class="cdet__section">
+				<rice-icon name="flash" size="14px" color="var(--color-text)"></rice-icon>
+				<text class="cdet__section-text">{{ t('discover.connectorIntro') }}</text>
+			</view>
+			<text v-if="intro.length > 0" class="cdet__desc">{{ intro }}</text>
+
+			<view v-if="loading" class="cdet__loading">
+				<view class="cdet__loading-spin"></view>
+			</view>
+			<view v-else-if="loadError.length > 0" class="cdet__error">
+				<text class="cdet__error-text">{{ loadError }}</text>
+				<text class="cdet__error-retry" @click="onReload">{{ t('discover.retry') }}</text>
+			</view>
+			<app-md-text v-else-if="readme.length > 0" :text="readme" :complete="true"></app-md-text>
+
+			<!-- 授权配置（仅已安装且连接器声明了授权时才出现） -->
+			<block v-if="serverName.length > 0 && authLoaded">
+				<view class="cdet__section cdet__section--gap">
+					<rice-icon name="lock" size="14px" color="var(--color-text)"></rice-icon>
+					<text class="cdet__section-text">{{ t('discover.authTitle') }}</text>
+					<text v-if="authType.length > 0" class="cdet__section-state"
+						:class="connected ? 'cdet__section-state--ok' : 'cdet__section-state--wait'">
+						{{ connected ? t('discover.authConnected') : t('discover.authNeed') }}
+					</text>
+				</view>
+
+				<!-- 无需授权 -->
+				<text v-if="authType == 'none' || authType.length == 0" class="cdet__hint">{{ t('discover.authNone') }}</text>
+
+				<!-- token：填接口令牌 -->
+				<block v-else-if="authType == 'token'">
+					<text v-if="authHelpText.length > 0" class="cdet__hint">{{ authHelpText }}</text>
+					<text class="cdet__field-label">{{ resolvedLabel }}</text>
+					<input class="cdet__input" v-model="tokenInput" type="password" :show-password="true"
+						:placeholder="t('discover.authTokenPlaceholder', { label: resolvedLabel })"
+						:placeholder-style="placeholderStyle" :adjust-position="false" @focus="onFocus" @blur="onBlur"
+						@keyboardheightchange="onKeyboard" />
+					<text v-if="authHelpUrl.length > 0" class="cdet__help" @click="onCopyHelp">{{ t('discover.authHowToGet', { label: resolvedLabel }) }}</text>
+				</block>
+
+				<!-- oauth：登录授权 -->
+				<block v-else>
+					<text class="cdet__hint">{{ oauthHint }}</text>
+					<!-- 设备码流：验证码 + 验证链接
+					     【为什么必须有「打开授权页」】RFC 8628 的第二步是用户在浏览器里输入
+					     userCode 完成授权。此前只显示验证码、verificationUri 取回来就扔了
+					     （void verificationUri），手机上根本没有入口到达那个页面，
+					     只能干等超时。这里给一个可点入口，用系统 web-view 预览页承载。 -->
+					<block v-if="phase == 'device'">
+						<view class="cdet__code">
+							<text class="cdet__code-text">{{ userCode }}</text>
+						</view>
+						<text class="cdet__hint">{{ t('discover.authDeviceHint') }}</text>
+						<text v-if="verificationUri.length > 0" class="cdet__help" @click="onOpenVerify">{{ t('discover.authOpenPage') }}</text>
+					</block>
+					<view v-if="phase == 'waiting' || phase == 'device' || phase == 'exchanging'" class="cdet__waiting">
+						<view class="cdet__loading-spin"></view>
+						<text class="cdet__waiting-text">{{ t('discover.authWaiting') }}</text>
+					</view>
+				</block>
+
+				<text v-if="authError.length > 0" class="cdet__error-text">{{ authError }}</text>
+			</block>
+		</view>
+
+		<template #footer>
+			<view class="cdet__footer">
+				<view class="cdet__btn cdet__btn--ghost" @click="emit('close')">
+					<text class="cdet__btn-text">{{ t('conv.cancel') }}</text>
+				</view>
+
+				<!-- 未安装：连接（= 市场 install，装完由页面回传 serverName，授权区随之出现） -->
+				<block v-if="serverName.length == 0">
+					<view v-if="isCli" class="cdet__btn cdet__btn--done">
+						<text class="cdet__btn-text cdet__btn-text--done">{{ t('discover.cliNeedDesktop') }}</text>
+					</view>
+					<view v-else class="cdet__btn cdet__btn--solid" :class="busy ? 'cdet__btn--busy' : ''"
+						@click="emit('install')">
+						<text class="cdet__btn-text cdet__btn-text--solid">{{ busy ? t('discover.installing') : t('discover.connect') }}</text>
+					</view>
+				</block>
+
+				<!-- 已安装 + token：保存 -->
+				<block v-else-if="authLoaded && authType == 'token'">
+					<view class="cdet__btn cdet__btn--solid" :class="authBusy ? 'cdet__btn--busy' : ''" @click="onSaveToken">
+						<text class="cdet__btn-text cdet__btn-text--solid">{{ authBusy ? t('discover.authSaving') : t('discover.authSave') }}</text>
+					</view>
+				</block>
+
+				<!-- 已安装 + oauth：登录授权 / 取消 -->
+				<block v-else-if="authLoaded && authType == 'oauth'">
+					<view v-if="phase == 'waiting' || phase == 'device' || phase == 'exchanging'"
+						class="cdet__btn cdet__btn--ghost cdet__btn--gap" @click="onCancelOAuth">
+						<text class="cdet__btn-text">{{ t('discover.authCancel') }}</text>
+					</view>
+					<view v-else class="cdet__btn cdet__btn--solid" :class="authBusy ? 'cdet__btn--busy' : ''" @click="onStartOAuth">
+						<text class="cdet__btn-text cdet__btn-text--solid">{{ connected ? t('discover.authRelogin') : t('discover.authLogin') }}</text>
+					</view>
+				</block>
+
+				<!-- 已安装 + 已有凭据：清除 -->
+				<view v-if="serverName.length > 0 && authLoaded && connected" class="cdet__btn cdet__btn--ghost cdet__btn--gap"
+					:class="authBusy ? 'cdet__btn--busy' : ''" @click="onClearCredential">
+					<text class="cdet__btn-text">{{ t('discover.authClear') }}</text>
+				</view>
+			</view>
+		</template>
+	</app-sheet>
+</template>
+
+<script setup lang="ts">
+	import { computed, onUnmounted, ref, watch } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { i18n } from '@/locale/i18n.ts'
+	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
+	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
+	import { errorToMessage } from '@/utils/tools.ts'
+	import { HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
+	import {
+		fetchConnectorDetail, fetchConnectorAuthState, saveConnectorToken, startConnectorOAuth,
+		startConnectorDeviceAuth, pollConnectorAuthStatus, cancelConnectorAuth, clearConnectorCredential
+	} from '@/utils/gwork-discover.ts'
+	import type { ConnectorDetail, ConnectorAuthState, ConnectorAuthPhase, ConnectorDeviceStart } from '@/utils/gwork-discover.ts'
+
+	defineOptions({
+		name: 'app-connector-detail-sheet',
+		styleIsolation: 'app-and-page'
+	})
+
+	const props = defineProps<{
+		visible: boolean
+		/** 市场 id（详情端点按它取 readme；已安装卡片没有 marketId 时为空串） */
+		marketId: string
+		/** 已安装的落盘名（settings.json 的 mcpServers key）；空串 = 未安装 */
+		serverName: string
+		/** 卡片上的展示名 / 简介 / 图标：详情未到达时先占位 */
+		fallbackName: string
+		fallbackDesc: string
+		fallbackLogo: string
+		/** 形态：'cli' 走桌面端扫码，移动端不给安装入口 */
+		kind: string
+		authKind: string
+		/** 页面正在安装（按钮置灰防连点） */
+		busy: boolean
+		/** 安装失败原因（页面回传；空串 = 无） */
+		installError: string
+	}>()
+
+	const emit = defineEmits<{
+		(e: 'close'): void
+		(e: 'install'): void
+	}>()
+
+	function t(key: string, values?: Record<string, string>): string {
+		if (values == null) return i18n.global.t(key)
+		return i18n.global.t(key, values)
+	}
+
+	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);')
+
+	const detail: Ref<ConnectorDetail> = ref<ConnectorDetail>({
+		id: '', name: '', chineseName: '', description: '', logoUrl: '', kind: '', authKind: '', readme: '', detailPage: ''
+	})
+	const loading: Ref<boolean> = ref<boolean>(false)
+	const loadError: Ref<string> = ref<string>('')
+
+	const authLoaded: Ref<boolean> = ref<boolean>(false)
+	const authType: Ref<string> = ref<string>('')
+	const connected: Ref<boolean> = ref<boolean>(false)
+	const authDeviceFlow: Ref<boolean> = ref<boolean>(false)
+	const tokenLabel: Ref<string> = ref<string>('')
+	const authHelpUrl: Ref<string> = ref<string>('')
+	const authHelpText: Ref<string> = ref<string>('')
+	const tokenInput: Ref<string> = ref<string>('')
+	const authBusy: Ref<boolean> = ref<boolean>(false)
+	const authError: Ref<string> = ref<string>('')
+
+	/** 授权会话阶段：'' | 'device' | 'waiting' | 'exchanging'（终态非这几个） */
+	const phase: Ref<string> = ref<string>('')
+	const userCode: Ref<string> = ref<string>('')
+	const verificationUri: Ref<string> = ref<string>('')
+	const authorizationUrl: Ref<string> = ref<string>('')
+
+	const keyboardHeight: Ref<number> = ref<number>(0)
+
+	let generation: number = 0
+	let detailLoadGeneration: number = 0
+	let authLoadGeneration: number = 0
+	let credentialGeneration: number = 0
+	let disposed: boolean = false
+	let pollTimer: ReturnType<typeof setTimeout> | null = null
+	let authAttemptId: number = 0
+	type AuthStartAttempt = { id: number; generation: number; name: string; pending: boolean; cancelOnResolve: boolean }
+	let authStartAttempt: AuthStartAttempt | null = null
+	let activeAuthName: string = ''
+	let authCancellation: Promise<void> | null = null
+
+	const nameOf: ComputedRef<string> = computed<string>((): string => {
+		if (detail.value.chineseName.length > 0) return detail.value.chineseName
+		if (props.fallbackName.length > 0) return props.fallbackName
+		if (detail.value.name.length > 0) return detail.value.name
+		return props.serverName
+	})
+
+	const logoOf: ComputedRef<string> = computed<string>((): string => {
+		if (props.fallbackLogo.length > 0) return props.fallbackLogo
+		return detail.value.logoUrl
+	})
+
+	const isCli: ComputedRef<boolean> = computed<boolean>((): boolean =>
+		props.kind == 'cli' || detail.value.kind == 'cli')
+
+	const authKindOf: ComputedRef<string> = computed<string>((): string =>
+		props.authKind.length > 0 ? props.authKind : detail.value.authKind)
+
+	const intro: ComputedRef<string> = computed<string>((): string => {
+		if (detail.value.description.length > 0) return detail.value.description
+		return props.fallbackDesc
+	})
+
+	const readme: ComputedRef<string> = computed<string>((): string => detail.value.readme)
+
+	const labelFallback: ComputedRef<string> = computed<string>((): string => t('discover.authTokenLabel'))
+
+	/** 连接器自己声明的令牌名（tokenLabel），缺省用通用文案 */
+	const resolvedLabel: ComputedRef<string> = computed<string>((): string =>
+		tokenLabel.value.length > 0 ? tokenLabel.value : labelFallback.value)
+
+	const oauthHint: ComputedRef<string> = computed<string>((): string => {
+		if (phase.value == 'device') return ''
+		if (phase.value.length > 0) return t('discover.authWaitingHint')
+		if (authDeviceFlow.value) return t('discover.authDeviceIntro')
+		return t('discover.authDesktopHint')
+	})
+
+	function firstLetter(text: string): string {
+		const trimmed: string = text.trim()
+		if (trimmed.length === 0) return '?'
+		return trimmed.substring(0, 1).toUpperCase()
+	}
+
+	/* ---------- 外壳：详情 + 授权状态 ---------- */
+
+	async function loadDetail(): Promise<void> {
+		const requestGeneration: number = ++detailLoadGeneration
+		const marketId: string = props.marketId
+		loadError.value = ''
+		detail.value = { id: '', name: '', chineseName: '', description: '', logoUrl: '', kind: '', authKind: '', readme: '', detailPage: '' }
+		if (marketId.length == 0) {
+			loading.value = false
+			return
+		}
+		loading.value = true
+		try {
+			const d: ConnectorDetail = await fetchConnectorDetail(marketId)
+			if (requestGeneration != detailLoadGeneration || marketId != props.marketId || !props.visible) return
+			detail.value = d
+		} catch (err) {
+			if (requestGeneration != detailLoadGeneration || marketId != props.marketId || !props.visible) return
+			loadError.value = errorToMessage(err as Error)
+		} finally {
+			if (requestGeneration == detailLoadGeneration && marketId == props.marketId && props.visible) loading.value = false
+		}
+	}
+
+	async function loadAuth(): Promise<void> {
+		const requestGeneration: number = ++authLoadGeneration
+		const serverName: string = props.serverName
+		authLoaded.value = false
+		if (serverName.length == 0) {
+			authType.value = ''
+			connected.value = false
+			return
+		}
+		authError.value = ''
+		try {
+			const st: ConnectorAuthState = await fetchConnectorAuthState(serverName)
+			if (requestGeneration != authLoadGeneration || serverName != props.serverName || !props.visible) return
+			authType.value = st.authType
+			connected.value = st.hasCredential && st.credentialUsable
+			authDeviceFlow.value = st.authDeviceFlow
+			tokenLabel.value = st.label
+			authHelpUrl.value = st.helpUrl
+			authHelpText.value = st.helpText
+			authLoaded.value = true
+		} catch (err) {
+			if (requestGeneration != authLoadGeneration || serverName != props.serverName || !props.visible) return
+			authError.value = errorToMessage(err as Error)
+			authLoaded.value = true
+		}
+	}
+
+	function onReload(): void {
+		if (props.marketId.length == 0) {
+			detailLoadGeneration += 1
+			loading.value = false
+		} else void loadDetail()
+		void loadAuth()
+	}
+
+	/* ---------- token 型 ---------- */
+
+	function onSaveToken(): void {
+		if (authBusy.value || authStartAttempt != null) return
+		const value: string = tokenInput.value.trim()
+		if (value.length == 0) {
+			authError.value = t('discover.authTokenRequired', { label: resolvedLabel.value })
+			return
+		}
+		const requestGeneration: number = ++credentialGeneration
+		const serverName: string = props.serverName
+		authBusy.value = true
+		authError.value = ''
+		saveConnectorToken(serverName, value).then((): void => {
+			// 明文绝不留在内存/输入框里；关闭或切换连接器后不污染新弹层。
+			if (requestGeneration != credentialGeneration || disposed || !props.visible || serverName != props.serverName) return
+			tokenInput.value = ''
+			authBusy.value = false
+			void loadAuth()
+		}, (err: Error): void => {
+			if (requestGeneration != credentialGeneration || disposed || !props.visible || serverName != props.serverName) return
+			authBusy.value = false
+			authError.value = errorToMessage(err)
+		})
+	}
+
+	/* ---------- oauth 型：起会话 + 轮询 ---------- */
+
+	function stopPoll(): void {
+		if (pollTimer != null) {
+			clearTimeout(pollTimer)
+			pollTimer = null
+		}
+	}
+
+	function schedulePoll(gen: number): void {
+		stopPoll()
+		pollTimer = setTimeout((): void => {
+			pollTimer = null
+			if (gen != generation) return
+			void pollOnce(gen)
+		}, 1500)
+	}
+
+	async function pollOnce(gen: number): Promise<void> {
+		const serverName: string = activeAuthName.length > 0 ? activeAuthName : props.serverName
+		try {
+			const st: ConnectorAuthPhase = await pollConnectorAuthStatus(serverName)
+			if (gen != generation || serverName != props.serverName || !props.visible) return
+			if (st.phase == 'done') {
+				phase.value = ''
+				activeAuthName = ''
+				stopPoll()
+				await loadAuth()
+				return
+			}
+			if (st.phase == 'failed') {
+				phase.value = ''
+				activeAuthName = ''
+				stopPoll()
+				authError.value = st.error.length > 0 ? st.error : t('discover.authFailed')
+				return
+			}
+			if (st.phase == 'cancelled') {
+				phase.value = ''
+				activeAuthName = ''
+				stopPoll()
+				return
+			}
+			if (st.phase == 'idle') {
+				// 【idle 不等于失败】内核 `AuthManager::status` 读到终态就把会话从表里删掉，
+				// 而同一个 `/auth/status` 端点可能被多方轮询（手机 + 桌面端同时开着授权弹窗）。
+				// 谁先轮到谁消费，另一方下一轮就只看到 `idle` —— 此时凭据其实**已经落盘**。
+				// 直接报「授权失败」会把一次成功授权显示成失败。
+				// 因此先回查凭据状态，由凭据库这一唯一权威判成功与否。
+				phase.value = ''
+				activeAuthName = ''
+				stopPoll()
+				await loadAuth()
+				if (gen != generation || serverName != props.serverName || !props.visible) return
+				if (!connected.value) authError.value = t('discover.authFailed')
+				return
+			}
+			if (st.phase == 'exchanging') phase.value = 'exchanging'
+			else if (st.phase == 'waiting_for_browser' && phase.value.length == 0) phase.value = 'waiting'
+			schedulePoll(gen)
+		} catch (err) {
+			if (gen != generation || serverName != props.serverName || !props.visible) return
+			phase.value = ''
+			stopPoll()
+			authError.value = errorToMessage(err as Error)
+		}
+	}
+
+	function onStartOAuth(): void {
+		if (authBusy.value || authStartAttempt != null) return
+		authBusy.value = true
+		authError.value = ''
+		generation += 1
+		const gen: number = generation
+		const serverName: string = props.serverName
+		const attempt: AuthStartAttempt = { id: ++authAttemptId, generation: gen, name: serverName, pending: false, cancelOnResolve: false }
+		authStartAttempt = attempt
+
+		const beginAuthRequest = (): void => {
+			if (disposed || attempt.cancelOnResolve || gen != generation || authStartAttempt?.id != attempt.id || !props.visible || serverName != props.serverName) {
+				if (authStartAttempt?.id == attempt.id) {
+					authStartAttempt = null
+					authBusy.value = false
+				}
+				return
+			}
+			authBusy.value = true
+			attempt.pending = true
+			activeAuthName = serverName
+			if (authDeviceFlow.value) {
+				startConnectorDeviceAuth(serverName).then((r: ConnectorDeviceStart): void => {
+					attempt.pending = false
+					if (disposed || attempt.cancelOnResolve || gen != generation || authStartAttempt?.id != attempt.id) {
+						cancelStartedAuthAttempt(serverName, attempt)
+						return
+					}
+					authStartAttempt = null
+					authBusy.value = false
+					userCode.value = r.userCode
+					verificationUri.value = r.verificationUri
+					phase.value = 'device'
+					schedulePoll(gen)
+				}, (err: Error): void => {
+					attempt.pending = false
+					if (authStartAttempt?.id != attempt.id) return
+					authStartAttempt = null
+					if (activeAuthName == serverName) activeAuthName = ''
+					authBusy.value = false
+					if (disposed || gen != generation) return
+					authError.value = errorToMessage(err)
+				})
+				return
+			}
+
+			startConnectorOAuth(serverName).then((url: string): void => {
+				attempt.pending = false
+				if (disposed || attempt.cancelOnResolve || gen != generation || authStartAttempt?.id != attempt.id) {
+					cancelStartedAuthAttempt(serverName, attempt)
+					return
+				}
+				authStartAttempt = null
+				authBusy.value = false
+				authorizationUrl.value = url
+				phase.value = 'waiting'
+				schedulePoll(gen)
+			}, (err: Error): void => {
+				attempt.pending = false
+				if (authStartAttempt?.id != attempt.id) return
+				authStartAttempt = null
+				if (activeAuthName == serverName) activeAuthName = ''
+				if (authAttemptId == attempt.id) authBusy.value = false
+				if (disposed || gen != generation) return
+				authError.value = errorToMessage(err)
+			})
+		}
+
+		const cancelRequest: Promise<void> | null = authCancellation
+		if (cancelRequest != null) void cancelRequest.then(beginAuthRequest, beginAuthRequest)
+		else beginAuthRequest()
+	}
+
+	function clearOAuthUi(): void {
+		stopPoll()
+		phase.value = ''
+		userCode.value = ''
+		verificationUri.value = ''
+		authorizationUrl.value = ''
+	}
+
+	function trackAuthCancellation(serverName: string): Promise<void> {
+		const previous: Promise<void> | null = authCancellation
+		const cancelRequest: Promise<void> = previous != null
+			? previous.then((): Promise<void> => cancelConnectorAuth(serverName))
+			: cancelConnectorAuth(serverName)
+		authCancellation = cancelRequest
+		void cancelRequest.then((): void => {
+			if (authCancellation == cancelRequest) authCancellation = null
+		}, (): void => {
+			if (authCancellation == cancelRequest) authCancellation = null
+		})
+		return cancelRequest
+	}
+
+	function cancelStartedAuthAttempt(serverName: string, attempt: AuthStartAttempt): void {
+		trackAuthCancellation(serverName)
+		if (authStartAttempt?.id == attempt.id) {
+			authStartAttempt = null
+			authBusy.value = false
+		}
+		if (activeAuthName == serverName) activeAuthName = ''
+	}
+
+	function cancelOAuthOnDismiss(): void {
+		generation += 1
+		const attempt: AuthStartAttempt | null = authStartAttempt
+		if (attempt != null && attempt.pending) {
+			// 等启动响应期间保留 attempt，避免重开后新流程被旧请求的补偿 cancel 波及。
+			attempt.cancelOnResolve = true
+		} else {
+			const serverName: string = activeAuthName
+			if (serverName.length > 0) trackAuthCancellation(serverName)
+			authStartAttempt = null
+		}
+		activeAuthName = ''
+		clearOAuthUi()
+	}
+
+	function onCancelOAuth(): void {
+		cancelOAuthOnDismiss()
+	}
+
+	function onClearCredential(): void {
+		if (authBusy.value || authStartAttempt != null) return
+		const requestGeneration: number = credentialGeneration
+		const serverName: string = props.serverName
+		authBusy.value = true
+		authError.value = ''
+		clearConnectorCredential(serverName).then((): void => {
+			if (requestGeneration != credentialGeneration || disposed || !props.visible || serverName != props.serverName) return
+			authBusy.value = false
+			void loadAuth()
+		}, (err: Error): void => {
+			if (requestGeneration != credentialGeneration || disposed || !props.visible || serverName != props.serverName) return
+			authBusy.value = false
+			authError.value = errorToMessage(err)
+		})
+	}
+
+	/**
+	 * 设备码流的验证页：交给系统 web-view 预览页（pages/html-preview/index）。
+	 *
+	 * 载荷走 uni storage 一次性交接（HTML_PREVIEW_KEY），与法务文档外链同一套机制；
+	 * 预览页只认 http(s) src，非 http(s) 的脏数据在这里就拦掉，绝不交给 web-view。
+	 */
+	/** 仅从严格的 http(s)://authority 形态取主机，避免把路径/userinfo 误判成 host。 */
+	function verificationUriHost(uri: string): string {
+		const marker: number = uri.indexOf('://')
+		if (marker <= 0) return ''
+		const scheme: string = uri.substring(0, marker).toLowerCase()
+		if (scheme != 'http' && scheme != 'https') return ''
+		let authority: string = uri.substring(marker + 3).split(/[/?#]/)[0]
+		if (authority.length == 0) return ''
+		const userInfoAt: number = authority.lastIndexOf('@')
+		if (userInfoAt >= 0) authority = authority.substring(userInfoAt + 1)
+		if (authority.length == 0) return ''
+		if (authority.startsWith('[')) {
+			const close: number = authority.indexOf(']')
+			if (close < 0) return ''
+			const suffix: string = authority.substring(close + 1)
+			if (suffix.length > 0 && !/^:[0-9]+$/.test(suffix)) return ''
+			return authority.substring(1, close).toLowerCase()
+		}
+		const colon: number = authority.lastIndexOf(':')
+		if (colon >= 0) {
+			if (authority.indexOf(':') != colon || !/^[0-9]+$/.test(authority.substring(colon + 1))) return ''
+			authority = authority.substring(0, colon)
+		}
+		return authority.toLowerCase()
+	}
+
+	function isLoopbackVerificationUri(uri: string): boolean {
+		const host: string = verificationUriHost(uri)
+		return host == 'localhost' || host == '127.0.0.1' || host == '::1'
+	}
+
+	function onOpenVerify(): void {
+		const uri: string = verificationUri.value.trim()
+		if (uri.length == 0) return
+		if (verificationUriHost(uri).length == 0) {
+			authError.value = t('discover.authFailed')
+			return
+		}
+		if (isLoopbackVerificationUri(uri)) {
+			// 手机上的 localhost 是手机本机，不是桌面内核/授权服务的回环地址。
+			authError.value = t('discover.authFailed')
+			return
+		}
+		const payload: UTSJSONObject = { src: uri, title: t('discover.authLogin') }
+		try {
+			uni.setStorageSync(HTML_PREVIEW_KEY, JSON.stringify(payload))
+			uni.navigateTo({ url: '/pages/html-preview/index' })
+		} catch (_e) {
+			authError.value = t('discover.authFailed')
+		}
+	}
+
+	/** 「如何获取令牌」帮助链接：复制到剪贴板（移动端不抢焦点弹浏览器，用户自己贴到电脑上看） */
+	function onCopyHelp(): void {
+		if (authHelpUrl.value.length == 0) return
+		uni.setClipboardData({ data: authHelpUrl.value, showToast: false })
+	}
+
+	/* ---------- 键盘（弹层自己抬到键盘上方） ---------- */
+
+	function onFocus(): void {
+		authError.value = ''
+	}
+
+	function onBlur(): void {
+		keyboardHeight.value = 0
+	}
+
+	function onKeyboard(e: UniInputKeyboardHeightChangeEvent): void {
+		if (e == null) {
+			keyboardHeight.value = 0
+			return
+		}
+		let h: number = e.height
+		if (h < 0) h = 0
+		keyboardHeight.value = h
+	}
+
+	/* ---------- 打开 / 关闭 ---------- */
+
+	function resetFlow(): void {
+		generation += 1
+		detailLoadGeneration += 1
+		authLoadGeneration += 1
+		stopPoll()
+		authBusy.value = false
+		phase.value = ''
+		userCode.value = ''
+		verificationUri.value = ''
+		authorizationUrl.value = ''
+		authError.value = ''
+		tokenInput.value = ''
+		authLoaded.value = false
+		authType.value = ''
+		connected.value = false
+		authDeviceFlow.value = false
+		tokenLabel.value = ''
+		authHelpUrl.value = ''
+		authHelpText.value = ''
+		authBusy.value = false
+		keyboardHeight.value = 0
+	}
+
+	watch((): boolean => props.visible, (now: boolean, before: boolean): void => {
+		if (now && !before) {
+			disposed = false
+			resetFlow()
+			detail.value = { id: '', name: '', chineseName: '', description: '', logoUrl: '', kind: '', authKind: '', readme: '', detailPage: '' }
+			void loadDetail()
+			void loadAuth()
+			return
+		}
+		if (!now && before) {
+			// 关闭弹层 = 放弃在途授权会话；处理 start 请求未返回的竞态。
+			credentialGeneration += 1
+			disposed = false
+			if (authStartAttempt != null && authStartAttempt.pending) authStartAttempt.cancelOnResolve = true
+			cancelOAuthOnDismiss()
+			resetFlow()
+			loading.value = false
+		}
+	})
+
+	watch((): string => props.marketId, (now: string, before: string): void => {
+		if (now != before && props.visible) void loadDetail()
+	})
+
+	// 安装完成后页面回传 serverName：立刻拉授权状态（授权区随之出现）。
+	// 如弹层复用到另一个已安装连接器，先按启动时快照取消旧会话。
+	watch((): string => props.serverName, (now: string, before: string): void => {
+		if (now == before) return
+		credentialGeneration += 1
+		authBusy.value = false
+		const startingName: string = authStartAttempt != null ? authStartAttempt.name : ''
+		if ((activeAuthName.length > 0 && activeAuthName != now) || (startingName.length > 0 && startingName != now)) cancelOAuthOnDismiss()
+		authLoadGeneration += 1
+		authLoaded.value = false
+		authType.value = ''
+		connected.value = false
+		tokenLabel.value = ''
+		authHelpUrl.value = ''
+		authHelpText.value = ''
+		if (props.visible && now.length > 0) void loadAuth()
+	})
+
+	onUnmounted((): void => {
+		disposed = true
+		credentialGeneration += 1
+		cancelOAuthOnDismiss()
+		detailLoadGeneration += 1
+		authLoadGeneration += 1
+		stopPoll()
+	})
+
+	// authorizationUrl 只作留存（浏览器 OAuth 由**桌面端**打开：回调落在桌面内核的
+	// 127.0.0.1 回环上，手机端开同一个链接也收不到回调）
+	void authorizationUrl
+</script>
+
+<style lang="scss">
+	.cdet {
+		&__hero {
+			align-items: center;
+		}
+
+		&__logo {
+			width: 52px;
+			height: 52px;
+			border-radius: 14px;
+			align-items: center;
+			justify-content: center;
+			background-color: var(--color-bg-card);
+		}
+
+		&__logo-letter {
+			font-size: 20px;
+			font-weight: 700;
+			color: var(--color-text-secondary);
+		}
+
+		&__title {
+			margin-top: 10px;
+			font-size: 18px;
+			font-weight: 700;
+			color: var(--color-text);
+			text-align: center;
+		}
+
+		&__badges {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 8px;
+		}
+
+		&__badge {
+			margin: 0 4px;
+			padding: 2px 8px;
+			border-radius: 7px;
+			font-size: 11px;
+			color: var(--color-text-secondary);
+			background-color: var(--color-bg-card);
+
+			&--oauth {
+				color: var(--color-text-inverse);
+				background-color: var(--color-primary);
+			}
+
+			&--token {
+				color: var(--color-text-secondary);
+				background-color: var(--color-bg-hover);
+			}
+		}
+
+		&__section {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 18px;
+
+			&--gap {
+				margin-top: 22px;
+			}
+		}
+
+		&__section-text {
+			margin-left: 6px;
+			font-size: 14px;
+			font-weight: 700;
+			color: var(--color-text);
+		}
+
+		&__section-state {
+			margin-left: 8px;
+			font-size: 12px;
+
+			&--ok {
+				color: var(--color-success-text);
+			}
+
+			&--wait {
+				color: var(--color-text-tertiary);
+			}
+		}
+
+		&__desc {
+			margin-top: 10px;
+			font-size: 13.5px;
+			line-height: 21px;
+			color: var(--color-text-secondary);
+		}
+
+		&__hint {
+			margin-top: 8px;
+			font-size: 12.5px;
+			line-height: 19px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__field-label {
+			margin-top: 12px;
+			font-size: 13px;
+			font-weight: 600;
+			color: var(--color-text);
+		}
+
+		&__input {
+			height: 46px;
+			margin-top: 8px;
+			padding: 0 14px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+			font-size: 14px;
+			color: var(--color-text);
+		}
+
+		&__help {
+			margin-top: 8px;
+			font-size: 12.5px;
+			color: var(--color-primary);
+		}
+
+		&__code {
+			margin-top: 10px;
+			padding: 14px 0;
+			border-radius: 14px;
+			align-items: center;
+			background-color: var(--color-bg-card);
+		}
+
+		&__code-text {
+			font-size: 24px;
+			font-weight: 700;
+			color: var(--color-text);
+			letter-spacing: 2px;
+		}
+
+		&__waiting {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 10px;
+		}
+
+		&__waiting-text {
+			margin-left: 8px;
+			font-size: 12.5px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__loading {
+			margin: 18px 0;
+			align-items: center;
+		}
+
+		&__loading-spin {
+			width: 20px;
+			height: 20px;
+			border-radius: 10px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+		}
+
+		&__error {
+			margin-top: 12px;
+			flex-direction: row;
+			align-items: center;
+		}
+
+		&__error-text {
+			margin-top: 8px;
+			font-size: 12.5px;
+			color: var(--color-error);
+		}
+
+		&__error-retry {
+			margin-left: 10px;
+			font-size: 12.5px;
+			color: var(--color-primary);
+		}
+
+		&__footer {
+			flex-direction: row;
+			align-items: center;
+			padding: 10px 16px 14px 16px;
+		}
+
+		&__btn {
+			flex: 1;
+			height: 46px;
+			border-radius: 23px;
+			align-items: center;
+			justify-content: center;
+
+			&--ghost {
+				background-color: var(--color-bg-card);
+			}
+
+			&--solid {
+				background-color: var(--color-primary);
+			}
+
+			&--done {
+				background-color: var(--color-bg-card);
+			}
+
+			&--busy {
+				opacity: 0.6;
+			}
+
+			&--gap {
+				margin-left: 10px;
+			}
+		}
+
+		&__btn-text {
+			font-size: 15px;
+			font-weight: 600;
+			color: var(--color-text);
+
+			&--solid {
+				color: var(--color-text-inverse);
+			}
+
+			&--done {
+				color: var(--color-text-tertiary);
+			}
+		}
+	}
+</style>

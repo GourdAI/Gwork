@@ -1,10 +1,13 @@
 <template>
-	<app-sheet :visible="visible" :title="title" :show-back="view !== 'main'" :show-search="view !== 'main'"
-		:compact="view !== 'main'" :tall="view !== 'main'" @close="emit('close')" @back="onBack" @search="onSearch">
+	<app-sheet :visible="visible" :title="title" :show-back="view !== 'main'" :show-search="isListView"
+		:compact="view !== 'main'" :tall="view !== 'main'" v-model:keyboard-height="keyboardHeight"
+		@close="emit('close')" @back="onBack" @search="onSearch">
 		<view v-if="view === 'main'">
 			<!-- 附件三入口（v1.1 真实链路）：拍照/相册/文件 → 压缩 → base64 内联进 input，
 				 由内核走与桌面 multipart 相同的落盘+注入；不再写假 tag -->
-			<view class="app-plus__tiles">
+			<!-- showAttach=false：宿主没有附件链路（如定时任务面板，内核 loop/add 无附件入参）时
+				 隐藏附件入口——不给点了没反应的假交互（2026-12-15） -->
+			<view v-if="showAttach" class="app-plus__tiles">
 				<!-- 图标/文字色必须用 theme.scss 里真实存在的 token（--color-text 系）：
 					 曾写 --color-text-primary（未定义）→ 原生 var() 解析失败落默认黑，
 					 暗色深底上隐形（用户报障真因）。图标随 PC .plus-menu-item svg 用二级灰。 -->
@@ -67,12 +70,94 @@
 					</template>
 				</rice-cell>
 			</view>
+
+			<!-- 电脑控制（Computer Use，会话级，默认关）。showComputer=false：宿主没有会话上下文
+				 （定时任务面板：内核 loop/add 无电脑控制入参）时整行隐藏，不给点了没反应的假入口。
+				 入口只跳风险确认页，真正的开关提交在确认页里 —— 打开必须先过勾选确认（桌面同款护栏）。 -->
+			<view v-if="showComputer" class="app-plus__opt">
+				<rice-cell :border="false" center :custom-style="cellStyle" @click="openView('computer')">
+					<template #title>
+						<view class="app-plus__ot-wrap">
+							<view class="app-plus__ot-icon" :class="computerOn ? 'app-plus__ot-icon--danger' : ''">
+								<text class="iconfont app-plus__ot-icon-font"
+									:class="computerOn ? 'app-plus__ot-icon-font--danger' : ''">&#xe78c;</text>
+							</view>
+							<view class="app-plus__ot">
+								<text class="app-plus__ot-title">{{ t('home.plus.computer') }}</text>
+								<text class="app-plus__ot-desc">{{ t('home.plus.computerHint') }}</text>
+							</view>
+						</view>
+					</template>
+					<template #rightIcon>
+						<view class="app-plus__ov">
+							<text class="app-plus__ov-text" :class="computerOn ? 'app-plus__ov-text--danger' : ''">{{ computerSummary }}</text>
+							<rice-icon name="arrow-right" size="14px" color="var(--color-text-tertiary)"></rice-icon>
+						</view>
+					</template>
+				</rice-cell>
+			</view>
+		</view>
+
+		<!-- 电脑控制二级页：风险说明 + 勾选确认 + 开启/关闭（桌面 app-computer-use.js 同范式）
+		     关闭不需要确认（关掉永远不该有摩擦）；打开必须勾选风险确认才亮起按钮。 -->
+		<view v-else-if="view === 'computer'">
+			<text class="app-plus__cp-desc">{{ t('home.computer.confirmDesc') }}</text>
+			<view v-for="kind in COMPUTER_RISKS" :key="kind" class="app-plus__cp-risk">
+				<view class="app-plus__cp-risk-icon">
+					<!-- 【必须走脚本返回真实字符】{{ }} 插值写的是 textContent，HTML 实体【不会】被解码，
+					     直接写 '&#xe78c;' 会把实体字面量渲染上屏（静态文本节点才解码实体）。 -->
+					<text class="iconfont app-plus__cp-risk-font">{{ computerRiskGlyph(kind) }}</text>
+				</view>
+				<view class="app-plus__cp-risk-body">
+					<text class="app-plus__cp-risk-name">{{ t('home.computer.risk.' + kind) }}</text>
+					<text class="app-plus__cp-risk-desc">{{ t('home.computer.risk.' + kind + 'Desc') }}</text>
+				</view>
+			</view>
+
+			<text v-if="!computerSelectable" class="app-plus__readonly">{{ t('home.computer.readonly') }}</text>
+			<text v-else-if="!hasSession" class="app-plus__readonly">{{ t('home.computer.needSession') }}</text>
+			<text v-else-if="!deviceOnline" class="app-plus__readonly">{{ t('chat.deviceOffline') }}</text>
+			<!-- 提交失败 / 未受理：移动端已禁用 toast（2026-11-30 用户明令），
+			     hook 里的 console.warn 用户看不见，必须在页面上给出行内错误。 -->
+			<text v-if="computerError.length > 0" class="app-plus__readonly app-plus__readonly--error">{{ computerError }}</text>
+
+			<!-- 已开启：直接给「关闭」，零摩擦 -->
+			<view v-if="computerOn" class="app-plus__cp-actions">
+				<rice-button type="primary" size="small" shape="round" width="100%" :text="t('home.computer.turnOff')"
+					:disabled="computerBusy" :custom-style="doneStyle" @click="onComputerOff"></rice-button>
+			</view>
+			<!-- 未开启：勾选风险确认后「开启电脑控制」才可点 -->
+			<view v-else class="app-plus__cp-ack">
+				<rice-checkbox v-model="computerAck" shape="round" icon-size="18px" checked-color="var(--color-primary)">
+					<text class="app-plus__cp-ack-text">{{ t('home.computer.ack') }}</text>
+				</rice-checkbox>
+			</view>
+			<view v-if="!computerOn" class="app-plus__cp-actions">
+				<view class="app-plus__cp-btn" :class="canTurnOn ? 'app-plus__cp-btn--danger' : 'app-plus__cp-btn--off'"
+					@click="onComputerOn">
+					<text class="app-plus__cp-btn-text" :class="canTurnOn ? 'app-plus__cp-btn-text--danger' : ''">{{ t('home.computer.turnOn') }}</text>
+				</view>
+			</view>
 		</view>
 
 		<view v-else-if="view === 'skills'">
-			<rice-search v-if="skillsSearchActive" v-model="skillQuery" class="app-plus__search" shape="round"
-				:placeholder="t('home.skills.search')" :placeholder-style="placeholderStyle" :clearable="true"
-				:focus="searchFocused" @focus="searchFocused = true" @blur="searchFocused = false"></rice-search>
+			<!-- 【2026-12-13 用户报障 · 两处】① 旧实现用 rice-search，其根节点背景是
+				 --rice-search-background（暗色 #242424），比弹层底 #121212 亮一档，
+				 搜索框外面一圈整块灰底；② 它内部 <input> 用系统默认 adjust-position=true，
+				 一点搜索系统就整页上推，弹层被顶上去、列表被键盘盖住，选不了。
+				 现在自绘搜索栏：外层透明、只有胶囊条有底色；输入框关掉系统顶起，
+				 键盘高度经 keyboardheightchange 上报给 app-sheet 抬升并压缩高度。 -->
+			<view v-if="skillsSearchActive" class="app-plus__search">
+				<view class="app-plus__search-bar">
+					<rice-icon name="search" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+					<input class="app-plus__search-input" v-model="skillQuery" type="text" inputmode="search"
+						:placeholder="t('home.skills.search')" :placeholder-style="placeholderStyle" :focus="searchFocused"
+						:adjust-position="false" @focus="onSearchFocus" @blur="onSearchBlur"
+						@keyboardheightchange="onSearchKeyboard" />
+					<rice-icon v-if="skillQuery.length > 0" name="clear" size="16px" color="var(--color-text-tertiary)"
+						@click="skillQuery = ''"></rice-icon>
+				</view>
+			</view>
 			<view class="app-plus__skill" v-for="item in filteredSkills" :key="item.id"
 				:class="isSkillOn(item.id) ? 'app-plus__skill--on' : ''">
 				<rice-cell :border="false" center :custom-style="cellStyle" @click="onSkillRow(item)">
@@ -102,9 +187,18 @@
 		</view>
 
 		<view v-else>
-			<rice-search v-if="connectorsSearchActive" v-model="connectorQuery" class="app-plus__search" shape="round"
-				:placeholder="t('home.connectors.search')" :placeholder-style="placeholderStyle" :clearable="true"
-				:focus="searchFocused" @focus="searchFocused = true" @blur="searchFocused = false"></rice-search>
+			<!-- 搜索栏与技能页同款自绘（原因见技能页注释：rice-search 暗色外围灰底 + 系统整页顶起） -->
+			<view v-if="connectorsSearchActive" class="app-plus__search">
+				<view class="app-plus__search-bar">
+					<rice-icon name="search" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+					<input class="app-plus__search-input" v-model="connectorQuery" type="text" inputmode="search"
+						:placeholder="t('home.connectors.search')" :placeholder-style="placeholderStyle" :focus="searchFocused"
+						:adjust-position="false" @focus="onSearchFocus" @blur="onSearchBlur"
+						@keyboardheightchange="onSearchKeyboard" />
+					<rice-icon v-if="connectorQuery.length > 0" name="clear" size="16px" color="var(--color-text-tertiary)"
+						@click="connectorQuery = ''"></rice-icon>
+				</view>
+			</view>
 			<text v-if="!connectorSelectable" class="app-plus__readonly">{{ t('home.connectors.readonly') }}</text>
 			<view v-for="item in filteredConnectors" :key="item.id" class="app-plus__conn">
 				<rice-cell :border="false" center :custom-style="cellStyle" @click="onToggleRow(item.id)">
@@ -142,7 +236,7 @@
 	import type { ComputedRef, Ref } from 'vue'
 	import { i18n } from '@/locale/i18n.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
-	import { useRunEnv } from '@/hooks/useRunEnv'
+	import { useRunEnv, activeSessionId } from '@/hooks/useRunEnv'
 	import type { ConnectorOption, SkillOption } from '@/data/app-data'
 
 	defineOptions({
@@ -158,6 +252,10 @@
 
 	const props = defineProps<{
 		visible: boolean
+	/** 是否显示附件三入口（拍照/相册/文件）；定时任务面板不接附件，传 false */
+	showAttach: boolean
+	/** 是否显示「电脑控制」入口；宿主没有会话上下文（定时任务面板）时传 false */
+	showComputer: boolean
 	/** 已选技能 id（多选，与 PC skill-chips 同口径）；点行切换，宿主经 toggle-skill 回写 */
 	selectedSkills: string[]
 	connectorStates: Record<string, boolean>
@@ -202,13 +300,84 @@
 		return n > 0 ? t('home.plus.picked', { n: n.toString() }) : t('home.plus.select')
 	})
 
-	type SheetView = 'main' | 'skills' | 'connectors'
+	/* ---- 电脑控制（Computer Use，会话级，默认关）----
+	   状态真源在 useRunEnv（回显 / 提交 / 失败回滚 / per-session 都在那里），
+	   本组件只负责**风险确认这道护栏**：打开必须先勾选，关闭零摩擦。 */
+	const computerOn: ComputedRef<boolean> = computed<boolean>((): boolean => env.computerUse.value)
+	const computerSelectable: ComputedRef<boolean> = computed<boolean>((): boolean => env.computerSelectable.value)
+	/** 当前是否已有绑定会话：欢迎态没有会话可门控，禁止开启 */
+	const hasSession: ComputedRef<boolean> = computed<boolean>((): boolean => activeSessionId().length > 0)
+	/** 风险确认勾选态：每次进入二级页都要重新勾（resetSearch 里清零），不能复用上一轮 */
+	const computerAck: Ref<boolean> = ref<boolean>(false)
+	/** 提交在途：按钮置灰，防连点（连点会让第二次提交读到已乐观翻转的 prev，回滚值失真） */
+	const computerBusy: Ref<boolean> = ref<boolean>(false)
+	/** 行内错误（移动端 2026-11-30 起禁用 toast，失败必须落在这里才看得见） */
+	const computerError: Ref<string> = ref<string>('')
+	const COMPUTER_RISKS: string[] = ['screen', 'click', 'key']
+	const computerSummary: ComputedRef<string> = computed<string>((): string => {
+		return computerOn.value ? t('home.computer.on') : t('home.computer.off')
+	})
+	/** 开启按钮的可用态：必须勾选确认 + 有会话 + 在线 + 内核支持，四者缺一不可 */
+	const canTurnOn: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return computerAck.value && hasSession.value && deviceOnline.value && computerSelectable.value
+	})
+
+	/** 三条风险的字体图标码点（iconfont：diannao / paizhao / keyboard-fill）。
+	 *  返回真实字符而不是 HTML 实体 —— {{ }} 插值不解码实体，见模板注释。 */
+	function computerRiskGlyph(kind: string): string {
+		if (kind === 'click') return '\ue782'
+		if (kind === 'key') return '\ue77f'
+		return '\ue78c'
+	}
+
+	/** 提交开关：成功才回一级页，失败留在本页给行内错误。
+	 *  【code review 2026-12-17】旧实现受理即 `view = 'main'`：未受理（欢迎态/离线/内核不支持）时
+	 *  用户点了「关闭」却直接被弹回一级页，像什么都没发生（假交互）；失败回滚也静默不可见。
+	 *  返回值只表示「是否受理」——未受理时上方三条 hint 已经解释了原因，不重复报错误文案；
+	 *  受理后失败（内核拒绝 / 超时 / 断链）才补一行通用失败提示。 */
+	function submitComputer(on: boolean): void {
+		if (computerBusy.value) return
+		computerError.value = ''
+		computerBusy.value = true
+		// 【必须用 let 且先置 false】未受理时 hook 会**同步**回调 onDone(false)，
+		// 若在回调里读 `const accepted`（此刻尚未初始化）会抛 TDZ ReferenceError。
+		let accepted: boolean = false
+		env.setComputerUse(on, (ok: boolean): void => {
+			computerBusy.value = false
+			if (ok) {
+				computerAck.value = false
+				view.value = 'main'
+				return
+			}
+			if (accepted) computerError.value = t('home.computer.failed')
+		})
+		accepted = true
+		// 未受理：onDone(false) 已同步回调并复位 busy，此处无需再动
+	}
+
+	function onComputerOn(): void {
+		// 护栏：未勾选确认 / 无会话 / 离线 / 内核不支持时点了也不生效（按钮本身已置灰，这里是兜底）
+		if (!canTurnOn.value) return
+		submitComputer(true)
+	}
+
+	function onComputerOff(): void {
+		// 关闭不需要确认（关掉永远不该有摩擦）
+		submitComputer(false)
+	}
+
+	type SheetView = 'main' | 'skills' | 'connectors' | 'computer'
 
 	const TITLE_KEYS: Record<string, string> = {
 		main: 'home.plus.title',
 		skills: 'home.skills.title',
-		connectors: 'home.connectors.title'
+		connectors: 'home.connectors.title',
+		computer: 'home.computer.title'
 	}
+	/** 只有两张清单页有搜索：电脑控制页是确认页，标题行不该出搜索图标（点了没反应） */
+	const isListView: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return view.value === 'skills' || view.value === 'connectors'
+	})
 
 	const view: Ref<SheetView> = ref<SheetView>('main')
 	const skillsSearchActive: Ref<boolean> = ref<boolean>(false)
@@ -216,6 +385,21 @@
 	const skillQuery: Ref<string> = ref<string>('')
 	const connectorQuery: Ref<string> = ref<string>('')
 	const searchFocused: Ref<boolean> = ref<boolean>(false)
+	/* ---- 搜索框键盘接管（与 app-composer / app-interact-card 同口径）----
+	   输入框 adjust-position=false 后系统不再整页上推，键盘高度经 keyboardheightchange
+	   上报，由 app-sheet 把弹层抬到键盘上方并压缩高度上限，列表始终完整可见。
+	   纪律同 composer：非聚焦态只接受 0 帧——blur 后个别机型还会补发一帧非零，
+	   无条件采纳会把已清零的抬升重新顶起来且无人再清。
+	   【声明位置】必须放在 resetSearch 之前：resetSearch 在 watch / openView / onBack
+	   里被调用，早于声明读到 const 就是未初始化访问。 */
+	const keyboardHeight: Ref<number> = ref<number>(0)
+	let searchInputFocused: boolean = false
+	// 【双抬防护 · 与 app-composer applyKbdHeight 同款】部分机型（华为 EMUI 等）即使
+	// adjust-position=false 仍会压缩 WebView 视口（等效 adjustResize）：弹层是 fixed;bottom:0，
+	// 视口一变矮它本来就已经贴在键盘上方，再按上报高度抬一次 = 双倍抬升，弹层被顶出屏幕。
+	// 对策：聚焦瞬间记窗口高度基线，键盘帧到达时重读，视口已缩（≥ max(40, 半个键盘高)）
+	// 则不抬升；只有视口没缩的机型才上报给 app-sheet。
+	let focusWindowHeight: number = -1
 
 	const title: ComputedRef<string> = computed<string>((): string => t(TITLE_KEYS[view.value]))
 	const placeholderStyle: ComputedRef<string> = computed<string>((): string => {
@@ -255,10 +439,18 @@
 		// 打开即拉真实清单（设备离线/未登录时内部直接返回，列表空态兜底）
 		env.refreshSkills()
 		env.refreshConnectors()
+		// 电脑控制回显只在有会话上下文时拉（欢迎态无会话可回显；定时任务面板不接此能力）
+		if (props.showComputer) env.refreshComputerUse()
 	})
 
-	function t(key: string): string {
-		return i18n.global.t(key)
+	/* 【code review 2026-12-10 · 同类存量缺陷】签名必须带 values：本文件 skillSummary /
+	   connectorSummary 都调用 t('home.plus.picked', { n: ... })，而旧签名只有 (key) ——
+	   第二个实参被【静默丢弃】，vue-i18n 把 '{n}' 替换成空串，界面永久显示「已选  个」
+	   （英文「 selected」）而不是「已选 3 个」。运行时实测：单参 t(key,{n}) → "已选  个"。
+	   与 app-chat / app-chat-bubble / app-interact-card 的两参 t() 保持同口径。 */
+	function t(key: string, values?: Record<string, string>): string {
+		if (values == null) return i18n.global.t(key)
+		return i18n.global.t(key, values)
 	}
 
 	function riceIconName(name: string): string {
@@ -271,6 +463,16 @@
 		skillQuery.value = ''
 		connectorQuery.value = ''
 		searchFocused.value = false
+		// 风险确认勾选态必须一并清零：确认是「这一次开启」的授权，
+		// 上一轮勾过不能替这一轮背书（弹层重开 / 返回一级 / 切视图都算新的一次）
+		computerAck.value = false
+		// 上一轮的行内错误不该带进新一轮（尤其受理后失败的那条，回到一级再进来还在）
+		computerError.value = ''
+		// 搜索栏被收起时输入框直接卸载，不保证派发 blur → 抬升必须一并清零，
+		// 否则弹层会停在「被键盘顶起」的半空
+		searchInputFocused = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
 	}
 
 	function connectorOn(name: string): boolean {
@@ -287,12 +489,31 @@
 		resetSearch()
 	}
 
+	/** 物理返回键：二级页（技能 / 连接器 / 电脑控制）先退回一级，只有已在一级才交回宿主关弹层。
+	 *  【codereview 2026-12-17】旧实现没有这一环：Android 返回键在技能/连接器页会直接把整个
+	 *  弹层关掉，用户「点错了想退一步」却连一级入口一起丢了（app-model-sheet 注释里已写明
+	 *  本组件「同款职责」，但当时并未真正实现 —— 注释与实现分叉）。
+	 *  宿主（首页 / 对话页 / 定时任务页）按 app-model-sheet 的 handleBack 语义调用：
+	 *  返回 true = 本组件已消化，宿主不得再关弹层；返回 false = 已在一级，宿主自己收。 */
+	function handleBack(): boolean {
+		if (!props.visible) return false
+		if (view.value === 'main') return false
+		onBack()
+		return true
+	}
+
+	defineExpose({ handleBack })
+
 	function onSearch(): void {
 		if (view.value === 'skills') {
 			skillsSearchActive.value = !skillsSearchActive.value
 			searchFocused.value = skillsSearchActive.value
 			if (!skillsSearchActive.value) {
 				skillQuery.value = ''
+				// 搜索栏被 v-if 摘掉时原生输入框不保证派发 blur，抬升必须在这里一并清零
+				searchInputFocused = false
+				focusWindowHeight = -1
+				keyboardHeight.value = 0
 			}
 			return
 		}
@@ -300,7 +521,41 @@
 		searchFocused.value = connectorsSearchActive.value
 		if (!connectorsSearchActive.value) {
 			connectorQuery.value = ''
+			searchInputFocused = false
+			focusWindowHeight = -1
+			keyboardHeight.value = 0
 		}
+	}
+
+	function onSearchFocus(): void {
+		searchInputFocused = true
+		searchFocused.value = true
+		focusWindowHeight = uni.getWindowInfo().windowHeight
+	}
+
+	function onSearchBlur(): void {
+		searchInputFocused = false
+		searchFocused.value = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
+	}
+
+	function onSearchKeyboard(e: UniInputKeyboardHeightChangeEvent): void {
+		const h: number = e != null && e.detail != null ? e.detail.height : 0
+		if (!searchInputFocused && h > 0) return
+		if (h <= 0) {
+			keyboardHeight.value = 0
+			return
+		}
+		if (focusWindowHeight > 0) {
+			const now: number = uni.getWindowInfo().windowHeight
+			// 容差：状态栏/导航条微抖不算 resize
+			if (focusWindowHeight - now > Math.max(40, h / 2)) {
+				keyboardHeight.value = 0
+				return
+			}
+		}
+		keyboardHeight.value = h
 	}
 </script>
 
@@ -352,6 +607,11 @@
 			margin: 0 4px 10px;
 		}
 
+		// 提交失败 / 未受理的行内错误（移动端已禁用 toast，失败必须落在这里才看得见）
+		&__readonly--error {
+			color: var(--color-error);
+		}
+
 		&__ot-wrap {
 			flex: 1;
 			min-width: 0;
@@ -373,6 +633,116 @@
 		&__ot-icon-font {
 			font-size: 22px;
 			color: var(--color-primary);
+		}
+
+		// 电脑控制已开启：图标块与摘要转危险色（一眼看出「键鼠已交出去」）
+		&__ot-icon--danger {
+			background-color: var(--color-danger-bg);
+		}
+
+		&__ot-icon-font--danger {
+			color: var(--color-error);
+		}
+
+		&__ov-text--danger {
+			color: var(--color-error);
+		}
+
+		/* ---- 电脑控制二级页（风险说明 + 勾选确认 + 开启/关闭）---- */
+		&__cp-desc {
+			margin: 0 4px 12px;
+			font-size: 13px;
+			line-height: 19px;
+			color: var(--color-text-secondary);
+		}
+
+		&__cp-risk {
+			flex-direction: row;
+			align-items: flex-start;
+			margin: 0 2px 8px;
+			padding: 12px 14px;
+			border-radius: 14px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: var(--color-bg-card);
+		}
+
+		&__cp-risk-icon {
+			width: 32px;
+			height: 32px;
+			margin-right: 12px;
+			border-radius: 10px;
+			align-items: center;
+			justify-content: center;
+			background-color: var(--color-danger-bg);
+		}
+
+		&__cp-risk-font {
+			font-size: 17px;
+			color: var(--color-error);
+		}
+
+		&__cp-risk-body {
+			flex: 1;
+			min-width: 0;
+			flex-direction: column;
+		}
+
+		&__cp-risk-name {
+			font-size: 14px;
+			font-weight: 700;
+			color: var(--color-text);
+		}
+
+		&__cp-risk-desc {
+			margin-top: 3px;
+			font-size: 12px;
+			line-height: 17px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__cp-ack {
+			margin: 12px 4px 0;
+		}
+
+		&__cp-ack-text {
+			margin-left: 8px;
+			font-size: 13px;
+			line-height: 18px;
+			color: var(--color-text);
+		}
+
+		&__cp-actions {
+			margin-top: 16px;
+			margin-bottom: 10px;
+		}
+
+		// 开启按钮：未勾选确认 / 无会话 / 离线时保持 ghost 禁用态，勾选后才亮起为危险实底
+		&__cp-btn {
+			height: 44px;
+			border-radius: 22px;
+			align-items: center;
+			justify-content: center;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: var(--color-bg-hover);
+
+			&--danger {
+				border-color: var(--color-error);
+				background-color: var(--color-error);
+			}
+		}
+
+		&__cp-btn-text {
+			font-size: 15px;
+			font-weight: 700;
+			color: var(--color-text-tertiary);
+
+			&--danger {
+				color: var(--color-on-solid);
+			}
 		}
 
 		&__ot {
@@ -410,7 +780,29 @@
 		}
 
 		&__search {
+			/* 容器本身必须透明：旧 rice-search 根节点带 --rice-search-background（暗色 #242424），
+			   在弹层 #121212 底上会多出一整块灰底（2026-12-13 用户报障「点击外部有底色」） */
 			margin: 0 2px 12px;
+			background-color: transparent;
+		}
+
+		&__search-bar {
+			flex-direction: row;
+			align-items: center;
+			height: 40px;
+			padding: 0 12px;
+			border-radius: 20px;
+			background-color: var(--color-bg-card);
+		}
+
+		/* UCSS 不保证继承：输入框颜色/字号在使用处显式声明 */
+		&__search-input {
+			flex: 1;
+			min-width: 0;
+			height: 100%;
+			margin: 0 8px;
+			font-size: 15px;
+			color: var(--color-text);
 		}
 
 		&__skill {

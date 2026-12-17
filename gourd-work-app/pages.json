@@ -10,6 +10,18 @@
 	    "path": "pages/mine/index"
 	}
 	,{
+	    "path": "pages/scheduled-tasks/index"
+	}
+	,{
+	    "path": "pages/discover/index"
+	}
+	,{
+	    "path": "pages/discover-skills/index"
+	}
+	,{
+	    "path": "pages/discover-connectors/index"
+	}
+	,{
 	    "path": "pages/account-settings/index"
 	}
 	,{
@@ -17,6 +29,9 @@
 	}
 	,{
 	    "path": "pages/html-preview/index"
+	}
+	,{
+	    "path": "pages/legal/index"
 	}
 	,{
     "path": "uni_modules/rice-ui/pages/action-sheet/action-sheet"

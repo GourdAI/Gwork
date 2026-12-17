@@ -1558,8 +1558,16 @@
             showPreviewMsg(GourdI18n.t('file_changes.preview_unsupported'), true);
             return;
         }
-        /* 属性赋值：值不参与 HTML 解析，含 `"`/`<`/`>` 都不会逃逸 */
-        if (kind === 'html') media.srcdoc = payload; else media.src = payload;
+        /* 属性赋值：值不参与 HTML 解析，含 `"`/`<`/`>` 都不会逃逸。
+           【2026-12-10 外链修复】html 预览必须先过 frame-link-guard：预览页里的链接点击
+           只会让 iframe 自己导航（父文档的外链守卫看不到 iframe 内部），且 sandbox 无
+           allow-popups、window.open 被拦死 → 用户报障的「在应用内打开、界面被遮挡且退不
+           出去」。install() 往 srcdoc 注入拦截脚本并把外链转交父窗口 → 系统浏览器。 */
+        if (kind === 'html') {
+            var guard = window.GourdFrameLinkGuard;
+            if (guard && typeof guard.install === 'function') payload = guard.install(media, payload);
+            media.srcdoc = payload;
+        } else media.src = payload;
         media.setAttribute('title', name || '');
         if (kind === 'image') media.setAttribute('alt', name || '');
         stage.appendChild(media);

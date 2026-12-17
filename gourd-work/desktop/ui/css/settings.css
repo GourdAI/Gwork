@@ -528,7 +528,7 @@
     line-height: 1.7;
 }
 
-/* 语言选择器容器（layui select，与定时任务/远控通道同款） */
+/* 语言选择器容器（layui select，与定时任务同款） */
 .general-locale-select {
     flex-shrink: 0;
     width: 180px;
@@ -686,10 +686,6 @@ select[disabled] {
     border-width: 0 2px 2px 0;
     transform: rotate(45deg);
 }
-
-/* channel session layui-form 容器 */
-.channel-session-wrap { padding: 0; max-width: 360px; }
-.channel-session-wrap .layui-input:focus-visible { outline: none; }
 
 /* 隐藏原生 number input 的上下箭头 */
 input[type=number]::-webkit-inner-spin-button,
@@ -894,47 +890,6 @@ input[type=number] { -moz-appearance: textfield; }
 [data-theme="dark"] .layui-laydate .layui-laydate-footer span:hover {
     color: var(--accent);
     background-color: var(--bg-hover);
-}
-
-/* 特定容器的 layui 适配（保持向后兼容）*/
-/* layui select 主题适配 */
-.channel-session-wrap .layui-input {
-    background-color: var(--bg-input-box);
-    color: var(--text-primary);
-    border-color: var(--border-input);
-    border-radius: 8px;
-}
-.channel-session-wrap .layui-form-select dl {
-    border-radius: 8px;
-    margin-top: 4px;
-}
-.channel-session-wrap .layui-input:focus {
-    border-color: var(--accent) !important;
-    box-shadow: none !important;
-}
-.channel-session-wrap .layui-edge {
-    border-top-color: var(--text-secondary);
-}
-/* 下拉面板 */
-.channel-session-wrap .layui-form-select dl {
-    background-color: var(--bg-input-box);
-    border-color: var(--border-color);
-}
-.channel-session-wrap .layui-form-select dl dd {
-    color: var(--text-primary);
-}
-.channel-session-wrap .layui-form-select dl dd:hover {
-    background-color: var(--bg-hover);
-}
-.channel-session-wrap .layui-form-select dl dd.layui-this {
-    background-color: var(--bg-hover);
-    color: var(--accent);
-}
-/* 搜索框 */
-.channel-session-wrap .layui-select-search .layui-input {
-    background-color: var(--bg-input-box) !important;
-    color: var(--text-primary) !important;
-    border-color: var(--border-input) !important;
 }
 
 /* ===== Permission Tools List ===== */
@@ -1680,62 +1635,6 @@ input[type=number] { -moz-appearance: textfield; }
     gap: 8px;
     padding: 12px 20px;
     border-top: 1px solid var(--border-color);
-}
-
-/* ===== Channel QR Code Styles ===== */
-.channel-divider-or {
-    text-align: center;
-    color: var(--text-secondary);
-    font-size: 12px;
-    margin: 12px 0;
-    position: relative;
-}
-.channel-divider-or::before,
-.channel-divider-or::after {
-    content: '';
-    position: absolute;
-    top: 50%;
-    width: calc(50% - 20px);
-    height: 1px;
-    background: var(--border-color);
-}
-.channel-divider-or::before {
-    left: 0;
-}
-.channel-divider-or::after {
-    right: 0;
-}
-
-.channel-qr-wrap {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 24px;
-    background: var(--bg-secondary);
-    border-radius: 12px;
-    border: 1px solid var(--border-color);
-}
-
-.channel-qr-img {
-    width: 180px;
-    height: 180px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: #fff;
-    border-radius: 8px;
-    padding: 8px;
-    margin-bottom: 12px;
-}
-
-.channel-qr-img img {
-    display: block;
-}
-
-.channel-qr-hint {
-    font-size: 13px;
-    color: var(--text-secondary);
-    text-align: center;
 }
 
 /* ==================== 编码工具接入（ACP） ==================== */

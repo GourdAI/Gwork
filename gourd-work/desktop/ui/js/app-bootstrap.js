@@ -112,7 +112,7 @@
     })();
 
     // 界面片段：按此顺序注入，保证同一挂载点内的源序（chat 的欢迎/对话视图在 code 的编辑器之前）
-    var FRAGMENTS = ['/chat.html', '/code.html', '/automation.html', '/skills.html', '/channel.html', '/usage.html', '/settings.html', '/model-settings.html', '/memory.html'];
+    var FRAGMENTS = ['/chat.html', '/code.html', '/automation.html', '/skills.html', '/usage.html', '/settings.html', '/model-settings.html', '/memory.html'];
 
     // 应用脚本加载顺序（与原 web.html 第 1404-1425 行完全一致）
     var APP_SCRIPTS = [
@@ -120,6 +120,9 @@
         '/js/app-tool-presentation.js',
         '/js/app-turn-display.js',       // 统一展现折叠（批次折叠 + 整轮 Compact 合一，UMD 可测；须在 app-message/app-streaming 之前）
         '/js/message-queue.js',
+        /* iframe 外链守卫：内容区 HTML 预览（app-message.js / app-gitdiff.js 的 srcdoc
+           iframe）里的链接点击必须交系统浏览器。必须在这些消费方之前加载。 */
+        '/js/frame-link-guard.js',
         '/js/app-ui.js',
         '/js/app-sidebar-order.js',  // 侧栏拖动排序（纯顺序层 UMD；须在 app-history.js 之前）
         '/js/model-list-order.js',
@@ -137,6 +140,7 @@
         '/js/app-bg-tasks.js',           // 右栏「后台任务」分区：帧由 app-streaming.js 喂入（GourdBgTasks.onFrame），须在其之后；样式 bg-tasks.css
         '/js/app-access-mode.js',
         '/js/app-connector-picker.js', // 对话内连接器选择（会话级；须在 app-history 之后——setActiveSession 钩子链）
+        '/js/app-computer-use.js',    // 电脑控制开关（会话级，默认关；同样挂 setActiveSession 钩子链）
         '/js/app-todos.js',
         '/js/app-memory.js',
         '/js/app-context.js',
@@ -149,12 +153,10 @@
         '/js/app-settings-permission.js',
         '/js/app-settings-mcp.js',   // 内含唯一的 window.McpAuth 定义（认证层须早于市场页）
         '/js/app-settings-openapi.js',
-        '/js/app-settings-lsp.js',
         '/js/app-model-settings.js',
         '/js/app-mcp-market.js',
         '/js/app-skills.js',
         '/js/app-automation.js',
-        '/js/app-channel-config.js',
         '/js/app-settings-acp.js',
         '/js/app-settings-about.js',
         '/js/app-update-badge.js',   // 侧边栏底部「更新」按钮（桌面端专属，订阅 updater-state）

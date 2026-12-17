@@ -1,4 +1,9 @@
 <template>
+	<!-- 【codereview P0 · 2026-12-14】底部安全区不再由本组件让出，统一由宿主页面根节点（.home）负责：
+	     本组件是底栏导航 app-tab-bar 的【兄弟】节点，在这里让安全区 = 安全区落在「输入区与底栏之间」，
+	     底栏仍贴屏幕底、全面屏上被 Home Indicator 压住标签。
+	     本组件改为把输入框展开态上抛给宿主（@expand-change），宿主据此决定键盘弹起时撤安全区，
+	     两处状态不再各判各的（旧实现 home 判 inChat、app-chat 判 expanded，本就不同源）。 -->
 	<view class="app-chat">
 		<view class="app-chat__head">
 			<view class="app-chat__row" :style="colStyle">
@@ -51,6 +56,18 @@
 				:scroll-top="scrollTop" :scroll-into-view="scrollIntoViewId" :lower-threshold="48"
 				@scroll="onListScroll" @scrolltolower="onListLower" @scrollend="onListScrollEnd"
 				@touchstart="onListTouchStart" @touchend="onListTouchEnd" @touchcancel="onListTouchEnd">
+				<!-- 【2026-12-12 按用户消息分段加载】更早历史不再后台自动翻完：
+				     hasMore 时用户上滑到顶（onListScroll 位移判定）每次只拉一页（8 轮，按 user 帧切轮）。
+				     【2026-12-13 用户拍板 · 无按钮无文字】入口不再是可点胶囊，也不再有任何文案：
+				     只有【正在拉这一页】时顶部出一枚转圈，加载完即收成 0 高；翻到最早 / 加载失败
+				     都不出任何提示文字，翻尽后也不再发请求（earlierMore 已清）。
+				     【code review P1 · 节点常驻】入口 item 不做 v-if 增删，只用 --hidden 折叠成 0 高：
+				     增删首项会让 scroll-anchoring 失去锚点，用户刚读完的那一屏跟着往上窜一截。 -->
+				<list-item :type="3">
+					<view class="app-chat__earlier" :class="earlierLoadingNow ? '' : 'app-chat__earlier--hidden'">
+						<view v-if="earlierLoadingNow" class="app-chat__earlier-spin"></view>
+					</view>
+				</list-item>
 				<list-item v-for="msg in messages" :key="msg.id" :type="msg.role === 'user' ? 1 : 2">
 					<view class="app-chat__msg" :class="msg.role === 'user' ? 'app-chat__msg--user' : ''"
 						:style="msgColStyle">
@@ -59,6 +76,7 @@
 							:class="msg.role === 'user' ? 'app-chat__bubble-wrap--user' : 'app-chat__bubble-wrap--ai'">
 							<app-chat-bubble :message="msg" :show-head="headIds.indexOf(msg.id) >= 0"
 								@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
+								@input-keyboard="onInteractKeyboard"
 								@retry-history="onRetryHistory"></app-chat-bubble>
 						</view>
 					</view>
@@ -66,6 +84,18 @@
 				<!-- 底部留白：最后一条消息贴着输入区时会被裁掉半行，滚到底也读不全。
 				     必须放在锚点之前：锚点要在最末尾，scroll-into-view 才是真正到底。 -->
 				<list-item style="height:10px;"></list-item>
+				<!-- 【2026-12-10 ask 卡输入框键盘占位】卡片输入框已关掉系统整页顶起（adjust-position=false），
+				     键盘弹出时由这里在列表尾部垫出等高空白，再把【聚焦的那个输入框】滚到键盘正上方：
+				     不再发生「系统顶页 ↔ 列表程序滚动」互相抢位移的闪屏。
+				     视口已被系统压缩的机型（adjustResize）不垫，见 onInteractKeyboard。
+				     节点【常驻】（无键盘时高度 0）而不是 v-if 增删：键盘动画期间反复增删 list-item
+				     本身就是一次结构重排，列表会跟着跳一下。
+				     【code review 试错记录 · 保持原样】曾改成「list-item 恒定 1px + 内层 view 承载高度」，
+				     想避免每帧重算 item 尺寸；实测发现 list-item 显式定高时内层更高的 view 极可能被
+				     原生 item 裁掉——scrollHeight 不增长 = 占位失效 = 输入框照样被键盘盖住。
+				     收益是猜测的、风险是实在的，本机又无法编译验证，故撤回：高度仍直接挂在 list-item 上
+				     （与它下方两个 1px 锚点 item 同款写法，这套写法在本项目已长期真机验证）。 -->
+				<list-item :style="cardKbdStyle"></list-item>
 				<list-item style="height:1px;" id="msg-anchor-a" v-show="bottomAnchorId == 'msg-anchor-a'"></list-item>
 				<list-item style="height:1px;" id="msg-anchor-b" v-show="bottomAnchorId == 'msg-anchor-b'"></list-item>
 			</list-view>
@@ -84,10 +114,10 @@
 		<app-run-sheet :visible="runSheetVisible" :device="device" :workspace="convWorkspace" :permission="permission"
 			:lock-env="true" @close="runSheetVisible = false" @update-permission="onUpdatePermission"></app-run-sheet>
 
-		<app-model-sheet :visible="modelSheetVisible" :model="model" :think="think" :context="context"
+		<app-model-sheet ref="modelSheetRef" :visible="modelSheetVisible" :model="model" :think="think" :context="context"
 			@close="modelSheetVisible = false" @change="onChangeModel"></app-model-sheet>
 
-		<app-plus-sheet :visible="plusSheetVisible" :selected-skills="selectedSkills"
+		<app-plus-sheet ref="plusSheetRef" :visible="plusSheetVisible" :show-attach="true" :show-computer="true" :selected-skills="selectedSkills"
 			:connector-states="connectorStates" @close="plusSheetVisible = false"
 			@toggle-skill="onToggleSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
 
@@ -116,6 +146,7 @@
 	import { i18n } from '@/locale/i18n.ts'
 	import { useViewport, CHAT_COLUMN_WIDTH } from '@/hooks/useViewport'
 	import { useRunEnv } from '@/hooks/useRunEnv'
+	import type { ModelPickKind } from '@/hooks/useRunEnv'
 	import { useConversations, inputWithinBudget } from '@/hooks/useConversations'
 	import { workspaceLabel } from '@/hooks/useWorkspaces'
 	import { gworkSignedIn } from '@/utils/gwork-auth.ts'
@@ -146,6 +177,10 @@
 		/** root = 当前会话所属工作空间绝对路径；'' 表示全局「对话」区。
 		 *  聊天态点「新建」默认沿用当前会话的工作空间（用户不必每次手动切）。 */
 		(e: 'new-chat', root: string): void
+		/** 输入框展开态（= 键盘可能弹着）上抛：宿主据此决定是否撤掉底部安全区。
+		 *  【codereview P0 · 2026-12-14】安全区责任收归 .home 后，宿主必须拿到这个信号，
+		 *  否则聊天态弹键盘会重新出现「输入框与键盘之间一条安全区空白带」。 */
+		(e: 'expand-change', expanded: boolean): void
 	}>()
 
 	// 宽屏双栏下侧栏常驻，「转出会话抽屉」按钮无意义，由页面传 hide-menu 隐藏
@@ -222,7 +257,8 @@
 		activeConversation,
 		renameConversation, togglePin, removeConversation, sendMessage, stopMessage,
 		approveHitl, answerQuestion, setQuestionAnswer, retryHistory,
-		killBgTask, bgTasksOf, clearFinishedBgTasks, historyLoading
+		killBgTask, bgTasksOf, clearFinishedBgTasks, historyLoading,
+		earlierHasMore, earlierIsLoading, loadEarlier
 	} = useConversations()
 
 	const {
@@ -231,6 +267,12 @@
 	} = env
 
 	const expanded: Ref<boolean> = ref<boolean>(false)
+	// 【codereview P0 · 2026-12-14】展开态上抛宿主：底部安全区的让渡责任已收归 .home，
+	// 宿主必须知道聊天态键盘是否弹着才能在弹起时撤掉安全区。用 watch 统一上抛，
+	// 而不是逐个改写 4 处赋值点（漏一处就是「键盘弹起后下面留一条安全区空白带」）。
+	watch(expanded, (next: boolean): void => {
+		emit('expand-change', next)
+	})
 	const draft: Ref<string> = ref<string>('')
 	/** 待发送附件（v1.1 内联 base64）：随下条消息发出后清空 */
 	const pendingAttachments: Ref<PendingAttachment[]> = ref<PendingAttachment[]>([])
@@ -249,6 +291,13 @@
 	})
 	const runSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const modelSheetVisible: Ref<boolean> = ref<boolean>(false)
+	/** 模型弹层实例：二/三级页（模型配置 / 思考强度 / 上下文窗口）要先逐级回退，
+	 *  返回键直接关整个弹层会让用户「点错想退一步」时连一级清单一起丢掉 */
+	type ModelSheetExposed = { handleBack: () => boolean }
+	const modelSheetRef = ref<ModelSheetExposed | null>(null)
+	/** 加号弹层实例：技能 / 连接器 / 电脑控制二级页先逐级回退，同上 */
+	type PlusSheetExposed = { handleBack: () => boolean }
+	const plusSheetRef = ref<PlusSheetExposed | null>(null)
 	const plusSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const artifactSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const bgTaskSheetVisible: Ref<boolean> = ref<boolean>(false)
@@ -257,6 +306,12 @@
 	const scrollTop: Ref<number> = ref<number>(0)
 	const initialScrollBottom: Ref<boolean> = ref<boolean>(false)
 	const bottomAnchorId: Ref<string> = ref<string>('msg-anchor-a')
+	/** ask 卡输入框的键盘占位高度（px）：卡片输入框关掉系统整页顶起后由本组件垫在列表尾部。
+	 *  状态必须先于 watch(activeId) 声明——该 watch 会清它（切会话不带占位过去）。 */
+	const cardKbd: Ref<number> = ref<number>(0)
+	const cardKbdStyle: ComputedRef<string> = computed<string>((): string => {
+		return 'height:' + cardKbd.value.toString() + 'px;'
+	})
 	// list-view 的 scroll-into-view 仅鸿蒙端可靠；其余端靠 scrollTop 限幅震荡滚到底（对齐 uni-ai-x）
 	const scrollIntoViewId: ComputedRef<string> = computed<string>((): string => {
 		// #ifdef APP-HARMONY
@@ -285,6 +340,33 @@
 		const conv = activeConversation.value
 		return conv != null ? conv.messages : []
 	})
+	/* ---- 更早历史按需分页（2026-12-12 按用户消息分段加载）----
+	   hook 侧 earlierMore/earlierLoading 是 Set（经 earlierTick 响应式）；
+	   顶部只在【正在拉这一页】时出一枚转圈，按当前会话算，切会话自动跟随。
+	   【2026-12-13 用户拍板 · 无按钮无文字】不再有胶囊与任何文案：翻到最早、加载失败
+	   都不出提示；翻尽后 earlierMore 已清，到顶不再发请求。失败仍可用「再上滑到顶」重试。 */
+	const earlierMoreVisible: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return activeId.value.length > 0 && earlierHasMore(activeId.value)
+	})
+	const earlierLoadingNow: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		return activeId.value.length > 0 && earlierIsLoading(activeId.value)
+	})
+	function onLoadEarlier(): void {
+		if (activeId.value.length === 0) return
+		// 在途不叠加：hook 侧单飞兜底，这里只是少发一次必被吞的调用
+		if (earlierLoadingNow.value) return
+		loadEarlier(activeId.value)
+	}
+	/** 单次会话加载的补页次数上限：补页只负责「把首屏铺满」，不是「把历史翻完」——
+	 *  每页 8 轮，正常一两页就铺满；封顶 4 次防止病态流（每页只回极少量帧）
+	 *  演变成后台连环翻页，正是分段加载要消灭的渲染风暴。成功/失败共用这一份配额，
+	 *  所以弱网必失败时也最多白发 4 次请求，不会变成用户看不见的无限重试。 */
+	const EARLIER_FILL_MAX_ATTEMPTS: number = 4
+	let earlierFillAttempts: number = 0
+	let earlierFillTimer: number = -1
+	const messageCount: ComputedRef<number> = computed<number>((): number => messages.value.length)
+	// 补页实现（contentShorterThanViewport / tryFillViewport / scheduleFillCheck）读 listScrollTop，
+	// 必须晚于它的声明——见下方 listScrollTop 之后。
 	// 回复中（含思考中）：驱动发送按钮 ⇄ 停止按钮切换，发送入口同步禁用（对齐 uni-ai-x state='processing'）
 	const processing: ComputedRef<boolean> = computed<boolean>((): boolean => {
 		return messages.value.some((msg: ChatMessage): boolean => msg.role === 'ai' && msg.status === 'processing')
@@ -358,6 +440,13 @@
 		listTouching.value = false
 		listInertiaUntil = 0
 		listViewport = 0
+		listScrollTop = 0
+		earlierAutoArmed = true
+		// 补页配额按会话计：上一会话用掉的次数不得让新会话一进来就没得补
+		earlierFillAttempts = 0
+		if (earlierFillTimer !== -1) { clearTimeout(earlierFillTimer); earlierFillTimer = -1 }
+		// ask 卡键盘占位按会话隔离：切走时输入框已随卡片卸载，占位/焦点归属/待执行滚动一并清零
+		resetCardKbd()
 		// 产物清单按会话隔离：切走必须失效，否则上一条会话的产物会冒充当前会话
 		resetArtifacts()
 		// 后台任务弹层同理按会话隔离：切走必须关掉，否则上一会话的任务行冒充当前会话
@@ -394,6 +483,76 @@
 	let listInertiaUntil: number = 0
 	/** 列表视口高（onListScroll 首帧实测）：gap 判定必须扣视口，否则永远误判离底 */
 	let listViewport: number = 0
+	/** 列表当前 scrollTop（onListScroll 实测）：ask 卡键盘抬升要在【当前位置】上叠加差值，
+	 *  不能沿用滚底用的 10 万级 scrollTop 绑定值（那是震荡大数，不是真实位置）。 */
+	let listScrollTop: number = 0
+	/** 到顶自动加载的「武装」位：自动触发一次后撤防，手势把列表带离顶部才重新武装
+	 *  （见 onListScroll 的连环抽干护栏）。切会话时恢复武装。 */
+	let earlierAutoArmed: boolean = true
+
+	/* ---- 首屏不足一屏时的补页（code review P1）----
+	   【为什么必须有】入口按钮已按用户要求删除，翻更早历史只剩「上滑到顶」这一条路；
+	   而首屏 rounds=1 只渲染最新一轮——一轮短对话（一句提问 + 一段回答）根本撑不满一屏，
+	   列表【不可滚动】，scrollTop 恒为 0，「本帧 ≤24 且上一帧 >24」的到顶位移判定永远
+	   命中不了 → 该会话更早的历史被永久锁死，用户既滑不出内容、也没有按钮可点。
+	   这里由「最后一条气泡底边离列表底边还差一大截」判定内容没铺满视口，主动补拉一页，
+	   直到内容铺满或翻尽（翻尽由 earlierMoreVisible 转 false 自然收口）。
+	   【声明顺序】本组函数读 listScrollTop，必须晚于它的声明（UTS 顶层 let 按序初始化）。 */
+
+	/** 内容是否没铺满列表视口。量不到几何一律返回 false（不判、不发请求）：
+	 *  宁可漏判也不凭空多拉一页。 */
+	function contentShorterThanViewport(): boolean {
+		const list: ChatMessage[] = messages.value
+		if (list.length === 0) return false
+		// 已经滚得动就绝不补页：底部留白 item（10px）+ 两个 1px 锚点会让「贴着底」的
+		// 最后一条气泡天然高出列表底边一截，只看几何会把长会话误判成没铺满。
+		if (listScrollTop > 0) return false
+		const listEl = uni.getElementById('app-chat-list')
+		if (listEl == null) return false
+		const listRect = listEl.getBoundingClientRect()
+		if (listRect.height <= 0) return false
+		// 只用 top+height 推算底边，不依赖 DOMRect.bottom（各端字段集不完全一致）
+		const listBottom: number = listRect.top + listRect.height
+		// 逐条往下找最后一个【量得到】的气泡：尾条若被回收/尚未挂载，就以前一条为准
+		for (let i = list.length - 1; i >= 0; i--) {
+			const bub = uni.getElementById('bub-' + list[i].id)
+			if (bub == null) continue
+			const rect = bub.getBoundingClientRect()
+			if (rect.height <= 0) continue
+			// 阈值 24px 明显大于底部留白 12px，不会卡在临界点反复补页
+			return listBottom - (rect.top + rect.height) > 24
+		}
+		return false
+	}
+
+	function tryFillViewport(): void {
+		if (activeId.value.length === 0) return
+		if (!earlierMoreVisible.value || earlierLoadingNow.value) return
+		if (earlierFillAttempts >= EARLIER_FILL_MAX_ATTEMPTS) return
+		if (!contentShorterThanViewport()) return
+		earlierFillAttempts += 1
+		loadEarlier(activeId.value)
+	}
+
+	/** 延后判定：前插/挂载是异步的（WS 往返 + 影子渲染 + list-item 回收），当场量到的
+	 *  仍是旧几何。合并同一批触发，避免每帧各排一个定时器。 */
+	function scheduleFillCheck(delay: number): void {
+		if (earlierFillTimer !== -1) clearTimeout(earlierFillTimer)
+		earlierFillTimer = setTimeout((): void => {
+			earlierFillTimer = -1
+			nextTick((): void => {
+				tryFillViewport()
+			})
+		}, delay)
+	}
+	// 新消息落位（首屏回放完成 / 补页前插完成）后重新判定是否铺满
+	watch(messageCount, (): void => {
+		scheduleFillCheck(120)
+	})
+	// 补页在途结束（成功前插 / 失败 / 翻尽）后再判一次：失败时同样消耗配额，不会无限重试
+	watch(earlierLoadingNow, (now: boolean, before: boolean): void => {
+		if (before && !now) scheduleFillCheck(120)
+	})
 
 	function measureListViewport(): void {
 		if (listViewport > 0) return
@@ -412,6 +571,27 @@
 
 	function onListScroll(e: UniScrollEvent): void {
 		measureListViewport()
+		const prevScrollTop: number = listScrollTop
+		listScrollTop = e.detail.scrollTop
+		// 【到顶按需加载更早历史 · code review 修复】
+		// 旧实现要求「手势期间（手指按着 或 松手 300ms 惯性窗内）」才触发，于是
+		// 【快速甩动 fling 到顶】永远不加载——一次 fling 到顶通常耗时 0.5~2s，
+		// 到顶那一帧早已超出 300ms 窗，用户看到的是「滑到顶什么也没发生」。
+		// 现在改用【真实位移】判定：本帧 scrollTop ≤24 且上一帧 >24，才算「滚到了顶」。
+		// scroll-anchoring 下内容长高也会派发 scroll，但那种帧 scrollTop 只会跳大、
+		// 不会从 >24 降到 ≤24，天然不误触发，无需再依赖手势门禁。
+		// 【连环抽干护栏】自动触发一次后必须先「离顶再回来」才重新武装：页面前插后
+		// scroll-anchoring 把视口钉在原处（scrollTop 仍在 0 附近），惯性未停时后续
+		// scroll 事件会继续命中「到顶」——旧实现会一页接一页把整段历史连环拉完，
+		// 正是「分段加载」要消灭的渲染风暴。现在自动触发后撤防，只有把列表带离顶部
+		// （>120px）才重新武装。入口胶囊已按用户要求删除，不再有手动再拉一页的路径；
+		// 「内容没铺满视口」另由 tryFillViewport 补页（列表不可滚动时到顶判定永远不命中）。
+		const arrivedAtTop: boolean = listScrollTop <= 24 && prevScrollTop > 24
+		if (listScrollTop > 120) earlierAutoArmed = true
+		if (arrivedAtTop && earlierAutoArmed && earlierMoreVisible.value && !earlierLoadingNow.value) {
+			earlierAutoArmed = false
+			onLoadEarlier()
+		}
 		const gap: number = listGapOf(e)
 		// 贴底（≤48px，与 lower-threshold 同值）：恢复跟随（含程序滚底自身触发的事件）
 		if (gap >= 0 && gap <= 48) {
@@ -432,6 +612,15 @@
 	/** 滚动结束（惯性停稳）：停在底部附近也恢复跟随，滑回底部后新帧继续跟 */
 	function onListScrollEnd(e: UniScrollEvent): void {
 		measureListViewport()
+		const prevScrollTop: number = listScrollTop
+		listScrollTop = e.detail.scrollTop
+		// 惯性停稳时正好停在顶部（fling 到顶的最后一帧可能已在 onListScroll 里
+		// 判过，这里兜底一次）：位移判定与 onListScroll 同口径，撤防门禁同样生效。
+		const arrivedAtTop: boolean = listScrollTop <= 24 && prevScrollTop > 24
+		if (arrivedAtTop && earlierAutoArmed && earlierMoreVisible.value && !earlierLoadingNow.value) {
+			earlierAutoArmed = false
+			onLoadEarlier()
+		}
 		const gap: number = listGapOf(e)
 		if (gap >= 0 && gap <= 48) listPinned.value = true
 	}
@@ -448,8 +637,25 @@
 		listInertiaUntil = Date.now() + 300
 	}
 
-	/** 跟随判定：贴底 + 非手势期（含惯性保护窗）才允许程序滚底 */
+	/* 【声明顺序】这两个状态必须早于 listMayFollow 声明：UTS 把 script 顶层 let 编成按序初始化的
+	   val，被【早于声明的函数】读到就是未初始化访问。键盘接管逻辑本身在下方 onInteractKeyboard 附近。 */
+	let cardInputFocused: boolean = false
+	let cardRawKbd: number = 0
+	let cardFocusInputId: string = ''
+	let cardFocusWindowHeight: number = -1
+	// 键盘弹出动画期间会连发多帧高度：逐帧滚动等于自己制造抖动，
+	// 统一延后到「最后一帧 + 120ms」再动（80ms 短于部分机型的帧间隔，会在动画中途多滚一次）
+	let cardScrollTimer: number = -1
+	/** 抬升后输入框底边与键盘顶的余量（px） */
+	const CARD_INPUT_GAP = 12
+
+	/** 跟随判定：贴底 + 非手势期（含惯性保护窗）才允许程序滚底。
+	 *  【code review】ask 卡键盘【已弹起】期间一律不跟随：键盘抬升刚把输入框摆到键盘上方，
+	 *  这时流式尾条/迟到帧再触发一次「滚到底」就把输入框拽回键盘背后——正是闪屏的另一半。
+	 *  只在键盘真的弹着（cardRawKbd > 0）时拦：键盘收起后门禁立刻恢复，
+	 *  绝不会因为聚焦标志意外滞留而永久关掉自动跟随。 */
 	function listMayFollow(): boolean {
+		if (cardInputFocused && cardRawKbd > 0) return false
 		return listPinned.value && !listTouching.value && Date.now() >= listInertiaUntil
 	}
 
@@ -473,6 +679,8 @@
 
 	onUnmounted((): void => {
 		if (scrollFixTimer !== -1) clearTimeout(scrollFixTimer)
+		if (cardScrollTimer !== -1) clearTimeout(cardScrollTimer)
+		if (earlierFillTimer !== -1) clearTimeout(earlierFillTimer)
 	})
 
 	/** 返回键拦截：聊天态内嵌弹层（重命名 > 长按菜单 > 后台任务 > 产物 > 加号 > 模型 > 运行环境）先消化，
@@ -496,10 +704,16 @@
 			return true
 		}
 		if (plusSheetVisible.value) {
+			// 技能 / 连接器 / 电脑控制二级页先逐级回退；只有已在一级才收起整个弹层
+			const plus = plusSheetRef.value
+			if (plus != null && plus.handleBack()) return true
 			plusSheetVisible.value = false
 			return true
 		}
 		if (modelSheetVisible.value) {
+			// 二/三级页先逐级回退；只有已在一级清单才真正收起弹层
+			const sheet = modelSheetRef.value
+			if (sheet != null && sheet.handleBack()) return true
 			modelSheetVisible.value = false
 			return true
 		}
@@ -654,14 +868,142 @@
 		setQuestionAnswer(conv.id, actionId, index, patch)
 	}
 
+	/* ---- ask 卡输入框的键盘位移接管（2026-12-10 用户报障「点 ask 的输入框，页面会闪来闪去」）----
+	   真因：卡片输入框原先用系统 adjust-position（默认 true），键盘弹出时系统【整页平移】去够输入框，
+	   而本页同时有 list-view 的 scroll-anchoring 与程序 scrollTop——两套位移互相抢，输入框在
+	   消息流中部时系统反复「顶起 → 回落 → 再顶起」= 整屏闪烁。
+	   现在与 composer 同口径：卡片关掉系统顶起，这里接管——
+	     · focus：记窗口高度基线（判 resize 机型用）+ 记下【哪个输入框】聚焦；
+	     · height：垫等高占位（视口已被系统压缩的机型不垫，防双抬），并把该输入框抬到键盘正上方；
+	     · blur：占位清零。迟到的非零高度帧一律丢弃（非聚焦态只接受 0）。
+	   【code review P0 · 帧归属】多题卡有多个输入框，从第 1 题直接点第 2 题时，旧输入框的 blur /
+	   高度帧可能晚于新输入框的 focus 到达；不区分归属就会把新焦点刚垫起的占位清掉（输入框被键盘盖住）。
+	   现在每一帧都带输入框 DOM id，非当前焦点输入框的帧一律丢弃。
+	   【声明位置】全部状态与常量集中在上方 listMayFollow 之前声明（滚底门禁要读其中两个），
+	   这里只放函数，不再重复声明。 */
+
+	function resetCardKbd(): void {
+		cardInputFocused = false
+		cardFocusInputId = ''
+		cardFocusWindowHeight = -1
+		cardRawKbd = 0
+		cardKbd.value = 0
+		if (cardScrollTimer !== -1) {
+			clearTimeout(cardScrollTimer)
+			cardScrollTimer = -1
+		}
+	}
+
+	/** 键盘是否已把视口压缩（adjustResize 机型）。压缩了既不能再垫占位（双抬），
+	 *  也不能按「键盘盖住窗口底部」推算可见区（窗口底边已经是键盘顶，再减一次就是多滚一个键盘高）。 */
+	function cardViewportResized(): boolean {
+		if (cardFocusWindowHeight <= 0 || cardRawKbd <= 0) return false
+		const now: number = uni.getWindowInfo().windowHeight
+		// 容差同 composer：缩了至少 max(40, 半个键盘高) 才认定 resize 机型
+		return cardFocusWindowHeight - now > Math.max(40, cardRawKbd / 2)
+	}
+
+	/** 视口已被键盘压缩 → 占位归零（防双抬）；未缩才垫等高空白 */
+	function applyCardKbd(): void {
+		if (!cardInputFocused || cardRawKbd <= 0) {
+			cardKbd.value = 0
+			return
+		}
+		cardKbd.value = cardViewportResized() ? 0 : cardRawKbd
+	}
+
+	/** 把【聚焦的那个输入框】抬到键盘正上方：实测几何，只按差值滚，绝不无条件滚到底。
+	 *  【code review P1】旧实现是「高度帧 + 80ms → 滚到底」：
+	 *    ① 无条件滚到底会把用户正在看的历史拽走，且待答卡后面若还有内容（变更卡/提示行/正文），
+	 *       滚到底输入框照样被键盘盖住——滚了等于没滚；
+	 *    ② 每次都滚 = 与 list-view 的 scroll-anchoring 持续抢位移，闪屏的另一半真因。
+	 *  现在先实测输入框底边与「可见底边」的差值，差值 ≤ 1px 直接不动——多次调用天然幂等，
+	 *  键盘动画期间即使触发两三次也只有第一次真的产生位移。 */
+	function revealCardInput(): void {
+		if (!cardInputFocused || cardFocusInputId.length === 0) return
+		// 手势期间（含惯性保护窗）不下发程序滚动，否则会打断用户正在进行的滑动
+		if (listTouching.value || Date.now() < listInertiaUntil) return
+		const listEl = uni.getElementById('app-chat-list')
+		const inputEl = uni.getElementById(cardFocusInputId)
+		if (listEl == null || inputEl == null) return
+		const listRect = listEl.getBoundingClientRect()
+		const inputRect = inputEl.getBoundingClientRect()
+		if (listRect.height <= 0 || inputRect.height <= 0) return
+		// 只用 top+height 推算底边，不依赖 DOMRect.bottom（各端 DOMRect 字段集不完全一致）
+		const listBottom: number = listRect.top + listRect.height
+		const inputBottom: number = inputRect.top + inputRect.height
+		let visibleBottom: number = listBottom
+		if (cardRawKbd > 0 && !cardViewportResized()) {
+			// 键盘浮在窗口底部：窗口底边往上减键盘高 = 键盘顶
+			visibleBottom = Math.min(visibleBottom, uni.getWindowInfo().windowHeight - cardRawKbd)
+		}
+		const delta: number = inputBottom + CARD_INPUT_GAP - visibleBottom
+		// 幂等靠几何差值：输入框已在键盘上方（delta ≤ 1）就什么都不做，
+		// 键盘动画期间即使触发两三次，也只有第一次真的产生位移
+		if (delta <= 1) return
+		const next: number = listScrollTop + delta
+		// scroll-top 只在【绑定值发生变化】时生效；目标恰好等于当前绑定值时 list-view 不会动
+		// （真实位置可能已被手势改过），用 +1px 强制触发，1px 误差对「输入框露出键盘」无感知
+		scrollTop.value = next === scrollTop.value ? next + 1 : next
+		// 乐观回写：滚动事件不一定立刻回来，基准留着会让下一次重复计算同一个差值
+		listScrollTop = next
+	}
+
+	function scheduleRevealCardInput(): void {
+		if (cardScrollTimer !== -1) clearTimeout(cardScrollTimer)
+		cardScrollTimer = setTimeout((): void => {
+			cardScrollTimer = -1
+			nextTick((): void => {
+				revealCardInput()
+			})
+		}, 120)
+	}
+
+	function onInteractKeyboard(_actionId: string, inputId: string, state: string, height: number): void {
+		if (state === 'focus') {
+			const switching: boolean = cardInputFocused && cardFocusInputId.length > 0 && cardFocusInputId !== inputId
+			cardInputFocused = true
+			cardFocusInputId = inputId
+			// 【code review P1 · 键盘已弹起时不得清零】旧实现在 !switching 分支无条件把
+			// cardRawKbd/cardKbd 清零。键盘已经弹着时获得焦点（从底部 composer 直接点
+			// 消息流中部的 ask 卡输入框，或同一输入框 blur 未派发就再次 focus）键盘高度
+			// 并没有变化，多数平台不会再补发 keyboardheightchange → 既不垫占位也不再抬，
+			// 输入框被键盘盖住且无人再管；cardRawKbd=0 还让 listMayFollow 的门禁同时失效。
+			// 现在只在「确实没有键盘」时复位基线，并且【无论是否 switching】都排一次抬升。
+			if (cardRawKbd <= 0) {
+				cardFocusWindowHeight = uni.getWindowInfo().windowHeight
+				cardKbd.value = 0
+			}
+			scheduleRevealCardInput()
+			// switching 只用于日志语义保留（键盘高度不变时不重置基线，见上）
+			if (switching) return
+			return
+		}
+		// 非当前焦点输入框的帧（迟到的 blur / 旧输入框的高度帧）一律丢弃
+		if (cardFocusInputId.length > 0 && inputId !== cardFocusInputId) return
+		if (state === 'blur') {
+			resetCardKbd()
+			return
+		}
+		// height 帧：非聚焦态只接受 0（迟到的非零帧会让占位滞留）
+		if (!cardInputFocused && height > 0) return
+		// 键盘收起（height 归 0）时刷新「无键盘」窗口高基线：focus 时刻可能取到已被
+		// 系统压缩过的高度（adjustResize 机型），拿它当基线会误判成「未压缩」→ 双抬。
+		if (height <= 0) cardFocusWindowHeight = uni.getWindowInfo().windowHeight
+		cardRawKbd = height
+		applyCardKbd()
+		if (height > 0) scheduleRevealCardInput()
+	}
+
 	/** 权限/技能/连接器：选中即生效，选择态由行内高亮/勾选体现，不弹「已切换」toast（失败提示保留） */
 	function onUpdatePermission(name: string): void {
 		env.setPermission(name)
 	}
 
-	/** 选中即生效，不关闭弹层；与首页同口径 */
-	function onChangeModel(nextModel: string, nextThink: string, nextContext: string): void {
-		env.setModelConfig(nextModel, nextThink, nextContext)
+	/** 选中即生效，不关闭弹层；与首页同口径。
+	 *  kind 指明用户点的是哪一项——只有被点中的那项才算显式选择 */
+	function onChangeModel(nextModel: string, nextThink: string, nextContext: string, kind: ModelPickKind): void {
+		env.setModelConfig(nextModel, nextThink, nextContext, kind)
 	}
 
 	/** 重试：失败态点「重试」强制重拉（force=true 绕过复用门禁） */
@@ -717,10 +1059,11 @@
 		// 底部输入盒被顶出可视范围——三轮报障「停止按钮被遮挡」的布局根因之一）
 		min-height: 0;
 		flex-direction: column;
-		// 状态栏高度由页面根节点 .home 统一让出，组件内不再重复加。
-		// 底部安全区同理：根节点 .home 已有 padding-bottom: env(safe-area-inset-bottom)，
-		// 这里再加一层 = 双重安全区（真机截图输入框下方空白≈输入框底距 26px + 2×安全区），
-		// 与首页态（无 app-chat）的输入框底距不一致。安全区只在根节点让一次
+		// 状态栏高度由页面根节点统一让出，组件内不再重复加。
+		// 【codereview P0 · 2026-12-14】底部安全区同样不再由本组件让出：安全区必须落在
+		// 底栏导航【之后】（底栏在 .home 里位于 app-chat 之后），在 app-chat 里让 = 落在
+		// 输入区与底栏之间，底栏仍被 Home Indicator 压住。让渡责任收归 .home 根节点，
+		// 本组件只把展开态上抛（@expand-change）供宿主判断键盘是否弹着。
 		background-color: var(--color-bg);
 
 		&__head {
@@ -829,6 +1172,43 @@
 			font-size: 12px;
 			text-align: center;
 			color: var(--color-text-tertiary);
+		}
+
+		/* 顶部加载动画（2026-12-13 用户拍板：无按钮、无文字，只有拉这一页时转圈）：
+		   列表首行居中的转圈，加载完即折叠成 0 高；翻到最早 / 加载失败都不出任何提示。
+		   【code review P1】外层 item 节点常驻（不做 v-if 增删），不在加载时用 --hidden
+		   折叠成 0 高：v-if 增删首项会让 scroll-anchoring 失去锚点、画面上窜。 */
+		&__earlier {
+			flex-direction: row;
+			align-items: center;
+			justify-content: center;
+			height: 44px;
+		}
+
+		&__earlier--hidden {
+			height: 0;
+			overflow: hidden;
+		}
+
+		/* 加载中转圈：纯 CSS 双色环 + rotate（与侧栏执行中转圈同款写法；
+		   vapor/UCSS 无伪元素，环体与转轴都落在真实 view 上） */
+		&__earlier-spin {
+			width: 16px;
+			height: 16px;
+			border-radius: 8px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+			animation-name: chat-earlier-spin;
+			animation-duration: 0.8s;
+			animation-iteration-count: infinite;
+			animation-timing-function: linear;
+		}
+
+		@keyframes chat-earlier-spin {
+			from { transform: rotate(0deg); }
+			to { transform: rotate(360deg); }
 		}
 
 		/* 历史加载骨架：行节奏对齐真实消息（AI 左 + 身份头 / 用户右气泡），落位零位移。

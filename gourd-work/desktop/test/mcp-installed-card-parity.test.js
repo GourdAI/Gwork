@@ -43,7 +43,7 @@ function fnSrc(name) {
 }
 
 /** 最小 jQuery / i18n 桩，真跑 renderMcpList 并收集产出 HTML。 */
-function runRender(list, { apiUrl } = {}) {
+function runRender(list, { apiUrl, cli } = {}) {
     let html = null;
     const reported = [];
     const sandbox = {
@@ -57,6 +57,8 @@ function runRender(list, { apiUrl } = {}) {
         $mcpServerList: { html: h => { html = h; } },
     };
     sandbox.window._skillsReportMcpCount = n => reported.push(n);
+    // 模块级 var cliCachedList：不给就走 typeof 守卫的「无 CLI」分支（老内核口径）。
+    if (cli) sandbox.cliCachedList = cli;
     if (apiUrl) sandbox.window.__gworkApiUrl = apiUrl;
     vm.createContext(sandbox);
     vm.runInContext(
@@ -238,4 +240,45 @@ test('⑨ 乐观翻转必须同步整卡置灰态；删除确认用展示名', (
     assert.match(fnSrc('mcpConfirmRemoveServer'), /var label = shownName \|\| name;/);
     assert.match(fnSrc('mcpConfirmRemoveServer'), /mcpRemoveServer\(name\);/,
         '请求体仍传真实目录名，展示名只进文案');
+});
+
+/* ── 2026-12-12 用户报障：连接器装了，已安装页却没有启禁用 ───────────────────
+   真因：CLI 卡被刻意做成「只读 + 断开」，唯一操作是断开（删凭据），想临时停用
+   某家连接器只能断开，再打开还得重扫码。现在补启停开关，停用**保留授权与凭据**。 */
+const CLI_ON = {
+    id: 'featured:wecom', kind: 'cli', name: 'WeCom', chinese_name: '企业微信',
+    description: '连接企业微信…', logo_url: 'img/connectors/wecom.png',
+    phase: 'done', installed: true, authorized: true, enabled: true,
+};
+const CLI_OFF = Object.assign({}, CLI_ON, { enabled: false });
+const CLI_NO_ENABLED_FIELD = (() => { const c = Object.assign({}, CLI_ON); delete c.enabled; return c; })();
+
+test('⑩ CLI 卡必须有启停开关，且停用不得撤下技能/授权（断开≠停用）', () => {
+    const { html, reported } = runRender([], { cli: [CLI_ON, CLI_OFF] });
+    assert.match(html, /class="skill-toggle mcp-cli-toggle on" data-cli-id="featured:wecom" data-enabled="1"/,
+        '启用态 CLI 卡必须带开关（on）');
+    assert.match(html, /class="skill-toggle mcp-cli-toggle" data-cli-id="featured:wecom" data-enabled="0"/,
+        '停用态开关不得带 on');
+    assert.ok(!/class="skill-toggle mcp-toggle[^"]*"[^>]*data-cli-id/.test(html),
+        'CLI 开关不得复用 .mcp-toggle：那个委托打 /mcp/servers/toggle，CLI 不在 settings.json');
+    assert.match(html, /mcp-cli-disconnect-btn/, '断开入口必须保留');
+    assert.match(html, /class="skill-card skill-card-installed mcp-cli-installed-card skill-card-disabled"/,
+        '停用态整卡必须 skill-card-disabled');
+    assert.deepEqual(reported, [2], '已安装计数必须含 CLI');
+});
+
+test('⑪ 老内核没有 enabled 字段时开关默认落在「开」（不得把已连好的显示成停用）', () => {
+    const { html } = runRender([], { cli: [CLI_NO_ENABLED_FIELD] });
+    assert.match(html, /mcp-cli-toggle on"[^>]*data-enabled="1"/, 'enabled 缺省必须视为启用');
+    assert.ok(!html.includes('mcp-cli-installed-card skill-card-disabled'), '缺省态不得置灰');
+});
+
+test('⑫ CLI 开关委托与回滚：独立类名 + 失败必须解锁回滚', () => {
+    assert.match(settingsMcpJs, /\.on\('click', '\.mcp-cli-toggle'/);
+    assert.match(fnSrc('cliToggleServer'), /'\/web\/settings\/mcp\/cli\/toggle'/);
+    assert.match(fnSrc('cliToggleServer'), /id: cid, enabled: enabled/);
+    const fn = fnSrc('cliToggleServer');
+    assert.match(fn, /prop\('disabled', false\)\.toggleClass\('on', !enabled\)/, '必须解锁并回滚');
+    assert.match(fn, /syncCliCardDisabled\(\$btn, !enabled\)/, '整卡置灰态必须一并回滚');
+    assert.match(fnSrc('syncCliCardDisabled'), /closest\('\.mcp-cli-installed-card'\)/);
 });

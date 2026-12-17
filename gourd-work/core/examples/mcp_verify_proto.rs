@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gourd_work_core::config::{ModelConfig, PermissionSettings, Settings};
+use gourd_work_core::config::{ModelConfig, Settings};
 use gourd_work_core::mcp::{McpManager, McpServerConfig, PROTOCOL_VERSION};
 use gourd_work_core::tools::registry::{ToolContext, ToolRegistry};
 use serde_json::json;
@@ -39,7 +39,6 @@ async fn main() {
     let url = std::env::args().nth(1).expect("usage: mcp_verify_proto <url>");
     let mcp = Arc::new(McpManager::new());
     let reg = Arc::new(ToolRegistry::default_registry().with_mcp(mcp.clone()));
-    let perm = PermissionSettings::default();
 
     check("#7 declared version is the stateful one", PROTOCOL_VERSION == "2025-11-25",
         format!("PROTOCOL_VERSION={}", PROTOCOL_VERSION));

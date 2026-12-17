@@ -1636,7 +1636,6 @@
             window.exitCodeMode();
         }
         if (typeof window.closeAutomation === 'function') window.closeAutomation();
-        if (typeof window.closeChannel === 'function') window.closeChannel();
         if (typeof window.closeModelSettings === 'function') window.closeModelSettings();
         if (typeof window.closeMemoryView === 'function') window.closeMemoryView();
         if (typeof window.closeUsage === 'function') window.closeUsage();

@@ -41,15 +41,14 @@
 <script setup lang="ts">
 	import { computed, ref } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
-	import { onResize, onShow } from '@dcloudio/uni-app'
+	import { onBackPress, onResize, onShow } from '@dcloudio/uni-app'
 	import { i18n } from '@/locale/i18n.ts'
 	import { useTheme } from '@/hooks/useTheme'
-	import { refreshViewport, formColumn } from '@/hooks/useViewport'
+	import { refreshViewport, formColumn, switchTabPage } from '@/hooks/useViewport'
 	import { useUser, refreshUserFromAccount } from '@/hooks/useUser'
 	import { errorToMessage } from '@/utils/tools.ts'
 	import AppInputDialog from '@/components/app-input-dialog/app-input-dialog.uvue'
 
-	const MINE_PAGE: string = '/pages/mine/index'
 	const REBIND_PAGE: string = '/pages/rebind-email/index'
 
 	const { themeClass } = useTheme()
@@ -72,12 +71,19 @@
 		return i18n.global.t(key)
 	}
 
+	// 「我的」改为底栏 reLaunch 进入（栈里只有本页），navigateBack 必失败，
+	// 返回统一回「我的」tab；重命名弹层打开时返回键先关弹层
+	onBackPress((): boolean => {
+		if (renameVisible.value) {
+			renameVisible.value = false
+			return true
+		}
+		switchTabPage('mine')
+		return true
+	})
+
 	function onBack(): void {
-		uni.navigateBack({
-			fail: () => {
-				uni.reLaunch({ url: MINE_PAGE })
-			}
-		})
+		switchTabPage('mine')
 	}
 
 	function goRebind(): void {

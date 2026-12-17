@@ -1,0 +1,1058 @@
+<template>
+	<view class="dconn" :class="themeClass">
+		<!-- 导航：返回 / 标题 / 搜索 -->
+		<view class="dconn__nav">
+			<view class="dconn__nav-btn" @click="onBack">
+				<rice-icon name="left" size="20px" color="var(--color-text)"></rice-icon>
+			</view>
+			<text class="dconn__nav-title">{{ mineOpen ? t('discover.myConnectors') : t('discover.connectors') }}</text>
+			<view v-if="!mineOpen" class="dconn__nav-btn" @click="onToggleSearch">
+				<rice-icon name="search" size="19px" color="var(--color-text)"></rice-icon>
+			</view>
+		</view>
+
+		<view v-if="searchOpen && !mineOpen" class="dconn__search">
+			<rice-icon name="search" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+			<input class="dconn__search-input" v-model="query" :placeholder="t('discover.searchConnectorPlaceholder')"
+				:placeholder-style="placeholderStyle" :adjust-position="false" @confirm="onSearch" />
+			<text v-if="query.length > 0" class="dconn__search-clear" @click="onClearQuery">{{ t('discover.clear') }}</text>
+		</view>
+
+		<!-- 我的连接器（已安装 MCP + CLI 套件）：整卡可点，进入管理 -->
+		<view v-if="!mineOpen" class="dconn__mine" @click="onOpenMine">
+			<view class="dconn__mine-add">
+				<rice-icon name="plus" size="20px" color="var(--color-text)"></rice-icon>
+			</view>
+			<view class="dconn__mine-texts">
+				<text class="dconn__mine-title">{{ t('discover.myConnectors') }}</text>
+				<text class="dconn__mine-desc">{{ t('discover.myConnectorsDesc', { n: myConnectorCount.toString() }) }}</text>
+			</view>
+			<rice-icon name="right" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+		</view>
+
+		<!-- 渠道源切换（对齐桌面端连接器二级导航：精选 / ModelScope / 腾讯云 / Smithery）
+		     【用户报障「不同渠道商切换的怎么没了」】旧版 SOURCE 是模块级硬编码常量 'featured'，
+		     fetchConnectorMarket / fetchConnectorCategories 全部写死它 —— 源根本不是状态，
+		     全页没有任何切换入口。源 id 必须落在内核 normalize_source 白名单内，
+		     未知值内核会静默回落到 modelscope（拼错只会「点了腾讯云却看到魔搭」）。 -->
+		<!-- 【用户报障「分类无法左右滑动」】横向 scroll-view 的可滚动范围 = 子内容宽度 − 视窗宽度。
+		     scroll-view 自身 flex-direction 默认 column，旧版把胶囊包在 __srcs-row / __cats-row
+		     wrapper 里 —— wrapper 被拉成「恰好等于视窗宽」→ scrollWidth == clientWidth →
+		     可滚动范围 0，溢出视窗的分类（右端被裁掉的那些）怎么划都出不来。
+		     官方示例形态：scroll-view 自己 flex-direction: row + 子项直接挂载，
+		     子项 flex-shrink: 0、宽度由内容撑开。左右 16px 内边距改由首尾占位块（__row-pad）给；
+		     末枚胶囊自带 margin-right: 8px，故尾部占位只给 8px（__row-pad--end），
+		     8 + 8 才等于左侧 16px，否则右端会多空 8px。 -->
+		<scroll-view v-if="!mineOpen" class="dconn__srcs" direction="horizontal" :show-scrollbar="false">
+			<view class="dconn__row-pad"></view>
+			<view v-for="src in sources" :key="'s-' + src.id" class="dconn__src"
+				:class="source == src.id ? 'dconn__src--on' : ''" @click="onSource(src.id)">
+				<text class="dconn__src-text" :class="source == src.id ? 'dconn__src-text--on' : ''">{{ t(src.labelKey) }}</text>
+			</view>
+			<view class="dconn__row-pad dconn__row-pad--end"></view>
+		</scroll-view>
+		<scroll-view v-if="categoryTabs.length > 0 && !mineOpen" class="dconn__cats" direction="horizontal" :show-scrollbar="false">
+			<view class="dconn__row-pad"></view>
+			<view v-for="cat in categoryTabs" :key="'c-' + cat.key" class="dconn__cat"
+				:class="category == cat.key ? 'dconn__cat--on' : ''" @click="onCategory(cat.key)">
+				<text class="dconn__cat-text" :class="category == cat.key ? 'dconn__cat-text--on' : ''">{{ cat.label }}</text>
+			</view>
+			<view class="dconn__row-pad dconn__row-pad--end"></view>
+		</scroll-view>
+
+		<view v-if="errorMsg.length > 0" class="dconn__error">
+			<text class="dconn__error-text">{{ errorMsg }}</text>
+			<text class="dconn__error-retry" @click="onRetry">{{ t('discover.retry') }}</text>
+		</view>
+
+		<scroll-view class="dconn__scroll" direction="vertical" :show-scrollbar="false" @scrolltolower="onLoadMore">
+			<view class="dconn__content" :style="colStyle">
+				<!-- 我的连接器管理 -->
+				<block v-if="mineOpen">
+					<view v-if="installed.length == 0 && cliList.length == 0 && !loading" class="dconn__empty">
+						<text class="dconn__empty-text">{{ t('discover.noConnectors') }}</text>
+					</view>
+
+					<!-- CLI 套件（企微/钉钉/飞书）：授权只能在桌面端扫码，这里只给状态 + 启停 -->
+					<view v-for="cli in cliList" :key="'cli-' + cli.id" class="dconn__card" @click="onOpenCli(cli)">
+						<view class="dconn__card-icon">
+							<text class="dconn__card-letter">{{ firstLetter(cli.name) }}</text>
+						</view>
+						<view class="dconn__card-texts">
+							<text class="dconn__card-name" max-lines="1">{{ cli.name }}</text>
+							<text class="dconn__card-desc" max-lines="2">{{ cli.description }}</text>
+							<view class="dconn__card-tags">
+								<text class="dconn__card-tag">{{ cliStateText(cli) }}</text>
+							</view>
+						</view>
+						<view class="dconn__card-side">
+							<rice-switch v-if="cli.installed && cli.authorized" :model-value="cli.enabled"
+								:disabled="busyKey == 'ct-' + cli.id" width="44px" active-color="var(--color-primary)"
+								@change="onToggleCli(cli)"></rice-switch>
+						</view>
+					</view>
+
+					<!-- 已安装 MCP -->
+					<view v-for="conn in installed" :key="'m-' + conn.name" class="dconn__card" @click="onOpenInstalled(conn)">
+						<view class="dconn__card-icon">
+							<rice-image v-if="conn.iconUrl.length > 0" :src="conn.iconUrl" width="44px" height="44px"
+								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
+							<text v-else class="dconn__card-letter">{{ firstLetter(conn.displayName) }}</text>
+						</view>
+						<view class="dconn__card-texts">
+							<text class="dconn__card-name" max-lines="1">{{ conn.displayName }}</text>
+							<text class="dconn__card-desc" max-lines="2">{{ conn.description }}</text>
+						</view>
+						<view class="dconn__card-side">
+							<rice-switch :model-value="conn.enabled" :disabled="busyKey == 't-' + conn.name" width="44px"
+								active-color="var(--color-primary)" @change="onToggle(conn)"></rice-switch>
+							<text class="dconn__card-remove" @click.stop="onRemove(conn)">{{ t('discover.remove') }}</text>
+						</view>
+					</view>
+				</block>
+
+				<!-- 市场推荐列表 -->
+				<block v-else>
+					<view v-if="market.length == 0 && !loading" class="dconn__empty">
+						<text class="dconn__empty-text">{{ t('discover.emptyMarket') }}</text>
+					</view>
+					<view v-for="item in market" :key="item.id" class="dconn__card" @click="onOpenMarket(item)">
+						<view class="dconn__card-icon">
+							<rice-image v-if="item.logoUrl.length > 0" :src="item.logoUrl" width="44px" height="44px"
+								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
+							<text v-else class="dconn__card-letter">{{ firstLetter(displayName(item)) }}</text>
+						</view>
+						<view class="dconn__card-texts">
+							<text class="dconn__card-name" max-lines="1">{{ displayName(item) }}</text>
+							<!-- 【用户报障「太丑」】行数封顶必须走 text 的 max-lines 组件属性：
+							     旧版把 `max-lines: 2` 写进 CSS，项目自己的注释（app-composer.uvue:40）
+							     早已写明「max-lines 是蒸汽模式 text 的组件属性，UCSS 下不生效」——
+							     于是描述全文展开，卡片被撑成一屏只放得下两张的巨高形态。 -->
+							<text class="dconn__card-desc" max-lines="2">{{ item.description }}</text>
+							<!-- 形态徽标：内核给的 kind 必须画出来（桌面端 2026-12-07 用户明令
+							     「连接器不仅仅是 MCP」）。缺 kind 一律按 MCP 渲染，不留空。 -->
+							<view class="dconn__card-badges">
+								<text class="dconn__card-badge" :class="isCli(item.kind) ? 'dconn__card-badge--cli' : 'dconn__card-badge--mcp'">
+									{{ isCli(item.kind) ? t('discover.kindCli') : t('discover.kindMcp') }}
+								</text>
+								<text v-if="item.authKind == 'oauth'" class="dconn__card-badge dconn__card-badge--oauth">{{ t('discover.oauthBadge') }}</text>
+								<text v-else-if="item.authKind == 'token'" class="dconn__card-badge dconn__card-badge--token">{{ t('discover.tokenBadge') }}</text>
+							</view>
+						</view>
+						<view class="dconn__card-side">
+							<!-- CLI 形态（企微/钉钉/飞书）：授权只能在桌面端扫码，移动端不给「+」
+							     点了必然被内核 is_cli_id 拦回报错；已授权则显示已安装徽标 -->
+							<view v-if="isCli(item.kind)" class="dconn__card-installed">
+								<text class="dconn__card-installed-text">{{ isInstalled(item.id) ? t('discover.installedBadge') : t('discover.cliNeedDesktop') }}</text>
+							</view>
+							<view v-else-if="isInstalled(item.id)" class="dconn__card-installed">
+								<text class="dconn__card-installed-text">{{ t('discover.installedBadge') }}</text>
+							</view>
+							<view v-else class="dconn__card-add" :class="busyKey == 'i-' + item.id ? 'dconn__card-add--busy' : ''"
+								@click.stop="onInstall(item)">
+								<rice-icon name="plus" size="18px" color="var(--color-text)"></rice-icon>
+							</view>
+						</view>
+					</view>
+					<view v-if="loading" class="dconn__loading">
+						<view class="dconn__loading-spin"></view>
+					</view>
+					<view v-if="!loading && market.length > 0 && noMore" class="dconn__no-more">
+						<text class="dconn__no-more-text">{{ t('discover.noMore') }}</text>
+					</view>
+				</block>
+				<view class="dconn__bottom-space"></view>
+			</view>
+		</scroll-view>
+
+		<app-connector-detail-sheet :visible="cdetVisible" :market-id="cdetMarketId" :server-name="cdetServerName"
+			:fallback-name="cdetName" :fallback-desc="cdetDesc" :fallback-logo="cdetLogo" :kind="cdetKind"
+			:auth-kind="cdetAuthKind" :busy="cdetBusy" :install-error="cdetInstallError"
+			@close="onCloseCdet" @install="onCdetInstall"></app-connector-detail-sheet>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { computed, ref } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { onBackPress, onLoad, onResize } from '@dcloudio/uni-app'
+	import { i18n } from '@/locale/i18n.ts'
+	import { useTheme } from '@/hooks/useTheme'
+	import { refreshViewport, formColumn } from '@/hooks/useViewport'
+	import { useDevices } from '@/hooks/useDevices.ts'
+	import { errorToMessage } from '@/utils/tools.ts'
+	import {
+		fetchInstalledConnectors, fetchConnectorMarket, fetchConnectorCategories, fetchCliConnectors,
+		installConnector, toggleInstalledConnector, removeInstalledConnector, toggleCliConnector,
+		CONNECTOR_SOURCES
+	} from '@/utils/gwork-discover.ts'
+	import AppConnectorDetailSheet from '@/components/app-connector-detail-sheet/app-connector-detail-sheet.uvue'
+	import type { InstalledConnector, MarketConnector, MarketCategory, CliConnector, ConnectorSource, ConnectorPage } from '@/utils/gwork-discover.ts'
+
+	const { themeClass } = useTheme()
+
+	const devices = useDevices()
+
+	const PAGE_SIZE: number = 20
+	/**
+	 * 渠道源（响应式状态，不是常量）。
+	 *
+	 * 【用户报障「不同渠道商切换的怎么没了」】旧实现是模块级常量 `SOURCE='featured'`，
+	 * fetchConnectorMarket / fetchConnectorCategories 全部写死它 —— 源根本不是状态，
+	 * 全页没有任何切换入口。默认仍取「精选」：它是内核编译期静态表，不请求任何上游、
+	 * 离线可用；三个目录源（魔搭/腾讯云/Smithery）走上游，需要外网。
+	 *
+	 * 源 id 必须落在内核 `mcp_market_api::normalize_source` 白名单内：未知值内核会
+	 * **静默**回落到 modelscope（拼错只会「点了腾讯云却看到魔搭」，不报错）。
+	 */
+	const sources: ConnectorSource[] = CONNECTOR_SOURCES
+	const source: Ref<string> = ref<string>(CONNECTOR_SOURCES[0].id)
+
+	type CatTab = { key: string; label: string }
+
+	const installed: Ref<InstalledConnector[]> = ref<InstalledConnector[]>([])
+	const cliList: Ref<CliConnector[]> = ref<CliConnector[]>([])
+	const market: Ref<MarketConnector[]> = ref<MarketConnector[]>([])
+	const categories: Ref<MarketCategory[]> = ref<MarketCategory[]>([])
+	const category: Ref<string> = ref<string>('')
+	const page: Ref<number> = ref<number>(1)
+	const noMore: Ref<boolean> = ref<boolean>(false)
+	const query: Ref<string> = ref<string>('')
+	const searchOpen: Ref<boolean> = ref<boolean>(false)
+	const mineOpen: Ref<boolean> = ref<boolean>(false)
+	const loading: Ref<boolean> = ref<boolean>(false)
+	const busyKey: Ref<string> = ref<string>('')
+	/**
+	 * 错误分两槽，【code review 修复】不能再共用一个：
+	 * 旧实现只有 `errorMsg`，而 `loadMarket` 进函数就无条件 `errorMsg = ''`。
+	 * bootstrap 里四路并发时，任一失败刚写进 errorMsg，就会被另一路 loadMarket
+	 * 的清空动作抹掉 —— 用户看到的是「转圈结束、列表空、没有任何报错」。
+	 */
+	const pageError: Ref<string> = ref<string>('')
+	const marketError: Ref<string> = ref<string>('')
+	/** 展示口径：市场列表错误优先（它离列表最近，用户刚点的就是它） */
+	const errorMsg: ComputedRef<string> = computed<string>((): string =>
+		marketError.value.length > 0 ? marketError.value : pageError.value)
+	let loadedOnce: boolean = false
+	/** 市场请求代次：丢弃乱序到达的旧响应（见 loadMarket） */
+	let marketGeneration: number = 0
+
+	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);')
+	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))
+
+	/**
+	 * 「我的连接器」计数。
+	 *
+	 * 【code review 修复 P1】旧实现是 `installed.length + cliList.length`：
+	 * `cli/list` 返回的是**内核编译期全表**（企微/钉钉/飞书三条），与装没装、
+	 * 授没授权无关 —— 也就是说一台从没连过任何 CLI 的机器，入口卡也写着
+	 * 「已安装的连接器 · 3 个」，点进去却全是「未安装 · 请在桌面端连接」。
+	 * 计数口径必须与卡片实际可用态一致：只算**已授权**的 CLI 套件。
+	 */
+	const myConnectorCount: ComputedRef<number> = computed<number>((): number => {
+		let n: number = installed.value.length
+		for (let i = 0; i < cliList.value.length; i++) {
+			if (cliList.value[i].installed && cliList.value[i].authorized) n += 1
+		}
+		return n
+	})
+
+	/** 分类条：精选源的第一项本身就是 `key:""`（全部），不额外补「全部」项 */
+	const categoryTabs: ComputedRef<CatTab[]> = computed<CatTab[]>((): CatTab[] => {
+		const tabs: CatTab[] = []
+		for (let i = 0; i < categories.value.length; i++) {
+			const c: MarketCategory = categories.value[i]
+			const label: string = c.nameZh.length > 0 ? c.nameZh : c.name
+			if (label.length === 0) continue
+			tabs.push({ key: c.key, label: label })
+		}
+		return tabs
+	})
+
+	onResize((_e: OnResizeOptions): void => { refreshViewport() })
+	onLoad((): void => {
+		refreshViewport()
+		void bootstrap()
+	})
+
+	/* ---------------- 详情 + 授权配置弹层 ----------------
+	   【为什么需要】市场卡片只有两行简介，装之前看不到连接器介绍/官方 readme；
+	   更要紧的是移动端此前**没有任何授权入口** —— token 型连接器填不了接口令牌，
+	   oauth 型点不了登录授权，用户只能跑去电脑端配置（用户报障）。
+	   弹层的授权区只在「已安装」时出现（授权状态是按落盘名 name 查的）。 ---------------- */
+	const cdetVisible: Ref<boolean> = ref<boolean>(false)
+	const cdetMarketId: Ref<string> = ref<string>('')
+	const cdetServerName: Ref<string> = ref<string>('')
+	const cdetName: Ref<string> = ref<string>('')
+	const cdetDesc: Ref<string> = ref<string>('')
+	const cdetLogo: Ref<string> = ref<string>('')
+	const cdetKind: Ref<string> = ref<string>('')
+	const cdetAuthKind: Ref<string> = ref<string>('')
+	const cdetBusy: Ref<boolean> = ref<boolean>(false)
+	const cdetInstallError: Ref<string> = ref<string>('')
+
+	/** 市场条目已安装时回落在本机的落盘名（授权状态按它查；未安装为空串） */
+	function serverNameOf(marketId: string): string {
+		for (let i = 0; i < installed.value.length; i++) {
+			if (installed.value[i].marketId === marketId) return installed.value[i].name
+		}
+		return ''
+	}
+
+	function resetCdet(): void {
+		cdetMarketId.value = ''
+		cdetServerName.value = ''
+		cdetName.value = ''
+		cdetDesc.value = ''
+		cdetLogo.value = ''
+		cdetKind.value = ''
+		cdetAuthKind.value = ''
+		cdetBusy.value = false
+		cdetInstallError.value = ''
+	}
+
+	function onOpenMarket(item: MarketConnector): void {
+		resetCdet()
+		cdetMarketId.value = item.id
+		cdetServerName.value = serverNameOf(item.id)
+		cdetName.value = displayName(item)
+		cdetDesc.value = item.description
+		cdetLogo.value = item.logoUrl
+		cdetKind.value = item.kind
+		cdetAuthKind.value = item.authKind
+		cdetVisible.value = true
+	}
+
+	function onOpenInstalled(conn: InstalledConnector): void {
+		resetCdet()
+		// 手动添加的条目没有 marketId（拿不到市场 readme），但授权配置照样能用
+		cdetMarketId.value = conn.marketId
+		cdetServerName.value = conn.name
+		cdetName.value = conn.displayName.length > 0 ? conn.displayName : conn.name
+		cdetDesc.value = conn.description
+		cdetLogo.value = conn.iconUrl
+		cdetKind.value = conn.type.length > 0 ? conn.type : 'mcp'
+		cdetVisible.value = true
+	}
+
+	function onOpenCli(cli: CliConnector): void {
+		resetCdet()
+		cdetMarketId.value = cli.id
+		cdetServerName.value = ''
+		cdetName.value = cli.name
+		cdetDesc.value = cli.description
+		cdetKind.value = 'cli'
+		cdetVisible.value = true
+	}
+
+	function onCloseCdet(): void {
+		cdetVisible.value = false
+	}
+
+	/** 弹层里点「连接」= 市场 install；装完把落盘名回填，授权区随之出现 */
+	function onCdetInstall(): void {
+		if (cdetBusy.value) return
+		const id: string = cdetMarketId.value
+		if (id.length === 0) return
+		cdetBusy.value = true
+		cdetInstallError.value = ''
+		installConnector(id).then((): void => {
+			cdetBusy.value = false
+			loadInstalled().then((): void => {
+				// 装完立刻拿落盘名：弹层内的授权区不用关掉重开
+				if (cdetVisible.value) cdetServerName.value = serverNameOf(id)
+			}, (): void => {})
+		}, (err: Error): void => {
+			cdetBusy.value = false
+			cdetInstallError.value = errorToMessage(err)
+		})
+	}
+
+	onBackPress((): boolean => {
+		if (cdetVisible.value) {
+			cdetVisible.value = false
+			return true
+		}
+		if (mineOpen.value) {
+			mineOpen.value = false
+			return true
+		}
+		if (searchOpen.value && query.value.length > 0) {
+			onClearQuery()
+			return true
+		}
+		return false
+	})
+
+	function t(key: string, values?: Record<string, string>): string {
+		if (values == null) return i18n.global.t(key)
+		return i18n.global.t(key, values)
+	}
+
+	function onBack(): void {
+		if (mineOpen.value) {
+			mineOpen.value = false
+			return
+		}
+		const pages = getCurrentPages()
+		if (pages.length > 1) {
+			uni.navigateBack()
+		} else {
+			uni.reLaunch({ url: '/pages/discover/index' })
+		}
+	}
+
+	function firstLetter(text: string): string {
+		const trimmed: string = text.trim()
+		if (trimmed.length === 0) return '?'
+		return trimmed.substring(0, 1).toUpperCase()
+	}
+
+	function displayName(item: MarketConnector): string {
+		return item.chineseName.length > 0 ? item.chineseName : item.name
+	}
+
+	/** CLI 状态文案：未安装 / 未授权都必须引导去桌面端（移动端没有扫码授权流程） */
+	function cliStateText(cli: CliConnector): string {
+		if (!cli.installed) return t('discover.cliNotInstalled')
+		if (!cli.authorized) return t('discover.cliNeedAuth')
+		return ''
+	}
+
+	/**
+	 * 市场条目是否已安装。
+	 *
+	 * 【code review 修复】判据与桌面端 `refreshInstalled` 同口径，分两类来源：
+	 *  ① 已落盘 MCP：内核 `mcp_servers` 透传的 `marketId`（落盘名可能带 -2 后缀，
+	 *     按名匹配必然误判，所以只用 marketId）；
+	 *  ② CLI 套件（企微/钉钉/飞书）：**不落 settings.json**，永远不在 mcpServers 里，
+	 *     必须按 `cli/list` 的 `authorized` 判定 —— 桌面端为此专门把 CLI 并进
+	 *     installedIndex。旧实现漏了这类，用户在桌面端扫码授权完，移动端市场里
+	 *     同一个连接器仍然显示可安装的「+」。
+	 */
+	function isInstalled(marketId: string): boolean {
+		for (let i = 0; i < installed.value.length; i++) {
+			if (installed.value[i].marketId === marketId) return true
+		}
+		for (let i = 0; i < cliList.value.length; i++) {
+			if (cliList.value[i].id === marketId) return cliList.value[i].authorized
+		}
+		return false
+	}
+
+	/** 是否 CLI 形态条目（判据 = 内核列表给的 `kind`，与桌面端 isCliItem 同源，不猜 id 前缀） */
+	function isCli(kind: string): boolean {
+		return kind === 'cli'
+	}
+
+	async function bootstrap(): Promise<void> {
+		if (devices.activeDeviceId.value.length === 0) {
+			pageError.value = t('discover.deviceRequired')
+			return
+		}
+		loading.value = true
+		pageError.value = ''
+		marketError.value = ''
+		// 记录本轮 loadMarket 的代次：bootstrap 期间用户可能已经点了分类/搜索，
+		// 触发了更新的 loadMarket —— 那种情况下本轮收尾**不得**清 loading。
+		const generationBefore: number = marketGeneration
+		// 【code review 修复 P0】四路全部经 safe() 包一层：旧实现直接 Promise.all，
+		// 只要 loadCategories 抛出（prep() 未登录/无设备/链路未就绪、或 request 超时），
+		// 整条 Promise.all 立刻 reject → bootstrap 在 await 处抛出 → 后面
+		// `loading = false` 与 `loadedOnce = true` 永远不执行。用户看到的是
+		// 「整页永久转圈、点重试也没反应」。
+		await Promise.all([safe(loadInstalled), safe(loadCli), safe(loadCategories), safe(() => loadMarket(true))])
+		if (generationBefore == marketGeneration) loading.value = false
+		loadedOnce = true
+	}
+
+	/** 子加载统一兜底：失败只写入页面错误槽，绝不让异常逃出 Promise.all */
+	async function safe(fn: () => Promise<void>): Promise<void> {
+		try {
+			await fn()
+		} catch (err) {
+			pageError.value = errorToMessage(err as Error)
+		}
+	}
+
+	async function loadInstalled(): Promise<void> {
+		try {
+			installed.value = await fetchInstalledConnectors()
+		} catch (err) {
+			pageError.value = errorToMessage(err as Error)
+		}
+	}
+
+	async function loadCli(): Promise<void> {
+		try {
+			cliList.value = await fetchCliConnectors()
+		} catch (_) {
+			// CLI 清单是可选信息：拉不到就只展示 MCP，不把整页打成错误态
+			cliList.value = []
+		}
+	}
+
+	async function loadCategories(): Promise<void> {
+		// 【code review 修复 P1】代次守卫：快速连点两个渠道源时会有两个 loadCategories
+		// 在飞，源 A 的慢响应晚到会把分类表写回 A 的 —— 而此时列表已经是源 B 的，
+		// 用户看到的是「B 的列表配 A 的分类」，点哪个分类都筛不出东西。
+		// 判据必须是「发起时的源 == 当前源」，而不是「最新的 loadCategories 胜出」
+		// （同一源重试不该被自己上一次的结果覆盖）。
+		const forSource: string = source.value
+		// 分类拉不到就隐藏筛选条，不算错误（降级为「全部」）；必须在函数内自兜底
+		try {
+			const list: MarketCategory[] = await fetchConnectorCategories(forSource)
+			if (forSource != source.value) return
+			categories.value = list
+		} catch (_) {
+			if (forSource != source.value) return
+			categories.value = []
+		}
+	}
+
+	async function loadMarket(reset: boolean): Promise<void> {
+		if (reset) {
+			market.value = []
+			page.value = 1
+			noMore.value = false
+		}
+		// 【code review 修复】请求代次守卫：切分类/搜索/重试会并发发出多个 loadMarket，
+		// 网络乱序时慢的旧响应会覆盖新结果，并把 page/noMore 写回旧状态（表现为
+		// 「点了新分类却显示旧列表」+「上拉加载出上一个分类的第二页」）。
+		// 每次进入自增代次，回包时不再是最新的那个就直接丢弃，loading 也只由最新代次收尾。
+		marketGeneration += 1
+		const generation: number = marketGeneration
+		loading.value = true
+		// 只清市场自己的槽：清 pageError 会抹掉并发兄弟加载刚写下的错误
+		marketError.value = ''
+		try {
+			const result: ConnectorPage = await fetchConnectorMarket(source.value, query.value.trim(), page.value, category.value)
+			if (generation != marketGeneration) return
+			const merged: MarketConnector[] = reset ? [] : market.value.slice()
+			for (let i = 0; i < result.items.length; i++) {
+				let dup: boolean = false
+				for (let j = 0; j < merged.length; j++) {
+					if (merged[j].id === result.items[i].id) { dup = true; break }
+				}
+				if (!dup) merged.push(result.items[i])
+			}
+			const grew: boolean = merged.length > market.value.length
+			market.value = merged
+			// 【code review 修复 P1】不能只按「本页不满页」判末页。魔搭内核
+			// `clamp_paging` 把页码钳在 MAX_SCAN/page_size（第 5 页），第 6 页起
+			// 回包与第 5 页逐字相同 —— 旧判据会无限发出重复请求、去重后一条不增，
+			// 用户看到列表到底了却还在转圈。判据与桌面端 hasMorePages() 同源：
+			// ① 内核给了 total_count 就以它为准；② 本页一条都没新增也判末页
+			// （钳页 / 上游游标重复的通用兜底）。
+			if (result.items.length < PAGE_SIZE) noMore.value = true
+			else if (result.totalCount > 0 && merged.length >= result.totalCount) noMore.value = true
+			else if (!reset && !grew) noMore.value = true
+			else page.value = page.value + 1
+		} catch (err) {
+			if (generation != marketGeneration) return
+			marketError.value = errorToMessage(err as Error)
+		}
+		if (generation == marketGeneration) loading.value = false
+	}
+
+	function onLoadMore(): void {
+		if (loading.value || mineOpen.value || noMore.value) return
+		void loadMarket(false)
+	}
+
+	function onRetry(): void {
+		pageError.value = ''
+		marketError.value = ''
+		void bootstrap()
+	}
+
+	function onToggleSearch(): void {
+		searchOpen.value = !searchOpen.value
+		if (!searchOpen.value) onClearQuery()
+	}
+
+	function onSearch(): void {
+		void loadMarket(true)
+	}
+
+	function onClearQuery(): void {
+		query.value = ''
+		if (loadedOnce) void loadMarket(true)
+	}
+
+	function onCategory(key: string): void {
+		if (category.value === key) return
+		category.value = key
+		void loadMarket(true)
+	}
+
+	/**
+	 * 切换渠道源。
+	 *
+	 * 切换源时必须**同时重置分类、搜索词与页码**：分类表是按源给的（各源 key 互不相通，
+	 * 带着上一个源的 category 去新源会筛出空列表），搜索词跨源携带会让用户以为
+	 * 「这个渠道商里搜不到」。与桌面端 switchConnView 的清空口径一致。
+	 *
+	 * 分类表要在切源后重拉（loadCategories），且与 loadMarket **并发**而不是串行等它 ——
+	 * 串行会让列表晚一整个往返才出现。
+	 */
+	function onSource(id: string): void {
+		if (source.value === id) return
+		source.value = id
+		category.value = ''
+		query.value = ''
+		categories.value = []
+		void Promise.all([safe(loadCategories), safe(() => loadMarket(true))])
+	}
+
+	function onOpenMine(): void {
+		mineOpen.value = true
+	}
+
+	function onToggle(conn: InstalledConnector): void {
+		const key: string = 't-' + conn.name
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		toggleInstalledConnector(conn.name, !conn.enabled).then((): void => {
+			busyKey.value = ''
+			void loadInstalled()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+			void loadInstalled()
+		})
+	}
+
+	function onToggleCli(cli: CliConnector): void {
+		const key: string = 'ct-' + cli.id
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		toggleCliConnector(cli.id, !cli.enabled).then((): void => {
+			busyKey.value = ''
+			void loadCli()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+			void loadCli()
+		})
+	}
+
+	function onInstall(item: MarketConnector): void {
+		const key: string = 'i-' + item.id
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		installConnector(item.id).then((): void => {
+			busyKey.value = ''
+			void loadInstalled()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+		})
+	}
+
+	function onRemove(conn: InstalledConnector): void {
+		const key: string = 'r-' + conn.name
+		if (busyKey.value.length > 0) return
+		busyKey.value = key
+		removeInstalledConnector(conn.name).then((): void => {
+			busyKey.value = ''
+			void loadInstalled()
+		}, (err: Error): void => {
+			busyKey.value = ''
+			pageError.value = errorToMessage(err)
+		})
+	}
+</script>
+
+<style lang="scss">
+	.dconn {
+		flex: 1;
+		flex-direction: column;
+		padding-top: var(--status-bar-height);
+		padding-bottom: env(safe-area-inset-bottom);
+		background-color: var(--color-bg);
+
+		&__nav {
+			flex-direction: row;
+			align-items: center;
+			height: 54px;
+			padding: 0 10px;
+		}
+
+		&__nav-btn {
+			width: 40px;
+			height: 40px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 20px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__nav-title {
+			flex: 1;
+			text-align: center;
+			font-size: 17px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&__search {
+			flex-direction: row;
+			align-items: center;
+			margin: 0 16px 10px;
+			padding: 0 12px;
+			height: 42px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__search-input {
+			flex: 1;
+			margin-left: 8px;
+			font-size: 14px;
+			color: var(--color-text);
+		}
+
+		&__search-clear {
+			margin-left: 8px;
+			font-size: 13px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__mine {
+			flex-direction: row;
+			align-items: center;
+			margin: 2px 16px 10px;
+			padding: 12px 14px;
+			border-radius: 18px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__mine-add {
+			width: 46px;
+			height: 46px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+		}
+
+		&__mine-texts {
+			flex: 1;
+			min-width: 0;
+			margin-left: 12px;
+		}
+
+		&__mine-title {
+			font-size: 16px;
+			font-weight: 700;
+			color: var(--color-text);
+		}
+
+		&__mine-desc {
+			margin-top: 2px;
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		/* 渠道源切换条：与桌面端 .skills-source-tab 同形态（胶囊 + 选中高亮）。
+		   视觉上必须明显区别于下面的分类条 —— 分类是「当前源内的筛选」，
+		   渠道源是「换整个数据源」，两者同款会被用户当成同一种东西。
+		   【横滑】flex-direction: row 必须写在 scroll-view 自己身上（见模板注释）：
+		   那是横滑容器的内容主轴方向，写在里层 wrapper 上不会产生滚动范围。 */
+		&__srcs {
+			flex-direction: row;
+			align-items: center;
+			/* 官方示例给横滑容器显式 width: 100%：不写时它会按内容撑开，
+			   一旦父容器是 align-items: center/flex-start，横滑视窗就等于内容宽 → 又滑不动 */
+			width: 100%;
+			margin: 2px 0 10px;
+		}
+
+		/* 首尾 16px 内边距占位（替代横滑容器上的 padding）。
+		   尾部只给 8px：末枚胶囊的 margin-right: 8px 也算在滚动内容里，8 + 8 = 左侧 16px。 */
+		&__row-pad {
+			width: 16px;
+			flex-shrink: 0;
+
+			&--end {
+				width: 8px;
+			}
+		}
+
+		&__src {
+			flex-shrink: 0;
+			margin-right: 8px;
+			padding: 7px 14px;
+			border-radius: 999px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: var(--color-bg-card);
+
+			&--on {
+				background-color: var(--color-brand-soft);
+				border-color: var(--color-primary);
+			}
+		}
+
+		&__src-text {
+			font-size: 13px;
+			color: var(--color-text-secondary);
+
+			&--on {
+				color: var(--color-text);
+				font-weight: 700;
+			}
+		}
+
+		&__cats {
+			flex-direction: row;
+			align-items: center;
+			width: 100%;
+			margin-bottom: 10px;
+		}
+
+		&__cat {
+			flex-shrink: 0;
+			margin-right: 8px;
+			padding: 8px 14px;
+			border-radius: 12px;
+			background-color: var(--color-bg-card);
+
+			&--on {
+				background-color: var(--color-bg-hover);
+			}
+		}
+
+		&__cat-text {
+			font-size: 14px;
+			color: var(--color-text-secondary);
+
+			&--on {
+				color: var(--color-text);
+				font-weight: 700;
+			}
+		}
+
+		&__error {
+			flex-direction: row;
+			align-items: center;
+			margin: 0 16px 10px;
+			padding: 10px 12px;
+			border-radius: 12px;
+			background-color: var(--color-danger-bg);
+		}
+
+		&__error-text {
+			flex: 1;
+			font-size: 12px;
+			color: var(--color-error);
+		}
+
+		&__error-retry {
+			margin-left: 10px;
+			font-size: 12px;
+			font-weight: 700;
+			color: var(--color-primary);
+		}
+
+		&__scroll {
+			flex: 1;
+			min-height: 0;
+		}
+
+		&__content {
+			padding: 0 16px 20px;
+		}
+
+		&__empty {
+			padding: 48px 0;
+			align-items: center;
+		}
+
+		&__empty-text {
+			font-size: 13px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__loading {
+			padding: 16px 0;
+			align-items: center;
+		}
+
+		/* 列表加载中转圈：与消息翻页 app-chat__earlier-spin 同一枚（纯 CSS 双色环 + rotate：
+		   底环 --color-border、亮弧 --color-primary）。
+		   【用户报障「怎么是蓝色转圈，和消息的加载更多不统一」】旧版 rice-loading 默认色
+		   写死 #1989fa（支付宝蓝），且蒸汽模式下落到原生 loading 组件，形态/节奏与全站 CSS 环不一致。 */
+		&__loading-spin {
+			width: 16px;
+			height: 16px;
+			border-radius: 8px;
+			border-width: 2px;
+			border-style: solid;
+			border-color: var(--color-border);
+			border-top-color: var(--color-primary);
+			animation-name: dconn-spin;
+			animation-duration: 0.8s;
+			animation-iteration-count: infinite;
+			animation-timing-function: linear;
+		}
+
+		&__no-more {
+			padding: 14px 0;
+			align-items: center;
+		}
+
+		&__no-more-text {
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__bottom-space {
+			height: 20px;
+		}
+	}
+
+	.dconn__card {
+		flex-direction: row;
+		align-items: center;
+		margin-bottom: 10px;
+		padding: 14px;
+		border-radius: 18px;
+		background-color: var(--color-bg-card);
+
+		&-icon {
+			width: 44px;
+			height: 44px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+			overflow: hidden;
+		}
+
+		&-letter {
+			font-size: 18px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&-texts {
+			flex: 1;
+			min-width: 0;
+			margin-left: 12px;
+		}
+
+		&-name {
+			font-size: 15px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		/* ⚠ 行数封顶只走模板里的 text max-lines 组件属性（蒸汽模式）；
+		   写在这里的 max-lines 是无效 UCSS（详见模板注释与 app-composer.uvue:40），
+		   留着只会让人误以为已经截断了。 */
+		&-desc {
+			margin-top: 4px;
+			font-size: 13px;
+			line-height: 19px;
+			color: var(--color-text-secondary);
+		}
+
+		&-badges {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 6px;
+		}
+
+		&-badge {
+			margin-right: 6px;
+			padding: 1px 6px;
+			border-radius: 9px;
+			font-size: 10px;
+			border-width: 1px;
+			border-style: solid;
+
+			&--cli {
+				color: var(--color-text-inverse);
+				background-color: var(--color-primary);
+				border-color: var(--color-primary);
+				font-weight: 600;
+			}
+
+			&--mcp {
+				color: var(--color-text-tertiary);
+				background-color: transparent;
+				border-color: var(--color-border);
+			}
+
+			&--oauth {
+				color: var(--color-text);
+				background-color: transparent;
+				border-color: var(--color-primary);
+			}
+
+			&--token {
+				color: var(--color-text-secondary);
+				background-color: var(--color-bg-hover);
+				border-color: transparent;
+			}
+		}
+
+		&-tags {
+			flex-direction: row;
+			margin-top: 6px;
+		}
+
+		&-tag {
+			margin-right: 6px;
+			padding: 2px 6px;
+			border-radius: 6px;
+			font-size: 10px;
+			color: var(--color-text-tertiary);
+			background-color: var(--color-bg-hover);
+		}
+
+		&-side {
+			margin-left: 10px;
+			align-items: center;
+		}
+
+		&-add {
+			width: 40px;
+			height: 40px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+
+			&--busy {
+				opacity: 0.5;
+			}
+		}
+
+		&-installed {
+			padding: 6px 10px;
+			border-radius: 10px;
+			background-color: var(--color-bg-hover);
+		}
+
+		&-installed-text {
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&-remove {
+			margin-top: 8px;
+			font-size: 12px;
+			color: var(--color-error);
+		}
+	}
+
+	/* 列表加载转圈的转轴（与消息翻页 chat-earlier-spin 同一节奏：0.8s linear 无限转） */
+	@keyframes dconn-spin {
+		from { transform: rotate(0deg); }
+		to { transform: rotate(360deg); }
+	}
+</style>

@@ -1,0 +1,637 @@
+<template>
+	<app-sheet :visible="visible" :title="t('scheduled.createTitle')" :inline-close="true" :hide-grabber="true"
+		:tall="true" v-model:keyboard-height="keyboardHeight" @close="emit('close')">
+		<!-- 任务名称 -->
+		<input class="loop-sheet__input" v-model="name" type="text" :placeholder="t('scheduled.namePlaceholder')"
+			:placeholder-style="placeholderStyle" :adjust-position="false" @focus="onFocus" @blur="onBlur"
+			@keyboardheightchange="onKeyboard" />
+
+		<!-- 提示词 + 模型 -->
+		<text class="loop-sheet__label">{{ t('scheduled.promptLabel') }}</text>
+		<view class="loop-sheet__prompt">
+			<textarea class="loop-sheet__textarea" v-model="prompt" :placeholder="t('scheduled.promptPlaceholder')"
+				:placeholder-style="placeholderStyle" :adjust-position="false" @focus="onFocus" @blur="onBlur"
+				@keyboardheightchange="onKeyboard"></textarea>
+			<!-- 模型 / 技能·连接器：与首页输入框同一套选择器（app-model-sheet / app-plus-sheet，
+				 由页面承载并 z-index 压在弹层之上）。2026-12-15 用户报障：定时任务创建面板
+				 之前只能选模型，且模型清单走的是自带的 action-sheet —— 技能、连接器根本选不了。 -->
+			<view class="loop-sheet__picks">
+				<view class="loop-sheet__model" @click="emit('open-model')">
+					<rice-icon name="app" size="14px" color="var(--color-text-secondary)"></rice-icon>
+					<text class="loop-sheet__model-text">{{ modelLabel }}</text>
+					<rice-icon name="down" size="12px" color="var(--color-text-tertiary)"></rice-icon>
+				</view>
+				<view class="loop-sheet__model loop-sheet__model--gap" @click="emit('open-plus')">
+					<text class="iconfont loop-sheet__model-font">&#xe7ab;</text>
+					<text class="loop-sheet__model-text">{{ picksLabel }}</text>
+					<rice-icon name="down" size="12px" color="var(--color-text-tertiary)"></rice-icon>
+				</view>
+			</view>
+		</view>
+
+		<!-- 执行频率 -->
+		<text class="loop-sheet__label">{{ t('scheduled.frequency') }}</text>
+		<view class="loop-sheet__seg">
+			<view v-for="m in MODES" :key="m.value" class="loop-sheet__seg-item"
+				:class="mode == m.value ? 'loop-sheet__seg-item--on' : ''" @click="onMode(m.value)">
+				<text class="loop-sheet__seg-text" :class="mode == m.value ? 'loop-sheet__seg-text--on' : ''">{{ t(m.label) }}</text>
+			</view>
+		</view>
+
+		<view class="loop-sheet__group">
+			<!-- 单次：先选日期 -->
+			<view v-if="mode == 'once'" class="loop-sheet__row" @click="openPicker('date')">
+				<text class="loop-sheet__row-text" :class="onceDate.length > 0 ? '' : 'loop-sheet__row-text--ph'">{{ onceDate.length > 0 ? onceDate : t('scheduled.dateLabel') }}</text>
+				<rice-icon name="calendar" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+			</view>
+			<!-- 周期 / 单次：选时刻 -->
+			<view v-if="mode != 'interval'" class="loop-sheet__row" @click="openPicker('time')">
+				<text class="loop-sheet__row-text" :class="time.length > 0 ? '' : 'loop-sheet__row-text--ph'">{{ time.length > 0 ? time : t('scheduled.timeLabel') }}</text>
+				<rice-icon name="remind" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+			</view>
+			<!-- 间隔：分钟数 -->
+			<view v-if="mode == 'interval'" class="loop-sheet__row">
+				<input class="loop-sheet__row-input" v-model="intervalText" type="number" inputmode="numeric"
+					:placeholder="t('scheduled.intervalLabel')" :placeholder-style="placeholderStyle"
+					:adjust-position="false" @focus="onFocus" @blur="onBlur" @keyboardheightchange="onKeyboard" />
+			</view>
+			<!-- 周期 / 间隔：星期范围 -->
+			<view v-if="mode != 'once'" class="loop-sheet__row" @click="cycleSheetVisible = true">
+				<text class="loop-sheet__row-text">{{ t(cycleLabelKey) }}</text>
+				<rice-icon name="down" size="14px" color="var(--color-text-tertiary)"></rice-icon>
+			</view>
+		</view>
+
+		<!-- 有效期 -->
+		<view class="loop-sheet__label-row">
+			<text class="loop-sheet__label">{{ t('scheduled.validity') }}</text>
+			<text class="loop-sheet__label-hint">{{ t('scheduled.validityHint') }}</text>
+		</view>
+		<view class="loop-sheet__range">
+			<view class="loop-sheet__date" @click="openPicker('start')">
+				<text class="loop-sheet__date-text" :class="startDate.length > 0 ? '' : 'loop-sheet__date-text--ph'">{{ startDate.length > 0 ? startDate : t('scheduled.startDate') }}</text>
+				<rice-icon name="calendar" size="15px" color="var(--color-text-tertiary)"></rice-icon>
+			</view>
+			<text class="loop-sheet__range-sep">-</text>
+			<view class="loop-sheet__date" @click="openPicker('end')">
+				<text class="loop-sheet__date-text" :class="endDate.length > 0 ? '' : 'loop-sheet__date-text--ph'">{{ endDate.length > 0 ? endDate : t('scheduled.endDate') }}</text>
+				<rice-icon name="calendar" size="15px" color="var(--color-text-tertiary)"></rice-icon>
+			</view>
+		</view>
+
+		<!-- 校验 / 服务端错误（项目纪律：无 toast，一律行内） -->
+		<text v-if="errorText.length > 0" class="loop-sheet__error">{{ errorText }}</text>
+
+		<template #footer>
+			<view class="loop-sheet__footer">
+				<view class="loop-sheet__btn loop-sheet__btn--ghost" @click="emit('close')">
+					<text class="loop-sheet__btn-text">{{ t('conv.cancel') }}</text>
+				</view>
+				<view class="loop-sheet__btn loop-sheet__btn--solid" :class="submitting ? 'loop-sheet__btn--busy' : ''"
+					@click="onSubmit">
+					<text class="loop-sheet__btn-text loop-sheet__btn-text--solid">{{ submitting ? t('scheduled.creating') : t('scheduled.createBtn') }}</text>
+				</view>
+			</view>
+		</template>
+	</app-sheet>
+
+	<!-- 日期 / 时刻选择器：z-index 高于弹层本体（app-sheet 用 rice-popup 默认 999） -->
+	<rice-datetime-picker v-model="pickerValue" v-model:show="pickerVisible" :type="pickerType" :z-index="1200"
+		:title="pickerTitle" :confirm-button-text="t('common.done')" :cancel-button-text="t('conv.cancel')"
+		@confirm="onPickerConfirm"></rice-datetime-picker>
+
+	<!-- 周期种类：z-index 必须高于弹层本体（app-sheet → rice-popup 默认 999），
+	     否则二级选择器会被新建弹层的遮罩压在下面，点不到 -->
+	<rice-action-sheet v-model:show="cycleSheetVisible" :actions="cycleActions" :use-dialog-page="false"
+		:z-index="1200" :cancel-text="t('conv.cancel')" @select="onCycleSelect"></rice-action-sheet>
+
+</template>
+
+<script setup lang="ts">
+	import { computed, ref, watch } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { i18n } from '@/locale/i18n.ts'
+	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
+	import { useRunEnv } from '@/hooks/useRunEnv.ts'
+	import type { ModelOption } from '@/data/app-data.ts'
+	import type { ActionSheetAction } from '@/uni_modules/rice-ui/components/rice-action-sheet/type.uts'
+	import type { DateTimePickerType } from '@/uni_modules/rice-ui/components/rice-datetime-picker/type.uts'
+	import {
+		buildCycleCron, buildIntervalCron, buildOnceCron, localDateTimeToRfc3339,
+		todayLocal, nowLocalHm
+	} from '@/utils/loop-schedule.ts'
+	import type { CycleKind, LoopMode } from '@/utils/loop-schedule.ts'
+	import type { NewLoopTask } from '@/utils/gwork-discover.ts'
+
+	defineOptions({
+		name: 'app-loop-task-sheet',
+		styleIsolation: 'app-and-page'
+	})
+
+	const props = defineProps<{
+		visible: boolean
+		/** 页面正在提交（按钮置灰防连点） */
+		submitting: boolean
+		/** 服务端 / 链路错误（空串 = 无） */
+		error: string
+		/** 模型（settings.models 的 key）；空串 = 跟随默认模型 */
+		model: string
+		/** 思考深度 code；空串 = 跟随模型默认 */
+		think: string
+		/** 上下文长度（字符串形态，与 app-model-sheet 同源）；空串 = 跟随全局默认 */
+		context: string
+		/** 已选技能 id（与输入框 skill-chips 同口径，提交时拼成 /id 前缀） */
+		selectedSkills: string[]
+		/** 本任务选中的连接器（id → 是否勾选）：**所见即所提交**，
+		 *  勾着哪些这次任务就能用哪些；一个都没勾 = 一个都不给（不传空集以外的东西） */
+		connectorStates: Record<string, boolean>
+	}>()
+
+	const emit = defineEmits<{
+		(e: 'close'): void
+		(e: 'submit', task: NewLoopTask): void
+		(e: 'open-model'): void
+		(e: 'open-plus'): void
+	}>()
+
+	type ModeItem = { value: LoopMode; label: string }
+	const MODES: ModeItem[] = [
+		{ value: 'cycle', label: 'scheduled.modeCycle' },
+		{ value: 'interval', label: 'scheduled.modeInterval' },
+		{ value: 'once', label: 'scheduled.modeOnce' }
+	]
+
+	type CycleItem = { value: CycleKind; label: string }
+	const CYCLES: CycleItem[] = [
+		{ value: 'daily', label: 'scheduled.cycleDaily' },
+		{ value: 'workday', label: 'scheduled.cycleWorkday' },
+		{ value: 'weekend', label: 'scheduled.cycleWeekend' },
+		{ value: 'mon', label: 'scheduled.cycleMon' },
+		{ value: 'tue', label: 'scheduled.cycleTue' },
+		{ value: 'wed', label: 'scheduled.cycleWed' },
+		{ value: 'thu', label: 'scheduled.cycleThu' },
+		{ value: 'fri', label: 'scheduled.cycleFri' },
+		{ value: 'sat', label: 'scheduled.cycleSat' },
+		{ value: 'sun', label: 'scheduled.cycleSun' }
+	]
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);')
+
+	const name: Ref<string> = ref<string>('')
+	const prompt: Ref<string> = ref<string>('')
+	const mode: Ref<LoopMode> = ref<LoopMode>('cycle')
+	const cycle: Ref<CycleKind> = ref<CycleKind>('daily')
+	const time: Ref<string> = ref<string>('')
+	const onceDate: Ref<string> = ref<string>('')
+	const intervalText: Ref<string> = ref<string>('')
+	const startDate: Ref<string> = ref<string>('')
+	const endDate: Ref<string> = ref<string>('')
+	
+	/** 本地校验错误；与 props.error 分开，提交成功后由页面清 props.error */
+	const localError: Ref<string> = ref<string>('')
+
+	const errorText: ComputedRef<string> = computed<string>((): string => {
+		return props.error.length > 0 ? props.error : localError.value
+	})
+
+	const cycleLabelKey: ComputedRef<string> = computed<string>((): string => {
+		const found: CycleItem | undefined = CYCLES.find((item: CycleItem): boolean => item.value === cycle.value)
+		return found != null ? found.label : 'scheduled.cycleDaily'
+	})
+
+	/* ---------------- 模型 / 技能 / 连接器（选择器本体在页面：app-model-sheet / app-plus-sheet） ---------------- */
+
+	const env = useRunEnv()
+	const modelList = env.models
+
+	const modelLabel: ComputedRef<string> = computed<string>((): string => {
+		if (props.model.length === 0) return t('scheduled.modelDefault')
+		const found: ModelOption | undefined = modelList.value.find((item: ModelOption): boolean => item.name === props.model)
+		return found != null ? shortName(found) : props.model
+	})
+
+	function shortName(item: ModelOption): string {
+		const prefix: string = item.provider + '-'
+		return item.provider.length > 0 && item.name.indexOf(prefix) === 0 ? item.name.slice(prefix.length) : item.name
+	}
+
+	/** 第二个 chip 的文案：没选任何东西时是「技能 / 连接器」入口提示 */
+	const picksLabel: ComputedRef<string> = computed<string>((): string => {
+		const skillCount: number = props.selectedSkills.length
+		let connCount: number = 0
+		Object.keys(props.connectorStates).forEach((key: string): void => {
+			if (props.connectorStates[key] === true) connCount += 1
+		})
+		const skills: string = t('home.plus.skills')
+		const connectors: string = t('home.plus.connectors')
+		if (skillCount === 0 && connCount === 0) return skills + ' / ' + connectors
+		if (skillCount > 0 && connCount > 0) {
+			return skills + ' ' + skillCount.toString() + ' · ' + connectors + ' ' + connCount.toString()
+		}
+		if (skillCount > 0) return skills + ' ' + skillCount.toString()
+		return connectors + ' ' + connCount.toString()
+	})
+
+	/* ---------------- 周期种类 ---------------- */
+
+	const cycleSheetVisible: Ref<boolean> = ref<boolean>(false)
+	const cycleActions: ComputedRef<ActionSheetAction[]> = computed<ActionSheetAction[]>((): ActionSheetAction[] => {
+		return CYCLES.map((item: CycleItem): ActionSheetAction => {
+			return { name: t(item.label), value: item.value }
+		})
+	})
+
+	function onCycleSelect(action: ActionSheetAction): void {
+		cycle.value = action.value as CycleKind
+	}
+
+	function onMode(next: LoopMode): void {
+		mode.value = next
+		localError.value = ''
+	}
+
+	/* ---------------- 日期 / 时刻选择器 ---------------- */
+
+	type PickerKind = 'date' | 'time' | 'start' | 'end' | ''
+	const pickerKind: Ref<PickerKind> = ref<PickerKind>('')
+	const pickerVisible: Ref<boolean> = ref<boolean>(false)
+	const pickerValue: Ref<string> = ref<string>('')
+
+	const pickerType: ComputedRef<DateTimePickerType> = computed<DateTimePickerType>((): DateTimePickerType => {
+		return pickerKind.value === 'time' ? 'minute' : 'date'
+	})
+	const pickerTitle: ComputedRef<string> = computed<string>((): string => {
+		if (pickerKind.value === 'time') return t('scheduled.timeLabel')
+		if (pickerKind.value === 'start') return t('scheduled.startDate')
+		if (pickerKind.value === 'end') return t('scheduled.endDate')
+		return t('scheduled.dateLabel')
+	})
+
+	function openPicker(kind: PickerKind): void {
+		pickerKind.value = kind
+		if (kind === 'time') {
+			pickerValue.value = time.value.length > 0 ? time.value : nowLocalHm()
+		} else if (kind === 'date') {
+			pickerValue.value = onceDate.value.length > 0 ? onceDate.value : todayLocal()
+		} else if (kind === 'start') {
+			pickerValue.value = startDate.value.length > 0 ? startDate.value : todayLocal()
+		} else {
+			pickerValue.value = endDate.value.length > 0 ? endDate.value : todayLocal()
+		}
+		// 打开的必须是「换算后仍在合法区间内」的值：rice-datetime-picker 的 minDate/maxDate
+		// 默认是「今天 ±10 年」，把今天之前的时间塞进去会被夹到 minDate（校验静默失效）。
+		pickerVisible.value = true
+	}
+
+	function onPickerConfirm(value: string): void {
+		if (pickerKind.value === 'time') time.value = value
+		else if (pickerKind.value === 'date') onceDate.value = value
+		else if (pickerKind.value === 'start') startDate.value = value
+		else if (pickerKind.value === 'end') endDate.value = value
+		localError.value = ''
+	}
+
+	/* ---------------- 键盘接管（app-model-sheet 同款纪律） ---------------- */
+
+	const keyboardHeight: Ref<number> = ref<number>(0)
+	let inputFocused: boolean = false
+	let focusWindowHeight: number = -1
+
+	function onFocus(): void {
+		inputFocused = true
+		focusWindowHeight = uni.getWindowInfo().windowHeight
+	}
+
+	function onBlur(): void {
+		inputFocused = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
+	}
+
+	function onKeyboard(e: UniInputKeyboardHeightChangeEvent): void {
+		const h: number = e != null && e.detail != null ? e.detail.height : 0
+		if (!inputFocused && h > 0) return
+		if (h <= 0) {
+			keyboardHeight.value = 0
+			return
+		}
+		// 双抬防护：部分机型 adjust-position=false 仍会压缩视口（等效 adjustResize）
+		if (focusWindowHeight > 0) {
+			const now: number = uni.getWindowInfo().windowHeight
+			if (focusWindowHeight - now > Math.max(40, h / 2)) {
+				keyboardHeight.value = 0
+				return
+			}
+		}
+		keyboardHeight.value = h
+	}
+
+	/* ---------------- 提交 ---------------- */
+
+	function fail(msg: string): void {
+		localError.value = msg
+	}
+
+	function onSubmit(): void {
+		if (props.submitting) return
+		localError.value = ''
+		if (name.value.trim().length === 0) return fail(t('scheduled.nameRequired'))
+		if (prompt.value.trim().length === 0) return fail(t('scheduled.promptRequired'))
+
+		let cron: string = ''
+		let intervalMinutes: number = 60
+		/** 轮次上限；0 = 不限。单次模式必须为 1（见 NewLoopTask.maxIterations） */
+		let maxIterations: number = 0
+		if (mode.value === 'cycle') {
+			if (time.value.length === 0) return fail(t('scheduled.timeRequired'))
+			cron = buildCycleCron(cycle.value, time.value)
+		} else if (mode.value === 'interval') {
+			const n: number = parseInt(intervalText.value)
+			if (isNaN(n) || n <= 0) return fail(t('scheduled.intervalRequired'))
+			cron = buildIntervalCron(n, cycle.value)
+			intervalMinutes = n
+		} else {
+			if (onceDate.value.length === 0) return fail(t('scheduled.dateRequired'))
+			if (time.value.length === 0) return fail(t('scheduled.timeRequired'))
+			cron = buildOnceCron(onceDate.value, time.value)
+			// 单次 cron 没有年份字段：内核会把「今年已过」顺延到明年同一日。
+			// 不设上限的话这个「单次」任务会每年复跑；上限 1 让它跑完即被内核销毁。
+			maxIterations = 1
+		}
+		// cron 拼不出来说明日期/时刻非法，绝不能退化成「没 cron 的间隔任务」悄悄建掉
+		if (cron.length === 0) {
+			return fail(mode.value === 'once' ? t('scheduled.dateRequired') : t('scheduled.timeRequired'))
+		}
+
+		let startAt: string = ''
+		let expireAt: string = ''
+		if (startDate.value.length > 0) startAt = localDateTimeToRfc3339(startDate.value, '00:00', 0)
+		if (endDate.value.length > 0) expireAt = localDateTimeToRfc3339(endDate.value, '23:59', 59)
+		if (startDate.value.length > 0 && endDate.value.length > 0 && endDate.value < startDate.value) {
+			return fail(t('scheduled.dateRangeInvalid'))
+		}
+		if ((startDate.value.length > 0 && startAt.length === 0) || (endDate.value.length > 0 && expireAt.length === 0)) {
+			return fail(t('scheduled.dateRangeInvalid'))
+		}
+
+		// 技能与输入框同口径：内核按「/<skillId> 」前缀的 prompt 文本识别技能意图，
+		// 所以技能选集就是拼在正文前面（不多发明字段，两端行为完全一致）。
+		let prefix: string = ''
+		props.selectedSkills.forEach((id: string): void => {
+			prefix += '/' + id + ' '
+		})
+		// 连接器选集：所见即所提交 —— 面板上勾着哪些，这次任务就能用哪些（一个都不勾 = 一个都不给）。
+		// 【codereview 2026-12-15】旧实现是「没动过勾选就不带选集 = 内核放行全部已启用连接器」，
+		// 而面板初值取自输入框（聊天会话默认一个都没勾）→ 界面看着一个连接器都没选，
+		// 任务却跑成了全开，与「和输入框保持一致」正好相反；现在两边同源同义，没有第三态。
+		const names: string[] = []
+		Object.keys(props.connectorStates).forEach((key: string): void => {
+			if (props.connectorStates[key] === true) names.push(key)
+		})
+		const ctx: number = parseInt(props.context)
+		emit('submit', {
+			name: name.value.trim(),
+			prompt: prefix + prompt.value.trim(),
+			cron: cron,
+			intervalMinutes: intervalMinutes,
+			startAt: startAt,
+			expireAt: expireAt,
+			modelName: props.model,
+			thinkingDepth: props.think,
+			contextLength: isNaN(ctx) ? 0 : ctx,
+			mcpServers: names,
+			maxIterations: maxIterations
+		})
+	}
+
+	/** 每次打开都回到干净表单：上次填了一半的内容不能带到下一个任务里 */
+	watch((): boolean => props.visible, (visible: boolean): void => {
+		if (!visible) return
+		name.value = ''
+		prompt.value = ''
+		mode.value = 'cycle'
+		cycle.value = 'daily'
+		time.value = nowLocalHm()
+		onceDate.value = ''
+		intervalText.value = ''
+		startDate.value = ''
+		endDate.value = ''
+		localError.value = ''
+		inputFocused = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
+	})
+</script>
+
+<style lang="scss">
+	.loop-sheet {
+		&__input {
+			height: 46px;
+			padding: 0 14px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+			font-size: 14px;
+			color: var(--color-text);
+		}
+
+		&__label {
+			margin-top: 18px;
+			margin-bottom: 8px;
+			font-size: 14px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&__label-row {
+			flex-direction: row;
+			align-items: flex-end;
+			justify-content: space-between;
+		}
+
+		&__label-hint {
+			margin-bottom: 8px;
+			font-size: 12px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__prompt {
+			padding: 12px 14px;
+			border-radius: 16px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__textarea {
+			width: 100%;
+			height: 120px;
+			font-size: 14px;
+			color: var(--color-text);
+		}
+
+		&__picks {
+			flex-direction: row;
+			align-items: center;
+		}
+
+		&__model {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 8px;
+
+			&--gap {
+				margin-left: 16px;
+			}
+		}
+
+		&__model-font {
+			font-size: 13px;
+			color: var(--color-text-secondary);
+		}
+
+		&__model-text {
+			margin-left: 6px;
+			margin-right: 6px;
+			font-size: 13px;
+			color: var(--color-text-secondary);
+		}
+
+		&__seg {
+			flex-direction: row;
+			align-items: center;
+			padding: 3px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__seg-item {
+			flex: 1;
+			align-items: center;
+			padding: 9px 0;
+			border-radius: 11px;
+
+			&--on {
+				background-color: var(--color-bg-hover);
+			}
+		}
+
+		&__seg-text {
+			font-size: 14px;
+			color: var(--color-text-secondary);
+
+			&--on {
+				color: var(--color-text);
+				font-weight: 700;
+			}
+		}
+
+		&__group {
+			margin-top: 10px;
+			padding: 4px 14px;
+			border-radius: 16px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__row {
+			flex-direction: row;
+			align-items: center;
+			justify-content: space-between;
+			height: 46px;
+		}
+
+		&__row-text {
+			font-size: 14px;
+			color: var(--color-text);
+
+			&--ph {
+				color: var(--color-text-tertiary);
+			}
+		}
+
+		&__row-input {
+			flex: 1;
+			height: 46px;
+			font-size: 14px;
+			color: var(--color-text);
+		}
+
+		&__range {
+			flex-direction: row;
+			align-items: center;
+		}
+
+		&__date {
+			flex: 1;
+			flex-direction: row;
+			align-items: center;
+			justify-content: space-between;
+			height: 46px;
+			padding: 0 12px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__date-text {
+			font-size: 13px;
+			color: var(--color-text);
+
+			&--ph {
+				color: var(--color-text-tertiary);
+			}
+		}
+
+		&__range-sep {
+			margin: 0 8px;
+			font-size: 13px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__error {
+			margin-top: 12px;
+			font-size: 12px;
+			color: var(--color-error);
+		}
+
+		&__footer {
+			flex-direction: row;
+			align-items: center;
+			padding-top: 12px;
+			padding-bottom: 6px;
+		}
+
+		&__btn {
+			flex: 1;
+			align-items: center;
+			justify-content: center;
+			height: 46px;
+			border-radius: 23px;
+
+			&--ghost {
+				margin-right: 10px;
+				border-width: 1px;
+				border-style: solid;
+				border-color: var(--color-border);
+			}
+
+			&--solid {
+				background-color: var(--color-primary);
+			}
+
+			&--busy {
+				opacity: 0.5;
+			}
+		}
+
+		&__btn-text {
+			font-size: 15px;
+			font-weight: 650;
+			color: var(--color-text);
+
+			&--solid {
+				color: var(--color-text-inverse);
+			}
+		}
+	}
+</style>

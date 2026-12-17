@@ -1,61 +1,86 @@
 <template>
-	<app-sheet :visible="visible" :title="t('home.model.title')" @close="emit('close')">
-		<rice-input v-model="search" :placeholder="t('model.provider.searchPlaceholder')" :clearable="true"
-			:custom-style="searchStyle" :placeholder-style="placeholderStyle" />
-		<text v-if="visibleGroups.length === 0" class="app-model__empty">{{ t('model.empty') }}</text>
-		<view class="app-model__list">
-			<view v-for="group in visibleGroups" :key="group.key" class="app-model__group">
-				<view class="app-model__group-head" @click="toggleGroup(group.key)">
-					<rice-icon name="app" size="14px" color="var(--color-text-tertiary)" />
-					<text class="app-model__group-name">{{ group.name }}</text>
-					<text class="app-model__group-count">{{ group.count.toString() }}</text>
-					<rice-icon :name="group.collapsed ? 'down' : 'up'" size="12px" color="var(--color-text-tertiary)" />
+	<!-- keyboard-height 走 v-model：弹层收起动画开始时 app-sheet 会把抬升清零并回写这里
+		     （输入框随 v-if 卸载不保证派发 blur，宿主干脆不管——见 app-sheet onShowChange） -->
+	<app-sheet :visible="visible" :title="sheetTitle" :show-back="view !== 'list'" :show-setting="view === 'list'"
+		:tall="view === 'list'" v-model:keyboard-height="keyboardHeight" :inline-close="true" :hide-grabber="true"
+		@close="emit('close')" @back="onBack" @setting="onOpenConfig">
+		<!-- 一级：模型清单。搜索 + 服务商分组折叠原样保留（这是我们比 WorkBuddy 强的地方） -->
+		<view v-if="view === 'list'">
+			<!-- 搜索栏自绘（app-plus-sheet 同款）：rice-input 内部 <input> 用系统默认 adjust-position=true，
+			     一点搜索系统就整页上推，弹层被顶上去、列表被键盘盖住（模型少时尤其明显）。
+			     现在关掉系统顶起，键盘高度经 keyboardheightchange 上报给 app-sheet 抬升并压缩高度。 -->
+			<view class="app-model__search">
+				<view class="app-model__search-bar">
+					<rice-icon name="search" size="16px" color="var(--color-text-tertiary)"></rice-icon>
+					<input class="app-model__search-input" v-model="search" type="text" inputmode="search"
+						:placeholder="t('model.provider.searchPlaceholder')" :placeholder-style="placeholderStyle"
+						:focus="searchFocused" :adjust-position="false" @focus="onSearchFocus" @blur="onSearchBlur"
+						@keyboardheightchange="onSearchKeyboard" />
+					<rice-icon v-if="search.length > 0" name="clear" size="16px" color="var(--color-text-tertiary)"
+						@click="search = ''"></rice-icon>
 				</view>
-				<view v-if="!group.collapsed" class="app-model__group-body">
-					<view v-for="item in group.models" :key="item.model" class="app-model__row"
-						:class="item.name === currentModel ? 'app-model__row--on' : ''"
-						@click="onPickModel(item.name)">
-						<rice-icon name="app" size="13px" color="var(--color-text-tertiary)" />
-						<text class="app-model__row-name" :class="item.name === currentModel ? 'app-model__row-name--on' : ''">{{ shortName(item) }}</text>
-						<rice-icon v-if="item.name === currentModel" name="checked" size="13px" color="var(--color-primary)" />
+			</view>
+			<!-- 空态分两种：列表本身为空（未连接/未同步）vs 搜索无命中（桌面 model_search_empty 同款，
+			     改前两者共用 model.empty，搜不到时提示「请先连接设备」是误导） -->
+			<text v-if="visibleGroups.length === 0" class="app-model__empty">{{ emptyText }}</text>
+			<view class="app-model__list">
+				<view v-for="group in visibleGroups" :key="group.key" class="app-model__group">
+					<!-- 渠道商（组头）：实底徽标 + 加粗标题 + 计数，与下面的模型行彻底拉开层级 -->
+					<view class="app-model__group-head" @click="toggleGroup(group.key)">
+						<view class="app-model__group-badge">
+							<!-- 【code review 修正】压在 --color-primary 实底上的图标必须用 text-inverse：
+							     主色随主题反转（亮 #18181b / 暗 #e4e4e7），而 on-solid 恒为 #fff，
+							     暗色下就是「白图标压近白底」，对比度 1.16:1 等于看不见。 -->
+							<rice-icon name="app-fill" size="15px" color="var(--color-text-inverse)" />
+						</view>
+						<text class="app-model__group-name">{{ group.name }}</text>
+						<text class="app-model__group-count">{{ group.count.toString() }}</text>
+						<rice-icon :name="group.collapsed ? 'down' : 'up'" size="14px" color="var(--color-text-tertiary)" />
+					</view>
+					<view v-if="!group.collapsed" class="app-model__group-body">
+						<!-- 模型行：不带图标（图标只留给渠道商），缩进 + 大字号 + 整行可点 -->
+						<!-- key 用 item.name（= settings.models 的 key，全局唯一）：改前用裸 model id，
+						     两个渠道卖同一个模型（同一裸 id、不同 name）时 key 重复，列表会复用错节点 -->
+						<view v-for="item in group.models" :key="item.name" class="app-model__row"
+							:class="isCurrent(item) ? 'app-model__row--on' : ''"
+							@click="onPickModel(item.name)">
+							<view class="app-model__row-texts">
+								<text class="app-model__row-name"
+									:class="isCurrent(item) ? 'app-model__row-name--on' : ''">{{ shortName(item) }}</text>
+								<text v-if="descOf(item).length > 0" class="app-model__row-desc">{{ descOf(item) }}</text>
+							</view>
+							<rice-icon v-if="isCurrent(item)" name="checked" size="18px" color="var(--color-primary)" />
+						</view>
 					</view>
 				</view>
 			</view>
 		</view>
-		<template #footer>
-			<!-- 关联选择固定在 footer：不随模型列表滚动、不依赖选中模型是否在清单里，
-			     搜索或折叠任何服务商后思考/上下文仍始终可选（对齐桌面 chips 语义）。 -->
-			<view class="app-model__settings">
-				<view v-if="thinkSelectable" class="app-model__setting-label-row">
-					<text class="app-model__setting-label">{{ t('home.model.think') }}</text>
-					<text class="app-model__setting-value">{{ thinkLabel }}</text>
+
+		<!-- 二级：模型配置。对齐 WorkBuddy「模型配置」——当前模型 + 思考强度一行卡，右侧当前值 + › -->
+		<view v-else-if="view === 'config'" class="app-model__config">
+			<text class="app-model__current">{{ currentModelText }}</text>
+			<rice-cell v-if="thinkSelectable" class="app-model__opt" :border="false" center :custom-style="cellStyle"
+				:title="t('home.model.think')" :title-text-style="titleStyle" :value="thinkLabel"
+				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="view = 'think'">
+			</rice-cell>
+			<rice-cell class="app-model__opt" :border="false" center :custom-style="cellStyle"
+				:title="t('home.model.context')" :title-text-style="titleStyle" :value="contextLabel"
+				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="view = 'context'">
+			</rice-cell>
+		</view>
+
+		<!-- 三级：思考强度 / 上下文窗口单选（选中即生效，选完回配置页可继续改另一项） -->
+		<view v-else class="app-model__options">
+			<view v-for="item in optionRows" :key="item.value" class="app-model__option"
+				:class="item.value === optionCurrent ? 'app-model__option--on' : ''" @click="onPickOption(item.value)">
+				<view class="app-model__option-texts">
+					<text class="app-model__option-name"
+						:class="item.value === optionCurrent ? 'app-model__option-name--on' : ''">{{ item.name }}</text>
+					<text v-if="item.desc.length > 0" class="app-model__option-desc">{{ item.desc }}</text>
 				</view>
-				<view v-if="thinkSelectable" class="app-model__chips">
-					<view v-for="item in thinkList" :key="item.value" class="app-model__chip"
-						:class="item.value === currentThink ? 'app-model__chip--on' : ''"
-						@click="onPickThink(item.value)">
-						<text class="app-model__chip-text" :class="item.value === currentThink ? 'app-model__chip-text--on' : ''">{{ item.name }}</text>
-					</view>
-				</view>
-				<view class="app-model__setting-label-row">
-					<text class="app-model__setting-label">{{ t('home.model.context') }}</text>
-					<text class="app-model__setting-value">{{ contextLabel }}</text>
-				</view>
-				<view class="app-model__chips">
-					<view v-for="item in contextList" :key="item.value" class="app-model__chip"
-						:class="item.value === currentContext ? 'app-model__chip--on' : ''"
-						@click="onPickContext(item.value)">
-						<text class="app-model__chip-text" :class="item.value === currentContext ? 'app-model__chip-text--on' : ''">{{ item.name }}</text>
-					</view>
-				</view>
+				<rice-icon v-if="item.value === optionCurrent" name="checked" size="16px" color="var(--color-primary)" />
 			</view>
-			<view class="app-model__foot">
-				<text class="app-model__foot-hint">{{ t('model.autoSaved') }}</text>
-				<view class="app-model__done" @click="emit('close')">
-					<text class="app-model__done-text">{{ t('common.done') }}</text>
-				</view>
-			</view>
-		</template>
+		</view>
 	</app-sheet>
 </template>
 
@@ -64,7 +89,8 @@
 	import type { ComputedRef, Ref } from 'vue'
 	import { i18n } from '@/locale/i18n.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
-	import { useRunEnv } from '@/hooks/useRunEnv'
+	import { useRunEnv, thinkLevelsForModel } from '@/hooks/useRunEnv'
+	import type { ModelPickKind } from '@/hooks/useRunEnv'
 	import type { LevelOption, ModelOption } from '@/data/app-data'
 
 	defineOptions({
@@ -72,20 +98,38 @@
 		styleIsolation: 'app-and-page'
 	})
 
-	const props = defineProps<{
+	const props = withDefaults(defineProps<{
 		visible: boolean
+		/** 当前模型（原始码：settings.models 的 key）；detached 模式下 "" = 跟随默认模型 */
 		model: string
+		/** 思考深度：env 宿主传**展示名**（仅作兜底文案）；detached 宿主传**原始码**（"" = 跟随默认） */
 		think: string
+		/** 上下文窗口：env 宿主传**展示名**；detached 宿主传**原始码**（token 数字串，"" = 跟随默认） */
 		context: string
-	}>()
+		/** 【codereview 2026-12-15】受控模式：当前值取 props，不读全局 env。
+		 *  定时任务新建面板必须用它——面板里的模型/档位是「这一个任务」的选择，
+		 *  读 env 会把当前聊天会话的选择当成当前值（打勾打错行、点一下模型还把聊天的
+		 *  思考档/上下文一起钉进任务）。首页/对话页传 false：props 与 env 同源，行为不变。 */
+		detached?: boolean
+	}>(), {
+		visible: false,
+		model: '',
+		think: '',
+		context: '',
+		detached: false
+	})
 
+	/** kind 告诉宿主「用户点的是哪一项」：只有被点中的那项才算显式选择，
+	 *  另一项仍允许默认最高档（换模型时也允许按新模型重算）。 */
 	const emit = defineEmits<{
 		(e: 'close'): void
-		(e: 'change', model: string, think: string, context: string): void
+		(e: 'change', model: string, think: string, context: string, kind: ModelPickKind): void
 	}>()
 
+	type SheetView = 'list' | 'config' | 'think' | 'context'
+
 	type ProviderGroup = {
-		/** 段实例键：同名服务商可交错出现多段，绝不能跨段合并 */
+		/** 组键 = 渠道 id：同渠道全局只有一个组（与桌面 toSegments 归并口径一致） */
 		key: string
 		id: string
 		name: string
@@ -93,6 +137,8 @@
 		collapsed: boolean
 		models: ModelOption[]
 	}
+
+	const view: Ref<SheetView> = ref<SheetView>('list')
 
 	const search: Ref<string> = ref<string>('')
 	/** 折叠态持久化：桌面 model-dropdown-ui.js:40-51 localStorage 同款，跳页与重启后保留 */
@@ -118,27 +164,126 @@
 		}
 	}
 
-	const searchStyle: UTSJSONObject = { backgroundColor: 'var(--color-bg)', borderRadius: '12px', marginBottom: '10px' }
 	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);')
+
+	/* ---- 搜索框键盘接管（app-plus-sheet 同款纪律）----
+	   输入框 adjust-position=false 后系统不再整页上推，键盘高度经 keyboardheightchange
+	   上报，由 app-sheet 把弹层抬到键盘上方并压缩高度上限，列表始终完整可见。
+	   非聚焦态只接受 0 帧：blur 后个别机型还会补发一帧非零，无条件采纳会把已清零的
+	   抬升重新顶起来且无人再清。 */
+	const keyboardHeight: Ref<number> = ref<number>(0)
+	const searchFocused: Ref<boolean> = ref<boolean>(false)
+	let searchInputFocused: boolean = false
+	// 双抬防护：部分机型（华为 EMUI 等）即使 adjust-position=false 仍会压缩 WebView 视口
+	//（等效 adjustResize），弹层本来就已贴在键盘上方，再抬一次 = 双倍抬升。
+	// 聚焦瞬间记窗口高度基线，键盘帧到达时重读，视口已缩则不抬。
+	let focusWindowHeight: number = -1
+
+	function onSearchFocus(): void {
+		searchInputFocused = true
+		searchFocused.value = true
+		focusWindowHeight = uni.getWindowInfo().windowHeight
+	}
+
+	function onSearchBlur(): void {
+		searchInputFocused = false
+		searchFocused.value = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
+	}
+
+	function onSearchKeyboard(e: UniInputKeyboardHeightChangeEvent): void {
+		const h: number = e != null && e.detail != null ? e.detail.height : 0
+		if (!searchInputFocused && h > 0) return
+		if (h <= 0) {
+			keyboardHeight.value = 0
+			return
+		}
+		if (focusWindowHeight > 0) {
+			const now: number = uni.getWindowInfo().windowHeight
+			// 容差：状态栏/导航条微抖不算 resize
+			if (focusWindowHeight - now > Math.max(40, h / 2)) {
+				keyboardHeight.value = 0
+				return
+			}
+		}
+		keyboardHeight.value = h
+	}
+	const cellStyle: UTSJSONObject = { backgroundColor: 'transparent', padding: '14px' }
+	const titleStyle: UTSJSONObject = { color: 'var(--color-text)', fontSize: '14px', fontWeight: '700' }
+	const valueStyle: UTSJSONObject = { color: 'var(--color-text-secondary)', fontSize: '13px', marginRight: '5px' }
 
 	const env = useRunEnv()
 	const modelList = env.models
-	const thinkList = env.thinkLevels
 	const contextList = env.contextWindows
-	/** 顶层 ref 绑定（模板对嵌套 ref 不做自动解包，直接写 env.xxx.value 在 UTS 模板里不可靠） */
-	const thinkSelectable = env.thinkSelectable
+	/** 思考档位表：受控（detached）模式按**宿主那份**模型算（只读，不动全局会话的档位），
+	 *  其余与输入框同源（env 当前模型）。 */
+	const thinkList: ComputedRef<LevelOption[]> = computed<LevelOption[]>((): LevelOption[] => {
+		if (props.detached) return thinkLevelsForModel(props.model)
+		return env.thinkLevels.value
+	})
+	/** 顶层绑定（模板对嵌套 ref 不做自动解包，直接写 env.xxx.value 在 UTS 模板里不可靠） */
+	const thinkSelectable: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		if (props.detached) return thinkList.value.length > 1
+		return env.thinkSelectable.value
+	})
 
-	const currentModel: ComputedRef<string> = computed<string>((): string => env.modelValue.value)
-	const currentThink: ComputedRef<string> = computed<string>((): string => env.thinkValue.value)
-	const currentContext: ComputedRef<string> = computed<string>((): string => env.contextValue.value)
+	/** 当前值来源：默认读全局 env（首页/对话页与输入框同源）；detached 时取宿主传的 props
+	 *  （定时任务面板用它自己的那一份选择，绝不去读写聊天会话的模型/档位）。 */
+	const currentModel: ComputedRef<string> = computed<string>((): string => props.detached ? props.model : env.modelValue.value)
+	const currentThink: ComputedRef<string> = computed<string>((): string => props.detached ? props.think : env.thinkValue.value)
+	const currentContext: ComputedRef<string> = computed<string>((): string => props.detached ? props.context : env.contextValue.value)
+	const currentModelName: ComputedRef<string> = computed<string>((): string => {
+		const found: ModelOption | undefined = findCurrentEntry(modelList.value, currentModel.value)
+		if (found != undefined) return shortName(found)
+		// 未选模型（detached 的空串 = 跟随默认模型）时不显示空的「当前模型：」
+		if (currentModel.value.length === 0) return t('model.config.followDefault')
+		return currentModel.value
+	})
+	/** 带插值的词条必须收进脚本（与 app-artifact-sheet 的 fileMeta 同口径）：
+	 *  本地 t 只接受 key，模板里传第二参在 UTS 编译期就会报参数个数不匹配。 */
+	const currentModelText: ComputedRef<string> = computed<string>((): string => {
+		return i18n.global.t('model.config.current', { name: currentModelName.value })
+	})
 	const thinkLabel: ComputedRef<string> = computed<string>((): string => {
 		const found: LevelOption | undefined = thinkList.value.find((item: LevelOption): boolean => item.value === currentThink.value)
-		return found != null ? found.name : props.think
+		if (found != null) return found.name
+		if (props.detached) return currentThink.value.length > 0 ? currentThink.value : t('model.config.followDefault')
+		return props.think
 	})
 	const contextLabel: ComputedRef<string> = computed<string>((): string => {
 		const found: LevelOption | undefined = contextList.value.find((item: LevelOption): boolean => item.value === currentContext.value)
-		return found != null ? found.name : props.context
+		if (found != null) return found.name
+		if (props.detached) return props.context.length > 0 ? props.context : t('model.config.followDefault')
+		return props.context
 	})
+
+	const sheetTitle: ComputedRef<string> = computed<string>((): string => {
+		if (view.value === 'config') return t('model.config.title')
+		if (view.value === 'think') return t('home.model.think')
+		if (view.value === 'context') return t('home.model.context')
+		return t('home.model.title')
+	})
+	/** 三级页当前渲染的选项清单与选中值（思考 / 上下文共用同一套单选行） */
+	const optionRows: ComputedRef<LevelOption[]> = computed<LevelOption[]>((): LevelOption[] => {
+		return view.value === 'think' ? thinkList.value : contextList.value
+	})
+	const optionCurrent: ComputedRef<string> = computed<string>((): string => {
+		return view.value === 'think' ? currentThink.value : currentContext.value
+	})
+
+	/** 当前选中项（唯一）。【code review 修正】早前判定是「name 命中 或 model 命中」两条都算，
+	 *  于是 A 渠道的 name="A-gpt-4o" 与 B 渠道的裸 model="gpt-4o" 会同时打勾、当前组也按先命中的那条算，
+	 *  与桌面 app-history.js:5768「只比 name」不一致。
+	 *  现在：先按 name 精确命中（settings.models 的 key，全局唯一），全清单都没有 name 命中时
+	 *  才退回裸 model 兜底（会话回读未归一时 modelValue 可能是裸 id）。三处调用共用同一口径，
+	 *  避免「打勾的行」和「默认展开的组」不是同一个。 */
+	function findCurrentEntry(list: ModelOption[], current: string): ModelOption | undefined {
+		if (current.length === 0) return undefined
+		const byName: ModelOption | undefined = list.find((item: ModelOption): boolean => item.name === current)
+		if (byName != undefined) return byName
+		return list.find((item: ModelOption): boolean => item.model === current)
+	}
 
 	function providerIdOf(item: ModelOption): string {
 		return item.providerId.length > 0 ? item.providerId : (item.provider.length > 0 ? item.provider : '__other__')
@@ -162,42 +307,48 @@
 		return name != null && name.length > 0 ? name : id
 	}
 
-	/** 严格保序分段（桌面 ModelListOrder.buildEntries 同款）：只与紧邻上一模型比较，
-	 *  服务商名可交错出现多段，绝不跨段聚合（model-dropdown-ui.js:127-128）。 */
+	/** 按渠道归并分组（桌面 GourdModelDropdown.toSegments 同款，model-dropdown-ui.js:144-175）：
+	 *  同一渠道的模型即使被其它渠道隔开，也只出一个标题——组位置取该渠道首次出现处，
+	 *  组内保持接口顺序。改前是「严格相邻分段」，内核 settings.models 是 IndexMap，
+	 *  「同步模型」对已存在条目原地更新不挪位、新条目追加尾部，于是同渠道会被切成多段，
+	 *  弹层里渲染出两个同名标题（用户看到「Aionly 6 个」+「Aionly 1 个」），与桌面不一致。 */
 	const allGroups: ComputedRef<ProviderGroup[]> = computed<ProviderGroup[]>((): ProviderGroup[] => {
 		const groups: ProviderGroup[] = []
+		const indexById: Map<string, number> = new Map<string, number>()
 		modelList.value.forEach((item: ModelOption): void => {
 			const id: string = providerIdOf(item)
-			const previous: ProviderGroup | undefined = groups.length > 0 ? groups[groups.length - 1] : undefined
-			if (previous != undefined && previous.id === id) {
-				previous.models.push(item)
+			const at: number | undefined = indexById.get(id)
+			if (at != undefined) {
+				groups[at].models.push(item)
 				return
 			}
-			const key: string = id + '#' + groups.length.toString()
-			groups.push({ key, id, name: providerNameOf(id), count: 0, collapsed: false, models: [item] })
+			indexById.set(id, groups.length)
+			// 组键就是渠道 id：同渠道只会有一个组，折叠记忆与计数都按它走
+			groups.push({ key: id, id, name: providerNameOf(id), count: 0, collapsed: false, models: [item] })
 		})
-		const current: ModelOption | undefined = modelList.value.find((item: ModelOption): boolean => item.name === currentModel.value || item.model === currentModel.value)
-		const activeId: string = current != null ? providerIdOf(current) : ''
-		// 【阈值按「去重后的服务商数」判，不是段数】同一服务商可切成多段（保序不聚合），
-		// 用段数会让「只有 1 家服务商、但被切成 4 段」误触发全折叠，
-		// 桌面 isCollapsed 用的是 ctx.groupCount（服务商数）。
-		const distinct: string[] = []
-		groups.forEach((group: ProviderGroup): void => {
-			if (distinct.indexOf(group.id) < 0) distinct.push(group.id)
-		})
+		const current: ModelOption | undefined = findCurrentEntry(modelList.value, currentModel.value)
+		const activeId: string = current != undefined ? providerIdOf(current) : ''
 		groups.forEach((group: ProviderGroup): void => {
 			group.count = group.models.length
-			// 【折叠态按服务商 id 记忆，不按段实例键】桌面 groupKey(provider) 同款：
-			// 用段键会记住一个已经不存在的段编号，下次重开弹层所有组都回到默认策略，
-			// 用户手动展开过的服务商白展开一次（表现为「折叠记忆时好时坏」）。
+			// 【折叠态按服务商 id 记忆】桌面 groupKey(provider) 同款：只有用户显式操作过的渠道
+			// 才走记忆值，其余按默认策略（渠道数 ≥3 时只展开当前模型所在渠道）。
 			const memorized: boolean | undefined = collapsedGroups.value[group.id]
-			group.collapsed = memorized != null ? memorized : (distinct.length >= 3 && group.id !== activeId)
+			group.collapsed = memorized != null ? memorized : (groups.length >= 3 && group.id !== activeId)
 		})
 		return groups
 	})
 
+	/** 空态文案：列表本身为空（未连设备/未同步）走 model.empty；搜索无命中走 model.searchEmpty。
+	 *  【code review 修正】改前两者共用 model.empty「暂无可用模型，请先连接设备」，
+	 *  用户搜一个不存在的词却被告知「请先连接设备」，与桌面 history.model_search_empty 不一致。 */
+	const emptyText: ComputedRef<string> = computed<string>((): string => {
+		return search.value.trim().length > 0 ? t('model.searchEmpty') : t('model.empty')
+	})
+
 	const visibleGroups: ComputedRef<ProviderGroup[]> = computed<ProviderGroup[]>((): ProviderGroup[] => {
-		const terms: string[] = search.value.trim().toLowerCase().split(' ').filter((term: string): boolean => term.length > 0)
+		// 分词口径对齐桌面 parseQuery（model-dropdown-ui.js:88-92）：按任意空白切分后 AND 匹配。
+		// 改前只 split(' ')，连续空格/制表符/全角空格会留下空串或整段当一个词。
+		const terms: string[] = search.value.trim().toLowerCase().split(/\s+/).filter((term: string): boolean => term.length > 0)
 		return allGroups.value.map((group: ProviderGroup): ProviderGroup => {
 			if (terms.length === 0) {
 				return { key: group.key, id: group.id, name: group.name, count: group.count, collapsed: group.collapsed, models: group.models }
@@ -207,10 +358,28 @@
 				const hay: string = (item.name + ' ' + item.model + ' ' + item.desc + ' ' + item.provider).toLowerCase()
 				return terms.every((term: string): boolean => hay.indexOf(term) >= 0)
 			})
-			// 搜索期间全部展开（桌面 model-dropdown-ui.js:210 同款）
+			// 搜索期间全部展开（桌面 model-dropdown-ui.js:241 同款）
 			return { key: group.key, id: group.id, name: group.name, count: matched.length, collapsed: false, models: matched }
 		}).filter((group: ProviderGroup): boolean => group.models.length > 0)
 	})
+
+	/** 选中项（唯一）——模板打勾与 allGroups 的「当前渠道」共用这一份，口径不会再各算各的。 */
+	const currentEntry: ComputedRef<ModelOption | undefined> = computed<ModelOption | undefined>((): ModelOption | undefined => {
+		return findCurrentEntry(modelList.value, currentModel.value)
+	})
+
+	function isCurrent(item: ModelOption): boolean {
+		const entry: ModelOption | undefined = currentEntry.value
+		return entry != undefined && entry.name === item.name
+	}
+
+	/** 模型描述：与模型 id 完全相同时属冗余信息（名称行已展示），不再重复渲染第二行
+	 *  （桌面 app-history.js:5763-5765 同款）。 */
+	function descOf(item: ModelOption): string {
+		const desc: string = item.desc
+		if (desc.length === 0 || desc === item.model || desc === item.name) return ''
+		return desc
+	}
 
 	function shortName(item: ModelOption): string {
 		const prefix: string = item.provider + '-'
@@ -218,13 +387,22 @@
 	}
 
 	function syncOptions(): void {
+		// 受控模式绝不去 sync 全局会话：那会把聊天会话的思考档/上下文按本面板的模型重算
+		//（见 thinkLevelsForModel 注释）。档位表已由 thinkList 按 props.model 只读算好。
+		if (props.detached) return
 		env.syncOptionsForModel(currentModel.value)
 	}
 
 	watch((): boolean => props.visible, (visible: boolean): void => {
 		if (!visible) return
+		// 每次打开都回到模型清单：二级/三级页是本次点进去的临时层级，不跨开关保留
+		view.value = 'list'
 		// 桌面 model-selector.js:362-366：打开只清搜索词，折叠态持久化，不清空
 		search.value = ''
+		// 键盘抬升一并清零：输入框若因弹层收起被直接卸载，不保证派发 blur
+		searchInputFocused = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
 		syncOptions()
 		env.refreshModels()
 	})
@@ -256,21 +434,96 @@
 		}
 	}
 
+	/** 进配置页：搜索栏（仅在清单页渲染）被卸载，不保证派发 blur → 抬升清零 */
+	function onOpenConfig(): void {
+		searchInputFocused = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
+		view.value = 'config'
+	}
+
+	/** 返回：三级 → 二级配置页；二级 → 一级清单 */
+	function onBack(): void {
+		view.value = view.value === 'list' ? 'list' : (view.value === 'config' ? 'list' : 'config')
+		// 离开清单页时搜索栏被 v-if 卸载，不保证派发 blur → 键盘抬升必须一并清零，
+		// 否则弹层会停在「被键盘顶起」的半空（app-plus-sheet resetSearch 同款纪律）
+		searchInputFocused = false
+		focusWindowHeight = -1
+		keyboardHeight.value = 0
+	}
+
+	/** 物理返回键：三级 → 二级 → 一级，逐级回退；只有在一级才交回宿主关弹层。
+	 *  旧实现没有这一环：Android 返回键在三级页会直接把整个弹层关掉，
+	 *  用户「点错了想退一步」却连弹层一起丢了（与 app-plus-sheet 的 handleBack 同款职责）。 */
+	function handleBack(): boolean {
+		if (!props.visible) return false
+		if (view.value === 'list') {
+			// 【code review 修正】返回键直接收整个弹层时，搜索框还聚焦着：输入框随弹层
+			// 卸载不保证派发 blur，宿主的 searchFocused 会停在 true——下次打开弹层
+			// :focus 绑定立即重新聚焦、键盘自动弹出，用户还没点搜索就被顶起来。
+			// 与 onBack / onOpenConfig 同口径：收起前先显式收掉聚焦与键盘抬升。
+			searchFocused.value = false
+			searchInputFocused = false
+			focusWindowHeight = -1
+			keyboardHeight.value = 0
+			return false
+		}
+		onBack()
+		return true
+	}
+
+	defineExpose({ handleBack })
+
 	/** 选中即生效：对齐桌面 selectModel/selectThinking/selectContext，无确认按钮。
-	 *  三个值始终传「原始码」，由 useRunEnv 统一落到对应 sessionId。 */
+	 *  三个值始终传「原始码」，由 useRunEnv 统一落到对应 sessionId。
+	 *  kind 标明用户点的是哪一项：只有被点中的那项才算显式选择。 */
 	function onPickModel(name: string): void {
-		emit('change', name, currentThink.value, currentContext.value)
+		emit('change', name, currentThink.value, currentContext.value, 'model')
 	}
 	function onPickThink(value: string): void {
-		emit('change', currentModel.value, value, currentContext.value)
+		emit('change', currentModel.value, value, currentContext.value, 'think')
 	}
 	function onPickContext(value: string): void {
-		emit('change', currentModel.value, currentThink.value, value)
+		emit('change', currentModel.value, currentThink.value, value, 'context')
+	}
+	function onPickOption(value: string): void {
+		if (view.value === 'think') {
+			onPickThink(value)
+		} else {
+			onPickContext(value)
+		}
+		// 选完回配置页，可继续改另一项（与 app-run-sheet 选完回主页面同款）
+		view.value = 'config'
 	}
 </script>
 
 <style lang="scss">
 	.app-model {
+		/* 搜索栏（app-plus-sheet 同款自绘）：容器透明、只有胶囊条有底色 */
+		&__search {
+			margin: 0 2px 12px;
+			background-color: transparent;
+		}
+
+		&__search-bar {
+			flex-direction: row;
+			align-items: center;
+			height: 40px;
+			padding: 0 12px;
+			border-radius: 20px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__search-input {
+			flex: 1;
+			min-width: 0;
+			height: 40px;
+			margin: 0 8px;
+			font-size: 14px;
+			color: var(--color-text);
+			background-color: transparent;
+		}
+
 		&__list {
 			width: 100%;
 			flex-direction: column;
@@ -283,23 +536,35 @@
 		}
 
 		&__group {
-			margin-bottom: 6px;
+			margin-bottom: 10px;
 		}
 
+		/* 渠道商组头：实底徽标 + 加粗标题 + 计数胶囊，视觉上与模型行彻底分层 */
 		&__group-head {
 			flex-direction: row;
 			align-items: center;
-			padding: 6px 10px;
-			background-color: var(--color-bg);
+			min-height: 46px;
+			padding: 8px 10px;
+			border-radius: 14px;
+			background-color: var(--color-bg-card);
+		}
+
+		&__group-badge {
+			width: 28px;
+			height: 28px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 9px;
+			background-color: var(--color-primary);
 		}
 
 		&__group-name {
 			flex: 1;
 			min-width: 0;
-			margin-left: 8px;
-			font-size: 13px;
+			margin-left: 10px;
+			font-size: 15px;
 			font-weight: 700;
-			color: var(--color-text-secondary);
+			color: var(--color-text);
 			overflow: hidden;
 			text-overflow: ellipsis;
 			white-space: nowrap;
@@ -307,28 +572,49 @@
 
 		&__group-count {
 			margin-left: 8px;
-			font-size: 11px;
-			color: var(--color-text-tertiary);
+			padding: 2px 8px;
+			border-radius: 10px;
+			background-color: var(--color-bg);
+			font-size: 12px;
+			color: var(--color-text-secondary);
 		}
 
 		&__group-body {
 			flex-direction: column;
-			padding: 0 4px;
+			padding: 4px 0 0;
 		}
 
+		/* 模型行：整行可点，最小 50px 高（触控热区 ≥ 48dp），无图标——图标只留给渠道商 */
 		&__row {
 			flex-direction: row;
 			align-items: center;
-			padding: 7px 10px;
-			/* 桌面端过程行同款：透明底、无边框、无圆角，模型行只靠文字与勾选区分 */
+			min-height: 50px;
+			margin-top: 4px;
+			padding: 10px 12px;
+			border-radius: 14px;
+			border-width: 1px;
+			border-style: solid;
+			/* 【code review 修正】改前用 --color-border-light：亮色下它与 --color-bg-card 同为 #f4f4f5，
+			   边框与卡片底同色 = 这 1px 边框等于没画（暗色下两者也同为 #27272a）。行轮廓要真可见
+			   必须用 --color-border（亮 #e4e4e7 / 暗 #27272a）。 */
+			border-color: var(--color-border);
+			background-color: var(--color-bg-card);
+
+			&--on {
+				border-color: var(--color-primary);
+				background-color: var(--color-brand-soft);
+			}
+		}
+
+		&__row-texts {
+			flex: 1;
+			min-width: 0;
+			flex-direction: column;
 		}
 
 		&__row-name {
-			flex: 1;
-			min-width: 0;
-			margin-left: 8px;
-			font-size: 13px;
-			line-height: 19px;
+			font-size: 15px;
+			line-height: 21px;
 			color: var(--color-text);
 			overflow: hidden;
 			text-overflow: ellipsis;
@@ -340,93 +626,79 @@
 			color: var(--color-primary);
 		}
 
-		&__settings {
-			/* footer 区不参与高度压缩：模型列表再长也只压缩上面的滚动区，
-			   否则思考档位/上下文 chips 会被挤出可视区，表现为「没法选」 */
-			flex-shrink: 0;
-			margin: 4px 0 10px;
-			padding: 8px 10px;
-			border-radius: 12px;
-			background-color: var(--color-brand-soft);
+		&__row-desc {
+			margin-top: 2px;
+			font-size: 12px;
+			line-height: 17px;
+			color: var(--color-text-tertiary);
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+		}
+
+		/* ── 二级：模型配置 ── */
+		&__config {
 			flex-direction: column;
 		}
 
-		&__setting-label-row {
-			flex-direction: row;
-			align-items: center;
-			margin: 4px 0 6px;
-		}
-
-		&__setting-label {
-			flex: 1;
-			font-size: 12px;
-			font-weight: 700;
-			color: var(--color-text-secondary);
-		}
-
-		&__setting-value {
-			font-size: 11px;
+		&__current {
+			margin: 2px 0 14px;
+			font-size: 13px;
 			color: var(--color-text-tertiary);
 		}
 
-		&__chips {
-			flex-direction: row;
-			flex-wrap: wrap;
-			margin-bottom: 8px;
+		&__opt {
+			margin-bottom: 10px;
+			border-radius: 15px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: var(--color-bg-card) !important;
 		}
 
-		&__chip {
-			padding: 5px 10px;
-			margin: 0 6px 6px 0;
-			border-radius: 9px;
+		/* ── 三级：单选列表 ── */
+		&__options {
+			flex-direction: column;
+		}
+
+		&__option {
+			flex-direction: row;
+			align-items: center;
+			margin-bottom: 10px;
+			padding: 13px 14px;
+			border-radius: 15px;
 			border-width: 1px;
 			border-style: solid;
 			border-color: var(--color-border);
 			background-color: var(--color-bg-card);
+
+			&--on {
+				border-color: var(--color-primary);
+				background-color: var(--color-brand-soft);
+			}
 		}
 
-		&__chip--on {
-			border-color: var(--color-primary);
-			background-color: var(--color-primary);
-		}
-
-		&__chip-text {
-			font-size: 12px;
-			color: var(--color-text-secondary);
-		}
-
-		&__chip-text--on {
-			color: var(--color-text-inverse);
-			font-weight: 700;
-		}
-
-		&__foot {
-			flex-shrink: 0;
-			margin-top: 8px;
-			padding-top: 10px;
-			border-top-width: 1px;
-			border-top-style: solid;
-			border-top-color: var(--color-border);
-			flex-direction: row;
-			align-items: center;
-		}
-
-		&__foot-hint {
+		&__option-texts {
 			flex: 1;
-			font-size: 11px;
-			color: var(--color-text-tertiary);
+			min-width: 0;
+			flex-direction: column;
 		}
 
-		&__done {
-			padding: 9px 18px;
-			border-radius: 12px;
-			background-color: var(--color-primary);
-		}
-
-		&__done-text {
-			font-size: 13px;
+		&__option-name {
+			font-size: 14px;
 			font-weight: 700;
-			color: var(--color-text-inverse);
+			color: var(--color-text);
+
+			&--on {
+				color: var(--color-primary);
+			}
+		}
+
+		&__option-desc {
+			margin-top: 3px;
+			font-size: 11.5px;
+			line-height: 16px;
+			color: var(--color-text-tertiary);
 		}
 	}
 </style>

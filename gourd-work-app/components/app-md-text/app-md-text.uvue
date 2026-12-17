@@ -76,8 +76,12 @@
 				   （不再依赖 stretch 猜；不给 flex-grow：UCSS flex-basis 默认 none，grow 拿不到余量）；
 				 - 总宽超出视窗时溢出给横向 scroll-view 横滑，而不是把格压成竖排。 -->
 			<scroll-view v-else-if="seg.kind === 'table'" class="app-md-text__table-scroll" direction="horizontal"
-				:show-scrollbar="false">
-				<view class="app-md-text__table">
+				:show-scrollbar="false" @touchstart="onTableTouchStart" @touchmove="onTableTouchMove"
+				@touchend="onTableTouchEnd" @touchcancel="onTableTouchEnd">
+				<!-- 表体宽度必须【显式】由列宽之和给出：scroll-view 的子节点宽恰等于视窗宽时
+					 可滚动范围为 0（scrollWidth == clientWidth），表格滑不动、右侧列被永久裁掉。
+					 【2026-12-11 用户报障「内容没显示全 + 滑动时整体都在滑动」的真因之一】 -->
+				<view class="app-md-text__table" :style="tableBodyStyle(seg.rows)">
 					<view v-for="(row, ri) in seg.rows" :key="seg.key + '-r' + ri.toString()"
 						class="app-md-text__trow">
 						<view v-for="(cell, ci) in row.cells" :key="seg.key + '-c' + ri.toString() + '-' + ci.toString()"
@@ -150,12 +154,13 @@
 <script setup lang="ts">
 	import { computed, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
-	import { prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdCellPlain, mdCellText } from '@/utils/markdown-html.ts'
+	import { prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdTableBodyWidth, mdCellPlain, mdCellText } from '@/utils/markdown-html.ts'
 	import type { MdPart, MdTableRow, MdTableCell } from '@/utils/markdown-html.ts'
 	import { isHtmlPreviewable, mdCodeLang, HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
 	import { parseMarkdownBlocks } from '@/utils/markdown-parse.uts'
 	import type { MdBlock } from '@/utils/markdown-parse.uts'
 	import { useTheme } from '@/hooks/useTheme'
+	import { useViewport, CHAT_COLUMN_WIDTH } from '@/hooks/useViewport'
 	import { i18n } from '@/locale/i18n.ts'
 
 	defineOptions({
@@ -173,6 +178,7 @@
 	})
 
 	const { isDark } = useTheme()
+	const { isWide, windowWidth, paneWidth } = useViewport()
 
 	/** kind: 'rich' = rich-text 直渲；'code' = 原生代码容器（inner 为纯代码文本）；
 	 *  'quote' = 原生引用容器（html 为剥壳后的内部语义 HTML，已注样式）；
@@ -337,6 +343,14 @@
 		return cell.align.length > 0 ? 'text-align:' + cell.align + ';' : ''
 	}
 
+	/** 表格可用宽度（px）：气泡内容区宽（与 app-chat 的 msgColStyle + __msg 左右内边距
+	 *  18*2 同口径）。0 = 视口未就绪，退回自然宽度。 */
+	const tableAvail: ComputedRef<number> = computed<number>((): number => {
+		const col: number = isWide.value ? Math.min(CHAT_COLUMN_WIDTH + 36, paneWidth.value) : windowWidth.value
+		const w: number = col - 36
+		return w > 0 ? Math.floor(w) : 0
+	})
+
 	/** 表格第 ci 列的固定宽度样式（行主序渲染的列宽唯一来源）。
 	 *  【2026-12-06】列宽一致性不再依赖 column 容器的 stretch（列主序已撤销），
 	 *  改由 mdTableWidths 纯函数算死：同一列的每一格都拿到同一份 width/grow/shrink，
@@ -345,14 +359,61 @@
 	 *  【codereview 自审缺陷】列号越界（不规则行多于表头 / 空表）时必须给兜底而不是空串：
 	 *  空串意味着该格既无 width 也无 flex-shrink:0，会被 flex 压扁成竖排折行。 */
 	let widthsMemoRef: MdTableRow[] | null = null
+	let widthsMemoAvail: number = -1
 	let widthsMemo: string[] = []
+	let bodyMemoRef: MdTableRow[] | null = null
+	let bodyMemoAvail: number = -1
+	let bodyMemo: string = ''
 	function tableColStyle(rows: MdTableRow[], ci: number): string {
-		if (widthsMemoRef !== rows) {
-			widthsMemo = mdTableWidths(rows)
+		if (widthsMemoRef !== rows || widthsMemoAvail !== tableAvail.value) {
+			widthsMemo = mdTableWidths(rows, tableAvail.value)
 			widthsMemoRef = rows
+			widthsMemoAvail = tableAvail.value
 		}
 		if (ci < widthsMemo.length) return widthsMemo[ci]
 		return 'width:56px;flex-shrink:0;'
+	}
+
+	/** 表体显式宽度（与列宽同源求和）。
+	 *  【2026-12-11 用户报障「表格内容没显示全」】表体此前写死 width:100%，恰等于
+	 *  scroll-view 视窗宽 → 可滚动范围 0，右侧列被永久裁掉且滑不动。 */
+	function tableBodyStyle(rows: MdTableRow[]): string {
+		if (bodyMemoRef !== rows || bodyMemoAvail !== tableAvail.value) {
+			bodyMemo = mdTableBodyWidth(rows, tableAvail.value)
+			bodyMemoRef = rows
+			bodyMemoAvail = tableAvail.value
+		}
+		return bodyMemo
+	}
+
+	/** 表格内横滑手势守卫：手指落在表格上并横向移动时，冒泡到外层的 touchmove
+	 *  会被全屏右滑开抽屉的手势接走（用户报障「滑动时整体都在滑动、还很容易触发
+	 *  侧栏划出」）。这里在表格上把「横向占优」的手势标记广播出去，页面级手势据此
+	 *  放弃本次右滑开抽屉；纵向手势照常冒泡（列表滚动不受影响）。
+	 *  跨组件通信走全局事件（uni.$emit / uni.$on），页面侧监听 $on('md-table-pan')。 */
+	const PAN_DX = 8
+	let panX: number = 0
+	let panY: number = 0
+	let panActive: boolean = false
+	function onTableTouchStart(e: TouchEvent): void {
+		if (e.touches.length !== 1) { panActive = false; return }
+		panX = e.touches[0].clientX
+		panY = e.touches[0].clientY
+		panActive = true
+	}
+	function onTableTouchMove(e: TouchEvent): void {
+		if (!panActive || e.touches.length === 0) return
+		const dx: number = Math.abs(e.touches[0].clientX - panX)
+		const dy: number = Math.abs(e.touches[0].clientY - panY)
+		if (dx > PAN_DX && dx > dy) {
+			// 横向占优：本次手势归表格横滑，外层禁止开抽屉
+			uni.$emit('md-table-pan', true)
+			panActive = false
+		}
+	}
+	function onTableTouchEnd(): void {
+		panActive = false
+		uni.$emit('md-table-pan', false)
 	}
 
 	/* 【codereview · 删除「表格量高 + 显式窗高」整块】
@@ -501,13 +562,19 @@
 		}
 
 		/* 表体：column 方向按行堆叠（每行一个 row 容器，行内按列并排）。
-		   【codereview 自审】width:100% 必须在此给：列宽由 mdTableWidths 算死且 UCSS 的
-		   flex-basis 默认是 none（flex-grow 拿不到余量），表体若不铺满，窄表会缩在左侧
-		   留出右侧空白（PC .md-content table 是 width:100%）。总宽超出时仍溢出给横滑。
-		   外框 top/left 由表体画（单元格只画 right/bottom → 类 border-collapse，1px 不叠）。 */
+		   【2026-12-11 用户报障「表格内容没显示全」· 关键修复】
+		   此处【禁止】再写 width:100%：横向 scroll-view 的子节点宽度恰等于视窗宽时，
+		   scrollWidth == clientWidth → 可滚动范围为 0，表格滑不动、右侧列被永久裁掉。
+		   表体宽度改由 tableBodyStyle 内联给出（= 各列最终宽度之和，与列宽同源），
+		   窄表铺满气泡、超宽表真正可横滑。flex-shrink:0 保证不被 scroll-view 压回视窗宽。 */
 		&__table {
-			width: 100%;
 			flex-direction: column;
+			flex-shrink: 0;
+			/* 【codereview 缺陷 ② · 2026-12-12】盒模型必须显式声明：内联 width 由
+			   mdTableBodyWidth 给出且【已含】本容器 1px 左边框（与 mdTableWidths 同源），
+			   若引擎默认是 content-box，边框会额外溢出 → 末列右边缘被裁。
+			   仓内 rice-ui 组件一律显式写 border-box，这里补齐同一纪律。 */
+			box-sizing: border-box;
 			border-top-width: 1px;
 			border-top-style: solid;
 			border-top-color: var(--color-border);
@@ -533,6 +600,11 @@
 		   在 class 里重复声明会与内联值打架，改一处漏一处）。
 		   UCSS 纪律：border/padding 拆单边；色走主题变量。 */
 		&__tcell {
+			/* 【codereview 缺陷 ② · 2026-12-12】内联 width（tableColStyle）已含左右内距
+			   12+12 与本容器 1px 右边框（mdTableWidths 同源口径）；显式 border-box 保证
+			   「内联 width == 实际占位」，列宽之和才能精确等于表体宽度。缺这句时若引擎
+			   默认 content-box，每格实际占位多 25px → 右侧整列被裁（内容显示不全）。 */
+			box-sizing: border-box;
 			border-right-width: 1px;
 			border-right-style: solid;
 			border-right-color: var(--color-border);

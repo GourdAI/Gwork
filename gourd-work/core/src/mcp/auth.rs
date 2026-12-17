@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 
 use super::oauth::{self, CredentialStore, StoredCredentials};
 use super::McpServerConfig;
@@ -618,6 +618,87 @@ impl AuthManager {
         }
     }
 
+    /// Publish a prepared flow only if it is still the connector's newest attempt.
+    ///
+    /// Hold `latest` through the session insertion: otherwise a newer `begin_flow`
+    /// could race between the generation check and `sessions.insert`, letting a
+    /// slow older discovery overwrite the newer session. The spawned task waits
+    /// behind a publish gate, and `latest` remains locked until insertion, so a
+    /// stale task cannot start protocol work and a fast completion cannot beat
+    /// publication.
+    async fn publish_session<F>(
+        &self,
+        name: &str,
+        status: AuthStatus,
+        generation: u64,
+        task: F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        // The task is spawned before checking `latest`, but cannot begin its
+        // protocol work until publication succeeds. On a stale attempt we can
+        // abort it (dropping resources such as a bound redirect listener) and
+        // drop the gate without ever allowing a token exchange to start.
+        let (publish_gate, wait_for_publish) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            if wait_for_publish.await.is_ok() {
+                task.await;
+            }
+        });
+
+        let latest = self.latest.lock().await;
+        if latest.get(name).copied() != Some(generation) {
+            drop(latest);
+            handle.abort();
+            drop(publish_gate);
+            let _ = handle.await;
+            anyhow::bail!("authorization flow superseded by a newer attempt");
+        }
+
+        // Keep `latest` locked until insertion, making the generation check and
+        // publication atomic with respect to `begin_flow`. Lock acquisition may
+        // await here, but `sessions` is never held across an await.
+        let mut sessions = self.sessions.lock().await;
+        let replaced = sessions.insert(
+            name.to_string(),
+            Session {
+                status,
+                handle: Some(handle),
+                generation,
+            },
+        );
+        let superseded = replaced.map(|mut replaced| {
+            if let Some(old_handle) = replaced.handle.take() {
+                old_handle.abort();
+            }
+            replaced.generation
+        });
+        drop(sessions);
+        drop(latest);
+        // 被顶替的那一轮必须留一条失败终态，口径与 `cancel` / `abort` 完全一致：
+        // `handle.abort()` 直接丢弃任务 future，其 `finish(..)` **永远不会执行**，
+        // 留档表里仍是 `None`，外部观察者（授权后自动重连的协程，见
+        // `mcp_auth_api::spawn_reconnect_after_authorization`）只能空转到自己的超时
+        // （`timeout_secs + 60`，最长 660s）。
+        //
+        // 这条分支只有在「两个并发 start 都已过了各自的 `abort()`，后完成的那次
+        // 在这里顶掉先完成的那次」时才会命中 —— 此时先完成的那一轮从未被 `abort()`
+        // 摘掉，因此不能指望 `abort()` 替它留档。
+        //
+        // 顺序与 `cancel` / `abort` 一致：先 `drop(sessions)` 再取 `outcomes`
+        // （锁顺序 sessions → outcomes，绝不交叉持锁）。写旧代号是安全的：
+        // `outcome_of` 按代号过滤，新一轮的 `finish` 随后会无条件覆写同一个槽位。
+        if let Some(superseded) = superseded {
+            self.outcomes
+                .lock()
+                .await
+                .insert(name.to_string(), FlowOutcome { generation: superseded, ok: false });
+        }
+        let _ = publish_gate.send(());
+        Ok(())
+    }
+
     /// The overall browser-callback budget for a connector, in seconds.
     ///
     /// Single source of truth shared by `start` (which enforces it) and the
@@ -738,7 +819,7 @@ impl AuthManager {
         // Resolve the budget before spawning: the task must own every value it
         // uses, so it cannot borrow `config` (or any other caller stack frame).
         let timeout = Duration::from_secs(Self::auth_timeout_secs(config));
-        let handle = tokio::spawn(async move {
+        let task = async move {
             let outcome = complete_flow(
                 &client,
                 listener,
@@ -758,17 +839,18 @@ impl AuthManager {
                     // still sets Done/Failed, so correctness never depends on it.
                     if let Ok(mut sessions) = phase_mgr.sessions.try_lock() {
                         if let Some(s) = sessions.get_mut(&phase_name) {
-                            s.status.phase = AuthPhase::Exchanging;
+                            if s.generation == generation {
+                                s.status.phase = AuthPhase::Exchanging;
+                            }
                         }
                     }
                 },
             )
             .await;
             mgr.finish(&name_owned, generation, outcome).await;
-        });
+        };
 
-        let mut sessions = self.sessions.lock().await;
-        sessions.insert(name.to_string(), Session { status, handle: Some(handle), generation });
+        self.publish_session(name, status, generation, task).await?;
         Ok(authorization_url)
     }
 
@@ -905,16 +987,16 @@ impl AuthManager {
             spec.device_poll_interval_secs,
             device.poll_interval_secs(),
         );
-        let handle = tokio::spawn(async move {
+        let task = async move {
             let outcome = complete_device_flow(
                 &client, &token_endpoint, &registration, &device,
                 &server_url, &issuer, &meta, store.as_ref(), poll_base, transient_budget,
             ).await;
             mgr.finish(&name_owned, generation, outcome).await;
-        });
+        };
 
-        let mut sessions = self.sessions.lock().await;
-        sessions.insert(name.to_string(), Session { status: status.clone(), handle: Some(handle), generation });
+        self.publish_session(name, status.clone(), generation, task)
+            .await?;
         Ok(status)
     }
 
@@ -1868,10 +1950,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 端到端钉住「领号后失败 → 撤孤儿代号」的接线：`start` 在 PRM 拉取阶段失败
-    /// （用一个无法解析的主机名），返回 Err 之后 `generation_of` 必须是 `None`。
-    ///
-    /// 上一条测试只测了 `abandon_flow` 本身；这条测的是 `start` **真的调了它**。
+    /// 发布必须同时满足「代号仍最新」与「后台任务已可运行」：stale publish 不得覆盖
+    /// 当前会话，且新 spawn 的旧任务必须在 helper 返回前被 abort/drop。另验证缺失代号、
+    /// 正常替换会话（abort 旧 handle）及正常 finish 路径。
+    #[tokio::test]
+    async fn publish_session_rejects_stale_and_missing_generations() {
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gwork-mcp-publish-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mgr = AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json")));
+        let status = |phase| AuthStatus {
+            phase,
+            authorization_url: None,
+            error: None,
+            user_code: None,
+            verification_uri: None,
+            expires_in: None,
+            name: "same".into(),
+            started_at: 0,
+        };
+
+        let old = mgr.begin_flow("same").await;
+        let new = mgr.begin_flow("same").await;
+        let current_task_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let current_drop_flag = DropFlag(Arc::clone(&current_task_dropped));
+        mgr.publish_session(
+            "same",
+            status(AuthPhase::WaitingForBrowser),
+            new,
+            async move {
+                let _drop_flag = current_drop_flag;
+                std::future::pending::<()>().await;
+            },
+        )
+        .await
+        .unwrap();
+
+        let stale_task_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_drop_flag = DropFlag(Arc::clone(&stale_task_dropped));
+        let err = mgr
+            .publish_session(
+                "same",
+                status(AuthPhase::Preparing),
+                old,
+                async move {
+                    let _drop_flag = stale_drop_flag;
+                    std::future::pending::<()>().await;
+                },
+            )
+            .await
+            .expect_err("an old generation must not publish");
+        assert!(err.to_string().contains("superseded"));
+        assert!(
+            stale_task_dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "stale spawned task must be aborted and dropped"
+        );
+        assert!(
+            !current_task_dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "rejecting stale publish must preserve the current task"
+        );
+        assert_eq!(mgr.status("same").await.unwrap().phase, AuthPhase::WaitingForBrowser);
+
+        let missing_task_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let missing_drop_flag = DropFlag(Arc::clone(&missing_task_dropped));
+        let err = mgr
+            .publish_session(
+                "missing",
+                status(AuthPhase::Preparing),
+                old,
+                async move {
+                    let _drop_flag = missing_drop_flag;
+                    std::future::pending::<()>().await;
+                },
+            )
+            .await
+            .expect_err("a missing latest generation must not publish");
+        assert!(err.to_string().contains("superseded"));
+        assert!(missing_task_dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(mgr.status("missing").await.is_none());
+
+        // 正常替换必须 abort 已发布的旧 handle，之后 finish 仍更新新一代会话和留档。
+        let latest = mgr.begin_flow("same").await;
+        mgr.publish_session("same", status(AuthPhase::Preparing), latest, async {})
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !current_task_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replaced session task must be aborted");
+        // 被顶替的那一轮必须立刻留一条失败终态：`handle.abort()` 丢弃任务 future，
+        // 其 `finish` 永远不会执行，留档表若仍是 `None`，外部观察者
+        // （授权后自动重连的协程）只能空转到自己的超时（最长 660s）。
+        assert_eq!(
+            mgr.outcome_of("same", new).await,
+            Some(false),
+            "顶替已发布会话时必须为旧代号留失败终态，口径同 cancel/abort"
+        );
+        mgr.finish("same", latest, Ok(())).await;
+        assert_eq!(mgr.status("same").await.unwrap().phase, AuthPhase::Done);
+        assert_eq!(mgr.outcome_of("same", latest).await, Some(true));
+        assert!(mgr.status("same").await.is_none(), "terminal status remains consumable once");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn start_rolls_back_the_generation_when_discovery_fails() {
         let dir = std::env::temp_dir().join(format!("gwork-mcp-startfail-{}", uuid::Uuid::new_v4()));

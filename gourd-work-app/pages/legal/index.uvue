@@ -1,0 +1,224 @@
+<template>
+	<view class="legal" :class="themeClass">
+		<view class="legal__nav">
+			<view class="legal__back" @click="onBack">
+				<rice-icon name="arrow-left" size="20px" color="var(--color-text-secondary)"></rice-icon>
+			</view>
+			<text class="legal__nav-title">{{ title }}</text>
+			<view class="legal__nav-spacer"></view>
+		</view>
+
+		<scroll-view class="legal__scroll" direction="vertical" :show-scrollbar="false">
+			<view class="legal__body" :style="colStyle">
+				<text v-if="phase === 'loading'" class="legal__hint">{{ t('legal.loading') }}</text>
+				<!-- 失败态必须带重试入口：协议接口走公网，弱网下偶发失败不能把用户困在空白页 -->
+				<view v-else-if="phase === 'error'" class="legal__error">
+					<text class="legal__error-text">{{ errorText }}</text>
+					<text class="legal__error-retry" @click="load">{{ t('legal.retry') }}</text>
+				</view>
+				<text v-else-if="phase === 'empty'" class="legal__hint">{{ t('legal.empty') }}</text>
+				<!-- 外链 / 整页 HTML：与后台 Web 端同口径（提示 + 「查看」按钮），
+					 正文交给系统 web-view 预览页承载（vapor rich-text 不支持脚本 / iframe）。 -->
+				<view v-else-if="phase === 'external'" class="legal__external">
+					<text class="legal__hint">{{ t('legal.external') }}</text>
+					<view class="legal__open" @click="openExternal">
+						<text class="legal__open-text">{{ t('legal.open') }}</text>
+					</view>
+				</view>
+				<app-md-text v-else :text="content" :complete="true"></app-md-text>
+			</view>
+		</scroll-view>
+	</view>
+</template>
+
+<script setup lang="ts">
+	import { computed, ref } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { onLoad, onResize, onUnload } from '@dcloudio/uni-app'
+	import { i18n } from '@/locale/i18n.ts'
+	import { useTheme } from '@/hooks/useTheme'
+	import { refreshViewport, formColumn } from '@/hooks/useViewport'
+	import { errorToMessage } from '@/utils/tools.ts'
+	import { gworkLegalDocument } from '@/utils/gwork-legal.ts'
+	import { legalDocOf, legalTitleKey, legalContentKind, isHttpUrl, LEGAL_KIND_EMPTY, LEGAL_KIND_URL, LEGAL_KIND_HTML } from '@/utils/legal.ts'
+	import { HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
+	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
+
+	const LOGIN_PAGE: string = '/pages/login/index'
+	const HTML_PREVIEW_PAGE: string = '/pages/html-preview/index'
+
+	const { themeClass } = useTheme()
+
+	const doc: Ref<string> = ref<string>('agreement')
+	const phase: Ref<string> = ref<string>('loading')
+	const content: Ref<string> = ref<string>('')
+	const errorText: Ref<string> = ref<string>('')
+
+	function t(key: string): string {
+		return i18n.global.t(key)
+	}
+
+	const title: ComputedRef<string> = computed<string>((): string => t(legalTitleKey(doc.value)))
+	// 宽屏内容列限宽居中（32 = body 左右 padding 16×2）
+	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))
+
+	/** 在途代次：重试与快速返回重入时，慢响应不得覆盖新状态 */
+	let loadGen: number = 0
+
+	function load(): void {
+		loadGen = loadGen + 1
+		const gen: number = loadGen
+		phase.value = 'loading'
+		errorText.value = ''
+		gworkLegalDocument(doc.value).then((raw: string): void => {
+			if (gen !== loadGen) return
+			content.value = raw
+			const kind: string = legalContentKind(raw)
+			if (kind === LEGAL_KIND_EMPTY) {
+				phase.value = 'empty'
+			} else if (kind === LEGAL_KIND_URL || kind === LEGAL_KIND_HTML) {
+				phase.value = 'external'
+			} else {
+				phase.value = 'ready'
+			}
+		}, (err: any): void => {
+			if (gen !== loadGen) return
+			errorText.value = errorToMessage(err)
+			phase.value = 'error'
+		})
+	}
+
+	/** 外链 / 整页 HTML → 复用 HTML 预览页（storage 一次性交接，载荷可远超 URL 长度上限） */
+	function openExternal(): void {
+		const payload: UTSJSONObject = {}
+		const body: string = content.value.trim()
+		if (isHttpUrl(body)) {
+			payload['src'] = body
+		} else {
+			payload['html'] = body
+		}
+		payload['title'] = title.value
+		try {
+			uni.setStorageSync(HTML_PREVIEW_KEY, JSON.stringify(payload))
+			uni.navigateTo({ url: HTML_PREVIEW_PAGE })
+		} catch (_e) {
+			console.warn('[legal] open document failed')
+		}
+	}
+
+	onLoad((options: OnLoadOptions): void => {
+		const raw = options['doc']
+		doc.value = legalDocOf(typeof raw === 'string' ? raw as string : '')
+		refreshViewport()
+		load()
+	})
+
+	onResize((_e: OnResizeOptions): void => { refreshViewport() })
+
+	// 离开页面即作废在途响应：用户返回登录页后慢响应不得再改本页状态
+	// （否则会把 phase 从 error/empty 改成 ready，页面已不可见但 content 仍被写）
+	onUnload((): void => { loadGen = loadGen + 1 })
+
+	function onBack(): void {
+		uni.navigateBack({
+			fail: () => {
+				uni.reLaunch({ url: LOGIN_PAGE })
+			}
+		})
+	}
+</script>
+
+<style lang="scss">
+	.legal {
+		flex: 1;
+		flex-direction: column;
+		padding-top: var(--status-bar-height);
+		padding-bottom: env(safe-area-inset-bottom);
+		background-color: var(--color-bg);
+
+		&__nav {
+			flex-direction: row;
+			align-items: center;
+			height: 54px;
+			padding: 0 14px;
+		}
+
+		&__back {
+			width: 32px;
+			height: 32px;
+			align-items: center;
+			justify-content: center;
+			border-radius: 10px;
+		}
+
+		&__nav-title {
+			flex: 1;
+			margin-left: 4px;
+			font-size: 16px;
+			font-weight: 720;
+			color: var(--color-text);
+		}
+
+		&__nav-spacer {
+			width: 32px;
+			height: 32px;
+		}
+
+		&__scroll {
+			flex: 1;
+			min-height: 0;
+		}
+
+		&__body {
+			padding: 8px 16px 28px;
+		}
+
+		&__hint {
+			padding-top: 40px;
+			font-size: 13px;
+			line-height: 20px;
+			text-align: center;
+			color: var(--color-text-tertiary);
+		}
+
+		&__error {
+			flex-direction: row;
+			align-items: center;
+			margin-top: 24px;
+			padding: 10px 12px;
+			border-radius: 12px;
+			background-color: var(--color-danger-bg);
+		}
+
+		&__error-text {
+			flex: 1;
+			font-size: 12px;
+			color: var(--color-error);
+		}
+
+		&__error-retry {
+			margin-left: 10px;
+			font-size: 12px;
+			font-weight: 700;
+			color: var(--color-primary);
+		}
+
+		&__external {
+			flex-direction: column;
+			align-items: center;
+		}
+
+		&__open {
+			margin-top: 16px;
+			padding: 10px 18px;
+			border-radius: 12px;
+			background-color: var(--color-primary);
+		}
+
+		&__open-text {
+			font-size: 13px;
+			font-weight: 700;
+			color: var(--color-text-inverse);
+		}
+	}
+</style>

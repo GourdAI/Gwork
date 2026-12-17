@@ -335,7 +335,7 @@ func TestResponsesReasoningReplay(t *testing.T) {
 		})
 	}
 	for _, endpoint := range []string{
-		"", "https://api.deepseek.com/v1", "https://api.deepseek.com:443",
+		"https://api.deepseek.com", "https://api.deepseek.com/v1", "https://api.deepseek.com:443",
 		"https://API.DEEPSEEK.COM", "https://Api.DeepSeek.Com:443/v1",
 	} {
 		t.Run("official "+endpoint, func(t *testing.T) {
@@ -363,7 +363,8 @@ func TestResponsesReasoningReplay(t *testing.T) {
 	t.Run("thinking disabled", func(t *testing.T) {
 		var req dto.OpenAIResponsesRequest
 		require.NoError(t, common.Unmarshal([]byte(`{"model":"deepseek-flash","reasoning":{"effort":"none"},"input":[`+call+`]}`), &req))
-		converted, err := finalize(nil, req)
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://api.deepseek.com"}}
+		converted, err := finalize(info, req)
 		require.NoError(t, err)
 		assert.Equal(t, req.Input, converted.(dto.OpenAIResponsesRequest).Input)
 	})

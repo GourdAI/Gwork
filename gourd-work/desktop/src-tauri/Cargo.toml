@@ -41,7 +41,7 @@ dirs.workspace = true
 # Loopback health probe for the in-process kernel (see wait_for_kernel).
 reqwest.workspace = true
 
-# ─── 远控通道（remote/ 子系统，自 gourd-ai-tauri 移植）─────────────────────
+# ─── 远程工作区（remote/ 子系统，自 gourd-ai-tauri 移植）───────────────────
 #
 # 版本纪律（与旧壳 Cargo.toml 逐条对齐，不得随意升级）：
 #

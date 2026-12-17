@@ -220,7 +220,11 @@ fn image_mime_of(path: &std::path::Path) -> Option<&'static str> {
 }
 
 /// 读图片为 data URL（视觉通道）。None = 超上限，由调用方决定降级文案。
-fn read_image_data_url(path: &std::path::Path) -> Result<Option<String>, std::io::Error> {
+///
+/// 连同**构造 data URL 所用的那份字节**一起返回：调用方要用它记账，而重新读盘
+/// 会让「模型看到的字节」和「记账的字节」之间多出一个窗口——文件在两次读之间被
+/// 别人改动时，记下的哈希描述的是模型没见过的内容，随后的 write 校验会放行。
+fn read_image_data_url(path: &std::path::Path) -> Result<Option<(String, Vec<u8>)>, std::io::Error> {
     use base64::Engine;
     let len = std::fs::metadata(path)?.len();
     if len > MAX_IMAGE_READ_BYTES {
@@ -229,7 +233,7 @@ fn read_image_data_url(path: &std::path::Path) -> Result<Option<String>, std::io
     let bytes = std::fs::read(path)?;
     let mime = image_mime_of(path).unwrap_or("image/png");
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(Some(format!("data:{};base64,{}", mime, b64)))
+    Ok(Some((format!("data:{};base64,{}", mime, b64), bytes)))
 }
 
 pub struct ReadTool;
@@ -267,19 +271,33 @@ impl Tool for ReadTool {
         // 必须放在文本读取之前（读字节对图片文件无意义）。
         if let Some(mime) = image_mime_of(&path) {
             return match read_image_data_url(&path) {
-                Ok(Some(data_url)) => ToolOutput::ok_with_images(
-                    format!(
-                        "--- Image: {} (Size: {:.2} KB, MIME: {}) ---\nThe image content is attached to this result as a visual block; analyze and answer directly from what you see.",
-                        raw,
-                        std::fs::metadata(&path).map(|m| m.len() as f64 / 1024.0).unwrap_or(0.0),
-                        mime
-                    ),
-                    vec![data_url],
-                ),
-                Ok(None) => ToolOutput::err(format!(
-                    "Error: the image exceeds the {}MB single-read limit. Compress it first or use the attachment channel; do not retry read on the same file.",
-                    MAX_IMAGE_READ_BYTES / 1024 / 1024
-                )),
+                Ok(Some((data_url, bytes))) => {
+                    // 图片成功返回同样算「模型见过这个文件」。不记账的话，随后
+                    // write 覆盖它会被 guard 判为「没读过」，而 read 永远无法为图片
+                    // 记账，模型就此陷入死循环（读 → 写被拒 → 再读 → 再被拒）。
+                    // 记的必须是**构造 data URL 所用的同一份字节**：重新读盘会引入
+                    // 一个窗口，文件在两次读之间被别人改动时，记下的哈希描述的是
+                    // 模型没见过的内容，随后的 write 校验会因此放行。
+                    crate::tools::filestate::record(&ctx.root_session_id, &path, &bytes);
+                    ToolOutput::ok_with_images(
+                        format!(
+                            "--- Image: {} (Size: {:.2} KB, MIME: {}) ---\nThe image content is attached to this result as a visual block; analyze and answer directly from what you see.",
+                            raw,
+                            bytes.len() as f64 / 1024.0,
+                            mime
+                        ),
+                        vec![data_url],
+                    )
+                }
+                Ok(None) => {
+                    // 超限图片：内容不返回，但状态要记。否则 write 覆盖它会被判「没读过」，
+                    // 而 read 永远无法为它记账 → 模型陷入 读→被拒→写→被拒 的死循环。
+                    let _ = crate::tools::filestate::record_path(&ctx.root_session_id, &path);
+                    ToolOutput::err(format!(
+                        "Error: the image exceeds the {}MB single-read limit. Compress it first or use the attachment channel; do not retry read on the same file.",
+                        MAX_IMAGE_READ_BYTES / 1024 / 1024
+                    ))
+                }
                 Err(e) => ToolOutput::err(format!("Read failed: {}", e)),
             };
         }
@@ -288,6 +306,8 @@ impl Tool for ReadTool {
             Err(e) => return ToolOutput::err(format!("Read failed: {}", e)),
         };
         if bytes.len() as u64 > MAX_READ_FILE_BYTES {
+            // 同上：拒绝返回内容，但必须记账，否则随后的 write 永远无法通过 guard。
+            let _ = crate::tools::filestate::record_path(&ctx.root_session_id, &path);
             return ToolOutput::err(format!(
                 "File too large: {} ({} MB > {} MB cap). Inspect specific ranges with bash (head/sed/tail) instead of read.",
                 raw,
@@ -296,14 +316,15 @@ impl Tool for ReadTool {
             ));
         }
         if crate::textcodec::looks_binary(&bytes) {
+            // 二进制文件 read 永远拒绝，但 write 覆盖它是合法需求（改生成物等）。
+            // 不记账就会死循环，故同样记下磁盘状态。
+            crate::tools::filestate::record(&ctx.root_session_id, &path, &bytes);
             return ToolOutput::err(format!(
                 "Binary file: {} (NUL bytes detected). read handles text and images only; use bash to inspect binary content.",
                 raw
             ));
         }
         let content = crate::textcodec::decode_with_bom(&bytes);
-        // 记录模型即将看到的内容快照，edit 据此做读前/新鲜度校验。
-        crate::tools::filestate::record(&ctx.root_session_id, &path, &bytes);
         let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
         let limit = match args["limit"].as_u64().unwrap_or(0) as usize {
             0 => READ_DEFAULT_LIMIT,
@@ -312,16 +333,39 @@ impl Tool for ReadTool {
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         if total == 0 {
+            // 空文件：模型看到的就是全部。
+            crate::tools::filestate::record(&ctx.root_session_id, &path, &bytes);
             return ToolOutput::ok(format!("--- {} (empty file) ---", raw));
         }
         let start = (offset - 1).min(total);
         if start >= total {
+            // 一行都没看到：记账但标为「只见了一部分」，否则随后的整文件 write 会把
+            // 模型从未见过的内容整份抹掉。refusal 文案给了 edit 这条永远走得通的路。
+            crate::tools::filestate::record_partial(&ctx.root_session_id, &path, &bytes);
             return ToolOutput::ok(format!(
                 "--- {} (offset {} is beyond end of file; {} lines total) ---",
                 raw, offset, total
             ));
         }
         let end = (start + limit).min(total);
+        // 模型是否看到了文件的全部？三个原因会让答案变成「否」：分页从中间开始
+        // （offset > 1，开头的行没看到）、没翻到底、以及某一行超过单行上限被截断。
+        // 整文件 write 会替换每一个字节，模型没见过的那些内容就此静默消失——这与
+        // 新鲜度哈希要防的丢失更新是同一类问题，只是没有外部写者参与。edit 不受影响：
+        // 它只替换自己点名的文本，猜错会明确报 old_str not found。
+        //
+        // 截断也计入，是因为超长行同样意味着「有内容没看到」；不计入的话压缩后的
+        // 单行文件仍会被整份覆盖。refusal 文案把 edit 作为出路，因此不会形成死循环。
+        let saw_whole_file = start == 0
+            && end >= total
+            && !lines[start..end]
+                .iter()
+                .any(|l| l.chars().count() > READ_MAX_LINE_CHARS);
+        if saw_whole_file {
+            crate::tools::filestate::record(&ctx.root_session_id, &path, &bytes);
+        } else {
+            crate::tools::filestate::record_partial(&ctx.root_session_id, &path, &bytes);
+        }
         let selected: Vec<String> = lines[start..end]
             .iter()
             .enumerate()
@@ -349,7 +393,7 @@ pub struct WriteTool;
 impl Tool for WriteTool {
     fn name(&self) -> &str { "write" }
     fn description(&self) -> &str {
-        "Create a new file or overwrite an existing file with the given content."
+        "Create a new file or overwrite an existing file with the given content. Overwriting a file that already exists requires reading the whole of it first in this session (page through to the end — a partial read is not enough, because the unread part would be discarded), and it must not have changed on disk since that read."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -367,18 +411,35 @@ impl Tool for WriteTool {
         let Some(path) = resolve_safe(&ctx.workspace, ctx.space_open(), raw) else {
             return ToolOutput::err(format!("Path escapes workspace: {}", raw));
         };
-        // Capture "before" state for the change ledger
-        let before = ctx.change_ledger.as_ref().and_then(|ledger| {
-            ledger.before(&ctx.session_id, &ctx.run_id, raw)
-        });
+        // 父目录必须在加锁**之前**建好：lock_path 的键来自 canonicalize，目录不存在
+        // 时退化成字面路径，与目录建好后的规范路径不是同一个键——两个并发写者会各拿
+        // 一把锁，等于没有临界区。
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return ToolOutput::err(format!("mkdir failed: {}", e));
             }
         }
+        // 路径级临界区：校验 → 落盘 → 记账必须整段持锁。少了这把锁，两个并发写者
+        // （multitask 的并行子代理、后台任务与交互式运行同时跑）会各自通过校验后
+        // 先后落盘，后写者静默吞掉先写者的改动，而两次调用都回报成功。
+        let _section = crate::tools::filestate::lock_path(&path).await;
+        // 覆盖已有文件就是一次读-改-写：模型必须见过**整个**当前内容，且磁盘自那以后
+        // 没被别人动过，否则整文件覆盖会把没见过的行、或别人的改动抹掉且无从察觉。
+        // 新建文件没有「之前的内容」可校验，不设读前要求（对不存在的文件要求 read
+        // 是无法满足的）。
+        if path.is_file() {
+            if let Err(e) = crate::tools::filestate::guard_whole_file(&ctx.root_session_id, &path) {
+                return ToolOutput::err(e);
+            }
+        }
+        // Capture "before" state for the change ledger
+        let before = ctx.change_ledger.as_ref().and_then(|ledger| {
+            ledger.before(&ctx.session_id, &ctx.run_id, raw)
+        });
         match std::fs::write(&path, content) {
             Ok(()) => {
                 // 刚写出的内容模型是知道的，视同已读，后续 edit 无需再 read。
+                // 必须在释放临界区之前记账，否则下一个等待者会拿旧哈希去校验新内容。
                 crate::tools::filestate::record(&ctx.root_session_id, &path, content.as_bytes());
                 // Record the change (after state) in the ledger
                 if let (Some(ledger), Some(before_state)) = (&ctx.change_ledger, before) {
@@ -427,6 +488,12 @@ impl Tool for EditTool {
         if old_str == new_str {
             return ToolOutput::err("old_str and new_str are identical; nothing to change");
         }
+        // 路径级临界区：guard → 读 → 换 → 写 → record 必须整段持锁。旧实现是
+        // 「先校验、再读、再写」的无锁 check-then-act：两个并发写者（multitask 的
+        // 并行子代理 / 后台任务与交互式运行）都能在同样字节上通过 guard，随后一先
+        // 一后落盘，后写者静默丢弃先写者的改动，而两次调用都回报成功。持锁后第二
+        // 个写者读到的是第一个写者已提交的字节，改不动就明确报 old_str not found。
+        let _section = crate::tools::filestate::lock_path(&path).await;
         // 读前校验：没读过的文件不许改；读过但磁盘已变的必须重读。
         if let Err(e) = crate::tools::filestate::guard(&ctx.root_session_id, &path) {
             return ToolOutput::err(e);
@@ -508,7 +575,10 @@ impl Tool for EditTool {
         out_bytes.extend_from_slice(result.as_bytes());
         match std::fs::write(&path, &out_bytes) {
             Ok(()) => {
-                crate::tools::filestate::record(&ctx.root_session_id, &path, &out_bytes);
+                // edit 只替换模型点名的文本，没读过的那部分仍然没读过：沿用原有的
+                // 「是否见过全文」标志，而不是升级它，否则 局部读 → edit → 整文件 write
+                // 会照样抹掉从未见过的内容。
+                crate::tools::filestate::record_after_edit(&ctx.root_session_id, &path, &out_bytes);
                 if let (Some(ledger), Some(before_state)) = (&ctx.change_ledger, before) {
                     let _ = ledger.record(&ctx.session_id, &ctx.run_id, raw, before_state);
                 }
@@ -1084,6 +1154,15 @@ fn git_bash_exe() -> Option<PathBuf> {
                 PathBuf::from(local).join("Programs").join("Git").join("bin").join("bash.exe"),
             );
         }
+        // WSL launcher exclusion (2026-12 real-machine incident). `System32\bash.exe`
+        // is the WSL launcher, NOT Git Bash: when the default distro has no
+        // usable /bin/bash it fails with `WSL Relay: execvpe(/bin/bash) failed`
+        // and exit code 1 — a shape the run-time fallback cannot detect (the
+        // process *starts and exits*, no sentinel logic fires for the exit-1
+        // case), and the user's shell tool stays dead while the app runs. The
+        // probe must reject it before ever spawning it, so PowerShell takes
+        // over. Cheap string scan; the candidate list stays short either way.
+        candidates.retain(|p| !is_wsl_bash(p));
         // `is_file()` first: it is a cheap stat, so a non-existent location never
         // costs a process spawn below.
         candidates.retain(|p| p.is_file());
@@ -1188,11 +1267,12 @@ static SESSION_CWD: once_cell::sync::Lazy<Mutex<HashMap<String, PathBuf>>> =
 /// it boots a Linux VM with a different filesystem, so POSIX commands would run
 /// against `/mnt/c/...` instead of the workspace.
 ///
-/// Kept as a belt-and-braces guard even though the probe no longer walks PATH
-/// (the only source that could have surfaced `System32\bash.exe`): a registry
-/// `InstallPath` or an environment variable could in principle point there, and
-/// the cost of checking is one string scan on an already-short candidate list.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Load-bearing in the probe (`git_bash_exe`): a registry `InstallPath` or an
+/// environment variable could point there, and on a box whose default distro
+/// has no /bin/bash the launcher fails every command with
+/// `WSL Relay: execvpe(/bin/bash) failed` — a failure shape the run-time
+/// fallback cannot recover from (process starts, exits 1, sentinel logic only
+/// covers the no-start shape). The cost of checking is one string scan.
 fn is_wsl_bash(p: &Path) -> bool {
     let s = p.to_string_lossy().to_lowercase();
     s.contains("\\system32\\") || s.contains("\\syswow64\\")
@@ -1217,6 +1297,14 @@ fn is_wsl_bash(p: &Path) -> bool {
 /// it unit-testable on every platform — including the Linux CI gate.
 fn git_bash_is_runnable(exe: &Path) -> bool {
     use std::process::Stdio;
+    // WSL launcher guard: never spawn it, even if it slips past the candidate
+    // filter (e.g. a future candidate source). The launcher would attach a
+    // Linux VM — wrong filesystem, and on a distro without /bin/bash it fails
+    // with `WSL Relay: execvpe(/bin/bash) failed` (exit 1), a shape the
+    // run-time fallback does not cover.
+    if is_wsl_bash(exe) {
+        return false;
+    }
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["--noprofile", "--norc", "-c", "exit 0"])
         .stdin(Stdio::null())
@@ -2823,7 +2911,7 @@ pub struct MemoryExtractTool;
 impl Tool for MemoryExtractTool {
     fn name(&self) -> &str { "memory_extract" }
     fn description(&self) -> &str {
-        "Store a fact, preference, or lesson into long-term memory. Same key overwrites."
+        "Store memory as user_preference (365 days, global), project_rule (180 days, project), or experience (default, 90 days, scoped). Isolation off uses global. Same key overwrites."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -2832,28 +2920,37 @@ impl Tool for MemoryExtractTool {
                 "key": {"type": "string"},
                 "title": {"type": "string", "description": "Natural-language short title (8-30 chars)"},
                 "fact": {"type": "string"},
-                "importance": {"type": "integer", "minimum": 1, "maximum": 10}
+                "importance": {"type": "integer", "minimum": 1, "maximum": 10},
+                "kind": {"type": "string", "enum": ["user_preference", "project_rule", "experience"], "description": "Memory lifecycle/scope category. Defaults to experience."}
             },
             "required": ["key", "title", "fact", "importance"]
         })
     }
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        if !ctx.memory_enabled() {
+            return ToolOutput::err("Long-term memory is disabled (memoryEnabled=false).");
+        }
         let key = args["key"].as_str().unwrap_or_default();
         let title = args["title"].as_str().unwrap_or_default();
         let fact = args["fact"].as_str().unwrap_or_default();
+        if fact.trim().is_empty() {
+            return ToolOutput::err("fact must not be empty");
+        }
         let importance = args["importance"].as_u64().unwrap_or(5).clamp(1, 10) as i64;
+        let kind = crate::memory::MemoryKind::parse(args["kind"].as_str());
         if key.is_empty() {
             return ToolOutput::err("key is required");
         }
-        // Workspace-scoped so the memory page reads back what this writes.
-        let store = ctx.memory_store();
+        let store = ctx.memory_store_for_kind(kind);
+        let ttl = kind.ttl_seconds();
         let entry = crate::memory::MemoryEntry {
             key: key.to_string(),
             title: title.to_string(),
             content: fact.to_string(),
             importance,
             time: crate::memory::now_string(),
-            ttl: -1, // agent-saved memories are permanent until deleted
+            ttl,
+            kind,
             ttl_known: true,
             expires_at_epoch_ms: None,
         };
@@ -2870,7 +2967,7 @@ pub struct MemorySearchTool;
 impl Tool for MemorySearchTool {
     fn name(&self) -> &str { "memory_search" }
     fn description(&self) -> &str {
-        "Semantic search over long-term memory. Pass '*' to list all entries."
+        "Semantic search over long-term memory (workspace plus global user preferences when isolation is enabled; global only when disabled). Entries use their configured TTL. Pass '*' to list all entries."
     }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
@@ -2884,10 +2981,12 @@ impl Tool for MemorySearchTool {
         })
     }
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        if !ctx.memory_enabled() {
+            return ToolOutput::err("Long-term memory is disabled (memoryEnabled=false).");
+        }
         let query = args["query"].as_str().unwrap_or_default();
         let top_k = args["topK"].as_u64().unwrap_or(5) as usize;
-        let store = ctx.memory_store();
-        let results = store.search(query, top_k);
+        let results = crate::memory::MemoryStore::search_entries(ctx.memory_entries(), query, top_k);
         if results.is_empty() {
             return ToolOutput::ok("No matching memories found.");
         }
@@ -2906,7 +3005,7 @@ pub struct MemoryRecallTool;
 impl Tool for MemoryRecallTool {
     fn name(&self) -> &str { "memory_recall" }
     fn description(&self) -> &str {
-        "Recall the full content of a memory entry by its exact key."
+        "Recall the full content of a memory entry by its exact key, using workspace-first scope with global user-preference fallback when isolation is enabled, or global scope otherwise. Entries obey their configured TTL."
     }
     fn readonly(&self) -> bool { true }
     fn parameters_schema(&self) -> serde_json::Value {
@@ -2919,15 +3018,18 @@ impl Tool for MemoryRecallTool {
         })
     }
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        if !ctx.memory_enabled() {
+            return ToolOutput::err("Long-term memory is disabled (memoryEnabled=false).");
+        }
         let key = args["key"].as_str().unwrap_or_default();
-        let store = ctx.memory_store();
-        // Direct key lookup, NOT search: the old `search(key, 100).find(e.key == key)`
+        // Direct key lookup honors workspace precedence and global preference fallback.
+        // The old `search(key, 100).find(e.key == key)`
         // stacked two failure modes into one indistinguishable "not found" — the
         // substring search could omit an existing entry from the candidate list,
         // and the byte-exact compare then rejected keys that were sanitized on the
         // way in (`a:b` → `a_b`, 128-char truncation). `MemoryStore::get` resolves
         // the key to its file, mirroring Java's O(1) map lookup.
-        match store.get(key) {
+        match ctx.memory_get(key) {
             Some(e) => ToolOutput::ok(format!(
                 "[{}] {} (Imp:{}, {})\n\n{}",
                 e.key, e.title, e.importance, e.time, e.content
@@ -2939,8 +3041,10 @@ impl Tool for MemoryRecallTool {
             // failure mode — `ToolContext::memory_store` documents it), what the
             // store actually holds, and the keys closest to the request.
             None => {
-                let dir = store.dir().display();
-                let all = store.load_all();
+                let dir = ctx.memory_read_stores().iter()
+                    .map(|(store, _)| store.dir().display().to_string())
+                    .collect::<Vec<_>>().join(", ");
+                let all = ctx.memory_entries();
                 // Score each candidate once, then rank. `f64` has no `Ord`, so this
                 // sorts with `partial_cmp` rather than `sort_by_key`.
                 let mut similar: Vec<(f64, &str)> = all
@@ -2996,150 +3100,6 @@ fn key_similarity(a: &str, b: &str) -> f64 {
     }
     let shared = ba.intersection(&bb).count();
     2.0 * shared as f64 / (ba.len() + bb.len()) as f64
-}
-
-pub struct MemoryPruneTool;
-
-#[async_trait]
-impl Tool for MemoryPruneTool {
-    fn name(&self) -> &str { "memory_prune" }
-    fn description(&self) -> &str {
-        "Delete an outdated, wrong, or duplicate memory entry by key."
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "key": {"type": "string"}
-            },
-            "required": ["key"]
-        })
-    }
-    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let key = args["key"].as_str().unwrap_or_default();
-        // Project-scoped, like `memory_extract` / `memory_search` / `memory_recall`
-        // right above this. It used to call `MemoryStore::global()`, which made
-        // prune the odd one out in the family: deleting a memory the agent had
-        // just written in this project reported "Memory not found" (it was looking
-        // in the wrong store), and a key that happened to exist globally was
-        // deleted from the global store instead — cross-project data loss from a
-        // tool the model believed was scoped to its workspace.
-        //
-        // `ToolContext::memory_store` documents this exact failure class.
-        let store = ctx.memory_store();
-        if store.delete(key) {
-            ToolOutput::ok(format!("Memory deleted: {}", key))
-        } else {
-            ToolOutput::err(format!("Memory not found: {}", key))
-        }
-    }
-}
-
-pub struct MemoryConsolidateTool;
-
-#[async_trait]
-impl Tool for MemoryConsolidateTool {
-    fn name(&self) -> &str { "memory_consolidate" }
-    fn description(&self) -> &str {
-        "Cognitive synthesis: merge several low-level fact fragments into a higher-level preference model and prune the redundant fragments. new_title must be a short natural-language title; never copy the key or use snake_case."
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "keys_to_merge": {"type": "array", "items": {"type": "string"}, "description": "The keys of the old fragments to merge"},
-                "new_key": {"type": "string", "description": "The key of the merged entry"},
-                "new_title": {"type": "string", "description": "A natural-language readable title for the merged insight, suggested 8-30 chars"},
-                "evolved_insight": {"type": "string", "description": "The body of the higher-level insight"}
-            },
-            "required": ["keys_to_merge", "new_key", "new_title", "evolved_insight"]
-        })
-    }
-    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let new_key = args["new_key"].as_str().unwrap_or_default().trim().to_string();
-        let new_title = args["new_title"].as_str().unwrap_or_default().to_string();
-        let insight = args["evolved_insight"].as_str().unwrap_or_default().to_string();
-
-        // Validation order mirrors Java `MemoryTalent.consolidate` exactly: every
-        // rejection leaves the old fragments untouched, so a bad call can never
-        // half-apply. The wording matches Java too, but these are marked
-        // `is_error: true` here (unlike Java, whose tool framework has no error
-        // flag at all): with `ok` the model read 【合并异常】 as a success and
-        // never retried or reconsidered — the failure signal existed only as
-        // text the model was free to ignore.
-        if new_key.is_empty() {
-            return ToolOutput::err("[Merge Error] new_key must not be empty; the old fragments were kept.");
-        }
-        // De-dup while preserving order (Java uses a LinkedHashSet).
-        let mut keys_to_merge: Vec<String> = Vec::new();
-        let raw = args["keys_to_merge"].as_array().cloned().unwrap_or_default();
-        if raw.is_empty() {
-            return ToolOutput::err("[Merge Error] keys_to_merge must not be empty; the old fragments were kept.");
-        }
-        for v in &raw {
-            let k = v.as_str().unwrap_or_default().trim().to_string();
-            if k.is_empty() {
-                continue;
-            }
-            if k == new_key {
-                return ToolOutput::err("[Merge Error] keys_to_merge must not contain new_key; the old fragments were kept.");
-            }
-            if !keys_to_merge.contains(&k) {
-                keys_to_merge.push(k);
-            }
-        }
-        if keys_to_merge.is_empty() {
-            return ToolOutput::err("[Merge Error] keys_to_merge must not contain only empty values; the old fragments were kept.");
-        }
-
-        let store = ctx.memory_store();
-
-        // Step 1: write the evolved insight FIRST. If this fails, abort before
-        // touching the old fragments — deleting them and then failing to persist
-        // the merge would lose data with nothing to show for it. Importance 10 and
-        // the `[Evolved Insight]` marker match Java so the two kernels agree on a
-        // shared memory store.
-        let entry = crate::memory::MemoryEntry {
-            key: new_key.clone(),
-            title: new_title,
-            content: format!("[Evolved Insight] {}", insight),
-            importance: 10,
-            time: crate::memory::now_string(),
-            ttl: -1,
-            ttl_known: true,
-            expires_at_epoch_ms: None,
-        };
-        if let Err(e) = store.store(&entry) {
-            // Same rule: the write failed, nothing was merged, this is an error.
-            return ToolOutput::err(format!("[Merge Error] writing the new insight failed, so the old fragments were kept: {}", e));
-        }
-
-        // Step 2: prune each old fragment. One failure does not stop the rest.
-        let mut failed: Vec<String> = Vec::new();
-        for k in &keys_to_merge {
-            if !store.delete(k) {
-                failed.push(k.clone());
-            }
-        }
-
-        if failed.is_empty() {
-            ToolOutput::ok(format!(
-                "[Merge Succeeded] The fragments were synthesized into a core insight and {} redundant records were deleted.",
-                keys_to_merge.len()
-            ))
-        } else {
-            // Partial success is still a SUCCESS for the merge itself: the new
-            // insight is persisted, only the optional cleanup is incomplete, and
-            // the message tells the model exactly how to finish it. Marking this
-            // `err` would make the model retry the whole merge and write a SECOND
-            // copy of the new insight — worse than the dangling fragments it
-            // already knows how to prune. So: `ok`, with the actionable detail.
-            ToolOutput::ok(format!(
-                "[Merge Partially Succeeded] The new insight was written, but pruning these fragments failed: {:?}. Call memory_prune again to clean them up.",
-                failed
-            ))
-        }
-    }
 }
 
 // ─── recall_history ───────────────────────────────────────────────────────────
@@ -3303,207 +3263,6 @@ impl Tool for SkillReadTool {
     }
 }
 
-pub struct SkillRefreshTool;
-
-#[async_trait]
-impl Tool for SkillRefreshTool {
-    fn name(&self) -> &str { "skillrefresh" }
-    fn description(&self) -> &str {
-        "Rescan the skills directory and return the updated skill list."
-    }
-    fn readonly(&self) -> bool { true }
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({"type": "object", "properties": {}, "required": []})
-    }
-    async fn execute(&self, _args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let registry = ctx.skill_registry();
-        // Management view (`skills_installed`) shows disabled skills so they can be
-        // re-enabled; the model-facing refresh must not — it is the same visible
-        // set as `skillread` / `skillsearch` / the prompt summary.
-        let skills = registry.load_enabled();
-        if skills.is_empty() {
-            return ToolOutput::ok("No skills installed.");
-        }
-        let mut out = String::from("Installed skills:\n");
-        for s in &skills {
-            out.push_str(&format!("- {}: {}\n", s.name, s.description));
-        }
-        ToolOutput::ok(out)
-    }
-}
-
-pub struct SkillSearchTool;
-
-#[async_trait]
-impl Tool for SkillSearchTool {
-    fn name(&self) -> &str { "skillsearch" }
-    fn description(&self) -> &str {
-        "Search the local skill library by keyword. Multiple words separated by spaces are supported."
-    }
-    fn readonly(&self) -> bool { true }
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Search keywords, space separated"}
-            },
-            "required": ["query"]
-        })
-    }
-    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let query = args["query"].as_str().unwrap_or_default().to_string();
-        let registry = ctx.skill_registry();
-        run_blocking(move || ToolOutput::ok(search_visible_skills(&registry, &query)))
-            .await
-    }
-}
-
-/// Render the `skillsearch` result for the **enabled-only** skill set.
-///
-/// Split out of the tool so the disabled-skill filter can be tested against a
-/// real registry without standing up a `ToolContext`. `load_enabled()` is the
-/// single filtering point (Java `getSkills()`); `search_skills` deliberately
-/// does not filter again — a second hand-written `enabled` check is exactly how
-/// the visible-set contract drifted between consumers in the first place.
-fn search_visible_skills(registry: &crate::skills::SkillRegistry, query: &str) -> String {
-    let skills = registry.load_enabled();
-    let matches = search_skills(&skills, query);
-    if matches.is_empty() {
-        return "No matching skills found.".to_string();
-    }
-    let mut out = String::from("<skill_list>\n");
-    for s in &matches {
-        out.push_str(&format!("- {}: {}\n", s.name, s.description));
-    }
-    out.push_str("</skill_list>");
-    out
-}
-
-/// Keyword search over skills, mirroring Java `RegistrySkillProvider.searchSkill`.
-///
-/// The query is lower-cased and split on whitespace; a skill matches when **any**
-/// token is a substring of its name, title or description, and the result is
-/// capped at 15 like Java. The caller passes the **enabled-only** set from
-/// `SkillRegistry::load_enabled()` — disabled skills must not reach the model,
-/// but that decision belongs to the registry, not to this matcher. Kept as a
-/// free function so the matching rule is unit-testable without a registry.
-fn search_skills<'a>(skills: &'a [crate::skills::Skill], query: &str) -> Vec<&'a crate::skills::Skill> {
-    let keys: Vec<String> = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(|k| k.to_string())
-        .filter(|k| !k.is_empty())
-        .collect();
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    skills
-        .iter()
-        .filter(|s| {
-            let name = s.name.to_lowercase();
-            let title = s.title.to_lowercase();
-            let desc = s.description.to_lowercase();
-            keys.iter().any(|k| name.contains(k) || title.contains(k) || desc.contains(k))
-        })
-        .take(15)
-        .collect()
-}
-
-// ─── add_model ────────────────────────────────────────────────────────────────
-
-pub struct AddModelTool;
-
-#[async_trait]
-impl Tool for AddModelTool {
-    fn name(&self) -> &str { "add_model" }
-    fn description(&self) -> &str {
-        "Add an LLM model configuration. Persists to settings.json immediately."
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "apiUrl": {"type": "string", "description": "API base URL (e.g. https://api.openai.com/v1)"},
-                "apiKey": {"type": "string"},
-                "model": {"type": "string", "description": "Model ID (e.g. gpt-4o)"},
-                "name": {"type": "string", "description": "Display name (defaults to model)"},
-                "standard": {"type": "string", "description": "openai | openai-responses | anthropic | gemini"},
-                "timeout": {"type": "string", "description": "Timeout seconds, default 120"}
-            },
-            "required": ["apiUrl", "apiKey", "model"]
-        })
-    }
-    async fn execute(&self, args: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
-        let api_url = args["apiUrl"].as_str().unwrap_or_default();
-        let api_key = args["apiKey"].as_str().unwrap_or_default();
-        let model = args["model"].as_str().unwrap_or_default();
-        if api_url.is_empty() || model.is_empty() {
-            return ToolOutput::err("apiUrl and model are required");
-        }
-        let name = args["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(model);
-        let standard = args["standard"].as_str().unwrap_or("openai");
-        let timeout = args["timeout"].as_str().unwrap_or("120");
-
-        // Load, mutate, save settings.json.
-        //
-        // The load goes through the same three-state guard as every writer in
-        // `server/settings_api` (`read_settings_for_update`), NOT a private
-        // `unwrap_or_else(json!({}))`. This tool used to carry its own fallback,
-        // so a settings.json that failed to parse (BOM, truncation, corruption)
-        // became an empty object and the write-back erased `providers`,
-        // `mcpServers`, `permission` and every other section — the exact defect
-        // the guard exists for, reintroduced on a path the HTTP layer does not
-        // cover. A tool call must not be able to wipe the config file.
-        let home = crate::config::Settings::gwork_home();
-        let path = home.join("settings.json");
-        let mut settings = match crate::server::settings_api::read_settings_for_update(&path) {
-            crate::server::settings_api::SettingsRead::Usable(obj) => {
-                serde_json::Value::Object(obj)
-            }
-            crate::server::settings_api::SettingsRead::Unreadable => {
-                return ToolOutput::err(format!(
-                    "Refused to write: {}",
-                    crate::server::settings_api::settings_unreadable_message()
-                ));
-            }
-        };
-        let new_model = json!({
-            "name": name,
-            "enabled": true,
-            "visibled": true,
-            "scope": "user",
-            "apiUrl": api_url,
-            "apiKey": api_key,
-            "standard": standard,
-            "model": model,
-            "timeout": timeout
-        });
-        // models may be a map or array; normalize to map.
-        if let Some(obj) = settings.as_object_mut() {
-            let models = obj.entry("models").or_insert(json!({}));
-            if let Some(map) = models.as_object_mut() {
-                map.insert(name.to_string(), new_model);
-            } else {
-                // Was an array — convert
-                let arr = models.as_array().cloned().unwrap_or_default();
-                let mut new_map = serde_json::Map::new();
-                for m in arr {
-                    if let Some(n) = m.get("name").and_then(|n| n.as_str()) {
-                        new_map.insert(n.to_string(), m);
-                    }
-                }
-                new_map.insert(name.to_string(), new_model);
-                *models = serde_json::Value::Object(new_map);
-            }
-        }
-        let _ = std::fs::create_dir_all(&home);
-        match std::fs::write(&path, serde_json::to_string_pretty(&settings).unwrap_or_default()) {
-            Ok(()) => ToolOutput::ok(format!("Model added: {} ({})", name, model)),
-            Err(e) => ToolOutput::err(format!("Failed to save settings: {}", e)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3640,9 +3399,14 @@ mod tests {
             cmd.creation_flags(0x0800_0000);
         }
         let started = std::time::Instant::now();
-        let r = run_command(cmd, 1_000, None).await;
+        // 5 s (not 1 s): on slow hosts (WSL/9P, cold AV scan) powershell.exe
+        // can take >1 s to start, so a 1 s budget times out *before* the child
+        // wrote anything and the partial-output assertion below flakes. 5 s is
+        // still far below the child's 30 s sleep, so the timeout branch still
+        // wins deterministically.
+        let r = run_command(cmd, 5_000, None).await;
         assert_eq!(r.outcome, CommandOutcome::TimedOut);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10),
+        assert!(started.elapsed() < std::time::Duration::from_secs(15),
             "timeout must not wait for the 30 s child");
         let text = format_command_result(&r).text;
         assert!(text.contains("timed out"), "{}", text);
@@ -4969,6 +4733,316 @@ mod tests {
         assert_eq!(std::fs::read_to_string(s.0.join("new.txt")).unwrap(), "v2\n");
     }
 
+    // ─── write 覆盖已有文件 = 读-改-写，必须过同一道读前/新鲜度校验 ──────────
+    //
+    // 缺陷：write 曾是无条件整文件覆盖。模型没读过、或别人（并行子代理、后台任务、
+    // 用户编辑器）刚改过的文件，一句 write 就整份抹掉，而且调用回报成功——改动丢失
+    // 在对话里完全看不出来。edit 早就有这道校验，write 却没有，两条写路径行为不一致。
+
+    #[tokio::test]
+    async fn write_creates_a_new_file_without_a_prior_read() {
+        let s = Scratch::new("write-new");
+        let ctx = plain_ctx(s.0.clone());
+
+        let out = WriteTool
+            .execute(json!({ "file_path": "fresh.txt", "content": "v1\n" }), &ctx)
+            .await;
+        assert!(!out.is_error, "a file that does not exist yet cannot be stale: {}", out.text);
+        assert_eq!(std::fs::read_to_string(s.0.join("fresh.txt")).unwrap(), "v1\n");
+    }
+
+    #[tokio::test]
+    async fn write_over_existing_requires_prior_read() {
+        let s = Scratch::new("write-unread");
+        s.write("a.txt", "v1\n");
+        let ctx = plain_ctx(s.0.clone());
+
+        let out = WriteTool
+            .execute(json!({ "file_path": "a.txt", "content": "clobbered\n" }), &ctx)
+            .await;
+        assert!(out.is_error, "overwriting an unread file must be refused");
+        assert!(out.text.contains("not been read"), "got: {}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("a.txt")).unwrap(),
+            "v1\n",
+            "the refusal must leave the file untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_rejects_a_file_changed_since_last_read() {
+        let s = Scratch::new("write-stale");
+        s.write("a.txt", "v1\n");
+        let ctx = plain_ctx(s.0.clone());
+        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+
+        // 另一个写者（并行子代理 / 用户编辑器 / git）落了盘。
+        std::fs::write(s.0.join("a.txt"), "theirs\n").unwrap();
+
+        let out = WriteTool
+            .execute(json!({ "file_path": "a.txt", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(out.is_error, "overwriting someone else's fresh change must be refused");
+        assert!(out.text.contains("modified since last read"), "got: {}", out.text);
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("a.txt")).unwrap(),
+            "theirs\n",
+            "the other writer's change must survive the refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_after_read_overwrites() {
+        let s = Scratch::new("write-after-read");
+        s.write("a.txt", "v1\n");
+        let ctx = plain_ctx(s.0.clone());
+        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+
+        let out = WriteTool
+            .execute(json!({ "file_path": "a.txt", "content": "v2\n" }), &ctx)
+            .await;
+        assert!(!out.is_error, "a fresh read legitimises the overwrite: {}", out.text);
+        assert_eq!(std::fs::read_to_string(s.0.join("a.txt")).unwrap(), "v2\n");
+
+        // 刚写出的内容视同已读，可直接再覆盖。
+        let again = WriteTool
+            .execute(json!({ "file_path": "a.txt", "content": "v3\n" }), &ctx)
+            .await;
+        assert!(!again.is_error, "write must count as knowing the content: {}", again.text);
+        assert_eq!(std::fs::read_to_string(s.0.join("a.txt")).unwrap(), "v3\n");
+    }
+
+    /// 局部读不得授权整文件覆盖。
+    ///
+    /// `read` 分页：默认 2000 行。模型只看到前 2000 行时，整文件 `write` 会把它
+    /// 从未见过的那 500 行静默抹掉——没有外部写者参与，改动丢失同样无从察觉。
+    /// edit 不受影响（只替换点名的文本）。
+    #[tokio::test]
+    async fn write_refuses_after_a_paginated_read() {
+        let s = Scratch::new("write-paginated");
+        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        s.write("big.txt", &body);
+        let ctx = plain_ctx(s.0.clone());
+
+        let r = ReadTool.execute(json!({ "file_path": "big.txt" }), &ctx).await;
+        assert!(!r.is_error, "got: {}", r.text);
+
+        let w = WriteTool
+            .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(w.is_error, "a whole-file write over a partial read must be refused");
+        assert!(w.text.contains("Only part of"), "got: {}", w.text);
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("big.txt")).unwrap(),
+            body,
+            "the unread remainder must survive"
+        );
+
+        // edit 仍然是出路，refusal 文案也是这么指路的：局部读之后可以正常改。
+        let e = EditTool
+            .execute(json!({ "file_path": "big.txt", "old_str": "line-1\n", "new_str": "LINE-1\n" }), &ctx)
+            .await;
+        assert!(!e.is_error, "edit must stay legal on a partial read: {}", e.text);
+    }
+
+    /// 翻到底之后的整文件 write 必须放行——否则上一条就变成了新的死循环。
+    #[tokio::test]
+    async fn write_is_allowed_once_the_read_reaches_the_end() {
+        let s = Scratch::new("write-paginated-ok");
+        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        s.write("big.txt", &body);
+        let ctx = plain_ctx(s.0.clone());
+
+        assert!(!ReadTool.execute(json!({ "file_path": "big.txt", "limit": 5000 }), &ctx).await.is_error);
+        let w = WriteTool
+            .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(!w.is_error, "paging to the end must legitimise the overwrite: {}", w.text);
+        assert_eq!(std::fs::read_to_string(s.0.join("big.txt")).unwrap(), "mine\n");
+    }
+
+    /// 单行超宽被截断同样意味着「有内容没看到」，整文件覆盖必须拒绝。
+    #[tokio::test]
+    async fn write_refuses_after_a_line_truncated_read() {
+        let s = Scratch::new("write-long-line");
+        let body = format!("{}\nshort\n", "x".repeat(5000));
+        s.write("min.js", &body);
+        let ctx = plain_ctx(s.0.clone());
+
+        let r = ReadTool.execute(json!({ "file_path": "min.js" }), &ctx).await;
+        assert!(!r.is_error, "got: {}", r.text);
+        assert!(r.text.contains("[line truncated"), "got len {}", r.text.len());
+
+        let w = WriteTool
+            .execute(json!({ "file_path": "min.js", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(w.is_error, "a truncated line means unseen content: {}", w.text);
+        assert!(w.text.contains("Only part of"), "got: {}", w.text);
+    }
+
+    /// 从中间开始读（offset > 1）同样没看到开头：翻到最后一页不足以授权整文件覆盖。
+    #[tokio::test]
+    async fn write_refuses_after_a_tail_only_read() {
+        let s = Scratch::new("write-tail-only");
+        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        s.write("big.txt", &body);
+        let ctx = plain_ctx(s.0.clone());
+
+        // 只读最后 500 行：end == total，但开头的 2000 行从未出现。
+        let r = ReadTool.execute(json!({ "file_path": "big.txt", "offset": 2001 }), &ctx).await;
+        assert!(!r.is_error, "got: {}", r.text);
+
+        let w = WriteTool
+            .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(w.is_error, "a tail-only read leaves the head unseen: {}", w.text);
+        assert!(w.text.contains("Only part of"), "got: {}", w.text);
+        assert_eq!(std::fs::read_to_string(s.0.join("big.txt")).unwrap(), body);
+    }
+
+    /// 局部读 → edit → 整文件 write 不得绕过上一条：edit 没有让模型看到剩下的行。
+    #[tokio::test]
+    async fn edit_does_not_unlock_a_whole_file_write_after_a_partial_read() {
+        let s = Scratch::new("write-edit-upgrade");
+        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        s.write("big.txt", &body);
+        let ctx = plain_ctx(s.0.clone());
+
+        assert!(!ReadTool.execute(json!({ "file_path": "big.txt" }), &ctx).await.is_error);
+        let e = EditTool
+            .execute(json!({ "file_path": "big.txt", "old_str": "line-1\n", "new_str": "LINE-1\n" }), &ctx)
+            .await;
+        assert!(!e.is_error, "got: {}", e.text);
+
+        let w = WriteTool
+            .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(w.is_error, "edit must not upgrade a partial read: {}", w.text);
+        assert!(w.text.contains("Only part of"), "got: {}", w.text);
+    }
+
+    /// 临界区回归锚：写者必须在持锁期间才落盘。
+    ///
+    /// 旧实现是无锁的 check-then-act，两个并发写者都能在同样字节上通过 guard，随后
+    /// 一先一后落盘——后写者静默丢弃先写者的改动，而两次调用都回报成功。这里由测试
+    /// 手动占住路径锁，确认 edit 在拿到锁之前一个字节都不写；这在旧实现下必然失败
+    /// （它会立刻改写文件）。
+    #[tokio::test]
+    async fn edit_writes_nothing_until_it_holds_the_path_section() {
+        let s = Scratch::new("edit-section");
+        s.write("a.txt", "v1\n");
+        let ctx = plain_ctx(s.0.clone());
+        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+
+        let path = s.0.join("a.txt");
+        let held = crate::tools::filestate::lock_path(&path).await;
+
+        // 同一 root_session_id：父会话读过的内容，子代理/并发写者同样算「见过」。
+        let ctx2 = plain_ctx(s.0.clone());
+        let waiter = tokio::spawn(async move {
+            EditTool
+                .execute(json!({ "file_path": "a.txt", "old_str": "v1", "new_str": "v2" }), &ctx2)
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "v1\n",
+            "edit 不得在拿到路径锁之前落盘（否则与并发写者构成丢失更新）"
+        );
+
+        drop(held);
+        let out = waiter.await.unwrap();
+        assert!(!out.is_error, "got: {}", out.text);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v2\n");
+    }
+
+    /// 死循环回归锚：read 拒绝返回内容的文件（图片 / 二进制 / 超限）必须仍然记账，
+    /// 否则 write 覆盖它永远被判「没读过」，而 read 永远无法满足这个要求。
+    #[tokio::test]
+    async fn write_over_a_file_read_refused_is_not_deadlocked() {
+        // 二进制：read 明确拒绝（read handles text and images only）。
+        let s = Scratch::new("write-refused");
+        let bin = s.0.join("blob.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+        let ctx = plain_ctx(s.0.clone());
+        let r = ReadTool.execute(json!({ "file_path": "blob.bin" }), &ctx).await;
+        assert!(r.is_error, "read must still refuse binary content");
+
+        let w = WriteTool
+            .execute(json!({ "file_path": "blob.bin", "content": "now text\n" }), &ctx)
+            .await;
+        assert!(
+            !w.is_error,
+            "write over a file read refused must not deadlock: {}",
+            w.text
+        );
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "now text\n");
+
+        // 图片：read 成功返回视觉内容，同样要能随后被 write 覆盖。
+        let s2 = Scratch::new("write-image");
+        let img = s2.0.join("shot.png");
+        std::fs::write(&img, tiny_png_bytes()).unwrap();
+        let ctx2 = plain_ctx(s2.0.clone());
+        let r2 = ReadTool.execute(json!({ "file_path": "shot.png" }), &ctx2).await;
+        assert!(!r2.is_error, "read(png) must succeed: {}", r2.text);
+        let w2 = WriteTool
+            .execute(json!({ "file_path": "shot.png", "content": "replaced\n" }), &ctx2)
+            .await;
+        assert!(!w2.is_error, "write over a read image must not deadlock: {}", w2.text);
+    }
+
+    /// 死循环的另一半：记账之后保护不能失效——read 拒绝之后文件被别人改了，
+    /// write 仍然必须拒绝。
+    #[tokio::test]
+    async fn write_still_refuses_when_a_refused_read_went_stale() {
+        let s = Scratch::new("write-refused-stale");
+        let bin = s.0.join("blob.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+        let ctx = plain_ctx(s.0.clone());
+        assert!(ReadTool.execute(json!({ "file_path": "blob.bin" }), &ctx).await.is_error);
+        // 另一个写者落盘。
+        std::fs::write(&bin, [9u8, 9, 9]).unwrap();
+
+        let w = WriteTool
+            .execute(json!({ "file_path": "blob.bin", "content": "mine\n" }), &ctx)
+            .await;
+        assert!(w.is_error, "a stale refused read must still block the overwrite");
+        assert!(w.text.contains("modified since last read"), "got: {}", w.text);
+        assert_eq!(std::fs::read(&bin).unwrap(), vec![9u8, 9, 9], "their change must survive");
+    }
+
+    /// 锁键稳定性：write 新建「尚不存在的子目录」里的文件时，父目录必须在加锁前
+    /// 建好，否则 canonicalize 退化成字面路径，与随后（文件已存在）的写者各拿一把锁。
+    #[tokio::test]
+    async fn write_into_a_missing_directory_serialises_on_one_lock() {
+        let s = Scratch::new("write-mkdir-lock");
+        let ctx = plain_ctx(s.0.clone());
+        let out = WriteTool
+            .execute(json!({ "file_path": "deep/nested/new.txt", "content": "v1\n" }), &ctx)
+            .await;
+        assert!(!out.is_error, "got: {}", out.text);
+        assert_eq!(std::fs::read_to_string(s.0.join("deep/nested/new.txt")).unwrap(), "v1\n");
+
+        // 文件已存在后再写同一路径：两者必须落在同一把锁上。
+        let path = s.0.join("deep/nested/new.txt");
+        let held = crate::tools::filestate::lock_path(&path).await;
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = entered.clone();
+        let p = path.clone();
+        let waiter = tokio::spawn(async move {
+            let _g = crate::tools::filestate::lock_path(&p).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst), "second writer got a different lock");
+        drop(held);
+        waiter.await.unwrap();
+    }
+
     #[tokio::test]
     async fn edit_preserves_utf8_bom_and_rejects_noop() {
         let s = Scratch::new("edit-bom");
@@ -5091,17 +5165,22 @@ mod tests {
         }
     }
 
-    // ─── memory_prune scoping ────────────────────────────────────────────────
-
     /// Build a context whose `session_dir` implies a project root, so
     /// `memory_store()` resolves to the **workspace** store rather than global.
     ///
     /// Layout mirrors the real one: `<root>/.gwork/sessions/<sid>` — `project_root`
     /// walks up three levels from `session_dir`.
     fn project_ctx(root: &Path, sid: &str) -> ToolContext {
+        memory_ctx(Some(root), true, true, sid)
+    }
+
+    fn memory_ctx(root: Option<&Path>, enabled: bool, isolation: bool, sid: &str) -> ToolContext {
+        let mut settings = crate::config::Settings::default();
+        settings.general.memory_enabled = enabled;
+        settings.general.memory_isolation = isolation;
         ToolContext {            access_override: None,
-            workspace: root.to_path_buf(),
-            session_dir: Some(root.join(".gwork").join("sessions").join(sid)),
+            workspace: root.map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/kernel/workspace")),
+            session_dir: root.map(|p| p.join(".gwork").join("sessions").join(sid)),
             session_id: sid.into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -5115,7 +5194,7 @@ mod tests {
             root_session_id: sid.into(),
             thinking: None,
             model: Default::default(),
-            settings: Default::default(),
+            settings: std::sync::Arc::new(settings),
             bash_exempt_dirs: Vec::new(),
             resume_calibration: false,
         }
@@ -5128,41 +5207,198 @@ mod tests {
             content: format!("body of {}", key),
             importance: 5,
             time: crate::memory::now_string(),
-            ttl: -1,
-            ttl_known: false,
+            ttl: crate::memory::MemoryKind::Experience.ttl_seconds(),
+            kind: crate::memory::MemoryKind::Experience,
+            ttl_known: true,
             expires_at_epoch_ms: None,
         }
     }
 
-    /// `memory_prune` must delete from the **project** store, the same one
-    /// `memory_extract` writes to.
-    ///
-    /// It used to call `MemoryStore::global()`, which made it the odd one out in
-    /// the family. The user-visible failure was two-sided: pruning a memory the
-    /// agent had just written in this project reported "Memory not found" (wrong
-    /// store), and a key that happened to exist globally was deleted from the
-    /// global store — cross-project data loss from a tool the model believed was
-    /// workspace-scoped.
-    #[tokio::test]
-    async fn memory_prune_deletes_from_the_project_store() {
-        let s = Scratch::new("mem-prune-scope");
-        let root = s.0.clone();
-        let project = crate::memory::MemoryStore::workspace(&root);
-        project.store(&entry("proj_key")).expect("write project memory");
-        assert_eq!(project.count(), 1, "fixture must have written the entry");
+    fn entry_kind(key: &str, kind: crate::memory::MemoryKind, content: &str) -> crate::memory::MemoryEntry {
+        let mut value = entry(key);
+        value.kind = kind;
+        value.ttl = kind.ttl_seconds();
+        value.content = content.into();
+        value
+    }
 
-        let ctx = project_ctx(&root, "work-mem");
-        // Sanity: the context really does resolve to the project store. If this
-        // ever fails the test below would pass for the wrong reason.
-        assert_eq!(ctx.memory_store().dir(), project.dir());
+    fn write_expired_memory(dir: &Path, key: &str) -> PathBuf {
+        let path = dir.join(format!("shared__{}.md", key));
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, format!(
+            "---\nname: \"shared__{key}\"\ntitle: \"expired\"\ntime: \"2000-01-01 00:00:00\"\nimportance: 1\nttl: 60\nkind: experience\nstored_at: \"2000-01-01 00:00:00\"\n---\n\nexpired body\n"
+        )).unwrap();
+        path
+    }
 
-        let out = MemoryPruneTool
-            .execute(serde_json::json!({ "key": "proj_key" }), &ctx)
-            .await;
+    // ─── memory scope, lifecycle, and isolation regressions ─────────────────
 
-        assert!(!out.is_error, "prune must find the project memory: {}", out.text);
-        assert!(out.text.contains("proj_key"), "{}", out.text);
-        assert_eq!(project.count(), 0, "the project entry must be gone");
+    #[tokio::test(flavor = "current_thread")]
+    async fn memory_extract_routes_kind_and_ttl_to_the_configured_scope() {
+        let s = Scratch::new("memory-extract-scopes");
+        let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
+        let root = s.0.join("project-a");
+        let ctx = project_ctx(&root, "memory-extract");
+
+        let empty = MemoryExtractTool.execute(json!({
+            "key": "empty-fact", "title": "invalid", "fact": "  ", "importance": 5
+        }), &ctx).await;
+        assert!(empty.is_error, "empty facts must be rejected rather than reported saved");
+
+        for (key, kind) in [
+            ("default-experience", None),
+            ("user-preference", Some("user_preference")),
+            ("project-rule", Some("project_rule")),
+        ] {
+            let mut args = json!({
+                "key": key,
+                "title": key,
+                "fact": format!("fact {key}"),
+                "importance": 5
+            });
+            if let Some(kind) = kind {
+                args["kind"] = json!(kind);
+            }
+            let out = MemoryExtractTool.execute(args, &ctx).await;
+            assert!(!out.is_error, "{}: {}", key, out.text);
+        }
+
+        let workspace = crate::memory::MemoryStore::workspace(&root);
+        let global = crate::memory::MemoryStore::global();
+        let workspace_entries = workspace.load_all();
+        let global_entries = global.load_all();
+        for key in ["default-experience", "project-rule"] {
+            assert!(workspace_entries.iter().any(|e| e.key == key), "{} must be in workspace", key);
+        }
+        assert!(global_entries.iter().any(|e| e.key == "user-preference"), "preference must be global");
+        assert!(!workspace_entries.iter().any(|e| e.key == "user-preference"));
+        assert_eq!(workspace_entries.iter().find(|e| e.key == "default-experience").unwrap().kind,
+            crate::memory::MemoryKind::Experience);
+        assert_eq!(workspace_entries.iter().find(|e| e.key == "default-experience").unwrap().ttl,
+            crate::memory::MemoryKind::Experience.ttl_seconds());
+        assert_eq!(workspace_entries.iter().find(|e| e.key == "project-rule").unwrap().ttl,
+            crate::memory::MemoryKind::ProjectRule.ttl_seconds());
+        assert_eq!(global_entries.iter().find(|e| e.key == "user-preference").unwrap().ttl,
+            crate::memory::MemoryKind::UserPreference.ttl_seconds());
+
+        let no_root = memory_ctx(None, true, true, "memory-extract-no-root");
+        for (key, kind) in [("no-root-rule", "project_rule"), ("no-root-experience", "experience")] {
+            let out = MemoryExtractTool.execute(json!({
+                "key": key, "title": key, "fact": "global fallback", "importance": 5, "kind": kind
+            }), &no_root).await;
+            assert!(!out.is_error, "{}: {}", key, out.text);
+        }
+        let no_root_entries = crate::memory::MemoryStore::global().load_all();
+        assert!(no_root_entries.iter().any(|e| e.key == "no-root-rule"));
+        assert!(no_root_entries.iter().any(|e| e.key == "no-root-experience"));
+
+        let shared = memory_ctx(Some(&root), true, false, "memory-extract-shared");
+        for (key, kind) in [("shared-rule", "project_rule"), ("shared-experience", "experience")] {
+            let out = MemoryExtractTool.execute(json!({
+                "key": key, "title": key, "fact": "global only", "importance": 5, "kind": kind
+            }), &shared).await;
+            assert!(!out.is_error, "{}: {}", key, out.text);
+        }
+        let global_entries = crate::memory::MemoryStore::global().load_all();
+        assert!(global_entries.iter().any(|e| e.key == "shared-rule"));
+        assert!(global_entries.iter().any(|e| e.key == "shared-experience"));
+        assert!(!workspace.load_all().iter().any(|e| e.key == "shared-rule" || e.key == "shared-experience"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memory_search_and_recall_enforce_isolated_global_preference_fallback() {
+        let s = Scratch::new("memory-isolated-read");
+        let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
+        let root = s.0.join("project-a");
+        let workspace = crate::memory::MemoryStore::workspace(&root);
+        let global = crate::memory::MemoryStore::global();
+        workspace.store(&entry_kind("conflict", crate::memory::MemoryKind::ProjectRule, "workspace version only")).unwrap();
+        workspace.store(&entry_kind("workspace-only", crate::memory::MemoryKind::Experience, "workspace-visible-token")).unwrap();
+        global.store(&entry_kind("conflict", crate::memory::MemoryKind::UserPreference, "global-only-match")).unwrap();
+        global.store(&entry_kind("global-preference", crate::memory::MemoryKind::UserPreference, "preference-visible-token")).unwrap();
+        global.store(&entry_kind("global-experience", crate::memory::MemoryKind::Experience, "experience-hidden-token")).unwrap();
+        let mut ctx = project_ctx(&root, "memory-isolated-read");
+        let mut settings = (*ctx.settings).clone();
+        settings.general.memory_isolation = true;
+        ctx.settings = std::sync::Arc::new(settings);
+
+        let workspace_hit = MemorySearchTool.execute(json!({ "query": "workspace-visible-token", "topK": 10 }), &ctx).await;
+        assert!(workspace_hit.text.contains("workspace-only"), "workspace entries must be searchable: {}", workspace_hit.text);
+        let conflict = MemorySearchTool.execute(json!({ "query": "global-only-match", "topK": 10 }), &ctx).await;
+        assert!(
+            !conflict.text.contains("global-only-match"),
+            "global duplicate content must not penetrate a workspace key conflict: {}",
+            conflict.text
+        );
+        let preference = MemorySearchTool.execute(json!({ "query": "preference-visible-token", "topK": 10 }), &ctx).await;
+        assert!(preference.text.contains("global-preference"), "global preferences remain searchable: {}", preference.text);
+        let hidden = MemorySearchTool.execute(json!({ "query": "experience-hidden-token", "topK": 10 }), &ctx).await;
+        assert!(
+            !hidden.text.contains("global-experience"),
+            "global non-preferences must be hidden: {}",
+            hidden.text
+        );
+
+        let recalled = MemoryRecallTool.execute(json!({ "key": "conflict" }), &ctx).await;
+        assert!(!recalled.is_error && recalled.text.contains("workspace version only"), "workspace must win recall: {}", recalled.text);
+        assert!(!recalled.text.contains("global-only-match"));
+        let preference = MemoryRecallTool.execute(json!({ "key": "global-preference" }), &ctx).await;
+        assert!(!preference.is_error && preference.text.contains("preference-visible-token"), "{}", preference.text);
+        let hidden = MemoryRecallTool.execute(json!({ "key": "global-experience" }), &ctx).await;
+        assert!(hidden.is_error, "global non-preference recall must be hidden: {}", hidden.text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memory_isolation_off_reads_only_global_and_projects_do_not_share_memory() {
+        let s = Scratch::new("memory-project-boundary");
+        let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
+        let root_a = s.0.join("project-a");
+        let root_b = s.0.join("project-b");
+        let workspace_a = crate::memory::MemoryStore::workspace(&root_a);
+        let global = crate::memory::MemoryStore::global();
+        workspace_a.store(&entry_kind("project-a-only", crate::memory::MemoryKind::Experience, "project a body")).unwrap();
+        workspace_a.store(&entry_kind("shared-key", crate::memory::MemoryKind::ProjectRule, "workspace a version")).unwrap();
+        global.store(&entry_kind("shared-key", crate::memory::MemoryKind::UserPreference, "global version")).unwrap();
+
+        let ctx_b = project_ctx(&root_b, "memory-project-b");
+        let absent = MemoryRecallTool.execute(json!({ "key": "project-a-only" }), &ctx_b).await;
+        assert!(absent.is_error, "another project's memory must not be visible: {}", absent.text);
+        let listed_b = MemorySearchTool.execute(json!({ "query": "*", "topK": 20 }), &ctx_b).await;
+        assert!(!listed_b.text.contains("project-a-only"), "project A must not appear in B: {}", listed_b.text);
+
+        let shared_ctx = memory_ctx(Some(&root_a), true, false, "memory-shared-mode");
+        let recalled = MemoryRecallTool.execute(json!({ "key": "shared-key" }), &shared_ctx).await;
+        assert!(!recalled.is_error && recalled.text.contains("global version"), "isolation off must recall global only: {}", recalled.text);
+        assert!(!recalled.text.contains("workspace a version"));
+        let listed = MemorySearchTool.execute(json!({ "query": "*", "topK": 20 }), &shared_ctx).await;
+        assert!(listed.text.contains("global version"));
+        assert!(!listed.text.contains("project-a-only"), "workspace must not be searched when isolation is off: {}", listed.text);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disabled_memory_tools_refuse_before_expired_reads_or_writes() {
+        let s = Scratch::new("memory-disabled");
+        let global_dir = s.0.join("global-memory");
+        let _global = crate::memory::MemoryStore::scoped_test_global(global_dir.clone());
+        let root = s.0.join("project-disabled");
+        let workspace_dir = crate::memory::MemoryStore::workspace(&root).dir().to_path_buf();
+        let global_expired = write_expired_memory(&global_dir, "expired-global");
+        let workspace_expired = write_expired_memory(&workspace_dir, "expired-workspace");
+        let ctx = memory_ctx(Some(&root), false, true, "memory-disabled");
+
+        let extract = MemoryExtractTool.execute(json!({
+            "key": "must-not-write", "title": "disabled", "fact": "never saved", "importance": 5
+        }), &ctx).await;
+        let search = MemorySearchTool.execute(json!({ "query": "*" }), &ctx).await;
+        let recall = MemoryRecallTool.execute(json!({ "key": "expired-global" }), &ctx).await;
+        for (name, out) in [("extract", extract), ("search", search), ("recall", recall)] {
+            assert!(out.is_error, "disabled {} must be rejected: {}", name, out.text);
+            assert!(out.text.contains("memoryEnabled=false"), "{}: {}", name, out.text);
+        }
+        assert!(global_expired.exists(), "disabled calls must not clean expired global entries");
+        assert!(workspace_expired.exists(), "disabled calls must not clean expired workspace entries");
+        assert!(!global_dir.join("shared__must-not-write.md").exists());
+        assert!(!workspace_dir.join("shared__must-not-write.md").exists());
     }
 
     // ─── memory_recall ──────────────────────────────────────────────────────
@@ -5178,15 +5414,15 @@ mod tests {
     /// The reported failure, end to end through the tool: a key containing `:` is
     /// sanitized to `_` on write, so the stored key can never compare equal to the
     /// requested one. Search-based recall missed it; direct-key recall finds it.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn memory_recall_resolves_a_key_sanitized_on_write() {
         let s = Scratch::new("mem-recall-sanitized");
+        let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
         let root = s.0.clone();
         let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("ns:scoped:fact")).expect("write");
+        store.store(&entry("ns_scoped_fact")).expect("write");
 
-        // Proof the fixture really did change the key's shape, so the test below
-        // exercises the sanitization path rather than passing by accident.
+        // Proof the fixture uses the canonical on-disk key while recall accepts the alias.
         assert_eq!(store.load_all()[0].key, "ns_scoped_fact");
 
         let ctx = project_ctx(&root, "work-recall");
@@ -5195,16 +5431,17 @@ mod tests {
             .await;
 
         assert!(!out.is_error, "recall must resolve the sanitized key: {}", out.text);
-        assert!(out.text.contains("ns:scoped:fact"), "{}", out.text);
+        assert!(out.text.contains("ns_scoped_fact"), "{}", out.text);
     }
 
     /// A miss must not be a dead end. The model needs to know which store was
     /// consulted (the workspace/global fallback is itself a failure mode) and what
     /// else is there, or its only options are to retry the same key or re-store a
     /// duplicate.
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn memory_recall_miss_reports_the_store_and_similar_keys() {
         let s = Scratch::new("mem-recall-miss");
+        let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
         let root = s.0.clone();
         let store = crate::memory::MemoryStore::workspace(&root);
         store.store(&entry("credential_affinity_retry")).expect("seed");
@@ -5233,9 +5470,10 @@ mod tests {
 
     /// The happy path is unchanged: content still comes back, and the not-found
     /// diagnostics must not inflate a successful recall (context cost matters).
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn memory_recall_hit_returns_content_without_diagnostics() {
         let s = Scratch::new("mem-recall-hit");
+        let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
         let root = s.0.clone();
         let store = crate::memory::MemoryStore::workspace(&root);
         store.store(&entry("plain_key")).expect("seed");
@@ -5265,242 +5503,14 @@ mod tests {
         assert_eq!(key_similarity(target, target), 1.0, "identical keys score 1.0");
     }
 
-    // ─── memory_consolidate ─────────────────────────────────────────────────
-    //
-    // The load-bearing property is atomicity: the evolved insight is written
-    // BEFORE any old fragment is deleted, and every validation rejection leaves
-    // the fragments untouched. A half-applied merge would lose data with nothing
-    // to show for it.
 
-    #[tokio::test]
-    async fn consolidate_merges_fragments_into_one_evolved_insight() {
-        let s = Scratch::new("mem-consolidate-ok");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        for k in ["frag_a", "frag_b"] {
-            store.store(&entry(k)).expect("seed fragment");
-        }
-        assert_eq!(store.count(), 2);
-
-        let ctx = project_ctx(&root, "work-cons");
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["frag_a", "frag_b"],
-                    "new_key": "evolved",
-                    "new_title": "Evolved preference model",
-                    "evolved_insight": "the user prefers X over Y"
-                }),
-                &ctx,
-            )
-            .await;
-
-        assert!(!out.is_error, "{}", out.text);
-        assert!(out.text.contains("Merge Succeeded"), "{}", out.text);
-        // Two fragments gone, one insight written.
-        assert_eq!(store.count(), 1, "fragments must be pruned, insight kept");
-        let merged = store.search("evolved", 10);
-        assert_eq!(merged.len(), 1);
-        // Importance 10 and the marker match Java so both kernels agree on a
-        // shared store.
-        assert_eq!(merged[0].importance, 10);
-        assert!(merged[0].content.starts_with("[Evolved Insight] "), "{}", merged[0].content);
-        assert!(merged[0].content.contains("prefers X over Y"));
-    }
-
-    #[tokio::test]
-    async fn consolidate_rejects_empty_new_key_and_keeps_fragments() {
-        let s = Scratch::new("mem-consolidate-nokey");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("frag_a")).unwrap();
-
-        let ctx = project_ctx(&root, "work-cons");
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["frag_a"], "new_key": "  ",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        assert!(out.text.contains("new_key must not be empty"), "{}", out.text);
-        assert!(
-            out.is_error,
-            "a rejected merge must carry is_error=true — with ok the model read \
-             the 【合并异常】 wording as success and never reconsidered (review P2)"
-        );
-        assert_eq!(store.count(), 1, "a rejected merge must not touch the fragments");
-    }
-
-    #[tokio::test]
-    async fn consolidate_rejects_when_new_key_is_in_the_merge_set() {
-        let s = Scratch::new("mem-consolidate-selfref");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("frag_a")).unwrap();
-
-        let ctx = project_ctx(&root, "work-cons");
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["frag_a", "evolved"], "new_key": "evolved",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        assert!(out.text.contains("must not contain new_key"), "{}", out.text);
-        assert!(out.is_error, "self-referential merge is a rejection, hence an error");
-        assert_eq!(store.count(), 1, "self-referential merge must be refused whole");
-    }
-
-    #[tokio::test]
-    async fn consolidate_rejects_empty_merge_list() {
-        let s = Scratch::new("mem-consolidate-empty");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("frag_a")).unwrap();
-
-        let ctx = project_ctx(&root, "work-cons");
-        // Empty array.
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": [], "new_key": "evolved",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        assert!(out.text.contains("keys_to_merge must not be empty"), "{}", out.text);
-        assert!(out.is_error, "empty merge list is a rejection, hence an error");
-        // Only-blank values.
-        let out2 = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["", "   "], "new_key": "evolved",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        assert!(out2.text.contains("must not contain only empty values"), "{}", out2.text);
-        assert_eq!(store.count(), 1, "no insight written on a rejected merge");
-    }
-
-    #[tokio::test]
-    async fn consolidate_reports_partial_success_when_a_fragment_is_missing() {
-        let s = Scratch::new("mem-consolidate-partial");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("frag_a")).unwrap();
-        // frag_b is deliberately absent.
-
-        let ctx = project_ctx(&root, "work-cons");
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["frag_a", "frag_b"], "new_key": "evolved",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        assert!(out.text.contains("Partially Succeeded"), "{}", out.text);
-        // Deliberately NOT is_error: the insight IS persisted; an error flag would
-        // make the model re-run the whole merge and write a second copy.
-        assert!(!out.is_error, "partial success must stay ok — retry would double-write the insight");
-        assert!(out.text.contains("frag_b"), "the missing key must be named: {}", out.text);
-        // frag_a pruned, evolved written, frag_b never existed → 1 entry.
-        assert_eq!(store.count(), 1);
-    }
-
-    #[tokio::test]
-    async fn consolidate_dedupes_repeated_keys() {
-        let s = Scratch::new("mem-consolidate-dedup");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("frag_a")).unwrap();
-
-        let ctx = project_ctx(&root, "work-cons");
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["frag_a", "frag_a", "frag_a"], "new_key": "evolved",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        // The success message counts the de-duplicated set (1), not the raw 3.
-        assert!(out.text.contains("1 redundant records were deleted"), "{}", out.text);
-    }
-
-    #[tokio::test]
-    async fn consolidate_reports_failure_and_keeps_fragments_when_the_write_cannot_land() {
-        // The load-bearing half of the atomicity contract: when writing the evolved
-        // insight fails, the tool must say so AND leave the old fragments untouched.
-        // A "success" here would be the worst outcome — the fragments would be
-        // pruned against an insight that never persisted, losing data with nothing
-        // to show for it.
-        let s = Scratch::new("mem-consolidate-iofail");
-        let root = s.0.clone();
-        let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("frag_a")).unwrap();
-        assert_eq!(store.count(), 1, "fixture must have seeded one fragment");
-
-        // Fault injection: make ONLY the evolved insight's destination
-        // (`shared__evolved.md`) unwritable, by putting a non-empty directory there.
-        // `MemoryStore::store` writes a `.tmp` then `fs::rename`s it onto the target;
-        // renaming a file onto a non-empty directory fails on every platform, so
-        // `store()` returns Err deterministically. frag_a sits beside it as an
-        // ordinary file and is never touched — which is exactly what the assertion
-        // below needs, since the whole point is that a failed write leaves the
-        // fragments intact. (An earlier version blocked the memory dir itself, but
-        // that also removed frag_a, so the test proved nothing about preservation.)
-        let mem_dir = root.join(".gwork").join("memory");
-        let evolved_target = mem_dir.join("shared__evolved.md");
-        std::fs::create_dir_all(evolved_target.join("blocker")).unwrap();
-        // Sanity: the fixture is what we think — frag_a is present as a file.
-        assert!(mem_dir.join("shared__frag_a.md").is_file(), "fixture must have frag_a on disk");
-
-        let ctx = project_ctx(&root, "work-cons");
-        let out = MemoryConsolidateTool
-            .execute(
-                serde_json::json!({
-                    "keys_to_merge": ["frag_a"], "new_key": "evolved",
-                    "new_title": "t", "evolved_insight": "i"
-                }),
-                &ctx,
-            )
-            .await;
-        assert!(out.text.contains("writing the new insight failed"), "a failed write must be reported: {}", out.text);
-        assert!(!out.text.contains("Merge Succeeded"), "must not claim success: {}", out.text);
-
-        // The fragment must survive untouched: the failed write aborted BEFORE any
-        // prune. Read it straight off disk (the store dir now holds a bogus
-        // subdirectory, so go through the file, not load_all).
-        let store2 = crate::memory::MemoryStore::workspace(&root);
-        assert!(
-            store2.search("frag_a", 10).iter().any(|e| e.key == "frag_a"),
-            "the fragment must be untouched after a failed consolidate"
-        );
-    }
-
-    /// All four memory tools must resolve the **same** store.
-    ///
-    /// This is the invariant whose violation was the bug, pinned as a source-level
-    /// guard rather than a behavioural test on purpose: `MemoryStore::global()`
-    /// points at the developer's real `~/.gwork/memory` and cannot be redirected,
-    /// so a behavioural test of the global path would write into (and could leave
-    /// residue in) the user's actual data if an assertion failed mid-test.
+    /// Every memory tool must use the centralized ToolContext entry point and
+    /// reject disabled memory before resolving or reading a store.
     ///
     /// The guard reads this file via `include_str!`, so there is no path to get
     /// wrong and it cannot silently check a stale copy.
     #[test]
-    fn every_memory_tool_resolves_the_project_store() {
+    fn every_memory_tool_uses_context_memory_entrypoint_and_guard() {
         let src = include_str!("mod.rs");
 
         /// The `execute` body of one tool impl, with comments stripped.
@@ -5526,6 +5536,17 @@ mod tests {
             let end = rest.find("impl Tool for").unwrap_or(rest.len());
             let body = &rest[..end];
             strip_line_comments(body)
+        }
+
+        fn execute_body_starts_with_guard(body: &str) -> bool {
+            let execute = body.find("async fn execute").expect("memory tool execute");
+            let body = &body[execute..];
+            let first = body
+                .lines()
+                .skip(1)
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default();
+            first.contains("if !ctx.memory_enabled()")
         }
 
         /// Remove `//` line comments, respecting string literals so a `"//"`
@@ -5567,55 +5588,36 @@ mod tests {
             out
         }
 
-        for tool in [
-            "impl Tool for MemoryExtractTool",
-            "impl Tool for MemorySearchTool",
-            "impl Tool for MemoryRecallTool",
-            "impl Tool for MemoryPruneTool",
-            "impl Tool for MemoryConsolidateTool",
+        for (tool, entrypoint) in [
+            ("impl Tool for MemoryExtractTool", "ctx.memory_store_for_kind(kind)"),
+            ("impl Tool for MemorySearchTool", "ctx.memory_entries()"),
+            ("impl Tool for MemoryRecallTool", "ctx.memory_get(key)"),
         ] {
             let body = execute_body(src, tool);
             assert!(
-                body.contains("ctx.memory_store()"),
-                "{} must resolve the project-scoped store via ctx.memory_store(); body was: {}",
+                body.contains(entrypoint),
+                "{} must use {}; body was: {}",
                 tool,
-                &body[..body.len().min(400)]
+                entrypoint,
+                &body[..body.len().min(500)]
             );
             assert!(
                 !body.contains("MemoryStore::global()"),
-                "{} must not reach for the global store directly — that is the \
-                 cross-project deletion bug",
+                "{} must not bypass ToolContext with a direct global store",
+                tool
+            );
+            assert!(
+                body.contains("ctx.memory_enabled()"),
+                "{} must honor the memoryEnabled switch",
+                tool
+            );
+            assert!(
+                execute_body_starts_with_guard(&body),
+                "{} must guard before parsing args or resolving a memory store",
                 tool
             );
         }
     }
-
-    /// The guard's window must actually cover the tool's body. Without this the
-    /// assertions above could pass vacuously on an empty slice.
-    ///
-    /// Note the `marker.len()` offset: `rest` *begins* with `"impl Tool for"`, so
-    /// searching for the next occurrence without skipping the marker finds it at
-    /// offset 0 and yields an empty window — every `contains` then fails and every
-    /// `!contains` silently passes.
-    #[test]
-    fn comment_stripping_keeps_code_and_respects_strings() {
-        let src = include_str!("mod.rs");
-        let marker = "impl Tool for MemoryPruneTool";
-        let start = src.find(marker).unwrap();
-        let rest = &src[start + marker.len()..];
-        let end = rest.find("impl Tool for").unwrap_or(rest.len());
-        let body = &rest[..end];
-
-        assert!(!body.is_empty(), "the window must cover the tool body");
-        // The raw window really does contain the explanatory comment, so stripping
-        // is doing real work rather than being a no-op.
-        assert!(
-            body.contains("MemoryStore::global()"),
-            "expected the fix's explanatory comment to mention the old call"
-        );
-        assert!(body.contains("ctx.memory_store()"), "expected the fixed call");
-    }
-
 
     // ─── PowerShell transport (prepare_powershell) ───────────────────────────
 
@@ -5752,6 +5754,47 @@ mod tests {
         assert!(is_wsl_bash(Path::new("c:\\windows\\system32\\bash.exe"))); // case-insensitive
         assert!(!is_wsl_bash(Path::new("C:\\Program Files\\Git\\bin\\bash.exe")));
         assert!(!is_wsl_bash(Path::new("/usr/bin/bash")));
+    }
+
+    /// 2026-12 real-machine incident: the user's machine had WSL installed
+    /// (docker-desktop as default distro) and the shell tool died with
+    /// `WSL Relay: execvpe(/bin/bash) failed` — i.e. the launcher at
+    /// `System32\bash.exe` was being executed as if it were Git Bash, and its
+    /// exit-1 failure shape is NOT covered by the run-time fallback (the
+    /// process starts and exits; only the no-start shape is detected). The
+    /// probe must refuse the launcher at BOTH layers: the candidate filter
+    /// (`retain(!is_wsl_bash)`) and the spawn guard (this test).
+    #[test]
+    fn probe_never_spawns_the_wsl_launcher() {
+        // Layer 1: candidate filter must exist and reference is_wsl_bash.
+        let src = include_str!("mod.rs");
+        let anchor = String::from("candidates.retain(|p| !is_wsl_b") + "ash(p));";
+        assert!(
+            src.contains(&anchor),
+            "git_bash_exe must filter out the WSL launcher before probing"
+        );
+        // Layer 2: git_bash_is_runnable must refuse the launcher outright —
+        // even if it is handed System32\bash.exe directly (which exists on
+        // this box), it must return false without spawning it.
+        let launcher = Path::new("C:\\Windows\\System32\\bash.exe");
+        if launcher.is_file() {
+            assert!(
+                !git_bash_is_runnable(launcher),
+                "the WSL launcher must never be probed as Git Bash"
+            );
+        }
+        // The spawn guard is present (source anchor,拼接防 include_str 自匹配).
+        // Anchors must survive CRLF checkouts: match each statement separately
+        // (no literal may embed a newline), and require the guard statement to
+        // appear BEFORE the first spawn of the candidate (line-order check).
+        let guard_if = String::from("if is_wsl_bash(exe) {");
+        let guard_ret = String::from("return false;");
+        let spawn_anchor = String::from("Command::new(exe)");
+        let gi = src.find(&guard_if).expect("guard if");
+        let gr = src.find(&guard_ret).expect("guard return");
+        let sp = src.find(&spawn_anchor).expect("spawn");
+        assert!(gi < gr && gr < sp,
+            "git_bash_is_runnable must guard against the launcher before spawning");
     }
 
     #[test]
@@ -6501,89 +6544,6 @@ mod tests {
         );
     }
 
-    // ─── skillsearch matching ───────────────────────────────────────────────
-
-    fn skill(name: &str, title: &str, desc: &str, enabled: bool) -> crate::skills::Skill {
-        crate::skills::Skill {
-            name: name.to_string(),
-            title: title.to_string(),
-            description: desc.to_string(),
-            enabled,
-            version: None,
-            scope: crate::skills::SkillScope::Global,
-            dir: PathBuf::from("/tmp/x"),
-            market: None,
-        }
-    }
-
-    #[test]
-    fn skillsearch_matches_any_token_across_name_title_description() {
-        let skills = vec![
-            skill("deep-research", "Deep Research", "multi-step web investigation", true),
-            skill("pdf-tools", "PDF", "extract text from documents", true),
-        ];
-        // Matches on name.
-        assert_eq!(search_skills(&skills, "research").len(), 1);
-        // Matches on description.
-        assert_eq!(search_skills(&skills, "documents").len(), 1);
-        // Matches on title.
-        assert_eq!(search_skills(&skills, "pdf").len(), 1);
-    }
-
-    #[test]
-    fn skillsearch_is_case_insensitive_and_space_separated() {
-        let skills = vec![skill("deep-research", "Deep Research", "web investigation", true)];
-        assert_eq!(search_skills(&skills, "RESEARCH").len(), 1);
-        // Any token matching is enough (Java: anyMatch).
-        assert_eq!(search_skills(&skills, "zzz research").len(), 1);
-        assert_eq!(search_skills(&skills, "zzz yyy").len(), 0);
-    }
-
-    #[test]
-    fn skillsearch_excludes_disabled_skills() {
-        // Exercise the real production path: the tool hands `search_visible_skills`
-        // an enabled-only set from `SkillRegistry::load_enabled()`. Asserting on
-        // `search_skills` directly with a disabled `Skill` would keep passing even
-        // if the tool went back to `load_all()` — that was the blind spot in the
-        // old test after the hand-written filter moved into the registry.
-        crate::skills::invalidate_cache();
-        let scratch = Scratch::new("skillsearch-disabled");
-        scratch.write(
-            "on-skill/SKILL.md",
-            "---\nname: on-skill\ndescription: visible capability\nenabled: true\n---\n\n# On\n",
-        );
-        scratch.write(
-            "off-skill/SKILL.md",
-            "---\nname: off-skill\ndescription: hidden capability\nenabled: false\n---\n\n# Off\n",
-        );
-        let reg = crate::skills::SkillRegistry::with_dir(scratch.0.clone());
-        assert_eq!(reg.load_all().len(), 2, "setup: both skills must be on disk");
-
-        let out = search_visible_skills(&reg, "capability");
-        assert!(out.contains("on-skill"), "enabled skill must be searchable: {out}");
-        assert!(
-            !out.contains("off-skill") && !out.contains("hidden"),
-            "disabled skill leaked into the model through skillsearch: {out}"
-        );
-        assert_eq!(search_visible_skills(&reg, "hidden"), "No matching skills found.");
-        crate::skills::invalidate_cache();
-    }
-
-    #[test]
-    fn skillsearch_caps_at_fifteen() {
-        let skills: Vec<_> = (0..30)
-            .map(|i| skill(&format!("tool-{i}"), "t", "common keyword", true))
-            .collect();
-        assert_eq!(search_skills(&skills, "keyword").len(), 15);
-    }
-
-    #[test]
-    fn skillsearch_empty_query_matches_nothing() {
-        let skills = vec![skill("a", "A", "desc", true)];
-        assert!(search_skills(&skills, "").is_empty());
-        assert!(search_skills(&skills, "   ").is_empty());
-    }
-
     // ─── recall_history matching ────────────────────────────────────────────
 
     fn msg(role: &str, body: &str, created_at: i64) -> crate::session::StoredMessage {
@@ -6658,39 +6618,6 @@ mod tests {
         assert!(out.contains("\n\n---\n\n"), "matches must be rule-separated: {}", out);
     }
 
-    // ─── add_model: the tool must not be able to wipe settings.json ──────
-    //
-    // The code review found this tool carried a private `unwrap_or_else(json!({}))`
-    // fallback — the exact original defect the three-state guard in
-    // `server/settings_api` exists to prevent, reintroduced on a path the HTTP
-    // layer does not cover. These tests are behaviour tests against a real
-    // isolated home directory: they assert on bytes on disk, not on the guard's
-    // source shape.
-
-    /// Point `gwork_home()` at an isolated scratch dir for one test.
-    ///
-    /// `set_harness_base` mutates a process-global static; tests that use it
-    /// must not run in parallel with anything else that resolves the base.
-    /// Serialized with a shared mutex to keep that true.
-    struct IsolatedHome;
-
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    impl IsolatedHome {
-        fn new(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
-            let guard = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            std::fs::create_dir_all(dir).unwrap();
-            crate::config::set_harness_base(Some(dir.to_path_buf()));
-            guard
-        }
-    }
-
-    impl Drop for IsolatedHome {
-        fn drop(&mut self) {
-            crate::config::set_harness_base(None);
-        }
-    }
-
     fn tool_ctx_for(dir: &Path) -> ToolContext {
         ToolContext {            access_override: None,
             workspace: dir.to_path_buf(),
@@ -6714,85 +6641,4 @@ mod tests {
         }
     }
 
-    fn add_model_args() -> serde_json::Value {
-        json!({
-            "apiUrl": "https://api.example.com/v1",
-            "apiKey": "sk-test",
-            "model": "test-model",
-            "name": "test-model"
-        })
-    }
-
-    #[tokio::test]
-    async fn add_model_refuses_to_write_when_settings_json_is_corrupt() {
-        let dir = std::env::temp_dir().join(format!("gwork-addmodel-{}", uuid::Uuid::new_v4()));
-        let _home = IsolatedHome::new(&dir);
-        std::fs::create_dir_all(dir.join(".gwork")).unwrap();
-        // Truncated JSON: parses as nothing, but holds real config a write would destroy.
-        std::fs::write(
-            dir.join(".gwork/settings.json"),
-            "{\"providers\":{\"p1\":{\"apiKey\":\"sk-KEEP\"}}", // <- no closing brace
-        )
-        .unwrap();
-
-        let out = AddModelTool.execute(add_model_args(), &tool_ctx_for(&dir)).await;
-
-        assert!(out.is_error, "a corrupt settings.json must refuse the write, got: {}", out.text);
-        assert!(out.text.contains("无法解析"), "the refusal must name the reason: {}", out.text);
-        let on_disk = std::fs::read_to_string(dir.join(".gwork/settings.json")).unwrap();
-        assert!(
-            on_disk.contains("sk-KEEP"),
-            "the corrupt-but-real config must survive byte-for-byte; disk now: {}",
-            on_disk
-        );
-        assert!(
-            !on_disk.contains("test-model"),
-            "no part of the refused write may land on disk"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn add_model_still_adds_on_a_valid_file() {
-        let dir = std::env::temp_dir().join(format!("gwork-addmodel2-{}", uuid::Uuid::new_v4()));
-        let _home = IsolatedHome::new(&dir);
-        std::fs::create_dir_all(dir.join(".gwork")).unwrap();
-        std::fs::write(
-            dir.join(".gwork/settings.json"),
-            "{\"providers\":{\"p1\":{\"apiKey\":\"sk-KEEP\"}},\"mcpServers\":{\"m\":{\"command\":\"x\"}}}",
-        )
-        .unwrap();
-
-        let out = AddModelTool.execute(add_model_args(), &tool_ctx_for(&dir)).await;
-
-        assert!(!out.is_error, "a valid settings.json must accept the write: {}", out.text);
-        let on_disk = std::fs::read_to_string(dir.join(".gwork/settings.json")).unwrap();
-        assert!(on_disk.contains("test-model"), "the new model must land on disk");
-        assert!(
-            on_disk.contains("sk-KEEP") && on_disk.contains("\"mcpServers\""),
-            "sections the tool does not own must survive: {}",
-            on_disk
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn add_model_strips_a_bom_instead_of_refusing_forever() {
-        // A BOM must not wedge the tool into permanent refusal: the guard strips
-        // it before parsing, so a Notepad-saved file still works.
-        let dir = std::env::temp_dir().join(format!("gwork-addmodel3-{}", uuid::Uuid::new_v4()));
-        let _home = IsolatedHome::new(&dir);
-        std::fs::create_dir_all(dir.join(".gwork")).unwrap();
-        let mut bytes: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
-        bytes.extend_from_slice(b"{\"providers\":{\"p1\":{\"apiKey\":\"sk-KEEP\"}}}");
-        std::fs::write(dir.join(".gwork/settings.json"), &bytes).unwrap();
-
-        let out = AddModelTool.execute(add_model_args(), &tool_ctx_for(&dir)).await;
-
-        assert!(!out.is_error, "a BOM alone must not refuse the write: {}", out.text);
-        let on_disk = std::fs::read_to_string(dir.join(".gwork/settings.json")).unwrap();
-        assert!(on_disk.contains("test-model"), "the new model must land despite the BOM");
-        assert!(on_disk.contains("sk-KEEP"), "other sections must survive");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

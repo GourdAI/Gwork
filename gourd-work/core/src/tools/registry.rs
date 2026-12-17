@@ -591,12 +591,29 @@ pub struct ToolGate {
     /// `visible_mcp_tools` (what the model is offered) and `execute` (what
     /// actually runs), for the same reason `mcp_allowed` is.
     pub mcp_servers: Option<std::collections::HashSet<String>>,
+    /// Whether computer control (the `screenshot` / click / `type` family) is
+    /// switched on for this conversation.
+    ///
+    /// **Defaults to false**, and only the interactive chat path ever turns it
+    /// on: it is the one capability whose blast radius is the user's whole
+    /// desktop. Every other tool is bounded by the workspace or by an approval
+    /// card; a click lands wherever the pointer is.
+    ///
+    /// Applied at BOTH ends like `mcp_servers`, but with one deliberate
+    /// asymmetry: `definitions` **hides** the tools (17 schemas on every request
+    /// would cost context for a capability nobody asked for), while `execute`
+    /// **refuses with an actionable message** instead of reporting "Unknown
+    /// tool". A model that guesses a name must be told the capability exists
+    /// and which switch turns it on — a missing tool reads like a missing
+    /// plugin, and the model then guesses other names rather than telling the
+    /// user what to do.
+    pub computer_allowed: bool,
 }
 
 impl ToolGate {
     /// No restrictions.
     pub fn open() -> Self {
-        Self { allowed: None, disallowed: std::collections::HashSet::new(), mcp_allowed: true, mcp_servers: None }
+        Self { allowed: None, disallowed: std::collections::HashSet::new(), mcp_allowed: true, mcp_servers: None, computer_allowed: false }
     }
 
     /// Gate carrying the user's global `disallowedTools`.
@@ -617,6 +634,9 @@ impl ToolGate {
             disallowed: permission.disallowed_tools.iter().cloned().collect(),
             mcp_allowed: true,
             mcp_servers: None,
+            // 电脑控制永远默认关闭：只有会话开关（`with_computer`）能打开它。
+            // 任何不带该开关的调用方（CLI / ACP / 循环任务 / 子代理）都拿不到它。
+            computer_allowed: false,
         }
     }
 
@@ -625,6 +645,17 @@ impl ToolGate {
     /// docs; `None` keeps every enabled server reachable.
     pub fn with_mcp_servers(mut self, servers: Option<std::collections::HashSet<String>>) -> Self {
         self.mcp_servers = servers;
+        self
+    }
+
+    /// Turn computer control on (or off) for this conversation.
+    ///
+    /// Only the interactive chat path calls this, from the persisted
+    /// `SessionContext::computer_use` flag. Sub-agents inherit the parent's
+    /// value explicitly: a delegated run may use the capability the user
+    /// switched on, but can never switch it on itself.
+    pub fn with_computer(mut self, allowed: bool) -> Self {
+        self.computer_allowed = allowed;
         self
     }
 
@@ -886,6 +917,38 @@ impl ToolContext {
         crate::session::todo_path(self.session_dir.as_deref(), &self.workspace)
     }
 
+    /// Whether computer control may run **right now**.
+    ///
+    /// `gate.computer_allowed` is a **run-start snapshot**; a run can issue dozens
+    /// of actions. A user who watches the model clicking their screen and flips
+    /// the toggle off must see the very next action refused — with the snapshot
+    /// alone that run keeps clicking until it finishes, and the toggle looks
+    /// broken. This is the same defect `access_override` already solved for the
+    /// access tier (`access_mode` is likewise a snapshot), and it matters more
+    /// here: the blast radius is the user's live desktop, not the workspace.
+    ///
+    /// Resolution order — the live table written by `/web/chat/computer/select`
+    /// (keyed by the **root** session id, which is what the toggle switches and
+    /// what a sub-agent's frames render into) can only ever **narrow** the
+    /// snapshot, never grant beyond it:
+    ///
+    /// 1. snapshot `false` → `false`, always. Callers that never opted in (CLI,
+    ///    ACP, loop tasks, and every sub-agent whose parent had it off) keep the
+    ///    invariant "no interactive switch, no keyboard" — reading the table first
+    ///    would let a CLI one-shot on a session whose toggle is on inherit the
+    ///    user's keyboard.
+    /// 2. snapshot `true` + a live entry → that entry, so switching off bites on
+    ///    the very next action instead of the next run.
+    /// 3. snapshot `true` + no entry → snapshot (the switch was never touched
+    ///    since this run started).
+    pub fn computer_live(&self) -> bool {
+        let snapshot = self.gate.as_ref().map(|g| g.computer_allowed).unwrap_or(false);
+        if !snapshot {
+            return false;
+        }
+        crate::tools::computer::live_state(&self.root_session_id).unwrap_or(true)
+    }
+
     /// The `actionId` to stamp on suspension frames (`hitl`, `question`).
     ///
     /// Single source of truth so both tools and any future suspension-capable
@@ -917,20 +980,108 @@ impl ToolContext {
             .map(|p| p.to_path_buf())
     }
 
-    /// The memory store this tool invocation should read/write.
-    ///
-    /// Memory is workspace-scoped by default (Java's `MemorySolution` resolves
-    /// against the session's project root), and the memory page reads
-    /// `<project>/.gwork/memory`. Writing tool-saved memories to the *global*
-    /// store instead — as an earlier version did — put them where the page never
-    /// looks, so `memory_extract` appeared to succeed while the entry never
-    /// showed up. Callers with no session storage (CLI, ACP, sub-agents) fall
-    /// back to the global store.
+    /// Whether long-term memory is enabled for this run.
+    pub fn memory_enabled(&self) -> bool {
+        self.settings.general.memory_enabled
+    }
+
+    /// The default scoped store for experience records.
+    /// Isolation off always aliases project access to global; when enabled but
+    /// no project root is known, the only safe available scope is global.
     pub fn memory_store(&self) -> crate::memory::MemoryStore {
+        if !self.settings.general.memory_isolation {
+            return crate::memory::MemoryStore::global();
+        }
         match self.project_root() {
             Some(root) => crate::memory::MemoryStore::workspace(&root),
             None => crate::memory::MemoryStore::global(),
         }
+    }
+
+    /// Select destination according to kind without allowing a caller-provided
+    /// scope to escape the configured isolation policy.
+    pub fn memory_store_for_kind(&self, kind: crate::memory::MemoryKind) -> crate::memory::MemoryStore {
+        use crate::memory::MemoryKind;
+        match kind {
+            MemoryKind::UserPreference => crate::memory::MemoryStore::global(),
+            MemoryKind::ProjectRule if self.settings.general.memory_isolation => self
+                .project_root()
+                .map(|root| crate::memory::MemoryStore::workspace(&root))
+                .unwrap_or_else(crate::memory::MemoryStore::global),
+            MemoryKind::ProjectRule => crate::memory::MemoryStore::global(),
+            MemoryKind::Experience => self.memory_store(),
+        }
+    }
+
+    /// Read stores in precedence order. Under isolation, the workspace is read
+    /// first and global data is restricted to user preferences; duplicate keys
+    /// are therefore resolved in favor of the workspace. With no project root,
+    /// global is the sole scope and is not artificially filtered.
+    pub fn memory_read_stores(&self) -> Vec<(crate::memory::MemoryStore, bool)> {
+        if !self.settings.general.memory_isolation {
+            return vec![(crate::memory::MemoryStore::global(), false)];
+        }
+        match self.project_root() {
+            Some(root) => vec![
+                (crate::memory::MemoryStore::workspace(&root), false),
+                (crate::memory::MemoryStore::global(), true),
+            ],
+            None => vec![(crate::memory::MemoryStore::global(), false)],
+        }
+    }
+
+    /// Load the visible read set before ranking, so a global duplicate can
+    /// never displace a workspace record (even when only the global text matches).
+    pub fn memory_entries(&self) -> Vec<crate::memory::MemoryEntry> {
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for (store, preferences_only) in self.memory_read_stores() {
+            // A workspace key overrides a global preference even when the
+            // workspace record is classified as experience/project_rule. Load
+            // all local entries into the shadow set before applying visibility
+            // filtering, so a global duplicate can never leak through a conflict.
+            for entry in store.load_all() {
+                let is_new_key = seen.insert(entry.key.clone());
+                if !preferences_only || entry.kind == crate::memory::MemoryKind::UserPreference {
+                    if is_new_key {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        entries
+    }
+
+    /// Direct lookup preserves key normalization and expiry cleanup. Under
+    /// project isolation the workspace shadows global keys; only when the
+    /// workspace has no matching key can a global user preference fall back.
+    pub fn memory_get(&self, key: &str) -> Option<crate::memory::MemoryEntry> {
+        let stores = self.memory_read_stores();
+        let Some((first_store, first_preferences_only)) = stores.first() else {
+            return None;
+        };
+        let local = first_store.get(key);
+        let Some((second_store, second_preferences_only)) = stores.get(1) else {
+            return local.filter(|entry| {
+                !*first_preferences_only || entry.kind == crate::memory::MemoryKind::UserPreference
+            });
+        };
+        // With project isolation the first store is the workspace and the second
+        // is global. Any local hit shadows the global key, while an absent local
+        // key permits only a global user preference as fallback.
+        if let Some(local_entry) = local {
+            return Some(local_entry);
+        }
+        let global = second_store.get(key);
+        if *second_preferences_only {
+            global.filter(|entry| entry.kind == crate::memory::MemoryKind::UserPreference)
+        } else {
+            global
+        }
+    }
+
+    pub fn memory_store_label(&self) -> String {
+        self.memory_store().dir().display().to_string()
     }
 
     /// Skill registry covering both the global and this project's skills.
@@ -938,10 +1089,17 @@ impl ToolContext {
     /// Scanning only the global directory made project-local skills invisible to
     /// `skillread` and to the system prompt, even though the settings page (which
     /// scans both) listed them.
+    ///
+    /// The conversation's connector selection is applied here so the model-facing
+    /// skill tool (`skillread`) cannot reach a connector the user did not pick for
+    /// this conversation.
+    /// `gate: None` / `mcp_servers: None` (CLI, ACP, loop tasks, tests) keeps every
+    /// enabled connector skill visible, matching their pre-picker behaviour.
     pub fn skill_registry(&self) -> crate::skills::SkillRegistry {
+        let picked = self.gate.as_ref().and_then(|g| g.mcp_servers.clone());
         match self.project_root() {
-            Some(root) => crate::skills::SkillRegistry::with_workspace(&root),
-            None => crate::skills::SkillRegistry::new(),
+            Some(root) => crate::skills::SkillRegistry::with_workspace(&root).with_connectors(picked),
+            None => crate::skills::SkillRegistry::new().with_connectors(picked),
         }
     }
 }
@@ -1002,8 +1160,25 @@ impl ToolRegistry {
     }
 
     /// Register a tool.
+    ///
+    /// A name already in the registry is **refused**, not silently replaced.
+    ///
+    /// WHY: `self.tools.insert` overwrote the spec while `self.order.push`
+    /// appended a second copy of the same name, so the model was offered one
+    /// definition but the loop walked a duplicated order list. Worse, the shadow
+    /// was silent: registering `screenshot` twice (a computer-control tool on top
+    /// of a future built-in of the same name) would leave the *second* spec
+    /// executing under a `computer_allowed` check that only knew about the
+    /// first one's semantics.
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();
+        if self.tools.contains_key(&name) {
+            tracing::error!(
+                tool = %name,
+                "refusing to register a tool whose name is already taken; the first registration wins"
+            );
+            return;
+        }
         let definition = ToolDefinition::new(
             &name,
             tool.description(),
@@ -1046,6 +1221,14 @@ impl ToolRegistry {
         self.order
             .iter()
             .filter_map(|name| {
+                // 电脑控制工具只在会话开关打开时才进 tools[]：17 份 schema 每轮
+                // 都发会白烧上下文，而默认态必须干净。关闭时它们仍在册（execute
+                // 会给出可执行的拒绝文案），只是不向模型广告。
+                if crate::tools::computer::is_computer_tool(name)
+                    && !gate.map(|g| g.computer_allowed).unwrap_or(false)
+                {
+                    return None;
+                }
                 if self.is_allowed(name, permission) && gate.map(|g| g.allows(name, false)).unwrap_or(true) {
                     self.tools.get(name).map(|s| s.definition.clone())
                 } else {
@@ -1062,8 +1245,8 @@ impl ToolRegistry {
     /// for model visibility: `definitions()` filters through this method, so a
     /// settings file that loads without a `permission.tools` key (a fresh
     /// workspace, a partial save, a migrate from an older schema) used to filter
-    /// OUT EVERY tool — including `skillread`/`skillsearch`/`skillrefresh`,
-    /// which the skills summary explicitly tells the model to call. The request
+    /// OUT EVERY tool — including `skillread`, which the skills summary
+    /// explicitly tells the model to call. The request
     /// then went out with no `tools` key at all and the model, seeing no callable
     /// tools, answered with a one-line intent declaration that the ReAct loop
     /// faithfully treated as the final answer ("task ended unfinished").
@@ -1112,15 +1295,36 @@ impl ToolRegistry {
         args: serde_json::Value,
         ctx: &ToolContext,
     ) -> ToolOutput {
+        // Enforce before lookup/MCP routing as well: guessed memory_* names
+        // cannot bypass the feature switch by avoiding a registered built-in.
+        if name.starts_with("memory_") && !ctx.memory_enabled() {
+            return ToolOutput::err("Long-term memory is disabled (memoryEnabled=false).");
+        }
         // Built-in first: an MCP server must not be able to shadow one, and this
         // also decides which axis of the gate applies.
         if let Some(spec) = self.tools.get(name) {
+            // 电脑控制的开关先于一切判定：关闭时连截图都不许拍（那会拍到用户屏幕）。
+            // 这里**不**走 gated_out：模型猜到名字时必须被告知「能力存在、开关在哪」，
+            // 而不是「这个工具不存在」——后者会让它换名字重试而不是提示用户。
+            //
+            // 用 `computer_live()` 而不是 gate 快照：用户在本 run 执行途中关掉开关
+            // 时，下一个动作就必须被拒（快照不会变，否则那条 run 会带着旧权限一路
+            // 点完用户的屏幕）。
+            if crate::tools::computer::is_computer_tool(name) && !ctx.computer_live() {
+                return crate::tools::computer::disabled_output(name);
+            }
             if let Some(gate) = &ctx.gate {
                 if !gate.allows(name, false) {
                     return Self::gated_out(name);
                 }
             }
             return spec.tool.execute(args, ctx).await;
+        }
+
+        // A model/tool producer cannot route a misspelled or fabricated memory_
+        // name to an MCP endpoint. Memory tools are kernel-owned capabilities.
+        if name.starts_with("memory_") {
+            return ToolOutput::err(format!("Unknown built-in memory tool: {}", name));
         }
 
         // MCP folding gateway. These four synthetic functions are the ONLY
@@ -1279,27 +1483,39 @@ impl ToolRegistry {
         reg.register(Arc::new(web::WebFetchTool));
         reg.register(Arc::new(web::CodeSearchTool));
         reg.register(Arc::new(web::CrawlUrlTool));
-        reg.register(Arc::new(super::code::CodeTool));
         reg.register(Arc::new(builtin::MemoryExtractTool));
         reg.register(Arc::new(builtin::MemorySearchTool));
         reg.register(Arc::new(builtin::MemoryRecallTool));
-        reg.register(Arc::new(builtin::MemoryPruneTool));
-        reg.register(Arc::new(builtin::MemoryConsolidateTool));
         reg.register(Arc::new(builtin::RecallHistoryTool));
         reg.register(Arc::new(builtin::SkillReadTool));
-        reg.register(Arc::new(builtin::SkillRefreshTool));
-        reg.register(Arc::new(builtin::SkillSearchTool));
-        reg.register(Arc::new(builtin::AddModelTool));
         reg.register(Arc::new(agent::TaskTool));
         reg.register(Arc::new(agent::MultitaskTool));
         reg.register(Arc::new(agent::AwaitTasksTool));
         reg.register(Arc::new(agent::GenerateTool));
+        // 电脑控制工具**始终注册**（关闭时 execute 给可执行拒绝），由 ToolGate
+        // 的 `computer_allowed` 轴决定是否向模型广告、是否允许执行。
+        for tool in crate::tools::computer::tools() {
+            reg.register(tool);
+        }
         reg
     }
 
     /// List of read-only tool names (for loop-detection fingerprinting).
+    ///
+    /// `skillsearch` was dropped from this list together with the tool itself
+    /// (2026-12 tool cleanup) — keeping the name would advertise a tool the
+    /// registry can no longer execute.
+    ///
+    /// This list is **not the authority** on which tools are side-effect free:
+    /// [`Tool::readonly`] is, and it is `true` for three names absent here
+    /// (`bash_output`, `skillread`, `crawl_url`). Nothing in the workspace calls
+    /// this function — the ReAct loop fingerprint (`react::loop_fingerprint`)
+    /// hashes the whole call batch rather than consulting a per-tool flag — so
+    /// the drift has no runtime effect. Kept because it is `pub` API of this
+    /// crate; if a caller ever needs the real set, derive it from
+    /// `Tool::readonly()` instead of extending this list.
     pub fn readonly_tools() -> &'static [&'static str] {
-        &["read", "grep", "glob", "ls", "todoread", "now", "memory_search", "memory_recall", "recall_history", "skillsearch", "codesearch"]
+        &["read", "grep", "glob", "ls", "todoread", "now", "memory_search", "memory_recall", "recall_history", "codesearch"]
     }
 }
 
@@ -1348,6 +1564,66 @@ mod tests {
     /// `question_answered` against this value; the old hardcoded "pending"
     /// matched nothing, so a pending approval card could never be released by
     /// switching to full access.
+    #[test]
+    fn memory_scope_resolution_obeys_isolation_and_precedence() {
+        let base = std::env::temp_dir().join(format!("gwork-memory-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let global_dir = base.join("global");
+        let _global = crate::memory::MemoryStore::scoped_test_global(global_dir);
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project_session = project.join(".gwork/sessions/test");
+        std::fs::create_dir_all(&project_session).unwrap();
+
+        let global_pref = crate::memory::MemoryEntry {
+            key: "preference".into(), title: "pref".into(), content: "global preference".into(),
+            importance: 5, time: crate::memory::now_string(), ttl: 86400,
+            kind: crate::memory::MemoryKind::UserPreference, ttl_known: true, expires_at_epoch_ms: None,
+        };
+        crate::memory::MemoryStore::global().store(&global_pref).unwrap();
+        let mut global_experience = global_pref.clone();
+        global_experience.key = "global-experience".into();
+        global_experience.kind = crate::memory::MemoryKind::Experience;
+        global_experience.content = "should stay global".into();
+        crate::memory::MemoryStore::global().store(&global_experience).unwrap();
+        let mut global_only_preference = global_pref.clone();
+        global_only_preference.key = "global-only-preference".into();
+        global_only_preference.content = "fallback is visible".into();
+        crate::memory::MemoryStore::global().store(&global_only_preference).unwrap();
+
+        let mut ctx = ctx(Some(project_session), "scope-test");
+        let mut settings = (*ctx.settings).clone();
+        settings.general.memory_isolation = true;
+        ctx.settings = Arc::new(settings);
+        let mut project_rule = global_pref.clone();
+        project_rule.key = "preference".into();
+        project_rule.kind = crate::memory::MemoryKind::ProjectRule;
+        project_rule.content = "project override".into();
+        ctx.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule).store(&project_rule).unwrap();
+
+        let visible = ctx.memory_entries();
+        assert_eq!(visible.len(), 2, "project conflict shadows global; global preferences remain visible");
+        assert!(visible.iter().any(|entry| entry.content == "project override"));
+        assert!(visible.iter().any(|entry| entry.key == "global-only-preference"));
+        assert_eq!(ctx.memory_get("preference").unwrap().content, "project override");
+        let global_fallback = ctx.memory_get("global-experience");
+        assert!(global_fallback.is_none(), "global non-preference must not be exposed by isolated lookup");
+        assert_eq!(ctx.memory_get("global-only-preference").unwrap().content, "fallback is visible");
+        assert_eq!(ctx.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule).dir(), crate::memory::MemoryStore::workspace(&project).dir());
+
+        let mut unisolated_settings = (*ctx.settings).clone();
+        unisolated_settings.general.memory_isolation = false;
+        let mut unisolated = ctx.clone();
+        unisolated.settings = std::sync::Arc::new(unisolated_settings);
+        assert_eq!(unisolated.memory_store().dir(), crate::memory::MemoryStore::global().dir());
+        assert_eq!(unisolated.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule).dir(), crate::memory::MemoryStore::global().dir());
+        let global_entries = unisolated.memory_entries();
+        assert_eq!(global_entries.len(), 3);
+        assert!(global_entries.iter().any(|e| e.key == "global-experience"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn action_id_is_the_real_tool_call_id() {
         let c = ctx(None, "call_04c07f8419424bb8b4cb1acc");
@@ -1463,6 +1739,7 @@ mod tests {
             disallowed: std::collections::HashSet::new(),
             mcp_allowed: false,
             mcp_servers: None,
+            computer_allowed: false,
         }
     }
 
@@ -1500,6 +1777,7 @@ mod tests {
             disallowed: ["bash".to_string()].into_iter().collect(),
             mcp_allowed: true,
             mcp_servers: None,
+            computer_allowed: false,
         };
         assert!(g.allows("read", false));
         assert!(!g.allows("bash", false), "blacklist must override the whitelist");
@@ -1566,6 +1844,28 @@ mod tests {
             "the message must stop the model retrying: {}",
             out.text
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disabled_memory_calls_are_refused_before_tool_execution() {
+        let scratch = std::env::temp_dir().join(format!("gwork-registry-memory-disabled-{}", std::process::id()));
+        let _global = crate::memory::MemoryStore::scoped_test_global(scratch.join("global"));
+        let expired = scratch.join("global/shared__expired.md");
+        std::fs::create_dir_all(expired.parent().unwrap()).unwrap();
+        std::fs::write(&expired, "---\nname: \\\"shared__expired\\\"\ntitle: \\\"expired\\\"\ntime: \\\"2000-01-01 00:00:00\\\"\nimportance: 1\nttl: -1\nstored_at: \\\"2000-01-01 00:00:00\\\"\n---\n\nbody\n").unwrap();
+        let mut c = ctx(None, "memory-disabled");
+        let mut settings = (*c.settings).clone();
+        settings.general.memory_enabled = false;
+        c.settings = Arc::new(settings);
+        let reg = ToolRegistry::default_registry();
+        for name in ["memory_extract", "memory_search", "memory_recall", "memory_forged"] {
+            let out = reg.execute(name, serde_json::json!({"key":"must-not-write", "query":"*"}), &c).await;
+            assert!(out.is_error, "{name} must be refused: {}", out.text);
+            assert!(out.text.contains("memoryEnabled=false") || out.text.contains("Unknown built-in memory tool"), "{}", out.text);
+        }
+        assert!(expired.exists(), "disabled invocation must not load/clean expired records");
+        assert!(!scratch.join("global/shared__must-not-write.md").exists());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[tokio::test]
@@ -1679,8 +1979,8 @@ mod tests {
             defs.len()
         );
         // The skills summary explicitly tells the model to call `skillread`;
-        // the skill tools must never be filtered away while that text is present.
-        for skill_tool in ["skillread", "skillsearch", "skillrefresh"] {
+        // the skill tool must never be filtered away while that text is present.
+        for skill_tool in ["skillread"] {
             assert!(
                 defs.iter().any(|d| d.function.name == skill_tool),
                 "{skill_tool} must stay visible or the skills feature is a dead end"
@@ -1712,7 +2012,7 @@ mod tests {
         let defs = reg.definitions(&p, None);
         let gate = crate::tools::ToolGate::from_permission(&p);
         let c = ctx(None, "call-1");
-        for name in ["skillread", "skillsearch", "skillrefresh"] {
+        for name in ["skillread"] {
             assert!(defs.iter().any(|d| d.function.name == name), "{name} not offered");
             assert!(gate.allows(name, false), "{name} refused by the gate");
             let out = reg.execute(name, serde_json::json!({}), &c).await;
@@ -1854,7 +2154,7 @@ mod tests {
         assert_eq!(mcp_fold_stage(discovered.len()), McpFoldStage::List);
         assert_eq!(mcp_fold_stage(visible.len()), McpFoldStage::Full);
 
-        let gate = ToolGate { allowed: None, disallowed: HashSet::new(), mcp_allowed: false, mcp_servers: None };
+        let gate = ToolGate { allowed: None, disallowed: HashSet::new(), mcp_allowed: false, mcp_servers: None, computer_allowed: false };
         assert_eq!(visible_mcp_tools(&discovered, &builtins, &perm, Some(&gate)).len(), 0);
         assert_eq!(mcp_fold_stage(0), McpFoldStage::Full);
 
@@ -2030,6 +2330,85 @@ mod tests {
         assert!(!g.allows_server("other"));
         let none = ToolGate::open().with_mcp_servers(Some(HashSet::new()));
         assert!(!none.allows_server("srv"), "empty selection must deny every server");
+    }
+
+    // ── 电脑控制开关（computer_allowed）──────────────────────────────────
+    //
+    // 这是唯一一条**关闭即隐藏**的轴：definitions 不广告，execute 给可执行的拒绝。
+    // 两条都必须钉死——只钉一边，要么模型看到一个必然失败的工具（每轮白烧一个
+    // turn），要么模型猜到名字时拿到的信息是错的（以为插件没装而不是开关没开）。
+
+    #[test]
+    fn computer_tools_are_hidden_from_definitions_by_default() {
+        let reg = ToolRegistry::default_registry();
+        let p = PermissionSettings::default();
+        // 默认 gate（from_permission / open）必须都是关的。
+        for g in [ToolGate::open(), ToolGate::from_permission(&p)] {
+            assert!(!g.computer_allowed);
+            let defs = reg.definitions(&p, Some(&g));
+            for name in crate::tools::computer::COMPUTER_TOOL_NAMES {
+                assert!(
+                    !defs.iter().any(|d| d.function.name == *name),
+                    "{name} must not be advertised while computer control is off"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn computer_tools_are_advertised_once_switched_on() {
+        let reg = ToolRegistry::default_registry();
+        let p = PermissionSettings::default();
+        let g = ToolGate::open().with_computer(true);
+        let defs = reg.definitions(&p, Some(&g));
+        for name in crate::tools::computer::COMPUTER_TOOL_NAMES {
+            assert!(
+                defs.iter().any(|d| d.function.name == *name),
+                "{name} must be offered once the conversation switched it on"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_computer_tools_with_an_actionable_message() {
+        let reg = ToolRegistry::default_registry();
+        let c = ctx(None, "call-cu");
+        // 关闭时直接调用（模型猜到名字）：必须拿到「开关在哪」的拒绝，
+        // 而不是 "Unknown tool"，也不是 gated_out 的「这个 agent 没有这个工具」。
+        let out = reg.execute("screenshot", serde_json::json!({}), &c).await;
+        assert!(out.is_error);
+        assert!(out.text.contains("switched off"), "{}", out.text);
+        assert!(out.text.contains("电脑控制"), "must name the toggle: {}", out.text);
+        assert!(!out.text.contains("Unknown tool"), "{}", out.text);
+        assert!(
+            !out.text.contains("not available to this agent"),
+            "must not read like a missing plugin: {}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn subagent_definition_can_never_grant_computer_control() {
+        // 代理定义文件住在项目目录里，用户可写；它绝不能把用户的键鼠交给子代理。
+        for name in ["bash", "explore", "plan", "general", "git-summary"] {
+            let d = crate::agents::AgentManager::builtin().get(name).unwrap().clone();
+            assert!(
+                !d.tool_gate().computer_allowed,
+                "{name} must not turn computer control on by itself"
+            );
+        }
+    }
+
+    #[test]
+    fn user_disallowed_tools_still_win_over_the_switch() {
+        // 开关打开了，也救不回被 disallowedTools 禁掉的工具。
+        let reg = ToolRegistry::default_registry();
+        let mut p = PermissionSettings::default();
+        p.disallowed_tools = vec!["type".to_string()];
+        let g = ToolGate::open().with_computer(true);
+        let defs = reg.definitions(&p, Some(&g));
+        assert!(!defs.iter().any(|d| d.function.name == "type"));
+        assert!(defs.iter().any(|d| d.function.name == "screenshot"));
     }
 
     #[test]

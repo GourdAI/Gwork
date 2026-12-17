@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/deepseek"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -143,6 +144,15 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			if err != nil {
 				return newAPIErrorFromParamOverride(err)
 			}
+		}
+		// DeepSeek's thinking mode rejects a tools request whose history holds
+		// an assistant turn without reasoning_content. The rule belongs to the
+		// upstream host, not to the channel type: channel #5 was an OpenAI-type
+		// channel pointed straight at https://api.deepseek.com, so it never
+		// reaches the DeepSeek adaptor. It runs here, after the outbound plugins
+		// and the param override, because either can add `tools`.
+		if jsonData, err = deepseek.FinalizeChatRequest(info, jsonData); err != nil {
+			return newConvertRequestFailedError(c, info, err)
 		}
 		if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 			return newAPIError

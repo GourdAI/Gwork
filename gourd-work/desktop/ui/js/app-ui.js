@@ -535,11 +535,55 @@ $('#chatImageInput').on('change', function(e) {
 (function() {
     var $plusWraps = $('.plus-menu-wrap');
     if (!$plusWraps.length) return;
-    function closePlusMenus(exceptEl) {
-        $plusWraps.each(function() {
-            if (this !== exceptEl) $(this).removeClass('open');
-        });
+    function closeSubmenus($wrap) {
+        $wrap.find('.plus-submenu').removeClass('open opens-left opens-down').attr('aria-hidden', 'true').css('max-height', '');
+        $wrap.find('.plus-btn').attr('aria-expanded', $wrap.hasClass('open') ? 'true' : 'false');
+        $wrap.find('.plus-submenu-trigger').attr('aria-expanded', 'false');
     }
+    function layoutSubmenu($trigger, $panel) {
+        if (!$trigger.length || !$panel.length) return;
+        var rect = $trigger[0].getBoundingClientRect();
+        var margin = 12;
+        var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        var menu = $trigger.closest('.plus-menu')[0];
+        var anchor = menu ? menu.getBoundingClientRect() : rect;
+        var width = Math.max(0, Math.min(320, vw - margin * 2));
+        var maxHeight = Math.max(0, Math.min(440, vh - margin * 2));
+        $panel.css({ width: width + 'px', maxHeight: maxHeight + 'px' });
+        var panelWidth = $panel.outerWidth() || width;
+        var panelHeight = Math.min($panel.outerHeight() || maxHeight, maxHeight);
+        var openLeft = anchor.right + panelWidth + 8 > vw - margin && anchor.left - panelWidth - 8 >= margin;
+        var left = openLeft ? anchor.left - panelWidth - 8 : anchor.right + 8;
+        left = Math.max(margin, Math.min(left, vw - panelWidth - margin));
+        var top = Math.max(margin, Math.min(rect.top, vh - panelHeight - margin));
+        $panel.toggleClass('opens-left', openLeft).css({ left: left + 'px', right: 'auto', top: top + 'px', bottom: 'auto' });
+    }
+    window.repositionPlusSubmenus = function () {
+        $('.plus-submenu.open').each(function () {
+            var $panel = $(this);
+            var $trigger = $('.plus-submenu-trigger[data-submenu="' + this.id + '"]');
+            layoutSubmenu($trigger, $panel);
+        });
+    };
+    function openSubmenu($wrap, $trigger) {
+        var panelId = $trigger.attr('data-submenu');
+        if (!panelId) return;
+        if (typeof window.closeAllToolbarPanels === 'function') window.closeAllToolbarPanels();
+        $wrap.addClass('open').find('.plus-btn').attr('aria-expanded', 'true');
+        closeSubmenus($wrap);
+        var $panel = $('#' + panelId);
+        if (!$panel.length) return;
+        $panel.addClass('open').attr('aria-hidden', 'false');
+        $trigger.attr('aria-expanded', 'true');
+        layoutSubmenu($trigger, $panel);
+        $(document).trigger('plus:submenu-open', [panelId]);
+        var $search = $panel.find('.plus-submenu-search-input').first();
+        if ($search.length) setTimeout(function() { $search.trigger('focus'); }, 0);
+    }
+    window.closePlusSubmenus = function() {
+        $plusWraps.each(function() { closeSubmenus($(this)); });
+    };
     $plusWraps.each(function() {
         var wrapEl = this;
         var $wrap = $(wrapEl);
@@ -548,23 +592,71 @@ $('#chatImageInput').on('change', function(e) {
             e.stopPropagation();
             var opening = !$wrap.hasClass('open');
             closePlusMenus(wrapEl);
+            if (opening) closeSubmenus($wrap);
             if (opening && typeof window.closeAllToolbarPanels === 'function') window.closeAllToolbarPanels();
             $wrap.toggleClass('open', opening);
+            $wrap.find('.plus-btn').attr('aria-expanded', opening ? 'true' : 'false');
+            if (!opening) closeSubmenus($wrap);
         });
-        // 菜单项点击后先执行各自绑定的动作（选文件/命令补全/面板等），再统一收起菜单；
-        // setTimeout 保证晚于同元素上的所有处理器（部分动作带 stopPropagation，不能用委托）
-        $wrap.find('.plus-menu-item').on('click', function() {
-            setTimeout(function() { $wrap.removeClass('open'); }, 0);
+        // submenu trigger 保持父菜单打开；其他动作沿用原逻辑并在动作执行后收起。
+        $wrap.on('click', '.plus-submenu-trigger', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var $trigger = $(this);
+            var isOpen = $trigger.attr('aria-expanded') === 'true';
+            if (isOpen) {
+                closeSubmenus($wrap);
+                $wrap.find('.plus-btn').trigger('focus');
+            } else {
+                openSubmenu($wrap, $trigger);
+            }
+        });
+        $wrap.find('.plus-menu-item:not(.plus-submenu-trigger)').on('click', function() {
+            setTimeout(function() { closePlusMenus(null); }, 0);
         });
     });
+    function closePlusMenus(exceptEl) {
+        $plusWraps.each(function() {
+            if (this === exceptEl) return;
+            var $wrap = $(this);
+            closeSubmenus($wrap);
+            $wrap.removeClass('open').find('.plus-btn').attr('aria-expanded', 'false');
+        });
+    }
     // 点击菜单外部关闭
     $(document).on('mousedown', function(e) {
         if (!$(e.target).closest('.plus-menu-wrap').length) closePlusMenus(null);
     });
-    // Esc 关闭
-    $(document).on('keydown', function(e) {
-        if (e.key === 'Escape') closePlusMenus(null);
+    $(document).on('click', '.plus-submenu-manage[data-skills-view="connectors"]', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof window.openSkills === 'function') window.openSkills();
+        if (typeof window.switchSkillsView === 'function') window.switchSkillsView('connectors');
+        closePlusMenus(null);
     });
+    $(document).on('click', '.plus-submenu-manage[data-skills-view="installed"]', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof window.openSkills === 'function') window.openSkills();
+        if (typeof window.switchSkillsView === 'function') window.switchSkillsView('installed');
+        closePlusMenus(null);
+    });
+    // Esc 先收起二级面板，再关闭父菜单。
+    $(document).on('keydown', function(e) {
+        if (e.key !== 'Escape') return;
+        var $openPanel = $('.plus-submenu.open').first();
+        if ($openPanel.length) {
+            e.preventDefault();
+            e.stopPropagation();
+            var $wrap = $openPanel.closest('.plus-menu-wrap');
+            var $trigger = $wrap.find('.plus-submenu-trigger[aria-expanded="true"]').first();
+            closeSubmenus($wrap);
+            $trigger.trigger('focus');
+            return;
+        }
+        closePlusMenus(null);
+    });
+    $(window).on('resize', window.repositionPlusSubmenus);
 })();
 
 /* ===== Marked ===== */
@@ -1415,9 +1507,6 @@ $(document).on('click', '#automationNavBtn', function() {
 $(document).on('click', '#skillsNavBtn', function() {
     if (typeof window.openSkills === 'function') window.openSkills();
 });
-$(document).on('click', '#channelNavBtn', function() {
-    if (typeof window.openChannel === 'function') window.openChannel();
-});
 $(document).on('click', '#usageNavBtn', function() {
     if (typeof window.openUsage === 'function') window.openUsage();
 });
@@ -1434,16 +1523,14 @@ function switchToChatMode() {
     // 否则 chatView 拿不回 .active（防御未来又出现只改 DOM 不同步标志的入口）
     var fromAutomation = (typeof window.isAutomationOpen === 'function') && window.isAutomationOpen();
     var fromSkills = (typeof window.isSkillsOpen === 'function') && window.isSkillsOpen();
-    var fromChannel = (typeof window.isChannelOpen === 'function') && window.isChannelOpen();
     var fromUsage = (typeof window.isUsageOpen === 'function') && window.isUsageOpen();
     var fromModelSettings = (typeof window.isModelSettingsOpen === 'function') && window.isModelSettingsOpen();
     if (typeof window.closeAutomation === 'function') window.closeAutomation();
     if (typeof window.closeSkills === 'function') window.closeSkills();
-    if (typeof window.closeChannel === 'function') window.closeChannel();
     if (typeof window.closeModelSettings === 'function') window.closeModelSettings();
     if (typeof window.closeMemoryView === 'function') window.closeMemoryView();
     if (typeof window.closeUsage === 'function') window.closeUsage();
-    if (inChatMode && !fromAutomation && !fromSkills && !fromChannel && !fromModelSettings && !fromUsage) return;
+    if (inChatMode && !fromAutomation && !fromSkills && !fromModelSettings && !fromUsage) return;
     inChatMode = true;
     $(welcomeView).hide();
     $(chatView).addClass('active');
@@ -1457,7 +1544,6 @@ function switchToWelcomeMode() {
     if (!inChatMode && typeof stashWelcomeDraftFiles === 'function') stashWelcomeDraftFiles();
     if (typeof window.closeAutomation === 'function') window.closeAutomation();
     if (typeof window.closeSkills === 'function') window.closeSkills();
-    if (typeof window.closeChannel === 'function') window.closeChannel();
     if (typeof window.closeModelSettings === 'function') window.closeModelSettings();
     if (typeof window.closeMemoryView === 'function') window.closeMemoryView();
     if (typeof window.closeUsage === 'function') window.closeUsage();

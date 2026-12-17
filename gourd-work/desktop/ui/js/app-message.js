@@ -1204,8 +1204,25 @@ function appendBodyContentCore(sess, h, text, append, ensureEl) {
         组间夹着常驻可见的正文 —— 与 Qoder 截图形态一致（用户 2026-11 指定）。
         【方案A · 卡内同构】子代理卡体内的正文到达同样是卡内批次的边界：closeBatch
         传 st（智能体状态）收口该卡体内部的 running 盖子（不动主气泡批次）。
-        closeBatch 幂等（无运行盖子即 no-op）。 */
-    if (typeof window !== 'undefined' && window.GourdTurnBatch) {
+        closeBatch 幂等（无运行盖子即 no-op）。
+
+        【纯空白正文不是边界 · 2026-12-16 用户报障「用 responses 接口，一轮被拆成
+        『执行工具 6 次 · 思考 1 次 / 5 次 · 思考 1 次 / 2 次 · 思考 1 次 / …』一串碎折叠组」】
+        真实落盘帧实证：Responses 网关在每个推理回合开头会下发内容恰为空白字符的
+        output_text.delta（`text` 帧 text=" "，成对出现）。旧实现把【任何】text 帧都当
+        正文边界调 closeBatch，于是每个空白帧都把运行中批次收口、其后的工具/思考另开
+        新盖子 —— 一轮里没有任何可见正文，却被切成 N 个折叠组（用该 run 的帧按旧口径
+        复算，分组序列与用户截图逐组一致）。
+        判据与回放重建 rebuildBatches（`el.textContent.trim()` 非空才切批）、整轮分类
+        hasVisibleText 同源：**本帧**正文去掉首尾空白后非空才算边界；纯空白帧既不收口
+        旧批，也不影响后续过程行归入当前批。
+        【为何按本帧而非累计】累计判定（h.reasonBuffer）有真实隐患：reasonBuffer 只在
+        advanceBodyPointer / 新建思考块 / 重传回滚时清空，action_start 并不清它。于是
+        「真正文 → 工具开新批 → 空白帧」这一形态下，空白帧会因残留的旧正文被误判为
+        边界，把**刚开的新批次**提前收口（碎组换一种方式复活）。本帧判定无此耦合：
+        逐 token 流式到达时首帧恰为空白、后续帧补上真正文，仍在真正文那一帧正常收口。 */
+    var visibleBody = clean.trim().length > 0;
+    if (visibleBody && typeof window !== 'undefined' && window.GourdTurnBatch) {
         try {
             if (h === sess) window.GourdTurnBatch.closeBatch(sess);
             else if (h.bodyEl) window.GourdTurnBatch.closeBatch(sess, null, h);
@@ -5645,6 +5662,12 @@ function toggleHtmlPreview(pre, html, btn) {
     frame.className = 'html-preview-frame';
     frame.setAttribute('sandbox', 'allow-scripts');
     frame.setAttribute('loading', 'lazy');
+    /* 【2026-12-10 外链修复】预览页里的链接点击只会让 iframe 自己导航（父文档的
+       EXTERNAL-LINK-GUARD 看不到 iframe 内部），且 sandbox 无 allow-popups、
+       window.open 被拦死 → 用户报障「在应用内打开、界面被遮挡且退不出去」。
+       frame-link-guard 往 srcdoc 注入拦截脚本并把外链转交父窗口 → 系统浏览器。 */
+    var guard = window.GourdFrameLinkGuard;
+    if (guard && typeof guard.install === 'function') html = guard.install(frame, html);
     frame.srcdoc = html;
     wrap.appendChild(frame);
     if (pre.parentNode) pre.parentNode.insertBefore(wrap, pre.nextSibling);

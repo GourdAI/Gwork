@@ -34,7 +34,7 @@ const Views = (() => {
   }
 
   function showAddLoop() {
-    openModal('新建自动化任务', `
+    openModal('新建定时任务', `
       <div class="form-row"><label>任务名称</label><input id="loopName" /></div>
       <div class="form-row"><label>提示词（必填）</label><textarea id="loopPrompt" rows="3"></textarea></div>
       <div class="form-row"><label>间隔分钟</label><input id="loopInterval" type="number" value="5" /></div>

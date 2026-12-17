@@ -1,5 +1,20 @@
 <template>
-	<view class="home" :class="themeClass">
+	<!-- 底部安全区由本页面根节点统一让出（底栏导航的宿主就是 .home）：
+	     1) 底栏 app-tab-bar 挂在 .home 下、位于所有内容之后，只有 .home 的 padding-bottom
+	        能把它抬到 Home Indicator 之上；组件内不重复让（双让 = 2×安全区空白带）。
+	     2) 【codereview P0 · 2026-12-14】旧实现按 `expanded || inChat` 撤掉安全区、交给 app-chat 让，
+	        而 app-chat 是底栏的兄弟节点 —— 安全区落在「输入区与底栏之间」，底栏自己仍贴屏幕底，
+	        聊天态在全面屏上被 Home Indicator 压住标签。同时 home 判 inChat、app-chat 判 expanded，
+	        两个状态不同源（聊天态 home.expanded 恒 false），聊天态弹键盘时没人撤安全区。
+	        现在把责任收归一处：键盘可能弹着（欢迎态 expanded 或聊天态 chatExpanded）时撤，其余一律让。
+	     3) 【2026-12-15 用户报障「输入框是这个（展开）形态时底部导航栏被挤下去」·首页+对话页】
+	        第 2 条仍拿「输入盒展开态」(expanded / chatExpanded) 当「键盘弹着」的代理，
+	        而展开态在键盘收起后依旧保持 → 安全区跟着一起没了，底栏掉到 Home Indicator 底下被压/裁。
+	        改成唯一同源判定：composerFocused（=「键盘此刻真的弹着」，见
+	        hooks/useInputFocused.ts 与 app-composer 的 publishKeyboardUp()）。
+	        键盘弹着才撤安全区（键盘顶边贴屏幕底，留白会变成一条空白带），
+	        键盘收起/失焦/输入盒收起一律恢复 —— 展开态本身不再影响安全区。 -->
+	<view class="home" :class="[themeClass, composerFocused ? '' : 'home--with-safe-area']">
 		<!-- 宽屏（平板/横屏）：会话抽屉常驻侧栏 + 主区双栏，无浮层抽屉；
 			侧栏常驻时 close 事件不再驱动布局（抽屉组件的关闭按钮由 hide-close 隐藏） -->
 		<view v-if="isWide" class="home__split">
@@ -25,7 +40,8 @@
 				</view>
 
 				<view v-else class="home__chat">
-					<app-chat ref="chatRef" :hide-menu="true" @new-chat="onNewChat"></app-chat>
+					<app-chat ref="chatRef" :hide-menu="true" @new-chat="onNewChat"
+						@expand-change="onChatExpandChange"></app-chat>
 				</view>
 			</view>
 		</view>
@@ -51,7 +67,8 @@
 			</view>
 
 			<view v-else class="home__chat">
-				<app-chat ref="chatRef" @new-chat="onNewChat" @back="onChatBack"></app-chat>
+				<app-chat ref="chatRef" @new-chat="onNewChat" @back="onChatBack"
+					@expand-change="onChatExpandChange"></app-chat>
 			</view>
 		</view>
 
@@ -71,12 +88,16 @@
 			:permission="permission" @close="closeSheets" @update-device="onUpdateDevice"
 			@update-workspace="onUpdateWorkspace" @update-permission="onUpdatePermission"></app-run-sheet>
 
-		<app-model-sheet :visible="activeSheet === 'model'" :model="model" :think="think" :context="context"
+		<app-model-sheet ref="modelSheetRef" :visible="activeSheet === 'model'" :model="model" :think="think" :context="context"
 			@close="closeSheets" @change="onChangeModel"></app-model-sheet>
 
-		<app-plus-sheet :visible="activeSheet === 'plus'" :selected-skills="selectedSkills"
+		<app-plus-sheet ref="plusSheetRef" :visible="activeSheet === 'plus'" :show-attach="true" :show-computer="true" :selected-skills="selectedSkills"
 			:connector-states="connectorStates" @close="closeSheets"
 			@toggle-skill="onToggleSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
+
+		<!-- 底部主导航：任务 tab 常驻（宽窄屏都挂）。安全区仍由根节点 .home 的
+			env(safe-area-inset-bottom) 统一让出（键盘弹起时归输入盒让），底栏组件不重复让 -->
+		<app-tab-bar active="tasks" @select="onTabSelect"></app-tab-bar>
 	</view>
 </template>
 
@@ -86,13 +107,15 @@
 	import { i18n } from '@/locale/i18n.ts'
 	import { useTheme } from '@/hooks/useTheme'
 	import { useViewport, chatColumnStyle } from '@/hooks/useViewport'
+	import { useComposerFocused } from '@/hooks/useInputFocused'
 	import { useRunEnv } from '@/hooks/useRunEnv'
+	import type { ModelPickKind } from '@/hooks/useRunEnv'
 	import { useConversations, inputWithinBudget } from '@/hooks/useConversations'
 	import { useWorkspaces } from '@/hooks/useWorkspaces'
 	import { useDevices } from '@/hooks/useDevices'
 	import { gworkSignedIn } from '@/utils/gwork-auth.ts'
 	import { onBackPress, onLoad, onResize, onShow } from '@dcloudio/uni-app'
-	import { refreshViewport } from '@/hooks/useViewport'
+	import { refreshViewport, switchTabPage } from '@/hooks/useViewport'
 	import HomeHeader from './components/home-header.uvue'
 	import HomeHero from './components/home-hero.uvue'
 	import AppComposer from '@/components/app-composer/app-composer.uvue'
@@ -103,12 +126,13 @@
 	import AppConvDrawer from '@/components/app-conv-drawer/app-conv-drawer.uvue'
 	import { pickCamera, pickAlbum, pickFile, mergeAttachments } from '@/utils/attach-picker'
 	import type { PendingAttachment, WorkspaceOption } from '@/data/app-data'
+	import AppTabBar from '@/components/app-tab-bar/app-tab-bar.uvue'
 
 	type HomeSheetName = '' | 'run' | 'model' | 'plus'
 	const LOGIN_PAGE: string = '/pages/login/index'
 
 	const { themeClass } = useTheme()
-	const { isWide, sidebarWidth, safeLeft, drawerWidth } = useViewport()
+	const { isWide, sidebarWidth, safeLeft, drawerWidth, windowWidth } = useViewport()
 	const env = useRunEnv()
 
 	// 侧栏宽度行内注入；横屏刘海在左侧时让出安全区（页面级 env() 只处理了底部）
@@ -122,7 +146,13 @@
 		model, think, context, selectedSkills, attachTag, connectorStates
 	} = env
 
+	/** 输入框聚焦态（键盘弹着）：唯一决定 .home 是否撤底部安全区，见模板头注释 3)。 */
+	const composerFocused = useComposerFocused()
 	const expanded: Ref<boolean> = ref<boolean>(false)
+	/** 【codereview P0 · 2026-12-14】聊天态输入框的展开态（由 app-chat @expand-change 上抛）。
+	 *  安全区让渡责任收归 .home 后，聊天态键盘是否弹着必须由宿主知道，
+	 *  否则聊天态弹键盘会重新出现「输入框与键盘之间一条安全区空白带」。 */
+	const chatExpanded: Ref<boolean> = ref<boolean>(false)
 	const draft: Ref<string> = ref<string>('')
 	/** 待发送附件（v1.1 内联 base64）：欢迎态与聊天态各自持有，随下条消息发出后清空 */
 	const pendingAttachments: Ref<PendingAttachment[]> = ref<PendingAttachment[]>([])
@@ -201,21 +231,54 @@
 	// 聊天组件实例：同理，聊天态内嵌弹层（模型/加号/产物/菜单/重命名/运行环境）先于抽屉消化返回键
 	type ChatExposed = { handleBack: () => boolean }
 	const chatRef = ref<ChatExposed | null>(null)
+	// 模型弹层实例：欢迎态下它的二/三级页（模型配置 / 思考强度 / 上下文窗口）要先逐级回退，
+	// 直接关整个弹层会让用户「点错想退一步」时连一级清单一起丢掉
+	type ModelSheetExposed = { handleBack: () => boolean }
+	const modelSheetRef = ref<ModelSheetExposed | null>(null)
+	// 加号弹层实例：技能 / 连接器 / 电脑控制二级页先逐级回退（与模型弹层同款职责）
+	type PlusSheetExposed = { handleBack: () => boolean }
+	const plusSheetRef = ref<PlusSheetExposed | null>(null)
 
 	// 页面销毁（reLaunch 登出/重绑）清悬挂定时器，与 app-popup 同纪律
 	onUnmounted((): void => {
 		if (drawerOpenTimer !== -1) clearTimeout(drawerOpenTimer)
 		if (drawerCloseTimer !== -1) clearTimeout(drawerCloseTimer)
+		uni.$off('md-table-pan', onTablePan)
 	})
 
 	/* ---- 全屏右滑开抽屉：只记录坐标不拦截事件，纵向滚动/点击零影响；
-	        横向位移占优（dx > |dy| * 1.2）且超阈值才触发，一次手势只开一次 ---- */
-	const SWIPE_OPEN_DX = 60
+	        横向位移占优（dx > |dy| * 1.2）且超阈值才触发，一次手势只开一次 ----
+	        【2026-12-11 用户报障「滑动时整体都在滑动 + 很容易触发侧栏划出」】
+	        三处收紧（缺一不可）：
+	        ① 阈值 60 → 90 且要求起点落在左侧边缘带（EDGE_RATIO 内）——全屏任意位置右滑
+	           在聊天正文里误触率极高（读表格/代码块时手指随手一划就开侧栏）；
+	        ② 表格横滑优先：app-md-text 判定「横向占优」后 $emit('md-table-pan')，
+	           页面在本次手势内一律不开抽屉（表格横滑与侧栏手势天然冲突）；
+	        ③ 方向锁：手势一旦先判定为纵向占优，本次手势不再开抽屉——斜向滑动
+	           （列表滚动带一点横向漂移）不再被误判成右滑。
+	        【codereview 缺陷 ③ · 2026-12-12】方向锁必须带【死区】：裸判 |dy| > dx 时，
+	        手指从左边缘右滑带 1px 纵向抖动就会在第一个 touchmove 被判成「纵向」并
+	        永久放弃本次手势（gestureVertical 不复位）→ 右滑开侧栏偶发失灵。
+	        现在位移小于 SWIPE_LOCK_MIN 的一律不判方向，过了死区才按占优比锁定。 */
+	const SWIPE_OPEN_DX = 90
 	const SWIPE_CLOSE_DX = 60
+	/** 起点必须落在左侧边缘带内（屏宽的 28%）才允许开抽屉 */
+	const SWIPE_EDGE_RATIO = 0.28
+	/** 方向锁死区（px）：位移小于它的抖动不判方向（否则 1px 纵向抖动即锁死整次手势） */
+	const SWIPE_LOCK_MIN = 12
 	let gestureX: number = 0
 	let gestureY: number = 0
 	let gestureActive: boolean = false
 	let gestureFired: boolean = false
+	/** 本次手势已被判为纵向（列表滚动）→ 放弃开抽屉 */
+	let gestureVertical: boolean = false
+	/** 本次手势落在表格横滑上 → 放弃开抽屉（app-md-text 广播） */
+	let tablePanLocked: boolean = false
+
+	function onTablePan(locked: boolean): void {
+		tablePanLocked = locked
+		if (locked) gestureActive = false
+	}
 
 	function onTouchStart(e: TouchEvent): void {
 		// 关闭动画期不接手势：mounted 仍 true 直到动画收尾，避免半开的抽屉被右滑重开
@@ -223,14 +286,30 @@
 		if (drawerMounted.value || e.touches.length !== 1) return
 		gestureX = e.touches[0].clientX
 		gestureY = e.touches[0].clientY
+		// 起点不在左侧边缘带 → 不接手势（正文/表格区域右滑不再拉出侧栏）。
+		// 视口未就绪（windowWidth=0）时不算边缘带，否则 gestureX > 0 恒真 → 右滑永不开抽屉。
+		if (windowWidth.value > 0 && gestureX > windowWidth.value * SWIPE_EDGE_RATIO) {
+			gestureActive = false
+			return
+		}
 		gestureActive = true
 		gestureFired = false
+		gestureVertical = false
+		tablePanLocked = false
 	}
 
 	function onTouchMove(e: TouchEvent): void {
-		if (!gestureActive || gestureFired || e.touches.length === 0) return
+		if (!gestureActive || gestureFired || tablePanLocked || e.touches.length === 0) return
 		const dx: number = e.touches[0].clientX - gestureX
 		const dy: number = e.touches[0].clientY - gestureY
+		if (gestureVertical) return
+		// 死区内不判方向：起手 1~2px 的纵向抖动不得锁死整次手势
+		if (Math.abs(dx) < SWIPE_LOCK_MIN && Math.abs(dy) < SWIPE_LOCK_MIN) return
+		// 方向锁：过了死区后纵向占优即判定为滚动，本次手势不再开抽屉
+		if (Math.abs(dy) > Math.abs(dx)) {
+			gestureVertical = true
+			return
+		}
 		if (dx > SWIPE_OPEN_DX && dx > Math.abs(dy) * 1.2) {
 			gestureFired = true
 			openDrawer()
@@ -239,10 +318,14 @@
 
 	function onTouchEnd(_e: TouchEvent): void {
 		gestureActive = false
+		gestureVertical = false
+		tablePanLocked = false
 	}
 
 	function onTouchCancel(): void {
 		gestureActive = false
+		gestureVertical = false
+		tablePanLocked = false
 	}
 
 	/* ---- 抽屉左滑关闭：面板上横向左移占优且超阈值即收 ---- */
@@ -279,6 +362,9 @@
 	onResize((_e: OnResizeOptions): void => {
 		refreshViewport()
 	})
+
+	// 表格横滑锁：app-md-text 判定「横向占优」后广播，本次手势内不再开抽屉
+	uni.$on('md-table-pan', onTablePan)
 	// 【2026-11-28 报障「首次安装未登录进来是对话页」】首页无登录守卫：
 	// pages.json 首项虽是登录页，但任何 reLaunch/系统恢复把 home 推到栈顶时，
 	// 未登录态照常渲染欢迎态+抽屉。这里 onLoad/onShow 双检：未登录一律回登录页。
@@ -310,6 +396,16 @@
 			return true
 		}
 		if (activeSheet.value !== '') {
+			// 模型弹层的二/三级页先逐级回退；只有已在一级清单才真正收起弹层
+			if (activeSheet.value === 'model') {
+				const sheet = modelSheetRef.value
+				if (sheet != null && sheet.handleBack()) return true
+			}
+			// 加号弹层的技能 / 连接器 / 电脑控制二级页同理
+			if (activeSheet.value === 'plus') {
+				const plus = plusSheetRef.value
+				if (plus != null && plus.handleBack()) return true
+			}
 			closeSheets()
 			return true
 		}
@@ -327,6 +423,11 @@
 	function t(key: string, values?: Record<string, string>): string {
 		if (values == null) return i18n.global.t(key)
 		return i18n.global.t(key, values)
+	}
+
+	// 底栏页签切换：与其他 tab 页同一口径走 reLaunch（栈里只留当前页）
+	function onTabSelect(key: string): void {
+		switchTabPage(key)
 	}
 
 	// 弹层经 app-sheet → rice-popup：内部关闭由 app-sheet 转发 close，show 在这里手动置 false
@@ -348,10 +449,20 @@
 		exitChatToDrawer()
 	}
 
+	/** 【codereview P0 · 2026-12-14】聊天态输入框展开态上抛（键盘可能弹着）→ 根节点撤掉底部安全区。
+	 *  安全区让渡责任收归 .home 后，宿主必须跟到聊天态的键盘信号，否则聊天态弹键盘
+	 *  会在输入框与键盘之间留一条 20~34px 的安全区空白带（2026-12-13 老报障复发）。 */
+	function onChatExpandChange(next: boolean): void {
+		chatExpanded.value = next
+	}
+
 	/** 从抽屉进入聊天：首页形态整块让位，展开态一并复位 */
 	function enterChat(): void {
 		closeDrawer()
 		expanded.value = false
+		// app-chat 每次进入都是新挂载实例（v-if 切换），其内部 expanded 从 false 起；
+		// 这里必须同步复位，否则上一次聊天残留的 true 会让根节点永久撤掉安全区
+		chatExpanded.value = false
 		inChat.value = true
 	}
 
@@ -370,6 +481,8 @@
 		inChat.value = false
 		draft.value = ''
 		expanded.value = false
+		// 聊天态实例随 v-if 卸载，同步复位上抛的展开态（否则残留 true 会让根节点永久撤安全区）
+		chatExpanded.value = false
 		// 新对话不带上一轮的待发送附件（欢迎态与聊天态各自持有，这里清欢迎态这份）
 		pendingAttachments.value = []
 		env.beginNewSession(true)
@@ -511,9 +624,10 @@
 		env.setPermission(name)
 	}
 
-	/** 选中即生效：弹层不再有「确认」，参数都是内核原始码，thinking/context 保持弹层打开可连选 */
-	function onChangeModel(nextModel: string, nextThink: string, nextContext: string): void {
-		env.setModelConfig(nextModel, nextThink, nextContext)
+	/** 选中即生效：弹层不再有「确认」，参数都是内核原始码，thinking/context 保持弹层打开可连选。
+	 *  kind 指明用户点的是哪一项——只有被点中的那项才算显式选择，另一项仍走默认最高档 */
+	function onChangeModel(nextModel: string, nextThink: string, nextContext: string, kind: ModelPickKind): void {
+		env.setModelConfig(nextModel, nextThink, nextContext, kind)
 	}
 </script>
 
@@ -528,8 +642,19 @@
 		// min-height:0) 才能真正吃掉收缩量。
 		min-height: 0;
 		padding-top: var(--status-bar-height);
-		padding-bottom: env(safe-area-inset-bottom);
+		/* 底部安全区在无键盘时由根节点让出（2026-12-13 用户报障「点输入框弹键盘后
+		   下方留一大空」根因之一）：键盘顶边贴着屏幕底，安全区已不存在；输入框展开
+		   （键盘可能弹着）时根节点必须归零，否则安全区 20~34px 变成输入框与键盘之间
+		   的一条空白带。收进 with-safe-area 修饰类而不是行内 style：.home 上已有
+		   themeClass，多一个绑定各端合并顺序不如样式表可靠。
+		   【codereview P0 · 2026-12-14】不得再把 inChat 加进撤安全区的条件：
+		   聊天态同样挂着底栏，撤了 = 底栏被 Home Indicator 压住（详见模板顶部注释）。 */
+		padding-bottom: 0;
 		background-color: var(--color-bg);
+
+		&--with-safe-area {
+			padding-bottom: env(safe-area-inset-bottom);
+		}
 
 		// 宽屏双栏：侧栏 + 1px 分隔线 + 主区
 		&__split {

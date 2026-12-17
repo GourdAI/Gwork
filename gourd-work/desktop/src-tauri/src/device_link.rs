@@ -37,8 +37,8 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use gourd_work_core::channels::runner::Backoff;
-use gourd_work_core::channels::transport::{WsMsg, WsPair, WsTransport};
+use gourd_work_core::link_ws::Backoff;
+use gourd_work_core::link_ws::{WsMsg, WsPair, WsTransport};
 
 // ─── 常量（契约值）───────────────────────────────────────────────────────────
 
@@ -84,6 +84,17 @@ const ALLOWED_PATHS: &[&str] = &[
     // multipart 过不了字符串信封，移动端附件走 /web/chat/input 内联 base64。
     "/web/chat/mcp/select",
     "/web/chat/attachment/meta",
+    // 电脑控制（Computer Use）会话级开关。内核侧路由早已存在
+    // （`POST /web/chat/computer/select`，与 mcp/access 同一套 form + 归属口径），
+    // 但此前不在白名单里 —— 移动端即使做出开关，请求也会在设备侧被这道闸门 403，
+    // 表现为「手机上根本选不了电脑控制」。
+    //
+    // 放行口径：与 `/web/chat/access/select` 同级 —— 账号 token 即授权凭据，
+    // 能力范围不超过桌面端输入框下方那个开关本身（会话级布尔、内核 fail-closed
+    // 解析、关闭时释放所有按住的键鼠并清截图注册表）。这里放行的**只有开关**，
+    // 没有任何能直接驱动键鼠的端点：截图与输入注入只能由内核的工具调用发起，
+    // 且仍然受 `ToolGate::computer_allowed` 双端门控。
+    "/web/chat/computer/select",
     // v1.2：会话产物流（移动端「全部产物」弹层与桌面任务监控「产出」区同源）。
     // changes/session 是只读的跨 run 合并清单；filer/read 用于产物文本详情预览。
     // 刻意不含 changes/undo/*、changes/reapply/*、filer/write：移动端不提供任何
@@ -95,6 +106,70 @@ const ALLOWED_PATHS: &[&str] = &[
     "/web/chat/filer/read",
     "/web/settings/skills/installed",
     "/web/settings/mcp/servers",
+    // ── 定时任务（Loop）────────────────────────────────────────────────────
+    // 任务本身是全局的（持久化在 workspace/.gwork/sessions/global-loop-tasks.json），
+    // sessionId 仅作内核合法性校验；移动端取当前活跃会话 id 传入（无会话时用固定
+    // 占位 id，只创建/操作「无绑定」的全局任务——list_all 对无绑定任务不按会话过滤）。
+    // 2026-12-13：移动端「新建定时任务」上线，放行 loop/add。仍刻意不含 loop/update：
+    // 编辑表单（工作空间/模型/思考深度等）留给桌面端，移动端只做创建。
+    "/web/chat/loop/list",
+    "/web/chat/loop/add",
+    "/web/chat/loop/toggle",
+    "/web/chat/loop/remove",
+    "/web/chat/loop/trigger",
+    // 2026-12-17：内核把「一次执行的运行记录」从 `lastResult` 单句升级成
+    // history 索引 + run 详情两个端点（桌面端右栏「运行记录」）。移动端定时任务页
+    // 要展示执行记录、点开看这次跑的是哪条指令/答复/工具步骤，必须经过这两条；
+    // 不放行的话移动端请求在设备侧就 403，根本到不了内核。
+    // 两者都是按 taskId/runId 读 `.gwork/loops/<taskId>/` 下的只读 JSON：
+    // 内核 `loop_api::run` 先校验 taskId 存在性（防 `taskId=..` 穿越），runId 又经
+    // `sanitize_run_id` 净化，因此不需要 ROOT_SCOPED_PATHS 的 root 闸门。
+    "/web/chat/loop/history",
+    "/web/chat/loop/run",
+    // ── 技能市场（发现页）──────────────────────────────────────────────────
+    // 市场类 GET 都是只读代理（内核代抓上游，移动端不直连外网市场）。
+    "/web/settings/skills/markets",
+    "/web/settings/skills/proxy",
+    "/web/settings/skills/detail",
+    "/web/settings/skills/categories",
+    // icon 是字节流端点，转发链路只回字符串信封——但转发层是原样透传响应
+    // 文本的（resp.text()），图片字节经 UTS 字符串会乱码，移动端技能卡因此
+    // 用首字母色块兜底。此处仍放行只读代理语义（无副作用、有 SSRF 门禁：
+    // fetch_icon 逐跳校验非私网地址），为将来移动端接图留口。
+    "/web/settings/skills/icon",
+    // 安装/卸载/启停是写操作，但语义与桌面端「技能管理」一致（装到全局
+    // ~/.gwork/skills，不触任意路径）；放行口径 = 移动端具备与桌面端同级的
+    // 技能管理能力，账号 token 即授权凭据。
+    "/web/settings/skills/install",
+    "/web/settings/skills/uninstall",
+    "/web/settings/skills/toggle",
+    // ── 连接器市场（发现页）────────────────────────────────────────────────
+    "/web/settings/mcp/market/servers",
+    "/web/settings/mcp/market/detail",
+    "/web/settings/mcp/market/categories",
+    "/web/settings/mcp/market/install",
+    // CLI 形态连接器（企微/钉钉/飞书）：列表 + 启停。刻意不含 connect/auth/*：
+    // 扫码授权是桌面端原生流程，移动端只展示状态与启停。
+    "/web/settings/mcp/cli/list",
+    "/web/settings/mcp/cli/toggle",
+    // 已安装 MCP 的删除/启停（发现页「已安装」卡的操作位）。add/update 不放行：
+    // 新增一律走市场 install（带目录元数据），手填命令行的入口留给桌面端。
+    "/web/settings/mcp/servers/toggle",
+    "/web/settings/mcp/servers/remove",
+    // ── 连接器授权配置（移动端「连接器详情 → 授权」）─────────────────────────
+    // 语义 = 桌面端「连接器设置 → 授权」同一套能力（authType=token 填接口令牌 /
+    // authType=oauth 起浏览器或设备码授权 / 清除凭据）。凭据只落**桌面端**的本机
+    // 凭据库 `<home>/.gwork/mcp-credentials.json`，不进 settings.json，任何响应都
+    // 不回传 token 值（见 server/mcp_auth_api.rs 顶部安全边界）。放行口径与
+    // skills/install、mcp/market/install 一致：账号 token 即授权凭据，移动端具备
+    // 与桌面端同级的连接器授权能力。
+    "/web/settings/mcp/auth/state",
+    "/web/settings/mcp/auth/start",
+    "/web/settings/mcp/auth/device/start",
+    "/web/settings/mcp/auth/status",
+    "/web/settings/mcp/auth/cancel",
+    "/web/settings/mcp/auth/token",
+    "/web/settings/mcp/auth/clear",
 ];
 
 /// 需要额外校验 `root` 查询参数的路径（在 ALLOWED_PATHS 之外的第二道闸门）。
@@ -174,9 +249,22 @@ pub(crate) struct ReqEnvelope {
     pub body: String,
     #[serde(rename = "contentType", default)]
     pub content_type: String,
+    /// v1.4 §2.2：发起方**声明**自己能解压 `bodyGz`。
+    ///
+    /// 【为什么必须是显式声明】压缩是 opt-in 的：老版本移动端只认 `res.body`，
+    /// 若设备端无条件把 body 换成 `bodyGz`，旧手机会拿到空 body 而整条链路
+    /// 「成功但没数据」。因此只有带 `acceptGz: true` 的请求才可能被压缩应答，
+    /// 其余一律按老契约原样回明文 body（默认 false = 旧行为，零影响）。
+    #[serde(rename = "acceptGz", default)]
+    pub accept_gz: bool,
 }
 
 /// 设备 → 后台的 HTTP 响应信封（§2.2）。
+///
+/// v1.4：可选的 `bodyGz` —— gzip 压缩后的 `body` 的标准 base64。**成对出现**：
+/// `bodyGz` 存在时 `body` 恒为空串，移动端解压后即得原 body；不存在时 `body`
+/// 即原 body（v1 行为）。`skip_serializing_if` 保证未压缩时线上形态与 v1 逐字节相同，
+/// 后台（纯字节转发）与旧移动端都看不到任何差异。
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct ResEnvelope {
     #[serde(rename = "type")]
@@ -185,11 +273,70 @@ pub(crate) struct ResEnvelope {
     pub req_id: String,
     pub status: u16,
     pub body: String,
+    #[serde(rename = "bodyGz", default, skip_serializing_if = "Option::is_none")]
+    pub body_gz: Option<String>,
 }
 
 impl ResEnvelope {
     pub fn new(req_id: impl Into<String>, status: u16, body: impl Into<String>) -> Self {
-        Self { kind: "res".into(), req_id: req_id.into(), status, body: body.into() }
+        Self { kind: "res".into(), req_id: req_id.into(), status, body: body.into(), body_gz: None }
+    }
+}
+
+/// v1.4 §2.2：响应体超过该字节数才压缩。
+///
+/// 【为什么不无脑全压】小响应（如 `{"code":200,"data":{"sessionId":"work-1"}}`）
+/// gzip 头部本身要 18+ 字节，再叠一层 base64 的 33% 膨胀，压缩后只会**更大**，
+/// 还白付一次解压 CPU。实测真实流 gzip L1 约 11x，阈值取 4KB：低于它压缩收益
+/// 基本被固定开销吃掉，高于它才是纯赚。
+pub(crate) const GZ_MIN_BODY_BYTES: usize = 4 * 1024;
+
+/// 纯计算部分：压出 base64；`None` = 不该压/压不动/压完没变小。
+///
+/// 拆出来是为了让 async 侧只把**字节串**搬进 blocking 池，`ResEnvelope` 本身留在
+/// 调用方手里 —— `spawn_blocking` 的 `JoinError`（runtime 关闭/任务被取消）就只会
+/// 丢掉一次压缩，绝不会连带丢掉这次响应的 `reqId`/`status`/明文 body。
+fn gzip_base64(body: &str) -> Option<String> {
+    use base64::Engine as _;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(body.as_bytes()).ok()?;
+    let gz = enc.finish().ok()?;
+    // gzip 头 10B + CRC/长度 8B + deflate 块，base64 再 ×4/3：只有在明显变小
+    // 时才值得切到压缩形态。
+    if gz.len() * 4 >= body.len() * 3 {
+        return None;
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(&gz))
+}
+
+/// 同步入口（单测/无 runtime 场景）：等价于 `maybe_compress_body(...).await`。
+pub(crate) fn maybe_compress_body_blocking(res: ResEnvelope, accept_gz: bool) -> ResEnvelope {
+    if !accept_gz || res.body.len() < GZ_MIN_BODY_BYTES {
+        return res;
+    }
+    match gzip_base64(&res.body) {
+        Some(b64) => ResEnvelope { body: String::new(), body_gz: Some(b64), ..res },
+        None => res,
+    }
+}
+
+/// async 侧入口：把压缩放到 blocking 池，绝不占用 tokio worker。
+///
+/// 失败（`spawn_blocking` 被取消 / runtime 关闭 / 压缩出错）一律**退回明文**，
+/// 而不是让这次请求彻底没有响应 —— 明文 body 旧手机也能正常解析，压缩只是优化项。
+pub(crate) async fn maybe_compress_body(res: ResEnvelope, accept_gz: bool) -> ResEnvelope {
+    if !accept_gz || res.body.len() < GZ_MIN_BODY_BYTES {
+        return res;
+    }
+    let body = res.body.clone();
+    match tokio::task::spawn_blocking(move || gzip_base64(&body)).await {
+        Ok(Some(b64)) => ResEnvelope { body: String::new(), body_gz: Some(b64), ..res },
+        // Ok(None) = 压不动/没变小；Err = blocking 任务没跑成。两者都是「按 v1 原样回」。
+        _ => res,
     }
 }
 
@@ -217,10 +364,6 @@ pub(crate) enum Incoming {
     Req(ReqEnvelope),
     Ping,
     Pong,
-    /// v2：P2P 信令（`p2p_hello`/`p2p_offer`/`p2p_candidate`）。
-    /// v1 客户端永远不会收到这些（后台不会转发给 v1 移动端），v1 设备端
-    /// 也不会解析出这个变体 —— 后向兼容零影响。
-    Signal(crate::p2p::SignalIn),
     Other,
 }
 
@@ -236,13 +379,6 @@ pub(crate) fn parse_incoming(text: &str) -> Incoming {
         },
         Some("ping") => Incoming::Ping,
         Some("pong") => Incoming::Pong,
-        // v2 P2P 信令（PROTOCOL-V2-P2P §2）。peerId 缺失的畸形信令直接丢弃。
-        Some("p2p_hello") | Some("p2p_offer") | Some("p2p_candidate") => {
-            match serde_json::from_value::<crate::p2p::SignalIn>(v) {
-                Ok(s) if !s.peer_id.is_empty() => Incoming::Signal(s),
-                _ => Incoming::Other,
-            }
-        }
         _ => Incoming::Other,
     }
 }
@@ -663,22 +799,17 @@ fn kernel_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-// ─── 出站扇出表（v2 P2P 改造，§7.4）──────────────────────────────────────────
+// ─── 出站扇出表 ─────────────────────────────────────────────────────────────
 
 /// 传输无关的出站 sink 注册表：内核 gate 帧 / 列表提示 / req 响应都经它**扇出**
 /// 给当前所有可用传输，而不是绑死「这条后台连接」。
 ///
-/// **Why this exists（v2 结构性改动）**：v1 的语义是「后台连接＝唯一传输」，所以
-/// `GateSubs::ensure` 只吃一个 `out_tx`，一条 gate 订阅把帧写给「该设备的所有
-/// 手机」（后台负责广播）。P2P 引入后同一时刻存在**多条并行传输**——后台中继
-/// （兜底）+ 每台手机一条 DataChannel——必须改成按 peer 扇出：每个 sink 各收一份。
-///
-/// 语义不变的部分：一条 gate 订阅对应一个 sessionId，重复 ensure 幂等；
+/// 语义：一条 gate 订阅对应一个 sessionId，重复 ensure 幂等；
 /// 订阅任务持有 sink 表的 `Arc` 克隆，因此**sink 的增减不影响已建订阅**
-/// （手机重连/P2P 升级后新 sink 自动拿到后续帧，无需重建订阅）。
+/// （手机重连后新 sink 自动拿到后续帧，无需重建订阅）。
 ///
 /// 发送失败的 sink 会被就地剔除（对端已死），全部剔除后 `send_all` 返回 false，
-/// 调用方据此结束订阅任务——与 v1「写失败即 return」同口径。
+/// 调用方据此结束订阅任务。
 #[derive(Clone, Default)]
 pub(crate) struct PeerSinks {
     inner: Arc<Mutex<Vec<Sink>>>,
@@ -686,7 +817,7 @@ pub(crate) struct PeerSinks {
 }
 
 /// 一条出站通道。`id` 由 `PeerSinks::add` 分配，用于 `remove` 精确摘除
-/// （P2P peer 断开时只摘自己，不会误伤中继 sink）。
+/// （只摘自己，不会误伤其它 sink）。
 pub(crate) struct Sink {
     id: u64,
     tx: tokio::sync::mpsc::UnboundedSender<String>,
@@ -729,8 +860,7 @@ impl PeerSinks {
     /// 把一条文本扇出给所有存活通道。
     ///
     /// 返回 `false` 表示**已无任何存活通道**（调用方应结束自己的循环）。
-    /// 单条 sink 写失败只剔除它自己，不影响其余通道 —— 这正是 P2P 降级时
-    /// 「中继 sink 仍在、DataChannel sink 已死」必须成立的行为。
+    /// 单条 sink 写失败只剔除它自己，不影响其余通道。
     pub(crate) fn send_all(&self, text: &str) -> bool {
         let Ok(mut g) = self.inner.lock() else {
             return false;
@@ -809,7 +939,7 @@ async fn gate_subscription(
     sinks: PeerSinks,
     cancel: CancellationToken,
 ) {
-    let transport = gourd_work_core::channels::transport::TungsteniteWs;
+    let transport = gourd_work_core::link_ws::TungsteniteWs;
     // 内核 Basic Auth 经握手请求头带上（axum 的 guard 对 WS upgrade 同样校验）。
     let auth_header = basic_auth_header(&auth);
     let mut linger_deadline: Option<tokio::time::Instant> = None;
@@ -891,7 +1021,7 @@ async fn gate_subscription(
                     );
                     let envelope = frame_envelope(&session_id, payload);
                     if !sinks.send_all(&envelope.to_string()) {
-                        return; // 已无任何存活 sink（后台连接死且无 P2P peer）
+                        return; // 已无任何存活 sink
                     }
                     if is_terminal_frame {
                         // §2.3：done/error 后保留 60s（迟续帧），再关。
@@ -930,7 +1060,7 @@ type CoreStream = tokio_tungstenite::WebSocketStream<
 struct CoreSink(futures_util::stream::SplitSink<CoreStream, tokio_tungstenite::tungstenite::Message>);
 
 #[async_trait::async_trait]
-impl gourd_work_core::channels::transport::WsSink for CoreSink {
+impl gourd_work_core::link_ws::WsSink for CoreSink {
     async fn send(&mut self, msg: WsMsg) -> anyhow::Result<()> {
         use tokio_tungstenite::tungstenite::Message;
         let m = match msg {
@@ -946,7 +1076,7 @@ impl gourd_work_core::channels::transport::WsSink for CoreSink {
 struct CoreSource(futures_util::stream::SplitStream<CoreStream>);
 
 #[async_trait::async_trait]
-impl gourd_work_core::channels::transport::WsSource for CoreSource {
+impl gourd_work_core::link_ws::WsSource for CoreSource {
     async fn next_msg(&mut self) -> Option<anyhow::Result<WsMsg>> {
         use tokio_tungstenite::tungstenite::Message;
         loop {
@@ -1002,7 +1132,7 @@ async fn list_hint_subscription(
                         source: Box::new(CoreSource(source)),
                     })
                 }
-                None => gourd_work_core::channels::transport::TungsteniteWs.connect(&url).await,
+                None => gourd_work_core::link_ws::TungsteniteWs.connect(&url).await,
             }
         };
         let pair = match tokio::time::timeout(WS_CONNECT_TIMEOUT, connect).await {
@@ -1056,17 +1186,14 @@ enum LinkError {
     Terminal(String),
 }
 
-/// 传输无关的会话处理器（v2 §7.4）。
+/// 传输无关的会话处理器。
 ///
-/// v1 把「解析信封 → 转发内核 → 回 res」写死在 `serve_connection` 的 WS 读循环里，
-/// 因此只有「后台中继」一种传输能用。P2P 引入后，同一套业务逻辑必须同时服务
-/// **后台 WS** 与 **每台手机一条 WebRTC DataChannel**，所以把它抽出来：
-/// - 入站：一条已解封的文本（v1 信封原文），来自哪种传输调用方不关心；
-/// - 出站：`reply` 是**该条传输自己的**发送端 —— `res` 必须只回到发请求的那台手机，
-///   绝不能扇出（扇出只用于 gate 帧/列表提示，见 `PeerSinks`）。
+/// 「解析信封 → 转发内核 → 回 res」抽成独立对象，因此入站是一条已解封的文本，
+/// 出站 `reply` 是**该条传输自己的**发送端 —— `res` 必须只回到发请求的那台手机，
+/// 绝不能扇出（扇出只用于 gate 帧/列表提示，见 `PeerSinks`）。
 ///
-/// 安全红线不变：`forward_to_kernel` 内部仍强制 `ALLOWED_PATHS` / `ROOT_SCOPED_PATHS`
-/// / `root_scope_allowed`，P2P 的 req 与中继的 req 走**完全相同**的校验函数。
+/// 安全红线：`forward_to_kernel` 内部强制 `ALLOWED_PATHS` / `ROOT_SCOPED_PATHS`
+/// / `root_scope_allowed`，任何传输来的 req 都走**完全相同**的校验函数。
 pub(crate) struct PeerSession {
     client: reqwest::Client,
     kernel_origin: String,
@@ -1074,8 +1201,6 @@ pub(crate) struct PeerSession {
     subs: Arc<Mutex<GateSubs>>,
     sinks: PeerSinks,
     cancel: CancellationToken,
-    /// v2：P2P 信令入口。`None` 表示本次会话未启用 P2P（降级为纯中继）。
-    p2p: std::sync::OnceLock<Arc<crate::p2p_session::P2pHub>>,
 }
 
 impl PeerSession {
@@ -1093,23 +1218,10 @@ impl PeerSession {
             subs: Arc::new(Mutex::new(GateSubs::new())),
             sinks,
             cancel: cancel.clone(),
-            p2p: std::sync::OnceLock::new(),
         }
     }
 
-    /// 挂上 P2P 子系统（幂等；只生效一次，避免两条后台连接各建一套 peer 表）。
-    pub(crate) fn attach_p2p(&self, hub: Arc<crate::p2p_session::P2pHub>) {
-        let _ = self.p2p.set(hub);
-    }
-
-    /// 出站扇出表（P2P peer 注册/摘除自己的 sink 用）。
-    pub(crate) fn sinks(&self) -> &PeerSinks {
-        &self.sinks
-    }
-
     /// 处理一条入站业务信封。`reply` 是**本条传输**的发送端（res 只回给它）。
-    ///
-    /// `ping`/`pong`/未知 type 在此统一处理，因此中继与 P2P 的心跳口径一致。
     pub(crate) fn dispatch(
         &self,
         text: &str,
@@ -1120,22 +1232,6 @@ impl PeerSession {
                 let _ = reply.send(r#"{"type":"pong"}"#.to_string());
             }
             Incoming::Pong | Incoming::Other => {}
-            Incoming::Signal(sig) => {
-                // v2：P2P 信令交给 P2P 子系统。业务帧不经过这里——
-                // 鉴权通过后 peer 的 DataChannel 直接调 dispatch。
-                if let Some(hub) = self.p2p.get() {
-                    let hub = hub.clone();
-                    let out = reply.clone();
-                    tokio::spawn(async move {
-                        hub.on_signal(crate::p2p_session::Signal {
-                            envelope: sig,
-                            out,
-                        })
-                        .await;
-                    });
-                }
-                // 未挂 P2P（hub 为 None）：静默丢弃。手机侧靠 15s 超时回落中继。
-            }
             Incoming::Req(req) => {
                 let client = self.client.clone();
                 let origin = self.kernel_origin.clone();
@@ -1161,6 +1257,7 @@ impl PeerSession {
                         }
                     }
                     let res = forward_to_kernel(&client, &origin, &kauth, &req).await;
+                    open_auth_url_on_desktop(&req.path, res.status, &res.body);
                     // 新任务：input 成功响应的 data.sessionId
                     // 才是权威 id（请求可能没带）。
                     if is_input && res.status == 200 {
@@ -1170,6 +1267,12 @@ impl PeerSession {
                             }
                         }
                     }
+                    // v1.4：必须在读完成明文 body 之后才压缩 —— 压缩会把 body
+                    // 换成空串 + bodyGz，上面那次解析就再也取不到 sessionId 了。
+                    // 压缩是纯 CPU 活，必须走 blocking 池（见 maybe_compress_body）：
+                    // 在 async 任务里直接 deflate 几 MB 会占住一个 runtime worker，
+                    // 同 worker 上的 gate 帧扇出/心跳/其它手机的 res 全部跟着卡。
+                    let res = maybe_compress_body(res, req.accept_gz).await;
                     let _ = out.send(serde_json::to_string(&res).unwrap_or_default());
                 });
             }
@@ -1199,7 +1302,6 @@ async fn serve_connection(
     client: &reqwest::Client,
     sinks: &PeerSinks,
     cancel: &CancellationToken,
-    p2p_hub: Option<&Arc<crate::p2p_session::P2pHub>>,
 ) -> Result<(), LinkError> {
     let WsPair { mut sink, mut source } = pair;
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1222,14 +1324,8 @@ async fn serve_connection(
     });
 
     // 本条后台连接在扇出表里注册为一个 sink：gate 帧与列表提示经它下发。
-    // P2P peer 各自再注册自己的 sink，两类传输并行存在。
     let relay_sink = sinks.add(out_tx.clone());
     let session = Arc::new(PeerSession::new(kernel_origin, kernel_auth, client, sinks.clone(), cancel));
-    // v2：把 P2P 子系统挂到本次会话上（OnceLock 幂等：后台重连后复用同一套 hub，
-    // 因此已建立的直连不会被后台 WS 重连掀掉）。
-    if let Some(hub) = p2p_hub {
-        session.attach_p2p(hub.clone());
-    }
     // §3.5：会话无关通道——列表变更提示（新建/改名/删除/项目注册表）下发移动端，
     // 手机侧栏据此重拉。随本条后台连接存活，断开由 cancel 收尾。
     let hint_cancel = cancel.clone();
@@ -1258,8 +1354,7 @@ async fn serve_connection(
                 match msg {
                     Some(Ok(WsMsg::Text(text))) => {
                         last_frame = tokio::time::Instant::now();
-                        // v2：入站业务信封交给传输无关的 PeerSession 处理，
-                        // 与 P2P DataChannel 上的同一批信封走同一条代码路径。
+                        // 入站业务信封交给传输无关的 PeerSession 处理。
                         session.dispatch(&text, &out_tx);
                     }
                     Some(Ok(WsMsg::Close)) | None => {
@@ -1376,45 +1471,10 @@ async fn link_loop(
     let platform = device_platform().to_string();
     let version = app_version().to_string();
     let client = kernel_client();
-    let transport = gourd_work_core::channels::transport::TungsteniteWs;
+    let transport = gourd_work_core::link_ws::TungsteniteWs;
     let mut backoff = Backoff::new(BACKOFF_BASE, BACKOFF_MAX);
-    // v2：跨后台重连**共享**的出站扇出表。P2P peer 的 sink 挂在这张表上，
-    // 因此后台 WS 重连不会把已建立的 P2P 直连一起掀掉（反过来，P2P 断开也
-    // 只摘自己的 sink，中继不受影响）。连接结束由各自 owner 负责 remove。
+    // 跨后台重连**共享**的出站扇出表：连接结束由各自 owner 负责 remove。
     let sinks = PeerSinks::new();
-    // v2：P2P 子系统跨后台重连**共享**。已建立的直连在后台 WS 重连期间继续可用
-    // （它们不依赖后台传业务帧，只在建立阶段用后台做信令）。
-    let session_for_p2p = Arc::new(PeerSession::new(
-        &kernel_origin,
-        &kernel_basic_auth(),
-        &client,
-        sinks.clone(),
-        &cancel,
-    ));
-    // TURN 短期凭据（§7.2 第 3 层）。取不到 = 空表，P2P 退化为 host+srflx，
-    // 绝不因此阻断 device link 建立。
-    let turn_servers = {
-        let base = auth.ensure_host().await;
-        match auth.fresh_access_token(false).await {
-            Ok(token) => fetch_turn_servers(&client, &base, &token).await,
-            Err(e) => {
-                debug!("device link: turn-credentials skipped (no token): {}", e);
-                Vec::new()
-            }
-        }
-    };
-    if !turn_servers.is_empty() {
-        info!("device link: {} TURN server(s) available for p2p relay", turn_servers.len());
-    }
-    let p2p_hub = Arc::new(crate::p2p_session::P2pHub::new(
-        sinks.clone(),
-        session_for_p2p.clone(),
-        &cancel,
-        &identity.device_id,
-        stun_server(),
-        turn_servers,
-    ));
-    session_for_p2p.attach_p2p(p2p_hub.clone());
     // 连续失败计数：debug 级不落盘会让「一直连不上」在日志里完全隐形
     // （生产事故教训）。第 3 次起升 warn，此后每 10 次再报一次，避免刷屏。
     let mut consecutive_failures: u32 = 0;
@@ -1458,7 +1518,6 @@ async fn link_loop(
                     &client,
                     &sinks,
                     &cancel,
-                    Some(&p2p_hub),
                 )
                 .await
                 {
@@ -1554,6 +1613,57 @@ struct LinkHandle {
 
 static LINK: OnceLock<Mutex<Option<LinkHandle>>> = OnceLock::new();
 
+/// 桌面端 AppHandle（`start(app)` 时写入一次）。
+///
+/// 【为什么需要它】手机端「连接器 → 登录授权」调 /web/settings/mcp/auth/start 后，
+/// 内核返回 authorizationUrl，而 OAuth 回调落在**桌面内核**的 127.0.0.1 回环端口上
+/// （见 core/src/mcp/oauth.rs `CallbackListener::redirect_uri`）。手机即使自己
+/// 打开授权页，第三方重定向也只会打到手机自己的回环地址 —— 授权永远完不成。
+/// 桌面端本来就在点击时 `openBrowser(url)` 开系统浏览器，而手机这条链路没有桌面 UI
+/// 参与，所以只能由设备侧代开。未登录 / 未启动时是 None（不动作）。
+static DESKTOP_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// 从 /auth/start 的成功响应里取授权页地址（**只认 https**）。
+///
+/// 纵深防御：内核 `build_authorization_url` 已经校验过授权端点（https + 非
+/// localhost 仿冒写法），这里再卡一次 scheme，避免把任意协议交给系统浏览器。
+pub(crate) fn oauth_url_from_res(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+        return None;
+    }
+    let raw = v.get("authorizationUrl")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.to_ascii_lowercase().starts_with("https://") {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// 手机发起连接器 OAuth：把内核返回的授权页在**桌面端系统浏览器**打开。
+///
+/// 只在 /web/settings/mcp/auth/start 的 200 响应上触发；其它路径一律不碰。
+fn open_auth_url_on_desktop(path: &str, res_status: u16, res_body: &str) {
+    if path != "/web/settings/mcp/auth/start" || res_status != 200 {
+        return;
+    }
+    let Some(raw) = oauth_url_from_res(res_body) else { return };
+    let Some(app) = DESKTOP_APP.get() else {
+        warn!("auth/start from mobile but no desktop app handle; cannot open browser");
+        return;
+    };
+    // 日志绝不打印完整授权链接（可能带 state / PKCE，且是第三方 URL）：只打 host。
+    match tauri::Url::parse(&raw) {
+        Ok(u) => {
+            info!(host = u.host_str().unwrap_or_default(), "opening connector auth page in system browser");
+            crate::external_link::open_external(app, &u);
+        }
+        Err(e) => warn!(error = %e, "authorizationUrl parse failed"),
+    }
+}
+
 fn link_slot() -> &'static Mutex<Option<LinkHandle>> {
     LINK.get_or_init(|| Mutex::new(None))
 }
@@ -1571,6 +1681,7 @@ pub fn start(app: &tauri::AppHandle) {
     if !auth.is_signed_in() {
         return; // 未登录不启动
     }
+    let _ = DESKTOP_APP.set(app.clone());
     let Ok(mut slot) = link_slot().lock() else { return };
     if let Some(h) = slot.as_ref() {
         if h.alive.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1611,94 +1722,6 @@ fn is_running() -> bool {
 }
 
 // ─── Tauri command（§3 状态查询；v1 无 UI，只注册命令）────────────────────────
-
-/// P2P 用的 STUN 服务器（拿 srflx 候选）。
-///
-/// 优先读 `GWORK_STUN_URLS`（与后台同名的部署变量，逗号分隔，取第一个），
-/// 否则用公共 STUN。解析失败返回 None —— 只用 host candidate，**不算错误**
-/// （§7.2：P2P 打不通就回落中继，功能不受损）。
-/// 向后台取 TURN 短期凭据（PROTOCOL-V2-P2P §7.2 第 3 层）。
-///
-/// 后台用 coturn 的 `use-auth-secret` 签发**短期**凭据（1h 过期），
-/// 客户端因此**永不持有长期密钥**。返回后台下发的 ICE server JSON，
-/// 由 `p2p_turn::parse_turn_servers` 挑出 TURN 项。
-///
-/// ## 失败语义
-/// 任何失败（网络 / 401 / 部署未开 TURN）都返回空表 —— **不是错误**：
-/// P2P 退化为 host+srflx，最差回落后台中继，业务不受影响。
-pub(crate) async fn fetch_turn_servers(
-    client: &reqwest::Client,
-    account_base: &str,
-    token: &str,
-) -> Vec<crate::p2p_turn::TurnServer> {
-    if token.trim().is_empty() {
-        return Vec::new();
-    }
-    let url = format!("{}/api/gwork/turn-credentials", account_base.trim_end_matches('/'));
-    // 凭据是敏感信息：绝不连 token 一起打日志。
-    let resp = match client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", token))
-        .timeout(std::time::Duration::from_secs(8))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            debug!("device link: turn-credentials request failed: {}", e);
-            return Vec::new();
-        }
-    };
-    if !resp.status().is_success() {
-        debug!("device link: turn-credentials http {}", resp.status());
-        return Vec::new();
-    }
-    let body = match resp.text().await {
-        Ok(b) => b,
-        Err(e) => {
-            debug!("device link: turn-credentials body read failed: {}", e);
-            return Vec::new();
-        }
-    };
-    let servers = extract_ice_servers(&body);
-    crate::p2p_turn::parse_turn_servers(&servers)
-}
-
-/// 从 turn-credentials 响应体里取出 `iceServers` 数组的 JSON 文本。
-///
-/// 兼容 `{"data":{"iceServers":[...]}}` / `{"iceServers":[...]}` / 裸数组三种形状。
-/// 取不到就原样返回（`parse_turn_servers` 对非法输入返回空表，不会 panic）。
-fn extract_ice_servers(body: &str) -> String {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
-        return body.to_string();
-    };
-    if let Some(arr) = v.pointer("/data/iceServers") {
-        return arr.to_string();
-    }
-    if let Some(arr) = v.pointer("/iceServers") {
-        return arr.to_string();
-    }
-    if v.is_array() {
-        return v.to_string();
-    }
-    String::new()
-}
-
-pub(crate) fn stun_server() -> Option<std::net::SocketAddr> {
-    let raw = std::env::var("GWORK_STUN_URLS").ok();
-    let first = raw
-        .as_deref()
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("stun.l.google.com:19302");
-    // 允许 "stun:host:port" / "stun://host:port" / "host:port"。
-    let hostport = first
-        .trim_start_matches("stun:")
-        .trim_start_matches("stun://");
-    // 只接受字面量 IP：避免引入 DNS 解析（异步依赖 + 阻塞 socket 的取舍）。
-    hostport.parse::<std::net::SocketAddr>().ok()
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceLinkStatus {
@@ -1769,6 +1792,103 @@ mod tests {
         assert_eq!(v["reqId"], "r-9");
         assert_eq!(v["status"], 502);
         assert_eq!(v["body"], r#"{"code":502,"description":"kernel unreachable"}"#);
+        // 未压缩时线上形态必须与 v1 逐字节相同：多出 bodyGz 字段会让后台的
+        // 「纯字节转发」前提失效，也会让任何按固定字段集校验的旧端误判。
+        assert!(v.get("bodyGz").is_none(), "uncompressed res must not carry bodyGz");
+    }
+
+    // ── v1.4：res body 压缩（§2.2）──
+
+    /// 解出 `bodyGz` 还原成原 body（与移动端 inflate 同口径：gzip + 标准 base64）。
+    fn gunzip_body_gz(b64: &str) -> String {
+        use base64::Engine as _;
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let mut out = String::new();
+        GzDecoder::new(&raw[..]).read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// 真实形态的 replay 响应体：大量重复键，压缩收益高。
+    fn big_json_body() -> String {
+        let events: Vec<serde_json::Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "text", "sessionId": "work-1", "runId": "run-1",
+                    "eventSeq": i, "phase": "answer", "text": "这是一段中文正文增量，用于验证压缩后的还原逐字节一致。"
+                })
+            })
+            .collect();
+        serde_json::json!({ "code": 200, "data": { "events": events, "running": false } }).to_string()
+    }
+
+    #[test]
+    fn large_body_is_gzipped_only_when_the_requester_declares_support() {
+        let body = big_json_body();
+        assert!(body.len() > GZ_MIN_BODY_BYTES, "fixture must exceed the threshold");
+
+        // 1) 声明支持 → 压缩：body 置空、bodyGz 可还原出逐字节相同的原文。
+        let res = maybe_compress_body_blocking(ResEnvelope::new("r-1", 200, body.clone()), true);
+        let gz = res.body_gz.clone().expect("declared acceptGz must produce bodyGz");
+        assert!(res.body.is_empty(), "compressed res must blank the plain body");
+        assert_eq!(gunzip_body_gz(&gz), body);
+        // 确实省了字节（否则没有切压缩形态的意义）。
+        assert!(gz.len() * 4 < body.len() * 3, "compressed form must be smaller");
+
+        // 2) 未声明（旧手机）→ 逐字节不变，bodyGz 不存在。
+        let plain = maybe_compress_body_blocking(ResEnvelope::new("r-1", 200, body.clone()), false);
+        assert_eq!(plain.body, body);
+        assert!(plain.body_gz.is_none(), "undeclared clients must never receive bodyGz");
+    }
+
+    /// async 入口必须与同步入口产出**逐字节相同**的结果：它只是把同一段 CPU 活
+    /// 挪进 blocking 池，语义不许有任何漂移（否则线上和单测验证的不是同一件事）。
+    #[tokio::test]
+    async fn async_entry_matches_blocking_entry_byte_for_byte() {
+        let body = big_json_body();
+        let sync = maybe_compress_body_blocking(ResEnvelope::new("r-7", 200, body.clone()), true);
+        let asyn = maybe_compress_body(ResEnvelope::new("r-7", 200, body.clone()), true).await;
+        assert_eq!(sync.body_gz, asyn.body_gz, "spawn_blocking path must not change the payload");
+        assert_eq!(asyn.body, "", "compressed res must blank the plain body");
+        assert_eq!(asyn.req_id, "r-7", "reqId must survive the blocking hop");
+        assert_eq!(asyn.status, 200, "status must survive the blocking hop");
+
+        // 未声明 / 小响应：async 入口同样原样返回。
+        let plain = maybe_compress_body(ResEnvelope::new("r-8", 200, body.clone()), false).await;
+        assert_eq!(plain.body, body);
+        assert!(plain.body_gz.is_none());
+        let small = r#"{"code":200,"data":{"sessionId":"work-1"}}"#.to_string();
+        let small_res = maybe_compress_body(ResEnvelope::new("r-9", 200, small.clone()), true).await;
+        assert_eq!(small_res.body, small);
+        assert!(small_res.body_gz.is_none());
+    }
+
+    #[test]
+    fn small_or_incompressible_bodies_stay_plain() {
+        // 小响应：gzip 头 + base64 膨胀只会更大，必须原样回明文。
+        let small = r#"{"code":200,"data":{"sessionId":"work-1"}}"#.to_string();
+        let res = maybe_compress_body_blocking(ResEnvelope::new("r-2", 200, small.clone()), true);
+        assert_eq!(res.body, small);
+        assert!(res.body_gz.is_none());
+
+        // 不可压内容（高熵字节）：压完反而变大，同样退回明文。
+        let noise: String = (0..8000u32).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let res2 = maybe_compress_body_blocking(ResEnvelope::new("r-3", 200, noise.clone()), true);
+        assert!(res2.body_gz.is_none() || gunzip_body_gz(res2.body_gz.as_ref().unwrap()) == noise);
+    }
+
+    #[test]
+    fn req_envelope_reads_accept_gz_and_defaults_to_false() {
+        match parse_incoming(r#"{"type":"req","reqId":"r-1","path":"/web/chat/replay","acceptGz":true}"#) {
+            Incoming::Req(r) => assert!(r.accept_gz, "acceptGz:true must be parsed"),
+            other => panic!("expected req, got {:?}", other),
+        }
+        // 老客户端不带该字段 → false（= v1 行为，绝不压缩）。
+        match parse_incoming(r#"{"type":"req","reqId":"r-2","path":"/web/chat/replay"}"#) {
+            Incoming::Req(r) => assert!(!r.accept_gz, "absent acceptGz must default to false"),
+            other => panic!("expected req, got {:?}", other),
+        }
     }
 
     #[test]
@@ -1958,6 +2078,7 @@ mod tests {
             query: String::new(), cwd: String::new(),
             body: r#"{"sessionId":"work-1","input":"hi"}"#.into(),
             content_type: "application/json".into(),
+            accept_gz: false,
         };
         assert_eq!(session_from_req_body(&req), Some("work-1".into()));
         req.content_type = "application/x-www-form-urlencoded".into();
@@ -2022,44 +2143,6 @@ mod tests {
 
     // ── URL 构造 ──
 
-    #[test]
-    // ── TURN 凭据响应形状解析 ──
-
-    #[test]
-    fn extract_ice_servers_accepts_all_backend_shapes() {
-        // 后台统一响应包装：{"code":0,"data":{"iceServers":[...]}}
-        let wrapped = r#"{"code":0,"data":{"iceServers":[{"urls":["turn:t:3478"],"username":"u","credential":"c"}]}}"#;
-        assert!(extract_ice_servers(wrapped).contains("turn:t:3478"));
-        // 未包装：{"iceServers":[...]}
-        let direct = r#"{"iceServers":[{"urls":["turn:t:3478"],"username":"u","credential":"c"}]}"#;
-        assert!(extract_ice_servers(direct).contains("turn:t:3478"));
-        // 裸数组
-        let bare = r#"[{"urls":["turn:t:3478"],"username":"u","credential":"c"}]"#;
-        assert!(extract_ice_servers(bare).contains("turn:t:3478"));
-    }
-
-    /// 部署未开 TURN / 响应异常都**不能** panic 或误报 —— 只会退化为无 relay。
-    #[test]
-    fn extract_ice_servers_degrades_safely() {
-        assert_eq!(extract_ice_servers("not json"), "not json");
-        assert_eq!(extract_ice_servers(r#"{"code":500}"#), "");
-        assert_eq!(extract_ice_servers(r#"{"data":{}}"#), "");
-        assert!(crate::p2p_turn::parse_turn_servers(&extract_ice_servers(r#"{"code":500}"#)).is_empty());
-    }
-
-    /// 端到端：后台真实形状 → parse_turn_servers 拿到可用 TURN。
-    #[test]
-    fn turn_credentials_round_trip_from_backend_envelope() {
-        let body = r#"{"code":0,"data":{"iceServers":[
-            {"urls":["stun:s.example:3478"]},
-            {"urls":["turn:t.example:3478"],"username":"u1","credential":"c1"}
-        ]}}"#;
-        let v = crate::p2p_turn::parse_turn_servers(&extract_ice_servers(body));
-        assert_eq!(v.len(), 1, "only the TURN entry has credentials");
-        assert_eq!(v[0].username, "u1");
-        assert_eq!(v[0].credential, "c1");
-    }
-
     fn link_url_maps_scheme_and_encodes_query() {
         let id = DeviceIdentity { device_id: "dev-ab12cd34".into() };
         let u = link_url("https://www.gourdwork.com", "jwt.tok+en/x", &id, "MY PC", "windows", "0.3.0").unwrap();
@@ -2104,7 +2187,7 @@ mod tests {
         let req = ReqEnvelope {
             req_id: "r".into(), method: "GET".into(), path: "/web/chat/sessions".into(),
             query: "root=C%3A%5Cproj".into(), cwd: String::new(), body: String::new(),
-            content_type: String::new(),
+            content_type: String::new(), accept_gz: false,
         };
         assert_eq!(
             kernel_url("http://127.0.0.1:9/", &req),
@@ -2161,7 +2244,7 @@ mod tests {
         ReqEnvelope {
             req_id: "r-1".into(), method: "GET".into(), path: path.into(),
             query: String::new(), cwd: String::new(), body: String::new(),
-            content_type: String::new(),
+            content_type: String::new(), accept_gz: false,
         }
     }
 
@@ -2401,11 +2484,11 @@ mod tests {
         assert!(out_rx.try_recv().is_err(), "no subscription may still be writing frames");
     }
 
-    // ── v2：出站扇出（§7.4）回归锁 ──
+    // ── 出站扇出回归锁 ──
     //
-    // 这组测试锁的是「中继 sink 与 P2P sink 并存时各自收到一份」以及
-    // 「单条 sink 死掉只剔除它自己」——若实现退化成 v1 的单一 out_tx，
-    // P2P 升级后内核帧就再也到不了手机（或反过来把 P2P 帧灌进后台中继）。
+    // 这组测试锁的是「多条 sink 并存时各自收到一份」以及
+    // 「单条 sink 死掉只剔除它自己」——若实现退化成单一 out_tx，
+    // 多传输并存时内核帧就会漏发（或把一条传输的帧灌进另一条）。
 
     #[test]
     fn fan_out_delivers_to_every_registered_sink() {
@@ -2417,7 +2500,7 @@ mod tests {
         assert_eq!(sinks.len(), 2);
         assert!(sinks.send_all("{\"type\":\"frame\"}"));
         assert_eq!(a_rx.try_recv().unwrap(), "{\"type\":\"frame\"}");
-        assert_eq!(b_rx.try_recv().unwrap(), "{\"type\":\"frame\"}", "P2P sink must also get the frame");
+        assert_eq!(b_rx.try_recv().unwrap(), "{\"type\":\"frame\"}", "every sink must get the frame");
     }
 
     #[test]
@@ -2427,7 +2510,7 @@ mod tests {
         let (dead_tx, dead_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         sinks.add(dead_tx);
         sinks.add(live_tx);
-        drop(dead_rx); // P2P 断开：对端接收端消失
+        drop(dead_rx); // 对端接收端消失
         assert!(sinks.send_all("x"), "live sink remains");
         assert_eq!(sinks.len(), 1, "dead sink must be evicted");
         assert_eq!(live_rx.try_recv().unwrap(), "x");
@@ -2461,7 +2544,7 @@ mod tests {
         assert_eq!(sinks.len(), 0);
     }
 
-    /// P2P 的 req 与中继的 req 必须走同一个 `PeerSession`（同一套白名单校验），
+    /// req 必须走 `PeerSession` 的同一套白名单校验，
     /// 且 `res` 只回到发请求的那条传输——**绝不**扇出给其它 sink。
     #[tokio::test]
     async fn res_replies_only_to_the_originating_transport() {
@@ -2472,22 +2555,49 @@ mod tests {
             PeerSinks::new(),
             &CancellationToken::new(),
         );
-        let (p2p_tx, mut p2p_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let (_relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        // 白名单外的路径：应回 403，且只回到 p2p。
+        let (own_tx, mut own_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (_other_tx, mut other_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // 白名单外的路径：应回 403，且只回到发起方。
         session.dispatch(
             r#"{"type":"req","reqId":"r-1","method":"GET","path":"/web/chat/filer/raw"}"#,
-            &p2p_tx,
+            &own_tx,
         );
-        let res = tokio::time::timeout(Duration::from_secs(5), p2p_rx.recv())
+        let res = tokio::time::timeout(Duration::from_secs(5), own_rx.recv())
             .await
             .expect("res timeout")
             .expect("channel closed");
         let v: serde_json::Value = serde_json::from_str(&res).unwrap();
         assert_eq!(v["type"], "res");
         assert_eq!(v["reqId"], "r-1");
-        assert_eq!(v["status"], 403, "non-whitelisted path must be refused on P2P too");
-        assert!(relay_rx.try_recv().is_err(), "res must not fan out to other transports");
+        assert_eq!(v["status"], 403, "non-whitelisted path must be refused");
+        assert!(other_rx.try_recv().is_err(), "res must not fan out to other transports");
+    }
+
+    // ── 移动端连接器 OAuth：桌面端代开系统浏览器 ──
+
+    /// 只有 /auth/start 的成功响应里带 https 授权页地址时才取 URL；
+    /// 其余形态（ok:false / 缺字段 / 非 https）一律 None —— 绝不把任意链接
+    /// 交给系统浏览器打开。
+    #[test]
+    fn oauth_url_from_res_accepts_only_https_success() {
+        // 成功响应：取到 https 授权页
+        assert_eq!(
+            oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"https://auth.example.com/authorize?state=abc"}"#)
+                .as_deref(),
+            Some("https://auth.example.com/authorize?state=abc")
+        );
+        // ok:false（内核业务失败）→ 不开浏览器
+        assert!(oauth_url_from_res(r#"{"ok":false,"error":"no auth declared"}"#).is_none());
+        // 缺 authorizationUrl / 空串 → 不动作
+        assert!(oauth_url_from_res(r#"{"ok":true}"#).is_none());
+        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"   "}"#).is_none());
+        // 非 https（http / javascript: / file:）→ 拒绝，纵深防御
+        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"http://auth.example.com/a"}"#).is_none());
+        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"javascript:alert(1)"}"#).is_none());
+        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"file:///C:/Windows/System32/calc.exe"}"#).is_none());
+        // 非 JSON（内核 502 信封等）→ 不崩溃、不动作
+        assert!(oauth_url_from_res(r#"{"code":502,"description":"kernel unreachable"}"#).is_none());
+        assert!(oauth_url_from_res("not json").is_none());
     }
 
     #[tokio::test]

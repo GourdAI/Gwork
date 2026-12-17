@@ -16,7 +16,8 @@ import { i18n } from '@/locale/i18n.ts'
 import { fieldString, formatElapsed, formatBatchElapsed, formatMsgTime } from '@/utils/tools.ts'
 import { bareToolName, resolveToolLabel } from '@/utils/tool-presentation.ts'
 import { gworkSignedIn } from '@/utils/gwork-auth.ts'
-import { ensureConnected, request, kernelOk, onFrame, offFrame, onDeviceOffline, onLinkResumed, onSessionListChanged } from '@/utils/gwork-link.ts'
+import { ensureConnected, request, kernelOk, onFrame, offFrame, onDeviceOffline, onLinkResumed, onSessionListChanged, reviveLink } from '@/utils/gwork-link.ts'
+import { onAppForeground } from '@/utils/app-foreground.ts'
 import type { LinkFrame } from '@/utils/gwork-link.ts'
 import { installTaskNotify } from '@/utils/task-notify.ts'
 import { useDevices } from '@/hooks/useDevices'
@@ -84,6 +85,16 @@ export type Conversations = {
 	listSettled: Ref<boolean>
 	/** 当前会话是否正在拉历史（聊天内容区骨架屏；会话级，不随切会话串台） */
 	historyLoading: ComputedRef<boolean>
+	/** 是否还有更早的历史轮没拉（到顶自动加载的闸门；按 user 帧切轮） */
+	earlierHasMore: (id: string) => boolean
+	/** 是否正在拉一页更早历史（顶部转圈的唯一驱动；单飞，连点不重入） */
+	earlierIsLoading: (id: string) => boolean
+	/** 最近一次「拉一页更早历史」是否失败（2026-12-13 起聊天页无失败文案，仅供回归锁） */
+	earlierIsFailed: (id: string) => boolean
+	/** 是否已翻到会话最早的轮（入口 item 留在原位不摘除；2026-12-13 起无文案） */
+	earlierIsExhausted: (id: string) => boolean
+	/** 拉一页更早历史（用户上滑到顶 / 首屏没铺满时补页触发；每次只拉 EARLIER_PAGE_ROUNDS 轮） */
+	loadEarlier: (id: string) => void
 }
 
 const conversations: Ref<Conversation[]> = ref<Conversation[]>([])
@@ -443,7 +454,7 @@ function emptyBlock(kind: ChatBlockKind, label: string, icon: string): ChatBlock
 		process: kind !== 'error' && kind !== 'retry' && kind !== 'qa' && kind !== 'notice' && kind !== 'agent',
 		batchId: '', batchCount: 0, batchCollapsed: false, agentName: '', actionId: '',
 		interact: '', questions: [], answers: [], submitting: false, submitError: '',
-		command: '', resolvedText: '', resolvedItems: [], changes: [], changesOpen: false, rowOpen: false,
+		command: '', hitlDecision: '', resolvedText: '', resolvedItems: [], changes: [], changesOpen: false, rowOpen: false,
 		bareTool: '', fileName: '', diffAdd: '', diffDel: '', thoughtTime: '', compactDetail: '',
 		diffRaw: '', oldRaw: '', newRaw: '', commandRaw: '', todosRaw: ''
 	}
@@ -461,6 +472,17 @@ function emptyBlock(kind: ChatBlockKind, label: string, icon: string): ChatBlock
  *  这里同口径：只查最后一条 AI 消息；尾条不存在时才回退全量（回放首帧场景）。 */
 function blockOf(conv: Conversation, key: string): ChatBlock | null {
 	const tail: ChatMessage | null = lastAiMessage(conv)
+	// 【流式锚定 · 2026-12-14】命中判定必须走挂起锚定消息（见 lastAiMessage 注释），
+	// 否则交互卡建在锚定消息、幂等查找却查裸尾条：同 actionId 的补帧在尾条上查不到
+	// 已闭环的卡 → 翻回待答/重复建卡，且卡被 push 到新气泡里画在正文下面。
+	if (tail != null) {
+		const anchor: ChatMessage = streamingAnchorOf(conv, tail)
+		if (anchor !== tail) {
+			const hitA: ChatBlock | undefined = anchor.blocks.find((item: ChatBlock): boolean =>
+				item.id === key || item.actionId === key || (item.agentName.length > 0 && item.agentName === key))
+			if (hitA != null) return hitA
+		}
+	}
 	// 【有尾条时绝不下探历史轮】块 id 会被 ensureBlock 覆写成 `tool:<actionId>` /
 	// `agent:<invocationId>` 这类跨轮可复用的键，一旦允许「尾条没命中就扫旧轮」，
 	// 新一轮的同名工具/同名子智能体就会命中几天前那条消息里的块并往里写。
@@ -2294,11 +2316,21 @@ function finishProcessingTail(conv: Conversation, elapsed: number): void {
 
 /** 【正文兜底 · 2026-11-26 移动端「已完成但正文空白」终局修复】轮已收口但 msg.text 为空
  *  （真机单帧异常丢正文帧 / 病态流缺 text 帧）时，向内核 messages 快照要该轮最终正文。
- *  【轮归属按序数对齐 · codereview 修复】msg 是本会话第 k 条 AI 行（0 基），取快照第 k 条
- *  ASSISTANT 行 content（落盘顺序 = 轮顺序，loadTextSnapshot 同映射）。旧实现「从尾倒扫
- *  到第一个 USER 行」在【切轮收口】调用点（finishProcessingTail 收的是上一轮）会取到
- *  【下一轮】正文写进上一轮——串轮污染，与注释宣称恰恰相反。
+ *  【锚点 = 本轮提问文本 · 2026-12-12 实测定案】按 msg 前面那条 user 行的文本在快照里
+ *  定位本轮，取该轮之后最后一条非空 ASSISTANT。旧实现按「会话内第 k 条 AI 行」取快照
+ *  第 k 条 ASSISTANT 行，两个前提都被实测推翻：① 快照行与轮【不是 1:1】（实测
+ *  work-mv9jmo50 4 轮却有 8 条 ASSISTANT 行，work-mw6lx7wo 4 轮只有 3 条）；② 分段加载后
+ *  屏幕上只有最新 N 轮，屏幕上的第 k 条不是全会话第 k 条 —— rounds=1 后首屏 k=0 会把
+ *  【全会话第一条】的正文写进最后一轮。实测 4/4 会话 replay 的 user 帧文本与快照 USER 行
+ *  精确命中，故改用提问文本作锚点；锚点失配宁可不补，绝不跨轮污染。
  *  失败静默（已有内容优先）；与 loadTextSnapshot 的区别：这里不动 blocks/游标，只补正文一个字段。 */
+/** 影子会话 id（翻页前插的临时渲染容器）→ 真实会话 id。
+ *  影子后缀只在 prependRoundsPage 内部使用；任何【对外请求】都必须换回真实 id，
+ *  否则请求打到不存在的会话必然失败（2026-12-12 正文回填正是栽在这里）。 */
+const EARLIER_SHADOW_SUFFIX: string = '#earlier'
+function realSessionIdOf(id: string): string {
+	return id.endsWith(EARLIER_SHADOW_SUFFIX) ? id.substring(0, id.length - EARLIER_SHADOW_SUFFIX.length) : id
+}
 const finalTextFetching: Set<ChatMessage> = new Set<ChatMessage>()
 function fillMissingFinalText(id: string, msg: ChatMessage): void {
 	if (msg.text.length > 0 || finalTextFetching.has(msg)) return
@@ -2320,27 +2352,77 @@ function fillMissingFinalText(id: string, msg: ChatMessage): void {
 	if (conv == null) return
 	finalTextFetching.add(msg)
 	const pull = (attempt: number): void => {
-		request('GET', '/web/chat/messages', 'sessionId=' + encodeURIComponent(id), '', rootOf(conv)).then((body: ApiBody): void => {
+		// 【影子会话必须换回真实 id · 2026-12-12】翻页前插在「id#earlier」临时会话里渲染
+		// 历史轮，finishProcessingTail 传进来的是影子 id：请求打到不存在的会话必然失败，
+		// 且影子会话渲染完即销毁、conversationOf(shadowId) 之后恒为 null → 历史轮的空正文
+		// 永远补不回来（rounds=4 时首屏一次渲染多轮不暴露，rounds=1 后首屏只有末轮才暴露）。
+		const realId: string = realSessionIdOf(id)
+		const target: Conversation | null = conversationOf(realId) != null ? conversationOf(realId) : conv
+		request('GET', '/web/chat/messages', 'sessionId=' + encodeURIComponent(realId), '', rootOf(target)).then((body: ApiBody): void => {
 			finalTextFetching.delete(msg)
-			const current: Conversation | null = conversationOf(id)
+			// 目标消息所在的会话：翻页前插后 msg 已并入真实会话；请求早到时仍在影子里。
+			let current: Conversation | null = null
+			const realConv: Conversation | null = conversationOf(realId)
+			if (realConv != null && realConv.messages.indexOf(msg) >= 0) current = realConv
+			else if (conv.messages.indexOf(msg) >= 0) current = conv
 			if (current == null) return
-			// 只回填仍为空且仍在列表里的目标消息（引用判定：切轮后尾条已是新一轮）
-			let targetIdx: number = -1
-			let aiOrdinal: number = 0
-			for (let i = 0; i < current.messages.length; i++) {
-				const m: ChatMessage = current.messages[i]
-				if (m === msg) { targetIdx = aiOrdinal; break }
-				if (m.role === 'ai') aiOrdinal += 1
-			}
-			if (targetIdx < 0) return
+			const msgIdx: number = current.messages.indexOf(msg)
 			if (!kernelOk(body) || !Array.isArray(body.data)) return
 			const rows = body.data as ApiBody[]
-			let seen: number = 0
-			let finalText: string = ''
+			/* 【锚点 = 本轮提问文本 · 2026-12-12 实测定案】
+			 * 旧实现按「会话内第 k 条 AI 行」取快照第 k 条 ASSISTANT 行，两个前提都被实测推翻：
+			 *  ① 快照行与轮【不是 1:1】——实测 work-mv9jmo50 4 轮却有 8 条 ASSISTANT 行
+			 *     （问答卡占行），work-mw6lx7wo 4 轮只有 3 条（连续两条 USER）；
+			 *  ② 分段加载后屏幕上只有最新 N 轮，屏幕上的第 k 条根本不是全会话第 k 条。
+			 * rounds=1 后首屏 k=0 → 把【全会话第一条】的正文写进最后一轮（跨轮污染）。
+			 * 改按本轮提问文本定位：实测 4/4 会话 replay 的 user 帧文本与快照 USER 行精确命中。
+			 * 【宁可不补，绝不跨轮污染】同文提问出现多次且无法用「其后轮数」唯一消歧时直接放弃。 */
+			let prompt: string = ''
+			for (let i = msgIdx - 1; i >= 0; i--) {
+				const m: ChatMessage = current.messages[i]
+				if (m.role !== 'user' || m.steer) continue
+				prompt = m.text.trim()
+				break
+			}
+			if (prompt.length === 0) return
+			// 本轮之后还有几轮（屏幕视角）：用于同文提问出现多次时消歧
+			let roundsAfter: number = 0
+			for (let i = msgIdx + 1; i < current.messages.length; i++) {
+				const m: ChatMessage = current.messages[i]
+				if (m.role === 'user' && !m.steer) roundsAfter += 1
+			}
+			// 收集全部候选锚点（连续 USER 行同属一轮，回退到本组首行）
+			const anchors: number[] = []
 			for (let i = 0; i < rows.length; i++) {
-				if (fieldString(rows[i], 'role') === 'USER') continue
-				if (seen === targetIdx) { finalText = fieldString(rows[i], 'content'); break }
-				seen += 1
+				if (fieldString(rows[i], 'role') !== 'USER') continue
+				if (fieldString(rows[i], 'content').trim() !== prompt) continue
+				let start: number = i
+				while (start > 0 && fieldString(rows[start - 1], 'role') === 'USER') start -= 1
+				if (anchors.indexOf(start) < 0) anchors.push(start)
+			}
+			if (anchors.length === 0) return
+			let anchor: number = -1
+			if (anchors.length === 1) {
+				anchor = anchors[0]
+			} else {
+				for (let a = 0; a < anchors.length; a++) {
+					let end: number = anchors[a]
+					while (end + 1 < rows.length && fieldString(rows[end + 1], 'role') === 'USER') end += 1
+					let userRowsAfter: number = 0
+					for (let k = end + 1; k < rows.length; k++) {
+						if (fieldString(rows[k], 'role') === 'USER') userRowsAfter += 1
+					}
+					if (userRowsAfter === roundsAfter) { anchor = anchors[a]; break }
+				}
+				// 多候选且无法唯一消歧：放弃回填（错轮正文比空正文更糟）
+				if (anchor < 0) return
+			}
+			// 本轮最终正文 = 下一个 USER 行之前的【最后一条非空】ASSISTANT
+			let finalText: string = ''
+			for (let i = anchor + 1; i < rows.length; i++) {
+				if (fieldString(rows[i], 'role') === 'USER') break
+				const c: string = fieldString(rows[i], 'content')
+				if (c.length > 0) finalText = c
 			}
 			if (finalText.length === 0) {
 				// 落盘可能略晚于收口帧：单次短延时重试，仍空则放弃（不伪造内容）
@@ -2416,7 +2498,7 @@ function messageFromHistoryRow(row: ApiBody): ChatMessage {
  *  内核全文件两遍扫描，长会话几十轮 = 几十次串行往返，首屏分钟级；期间 running/
  *  onFrame 都没建立，运行中任务的 live 帧全被丢弃。PC 端从来只拉最新
  *  REPLAY_PAGE_ROUNDS 轮、更早轮由 loadMoreMessages 按需翻——移动端对齐：
- *  这里只拉一页立即上屏，更早轮由 loadEarlierRounds 在接流之后逐页前插。
+ *  这里只拉一页立即上屏，更早轮由用户到顶/点「加载更早消息」时按需前插。
  *
  *  返回 { ok, degraded }：ok=本页完整；degraded=帧已渲染但回放链路不完整，
  *  调用方必须保留已重建的 blocks（只加提示/重试），绝不降级 /messages 清空过程。 */
@@ -2429,6 +2511,13 @@ async function rebuildHistory(id: string): Promise<HistoryResult> {
 	earlierEpoch += 1
 	earlierCursors.delete(id)
 	earlierMore.delete(id)
+	earlierFailed.delete(id)
+	earlierExhausted.delete(id)
+	// 【code review P2】在途标记必须一起清：旧请求还在飞时重建会重新置起 hasMore，
+	// 而 earlierLoading 仍含该 id → 入口永久转圈且新点击全被单飞守卫吞掉。
+	earlierLoading.delete(id)
+	earlierLoadTokens.delete(id)
+	earlierTick.value += 1
 	conv.messages = []
 	// 气泡容器全量重建：已登记的插话键同步作废，replay 的 steer_applied 帧
 	// 才能重新还原插话用户气泡（桌面淘汰会话清 steerResolved 同语义）
@@ -2586,6 +2675,11 @@ function retryHistory(id: string): void {
 	earlierEpoch += 1
 	earlierCursors.delete(id)
 	earlierMore.delete(id)
+	earlierFailed.delete(id)
+	earlierExhausted.delete(id)
+	earlierLoading.delete(id)
+	earlierLoadTokens.delete(id)
+	earlierTick.value += 1
 	cancelResumeRetry(id)
 	loadMessages(id)
 }
@@ -2666,15 +2760,11 @@ async function loadMessagesInner(id: string): Promise<void> {
 		// 挂起卡兜底：帧窗口可能已翻过 question 帧（见 probePendingQuestion 注释），
 		// 放在 probeRunning 之后——运行中不可能是挂起态，两者互斥，顺序无副作用
 		await probePendingQuestion(id)
-		// 更早轮后台逐页前插（fire-and-forget：失败保留已展示部分，不影响 live）。
-		// 【延后启动】probeRunning 的补帧是异步链（catchUpFrames），立即翻页会让
-		// 更早轮的 rounds 请求与补帧的 After 分页在同一 WS 链路上排队互抢；
-		// 3s 后启动，运行中任务的最新段先补完，历史前插慢一点无感知。
-		if (earlierMore.has(id)) {
-			setTimeout((): void => {
-				if (earlierMore.has(id) && conversationOf(id) != null) loadEarlierRounds(id)
-			}, 3000)
-		}
+		// 【2026-12-12 用户拍板：按用户消息分段，到顶才加载】更早轮不再自动翻完。
+		// 旧实现 3s 后 fire-and-forget 连环翻页：长会话十几页的 WS 往返 + 解压 +
+		// 影子渲染 + 整段前插全在用户读最新消息时挤占 UI 线程（「加载还是很慢」主因）。
+		// 现在 hasMore 只驱动聊天顶部的到顶加载（earlierHasMore），
+		// 用户上滑到顶 / 首屏没铺满时每次只拉一页（loadEarlierRounds），历史按需补全。
 	} catch (_) {
 		const current: Conversation | null = conversationOf(id)
 		if (current == null) {
@@ -3253,30 +3343,38 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		// 【文本兜底仅限无 id 帧】帧带 clientMessageId 且 ≠ 本端登记 id 时必是他端消息
 		// （桌面/Loop 插话），必须渲染——旧实现只要有登记就把第一条 user 帧当自己的
 		// 回显销账，他端消息被吞 + 本地行被改写（P0）。无 id 的旧内核帧才走文本兜底。
-		if (!historyReplay.has(sessionId) && echoMsgId.length === 0) {
-			const echo: string | undefined = pendingUserEcho.get(sessionId)
-			if (echo != null) {
-				// 【不能要求全文相等】sendMessage 已把本地 user 行插入列表，内核回显的 text
-				// 却可能被改写（附件 [附件:xxx] 前缀 / Loop 的 loopFilePrefix / 插话合成）。
-				// 旧实现用 echo === text 精确比对：一旦前缀存在就判为「不是本端 echo」，
-				// 走下面分支再插一行 → 同一句话出现两条用户气泡。
-				// 本端有待回显登记时，第一条 user 帧必定属于这次发送：把内核最终文本覆盖回
-				// 本地那行（保留在列表中的原位置），然后直接返回，绝不插入第二条。
-				pendingUserEcho.delete(sessionId)
-				for (let i = conv.messages.length - 1; i >= 0; i--) {
-					const row: ChatMessage = conv.messages[i]
-					if (row.role !== 'user') continue
-					if (row.text === echo) {
-						row.text = displayText
-						// 本端附件在乐观行已内联 dataUrl；无图占位（上传失败/旧内核）按帧路径补拉
-						if (row.imageUrls.length === 0 && attachImgPaths.length > 0) {
-							upgradeUserAttachments(realId, rootOf(conv), row, attachImgPaths)
-						}
+		// 【竞态守卫 · codereview 2026-12-14】文本兜底要求 echo 与帧文本【可消歧】：
+		// 他端作答/审批后内核 spawn_resume 续跑（同 runId），旧设备端把续跑 user 帧的
+		// text 改写成本端提问原文 + 不带 clientMessageId 时，本端 submitInteract 的
+		// 登记还挂在 pendingUserEcho（要等本端发送的 echo 帧才销账）→ 续跑帧被当本端
+		// echo 误吞，本地行文本被「作答前原文」覆写，用户看到提问被回滚。
+		// ① 帧带 clientMessageId 且 ≠ 本端登记 id → 必是他端消息，走下方正常插入；
+		// ② 无 id 旧内核帧且文本与登记精确相等 → 才是本端 echo 回显（登记存的就是
+		//    wire 文本，正常必相等），覆盖销账；
+		// ③ 无 id 但文本不等 → 无法证明是本端 echo（他端改写/续跑改写），不吞不改，
+		//    按他端消息正常插入。
+		const echo: string | undefined = pendingUserEcho.get(sessionId)
+		if (!historyReplay.has(sessionId) && echoMsgId.length === 0 && echo != null && echo === displayText) {
+			// 【不能要求全文相等】sendMessage 已把本地 user 行插入列表，内核回显的 text
+			// 却可能被改写（附件 [附件:xxx] 前缀 / Loop 的 loopFilePrefix / 插话合成）。
+			// 旧实现用 echo === text 精确比对：一旦前缀存在就判为「不是本端 echo」，
+			// 走下面分支再插一行 → 同一句话出现两条用户气泡。
+			// 本端有待回显登记时，第一条 user 帧必定属于这次发送：把内核最终文本覆盖回
+			// 本地那行（保留在列表中的原位置），然后直接返回，绝不插入第二条。
+			pendingUserEcho.delete(sessionId)
+			for (let i = conv.messages.length - 1; i >= 0; i--) {
+				const row: ChatMessage = conv.messages[i]
+				if (row.role !== 'user') continue
+				if (row.text === echo) {
+					row.text = displayText
+					// 本端附件在乐观行已内联 dataUrl；无图占位（上传失败/旧内核）按帧路径补拉
+					if (row.imageUrls.length === 0 && attachImgPaths.length > 0) {
+						upgradeUserAttachments(realId, rootOf(conv), row, attachImgPaths)
 					}
-					break
 				}
-				return
+				break
 			}
+			return
 		}
 		// 【远端新轮自接管 · 2026-11-27 用户报障「移动端先进已完成任务、桌面端再发消息，
 		//   移动端不显示运行中消息」帧级防线】live 路径收到 user 帧而本会话不在 running：
@@ -3334,6 +3432,19 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 				conv.updatedAt = Date.now()
 				return
 			}
+			/* 【远端新轮占位 · 2026-12-14 S18 回归修复】实时流 + 不在运行态（上方
+			 * markRunning 之前）且尾条已终态 = 他端在本会话新开了 run：user 行入列后
+			 * 必须立即补 AI 流式占位，否则本轮后续 text/过程帧经 ensureStreamingTail
+			 * 找不到 processing 尾条、全部并回【上一轮已收口消息】——新轮内容写进
+			 * 旧气泡、新轮尾条恒为 done（sim S18 实测形态）。回放路径走下方统一补占位。 */
+			const tailLive: ChatMessage | undefined = conv.messages.length > 0 ? conv.messages[conv.messages.length - 1] : undefined
+			const needPlaceholder: boolean = tailLive == null || tailLive.role !== 'ai'
+				|| tailLive.status !== 'processing'
+			conv.messages.push(userMsg)
+			if (attachImgPaths.length > 0) upgradeUserAttachments(realId, rootOf(conv), userMsg, attachImgPaths)
+			if (needPlaceholder) appendStreamingPlaceholder(conv)
+			conv.updatedAt = Date.now()
+			return
 		}
 		conv.messages.push(userMsg)
 		// 附件缩略图升级（回放/他端消息两条路径的公共落点；本端 echo 已在本地行持有）
@@ -3427,7 +3538,24 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		state.reasonKey = ''
 			return
 		}
-		closeBatch(conv, false)
+		/* 【纯空白正文不是批次边界 · 2026-12-16 用户报障「用 responses 接口，一轮被拆成
+		   『执行工具 6 次 · 思考 1 次 / 5 次 · 思考 1 次 / 2 次 · 思考 1 次 / …』一串碎折叠组」】
+		   真实落盘帧实证：Responses 网关在每个推理回合开头会下发内容恰为空白字符的
+		   output_text.delta（`text` 帧 text=" "，成对出现）。旧实现把【任何】text 帧都当
+		   正文边界调 closeBatch，于是每个空白帧都把运行中批次收口、其后的工具/思考另开
+		   新盖子 —— 一轮里没有任何可见正文，却被切成 N 个折叠组。
+		   判据与桌面 appendBodyContentCore 同口径：**本帧** delta 去掉首尾空白后非空才算
+		   边界；纯空白帧【只】不收口批次（closeBatch），后续过程行继续归入当前批。
+		   逐 token 流式到达时首帧恰为空白、后续帧补上真正文，仍在真正文那一帧正常收口。
+		   【为何按本帧而非累计】累计判定（段 body + pending）有真实隐患：正文段 body 只在
+		   closeTextSegment 时收口，于是「真正文 → 工具开新批 → 空白帧」形态下残留的旧正文
+		   会误判为边界，把刚开的新批次提前收口（碎组换一种方式复活）。本帧判定无此耦合。
+		   【settleThinking 刻意保留】与桌面 case 'text' 的 finishThinkingBlock 同构：
+		   桌面端空白帧照常收敛思考块、只门控 closeBatch。移动端 done 路径【不】补调
+		   settleThinking，若这里一并门控，「思考 → 空白帧 → done」形态的思考块会永远停在
+		   loading 计时态（新回归）。空白 delta 仍照常记入正文段（appendFinalText），
+		   保持 textKey 连续与时序分段口径。 */
+		if (hasVisibleContent(delta)) closeBatch(conv, false)
 		settleThinking(conv)
 		state.reasonKey = ''
 		appendFinalText(conv, msg, state, delta)
@@ -3673,10 +3801,6 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 	}
 
 	if (kind === 'question' || kind === 'hitl') {
-		const msg: ChatMessage | null = ensureStreamingTail(conv)
-		if (msg == null) return
-		msg.thinking = false
-		closeBatch(conv, false)
 		const actionId: string = fieldString(frame, 'actionId')
 		const key: string = 'notice:' + (actionId.length > 0 ? actionId : nextBlockId())
 		const isHitl: boolean = kind === 'hitl'
@@ -3687,6 +3811,27 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		// 才允许刷新题面（重连补帧保留已作答内容的既有语义不变）。
 		const prior: ChatBlock | null = blockOf(conv, key)
 		if (prior != null && prior.interact === 'resolved') return
+		/* 【流式锚定 · 2026-12-14 问答卡错位真因】落点消息解析：
+		 * ① 已有同 actionId 未闭环卡（补帧/重放/多端）→ 幂等回到【卡所在消息】，
+		 *    绝不在裸尾条上新建/重复建卡；
+		 * ② 尾条被挂起 done 收口但还挂着未闭环卡（续跑段补建卡）→ 锚定回尾条，
+		 *    卡落在卡前正文之后，不画进新气泡（用户报障「问答卡在审批卡下面」形态）。
+		 * prior 命中但不在落点消息（理论不可达，防御）：绝不把卡建到别的气泡里。 */
+		let msg: ChatMessage | null = null
+		if (prior != null) {
+			for (let i = conv.messages.length - 1; i >= 0; i--) {
+				if (conv.messages[i].blocks.indexOf(prior) >= 0) { msg = conv.messages[i]; break }
+			}
+		}
+		if (msg == null) {
+			const lastRow: ChatMessage | null = lastAiMessage(conv)
+			if (lastRow != null && streamingAnchorOf(conv, lastRow) === lastRow) msg = lastRow
+		}
+		if (msg == null) msg = ensureStreamingTail(conv)
+		if (msg == null) return
+		if (prior != null && msg.blocks.indexOf(prior) < 0) return
+		msg.thinking = false
+		closeBatch(conv, false)
 		// 【交互卡是批次边界 · 2026-11-28 用户报障「移动端把问答卡前的过程和卡后的
 		// 过程统一折叠，PC 是按顺序折叠」】PC isInteractiveCard：待审批 HITL 卡 /
 		// 问答记录是「等用户拍板」的时序不动点——切断当前运行批次、自身永不进成员、
@@ -3720,6 +3865,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			const command: string = fieldString(frame, 'command')
 			block.interact = 'hitl'
 			block.command = command
+			block.hitlDecision = ''
 			block.questions = []
 			block.answers = []
 			// PC 标题「需要授权：{工具本地化名}」（chat.need_auth + resolveToolPresentation）
@@ -3779,7 +3925,21 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 		// （「已同意」/「已拒绝」原文），帧随后到达时不得再用通用「已处理」覆写它——
 		// 只认「仍是待审批态」的卡，已 resolved 的直接跳过（幂等）。
 		const approvedFlag = frame['approved']
-		const msg: ChatMessage | null = lastAiMessage(conv)
+		let msg: ChatMessage | null = lastAiMessage(conv)
+		/* 【流式锚定 · 2026-12-14】带 actionId 时从【尾条向前】找第一张同 id 待答卡
+		 * 所在消息：卡可能不在裸尾条上（续跑段新建气泡错位），但绝不向更早历史
+		 * 下探——旧快照恢复（actionId 为空）才允许走下方全量释放语义。 */
+		if (msg != null && actionId.length > 0) {
+			let found: ChatMessage | null = null
+			for (let i = conv.messages.length - 1; i >= 0; i--) {
+				const row: ChatMessage = conv.messages[i]
+				const has: boolean = row.blocks.some((item: ChatBlock): boolean =>
+					item.kind === 'notice' && item.actionId === actionId && item.status === 'warn' &&
+					(item.interact === 'hitl' || item.interact === 'question'))
+				if (has) { found = row; break }
+			}
+			if (found != null) msg = found
+		}
 		let hit: boolean = false
 		if (msg != null) {
 			msg.blocks.forEach((item: ChatBlock): void => {
@@ -3793,6 +3953,11 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 					item.label = t('chat.interact.rejectedTool', { name: resolveToolLabel(item.bareTool, '') })
 				}
 				item.status = isRejected ? 'reject' : 'done'
+				// 【2026-12-10 用户报障「审了啥都不知道」】记录审批决策 + 保留命令原文：
+				// 已闭环审批卡靠 hitlDecision 判定身份，UI 才会把 工具名 + 命令原文 一起回显。
+				if (item.interact === 'hitl') {
+					item.hitlDecision = isRejected ? 'rejected' : 'approved'
+				}
 				if (isAnswered && item.interact === 'question') {
 					item.resolvedText = answeredText.length > 0 ? answeredText : t('chat.interact.resolved')
 				} else if (isRejected) {
@@ -4132,11 +4297,38 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
  *  旧实现对所有这类帧都 appendStreamingPlaceholder → 界面多出一条只有身份头、
  *  没有任何内容的空白 AI 气泡（看起来就像「智能体消息没展示」/「消息错乱」）。
  *  非运行态（且不在历史回放中）时，把迟到帧并回最后一条已收口的 AI 消息。 */
+/* ---------------- 挂起锚定消息（2026-12-14 用户报障「问答卡画在审批卡下面」真因修复） ----------------
+ * 真因：ask_user 挂起时内核先广播 question 帧、后广播 done(suspended)（react/mod.rs
+ * 挂起分支：Question/Hitl 都是 Question frame already emitted by the tool → done_suspended）。
+ * 本端作答/他端作答后 spawn_resume 续跑，续跑的首帧经 ensureStreamingTail 到达时，
+ * 尾条早已被挂起收口置成终态 done —— 旧实现两个「并回」分支都不成立（非 processing；
+ * running=true）→ 新建流式占位：续跑段正文/过程全落进【新气泡】，而交互卡与卡前正文
+ * 留在旧气泡。屏幕上就是「正文（旧气泡）→ 审批卡（旧气泡）→ 新气泡续跑段」，
+ * 问答卡按新时序建在续跑气泡里，整体画到了审批卡【下面】。
+ *
+ * 修复口径：运行中且尾条不是 processing，但尾条上挂着【未闭环交互卡】（warn 的
+ * hitl/question）时，流式写入必须锚定回尾条（卡所在气泡）——续跑段并回同一气泡，
+ * 问答卡按真实帧序落在卡前正文之后、审批卡之前/之后的正确位置（与 PC 同气泡分段一致）。
+ * 挂起卡已闭环（resolved）后锚定失效，恢复正常收口语义，不影响普通多轮。 */
+function streamingAnchorOf(conv: Conversation, tail: ChatMessage): ChatMessage {
+	if (tail.status === 'processing') return tail
+	// 迟到帧（非运行态且非回放）：维持「并回上一轮」既有语义
+	if (!running.has(conv.id) && !historyReplay.has(conv.id)) return tail
+	// 尾条挂着未闭环交互卡 = 本轮因挂起被收口、续跑段即将/正在并入
+	for (let i = tail.blocks.length - 1; i >= 0; i--) {
+		const item: ChatBlock = tail.blocks[i]
+		if (item.kind === 'notice' && item.status === 'warn' &&
+			(item.interact === 'hitl' || item.interact === 'question')) return tail
+	}
+	return tail
+}
+
 function ensureStreamingTail(conv: Conversation): ChatMessage | null {
 	const last: ChatMessage | null = lastAiMessage(conv)
 	if (last != null && last.status === 'processing') return last
-	if (last != null && !running.has(conv.id) && !historyReplay.has(conv.id)) {
-		// 迟到帧：并回上一轮，避免凭空多一条空白助手气泡
+	if (last != null && streamingAnchorOf(conv, last) === last) {
+		// 迟到帧：并回上一轮，避免凭空多一条空白助手气泡；
+		// 挂起锚定消息（尾条带未闭环交互卡）同样并回，见 streamingAnchorOf
 		return last
 	}
 	appendStreamingPlaceholder(conv)
@@ -4302,8 +4494,8 @@ async function replayFrom(id: string, afterSeq: number): Promise<boolean> {
  *
  *  【一次只拉一页 · 2026-11-24 重构】本函数只请求 rounds=HISTORY_PAGE_ROUNDS
  *  的最新一页（无 beforeSeq），升序消费后立即返回；hasMore 时把翻页游标
- *  （本页 firstSeq）记入 earlierCursors，更早轮由 loadEarlierRounds 在接流之后
- *  逐页前插。旧实现 for(;;) 全量倒拉阻塞首屏（几十次串行 WS 往返 + 每页全文件
+ *  （本页 firstSeq）记入 earlierCursors，更早轮由 loadEarlierRounds 在用户
+ *  到顶/点击时按页前插。旧实现 for(;;) 全量倒拉阻塞首屏（几十次串行 WS 往返 + 每页全文件
  *  重扫），是「消息加载极度慢 / 运行中任务进去卡住不动」的主因。
  *
  *  【消费顺序】单页内部帧已按 seq 升序（内核 rounds 投影保序），先排序再统一
@@ -4311,29 +4503,69 @@ async function replayFrom(id: string, afterSeq: number): Promise<boolean> {
  *  游标对齐 latestSeq（rounds 全文件扫描的 latest_seq=全文件最大 seq）在消费之后，
  *  供 probeRunning 续流不重复。
  *
- *  【首屏轮数 10→4 · 2026-11-30 弱网/高延迟白屏】首屏响应体是 UTS 侧同步
- *  JSON.parse 的输入，弱网下「传输 + 解析」两段时间都白屏。实测合成长会话
- *  （40 轮，每轮 1 段思考 + 3 次工具 + 正文）：rounds=10 响应 403KB/120 帧，
- *  rounds=4 161KB/48 帧（-60%），剩余轮次由既有 loadEarlierRounds（3s 后）
- *  逐页前插自动补全，历史不丢。PC 端 REPLAY_PAGE_ROUNDS 仍是 10，移动端
- *  按链路特性单独取值。 */
-const HISTORY_PAGE_ROUNDS: number = 4
-/** 后台翻页轮数（更早轮前插 loadEarlierRounds）。与首屏分开取值：首屏要小
- *  （白屏时长），翻页要大（往返次数）。45 轮会话：首屏 4 轮 + 5 页 × 8 轮 =
- *  6 次往返，与旧「10+4 页」持平；若翻页也用 4 轮会翻到 11 页，高延迟链路上
- *  后台补全时长翻倍。内核对 rounds 只要求正整数，页界以 user 帧切轮无分裂。 */
+ *  【首屏轮数 10→4→1 · 2026-12-12 实测定案】首屏响应体是 UTS 侧同步 JSON.parse
+ *  的输入，弱网下「传输 + 解析」两段时间都白屏，所以首屏必须小。
+ *  本轮拿 94 条真实会话（流 3~80MB）直连内核横扫实测：
+ *    rounds=4 & maxBytes=8MB（旧线上参数）→ 10 条会话首屏【丢掉了用户自己最后
+ *      一句提问】、41 条被预算截断，平均响应 1.66MB；
+ *    rounds=1（无截断）→ 0 条丢失、0 条截断，平均响应 0.83MB（更小更快）。
+ *  真因：内核 max_bytes 按【原始行字节】计，而响应体只有它的 1/6~1/8，预算被
+ *  浪费约 8 倍 → 窗口被切得远比预期狠，最新 user 帧先被切掉，用户打开会话第一眼
+ *  看到的是 AI 回答的尾巴。rounds=1 让「最新一轮」成为不可分割的原子单位，
+ *  既符合「按用户消息切分」的语义，又天然保证首屏 = 你的提问 + AI 完整回答。
+ *  更早轮由 loadEarlierRounds 在用户到顶/点击时按页前插，历史不丢。
+ *  【不要改回 4】那会让首屏既更大又可能丢提问；PC 端 REPLAY_PAGE_ROUNDS 仍是 10
+ *  （本地直连无中继帧限制），移动端按链路特性单独取值。 */
+const HISTORY_PAGE_ROUNDS: number = 1
+/** 按需翻页轮数（更早轮前插 loadEarlierRounds，用户到顶/点击触发）。与首屏
+ *  分开取值：首屏要小（白屏时长），单页翻页要大（用户翻同样历史所需的点击/
+ *  往返次数少）。8 轮/页 ≈ 一次上滑一屏多的量。内核对 rounds 只要求正整数，
+ *  页界以 user 帧切轮无分裂——正是「按用户消息分割」的语义。 */
 const EARLIER_PAGE_ROUNDS: number = 8
-/** 单页 replay 响应体字节预算（2026-11-25 移动端「过程与产物暂不可用」真因之二）。
- *  中继协议把整个 replay 响应装进【单个 WS res 帧】，后台设备侧读上限 16MB：
- *  一页 rounds 的合帧投影超限即切断设备连接 → 36s 超时 → 降级纯文本快照丢全过程。
- *  8MB = 硬墙的一半：内核按预算保留窗口尾部、把头部计入 hasMore，本页用现成的
- *  beforeSeq 翻页逐页补回（loadEarlierRounds 同参数），单帧永远碰不到 16MB。 */
-const REPLAY_MAX_BYTES: number = 8 * 1024 * 1024
+/** 单页 replay 响应体字节预算 —— 【安全阀，不是常规切分手段 · 2026-12-12 定案】。
+ *
+ *  中继协议把整个 replay 响应装进【单个 WS res 帧】，Go 中继 gworkMaxFrameSize
+ *  与设备侧读上限都是 16MB：一页超限即切断设备连接 → 36s 超时 → 降级纯文本快照
+ *  丢全过程。所以必须留一道闸。
+ *
+ *  【为什么从 8MB 放宽到 24MB】8MB 是「硬墙的一半」这个直觉推导出来的，但内核
+ *  max_bytes 按【原始行字节】计，而响应体只有它的 1/6~1/8 —— 8MB 预算实际只放出
+ *  约 1MB 响应，预算被浪费约 8 倍。实测 94 条真实会话：8MB 预算下 41 条被截断、
+ *  10 条首屏丢掉用户最后一句提问；24MB 下【0 截断、0 丢失】，最大单页响应
+ *  7.21MB（墙的 45%）。预算的真实职责只剩「兜住 40MB 级巨轮不撞墙」，24MB 足够。
+ *
+ *  【为什么不能彻底不设】实测有一条会话单轮原始响应就 13.42MB；真遇到 40MB 的
+ *  巨轮（一次工具输出几十万行），无预算会直接撞 16MB 墙断连降级，比慢更糟。
+ *  留 24MB：常规会话永远碰不到它（94/94 零截断），极端会话仍能安全切页。 */
+const REPLAY_MAX_BYTES: number = 24 * 1024 * 1024
 /** 更早轮翻页游标（sessionId → 下一页 beforeSeq）与剩余标记 */
 const earlierCursors: Map<string, number> = new Map<string, number>()
 const earlierMore: Set<string> = new Set<string>()
 /** 更早轮翻页在途（单飞：refresh/resumed 不叠加翻页链） */
 const earlierLoading: Set<string> = new Set<string>()
+/** 更早轮状态版本号：Set 非响应式，UI 读 earlierHasMore/earlierIsLoading 必须经它重算 */
+const earlierTick: Ref<number> = ref<number>(0)
+/** 最近一次「拉一页更早轮」失败（sessionId → true）。
+ *  【code review P1 · 2026-12-12】失败必须与「已翻到最早」区分开：早期实现失败后只是
+ *  静默保留游标，用户上滑到顶看到的是「转了一圈又变回原样、什么也没多」，与「已经
+ *  翻到最早了」在视觉上完全无法区分——弱网下用户会反复上滑反复空转。下一次调用
+ *  （到顶）开头即清。
+ *  【2026-12-13 用户拍板 · 无按钮无文字】聊天页已不再展示任何失败文案，标记本身保留：
+ *  它仍是「这一页没进历史」的账（回归锁依赖它），且失败时不得收口头部
+ *  （sealEarlierHead）这条语义不因无文案而改变。 */
+const earlierFailed: Set<string> = new Set<string>()
+/** 已翻到会话最早的轮（hasMore 转 false 之后置位）。
+ *  入口 item 靠它在翻尽后继续留在列表首项（不 v-if 摘除，避免 scroll-anchoring 失去
+ *  锚点导致画面上窜）——见 earlierIsExhausted。 */
+const earlierExhausted: Set<string> = new Set<string>()
+/** 更早轮翻页在途的【令牌】（sessionId → 本次调用的序号）。
+ *  【code review P2 · 单飞防串代】旧实现 finally 无条件 earlierLoading.delete(id)：
+ *  resetForDeviceChange 清空在途标记后，若同 id 在新设备上又发起一次翻页，
+ *  旧请求 settle 时会把【新请求】的标记删掉 → UI 提前结束转圈、第三次点击可再发
+ *  一次请求 → 两个 prependRoundsPage 并发前插同一会话头部（无版本校验），顺序错乱。
+ *  现在 add 时发令牌，finally 只在令牌仍是自己时删除。 */
+const earlierLoadTokens: Map<string, number> = new Map<string, number>()
+let earlierLoadSeq: number = 0
 /** rebuildHistory 末页的设备端运行态（true 时尾条保持 processing 交 probeRunning）。
  *  按会话记（Map）：多会话并发加载时全局单值会互相踩（A 的运行态被 B 覆盖）。 */
 const lastPageRunning: Map<string, boolean> = new Map<string, boolean>()
@@ -4349,6 +4581,9 @@ async function replayRoundsPage(id: string): Promise<boolean> {
 	replayBuffers.set(id, [])
 	earlierCursors.delete(id)
 	earlierMore.delete(id)
+	earlierFailed.delete(id)
+	earlierExhausted.delete(id)
+	earlierTick.value += 1
 	lastPageRunning.delete(id)
 	lastPageEmptyWithFrames.delete(id)
 	// 【缓冲溢出丢帧不算加载成功】2 万帧护栏 shift 掉的是本页最旧帧，而收尾游标
@@ -4402,12 +4637,20 @@ async function replayRoundsPage(id: string): Promise<boolean> {
 		if (!dropped && latest > cursor.lastSeq) cursor.lastSeq = latest
 		if (data.hasMore === true) {
 			// 还有更早的轮：游标=本页最早帧 seq，下页只取 < 它的轮。
-			// 零进展护栏：firstSeq 无效（病态流）时不再排翻页，保留已展示部分。
+			// 【code review P1】游标取「本页真实最小 seq」而非 data.firstSeq：
+			// 合帧帧的 eventSeq 是该 run 的 max_seq（内核 DeltaRun::flush
+			// session/mod.rs:1465-1467），页首恰为合帧帧时（maxBytes 截断把窗口
+			// 头部切在 run 中间 / 无头流走全窗兜底）直接用 firstSeq 会让下一页
+			// 把同一段正文重发一遍。合帧帧自带 seqs 数组，取 seqs[0]。
+			// 零进展护栏：游标无效（病态流）时不再排翻页，保留已展示部分。
 			const firstRaw = data.firstSeq
 			const first: number = typeof firstRaw === 'number' ? firstRaw as number : 0
-			if (first > 0) {
-				earlierCursors.set(id, first)
+			const realFirst: number = Array.isArray(events) ? earliestSeqOf(events as LinkFrame[]) : 0
+			const cursorSeq: number = realFirst > 0 ? realFirst : first
+			if (cursorSeq > 0) {
+				earlierCursors.set(id, cursorSeq)
 				earlierMore.add(id)
+				earlierTick.value += 1
 			}
 		}
 		return !dropped
@@ -4418,7 +4661,16 @@ async function replayRoundsPage(id: string): Promise<boolean> {
 	}
 }
 
-/** 更早轮逐页前插（PC loadMoreMessages 同构，自动翻完）。
+/** 更早轮按需加载一页（用户驱动，PC loadMoreMessages 同构）。
+ *
+ *  【2026-12-12 用户拍板：按用户消息分段，到顶才加载 · 取消自动翻完】
+ *  旧实现 for(;;) 在首屏 3s 后把全部更早轮【后台自动翻完】：长会话每页一次
+ *  WS 中转 RTT + 解压 + 影子渲染 + 整段前插，几十轮 = 十几页连环请求/渲染风暴，
+ *  期间 UI 线程被占满——用户读最新消息时全程卡顿（本轮报障「消息加载还是很慢」
+ *  的主因；实测内核单页 36ms、手机侧解压 45ms，瓶颈不在单页而在自动翻完的总量）。
+ *  现在每次调用只拉【一页 EARLIER_PAGE_ROUNDS 轮】（内核按 user 帧切轮，页界
+ *  无同轮分裂），由 UI 在用户上滑到顶 / 首屏没铺满视口时触发；hasMore 时
+ *  保留游标等下一次触发，翻尽（或零进展护栏命中）才收口头部占位。
  *
  *  【为什么不能直接 consumeFrame】更早页的帧 seq 全部小于已展示历史的游标，
  *  单调去重游标会整页吞掉（P0 纪律不变）。也不能 unshift 到 conv.messages 后
@@ -4432,42 +4684,128 @@ async function loadEarlierRounds(id: string): Promise<void> {
 	if (earlierLoading.has(id)) return
 	if (!earlierMore.has(id)) return
 	earlierLoading.add(id)
+	earlierLoadSeq += 1
+	const token: number = earlierLoadSeq
+	earlierLoadTokens.set(id, token)
+	// 上一次的失败态随本次调用清掉：用户既然又点了一次，就该看到「在加载」而不是
+	// 还挂着上一次的失败文案（否则成功重试后文案会停在失败态直到下次 bump）。
+	earlierFailed.delete(id)
+	earlierTick.value += 1
 	const epoch: number = earlierEpoch
 	try {
-		for (;;) {
-			if (epoch !== earlierEpoch) return
-			const conv: Conversation | null = conversationOf(id)
-			if (conv == null) return
-			const beforeSeq: number | undefined = earlierCursors.get(id)
-			if (beforeSeq == null || beforeSeq <= 0) return
-			const q: string = 'sessionId=' + encodeURIComponent(id) + '&rounds=' + EARLIER_PAGE_ROUNDS.toString() + '&beforeSeq=' + beforeSeq.toString() + '&maxBytes=' + REPLAY_MAX_BYTES.toString()
-			const body: ApiBody = await request('GET', '/web/chat/replay', q, '', rootOf(conv))
-			if (epoch !== earlierEpoch) return
-			if (!kernelOk(body)) return
-			const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
-			const events = data.events
-			const frames: LinkFrame[] = Array.isArray(events) ? (events as LinkFrame[]) : []
-			if (frames.length > 0) prependRoundsPage(id, frames, epoch)
-			if (data.hasMore !== true) {
-				earlierMore.delete(id)
-				earlierCursors.delete(id)
-				sealEarlierHead(id, epoch)
-				return
-			}
-			const firstRaw = data.firstSeq
-			const first: number = typeof firstRaw === 'number' ? firstRaw as number : 0
-			// 零进展护栏：hasMore=true 但 firstSeq 推不动（病态流）时退出，不能死循环。
-			// 中途退出也收口头部占位：翻页链不会再续，processing 头会永久转圈。
-			if (first <= 0) { sealEarlierHead(id, epoch); return }
-			if (first >= beforeSeq) { sealEarlierHead(id, epoch); return }
-			earlierCursors.set(id, first)
+		if (epoch !== earlierEpoch) return
+		const conv: Conversation | null = conversationOf(id)
+		if (conv == null) return
+		const beforeSeq: number | undefined = earlierCursors.get(id)
+		if (beforeSeq == null || beforeSeq <= 0) return
+		const q: string = 'sessionId=' + encodeURIComponent(id) + '&rounds=' + EARLIER_PAGE_ROUNDS.toString() + '&beforeSeq=' + beforeSeq.toString() + '&maxBytes=' + REPLAY_MAX_BYTES.toString()
+		const body: ApiBody = await request('GET', '/web/chat/replay', q, '', rootOf(conv))
+		if (epoch !== earlierEpoch) return
+		if (!kernelOk(body)) {
+			// 【code review P1 · 失败不得收口头部】sealEarlierHead 会把头部仍是
+			// processing 的 AI 占位就地改成 done——那是「翻尽/翻页链终结」的语义。
+			// 单页请求失败（超时/502/弱网）时翻页链并没有终结，用户还会再点，
+			// 把头部占位提前定死会让【正在运行】的会话头部少一段过程。
+			// 失败只保留已展示部分与游标，并置失败标记让入口换成可重试文案。
+			earlierFailed.add(id)
+			return
 		}
+		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
+		const events = data.events
+		const frames: LinkFrame[] = Array.isArray(events) ? (events as LinkFrame[]) : []
+		// 【code review P1 · 前插失败不得推进游标】prependRoundsPage 有三条静默返回
+		// （会话没了 / 段为空 / 代次过期），旧实现无条件推进游标，那一页 8 轮会
+		// 永久缺失且入口还显示「有更多」。只有真的前插成功（或本页确实无帧）才推进。
+		const prepended: boolean = frames.length === 0 ? true : prependRoundsPage(id, frames, epoch)
+		if (!prepended) {
+			earlierFailed.add(id)
+			return
+		}
+		if (data.hasMore !== true) {
+			earlierMore.delete(id)
+			earlierCursors.delete(id)
+			earlierExhausted.add(id)
+			earlierTick.value += 1
+			sealEarlierHead(id, epoch)
+			return
+		}
+		// 【code review P1 · 游标不能直接用 data.firstSeq】内核合帧投影会把一个
+		// delta run 的 eventSeq 改写成该 run 的【最大】seq（session/mod.rs:1465-1467），
+		// 而 firstSeq = bounds_of(events).0 = 页首事件的 eventSeq。页首恰好是合帧帧时
+		// （maxBytes 截断把窗口头部切在 run 中间 / 无头流走全窗兜底），firstSeq 就是
+		// run 的 max_seq，下一页 beforeSeq=max_seq 会把该 run 的成员行（seq 都 < max_seq）
+		// 重新返回一遍 → 同一段正文在历史头部出现两次（影子前插跨页无去重）。
+		// 改用「本页首帧的真实最小 seq」：合帧帧自带 seqs 数组，取 seqs[0]。
+		const first: number = earliestSeqOf(frames)
+		// 零进展护栏：hasMore=true 但游标推不动（病态流）时收口，不能死循环。
+		// 中途收口也终结翻页链：earlierMore 清掉、exhausted 置位（入口 item 留在原位）。
+		if (first <= 0) { earlierMore.delete(id); earlierCursors.delete(id); earlierExhausted.add(id); earlierTick.value += 1; sealEarlierHead(id, epoch); return }
+		if (first >= beforeSeq) { earlierMore.delete(id); earlierCursors.delete(id); earlierExhausted.add(id); earlierTick.value += 1; sealEarlierHead(id, epoch); return }
+		earlierCursors.set(id, first)
+		// 还有更早轮：游标已推进，等下一次到顶/补页再拉一页
 	} catch (_) {
-		// 翻页失败保留已展示部分：更早轮缺失不影响正文与 live 流
-		sealEarlierHead(id, epoch)
+		// 翻页失败保留已展示部分与游标：更早轮缺失不影响正文与 live 流。
+		// 同 !kernelOk 分支：失败不是「翻尽」，不得收口头部 processing 占位。
+		earlierFailed.add(id)
 	} finally {
-		earlierLoading.delete(id)
+		// 【单飞防串代】只在令牌仍是自己时才删在途标记：设备切换清空后同 id 发起
+		// 的新请求持有新令牌，旧请求 settle 时不得把新请求的标记误删。
+		if (earlierLoadTokens.get(id) === token) {
+			earlierLoadTokens.delete(id)
+			earlierLoading.delete(id)
+		}
+		earlierTick.value += 1
 	}
+}
+
+/** 一页帧里【真实的】最小 seq（下一页 beforeSeq）。
+ *  合帧帧的 eventSeq 是该 run 的 max_seq（内核 DeltaRun::flush），直接当游标会让
+ *  下一页把这个 run 的成员行重新返回一遍；合帧帧自带 seqs 数组，取 seqs[0] 才是
+ *  这个 run 的真实起点。非合帧帧没有 seqs，退回 eventSeq。 */
+function earliestSeqOf(frames: LinkFrame[]): number {
+	let min: number = 0
+	for (let i = 0; i < frames.length; i++) {
+		const f = frames[i]
+		const seqsRaw = (f as ApiBody)['seqs']
+		let s: number = 0
+		if (Array.isArray(seqsRaw) && (seqsRaw as unknown[]).length > 0) {
+			const head = (seqsRaw as unknown[])[0]
+			s = typeof head === 'number' ? head as number : 0
+		}
+		if (s <= 0) s = typeof f.eventSeq === 'number' ? f.eventSeq as number : 0
+		if (s > 0 && (min === 0 || s < min)) min = s
+	}
+	return min
+}
+
+/** 当前会话是否还有更早的历史轮没拉（到顶自动加载的闸门；翻尽后转 false 不再发请求）。
+ *  Set 非响应式：读它必须经 earlierTick（historyTick 同款），增删处都要 bump。 */
+function earlierHasMore(id: string): boolean {
+	earlierTick.value
+	return earlierMore.has(id)
+}
+
+/** 当前会话是否正在拉一页更早历史（顶部转圈的唯一驱动；单飞，连点不重入） */
+function earlierIsLoading(id: string): boolean {
+	earlierTick.value
+	return earlierLoading.has(id)
+}
+
+/** 最近一次「拉一页更早历史」是否失败。
+ *  失败与「已翻到最早」必须可区分，否则弱网下用户会反复上滑反复空转。
+ *  【2026-12-13】聊天页已无失败文案，此标记现仅供回归锁与调试使用。 */
+function earlierIsFailed(id: string): boolean {
+	earlierTick.value
+	return earlierFailed.has(id)
+}
+
+/** 是否已翻到会话最早的轮（翻尽后置位，直到重建/切设备/删除）。
+ *  【code review P1】翻尽瞬间 hasMore 转 false，若入口 item 随之 v-if 消失，
+ *  列表首项被摘掉、scroll-anchoring 失去锚点，用户刚读完的那一屏会往上窜一截。
+ *  用这个标记把 item 留在原位（不再换文案——2026-12-13 起无任何提示文字）。 */
+function earlierIsExhausted(id: string): boolean {
+	earlierTick.value
+	return earlierExhausted.has(id)
 }
 
 /** 更早轮翻页代号：rebuildHistory / 设备切换自增，迟到页/迟到收口立即失效 */
@@ -4484,11 +4822,15 @@ let earlierEpoch: number = 0
  *  【页界无同轮分裂】内核 rounds 以 user 帧为轮起点：每页头部必是 user 行
  *  （首帧无 user 的病态流除外），页尾 AI 轮与更早页之间隔着 user 边界。
  *  影子段渲染完把全部 processing AI 行就地收口（历史无真实耗时，meta 留空
- *  不伪造「已完成 Ns」），绝不把转圈占位前插进历史。 */
-function prependRoundsPage(id: string, frames: LinkFrame[], epoch: number): void {
+ *  不伪造「已完成 Ns」），绝不把转圈占位前插进历史。
+ *
+ *  【返回值 · code review P1】返回是否真的前插成功。调用方据此决定是否推进翻页
+ *  游标：会话已删 / 段为空 / 代次过期这三条静默返回都意味着「这一页没进历史」，
+ *  无条件推进游标会让那一页 8 轮永久缺失。 */
+function prependRoundsPage(id: string, frames: LinkFrame[], epoch: number): boolean {
 	const realConv: Conversation | null = conversationOf(id)
-	if (realConv == null) return
-	const shadowId: string = id + '#earlier'
+	if (realConv == null) return false
+	const shadowId: string = id + EARLIER_SHADOW_SUFFIX
 	const shadow: Conversation = {
 		id: shadowId,
 		title: '',
@@ -4526,7 +4868,7 @@ function prependRoundsPage(id: string, frames: LinkFrame[], epoch: number): void
 		clearSteerResolved(shadowId)
 		conversations.value = conversations.value.filter((item: Conversation): boolean => item.id !== shadowId)
 	}
-	if (segment.length === 0) return
+	if (segment.length === 0) return false
 	// 段内 processing 占位统一收口：done(suspended) 等回放期不收口的尾条
 	// 若原样前插，历史头部会挂一条永久「思考中」。
 	// 【盖子必须同收 · 2026-11-27 孤儿盖子修复】只置 msg.status 不收批次盖子，
@@ -4545,16 +4887,34 @@ function prependRoundsPage(id: string, frames: LinkFrame[], epoch: number): void
 	// 空占位（无正文无块）不前插：历史里夹空白气泡即「消息错乱」观感
 	segment = segment.filter((msg: ChatMessage): boolean =>
 		!(msg.role === 'ai' && msg.status === 'processing' && msg.text.length === 0 && msg.blocks.length === 0))
-	if (segment.length === 0) return
+	if (segment.length === 0) return false
 	const current: Conversation | null = conversationOf(id)
-	if (current == null || epoch !== earlierEpoch) return
+	if (current == null || epoch !== earlierEpoch) return false
 	current.messages = segment.concat(current.messages)
+	// 【页尾轮必须补正文 · 2026-12-12 S15 实锤缺陷】页尾那一轮后面没有 user 帧，
+	// 触发不了 finishProcessingTail，走的是上面「就地收口」路径——而那条路径从不调
+	// fillMissingFinalText。病态流（真机丢 text 帧 / 流被截断）下这一轮的正文就永久空白。
+	// rounds=4 时首屏一次渲染多轮、末轮由 finishProcessingTail 收口所以不暴露；
+	// rounds=1 后首屏只有末轮、所有历史轮都走这条路径，缺陷全面暴露。
+	// 必须在 concat【之后】补：此时 msg 已并入真实会话，indexOf 才能定位到它前面的
+	// user 行（回填按「本轮提问文本」锚定快照，缺提问文本就无法定位）。
+	for (let i = 0; i < segment.length; i++) {
+		const msg: ChatMessage = segment[i]
+		if (msg.role !== 'ai' || msg.text.length > 0) continue
+		fillMissingFinalText(id, msg)
+	}
+	return true
 }
 
 /** 更早轮翻尽/中止的兜底收口：头部若仍是 processing AI 占位（病态流首帧无
- *  user），就地收口，不留永久转圈。只认最新翻页代。 */
+ *  user），就地收口，不留永久转圈。只认最新翻页代。
+ *  【code review P1 · 运行态守卫】绝不收口【仍在运行】会话的头部：无头流（窗口内
+ *  无 user 帧）走 After 兜底并手铺占位时，conv.messages[0] 本身就是当前 live 尾条，
+ *  把它置 done + 收盖子会让后续 live 帧落到已终态消息上（运行中任务突然不更新）。
+ *  本函数只在「翻尽」语义下调用，失败路径已不再调用它。 */
 function sealEarlierHead(id: string, epoch: number): void {
 	if (epoch !== earlierEpoch) return
+	if (running.has(id) || isAttached(id)) return
 	const conv: Conversation | null = conversationOf(id)
 	if (conv == null || conv.messages.length === 0) return
 	const head: ChatMessage = conv.messages[0]
@@ -4578,12 +4938,35 @@ const resumeRetryCounts: Map<string, number> = new Map<string, number>()
 function cancelResumeRetry(id: string): void {
 	// 看门狗与重试同生命周期：所有终态/删除/设备切换都经本函数撤单
 	cancelRunWatchdog(id)
+	clearResumeRetryOnly(id)
+}
+
+/**
+ * 只撤「补帧退避重试」，**绝不动运行看门狗**。
+ *
+ * 【2026-12-11 用户报障「不切后台、跑久了运行中信息也不再加载，只有顶部计时在跳」真因】
+ * 旧实现只有 cancelResumeRetry 一个出口，而它在撤重试的同时把【运行看门狗】一起撤了。
+ * 于是任何一次「补帧成功」都会把仍在运行的会话的 15s 兜底对账永久摘掉：
+ *   onLinkResumed / 列表刷新（refreshConversations 收尾）/ 回前台 都会调 resumeRunning，
+ *   只要那一次 catchUpFrames 拉全（绝大多数情况），看门狗就没了，且没有任何路径重武装它。
+ * 之后 live 帧一旦漏收（gate 订阅断过、桌面旧版不建订阅、弱网丢帧），就再没有任何机制
+ * 去发现「设备端已经又产出新帧 / 已经结束」——用户看到的就是消息不再加载、计时照跳。
+ *
+ * 补帧成功 ≠ 会话终态：只要会话仍在 running，看门狗就必须继续武装。
+ */
+function clearResumeRetryOnly(id: string): void {
 	const timer: number | undefined = resumeRetryTimers.get(id)
 	if (timer != null) {
 		clearTimeout(timer)
 		resumeRetryTimers.delete(id)
 	}
 	resumeRetryCounts.delete(id)
+}
+
+/** 补帧成功后的收尾：清退避计数；会话仍在跑就【必须】保证看门狗在位。 */
+function afterCatchUpOk(id: string): void {
+	clearResumeRetryOnly(id)
+	if (running.has(id) && conversationOf(id) != null) armRunWatchdog(id)
 }
 
 function scheduleResumeRetry(id: string): void {
@@ -4602,8 +4985,10 @@ function scheduleResumeRetry(id: string): void {
 			return
 		}
 		catchUpFrames(id).then((ok: boolean): void => {
+			// 【补帧成功 ≠ 会话终态】必须走 afterCatchUpOk：只清退避计数并保证
+			// 看门狗在位，绝不能顺手把仍在运行会话的看门狗一起撤掉。
 			if (ok) {
-				resumeRetryCounts.delete(id)
+				afterCatchUpOk(id)
 				return
 			}
 			if (running.has(id)) scheduleResumeRetry(id)
@@ -4620,7 +5005,10 @@ function resumeRunning(): void {
 		if (!loaded.has(id)) return
 		catchUpFrames(id).then((ok: boolean): void => {
 			if (!ok && running.has(id)) scheduleResumeRetry(id)
-			if (ok) cancelResumeRetry(id)
+			// 【补帧成功不得撤看门狗】旧实现这里调 cancelResumeRetry，把仍在运行的
+			// 会话的 15s 兜底对账一起摘掉且永不重武装 —— 这正是「不切后台、跑久了
+			// 运行中信息也不再加载，只有顶部计时在跳」的真因（见 clearResumeRetryOnly）。
+			if (ok) afterCatchUpOk(id)
 		})
 	})
 }
@@ -5230,7 +5618,13 @@ function approveHitl(id: string, actionId: string, approved: boolean): void {
 	if (actionId.length > 0) payload['actionId'] = actionId
 	// 不等帧（内核现在也广播 hitl_released，但帧可能晚于 HTTP 响应），成功后由 submitInteract 回调闭环
 	submitInteract(id, block, payload, (): void => {
+		// 【2026-12-10 用户报障「审了啥都不知道」】本端提交成功即写决策（他端作答走帧分支），
+		// 否则已闭环卡只回显一行「已同意执行」，命令原文/工具名全丢。
+		block.hitlDecision = approved ? 'approved' : 'rejected'
 		resolveInteract(id, block, t(approved ? 'chat.interact.approved' : 'chat.interact.rejected'))
+		// resolveInteract 一律置 done（问答/审批共用入口）；拒绝必须置回 reject，
+		// 否则闭环卡与「已同意」在视觉上无法区分（红点/文案全靠它）。
+		block.status = approved ? 'done' : 'reject'
 	})
 }
 
@@ -5380,6 +5774,11 @@ function removeConversation(id: string): void {
 	earlierEpoch += 1
 	earlierCursors.delete(id)
 	earlierMore.delete(id)
+	earlierFailed.delete(id)
+	earlierExhausted.delete(id)
+	earlierLoading.delete(id)
+	earlierLoadTokens.delete(id)
+	earlierTick.value += 1
 	catchingUp.delete(id)
 	cursors.delete(id)
 	loaded.delete(id)
@@ -5441,6 +5840,12 @@ function resetForDeviceChange(): void {
 	earlierCursors.clear()
 	earlierMore.clear()
 	earlierLoading.clear()
+	earlierFailed.clear()
+	earlierExhausted.clear()
+	// 令牌必须一起清：否则同 id 在新设备上重发翻页时，旧请求 settle 会因为
+	// 「令牌仍是自己」而把新请求的在途标记删掉（单飞防串代失效）。
+	earlierLoadTokens.clear()
+	earlierTick.value += 1
 	catchingUp.clear()
 	cursors.clear()
 	loaded.clear()
@@ -5519,6 +5924,29 @@ function ensureWatchers(): void {
 		// 必须整体重拉一次——否则侧栏停留在断线前的快照。
 		refreshConversations()
 	})
+	// 【回前台主动复验 · 2026-12-11 用户报障「有运行中任务时 App 切后台再切回来，
+	// 运行中信息不再加载，只有顶部执行时间在持续活动」】
+	// 切后台期间系统会冻结 JS 定时器：链路心跳 / 活性看门狗 / 运行看门狗 / 空闲对账
+	// 探针一起停摆，socket 在这期间死掉也不会有任何回调。于是回到前台时：
+	//  - 链路层往往处于「状态 ready、实际已死」，没有任何东西会去戳破它；
+	//  - 会话层的补帧又只挂在「链路 resumed 事件」上 —— 事件不来就永远不补帧；
+	//  - 被冻结的看门狗/探针定时器回来后未必还在（系统会丢弃/合并），没人重新武装。
+	// 用户看到的就是：运行中的消息不再加载，而顶部批次计时靠本地 setInterval 照跳。
+	// 这里在回前台这一刻主动做三件事：① 复验/重建链路（reviveLink）
+	// ② 对进行中的会话补帧（resumeRunning）③ 重新武装看门狗与空闲探针。
+	// 【不重发任何写请求】reviveLink 只处理连接；补帧全部是幂等 GET。
+	onAppForeground((): void => {
+		reviveLink()
+		resumeRunning()
+		running.forEach((id: string): void => {
+			if (loaded.has(id)) armRunWatchdog(id)
+		})
+		armIdleProbe()
+		// 后台期间若正好挂起（question 帧在那段时间广播，本端没收到）：
+		// 重探一次权威挂起态，与 onLinkResumed 同口径。
+		const active: string = activeConvId.value
+		if (active.length > 0) probePendingQuestion(active)
+	})
 	// 内核「会话列表已变更」提示（契约 §3.5）：电脑新建/改名/删除任务、项目注册表
 	// 变化都会触发。旧实现没有任何主动刷新：列表只在登录/切设备/重连时拉，用户在
 	// 电脑上新建任务后手机侧栏永远停在旧快照，直到手动重启 App。
@@ -5587,6 +6015,11 @@ export function useConversations(): Conversations {
 		listLoading,
 		listError,
 		listSettled,
-		historyLoading: historyLoadingOf
+		historyLoading: historyLoadingOf,
+		earlierHasMore,
+		earlierIsLoading,
+		earlierIsFailed,
+		earlierIsExhausted,
+		loadEarlier: (id: string): void => { loadEarlierRounds(id) }
 	}
 }
