@@ -21,7 +21,10 @@ const (
 	GworkReqTimeout = 35 * time.Second
 	// GworkCloseDeviceOffline is the WS close code sent to mobile connections
 	// when their device goes away (protocol §3.3).
-	GworkCloseDeviceOffline = 4001
+	GworkCloseDeviceOffline  = 4001
+	gworkMaxMobilesPerDevice = 32
+	gworkMaxMobilesPerUser   = 128
+	gworkMaxRTCPerMinute     = 120
 )
 
 // GworkLinkConn is one live websocket (device or mobile). The controller's
@@ -98,20 +101,34 @@ type gworkPendingReq struct {
 	timer  *time.Timer
 }
 
+type gworkRTCRate struct {
+	window time.Time
+	count  int
+}
+
+type gworkRTCSessionState struct {
+	updatedAt time.Time
+	answered  bool
+}
+
 type GworkHub struct {
-	mu      sync.Mutex
-	devices map[int]map[string]*GworkLinkConn            // userId -> deviceId -> device conn
-	mobiles map[int]map[string]map[string]*GworkLinkConn // userId -> deviceId -> mobileId -> conn
-	pending map[int]map[string]map[string]*gworkPendingReq
+	mu          sync.Mutex
+	devices     map[int]map[string]*GworkLinkConn            // userId -> deviceId -> device conn
+	mobiles     map[int]map[string]map[string]*GworkLinkConn // userId -> deviceId -> mobileId -> conn
+	pending     map[int]map[string]map[string]*gworkPendingReq
+	rtcRates    map[*GworkLinkConn]gworkRTCRate
+	rtcSessions map[*GworkLinkConn]map[string]gworkRTCSessionState
 }
 
 var DefaultGworkHub = NewGworkHub()
 
 func NewGworkHub() *GworkHub {
 	return &GworkHub{
-		devices: map[int]map[string]*GworkLinkConn{},
-		mobiles: map[int]map[string]map[string]*GworkLinkConn{},
-		pending: map[int]map[string]map[string]*gworkPendingReq{},
+		devices:     map[int]map[string]*GworkLinkConn{},
+		mobiles:     map[int]map[string]map[string]*GworkLinkConn{},
+		pending:     map[int]map[string]map[string]*gworkPendingReq{},
+		rtcRates:    map[*GworkLinkConn]gworkRTCRate{},
+		rtcSessions: map[*GworkLinkConn]map[string]gworkRTCSessionState{},
 	}
 }
 
@@ -126,9 +143,24 @@ func (hub *GworkHub) RegisterDevice(userId int, deviceId string, conn *GworkLink
 	}
 	old := byDevice[deviceId]
 	byDevice[deviceId] = conn
+	oldMobiles := make([]*GworkLinkConn, 0, len(hub.mobiles[userId][deviceId]))
+	if old != nil {
+		for _, mobile := range hub.mobiles[userId][deviceId] {
+			oldMobiles = append(oldMobiles, mobile)
+		}
+	}
 	hub.mu.Unlock()
 	if old != nil {
 		old.Close(4000, "replaced by a new connection")
+		hub.mu.Lock()
+		for _, mobile := range oldMobiles {
+			delete(hub.rtcRates, mobile)
+			delete(hub.rtcSessions, mobile)
+		}
+		hub.mu.Unlock()
+		for _, mobile := range oldMobiles {
+			mobile.Close(GworkCloseDeviceOffline, "device connection replaced")
+		}
 	}
 }
 
@@ -155,6 +187,10 @@ func (hub *GworkHub) UnregisterDevice(userId int, deviceId string, conn *GworkLi
 	delete(hub.pending[userId], deviceId)
 	if len(hub.pending[userId]) == 0 {
 		delete(hub.pending, userId)
+	}
+	for _, mobile := range mobiles {
+		delete(hub.rtcRates, mobile)
+		delete(hub.rtcSessions, mobile)
 	}
 	hub.mu.Unlock()
 
@@ -207,17 +243,35 @@ func (hub *GworkHub) RegisterMobile(userId int, deviceId, mobileId string, conn 
 		byMobile = map[string]*GworkLinkConn{}
 		byDevice[deviceId] = byMobile
 	}
+	if byMobile[mobileId] != nil || len(byMobile) >= gworkMaxMobilesPerDevice || hub.mobileCountLocked(userId) >= gworkMaxMobilesPerUser {
+		return false
+	}
 	byMobile[mobileId] = conn
 	return true
 }
 
+func (hub *GworkHub) mobileCountLocked(userId int) int {
+	count := 0
+	for _, byMobile := range hub.mobiles[userId] {
+		count += len(byMobile)
+	}
+	return count
+}
+
 func (hub *GworkHub) UnregisterMobile(userId int, deviceId, mobileId string, conn *GworkLinkConn) {
+	// Emit RTC close signals while the mobile and its sessions are still
+	// registered. Keeping this in the hub cleanup operation makes defer/LIFO
+	// ordering at the websocket call site unable to silently skip the notices.
+	hub.CloseRTCForMobile(userId, deviceId, mobileId, conn)
+
 	hub.mu.Lock()
 	if hub.mobiles[userId][deviceId][mobileId] != conn {
 		hub.mu.Unlock()
 		return
 	}
 	delete(hub.mobiles[userId][deviceId], mobileId)
+	delete(hub.rtcRates, conn)
+	delete(hub.rtcSessions, conn)
 	if len(hub.mobiles[userId][deviceId]) == 0 {
 		delete(hub.mobiles[userId], deviceId)
 	}
@@ -326,6 +380,129 @@ func (hub *GworkHub) BroadcastFrame(userId int, deviceId string, envelope []byte
 	}
 }
 
+// RouteGworkRTCFromMobile enforces the negotiated peer/session namespace and
+// allows only offer/candidate/close from a mobile. The link ID is looked up
+// from the hub registry, never supplied by the mobile.
+func (hub *GworkHub) RouteGworkRTCFromMobile(userId int, deviceId, mobileId string, mobile *GworkLinkConn, sessionId, kind string, envelope []byte, now time.Time) error {
+	hub.mu.Lock()
+	if hub.devices[userId][deviceId] == nil || hub.mobiles[userId][deviceId][mobileId] != mobile {
+		hub.mu.Unlock()
+		return ErrGworkRTCInvalidSession
+	}
+	if !hub.allowRTCMessageLocked(mobile, now) {
+		hub.mu.Unlock()
+		return ErrGworkRTCRateLimited
+	}
+	sessions := hub.rtcSessions[mobile]
+	if sessions == nil {
+		sessions = map[string]gworkRTCSessionState{}
+		hub.rtcSessions[mobile] = sessions
+	}
+	for id, state := range sessions {
+		if now.Sub(state.updatedAt) > gworkRTCSessionTTL {
+			delete(sessions, id)
+		}
+	}
+	state, exists := sessions[sessionId]
+	if kind == "offer" {
+		if exists || len(sessions) >= gworkRTCMaxSessions {
+			hub.mu.Unlock()
+			return ErrGworkRTCInvalidSession
+		}
+		state = gworkRTCSessionState{}
+	} else if !exists {
+		hub.mu.Unlock()
+		return ErrGworkRTCInvalidSession
+	}
+	device := hub.devices[userId][deviceId]
+	if !device.Send(envelope) {
+		hub.mu.Unlock()
+		return ErrGworkRTCInvalidSession
+	}
+	if kind == "close" {
+		delete(sessions, sessionId)
+	} else {
+		state.updatedAt = now
+		sessions[sessionId] = state
+	}
+	hub.mu.Unlock()
+	return nil
+}
+
+// RouteGworkRTCFromDevice accepts only answer/candidate/close and delivers to
+// the exact (userId, deviceId, peerId) mobile attached to this device.
+func (hub *GworkHub) RouteGworkRTCFromDevice(userId int, deviceId, peerId, sessionId, kind string, envelope []byte, now time.Time) error {
+	hub.mu.Lock()
+	mobile := hub.mobiles[userId][deviceId][peerId]
+	if hub.devices[userId][deviceId] == nil || mobile == nil {
+		hub.mu.Unlock()
+		return ErrGworkRTCInvalidSession
+	}
+	if !hub.allowRTCMessageLocked(mobile, now) {
+		hub.mu.Unlock()
+		return ErrGworkRTCRateLimited
+	}
+	sessions := hub.rtcSessions[mobile]
+	state, exists := sessions[sessionId]
+	if !exists || now.Sub(state.updatedAt) > gworkRTCSessionTTL || kind == "answer" && state.answered {
+		hub.mu.Unlock()
+		return ErrGworkRTCInvalidSession
+	}
+	if !mobile.Send(envelope) {
+		hub.mu.Unlock()
+		return ErrGworkRTCInvalidSession
+	}
+	if kind == "close" {
+		delete(sessions, sessionId)
+	} else {
+		if kind == "answer" {
+			state.answered = true
+		}
+		state.updatedAt = now
+		sessions[sessionId] = state
+	}
+	hub.mu.Unlock()
+	return nil
+}
+
+// CloseRTCForMobile emits close notices before a mobile disconnects, while the
+// device connection and mobile identity are still registered.
+func (hub *GworkHub) CloseRTCForMobile(userId int, deviceId, mobileId string, mobile *GworkLinkConn) {
+	hub.mu.Lock()
+	if hub.mobiles[userId][deviceId][mobileId] != mobile {
+		hub.mu.Unlock()
+		return
+	}
+	device := hub.devices[userId][deviceId]
+	sessions := hub.rtcSessions[mobile]
+	notices := make([][]byte, 0, len(sessions))
+	for sessionId := range sessions {
+		envelope, _ := common.Marshal(GworkRTCSignal{Type: "rtc", PeerID: mobileId, SessionID: sessionId, Kind: "close"})
+		notices = append(notices, envelope)
+	}
+	delete(hub.rtcSessions, mobile)
+	hub.mu.Unlock()
+	if device != nil {
+		for _, notice := range notices {
+			device.Send(notice)
+		}
+	}
+}
+
+func (hub *GworkHub) allowRTCMessageLocked(conn *GworkLinkConn, now time.Time) bool {
+	rate, exists := hub.rtcRates[conn]
+	if !exists || now.Sub(rate.window) >= time.Minute || now.Before(rate.window) {
+		hub.rtcRates[conn] = gworkRTCRate{window: now, count: 1}
+		return true
+	}
+	if rate.count >= gworkMaxRTCPerMinute {
+		return false
+	}
+	rate.count++
+	hub.rtcRates[conn] = rate
+	return true
+}
+
 // GworkDeviceOfflineRes builds the protocol §3.1 offline/timeout response.
 func GworkDeviceOfflineRes(reqId string) []byte {
 	body, _ := common.Marshal(map[string]any{"code": 502, "description": "device offline"})
@@ -337,4 +514,3 @@ func GworkDeviceOfflineRes(reqId string) []byte {
 func gworkReplyUnavailable(mobile *GworkLinkConn, reqId string) {
 	mobile.Send(GworkDeviceOfflineRes(reqId))
 }
-

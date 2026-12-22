@@ -98,6 +98,7 @@ func InitOptionMap() {
 	common.OptionMap["WorkerUrl"] = system_setting.WorkerUrl
 	common.OptionMap["WorkerValidKey"] = system_setting.WorkerValidKey
 	common.OptionMap["WorkerAllowHttpImageRequestEnabled"] = strconv.FormatBool(system_setting.WorkerAllowHttpImageRequestEnabled)
+
 	common.OptionMap["PayAddress"] = ""
 	common.OptionMap["CustomCallbackAddress"] = ""
 	common.OptionMap["EpayId"] = ""
@@ -249,6 +250,37 @@ func SyncOptions(frequency int) {
 func validateOptionValue(key string, value string) error {
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
+	}
+	if IsGworkRTCOption(key) && IsGworkRTCOptionEnvironmentManaged(key) {
+		return common.NewMessage("Gwork RTC setting is managed by the deployment environment")
+	}
+	if key == "GworkP2PEnabled" {
+		if _, err := strconv.ParseBool(strings.TrimSpace(value)); err != nil {
+			return common.NewMessage("Gwork P2P enabled must be true or false")
+		}
+	}
+	if key == "GworkSTUNURLs" || key == "GworkTURNURLs" {
+		if len(value) > 32768 {
+			return common.NewMessage("Gwork ICE URL list is too long")
+		}
+		for _, candidate := range strings.Split(strings.ReplaceAll(value, "\n", ","), ",") {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				continue
+			}
+			if !validGworkOptionICEURL(candidate, key == "GworkSTUNURLs") {
+				return common.NewMessage("Gwork ICE URL contains an invalid STUN/TURN address")
+			}
+		}
+	}
+	if key == "GworkTURNTTLSeconds" {
+		ttl, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || ttl < 60 || ttl > 86400 {
+			return common.NewMessage("Gwork TURN TTL must be between 60 and 86400 seconds")
+		}
+	}
+	if key == "GworkTURNSharedSecret" && len(value) > 4096 {
+		return common.NewMessage("Gwork TURN shared secret is too long")
 	}
 	if err := operation_setting.ValidateQuotaOption(key, value); err != nil {
 		return err
@@ -553,6 +585,9 @@ func updateOptionMap(key string, value string) (err error) {
 		system_setting.WorkerUrl = value
 	case "WorkerValidKey":
 		system_setting.WorkerValidKey = value
+	case "GworkP2PEnabled", "GworkSTUNURLs", "GworkTURNURLs", "GworkTURNSharedSecret", "GworkTURNTTLSeconds":
+		// GWork RTC options are read from OptionMap by the RTC service. Keeping
+		// them in the generic map avoids putting the TURN secret in global config.
 	case "PayAddress":
 		operation_setting.PayAddress = value
 	case "Chats":

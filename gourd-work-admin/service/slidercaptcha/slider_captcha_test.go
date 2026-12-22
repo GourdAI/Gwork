@@ -17,12 +17,33 @@ func withMemoryStore(t *testing.T) {
 	memMu.Lock()
 	memItems = map[string]memItem{}
 	memMu.Unlock()
+	resetFailuresForTest()
+	// 行为校验里的「下发 → 提交」最短耗时用服务端时钟衡量，单测不该为此 sleep。
+	// 这条阈值本身由 TestVerifyRejectsTooFastSolve 单独锁住。
+	prevElapsed := BehaviorPolicy.MinSolveElapsedMS
+	BehaviorPolicy.MinSolveElapsedMS = 0
 	t.Cleanup(func() {
 		common.RedisEnabled = prev
+		BehaviorPolicy.MinSolveElapsedMS = prevElapsed
 		memMu.Lock()
 		memItems = map[string]memItem{}
 		memMu.Unlock()
+		resetFailuresForTest()
 	})
+}
+
+// humanTrail 构造一条符合行为校验的真人轨迹：累计位移最终停在 offset，
+// 步长与耗时都在人类范围内。用于坐标校验相关的用例（行为校验本身另有专门用例）。
+func humanTrail(offset int) Trail {
+	points := 12
+	trail := Trail{T: make([]int64, 0, points), X: make([]int, 0, points)}
+	for i := 0; i < points; i++ {
+		ratio := float64(i) / float64(points-1)
+		// 16ms 一个采样点（≈60Hz），总耗时约 176ms + 起始补足到 200ms 以上
+		trail.T = append(trail.T, int64(i*20))
+		trail.X = append(trail.X, int(float64(offset)*ratio))
+	}
+	return trail
 }
 
 func TestGenerateDoesNotLeakAnswer(t *testing.T) {
@@ -54,7 +75,7 @@ func TestVerifySuccessIssuesSingleUseTicket(t *testing.T) {
 	raw, _ := storePeek(challengePrefix + pub.ID)
 	ch := decodeChallenge(t, raw)
 
-	ticket, err := VerifyAndIssueTicket(pub.ID, ch.X, ch.Y, "1.2.3.4")
+	ticket, err := VerifyAndIssueTicket(pub.ID, ch.X, ch.Y, "1.2.3.4", PurposeLogin, humanTrail(ch.X-pub.TileX))
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
@@ -62,14 +83,14 @@ func TestVerifySuccessIssuesSingleUseTicket(t *testing.T) {
 		t.Fatal("empty ticket")
 	}
 	// 挑战已被消费：重放必须失败
-	if _, err := VerifyAndIssueTicket(pub.ID, ch.X, ch.Y, "1.2.3.4"); err == nil {
+	if _, err := VerifyAndIssueTicket(pub.ID, ch.X, ch.Y, "1.2.3.4", PurposeLogin, humanTrail(ch.X-pub.TileX)); err == nil {
 		t.Fatal("challenge replay should fail")
 	}
 	// ticket 一次性
-	if !ConsumeTicket(ticket, "1.2.3.4") {
+	if !ConsumeTicket(ticket, "1.2.3.4", PurposeLogin) {
 		t.Fatal("valid ticket rejected")
 	}
-	if ConsumeTicket(ticket, "1.2.3.4") {
+	if ConsumeTicket(ticket, "1.2.3.4", PurposeLogin) {
 		t.Fatal("ticket replay should fail")
 	}
 }
@@ -80,16 +101,16 @@ func TestVerifyRejectsWrongCoordinatesAndIP(t *testing.T) {
 	raw, _ := storePeek(challengePrefix + pub.ID)
 	ch := decodeChallenge(t, raw)
 
-	if _, err := VerifyAndIssueTicket(pub.ID, ch.X-50, ch.Y, "1.2.3.4"); err == nil {
+	if _, err := VerifyAndIssueTicket(pub.ID, ch.X-50, ch.Y, "1.2.3.4", PurposeLogin, humanTrail(ch.X-50-pub.TileX)); err == nil {
 		t.Fatal("wrong x should fail")
 	}
 	pub2, _ := Generate("1.2.3.4")
 	raw2, _ := storePeek(challengePrefix + pub2.ID)
 	ch2 := decodeChallenge(t, raw2)
-	if _, err := VerifyAndIssueTicket(pub2.ID, ch2.X, ch2.Y, "5.6.7.8"); err == nil {
+	if _, err := VerifyAndIssueTicket(pub2.ID, ch2.X, ch2.Y, "5.6.7.8", PurposeLogin, humanTrail(ch2.X-pub2.TileX)); err == nil {
 		t.Fatal("ip mismatch should fail")
 	}
-	if ConsumeTicket("", "1.2.3.4") {
+	if ConsumeTicket("", "1.2.3.4", PurposeLogin) {
 		t.Fatal("empty ticket accepted")
 	}
 }

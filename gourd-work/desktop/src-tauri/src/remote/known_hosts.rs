@@ -85,7 +85,9 @@ pub fn verify(
                 return Ok(if fp == fingerprint {
                     Verdict::Match
                 } else {
-                    Verdict::Changed { expected: fp.to_string() }
+                    Verdict::Changed {
+                        expected: fp.to_string(),
+                    }
                 });
             }
             // 旧两段：<hostkey> <fingerprint>（算法不明）
@@ -182,7 +184,8 @@ mod tests {
     use super::*;
 
     fn tmp_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gwork-kh-test-{}-{}", std::process::id(), name));
+        let dir =
+            std::env::temp_dir().join(format!("gwork-kh-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("known_hosts")
@@ -296,8 +299,14 @@ mod tests {
         assert_eq!(removed, 3, "22 端口的三条（两算法 + 旧两段）全清");
         let left = std::fs::read_to_string(&p).unwrap();
         assert!(left.contains("# comment"), "注释保留");
-        assert!(left.contains("other.com ssh-ed25519 sha256-KEEP"), "其他主机保留");
-        assert!(left.contains("[example.com]:2222"), "同主机不同端口是另一条记录，不动");
+        assert!(
+            left.contains("other.com ssh-ed25519 sha256-KEEP"),
+            "其他主机保留"
+        );
+        assert!(
+            left.contains("[example.com]:2222"),
+            "同主机不同端口是另一条记录，不动"
+        );
         assert!(!left.contains("sha256-LEGACY"));
         assert_eq!(remove(&p, "example.com", 22).unwrap(), 0, "再删返回 0");
         let _ = std::fs::remove_dir_all(p.parent().unwrap());

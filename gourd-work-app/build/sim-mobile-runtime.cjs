@@ -188,6 +188,8 @@ function loadHook(env) {
                 }),
                 inheritSelectionToSession: () => Promise.resolve(),
                 skillPrefix: () => '',
+                // sendMessage 走 modelValueForSession(id)（会话级值），sim 里恒回空串即可
+                modelValueForSession: () => '',
             };
         } else if (spec.includes('useWorkspaces')) {
             m = {

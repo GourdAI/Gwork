@@ -1,0 +1,81 @@
+/**
+ * gwork-rtc 跨平台接口约定。
+ * 该插件只提供 uni-app-x App 端原生实现入口所需的类型契约；不实现 Web。
+ *
+ * 创建时作为 offerer 创建可靠、有序的数据通道 gwork-v1 并产生本地 offer。
+ * 通道打开通过 open 事件通知，不另外派发 ready 事件。
+ */
+
+/** 传给 rtcCreate 的 JSON 对象。ICE/TURN 配置由业务层从后台 coturn 栈获取。 */
+export type RtcIceServer = {
+	urls: string[]
+	username?: string
+	credential?: string
+}
+
+export type RtcCreateOptions = {
+	iceServers: RtcIceServer[]
+}
+
+/** rtcSignal 接收的信令消息。 */
+export type RtcAnswerSignal = {
+	kind: 'answer'
+	payload: {
+		sdp: string
+	}
+}
+
+export type RtcCandidateSignal = {
+	kind: 'candidate'
+	candidate: string
+	sdpMid?: string | null
+	sdpMLineIndex?: number | null
+	usernameFragment?: string | null
+}
+
+export type RtcSignalMessage = RtcAnswerSignal | RtcCandidateSignal
+
+/** rtcCreate 的 onEvent 回调所接收的 JSON 事件。 */
+export type RtcOfferEvent = {
+	kind: 'offer'
+	payload: {
+		sdp: string
+	}
+}
+
+export type RtcCandidateEvent = {
+	kind: 'candidate'
+	candidate: string
+	sdpMid?: string | null
+	sdpMLineIndex?: number | null
+	usernameFragment?: string | null
+}
+
+export type RtcOpenEvent = {
+	kind: 'open'
+}
+
+export type RtcMessageEvent = {
+	kind: 'message'
+	text: string
+}
+
+export type RtcCloseEvent = {
+	kind: 'close'
+	code?: number
+	reason?: string
+}
+
+export type RtcErrorEvent = {
+	kind: 'error'
+	code: string
+	detail: string
+}
+
+export type RtcEvent = RtcOfferEvent | RtcCandidateEvent | RtcOpenEvent | RtcMessageEvent | RtcCloseEvent | RtcErrorEvent
+
+/** 固定公开 API 的函数类型；平台实现应导出同名函数并遵守这些签名。 */
+export type RtcCreate = (optionsJson: string, onEvent: (eventJson: string) => void) => string
+export type RtcSignal = (handle: string, signalJson: string) => void
+export type RtcSend = (handle: string, text: string) => boolean
+export type RtcClose = (handle: string) => void

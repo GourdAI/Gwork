@@ -341,7 +341,9 @@ mod tests {
         let store_at = tray
             .find("is_quitting.store(true")
             .expect("tray.rs 必须置位 is_quitting");
-        let exit_at = tray.find("app.exit(0)").expect("tray.rs 必须调用 app.exit(0)");
+        let exit_at = tray
+            .find("app.exit(0)")
+            .expect("tray.rs 必须调用 app.exit(0)");
         assert!(
             store_at < exit_at,
             "必须先置位 is_quitting 再 app.exit(0)：顺序颠倒会让 ExitRequested \

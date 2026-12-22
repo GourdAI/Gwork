@@ -12,7 +12,9 @@
 		"verify:computer": "node build/sim-computer-use.cjs",
 		"verify:loop": "node build/verify-loop-schedule.cjs",
 		"verify:tab-icons": "node build/verify-tab-icon-weight.cjs",
-		"verify:discover-auth": "node build/sim-discover-auth.cjs"
+		"verify:discover-auth": "node build/sim-discover-auth.cjs",
+		"verify:ask-keyboard": "node build/sim-ask-keyboard.cjs",
+		"verify:new-script": "node build/sim-gwork-rtc.cjs"
 	},
 	"devDependencies": {
 		"typescript": "^5.6.3"

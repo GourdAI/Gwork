@@ -5223,17 +5223,34 @@ window.appendQuestionAnswerRecord = appendQuestionAnswerRecord;
 function handleQuestionAnsweredFrame(sess, chunk) {
     if (!sess) return;
     var st = sess._questionState;
-    if (!st) return;
     var frameActionId = (chunk && chunk.actionId) ? String(chunk.actionId) : '';
-    if (sess._replaying) {
-        // 回放上下文：只允许清「同一道题」的卡；无法比对身份时一律不动当前状态。
-        if (!frameActionId || !st.actionId || st.actionId !== frameActionId) return;
-    } else if (frameActionId && st.actionId && st.actionId !== frameActionId) {
-        // 实时帧也不得跨题清卡：另一道题的闭环帧与当前待答卡无关。
-        return;
+
+    /* 【2026-12-22 用户报障「问答卡提交后，内容区问答记录有的展示、有的不展示」】
+       旧实现第一行就是 `if (!st) return;`（以及「不同题」两个分支也 return），于是
+       **只要没有匹配状态，这条已作答的问答在内容区就一条记录都不落**：
+         · 刷新 / 切走再切回后回放窗口里只有 question_answered（question 帧在上一页，
+           或被 appendQuestionCard 的回放隔离规则跳过）；
+         · probePendingQuestion 判定后端已无挂起，先把 _questionState 清成了 null。
+       而 appendQuestionAnswerRecord 本来就支持「无题面只渲染答案」（其注释：
+       「不一致则只渲染答案，宁可少题面，不可张冠李戴」），是调用方把它整个吞掉了。
+
+       【codereview 修正 · 记录与状态必须解耦】「不能动当前卡」被上面三条 return 错误地扩大成了
+       「这条问答一条记录都不落」，而且三个分支各写一遍 append + try/catch，口径必然走样
+       （回放 + 状态无 actionId + 帧带 actionId 这一格就是被漏掉的）。现口径：
+         · 记录：帧带 actionId（有去重键）就**必落**；题面只在同题时给，否则传 null 只渲染答案；
+                 帧无 actionId 的旧帧维持旧行为（回放期不落，防无去重键的重复渲染）。
+         · 状态：只有旧口径允许收卡时才清（实时：有状态且不是另一题；回放：必须同题）——
+                 清卡语义一个字没改，改的只是「记录不再跟着状态一起被吞」。 */
+    var sameQuestion = !!(st && frameActionId && st.actionId && st.actionId === frameActionId);
+    if (frameActionId || (!sess._replaying && st)) {
+        // 先落内容区记录再清状态：记录需要从 state 取题面（帧里没有）
+        try { appendQuestionAnswerRecord(sess, (!frameActionId || sameQuestion) ? st : null, chunk); }
+        catch (e) { console.error('[question] 问答记录渲染失败', e); }
     }
-    // 先落内容区记录再清状态：记录需要从 state 取题面（帧里没有）
-    try { appendQuestionAnswerRecord(sess, st, chunk); } catch (e) { console.error('[question] 问答记录渲染失败', e); }
+    var mayClear = !!st && (sess._replaying
+        ? sameQuestion
+        : !(frameActionId && st.actionId && st.actionId !== frameActionId));
+    if (!mayClear) return;      // 没有状态可清 / 当前卡是另一题 / 回放期身份对不上：一律不动当前卡
     sess._questionState = null;
     if (sess.sessionId === activeSessionId) syncQuestionCard();
 }
@@ -5542,9 +5559,18 @@ function handleQuestionResponse(sess, state) {
             var st = sess._questionState;
             if (!st || st !== state) return;      // 另一道题已接管，不越权收卡
             try {
+                /* 【2026-12-22 用户报障（桌面端）「卡能答，答完内容区没有问答记录」· 真因】
+                   旧实现写的是 `args: { answers: buildQuestionAnswersPayload(st) }` —— **多包了一层**：
+                   buildQuestionAnswersPayload() 返回的已经是 `{answers:[...]}` 对象，于是这里传出去的
+                   `args.answers` 是个对象而不是数组；而 appendQuestionAnswerRecord 第一道门禁就是
+                   `if (!Array.isArray(answers) || answers.length === 0) return;` → **记录被静默丢弃**。
+                   紧接着 onDone 把 _questionState 清成 null，迟到的 question_answered 帧在旧实现里
+                   又因 `if (!st) return` 一条不落 —— 「有没有记录」完全取决于 WS 帧与 HTTP 响应谁先到，
+                   表现正是「有的展示、有的不展示 / 干脆一条都没有」。
+                   现口径：payload 本身即 `{answers:[...]}`，直接作为 args 传入（不得再包一层）。 */
                 appendQuestionAnswerRecord(sess, st, {
                     actionId: st.actionId,
-                    args: { answers: buildQuestionAnswersPayload(st) }
+                    args: buildQuestionAnswersPayload(st)
                 });
             } catch (e) { console.error('[question] 提交后问答记录渲染失败', e); }
             sess._questionState = null;

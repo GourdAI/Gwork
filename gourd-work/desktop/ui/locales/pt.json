@@ -101,7 +101,8 @@
     "backend_start_failed": "Falha na inicialização do backend:",
     "waiting_for_feishu_message": "Aguardando mensagem do Feishu",
     "waiting_for_dingtalk_message": "Aguardando mensagem do DingTalk",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Subagente /{0} não encontrado — enviado como mensagem normal."
   },
   "history": {
     "new_chat": "Novo Chat",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Padrão",
         "desc": "Usar o comportamento padrão do modelo"
+      },
+      "none": {
+        "label": "Desligado",
+        "desc": "Desativar o modo de pensamento"
+      },
+      "on": {
+        "label": "Ligado",
+        "desc": "Ativar o modo de pensamento"
       },
       "minimal": {
         "label": "Mínimo",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Histórico de execuções",
-      "view": "Histórico de execuções",
-      "close": "Fechar",
       "empty": "Nenhuma execução ainda",
       "load_failed": "Falha ao carregar o histórico de execuções",
-      "detail_failed": "Falha ao carregar esta execução",
-      "open": "Ver esta execução",
       "just_now": "Agora mesmo",
       "running_hint": "A tarefa está em execução. Este painel é atualizado automaticamente.",
       "status_completed": "Concluído",
@@ -1331,12 +1336,7 @@
       "iteration": "Execução nº {0}",
       "duration": "Duração {0}",
       "goal_achieved": "Objetivo alcançado",
-      "prompt": "Instrução da tarefa",
-      "result": "Resultado",
-      "no_result": "Esta execução não gerou resultado",
-      "steps": "Chamadas de ferramenta ({0})",
-      "steps_empty": "Nenhuma chamada de ferramenta nesta execução",
-      "open_chat": "Abrir na conversa"
+      "no_result": "Esta execução não gerou resultado"
     },
     "title": "Tarefas agendadas",
     "desc": "Crie tarefas agendadas e deixe a IA executá-las automaticamente.",

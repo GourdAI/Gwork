@@ -54,28 +54,6 @@
     /** layui form.on 只能绑一次（form 每次重建 DOM，重复绑定会导致回调叠加） */
     var layuiFormBound = false;
 
-    /* ===== 右侧栏「运行记录」状态（2026-12-16）=====
-     * 之前定时任务没有「每次执行」的概念：点「查看执行对话」直接跳聊天页打开 runtime
-     * 会话，同一任务的历次执行全堆在同一个会话内容区里 → 用户报障「所有会话展示在一个
-     * 会话内容区」。现在右栏一条 = 一次执行（runId），点开看那一次的详情。
-     *
-     * runsTaskId    : 右栏当前展示的任务 id。**同时就是列表里的「选中任务」** —— 卡片高亮
-     *                 与右栏内容必须同源，拆成两个变量必然出现「高亮的不是右栏那个」。
-     *                 空串 = 右栏收起。
-     * runsDetailRunId: 非空 = 右栏正在看某一次执行的详情（空 = 列表态）。
-     * runsCache     : 最近一次 /loop/history 的 data（列表 + running + sessionId）。
-     * runsSeq       : 请求序号。快速连点不同任务时晚到的旧响应必须丢弃，否则右栏会展示
-     *                 上一个任务的记录（看着像「点了没反应/串了」）。
-     * runsPollTimer : 任务运行中时的刷新定时器（只在列表态轮询，不打断正在读的详情）。 */
-    var runsTaskId = '';
-    var runsTaskName = '';
-    var runsTaskRoot = '';
-    var runsDetailRunId = '';
-    var runsLegacyRow = null;     // 老格式记录（无 runId）本地展开时留住那一条，语言切换重绘要用
-    var runsCache = null;
-    var runsSeq = 0;
-    var runsPollTimer = null;
-    var runsLastRunning = null;   // 上一次 /loop/history 的 running（null = 还没查过）；用于跑完/开跑时同步左侧任务卡
     var SELECT_FILTER = 'autoSelectForm';
 
     function escapeHtml(s) {
@@ -105,8 +83,8 @@
     }
 
     function api(action, params, cb) {
-        // list / get / history / run 在后端是 @Get 映射，用 POST 打会 405（方法白名单），必须走 GET
-        var isGet = (action === 'list' || action === 'get' || action === 'history' || action === 'run');
+        // list / get 在后端是 @Get 映射，用 POST 打会 405（方法白名单），必须走 GET
+        var isGet = (action === 'list' || action === 'get');
         var sessionId = sid();
         if (!sessionId) {
             if (cb) cb(null);
@@ -142,339 +120,6 @@
             if (d < 86400) return t('settings.loop.hours_ago', [Math.floor(d / 3600)]);
             return t('settings.loop.days_ago', [Math.floor(d / 86400)]);
         } catch (e) { return isoStr; }
-    }
-
-    // ===================== 右侧栏：运行记录 =====================
-    //
-    // 数据源两个端点（内核 loop_api.rs）：
-    //   GET /web/chat/loop/history?sessionId&taskId → 轻量索引列表（新的在前）+ running
-    //   GET /web/chat/loop/run?sessionId&taskId&runId → 那一次执行的完整产物
-    // 列表只搬索引（摘要），点开某一次才取详情（答复全文 + 工具步骤），
-    // 一个跑了几十次的任务不会因为「每次答复都很长」把右栏拖死。
-
-    /** 一次执行的时刻：同年只显示「月-日 时:分」，跨年带年份 */
-    function formatRunTime(iso) {
-        if (!iso) return '';
-        try {
-            var d = new Date(iso);
-            if (isNaN(d.getTime())) return iso;
-            var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
-            var md = p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
-            return d.getFullYear() === new Date().getFullYear() ? md : (d.getFullYear() + '-' + md);
-        } catch (e) { return iso; }
-    }
-
-    /** 耗时：1h3m / 3m12s / 42s / 4.2s（跨语言可读，不引 i18n 数字单位） */
-    function formatRunDuration(ms) {
-        var secs = Math.max(0, (ms || 0) / 1000);
-        if (secs < 10) return (Math.round(secs * 10) / 10) + 's';
-        if (secs < 60) return Math.round(secs) + 's';
-        var total = Math.round(secs);
-        var m = Math.floor(total / 60);
-        var s = total % 60;
-        if (m < 60) return s ? (m + 'm' + s + 's') : (m + 'm');
-        var h = Math.floor(m / 60);
-        var mm = m % 60;
-        return mm ? (h + 'h' + mm + 'm') : (h + 'h');
-    }
-
-    /** 三档状态文案（内核 status 字段：completed / interrupted / error；running 是前端占位） */
-    function runStatusLabel(status) {
-        if (status === 'completed') return t('automation.runs.status_completed');
-        if (status === 'error') return t('automation.runs.status_error');
-        if (status === 'running') return t('automation.runs.status_running');
-        return t('automation.runs.status_interrupted');
-    }
-
-    /** 老记录没有 status 字段（本版本之前只有 completed / result）：按 completed 还原 */
-    function runStatusOf(x) {
-        if (!x) return 'interrupted';
-        if (x.status) return x.status;
-        return x.completed ? 'completed' : 'interrupted';
-    }
-
-    function $runsBody() { return $('#autoRunsBody'); }
-
-    function stopRunsPoll() {
-        if (runsPollTimer) { clearTimeout(runsPollTimer); runsPollTimer = null; }
-    }
-
-    /** 任务运行中：4 秒后再拉一次索引（只在列表态轮询，不打断用户正在读的详情） */
-    function scheduleRunsPoll() {
-        stopRunsPoll();
-        runsPollTimer = setTimeout(function () {
-            runsPollTimer = null;
-            if (!runsTaskId || !$('#autoRunsPanel').hasClass('show')) return;
-            // 【codereview 2026-12-17】离开本视图后不得继续轮询。
-            // closeAutomation() 只停掉「当时已存在」的那个定时器；在途的 /loop/history
-            // 响应回来后仍会走到 loadRuns 回调末尾的 scheduleRunsPoll() 重新挂上 ——
-            // 于是用户已经在聊天页了，每 4 秒还在打一次 loop/history、并往隐藏的右栏写 DOM。
-            // 面板的 .show 在离开视图时并不会被清掉（openAutomation 还要靠它恢复右栏），
-            // 所以这里必须单独判视图是否仍在前台。
-            if (!$('#automationView').hasClass('active')) return;
-            if (runsDetailRunId) return;
-            loadRuns();
-        }, 4000);
-    }
-
-    function markSelectedTaskCard() {
-        if (!runsTaskId) return;
-        $('.auto-task-item').each(function () {
-            $(this).toggleClass('selected', $(this).attr('data-id') === runsTaskId);
-        });
-    }
-
-    /** 打开右栏并展示某任务的运行记录（同一次点击里右栏与选中态同源切换） */
-    function openRunsPanel(taskId, taskName, taskRoot) {
-        runsTaskId = taskId;
-        runsTaskName = taskName || '';
-        runsTaskRoot = taskRoot || '';
-        runsDetailRunId = '';
-        runsLegacyRow = null;
-        runsCache = null;
-        runsLastRunning = null;
-        $('#autoRunsPanel').addClass('show');
-        $('#autoRunsBack').prop('hidden', true);
-        $('#autoRunsTitle').text(runsTaskName || t('automation.runs.title'));
-        $runsBody().html('<div class="auto-runs-empty">' + escapeHtml(t('settings.loop.loading')) + '</div>');
-        markSelectedTaskCard();
-        loadRuns();
-    }
-
-    function closeRunsPanel() {
-        runsTaskId = '';
-        runsTaskName = '';
-        runsTaskRoot = '';
-        runsDetailRunId = '';
-        runsLegacyRow = null;
-        runsCache = null;
-        runsLastRunning = null;
-        stopRunsPoll();
-        $('#autoRunsPanel').removeClass('show');
-        $('.auto-task-item').removeClass('selected');
-    }
-
-    /** 点任务卡 / 点「运行记录」按钮：右栏切到该任务；再点同一个任务 = 刷新一次 */
-    function selectTaskForRuns(taskId, $card) {
-        if (!taskId) return;
-        if (runsTaskId === taskId && $('#autoRunsPanel').hasClass('show')) {
-            runsDetailRunId = '';
-            runsLegacyRow = null;
-            loadRuns();
-            return;
-        }
-        var name = $card && $card.length ? $card.find('.auto-task-name').text() : '';
-        var root = $card && $card.length ? ($card.attr('data-root') || '') : '';
-        openRunsPanel(taskId, name, root);
-    }
-
-    /** 拉运行记录索引（列表态渲染列表；详情态只更新缓存，不顶掉正在看的内容） */
-    function loadRuns() {
-        var taskId = runsTaskId;
-        if (!taskId) return;
-        var seq = ++runsSeq;
-        api('history', { taskId: taskId }, function (r) {
-            // 竞态：晚到的旧响应（用户已经点了别的任务）直接丢弃
-            if (seq !== runsSeq || taskId !== runsTaskId) return;
-            if (!r || r.code !== 200 || !r.data) {
-                stopRunsPoll();
-                // 【codereview 2026-12-17】任务已不存在（内核在「目标达成 / 跑满轮次」时会
-                // 自动 remove 任务，连同它的运行记录目录一起删掉）：这时再显示「运行记录
-                // 加载失败」是误导 —— 用户看到的其实是「任务成功收尾后被内核收走了」。
-                // 收起右栏并按服务端刷新左侧列表（那张卡此时也已经不在了）。
-                if (r && r.code === 404) {
-                    closeRunsPanel();
-                    if ($('#automationView').hasClass('active')) showList();
-                    return;
-                }
-                // 已经有列表时（轮询中的一次抖动）不要把列表整页换成错误页：保留已拿到的
-                // 执行记录，只是不再继续轮询（移动端 app-loop-runs-sheet 同口径）。否则一次
-                // 网络抖动就把右栏清空，而轮询又已经停了 —— 用户得手动再点一次任务卡。
-                var hasList = !!(runsCache && runsCache.runs && runsCache.runs.length);
-                if (!runsDetailRunId && !hasList) {
-                    $runsBody().html('<div class="auto-runs-empty">' + escapeHtml(t('automation.runs.load_failed')) + '</div>');
-                }
-                return;
-            }
-            runsCache = r.data;
-            if (!runsDetailRunId) renderRunsList();
-            // running 由内核在 /loop/history 里实时给（loop/list 的 running 也是同一份）：
-            // 状态一翻转就把左侧任务卡刷一遍，否则卡片会停在「运行中」不动（跑完了还显示
-            // 运行中），或者反过来跑起来了还写「就绪」——右栏与左卡必须是同一个事实。
-            var runningNow = !!runsCache.running;
-            // 【codereview 2026-12-17】视图已切走时既不重绘左侧列表、也不再续上轮询：
-            // 这一条响应可能是离开视图**之前**发出去的，回来时用户早已在别的页面。
-            var viewActive = $('#automationView').hasClass('active');
-            if (viewActive && runsLastRunning !== null && runsLastRunning !== runningNow) showList();
-            runsLastRunning = runningNow;
-            if (runsCache.running && viewActive) scheduleRunsPoll();
-            else stopRunsPoll();
-        });
-    }
-
-    function runItemHtml(x, idx) {
-        var status = runStatusOf(x);
-        var runId = x.runId || '';
-        var summary = x.summary || x.result || '';
-        // 摘要为空（中断/出错没有正文）→ 兜底文案，绝不留一张空白卡
-        if (!summary) summary = t('automation.runs.no_result');
-        var iter = x.iteration ? t('automation.runs.iteration', [x.iteration]) : '';
-        // data-idx：老格式索引条目没有 runId，点它得靠下标从 runsCache 里回取这条记录
-        // （空 runId 交给 /loop/run 只会回最新一条 —— 点 A 显示 B）
-        var h = '<div class="auto-run-item" data-run="' + escapeHtml(runId) + '" data-idx="' + (idx || 0)
-            + '" title="' + escapeHtml(t('automation.runs.open')) + '">';
-        h += '<div class="auto-run-item-head">';
-        h += '<span class="auto-run-time">' + escapeHtml(formatRunTime(x.time || x.finishedAt || x.startedAt || '')) + '</span>';
-        if (iter) h += '<span class="auto-run-iter">' + escapeHtml(iter) + '</span>';
-        h += '<span class="auto-run-badge ' + escapeHtml(status) + '">' + escapeHtml(runStatusLabel(status)) + '</span>';
-        h += '</div>';
-        h += '<div class="auto-run-summary">' + escapeHtml(summary) + '</div>';
-        if (x.durationMs) {
-            h += '<div class="auto-run-dur">' + escapeHtml(t('automation.runs.duration', [formatRunDuration(x.durationMs)])) + '</div>';
-        }
-        h += '</div>';
-        return h;
-    }
-
-    function renderRunsList() {
-        runsDetailRunId = '';
-        runsLegacyRow = null;
-        $('#autoRunsBack').prop('hidden', true);
-        $('#autoRunsTitle').text(runsTaskName || t('automation.runs.title'));
-        var data = runsCache || {};
-        var runs = data.runs || [];
-        var html = '';
-        // 运行中的占位卡：从「手动触发」到「内核落索引」中间有几秒，没有这张卡右栏看着像没反应
-        if (data.running) {
-            html += '<div class="auto-run-item" data-run="">';
-            html += '<div class="auto-run-item-head">';
-            html += '<span class="auto-run-time">' + escapeHtml(t('automation.runs.just_now')) + '</span>';
-            html += '<span class="auto-run-badge running">' + escapeHtml(t('automation.runs.status_running')) + '</span>';
-            html += '</div>';
-            html += '<div class="auto-run-summary">' + escapeHtml(t('automation.runs.running_hint')) + '</div>';
-            html += '</div>';
-        }
-        if (!runs.length && !data.running) {
-            html += '<div class="auto-runs-empty">' + escapeHtml(t('automation.runs.empty')) + '</div>';
-        }
-        for (var i = 0; i < runs.length; i++) html += runItemHtml(runs[i], i);
-        $runsBody().html(html);
-    }
-
-    /** 详情态的人工标记：老记录没有 runId，用它表示「本地展开、不要去请求 /loop/run」 */
-    var LEGACY_RUN_MARK = '#local';
-
-    /**
-     * 老格式索引条目（本版本之前落的记录：只有 result，没有 runId、没有 runs/<runId>.json）。
-     * 空 runId 交给 /loop/run 只会回「最新一条」—— 用户点第 3 条却看到第 1 条的内容。
-     * 整段答复就在索引的 result 里，直接本地展开，不发请求。
-     */
-    function openLegacyRunDetail(row) {
-        if (!runsTaskId || !row) return;
-        runsDetailRunId = LEGACY_RUN_MARK;
-        runsLegacyRow = row;
-        $('#autoRunsBack').prop('hidden', false);
-        renderRunDetail(row);
-    }
-
-    /** 点开某一次执行 → 换掉右栏内容（标题换成「第 N 次执行」，返回箭头露出） */
-    function openRunDetail(runId) {
-        if (!runsTaskId || !runId) return;
-        if (runId === LEGACY_RUN_MARK) return; // 人工标记：本地展开，不得发请求
-        runsLegacyRow = null;
-        runsDetailRunId = runId;
-        $('#autoRunsBack').prop('hidden', false);
-        $runsBody().html('<div class="auto-runs-empty">' + escapeHtml(t('settings.loop.loading')) + '</div>');
-        var taskId = runsTaskId;
-        api('run', { taskId: taskId, runId: runId }, function (r) {
-            if (taskId !== runsTaskId || runsDetailRunId !== runId) return;
-            if (!r || r.code !== 200 || !r.data) {
-                // 【codereview 2026-12-17】404 重试永远不会成功，各自有不同收尾：
-                //  · 任务已被内核移除（目标达成 / 跑满轮次，连运行记录目录一起删）→ 收起右栏
-                //    并按服务端刷新列表（那张卡此时也已经不在了）；
-                //  · 这一次执行已被挤出索引（详情文件被 prune 删掉）→ 退回列表重拉一次。
-                // 旧实现一律显示「本次运行详情加载失败」，用户只会对着一张永远重试不出来的
-                // 错误页（与 loadRuns 的 404 处理同口径）。
-                if (r && r.code === 404) {
-                    var goneTask = (r.description || '') === 'Task not found';
-                    if (goneTask) {
-                        closeRunsPanel();
-                        if ($('#automationView').hasClass('active')) showList();
-                    } else {
-                        runsDetailRunId = '';
-                        runsLegacyRow = null;
-                        loadRuns();
-                    }
-                    return;
-                }
-                $runsBody().html('<div class="auto-runs-empty">' + escapeHtml(t('automation.runs.detail_failed')) + '</div>');
-                return;
-            }
-            renderRunDetail(r.data);
-        });
-    }
-
-    function renderRunDetail(x) {
-        var status = runStatusOf(x);
-        var iter = x.iteration ? t('automation.runs.iteration', [x.iteration]) : '';
-        $('#autoRunsTitle').text(iter || t('automation.runs.title'));
-        var h = '<div class="auto-run-detail">';
-        h += '<div class="auto-run-detail-meta">';
-        h += '<span class="auto-run-badge ' + escapeHtml(status) + '">' + escapeHtml(runStatusLabel(status)) + '</span>';
-        var when = formatRunTime(x.time || x.finishedAt || x.startedAt || '');
-        if (when) h += '<span>' + escapeHtml(when) + '</span>';
-        if (x.durationMs) h += '<span>' + escapeHtml(t('automation.runs.duration', [formatRunDuration(x.durationMs)])) + '</span>';
-        if (x.modelName) h += '<span>' + escapeHtml(x.modelName) + '</span>';
-        if (x.goalAchieved) h += '<span>' + escapeHtml(t('automation.runs.goal_achieved')) + '</span>';
-        h += '</div>';
-
-        var prompt = x.prompt || '';
-        if (prompt) {
-            h += '<div><div class="auto-run-section-title">' + escapeHtml(t('automation.runs.prompt')) + '</div>';
-            h += '<div class="auto-run-prompt">' + escapeHtml(prompt) + '</div></div>';
-        }
-
-        var answer = x.answer || x.result || '';
-        h += '<div><div class="auto-run-section-title">' + escapeHtml(t('automation.runs.result')) + '</div>';
-        if (answer) {
-            // 与聊天页同一套 Markdown 渲染（renderMd，app-ui.js 全局）：代码块/表格/列表都可读
-            h += '<div class="auto-run-md">' + (typeof renderMd === 'function' ? renderMd(answer) : escapeHtml(answer)) + '</div>';
-        } else {
-            // 中断/出错：没有答复正文，把内核给的错误原因顶上来（没有就写「未产出结果」）
-            h += '<div class="auto-runs-empty">' + escapeHtml(x.error || t('automation.runs.no_result')) + '</div>';
-        }
-        h += '</div>';
-
-        // 工具步骤只在新格式记录上有（runs/<runId>.json）；老格式索引条目根本没落过它，
-        // 写「本次执行没有工具调用」是不实陈述 → 整段藏掉（移动端同口径）
-        if (x.runId) {
-            var steps = x.steps || [];
-            h += '<div><div class="auto-run-section-title">' + escapeHtml(t('automation.runs.steps', [steps.length])) + '</div>';
-            if (!steps.length) {
-                h += '<div class="auto-runs-empty">' + escapeHtml(t('automation.runs.steps_empty')) + '</div>';
-            } else {
-                for (var i = 0; i < steps.length; i++) {
-                    var st = steps[i] || {};
-                    var ok = st.ok !== false;
-                    h += '<div class="auto-run-step' + (ok ? '' : ' failed') + '">';
-                    h += '<span class="auto-run-step-dot"></span>';
-                    h += '<span class="auto-run-step-name">' + escapeHtml(st.tool || '') + '</span>';
-                    h += '<span class="auto-run-step-sum">' + escapeHtml(st.summary || '') + '</span>';
-                    h += '</div>';
-                }
-            }
-            h += '</div>';
-        }
-
-        var sessId = x.sessionId || (runsCache && runsCache.sessionId) || '';
-        if (sessId) {
-            // 完整执行轨迹（工具卡片 / 待办 / 文件变更）仍在会话里：需要细看时从这里跳过去
-            h += '<button class="auto-run-open-chat" id="autoRunOpenChat" type="button" data-sid="' + escapeHtml(sessId)
-                + '" data-root="' + escapeHtml(runsTaskRoot || '') + '">'
-                + escapeHtml(t('automation.runs.open_chat')) + '</button>';
-        }
-        h += '</div>';
-        $runsBody().html(h);
     }
 
     // ===================== 定时任务模板 =====================
@@ -733,9 +378,6 @@
                 // 显式写列表容器：弹层打开期间（formMode=true）$c() 已指向表单宿主，
                 // 但列表仍要在弹层背后正常渲染，关掉弹层才不是白板。
                 $('#' + CONTAINER).html(html);
-                // 列表整块重建会把 .selected 冲掉：右栏开着时按 runsTaskId 重新点亮选中卡
-                // （同时也让「列表刷新后右栏内容与高亮不同源」这种错位不可能发生）。
-                markSelectedTaskCard();
             });
         });
     }
@@ -752,21 +394,24 @@
             ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
             : '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5,3 19,12 5,21"/></svg>';
 
-        // data-root = 归属工作空间（右栏里「在对话中查看」跳转要用它拉历史消息）；
-        // selected = 右栏当前展示的就是这个任务的运行记录（与右栏内容同源，见 runsTaskId 注释）
-        var h = '<div class="auto-task-item' + (runsTaskId === x.id ? ' selected' : '') + '" data-id="'
-            + escapeHtml(x.id) + '" data-root="' + escapeHtml(toSelection(x.workspace)) + '">';
+        /* data-sid = 该任务的执行会话 id（内核在任务首次执行时生成；从未跑过则为空串）；
+           data-root = 归属工作空间（跳执行会话时按它拉该工作区的历史消息）。
+           点任务卡 / 点「查看执行对话」都进这个会话（见 openTaskSession）。 */
+        var sessId = x.runtimeSessionId || '';
+        var h = '<div class="auto-task-item' + (sessId ? ' has-session' : '') + '" data-id="'
+            + escapeHtml(x.id) + '" data-sid="' + escapeHtml(sessId)
+            + '" data-root="' + escapeHtml(toSelection(x.workspace)) + '">';
         h += '<div class="auto-task-row">';
         h += '<span class="auto-task-dot ' + statusClass + '"></span>';
         h += '<span class="auto-task-name">' + escapeHtml(x.name || ('#' + x.id)) + '</span>';
         h += '<span class="auto-task-schedule">' + escapeHtml(scheduleText) + '</span>';
         h += '<span class="auto-task-status ' + statusClass + '">' + escapeHtml(statusText) + '</span>';
         h += '<div class="auto-task-actions">';
-        // 「运行记录」按钮（2026-12-16）：以前这里是「查看执行对话」——点开直接跳进聊天页的
-        // runtime 会话，同一任务的历次执行全混在一个会话内容区。现在改成在右侧栏按「每次
-        // 执行」列出来，点哪条看哪条；要细看完整轨迹再从详情里跳会话。
-        h += '<button class="auto-task-btn auto-act" data-action="runs" data-id="' + escapeHtml(x.id) + '" title="'
-            + escapeHtml(t('automation.runs.view')) + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg></button>';
+        // 「查看执行对话」：进聊天页打开该任务的 runtime 会话（从未执行过 = 没有会话，不渲染）
+        if (sessId) {
+            h += '<button class="auto-task-btn auto-act" data-action="session" data-id="' + escapeHtml(x.id) + '" title="'
+                + escapeHtml(t('settings.loop.view_session')) + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>';
+        }
         if (!x.cancelled) {
             h += '<button class="auto-task-btn auto-act" data-action="toggle" data-id="' + escapeHtml(x.id) + '" title="'
                 + escapeHtml(x.enabled ? t('settings.loop.disable') : t('settings.loop.enable')) + '">' + toggleIcon + '</button>';
@@ -876,6 +521,13 @@
         // 二级面板清单缓存与在途请求随表单一起作废：下一个任务打开面板时重新拉。
         resetAutoListCache();
         $modal().removeClass('show');
+        /* 表单节点即将被 empty() 销毁：先把 ResizeObserver 从托盘上摘掉。
+           不摘的话 ResizeObserver 会一直强引用这批已脱离文档的节点（内存泄漏），
+           且「弹层关着却仍在跑回调」是典型的空转。 */
+        if (trayResizeObserver && trayResizeObserved) {
+            trayResizeObserver.unobserve(trayResizeObserved);
+            trayResizeObserved = null;
+        }
         // 清空内容：迟到的 api('get') / 列表响应不得再写进已关闭的弹层
         $('#autoFormBody').empty();
         $('#autoFormFoot').empty();
@@ -1033,6 +685,11 @@
            已有状态画出来：新建态 = 连接器未设置（标签无数字）+ 电脑控制关。 */
         renderAutoConnectorLabel();
         renderComputerUI();
+        /* sticky 底座的工具条要按托盘实测高度定位（托盘高度随窗口宽度换行而变）。
+           弹层此刻已 .show，量得到真实高度；异步的 loadProjects 回来还会再量一次。
+           observeTrayResize 接管后续的一切尺寸变化（窗口 / 文字 / 语言 / 字体）。 */
+        syncTrayHeightVar();
+        observeTrayResize();
         loadProjects(function () { renderWorkspaceUI(); });
         loadModels(function () { refreshAutoSelector(); });
 
@@ -1264,6 +921,8 @@
             + '<span>' + escapeHtml(t('code.open_folder')) + '</span>'
             + '</button>';
         $('#autoWsDropdown').html(html);
+        /* 工作空间名称长短会改托盘高度（托盘在窄窗口会换行），工具条的 sticky bottom 跟着走。 */
+        syncTrayHeightVar();
     }
 
     /** 打开文件夹（任务级）：复用聊天页的登记链路，登记成功后把它选为本任务的工作空间。
@@ -1385,6 +1044,20 @@
      *
      *  做法：先按浮层的自然高度量出溢出量，再把滚动条上推同等像素。必须在「已加 open 类、
      *  面板已 display:block」之后调用（display:none 量不到高度）。
+     *
+     *  【2026-12-18】两个前提被 sticky 底座改写了，别照着旧注释理解：
+     *   ① 浮层溢出的是**滚动内容区**，不是滚动容器的 padding box —— sticky 底座钉在容器底，
+     *      浮层向上弹时底边仍然落在底座上方，不会被底座盖住（本函数量到的 over 依旧有效）。
+     *   ② 只有「触发按钮本身在可视区外」时本函数才无能为力（点不到按钮 → 面板根本打不开）。
+     *      那正是权限控制 / + 号「无法展开」的旧根因，已由 sticky 底座根治（见 syncTrayHeightVar）。
+     *   ③ **滚动自救对 sticky 触发器无效**：触发按钮被钉住后，滚动 body 不再移动它，
+     *      于是 `scrollTop -= over` 什么都救不了 —— 实测 900×600 下模型下拉顶部被裁 44px
+     *      （HEAD 是 26px：HEAD 靠滚动能救回一部分，sticky 后一像素都救不回）。
+     *      故裁剪量改为**由面板自己让位**：把 `max-height` 压到「触发器上方到 body 上边界的
+     *      可用高度」，面板整体落回可视区，底部由面板内部滚动兜底（模型下拉自带 overflow-y:auto）。
+     *      实测 900×600：裁剪 44px → -4px（完全落回可视区），面板高度 340px → 292px
+     *      （内部列表可视高度 288px → 240px，仍有 40 项可滚），模型搜索框与首项均可点。
+     *      1280×720 / 1280×860 本来就不裁（-61 / -185），max-height 不动。
      *  @param $panel 浮层面板（不含触发按钮） */
     function keepPanelInView($panel) {
         var body = document.getElementById('autoFormBody');
@@ -1393,9 +1066,99 @@
         var pr = $panel[0].getBoundingClientRect();
         if (!pr.height) return;                       // 面板没展开，量不到
         var over = Math.round(br.top - pr.top);        // >0 = 顶部被裁
-        if (over <= 0) return;
-        // 上推留 8px 余量；scrollTop 不会被 clamp 成负数
-        body.scrollTop = Math.max(0, body.scrollTop - (over + 8));
+        if (over <= 0) {
+            /* 上一轮可能压过 max-height；这次不裁就恢复自然高度（否则会残留上次的小高度）。 */
+            if ($panel[0].style.maxHeight) $panel[0].style.maxHeight = '';
+            return;
+        }
+        /* 先试老办法：把滚动条上推同等像素。触发器不是 sticky 时这能把面板整体带进可视区，
+           且不牺牲面板高度（长列表更舒服）。 */
+        var before = body.scrollTop;
+        body.scrollTop = Math.max(0, before - (over + 8));
+        var moved = before - body.scrollTop;
+        if (moved >= over) {
+            if ($panel[0].style.maxHeight) $panel[0].style.maxHeight = '';
+            return;                                    // 滚动救回来了，面板保持自然高度
+        }
+        /* 滚动救不回来（sticky 触发器 / 已到顶）：改由面板让出被裁的那一段。
+           剩余溢出 = 原本被裁量 - 滚动已救回量；把高度压掉这么多，面板顶边正好回到 body 上边界。 */
+        var rest = over - moved;
+        if (!canShrink($panel[0])) {
+            /* 面板自己不会滚（权限下拉 / + 菜单都是纯列表、无 overflow）：压高度等于把选项
+               直接裁掉且用户无从自救 —— 宁可保持原样（顶部裁掉一点），也不制造「选项消失」。
+               实测这两个面板在可达尺寸下从不被裁（矩阵 36/36 各项可点），这里是纯防御。 */
+            return;
+        }
+        var natural = pr.height;
+        $panel[0].style.maxHeight = Math.max(120, Math.round(natural - rest - 4)) + 'px';
+        /* max-height 只压外框：模型下拉是 flex column，内部 `.model-dropdown-list` 自带
+           overflow-y:auto + min-height:0，压缩后由列表自己滚，搜索框与首项始终可见可点。 */
+    }
+
+    /** 面板能否靠「压高度」让出顶部空间：自己或某个后代必须能内部滚动。
+     *  否则压高度 = 把内容裁掉且无滚动条自救（权限下拉 / + 菜单即属此类）。 */
+    function canShrink(panel) {
+        if (!panel || !panel.querySelectorAll) return false;
+        var nodes = [panel].concat([].slice.call(panel.querySelectorAll('*')));
+        for (var i = 0; i < nodes.length; i++) {
+            var oy = getComputedStyle(nodes[i]).overflowY;
+            if (oy === 'auto' || oy === 'scroll') return true;
+        }
+        return false;
+    }
+
+    /** 把托盘实测高度写进 `--auto-tray-h`，供工具条的 `bottom: var(--auto-tray-h)` 定位。
+     *
+     *  【为什么需要】2026-12-18 修「任务页权限控制无法展开」时把底座两件套（工具条 + 托盘）
+     *  都钉在弹层 body 底部（automation.css）。工具条的 `bottom` 必须等于**托盘实际高度**，
+     *  而托盘在窄窗口会换行变高（`flex-wrap: wrap`）—— CSS 里写死像素必然重叠。
+     *
+     *  【怎么保持同步】两种机制并存，缺一不可：
+     *   ① ResizeObserver（observeTrayResize）：托盘自身尺寸一变就重测，覆盖窗口 resize、
+     *      文字改写、i18n 切语言、字体加载完成等**所有**来源 —— 不必逐个猜触发点。
+     *   ② 显式调用（showForm / renderWorkspaceUI / 语言切换）：ResizeObserver 只在
+     *      **尺寸变化**时回调，首次渲染、以及「改了文字但高度恰好没变」都不会触发；
+     *      且它是异步的（下一帧），首帧需要 CSS 兜底值先顶上。
+     *
+     *  【为什么不在表单外也跑】规则限定在 `.auto-modal-body` 内（CSS），欢迎页 / 对话页的
+     *  托盘是普通流式布局，本变量对它们无副作用；这里只在表单宿主里找元素，找不到就 no-op。
+     *
+     *  ⚠ 用 `offsetHeight` 而非 getBoundingClientRect：后者含 transform 缩放，
+     *  弹层入场动画（auto-modal-pop 的 scale(.985)）期间会量到偏小的值。 */
+    function syncTrayHeightVar() {
+        var tray = document.querySelector('#autoFormBody #autoComposer > .composer-tray');
+        if (!tray) return;
+        var h = tray.offsetHeight;
+        if (!h) return;                               // 弹层 display:none 时量不到，留 CSS 兜底
+        var composer = document.getElementById('autoComposer');
+        if (composer) composer.style.setProperty('--auto-tray-h', h + 'px');
+    }
+
+    /* ResizeObserver 句柄。表单 DOM 每次重建（showForm）都换一批新节点，
+       旧观察目标必须先 unobserve，否则会对着已脱离文档的节点空转（内存泄漏）。
+       旧节点不会被回收：ResizeObserver 对已脱离文档的元素仍持有强引用。 */
+    var trayResizeObserver = null;
+    var trayResizeObserved = null;
+
+    /** 让托盘尺寸变化自动重测 `--auto-tray-h`（表单重建后调用，幂等）。
+     *
+     *  ⚠ 刻意用原生 ResizeObserver 而**不是** `$(window).on('resize')`：
+     *    · resize 只覆盖窗口尺寸变化，文字改写 / i18n / 字体加载导致的换行它收不到；
+     *    · 本页的 `$(…)` 只接受「视图内节点」（事件一律委托到 #automationView），
+     *      传 window 进去会直接抛错 —— 契约测试的 vm 沙箱如实复现了这一点（32 条生命周期
+     *      用例全红），那正是「别把 window 塞进本页 $()」的硬约束。
+     *  ⚠ 环境不支持时静默降级：只剩 ② 的显式调用 + CSS 兜底值（46px），
+     *    宽窗口下托盘不换行、兜底值恰好够用，不会重叠。 */
+    function observeTrayResize() {
+        var tray = document.querySelector('#autoFormBody #autoComposer > .composer-tray');
+        if (typeof ResizeObserver !== 'function') return;
+        if (!trayResizeObserver) {
+            trayResizeObserver = new ResizeObserver(function () { syncTrayHeightVar(); });
+        }
+        if (trayResizeObserved === tray) return;
+        if (trayResizeObserved) trayResizeObserver.unobserve(trayResizeObserved);
+        trayResizeObserved = tray;
+        if (tray) trayResizeObserver.observe(tray);
     }
 
     /** 收起本页所有浮层（+菜单 / 二级面板 / 工作空间 / 模型 / 权限 / 电脑控制 / 命令补全），
@@ -2153,6 +1916,19 @@
         });
     }
 
+    /** 进入任务的执行对话（聊天页里的 runtime 会话）。
+     *  会话 id 是内核首次执行该任务时生成的 `runtimeSessionId`：从未跑过的任务没有会话
+     *  可进（卡片上不渲染「查看执行对话」，点卡片也不动作）。
+     *  ⚠ 提示条不再由这里注入任务定义参数：任务可能被删除/编辑，定义值 ≠ 本轮实际生效值。
+     *  恢复改由 app-history.js refreshSessionModel → /web/chat/loop-run 取证端点统一负责
+     *  （刷新后/任意入口打开执行会话都能恢复，数据源是会话快照里的本轮生效值）。 */
+    function openTaskSession($card) {
+        if (!$card || !$card.length) return;
+        var sessId = $card.attr('data-sid') || '';
+        if (!sessId || typeof window.openSessionById !== 'function') return;
+        window.openSessionById(sessId, $card.find('.auto-task-name').text(), $card.attr('data-root') || '');
+    }
+
     // ===================== 事件（仅绑定在本视图容器内） =====================
 
     function initEvents() {
@@ -2185,9 +1961,6 @@
                 api('trigger', { taskId: id }, function (r) {
                     if (r && r.code === 200) {
                         toast(t('settings.loop.triggered'), 'success');
-                        // 右栏正开着这个任务：立刻刷一次（后面 running=true 会接管成轮询），
-                        // 否则用户点了「手动触发」右栏一动不动，看着像没生效。
-                        if (runsTaskId === id) loadRuns();
                     }
                 });
             } else if (action === 'remove') {
@@ -2195,8 +1968,6 @@
                     api('remove', { taskId: id }, function (r) {
                         if (r && r.code === 200) {
                             toast(t('settings.loop.deleted'), 'success');
-                            // 删掉的正是右栏在看的任务 → 收起右栏，别留着一份「已删除任务」的记录
-                            if (runsTaskId === id) closeRunsPanel();
                             showList();
                         }
                     });
@@ -2206,49 +1977,18 @@
             } else if (action === 'edit') {
                 editId = id;
                 showForm();
-            } else if (action === 'runs') {
-                // 「运行记录」：右栏按「每次执行」列出来（不再跳聊天页把历次执行混成一个会话）
-                selectTaskForRuns(id, $(this).closest('.auto-task-item'));
+            } else if (action === 'session') {
+                openTaskSession($(this).closest('.auto-task-item'));
             }
         });
 
-        // ---- 运行记录右栏（2026-12-16） ----
-        // 点任务卡空白处 = 选中该任务并在右栏看它的运行记录；点卡片上的图标按钮不算
-        // （它们各有独立动作：编辑/删除/触发/运行记录）。
+        // ---- 点任务卡 = 进该任务的执行对话（聊天页的 runtime 会话） ----
+        // 卡片上的图标按钮各有独立动作（查看执行对话/切换/触发/编辑/删除），点它们不算；
+        // 拖选文字（想复制 prompt）也不算 —— 否则一松手就把你带去会话页了。
         $view.on('click', '.auto-task-item', function (e) {
             if ($(e.target).closest('.auto-task-btn').length) return;
-            selectTaskForRuns($(this).attr('data-id') || '', $(this));
-        });
-        $view.on('click', '#autoRunsClose', function (e) { e.stopPropagation(); closeRunsPanel(); });
-        // 返回：详情 → 列表（重新拉一次索引，进详情期间可能又跑完一次）
-        $view.on('click', '#autoRunsBack', function (e) {
-            e.stopPropagation();
-            if (!runsTaskId) return;
-            runsDetailRunId = '';
-            runsLegacyRow = null;
-            loadRuns();
-        });
-        // 点某一次执行 → 在右栏原地展示那一次的内容
-        $view.on('click', '.auto-run-item', function (e) {
-            e.stopPropagation();
-            var rid = $(this).attr('data-run') || '';
-            if (rid) { openRunDetail(rid); return; }
-            // 没有 runId 的条目分两种：运行中占位卡（runsCache 里没它）和
-            // 老格式索引记录（有 data-idx）—— 后者本地展开，别做成「点了没反应」
-            var idx = parseInt($(this).attr('data-idx') || '', 10);
-            var rows = (runsCache && runsCache.runs) || [];
-            if (!isNaN(idx) && rows[idx]) openLegacyRunDetail(rows[idx]);
-        });
-        // 详情里的「在对话中查看」：完整执行轨迹（工具卡片/待办/文件变更）仍在会话里
-        $view.on('click', '#autoRunOpenChat', function (e) {
-            e.stopPropagation();
-            var sessId = $(this).attr('data-sid');
-            var sessRoot = $(this).attr('data-root') || '';
-            if (!sessId || typeof window.openSessionById !== 'function') return;
-            // 提示条不再由这里注入任务定义参数：任务可能被删除/编辑，定义值 ≠ 本轮实际生效值。
-            // 恢复改由 app-history.js refreshSessionModel → /web/chat/loop-run 取证端点统一负责
-            // （刷新后/任意入口打开执行会话都能恢复，数据源是会话快照里的本轮生效值）。
-            window.openSessionById(sessId, runsTaskName, sessRoot);
+            if (window.getSelection && String(window.getSelection())) return;
+            openTaskSession($(this));
         });
 
         // ---- 弹层：关闭 / 取消 / 点遮罩 / Esc ----
@@ -2339,17 +2079,15 @@
                 if (formMode) {
                     // 弹层开着：只刷新工作空间标签与弹层标题，不重绘表单（否则会丢草稿）
                     renderWorkspaceUI();
+                    /* 切语言后权限 / 电脑控制 / 模型按钮的文案长度都变了，托盘可能换行。
+                       renderWorkspaceUI 只覆盖了工作空间标签，这里补一次全量重测
+                       （ResizeObserver 也会异步兜住，但语言切换是用户看得见的一次跳动，
+                       同步量一次可避免「先重叠一帧再弹开」）。 */
+                    syncTrayHeightVar();
                     $('#autoModalTitle').text(editId ? t('settings.loop.edit_task') : t('settings.loop.new_task'));
                     $('#autoModalSub').text(t('automation.desc'));
                 } else {
                     showList();
-                    // 右栏文案也跟着换：列表态重新拉索引，详情态重新取那一次的详情
-                    if (runsTaskId) {
-                        $('#autoRunsTitle').text(runsTaskName || t('automation.runs.title'));
-                        if (runsDetailRunId === LEGACY_RUN_MARK && runsLegacyRow) renderRunDetail(runsLegacyRow);
-                        else if (runsDetailRunId) openRunDetail(runsDetailRunId);
-                        else loadRuns();
-                    }
                 }
             }
         });
@@ -2387,13 +2125,6 @@
 
         // 列表始终渲染：弹层盖在上面，关掉弹层就能看到任务列表，不会留在白板
         showList();
-        // 上次离开时右栏开着的任务：重新打开并刷一次索引（离开期间可能又跑过几次）。
-        // 若该任务已被删除（内核在「目标达成 / 跑满轮次」时会自动 remove），loadRuns 收到
-        // 404 会自己收起右栏并重拉列表，不会留下一个「选不中」的幽灵选中态。
-        if (runsTaskId) {
-            $('#autoRunsPanel').addClass('show');
-            loadRuns();
-        }
         if (taskId) { editId = taskId; showForm(); }
     }
 
@@ -2401,8 +2132,6 @@
     function closeAutomation() {
         closeModal();   // 弹层若开着先收掉，否则下次进入会带着旧草稿直接弹出
         if (autoSelector) { autoSelector.destroy(); autoSelector = null; }
-        // 离开本视图就停轮询（否则去聊天页了还每 4 秒打一次 loop/history）
-        stopRunsPoll();
         $('#automationView').removeClass('active');
         $('#automationNavBtn').removeClass('active');
     }

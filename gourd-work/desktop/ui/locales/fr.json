@@ -101,7 +101,8 @@
     "backend_start_failed": "Échec du démarrage du backend :",
     "waiting_for_feishu_message": "En attente d'un message Feishu",
     "waiting_for_dingtalk_message": "En attente d'un message DingTalk",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Sous-agent /{0} introuvable — envoyé comme message normal."
   },
   "history": {
     "new_chat": "Nouveau Chat",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Par défaut",
         "desc": "Utiliser le comportement par défaut du modèle"
+      },
+      "none": {
+        "label": "Désactivé",
+        "desc": "Désactiver le mode de réflexion"
+      },
+      "on": {
+        "label": "Activé",
+        "desc": "Activer le mode de réflexion"
       },
       "minimal": {
         "label": "Minimal",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Historique d'exécution",
-      "view": "Historique d'exécution",
-      "close": "Fermer",
       "empty": "Aucune exécution pour l'instant",
       "load_failed": "Échec du chargement de l'historique d'exécution",
-      "detail_failed": "Échec du chargement de cette exécution",
-      "open": "Voir cette exécution",
       "just_now": "À l'instant",
       "running_hint": "La tâche s'exécute. Ce panneau se mettra à jour automatiquement.",
       "status_completed": "Terminé",
@@ -1331,12 +1336,7 @@
       "iteration": "Exécution n° {0}",
       "duration": "Durée {0}",
       "goal_achieved": "Objectif atteint",
-      "prompt": "Instruction de la tâche",
-      "result": "Résultat",
-      "no_result": "Cette exécution n'a produit aucun résultat",
-      "steps": "Appels d'outils ({0})",
-      "steps_empty": "Aucun appel d'outil dans cette exécution",
-      "open_chat": "Ouvrir dans la conversation"
+      "no_result": "Cette exécution n'a produit aucun résultat"
     },
     "title": "Tâches planifiées",
     "desc": "Créez des tâches planifiées et laissez l'IA les exécuter automatiquement.",

@@ -1,7 +1,7 @@
-# 本地全栈部署：修改后的源码构建 + PostgreSQL + Redis
+# 本地全栈部署：修改后的源码构建 + PostgreSQL + Redis + coturn
 #
-# 启动：先准备 .env（见 .env.example 里的 GWORK_DB_PASSWORD / GWORK_REDIS_PASSWORD），
-#   然后 docker compose -f docker-compose.pg-redis.yml --env-file .env up -d --build
+# 启动：先准备 .env（见 .env.example），并按 .env.p2p.example 设置 P2P/TURN 变量，
+#   然后 docker compose -f docker-compose.pg-redis.yml --env-file .env --env-file .env.p2p up -d --build
 # 停止：docker compose -f docker-compose.pg-redis.yml down
 # 日志：docker compose -f docker-compose.pg-redis.yml logs -f
 # 访问：http://localhost:3000（首次进入完成初始化向导创建管理员）
@@ -24,7 +24,7 @@
 # 改为 build: . + Dockerfile.local，确保运行的是本地修改过的源码（含 installers 功能）。
 
 services:
-  gourd-work-admin:
+  new-api:
     build:
       context: .
       dockerfile: Dockerfile.local
@@ -56,11 +56,18 @@ services:
       # 会话本身存在 PostgreSQL（user_sessions），跟 redis 是否重启无关；
       # 把密钥固定在 .env 里（已 gitignore）即可只登录一次、长期不掉线。
       - SESSION_SECRET=${GWORK_SESSION_SECRET:?GWORK_SESSION_SECRET must be set and kept stable, otherwise every redeploy logs out all clients}
+      - GWORK_P2P_ENABLED=${GWORK_P2P_ENABLED:-true}
+      - GWORK_STUN_URLS=${GWORK_STUN_URLS:-stun:${GWORK_TURN_PUBLIC_HOST:?GWORK_TURN_PUBLIC_HOST must be set}:3478}
+      - GWORK_TURN_URLS=${GWORK_TURN_URLS:-turn:${GWORK_TURN_PUBLIC_HOST:?GWORK_TURN_PUBLIC_HOST must be set}:3478?transport=udp}
+      - GWORK_TURN_SECRET=${GWORK_TURN_SHARED_SECRET:?GWORK_TURN_SHARED_SECRET must be set}
+      - GWORK_TURN_TTL_SECONDS=${GWORK_TURN_TTL_SECONDS:-3600}
     depends_on:
       redis:
         condition: service_started
       postgres:
         condition: service_healthy
+      coturn:
+        condition: service_started
     networks:
       - gourd-net
     healthcheck:
@@ -108,6 +115,52 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  coturn:
+    # 必须与 gwork-turn-entrypoint.sh 的假设一致：4.19.x 起 CLI 与 DTLS 默认关闭，
+    # 且 --no-cli/--no-dtls 已被移除。换成 4.6.x 会让 CLI 以空口令监听 5766、DTLS
+    # 默认开启，与「不启用 cli/dtls」的部署口径相反，因此这里固定 tag，不写 latest。
+    image: coturn/coturn:4.19.2-r0
+    container_name: gourd-work-admin-coturn
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/usr/local/bin/gwork-turn-entrypoint.sh"]
+    environment:
+      - GWORK_TURN_PUBLIC_IP=${GWORK_TURN_PUBLIC_IP:?GWORK_TURN_PUBLIC_IP must be set}
+      - GWORK_TURN_REALM=${GWORK_TURN_REALM:?GWORK_TURN_REALM must be set}
+      - GWORK_TURN_SECRET=${GWORK_TURN_SHARED_SECRET:?GWORK_TURN_SHARED_SECRET must be set}
+      - GWORK_TURN_RELAY_IP=${GWORK_TURN_RELAY_IP:-}
+      - GWORK_TURN_LISTEN_IP=${GWORK_TURN_LISTEN_IP:-0.0.0.0}
+      # relay 端口范围：容器内 coturn 与宿主机端口映射必须用同一组变量，
+      # 否则 coturn 分配的 relay 端口在宿主机/防火墙上不通，候选必然失败。
+      - GWORK_TURN_RELAY_MIN_PORT=${GWORK_TURN_RELAY_MIN_PORT:-49160}
+      - GWORK_TURN_RELAY_MAX_PORT=${GWORK_TURN_RELAY_MAX_PORT:-49200}
+      - GWORK_TURN_USER_QUOTA=${GWORK_TURN_USER_QUOTA:-8}
+      - GWORK_TURN_TOTAL_QUOTA=${GWORK_TURN_TOTAL_QUOTA:-32}
+      - GWORK_TURN_BANDWIDTH_BPS=${GWORK_TURN_BANDWIDTH_BPS:-1048576}
+      - GWORK_TURN_TOTAL_BANDWIDTH_BPS=${GWORK_TURN_TOTAL_BANDWIDTH_BPS:-16777216}
+      - GWORK_TURN_TLS_ENABLED=${GWORK_TURN_TLS_ENABLED:-false}
+      - GWORK_TURN_TLS_CERT_FILE=${GWORK_TURN_TLS_CERT_FILE:-}
+      - GWORK_TURN_TLS_KEY_FILE=${GWORK_TURN_TLS_KEY_FILE:-}
+    volumes:
+      - ./gwork-turn-entrypoint.sh:/usr/local/bin/gwork-turn-entrypoint.sh:ro
+    ports:
+      - "${GWORK_TURN_BIND_ADDR:-0.0.0.0}:3478:3478/udp"
+      - "${GWORK_TURN_BIND_ADDR:-0.0.0.0}:3478:3478/tcp"
+      # 启用 TLS 前必须同时挂载真实证书/私钥，并改用 turns: URL。
+      # - "${GWORK_TURN_BIND_ADDR:-0.0.0.0}:5349:5349/tcp"
+      # - "${GWORK_TURN_BIND_ADDR:-0.0.0.0}:5349:5349/udp"
+      - "${GWORK_TURN_BIND_ADDR:-0.0.0.0}:${GWORK_TURN_RELAY_MIN_PORT:-49160}-${GWORK_TURN_RELAY_MAX_PORT:-49200}:${GWORK_TURN_RELAY_MIN_PORT:-49160}-${GWORK_TURN_RELAY_MAX_PORT:-49200}/udp"
+    networks:
+      - gourd-net
+    healthcheck:
+      # 真实存活检查：① UDP 3478(0x0D96) 已绑定；② turnserver 真的应答 STUN Binding。
+      # 不能用 turnutils_uclient：本服务用 use-auth-secret，固定口令必然 401；也不
+      # 能用 turnutils_natdiscovery 的退出码（超时也返回 0），只能判定其输出。
+      test: ["CMD-SHELL", "grep -q ':0D96 ' /proc/net/udp && turnutils_natdiscovery -m -p 3478 127.0.0.1 2>&1 | grep -q 'reflexive addr'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
 
 volumes:
   pg_data:

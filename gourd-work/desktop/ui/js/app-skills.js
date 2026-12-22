@@ -1051,7 +1051,7 @@
                     $db.addClass('done').prop('disabled', true).text(GourdI18n.t('settings.skills.installed'));
                 }
                 loadInstalledIndex(function () {
-                    if (typeof loadCommands === 'function') loadCommands();
+                    if (typeof loadCommands === 'function') loadCommands(true);
                 });
                 if (typeof window.showToast === 'function') {
                     // 动词用技能域的 installed_ok（「安装成功」），不借 loop.created（「已创建」）——
@@ -1180,7 +1180,7 @@
                     .attr('aria-pressed', next ? 'true' : 'false');
                 $btn.closest('.skill-card').toggleClass('skill-card-disabled', !next);
                 loadInstalledIndex(function () {
-                    if (typeof loadCommands === 'function') loadCommands();
+                    if (typeof loadCommands === 'function') loadCommands(true);
                 });
             } else if (typeof window.showToast === 'function') {
                 window.showToast((resp && resp.description) || GourdI18n.t('settings.operation_failed'), 'error');
@@ -1213,7 +1213,7 @@
             .done(function (resp) {
                 if (resp && resp.code === 200) {
                     loadInstalledIndex(function () {
-                        if (typeof loadCommands === 'function') loadCommands();
+                        if (typeof loadCommands === 'function') loadCommands(true);
                         renderInstalledList(_currentQuery);
                     });
                     if (typeof window.showToast === 'function') {

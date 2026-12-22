@@ -2000,8 +2000,21 @@ pub(crate) async fn run_background(
     // stopped (parent cancel propagates), but the UI's "terminate this
     // background task" button can now cancel exactly this one via
     // `bg_gate::kill("bg-…")` without touching the run.
+    //
+    // Two scopes, both required (see `bg_gate`'s module docs): the run that
+    // starts the command owns its gate and gets the completion notice, while the
+    // real conversation is what Stop / session deletion must reach. Inside a
+    // sub-agent `session_id` is a synthetic `sub-*` id, so registering by that
+    // alone left a nested background command invisible to both. Frames keep using
+    // `session_id` — that is what the UI routes cards on.
     let bg_cancel = cancel.child_token();
-    crate::react::bg_gate::register_killable(session_id, &session_id_bg, &bg_cancel).await;
+    if !crate::react::bg_gate::register_killable(session_id, root_session_id, &session_id_bg, &bg_cancel).await {
+        // The session was deleted while this tool call was in flight. Starting
+        // the command now would run it for a conversation nobody can report to.
+        return ToolOutput::err(
+            "The session was deleted before this background command could start; nothing was started.",
+        );
+    }
     if let Some(tx) = ui.1 {
         let _ = tx.send(crate::protocol::Frame::bg_running(
             session_id, ui.0, &session_id_bg, &job.command, "running",
@@ -2027,6 +2040,9 @@ pub(crate) async fn run_background(
 
     let buf2 = buf.clone();
     let fin2 = finished.clone();
+    // Notice owner = the run that started the command (its gate is what has to
+    // open); frame attribution stays on the run's own session id, which is what
+    // the UI routes cards on.
     let owner_for_notice = session_id.to_string();
     let owner_for_frame = session_id.to_string();
     let tx_for_done = ui.1.cloned();
@@ -2118,7 +2134,10 @@ pub(crate) async fn run_background(
             code,
             &tail,
         );
-        crate::react::bg_gate::publish(&owner_for_notice, notice).await;
+        // Tagged with the conversation as well as the run: a task cancelled by
+        // session deletion still reaches this line, and its notice must not
+        // re-create a queue for a conversation that no longer exists.
+        crate::react::bg_gate::publish(&owner_for_notice, &root_for_cwd, notice).await;
         // Structural pairing: no early return above this line, so the gate is
         // released on timeout / cancel / cap / spawn failure as well as exit.
         crate::react::bg_gate::unregister_running(&sid_for_notice).await;
@@ -2622,6 +2641,16 @@ impl Tool for TodoWriteTool {
         // primary contract now. A string-only schema is what taught models to
         // stringify their natural object-array output into envelopes, and the
         // envelope is the defect this whole module exists to repair.
+        //
+        // The string branch carries its OWN format contract. It used to be a
+        // bare `{"type": "string"}` with no description at all: a model that
+        // picked this branch was told the parameter is a "Task checklist" and
+        // nothing else, so it serialised the objects it had in mind as XML —
+        // `<item><content>…</content><status>done</status></item>`. That is the
+        // shape sitting in 5 of the 266 real TODO.md files on disk, and the
+        // kernel's JSON repair paths cannot see it. Spelling the line syntax
+        // out here is what stops the drift at the source; `crate::todo` still
+        // salvages whatever gets through.
         json!({
             "type": "object",
             "properties": {
@@ -2641,7 +2670,10 @@ impl Tool for TodoWriteTool {
                                 "required": ["content"]
                             }
                         },
-                        {"type": "string"}
+                        {
+                            "type": "string",
+                            "description": crate::todo::PARAM_TODOS_STRING_DESC
+                        }
                     ]
                 }
             },

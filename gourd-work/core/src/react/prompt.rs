@@ -433,6 +433,11 @@ pub fn build_agent_roster(workspace: &Path, permission: &PermissionSettings) -> 
     out.push('\n');
     // Delegation discipline. Mirrors Java's `getInstruction` strategy list, minus
     // the items that depend on machinery this kernel does not have yet.
+    //
+    // 【2026-12 · 精简 + 禁止嵌套】第 4 条原本逐个点名五个内置代理；现在只剩三个，
+    // 且 `bash` 的能力并进了 `explore`。最后一条是新增的：子代理**不会**拿到委派
+    // 工具，所以主代理必须知道「再往下拆一层」这件事它自己做不了，而不是委派出去
+    // 之后指望对方继续分包。
     out.push_str(
         "## Delegation Strategy:\n\
          0. **Change gate**: for multi-file edits, destructive changes, or multiple viable paths, **produce a plan and get the user's confirmation first**, then delegate to an executing sub-agent.\n\
@@ -440,8 +445,9 @@ pub fn build_agent_roster(workspace: &Path, permission: &PermissionSettings) -> 
          2. **Self-contained context**: sub-agents are stateless, so `prompt` must carry all background, requirements, and the expected output format.\n\
          3. **Background mode**: unless a sub-task's result is the input you need next, set `background=true` — you get a token immediately and can keep working, \
          then collect with `await_tasks` (multiple tokens in one call). Blocking mode (`background=false`) freezes the main flow until the sub-agent finishes.\n\
-         4. **Agent choice**: pick `agent_name` from the list above; use `explore` for read-only research, `bash` for commands, `plan` for planning, \
-         `git-summary` for change summaries, and `general` for everything else (especially anything that writes files). A wrong name returns the available list — just rename and retry.\n",
+         4. **Agent choice**: pick `agent_name` from the list above; use `explore` for read-only research and shell inspection (it reads files, searches the web and runs commands, but never writes), \
+         `plan` for turning gathered facts into a blueprint, and `general` for everything else (especially anything that writes files). A wrong name returns the available list — just rename and retry.\n\
+         5. **One layer only**: sub-agents cannot delegate. They have no `task`/`multitask`, so any further breakdown is yours to do — split the work into sibling sub-tasks and dispatch them in parallel instead of nesting.\n",
     );
     out.push('\n');
     out
@@ -616,7 +622,13 @@ mod tests {
         let out = build_agent_roster(Path::new("."), &perm);
         assert!(out.contains("<available_agents>"), "roster block missing: {}", out);
         assert!(out.contains("Delegation Strategy"), "strategy block missing: {}", out);
-        assert!(out.contains("bash"), "built-ins missing: {}", out);
+        // 三个内置代理都必须出现在花名册里（`bash` / `git-summary` 已精简掉）。
+        for name in ["explore", "plan", "general"] {
+            assert!(out.contains(name), "{} missing: {}", name, out);
+        }
+        // 委派策略必须说明「只有一层」，否则主代理会把活派给子代理、再指望子代理
+        // 继续分包——而子代理根本没有委派工具。
+        assert!(out.contains("One layer only"), "nesting rule missing: {}", out);
     }
 
     #[test]

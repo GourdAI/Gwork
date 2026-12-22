@@ -411,15 +411,17 @@
        用户空等一次后台拒绝。 */
     var captchaRequired = null;   // null = 未探测
 
-    /* 返回 Promise<string>：ticket；取消则 resolve(null)。非滑块模式直接 resolve('')。 */
-    function runCaptcha() {
+    /* 返回 Promise<string>：ticket；取消则 resolve(null)。非滑块模式直接 resolve('')。
+       purpose 必传：票据在后台签发时写入用途、消费时精确比对（缺省会退回「通用票」，
+       正是本次修复要堵的漏洞）。 */
+    function runCaptcha(purpose) {
         if (captchaRequired === false) return Promise.resolve('');
         var i = ipc();
         if (!i || typeof i.authCaptchaChallenge !== 'function' || typeof i.authCaptchaVerify !== 'function') {
             return Promise.reject(t('account.unavailable', '登录服务暂不可用，请在桌面客户端中操作'));
         }
         return new Promise(function (resolve) {
-            loadCaptcha(i, resolve);
+            loadCaptcha(i, resolve, purpose || 'login');
         });
     }
 
@@ -451,7 +453,7 @@
         if (p.verifying) return;
         /* 用户主动「换一张」= 新的一轮：上一轮的失败提示不再适用，直接清掉 */
         captchaNotice = null;
-        loadCaptcha(p.i, p.resolve);
+        loadCaptcha(p.i, p.resolve, p.purpose);
     }
     function onCaptchaCancel() {
         var p = captchaPending;
@@ -482,14 +484,14 @@
         else btn.removeAttribute('disabled');
     }
 
-    function loadCaptcha(i, resolve) {
+    function loadCaptcha(i, resolve, purpose) {
         /* 【P1 修复·轮次令牌】每次取挑战都开一个新 round。challenge/verify 的
            回调都是异步的，回调里必须先比对 captchaPending === round 才允许动
            面板或 resolve —— 否则「在途期间用户点了取消/换一张」会让旧回调把已
            关闭的面板重新弹出来（失败分支无条件 loadCaptcha），而 resolve 打在
            一个早已 settle 的 Promise 上会被静默丢弃，用户看到的是「拖对了却毫无
            反应，登录永远不推进」。 */
-        var round = { i: i, resolve: resolve, verifying: false };
+        var round = { i: i, resolve: resolve, verifying: false, purpose: purpose || 'login' };
         captchaPending = round;
         i.authCaptchaChallenge().then(function (ch) {
             if (captchaPending !== round) return;   // 这一轮已作废：丢弃过期响应
@@ -542,10 +544,26 @@
         setFormInert(true);
         var track = document.getElementById('accountCaptchaTrack');
         var tile = document.getElementById('accountCaptchaTile');
-        var state = { ch: ch, scale: 1, offset: 0, dragging: false, startX: 0, startOffset: 0, settled: false };
+        var state = {
+            ch: ch, scale: 1, offset: 0, dragging: false, startX: 0, startOffset: 0, settled: false,
+            // 拖动轨迹采样：后台行为校验要求轨迹与终点坐标自洽（缺轨迹 / 点数不足 /
+            // 耗时过短 / 终点不符都会被拒）。放在 state 上随轮次自然销毁。
+            trailT: [], trailX: [], dragStartAt: 0
+        };
         // 容器宽度 → 缩放比（容器 CSS 定宽 ≤ 300，随弹框缩放）
         state.scale = track.clientWidth ? (track.clientWidth / (ch.width || 300)) : 1;
         positionTile(tile, state);
+        /* 采样当前位移（换算成原图像素，与提交坐标同一口径）。
+           时间戳必须严格递增：同一毫秒内的重复采样会被后台判非法。
+           上限 200 点：后台拒绝超过 400 点的请求（防内存/CPU 放大），客户端先截断。 */
+        state.sampleTrail = function () {
+            if (state.trailT.length >= 200) return;
+            var now = Date.now() - state.dragStartAt;
+            var last = state.trailT.length ? state.trailT[state.trailT.length - 1] : -1;
+            if (now <= last) return;
+            state.trailT.push(now);
+            state.trailX.push(Math.round(state.offset / state.scale));
+        };
         /* 【P2 修复·stale scale】轨道是 width:100% + max-width:300px，窗口缩放会改它的
            实际宽度。旧实现只在渲染那一刻量一次 scale，之后窗口变化不再重测，提交时
            仍按旧比值换算 —— 与移动端已修掉的「scale 量不准导致坐标系统性偏差」是
@@ -572,6 +590,12 @@
             state.dragging = true;
             state.startX = e.clientX;
             state.startOffset = state.offset;
+            // 每次按下都重开一段轨迹：后台要求轨迹从 0 起步且终点与提交坐标一致，
+            // 上一段残留的采样会让本次提交直接被行为校验拒绝。
+            state.trailT = [];
+            state.trailX = [];
+            state.dragStartAt = Date.now();
+            state.sampleTrail();
             if (track.setPointerCapture) try { track.setPointerCapture(e.pointerId); } catch (_) { /* noop */ }
             e.preventDefault();
         };
@@ -580,6 +604,7 @@
             var max = ((ch.width || 300) - (ch.tile_width || 0) - (ch.tile_x || 0)) * state.scale;
             state.offset = Math.max(0, Math.min(max, state.startOffset + (e.clientX - state.startX)));
             tile.style.transform = 'translateX(' + state.offset + 'px)';
+            state.sampleTrail();
         };
         track.onpointerup = function () { finishCaptcha(round, state, false); };
         // 系统打断（切窗/手势被接管）≠ 松手：只回弹，不提交校验、不消耗挑战
@@ -605,6 +630,8 @@
         // 系统打断或位移不足：不提交校验，回弹到起点，同一挑战可继续重试
         if (isCancel || st.offset < CAPTCHA_MIN_DRAG_PX) {
             st.offset = 0;
+            st.trailT = [];
+            st.trailX = [];
             var tileEl = document.getElementById('accountCaptchaTile');
             if (tileEl) tileEl.style.transform = 'translateX(0px)';
             return;
@@ -615,10 +642,11 @@
         // 显示像素 → 原图像素；tile_x 是滑块起始横坐标
         var originX = st.ch.tile_x + Math.round(st.offset / st.scale);
         var originY = st.ch.tile_y;
+        st.sampleTrail(); // 收尾采样：保证轨迹终点与提交坐标一致
         st.settled = true;
         round.verifying = true;
         setCaptchaBusy(true);
-        round.i.authCaptchaVerify(st.ch.id, originX, originY).then(function (ticket) {
+        round.i.authCaptchaVerify(st.ch.id, originX, originY, round.purpose, st.trailT, st.trailX).then(function (ticket) {
             /* 【P1 修复·轮次守卫】校验在途期间用户可能已点「取消」：此时 pending 已
                被置空、Promise 已被 resolve(null)。若无条件往下走，面板会重新弹出来，
                而 resolve 落在已 settle 的 Promise 上被静默丢弃 —— 用户看到的是
@@ -633,7 +661,7 @@
             st.settled = false;
             /* 【P1 修复】写进面板内部 hint，而不是被面板盖住的 modal hint */
             setCaptchaHint(errText(e) || t('account.captcha_failed', '验证失败，请重试'), 'error');
-            loadCaptcha(round.i, round.resolve);
+            loadCaptcha(round.i, round.resolve, round.purpose);
         });
     }
 
@@ -895,7 +923,7 @@
         refreshCodeBtn();
         setHint('modal', '', '');
         /* 滑块人机校验：先拿一次性 ticket 再发码；取消则回到空闲 */
-        runCaptcha().then(function (ticket) {
+        runCaptcha('email').then(function (ticket) {
             if (ticket === null) { codeSending = false; refreshCodeBtn(); return; }
             return i.authSendCode(email, ticket).then(function (msg) {
                 codeSending = false;
@@ -1214,7 +1242,7 @@
         setBusy(true);
         setHint('modal', '', '');
         /* 滑块人机校验：先拿一次性 ticket 再提交；取消则静默返回 */
-        runCaptcha().then(function (ticket) {
+        runCaptcha(authMode === 'register' ? 'register' : 'login').then(function (ticket) {
             if (ticket === null) { setBusy(false); return; }
             var call = authMode === 'register'
                 ? i.authRegister(username, password, email, code, ticket)

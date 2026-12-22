@@ -5,9 +5,11 @@
 //! await_tasks. Foreground tasks block until completion.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use once_cell::sync::Lazy;
 use serde_json::json;
 use tokio::sync::{mpsc, Mutex};
@@ -19,9 +21,98 @@ use crate::protocol::Frame;
 use crate::team::{SubAgentTask, TeamOrchestrator};
 use crate::tools::ToolRegistry;
 
-/// Global background task registry: token → completed result text.
-static BG_RESULTS: Lazy<Mutex<HashMap<String, String>>> =
+/// How long a finished background result stays collectable.
+///
+/// `await_tasks` removes an entry when it hands the result to the model, but a
+/// result is not always collected: the task can be killed, the run can end
+/// before the model asks, or the user can abandon the conversation. Nothing ever
+/// evicted the leftovers, so every uncollected result — each up to a full
+/// sub-agent answer — stayed in memory for the life of the process.
+const BG_RESULT_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Hard cap on retained results, for a process that delegates faster than the
+/// TTL can expire (many short tasks in one long session).
+const BG_RESULT_MAX: usize = 64;
+
+/// One finished background result.
+struct BgResult {
+    output: String,
+    /// When the task settled; drives [`BG_RESULT_TTL`].
+    at: std::time::Instant,
+    /// The conversation that started the task.
+    owner: String,
+}
+
+/// Global background task registry: token → finished result.
+static BG_RESULTS: Lazy<Mutex<HashMap<String, BgResult>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Store a finished result, evicting what can no longer be collected.
+///
+/// Called on every completion path, so it is also the only place that ever
+/// *removes* an uncollected result — that is what makes the map bounded.
+async fn store_bg_result(token: &str, owner: &str, output: String) {
+    // A task cancelled by session deletion still runs its settlement path. Its
+    // answer belongs to a conversation that no longer exists and nothing can
+    // ever collect it, so it must not enter the registry at all.
+    if crate::react::bg_gate::is_discarded(owner).await {
+        return;
+    }
+    let mut results = BG_RESULTS.lock().await;
+    let now = std::time::Instant::now();
+    results.retain(|_, r| now.duration_since(r.at) < BG_RESULT_TTL);
+    if results.len() >= BG_RESULT_MAX {
+        // Oldest first: a result the model still wants is far more likely to be
+        // recent than one that has been sitting uncollected.
+        let mut by_age: Vec<(String, std::time::Instant)> =
+            results.iter().map(|(k, r)| (k.clone(), r.at)).collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        for (k, _) in by_age.into_iter().take(results.len() - BG_RESULT_MAX + 1) {
+            results.remove(&k);
+        }
+    }
+    results.insert(token.to_string(), BgResult { output, at: now, owner: owner.to_string() });
+}
+
+/// What one attempt to collect a token found.
+enum Claim {
+    /// The finished answer, removed from the registry by this call.
+    Completed(String),
+    /// A result existed but is older than [`BG_RESULT_TTL`]; it has been dropped.
+    Expired,
+    /// Nothing to collect: never started, already collected, or evicted.
+    Missing,
+}
+
+/// Take a finished result out of the registry, if there is one to take.
+///
+/// Reading and removing happen under **one** lock hold (the caller passes the
+/// guard). The previous shape cloned the answer, released the lock and only then
+/// removed the entry, so two concurrent `await_tasks` calls on the same token
+/// both got the full result and the model could process one sub-agent's answer
+/// twice. Expiry is enforced here as well as on write: TTL used to be applied
+/// only when a *new* result arrived, so in an idle process an hour-old answer
+/// stayed collectable — and resident — indefinitely.
+fn claim_bg_result(results: &mut HashMap<String, BgResult>, token: &str) -> Claim {
+    let now = std::time::Instant::now();
+    match results.remove(token) {
+        Some(r) if now.duration_since(r.at) < BG_RESULT_TTL => Claim::Completed(r.output),
+        Some(_) => Claim::Expired,
+        None => Claim::Missing,
+    }
+}
+
+/// Forget every stored result of one conversation (session deletion).
+///
+/// The registry is keyed by token alone and nothing else ever removes an entry
+/// nobody collected, so a deleted session's full sub-agent answers would stay
+/// resident until the TTL or the capacity cap happened to reach them.
+pub async fn drop_results_of(owner: &str) {
+    if owner.is_empty() {
+        return;
+    }
+    BG_RESULTS.lock().await.retain(|_, r| r.owner != owner);
+}
 
 /// Global team orchestrator (lazily initialized with the default registry).
 static ORCHESTRATOR: Lazy<Arc<TeamOrchestrator>> = Lazy::new(|| {
@@ -79,6 +170,85 @@ fn parent_run_with_cancel(ctx: &ToolContext, cancel: CancellationToken) -> crate
     }
 }
 
+/// Run a background sub-agent and settle its bookkeeping **exactly once**, on
+/// every exit path — success, failure, cancellation, and panic alike.
+///
+/// # Why the panic arm is not optional
+///
+/// `tokio::spawn` turns a panic into a `JoinError` for whoever holds the handle,
+/// and a background task's handle is dropped immediately by design. So a panic
+/// inside `execute_task` silently killed the spawned task **before** it could
+/// reach `unregister_running`: the registry kept the entry (and its kill token)
+/// forever, the session's background gate stayed permanently armed, and the
+/// panel row could never settle. Every later attempt to stop it either answered
+/// "not found" or cancelled a token nobody was listening to — the task looked
+/// alive and unstoppable while nothing was actually running, and its result was
+/// never retrievable, so `await_tasks` blocked until its timeout.
+///
+/// Catching the unwind here keeps the invariants the registry depends on:
+/// a result is published, a notice goes to the owner, and the entry is released.
+async fn run_background_subagent(
+    orch: Arc<TeamOrchestrator>,
+    task: SubAgentTask,
+    model: crate::config::ModelConfig,
+    settings: Settings,
+    ws: std::path::PathBuf,
+    sender: mpsc::UnboundedSender<Frame>,
+    parent: crate::team::ParentRun,
+    token: String,
+    owner: String,
+    root: String,
+    agent_name: String,
+    description: String,
+    index: Option<usize>,
+) {
+    let outcome = AssertUnwindSafe(
+        orch.execute_task(task, model, settings, ws, sender, parent),
+    )
+    .catch_unwind()
+    .await;
+
+    let (success, output) = match outcome {
+        Ok(result) => {
+            let output = if result.success {
+                result.output
+            } else {
+                format!("ERROR: sub-agent failed: {}", result.output)
+            };
+            (result.success, output)
+        }
+        Err(panic) => {
+            let detail = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!(
+                token = %token,
+                agent = %agent_name,
+                panic = %detail,
+                "background sub-agent panicked; releasing its registry entry"
+            );
+            (false, format!("ERROR: sub-agent panicked: {}", detail))
+        }
+    };
+
+    // The result belongs to the conversation (`root`), not to this run: a nested
+    // task's owner is a synthetic `sub-*` id whose run may already be over by the
+    // time anything collects it.
+    store_bg_result(&token, &root, output.clone()).await;
+    // P3: completion notice + gate release. The summary is capped: the notice is
+    // re-sent with the history every turn. The notice goes to the **owner** run
+    // (its gate is what has to open); `bg_gate::publish` drops it when the
+    // conversation behind that run has been deleted.
+    let summary: String = output.chars().take(600).collect();
+    let notice = crate::react::bg_gate::render_subagent_notice(
+        &token, index, &agent_name, &description, success, &summary,
+    );
+    crate::react::bg_gate::publish(&owner, &root, notice).await;
+    crate::react::bg_gate::unregister_running(&token).await;
+}
+
 // ─── task ─────────────────────────────────────────────────────────────────────
 
 pub struct TaskTool;
@@ -94,7 +264,11 @@ impl Tool for TaskTool {
         json!({
             "type": "object",
             "properties": {
-                "agent_name": {"type": "string", "description": "Sub-agent name (e.g. 'general', 'explore', 'bash')"},
+                // 【2026-12 · 精简】示例名单必须与内置花名册一致。上一版写的是
+                // `'general', 'explore', 'bash'`，而 `bash` 已被精简掉——模型照着
+                // 示例填 `agent_name="bash"` 会拿到一句 unknown-agent 报错再改名
+                // 重试，白烧一轮完整模型往返，正是「无用操作」的一部分。
+                "agent_name": {"type": "string", "description": "Sub-agent name from the <available_agents> roster (built-ins: 'explore', 'plan', 'general'). A wrong name returns the available list — pick from it rather than guessing."},
                 "prompt": {"type": "string", "description": "Detailed instructions for the sub-agent"},
                 "description": {"type": "string", "description": "Short label for the task"},
                 "background": {"type": "boolean", "description": "Run in background (default false)"}
@@ -143,47 +317,50 @@ impl Tool for TaskTool {
             let orch = ORCHESTRATOR.clone();
             let ws = ctx.workspace.clone();
             let frame_tx = ctx.frame_tx.clone();
-            let token_clone = token.clone();
             // P3: register as running before the spawn (the task can finish
             // inside the yield window; a post-hoc register would leave a
             // phantom entry keeping the owner's gate armed forever).
             // Per-task child token: the UI's "terminate" button cancels exactly
             // this sub-agent via bg_gate::kill; Stop on the parent still reaches it.
             let bg_cancel = ctx.cancel.child_token();
-            crate::react::bg_gate::register_killable(&ctx.session_id, &token, &bg_cancel).await;
+            // Two scopes, both required (see `bg_gate`'s module docs):
+            //   owner = this run — arms *its* end-of-turn gate and gets the notice;
+            //   root  = the real conversation — what Stop / deletion must reach.
+            // Inside a sub-agent `ctx.session_id` is a synthetic `sub-*` id, so
+            // registering by that alone made a nested background task invisible
+            // to both: the outer sub-agent could end while the nested task kept
+            // calling the model, with no handle left on it anywhere.
+            let owner = ctx.session_id.clone();
+            let root = ctx.root_session_id.clone();
+            // A session deleted while this tool call was in flight must not gain a
+            // new sub-agent: `register_killable` answers `false` and cancels the
+            // per-task token, so nothing is spawned for a conversation that is gone.
+            if !crate::react::bg_gate::register_killable(&owner, &root, &token, &bg_cancel).await {
+                return ToolOutput::err(
+                    "The session was deleted before this background task could start; nothing was started.",
+                );
+            }
             // A background sub-agent outlives this tool call, so everything it
             // inherits must be owned by the spawned task: Stop on the parent
             // session still has to reach it, and its frames still have to be
             // stamped with the real conversation id.
             let parent = parent_run_with_cancel(ctx, bg_cancel);
-            let notice_ctx = (
-                ctx.session_id.clone(),
-                agent_name.to_string(),
-                description.to_string(),
-            );
+            let agent_name = agent_name.to_string();
+            let description = description.to_string();
+            // Clones for the response below: the task owns the originals.
+            let token_for_task = token.clone();
+            let description_for_task = description.clone();
+            let root_for_task = root.clone();
 
             tokio::spawn(async move {
                 let (tx, _rx) = mpsc::unbounded_channel::<Frame>();
                 // Use the provided frame_tx if available, else a dummy
                 let sender = frame_tx.unwrap_or(tx);
-                let result = orch
-                    .execute_task(task, model, settings, ws, sender, parent)
-                    .await;
-                let output = if result.success {
-                    result.output
-                } else {
-                    format!("ERROR: sub-agent failed: {}", result.output)
-                };
-                BG_RESULTS.lock().await.insert(token_clone.clone(), output.clone());
-                // P3: completion notice + gate release. The summary is capped:
-                // the notice is re-sent with the history every turn.
-                let (owner, name, desc) = notice_ctx;
-                let summary: String = output.chars().take(600).collect();
-                let notice = crate::react::bg_gate::render_subagent_notice(
-                    &token_clone, None, &name, &desc, result.success, &summary,
-                );
-                crate::react::bg_gate::publish(&owner, notice).await;
-                crate::react::bg_gate::unregister_running(&token_clone).await;
+                run_background_subagent(
+                    orch, task, model, settings, ws, sender, parent, token_for_task, owner,
+                    root_for_task, agent_name, description_for_task, None,
+                )
+                .await;
             });
 
             ToolOutput::ok(format!(
@@ -275,7 +452,9 @@ impl Tool for MultitaskTool {
                         "type": "object",
                         "properties": {
                             "index": {"type": "integer"},
-                            "agent_name": {"type": "string"},
+                            // 【2026-12 · 精简】与 `task` 同口径：不点名已删除的内置
+                            // 代理，改为指向花名册，否则模型会照着不存在名字重试。
+                            "agent_name": {"type": "string", "description": "Sub-agent name from the <available_agents> roster (built-ins: 'explore', 'plan', 'general')"},
                             "prompt": {"type": "string"},
                             "description": {"type": "string"},
                             "background": {"type": "boolean"}
@@ -307,6 +486,10 @@ impl Tool for MultitaskTool {
         // submission order afterwards: concurrent completion must not reorder the
         // response, which the model reads positionally.
         let mut fg_handles: Vec<tokio::task::JoinHandle<(usize, String, String)>> = Vec::new();
+        // Background entries whose session was deleted before they could start.
+        // Reported explicitly rather than silently dropped, so the model is not
+        // left waiting on tokens that were never issued.
+        let mut bg_rejected: Vec<(usize, String)> = Vec::new();
 
         for t in &tasks {
             let index = t["index"].as_u64().unwrap_or(0) as usize;
@@ -331,43 +514,39 @@ impl Tool for MultitaskTool {
                 let orch = ORCHESTRATOR.clone();
                 let ws = ctx.workspace.clone();
                 let frame_tx = ctx.frame_tx.clone();
-                let token_clone = token.clone();
                 let m = model.clone();
                 let s = settings.clone();
                 // P3: register before spawn (same ordering rule as `task`).
                 // Per-task child token so the UI can terminate this one alone.
                 let bg_cancel = ctx.cancel.child_token();
-                crate::react::bg_gate::register_killable(&ctx.session_id, &token, &bg_cancel).await;
+                // Same two-scope rule as `task`: this run for gate + notice, the
+                // real conversation for Stop + deletion.
+                let owner = ctx.session_id.clone();
+                let root = ctx.root_session_id.clone();
+                if !crate::react::bg_gate::register_killable(&owner, &root, &token, &bg_cancel).await {
+                    // The session was deleted while this batch was being built:
+                    // start nothing for a conversation that no longer exists.
+                    bg_rejected.push((index, description.to_string()));
+                    continue;
+                }
                 let parent = parent_run_with_cancel(ctx, bg_cancel);
-                let notice_ctx = (
-                    ctx.session_id.clone(),
-                    agent_name.to_string(),
-                    description.to_string(),
-                    index,
-                );
+                let agent_name = agent_name.to_string();
+                let description = description.to_string();
+                // Clones for the submitted-rows list below: the task owns the originals.
+                let token_for_task = token.clone();
+                let description_for_task = description.clone();
+                let root_for_task = root.clone();
 
                 tokio::spawn(async move {
                     let (tx, _rx) = mpsc::unbounded_channel::<Frame>();
                     let sender = frame_tx.unwrap_or(tx);
-                    let result = orch
-                        .execute_task(task, m, s, ws, sender, parent)
-                        .await;
-                    let output = if result.success {
-                        result.output
-                    } else {
-                        format!("ERROR: sub-agent failed: {}", result.output)
-                    };
-                    BG_RESULTS.lock().await.insert(token_clone.clone(), output.clone());
-                    // P3: notice + gate release (same pairing as `task`).
-                    let (owner, name, desc, idx) = notice_ctx;
-                    let summary: String = output.chars().take(600).collect();
-                    let notice = crate::react::bg_gate::render_subagent_notice(
-                        &token_clone, Some(idx), &name, &desc, result.success, &summary,
-                    );
-                    crate::react::bg_gate::publish(&owner, notice).await;
-                    crate::react::bg_gate::unregister_running(&token_clone).await;
+                    run_background_subagent(
+                        orch, task, m, s, ws, sender, parent, token_for_task, owner,
+                        root_for_task, agent_name, description_for_task, Some(index),
+                    )
+                    .await;
                 });
-                bg_tokens.push((index, token, description.to_string()));
+                bg_tokens.push((index, token, description));
             } else {
                 let orch = ORCHESTRATOR.clone();
                 let ws = ctx.workspace.clone();
@@ -420,6 +599,16 @@ impl Tool for MultitaskTool {
                 ));
             }
             out.push_str("</multitask_background>");
+        }
+        if !bg_rejected.is_empty() {
+            out.push_str("\n<multitask_not_started>\n");
+            for (index, desc) in &bg_rejected {
+                out.push_str(&format!(
+                    "<rejected index=\"{}\"><description>{}</description>reason: the session was deleted before this background task could start</rejected>\n",
+                    index, desc
+                ));
+            }
+            out.push_str("</multitask_not_started>");
         }
         ToolOutput::ok(out)
     }
@@ -480,41 +669,67 @@ impl Tool for AwaitTasksTool {
 /// The polling loop itself, factored out so `execute` can bracket it with the
 /// `bg_polling` start/end frames without duplicating the result formatting.
 async fn await_tokens_inner(tokens: &[String], timeout_secs: u64) -> String {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-        let mut out = String::from("<await_results>\n");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut out = String::from("<await_results>\n");
 
-        for token in tokens {
-            // Poll for completion
-            let mut result: Option<String> = None;
-            loop {
-                {
-                    let results = BG_RESULTS.lock().await;
-                    if let Some(r) = results.get(token) {
-                        result = Some(r.clone());
-                        break;
-                    }
-                }
-                if tokio::time::Instant::now() > deadline {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for token in tokens {
+        let claim = loop {
+            let claim = {
+                let mut results = BG_RESULTS.lock().await;
+                claim_bg_result(&mut results, token)
+            };
+            if !matches!(claim, Claim::Missing) {
+                break claim;
             }
-            match result {
-                Some(r) => {
-                    // Remove from registry after collection
-                    BG_RESULTS.lock().await.remove(token);
-                    out.push_str(&format!("<result token=\"{}\" status=\"completed\">\n{}\n</result>\n", token, r));
-                }
-                None => {
+            // Nothing to collect *yet*, or nothing to collect at all. A token is
+            // registered as running before its task is spawned and stays
+            // registered until after its result is stored, so "not registered and
+            // no result" is final: the task was never started (the session was
+            // deleted first), or its result was already collected / evicted.
+            // Waiting out the full timeout on such a token only stalls the turn
+            // (up to `timeout_seconds` per token) on an answer that cannot come.
+            //
+            // Both exits re-claim once: the task settles between the claim above
+            // and this check, and reporting "unknown"/"timeout" for a result that
+            // is sitting in the registry would be a lie the model acts on.
+            let done = !crate::react::bg_gate::is_running(token).await;
+            if done || tokio::time::Instant::now() > deadline {
+                let mut results = BG_RESULTS.lock().await;
+                break claim_bg_result(&mut results, token);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        match claim {
+            Claim::Completed(r) => {
+                out.push_str(&format!(
+                    "<result token=\"{}\" status=\"completed\">\n{}\n</result>\n",
+                    token, r
+                ));
+            }
+            Claim::Expired => {
+                out.push_str(&format!(
+                    "<result token=\"{}\" status=\"expired\">The result was discarded after {}s without being collected</result>\n",
+                    token, BG_RESULT_TTL.as_secs()
+                ));
+            }
+            Claim::Missing => {
+                let still_running = crate::react::bg_gate::is_running(token).await;
+                if still_running {
                     out.push_str(&format!(
                         "<result token=\"{}\" status=\"timeout\">Task did not complete within {}s</result>\n",
                         token, timeout_secs
                     ));
+                } else {
+                    out.push_str(&format!(
+                        "<result token=\"{}\" status=\"unknown\">No such background task: it never started, or its result was already collected</result>\n",
+                        token
+                    ));
                 }
             }
         }
-        out.push_str("</await_results>");
-        out
+    }
+    out.push_str("</await_results>");
+    out
 }
 
 // ─── generate ───────────────────────────────────────────────────────────
@@ -594,7 +809,10 @@ impl Tool for GenerateTool {
                 "name": {"type": "string", "description": "Unique English identifier of the sub-agent (e.g. code_reviewer)"},
                 "description": {"type": "string", "description": "A concise description of this agent's role, so the main agent can recognize and call it later"},
                 "systemPrompt": {"type": "string", "description": "The core instruction set. It must cover the role identity, skill scope, output format rules and negative constraints (no filler)"},
-                "tools": {"type": "array", "items": {"type": "string"}, "description": "Tool permissions granted to the sub-agent (never select everything — only what the task needs). Choose from: read/write/edit/glob/grep/list/bash/skill/code/todo/webfetch/websearch/codesearch/pi/task/*"},
+                // 【2026-12 · 精简】名单必须只列**本内核真实存在**的工具。上一版列了
+                // `code`，而该工具早已随其它低流量工具一并移除（`expand_one` 静默丢弃
+                // 它）——模型照着填 `tools: ["code"]` 会写出一个零能力代理文件。
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "Tool permissions granted to the sub-agent (never select everything — only what the task needs). Choose from: read/write/edit/glob/grep/list/bash/skill/todo/webfetch/websearch/codesearch/pi/*. Delegation tools (task/multitask/await_tasks) are not available to sub-agents and are dropped if listed. Names this kernel does not have are dropped too."},
                 "skills": {"type": "array", "items": {"type": "string"}, "description": "Identifiers of the specific expert skills this sub-agent has"},
                 "saveToFile": {"type": "boolean", "description": "Whether to persist it as a global agent reusable across projects. true=global (~/.gwork/agents, visible to every project); false=project-local (<workspace>/.gwork/agents). Defaults to false."}
             },
@@ -631,9 +849,48 @@ impl Tool for GenerateTool {
                     .collect()
             })
             .unwrap_or_default();
+        // 【2026-12 · 禁止嵌套】Strip delegation verbs before writing the file, so a
+        // generated definition never advertises a capability the loader will refuse
+        // to grant. `agents::expand_one` is the real choke point — it covers
+        // built-ins and hand-written user files too — but a definition that lists
+        // `task` and silently runs without it is a lie the next reader has to
+        // discover. Filtering here also makes the "only task was requested" case a
+        // clear error instead of a zero-capability agent.
+        //
+        // The same reasoning applies to *any* name the loader would silently drop
+        // (`code`, `lsp`, …): writing them to disk produces an agent that looks
+        // capable and runs with nothing. So the file gets the **loaded** whitelist,
+        // not the requested one — and a definition that would load with no tools at
+        // all is rejected outright rather than written.
+        let requested_delegation = tools
+            .iter()
+            .filter(|t| crate::agents::DELEGATION_TOOLS.contains(&t.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let requested_tools = tools.clone();
+        let tools: Vec<String> = crate::agents::AgentDefinition::from_markdown(
+            &render_agent_markdown(&name, &description, &system_prompt, &requested_tools, &[]),
+            &name,
+            crate::agents::AgentScope::Workspace,
+        )
+        .tools;
         // An agent with no tools can do nothing; Java rejects this too
         // (`AgentFactory` gates the whole tool-assembly block on a non-empty list).
         if tools.is_empty() {
+            if !requested_delegation.is_empty() {
+                return ToolOutput::err(format!(
+                    "ERROR: {} cannot be granted — a sub-agent may not delegate to other sub-agents. \
+                     Give it real execution tools (read/write/edit/glob/grep/list/bash/...) instead.",
+                    requested_delegation.join(", ")
+                ));
+            }
+            if !requested_tools.is_empty() {
+                return ToolOutput::err(format!(
+                    "ERROR: none of the requested tools ({}) exist in this kernel, so the sub-agent \
+                     would have no execution capability. Choose from: read/write/edit/glob/grep/list/bash/skill/todo/webfetch/websearch/codesearch/pi/*.",
+                    requested_tools.join(", ")
+                ));
+            }
             return ToolOutput::err(
                 "ERROR: at least one tool must be specified (tools), otherwise the sub-agent has no execution capability.",
             );
@@ -863,6 +1120,267 @@ mod tests {
         }
     }
 
+    // ─── background settlement ───────────────────────────────────────────────
+
+    /// Every background spawn must settle through [`run_background_subagent`].
+    ///
+    /// The inline version it replaced could only finish by reaching
+    /// `unregister_running`, and a panicking `execute_task` never does — the
+    /// entry (with its kill token) then stayed in the registry forever, the
+    /// session's background gate stayed armed, and the row could not be stopped
+    /// or collected: the "keeps running in the background and cannot be killed"
+    /// report. Asserted per spawn site, since fixing one and leaving the other is
+    /// exactly how this file's earlier bugs shipped.
+    #[test]
+    fn every_background_spawn_settles_through_the_guarded_helper() {
+        let src = production_src();
+        for tool in ["TaskTool", "MultitaskTool"] {
+            let body = src
+                .split_once(&format!("impl Tool for {tool}"))
+                .unwrap_or_else(|| panic!("{tool} impl present"))
+                .1;
+            let body = body.split("impl Tool for").next().unwrap_or(body);
+            let spawns = body.matches("run_background_subagent(").count();
+            assert_eq!(
+                spawns, 1,
+                "{tool} must delegate its background spawn to run_background_subagent"
+            );
+            assert!(
+                !body.contains("BG_RESULTS.lock().await.insert"),
+                "{tool} must not write results inline: a panic would skip the release"
+            );
+        }
+    }
+
+    /// The helper must catch the unwind *and* still release the registry entry.
+    /// Order matters: releasing before storing would let `await_tasks` report a
+    /// timeout for a task that had in fact finished.
+    #[test]
+    fn the_settlement_helper_survives_a_panic_and_releases_the_entry() {
+        let src = production_src();
+        let body = src
+            .split_once("async fn run_background_subagent(")
+            .expect("helper present")
+            .1
+            .split_once("pub struct TaskTool;")
+            .expect("helper ends before the task tool")
+            .0;
+        assert!(
+            body.contains("catch_unwind()"),
+            "a panicking sub-agent must not skip the registry release"
+        );
+        for needle in [
+            "store_bg_result(&token",
+            "publish(&owner",
+            "unregister_running(&token)",
+        ] {
+            assert!(body.contains(needle), "settlement lost `{needle}`");
+        }
+        let store_at = body.find("store_bg_result(").unwrap();
+        let release_at = body.find("unregister_running(").unwrap();
+        assert!(
+            store_at < release_at,
+            "the result must be retrievable before the entry is released"
+        );
+    }
+
+    /// Uncollected results must not accumulate for the life of the process.
+    /// `await_tasks` only removes what it hands to the model, so a killed or
+    /// abandoned task's full answer stayed in memory forever.
+    #[tokio::test]
+    async fn uncollected_results_are_evicted_rather_than_accumulating() {
+        {
+            let mut results = BG_RESULTS.lock().await;
+            results.clear();
+        }
+        for i in 0..(BG_RESULT_MAX + 10) {
+            store_bg_result(&format!("evict-{}", i), "owner-evict", "x".repeat(1024)).await;
+        }
+        let retained = BG_RESULTS.lock().await.len();
+        assert!(
+            retained <= BG_RESULT_MAX,
+            "the registry must stay bounded, retained {}",
+            retained
+        );
+        // The newest survive; the oldest are the ones dropped.
+        let results = BG_RESULTS.lock().await;
+        let newest = format!("evict-{}", BG_RESULT_MAX + 9);
+        assert!(results.contains_key(&newest), "the newest result must survive");
+        assert!(
+            !results.contains_key("evict-0"),
+            "the oldest result must be the one evicted"
+        );
+        drop(results);
+        BG_RESULTS.lock().await.clear();
+    }
+
+    /// A result older than the TTL must not be handed out just because nothing
+    /// new arrived to trigger a sweep. Expiry used to run only inside
+    /// `store_bg_result`, so in an idle process an hour-old answer stayed both
+    /// resident and collectable forever.
+    #[tokio::test]
+    async fn an_expired_result_is_dropped_when_it_is_asked_for() {
+        {
+            let mut results = BG_RESULTS.lock().await;
+            results.clear();
+            results.insert(
+                "stale-token".to_string(),
+                BgResult {
+                    output: "ancient answer".to_string(),
+                    at: std::time::Instant::now() - (BG_RESULT_TTL + std::time::Duration::from_secs(1)),
+                    owner: "owner-stale".to_string(),
+                },
+            );
+        }
+        let out = await_tokens_inner(&["stale-token".to_string()], 1).await;
+        assert!(out.contains("status=\"expired\""), "got: {out}");
+        assert!(!out.contains("ancient answer"), "an expired result must not be delivered");
+        assert!(
+            !BG_RESULTS.lock().await.contains_key("stale-token"),
+            "the expired entry must be removed, not left resident"
+        );
+    }
+
+    /// Exactly one collector may take a finished result. The old shape cloned the
+    /// answer under a read lock and removed the entry only afterwards, so two
+    /// concurrent `await_tasks` calls on the same token both received the full
+    /// answer and the model could act on one sub-agent's result twice.
+    #[tokio::test]
+    async fn a_finished_result_can_only_be_collected_once() {
+        {
+            let mut results = BG_RESULTS.lock().await;
+            results.clear();
+        }
+        store_bg_result("once-token", "owner-once", "the answer".to_string()).await;
+        let first = await_tokens_inner(&["once-token".to_string()], 1).await;
+        let second = await_tokens_inner(&["once-token".to_string()], 1).await;
+        assert!(first.contains("status=\"completed\""), "got: {first}");
+        assert!(first.contains("the answer"));
+        assert!(
+            !second.contains("the answer"),
+            "the second collector must not receive the same result again: {second}"
+        );
+        assert!(
+            second.contains("status=\"unknown\""),
+            "an uncollectable token must be reported as such, not as a timeout: {second}"
+        );
+    }
+
+    /// A token whose task was never started must not stall the turn for the whole
+    /// timeout: with nothing registered and nothing stored, no answer can ever
+    /// arrive.
+    #[tokio::test]
+    async fn a_token_that_never_started_returns_at_once() {
+        {
+            let mut results = BG_RESULTS.lock().await;
+            results.clear();
+        }
+        let started = std::time::Instant::now();
+        let out = await_tokens_inner(&["never-started".to_string()], 300).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "an uncollectable token must not wait out the timeout"
+        );
+        assert!(out.contains("status=\"unknown\""), "got: {out}");
+    }
+
+    /// A deleted session must not receive results from work it already cancelled:
+    /// the settling task would otherwise insert an answer nobody can collect and
+    /// publish a notice into a queue nobody will drain.
+    #[tokio::test]
+    async fn a_deleted_session_keeps_neither_results_nor_notices() {
+        {
+            let mut results = BG_RESULTS.lock().await;
+            results.clear();
+        }
+        let root = "owner-deleted-before-settle";
+        let sub = format!("sub-{}", root);
+        crate::react::bg_gate::revive(root).await;
+        crate::react::bg_gate::discard(root).await;
+
+        store_bg_result("gone-token", root, "orphan answer".to_string()).await;
+        assert!(
+            !BG_RESULTS.lock().await.contains_key("gone-token"),
+            "a deleted session's result must not enter the registry"
+        );
+        // A nested task settles against its own (`sub-*`) owner for the notice,
+        // but the conversation behind it is gone, so that must be dropped too.
+        crate::react::bg_gate::publish(&sub, root, "orphan notice".to_string()).await;
+        assert!(
+            crate::react::bg_gate::drain(&sub).await.is_empty(),
+            "a deleted conversation must not regain a sub-run notice queue"
+        );
+        // A new conversation reusing the id is not the deleted one.
+        crate::react::bg_gate::revive(root).await;
+        store_bg_result("reborn-token", root, "fresh answer".to_string()).await;
+        assert!(
+            BG_RESULTS.lock().await.contains_key("reborn-token"),
+            "a revived session must be able to store results again"
+        );
+        drop_results_of(root).await;
+        assert!(
+            BG_RESULTS.lock().await.is_empty(),
+            "deleting a session must forget the results nobody can collect"
+        );
+    }
+
+    /// Both spawn sites must register with **both** scopes. A sub-agent's own id
+    /// is synthetic (`sub-*`): it has to keep arming and reporting to that run's
+    /// gate, while Stop / deletion — which can only ever name the real
+    /// conversation — must still reach the task. Registering by the run id alone
+    /// left a nested background task unreachable by either, which is how it
+    /// survived the delegation chain that started it.
+    #[test]
+    fn background_tasks_are_scoped_to_their_run_and_their_conversation() {
+        let src = production_src();
+        for tool in ["TaskTool", "MultitaskTool"] {
+            let body = src
+                .split_once(&format!("impl Tool for {tool}"))
+                .unwrap_or_else(|| panic!("{tool} impl present"))
+                .1;
+            let body = body.split("impl Tool for").next().unwrap_or(body);
+            assert!(
+                body.contains("let owner = ctx.session_id.clone();"),
+                "{tool} must keep the run as gate/notice owner"
+            );
+            assert!(
+                body.contains("let root = ctx.root_session_id.clone();"),
+                "{tool} must carry the real conversation id for Stop / deletion"
+            );
+            assert!(
+                body.contains("register_killable(&owner, &root, &token, &bg_cancel)"),
+                "{tool} must register both scopes"
+            );
+            assert!(
+                body.contains("if !crate::react::bg_gate::register_killable("),
+                "{tool} must refuse to spawn when registration is rejected (deleted session)"
+            );
+        }
+    }
+
+    /// A result must be attributed to the conversation, not to the (possibly
+    /// synthetic `sub-*`) run that produced it: session deletion drops results by
+    /// conversation, and a nested run may be over by the time anyone collects.
+    #[test]
+    fn results_are_stored_against_the_conversation() {
+        let src = production_src();
+        let body = src
+            .split_once("async fn run_background_subagent(")
+            .expect("helper present")
+            .1
+            .split_once("pub struct TaskTool;")
+            .expect("helper ends before the task tool")
+            .0;
+        assert!(
+            body.contains("store_bg_result(&token, &root,"),
+            "the settlement must store the result against the conversation: {body}"
+        );
+        assert!(
+            body.contains("publish(&owner, &root,"),
+            "the notice must go to the owner run's gate, tagged with its conversation"
+        );
+    }
+
     // ─── generate ────────────────────────────────────────────────────
 
     fn scratch_ws(tag: &str) -> std::path::PathBuf {
@@ -1019,6 +1537,47 @@ mod tests {
             )
             .await;
         assert!(out.is_error && out.text.contains("at least one tool"), "{}", out.text);
+
+        // 【2026-12 · codereview】工具名全部是本内核不存在的名字时，同样必须拒绝。
+        // 上一版只过滤委派动词，模型若照着旧 schema 填 `tools: ["code"]`，会写出一个
+        // 看起来有能力、加载后工具池为空的代理文件——`expand_one` 对未知名字静默丢弃。
+        let out = GenerateTool
+            .execute(
+                serde_json::json!({"name": "ghost", "description": "d", "systemPrompt": "p", "tools": ["code", "lsp"]}),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_error, "a zero-capability agent must not be written: {}", out.text);
+        assert!(out.text.contains("none of the requested tools"), "{}", out.text);
+        assert!(
+            !ws.join(".gwork").join("agents").join("ghost.md").exists(),
+            "no definition file may be written for a rejected agent"
+        );
+
+        // 委派动词单独请求时必须报「不可委派」，而不是「工具不存在」——两种原因不同，
+        // 模型据此给出的修正动作也不同。
+        let out = GenerateTool
+            .execute(
+                serde_json::json!({"name": "nester", "description": "d", "systemPrompt": "p", "tools": ["task", "multitask"]}),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_error && out.text.contains("may not delegate"), "{}", out.text);
+        assert!(!ws.join(".gwork").join("agents").join("nester.md").exists());
+
+        // 委派动词与真实工具混填时，真实工具必须保留、委派动词必须被剥离。
+        let out = GenerateTool
+            .execute(
+                serde_json::json!({"name": "mixed", "description": "d", "systemPrompt": "p", "tools": ["read", "task"]}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.text);
+        let body = std::fs::read_to_string(ws.join(".gwork").join("agents").join("mixed.md")).unwrap();
+        let def = crate::agents::AgentDefinition::from_markdown(&body, "mixed", crate::agents::AgentScope::Workspace);
+        assert!(def.tools.contains(&"read".to_string()), "{:?}", def.tools);
+        assert!(!def.tools.contains(&"task".to_string()), "delegation must not survive: {:?}", def.tools);
+        assert!(!def.can_delegate);
 
         // Illegal characters.
         let out = GenerateTool

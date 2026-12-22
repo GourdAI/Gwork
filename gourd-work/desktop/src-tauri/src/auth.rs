@@ -95,7 +95,7 @@ pub struct AuthStatus {
     pub user_id: i64,
     /// access token 的到期时间（Unix 秒），前端仅用于展示。
     pub access_expires_at: i64,
-/// 会话绝对上限到期时间（Unix 秒，来自 session.created_at + 365 天）。
+    /// 会话绝对上限到期时间（Unix 秒，来自 session.created_at + 365 天）。
     pub session_expires_at: i64,
     /// 非成功态的提示（如「后台暂不可用」），成功为空。
     pub message: String,
@@ -157,7 +157,13 @@ pub struct AuthState {
 /// `/api/status` 不需要 Origin，故这里不带任何会话凭据，纯粹比连通性与正确性。
 async fn probe_host(client: reqwest::Client, host: &str) -> bool {
     let url = format!("{host}/api/status");
-    let Some(resp) = client.get(&url).header("Accept", "application/json").send().await.ok() else {
+    let Some(resp) = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()
+    else {
         return false;
     };
     let status = resp.status().as_u16();
@@ -499,8 +505,8 @@ fn encrypt_password_v2(password: &str, public_key_pem: &str, kid: &str) -> Resul
     let wrapped = public_key
         .encrypt(&mut rand::thread_rng(), padding, &aes_key)
         .map_err(|e| format!("密码加密失败: {}", e))?;
-    let cipher = Aes256Gcm::new_from_slice(&aes_key)
-        .map_err(|e| format!("密码加密初始化失败: {}", e))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(&aes_key).map_err(|e| format!("密码加密初始化失败: {}", e))?;
     let aad = format!("password-v2:{}", kid);
     let ct = cipher
         .encrypt(
@@ -614,11 +620,7 @@ impl AuthState {
         if email.is_empty() {
             return Err("请先填写邮箱地址".to_string());
         }
-        let mut url = format!(
-            "{}/api/verification?email={}",
-            self.host(),
-            urlenc(email)
-        );
+        let mut url = format!("{}/api/verification?email={}", self.host(), urlenc(email));
         if !captcha_ticket.is_empty() {
             url.push_str(&format!("&captcha_ticket={}", urlenc(captcha_ticket)));
         }
@@ -631,7 +633,10 @@ impl AuthState {
             .await
             .map_err(|e| format!("无法连接后台: {}", e))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
         let v: serde_json::Value = serde_json::from_str(&body)
             .map_err(|_| format!("后台返回无法解析（{}）", status.as_u16()))?;
         let msg = v
@@ -718,7 +723,10 @@ impl AuthState {
                 }
             };
             let status = resp.status();
-            let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("读取响应失败: {}", e))?;
             let v: serde_json::Value = serde_json::from_str(&body)
                 .map_err(|_| format!("后台返回无法解析（{}）", status.as_u16()))?;
             if !status.is_success() || v.get("success").and_then(|x| x.as_bool()) != Some(true) {
@@ -743,13 +751,20 @@ impl AuthState {
         Err(last_err)
     }
 
-    /// 校验滑动坐标换取一次性 captcha_ticket（admin: POST /api/captcha/slider/verify）。
+    /// 校验滑动坐标与拖动轨迹换取一次性 captcha_ticket（admin: POST /api/captcha/slider/verify）。
     /// 坐标必须是**原图像素**（前端按显示缩放换算后再调用）。
+    ///
+    /// `purpose` 与 `trail` 必传：后台行为校验会拒绝无轨迹、点数不足、耗时过短、
+    /// 轨迹终点与提交坐标不一致的请求（service/slidercaptcha/behavior.go），
+    /// 票据在签发时写入用途、消费时精确比对。
     pub async fn captcha_verify(
         &self,
         id: &str,
         x: i64,
         y: i64,
+        purpose: &str,
+        trail_t: &[i64],
+        trail_x: &[i64],
     ) -> Result<String, String> {
         self.ensure_host().await;
         let url = format!("{}/api/captcha/slider/verify", self.host());
@@ -758,12 +773,22 @@ impl AuthState {
             .post(&url)
             .header("Origin", request_origin(&self.host()))
             .header("Accept", "application/json")
-            .json(&serde_json::json!({ "id": id, "x": x, "y": y }))
+            .json(&serde_json::json!({
+                "id": id,
+                "x": x,
+                "y": y,
+                "purpose": purpose,
+                "trail_t": trail_t,
+                "trail_x": trail_x,
+            }))
             .send()
             .await
             .map_err(|e| format!("无法连接后台: {}", e))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
         let v: serde_json::Value = serde_json::from_str(&body)
             .map_err(|_| format!("后台返回无法解析（{}）", status.as_u16()))?;
         if !status.is_success() || v.get("success").and_then(|x| x.as_bool()) != Some(true) {
@@ -914,10 +939,7 @@ fn parse_api_response<T: for<'de> Deserialize<'de>>(
 /// 同一句会话错误，用户和日志都看不到真因。现在统一先解析响应体：
 /// 错误响应原样透出后台 message/code，只有「业务成功且是标准登录 data」
 /// 才有资格要求 Cookie。
-fn parse_login_response(
-    status: reqwest::StatusCode,
-    body: &str,
-) -> Result<AuthData, String> {
+fn parse_login_response(status: reqwest::StatusCode, body: &str) -> Result<AuthData, String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|_| {
         // 404 + HTML 是「请求打到了静态官网/网关而非 new-api」的典型特征，
         // 给一句可执行的线索，别再让它退化成 Set-Cookie 缺失。
@@ -927,21 +949,15 @@ fn parse_login_response(
             format!("后台返回无法解析（HTTP {}）", status.as_u16())
         }
     })?;
-    let business_ok = status.is_success()
-        && v.get("success").and_then(|x| x.as_bool()) == Some(true);
+    let business_ok =
+        status.is_success() && v.get("success").and_then(|x| x.as_bool()) == Some(true);
     if business_ok {
         let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
         // admin `StartLoginVerification` 成功时返回 challenge（2FA / 邮箱
         // challenge），data 里没有 access_token，也不发 Cookie。桌面端暂不支持
         // 两步流程，必须明确报错而不是被当成「Set-Cookie 缺失」或解析失败。
-        if data
-            .get("require_verification")
-            .and_then(|x| x.as_bool())
-            == Some(true)
-        {
-            return Err(
-                "该账号需要额外验证（两步验证/邮箱验证），请先在网页端完成".to_string(),
-            );
+        if data.get("require_verification").and_then(|x| x.as_bool()) == Some(true) {
+            return Err("该账号需要额外验证（两步验证/邮箱验证），请先在网页端完成".to_string());
         }
     }
     // 错误分支（含 HTTP 200 + success:false、缺 success 字段的异常 JSON）
@@ -1214,7 +1230,9 @@ pub async fn prime_official_credential(
     let models = match fetch_official_models_checked(state, &key).await {
         Some(models) => models,
         None => {
-            tracing::debug!("official /v1/models unavailable during prime; keeping the cached model list");
+            tracing::debug!(
+                "official /v1/models unavailable during prime; keeping the cached model list"
+            );
             gourd_work_core::official::get()
                 .filter(|existing| existing.user_id == s.user_id)
                 .map(|existing| existing.models)
@@ -1222,14 +1240,21 @@ pub async fn prime_official_credential(
         }
     };
     // set 前复核代际：登出/换账号期间启动的旧 prime 不能覆盖新会话的凭据。
-    let outcome = gourd_work_core::official::set_if(generation, gourd_work_core::official::OfficialCredential {
-        key,
-        // 记录凭据是从哪个站点取的：账号链路与模型 relay 必须同一 host。
-        base_url: gourd_work_core::official::base_url(),
-        user_id: s.user_id,
-        username: if s.display_name.is_empty() { s.username.clone() } else { s.display_name.clone() },
-        models,
-    });
+    let outcome = gourd_work_core::official::set_if(
+        generation,
+        gourd_work_core::official::OfficialCredential {
+            key,
+            // 记录凭据是从哪个站点取的：账号链路与模型 relay 必须同一 host。
+            base_url: gourd_work_core::official::base_url(),
+            user_id: s.user_id,
+            username: if s.display_name.is_empty() {
+                s.username.clone()
+            } else {
+                s.display_name.clone()
+            },
+            models,
+        },
+    );
     if !outcome.written {
         tracing::warn!("official credential prime discarded: session changed during fetch");
     }
@@ -1319,10 +1344,7 @@ impl AuthState {
         // active 到绝对上限到期。见 revoke_superseded_session_request。
         let superseded = self.snapshot();
         // 滑块人机校验票据作为 query 参数（中间件优先读 query）
-        let url = with_captcha_ticket(
-            &format!("{}/api/user/login", self.host()),
-            captcha_ticket,
-        );
+        let url = with_captcha_ticket(&format!("{}/api/user/login", self.host()), captcha_ticket);
         let mut payload = serde_json::json!({ "username": username, "password": password });
         // 是否需要加密，只问 /api/user/login/encryption-key 这一个端点。
         // 不再依赖 /api/status 的探测结果 —— 见 login_encryption 的说明。
@@ -1361,10 +1383,12 @@ impl AuthState {
         // 旧实现先 `.ok_or_else("Set-Cookie 缺失")`，把 404 HTML、密码错误、
         // 限流、2FA challenge 这些本就不会带 Cookie 的响应全部伪装成会话错误。
         let refresh = extract_set_cookie(resp.headers(), REFRESH_COOKIE_NAME);
-        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
         let data: AuthData = parse_login_response(status, &body)?;
-        let refresh = refresh
-            .ok_or_else(|| "后台未返回登录会话（Set-Cookie 缺失）".to_string())?;
+        let refresh = refresh.ok_or_else(|| "后台未返回登录会话（Set-Cookie 缺失）".to_string())?;
         if data.access_token.is_empty() || data.session.sid.is_empty() {
             // 两阶段验证（2FA / 邮箱 challenge）会返回非标准 data，桌面端
             // 暂不支持；明确报错而不是静默当成登录成功。
@@ -1455,7 +1479,10 @@ impl AuthState {
             .await
             .map_err(|e| format!("无法连接后台: {}", e))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
         // 注册响应没有 data 字段，单独按 success 判定。
         parse_register_response(status, &body)?;
         // 滑块模式下后台随成功响应下发一张短寿命 ticket，供「注册即登录」的
@@ -1512,7 +1539,10 @@ impl AuthState {
         // 轮换后的新 cookie；服务端异常时可能没有，保留旧值以免丢会话。
         let rotated = extract_set_cookie(resp.headers(), REFRESH_COOKIE_NAME)
             .unwrap_or_else(|| current.refresh_token.clone());
-        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
         let data: AuthData = parse_api_response(status, &body)?;
         if data.access_token.is_empty() {
             return Err("后台刷新未返回访问令牌".to_string());
@@ -1697,7 +1727,10 @@ impl AuthState {
             .await
             .map_err(|e| format!("无法连接后台: {}", e))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("读取响应失败: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
         let result = parse_api_response(status, &body);
         if let Err(ref e) = result {
             // 任何鉴权请求若被服务端判定「会话已死」，都不能继续留着模型 key，
@@ -1815,7 +1848,10 @@ enum RefreshFailureAction {
     Propagate,
 }
 
-fn refresh_failure_action(access_token_remaining_secs: i64, terminal: bool) -> RefreshFailureAction {
+fn refresh_failure_action(
+    access_token_remaining_secs: i64,
+    terminal: bool,
+) -> RefreshFailureAction {
     if terminal || access_token_remaining_secs <= 0 {
         RefreshFailureAction::Propagate
     } else {
@@ -1905,7 +1941,11 @@ pub async fn auth_login(
 ) -> Result<AuthStatus, String> {
     let state = state_of(&app)?;
     let status = state
-        .login(&username, &password, captcha_ticket.as_deref().unwrap_or(""))
+        .login(
+            &username,
+            &password,
+            captcha_ticket.as_deref().unwrap_or(""),
+        )
         .await?;
     // 换账号 / 同账号重登：必须先清掉旧凭据再强制重取。否则 prime 的缓存
     // 命中（同 user_id 有非空 key）会跳过服务端查询，旧 key（可能已被删/
@@ -1960,15 +2000,20 @@ pub async fn auth_captcha_challenge(app: tauri::AppHandle) -> Result<CaptchaChal
     state_of(&app)?.captcha_challenge().await
 }
 
-/// 滑块人机校验：提交拖动终点（原图像素）换取一次性 captcha_ticket。
+/// 滑块人机校验：提交拖动终点（原图像素）+ 拖动轨迹换取一次性 captcha_ticket。
 #[tauri::command]
 pub async fn auth_captcha_verify(
     app: tauri::AppHandle,
     id: String,
     x: i64,
     y: i64,
+    purpose: String,
+    trail_t: Vec<i64>,
+    trail_x: Vec<i64>,
 ) -> Result<String, String> {
-    state_of(&app)?.captcha_verify(&id, x, y).await
+    state_of(&app)?
+        .captcha_verify(&id, x, y, &purpose, &trail_t, &trail_x)
+        .await
 }
 
 /// 后台是否要求先过滑块（captcha_provider == slider）。
@@ -2021,9 +2066,7 @@ const OFFICIAL_MODELS_POLL_INTERVAL: Duration = Duration::from_secs(300);
 /// 返回 [`gourd_work_core::official::WriteOutcome`]：`written` = 列表真的换了，
 /// 调用方等 `waiter` 落盘后通知前端重载模型下拉；没换 / 拉失败 / 未登录时
 /// `written == false`。
-async fn sync_official_model_list(
-    state: &AuthState,
-) -> gourd_work_core::official::WriteOutcome {
+async fn sync_official_model_list(state: &AuthState) -> gourd_work_core::official::WriteOutcome {
     use gourd_work_core::official::WriteOutcome;
     let Some(snapshot) = gourd_work_core::official::get() else {
         return WriteOutcome::default(); // 未登录 / 凭据已清：没有任何 key 可用，绝不凭列表造凭据
@@ -2151,7 +2194,11 @@ mod tests {
         assert!(!should_revoke_superseded("", "new-sid", "old-secret"));
         assert!(!should_revoke_superseded("", "", ""));
         // 后台复用同一个 Session（refresh 语义）：撤它就是撤自己，刚登录立刻掉线。
-        assert!(!should_revoke_superseded("same-sid", "same-sid", "old-secret"));
+        assert!(!should_revoke_superseded(
+            "same-sid",
+            "same-sid",
+            "old-secret"
+        ));
         // 缺 refresh token：logout 靠 Refresh Cookie 定位会话，请求必然被拒，
         // 白发一次网络没有意义。
         assert!(!should_revoke_superseded("old-sid", "new-sid", ""));
@@ -2221,12 +2268,22 @@ mod tests {
 
     #[test]
     fn terminal_errors_are_distinguished_from_transient_errors() {
-        assert!(is_session_terminal_error("Unauthorized [AUTH_SESSION_REVOKED]"));
-        assert!(is_session_terminal_error("Unauthorized [AUTH_UNAUTHORIZED]"));
-        assert!(!is_session_terminal_error("无法连接后台: connection timed out"));
+        assert!(is_session_terminal_error(
+            "Unauthorized [AUTH_SESSION_REVOKED]"
+        ));
+        assert!(is_session_terminal_error(
+            "Unauthorized [AUTH_UNAUTHORIZED]"
+        ));
+        assert!(!is_session_terminal_error(
+            "无法连接后台: connection timed out"
+        ));
         assert!(!is_session_terminal_error("后台返回 HTTP 500"));
-        assert!(!is_session_terminal_error("后台返回 HTTP 429 [AUTH_RATE_LIMIT]"));
-        assert!(!is_session_terminal_error("Forbidden [AUTH_ORIGIN_FORBIDDEN]"));
+        assert!(!is_session_terminal_error(
+            "后台返回 HTTP 429 [AUTH_RATE_LIMIT]"
+        ));
+        assert!(!is_session_terminal_error(
+            "Forbidden [AUTH_ORIGIN_FORBIDDEN]"
+        ));
         // 关键回归：宽泛的 "invalid" 子串（TLS/解析错误）绝不能被当作会话已死。
         assert!(!is_session_terminal_error("invalid peer certificate"));
     }
@@ -2246,13 +2303,24 @@ mod tests {
         let off = r#"{"success":true,"data":{"email_verification":false}}"#;
         let cfg = parse_status_config(200, off).expect("explicit false is a valid probe");
         assert!(!cfg.email_verification);
-        assert!(cfg.password_register_enabled, "missing flag defaults to allowed");
+        assert!(
+            cfg.password_register_enabled,
+            "missing flag defaults to allowed"
+        );
 
         for (status, body, why) in [
-            (200, r#"{"success":false,"message":"oops"}"#, "business error"),
+            (
+                200,
+                r#"{"success":false,"message":"oops"}"#,
+                "business error",
+            ),
             (200, r#"{"message":"proxy error"}"#, "missing success"),
             (200, r#"{"success":true,"data":{}}"#, "missing flag"),
-            (200, r#"{"success":true,"data":{"email_verification":"false"}}"#, "non-bool flag"),
+            (
+                200,
+                r#"{"success":true,"data":{"email_verification":"false"}}"#,
+                "non-bool flag",
+            ),
             (200, r#"{"success":true}"#, "missing data"),
             (200, "<html>200 ok</html>", "HTML body"),
             (404, ok, "static-site 404"),
@@ -2314,7 +2382,11 @@ mod tests {
         let html_404 = "<html><head><title>404 Not Found</title></head></html>";
         let err = parse_login_response(reqwest::StatusCode::NOT_FOUND, html_404).unwrap_err();
         assert!(err.contains("404"), "static-site 404 must surface: {}", err);
-        assert!(!err.contains("Set-Cookie"), "must not blame the cookie: {}", err);
+        assert!(
+            !err.contains("Set-Cookie"),
+            "must not blame the cookie: {}",
+            err
+        );
 
         // admin 业务错误是 HTTP 200 + success:false（ApiErrorT）。
         let err = parse_login_response(
@@ -2349,7 +2421,11 @@ mod tests {
         .to_string();
         let err = parse_login_response(reqwest::StatusCode::OK, &body).unwrap_err();
         assert!(err.contains("额外验证"), "{}", err);
-        assert!(!err.contains("Set-Cookie"), "must not blame the cookie: {}", err);
+        assert!(
+            !err.contains("Set-Cookie"),
+            "must not blame the cookie: {}",
+            err
+        );
     }
 
     #[test]
@@ -2387,12 +2463,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("Verification code is incorrect"));
-        let err = parse_register_response(
-            reqwest::StatusCode::OK,
-            r#"{"message":"proxy error"}"#,
-        )
-        .unwrap_err();
-        assert!(err.contains("proxy error"), "missing success must fail: {}", err);
+        let err = parse_register_response(reqwest::StatusCode::OK, r#"{"message":"proxy error"}"#)
+            .unwrap_err();
+        assert!(
+            err.contains("proxy error"),
+            "missing success must fail: {}",
+            err
+        );
         let err = parse_register_response(reqwest::StatusCode::NOT_FOUND, "<html>404</html>")
             .unwrap_err();
         assert!(err.contains("404"), "static-site 404 must surface: {}", err);
@@ -2513,7 +2590,10 @@ mod tests {
     fn backend_confirms_encryption_off_is_plaintext_login() {
         // admin GetPasswordEncryptionKey：未开启时只回 {enabled:false}
         let body = ok_body(serde_json::json!({ "enabled": false }));
-        assert_eq!(decide_login_encryption(200, &body), LoginEncryption::Disabled);
+        assert_eq!(
+            decide_login_encryption(200, &body),
+            LoginEncryption::Disabled
+        );
         assert!(!decide_login_encryption(200, &body).is_required());
     }
 
@@ -2525,7 +2605,10 @@ mod tests {
             decide_login_encryption(404, "<html>404 page not found</html>"),
             LoginEncryption::LegacyBackend
         );
-        assert_eq!(decide_login_encryption(404, ""), LoginEncryption::LegacyBackend);
+        assert_eq!(
+            decide_login_encryption(404, ""),
+            LoginEncryption::LegacyBackend
+        );
     }
 
     /// admin 的 `ApiErrorT` 走 `ApiErrorStatus(c, http.StatusOK, ...)`：
@@ -2540,7 +2623,10 @@ mod tests {
         .to_string();
         match decide_login_encryption(200, &body) {
             LoginEncryption::Unavailable(msg) => assert!(msg.contains("Database error")),
-            other => panic!("HTTP 200 + success:false must be Unavailable, got {:?}", other),
+            other => panic!(
+                "HTTP 200 + success:false must be Unavailable, got {:?}",
+                other
+            ),
         }
     }
 
@@ -2587,7 +2673,10 @@ mod tests {
     fn unavailable_must_not_be_treated_as_plaintext() {
         let untrusted = [
             (500u16, "boom".to_string()),
-            (200, "{\"success\":false,\"message\":\"no key\"}".to_string()),
+            (
+                200,
+                "{\"success\":false,\"message\":\"no key\"}".to_string(),
+            ),
             (200, "not json at all".to_string()),
             (
                 200,
@@ -2603,8 +2692,16 @@ mod tests {
                 body,
                 d
             );
-            assert_ne!(d, LoginEncryption::Disabled, "must not fall back to plaintext");
-            assert_ne!(d, LoginEncryption::LegacyBackend, "must not fall back to plaintext");
+            assert_ne!(
+                d,
+                LoginEncryption::Disabled,
+                "must not fall back to plaintext"
+            );
+            assert_ne!(
+                d,
+                LoginEncryption::LegacyBackend,
+                "must not fall back to plaintext"
+            );
             assert!(!d.is_required());
         }
         // 反向对照：只有这两种才允许明文。
@@ -2667,9 +2764,15 @@ mod tests {
 
         state.mark_session_dead();
         let s = state.status();
-        assert!(!s.signed_in, "dead session must report signed_out in the same frame");
+        assert!(
+            !s.signed_in,
+            "dead session must report signed_out in the same frame"
+        );
         assert_eq!(s.username, "", "dead session must not leak the username");
-        assert!(!state.is_signed_in(), "in-memory snapshot must be cleared too");
+        assert!(
+            !state.is_signed_in(),
+            "in-memory snapshot must be cleared too"
+        );
     }
 
     /// dead 标记只对「被判定不可恢复的那一份会话」负责：随后的成功登录

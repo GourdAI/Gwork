@@ -1,0 +1,361 @@
+/**
+ * HarmonyOS WebRTC DataChannel 实现（@ohos/webrtc 1.0.5）。
+ * 仅创建有序、可靠的数据通道；不创建摄像头/麦克风源。
+ * offer/candidate 等回调通过 setTimeout 转交主 JS 事件循环，且在关闭后按会话代次过滤。
+ */
+import webrtc from '@ohos/webrtc'
+import type {
+	PeerConnectionFactory,
+	Event,
+	MessageEvent,
+	RTCConfiguration,
+	RTCDataChannel,
+	RTCErrorEvent,
+	RTCIceCandidateInit,
+	RTCIceServer,
+	RTCPeerConnection,
+	RTCPeerConnectionIceEvent,
+	RTCSessionDescriptionInit
+} from '@ohos/webrtc'
+
+/** 句柄到原生 WebRTC 会话的索引。 */
+const sessions: Map<string, RtcSession> = new Map<string, RtcSession>()
+let nextGeneration: number = 0
+/** answer 落地前最多缓存的远端候选数（与 Android/iOS 同值）。 */
+const MAX_PENDING_CANDIDATES: number = 256
+
+class RtcSession {
+	handle: string = ''
+	generation: number = 0
+	closed: boolean = false
+	terminal: boolean = false
+	offerReady: boolean = false
+	remoteDescriptionSet: boolean = false
+	remoteDescriptionInFlight: boolean = false
+	candidateApplying: boolean = false
+	factory: PeerConnectionFactory | null = null
+	pc: RTCPeerConnection | null = null
+	dc: RTCDataChannel | null = null
+	onEvent: (eventJson: string) => void = (_eventJson: string): void => {}
+	pendingLocalCandidates: RTCIceCandidateInit[] = []
+	pendingRemoteCandidates: RTCIceCandidateInit[] = []
+}
+
+type RtcIceServerInput = {
+	urls: string[]
+	username?: string
+	credential?: string
+}
+
+type RtcCreateOptions = {
+	iceServers: RtcIceServerInput[]
+}
+
+type RtcCandidateEvent = {
+	kind: 'candidate'
+	candidate: string
+	sdpMid?: string
+	sdpMLineIndex?: number
+	usernameFragment?: string
+}
+
+type RtcSignalInput = {
+	kind: string
+	payload?: {
+		sdp?: string
+		candidate?: string
+		sdpMid?: string | null
+		sdpMLineIndex?: number | null
+		usernameFragment?: string | null
+	}
+	candidate?: string
+	sdpMid?: string | null
+	sdpMLineIndex?: number | null
+	usernameFragment?: string | null
+}
+
+function isCurrent(session: RtcSession, generation: number): boolean {
+	return !session.closed && session.generation == generation && sessions.get(session.handle) === session
+}
+
+/** WebRTC 的原生事件统一经 JS 定时队列派发；已关闭/过期的事件在派发点丢弃。 */
+function dispatch(session: RtcSession, eventJson: string, allowTerminal: boolean = false): void {
+	const generation = session.generation
+	setTimeout((): void => {
+		if (!isCurrent(session, generation)) return
+		if (session.terminal && !allowTerminal) return
+		try {
+			session.onEvent(eventJson)
+		} catch (e) {
+			console.error('[gwork-rtc] event callback failed', e)
+		}
+	}, 0)
+}
+
+function dispatchError(session: RtcSession, code: string, detail: string, allowTerminal: boolean = false): void {
+	dispatch(session, JSON.stringify({ kind: 'error', code: code, detail: detail }), allowTerminal)
+}
+
+function errorMessage(error: any): string {
+	if (error == null) return 'unknown WebRTC error'
+	if (typeof error.message === 'string' && error.message.length > 0) return error.message
+	return error.toString()
+}
+
+/** 终止连接：先封锁后续原生事件，再以代次守卫异步派发终态事件。 */
+function terminate(session: RtcSession, code: string, detail: string): void {
+	if (!isCurrent(session, session.generation) || session.terminal) return
+	session.terminal = true
+	session.pendingLocalCandidates.length = 0
+	session.pendingRemoteCandidates.length = 0
+	if (code.length > 0) dispatchError(session, code, detail, true)
+	dispatch(session, JSON.stringify({ kind: 'close' }), true)
+	const dc = session.dc
+	const pc = session.pc
+	session.dc = null
+	session.pc = null
+	try { if (dc != null) dc.close() } catch (_) { }
+	try { if (pc != null) pc.close() } catch (_) { }
+	// Error/close 两条回调已排入 JS 队列；随后清掉已终结会话，避免失效句柄常驻。
+	const generation = session.generation
+	setTimeout((): void => {
+		if (session.generation != generation || sessions.get(session.handle) !== session) return
+		session.closed = true
+		session.generation = ++nextGeneration
+		sessions.delete(session.handle)
+	}, 0)
+}
+
+function makeIceServers(options: RtcCreateOptions): RTCConfiguration {
+	if (options == null || !Array.isArray(options.iceServers)) {
+		throw new Error('rtcCreate requires an iceServers array')
+	}
+	const iceServers: RTCIceServer[] = []
+	for (let i = 0; i < options.iceServers.length; i++) {
+		const input = options.iceServers[i]
+		if (input == null || !Array.isArray(input.urls) || input.urls.length == 0) continue
+		const server: { urls: string[]; username?: string; credential?: string } = { urls: input.urls }
+		if (typeof input.username === 'string') server.username = input.username
+		if (typeof input.credential === 'string') server.credential = input.credential
+		iceServers.push(server)
+	}
+	return { iceServers: iceServers } as RTCConfiguration
+}
+
+function emitLocalCandidate(session: RtcSession, candidate: RTCIceCandidateInit): void {
+	if (!session.offerReady) {
+		// 与 Android 同口径封顶：本地候选在 offer 落地前缓存，超量说明对端/本端状态异常。
+		if (session.pendingLocalCandidates.length >= MAX_PENDING_CANDIDATES) {
+			terminate(session, 'too-many-ice-candidates', 'too many ICE candidates before the local offer')
+			return
+		}
+		session.pendingLocalCandidates.push(candidate)
+		return
+	}
+	const event: RtcCandidateEvent = { kind: 'candidate', candidate: candidate.candidate }
+	if (candidate.sdpMid != null) event.sdpMid = candidate.sdpMid
+	if (candidate.sdpMLineIndex != null) event.sdpMLineIndex = candidate.sdpMLineIndex
+	if (candidate.usernameFragment != null) event.usernameFragment = candidate.usernameFragment
+	dispatch(session, JSON.stringify(event))
+}
+
+function flushLocalCandidates(session: RtcSession): void {
+	while (session.pendingLocalCandidates.length > 0 && !session.closed && !session.terminal) {
+		const candidate = session.pendingLocalCandidates.shift()
+		if (candidate != null) emitLocalCandidate(session, candidate)
+	}
+}
+
+function flushRemoteCandidates(session: RtcSession): void {
+	if (session.closed || session.terminal || !session.remoteDescriptionSet || session.candidateApplying) return
+	const candidate = session.pendingRemoteCandidates.shift()
+	const pc = session.pc
+	if (candidate == null || pc == null) return
+	session.candidateApplying = true
+	const generation = session.generation
+	pc.addIceCandidate(candidate).then((): void => {
+		if (!isCurrent(session, generation)) return
+		session.candidateApplying = false
+		flushRemoteCandidates(session)
+	}).catch((error: any): void => {
+		if (!isCurrent(session, generation)) return
+		session.candidateApplying = false
+		// 【单条候选被拒绝绝不能拆会话】WebRTC 对重复候选 / ufrag 不匹配的旧代候选会让
+		// addIceCandidate reject，但其余候选往往仍能打通。旧实现派发 error 事件，而链路层
+		// （gwork-link.ts）见到 error 就整条拆掉 P2P。这里只丢这一条并记日志，真正的失败
+		// 由 ICE 超时（链路层 15s 回落中继）裁决。
+		console.warn('[gwork-rtc] rejected an ICE candidate: ' + errorMessage(error))
+		flushRemoteCandidates(session)
+	})
+}
+
+function queueRemoteCandidate(session: RtcSession, candidate: RTCIceCandidateInit): void {
+	if (session.closed || session.terminal) return
+	// 与 Android/iOS 的 MAX_PENDING_CANDIDATES 同口径：answer 落地前对端可以无限灌候选，
+	// 必须封顶，否则一条乱序/恶意信令流就能把内存堆满。
+	if (session.pendingRemoteCandidates.length >= MAX_PENDING_CANDIDATES) {
+		terminate(session, 'too-many-ice-candidates', 'too many ICE candidates before the remote answer')
+		return
+	}
+	session.pendingRemoteCandidates.push(candidate)
+	flushRemoteCandidates(session)
+}
+
+/** 创建本端 offerer 会话；handle 立即返回，offer/error 通过 onEvent 异步派发。 */
+export function rtcCreate(optionsJson: string, onEvent: (eventJson: string) => void): string {
+	const parsed = JSON.parse(optionsJson) as RtcCreateOptions
+	const config = makeIceServers(parsed)
+	const session = new RtcSession()
+	session.generation = ++nextGeneration
+	session.handle = 'gwork-rtc-' + Date.now().toString(36) + '-' + session.generation.toString(36)
+	session.onEvent = onEvent
+
+	sessions.set(session.handle, session)
+	try {
+		// HAR API：new PeerConnectionFactory().createPeerConnection(RTCConfiguration)。
+		const factory = new webrtc.PeerConnectionFactory()
+		const pc = factory.createPeerConnection(config)
+		session.factory = factory
+		session.pc = pc
+
+		pc.onicecandidate = (event: RTCPeerConnectionIceEvent): void => {
+			if (!isCurrent(session, session.generation) || session.terminal) return
+			const candidate = event.candidate
+			if (candidate == null) return
+			// 1.0.5 的 RTCIceCandidate.toJSON() 返回标准 RTCIceCandidateInit。
+			emitLocalCandidate(session, candidate.toJSON())
+		}
+		pc.onconnectionstatechange = (_event: Event): void => {
+			if (!isCurrent(session, session.generation)) return
+			const state = pc.connectionState
+			if (state == 'failed') terminate(session, 'peer-connection-failed', 'PeerConnection connectionState=failed')
+			else if (state == 'closed') terminate(session, '', '')
+		}
+
+		// 手机为 offerer：建立与桌面端协议固定的可靠、有序数据通道，不配置音视频轨道。
+		const dc = pc.createDataChannel('gwork-v1', { ordered: true })
+		session.dc = dc
+		dc.onopen = (_event: Event): void => {
+			if (isCurrent(session, session.generation) && !session.terminal) dispatch(session, JSON.stringify({ kind: 'open' }))
+		}
+		dc.onmessage = (event: MessageEvent<any>): void => {
+			if (!isCurrent(session, session.generation) || session.terminal) return
+			if (typeof event.data === 'string') dispatch(session, JSON.stringify({ kind: 'message', text: event.data }))
+		}
+		dc.onclose = (_event: Event): void => {
+			terminate(session, '', '')
+		}
+		dc.onerror = (event: RTCErrorEvent): void => {
+			terminate(session, 'data-channel-error', errorMessage(event.error))
+		}
+
+		const generation = session.generation
+		pc.createOffer().then((offer: RTCSessionDescriptionInit): Promise<void> => {
+			if (!isCurrent(session, generation)) return Promise.reject(new Error('rtc session closed during createOffer'))
+			return pc.setLocalDescription(offer).then((): void => {
+				if (!isCurrent(session, generation) || session.terminal) return
+				let sdp = offer.sdp == null ? '' : offer.sdp
+				const localDescription = pc.localDescription
+				if (localDescription != null) {
+					const localJson = localDescription.toJSON()
+					if (localJson.sdp != null) sdp = localJson.sdp
+				}
+				if (sdp.length == 0) {
+					terminate(session, 'empty-local-offer', 'createOffer returned an empty SDP')
+					return
+				}
+				dispatch(session, JSON.stringify({ kind: 'offer', payload: { sdp: sdp } }))
+				session.offerReady = true
+				flushLocalCandidates(session)
+			})
+		}).catch((error: any): void => {
+			if (isCurrent(session, generation)) terminate(session, 'create-offer-failed', errorMessage(error))
+		})
+	} catch (error) {
+		if (sessions.get(session.handle) === session) rtcClose(session.handle)
+		throw error
+	}
+	return session.handle
+}
+
+/** 应用 answer 或远端 ICE candidate；候选在 answer 落地前缓存并按序补加。 */
+export function rtcSignal(handle: string, signalJson: string): void {
+	const session = sessions.get(handle)
+	if (session == null || session.closed || session.terminal) return
+	try {
+		const signal = JSON.parse(signalJson) as RtcSignalInput
+		const pc = session.pc
+		if (pc == null) return
+		if (signal.kind == 'answer') {
+			const sdp = signal.payload == null ? '' : signal.payload.sdp
+			if (sdp == null || sdp.length == 0) {
+				dispatchError(session, 'invalid-answer', 'answer signal is missing payload.sdp')
+				return
+			}
+			// 重复 answer 静默忽略：setRemoteDescription 第二次必 reject，旧实现把 reject 变成
+			// error 事件，链路层（gwork-link.ts）见到 error 就整条拆掉 P2P。与 Android/iOS
+			// 的 remoteDescriptionApplied/InFlight 守卫对齐。
+			if (session.remoteDescriptionSet || session.remoteDescriptionInFlight) return
+			const answer: RTCSessionDescriptionInit = { type: 'answer', sdp: sdp }
+			const generation = session.generation
+			session.remoteDescriptionInFlight = true
+			pc.setRemoteDescription(answer).then((): void => {
+				if (!isCurrent(session, generation)) return
+				session.remoteDescriptionInFlight = false
+				if (session.terminal) return
+				session.remoteDescriptionSet = true
+				flushRemoteCandidates(session)
+			}).catch((error: any): void => {
+				if (!isCurrent(session, generation)) return
+				session.remoteDescriptionInFlight = false
+				dispatchError(session, 'set-remote-description-failed', errorMessage(error))
+			})
+			return
+		}
+		if (signal.kind == 'candidate') {
+			const payload = signal.payload
+			const candidateText = payload != null ? payload.candidate : signal.candidate
+			if (candidateText == null || candidateText.length == 0) return
+			const candidate: RTCIceCandidateInit = { candidate: candidateText }
+			const mid = payload != null ? payload.sdpMid : signal.sdpMid
+			const mLineIndex = payload != null ? payload.sdpMLineIndex : signal.sdpMLineIndex
+			const usernameFragment = payload != null ? payload.usernameFragment : signal.usernameFragment
+			if (mid != null) candidate.sdpMid = mid
+			if (mLineIndex != null) candidate.sdpMLineIndex = mLineIndex
+			if (usernameFragment != null) candidate.usernameFragment = usernameFragment
+			queueRemoteCandidate(session, candidate)
+		}
+	} catch (error) {
+		dispatchError(session, 'invalid-signal', errorMessage(error))
+	}
+}
+
+/** 仅当 DataChannel 为 open 时发送；false 表示该消息未被接受发送。 */
+export function rtcSend(handle: string, text: string): boolean {
+	const session = sessions.get(handle)
+	if (session == null || session.closed || session.terminal || session.dc == null) return false
+	if (session.dc.readyState != 'open') return false
+	try {
+		session.dc.send(text)
+		return true
+	} catch (_) {
+		return false
+	}
+}
+
+/** 幂等关闭；先使代次失效并从表中移除，再关闭原生对象，屏蔽所有迟到事件。 */
+export function rtcClose(handle: string): void {
+	const session = sessions.get(handle)
+	if (session == null) return
+	session.closed = true
+	session.generation = ++nextGeneration
+	sessions.delete(handle)
+	session.pendingLocalCandidates.length = 0
+	session.pendingRemoteCandidates.length = 0
+	const dc = session.dc
+	const pc = session.pc
+	session.dc = null
+	session.pc = null
+	try { if (dc != null) dc.close() } catch (_) { }
+	try { if (pc != null) pc.close() } catch (_) { }
+}

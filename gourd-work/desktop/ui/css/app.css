@@ -1787,7 +1787,25 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .toolbar-left { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .toolbar-right { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
 .welcome-toolbar, .input-toolbar { min-width: 0; }
-.welcome-toolbar > .toolbar-left, .input-toolbar > .toolbar-left { overflow: hidden; }
+
+/* ⚠ 【2026-12-18 回归修复】此处原本还有一行
+ *      `.welcome-toolbar > .toolbar-left, .input-toolbar > .toolbar-left { overflow: hidden; }`
+ *    （92ccb5aed 为「防长内容把右侧模型选择器/发送按钮挤出输入框」而加）。它同时**裁掉了
+ *    整个 + 号菜单**：`#welcomePlusBtn` / `#chatPlusBtn` 弹出的 `.plus-menu` 是
+ *    `position:absolute; bottom:100%`，几何上完全落在 `.toolbar-left` 的盒子**之外**，
+ *    祖先一旦 `overflow:hidden` 就整块不可见 —— 用户报障「+ 号展不开，弹层都没有了」。
+ *    同理工具条上的「已选连接器摘要」（前三个图标 + 总数）也被这条规则裁掉/挤没。
+ *
+ *    防溢出本意改由**叶子节点各自裁切**承担：`.access-selector-current` /
+ *    `.computer-selector-current` / `.conn-picked-summary` 都是自带 max-width 的
+ *    叶子盒，且它们的弹出层（`.access-dropdown` 等）是**兄弟节点**而非子节点 ——
+ *    裁叶子不会连带裁掉下拉。容器本身必须保持 `overflow: visible`。 */
+.welcome-toolbar > .toolbar-left > .access-selector > .access-selector-current,
+.input-toolbar > .toolbar-left > .access-selector > .access-selector-current,
+.welcome-toolbar > .toolbar-left > .computer-selector > .computer-selector-current,
+.input-toolbar > .toolbar-left > .computer-selector > .computer-selector-current,
+.welcome-toolbar > .toolbar-left > .conn-picked-summary,
+.input-toolbar > .toolbar-left > .conn-picked-summary { overflow: hidden; }
 
 /* User message attachment images wrap */
 .user-attach-imgs {
@@ -1944,7 +1962,11 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .cmd-complete-item .cmd-item-icon { display: block; width: 16px; height: 16px; }
 .cmd-complete-group-skill .cmd-item-icon-wrap, .cmd-complete-group-subagent .cmd-item-icon-wrap { color: var(--accent); }
 .cmd-complete-item .cmd-item-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
-.cmd-complete-item .cmd-name { min-width: 0; flex: 0 1 auto; overflow: hidden; color: var(--text-primary); font-size: 13px; font-weight: 600; line-height: 1.45; white-space: nowrap; text-overflow: ellipsis; }
+/* 【2026-12-21 用户报障】`/` 面板的名字必须**完整展示**：旧写法 nowrap+ellipsis+可收缩，
+   名字一长就被截成「…」，用户根本看不出选的是什么。改为允许换行兜底
+   （overflow-wrap:anywhere 防超长 id 撑破面板），空间不够时让 desc 先缩
+   （desc 自带 ellipsis，截描述不截名字）。 */
+.cmd-complete-item .cmd-name { min-width: 0; flex: 0 1 auto; color: var(--text-primary); font-size: 13px; font-weight: 600; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
 .cmd-complete-item .cmd-name.skill, .cmd-complete-item .cmd-name.subagent { color: var(--text-primary); }
 .cmd-complete-item .cmd-name.command { color: var(--accent); font-family: var(--font-mono); font-size: 12px; }
 .cmd-complete-item .cmd-desc { min-width: 0; flex: 1 1 auto; overflow: hidden; color: var(--text-secondary); font-size: 12px; line-height: 1.45; white-space: nowrap; text-overflow: ellipsis; }

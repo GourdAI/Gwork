@@ -84,14 +84,16 @@
 				@new-in-ws="onNewInWorkspace"></app-conv-drawer>
 		</view>
 
-		<app-run-sheet :visible="activeSheet === 'run'" :device="device" :workspace="workspace"
-			:permission="permission" @close="closeSheets" @update-device="onUpdateDevice"
-			@update-workspace="onUpdateWorkspace" @update-permission="onUpdatePermission"></app-run-sheet>
+		<!-- 【2026-12-20 用户报障「将权限控制迁移到＋号中进行交互」】run-sheet 只剩设备/工作空间两行，
+			 不再收 :permission / 不再发 update-permission；权限模式改由 app-plus-sheet 的「权限」入口承载 -->
+		<app-run-sheet ref="runSheetRef" :visible="activeSheet === 'run'" :device="device" :workspace="workspace"
+			@close="closeSheets" @update-device="onUpdateDevice"
+			@update-workspace="onUpdateWorkspace"></app-run-sheet>
 
 		<app-model-sheet ref="modelSheetRef" :visible="activeSheet === 'model'" :model="model" :think="think" :context="context"
 			@close="closeSheets" @change="onChangeModel"></app-model-sheet>
 
-		<app-plus-sheet ref="plusSheetRef" :visible="activeSheet === 'plus'" :show-attach="true" :show-computer="true" :selected-skills="selectedSkills"
+		<app-plus-sheet ref="plusSheetRef" :visible="activeSheet === 'plus'" :show-attach="true" :show-computer="true" :show-permission="true" :selected-skills="selectedSkills"
 			:connector-states="connectorStates" @close="closeSheets"
 			@toggle-skill="onToggleSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
 
@@ -142,7 +144,7 @@
 	const { createConversation, sendMessage, setActive } = useConversations()
 
 	const {
-		device, deviceOnline, workspace, permission,
+		device, deviceOnline, workspace,
 		model, think, context, selectedSkills, attachTag, connectorStates
 	} = env
 
@@ -238,6 +240,9 @@
 	// 加号弹层实例：技能 / 连接器 / 电脑控制二级页先逐级回退（与模型弹层同款职责）
 	type PlusSheetExposed = { handleBack: () => boolean }
 	const plusSheetRef = ref<PlusSheetExposed | null>(null)
+	// 运行环境弹层实例：设备 / 工作空间二级页先逐级回退（同上，2026-12-21 补漏）
+	type RunSheetExposed = { handleBack: () => boolean }
+	const runSheetRef = ref<RunSheetExposed | null>(null)
 
 	// 页面销毁（reLaunch 登出/重绑）清悬挂定时器，与 app-popup 同纪律
 	onUnmounted((): void => {
@@ -401,10 +406,16 @@
 				const sheet = modelSheetRef.value
 				if (sheet != null && sheet.handleBack()) return true
 			}
-			// 加号弹层的技能 / 连接器 / 电脑控制二级页同理
+			// 加号弹层的技能 / 连接器 / 电脑控制 / 权限二级页同理
 			if (activeSheet.value === 'plus') {
 				const plus = plusSheetRef.value
 				if (plus != null && plus.handleBack()) return true
+			}
+			// 运行环境弹层的设备 / 工作空间二级页同理（2026-12-21 补漏：改前直接整层收起，
+			// 用户在二级页按返回键「想退一步」却连一级入口一起丢了）
+			if (activeSheet.value === 'run') {
+				const run = runSheetRef.value
+				if (run != null && run.handleBack()) return true
 			}
 			closeSheets()
 			return true
@@ -615,13 +626,10 @@
 		}
 	}
 
+	/** 权限模式已迁到＋号弹层的权限二级页（2026-12-20）：提交、二次确认与行内失败提示都在 app-plus-sheet 内收口，
+	 *  首页不再收 update-permission 事件（也不再从 env 解构 permission，避免留下无人使用的死绑定）。 */
 	function onUpdateDevice(name: string, online: boolean): void {
 		env.setDevice(name, online)
-	}
-
-	function onUpdatePermission(name: string): void {
-		// 失败回滚与报错在 setPermission 内完成；展示名走 i18n（name 是协议码）
-		env.setPermission(name)
 	}
 
 	/** 选中即生效：弹层不再有「确认」，参数都是内核原始码，thinking/context 保持弹层打开可连选。

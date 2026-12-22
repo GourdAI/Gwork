@@ -39,8 +39,12 @@ pub struct MirrorPayload {
 /// 不在全局区文件里（getGlobalJson 按 scope 拆分落盘），无需再过滤。
 pub fn build_payload() -> Result<MirrorPayload> {
     let settings_path = crate::paths::gwork_home().join("settings.json");
-    let raw = std::fs::read_to_string(&settings_path)
-        .with_context(|| format!("读取本机配置失败（远程镜像需要）: {}", settings_path.display()))?;
+    let raw = std::fs::read_to_string(&settings_path).with_context(|| {
+        format!(
+            "读取本机配置失败（远程镜像需要）: {}",
+            settings_path.display()
+        )
+    })?;
     let root: serde_json::Value = serde_json::from_str(&raw)
         .with_context(|| format!("本机 settings.json 解析失败: {}", settings_path.display()))?;
 
@@ -50,7 +54,10 @@ pub fn build_payload() -> Result<MirrorPayload> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        providers: root.get("providers").cloned().unwrap_or(serde_json::json!({})),
+        providers: root
+            .get("providers")
+            .cloned()
+            .unwrap_or(serde_json::json!({})),
         models: root.get("models").cloned().unwrap_or(serde_json::json!({})),
     })
 }
@@ -87,7 +94,11 @@ pub async fn push(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("远端拒绝镜像（HTTP {}）: {}", status.as_u16(), truncate(&text, 300)));
+        return Err(anyhow!(
+            "远端拒绝镜像（HTTP {}）: {}",
+            status.as_u16(),
+            truncate(&text, 300)
+        ));
     }
     // Solon Result：HTTP 200 + body {code:200|400, description}
     let code = serde_json::from_str::<serde_json::Value>(&text)
@@ -122,7 +133,9 @@ pub async fn push_with_progress(
     auth_pass: &str,
     progress: &mut (dyn FnMut(String) + Send),
 ) -> bool {
-    push_with_reason(local_port, auth_user, auth_pass, progress).await.is_ok()
+    push_with_reason(local_port, auth_user, auth_pass, progress)
+        .await
+        .is_ok()
 }
 
 /// 推送 + 进度日志，**并回报失败原因**（连接屏障专用）。
@@ -193,7 +206,12 @@ pub async fn fetch_generation(local_port: u16, auth_user: &str, auth_pass: &str)
             return None;
         }
     };
-    let resp = match client.get(&url).basic_auth(auth_user, Some(auth_pass)).send().await {
+    let resp = match client
+        .get(&url)
+        .basic_auth(auth_user, Some(auth_pass))
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             warn_generation_once(format!("镜像世代查询请求失败（{}）: {}", url, e));
@@ -288,8 +306,11 @@ mod tests {
         let v = serde_json::to_value(&p).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         keys.sort_unstable(); // serde_json 默认 BTreeMap 键序按字母排，不锁插入序
-        assert_eq!(keys, vec!["defaultModel", "models", "providers"],
-            "镜像载荷必须是三段白名单（多一个字段就多一分泄漏面）");
+        assert_eq!(
+            keys,
+            vec!["defaultModel", "models", "providers"],
+            "镜像载荷必须是三段白名单（多一个字段就多一分泄漏面）"
+        );
     }
 
     /// build_payload 读不到本机配置时的降级（连接不因镜像失败而废掉）。
@@ -328,9 +349,15 @@ mod tests {
         // ③ 缺字段：data 缺失 / generation 缺失 / 负数（协议漂移，拒绝采信）
         assert_eq!(parse_generation_body(r#"{"code":200}"#), None);
         assert_eq!(parse_generation_body(r#"{"code":200,"data":{}}"#), None);
-        assert_eq!(parse_generation_body(r#"{"code":200,"data":{"generation":-1}}"#), None);
+        assert_eq!(
+            parse_generation_body(r#"{"code":200,"data":{"generation":-1}}"#),
+            None
+        );
         // 顶层 generation 不算（契约是 data.generation；认顶层会让两种协议形态混用）
-        assert_eq!(parse_generation_body(r#"{"code":200,"generation":5}"#), None);
+        assert_eq!(
+            parse_generation_body(r#"{"code":200,"generation":5}"#),
+            None
+        );
     }
 
     #[test]
@@ -340,6 +367,10 @@ mod tests {
         // 多字节字符（中文）不被劈开：截断点落在 UTF-8 序列中间时回退到上一个完整字符
         let s = "中文内容";
         let t = truncate(s, 3);
-        assert!(s.starts_with(t.trim_end_matches('…')) || t == "…", "截断结果必须是原串的前缀：{}", t);
+        assert!(
+            s.starts_with(t.trim_end_matches('…')) || t == "…",
+            "截断结果必须是原串的前缀：{}",
+            t
+        );
     }
 }

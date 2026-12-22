@@ -254,7 +254,8 @@
         init: init,
         isEnabled: function () { return enabled; },
         // 程序化切换（不弹确认——确认只拦截用户从 UI 打开；程序化关闭随时允许）
-        setEnabled: function (on) { apply(on); },
+        // opts 透传：定时任务『按任务设置套用』传 { force: true, silent: true }（同 setMode 口径）。
+        setEnabled: function (on, opts) { apply(on, opts); },
         currentSessionId: currentSessionId,
         enabledForSession: enabledForSession,
         applyServerState: applyServerState,

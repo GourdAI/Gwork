@@ -63,7 +63,18 @@ fn is_key_boundary(b: u8) -> bool {
     b >= 0x80
         || matches!(
             b,
-            b'?' | b'&' | b' ' | b'"' | b'\'' | b'{' | b',' | b'(' | b';' | b'\\' | b'<' | b'=' | b'/'
+            b'?' | b'&'
+                | b' '
+                | b'"'
+                | b'\''
+                | b'{'
+                | b','
+                | b'('
+                | b';'
+                | b'\\'
+                | b'<'
+                | b'='
+                | b'/'
         )
 }
 
@@ -74,7 +85,20 @@ fn is_value_end(b: u8) -> bool {
     b >= 0x80
         || matches!(
             b,
-            b'&' | b' ' | b'"' | b'\'' | b'}' | b']' | b',' | b')' | b';' | b'\\' | b'>' | b'<' | b'\r' | b'\n' | b'\t'
+            b'&' | b' '
+                | b'"'
+                | b'\''
+                | b'}'
+                | b']'
+                | b','
+                | b')'
+                | b';'
+                | b'\\'
+                | b'>'
+                | b'<'
+                | b'\r'
+                | b'\n'
+                | b'\t'
         )
 }
 
@@ -220,7 +244,8 @@ impl Sink {
             truncate_in_place(file, &self.path);
         }
         file.write_all(bytes)?;
-        self.written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.written
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         // Mirror to stdout so `tauri dev` terminals behave as before.
         let _ = io::stdout().write_all(bytes);
         Ok(())
@@ -245,7 +270,8 @@ impl Write for SinkWriter {
         while let Some(nl) = pending[consumed..].iter().position(|b| *b == b'\n') {
             let end = consumed + nl + 1;
             let line = String::from_utf8_lossy(&pending[consumed..end]).into_owned();
-            self.sink.emit(&mut guard, redact_log_text(&line).as_bytes())?;
+            self.sink
+                .emit(&mut guard, redact_log_text(&line).as_bytes())?;
             consumed = end;
         }
         pending.drain(..consumed);
@@ -254,7 +280,8 @@ impl Write for SinkWriter {
             pending.clear();
             // No newline in sight (binary/oversized record): redact what we
             // have and start a fresh buffer so memory stays bounded.
-            self.sink.emit(&mut guard, redact_log_text(&line).as_bytes())?;
+            self.sink
+                .emit(&mut guard, redact_log_text(&line).as_bytes())?;
         }
         Ok(buf.len())
     }
@@ -271,7 +298,8 @@ impl Write for SinkWriter {
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending).into_owned();
             pending.clear();
-            self.sink.emit(&mut guard, redact_log_text(&line).as_bytes())?;
+            self.sink
+                .emit(&mut guard, redact_log_text(&line).as_bytes())?;
         }
         guard.flush()
     }
@@ -449,12 +477,24 @@ mod tests {
             LIVE_LOOKING_JWT
         );
         let out = redact_log_text(&line);
-        assert!(!out.contains(LIVE_LOOKING_JWT), "token must not survive: {}", out);
-        assert!(out.contains("token=[redacted]"), "key kept visible: {}", out);
+        assert!(
+            !out.contains(LIVE_LOOKING_JWT),
+            "token must not survive: {}",
+            out
+        );
+        assert!(
+            out.contains("token=[redacted]"),
+            "key kept visible: {}",
+            out
+        );
         // Non-secret parameters stay readable — that is what makes the line useful.
         assert!(out.contains("deviceId=dev-1a2b3c4d"), "{}", out);
         assert!(out.contains("name=PC"), "{}", out);
-        assert!(out.contains("wss://www.gourdwork.com/api/gwork/device/link"), "{}", out);
+        assert!(
+            out.contains("wss://www.gourdwork.com/api/gwork/device/link"),
+            "{}",
+            out
+        );
         assert!(out.ends_with('\n'), "line terminator must be preserved");
     }
 
@@ -511,13 +551,19 @@ mod tests {
         // The key itself is split across two `write` calls: a naive per-chunk
         // filter would leak the value, which is exactly the regression this
         // line-buffered writer exists to prevent.
-        w.write_all(b"handshake failed for wss://h/api/gwork/device/link?to").unwrap();
-        w.write_all(format!("ken={}&deviceId=dev-9\n", LIVE_LOOKING_JWT).as_bytes()).unwrap();
+        w.write_all(b"handshake failed for wss://h/api/gwork/device/link?to")
+            .unwrap();
+        w.write_all(format!("ken={}&deviceId=dev-9\n", LIVE_LOOKING_JWT).as_bytes())
+            .unwrap();
         w.flush().unwrap();
         drop(w);
 
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(!content.contains(LIVE_LOOKING_JWT), "leaked across chunks: {}", content);
+        assert!(
+            !content.contains(LIVE_LOOKING_JWT),
+            "leaked across chunks: {}",
+            content
+        );
         assert!(content.contains("deviceId=dev-9"), "{}", content);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);

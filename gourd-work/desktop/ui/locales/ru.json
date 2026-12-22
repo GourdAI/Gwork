@@ -101,7 +101,8 @@
     "backend_start_failed": "Сбой запуска бэкенда",
     "waiting_for_feishu_message": "Ожидание подтверждения сообщения Feishu…",
     "waiting_for_dingtalk_message": "Ожидание подтверждения сообщения DingTalk…",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Субагент /{0} не найден — отправлено как обычное сообщение."
   },
   "history": {
     "new_chat": "Новый чат",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "По умолчанию",
         "desc": "Использовать поведение модели по умолчанию"
+      },
+      "none": {
+        "label": "Выкл",
+        "desc": "Отключить режим мышления"
+      },
+      "on": {
+        "label": "Вкл",
+        "desc": "Включить режим мышления"
       },
       "minimal": {
         "label": "Минимум",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "История запусков",
-      "view": "История запусков",
-      "close": "Закрыть",
       "empty": "Запусков пока нет",
       "load_failed": "Не удалось загрузить историю запусков",
-      "detail_failed": "Не удалось загрузить этот запуск",
-      "open": "Открыть этот запуск",
       "just_now": "Только что",
       "running_hint": "Задача выполняется. Панель обновится автоматически.",
       "status_completed": "Завершено",
@@ -1331,12 +1336,7 @@
       "iteration": "Запуск № {0}",
       "duration": "Длительность {0}",
       "goal_achieved": "Цель достигнута",
-      "prompt": "Инструкция задачи",
-      "result": "Результат",
-      "no_result": "Этот запуск не дал результата",
-      "steps": "Вызовы инструментов ({0})",
-      "steps_empty": "В этом запуске не было вызовов инструментов",
-      "open_chat": "Открыть в диалоге"
+      "no_result": "Этот запуск не дал результата"
     },
     "title": "Задачи по расписанию",
     "desc": "Создавайте задачи по расписанию и позвольте ИИ выполнять их автоматически.",

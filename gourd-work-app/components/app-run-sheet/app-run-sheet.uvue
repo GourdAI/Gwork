@@ -1,9 +1,11 @@
 <template>
 	<app-sheet :visible="visible" :title="title" :show-back="view !== 'main'" @close="emit('close')"
-		@back="view = 'main'">
-	<!-- 对齐 WorkBuddy「任务运行设置」：三行各自一张卡（设备 / 工作空间 / 权限模式），
-		 右侧灰字当前值 + ›，点行进二级页（‹ 返回 + ✕ 关闭 + ✓ 当前项）。
-		 会话态设备/工作空间归属已锁定（无箭头 + 灰字提示），权限任何态可调 -->
+		@back="onBack">
+	<!-- 对齐 WorkBuddy「任务运行设置」：两行各自一张卡（设备 / 工作空间），右侧灰字当前值 + ›，
+		 点行进二级页（‹ 返回 + ✕ 关闭 + ✓ 当前项）。会话态设备/工作空间归属已锁定（无箭头 + 灰字提示）。
+		 【2026-12-20 用户报障「将权限控制迁移到＋号中进行交互，和电脑控制的交互一样」】：
+		 原第三行「权限模式」及 perm 二级页已整段迁到 app-plus-sheet（与电脑控制同一套交互），
+		 本弹层只保留设备 / 工作空间两行，不再收 permission prop / 不再发 update-permission。 -->
 		<view v-if="view === 'main'" class="app-run">
 			<rice-cell class="app-run__opt" :class="lockEnv ? 'app-run__opt--locked' : ''" :border="false" center
 				:custom-style="cellStyle" :title="t('home.run.device')"
@@ -27,19 +29,6 @@
 				<template #leftIcon>
 					<view class="app-run__oi">
 						<text class="iconfont app-run__oi-font">&#xe67c;</text>
-					</view>
-				</template>
-			</rice-cell>
-
-			<rice-cell class="app-run__opt" :border="false" center :custom-style="cellStyle"
-				:title="t('home.run.permission')" :label="t('home.run.permissionRowHint')"
-				:title-text-style="titleStyle" :label-style="descStyle" :value="permissionLabel(permission)"
-				:value-text-style="permissionDanger ? valueDangerStyle : valueStyle" arrow arrow-direction="right"
-				@click="view = 'perm'">
-				<template #leftIcon>
-					<view class="app-run__oi" :class="permissionDanger ? 'app-run__oi--danger' : ''">
-						<text class="iconfont app-run__oi-font"
-							:class="permissionDanger ? 'app-run__oi-font--danger' : ''">&#xe98b;</text>
 					</view>
 				</template>
 			</rice-cell>
@@ -106,40 +95,19 @@
 				</rice-cell>
 			</view>
 		</view>
-
-		<view v-else>
-			<rice-cell v-for="item in PERMISSIONS" :key="item.name" class="app-run__opt"
-				:class="item.name === permission ? 'app-run__opt--on' : ''" :border="false" center
-				:custom-style="cellStyle" :title="permissionLabel(item.name)" :label="permissionDesc(item.name)"
-				:title-text-style="titleStyle" :label-style="descStyle"
-				@click="onPickPermission(item.name)">
-				<template #leftIcon>
-					<view class="app-run__oi" :class="item.danger ? 'app-run__oi--danger' : ''">
-						<text class="iconfont app-run__oi-font"
-							:class="item.danger ? 'app-run__oi-font--danger' : ''">&#xe98b;</text>
-					</view>
-				</template>
-				<template #rightIcon>
-					<view v-if="item.name === permission" class="app-run__check">
-						<rice-icon name="checked" size="16px" color="var(--color-primary)" />
-					</view>
-				</template>
-			</rice-cell>
-		</view>
 	</app-sheet>
 </template>
 
 <script setup lang="ts">
-	import { computed, ref, watch } from 'vue'
+	import { computed, nextTick, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
 	import type { UTSJSONObject } from '@dcloudio/uni-app-x/types/uni'
 	import { i18n } from '@/locale/i18n.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
-	import { DEFAULT_WORKSPACE, PERMISSIONS } from '@/data/app-data'
+	import { DEFAULT_WORKSPACE } from '@/data/app-data'
 	import type { DeviceOption, WorkspaceOption } from '@/data/app-data'
 	import { useDevices } from '@/hooks/useDevices'
 	import { useWorkspaces, workspaceLabel } from '@/hooks/useWorkspaces'
-	import { permissionLabel, permissionDesc } from '@/hooks/useRunEnv'
 
 	defineOptions({
 		name: 'app-run-sheet',
@@ -150,14 +118,12 @@
 		visible: boolean
 		device: string
 		workspace: string
-		permission: string
-		/** 对话页进入时设备/工作空间只读，仅权限可调 */
+		/** 对话页进入时设备/工作空间只读（权限模式已迁到＋号弹层，不再由本弹层承载） */
 		lockEnv?: boolean
 	}>(), {
 		visible: false,
 		device: '',
 		workspace: '',
-		permission: '',
 		lockEnv: false
 	})
 
@@ -165,24 +131,19 @@
 		(e: 'close'): void
 		(e: 'update-device', name: string, online: boolean): void
 		(e: 'update-workspace', name: string): void
-		(e: 'update-permission', name: string): void
 	}>()
 
-	type SheetView = 'main' | 'device' | 'ws' | 'perm'
+	type SheetView = 'main' | 'device' | 'ws'
 
 	const TITLE_KEYS: Record<string, string> = {
 		main: 'home.run.title',
 		device: 'home.device.title',
-		ws: 'home.workspace.title',
-		perm: 'home.permission.title'
+		ws: 'home.workspace.title'
 	}
 
 	const view: Ref<SheetView> = ref<SheetView>('main')
 
 	const title: ComputedRef<string> = computed<string>((): string => t(TITLE_KEYS[view.value]))
-	const permissionDanger: ComputedRef<boolean> = computed<boolean>((): boolean => {
-		return props.permission === PERMISSIONS[1].name
-	})
 	const { devices, refreshDevices } = useDevices()
 	const spaces = useWorkspaces()
 	// 当前工作区键收敛为顶层 computed，模板直接比对（避免深层 ref 解包差异）
@@ -202,15 +163,33 @@
 	const titleOffStyle: UTSJSONObject = { color: 'var(--color-text-tertiary)', fontSize: '13.5px', fontWeight: '700' }
 	const descStyle: UTSJSONObject = { color: 'var(--color-text-tertiary)', fontSize: '11px', lineHeight: '15.4px', marginTop: '3px' }
 	const valueStyle: UTSJSONObject = { color: 'var(--color-text-secondary)', fontSize: '12px', marginRight: '5px' }
-	const valueDangerStyle: UTSJSONObject = { color: 'var(--color-error)', fontSize: '12px', marginRight: '5px' }
 
 	const chatWorkspaceLabel: ComputedRef<string> = computed<string>((): string => workspaceLabel(DEFAULT_WORKSPACE))
 
 	watch((): boolean => props.visible, (visible: boolean): void => {
 		if (!visible) return
-		view.value = 'main'
+		// 【2026-12-20 codereview 修正 · 与 app-model-sheet 三级页闪退同型】改前是同一 tick 里
+		// `view.value = 'main'` + `refreshDevices()`：refreshDevices 会改写 devices 清单，而
+		// 设备二级页的 `v-for="item in devices"` 正是绑在它上面 —— 在二级页点 ✕ 关掉弹层后
+		// 下次打开时，若 view 仍停在二级，同一次 flush 里「v-for 源被置脏」+「分支被卸载/切换」
+		// 叠在一起，就是 vapor 渲染层 Track 已销毁元素触发 SIGSEGV 的组合。
+		// 与 onBack / onPickDevice 同口径：复位视图延后一帧，refresh 留在本帧。
+		nextTick((): void => {
+			view.value = 'main'
+		})
 		refreshDevices()
 	})
+
+	/** 回一级页：延后一帧（与 app-model-sheet.goBackToConfigAfterFlush 同款）。
+	 *  【2026-12-20 codereview 修正】改前模板写的是 `@back="view = 'main'"`：在设备 / 工作空间
+	 *  二级页点 ‹ 时，标题栏 `show-back` 由 `view !== 'main'` 派生，同一 flush 里卸载整个二级分支
+	 *  + 卸载标题栏的返回图标 —— 与本次修复的 model-sheet「点选后同帧卸载 v-for 分支」是同一类
+	 *  （那条已实测 SIGSEGV）。虽然本页 v-for 数据源此刻没被写，但触发条件不该靠运气，统一拆帧。 */
+	function onBack(): void {
+		nextTick((): void => {
+			view.value = 'main'
+		})
+	}
 
 	function t(key: string): string {
 		return i18n.global.t(key)
@@ -220,7 +199,11 @@
 	 *  （toast 只会让用户以为「选不了是报错」，实际是会话归属在会话内不可改）。 */
 	function onTapEnv(target: 'device' | 'ws'): void {
 		if (props.lockEnv) return
-		view.value = target
+		// 【2026-12-20 codereview】与本弹层其它出口统一成「脚本里绝不同帧写 view」：
+		// 拆帧零成本（一帧延迟肉眼不可见），换来回归锁可以整体断言、不再靠逐处人工判断。
+		nextTick((): void => {
+			view.value = target
+		})
 	}
 
 	function deviceNote(item: DeviceOption): string {
@@ -247,34 +230,33 @@
 	function onPickDevice(item: DeviceOption): void {
 		if (!item.online) return
 		emit('update-device', item.name, item.online)
-		view.value = 'main'
+		// 【2026-12-20 codereview 修正】emit 同步进宿主 env.setDevice → selectDevice →
+		// activeDeviceId / devices 清单被写，而本页 `v-for="item in devices"` 与 `item.name === device`
+		// 的选中态都读它们；改前紧接着同帧写 view='main' 卸载整个设备分支 = 「v-for 源被置脏 +
+		// 同帧卸载」，与本次修复的 app-model-sheet 三级页闪退（vapor Track SIGSEGV）完全同型。
+		// 拆成两帧：第 1 帧数据在列表仍挂载时刷完，第 2 帧纯分支卸载。
+		onBack()
 	}
 
 	function onPickWorkspace(name: string): void {
 		emit('update-workspace', name)
-		view.value = 'main'
+		// 同上：setWorkspace 会写 spaces.current / boundRoot（currentWs 派生选中态），拆帧卸载。
+		onBack()
 	}
 
-	function onPickPermission(name: string): void {
-		// 切到「允许完全访问」需二次确认（安全护栏，桌面同语义）：取消则停留原档位
-		if (name === PERMISSIONS[1].name && props.permission !== name) {
-			uni.showModal({
-				title: t('home.permission.confirmTitle'),
-				content: t('home.permission.confirmBody'),
-				confirmText: t('home.permission.confirmOk'),
-				cancelText: t('home.permission.confirmCancel'),
-				success: (r: ShowModalSuccess): void => {
-					if (r.confirm) {
-						emit('update-permission', name)
-						view.value = 'main'
-					}
-				}
-			})
-			return
-		}
-		emit('update-permission', name)
-		view.value = 'main'
+	/** 物理返回键：设备 / 工作空间二级页先退回一级，只有已在一级才交回宿主关弹层。
+	 *  【2026-12-21 codereview 补漏】本页原先没有这一环：app-chat 的 handleBack 与首页的
+	 *  onBackPress 遇到 runSheetVisible 就直接整层收起，用户在二级页按返回键「想退一步」
+	 *  却连一级入口一起丢了 —— 与 app-model-sheet / app-plus-sheet 的逐级回退职责不一致
+	 *  （那两处早已实现，本页是唯一漏网的）。宿主按同一语义调用：返回 true = 已消化。 */
+	function handleBack(): boolean {
+		if (!props.visible) return false
+		if (view.value === 'main') return false
+		onBack()
+		return true
 	}
+
+	defineExpose({ handleBack })
 </script>
 
 <style lang="scss">
@@ -326,20 +308,13 @@
 			align-items: center;
 			justify-content: center;
 			background-color: var(--color-bg-hover);
-
-			&--danger {
-				background-color: var(--color-danger-bg);
-			}
+			// 原 &--danger（权限行「完全访问」红态）随权限行一起迁走，不再保留死样式
 		}
 
 		// 色块内的字体图标，颜色需在使用处显式声明（UCSS 不保证继承）
 		&__oi-font {
 			font-size: 18px;
 			color: var(--color-primary);
-
-			&--danger {
-				color: var(--color-error);
-			}
 		}
 
 		&__ov {

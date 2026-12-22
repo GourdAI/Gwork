@@ -679,6 +679,37 @@ function releaseScrollAnchor() {
 }
 function isScrollAnchorHeld() { return _scrollAnchorHold; }
 
+/* ===== 具名持有（谁加锁谁解锁）=====
+   【codereview 2026-12-19 · P1】上面这把锁是**全局单例且无主**：任何持有者都能被后来者
+   覆盖定时器，任何调用方 release 都会把**别人**的锁一起放掉。已存在多来源共用同一把锁
+   （历史向上翻页 loadMoreMessages、内容区单次执行记录 app-loop-runs-monitor），一旦某个
+   来源在收口时无条件 release，就会把另一个来源仍在生效的锁提前放掉 —— 表现为「正在往上
+   翻历史时视口突然被流式拽到底部」。
+
+   具名 API 只解决一件事：**不是自己加的锁，绝不放**。
+     · preHeld：加锁那一刻锁是否已被别人持有。是 → 收口时直接放手（不 release），因为
+       release 会连带放掉那位持有者的锁；
+     · 多来源并存时，谁最后放手谁才真正 release。
+   ⚠ 残余（不修，勿在注释里虚报已彻底解决）：老调用方仍用无主 API，若它在具名持有期间
+   调 releaseScrollAnchor()，本具名锁会一起被放掉。要根治需把老调用方全部迁到具名 API，
+   那是独立改动，本轮不做。 */
+var _scrollAnchorOwners = {};
+function holdScrollAnchorAs(owner, maxMs) {
+    if (!owner) { holdScrollAnchor(maxMs); return; }
+    if (_scrollAnchorOwners[owner]) { holdScrollAnchor(maxMs); return; }
+    _scrollAnchorOwners[owner] = { preHeld: _scrollAnchorHold };
+    holdScrollAnchor(maxMs);
+}
+function releaseScrollAnchorAs(owner) {
+    if (!owner) { releaseScrollAnchor(); return; }
+    var rec = _scrollAnchorOwners[owner];
+    if (!rec) return;                        // 不是自己加的锁：绝不放
+    delete _scrollAnchorOwners[owner];
+    for (var k in _scrollAnchorOwners) return; // 还有别的具名持有者：不动
+    if (rec.preHeld) return;                  // 加锁前就有别人持有：不是我们的锁，放手即可
+    releaseScrollAnchor();
+}
+
 /* ===== 渲染落点（render target） =====
    sess.container 的语义恒定：永远是该会话挂在文档里的真实消息容器。任何时候都可以安全地
    用它做滚动计算、相对定位（「加载更多」按钮是它的前兄弟节点）、存在性检查与整体清空。

@@ -406,6 +406,42 @@ function registerPendingEchoId(sess, id) {
 }
 window.registerPendingEchoId = registerPendingEchoId;
 
+/* 当前面板作用域下**已注册的子代理名**（来自 `/web/chat/hints` 的 `type === 'subagent'` 行）。
+   app-bootstrap.js 保证 app-history.js 先于本文件加载，`commandList` 是同一份全局。
+
+   用途只有一个：判断「裸 `/name`（没有正文）」是不是一次子代理选择。内核的
+   `DirectSubagent::split` 对**任何**名字都只做形态判定，真正的拦截必须知道这个名字
+   是不是子代理 —— 否则裸 `/clear`、`/rerun`、`/design/lanhu` 会被当成「只选了子代理
+   没写正文」而吞掉。名单与路由同源（同一个项目根），面板里看得到的名字必然在内。
+
+   名单未加载（空数组）时一律返回「不是子代理」：宁可让一次子代理选择漏成普通提示词
+   （后端还会回 `unresolvedAgent` 提示），也绝不把用户手打的命令/技能吞掉。
+
+   抽成独立函数是为了让测试能直接切这份源码真跑（而不是在测试里复刻一份判定）；
+   `isBareSubagentSelection` 同理。 */
+function subagentNames() {
+    if (typeof commandList === 'undefined' || !commandList || !commandList.length) return [];
+    var out = [];
+    for (var i = 0; i < commandList.length; i++) {
+        var it = commandList[i];
+        if (it && it.type === 'subagent' && it.name) out.push(String(it.name));
+    }
+    return out;
+}
+
+/* 「只选了子代理、一个字正文都没写」的判定（`/general` 这种）。
+   形态要求与内核 `DirectSubagent::split` 同源：名字字符集 `[A-Za-z0-9_-]`、且整串就是
+   `/name`（没有后续空白 → 内核取不到正文 → 整串会被当普通提示词发出去）。
+
+   ⚠ 名字必须命中**已注册子代理花名册**才算选择。否则裸 `/clear`、`/rerun`、`/continue`、
+   `/compact`、`/rewind` 与裸两级技能名 `/design/lanhu` 都会被当成「只选了子代理没写正文」
+   而吞掉 —— 它们本来就该原样发给内核（命令由 `handle_slash_command` 派发、技能走技能解析）。
+   这是把唤醒符从 `@` 改成 `/` 时最容易踩的回归：`/name` 与 `/id` 现在共用同一个前缀。 */
+function isBareSubagentSelection(text) {
+    if (!text || !/^\/[A-Za-z0-9_-]+$/.test(text)) return false;
+    return subagentNames().indexOf(text.substring(1)) >= 0;
+}
+
 function sendMessage(forceQueue) {
     var inputEl = inChatMode ? chatInput : welcomeInput;
     var rawText = inputEl ? inputEl.value : '';
@@ -422,13 +458,24 @@ function sendMessage(forceQueue) {
     var userTyped = text;
     var chips = (inputEl && typeof getSkillChips === 'function') ? getSkillChips(inputEl) : [];
     var chipIds = chips.map(function (c) { return c.id; });
-    /* 行首的子代理协议段（"@name "）。后端 WebGate / WsGate / CliShell 一律按
-       `input.startsWith("@")` + `indexOf(" ")` 剥出 agentName，剥完才把余下文本交给
-       命令/技能解析（SkillInvocation 又要求 `startsWith("/")`）。两道判定都锚在行首，
-       于是技能 id 前缀【必须插在 @ 段之后】：直接前置会把 @ 挤出首位 → agentName 恒
-       null → 子代理静默降级成一句普通提示词（chip 还挂在界面上，用户看不出异常）。
-       折叠分支替换正文时同理，必须把 @ 段一起带上（见下方 foldedEcho 处）。 */
-    var agentSegMatch = /^@\S+\s+/.exec(text);
+    /* 行首的子代理协议段（"/name "）。内核 `DirectSubagent::split` 锚在行首 `/` +
+       空白 + 非空正文，剥完才把余下文本交给命令/技能解析（SkillInvocation 又要求
+       `startsWith("/")`）。两道判定都锚在行首，于是技能 id 前缀【必须插在子代理段之后】：
+       直接前置会把 `/name` 挤出首位 → 路由恒 null → 子代理静默降级成一句普通提示词
+       （chip 还挂在界面上，用户看不出异常）。折叠分支替换正文时同理，必须把子代理段
+       一起带上（见下方 foldedEcho 处）。
+
+       【2026-12 用户拍板】唤醒符由 `@` 改为 `/`：`/name` 与技能 `/id` 现在同为斜杠开头，
+       所以只认【行首那一段】——正则不跨空白，取到的必然是子代理段，不会把后挂的技能吞掉。
+
+       ⚠ 【codereview 2026-12-19 · P0】名字字符集必须与内核 `DirectSubagent::split`
+       逐字同源（`[A-Za-z0-9_-]`）。旧写法 `\S+` 比内核宽得多，于是「行首斜杠段」把
+       `/design/lanhu 帮我看看`（两级技能名）、`/usr/bin/env python`（路径）也当成了子代理段：
+       chip 前缀会被插到它们之后（正确位置），但 ④c 的气泡回显按 `agentSeg.length` 切正文，
+       于是那截用户手打的文字**从气泡里消失**（wire 里还在，界面上看不到）。
+       内核对这两个名字判为普通文本，前端必须同判。 */
+    var AGENT_SEG_RE = /^\/[A-Za-z0-9_-]+\s+/;
+    var agentSegMatch = AGENT_SEG_RE.exec(text);
     var agentSeg = agentSegMatch ? agentSegMatch[0] : '';
     var prefix = '';
     if (chipIds.length > 0) {
@@ -436,20 +483,37 @@ function sendMessage(forceQueue) {
         text = agentSeg + prefix + text.substring(agentSeg.length);
         // rawText 只喂给 foldLongInputToAttachment（折叠成 TXT），不参与后端路由，
         // 故按它自己的行首独立判定，避免 text 已 trim 而 rawText 未 trim 时切错偏移。
-        var rawSegMatch = /^@\S+\s+/.exec(rawText);
+        var rawSegMatch = AGENT_SEG_RE.exec(rawText);
         var rawAgentSeg = rawSegMatch ? rawSegMatch[0] : '';
         rawText = rawAgentSeg + prefix + rawText.substring(rawAgentSeg.length);
     }
     if (!text && pendingFiles.length === 0) return;
 
-    /* 只选了子代理、没写正文：后端子代理路由要求 `input.startsWith("@")` 且
-       `indexOf(" ") > 0`（WebGate:786 / WsGate:255 / CliShell:342 三处同口径）。
-       "@general" 没有那个空格 → agentName 恒为 null → 整串被当普通提示词发给
-       主代理，用户明明选了子代理却完全没生效，界面上也看不出任何异常。
+    /* 只选了子代理、没写正文：内核子代理路由要求行首 `/name` 后必须跟空白 + 非空正文
+       （`direct.rs` 的 `split`）。"/general" 没有那个空白 → 形态不成立 → 整串被当普通
+       提示词发给主代理，用户明明选了子代理却完全没生效，界面上也看不出任何异常。
        注意 getInputText() 是 trim 过的，replaceCmdToken 补的尾随空格救不了这一种；
        而补一句默认文本又会让子代理收到无信息量的指令。故就地拦下并提示补内容，
-       输入框文本、chip 与附件一律保留（与「命令不能带附件」同一种软拦截语义）。 */
-    if (!agentSeg && /^@\S+$/.test(text)) {
+       输入框文本、chip 与附件一律保留（与「命令不能带附件」同一种软拦截语义）。
+
+       ⚠ 【codereview 2026-12-19 · P0】**只对子代理名生效**。上一版用的是 `^\/\S+$`，
+       于是用户手打的裸斜杠命令（`/clear` `/rerun` `/continue` `/compact` `/rewind`）
+       和裸两级技能名（`/design/lanhu`）**全部被这条软拦截吞掉**：它们本来就该原样发给
+       内核（命令由 `handle_slash_command` 派发、技能走技能解析），却只弹一句「请填写
+       要交给子代理的任务内容」而一个字都没发出去 —— 上一轮把唤醒符从 `@` 改成 `/`
+       时引入的回归，原因是把「任何行首斜杠 token」当成了子代理选择。
+       现按内核同源的花名册判定：`/name` 只在**名字确实是已注册子代理**时才算选择，
+       其余一律放行。名单来自 `/web/chat/hints`（与路由同一个项目根，面板选中必然在内）。
+       名单未加载时按「不是子代理」放行 —— 宁可让一条子代理选择漏成普通提示词（后端
+       还会回 `unresolvedAgent` 提示），也绝不把用户的命令/技能吞掉。
+       判定逻辑在 `isBareSubagentSelection`（单独抽出，测试直接切这份源码真跑）。
+
+       ⚠ 判定必须基于 **userTyped**（注入 chip 前缀之前的原文），不能基于 text。
+       挂了技能 chip 时 text 已被改写成 `/id …`，裸 `/general` 会变成 `/pdf /general`：
+       形态不再匹配 → 守卫放行 → 内核按**技能名**解析、prompt 变成 "/general" → 子代理
+       静默降级，且后端 `unroutable_mention` 因该名字是技能而返回 None，连提示都没有。
+       这条路径只有前端这一道关。 */
+    if (!agentSeg && isBareSubagentSelection(userTyped)) {
         if (typeof showToast === 'function') {
             showToast(GourdI18n.t('streaming.subagent_needs_content'), 'info');
         }
@@ -518,7 +582,7 @@ function sendMessage(forceQueue) {
     if (folded === true) {
         /* 折叠替换正文后，技能 chip 与子代理段都不在替换文本里，必须一并补回，
            否则用户挂着的技能/子代理会随折叠静默失效（chip 仍在界面上，更迷惑）。
-           顺序同样是 @ 段在前：后端剥 agentName 的判定锚在行首。 */
+           顺序同样是子代理段在前：内核剥 `/name` 的判定锚在行首。 */
         text = GourdI18n.t('streaming.long_input_prompt');
         if (chipIds.length > 0 || agentSeg) text = agentSeg + prefix + text;
         if (inputEl) {
@@ -547,8 +611,8 @@ function sendMessage(forceQueue) {
        inputEl、且 chip 容器已独立，回查既拿不到正确正文也会指向空容器。
        正文取 text 去掉【协议段】的部分：普通发送是用户原文，折叠后是
        long_input_prompt（若此处误用 inputEl.value 会得到空串，气泡只剩技能名）。
-       要剥的是 agentSeg + prefix 两段（@ 段在行首、prefix 紧随其后），只按
-       prefix.length 切会留下半个 @name 尾巴或切进正文。 */
+       要剥的是 agentSeg + prefix 两段（子代理段在行首、prefix 紧随其后），只按
+       prefix.length 切会留下半个 /name 尾巴或切进正文。 */
     var displayText = text || '';
     if (chips.length > 0) {
         var shown = '';
@@ -684,10 +748,18 @@ function postChatInput(sess, fields, files, hooks) {
     var formData = new FormData();
     formData.append('sessionId', sess.sessionId);
 
-    // 公共字段：当前选中模型。三条路径统一携带。
-    // （后端在缺省时会从会话 context 的已选模型回读，两者等价；显式携带是为了
-    //   消除「哪条路径带了、哪条没带」的记忆负担，以及 context 写入失败时的兑底。）
-    var model = (typeof getSelectedModel === 'function') ? getSelectedModel() : '';
+    // 公共字段：本会话选中的模型。三条路径统一携带。
+    // 【必须按 sess.sessionId 取，不能用 getSelectedModel()】后者读的是**当前激活**会话的
+    // 选择（sessionModelMap[activeSessionId]）：队列补发 / busy 补发 / 续轮打的是 `sess`
+    // 那个会话，拿激活会话的模型发过去就是把别的会话的模型盖到它头上 —— 内核的模型解析
+    // 以请求字段为第一档（run 链见 resolve_session_model），错值会被真当成本轮选择执行，
+    // 用户侧就是「界面显示 A、跑的是 B」。会话自己还没有回显/点选记录时不带这个字段，
+    // 交给内核按它自己的链解析（live → context.json → 默认）。
+    var model = '';
+    if (typeof sessionModelMap !== 'undefined' && sessionModelMap && sess && sess.sessionId
+            && sessionModelMap[sess.sessionId]) {
+        model = sessionModelMap[sess.sessionId];
+    }
     if (model) formData.append('model', model);
 
     // 路径独有字段：按键存在性 append，不做任何默认值补齐
@@ -798,6 +870,14 @@ function sendWithFormDataGrouped(sess, text, filesToSend) {
                 sess._sendAckConfirmed = true;
                 sess._awaitingSendAck = false;
                 sess._queueOriginItem = null;
+                /* 行首 /name 形态成立但后端路由不到（未注册 / 已停用 / 面板与运行根不一致）：
+                   这条消息已**原样**当普通提示词发出，`/name` 还留在正文里，界面上看不出
+                   任何异常。后端随 200 回传 `unresolvedAgent`，这里提示一次——只提示不拦截，
+                   因为行首 `/word` 也可能是普通正文或路径。内建命令与真实技能已被后端排除。 */
+                var unresolved = st.data && st.data.unresolvedAgent;
+                if (unresolved && typeof showToast === 'function') {
+                    showToast(GourdI18n.t('streaming.subagent_not_found', unresolved), 'warning');
+                }
             }
         },
         onFail: function(err) {
@@ -2905,9 +2985,20 @@ function dispatchGateChunk(chunk) {
             return;
         }
         if (typeof ensureChatInHistory === 'function') {
-            // Loop 定时任务执行记录：按任务归属工作空间（chunk.root）静默登记，
-            // 不切换 tab / 不抢焦点，避免打扰用户当前视图；其它来源（微信等）保持原联动语义
-            if (chunk.type === 'user_input' && chunk.toolName === 'Loop') {
+            /* 【2026-12-18 修复】定时任务执行记录必须按**任务归属工作空间**静默登记。
+               两处旧实现让这个分支形同虚设：
+                 1. `chunk.toolName === 'Loop'` —— 内核 `Frame::user_input(.., "loop")` 发的
+                    是**小写** `loop`，大写比较恒为 false，分支永不命中，于是每一条执行记录
+                    都走 else 的普通登记：`ensureChatInHistory(sid, text, true)` 会**抢焦点/
+                    切 tab**，把用户正在看的东西顶掉（报障「定时任务怎么在对话里面」）。
+                 2. `chunk.root` —— `Frame::user_input` 只带 session/text/tool，**没有 root**，
+                    恒为 `''`；而 `ensureChatInHistory` 里 `root: ''` 不回落当前工作空间，
+                    `findSidebarProject('')` 必为 null → 落 `_sidebarData.global`（「对话」区）。
+               内核已在 loop_runner.rs 里把任务工作空间 `session_roots.bind()` 到运行会话，
+               所以刷新后 `/web/chat/sessions?root=` 一定把它列在项目下；这里补的是**运行期
+               即时**归属，让它不必等刷新。root 由内核随帧下发（见 Frame::user_input 新增的
+               extra），老内核没有该字段时退化为 '' —— 那就交给 else 的普通登记，不静默错分。 */
+            if (chunk.type === 'user_input' && String(chunk.toolName || '').toLowerCase() === 'loop') {
                 ensureChatInHistory(sid, chunk.text, false, { root: chunk.root || '', silent: true, loop: true });
             } else {
                 ensureChatInHistory(sid, chunk.text, true);

@@ -101,7 +101,8 @@
     "backend_start_failed": "Backend-Start fehlgeschlagen",
     "waiting_for_feishu_message": "Warten auf Feishu-Nachrichtenbestätigung…",
     "waiting_for_dingtalk_message": "Warten auf DingTalk-Nachrichtenbestätigung…",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Sub-Agent /{0} nicht gefunden – als normale Nachricht gesendet."
   },
   "history": {
     "new_chat": "Neuer Chat",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Standard",
         "desc": "Standardverhalten des Modells verwenden"
+      },
+      "none": {
+        "label": "Aus",
+        "desc": "Denkmodus deaktivieren"
+      },
+      "on": {
+        "label": "Ein",
+        "desc": "Denkmodus aktivieren"
       },
       "minimal": {
         "label": "Minimal",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Ausführungsverlauf",
-      "view": "Ausführungsverlauf",
-      "close": "Schließen",
       "empty": "Noch keine Ausführungen",
       "load_failed": "Ausführungsverlauf konnte nicht geladen werden",
-      "detail_failed": "Diese Ausführung konnte nicht geladen werden",
-      "open": "Diese Ausführung ansehen",
       "just_now": "gerade eben",
       "running_hint": "Die Aufgabe läuft. Dieses Panel aktualisiert sich automatisch.",
       "status_completed": "Abgeschlossen",
@@ -1331,12 +1336,7 @@
       "iteration": "Ausführung {0}",
       "duration": "Dauer {0}",
       "goal_achieved": "Ziel erreicht",
-      "prompt": "Aufgabenanweisung",
-      "result": "Ergebnis",
-      "no_result": "Diese Ausführung hat kein Ergebnis geliefert",
-      "steps": "Tool-Aufrufe ({0})",
-      "steps_empty": "Keine Tool-Aufrufe in dieser Ausführung",
-      "open_chat": "Im Chat öffnen"
+      "no_result": "Diese Ausführung hat kein Ergebnis geliefert"
     },
     "title": "Geplante Aufgaben",
     "desc": "Erstellen Sie geplante Aufgaben und lassen Sie die KI sie automatisch ausführen.",

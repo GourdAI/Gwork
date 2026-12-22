@@ -163,8 +163,8 @@ var gworkPathWhitelist = []string{
 // budget keep their meaning: an attachment that fitted in 16 MB of JSON
 // before still fits, because the device leg negotiates no compression.
 var gworkUpgrader = websocket.Upgrader{
-	HandshakeTimeout: 15 * time.Second,
-	CheckOrigin:      func(r *http.Request) bool { return true }, // same precedent as controller/relay.go
+	HandshakeTimeout:  15 * time.Second,
+	CheckOrigin:       validGworkOrigin,
 	EnableCompression: true,
 }
 
@@ -444,6 +444,19 @@ func armGworkReadSide(ws *websocket.Conn, conn *service.GworkLinkConn) {
 	})
 }
 
+func GworkICE(c *gin.Context) {
+	userId := c.GetInt("id")
+	config, err := service.BuildGworkICEConfig(userId, time.Now())
+	if err != nil {
+		common.SysError(common.LogText("gwork: failed to create ICE configuration (user=%d): %v", userId, err))
+		common.ApiErrorMsg(c, "failed to create ICE configuration")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	common.ApiSuccess(c, config)
+}
+
 func GworkDeviceLink(c *gin.Context) {
 	userId, ok := authenticateGworkWs(c)
 	if !ok {
@@ -482,6 +495,54 @@ func GworkDeviceLink(c *gin.Context) {
 	go gworkWritePump(ws, conn)
 	armGworkReadSide(ws, conn)
 
+	rtcConfig, err := service.BuildGworkICEConfig(userId, time.Now())
+	if err != nil {
+		common.SysError(common.LogText("gwork: failed to create device ICE configuration (user=%d device=%s): %v", userId, deviceId, err))
+		rtcConfig = service.GworkICEConfig{ICEServers: []service.GworkICEServer{}}
+	}
+	rtcConfigMessage, marshalErr := common.Marshal(map[string]any{"type": "rtc_config", "config": rtcConfig})
+	if marshalErr != nil || !conn.Send(rtcConfigMessage) {
+		// TURN credentials are optional for a working STUN/WSS path. A full
+		// outbound queue must not take down an otherwise authenticated device.
+		common.SysError(common.LogText("gwork: failed to send device ICE configuration (user=%d device=%s)", userId, deviceId))
+	}
+	go func() {
+		refreshAt := nextGworkICERefresh(rtcConfig, time.Now())
+		if delay := time.Until(refreshAt); delay < time.Second {
+			refreshAt = time.Now().Add(time.Second)
+		}
+		timer := time.NewTimer(time.Until(refreshAt))
+		defer timer.Stop()
+		for {
+			select {
+			case <-conn.Done():
+				return
+			case <-timer.C:
+				refreshed, buildErr := service.BuildGworkICEConfig(userId, time.Now())
+				if buildErr == nil {
+					if message, marshalErr := common.Marshal(map[string]any{"type": "rtc_config", "config": refreshed}); marshalErr == nil && conn.Send(message) {
+						refreshAt = nextGworkICERefresh(refreshed, time.Now())
+					} else {
+						refreshAt = time.Now().Add(time.Minute)
+					}
+				} else {
+					common.SysError(common.LogText("gwork: failed to refresh device ICE configuration (user=%d device=%s): %v", userId, deviceId, buildErr))
+					refreshAt = time.Now().Add(time.Minute)
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				if delay := time.Until(refreshAt); delay < time.Second {
+					refreshAt = time.Now().Add(time.Second)
+				}
+				timer.Reset(time.Until(refreshAt))
+			}
+		}
+	}()
+
 	for {
 		data, err := readGworkMessage(ws)
 		if err != nil {
@@ -502,11 +563,33 @@ func GworkDeviceLink(c *gin.Context) {
 			}
 		case "frame":
 			hub.BroadcastFrame(userId, deviceId, data)
+		case "rtc":
+			signal, valid := decodeGworkRTCSignal(data, true, "")
+			if !valid {
+				conn.Close(websocket.ClosePolicyViolation, "invalid RTC signal")
+				return
+			}
+			err := hub.RouteGworkRTCFromDevice(userId, deviceId, signal.PeerID, signal.SessionID, signal.Kind, signal.Envelope, time.Now())
+			if err == service.ErrGworkRTCRateLimited {
+				conn.Close(websocket.ClosePolicyViolation, "RTC signaling rate limit exceeded")
+				return
+			}
 		default:
 			// Unknown device frames are dropped: the backend is a router,
 			// not a business peer (protocol §0).
 		}
 	}
+}
+
+func nextGworkICERefresh(config service.GworkICEConfig, now time.Time) time.Time {
+	refreshAt := now.Add(30 * time.Minute)
+	if config.ExpiresAt > 0 {
+		refreshIn := time.Unix(config.ExpiresAt, 0).Sub(now) / 2
+		if refreshIn > 0 && refreshIn < 30*time.Minute {
+			refreshAt = now.Add(refreshIn)
+		}
+	}
+	return refreshAt
 }
 
 func GworkLink(c *gin.Context) {
@@ -539,16 +622,22 @@ func GworkLink(c *gin.Context) {
 	mobileId := "mob-" + uuid.NewString()[:8]
 	conn := service.NewGworkLinkConn()
 	if !hub.RegisterMobile(userId, deviceId, mobileId, conn) {
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(service.GworkCloseDeviceOffline, "device offline"), time.Now().Add(gworkWriteTimeout))
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "mobile capacity exceeded or device offline"), time.Now().Add(gworkWriteTimeout))
 		_ = ws.Close()
 		return
 	}
+	defer hub.CloseRTCForMobile(userId, deviceId, mobileId, conn)
 	defer hub.UnregisterMobile(userId, deviceId, mobileId, conn)
 	defer conn.Close(websocket.CloseNormalClosure, "")
 	go gworkWritePump(ws, conn)
 	armGworkReadSide(ws, conn)
 
-	ready, _ := common.Marshal(map[string]any{"type": "ready", "deviceId": deviceId, "name": device.Name})
+	rtcConfig, err := service.BuildGworkICEConfig(userId, time.Now())
+	if err != nil {
+		conn.Close(1011, "RTC configuration unavailable")
+		return
+	}
+	ready, _ := common.Marshal(map[string]any{"type": "ready", "deviceId": deviceId, "name": device.Name, "peerId": mobileId, "rtc": rtcConfig})
 	conn.Send(ready)
 
 	for {
@@ -565,6 +654,19 @@ func GworkLink(c *gin.Context) {
 		switch head.Type {
 		case "ping":
 			conn.Send([]byte(`{"type":"pong"}`))
+		case "rtc":
+			signal, valid := decodeGworkRTCSignal(data, false, mobileId)
+			if !valid {
+				continue
+			}
+			err := hub.RouteGworkRTCFromMobile(userId, deviceId, mobileId, conn, signal.SessionID, signal.Kind, signal.Envelope, time.Now())
+			if err == service.ErrGworkRTCRateLimited {
+				conn.Close(websocket.ClosePolicyViolation, "RTC signaling rate limit exceeded")
+				return
+			}
+			if err != nil {
+				conn.Send(gworkRTCError(signal.SessionID, "invalid_session"))
+			}
 		case "req":
 			if head.ReqId == "" {
 				continue

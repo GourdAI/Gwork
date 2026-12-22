@@ -190,7 +190,9 @@ export function CheckinCalendarCard({
    * 取消（返回 undefined）时静默结束，不产生任何错误提示。
    */
   const handleCheckin = useCallback(async () => {
-    const res = await runWithCaptcha((ticket) => doCheckin(undefined, ticket))
+    const res = await runWithCaptcha('checkin', (ticket) =>
+      doCheckin(undefined, ticket)
+    )
     // runWithCaptcha 取消时返回 undefined；doCheckin 自己负责展示结果
     void res
   }, [doCheckin, runWithCaptcha])

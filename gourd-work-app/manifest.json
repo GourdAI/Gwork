@@ -2,8 +2,8 @@
 	"name": "GWork",
 	"appid": "__UNI__55E260E",
 	"description": "",
-	"versionName": "0.0.42",
-	"versionCode": "42",
+	"versionName": "0.0.49",
+	"versionCode": "49",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",
@@ -59,9 +59,16 @@
 			// 返回「未获取权限」(1101005) 且不弹系统授权框——用户点拍照毫无反应。
 			// 只声明 CAMERA：不声明 READ_MEDIA_IMAGES / READ_EXTERNAL_STORAGE，相册走系统选择器
 			//（albumMode system，无需存储权限即可上架 Google Play）。
+			// ACCESS_NETWORK_STATE：gwork-rtc（io.github.webrtc-sdk:android:125.6422.07）的
+			// PeerConnectionFactory.initialize 会拉起 NetworkMonitor，第一步就是
+			// ConnectivityManager.getActiveNetworkInfo()。缺这条权限时系统抛 SecurityException，
+			// libwebrtc 的 JNI 断言 `Check failed: !env->ExceptionCheck()` 直接把进程 abort（signal 6），
+			// 实测（2026-12-19 18:37:34 / 18:39:04，MuMu 模拟器 com.gourdai.gwork）
+			// 移动端一连上 P2P 就闪退。普通权限，安装即授予，无运行时弹窗。
 			"permissions": [
 				"<uses-permission android:name=\"android.permission.RECORD_AUDIO\"/>",
-				"<uses-permission android:name=\"android.permission.CAMERA\"/>"
+				"<uses-permission android:name=\"android.permission.CAMERA\"/>",
+				"<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>"
 			],
 			// 只打 64 位 ARM：2019 年后机型全是 arm64。
 			// 不显式声明时云打包默认带 armeabi-v7a 运行时（每 ABI 数 MB），是 APK 虚胖的来源之一

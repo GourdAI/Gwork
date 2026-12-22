@@ -1,0 +1,26 @@
+/**
+ * iOS 原生 WebRTC bridge。信令与事件使用 JSON 字符串，具体 WebRTC ObjC API
+ * 调用和会话生命周期由同目录 GworkRtcEngine.swift 管理。
+ */
+
+const engine = new GworkRtcEngine()
+
+/** 创建纯 DataChannel offerer，返回本地会话句柄；异步事件以 JSON 字符串回调。 */
+export function rtcCreate(optionsJson: string, onEvent: (eventJson: string) => void): string {
+	return engine.rtcCreate(optionsJson = optionsJson, onEvent = onEvent)
+}
+
+/** 输入远端 answer 或 ICE candidate JSON。 */
+export function rtcSignal(handle: string, signalJson: string): void {
+	engine.rtcSignal(handle = handle, signalJson = signalJson)
+}
+
+/** 仅在 DataChannel open 且 WebRTC sendData 接受数据时返回 true。 */
+export function rtcSend(handle: string, text: string): boolean {
+	return engine.rtcSend(handle = handle, text = text)
+}
+
+/** 关闭会话并取消所有尚未派发的回调。 */
+export function rtcClose(handle: string): void {
+	engine.rtcClose(handle = handle)
+}

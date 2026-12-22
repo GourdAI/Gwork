@@ -213,7 +213,7 @@ pub async fn acp_info(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
     let models: Vec<serde_json::Value> = settings
         .models
         .values()
-        .filter(|m| m.enabled && m.visibled)
+        .filter(|m| model_selectable(m))
         .map(|m| {
             serde_json::json!({
                 "name": m.name_or_model(),
@@ -1517,6 +1517,48 @@ fn official_provider_item() -> serde_json::Value {
     official_provider_item_with_overrides(&official_model_overrides_from_disk())
 }
 
+/// 官方模型用户覆盖的落盘 sidecar 键（`{modelId: {standard, enabled}}`）。
+///
+/// 【为什么需要】官方条目在 `settings.models` 里会被物化摘除（登出 / 模型下架 /
+/// 内核启动时快照尚未注入）。条目一旦消失，用户在模型管理页设过的接口协议与
+/// 启停也就跟着消失，下一次物化只能按缺省 openai/启用重建——这正是「重启或
+/// 重装后接口类型被切回 chat」的根因。覆盖因此单独记一份：条目被摘除时保留，
+/// 重新物化时回填。键按 model id 存，与物化键的前缀解耦。
+const OFFICIAL_OVERRIDES_KEY: &str = "officialModelOverrides";
+
+/// 记一条官方模型的用户覆盖。只有偏离缺省（协议非 openai 或被停用）才落盘：
+/// 缺省值不留痕，sidecar 才不会随模型列表无限增长。
+fn record_official_override(
+    overrides: &mut serde_json::Map<String, serde_json::Value>,
+    model_id: &str,
+    standard: &str,
+    enabled: bool,
+) {
+    if standard == "openai" && enabled {
+        overrides.remove(model_id);
+    } else {
+        overrides.insert(
+            model_id.to_string(),
+            serde_json::json!({"standard": standard, "enabled": enabled}),
+        );
+    }
+}
+
+/// 读回一条覆盖；没有记录即缺省（openai / 启用）。协议一律过白名单归一。
+fn official_override_or_default(
+    overrides: &serde_json::Map<String, serde_json::Value>,
+    model_id: &str,
+) -> (String, bool) {
+    let Some(entry) = overrides.get(model_id) else {
+        return ("openai".to_string(), true);
+    };
+    let standard = normalize_official_standard(
+        entry.get("standard").and_then(|s| s.as_str()).unwrap_or("openai"),
+    );
+    let enabled = entry.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+    (standard, enabled)
+}
+
 /// 官方模型的用户覆盖：`enabled` + `standard`。
 ///
 /// 【2026-11 用户决策】官方 relay（new-api）支持多协议端点，官方模型协议
@@ -1528,6 +1570,14 @@ fn official_provider_item() -> serde_json::Value {
 fn official_model_overrides_from_disk() -> std::collections::HashMap<String, (bool, String)> {
     let prefix = official_model_prefix();
     let mut out = std::collections::HashMap::new();
+    // sidecar 先铺底：条目被物化摘除（登出 / 下架 / 快照尚未注入）时，用户设过的
+    // 协议与启停仍然要如实回显，不能回落成 openai/启用。
+    if let Some(saved) = read_settings_key(OFFICIAL_OVERRIDES_KEY).as_object() {
+        for model_id in saved.keys() {
+            let (standard, enabled) = official_override_or_default(saved, model_id);
+            out.insert(format!("{}{}", prefix, model_id), (enabled, standard));
+        }
+    }
     let map = read_settings_key("models");
     let Some(obj) = map.as_object() else { return out };
     for (key, val) in obj {
@@ -1541,9 +1591,28 @@ fn official_model_overrides_from_disk() -> std::collections::HashMap<String, (bo
         let standard = normalize_official_standard(
             val.get("standard").and_then(|s| s.as_str()).unwrap_or("openai"),
         );
+        // 活条目比 sidecar 新（用户刚在模型管理页改过），以它为准。
         out.insert(key.clone(), (enabled, standard));
     }
     out
+}
+
+/// 该模型此刻是否应当出现在**可选列表**里（聊天下拉 / ACP 模型选择器）。
+///
+/// 【为什么官方条目要额外判 `is_ready`】物化在三种情况下会把官方条目从
+/// `settings.models` 里摘掉：登出、模型下架、以及**内核启动时快照尚未注入**。
+/// 第三种是本次修复刻意不再当登出处理的（见 `sync_official_models_startup`）——
+/// 否则用户设过的接口协议会随条目一起消失。但代价是：壳的 `auth::install` 还没
+/// prime 完的那一小段时间里，磁盘/内存里留着官方条目，进程内存里却**没有 key**。
+/// 这时候把它列进选择器，用户选中后 `LlmClient` 只能发一个不带凭据的请求。
+///
+/// 【为什么必须委托 `is_runnable`】可选列表与执行路径（`get_model` /
+/// `default_model_config` / `enabled_models`）必须共用同一个「此刻真能跑」判据。
+/// 这里原先自己拼了一份 `enabled && (!official || is_ready)`，与 `is_runnable`
+/// 各写一份——两处一旦漂移，结果就是「下拉里看不见、后台照样选它」，而那正是
+/// 执行路径上出过的那类缺陷。`visibled` 是纯界面维度，只有列表才关心，故在此叠加。
+pub(crate) fn model_selectable(m: &crate::config::ModelConfig) -> bool {
+    m.visibled && m.is_runnable()
 }
 
 /// 官方模型协议白名单归一（与 `LlmClient::with_retries` 同一口径）。
@@ -2782,6 +2851,33 @@ pub(crate) async fn sync_official_models_at(state: &Arc<AppState>, path: &std::p
     super::reload_settings_from_disk(state).await;
 }
 
+/// 内核**启动**时的一次对齐（不是登录/登出事件）。
+///
+/// 与 `sync_official_models` 的唯一差别：快照尚未注入时**一个字节都不动**。
+/// 桌面壳的 `auth::install` 是异步 spawn 的（要读 keyring + 刷 token + 拉
+/// `/v1/models`），而内核 HTTP 起来得比它早——启动对齐跑的那一刻
+/// `official::is_ready()` 几乎必然是 false。旧实现把「快照为空」当成「用户已
+/// 登出」，于是每次重启都把官方条目连同用户设过的接口协议/启停一起摘除，还顺
+/// 手把指向官方模型的 `defaultModel` 改指向别的模型；壳 prime 成功后重新物化，
+/// 条目一律按缺省 openai/启用重建——这就是「重启或重装后接口类型被切回 chat」
+/// 的根因。真正的登出走 `official::clear()` 的变更钩子（Authoritative），不受影响。
+pub async fn sync_official_models_startup(state: &Arc<AppState>) {
+    let _guard = OFFICIAL_SYNC_LOCK.lock().await;
+    if !materialize_official_models_at_startup(&settings_path()).wrote() {
+        return;
+    }
+    super::reload_settings_from_disk(state).await;
+}
+
+/// 物化模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfficialSyncMode {
+    /// 权威快照（登录 / 登出 / 刷新模型列表）：允许摘除不在快照里的官方条目。
+    Authoritative,
+    /// 启动对齐：快照为空只代表「壳还没把凭据 prime 进来」，绝不能当成登出。
+    Startup,
+}
+
 /// 物化结果。三态而非布尔：调用方必须能区分「写了盘」与「没什么可写」。
 ///
 /// - [`Materialization::Written`] — settings.json 已改，内存态需要回读；
@@ -2807,11 +2903,28 @@ impl Materialization {
 /// 纯磁盘操作：把内存官方模型快照写进指定 settings.json 的 `models` 表。
 /// 单测直接驱动本函数，无需 AppState。
 fn materialize_official_models_at(path: &std::path::Path) -> Materialization {
+    materialize_official_models_with(path, OfficialSyncMode::Authoritative)
+}
+
+/// 启动对齐用的入口：快照未就绪时完全不写盘（见 [`sync_official_models_startup`]）。
+fn materialize_official_models_at_startup(path: &std::path::Path) -> Materialization {
+    materialize_official_models_with(path, OfficialSyncMode::Startup)
+}
+
+fn materialize_official_models_with(
+    path: &std::path::Path,
+    mode: OfficialSyncMode,
+) -> Materialization {
     let prefix = official_model_prefix();
     let official_name = crate::official::OFFICIAL_PROVIDER_NAME;
     let ready = crate::official::is_ready();
     let models = crate::official::models();
     let api_url = crate::official::base_url();
+
+    // 启动对齐 + 快照未就绪：此刻「没有凭据」不等于「已登出」，一个字节都不动。
+    if mode == OfficialSyncMode::Startup && !ready {
+        return Materialization::Unchanged;
+    }
 
     let SettingsRead::Usable(obj) = read_settings_for_update(path) else {
         tracing::error!("settings.json did not parse; refusing to sync official models (would erase the rest of the file)");
@@ -2819,6 +2932,13 @@ fn materialize_official_models_at(path: &std::path::Path) -> Materialization {
     };
     let original = serde_json::Value::Object(obj);
     let mut v = original.clone();
+
+    // 用户覆盖 sidecar（协议 / 启停）。条目被摘除时保留，重新物化时回填。
+    let mut overrides: serde_json::Map<String, serde_json::Value> = v
+        .get(OFFICIAL_OVERRIDES_KEY)
+        .and_then(|x| x.as_object())
+        .cloned()
+        .unwrap_or_default();
 
     // `config::deserialize_models` 明确支持 legacy **数组**形态并在加载时归一化，
     // 所以磁盘上的 `models` 可能是数组。把它替换成 `{}` 等于当场抹掉用户的
@@ -2845,6 +2965,23 @@ fn materialize_official_models_at(path: &std::path::Path) -> Materialization {
     let mut valid_keys: Vec<String> = Vec::new();
     {
         let models_map = v["models"].as_object_mut().unwrap();
+        // 【先记后摘】磁盘上现有的每个官方条目都是用户覆盖的权威来源：先把它们的
+        // 协议/启停抄进 sidecar，再谈摘除。顺序反了（先摘后记）就等于覆盖跟着条目
+        // 一起消失——登出、下架、快照尚未注入三种摘除都会把用户设过的接口类型
+        // 打回 openai，这正是「重启或重装后被切回 chat」的根因。
+        for (k, val) in models_map.iter() {
+            if val.get("provider").and_then(|p| p.as_str()) != Some(official_name)
+                || val.get("official").and_then(|b| b.as_bool()) != Some(true)
+            {
+                continue;
+            }
+            let model_id = k.strip_prefix(prefix.as_str()).unwrap_or(k.as_str());
+            let std = normalize_official_standard(
+                val.get("standard").and_then(|s| s.as_str()).unwrap_or("openai"),
+            );
+            let enabled = val.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+            record_official_override(&mut overrides, model_id, &std, enabled);
+        }
         if ready {
             for m in &models {
                 let model_id = m.id.trim();
@@ -2869,17 +3006,21 @@ fn materialize_official_models_at(path: &std::path::Path) -> Materialization {
                         existing["standard"] = serde_json::json!(normalize_official_standard(std));
                     }
                     None => {
+                        // 重建：条目此前被摘除过（登出 / 下架 / 启动时快照尚未注入），
+                        // 用户设过的协议与启停只能从 sidecar 回填——磁盘上已经没有别处
+                        // 记着它们了。缺省仍是 openai / 启用。
+                        let (standard, enabled) = official_override_or_default(&overrides, model_id);
                         models_map.insert(
                             key,
                             serde_json::json!({
                                 "name": format!("{}{}", prefix, model_id),
                                 "model": model_id,
-                                "standard": "openai",
+                                "standard": standard,
                                 "apiUrl": api_url,
                                 "apiKey": "",
                                 "provider": official_name,
                                 "official": true,
-                                "enabled": true,
+                                "enabled": enabled,
                                 "visibled": true,
                                 "headers": {},
                                 "timeout": "120s",
@@ -2926,6 +3067,21 @@ fn materialize_official_models_at(path: &std::path::Path) -> Materialization {
                     }
                 }
             }
+        }
+    }
+
+    // sidecar 回写：只有偏离缺省（协议非 openai 或被停用）的模型才留痕，缺省值
+    // 不写盘，键因此不会随模型列表无限增长。空表则整键移除——不凭空给一份从未
+    // 有过官方覆盖的配置增加一个空对象。
+    {
+        let obj = v.as_object_mut().expect("root stays an object");
+        if overrides.is_empty() {
+            obj.remove(OFFICIAL_OVERRIDES_KEY);
+        } else {
+            obj.insert(
+                OFFICIAL_OVERRIDES_KEY.to_string(),
+                serde_json::Value::Object(overrides),
+            );
         }
     }
 
@@ -3623,6 +3779,164 @@ mod tests {
             "a sync with nothing to change must leave the file byte-identical");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【回归锁 · 用户报障「重启或重装后官方模型接口类型被切回 chat」】
+    ///
+    /// 内核启动时壳的 `auth::install` 还在异步 prime，`official::is_ready()` 是
+    /// false。旧实现把「快照为空」当成「已登出」，于是**每次重启**都把官方条目
+    /// 连同用户设过的协议/启停一起摘除；壳 prime 成功后重新物化，条目一律按缺省
+    /// openai/启用重建。本锁钉死：启动对齐在快照未就绪时一个字节都不许动。
+    #[test]
+    fn startup_alignment_touches_nothing_while_the_snapshot_is_not_primed() {
+        let _guard = crate::official::test_lock();
+        crate::official::clear(); // 壳还没 prime：此刻「没有凭据」≠「已登出」
+
+        let path = scratch("official-startup-not-primed");
+        let official_name = crate::official::OFFICIAL_PROVIDER_NAME;
+        let key_x = format!("{official_name}-gwork-x");
+        let original = serde_json::json!({
+            "defaultModel": key_x.clone(),
+            "models": {
+                key_x.clone(): {
+                    "name": key_x.clone(), "model": "gwork-x", "standard": "anthropic",
+                    "provider": official_name, "official": true,
+                    "enabled": false, "visibled": true,
+                },
+            },
+        })
+        .to_string();
+        std::fs::write(&path, &original).unwrap();
+
+        assert!(
+            !materialize_official_models_at_startup(&path).wrote(),
+            "startup alignment must not write while the official snapshot is not primed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "startup alignment must leave settings.json byte-identical (the user's protocol would otherwise be lost)"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 【回归锁 · 覆盖必须在「摘除→重建」之间存活】
+    ///
+    /// 官方条目会被三种情况摘除：登出、模型下架、以及启动时快照尚未注入。摘除后
+    /// 重新物化只能按缺省 openai/启用重建——用户设过的接口类型因此丢失。sidecar
+    /// 的职责就是让覆盖跨过这一次「消失」：摘除前先记下，重建时回填。
+    /// 这里把整条链路跑一遍：设协议 → 登出摘除 → 重新登录物化 → 协议必须还在。
+    #[test]
+    fn user_protocol_survives_prune_and_rematerialization() {
+        use crate::official::{OfficialCredential, OfficialModel, OFFICIAL_BASE_URL};
+        let _guard = crate::official::test_lock();
+
+        let path = scratch("official-override-survives");
+        let official_name = crate::official::OFFICIAL_PROVIDER_NAME;
+        let key_x = format!("{official_name}-gwork-x");
+        let credential = || OfficialCredential {
+            key: "K".to_string(),
+            base_url: OFFICIAL_BASE_URL.to_string(),
+            user_id: 11,
+            username: "override".to_string(),
+            models: vec![OfficialModel { id: "gwork-x".to_string(), owned_by: "gwork".to_string() }],
+        };
+
+        // 用户把接口类型切成 anthropic 并停用了该模型。
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "models": {
+                    key_x.clone(): {
+                        "name": key_x.clone(), "model": "gwork-x", "standard": "anthropic",
+                        "provider": official_name, "official": true,
+                        "enabled": false, "visibled": true,
+                    },
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::official::set(credential());
+
+        // 登出：条目被摘除，覆盖必须先落进 sidecar。
+        crate::official::clear();
+        assert!(materialize_official_models_at(&path).wrote());
+        let after_logout: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            !after_logout["models"].as_object().unwrap().contains_key(&key_x),
+            "logout must prune the official entry"
+        );
+        assert_eq!(
+            after_logout[OFFICIAL_OVERRIDES_KEY]["gwork-x"]["standard"], "anthropic",
+            "the user's protocol must be recorded before the entry is pruned"
+        );
+        assert_eq!(after_logout[OFFICIAL_OVERRIDES_KEY]["gwork-x"]["enabled"], false);
+
+        // 重新登录：条目按 sidecar 重建，而不是回落 openai/启用。
+        crate::official::set(credential());
+        assert!(materialize_official_models_at(&path).wrote());
+        let after_relogin: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let x = &after_relogin["models"][&key_x];
+        assert_eq!(
+            x["standard"], "anthropic",
+            "rematerialization must restore the user's protocol, not fall back to openai"
+        );
+        assert_eq!(x["enabled"], false, "rematerialization must restore the user's disable");
+
+        // 用户改回缺省值：sidecar 不留痕（不随模型列表无限增长）。
+        crate::official::clear();
+        let mut obj = after_relogin.as_object().unwrap().clone();
+        obj["models"][&key_x]["standard"] = serde_json::json!("openai");
+        obj["models"][&key_x]["enabled"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::Value::Object(obj).to_string()).unwrap();
+        crate::official::set(credential());
+        let _ = materialize_official_models_at(&path);
+        let cleaned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            cleaned.get(OFFICIAL_OVERRIDES_KEY).is_none(),
+            "a default-valued override must leave no trace in the sidecar"
+        );
+
+        crate::official::clear();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 【回归锁 · 未就绪的官方条目不得进入可选列表】
+    ///
+    /// 启动对齐不再摘除条目之后，壳 prime 完成前的那一小段时间里磁盘/内存里留着
+    /// 官方条目，但进程内存里**没有 key**。此时把它列进选择器，用户选中后只能发出
+    /// 一个不带凭据的请求。故可选列表必须按 `official::is_ready()` 再判一次。
+    #[test]
+    fn unprimed_official_models_are_not_selectable() {
+        use crate::config::ModelConfig;
+        let _guard = crate::official::test_lock();
+        crate::official::clear();
+
+        let official = ModelConfig { official: true, enabled: true, visibled: true, ..ModelConfig::default() };
+        let custom = ModelConfig { official: false, enabled: true, visibled: true, ..ModelConfig::default() };
+        assert!(!model_selectable(&official), "an official model without a primed key must not be offered");
+        assert!(model_selectable(&custom), "custom models must be unaffected");
+
+        // 停用 / 不可见的老判据不能因为多了 official 分支而失效。
+        let disabled = ModelConfig { official: true, enabled: false, visibled: true, ..ModelConfig::default() };
+        assert!(!model_selectable(&disabled));
+        let hidden = ModelConfig { official: false, enabled: true, visibled: false, ..ModelConfig::default() };
+        assert!(!model_selectable(&hidden));
+
+        crate::official::set(crate::official::OfficialCredential {
+            key: "K".to_string(),
+            base_url: crate::official::OFFICIAL_BASE_URL.to_string(),
+            user_id: 1,
+            username: "u".to_string(),
+            models: vec![],
+        });
+        assert!(model_selectable(&official), "once primed the official model becomes selectable again");
+        crate::official::clear();
     }
 
     // ─── BOM ────────────────────────────────────────────────────────────────

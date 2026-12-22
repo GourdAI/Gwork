@@ -49,7 +49,12 @@ pub fn get_backend_state(state: State<AppState>) -> &'static str {
     use std::sync::atomic::Ordering;
     if state.kernel_ready.load(Ordering::SeqCst) {
         "ready"
-    } else if state.kernel_error.lock().map(|e| e.is_some()).unwrap_or(false) {
+    } else if state
+        .kernel_error
+        .lock()
+        .map(|e| e.is_some())
+        .unwrap_or(false)
+    {
         "failed"
     } else {
         "starting"
@@ -59,11 +64,7 @@ pub fn get_backend_state(state: State<AppState>) -> &'static str {
 /// Diagnostic detail shown in the boot error bar.
 #[tauri::command]
 pub fn get_backend_detail(state: State<AppState>) -> serde_json::Value {
-    let last_error = state
-        .kernel_error
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let last_error = state.kernel_error.lock().ok().and_then(|g| g.clone());
     serde_json::json!({
         "running": last_error.is_none(),
         "embedded": true,
@@ -83,7 +84,11 @@ pub fn get_backend_detail(state: State<AppState>) -> serde_json::Value {
 pub fn set_window_title(app: tauri::AppHandle, title: String) {
     use tauri::Manager;
     if let Some(w) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = w.set_title(if title.is_empty() { MAIN_WINDOW_TITLE } else { &title });
+        let _ = w.set_title(if title.is_empty() {
+            MAIN_WINDOW_TITLE
+        } else {
+            &title
+        });
     }
 }
 
@@ -122,7 +127,10 @@ pub fn open_local_folder(app: tauri::AppHandle, path: String) -> Result<(), Stri
         return Err("path is empty".into());
     }
     // 控制字符（含换行）与引号不进系统 shell：cmd /c start 与 open 的参数都会因此断裂
-    if path.chars().any(|c| c.is_control() || c == '"' || c == '\'') {
+    if path
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\'')
+    {
         return Err("path contains unsupported characters".into());
     }
     if !std::path::Path::new(path).is_absolute() {

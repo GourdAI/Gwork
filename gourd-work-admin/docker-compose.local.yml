@@ -12,7 +12,7 @@
 # 与 docker-compose.pg-redis.yml 共用同一套变量与容器名，二者可互换使用。
 
 services:
-  gourd-work-admin:
+  new-api:
     build:
       context: .
       dockerfile: Dockerfile.local

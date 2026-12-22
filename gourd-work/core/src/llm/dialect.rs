@@ -297,6 +297,51 @@ pub enum AnthropicThinkingMode {
     BudgetTokens,
     /// `thinking:{type:"adaptive"}` + `output_config:{effort}`.
     Adaptive,
+    /// MiniMax M4 / M3.1-Flash: `thinking:{type:"adaptive"}` +
+    /// `output_config:{effort}` (`low/medium/high/xhigh/max`, default `max`).
+    MiniMaxEffort,
+    /// DeepSeek (Anthropic format): `thinking:{type:"enabled"|"disabled"}` +
+    /// `output_config:{effort}` (`none/low/high/max`).
+    DeepSeekEffort,
+    /// 国内厂商的 Anthropic 兼容端点（Qwen / GLM / 混元 / Kimi / 豆包 / 阶跃）：
+    /// 字段名与合法值逐家不同，全部由 `reasoning::anthropic_wire` 决定。
+    VendorWire,
+    /// The vendor takes no thinking control this kernel can send; emit nothing.
+    Omit,
+}
+
+/// Which vendor's reasoning vocabulary a model id belongs to.
+///
+/// The wire shape of the thinking parameter is per-vendor, not per-protocol:
+/// all three below speak the Anthropic Messages protocol yet none of them
+/// accepts Anthropic's `budget_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffortVendor {
+    Claude,
+    MiniMax,
+    DeepSeek,
+}
+
+fn effort_vendor(model: &str) -> EffortVendor {
+    let m = model.to_ascii_lowercase();
+    if m.contains("deepseek") {
+        EffortVendor::DeepSeek
+    } else if m.contains("minimax") {
+        EffortVendor::MiniMax
+    } else {
+        EffortVendor::Claude
+    }
+}
+
+/// MiniMax models that tune thinking depth through `output_config.effort`.
+///
+/// 【原厂参数】M4 / M4-Highspeed / M3.1-Flash support it; MiniMax-M3 "does not
+/// support tuning thinking depth and ignores output_config.effort".
+fn minimax_supports_effort(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("minimax-m4")
+        || m.contains("minimax-m3.1-flash")
+        || m.contains("minimax-m3-1-flash")
 }
 
 /// Decide which thinking shape a model accepts.
@@ -306,11 +351,39 @@ pub enum AnthropicThinkingMode {
 /// Claude model until now, so a proxy or an aliased id that the version parser
 /// cannot read keeps working instead of silently changing wire shape.
 pub fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
-    match crate::reasoning::claude_version(model) {
-        Some((major, minor)) if major > 4 || (major == 4 && minor >= 6) => {
-            AnthropicThinkingMode::Adaptive
+    // 国内厂商的 Anthropic 兼容端点（百炼 / 智谱 / TokenHub / 方舟 / Kimi / 阶跃）
+    // 各有自己的字段组合，必须先于 Claude 家族兜底拦下——它们全都说 Anthropic
+    // Messages，但没有一个认 `budget_tokens`。
+    if crate::reasoning::is_domestic(model) {
+        return AnthropicThinkingMode::VendorWire;
+    }
+    match crate::reasoning::vendor_of(model) {
+        // 文心与 Grok 的 Anthropic 兼容端点没有公开的思考字段：凭空发
+        // `budget_tokens` 正是 MiniMax 那起报障的形态，宁可什么都不发。
+        crate::reasoning::Vendor::Ernie | crate::reasoning::Vendor::Grok => {
+            AnthropicThinkingMode::Omit
         }
-        _ => AnthropicThinkingMode::BudgetTokens,
+        _ => match effort_vendor(model) {
+            // DeepSeek's Anthropic-format toggle is `thinking.type`, and its depth
+            // control is `output_config.effort` — `budget_tokens` is not a thing
+            // there at all.
+            EffortVendor::DeepSeek => AnthropicThinkingMode::DeepSeekEffort,
+            EffortVendor::MiniMax => {
+                if minimax_supports_effort(model) {
+                    AnthropicThinkingMode::MiniMaxEffort
+                } else {
+                    // M3 ignores effort entirely; sending a budget it does not
+                    // document would be an invented wire field.
+                    AnthropicThinkingMode::Omit
+                }
+            }
+            EffortVendor::Claude => match crate::reasoning::claude_version(model) {
+                Some((major, minor)) if major > 4 || (major == 4 && minor >= 6) => {
+                    AnthropicThinkingMode::Adaptive
+                }
+                _ => AnthropicThinkingMode::BudgetTokens,
+            },
+        },
     }
 }
 
@@ -331,6 +404,32 @@ fn anthropic_effort(level: &str) -> Option<&'static str> {
     }
 }
 
+/// MiniMax's `output_config.effort` ladder: `low/medium/high/xhigh/max`.
+///
+/// 【原厂参数】MiniMax models do not accept `none`; M4 answers
+/// `thinking.type="disabled"` (including `reasoning.effort=none`) with a hard
+/// 2013 error, so an unknown/`none` level is omitted and MiniMax's own default
+/// (`max`) applies.
+fn minimax_effort(level: &str) -> Option<&'static str> {
+    anthropic_effort(level)
+}
+
+/// DeepSeek's effort vocabulary: `none/low/high/max` only.
+///
+/// 【原厂参数 · api-docs.deepseek.com/guides/thinking_mode】官方映射表把
+/// minimal→low、medium→high、xhigh→high、ultra→max 折叠掉。这里按同一张表映射，
+/// 而不是原样透传：透传 `medium`/`xhigh` 这类 DeepSeek 不认的字面量，要么被
+/// 拒，要么落到 high——两者都让用户以为选了更强的档位。
+fn deepseek_effort(level: &str) -> Option<&'static str> {
+    match level.to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" | "xhigh" => Some("high"),
+        "max" | "ultra" => Some("max"),
+        _ => None,
+    }
+}
+
 /// Map a thinking level onto Anthropic's `budget_tokens`.
 ///
 /// Anthropic expresses reasoning as a token budget, not a level, so the mapping
@@ -343,20 +442,18 @@ fn anthropic_thinking_budget(level: &str) -> u32 {
         "medium" => 4096,
         "high" => 8192,
         "xhigh" => 16384,
+        // 【报障同族】`max` 此前没有分支，落到 `_ => 4096`——与 `medium` 完全同值。
+        // 档位表（`reasoning::selectable_codes`）给 legacy Claude 与所有走 anthropic
+        // 协议壳的未知别名都发了五档 ladder，用户选「最高档」实际发出去的是 medium，
+        // 与 MiniMax 那起「选 max 实际发 4096」是同一个根因。
+        //
+        // 取 24576 而非继续翻倍的 32768：Anthropic 默认 `max_tokens` 是 32000，调用处
+        // 只按 `budget.min(max_tokens - 1)` 钳制——那只是防 400，挡不住「思考吃光预算、
+        // 正文为空」这条失败模式（本函数上方注释明确警告过）。32768 在默认配置下会被钳成
+        // 31999，只给正文留 1 个 token。24576 在默认配置下留出约 7.4k 给正文，同时仍
+        // 高于 xhigh，档位可区分。
+        "max" => 24576,
         _ => 4096,
-    }
-}
-
-/// Map a thinking level onto Gemini's numeric `thinkingBudget`.
-fn gemini_thinking_budget(level: &str) -> i64 {
-    match level.to_ascii_lowercase().as_str() {
-        "minimal" => 128,
-        "low" => 1024,
-        "medium" => 4096,
-        "high" => 16384,
-        "xhigh" => 32768,
-        // -1 = let the model decide (Gemini's "dynamic" mode).
-        _ => -1,
     }
 }
 
@@ -391,8 +488,48 @@ fn openai_chat_body(req: &DialectRequest) -> Value {
     // `reasoning_effort` on a non-reasoning model is a 400 on most providers,
     // and `reasoning::selectable_codes` already returns an empty list for models
     // that have no levels to pick.
-    if let Some(level) = openai_reasoning_effort(req.thinking.as_deref()) {
-        obj.insert("reasoning_effort".into(), json!(level));
+    //
+    // 【原厂参数】DeepSeek speaks the OpenAI chat shape but not OpenAI's effort
+    // enum: it takes `reasoning_effort` over `low/high/max` only, plus a separate
+    // `thinking` toggle (which must be passed through `extra_body`, i.e. as a
+    // top-level body field). Forwarding this kernel's OpenAI ladder verbatim
+    // would send `medium`/`xhigh` — literals DeepSeek does not accept as distinct
+    // levels — and would never turn thinking off for `none`.
+    //
+    // 【原厂参数】国内厂商（Qwen / GLM / 混元 / Kimi / 豆包 / 阶跃）也说 OpenAI
+    // chat 形状，但它们各自只认自己的字面量子集：GLM-5.3 收到 `medium` 直接报错，
+    // 混元 hy4 收到 `low` 是无效值，豆包按模型把 xhigh 折叠成 high。把 OpenAI 的
+    // 七值枚举原样透传过去，用户选的最强档有一半概率在线上变成另一档。
+    //
+    // 折叠规则集中放在 `reasoning::chat_wire`，与档位表共用同一份厂商知识。
+    // 没选档位（auto）时**一个字段都不发**：各家默认值不同（GLM-5.4 默认 max、
+    // qwen4-max 默认 high、qwen-plus 默认关闭思考），注入任何东西都会改掉
+    // 「跟随模型默认」的语义。
+    if let Some(level) = req.thinking.as_deref() {
+        if let Some(w) = crate::reasoning::chat_wire(&req.model, level) {
+            if let Some(on) = w.enable_thinking {
+                obj.insert("enable_thinking".into(), json!(on));
+            }
+            if let Some(t) = w.thinking_type {
+                obj.insert("thinking".into(), json!({ "type": t }));
+            }
+            if let Some(e) = w.effort {
+                obj.insert("reasoning_effort".into(), json!(e));
+            }
+        } else if effort_vendor(&req.model) == EffortVendor::DeepSeek {
+            match deepseek_effort(level) {
+                Some("none") => {
+                    obj.insert("thinking".into(), json!({ "type": "disabled" }));
+                }
+                Some(effort) => {
+                    obj.insert("thinking".into(), json!({ "type": "enabled" }));
+                    obj.insert("reasoning_effort".into(), json!(effort));
+                }
+                None => {}
+            }
+        } else if let Some(level) = openai_reasoning_effort(Some(level)) {
+            obj.insert("reasoning_effort".into(), json!(level));
+        }
     }
     if req.stream {
         // Without this the final chunk carries no usage, so the context meter and
@@ -690,8 +827,25 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
     if let Some(m) = req.max_tokens {
         obj.insert("max_output_tokens".into(), json!(m));
     }
-    if let Some(level) = openai_reasoning_effort(req.thinking.as_deref()) {
-        obj.insert("reasoning".into(), json!({ "effort": level }));
+    // 【原厂参数】On the Responses API DeepSeek uses `reasoning.effort` over
+    // `none/low/high/max`, where `none` disables thinking mode — the same folded
+    // vocabulary as its chat shape, not OpenAI's seven-value enum.
+    //
+    // 国内厂商的 Responses 端点同样只认自己的词表（Qwen 官方：建议改用
+    // `reasoning.effort`；混元：`none` / `no_think` 关闭推理），因此与 chat 共用
+    // 同一张折叠表，只换字段名。
+    if let Some(level) = req.thinking.as_deref() {
+        if crate::reasoning::is_domestic(&req.model) {
+            if let Some(effort) = crate::reasoning::responses_effort(&req.model, level) {
+                obj.insert("reasoning".into(), json!({ "effort": effort }));
+            }
+        } else if effort_vendor(&req.model) == EffortVendor::DeepSeek {
+            if let Some(effort) = deepseek_effort(level) {
+                obj.insert("reasoning".into(), json!({ "effort": effort }));
+            }
+        } else if let Some(level) = openai_reasoning_effort(Some(level)) {
+            obj.insert("reasoning".into(), json!({ "effort": level }));
+        }
     }
     body
 }
@@ -963,7 +1117,24 @@ fn anthropic_body(req: &DialectRequest) -> Value {
         // values return a 400 error on every request"). So on adaptive models
         // the field is dropped unconditionally — the old `req.thinking.is_none()`
         // test let it through on the default-depth path, which 400s.
-        if mode == AnthropicThinkingMode::BudgetTokens && req.thinking.is_none() {
+        //
+        // 【原厂参数】MiniMax pins temperature to 1 on its own models, so it is
+        // never sent. DeepSeek supports it only with thinking OFF: its thinking
+        // mode "does not support the temperature ... parameters" (accepted but
+        // without effect), while MiniMax documents [0, 2] for DeepSeek-Flash when
+        // thinking is off. Sending it while thinking is on would therefore be a
+        // no-op at best.
+        let temperature_allowed = match mode {
+            AnthropicThinkingMode::BudgetTokens => req.thinking.is_none(),
+            AnthropicThinkingMode::DeepSeekEffort => {
+                deepseek_effort(req.thinking.as_deref().unwrap_or("")) == Some("none")
+            }
+            AnthropicThinkingMode::Adaptive
+            | AnthropicThinkingMode::MiniMaxEffort
+            | AnthropicThinkingMode::VendorWire
+            | AnthropicThinkingMode::Omit => false,
+        };
+        if temperature_allowed {
             obj.insert("temperature".into(), json!(t));
         }
     }
@@ -1004,18 +1175,103 @@ fn anthropic_body(req: &DialectRequest) -> Value {
                     );
                 }
             }
+            AnthropicThinkingMode::MiniMaxEffort => {
+                // 【原厂参数】MiniMax-M4/M4-Highspeed/M3.1-Flash require adaptive
+                // thinking — `type:"disabled"` is a hard 2013, and `budget_tokens`
+                // is not part of their schema at all. Depth is `output_config.effort`
+                // (low/medium/high/xhigh/max, default max).
+                //
+                // This is the bug the user hit: MiniMax used to fall through to
+                // `claude_version` → BudgetTokens, and `anthropic_thinking_budget`
+                // has no `max` arm so it collapsed to 4096 — the same value as
+                // medium. Picking the top level literally sent medium.
+                //
+                // `none`/unknown levels must emit **nothing at all**: MiniMax has no
+                // way to turn thinking off (`disabled` is the 2013 above), so the
+                // honest translation of "off" is "do not steer it" — the vendor
+                // default (adaptive @ effort max) applies. An unconditional
+                // `thinking:{type:"adaptive"}` here used to override that default
+                // even for `none`, which is exactly what the 2013 guard exists to
+                // avoid.
+                if let Some(effort) = minimax_effort(level) {
+                    obj.insert("thinking".into(), json!({ "type": "adaptive" }));
+                    obj.insert("output_config".into(), json!({ "effort": effort }));
+                }
+            }
+            AnthropicThinkingMode::DeepSeekEffort => {
+                // 【原厂参数】DeepSeek's Anthropic-format toggle is
+                // `thinking.type` enabled/disabled, and depth is
+                // `output_config.effort` over `none/low/high/max`.
+                //
+                // `none` means thinking OFF, not "minimum effort": DeepSeek
+                // documents it as the toggle that disables thinking mode, and
+                // sends `type:"disabled"` with no `output_config` rather than an
+                // effort literal.
+                match deepseek_effort(level) {
+                    Some("none") => {
+                        obj.insert("thinking".into(), json!({ "type": "disabled" }));
+                    }
+                    Some(effort) => {
+                        obj.insert("thinking".into(), json!({ "type": "enabled" }));
+                        obj.insert("output_config".into(), json!({ "effort": effort }));
+                    }
+                    None => {}
+                }
+            }
+            AnthropicThinkingMode::VendorWire => {
+                // 国内厂商的 Anthropic 兼容端点：字段组合逐家不同，全部由
+                // `reasoning::anthropic_wire` 决定（Qwen/混元/豆包是
+                // thinking.type + output_config.effort；Kimi 与阶跃只有
+                // output_config.effort，schema 里根本没有 thinking）。
+                //
+                // 返回 None 的厂商（文心 / Grok 的 Anthropic 端点）什么都不发：
+                // 凭空发 `budget_tokens` 正是 MiniMax 那起报障的形态。
+                if let Some(w) = crate::reasoning::anthropic_wire(&req.model, level) {
+                    if let Some(t) = w.thinking_type {
+                        obj.insert("thinking".into(), json!({ "type": t }));
+                    }
+                    if let Some(e) = w.effort {
+                        obj.insert("output_config".into(), json!({ "effort": e }));
+                    }
+                }
+            }
+            AnthropicThinkingMode::Omit => {
+                // MiniMax-M3 ignores effort entirely and the kernel has no
+                // documented thinking toggle to send it here; emitting an invented
+                // field would be worse than emitting nothing.
+            }
         }
-    } else if mode == AnthropicThinkingMode::Adaptive {
-        // No level picked → "follow the model default". On adaptive models that
-        // is NOT the same as omitting `thinking`: without the field, Claude
-        // 4.7/4.8/4.6 answer with thinking **off** entirely. Sending
-        // `{"type":"adaptive"}` keeps the model's own default behaviour, which is
-        // what "auto" has always meant in this kernel. `display` is set for the
-        // same reason as above.
-        obj.insert(
-            "thinking".into(),
-            json!({ "type": "adaptive", "display": "summarized" }),
-        );
+    } else {
+        match mode {
+            AnthropicThinkingMode::Adaptive => {
+                // No level picked → "follow the model default". On adaptive models
+                // that is NOT the same as omitting `thinking`: without the field,
+                // Claude 4.7/4.8/4.6 answer with thinking **off** entirely. Sending
+                // `{"type":"adaptive"}` keeps the model's own default behaviour,
+                // which is what "auto" has always meant in this kernel. `display` is
+                // set for the same reason as above.
+                obj.insert(
+                    "thinking".into(),
+                    json!({ "type": "adaptive", "display": "summarized" }),
+                );
+            }
+            AnthropicThinkingMode::MiniMaxEffort => {
+                // 【原厂参数】MiniMax's default is thinking ON at effort `max`, so
+                // "auto" must send nothing at all: an explicit `adaptive` here
+                // would be equivalent, but omitting keeps the vendor default
+                // (effort max) authoritative instead of this kernel guessing.
+            }
+            AnthropicThinkingMode::DeepSeekEffort => {
+                // 【原厂参数】DeepSeek defaults to thinking enabled at effort
+                // `high`; omitting both fields yields exactly that.
+            }
+            AnthropicThinkingMode::VendorWire => {
+                // 国内厂商的 Anthropic 兼容端点各家默认值不同（GLM-5.4 默认 max、
+                // qwen4-max 默认 high、Qwen3 默认关闭），"auto" 必须一个字段都不发，
+                // 让原厂默认生效——注入任何东西都是在替用户猜。
+            }
+            AnthropicThinkingMode::BudgetTokens | AnthropicThinkingMode::Omit => {}
+        }
     }
     body
 }
@@ -1183,7 +1439,21 @@ fn gemini_body(req: &DialectRequest) -> Value {
         gen["maxOutputTokens"] = json!(m);
     }
     if let Some(level) = &req.thinking {
-        gen["thinkingConfig"] = json!({ "thinkingBudget": gemini_thinking_budget(level) });
+        // 【原厂参数】Gemini 3 及更高用**枚举** `thinkingLevel`，2.5 及更早用**数值**
+        // `thinkingBudget`（docs.cloud.google.com/vertex-ai/generative-ai/docs/thinking）。
+        // 此前对所有 Gemini 一律发 `thinkingBudget`：在 Gemini 3 上等于把用户选的档位
+        // 交给 Google 内部二次映射，拿不到任何精确控制。
+        match crate::reasoning::gemini_thinking(&req.model, level) {
+            Some(crate::reasoning::GeminiThinking::Level(l)) => {
+                gen["thinkingConfig"] = json!({ "thinkingLevel": l });
+            }
+            Some(crate::reasoning::GeminiThinking::Budget(b)) => {
+                gen["thinkingConfig"] = json!({ "thinkingBudget": b });
+            }
+            // 非 Gemini 模型走这个 dialect（URL 猜出来的）或未知档位：不凭空发
+            // Gemini 思考字段。未知/无版本 Gemini 也走这里，避免把新协议误发成旧预算。
+            None => {}
+        }
     }
     if gen.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
         obj.insert("generationConfig".into(), gen);
@@ -1227,6 +1497,20 @@ pub trait StreamParser: Send {
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent>;
     /// The transport ended. Must yield a terminal `Done` if none was seen.
     fn finish(&mut self) -> Vec<StreamEvent>;
+    /// Whether the stream already carried its **own** protocol terminal signal,
+    /// as opposed to the transport merely ending.
+    ///
+    /// `finish()` has to synthesise a `Done` for every dialect, so a synthesised
+    /// `Done` proves nothing about completeness — the transport refuses it and
+    /// reports a truncation instead. A dialect whose terminator does **not**
+    /// arrive as a `Done` event from `feed_line` must therefore say so here, or
+    /// every one of its streams is misreported as truncated.
+    ///
+    /// Read **before** calling `finish()`: `finish()` marks the accumulator done,
+    /// which would make the answer meaningless.
+    fn saw_terminal(&self) -> bool {
+        false
+    }
 }
 
 /// Shared bookkeeping for parsers that accumulate tool calls by index.
@@ -1378,6 +1662,16 @@ pub struct OpenAiChatParser {
 }
 
 impl StreamParser for OpenAiChatParser {
+    /// `acc.done` is set by exactly two paths: `[DONE]` (which emits `Done`) and
+    /// an `error` payload (which emits `Error`). The transport only asks when no
+    /// `Done` was seen, so a true here means "this stream already ended on its
+    /// own error frame" — and the truncation error must not be appended on top
+    /// of it. A chat stream that merely carried `finish_reason` is **not** done:
+    /// chat's terminator is `[DONE]`, and a gateway that drops it is cut.
+    fn saw_terminal(&self) -> bool {
+        self.acc.done
+    }
+
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
         let Some(data) = strip_sse(line) else { return Vec::new() };
         if data == "[DONE]" {
@@ -1731,6 +2025,14 @@ impl ResponsesParser {
 }
 
 impl StreamParser for ResponsesParser {
+    /// True once this parser emitted its own terminal (`response.completed` /
+    /// `.incomplete` / `.failed`, or an `error` event). Without it, an `error`
+    /// event that arrives in the final unterminated line would be followed by a
+    /// bogus "stream ended without a completion terminator".
+    fn saw_terminal(&self) -> bool {
+        self.acc.done
+    }
+
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
         let Some(data) = strip_sse(line) else { return Vec::new() };
         if data == "[DONE]" {
@@ -1917,6 +2219,14 @@ pub struct AnthropicParser {
 }
 
 impl StreamParser for AnthropicParser {
+    /// True once this parser emitted its own terminal (`message_stop`, or an
+    /// `error` event). Without it, an `error` event that arrives in the final
+    /// unterminated line would be followed by a bogus "stream ended without a
+    /// completion terminator".
+    fn saw_terminal(&self) -> bool {
+        self.acc.done
+    }
+
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
         let Some(data) = strip_sse(line) else { return Vec::new() };
         let Ok(v) = serde_json::from_str::<Value>(data) else {
@@ -2055,10 +2365,33 @@ impl StreamParser for AnthropicParser {
 
 // ── Gemini ────────────────────────────────────────────────────────────────────
 
+/// Gemini `finishReason` values that mean the provider **refused** to produce
+/// the answer. Kept in sync with the relay's own rejection list
+/// (`relay/channel/gemini/relay-gemini.go`).
+const GEMINI_BLOCKED_FINISH_REASONS: &[&str] = &[
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+];
+
 #[derive(Default)]
 pub struct GeminiParser {
     acc: ToolAccumulator,
     next_tool_index: u32,
+    /// A candidate reported a real `finishReason`.
+    ///
+    /// Gemini has no `message_stop` / `[DONE]` frame: the last candidate simply
+    /// carries `finishReason`, and further frames may still follow it (a
+    /// trailing usage-only frame is common). So `feed_line` must **not**
+    /// terminate there — that would drop the usage — and the `Done` is deferred
+    /// to `finish()`. This flag is what tells the transport that the stream
+    /// really completed instead of being severed.
+    saw_finish_reason: bool,
 }
 
 impl StreamParser for GeminiParser {
@@ -2095,6 +2428,25 @@ impl StreamParser for GeminiParser {
 
         for cand in v.get("candidates").and_then(|c| c.as_array()).cloned().unwrap_or_default() {
             if let Some(reason) = cand.get("finishReason").and_then(|r| r.as_str()) {
+                // `FINISH_REASON_UNSPECIFIED` (and an empty string) mean "not
+                // finished yet"; only a real reason is a terminal signal.
+                let trimmed = reason.trim();
+                if !trimmed.is_empty() && trimmed != "FINISH_REASON_UNSPECIFIED" {
+                    self.saw_finish_reason = true;
+                    if GEMINI_BLOCKED_FINISH_REASONS.contains(&trimmed) {
+                        // A blocked stream really did end, so it must not also be
+                        // reported as truncated — but it must not be presented as
+                        // a completed answer either: `finish()` would synthesise
+                        // `Done("safety")`, which the react loop reads as a
+                        // normal stop and renders as an empty reply with no
+                        // explanation at all. One explicit error instead.
+                        out.push(StreamEvent::Error(format!(
+                            "Gemini blocked the response (finishReason={trimmed})"
+                        )));
+                        self.acc.done = true;
+                        return out;
+                    }
+                }
                 self.acc.finish_reason = Some(match reason {
                     // Gemini's vocabulary → OpenAI's, so the loop is unchanged.
                     "STOP" => "stop".to_string(),
@@ -2148,6 +2500,14 @@ impl StreamParser for GeminiParser {
 
     fn finish(&mut self) -> Vec<StreamEvent> {
         self.acc.terminal()
+    }
+
+    /// Gemini's terminator is `finishReason` on the last candidate, which is
+    /// **not** a terminal event (a trailing usage-only frame may still follow),
+    /// so the transport has to be told that this stream completed on its own.
+    /// Without it every complete Gemini stream is reported as truncated.
+    fn saw_terminal(&self) -> bool {
+        self.saw_finish_reason || self.acc.done
     }
 }
 
@@ -2400,7 +2760,13 @@ mod tests {
         assert_eq!(a["thinking"]["type"], "enabled");
         assert!(a["thinking"]["budget_tokens"].as_u64().unwrap() > 0);
         let g = Dialect::GeminiGenerate.request_body(&req);
-        assert!(g["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_i64().unwrap() > 0);
+        // A Gemini dialect receiving a non-Gemini model id must not fabricate a
+        // Gemini thinking field.
+        assert!(g["generationConfig"].get("thinkingConfig").is_none());
+
+        let gemini_req = DialectRequest { model: "gemini-2.5-flash".into(), ..req };
+        let g = Dialect::GeminiGenerate.request_body(&gemini_req);
+        assert_eq!(g["generationConfig"]["thinkingConfig"]["thinkingBudget"], 16384);
     }
 
     /// 【报障回归】Claude 4.7 及以后拒绝 `thinking:{type:"enabled"}`，必须发
@@ -2436,6 +2802,135 @@ mod tests {
             // 默认 display 是 omitted，思考块会是空串；必须显式要摘要。
             assert_eq!(b["thinking"]["display"], "summarized", "{model}: {b}");
         }
+    }
+
+    /// 【报障回归】用户选「最高档」却发出 high。DeepSeek 的原厂 effort 只有
+    /// `none/low/high/max`（api-docs.deepseek.com/guides/thinking_mode），此前
+    /// `reasoning::selectable_codes` 没有 DeepSeek 分支、`deepseek_effort` 也不
+    /// 存在：下拉最高只到 high，且 thinking 开关从未发出。
+    #[test]
+    fn deepseek_max_reaches_the_wire_on_every_dialect() {
+        for model in ["deepseek-flash", "deepseek-v4-pro", "DeepSeek-Flash"] {
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some("max".into()),
+                ..Default::default()
+            };
+
+            // Anthropic 格式：thinking.type + output_config.effort。
+            let a = Dialect::AnthropicMessages.request_body(&req);
+            assert_eq!(a["thinking"]["type"], "enabled", "{model}: {a}");
+            assert_eq!(a["output_config"]["effort"], "max", "{model} 最高档必须是 max: {a}");
+            assert!(a["thinking"].get("budget_tokens").is_none(), "{model} 无 budget_tokens: {a}");
+
+            // OpenAI chat：thinking 开关 + reasoning_effort。
+            let c = Dialect::OpenAiChat.request_body(&req);
+            assert_eq!(c["thinking"]["type"], "enabled", "{model}: {c}");
+            assert_eq!(c["reasoning_effort"], "max", "{model} 最高档必须是 max: {c}");
+
+            // Responses：reasoning.effort。
+            let r = Dialect::OpenAiResponses.request_body(&req);
+            assert_eq!(r["reasoning"]["effort"], "max", "{model} 最高档必须是 max: {r}");
+        }
+    }
+
+    /// `none` 在 DeepSeek 上是「关思考」，不是「最小档」：官方把它定义成 toggle，
+    /// 且 Anthropic 格式必须发 `type:"disabled"`，不能发 `output_config.effort=none`。
+    #[test]
+    fn deepseek_none_disables_thinking_instead_of_setting_an_effort() {
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![ChatMessage::user("hi")],
+            thinking: Some("none".into()),
+            ..Default::default()
+        };
+        let a = Dialect::AnthropicMessages.request_body(&req);
+        assert_eq!(a["thinking"]["type"], "disabled", "{a}");
+        assert!(a.get("output_config").is_none(), "none 不能当 effort 发: {a}");
+
+        let c = Dialect::OpenAiChat.request_body(&req);
+        assert_eq!(c["thinking"]["type"], "disabled", "{c}");
+        assert!(c.get("reasoning_effort").is_none(), "none 不能当 effort 发: {c}");
+    }
+
+    /// DeepSeek 官方映射表把 minimal→low、medium/xhigh→high、ultra→max 折叠掉。
+    /// 原样透传这些字面量等于让用户选一个和 high 等价的档位。
+    #[test]
+    fn deepseek_folds_levels_that_are_not_distinguishable() {
+        for (level, expected) in [
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "high"),
+            ("max", "max"),
+            ("ultra", "max"),
+        ] {
+            assert_eq!(deepseek_effort(level), Some(expected), "{level}");
+        }
+        assert_eq!(deepseek_effort("auto"), None);
+        assert_eq!(deepseek_effort(""), None);
+    }
+
+    /// 【报障回归】MiniMax 选最高档只到 high。原厂（platform.minimax.io
+    /// text-anthropic-api）要求 adaptive thinking + `output_config.effort`，档位
+    /// low/medium/high/xhigh/max 且省略时默认 max。此前 MiniMax 落到
+    /// `claude_version` → BudgetTokens，而 `anthropic_thinking_budget` 没有 `max`
+    /// 分支，选 max 实际发的是 4096——和 medium 同值。
+    #[test]
+    fn minimax_max_reaches_output_config_effort() {
+        for model in [
+            "MiniMax-M4",
+            "MiniMax-M4-Highspeed",
+            "MiniMax-M3.1-Flash",
+            "minimax-m4",
+        ] {
+            for level in ["low", "medium", "high", "xhigh", "max"] {
+                let req = DialectRequest {
+                    model: model.into(),
+                    messages: vec![ChatMessage::user("hi")],
+                    thinking: Some(level.into()),
+                    ..Default::default()
+                };
+                let b = Dialect::AnthropicMessages.request_body(&req);
+                assert_eq!(b["thinking"]["type"], "adaptive", "{model}/{level}: {b}");
+                assert_eq!(b["output_config"]["effort"], level, "{model}/{level}: {b}");
+                assert!(
+                    b["thinking"].get("budget_tokens").is_none(),
+                    "{model} 不认 budget_tokens: {b}"
+                );
+            }
+        }
+    }
+
+    /// MiniMax 不支持 `none`：`thinking.type="disabled"`（含 effort=none）会 2013。
+    /// 选了也必须被丢弃，让原厂默认（effort=max）生效，而不是把请求打成错误。
+    #[test]
+    fn minimax_never_sends_none_or_disabled() {
+        let req = DialectRequest {
+            model: "MiniMax-M4".into(),
+            messages: vec![ChatMessage::user("hi")],
+            thinking: Some("none".into()),
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        assert!(b.get("thinking").is_none(), "M4 拒收 disabled: {b}");
+        assert!(b.get("output_config").is_none(), "MiniMax 不认 none: {b}");
+    }
+
+    /// MiniMax-M3 不支持调节思考深度（忽略 output_config.effort），发什么都是假的。
+    #[test]
+    fn minimax_m3_emits_no_thinking_control() {
+        let req = DialectRequest {
+            model: "MiniMax-M3".into(),
+            messages: vec![ChatMessage::user("hi")],
+            thinking: Some("max".into()),
+            ..Default::default()
+        };
+        let b = Dialect::AnthropicMessages.request_body(&req);
+        assert!(b.get("thinking").is_none(), "M3 无可用思考开关: {b}");
+        assert!(b.get("output_config").is_none(), "M3 忽略 effort: {b}");
     }
 
     /// 旧模型必须保持 budget_tokens 形状：adaptive 在 4.5 及更早是 400。
@@ -2547,6 +3042,41 @@ mod tests {
         let budget = b["thinking"]["budget_tokens"].as_u64().unwrap();
         let max = b["max_tokens"].as_u64().unwrap();
         assert!(budget < max, "budget {} must be < max_tokens {}", budget, max);
+    }
+
+    /// 【报障同族回归】legacy Claude 选「最高档」必须真的强于 xhigh。
+    ///
+    /// `anthropic_thinking_budget` 此前没有 `max` 分支，落到 `_ => 4096`——与 medium
+    /// 同值，用户选最高档实际发出去的是 medium。档位表却给 legacy Claude 与所有走
+    /// anthropic 壳的未知别名都发了五档 ladder。
+    #[test]
+    fn legacy_claude_max_is_stronger_than_xhigh_and_leaves_room_for_output() {
+        let body_for = |level: &str, max_tokens: Option<u32>| {
+            let req = DialectRequest {
+                model: "claude-sonnet-4-5".into(),
+                messages: vec![ChatMessage::user("hi")],
+                max_tokens,
+                thinking: Some(level.into()),
+                ..Default::default()
+            };
+            Dialect::AnthropicMessages.request_body(&req)
+        };
+        let xhigh = body_for("xhigh", None)["thinking"]["budget_tokens"].as_u64().unwrap();
+        let max = body_for("max", None)["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!(max > xhigh, "max({max}) must exceed xhigh({xhigh})");
+        // 默认 max_tokens=32000 下必须给正文留出余量：调用处只钳到 max_tokens-1，
+        // 那只防 400，挡不住「思考吃光预算、正文为空」。
+        let default_max = body_for("max", None)["max_tokens"].as_u64().unwrap();
+        assert!(
+            max + 4096 < default_max,
+            "max({max}) must leave real output room under default max_tokens({default_max})"
+        );
+        // 显式小窗口下仍必须合法（不 400）。
+        let small = body_for("max", Some(2000));
+        assert!(
+            small["thinking"]["budget_tokens"].as_u64().unwrap() < 2000,
+            "{small}"
+        );
     }
 
     #[test]
@@ -4691,5 +5221,136 @@ mod tests {
             !text.contains("reasoning_content"),
             "无 CoT 的请求不得出现该字段: {text}"
         );
+    }
+
+    // ── Gemini terminal ───────────────────────────────────────────────────────
+
+    /// Gemini 的终止信号是最后一个 candidate 上的 `finishReason`，它**不是**终止
+    /// 事件：后面还可能跟着只带 `usageMetadata` 的尾帧。所以 `feed_line` 不得在
+    /// 这里发 `Done`（会丢 usage），而必须通过 `saw_terminal()` 告诉传输层"这条流
+    /// 自己收尾了"——否则每一条完整的 Gemini 流都会被误判成截断。
+    #[test]
+    fn gemini_defers_done_but_reports_its_own_terminator() {
+        let mut p = GeminiParser::default();
+        let events = p.feed_line(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}",
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
+            "feed_line 不得提前终止，尾随 usage 帧会被丢掉: {events:?}"
+        );
+        assert!(p.saw_terminal(), "finishReason 必须被上报为协议终止");
+
+        let tail = p.finish();
+        assert_eq!(tail.len(), 1, "{tail:?}");
+        match &tail[0] {
+            StreamEvent::Done { finish_reason, .. } => assert_eq!(finish_reason, "stop"),
+            other => panic!("finish() 必须补出 Done: {other:?}"),
+        }
+    }
+
+    /// 没有 `finishReason`（或只有 UNSPECIFIED / 空串）的 Gemini 流必须仍然可被
+    /// 判成截断——这正是"上游被掐断要老实报错"的那一半。
+    #[test]
+    fn gemini_without_a_real_finish_reason_is_not_terminated() {
+        let mut cut = GeminiParser::default();
+        cut.feed_line("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}");
+        assert!(!cut.saw_terminal(), "被掐断的流必须仍可识别");
+
+        let mut unspecified = GeminiParser::default();
+        unspecified.feed_line("data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}");
+        assert!(!unspecified.saw_terminal(), "UNSPECIFIED 不算终止");
+
+        let mut empty = GeminiParser::default();
+        empty.feed_line("data: {\"candidates\":[{\"finishReason\":\"\"}]}");
+        assert!(!empty.saw_terminal(), "空 finishReason 不算终止");
+    }
+
+    /// 其它方言不受影响：默认实现必须仍然是"没见到协议终止"，截断检测照旧。
+    #[test]
+    fn other_dialects_keep_the_truncation_default() {
+        let mut chat = OpenAiChatParser::default();
+        chat.feed_line("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}");
+        assert!(!chat.saw_terminal(), "chat 仍然只认 [DONE]");
+
+        let mut responses = ResponsesParser::default();
+        responses.feed_line("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}");
+        assert!(!responses.saw_terminal(), "Responses 仍然只认自己的终止事件");
+    }
+
+    /// 三个非 Gemini 方言的 `saw_terminal()` 只在**自己已经发出终止事件**后为真。
+    /// 传输层只在没见到 `Done` 时才问它，所以这里为真唯一意味着"这条流以自己的
+    /// error 帧收尾"——补上它，尾帧里的 error 才不会被再叠一条"连接提前关闭"。
+    #[test]
+    fn error_frames_count_as_each_dialects_own_terminator() {
+        let mut chat = OpenAiChatParser::default();
+        chat.feed_line("data: {\"error\":{\"message\":\"boom\"}}");
+        assert!(chat.saw_terminal(), "chat 的 error 载荷就是它自己的终止");
+
+        let mut responses = ResponsesParser::default();
+        responses.feed_line("data: {\"type\":\"error\",\"message\":\"boom\"}");
+        assert!(responses.saw_terminal(), "Responses 的 error 事件就是它自己的终止");
+
+        let mut anthropic = AnthropicParser::default();
+        anthropic.feed_line("data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}");
+        assert!(anthropic.saw_terminal(), "Anthropic 的 error 事件就是它自己的终止");
+    }
+
+    /// 被掐断（没有任何终止事件）的流必须仍然可判成截断：新加的 `saw_terminal()`
+    /// 不得放宽这条判据。
+    #[test]
+    fn severed_streams_stay_detectable_in_every_dialect() {
+        let mut chat = OpenAiChatParser::default();
+        chat.feed_line("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}");
+        assert!(!chat.saw_terminal(), "chat 半截流必须仍判截断");
+
+        let mut responses = ResponsesParser::default();
+        responses.feed_line("data: {\"type\":\"response.output_text.delta\",\"delta\":\"half\"}");
+        assert!(!responses.saw_terminal(), "Responses 半截流必须仍判截断");
+
+        let mut anthropic = AnthropicParser::default();
+        anthropic.feed_line(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}",
+        );
+        assert!(!anthropic.saw_terminal(), "Anthropic 半截流必须仍判截断");
+
+        let mut gemini = GeminiParser::default();
+        gemini.feed_line("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}");
+        assert!(!gemini.saw_terminal(), "Gemini 半截流必须仍判截断");
+    }
+
+    /// Gemini 的阻断类 finishReason 是"上游明确拒绝"，不是"正常完成"：必须发一条
+    /// 显式 error，且 `finish()` 不得再补一个 `Done` 把空回答包装成完成。
+    #[test]
+    fn gemini_blocked_finish_reason_is_an_explicit_error() {
+        let mut p = GeminiParser::default();
+        let events = p.feed_line(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"SAFETY\"}]}",
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0] {
+            StreamEvent::Error(msg) => assert!(msg.contains("SAFETY"), "{msg}"),
+            other => panic!("阻断必须发 error，不得静默完成: {other:?}"),
+        }
+        assert!(p.saw_terminal(), "流确实结束了，不能再报成截断");
+        assert!(p.finish().is_empty(), "finish() 不得再补 Done");
+    }
+
+    /// 非阻断的真实 finishReason 不受影响：仍然由 `finish()` 补 `Done`，
+    /// 尾随 usage 帧不丢。
+    #[test]
+    fn gemini_normal_finish_reason_is_unaffected_by_the_block_guard() {
+        let mut p = GeminiParser::default();
+        let events = p.feed_line(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}",
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::Error(_))),
+            "正常 finishReason 不得变成 error: {events:?}"
+        );
+        assert!(p.saw_terminal());
+        let tail = p.finish();
+        assert_eq!(tail.len(), 1, "{tail:?}");
+        assert!(matches!(tail[0], StreamEvent::Done { .. }), "{tail:?}");
     }
 }

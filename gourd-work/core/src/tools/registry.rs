@@ -2390,11 +2390,13 @@ mod tests {
     #[test]
     fn subagent_definition_can_never_grant_computer_control() {
         // 代理定义文件住在项目目录里，用户可写；它绝不能把用户的键鼠交给子代理。
-        for name in ["bash", "explore", "plan", "general", "git-summary"] {
-            let d = crate::agents::AgentManager::builtin().get(name).unwrap().clone();
+        // 遍历花名册而不是硬编码名字：内置代理名单变动时这条测试必须继续覆盖
+        // **每一个**内置定义，而不是只覆盖一份会过期的清单。
+        for d in crate::agents::AgentManager::builtin().visible() {
             assert!(
                 !d.tool_gate().computer_allowed,
-                "{name} must not turn computer control on by itself"
+                "{} must not turn computer control on by itself",
+                d.name
             );
         }
     }

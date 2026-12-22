@@ -4,13 +4,11 @@
  */
 
 /* ===== 视图容器（照 .chat-view 模式：基线 none + .active 显示） ===== */
-/* 2026-12-16：视图改为「左任务列表 + 右运行记录」两栏，故主轴从 column 改 row。
-   右侧栏由 .auto-runs-panel 占位（无选中任务时整栏隐藏，主区回退成单栏）。 */
-.automation-view { flex: 1; display: none; flex-direction: row; min-height: 0; overflow: hidden; }
+.automation-view { flex: 1; display: none; flex-direction: column; min-height: 0; overflow: hidden; }
 .automation-view.active { display: flex; }
 body.code-mode .automation-view { display: none !important; }
 
-.automation-scroll { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: 28px 24px 40px; }
+.automation-scroll { flex: 1; overflow-y: auto; padding: 28px 24px 40px; }
 .automation-inner { max-width: 860px; margin: 0 auto; }
 
 /* ===== 页头（标题区 + 主操作按钮） ===== */
@@ -68,6 +66,7 @@ body.code-mode .automation-view { display: none !important; }
     background: var(--bg-main); transition: border-color .15s;
 }
 .auto-task-item:hover { border-color: var(--accent); }
+.auto-task-item.has-session { cursor: pointer; }
 .auto-task-row { display: flex; align-items: center; gap: 8px; }
 .auto-task-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: var(--text-tertiary); }
 .auto-task-dot.ready { background: #22c55e; }
@@ -168,6 +167,61 @@ body.code-mode .automation-view { display: none !important; }
    骨架已收进公共组件（app-composer-dom.js），托盘类名与聊天页一致（.composer-tray），
    本页不再有 .auto-composer-tray —— 原先那几条只作用于自有类名的规则已随骨架统一失效，
    留着会让人以为还有一套任务页专属托盘。宽度与换行改挂在 .auto-composer > .composer-tray 上。 */
+/* 【2026-12-18 回归修复 · 用户报障「任务页面的这个权限控制也无法展开」】
+   根因：托盘（工作空间 / 权限 / 电脑控制）在指令框**下方**，而弹层 body
+   （#autoFormBody，overflow-y:auto）高度有限。指令框是自适应高度的（上限 320px），
+   指令一长就把它顶到可视区之外 —— 实测 1280×860（应用默认窗口）+ 长指令时权限按钮中心
+   被 `#autoFormFoot` 盖住，1280×720 / 1024×560 / 900×600 下整个按钮落在视口外。
+   用户看到的就是「权限控制展不开」：点不到触发按钮。
+   keepPanelInView 救不了 —— 它在**面板已经打开之后**才把滚动条上推，
+   而触发按钮在可视区外时根本走不到那一步（鸡生蛋）。
+
+   修法：把 composer 的**底座两件套**（工具条 + 托盘）都 sticky 到弹层 body 底部，
+   无论指令多长、窗口多矮，+ 号 / 模型 / 工作空间 / 权限 / 电脑控制始终可见可点。
+   ⚠ 为什么两件都要钉：只钉托盘的话，托盘会**盖住**正上方的工具条（实测 1280×860 + 长指令
+     时 + 号中心被 `#autoWsCurrent` 挡住）—— 修好权限控制、却把 + 号弄成同样的「展不开」。
+   ⚠ 工具条的 bottom 必须等于**托盘实际高度**：托盘在窄窗口可能换行变高，硬编码像素会重叠。
+     故由 app-automation.js 的 syncTrayHeightVar() 把实测高度写进 `--auto-tray-h`（CSS 兜底 46px）。
+   ⚠ 必须自带不透明底色：钉住时会盖住下方滚动的指令文字，底色与输入框同色会让文字透出来。
+   ⚠ 不要改成 position:fixed：那会让底座脱离滚动容器，滚动时与指令区重叠。 */
+.auto-modal-body .auto-composer > .composer-tray {
+    position: sticky; bottom: 0;
+    background: var(--bg-secondary);
+    box-shadow: 0 -8px 12px -8px rgba(0, 0, 0, .16);
+}
+.auto-modal-body .auto-composer > .auto-composer-toolbar {
+    position: sticky; bottom: var(--auto-tray-h, 46px);
+    background: var(--bg-input-box);
+    box-shadow: 0 -6px 10px -6px rgba(0, 0, 0, .14);
+}
+
+/* 【2026-12-18 P0 · sticky 底座的层叠陷阱（实测发现，勿删）】
+   `position:sticky` **本身就会创建层叠上下文**（与 z-index 无关）—— 两件底座一钉，
+   它们各自变成独立的层叠上下文，于是「谁在谁上面」只按 DOM 顺序定：
+   托盘在工具条**之后** → 托盘永远画在工具条之上。而工具条里藏着
+   `.plus-submenu`（技能 / 连接器二级面板，position:fixed; z-index:1200），
+   实测 1280×860 + 长指令时面板中心与列表项全部被 `composer-tray` 盖住
+   （elementsFromPoint 栈：composer-tray → autoSkillList → autoSkillPanel）——
+   「点了技能没反应」的根因。
+
+   单靠 z-index 治不了：工具条 z-index 抬高 → 托盘的权限下拉（向上弹、要盖住工具条）
+   反被工具条盖住；不抬 → 二级面板被托盘盖住。两者必须**按谁开着谁来排**：
+
+   ① 工具条**有面板展开**（+ 菜单 / 模型下拉）→ 工具条抬到托盘之上。
+      `:has()` 由本仓库既有用法（app.css 的 `.plus-menu-wrap.open:has(.plus-submenu.open)`）背书，
+      Chromium/WebView2 全支持；老内核不认时这两条整条失效，退回「托盘在上」，
+      即修复前的行为，不会比修复前更糟。 */
+.auto-modal-body .auto-composer > .auto-composer-toolbar:has(.plus-menu-wrap.open),
+.auto-modal-body .auto-composer > .auto-composer-toolbar:has(.model-selector.open) {
+    z-index: 2;
+}
+/* ② 托盘**有面板展开**（权限 / 工作空间）→ 托盘抬到工具条之上。
+      它的下拉向上弹，必须盖住工具条；此时工具条的 + 菜单已被 closeAutoPanels 互斥收起，
+      不存在「两个面板同时要抢上面」的冲突。 */
+.auto-modal-body .auto-composer > .composer-tray:has(.access-selector.open),
+.auto-modal-body .auto-composer > .composer-tray:has(.auto-ws-selector.open) {
+    z-index: 3;
+}
 .auto-composer > .composer-tray { max-width: none; flex-wrap: wrap; }
 .auto-composer > .composer-tray .access-dropdown { left: 0; right: auto; }
 
@@ -367,125 +421,3 @@ body.code-mode .automation-view { display: none !important; }
 
 /* ===== 侧栏导航选中态（app.css 只有 :hover，无 .active） ===== */
 .main-nav-item.active { background: var(--bg-hover); color: var(--text-primary); }
-
-/* ===== 右侧栏：运行记录（2026-12-16） =====
-   一条 = 一次执行。没有选中任务时整栏 display:none（主区自然占满整宽）。
-   面板与主区之间用 1px 边框分隔，不描边不套卡片，与 .chat-view 的同级分栏同一视觉。 */
-.auto-runs-panel {
-    flex: 0 0 340px; width: 340px; min-width: 0; min-height: 0;
-    display: none; flex-direction: column;
-    border-left: 1px solid var(--border-color); background: var(--bg-main);
-}
-.auto-runs-panel.show { display: flex; }
-
-.auto-runs-head {
-    flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
-    padding: 16px 12px 12px 16px; border-bottom: 1px solid var(--border-color);
-}
-.auto-runs-title {
-    flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 600; color: var(--text-primary);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.auto-runs-back, .auto-runs-close {
-    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
-    width: 26px; height: 26px; padding: 0; cursor: pointer;
-    background: transparent; border: none; border-radius: 7px; color: var(--text-secondary);
-    transition: background .15s, color .15s;
-}
-.auto-runs-back:hover, .auto-runs-close:hover { background: var(--bg-hover); color: var(--text-primary); }
-.auto-runs-back[hidden] { display: none; }
-
-.auto-runs-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px; }
-
-/* 空态 / 加载态：安静的一行说明，不画图标堆 */
-.auto-runs-empty {
-    padding: 32px 12px; text-align: center; font-size: 12px; line-height: 1.7;
-    color: var(--text-tertiary);
-}
-
-/* ── 运行记录列表项 ── */
-.auto-run-item {
-    padding: 10px 12px; cursor: pointer; border-radius: 10px;
-    border: 1px solid var(--border-color); background: var(--bg-main);
-    transition: border-color .15s, background .15s;
-}
-.auto-run-item + .auto-run-item { margin-top: 10px; }
-.auto-run-item:hover { border-color: var(--accent); }
-.auto-run-item.active { border-color: var(--accent); background: var(--accent-light); }
-.auto-run-item-head { display: flex; align-items: center; gap: 8px; }
-.auto-run-time { font-size: 12px; font-weight: 600; color: var(--text-primary); }
-.auto-run-iter { font-size: 11px; color: var(--text-tertiary); }
-.auto-run-badge {
-    margin-left: auto; flex: 0 0 auto; font-size: 10px; line-height: 16px;
-    padding: 0 7px; border-radius: 999px; white-space: nowrap;
-    background: var(--bg-hover); color: var(--text-tertiary);
-}
-.auto-run-badge.completed { color: #22c55e; background: rgba(34, 197, 94, .12); }
-.auto-run-badge.interrupted { color: #f59e0b; background: rgba(245, 158, 11, .14); }
-.auto-run-badge.error { color: #ef4444; background: rgba(239, 68, 68, .12); }
-.auto-run-badge.running { color: var(--accent); background: var(--accent-light); }
-.auto-run-summary {
-    margin-top: 6px; font-size: 12px; line-height: 1.55; color: var(--text-secondary);
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-    word-break: break-word;
-}
-.auto-run-dur { margin-top: 6px; font-size: 10px; color: var(--text-tertiary); }
-
-/* ── 单次执行详情 ── */
-.auto-run-detail { display: flex; flex-direction: column; gap: 14px; }
-.auto-run-detail-meta {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-    font-size: 11px; color: var(--text-tertiary);
-}
-.auto-run-detail-meta .auto-run-badge { margin-left: 0; }
-.auto-run-section-title {
-    font-size: 11px; font-weight: 600; letter-spacing: .04em;
-    color: var(--text-tertiary); margin-bottom: 6px;
-}
-.auto-run-md { font-size: 13px; line-height: 1.72; color: var(--text-primary); word-break: break-word; }
-.auto-run-md p { margin: 0 0 8px; }
-.auto-run-md pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--bg-hover); overflow-x: auto; }
-.auto-run-md code { font-size: 12px; }
-.auto-run-md table { border-collapse: collapse; width: 100%; font-size: 12px; }
-.auto-run-md th, .auto-run-md td { border: 1px solid var(--border-color); padding: 5px 8px; text-align: left; }
-.auto-run-prompt {
-    font-size: 12px; line-height: 1.65; color: var(--text-secondary);
-    white-space: pre-wrap; word-break: break-word;
-    padding: 8px 10px; border-radius: 8px; background: var(--bg-hover);
-    max-height: 180px; overflow-y: auto;
-}
-.auto-run-step {
-    display: flex; align-items: flex-start; gap: 8px;
-    padding: 6px 9px; border-radius: 8px; background: var(--bg-hover);
-    font-size: 11px; line-height: 1.5;
-}
-.auto-run-step + .auto-run-step { margin-top: 6px; }
-.auto-run-step-dot {
-    flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; margin-top: 5px; background: #22c55e;
-}
-.auto-run-step.failed .auto-run-step-dot { background: #ef4444; }
-.auto-run-step-name { flex: 0 0 auto; font-weight: 600; color: var(--text-primary); }
-.auto-run-step-sum { min-width: 0; color: var(--text-tertiary); word-break: break-all; }
-.auto-run-open-chat {
-    align-self: flex-start; display: inline-flex; align-items: center; gap: 6px;
-    height: 30px; padding: 0 12px; cursor: pointer; font-size: 12px; font-family: inherit;
-    color: var(--text-primary); background: transparent;
-    border: 1px solid var(--border-color); border-radius: 8px;
-    transition: background .15s, border-color .15s;
-}
-.auto-run-open-chat:hover { background: var(--bg-hover); border-color: var(--accent); }
-
-/* 被选中的任务卡：左侧一条主色竖线 + 边框高亮（右侧栏此时展示它的运行记录） */
-.auto-task-item.selected { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
-
-@media (max-width: 1100px) {
-    .auto-runs-panel { flex: 0 0 300px; width: 300px; }
-}
-@media (max-width: 880px) {
-    /* 窄窗：右栏盖在主区之上（否则两栏挤到无法阅读） */
-    .auto-runs-panel {
-        position: absolute; top: 0; right: 0; bottom: 0; width: 320px; flex: none;
-        box-shadow: -12px 0 32px -18px rgba(0, 0, 0, .45); z-index: 5;
-    }
-    .automation-view { position: relative; }
-}

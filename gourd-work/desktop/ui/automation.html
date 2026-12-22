@@ -5,26 +5,6 @@
             <div class="automation-inner" id="automationInner"></div>
         </div>
 
-        <!-- 右侧栏「运行记录」（2026-12-16）。
-             之前定时任务没有独立执行记录：点「查看执行对话」直接跳进聊天页打开那个 runtime
-             会话，同一任务的历次执行全堆在同一个会话内容区里，根本分不清哪次是哪次。
-             这里改成右栏列表 —— 一条 = 一次执行（时间 + 三档状态 + 摘要），点开某一条在
-             原地展示那次执行的详情（有效期指令 / 最终答复 / 工具步骤）。
-             面板本身固定挂在 .automation-view 里、内容全部由 app-automation.js 渲染，
-             事件同样委托在 #automationView 上（见该文件头原则 1）。 -->
-        <aside class="auto-runs-panel" id="autoRunsPanel">
-            <div class="auto-runs-head">
-                <button class="auto-runs-back" id="autoRunsBack" type="button" hidden data-i18n-title="settings.common.back">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-                </button>
-                <span class="auto-runs-title" id="autoRunsTitle"></span>
-                <button class="auto-runs-close" id="autoRunsClose" type="button" data-i18n-title="automation.runs.close">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                </button>
-            </div>
-            <div class="auto-runs-body" id="autoRunsBody"></div>
-        </aside>
-
         <!-- 新建 / 编辑定时任务弹层：表单不再挤占内页内容区，改由弹层承载。
              DOM 刻意留在 #automationView 内部（而非挂 body）：
              1) 视图 display:none 时弹层一并隐藏，不会在别的视图上残留半透明遮罩；

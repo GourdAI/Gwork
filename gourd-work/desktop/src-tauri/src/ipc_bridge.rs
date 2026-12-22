@@ -73,7 +73,10 @@ pub fn platform_tag() -> &'static str {
 /// `getBackendState()` to cover the cold-start race.
 pub fn emit<P: serde::Serialize + ?Sized>(app: &AppHandle, event: &str, payload: &P) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
-        debug!("[ipc-bridge] main window missing, skipping event: {}", event);
+        debug!(
+            "[ipc-bridge] main window missing, skipping event: {}",
+            event
+        );
         return;
     };
     // serde_json's string output is itself a valid JS literal, safe to embed.
@@ -366,11 +369,21 @@ const BRIDGE_JS: &str = r#"
     authStatus: function () { return invoke('auth_status'); },
     /* 人机校验（滑块）：captchaRequired 判定后台是否要求；captchaChallenge 取挑战
        （id/主图/滑块图/起始坐标，不含答案）；captchaVerify 提交拖动终点（原图像素）
-       换一次性 captcha_ticket，随后随 authLogin/authRegister/authSendCode 一起提交。 */
+       + 拖动轨迹 + 票据用途，换一次性 captcha_ticket，随后随
+       authLogin/authRegister/authSendCode 一起提交。
+       【purpose / trail 必传】后台行为校验会拒绝无轨迹、点数不足、耗时过短、
+       轨迹终点与提交坐标不一致的请求；票据签发时写入用途、消费时精确比对。 */
     authCaptchaRequired: function () { return invoke('auth_captcha_required'); },
     authCaptchaChallenge: function () { return invoke('auth_captcha_challenge'); },
-    authCaptchaVerify: function (id, x, y) {
-      return invoke('auth_captcha_verify', { id: String(id || ''), x: Math.round(Number(x) || 0), y: Math.round(Number(y) || 0) });
+    authCaptchaVerify: function (id, x, y, purpose, trailT, trailX) {
+      return invoke('auth_captcha_verify', {
+        id: String(id || ''),
+        x: Math.round(Number(x) || 0),
+        y: Math.round(Number(y) || 0),
+        purpose: String(purpose || ''),
+        trailT: (trailT || []).map(function (v) { return Math.round(Number(v) || 0); }),
+        trailX: (trailX || []).map(function (v) { return Math.round(Number(v) || 0); })
+      });
     },
     authLogin: function (username, password, captchaTicket) {
       return invoke('auth_login', {

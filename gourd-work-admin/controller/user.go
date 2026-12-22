@@ -89,10 +89,17 @@ func Login(c *gin.Context) {
 		case errors.Is(err, model.ErrUserEmptyCredentials):
 			common.ApiErrorT(c, "Invalid parameters")
 		default:
+			// 密码错误/账号不存在一律记一次失败。账号维度计数把撞库的成本
+			// 从「换 IP 即可无限重试」压到「每账号 10 次 / 15 分钟」。
+			// 错误文案不变（不区分账号是否存在），避免成为账号枚举预言机。
+			middleware.RecordLoginFailure(username)
 			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
 		}
 		return
 	}
+
+	// 登录成功：清空该账号的失败计数，避免历史失败把后续正常登录误锁。
+	middleware.ClearLoginFailures(username)
 
 	setupLogin(&user, nil, c)
 }
@@ -508,20 +515,20 @@ func buildSelfUserData(user *model.User) map[string]any {
 	permissions := calculateUserPermissions(user.Role)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
 	return map[string]any{
-		"id":                user.Id,
-		"username":          user.Username,
-		"display_name":      user.DisplayName,
-		"has_password":      user.HasPassword,
-		"role":              user.Role,
-		"status":            user.Status,
-		"email":             user.Email,
-		"github_id":         user.GitHubId,
-		"discord_id":        user.DiscordId,
-		"oidc_id":           user.OidcId,
-		"wechat_id":         user.WeChatId,
-		"telegram_id":       user.TelegramId,
-		"group":             user.Group,
-		"quota":             user.Quota,
+		"id":           user.Id,
+		"username":     user.Username,
+		"display_name": user.DisplayName,
+		"has_password": user.HasPassword,
+		"role":         user.Role,
+		"status":       user.Status,
+		"email":        user.Email,
+		"github_id":    user.GitHubId,
+		"discord_id":   user.DiscordId,
+		"oidc_id":      user.OidcId,
+		"wechat_id":    user.WeChatId,
+		"telegram_id":  user.TelegramId,
+		"group":        user.Group,
+		"quota":        user.Quota,
 		// quota_display is the SERVER-formatted, human-readable balance
 		// (same conversion rules as the web console: quota / QuotaPerUnit,
 		// then USD/CNY/TOKENS/CUSTOM per site setting). Clients must render

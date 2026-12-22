@@ -335,11 +335,66 @@ assert.ok(/watch\(interact, \(now: string, before: string\): void => \{[\s\S]{0,
 //      每次都滚 = 与 scroll-anchoring 持续抢位移）
 assert.ok(/function revealCardInput\(\)/.test(chatCode)
     && /getElementById\(cardFocusInputId\)/.test(chatCode)
-    && /inputBottom \+ CARD_INPUT_GAP - visibleBottom/.test(chatCode)
-    && /if \(delta <= 1\) return/.test(chatCode),
+    && /inputBottom \+ CARD_INPUT_GAP - visibleBottom/.test(chatCode),
     'the lift must measure the focused input and scroll only the measured delta (idempotent)');
 assert.ok(!/cardScrollTimer = setTimeout[\s\S]{0,400}scrollTop\.value \+ 100000/.test(chatCode),
     'keyboard handling must never fall back to the unconditional scroll-to-bottom oscillation');
+/* ④-a2 【codereview P0 · 2026-12-21】抬升门禁必须【双向】。
+   上一版结论声称「已补输入框滚到可视区上方时往回滚的补正」，但代码里只有 `delta <= 1` 一个门禁：
+   输入框被探针滚底顶出屏幕后 delta 为负 → 直接 return → 再没有任何路径把它拉回来
+   （键盘弹着、输入框不见、点不动）。必须实测 overTop 并在 overTop > 1 时往回滚。
+   同时【不能】用 `delta < 0` 当往回滚的判据：输入框位于屏幕中部时 delta 为负是正常态，
+   据此回滚会把用户正在读的内容整屏拽走。 */
+assert.ok(/const overTop: number = listTop \+ CARD_INPUT_GAP - inputRect\.top/.test(chatCode)
+    && /if \(delta <= 1 && overTop <= 1\) return/.test(chatCode)
+    && /lifting \? listScrollTop \+ delta : listScrollTop - overTop/.test(chatCode),
+    'the lift must also pull the input back when it was pushed above the visible area (overTop), not only push it up');
+assert.ok(!/if \(delta >= -1 && delta <= 1\) return/.test(chatCode) && !/delta < 0\)\s*\{/.test(chatCode),
+    'a negative delta alone must never drive a scroll-back (an input in the middle of the screen is a normal state)');
+assert.ok(/if \(delta > 1\) scrollListToTail\(\)/.test(chatCode),
+    'the unsynced-baseline probe may only scroll to the tail when the input needs lifting up, never when it needs pulling back');
+// ④-b 【2026-12-21 用户报障「点 ask 输入框 → 输入法闪现 → 消息内容被顶到顶部 → 无法输入文字」】
+//      revealCardInput 的 next = listScrollTop + delta 是【绝对位置】，而 listScrollTop 只是
+//      scroll 事件的实测缓存（切会话被清 0，initial-scroll-bottom 的首帧定位不保证派发 scroll）：
+//      基线还停在 0 而真实位置在底部几千 px 时，绝对位置会【回退到会话顶部】→ 聚焦的
+//      list-item 出屏被原生回收 → input 销毁 → blur → 键盘收起。必须双保险：
+//        ① 基线未同步（listScrollSynced=false）时绝不按绝对值滚，改走滚底（占位已垫在列表尾）；
+//        ② 未同步只在「收到真实 scroll 事件」后才转 true，切会话必须复位。
+assert.ok(/if \(!listScrollSynced\) \{[\s\S]{0,260}scrollListToTail\(\)/.test(chatCode),
+    'the lift must never do an absolute scroll while the scroll baseline has not been measured');
+assert.ok(/listScrollTop = e\.detail\.scrollTop[\s\S]{0,200}listScrollSynced = true/.test(chatCode),
+    'the measured scrollTop from a real scroll event must mark the baseline as synced');
+assert.ok(/listScrollTop = 0[\s\S]{0,200}listScrollSynced = false/.test(chatCode),
+    'switching conversations must invalidate the synced scroll baseline');
+// ④-c 手势/惯性保护窗挡下的那次抬升必须【补排】，不能直接丢掉：
+//      点输入框本身就是 touchstart/touchend（冒泡到 list-view → 松手后 300ms 惯性窗），
+//      120ms 的抬升定时器正落在窗内，丢弃 = 输入框永久躺在键盘背后。
+assert.ok(/if \(listTouching\.value \|\| Date\.now\(\) < listInertiaUntil\) \{[\s\S]{0,500}cardRevealRetries < CARD_REVEAL_MAX_RETRY/.test(chatCode),
+    'a lift blocked by the touch/inertia window must be re-scheduled (bounded), never dropped');
+/* ④-d 【codereview P0 · 2026-12-21】点 ask 卡输入框【不得】触发底部 composer 收起。
+   点卡片输入框本身就是「手指落在消息列表上」（touchstart 冒泡到 list-view），
+   旧实现 onListTouchStart 无条件 expanded=false → composer 的 textarea 被 v-if 摘掉 →
+   系统键盘收起，紧接着卡内输入框又聚焦把键盘拉起来 = 用户看到的「输入法一闪」。
+   卡片输入框聚焦期间必须放过这一下（用户此刻意图是「在卡片里打字」，不是「点空白收起」）。 */
+assert.ok(/function onListTouchStart\(\): void \{[\s\S]{0,400}?if \(expanded\.value && !cardInputFocused\) expanded\.value = false/.test(chatCode),
+    'tapping a card input must not collapse the bottom composer (that unmounts the textarea and drops the keyboard = the IME flash)');
+/* ④-e 【codereview P1 · 2026-12-21】键盘接管状态必须【声明在所有读取方之前】。
+   UTS 把 script 顶层 let 编成按序初始化的 val，被早于声明的函数读到就是未初始化访问。
+   onListTouchStart 现在也读 cardInputFocused（判要不要收 composer），
+   而它在文件里位于原声明点【之前】——靠「只在用户手势时调用」兜底是脆的，
+   必须把声明整体前移到所有读取方之前。
+   【必须查全部读取方】只查一个会被「挪到某个读取方前面」骗过去（反证实测过）。 */
+{
+    const declAt = chatCode.indexOf('let cardInputFocused: boolean = false');
+    assert.ok(declAt >= 0, 'cardInputFocused must still be declared');
+    for (const fn of ['onListTouchStart', 'listMayFollow', 'resetCardKbd', 'cardViewportResized',
+        'applyCardKbd', 'revealCardInput', 'scheduleRevealCardInput', 'onInteractKeyboard']) {
+        const at = chatCode.indexOf('function ' + fn + '(');
+        assert.ok(at >= 0, 'missing reader ' + fn);
+        assert.ok(declAt < at,
+            'cardInputFocused must be declared before ' + fn + ' (UTS initialises top-level `let` in source order)');
+    }
+}
 // ⑤ 占位节点常驻（无键盘时高度 0），不随键盘 v-if 增删
 assert.ok(/<list-item :style="cardKbdStyle"><\/list-item>/.test(chat),
     'the keyboard spacer must stay a permanent list-item whose height comes from cardKbdStyle');
@@ -536,8 +591,9 @@ assert.ok(!/app-ws-sheet|openSheet\('ws'\)/.test(homeSrc),
 assert.ok(!fs.existsSync(path.join(__dirname, '..', 'components', 'app-ws-sheet')),
 	'the standalone app-ws-sheet component must be deleted (dead code after the run-sheet consolidation)');
 assert.ok(/app-run-sheet/.test(homeSrc) && /@update-workspace="onUpdateWorkspace"/.test(homeSrc)
-	&& /@update-permission="onUpdatePermission"/.test(homeSrc) && /@update-device="onUpdateDevice"/.test(homeSrc),
-	'home must wire the run sheet to setWorkspace / setPermission / setDevice');
+	&& /@update-device="onUpdateDevice"/.test(homeSrc) && !/@update-permission=/.test(homeSrc)
+	&& /<app-plus-sheet[\s\S]*?:show-permission="true"/.test(homeSrc),
+	'home must wire the run sheet to setWorkspace / setDevice, and route permission through the + sheet (show-permission=true)');
 assert.ok(/beginNewSession\(true\)/.test(homeSrc) && /resetWorkspace/.test(runEnvSrc),
 	'new chat must reset the workspace to the global chat area (unselected = chat)');
 assert.ok(/env\.setWorkspace\(root\)/.test(homeSrc) && /@new-in-ws="onNewInWorkspace"/.test(homeSrc),
@@ -1744,9 +1800,9 @@ console.log('PASS  summary-chips: compact head is status+elapsed only, counts re
 // 14-a) env-bar 只剩 设备|工作空间 两段（权限段及其 danger 态彻底移除）
 const envBar = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-env-bar', 'app-env-bar.uvue'), 'utf8');
 assert.ok(!/permission/i.test(envBar),
-	'the header env bar must not carry any permission segment (user-final: permission lives in the run sheet only)');
+	'the header env bar must not carry any permission segment (user-final: permission lives in the + sheet only)');
 const header = fs.readFileSync(path.join(__dirname, '..', 'pages', 'home', 'components', 'home-header.uvue'), 'utf8');
-// run-sheet 仍需 :permission（弹层内展示/切换）；只禁 env-bar / home-header 收权限 prop
+// 权限已迁入＋号（app-plus-sheet）；env-bar / home-header 仍不得收权限 prop
 const envBarTags = (homeSrc + chatSrc).match(/<app-env-bar[\s\S]*?>/g) || [];
 for (const tag of envBarTags) {
 	assert.ok(!/:permission=/.test(tag), 'app-env-bar callers must not pass permission anymore');
@@ -1759,40 +1815,146 @@ assert.ok(/class="iconfont home-header__menu-icon"/.test(header)
 	'home-header menu icon must pin an explicit themed color (bare .iconfont is invisible on dark bg)');
 assert.ok(/&__back \{[\s\S]*?color: var\(--color-text-secondary\)/.test(chatSrc),
 	'app-chat back/menu icon must keep its explicit themed color');
-// 14-b) run-sheet：【2026-11 WorkBuddy 三张截图定稿，取代旧「工作空间+权限同组一张卡」】
-//      任务运行设置主页 = 三行各自一张卡（设备 / 工作空间 / 权限模式），右侧灰字当前值 + ›；
+// 14-b) run-sheet：【2026-12-20 用户报障「将权限控制迁移到＋号中进行交互，和电脑控制的交互一样」】
+//      任务运行设置主页 = 两行各自一张卡（设备 / 工作空间），右侧灰字当前值 + ›；
 //      点行进二级页（‹ 返回 + ✕ 关闭 + ✓ 当前项），选中即返回主页。
+//      原第三行「权限模式」及 perm 二级页整段迁到 app-plus-sheet（与电脑控制同一套两级交互，见 14-b2）。
 //      会话态设备/工作空间锁定：无箭头 + 行内灰字提示，点击不再 toast（旧 toast 让用户以为「选不了是报错」）。
 const runSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-run-sheet', 'app-run-sheet.uvue'), 'utf8');
 assert.ok(!/app-run__group/.test(runSheet),
-	'the old grouped workspace+permission card must be gone (user-final: three separate rows like WorkBuddy)');
+	'the old grouped workspace card must be gone (two separate rows like WorkBuddy)');
 const mainView = runSheet.slice(runSheet.indexOf(`view === 'main'`), runSheet.indexOf(`view === 'device'`));
-assert.equal((mainView.match(/<rice-cell /g) || []).length, 3,
-	'the run sheet main view must be exactly three rows: device / workspace / permission');
-assert.ok(/home\.run\.device/.test(mainView) && /home\.run\.workspace/.test(mainView) && /home\.run\.permission/.test(mainView),
-	'the main view must keep all three rows');
-assert.equal((mainView.match(/arrow-direction="right"/g) || []).length, 3,
-	'all three rows must use the right-chevron (navigate into a sub page), not a down chevron');
+assert.equal((mainView.match(/<rice-cell /g) || []).length, 2,
+	'the run sheet main view must be exactly two rows: device / workspace (permission moved to the + sheet)');
+assert.ok(/home\.run\.device/.test(mainView) && /home\.run\.workspace/.test(mainView) && !/home\.run\.permission/.test(mainView),
+	'the main view must keep only device / workspace rows');
+assert.equal((mainView.match(/arrow-direction="right"/g) || []).length, 2,
+	'both rows must use the right-chevron (navigate into a sub page), not a down chevron');
 assert.ok(/:arrow="!lockEnv"/.test(mainView), 'locked device/workspace rows (session mode) must drop the chevron');
-assert.ok(/home\.run\.permissionRowHint/.test(mainView), 'the permission row must show a description line (WorkBuddy two-line row)');
+// 迁移必须整段完成：run-sheet 不得再残留权限二级页 / 权限文案 / 更新权限事件
+assert.ok(!/view = 'perm'|view === 'perm'|PERMISSIONS|onPickPermission|home\.permission\.|permissionLabel|permissionDanger/.test(runSheet),
+	'the run sheet must not keep any permission row / perm sub page after the migration');
+// 二级页：show-back 由 app-sheet 提供（‹ 返回主页 + ✕ 关闭）；回一级页必须走 onBack（延后一帧）
+// 否定断言必须先去注释：onBack 的说明注释里就引用了旧的 `@back="view = 'main'"` 字面量。
+assert.ok(/:show-back="view !== 'main'"/.test(runSheet) && /@back="onBack"/.test(runSheet)
+	&& !/@back="view = 'main'"/.test(runSheet.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '')),
+	'sub pages must expose a back arrow returning to the main view, routed through onBack (never a same-tick view write)');
+assert.ok(!/uni\.showToast/.test(runSheet.slice(runSheet.indexOf('function onTapEnv'), runSheet.indexOf('function deviceNote'))),
+	'tapping a locked env row must not toast (dead-end toast read as an error)');
+/* 【2026-12-21 codereview 补漏】run-sheet 的二级页必须能逐级回退：改前宿主（app-chat.handleBack /
+   首页 onBackPress）遇到 runSheetVisible 就整层收起，用户在设备 / 工作空间二级页按返回键
+   「想退一步」却连一级入口一起丢了 —— app-model-sheet / app-plus-sheet 早已实现，本页是唯一漏网的。 */
+assert.ok(/function handleBack\(\): boolean \{[\s\S]{0,200}?if \(view\.value === 'main'\) return false[\s\S]{0,120}?onBack\(\)[\s\S]{0,40}?return true/.test(runSheet)
+	&& /defineExpose\(\{ handleBack \}\)/.test(runSheet),
+	'run-sheet must expose handleBack (sub pages step back one level; only the main view hands the close back to the host)');
+assert.ok(/<app-run-sheet ref="runSheetRef"/.test(chatSrc) && /run\.handleBack\(\)/.test(chatSrc),
+	'app-chat must consult the run sheet handleBack before closing the whole sheet');
+assert.ok(/<app-run-sheet ref="runSheetRef"/.test(homeSrc) && /activeSheet\.value === 'run'[\s\S]{0,160}?run\.handleBack\(\)/.test(homeSrc),
+	'home onBackPress must consult the run sheet handleBack before closing the whole sheet');
+// 14-b2) ＋号权限入口（与电脑控制同款两级交互）：一级页一行「权限」入口（右侧当前值 + ›），
+//        showPermission=false（定时任务面板）整行隐藏；点进 perm 二级页（单选档位 + 当前项对勾）。
+const plusMainView = plusSheet.slice(plusSheet.indexOf(`view === 'main'`), plusSheet.indexOf(`view === 'computer'`));
+assert.ok(/<view v-if="showPermission" class="app-plus__opt">/.test(plusMainView),
+	'the + sheet must expose the permission entry row, gated by showPermission');
+assert.ok(/@click="openView\('perm'\)"/.test(plusMainView) && /permissionSummary/.test(plusMainView)
+	&& /home\.run\.permission/.test(plusMainView) && /permissionRowDesc/.test(plusMainView),
+	'the permission entry must show the description line / current value and open the perm sub page');
+/* 【2026-12-21 codereview 修正 · 真机截图实锤】入口行说明必须跟着当前档位走：
+   full 档若仍显示「超范围操作会先征求你的允许」，同一行右侧红字写着「允许完全访问」、
+   左侧却还在说会征求允许 = 自相矛盾（v48-j2.png 就是这个画面）。 */
+assert.ok(/const permissionRowDesc: ComputedRef<string>/.test(plusSheet)
+	&& /permissionDanger\.value \? t\('home\.run\.permFullDesc'\) : t\('home\.run\.permissionRowHint'\)/.test(plusSheet),
+	'the permission row description must follow the current mode (full must not keep claiming "asks first")');
+assert.ok(/arrow-right/.test(plusMainView), 'the permission entry must use the right-chevron like the computer entry');
+assert.ok(/:show-permission="true"/.test(homeSrc) && /:show-permission="true"/.test(chatSrc),
+	'首页与对话页都必须挂 show-permission=true（否则手机上根本看不到权限入口）');
+const permSchedSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+assert.ok(/:show-permission="false"/.test(permSchedSrc),
+	'定时任务面板必须 show-permission=false：移动端任务表单 / addLoopTask 未带任务级权限，权限页读写的是聊天会话档位');
 for (const f of langFiles) {
 	const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
 	assert.ok(typeof pack['home.run.permissionRowHint'] === 'string' && pack['home.run.permissionRowHint'].length > 0,
-		f + ' must define home.run.permissionRowHint (run sheet permission row description)');
+		f + ' must define home.run.permissionRowHint (+ sheet permission row description)');
 }
-// 二级页：show-back 由 app-sheet 提供（‹ 返回主页 + ✕ 关闭），权限页任何态可进
-assert.ok(/:show-back="view !== 'main'"/.test(runSheet) && /@back="view = 'main'"/.test(runSheet),
-	'sub pages must expose a back arrow returning to the main view (WorkBuddy two-level navigation)');
-assert.ok(/@click="view = 'perm'"/.test(mainView), 'the permission row must be tappable in every mode (the reported bug)');
-assert.ok(!/uni\.showToast/.test(runSheet.slice(runSheet.indexOf('function onTapEnv'), runSheet.indexOf('function deviceNote'))),
-	'tapping a locked env row must not toast (dead-end toast read as an error)');
-// 14-c) 完全访问二次确认（showModal，取消停留原档），4 个 key × 12 语种齐备
-assert.ok(/function onPickPermission/.test(runSheet) && /uni\.showModal/.test(runSheet)
-	&& /home\.permission\.confirmTitle/.test(runSheet) && /if \(r\.confirm\)/.test(runSheet),
+assert.ok(/<view v-else-if="view === 'perm'">/.test(plusSheet)
+	&& /v-for="item in PERMISSION_ITEMS"/.test(plusSheet)
+	&& /permissionLabel\(item\.name\)/.test(plusSheet) && /permissionDesc\(item\.name\)/.test(plusSheet)
+	&& /v-if="item\.name === permCurrent" class="app-plus__perm-check"/.test(plusSheet),
+	'the perm sub page must render the permission list with label/desc and a check mark on the current item');
+assert.ok(/:show-back="view !== 'main'"/.test(plusSheet) && /@back="onBack"/.test(plusSheet),
+	'the + sheet sub pages (perm/computer/...) must expose the back arrow via app-sheet');
+assert.ok(/if \(!permSelectable\.value \|\| !permHasDevice\.value \|\| permOfflineBlocked\.value\) return/.test(plusSheet)
+	&& /home\.permission\.title/.test(plusSheet), 'the perm sub page must guard unaccepted states and carry its own title key');
+assert.ok(/t\('chat\.loginRequired'\)/.test(plusSheet) && /t\('chat\.deviceRequired'\)/.test(plusSheet)
+	&& /t\('chat\.deviceOffline'\)/.test(plusSheet),
+	'unaccepted reasons must be shown inline (login required / device required / device offline)');
+// 14-c) 完全访问二次确认（showModal，取消停留原档）+ 提交在途禁用 + 失败行内可见，5 个 key × 12 语种齐备
+assert.ok(/function onPickPermission/.test(plusSheet) && /uni\.showModal/.test(plusSheet)
+	&& /home\.permission\.confirmTitle/.test(plusSheet) && /if \(r\.confirm\)/.test(plusSheet),
 	'switching to full access must require an explicit confirm dialog (cancel keeps the old mode)');
+assert.ok(/function submitPermission/.test(plusSheet) && /let accepted: boolean = false/.test(plusSheet)
+	&& /if \(accepted\) permError\.value = t\('home\.permission\.failed'\)/.test(plusSheet),
+	'only an accepted-then-failed submit may set the inline error (sync onDone(false) must not read an uninitialised const)');
+assert.ok(/if \(permBusy\.value\) return/.test(plusSheet) && /app-plus__perm--busy/.test(plusSheet),
+	'the perm page must block taps while a submit is in flight (double-tap would read a rolled-back prev)');
+assert.ok(/v-if="permError\.length > 0"/.test(plusSheet) && /permError\.value = ''/.test(plusSheet),
+	'the perm error must render inline and be cleared on re-entry (mobile has no toast)');
+/* 【2026-12-20 codereview · 与 54) 三级页闪退同型的高危组合】权限/电脑控制的成功回调里
+   刚写过响应式（permCurrent 读的 permission.value 是乐观同步赋值；computerAck 是勾选行
+   的 class/v-if 数据源），同一 flush 里再 view='main' 卸载整页 = 「元素被置脏 + 同帧卸载」
+   → vapor Track SIGSEGV。两个出口都必须走 returnToMainAfterFlush（nextTick）。 */
+assert.ok(/function returnToMainAfterFlush\(\): void \{\s+nextTick\(\(\): void => \{\s+view\.value = 'main'\s+\}\)\s+\}/.test(plusSheet),
+	'returnToMainAfterFlush must defer view = main to nextTick (same-flush dirty + unmount crashes the vapor renderer)');
+assert.ok(/import \{ computed, nextTick, ref, watch \} from 'vue'/.test(plusSheet), 'nextTick must be imported from vue');
+const permSubmitBlock = plusSheet.slice(plusSheet.indexOf('function submitPermission('), plusSheet.indexOf('function onPickPermission('));
+assert.ok(/if \(ok\) \{\s+returnToMainAfterFlush\(\)\s+return\s+\}/.test(permSubmitBlock)
+	&& !/view\.value = 'main'/.test(permSubmitBlock),
+	'a successful permission submit must leave the page via returnToMainAfterFlush, never a same-tick view write');
+const compSubmitBlock = plusSheet.slice(plusSheet.indexOf('function submitComputer('), plusSheet.indexOf('function onComputerOn('));
+assert.ok(/computerAck\.value = false[\s\S]{0,400}?returnToMainAfterFlush\(\)/.test(compSubmitBlock)
+	&& !/view\.value = 'main'/.test(compSubmitBlock),
+	'a successful computer-use submit must clear the ack and leave the page via returnToMainAfterFlush (never a same-tick view write)');
+/* 同一组合在「返回」出口也要堵死：resetSearch 会清 skillQuery / connectorQuery，而技能/连接器
+   二级页的 v-for 正绑在由 query 派生的 filteredSkills / filteredConnectors 上——旧 onBack 先写
+   view='main' 再 resetSearch()，同一次 flush 里 v-for 依赖被置脏 + 分支卸载，与 54) 完全同型。
+   必须「先清态、下一帧再切 view」。 */
+const onBackBlock = plusSheet.slice(plusSheet.indexOf('function onBack(): void {'), plusSheet.indexOf('function handleBack(): boolean'));
+assert.ok(/function onBack\(\): void \{\s+resetSearch\(\)\s+nextTick\(\(\): void => \{\s+view\.value = 'main'\s+\}\)\s+\}/.test(onBackBlock),
+	'onBack must clear query state first and switch view in nextTick (same-flush dirty v-for + unmount)');
+assert.ok(!/view\.value = 'main'[\s\S]{0,40}?resetSearch\(\)/.test(onBackBlock),
+	'onBack must not write view = main before resetSearch (that is the same-flush dirty + unmount combination)');
+/* 【2026-12-20 codereview 补 · 整体不变量】上一版只逐个出口断言，漏了 openView / watch(visible) /
+   onPickPermission(已是当前档) 三处仍是「同一 tick 里既写响应式又写 view」。这里对三个弹层做
+   机械化的整体断言：脚本里的每一个 view 写入都必须落在 nextTick 回调里，模板里不得有内联写 view。
+   【为什么必须去注释】这些说明注释里大量引用了旧的 `view.value = 'main'` / `view = 'think'` 字面量。 */
+{
+	const stripAll = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '').replace(/<!--[\s\S]*?-->/g, '');
+	const sheetFiles = [
+		['app-plus-sheet', path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue')],
+		['app-run-sheet', path.join(__dirname, '..', 'components', 'app-run-sheet', 'app-run-sheet.uvue')],
+		['app-model-sheet', path.join(__dirname, '..', 'components', 'app-model-sheet', 'app-model-sheet.uvue')]
+	];
+	for (const [name, file] of sheetFiles) {
+		const src = stripAll(fs.readFileSync(file, 'utf8'));
+		const tpl = src.slice(0, src.indexOf('</template>'));
+		const code = src.slice(src.indexOf('<script'), src.indexOf('</script>'));
+		// 模板里不得内联写 view（内联赋值永远与点击同帧，且无法在脚本里加守卫）
+		assert.ok(!/@click="view\s*=/.test(tpl) && !/@back="view\s*=/.test(tpl),
+			name + ': the template must not write `view` inline (inline writes always land in the click frame and cannot be guarded)');
+		// 脚本里每一处 view 写入前面 120 字符内必须有 nextTick(
+		const writes = [...code.matchAll(/view\.value = /g)];
+		assert.ok(writes.length > 0, name + ': expected at least one view write in the script');
+		for (const w of writes) {
+			const ctx = code.slice(Math.max(0, w.index - 120), w.index);
+			assert.ok(/nextTick\(/.test(ctx),
+				name + ': every `view.value = ...` must be deferred to nextTick (found one written in the same tick as its sibling state writes)');
+		}
+	}
+}
+/* 权限回读必须带回读入口 + 归属代次守卫（见 15-f 之后的断言） */
 for (const f of langFiles) {
 	const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
-	for (const k of ['home.permission.confirmTitle', 'home.permission.confirmBody', 'home.permission.confirmOk', 'home.permission.confirmCancel']) {
+	for (const k of ['home.permission.confirmTitle', 'home.permission.confirmBody', 'home.permission.confirmOk', 'home.permission.confirmCancel', 'home.permission.failed']) {
 		assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, f + ' must define ' + k);
 	}
 }
@@ -1800,7 +1962,7 @@ for (const f of langFiles) {
 const envHook = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.ts'), 'utf8');
 assert.ok(/access\/select/.test(envHook) && /accessMode/.test(envHook),
 	'permission changes must still persist via access/select and ride every input');
-console.log('PASS  permission-ux: header segment removed, workspace+permission grouped card, full-access confirm dialog (12 langs), access/select chain intact');
+console.log('PASS  permission-ux: header segment removed, run sheet keeps device/workspace only, permission moved into the + sheet (two-level picker + check mark, full-access confirm dialog, 12 langs), access/select chain intact');
 /* ---------------- 14-e) 【2026-11 用户报障「移动端审批后，PC 端审批卡一直显示、没有审批状态」】
    内核 handle_hitl_action 现在也广播 + 落盘 hitl_released（顶层 approved=true/false）。
    移动端帧分支：① 只认仍待审批的卡（已 resolved 的跳过，不覆写本端「已同意/已拒绝」原文）；
@@ -1948,7 +2110,8 @@ assert.ok(applySelFn.indexOf('accessMode') < applySelFn.indexOf('welcomeHasLocal
     'accessMode echo must run BEFORE the welcome/cache gate (P0: full mode leaked across sessions)');
 assert.ok(/permission\.value = PERMISSIONS\[0\]\.name/.test(envHook), 'device switch / new chat must reset permission to default');
 assert.ok(/export function permissionLabel\(/.test(envHook), 'UI labels must go through permissionLabel (i18n), not raw codes');
-assert.ok(/permissionLabel\(permission\)/.test(runSheet), 'run sheet must render the localized permission label');
+assert.ok(/permissionLabel\(env\.permission\.value\)/.test(plusSheetSrc) && /permissionLabel\(item\.name\)/.test(plusSheetSrc),
+    'the + sheet permission entry / picker must render the localized permission label');
 
 // 15-b) P0-2 文本兜底仅限无 id 帧：带 id 且不等的 user 帧必须渲染（他端消息不可吞）。
 // 注意第一个 pendingUserEcho.get 是身份分支的 sentText 覆盖读取，文本兜底是第二个。
@@ -2024,6 +2187,34 @@ for (const f of langFiles) {
 //      选择态由行内高亮/勾选体现，失败提示保留在 hook 内
 assert.ok(/permissionWriteGen/.test(envHook) && /const rollback = \(\): void =>/.test(envHook),
     'permission submit must roll back local state on failure with a generation guard');
+/* 【2026-12-20 codereview 补漏 · 权限谎报】上一版 rollback 只把本地值打回 prev 就完事 ——
+   但 POST 可能已在内核生效（超时 / 断链 / 响应丢包），prev 是**猜测**，「界面显示 default、
+   内核其实已经 full」是权限谎报（电脑控制失败后有 refreshComputerUse(true) 回读，权限这条漏了）。
+   另一处同型：权限回读只挡 permissionWriteGen，而它在结算后归零，「发起后本地又切过 / 换设备 /
+   切会话」时旧 GET 仍能命中闸门，把别的会话 / 别的内核的档位写进来（跨设备/跨会话串台）。
+   两条都必须钉死：① rollback 里立刻回读；② 归属代次 permissionSeq 不匹配一律丢弃。 */
+{
+    const envNoC = envHook.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    const rollbackBlock = extractBlockFrom(envHook, 'const rollback = (): void => {');
+    assert.ok(/refreshPermission\(\)\.catch/.test(rollbackBlock),
+        'a rolled-back permission switch must re-read the kernel truth (prev is a guess; the POST may already have landed)');
+    assert.ok(/async function refreshPermission\(\): Promise<void>/.test(envNoC)
+        && /refreshPermission: \(\) => Promise<void>/.test(envNoC)
+        && /if \(props\.showPermission\) env\.refreshPermission\(\)/.test(plusSheet),
+        'useRunEnv must expose refreshPermission and the + sheet must call it on open (permission is a session truth)');
+    assert.ok(/let permissionSeq: number = 0/.test(envNoC)
+        && /permissionSeq \+= 1/.test(envNoC)
+        && /const scopeStamp: number = permissionSeq/.test(envNoC)
+        && /if \(scopeStamp !== permissionSeq\) return/.test(envNoC),
+        'refreshPermission must drop responses whose ownership generation no longer matches (device switch / logout / session switch / newer local write)');
+    assert.ok(/permissionWriteGen === 0 && permStamp === permissionSeq/.test(envNoC)
+        && /function applySelection\(data: ApiBody, writeGen: number, computerStamp: number, permStamp: number\)/.test(envNoC)
+        && /const permStamp: number = permissionSeq/.test(envNoC),
+        'the models-GET permission echo must carry the same ownership stamp (permissionWriteGen alone returns to 0 after settle and lets stale responses through)');
+    // 归属代次必须在四处复位点 + 每次本地切档处推进
+    assert.equal((envNoC.match(/permissionSeq \+= 1/g) || []).length, 5,
+        'permissionSeq must advance at the 4 reset sites (device switch / logout / bindSession / beginNewSession) and on every local write');
+}
 assert.ok(/connectorSubmitGen/.test(envHook) && /lastConnectorPrev/.test(envHook),
     'connector submit must guard rapid toggles by generation and roll back to the pre-toggle snapshot');
 assert.ok(/:disabled="!connectorSelectable \|\| !deviceOnline"/.test(plusSheetSrc),
@@ -4447,7 +4638,12 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.equal((core32.match(/broadcast_task_finished\(&state, &session_id, &run_id, /g) || []).length, 2,
             'mod.rs must broadcast from exactly two completion paths: interactive cleanup + no-model early return (loop_runner is the third)');
         const cleanup32 = core32.slice(core32.indexOf('drop(fwd_handle);'), core32.indexOf('"run completed"'));
-        assert.ok(/unregister_running\(&state, &session_id\)\.await;\s*(?:\/\/[^\n]*\n\s*)*broadcast_task_finished\(/.test(cleanup32),
+        /* 【2026-12-22】这条锁的**顺序语义没变**，变的是调用形态：`unregister_running` 现在带第三参
+           `RunMatch`（Exact/Any，按 run 精确摘除，见 mod.rs:4246）。旧正则写死两参
+           `unregister_running\(&state, &session_id\)\.await;`，于是**顺序明明正确也恒判失败**
+           （unregister 在 4246 行、broadcast 在 4249 行）。这里只放宽形参，锁仍然要求
+           「unregister → 注释 → broadcast」这个先后，绝不放宽顺序。 */
+        assert.ok(/unregister_running\(&state, &session_id(?:,\s*RunMatch::\w+\([^)]*\))?\)\.await;\s*(?:\/\/[^\n]*\n\s*)*broadcast_task_finished\(/.test(cleanup32),
             'interactive cleanup must broadcast AFTER unregister_running (running=false lands before the toast)');
         const loop32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
         assert.ok(/super::broadcast_task_finished\(&state, &session_id, &config\.run_id, &result\.stop_reason, &answer\)\.await;/.test(loop32),
@@ -4620,8 +4816,13 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.equal((home34.match(/@blank-scroll="onCollapse"/g) || []).length, 2, 'home: both wide and narrow composers must handle blank-scroll');
         assert.ok(/@blank-scroll="expanded = false"/.test(chat34), 'app-chat composer must handle blank-scroll');
         const listTouch = chat34.slice(chat34.indexOf('function onListTouchStart('), chat34.indexOf('function onListTouchEnd('));
-        assert.ok(/if \(expanded\.value\) expanded\.value = false/.test(listTouch),
-            'touching the message list must collapse the expanded composer (unmounts textarea → keyboard closes) so the list scrolls on the first swipe');
+        /* 【codereview P0 · 2026-12-21】收起必须【放过 ask 卡输入框聚焦期间】：
+           点卡片输入框本身就是「手指落在消息列表上」，无条件收起会把 composer 的 textarea
+           摘掉 → 系统键盘收起，卡内输入框随即又聚焦把键盘拉起来 = 「输入法一闪」。
+           用户此刻意图是「在卡片里打字」而非「点空白收起」，卡片聚焦期间不得收。 */
+        assert.ok(/if \(expanded\.value && !cardInputFocused\) expanded\.value = false/.test(listTouch)
+            && !/if \(expanded\.value\) expanded\.value = false/.test(listTouch),
+            'touching the message list must collapse the expanded composer so the list scrolls on the first swipe — except while an ask-card input holds focus (that drop-and-reopen of the keyboard is the IME flash)');
         // 锁 4：收起态发送键与加号互斥（canSend 口径：有文字或仅附件都可一步即发；仅附件时不得退回加号）
         assert.ok(/v-if="!expanded && !processing && !canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus" @click\.stop="emit\('open-plus'\)"/.test(comp34),
             'collapsed plus button must hide when there is content to send (its slot becomes the send button)');
@@ -4653,14 +4854,14 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'only an explicit captcha_provider === "slider" must raise the slider (turnstile cannot be embedded natively)');
         assert.ok(/fieldString\(regBody, 'captcha_ticket'\)/.test(auth) && /return gworkLogin\(username, password, autoTicket\)/.test(auth),
             'register must forward the server-issued post-register ticket to the auto login');
-        assert.ok(/function runCaptcha\(\): Promise<string>/.test(login) && (login.match(/runCaptcha\(\)\.then/g) || []).length === 2,
+        assert.ok(/function runCaptcha\(purpose: string\): Promise<string>/.test(login) && (login.match(/runCaptcha\([^\n]*\)\.then/g) || []).length === 2,
             'login page: both submit and send-code must pass through runCaptcha');
         assert.ok(/gworkRegister\(username, password, email, code, ticket\)/.test(login) && /gworkLogin\(username, password, ticket\)/.test(login)
             && /gworkSendCode\(email, ticket\)/.test(login),
             'login page must hand the captcha ticket to register/login/send-code');
         assert.equal((login.match(/if \(ticket\.length === 0 && gworkCaptchaRequired\(\)\) \{\s+(busy|codeSending)\.value = false\s+return/g) || []).length, 2,
             'a cancelled slider must abort both submit and send-code and reset their busy flags');
-        assert.ok(/<app-slider-captcha :visible="captchaVisible" @verified="onCaptchaVerified" @cancel="onCaptchaCancel">/.test(login),
+        assert.ok(/<app-slider-captcha :visible="captchaVisible" :purpose="captchaPurpose" @verified="onCaptchaVerified" @cancel="onCaptchaCancel">/.test(login),
             'login page must mount the slider and wire verified/cancel');
         assert.ok(/@touchstart\.stop="onTouchStart" @touchmove\.stop="onTouchMove"\s+@touchend\.stop="onTouchEnd" @touchcancel\.stop="onTouchCancel">/.test(captcha)
             && /function onTouchCancel\(_e: TouchEvent\): void \{\s+if \(!dragging\) return\s+dragging = false\s+offsetX\.value = 0\s+\}/.test(captcha)
@@ -4783,7 +4984,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'verify must have its own round counter so a late verify response after dialog close is discarded');
         assert.ok(/if \(!shown\) \{[\s\S]{0,600}verifyRound\+\+/.test(captcha),
             'closing the dialog must void any in-flight verify response (late success must not emit a stale ticket)');
-        const verifyBody = /gworkCaptchaVerify\(challengeId\.value, originX, originY\)\.then\(\(ticket: string\): void => \{([\s\S]*?)\n\t\t\}, \(\): void => \{([\s\S]*?)\n\t\t\}\)/.exec(captcha);
+        const verifyBody = /gworkCaptchaVerify\([^\n]*\)\.then\(\(ticket: string\): void => \{([\s\S]*?)\n\t\t\}, \(\): void => \{([\s\S]*?)\n\t\t\}\)/.exec(captcha);
         assert.ok(verifyBody, 'the verify then/fail handlers must exist');
         for (const branch of [1, 2]) {
             assert.ok(verifyBody[branch].includes('if (vRound !== verifyRound) return'),
@@ -6424,8 +6625,15 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'canTurnOn 必须同时要求勾选/有会话/在线/内核支持');
         assert.ok(/if \(!canTurnOn\.value\) return/.test(plusCode),
             'onComputerOn 必须有 canTurnOn 兜底（按钮置灰之外再挡一层）');
-        assert.ok(/v-model="computerAck"/.test(plusSheet) && /home\.computer\.ack/.test(plusSheet),
-            '必须真的渲染风险确认勾选框');
+        /* 【2026-12-20 用户报障「电脑控制在移动端完全无法选中」】旧实现用 rice-checkbox
+           v-model="computerAck"：该组件真机手势打不进来（登录页协议勾选框同一现象），
+           computerAck 永远 false → 开启按钮永远灰着。改为自绘勾选行（整行 @click），
+           这里钉住「勾选态必须由可点行驱动、勾选视觉必须跟 computerAck 走」。 */
+        assert.ok(/@click="onToggleAck"/.test(plusSheet) && /home.computer.ack/.test(plusSheet)
+            && /computerAck \? 'app-plus__cp-ack-box--on'/.test(plusSheet)
+            && /function onToggleAck\(\): void \{\s+computerAck\.value = !computerAck\.value\s+\}/.test(plusCode)
+            && !/<rice-checkbox/.test(plusSheet),
+            '必须渲染可点的风险确认勾选行（自绘，真机可点；不得回退到 rice-checkbox）');
         /* 勾选态每次进入都要清零：确认是「这一次开启」的授权，上一轮勾过不能替这一轮背书。 */
         assert.ok(/computerAck\.value = false/.test(plusCode) && /function resetSearch\(\)/.test(plusCode)
             && /resetSearch\(\)[\s\S]{0,80}?openView|openView\(next: SheetView\): void \{[\s\S]{0,80}?resetSearch\(\)/.test(plusCode),
@@ -6441,8 +6649,14 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             + '否则回调里读到尚未初始化的 const 会抛 TDZ ReferenceError');
         assert.ok(/if \(accepted\) computerError\.value = t\('home\.computer\.failed'\)/.test(plusCode),
             '只有「受理后失败」才报通用失败文案；未受理时原因已由 readonly/needSession/deviceOffline 提示');
-        assert.ok(/view\.value = 'main'[\s\S]{0,10}?return|if \(ok\) \{[\s\S]{0,120}?view\.value = 'main'/.test(plusCode),
-            '只有成功才允许回一级页；未受理/失败必须留在本页（否则用户点了「关闭」却像什么都没发生）');
+        /* 【2026-12-20 codereview 更新】成功才回一级页，且回一级页必须延后一帧（returnToMainAfterFlush）：
+           成功回调里刚写过 computerAck（勾选行的 class / 对勾 v-if 都读它），同一 flush 里再写 view='main'
+           卸载整个 computer 分支 = 「置脏 + 同帧卸载」，正是 app-model-sheet 三级页实测 SIGSEGV 的组合。
+           失败 / 未受理必须留在本页（否则用户点了「关闭」却像什么都没发生）。 */
+        const compSubmitCode = plusCode.slice(plusCode.indexOf('function submitComputer('), plusCode.indexOf('function onComputerOn('));
+        assert.ok(/if \(ok\) \{[\s\S]*?returnToMainAfterFlush\(\)[\s\S]{0,40}?return/.test(compSubmitCode)
+            && !/view\.value = 'main'/.test(compSubmitCode),
+            '只有成功才允许回一级页（且必须走 returnToMainAfterFlush 延后一帧）；未受理/失败必须留在本页');
         assert.ok(/if \(computerBusy\.value\) return/.test(plusCode) && /:disabled="computerBusy"/.test(plusSheet),
             '提交在途必须禁用（连点会让第二次提交读到已乐观翻转的 prev，回滚值失真）');
 
@@ -6554,6 +6768,117 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             '授权区只能在「已安装 + 授权状态已到」时渲染（未安装时按落盘名查授权必错）');
 
         console.log('PASS  discover-detail-auth(mobile+desktop): 技能/连接器卡片点击开详情（介绍 + 官方 readme）；授权区走内核既有端点（state/token/start/device/status/cancel/clear）且按 ok 布尔判成败；明文令牌保存后立即清空；设备码流补「打开授权页」入口；浏览器 OAuth 由设备侧代开桌面端系统浏览器（回调落桌面 127.0.0.1 回环，手机自己收不到）+ oauth_url_from_res 单测钉住只认 https；授权端点逐条在后台与设备侧白名单里');
+    }
+
+    /* ===== 54) 【2026-12-20 用户报障「选模型 / 切思考强度闪退到新的对话页面」】真因与回归锁 =====
+       真机（MuMu 模拟器，0.0.47 包）稳定复现 4 次，logcat / tombstone 四次同一栈：
+         Fatal signal 11 (SIGSEGV) in tid CDOMThread, fault addr 0x0 / 0xdead1007
+           vue::dynamic_adapter::TemplateRenderElementSharedDataFieldTracker::Track(IUniDynamicSharedData const&, int)
+           ← vue::dynamic::TemplateRender::RenderInstructionRange
+           ← vue::RenderEffect ← vue::reactivity::ReactiveEffect::run ← vue::shared::UniSharedDataPage::FlushJobs
+       崩溃后进程被系统杀掉重启 → 落到欢迎页（= 用户看到的「闪退到新的对话页面」）。
+       真因：三级页（思考强度 / 上下文窗口）改前共用同一个 `v-else` 分支，其 v-for 数据源 `optionRows`
+       与选中值 `optionCurrent` 是「按 view 三元切换」的 computed。点选时 onPickOption 先 emit('change')
+       （宿主 env.setModelConfig → applyModelConfig → syncOptionsForModel 同步改写 thinkValue 并把
+       thinkLevels 换成新数组），同一同步 tick 里再写 view='config' → 同一次 FlushJobs 里
+       「v-for 的依赖被置脏」+「v-if 分支卸载」叠在一起，vapor 渲染层对已销毁元素做 Track → 空指针。
+       修法三条（缺一不可，按顺序钉死）：
+         ① 三级页拆成 think / context 两个独立分支，v-for 直连 thinkList / contextList，
+            选中值直连 currentThink / currentContext，都不再依赖 view；
+         ② 点选后回配置页（view='config'）必须延后到 nextTick（数据帧与卸载帧分离）；
+         ③ syncOptionsForModel 内容等价时不替换 thinkLevels 数组引用（去掉无谓的 v-for 全量重建）。 */
+    {
+        // 注释（含模板里的 <!-- ... --> 说明块）必须一并去掉：本次修复的说明文字里就提到
+        // optionRows / optionCurrent，不去掉的话禁令会打在注释上（假红）。
+        const modelCode54 = stripComments(fs.readFileSync(
+            path.join(__dirname, '..', 'components', 'app-model-sheet', 'app-model-sheet.uvue'), 'utf8'))
+            .replace(/<!--[\s\S]*?-->/g, '');
+        const tpl54 = modelCode54.slice(0, modelCode54.indexOf('</template>'));
+
+        // ① 不得再有按 view 三元切换的 optionRows / optionCurrent，三级页必须两个独立分支直连数据源
+        assert.ok(!/optionRows|optionCurrent/.test(modelCode54),
+            'the third-level option list must not go through a view-switched computed (the vapor Track crash)');
+        assert.ok(!/v-else class="app-model__options"/.test(tpl54),
+            'think / context must not share one v-else options branch anymore');
+        assert.ok(/<view v-else-if="view === 'think'" class="app-model__options">[\s\S]{0,400}?v-for="item in thinkList"/.test(tpl54)
+            && /v-for="item in thinkList"[\s\S]{0,300}?item\.value === currentThink[\s\S]{0,120}?onPickThink\(item\.value\)/.test(tpl54),
+            'the think branch must bind v-for to thinkList / currentThink and call onPickThink directly');
+        assert.ok(/<view v-else-if="view === 'context'" class="app-model__options">[\s\S]{0,400}?v-for="item in contextList"/.test(tpl54)
+            && /v-for="item in contextList"[\s\S]{0,300}?item\.value === currentContext[\s\S]{0,120}?onPickContext\(item\.value\)/.test(tpl54),
+            'the context branch must bind v-for to contextList / currentContext and call onPickContext directly');
+
+        // ② 点选后切回配置页必须延后一帧（同一 tick 里「置脏 + 卸载」就是崩溃组合）
+        const pickThink54 = extractBlockFrom(modelCode54, 'function onPickThink(');
+        const pickContext54 = extractBlockFrom(modelCode54, 'function onPickContext(');
+        assert.ok(/goBackToConfigAfterFlush\(\)/.test(pickThink54) && /goBackToConfigAfterFlush\(\)/.test(pickContext54),
+            'onPickThink / onPickContext must route the view switch through goBackToConfigAfterFlush');
+        assert.ok(!/view\.value = 'config'/.test(pickThink54) && !/view\.value = 'config'/.test(pickContext54),
+            'picking an option must NOT write view in the same tick as emit(change) (same-flush unmount crashes the vapor renderer)');
+        const back54 = extractBlockFrom(modelCode54, 'function goBackToConfigAfterFlush(');
+        assert.ok(/nextTick\(/.test(back54) && /view\.value = 'config'/.test(back54),
+            'goBackToConfigAfterFlush must defer view = config to nextTick');
+        assert.ok(/import \{ computed, nextTick, ref, watch \} from 'vue'/.test(modelCode54),
+            'nextTick must be imported from vue');
+
+        // ③ syncOptionsForModel 内容等价时保持数组引用（否则每次点选都全量重建 v-for）
+        const envCode54 = stripComments(envHook);
+        assert.ok(/function sameThinkLevels\(a: LevelOption\[\], b: LevelOption\[\]\): boolean/.test(envCode54),
+            'useRunEnv must keep a sameThinkLevels comparator for the think level table');
+        assert.ok(/if \(!sameThinkLevels\(thinkLevels\.value, nextLevels\)\) thinkLevels\.value = nextLevels/.test(envCode54)
+            && !/^\s*thinkLevels\.value = buildThinkLevels\(/m.test(envCode54),
+            'syncOptionsForModel must only replace thinkLevels when the level table really changed');
+
+        console.log('PASS  model-sheet-third-level-crash(mobile): think/context option pages are independent branches bound directly to thinkList/contextList + currentThink/currentContext (no view-switched computed), picking defers view=config to nextTick (dirty v-for + unmount in one flush was the vapor Track SIGSEGV), and syncOptionsForModel keeps the thinkLevels array identity when the table is unchanged');
+    }
+
+    /* ===== 55) 【2026-12-20 用户报障 ② 思考等级的显示和桌面端有的不一样 / ③ 第二屏加载像是拉全部消息、消息一多就卡死】 ===== */
+    {
+        /* ② THINK_LABEL_KEYS 必须覆盖内核 reasoning.rs 词表全码：旧表缺 none / on，
+           内核给 DeepSeek、Gemini 2.5、豆包等下发 ["none","low","high","max"] 这类档位表时
+           thinkLabel 找不到 key 就兜底返回原始码 —— 移动端下拉里直接显示「none」，
+           桌面端显示「关闭」。并且 12 语种文案必须与桌面端 history.thinking.* 逐条同值。 */
+        const envCode55 = stripComments(envHook);
+        for (const code of ['auto', 'none', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+            assert.ok(new RegExp("\\b" + code + ": 'model\\.think\\." + code + "'").test(envCode55),
+                'THINK_LABEL_KEYS must map ' + code + ' → model.think.' + code + '（缺码会兜底显示原始协议码，桌面端显示中文档位名）');
+        }
+        const pcMap55 = { 'zh-Hans': 'zh-CN', 'zh-Hant': 'zh-TW', en: 'en', de: 'de', el: 'el', es: 'es', fr: 'fr', ja: 'ja', pt: 'pt', ro: 'ro', ru: 'ru', vi: 'vi' };
+        for (const f of langFiles) {
+            const mLang = f.replace('.json', '');
+            const mob55 = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+            const pc55 = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'ui', 'locales', pcMap55[mLang] + '.json'), 'utf8'));
+            const pct55 = pc55.history != null ? pc55.history.thinking : null;
+            assert.ok(pct55 != null, 'desktop locale must carry history.thinking for ' + mLang);
+            for (const code of ['auto', 'none', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+                assert.equal(mob55['model.think.' + code], pct55[code].label,
+                    mLang + ': model.think.' + code + ' 必须与桌面端 history.thinking.' + code + '.label 同值');
+                assert.equal(mob55['model.think.' + code + 'Desc'], pct55[code].desc,
+                    mLang + ': model.think.' + code + 'Desc 必须与桌面端 history.thinking.' + code + '.desc 同值');
+            }
+        }
+
+        /* ③ 第二屏卡死：四条热路径的不变量（每一条都是 O(块数²) / 每帧全量重建 → 亿级操作，UI 线程长时间阻塞）。
+           回放实测第二屏一页 25,928 帧（work-mw6lx7wo rounds=8&beforeSeq=113783）：
+             · pruneEmptyBatchHeads 旧实现每个已收口盖子都全量扫 blocks（5,669 次调用 / 内层 2.96 亿次比较）
+             · previewOf 旧实现每帧 text.split('\n').filter(...) 切分整段累积正文（24,223 次 / 约 4 亿字符）
+             · clearRetryBlocks / sinkChangesBlocks 旧实现每帧无条件重建整份 blocks 数组
+           不变量：全部改成「先零分配扫一遍，没有就早退」；语义与旧口径逐项等价。 */
+        const convSrc55 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const prune55 = extractBlockFrom(convSrc55, 'function pruneEmptyBatchHeads(msg: ChatMessage)');
+        assert.ok(/memberCounts/.test(prune55) && !/msg\.blocks\.forEach\(\(head/.test(prune55),
+            'pruneEmptyBatchHeads 必须单趟统计（成员计数 map），不得对每个盖子再全量扫一遍 blocks（O(盖子数 × 块数)）');
+        const preview55 = extractBlockFrom(convSrc55, 'function previewOf(text: string, last: boolean)');
+        assert.ok(/indexOf\('\\n'/.test(preview55) && /lastIndexOf\('\\n'/.test(preview55)
+            && !/text\.split\('\\n'\)/.test(preview55),
+            'previewOf 必须逐行扫到第一/最后一条可见行即止，不得每帧把整段累积正文 split 切分（O(L²)）');
+        const retry55 = extractBlockFrom(convSrc55, 'function clearRetryBlocks(msg: ChatMessage)');
+        assert.ok(/if \(!hasRetry\) return/.test(retry55),
+            'clearRetryBlocks 必须先扫「有没有 retry 块」，没有直接返回（不得每帧重建整份 blocks）');
+        const sink55 = extractBlockFrom(convSrc55, 'function sinkChangesBlocks(msg: ChatMessage)');
+        assert.ok(/if \(firstCard < 0\) return/.test(sink55),
+            'sinkChangesBlocks 必须先扫「有没有变更卡」，没有直接返回（不得每帧 new 两个数组全量 push）');
+
+        console.log('PASS  think-level-parity + second-screen-hotpath(mobile): THINK_LABEL_KEYS 覆盖内核全码（none/on 补齐后不再裸露协议码），12 语种档位名/描述与桌面端 history.thinking.* 逐条同值；第二屏热路径四条不变量（盖子清道夫单趟 / 预览逐行扫描 / retry 清道夫与变更卡下沉先扫后重建）钉死，杜绝 O(块数²) 与每帧全量重建');
     }
 
     console.log('ALL MOBILE CHECKS PASSED');

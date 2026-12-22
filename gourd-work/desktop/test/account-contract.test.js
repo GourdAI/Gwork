@@ -346,9 +346,14 @@ test('login/register must parse the response before requiring a session cookie',
   const src = stripRustComments(read('src-tauri/src/auth.rs'));
   // 注意：传入的是**已剥离注释**的源码，结束标记只能用代码，不能用 /// 文档注释。
   const login = rustBody(src, 'pub async fn login(', '\n    pub async fn register(');
-  const iText = login.indexOf('resp.text()');
-  const iParse = login.indexOf('parse_login_response(');
-  const iCookie = login.indexOf('let refresh = refresh');
+  /* 【rustfmt 折行兼容】`resp.text().await...` 会被 rustfmt 折成多行
+     （`resp\n.text()\n.await`），字面量 indexOf 直接找不到（-1）而误报失败。
+     三个位置改用容忍空白/换行的正则定位 —— 相对顺序的断言一字未改，
+     护栏强度不变，只是不再被纯格式化误伤。 */
+  const posOf = (re) => { const m = re.exec(login); return m ? m.index : -1; };
+  const iText = posOf(/resp\s*\.\s*text\s*\(\s*\)/);
+  const iParse = posOf(/parse_login_response\s*\(/);
+  const iCookie = posOf(/let\s+refresh\s*=\s*refresh/);
   assert.ok(iText > 0 && iParse > iText,
     'login() must read and parse the response body before judging it');
   assert.ok(iCookie > iParse,
@@ -442,7 +447,16 @@ test('register/login payloads match the admin parameter contract', () => {
   assert.ok(ui.includes('accountPassword2'), 'register form must render the confirm-password input');
   assert.ok(ui.includes("data-act=\"send-code\""), 'send-code button must carry the delegate action');
   // 人机校验：登录/注册/发码都必须先经滑块拿 ticket 再提交（后台 captcha_provider=slider）。
-  assert.ok(ui.includes('runCaptcha()'), 'submit/send-code must go through the slider captcha gate');
+  // 【2026-12 用途绑定】runCaptcha 必须带 purpose：票据在后台签发时写入用途、
+  // 消费时精确比对。无参调用等于退回「通用票」，正是被堵掉的跨接口挪用漏洞。
+  assert.ok(ui.includes("runCaptcha('email')"),
+    'send-code must go through the slider captcha gate with the email purpose');
+  assert.ok(ui.includes("runCaptcha(authMode === 'register' ? 'register' : 'login')"),
+    'submit must go through the slider captcha gate with the purpose matching the mode');
+  assert.ok(!/runCaptcha\(\)/.test(ui),
+    'runCaptcha must never be called without a purpose (unrestricted tickets are rejected by the backend)');
+  assert.ok(ui.includes('round.purpose, st.trailT, st.trailX'),
+    'captcha verify must submit the purpose and the drag trail');
   assert.ok(ui.includes('i.authRegister(username, password, email, code, ticket)'),
     'submit must pass email + verification code + captcha ticket through the bridge');
   assert.ok(ui.includes('i.authLogin(username, password, ticket)'),

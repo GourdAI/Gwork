@@ -32,6 +32,22 @@
 //! `strict_rule_accepts_a_missing_space_before_the_text` so a future change to
 //! either side fails a test instead of silently desynchronising the panel from
 //! the tool.
+//!
+//! ## The third envelope: XML item fragments
+//!
+//! The tool schema offers the model two shapes (`anyOf`: an object array, or a
+//! string). A model that takes the string branch while still thinking in
+//! objects serialises them as XML instead of Markdown:
+//! `<item><content>…</content><status>done</status></item>`. That shape is
+//! invisible to every repair path below — `serde_json` rejects the document,
+//! there is no `"todos"` key to unwrap, and there is no literal `\n` to
+//! restore — so the normaliser returned the bytes unchanged, the file landed on
+//! disk as one line, and both the panel and the model read zero tasks. It is
+//! not hypothetical: 5 of the 266 real `TODO.md` files on this machine are
+//! exactly this shape, two of them truncated mid-argument.
+//!
+//! [`convert_xml_items`] closes that hole, and the schema's string branch now
+//! states the Markdown line syntax so the drift stops at the source too.
 
 /// Parse a checkbox line into `(status, task text)`, or `None` when it is not
 /// one. Status is `'x'` (done, either case), `'/'` (in progress) or `' '`
@@ -162,6 +178,20 @@ fn sanitize_once(input: &str) -> String {
             // the readable salvage cannot make the checklist worse — and it is
             // what lets `heal_content` replace a JSON envelope with prose the
             // model can actually rebuild from.
+            text = converted;
+        }
+    }
+
+    // ②b XML item fragments — the shape a model emits when it takes the
+    // schema's *string* branch while still thinking in objects
+    // (`<item><content>…</content><status>done</status></item>`). Neither ① nor
+    // ② can see it: it is not JSON, has no `"todos"` key, and carries no
+    // literal `\n`. Adopted only on a strict gain, like every other candidate,
+    // so text that already parses is never rewritten.
+    if let Some(converted) = convert_xml_items(&text) {
+        let count = count_checkbox_lines(&converted);
+        if count > best {
+            best = count;
             text = converted;
         }
     }
@@ -405,8 +435,15 @@ fn status_of(map: &serde_json::Map<String, serde_json::Value>) -> Option<char> {
         }
     }
     let raw = ["status", "state"].iter().find_map(|k| string_field(map, k))?;
-    // Case, spaces and underscores all appear across models: `Done`, `done`,
-    // `DONE`, `in_progress`, `in progress`.
+    status_char_from_str(&raw)
+}
+
+/// Map a state *string* onto a checkbox marker, shared by the JSON and the XML
+/// salvage paths so both accept exactly the same vocabulary.
+///
+/// Case, spaces and underscores all appear across models: `Done`, `done`,
+/// `DONE`, `in_progress`, `in progress`.
+fn status_char_from_str(raw: &str) -> Option<char> {
     let norm: String = raw
         .to_lowercase()
         .chars()
@@ -418,6 +455,293 @@ fn status_of(map: &serde_json::Map<String, serde_json::Value>) -> Option<char> {
         "pending" | "todo" | "open" | "notstarted" | "incomplete" => Some(' '),
         _ => None,
     }
+}
+
+/// Salvage a checklist the model wrote as **XML item fragments** —
+/// `<item><content>…</content><status>done</status></item>`.
+///
+/// This is the shape a model produces when it takes the schema's *string*
+/// branch while still thinking in objects: it serialises each object as XML
+/// instead of Markdown. Every other repair path is blind to it (`serde_json`
+/// rejects the document, there is no `"todos"` key to unwrap, no literal `\n`
+/// to restore), so before this the bytes reached disk unchanged and both the
+/// panel and the model read zero tasks. 5 of the 266 real `TODO.md` files on
+/// this machine are exactly this shape.
+///
+/// Tag names mirror the JSON field table so both envelopes accept the same
+/// vocabulary. An unrecognised state becomes pending — the conservative
+/// direction, since guessing "done" would let a run stop early.
+///
+/// A **truncated** argument (the stream was cut mid-item, which is what two of
+/// the real files look like) is salvaged from what did arrive: an unclosed
+/// `<content>` runs to the end of its block and an item with no state at all
+/// becomes pending. Nothing is invented — an item that carries no usable text
+/// is skipped, and `None` is returned when no item yields a row.
+pub fn convert_xml_items(text: &str) -> Option<String> {
+    if !text.contains("<item") {
+        return None;
+    }
+    const TEXT_TAGS: [&str; 6] = [
+        "content",
+        "task",
+        "title",
+        "description",
+        "detail",
+        "text",
+    ];
+    const GROUP_TAGS: [&str; 3] = ["header", "group", "section"];
+    const STATE_TAGS: [&str; 2] = ["status", "state"];
+    const BOOL_TAGS: [&str; 2] = ["checked", "done"];
+
+    let mut out = String::new();
+    let mut converted = 0usize;
+    let mut last_group = String::new();
+    let mut rest = text;
+
+    while let Some(open) = find_xml_item_open(rest) {
+        // Whatever sits *outside* the rows is content the model wrote around
+        // them — a real Markdown list, a heading. Keep the lines that already
+        // look like Markdown and drop prose, exactly as the JSON path does for
+        // an array of strings: discarding them would silently lose finished
+        // tasks, promoting them would invent work.
+        push_leading_markdown(&mut out, &rest[..open], false);
+
+        let after = &rest[open..];
+        // Skip the opening tag itself — but only when it is a real tag. A
+        // truncated argument can end right after `<item`, and borrowing the
+        // next tag's `>` would slice away the `<content>` that follows and
+        // silently drop the task. In that case the body starts right after the
+        // tag name so the text that did arrive is still read.
+        let body_start = xml_open_tag_end(after, "<item".len()).unwrap_or("<item".len());
+        let body = &after[body_start..];
+        // The block ends at `</item>` **or** at the next row that really
+        // starts, whichever comes first. A model that drops one closing tag
+        // would otherwise merge every later row into this one: the later tasks
+        // vanish and this row steals their state.
+        let (block, tail) = match xml_block_end(body, &TEXT_TAGS) {
+            (len, true) => (&body[..len], &body[len + "</item>".len()..]),
+            (len, false) => (&body[..len], &body[len..]),
+        };
+        rest = tail;
+        // A truncated argument can end mid-tag (`…任务B</cont`); that fragment
+        // must never reach the checklist as task text.
+        let block = strip_dangling_tag(block);
+
+        if let Some(group) = GROUP_TAGS.iter().find_map(|t| xml_tag_value(block, t)) {
+            let group = decode_xml_entities(group.trim());
+            if !group.is_empty() && group != last_group {
+                out.push_str(&format!("## {}\n", group));
+                last_group = group;
+            }
+        }
+
+        let Some(raw_text) = TEXT_TAGS.iter().find_map(|t| xml_tag_value(block, t)) else {
+            continue;
+        };
+        let raw_text = decode_xml_entities(raw_text);
+        if is_placeholder(&raw_text) {
+            continue;
+        }
+
+        // Boolean tags win over state strings, exactly as in the JSON path.
+        let marker = BOOL_TAGS
+            .iter()
+            .find_map(|t| xml_tag_value(block, t))
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .map(|done| if done { 'x' } else { ' ' })
+            .or_else(|| {
+                STATE_TAGS
+                    .iter()
+                    .find_map(|t| xml_tag_value(block, t))
+                    .and_then(status_char_from_str)
+            })
+            .unwrap_or(' ');
+
+        let mut emitted = false;
+        for line in raw_text.split('\n') {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if is_checkbox_line(line) {
+                out.push_str(line);
+            } else {
+                out.push_str(&format!("- [{}] {}", marker, line));
+            }
+            out.push('\n');
+            emitted = true;
+        }
+        if emitted {
+            converted += 1;
+        }
+    }
+
+    // Whatever follows the last row is handled by the same rule as the material
+    // between rows — this time the final line really is complete.
+    push_leading_markdown(&mut out, rest, true);
+
+    if converted == 0 {
+        return None;
+    }
+    let salvaged = out.trim_end().to_string();
+    if salvaged.is_empty() {
+        return None;
+    }
+    Some(salvaged)
+}
+
+/// Copy through the **complete** lines of `text` that already are Markdown — a
+/// checkbox row or a heading — and drop everything else.
+///
+/// This is the material a model wrote *around* XML rows. The rule mirrors the
+/// JSON path's array-of-strings branch: a line that already looks like a task
+/// row is real content and must not be discarded just because it arrived next to
+/// an envelope, while arbitrary prose must never be promoted into a task.
+///
+/// `complete_tail` says whether the segment's last line is a whole line (the
+/// text ended there) or only the head of the line a row started on. A partial
+/// line is never emitted: copying `- [x] 修复 ` out of `- [x] 修复 <item> …`
+/// would rewrite a real task into a truncated one, which is worse than leaving
+/// the candidate out — and adoption is strict-gain only, so the original text
+/// survives whenever this drops something.
+fn push_leading_markdown(out: &mut String, text: &str, complete_tail: bool) {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let tail = lines.pop().unwrap_or("");
+    for line in lines {
+        push_markdown_line(out, line);
+    }
+    if complete_tail {
+        push_markdown_line(out, tail);
+    }
+}
+
+fn push_markdown_line(out: &mut String, line: &str) {
+    let line = line.trim();
+    if is_checkbox_line(line) || line.starts_with('#') {
+        out.push_str(line);
+        out.push('\n');
+    }
+}
+
+/// Where an item block ends: the byte length of the block, and whether it was
+/// closed by `</item>` (the flag decides whether the closer is consumed).
+///
+/// The block stops at `</item>` **or** at the next `<item` that really opens a
+/// row, whichever comes first. Scanning for `</item>` alone is what made one
+/// missing closer catastrophic: the first row swallowed every later row, so
+/// those tasks vanished and the survivor stole the last one's state.
+///
+/// The cut at the next row is taken **only** when this block already carries a
+/// complete text tag — i.e. it really is a finished row whose closer went
+/// missing. Task text that merely mentions `<item>` has no closed pair before
+/// it and must never be split there.
+fn xml_block_end(body: &str, text_tags: &[&str]) -> (usize, bool) {
+    let close = body.find("</item>");
+    let next = find_xml_item_open(body);
+    match (close, next) {
+        (Some(c), Some(n)) if n < c && has_complete_tag(&body[..n], text_tags) => (n, false),
+        (Some(c), _) => (c, true),
+        (None, Some(n)) if has_complete_tag(&body[..n], text_tags) => (n, false),
+        (None, _) => (body.len(), false),
+    }
+}
+
+/// Whether `block` already holds one complete `<tag>…</tag>` pair from `tags`.
+fn has_complete_tag(block: &str, tags: &[&str]) -> bool {
+    tags.iter().any(|t| {
+        let open = format!("<{}>", t);
+        let close = format!("</{}>", t);
+        match (block.find(open.as_str()), block.find(close.as_str())) {
+            (Some(o), Some(c)) => o + open.len() <= c,
+            _ => false,
+        }
+    })
+}
+
+/// Drop a tag fragment left behind by a truncated argument (`…任务B</cont`).
+///
+/// A stream cut mid-tag leaves `<` plus an incomplete name with no `>`; without
+/// this the fragment is written to disk inside the task text. Only a *trailing*
+/// unterminated `<…` run is removed — a `<` that is closed later in the text is
+/// real content (a model writes task text about tags) and must survive.
+fn strip_dangling_tag(block: &str) -> &str {
+    match block.rfind('<') {
+        Some(i) if !block[i..].contains('>') => block[..i].trim_end(),
+        _ => block,
+    }
+}
+
+/// Locate the next `<item` opening tag.
+///
+/// The tag name must be followed by `>`, `/`, whitespace, or another `<` —
+/// `<items>` (a wrapper a model may emit around the rows) must not be mistaken
+/// for a row, while `<item<content>` (an opening tag mangled or cut off before
+/// its `>`) must still be, otherwise the task that follows is lost. `None`
+/// means the text ends right after `<item`: the row is empty and the scan stops
+/// there instead of skipping the tail forever.
+fn find_xml_item_open(s: &str) -> Option<usize> {
+    const TAG: &str = "<item";
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find(TAG) {
+        let idx = from + rel;
+        // `idx + TAG.len()` is a char boundary: TAG is ASCII.
+        match s[idx + TAG.len()..].chars().next() {
+            Some('>') | Some('/') | Some('<') => return Some(idx),
+            Some(c) if c.is_whitespace() => return Some(idx),
+            None => return Some(idx),
+            _ => from = idx + TAG.len(),
+        }
+    }
+    None
+}
+
+/// End of a well-formed opening tag that starts at `s[..name_end]` (the index
+/// just past its name), or `None` when the tag never closes — a truncated
+/// argument, or one where a new tag starts before the `>`.
+///
+/// Scanning bytes is safe here: `<` and `>` are ASCII and cannot occur inside a
+/// multi-byte UTF-8 sequence, so every index returned is a char boundary.
+fn xml_open_tag_end(s: &str, name_end: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = name_end;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'>' => return Some(i + 1),
+            b'<' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Read `<tag>…</tag>` out of an item block. An unclosed tag — a truncated
+/// argument — runs to the end of the block rather than discarding the text the
+/// model did manage to send.
+fn xml_tag_value<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    // `find` returns an index right after an ASCII tag, so both slices below
+    // start and end on char boundaries.
+    let start = block.find(open.as_str())? + open.len();
+    let end = block[start..]
+        .find(close.as_str())
+        .map(|i| start + i)
+        .unwrap_or(block.len());
+    Some(&block[start..end])
+}
+
+/// Decode the five predefined XML entities. `&amp;` is decoded **last** so an
+/// escaped `&amp;lt;` survives as the literal text `&lt;` instead of being
+/// decoded twice into `<`.
+fn decode_xml_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Locate the `"todos"` key and return its string literal value, escapes
@@ -601,7 +925,25 @@ pub const EMPTY_LIST: &str =
 /// the JSON object it has seen in a hundred tool schemas, and the panel then
 /// shows nothing. Spelling out the three checkbox states and explicitly forbidding
 /// a JSON envelope and plain list items is what stops the drift at the source.
-pub const PARAM_TODOS_DESC: &str = "Task checklist. Preferred shape: a JSON array of objects - {\"content\": task text (required), \"status\": \"pending\" | \"in_progress\" | \"done\", optional \"header\"/\"group\" for a section}. Also accepted: a raw Markdown string with `##` group headings and one checkbox line per task: `- [ ]` pending, `- [/]` in progress, `- [x]` done, separated by real newlines. Plain list items without a state marker are not tracked. Never literal backslash-n, never placeholders like `placeholder`.";
+///
+/// The XML ban is not decoration: a model that takes the schema's *string*
+/// branch while still thinking in objects serialises them as
+/// `<item><content>…</content><status>done</status></item>` — the shape that
+/// 5 of the 266 real `TODO.md` files on this machine still hold. The kernel now
+/// salvages it ([`convert_xml_items`]), but the model must not be *encouraged*
+/// to produce it, so the ban is stated here as well as in the string branch's
+/// own schema description.
+pub const PARAM_TODOS_DESC: &str = "Task checklist. Preferred shape: a JSON array of objects - {\"content\": task text (required), \"status\": \"pending\" | \"in_progress\" | \"done\", optional \"header\"/\"group\" for a section}. Also accepted: a raw Markdown string with `##` group headings and one checkbox line per task: `- [ ]` pending, `- [/]` in progress, `- [x]` done, separated by real newlines. Plain list items without a state marker are not tracked. Never literal backslash-n, never XML/HTML tags such as `<item>` or `<content>`, never placeholders like `placeholder`.";
+
+/// Format contract for the schema's **string** branch.
+///
+/// The `todos` parameter is an `anyOf` of an object array and a string. The
+/// shared description above speaks to both, but a model that selects the string
+/// branch reads *this* field — and it used to carry no description at all, so
+/// the model fell back on the object shape it had in mind and serialised it as
+/// XML (`<item><content>…</content></item>`), which no repair path could read.
+/// Kept in `todo.rs` next to [`PARAM_TODOS_DESC`] so the two cannot drift.
+pub const PARAM_TODOS_STRING_DESC: &str = "Raw Markdown checklist text. Optional `##` group headings, then exactly one task per line: `- [ ]` pending, `- [/]` in progress, `- [x]` done, followed by a space and the task text, lines separated by real newlines. Never XML/HTML tags (`<item>`, `<content>`, `<status>`), never a JSON envelope, never literal backslash-n, never plain list items without a state marker, never placeholders like `placeholder`. Prefer the object array unless you have a reason to pass text.";
 
 // The single planning guide injected into the system prompt. The kernel ships an
 // English-only system prompt, so the format contract only has to reach the model
@@ -609,7 +951,7 @@ pub const PARAM_TODOS_DESC: &str = "Task checklist. Preferred shape: a JSON arra
 // 契约 §3.1 重写：从 7 条 ~904 tokens 精简到 5 条；原第 4 条「下一轮首个动作必须
 // todowrite」放宽为「随做随记」（可同轮并行）。
 pub const PLANNING_GUIDE: &str = "## Task Planning Guide
-1. **Format**: prefer a JSON array for todos, each item {content, status: pending|in_progress|done}, optional header/group for grouping; Markdown is also accepted (one `- [ ]`/`- [/]`/`- [x]` + text per line, real newlines). No literal backslash-n, no placeholders, no unmarked list items.
+1. **Format**: prefer a JSON array for todos, each item {content, status: pending|in_progress|done}, optional header/group; or a Markdown string (one `- [ ]`/`- [/]`/`- [x]` + text per line, real newlines). Never literal backslash-n, XML/HTML tags, placeholders, or unmarked list items.
 2. **When to use**: build a checklist for complex/multi-stage/multi-deliverable tasks; not for simple Q&A or single-step operations. Keep it short, outcome-oriented and verifiable — not one entry per file or command. Rewrite it wholesale when the goal changes materially.
 3. **Status discipline**: at most one in_progress; set [/] before starting, [x] as soon as the result lands, record as you go without batching; merge items finished together into one todowrite. Update the matching item immediately after delegation results return.
 4. **Resume calibration**: after an interrupt/compression, or when the user says \"continue\", call todoread first and cross-check prior execution evidence before acting; mark genuinely finished items [x] directly — never blindly redo them.
@@ -691,7 +1033,7 @@ pub fn progress_footer(p: &TodoProgress, resume_hint: bool) -> String {
 /// phantom item.
 pub const FORMAT_WARN: &str = "\n[Format Warning] No task line could be recognized in the argument, so the progress tally is 0 and the task panel cannot render anything.\
      Pass a JSON array (objects with content and status), or raw Markdown: one task per line, starting with a dash and carrying a bracketed state marker;\
-     separate lines with real newlines, never write a newline as a literal backslash-n, and never pass a placeholder such as `placeholder`.";
+     separate lines with real newlines, never write a newline as a literal backslash-n, never wrap tasks in XML/HTML tags such as `<item>`, and never pass a placeholder such as `placeholder`.";
 
 /// 「恢复校准」message for a run resuming after an abnormal stop.
 ///
@@ -893,6 +1235,192 @@ mod tests {
         let dirty = r#"[{"todos": [{"content": "A", "status": "done"}, {"content": "B", "status": "pending"}]}]"#;
         let out = sanitize_todo_markdown(dirty);
         assert_eq!("- [x] A\n- [ ] B", out, "{out}");
+    }
+
+    // ── XML item fragments ────────────────────────────────────────────────
+
+    /// The shape sitting in 5 of the 266 real `TODO.md` files on this machine
+    /// (work-mxwws52v, work-mxmti545, work-mxx3iumv): a model that took the
+    /// schema's string branch while still thinking in objects. Before this
+    /// salvage existed, every repair path was blind to it — the file reached
+    /// disk as one line and the panel reported "未能识别出任何任务行".
+    #[test]
+    fn xml_items_are_salvaged() {
+        let dirty = "<item><content>定位根因：未知厂商档位表兜底只有 low/medium/high</content><status>done</status></item>\
+                     <item><content>修复 selectable_codes 兜底为完整五档 ladder</content><status>done</status></item>\
+                     <item><content>处理已落盘的 361 个 high 会话（需用户拍板）</content><status>in_progress</status></item>";
+        assert_eq!(0, count_checkbox_lines(dirty), "raw XML must parse to nothing");
+        let out = sanitize_todo_markdown(dirty);
+        assert_eq!(
+            "- [x] 定位根因：未知厂商档位表兜底只有 low/medium/high\n\
+             - [x] 修复 selectable_codes 兜底为完整五档 ladder\n\
+             - [/] 处理已落盘的 361 个 high 会话（需用户拍板）",
+            out,
+            "{out}"
+        );
+        assert_eq!(3, count_checkbox_lines(&out));
+    }
+
+    /// Two of the five real files are truncated mid-argument (the stream was
+    /// cut inside the first `<content>`). What did arrive must still become a
+    /// task row instead of an unreadable one-line file.
+    #[test]
+    fn truncated_xml_argument_still_yields_the_task() {
+        let dirty = "<item><content>评审移动端输入框/底栏/图标改动，定位缺陷";
+        let out = sanitize_todo_markdown(dirty);
+        assert_eq!("- [ ] 评审移动端输入框/底栏/图标改动，定位缺陷", out, "{out}");
+        assert_eq!(1, count_checkbox_lines(&out));
+
+        // Cut off *before* the opening tag closes. Borrowing the next tag's `>`
+        // would slice away `<content>` and silently drop the task — the text
+        // that did arrive must survive.
+        let cut_in_tag = "<item<content>任务一</content><status>done</status></item>";
+        let out = sanitize_todo_markdown(cut_in_tag);
+        assert_eq!("- [x] 任务一", out, "{out}");
+
+        // Cut off inside the tag name: nothing usable, and nothing invented.
+        assert_eq!("<item", sanitize_todo_markdown("<item"));
+        assert_eq!(None, heal_content("<item"));
+    }
+
+    /// Tag vocabulary mirrors the JSON path: alternate text/state/group tags,
+    /// boolean states, entities, and an unknown state is conservative (pending).
+    #[test]
+    fn xml_salvage_matches_the_json_vocabulary() {
+        let cases = [
+            ("<item><task>A</task></item>", "- [ ] A"),
+            ("<item><title>A</title><state>DONE</state></item>", "- [x] A"),
+            ("<item><content>A</content><checked>true</checked></item>", "- [x] A"),
+            ("<item><content>A</content><done>false</done></item>", "- [ ] A"),
+            ("<item><content>A</content><status>in_progress</status></item>", "- [/] A"),
+            // Unknown state must never be read as done.
+            ("<item><content>A</content><status>weird</status></item>", "- [ ] A"),
+            // Entities are decoded once; an escaped entity stays literal.
+            ("<item><content>A &amp; B &lt;tag&gt;</content></item>", "- [ ] A & B <tag>"),
+            (
+                "<item><content>A</content><header>组</header></item>",
+                "## 组\n- [ ] A",
+            ),
+            // Text that already carries markers is not double-marked.
+            (
+                "<item><content>- [x] 已带标记\n- [ ] 未带</content></item>",
+                "- [x] 已带标记\n- [ ] 未带",
+            ),
+            // A wrapper element must not be mistaken for a row.
+            (
+                "<items><item><content>A</content><status>done</status></item></items>",
+                "- [x] A",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(expected, sanitize_todo_markdown(input), "input: {input}");
+        }
+    }
+
+    /// XML salvage must never invent work: prose that merely mentions the tag,
+    /// a placeholder payload, or an item with no text yields nothing, and text
+    /// that already parses is left alone.
+    #[test]
+    fn xml_salvage_refuses_to_invent_tasks() {
+        assert_eq!(None, convert_xml_items("今天讨论了 <item> 标签的用法"));
+        assert_eq!(None, convert_xml_items("<item><status>done</status></item>"));
+        assert_eq!(
+            None,
+            convert_xml_items("<item><content>placeholder</content></item>")
+        );
+        assert_eq!(None, convert_xml_items("<item>"));
+        // A real checklist is never rewritten by the XML pass.
+        let ok = "- [x] A\n- [ ] B";
+        assert_eq!(ok, sanitize_todo_markdown(ok));
+        // And an XML fragment carrying no task must not heal into one either.
+        assert_eq!(None, heal_content("今天讨论了 <item> 标签的用法"));
+    }
+
+    /// A model that drops one `</item>` used to lose **every later row**: the
+    /// first block ran to the next closer, so the rows in between vanished and
+    /// the survivor stole the last row's state. The block must end at the next
+    /// row instead.
+    #[test]
+    fn a_missing_closing_tag_does_not_swallow_later_rows() {
+        let dirty = "<item><content>A</content><item><content>B</content><status>done</status></item>";
+        let out = sanitize_todo_markdown(dirty);
+        assert_eq!("- [ ] A\n- [x] B", out, "{out}");
+        assert_eq!(2, count_checkbox_lines(&out), "later rows must survive");
+
+        // The same shape with three rows: one closer missing must cost exactly
+        // one row's *closer*, never a task.
+        let dirty3 = "<item><content>A</content>\
+                      <item><content>B</content><status>in_progress</status></item>\
+                      <item><content>C</content><status>done</status></item>";
+        let out = sanitize_todo_markdown(dirty3);
+        assert_eq!("- [ ] A\n- [/] B\n- [x] C", out, "{out}");
+
+        // Task text that merely *mentions* the tag has no closed pair before it
+        // and must not be split there — the split is only taken when the block
+        // already carries a complete text tag.
+        let mentions = "<item><content>修复 <item> 标签解析</content><status>done</status></item>";
+        assert_eq!("- [x] 修复 <item> 标签解析", sanitize_todo_markdown(mentions));
+    }
+
+    /// A stream cut inside a closing tag used to leak the fragment into the task
+    /// text (`- [ ] 任务B</cont`) and write it to disk.
+    #[test]
+    fn a_truncated_closing_tag_never_leaks_into_task_text() {
+        let dirty = "<item><content>任务A</content><status>done</status></item>\
+                     <item><content>任务B</cont";
+        let out = sanitize_todo_markdown(dirty);
+        assert_eq!("- [x] 任务A\n- [ ] 任务B", out, "{out}");
+        assert!(!out.contains("</cont"), "tag fragment leaked: {out}");
+
+        // A real `<…>` that does close is content and must survive untouched.
+        let keeps = "<item><content>修复 <content> 嵌套</content><status>done</status></item>";
+        assert_eq!("- [x] 修复 <content> 嵌套", sanitize_todo_markdown(keeps));
+    }
+
+    /// Markdown the model wrote *around* the rows is real content: adopting the
+    /// XML candidate must not drop a finished task that sat next to it.
+    #[test]
+    fn markdown_around_xml_rows_is_kept() {
+        let dirty = "- [x] 真任务\n<item><content>XML任务</content><status>done</status></item>";
+        let out = sanitize_todo_markdown(dirty);
+        assert_eq!("- [x] 真任务\n- [x] XML任务", out, "{out}");
+        assert_eq!(2, count_checkbox_lines(&out));
+
+        // Prose around the rows is still never promoted into a task.
+        let prose = "这是说明文字\n<item><content>A</content></item>";
+        let out = sanitize_todo_markdown(prose);
+        assert_eq!("- [ ] A", out, "{out}");
+    }
+
+    /// A stored XML envelope heals on read, so the panel repairs an old session
+    /// the moment the user opens it.
+    #[test]
+    fn heal_repairs_a_stored_xml_envelope() {
+        let dirty = "<item><content>读取源码</content><status>done</status></item>\
+                     <item><content>补测试</content><status>pending</status></item>";
+        let healed = heal_content(dirty).expect("XML envelope must heal");
+        assert_eq!("- [x] 读取源码\n- [ ] 补测试", healed, "{healed}");
+        assert_eq!(2, count_checkbox_lines(&healed));
+    }
+
+    /// The format contract now names the XML shape at every channel the model
+    /// reads — the parameter description, the string branch's own schema field,
+    /// the planning guide and the format warning. Asserted by content because a
+    /// rewrite that silently drops one of them restores the drift while keeping
+    /// plausible prose.
+    #[test]
+    fn format_contract_forbids_xml_everywhere() {
+        assert!(PARAM_TODOS_DESC.contains("<item>"), "{PARAM_TODOS_DESC}");
+        assert!(
+            PARAM_TODOS_STRING_DESC.contains("<item>") && PARAM_TODOS_STRING_DESC.contains("[x]"),
+            "{PARAM_TODOS_STRING_DESC}"
+        );
+        assert!(PLANNING_GUIDE.contains("XML"), "{PLANNING_GUIDE}");
+        assert!(FORMAT_WARN.contains("<item>"), "{FORMAT_WARN}");
+        // The warning itself must still never read as a task row.
+        for line in FORMAT_WARN.split('\n') {
+            assert_eq!(0, count_checkbox_lines(line), "warning read as a task: {line}");
+        }
     }
 
     // ── read-side self-healing ────────────────────────────────────────────
@@ -1244,6 +1772,16 @@ mod tests {
             // garbage that must not become tasks
             r#"["junk", "more junk"]"#,
             "[1,2,3]",
+            // XML item fragments — the real files on disk (work-mxwws52v etc.)
+            "<item><content>定位根因</content><status>done</status></item><item><content>修复档位表</content><status>in_progress</status></item>",
+            // … truncated mid-item, which is what two of the real files look like
+            "<item><content>评审移动端输入框/底栏/图标改动，定位缺陷",
+            // … with a group heading and an entity-escaped text
+            "<item><content>A &amp; B</content><header>组</header><status>pending</status></item>",
+            // a wrapper element must not be mistaken for a row
+            "<items><item><content>A</content><status>done</status></item></items>",
+            // prose that merely mentions the tag must not become a task
+            "今天讨论了 <item> 标签的用法",
         ]
     }
 

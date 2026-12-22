@@ -207,8 +207,15 @@ pub(crate) fn query_root_of(query: &str) -> Option<String> {
 fn same_root_path(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         let n = gourd_work_core::projects::normalize_path(std::path::Path::new(s));
-        let n = n.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
-        if cfg!(windows) { n.to_lowercase() } else { n }
+        let n = n
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_string();
+        if cfg!(windows) {
+            n.to_lowercase()
+        } else {
+            n
+        }
     };
     norm(a) == norm(b)
 }
@@ -279,7 +286,13 @@ pub(crate) struct ResEnvelope {
 
 impl ResEnvelope {
     pub fn new(req_id: impl Into<String>, status: u16, body: impl Into<String>) -> Self {
-        Self { kind: "res".into(), req_id: req_id.into(), status, body: body.into(), body_gz: None }
+        Self {
+            kind: "res".into(),
+            req_id: req_id.into(),
+            status,
+            body: body.into(),
+            body_gz: None,
+        }
     }
 }
 
@@ -319,7 +332,11 @@ pub(crate) fn maybe_compress_body_blocking(res: ResEnvelope, accept_gz: bool) ->
         return res;
     }
     match gzip_base64(&res.body) {
-        Some(b64) => ResEnvelope { body: String::new(), body_gz: Some(b64), ..res },
+        Some(b64) => ResEnvelope {
+            body: String::new(),
+            body_gz: Some(b64),
+            ..res
+        },
         None => res,
     }
 }
@@ -334,7 +351,11 @@ pub(crate) async fn maybe_compress_body(res: ResEnvelope, accept_gz: bool) -> Re
     }
     let body = res.body.clone();
     match tokio::task::spawn_blocking(move || gzip_base64(&body)).await {
-        Ok(Some(b64)) => ResEnvelope { body: String::new(), body_gz: Some(b64), ..res },
+        Ok(Some(b64)) => ResEnvelope {
+            body: String::new(),
+            body_gz: Some(b64),
+            ..res
+        },
         // Ok(None) = 压不动/没变小；Err = blocking 任务没跑成。两者都是「按 v1 原样回」。
         _ => res,
     }
@@ -412,7 +433,10 @@ pub(crate) fn is_session_list_hint(payload: &serde_json::Value) -> bool {
 /// 任务收尾通知帧复用同一信封：带 sessionId 但同样按 `type` 分发——移动端不
 /// 订阅该会话也要能收到，这正是它与 `done` 的区别。
 pub(crate) fn list_hint_envelope(payload: &serde_json::Value) -> serde_json::Value {
-    let sid = payload.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+    let sid = payload
+        .get("sessionId")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
     frame_envelope(sid, payload.clone())
 }
 
@@ -558,7 +582,9 @@ pub(crate) fn load_or_create_identity_at(path: &std::path::Path) -> DeviceIdenti
         .chars()
         .take(8)
         .collect();
-    let id = DeviceIdentity { device_id: format!("dev-{}", uuid8) };
+    let id = DeviceIdentity {
+        device_id: format!("dev-{}", uuid8),
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -571,9 +597,7 @@ pub(crate) fn load_or_create_identity_at(path: &std::path::Path) -> DeviceIdenti
 }
 
 fn load_or_create_identity() -> DeviceIdentity {
-    load_or_create_identity_at(
-        &gourd_work_core::config::Settings::gwork_home().join("device.json"),
-    )
+    load_or_create_identity_at(&gourd_work_core::config::Settings::gwork_home().join("device.json"))
 }
 
 /// 主机名：env COMPUTERNAME（Windows）/ HOSTNAME（Unix）+ fallback。
@@ -820,7 +844,12 @@ pub(crate) struct PeerSinks {
 /// （只摘自己，不会误伤其它 sink）。
 pub(crate) struct Sink {
     id: u64,
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    tx: SinkSender,
+}
+
+enum SinkSender {
+    Unbounded(tokio::sync::mpsc::UnboundedSender<String>),
+    Bounded(tokio::sync::mpsc::Sender<String>),
 }
 
 /// `PeerSinks::add` 返回的句柄；Drop 时不自动摘除（摘除是显式的，见 `remove`），
@@ -839,7 +868,24 @@ impl PeerSinks {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut g) = self.inner.lock() {
-            g.push(Sink { id, tx });
+            g.push(Sink {
+                id,
+                tx: SinkSender::Unbounded(tx),
+            });
+        }
+        SinkId(id)
+    }
+
+    /// 注册一条有界通道；RTC peers 必须使用它防止扇出队列无界增长。
+    pub(crate) fn add_bounded(&self, tx: tokio::sync::mpsc::Sender<String>) -> SinkId {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.push(Sink {
+                id,
+                tx: SinkSender::Bounded(tx),
+            });
         }
         SinkId(id)
     }
@@ -861,11 +907,23 @@ impl PeerSinks {
     ///
     /// 返回 `false` 表示**已无任何存活通道**（调用方应结束自己的循环）。
     /// 单条 sink 写失败只剔除它自己，不影响其余通道。
+    ///
+    /// 【有界通道满 ≠ 通道已死】`Bounded` 只在 `Closed` 时才剔除：队列满时丢这一帧
+    /// 而已。旧实现用 `try_send(...).is_ok()` 做 retain，一次 `Full` 就把 sink 永久
+    /// 摘掉，而 P2P peer 的 sink 由 `run_peer` 注册后**永不重新注册**（SinkGuard 只
+    /// 负责 remove），于是 gate 帧/列表提示只要突发两帧，该手机在这条 DataChannel 上
+    /// 就永久收不到任何流帧，且完全静默。
     pub(crate) fn send_all(&self, text: &str) -> bool {
         let Ok(mut g) = self.inner.lock() else {
             return false;
         };
-        g.retain(|s| s.tx.send(text.to_string()).is_ok());
+        g.retain(|s| match &s.tx {
+            SinkSender::Unbounded(tx) => tx.send(text.to_string()).is_ok(),
+            SinkSender::Bounded(tx) => !matches!(
+                tx.try_send(text.to_string()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+            ),
+        });
         !g.is_empty()
     }
 }
@@ -880,7 +938,9 @@ pub(crate) struct GateSubs {
 
 impl GateSubs {
     fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     /// 确保 sessionId 的 gate 订阅存在（幂等：已有活跃订阅则不动）。
@@ -903,7 +963,10 @@ impl GateSubs {
         }
         let url = format!(
             "{}/web/gate?sessionId={}",
-            kernel_origin.trim_end_matches('/').replace("http://", "ws://").replace("https://", "wss://"),
+            kernel_origin
+                .trim_end_matches('/')
+                .replace("http://", "ws://")
+                .replace("https://", "wss://"),
             percent_encode(session_id)
         );
         let sid = session_id.to_string();
@@ -967,7 +1030,8 @@ async fn gate_subscription(
                     let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(h)
                         .map_err(|e| anyhow::anyhow!("gate auth header: {}", e))?;
                     req.headers_mut().insert("Authorization", value);
-                    let (stream, _resp) = tokio_tungstenite::connect_async(req).await
+                    let (stream, _resp) = tokio_tungstenite::connect_async(req)
+                        .await
                         .map_err(|e| anyhow::anyhow!("gate connect: {}", e))?;
                     let (sink, source) = stream.split();
                     Ok(WsPair {
@@ -1053,11 +1117,12 @@ async fn gate_subscription(
 
 // 复用 core transport 的 tungstenite 适配（带自定义握手头时 core 的
 // TungsteniteWs::connect 不收 headers，这里薄包一层同构实现）。
-type CoreStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type CoreStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-struct CoreSink(futures_util::stream::SplitSink<CoreStream, tokio_tungstenite::tungstenite::Message>);
+struct CoreSink(
+    futures_util::stream::SplitSink<CoreStream, tokio_tungstenite::tungstenite::Message>,
+);
 
 #[async_trait::async_trait]
 impl gourd_work_core::link_ws::WsSink for CoreSink {
@@ -1106,7 +1171,10 @@ async fn list_hint_subscription(
 ) {
     let url = format!(
         "{}/web/gate",
-        kernel_origin.trim_end_matches('/').replace("http://", "ws://").replace("https://", "wss://"),
+        kernel_origin
+            .trim_end_matches('/')
+            .replace("http://", "ws://")
+            .replace("https://", "wss://"),
     );
     let auth_header = basic_auth_header(auth);
     loop {
@@ -1124,7 +1192,8 @@ async fn list_hint_subscription(
                     let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(h)
                         .map_err(|e| anyhow::anyhow!("gate auth header: {}", e))?;
                     req.headers_mut().insert("Authorization", value);
-                    let (stream, _resp) = tokio_tungstenite::connect_async(req).await
+                    let (stream, _resp) = tokio_tungstenite::connect_async(req)
+                        .await
                         .map_err(|e| anyhow::anyhow!("gate connect: {}", e))?;
                     let (sink, source) = stream.split();
                     Ok(WsPair {
@@ -1194,6 +1263,7 @@ enum LinkError {
 ///
 /// 安全红线：`forward_to_kernel` 内部强制 `ALLOWED_PATHS` / `ROOT_SCOPED_PATHS`
 /// / `root_scope_allowed`，任何传输来的 req 都走**完全相同**的校验函数。
+#[derive(Clone)]
 pub(crate) struct PeerSession {
     client: reqwest::Client,
     kernel_origin: String,
@@ -1201,6 +1271,9 @@ pub(crate) struct PeerSession {
     subs: Arc<Mutex<GateSubs>>,
     sinks: PeerSinks,
     cancel: CancellationToken,
+    /// Bound concurrent forwarded reqs; essential when a DataChannel maps its
+    /// replies through the legacy unbounded `reply` trait.
+    inflight: Arc<tokio::sync::Semaphore>,
 }
 
 impl PeerSession {
@@ -1218,15 +1291,12 @@ impl PeerSession {
             subs: Arc::new(Mutex::new(GateSubs::new())),
             sinks,
             cancel: cancel.clone(),
+            inflight: Arc::new(tokio::sync::Semaphore::new(64)),
         }
     }
 
     /// 处理一条入站业务信封。`reply` 是**本条传输**的发送端（res 只回给它）。
-    pub(crate) fn dispatch(
-        &self,
-        text: &str,
-        reply: &tokio::sync::mpsc::UnboundedSender<String>,
-    ) {
+    pub(crate) fn dispatch(&self, text: &str, reply: &tokio::sync::mpsc::UnboundedSender<String>) {
         match parse_incoming(text) {
             Incoming::Ping => {
                 let _ = reply.send(r#"{"type":"pong"}"#.to_string());
@@ -1242,15 +1312,18 @@ impl PeerSession {
                 let sinks = self.sinks.clone();
                 let subs = self.subs.clone();
                 let cancel2 = self.cancel.clone();
+                let inflight = self.inflight.clone();
                 tokio::spawn(async move {
+                    let Ok(_permit) = inflight.acquire_owned().await else {
+                        return;
+                    };
                     let is_input = req.path == "/web/chat/input";
                     // 请求自带 sessionId（续聊 POST body / 会话级
                     // GET query）：先确保订阅，内核开始跑时帧才
                     // 不会漏（§2.3）。GET replay 也 ensure——移动端
                     // 打开他端运行中的会话全靠这条路径建 gate 订阅
                     // （ensure 幂等，重复 GET 不会叠连接）。
-                    let sid = session_from_req_body(&req)
-                        .or_else(|| query_session_of(&req.query));
+                    let sid = session_from_req_body(&req).or_else(|| query_session_of(&req.query));
                     if let Some(sid) = sid {
                         if let Ok(mut g) = subs.lock() {
                             g.ensure(&sid, &origin, &kauth, &sinks, &cancel2);
@@ -1303,7 +1376,10 @@ async fn serve_connection(
     sinks: &PeerSinks,
     cancel: &CancellationToken,
 ) -> Result<(), LinkError> {
-    let WsPair { mut sink, mut source } = pair;
+    let WsPair {
+        mut sink,
+        mut source,
+    } = pair;
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let writer_cancel = cancel.clone();
     let writer = tokio::spawn(async move {
@@ -1325,7 +1401,16 @@ async fn serve_connection(
 
     // 本条后台连接在扇出表里注册为一个 sink：gate 帧与列表提示经它下发。
     let relay_sink = sinks.add(out_tx.clone());
-    let session = Arc::new(PeerSession::new(kernel_origin, kernel_auth, client, sinks.clone(), cancel));
+    let session = Arc::new(PeerSession::new(
+        kernel_origin,
+        kernel_auth,
+        client,
+        sinks.clone(),
+        cancel,
+    ));
+    let p2p = crate::p2p::P2pHub::new((*session).clone(), sinks.clone(), cancel.clone());
+    // Drop runs on normal return and task abort: an RTC child must never outlive WSS auth.
+    let _p2p_lifecycle = p2p.lifecycle_guard();
     // §3.5：会话无关通道——列表变更提示（新建/改名/删除/项目注册表）下发移动端，
     // 手机侧栏据此重拉。随本条后台连接存活，断开由 cancel 收尾。
     let hint_cancel = cancel.clone();
@@ -1354,8 +1439,32 @@ async fn serve_connection(
                 match msg {
                     Some(Ok(WsMsg::Text(text))) => {
                         last_frame = tokio::time::Instant::now();
-                        // 入站业务信封交给传输无关的 PeerSession 处理。
-                        session.dispatch(&text, &out_tx);
+                        // 后台下发移动端 ICE 参数（后台来源是 admin，不采纳手机自带的 STUN 地址）。
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if v.get("type").and_then(|x| x.as_str()) == Some("ready") {
+                                if let Some(mut config) = v.get("rtc").cloned().and_then(|v| serde_json::from_value::<crate::p2p::IceConfig>(v).ok()) {
+                                    config.received_at_unix = unix_now();
+                                    p2p.update_config(config);
+                                }
+                            } else if v.get("type").and_then(|x| x.as_str()) == Some("rtc_config") {
+                                let config_value = v.get("config").cloned().unwrap_or_else(|| serde_json::json!({
+                                    "enabled": v.get("enabled").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                                    "iceServers": v.get("iceServers").cloned().unwrap_or(serde_json::Value::Array(vec![])),
+                                    "expiresAt": v.get("expiresAt").cloned().unwrap_or(serde_json::Value::from(0)),
+                                }));
+                                if let Ok(mut config) = serde_json::from_value::<crate::p2p::IceConfig>(config_value) {
+                                    config.received_at_unix = unix_now();
+                                    p2p.update_config(config);
+                                }
+                            } else if v.get("type").and_then(|x| x.as_str()) == Some("rtc") {
+                                p2p.dispatch(&text, &out_tx);
+                            } else {
+                                // 入站业务信封交给传输无关的 PeerSession 处理。
+                                session.dispatch(&text, &out_tx);
+                            }
+                        } else {
+                            session.dispatch(&text, &out_tx);
+                        }
                     }
                     Some(Ok(WsMsg::Close)) | None => {
                         break Err(LinkError::Transient("backend closed connection".into()));
@@ -1368,6 +1477,7 @@ async fn serve_connection(
     };
     // 连接结束：整表 abort（重连后移动端靠 replay 补帧，§2.3），并摘掉本连接的 sink。
     hint_task.abort();
+    p2p.close_all();
     session.shutdown();
     sinks.remove(relay_sink);
     writer.abort();
@@ -1434,8 +1544,7 @@ async fn link_loop(
             .try_state::<crate::AppState>()
             .map(|st| {
                 (
-                    st.kernel_ready
-                        .load(std::sync::atomic::Ordering::SeqCst),
+                    st.kernel_ready.load(std::sync::atomic::Ordering::SeqCst),
                     st.kernel_error.lock().map(|e| e.is_some()).unwrap_or(false),
                 )
             })
@@ -1511,15 +1620,8 @@ async fn link_loop(
                 consecutive_failures = 0;
                 info!(base = %auth.host(), "device link connected");
                 let kernel_auth = kernel_basic_auth();
-                match serve_connection(
-                    pair,
-                    &kernel_origin,
-                    &kernel_auth,
-                    &client,
-                    &sinks,
-                    &cancel,
-                )
-                .await
+                match serve_connection(pair, &kernel_origin, &kernel_auth, &client, &sinks, &cancel)
+                    .await
                 {
                     Ok(()) => return, // cancel
                     Err(LinkError::Terminal(e)) => {
@@ -1584,7 +1686,10 @@ async fn link_loop(
 /// 之类裸数字误判；宁可漏判成 Transient（退避后仍会带新 token 重连）。
 fn classify_ws_error(e: &anyhow::Error) -> LinkError {
     let s = e.to_string();
-    if s.contains("HTTP error: 401") || s.contains("status code 401") || s.contains("401 Unauthorized") {
+    if s.contains("HTTP error: 401")
+        || s.contains("status code 401")
+        || s.contains("401 Unauthorized")
+    {
         LinkError::Unauthorized
     } else {
         LinkError::Transient(s)
@@ -1649,7 +1754,9 @@ fn open_auth_url_on_desktop(path: &str, res_status: u16, res_body: &str) {
     if path != "/web/settings/mcp/auth/start" || res_status != 200 {
         return;
     }
-    let Some(raw) = oauth_url_from_res(res_body) else { return };
+    let Some(raw) = oauth_url_from_res(res_body) else {
+        return;
+    };
     let Some(app) = DESKTOP_APP.get() else {
         warn!("auth/start from mobile but no desktop app handle; cannot open browser");
         return;
@@ -1657,7 +1764,10 @@ fn open_auth_url_on_desktop(path: &str, res_status: u16, res_body: &str) {
     // 日志绝不打印完整授权链接（可能带 state / PKCE，且是第三方 URL）：只打 host。
     match tauri::Url::parse(&raw) {
         Ok(u) => {
-            info!(host = u.host_str().unwrap_or_default(), "opening connector auth page in system browser");
+            info!(
+                host = u.host_str().unwrap_or_default(),
+                "opening connector auth page in system browser"
+            );
             crate::external_link::open_external(app, &u);
         }
         Err(e) => warn!(error = %e, "authorizationUrl parse failed"),
@@ -1682,7 +1792,9 @@ pub fn start(app: &tauri::AppHandle) {
         return; // 未登录不启动
     }
     let _ = DESKTOP_APP.set(app.clone());
-    let Ok(mut slot) = link_slot().lock() else { return };
+    let Ok(mut slot) = link_slot().lock() else {
+        return;
+    };
     if let Some(h) = slot.as_ref() {
         if h.alive.load(std::sync::atomic::Ordering::SeqCst) {
             return; // 已在跑
@@ -1697,12 +1809,18 @@ pub fn start(app: &tauri::AppHandle) {
         link_loop(app2, auth, cancel2).await;
         alive2.store(false, std::sync::atomic::Ordering::SeqCst);
     });
-    *slot = Some(LinkHandle { cancel, task, alive });
+    *slot = Some(LinkHandle {
+        cancel,
+        task,
+        alive,
+    });
 }
 
 /// 停止并清理（登出/会话终结/进程退出）。幂等。
 pub fn stop() {
-    let Ok(mut slot) = link_slot().lock() else { return };
+    let Ok(mut slot) = link_slot().lock() else {
+        return;
+    };
     if let Some(h) = slot.take() {
         h.cancel.cancel();
         h.task.abort();
@@ -1710,6 +1828,13 @@ pub fn stop() {
 }
 
 /// 当前是否有一条活跃的中转任务（不保证此刻 WS 已连上，v1 展示口径）。
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn is_running() -> bool {
     link_slot()
         .lock()
@@ -1777,24 +1902,43 @@ mod tests {
 
     #[test]
     fn ping_pong_and_unknown_types_are_classified() {
-        assert!(matches!(parse_incoming(r#"{"type":"ping"}"#), Incoming::Ping));
-        assert!(matches!(parse_incoming(r#"{"type":"pong"}"#), Incoming::Pong));
-        assert!(matches!(parse_incoming(r#"{"type":"device_offline"}"#), Incoming::Other));
+        assert!(matches!(
+            parse_incoming(r#"{"type":"ping"}"#),
+            Incoming::Ping
+        ));
+        assert!(matches!(
+            parse_incoming(r#"{"type":"pong"}"#),
+            Incoming::Pong
+        ));
+        assert!(matches!(
+            parse_incoming(r#"{"type":"device_offline"}"#),
+            Incoming::Other
+        ));
         assert!(matches!(parse_incoming("not json"), Incoming::Other));
-        assert!(matches!(parse_incoming(r#"{"type":"req"}"#), Incoming::Other));
+        assert!(matches!(
+            parse_incoming(r#"{"type":"req"}"#),
+            Incoming::Other
+        ));
     }
 
     #[test]
     fn res_envelope_matches_protocol_wire_names() {
         let res = kernel_unreachable_res("r-9");
-        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&res).unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&res).unwrap()).unwrap();
         assert_eq!(v["type"], "res");
         assert_eq!(v["reqId"], "r-9");
         assert_eq!(v["status"], 502);
-        assert_eq!(v["body"], r#"{"code":502,"description":"kernel unreachable"}"#);
+        assert_eq!(
+            v["body"],
+            r#"{"code":502,"description":"kernel unreachable"}"#
+        );
         // 未压缩时线上形态必须与 v1 逐字节相同：多出 bodyGz 字段会让后台的
         // 「纯字节转发」前提失效，也会让任何按固定字段集校验的旧端误判。
-        assert!(v.get("bodyGz").is_none(), "uncompressed res must not carry bodyGz");
+        assert!(
+            v.get("bodyGz").is_none(),
+            "uncompressed res must not carry bodyGz"
+        );
     }
 
     // ── v1.4：res body 压缩（§2.2）──
@@ -1804,7 +1948,9 @@ mod tests {
         use base64::Engine as _;
         use flate2::read::GzDecoder;
         use std::io::Read;
-        let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
         let mut out = String::new();
         GzDecoder::new(&raw[..]).read_to_string(&mut out).unwrap();
         out
@@ -1820,26 +1966,42 @@ mod tests {
                 })
             })
             .collect();
-        serde_json::json!({ "code": 200, "data": { "events": events, "running": false } }).to_string()
+        serde_json::json!({ "code": 200, "data": { "events": events, "running": false } })
+            .to_string()
     }
 
     #[test]
     fn large_body_is_gzipped_only_when_the_requester_declares_support() {
         let body = big_json_body();
-        assert!(body.len() > GZ_MIN_BODY_BYTES, "fixture must exceed the threshold");
+        assert!(
+            body.len() > GZ_MIN_BODY_BYTES,
+            "fixture must exceed the threshold"
+        );
 
         // 1) 声明支持 → 压缩：body 置空、bodyGz 可还原出逐字节相同的原文。
         let res = maybe_compress_body_blocking(ResEnvelope::new("r-1", 200, body.clone()), true);
-        let gz = res.body_gz.clone().expect("declared acceptGz must produce bodyGz");
-        assert!(res.body.is_empty(), "compressed res must blank the plain body");
+        let gz = res
+            .body_gz
+            .clone()
+            .expect("declared acceptGz must produce bodyGz");
+        assert!(
+            res.body.is_empty(),
+            "compressed res must blank the plain body"
+        );
         assert_eq!(gunzip_body_gz(&gz), body);
         // 确实省了字节（否则没有切压缩形态的意义）。
-        assert!(gz.len() * 4 < body.len() * 3, "compressed form must be smaller");
+        assert!(
+            gz.len() * 4 < body.len() * 3,
+            "compressed form must be smaller"
+        );
 
         // 2) 未声明（旧手机）→ 逐字节不变，bodyGz 不存在。
         let plain = maybe_compress_body_blocking(ResEnvelope::new("r-1", 200, body.clone()), false);
         assert_eq!(plain.body, body);
-        assert!(plain.body_gz.is_none(), "undeclared clients must never receive bodyGz");
+        assert!(
+            plain.body_gz.is_none(),
+            "undeclared clients must never receive bodyGz"
+        );
     }
 
     /// async 入口必须与同步入口产出**逐字节相同**的结果：它只是把同一段 CPU 活
@@ -1849,7 +2011,10 @@ mod tests {
         let body = big_json_body();
         let sync = maybe_compress_body_blocking(ResEnvelope::new("r-7", 200, body.clone()), true);
         let asyn = maybe_compress_body(ResEnvelope::new("r-7", 200, body.clone()), true).await;
-        assert_eq!(sync.body_gz, asyn.body_gz, "spawn_blocking path must not change the payload");
+        assert_eq!(
+            sync.body_gz, asyn.body_gz,
+            "spawn_blocking path must not change the payload"
+        );
         assert_eq!(asyn.body, "", "compressed res must blank the plain body");
         assert_eq!(asyn.req_id, "r-7", "reqId must survive the blocking hop");
         assert_eq!(asyn.status, 200, "status must survive the blocking hop");
@@ -1859,7 +2024,8 @@ mod tests {
         assert_eq!(plain.body, body);
         assert!(plain.body_gz.is_none());
         let small = r#"{"code":200,"data":{"sessionId":"work-1"}}"#.to_string();
-        let small_res = maybe_compress_body(ResEnvelope::new("r-9", 200, small.clone()), true).await;
+        let small_res =
+            maybe_compress_body(ResEnvelope::new("r-9", 200, small.clone()), true).await;
         assert_eq!(small_res.body, small);
         assert!(small_res.body_gz.is_none());
     }
@@ -1873,14 +2039,18 @@ mod tests {
         assert!(res.body_gz.is_none());
 
         // 不可压内容（高熵字节）：压完反而变大，同样退回明文。
-        let noise: String = (0..8000u32).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let noise: String = (0..8000u32)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
         let res2 = maybe_compress_body_blocking(ResEnvelope::new("r-3", 200, noise.clone()), true);
         assert!(res2.body_gz.is_none() || gunzip_body_gz(res2.body_gz.as_ref().unwrap()) == noise);
     }
 
     #[test]
     fn req_envelope_reads_accept_gz_and_defaults_to_false() {
-        match parse_incoming(r#"{"type":"req","reqId":"r-1","path":"/web/chat/replay","acceptGz":true}"#) {
+        match parse_incoming(
+            r#"{"type":"req","reqId":"r-1","path":"/web/chat/replay","acceptGz":true}"#,
+        ) {
             Incoming::Req(r) => assert!(r.accept_gz, "acceptGz:true must be parsed"),
             other => panic!("expected req, got {:?}", other),
         }
@@ -1893,7 +2063,8 @@ mod tests {
 
     #[test]
     fn frame_envelope_wraps_payload_verbatim() {
-        let payload = serde_json::json!({"type":"text","sessionId":"work-1","eventSeq":3,"text":"hi"});
+        let payload =
+            serde_json::json!({"type":"text","sessionId":"work-1","eventSeq":3,"text":"hi"});
         let env = frame_envelope("work-1", payload.clone());
         assert_eq!(env["type"], "frame");
         assert_eq!(env["sessionId"], "work-1");
@@ -1909,13 +2080,20 @@ mod tests {
     #[test]
     fn list_hint_filter_and_envelope() {
         let created = serde_json::json!({"type":"session_list_changed","reason":"created","sessionId":"work-1","createdAt":1});
-        let project = serde_json::json!({"type":"session_list_changed","reason":"project","createdAt":2});
+        let project =
+            serde_json::json!({"type":"session_list_changed","reason":"project","createdAt":2});
         let filer = serde_json::json!({"type":"filer_change","path":"src/a.rs","createdAt":3});
         let finished = serde_json::json!({"type":"session_task_finished","sessionId":"work-1","runId":"run-1","status":"completed","title":"t","preview":"p","createdAt":4});
         assert!(is_session_list_hint(&created));
         assert!(is_session_list_hint(&project));
-        assert!(is_session_list_hint(&finished), "task_finished must reach mobile even without a session subscription");
-        assert!(!is_session_list_hint(&filer), "filer_change must not reach mobile");
+        assert!(
+            is_session_list_hint(&finished),
+            "task_finished must reach mobile even without a session subscription"
+        );
+        assert!(
+            !is_session_list_hint(&filer),
+            "filer_change must not reach mobile"
+        );
         // 信封沿用 frame 形态；项目变更无归属会话 → sessionId 为空串而不是 null
         // （移动端 handleEnvelope 对 sessionId 走 fieldString）。
         let env = list_hint_envelope(&created);
@@ -1990,7 +2168,10 @@ mod tests {
             .expect("channel closed");
         let v: serde_json::Value = serde_json::from_str(&first).unwrap();
         assert_eq!(v["type"], "frame");
-        assert_eq!(v["payload"]["type"], "session_list_changed", "filer_change must be filtered out");
+        assert_eq!(
+            v["payload"]["type"], "session_list_changed",
+            "filer_change must be filtered out"
+        );
         assert_eq!(v["sessionId"], "work-9f");
         // 任务收尾通知紧随其后到达，且 status/title 原样可读。
         let second = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
@@ -2004,7 +2185,11 @@ mod tests {
         assert_eq!(v2["payload"]["status"], "hitl");
         assert_eq!(v2["payload"]["title"], "修复登录");
         // 之后不再有帧：filer_change 已被吃掉，不是排在后面。
-        assert!(tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), out_rx.recv())
+                .await
+                .is_err()
+        );
         cancel.cancel();
         let _ = sub.await;
         server.abort();
@@ -2016,8 +2201,14 @@ mod tests {
             input_session_from_res(r#"{"code":200,"data":{"sessionId":"work-ab12cd34"}}"#),
             Some("work-ab12cd34".into())
         );
-        assert_eq!(input_session_from_res(r#"{"code":200,"data":"busy"}"#), None);
-        assert_eq!(input_session_from_res(r#"{"code":500,"description":"x"}"#), None);
+        assert_eq!(
+            input_session_from_res(r#"{"code":200,"data":"busy"}"#),
+            None
+        );
+        assert_eq!(
+            input_session_from_res(r#"{"code":500,"description":"x"}"#),
+            None
+        );
         assert_eq!(input_session_from_res("not json"), None);
         // 非法 sessionId 不订阅（防路径注入）。
         assert_eq!(
@@ -2053,9 +2244,15 @@ mod tests {
             query_session_of("rounds=10&sessionId=work-mid&beforeSeq=99"),
             Some("work-mid".into())
         );
-        assert_eq!(query_session_of("root=x&sessionId=work-tail"), Some("work-tail".into()));
+        assert_eq!(
+            query_session_of("root=x&sessionId=work-tail"),
+            Some("work-tail".into())
+        );
         // 首个 sessionId 非法即拒绝，绝不回退扫描后续重复键（防「合法键掩护注入键」）。
-        assert_eq!(query_session_of("sessionId=..%2Fevil&sessionId=work-ok"), None);
+        assert_eq!(
+            query_session_of("sessionId=..%2Fevil&sessionId=work-ok"),
+            None
+        );
         // 反斜杠 / 控制字符 / 空白（percent 编码后）同样拒绝。
         assert_eq!(query_session_of("sessionId=work%5C1"), None);
         assert_eq!(query_session_of("sessionId=work%0A1"), None);
@@ -2074,8 +2271,11 @@ mod tests {
     #[test]
     fn session_from_req_body_json_and_form() {
         let mut req = ReqEnvelope {
-            req_id: "r".into(), method: "POST".into(), path: "/web/chat/input".into(),
-            query: String::new(), cwd: String::new(),
+            req_id: "r".into(),
+            method: "POST".into(),
+            path: "/web/chat/input".into(),
+            query: String::new(),
+            cwd: String::new(),
             body: r#"{"sessionId":"work-1","input":"hi"}"#.into(),
             content_type: "application/json".into(),
             accept_gz: false,
@@ -2092,8 +2292,14 @@ mod tests {
 
     #[test]
     fn percent_encode_utf8_and_roundtrip() {
-        assert_eq!(percent_encode("C:\\proj a\\中文"), "C%3A%5Cproj%20a%5C%E4%B8%AD%E6%96%87");
-        assert_eq!(percent_decode(&percent_encode("C:\\proj a\\中文")), "C:\\proj a\\中文");
+        assert_eq!(
+            percent_encode("C:\\proj a\\中文"),
+            "C%3A%5Cproj%20a%5C%E4%B8%AD%E6%96%87"
+        );
+        assert_eq!(
+            percent_decode(&percent_encode("C:\\proj a\\中文")),
+            "C:\\proj a\\中文"
+        );
         assert_eq!(percent_encode("a-b_c.d~e"), "a-b_c.d~e");
         // 非法转义原样透传（与内核 percent_decode 同口径）。
         assert_eq!(percent_decode("%zz"), "%zz");
@@ -2124,7 +2330,10 @@ mod tests {
         assert_eq!(a.device_id.len(), 4 + 8);
         assert!(path.exists());
         let b = load_or_create_identity_at(&path);
-        assert_eq!(a.device_id, b.device_id, "second load must reuse the persisted id");
+        assert_eq!(
+            a.device_id, b.device_id,
+            "second load must reuse the persisted id"
+        );
         // 损坏文件 → 重新生成并落盘，不 panic。
         std::fs::write(&path, "{corrupt").unwrap();
         let c = load_or_create_identity_at(&path);
@@ -2144,8 +2353,18 @@ mod tests {
     // ── URL 构造 ──
 
     fn link_url_maps_scheme_and_encodes_query() {
-        let id = DeviceIdentity { device_id: "dev-ab12cd34".into() };
-        let u = link_url("https://www.gourdwork.com", "jwt.tok+en/x", &id, "MY PC", "windows", "0.3.0").unwrap();
+        let id = DeviceIdentity {
+            device_id: "dev-ab12cd34".into(),
+        };
+        let u = link_url(
+            "https://www.gourdwork.com",
+            "jwt.tok+en/x",
+            &id,
+            "MY PC",
+            "windows",
+            "0.3.0",
+        )
+        .unwrap();
         assert!(u.starts_with("wss://www.gourdwork.com/api/gwork/device/link?"));
         assert!(u.contains("token=jwt.tok%2Ben%2Fx"));
         assert!(u.contains("deviceId=dev-ab12cd34"));
@@ -2163,7 +2382,9 @@ mod tests {
         // The session token rides in the query (H5 cannot set WS headers), so a
         // non-loopback http base would put a live credential on the wire in the
         // clear. Only 127.0.0.1 / localhost / [::1] may degrade to ws://.
-        let id = DeviceIdentity { device_id: "dev-ab12cd34".into() };
+        let id = DeviceIdentity {
+            device_id: "dev-ab12cd34".into(),
+        };
         for base in [
             "http://example.com",
             "http://192.168.1.10:3000",
@@ -2171,11 +2392,22 @@ mod tests {
             "http://127.0.0.1.evil.com",
         ] {
             let err = link_url(base, "t", &id, "n", "windows", "0").unwrap_err();
-            assert!(err.contains("refusing plaintext ws://"), "{} → {}", base, err);
-        }
-        for base in ["http://localhost:3000", "http://[::1]:3000", "http://127.0.0.1"] {
             assert!(
-                link_url(base, "t", &id, "n", "windows", "0").unwrap().starts_with("ws://"),
+                err.contains("refusing plaintext ws://"),
+                "{} → {}",
+                base,
+                err
+            );
+        }
+        for base in [
+            "http://localhost:3000",
+            "http://[::1]:3000",
+            "http://127.0.0.1",
+        ] {
+            assert!(
+                link_url(base, "t", &id, "n", "windows", "0")
+                    .unwrap()
+                    .starts_with("ws://"),
                 "{} must stay reachable for local dev",
                 base
             );
@@ -2185,9 +2417,14 @@ mod tests {
     #[test]
     fn kernel_url_joins_path_and_query_verbatim() {
         let req = ReqEnvelope {
-            req_id: "r".into(), method: "GET".into(), path: "/web/chat/sessions".into(),
-            query: "root=C%3A%5Cproj".into(), cwd: String::new(), body: String::new(),
-            content_type: String::new(), accept_gz: false,
+            req_id: "r".into(),
+            method: "GET".into(),
+            path: "/web/chat/sessions".into(),
+            query: "root=C%3A%5Cproj".into(),
+            cwd: String::new(),
+            body: String::new(),
+            content_type: String::new(),
+            accept_gz: false,
         };
         assert_eq!(
             kernel_url("http://127.0.0.1:9/", &req),
@@ -2209,9 +2446,7 @@ mod tests {
     // ── req → 内核转发（本地假内核，不出外网）──
 
     /// 起一个临时 axum 假内核：回显 method/path/query/关键头/body。
-    async fn fake_kernel(
-        delay: Duration,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    async fn fake_kernel(delay: Duration) -> (String, tokio::task::JoinHandle<()>) {
         use axum::extract::Request;
         use axum::routing::any;
         let app = axum::Router::new().fallback(any(move |req: Request| async move {
@@ -2242,9 +2477,14 @@ mod tests {
 
     fn req(path: &str) -> ReqEnvelope {
         ReqEnvelope {
-            req_id: "r-1".into(), method: "GET".into(), path: path.into(),
-            query: String::new(), cwd: String::new(), body: String::new(),
-            content_type: String::new(), accept_gz: false,
+            req_id: "r-1".into(),
+            method: "GET".into(),
+            path: path.into(),
+            query: String::new(),
+            cwd: String::new(),
+            body: String::new(),
+            content_type: String::new(),
+            accept_gz: false,
         }
     }
 
@@ -2340,12 +2580,18 @@ mod tests {
         // query root 越权 → 403，且不得打到内核
         let mut r = req("/web/chat/filer/read");
         r.query = "path=.ssh%2Fid_rsa&root=C%3A%5CWindows".into();
-        assert_eq!(forward_to_kernel(&client, &origin, &None, &r).await.status, 403);
+        assert_eq!(
+            forward_to_kernel(&client, &origin, &None, &r).await.status,
+            403
+        );
         // cwd 头同样能改解析根，也要拦
         let mut r2 = req("/web/chat/filer/read");
         r2.query = "path=.ssh%2Fid_rsa".into();
         r2.cwd = "C:\\Windows".into();
-        assert_eq!(forward_to_kernel(&client, &origin, &None, &r2).await.status, 403);
+        assert_eq!(
+            forward_to_kernel(&client, &origin, &None, &r2).await.status,
+            403
+        );
         // 空 root 的合法请求照常转发
         let mut ok = req("/web/chat/filer/read");
         ok.query = "path=README.md&root=".into();
@@ -2371,7 +2617,10 @@ mod tests {
         let client = kernel_client();
         let res = forward_to_kernel(&client, &origin, &None, &req("/web/chat/meta")).await;
         assert_eq!(res.status, 502);
-        assert_eq!(res.body, r#"{"code":502,"description":"kernel unreachable"}"#);
+        assert_eq!(
+            res.body,
+            r#"{"code":502,"description":"kernel unreachable"}"#
+        );
         assert_eq!(res.req_id, "r-1");
     }
 
@@ -2391,7 +2640,10 @@ mod tests {
         )
         .await;
         assert_eq!(res.status, 502);
-        assert_eq!(res.body, r#"{"code":502,"description":"kernel unreachable"}"#);
+        assert_eq!(
+            res.body,
+            r#"{"code":502,"description":"kernel unreachable"}"#
+        );
         assert_eq!(res.req_id, "r-1");
         server.abort();
     }
@@ -2408,7 +2660,8 @@ mod tests {
                 ws.on_upgrade(|mut socket: WebSocket| async move {
                     let _ = socket
                         .send(Message::Text(
-                            r#"{"type":"text","sessionId":"work-1","eventSeq":1,"text":"hi"}"#.into(),
+                            r#"{"type":"text","sessionId":"work-1","eventSeq":1,"text":"hi"}"#
+                                .into(),
                         ))
                         .await;
                     let _ = socket
@@ -2481,7 +2734,10 @@ mod tests {
         // v2：`sinks` 自己也持有 sender 克隆，因此单靠 drop(out_tx) 通道不会关闭。
         // 这里断言的是「订阅表已清空、没有任何存活订阅再往这条通道写帧」——
         // 用 try_recv 立即取，通道里不该再有东西，且绝不能 await（会永久挂起）。
-        assert!(out_rx.try_recv().is_err(), "no subscription may still be writing frames");
+        assert!(
+            out_rx.try_recv().is_err(),
+            "no subscription may still be writing frames"
+        );
     }
 
     // ── 出站扇出回归锁 ──
@@ -2500,7 +2756,11 @@ mod tests {
         assert_eq!(sinks.len(), 2);
         assert!(sinks.send_all("{\"type\":\"frame\"}"));
         assert_eq!(a_rx.try_recv().unwrap(), "{\"type\":\"frame\"}");
-        assert_eq!(b_rx.try_recv().unwrap(), "{\"type\":\"frame\"}", "every sink must get the frame");
+        assert_eq!(
+            b_rx.try_recv().unwrap(),
+            "{\"type\":\"frame\"}",
+            "every sink must get the frame"
+        );
     }
 
     #[test]
@@ -2530,7 +2790,10 @@ mod tests {
         assert!(a_rx.try_recv().is_err(), "removed sink must not receive");
         assert_eq!(b_rx.try_recv().unwrap(), "y");
         sinks.remove(b);
-        assert!(!sinks.send_all("z"), "no sink left → send_all reports false");
+        assert!(
+            !sinks.send_all("z"),
+            "no sink left → send_all reports false"
+        );
     }
 
     #[test]
@@ -2570,7 +2833,10 @@ mod tests {
         assert_eq!(v["type"], "res");
         assert_eq!(v["reqId"], "r-1");
         assert_eq!(v["status"], 403, "non-whitelisted path must be refused");
-        assert!(other_rx.try_recv().is_err(), "res must not fan out to other transports");
+        assert!(
+            other_rx.try_recv().is_err(),
+            "res must not fan out to other transports"
+        );
     }
 
     // ── 移动端连接器 OAuth：桌面端代开系统浏览器 ──
@@ -2582,8 +2848,10 @@ mod tests {
     fn oauth_url_from_res_accepts_only_https_success() {
         // 成功响应：取到 https 授权页
         assert_eq!(
-            oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"https://auth.example.com/authorize?state=abc"}"#)
-                .as_deref(),
+            oauth_url_from_res(
+                r#"{"ok":true,"authorizationUrl":"https://auth.example.com/authorize?state=abc"}"#
+            )
+            .as_deref(),
             Some("https://auth.example.com/authorize?state=abc")
         );
         // ok:false（内核业务失败）→ 不开浏览器
@@ -2592,9 +2860,17 @@ mod tests {
         assert!(oauth_url_from_res(r#"{"ok":true}"#).is_none());
         assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"   "}"#).is_none());
         // 非 https（http / javascript: / file:）→ 拒绝，纵深防御
-        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"http://auth.example.com/a"}"#).is_none());
-        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"javascript:alert(1)"}"#).is_none());
-        assert!(oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"file:///C:/Windows/System32/calc.exe"}"#).is_none());
+        assert!(oauth_url_from_res(
+            r#"{"ok":true,"authorizationUrl":"http://auth.example.com/a"}"#
+        )
+        .is_none());
+        assert!(
+            oauth_url_from_res(r#"{"ok":true,"authorizationUrl":"javascript:alert(1)"}"#).is_none()
+        );
+        assert!(oauth_url_from_res(
+            r#"{"ok":true,"authorizationUrl":"file:///C:/Windows/System32/calc.exe"}"#
+        )
+        .is_none());
         // 非 JSON（内核 502 信封等）→ 不崩溃、不动作
         assert!(oauth_url_from_res(r#"{"code":502,"description":"kernel unreachable"}"#).is_none());
         assert!(oauth_url_from_res("not json").is_none());
@@ -2636,8 +2912,14 @@ mod tests {
         let (tx, _rx) = tokio::sync::watch::channel(false);
         // 把初始 receiver 丢掉，模拟 device_link 尚未被拉起。
         drop(_rx);
-        assert!(tx.send(true).is_err(), "send() must fail with zero receivers");
-        assert!(!*tx.borrow(), "failed send() must NOT update the watched value");
+        assert!(
+            tx.send(true).is_err(),
+            "send() must fail with zero receivers"
+        );
+        assert!(
+            !*tx.borrow(),
+            "failed send() must NOT update the watched value"
+        );
         // 晚到的订阅者只看到 false —— 这正是旧实现永久卡死的根因。
         let late = tx.subscribe();
         assert!(!*late.borrow());
@@ -2647,7 +2929,10 @@ mod tests {
         drop(rx2);
         tx2.send_replace(true);
         let late2 = tx2.subscribe();
-        assert!(*late2.borrow(), "late subscriber must see the ready broadcast");
+        assert!(
+            *late2.borrow(),
+            "late subscriber must see the ready broadcast"
+        );
     }
 
     #[test]
@@ -2656,7 +2941,10 @@ mod tests {
             classify_auth_error("Unauthorized [AUTH_SESSION_REVOKED]"),
             LinkError::Terminal(_)
         ));
-        assert!(matches!(classify_auth_error("尚未登录"), LinkError::Terminal(_)));
+        assert!(matches!(
+            classify_auth_error("尚未登录"),
+            LinkError::Terminal(_)
+        ));
         assert!(matches!(
             classify_auth_error("无法连接后台: timeout"),
             LinkError::Transient(_)

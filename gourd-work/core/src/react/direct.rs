@@ -7,7 +7,7 @@ use crate::protocol::Frame;
 use crate::tools::ToolOutput;
 use std::path::Path;
 
-/// Only line-leading, valid, registered agent mentions are routable. Hidden but
+/// Only line-leading, valid, registered `/agent` mentions are routable. Hidden but
 /// registered agents remain explicitly selectable; visibility only controls the
 /// model-facing roster, not a user's deliberate composer choice.
 #[derive(Debug)]
@@ -18,19 +18,26 @@ pub struct DirectSubagent {
 
 impl DirectSubagent {
     /// Only the first token of a fresh input can select a registered agent.
-    /// Do not trim the input or scan later lines: prose, emails and `/skill` are text.
+    /// Do not trim the input or scan later lines: prose and paths are text.
     pub fn parse(input: &str, workspace: &Path) -> Option<Self> {
         let (name, prompt) = Self::split(input)?;
+        if Self::is_reserved_command(name) {
+            return None;
+        }
         Self::from_roster(name, prompt, &AgentManager::load(Some(workspace)))
     }
 
-    /// 只做**形态**判定（行首 `@name` + 空白 + 非空正文），不查花名册。
+    /// 只做**形态**判定（行首 `/name` + 空白 + 非空正文），不查花名册也不查命令表。
     ///
     /// `pub(crate)`：定时任务路径要在**不解析路由**的前提下判断「这条指令有没有行首
-    /// @agent」，好决定附件前缀能不能前置（前置会把 `@name` 挤出首位 → 委派静默失效）。
+    /// /agent」，好决定附件前缀能不能前置（前置会把 `/name` 挤出首位 → 委派静默失效）。
     /// 判定口径必须与 [`Self::parse`] 逐字同源，所以复用这一个函数而不是在调用方另写一份。
+    ///
+    /// 【2026-12 用户拍板】唤醒符由 `@` 改为 `/`，与技能、内建命令共用同一个入口，`@`
+    /// 彻底移除。名字字符集 `[A-Za-z0-9_-]` 与 agent 定义文件的命名口径同源，因此
+    /// `/design/lanhu`（两级技能名）与 `/usr/bin/env`（路径）都必然落在形态之外。
     pub(crate) fn split(input: &str) -> Option<(&str, &str)> {
-        let rest = input.strip_prefix('@')?;
+        let rest = input.strip_prefix('/')?;
         let end = rest.find(char::is_whitespace)?;
         let name = &rest[..end];
         if name.is_empty()
@@ -45,6 +52,40 @@ impl DirectSubagent {
             return None;
         }
         Some((name, prompt))
+    }
+
+    /// 内建命令优先：名字落在 `/web/chat/input` 的命令表里时，不得被当作子代理。
+    ///
+    /// 口径与 `commands::parse` 一致（先小写再查表），否则 `/Clear x` 会被同名子代理
+    /// 吃掉，而 `/clear x` 走命令 —— 同一个名字两种结果。
+    pub(crate) fn is_reserved_command(name: &str) -> bool {
+        crate::server::commands::is_supported(&name.to_lowercase())
+    }
+
+    /// 形态像子代理选择、但**没有**解析成功的名字。
+    ///
+    /// 只在 [`Self::parse`] 返回 `None` 之后调用：那一刻「行首 `/name` + 空白 + 非空正文」
+    /// 已经成立。名字交还给调用方，「用户明明选了子代理却静默降级成普通提示词」就能变成
+    /// 一句可见的提示。**不阻断发送**：行首 `/word` 也可能是普通正文或路径。
+    ///
+    /// 两个**已知会被其它机制消费**的前缀必须排除，否则每挂一个技能都会误报「未找到
+    /// 子代理」：
+    /// * 内建命令 —— 由 `handle_slash_command` 处理；
+    /// * 已存在的技能（含停用）—— 定时任务页的技能就是以 `/id ` **文本**形态留在指令里的
+    ///   （`app-automation.js`），它永远到不了子代理路由。
+    pub(crate) fn unroutable_mention<'a>(input: &'a str, workspace: &Path) -> Option<&'a str> {
+        let (name, _) = Self::split(input)?;
+        if Self::is_reserved_command(name) {
+            return None;
+        }
+        if crate::skills::SkillRegistry::with_workspace(workspace)
+            .load_all()
+            .iter()
+            .any(|s| s.name == name)
+        {
+            return None;
+        }
+        Some(name)
     }
 
     pub(super) fn from_roster(name: &str, prompt: &str, agents: &AgentManager) -> Option<Self> {
@@ -92,7 +133,7 @@ pub(super) async fn execute(
     let args = serde_json::json!({
         "agent_name": agent_name,
         "prompt": request.prompt,
-        "description": format!("用户选择 @{}", request.agent_name),
+        "description": format!("用户选择 /{}", request.agent_name),
         "background": false,
     });
     let call = ToolCall {
@@ -111,7 +152,7 @@ pub(super) async fn execute(
 
     // PermissionSettings allowlist filters definitions only. Check it explicitly
     // before the registry call (which enforces the per-run ToolGate) so selecting
-    // @agent cannot turn a hidden `task` tool into an available capability.
+    // /agent cannot turn a hidden `task` tool into an available capability.
     let mut output = if !registry.is_allowed("task", &config.settings.permission) {
         ToolOutput::err("当前权限不允许 task 工具，无法执行所选子代理。")
     } else {
@@ -273,7 +314,7 @@ mod tests {
     }
 
     fn history() -> Vec<ChatMessage> {
-        vec![ChatMessage::system("system"), ChatMessage::user("@explore /audit inspect")]
+        vec![ChatMessage::system("system"), ChatMessage::user("/explore /audit inspect")]
     }
 
     #[tokio::test]

@@ -1873,6 +1873,30 @@ fn stored_reasoning(m: &StoredMessage) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
 }
 
+/// 【2026-12 DeepSeek】该 ASSISTANT 行是否由**内核代写**（错误提示 / 撞顶通知），
+/// 而不是模型自己的输出。
+///
+/// WHY 必须能区分：官方 thinking mode 规定，带 tools 的请求里**任何一条**先前
+/// assistant 消息缺 `reasoning_content` 都直接 400（`The reasoning_content in the
+/// thinking mode must be passed back to the API.`，且官方明确「即使那一轮没有工具
+/// 调用也一样」）。而内核代写的提示行**不可能**有对应的思维链——它不是模型生成的。
+/// 把它留在重放历史里，就等于每轮都往请求里塞一条必然缺字段的 assistant 消息：
+/// 直连官方必 400；走中转则被补成一个单空格占位符，模型那一轮等于零 CoT，
+/// 只能重头推理。
+///
+/// 处理方式与 `is_pending_notice` 同形：**落盘照旧**（UI 历史与 messages 端点
+/// 仍要看到这条提示），**只是不进 LLM 工作记忆**。「上一轮跑挂了」这个信息不会
+/// 因此丢失——`ctx.interrupted` + `resume_calibration` 已经在轮次边界注记里
+/// 承载同一事实。
+pub fn is_engine_generated(m: &StoredMessage) -> bool {
+    m.role == "ASSISTANT"
+        && m.metadata
+            .as_ref()
+            .and_then(|md| md.get("engineGenerated"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
 /// 【2026-12-08】注入历史的工具轨迹最多列几条。
 ///
 /// 逐条列全会在 30 条历史窗口里吃掉大量 token（每条轨迹都带一段结果摘要），
@@ -2397,7 +2421,11 @@ impl SessionStore {
                 // assistant-terminated message array is rejected by some
                 // gateways (400 prefill) and pollutes the model's view of the
                 // conversation. Same rule as Java PendingNoticeFilter.
-                if m.is_pending_notice() { return None; }
+                //
+                // 【2026-12 DeepSeek】内核代写的提示行同理不进工作记忆：它没有、
+                // 也不可能有 `reasoning_content`，带 tools 的请求里出现这样一条
+                // assistant 消息就是官方 400（或中转补空格占位 → 该轮零 CoT）。
+                if m.is_pending_notice() || is_engine_generated(m) { return None; }
                 // 【2026-12-13】历史重放同样剥离引擎记录块（用户行不改：只有模型输出
                 // 才可能被污染，而 user 行的引擎注记是内核自己写的、本就要给模型看）。
                 let body = if role == Role::Assistant {
@@ -3578,6 +3606,115 @@ mod tests {
             "metadata": { "toolTrace": trace }
         })
         .to_string()
+    }
+
+    // ── 2026-12 DeepSeek：内核代写的 ASSISTANT 行不得进工作记忆 ──────────────
+
+    /// 带 `metadata.reasoningContent` 的 ASSISTANT 行（2026-12 DeepSeek 起的落盘形态）。
+    fn assistant_line_with_reasoning(text: &str, reasoning: &str) -> String {
+        serde_json::json!({
+            "role": "ASSISTANT",
+            "text": text,
+            "content": text,
+            "createdAt": 1_700_000_000_001_i64,
+            "metadata": { "reasoningContent": reasoning }
+        })
+        .to_string()
+    }
+
+    /// 带 `metadata.engineGenerated` 的 ASSISTANT 行（错误提示 / 撞顶通知的落盘形态）。
+    fn assistant_line_engine_generated(text: &str) -> String {
+        serde_json::json!({
+            "role": "ASSISTANT",
+            "text": text,
+            "content": text,
+            "createdAt": 1_700_000_000_002_i64,
+            "metadata": { "engineGenerated": true, "toolTrace": [] }
+        })
+        .to_string()
+    }
+
+    /// 内核代写的提示行**不可能**有 `reasoning_content`，而官方 thinking mode 规定带
+    /// tools 的请求里任何一条先前 assistant 消息缺这个字段都直接 400（即使那一轮没有
+    /// 工具调用）。所以它必须像挂起占位行一样：落盘与 UI 照旧，只是不进工作记忆。
+    #[test]
+    fn engine_generated_assistant_rows_never_reach_the_model() {
+        let s = Scratch::new("engine-generated");
+        let store = SessionStore::with_base(s.0.clone());
+        s.session(
+            "work-err",
+            &[
+                &user_line("跑一下测试"),
+                &assistant_line_with_reasoning("第一轮正常回复。", "第一轮的思考"),
+                &user_line("再跑一次"),
+                &assistant_line_engine_generated("LLM stream failed after partial output (…)。"),
+                &user_line("继续"),
+            ],
+        );
+
+        let hist = store.to_chat_messages("work-err", 10);
+        let bodies: Vec<String> = hist.iter().map(|m| m.content_text()).collect();
+        assert!(
+            !bodies.iter().any(|b| b.contains("LLM stream failed")),
+            "内核代写的错误行不得进工作记忆: {bodies:?}"
+        );
+        assert_eq!(
+            hist.len(),
+            4,
+            "只剩 2 条 user + 1 条真实 assistant + 末尾 user: {bodies:?}"
+        );
+
+        // 判据本身：非 ASSISTANT 行、带老 metadata 的行都不得被误判。
+        let user_only: StoredMessage =
+            serde_json::from_str(&user_line("hi")).expect("user line parses");
+        assert!(!is_engine_generated(&user_only));
+        let legacy: StoredMessage =
+            serde_json::from_str(&assistant_line("hello")).expect("assistant line parses");
+        assert!(
+            !is_engine_generated(&legacy),
+            "老会话（无该键）必须逐字保持原行为"
+        );
+        let engine: StoredMessage = serde_json::from_str(&assistant_line_engine_generated("boom"))
+            .expect("engine line parses");
+        assert!(is_engine_generated(&engine));
+    }
+
+    /// 引擎代写行**带着**真实 `toolTrace` 时，`last_tool_trace` 仍必须命中它：
+    /// 「上一轮跑了哪些工具」是事实，代写行只是正文不是模型写的。把它一并排除会让
+    /// 注记回退去拿更早某轮的轨迹冒充「上一轮」——那正是注释里说的「谎报比不给更坏」。
+    #[test]
+    fn engine_generated_rows_still_carry_the_last_turn_tool_trace() {
+        let s = Scratch::new("engine-generated-trace");
+        let store = SessionStore::with_base(s.0.clone());
+        s.session(
+            "work-err-trace",
+            &[
+                &user_line("跑一下测试"),
+                &assistant_line_with_trace(
+                    "第一轮改完了。",
+                    serde_json::json!([{ "tool": "bash", "ok": true, "summary": "cargo test 旧" }]),
+                ),
+                &serde_json::json!({
+                    "role": "ASSISTANT",
+                    "text": "Stopped after 20 turns (context window exhausted).",
+                    "content": "Stopped after 20 turns (context window exhausted).",
+                    "createdAt": 1_700_000_000_003_i64,
+                    "metadata": {
+                        "engineGenerated": true,
+                        "toolTrace": [{ "tool": "bash", "ok": false, "summary": "cargo test 新" }]
+                    }
+                })
+                .to_string(),
+            ],
+        );
+
+        let note = store
+            .last_tool_trace("work-err-trace", 10)
+            .expect("代写行带着 toolTrace，必须能渲染出注记");
+        assert!(
+            note.contains("cargo test 新"),
+            "注记必须是**这一轮**的轨迹，不能回退去拿更早那轮: {note}"
+        );
     }
 
     // ── 2026-12-13：引擎工具记录不再进 ASSISTANT 正文 ──────────────────────

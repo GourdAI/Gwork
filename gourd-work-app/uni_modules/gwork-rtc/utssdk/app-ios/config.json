@@ -1,0 +1,9 @@
+{
+  "deploymentTarget": "13.0",
+  "dependencies-pods": [
+    {
+      "name": "WebRTC-SDK",
+      "version": "125.6422.07"
+    }
+  ]
+}

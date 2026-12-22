@@ -30,14 +30,23 @@ use crate::tools::{ToolGate, ToolRegistry};
 
 /// How deep nested delegation may go.
 ///
-/// A deliberate deviation from Java, which places no limit. `general` declares
-/// `tools: ["*"]`, which includes `task`, so a sub-agent can delegate — and each
-/// level is a full ReAct loop with its own turn budget. Unbounded depth turns one
-/// pathological prompt into exponential fan-out that no cancellation token can
-/// unwind fast enough. Four levels is far more than any real orchestration needs
-/// (orchestrator → specialist → its own researcher → …) and converts a resource
-/// hazard into a clear, reportable error.
-pub const MAX_SUBAGENT_DEPTH: u32 = 4;
+/// 【2026-12 · 禁止嵌套】这个上限现在是**不可达的纵深防御**，不再是实际的约束。
+/// 委派工具已在定义层被彻底剥离（`agents::expand_one` 丢掉 `task` / `subagent` /
+/// `multitask` / `await_tasks`，两个通配集都不含它们），所以子代理根本看不到委派
+/// 工具，也就无法再往下派——`depth` 只会停在 1（主代理是 0，一级子代理是 1）。保留
+/// 这个常量是为了万一将来有人重新放开了定义层的委派能力，运行时还有一道闸，而不是
+/// 让套娃直接复活。
+///
+/// 之所以把防线放在**定义层**而不是这里：旧的实现是「子代理带着 `task` 跑到底，
+/// 才发现超限、返回一句 ERROR 文本、模型读完再重试」——白白烧掉一次完整模型往返，
+/// 正是用户看到的「无用操作多、慢」的一部分。工具根本不在工具池里，就没有这个
+/// 发现过程。Claude Code 的做法一致（"At the depth limit, Claude Code withholds
+/// the `Agent` tool"），Qoder SDK 则直接写明 "Subagents cannot spawn their own
+/// subagents. Do not put `Agent` in a subagent's `tools`."。
+///
+/// 下面的 `execute_task` 深度守卫保留原样：它对不可达输入返回可读的 ERROR，而不是
+/// panic。
+pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 
 /// A sub-agent task definition.
 #[derive(Debug, Clone)]
@@ -255,8 +264,23 @@ impl TeamOrchestrator {
         // The budget is the user's own `maxTurns`, not a hardcoded number: it used
         // to be 15, which silently capped delegated work below what the operator
         // had configured (Java passes `engine.getMaxTurns()` through for the same
-        // reason). AutoRethink still applies on top of it inside the loop.
-        let max_turns = settings.general.max_turns;
+        // reason). A definition may narrow it via its own `maxTurns` (Claude Code
+        // ships the same field), never widen it — the parent already spent its own
+        // budget deciding what to delegate.
+        let max_turns = def
+            .max_turns
+            .unwrap_or(settings.general.max_turns)
+            .clamp(1, settings.general.max_turns.max(1));
+        // 【2026-12 优化】子代理**不参与 auto_rethink 的无限续期**。
+        //
+        // WHY：`auto_rethink` 在 80% 处注入自省提示并把上限 +max(10, initial/2)，
+        // 上限只在「上下文彻底耗尽」时才真正收口（react/mod.rs:1166-1226）。对主
+        // 代理这是对的（长任务不该被轮次掐死）；对子代理则是纯粹的空转：一个被
+        // 委派出去的窄任务在 20 轮后继续自省 10 轮、每轮一次完整模型往返，正是用户
+        // 看到的「子代理跑了两小时还没完」。子代理的轮次预算因此是**硬上限**，
+        // 撞顶即如实返回 `MaxTurns`（父代理据 `success=false` 自行决定是否接力）。
+        let mut settings = settings;
+        settings.general.auto_rethink = false;
         // Same reason, and load-bearing for language consistency: the reply
         // language is derived from the settings, and a sub-agent builds its own
         // system prompt below (it does not go through `build_system_prompt`).
@@ -302,7 +326,12 @@ impl TeamOrchestrator {
             // Inherit the conversation's reasoning level: the user picked it for
             // this task, and a sub-agent doing part of that task should think at
             // the same depth rather than silently dropping to the provider default.
-            thinking: parent.thinking.clone(),
+            //
+            // Capped rather than copied verbatim (see `agents::subagent_effort`):
+            // the user picked `极限` for *their* conversation, not for every
+            // delegated sub-task, and an uncapped inherit turns one delegation
+            // into several minutes of first-token latency per sub-agent turn.
+            thinking: crate::agents::subagent_effort(&def, parent.thinking.as_deref()),
         };
 
         let agent = ReActAgent::new(self.registry.clone());
@@ -324,10 +353,56 @@ impl TeamOrchestrator {
         // 父代理当成自己的 Observation 读进最终回答。不带这一行，中文用户会看到
         // 主代理中文、委派子代理的结果却是英文的（英文提示词会把模型的默认输出
         // 语言带到英文）。`reply_language` 已在上面按同一条 locale 解析并过校验。
+        //
+        // 【2026-12 优化 · 环境块】子代理此前拿到的 system prompt 里**没有任何环境
+        // 信息**——工作目录、平台、shell 方言全缺（它不走 `build_system_prompt`，而
+        // 角色定义文件只写职责）。后果是可观测的浪费：子代理第一轮先跑 `pwd`/`ls`
+        // 猜目录、撞上 Windows 路径或 PowerShell 语法失败再改写命令。Claude Code 的
+        // 子代理同样明确「receive this system prompt plus basic environment details
+        // like the working directory」。这里注入与主代理同源的三段：
+        //   - 工作目录（`config.workspace`，与父 run 同一个）；
+        //   - 终端方言（`shell_dialect_rules()`，与 bash 工具实际派生的 shell 同源）；
+        //   - 子代理自身的 checklist 落点（无 session 存储 → 落在 `<ws>/.gwork/`，见
+        //     `session::todo_path`），避免它写完清单后自己也找不到。
+        let dialect = crate::react::prompt::shell_dialect_rules();
+        let env_block = format!(
+            "## Environment\n\
+             - Workspace: {workspace}\n\
+             - You run inside this workspace; relative paths resolve against it. Prefer absolute paths for anything you report back.\n\
+             - Your task checklist is optional; if you use `todowrite`, it is scoped to this sub-task only and is never shown to the user.{dialect}",
+            workspace = config.workspace.display(),
+            dialect = if dialect.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", dialect)
+            },
+        );
+        // 【2026-12-21 · 轮次预算块】子代理此前**不知道自己的轮次上限**：`max_turns`
+        // 只是内核里的一个数字，system prompt 里一字未提。于是一个被委派出去的
+        // `general` 会像主代理那样从容探索，20 轮（操作员的 maxTurns）一到就被硬停
+        // ——用户截图正是如此：`Now I have the full picture. Let me check a few
+        // remaining details before editing.`，然后 `[Reached maximum turns (20). Task
+        // may be incomplete.]`，一次编辑都没做。预算不告知，模型只能靠猜。
+        //
+        // 这里把预算写进 system prompt，并给出与预算配套的工作方式：合并并行调用、
+        // 不复读已读过的文件、尽早动手、把最后几轮留给验证与汇报。轮次将尽时内核还会
+        // 注入一次收尾提醒（react/mod.rs 的 SUBAGENT_BUDGET_WARN_TURNS），撞顶后还有
+        // 一次收尾续期——这条是「事前告知」，那两条是「事中提醒」。
+        let budget_block = format!(
+            "## Turn budget\n\
+             This delegated task has a hard budget of {max_turns} model turns (one turn = one reply, however many tool calls it carries). \
+             When the budget is gone the harness stops the run and only your last text reaches the parent agent.\n\
+             - Batch independent reads/searches into one turn; never re-read a file or re-run a search whose result you already have.\n\
+             - Spend only the first turns on reconnaissance, then start changing things; leave the last turns for verification and your report.\n\
+             - Never end a turn on a plan you have not executed yet; if time is short, deliver what you have with concrete paths and the checks you ran.",
+            max_turns = max_turns,
+        );
         let sub_system = format!(
-            "{}\n\n{}\n\nReply to the user in {}.",
+            "{}\n\n{}\n\n{}\n\n{}\n\nReply to the user in {}.",
             def.system_prompt,
             crate::react::prompt::SUBAGENT_HEADLESS,
+            env_block,
+            budget_block,
             reply_language
         );
         let history = vec![
@@ -674,12 +749,108 @@ mod tests {
         std::fs::remove_dir_all(&ws).ok();
     }
 
-    /// Depth cap must be a positive, small number: 0 would block all delegation,
-    /// and a large one would not bound anything.
+    /// Depth cap must stay a positive, small number: 0 would reject the main
+    /// agent's own delegation, and a large one would not bound anything. It is a
+    /// defence-in-depth bound only — delegation is already impossible at the
+    /// definition layer, which is what [`MAX_SUBAGENT_DEPTH`]'s docs record.
     #[test]
     fn depth_cap_is_small_and_positive() {
         assert!(MAX_SUBAGENT_DEPTH > 0);
         assert!(MAX_SUBAGENT_DEPTH <= 8, "{} is not a bound", MAX_SUBAGENT_DEPTH);
+    }
+
+    /// 【2026-12 · 禁止嵌套】真正阻止套娃的是**定义层**：委派动词在 `expand_one`
+    /// 里被丢弃，两个通配集都不含它们。这里用运行期可验证的方式钉死这件事——任何
+    /// 一个内置代理的 gate 都必须拒绝全部委派动词，因此子代理拿到的工具池里压根没有
+    /// `task`，`depth` 永远到不了 1，`MAX_SUBAGENT_DEPTH` 守卫成为不可达的纵深防御。
+    #[test]
+    fn no_subagent_gate_can_reach_a_delegation_tool() {
+        for d in crate::agents::AgentManager::builtin().visible() {
+            let gate = d.tool_gate();
+            for verb in crate::agents::DELEGATION_TOOLS {
+                assert!(
+                    !gate.allows(verb, false),
+                    "{}: gate must deny {verb} — sub-agents may not delegate",
+                    d.name
+                );
+            }
+        }
+    }
+
+    /// 【2026-12 优化】子代理必须**关掉 auto_rethink**，并且轮次上限取
+    /// `def.maxTurns` 与会话上限中较小的一个。这两件事是源码级契约（`execute_task`
+    /// 需要活模型才能跑到，直接读源文件钉死），因为漏掉任何一条都会让「子代理
+    /// 跑两小时」的原缺陷原样复现：`auto_rethink` 会在 80% 处再续 10 轮，只有
+    /// 上下文耗尽才真正收口。
+    ///
+    /// 【2026-12-21】「硬上限」不是「撞顶即死」：`react/mod.rs` 给子代理补了一次
+    /// 收尾续期（`MAX_SUBAGENT_BUDGET_EXTENSIONS`）与预算将尽提醒，否则 20 轮一到，
+    /// 还在正常推进的子代理被直接掐死（用户截图：一次编辑都没做就
+    /// `Reached maximum turns (20)`）。这里钉死的仍是「关掉 auto_rethink」——
+    /// 无限续期不回来，有限的那一次在 react 侧。
+    #[test]
+    fn subagent_turn_budget_is_hard_and_narrowed_by_the_definition() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/team/mod.rs"))
+            .expect("team module must be readable");
+        assert!(
+            src.contains("settings.general.auto_rethink = false;"),
+            "a sub-agent must not auto-extend its own turn budget"
+        );
+        assert!(
+            src.contains("def\n            .max_turns\n            .unwrap_or(settings.general.max_turns)")
+                || src.contains("def.max_turns.unwrap_or(settings.general.max_turns)"),
+            "the definition's maxTurns must narrow the inherited budget"
+        );
+        assert!(
+            src.contains(".clamp(1, settings.general.max_turns.max(1))"),
+            "a definition may narrow the budget but never widen it past the operator's setting"
+        );
+    }
+
+    /// 子代理的 system prompt 必须带**环境块**：工作目录 + 终端方言。缺了这一块，
+    /// 子代理第一轮要靠 `pwd`/`ls` 猜目录、撞 shell 语法失败再改写命令——用户看到的
+    /// 「子代理一堆无用操作」有很大一部分就是它。
+    #[test]
+    fn subagent_prompt_carries_workspace_and_shell_dialect() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/team/mod.rs"))
+            .expect("team module must be readable");
+        assert!(
+            src.contains("crate::react::prompt::shell_dialect_rules()"),
+            "the sub-agent prompt must reuse the main agent's shell-dialect block"
+        );
+        assert!(
+            src.contains("- Workspace: {workspace}"),
+            "the sub-agent prompt must state its workspace"
+        );
+    }
+
+    /// 【2026-12-21】子代理的 system prompt 必须写明**轮次预算**（`## Turn budget`）。
+    ///
+    /// 此前 `max_turns` 只是内核里的数字，prompt 一字未提：模型不知道自己只有 20 轮，
+    /// 于是像主代理那样从容探索，撞顶即被硬停（用户截图：`Now I have the full
+    /// picture. Let me check a few remaining details before editing.` 然后
+    /// `[Reached maximum turns (20). Task may be incomplete.]`，一次编辑都没做）。
+    /// 预算不告知，模型只能靠猜——这条把「告知」钉死。
+    #[test]
+    fn subagent_prompt_carries_its_turn_budget() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/team/mod.rs"))
+            .expect("team module must be readable");
+        assert!(
+            src.contains("## Turn budget"),
+            "the sub-agent prompt must carry a turn-budget block"
+        );
+        assert!(
+            src.contains("hard budget of {max_turns} model turns"),
+            "the block must state the actual ceiling it was given"
+        );
+        assert!(
+            src.contains("max_turns = max_turns,"),
+            "the budget block must interpolate the resolved max_turns, not a hardcoded 20"
+        );
+        assert!(
+            src.contains("budget_block,"),
+            "the budget block must actually be concatenated into sub_system"
+        );
     }
 
     /// 【code review P1 · 交互一致性】子代理不走 `build_system_prompt`，它的 system

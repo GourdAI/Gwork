@@ -231,7 +231,11 @@ impl WslSession {
     /// 1903+ 才有，但 WSL2 本身就要求 1903+，所以安全）。
     fn unc_of(&self, wsl_path: &str) -> PathBuf {
         let p = wsl_path.trim_start_matches('/');
-        PathBuf::from(format!("\\\\wsl.localhost\\{}\\{}", self.distro, p.replace('/', "\\")))
+        PathBuf::from(format!(
+            "\\\\wsl.localhost\\{}\\{}",
+            self.distro,
+            p.replace('/', "\\")
+        ))
     }
 
     /// 上传部署 tar.gz 到 WSL 路径。三级回退（ZCode 同款）：
@@ -354,11 +358,7 @@ impl WslSession {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         // 不重定向 stdio 也能秒退；为防万一异常发行版挂住输出，整体限时 30s
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            cmd.output(),
-        )
-        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await;
     }
 }
 
@@ -426,7 +426,8 @@ pub fn parse_distro_list(raw: &str) -> Vec<WslDistro> {
             None => (false, line),
         };
         let mut fields = rest.split_whitespace();
-        let (Some(name), Some(state), Some(version)) = (fields.next(), fields.next(), fields.next())
+        let (Some(name), Some(state), Some(version)) =
+            (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
@@ -559,7 +560,8 @@ mod tests {
     #[test]
     fn parse_distro_list_utf16_decoded_text() {
         // 先造 UTF-16 输出再整体走 decode + parse（真实链路）
-        let raw = "  NAME            STATE           VERSION\r\n* Ubuntu-22.04    Running         2\r\n";
+        let raw =
+            "  NAME            STATE           VERSION\r\n* Ubuntu-22.04    Running         2\r\n";
         let mut b: Vec<u8> = Vec::new();
         for u in raw.encode_utf16() {
             b.extend_from_slice(&u.to_le_bytes());
@@ -584,7 +586,8 @@ mod tests {
     fn unc_path_mapping() {
         let s = WslSession::new("Ubuntu-22.04", "luzw");
         assert_eq!(
-            s.unc_of("/home/luzw/.gwork/remote/x.tar.gz").to_string_lossy(),
+            s.unc_of("/home/luzw/.gwork/remote/x.tar.gz")
+                .to_string_lossy(),
             "\\\\wsl.localhost\\Ubuntu-22.04\\home\\luzw\\.gwork\\remote\\x.tar.gz"
         );
     }
@@ -602,7 +605,10 @@ mod tests {
         let src = include_str!("wsl.rs");
         // ① exec 必须经 -e 直 execvp（默认 shell 不预解析命令体）
         let anchor_e = String::from("\"-e\", shel") + "l, \"-ls\"";
-        assert!(src.contains(&anchor_e), "exec 必须 -e 直 exec（默认 shell 预解析坑）");
+        assert!(
+            src.contains(&anchor_e),
+            "exec 必须 -e 直 exec（默认 shell 预解析坑）"
+        );
         // ② 命令体走 stdin（参数表零命令内容，wsl.exe 转义坑）
         let anchor_stdin = String::from("stdin.write_all(command.as_by") + "tes())";
         assert!(src.contains(&anchor_stdin), "命令体必须经 stdin 喂入");
@@ -625,7 +631,10 @@ mod tests {
         // ④ 旧包装器的 bashism（PIPESTATUS 数组下标）不得回归——ash 系发行版下
         //    它报 bad substitution 全通道灭、bash 系下屏蔽退出码
         let bad_ps = format!("${{PIPESTATUS[0]}}");
-        assert!(!src.contains(&bad_ps), "不得回归经默认 shell 预解析的旧包装器");
+        assert!(
+            !src.contains(&bad_ps),
+            "不得回归经默认 shell 预解析的旧包装器"
+        );
     }
 
     /// CREATE_NO_WINDOW 契约（源码扫描，不真起进程）：wsl.exe 是控制台子系统
@@ -716,7 +725,11 @@ mod tests {
         );
         // 旧判据（shell 起来后 execvp 失败）仍须认
         for code in [126, 127] {
-            let r = ExecResult { exit_code: code, stdout: String::new(), stderr: String::new() };
+            let r = ExecResult {
+                exit_code: code,
+                stdout: String::new(),
+                stderr: String::new(),
+            };
             assert!(shell_unavailable(&r, "/bin/bash"), "exit={} 必须回退", code);
         }
         // 业务命令自己 not found（bash 正常）不得误判：回退 /bin/sh 毫无意义
@@ -741,7 +754,11 @@ mod tests {
             "execvpe 判定必须锚定目标 shell 路径"
         );
         // 正常成功不受影响
-        let ok = ExecResult { exit_code: 0, stdout: "out".into(), stderr: String::new() };
+        let ok = ExecResult {
+            exit_code: 0,
+            stdout: "out".into(),
+            stderr: String::new(),
+        };
         assert!(!shell_unavailable(&ok, "/bin/bash"));
     }
 }

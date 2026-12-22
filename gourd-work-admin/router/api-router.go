@@ -6,6 +6,7 @@ import (
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/slidercaptcha"
 
 	// Import oauth package to register providers via init()
 	_ "github.com/QuantumNous/new-api/oauth"
@@ -43,8 +44,16 @@ func SetApiRouter(router *gin.Engine) {
 			perfMetricsRoute.GET("", controller.GetPerfMetrics)
 		}
 		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
-		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.CaptchaCheck(), controller.SendEmailVerification)
-		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.CaptchaCheck(), controller.SendPasswordResetEmail)
+		// 【中间件顺序 = 成本递增】人机校验必须排在「会消耗共享资源」的限流**之前**：
+		//   - EmailSendTotalLimit 是全站共享配额。若放在 CaptchaCheck 之前，攻击者无需
+		//     过滑块就能把全站发信额度打满，连正常用户的验证码也一起发不出去
+		//     （把风控本身变成 DoS 放大器）。
+		//   - PasswordResetEmailRateLimit 按目标邮箱计数。同理放在滑块之前，
+		//     攻击者就能无成本地把任意受害者邮箱锁进限流窗口。
+		// IP 维度的粗粒度限流（EmailVerificationRateLimit / CriticalRateLimit）保留在
+		// 滑块之前：它只约束调用方自己，不影响他人，且能保护滑块接口不被白刷。
+		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.CaptchaCheck(slidercaptcha.PurposeEmail), middleware.EmailSendTotalLimit(), controller.SendEmailVerification)
+		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.CaptchaCheck(slidercaptcha.PurposeReset), middleware.PasswordResetEmailRateLimit(), middleware.EmailSendTotalLimit(), controller.SendPasswordResetEmail)
 		// 自建拼图滑块人机校验（CaptchaCheck 在 captcha_provider=slider 时消费一次性 captcha_ticket）
 		apiRouter.GET("/captcha/slider", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetSliderCaptcha)
 		apiRouter.POST("/captcha/slider/verify", middleware.CriticalRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.VerifySliderCaptcha)
@@ -79,9 +88,9 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			userRoute.POST("/auth/refresh", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.RefreshAuth)
 			userRoute.POST("/auth/logout", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.AuthLogout)
-			userRoute.POST("/register", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, middleware.CaptchaCheck(), controller.Register)
+			userRoute.POST("/register", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, middleware.CaptchaCheck(slidercaptcha.PurposeRegister), controller.Register)
 			userRoute.GET("/login/encryption-key", middleware.DisableCache(), controller.GetPasswordEncryptionKey)
-			userRoute.POST("/login", middleware.CriticalRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, middleware.CaptchaCheck(), controller.Login)
+			userRoute.POST("/login", middleware.CriticalRateLimit(), middleware.LoginAttemptRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, middleware.CaptchaCheck(slidercaptcha.PurposeLogin), controller.Login)
 			userRoute.POST("/login/2fa", middleware.CriticalRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.Verify2FALogin)
 			userRoute.POST("/login/verify", middleware.CriticalRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.VerifyLogin)
 			userRoute.POST("/login/passkey/begin", middleware.CriticalRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.LoginPasskeyBegin)
@@ -148,7 +157,7 @@ func SetApiRouter(router *gin.Engine) {
 
 				// Check-in routes
 				selfRoute.GET("/checkin", controller.GetCheckinStatus)
-				selfRoute.POST("/checkin", middleware.CaptchaCheck(), controller.DoCheckin)
+				selfRoute.POST("/checkin", middleware.CaptchaCheck(slidercaptcha.PurposeCheckin), controller.DoCheckin)
 
 				// Custom OAuth bindings
 				selfRoute.GET("/oauth/bindings", controller.GetUserOAuthBindings)
@@ -187,6 +196,7 @@ func SetApiRouter(router *gin.Engine) {
 		gworkRoute.Use(middleware.UserAuth())
 		{
 			gworkRoute.GET("/devices", controller.GetGworkDevices)
+			gworkRoute.GET("/ice", middleware.DisableCache(), controller.GworkICE)
 			gworkRoute.DELETE("/devices/:deviceId", controller.DeleteGworkDevice)
 		}
 		gworkWsRoute := apiRouter.Group("/gwork")

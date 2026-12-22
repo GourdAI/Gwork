@@ -57,7 +57,7 @@ function Probe({
       <button
         type='button'
         onClick={() => {
-          void runWithCaptcha(async (ticket) => {
+          void runWithCaptcha('login', async (ticket) => {
             ;(window as unknown as { __ticket: string }).__ticket = ticket
             return ticket
           }).then((ticket) => onSettled?.(!ticket))
@@ -107,6 +107,17 @@ describe('useSliderCaptcha', () => {
     // pointerup 与 pointercancel 对同一次拖动各触发一次时，只能提交一次校验
     const { verifySliderCaptcha } = await import('../../captcha-api')
     expect(verifySliderCaptcha).toHaveBeenCalledTimes(1)
+
+    // 【行为校验回归锁】提交必须带 purpose 与自洽的轨迹。
+    // 服务端 BehaviorPolicy 会拒绝：无轨迹 / 点数不足 / 终点与坐标不符。
+    const call = vi.mocked(verifySliderCaptcha).mock.calls[0]
+    expect(call[3]).toBe('login')
+    const trail = call[4]
+    expect(trail.t.length).toBeGreaterThan(0)
+    expect(trail.x.length).toBe(trail.t.length)
+    // 轨迹从 0 起步（服务端要求），终点与提交位移一致（110 = 120 - 10）
+    expect(trail.x[0]).toBe(0)
+    expect(trail.x[trail.x.length - 1]).toBe(call[1] - 10)
   })
 
   test('a tiny drag does not submit and the handle snaps back', async () => {
@@ -193,7 +204,24 @@ describe('useSliderCaptcha', () => {
       expect(verifySliderCaptcha).toHaveBeenCalledTimes(1)
     })
     // 4 × Shift+10px = 40px → tile_x(10) + 40 = 50
-    expect(verifySliderCaptcha).toHaveBeenCalledWith('cap-1', 50, 20)
+    // 【行为校验】新契约：verify 必须带 purpose 与拖动轨迹。
+    // 键盘路径同样采样（服务端只看轨迹是否与终点自洽，不区分输入设备）。
+    expect(verifySliderCaptcha).toHaveBeenCalledWith(
+      'cap-1',
+      50,
+      20,
+      'login',
+      expect.objectContaining({
+        t: expect.any(Array),
+        x: expect.any(Array),
+      })
+    )
+    const call = vi.mocked(verifySliderCaptcha).mock.calls[0]
+    const trail = call[4]
+    expect(trail.t.length).toBeGreaterThan(0)
+    expect(trail.x.length).toBe(trail.t.length)
+    // 轨迹终点必须与提交的位移（50 - tile_x 10 = 40）一致
+    expect(trail.x[trail.x.length - 1]).toBe(40)
     await waitFor(() => {
       expect((window as unknown as { __ticket: string }).__ticket).toBe(
         'ticket-ok'

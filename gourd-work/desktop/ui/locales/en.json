@@ -101,7 +101,8 @@
     "backend_start_failed": "Backend start failed",
     "waiting_for_feishu_message": "Waiting for Feishu message confirmation…",
     "waiting_for_dingtalk_message": "Waiting for DingTalk message confirmation…",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Sub-agent /{0} not found — sent as a normal message."
   },
   "history": {
     "new_chat": "New Chat",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Default",
         "desc": "Use the model's default behavior"
+      },
+      "none": {
+        "label": "Off",
+        "desc": "Turn thinking mode off"
+      },
+      "on": {
+        "label": "On",
+        "desc": "Turn thinking mode on"
       },
       "minimal": {
         "label": "Minimal",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Run history",
-      "view": "Run history",
-      "close": "Close",
       "empty": "No runs yet",
       "load_failed": "Failed to load run history",
-      "detail_failed": "Failed to load this run",
-      "open": "View this run",
       "just_now": "Just now",
       "running_hint": "The task is running. This panel refreshes automatically when it finishes.",
       "status_completed": "Completed",
@@ -1331,12 +1336,7 @@
       "iteration": "Run #{0}",
       "duration": "Took {0}",
       "goal_achieved": "Goal achieved",
-      "prompt": "Task instruction",
-      "result": "Result",
-      "no_result": "No output from this run",
-      "steps": "Tool calls ({0})",
-      "steps_empty": "No tool calls in this run",
-      "open_chat": "Open in conversation"
+      "no_result": "No output from this run"
     },
     "title": "Scheduled Tasks",
     "desc": "Create scheduled tasks and let AI run them on a schedule.",

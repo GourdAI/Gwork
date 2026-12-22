@@ -75,8 +75,14 @@ export type RunEnv = {
 	thinkSelectable: Ref<boolean>
 	setDevice: (name: string, online: boolean) => void
 	setWorkspace: (name: string) => void
-	/** 切档（name 为协议码 'default'|'full'）。返回是否受理：离线/未登录返回 false，调用方不得提示成功 */
-	setPermission: (name: string) => boolean
+	/**
+	 * 切档（name 为协议码 'default'|'full'）。返回值只表示「是否受理」（未登录/无设备/会话态离线 → false），
+	 * 不代表内核已生效：最终结果走 `onDone(ok)`；未受理时也会同步以 `onDone(false)` 通知一次，
+	 * 调用方只需处理 onDone 一个出口（与 setComputerUse 同口径）。
+	 * 【为什么必须有 onDone】移动端已禁用 toast：＋号权限页要等最终结果才回一级页 / 落行内错误，
+	 * 不能像旧实现那样「发射后即返回一级页」（未受理或失败时用户什么都看不到 = 假交互）。
+	 */
+	setPermission: (name: string, onDone?: (ok: boolean) => void) => boolean
 	/** 按指定模型重建思考档位；弹层打开 / 当前值变化时调用 */
 	syncOptionsForModel: (model: string) => void
 	/** 选中即生效；参数均为原始码。kind 指明用户点的是哪一项（只锁被点中的那项） */
@@ -106,6 +112,8 @@ export type RunEnv = {
 	setComputerUse: (on: boolean, onDone?: (ok: boolean) => void) => boolean
 	/** 按当前会话回读电脑控制开关（弹层打开/会话切换时调） */
 	refreshComputerUse: () => Promise<void>
+	/** 按当前会话回读权限档位（弹层打开 / 提交失败回滚后调，把界面拉回内核真值） */
+	refreshPermission: () => Promise<void>
 	refreshModels: (force?: boolean) => Promise<void>
 }
 
@@ -120,9 +128,18 @@ export function permissionDesc(code: string): string {
 	return i18n.global.t(found != null ? found.descKey : 'home.run.permDefaultDesc')
 }
 
-/** 内核 reasoning.rs 词表：low/medium/high/xhigh/max；minimal 是旧码，桌面 normalizeThinkingCode 折叠到 low */
+/** 内核 reasoning.rs 词表：none/on/minimal/low/medium/high/xhigh/max。
+ *  【2026-12-20 用户报障「思考等级的显示和桌面端有的不一样」】
+ *  旧表缺 none / on 两码（selectable_codes 对 DeepSeek、Gemini 2.5、豆包等会给
+ *  ["none","low","high","max"] 这类含 none 的档位表）：thinkLabel 找不到 key 时兜底
+ *  返回原始码 → 移动端下拉里直接显示「none」，桌面端显示「关闭」。同时 auto 的文案
+ *  与全部 desc 也和桌面 history.thinking.* 不一致（自动/默认、各处描述不同）。
+ *  现在 key 表补齐 none/on，locale 文案逐语言对齐桌面 history.thinking.*
+ *  （label → model.think.<code>，desc → model.think.<code>Desc）。 */
 const THINK_LABEL_KEYS: Record<string, string> = {
 	auto: 'model.think.auto',
+	none: 'model.think.none',
+	on: 'model.think.on',
 	minimal: 'model.think.minimal',
 	low: 'model.think.low',
 	medium: 'model.think.medium',
@@ -151,8 +168,10 @@ const derivedThinkKeys: Set<string> = new Set<string>()
 const derivedContextKeys: Set<string> = new Set<string>()
 
 /** 待同步给内核的默认档位升级，**按会话隔离**。
- *  全局单例会把 A 会话算出的补发写到 B 会话上（会话级串台）。 */
-type PendingDefaults = { think: boolean, context: boolean }
+ *  全局单例会把 A 会话算出的补发写到 B 会话上（会话级串台）。
+ *  `model` = 用户的模型点选没被内核受理（落盘失败/业务 404/丢包），要补发 models/select：
+ *  少了它，界面已乐观显示新模型而内核仍停在旧模型 —— 一轮 run 就会悄悄跑在旧模型上。 */
+type PendingDefaults = { think: boolean, context: boolean, model: boolean }
 const pendingDefaults: Map<string, PendingDefaults> = new Map<string, PendingDefaults>()
 
 /** 这次点选改的是哪一项：只有被用户点中的那一项才算「显式选择」。
@@ -166,6 +185,13 @@ const permission: Ref<string> = ref<string>(PERMISSIONS[0].name)
 /** 权限写入在途代次：独立于模型 writeGeneration，异步 GET 回读不得覆盖用户刚切的档位；
  *  提交失败按代次回滚（晚到的旧失败不能回滚新选择） */
 let permissionWriteGen: number = 0
+/** 权限归属代次（与 computerWriteSeq 同款纪律）：换设备 / 登出 / 切会话 / 新建会话会把档位
+ *  复位或换归属；本地每次发起切档也推进一次。此时若还有旧设备 / 旧会话 / 旧写入的回读在途，
+ *  落地必须整条丢弃 —— 否则会把**另一台内核**或**另一个会话**的档位写进当前会话
+ *  （跨设备/跨会话串台，对权限档位来说比电脑控制更严重）。
+ *  【为什么 permissionWriteGen 不够】它只是「在途代次」，结算时归零；归零后旧 stamp 仍可能
+ *  与它相等（旧 GET 在切档前发起、在结算后落地就会命中 permissionWriteGen === 0 的闸门）。 */
+let permissionSeq: number = 0
 const selectedSkills: Ref<string[]> = ref<string[]>([])
 const attachTag: Ref<string> = ref<string>('')
 
@@ -267,6 +293,21 @@ const boundSession: Ref<string> = ref<string>('')
  *  不进 RunEnv 返回对象——避免为只读访问扩大 hook 的类型契约）。 */
 export function activeSessionId(): string {
 	return boundSession.value
+}
+
+/** **该会话**「本端已知」的已选模型（协议码 name）；本端不知道时返回空串。
+ *
+ *  发送链路（`/web/chat/input` 的 `model` 字段）只在非空时才带：内核的模型解析第一档
+ *  就是请求字段，带错了比不带更糟 —— 不带时内核按自己的链解析（live → context.json →
+ *  默认），带错时会把别的会话的模型硬套到这一轮上。
+ *  所以这里绝不回落「当前激活会话的选中值」：切会话后模型回读还没回来的那段时间里，
+ *  selectedModelId 仍是上一个会话的模型，拿它顶上正是「界面显示 A、跑的是 B」。
+ *  会话自己有点选/继承记录（sessionSelectionCache 命中）才返回。 */
+export function modelValueForSession(sessionId: string): string {
+	if (sessionId.length === 0) return ''
+	const cached: ModelConfig | undefined = sessionSelectionCache.get(sessionId)
+	if (cached != null && cached.model.length > 0) return cached.model
+	return ''
 }
 /** 会话归属根；three selects / input 必须带同一 cwd，设备侧转 X-Session-Cwd */
 const boundRoot: Ref<string> = ref<string>('')
@@ -514,6 +555,45 @@ async function refreshComputerUse(force: boolean = false): Promise<void> {
 	})()
 	computerRefreshPromise = task
 	return task
+}
+
+/** 按当前会话回读权限档位（accessMode）。
+ *  【2026-12-20 codereview 补漏】与 refreshComputerUse 同款职责：权限档位是会话真值，
+ *  必须能随时向内核取（失败回滚后本地 prev 是猜测；桌面端也可能在同一会话改过档）。
+ *  守卫与 applySelection 的权限回读一致：本地切档在途（permissionWriteGen !== 0）时让位，
+ *  发起后本地又切过（stamp 不匹配）整条丢弃 —— 旧响应不得冲掉用户刚点的档位。
+ *  欢迎态（无 sid）没有会话可读，直接早退（欢迎态档位是本地继承值）。 */
+let permissionRefreshToken: number = 0
+async function refreshPermission(): Promise<void> {
+	const sid: string = boundSession.value
+	if (sid.length === 0) return
+	const devices = useDevices()
+	if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0 || !devices.deviceOnline.value) return
+	const stamp: number = permissionWriteGen
+	const scopeStamp: number = permissionSeq
+	const token: number = ++permissionRefreshToken
+	try {
+		await ensureConnected(devices.activeDeviceId.value)
+		const body: ApiBody = await request('GET', '/web/chat/models',
+			'sessionId=' + encodeURIComponent(sid) + '&root=' + encodeURIComponent(boundRoot.value),
+			'', boundRoot.value, 'application/json')
+		if (token !== permissionRefreshToken) return
+		if (boundSession.value !== sid || !kernelOk(body)) return
+		const data: ApiBody = body['data'] as ApiBody
+		const accessRaw: string = fieldString(data, 'accessMode')
+		if (accessRaw !== 'full' && accessRaw !== 'default') return
+		// 本地切档在途 / 发起后又切过 → 让位（与 applySelection 的权限分支同一判据）；
+		// 归属已变（换设备 / 登出 / 切会话 / 新建会话）→ 整条丢弃，绝不把别的会话 / 别的内核的档位写进来
+		if (permissionWriteGen !== 0 || stamp !== permissionWriteGen) return
+		if (scopeStamp !== permissionSeq) return
+		permission.value = accessRaw
+		const cached: ModelConfig | undefined = sessionSelectionCache.get(sid)
+		if (cached != null) {
+			sessionSelectionCache.set(sid, { model: cached.model, think: cached.think, context: cached.context, permission: accessRaw })
+		}
+	} catch (_) {
+		// 回读失败保持当前态（不因为一次网络抖动把档位显示成别的）
+	}
 }
 
 /** 切换电脑控制并持久化。
@@ -810,12 +890,14 @@ function applyDefaultMax(): void {
 		: { model: selectedModelId.value, think: thinkNext, context: contextNext, permission: permission.value })
 }
 
-/** 登记某会话待补发的默认档位（按会话累加，不覆盖另一项） */
-function markPending(key: string, think: boolean, context: boolean): void {
+/** 登记某会话待补发的项（按会话累加，不覆盖另一项）。
+ *  `model` 是模型点选本身没被内核受理时的补发标记（见 PendingDefaults）。 */
+function markPending(key: string, think: boolean, context: boolean, model: boolean = false): void {
 	const prev: PendingDefaults | undefined = pendingDefaults.get(key)
 	pendingDefaults.set(key, {
 		think: (prev != null && prev.think) || think,
-		context: (prev != null && prev.context) || context
+		context: (prev != null && prev.context) || context,
+		model: (prev != null && prev.model) || model
 	})
 }
 
@@ -835,7 +917,7 @@ async function pushPendingDefaults(): Promise<void> {
 	if (sid.length === 0) return
 	const pending: PendingDefaults | undefined = pendingDefaults.get(sid)
 	if (pending == null) return
-	if (!pending.think && !pending.context) {
+	if (!pending.think && !pending.context && !pending.model) {
 		pendingDefaults.delete(sid)
 		return
 	}
@@ -847,12 +929,27 @@ async function pushPendingDefaults(): Promise<void> {
 	const writeGen: number = writeGeneration
 	const thinkCode: string = thinkValue.value
 	const contextTokens: string = contextValue.value
+	const modelName: string = selectedModelId.value
 	const root: string = boundRoot.value
 	try {
 		await ensureConnected(devices.activeDeviceId.value)
 		if (generation !== sessionGeneration || writeGen !== writeGeneration) return
+		let modelOk: boolean = true
 		let thinkOk: boolean = true
 		let contextOk: boolean = true
+		// 模型点选补发：与 applyModelConfig 的字段口径完全一致（modelName = 内核可识别的 name）。
+		// 少了这一段，用户点选的那次失败后内核永远停在旧模型，而界面早已显示新模型 ——
+		// 之后每一轮都会跑到旧模型上（「选了三方、官方 minimax 却有调用记录」）。
+		if (pending.model && modelName.length > 0) {
+			try {
+				const body: ApiBody = await request('POST', '/web/chat/models/select', '',
+					'modelName=' + encodeURIComponent(modelName) + '&sessionId=' + encodeURIComponent(sid),
+					root, 'application/x-www-form-urlencoded')
+				modelOk = kernelOk(body)
+			} catch (_) {
+				modelOk = false
+			}
+		}
 		if (pending.think && thinkCode !== 'auto') {
 			try {
 				const body: ApiBody = await request('POST', '/web/chat/thinking/select', '',
@@ -874,8 +971,12 @@ async function pushPendingDefaults(): Promise<void> {
 			}
 		}
 		// 失败的项放回 pending，留给下一次回读补发；成功的项清掉
-		const retry: PendingDefaults = { think: pending.think && !thinkOk, context: pending.context && !contextOk }
-		if (retry.think || retry.context) {
+		const retry: PendingDefaults = {
+			think: pending.think && !thinkOk,
+			context: pending.context && !contextOk,
+			model: pending.model && !modelOk
+		}
+		if (retry.think || retry.context || retry.model) {
 			const attempt: number = pendingAttempts.get(sid) ?? 0
 			if (attempt < 3) {
 				pendingAttempts.set(sid, attempt + 1)
@@ -955,7 +1056,7 @@ function applyContextOptions(data: ApiBody): void {
  *  会话级缓存命中时一律用缓存值刷新回显，内核旧值不再覆盖用户点选/新会话继承。
  *  computerStamp 必须在发起 GET **之前**捕获（与 writeGen 同纪律）：否则「GET 在途 → 用户拨开关
  *  → 开关结算（computerWriteGen 归零）→ 旧 GET 才回来」会把内核旧值盖在刚确认的新状态上。 */
-function applySelection(data: ApiBody, writeGen: number, computerStamp: number): void {
+function applySelection(data: ApiBody, writeGen: number, computerStamp: number, permStamp: number): void {
 	const cacheKey: string = boundSession.value.length > 0 ? boundSession.value : WELCOME_CACHE_KEY
 	// 【电脑控制回显与权限同款：不受模型闸门/缓存短路保护】它是会话真值，
 	// 欢迎态本地选择或缓存命中时若跳过回读，本端就永远拿不到桌面上拨过的状态。
@@ -966,7 +1067,10 @@ function applySelection(data: ApiBody, writeGen: number, computerStamp: number):
 	// 或缓存命中时若跳过回读，上一会话的 full 档会静默扩散（P0）。仅本地切档在途
 	// （permissionWriteGen 已推进）时让位，防止旧 GET 冲掉用户刚点的档位。
 	const accessRaw: string = fieldString(data, 'accessMode')
-	if ((accessRaw === 'full' || accessRaw === 'default') && permissionWriteGen === 0) {
+	// 【2026-12-20 codereview 补漏】再加一层归属代次：permissionWriteGen 结算后归零，
+	// 「发起后本地又切过 / 换设备 / 切会话」时它可能重新等于 0，旧 GET 就能把别的会话 /
+	// 别的内核的档位写进来（跨设备/跨会话串台）。permStamp 不匹配一律丢弃。
+	if ((accessRaw === 'full' || accessRaw === 'default') && permissionWriteGen === 0 && permStamp === permissionSeq) {
 		permission.value = accessRaw
 		const prev: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
 		if (prev != null) {
@@ -1001,9 +1105,25 @@ function applySelection(data: ApiBody, writeGen: number, computerStamp: number):
 	})
 }
 
+/** 档位表内容是否等价：value/name/desc 全同视为同一份表。
+ *  【2026-12-20 闪退真因修复配套】见 syncOptionsForModel 注释。 */
+function sameThinkLevels(a: LevelOption[], b: LevelOption[]): boolean {
+	if (a.length !== b.length) return false
+	for (let i = 0; i < a.length; i++) {
+		if (a[i].value !== b[i].value || a[i].name !== b[i].name || a[i].desc !== b[i].desc) return false
+	}
+	return true
+}
+
 function syncOptionsForModel(modelName: string): void {
 	const name: string = canonicalModelName(modelName)
-	thinkLevels.value = buildThinkLevels(name)
+	// 【2026-12-20 闪退真因修复配套】改前无条件 `thinkLevels.value = buildThinkLevels(name)`：
+	// 每次 sync（每次点选、每次 watch 触发）都换成一个全新数组 + 全新对象，即使档位内容一字未变
+	//（典型：点选当前已选中的那一项）。这会无谓地触发弹层三级页 v-for 全量重建。
+	// 与 app-model-sheet 的「离开三级页同帧卸载」叠加时，是否/何时崩取决于引擎对该帧的处理——
+	// 内容等价时保持原数组引用，把没必要的重建彻底去掉（有变化才换，行为不变）。 */
+	const nextLevels: LevelOption[] = buildThinkLevels(name)
+	if (!sameThinkLevels(thinkLevels.value, nextLevels)) thinkLevels.value = nextLevels
 	const code: string = validThinkCode(thinkValue.value, name)
 	if (code !== thinkValue.value) {
 		thinkValue.value = code
@@ -1045,6 +1165,7 @@ export async function refreshModels(force: boolean = false): Promise<void> {
 		const generation: number = sessionGeneration
 		const writeGen: number = writeGeneration
 		const computerStamp: number = computerWriteSeq
+		const permStamp: number = permissionSeq
 		await ensureConnected(devices.activeDeviceId.value)
 		const query: string = 'sessionId=' + encodeURIComponent(boundSession.value) + '&root=' + encodeURIComponent(boundRoot.value)
 		const body: ApiBody = await request('GET', '/web/chat/models', query, '', boundRoot.value)
@@ -1053,7 +1174,7 @@ export async function refreshModels(force: boolean = false): Promise<void> {
 		models.value = parseModelRows(data)
 		lastModelFetch = Date.now()
 		applyContextOptions(data)
-		applySelection(data, writeGen, computerStamp)
+		applySelection(data, writeGen, computerStamp, permStamp)
 		syncOptionsForModel(selectedModelId.value)
 		if (boundSession.value.length === 0 && !welcomeHasLocalSelection) {
 			inheritedModel = selectedModelId.value
@@ -1085,6 +1206,9 @@ async function refreshSessionSelection(): Promise<void> {
 		contextValue.value = cached.context
 		if (permissionWriteGen === 0) permission.value = cached.permission
 		syncOptionsForModel(selectedModelId.value)
+		// 缓存命中不等于内核已受理：上一次点选/新会话继承失败的补发登记必须在这里也能兑现，
+		// 否则它只在「整表重拉」时才被处理，期间内核一直停在旧模型。
+		pushPendingDefaults().catch((_err): void => {})
 		return
 	}
 	if (welcomeHasLocalSelection) {
@@ -1099,13 +1223,14 @@ async function refreshSessionSelection(): Promise<void> {
 		const generation: number = sessionGeneration
 		const writeGen: number = writeGeneration
 		const computerStamp: number = computerWriteSeq
+		const permStamp: number = permissionSeq
 		await ensureConnected(devices.activeDeviceId.value)
 		const query: string = 'sessionId=' + encodeURIComponent(boundSession.value) + '&root=' + encodeURIComponent(boundRoot.value)
 		const body: ApiBody = await request('GET', '/web/chat/models', query, '', boundRoot.value)
 		if (!kernelOk(body) || generation !== sessionGeneration || writeGen !== writeGeneration) return
 		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
 		applyContextOptions(data)
-		applySelection(data, writeGen, computerStamp)
+		applySelection(data, writeGen, computerStamp, permStamp)
 		syncOptionsForModel(selectedModelId.value)
 		pushPendingDefaults().catch((_err): void => {})
 	} catch (_) {
@@ -1192,26 +1317,31 @@ async function applyModelConfig(nextModel: string, nextThink: string, nextContex
 				'sessionId=' + encodeURIComponent(sid) + '&contextLength=' + encodeURIComponent(finalContext),
 				cwd, 'application/x-www-form-urlencoded')
 		]
+		let modelOk: boolean = true
 		let thinkOk: boolean = true
 		let contextOk: boolean = true
 		for (let i = 0; i < posts.length; i++) {
 			try {
 				const body: ApiBody = await posts[i]
 				// 业务失败（code≠200）也是失败：request 只在传输层失败时 reject
+				// i===0（models/select）此前**没有判**：模型点选失败被静默吞掉，界面乐观改了、
+				// 内核仍停在旧模型，之后每轮都跑到旧模型上（正是「选了三方、官方有记录」）。
+				if (i === 0) modelOk = kernelOk(body)
 				if (i === 1) thinkOk = kernelOk(body)
 				if (i === 2) contextOk = kernelOk(body)
 			} catch (_) {
 				// 单项失败：继续发后面两项
+				if (i === 0) modelOk = false
 				if (i === 1) thinkOk = false
 				if (i === 2) contextOk = false
 			}
 		}
 		// 提交失败的项重新登记补发：本地回显已是新值，内核还停在旧值，
 		// 不补发就是「界面显示改好了、内核跑旧档」的谎报（下次回读时自愈）
-		if (!thinkOk || !contextOk) markPending(cacheKey, !thinkOk, !contextOk)
+		if (!modelOk || !thinkOk || !contextOk) markPending(cacheKey, !thinkOk, !contextOk, !modelOk)
 	} catch (_) {
-		// 连接失败：整体登记补发，本地已乐观回显，下次回读重试
-		markPending(cacheKey, true, true)
+		// 连接失败：整体登记补发（含模型本身），本地已乐观回显，下次回读重试
+		markPending(cacheKey, true, true, true)
 	}
 }
 
@@ -1255,9 +1385,17 @@ export async function inheritSelectionToSession(sessionId: string, inherit?: Mod
 		// 三项互不依赖（同一 sessionId + cwd），与 applyModelConfig 的 posts 口径一致。
 		const jobs: Promise<void>[] = []
 		if (inheritedModel.length > 0) {
+			// 继承的模型是全链路的第一块砖：它没被内核受理，新会话的模型就只存在于本端
+			// 界面（内核态仍为空 → 该会话下一轮会掉到 defaultModel，典型就是官方 minimax）。
+			// 所以这里不能像别的项那样「失败静默」：业务失败/传输失败都登记补发，让
+			// 下一次回读把 models/select 重发；同时 sendMessage 的 input 也带 model 兜底。
 			jobs.push(request('POST', '/web/chat/models/select', '',
 				'modelName=' + encodeURIComponent(inheritedModel) + '&sessionId=' + encodeURIComponent(sessionId),
-				root, 'application/x-www-form-urlencoded').then((): void => {}, (): void => {}))
+				root, 'application/x-www-form-urlencoded').then((body: ApiBody): void => {
+				if (!kernelOk(body)) markPending(sessionId, false, false, true)
+			}, (): void => {
+				markPending(sessionId, false, false, true)
+			}))
 		}
 		// 桌面 app-history.js:4918：auto 不必提交 thinking/select
 		if (inheritedThink !== 'auto') {
@@ -1326,6 +1464,7 @@ function ensureWatchers(): void {
 		// 权限是会话级安全档位：换设备必须复位 default，等真实回读，绝不带旧设备的 full 档（P0）
 		permission.value = PERMISSIONS[0].name
 		permissionWriteGen = 0
+		permissionSeq += 1
 		// 电脑控制同理：换设备 = 另一台内核的会话，本端认知全部作废，一律回「关」
 		resetComputerState()
 		refreshModels(true)
@@ -1350,6 +1489,7 @@ function ensureWatchers(): void {
 			contextOptionsFromKernel = false
 			permission.value = PERMISSIONS[0].name
 			permissionWriteGen = 0
+			permissionSeq += 1
 			// 登出：电脑控制必须归「关」，本端认知一并清空
 			resetComputerState()
 		}
@@ -1429,13 +1569,25 @@ export function useRunEnv(): RunEnv {
 
 	/** 切档（协议码）。会话态乐观回显 + 立即 access/select 持久化；提交失败按代次回滚
 	 *  本地档位并明确报错——「界面显示 full、内核还是 default」是权限谎报，绝不允许。
-	 *  返回 false = 未受理（离线/未登录），调用方不得提示成功。 */
-	function setPermission(name: string): boolean {
+	 *  返回值只表示是否受理（未登录/无设备/会话态离线 → false），不代表内核已生效；
+	 *  最终结果走 onDone(ok)（未受理时也会同步回调一次 onDone(false)）。
+	 *  【2026-12-20 迁移到＋号弹层】交互收口需要「成功才回一级页 / 失败行内可见」，
+	 *  故补一个与 setComputerUse 同款的可选 onDone；切档语义（欢迎态本地乐观 + 新会话继承、
+	 *  会话态立即提交、per-session 缓存防串台、代次回滚）一字未动。 */
+	function setPermission(name: string, onDone?: (ok: boolean) => void): boolean {
 		const devices = useDevices()
-		if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0) return false
+		const notAccepted = (): boolean => {
+			if (onDone != null) onDone(false)
+			return false
+		}
+		if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0) return notAccepted()
 		const prev: string = permission.value
-		if (prev === name) return true
+		if (prev === name) {
+			if (onDone != null) onDone(true)
+			return true
+		}
 		const gen: number = ++permissionWriteGen
+		permissionSeq += 1
 		permission.value = name
 		writeGeneration += 1
 		const cacheKey: string = boundSession.value.length > 0 ? boundSession.value : WELCOME_CACHE_KEY
@@ -1447,14 +1599,23 @@ export function useRunEnv(): RunEnv {
 			: { model: selectedModelId.value, think: thinkValue.value, context: contextValue.value, permission: name })
 		const rollback = (): void => {
 			// 仅当仍是最新一次切档时回滚：晚到的旧失败不能把用户的新选择打回去
-			if (permissionWriteGen !== gen) return
-			permission.value = prev
-			permissionWriteGen = 0
-			const cur: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
-			sessionSelectionCache.set(cacheKey, cur != null
-				? { model: cur.model, think: cur.think, context: cur.context, permission: prev }
-				: { model: selectedModelId.value, think: thinkValue.value, context: contextValue.value, permission: prev })
-			console.warn('[useRunEnv] ' + (t('request.operationFailed')))
+			if (permissionWriteGen === gen) {
+				permission.value = prev
+				permissionWriteGen = 0
+				const cur: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
+				sessionSelectionCache.set(cacheKey, cur != null
+					? { model: cur.model, think: cur.think, context: cur.context, permission: prev }
+					: { model: selectedModelId.value, think: thinkValue.value, context: contextValue.value, permission: prev })
+				console.warn('[useRunEnv] ' + (t('request.operationFailed')))
+				// 【2026-12-20 codereview 补漏 · 与电脑控制 settle(false) 同款】回滚后的 prev 是
+				// **猜测**：POST 可能已在内核生效（超时 / 断链 / 响应丢包），本地值未必等于真值。
+				// 电脑控制失败后立刻 refreshComputerUse(true) 回读，权限这条却只回滚不回读 ——
+				// 「界面显示 default、内核其实已经是 full」是权限谎报（比电脑控制更严重）。
+				// 立刻回读一次把界面拉回内核真值；不在 onDone 之后、就在这里（gen 仍是最新的那一刻）。
+				refreshPermission().catch((_err): void => {})
+			}
+			// onDone 无条件通知一次（即使已过期）：否则调用方的「在途」态永远不复位
+			if (onDone != null) onDone(false)
 		}
 		const sid: string = boundSession.value
 		const cwd: string = boundRoot.value
@@ -1463,6 +1624,7 @@ export function useRunEnv(): RunEnv {
 			// 发送建会话时 inheritSelectionToSession 统一落 access/select，
 			// 且每条 input 都带 accessMode 字段，权限不会丢。
 			welcomeHasLocalSelection = true
+			if (onDone != null) onDone(true)
 			return true
 		}
 		if (!devices.deviceOnline.value) {
@@ -1481,6 +1643,7 @@ export function useRunEnv(): RunEnv {
 				return
 			}
 			if (permissionWriteGen === gen) permissionWriteGen = 0
+			if (onDone != null) onDone(true)
 		}, (): void => {
 			rollback()
 		})
@@ -1511,6 +1674,7 @@ export function useRunEnv(): RunEnv {
 		const cached: ModelConfig | undefined = sessionSelectionCache.get(cacheKey)
 		permission.value = cached != null ? cached.permission : PERMISSIONS[0].name
 		permissionWriteGen = 0
+		permissionSeq += 1
 		// 【电脑控制 per-session】切会话先按本端认知瞬间回显；无认知一律回「关」再等服务端回读。
 		// 新建会话（inheritWelcome）同样回「关」：电脑控制**刻意不继承**上一会话的开启态
 		// ——继承会让「新建对话」默认就能看用户的屏幕、动用户的键鼠。
@@ -1536,6 +1700,7 @@ export function useRunEnv(): RunEnv {
 		if (resetWorkspace) {
 			permission.value = PERMISSIONS[0].name
 			permissionWriteGen = 0
+			permissionSeq += 1
 		}
 		// 欢迎态缓存必须跟随当前回显：从会话返回时若仍留着冷启动的全局默认值，
 		// 弹层重开的缓存短路会把「保留下来的选择」冲掉。
@@ -1651,6 +1816,7 @@ export function useRunEnv(): RunEnv {
 		toggleConnector,
 		setComputerUse,
 		refreshComputerUse,
+		refreshPermission,
 		refreshModels
 	}
 }

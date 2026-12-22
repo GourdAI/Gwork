@@ -92,7 +92,8 @@ mod tests {
     #[test]
     fn request_deserializes_from_bridge_payload() {
         let v: NotifyRequest =
-            serde_json::from_str(r#"{"title":"任务已完成","body":"预览","sessionId":"work-9f"}"#).unwrap();
+            serde_json::from_str(r#"{"title":"任务已完成","body":"预览","sessionId":"work-9f"}"#)
+                .unwrap();
         assert_eq!(v.title, "任务已完成");
         assert_eq!(v.body, "预览");
         assert_eq!(v.session_id, "work-9f");

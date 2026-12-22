@@ -101,7 +101,8 @@
     "backend_start_failed": "Pornirea backend-ului a eșuat:",
     "waiting_for_feishu_message": "Așteptare mesaj Feishu",
     "waiting_for_dingtalk_message": "Așteptare mesaj DingTalk",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Sub-agentul /{0} nu a fost găsit — trimis ca mesaj obișnuit."
   },
   "history": {
     "new_chat": "Chat nou",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Implicit",
         "desc": "Folosește comportamentul implicit al modelului"
+      },
+      "none": {
+        "label": "Oprit",
+        "desc": "Dezactivează modul de gândire"
+      },
+      "on": {
+        "label": "Pornit",
+        "desc": "Activează modul de gândire"
       },
       "minimal": {
         "label": "Minim",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Istoric execuții",
-      "view": "Istoric execuții",
-      "close": "Închide",
       "empty": "Încă nu există execuții",
       "load_failed": "Nu s-a putut încărca istoricul execuțiilor",
-      "detail_failed": "Nu s-a putut încărca această execuție",
-      "open": "Vezi această execuție",
       "just_now": "Chiar acum",
       "running_hint": "Sarcina rulează. Acest panou se va actualiza automat.",
       "status_completed": "Finalizat",
@@ -1331,12 +1336,7 @@
       "iteration": "Execuția nr. {0}",
       "duration": "Durată {0}",
       "goal_achieved": "Obiectiv atins",
-      "prompt": "Instrucțiunea sarcinii",
-      "result": "Rezultat",
-      "no_result": "Această execuție nu a produs rezultat",
-      "steps": "Apeluri de unelte ({0})",
-      "steps_empty": "Nicio apelare de unealtă în această execuție",
-      "open_chat": "Deschide în conversație"
+      "no_result": "Această execuție nu a produs rezultat"
     },
     "title": "Sarcini programate",
     "desc": "Creează sarcini programate și lasă AI-ul să le execute automat.",

@@ -49,23 +49,42 @@ const UPDATER_TIMEOUT: Duration = Duration::from_secs(60);
 pub static PLUGIN_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode { Auto, Notify, None }
+enum Mode {
+    Auto,
+    Notify,
+    None,
+}
 
 impl Mode {
     fn as_str(self) -> &'static str {
-        match self { Mode::Auto => "auto", Mode::Notify => "notify", Mode::None => "none" }
+        match self {
+            Mode::Auto => "auto",
+            Mode::Notify => "notify",
+            Mode::None => "none",
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status { Idle, Checking, Available, NotAvailable, Downloading, Downloaded, Error }
+enum Status {
+    Idle,
+    Checking,
+    Available,
+    NotAvailable,
+    Downloading,
+    Downloaded,
+    Error,
+}
 
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
-            Status::Idle => "idle", Status::Checking => "checking",
-            Status::Available => "available", Status::NotAvailable => "not-available",
-            Status::Downloading => "downloading", Status::Downloaded => "downloaded",
+            Status::Idle => "idle",
+            Status::Checking => "checking",
+            Status::Available => "available",
+            Status::NotAvailable => "not-available",
+            Status::Downloading => "downloading",
+            Status::Downloaded => "downloaded",
             Status::Error => "error",
         }
     }
@@ -96,7 +115,10 @@ pub struct StateSnapshot {
     pub last_check_manual: bool,
 }
 
-struct DownloadedPkg { update: Update, bytes: Vec<u8> }
+struct DownloadedPkg {
+    update: Update,
+    bytes: Vec<u8>,
+}
 
 pub struct DesktopUpdater {
     feed_url: String,
@@ -120,11 +142,20 @@ impl DesktopUpdater {
     fn new() -> Self {
         Self {
             feed_url: normalize_feed_url(std::env::var("GWORK_UPDATE_URL").ok().as_deref()),
-            mode: Mode::None, status: Status::Idle, version: None,
-            release_notes: String::new(), download_url: String::new(),
-            progress: None, error: String::new(), last_check_manual: false,
-            pending_update: None, downloaded: None, downloaded_bytes: 0,
-            download_started: None, last_broadcast: None, started: false,
+            mode: Mode::None,
+            status: Status::Idle,
+            version: None,
+            release_notes: String::new(),
+            download_url: String::new(),
+            progress: None,
+            error: String::new(),
+            last_check_manual: false,
+            pending_update: None,
+            downloaded: None,
+            downloaded_bytes: 0,
+            download_started: None,
+            last_broadcast: None,
+            started: false,
         }
     }
 
@@ -145,10 +176,18 @@ impl DesktopUpdater {
 
     /// 未注册插件时必须退回 None，否则 app.updater_builder() 会 panic → abort。
     fn resolve_mode(plugin_ready: bool) -> Mode {
-        if cfg!(debug_assertions) { return Mode::None; }
-        if !plugin_ready { return Mode::None; }
-        if cfg!(target_os = "windows") { return Mode::Auto; }
-        if cfg!(target_os = "macos") { return Mode::Notify; }
+        if cfg!(debug_assertions) {
+            return Mode::None;
+        }
+        if !plugin_ready {
+            return Mode::None;
+        }
+        if cfg!(target_os = "windows") {
+            return Mode::Auto;
+        }
+        if cfg!(target_os = "macos") {
+            return Mode::Notify;
+        }
         if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
             return Mode::Auto;
         }
@@ -168,15 +207,20 @@ fn lock() -> std::sync::MutexGuard<'static, DesktopUpdater> {
 /// 注意这里**不**追加 "latest.json" —— 后台接口本身就是一个 .json 文件。
 fn normalize_feed_url(url: Option<&str>) -> String {
     let mut u = url.unwrap_or("").trim().to_string();
-    if u.is_empty() { u = DEFAULT_FEED_URL.to_string(); }
+    if u.is_empty() {
+        u = DEFAULT_FEED_URL.to_string();
+    }
     if !u.to_ascii_lowercase().starts_with("http://")
-        && !u.to_ascii_lowercase().starts_with("https://") {
+        && !u.to_ascii_lowercase().starts_with("https://")
+    {
         u = format!("https://{}", u);
     }
     u
 }
 
-fn snapshot_with(app: &AppHandle) -> StateSnapshot { lock().snapshot(app) }
+fn snapshot_with(app: &AppHandle) -> StateSnapshot {
+    lock().snapshot(app)
+}
 
 fn broadcast(app: &AppHandle) {
     let snap = snapshot_with(app);
@@ -188,7 +232,9 @@ fn broadcast_throttled(app: &AppHandle) {
         let mut inner = lock();
         let now = Instant::now();
         if let Some(last) = inner.last_broadcast {
-            if now.duration_since(last) < Duration::from_millis(100) { return; }
+            if now.duration_since(last) < Duration::from_millis(100) {
+                return;
+            }
         }
         inner.last_broadcast = Some(now);
     }
@@ -198,7 +244,9 @@ fn broadcast_throttled(app: &AppHandle) {
 fn set_error(app: &AppHandle, msg: impl Into<String>) {
     {
         let mut inner = lock();
-        if inner.status == Status::Downloaded { return; }
+        if inner.status == Status::Downloaded {
+            return;
+        }
         inner.status = Status::Error;
         inner.error = msg.into();
         inner.progress = None;
@@ -223,7 +271,8 @@ async fn do_check(app: AppHandle, manual: bool) -> Result<()> {
 
     let feed_url = lock().feed_url.clone();
     let built = (|| -> Result<tauri_plugin_updater::Updater> {
-        let endpoint = feed_url.parse()
+        let endpoint = feed_url
+            .parse()
             .map_err(|e| anyhow::anyhow!("更新源地址无效 {}: {}", feed_url, e))?;
         app.updater_builder()
             .endpoints(vec![endpoint])
@@ -259,7 +308,9 @@ async fn do_check(app: AppHandle, manual: bool) -> Result<()> {
         Ok(None) => {
             let mut inner = lock();
             inner.status = Status::NotAvailable;
-            if inner.downloaded.is_none() { inner.version = None; }
+            if inner.downloaded.is_none() {
+                inner.version = None;
+            }
             inner.release_notes.clear();
             inner.progress = None;
             inner.pending_update = None;
@@ -301,7 +352,10 @@ async fn do_download(app: AppHandle) -> Result<()> {
                 inner.downloaded_bytes = 0;
                 inner.download_started = Some(Instant::now());
                 inner.progress = Some(Progress {
-                    percent: 0.0, bytes_per_second: 0, transferred: 0, total: 0,
+                    percent: 0.0,
+                    bytes_per_second: 0,
+                    transferred: 0,
+                    total: 0,
                 });
                 u
             }
@@ -317,34 +371,52 @@ async fn do_download(app: AppHandle) -> Result<()> {
 
     let progress_app = app.clone();
     let finish_app = app.clone();
-    let result = update.download(
-        move |chunk_length, content_length| {
-            let mut inner = lock();
-            inner.downloaded_bytes += chunk_length as u64;
-            let transferred = inner.downloaded_bytes;
-            let total = content_length.unwrap_or(0);
-            let percent = if total > 0 {
-                (transferred as f64 * 100.0 / total as f64 * 10.0).round() / 10.0
-            } else { 0.0 };
-            let bytes_per_second = inner.download_started.map(|t| {
-                let secs = t.elapsed().as_secs_f64();
-                if secs > 0.0 { (transferred as f64 / secs) as u64 } else { 0 }
-            }).unwrap_or(0);
-            inner.status = Status::Downloading;
-            inner.progress = Some(Progress { percent, bytes_per_second, transferred, total });
-            drop(inner);
-            broadcast_throttled(&progress_app);
-        },
-        move || {
-            let mut inner = lock();
-            if let Some(p) = inner.progress.as_mut() {
-                p.percent = 100.0;
-                if p.total == 0 { p.total = p.transferred; }
-            }
-            drop(inner);
-            broadcast(&finish_app);
-        },
-    ).await;
+    let result = update
+        .download(
+            move |chunk_length, content_length| {
+                let mut inner = lock();
+                inner.downloaded_bytes += chunk_length as u64;
+                let transferred = inner.downloaded_bytes;
+                let total = content_length.unwrap_or(0);
+                let percent = if total > 0 {
+                    (transferred as f64 * 100.0 / total as f64 * 10.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                let bytes_per_second = inner
+                    .download_started
+                    .map(|t| {
+                        let secs = t.elapsed().as_secs_f64();
+                        if secs > 0.0 {
+                            (transferred as f64 / secs) as u64
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                inner.status = Status::Downloading;
+                inner.progress = Some(Progress {
+                    percent,
+                    bytes_per_second,
+                    transferred,
+                    total,
+                });
+                drop(inner);
+                broadcast_throttled(&progress_app);
+            },
+            move || {
+                let mut inner = lock();
+                if let Some(p) = inner.progress.as_mut() {
+                    p.percent = 100.0;
+                    if p.total == 0 {
+                        p.total = p.transferred;
+                    }
+                }
+                drop(inner);
+                broadcast(&finish_app);
+            },
+        )
+        .await;
 
     match result {
         Ok(bytes) => {
@@ -353,7 +425,10 @@ async fn do_download(app: AppHandle) -> Result<()> {
             inner.status = Status::Downloaded;
             inner.progress = None;
             inner.downloaded = Some(DownloadedPkg {
-                update: inner.pending_update.clone().unwrap_or_else(|| update.clone()),
+                update: inner
+                    .pending_update
+                    .clone()
+                    .unwrap_or_else(|| update.clone()),
                 bytes,
             });
             drop(inner);
@@ -372,8 +447,13 @@ async fn do_download(app: AppHandle) -> Result<()> {
 async fn do_install(app: AppHandle) -> Result<()> {
     let pkg = {
         let mut inner = lock();
-        if inner.status != Status::Downloaded { anyhow::bail!("更新尚未下载完成"); }
-        inner.downloaded.take().ok_or_else(|| anyhow::anyhow!("没有已下载的更新包"))?
+        if inner.status != Status::Downloaded {
+            anyhow::bail!("更新尚未下载完成");
+        }
+        inner
+            .downloaded
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("没有已下载的更新包"))?
     };
     info!("[updater] 开始安装更新...");
     if let Err(e) = pkg.update.install(&pkg.bytes) {
@@ -393,7 +473,11 @@ async fn do_install(app: AppHandle) -> Result<()> {
 fn open_download_page(app: &AppHandle) {
     let url = {
         let inner = lock();
-        if inner.download_url.is_empty() { HOMEPAGE_URL.to_string() } else { inner.download_url.clone() }
+        if inner.download_url.is_empty() {
+            HOMEPAGE_URL.to_string()
+        } else {
+            inner.download_url.clone()
+        }
     };
     info!("[updater] 打开下载页: {}", url);
     match tauri::Url::parse(&url) {
@@ -409,14 +493,22 @@ pub async fn init(app: AppHandle) -> Result<()> {
     }
     {
         let mut inner = lock();
-        if inner.started { return Ok(()); }
+        if inner.started {
+            return Ok(());
+        }
         inner.started = true;
         inner.mode = DesktopUpdater::resolve_mode(plugin_ready);
     }
     let mode = lock().mode;
-    info!("[updater] 初始化完成: mode={}, feed={}", mode.as_str(), lock().feed_url);
+    info!(
+        "[updater] 初始化完成: mode={}, feed={}",
+        mode.as_str(),
+        lock().feed_url
+    );
     broadcast(&app);
-    if mode == Mode::None { return Ok(()); }
+    if mode == Mode::None {
+        return Ok(());
+    }
 
     {
         let app = app.clone();
@@ -459,10 +551,14 @@ pub fn updater_get_state(app: AppHandle) -> serde_json::Value {
 
 #[tauri::command]
 pub async fn updater_check(app: AppHandle) -> Result<serde_json::Value, String> {
-    let _ = do_check(app.clone(), true).await.map_err(|e| format!("{:#}", e));
+    let _ = do_check(app.clone(), true)
+        .await
+        .map_err(|e| format!("{:#}", e));
     {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move { auto_download_if_needed(&app).await; });
+        tauri::async_runtime::spawn(async move {
+            auto_download_if_needed(&app).await;
+        });
     }
     Ok(updater_get_state(app))
 }
@@ -474,7 +570,9 @@ pub async fn updater_download(app: AppHandle) -> Result<serde_json::Value, Strin
         open_download_page(&app);
         return Ok(updater_get_state(app));
     }
-    do_download(app.clone()).await.map_err(|e| format!("{:#}", e))?;
+    do_download(app.clone())
+        .await
+        .map_err(|e| format!("{:#}", e))?;
     Ok(updater_get_state(app))
 }
 
@@ -485,7 +583,9 @@ pub async fn updater_install(app: AppHandle) -> Result<serde_json::Value, String
         open_download_page(&app);
         return Ok(updater_get_state(app));
     }
-    do_install(app.clone()).await.map_err(|e| format!("{:#}", e))?;
+    do_install(app.clone())
+        .await
+        .map_err(|e| format!("{:#}", e))?;
     Ok(updater_get_state(app))
 }
 
@@ -509,16 +609,26 @@ mod tests {
     #[test]
     fn default_feed_url_is_the_public_admin_endpoint() {
         assert_eq!(normalize_feed_url(None), DEFAULT_FEED_URL);
-        assert_eq!(DEFAULT_FEED_URL, "https://www.gourdwork.com/api/installer-latest.json");
-        assert!(DEFAULT_FEED_URL.ends_with(".json"), "endpoint 必须是完整 .json URL，不是目录");
+        assert_eq!(
+            DEFAULT_FEED_URL,
+            "https://www.gourdwork.com/api/installer-latest.json"
+        );
+        assert!(
+            DEFAULT_FEED_URL.ends_with(".json"),
+            "endpoint 必须是完整 .json URL，不是目录"
+        );
     }
 
     /// 换源传完整 URL 时不得再追加 latest.json（后台没有目录拼接语义）。
     #[test]
     fn override_url_is_not_rewritten_as_a_directory() {
-        assert_eq!(normalize_feed_url(Some("https://example.com/api/installer-latest.json")),
-                   "https://example.com/api/installer-latest.json");
-        assert_eq!(normalize_feed_url(Some("example.com/custom.json")),
-                   "https://example.com/custom.json");
+        assert_eq!(
+            normalize_feed_url(Some("https://example.com/api/installer-latest.json")),
+            "https://example.com/api/installer-latest.json"
+        );
+        assert_eq!(
+            normalize_feed_url(Some("example.com/custom.json")),
+            "https://example.com/custom.json"
+        );
     }
 }

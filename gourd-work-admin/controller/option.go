@@ -111,6 +111,11 @@ func GetOptions(c *gin.Context) {
 		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
 	})
 	common.OptionMapRWMutex.Unlock()
+	// GWork RTC values shown in Admin must reflect effective deployment
+	// overrides. Never expose a shared secret, regardless of its source.
+	for _, key := range []string{"GworkP2PEnabled", "GworkSTUNURLs", "GworkTURNURLs", "GworkTURNTTLSeconds"} {
+		options = append(options, &model.Option{Key: key, Value: model.EffectiveGworkRTCOption(key)})
+	}
 	// Display the same effective expressions used by pricing and settlement,
 	// including built-in defaults absent from persisted administrator options.
 	for key, values := range map[string]map[string]string{

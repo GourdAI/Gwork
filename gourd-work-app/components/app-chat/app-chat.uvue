@@ -111,13 +111,14 @@
 			@collapse="expanded = false" @blank-scroll="expanded = false" @send="onSend" @stop="onStop" @open-model="modelSheetVisible = true"
 			@open-plus="plusSheetVisible = true" @remove-attach="onRemoveAttach"></app-composer>
 
-		<app-run-sheet :visible="runSheetVisible" :device="device" :workspace="convWorkspace" :permission="permission"
-			:lock-env="true" @close="runSheetVisible = false" @update-permission="onUpdatePermission"></app-run-sheet>
+		<!-- 【2026-12-20】权限模式已迁到＋号弹层（与电脑控制同一套两级交互），run-sheet 只保留设备/工作空间两行 -->
+		<app-run-sheet ref="runSheetRef" :visible="runSheetVisible" :device="device" :workspace="convWorkspace"
+			:lock-env="true" @close="runSheetVisible = false"></app-run-sheet>
 
 		<app-model-sheet ref="modelSheetRef" :visible="modelSheetVisible" :model="model" :think="think" :context="context"
 			@close="modelSheetVisible = false" @change="onChangeModel"></app-model-sheet>
 
-		<app-plus-sheet ref="plusSheetRef" :visible="plusSheetVisible" :show-attach="true" :show-computer="true" :selected-skills="selectedSkills"
+		<app-plus-sheet ref="plusSheetRef" :visible="plusSheetVisible" :show-attach="true" :show-computer="true" :show-permission="true" :selected-skills="selectedSkills"
 			:connector-states="connectorStates" @close="plusSheetVisible = false"
 			@toggle-skill="onToggleSkill" @toggle-connector="onToggleConnector" @attach="onAttach"></app-plus-sheet>
 
@@ -262,7 +263,7 @@
 	} = useConversations()
 
 	const {
-		device, deviceOnline, workspace, permission,
+		device, deviceOnline, workspace,
 		model, think, context, selectedSkills, attachTag, connectorStates
 	} = env
 
@@ -298,6 +299,9 @@
 	/** 加号弹层实例：技能 / 连接器 / 电脑控制二级页先逐级回退，同上 */
 	type PlusSheetExposed = { handleBack: () => boolean }
 	const plusSheetRef = ref<PlusSheetExposed | null>(null)
+	/** 运行环境弹层实例：设备 / 工作空间二级页先逐级回退（同上，2026-12-21 补漏） */
+	type RunSheetExposed = { handleBack: () => boolean }
+	const runSheetRef = ref<RunSheetExposed | null>(null)
 	const plusSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const artifactSheetVisible: Ref<boolean> = ref<boolean>(false)
 	const bgTaskSheetVisible: Ref<boolean> = ref<boolean>(false)
@@ -441,6 +445,9 @@
 		listInertiaUntil = 0
 		listViewport = 0
 		listScrollTop = 0
+		// 基线随会话清零，且新会话首帧定位（initial-scroll-bottom）不保证派发 scroll 事件 →
+		// 必须先标成「未同步」，等真实 scroll 事件回来再启用绝对值抬升（见 listScrollSynced 注释）
+		listScrollSynced = false
 		earlierAutoArmed = true
 		// 补页配额按会话计：上一会话用掉的次数不得让新会话一进来就没得补
 		earlierFillAttempts = 0
@@ -481,11 +488,41 @@
 	const listTouching: Ref<boolean> = ref<boolean>(false)
 	/** touchend 后惯性保护窗：300ms 内的 scroll 事件仍按用户手势对待（批次窗同款） */
 	let listInertiaUntil: number = 0
+	/* 【声明顺序 · 2026-12-21 codereview】这组键盘状态必须早于【所有会读它们的函数】声明：
+	   UTS 把 script 顶层 let 编成按序初始化的 val，被早于声明的函数读到就是未初始化访问。
+	   · cardInputFocused 现在还被【onListTouchStart / onListTouchEnd】读（647 行，判「要不要收 composer」），
+	     而那两个函数在文件里位于本组声明【之前】——虽然只在用户手势时调用、setup 早已跑完，
+	     但依赖「调用时机」来保证声明顺序是脆的（改一次调用链就可能踩成启动期读取）；
+	     所以这里把整组状态整体上移到 listTouching 之后（所有列表手势函数之前），
+	     真正做到「先声明、后使用」，不再靠调用时序兜底。 */
+	/** ask 卡输入框当前是否持有焦点（键盘接管的主开关，也是「手势是否要收 composer」的判据） */
+	let cardInputFocused: boolean = false
+	let cardRawKbd: number = 0
+	let cardFocusInputId: string = ''
+	let cardFocusWindowHeight: number = -1
+	// 键盘弹出动画期间会连发多帧高度：逐帧滚动等于自己制造抖动，
+	// 统一延后到「最后一帧 + 120ms」再动（80ms 短于部分机型的帧间隔，会在动画中途多滚一次）
+	let cardScrollTimer: number = -1
+	/** 抬升重排配额：惯性窗内被挡下的那次抬升／基线未同步时的滚底补排，共用同一上限（绝不自激） */
+	let cardRevealRetries: number = 0
+	const CARD_REVEAL_MAX_RETRY = 3
+	/** 抬升后输入框底边与键盘顶的余量（px） */
+	const CARD_INPUT_GAP = 12
+
 	/** 列表视口高（onListScroll 首帧实测）：gap 判定必须扣视口，否则永远误判离底 */
 	let listViewport: number = 0
 	/** 列表当前 scrollTop（onListScroll 实测）：ask 卡键盘抬升要在【当前位置】上叠加差值，
 	 *  不能沿用滚底用的 10 万级 scrollTop 绑定值（那是震荡大数，不是真实位置）。 */
 	let listScrollTop: number = 0
+	/** listScrollTop 是否已被【实测同步】过（本次会话收到过至少一次 scroll 事件）。
+	 *  【2026-12-21 用户报障「点 ask 输入框 → 输入法闪现 → 消息内容被顶到顶部 → 打不了字」】
+	 *  :scroll-top 是【绝对位置】。切会话时 listScrollTop 被清 0（见 watch(activeId)），
+	 *  而新会话靠 initial-scroll-bottom 直接落到底部——首帧定位不保证派发 scroll 事件，
+	 *  于是基线还停在 0、真实位置却在底部几千 px：listScrollTop + delta 只有几百 px，
+	 *  list-view 一跳回会话开头（= 用户看到的「消息内容被顶到顶部」），
+	 *  聚焦的 list-item 出屏被原生回收 → input 节点销毁 → blur → 键盘收起（「输入法闪现」）。
+	 *  基线没同步过就绝不按绝对值滚：改走滚底（键盘等高占位已垫在列表尾，尾屏天然在键盘上方）。 */
+	let listScrollSynced: boolean = false
 	/** 到顶自动加载的「武装」位：自动触发一次后撤防，手势把列表带离顶部才重新武装
 	 *  （见 onListScroll 的连环抽干护栏）。切会话时恢复武装。 */
 	let earlierAutoArmed: boolean = true
@@ -573,6 +610,8 @@
 		measureListViewport()
 		const prevScrollTop: number = listScrollTop
 		listScrollTop = e.detail.scrollTop
+		// 收到真实 scroll 事件 = 基线可信（此后 revealCardInput 才允许按绝对值滚）
+		listScrollSynced = true
 		// 【到顶按需加载更早历史 · code review 修复】
 		// 旧实现要求「手势期间（手指按着 或 松手 300ms 惯性窗内）」才触发，于是
 		// 【快速甩动 fling 到顶】永远不加载——一次 fling 到顶通常耗时 0.5~2s，
@@ -614,6 +653,7 @@
 		measureListViewport()
 		const prevScrollTop: number = listScrollTop
 		listScrollTop = e.detail.scrollTop
+		listScrollSynced = true
 		// 惯性停稳时正好停在顶部（fling 到顶的最后一帧可能已在 onListScroll 里
 		// 判过，这里兜底一次）：位移判定与 onListScroll 同口径，撤防门禁同样生效。
 		const arrivedAtTop: boolean = listScrollTop <= 24 && prevScrollTop > 24
@@ -629,7 +669,13 @@
 		listTouching.value = true
 		// 【2026-12-02 报障①】键盘弹起时手指落在消息列表上 → 收起输入框（textarea 卸载 → 键盘收起），
 		// 列表的滚动手势不受影响。旧 catcher 方案正是为了「点空白收起」而生，却把滑动整段吞掉
-		if (expanded.value) expanded.value = false
+		// 【codereview P0 · 2026-12-21】ask 卡输入框【聚焦期间一律不收】：
+		//   点卡片输入框本身也是「手指落在消息列表上」（touchstart 冒泡到 list-view），
+		//   旧实现无条件 expanded=false → 底部 composer 的 textarea 被 v-if 摘掉 → 系统键盘收起，
+		//   紧接着卡内输入框又聚焦把键盘拉起来 = 用户看到的「输入法一闪」。
+		//   用户此刻的意图是「在卡片里打字」，不是「点空白收起」，这一下必须放过。
+		//   （读 cardInputFocused 安全：它只在用户手势/键盘事件里被调用，setup 早已跑完。）
+		if (expanded.value && !cardInputFocused) expanded.value = false
 	}
 
 	function onListTouchEnd(): void {
@@ -637,17 +683,16 @@
 		listInertiaUntil = Date.now() + 300
 	}
 
-	/* 【声明顺序】这两个状态必须早于 listMayFollow 声明：UTS 把 script 顶层 let 编成按序初始化的
-	   val，被【早于声明的函数】读到就是未初始化访问。键盘接管逻辑本身在下方 onInteractKeyboard 附近。 */
-	let cardInputFocused: boolean = false
-	let cardRawKbd: number = 0
-	let cardFocusInputId: string = ''
-	let cardFocusWindowHeight: number = -1
-	// 键盘弹出动画期间会连发多帧高度：逐帧滚动等于自己制造抖动，
-	// 统一延后到「最后一帧 + 120ms」再动（80ms 短于部分机型的帧间隔，会在动画中途多滚一次）
-	let cardScrollTimer: number = -1
-	/** 抬升后输入框底边与键盘顶的余量（px） */
-	const CARD_INPUT_GAP = 12
+	/* 【声明顺序】键盘接管状态已整体上移到 listTouching 之后（见该处注释）——
+	   本文件里所有读它们的函数（onListTouchStart / listMayFollow / revealCardInput /
+	   onInteractKeyboard）现在都在声明之后定义，不再依赖调用时序兜底。 */
+
+	/** 滚到底（唯一实现）：list-view 的 scroll-top 只在【绑定值变化】时生效，所以用 10 万级大数
+	 *  把列表夹到底部（不依赖任何真实位置假设，滚动事件再由 onListScroll 回填实测值）。
+	 *  限幅在 10 万~20 万间震荡：持续递增会累计到数百万，导致 list-view 内部状态异常（uni-ai-x 经验）。 */
+	function scrollListToTail(): void {
+		scrollTop.value = scrollTop.value > 100000 ? 100000 : scrollTop.value + 100000
+	}
 
 	/** 跟随判定：贴底 + 非手势期（含惯性保护窗）才允许程序滚底。
 	 *  【code review】ask 卡键盘【已弹起】期间一律不跟随：键盘抬升刚把输入框摆到键盘上方，
@@ -664,8 +709,7 @@
 		nextTick((): void => {
 			if (!listMayFollow()) return
 			bottomAnchorId.value = bottomAnchorId.value === 'msg-anchor-a' ? 'msg-anchor-b' : 'msg-anchor-a'
-			// 限幅在 10 万~20 万间震荡：持续递增会累计到数百万，导致 list-view 内部状态异常（uni-ai-x 经验）
-			scrollTop.value = scrollTop.value > 100000 ? 100000 : scrollTop.value + 100000
+			scrollListToTail()
 		})
 		if (scrollFixTimer !== -1) clearTimeout(scrollFixTimer)
 		scrollFixTimer = setTimeout((): void => {
@@ -673,7 +717,7 @@
 			if (!listMayFollow()) return
 			// 二次补滚：list-item 高度在首帧后还会变（流式 text 折行、图标字体异步就绪），
 			// 只滚一次会停在「差一点点到底」的位置，表现为「到最底部展示有问题」
-			scrollTop.value = scrollTop.value > 100000 ? 100000 : scrollTop.value + 100000
+			scrollListToTail()
 		}, 60)
 	})
 
@@ -718,6 +762,10 @@
 			return true
 		}
 		if (runSheetVisible.value) {
+			// 【2026-12-21 codereview 补漏】设备 / 工作空间二级页先逐级回退；只有已在一级才收起整层
+			//（改前无条件 runSheetVisible=false：用户在二级页按返回键「想退一步」却连一级入口一起丢了）
+			const run = runSheetRef.value
+			if (run != null && run.handleBack()) return true
 			runSheetVisible.value = false
 			return true
 		}
@@ -888,6 +936,7 @@
 		cardFocusWindowHeight = -1
 		cardRawKbd = 0
 		cardKbd.value = 0
+		cardRevealRetries = 0
 		if (cardScrollTimer !== -1) {
 			clearTimeout(cardScrollTimer)
 			cardScrollTimer = -1
@@ -918,11 +967,32 @@
 	 *       滚到底输入框照样被键盘盖住——滚了等于没滚；
 	 *    ② 每次都滚 = 与 list-view 的 scroll-anchoring 持续抢位移，闪屏的另一半真因。
 	 *  现在先实测输入框底边与「可见底边」的差值，差值 ≤ 1px 直接不动——多次调用天然幂等，
-	 *  键盘动画期间即使触发两三次也只有第一次真的产生位移。 */
+	 *  键盘动画期间即使触发两三次也只有第一次真的产生位移。
+	 *  【唯一例外 · 2026-12-21】滚动基线（listScrollTop）还没被任何 scroll 事件实测同步过时，
+	 *  不能按绝对值滚（会把列表拽回会话顶部，详见下方 !listScrollSynced 分支的注释），
+	 *  那一趟改走滚底——键盘等高占位已经垫在列表尾，滚到底同样满足「输入框在键盘上方」。 */
 	function revealCardInput(): void {
 		if (!cardInputFocused || cardFocusInputId.length === 0) return
-		// 手势期间（含惯性保护窗）不下发程序滚动，否则会打断用户正在进行的滑动
-		if (listTouching.value || Date.now() < listInertiaUntil) return
+		// 手势期间（含惯性保护窗）不下发程序滚动，否则会打断用户正在进行的滑动。
+		// 【2026-12-21】但绝不能把这次抬升直接丢掉：点输入框本身就是「手指落在消息列表上」
+		// （touchstart/touchend 冒泡到 list-view → 松手后还有 300ms 惯性窗），focus 与它几乎同帧，
+		// 抬升定时器 120ms 就到期 → 正落在窗内被挡下，此后再没有任何人重排抬升，
+		// 输入框就永久躺在键盘背后（表现为「键盘弹出来了却看不见自己在打什么」）。
+		// 现在把这一次挪到窗口结束后补做，重试有上限，绝不自激。
+		if (listTouching.value || Date.now() < listInertiaUntil) {
+			if (cardRevealRetries < CARD_REVEAL_MAX_RETRY) {
+				cardRevealRetries++
+				const wait: number = listTouching.value ? 160 : Math.max(40, listInertiaUntil - Date.now() + 40)
+				if (cardScrollTimer !== -1) clearTimeout(cardScrollTimer)
+				cardScrollTimer = setTimeout((): void => {
+					cardScrollTimer = -1
+					nextTick((): void => {
+						revealCardInput()
+					})
+				}, wait)
+			}
+			return
+		}
 		const listEl = uni.getElementById('app-chat-list')
 		const inputEl = uni.getElementById(cardFocusInputId)
 		if (listEl == null || inputEl == null) return
@@ -932,19 +1002,49 @@
 		// 只用 top+height 推算底边，不依赖 DOMRect.bottom（各端 DOMRect 字段集不完全一致）
 		const listBottom: number = listRect.top + listRect.height
 		const inputBottom: number = inputRect.top + inputRect.height
+		const listTop: number = listRect.top
 		let visibleBottom: number = listBottom
 		if (cardRawKbd > 0 && !cardViewportResized()) {
 			// 键盘浮在窗口底部：窗口底边往上减键盘高 = 键盘顶
 			visibleBottom = Math.min(visibleBottom, uni.getWindowInfo().windowHeight - cardRawKbd)
 		}
 		const delta: number = inputBottom + CARD_INPUT_GAP - visibleBottom
-		// 幂等靠几何差值：输入框已在键盘上方（delta ≤ 1）就什么都不做，
-		// 键盘动画期间即使触发两三次，也只有第一次真的产生位移
-		if (delta <= 1) return
-		const next: number = listScrollTop + delta
+		// 输入框被推到列表【可视区上方之外】的量（>0 = 顶边已越过列表顶边，用户看不见它了）。
+		// 【codereview P0 · 2026-12-21】上一版只有 `delta <= 1` 一个门禁：
+		//   delta 为负只说明「输入框底边在可见底边之上」——输入框位于屏幕中部时这就是【正常态】，
+		//   据此往回滚会把用户正在读的内容整屏拽走；反过来，真正「看不见」的情形
+		//   （探针滚底把输入框顶出屏幕）delta 同样为负，旧实现一律 return，
+		//   于是输入框一旦滚出去就【再没有任何一条路径把它拉回来】= 键盘弹着、输入框消失、
+		//   聚焦丢失（上一轮报障的残留路径；上一版结论里写的「已补往回滚的补正」在代码里并不存在）。
+		// 现在两条判据分开：delta > 1 往上抬（键盘盖住）；overTop > 1 往回滚（已滚出屏幕）。
+		const overTop: number = listTop + CARD_INPUT_GAP - inputRect.top
+		if (delta <= 1 && overTop <= 1) return
+		// 【2026-12-21 报障真因 · 基线未同步时绝不按绝对值滚】
+		// listScrollTop 只是 scroll 事件的实测缓存，切会话被清 0；若新会话靠
+		// initial-scroll-bottom 直接落到底部、首帧不派发 scroll 事件，基线就还是 0，
+		// 而真实位置在底部几千 px —— listScrollTop + delta 只有几百 px，
+		// list-view 会被一把拽回会话开头（「消息内容被顶到顶部」），聚焦的 list-item
+		// 出屏后被原生回收 → input 节点销毁 → blur → 键盘收起（「输入法闪现」）。
+		if (!listScrollSynced) {
+			// 只有【需要往上抬】才用滚底探针：垫在列表尾的键盘等高占位已经把尾屏顶到键盘上方，
+			// 滚到底天然满足「输入框在键盘上方」，且能逼出一次真实 scroll 事件把基线带回来。
+			// 【需要往回滚时绝不滚底】——那只会把它推得更远；这一趟什么都不做，
+			// 输入框还量得到说明它没被回收、聚焦仍在，等基线回来（下一拍补排）再按实测拉回。
+			if (delta > 1) scrollListToTail()
+			if (cardRevealRetries < CARD_REVEAL_MAX_RETRY) {
+				cardRevealRetries++
+				scheduleRevealCardInput()
+			}
+			return
+		}
+		const lifting: boolean = delta > 1
+		let next: number = lifting ? listScrollTop + delta : listScrollTop - overTop
+		if (next < 0) next = 0
 		// scroll-top 只在【绑定值发生变化】时生效；目标恰好等于当前绑定值时 list-view 不会动
-		// （真实位置可能已被手势改过），用 +1px 强制触发，1px 误差对「输入框露出键盘」无感知
-		scrollTop.value = next === scrollTop.value ? next + 1 : next
+		// （真实位置可能已被手势改过），用 1px 强制触发——方向必须跟着本次意图走，
+		// 往回滚时 +1 会朝反方向多滚 1px（抬升时同理），1px 误差对「露出输入框」无感知。
+		const nudged: number = lifting ? next + 1 : Math.max(0, next - 1)
+		scrollTop.value = next === scrollTop.value ? nudged : next
 		// 乐观回写：滚动事件不一定立刻回来，基准留着会让下一次重复计算同一个差值
 		listScrollTop = next
 	}
@@ -974,6 +1074,8 @@
 				cardFocusWindowHeight = uni.getWindowInfo().windowHeight
 				cardKbd.value = 0
 			}
+			// 新的一次聚焦 = 新的一轮抬升，重试配额重新给满
+			cardRevealRetries = 0
 			scheduleRevealCardInput()
 			// switching 只用于日志语义保留（键盘高度不变时不重置基线，见上）
 			if (switching) return
@@ -992,14 +1094,15 @@
 		if (height <= 0) cardFocusWindowHeight = uni.getWindowInfo().windowHeight
 		cardRawKbd = height
 		applyCardKbd()
-		if (height > 0) scheduleRevealCardInput()
+		if (height > 0) {
+			// 键盘动画每来一帧高度就是一轮新的抬升（最后一帧 + 120ms 才真的滚），配额重新给满
+			cardRevealRetries = 0
+			scheduleRevealCardInput()
+		}
 	}
 
-	/** 权限/技能/连接器：选中即生效，选择态由行内高亮/勾选体现，不弹「已切换」toast（失败提示保留） */
-	function onUpdatePermission(name: string): void {
-		env.setPermission(name)
-	}
-
+	/** 权限模式已迁到＋号弹层（app-plus-sheet）：提交/确认/行内失败都在组件内收口，
+	 *  app-chat 不再转发 update-permission（技能/连接器仍是宿主回写，见下方各自处理函数） */
 	/** 选中即生效，不关闭弹层；与首页同口径。
 	 *  kind 指明用户点的是哪一项——只有被点中的那项才算显式选择 */
 	function onChangeModel(nextModel: string, nextThink: string, nextContext: string, kind: ModelPickKind): void {

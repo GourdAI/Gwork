@@ -454,17 +454,25 @@ test('④ wire 文本注入 /id 前缀，展示名不参与路由', () => {
     // prefix 由 chip id 拼成
     assert.match(STREAMING_SRC, /for \(var ci = 0; ci < chipIds\.length; ci\+\+\) prefix \+= '\/' \+ chipIds\[ci\] \+ ' ';/,
         'prefix 必须是 "/id " 逐段拼接');
-    /* 【P0-C】prefix 不得直接抢行首：后端子代理路由（WebGate:786 / WsGate:255 /
-       CliShell:342）一律按 `startsWith("@")` + `indexOf(" ")` 剥 agentName，剥完才
-       交给命令/技能解析（SkillInvocation 又要求 startsWith("/")）。两道判定都锚在行首，
-       prefix 前置会把 @ 挤出首位 → agentName 恒 null → 子代理静默降级成普通提示词。 */
+    /* 【P0-C】prefix 不得直接抢行首：内核 `DirectSubagent::split` 按行首 `/` + 空白 +
+       非空正文剥子代理段，剥完才交给命令/技能解析。两道判定都锚在行首，prefix 前置会把
+       `/name` 挤出首位 → 路由恒 null → 子代理静默降级成普通提示词。 */
     assert.match(STREAMING_SRC, /text = agentSeg \+ prefix \+ text\.substring\(agentSeg\.length\);/,
-        'prefix 必须插在 @agentName 段之后（P0-C）');
+        'prefix 必须插在 /agentName 段之后（P0-C）');
     assert.ok(STREAMING_SRC.indexOf('text = prefix + text;') < 0,
-        'P0-C 回归：prefix 不得直接前置，否则顶掉行首的 @agentName');
-    // rawText 只喂折叠函数、不参与后端路由，须按它自己的行首独立判定
-    assert.match(STREAMING_SRC, /rawText = rawAgentSeg \+ prefix \+ rawText\.substring\(rawAgentSeg\.length\);/,
+        'P0-C 回归：prefix 不得直接前置，否则顶掉行首的 /agentName');
+    // 【2026-12 用户拍板】唤醒符改为 /：子代理段与技能 /id 同为斜杠开头，正则只认行首一段。
+    // 【codereview 2026-12-19 · P0】名字字符集必须与内核 `DirectSubagent::split` 逐字同源。
+    // 旧写法 `\S+` 比内核宽得多，把 `/design/lanhu 帮我看看`、`/usr/bin/env python` 也当成
+    // 子代理段 → ④c 的气泡回显按 agentSeg.length 切正文，那截用户手打的文字从气泡里消失。
+    assert.match(STREAMING_SRC, /var AGENT_SEG_RE = \/\^\\\/\[A-Za-z0-9_-\]\+\\s\+\/;/,
+        '子代理段的名字字符集必须与内核 DirectSubagent::split 同源（[A-Za-z0-9_-]）');
+    assert.match(STREAMING_SRC, /var agentSegMatch = AGENT_SEG_RE\.exec\(text\);/,
+        'text 必须用同源正则判定行首子代理段');
+    assert.match(STREAMING_SRC, /var rawSegMatch = AGENT_SEG_RE\.exec\(rawText\);/,
         'rawText 必须用自己的行首段（text 已 trim、rawText 未 trim，共用偏移会切错）');
+    assert.ok(STREAMING_SRC.indexOf('/^\\/\\S+\\s+/.exec(') < 0,
+        'P0 回归：\\S+ 字符集比内核宽，会把两级技能名/路径误判成子代理段');
     // 展示名不得进 wire：回显走 [名称]，wire 只有 id
     assert.ok(STREAMING_SRC.indexOf("prefix += '/' + chips[ck].name") < 0,
         '展示名不得混进 wire 文本（后端只认 id，混进去会静默降级成普通提示词）');
@@ -502,22 +510,80 @@ test('④c 气泡回显：用捕获快照 + 去前缀正文，不查 DOM、不�
         'P2 回归：不得再用已被折叠清空的 inputEl.value 拼回显');
 });
 
-test('④d 折叠超长输入后仍补回 @段 + /id 前缀，技能与子代理都不静默失效', () => {
+test('④d 折叠超长输入后仍补回子代理段 + /id 前缀，技能与子代理都不静默失效', () => {
     const folded = STREAMING_SRC.slice(STREAMING_SRC.indexOf('if (folded === true) {'));
     assert.match(folded, /if \(chipIds\.length > 0 \|\| agentSeg\) text = agentSeg \+ prefix \+ text;/,
-        '折叠替换正文后必须补回 @段与技能前缀，否则 chip/子代理还挂在界面上却没发出去');
+        '折叠替换正文后必须补回子代理段与技能前缀，否则 chip/子代理还挂在界面上却没发出去');
     assert.ok(folded.indexOf('text = prefix + text;') < 0,
-        'P0-C 回归：折叠分支同样不得让 prefix 抢在 @段之前');
+        'P0-C 回归：折叠分支同样不得让 prefix 抢在子代理段之前');
 });
 
-test('④e 只选子代理没写正文：就地拦下并提示，不得把 "@general" 当普通文本发出去', () => {
-    /* 后端三处（WebGate:786 / WsGate:255 / CliShell:342）都要求 startsWith("@") 且
-       indexOf(" ") > 0 才剥得出 agentName；"@general" 没有空格 → 整串被当提示词发给
-       主代理。而 getInputText() 是 trim 过的，replaceCmdToken 补的尾随空格救不了这一种。 */
-    assert.match(STREAMING_SRC, /if \(!agentSeg && \/\^@\\S\+\$\/\.test\(text\)\) \{/,
-        '必须识别「只剩裸 @子代理名」这一种输入');
+test('④e 只选子代理没写正文：就地拦下并提示；裸命令/技能绝不能被吞掉', () => {
+    /* 内核 `DirectSubagent::split` 要求行首 `/name` 后必须跟空白 + 非空正文；"/general"
+       没有空白 → 形态不成立 → 整串被当提示词发给主代理。而 getInputText() 是 trim 过的，
+       replaceCmdToken 补的尾随空格救不了这一种。
+
+       【codereview 2026-12-19 · P0】拦截**只能**对已注册子代理生效。上一版用 `^\/\S+$`
+       判「任何行首斜杠 token」，于是用户手打的裸 `/clear` `/rerun` `/continue` `/compact`
+       `/rewind` 和裸两级技能名 `/design/lanhu` 全部被这条软拦截吞掉 —— 它们本该原样发给
+       内核（命令由 handle_slash_command 派发），却只弹一句「请填写要交给子代理的任务内容」
+       而一个字都没发出去。这是把唤醒符从 `@` 改成 `/` 时引入的回归。
+
+       本测试真跑判定逻辑（不锁源码形状），双向断言。 */
+    const sandbox = {
+        commandList: [
+            { name: 'general', type: 'subagent' },
+            { name: 'explore', type: 'subagent' },
+            { name: 'pdf', type: 'skill' },
+            { name: 'compact', type: 'command' }
+        ],
+        showToast() { sandbox._toasted = true; },
+        GourdI18n: { t: (k) => k }
+    };
+    vm.createContext(sandbox);
+    /* 直接切**生产源码**的两个函数真跑（不在测试里复刻判定）。在测试里复刻过的判定，
+       源码漂移时测试照样绿 —— 这正是这个 P0 能溜过上一轮测试的原因。 */
+    const src = sliceFunction(STREAMING_SRC, 'function subagentNames() {', 'subagentNames')
+        + '\n' + sliceFunction(STREAMING_SRC, 'function isBareSubagentSelection(text) {', 'isBareSubagentSelection')
+        + '\nthis.isBareSubagentSelection = isBareSubagentSelection;';
+    vm.runInContext(src, sandbox, { filename: 'subagent-guard' });
+
+    // ① 真子代理、没正文 → 必须拦下
+    assert.strictEqual(sandbox.isBareSubagentSelection('/general'), true, '裸 /general 必须被拦下');
+    assert.strictEqual(sandbox.isBareSubagentSelection('/explore'), true, '任何已注册子代理都适用');
+
+    // ② 裸命令 / 裸技能 —— 必须放行，一个字都不能吞（P0 回归钉）
+    for (const t of ['/clear', '/rerun', '/continue', '/compact', '/rewind', '/design/lanhu', '/usr/bin/env']) {
+        assert.strictEqual(sandbox.isBareSubagentSelection(t), false,
+            t + ' 不是子代理，必须原样发给内核（命令/技能/路径不得被软拦截吞掉）');
+    }
+    // ③ 带正文或含斜杠的名字，形态上就不是「裸选择」，一律放行
+    assert.strictEqual(sandbox.isBareSubagentSelection('/general 帮我查'), false);
+    assert.strictEqual(sandbox.isBareSubagentSelection('普通正文'), false);
+    assert.strictEqual(sandbox.isBareSubagentSelection(''), false);
+
+    // ④ 名单未加载（面板还没拉回来）时必须放行：宁可漏一次子代理选择（后端还会回
+    //    unresolvedAgent 提示），也绝不吞掉用户的命令/技能。
+    sandbox.commandList = [];
+    assert.strictEqual(sandbox.isBareSubagentSelection('/general'), false, '名单未加载时不得拦截');
+    assert.strictEqual(sandbox.isBareSubagentSelection('/clear'), false, '名单未加载时命令当然也不拦');
+
+    // ⑤ 发送链路必须真的调用这个判定（抽出来的函数不能是死代码），且必须给出提示
+    assert.match(STREAMING_SRC, /if \(!agentSeg && isBareSubagentSelection\(userTyped\)\) \{/,
+        'sendMessage 必须用 isBareSubagentSelection 判定，否则抽出来的函数是死代码');
     assert.match(STREAMING_SRC, /showToast\(GourdI18n\.t\('streaming\.subagent_needs_content'\)/,
-        '必须给出可行动的提示，而不是静默把 @name 发给主代理');
+        '必须给出可行动的提示，而不是静默把 /name 发给主代理');
+
+    /* ⑥ 判定必须基于 userTyped（注入 chip 前缀之前的原文），绝不能基于 text。
+       挂了技能 chip 时 text 已被改写成 `/id …`，裸 `/general` 变成 `/pdf /general` →
+       形态不再匹配 → 守卫放行 → 内核按技能名解析、子代理静默降级，且后端
+       `unroutable_mention` 因该名字是技能而返回 None，连提示都没有。这条路径只有这一道关。 */
+    const sendSrc = sliceFunction(STREAMING_SRC, 'function sendMessage(forceQueue) {', 'sendMessage');
+    assert.ok(sendSrc.indexOf('isBareSubagentSelection(userTyped)') >= 0,
+        '守卫必须判定 userTyped：基于 text 会在「裸子代理名 + 技能 chip」时漏判');
+    assert.ok(sendSrc.indexOf('isBareSubagentSelection(text)') < 0,
+        'P0 回归：基于 text 判定会在挂了 chip 时被子代理段之外的前缀绕过');
+
     // 提示文案键必须在 12 份语言包都在位（locale-parity 护栏同口径，缺则界面显示裸键）
     const localeDir = path.join(uiRoot, 'locales');
     for (const f of fs.readdirSync(localeDir).filter((n) => n.endsWith('.json'))) {
@@ -525,6 +591,30 @@ test('④e 只选子代理没写正文：就地拦下并提示，不得把 "@gen
         assert.ok(obj.streaming && typeof obj.streaming.subagent_needs_content === 'string'
                 && obj.streaming.subagent_needs_content.length > 0,
             f + ' 缺 streaming.subagent_needs_content，界面会显示裸键');
+    }
+    // 旧的无条件拦截写法不得回流
+    assert.ok(STREAMING_SRC.indexOf('/^\\/\\S+$/.test(text)') < 0,
+        'P0 回归：`^\\/\\S+$` 会把裸命令与裸技能一起吞掉');
+});
+
+test('④f /子代理名 解析不到时必须给出提示，不得静默降级成普通消息', () => {
+    /* 行首 `/name 正文` 形态成立但后端花名册里没有这个名字（未注册 / 已停用 /
+       面板与运行根不一致）时，`DirectSubagent::parse` 返回 None，整条消息原样当普通
+       提示词发给主代理，`/name` 还留在正文里，界面上没有任何异常。后端随 200 回传
+       `data.unresolvedAgent`，前端必须据此提示一次（只提示不拦截：行首 `/word`
+       也可能是普通正文或路径）。唤醒符 2026-12 起为 `/`，`@` 已退役。 */
+    const src = sliceFunction(STREAMING_SRC, 'function sendWithFormDataGrouped(sess, text, filesToSend) {', 'sendWithFormDataGrouped');
+    assert.match(src, /var unresolved = st\.data && st\.data\.unresolvedAgent;/,
+        '必须读取后端回传的 unresolvedAgent，否则「选了子代理却没生效」永远无声');
+    assert.match(src, /showToast\(GourdI18n\.t\('streaming\.subagent_not_found', unresolved\), 'warning'\)/,
+        '必须提示未找到的子代理名');
+    // 提示文案键必须在 12 份语言包都在位，且带 {0} 占位符（缺则界面显示裸键或名字丢失）
+    const localeDir = path.join(uiRoot, 'locales');
+    for (const f of fs.readdirSync(localeDir).filter((n) => n.endsWith('.json'))) {
+        const obj = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+        assert.ok(obj.streaming && typeof obj.streaming.subagent_not_found === 'string'
+                && obj.streaming.subagent_not_found.indexOf('{0}') >= 0,
+            f + ' 缺 streaming.subagent_not_found 或少了 {0} 占位符');
     }
 });
 
@@ -559,10 +649,14 @@ test('⑤ findCmdTriggerToken 真跑：任意位置可反复触发', () => {
     // 技能名可含 /（两级组织）→ 整段命中，不得被名字内部的 / 截断
     assert.deepStrictEqual(tok('/design/lanhu', 13), { start: 0, end: 13, trigger: '/' },
         '两级组织技能名必须整段命中，否则回填会算错前缀位置');
-    // @ 子代理同口径
-    assert.deepStrictEqual(tok('请 @agent 做', 8), { start: 2, end: 8, trigger: '@' });
-    assert.deepStrictEqual(tok('请@agent', 6), { start: 1, end: 6, trigger: '@' },
-        '中文字后紧接的 @ 同样必须触发');
+    // 【2026-12 用户拍板】@ 已彻底移除，不再是触发符
+    assert.strictEqual(tok('请 @agent 做', 8), null, '@ 不再触发面板');
+    assert.strictEqual(tok('请@agent', 6), null, '@ 不再触发面板');
+    // 子代理改用 / 唤醒，与技能同口径
+    assert.deepStrictEqual(tok('请 /agent 做', 8), { start: 2, end: 8, trigger: '/' },
+        '子代理现在也用 / 触发');
+    assert.deepStrictEqual(tok('请/agent', 6), { start: 1, end: 6, trigger: '/' },
+        '中文字后紧接的 / 同样必须触发');
     // 不得误判：路径、URL、词内 / 都不是触发段（兜底扫描的护栏）
     assert.strictEqual(tok('见 a/b 目录', 8), null, '词内 / 不得误触发');
     assert.strictEqual(tok('http://x.com', 12), null, 'URL 里的 / 不得误触发');
@@ -600,22 +694,25 @@ test('⑤c 面板展示名 + id 小标签：主视觉是可读名，id 只作核
     const show = sliceFunction(HISTORY_SRC, 'function showCmdComplete(inputEl, completeEl, prefix) {', 'showCmdComplete');
     assert.match(show, /var display = String\(cmd\.displayName \|\| name\);/,
         '技能显示名优先使用 displayName，缺失回退 id');
-    assert.match(show, /escapeHtml\(type === 'command' \? '\/' \+ marker : trigger \+ marker\)/,
-        '内建命令只显示一个 /，其他类型使用当前触发符');
+    assert.match(show, /escapeHtml\('\/' \+ marker\)/,
+        '所有类型统一只显示一个 /（@ 已移除，不再按触发符变化）');
     assert.match(show, /activeToken = findCmdTriggerToken\(inputEl\)/,
         '按钮触发时必须从光标位置读取现有 token，避免拼出 //command');
     assert.match(show, /class="cmd-id-tag"/, 'id 小标签仍要在，供用户核对到底选了哪个技能');
     // 过滤必须同时吃 id 与展示名：面板改成中文名后，只按 id 过滤会让中文输入永远筛不中
     assert.match(show, /name\.toLowerCase\(\)\.indexOf\(query\) >= 0 \|\| display\.toLowerCase\(\)\.indexOf\(query\) >= 0/,
         '过滤需按 name 或展示名任意包含匹配');
-    assert.match(show, /var query = prefix\.substring\(1\)\.toLowerCase\(\);/,
+    assert.match(show, /var query = prefix\.replace\(\/\^\[\/@\]\/, ''\)\.toLowerCase\(\);/,
         'show 自己剥触发符：调用方传整段 token 才对得上');
 });
 
 test('⑤d 自动化宿主中命令单斜线、代理置于行首并替换旧路由', () => {
     const sandbox = {
         welcomeInput: {}, chatInput: {}, cmdActiveIndex: 0, cmdVisibleItems: [], cmdTrigger: '/',
-        autoResize() {}, hideCmdCompleteFor() {}, addSkillChip() {}
+        autoResize() {}, hideCmdCompleteFor() {}, addSkillChip() {},
+        /* 【codereview 2026-12-19 · P1】旧路由只在「行首名字是已注册子代理」时才剥，
+           故沙箱必须提供花名册（与 app-history.js 的 commandList 同一份全局）。 */
+        commandList: [{ name: 'agent', type: 'subagent' }, { name: 'old', type: 'subagent' }]
     };
     vm.createContext(sandbox);
     const signatures = [
@@ -633,8 +730,18 @@ test('⑤d 自动化宿主中命令单斜线、代理置于行首并替换旧路
         return input.value;
     };
     assert.equal(pick('/co', 'command', 'compact'), '/compact ');
-    assert.equal(pick('later /ag', 'subagent', 'agent'), '@agent later ');
-    assert.equal(pick('@old body /ag', 'subagent', 'agent'), '@agent body ');
+    assert.equal(pick('later /ag', 'subagent', 'agent'), '/agent later ');
+    assert.equal(pick('/old body /ag', 'subagent', 'agent'), '/agent body ',
+        '已注册的旧子代理路由必须被剥掉');
+    // 【codereview 2026-12-19 · P1】用户手打的行首斜杠段不是旧路由，必须原样保留。
+    // 旧实现 `^\s*[@/]\S+` 无条件吃行首 token：换成 `/` 唤醒后会把 `/clear 帮我看看`、
+    // `/design/lanhu 帮我看看`、`/usr/bin/env python` 的行首段吞掉，用户输入凭空消失。
+    assert.equal(pick('/clear 帮我看看 /ag', 'subagent', 'agent'), '/agent /clear 帮我看看 ',
+        '用户手打的内建命令不得被当成旧路由剥掉');
+    assert.equal(pick('/design/lanhu 帮我看看 /ag', 'subagent', 'agent'), '/agent /design/lanhu 帮我看看 ',
+        '两级技能名不得被当成旧路由剥掉');
+    assert.equal(pick('/usr/bin/env python /ag', 'subagent', 'agent'), '/agent /usr/bin/env python ',
+        '路径不得被当成旧路由剥掉');
 });
 
 /* =====================================================================
@@ -655,15 +762,19 @@ function loadFindToken(src) {
     };
 }
 
-test('⑤e 【P0-B】子代理可反复触发：旧 @name 粘住中文后，再打的 @ 必须能检出', () => {
+test('⑤e 【P0-B】子代理可反复触发：旧 /name 粘住中文后，再打的 / 必须能检出', () => {
     const tok = loadFindToken();
-    /* 病根：中文不按空格分词，回填出的 "@general" 与紧接输入的正文粘成同一个 token。
-       旧实现「token 以 @ 开头就无条件整段命中」会让后打的 @ 永远被旧 token 遮住 ——
+    /* 病根：中文不按空格分词，回填出的 "/general" 与紧接输入的正文粘成同一个 token。
+       旧实现「token 以触发符开头就无条件整段命中」会让后打的 / 永远被旧 token 遮住 ——
        表现正是用户报的「子代理只能触发一次」。必须回扫到最后一个真触发符。 */
-    assert.deepStrictEqual(tok('@general帮我查一下@', 14), { start: 13, end: 14, trigger: '@' },
-        'P0-B：粘住中文后再打的 @ 检不出来 = 子代理只能触发一次');
-    assert.deepStrictEqual(tok('@general帮我查一下@gen', 17), { start: 13, end: 17, trigger: '@' },
-        '第二个子代理必须能正常筛选（start 指向新 @，query=gen）');
+    assert.deepStrictEqual(tok('/general帮我查一下/', 14), { start: 13, end: 14, trigger: '/' },
+        'P0-B：粘住中文后再打的 / 检不出来 = 子代理只能触发一次');
+    assert.deepStrictEqual(tok('/general帮我查一下/gen', 17), { start: 13, end: 17, trigger: '/' },
+        '第二个子代理必须能正常筛选（start 指向新 /，query=gen）');
+    // 【2026-12 用户拍板】@ 彻底移除：它不再是触发符，也不得遮住后续的 /
+    assert.strictEqual(tok('@general帮我查一下@', 14), null, '@ 已不再唤醒子代理');
+    assert.deepStrictEqual(tok('@general帮我查一下/', 14), { start: 13, end: 14, trigger: '/' },
+        '普通 @ 文本不得遮住用户新打的 /');
     // 触发符仍必须能按中文展示名筛选：token 以 / 开头、内部无触发符时整段命中
     assert.deepStrictEqual(tok('/设计', 3), { start: 0, end: 3, trigger: '/' },
         '按中文展示名筛技能不得因新规则失效');
@@ -690,8 +801,9 @@ test('⑤f 【P0-A】子代理回填后必须留空格：after 为空串时同�
         return el;
     };
     /* 选完候选时光标通常在末尾 → after === ''（falsy）。旧条件多写了个 `after &&`，
-       于是不补空格 → 用户接着打字就粘成 "@general帮我查一下" → 后端 indexOf(" ") == -1
-       → agentName 恒 null，子代理从未被调用，整串还被当提示词发给主代理。 */
+       于是不补空格 → 用户接着打字就粘成 "/general帮我查一下" → 内核 `split` 取不到
+       空白后的正文 → 路由恒 None，子代理从未被调用，整串还被当提示词发给主代理。
+       唤醒符 2026-12 起为 `/`，`@` 已退役。 */
     const el = mk('@', 1);
     sandbox.rep(el, { start: 0, end: 1, trigger: '@' }, '@general');
     assert.strictEqual(el.value, '@general ',

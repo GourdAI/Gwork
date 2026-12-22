@@ -101,7 +101,8 @@
     "backend_start_failed": "Αποτυχία εκκίνησης backend",
     "waiting_for_feishu_message": "Αναμονή επιβεβαίωσης μηνύματος Feishu…",
     "waiting_for_dingtalk_message": "Αναμονή επιβεβαίωσης μηνύματος DingTalk…",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Ο υπο-πράκτορας /{0} δεν βρέθηκε — στάλθηκε ως κανονικό μήνυμα."
   },
   "history": {
     "new_chat": "Νέα Συνομιλία",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Προεπιλογή",
         "desc": "Χρήση της προεπιλεγμένης συμπεριφοράς του μοντέλου"
+      },
+      "none": {
+        "label": "Ανενεργό",
+        "desc": "Απενεργοποίηση λειτουργίας σκέψης"
+      },
+      "on": {
+        "label": "Ενεργό",
+        "desc": "Ενεργοποίηση λειτουργίας σκέψης"
       },
       "minimal": {
         "label": "Ελάχιστη",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Ιστορικό εκτελέσεων",
-      "view": "Ιστορικό εκτελέσεων",
-      "close": "Κλείσιμο",
       "empty": "Δεν υπάρχουν εκτελέσεις ακόμη",
       "load_failed": "Αποτυχία φόρτωσης ιστορικού εκτελέσεων",
-      "detail_failed": "Αποτυχία φόρτωσης αυτής της εκτέλεσης",
-      "open": "Προβολή αυτής της εκτέλεσης",
       "just_now": "Μόλις τώρα",
       "running_hint": "Η εργασία εκτελείται. Το πάνελ θα ανανεωθεί αυτόματα.",
       "status_completed": "Ολοκληρώθηκε",
@@ -1331,12 +1336,7 @@
       "iteration": "Εκτέλεση #{0}",
       "duration": "Διάρκεια {0}",
       "goal_achieved": "Ο στόχος επιτεύχθηκε",
-      "prompt": "Οδηγία εργασίας",
-      "result": "Αποτέλεσμα",
-      "no_result": "Αυτή η εκτέλεση δεν παρήγαγε αποτέλεσμα",
-      "steps": "Κλήσεις εργαλείων ({0})",
-      "steps_empty": "Καμία κλήση εργαλείου σε αυτή την εκτέλεση",
-      "open_chat": "Άνοιγμα στη συνομιλία"
+      "no_result": "Αυτή η εκτέλεση δεν παρήγαγε αποτέλεσμα"
     },
     "title": "Προγραμματισμένες εργασίες",
     "desc": "Δημιουργήστε προγραμματισμένες εργασίες και αφήστε το AI να τις εκτελεί αυτόματα.",

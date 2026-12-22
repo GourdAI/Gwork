@@ -192,7 +192,11 @@ pub fn parse_detect(stdout: &str) -> Result<RemoteEnv> {
     }
     let opt = |s: &str| {
         let t = s.trim();
-        if t.is_empty() { None } else { Some(t.to_string()) }
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
     };
     let version_line = parts[3].trim();
     Ok(RemoteEnv {
@@ -217,7 +221,11 @@ pub fn parse_java_version_line(line: &str) -> Option<u32> {
     let rest = &line[q1 + 1..];
     let q2 = rest.find('"')?;
     let ver = &rest[..q2];
-    let lead_digits = |s: &str| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+    let lead_digits = |s: &str| {
+        s.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+    };
     let segs: Vec<&str> = ver.split('.').collect();
     let first = lead_digits(segs.first()?);
     let major = if first == "1" {
@@ -343,7 +351,10 @@ async fn deploy_archive(
     let _ = exec_ch
         .exec(&format!("mkdir -p {} 2>/dev/null || true", sh(base)))
         .await;
-    match exec_ch.exec(&format!("mkdir {} 2>/dev/null", sh(&lock_dir))).await {
+    match exec_ch
+        .exec(&format!("mkdir {} 2>/dev/null", sh(&lock_dir)))
+        .await
+    {
         Ok(r) if r.exit_code == 0 => { /* 拿到锁，正常部署 */ }
         _ => {
             // 锁被占：另一部署者在跑。等待其完成（指纹文件出现）或超时接管。
@@ -370,11 +381,7 @@ async fn deploy_archive(
                     // 2 分钟无进展：持有者大概率已死，破锁接管（残留 staging 由
                     // 本轮 rm -rf 清理，锁目录由 switch 尾段 rmdir）
                     let _ = exec_ch
-                        .exec(&format!(
-                            "rm -rf {} {}",
-                            sh(&lock_dir),
-                            sh(&staging)
-                        ))
+                        .exec(&format!("rm -rf {} {}", sh(&lock_dir), sh(&staging)))
                         .await;
                     let retry = exec_ch
                         .exec(&format!("mkdir {} 2>/dev/null", sh(&lock_dir)))
@@ -384,9 +391,7 @@ async fn deploy_archive(
                             break; // 破锁成功，继续部署
                         }
                     }
-                    return Err(anyhow!(
-                        "部署锁竞争超时（另一部署进程可能仍在运行）"
-                    ));
+                    return Err(anyhow!("部署锁竞争超时（另一部署进程可能仍在运行）"));
                 }
             }
         }
@@ -399,7 +404,19 @@ async fn deploy_archive(
     // （含断线自动重连）在锁等待循环里空转满 2 分钟才破锁接管，用户视角是
     // 「上次失败后重连卡死两分钟」。锁语义是「部署者活着」，部署者已退出
     // 就该立即释放，不该靠下一次连接的超时兜底。
-    let deploy_res = deploy_archive_locked(exec_ch, base, fingerprint, tar_bytes, uploader, progress, &version_dir, &staging, &realroot, &lock_dir).await;
+    let deploy_res = deploy_archive_locked(
+        exec_ch,
+        base,
+        fingerprint,
+        tar_bytes,
+        uploader,
+        progress,
+        &version_dir,
+        &staging,
+        &realroot,
+        &lock_dir,
+    )
+    .await;
     if deploy_res.is_err() {
         let _ = exec_ch
             .exec(&format!("rmdir {} 2>/dev/null || true", sh(&lock_dir)))
@@ -427,7 +444,9 @@ async fn deploy_archive_locked(
     // 2. 上传 tar.gz 到远端临时文件（通道各自的 upload 实现）
     let tar_remote = format!("{}/{}.tar.gz", base, fingerprint);
     progress(0, total);
-    uploader.upload(tar_remote.clone(), tar_bytes, &mut *progress).await?;
+    uploader
+        .upload(tar_remote.clone(), tar_bytes, &mut *progress)
+        .await?;
     progress(total, total);
 
     // 3. 解包 + 验收 + 写指纹 + 原子切换 current（单条 shell 保证原子性）
@@ -685,7 +704,10 @@ pub fn preinstalled_version_matches(remote_version: &str, local_version: &str) -
         s.split(|c: char| !c.is_ascii_digit() && c != '.')
             .find(|t| {
                 let parts: Vec<&str> = t.split('.').collect();
-                parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
             })
             .map(|t| t.to_string())
     }
@@ -807,7 +829,7 @@ pub fn preinstalled_start_command(
             pidfile = pidfile,
         ),
     }
-    }
+}
 
 /// 预装模式的停止命令：与部署模式同构（PID 由启动命令回传）。
 pub fn preinstalled_stop_command(pid: u32) -> String {
@@ -857,7 +879,10 @@ mod tests {
         };
         assert_eq!(remote_install_root(&env), "/home/dev/.gwork/remote");
         // 家目录带尾斜杠也收敛
-        let env2 = RemoteEnv { home: "/home/dev/".into(), ..env };
+        let env2 = RemoteEnv {
+            home: "/home/dev/".into(),
+            ..env
+        };
         assert_eq!(remote_install_root(&env2), "/home/dev/.gwork/remote");
     }
 
@@ -890,8 +915,15 @@ mod tests {
         assert!(cmd.contains("GWORK_REMOTE_DEPLOYED=1"), "{}", cmd);
         assert!(cmd.contains("--remote-deployed"), "{}", cmd);
         // 凭据经 GWORK_WEB_AUTH 环境变量（P1-3 修复：不进命令行，ps -ef 不可见）
-        assert!(cmd.contains("GWORK_WEB_AUTH='u:p'"), "凭据必须经环境变量注入: {}", cmd);
-        assert!(!cmd.contains("-Dgwork.web.auth="), "凭据不得出现在命令行参数里（ps 泄漏面）");
+        assert!(
+            cmd.contains("GWORK_WEB_AUTH='u:p'"),
+            "凭据必须经环境变量注入: {}",
+            cmd
+        );
+        assert!(
+            !cmd.contains("-Dgwork.web.auth="),
+            "凭据不得出现在命令行参数里（ps 泄漏面）"
+        );
         // web 子命令 + 端口（Rust CLI 的 serve_mode 解析形态）
         assert!(cmd.contains("web 18080"), "{}", cmd);
         // 内核二进制走 current 软链（版本化安装根）
@@ -933,7 +965,13 @@ mod tests {
         };
         let cmd = backend_start_command(&env, "/r", 1, "u", "p")
             .expect("内核是静态二进制，无 Java 也必须能组装启动命令");
-        for banned in ["java", "-jar", "-Xmx", "preferIPv4Stack", "JAVA_TOOL_OPTIONS"] {
+        for banned in [
+            "java",
+            "-jar",
+            "-Xmx",
+            "preferIPv4Stack",
+            "JAVA_TOOL_OPTIONS",
+        ] {
             assert!(
                 !cmd.contains(banned),
                 "内核启动命令不得含 JVM 痕迹 `{}`: {}",
@@ -947,7 +985,8 @@ mod tests {
     #[test]
     fn both_start_modes_agree_on_the_load_bearing_parts() {
         let env = env_for_test();
-        let deployed = backend_start_command(&env, "/home/dev/.gwork/remote", 18080, "u", "p").unwrap();
+        let deployed =
+            backend_start_command(&env, "/home/dev/.gwork/remote", 18080, "u", "p").unwrap();
         let preinstalled = preinstalled_start_command(&env, 18080, "u", "p", KernelFlavor::Rust);
         for needle in [
             "mkdir -p",
@@ -959,8 +998,18 @@ mod tests {
             "server.log",
             "2>&1",
         ] {
-            assert!(deployed.contains(needle), "部署模式缺 `{}`: {}", needle, deployed);
-            assert!(preinstalled.contains(needle), "预装模式缺 `{}`: {}", needle, preinstalled);
+            assert!(
+                deployed.contains(needle),
+                "部署模式缺 `{}`: {}",
+                needle,
+                deployed
+            );
+            assert!(
+                preinstalled.contains(needle),
+                "预装模式缺 `{}`: {}",
+                needle,
+                preinstalled
+            );
         }
         // 预装模式跑的是 PATH 上的 gwork，不是版本化安装根里的那份
         assert!(preinstalled.contains("gwork web"), "{}", preinstalled);
@@ -990,10 +1039,7 @@ mod tests {
             !wait_body.contains("probe_command"),
             "就绪探活不得再走远端 shell 探针"
         );
-        let health = src
-            .split("fn spawn_health_probe")
-            .nth(1)
-            .unwrap_or("");
+        let health = src.split("fn spawn_health_probe").nth(1).unwrap_or("");
         assert!(
             !health.contains("probe_command"),
             "健康探活不得再走远端 shell 探针"
@@ -1019,8 +1065,15 @@ mod tests {
         let cmd = preinstalled_start_command(&env_for_test(), 18081, "u", "p", KernelFlavor::Rust);
         // 凭据经 GWORK_WEB_AUTH 环境变量（P1-3 修复：命令行参数在 ps -ef 下对同机
         // 所有用户可见）
-        assert!(cmd.contains("GWORK_WEB_AUTH='u:p'"), "凭据必须走环境变量: {}", cmd);
-        assert!(!cmd.contains("-Dgwork.web.auth="), "凭据不得出现在命令行参数（ps 泄漏面）");
+        assert!(
+            cmd.contains("GWORK_WEB_AUTH='u:p'"),
+            "凭据必须走环境变量: {}",
+            cmd
+        );
+        assert!(
+            !cmd.contains("-Dgwork.web.auth="),
+            "凭据不得出现在命令行参数（ps 泄漏面）"
+        );
         // 远端标记：环境变量 + 命令行标志双写（与部署模式同口径）
         assert!(cmd.contains("GWORK_REMOTE_DEPLOYED=1"), "{}", cmd);
         assert!(cmd.contains("--remote-deployed"), "{}", cmd);
@@ -1046,7 +1099,12 @@ mod tests {
     fn rust_preinstalled_start_carries_no_jvm_injection() {
         let cmd = preinstalled_start_command(&env_for_test(), 1, "u", "p", KernelFlavor::Rust);
         for banned in ["JAVA_TOOL_OPTIONS", "-Dgwork.", "preferIPv4Stack", "-jar"] {
-            assert!(!cmd.contains(banned), "不得含 JVM 注入痕迹 `{}`: {}", banned, cmd);
+            assert!(
+                !cmd.contains(banned),
+                "不得含 JVM 注入痕迹 `{}`: {}",
+                banned,
+                cmd
+            );
         }
     }
 
@@ -1061,7 +1119,11 @@ mod tests {
     fn java_preinstalled_start_injects_system_properties() {
         let cmd = preinstalled_start_command(&env_for_test(), 18082, "u", "p", KernelFlavor::Java);
         assert!(cmd.contains("JAVA_TOOL_OPTIONS="), "{}", cmd);
-        assert!(cmd.contains("-Dgwork.home=/home/dev/.gwork-remote"), "{}", cmd);
+        assert!(
+            cmd.contains("-Dgwork.home=/home/dev/.gwork-remote"),
+            "{}",
+            cmd
+        );
         assert!(cmd.contains("-Dgwork.remote=true"), "{}", cmd);
         // WSL2 双栈 P0：JVM 通配 bind 走 AF_INET6 → Windows 侧 127.0.0.1 不可达。
         // Rust 分支不需要（内核自己绑 127.0.0.1），Java 分支必须保留。
@@ -1070,7 +1132,11 @@ mod tests {
         // 凭据仍走 GWORK_WEB_AUTH，绝不进 JAVA_TOOL_OPTIONS（否则 "Picked up …"
         // 那行日志会把凭据明文永久写进远端 server.log）。
         assert!(cmd.contains("GWORK_WEB_AUTH='u:p'"), "{}", cmd);
-        assert!(!cmd.contains("-Dgwork.web.auth="), "凭据不得进系统属性: {}", cmd);
+        assert!(
+            !cmd.contains("-Dgwork.web.auth="),
+            "凭据不得进系统属性: {}",
+            cmd
+        );
         let tool_opts = cmd
             .split("JAVA_TOOL_OPTIONS=")
             .nth(1)
@@ -1078,7 +1144,11 @@ mod tests {
             .split(" gwork web")
             .next()
             .unwrap_or("");
-        assert!(!tool_opts.contains("u:p"), "JAVA_TOOL_OPTIONS 不得含凭据: {}", tool_opts);
+        assert!(
+            !tool_opts.contains("u:p"),
+            "JAVA_TOOL_OPTIONS 不得含凭据: {}",
+            tool_opts
+        );
         // Rust 专属标志不得出现在 Java 分支（传了也会被当成 JVM 主类参数）
         assert!(!cmd.contains("--remote-deployed"), "{}", cmd);
         assert!(!cmd.contains("GWORK_REMOTE_DEPLOYED"), "{}", cmd);
@@ -1118,7 +1188,15 @@ mod tests {
         assert_eq!(parse_kernel_flavor("GWork v0.2.3"), KernelFlavor::Java);
         assert_eq!(parse_kernel_flavor("Solon Code v0.2.3"), KernelFlavor::Java);
         // 保守侧：未知/空/畸形一律归 Java
-        for unknown in ["", "   ", "gwork", "gwork 0.3", "gwork v0.3.0", "gwork 0.3.0-rc1", "command not found"] {
+        for unknown in [
+            "",
+            "   ",
+            "gwork",
+            "gwork 0.3",
+            "gwork v0.3.0",
+            "gwork 0.3.0-rc1",
+            "command not found",
+        ] {
             assert_eq!(
                 parse_kernel_flavor(unknown),
                 KernelFlavor::Java,
@@ -1145,7 +1223,11 @@ mod tests {
         // 不会命中，但畸形注入要防）。两个分支都要验：Java 分支的凭据同样进 env。
         for flavor in [KernelFlavor::Rust, KernelFlavor::Java] {
             let cmd = preinstalled_start_command(&env_for_test(), 1, "us er", "p;rm", flavor);
-            assert!(cmd.contains("'us er:p;rm'"), "凭据必须整体被单引号包裹: {}", cmd);
+            assert!(
+                cmd.contains("'us er:p;rm'"),
+                "凭据必须整体被单引号包裹: {}",
+                cmd
+            );
         }
     }
 
@@ -1162,7 +1244,10 @@ mod tests {
         // 且失败分支静默（echo ''）不报错——探测不到 gwork 是正常态不是错误
         let src = include_str!("deploy.rs");
         assert!(src.contains("command -v gwork"), "探测必须用 command -v");
-        assert!(src.contains("$g --version"), "版本必须取 gwork --version 输出");
+        assert!(
+            src.contains("$g --version"),
+            "版本必须取 gwork --version 输出"
+        );
     }
 
     /// 探测必须用 `--version`，不得用裸词 `version`。
@@ -1208,7 +1293,10 @@ mod tests {
             Some(8)
         );
         // EA / 单段
-        assert_eq!(parse_java_version_line("openjdk version \"21-ea\" 2026"), Some(21));
+        assert_eq!(
+            parse_java_version_line("openjdk version \"21-ea\" 2026"),
+            Some(21)
+        );
         assert_eq!(parse_java_version_line("openjdk version \"17\""), Some(17));
         // 畸形：无引号 / 空串 / 非数字首段 → None（宁可多传运行时也不假成功）
         assert_eq!(parse_java_version_line("no version here"), None);
@@ -1225,7 +1313,10 @@ mod tests {
         env.java_major = Some(21);
         assert!(java_usable(&env), "21 可用");
         env.java_major = Some(8);
-        assert!(!java_usable(&env), "Java 8 必须判不可用（CentOS 假成功场景）");
+        assert!(
+            !java_usable(&env),
+            "Java 8 必须判不可用（CentOS 假成功场景）"
+        );
         env.java_major = None;
         assert!(!java_usable(&env), "版本解析失败视同不可用");
         env.java = None;
@@ -1238,7 +1329,11 @@ mod tests {
         let s = detect_script();
         // 版本：java -version 首行原样回传（Rust 侧单一解析器）；
         // Picked up 行先滤（JAVA_TOOL_OPTIONS 噪声，codereview P1-1）
-        assert!(s.contains("java -version 2>&1 | grep -v '^Picked up' | head -1"), "{}", s);
+        assert!(
+            s.contains("java -version 2>&1 | grep -v '^Picked up' | head -1"),
+            "{}",
+            s
+        );
         // libc：getconf 主路 + ldd musl 兜底。仍探测但**不参与任何门禁**
         // （静态 musl 内核零依赖），只用于诊断与日志。
         assert!(s.contains("getconf GNU_LIBC_VERSION"), "{}", s);
@@ -1250,7 +1345,11 @@ mod tests {
         assert_eq!(s.matches('\u{1f}').count(), 6, "{}", s);
         // 已删除的 JRE 探测不得残留：预置运行时扫描会让无 Java 的远端多跑
         // 三次 `[ -x ]`，而它服务的解析链已不存在。
-        assert!(!s.contains("runtime/current/bin/java"), "JRE 探测残留: {}", s);
+        assert!(
+            !s.contains("runtime/current/bin/java"),
+            "JRE 探测残留: {}",
+            s
+        );
         assert!(!s.contains("/jre/"), "JRE 探测残留: {}", s);
     }
 
@@ -1266,7 +1365,11 @@ mod tests {
         assert_eq!(env.platform, "Linux");
         assert_eq!(env.arch, "x86_64");
         assert_eq!(env.java.as_deref(), Some("/usr/bin/java"));
-        assert_eq!(env.java_major, Some(8), "系统 java 是 8 → Java flavor 预装不可用");
+        assert_eq!(
+            env.java_major,
+            Some(8),
+            "系统 java 是 8 → Java flavor 预装不可用"
+        );
         assert_eq!(env.libc.as_deref(), Some("2.17"));
         assert_eq!(env.home, "/home/dev");
         assert_eq!(env.current_fingerprint.as_deref(), Some("abc123"));
@@ -1298,8 +1401,12 @@ mod tests {
     #[test]
     fn deploy_archive_releases_lock_on_failure() {
         let src = include_str!("deploy.rs");
-        // 锚点拼接构造（include_str 会把本测试字面量计入，取首个出现=生产调用点）
-        let anchor = "deploy_archive_locked(exec_ch, base, fingerprint, tar_bytes, uploader, progress, &version_dir".to_string();
+        // 锚点只取「调用点前缀」：rustfmt 会把实参折成多行，写死整串实参的旧锚点
+        // （deploy_archive_locked(exec_ch, base, ...)）在格式化后必然失配，回归测试会
+        // 假红。`let deploy_res = deploy_archive_locked(` 这一段在任何换行风格下都稳定。
+        // include_str 会把本测试里的锚点字面量也计入，但生产调用点在文件更靠前，
+        // 取首个出现即生产调用点。
+        let anchor = ["let deploy_res = ", "deploy_archive_locked("].concat();
         let seg = src
             .split(&anchor)
             .nth(1)
@@ -1363,11 +1470,13 @@ mod tests {
     #[test]
     fn kernel_binary_name_is_consistent_across_the_chain() {
         assert_eq!(KERNEL_BIN, "gwork");
-        assert_eq!(remote_kernel_bin("/home/dev/.gwork/remote"), "/home/dev/.gwork/remote/current/gwork");
+        assert_eq!(
+            remote_kernel_bin("/home/dev/.gwork/remote"),
+            "/home/dev/.gwork/remote/current/gwork"
+        );
         // 尾斜杠收敛（与 remote_install_root 同口径）
         assert_eq!(remote_kernel_bin("/r/"), "/r/current/gwork");
         let cmd = backend_start_command(&env_for_test(), "/r", 1, "u", "p").unwrap();
         assert!(cmd.contains(&remote_kernel_bin("/r")), "{}", cmd);
     }
-
 }

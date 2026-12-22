@@ -34,13 +34,14 @@ use std::time::Duration;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing::{error, info, warn};
 
-mod commands;
 mod auth;
+mod commands;
 mod device_link;
 mod external_link;
 mod ipc_bridge;
 mod logging;
 mod notify;
+mod p2p;
 mod titlebar_ui;
 mod tray;
 mod updater;
@@ -52,8 +53,8 @@ mod webview_mem;
 //           （register/bind_scope/unregister/reset 四个入口被 remote/ 调用）
 // remote  : SSH/WSL 会话、版本化部署根、隧道、模型内存镜像、9 个 remote_* 命令
 mod paths;
-mod server;
 mod remote;
+mod server;
 
 /// Window label; referenced by the injected scripts and the capabilities file.
 pub use ipc_bridge::{MAIN_WINDOW_LABEL, MAIN_WINDOW_TITLE};
@@ -489,84 +490,85 @@ fn create_main_window(app: &tauri::AppHandle, kernel_origin: &str) -> tauri::Res
     // opened with its associated program).
     let nav_app = app.clone();
     let win_app = app.clone();
-    let mut builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
-        .initialization_script(&kernel_bridge_script(kernel_origin))
-        .initialization_script(&ipc_bridge::init_script(kernel_origin))
-        .initialization_script(&titlebar_ui::init_script())
-        .on_new_window(move |url, _features| {
-            // NEVER allow a page-requested popup: this is a single-window app.
-            //
-            // Returning the "allow" response here makes wry/WebView2 create a
-            // brand-new top-level window running the same UI. Because the
-            // in-process kernel serves the whole app on a loopback port and
-            // `is_internal_url` (rightly) treats loopback as internal, any
-            // `window.open`/`target="_blank"` whose URL resolves to loopback —
-            // an OAuth redirect echo, a vendor CLI login URL like
-            // `http://localhost:<port>`, a stray relative link — cloned the
-            // entire app window. Each clone re-runs the same boot code, which
-            // is how the connector page produced an endless cascade of
-            // windows (field report, 2026-11: "切到连接器后无限弹框"; WebView2
-            // history of the packaged build shows the `http://localhost/`
-            // navigations).
-            //
-            // Replacement semantics:
-            //   - our own UI URL → bring the existing main window to front
-            //     (what a user clicking an app-internal link actually wants);
-            //   - any other http(s) → system browser, same as the navigation
-            //     guard;
-            //   - anything else (about:/data:/blob:/file:) → dropped by
-            //     `open_external`'s scheme guard, window not created.
-            if external_link::is_app_own_url(&url) {
-                if let Some(win) = win_app.get_webview_window(MAIN_WINDOW_LABEL) {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                    // 窗口从托盘回前台：恢复 WebView2 内存档位。
-                    webview_mem::on_shown(&win_app);
+    let mut builder =
+        WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
+            .initialization_script(&kernel_bridge_script(kernel_origin))
+            .initialization_script(&ipc_bridge::init_script(kernel_origin))
+            .initialization_script(&titlebar_ui::init_script())
+            .on_new_window(move |url, _features| {
+                // NEVER allow a page-requested popup: this is a single-window app.
+                //
+                // Returning the "allow" response here makes wry/WebView2 create a
+                // brand-new top-level window running the same UI. Because the
+                // in-process kernel serves the whole app on a loopback port and
+                // `is_internal_url` (rightly) treats loopback as internal, any
+                // `window.open`/`target="_blank"` whose URL resolves to loopback —
+                // an OAuth redirect echo, a vendor CLI login URL like
+                // `http://localhost:<port>`, a stray relative link — cloned the
+                // entire app window. Each clone re-runs the same boot code, which
+                // is how the connector page produced an endless cascade of
+                // windows (field report, 2026-11: "切到连接器后无限弹框"; WebView2
+                // history of the packaged build shows the `http://localhost/`
+                // navigations).
+                //
+                // Replacement semantics:
+                //   - our own UI URL → bring the existing main window to front
+                //     (what a user clicking an app-internal link actually wants);
+                //   - any other http(s) → system browser, same as the navigation
+                //     guard;
+                //   - anything else (about:/data:/blob:/file:) → dropped by
+                //     `open_external`'s scheme guard, window not created.
+                if external_link::is_app_own_url(&url) {
+                    if let Some(win) = win_app.get_webview_window(MAIN_WINDOW_LABEL) {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                        // 窗口从托盘回前台：恢复 WebView2 内存档位。
+                        webview_mem::on_shown(&win_app);
+                    }
+                } else {
+                    external_link::open_external(&win_app, &url);
                 }
-            } else {
-                external_link::open_external(&win_app, &url);
-            }
-            tauri::webview::NewWindowResponse::Deny
-        })
-        .on_navigation(move |url| {
-            if external_link::is_internal_url(url) {
-                true
-            } else {
-                external_link::open_external(&nav_app, url);
-                false
-            }
-        })
-        .title(MAIN_WINDOW_TITLE)
-        .inner_size(WIN_WIDTH, WIN_HEIGHT)
-        .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
-        .resizable(true)
-        // Hand the WebView2 drag-drop handler back to the web layer.
-        //
-        // wry registers an OLE drop target on the WebView2 control, which —
-        // because WebView2 is a windowed control — swallows the entire HTML5
-        // drag event family: `dragstart` / `dragover` / `drop` never reach the
-        // page. Tauri's own docs say disabling this "is required to use HTML5
-        // drag and drop APIs on the frontend on Windows"
-        // (tauri::webview::WebviewWindowBuilder::disable_drag_drop_handler).
-        //
-        // Without it every in-page drag looks dead while the CSS `cursor: grab`
-        // still shows, so the affordance lies to the user. That was the reported
-        // symptom for the sidebar task/project reorder handles, and it equally
-        // broke the model-settings provider reorder and the `dataTransfer.files`
-        // upload drop zones in app-ui.js.
-        //
-        // Disabling is safe here: the app never consumes Tauri's native drop
-        // events (no `WindowEvent::DragDrop` arm in the window event match, no
-        // `onDragDropEvent` listener in the UI). Uploads read the sandboxed
-        // `File` objects from the DOM drop event, which is exactly what the
-        // browser gives us once this is off.
-        //
-        // Note: `dragDropEnabled` cannot be set in tauri.conf.json for this
-        // window — `app.windows` is empty because the decoration strategy is
-        // platform-specific, so the window is built here in code.
-        .disable_drag_drop_handler()
-        .visible(false);
+                tauri::webview::NewWindowResponse::Deny
+            })
+            .on_navigation(move |url| {
+                if external_link::is_internal_url(url) {
+                    true
+                } else {
+                    external_link::open_external(&nav_app, url);
+                    false
+                }
+            })
+            .title(MAIN_WINDOW_TITLE)
+            .inner_size(WIN_WIDTH, WIN_HEIGHT)
+            .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
+            .resizable(true)
+            // Hand the WebView2 drag-drop handler back to the web layer.
+            //
+            // wry registers an OLE drop target on the WebView2 control, which —
+            // because WebView2 is a windowed control — swallows the entire HTML5
+            // drag event family: `dragstart` / `dragover` / `drop` never reach the
+            // page. Tauri's own docs say disabling this "is required to use HTML5
+            // drag and drop APIs on the frontend on Windows"
+            // (tauri::webview::WebviewWindowBuilder::disable_drag_drop_handler).
+            //
+            // Without it every in-page drag looks dead while the CSS `cursor: grab`
+            // still shows, so the affordance lies to the user. That was the reported
+            // symptom for the sidebar task/project reorder handles, and it equally
+            // broke the model-settings provider reorder and the `dataTransfer.files`
+            // upload drop zones in app-ui.js.
+            //
+            // Disabling is safe here: the app never consumes Tauri's native drop
+            // events (no `WindowEvent::DragDrop` arm in the window event match, no
+            // `onDragDropEvent` listener in the UI). Uploads read the sandboxed
+            // `File` objects from the DOM drop event, which is exactly what the
+            // browser gives us once this is off.
+            //
+            // Note: `dragDropEnabled` cannot be set in tauri.conf.json for this
+            // window — `app.windows` is empty because the decoration strategy is
+            // platform-specific, so the window is built here in code.
+            .disable_drag_drop_handler()
+            .visible(false);
 
     #[cfg(target_os = "macos")]
     {
@@ -627,21 +629,43 @@ mod csp_contract_tests {
     #[test]
     fn csp_hash_injection_is_disabled_for_script_and_style() {
         let c = ctx();
-        let d = &c.config().app.security.dangerous_disable_asset_csp_modification;
-        assert!(!d.can_modify("script-src"),
-            "script-src 的资产 hash 注入未禁用：unsafe-inline 会被浏览器忽略");
-        assert!(!d.can_modify("style-src"),
-            "style-src 的资产 hash 注入未禁用：运行时注入样式/内联 style 属性全被拦");
+        let d = &c
+            .config()
+            .app
+            .security
+            .dangerous_disable_asset_csp_modification;
+        assert!(
+            !d.can_modify("script-src"),
+            "script-src 的资产 hash 注入未禁用：unsafe-inline 会被浏览器忽略"
+        );
+        assert!(
+            !d.can_modify("style-src"),
+            "style-src 的资产 hash 注入未禁用：运行时注入样式/内联 style 属性全被拦"
+        );
     }
 
     #[test]
     fn csp_keeps_unsafe_inline_and_strict_directives() {
         let c = ctx();
-        let csp = c.config().app.security.csp.as_ref()
-            .expect("csp 不得为 null（安全加固须保留）").to_string();
-        assert!(csp.contains("style-src") && csp.contains("'unsafe-inline'"),
-            "style-src 必须显式放行 unsafe-inline（窗控/热力图/批次窗的生存前提）");
-        assert!(csp.contains("object-src 'none'"), "object-src 'none' 不得丢失");
-        assert!(csp.contains("form-action 'none'"), "form-action 'none' 不得丢失");
+        let csp = c
+            .config()
+            .app
+            .security
+            .csp
+            .as_ref()
+            .expect("csp 不得为 null（安全加固须保留）")
+            .to_string();
+        assert!(
+            csp.contains("style-src") && csp.contains("'unsafe-inline'"),
+            "style-src 必须显式放行 unsafe-inline（窗控/热力图/批次窗的生存前提）"
+        );
+        assert!(
+            csp.contains("object-src 'none'"),
+            "object-src 'none' 不得丢失"
+        );
+        assert!(
+            csp.contains("form-action 'none'"),
+            "form-action 'none' 不得丢失"
+        );
     }
 }

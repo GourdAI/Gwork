@@ -21,7 +21,7 @@ import { onAppForeground } from '@/utils/app-foreground.ts'
 import type { LinkFrame } from '@/utils/gwork-link.ts'
 import { installTaskNotify } from '@/utils/task-notify.ts'
 import { useDevices } from '@/hooks/useDevices'
-import { useRunEnv, inheritSelectionToSession, skillPrefix } from '@/hooks/useRunEnv'
+import { useRunEnv, inheritSelectionToSession, skillPrefix, modelValueForSession } from '@/hooks/useRunEnv'
 import type { ModelConfig } from '@/hooks/useRunEnv'
 import { useWorkspaces, setProjectRoots, clearWorkspaces } from '@/hooks/useWorkspaces'
 import { DEFAULT_WORKSPACE } from '@/data/app-data'
@@ -689,19 +689,34 @@ function closeBatch(conv: Conversation, failed: boolean): void {
 /** 终态消息里零成员批次盖子的清道夫：盖子收口后若无任何成员挂在它 id 下，
  *  「已处理」空壳没有可折叠内容，删除（用户报障截图第一行孤零零「已处理」）。
  *  只动已收口盖子（done/reject），loading 活批次绝不触碰。 */
+/* 【2026-12-20 第二屏卡死真因之一 · O(盖子数 × 块数) 嵌套扫描】
+   旧实现每个已收口盖子都再全量扫一遍 blocks 数成员（嵌套 forEach），而它同时挂在
+   closeBatch（每个 text 帧热路径）、settleLoadingHeadsOf、settleOrphanLids 三处。
+   回放实测第二屏一页 25,928 帧里调用 5,669 次，内层比较 2.96 亿次（单条消息累积
+   数千块 + 上千盖子）→ UI 线程长时间阻塞。
+   改单趟：先统计每个 batchId 的成员数，再找出零成员的已收口盖子，最后按集合过滤。
+   语义与旧口径逐项等价（成员 = kind !== 'batch' 且 batchId === 盖子 id）。 */
 function pruneEmptyBatchHeads(msg: ChatMessage): void {
+	const memberCounts: Map<string, number> = new Map<string, number>()
+	for (let i = 0; i < msg.blocks.length; i++) {
+		const item: ChatBlock = msg.blocks[i]
+		if (item.kind === 'batch') continue
+		const bid: string = item.batchId
+		if (bid.length === 0) continue
+		const prev: number | undefined = memberCounts.get(bid)
+		memberCounts.set(bid, prev == null ? 1 : prev + 1)
+	}
 	const emptyIds: string[] = []
-	msg.blocks.forEach((head: ChatBlock): void => {
-		if (head.kind !== 'batch' || head.status === 'loading') return
-		let members: number = 0
-		msg.blocks.forEach((item: ChatBlock): void => {
-			if (item.kind !== 'batch' && item.batchId === head.id) members += 1
-		})
-		if (members === 0) emptyIds.push(head.id)
-	})
+	for (let i = 0; i < msg.blocks.length; i++) {
+		const head: ChatBlock = msg.blocks[i]
+		if (head.kind !== 'batch' || head.status === 'loading') continue
+		if (!memberCounts.has(head.id)) emptyIds.push(head.id)
+	}
 	if (emptyIds.length === 0) return
+	const emptySet: Set<string> = new Set<string>()
+	for (let i = 0; i < emptyIds.length; i++) emptySet.add(emptyIds[i])
 	msg.blocks = msg.blocks.filter((item: ChatBlock): boolean =>
-		!(item.kind === 'batch' && emptyIds.indexOf(item.id) >= 0))
+		!(item.kind === 'batch' && emptySet.has(item.id)))
 }
 
 /** 更早轮孤儿盖子全量收敛（低频：只挂轮终态点，绝不在 text 热路径调用）。
@@ -779,8 +794,17 @@ function revealProcess(msg: ChatMessage | null): void {
 }
 
 /** 桌面 clearRetryChunk：retry 是临时提示，后续任何真实内容到达即移除，
- *  且同一时刻只保留一张（app-message.js:2824-2848 复用同一元素）。 */
+ *  且同一时刻只保留一张（app-message.js:2824-2848 复用同一元素）。
+ *  【2026-12-20 第二屏卡死真因之一】consumeFrame 每帧（回放期尾条一直 processing）
+ *  都无条件重建整份 blocks 数组并 msg.blocks = kept：第二屏 25,928 帧 × 单条消息
+ *  数千块 = 亿级 push + 每帧整数组替换（触发响应式重算）。绝大多数帧根本没有
+ *  retry 块：先扫到存在再重建，没有就零分配零写入。 */
 function clearRetryBlocks(msg: ChatMessage): void {
+	let hasRetry: boolean = false
+	for (let i = 0; i < msg.blocks.length; i++) {
+		if (msg.blocks[i].kind === 'retry') { hasRetry = true; break }
+	}
+	if (!hasRetry) return
 	const kept: ChatBlock[] = []
 	msg.blocks.forEach((item: ChatBlock): void => {
 		if (item.kind !== 'retry') kept.push(item)
@@ -817,18 +841,46 @@ function settleThinking(conv: Conversation): void {
 	})
 }
 
+/* 【2026-12-20 第二屏卡死真因之一 · 正文全量切分 O(L²)】
+   旧实现每次调用都 text.split('\n').filter(...) 切分【整段累积正文】（appendOwnedText /
+   bufferFinalText 在回放中每帧每 delta 都调它）。用真实会话 work-mw6lx7wo 第二屏
+   （rounds=8&beforeSeq=113783）25,928 帧回放实测：previewOf 调用 24,223 次，累计扫描
+   约 4 亿字符（.tmp-consume-sim.cjs 实测 401.3M；旧口径每次还额外分配整段行数组），
+   同步跑在 UI 线程上就是数秒级卡死。
+   预览只需要一行（last=false 取第一条可见行、last=true 取最后一条）：逐行向前/向后
+   扫描，命中即止，只切这一行；可见性判定与旧口径完全一致（空行/HTML 注释跳过）。
+   单行超长时只切前 4096 字符做摘要（预览最终只留 120 字符，不影响展示语义），
+   杜绝「一整段无换行大文本」退化成 O(L²) 分配。 */
 function previewOf(text: string, last: boolean): string {
-	const lines: string[] = text.split('\n').filter((line: string): boolean => {
-		const s: string = line.trim()
-		if (s.length === 0) return false
-		// 行头摘要是给人看的一句话：markdown 标记/HTML 注释不是内容——
-		// 首行是 <!-- 稳定块渲染缓存… --> 之类注释时曾直接裸露在过程行头
-		// （用户报障「框里显示稳定块渲染缓存」），整行跳过取下一行。
-		if (s.startsWith('<!--') || s.startsWith('-->')) return false
-		return true
-	})
-	if (lines.length === 0) return ''
-	let line: string = (last ? lines[lines.length - 1] : lines[0]).trim()
+	let line: string = ''
+	if (last) {
+		let end: number = text.length
+		while (end > 0) {
+			const nl: number = text.lastIndexOf('\n', end - 1)
+			const start: number = nl < 0 ? 0 : nl + 1
+			const s: string = text.slice(start, start + 4096 < end ? start + 4096 : end).trim()
+			if (s.length > 0 && !s.startsWith('<!--') && !s.startsWith('-->')) {
+				line = s
+				break
+			}
+			if (nl < 0) break
+			end = nl
+		}
+	} else {
+		let start: number = 0
+		while (start <= text.length) {
+			const nl: number = text.indexOf('\n', start)
+			const end: number = nl < 0 ? text.length : nl
+			const s: string = text.slice(start, start + 4096 < end ? start + 4096 : end).trim()
+			if (s.length > 0 && !s.startsWith('<!--') && !s.startsWith('-->')) {
+				line = s
+				break
+			}
+			if (nl < 0) break
+			start = nl + 1
+		}
+	}
+	if (line.length === 0) return ''
 	// 常见行内标记降噪：标题井号/列表星号/引用尖括号/加粗星号（只动首尾，不改语义）
 	while (line.startsWith('#')) line = line.slice(1).trim()
 	if (line.startsWith('> ')) line = line.slice(2).trim()
@@ -3310,6 +3362,16 @@ function isChangesBlock(item: ChatBlock): boolean {
  *  meta 之前（模板里 showProcess 恒在正文前，只靠数组末尾不够 —— 上版改错层级
  *  正是「刚刚修改还是不对」的残留真因）。幂等：已在末尾时零移动；多卡保序。 */
 function sinkChangesBlocks(msg: ChatMessage): void {
+	/* 【2026-12-20 第二屏卡死真因之一】旧实现每次调用都先 new keep/cards 两个数组并把
+	   整条消息全部块 push 一遍（sink 同时挂 consumeFrame 入口与 ensureBlock 建块漏斗，
+	   每帧至少 1-2 次全量遍历 + 临时数组分配）。第二屏 25,928 帧 × 单条消息数千块
+	   = 亿级 push / GC 压力。绝大多数帧消息里根本没有变更卡：先零分配扫出首张卡，
+	   没有直接返回（有卡才走原搬迁逻辑，行为不变）。 */
+	let firstCard: number = -1
+	for (let i = 0; i < msg.blocks.length; i++) {
+		if (isChangesBlock(msg.blocks[i])) { firstCard = i; break }
+	}
+	if (firstCard < 0) return
 	const keep: ChatBlock[] = []
 	const cards: ChatBlock[] = []
 	msg.blocks.forEach((item: ChatBlock): void => {
@@ -5336,6 +5398,14 @@ function sendMessage(id: string, text: string, ready?: Promise<void>, attachment
 	})
 	const root: string = rootOf(conv)
 	const payload: ApiBody = { sessionId: id, input: content, accessMode: accessModeNow(), clientMessageId: clientMsgId }
+	// 本会话当前选中的模型随消息一并上桥（与桌面 postChatInput 同构：`formData.append('model', ...)`）。
+	// 内核一轮 run 的模型解析第一档就是请求字段（req → 内存 models/select 记录 → context.json
+	// → 全局默认）。缺这个字段时只能靠内核内存里的 models/select 记录：内核重启后那张表是空的，
+	// select 请求丢包/晚到也补不上 —— 界面显示三方、这一轮却跑在 defaultModel（官方 minimax）上。
+	// 用 modelValueForSession(id) 而不是 env.modelValue：后者是**当前激活会话**的值，切会话后
+	// 模型回读还没回来时它仍是上一个会话的模型，拿它顶上就是把别的会话的模型套到这一轮上。
+	const modelNow: string = modelValueForSession(id)
+	if (modelNow.length > 0) payload['model'] = modelNow
 	// v1.1 内联附件：base64 随 JSON body 上桥，内核走与桌面 multipart 相同的落盘+注入
 	if (atts.length > 0) {
 		const rows: ApiBody[] = []

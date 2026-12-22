@@ -507,10 +507,23 @@ function findSidebarEntry(sessionId) {
 function findSidebarProject(path) {
     if (!_sidebarData || !path) return null;
     var ps = _sidebarData.projects || [];
+    /* 【2026-12-18】逐字相等会漏掉「同一个目录的两种写法」：Windows 上 `D:/Proj` 与
+       `d:/proj` 是同一个目录、尾部分隔符有无也是同一个。项目登记表的去重键 pathScopeKey
+       早已按此归一（仅 Windows 路径降大小写，见上方注释），这里却还是 `===`。
+       后果：定时任务执行会话带着内核回的 `bound_root` 原始串来登记时，只要大小写/
+       尾分隔符与登记表写法不同就 `owner` 为 null → 落 `_sidebarData.global`（「对话」区），
+       表现为「明明选了工作空间，跑完却在对话里」。
+       故逐字相等优先（保持既有精确语义），未命中再按 pathScopeKey 归一比一次。 */
+    var want = (typeof pathScopeKey === 'function') ? pathScopeKey(path) : null;
+    var fuzzy = null;
     for (var i = 0; i < ps.length; i++) {
         if (ps[i].path === path) return ps[i];
+        if (want !== null && !fuzzy && typeof pathScopeKey === 'function'
+            && pathScopeKey(ps[i].path) === want) {
+            fuzzy = ps[i];   // 归一后相等：先记下，继续找逐字相等的
+        }
     }
-    return null;
+    return fuzzy;
 }
 function removeSidebarEntry(sessionId) {
     if (!_sidebarData) return;
@@ -3880,18 +3893,56 @@ if (window.__GOURD_IPC__ && typeof window.__GOURD_IPC__.onBackendReady === 'func
 /* ===== Command System ===== */
 var commandList = []; // [{name, description, type}, ...]
 var commandsLoaded = false;
-var cmdTrigger = null; // '/' shows skills, subagents and built-in commands; '@' remains a legacy subagent alias
+var commandsScope = null; // 该清单是按哪个「面板作用域」拉的（见 hintsScope）
+var commandsLoading = false;
+var cmdTrigger = null; // '/' shows skills, subagents and built-in commands ('@' was retired in 2026-12)
 
-function loadCommands() {
-    $.get('/web/chat/hints', function(resp) {
+/* 面板作用域：内核按**会话绑定的项目根**扫描子代理与技能（见 chat_hints）。
+   真正执行 `/name` 路由的 DirectSubagent::parse 用的是同一个根，所以两边必须同源 ——
+   早期端点扫的是进程 cwd，于是在另一个项目的会话里，面板列出的是内核目录的子代理，
+   用户选中发出去后端解析不到，整条消息**静默降级**成普通提示词（`/name` 还留在正文里）。
+   作用域变了（换会话 / 换工作区 / 刚新建会话）就必须重拉，否则面板仍在上一个项目的清单上。 */
+function hintsScope() {
+    var sid = (typeof activeSessionId !== 'undefined' && activeSessionId) ? activeSessionId : '';
+    var cwd = '';
+    var sess = (sid && typeof sessionMap !== 'undefined') ? sessionMap[sid] : null;
+    if (sess && sess.projectRoot) cwd = sess.projectRoot;
+    if (!cwd && typeof getSessionCwd === 'function') cwd = getSessionCwd() || '';
+    return sid + '|' + cwd;
+}
+
+function loadCommands(force) {
+    var scope = hintsScope();
+    if (!force && commandsLoaded && commandsScope === scope) return;
+    if (commandsLoading && commandsScope === scope) return;
+    commandsLoading = true;
+    var sid = (typeof activeSessionId !== 'undefined' && activeSessionId) ? activeSessionId : '';
+    var url = '/web/chat/hints' + (sid ? '?sessionId=' + encodeURIComponent(sid) : '');
+    var headers = (sid && typeof window.sessionCwdHeaders === 'function')
+        ? window.sessionCwdHeaders(sid) : {};
+    $.ajax({ url: url, method: 'GET', headers: headers }).done(function (resp) {
         try {
             commandList = (resp && Array.isArray(resp.data)) ? resp.data : [];
             commandsLoaded = true;
+            commandsScope = scope;
         } catch (e) {}
+    }).always(function () {
+        commandsLoading = false;
+        // 清单是异步回来的：作用域刚变时面板会先拿到旧清单（或空清单 → 直接收起），
+        // 回来后必须重画一次，否则用户看到的仍是上一个项目的子代理/技能。
+        if (cmdActivePanel && commandsScope === hintsScope()) {
+            var el = cmdActiveInput, panel = cmdActivePanel, trig = cmdTrigger;
+            if (el && panel) {
+                var token = findCmdTriggerToken(el);
+                showCmdComplete(el, panel, token ? el.value.substring(token.start, token.end) : (trig || '/'));
+            }
+        }
     });
 }
+window.loadCommands = loadCommands;
+window.hintsScope = hintsScope;
 
-__whenBackendReady(loadCommands);
+__whenBackendReady(function () { loadCommands(true); });
 
 var $welcomeCmdComplete = $('#welcomeCmdComplete');
 var $chatCmdComplete = $('#chatCmdComplete');
@@ -3986,11 +4037,11 @@ function showCmdComplete(inputEl, completeEl, prefix) {
     }
     closeAllToolbarPanels();
     prefix = prefix || '/';
-    var trigger = prefix.charAt(0) === '@' ? '@' : '/';
-    var query = prefix.substring(1).toLowerCase();
-    /* 统一入口为 /：技能、子代理和内建命令在同一列表中按类型分区；@ 保留为
-       旧习惯兼容入口（只看子代理）。类别顺序固定，键盘导航仍按实际 option 顺序遍历。 */
-    var types = (trigger === '@') ? ['subagent'] : ['skill', 'subagent', 'command'];
+    var query = prefix.replace(/^[/@]/, '').toLowerCase();
+    /* 统一入口为 `/`：技能、子代理和内建命令在同一列表中按类型分区。`@` 已不再唤醒
+       子代理（2026-12 用户拍板），这里仅把它当普通字符剥掉以免查询串带上它。
+       类别顺序固定，键盘导航仍按实际 option 顺序遍历。 */
+    var types = ['skill', 'subagent', 'command'];
     var typeTitles = {
         skill: GourdI18n.t('app.skills'),
         subagent: GourdI18n.t('app.subagent'),
@@ -4036,7 +4087,7 @@ function showCmdComplete(inputEl, completeEl, prefix) {
                 + '" role="option" aria-selected="false" data-index="' + itemIndex + '" data-type="' + type + '">'
                 + '<span class="cmd-item-icon-wrap">' + icon + '</span>'
                 + '<span class="cmd-item-copy">'
-                + '<span class="cmd-name ' + nameClass.replace('cmd-name ', '') + '" title="' + escapeAttr(title) + '">' + escapeHtml(type === 'command' ? '/' + marker : trigger + marker) + '</span>'
+                + '<span class="cmd-name ' + nameClass.replace('cmd-name ', '') + '" title="' + escapeAttr(title) + '">' + escapeHtml('/' + marker) + '</span>'
                 + '<span class="cmd-desc" title="' + escapeAttr(desc) + '">' + escapeHtml(desc) + '</span>'
                 + '</span>'
                 + (type === 'skill' ? '<span class="cmd-id-tag" title="' + escapeAttr(cmd.name) + '">' + escapeHtml(cmd.name) + '</span>' : '')
@@ -4050,7 +4101,7 @@ function showCmdComplete(inputEl, completeEl, prefix) {
         return;
     }
 
-    cmdTrigger = trigger;
+    cmdTrigger = '/';
     cmdActiveIndex = -1;
     cmdActivePanel = completeEl;
     cmdActiveInput = inputEl;
@@ -4186,11 +4237,34 @@ function replaceCmdToken(inputEl, token, replacement) {
     autoResize(inputEl);
 }
 
+/* 【2026-12 用户拍板】子代理唤醒符由 `@` 改为 `/`，`@` 彻底移除。路由 token 必须与
+   内核 `DirectSubagent::split` 逐字同源（行首 `/name` + 空白 + 非空正文），否则选中的
+   子代理会在后端解析不到、整条消息静默降级成普通提示词。
+
+   ⚠ 【codereview 2026-12-19 · P1】只剥「**我们自己回填过的**旧路由」，绝不剥用户手打的
+   斜杠段。旧实现是 `^\s*[@/]\S+` —— 无条件吃掉行首任意斜杠 token。那是在 `@` 时代写的：
+   `@word` 与命令/技能不冲突，误伤面很小。换成 `/` 之后同一个正则会吞掉
+   `/clear 帮我看看`、`/design/lanhu 帮我看看`、`/usr/bin/env python` 的行首段：用户选了
+   一个子代理，自己手打的命令/技能/路径就凭空消失，而界面上看不出任何异常。
+
+   「回填过的旧路由」是可判定的：它一定是一个**已注册子代理名**（面板只列 `visible()`，
+   我们只会回填从面板选中的名字）。故只有行首名字命中子代理花名册才剥；其余原样保留 ——
+   宁可留下一个重名的普通文本（内核会按命令/技能/正文处理），也不吃用户输入。 */
 function replaceSubagentRoute(inputEl, token, name) {
     var value = inputEl.value;
     var body = token ? value.substring(0, token.start) + value.substring(token.end) : value;
-    body = body.replace(/^\s*@\S+(?:\s+|$)/, '').replace(/^\s+/, '');
-    var route = '@' + name;
+    var lead = /^\s*\/([A-Za-z0-9_-]+)(?:\s+|$)/.exec(body);
+    if (lead) {
+        var known = (typeof commandList !== 'undefined' && commandList) ? commandList : [];
+        for (var i = 0; i < known.length; i++) {
+            if (known[i] && known[i].type === 'subagent' && String(known[i].name) === lead[1]) {
+                body = body.substring(lead[0].length);   // 这段是我们回填的旧路由，剥掉
+                break;
+            }
+        }
+    }
+    body = body.replace(/^\s+/, '');
+    var route = '/' + name;
     inputEl.value = route + ' ' + body;
     var position = route.length + 1;
     inputEl.setSelectionRange(position, position);
@@ -4216,9 +4290,9 @@ function applyCmdSelection(inputEl, completeEl) {
             var replacement = cmd.type === 'command' ? '/' + cmd.name : token.trigger + cmd.name;
             replaceCmdToken(inputEl, token, replacement);
         } else {
-            var trigger = cmd.type === 'command' ? '/' : (cmdTrigger || '/');
-            inputEl.value = trigger + cmd.name + ' ' + inputEl.value;
-            inputEl.setSelectionRange(trigger.length + cmd.name.length + 1, trigger.length + cmd.name.length + 1);
+            inputEl.value = '/' + cmd.name + ' ' + inputEl.value;
+            var caret = cmd.name.length + 2;
+            inputEl.setSelectionRange(caret, caret);
             autoResize(inputEl);
         }
     }
@@ -4268,7 +4342,7 @@ function navigateCmdComplete(e, inputEl, completeEl) {
     return false;
 }
 
-/* 定位光标所在（或紧邻光标前）的 / 或 @ 触发段。
+/* 定位光标所在（或紧邻光标前）的 `/` 触发段。
    旧实现只认「整串以 / 开头且无空格」，于是输入框里一旦有了内容（或已选过一个技能），
    再打 / 就永远唤不出面板——即用户报的「只能触发一次」。
 
@@ -4278,8 +4352,8 @@ function navigateCmdComplete(e, inputEl, completeEl) {
    → 判为 URL/路径的一段，跳过；③ 其余 → 用户新打的触发符，就地成段）。
 
    为什么必须「找最后一个」而非「token 以触发符开头就整段命中」：中文不按空格分词，
-   回填出的 "@general" 会与紧接输入的正文粘成同一个 token，若整段命中旧触发符，用户
-   之后再打的 @ / / 永远被遮住 —— 这正是子代理「只能触发一次」的病根（见 ⑤e 护栏）。 */
+   回填出的 "/general" 会与紧接输入的正文粘成同一个 token，若整段命中旧触发符，用户
+   之后再打的 / 永远被遮住 —— 这正是子代理「只能触发一次」的病根（见 ⑤e 护栏）。 */
 function findCmdTriggerToken(inputEl) {
     var val = inputEl.value;
     var cursor = inputEl.selectionStart == null ? val.length : inputEl.selectionStart;
@@ -4293,15 +4367,16 @@ function findCmdTriggerToken(inputEl) {
           的一段，不是触发段，继续往回找；
        ③ 其余（前一个是中文、空白等）：这是用户新打的触发符，就地成段。
 
-       ⚠ 不能像旧实现那样「token 以 @ 开头就无条件整段命中」。中文不按空格分词，
-       回填出来的 "@general" 与紧接输入的正文会粘成同一个 token（"@general帮我查一下"），
-       此后用户再打的 "@" 永远被这段旧 token 遮住 —— 表现正是「子代理只能触发一次」。
+       ⚠ 不能像旧实现那样「token 以触发符开头就无条件整段命中」。中文不按空格分词，
+       回填出来的 "/general" 与紧接输入的正文会粘成同一个 token（"/general帮我查一下"），
+       此后用户再打的 "/" 永远被这段旧 token 遮住 —— 表现正是「子代理只能触发一次」。
        必须回扫到【最后】一个触发符，规则 ③ 才接得住。
        反过来也不能只认规则 ③：`/设计稿` 这类按中文展示名筛选的输入，token 以 / 开头、
        内部再无触发符，只有规则 ① 能让它成立。 */
+    /* 【2026-12 用户拍板】`@` 已不再唤醒任何东西，唯一的触发符是 `/`。 */
     for (var i = cursor - 1; i >= start; i--) {
         var c = val.charAt(i);
-        if (c !== '/' && c !== '@') continue;
+        if (c !== '/') continue;
         if (i === start) return { start: start, end: cursor, trigger: c };
         if (/[A-Za-z0-9:/._-]/.test(val.charAt(i - 1))) continue;   // URL / 路径，不是触发段
         return { start: i, end: cursor, trigger: c };
@@ -4312,6 +4387,10 @@ function findCmdTriggerToken(inputEl) {
 function handleInputForCommands(e) {
     var inputEl = e.target;
     var completeEl = (inputEl === welcomeInput) ? $welcomeCmdComplete[0] : $chatCmdComplete[0];
+    // 作用域（会话 / 工作区）变了就重拉：否则面板仍在上一个项目的子代理与技能清单上，
+    // 用户选中的 `/name` 后端在 run 自己的 workspace 里解析不到 → 整条消息静默降级成
+    // 普通提示词（`/name` 还留在正文里，界面上没有任何提示）。
+    loadCommands(false);
     var token = findCmdTriggerToken(inputEl);
     if (token) {
         showCmdComplete(inputEl, completeEl, inputEl.value.substring(token.start, token.end));
@@ -4322,6 +4401,8 @@ function handleInputForCommands(e) {
 
 // 命令 & Agent 按钮处理器
 function triggerCmdComplete(inputEl, completeEl, prefix) {
+    // 与输入触发同口径：按钮打开时也必须按当前作用域刷新清单（见 handleInputForCommands）。
+    loadCommands(false);
     // 保存当前光标位置
     var cursorPos = inputEl.selectionStart;
     var textBefore = inputEl.value.substring(0, cursorPos);
@@ -4348,7 +4429,7 @@ function triggerCmdComplete(inputEl, completeEl, prefix) {
 }
 
 
-/* 「子代理」菜单项仍直开 `/` 补全（它只有 @ 路由一种形态，没有二级列表可画）。
+/* 「子代理」菜单项仍直开 `/` 补全（子代理路由就是行首 `/name`，没有二级列表可画）。
    「技能」自 2026-12-17 起改为二级面板（见 app-skill-picker.js）：面板与连接器同构
    （搜索 + 列表 + 管理入口），点选走 addSkillChip —— 同一个挂卡函数，仍可用 `/` 快捷触发。 */
 $('#welcomeAgentBtn').on('click', function() {
@@ -5797,6 +5878,23 @@ function refreshSessionModel(sessionId) {
                 if (window.GourdComputerUse && typeof window.GourdComputerUse.applyServerState === 'function') {
                     window.GourdComputerUse.applyServerState(sessionId, data.computerUse === true);
                 }
+                /* 【codereview 2026-12-19 · P1】执行会话的任务设置优先于会话存档回显。
+                   定时任务执行会话的任务参数是 transient（不落会话存档），故这里回显的
+                   `selected / thinkingDepth / contextLength` 是会话自己的旧值。用户报障的
+                   「底部对话框展示的不是定时任务设置选中的那套」有两个来源：
+                   ① 根本没套（已由 app-loop-runs-monitor.js 的 applyTaskSettings 补上）；
+                   ② 套了但被这次晚到的 /web/chat/models 响应又改回会话旧值 —— 本模块与
+                      app-loop-runs-monitor 的 /loop/list 反查是**并发**发起的，谁后到谁生效。
+                   故任务设置已套用过的会话，这里的回显必须让位（taskOverridesFor 只返回
+                   任务真的给了值的项，没给的继续按会话存档回显）。 */
+                var taskOv = (window.GourdLoopRunsMonitor
+                    && typeof window.GourdLoopRunsMonitor.taskOverridesFor === 'function')
+                    ? window.GourdLoopRunsMonitor.taskOverridesFor(sessionId) : null;
+                if (taskOv) {
+                    if (taskOv.modelName) sessionModelMap[sessionId] = taskOv.modelName;
+                    if (taskOv.thinkingDepth) sessionThinkingMap[sessionId] = taskOv.thinkingDepth;
+                    if (taskOv.contextLength) sessionContextMap[sessionId] = normalizeContextLength(taskOv.contextLength);
+                }
                 // Loop 执行取证提示条恢复：执行会话 composer 回显的是会话自己的旧值（任务参数
                 // transient 不写会话），刷新后/任意入口打开执行会话都靠这里从 /web/chat/loop-run
                 // 拉「最近一次 Loop 执行的实际生效参数」重建提示条；无取证则清除。
@@ -6045,15 +6143,38 @@ function selectModel(modelName) {
     sessionModelMap[sid] = modelName;
     renderModelUI();
 
-    // 立即通知服务端绑定模型选择，确保不走 /web/chat/input 的命令（如 /git、循环任务等）也能感知到模型变更
-    $.ajax({
-        url: '/web/chat/models/select',
-        type: 'POST',
-        headers: sessionCwdHeaders(sid),
-        data: { sessionId: sid, modelName: modelName }
-    }).fail(function(err) {
+    // 立即通知服务端绑定模型选择，确保不走 /web/chat/input 的命令（如 /git、循环任务等）也能感知到模型变更。
+    //
+    // 【失败必须处理 · 2026-12-21「选了三方 minimax，官方却有调用记录」】
+    // 旧实现只挂了 `$.ajax(...).fail(...)`：那只在 **HTTP 层** 出错时才触发。内核的
+    // 业务失败是 `{"code":404}` 的 **200 响应**（模型还没登记/不可跑 → models/select 拒绝），
+    // 于是被静默吞掉 —— 界面已乐观显示新模型、内核还停在旧模型（典型是官方 minimax），
+    // 之后每一轮都跑到旧模型上，且没有任何提示。
+    // 这里：业务失败与传输失败同路，重试一次（瞬时抖动可自愈）；仍失败就把服务端真值
+    // 回读覆盖本地回显（宁可不显示，也不再谎报「已选」）。
+    var attempt = 0;
+    function giveUp(err) {
         console.error('Failed to select model on server:', err);
-    });
+        if (attempt < 2) { post(); return; }
+        // 强制重拉：删掉本地缓存，refreshSessionModel 发 GET 用内核真值覆盖回显
+        try { delete sessionModelMap[sid]; } catch (e) { sessionModelMap[sid] = ''; }
+        if (typeof refreshSessionModel === 'function') refreshSessionModel(sid);
+    }
+    function post() {
+        attempt += 1;
+        $.ajax({
+            url: '/web/chat/models/select',
+            type: 'POST',
+            headers: sessionCwdHeaders(sid),
+            data: { sessionId: sid, modelName: modelName }
+        }).done(function(resp) {
+            var st = resp;
+            if (typeof st === 'string') { try { st = JSON.parse(st); } catch (e) { st = null; } }
+            if (st && st.code === 200) return;
+            giveUp(st);
+        }).fail(giveUp);
+    }
+    post();
 }
 
 function selectThinking(depth) {
@@ -6252,7 +6373,7 @@ window.selectContext = selectContext;
 // 思考深度档位单一真源：供自动化视图（app-automation.js）复用，避免重复维护档位表
 window.thinkingOptionsForModel = thinkingOptionsForModel;
 
-/* 命令补全（/ 技能、@ 子代理）对外接口：供自动化表单的指令区完整复用，
+/* 命令补全（/ 技能、/ 子代理、/ 内建命令）对外接口：供自动化表单的指令区完整复用，
    避免在 app-automation.js 里再实现一份候选集过滤/键盘导航（两份必然漂移）。
    宿主需自备面板元素并自行处理「点击候选项」与「点击外部收起」（见 app-automation.js）。 */
 window.GourdCmdComplete = {

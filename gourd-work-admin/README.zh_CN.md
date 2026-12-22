@@ -244,6 +244,20 @@ docker compose logs -f new-api
 
 正式部署时使用 HTTPS，并配置反向代理支持流式响应与 WebSocket 升级。持久化并备份数据库和挂载数据。多节点必须共用主数据库和鉴权密钥；独立 Redis 或内存限流器会按节点分别计数。不同拓扑下的会话传播行为见鉴权文档。
 
+### GWork P2P/ICE（可选）
+
+coturn 与 GWork 管理服务使用同一套 Compose 部署，不另起后台。先复制 `.env.example` 为 `.env` 并按现有部署要求填写数据库、Redis、会话密钥，再复制 `.env.p2p.example` 为未提交的 `.env.p2p`，填写公网 IPv4、`GWORK_TURN_REALM`、随机的 `GWORK_TURN_SHARED_SECRET`、STUN/TURN 公网 URL；然后在 `gourd-work-admin/` 执行：
+
+```bash
+# Compose 同时读取现有 .env 和 P2P 专用 .env.p2p；后者只放 P2P/TURN 变量。
+docker compose --env-file .env --env-file .env.p2p \\
+  -f docker-compose.pg-redis.yml up -d --build
+```
+
+`GWORK_TURN_SHARED_SECRET` 不使用默认值，且会同时注入 `new-api`（`GWORK_TURN_SECRET`）和 coturn（`static-auth-secret`），两端必须同源，不要各填一份。普通 TURN 必须让公网防火墙、云安全组和 NAT 逐端口放行并直通 `3478/udp`、`3478/tcp` 以及 relay `49160-49200/udp`；本配置关闭 TCP relay，因此不需要 relay 端口的 TCP；仅暴露 Nginx `/api` 不会转发 TURN。relay 范围默认 `49160-49200`，可用 `GWORK_TURN_RELAY_MIN_PORT` / `GWORK_TURN_RELAY_MAX_PORT` 调整——容器内 coturn 与宿主机端口映射读的是同一组变量，改完只需同步放行防火墙；不要只改一边，否则 coturn 分配的 relay 端口在公网上不通，表现为「TURN 凭据有效、候选也拿得到，但数据不通」。`GWORK_TURN_PUBLIC_IP` 直接填写公网地址；服务器在 NAT 后时填写 `公网IPv4/容器或主机私网IPv4`，此时不要再填写 `GWORK_TURN_RELAY_IP`，并确保 relay 端口保持 1:1 映射。若使用单独的 `GWORK_TURN_RELAY_IP`，它必须是 coturn 容器内实际存在的 IPv4；未显式指定时入口脚本会自动挑一个非 loopback 的容器 IPv4，发现多个可路由地址会直接失败而不是猜。`GWORK_TURN_BIND_ADDR` 是宿主机监听地址，TURN 需要公网可达，默认 `0.0.0.0`。
+
+IPv4-only 由 coturn 的显式 IPv4 监听/relay、默认仅 IPv4 的 Docker bridge 网络和 `allocation-default-address-family=ipv4` 配置保证（未在 Docker 上开启 IPv6 时 bridge 不分配 IPv6 地址）；peer 目标拒绝私有、链路本地、CGNAT、文档保留和组播范围，并由 coturn 默认拒绝 loopback peer，防止 TURN 变成内网代理。Compose 固定 `coturn/coturn:4.19.2-r0` 且不写 `latest`：4.19.x 起 CLI 与 DTLS 默认关闭、`--no-cli`/`--no-dtls` 已被移除，入口脚本因此不再写这两项；换回 4.6.x 会让 CLI 以空口令监听 5766 并默认开启 DTLS，与部署口径相反。该服务配置了共享密钥认证、realm、用户/总配额、每会话和总带宽上限，且关闭 TCP relay，日志不打印共享密钥。健康检查先确认 UDP `3478` 已绑定，再要求 turnserver 真正应答一次 STUN Binding（`turnutils_natdiscovery` 超时也返回 0，只能判定其输出；`turnutils_uclient` 在 `use-auth-secret` 下固定口令必然 401，不能用来探活）。TLS/DTLS `5349` 不默认启用：只有挂载真实证书/私钥、设置 `GWORK_TURN_TLS_ENABLED=true`、取消 Compose 中两条 5349 TCP/UDP 注释映射，并将 `GWORK_TURN_URLS` 改为 `turns:` 后才可使用；未完成这些步骤时不要宣称 TLS 可用。部署后用 `docker compose ... logs coturn` 检查启动日志，避免把渲染后的完整配置输出到日志。
+
 从[发布页](https://github.com/QuantumNous/new-api/releases)选择明确的镜像版本，阅读升级说明并先备份再升级。`latest` 会随发布构建变化；已有实例应按实际版本评估迁移与兼容性。
 
 <a id="development"></a>

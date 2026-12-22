@@ -2,9 +2,14 @@ package controller
 
 import (
 	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // 头部解码必须对「字段类型不匹配」的帧保持优化前的行为：结构体解码在这类帧上整帧
@@ -52,6 +57,74 @@ func TestDecodeGworkHeadFallsBackOnTypeMismatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDecodeGworkRTCSignalCanonicalizesMobilePeerAndRejectsMalice(t *testing.T) {
+	raw := []byte(`{"type":"rtc","peerId":"attacker-selected","sessionId":"rtc-1_abc","kind":"offer","payload":{"sdp":"v=0\r\n"}}`)
+	signal, ok := decodeGworkRTCSignal(raw, false, "mob-server42")
+	require.True(t, ok)
+	assert.Equal(t, "mob-server42", signal.PeerID)
+	assert.Contains(t, string(signal.Envelope), `"peerId":"mob-server42"`)
+	assert.NotContains(t, string(signal.Envelope), "attacker-selected")
+
+	for _, test := range []struct {
+		name string
+		raw  string
+		from bool
+	}{
+		{name: "mobile cannot answer", raw: `{"type":"rtc","sessionId":"s1","kind":"answer","payload":{"sdp":"x"}}`},
+		{name: "desktop cannot offer", raw: `{"type":"rtc","peerId":"mob-id01","sessionId":"s1","kind":"offer","payload":{"sdp":"x"}}`, from: true},
+		{name: "payload extra field", raw: `{"type":"rtc","sessionId":"s1","kind":"offer","payload":{"sdp":"x","extra":1}}`},
+		{name: "malformed session", raw: `{"type":"rtc","sessionId":"../secret","kind":"close"}`},
+		{name: "overlong session", raw: `{"type":"rtc","sessionId":"12345678901234567890123456789012345678901234567890123456789012345","kind":"close"}`},
+		{name: "candidate too large", raw: `{"type":"rtc","sessionId":"s1","kind":"candidate","payload":{"candidate":"` + strings.Repeat("x", service.GworkRTCMaxCandidateBytes) + `"}}`},
+		{name: "empty candidate", raw: `{"type":"rtc","sessionId":"s1","kind":"candidate","payload":{"candidate":"","sdpMLineIndex":0}}`},
+		{name: "candidate missing mid association", raw: `{"type":"rtc","sessionId":"s1","kind":"candidate","payload":{"candidate":"candidate:1"}}`},
+		{name: "unknown envelope field", raw: `{"type":"rtc","sessionId":"s1","kind":"close","userId":7}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, ok := decodeGworkRTCSignal([]byte(test.raw), test.from, "mob-id01")
+			assert.False(t, ok)
+		})
+	}
+}
+
+func TestDecodeGworkRTCCandidateWhitelistAndSDPSize(t *testing.T) {
+	candidate := `{"type":"rtc","sessionId":"session-a","kind":"candidate","payload":{"candidate":"candidate:1","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"u1"}}`
+	signal, ok := decodeGworkRTCSignal([]byte(candidate), false, "mob-abcdef1")
+	require.True(t, ok)
+	assert.Contains(t, string(signal.Envelope), `"sdpMLineIndex":0`)
+	overlongSDP := `{"type":"rtc","sessionId":"sdp-1","kind":"offer","payload":{"sdp":"` + strings.Repeat("s", service.GworkRTCMaxSDPBytes) + `"}}`
+	_, ok = decodeGworkRTCSignal([]byte(overlongSDP), false, "mob-abcdef1")
+	assert.False(t, ok)
+}
+
+func TestValidGworkOrigin(t *testing.T) {
+	request := httptest.NewRequest("GET", "https://admin.example.test/api/gwork/link", nil)
+	request.Header.Set("Origin", "https://admin.example.test")
+	assert.True(t, validGworkOrigin(request))
+	request.Header.Set("Origin", "https://evil.example.test")
+	assert.False(t, validGworkOrigin(request))
+	request.Header.Set("Origin", "null")
+	assert.False(t, validGworkOrigin(request))
+	request.Header.Del("Origin")
+	// 无 Origin = 原生端（桌面 rust / 移动 uni-app）。浏览器 WS 握手规范上必带
+	// Origin，所以这里不能按 User-Agent 再拦一次：移动端 UA 就是 Android
+	// WebView 的 Mozilla/5.0，按 UA 判会把移动端整条 link 握手 403 掉。
+	request.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 uni-app")
+	assert.True(t, validGworkOrigin(request))
+	request.Header.Set("User-Agent", "GWorkDesktop/1.0")
+	assert.True(t, validGworkOrigin(request))
+	// 移动端 uni-app x (OkHttp) 握手时固定盖 Origin: http://localhost，
+	// 目标却是公网站点 —— 必须放行，否则移动端 link 永远 403。
+	request.Header.Set("Origin", "http://localhost")
+	request.Header.Set("User-Agent", "okhttp/3.12.12")
+	assert.True(t, validGworkOrigin(request))
+	request.Header.Set("Origin", "http://127.0.0.1:8080")
+	assert.True(t, validGworkOrigin(request))
+	// 非回环的伪造 Origin 仍然拒绝
+	request.Header.Set("Origin", "http://evil.example.test")
+	assert.False(t, validGworkOrigin(request))
 }
 
 // 字节注入必须产出合法 JSON，且原字段逐字保留（不重排、不转义、不丢键）。

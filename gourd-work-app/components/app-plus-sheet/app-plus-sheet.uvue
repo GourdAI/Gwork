@@ -71,6 +71,37 @@
 				</rice-cell>
 			</view>
 
+			<!-- 权限模式（会话级；2026-12-20 用户报障「将权限控制迁移到＋号中进行交互，和电脑控制的交互一样」）。
+				 真源仍在 useRunEnv（会话态 immediate 提交 / 欢迎态本地乐观 / per-session 缓存防串台），
+				 本组件只负责两级导航 + 交互护栏：
+				 一级页一行入口（右侧灰字当前值 + ›）→ 二级页单选档位（当前项对勾），选中即生效、
+				 成功才回一级页；「允许完全访问」必须过 uni.showModal 二次确认（取消停留原档）。
+				 showPermission=false：定时任务面板虽然内核 loop/add 有 accessMode 入参，但移动端
+				 addLoopTask / 任务表单并未携带任务级权限，而本页权限读写的是聊天会话档位（env.permission）
+				 —— 露出来会改到聊天会话而不是新任务（改错对象的假入口），与电脑控制同口径整行隐藏。 -->
+			<view v-if="showPermission" class="app-plus__opt">
+				<rice-cell :border="false" center :custom-style="cellStyle" @click="openView('perm')">
+					<template #title>
+						<view class="app-plus__ot-wrap">
+							<view class="app-plus__ot-icon" :class="permissionDanger ? 'app-plus__ot-icon--danger' : ''">
+								<text class="iconfont app-plus__ot-icon-font"
+									:class="permissionDanger ? 'app-plus__ot-icon-font--danger' : ''">&#xe98b;</text>
+							</view>
+							<view class="app-plus__ot">
+								<text class="app-plus__ot-title">{{ t('home.run.permission') }}</text>
+								<text class="app-plus__ot-desc">{{ permissionRowDesc }}</text>
+							</view>
+						</view>
+					</template>
+					<template #rightIcon>
+						<view class="app-plus__ov">
+							<text class="app-plus__ov-text" :class="permissionDanger ? 'app-plus__ov-text--danger' : ''">{{ permissionSummary }}</text>
+							<rice-icon name="arrow-right" size="14px" color="var(--color-text-tertiary)"></rice-icon>
+						</view>
+					</template>
+				</rice-cell>
+			</view>
+
 			<!-- 电脑控制（Computer Use，会话级，默认关）。showComputer=false：宿主没有会话上下文
 				 （定时任务面板：内核 loop/add 无电脑控制入参）时整行隐藏，不给点了没反应的假入口。
 				 入口只跳风险确认页，真正的开关提交在确认页里 —— 打开必须先过勾选确认（桌面同款护栏）。 -->
@@ -126,17 +157,57 @@
 				<rice-button type="primary" size="small" shape="round" width="100%" :text="t('home.computer.turnOff')"
 					:disabled="computerBusy" :custom-style="doneStyle" @click="onComputerOff"></rice-button>
 			</view>
-			<!-- 未开启：勾选风险确认后「开启电脑控制」才可点 -->
-			<view v-else class="app-plus__cp-ack">
-				<rice-checkbox v-model="computerAck" shape="round" icon-size="18px" checked-color="var(--color-primary)">
-					<text class="app-plus__cp-ack-text">{{ t('home.computer.ack') }}</text>
-				</rice-checkbox>
+			<!-- 未开启：勾选风险确认后「开启电脑控制」才可点。
+				 【2026-12-20 用户报障「电脑控制在移动端完全无法选中」】旧实现用 rice-checkbox 承载这个
+				 勾选：该组件在真机上手势打不进来（登录页协议勾选框同一现象，adb tap / sendevent 都点不中），
+				 computerAck 永远为 false → canTurnOn 永远不成立 →「开启电脑控制」按钮一直是灰的，
+				 用户看到的就是「完全无法选中」。改为自绘勾选行：整行是一个 @click 的可点 view，
+				 勾选态自己画（圆框 + 对勾），不依赖任何第三方组件的点击分发。 -->
+			<view v-else class="app-plus__cp-ack" @click="onToggleAck">
+				<view class="app-plus__cp-ack-box" :class="computerAck ? 'app-plus__cp-ack-box--on' : ''">
+					<rice-icon v-if="computerAck" name="checked" size="14px" color="#fff"></rice-icon>
+				</view>
+				<text class="app-plus__cp-ack-text">{{ t('home.computer.ack') }}</text>
 			</view>
 			<view v-if="!computerOn" class="app-plus__cp-actions">
 				<view class="app-plus__cp-btn" :class="canTurnOn ? 'app-plus__cp-btn--danger' : 'app-plus__cp-btn--off'"
 					@click="onComputerOn">
 					<text class="app-plus__cp-btn-text" :class="canTurnOn ? 'app-plus__cp-btn-text--danger' : ''">{{ t('home.computer.turnOn') }}</text>
 				</view>
+			</view>
+		</view>
+
+		<!-- 权限模式二级页（2026-12-20 用户报障「将权限控制迁移到＋号中进行交互，和电脑控制的交互一样」）：
+			 一级页入口（当前值 + ›）→ 本页单选档位（当前项对勾），选中即生效、成功后回一级页；
+			 「允许完全访问」先过 uni.showModal 二次确认（取消停留原档）；提交在途整页禁用防连点；
+			 未受理原因与提交失败都走行内文案（移动端已禁用 toast）。 -->
+		<view v-else-if="view === 'perm'">
+			<text v-if="!permSelectable" class="app-plus__readonly">{{ t('chat.loginRequired') }}</text>
+			<text v-else-if="!permHasDevice" class="app-plus__readonly">{{ t('chat.deviceRequired') }}</text>
+			<text v-else-if="permOfflineBlocked" class="app-plus__readonly">{{ t('chat.deviceOffline') }}</text>
+			<!-- 提交失败 / 未受理：与电脑控制同款行内错误位（移动端已禁用 toast） -->
+			<text v-if="permError.length > 0" class="app-plus__readonly app-plus__readonly--error">{{ permError }}</text>
+			<view v-for="item in PERMISSION_ITEMS" :key="item.name" class="app-plus__opt app-plus__opt--perm"
+				:class="(item.name === permCurrent ? 'app-plus__perm--on' : '') + (permBusy ? ' app-plus__perm--busy' : '')">
+				<rice-cell :border="false" center :custom-style="cellStyle" @click="onPickPermission(item.name)">
+					<template #title>
+						<view class="app-plus__ot-wrap">
+							<view class="app-plus__ot-icon" :class="item.danger ? 'app-plus__ot-icon--danger' : ''">
+								<text class="iconfont app-plus__ot-icon-font"
+									:class="item.danger ? 'app-plus__ot-icon-font--danger' : ''">&#xe98b;</text>
+							</view>
+							<view class="app-plus__ot">
+								<text class="app-plus__ot-title">{{ permissionLabel(item.name) }}</text>
+								<text class="app-plus__ot-desc">{{ permissionDesc(item.name) }}</text>
+							</view>
+						</view>
+					</template>
+					<template #rightIcon>
+						<view v-if="item.name === permCurrent" class="app-plus__perm-check">
+							<rice-icon name="checked" size="16px" color="var(--color-primary)"></rice-icon>
+						</view>
+					</template>
+				</rice-cell>
 			</view>
 		</view>
 
@@ -232,12 +303,15 @@
 </template>
 
 <script setup lang="ts">
-	import { computed, ref, watch } from 'vue'
+	import { computed, nextTick, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
 	import { i18n } from '@/locale/i18n.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
-	import { useRunEnv, activeSessionId } from '@/hooks/useRunEnv'
-	import type { ConnectorOption, SkillOption } from '@/data/app-data'
+	import { useRunEnv, activeSessionId, permissionLabel, permissionDesc } from '@/hooks/useRunEnv'
+	import { useDevices } from '@/hooks/useDevices'
+	import { gworkSignedIn } from '@/utils/gwork-auth.ts'
+	import { PERMISSIONS } from '@/data/app-data'
+	import type { ConnectorOption, PermissionOption, SkillOption } from '@/data/app-data'
 
 	defineOptions({
 		name: 'app-plus-sheet',
@@ -256,6 +330,10 @@
 	showAttach: boolean
 	/** 是否显示「电脑控制」入口；宿主没有会话上下文（定时任务面板）时传 false */
 	showComputer: boolean
+	/** 是否显示「权限模式」入口（会话级；2026-12-20 从 run-sheet 迁入＋号，与电脑控制同口径）。
+	 *  定时任务面板传 false：移动端任务表单 / addLoopTask 未携带任务级权限，而本页权限读写的是
+	 *  聊天会话档位（env.permission）——露出来会改到聊天会话而不是新任务（改错对象的假入口）。 */
+	showPermission: boolean
 	/** 已选技能 id（多选，与 PC skill-chips 同口径）；点行切换，宿主经 toggle-skill 回写 */
 	selectedSkills: string[]
 	connectorStates: Record<string, boolean>
@@ -346,7 +424,11 @@
 			computerBusy.value = false
 			if (ok) {
 				computerAck.value = false
-				view.value = 'main'
+				// 【2026-12-20 codereview · 同 app-model-sheet 三级页闪退同型】上面刚写过
+				// computerAck（勾选行的 class / 对勾 v-if 都读它），同一 flush 里再写
+				// view='main' 卸载整个 computer 分支 = 「元素被置脏 + 同帧卸载」，
+				// 正是 vapor 渲染层 Track 已销毁元素触发 SIGSEGV 的组合。回一级页延后一帧。
+				returnToMainAfterFlush()
 				return
 			}
 			if (accepted) computerError.value = t('home.computer.failed')
@@ -361,20 +443,119 @@
 		submitComputer(true)
 	}
 
+	/** 风险确认勾选：整行可点（自绘勾选，不经 rice-checkbox —— 该组件真机点击不进来）。 */
+	function onToggleAck(): void {
+		computerAck.value = !computerAck.value
+	}
+
 	function onComputerOff(): void {
 		// 关闭不需要确认（关掉永远不该有摩擦）
 		submitComputer(false)
 	}
 
-	type SheetView = 'main' | 'skills' | 'connectors' | 'computer'
+	/* ---- 权限模式（会话级；2026-12-20 用户报障「将权限控制迁移到＋号中进行交互，和电脑控制的交互一样」）----
+	   真源仍在 useRunEnv.setPermission（会话态 immediate 提交 / 欢迎态本地乐观 + 新会话继承 /
+	   per-session 缓存防串台 / 失败按代次回滚），本组件只负责两级导航与交互护栏：
+	   · 未受理（未登录 / 无设备 / 会话态离线）时上方 hint 行内说明原因，点击不提交（同电脑控制风格）；
+	   · 切「允许完全访问」必须过 uni.showModal 二次确认（取消停留原档）；
+	   · 选中即生效、成功才回一级页；提交在途 permBusy 整页禁用防连点；受理后失败落行内错误
+	     （移动端已禁用 toast，不落行内用户什么都看不见）。 */
+	const PERMISSION_ITEMS: PermissionOption[] = PERMISSIONS
+	const devices = useDevices()
+	const permCurrent: ComputedRef<string> = computed<string>((): string => env.permission.value)
+	/** 未登录：setPermission 直接不受理（与 hook 的 notAccepted 判据一致） */
+	const permSelectable: ComputedRef<boolean> = computed<boolean>((): boolean => gworkSignedIn().value)
+	/** 未选设备：setPermission 同样不受理（判据同 hook：activeDeviceId 为空） */
+	const permHasDevice: ComputedRef<boolean> = computed<boolean>((): boolean => devices.activeDeviceId.value.length > 0)
+	/** 会话态离线：hook 会回滚并回调 false；欢迎态离线是本地乐观受理，故只拦会话态 */
+	const permOfflineBlocked: ComputedRef<boolean> = computed<boolean>((): boolean => hasSession.value && !deviceOnline.value)
+	const permissionDanger: ComputedRef<boolean> = computed<boolean>((): boolean => permCurrent.value === PERMISSIONS[1].name)
+	const permissionSummary: ComputedRef<string> = computed<string>((): string => permissionLabel(env.permission.value))
+	/** 入口行的说明必须跟着当前档位走。
+	 *  【2026-12-21 codereview 修正 · 真机截图实锤】改前恒显 `home.run.permissionRowHint`
+	 *  「超范围操作会先征求你的允许」——切到「允许完全访问」后右侧值变红写着 full，
+	 *  左边说明却还在说「会先征求你的允许」，同一行自相矛盾（v48-j2.png 就是这个画面）。
+	 *  full 档改用该档自己的描述（home.run.permFullDesc），语义与右侧值一致。 */
+	const permissionRowDesc: ComputedRef<string> = computed<string>((): string => {
+		return permissionDanger.value ? t('home.run.permFullDesc') : t('home.run.permissionRowHint')
+	})
+	/** 提交在途：整页置灰 + onPickPermission 兜底拦点击（连点会让第二次提交读到已回滚的 prev） */
+	const permBusy: Ref<boolean> = ref<boolean>(false)
+	/** 行内错误（移动端 2026-11-30 起禁用 toast，受理后失败必须落在这里才看得见） */
+	const permError: Ref<string> = ref<string>('')
+
+	/** 回一级页必须延后一帧（app-model-sheet.goBackToConfigAfterFlush 同款）。
+	 *  【2026-12-20 codereview · 闪退同型风险】本页所有提交在成功回调里都刚写过响应式：
+	 *  权限 = permission.value（permCurrent / 选中对勾 / busy 都读它，setPermission 是
+	 *  乐观同步赋值）、电脑控制 = computerAck。同一 flush 里再写 view='main' 卸载整页，
+	 *  就是「v-for / 分支元素被置脏 + 同帧卸载」——真机实测该组合会让 vapor 渲染层
+	 *  Track 已销毁元素的 shared data 直接 SIGSEGV（app-model-sheet 三级页那次）。
+	 *  拆成两帧：第 1 帧数据在页面仍挂载时刷完，第 2 帧只做纯分支卸载。 */
+	function returnToMainAfterFlush(): void {
+		nextTick((): void => {
+			view.value = 'main'
+		})
+	}
+
+	/** 提交切档：成功才回一级页，失败留在本页给行内错误。
+	 *  返回值只表示「是否受理」——未受理时上方 hint 已写明原因，不重复报错误文案；
+	 *  受理后失败（内核拒绝 / 超时 / 断链）才补一行通用失败提示。 */
+	function submitPermission(name: string): void {
+		if (permBusy.value) return
+		permError.value = ''
+		permBusy.value = true
+		// 【必须用 let 且先置 false】未受理 / 会话态离线时 hook 会**同步**回调 onDone(false)，
+		// 若在回调里读 const accepted（此刻尚未初始化）会抛 TDZ ReferenceError（同 submitComputer）。
+		let accepted: boolean = false
+		env.setPermission(name, (ok: boolean): void => {
+			permBusy.value = false
+			if (ok) {
+				returnToMainAfterFlush()
+				return
+			}
+			if (accepted) permError.value = t('home.permission.failed')
+		})
+		accepted = true
+		// 未受理：onDone(false) 已同步回调并复位 busy，此处无需再动
+	}
+
+	function onPickPermission(name: string): void {
+		if (permBusy.value) return
+		// 兜底：未受理态（未登录 / 未选设备 / 会话态离线）点了也不生效（上方 hint 已说明原因）
+		if (!permSelectable.value || !permHasDevice.value || permOfflineBlocked.value) return
+		// 已是当前档位：无变更可提交，直接回一级页。
+		// 【2026-12-20 codereview】也走延后一帧：与本页其它出口统一成「绝不同帧写 view」，
+		// 这样「同帧置脏 + 卸载」这一类在模板里就没有任何残留入口（回归锁可整体断言）。
+		if (name === permCurrent.value) {
+			returnToMainAfterFlush()
+			return
+		}
+		// 切到「允许完全访问」需二次确认（安全护栏，桌面同语义）：取消则停留原档位
+		if (name === PERMISSIONS[1].name) {
+			uni.showModal({
+				title: t('home.permission.confirmTitle'),
+				content: t('home.permission.confirmBody'),
+				confirmText: t('home.permission.confirmOk'),
+				cancelText: t('home.permission.confirmCancel'),
+				success: (r: ShowModalSuccess): void => {
+					if (r.confirm) submitPermission(name)
+				}
+			})
+			return
+		}
+		submitPermission(name)
+	}
+
+	type SheetView = 'main' | 'skills' | 'connectors' | 'computer' | 'perm'
 
 	const TITLE_KEYS: Record<string, string> = {
 		main: 'home.plus.title',
 		skills: 'home.skills.title',
 		connectors: 'home.connectors.title',
-		computer: 'home.computer.title'
+		computer: 'home.computer.title',
+		perm: 'home.permission.title'
 	}
-	/** 只有两张清单页有搜索：电脑控制页是确认页，标题行不该出搜索图标（点了没反应） */
+	/** 只有两张清单页有搜索：电脑控制页是确认页、权限页是单选页，标题行都不该出搜索图标（点了没反应） */
 	const isListView: ComputedRef<boolean> = computed<boolean>((): boolean => {
 		return view.value === 'skills' || view.value === 'connectors'
 	})
@@ -434,13 +615,24 @@
 
 	watch((): boolean => props.visible, (visible: boolean): void => {
 		if (!visible) return
-		view.value = 'main'
+		// 【2026-12-20 codereview 修正】改前是 `view.value = 'main'` 紧跟 `resetSearch()`（同一 tick）：
+		// 用户在二级页（技能 / 连接器 / 电脑控制 / 权限）直接点 ✕ 关掉弹层时 view 仍停在二级，
+		// 下次打开这个 watch 会【同一 flush 里】写 view='main' 卸载二级分支 + 清 skillQuery /
+		// connectorQuery（正是该分支 v-for 的数据源）→ 与 model-sheet 三级页闪退同型的
+		// 「置脏 + 同帧卸载」。这里与 openView / onBack 同口径：先清态，下一帧再复位视图。
 		resetSearch()
+		nextTick((): void => {
+			view.value = 'main'
+		})
 		// 打开即拉真实清单（设备离线/未登录时内部直接返回，列表空态兜底）
 		env.refreshSkills()
 		env.refreshConnectors()
 		// 电脑控制回显只在有会话上下文时拉（欢迎态无会话可回显；定时任务面板不接此能力）
 		if (props.showComputer) env.refreshComputerUse()
+		// 【2026-12-20 codereview 补漏】权限档位同样要在打开时回显：setPermission 失败回滚 /
+		// 切会话 / 换设备都会改写 env.permission（且失败时内核可能已受理，本地值是猜测）。
+		// 入口行与二级页都读 env.permission —— 不回读就可能显示一个与内核无关的档位。
+		if (props.showPermission) env.refreshPermission()
 	})
 
 	/* 【code review 2026-12-10 · 同类存量缺陷】签名必须带 values：本文件 skillSummary /
@@ -468,6 +660,8 @@
 		computerAck.value = false
 		// 上一轮的行内错误不该带进新一轮（尤其受理后失败的那条，回到一级再进来还在）
 		computerError.value = ''
+		// 权限页的行内失败同理：openView / onBack 都会走 resetSearch，重进必须干净
+		permError.value = ''
 		// 搜索栏被收起时输入框直接卸载，不保证派发 blur → 抬升必须一并清零，
 		// 否则弹层会停在「被键盘顶起」的半空
 		searchInputFocused = false
@@ -479,17 +673,34 @@
 		return props.connectorStates[name] ?? false
 	}
 
+	/** 进二级页。
+	 *  【2026-12-20 codereview 修正】上一版写成「resetSearch() 后同帧 view = next」并自称与 onBack 同口径
+	 *  —— 恰恰是漏的：onBack 走的是「清态 → nextTick → 切 view」，openView 却是同一 tick 两步都做。
+	 *  resetSearch 会清 skillQuery / connectorQuery（技能 / 连接器二级页 v-for 绑在由它们派生的
+	 *  filteredSkills / filteredConnectors 上），同一 flush 里既置脏这些 v-for 源又切换分支，
+	 *  正是 model-sheet 三级页闪退（vapor Track 已销毁元素 → SIGSEGV）的高危组合。
+	 *  这里与 onBack / returnToMainAfterFlush 完全同口径：第 1 帧只清态（当前页仍挂着），第 2 帧纯切换。 */
 	function openView(next: SheetView): void {
-		view.value = next
 		resetSearch()
+		nextTick((): void => {
+			view.value = next
+		})
 	}
 
+	/** 退回一级页。
+	 *  【2026-12-20 codereview · 与提交回调同型的「同帧置脏 + 卸载」】旧实现 view='main' 后紧跟
+	 *  resetSearch()：resetSearch 会清 skillQuery / connectorQuery，而技能 / 连接器二级页的 v-for
+	 *  正是绑在 filteredSkills / filteredConnectors（由 query 派生的 computed）上 —— 同一次 flush 里
+	 *  「v-for 依赖被置脏」+「v-for 所在分支被卸载」，与 app-model-sheet 三级页那次 SIGSEGV 完全同型。
+	 *  改为先清态（第 1 帧，页面还挂着），下一帧再切 view（第 2 帧，纯分支卸载）。 */
 	function onBack(): void {
-		view.value = 'main'
 		resetSearch()
+		nextTick((): void => {
+			view.value = 'main'
+		})
 	}
 
-	/** 物理返回键：二级页（技能 / 连接器 / 电脑控制）先退回一级，只有已在一级才交回宿主关弹层。
+	/** 物理返回键：二级页（技能 / 连接器 / 电脑控制 / 权限模式）先退回一级，只有已在一级才交回宿主关弹层。
 	 *  【codereview 2026-12-17】旧实现没有这一环：Android 返回键在技能/连接器页会直接把整个
 	 *  弹层关掉，用户「点错了想退一步」却连一级入口一起丢了（app-model-sheet 注释里已写明
 	 *  本组件「同款职责」，但当时并未真正实现 —— 注释与实现分叉）。
@@ -566,6 +777,28 @@
 			padding: 14px;
 			border-radius: 16px;
 			background-color: var(--color-bg-card);
+		}
+
+		/* ---- 权限模式二级页（2026-12-20 从 run-sheet 迁入＋号，与电脑控制同款两级交互）----
+		   单选行：描边 + 选中主色底（与技能多选行同视觉口径）；在途整页置灰防连点；
+		   当前项右侧对勾与 run-sheet 旧实现同款。 */
+		&__opt--perm {
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+		}
+
+		&__perm--on {
+			border-color: var(--color-primary);
+			background-color: var(--color-brand-soft) !important;
+		}
+
+		&__perm--busy {
+			opacity: 0.6;
+		}
+
+		&__perm-check {
+			margin-left: 5px;
 		}
 
 		&__tiles {
@@ -702,11 +935,37 @@
 			color: var(--color-text-tertiary);
 		}
 
+		// 风险确认勾选行（自绘，整行可点）：横向排列 + 足够大的点击区（≥40px 高）
 		&__cp-ack {
-			margin: 12px 4px 0;
+			flex-direction: row;
+			align-items: flex-start;
+			min-height: 40px;
+			padding: 6px 4px;
+			margin: 6px 0 0;
+		}
+
+		// 勾选框本体：未勾=描边框；已勾=主色实底（与桌面 checkbox 同观感）
+		&__cp-ack-box {
+			width: 18px;
+			height: 18px;
+			margin-top: 1px;
+			border-radius: 9px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: transparent;
+			align-items: center;
+			justify-content: center;
+		}
+
+		&__cp-ack-box--on {
+			border-color: var(--color-primary);
+			background-color: var(--color-primary);
 		}
 
 		&__cp-ack-text {
+			flex: 1;
+			min-width: 0;
 			margin-left: 8px;
 			font-size: 13px;
 			line-height: 18px;

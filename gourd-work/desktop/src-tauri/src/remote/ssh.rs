@@ -31,8 +31,13 @@ use super::known_hosts;
 /// SSH 认证方式（凭据由前端传入、桌面端不落盘；持久化加密属 P4）。
 #[derive(Debug, Clone)]
 pub enum AuthMethod {
-    Password { password: String },
-    PrivateKey { key_path: String, passphrase: Option<String> },
+    Password {
+        password: String,
+    },
+    PrivateKey {
+        key_path: String,
+        passphrase: Option<String>,
+    },
 }
 
 /// 连接参数。
@@ -85,7 +90,9 @@ pub struct SshSessionHandle {
 
 impl SshSessionHandle {
     pub(crate) fn from(s: &SshSession) -> Self {
-        Self { handle: s.handle.clone() }
+        Self {
+            handle: s.handle.clone(),
+        }
     }
 
     /// 流式上传（部署链唯一上传入口，SshUploader 经此承载）。
@@ -126,7 +133,11 @@ impl SshSessionHandle {
                 .map_err(|e| anyhow!("上传 eof 失败: {}", e))?;
             let code = collect_exit_code(&mut channel).await;
             if code != 0 {
-                return Err(anyhow!("远端 cat 写入失败（exit={}）: {}", code, remote_path));
+                return Err(anyhow!(
+                    "远端 cat 写入失败（exit={}）: {}",
+                    code,
+                    remote_path
+                ));
             }
             progress(0, 0);
             return Ok(());
@@ -156,7 +167,11 @@ impl SshSessionHandle {
                     .map_err(|e| anyhow!("上传 eof 失败: {}", e))?;
                 let code = collect_exit_code(&mut channel).await;
                 if code != 0 {
-                    return Err(anyhow!("远端 cat 写入失败（exit={}）: {}", code, remote_path));
+                    return Err(anyhow!(
+                        "远端 cat 写入失败（exit={}）: {}",
+                        code,
+                        remote_path
+                    ));
                 }
                 Ok(())
             };
@@ -258,9 +273,17 @@ impl russh::client::Handler for HostKeyHandler {
         // 算法名与指纹（均与 ssh-keygen -l 同口径；RSA 不带签名 hash 后缀，
         // 同一把密钥协商到不同签名 hash 时键名不变——见 known_hosts 模块注释）
         let algorithm = server_public_key.algorithm().as_str().to_string();
-        let fingerprint = server_public_key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        let fingerprint = server_public_key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
 
-        match known_hosts::verify(&self.known_hosts_path, &self.host, self.port, &algorithm, &fingerprint) {
+        match known_hosts::verify(
+            &self.known_hosts_path,
+            &self.host,
+            self.port,
+            &algorithm,
+            &fingerprint,
+        ) {
             Ok(known_hosts::Verdict::Match) => Ok(true),
             Ok(known_hosts::Verdict::Unknown) => match self.policy {
                 TofuPolicy::AcceptAndRecord => {
@@ -280,7 +303,11 @@ impl russh::client::Handler for HostKeyHandler {
             Ok(known_hosts::Verdict::Changed { expected }) => {
                 tracing::error!(
                     "[remote] 主机密钥变化（可能中间人攻击）：{}:{} {} 旧={} 新={}",
-                    self.host, self.port, algorithm, expected, fingerprint
+                    self.host,
+                    self.port,
+                    algorithm,
+                    expected,
+                    fingerprint
                 );
                 *self.rejection.lock().unwrap() = Some(KeyRejection {
                     host: self.host.clone(),
@@ -463,7 +490,9 @@ impl ChannelCollector {
             ChannelMsg::ExitStatus { exit_status } => {
                 self.exit_code = Some(exit_status as i32);
             }
-            ChannelMsg::ExitSignal { ref signal_name, .. } => {
+            ChannelMsg::ExitSignal {
+                ref signal_name, ..
+            } => {
                 // 【codereview 2026-10-09 P1】旧实现把 ExitSignal 落 `_ => {}` 忽略：
                 // 被信号杀死的命令（OOM/kill）服务端只发 exit-signal 不发
                 // exit-status → 收口拿不到退出码按 0 处理 = 把「被杀」报成「成功」。
@@ -486,10 +515,7 @@ impl ChannelCollector {
 
     /// 等待下一条消息：EOF 已见而 exit-status 未到时按剩余宽限限时，
     /// 超时返回 None（调用方收口），避免不规范服务端挂死收集。
-    async fn next_msg(
-        &self,
-        channel: &mut russh::Channel<client::Msg>,
-    ) -> Option<ChannelMsg> {
+    async fn next_msg(&self, channel: &mut russh::Channel<client::Msg>) -> Option<ChannelMsg> {
         match self.eof_since {
             Some(t) if self.exit_code.is_none() => {
                 let left = EXIT_STATUS_GRACE.saturating_sub(t.elapsed());
@@ -566,7 +592,7 @@ impl SshSession {
             jumped_from: None,
         }))
     }
-            
+
     /// 经跳板机建立连接（P4 ProxyJump）：先连跳板机，再在其 direct-tcpip channel 上
     /// 跑第二层 SSH（目标机的 22 端口流量经跳板机转发）。
     ///
@@ -603,20 +629,21 @@ impl SshSession {
             jumped_from: Some(jump_session),
         })
     }
-            
+
     /// 内部：直连实现（connect 的原有主体抽出，供 connect_via_jump 复用跳板机侧调用）。
     async fn connect_inner(target: SshTarget, auth: &AuthMethod) -> Result<Arc<Self>> {
         let known_hosts_path = known_hosts::default_path();
-        tokio::fs::create_dir_all(known_hosts_path.parent().unwrap()).await
+        tokio::fs::create_dir_all(known_hosts_path.parent().unwrap())
+            .await
             .context("创建 known_hosts 目录失败")?;
-                    
+
         let config = Arc::new(client::Config {
             // keepalive：15s 无流量探测半开连接（ZCode 同款思路，russh 0.54
             // 由服务端 channel 保活；这里设 inactivity 超时兜死挂）
             inactivity_timeout: Some(std::time::Duration::from_secs(60)),
             ..<_>::default()
         });
-                    
+
         let rejection = Arc::new(std::sync::Mutex::new(None));
         let handler = HostKeyHandler {
             host: target.host.clone(),
@@ -634,7 +661,7 @@ impl SshSession {
 
         Self::authenticate(handle, &target, auth).await
     }
-    
+
     /// 在已建立的流（直连 TCP 或跳板机 channel）上完成握手 + 认证，组装会话。
     async fn connect_over_stream(
         stream: russh::ChannelStream<russh::client::Msg>,
@@ -661,7 +688,7 @@ impl SshSession {
 
         Self::authenticate(handle, &target, auth).await // 认证 + 组装 Arc<Self>
     }
-    
+
     /// 认证通用段（handle 复用自 connect_inner / connect_over_stream）。
     async fn authenticate(
         mut handle: Handle<HostKeyHandler>,
@@ -675,7 +702,10 @@ impl SshSession {
                 .await
                 .map_err(|e| anyhow!("SSH 密码认证异常: {}", e))?
                 .success(),
-            AuthMethod::PrivateKey { key_path, passphrase } => {
+            AuthMethod::PrivateKey {
+                key_path,
+                passphrase,
+            } => {
                 let key = load_secret_key(key_path, passphrase.as_deref())
                     .map_err(|e| anyhow!("私钥加载失败 {}: {}", key_path, e))?;
                 let hash = handle
@@ -750,8 +780,7 @@ impl SshSession {
 /// 必须过这里——路径里的空格/引号/分号会直接破坏命令结构。
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
-        && s
-            .chars()
+        && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '~'))
     {
         // 常规安全路径免引号（远端日志可读性）
@@ -813,7 +842,10 @@ mod tests {
         assert!(msg.contains("SHA256:new"), "必须带新指纹");
         // 前端识别锚点（app-remote.js 凭此显示「忘记该主机」按钮）
         let anchor = ["主机密钥", "校验失败"].concat();
-        assert!(msg.starts_with(&anchor), "错误文案必须以固定短语开头（前端识别特征）");
+        assert!(
+            msg.starts_with(&anchor),
+            "错误文案必须以固定短语开头（前端识别特征）"
+        );
     }
 
     /// 【2026-10-09 回归护栏】exit-status 晚于 EOF 到达必须仍被捕获
@@ -850,24 +882,51 @@ mod tests {
     fn collector_exit_signal_maps_to_shell_exit_code() {
         // SIGTERM → 143（128+15，与本地 shell $? 同口径）
         let mut c = ChannelCollector::new();
-        c.feed(ChannelMsg::ExitSignal { signal_name: russh::Sig::TERM, core_dumped: false, error_message: String::new(), lang_tag: String::new() }, 1024);
+        c.feed(
+            ChannelMsg::ExitSignal {
+                signal_name: russh::Sig::TERM,
+                core_dumped: false,
+                error_message: String::new(),
+                lang_tag: String::new(),
+            },
+            1024,
+        );
         c.feed(ChannelMsg::Eof, 1024);
         c.feed(ChannelMsg::Close, 1024);
         assert_eq!(c.finish().exit_code, 143);
         // SIGKILL → 137（OOM killer 典型形态）
         let mut c = ChannelCollector::new();
-        c.feed(ChannelMsg::ExitSignal { signal_name: russh::Sig::KILL, core_dumped: true, error_message: String::new(), lang_tag: String::new() }, 1024);
+        c.feed(
+            ChannelMsg::ExitSignal {
+                signal_name: russh::Sig::KILL,
+                core_dumped: true,
+                error_message: String::new(),
+                lang_tag: String::new(),
+            },
+            1024,
+        );
         c.feed(ChannelMsg::Close, 1024);
         assert_eq!(c.finish().exit_code, 137);
         // 显式 exit-status 优先于 exit-signal（服务端两者都发时以 status 为准）
         let mut c = ChannelCollector::new();
-        c.feed(ChannelMsg::ExitSignal { signal_name: russh::Sig::TERM, core_dumped: false, error_message: String::new(), lang_tag: String::new() }, 1024);
+        c.feed(
+            ChannelMsg::ExitSignal {
+                signal_name: russh::Sig::TERM,
+                core_dumped: false,
+                error_message: String::new(),
+                lang_tag: String::new(),
+            },
+            1024,
+        );
         c.feed(ChannelMsg::ExitStatus { exit_status: 3 }, 1024);
         c.feed(ChannelMsg::Close, 1024);
         assert_eq!(c.finish().exit_code, 3);
         // 未识别信号名（Custom 异种）→ 255，绝不 0
         assert_eq!(signal_exit_code("WEIRD"), 255);
-        assert_eq!(signal_exit_code(&sig_name(&russh::Sig::Custom("SYS".into()))), 255);
+        assert_eq!(
+            signal_exit_code(&sig_name(&russh::Sig::Custom("SYS".into()))),
+            255
+        );
         assert_eq!(signal_exit_code(&sig_name(&russh::Sig::SEGV)), 139);
     }
 
@@ -900,7 +959,10 @@ mod tests {
             "Eof 即 break 会丢 EOF 之后的 exit-status（2026-10-09 回归根因）"
         );
         let grace = ["EXIT_STATUS_", "GRACE"].concat();
-        assert!(src.contains(&grace), "EOF 后缺 exit-status 必须限时宽限收口");
+        assert!(
+            src.contains(&grace),
+            "EOF 后缺 exit-status 必须限时宽限收口"
+        );
     }
 
     /// 【前端识别链路契约】拒绝路径必须真的把指纹详情带出去：
@@ -916,10 +978,7 @@ mod tests {
             "直连失败分支必须经 connect_error 包装（指纹详情不丢）"
         );
         let mapped_jump = ["connect_error(e, ", "\"经跳板机连接\""].concat();
-        assert!(
-            src.contains(&mapped_jump),
-            "跳板路径失败分支同样必须包装"
-        );
+        assert!(src.contains(&mapped_jump), "跳板路径失败分支同样必须包装");
         // 映射主体存在：UnknownKey → 共享 rejection
         assert!(
             src.contains("matches!(e, russh::Error::UnknownKey)"),

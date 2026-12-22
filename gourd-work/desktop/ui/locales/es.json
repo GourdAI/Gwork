@@ -101,7 +101,8 @@
     "backend_start_failed": "Fallo en el inicio del backend",
     "waiting_for_feishu_message": "Esperando confirmación de mensaje Feishu…",
     "waiting_for_dingtalk_message": "Esperando confirmación de mensaje DingTalk…",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "No se encontró el subagente /{0}: se envió como mensaje normal."
   },
   "history": {
     "new_chat": "Nuevo Chat",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Predeterminado",
         "desc": "Usar el comportamiento predeterminado del modelo"
+      },
+      "none": {
+        "label": "Desactivado",
+        "desc": "Desactivar el modo de pensamiento"
+      },
+      "on": {
+        "label": "Activado",
+        "desc": "Activar el modo de pensamiento"
       },
       "minimal": {
         "label": "Mínimo",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Historial de ejecuciones",
-      "view": "Historial de ejecuciones",
-      "close": "Cerrar",
       "empty": "Aún no hay ejecuciones",
       "load_failed": "No se pudo cargar el historial de ejecuciones",
-      "detail_failed": "No se pudo cargar esta ejecución",
-      "open": "Ver esta ejecución",
       "just_now": "Ahora mismo",
       "running_hint": "La tarea se está ejecutando. Este panel se actualizará automáticamente.",
       "status_completed": "Completado",
@@ -1331,12 +1336,7 @@
       "iteration": "Ejecución n.º {0}",
       "duration": "Duración {0}",
       "goal_achieved": "Objetivo logrado",
-      "prompt": "Instrucción de la tarea",
-      "result": "Resultado",
-      "no_result": "Esta ejecución no produjo resultados",
-      "steps": "Llamadas a herramientas ({0})",
-      "steps_empty": "Ninguna llamada a herramientas en esta ejecución",
-      "open_chat": "Abrir en la conversación"
+      "no_result": "Esta ejecución no produjo resultados"
     },
     "title": "Tareas programadas",
     "desc": "Crea tareas programadas y deja que la IA las ejecute automáticamente.",

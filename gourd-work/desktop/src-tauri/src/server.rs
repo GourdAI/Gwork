@@ -203,11 +203,8 @@ pub fn unregister_remote_connection(connection_id: &str) {
         // 显式化为「绑定的归属连接是否存在」，不再依赖「一个端口 == 一条连接」这个在
         // WSL Direct 形态下并不成立的隐含前提（两条 WSL 连接的 localPort 就是同一个），
         // 也让「端口无人认领 = 孤儿绑定」这条分支有了明确落点（见下）。
-        let owner_by_port: HashMap<u16, String> = g
-            .by_id
-            .iter()
-            .map(|(id, up)| (up.0, id.clone()))
-            .collect();
+        let owner_by_port: HashMap<u16, String> =
+            g.by_id.iter().map(|(id, up)| (up.0, id.clone())).collect();
         // 只保留「归属连接仍存活」的工作区绑定：
         // · 端口仍有存活归属 → 保留。WSL Direct 端口碰撞时两个 id 共享同一端口，
         //   摘 A 后 B 仍持有该端口 → A 的绑定也保留：这正是期望语义（碰撞时宁可
@@ -216,7 +213,10 @@ pub fn unregister_remote_connection(connection_id: &str) {
         // · 端口无人认领（不应发生：by_cwd 只能由 bind_scope 从 by_id 复制而来）
         //   → 删除：悬空绑定没有任何可连目标，留着就是把请求灌进不存在的上游。
         g.by_cwd.retain(|_, v| owner_by_port.contains_key(&v.0));
-        tracing::info!("[ui-server] 远程连接 {} 已注销（含其工作区绑定）", connection_id);
+        tracing::info!(
+            "[ui-server] 远程连接 {} 已注销（含其工作区绑定）",
+            connection_id
+        );
     }
 }
 
@@ -447,9 +447,7 @@ impl UiCtx {
 
 /// 需要转发到后端 jar 的路径前缀（其余按本地静态文件处理）。
 fn is_backend_path(pathname: &str) -> bool {
-    pathname.starts_with("/web/")
-        || pathname == "/web"
-        || pathname.starts_with("/chat/channel/")
+    pathname.starts_with("/web/") || pathname == "/web" || pathname.starts_with("/chat/channel/")
 }
 
 /// 本地 UI 目录：
@@ -593,7 +591,10 @@ async fn proxy_http(
     // 判为本地且本地端口还没拿到，才宽限 await 一次再重算。
     let mut upstream = upstream_for(&path_q, session_cwd.as_deref(), ctx.backend_port());
     if upstream.is_none() && ctx.backend_port() == 0 {
-        if ctx.await_backend(Duration::from_millis(PROXY_GRACE_MS)).await {
+        if ctx
+            .await_backend(Duration::from_millis(PROXY_GRACE_MS))
+            .await
+        {
             upstream = upstream_for(&path_q, session_cwd.as_deref(), ctx.backend_port());
         }
     }
@@ -650,11 +651,7 @@ async fn proxy_http(
         Ok(r) => r,
         Err(e) => {
             warn!("代理后端失败: {}", e);
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("代理后端失败: {}", e),
-            )
-                .into_response();
+            return (StatusCode::BAD_GATEWAY, format!("代理后端失败: {}", e)).into_response();
         }
     };
 
@@ -801,7 +798,10 @@ async fn proxy_ws_raw(
     // 连本地」的跳机聊）；WS 无自定义头，归属只从 query 的 ?cwd= 取。
     let mut upstream = upstream_for(&path_q, None, ctx.backend_port());
     if upstream.is_none() && ctx.backend_port() == 0 {
-        if ctx.await_backend(Duration::from_millis(PROXY_GRACE_MS)).await {
+        if ctx
+            .await_backend(Duration::from_millis(PROXY_GRACE_MS))
+            .await
+        {
             upstream = upstream_for(&path_q, None, ctx.backend_port());
         }
     }
@@ -902,8 +902,7 @@ async fn proxy_ws_raw(
     if status != 101 {
         warn!("后端拒绝 WS 升级: {}", status);
         let mut resp = hyper::Response::new(Body::empty());
-        *resp.status_mut() =
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
         return Ok(resp);
     }
 
@@ -1238,7 +1237,10 @@ mod tests {
         reset_remote_route();
         // 空路由表：一律本地（零回归，与改造前行为一致）
         assert_eq!(route_for("/web/chat/projects", None), RouteDecision::Local);
-        assert_eq!(route_for("/web/chat/send", Some("/home/u/proj")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/u/proj")),
+            RouteDecision::Local
+        );
 
         register_remote_connection("rc-a", 41001, "Basic AAA".to_string());
         let remote_a = RouteDecision::Remote((41001, "Basic AAA".to_string()));
@@ -1251,23 +1253,35 @@ mod tests {
         assert!(bind_scope("D:\\work\\local-proj", Some("local")));
         assert!(bind_scope("/home/u/remote-proj/", Some("rc-a")));
         // 命中远端绑定（尾分隔符/首尾空白必须不影响命中：scope_key 已归一）
-        assert_eq!(route_for("/web/chat/send", Some("/home/u/remote-proj")), remote_a);
-        assert_eq!(route_for("/web/chat/send", Some("  /home/u/remote-proj/ ")), remote_a);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/u/remote-proj")),
+            remote_a
+        );
+        assert_eq!(
+            route_for("/web/chat/send", Some("  /home/u/remote-proj/ ")),
+            remote_a
+        );
         // 选中远端工作区后，激活 scope 跟随到该连接（选择即环境）
         assert_eq!(route_for("/web/chat/projects", None), remote_a);
         // 第 4 级：本地目录即使连着远端且激活指向它，也必须回本地
-        assert_eq!(route_for("/web/chat/send", Some("D:\\work\\local-proj")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("D:\\work\\local-proj")),
+            RouteDecision::Local
+        );
         // 选回本地：激活 scope 清空（无归属请求回本地）
         assert!(bind_scope("D:\\work\\local-proj", Some("local")));
         assert_eq!(route_for("/web/chat/projects", None), RouteDecision::Local);
         // 远端目录的 by_cwd 绑定被本地选择覆写前仍命中（本地选择只改 active，
         // 不动远端目录的绑定）：其实 bind(local) 只 remove 同 key，远端绑定仍在。
-        assert_eq!(route_for("/web/chat/send", Some("/home/u/remote-proj")), remote_a);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/u/remote-proj")),
+            remote_a
+        );
         /* query 混有裸段（无 `=`）时后续 cwd 仍必须能取到。
-           【断言必须在这写】此刻 active=None（上一步选了本地）：旧代码 `split_once('=')?`
-           在首个裸段处整体放弃 → extract 返 None → 回落 active=None → Local，与修复后的
-           remote_a 分叉可辨。放在激活态指向 rc-a 的位置会经 active 兜底得到相同结果，
-           变异存活（实测踩过）。 */
+        【断言必须在这写】此刻 active=None（上一步选了本地）：旧代码 `split_once('=')?`
+        在首个裸段处整体放弃 → extract 返 None → 回落 active=None → Local，与修复后的
+        remote_a 分叉可辨。放在激活态指向 rc-a 的位置会经 active 兜底得到相同结果，
+        变异存活（实测踩过）。 */
         assert_eq!(
             route_for("/web/terminal?debug&cwd=%2Fhome%2Fu%2Fremote-proj", None),
             remote_a,
@@ -1280,7 +1294,10 @@ mod tests {
         // 再选回远端（后续断言依赖激活态）
         assert!(bind_scope("/home/u/remote-proj", Some("rc-a")));
         // 未绑定的陌生 cwd → 本地（宁可不分流，不可串机）
-        assert_eq!(route_for("/web/chat/send", Some("/tmp/unknown")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/tmp/unknown")),
+            RouteDecision::Local
+        );
         // WS 面：无法带自定义头，靠 query 的 cwd 分流（terminal 已在拼 ?cwd=）
         assert_eq!(
             route_for("/web/terminal?cwd=%2Fhome%2Fu%2Fremote-proj", None),
@@ -1292,7 +1309,10 @@ mod tests {
         );
 
         // 显式 scope 参数：前端要「本地那份列表」或指定连接时用
-        assert_eq!(route_for("/web/chat/projects?__scope=local", None), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/projects?__scope=local", None),
+            RouteDecision::Local
+        );
         assert_eq!(
             route_for("/web/chat/projects?__scope=id:rc-a", None),
             remote_a
@@ -1305,16 +1325,25 @@ mod tests {
             remote_a
         );
         assert_eq!(
-            route_for("/web/chat/projects?__scope=id%3Arc-192.168.1.8%3A22%3Au", None),
+            route_for(
+                "/web/chat/projects?__scope=id%3Arc-192.168.1.8%3A22%3Au",
+                None
+            ),
             remote_a // 未登记 → 回落常规解析（此刻激活=rc-a）
         );
         // 未知 connectionId 的显式 scope → 回落常规解析（不猜）
-        assert_eq!(route_for("/web/chat/projects?__scope=id:nope", None), remote_a);
+        assert_eq!(
+            route_for("/web/chat/projects?__scope=id:nope", None),
+            remote_a
+        );
 
         // 注销：该连接的绑定一并摘除，激活 scope 清空 → 全本地
         unregister_remote_connection("rc-a");
         assert_eq!(route_for("/web/chat/projects", None), RouteDecision::Local);
-        assert_eq!(route_for("/web/chat/send", Some("/home/u/remote-proj")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/u/remote-proj")),
+            RouteDecision::Local
+        );
         reset_remote_route();
     }
 
@@ -1328,14 +1357,29 @@ mod tests {
         assert!(bind_scope("/home/u/remote-proj", Some("rc-a")));
         let remote_a = RouteDecision::Remote((41001, "Basic AAA".to_string()));
         // 归属/激活都是远端，但设置面必须本地
-        assert_eq!(route_for("/web/settings/general", None), RouteDecision::Local);
-        assert_eq!(route_for("/web/settings/general/save", None), RouteDecision::Local);
-        assert_eq!(route_for("/web/settings/providers", None), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/settings/general", None),
+            RouteDecision::Local
+        );
+        assert_eq!(
+            route_for("/web/settings/general/save", None),
+            RouteDecision::Local
+        );
+        assert_eq!(
+            route_for("/web/settings/providers", None),
+            RouteDecision::Local
+        );
         // 连显式 scope 也改不了设置面（权威面不得被 scope 参数改道）
-        assert_eq!(route_for("/web/settings/general?__scope=id:rc-a", None), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/settings/general?__scope=id:rc-a", None),
+            RouteDecision::Local
+        );
         // 对比：同条件下非设置面仍走远端（证明不是全量回退）
         assert_eq!(route_for("/web/chat/projects", None), remote_a);
-        assert_eq!(route_for("/web/chat/send", Some("/home/u/remote-proj")), remote_a);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/u/remote-proj")),
+            remote_a
+        );
         // settings 前缀但非设置接口的兄弟路径不受影响（/web/settingsxxx 不在守卫内）
         assert_eq!(route_for("/web/settingsfoo/x", None), remote_a);
         reset_remote_route();
@@ -1371,7 +1415,10 @@ mod tests {
             route_for("/web/chat/send", Some("/srv/a/work")),
             RouteDecision::Remote((41001, "Basic AAA".to_string()))
         );
-        assert_eq!(route_for("/web/chat/send", Some("/srv/b/work")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/srv/b/work")),
+            RouteDecision::Local
+        );
         reset_remote_route();
     }
 
@@ -1388,7 +1435,8 @@ mod tests {
         g.by_id.clear();
         g.by_cwd.clear();
         for (id, port, auth) in conns {
-            g.by_id.insert((*id).to_string(), (*port, (*auth).to_string()));
+            g.by_id
+                .insert((*id).to_string(), (*port, (*auth).to_string()));
         }
         for (cwd, id) in bindings {
             let up = g
@@ -1436,7 +1484,10 @@ mod tests {
         // ② WSL Direct：两连接同一 localPort
         reset_remote_route();
         seed_route(
-            &[("rc-wsl-a", 37201, "Basic WA"), ("rc-wsl-b", 37201, "Basic WB")],
+            &[
+                ("rc-wsl-a", 37201, "Basic WA"),
+                ("rc-wsl-b", 37201, "Basic WB"),
+            ],
             &[("/home/a/wsl", "rc-wsl-a"), ("/home/b/wsl", "rc-wsl-b")],
         );
         unregister_remote_connection("rc-wsl-a");
@@ -1453,8 +1504,14 @@ mod tests {
 
         // ③ 最后一条摘除：端口无人认领 → 绑定全清
         unregister_remote_connection("rc-wsl-b");
-        assert_eq!(route_for("/web/chat/send", Some("/home/a/wsl")), RouteDecision::Local);
-        assert_eq!(route_for("/web/chat/send", Some("/home/b/wsl")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/a/wsl")),
+            RouteDecision::Local
+        );
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/b/wsl")),
+            RouteDecision::Local
+        );
         reset_remote_route();
     }
 
@@ -1463,9 +1520,15 @@ mod tests {
     fn bind_scope_rejects_unknown_connection() {
         let _g = route_test_guard();
         reset_remote_route();
-        assert!(!bind_scope("/srv/x/work", Some("rc-nope")), "未登记连接必须拒绑定");
+        assert!(
+            !bind_scope("/srv/x/work", Some("rc-nope")),
+            "未登记连接必须拒绑定"
+        );
         assert!(!bind_scope("   ", Some("rc-nope")), "空路径必须拒绑定");
-        assert!(bind_scope("/srv/x/work", Some("local")), "本地解绑总是幂等成功");
+        assert!(
+            bind_scope("/srv/x/work", Some("local")),
+            "本地解绑总是幂等成功"
+        );
         reset_remote_route();
     }
 
@@ -1480,7 +1543,10 @@ mod tests {
         let encoded = "D%3A%5C%E5%B7%A5%E4%BD%9C%5C%E9%A1%B9%E7%9B%AEA";
         assert_eq!(percent_decode_component(encoded), cjk);
         // '+' 是字面量（component 语义），不能变成空格
-        assert_eq!(percent_decode_component("D%3A%5CC%2B%2Bproj"), "D:\\C++proj");
+        assert_eq!(
+            percent_decode_component("D%3A%5CC%2B%2Bproj"),
+            "D:\\C++proj"
+        );
         assert_eq!(percent_decode_component("D:\\C++proj"), "D:\\C++proj");
         // 对照：表单语义必须仍把 '+' 解成空格（query 通道的既有约定，不得被本次改动破坏）
         assert_eq!(urlpercent_decode("D%3A%5Ca+b"), "D:\\a b");
@@ -1505,7 +1571,10 @@ mod tests {
         let remote_a = RouteDecision::Remote((51001, "Bearer t".to_string()));
         // 头值是 encodeURIComponent 后的形态（代理读侧负责还原）
         let encoded = percent_decode_component("D%3A%5C%E5%B7%A5%E4%BD%9C%5C%E9%A1%B9%E7%9B%AEA");
-        assert_eq!(route_for("/web/chat/input", Some(encoded.as_str())), remote_a);
+        assert_eq!(
+            route_for("/web/chat/input", Some(encoded.as_str())),
+            remote_a
+        );
         // 纯 ASCII 本地路径不受影响
         assert_eq!(
             route_for("/web/chat/input", Some("D:\\work\\local-proj")),
@@ -1546,7 +1615,10 @@ mod tests {
         let remote_a = RouteDecision::Remote((41001, "Basic AAA".to_string()));
         assert_eq!(route_for("/web/chat/send", Some("/home/u/proj")), remote_a);
         // 只差一个字母大小写的本地同名目录：必须回本地，不能被误绑到远端
-        assert_eq!(route_for("/web/chat/send", Some("/home/u/Proj")), RouteDecision::Local);
+        assert_eq!(
+            route_for("/web/chat/send", Some("/home/u/Proj")),
+            RouteDecision::Local
+        );
         reset_remote_route();
     }
 
@@ -1594,13 +1666,22 @@ mod tests {
             Some((LOCAL, None))
         );
         // ⑥ 本地端口未就绪 + 判本地 → None（走 503/宽限重试，绝不回落远端）
-        assert_eq!(upstream_for("/web/chat/projects?__scope=local", None, 0), None);
+        assert_eq!(
+            upstream_for("/web/chat/projects?__scope=local", None, 0),
+            None
+        );
         // ⑦ 判远端时不依赖本地端口（本地后端未起也能用远端）
-        assert_eq!(upstream_for("/web/chat/send", Some("/home/u/remote-proj"), 0), remote_a);
+        assert_eq!(
+            upstream_for("/web/chat/send", Some("/home/u/remote-proj"), 0),
+            remote_a
+        );
 
         reset_remote_route();
         // 空路由表：一律本地，且本地端口 0 时 None（与改造前一致）
-        assert_eq!(upstream_for("/web/chat/projects", None, LOCAL), Some((LOCAL, None)));
+        assert_eq!(
+            upstream_for("/web/chat/projects", None, LOCAL),
+            Some((LOCAL, None))
+        );
         assert_eq!(upstream_for("/web/chat/projects", None, 0), None);
     }
 
@@ -1614,24 +1695,28 @@ mod tests {
     fn proxy_functions_inject_authorization_from_override() {
         let src = include_str!("server.rs");
         // HTTP 面：注入（拼接锚点避免自匹配）
-        let http_inject_anchor = [
-            "out_headers.",
-            "insert(header::AUTH",
-            "ORIZATION, v)",
-        ]
-        .concat();
-        assert!(src.contains(&http_inject_anchor),
-            "proxy_http 必须把覆盖凭据写入上游 Authorization");
+        let http_inject_anchor = ["out_headers.", "insert(header::AUTH", "ORIZATION, v)"].concat();
+        assert!(
+            src.contains(&http_inject_anchor),
+            "proxy_http 必须把覆盖凭据写入上游 Authorization"
+        );
         // HTTP/WS 两面：客户端自带 Authorization 剔除（防旧凭据残留）
-        assert!(src.matches("eq_ignore_ascii_case(\"authorization\")").count() >= 2,
-            "proxy_http 与 proxy_ws_raw 都必须剔除客户端自带 Authorization");
+        assert!(
+            src.matches("eq_ignore_ascii_case(\"authorization\")")
+                .count()
+                >= 2,
+            "proxy_http 与 proxy_ws_raw 都必须剔除客户端自带 Authorization"
+        );
         // WS 面：注入（同样拼接）
         let ws_inject_anchor = [
             "raw.push_str(&format!(\"Autho",
             "rization: {}\\r\\n\", auth))",
-        ].concat();
-        assert!(src.contains(&ws_inject_anchor),
-            "proxy_ws_raw 必须把覆盖凭据写进重建的升级请求头");
+        ]
+        .concat();
+        assert!(
+            src.contains(&ws_inject_anchor),
+            "proxy_ws_raw 必须把覆盖凭据写进重建的升级请求头"
+        );
         // 两处代理入口必须走同一个上游决策入口（按工作区分流）。
         // 两面必须同构：否则会出现「会话 HTTP 打到远端、它的 WS 仍连本地」的跳机聊。
         // 锚点取函数体特征行而非裸函数名：include_str 会把本测试自己的断言文本也计入
@@ -1652,19 +1737,31 @@ mod tests {
             .nth(1)
             .and_then(|s| s.split("async fn ").next())
             .expect("proxy_ws_raw 函数体必须存在");
-        for (name, seg) in [("proxy_http", proxy_http_seg), ("proxy_ws_raw", proxy_ws_seg)] {
-            assert!(seg.contains(&decision_anchor),
-                "{} 必须经唯一决策入口取上游（两面同构分流）", name);
+        for (name, seg) in [
+            ("proxy_http", proxy_http_seg),
+            ("proxy_ws_raw", proxy_ws_seg),
+        ] {
+            assert!(
+                seg.contains(&decision_anchor),
+                "{} 必须经唯一决策入口取上游（两面同构分流）",
+                name
+            );
             // 代理体内不得自己探覆盖值/自己分流，否则又出现第二个真相源
             let own_override_anchor = ["remote_", "override("].concat();
-            assert!(!seg.contains(&own_override_anchor),
-                "{} 不得自己读激活覆盖（覆盖只能由 route_for 第 6 级消费）", name);
+            assert!(
+                !seg.contains(&own_override_anchor),
+                "{} 不得自己读激活覆盖（覆盖只能由 route_for 第 6 级消费）",
+                name
+            );
             // 【变异验证发现的盲区】只禁上面那种写法不够：直接读路由表同样能造出
             // 第二个真相源（实测该变异存活），而表名与函数名不同形。路由表只能由
             // route_for / bind / register / unregister 这几处读写。
             let table_anchor = ["REMOTE_", "ROUTE"].concat();
-            assert!(!seg.contains(&table_anchor),
-                "{} 不得直接碰路由表（分流结论唯一入口是决策函数，否则又一处真相源）", name);
+            assert!(
+                !seg.contains(&table_anchor),
+                "{} 不得直接碰路由表（分流结论唯一入口是决策函数，否则又一处真相源）",
+                name
+            );
         }
         // route_for 必须兜底读激活 scope（无归属信息的列表类请求依此工作）
         let route_seg = src
@@ -1672,8 +1769,14 @@ mod tests {
             .nth(1)
             .and_then(|s| s.split("/// 从 query 里取 cwd").next())
             .expect("route_for 函数体必须存在");
-        assert!(route_seg.contains("g.active"), "route_for 必须兜底激活 scope");
-        assert!(route_seg.contains("by_cwd"), "route_for 必须按工作区绑定分流");
+        assert!(
+            route_seg.contains("g.active"),
+            "route_for 必须兜底激活 scope"
+        );
+        assert!(
+            route_seg.contains("by_cwd"),
+            "route_for 必须按工作区绑定分流"
+        );
         // 【反向硬断言】决策函数的本地分支绝不得回读覆盖——这是 P0 的根因
         // （route_for 判出 Local 后又被覆盖拽回远端）。旧契约在此写的正是相反的
         // 期望（强制本地端口解析函数必须优先读覆盖），等于把缺陷锁死，故同步翻转。
@@ -1697,10 +1800,7 @@ mod tests {
         let bypass_set = ["pub fn set_", "remote_override(", "port: {}"]
             .concat()
             .replace("port: {}", "");
-        assert!(
-            !src.contains(&bypass_set),
-            "不得保留绕开绑定的便捷激活入口"
-        );
+        assert!(!src.contains(&bypass_set), "不得保留绕开绑定的便捷激活入口");
     }
 
     /// 代理入口必须把**实时**本地端口当作参数交给唯一决策入口（而不是缓存一份旧端口，
@@ -1890,10 +1990,7 @@ mod tests {
             .await
             .expect("后端在客户端发完前没收到任何字节 —— 请求体又被整体缓冲了")
             .unwrap();
-        assert!(
-            first.iter().all(|b| *b == b'A'),
-            "先到的必须是首批字节"
-        );
+        assert!(first.iter().all(|b| *b == b'A'), "先到的必须是首批字节");
 
         // 补发后一半，验证完整性
         client.write_all(&vec![b'B'; HALF]).await.unwrap();

@@ -130,7 +130,11 @@ pub fn resources_dir_candidates() -> Vec<PathBuf> {
         // sync-backend.js」，好过静默用上一份陈旧产物）。
         let mut dir: Option<&Path> = Some(exe.as_path());
         while let Some(d) = dir {
-            out.push(d.join("gourd-ai-tauri").join("build").join("extraResources"));
+            out.push(
+                d.join("gourd-ai-tauri")
+                    .join("build")
+                    .join("extraResources"),
+            );
             out.push(
                 d.join("gourd-ai-desktop")
                     .join("build")
@@ -295,11 +299,19 @@ const KERNEL_BIN_NAME: &str = "gwork";
 /// 自己平台的二进制。没有后缀就无法在同一个安装包里共存多个平台资产，
 /// 而带错平台的二进制上传后启动必崩（与 `bundled_runtime_asset` 的
 /// platform 门禁同一类故障）。
-pub fn remote_kernel_candidates(base: &Path, exe: &Path, platform: &str, arch: &str) -> Vec<PathBuf> {
+pub fn remote_kernel_candidates(
+    base: &Path,
+    exe: &Path,
+    platform: &str,
+    arch: &str,
+) -> Vec<PathBuf> {
     let tag = kernel_asset_tag(platform, arch);
     let mut out: Vec<PathBuf> = Vec::new();
     if let Some(t) = tag {
-        out.push(base.join("kernels").join(format!("{}-{}", KERNEL_BIN_NAME, t)));
+        out.push(
+            base.join("kernels")
+                .join(format!("{}-{}", KERNEL_BIN_NAME, t)),
+        );
     }
     out.push(base.join("kernels").join(KERNEL_BIN_NAME));
     out.push(base.join(KERNEL_BIN_NAME));
@@ -309,7 +321,12 @@ pub fn remote_kernel_candidates(base: &Path, exe: &Path, platform: &str, arch: &
         // target/debug/ 下，而仓库根在四层以上。
         let mut dir: Option<&Path> = Some(exe);
         while let Some(d) = dir {
-            out.push(d.join("gourd-work").join("target").join("release").join(KERNEL_BIN_NAME));
+            out.push(
+                d.join("gourd-work")
+                    .join("target")
+                    .join("release")
+                    .join(KERNEL_BIN_NAME),
+            );
             out.push(d.join("target").join("release").join(KERNEL_BIN_NAME));
             dir = d.parent();
         }
@@ -328,8 +345,16 @@ fn kernel_asset_tag(platform: &str, arch: &str) -> Option<&'static str> {
         _ => return None,
     };
     match platform {
-        "Linux" => Some(if arch_tag == "x64" { "linux-x64" } else { "linux-aarch64" }),
-        "Darwin" => Some(if arch_tag == "x64" { "mac-x64" } else { "mac-aarch64" }),
+        "Linux" => Some(if arch_tag == "x64" {
+            "linux-x64"
+        } else {
+            "linux-aarch64"
+        }),
+        "Darwin" => Some(if arch_tag == "x64" {
+            "mac-x64"
+        } else {
+            "mac-aarch64"
+        }),
         _ => None,
     }
 }
@@ -341,7 +366,12 @@ pub fn pick_remote_kernel(candidates: &[PathBuf]) -> PathBuf {
         .iter()
         .find(|p| p.is_file())
         .cloned()
-        .unwrap_or_else(|| candidates.first().cloned().unwrap_or_else(|| PathBuf::from(KERNEL_BIN_NAME)))
+        .unwrap_or_else(|| {
+            candidates
+                .first()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(KERNEL_BIN_NAME))
+        })
 }
 
 /// 远端部署用的本地内核二进制路径（结果按进程缓存：安装目录运行期不变，
@@ -432,7 +462,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-
 /// 启动期自清：删除旧布局遗留的 `<exe>/resources/extraResources`。
 ///
 /// 为何要删而不只是躲开它：NSIS **覆盖安装不删旧目录**，残留会一直赖在安装
@@ -458,19 +487,30 @@ pub fn cleanup_legacy_resources() {
             Some(reason) => {
                 match std::fs::remove_dir_all(&legacy) {
                     Ok(()) => {
-                        info!("[paths] 已清理旧布局残留: {} ({})", legacy.display(), reason);
+                        info!(
+                            "[paths] 已清理旧布局残留: {} ({})",
+                            legacy.display(),
+                            reason
+                        );
                         prune_if_empty(legacy.parent());
                     }
                     Err(e) => {
                         // 删失败不影响启动（已被判据降级），只留痕迹；常见于文件被占用
-                        info!("[paths] 旧布局残留清理失败（忽略）: {} - {}", legacy.display(), e);
+                        info!(
+                            "[paths] 旧布局残留清理失败（忽略）: {} - {}",
+                            legacy.display(),
+                            e
+                        );
                     }
                 }
             }
             None => {
                 // 存在但不满足判据：必须留下日志，否则排障时无法区分「已删」与「主动保留」
                 if exists {
-                    info!("[paths] 旧布局目录保留（不满足清理判据）: {}", legacy.display());
+                    info!(
+                        "[paths] 旧布局目录保留（不满足清理判据）: {}",
+                        legacy.display()
+                    );
                 }
             }
         }
@@ -503,7 +543,11 @@ fn legacy_layout_paths() -> Vec<PathBuf> {
 /// 目录空了就顺手删掉（只往下走一层，不递归）。
 fn prune_if_empty(parent: Option<&Path>) {
     if let Some(p) = parent {
-        if p.is_dir() && p.read_dir().map(|mut r| r.next().is_none()).unwrap_or(false) {
+        if p.is_dir()
+            && p.read_dir()
+                .map(|mut r| r.next().is_none())
+                .unwrap_or(false)
+        {
             let _ = std::fs::remove_dir(p);
         }
     }
@@ -637,8 +681,12 @@ mod tests {
                     == Some("resources"),
             )
         };
-        let flat = cands.iter().position(|p| nested_under_resources(p) == Some(false));
-        let nested = cands.iter().position(|p| nested_under_resources(p) == Some(true));
+        let flat = cands
+            .iter()
+            .position(|p| nested_under_resources(p) == Some(false));
+        let nested = cands
+            .iter()
+            .position(|p| nested_under_resources(p) == Some(true));
 
         // 两种形状都必须真被列举出来；否则「找不到就当通过」会让断言失去意义
         let (f, n) = match (flat, nested) {
@@ -748,7 +796,9 @@ mod tests {
     #[test]
     fn legacy_shape_detection_is_exact() {
         let root = Path::new("/tmp/legacy-shape");
-        assert!(is_legacy_nested_layout(&root.join("resources").join("extraResources")));
+        assert!(is_legacy_nested_layout(
+            &root.join("resources").join("extraResources")
+        ));
         // 当前布局（同级）不能被误判为旧布局
         assert!(!is_legacy_nested_layout(&root.join("extraResources")));
         // 旧布局的子目录也不能被误判（避免递归误删）
@@ -777,7 +827,10 @@ mod tests {
         let legacy = Path::new("/tmp/gwork-cleanup/install/resources/extraResources");
         let picked = Path::new("/tmp/gwork-cleanup/install/extraResources");
         // 1. 目录根本不存在
-        assert_eq!(legacy_removal_plan(legacy, picked, false, false, true), None);
+        assert_eq!(
+            legacy_removal_plan(legacy, picked, false, false, true),
+            None
+        );
         // 2. 形状不是旧布局
         assert_eq!(
             legacy_removal_plan(picked, legacy, true, false, true),
@@ -789,7 +842,10 @@ mod tests {
         // 3b. 旧目录自带可用 JRE
         assert_eq!(legacy_removal_plan(legacy, picked, true, true, true), None);
         // 4. 当前目录不完整（只剩旧目录可用）
-        assert_eq!(legacy_removal_plan(legacy, picked, true, false, false), None);
+        assert_eq!(
+            legacy_removal_plan(legacy, picked, true, false, false),
+            None
+        );
     }
 
     /// 清理入口列举的路径必须全部符合旧布局形状，否则等于拿着任意路径去删。
@@ -827,11 +883,20 @@ mod tests {
         // 候选顺序与发布态一致（同级在前），但旧目录存在性不能影响结果
         let picked = pick_resources_dir(&[flat.clone(), nested.clone()]);
         assert_eq!(picked, flat, "必须选中带完整 JRE 的同级目录");
-        assert!(has_bundled_jre(&picked) && has_bundled_jar(&picked), "选用目录应 jar+jre 齐全");
+        assert!(
+            has_bundled_jre(&picked) && has_bundled_jar(&picked),
+            "选用目录应 jar+jre 齐全"
+        );
 
         assert!(
-            legacy_removal_plan(&nested, &picked, nested.is_dir(), has_bundled_jre(&nested), true)
-                .is_some(),
+            legacy_removal_plan(
+                &nested,
+                &picked,
+                nested.is_dir(),
+                has_bundled_jre(&nested),
+                true
+            )
+            .is_some(),
             "该残留应被判定为可清理"
         );
 

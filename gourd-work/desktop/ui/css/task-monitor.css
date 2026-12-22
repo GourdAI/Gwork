@@ -181,3 +181,106 @@ body.is-electron .task-monitor-drawer::before {
     justify-content: center; width: 24px; height: 24px; border-radius: 5px;
 }
 .tm-memory-jump:hover { background: var(--bg-hover); color: var(--text-primary); }
+
+/* ---------- 定时任务执行记录分区（2026-12-18）----------
+   仅在「当前会话是某定时任务的执行会话」时显示（#tmSecLoopRuns 的 hidden 由
+   app-loop-runs-monitor.js 控制）。视觉口径沿用「一条 = 一次执行」的卡片式记录，
+   但收窄到右栏宽度：右栏很窄，卡片内边距与字号都压了一档。 */
+#tmSecLoopRuns .tm-loop-run {
+    padding: 8px 10px; cursor: pointer; border-radius: 8px;
+    border: 1px solid var(--border-color); background: var(--bg-main);
+    transition: border-color .15s, background .15s;
+}
+#tmSecLoopRuns .tm-loop-run + .tm-loop-run { margin-top: 8px; }
+#tmSecLoopRuns .tm-loop-run:hover,
+#tmSecLoopRuns .tm-loop-run:focus-visible {
+    border-color: var(--accent);
+    /* ⚠ 旧实现 `outline: none` 只换边框色：深色主题下 --accent 与 --border-color 对比度
+       不足，键盘焦点几乎看不出来。改用内描边（不占布局、不会被 overflow 裁掉）。 */
+    outline: none;
+    box-shadow: 0 0 0 2px var(--accent-light);
+}
+#tmSecLoopRuns .tm-loop-run.is-running { cursor: default; border-style: dashed; }
+/* ⚠ head 是 flex 行且**不换行**：四项（时间 / 色点 / 迭代 / 徽标）同排时，缺 shrink 保护的
+   时间与迭代文本会被默认的 flex-shrink:1 压成多行（实测右栏 320px + 长徽标文案即触发）。 */
+#tmSecLoopRuns .tm-loop-run-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#tmSecLoopRuns .tm-loop-run-time {
+    flex: 0 1 auto; min-width: 0; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+    font-size: 11.5px; font-weight: 600; color: var(--text-primary);
+}
+/* 状态色点（绿=完成 / 橙=中断 / 红=出错 / 主色=运行中）。
+   旧实现只有文字徽标 —— 右栏很窄时「已完成 / 执行失败」几个字会把摘要的可读宽度挤掉，
+   色点让用户一眼扫出状态，徽标保留给「不确定时确认」。 */
+#tmSecLoopRuns .tm-loop-run-dot {
+    flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--text-tertiary);
+}
+#tmSecLoopRuns .tm-loop-run-dot.completed { background: #22c55e; }
+#tmSecLoopRuns .tm-loop-run-dot.interrupted { background: #f59e0b; }
+#tmSecLoopRuns .tm-loop-run-dot.error { background: #ef4444; }
+#tmSecLoopRuns .tm-loop-run-dot.running { background: var(--accent); }
+#tmSecLoopRuns .tm-loop-run-iter {
+    flex: 0 0 auto; white-space: nowrap;
+    font-size: 10.5px; color: var(--text-tertiary);
+}
+#tmSecLoopRuns .tm-loop-run-badge {
+    margin-left: auto; flex: 0 0 auto; font-size: 10px; line-height: 16px;
+    padding: 0 6px; border-radius: 999px; white-space: nowrap;
+    background: var(--bg-hover); color: var(--text-tertiary);
+}
+#tmSecLoopRuns .tm-loop-run-badge.completed { color: #22c55e; background: rgba(34, 197, 94, .12); }
+#tmSecLoopRuns .tm-loop-run-badge.interrupted { color: #f59e0b; background: rgba(245, 158, 11, .14); }
+#tmSecLoopRuns .tm-loop-run-badge.error { color: #ef4444; background: rgba(239, 68, 68, .12); }
+#tmSecLoopRuns .tm-loop-run-badge.running { color: var(--accent); background: var(--accent-light); }
+#tmSecLoopRuns .tm-loop-run-summary {
+    margin-top: 5px; font-size: 11.5px; line-height: 1.5; color: var(--text-secondary);
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    word-break: break-word;
+}
+#tmSecLoopRuns .tm-loop-run-dur { margin-top: 5px; font-size: 10px; color: var(--text-tertiary); }
+#tmSecLoopRuns .tm-loop-empty {
+    padding: 18px 10px; text-align: center; font-size: 11.5px; line-height: 1.6;
+    color: var(--text-tertiary);
+}
+/* 详情态遗物清理（2026-12-19 二次纠偏）：自造的详情页样式块（.tm-loop-detail / .tm-loop-sec-title /
+   .tm-loop-prompt / .tm-loop-answer / .tm-loop-md / .tm-loop-steps / .tm-loop-step）已随「内容区按对话形态展示」
+   一并删除 —— 内容区不再有任何自造排版。只保留两个仍在用的类：
+     · .tm-loop-empty  右栏列表的空态 / 加载失败提示；
+     · .tm-loop-back   内容区顶部系统提示行里的「返回」按钮（右栏不再有，故选择器不带 #tmSecLoopRuns）。 */
+.tm-loop-back {
+    margin-left: 8px; padding: 2px 8px; border-radius: 6px;
+    border: 1px solid var(--border-color); background: transparent; cursor: pointer;
+    font: inherit; font-size: 12px; color: var(--text-secondary); vertical-align: middle;
+}
+.tm-loop-back:hover { background: var(--bg-hover); color: var(--text-primary); }
+.tm-loop-back:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-light); }
+
+/* ---------- 【2026-12-19 用户拍板】执行会话右栏只展示运行记录 ----------
+   ① 标题是静态行（不是 .tm-sec-head → app-task-monitor 的 initSections 扫不到 → 不可折叠）；
+   ② 环境信息 / 产出 / 来源 / 技能调用 / 后台任务 / 记忆行整块隐藏（drawer.loop-only 由
+      app-loop-runs-monitor.js 在命中执行会话时挂上、hide() 时摘掉）。 */
+#tmSecLoopRuns .tm-loop-sec-head {
+    display: flex; align-items: center; gap: 6px;
+    padding: 10px 16px 6px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary);
+}
+.task-monitor-drawer.loop-only .tm-section:not(#tmSecLoopRuns),
+.task-monitor-drawer.loop-only .tm-memory-row { display: none !important; }
+/* 右栏列表里「正在内容区展示的那一次」常亮 */
+#tmSecLoopRuns .tm-loop-run.is-active {
+    border-color: var(--accent); background: var(--bg-hover);
+}
+
+/* ---------- 【2026-12-19 用户拍板】单次执行记录在**内容区**按【对话形态】展示 ----------
+   用户原话：「内容区按照对话任务的形式展示当轮的就好了，不要又造个展现形态」。
+   故这里**不**给内容区写任何排版：宿主就是 #messagesWrap 下一个与真实会话**同构**的
+   .messages-inner，里面的用户气泡 / 工具卡 / 助手气泡全部由现有对话渲染管线产出，
+   样式一律继承 app.css —— 本文件只负责两件事：
+     ① 内容区正盖着某一次执行记录时，把真实会话容器 / 「加载更多」按钮 / 刻度带让位；
+     ② 顶部那条系统提示行里的「返回」按钮（沿用既有按钮观感，不新造形态）。
+   ⚠ 让位只用 CSS 挂类（app-loop-runs-monitor.js 的 openTurn/closeTurn），
+      不用 JS hide/show —— 那样在会话切走时会同时显示两个会话容器。 */
+.messages-wrap.loop-run-turn-open > :not(#loopRunView) { display: none !important; }
+/* 刻度带不是 #messagesWrap 的子元素（它是 .messages-shell 的子元素、叠在 wrap 之上），
+   故用 :has() 穿透到 shell：app.css 已在多处用 :has()（Chromium 105+ / Electron 22+ 支持）。 */
+.messages-shell:has(> .messages-wrap.loop-run-turn-open) > .history-rail { display: none !important; }

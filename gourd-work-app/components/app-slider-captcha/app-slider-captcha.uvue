@@ -30,7 +30,7 @@
 	import { i18n } from '@/locale/i18n.ts'
 	import { useDelayedPopup } from '@/hooks/useDelayedPopup'
 	import { gworkCaptchaChallenge, gworkCaptchaVerify } from '@/utils/gwork-auth.ts'
-	import type { GworkCaptchaChallenge } from '@/utils/gwork-auth.ts'
+	import type { GworkCaptchaChallenge, GworkCaptchaPurpose, GworkCaptchaTrail } from '@/utils/gwork-auth.ts'
 
 	defineOptions({
 		name: 'app-slider-captcha',
@@ -39,8 +39,11 @@
 
 	const props = withDefaults(defineProps<{
 		visible: boolean
+		/** 票据用途：随坐标与轨迹一起提交，后台签发时写入、消费时比对。 */
+		purpose: string
 	}>(), {
-		visible: false
+		visible: false,
+		purpose: 'login'
 	})
 
 	const emit = defineEmits<{
@@ -110,6 +113,32 @@
 	let startX: number = 0
 	let startOffset: number = 0
 	let settled: boolean = false
+	/* 拖动轨迹采样。后台行为校验要求轨迹与终点坐标自洽：缺轨迹、点数不足、
+	   耗时过短、终点与提交坐标不一致都会被拒绝（见 gwork-auth.ts 的 GworkCaptchaTrail）。
+	   用普通数组而非 ref：采样在 touchmove 里高频发生，不该触发重渲染。 */
+	let trailT: number[] = []
+	let trailX: number[] = []
+	let dragStartAt: number = 0
+	/* 轨迹采样上限。后台拒绝超过 400 个点的请求（防内存/CPU 放大），
+	   客户端先截断，避免长时间微调拖出超长数组反而验证失败。 */
+	const MAX_TRAIL_POINTS: number = 200
+
+	/** 采样当前位移（换算成原图像素，与提交坐标同一口径）。
+	 *  时间戳必须严格递增：同一毫秒内的重复采样会让后台直接判非法。 */
+	function sampleTrail(): void {
+		if (trailT.length >= MAX_TRAIL_POINTS) return
+		const now: number = Date.now() - dragStartAt
+		const last: number = trailT.length > 0 ? trailT[trailT.length - 1] : -1
+		if (now <= last) return
+		trailT.push(now)
+		trailX.push(Math.round(offsetX.value / scale.value))
+	}
+
+	function resetTrail(): void {
+		trailT = []
+		trailX = []
+		dragStartAt = Date.now()
+	}
 	/* 【P1 修复】measured：缩放比是否已经量到真实轨道宽度。
 	   旧实现 measure() 拿不到 rect（dialog 尚未布局完 / image 还没挂上）时直接
 	   退回 `scale = chWidth / chWidth = 1`，而轨道实际只有约 280px（320px 弹层
@@ -320,6 +349,10 @@
 		dragging = true
 		startX = e.touches[0].clientX
 		startOffset = offsetX.value
+		// 每次按下都重开一段轨迹：后台要求轨迹从 0 起步且终点与提交坐标一致，
+		// 上一段残留的采样会让本次提交直接被行为校验拒绝。
+		resetTrail()
+		sampleTrail()
 	}
 
 	function onTouchMove(e: TouchEvent): void {
@@ -328,6 +361,7 @@
 		const max: number = (chWidth.value - chTileW.value - chTileX.value) * scale.value
 		const next: number = startOffset + (e.touches[0].clientX - startX)
 		offsetX.value = next < 0 ? 0 : (next > max ? max : next)
+		sampleTrail()
 		/* 【P0 修复】不 preventDefault 时横滑会被系统手势识别器（返回手势/侧滑导航）抢走，
 		   touchmove 被截断甚至转成 touchcancel，表现为「拖一半就断 / 拖不动」。
 		   rice-ui 所有可拖动组件（rice-slider / rice-color-picker / rice-signature）都在
@@ -351,11 +385,13 @@
 		// 显示像素 → 原图像素；tile_x 是滑块起始横坐标
 		const originX: number = chTileX.value + Math.round(offsetX.value / scale.value)
 		const originY: number = chTileY.value
+		sampleTrail() // 收尾采样：保证轨迹终点与提交坐标一致
+		const trail: GworkCaptchaTrail = { t: trailT, x: trailX }
 		settled = true
 		working.value = true
 		verifyRound++
 		const vRound: number = verifyRound
-		gworkCaptchaVerify(challengeId.value, originX, originY).then((ticket: string): void => {
+		gworkCaptchaVerify(challengeId.value, originX, originY, props.purpose as GworkCaptchaPurpose, trail).then((ticket: string): void => {
 			/* 弹层已关闭（取消/物理返回）：迟到成功包不得把过期 ticket 发给调用方 */
 			if (vRound !== verifyRound) return
 			working.value = false

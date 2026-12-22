@@ -1,4 +1,4 @@
-﻿package slidercaptcha
+package slidercaptcha
 
 import (
 	"testing"
@@ -31,7 +31,7 @@ func TestIssueRegisterLoginTicketIsConsumable(t *testing.T) {
 	if ticket == "" {
 		t.Fatal("register-login ticket must be issued")
 	}
-	if !ConsumeTicket(ticket, "203.0.113.7") {
+	if !ConsumeTicket(ticket, "203.0.113.7", PurposeLogin) {
 		t.Fatal("register-login ticket must be consumable by the registering IP")
 	}
 }
@@ -39,10 +39,10 @@ func TestIssueRegisterLoginTicketIsConsumable(t *testing.T) {
 func TestIssueRegisterLoginTicketIsOneShot(t *testing.T) {
 	withMemoryStoreForRegisterTicket(t)
 	ticket := IssueRegisterLoginTicket("203.0.113.8")
-	if !ConsumeTicket(ticket, "203.0.113.8") {
+	if !ConsumeTicket(ticket, "203.0.113.8", PurposeLogin) {
 		t.Fatal("first consume must succeed")
 	}
-	if ConsumeTicket(ticket, "203.0.113.8") {
+	if ConsumeTicket(ticket, "203.0.113.8", PurposeLogin) {
 		t.Fatal("register-login ticket must be single-use (replay rejected)")
 	}
 }
@@ -50,12 +50,22 @@ func TestIssueRegisterLoginTicketIsOneShot(t *testing.T) {
 func TestIssueRegisterLoginTicketRejectsOtherIP(t *testing.T) {
 	withMemoryStoreForRegisterTicket(t)
 	ticket := IssueRegisterLoginTicket("203.0.113.9")
-	if ConsumeTicket(ticket, "198.51.100.1") {
+	if ConsumeTicket(ticket, "198.51.100.1", PurposeLogin) {
 		t.Fatal("register-login ticket must be IP-bound; other IP must be rejected")
 	}
 	// 被拒绝的尝试同样消费掉这张票（storeTake 先删后判），不可再用
-	if ConsumeTicket(ticket, "203.0.113.9") {
+	if ConsumeTicket(ticket, "203.0.113.9", PurposeLogin) {
 		t.Fatal("ticket must already be consumed after a foreign-IP attempt")
+	}
+}
+
+// 【用途绑定】注册成功附带的票只能用于紧接着的那一次自动登录。
+// 它不能被挪去发验证码/签到 —— 否则一张从注册响应里截获的票就成了通用通行证。
+func TestIssueRegisterLoginTicketIsLoginOnly(t *testing.T) {
+	withMemoryStoreForRegisterTicket(t)
+	ticket := IssueRegisterLoginTicket("203.0.113.11")
+	if ConsumeTicket(ticket, "203.0.113.11", PurposeEmail) {
+		t.Fatal("register-login ticket must not be usable for the email endpoint")
 	}
 }
 

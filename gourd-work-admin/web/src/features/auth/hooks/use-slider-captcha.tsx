@@ -23,6 +23,7 @@ import { useStatus } from '@/hooks/use-status'
 
 import { SliderCaptcha } from '../components/slider-captcha'
 import { Dialog } from '@/components/dialog'
+import type { CaptchaPurpose } from '../captcha-api'
 
 type CaptchaProvider = 'close' | 'turnstile' | 'slider' | undefined
 
@@ -31,10 +32,13 @@ type CaptchaProvider = 'close' | 'turnstile' | 'slider' | undefined
  *
  * 后台 /api/status.captcha_provider === 'slider' 时：
  *   - isSliderCaptcha = true
- *   - `await runWithCaptcha(fn)` 弹出滑块，验证通过后把一次性 captcha_ticket 交给 fn；
- *     fn 的返回值原样返回。取消时返回 undefined。
+ *   - `await runWithCaptcha(purpose, fn)` 弹出滑块，验证通过后把一次性
+ *     captcha_ticket 交给 fn；fn 的返回值原样返回。取消时返回 undefined。
  *   - 渲染 `captchaDialog` 承载弹窗。
  * 其他模式：isSliderCaptcha=false，runWithCaptcha 直接透传 fn（ticket 为空串）。
+ *
+ * 【purpose 必填】票据在签发时写入用途、由服务端 CaptchaCheck 在消费时精确比对。
+ * 没有默认值的理由：漏传就等于退回「通用票」，而通用票正是本次修复要堵的漏洞。
  */
 export function useSliderCaptcha() {
   const { status } = useStatus()
@@ -43,6 +47,7 @@ export function useSliderCaptcha() {
   const isSliderCaptcha = provider === 'slider'
 
   const [open, setOpen] = useState(false)
+  const [purpose, setPurpose] = useState<CaptchaPurpose>('login')
   const [pending, setPending] = useState<{
     resolve: (ticket: string) => void
     reject: () => void
@@ -62,8 +67,14 @@ export function useSliderCaptcha() {
   }, [isSliderCaptcha, open])
 
   const runWithCaptcha = useCallback(
-    async <T,>(fn: (ticket: string) => Promise<T>): Promise<T | undefined> => {
+    async <T,>(
+      captchaPurpose: CaptchaPurpose,
+      fn: (ticket: string) => Promise<T>
+    ): Promise<T | undefined> => {
       if (!isSliderCaptcha) return fn('')
+      // 用途必须与发起弹窗的同一轮绑定：把 purpose 存进 state 供 SliderCaptcha
+      // 提交时读取，而不是放进闭包，避免「上一轮的用途」被本轮复用。
+      setPurpose(captchaPurpose)
       const ticket = await new Promise<string>((resolve, reject) => {
         setPending({ resolve, reject })
         setOpen(true)
@@ -100,6 +111,7 @@ export function useSliderCaptcha() {
     >
       <SliderCaptcha
         className='w-full'
+        purpose={purpose}
         onVerified={(ticket) => {
           setOpen(false)
           pending?.resolve(ticket)

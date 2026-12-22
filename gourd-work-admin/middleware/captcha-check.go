@@ -22,8 +22,12 @@ type turnstileCheckResponse struct {
 //   - slider：  自建拼图滑块，消费一次性 captcha_ticket
 //   - close：   放行
 //
+// purpose 声明本路由接受的票据用途，slider 模式下与票据签发时写入的用途精确比对：
+// 一张为「发验证码」换来的票不能拿去打登录或注册。**每个挂载点都必须显式传入**，
+// 不提供无参默认值 —— 漏传就等于退回「通用票」，而通用票正是本次要堵的漏洞。
+//
 // 所有模式均在成功/失败后写 X-Captcha-Provider 头，便于客户端识别当前模式。
-func CaptchaCheck() gin.HandlerFunc {
+func CaptchaCheck(purpose slidercaptcha.TicketPurpose) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		provider := common.CaptchaProvider
 		if provider == common.CaptchaProviderSlider {
@@ -37,7 +41,7 @@ func CaptchaCheck() gin.HandlerFunc {
 				captchaRequired(c, "Captcha ticket is empty")
 				return
 			}
-			if !slidercaptcha.ConsumeTicket(ticket, c.ClientIP()) {
+			if !slidercaptcha.ConsumeTicket(ticket, c.ClientIP(), purpose) {
 				captchaRequired(c, "Captcha verification failed, please verify again")
 				return
 			}

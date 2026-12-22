@@ -170,7 +170,10 @@
         '/js/app-titlebar-actions.js',  // 标题栏动作组（终端/任务监控按钮）：依赖 app-terminal 的 toggleCodeTerminal
         '/js/app-titlebar-task.js',     // 标题栏拖拽条左端「当前任务名」：读 chatHistory/sessionMap，无后端依赖
         '/js/app-task-notify.js',       // 任务收尾提醒：消费 session_task_finished 帧，桌面壳走 notify.rs、浏览器走 Notification
-        '/js/app-task-monitor.js'       // 任务监控抽屉：body 级 markup 在 index.html，依赖 app-gitdiff 的 openFileViewer
+        '/js/app-task-monitor.js',       // 任务监控抽屉：body 级 markup 在 index.html，依赖 app-gitdiff 的 openFileViewer
+        /* 右栏「定时任务执行记录」分区（2026-12-18）：必须在 app-task-monitor 之后 ——
+           它包装 window.openTaskMonitor / setActiveSession，且只在右栏打开时才拉数据。 */
+        '/js/app-loop-runs-monitor.js'
     ];
 
     // 欢迎语：从 i18n 语言包 app.welcome_greeting.0~19 读取。

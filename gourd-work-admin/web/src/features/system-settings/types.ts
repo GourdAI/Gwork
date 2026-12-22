@@ -362,6 +362,12 @@ export type BillingSettings = {
 }
 
 export type OperationsSettings = {
+  GworkP2PEnabled?: boolean
+  GworkP2PEnabledEnv?: string
+  GworkSTUNURLs?: string
+  GworkSTUNURLsEnv?: string
+  GworkTURNURLs?: string
+  GworkTURNTTLSeconds?: string
   DefaultCollapseSidebar: boolean
   DemoSiteEnabled: boolean
   SelfUseModeEnabled: boolean

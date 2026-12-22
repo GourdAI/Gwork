@@ -403,6 +403,26 @@ impl ModelConfig {
         }
     }
 
+    /// 该模型**此刻**是否真的能跑：已启用，且（若是官方模型）进程内存里已有凭据。
+    ///
+    /// 【2026-12-18 code review P0 · 为什么需要】上一轮修复让官方条目在「内核启动、
+    /// 壳的 `auth::install` 尚未 prime 完」这段时间里**留在 `settings.models`**
+    /// （否则用户设过的接口协议会随条目一起消失）。但 `settings_api::model_selectable`
+    /// 当时只把这道闸加在**可选列表**上，`get_model` / `default_model_config` /
+    /// `has_model` 这三条**执行路径**仍然只看 `enabled`。
+    ///
+    /// 于是重启后（尤其是**未登录**启动：壳不会调 `official::clear()`，`is_ready()`
+    /// 恒为 false，Startup 对齐恒不写盘，官方条目**永久驻留**磁盘）`defaultModel`
+    /// 依旧指向官方模型，定时任务与新会话一启动就以「请先登录官方账号」失败。修复前
+    /// 启动对齐会摘掉它并把 `defaultModel` 改指向可用模型，所以这是那次改动新引入的
+    /// 回归。
+    ///
+    /// 判据放在 `config` 层、`ModelConfig` 上，是为了让**可选列表与执行路径共用同一
+    /// 个方法**——两处各写一份必然漂移，漂移的结果就是「下拉里看不见、后台照样选它」。
+    pub fn is_runnable(&self) -> bool {
+        self.enabled && (!self.official || crate::official::is_ready())
+    }
+
     /// Effective protocol standard: `standard`, else `provider`.
     /// Mirrors Java's `ModelDo.getStandardOrProvider()`. Java only falls back
     /// when `standard` is null; a Rust `String` is never null, so an empty
@@ -571,25 +591,92 @@ impl Settings {
     }
 
     /// Get the default model config, or the first enabled model if defaultModel is missing.
+    ///
+    /// 【2026-12-18】与 [`get_model`] 同一口径：按 map key 未命中时**再按 `name` 字段
+    /// 兜底一次**。`defaultModel` 与前端下发的可选项标识一样是 `name` 字段（见
+    /// `chat_models`），key/name 不一致时旧实现会 `self.models.get(..)` 落空 →
+    /// `self.models.values().find(enabled)` **返回配置顺序里的第一个启用模型**。
+    /// 那是「静默换模型」中最难发现的一种：用户设的默认模型被忽略、所有未显式选模的
+    /// 定时任务与新会话都跑在别的模型上，且没有任何报错。
     pub fn default_model_config(&self) -> Option<&ModelConfig> {
         if !self.default_model.is_empty() {
-            if let Some(m) = self.models.get(&self.default_model) {
-                if m.enabled {
-                    return Some(m);
-                }
+            if let Some(m) = self.get_model(&self.default_model) {
+                return Some(m);
             }
         }
-        self.models.values().find(|m| m.enabled)
+        // 兜底同样走 `is_runnable`：`defaultModel` 指向一个未 prime 的官方模型时，
+        // 上一行已经落空，这里若只判 `enabled` 就会把它**原样捡回来** —— 静默换
+        // 模型的兜底本意是「找一个真能跑的」，把一个发不出凭据的模型当成可用模型
+        // 交给调用方，等于把「请先登录」变成一次无人认领的失败。
+        self.models.values().find(|m| m.is_runnable())
     }
 
     /// Get a model by name.
+    ///
+    /// 【2026-12-18 修复 · 用户报障「模型和定时任务选的对不上」】
+    /// 此前只按 `settings.models` 的 **map key** 查（`self.models.get(name)`）。但前端
+    /// 拿到的可选项来自 `/web/chat/models`，那里下发的标识是 **`m.name` 字段**
+    /// （server/mod.rs `chat_models`）——两者不是一个东西：
+    ///   · map key 来自 `settings.json` 的 JSON key（`deserialize_models` 第 494 行）；
+    ///   · `name` 来自该条目的 `name` 字段。
+    /// 正常写入（`settings_llm_model_add`）两者相等，所以平时无感；但只要 key 与 name
+    /// 不一致（手改 settings.json、另一端/旧版内核写入、同步工具改写），用户在前端
+    /// **选中**的模型到了执行路径就 `get_model(..)` 返回 None：
+    ///     · 定时任务（loop_runner.rs）→ `.or_else(default_model_config())` **静默回落
+    ///       到全局默认模型**，任务照跑成功，只是用的不是用户选的那个；
+    ///     · 对话页（server/mod.rs 3443-3451）同样静默回落。
+    /// 用户看到的正是「选的和跑的对不上」，且没有任何报错。
+    ///
+    /// 故这里在 map key 未命中时**再按 `name` 字段线性兜底一次**（配置顺序优先），
+    /// 让「前端看得见的选项」与「后端查得到的模型」永远一致。map key 命中优先的既有
+    /// 语义不变。
     pub fn get_model(&self, name: &str) -> Option<&ModelConfig> {
-        self.models.get(name).filter(|m| m.enabled)
+        if let Some(m) = self.models.get(name) {
+            return Some(m).filter(|m| m.is_runnable());
+        }
+        self.models
+            .values()
+            .find(|m| m.name == name && m.is_runnable())
+    }
+
+    /// 该标识（map key **或** `name` 字段）是否指向一个**已登记且可用**的模型。
+    ///
+    /// 【2026-12-18】与 [`get_model`] 同源同口径（**判 `enabled`**）：两个选择接口
+    /// （`chat_models_select` / `settings_llm_model_default`）要回答的是「这个模型
+    /// 能不能被选中并真的跑起来」，不是「它存不存在」。
+    ///
+    /// ⚠ 这里**必须**判 enabled —— 早先一版刻意不判（理由是「选择已停用的模型是合法
+    /// 操作」），那是一个真缺陷：`get_model` / `default_model_config` 都判 enabled，
+    /// 于是 `settings_llm_model_default` 收下停用模型、把它写进 `defaultModel`，
+    /// 之后 `default_model_config()` 按 name 命中它、`get_model` 因 `enabled=false`
+    /// 返回 None、**静默回落到配置顺序里第一个启用模型** —— 用户设的默认模型被忽略，
+    /// 所有未显式选模的定时任务都跑在别的模型上，且没有任何报错。这正是本次要修的
+    /// 「模型和定时任务选的对不上」的同一种症状，只是换了个入口。
+    ///
+    /// 旧实现用 `self.models.contains_key(..)`，key/name 不一致时会把前端**看得见**的
+    /// 选项拒成 404 —— 那一半仍要修（两种标识都认），但不能因此丢掉 enabled 判据。
+    pub fn has_model(&self, name: &str) -> bool {
+        // 与 get_model 逐字同源：map key 优先、按 `name` 字段兜底，且都判 enabled。
+        // 不另写一份查找逻辑 —— 两处口径一旦漂移，就是「设成功但没生效」的默认模型。
+        self.get_model(name).is_some()
+    }
+
+    /// 该标识是否指向一个**已登记**的模型（不判 `enabled`）。
+    ///
+    /// 仅供「存在性」语义明确的调用方使用（例如前端下拉里停用项要能显示成标灰而不是
+    /// 消失）。**不得**用于选择/执行路径 —— 见 [`has_model`] 的说明。
+    pub fn has_model_registered(&self, name: &str) -> bool {
+        self.models.contains_key(name) || self.models.values().any(|m| m.name == name)
     }
 
     /// List all enabled models.
+    ///
+    /// 【2026-12-18】判据与 [`get_model`] / [`default_model_config`] 同源：官方模型
+    /// 在进程内存里没有凭据时**不算可跑**。这里只判 `enabled` 会让调用方拿到一个
+    /// 注定以「请先登录官方账号」失败的模型，而同一次解析里 `default_model_config`
+    /// 已经把它排除了 —— 两个口径漂移就是「下拉里看不见、后台照样选它」。
     pub fn enabled_models(&self) -> Vec<&ModelConfig> {
-        self.models.values().filter(|m| m.enabled).collect()
+        self.models.values().filter(|m| m.is_runnable()).collect()
     }
 
     /// Get the GWork home directory (`<harness_base>/.gwork`).
@@ -1027,4 +1114,316 @@ mod tests {
     // cannot fail when the thing it guards is broken is worse than no test — it
     // reads as coverage. The two assertions above compare against the *literal
     // expected order* instead, which is what makes them fail.
+
+    /// 【2026-12-18 回归锁 · 用户报障「模型和定时任务选的对不上」】
+    ///
+    /// `/web/chat/models` 下发给前端的可选项标识是条目的 `name` **字段**，而
+    /// `get_model` 原本只按 `settings.models` 的 **map key** 查。两者不一致时（手改
+    /// settings.json / 其它端写入 / 同步工具改写），用户在前端选中的模型在执行路径上
+    /// 查不到 → 定时任务与对话**都静默回落全局默认模型**，不报任何错。
+    ///
+    /// 这里锁死：map key 未命中时必须按 `name` 字段兜底命中；map key 命中优先的既有
+    /// 语义不得变；已停用的模型仍不得被选中。
+    #[test]
+    fn get_model_falls_back_to_name_field_when_map_key_differs() {
+        let mut s = Settings::default();
+        // key 是 "provider-gpt-4o"，但条目自己的 name 字段是 "GPT-4o"（前端看到的是后者）
+        s.models.insert(
+            "provider-gpt-4o".into(),
+            ModelConfig {
+                name: "GPT-4o".into(),
+                model: "gpt-4o".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+        s.models.insert(
+            "disabled-one".into(),
+            ModelConfig {
+                name: "Disabled".into(),
+                model: "d".into(),
+                enabled: false,
+                ..ModelConfig::default()
+            },
+        );
+
+        // 前端选中的是 name 字段 → 必须查得到（修复前这里返回 None，随后静默回落默认模型）
+        let hit = s.get_model("GPT-4o").expect("按 name 字段必须能查到");
+        assert_eq!(hit.model, "gpt-4o");
+
+        // map key 命中优先：两者都能查到时仍返回 key 那条
+        s.models.insert(
+            "GPT-4o".into(),
+            ModelConfig {
+                name: "GPT-4o".into(),
+                model: "by-key".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+        assert_eq!(
+            s.get_model("GPT-4o").expect("必须查到").model,
+            "by-key",
+            "map key 命中必须优先于 name 字段兜底"
+        );
+
+        // 已停用的模型：两条路径都不得返回（否则前端选了、运行时真的跑了）
+        assert!(s.get_model("disabled-one").is_none(), "停用模型不得按 key 命中");
+        assert!(s.get_model("Disabled").is_none(), "停用模型不得按 name 兜底命中");
+
+        // 完全不存在的名字：仍然 None（不得凭空造一个）
+        assert!(s.get_model("nope").is_none());
+        assert!(s.get_model("").is_none(), "空串不得命中任何模型");
+    }
+
+    /// 【2026-12-18 回归锁 · `default_model_config` 不得静默换模型】
+    ///
+    /// `defaultModel` 与前端下发的可选项标识一样是 `name` **字段**。旧实现只按 map key
+    /// 查（`self.models.get(&self.default_model)`），key/name 不一致时落空 →
+    /// `values().find(enabled)` 返回**配置顺序里的第一个启用模型**。
+    /// 这是「静默换模型」里最难发现的一种：用户设的默认模型被忽略，所有未显式选模的
+    /// 定时任务与新会话都跑在别的模型上，且没有任何报错。
+    #[test]
+    fn default_model_config_honours_name_field_and_falls_back_safely() {
+        let mut s = Settings::default();
+        // 排在前面的 "first"：旧实现在 key 未命中时会错误地回落到它
+        s.models.insert(
+            "first".into(),
+            ModelConfig {
+                name: "First".into(),
+                model: "first-model".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+        s.models.insert(
+            "provider-key".into(),
+            ModelConfig {
+                name: "GPT-4o".into(),
+                model: "gpt-4o".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+
+        // defaultModel 写的是 name 字段 → 必须命中那条，而不是配置顺序第一个
+        s.default_model = "GPT-4o".into();
+        assert_eq!(
+            s.default_model_config().expect("必须解析出默认模型").model,
+            "gpt-4o",
+            "defaultModel 按 name 字段命中时不得回落到配置顺序第一个模型"
+        );
+
+        // map key 命中优先的既有语义不变
+        s.default_model = "provider-key".into();
+        assert_eq!(
+            s.default_model_config().expect("必须解析出默认模型").model,
+            "gpt-4o"
+        );
+
+        // 停用的默认模型：不得返回它，回落到第一个**启用**的（这是刻意的兜底，不是静默换模型）
+        s.models.insert(
+            "off".into(),
+            ModelConfig {
+                name: "Off".into(),
+                model: "off-model".into(),
+                enabled: false,
+                ..ModelConfig::default()
+            },
+        );
+        s.default_model = "off".into();
+        assert_eq!(
+            s.default_model_config().expect("必须回落到启用模型").model,
+            "first-model",
+            "默认模型被停用时应回落到第一个启用模型"
+        );
+
+        // 完全没有启用模型 → None（调用方按「未配置模型」处理，不得 panic）
+        let mut empty = Settings::default();
+        empty.models.insert(
+            "only".into(),
+            ModelConfig {
+                name: "Only".into(),
+                model: "only-model".into(),
+                enabled: false,
+                ..ModelConfig::default()
+            },
+        );
+        empty.default_model = "Only".into();
+        assert!(empty.default_model_config().is_none(), "无启用模型时必须回 None");
+    }
+
+    /// 【2026-12-18 回归锁 · 选择接口的存在性判定】
+    ///
+    /// `has_model` 回答的是「能不能选中并真的跑起来」，**必须判 `enabled`**：
+    /// `get_model` / `default_model_config` 都判 enabled，若选择接口不判，用户就能把
+    /// 停用模型设成默认 —— 之后 `default_model_config()` 按 name 命中它、`get_model`
+    /// 因 `enabled=false` 返回 None、**静默回落到配置顺序里第一个启用模型**，不报任何错。
+    /// 这正是「模型和定时任务选的对不上」的同一种症状。
+    ///
+    /// 两种标识（map key / `name` 字段）都必须认，否则前端下拉里看得见的项点下去直接 404。
+    /// 需要纯存在性语义的调用方走 `has_model_registered`。
+    #[test]
+    fn has_model_accepts_both_identifiers_and_rejects_disabled() {
+        let mut s = Settings::default();
+        s.models.insert(
+            "provider-key".into(),
+            ModelConfig {
+                name: "GPT-4o".into(),
+                model: "gpt-4o".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+        s.models.insert(
+            "disabled-key".into(),
+            ModelConfig {
+                name: "Disabled".into(),
+                model: "d".into(),
+                enabled: false,
+                ..ModelConfig::default()
+            },
+        );
+
+        // 两种标识都算可选
+        assert!(s.has_model("provider-key"), "map key 必须算可选");
+        assert!(s.has_model("GPT-4o"), "name 字段必须算可选");
+
+        // 停用模型**不得**被选中：否则它会被写进 defaultModel，随后静默回落别的模型
+        assert!(!s.has_model("disabled-key"), "停用模型不得按 key 被选中");
+        assert!(!s.has_model("Disabled"), "停用模型不得按 name 被选中");
+
+        // 纯存在性孪生：不判 enabled（前端标灰显示用）
+        assert!(s.has_model_registered("disabled-key"));
+        assert!(s.has_model_registered("Disabled"));
+
+        // 不存在的标识
+        assert!(!s.has_model("nope"));
+        assert!(!s.has_model(""), "空串不得命中任何模型");
+        assert!(!s.has_model_registered(""));
+    }
+
+    /// 【2026-12-18 回归锁 · 默认模型不得指向停用模型】
+    ///
+    /// 端到端锁死「设默认 → 解析」这条链：`settings_llm_model_default` 用 `has_model`
+    /// 收下请求并写 `default_model`，`default_model_config` 再解析它。若两者口径不一致
+    /// （一个判 enabled、一个不判），用户就会看到一个「设成功了但没生效」的默认模型。
+    #[test]
+    fn disabled_model_cannot_be_set_as_default_and_silently_swapped() {
+        let mut s = Settings::default();
+        s.models.insert(
+            "first".into(),
+            ModelConfig {
+                name: "First".into(),
+                model: "first-model".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+        s.models.insert(
+            "off-key".into(),
+            ModelConfig {
+                name: "Off".into(),
+                model: "off-model".into(),
+                enabled: false,
+                ..ModelConfig::default()
+            },
+        );
+
+        // 选择接口拒收停用模型（两种标识都拒）
+        assert!(!s.has_model("off-key"));
+        assert!(!s.has_model("Off"));
+
+        // 即便绕过接口硬写进去，解析也**不得**把它当成默认模型
+        s.default_model = "Off".into();
+        assert_eq!(
+            s.default_model_config().expect("必须回落到启用模型").model,
+            "first-model",
+            "停用的默认模型不得生效，必须回落到启用模型"
+        );
+        // 而 get_model 对同一标识必须是 None（两条路径口径一致）
+        assert!(s.get_model("Off").is_none());
+    }
+
+    /// 【回归锁 · 未 prime 的官方模型不得进入任何执行路径】
+    ///
+    /// `is_runnable()` 曾经只被定义、**一个调用点都没有**：`get_model` /
+    /// `default_model_config` / `enabled_models` 仍只判 `enabled`。于是启动对齐
+    /// 不再摘除官方条目之后（那是「重启后接口类型被切回 chat」的修复），未登录
+    /// 启动时官方条目**永久驻留** `settings.models`，`defaultModel` 依旧指向它，
+    /// 定时任务与新会话一启动就以「请先登录官方账号」失败 —— 修复前启动对齐会
+    /// 摘掉它并把 `defaultModel` 改指向可用模型，所以这是那次修复引入的回归。
+    ///
+    /// 本锁钉死三条执行路径与可选列表**共用同一个判据**：进程内存里没有凭据时，
+    /// 官方模型既不能被点名解析、也不能被默认兜底捡起、更不能出现在启用列表里；
+    /// 自定义模型全程不受影响；prime 成功后全部恢复。
+    #[test]
+    fn unprimed_official_model_is_not_runnable_on_any_execution_path() {
+        let _guard = crate::official::test_lock();
+        crate::official::clear(); // 壳还没 prime / 用户未登录
+
+        let mut s = Settings::default();
+        // 官方条目排在前面：兜底若只判 enabled 就会错误地捡起它
+        s.models.insert(
+            "GWork 官方-gwork-x".into(),
+            ModelConfig {
+                name: "GWork 官方-gwork-x".into(),
+                model: "gwork-x".into(),
+                enabled: true,
+                official: true,
+                ..ModelConfig::default()
+            },
+        );
+        s.models.insert(
+            "custom-key".into(),
+            ModelConfig {
+                name: "Custom".into(),
+                model: "custom-model".into(),
+                enabled: true,
+                ..ModelConfig::default()
+            },
+        );
+
+        // ① is_runnable 本身
+        assert!(!s.models["GWork 官方-gwork-x"].is_runnable());
+        assert!(s.models["custom-key"].is_runnable());
+
+        // ② get_model：两种标识都不得命中
+        assert!(s.get_model("GWork 官方-gwork-x").is_none(), "未 prime 的官方模型不得按 key 被解析");
+        assert!(s.get_model("gwork-x").is_none());
+        assert!(s.get_model("Custom").is_some(), "自定义模型不得受影响");
+        assert!(!s.has_model("GWork 官方-gwork-x"), "选择接口必须同步拒收");
+        assert!(s.has_model("Custom"));
+
+        // ③ default_model_config：点名落空后兜底**不得**把官方模型捡回来
+        s.default_model = "GWork 官方-gwork-x".into();
+        assert_eq!(
+            s.default_model_config().expect("必须回落到真能跑的模型").model,
+            "custom-model",
+            "默认兜底不得选中一个发不出凭据的官方模型"
+        );
+
+        // ④ enabled_models：可选列表口径一致
+        let runnable: Vec<&str> = s.enabled_models().iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(runnable, vec!["custom-model"], "启用列表不得含未 prime 的官方模型");
+
+        // ⑤ prime 成功后全部恢复
+        crate::official::set(crate::official::OfficialCredential {
+            key: "K".to_string(),
+            base_url: crate::official::OFFICIAL_BASE_URL.to_string(),
+            user_id: 1,
+            username: "u".to_string(),
+            models: vec![],
+        });
+        assert!(s.models["GWork 官方-gwork-x"].is_runnable());
+        assert_eq!(
+            s.default_model_config().expect("prime 后必须命中默认模型").model,
+            "gwork-x",
+            "prime 成功后默认模型必须重新生效"
+        );
+        assert!(s.get_model("GWork 官方-gwork-x").is_some());
+        assert_eq!(s.enabled_models().len(), 2);
+
+        crate::official::clear();
+    }
 }

@@ -29,6 +29,10 @@ import type { ApiBody } from '@/utils/request.ts'
 import type { DeviceOption } from '@/data/app-data'
 import { gunzipBase64ToText } from '@/utils/gwork-inflate.ts'
 
+// #ifdef APP
+import { rtcClose, rtcCreate, rtcSend, rtcSignal } from '@/uni_modules/gwork-rtc'
+// #endif
+
 export type LinkState = 'disconnected' | 'connecting' | 'ready'
 
 /** WS 信封里的内核流帧原文（字段类型不稳定，读取一律 fieldString/判型） */
@@ -58,13 +62,34 @@ const SESSION_LIST_CHANGED: string = 'session_list_changed'
 /** 内核任务收尾通知帧类型名（与 desktop device_link TASK_FINISHED 同值） */
 const TASK_FINISHED: string = 'session_task_finished'
 
+type RtcSession = {
+	socket: UniSocketTask
+	sessionId: string
+	peerId: string
+	handle: string
+	timer: number
+	dataChannelOpen: boolean
+	closed: boolean
+	offerSent: boolean
+	answerSdp: string
+	answerApplied: boolean
+	localCandidates: ApiBody[]
+	remoteCandidates: ApiBody[]
+}
+
+type WsTransportOwner = { kind: 'ws'; socket: UniSocketTask }
+type RtcTransportOwner = { kind: 'rtc'; socket: UniSocketTask; session: RtcSession; dispatching: boolean }
+type TransportOwner = WsTransportOwner | RtcTransportOwner
+
 type PendingEntry = {
 	resolve: (body: ApiBody) => void
 	reject: (err: Error) => void
 	timer: number
-	/** 这一帧由哪条 socket 发出：清理只作用在该 socket 上，不误伤新连接的在途请求 */
-	owner: UniSocketTask | null
+	/** 原请求的传输所有者；RTC 回退到 WSS 时原地改成 WSS，保持 reqId/pending 不变 */
+	owner: TransportOwner | null
 }
+
+type IceConfiguration = { iceServers: ApiBody[]; expiresAt: number }
 
 /**
  * 链路失败原因。undelivered=true 表示这帧**确实没写进 socket**（没 socket/未 ready/
@@ -72,11 +97,12 @@ type PendingEntry = {
  * 对 POST /web/chat/input 绝不能重放（设备侧已受理，重发会命中 busy 分支把
  * 用户刚发的消息回滚掉，表现为「消息发出后自己消失」）。
  */
-type LinkFailure = Error & { undelivered?: boolean }
+type LinkFailure = Error & { undelivered?: boolean; transport?: 'ws' | 'rtc' }
 
-function linkFailure(message: string, undelivered: boolean): LinkFailure {
+function linkFailure(message: string, undelivered: boolean, transport: 'ws' | 'rtc' = 'ws'): LinkFailure {
 	const err: LinkFailure = new Error(message) as LinkFailure
 	err.undelivered = undelivered
+	err.transport = transport
 	return err
 }
 
@@ -178,6 +204,18 @@ let connectGen: number = 0
 // UTS/Kotlin 对对象字面量 delete 不可靠，一律 Map
 const pending: Map<string, PendingEntry> = new Map<string, PendingEntry>()
 const frameHandlers: Map<string, FrameHandler> = new Map<string, FrameHandler>()
+/** RTC 从属于当前 WSS；UI 状态仍只反映 WSS。 */
+let rtcSession: RtcSession | null = null
+let rtcAttemptSocket: UniSocketTask | null = null
+let rtcSequence: number = 0
+const RTC_OPEN_TIMEOUT_MS: number = 15000
+const MAX_RTC_CANDIDATES: number = 256
+// 桌面端入站直帧上限是 12 KiB（p2p.rs MAX_DIRECT_TEXT_BYTES），移动端入站没有分片能力
+// 之前这条通道只能跑小请求。取最坏情况每个 UTF-16 单元 3 字节，4096 字符 ≤ 12 KiB，
+// 超出的请求直接走 WSS 中继（保持相同 reqId/pending，语义不变），避免落进
+// 「原生 rtcSend 成功（≤16 KiB）但桌面端判超限」的窗口。
+const RTC_DIRECT_MAX_CHARS: number = 4096
+const MAX_INBOUND_TEXT_BYTES: number = 16 * 1024 * 1024
 const offlineHandlers: Set<OfflineHandler> = new Set<OfflineHandler>()
 const resumedHandlers: Set<ResumedHandler> = new Set<ResumedHandler>()
 const listChangedHandlers: Set<ListChangedHandler> = new Set<ListChangedHandler>()
@@ -294,6 +332,274 @@ function notifyTaskFinished(frame: ApiBody): void {
 
 /* ---------------- 连接管理 ---------------- */
 
+/** 不分配完整 UTF-8 副本；超限立即拒绝。 */
+function inboundTextAllowed(text: string): boolean {
+	if (text.length > MAX_INBOUND_TEXT_BYTES) return false
+	if (text.length * 3 <= MAX_INBOUND_TEXT_BYTES) return true
+	let bytes: number = 0
+	for (let i = 0; i < text.length; i++) {
+		const code: number = text.charCodeAt(i)
+		if (code < 0x80) bytes += 1
+		else if (code < 0x800) bytes += 2
+		else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
+			bytes += 4
+			i += 1
+		} else bytes += 3
+		if (bytes > MAX_INBOUND_TEXT_BYTES) return false
+	}
+	return true
+}
+
+/** ICE 配置来自服务端，仅接受尚未过期且结构完整的服务器配置。 */
+function parseIceConfiguration(value: unknown): IceConfiguration | null {
+	if (value == null || typeof value !== 'object' || Array.isArray(value)) return null
+	const row = value as ApiBody
+	if (!Array.isArray(row.iceServers)) return null
+	let expiresAt: number = 0
+	if (typeof row.expiresAt === 'number') expiresAt = row.expiresAt < 1000000000000 ? row.expiresAt * 1000 : row.expiresAt
+	else if (typeof row.expiresAt === 'string') expiresAt = Date.parse(row.expiresAt)
+	if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null
+	const servers: ApiBody[] = []
+	for (let i = 0; i < row.iceServers.length; i++) {
+		const server = row.iceServers[i] as ApiBody | null
+		if (server == null || typeof server !== 'object' || Array.isArray(server)) return null
+		const urls: string[] = []
+		if (typeof server.urls === 'string' && server.urls.length > 0) urls.push(server.urls)
+		else if (Array.isArray(server.urls)) {
+			for (let j = 0; j < server.urls.length; j++) {
+				if (typeof server.urls[j] !== 'string' || server.urls[j].length === 0) return null
+				urls.push(server.urls[j])
+			}
+		}
+		if (urls.length === 0) return null
+		const normalized: ApiBody = { urls: urls }
+		if (typeof server.username === 'string') normalized.username = server.username
+		if (typeof server.credential === 'string') normalized.credential = server.credential
+		servers.push(normalized)
+	}
+	return { iceServers: servers, expiresAt: expiresAt }
+}
+
+
+/** 使用已登录会话读取 ICE 凭据；凭据失败不阻塞 WSS。 */
+function fetchIceCredentials(session: GworkSession): Promise<IceConfiguration | null> {
+	return gworkRequest.get<ApiBody>('/api/gwork/ice', null, {
+		anon: true,
+		toast: false,
+		header: sessionHeader({ 'Authorization': 'Bearer ' + session.accessToken })
+	}).then((res): IceConfiguration | null => {
+		const body = res.data as ApiBody
+		const envelope = body.data as ApiBody
+		if (envelope == null || envelope.enabled !== true) return null
+		return parseIceConfiguration(envelope)
+	}).catch((): null => null)
+}
+
+const nativeRtcCreate: (optionsJson: string, onEvent: (eventJson: string) => void) => string = (optionsJson: string, onEvent: (eventJson: string) => void): string => {
+	// #ifdef APP
+	return rtcCreate(optionsJson, onEvent)
+	// #endif
+	// #ifndef APP
+	return ''
+	// #endif
+}
+
+const nativeRtcSignal: (handle: string, signalJson: string) => void = (handle: string, signalJson: string): void => {
+	// #ifdef APP
+	rtcSignal(handle, signalJson)
+	// #endif
+}
+
+const nativeRtcSend: (handle: string, text: string) => boolean = (handle: string, text: string): boolean => {
+	// #ifdef APP
+	return rtcSend(handle, text)
+	// #endif
+	// #ifndef APP
+	return false
+	// #endif
+}
+
+const nativeRtcClose: (handle: string) => void = (handle: string): void => {
+	// #ifdef APP
+	rtcClose(handle)
+	// #endif
+}
+
+function closeRtcSession(owner: UniSocketTask | null = null): void {
+	const current = rtcSession
+	if (current == null || (owner != null && current.socket !== owner)) return
+	rtcSession = null
+	// 【必须通知桌面】桌面在 DataChannel 打开后会把该 peer 的业务帧路由到 P2P sink；
+	// 手机单方面拆掉原生会话却不发 close，桌面会继续往死通道写帧，形成「两边都以为
+	// 走 P2P」的悬挂（手机已回落 WSS，桌面还在等 P2P 回执）。只在已经发过 offer
+	// （桌面此时才可能持有会话）且会话未标记关闭时发；sendRtcSignal 自身还会再判一次
+	// socket 归属，socket 已死时直接跳过，不会往死链写。
+	if (current.offerSent && !current.closed) {
+		try { sendRtcSignal(current, 'close', {}) } catch (_) { }
+	}
+	current.closed = true
+	clearTimeout(current.timer)
+	current.timer = 0
+	current.localCandidates.length = 0
+	current.remoteCandidates.length = 0
+	current.answerSdp = ''
+	// 半截分片永远等不到后续（对端已拆会话），留着只会占内存并让同 id 的迟到分片串味。
+	rtcChunks.clear()
+	const dead: string[] = []
+	pending.forEach((entry: PendingEntry, reqId: string): void => {
+		if (entry.owner == null || entry.owner.kind !== 'rtc' || entry.owner.session !== current) return
+		clearTimeout(entry.timer)
+		entry.reject(linkFailure(t('link.disconnected'), false, 'rtc'))
+		dead.push(reqId)
+	})
+	for (let i = 0; i < dead.length; i++) pending.delete(dead[i])
+	if (current.handle.length > 0) {
+		try { nativeRtcClose(current.handle) } catch (_) { }
+		current.handle = ''
+	}
+}
+
+function rtcFailure(session: RtcSession): void {
+	if (rtcSession === session) closeRtcSession(session.socket)
+}
+
+function sendRtcSignal(session: RtcSession, kind: string, payload: ApiBody): void {
+	if (session.closed || socket !== session.socket) return
+	const envelope: ApiBody = {
+		type: 'rtc',
+		kind: kind,
+		sessionId: session.sessionId,
+		peerId: session.peerId,
+		payload: payload
+	}
+	try {
+		session.socket.send({ data: JSON.stringify(envelope), fail: (): void => { rtcFailure(session) } })
+	} catch (_) {
+		rtcFailure(session)
+	}
+}
+
+function applyRtcSignal(session: RtcSession, signalJson: string): void {
+	if (session.closed || rtcSession !== session || session.handle.length === 0) return
+	try { nativeRtcSignal(session.handle, signalJson) } catch (_) { rtcFailure(session) }
+}
+
+function rtcCandidate(value: ApiBody): ApiBody | null {
+	if (typeof value.candidate !== 'string' || value.candidate.length === 0) return null
+	const text = value.candidate
+	// 【必须先按后台契约本地判一次】后台（controller/gwork_rtc.go）对不合规的 rtc 帧是
+	// 静默丢弃、不回 rtc_error 的：candidate 必须以 "candidate:" 开头或等于
+	// "end-of-candidates"；sdpMid 与 sdpMLineIndex 至少一个存在且非空；sdpMLineIndex
+	// 必须是 0..65535 的整数。不合规的候选发出去只会白耗 120 条/分钟的信令配额，
+	// 对端一个候选都收不到，ICE 永远打不通而且无法定位（表现为 15s 后静默回落中继）。
+	const isEndOfCandidates = text === 'end-of-candidates'
+	if (!isEndOfCandidates && text.indexOf('candidate:') !== 0) return null
+	const candidate: ApiBody = { candidate: text }
+	let associated = false
+	if (typeof value.sdpMid === 'string' && value.sdpMid.length > 0) {
+		candidate.sdpMid = value.sdpMid
+		associated = true
+	} else if (value.sdpMid === null) {
+		candidate.sdpMid = null
+	}
+	const index = value.sdpMLineIndex
+	if (typeof index === 'number' && Math.floor(index) === index && index >= 0 && index <= 65535) {
+		candidate.sdpMLineIndex = index
+		associated = true
+	} else if (index === null) {
+		candidate.sdpMLineIndex = null
+	}
+	if (typeof value.usernameFragment === 'string' || value.usernameFragment === null) candidate.usernameFragment = value.usernameFragment
+	// 没有任何 m-line 关联的候选（两端都缺）后台一定丢，本地直接丢，别发出去。
+	if (!associated) return null
+	return candidate
+}
+
+function flushRemoteRtcSignals(session: RtcSession): void {
+	if (session.answerSdp.length > 0 && !session.answerApplied) {
+		if (session.handle.length === 0) return
+		applyRtcSignal(session, JSON.stringify({ kind: 'answer', payload: { sdp: session.answerSdp } }))
+		if (session.closed) return
+		session.answerApplied = true
+	}
+	while (!session.closed && session.handle.length > 0 && session.remoteCandidates.length > 0) {
+		const candidate = session.remoteCandidates.shift() as ApiBody
+		applyRtcSignal(session, JSON.stringify({ kind: 'candidate', ...candidate }))
+	}
+}
+
+function handleRtcEvent(session: RtcSession, eventJson: string): void {
+	if (rtcSession !== session || session.closed || socket !== session.socket || !inboundTextAllowed(eventJson)) return
+	let event: ApiBody
+	try { event = JSON.parse(eventJson) as ApiBody } catch (_) { return }
+	if (event == null || typeof event !== 'object' || Array.isArray(event)) return
+	const kind = fieldString(event, 'kind')
+	if (kind === 'offer') {
+		const payload = event.payload as ApiBody | null
+		const sdp = payload != null ? fieldString(payload, 'sdp') : ''
+		if (sdp.length === 0) { rtcFailure(session); return }
+		if (session.offerSent) return
+		session.offerSent = true
+		sendRtcSignal(session, 'offer', { sdp: sdp })
+		while (!session.closed && session.localCandidates.length > 0) {
+			sendRtcSignal(session, 'candidate', session.localCandidates.shift() as ApiBody)
+		}
+		return
+	}
+	if (kind === 'candidate') {
+		const candidate = rtcCandidate(event)
+		if (candidate == null) return
+		if (session.offerSent) sendRtcSignal(session, 'candidate', candidate)
+		else if (session.localCandidates.length < MAX_RTC_CANDIDATES) session.localCandidates.push(candidate)
+		else rtcFailure(session)
+		return
+	}
+	if (kind === 'open') {
+		if (!session.offerSent) { rtcFailure(session); return }
+		// gwork-rtc 只在 DTLS + 可靠有序 DataChannel 可用后派发 open。
+		session.dataChannelOpen = true
+		clearTimeout(session.timer)
+		session.timer = 0
+		return
+	}
+	if (kind === 'close' || kind === 'error') { rtcFailure(session); return }
+	if (kind === 'message' && session.dataChannelOpen) {
+		const text = fieldString(event, 'text')
+		if (text.length > 0) handleEnvelope(text, session.socket, false)
+	}
+}
+
+function createRtcAfterReady(task: UniSocketTask, peerId: string, config: IceConfiguration | null): void {
+	if (socket !== task || manualClose || peerId.length === 0 || config == null || config.expiresAt <= Date.now()) return
+	const session: RtcSession = {
+		socket: task,
+		sessionId: 'rtc-' + REQ_ID_SUFFIX + '-' + (++rtcSequence).toString(36),
+		peerId: peerId,
+		handle: '',
+		timer: 0,
+		dataChannelOpen: false,
+		closed: false,
+		offerSent: false,
+		answerSdp: '',
+		answerApplied: false,
+		localCandidates: [],
+		remoteCandidates: []
+	}
+	rtcSession = session
+	// 原生 rtcCreate 可能同步回调 offer/open，先启动整个协商超时。
+	session.timer = setTimeout((): void => rtcFailure(session), RTC_OPEN_TIMEOUT_MS)
+	try {
+		const handle = nativeRtcCreate(JSON.stringify({ iceServers: config.iceServers }), (eventJson: string): void => handleRtcEvent(session, eventJson))
+		if (session.closed || rtcSession !== session || socket !== task) {
+			if (handle.length > 0) nativeRtcClose(handle)
+			return
+		}
+		if (handle.length === 0) { rtcFailure(session); return }
+		session.handle = handle
+		flushRemoteRtcSignals(session)
+	} catch (_) { rtcFailure(session) }
+}
+
 function stopHeartbeat(): void {
 	if (heartbeatTimer !== 0) {
 		clearInterval(heartbeatTimer)
@@ -339,6 +645,8 @@ function dropDeadLink(reason: string): void {
 	linkState.value = 'disconnected'
 	stopHeartbeat()
 	cancelReviveProbe()
+	closeRtcSession(dead)
+	rtcAttemptSocket = null
 	// 这些帧都写进过（死）socket：对端可能已受理，一律 undelivered=false，
 	// 非幂等写请求绝不会被重放（与 rejectAllPending 同口径）。
 	rejectAllPending(reason, dead)
@@ -374,7 +682,7 @@ function cancelReviveProbe(): void {
 function hasOtherInflight(owner: UniSocketTask): boolean {
 	let found: boolean = false
 	pending.forEach((entry: PendingEntry, _reqId: string): void => {
-		if (entry.owner === owner) found = true
+		if (entry.owner != null && entry.owner.socket === owner) found = true
 	})
 	return found
 }
@@ -432,9 +740,9 @@ function probeLinkThenJudge(reason: string, onAlive?: () => void): void {
 function rejectAllPending(reason: string, owner: UniSocketTask | null = null): void {
 	const dead: string[] = []
 	pending.forEach((entry: PendingEntry, reqId: string): void => {
-		if (owner != null && entry.owner !== owner) return
+		if (owner != null && (entry.owner == null || entry.owner.socket !== owner)) return
 		clearTimeout(entry.timer)
-		entry.reject(linkFailure(reason, false))
+		entry.reject(linkFailure(reason, false, entry.owner != null ? entry.owner.kind : 'ws'))
 		dead.push(reqId)
 	})
 	for (let i = 0; i < dead.length; i++) pending.delete(dead[i])
@@ -506,6 +814,9 @@ export function disconnect(): void {
 	degraded = false
 	stopHeartbeat()
 	cancelReviveProbe()
+	const rtcOwnerSocket = rtcSession != null ? rtcSession.socket : null
+	closeRtcSession(rtcOwnerSocket)
+	rtcAttemptSocket = null
 	rejectAllPending(t('link.disconnected'))
 	// 【必须主动 settle 在途 connect】连接尚未 open 时多数平台不会回调 onClose，
 	// 只把 connecting 置 null 会让返回的 Promise 永久 pending，上层
@@ -517,7 +828,9 @@ export function disconnect(): void {
 	connecting = null
 	connectingDeviceId = ''
 	const task = socket
+	closeRtcSession(task)
 	socket = null
+	rtcAttemptSocket = null
 	linkedDeviceId = ''
 	linkState.value = 'disconnected'
 	if (task != null) {
@@ -567,19 +880,139 @@ function socketUrl(token: string, deviceId: string): string {
 	return url
 }
 
-function handleEnvelope(text: string): void {
+/* ---------------- P2P 分片重组 ---------------- */
+// 桌面端对 >12 KiB 的出站消息会切成 {"type":"rtc_chunk",id,part,parts,data}（p2p.rs 的
+// encode_chunks）。移动端原先完全不认这个 type，>12 KiB 的 res/frame 经 P2P 下发后被
+// 静默丢弃、请求只能等 36s 超时——这里补齐重组，重组后的完整文本再走正常 handleEnvelope。
+
+type RtcChunkBuffer = { parts: number; received: Map<number, string>; bytes: number; at: number }
+const rtcChunks: Map<string, RtcChunkBuffer> = new Map<string, RtcChunkBuffer>()
+// 【上限必须与桌面端 p2p.rs 对齐】桌面 MAX_CHUNKS=8192、MAX_MESSAGE_BYTES=16 MiB、
+// MAX_CHUNK_CHARS=2048。旧值 512 / 4 MiB 会让 1M 字符以上的大响应（内核大 res、
+// 长会话 frame）在 P2P 上被静默丢弃，手机只能干等 36s 请求超时才回落中继。
+const RTC_CHUNK_MAX_PARTS: number = 8192
+const RTC_CHUNK_MAX_BYTES: number = 16 * 1024 * 1024
+const RTC_CHUNK_TTL_MS: number = 30000
+// 并发分片流上限：桌面端出站是单通道顺序写，实际同时只有 1~2 条；留 8 条既不误杀
+// 又能把最坏内存（8 × 16 MiB）压住。
+const RTC_CHUNK_MAX_STREAMS: number = 8
+
+/** P2P 入站分片无法重组时拆掉 RTC 会话，让在途请求立刻回落中继而不是等 36s 超时。 */
+function failRtcFromChunk(sourceSocket: UniSocketTask | null, allowControl: boolean): void {
+	if (allowControl || sourceSocket == null) return
+	const session = rtcSession
+	if (session == null || session.socket !== sourceSocket || session.closed) return
+	rtcFailure(session)
+}
+
+function reassembleRtcChunk(env: ApiBody, sourceSocket: UniSocketTask | null, allowControl: boolean): void {
+	const id = fieldString(env, 'id')
+	const data = fieldString(env, 'data')
+	const part = env.part
+	const parts = env.parts
+	if (id.length === 0 || data.length === 0) return
+	if (typeof part !== 'number' || typeof parts !== 'number') return
+	if (Math.floor(part) !== part || Math.floor(parts) !== parts) return
+	if (parts < 1 || parts > RTC_CHUNK_MAX_PARTS || part < 0 || part >= parts) {
+		failRtcFromChunk(sourceSocket, allowControl)
+		return
+	}
+	const now = Date.now()
+	// 先清理过期条目，避免对端用分片把内存堆满。
+	rtcChunks.forEach((buffer: RtcChunkBuffer, key: string): void => {
+		if (now - buffer.at > RTC_CHUNK_TTL_MS) rtcChunks.delete(key)
+	})
+	if (!rtcChunks.has(id) && rtcChunks.size >= RTC_CHUNK_MAX_STREAMS) {
+		failRtcFromChunk(sourceSocket, allowControl)
+		return
+	}
+	let buffer: RtcChunkBuffer | null = rtcChunks.get(id) ?? null
+	if (buffer == null) {
+		buffer = { parts: parts, received: new Map<number, string>(), bytes: 0, at: now }
+		rtcChunks.set(id, buffer)
+	}
+	// parts 前后不一致说明对端换了消息却复用 id，整条丢弃（不猜）。
+	if (buffer.parts !== parts) { rtcChunks.delete(id); failRtcFromChunk(sourceSocket, allowControl); return }
+	if (buffer.received.has(part)) return
+	buffer.received.set(part, data)
+	buffer.bytes += data.length
+	if (buffer.bytes > RTC_CHUNK_MAX_BYTES) { rtcChunks.delete(id); failRtcFromChunk(sourceSocket, allowControl); return }
+	if (buffer.received.size < buffer.parts) return
+	rtcChunks.delete(id)
+	let text = ''
+	for (let i = 0; i < buffer.parts; i++) text += buffer.received.get(i) as string
+	if (!inboundTextAllowed(text)) { failRtcFromChunk(sourceSocket, allowControl); return }
+	handleEnvelope(text, sourceSocket, allowControl)
+}
+
+function handleEnvelope(text: string, sourceSocket: UniSocketTask | null = null, allowControl: boolean = true): void {
+	if (!inboundTextAllowed(text)) return
 	let env: ApiBody | null = null
 	try {
 		env = JSON.parse(text) as ApiBody
 	} catch (_) {
 		return
 	}
-	if (env == null) return
+	if (env == null || typeof env !== 'object') return
 	const kind = fieldString(env, 'type')
+	if (kind === 'rtc_chunk') {
+		reassembleRtcChunk(env, sourceSocket, allowControl)
+		return
+	}
+	if (kind === 'rtc_error' && allowControl && sourceSocket != null) {
+		// 后台拒绝/回收了这条会话（并发上限、10 分钟过期、重复 answer、非法候选）。
+		// 不处理的话手机只能干等 RTC_OPEN_TIMEOUT_MS 才回落中继，且没有任何诊断信息。
+		if (sourceSocket !== socket) return
+		const session = rtcSession
+		if (session == null || session.socket !== sourceSocket) return
+		if (fieldString(env, 'sessionId') !== session.sessionId) return
+		rtcFailure(session)
+		return
+	}
+	if (kind === 'ready' && allowControl && sourceSocket != null) {
+		if (sourceSocket !== socket) return
+		const peerId = fieldString(env, 'peerId')
+		if (peerId.length === 0) {
+			closeRtcSession(sourceSocket)
+			try { sourceSocket.close({ code: 1002, complete: (): void => { } }) } catch (_) { }
+			return
+		}
+		const rtcReady = env.rtc as ApiBody | null
+		if (rtcAttemptSocket === sourceSocket) return
+		rtcAttemptSocket = sourceSocket
+		if (rtcReady == null || rtcReady.enabled !== true) closeRtcSession(sourceSocket)
+		return
+	}
+	if (kind === 'rtc' && allowControl && sourceSocket != null) {
+		if (sourceSocket !== socket) return
+		const session = rtcSession
+		if (session == null || session.socket !== sourceSocket || fieldString(env, 'sessionId') !== session.sessionId) return
+		const signalKind = fieldString(env, 'kind')
+		const payload = env.payload
+		if (signalKind === 'answer' && payload != null && typeof payload === 'object') {
+			const sdp = fieldString(payload as ApiBody, 'sdp')
+			if (sdp.length > 0 && session.answerSdp.length === 0) {
+				session.answerSdp = sdp
+				if (session.handle.length > 0) flushRemoteRtcSignals(session)
+			}
+			return
+		}
+		if (signalKind === 'candidate' && payload != null && typeof payload === 'object') {
+			const candidate = rtcCandidate(payload as ApiBody)
+			if (candidate == null) return
+			if (session.answerApplied) applyRtcSignal(session, JSON.stringify({ kind: 'candidate', ...candidate }))
+			else if (session.remoteCandidates.length < MAX_RTC_CANDIDATES) session.remoteCandidates.push(candidate)
+			else rtcFailure(session)
+		}
+		return
+	}
 	if (kind === 'res') {
 		const reqId = fieldString(env, 'reqId')
 		const entry = pending.get(reqId)
 		if (entry == null) return
+		if (sourceSocket != null && (entry.owner == null || entry.owner.socket !== sourceSocket)) return
+		if (sourceSocket != null && allowControl && entry.owner?.kind !== 'ws') return
+		if (sourceSocket != null && !allowControl && entry.owner?.kind !== 'rtc') return
 		pending.delete(reqId)
 		clearTimeout(entry.timer)
 		const statusRaw = env.status
@@ -643,12 +1076,12 @@ function handleEnvelope(text: string): void {
 		if (handler != null) handler(sessionId, payload as ApiBody)
 		return
 	}
-	if (kind === 'device_offline') {
-		// 契约 §3.3：随后后台会关闭本连接（4001），先通知订阅者落离线态
+	if (kind === 'device_offline' && allowControl) {
+		// WSS 控制连接仍是链路状态真源；RTC 数据不能伪造设备离线状态。
 		notifyOffline()
 		return
 	}
-	// ready / pong 无需额外处理：ready 由 connect 的 onOpen 后置状态覆盖
+	// frame 原样进入既有业务分发（会话层按 eventSeq 去重）；pong 只算 WSS 活性。
 }
 
 /**
@@ -697,6 +1130,8 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 	// 在途请求按 owner 精确清理，只 reject 这条死 socket 发出的帧。
 	if (force) {
 		const stale = socket
+		closeRtcSession(stale)
+		rtcAttemptSocket = null
 		// 丢弃一条真实存在的旧连接＝链路刚从「可用」退化：置 degraded 让 succeed()
 		// 在重建成功后补发 onLinkResumed。半开连接（onClose 迟迟不回调）从不触发
 		// notifyOffline，若只靠 offline 置位，这条最常见的自愈路径就不会通知会话层，
@@ -738,6 +1173,7 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 				const orphan = myTask
 				myTask = null
 				if (orphan != null) {
+					closeRtcSession(orphan)
 					try {
 						orphan.close({ code: 1000, complete: (): void => { } })
 					} catch (_) { }
@@ -750,6 +1186,8 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 			linkState.value = 'disconnected'
 			const task = socket
 			socket = null
+			closeRtcSession(task)
+			rtcAttemptSocket = null
 			linkedDeviceId = ''
 			if (task != null) {
 				try {
@@ -800,6 +1238,9 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 		ensureGworkHost().then((_idx: number): Promise<GworkSession> => {
 			return ensureFresh()
 		}).then((s: GworkSession): void => {
+			// ICE 获取与 WSS 建连并行，避免登录后 REST 延迟丢失 ready；失败只降级 RTC。
+			const icePromise = fetchIceCredentials(s)
+			const iceConfigPromise: Promise<IceConfiguration | null> = icePromise.then((ice: IceConfiguration | null): IceConfiguration | null => ice)
 			// 凭据阶段期间被 disconnect/切设备抢先：直接收尾，不留孤儿 socket
 			if (gen !== connectGen) {
 				fail(t('link.disconnected'), true)
@@ -871,6 +1312,7 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 				succeed()
 			})
 			task.onMessage((res): void => {
+
 				// 任何入站数据都算链路活着（后台的 pong / ready / res / frame）
 				lastInboundAt = Date.now()
 				// 入站计数器 +1：探活窗口靠它判定「窗口内有没有新入站」。
@@ -879,7 +1321,21 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 				// 连续零入站计数立即清零：链路已证明存活，不得累积到判死
 				pingMisses = 0
 				// v1 只处理文本帧；ArrayBuffer（协议层 ping 等）忽略
-				if (typeof res.data === 'string') handleEnvelope(res.data as string)
+				if (typeof res.data === 'string') {
+					const raw = res.data as string
+					handleEnvelope(raw, task, true)
+					let ready: ApiBody | null = null
+					try { ready = JSON.parse(raw) as ApiBody } catch (_) { }
+					if (ready != null && ready.type === 'ready' && rtcAttemptSocket === task && rtcSession == null) {
+						const peerId = fieldString(ready, 'peerId')
+						const rtcReady = ready.rtc as ApiBody | null
+						iceConfigPromise.then((ice: IceConfiguration | null): void => {
+							if (socket !== task || rtcAttemptSocket !== task || rtcSession != null || ice == null || peerId.length === 0 || rtcReady == null || rtcReady.enabled !== true) return
+							const config = rtcReady.ice != null ? parseIceConfiguration(rtcReady.ice) : ice
+						if (config != null) createRtcAfterReady(task, peerId, config)
+						})
+					}
+				}
 			})
 			task.onError((_err): void => {
 				fail(t('link.connectFailed'))
@@ -888,10 +1344,13 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 				const wasSocket = socket === task
 				// 已被取代的 socket 关闭：只清它自己的在途帧，不碰新连接的状态
 				if (!wasSocket) {
+					closeRtcSession(task)
 					rejectAllPending(t('link.disconnected'), task)
 					return
 				}
 				stopHeartbeat()
+				closeRtcSession(task)
+				rtcAttemptSocket = null
 				socket = null
 				linkedDeviceId = ''
 				linkState.value = 'disconnected'
@@ -1004,7 +1463,9 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 		return new Promise<ApiBody>((resolve, reject) => {
 			const timer: number = setTimeout((): void => {
 				const stale: PendingEntry | undefined = pending.get(reqId)
+				if (stale == null) return
 				pending.delete(reqId)
+				clearTimeout(stale.timer)
 				// 【超时必须裁决链路，但不能误杀】帧已写进 socket 却 36s 没有回包，
 				// 这条 socket 可能已死（半开 / 后台被系统掐断）—— 不裁决的话调用方的
 				// 每一次重试都还是发往同一条死 socket，用户看到的就是「运行中信息不再
@@ -1017,32 +1478,47 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 				//  1) 这条连接上还飞着别的请求 ⇒ 链路是通的，只 reject 这一个，绝不拆链；
 				//  2) 否则主动探活（ping + 窗口）：有入站=链路活着，只 reject 这一个；
 				//     零入站=链路真死，拆链自愈。
-				if (stale != null && stale.owner != null && stale.owner === socket) {
-					const owner: UniSocketTask = stale.owner
-					if (!hasOtherInflight(owner)) probeLinkThenJudge(t('link.disconnected'))
+				if (stale.owner != null && stale.owner.socket === socket) {
+					const owner: UniSocketTask = stale.owner.socket
+					if (stale.owner.kind === 'rtc') closeRtcSession(owner)
+					else if (!hasOtherInflight(owner)) probeLinkThenJudge(t('link.disconnected'))
 				}
 				reject(new Error(t('link.requestTimeout')))
 			}, REQUEST_TIMEOUT_MS)
-			const entry: PendingEntry = { resolve: resolve, reject: reject, timer: timer, owner: task }
+			const entry: PendingEntry = { resolve: resolve, reject: reject, timer: timer, owner: { kind: 'ws', socket: task } }
 			pending.set(reqId, entry)
 			const text: string = JSON.stringify(envelope)
-
+			const rtc = rtcSession
+			if (rtc != null && rtc.socket === task && rtc.dataChannelOpen && !rtc.closed && rtc.handle.length > 0 && text.length <= RTC_DIRECT_MAX_CHARS) {
+				const owner: RtcTransportOwner = { kind: 'rtc', socket: task, session: rtc, dispatching: true }
+				entry.owner = owner
+				let sent: boolean = false
+				try { sent = nativeRtcSend(rtc.handle, text) } catch (_) { sent = false }
+				owner.dispatching = false
+				if (sent) return
+				// 插件明确返回 false 才能安全降级：保持相同 envelope、reqId 和 pending entry。
+				if (pending.get(reqId) !== entry) return
+				entry.owner = { kind: 'ws', socket: task }
+				rtcFailure(rtc)
+			}
 			try {
 				task.send({
 					data: text,
 					fail: (): void => {
 						const current = pending.get(reqId)
-						if (current == null) return
+						if (current == null || current.owner == null || current.owner.kind !== 'ws') return
 						pending.delete(reqId)
 						clearTimeout(current.timer)
-						// 帧未写入 socket：对端不可能受理，标记「未投递」可安全重发
-						reject(linkFailure(t('link.disconnected'), true))
+						// 只有 WSS 明确写失败才表示未投递；GET/写请求沿用旧重试纪律。
+						reject(linkFailure(t('link.disconnected'), true, 'ws'))
 					}
 				})
 			} catch (_) {
+				const current = pending.get(reqId)
+				if (current == null) return
 				pending.delete(reqId)
 				clearTimeout(timer)
-				reject(linkFailure(t('link.disconnected'), true))
+				reject(linkFailure(t('link.disconnected'), true, 'ws'))
 			}
 		})
 	}

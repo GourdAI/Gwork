@@ -430,7 +430,10 @@
         init: init,
         getMode: function () { return currentMode; },
         // 程序化切换（含持久化 + toast；不弹风险确认——确认仅拦截用户从 UI 切到 full）
-        setMode: function (mode) { applyMode(mode); },
+        // opts 透传：定时任务『按任务设置套用』要 { force: true, silent: true } ——
+        // force 保证本会话的档位缓存一定落上（否则 applyServerMode 会用会话存档值覆盖回来），
+        // silent 避免进执行会话时莫名弹一条「已切换到…」。
+        setMode: function (mode, opts) { applyMode(mode, opts); },
         currentSessionId: currentSessionId,
         modeForSession: modeForSession,
         applyServerMode: applyServerMode,

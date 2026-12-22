@@ -20,6 +20,7 @@ import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
 import { WorkerSettingsSection } from '../integrations/worker-settings-section'
+import { P2PSettingsSection } from './p2p-settings-section'
 import { LogSettingsSection } from '../maintenance/log-settings-section'
 import { PerformanceSection } from '../maintenance/performance-section'
 import { UpdateCheckerSection } from '../maintenance/update-checker-section'
@@ -79,6 +80,21 @@ const OPERATIONS_SECTIONS = [
           SMTPStartTLSEnabled: settings.SMTPStartTLSEnabled,
           SMTPInsecureSkipVerify: settings.SMTPInsecureSkipVerify,
           SMTPForceAuthLogin: settings.SMTPForceAuthLogin,
+        }}
+      />
+    ),
+  },
+  {
+    id: 'p2p',
+    titleKey: '移动端 P2P / ICE',
+    build: (settings: OperationsSettings) => (
+      <P2PSettingsSection
+        defaultValues={{
+          GworkP2PEnabled: settings.GworkP2PEnabled ?? (settings.GworkP2PEnabledEnv ?? '').trim().toLowerCase() !== 'false',
+          GworkSTUNURLs: settings.GworkSTUNURLs ?? settings.GworkSTUNURLsEnv ?? 'stun:stun.l.google.com:19302',
+          GworkTURNURLs: settings.GworkTURNURLs ?? '',
+          GworkTURNSharedSecret: '',
+          GworkTURNTTLSeconds: String(settings.GworkTURNTTLSeconds ?? '3600'),
         }}
       />
     ),

@@ -1,0 +1,26 @@
+/**
+ * Android WebRTC bridge：UTS 只负责把统一接口转发给 Kotlin 会话层。
+ * WebRTC 对象、主线程串行化与回调代次保护均由 GworkRtcSession 管理。
+ */
+import Context from 'android.content.Context'
+
+/** 建立纯 DataChannel offerer 会话，返回 UUID；offer/candidate 通过 JSON 事件异步回调。 */
+export function rtcCreate(optionsJson: string, onEvent: (eventJson: string) => void): string {
+	const context = UTSAndroid.getAppContext()
+	return GworkRtcSession.rtcCreate(context as Context | null, optionsJson, onEvent)
+}
+
+/** 输入远端 answer 或 ICE candidate JSON。 */
+export function rtcSignal(handle: string, signalJson: string): void {
+	GworkRtcSession.rtcSignal(handle, signalJson)
+}
+
+/** 仅 DataChannel 为 OPEN 且 WebRTC 接受本次 send 时返回 true。 */
+export function rtcSend(handle: string, text: string): boolean {
+	return GworkRtcSession.rtcSend(handle, text)
+}
+
+/** 静默关闭会话，并使所有已排队的回调失效。 */
+export function rtcClose(handle: string): void {
+	GworkRtcSession.rtcClose(handle)
+}

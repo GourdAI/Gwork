@@ -101,7 +101,8 @@
     "backend_start_failed": "バックエンドの起動に失敗しました",
     "waiting_for_feishu_message": "飛書メッセージの確認を待機中…",
     "waiting_for_dingtalk_message": "釘釘メッセージの確認を待機中…",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "サブエージェント /{0} が見つかりません。通常のメッセージとして送信しました。"
   },
   "history": {
     "new_chat": "新しいチャット",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "デフォルト",
         "desc": "モデルのデフォルト動作を使用"
+      },
+      "none": {
+        "label": "オフ",
+        "desc": "思考モードを無効にする"
+      },
+      "on": {
+        "label": "オン",
+        "desc": "思考モードを有効にする"
       },
       "minimal": {
         "label": "最小",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "実行履歴",
-      "view": "実行履歴",
-      "close": "閉じる",
       "empty": "実行履歴はありません",
       "load_failed": "実行履歴の読み込みに失敗しました",
-      "detail_failed": "この実行の詳細を読み込めませんでした",
-      "open": "この実行を表示",
       "just_now": "たった今",
       "running_hint": "タスクを実行中です。完了すると自動で更新されます。",
       "status_completed": "完了",
@@ -1331,12 +1336,7 @@
       "iteration": "第 {0} 回実行",
       "duration": "所要時間 {0}",
       "goal_achieved": "目標達成",
-      "prompt": "タスク指示",
-      "result": "実行結果",
-      "no_result": "この実行では結果が出力されませんでした",
-      "steps": "ツール呼び出し（{0}）",
-      "steps_empty": "この実行ではツール呼び出しはありません",
-      "open_chat": "会話で開く"
+      "no_result": "この実行では結果が出力されませんでした"
     },
     "title": "定期実行タスク",
     "desc": "定期実行タスクを作成し、AI にスケジュールどおり自動実行させます。",

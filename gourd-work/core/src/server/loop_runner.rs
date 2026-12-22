@@ -90,6 +90,59 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         }
     };
 
+    /* 【2026-12-18 修复 · 用户报障「定时任务怎么在对话里面，我都选了工作空间」】
+       任务在表单里选的工作空间（`task.workspace`）此前**只写不读**：loop_api.rs 把它
+       存进 LoopTask，但 loop_runner 里没有任何消费点。于是执行会话（`work-xxxxxxxx`）
+       永远不调用 `SessionRoots::bind`：
+         · `store_for` 落到全局区 → 会话文件写在 `~/.gwork/sessions/` 而不是所选项目的
+           `.gwork/sessions/`；
+         · `/web/chat/sessions` 的全局视图按 `bound_root(id).is_none()` 过滤、给
+           `projectRoot` 回空 → 前端 `buildSidebar` 把它归进「对话」（无项目会话）而不是
+           「工作空间」分组；
+         · 下面 `resolve_run_workspace` 拿不到绑定，工具实际跑在内核默认工作区而非用户
+           选的项目里。
+
+       ⚠ 【code review P0 · 必须先判归属再绑】
+       `SessionRoots::bind` 只保证「已绑过不覆盖」，**不保证「会话还没有任何落盘内容」**。
+       而 `runtime_session_id` 是任务**首次执行时**生成并持久化的 —— 本修复上线前跑过的
+       老任务，会话早已在**全局区**写过 messages/stream。此时若无条件 bind：
+         · `store_for` 从此指向新根 → 新帧写进项目目录，旧历史留在全局目录；
+         · `store.to_chat_messages` 读的是新根下的空 store → 上下文凭空丢一截；
+         · 更糟：`chat_sessions` 全局视图按 `bound_root(id).is_none()` 把它过滤掉，项目
+           视图又只列项目目录 → **该会话在两个视图里都不出现，侧栏里彻底消失**。
+       这正是 server/mod.rs `bind_session_cwd` 注释里记录的那个错位态（实测曾有 11 个会话
+       处于该态），不能换个入口再犯一次。
+       故这里复用**同一道守卫** `session_has_owner`（已绑定 **或** 任一已知位置有内容
+       都算已有归属）：已有归属 → 保持原样不绑；真正首次落盘 → 才绑。 */
+    if let Some(ws) = task.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+        // 必须是**已存在的绝对目录**才绑：与 bind_session_cwd 同一口径。绑到一个不存在的
+        // 路径会让 `store_for` 返回一个空目录的 store，本次执行的历史/上下文全部写进
+        // 一个永远读不回来的地方。
+        let path = std::path::Path::new(ws);
+        if !(path.is_absolute() && path.is_dir()) {
+            tracing::warn!(
+                task_id = %task_id,
+                workspace = %ws,
+                "loop task workspace is not an existing absolute directory; running in the kernel default workspace"
+            );
+        } else if super::session_has_owner(&state, &session_id) {
+            // 已有归属：不得改绑。绑定指向别处时如实记一条（用户能据此判断「这个老任务
+            // 的执行会话仍在原处」，而不是以为没生效）。
+            let bound = state.session_roots.bound_root(&session_id);
+            if bound.as_deref() != Some(ws) {
+                tracing::warn!(
+                    task_id = %task_id,
+                    session_id = %session_id,
+                    existing = ?bound,
+                    requested = %ws,
+                    "loop session already has an owner; keeping the existing binding instead of rebinding"
+                );
+            }
+        } else {
+            state.session_roots.bind(&session_id, ws);
+        }
+    }
+
     // Resolve model
     let settings = state.settings.read().await.clone();
     let model = task
@@ -143,9 +196,9 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     /* 【codereview 2026-12-17 · P1】附件前缀的挂法必须由**同一次解析结果**决定。
        旧实现用 `DirectSubagent::split()`（只看形态）决定「不前置，交给 with_prefix 挂」，
        而真正挂前缀的是 `parse()`（还要查花名册、要求 enabled）。指令以未注册/已停用的
-       `@name` 开头时（人名、邮箱、任意 @ 文本），`split` 为真而 `parse` 返回 None ——
+       `/name` 开头时（普通词、路径、任意斜杠文本），`split` 为真而 `parse` 返回 None ——
        前缀两头都没挂上，附件**整段静默消失**，只有运行时才暴露。
-       统一成：解析一次，`Some` → 前缀交给 `with_prefix`（保住行首 @agent）；
+       统一成：解析一次，`Some` → 前缀交给 `with_prefix`（保住行首 /agent）；
        `None` → 前缀直接前置到 prompt。
        `run_workspace` 在这里**一次算好**（后面 ReActConfig 直接拿走，不再重复解析），
        因此解析必须发生在它被 config 拿走之前 —— 下面的形状锁测试钉的就是这一点。 */
@@ -155,6 +208,20 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     );
     let direct_subagent = crate::react::DirectSubagent::parse(&prompt, &run_workspace)
         .map(|request| request.with_prefix(&attach_prefix));
+    /* 行首 /name 形态成立但解析不到（未注册 / 已停用）：这条指令会原样当普通提示词跑，
+       与交互路径 `chat_input` 的 `unresolvedAgent` 同型。定时任务没有响应体可回，唯一
+       可观测的落点就是这条日志 —— 否则「指令里明明写了 @x，实际一次都没委派」在服务端
+       侧完全没有痕迹。 */
+    if direct_subagent.is_none() {
+        if let Some(name) = crate::react::DirectSubagent::unroutable_mention(&prompt, &run_workspace) {
+            tracing::warn!(
+                task_id = %task_id,
+                session_id = %session_id,
+                agent = %name,
+                "loop prompt starts with a /agent that cannot be resolved in the run workspace; running it as an ordinary prompt"
+            );
+        }
+    }
     let prompt = if direct_subagent.is_some() || attach_prefix.is_empty() {
         prompt
     } else {
@@ -175,7 +242,18 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     // cursor-scoped replay (`session/mod.rs` drops a frame whose seq is `None` in
     // both `After` and `Rounds{before_seq}` modes). A loop prompt bubble would then
     // survive a page refresh but disappear on "load earlier" and on reconnect.
-    let user_frame = super::stamp_seq(&seq_counter, Frame::user_input(&session_id, &prompt, "loop"));
+    let user_frame = super::stamp_seq(
+        &seq_counter,
+        // root 随帧下发：桌面端 app-streaming.js 用它把这条执行记录登记到任务所属工作空间
+        // 的侧栏分组（见 Frame::user_input_in）。绑定在上面的 `session_roots.bind` 里
+        // 已建立，这里读回的是同一份权威值，不重复解析 task.workspace。
+        Frame::user_input_in(
+            &session_id,
+            &prompt,
+            "loop",
+            state.session_roots.bound_root(&session_id).as_deref(),
+        ),
+    );
     super::persist_frame(&state, &session_id, &user_frame).await;
     super::broadcast_frame(&state, &session_id, user_frame).await;
 
@@ -339,10 +417,10 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     // shared ChangeLedger the same root — otherwise the ledger keeps the
     // interactive run's registration and records before/after in a tree the
     // loop tools never wrote to, producing empty change cards.
-    // `run_workspace` 已在上方解析 @agent 时算好，这里只登记给 ChangeLedger。
+    // `run_workspace` 已在上方解析 /agent 时算好，这里只登记给 ChangeLedger。
     state.change_ledger.register_run_root(&session_id, &run_workspace);
-    /* 定时任务的指令区与聊天输入框共用同一个 `/` 补全：选中子代理会把 "@name " 写到
-       指令行首。这条路径原先只调 `agent.run(...)`，于是行首的 @name 被当成普通提示词
+    /* 定时任务的指令区与聊天输入框共用同一个 `/` 补全：选中子代理会把 "/name " 写到
+       指令行首。这条路径原先只调 `agent.run(...)`，于是行首的 /name 被当成普通提示词
        整串发给主代理 —— 界面上明明选了子代理，实际一次都没委派（与交互路径
        `chat_input` 里 `DirectSubagent::parse` 缺失时的表现同型）。这里按交互路径同口径
        解析：只认【行首】、已注册、已启用的代理，其余一律当文本（prose / 邮箱 / `/skill`）。
@@ -456,6 +534,12 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         });
         if let Some(reasoning) = result.final_reasoning.as_deref().filter(|r| !r.is_empty()) {
             metadata["reasoningContent"] = serde_json::json!(reasoning);
+        }
+        // 【2026-12 DeepSeek】与交互式路径同一口径：内核代写的提示行必须打标，
+        // 否则下一轮重放时它是一条必然缺 `reasoning_content` 的 assistant 消息
+        // （带 tools 时官方 400 / 中转补空格占位 → 该轮零 CoT）。
+        if super::assistant_row_is_engine_generated(&result) {
+            metadata["engineGenerated"] = serde_json::json!(true);
         }
         let _ = store.append_message(
             &session_id,
@@ -662,10 +746,10 @@ mod carry_over_tests {
         assert!(truncated.contains("上一次执行"), "空 runId 要有兜底文案");
     }
 
-    /// 定时任务指令行首的 `@agent` 必须真的走直调委派，而不是被当成普通提示词。
+    /// 定时任务指令行首的 `/agent` 必须真的走直调委派，而不是被当成普通提示词。
     ///
-    /// WHY: 指令区与聊天输入框共用同一个 `/` 补全，选中子代理会把 `@name ` 写到行首。
-    /// 这条路径原先只调 `agent.run(...)`（永远传 `None`），于是行首的 @name 整串进了
+    /// WHY: 指令区与聊天输入框共用同一个 `/` 补全，选中子代理会把 `/name ` 写到行首。
+    /// 这条路径原先只调 `agent.run(...)`（永远传 `None`），于是行首的 /name 整串进了
     /// 主代理的提示词 —— 界面上明明选了子代理，实际一次都没委派。`execute_loop_task`
     /// 需要完整 `AppState`，行为无法在单测里跑起来，所以这里钉源码接线：解析在
     /// `run_workspace` 被 config 拿走之前，且最终调用的是 `run_with_direct_subagent`。
@@ -686,7 +770,7 @@ mod carry_over_tests {
 
         assert!(
             body.contains(&parse_call),
-            "loop must parse a leading @agent from the task prompt before the workspace moves into config"
+            "loop must parse a leading /agent from the task prompt before the workspace moves into config"
         );
         assert!(
             body.contains(&run_call),

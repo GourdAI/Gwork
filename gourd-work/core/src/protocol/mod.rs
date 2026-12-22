@@ -938,11 +938,25 @@ impl Frame {
     }
 
     /// User input pushed by automation (Loop tasks) — renders the user-side bubble.
+    ///
+    /// 【2026-12-18】新增 `root` extra：定时任务执行会话归属的工作空间根。桌面端
+    /// `app-streaming.js` 靠它在**运行期**就把这条记录登记到正确的侧栏分组（项目 vs
+    /// 全局），不必等刷新后由 `/web/chat/sessions?root=` 重新归类。`None` / 空串 =
+    /// 未绑定工作空间（老任务、绑定失败），前端退化为普通登记，不静默错分。
     pub fn user_input(session: &str, text: &str, source: &str) -> Self {
         Self::new("user_input")
             .session(session)
             .text(text)
             .tool(source)
+    }
+
+    /// 同 [`user_input`]，额外携带会话归属工作空间根（定时任务执行用）。
+    pub fn user_input_in(session: &str, text: &str, source: &str, root: Option<&str>) -> Self {
+        let frame = Self::user_input(session, text, source);
+        match root.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(r) => frame.extra("root", serde_json::json!(r)),
+            None => frame,
+        }
     }
 
     /// Interjections injected into the **live** run at a reasoning step boundary.
@@ -1549,5 +1563,48 @@ mod tests {
         let ok_twice: serde_json::Value = serde_json::from_str(&ok_rewritten).unwrap();
         assert!(ok_once.get("failed").is_none());
         assert!(ok_twice.get("failed").is_none(), "成功帧往返后不得凭空出现 failed 字段");
+    }
+
+    /// 【2026-12-18 回归锁 · 用户报障「定时任务怎么在对话里面，我都选了工作空间」】
+    ///
+    /// 定时任务执行帧必须**携带会话归属工作空间根**（顶层 `root`；`extra` 经
+    /// `#[serde(flatten)]` 扁平到顶层），桌面端 `app-streaming.js` 靠 `chunk.root`
+    /// 在运行期就把执行记录登记到正确的侧栏分组；没有它前端只能落「对话」区。
+    ///
+    /// 同时锁死两个易错点：
+    ///   · `toolName` 必须是**小写** `loop` —— 前端旧实现比的是大写 `'Loop'`，恒不命中，
+    ///     于是每条执行记录都走普通登记分支（抢焦点 + 错分到「对话」）。
+    ///   · 未绑定工作空间时**不得**写出 `root` 键（老任务 / 绑定失败必须退化为普通登记，
+    ///     而不是写一个空串让前端以为「有归属但找不到项目」）。
+    #[test]
+    fn loop_user_input_frame_carries_workspace_root() {
+        let bound: serde_json::Value = serde_json::from_str(
+            &Frame::user_input_in("work-ab12", "跑一次巡检", "loop", Some("D:/proj/gwork")).to_json(),
+        )
+        .unwrap();
+        assert_eq!(bound["type"], "user_input");
+        assert_eq!(bound["sessionId"], "work-ab12");
+        assert_eq!(bound["text"], "跑一次巡检");
+        assert_eq!(bound["toolName"], "loop", "toolName 必须是小写 loop（前端按它识别定时任务帧）");
+        assert_eq!(bound["root"], "D:/proj/gwork", "root 必须扁平在顶层，前端读 chunk.root");
+        assert!(bound.get("extra").is_none(), "root 不得下沉成 extra 子对象");
+
+        // 未绑定 / 空串 / 纯空白：一律不写 root 键，而不是写一个空串。
+        for root in [None, Some(""), Some("   ")] {
+            let v: serde_json::Value =
+                serde_json::from_str(&Frame::user_input_in("work-cd34", "t", "loop", root).to_json())
+                    .unwrap();
+            assert!(
+                v.get("root").is_none(),
+                "root={root:?} 时不得写出 root 键（前端应退化为普通登记）"
+            );
+        }
+
+        // 与无 root 的既有构造函数必须逐字同形（老调用方不受影响）。
+        let legacy: serde_json::Value =
+            serde_json::from_str(&Frame::user_input("work-1", "t", "loop").to_json()).unwrap();
+        let new: serde_json::Value =
+            serde_json::from_str(&Frame::user_input_in("work-1", "t", "loop", None).to_json()).unwrap();
+        assert_eq!(legacy, new, "user_input_in(None) 必须与 user_input 完全同形");
     }
 }

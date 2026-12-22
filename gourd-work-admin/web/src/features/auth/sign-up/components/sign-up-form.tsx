@@ -184,7 +184,7 @@ export function SignUpForm({
     setIsLoading(true)
     try {
       // 滑块模式：先弹出人机校验，拿到一次性 ticket 再提交
-      const res = await runWithCaptcha((captchaTicket) =>
+      const res = await runWithCaptcha('register', (captchaTicket) =>
         register({
           username: data.username,
           password: data.password,
@@ -214,7 +214,7 @@ export function SignUpForm({
 
   async function handleSendVerificationCode() {
     // 滑块模式：先弹出人机校验，拿到一次性 ticket 再发码
-    const sent = await runWithCaptcha((captchaTicket) =>
+    const sent = await runWithCaptcha('email', (captchaTicket) =>
       sendCode(emailValue || '', captchaTicket || undefined)
     )
     if (sent) {

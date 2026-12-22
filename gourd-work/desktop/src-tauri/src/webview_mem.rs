@@ -106,7 +106,10 @@ mod tests {
     #[test]
     fn module_declared_and_wired_both_directions() {
         let lib = code_only(&src("lib.rs"));
-        assert!(lib.contains("mod webview_mem;"), "lib.rs 必须声明 mod webview_mem;");
+        assert!(
+            lib.contains("mod webview_mem;"),
+            "lib.rs 必须声明 mod webview_mem;"
+        );
         assert!(
             lib.contains("webview_mem::on_hidden"),
             "藏窗口路径（CloseRequested→hide）必须调 on_hidden 降内存"

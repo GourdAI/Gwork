@@ -274,6 +274,15 @@ declare module '@/uni_modules/gwork-notify' {
 	export function showNotify(options: NotifyShowOptions): void
 }
 
+
+/** Public bridge for the separately implemented native gwork-rtc UTS module. */
+declare module '@/uni_modules/gwork-rtc' {
+	export function rtcCreate(optionsJson: string, onEvent: (eventJson: string) => void): string
+	export function rtcSignal(handle: string, signalJson: string): void
+	export function rtcSend(handle: string, text: string): boolean
+	export function rtcClose(handle: string): void
+}
+
 declare interface UniImageLoadEventDetail {
 	width: number
 	height: number

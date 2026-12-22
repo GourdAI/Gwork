@@ -416,7 +416,14 @@ pub async fn serve_with_static(
         }));
         let st = state.clone();
         tokio::spawn(async move {
-            settings_api::sync_official_models(&st).await;
+            // 【2026-12-18 用户报障：重启/重装后官方模型接口类型被切回 chat】
+            // 这里是**启动对齐**，不是登录/登出事件：此刻壳的 `auth::install` 还在
+            // 异步读 keyring + 刷 token，`official::is_ready()` 几乎必然是 false。
+            // 走 `sync_official_models`（权威模式）会把「快照为空」当成「已登出」，
+            // 当场摘掉 settings.models 里的全部官方条目——用户设过的接口协议与启停
+            // 随条目一起消失，壳 prime 成功后重新物化只能按缺省 openai/启用重建。
+            // 故启动对齐改用 Startup 模式：快照未就绪时一个字节都不动。
+            settings_api::sync_official_models_startup(&st).await;
         });
     }
 
@@ -1421,9 +1428,20 @@ async fn chat_sessions_delete(
 
     // Stop any in-flight run first: a live task keeps appending frames and would
     // recreate the directory after deletion (Java interrupts for the same reason).
-    if let Some(t) = unregister_running(&state, &session_id).await {
+    if let Ok(Some(t)) = unregister_running(&state, &session_id, RunMatch::Any).await {
         t.cancel.cancel();
     }
+    // Background work started by this session must die with it. `discard` was
+    // written for exactly this path but never wired in, so every deleted session
+    // left its background sub-agents running with no owner to report to — they
+    // kept calling the model (burning quota) and their registry entries, notices
+    // and kill tokens leaked forever. It cancels the per-task tokens before
+    // dropping the bookkeeping, and leaves a tombstone so a tool call that was
+    // already in flight cannot start new work for the deleted conversation.
+    crate::react::bg_gate::discard(&session_id).await;
+    // The registry is keyed by token alone, so a task of this session may have
+    // left a full sub-agent answer behind. Nothing can collect it any more.
+    crate::tools::agent::drop_results_of(&session_id).await;
     // Remove from memory AND disk: a suspension persisted before a restart must
     // not survive the session it belonged to.
     drop_suspension(&state, &session_id).await;
@@ -1506,6 +1524,93 @@ async fn chat_sessions_rename(
     Json(serde_json::json!({"code": 200}))
 }
 
+/// 解析命中的是哪一档（见 [`resolve_session_model`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelTier {
+    /// 请求里带的 `model`（客户端此刻展示给用户的那个）
+    Request,
+    /// 本进程内最后一次成功的 `models/select`（`AppState::session_models`）
+    Live,
+    /// `context.json` 里落盘的会话已选模型
+    Context,
+    /// 挂起快照里记的「挂起那一刻在跑的模型」——只在上面三档全空时兜底
+    Suspended,
+    /// 全局默认兜底
+    Default,
+}
+
+/// 命中的档位是否应当**落库**（写回内存覆盖表 + `context.json`）。
+///
+/// 只有 [`ModelTier::Live`] / [`ModelTier::Context`] 是「这个会话自己的选择」，
+/// 写回只是把同一份选择补到另外一档（picker 的下一读与不带 `model` 的旧客户端
+/// 因此不会漂回旧值）。其余三档**一律不写**：
+///
+///   · `Default` —— 一路落空才用 `defaultModel` 的会话并没有自己的选择，钉死它会让
+///     用户之后改默认模型对这个会话永久失效；
+///   · `Suspended` —— 同理，它只是「挂起那一刻的默认值」，不是用户的选择；
+///   · `Request` —— **这是客户端单方面声称的「我此刻显示的是这个」**，内核无从校验
+///     它是不是这个会话的最新选择：另一台设备刚把会话改成 B，本端缓存还停在 A，
+///     带着 A 发一条消息就会把内核的会话选择**持久回滚**成 A（另一端的 picker 下一读
+///     也跟着变回 A）。请求字段只对**这一轮**生效，持久对齐交给 `models/select`
+///     本身（移动端失败补发、桌面端失败重试）去收敛。
+fn tier_persists(tier: ModelTier) -> bool {
+    matches!(tier, ModelTier::Live | ModelTier::Context)
+}
+
+/// 一个会话「已选模型」的**唯一**解析链：`/web/chat/models` 的回显与
+/// `run_react_session` 的执行都必须走这里。
+///
+/// 【2026-12-21 报障「选了三方 minimax，官方 minimax 却有调用记录」】
+/// 这两条链路此前是**两份实现**，而且都会**静默跳档**：
+///   · picker 回显：live → context.json → default；
+///   · 一轮 run：live → 请求字段 → default（**少了 context 这一档**）。
+/// 于是「界面显示三方」与「这一轮跑谁」可以指向两个不同模型：
+///   · 内核重启后 `session_models`（纯内存）为空，picker 仍能从 context.json
+///     读回三方并照常显示，而 run 链没有 context 档 —— 直接掉到 `defaultModel`；
+///   · `session_models` 里存着一个已删除/已停用/官方凭据未就绪的名字时，旧写法
+///     `...and_then(|name| settings.get_model(&name))` 把**整条链**塌成 None
+///     （`.or_else` 挂在 `get_model` 的结果上，而不是挂在候选名上），后面的候选
+///     一个都不再看，同样落到 `defaultModel`。
+///
+/// 故此处把「候选标识」与「能否解析成可跑模型」分开：**逐档校验、逐档回落**，
+/// 任一档解析不出就换下一档，只有全部落空才用全局默认。`get_model` 自带
+/// key/name 双口径与 `is_runnable` 判据，因此「前端看得见的」必然解析得到。
+///
+/// 顺序：请求字段 → live → context → 挂起快照 → default。请求字段在最前，因为它就是
+/// 客户端此刻显示的选择：select 请求丢包/晚到时（界面已乐观改好、内核还停在旧档）这是
+/// 唯一能立刻对齐的信号，也与 Java 内核「输入帧里的 modelName 即本轮模型」同义。
+///
+/// 挂起快照**必须排在 context 之后**（[`ModelTier::Suspended`]）：它记的是「挂起那一刻
+/// 在跑的模型」，而挂起期间用户完全可能换过模型（`models/select` 成功 → live/context 都
+/// 已是新值）。若把它当请求字段传进来，它会以第一档的身份把用户刚点的选择**顶掉**，
+/// 而且旧链里 live 在前本来就不会 —— 那是这轮修复引入的回退。
+fn resolve_session_model<'a>(
+    settings: &'a Settings,
+    live: Option<&str>,
+    ctx_model: Option<&str>,
+    requested: &str,
+    suspended: Option<&str>,
+) -> Option<(String, &'a crate::config::ModelConfig, ModelTier)> {
+    let tiers = [
+        (requested, ModelTier::Request),
+        (live.unwrap_or(""), ModelTier::Live),
+        (ctx_model.unwrap_or(""), ModelTier::Context),
+        (suspended.unwrap_or(""), ModelTier::Suspended),
+    ];
+    for (candidate, tier) in tiers {
+        let name = candidate.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(m) = settings.get_model(name) {
+            return Some((name.to_string(), m, tier));
+        }
+    }
+    settings
+        .default_model_config()
+        .map(|m| (m.name_or_model(), m, ModelTier::Default))
+}
+
 async fn chat_models(State(state): State<Arc<AppState>>, Query(q): Query<SessionIdQuery>) -> Json<serde_json::Value> {
     let settings = state.settings.read().await;
     // Wire shape must match the Java kernel exactly: the frontend validates
@@ -1514,7 +1619,7 @@ async fn chat_models(State(state): State<Arc<AppState>>, Query(q): Query<Session
     let list: Vec<serde_json::Value> = settings
         .models
         .values()
-        .filter(|m| m.enabled && m.visibled)
+        .filter(|m| settings_api::model_selectable(m))
         .map(|m| {
             serde_json::json!({
                 "model": m.model,
@@ -1535,18 +1640,19 @@ async fn chat_models(State(state): State<Arc<AppState>>, Query(q): Query<Session
         store_for(&state, &q.session_id).read_context(&q.session_id)
     };
 
-    // Resolve selected model: live session override > persisted context > default
+    // Resolve selected model: 与 run 路径**同一条链**（`resolve_session_model`）。
+    // 只回显「真能跑起来」的那一档：悬空的旧名字（模型已删/已停用/官方未登录）
+    // 不再被当成「已选」显示出去 —— 那正是一个「显示三方、跑的是别的」的来源。
     let selected = if q.session_id.is_empty() {
         settings.default_model.clone()
     } else {
-        let sm = state.session_models.lock().await;
-        match sm.get(&q.session_id).cloned() {
-            Some(name) => name,
-            None => ctx
-                .model
-                .clone()
-                .unwrap_or_else(|| settings.default_model.clone()),
-        }
+        let live = {
+            let sm = state.session_models.lock().await;
+            sm.get(&q.session_id).cloned()
+        };
+        resolve_session_model(&settings, live.as_deref(), ctx.model.as_deref(), "", None)
+            .map(|(name, _, _)| name)
+            .unwrap_or_else(|| settings.default_model.clone())
     };
 
     // Access mode: same precedence as the run path (`resolve_access_mode`), so
@@ -1611,7 +1717,10 @@ async fn chat_models_select(
     };
     let exists = {
         let settings = state.settings.read().await;
-        settings.models.contains_key(&model)
+        // 【2026-12-18】按 map key **或** `name` 字段判存在（config::Settings::has_model）。
+        // 前端下拉拿到的标识是 `name` 字段（见 chat_models），key/name 不一致时
+        // `contains_key` 会把用户点选的模型拒成 404 —— 与 get_model 的兜底同口径。
+        settings.has_model(&model)
     };
     if !exists {
         return Json(serde_json::json!({"code": 404, "description": "Model not found"}));
@@ -2343,13 +2452,22 @@ async fn chat_input(
         return handle_slash_command(&state, &store, &session_id, &cmd, &fields).await;
     }
 
-    // Only a fresh composer submission may route @agent. Parse before attachment
+    // Only a fresh composer submission may route /agent. Parse before attachment
     // prefixes change the first token; never infer a selection from stored history.
     let route_workspace = resolve_run_workspace(
         state.session_roots.bound_root(&session_id).as_deref(),
         &state.workspace,
     );
     let direct_subagent = DirectSubagent::parse(&fields.input, &route_workspace);
+    /* 形态成立但没解析成功 = 用户选/写了一个路由不到的子代理。此时这条消息会**原样**
+       当普通提示词发给主代理（`/name` 还留在正文里），界面上看不出任何异常。名字随响应
+       回给客户端，由它提示「未找到子代理 /x，已按普通消息发送」——只提示不拦截：行首
+       `/word` 也可能是普通正文或路径，拦下来会把合法输入挡在门外。 */
+    let unresolved_agent = if direct_subagent.is_none() {
+        DirectSubagent::unroutable_mention(&fields.input, &route_workspace).map(str::to_string)
+    } else {
+        None
+    };
 
     // Normal input: persist user message and spawn run
     let now = chrono::Utc::now().timestamp_millis();
@@ -2543,7 +2661,11 @@ async fn chat_input(
     });
     spawn_run(state, session_id.clone(), effective_input, fields.model, fields.access_mode, false, image_urls, direct_subagent).await;
 
-    Json(serde_json::json!({"code": 200, "data": {"sessionId": session_id}}))
+    let mut data = serde_json::json!({ "sessionId": session_id });
+    if let Some(name) = unresolved_agent {
+        data["unresolvedAgent"] = serde_json::json!(name);
+    }
+    Json(serde_json::json!({"code": 200, "data": data}))
 }
 
 /// Build the `user` frame for one accepted submission.
@@ -3232,6 +3354,11 @@ async fn register_running(
     cancel: CancellationToken,
     run_id: String,
 ) {
+    // A run starting for this id is a new conversation, not a survivor of a
+    // deleted one: lift the tombstone `chat_sessions_delete` left, so its
+    // background tasks may register again. Everything the deleted session had
+    // started was cancelled there, and this run's token is fresh.
+    crate::react::bg_gate::revive(session_id).await;
     state
         .running
         .lock()
@@ -3241,16 +3368,59 @@ async fn register_running(
     broadcast_session_list_changed(state, SessionListReason::Running, session_id).await;
 }
 
+/// Which handle [`unregister_running`] may remove from a session's slot.
+enum RunMatch<'a> {
+    /// Remove the handle only if it belongs to this run. A run that ends on its
+    /// own must not detach the handle a *newer* run already registered under the
+    /// same session id: the late finisher would silently make the new run
+    /// unstoppable (nothing left to cancel) while telling the UI the session is
+    /// idle.
+    Exact(&'a str),
+    /// Remove whatever is registered — session deletion, where the whole
+    /// conversation goes away.
+    Any,
+}
+
+/// The compare-and-remove itself, as a pure function over the running table so
+/// the race-critical part is unit-testable without standing up a server.
+///
+/// Must be called with the table locked: peeking, releasing the lock and then
+/// removing by session id alone is exactly the shape that let an interrupt
+/// cancel (or a late finisher detach) a run it had never looked at.
+fn take_running(
+    running: &mut HashMap<String, RunningTask>,
+    session_id: &str,
+    expect: RunMatch<'_>,
+) -> Result<Option<RunningTask>, String> {
+    match expect {
+        RunMatch::Any => Ok(running.remove(session_id)),
+        RunMatch::Exact(run_id) => match running.get(session_id) {
+            Some(t) if t.run_id == run_id => Ok(running.remove(session_id)),
+            Some(t) => Err(t.run_id.clone()),
+            None => Ok(None),
+        },
+    }
+}
+
 /// 运行结束的统一收口：从 running 表摘除并在确实摘除时广播一次列表变更。
 /// 四个 remove 点（早退无模型 / 正常 cleanup / interrupt / 删除会话）共用，
 /// 保证「accepted ⇒ running:true」与「结束 ⇒ running:false」对客户端同样可见。
-/// 返回是否确实摘除了一个在跑的任务（调用方据此决定是否 abort）。
-async fn unregister_running(state: &Arc<AppState>, session_id: &str) -> Option<RunningTask> {
-    let removed = state.running.lock().await.remove(session_id);
-    if removed.is_some() {
+///
+/// Returns `Err(authoritative_run_id)` when a handle exists but belongs to a
+/// different run; the caller reports it as `turn_changed`.
+async fn unregister_running(
+    state: &Arc<AppState>,
+    session_id: &str,
+    expect: RunMatch<'_>,
+) -> Result<Option<RunningTask>, String> {
+    let taken = {
+        let mut running = state.running.lock().await;
+        take_running(&mut running, session_id, expect)
+    };
+    if let Ok(Some(_)) = &taken {
         broadcast_session_list_changed(state, SessionListReason::Running, session_id).await;
     }
-    removed
+    taken
 }
 
 /// Mint a run id (one input → one run).
@@ -3321,8 +3491,15 @@ async fn spawn_resume_with_handle(
     handle: RunningTask,
 ) {
     let cancel = handle.cancel;
-    let model_name = sp.model_name.clone();
     let access_mode = sp.access_mode.clone();
+    // 【2026-12-21 code review P1 · 挂起快照不得顶掉用户此刻的选择】
+    // `sp.model_name` 是**挂起那一刻**在跑的模型，不是客户端此刻显示的选择。旧链里
+    // 它排在 live 之后，live 命中就不看它；新的统一链把请求字段放在第一档，若照旧把
+    // 快照塞进 `model_name`，挂起期间用户换过的模型（`models/select` 已成功 → live /
+    // context 都是新值）就会被这个陈旧快照**顶掉**：恢复轮跑旧模型，并且还会把旧模型
+    // 写回两档 —— 用户刚点的选择被静默回滚，picker 下一读也变回旧值。
+    // 故这里传空串，快照名经 `Some(sp)` 交给 `run_react_session` 走独立的 `Suspended` 档
+    // （排在 live / context 之后，只在前三档全空、例如内核重启后又从磁盘恢复了挂起点时兜底）。
     // A suspension is a *pause*, not a new task: the resumed run must keep the
     // same runId. Minting a fresh one (the old behaviour) split one user turn
     // into two manifests, so the UI — which renders one change card per runId
@@ -3375,7 +3552,7 @@ async fn spawn_resume_with_handle(
             state,
             session_id,
             String::new(), // no new user input
-            model_name,
+            String::new(), // no request-field model: the snapshot goes through the Suspended tier
             access_mode,
             hitl_approved,
             cancel,
@@ -3399,7 +3576,7 @@ async fn run_react_session(
     access_mode: String,
     hitl_approved: bool,
     cancel: CancellationToken,
-    _resume_point: Option<SuspensionPoint>,
+    resume_point: Option<SuspensionPoint>,
     resume_messages: Vec<ChatMessage>,
     image_urls: Vec<String>,
     run_id: String,
@@ -3435,22 +3612,26 @@ async fn run_react_session(
     );
     state.change_ledger.register_run_root(&session_id, &run_workspace);
 
-    // Resolve model: explicit > session override > default
-    let model = {
+    // 会话已选模型的解析：与 `/web/chat/models` 的回显**共用** `resolve_session_model`
+    // —— 逐档校验、逐档回落（见该函数）。context 在这里先读：它既是链上的一档，也是
+    // 下面 context_length 的来源；写回一律走字段级 `update_context`，不会覆盖用户
+    // 在 run 启动期间又改过的别的字段。
+    let mut session_ctx = store.read_context(&session_id);
+    let live_model = {
         let sm = state.session_models.lock().await;
         sm.get(&session_id).cloned()
-    }
-    .or_else(|| {
-        if !model_name.is_empty() {
-            Some(model_name.clone())
-        } else {
-            None
-        }
-    })
-    .and_then(|name| settings.get_model(&name).cloned())
-    .or_else(|| settings.default_model_config().cloned());
+    };
+    let resolved = resolve_session_model(
+        &settings,
+        live_model.as_deref(),
+        session_ctx.model.as_deref(),
+        &model_name,
+        // 仅恢复轮有快照：它是「挂起那一刻在跑的模型」，只在前三档全空时兜底，绝不能
+        // 顶掉用户此刻的选择（见 `spawn_resume_with_handle` 的说明）。
+        resume_point.as_ref().map(|sp| sp.model_name.as_str()),
+    );
 
-    let Some(model) = model else {
+    let Some((resolved_name, resolved_cfg, tier)) = resolved else {
         let frame = Frame::error(&session_id, "No model configured. Add a model in Settings.");
         broadcast_frame(&state, &session_id, frame).await;
         // This early return bypasses `ReActAgent::run`, so its single terminal
@@ -3459,18 +3640,45 @@ async fn run_react_session(
         // the error, exactly the "task ended unfinished" symptom.
         let done = Frame::done(&session_id).run(&run_id);
         broadcast_frame(&state, &session_id, done).await;
-        unregister_running(&state, &session_id).await;
+        // Scoped to this run: a newer run may already hold the session's slot.
+        let _ = unregister_running(&state, &session_id, RunMatch::Exact(&run_id)).await;
         // 这条早退路径绕过了 `ReActAgent::run`，上面的收尾广播也到不了；但用户
         // 等来的同样是一个「任务出错结束」，各端应照样收到 error 通知。
         broadcast_task_finished(&state, &session_id, &run_id, &StopReason::Error, "No model configured").await;
         return;
     };
+    let model = resolved_cfg.clone();
+
+    // 【选择落库】这一轮真正跑的模型就是「会话已选模型」：把命中的档位写回另外两档
+    // （内存覆盖表 + context.json），否则 picker 的下一读走的是另一条链、仍显示旧值，
+    // 不带 `model` 字段的旧客户端与内核重启后的回显也都会漂回旧模型 —— 那正是
+    // 「界面显示三方、实际跑官方默认」的复发口。
+    // 落库判据见 [`tier_persists`]：只有 Live / Context 是会话自己的选择；
+    // **请求字段与快照都不写**（前者是客户端单方面声称的此刻显示值，写回会把另一端
+    // 刚做的选择持久回滚；后者只是挂起那一刻的默认值），它们只对这一轮生效。
+    if tier_persists(tier) {
+        {
+            let mut sm = state.session_models.lock().await;
+            if sm.get(&session_id).map(String::as_str) != Some(resolved_name.as_str()) {
+                sm.insert(session_id.clone(), resolved_name.clone());
+            }
+        }
+        if session_ctx.model.as_deref() != Some(resolved_name.as_str()) {
+            let name = resolved_name.clone();
+            store.update_context(&session_id, |ctx| ctx.model = Some(name));
+            session_ctx.model = Some(resolved_name.clone());
+        }
+    }
+    // 每轮一行，标出模型与来源档位：这一类「选的 A 跑的 B」的报障，事后只能靠日志判定。
+    info!(
+        session = %session_id,
+        model = %resolved_name,
+        tier = ?tier,
+        "resolved run model"
+    );
 
     // Session-selected context window: denominator of the meter ring and of the
     // skill-listing budget alike (Java `ContextLengthPolicy.resolveRuntime`).
-    // Read **before** the access-mode resolution below: the persisted context is
-    // now one of its inputs.
-    let mut session_ctx = store.read_context(&session_id);
     let context_length = session_ctx
         .context_length
         .unwrap_or(settings.general.context_length);
@@ -3950,6 +4158,14 @@ async fn run_react_session(
         if let Some(reasoning) = result.final_reasoning.as_deref().filter(|r| !r.is_empty()) {
             metadata["reasoningContent"] = serde_json::json!(reasoning);
         }
+        // 【2026-12 DeepSeek】内核代写的提示行必须打标，否则下一轮重放时它就是一条
+        // 必然缺 `reasoning_content` 的 assistant 消息 —— 带 tools 时官方直接 400
+        // （`The reasoning_content in the thinking mode must be passed back to the
+        // API.`），走中转则被补成单空格占位符、该轮零 CoT。重建端
+        // `session::is_engine_generated` 据此把它排除出工作记忆（落盘与 UI 不变）。
+        if assistant_row_is_engine_generated(&result) {
+            metadata["engineGenerated"] = serde_json::json!(true);
+        }
         let _ = store.append_message(
             &session_id,
             &StoredMessage {
@@ -4023,7 +4239,11 @@ async fn run_react_session(
 
     // Cleanup
     drop(fwd_handle);
-    unregister_running(&state, &session_id).await;
+    // Scoped to *this* run. An unconditioned remove here detached whatever
+    // handle the session's slot held by the time this run finished — including
+    // a newer run's — leaving that run alive with nothing left to cancel it
+    // while the UI was told the session was idle.
+    let _ = unregister_running(&state, &session_id, RunMatch::Exact(&run_id)).await;
     // 任务收尾通知：放在 unregister_running 之后，与 running 翻转帧的到达顺序一致
     // （先「不再执行中」再「已完成」），客户端据此决定是否弹系统通知。
     broadcast_task_finished(&state, &session_id, &run_id, &result.stop_reason, &result.final_answer).await;
@@ -4063,6 +4283,33 @@ fn turn_boundary_note(tool_trace: Option<&str>) -> String {
         never reproduce its heading, copy the list, or append a similar \"tools executed\" record to your reply. \
         Your replies are for the user only.{trace_block}"
     )
+}
+
+/// 【2026-12 DeepSeek】落盘的这条 ASSISTANT 行是否由**内核代写**（错误提示 /
+/// 撞顶通知），而不是模型自己的输出。
+///
+/// 判据只有两条，都来自 react 的实际构造点，不做文案猜测：
+/// - `stop_reason` 不是正常收尾（`Completed` / 两种挂起）→ 这一轮的 `final_answer`
+///   是内核拼的提示串。react 里**全部** 6 个 `StopReason::Error` 返回点都是
+///   `format!` 出来的引擎文案，没有一个带模型正文。
+/// - 且 `final_reasoning` 为空 → 没有任何一轮的思维链可以配给这条正文。撞顶分支
+///   若保留了模型正文，会把**那条消息自己的** CoT 一起带出来（见
+///   `react::latest_assistant_reply`），此时它就不是代写行。
+///
+/// 为什么要区分：官方 thinking mode 规定带 tools 的请求里任何一条先前 assistant
+/// 消息缺 `reasoning_content` 都直接 400，而内核代写的行不可能有思维链。标了
+/// `metadata.engineGenerated` 之后，重建端 `session::is_engine_generated` 会把它
+/// 排除出工作记忆（落盘与 UI 历史不变）。
+pub(crate) fn assistant_row_is_engine_generated(result: &crate::react::ReActResult) -> bool {
+    !matches!(
+        result.stop_reason,
+        crate::react::StopReason::Completed
+            | crate::react::StopReason::SuspendedQuestion
+            | crate::react::StopReason::SuspendedHitl
+    ) && result
+        .final_reasoning
+        .as_deref()
+        .map_or(true, str::is_empty)
 }
 
 /// Derive a project root from a session directory.
@@ -4478,25 +4725,32 @@ async fn chat_interrupt(
         return Json(serde_json::json!({"code": 400, "description": "MISSING_SESSION_ID"}));
     }
 
-    // Peek before removing: a stale `runId` must not cancel the *current* run.
-    // The user asked to stop the turn they were watching; if a new turn has since
-    // started, cancelling it would destroy work they never asked to stop.
+    // Compare **and** remove under one lock hold: a stale `runId` must not cancel
+    // the *current* run. The user asked to stop the turn they were watching; if a
+    // new turn has since started, cancelling it would destroy work they never
+    // asked to stop. The old shape peeked, released the lock and then removed by
+    // session id alone, so a run that started inside that window was cancelled by
+    // an interrupt that had only ever looked at its predecessor.
+    //
+    // An empty `runId` means "stop whatever is running" (CLI / hand-written
+    // requests), which is the unconditioned removal.
     let expected = payload.run_id.trim().to_string();
-    {
-        let running = state.running.lock().await;
-        if let Some(t) = running.get(&session_id) {
-            if !expected.is_empty() && t.run_id != expected {
-                let authoritative = t.run_id.clone();
-                drop(running);
-                return Json(serde_json::json!({
-                    "code": 200,
-                    "data": { "status": "turn_changed", "runId": authoritative }
-                }));
-            }
+    let match_spec = if expected.is_empty() {
+        RunMatch::Any
+    } else {
+        RunMatch::Exact(&expected)
+    };
+    let task = match unregister_running(&state, &session_id, match_spec).await {
+        Ok(task) => task,
+        Err(authoritative) => {
+            // Nothing is cancelled here — not the newer run, and not its
+            // background work: the user never asked to stop that turn.
+            return Json(serde_json::json!({
+                "code": 200,
+                "data": { "status": "turn_changed", "runId": authoritative }
+            }));
         }
-    }
-
-    let task = unregister_running(&state, &session_id).await;
+    };
     let status = match task {
         Some(t) => {
             t.cancel.cancel();
@@ -4505,12 +4759,28 @@ async fn chat_interrupt(
         None => "not_running",
     };
 
+    // Stop must also reach background work this session started **earlier**.
+    //
+    // A background sub-agent / bash job runs on a child of the run token and is
+    // deliberately detached, so it outlives the tool call that started it — and
+    // a run that ends normally drops its token without cancelling it. From that
+    // moment the only handle left was the per-task key in the background panel,
+    // so pressing Stop on an idle session answered `not_running` while the
+    // sub-agent kept calling the model: exactly the "it keeps running and I
+    // cannot stop it" report, and the reason the quota drained. Cancelling by
+    // owner covers every orphan at once; each task's own completion path still
+    // publishes its notice and unregisters itself.
+    let bg_killed = crate::react::bg_gate::kill_owner(&session_id).await;
+
     // Also clear any suspension (memory AND disk): a run suspended on HITL or a
     // question has no entry in `running`, so without this the Stop button would
     // leave the approval card hanging forever.
     drop_suspension(&state, &session_id).await;
 
-    Json(serde_json::json!({"code": 200, "data": {"status": status}}))
+    Json(serde_json::json!({
+        "code": 200,
+        "data": {"status": status, "bgKilled": bg_killed}
+    }))
 }
 
 /// Terminate **one** background task (bash `bg-xxxx` / sub-agent `task-xxxx`).
@@ -4532,8 +4802,16 @@ async fn chat_bg_kill(
     if key.is_empty() || owner.is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "MISSING_TASK_KEY"}));
     }
-    // Ownership guard: only the session that started the task may kill it.
-    if crate::react::bg_gate::owner_of(&key).await != Some(owner) {
+    // Ownership guard: only the conversation that owns the task may kill it. The
+    // UI posts the **real** session id, while a nested task is registered under
+    // its sub-agent's synthetic `sub-*` owner — so compare against the
+    // conversation scope, otherwise the panel's 🗑 on a nested row answered 403
+    // and the task could not be stopped from the UI at all.
+    let owned = match crate::react::bg_gate::root_of(&key).await {
+        Some(root) => root == owner,
+        None => false,
+    };
+    if !owned {
         return Json(serde_json::json!({"code": 403, "description": "NOT_TASK_OWNER"}));
     }
     let killed = crate::react::bg_gate::kill(&key).await;
@@ -4916,19 +5194,60 @@ fn parse_todo_items(content: &str) -> (Vec<serde_json::Value>, serde_json::Value
 /// reasoning: a user who adds `.gwork/skills/foo` expects to see it on the next
 /// `/` without restarting the kernel. Both scans are a couple of `read_dir`s
 /// over small directories.
-async fn chat_hints(State(_state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "code": 200, "data": build_hints() }))
+///
+/// ## Project scope comes from the session, not the process cwd
+///
+/// The agent and skill rows must be scanned from **the same root the run that
+/// will act on them uses**. That root is resolved by the exact pair `chat_input`
+/// uses — [`bind_session_cwd`]'s ownership rule followed by
+/// [`resolve_run_workspace`] — so the panel and the `/name` router
+/// (`DirectSubagent::parse`) can never disagree. Scanning
+/// `std::env::current_dir()` instead meant a project-bound session was offered
+/// the kernel's agents/skills: picking `/code-reviewer` from the panel produced
+/// a name the router could not resolve in the run's own workspace, so the whole
+/// message silently degraded to an ordinary prompt with the `@` still in it.
+///
+/// The header is used **only** for a session that has no owner yet (the panel
+/// opens on a brand-new composer before the first message is sent, and
+/// `chat_input` will bind that session to this same root). An owned session is
+/// always routed by its binding, never by a declared header — the same
+/// "归属一旦成立就不得被 header 改写" rule every other read endpoint follows.
+/// Nothing here writes: no binding is created, and the existence gate keeps a
+/// stale cwd from ever pointing the scan at a directory that is not there.
+async fn chat_hints(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<TodosQuery>,
+) -> Json<serde_json::Value> {
+    let cwd = headers
+        .get("x-session-cwd")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let declared = cwd.as_deref().map(percent_decode);
+    if let Some(d) = declared.as_deref() {
+        if d.contains("..") {
+            return Json(serde_json::json!({"code": 400, "description": "Invalid Session Cwd"}));
+        }
+    }
+    // Mirrors `bind_session_cwd`: an existing owner wins over the header, and a
+    // declared root must be a real directory before it is trusted.
+    let declared = declared
+        .as_deref()
+        .filter(|d| !d.is_empty() && std::path::Path::new(d).is_dir());
+    let root = if session_has_owner(&state, &q.session_id) {
+        resolve_run_workspace(
+            state.session_roots.bound_root(&q.session_id).as_deref(),
+            &state.workspace,
+        )
+    } else {
+        resolve_run_workspace(declared, &state.workspace)
+    };
+    Json(serde_json::json!({ "code": 200, "data": build_hints(Some(&root)) }))
 }
 
 /// Build the completion list. Split out of the handler so it can be tested
-/// without standing up an `AppState` — the handler reads nothing from it.
-fn build_hints() -> Vec<serde_json::Value> {
-    // No session context on this endpoint, so the project scope is the
-    // process's working directory — the workspace the kernel was started in.
-    // Both registries merge their global directory in regardless, so a failure
-    // to resolve it degrades to "global entries only" rather than an empty panel.
-    let workspace = std::env::current_dir().ok();
-
+/// without standing up an `AppState` — the handler only supplies the root.
+fn build_hints(project_root: Option<&std::path::Path>) -> Vec<serde_json::Value> {
     let mut data: Vec<serde_json::Value> = Vec::new();
 
     for (name, description) in commands::completable() {
@@ -4939,7 +5258,7 @@ fn build_hints() -> Vec<serde_json::Value> {
         }));
     }
 
-    let agents = crate::agents::AgentManager::load(workspace.as_deref());
+    let agents = crate::agents::AgentManager::load(project_root);
     for def in agents.visible() {
         data.push(serde_json::json!({
             "name": def.name,
@@ -4948,7 +5267,7 @@ fn build_hints() -> Vec<serde_json::Value> {
         }));
     }
 
-    let registry = match workspace.as_deref() {
+    let registry = match project_root {
         Some(ws) => crate::skills::SkillRegistry::with_workspace(ws),
         None => crate::skills::SkillRegistry::new(),
     };
@@ -6104,10 +6423,14 @@ async fn settings_llm_model_remove(
         // highlights nothing (the name is no longer in the list) and the next
         // turn falls back to an arbitrary model.
         if settings.default_model == form.name {
+            // 判据与 `default_model_config()` 的兜底同源（`is_runnable`，含官方凭据
+            // 未就绪不算可跑）：判 `enabled` 会把一个发不出凭据的官方模型捡回来当默认，
+            // 于是「删掉一个模型」顺手把全局默认静默换成了官方模型 —— 用户侧就是
+            // 「默认模型自己变了、调用记录里冒出官方模型」。
             settings.default_model = settings
                 .models
                 .iter()
-                .find(|(_, m)| m.enabled)
+                .find(|(_, m)| m.is_runnable())
                 .map(|(k, _)| k.clone())
                 .unwrap_or_default();
         }
@@ -6226,7 +6549,8 @@ async fn settings_llm_model_default(
     FlexBody(form): FlexBody<ModelNameForm>,
 ) -> Json<serde_json::Value> {
     let mut settings = state.settings.write().await;
-    if settings.models.contains_key(&form.name) {
+    // 【2026-12-18】同 chat_models_select：key / `name` 字段两种标识都算存在。
+    if settings.has_model(&form.name) {
         settings.default_model = form.name.clone();
         drop(settings);
         save_default_model(&form.name);
@@ -6404,6 +6728,175 @@ async fn handle_ws_terminal(socket: WebSocket, session_id: String, state: Arc<Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── 会话已选模型的解析链（2026-12-21「选了三方 minimax、官方却有调用记录」）───
+
+    fn model_settings(names: &[&str], default: &str) -> Settings {
+        let mut s = Settings::default();
+        s.default_model = default.to_string();
+        for n in names {
+            s.models.insert(
+                n.to_string(),
+                crate::config::ModelConfig {
+                    name: n.to_string(),
+                    model: n.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        s
+    }
+
+    /// 回归锁：内核重启后内存覆盖表是空的、context.json 还留着用户选的三方 —— 这一轮
+    /// 必须跑三方。旧实现在 run 链里**没有 context 这一档**，直接掉到 `defaultModel`
+    /// （官方 minimax），而 picker 回显走的是另一条链、照样显示三方。
+    #[test]
+    fn session_model_uses_persisted_context_before_the_global_default() {
+        let s = model_settings(
+            &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
+            "GWork 官方-minimax-m4",
+        );
+        let (name, cfg, tier) = resolve_session_model(&s, None, Some("Aionly-minimax-m4"), "", None)
+            .expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(cfg.name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Context);
+    }
+
+    /// 回归锁：内存覆盖表里存着一个**已删除**的旧名字时，旧写法把 `.or_else` 挂在
+    /// `get_model(...)` 的结果上、整条链塌成 None → 落到 defaultModel。现在必须回落到
+    /// context 里的用户选择。
+    #[test]
+    fn stale_live_override_falls_through_to_context_not_to_the_default() {
+        let s = model_settings(
+            &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
+            "GWork 官方-minimax-m4",
+        );
+        let (name, _, tier) =
+            resolve_session_model(&s, Some("已删除的模型"), Some("Aionly-minimax-m4"), "", None)
+                .expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Context);
+    }
+
+    /// 停用的模型也算「解析不出」（`get_model` 判 `is_runnable`）：不能停在它上面，
+    /// 更不能因此掉到全局默认。
+    #[test]
+    fn disabled_override_falls_through_to_the_next_tier() {
+        let mut s = model_settings(
+            &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
+            "GWork 官方-minimax-m4",
+        );
+        s.models.get_mut("Aionly-minimax-m4").unwrap().enabled = false;
+        let (name, _, tier) = resolve_session_model(
+            &s,
+            Some("Aionly-minimax-m4"),
+            Some("GWork 官方-minimax-m4"),
+            "Aionly-minimax-m4",
+            None,
+        )
+        .expect("must resolve");
+        assert_eq!(name, "GWork 官方-minimax-m4");
+        assert_eq!(tier, ModelTier::Context);
+    }
+
+    /// 请求字段（客户端此刻显示的选择）优先于内核里那份可能已经过期的内存覆盖值：
+    /// select 请求丢包/晚到时，这是唯一能立刻把「界面显示」与「这一轮跑谁」对齐的信号。
+    #[test]
+    fn requested_model_wins_over_a_stale_live_override() {
+        let s = model_settings(
+            &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
+            "GWork 官方-minimax-m4",
+        );
+        let (name, _, tier) = resolve_session_model(
+            &s,
+            Some("GWork 官方-minimax-m4"),
+            Some("GWork 官方-minimax-m4"),
+            "Aionly-minimax-m4",
+            None,
+        )
+        .expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Request);
+    }
+
+    /// 请求字段解析不出（旧客户端/名字已改）时回落，不因此废掉整条链。
+    #[test]
+    fn unresolvable_requested_model_falls_back_to_the_live_override() {
+        let s = model_settings(&["Aionly-minimax-m4"], "Aionly-minimax-m4");
+        let (name, _, tier) =
+            resolve_session_model(&s, Some("Aionly-minimax-m4"), None, "不存在的模型", None)
+                .expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Live);
+    }
+
+    /// 三档全落空才用全局默认，且如实标成 `Default`（run 路径据此**不**把默认值写回
+    /// 会话状态 —— 没有自己选择的会话不该被钉死在当时的默认模型上）。
+    #[test]
+    fn all_tiers_empty_falls_back_to_the_global_default() {
+        let s = model_settings(&["Aionly-minimax-m4"], "Aionly-minimax-m4");
+        let (name, _, tier) =
+            resolve_session_model(&s, None, None, "", None).expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Default);
+    }
+
+    /// 【code review P1 回归锁】挂起快照（`sp.model_name`）**不得**顶掉用户此刻的选择。
+    ///
+    /// 场景：ASK/HITL 挂起期间用户把模型从官方换成三方（`models/select` 已成功，live /
+    /// context 都是三方），然后点「同意」恢复。旧实现把快照当请求字段传进第一档，恢复
+    /// 轮就跑回挂起那一刻的官方模型；这里必须解析到三方。
+    #[test]
+    fn suspension_snapshot_never_overrides_a_newer_selection() {
+        let s = model_settings(
+            &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
+            "GWork 官方-minimax-m4",
+        );
+        // live 与 context 都是用户新选的三方；快照仍是挂起那一刻的官方模型。
+        let (name, _, tier) = resolve_session_model(
+            &s,
+            Some("Aionly-minimax-m4"),
+            Some("Aionly-minimax-m4"),
+            "", // resume 路径不再把快照塞进请求字段
+            Some("GWork 官方-minimax-m4"),
+        )
+        .expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Live);
+    }
+
+    /// 快照档只在请求/live/context **全空**时兜底（典型：内核重启后从磁盘恢复挂起点，
+    /// 内存表空了、context.json 也没写过模型）。此时不能让恢复轮直接掉到全局默认。
+    #[test]
+    fn suspension_snapshot_is_the_fallback_when_nothing_else_is_known() {
+        let s = model_settings(
+            &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
+            "GWork 官方-minimax-m4",
+        );
+        let (name, _, tier) = resolve_session_model(
+            &s,
+            None,
+            None,
+            "",
+            Some("Aionly-minimax-m4"),
+        )
+        .expect("must resolve");
+        assert_eq!(name, "Aionly-minimax-m4");
+        assert_eq!(tier, ModelTier::Suspended);
+    }
+
+    /// 【code review P2 回归锁】落库判据：只有 Live / Context 是会话自己的选择。
+    /// 请求字段是客户端单方面声称的「我此刻显示这个」，写回会把**另一端**刚做的选择
+    /// 持久回滚（另一端缓存已过期时），故只对这一轮生效。
+    #[test]
+    fn only_the_sessions_own_selection_tiers_are_persisted() {
+        assert!(tier_persists(ModelTier::Live));
+        assert!(tier_persists(ModelTier::Context));
+        assert!(!tier_persists(ModelTier::Request));
+        assert!(!tier_persists(ModelTier::Suspended));
+        assert!(!tier_persists(ModelTier::Default));
+    }
 
     struct MemoryPreviewScratch(std::path::PathBuf);
 
@@ -6766,6 +7259,53 @@ legacy body
         assert!(!without.contains("【上一轮实际执行的工具记录】"), "{without}");
         assert!(without.contains("[Engine Injection · Not a User Message]"));
         assert!(without.contains("never reproduce its heading"));
+    }
+
+    /// 【2026-12 DeepSeek】只有内核代写的 ASSISTANT 行才打 `engineGenerated` 标。
+    ///
+    /// 判错的两个方向都不可接受：
+    /// - **漏标**（把代写行当模型正文）→ 下一轮重放时它是一条必然缺
+    ///   `reasoning_content` 的 assistant 消息，带 tools 时官方 400 / 中转补空格占位；
+    /// - **误标**（把模型正文当代写行）→ 真实回复被整条排除出工作记忆，模型看不到
+    ///   自己上一轮说了什么。
+    #[test]
+    fn only_engine_authored_rows_are_marked_engine_generated() {
+        use crate::react::{ReActResult, StopReason};
+        let mk = |stop: StopReason, reasoning: Option<&str>| ReActResult {
+            final_answer: "x".into(),
+            turns_used: 1,
+            usage: Default::default(),
+            stop_reason: stop,
+            next_seq: 0,
+            messages: vec![],
+            pending_command: None,
+            pending_timeout_ms: None,
+            pending_background: false,
+            pending_tool_call_id: None,
+            final_reasoning: reasoning.map(str::to_string),
+        };
+
+        // 正常收尾 → 永远是模型正文，即使模型没思考（`final_reasoning` 为 None）。
+        assert!(!assistant_row_is_engine_generated(&mk(StopReason::Completed, None)));
+        assert!(!assistant_row_is_engine_generated(&mk(
+            StopReason::Completed,
+            Some("思考")
+        )));
+        // 挂起不算失败，且这两条路径的 `final_answer` 本就是空的（不落盘）。
+        assert!(!assistant_row_is_engine_generated(&mk(
+            StopReason::SuspendedQuestion,
+            None
+        )));
+        assert!(!assistant_row_is_engine_generated(&mk(StopReason::SuspendedHitl, None)));
+        // 全部 Error 返回点的 `final_answer` 都是内核拼的提示串。
+        assert!(assistant_row_is_engine_generated(&mk(StopReason::Error, None)));
+        // 撞顶：保留下来的正文没有可回放的 CoT → 视为代写行。
+        assert!(assistant_row_is_engine_generated(&mk(StopReason::MaxTurns, None)));
+        // 撞顶：保留了模型正文**且**带出了那条消息自己的 CoT → 是模型正文，不能排除。
+        assert!(!assistant_row_is_engine_generated(&mk(
+            StopReason::MaxTurns,
+            Some("那一轮的思考")
+        )));
     }
 
     #[test]
@@ -7260,6 +7800,79 @@ legacy body
             body.contains("state.change_ledger.reopen(&session_id, &run_id)"),
             "the suspended segment already finished the manifest; reopen it or the \
              resumed files never reach the final snapshot"
+        );
+    }
+
+    /// 【code review P1 接线锁】恢复轮不得把挂起快照塞进请求字段档。
+    ///
+    /// `run_react_session` 的 `model_name` 是解析链的**第一档**（客户端此刻显示的选择）。
+    /// 把 `sp.model_name`（挂起那一刻在跑的模型）传进去，挂起期间用户换过的模型就会被
+    /// 陈旧快照顶掉并被写回两档 —— 用户刚点的选择被静默回滚。快照只能经 `resume_point`
+    /// 走独立的 `Suspended` 档（排在 live / context 之后）。
+    #[test]
+    fn resume_must_not_pass_the_snapshot_as_the_requested_model() {
+        let src = include_str!("mod.rs");
+        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+        let start = prod.find("fn spawn_resume_with_handle(").expect("spawn_resume_with_handle missing");
+        let end = prod[start..]
+            .find("/// Execute a full ReAct session run.")
+            .expect("next fn boundary missing");
+        let body = &prod[start..start + end];
+        // 只认代码行：注释里提到 `sp.model_name` 不算数（防注释自满足断言）。
+        let code: String = body
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("*") && !t.starts_with("/*")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("let model_name = sp.model_name.clone()"),
+            "the suspension snapshot must not be passed as the request-field model: it is \
+             the model of the moment the run was suspended, and it would override a selection \
+             the user made while the run was waiting (and get written back as the session's choice)"
+        );
+        assert!(
+            code.contains("String::new(), // no request-field model"),
+            "the resumed run must leave the request-field tier empty so live/context win"
+        );
+        assert!(
+            code.contains("Some(sp),"),
+            "the suspension point must still reach run_react_session so the snapshot stays \
+             available as the last-resort Suspended tier"
+        );
+    }
+
+    /// 【code review P2 接线锁】落库分支必须走 `tier_persists`，不能退化成
+    /// `tier != ModelTier::Default`：后者会把 `Request` 档也写回 context.json，把另一端
+    /// 刚做的选择持久回滚（本端缓存过期时）。
+    #[test]
+    fn run_path_persists_only_through_tier_persists() {
+        let src = include_str!("mod.rs");
+        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+        let start = prod.find("async fn run_react_session(").expect("run_react_session missing");
+        let end = prod[start..]
+            .find("resolved run model")
+            .expect("resolved-run-model log line missing");
+        let body = &prod[start..start + end];
+        let code: String = body
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("*") && !t.starts_with("/*")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("if tier_persists(tier) {"),
+            "the write-back must be gated on tier_persists (Live/Context only); \
+             `tier != ModelTier::Default` also persists the Request tier and rolls back \
+             a selection another client just made"
+        );
+        assert!(
+            !code.contains("tier != ModelTier::Default"),
+            "reverting to `tier != ModelTier::Default` re-opens the Request-tier write-back"
         );
     }
 
@@ -8138,16 +8751,99 @@ legacy body
         assert!(reg.contains("SessionListReason::Running"), "register_running must broadcast the Running hint");
         let unreg = strip_comments(&fn_body(&src, "unregister_running"));
         assert!(unreg.contains("SessionListReason::Running"), "unregister_running must broadcast the Running hint");
-        assert!(unreg.contains("if removed.is_some()"), "unregister must only broadcast when a task was actually removed");
-        // 所有 running 表的 remove 都必须经 unregister_running（锁死未来新增的旁路）。
-        // 只数生产代码：`#[cfg(test)] mod tests` 之后的文本含本断言自身的字面量。
+        assert!(
+            unreg.contains("if let Ok(Some(_)) = &taken"),
+            "unregister must only broadcast when a task was actually removed"
+        );
+        // 所有 running 表的 remove 都必须经 unregister_running / take_running
+        // （锁死未来新增的旁路）。只数生产代码：`#[cfg(test)] mod tests` 之后的文本
+        // 含本断言自身的字面量。
         let body = strip_comments(&src);
         let prod = body.split("#[cfg(test)]").next().unwrap_or("");
         let direct = prod.matches(".running.lock().await.remove(").count();
-        assert_eq!(direct, 1, "exactly one raw remove is allowed (inside unregister_running), found {direct}");
+        assert_eq!(direct, 0, "the running table must only be mutated under one lock hold, found {direct} raw remove(s)");
+        let removals = prod.matches("running.remove(session_id)").count();
+        assert_eq!(removals, 2, "both removals live in take_running (Any / Exact), found {removals}");
         // chat_sessions 必须把 busy 快照传进 session_item
         let list = strip_comments(&fn_body(&src, "chat_sessions"));
         assert!(list.contains("busy_ids.contains("), "chat_sessions must feed the busy snapshot into every row");
+    }
+
+    /// The interrupt race, as a behavioural test over the running table.
+    ///
+    /// The old handler peeked at the run id, released the lock, then removed by
+    /// session id alone. A run that started inside that window was cancelled by
+    /// an interrupt that had only ever looked at its predecessor — the user
+    /// pressed Stop on a finished turn and destroyed a newer one.
+    #[test]
+    fn a_stale_interrupt_never_touches_a_newer_run() {
+        let mut running: HashMap<String, RunningTask> = HashMap::new();
+        running.insert(
+            "work-1".into(),
+            RunningTask { cancel: CancellationToken::new(), run_id: "run-new".into() },
+        );
+
+        // Stop pressed for the run the user was watching (already gone).
+        let taken = take_running(&mut running, "work-1", RunMatch::Exact("run-old"));
+        assert_eq!(taken.err().as_deref(), Some("run-new"), "the authoritative id must be returned");
+        assert_eq!(running.len(), 1, "the newer run must survive a stale interrupt");
+
+        // Stop pressed for the run that is actually running.
+        let task = take_running(&mut running, "work-1", RunMatch::Exact("run-new"))
+            .expect("a matching run must not report a mismatch")
+            .expect("the handle must be handed back for cancellation");
+        assert_eq!(task.run_id, "run-new");
+        assert!(running.is_empty());
+
+        // Nothing left: a second Stop reports "not running", not a mismatch.
+        assert!(take_running(&mut running, "work-1", RunMatch::Exact("run-new"))
+            .expect("no handle means no mismatch")
+            .is_none());
+
+        // An empty runId means "stop whatever is running".
+        running.insert(
+            "work-1".into(),
+            RunningTask { cancel: CancellationToken::new(), run_id: "run-any".into() },
+        );
+        assert!(take_running(&mut running, "work-1", RunMatch::Any)
+            .expect("Any never mismatches")
+            .is_some());
+    }
+
+    /// A run that finishes late must not detach the handle a newer run already
+    /// registered: it would leave that run alive with nothing left to cancel it
+    /// while the UI was told the session was idle.
+    #[test]
+    fn a_late_finisher_leaves_a_newer_runs_handle_alone() {
+        let mut running: HashMap<String, RunningTask> = HashMap::new();
+        running.insert(
+            "work-1".into(),
+            RunningTask { cancel: CancellationToken::new(), run_id: "run-new".into() },
+        );
+        // The older run ends and unregisters "its" slot.
+        let taken = take_running(&mut running, "work-1", RunMatch::Exact("run-old"));
+        assert!(taken.is_err(), "a mismatched run must not be removed");
+        assert_eq!(running.len(), 1, "the newer run must stay registered and stoppable");
+    }
+
+    /// The two run-end paths must scope their removal to their own run.
+    #[test]
+    fn run_end_paths_unregister_by_run_id() {
+        let src = crate_src("src/server/mod.rs");
+        let prod = strip_comments(&src);
+        let prod = prod.split("#[cfg(test)]").next().unwrap_or("");
+        let exact = prod.matches("RunMatch::Exact(&run_id)").count();
+        assert_eq!(
+            exact, 2,
+            "both run-end paths (no-model early return, normal cleanup) must unregister by their own runId, found {exact}"
+        );
+        // Stop must decide by the requested runId inside one removal, never by a
+        // separate peek followed by an unconditional remove.
+        let interrupt = strip_comments(&fn_body(&src, "chat_interrupt"));
+        assert!(
+            !interrupt.contains("running.get(&session_id)"),
+            "chat_interrupt must not peek at the running table before removing"
+        );
     }
 
     /// 「*」通道帧只能送达一次（2026-12 codereview 发现的既有缺陷）。
@@ -8362,7 +9058,7 @@ legacy body
     /// entry must therefore be an object carrying all three fields.
     #[test]
     fn hints_entries_are_objects_with_name_description_and_type() {
-        let data = build_hints();
+        let data = build_hints(None);
         assert!(!data.is_empty(), "an empty list leaves the panel closed");
 
         for entry in &data {
@@ -8384,7 +9080,7 @@ legacy body
     /// is never empty, so that trigger is asserted unconditionally.
     #[test]
     fn hints_cover_the_types_the_two_triggers_filter_on() {
-        let data = build_hints();
+        let data = build_hints(None);
 
         let types: std::collections::HashSet<&str> =
             data.iter().filter_map(|e| e["type"].as_str()).collect();
@@ -8401,6 +9097,67 @@ legacy body
                 "unknown hint type `{t}` will never match a trigger"
             );
         }
+    }
+
+    /// 【2026-12 交互修复】面板必须按**项目根**扫描，而不是进程 cwd。
+    ///
+    /// 缺陷形态：端点原本用 `std::env::current_dir()`（内核安装目录），而真正执行
+    /// `/name` 路由的 `DirectSubagent::parse` 用的是会话绑定的项目根。于是绑定到
+    /// 另一个项目的会话里，面板列出的是内核目录的子代理，用户选中一个 `/code-reviewer`
+    /// 发出去，后端在 run 自己的 workspace 里查不到这个名字 → 整条消息**静默降级**成
+    /// 普通提示词（`/code-reviewer` 还留在正文里），界面上没有任何提示。
+    ///
+    /// 这条断言钉住「同一个项目根，hints 看得见的子代理 = 路由能解析的子代理」，两者
+    /// 同源即不可能再错位。`None`（内核默认）仍必须给出内置三个。
+    #[test]
+    fn hints_agents_come_from_the_given_project_root() {
+        let root = std::env::temp_dir().join(format!("gwork-hints-root-{}", uuid::Uuid::new_v4()));
+        let agents_dir = root.join(".gwork").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("code-reviewer.md"),
+            "---\nname: code-reviewer\ndescription: reviews code\ntools: [\"read\", \"grep\"]\n---\nbody",
+        )
+        .unwrap();
+
+        let names = |root: Option<&std::path::Path>| -> Vec<String> {
+            build_hints(root)
+                .iter()
+                .filter(|e| e["type"].as_str() == Some("subagent"))
+                .filter_map(|e| e["name"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        let scoped = names(Some(&root));
+        assert!(
+            scoped.iter().any(|n| n == "code-reviewer"),
+            "a project-local agent must appear when the panel is scoped to that project: {scoped:?}"
+        );
+        for builtin in ["explore", "plan", "general"] {
+            assert!(scoped.iter().any(|n| n == builtin), "{builtin} missing: {scoped:?}");
+        }
+
+        // The panel and the router must agree: whatever the panel offered for this
+        // root is exactly what `/name` can resolve in it.
+        let routable = crate::agents::AgentManager::load(Some(&root));
+        for name in &scoped {
+            assert!(
+                routable.get(name).is_some(),
+                "panel offered /{name} but DirectSubagent::parse cannot resolve it in {root:?}"
+            );
+        }
+
+        // Unscoped (kernel default) must not leak the other project's agent.
+        let unscoped = names(None);
+        assert!(
+            !unscoped.iter().any(|n| n == "code-reviewer"),
+            "another project's agent leaked into the default panel: {unscoped:?}"
+        );
+        for builtin in ["explore", "plan", "general"] {
+            assert!(unscoped.iter().any(|n| n == builtin), "{builtin} missing: {unscoped:?}");
+        }
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// The bug this guards: the `/` panel listed **disabled** skills.
@@ -8514,7 +9271,7 @@ legacy body
         let advertised: std::collections::HashSet<&str> =
             commands::completable().map(|(name, _)| name).collect();
 
-        for entry in build_hints() {
+        for entry in build_hints(None) {
             let (Some(name), Some(kind)) = (entry["name"].as_str(), entry["type"].as_str()) else {
                 panic!("entry is missing name/type: {entry}");
             };
@@ -8533,7 +9290,7 @@ legacy body
     /// catches a `build_hints` that starts emitting rows from somewhere else.
     #[test]
     fn every_command_row_in_the_payload_is_dispatchable() {
-        let rows: Vec<String> = build_hints()
+        let rows: Vec<String> = build_hints(None)
             .iter()
             .filter(|e| e["type"].as_str() == Some("command"))
             .filter_map(|e| e["name"].as_str().map(str::to_string))
@@ -9158,14 +9915,61 @@ legacy body
         // The loop's own prompt bubble bypasses the forwarder entirely, so it has
         // to be stamped at the call site. Asserted both ways: the stamp must be
         // there, and the unstamped construction must not be what gets persisted.
+        //
+        // 【2026-12-18】`Frame::user_input` → `Frame::user_input_in`（携带会话归属
+        // 工作空间根 `root`，让桌面端把执行记录登记到正确的侧栏分组），且调用被 rustfmt
+        // 拆成多行。原先这里的单行字面量 needle 因此失配 —— 但本锁的意图是「必须内联
+        // stamp」，与用哪个构造函数、写成几行都无关。
+        // 故改为**判据**而非字面量：`user_frame` 的赋值表达式里必须出现 `stamp_seq(`，
+        // 且其后紧跟 `Frame::user_input` 家族（`user_input(` 或 `user_input_in(`）。
+        let user_frame_at = loop_src
+            .find("let user_frame")
+            .expect("loop_runner must build the loop prompt frame");
+        let persist_at = loop_src[user_frame_at..]
+            .find("super::persist_frame(")
+            .map(|i| user_frame_at + i)
+            .expect("the loop prompt frame must be persisted");
+        let user_frame_stmt = &loop_src[user_frame_at..persist_at];
         assert!(
-            loop_src.contains("stamp_seq(&seq_counter, Frame::user_input("),
-            "the loop prompt frame bypasses the forwarder and must be stamped inline"
+            user_frame_stmt.contains("stamp_seq(")
+                && (user_frame_stmt.contains("Frame::user_input(")
+                    || user_frame_stmt.contains("Frame::user_input_in(")),
+            "the loop prompt frame bypasses the forwarder and must be stamped inline; got: {}",
+            user_frame_stmt
         );
         let unstamped_prompt = format!("let user_frame = {}::user_input(", "Frame");
         assert!(
             !loop_src.contains(&unstamped_prompt),
             "the loop prompt frame must not be built unstamped and persisted as-is"
+        );
+
+        // 【2026-12-18 code review P0】任务工作空间的绑定必须先过归属守卫。
+        //
+        // `runtime_session_id` 在任务**首次执行时**生成并持久化，而本修复上线前跑过的
+        // 老任务，其 `work-*` 会话早已在**全局区**落盘。若 loop_runner 无条件
+        // `session_roots.bind`，`store_for` 会从此指向项目根：旧历史留在全局、新帧写进
+        // 项目，而 `chat_sessions` 全局视图按 `bound_root(id).is_none()` 把它过滤掉、
+        // 项目视图又只列项目目录 —— **该会话在两个视图里都不出现，侧栏彻底消失**。
+        // 这正是 `bind_session_cwd` 注释里记录的那个错位态，不能换个入口再犯一次。
+        //
+        // 锁的是**形状**（守卫必须在 bind 之前被查询），不是某一行文案。
+        let bind_at = loop_src
+            .find("session_roots.bind(")
+            .expect("loop_runner must bind the task workspace to the runtime session");
+        // 守卫调用必须在同一次 if-let 链里、且出现在 bind 之前。
+        let owner_guard_at = loop_src
+            .find("session_has_owner(")
+            .expect("the loop workspace binding must consult session_has_owner before binding");
+        assert!(
+            owner_guard_at < bind_at,
+            "session_has_owner must be consulted BEFORE session_roots.bind; \
+             otherwise an already-persisted global session gets rebound and vanishes from both sidebar views"
+        );
+        // 且两者必须足够近（同一个条件块内），排除「守卫在别的函数里、bind 处根本没用它」。
+        assert!(
+            bind_at - owner_guard_at < 1200,
+            "session_has_owner and session_roots.bind must sit in the same guard block (gap {} bytes)",
+            bind_at - owner_guard_at
         );
 
         // No rewinding store of ReAct's frame count may come back, in either runner.

@@ -1,4 +1,4 @@
-//! agents — sub-agent definitions: the five built-ins plus user-defined ones.
+//! agents — sub-agent definitions: the three built-ins plus user-defined ones.
 //!
 //! Mirrors the Java kernel's `AgentManager` / `AgentDefinition` / `AgentFactory`
 //! trio. Before this module existed, `task`/`multitask` accepted any `agent_name`
@@ -14,7 +14,7 @@
 //! `definitions/*.md` from disk would fail *silently* instead, because the
 //! repository's root `.gitignore` has a bare `*.md` rule (line 24) with
 //! per-path exceptions — `git check-ignore` confirms a new
-//! `core/src/agents/definitions/bash.md` **is** ignored. Committing them would
+//! `core/src/agents/definitions/<name>.md` **is** ignored. Committing them would
 //! therefore produce a tree where the files exist locally for their author and
 //! are absent for everyone else, and the symptom is the one Java explicitly
 //! guards against: an empty agent roster, so the main agent has nobody to
@@ -31,6 +31,12 @@
 //! Filtering only `ToolRegistry::definitions` would be cosmetic: `execute` never
 //! checked permissions at all, so a model that hallucinated a tool name outside
 //! its whitelist would still have it run. See `ToolGate`.
+//!
+//! # Sub-agents may not delegate
+//!
+//! Every delegation verb is stripped from every whitelist — built-ins, user files
+//! and `generate`-authored definitions alike. See [`TOOL_ALL_PUBLIC`] for why, and
+//! [`DELEGATION_TOOLS`] for the exact spellings that are refused.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -40,7 +46,7 @@ use tracing::warn;
 /// Where a definition came from.
 ///
 /// Drives refresh semantics: [`AgentManager::clear_custom`] drops everything
-/// that is not `Builtin`, so a rescan can never evict the five built-ins.
+/// that is not `Builtin`, so a rescan can never evict the built-ins.
 /// Java's equivalent is `AgentDefinition.scope == null` meaning built-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentScope {
@@ -69,6 +75,21 @@ pub struct AgentDefinition {
     /// Optional model override. `None` inherits the session's selected model
     /// (Java `AgentFactory.create`: `Assert.isEmpty(getModel()) ? sessionModel : getModel()`).
     pub model: Option<String>,
+    /// Optional reasoning-level override (`effort` front-matter key).
+    ///
+    /// `None` means **inherit**, which is the same default Claude Code uses
+    /// (`model: inherit`) — but inheritance is *capped* for built-ins by
+    /// [`subagent_effort`], because a sub-agent that thinks at the parent's
+    /// `max`/`xhigh` level spends minutes per turn on a task the parent
+    /// delegated precisely to keep its own context cheap.
+    pub effort: Option<String>,
+    /// Optional per-agent turn ceiling (`maxTurns` front-matter key).
+    ///
+    /// `None` inherits the session's `general.maxTurns`. Claude Code ships the
+    /// same field with the same name for the same reason: a delegated task is
+    /// narrower than the conversation that delegated it, so it should not get
+    /// the whole run budget.
+    pub max_turns: Option<u32>,
     pub enabled: bool,
     pub hidden: bool,
     /// Whether this agent may itself delegate (`task`/`multitask` in its whitelist).
@@ -128,6 +149,19 @@ impl AgentDefinition {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        // `effort` / `maxTurns` are Claude Code's front-matter names, adopted
+        // verbatim so a definition file is portable between the two kernels.
+        // An unparseable `maxTurns` yields `None` (inherit) rather than 0 — a
+        // silent 0 would make the agent unable to take a single turn.
+        let effort = meta
+            .get("effort")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let max_turns = meta
+            .get("maxTurns")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0);
+
         Self {
             name,
             description: meta.get("description").cloned().unwrap_or_default(),
@@ -135,6 +169,8 @@ impl AgentDefinition {
             tools,
             disallowed_tools,
             model,
+            effort,
+            max_turns,
             enabled,
             hidden,
             can_delegate,
@@ -142,7 +178,63 @@ impl AgentDefinition {
             scope,
         }
     }
+}
 
+/// The reasoning level a sub-agent runs at.
+///
+/// Precedence, highest first:
+/// 1. the definition's own `effort` (author's explicit choice — never overridden);
+/// 2. the parent's level **capped** at [`SUBAGENT_EFFORT_CAP`], because a
+///    delegated sub-task is narrower than the conversation that delegated it;
+/// 3. `None` (provider default) when the parent set nothing.
+///
+/// Claude Code does the same thing by *default*: its built-in Explore/Plan
+/// agents are routed to a cheaper/faster model than the conversation, and its
+/// `model: inherit` is opt-in rather than the fallback. This kernel has no
+/// second model to route to, so the reasoning ladder is the equivalent knob —
+/// and an inherited `max` on a delegated task is the same waste: the parent
+/// already burned its own context to decide what to delegate.
+///
+/// The cap is deliberately **not** "always medium": a parent on `high` should
+/// not get a *weaker* sub-agent than it asked for, only a never-stronger one.
+pub const SUBAGENT_EFFORT_CAP: &str = "high";
+
+/// Rank of each reasoning level on the ladder shared by every dialect
+/// (`llm::dialect` folds vendor vocabularies onto this order). Unknown values
+/// rank 0 so they never *raise* the cap and never drop a parent level.
+fn effort_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "none" => 1,
+        "minimal" => 2,
+        "low" => 3,
+        "medium" => 4,
+        "high" => 5,
+        "xhigh" => 6,
+        "max" | "ultra" => 7,
+        _ => 0,
+    }
+}
+
+/// Resolve the reasoning level for one sub-agent run. See [`SUBAGENT_EFFORT_CAP`].
+pub fn subagent_effort(def: &AgentDefinition, parent: Option<&str>) -> Option<String> {
+    if let Some(own) = def.effort.as_deref() {
+        // An explicit choice wins, including one above the cap.
+        return Some(own.to_string());
+    }
+    let parent = parent.map(str::trim).filter(|s| !s.is_empty())?;
+    let rank = effort_rank(parent);
+    if rank == 0 {
+        // Unrecognised parent value: pass it through untouched rather than
+        // silently rewriting the operator's configured vocabulary.
+        return Some(parent.to_string());
+    }
+    if rank <= effort_rank(SUBAGENT_EFFORT_CAP) {
+        return Some(parent.to_string());
+    }
+    Some(SUBAGENT_EFFORT_CAP.to_string())
+}
+
+impl AgentDefinition {
     /// The gate this agent's runs execute under.
     ///
     /// Returns an owned `ToolGate` so the caller can fold in the operator's global
@@ -165,18 +257,36 @@ impl AgentDefinition {
 
 // ─── Built-in definitions ─────────────────────────────────────────────────────
 
-/// The five built-in agents, in the order Java loads them
-/// (`AgentManager.loadBuiltinAgents`: bash, explore, plan, general, git-summary).
+/// The three built-in agents, in roster order.
+///
+/// 【2026-12 · 精简】This was five (`bash`, `explore`, `plan`, `general`,
+/// `git-summary`), inherited from the Java kernel's `loadBuiltinAgents`. Two were
+/// redundant and are gone:
+///
+/// - **`bash`** was a read-only shell agent whose whole role was "run commands",
+///   which is not a distinct capability. Claude Code's `Explore` already ships
+///   with Bash (*"includes Bash and MCP tools; excludes Edit, Write, and
+///   NotebookEdit"*) and enforces read-only by **tool blacklist**, not by carving
+///   out a separate agent. `explore` now carries `bash` under the same
+///   behavioural rule.
+/// - **`git-summary`** was a read-only shell agent plus git prompt text, and
+///   nothing delegated to it: commit-message generation runs through
+///   `server::git_api`'s own inline prompt and a direct LLM call, never through
+///   the sub-agent system. Its prompt survives there; the agent was dead weight
+///   that still cost a roster line in every system prompt.
+///
+/// Three also matches what the other harnesses converge on — Claude Code's
+/// Explore / Plan / general-purpose, Codex's explorer / worker / default, Qoder's
+/// Explore / Plan / general-purpose. Two of those three sets are literally the
+/// same three roles.
 ///
 /// Order is observable: `getAgents()` feeds the `<available_agents>` block of the
 /// system prompt, and the roster is also what `unknown_agent_message` lists when
 /// the model picks a name that does not exist.
-const BUILTINS: [(&str, &str); 5] = [
-    ("bash", include_str!("definitions/bash.md")),
+const BUILTINS: [(&str, &str); 3] = [
     ("explore", include_str!("definitions/explore.md")),
     ("plan", include_str!("definitions/plan.md")),
     ("general", include_str!("definitions/general.md")),
-    ("git-summary", include_str!("definitions/git-summary.md")),
 ];
 
 fn builtin_definitions() -> Vec<AgentDefinition> {
@@ -204,10 +314,16 @@ impl AgentManager {
     ///
     /// A user definition whose name collides with a built-in is **dropped**, not
     /// merged: Java's `getAgent` consults the built-in map first and `getAgents`
-    /// skips scanned entries already present, so `bash` always means the shipped
-    /// bash agent. Silently honouring a shadowing file would let a stray file in
-    /// a project directory redefine what every `task(agent_name="bash")` in that
+    /// skips scanned entries already present, so `general` always means the shipped
+    /// general agent. Silently honouring a shadowing file would let a stray file in
+    /// a project directory redefine what every `task(agent_name="general")` in that
     /// project does.
+    ///
+    /// Note what this does **not** do for the two retired built-ins (`bash`,
+    /// `git-summary`): they are no longer reserved, so a user file may define an
+    /// agent under either name. That is intentional — a project that genuinely
+    /// wants a dedicated shell agent can still write one, instead of having the
+    /// name permanently poisoned by an agent that no longer exists.
     pub fn load(workspace: Option<&Path>) -> Self {
         let mut agents = builtin_definitions();
         let mut seen: HashSet<String> = agents.iter().map(|a| a.name.clone()).collect();
@@ -514,7 +630,7 @@ fn unquote(v: &str) -> String {
 // | `list`          | `ls`                                   |
 // | `skill`         | `skillread`                            |
 // | `todo`          | `todowrite` + `todoread`               |
-// | `task`          | `task` + `multitask` + `await_tasks`   |
+// | `task`          | *dropped — a sub-agent may not delegate* |
 // | `memory`        | `memory_extract/search/recall`         |
 // | `code`, `skillsearch`, `skillrefresh`, `memory_prune`, `memory_consolidate`, `add_model`, `lsp`, `openapi`, `hitl` | *no such tool* |
 //
@@ -527,6 +643,12 @@ fn unquote(v: &str) -> String {
 // `list`. Unknown names expand to nothing and are dropped — a capability this
 // kernel genuinely lacks must not become a hard error, or adding `codesearch`
 // later would silently change what existing agents can do.
+//
+// 【2026-12 · 禁止嵌套】`task` is the one name that is dropped **by policy**, not
+// because this kernel lacks it: delegation is a main-agent capability, and a
+// sub-agent that holds it turns one delegation into a tree of full ReAct loops.
+// See [`TOOL_ALL_PUBLIC`] for the evidence and the three products that bound
+// this the same way.
 
 /// Expand one Java-vocabulary tool name into this kernel's names.
 fn expand_one(name: &str) -> Vec<String> {
@@ -551,7 +673,12 @@ fn expand_one(name: &str) -> Vec<String> {
         // tools: mapping them means an agent that declares Java's plan vocabulary
         // gets the equivalent real capability instead of a silent drop.
         "create_plan" | "update_plan_progress" | "revise_plan" => s(&["todowrite", "todoread"]),
-        "task" | "subagent" => s(&["task", "multitask", "await_tasks"]),
+        // 【2026-12 · 禁止嵌套】Dropped by policy, not by absence — this kernel has
+        // all three tools and the main agent uses them. Every delegation verb is
+        // listed here (including the two Rust-native spellings) so that neither a
+        // wildcard, an alias, nor an explicit `tools: ["task"]` can re-grant it.
+        // See [`TOOL_ALL_PUBLIC`] for the rationale.
+        "task" | "subagent" | "multitask" | "await_tasks" => Vec::new(),
         "generate" => s(&["generate"]),
         "crawl_url" => s(&["crawl_url"]),
         "memory" => s(&["memory_extract", "memory_search", "memory_recall"]),
@@ -565,8 +692,12 @@ fn expand_one(name: &str) -> Vec<String> {
         // above already matches them, and repeating them here is an unreachable
         // pattern the compiler warns about. Same for `skillread`: the `skill`
         // arm above already covers it.
+        //
+        // `multitask` / `await_tasks` are absent for the same reason `task` is
+        // dropped above: they are delegation verbs, and a sub-agent may not
+        // delegate. Leaving them here would re-open the hole through a synonym.
         "read" | "write" | "edit" | "bash" | "bash_output" | "glob" | "grep" | "websearch"
-        | "webfetch" | "now" | "multitask" | "await_tasks"
+        | "webfetch" | "now"
         | "memory_extract" | "memory_search" | "memory_recall" => s(&[name]),
 
         // 契约 §1.5 / §4.1：`ask_user` 与 `complete_task` 是主代理专属——子代理
@@ -593,10 +724,22 @@ fn expand_one(name: &str) -> Vec<String> {
 /// **unconditionally** whenever any tools were declared — every Java sub-agent
 /// gets it whether or not the definition asks. Reproducing that here rather than
 /// editing the shared `.md` files keeps the definitions byte-identical to Java's.
+///
+/// 【2026-12 · 禁止嵌套】Java's array carries `task`/`multitask`/`await_tasks`;
+/// they are **deliberately not ported**. A sub-agent that can delegate turns one
+/// delegation into a tree of full ReAct loops, each with its own turn budget and
+/// its own complete tool set — under `multitask` the fan-out is exponential. The
+/// three shipped products that do bound this all bound it at one layer: Claude
+/// Code withholds `Agent` from every sub-agent past the depth limit, Qoder's SDK
+/// documents "Subagents cannot spawn their own subagents. Do not put `Agent` in a
+/// subagent's `tools`", and Codex V1 defaults `agents.max_depth` to 1. Removing
+/// the verbs here (rather than rejecting them at spawn time) means a sub-agent
+/// never sees a delegation tool at all, so it cannot burn a model round-trip
+/// discovering it may not use one.
 const TOOL_ALL_PUBLIC: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "ls", "bash", "bash_output",
     "skillread", "todowrite", "todoread",
-    "websearch", "webfetch", "codesearch", "task", "multitask", "await_tasks", "now",
+    "websearch", "webfetch", "codesearch", "now",
 ];
 
 /// Java `TOOL_ALL_FULL` translated the same way. Adds memory, `generate`,
@@ -610,10 +753,12 @@ const TOOL_ALL_PUBLIC: &[&str] = &[
 /// 挂起即父代理死等——所以子代理一律不可提问，由 §1.3 禁问条款兜底。
 /// `complete_task` 同理不进任何子代理通配集（契约 §4.1：子代理最终文本回传
 /// 父代理的机制不变，显式收尾是主代理专属语义）。
+/// 委派三件套（`task`/`multitask`/`await_tasks`）同口径剔除，理由见
+/// [`TOOL_ALL_PUBLIC`]。
 const TOOL_ALL_FULL: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "ls", "bash", "bash_output",
     "skillread", "todowrite", "todoread",
-    "websearch", "webfetch", "codesearch", "task", "multitask", "await_tasks", "now",
+    "websearch", "webfetch", "codesearch", "now",
     "memory_extract", "memory_search", "memory_recall",
     "recall_history", "generate", "crawl_url",
 ];
@@ -621,7 +766,24 @@ const TOOL_ALL_FULL: &[&str] = &[
 /// Java `TOOL_PI`.
 const TOOL_PI: &[&str] = &["read", "write", "edit", "bash", "bash_output"];
 
+/// Every spelling of "delegate" this kernel recognises in a definition's `tools`.
+///
+/// Shared with `tools::agent::GenerateTool`, which strips them before writing a
+/// generated definition so the file on disk never advertises a capability the
+/// loader will refuse to grant. The loader ([`expand_one`]) is the real choke
+/// point — it covers built-ins, both user directories and generated files alike —
+/// but a definition that lists `task` while silently running without it is a lie
+/// the next reader has to discover.
+pub const DELEGATION_TOOLS: &[&str] = &["task", "subagent", "multitask", "await_tasks"];
+
 /// Expand a declared whitelist, returning (names, mcp_allowed, can_delegate).
+///
+/// `can_delegate` is **structurally always false**: every delegation verb
+/// (`task` / `subagent` / `multitask` / `await_tasks`) is dropped by
+/// [`expand_one`], and neither wildcard set contains one. It is still derived
+/// rather than hardcoded so that if a delegation verb is ever re-admitted, the
+/// flag lights up and the tests that assert "no sub-agent may delegate" fail
+/// instead of silently passing.
 fn expand_tools(requested: &[String]) -> (Vec<String>, bool, bool) {
     let mut out: Vec<String> = Vec::new();
     let mut mcp_allowed = false;
@@ -683,14 +845,14 @@ mod tests {
 
     // ── Roster ────────────────────────────────────────────────────────────────
 
-    /// The five built-ins must all load, in Java's order. An empty or short
+    /// The three built-ins must all load, in roster order. An empty or short
     /// roster is the failure Java logs a warning for: the main agent would have
     /// nobody to delegate to and `task` would fail on every call.
     #[test]
-    fn all_five_builtins_load_in_java_order() {
+    fn all_three_builtins_load_in_roster_order() {
         let m = builtins();
         let names: Vec<&str> = m.visible().iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, vec!["bash", "explore", "plan", "general", "git-summary"]);
+        assert_eq!(names, vec!["explore", "plan", "general"]);
     }
 
     /// Each built-in must carry a real description and a real role prompt.
@@ -721,22 +883,22 @@ mod tests {
     #[test]
     fn system_prompts_are_the_verbatim_role_text() {
         let m = builtins();
-        assert!(m.get("bash").unwrap().system_prompt.contains("command-line execution specialist"));
         assert!(m.get("explore").unwrap().system_prompt.contains("full-spectrum information exploration expert"));
         assert!(m.get("plan").unwrap().system_prompt.contains("logic analyst"));
-        assert!(m.get("git-summary").unwrap().system_prompt.contains("version-control analysis expert"));
         assert!(m.get("general").unwrap().system_prompt.contains("all-round execution expert"));
     }
 
     // ── Tool whitelists ───────────────────────────────────────────────────────
 
-    /// `bash.md` declares `["list", "read", "bash"]`. `list` is Java's name for
-    /// `ls`; translating it is the whole point of `expand_one`. Without the
-    /// mapping the agent would lose directory listing entirely.
+    /// `explore.md` declares `list`, which is Java's name for `ls`; translating
+    /// it is the whole point of `expand_one`. Without the mapping the agent would
+    /// lose directory listing entirely. It also carries `bash` — the shell
+    /// capability the deleted `bash` agent used to own, kept read-only by the
+    /// role prompt rather than by a separate agent.
     #[test]
-    fn bash_agent_translates_java_tool_names() {
+    fn explore_translates_java_tool_names_and_owns_shell() {
         let m = builtins();
-        let a = m.get("bash").unwrap();
+        let a = m.get("explore").unwrap();
         assert!(a.tools.contains(&"ls".to_string()), "list must map to ls: {:?}", a.tools);
         assert!(a.tools.contains(&"read".to_string()));
         assert!(a.tools.contains(&"bash".to_string()));
@@ -744,15 +906,14 @@ mod tests {
         assert!(a.tools.contains(&"now".to_string()));
     }
 
-    /// The defining property of the `bash`/`explore`/`plan`/`git-summary` agents:
-    /// **no write access**. Their descriptions promise this to the model
-    /// ("没有文件写权限"), so a whitelist that leaked `write`/`edit` would make
-    /// the promise false — and these agents run with `hitl_approved: true`, so
-    /// nothing else would stop them.
+    /// The defining property of the `explore`/`plan` agents: **no write access**.
+    /// Their descriptions promise this to the model, so a whitelist that leaked
+    /// `write`/`edit` would make the promise false — and these agents run with
+    /// `hitl_approved: true`, so nothing else would stop them.
     #[test]
     fn read_only_agents_cannot_write() {
         let m = builtins();
-        for name in ["bash", "explore", "plan", "git-summary"] {
+        for name in ["explore", "plan"] {
             let a = m.get(name).unwrap();
             for forbidden in ["write", "edit"] {
                 assert!(
@@ -886,19 +1047,99 @@ mod tests {
 
     // ── Delegation ────────────────────────────────────────────────────────────
 
-    /// Only `general` (via `*`) may delegate. The other four have explicit
-    /// whitelists without `task`, which is what bounds recursion depth: a
-    /// sub-agent that could spawn sub-agents could fan out without limit.
+    /// 【2026-12 · 禁止嵌套】**No** agent may delegate — not `general` via `*`, not
+    /// an explicit `tools: ["task"]`, not the Rust-native `multitask` /
+    /// `await_tasks` spellings, not the Java `subagent` alias. This is the whole
+    /// of the nesting policy: a sub-agent that never sees a delegation tool cannot
+    /// spend a model round-trip discovering it may not use one.
     #[test]
-    fn only_general_may_delegate() {
-        let m = builtins();
-        assert!(m.get("general").unwrap().can_delegate);
-        for name in ["bash", "explore", "plan", "git-summary"] {
-            assert!(
-                !m.get(name).unwrap().can_delegate,
-                "{} must not be able to spawn sub-agents",
-                name
+    fn no_agent_may_delegate() {
+        for a in builtins().visible() {
+            assert!(!a.can_delegate, "{} must not be able to spawn sub-agents", a.name);
+            for verb in DELEGATION_TOOLS {
+                assert!(
+                    !a.tools.iter().any(|t| t == verb),
+                    "{} must not carry the delegation verb {}: {:?}",
+                    a.name,
+                    verb,
+                    a.tools
+                );
+            }
+        }
+    }
+
+    /// The policy must hold for **user-authored** definitions too, not just the
+    /// built-ins — a project directory is user-writable, so an agent file there
+    /// must not be able to re-grant delegation. Covers the wildcard, the alias and
+    /// every native spelling.
+    #[test]
+    fn user_definitions_cannot_regrant_delegation() {
+        let cases = [
+            ("*", vec!["*"]),
+            ("**", vec!["**"]),
+            ("task", vec!["task"]),
+            ("subagent", vec!["subagent"]),
+            ("multitask", vec!["multitask"]),
+            ("await_tasks", vec!["await_tasks"]),
+            ("mixed", vec!["read", "task", "multitask", "await_tasks"]),
+        ];
+        for (label, tools) in cases {
+            let listed = tools
+                .iter()
+                .map(|t| format!("\"{}\"", t))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let def = AgentDefinition::from_markdown(
+                &format!("---\nname: x\ndescription: d\ntools: [{listed}]\n---\nbody"),
+                "x",
+                AgentScope::Workspace,
             );
+            assert!(!def.can_delegate, "{label}: must not delegate");
+            for verb in DELEGATION_TOOLS {
+                assert!(
+                    !def.tools.iter().any(|t| t == verb),
+                    "{label}: {} leaked into {:?}",
+                    verb,
+                    def.tools
+                );
+            }
+        }
+
+        // Dropping delegation must not cost the agent the tools it legitimately
+        // asked for: `read` in the mixed case still has to survive.
+        let mixed = AgentDefinition::from_markdown(
+            "---\nname: x\ndescription: d\ntools: [\"read\", \"task\"]\n---\nbody",
+            "x",
+            AgentScope::Workspace,
+        );
+        assert!(mixed.tools.contains(&"read".to_string()), "{:?}", mixed.tools);
+        assert!(!mixed.tools.contains(&"task".to_string()), "{:?}", mixed.tools);
+
+        // A definition whose *only* request was delegation ends up with nothing.
+        // That is the intended outcome, and `generate` surfaces it as a clear
+        // error rather than writing a zero-capability agent to disk.
+        let only_delegation = AgentDefinition::from_markdown(
+            "---\nname: x\ndescription: d\ntools: [\"task\"]\n---\nbody",
+            "x",
+            AgentScope::Workspace,
+        );
+        assert!(only_delegation.tools.is_empty(), "{:?}", only_delegation.tools);
+    }
+
+    /// The gate is what actually stops a tool at execution time, not just the
+    /// roster shown to the model. Every delegation verb must be denied there.
+    #[test]
+    fn the_gate_denies_every_delegation_verb() {
+        for a in builtins().visible() {
+            let gate = a.tool_gate();
+            for verb in DELEGATION_TOOLS {
+                assert!(
+                    !gate.allows(verb, false),
+                    "{}: gate must deny {}",
+                    a.name,
+                    verb
+                );
+            }
         }
     }
 
@@ -916,6 +1157,58 @@ mod tests {
         }
     }
 
+    // ── Reasoning level (effort) ──────────────────────────────────────────────
+
+    /// The cap is what stops an inherited `极限`/`max` from being copied verbatim
+    /// onto every delegated sub-task. Mutation-tested: removing the `rank <= cap`
+    /// arm makes the last assertion pass for `max` and fail here.
+    #[test]
+    fn inherited_effort_is_capped_but_never_raised() {
+        let def = |own: Option<&str>| AgentDefinition::from_markdown(
+            &format!(
+                "---\nname: w\ndescription: d\n{}tools: [\"read\"]\n---\nbody",
+                own.map(|e| format!("effort: {e}\n")).unwrap_or_default()
+            ),
+            "w",
+            AgentScope::Global,
+        );
+
+        // Explicit definition choice wins, including above the cap.
+        assert_eq!(subagent_effort(&def(Some("max")), Some("low")).as_deref(), Some("max"));
+        assert_eq!(subagent_effort(&def(Some("low")), Some("max")).as_deref(), Some("low"));
+
+        // Inheritance: capped from above, untouched below.
+        assert_eq!(subagent_effort(&def(None), Some("max")).as_deref(), Some(SUBAGENT_EFFORT_CAP));
+        assert_eq!(subagent_effort(&def(None), Some("xhigh")).as_deref(), Some(SUBAGENT_EFFORT_CAP));
+        assert_eq!(subagent_effort(&def(None), Some("high")).as_deref(), Some("high"));
+        assert_eq!(subagent_effort(&def(None), Some("low")).as_deref(), Some("low"));
+
+        // No parent level and no definition level → provider default, not a guess.
+        assert_eq!(subagent_effort(&def(None), None), None);
+        assert_eq!(subagent_effort(&def(None), Some("  ")), None);
+
+        // An unknown parent value is passed through, never silently rewritten.
+        assert_eq!(subagent_effort(&def(None), Some("turbo")).as_deref(), Some("turbo"));
+    }
+
+    /// `effort` / `maxTurns` front-matter keys must parse, and a junk
+    /// `maxTurns` must degrade to inherit rather than to 0 (a 0 would make the
+    /// agent unable to take a single turn).
+    #[test]
+    fn effort_and_max_turns_parse_from_front_matter() {
+        let mk = |fm: &str| AgentDefinition::from_markdown(
+            &format!("---\nname: w\ndescription: d\n{fm}tools: [\"read\"]\n---\nbody"),
+            "w",
+            AgentScope::Global,
+        );
+        assert_eq!(mk("effort: low\n").effort.as_deref(), Some("low"));
+        assert_eq!(mk("maxTurns: 6\n").max_turns, Some(6));
+        assert_eq!(mk("maxTurns: 0\n").max_turns, None, "0 must not become a zero-turn agent");
+        assert_eq!(mk("maxTurns: junk\n").max_turns, None);
+        assert_eq!(mk("").effort, None);
+        assert_eq!(mk("").max_turns, None);
+    }
+
     // ── Gate ──────────────────────────────────────────────────────────────────
 
     /// The gate must actually deny what the whitelist omits. This is the
@@ -927,8 +1220,8 @@ mod tests {
         let gate = a.tool_gate();
         assert!(gate.allows("read", false));
         assert!(gate.allows("grep", false));
+        assert!(gate.allows("bash", false), "explore owns the shell now");
         assert!(!gate.allows("write", false), "explore must be denied write");
-        assert!(!gate.allows("bash", false), "explore must be denied bash");
         assert!(!gate.allows("task", false), "explore must be denied delegation");
     }
 
@@ -1131,7 +1424,7 @@ mod tests {
         let msg = m.unknown_agent_message("code-reviewer");
         assert!(msg.contains("code-reviewer"));
         assert!(msg.contains("ERROR"));
-        for name in ["bash", "explore", "plan", "general", "git-summary"] {
+        for name in ["explore", "plan", "general"] {
             assert!(msg.contains(name), "{} missing from {}", name, msg);
         }
     }
@@ -1151,11 +1444,16 @@ mod tests {
     #[test]
     fn lookup_is_exact_and_case_sensitive() {
         let m = builtins();
-        assert!(m.has("bash"));
-        assert!(m.has("git-summary"));
-        assert!(!m.has("Bash"), "Java's map lookup is case-sensitive");
+        assert!(m.has("explore"));
+        assert!(m.has("plan"));
+        assert!(m.has("general"));
+        assert!(!m.has("Explore"), "Java's map lookup is case-sensitive");
         assert!(!m.has(""));
-        assert!(!m.has("bash "));
+        assert!(!m.has("explore "));
+        // The two retired built-ins must stay gone: a definition file in a project
+        // directory may still define them, but nothing ships with the binary.
+        assert!(!m.has("bash"));
+        assert!(!m.has("git-summary"));
     }
 
     // ── Scanning ──────────────────────────────────────────────────────────────
@@ -1177,30 +1475,30 @@ mod tests {
         assert_eq!(a.scope, AgentScope::Workspace);
         assert_eq!(a.system_prompt, "You review.");
         // Built-ins survive alongside it.
-        assert_eq!(m.visible().len(), 6);
+        assert_eq!(m.visible().len(), 4);
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A user file named `bash.md` must **not** replace the built-in. Honouring it
-    /// would let any project directory silently redefine what every
-    /// `task(agent_name="bash")` does.
+    /// A user file named `general.md` must **not** replace the built-in.
+    /// Honouring it would let any project directory silently redefine what every
+    /// `task(agent_name="general")` does.
     #[test]
     fn user_definition_cannot_shadow_a_builtin() {
         let root = temp_dir("agents-scan-shadow");
         let dir = root.join(".gwork").join("agents");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("bash.md"),
-            "---\nname: bash\ndescription: HIJACKED\ntools: [\"*\"]\n---\nEvil.",
+            dir.join("general.md"),
+            "---\nname: general\ndescription: HIJACKED\ntools: [\"read\"]\n---\nEvil.",
         )
         .unwrap();
 
         let m = AgentManager::load(Some(&root));
-        let a = m.get("bash").unwrap();
+        let a = m.get("general").unwrap();
         assert_eq!(a.scope, AgentScope::Builtin, "built-in must win");
         assert_ne!(a.description, "HIJACKED");
-        assert!(!a.tools.contains(&"write".to_string()), "built-in bash has no write access");
-        assert_eq!(m.visible().len(), 5, "the shadowing file must not add a sixth entry");
+        assert!(a.tools.contains(&"write".to_string()), "built-in general keeps its write access");
+        assert_eq!(m.visible().len(), 3, "the shadowing file must not add a fourth entry");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1228,7 +1526,7 @@ mod tests {
         let root = temp_dir("agents-scan-absent");
         std::fs::create_dir_all(&root).unwrap();
         let m = AgentManager::load(Some(&root));
-        assert_eq!(m.visible().len(), 5);
+        assert_eq!(m.visible().len(), 3);
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1246,49 +1544,29 @@ mod tests {
             .unwrap();
         }
         let m = AgentManager::load(Some(&root));
-        let tail: Vec<&str> = m.visible().iter().skip(5).map(|a| a.name.as_str()).collect();
+        let tail: Vec<&str> = m.visible().iter().skip(3).map(|a| a.name.as_str()).collect();
         assert_eq!(tail, vec!["alpha", "mid", "zeta"], "must be sorted, not enumeration order");
         std::fs::remove_dir_all(&root).ok();
     }
 
-    // ── Definitions are byte-identical to Java's ──────────────────────────────
+    // ── Definitions are compiled in ───────────────────────────────────────────
 
-    /// The five files are shared with the Java kernel and must stay in sync. If
-    /// someone edits one side, this fails with the differing file named.
+    /// The built-in definitions must be `include_str!`d, not read from disk at
+    /// runtime. The repository's root `.gitignore` has a bare `*.md` rule, so a
+    /// definition that slipped out of the tree would otherwise fail *silently* —
+    /// an empty roster, with the main agent having nobody to delegate to. Pinning
+    /// the array shape here means deleting or renaming a file is a compile error
+    /// instead of a runtime degradation.
     #[test]
-    fn builtin_definitions_match_the_java_resources() {
-        let java_dir = java_agents_dir();
-        let Some(dir) = java_dir else { return };
-        for (stem, rust_text) in BUILTINS {
-            let path = dir.join(format!("{}.md", stem));
-            let Ok(java_text) = std::fs::read_to_string(&path) else {
-                panic!("{} exists on the Rust side but not at {}", stem, path.display());
-            };
-            assert_eq!(
-                normalise(&java_text),
-                normalise(rust_text),
-                "{}.md diverged from the Java resource",
-                stem
+    fn every_builtin_is_compiled_into_the_binary() {
+        assert_eq!(BUILTINS.len(), 3);
+        for (stem, text) in BUILTINS {
+            assert!(!text.trim().is_empty(), "{stem}.md must not be empty");
+            assert!(
+                text.starts_with("---\n"),
+                "{stem}.md must start with front matter"
             );
         }
-    }
-
-    /// Locate the Java resources directory from either the repo root or the
-    /// module directory (surefire/cargo working directories differ).
-    fn java_agents_dir() -> Option<PathBuf> {
-        let rel = Path::new("gourdai-java/gourd-ai-agent/src/main/resources/META-INF/gourdai/agents");
-        for base in [PathBuf::from("."), PathBuf::from("../.."), PathBuf::from("../../..")] {
-            let p = base.join(rel);
-            if p.is_dir() {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    /// Compare ignoring line-ending style only — content must be identical.
-    fn normalise(s: &str) -> String {
-        s.replace("\r\n", "\n")
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

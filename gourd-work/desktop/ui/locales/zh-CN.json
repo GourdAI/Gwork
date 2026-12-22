@@ -101,7 +101,8 @@
     "backend_start_failed": "后端启动失败：",
     "waiting_for_feishu_message": "等待飞书消息",
     "waiting_for_dingtalk_message": "等待钉钉消息",
-    "subagent_needs_content": "请填写要交给子代理的任务内容，不能只选择子代理。"
+    "subagent_needs_content": "请填写要交给子代理的任务内容，不能只选择子代理。",
+    "subagent_not_found": "未找到子代理 /{0}，已按普通消息发送。"
   },
   "history": {
     "new_chat": "新对话",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "默认",
         "desc": "跟随模型默认行为"
+      },
+      "none": {
+        "label": "关闭",
+        "desc": "关闭思考模式"
+      },
+      "on": {
+        "label": "开启",
+        "desc": "开启思考模式"
       },
       "minimal": {
         "label": "极简",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "运行记录",
-      "view": "运行记录",
-      "close": "关闭",
       "empty": "暂无运行记录",
       "load_failed": "运行记录加载失败",
-      "detail_failed": "本次运行详情加载失败",
-      "open": "点击查看本次执行",
       "just_now": "刚刚",
       "running_hint": "任务正在执行，完成后会自动刷新。",
       "status_completed": "已完成",
@@ -1331,12 +1336,7 @@
       "iteration": "第 {0} 次执行",
       "duration": "耗时 {0}",
       "goal_achieved": "目标已达成",
-      "prompt": "任务指令",
-      "result": "执行结果",
-      "no_result": "本次执行未产出结果",
-      "steps": "工具调用（{0}）",
-      "steps_empty": "本次执行没有工具调用",
-      "open_chat": "在对话中查看"
+      "no_result": "本次执行未产出结果"
     },
     "title": "定时任务",
     "desc": "创建定时任务，让 AI 按计划自动执行。",

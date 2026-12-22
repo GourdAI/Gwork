@@ -43,7 +43,7 @@ func newCaptchaContext(method, path string, body []byte) (*gin.Context, *httptes
 func TestCaptchaCheckClosePasses(t *testing.T) {
 	withProvider(t, common.CaptchaProviderClose)
 	c, w := newCaptchaContext("POST", "/api/user/login", []byte(`{"username":"a"}`))
-	CaptchaCheck()(c)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c)
 	if c.IsAborted() {
 		t.Fatalf("close provider should pass, got %s", w.Body.String())
 	}
@@ -52,7 +52,7 @@ func TestCaptchaCheckClosePasses(t *testing.T) {
 func TestCaptchaCheckSliderMissingTicketAborts(t *testing.T) {
 	withProvider(t, common.CaptchaProviderSlider)
 	c, w := newCaptchaContext("POST", "/api/user/login", []byte(`{"username":"a"}`))
-	CaptchaCheck()(c)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c)
 	if !c.IsAborted() {
 		t.Fatal("missing ticket should abort")
 	}
@@ -66,13 +66,13 @@ func TestCaptchaCheckSliderQueryTicketAndReplay(t *testing.T) {
 	ticket := slidercaptcha.IssueTicketForTest("")
 
 	c, _ := newCaptchaContext("GET", "/api/verification?captcha_ticket="+ticket, nil)
-	CaptchaCheck()(c)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c)
 	if c.IsAborted() {
 		t.Fatal("valid query ticket should pass")
 	}
 
 	c2, _ := newCaptchaContext("GET", "/api/verification?captcha_ticket="+ticket, nil)
-	CaptchaCheck()(c2)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c2)
 	if !c2.IsAborted() {
 		t.Fatal("replayed ticket should be rejected")
 	}
@@ -83,7 +83,7 @@ func TestCaptchaCheckSliderBodyTicket(t *testing.T) {
 	ticket := slidercaptcha.IssueTicketForTest("")
 	body := []byte(`{"captcha_ticket":"` + ticket + `","username":"a"}`)
 	c, _ := newCaptchaContext("POST", "/api/user/login", body)
-	CaptchaCheck()(c)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c)
 	if c.IsAborted() {
 		t.Fatal("valid body ticket should pass")
 	}
@@ -94,7 +94,7 @@ func TestCaptchaCheckSliderIPMismatchRejected(t *testing.T) {
 	ticket := slidercaptcha.IssueTicketForTest("10.0.0.1")
 	// httptest 默认 RemoteAddr 为 192.0.2.1:1234，与 ticket 绑定 IP 不一致
 	c, _ := newCaptchaContext("GET", "/api/verification?captcha_ticket="+ticket, nil)
-	CaptchaCheck()(c)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c)
 	if !c.IsAborted() {
 		t.Fatal("ip mismatch should be rejected")
 	}
@@ -103,7 +103,7 @@ func TestCaptchaCheckSliderIPMismatchRejected(t *testing.T) {
 func TestCaptchaCheckTurnstileWhenEnabled(t *testing.T) {
 	withProvider(t, common.CaptchaProviderTurnstile)
 	c, w := newCaptchaContext("POST", "/api/user/login", []byte(`{}`))
-	CaptchaCheck()(c)
+	CaptchaCheck(slidercaptcha.PurposeLogin)(c)
 	if !c.IsAborted() {
 		t.Fatal("turnstile without token should abort")
 	}

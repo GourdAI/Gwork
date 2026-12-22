@@ -405,6 +405,27 @@
         persist(newSessionId, picked);
     }
 
+    /* 【2026-12-19 用户拍板】定时任务设置 → 会话（app-loop-runs-monitor.js 调用）。
+       与 applyServerSelection 的区别：那是「服务端回填、已有本端认知就不覆盖」，这里是
+       **任务设置主动套用**，不受 sessionBackfilled 门禁 —— 否则执行会话里用户先前选过
+       连接器，任务设置就永远套不上去（用户报障：底部连接器显示的不是定时任务选中的那套）。 */
+    function applyTaskSelection(sessionId, picked) {
+        if (!sessionId) return;
+        var value = normalizePicked(picked);
+        sessionBackfilled[sessionId] = true;
+        delete pendingToggles[sessionId];
+        sessionPickMap[sessionId] = value.slice();
+        var st = persistStateFor(sessionId);
+        st.base = value.slice();
+        st.baseKnown = true;
+        if (sessionId === currentSessionId()) {
+            currentSession = sessionId;
+            currentPicked = value.slice();
+            render();
+        }
+        persist(sessionId, value.slice());
+    }
+
     function onSessionSwitch(sessionId) {
         sessionId = sessionId || currentSessionId();
         if (sessionId !== currentSession) {
@@ -650,6 +671,7 @@
             return (sessionPickMap[sessionId] || []).slice();
         },
         applyServerSelection: applyServerSelection,
+        applyTaskSelection: applyTaskSelection,
         inheritToSession: inheritToSession,
         onSessionSwitch: onSessionSwitch
     };

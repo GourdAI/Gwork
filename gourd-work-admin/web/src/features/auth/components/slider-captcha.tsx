@@ -23,12 +23,16 @@ import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
 import {
+  type CaptchaPurpose,
   type SliderCaptchaData,
+  type SliderTrail,
   getSliderCaptcha,
   verifySliderCaptcha,
 } from '../captcha-api'
 
 interface SliderCaptchaProps {
+  /** 票据用途：随坐标与轨迹一起提交，服务端签发时写入、消费时比对。 */
+  purpose: CaptchaPurpose
   /** 校验成功：拿到一次性 captcha_ticket */
   onVerified: (ticket: string) => void
   onError?: (message: string) => void
@@ -42,8 +46,12 @@ const MIN_DRAG_PX = 8
 // 不用 ResizeObserver 测 clientWidth：弹窗打开动画期间测量值为 0 或中间值，
 // 会导致 scale=0 → maxOffset=0 → 把手被钳死在起点、完全拖不动。
 const TRACK_WIDTH = 300
+// 轨迹采样上限。服务端拒绝超过 400 个点的请求（防内存/CPU 放大），
+// 客户端先截断，避免真人长时间微调拖出超长数组反而验证失败。
+const MAX_TRAIL_POINTS = 200
 
 export function SliderCaptcha({
+  purpose,
   onVerified,
   onError,
   className,
@@ -64,6 +72,10 @@ export function SliderCaptcha({
   const offsetRef = useRef(0)
   // 拖动状态的同步镜像（同上，pointermove 里读 state 可能拿到旧值导致首帧不动）
   const draggingRef = useRef(false)
+  // 轨迹采样：服务端行为校验要求轨迹与终点坐标自洽（见 captcha-api.ts 的 SliderTrail）。
+  // 用 ref 而非 state：采样在 pointermove 里高频发生，触发重渲染没有意义。
+  const trailRef = useRef<SliderTrail>({ t: [], x: [] })
+  const dragStartAtRef = useRef(0)
 
   const scale = data ? TRACK_WIDTH / data.width : 1
   const maxOffset = data
@@ -77,6 +89,7 @@ export function SliderCaptcha({
     offsetRef.current = 0
     draggingRef.current = false
     setDragging(false)
+    trailRef.current = { t: [], x: [] }
     try {
       const next = await getSliderCaptcha()
       setData(next)
@@ -99,6 +112,33 @@ export function SliderCaptcha({
     setOffset(clamped)
   }
 
+  // 采样当前位移（换算成原图像素，与提交坐标同一口径）。
+  // 时间戳用 performance.now()：单调递增，不会因系统时钟回拨出现乱序，
+  // 而服务端要求严格递增。
+  const sampleTrail = () => {
+    const trail = trailRef.current
+    if (trail.t.length >= MAX_TRAIL_POINTS) return
+    const t = Math.round(performance.now() - dragStartAtRef.current)
+    // 时间戳必须严格递增：服务端对重复/乱序时间戳直接判非法。
+    // 1000Hz 高回报率鼠标在同一毫秒内会触发多次 pointermove，取整后会撞车，
+    // 不去重会把真实用户拦掉。
+    if (trail.t.length > 0 && t <= trail.t[trail.t.length - 1]) return
+    trail.t.push(t)
+    trail.x.push(Math.round(offsetRef.current / scale))
+  }
+
+  // 开一段新轨迹并采样起点。
+  //
+  // 【起点必须是 0】服务端要求轨迹从 0 起步（容差 3px）且终点与提交坐标一致。
+  // 每次按下/首次按键都重开：上一段残留的采样会让本次提交直接被行为校验拒绝。
+  // 起点采样必须在**位移发生之前**调用 —— 否则首个采样点已经是位移后的值
+  // （如 Shift+→ 的 10px），超出起点容差而被判非法。
+  const beginTrail = () => {
+    trailRef.current = { t: [], x: [] }
+    dragStartAtRef.current = performance.now()
+    sampleTrail()
+  }
+
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!data || loading || verifying) return
     e.currentTarget.setPointerCapture(e.pointerId)
@@ -107,11 +147,13 @@ export function SliderCaptcha({
     setDragging(true)
     startXRef.current = e.clientX
     startOffsetRef.current = offsetRef.current
+    beginTrail()
   }
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!draggingRef.current) return
     setDragOffset(startOffsetRef.current + (e.clientX - startXRef.current))
+    sampleTrail()
   }
 
   const finish = async () => {
@@ -126,12 +168,19 @@ export function SliderCaptcha({
       setDragOffset(0)
       return
     }
+    sampleTrail() // 收尾采样：保证轨迹终点与提交坐标一致
     // 显示像素 → 原图像素：tile_x 是滑块起始横坐标，用户移动了 offset/scale
     const originX = data.tile_x + Math.round(offsetRef.current / scale)
     const originY = data.tile_y
     setVerifying(true)
     try {
-      const ticket = await verifySliderCaptcha(data.id, originX, originY)
+      const ticket = await verifySliderCaptcha(
+        data.id,
+        originX,
+        originY,
+        purpose,
+        trailRef.current
+      )
       onVerified(ticket)
     } catch (error) {
       setFailed(true)
@@ -150,27 +199,38 @@ export function SliderCaptcha({
     draggingRef.current = false
     setDragging(false)
     setDragOffset(0)
+    trailRef.current = { t: [], x: [] }
   }
 
-  // 键盘：左右方向键移动（Shift 为 10px），Home 回起点，仅 pointer 路径才在松手时提交；
-  // 键盘移动到位后需按 Enter 提交（与松手等价）。
+  // 键盘：左右方向键移动（Shift 为 10px），Home 回起点；移动到位后按 Enter 提交。
+  //
+  // 【键盘路径同样要采样】服务端行为校验不看输入设备，只看轨迹是否自洽。
+  // 键盘操作产生的也是真实的「逐步位移 + 真实时间戳」，与拖动同构。
+  // 【已知限制】键盘每次按键只产生一个采样点，要凑够服务端要求的最少点数
+  // 需要至少 MinTrailPoints-1 次方向键按压；纯键盘用户会觉得繁琐。
+  // 这是刻意的取舍：放宽点数下限等于给脚本开口子，而滑块本身以指针拖动为主。
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!data || busy) return
     const step = e.shiftKey ? 10 : 2
     switch (e.key) {
       case 'ArrowRight':
-        e.preventDefault()
-        finishingRef.current = false
-        setDragOffset(offsetRef.current + step)
-        break
       case 'ArrowLeft':
         e.preventDefault()
         finishingRef.current = false
-        setDragOffset(offsetRef.current - step)
+        if (!draggingRef.current) {
+          draggingRef.current = true
+          setDragging(true)
+          beginTrail() // 先采起点（位移发生前），再移动
+        }
+        setDragOffset(
+          offsetRef.current + (e.key === 'ArrowRight' ? step : -step)
+        )
+        sampleTrail()
         break
       case 'Home':
         e.preventDefault()
         setDragOffset(0)
+        sampleTrail()
         break
       case 'Enter':
       case ' ':
@@ -178,6 +238,7 @@ export function SliderCaptcha({
         if (!draggingRef.current) {
           draggingRef.current = true
           setDragging(true)
+          beginTrail() // 未移动过直接提交：轨迹只有起点，会被点数下限拒绝
         }
         void finish()
         break

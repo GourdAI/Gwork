@@ -48,7 +48,11 @@ fn upload_progress_printer<'a>(
 ) -> impl FnMut(u64, u64) + Send + 'a {
     let mut last_pct = u32::MAX;
     move |done: u64, total: u64| {
-        let pct = if total == 0 { 100 } else { (done * 100 / total) as u32 };
+        let pct = if total == 0 {
+            100
+        } else {
+            (done * 100 / total) as u32
+        };
         let finished = total == 0 || done >= total;
         if !finished && pct != 0 && pct % 5 != 0 {
             return;
@@ -134,7 +138,9 @@ impl ConnectParams {
     fn secrets_key(&self) -> String {
         match self.channel_kind() {
             #[cfg(target_os = "windows")]
-            Ok(ChannelKind::Wsl) => secrets::entry_key(&format!("wsl:{}", self.host), 0, &self.user),
+            Ok(ChannelKind::Wsl) => {
+                secrets::entry_key(&format!("wsl:{}", self.host), 0, &self.user)
+            }
             _ => secrets::entry_key(&self.host, self.port.unwrap_or(22), &self.user),
         }
     }
@@ -147,9 +153,19 @@ impl ConnectParams {
             return; // 未知通道在 connect 主体报错，这里不抢先
         }
         let need_password = self.auth_type == "password"
-            && self.password.as_deref().map(str::trim).unwrap_or("").is_empty();
+            && self
+                .password
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
         let need_passphrase = self.auth_type == "key"
-            && self.passphrase.as_deref().map(str::trim).unwrap_or("").is_empty();
+            && self
+                .passphrase
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
         if !need_password && !need_passphrase {
             return;
         }
@@ -214,7 +230,12 @@ impl ConnectParams {
     /// 在主连接选 key 认证时永远填不出跳板机凭据（死路）。补上私钥回退后，
     /// 「主/跳板机同一把 key」的最常见拓扑（ssh -J 默认行为）开箱即用。
     fn jump(&self) -> Result<Option<ssh::JumpHost>> {
-        let Some(host) = self.jump_host.as_deref().map(str::trim).filter(|h| !h.is_empty()) else {
+        let Some(host) = self
+            .jump_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        else {
             return Ok(None);
         };
         let user = self
@@ -238,7 +259,10 @@ impl ConnectParams {
                     .filter(|p| !p.trim().is_empty())
                     .or_else(|| self.key_path.clone())
                     .ok_or_else(|| anyhow!("跳板机缺少私钥路径（默认复用主连接私钥）"))?,
-                passphrase: self.jump_passphrase.clone().or_else(|| self.passphrase.clone()),
+                passphrase: self
+                    .jump_passphrase
+                    .clone()
+                    .or_else(|| self.passphrase.clone()),
             },
             other => return Err(anyhow!("跳板机不支持认证方式: {}", other)),
         };
@@ -413,7 +437,8 @@ fn random_credentials() -> (String, String) {
     let user = "gwork".to_string();
     let pass: String = (0..24)
         .map(|_| {
-            const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            const ALPHABET: &[u8] =
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
             let idx = rand::thread_rng().gen_range(0..ALPHABET.len());
             ALPHABET[idx] as char
         })
@@ -543,7 +568,9 @@ pub async fn connect(
                 .await
                 .unwrap_or(0);
                 if !mirror_sync_needed(remote_gen, local_gen) {
-                    existing.refs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    existing
+                        .refs
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     progress(format!(
                         "[remote] 复用已有连接 {}（镜像世代 {} 一致）",
                         reuse_key, local_gen
@@ -578,7 +605,9 @@ pub async fn connect(
                     existing
                         .last_repush_ms
                         .store(now_epoch_ms(), std::sync::atomic::Ordering::SeqCst);
-                    existing.refs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    existing
+                        .refs
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     progress(format!(
                         "[remote] 复用已有连接 {}（镜像已重推，世代 {}）",
                         reuse_key, gen
@@ -632,7 +661,10 @@ async fn connect_ssh(
     } else {
         SshSession::connect(target.clone(), &auth).await?
     };
-    progress(format!("[remote] SSH 已连接（用户 {}），探测环境…", target.user));
+    progress(format!(
+        "[remote] SSH 已连接（用户 {}），探测环境…",
+        target.user
+    ));
 
     // ── detect ─────────────────────────────────────────────────────────
     let env = deploy::detect(&session).await?;
@@ -661,8 +693,7 @@ async fn connect_ssh(
     // 【2026-10-10 154 事故修复】隧道先建、就绪探活改走数据面 HTTP（旧顺序
     // 是远端 shell 探端口先于隧道——探针原语不可靠且探不到隧道健康）。
     // direct-tcpip 的目标地址是「远端视角」——远端后端只听远端回环，恒传 127.0.0.1
-    let tunnel = match Tunnel::start(session.handle(), remote_port, "127.0.0.1".to_string()).await
-    {
+    let tunnel = match Tunnel::start(session.handle(), remote_port, "127.0.0.1".to_string()).await {
         Ok(t) => t,
         Err(e) => {
             kill_started_backend_best_effort(&session, pid, progress).await;
@@ -860,7 +891,10 @@ async fn connect_preinstalled(
         if flavor == deploy::KernelFlavor::Rust {
             let local_version = env!("CARGO_PKG_VERSION");
             if deploy::preinstalled_version_matches(&version, local_version) {
-                progress(format!("[remote] 预装版与桌面端版本一致（{}）", local_version));
+                progress(format!(
+                    "[remote] 预装版与桌面端版本一致（{}）",
+                    local_version
+                ));
             } else {
                 progress(format!(
                     "[remote] 提示：预装版 {} 与桌面端 {} 不一致；如遇行为异常可在服务器上重新安装 gwork",
@@ -894,8 +928,7 @@ async fn connect_preinstalled(
     };
     progress(format!("[remote] 远端后端 PID={}", pid));
 
-    let tunnel = match Tunnel::start(session.handle(), remote_port, "127.0.0.1".to_string()).await
-    {
+    let tunnel = match Tunnel::start(session.handle(), remote_port, "127.0.0.1".to_string()).await {
         Ok(t) => t,
         Err(e) => {
             kill_started_backend_best_effort(&session, pid, progress).await;
@@ -968,7 +1001,10 @@ async fn deploy_and_switch(
             fingerprint
         ));
     } else {
-        progress(format!("[remote] 首次部署 {}（上传内核二进制 …）", fingerprint));
+        progress(format!(
+            "[remote] 首次部署 {}（上传内核二进制 …）",
+            fingerprint
+        ));
     }
 
     let tar_bytes = build_deploy_tar(&kernel_bytes)?;
@@ -1053,7 +1089,12 @@ async fn wait_backend_ready_with_cap(
                 local_port
             ));
         }
-        match client.get(&url).header("Authorization", auth.clone()).send().await {
+        match client
+            .get(&url)
+            .header("Authorization", auth.clone())
+            .send()
+            .await
+        {
             Ok(resp) => {
                 progress(format!(
                     "[remote] 远端后端已就绪（{}s，HTTP {}）",
@@ -1089,7 +1130,10 @@ async fn kill_started_backend_best_effort(
     pid: u32,
     progress: &mut (dyn FnMut(String) + Send),
 ) {
-    progress(format!("[remote] 连接失败，回收已启动的远端后端 PID={} …", pid));
+    progress(format!(
+        "[remote] 连接失败，回收已启动的远端后端 PID={} …",
+        pid
+    ));
     match exec_ch.exec(&deploy::backend_stop_command(pid)).await {
         Ok(_) => progress(format!("[remote] 已回收远端后端 PID={}", pid)),
         Err(e) => progress(format!(
@@ -1359,10 +1403,7 @@ async fn register_connection(
                 let _ = teardown_control
                     .exec(&deploy::backend_stop_command(teardown_pid))
                     .await;
-                tracing::info!(
-                    "[remote] 镜像屏障失败，已回收远端后端 PID={}",
-                    teardown_pid
-                );
+                tracing::info!("[remote] 镜像屏障失败，已回收远端后端 PID={}", teardown_pid);
             }
             teardown_control.shutdown().await;
         });
@@ -1374,13 +1415,9 @@ async fn register_connection(
     // 屏障通过：记录远端回报的镜像世代，作为后续「复用校验 / 心跳自愈」的比对基准。
     // 取不到（旧远端无该端点）记 0 = 未知，按 mirror_sync_needed 的口径下次仍会重推
     // （幂等，无害）；反之记一个假世代会让「远端丢镜像」永远查不出来。
-    let mirror_gen = mirror::fetch_generation(
-        conn.local_port(),
-        &conn.auth_user,
-        &conn.auth_pass,
-    )
-    .await
-    .unwrap_or(0);
+    let mirror_gen = mirror::fetch_generation(conn.local_port(), &conn.auth_user, &conn.auth_pass)
+        .await
+        .unwrap_or(0);
     if mirror_gen == 0 {
         tracing::warn!(
             "[remote] 连接 {} 镜像已推送但取不到远端世代号（远端可能是不支持 \
@@ -1410,7 +1447,10 @@ async fn register_connection(
                 tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                 let conns = CONNECTIONS.lock().await;
                 let Some(c) = conns.get(&ka_id) else { return }; // 连接已销毁
-                if c.health_generation.load(std::sync::atomic::Ordering::SeqCst) != ka_gen {
+                if c.health_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != ka_gen
+                {
                     return; // 被新代连接取代，新循环已接管
                 }
             }
@@ -1430,11 +1470,7 @@ fn existing_outcome(conn: &RemoteConnection) -> ConnectOutcome {
         platform: conn.env.platform.clone(),
         arch: conn.env.arch.clone(),
         java: conn.env.java.clone(),
-        deployed_fingerprint: conn
-            .env
-            .current_fingerprint
-            .clone()
-            .unwrap_or_default(),
+        deployed_fingerprint: conn.env.current_fingerprint.clone().unwrap_or_default(),
         auth_header: conn.basic_auth_header(),
         remote: true,
     }
@@ -1558,7 +1594,11 @@ pub async fn shutdown_all() {
 /// 就是误导）。control 面本来就持有真实展示名，加两个字段即可。
 pub async fn state_of(connection_id: &str) -> Result<serde_json::Value> {
     let conns = CONNECTIONS.lock().await;
-    Ok(state_value_with(conns.get(connection_id), connection_id, true))
+    Ok(state_value_with(
+        conns.get(connection_id),
+        connection_id,
+        true,
+    ))
 }
 
 /// 枚举全部注册中的连接（方案B）：元素形状与 `state_of` 一致，**但剔除 authHeader**。
@@ -1738,9 +1778,9 @@ fn spawn_health_probe(app: tauri::AppHandle, connection_id: String, generation: 
                 conns.get(&connection_id).cloned()
             };
             let Some(conn) = conn else { return }; // 已销毁（正常退出路径）
-            // 代际守卫：同 connectionId 的连接被重建（重连）后，旧循环自退——
-            // 否则旧循环拿已死的旧控制面探活必失败，会把刚建好的新连接
-            // 误置 Disconnected 并摘除其路由（新循环已接管，codereview P1）。
+                                                   // 代际守卫：同 connectionId 的连接被重建（重连）后，旧循环自退——
+                                                   // 否则旧循环拿已死的旧控制面探活必失败，会把刚建好的新连接
+                                                   // 误置 Disconnected 并摘除其路由（新循环已接管，codereview P1）。
             if conn
                 .health_generation
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -1805,13 +1845,10 @@ fn spawn_health_probe(app: tauri::AppHandle, connection_id: String, generation: 
             let local_gen = conn
                 .mirror_generation
                 .load(std::sync::atomic::Ordering::SeqCst);
-            let remote_gen = mirror::fetch_generation(
-                conn.local_port(),
-                &conn.auth_user,
-                &conn.auth_pass,
-            )
-            .await
-            .unwrap_or(0);
+            let remote_gen =
+                mirror::fetch_generation(conn.local_port(), &conn.auth_user, &conn.auth_pass)
+                    .await
+                    .unwrap_or(0);
             if mirror_sync_needed(remote_gen, local_gen) {
                 // 冷却闸：远端不支持世代端点时 remote_gen 恒 0 → 每轮都判定需同步，
                 // 没冷却就是 10s 一次全量重推（MB 级载荷）刷爆数据面。
@@ -1965,8 +2002,7 @@ pub async fn remote_connect(
         if let Some(secret) = secret {
             let key = secrets_key.clone();
             let store_res =
-                tauri::async_runtime::spawn_blocking(move || secrets::store(&key, &secret))
-                    .await;
+                tauri::async_runtime::spawn_blocking(move || secrets::store(&key, &secret)).await;
             match store_res {
                 Ok(Ok(())) => tracing::info!("[remote] 凭据已存入 OS 凭据库（{}）", secrets_key),
                 Ok(Err(e)) => tracing::warn!("[remote] 凭据入库失败（连接不受影响）: {}", e),
@@ -1976,8 +2012,9 @@ pub async fn remote_connect(
     }
 
     match res {
-        Ok(outcome) => serde_json::to_value(outcome)
-            .map_err(|e| format!("序列化连接结果失败: {}", e)),
+        Ok(outcome) => {
+            serde_json::to_value(outcome).map_err(|e| format!("序列化连接结果失败: {}", e))
+        }
         Err(e) => Err(format!("{:#}", e)),
     }
 }
@@ -2022,8 +2059,9 @@ pub async fn remote_reconnect(
         connect(app, params, &mut push).await
     };
     match res {
-        Ok(outcome) => serde_json::to_value(outcome)
-            .map_err(|e| format!("序列化连接结果失败: {}", e)),
+        Ok(outcome) => {
+            serde_json::to_value(outcome).map_err(|e| format!("序列化连接结果失败: {}", e))
+        }
         Err(e) => Err(format!("{:#}", e)),
     }
 }
@@ -2031,7 +2069,9 @@ pub async fn remote_reconnect(
 /// 查询连接状态。
 #[tauri::command]
 pub async fn remote_state(connection_id: String) -> Result<serde_json::Value, String> {
-    state_of(&connection_id).await.map_err(|e| format!("{:#}", e))
+    state_of(&connection_id)
+        .await
+        .map_err(|e| format!("{:#}", e))
 }
 
 /// 枚举当前注册表里的全部连接（方案B / 契约 §1.1）。
@@ -2049,7 +2089,10 @@ pub async fn remote_list() -> Result<Vec<serde_json::Value>, String> {
 /// 服务器确认换钥（如重装）后由前端在指纹拒绝错误下提供入口；清除后重连
 /// 回到首连自动信任流程。返回 { removed } 删除条数（0 = 本无记录，幂等）。
 #[tauri::command]
-pub async fn remote_forget_host(host: String, port: Option<u16>) -> Result<serde_json::Value, String> {
+pub async fn remote_forget_host(
+    host: String,
+    port: Option<u16>,
+) -> Result<serde_json::Value, String> {
     let port = port.unwrap_or(22);
     let host_for_log = host.clone();
     let removed = tokio::task::spawn_blocking(move || {
@@ -2060,7 +2103,9 @@ pub async fn remote_forget_host(host: String, port: Option<u16>) -> Result<serde
     .map_err(|e| format!("{:#}", e))?;
     tracing::info!(
         "[remote] 已忘记主机 {}:{} 的指纹记录（{} 条）",
-        host_for_log, port, removed
+        host_for_log,
+        port,
+        removed
     );
     Ok(serde_json::json!({ "removed": removed }))
 }
@@ -2068,7 +2113,10 @@ pub async fn remote_forget_host(host: String, port: Option<u16>) -> Result<serde
 /// 手动重推模型镜像（远程工作区 P4 方案 A）：本地改完配置后无需重连。
 /// 返回推送结果描述（成功/失败原因），前端 toast 展示。
 #[tauri::command]
-pub async fn remote_mirror_sync(app: tauri::AppHandle, connection_id: String) -> Result<serde_json::Value, String> {
+pub async fn remote_mirror_sync(
+    app: tauri::AppHandle,
+    connection_id: String,
+) -> Result<serde_json::Value, String> {
     let conn = {
         let conns = CONNECTIONS.lock().await;
         conns.get(&connection_id).cloned()
@@ -2090,7 +2138,13 @@ pub async fn remote_mirror_sync(app: tauri::AppHandle, connection_id: String) ->
                 &serde_json::json!({ "line": line, "connectionId": progress_id }),
             );
         };
-        mirror::push_with_progress(conn.local_port(), &conn.auth_user, &conn.auth_pass, &mut push).await
+        mirror::push_with_progress(
+            conn.local_port(),
+            &conn.auth_user,
+            &conn.auth_pass,
+            &mut push,
+        )
+        .await
     };
     // 手动同步成功后必须刷新世代基准（屏障语义第②/③条的比对基准）。
     // 不刷新的后果：远端世代已因本次推送而 +1，而本地还记着旧值 →
@@ -2146,7 +2200,11 @@ mod tests {
 
     #[test]
     fn host_key_format() {
-        let t = SshTarget { host: "h".into(), port: 22, user: "u".into() };
+        let t = SshTarget {
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+        };
         assert_eq!(host_key_of(&t), "h:22:u");
     }
 
@@ -2182,7 +2240,11 @@ mod tests {
         );
         // ② 复用检查必须用 connection_id_of 产出的键查 CONNECTIONS
         //  锚点取生产代码的分节注释（拼接构造，避开本断言字面量自匹配）
-        let reuse_anchor = ["// \u{2500}\u{2500} host ", "\u{590d}\u{7528}\u{68c0}\u{67e5}"].concat();
+        let reuse_anchor = [
+            "// \u{2500}\u{2500} host ",
+            "\u{590d}\u{7528}\u{68c0}\u{67e5}",
+        ]
+        .concat();
         let reuse_seg = src
             .split(reuse_anchor.as_str())
             .nth(1)
@@ -2239,13 +2301,22 @@ mod tests {
             .and_then(|s| s.split("} else {").next())
             .expect("release_all 分支必须存在");
         let update = ["fetch_", "update"].concat();
-        assert!(seg.contains(&update), "一次清零必须用 fetch_update（先 load 再 store 会丢并发加一）");
+        assert!(
+            seg.contains(&update),
+            "一次清零必须用 fetch_update（先 load 再 store 会丢并发加一）"
+        );
         // 行为本质：该分支必须把计数直接写成 0。递减（无论减多少）都不等于清零：
         // refs>1 时只减一个 → 远端后端常驻（白占内存）而徽标已消失，用户无从重试。
         let sub = ["fetch_", "sub"].concat();
-        assert!(!seg.contains(&sub), "release_all 分支不得递减引用（多工作区时断开静默失效）");
+        assert!(
+            !seg.contains(&sub),
+            "release_all 分支不得递减引用（多工作区时断开静默失效）"
+        );
         let zero = ["Some(0),"].concat();
-        assert!(seg.contains(&zero), "release_all 必须原子写零（fetch_update 的目标值就是 0）");
+        assert!(
+            seg.contains(&zero),
+            "release_all 必须原子写零（fetch_update 的目标值就是 0）"
+        );
     }
 
     #[test]
@@ -2259,7 +2330,7 @@ mod tests {
             password: Some("x".into()),
             key_path: None,
             passphrase: None,
-                    jump_host: None,
+            jump_host: None,
             jump_port: None,
             jump_user: None,
             jump_password: None,
@@ -2268,7 +2339,10 @@ mod tests {
         };
         assert!(matches!(p.auth().unwrap(), AuthMethod::Password { .. }));
         // password 缺失要报错
-        let bad = ConnectParams { password: None, ..p.clone() };
+        let bad = ConnectParams {
+            password: None,
+            ..p.clone()
+        };
         assert!(bad.auth().is_err());
 
         let key = ConnectParams {
@@ -2298,7 +2372,7 @@ mod tests {
             password: Some("x".into()),
             key_path: None,
             passphrase: None,
-                    jump_host: None,
+            jump_host: None,
             jump_port: None,
             jump_user: None,
             jump_password: None,
@@ -2320,7 +2394,7 @@ mod tests {
             password: Some("x".into()),
             key_path: None,
             passphrase: None,
-                    jump_host: None,
+            jump_host: None,
             jump_port: None,
             jump_user: None,
             jump_password: None,
@@ -2357,13 +2431,25 @@ mod tests {
         };
         assert_eq!(parse_pid(&r, "t").unwrap(), 12345);
         // 纯 PID（SSH 部署链形态）
-        let r2 = ssh::ExecResult { stdout: "678".into(), stderr: String::new(), exit_code: 0 };
+        let r2 = ssh::ExecResult {
+            stdout: "678".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        };
         assert_eq!(parse_pid(&r2, "t").unwrap(), 678);
         // 无 PID → 报错（带输出尾部）
-        let r3 = ssh::ExecResult { stdout: "no pid here".into(), stderr: String::new(), exit_code: 0 };
+        let r3 = ssh::ExecResult {
+            stdout: "no pid here".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        };
         assert!(parse_pid(&r3, "t").is_err());
         // 非 0 退出码 → 报错
-        let r4 = ssh::ExecResult { stdout: "123".into(), stderr: String::new(), exit_code: 1 };
+        let r4 = ssh::ExecResult {
+            stdout: "123".into(),
+            stderr: String::new(),
+            exit_code: 1,
+        };
         assert!(parse_pid(&r4, "t").is_err());
     }
 
@@ -2384,12 +2470,18 @@ mod tests {
         // 条目名必须是内核二进制名（NUL 填充到 100 字节字段）：远端验收门禁
         // `[ -f staging/gwork ]` 与启动路径 `current/gwork` 都按这个名字找。
         let name_field = &tar[..100];
-        let name = String::from_utf8_lossy(&name_field[..name_field.iter().position(|&b| b == 0).unwrap_or(100)]);
+        let name = String::from_utf8_lossy(
+            &name_field[..name_field.iter().position(|&b| b == 0).unwrap_or(100)],
+        );
         assert_eq!(name, deploy::KERNEL_BIN, "tar 条目名必须与部署契约一致");
         // mode 必须是 0755：内核直接 exec，丢了执行位就是「部署成功、启动
         // permission denied」，而那个失败的表现是 180s 探活超时（根因不可见）。
         let mode = String::from_utf8_lossy(&tar[100..107]).to_string();
-        assert_eq!(mode.trim_end_matches('\0'), "0000755", "内核条目必须带执行位");
+        assert_eq!(
+            mode.trim_end_matches('\0'),
+            "0000755",
+            "内核条目必须带执行位"
+        );
         // size 字段（八进制）与数据长度一致
         let size_field = String::from_utf8_lossy(&tar[124..136]).to_string();
         let size = u64::from_str_radix(size_field.trim_end_matches('\0').trim(), 8).unwrap();
@@ -2407,7 +2499,10 @@ mod tests {
         // 存储字段：148..154 是 6 位八进制（154=NUL，155=空格）
         let stored = String::from_utf8_lossy(&tar[148..154]).to_string();
         let stored_val = u32::from_str_radix(stored.trim(), 8).unwrap();
-        assert_eq!(sum, stored_val, "tar checksum 必须自洽（远端 GNU tar 会校验）");
+        assert_eq!(
+            sum, stored_val,
+            "tar checksum 必须自洽（远端 GNU tar 会校验）"
+        );
         // NUL + 空格填充（154/155），保证 GNU/busybox tar 均识别
         assert_eq!(tar[154], 0, "checksum 第 7 字节必须是 NUL");
         assert_eq!(tar[155], b' ', "checksum 第 8 字节必须是空格");
@@ -2437,7 +2532,7 @@ mod tests {
             password: None,
             key_path: None,
             passphrase: None,
-                    jump_host: None,
+            jump_host: None,
             jump_port: None,
             jump_user: None,
             jump_password: None,
@@ -2447,7 +2542,11 @@ mod tests {
         assert_eq!(p.secrets_key(), "h:2222:u");
         let mut w = p.clone();
         w.channel = Some("preinstalled".into());
-        assert_eq!(w.secrets_key(), "h:2222:u", "预装通道与 SSH 同键（同一身份）");
+        assert_eq!(
+            w.secrets_key(),
+            "h:2222:u",
+            "预装通道与 SSH 同键（同一身份）"
+        );
         #[cfg(target_os = "windows")]
         {
             let mut wsl = p.clone();
@@ -2474,7 +2573,7 @@ mod tests {
             password: None,
             key_path: None,
             passphrase: None,
-                    jump_host: None,
+            jump_host: None,
             jump_port: None,
             jump_user: None,
             jump_password: None,
@@ -2573,16 +2672,24 @@ mod tests {
         remember_params("b.example:2222:u", &pb).await;
         let id_b = connection_id_of("b.example:2222:u");
         // 核心：后连的 B 不得覆盖 A 的参数
-        assert_eq!(reconnect_params(Some(id_a.clone())).await.unwrap().host, "a.example");
+        assert_eq!(
+            reconnect_params(Some(id_a.clone())).await.unwrap().host,
+            "a.example"
+        );
         assert_eq!(
             reconnect_params(Some(id_a.clone())).await.unwrap().port,
             Some(22)
         );
-        assert_eq!(reconnect_params(Some(id_b.clone())).await.unwrap().host, "b.example");
+        assert_eq!(
+            reconnect_params(Some(id_b.clone())).await.unwrap().host,
+            "b.example"
+        );
         // None = 最近写入（此处是 B）
         assert_eq!(reconnect_params(None).await.unwrap().host, "b.example");
         // 未知 id：必须报错且消息带上该 id（前端据此把死连接从注册表摘除）
-        let err = reconnect_params(Some("rc-nope".to_string())).await.unwrap_err();
+        let err = reconnect_params(Some("rc-nope".to_string()))
+            .await
+            .unwrap_err();
         assert_eq!(err, "unknown connection: rc-nope");
 
         LAST_PARAMS.lock().await.clear();
@@ -2609,7 +2716,10 @@ mod tests {
         assert_eq!(connection_id_of_params(&pre), connection_id_of_params(&ssh));
         // 端口缺省 22 与显式 22 同键（target() 的 unwrap_or 口径）
         let no_port = params_of(None, "h", None);
-        assert_eq!(connection_id_of_params(&no_port), connection_id_of_params(&ssh));
+        assert_eq!(
+            connection_id_of_params(&no_port),
+            connection_id_of_params(&ssh)
+        );
         // 未知通道：None（连接注定失败，错误由 connect 主体报，不抢先造第二个）
         let bad = params_of(Some("carrier-pigeon"), "h", Some(22));
         assert_eq!(connection_id_of_params(&bad), None);
@@ -2680,7 +2790,9 @@ mod tests {
         let list = list_all().await;
         assert_eq!(list.len(), 2, "注册表两条必须全部枚举出来");
         assert_eq!(
-            list.iter().map(|v| v["connectionId"].as_str().unwrap_or("")).collect::<Vec<_>>(),
+            list.iter()
+                .map(|v| v["connectionId"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>(),
             vec!["rc-wsl:a-distro:u", "rc-wsl:z-distro:u"],
             "枚举顺序必须按 connectionId 稳定（前端分组树/扇出以它为序）"
         );
@@ -2775,8 +2887,7 @@ mod tests {
             main_src.contains(&handler_anchor),
             "remote_list 必须注册进 generate_handler!（否则 invoke 报 command not found）"
         );
-        let acl_anchor = ["\"remote_", "list\""]
-            .concat();
+        let acl_anchor = ["\"remote_", "list\""].concat();
         assert!(
             build_src.contains(&acl_anchor),
             "remote_list 必须登记进 build.rs 的 COMMANDS（否则远程源下被 ACL 静默拒绝）"
@@ -2828,7 +2939,9 @@ mod tests {
     }
     impl MockChannel {
         fn new() -> Self {
-            Self { execs: std::sync::Mutex::new(Vec::new()) }
+            Self {
+                execs: std::sync::Mutex::new(Vec::new()),
+            }
         }
     }
     struct MockUploader;
@@ -2851,8 +2964,16 @@ mod tests {
             self.execs.lock().unwrap().push(command.to_string());
             // L4 自装脚本以 echo INSTALLED 收尾：Mock 对 Adoptium 命令回该标记，
             // 使解析链能走完（否则 stdout 空会被当安装失败）
-            let stdout = if command.contains("adoptium") { "INSTALLED".into() } else { String::new() };
-            Ok(ssh::ExecResult { exit_code: 0, stdout, stderr: String::new() })
+            let stdout = if command.contains("adoptium") {
+                "INSTALLED".into()
+            } else {
+                String::new()
+            };
+            Ok(ssh::ExecResult {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
         }
         fn uploader(&self) -> Box<dyn deploy::DeployUploader> {
             Box::new(MockUploader)
@@ -2886,7 +3007,11 @@ mod tests {
         // pct=0,5,10,…,95 各一行 + 完成行（100%）= 21 行
         assert_eq!(lines.len(), 21, "{:?}", lines);
         assert!(lines[0].contains("0%"), "{}", lines[0]);
-        assert!(lines.last().unwrap().contains("100%"), "{}", lines.last().unwrap());
+        assert!(
+            lines.last().unwrap().contains("100%"),
+            "{}",
+            lines.last().unwrap()
+        );
         // 空包：total=0 直接完成一行
         let mut lines2: Vec<String> = Vec::new();
         {
@@ -2913,7 +3038,12 @@ mod tests {
         let b = next_health_generation();
         let c = next_health_generation();
         assert!(a >= 1, "代际从 1 起（0 留给未分配语义）：{}", a);
-        assert!(b > a, "连续分配必须严格递增（旧循环快照必小于新连接值）：{} !> {}", b, a);
+        assert!(
+            b > a,
+            "连续分配必须严格递增（旧循环快照必小于新连接值）：{} !> {}",
+            b,
+            a
+        );
         assert!(c > b, "连续分配必须严格递增：{} !> {}", c, b);
     }
 
@@ -2938,7 +3068,8 @@ mod tests {
             "分配的全局代际必须写回连接对象（探活/保活循环查表比对的正是它）"
         );
         assert!(
-            !seg.contains("health_generation\n            .fetch_add(1") && !seg.contains(".health_generation\n        .fetch_add(1"),
+            !seg.contains("health_generation\n            .fetch_add(1")
+                && !seg.contains(".health_generation\n        .fetch_add(1"),
             "不得保留「新对象 fetch_add(1)」旧形态（恒为 1 碰撞根因）"
         );
     }
@@ -2963,7 +3094,10 @@ mod tests {
         );
         // ② local=0 && remote>0：本地无记录但远端有镜像（另一台桌面端推的，或
         // 本地记录丢失）→ 仍须同步：本地无法确认远端那份是不是自己的配置。
-        assert!(mirror_sync_needed(5, 0), "local=0 恒需同步（remote 为何值都不改变结论）");
+        assert!(
+            mirror_sync_needed(5, 0),
+            "local=0 恒需同步（remote 为何值都不改变结论）"
+        );
         // ③ 相等非零：唯一可以安心复用的形态。
         assert!(
             !mirror_sync_needed(7, 7),
@@ -2974,7 +3108,10 @@ mod tests {
         assert!(mirror_sync_needed(3, 7), "remote < local 必须重推");
         // ⑤ remote > local：远端被其它客户端推过更新的镜像 → 本地记录已失真，
         // 重推一次把两边拉齐（推送是幂等替换语义，多推一次无害）。
-        assert!(mirror_sync_needed(9, 7), "remote > local 必须重推（本地记录已失真）");
+        assert!(
+            mirror_sync_needed(9, 7),
+            "remote > local 必须重推（本地记录已失真）"
+        );
         // ⑥ local>0 && remote=0：核心场景——远端进程复活（OOM 被杀后重拉/手动
         // 重启），镜像随旧进程一起没了，而数据面 HTTP 探活照样通过。
         assert!(
@@ -3003,7 +3140,11 @@ mod tests {
         let msg = barrier_error_message(false, "远端未接受镜像（code=400）")
             .expect("synced=false 必须产出错误消息");
         assert!(msg.contains("屏障"), "必须讲清「为何连接被废」: {}", msg);
-        assert!(msg.contains("可重试"), "必须给出出口（重试安全：远端后端已回收）: {}", msg);
+        assert!(
+            msg.contains("可重试"),
+            "必须给出出口（重试安全：远端后端已回收）: {}",
+            msg
+        );
         assert!(
             msg.contains("远端未接受镜像（code=400）"),
             "具体原因必须透传（用户靠它区分「本机没配模型」与「远端拒绝」）: {}",
@@ -3011,7 +3152,11 @@ mod tests {
         );
         // 空原因也不得 panic / 不得产出空消息
         let empty = barrier_error_message(false, "").unwrap();
-        assert!(!empty.trim().is_empty(), "原因缺失时仍须有可读文案: {}", empty);
+        assert!(
+            !empty.trim().is_empty(),
+            "原因缺失时仍须有可读文案: {}",
+            empty
+        );
     }
 
     /// 【源码契约】屏障必须是 fail-closed：推送 await、失败走 Err、三调用点直传。
@@ -3031,7 +3176,10 @@ mod tests {
             .expect("register_connection 必须存在");
         // 切到下一个顶层项为止（existing_outcome 紧接在 register_connection 之后）：
         // 用固定字符数窗口会在函数变长后静默漏检尾部断言（恒假绿）。
-        let reg_body = reg_seg.split("fn existing_outcome").next().unwrap_or(reg_seg);
+        let reg_body = reg_seg
+            .split("fn existing_outcome")
+            .next()
+            .unwrap_or(reg_seg);
         assert!(
             reg_body.contains(&sig),
             "register_connection 必须返回 Result<ConnectOutcome>（屏障语义的前提）"
@@ -3042,16 +3190,26 @@ mod tests {
             reg_body.contains(&push_call),
             "屏障推送必须走带原因回报的变体（只回 bool 就写不出可排查的失败消息）"
         );
-        let spawn_push = ["spawn(async move {\n            let synced = mirror::", "push"].concat();
+        let spawn_push = [
+            "spawn(async move {\n            let synced = mirror::",
+            "push",
+        ]
+        .concat();
         assert!(
             !src.contains(&spawn_push),
             "镜像推送不得回退到 spawn（异步失败无人接收 = 屏障形同虚设）"
         );
         // ③ 失败必须回收远端后端 + 摘表 + 摘路由（漏任一件都是更难查的半死形态）
         let stop = ["deploy::backend_stop", "_command(teardown_pid)"].concat();
-        assert!(reg_body.contains(&stop), "屏障失败必须 kill 远端后端（否则重试累积孤儿 java）");
+        assert!(
+            reg_body.contains(&stop),
+            "屏障失败必须 kill 远端后端（否则重试累积孤儿 java）"
+        );
         let unreg = ["unregister_remote", "_connection(&connection_id)"].concat();
-        assert!(reg_body.contains(&unreg), "屏障失败必须摘路由（否则请求灌进已死隧道 → 全 502）");
+        assert!(
+            reg_body.contains(&unreg),
+            "屏障失败必须摘路由（否则请求灌进已死隧道 → 全 502）"
+        );
         assert!(
             reg_body.contains("conns.remove(&connection_id)"),
             "屏障失败必须摘表（否则重试时复用分支命中一条后端已 kill 的死连接）"
@@ -3063,7 +3221,12 @@ mod tests {
             "三通道调用点不得再用 Ok(...) 包装（屏障 Err 会被吾掉，fail-closed 失效）"
         );
         assert_eq!(
-            src.matches(["register_connection(app, host_key, conn)", ".await"].concat().as_str()).count(),
+            src.matches(
+                ["register_connection(app, host_key, conn)", ".await"]
+                    .concat()
+                    .as_str()
+            )
+            .count(),
             3,
             "三通道（SSH/WSL/预装）均必须直接传播 register_connection 的 Result"
         );
@@ -3082,7 +3245,14 @@ mod tests {
         let probe_seg = src
             .split(["fn spawn_health", "_probe("].concat().as_str())
             .nth(1)
-            .and_then(|s| s.split(["// \u{2500}\u{2500}\u{2500} Tauri ", "Commands"].concat().as_str()).next())
+            .and_then(|s| {
+                s.split(
+                    ["// \u{2500}\u{2500}\u{2500} Tauri ", "Commands"]
+                        .concat()
+                        .as_str(),
+                )
+                .next()
+            })
             .expect("探活循环必须存在");
         // 自愈段必须存在且走世代判定（不得自己另写一套比对）
         assert!(
@@ -3113,8 +3283,7 @@ mod tests {
             "冷却阈值必须用命名常量（魔术数字会被随手改小，刷爆数据面）"
         );
         assert_eq!(
-            MIRROR_REPUSH_COOLDOWN_MS,
-            60_000,
+            MIRROR_REPUSH_COOLDOWN_MS, 60_000,
             "冷却拍板值 = 60s（远端进程复活后一分钟内自愈，且最坏每分钟一次重推）"
         );
         // 终态帧必须发（前端据此决定要不要打扰用户；只写日志 = 哑故障）
@@ -3134,7 +3303,14 @@ mod tests {
         let src = include_str!("mod.rs");
         // ① 复用分支：校验 + 重推 + 刷新世代（且重推失败不得加 refs）
         let reuse_seg = src
-            .split(["// \u{2500}\u{2500} host ", "\u{590d}\u{7528}\u{68c0}\u{67e5}"].concat().as_str())
+            .split(
+                [
+                    "// \u{2500}\u{2500} host ",
+                    "\u{590d}\u{7528}\u{68c0}\u{67e5}",
+                ]
+                .concat()
+                .as_str(),
+            )
             .nth(1)
             .and_then(|s| s.split("match kind {").next())
             .expect("host 复用段必须存在");
@@ -3164,10 +3340,18 @@ mod tests {
         let sync_seg = src
             .split(["pub async fn remote_mirror", "_sync("].concat().as_str())
             .nth(1)
-            .and_then(|s| s.split(["/// \u{5217}\u{51fa}\u{672c}\u{673a} WSL "].concat().as_str()).next())
+            .and_then(|s| {
+                s.split(
+                    ["/// \u{5217}\u{51fa}\u{672c}\u{673a} WSL "]
+                        .concat()
+                        .as_str(),
+                )
+                .next()
+            })
             .expect("remote_mirror_sync 必须存在");
         assert!(
-            sync_seg.contains("if ok {") && sync_seg.contains(["mirror_generation"].concat().as_str()),
+            sync_seg.contains("if ok {")
+                && sync_seg.contains(["mirror_generation"].concat().as_str()),
             "手动同步成功后必须刷新世代（否则心跳会反复重推同一份镜像）"
         );
         // ③ 首推（register_connection）也必须记世代，否则复用校验永远拿到 local=0
@@ -3175,7 +3359,10 @@ mod tests {
             .split(["async fn register", "_connection("].concat().as_str())
             .nth(1)
             .expect("register_connection 必须存在");
-        let reg_body = reg_seg.split("fn existing_outcome").next().unwrap_or(reg_seg);
+        let reg_body = reg_seg
+            .split("fn existing_outcome")
+            .next()
+            .unwrap_or(reg_seg);
         assert!(
             reg_body.contains(["mirror::fetch", "_generation("].concat().as_str())
                 && reg_body.contains(["mirror_generation"].concat().as_str()),
@@ -3193,17 +3380,33 @@ mod tests {
             .and_then(|s| s.split("}").next())
             .expect("RemoteConnection 结构体必须存在");
         assert!(
-            struct_seg.contains(["pub mirror_generation: std::sync::atomic::", "AtomicU64"].concat().as_str()),
+            struct_seg.contains(
+                ["pub mirror_generation: std::sync::atomic::", "AtomicU64"]
+                    .concat()
+                    .as_str()
+            ),
             "镜像世代字段必须存在（屏障比对基准）"
         );
         assert!(
-            struct_seg.contains(["pub last_repush_ms: std::sync::atomic::", "AtomicU64"].concat().as_str()),
+            struct_seg.contains(
+                ["pub last_repush_ms: std::sync::atomic::", "AtomicU64"]
+                    .concat()
+                    .as_str()
+            ),
             "重推冷却时间戳字段必须存在（心跳自愈的节流闸）"
         );
         // 构造点全覆盖：漏一处就是编译错（结构体字面量必须穷举字段），但测试构造点
         // 同样要跟上，否则 cargo test 直接编不过——这里只锁「生产构造点数量」防回退。
         assert_eq!(
-            src.matches(["mirror_generation: std::sync::atomic::AtomicU64::", "new(0)"].concat().as_str()).count(),
+            src.matches(
+                [
+                    "mirror_generation: std::sync::atomic::AtomicU64::",
+                    "new(0)"
+                ]
+                .concat()
+                .as_str()
+            )
+            .count(),
             5,
             "三通道构造点 + 两个测试构造点都必须初始化世代字段"
         );
@@ -3249,10 +3452,16 @@ mod tests {
         };
 
         // 1. SSH 连接 + 认证
-        let target = SshTarget { host: host.clone(), port, user: user.clone() };
+        let target = SshTarget {
+            host: host.clone(),
+            port,
+            user: user.clone(),
+        };
         let session = SshSession::connect(
             target.clone(),
-            &AuthMethod::Password { password: pass.clone() },
+            &AuthMethod::Password {
+                password: pass.clone(),
+            },
         )
         .await
         .expect("SSH 连接必须成功");
@@ -3299,16 +3508,18 @@ mod tests {
                 let buf = vec![0x41u8; size_kb * 1024];
                 let path = format!("/tmp/gwork-e2e-probe-{}.bin", size_kb);
                 let t0 = std::time::Instant::now();
-                let res = handle
-                    .upload(&path, buf, &mut |_, _| {})
-                    .await;
+                let res = handle.upload(&path, buf, &mut |_, _| {}).await;
                 let ms = t0.elapsed().as_millis();
                 sink(format!(
                     "[e2e] 探针 {}KB → {}（{}ms，{:.1} KB/s）",
                     size_kb,
                     if res.is_ok() { "OK" } else { "ERR" },
                     ms,
-                    if ms > 0 { (size_kb as f64) / (ms as f64) * 1000.0 } else { 0.0 }
+                    if ms > 0 {
+                        (size_kb as f64) / (ms as f64) * 1000.0
+                    } else {
+                        0.0
+                    }
                 ));
                 let _ = session
                     .exec(&format!("rm -f {}", ssh::shell_quote(&path)))
@@ -3327,9 +3538,12 @@ mod tests {
 
         // 5. 启动远端后端 + 探活
         let (auth_user, auth_pass) = random_credentials();
-        let remote_port = allocate_remote_port(&session).await.expect("端口分配必须成功");
-        let start_cmd = deploy::backend_start_command(&env, &root, remote_port, &auth_user, &auth_pass)
-            .expect("启动命令必须可构造");
+        let remote_port = allocate_remote_port(&session)
+            .await
+            .expect("端口分配必须成功");
+        let start_cmd =
+            deploy::backend_start_command(&env, &root, remote_port, &auth_user, &auth_pass)
+                .expect("启动命令必须可构造");
         let start_res = session.exec(&start_cmd).await.expect("启动命令必须可执行");
         let pid = parse_pid(&start_res, "e2e start backend").expect("必须拿到 PID");
         sink(format!("[e2e] 远端后端 PID={} port={}", pid, remote_port));
@@ -3365,7 +3579,10 @@ mod tests {
             .expect("项目列表必须可达");
         assert_eq!(list.status(), 200, "项目列表必须 200");
         let list_body = list.text().await.unwrap_or_default();
-        sink(format!("[e2e] 项目列表: {}", &list_body[..list_body.len().min(200)]));
+        sink(format!(
+            "[e2e] 项目列表: {}",
+            &list_body[..list_body.len().min(200)]
+        ));
 
         // 6b. 创建工作空间（写）：父目录用远端 home 下的 e2e 专用目录
         let ws_parent = format!("{}/.gwork-e2e-ws", env.home.trim_end_matches('/'));
@@ -3382,9 +3599,14 @@ mod tests {
             .expect("创建工作空间必须可达");
         let create_status = create.status();
         let create_body = create.text().await.unwrap_or_default();
-        sink(format!("[e2e] create 状态 {} body: {}", create_status, &create_body[..create_body.len().min(300)]));
+        sink(format!(
+            "[e2e] create 状态 {} body: {}",
+            create_status,
+            &create_body[..create_body.len().min(300)]
+        ));
         assert_eq!(create_status, 200, "create 必须 200");
-        let created: serde_json::Value = serde_json::from_str(&create_body).unwrap_or(serde_json::json!({}));
+        let created: serde_json::Value =
+            serde_json::from_str(&create_body).unwrap_or(serde_json::json!({}));
         assert_eq!(
             created.get("code").and_then(|c| c.as_i64()),
             Some(200),
@@ -3497,8 +3719,9 @@ mod tests {
         );
         sink(format!("远端端口 {}", remote_port));
 
-        let start_cmd = deploy::backend_start_command(&env, &root, remote_port, &auth_user, &auth_pass)
-            .expect("启动命令必须可构造");
+        let start_cmd =
+            deploy::backend_start_command(&env, &root, remote_port, &auth_user, &auth_pass)
+                .expect("启动命令必须可构造");
         let start_res = session.exec(&start_cmd).await.expect("启动命令必须可执行");
         let pid = parse_pid(&start_res, "e2e-wsl start backend").expect("必须拿到 PID");
         sink(format!("远端后端 PID={} port={}", pid, remote_port));
@@ -3565,7 +3788,10 @@ mod tests {
             .expect("项目列表必须可达（127.0.0.1 数据面）");
         assert_eq!(list.status(), 200, "项目列表必须 200");
         let list_body = list.text().await.unwrap_or_default();
-        sink(format!("项目列表: {}", &list_body[..list_body.len().min(200)]));
+        sink(format!(
+            "项目列表: {}",
+            &list_body[..list_body.len().min(200)]
+        ));
 
         // 7b. 写路径（创建工作区）：证明 POST + JSON 体也过得了数据面
         let ws_parent = format!("{}/.gwork-e2e-ws", env.home.trim_end_matches('/'));
@@ -3582,9 +3808,14 @@ mod tests {
             .expect("创建工作区必须可达");
         let create_status = create.status();
         let create_body = create.text().await.unwrap_or_default();
-        sink(format!("create 状态 {} body: {}", create_status, &create_body[..create_body.len().min(300)]));
+        sink(format!(
+            "create 状态 {} body: {}",
+            create_status,
+            &create_body[..create_body.len().min(300)]
+        ));
         assert_eq!(create_status, 200, "create 必须 200");
-        let created: serde_json::Value = serde_json::from_str(&create_body).unwrap_or(serde_json::json!({}));
+        let created: serde_json::Value =
+            serde_json::from_str(&create_body).unwrap_or(serde_json::json!({}));
         assert_eq!(
             created.get("code").and_then(|c| c.as_i64()),
             Some(200),
@@ -3595,8 +3826,16 @@ mod tests {
 
         // 7c. 模型镜像推送（与生产同口径：失败只降级不阻断，故不断言结果）。
         //     重点是它走同一个 127.0.0.1 数据面：修复前必报连接被拒。
-        let mirrored = mirror::push_with_progress(remote_port, &auth_user, &auth_pass, &mut sink).await;
-        sink(format!("模型镜像推送结果: {}", if mirrored { "已镜像" } else { "跳过/降级（连接仍成立）" }));
+        let mirrored =
+            mirror::push_with_progress(remote_port, &auth_user, &auth_pass, &mut sink).await;
+        sink(format!(
+            "模型镜像推送结果: {}",
+            if mirrored {
+                "已镜像"
+            } else {
+                "跳过/降级（连接仍成立）"
+            }
+        ));
 
         // 8. 清理：注销工作区 + 删目录 + 停后端（与生产 disconnect 同语义）
         let rm = client
@@ -3608,7 +3847,9 @@ mod tests {
         if let Ok(r) = rm {
             sink(format!("工作区注销状态 {}", r.status()));
         }
-        let _ = session.exec(&format!("rm -rf {}", ssh::shell_quote(&ws_parent))).await;
+        let _ = session
+            .exec(&format!("rm -rf {}", ssh::shell_quote(&ws_parent)))
+            .await;
         let _ = session.exec(&deploy::backend_stop_command(pid)).await;
         ka_task.abort();
 
@@ -3620,7 +3861,10 @@ mod tests {
             let alive = r.stdout.trim().parse::<u32>().unwrap_or(0);
             assert_eq!(alive, 0, "停止后远端后端不得残留（PID {}）", pid);
         }
-        sink(format!("清理完成（PID {} 已停且无残留，测试目录已删）", pid));
+        sink(format!(
+            "清理完成（PID {} 已停且无残留，测试目录已删）",
+            pid
+        ));
     }
 
     /// P1 真机验收：无 bash 的发行版（Alpine/busybox ash 系，如 docker-desktop）
@@ -3651,7 +3895,11 @@ mod tests {
             .exec("command -v bash >/dev/null 2>&1 && echo HAS_BASH || echo NO_BASH")
             .await
             .expect("探测 bash 存在性必须可执行");
-        eprintln!("[e2e-wsl-nobash] {} bash 探测: {}", distro, probe.stdout.trim());
+        eprintln!(
+            "[e2e-wsl-nobash] {} bash 探测: {}",
+            distro,
+            probe.stdout.trim()
+        );
         assert!(
             probe.stdout.contains("NO_BASH"),
             "本用例需要一个真无 bash 的发行版才有意义（当前 {} 有 bash）",
@@ -3669,7 +3917,10 @@ mod tests {
             env.platform, env.arch, env.libc, env.java, env.home
         );
         assert_eq!(env.platform, "Linux");
-        assert!(!env.home.trim().is_empty(), "home 必须解析出来（十字段未错位）");
+        assert!(
+            !env.home.trim().is_empty(),
+            "home 必须解析出来（十字段未错位）"
+        );
         // ash 系发行版的典型特征：musl libc（不是回退错乱的副产品，而是真环境）
         if env.libc.as_deref() == Some("musl") {
             eprintln!("[e2e-wsl-nobash] libc=musl（Alpine 系，符合预期）");

@@ -81,7 +81,7 @@ export function ForgotPasswordForm({
     setIsLoading(true)
     try {
       // 滑块模式：先弹出人机校验，拿到一次性 ticket 再发送
-      const res = await runWithCaptcha((captchaTicket) =>
+      const res = await runWithCaptcha('reset', (captchaTicket) =>
         sendPasswordResetEmail(data.email, turnstileToken, captchaTicket || undefined)
       )
       if (!res) return

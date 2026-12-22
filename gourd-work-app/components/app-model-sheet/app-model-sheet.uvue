@@ -61,31 +61,59 @@
 			<text class="app-model__current">{{ currentModelText }}</text>
 			<rice-cell v-if="thinkSelectable" class="app-model__opt" :border="false" center :custom-style="cellStyle"
 				:title="t('home.model.think')" :title-text-style="titleStyle" :value="thinkLabel"
-				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="view = 'think'">
+				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="onOpenThink">
 			</rice-cell>
 			<rice-cell class="app-model__opt" :border="false" center :custom-style="cellStyle"
 				:title="t('home.model.context')" :title-text-style="titleStyle" :value="contextLabel"
-				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="view = 'context'">
+				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="onOpenContext">
 			</rice-cell>
 		</view>
 
 		<!-- 三级：思考强度 / 上下文窗口单选（选中即生效，选完回配置页可继续改另一项） -->
-		<view v-else class="app-model__options">
-			<view v-for="item in optionRows" :key="item.value" class="app-model__option"
-				:class="item.value === optionCurrent ? 'app-model__option--on' : ''" @click="onPickOption(item.value)">
+		<!-- 【2026-12-20 闪退真因修复】改前思考/上下文共用同一个 `v-else` 分支，v-for 数据源
+		     `optionRows` 和选中值 `optionCurrent` 是「按 view 三元切换」的 computed。离开三级页时
+		     （onPickOption 先 emit('change') 让宿主 env.setModelConfig 同步改写 thinkValue /
+		     thinkLevels，再立刻 view='config'），同一个渲染 flush 里既要卸载这个 v-for 分支，
+		     它依赖的 optionRows/optionCurrent 又因 view 变化被置脏 → vapor 渲染层
+		     （libuniappx.so）在 FlushJobs→RenderEffect→TemplateRender::RenderInstructionRange 里
+		     对已销毁元素的 shared data 调 TemplateRenderElementSharedDataFieldTracker::Track
+		     → 空指针 SIGSEGV。logcat 实测 4 次崩溃（23:05:58 / 23:09:07 / 23:10:45 / 23:12:50），
+		     全部是 CDOMThread SIGSEGV、且都紧跟在三级页点选那一帧之后；其中 23:05:58 与 23:09:07
+		     抓到了完整 backtrace，两条栈完全一致（RenderInstructionRange ← RenderEffect ← FlushJobs，
+		     顶层就是上面那个 Track）。另外两次（23:10:45 / 23:12:50）只留了 libc 的 Fatal signal 行、
+		     栈被 houdini 吞掉，没抓到帧 —— 所以「同帧置脏 + 卸载」是**由栈 + 触发时序推出的机制**，
+		     不是四次都逐帧证实；修复有效性的证据是 0.0.48 真机 12 轮零崩溃、进程未重启。
+		     进程被杀后重启回到欢迎页（= 用户说的「闪退到新的对话页面」）。
+		     现在拆成两个各自独立的分支：v-for 直连本页的 thinkList/contextList、选中值直连
+		     currentThink/currentContext，都不再依赖 view；卸载该分支时不再有同帧失效的列表源。 -->
+		<view v-else-if="view === 'think'" class="app-model__options">
+			<view v-for="item in thinkList" :key="item.value" class="app-model__option"
+				:class="item.value === currentThink ? 'app-model__option--on' : ''" @click="onPickThink(item.value)">
 				<view class="app-model__option-texts">
 					<text class="app-model__option-name"
-						:class="item.value === optionCurrent ? 'app-model__option-name--on' : ''">{{ item.name }}</text>
+						:class="item.value === currentThink ? 'app-model__option-name--on' : ''">{{ item.name }}</text>
 					<text v-if="item.desc.length > 0" class="app-model__option-desc">{{ item.desc }}</text>
 				</view>
-				<rice-icon v-if="item.value === optionCurrent" name="checked" size="16px" color="var(--color-primary)" />
+				<rice-icon v-if="item.value === currentThink" name="checked" size="16px" color="var(--color-primary)" />
+			</view>
+		</view>
+
+		<view v-else-if="view === 'context'" class="app-model__options">
+			<view v-for="item in contextList" :key="item.value" class="app-model__option"
+				:class="item.value === currentContext ? 'app-model__option--on' : ''" @click="onPickContext(item.value)">
+				<view class="app-model__option-texts">
+					<text class="app-model__option-name"
+						:class="item.value === currentContext ? 'app-model__option-name--on' : ''">{{ item.name }}</text>
+					<text v-if="item.desc.length > 0" class="app-model__option-desc">{{ item.desc }}</text>
+				</view>
+				<rice-icon v-if="item.value === currentContext" name="checked" size="16px" color="var(--color-primary)" />
 			</view>
 		</view>
 	</app-sheet>
 </template>
 
 <script setup lang="ts">
-	import { computed, ref, watch } from 'vue'
+	import { computed, nextTick, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
 	import { i18n } from '@/locale/i18n.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
@@ -264,13 +292,10 @@
 		if (view.value === 'context') return t('home.model.context')
 		return t('home.model.title')
 	})
-	/** 三级页当前渲染的选项清单与选中值（思考 / 上下文共用同一套单选行） */
-	const optionRows: ComputedRef<LevelOption[]> = computed<LevelOption[]>((): LevelOption[] => {
-		return view.value === 'think' ? thinkList.value : contextList.value
-	})
-	const optionCurrent: ComputedRef<string> = computed<string>((): string => {
-		return view.value === 'think' ? currentThink.value : currentContext.value
-	})
+	/* 【2026-12-20 闪退真因修复】删除 optionRows / optionCurrent 这两个「按 view 三元切换」的 computed：
+	 * 它们是「v-for 数据源 / 选中值随 view 变」的根源——离开三级页的同一次 flush 里，v-for 分支要卸载、
+	 * 这两个 computed 又被 view 置脏，vapor 渲染层 Track 已销毁元素的 shared data 时 SIGSEGV。
+	 * 现在三级页模板直接绑 thinkList/contextList 与 currentThink/currentContext，与 view 解耦。 */
 
 	/** 当前选中项（唯一）。【code review 修正】早前判定是「name 命中 或 model 命中」两条都算，
 	 *  于是 A 渠道的 name="A-gpt-4o" 与 B 渠道的裸 model="gpt-4o" 会同时打勾、当前组也按先命中的那条算，
@@ -395,14 +420,19 @@
 
 	watch((): boolean => props.visible, (visible: boolean): void => {
 		if (!visible) return
-		// 每次打开都回到模型清单：二级/三级页是本次点进去的临时层级，不跨开关保留
-		view.value = 'list'
 		// 桌面 model-selector.js:362-366：打开只清搜索词，折叠态持久化，不清空
 		search.value = ''
 		// 键盘抬升一并清零：输入框若因弹层收起被直接卸载，不保证派发 blur
 		searchInputFocused = false
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
+		// 【2026-12-20 codereview 修正】改前 `view.value = 'list'` 与清 search 同一 tick：
+		// 在二级 / 三级页点 ✕ 关弹层后重开时，view 仍停在那一级，同一 flush 里既卸载该分支
+		// 又置脏清单页 v-for 的数据源（search 派生）→ 与三级页闪退同型。复位视图延后一帧。
+		nextTick((): void => {
+			// 每次打开都回到模型清单：二级/三级页是本次点进去的临时层级，不跨开关保留
+			view.value = 'list'
+		})
 		syncOptions()
 		env.refreshModels()
 	})
@@ -434,22 +464,48 @@
 		}
 	}
 
-	/** 进配置页：搜索栏（仅在清单页渲染）被卸载，不保证派发 blur → 抬升清零 */
+	/** 进配置页：搜索栏（仅在清单页渲染）被卸载，不保证派发 blur → 抬升清零。
+	 *  【2026-12-20 codereview 修正】清态与切 view 拆帧：清单页的 `v-for` 绑在 filteredModels
+	 *  （由 search 派生），清 search 会置脏该 v-for 源；改前同一 flush 里既置脏又卸载清单分支，
+	 *  与三级页那次实测 SIGSEGV 同型。 */
 	function onOpenConfig(): void {
 		searchInputFocused = false
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
-		view.value = 'config'
+		nextTick((): void => {
+			view.value = 'config'
+		})
 	}
 
-	/** 返回：三级 → 二级配置页；二级 → 一级清单 */
+	/** 进三级页（思考强度 / 上下文窗口）。
+	 *  【2026-12-20 codereview 修正】改前是模板内联 `@click="view = 'think'"` —— 内联写 view 永远落在
+	 *  点击那一帧里，无法在脚本里加守卫；与本次修复的「同帧置脏 + 卸载」纪律冲突（本页所有其它出口
+	 *  都已拆帧）。这里统一走 nextTick：进三级页这一帧只做纯分支切换，不与任何响应式写入同帧。 */
+	function onOpenThink(): void {
+		nextTick((): void => {
+			view.value = 'think'
+		})
+	}
+
+	function onOpenContext(): void {
+		nextTick((): void => {
+			view.value = 'context'
+		})
+	}
+
+	/** 返回：三级 → 二级配置页；二级 → 一级清单。
+	 *  【2026-12-20 codereview 修正】改前先写 view 再清态（同一 flush）：从三级页按 ‹ 返回时，
+	 *  三级分支卸载与 keyboardHeight 清零叠在一帧；统一成「先清态 → nextTick → 切 view」。 */
 	function onBack(): void {
-		view.value = view.value === 'list' ? 'list' : (view.value === 'config' ? 'list' : 'config')
+		const target: SheetView = view.value === 'config' ? 'list' : 'config'
 		// 离开清单页时搜索栏被 v-if 卸载，不保证派发 blur → 键盘抬升必须一并清零，
 		// 否则弹层会停在「被键盘顶起」的半空（app-plus-sheet resetSearch 同款纪律）
 		searchInputFocused = false
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
+		nextTick((): void => {
+			view.value = target
+		})
 	}
 
 	/** 物理返回键：三级 → 二级 → 一级，逐级回退；只有在一级才交回宿主关弹层。
@@ -480,20 +536,27 @@
 	function onPickModel(name: string): void {
 		emit('change', name, currentThink.value, currentContext.value, 'model')
 	}
+	/** 三级页点选后回二级配置页。
+	 *  【2026-12-20 闪退真因修复】必须放到 nextTick（等数据这一帧刷完）再切 view：
+	 *  emit('change') 会同步触发宿主 env.setModelConfig → applyModelConfig → syncOptionsForModel，
+	 *  同步改写 thinkValue/contextValue 并把 thinkLevels 换成新数组；改前紧接着在同一同步 tick 里
+	 *  写 view.value='config'，于是同一次 FlushJobs 里「列表数据/选中值变了」+「三级页 v-for 分支卸载」
+	 *  叠在一起，vapor 渲染层对已销毁元素的 shared data 做 Track 直接空指针（libuniappx.so
+	 *  TemplateRenderElementSharedDataFieldTracker::Track，CDOMThread SIGSEGV，进程被杀 → 回到欢迎页）。
+	 *  拆成两帧后：第 1 帧数据在列表仍挂载时刷完（与清单页换模型同款，实测不崩），第 2 帧只做纯分支
+	 *  卸载（与「清单→配置 / 配置→三级页」同款，实测不崩），不再有「同帧置脏 + 卸载」的组合。 */
+	function goBackToConfigAfterFlush(): void {
+		nextTick((): void => {
+			view.value = 'config'
+		})
+	}
 	function onPickThink(value: string): void {
 		emit('change', currentModel.value, value, currentContext.value, 'think')
+		goBackToConfigAfterFlush()
 	}
 	function onPickContext(value: string): void {
 		emit('change', currentModel.value, currentThink.value, value, 'context')
-	}
-	function onPickOption(value: string): void {
-		if (view.value === 'think') {
-			onPickThink(value)
-		} else {
-			onPickContext(value)
-		}
-		// 选完回配置页，可继续改另一项（与 app-run-sheet 选完回主页面同款）
-		view.value = 'config'
+		goBackToConfigAfterFlush()
 	}
 </script>
 

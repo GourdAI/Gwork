@@ -61,7 +61,11 @@ pub fn delete(key: &str) -> Result<()> {
 pub fn available() -> bool {
     // 探针名必须**每次唯一**（仅 PID 不够：同一次 cargo test 里多个用例并行调
     // available() 时，共享探针会互相删掉对方向正在观察的条目 → 假失败/假成功）。
-    probe_write_delete(&format!("__probe__{}_{}", std::process::id(), next_probe_seq()))
+    probe_write_delete(&format!(
+        "__probe__{}_{}",
+        std::process::id(),
+        next_probe_seq()
+    ))
 }
 
 /// 写一条探针再删掉：真实平台库任何一步失败都视为不可用。
@@ -142,7 +146,10 @@ mod tests {
     fn entry_key_shape() {
         assert_eq!(entry_key("h", 22, "u"), "h:22:u");
         // WSL 形态（调用方拼好传入，本模块不关心语义）
-        assert_eq!(entry_key("wsl:Ubuntu-22.04", 0, "luzw"), "wsl:Ubuntu-22.04:0:luzw");
+        assert_eq!(
+            entry_key("wsl:Ubuntu-22.04", 0, "luzw"),
+            "wsl:Ubuntu-22.04:0:luzw"
+        );
     }
 
     #[test]

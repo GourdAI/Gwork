@@ -298,14 +298,29 @@ export async function gworkCaptchaChallenge(): Promise<GworkCaptchaChallenge> {
 	throw new Error(t('gwork.captchaFailed'))
 }
 
-/** 校验滑动坐标（原图像素）换一次性 captcha_ticket */
-export async function gworkCaptchaVerify(id: string, x: number, y: number): Promise<string> {
+/** 票据用途：签发时写入、消费时由后台 CaptchaCheck 精确比对，防止跨接口挪用。 */
+export type GworkCaptchaPurpose = 'login' | 'register' | 'email' | 'reset' | 'checkin'
+
+/** 一次拖动的采样序列。t 为相对拖动起点的毫秒偏移，x 为累计横向位移（原图像素）。 */
+export type GworkCaptchaTrail = {
+	t: number[]
+	x: number[]
+}
+
+/** 校验滑动坐标（原图像素）+ 拖动轨迹，换一次性 captcha_ticket。
+ *
+ *  后台行为校验（service/slidercaptcha/behavior.go）会拒绝：无轨迹、点数不足、
+ *  耗时过短、轨迹终点与提交坐标不一致。purpose 必填，缺失会被判非法参数。 */
+export async function gworkCaptchaVerify(id: string, x: number, y: number, purpose: GworkCaptchaPurpose, trail: GworkCaptchaTrail): Promise<string> {
 	await ensureGworkHost()
 	// 必须显式标注 Record 类型，禁止嵌套匿名对象字面量（UTS 编译陷阱）
 	const payload: Record<string, any> = {}
 	payload['id'] = id
 	payload['x'] = x
 	payload['y'] = y
+	payload['purpose'] = purpose
+	payload['trail_t'] = trail.t
+	payload['trail_x'] = trail.x
 	const res = await gworkRequest.post<ApiBody>('/api/captcha/slider/verify', payload, { anon: true, toast: false, header: sessionHeader() })
 	const body = res.data as ApiBody
 	const data = gworkDataOf(body)

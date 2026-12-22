@@ -718,6 +718,19 @@ impl ReActAgent {
             .unwrap_or(0);
         let mut total_usage = UsageInfo::default();
         let mut turns = 0u32;
+        // 【codereview 2026-12 修复】本次 run **自己**写出来的最后一条有正文的模型回复
+        // （正文 + 那条回复自己的 CoT）。
+        //
+        // WHY 不能再去扫 `messages`：`messages` 开头就是跨轮历史（`let mut messages =
+        // history`），历史里的 ASSISTANT 行同样是「有正文的 assistant 消息」。撞顶时若
+        // 本轮一个字的正文都没写，扫全量会把**上一轮**的答复当成这一轮交付、并把上一轮
+        // 的 CoT 一起带出来——落盘后它是一条「模型自己写的、还带着思维链」的 assistant
+        // 行，于是下一轮的历史里同一段答复出现两次。压缩还会整段丢弃中段消息，按下标
+        // 记边界同样不可靠，所以直接在产生正文的地方记账。
+        let mut last_run_reply: (String, Option<String>) = (String::new(), None);
+        // 「思考到了但一条都不可回放」只报一次：只用 `reasoning` 键的网关（Anthropic /
+        // Gemini / 多数中转）是**常态**，每轮刷一条 warn 等于把日志淹掉。
+        let mut replay_gap_warned = false;
         // Decode-speed accumulator (Java TurnTimer parity): wall time of the timed
         // generation segments plus the completion tokens those segments produced.
         // Tool execution, approval waits and sub-agent scheduling are excluded,
@@ -805,6 +818,12 @@ impl ReActAgent {
         // step size, which Java derives from it.
         let initial_max_turns = config.max_turns.max(1);
         let mut max_turns = initial_max_turns;
+        // 【2026-12-21】子代理的轮次预算管理（见 MAX_SUBAGENT_BUDGET_EXTENSIONS）。
+        // 主代理靠 auto_rethink 在 80% 处自省续期；子代理的 auto_rethink 被
+        // team/mod.rs 关掉（防无限续期），于是它撞顶前收不到任何信号、撞顶即判死。
+        // 这两个状态给子代理补上「将尽提醒一次 + 撞顶续期一次」的收尾窗口。
+        let mut subagent_budget_extensions = 0u32;
+        let mut subagent_budget_warned = false;
         let mut seq = config.start_seq;
         let started_at = std::time::Instant::now();
         // Loop detection (Java `StopLoopInterceptor`, redesigned 2026-11-20
@@ -919,8 +938,9 @@ impl ReActAgent {
         //
         // WHY: 用户报障「多轮对话后再次让模型干活，什么工具都没执行就说自己干完了」，
         // 并编造 `mvn EXIT=0` `298/298 PASS`。零 tool_call 路径（`if tool_calls.is_empty()`）
-        // 此前**无任何门禁**：converge_pending 初始为 false 且 4 个 arm 点全在本 run 内部
-        // （rethink / steer / 后台通知 / 循环提醒），新一轮追问永远 unarmed → 第一句纯文本
+        // 此前**无任何门禁**：converge_pending 初始为 false 且 arm 点全在本 run 内部
+        // （rethink / steer / 后台通知 / 循环提醒 / 子代理预算提醒与续期），新一轮追问
+        // 永远 unarmed → 第一句纯文本
         // 直接 `StopReason::Completed`。这个计数是「零工具却宣称完成」的唯一可判定信号。
         let mut evidence_calls = 0u32;
         // 证据门禁独立计数：它与 converge 门禁的触发条件不同（前者看「本轮有没有工具
@@ -1224,14 +1244,79 @@ impl ReActAgent {
                     // the right move" is an intent declaration, not an answer.
                     converge_pending = true;
                 }
+            } else if turns > max_turns
+                && config.subagent_depth > 0
+                && subagent_budget_extensions < MAX_SUBAGENT_BUDGET_EXTENSIONS
+                && !context_exhausted
+            {
+                // 【2026-12-21】子代理撞顶不再直接判死：先给一次「收尾续期」。
+                //
+                // 子代理的轮次预算在 2026-12 被改成硬上限（team/mod.rs 关掉
+                // auto_rethink），于是 20 轮一到，一个还在正常推进、只差最后一刀的
+                // 子代理被直接掐死——用户截图：正文停在「Now I have the full
+                // picture. Let me check a few remaining details before editing.」，
+                // 紧跟 [Reached maximum turns (20). Task may be incomplete.]，一次
+                // 编辑都没做成。主代理在同一位置会自省并 +10 轮，子代理什么都没有，
+                // 于是「同一件事委派出去反而做不完」。
+                //
+                // 续期量沿用 AutoRethink 的算法（+max(10, initial/2)，20 → 30）并
+                // 附收尾指令：要么把活干完，要么如实交付进展。只有一次（
+                // MAX_SUBAGENT_BUDGET_EXTENSIONS），所以 auto_rethink 那种「到上下文
+                // 耗尽才收口」的无限续期不会回来（子代理跑两小时的旧缺陷）。
+                subagent_budget_extensions += 1;
+                let before = max_turns;
+                max_turns += 10u32.max(initial_max_turns / 2);
+                info!(
+                    session = %config.session_id,
+                    turn = turns,
+                    before,
+                    after = max_turns,
+                    "sub-agent hit its turn ceiling; extending once for wrap-up"
+                );
+                messages.push(ChatMessage::user(subagent_budget_extension_prompt(
+                    turns, max_turns,
+                )));
+                // 【codereview 2026-12-21】两条与 AutoRethink 自省分支对齐的门禁：
+                //
+                // 1. 续期开出了**新**的 10 轮窗口，而 `subagent_budget_warned` 在撞顶前
+                //    已经用掉（20 轮预算的 17 轮处就提醒过一次）。不复位的话 21→30 这
+                //    10 轮再没有任何「只剩 3 轮」的截止时间信号，等于把原缺陷换了个窗口
+                //    重演；复位后新窗口在 27 轮处再拿到一次收尾提醒。
+                // 2. 这是一条收敛导向的注入，模型可能用一句纯文本「好，我现在就改 X」
+                //    作答——那是意图声明不是交付。不 arm 收敛门禁时它会直接以
+                //    `Completed` 收尾（`interrupted()==false` → 父代理看到 `success=true`），
+                //    比撞顶的 `success=false` 更误导；arm 后由既有判据（TODO 全完成 /
+                //    回答 ≥400 非空白字符）放行或打回，与 rethink_prompt 同形。
+                subagent_budget_warned = false;
+                converge_pending = true;
+                // 不 `continue`: 本轮就是续期后的第一轮（`turns` 已在轮首自增，
+                // 与 AutoRethink 的续期分支同形——多 continue 一次会白丢一轮）。
             } else if turns > max_turns {
                 // Hard stop, matching Java's standard (non-AutoRethink) branch.
-                let msg = format!(
-                    "Reached maximum turns ({}). Task may be incomplete.",
-                    max_turns
-                );
+                //
+                // 【2026-12 优化】撞顶时**保留模型已经写出来的正文**，而不是整段
+                // 丢掉只回一句「Reached maximum turns」。WHY：子代理的轮次上限
+                // 现在是硬上限（team/mod.rs 关掉了 auto_rethink 续期），撞顶是
+                // 常态而非异常——而 `final_answer` 是父代理唯一能看到的产出。丢掉
+                // 正文意味着子代理 20 轮的全部工作对父代理归零，父代理只能自己
+                // 重做一遍，这正是「无用操作」的最大来源。主代理不受影响：它的
+                // 硬顶只在 auto_rethink 关闭时出现，而关闭时本就没有自省续期，
+                // 保留正文同样更诚实。
+                //
+                // 【codereview 2026-12-19 · P1】取的是**最后一条有正文的** assistant
+                // 消息，不是最后一条 assistant 消息。撞顶发生在「本轮模型只发了工具
+                // 调用、没有文字」之后（`turns > max_turns` 是在轮首判的），此时最后
+                // 一条 assistant 消息的 `content_text()` 恰好是空串 —— 旧写法会退回
+                // 到那句 notice，把上一轮已经写出来的正文整段丢掉，正好抵消这次修复。
+                let (last_text, last_reasoning) = last_run_reply.clone();
+                let notice = format!("Reached maximum turns ({}). Task may be incomplete.", max_turns);
+                let msg = if last_text.trim().is_empty() {
+                    notice.clone()
+                } else {
+                    format!("{last_text}\n\n[{notice}]")
+                };
                 steer_exit!(Frame::steer_dropped, true);
-                emit!(Frame::error(&config.session_id, &msg));
+                emit!(Frame::error(&config.session_id, &notice));
                 return ReActResult {
                     final_answer: msg,
                     turns_used: turns,
@@ -1243,8 +1328,38 @@ impl ReActAgent {
                     pending_timeout_ms: None,
                     pending_background: false,
                     pending_tool_call_id: None,
-                    final_reasoning: None,
+                    // 【2026-12 DeepSeek】保留下来的正文是模型写的，它那一轮的
+                    // `reasoning_content` 就在那条消息上——带出来，落盘的 ASSISTANT
+                    // 行才是一条**完整**的 assistant 消息。空则说明这段正文没有
+                    // 可回放的 CoT（模型没思考，或上游把它剥了），此时它按引擎代写
+                    // 行处理（见 `server::assistant_row_is_engine_generated`）。
+                    final_reasoning: last_reasoning.filter(|r| !r.is_empty()),
                 };
+            }
+
+            // 【2026-12-21】子代理预算将尽的收尾提醒（只提醒一次）。
+            //
+            // 主代理在 80% 处会收到 AutoRethink 的「自省」提示（rethink_prompt），
+            // 子代理的 auto_rethink 被关掉，撞顶前**收不到任何信号**——上一张截图的
+            // 子代理直到最后一刻还在说「let me check a few remaining details」。
+            // 在剩余轮次见底（≤ SUBAGENT_BUDGET_WARN_TURNS）时把剩余的轮数摊牌，
+            // 要求它停止探索、立刻交付：把「撞顶」从意外变成可知的截止时间。
+            if !config.settings.general.auto_rethink
+                && config.subagent_depth > 0
+                && !subagent_budget_warned
+                && turns < max_turns
+                && max_turns - turns <= SUBAGENT_BUDGET_WARN_TURNS
+            {
+                subagent_budget_warned = true;
+                messages.push(ChatMessage::user(subagent_budget_warn_prompt(turns, max_turns)));
+                // 【codereview 2026-12-21】同为收敛导向注入 → arm 收敛门禁
+                // （与 AutoRethink 的 rethink_prompt 同形）。不 arm 的话，模型对
+                // 「Stop exploring now … write your report」回一句纯文本的意图声明
+                // （「收到，我这就去改 X.ts」）就会以 `Completed` 正常收尾——
+                // 父代理拿到的是一句「我要改了」而不是改动本身，且 `success=true`。
+                // arm 后由既有门禁判据放行（回答 ≥400 非空白字符 / TODO 全完成）
+                // 或打回，打回上限仍是 MAX_CONVERGE_DEFERRALS。
+                converge_pending = true;
             }
 
             // ── Interjection (steer) injection ───────────────────────────────
@@ -2092,6 +2207,31 @@ impl ReActAgent {
             // healthy round must not carry the previous round's timeouts.
             timeout_retries = 0;
 
+            // 【2026-12 DeepSeek】思维链到了、但**一条都不可回放** —— 这是「每次都重头
+            // 推理」最直接的可观测信号，必须留痕。
+            //
+            // 产生条件只有一个：这一轮的思考没有走 `reasoning_content` 键。两种成因：
+            // 1. 中转把 `reasoning_content` 剥掉、改成 `<think>…` 拼进 content
+            //    （admin 渠道「额外设置」里的 `thinking_to_content` 开关）；
+            // 2. 网关用的是 `reasoning` / Anthropic / Gemini 自己的 thinking 键——
+            //    那种情况下模型本来就不接受回放，`replay_buf` 为空是**正确**的。
+            //
+            // 两种都只是 warn：第 2 种是常态，第 1 种的修复开关在 admin 侧、内核改不了。
+            // 但没有这行日志时，用户只能看到「DeepSeek 跑很久、每次重头想」，无从判断
+            // 该去关哪个开关。
+            if !replay_gap_warned && replay_buf.is_empty() && !reasoning_buf.is_empty() {
+                replay_gap_warned = true;
+                warn!(
+                    session = %config.session_id,
+                    turn = turns,
+                    model = %config.model.name,
+                    reasoning_chars = reasoning_buf.chars().count(),
+                    "thinking arrived but none of it is replayable: no `reasoning_content` key \
+                     on the stream — the next request cannot carry this turn's chain of thought \
+                     (check the relay channel's `thinking_to_content` / thinking-key setting)"
+                );
+            }
+
             // Filter out phantom slots.
             //
             // 【2026-12 codereview 修复】旧实现 `retain(!id.is_empty() &&
@@ -2421,6 +2561,8 @@ impl ReActAgent {
                 // 保底的 `text_replace` 在 END 处发（见下方）。
                 let raw_answer = content_buf.trim().to_string();
                 let answer = crate::session::strip_engine_tool_trace(&raw_answer);
+                // 记账：本轮写出了正文（撞顶时要保留的就是它，连同它自己的 CoT）。
+                remember_run_reply(&mut last_run_reply, &answer, &replay_buf);
 
                 // P1: empty-output handling. Neither text nor tool calls can
                 // never be progress; the old code fell straight through to
@@ -2543,7 +2685,8 @@ impl ReActAgent {
                 // SYSTEM），只剩上一轮的 `final_answer`。于是新一轮模型面对的历史是
                 // 「这件事已经做完了」，它复述结论并零工具调用——这不是偷懒，是内核给它
                 // 的上下文在结构上就这么声明的。旧的收敛门禁对此**完全 unarmed**：
-                // `converge_pending` 初始 false，4 个 arm 点全在本 run 内部。
+                // `converge_pending` 初始 false，arm 点全在本 run 内部（rethink /
+                // steer / 后台通知 / 循环提醒 / 子代理预算提醒与续期）。
                 //
                 // 判据只做一件事：**本轮零工具证据 + 回答含完成式断言** → 拦一次，要求
                 // 逐项给出证据。它不判长度：本轮有工具证据时**一律放行、绝不拦第二次**
@@ -2679,7 +2822,14 @@ impl ReActAgent {
                 turns_since_todowrite,
                 turns_since_todo_reminder,
                 todo_reminders,
-            ) {
+            ) && config.subagent_depth == 0
+            {
+                // 【2026-12 优化】`subagent_depth == 0` 这一条是新增的：子代理
+                // **不注入** TODO 陈旧提醒。它没有 session 存储（`session_dir: None`，
+                // 见 team/mod.rs），清单落在 `<ws>/.gwork/TODO.md`，而这张清单用户
+                // 永远看不到——它只是子代理自己的草稿。为一张不可见的清单每 10 轮
+                // 注入一段提醒，是纯粹的上下文浪费和额外往返；主代理的清单才有
+                // 对应的任务面板（`/web/chat/todos`）。
                 // Same resolution as `ToolContext::todo_file` (single source:
                 // `session::todo_path`). Read only past the gate (at most once
                 // per `TODO_REMINDER_TURNS_BETWEEN` turns).
@@ -2702,6 +2852,9 @@ impl ReActAgent {
             // `ChatMessage::reasoning_content`）。这里挂了字段，下一轮请求才可能带上它。
             //
             // 上游没产出思维链时保持 `None`（而不是空串），wire 上逐字节零变化。
+            // 记账：带工具调用的一轮也可能同时写出正文（模型边说边调工具），撞顶保留的
+            // 就是这一段——`content_buf` 与 `replay_buf` 必然同源，不存在跨轮配对。
+            remember_run_reply(&mut last_run_reply, &content_buf, &replay_buf);
             let assistant_msg = ChatMessage {
                 role: Role::Assistant,
                 content: if content_buf.is_empty() {
@@ -3144,6 +3297,9 @@ impl ReActAgent {
                         summary.clone(),
                         &replay_buf,
                     ));
+                    // 记账：这一轮交付的是 `summary`（complete_task 的参数），不是
+                    // `content_buf`——撞顶保留的正文必须是真正入史的那一段。
+                    remember_run_reply(&mut last_run_reply, &summary, &replay_buf);
                     messages.push(ChatMessage::user(evidence_check_prompt(evidence_deferred)));
                     continue;
                 }
@@ -3401,6 +3557,29 @@ fn retry_deadline_from_now() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(MODEL_CALL_RETRY_DEADLINE_SECS)
 }
 
+/// 【codereview 2026-12 修复】记账本次 run 写出的最后一条**有正文**的模型回复，连同
+/// **那条回复自己的** `reasoning_content`。
+///
+/// 撞顶（`turns > max_turns`）要保留的是「模型在**这一轮 run 里**已经写出来的正文」。
+/// 旧实现直接扫 `messages` 全量，而 `messages` 开头就是跨轮历史——本轮一个字没写时，
+/// 它会把上一轮的答复连同上一轮的 CoT 当成本轮交付。落盘后那是一条「模型自己写的、
+/// 还带着思维链」的 ASSISTANT 行，于是下一轮历史里同一段答复出现两次。压缩会整段
+/// 丢弃中段消息，按下标记边界同样不可靠，所以只在产生正文的地方记账。
+///
+/// 正文与 CoT 必须**同源**：记的是哪一段正文，带的就是产生它的那一轮 `replay_buf`，
+/// 绝不跨轮配对（配错等于把上一轮的推理安到这一轮正文上，比不带更糟）。
+///
+/// 纯空白不算正文：撞顶保留一段空白等于什么都没保留，调用方据此退回 notice。
+fn remember_run_reply(slot: &mut (String, Option<String>), text: &str, cot: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    *slot = (
+        text.to_string(),
+        (!cot.is_empty()).then(|| cot.to_string()),
+    );
+}
+
 /// Loop fingerprint for one round, Java `StopLoopInterceptor` semantics:
 /// tool name + hash of the *fully* canonicalised arguments (except
 /// NAME_ONLY_TOOLS, whose args change every round by design), or a hash of
@@ -3579,6 +3758,51 @@ fn rethink_prompt(turn: u32) -> String {
          2. **Effectiveness review**: inspect the recent observations. If the latest attempts produced no new leads, the current strategy has failed and you must switch approach or attack from another angle.\n\
          3. **Forced convergence**: if an objective limitation truly prevents progress, summarize the known leads and report back to the user in the final answer, asking for help.\n\n\
          Decide the next action under the new strategy, or output the final answer to end the task."
+    )
+}
+
+/// 【2026-12-21】子代理撞轮次上限后允许的「收尾续期」次数。
+///
+/// 子代理的轮次预算在 2026-12 被改成硬上限（`team/mod.rs` 关掉 `auto_rethink`），
+/// 于是 20 轮一到，一个还在正常推进、只差最后一刀的子代理被直接掐死——用户截图：
+/// 正文停在 `Now I have the full picture. Let me check a few remaining details
+/// before editing.`，紧跟 `[Reached maximum turns (20). Task may be incomplete.]`，
+/// 一次编辑都没做成。主代理在同一位置会自省并 +10 轮，子代理什么都没有。
+///
+/// 所以给子代理**一次**续期（`+max(10, initial/2)`，20 → 30）并附收尾指令：要么把
+/// 活干完，要么如实交付进展。只有一次——`auto_rethink` 那种「到上下文耗尽才收口」
+/// 的无限续期不会回来（子代理跑两小时的旧缺陷）。
+const MAX_SUBAGENT_BUDGET_EXTENSIONS: u32 = 1;
+
+/// 【2026-12-21】子代理预算将尽时开始提醒的剩余轮数。
+///
+/// 主代理在 80% 处会收到 AutoRethink 的自省提示，子代理没有 auto_rethink，撞顶前
+/// 收不到任何信号。剩余轮数 ≤ 这个值时把截止时间摊牌，要求它停止探索、立刻交付。
+const SUBAGENT_BUDGET_WARN_TURNS: u32 = 3;
+
+/// 子代理预算将尽的「收尾提醒」文案（见 [`SUBAGENT_BUDGET_WARN_TURNS`]）。
+fn subagent_budget_warn_prompt(turns: u32, max_turns: u32) -> String {
+    format!(
+        "[System Directive: Turn budget]\n\
+         You are at turn {turns} of this delegated task's {max_turns}-turn budget; only {} turn(s) remain.\n\n\
+         Stop exploring now: make the change you already know is needed, run the one check that proves it, \
+         and write your report. If something is still unknown, say so explicitly with the concrete file \
+         paths and what you did verify, instead of spending the remaining turns searching.\n\
+         When the budget is gone the harness stops this run and only your last text is returned to the \
+         parent agent — an unfinished plan is worth nothing to it.",
+        max_turns.saturating_sub(turns)
+    )
+}
+
+/// 子代理撞顶后的一次性「收尾续期」文案（见 [`MAX_SUBAGENT_BUDGET_EXTENSIONS`]）。
+fn subagent_budget_extension_prompt(turns: u32, max_turns: u32) -> String {
+    format!(
+        "[System Directive: Turn budget]\n\
+         Turn {turns} reached this sub-task's turn ceiling. The budget has been extended to {max_turns} turns \
+         — this is the only extension; when it is gone the harness stops the run and only your last text \
+         reaches the parent agent.\n\n\
+         Wrap up now, do not start new exploration: finish the edit you already planned, run the single \
+         check that proves it, and report what is done, what remains, and any blocker with concrete file paths."
     )
 }
 
@@ -4062,31 +4286,172 @@ mod tests {
         let manager = AgentManager::builtin();
         let parse = |s: &str| {
             let (name, prompt) = DirectSubagent::split(s)?;
+            if DirectSubagent::is_reserved_command(name) {
+                return None;
+            }
             DirectSubagent::from_roster(name, prompt, &manager)
         };
-        let selected = parse("@explore inspect this").expect("visible built-in is selectable");
+        let selected = parse("/explore inspect this").expect("visible built-in is selectable");
         assert_eq!(selected.agent_name, "explore");
         assert_eq!(selected.prompt, "inspect this");
 
-        let skill = parse("@explore /audit inspect this").unwrap();
+        let skill = parse("/explore /audit inspect this").unwrap();
         assert_eq!(skill.prompt, "/audit inspect this", "slash skill text must be preserved");
         let with_attachment = skill.with_prefix("[附件: uploads/spec.pdf]");
         assert!(with_attachment.prompt.starts_with("[附件: uploads/spec.pdf]\n/audit inspect this"));
 
-        assert!(parse("@unknown inspect this").is_none(), "unknown agent remains ordinary text");
-        assert!(parse("@bash inspect this").is_some(), "registered hidden agents may be explicitly selected");
+        assert!(parse("/unknown inspect this").is_none(), "unknown agent remains ordinary text");
+        // 【2026-12 用户拍板】唤醒符由 `@` 改为 `/`，`@` 彻底移除：行首 `@name` 现在是
+        // 普通正文（Slack 式提及、邮箱），不再路由也不再提示。
+        assert!(parse("@explore inspect this").is_none(), "@ 已不再路由子代理");
+        assert_eq!(DirectSubagent::split("@explore inspect this"), None);
+        // 内建命令优先：同名子代理不得吃掉 `/clear` 等命令。
+        for reserved in ["clear", "rewind", "rerun", "continue", "compact"] {
+            assert!(parse(&format!("/{reserved} do it")).is_none(), "/{reserved} 必须让位给内建命令");
+        }
+        assert!(parse("/CLEAR do it").is_none(), "命令优先与 commands::parse 同为大小写不敏感");
+        // 【2026-12 · 精简】`bash` 和 `git-summary` 已不是内置代理，`/bash` 现在是普通
+        // 文本——不再被当作隐藏的已注册代理。
+        assert!(parse("/bash inspect this").is_none(), "a retired built-in must not route");
+        assert!(parse("/git-summary inspect this").is_none(), "a retired built-in must not route");
         for input in [
             "send to alice@example.org",
-            "prefix @explore inspect",
-            "\n@explore inspect",
-            "@ explore inspect",
-            "@explore",
-            "@explore-name! inspect",
-            "/explore inspect",
+            "prefix /explore inspect",
+            "\n/explore inspect",
+            "/ explore inspect",
+            "/explore",
+            "/explore-name! inspect",
+            // 两级技能名与路径都落在名字字符集之外，必须判为普通文本。
+            "/design/lanhu 帮我看看",
+            "/usr/bin/env python",
         ] {
             assert!(DirectSubagent::split(input).is_none(), "must not parse {input:?}");
         }
     }
+
+    /// `unroutable_mention` 是「用户选了子代理却静默降级」的唯一可见来源，必须排除
+    /// 已被其它机制消费的前缀 —— 否则每挂一个技能都会误报「未找到子代理」。
+    #[test]
+    fn unroutable_mention_excludes_commands_and_real_skills() {
+        use crate::react::DirectSubagent;
+        let dir = std::env::temp_dir().join(format!("gwork-unroutable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".gwork").join("skills").join("my-skill")).unwrap();
+        std::fs::write(
+            dir.join(".gwork").join("skills").join("my-skill").join("SKILL.md"),
+            "---\nname: my-skill\ndescription: d\n---\n\n# my-skill\n",
+        )
+        .unwrap();
+        crate::skills::invalidate_cache();
+
+        assert_eq!(
+            DirectSubagent::unroutable_mention("/unknown inspect this", &dir),
+            Some("unknown"),
+            "未注册的名字要提示"
+        );
+        assert_eq!(
+            DirectSubagent::unroutable_mention("/my-skill 帮我改图", &dir),
+            None,
+            "定时任务页技能以 /id 文本留在指令里，不得误报成子代理"
+        );
+        assert_eq!(
+            DirectSubagent::unroutable_mention("/clear x", &dir),
+            None,
+            "内建命令不得误报"
+        );
+        assert_eq!(DirectSubagent::unroutable_mention("/unknown", &dir), None, "无正文不是选择");
+        assert_eq!(DirectSubagent::unroutable_mention("mail alice@example.org", &dir), None);
+
+        crate::skills::invalidate_cache();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【codereview 2026-12 修复】撞顶保留的正文必须是**本次 run 自己写出来的**最后一段
+    /// 有正文的回复，空/纯空白的一轮不得把它顶掉（撞顶紧跟在「只发了工具调用、没有文字」
+    /// 的那一轮之后）。
+    ///
+    /// 旧实现扫 `messages` 全量，而 `messages` 开头就是跨轮历史——本轮一个字没写时会把
+    /// **上一轮**的答复当成本轮交付，落盘后那条行还带着上一轮的 CoT，下一轮历史里同一段
+    /// 答复出现两次。现在改成在产生正文的地方记账，跨轮历史永远进不来。
+    #[test]
+    fn hard_stop_keeps_the_last_text_this_run_actually_wrote() {
+        let mut slot: (String, Option<String>) = (String::new(), None);
+        remember_run_reply(&mut slot, "已定位到根因：X", "本轮的思考");
+        assert_eq!(slot.0, "已定位到根因：X");
+
+        // 撞顶形态：随后一轮只有工具调用、正文为空 → 不得把已有正文顶掉。
+        remember_run_reply(&mut slot, "", "只有工具那一轮的思考");
+        assert_eq!(slot.0, "已定位到根因：X", "空的最后一轮不得把前面写好的正文顶掉");
+
+        // 纯空白同样不算正文。
+        remember_run_reply(&mut slot, "   ", "空白轮的思考");
+        assert_eq!(slot.0, "已定位到根因：X", "纯空白不得被当成正文保留");
+
+        // 本轮一个字没写 → 仍是空串（调用方据此退回 notice），**绝不回退到跨轮历史**。
+        let untouched: (String, Option<String>) = (String::new(), None);
+        assert_eq!(untouched.0, "");
+
+        // 多条有文字时取最新的一条。
+        remember_run_reply(&mut slot, "新结论", "新的思考");
+        assert_eq!(slot.0, "新结论");
+    }
+
+    /// 【2026-12 DeepSeek】CoT 必须与正文**同源**：记的是哪一段正文，带的就是产生它的
+    /// 那一轮 `replay_buf`，绝不跨轮配对（配错等于把上一轮的推理安到这一轮正文上，
+    /// 比不带更糟——模型会照着一段不相干的推理继续）。
+    #[test]
+    fn hard_stop_pairs_the_reasoning_with_the_kept_text() {
+        let mut slot: (String, Option<String>) = (String::new(), None);
+        remember_run_reply(&mut slot, "旧结论", "旧的思考");
+        remember_run_reply(&mut slot, "新结论", "新的思考");
+        // 撞顶形态：最后一轮只有工具调用、正文为空，但带着本轮的 CoT → 两者都不得被记上。
+        remember_run_reply(&mut slot, "", "只有工具那一轮的思考");
+        assert_eq!(slot.0, "新结论");
+        assert_eq!(
+            slot.1.as_deref(),
+            Some("新的思考"),
+            "CoT 必须来自被保留正文的那一轮，而不是最后一条 assistant 消息"
+        );
+
+        // 没有任何 CoT（模型没思考 / 上游剥了）→ None，由落盘端按引擎代写行处理。
+        let mut no_cot: (String, Option<String>) = (String::new(), None);
+        remember_run_reply(&mut no_cot, "纯文本结论", "");
+        assert_eq!(no_cot.1, None);
+    }
+
+    /// 【codereview 2026-12 修复】接线锁：记账必须发生在**真正产生正文的三处**
+    /// （纯文本轮、带工具调用但也有正文的一轮、complete_task 门禁入史的 `summary`），
+    /// 撞顶分支读的必须是 `last_run_reply` 而不是再扫一遍 `messages`。
+    ///
+    /// 漏掉任何一处，撞顶就会静默丢掉那一段正文——这类缺陷没有编译错误。
+    #[test]
+    fn run_scoped_reply_bookkeeping_is_wired_at_every_text_producing_site() {
+        // 只看**生产代码**：`include_str!` 拿到的是整个文件，若连测试模块一起搜，本断言
+        // 自己的字面量就会让它恒真（现有几处 source-shape 测试用的是同一处理）。
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let norm: String = prod.split_whitespace().collect::<Vec<_>>().join("");
+        assert!(
+            norm.contains("remember_run_reply(&mutlast_run_reply,&answer,&replay_buf);"),
+            "纯文本轮的正文必须记账"
+        );
+        assert!(
+            norm.contains("remember_run_reply(&mutlast_run_reply,&content_buf,&replay_buf);"),
+            "带工具调用那一轮的正文必须记账"
+        );
+        assert!(
+            norm.contains("remember_run_reply(&mutlast_run_reply,&summary,&replay_buf);"),
+            "complete_task 门禁入史的 summary 必须记账"
+        );
+        assert!(
+            norm.contains("let(last_text,last_reasoning)=last_run_reply.clone();"),
+            "撞顶分支必须读记账变量，而不是扫 messages"
+        );
+        assert!(
+            !norm.contains("latest_assistant_reply"),
+            "旧的跨轮扫描实现必须已经移除"
+        );
+    }
+
 
 
     // ─── TTFT (time to first token) ─────────────────────────────────────────
@@ -5406,6 +5771,139 @@ mod tests {
             body.matches("let context_exhausted =").count(),
             1,
             "only one definition, or the pinned one above can be shadowed"
+        );
+    }
+
+    /// 【2026-12-21】子代理撞顶不再「20 轮即死」：必须存在**且只存在一次**收尾续期，
+    /// 只在子代理身上生效（`config.subagent_depth > 0`），并受上下文耗尽兜底、且排在
+    /// 硬停分支之前。
+    ///
+    /// 用户截图：子代理正文停在「Now I have the full picture. Let me check a few
+    /// remaining details before editing.」+「Reached maximum turns (20)」——20 轮一到、
+    /// 一次编辑都没做就被掐死。删掉 `subagent_depth > 0` 会让主代理拿到第二份预算；
+    /// 删掉 `MAX_SUBAGENT_BUDGET_EXTENSIONS` 上限会让「子代理跑两小时」的
+    /// `auto_rethink` 无限续期原样回来；把续期做到硬停后面则永远走不到。
+    #[test]
+    fn subagent_gets_exactly_one_budget_extension_at_the_ceiling() {
+        assert_eq!(
+            MAX_SUBAGENT_BUDGET_EXTENSIONS, 1,
+            "one wrap-up extension (20 → 30) is the balance between the 20-turn hard \
+             kill and the unbounded auto_rethink that let sub-agents run for hours"
+        );
+        let src = include_str!("mod.rs");
+        let body = src
+            .split("async fn run_inner")
+            .nth(1)
+            .and_then(|s| s.split("mod tests").next())
+            .expect("run_inner body must be locatable");
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "} else if turns > max_turns && config.subagent_depth > 0 && subagent_budget_extensions < MAX_SUBAGENT_BUDGET_EXTENSIONS && !context_exhausted {"
+            ),
+            "the extension branch must be sub-agent-only, one-shot and skip when the \
+             context is already exhausted"
+        );
+        assert!(
+            flat.contains("subagent_budget_extensions += 1;"),
+            "the extension counter must be consumed, or the extension stops being one-shot"
+        );
+        assert!(
+            flat.contains("subagent_budget_extension_prompt( turns, max_turns, )")
+                || flat.contains("subagent_budget_extension_prompt(turns, max_turns)"),
+            "the extended turn must tell the model to wrap up, not just raise the ceiling"
+        );
+        // 续期必须发生在硬停之前：否则撞顶先 return，续期分支永远不可达。
+        let ext = flat
+            .find("subagent_budget_extensions < MAX_SUBAGENT_BUDGET_EXTENSIONS")
+            .expect("extension branch present");
+        let hard_stop = flat
+            .find("let notice = format!(\"Reached maximum turns")
+            .expect("hard stop present");
+        assert!(
+            ext < hard_stop,
+            "the extension branch must be evaluated before the hard stop returns"
+        );
+        // 续期分支绝不能自己再 return / continue：轮首已 turns += 1，`continue`
+        // 会再自增一次，白丢一轮（AutoRethink 的续期分支也是 fall-through 同形）。
+        let branch = &flat[ext..hard_stop];
+        assert!(
+            !branch.contains("continue;"),
+            "the extension branch must fall through into this turn, not continue \
+             (a continue re-enters the loop top and burns one more turn)"
+        );
+    }
+
+    /// 子代理的「预算将尽」提醒与「撞顶续期」文案必须说清剩余轮数 / 目标上限。
+    ///
+    /// 子代理没有 auto_rethink 的自省提示，这两句是它撞顶前**唯一**的截止时间信号。
+    #[test]
+    fn subagent_budget_prompts_state_the_remaining_turns() {
+        assert_eq!(SUBAGENT_BUDGET_WARN_TURNS, 3);
+        let warn = subagent_budget_warn_prompt(17, 20);
+        assert!(warn.contains("turn 17 of this delegated task's 20-turn budget"));
+        assert!(warn.contains("only 3 turn(s) remain"));
+        assert!(warn.contains("Stop exploring now"));
+        assert!(warn.contains("parent agent"), "must say where the last text goes");
+
+        let ext = subagent_budget_extension_prompt(21, 30);
+        assert!(ext.contains("extended to 30 turns"));
+        assert!(ext.contains("only extension"), "must be honest that there is no second one");
+        assert!(ext.contains("Wrap up now"));
+    }
+
+    /// 【codereview 2026-12-21】子代理的两条预算指令都是**收敛导向注入**，必须像
+    /// AutoRethink 的 `rethink_prompt` 一样 arm 收敛门禁（`converge_pending = true`）。
+    ///
+    /// 不 arm 的后果：模型对「Stop exploring now … write your report」回一句纯文本的
+    /// 意图声明（「收到，我这就去改 X.ts」）即被当作最终答案，run 以 `Completed`
+    /// 收尾——`interrupted()==false` → 父代理收到 `success=true`，比撞顶的
+    /// `success=false` 更误导（正是收敛门禁存在的理由，Java work-mupc5nd0）。
+    /// 另钉死：续期必须复位 `subagent_budget_warned`，否则 21→30 的新窗口
+    /// 再没有「只剩 3 轮」的截止时间信号。
+    #[test]
+    fn subagent_budget_directives_arm_the_converge_gate() {
+        let src = include_str!("mod.rs");
+        let body = src
+            .split("async fn run_inner")
+            .nth(1)
+            .and_then(|s| s.split("mod tests").next())
+            .expect("run_inner body must be locatable");
+
+        // 续期分支：从上臂点（计数器自增）到硬停的 notice 构造之前。
+        let ext_start = body
+            .find("subagent_budget_extensions += 1;")
+            .expect("extension branch");
+        let hard_stop = body
+            .find("let notice = format!(\"Reached maximum turns")
+            .expect("hard stop");
+        let ext = &body[ext_start..hard_stop];
+        assert!(
+            ext.contains("converge_pending = true;"),
+            "the wrap-up extension is a convergence-oriented injection: it must arm \
+             the converge gate, or an intent-declaration reply ends the run as \
+             Completed/success=true and the parent receives a plan instead of work"
+        );
+        assert!(
+            ext.contains("subagent_budget_warned = false;"),
+            "the extension opens a fresh 10-turn window; the one-shot warn flag was \
+             already consumed before the ceiling and must be reset, or turns 21-30 \
+             get no 'only 3 turns remain' signal at all"
+        );
+
+        // 将尽提醒块：从条件行到 steer 注入之前。
+        let warn_start = body
+            .find("max_turns - turns <= SUBAGENT_BUDGET_WARN_TURNS")
+            .expect("budget warn block");
+        let warn_end = body[warn_start..]
+            .find("Interjection (steer) injection")
+            .map(|i| warn_start + i)
+            .expect("Warn block must precede the steer injection section");
+        let warn = &body[warn_start..warn_end];
+        assert!(
+            warn.contains("converge_pending = true;"),
+            "the budget warning is a convergence-oriented injection and must arm the \
+             converge gate exactly like rethink_prompt does"
         );
     }
 

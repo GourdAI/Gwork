@@ -5,6 +5,8 @@
 //! never inspects a provider-specific field. That is what keeps `react/mod.rs`
 //! provider-agnostic.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -15,6 +17,73 @@ use crate::config::ModelConfig;
 use crate::textcodec::StreamDecoder;
 use super::dialect::{Dialect, DialectRequest, StreamParser};
 use super::types::*;
+
+/// 一次 `stream_chat` 里最多允许的「档位被拒 → 降一档」重试次数。
+///
+/// 阶梯本身只有两级（`max` → `xhigh` → `high`，见
+/// [`crate::reasoning::effort_fallback`]），所以 2 就已经能走到底。这个上限是
+/// **第二道**保险：它保证「降档」这条新路径无论判定函数将来怎么变，都不可能变成
+/// 无界重试，也不可能让一次 run 绕过 `modelRetries` 的预算约束。
+pub const MAX_EFFORT_DOWNGRADES: u32 = 2;
+
+/// 进程内「已学到的思考档位上限」：`(协议, apiUrl, 模型 id)` → 上游实际认过的最高档位。
+///
+/// 【为什么需要】[`crate::reasoning::effort_fallback`] 的降档只在**单次**
+/// `stream_chat` 内生效：它把这一条连接救活了，但 `react` 传进来的
+/// `config.thinking` 是一个 run 内不变的常量——**下一个 turn 会原样再发一次
+/// `max`**、再吃一个 400、再降一档。认不出厂商的模型现在默认落在最高档 `max`
+/// （见 `reasoning::selectable_codes`），于是「上游只认到 high」的模型变成**每一轮**
+/// 都白发一个必然被拒的请求，并且每一轮都弹一条「正在重试」横幅。
+///
+/// 400 已经明确告诉过我们「这个 (端点, 模型) 不认这一档」。那是确定性的能力事实，
+/// 不是瞬时故障，没有理由每个 turn 重新问一遍。学到之后把请求夹到上限，400 与
+/// 横幅在进程生命周期内只出现一次。
+///
+/// 键里带 apiUrl 与协议：同一个模型名挂在两个不同代理上，能力可以完全不同。
+static LEARNED_EFFORT_CEILINGS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn effort_ceiling_map() -> &'static Mutex<HashMap<String, String>> {
+    LEARNED_EFFORT_CEILINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn effort_ceiling_key(model: &ModelConfig, dialect: Dialect) -> String {
+    format!("{:?}|{}|{}", dialect, model.api_url, model.model)
+}
+
+/// 档位的强弱序（数值越大越强）。认不出的字面量返回 `None`，不参与夹紧。
+fn effort_rank(level: &str) -> Option<u8> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" | "ultra" => Some(6),
+        _ => None,
+    }
+}
+
+/// 用户选的档位 vs 已学到的上限：只降不升，认不出的字面量原样放行。
+fn clamp_effort_to_ceiling(requested: Option<String>, ceiling: Option<&str>) -> Option<String> {
+    let (Some(req), Some(c)) = (requested.as_deref(), ceiling) else {
+        return requested;
+    };
+    match (effort_rank(req), effort_rank(c)) {
+        (Some(r), Some(cc)) if r > cc => Some(c.to_string()),
+        _ => requested,
+    }
+}
+
+fn learned_effort_ceiling(key: &str) -> Option<String> {
+    effort_ceiling_map().lock().ok()?.get(key).cloned()
+}
+
+fn remember_effort_ceiling(key: &str, level: &str) {
+    if let Ok(mut g) = effort_ceiling_map().lock() {
+        g.insert(key.to_string(), level.to_string());
+    }
+}
 
 /// Streaming LLM client bound to a single model configuration.
 pub struct LlmClient {
@@ -162,6 +231,17 @@ impl LlmClient {
     /// [`crate::reasoning::selectable_codes`]). It is threaded all the way to the
     /// wire here: `/web/chat/thinking/select` persisted a value that nothing ever
     /// read, so picking "high" changed only the UI.
+    ///
+    /// A 400 that names the reasoning level as the thing the upstream refuses is
+    /// answered by **downgrading one step** (see
+    /// [`crate::reasoning::effort_fallback`]) instead of resending a body that is
+    /// already known to be rejected. Those extra attempts are bounded by
+    /// [`MAX_EFFORT_DOWNGRADES`] and do not consume the `modelRetries` budget.
+    ///
+    /// The ceiling such a 400 reveals is then remembered for the process lifetime
+    /// per `(dialect, apiUrl, model)` ([`LEARNED_EFFORT_CEILINGS`]): `thinking` is
+    /// a per-run constant, so without it every later turn would re-send the
+    /// rejected level and eat the same 400 (plus a retry banner) all over again.
     pub async fn stream_chat(
         &self,
         messages: Vec<ChatMessage>,
@@ -170,16 +250,30 @@ impl LlmClient {
     ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
         let (tx, rx) = mpsc::channel(256);
 
-        let request = DialectRequest {
+        // 已学到的上限（见 [`LEARNED_EFFORT_CEILINGS`]）：上一次在这条 (端点, 模型) 上
+        // 吃过「档位不认」的 400 之后，这里直接把请求夹到那一档，不再每轮重问一遍。
+        let effort_key = effort_ceiling_key(&self.model, self.dialect);
+        let requested_thinking = normalise_thinking(thinking);
+        let ceiling = learned_effort_ceiling(&effort_key);
+        let thinking = clamp_effort_to_ceiling(requested_thinking.clone(), ceiling.as_deref());
+        if thinking != requested_thinking {
+            debug!(
+                requested = requested_thinking.as_deref().unwrap_or("auto"),
+                actual = thinking.as_deref().unwrap_or("auto"),
+                "reasoning level clamped to the ceiling learned from an earlier upstream rejection"
+            );
+        }
+
+        let mut request = DialectRequest {
             model: self.model.model.clone(),
             messages,
             tools: tools.unwrap_or_default(),
             stream: true,
             temperature: None,
             max_tokens: None,
-            thinking: normalise_thinking(thinking),
+            thinking,
         };
-        let body = self.dialect.request_body(&request);
+        let mut body = self.dialect.request_body(&request);
 
         let url = self.dialect.endpoint(&self.model, true);
         let model_cfg = self.model.clone();
@@ -190,7 +284,21 @@ impl LlmClient {
 
         tokio::spawn(async move {
             let mut attempt = 0u32;
+            let mut downgrades = 0u32;
             loop {
+                // Nobody is listening any more: the react loop drops `rx` the
+                // moment a run is cancelled (Stop / per-task kill) or superseded
+                // by a react-level retry. Every further attempt here would be a
+                // **new billed request** whose response can never be read — a
+                // cancelled background sub-agent kept retrying up to
+                // `modelRetries` times per turn with exponential backoff, which
+                // is how "I stopped it but my quota kept draining" happened.
+                // The channel is closed exactly when the receiver is gone, so
+                // this is the authoritative signal, not a heuristic.
+                if tx.is_closed() {
+                    debug!(attempt, "LLM stream consumer is gone; not starting another attempt");
+                    break;
+                }
                 attempt += 1;
                 // 官方模型每次物理尝试都重读进程内存里的 key：401 触发重取后
                 // 下一次 attempt 就用上新 key；登出清空内存后不再带 Authorization。
@@ -199,14 +307,60 @@ impl LlmClient {
                     Ok(_) => break,
                     Err(e) => {
                         let msg = e.to_string();
-                        let delivered = e.downcast_ref::<StreamFailure>()
-                            .map(|f| f.delivered)
-                            .unwrap_or(false);
+                        let failure = e.downcast_ref::<StreamFailure>();
+                        let delivered = failure.map(|f| f.delivered).unwrap_or(false);
+                        // 归类读的是**未截断**的原始错误体：`msg` 为了日志/UI 已经过
+                        // `snippet()` 截到 500 字符，长错误体里「reasoning_effort …
+                        // invalid」的证据可能落在截断点之后——只看 `msg` 会漏判，
+                        // 又回到把同一个必然失败的 body 重发 `modelRetries` 次。
+                        let detail = failure.and_then(|f| f.body.as_deref()).unwrap_or(&msg);
                         warn!(attempt, delivered, error = %msg, ?dialect, "LLM stream attempt failed");
                         // 官方 key 失效闭环：401/403 上报 → 壳异步强制重取 → 下一次
                         // attempt 重建 headers 时自动拿到新 key（当前 run 内自愈）。
                         if is_official && is_official_auth_error(&msg) {
                             crate::official::report_auth_failure();
+                        }
+                        // 【档位被拒自愈】认不出厂商的模型现在给全 ladder（见
+                        // `reasoning::selectable_codes`），`xhigh`/`max` 会被原样发给
+                        // 一个内核并不了解的模型，而 relay 的 OpenAI 路径没有按模型
+                        // 夹紧 effort 的逻辑——上游只收 low/medium/high 时就是真 400。
+                        // 非 200 一律重试的策略会把同一个必然失败的 body 原样重发
+                        // `modelRetries` 次，纯浪费额度与等待。
+                        //
+                        // 因此：确认是「思考档位字面量不被接受」的 400 时，下一次
+                        // attempt **降一档并重建报文**，而不是重发同一份 body。
+                        // `medium` 及以下不降（见 `effort_fallback`）：那些档位各家
+                        // 都认，被 400 基本是别的原因，降档只会掩盖真实错误。
+                        //
+                        // 阶梯最多两级（max → xhigh → high），因此降档次数封顶
+                        // [`MAX_EFFORT_DOWNGRADES`]，且**不消耗** `modelRetries`
+                        // 预算：那两次是同一个错误的不同解法，不是同一个错误的重复
+                        // 尝试，把它们算进重试预算会让真正的瞬时故障少试两次。
+                        let mut downgraded: Option<&'static str> = None;
+                        if !delivered && downgrades < MAX_EFFORT_DOWNGRADES {
+                            if let (Some(status), Some(level)) = (
+                                status_code_of(&msg),
+                                request.thinking.as_deref(),
+                            ) {
+                                if crate::reasoning::is_effort_rejected(status, detail, level) {
+                                    if let Some(next) = crate::reasoning::effort_fallback(level) {
+                                        warn!(
+                                            attempt,
+                                            from = level,
+                                            to = next,
+                                            "reasoning level rejected by upstream; downgrading one step"
+                                        );
+                                        request.thinking = Some(next.to_string());
+                                        body = dialect.request_body(&request);
+                                        // 记下「这个 (端点, 模型) 只认到 next」：下一次
+                                        // stream_chat（下一个 turn、下一次 run）直接从
+                                        // 这一档起发，不再重复 400 + 重试横幅。
+                                        remember_effort_ceiling(&effort_key, next);
+                                        downgraded = Some(next);
+                                        downgrades += 1;
+                                    }
+                                }
+                            }
                         }
                         // 【2026-11 用户决策】非 200 一律重试：确定性错误
                         // （401 坏 key、404 模型下架、403 排队 RESOURCE_LIMIT…）
@@ -215,6 +369,12 @@ impl LlmClient {
                         // 第 1 次失败就放弃，设置的 10 次完全没用上。
                         // 预算与退避仍在：次数 = settings.general.modelRetries
                         // （with_retries 处 clamp 1..=10），不会无限重试。
+                        //
+                        // 这道闸门必须是**唯一**的重试门控（见
+                        // `stream_retry_gate_is_budget_only` 源钉）：任何按错误类别
+                        // 提前放弃的判定都会让 modelRetries 形同虚设。降档自愈因此
+                        // **不新增闸门**，而是在下方发完 Retry 帧后回退 `attempt`，
+                        // 让那两次有界尝试不占预算。
                         if attempt > api_retries {
                             let _ = tx.send(StreamEvent::Error(msg)).await;
                             break;
@@ -240,17 +400,57 @@ impl LlmClient {
                         // 「报错了但根本没重试」。现在每次重试前台都可见
                         // （正在重试 n/modelRetries）；delivered 位告诉消费端
                         // 是否需要丢弃已渲染的半成品。
-                        let _ = tx
+                        //
+                        // A failed send means the consumer is already gone: fall
+                        // through to the backoff and this would only discover it
+                        // after another wait, so stop here instead.
+                        //
+                        // 降档重试不套指数退避：那不是瞬时故障（上游已经明确表态
+                        // 不认这个字面量），等 1s/2s/4s 不会让它变成认。直接重发
+                        // 才是对的——用户等的是一次立刻可用的回答。
+                        let reason = match downgraded {
+                            Some(next) => format!(
+                                "{}（思考档位不被该模型接受，本次改用 {} 重试）",
+                                msg, next
+                            ),
+                            None => msg.clone(),
+                        };
+                        if tx
                             .send(StreamEvent::Retry {
                                 attempt,
                                 max: api_retries,
-                                reason: msg.clone(),
+                                reason,
                                 delivered,
                             })
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            debug!(attempt, "LLM stream consumer is gone; abandoning retries");
+                            break;
+                        }
+                        if downgraded.is_some() {
+                            // 回退这一次 `attempt`：降档是「换一个报文再发」，不是
+                            // 「同一个请求再试一次」，不该吃掉用户的 modelRetries
+                            // 预算（否则真正的瞬时故障会少试两次）。有界性由
+                            // `downgrades < MAX_EFFORT_DOWNGRADES` 保证，不会因此
+                            // 变成无界重试。
+                            attempt -= 1;
+                            continue;
+                        }
                         // Exponential backoff: 1s, 2s, 4s
                         let delay = Duration::from_millis(500 * 2u64.pow(attempt));
-                        tokio::time::sleep(delay).await;
+                        // The backoff is the longest window in which a cancelled
+                        // consumer would otherwise be invisible: sleeping it out
+                        // and only then re-checking would still fire one more
+                        // billed request after Stop. Waking on `closed()` ends
+                        // the wait the instant the receiver disappears.
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = tx.closed() => {
+                                debug!(attempt, "LLM stream consumer is gone during backoff; abandoning retries");
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -533,23 +733,40 @@ async fn do_stream(
     dialect: Dialect,
     tx: &mpsc::Sender<StreamEvent>,
 ) -> anyhow::Result<()> {
-    let resp = http
-        .post(url)
-        .headers(headers.clone())
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| StreamFailure::new(e.to_string(), false))?;
+    // Every wait below races the consumer's disappearance. Checking
+    // `tx.is_closed()` *after* an await is not enough: a stopped run drops `rx`
+    // while the transport is parked on a socket read, and a provider that keeps
+    // the connection open without sending anything would hold this task (and the
+    // connection, and the upstream generation it is billed for) indefinitely —
+    // the client deliberately has no whole-request timeout to fall back on.
+    // `Ok(())` here means "nobody is listening"; the caller treats it as done and
+    // starts no further attempt.
+    let resp = tokio::select! {
+        r = http.post(url).headers(headers.clone()).json(body).send() => {
+            r.map_err(|e| StreamFailure::new(e.to_string(), false))?
+        }
+        _ = tx.closed() => {
+            debug!("LLM stream consumer is gone before the response headers arrived; aborting the request");
+            return Ok(());
+        }
+    };
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = tokio::select! {
+            t = resp.text() => t.unwrap_or_default(),
+            _ = tx.closed() => {
+                debug!("LLM stream consumer is gone while reading the error body; aborting");
+                return Ok(());
+            }
+        };
         // Nothing was delivered: the body was consumed as an error, not as a
         // stream. Retrying this is invisible to the consumer.
         return Err(StreamFailure::new(
             format!("HTTP {}: {}", status, snippet(&text)),
             false,
         )
+        .with_body(&text)
         .into());
     }
 
@@ -582,7 +799,28 @@ async fn do_stream(
     // observable: the consumer already holds the partial turn.
     let mut delivered = false;
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        // The consumer went away mid-stream (Stop, per-task kill, or a react-level
+        // retry that replaced this `rx`). Reading the rest of the body would keep
+        // the upstream generating — and billing — an answer nobody can receive,
+        // so drop the connection immediately instead of draining it.
+        //
+        // Racing the read against `tx.closed()` is what makes that immediate. A
+        // provider that has gone quiet (thinking model between tokens, a stalled
+        // gateway) parks this task inside `next()` for as long as the socket
+        // stays open, and there is no whole-request timeout to rescue it — so an
+        // `is_closed()` check placed *after* the await would never run while the
+        // stopped sub-agent kept its billed request alive. The `select!` in
+        // `stream_chat` already stops *future* attempts; this stops the one in
+        // flight, which is the expensive one.
+        let next = tokio::select! {
+            n = stream.next() => n,
+            _ = tx.closed() => {
+                debug!("LLM stream consumer is gone; abandoning the in-flight stream");
+                return Ok(());
+            }
+        };
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| StreamFailure::new(e.to_string(), delivered))?;
         buffer.push_str(&decoder.push(&chunk));
 
@@ -596,7 +834,14 @@ async fn do_stream(
                     saw_done = true;
                 }
                 let is_terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error(_));
-                let _ = tx.send(event).await;
+                // A bounded channel blocks here when the consumer is slow, which
+                // is the second place a gone consumer would otherwise be
+                // invisible: `send` only fails once the receiver is dropped *and*
+                // the buffer is drained, so it would first wait for capacity.
+                if tx.send(event).await.is_err() {
+                    debug!("LLM stream consumer is gone while sending an event; abandoning the in-flight stream");
+                    return Ok(());
+                }
                 delivered = true;
                 if is_terminal {
                     return Ok(());
@@ -617,11 +862,25 @@ async fn do_stream(
             if matches!(event, StreamEvent::Done { .. }) {
                 saw_done = true;
             }
+            let is_terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error(_));
             // No `delivered` update here: this tail-flush runs after every `?`
             // error path, and the function only returns `Ok` from here on — the
             // flag is consumed solely when a chunk read fails mid-stream
             // (inside the loop above), so setting it here would be dead.
-            let _ = tx.send(event).await;
+            //
+            // A terminal frame in the tail ends the stream exactly like one in
+            // the main loop. Returning here is what keeps a trailing `error`
+            // frame (a gateway that closes without a final newline) from being
+            // followed by the truncation error below: the client would otherwise
+            // see the provider's real reason *and* a bogus "connection closed
+            // early" on top of it.
+            if tx.send(event).await.is_err() {
+                debug!("LLM stream consumer is gone while sending the trailing frame; abandoning the in-flight stream");
+                return Ok(());
+            }
+            if is_terminal {
+                return Ok(());
+            }
         }
     }
 
@@ -648,16 +907,26 @@ async fn do_stream(
         // every `continue`, so its own retry is already clean, and an EOF
         // without a terminator usually means the upstream gave up on this
         // request — re-sending the identical (large) context just repeats it.
+        // Read **before** `finish()`: `finish()` marks the parser done, which
+        // would make every dialect answer "yes" and turn every severed stream
+        // back into a normal completion.
+        let protocol_terminated = parser.saw_terminal();
         for event in parser.finish() {
-            if !matches!(event, StreamEvent::Done { .. }) {
+            // A `Done` synthesised by `finish()` is only trustworthy when the
+            // dialect already reported its own terminal signal — Gemini's
+            // `finishReason` deliberately arrives *without* a terminal event, so
+            // that a trailing usage-only frame is not lost.
+            if !matches!(event, StreamEvent::Done { .. }) || protocol_terminated {
                 let _ = tx.send(event).await;
             }
         }
-        let _ = tx
-            .send(StreamEvent::Error(
-                "LLM stream ended without a completion terminator (connection closed early); the response may be truncated".into(),
-            ))
-            .await;
+        if !protocol_terminated {
+            let _ = tx
+                .send(StreamEvent::Error(
+                    "LLM stream ended without a completion terminator (connection closed early); the response may be truncated".into(),
+                ))
+                .await;
+        }
     }
     Ok(())
 }
@@ -673,11 +942,22 @@ async fn do_stream(
 struct StreamFailure {
     msg: String,
     delivered: bool,
+    /// 未经 `snippet()` 截断的原始错误体（只由非 2xx 分支填充，上限 8 KiB）。
+    ///
+    /// `msg` 为了日志 / UI 已经截到 500 字符并做凭据脱敏；档位归类需要看到完整
+    /// 错误体，否则长报文里「reasoning_effort … invalid」的证据可能落在截断点
+    /// 之后而被漏判。这里只用于归类，**不**进日志、不进事件、不上报。
+    body: Option<String>,
 }
 
 impl StreamFailure {
     fn new(msg: String, delivered: bool) -> Self {
-        Self { msg, delivered }
+        Self { msg, delivered, body: None }
+    }
+
+    fn with_body(mut self, body: &str) -> Self {
+        self.body = Some(body.chars().take(8 * 1024).collect());
+        self
     }
 }
 
@@ -1435,5 +1715,580 @@ mod tests {
         assert_eq!(probe_budget(1), 1);
         assert_eq!(probe_budget(3), 3, "in-range values pass through untouched");
         assert_eq!(probe_budget(10), 10, "the ceiling itself is allowed");
+    }
+
+    // ─── a cancelled consumer must not keep the upstream billing ─────────────
+
+    /// The defect, stated as a behaviour: the react loop drops `rx` the moment a
+    /// run is stopped or a background sub-agent is killed, but the transport task
+    /// kept going — draining the rest of the body and then retrying a failure up
+    /// to `modelRetries` times with exponential backoff. Every one of those is a
+    /// **billed** request whose answer can never be read, which is how a stopped
+    /// sub-agent drained the user's quota.
+    #[tokio::test]
+    async fn dropping_the_receiver_stops_the_in_flight_stream_and_every_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            // Serve connections forever: an old client would come back for more
+            // attempts, so the handler must not stop after one.
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        sock.read(&mut buf),
+                    )
+                    .await;
+                    // A 500 forces the retry path, which is where the old code
+                    // kept re-issuing the request after the consumer was gone.
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
+        let rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, None)
+            .await
+            .unwrap();
+        // The run is stopped: this is exactly what `react` does on cancel.
+        drop(rx);
+
+        // Long enough for the 1s/2s/4s backoff chain to have fired several
+        // attempts if nothing stopped it.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let seen = requests.load(Ordering::SeqCst);
+        assert!(
+            seen <= 1,
+            "a cancelled consumer must not trigger further billed requests, saw {}",
+            seen
+        );
+    }
+
+    /// A live consumer must be unaffected: the guard only trips once `rx` is
+    /// actually gone, so an ordinary failure still retries within its budget.
+    #[tokio::test]
+    async fn a_live_consumer_still_gets_its_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        sock.read(&mut buf),
+                    )
+                    .await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
+        let mut rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, None)
+            .await
+            .unwrap();
+        // Budget 3, so the stream reports an Error after the retries are spent.
+        let mut saw_error = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, StreamEvent::Error(_)) {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error, "an exhausted budget must still report the failure");
+        assert!(
+            requests.load(Ordering::SeqCst) >= 2,
+            "a live consumer must still be served its retries"
+        );
+    }
+
+    /// Dropping the receiver must end an in-flight request that is **parked on a
+    /// silent socket**, not only one that is failing fast.
+    ///
+    /// This is the shape that actually drained the user's quota: a thinking
+    /// model (or a stalled gateway) sends the response headers and then nothing,
+    /// and the transport sat in `stream.next()` for as long as the connection
+    /// stayed open — the client has no whole-request timeout, so nothing ever
+    /// woke it. An `is_closed()` check placed *after* the await therefore never
+    /// ran, and the stopped sub-agent's billed request stayed alive.
+    ///
+    /// The observable proof is the server side: the connection must be closed
+    /// (read returns EOF) shortly after the receiver is dropped.
+    #[tokio::test]
+    async fn dropping_the_receiver_aborts_a_silent_in_flight_stream() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let closed = Arc::new(Notify::new());
+        let closed_signal = closed.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                sock.read(&mut buf),
+            )
+            .await;
+            // Headers, then silence forever — the connection stays open and no
+            // further bytes are written.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut probe = [0u8; 1];
+            let _ = sock.read(&mut probe).await; // resolves on EOF / reset only
+            closed_signal.notify_one();
+        });
+
+        let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
+        let rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, None)
+            .await
+            .unwrap();
+        // Give the request time to reach the silent state.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed.notified())
+            .await
+            .expect("a stopped consumer must abort the parked request and close the connection");
+    }
+
+    /// Same guarantee for the pre-header phase: a provider that accepts the
+    /// request and never answers must not hold the transport task (and its
+    /// billed request) after the consumer is gone.
+    #[tokio::test]
+    async fn dropping_the_receiver_aborts_a_request_that_never_gets_headers() {
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+        use tokio::sync::Notify;
+
+        let closed = Arc::new(Notify::new());
+        let closed_signal = closed.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await; // never answers
+            let mut probe = [0u8; 1];
+            let _ = sock.read(&mut probe).await; // resolves on EOF / reset only
+            closed_signal.notify_one();
+        });
+
+        let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
+        let rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed.notified())
+            .await
+            .expect("a stopped consumer must abort a request that is still waiting for headers");
+    }
+
+    // ─── 档位被拒 → 降一档（self-healing） ────────────────────────────────────
+
+    /// 从 mock 服务端读一条完整 HTTP 请求，返回它的 JSON body。
+    ///
+    /// 降档测试必须看到**实际发出的** `reasoning_effort`——只断言「最后成功了」
+    /// 分不出「降档重发」和「原样重发直到上游抽风通过」。
+    async fn read_json_request(sock: &mut tokio::net::TcpStream) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return serde_json::Value::Null;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let need: usize = head
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + need {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        serde_json::from_slice(&buf[header_end..(header_end + need).min(buf.len())])
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// 已学到的上限只降不升：用户选得比上限低就原样放行，`auto`/空白仍不落字段。
+    #[test]
+    fn learned_ceiling_only_ever_lowers_the_requested_level() {
+        let clamp = |req: Option<&str>, ceil: Option<&str>| {
+            clamp_effort_to_ceiling(req.map(str::to_string), ceil)
+        };
+        assert_eq!(clamp(Some("max"), Some("high")).as_deref(), Some("high"));
+        assert_eq!(clamp(Some("max"), Some("xhigh")).as_deref(), Some("xhigh"));
+        assert_eq!(clamp(Some("high"), Some("high")).as_deref(), Some("high"));
+        assert_eq!(
+            clamp(Some("low"), Some("high")).as_deref(),
+            Some("low"),
+            "上限只用来封顶，绝不能把用户的选择往上抬"
+        );
+        assert_eq!(clamp(Some("max"), None).as_deref(), Some("max"));
+        assert_eq!(clamp(None, Some("high")), None, "auto/空白必须继续不落字段");
+        assert_eq!(
+            clamp(Some("weird"), Some("high")).as_deref(),
+            Some("weird"),
+            "认不出的字面量不参与夹紧"
+        );
+    }
+
+    /// 【档位被拒自愈 · 端到端】上游只认到 `high`，`max` / `xhigh` 各吃一个 400。
+    ///
+    /// 客户端必须**降一档并重建报文**（max → xhigh → high），而不是把同一份必然
+    /// 被拒的 body 重发到预算耗尽；降档不占 `modelRetries` 预算（这里只给 1，吃预算
+    /// 就必挂）；学过之后同一 (端点, 模型) 的后续调用直接从上限起发，不再每轮白发
+    /// 一个 400 + 弹一条重试横幅。
+    #[tokio::test]
+    async fn effort_rejected_downgrades_one_step_at_a_time_and_is_remembered() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let body = read_json_request(&mut sock).await;
+                    let level = body
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<none>")
+                        .to_string();
+                    log.lock().unwrap().push(level.clone());
+                    let resp = if level == "max" || level == "xhigh" {
+                        let payload = format!(
+                            r#"{{"error":{{"message":"Invalid value for 'reasoning_effort': '{level}' is not supported with this model","type":"invalid_request_error","param":"reasoning_effort"}}}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    } else {
+                        concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let c = LlmClient::with_retries(
+            ModelConfig {
+                name: "m".into(),
+                standard: "openai".into(),
+                api_url: format!("http://127.0.0.1:{}", port),
+                api_key: "k".into(),
+                model: "vendor-x-alias".into(),
+                ..Default::default()
+            },
+            1, // 预算只有 1：降档若吃预算，这条测试必挂
+        )
+        .expect("test client must build");
+
+        let mut rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, Some("max"))
+            .await
+            .unwrap();
+        let mut content = String::new();
+        let mut retries = 0;
+        let mut errors: Vec<String> = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::ContentDelta(t) => content.push_str(&t),
+                StreamEvent::Retry { .. } => retries += 1,
+                StreamEvent::Error(e) => errors.push(e),
+                _ => {}
+            }
+        }
+        assert!(errors.is_empty(), "降档必须把这一轮救回来: {errors:?}");
+        assert!(content.contains("ok"), "最终必须拿到正常回答: {content:?}");
+        assert_eq!(retries, 2, "两次降档各发一条 Retry 帧（对用户可见）");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["max".to_string(), "xhigh".to_string(), "high".to_string()],
+            "每次降一档并重建报文，而不是原样重发必然失败的 body"
+        );
+
+        // 已学到上限：同一 (端点, 模型) 的下一次调用直接从 high 起发。
+        let mut rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, Some("max"))
+            .await
+            .unwrap();
+        while rx.recv().await.is_some() {}
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[
+                "max".to_string(),
+                "xhigh".to_string(),
+                "high".to_string(),
+                "high".to_string()
+            ],
+            "已学到的上限必须夹住后续请求，否则每个 turn 都白发一个 400"
+        );
+    }
+
+    /// 归类必须读**完整**错误体：`msg` 为日志/UI 已截到 500 字符。
+    ///
+    /// 这里把「invalid reasoning_effort: max」放在第 600 个字符之后——只读 `msg`
+    /// 的实现会漏判，于是又回到把同一份被拒的 body 重发到预算耗尽。
+    #[tokio::test]
+    async fn effort_rejection_beyond_the_log_snippet_is_still_classified() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let body = read_json_request(&mut sock).await;
+                    let level = body
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("<none>")
+                        .to_string();
+                    log.lock().unwrap().push(level.clone());
+                    let resp = if level == "max" {
+                        // 证据落在 500 字符的日志截断点之后。
+                        let payload = format!(
+                            "{}\ninvalid reasoning_effort: max",
+                            "x".repeat(600)
+                        );
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    } else {
+                        concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let c = LlmClient::with_retries(
+            ModelConfig {
+                name: "m".into(),
+                standard: "openai".into(),
+                api_url: format!("http://127.0.0.1:{}", port),
+                api_key: "k".into(),
+                model: "vendor-x-longbody".into(),
+                ..Default::default()
+            },
+            1,
+        )
+        .expect("test client must build");
+
+        let mut rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, Some("max"))
+            .await
+            .unwrap();
+        let mut content = String::new();
+        let mut errors: Vec<String> = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::ContentDelta(t) => content.push_str(&t),
+                StreamEvent::Error(e) => errors.push(e),
+                _ => {}
+            }
+        }
+        assert!(errors.is_empty(), "长错误体同样必须被归类为档位被拒: {errors:?}");
+        assert!(content.contains("ok"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["max".to_string(), "xhigh".to_string()],
+            "截断点之后的证据也必须被看到"
+        );
+    }
+
+    /// Gemini 的完整流没有 `message_stop` / `[DONE]`：终止信号是最后一个
+    /// candidate 上的 `finishReason`，而且后面还可能跟着只带 usage 的尾帧。这条流
+    /// 必须以**恰好一个 Done、零 Error** 收尾，并且尾帧的 usage 不能丢。
+    ///
+    /// 修复前 `GeminiParser::feed_line` 从不发终止事件，传输层在 EOF 时一律把
+    /// `finish()` 补出的 Done 丢掉并报"流被截断"——于是**每一条**完整的 Gemini 流
+    /// 都会重试到 `modelRetries` 耗尽，然后整个 run `stop=Error`。
+    #[tokio::test]
+    async fn gemini_stream_ending_with_finish_reason_yields_done_and_keeps_trailing_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                sock.read(&mut buf),
+            )
+            .await;
+            let body = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n",
+                // 尾随的 usage-only 帧：feed_line 若提前终止，这帧会被丢掉。
+                "data: {\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8}}\n\n",
+            );
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let c = client("gemini", &format!("http://127.0.0.1:{}", port), "m");
+        let mut rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, None)
+            .await
+            .unwrap();
+
+        let mut content = String::new();
+        let mut dones: Vec<(String, Option<UsageInfo>)> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::ContentDelta(t) => content.push_str(&t),
+                StreamEvent::Done { finish_reason, usage } => dones.push((finish_reason, usage)),
+                StreamEvent::Error(e) => errors.push(e),
+                _ => {}
+            }
+        }
+
+        assert_eq!(content, "hi");
+        assert!(errors.is_empty(), "完整的 Gemini 流不得报截断: {errors:?}");
+        assert_eq!(dones.len(), 1, "恰好一个 Done: {dones:?}");
+        assert_eq!(dones[0].0, "stop");
+        let usage = dones[0].1.as_ref().expect("尾随 usage 帧必须保留");
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 5);
+    }
+
+    /// 反面：Gemini 流在 `finishReason` 之前被掐断，必须仍然老实报截断——修好上面
+    /// 那条不能把半截答案当成完整回答。
+    #[tokio::test]
+    async fn gemini_stream_without_finish_reason_still_reports_truncation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                sock.read(&mut buf),
+            )
+            .await;
+            let body = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half an ans\"}]}}]}\n\n",
+                // 连接在这里断掉：没有 finishReason。
+            );
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let c = client("gemini", &format!("http://127.0.0.1:{}", port), "m");
+        let mut rx = c
+            .stream_chat(vec![ChatMessage::user("hi")], None, None)
+            .await
+            .unwrap();
+
+        let mut saw_content = false;
+        let mut dones = 0;
+        let mut saw_error: Option<String> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::ContentDelta(_) => saw_content = true,
+                StreamEvent::Done { .. } => dones += 1,
+                StreamEvent::Error(m) => saw_error = Some(m),
+                _ => {}
+            }
+        }
+
+        assert!(saw_content, "半截内容仍要送达");
+        assert_eq!(dones, 0, "被掐断的 Gemini 流不得报成正常完成");
+        assert!(
+            saw_error
+                .as_deref()
+                .is_some_and(|m| m.contains("without a completion terminator")),
+            "必须点名截断: {saw_error:?}"
+        );
     }
 }

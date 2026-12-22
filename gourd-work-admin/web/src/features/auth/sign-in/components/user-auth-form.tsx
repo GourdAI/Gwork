@@ -178,7 +178,7 @@ export function UserAuthForm({
     setIsLoading(true)
     try {
       // 滑块模式：先弹出人机校验，拿到一次性 ticket 再提交
-      const res = await runWithCaptcha((captchaTicket) =>
+      const res = await runWithCaptcha('login', (captchaTicket) =>
         login({
           username: data.username,
           password: data.password,

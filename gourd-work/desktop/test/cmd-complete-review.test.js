@@ -144,9 +144,15 @@ test('统一 / 面板显示分组、数量、单行描述，标题不进入 opti
     assert.match(api.panel.innerHTML, /\/compact/);
     assert.doesNotMatch(api.panel.innerHTML, /\/\/compact/);
     assert.match(css, /\.cmd-complete-item \.cmd-desc[^}]*white-space:\s*nowrap/);
+    /* 【2026-12-21 用户报障】名字必须完整展示：cmd-name 不得再 nowrap+ellipsis 截断，
+       超长时换行兜底，空间让给 desc（desc 才允许截断）。 */
+    assert.match(css, /\.cmd-complete-item \.cmd-name \{[^}]*white-space:\s*normal/,
+        'cmd-name 必须允许换行，名字完整展示');
+    assert.doesNotMatch(css, /\.cmd-complete-item \.cmd-name \{[^}]*text-overflow:\s*ellipsis/,
+        'cmd-name 不得再 ellipsis 截断名字');
 });
 
-test('搜索按 name/displayName 任意包含匹配，@ 别名只路由到子代理', () => {
+test('搜索按 name/displayName 任意包含匹配；@ 已不再唤醒子代理', () => {
     const api = loadCmdApi();
     api.showCmdComplete(api.input, api.panel, '/ner');
     assert.equal(api.panel.items.length, 1);
@@ -158,11 +164,14 @@ test('搜索按 name/displayName 任意包含匹配，@ 别名只路由到子代
     ];
     api.showCmdComplete(api.input, api.panel, '/相同');
     assert.deepEqual(Array.from(api.panel.items, item => item.getAttribute('data-type')), ['skill', 'subagent', 'command']);
+    // 【2026-12 用户拍板】@ 彻底移除：输入 @ 不再触发面板，也不再只列子代理。
     api.showCmdComplete(api.input, api.panel, '@');
-    assert.deepEqual(Array.from(api.panel.items, item => item.getAttribute('data-type')), ['subagent']);
+    assert.deepEqual(Array.from(api.panel.items, item => item.getAttribute('data-type')), ['skill', 'subagent', 'command']);
+    api.input.value = '@'; api.input.selectionStart = 1;
+    assert.equal(api.findCmdTriggerToken(api.input), null, '@ 不再是触发符');
 });
 
-test('真实选择逻辑：命令不双 /，代理行首回填并替换已有 @ 路由', () => {
+test('真实选择逻辑：命令不双 /，代理行首回填 /name 并替换已有路由', () => {
     const api = loadCmdApi();
     api.commandList = [{ name: 'compact', type: 'command' }];
     api.input.value = '/co'; api.input.selectionStart = api.input.value.length;
@@ -170,16 +179,44 @@ test('真实选择逻辑：命令不双 /，代理行首回填并替换已有 @ 
     api.applyCmdSelection(api.input, api.panel);
     assert.equal(api.input.value, '/compact ');
 
+    /* 旧路由必须是**已注册子代理**才会被剥掉。`/old` 不在花名册里 → 它是用户手打的
+       普通文本（可能是命令/技能/路径），绝不能吃。 */
+    api.commandList = [{ name: 'agent', type: 'subagent' }, { name: 'old', type: 'subagent' }];
+    api.input.value = '/old body /ag'; api.input.selectionStart = api.input.value.length;
+    api.showCmdComplete(api.input, api.panel, '/ag'); api.cmdActiveIndex = 0;
+    api.applyCmdSelection(api.input, api.panel);
+    assert.equal(api.input.value, '/agent body ', '旧 /name 路由必须被剥掉，不能留下两个路由');
+
     api.commandList = [{ name: 'agent', type: 'subagent' }];
     api.input.value = 'later /ag'; api.input.selectionStart = api.input.value.length;
     api.showCmdComplete(api.input, api.panel, '/ag'); api.cmdActiveIndex = 0;
     api.applyCmdSelection(api.input, api.panel);
-    assert.equal(api.input.value, '@agent later ');
+    assert.equal(api.input.value, '/agent later ', '子代理路由必须是 /name，与后端 DirectSubagent::split 同源');
+});
 
-    api.input.value = '@old body /ag'; api.input.selectionStart = api.input.value.length;
-    api.showCmdComplete(api.input, api.panel, '/ag'); api.cmdActiveIndex = 0;
-    api.applyCmdSelection(api.input, api.panel);
-    assert.equal(api.input.value, '@agent body ');
+/* 【codereview 2026-12-19 · P1】只剥「我们自己回填过的」旧路由，绝不剥用户手打的斜杠段。
+   旧实现是 `^\s*[@/]\S+`（无条件吃行首任意斜杠 token）。那是 `@` 时代的写法；唤醒符改成
+   `/` 之后同一个正则会吞掉 `/clear 帮我看看`、`/design/lanhu 帮我看看`、`/usr/bin/env python`
+   的行首段 —— 用户选一个子代理，自己手打的命令/技能/路径就凭空消失。 */
+test('子代理回填不得吞掉用户手打的命令 / 技能 / 路径行首段', () => {
+    const api = loadCmdApi();
+    api.commandList = [{ name: 'agent', type: 'subagent' }];
+    const pick = (value) => {
+        api.input.value = value; api.input.selectionStart = value.length;
+        api.showCmdComplete(api.input, api.panel, '/ag'); api.cmdActiveIndex = 0;
+        api.applyCmdSelection(api.input, api.panel);
+        return api.input.value;
+    };
+    assert.equal(pick('/clear 帮我看看 /ag'), '/agent /clear 帮我看看 ',
+        '用户手打的 /clear 必须原样保留（它是内建命令，被吃掉等于命令凭空消失）');
+    assert.equal(pick('/design/lanhu 帮我看看 /ag'), '/agent /design/lanhu 帮我看看 ',
+        '两级技能名必须原样保留');
+    assert.equal(pick('/usr/bin/env python /ag'), '/agent /usr/bin/env python ',
+        '路径不得被当成旧路由剥掉');
+    // 反向：确实是我们回填过的子代理路由，仍然必须被剥掉（否则留下两个路由）
+    api.commandList = [{ name: 'agent', type: 'subagent' }, { name: 'explore', type: 'subagent' }];
+    assert.equal(pick('/explore 正文 /ag'), '/agent 正文 ',
+        '已注册的旧子代理路由必须被剥掉');
 });
 
 test('自动化宿主与聊天一致映射代理，技能回填 /id；聊天技能仍创建 chip', () => {
@@ -189,7 +226,7 @@ test('自动化宿主与聊天一致映射代理，技能回填 /id；聊天技�
     auto.value = 'question /ag'; auto.selectionStart = auto.value.length;
     api.showCmdComplete(auto, api.panel, '/ag'); api.cmdActiveIndex = 0;
     api.applyCmdSelection(auto, api.panel);
-    assert.equal(auto.value, '@agent question ');
+    assert.equal(auto.value, '/agent question ');
 
     api.commandList = [{ name: 'skill-id', displayName: 'Readable skill', type: 'skill' }];
     auto.value = '/skill'; auto.selectionStart = auto.value.length;
@@ -233,7 +270,7 @@ test('技能走二级面板（与连接器同构）、子代理仍直开 / 补�
     assert.match(history, /triggerCmdComplete\(chatInput, \$chatCmdComplete\[0\], '\/'\)/);
     assert.match(history, /function handleInputForCommands[\s\S]*?showCmdComplete\(inputEl, completeEl, inputEl\.value\.substring\(token\.start, token\.end\)\)/,
         '键入 / 仍从当前 token 调用同一补全逻辑（快捷触发保留）');
-    assert.match(history, /prefix\.charAt\(0\) === '@' \? '@' : '\/'/);
+    assert.match(history, /prefix\.replace\(\/\^\[\/@\]\/, ''\)\.toLowerCase\(\)/);
     // `/` 快捷触发不得被这次改造弄丢：输入框仍接同一套触发段判定
     assert.match(history, /\$\(welcomeInput\)\.on\('input', handleInputForCommands\)/);
     assert.match(history, /\$\(chatInput\)\.on\('input', handleInputForCommands\)/);

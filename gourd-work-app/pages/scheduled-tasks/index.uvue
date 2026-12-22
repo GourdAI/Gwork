@@ -111,8 +111,12 @@
 			@change="onLoopModelChange"></app-model-sheet>
 
 		<!-- 定时任务不接电脑控制：内核 loop/add 没有该入参，show-computer=false 整行隐藏，
-			 不给「点了没反应」的假入口（与 show-attach 同款纪律）。 -->
-		<app-plus-sheet :visible="loopPlusSheetVisible" ref="loopPlusSheetRef" :show-attach="false" :show-computer="false" :selected-skills="loopSkills"
+			 不给「点了没反应」的假入口（与 show-attach 同款纪律）。
+			 【2026-12-20 权限入口迁入＋号】内核 loop/add 虽然已接受 accessMode 入参，但移动端
+			 新建任务表单 / addLoopTask（utils/gwork-discover.ts）并不携带任务级权限，而＋号权限页
+			 读写的是聊天会话档位（env.permission）——露出来改到的是聊天会话、不是新任务（改错对象），
+			 同样 show-permission=false 整行隐藏（与 show-computer 同口径）。 -->
+		<app-plus-sheet :visible="loopPlusSheetVisible" ref="loopPlusSheetRef" :show-attach="false" :show-computer="false" :show-permission="false" :selected-skills="loopSkills"
 			:connector-states="loopConnectors" @close="loopPlusSheetVisible = false"
 			@toggle-skill="onLoopToggleSkill" @toggle-connector="onLoopToggleConnector"
 			@attach="onLoopAttach"></app-plus-sheet>

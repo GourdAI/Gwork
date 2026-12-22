@@ -176,9 +176,19 @@
 
     /* 技能清单：与聊天输入框的 `/` 补全**同一个数据源**（内核 /web/chat/hints 的
      * `type === 'skill'` 行），因此两处看到的技能集合永远一致 —— 只认 `load_enabled`，
-     * 禁用技能不进面板；展示名取内核下发的 `displayName`（市场元数据），缺失回退 id。 */
+     * 禁用技能不进面板；展示名取内核下发的 `displayName`（市场元数据），缺失回退 id。
+     *
+     * 【2026-12 交互修复】必须带会话作用域：内核按**会话绑定的项目根**扫描技能与子代理
+     * （见 chat_hints），不带 sessionId / X-Session-Cwd 时后端只能回落到内核默认工作区，
+     * 于是绑定到另一个项目的会话里，这个二级面板列出的是另一个项目的技能 —— 与 `/` 补全
+     * 面板（app-history.js 的 loadCommands）也会不一致。作用域判定与它复用同一套
+     * `sessionCwdHeaders`。 */
     function loadSkillHints(cb) {
-        $.get(apiUrl(HINTS_URL), function (resp) {
+        var sid = (typeof activeSessionId !== 'undefined' && activeSessionId) ? activeSessionId : '';
+        var url = apiUrl(HINTS_URL) + (sid ? '?sessionId=' + encodeURIComponent(sid) : '');
+        var headers = (sid && typeof window.sessionCwdHeaders === 'function')
+            ? window.sessionCwdHeaders(sid) : {};
+        $.ajax({ url: url, method: 'GET', headers: headers }).done(function (resp) {
             var rows = (resp && resp.code === 200 && Array.isArray(resp.data)) ? resp.data : [];
             var skills = rows.filter(function (it) { return it && it.type === 'skill' && it.name; });
             if (cb) cb(skills);

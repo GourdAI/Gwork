@@ -101,7 +101,8 @@
     "backend_start_failed": "Khởi động backend thất bại:",
     "waiting_for_feishu_message": "Đang chờ tin nhắn Feishu",
     "waiting_for_dingtalk_message": "Đang chờ tin nhắn DingTalk",
-    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough."
+    "subagent_needs_content": "Please enter the task content for the sub-agent — selecting a sub-agent alone is not enough.",
+    "subagent_not_found": "Không tìm thấy sub-agent /{0} — đã gửi như tin nhắn thường."
   },
   "history": {
     "new_chat": "Trò chuyện mới",
@@ -131,6 +132,14 @@
       "auto": {
         "label": "Mặc định",
         "desc": "Dùng hành vi mặc định của mô hình"
+      },
+      "none": {
+        "label": "Tắt",
+        "desc": "Tắt chế độ suy nghĩ"
+      },
+      "on": {
+        "label": "Bật",
+        "desc": "Bật chế độ suy nghĩ"
       },
       "minimal": {
         "label": "Tối thiểu",
@@ -1316,12 +1325,8 @@
   "automation": {
     "runs": {
       "title": "Lịch sử thực thi",
-      "view": "Lịch sử thực thi",
-      "close": "Đóng",
       "empty": "Chưa có lần thực thi nào",
       "load_failed": "Không tải được lịch sử thực thi",
-      "detail_failed": "Không tải được lần thực thi này",
-      "open": "Xem lần thực thi này",
       "just_now": "Vừa xong",
       "running_hint": "Tác vụ đang chạy. Bảng này sẽ tự động làm mới khi hoàn tất.",
       "status_completed": "Hoàn thành",
@@ -1331,12 +1336,7 @@
       "iteration": "Lần thực thi thứ {0}",
       "duration": "Thời lượng {0}",
       "goal_achieved": "Đã đạt mục tiêu",
-      "prompt": "Chỉ dẫn tác vụ",
-      "result": "Kết quả",
-      "no_result": "Lần thực thi này không tạo ra kết quả",
-      "steps": "Gọi công cụ ({0})",
-      "steps_empty": "Không có lệnh gọi công cụ trong lần thực thi này",
-      "open_chat": "Mở trong hội thoại"
+      "no_result": "Lần thực thi này không tạo ra kết quả"
     },
     "title": "Tác vụ định kỳ",
     "desc": "Tạo tác vụ định kỳ và để AI tự động thực hiện theo lịch.",
