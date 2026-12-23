@@ -87,9 +87,12 @@ var gworkPathWhitelist = []string{
 	// ── 定时任务（Loop）────────────────────────────────────────────────────
 	// 任务本身是全局的，sessionId 仅作内核合法性校验。设备侧（device_link.rs 的
 	// ALLOWED_PATHS）另有一道同名单闸门，两端必须同步增删。
-	// 2026-12-13：移动端「新建定时任务」上线，放行 loop/add；仍不含 loop/update。
+	// 2026-12-13：移动端「新建定时任务」上线，放行 loop/add。
+	// 2026-12-20：移动端定时任务卡片菜单补齐「编辑 / 启用·停用」，编辑走 loop/update。
+	// 与设备侧 ALLOWED_PATHS 同步增删（两端名单必须一致，否则 403 在任一端都拦）。
 	"/web/chat/loop/list",
 	"/web/chat/loop/add",
+	"/web/chat/loop/update",
 	"/web/chat/loop/toggle",
 	"/web/chat/loop/remove",
 	"/web/chat/loop/trigger",

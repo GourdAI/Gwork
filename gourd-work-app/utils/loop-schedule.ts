@@ -204,6 +204,21 @@ export function localDateTimeToRfc3339(dateStr: string, hm: string, second: numb
 	return local.toISOString()
 }
 
+/** RFC3339 时刻（UTC 带 Z）→ 本地日期「YYYY-MM-DD」；空串 / 非法 → ''。
+ *  编辑回填用：任务的 startAt / expireAt 落盘是 UTC 的 RFC3339，表单里是本地日期，
+ *  必须按本地时区读回（东八区的 2026-12-21T00:00:00Z 是本地 12-21 08:00 → 12-21）。 */
+export function rfc3339ToLocalDate(iso: string): string {
+	const t: string = iso.trim()
+	if (t.length === 0) return ''
+	const ms: number = Date.parse(t)
+	if (isNaN(ms)) return ''
+	const d: Date = new Date(ms)
+	const m: number = d.getMonth() + 1
+	const day: number = d.getDate()
+	return d.getFullYear().toString() + '-' + (m < 10 ? '0' + m.toString() : m.toString()) + '-' +
+		(day < 10 ? '0' + day.toString() : day.toString())
+}
+
 /** 今天（本地）的「YYYY-MM-DD」 */
 export function todayLocal(): string {
 	const d: Date = new Date()

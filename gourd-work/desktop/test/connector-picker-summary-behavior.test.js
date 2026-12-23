@@ -275,9 +275,16 @@ test('欢迎页和聊天页均有独立隐藏摘要宿主；原 + 菜单连接�
         // 摘要不得自带面板：它只复用原 + 菜单入口（data-panel 指向原 trigger 的面板）
         assert.match(html, new RegExp('id="' + id + 'ConnectorBtn"[^>]*data-submenu="' + panel + '"'));
     }
-    // 任务页不产摘要（任务级选集由 app-automation.js 画在菜单标签上）
-    assert.doesNotMatch(composerDom.html(composerDom.CONFIGS.auto), /conn-picked-summary/,
-        '定时任务页不得产出没人写的摘要按钮');
+    /* 任务页**也**产摘要（2026-12-23 用户报障「选了连接器，对话框下没显示对应连接器图标」）：
+       但内容由 app-automation.js 按**任务级选集**自己画（聊天页 picker 的 renderPickedSummary
+       显式跳过 #automationView，见 composer-task-level-guards ⑧），点击也由任务页自绑。 */
+    const autoHtml = composerDom.html(composerDom.CONFIGS.auto);
+    const autoTag = autoHtml.match(/<button[^>]*class="conn-picked-summary"[^>]*data-panel="autoConnectorPanel"[^>]*>/);
+    assert.ok(autoTag, '定时任务页必须产出连接器摘要按钮（否则弹层里永远看不到已选连接器图标）');
+    assert.match(autoTag[0], /\bhidden\b/, '任务页空态也必须隐藏而不占位');
+    const autoJs = fs.readFileSync(path.join(UI, 'js', 'app-automation.js'), 'utf8');
+    assert.match(autoJs, /function renderAutoConnectorSummary\(\)/, '任务页必须自己画摘要（聊天页 picker 不写任务视图）');
+    assert.match(autoJs, /renderAutoConnectorSummary\(\);/, '摘要必须真的被调用');
     assert.doesNotMatch(chatHtml, /class="conn-selector/, '不能新增第二个选择器/面板');
 });
 

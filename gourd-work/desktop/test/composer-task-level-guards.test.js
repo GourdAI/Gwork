@@ -269,7 +269,7 @@ function runInVm(body, globals) {
 function loaderHarness(fnName, kitFn) {
     const src = read(path.join(UI, 'js', 'app-automation.js'));
     const body = extractFunction(src, 'function ' + fnName + '()');
-    const state = { calls: 0, renders: 0, cbs: [] };
+    const state = { calls: 0, renders: 0, summaryRenders: 0, cbs: [] };
     const ctx = runInVm(body, {
         kit: () => kitFn(state),
         autoListGeneration: 0,
@@ -279,6 +279,8 @@ function loaderHarness(fnName, kitFn) {
         autoConnClis: [],
         autoSkills: null,
         renderAutoConnectorList: () => { state.renders++; },
+        // 清单到达后任务页还要原位重画工具条摘要（图标元信息到了），与面板重画分开计数
+        renderAutoConnectorSummary: () => { state.summaryRenders++; },
         renderAutoSkillList: () => { state.renders++; }
     });
     const call = () => vm.runInContext(fnName + '()', ctx);
@@ -322,6 +324,7 @@ test('⑦ 连接器清单：表单已关 / 已换任务后，迟到的响应不�
     assert.equal(h.ctx.autoConnServers, null,
         '上一个任务的迟到响应不得把过期清单写进新表单（期间用户可能已在设置里启停了连接器）');
     assert.equal(h.state.renders, 0, '迟到的响应不得重画新表单的面板');
+    assert.equal(h.state.summaryRenders, 0, '迟到的响应也不得重画新表单的工具条摘要');
     assert.equal(h.ctx.autoConnLoading, true,
         '迟到的响应不得清掉**新请求**的 in-flight 标志 —— 清掉会让并发去重失效，第三次展开会重复发请求');
 
@@ -329,6 +332,7 @@ test('⑦ 连接器清单：表单已关 / 已换任务后，迟到的响应不�
     h.state.cbs[1]([{ name: 'memory' }], []);
     assert.deepStrictEqual(h.ctx.autoConnServers, [{ name: 'memory' }]);
     assert.equal(h.state.renders, 1);
+    assert.equal(h.state.summaryRenders, 1, '清单到达后必须原位重画摘要（否则图标一直是字母底）');
     assert.equal(h.ctx.autoConnLoading, false);
 });
 
@@ -341,6 +345,7 @@ test('⑦ 连接器清单：代际未变时响应必须真的写入并重画', (
     assert.deepStrictEqual(h.ctx.autoConnServers, [{ name: 'memory' }]);
     assert.deepStrictEqual(h.ctx.autoConnClis, [{ pick_key: 'cli:wecom' }]);
     assert.equal(h.state.renders, 1, '正常响应必须重画面板');
+    assert.equal(h.state.summaryRenders, 1, '正常响应必须重画工具条摘要（图标元信息同源）');
     assert.equal(h.ctx.autoConnLoading, false, '响应后必须清掉 in-flight 标志（否则下次展开永远不拉）');
 
     // in-flight 标志已清 → 再展开必须重新拉

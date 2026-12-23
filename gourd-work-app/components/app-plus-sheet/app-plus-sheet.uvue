@@ -11,23 +11,23 @@
 				<!-- 图标/文字色必须用 theme.scss 里真实存在的 token（--color-text 系）：
 					 曾写 --color-text-primary（未定义）→ 原生 var() 解析失败落默认黑，
 					 暗色深底上隐形（用户报障真因）。图标随 PC .plus-menu-item svg 用二级灰。 -->
-				<view class="app-plus__tile" @click="emit('attach', 'camera')">
+				<view class="app-plus__tile" hover-class="app-plus__tile--press" :hover-stay-time="100" @click="emit('attach', 'camera')">
 					<rice-icon name="camera" size="24px" color="var(--color-text-secondary)"></rice-icon>
 					<text class="app-plus__tile-text">{{ t('home.plus.camera') }}</text>
 				</view>
-				<view class="app-plus__tile" @click="emit('attach', 'album')">
+				<view class="app-plus__tile" hover-class="app-plus__tile--press" :hover-stay-time="100" @click="emit('attach', 'album')">
 					<rice-icon name="photo" size="24px" color="var(--color-text-secondary)"></rice-icon>
 					<text class="app-plus__tile-text">{{ t('home.plus.album') }}</text>
 				</view>
 				<!-- UCSS 不支持 :last-child，末位块用修饰类去右边距 -->
-			<view class="app-plus__tile app-plus__tile--last" @click="emit('attach', 'file')">
+			<view class="app-plus__tile app-plus__tile--last" hover-class="app-plus__tile--press" :hover-stay-time="100" @click="emit('attach', 'file')">
 					<rice-icon name="upload" size="24px" color="var(--color-text-secondary)"></rice-icon>
 					<text class="app-plus__tile-text">{{ t('home.plus.file') }}</text>
 				</view>
 			</view>
-			<view class="app-plus__opt">
+			<view class="app-plus__opt" hover-class="app-plus__opt--press" :hover-stay-time="100">
 				<!-- spark 图标待字体图标补全 -->
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="openView('skills')">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="openView('skills')">
 					<template #title>
 						<view class="app-plus__ot-wrap">
 							<view class="app-plus__ot-icon">
@@ -48,9 +48,9 @@
 				</rice-cell>
 			</view>
 
-			<view class="app-plus__opt">
+			<view class="app-plus__opt" hover-class="app-plus__opt--press" :hover-stay-time="100">
 				<!-- link 图标待字体图标补全 -->
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="openView('connectors')">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="openView('connectors')">
 					<template #title>
 						<view class="app-plus__ot-wrap">
 							<view class="app-plus__ot-icon">
@@ -79,8 +79,8 @@
 				 showPermission=false：定时任务面板虽然内核 loop/add 有 accessMode 入参，但移动端
 				 addLoopTask / 任务表单并未携带任务级权限，而本页权限读写的是聊天会话档位（env.permission）
 				 —— 露出来会改到聊天会话而不是新任务（改错对象的假入口），与电脑控制同口径整行隐藏。 -->
-			<view v-if="showPermission" class="app-plus__opt">
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="openView('perm')">
+			<view v-if="showPermission" class="app-plus__opt" hover-class="app-plus__opt--press" :hover-stay-time="100">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="openView('perm')">
 					<template #title>
 						<view class="app-plus__ot-wrap">
 							<view class="app-plus__ot-icon" :class="permissionDanger ? 'app-plus__ot-icon--danger' : ''">
@@ -105,8 +105,8 @@
 			<!-- 电脑控制（Computer Use，会话级，默认关）。showComputer=false：宿主没有会话上下文
 				 （定时任务面板：内核 loop/add 无电脑控制入参）时整行隐藏，不给点了没反应的假入口。
 				 入口只跳风险确认页，真正的开关提交在确认页里 —— 打开必须先过勾选确认（桌面同款护栏）。 -->
-			<view v-if="showComputer" class="app-plus__opt">
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="openView('computer')">
+			<view v-if="showComputer" class="app-plus__opt" hover-class="app-plus__opt--press" :hover-stay-time="100">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="openView('computer')">
 					<template #title>
 						<view class="app-plus__ot-wrap">
 							<view class="app-plus__ot-icon" :class="computerOn ? 'app-plus__ot-icon--danger' : ''">
@@ -155,6 +155,7 @@
 			<!-- 已开启：直接给「关闭」，零摩擦 -->
 			<view v-if="computerOn" class="app-plus__cp-actions">
 				<rice-button type="primary" size="small" shape="round" width="100%" :text="t('home.computer.turnOff')"
+					text-color="var(--color-text-inverse)"
 					:disabled="computerBusy" :custom-style="doneStyle" @click="onComputerOff"></rice-button>
 			</view>
 			<!-- 未开启：勾选风险确认后「开启电脑控制」才可点。
@@ -188,8 +189,9 @@
 			<!-- 提交失败 / 未受理：与电脑控制同款行内错误位（移动端已禁用 toast） -->
 			<text v-if="permError.length > 0" class="app-plus__readonly app-plus__readonly--error">{{ permError }}</text>
 			<view v-for="item in PERMISSION_ITEMS" :key="item.name" class="app-plus__opt app-plus__opt--perm"
-				:class="(item.name === permCurrent ? 'app-plus__perm--on' : '') + (permBusy ? ' app-plus__perm--busy' : '')">
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="onPickPermission(item.name)">
+				:class="(item.name === permCurrent ? 'app-plus__perm--on' : '') + (permBusy ? ' app-plus__perm--busy' : '')"
+				:hover-class="permBusy ? 'none' : 'app-plus__opt--press'" :hover-stay-time="100">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="onPickPermission(item.name)">
 					<template #title>
 						<view class="app-plus__ot-wrap">
 							<view class="app-plus__ot-icon" :class="item.danger ? 'app-plus__ot-icon--danger' : ''">
@@ -230,8 +232,8 @@
 				</view>
 			</view>
 			<view class="app-plus__skill" v-for="item in filteredSkills" :key="item.id"
-				:class="isSkillOn(item.id) ? 'app-plus__skill--on' : ''">
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="onSkillRow(item)">
+				:class="isSkillOn(item.id) ? 'app-plus__skill--on' : ''" hover-class="app-plus__skill--press" :hover-stay-time="100">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="onSkillRow(item)">
 					<template #leftIcon>
 						<rice-tag :text="item.badge" :color="item.color" text-size="16px" :custom-style="badgeStyle"></rice-tag>
 					</template>
@@ -253,6 +255,7 @@
 			<!-- 多选不自动关闭：底部「完成」收口（对齐连接器页的开关式多选） -->
 			<view class="app-plus__done">
 				<rice-button type="primary" size="small" shape="round" width="100%" :text="t('home.plus.done')"
+					text-color="var(--color-text-inverse)"
 					:custom-style="doneStyle" @click="emit('close')"></rice-button>
 			</view>
 		</view>
@@ -271,12 +274,14 @@
 				</view>
 			</view>
 			<text v-if="!connectorSelectable" class="app-plus__readonly">{{ t('home.connectors.readonly') }}</text>
-			<view v-for="item in filteredConnectors" :key="item.id" class="app-plus__conn">
-				<rice-cell :border="false" center :custom-style="cellStyle" @click="onToggleRow(item.id)">
+			<view v-for="item in filteredConnectors" :key="item.id" class="app-plus__conn" hover-class="app-plus__conn--press" :hover-stay-time="100">
+				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="onToggleRow(item.id)">
 					<template #leftIcon>
 						<view class="app-plus__conn-icon" :style="'background-color:' + item.color">
-							<!-- file/mountain 无对应图标，待字体图标补全 -->
-							<rice-icon v-if="riceIconName(item.icon) !== ''" :name="riceIconName(item.icon)" size="22px"
+							<rice-image v-if="item.iconUrl.length > 0" :src="item.iconUrl" width="24px" height="24px"
+								mode="aspectFit" :show-error="true" :show-loading="false" error-icon="app" icon-size="20px"
+								icon-color="var(--color-on-solid)"></rice-image>
+							<rice-icon v-else-if="riceIconName(item.icon) !== ''" :name="riceIconName(item.icon)" size="22px"
 								color="var(--color-on-solid)"></rice-icon>
 						</view>
 					</template>
@@ -321,7 +326,8 @@
 	// 设计稿图标名到 rice-icon 字体名的映射，无对应图标留空，待字体图标补全后再填
 	const RICE_ICON_MAP: Record<string, string> = {
 		file: '',
-		mountain: ''
+		mountain: '',
+		link: 'app'
 	}
 
 	const props = defineProps<{
@@ -586,7 +592,9 @@
 	const placeholderStyle: ComputedRef<string> = computed<string>((): string => {
 		return 'color:var(--color-text-tertiary);'
 	})
-	// 卡片底色与边框在外层卡片上，cell 本身透明，只承担布局与点击
+	// 卡片底色与边框在外层卡片上，cell 本身透明，只承担布局与点击。
+	// 【配套】所有 rice-cell 都传 :clickable="false"（关掉 rice-ui 自带的 hover-class），
+	// 按下反馈由外层卡片自己 hover-class 画（原因见 <style> 里 &__opt--press 的注释）。
 	const cellStyle = { backgroundColor: 'transparent', padding: '0' }
 	const badgeStyle: UTSJSONObject = {
 		width: '40px',
@@ -779,6 +787,19 @@
 			background-color: var(--color-bg-card);
 		}
 
+		/* 【2026-12-23 用户报障「暗色下这种弹层一点击就闪一块灰白底」·真因】
+		   rice-cell 自带 hover-class="rice-cell--hover"，按下时把整行刷成 rice-ui 的 --rice-hover-color
+		   （rice-ui 自带的亮色表 #f2f3f5），与自有色板不同源 → 暗色卡片里按下去就是一块灰白，
+		   行内文字（--color-text 近白）压在上面几乎看不见。
+		   现在全部 rice-cell 一律 :clickable="false" 关掉自带 hover，按下反馈改由外层行容器自己画
+		   （hover-class 取自有 token --color-bg-hover：亮 #f2f2f3 / 暗 #1e1e20）。
+		   四个 --press 类必须各自排在本体之后：同权重（0,1,0）后写者胜，挪到前面按下态就会被本体盖掉。
+		   :hover-stay-time="100" 与 rice-cell 自带的一致（view 默认 400ms）：不带的话松手后高亮还挂 0.4 秒，
+		   技能 / 连接器这种点完不关弹层的多选行看起来像「卡住了」。iOS/鸿蒙不支持透传该属性，保持默认，仅影响观感。 */
+		&__opt--press {
+			background-color: var(--color-bg-hover);
+		}
+
 		/* ---- 权限模式二级页（2026-12-20 从 run-sheet 迁入＋号，与电脑控制同款两级交互）----
 		   单选行：描边 + 选中主色底（与技能多选行同视觉口径）；在途整页置灰防连点；
 		   当前项右侧对勾与 run-sheet 旧实现同款。 */
@@ -824,6 +845,11 @@
 
 		&__tile--last {
 			margin-right: 0;
+		}
+
+		// 按下态（rice-cell 自带 hover 已关，见 &__opt--press 注释）
+		&__tile--press {
+			background-color: var(--color-bg-hover);
 		}
 
 		&__tile-text {
@@ -1078,6 +1104,11 @@
 			}
 		}
 
+		// 按下态（rice-cell 自带 hover 已关，见 &__opt--press 注释）
+		&__skill--press {
+			background-color: var(--color-bg-hover);
+		}
+
 		&__skill-tx {
 			flex: 1;
 			min-width: 0;
@@ -1119,6 +1150,11 @@
 			border-style: solid;
 			border-color: var(--color-border);
 			background-color: var(--color-bg-card);
+		}
+
+		// 按下态（rice-cell 自带 hover 已关，见 &__opt--press 注释）
+		&__conn--press {
+			background-color: var(--color-bg-hover);
 		}
 
 		&__conn-icon {

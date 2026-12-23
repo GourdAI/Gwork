@@ -5,7 +5,7 @@
 	     弹层被抬到键盘上方后底部安全区（全面屏 20~34px）已不存在，再垫一层
 	     = 输入区/列表与键盘之间一条同宽空白带（2026-12-13 用户报障「点输入框
 	     弹键盘后下面留一大空」的根因之一）。无键盘时行为不变（贴底仍让出安全区）。 -->
-	<rice-popup :show="visible" position="bottom" :show-drag-bar="showGrabber" :closeable="showCloseButton"
+	<rice-popup :show="popupShow" position="bottom" :show-drag-bar="showGrabber" :closeable="showCloseButton"
 		:close-on-click-overlay="true" :radius="26" :safe-area-inset-bottom="kbd == 0"
 		bg-color="var(--color-bg)"
 		overlay-bg-color="var(--color-sheet-mask)" drag-bar-class="app-sheet__grabber"
@@ -48,6 +48,7 @@
 	import { computed } from 'vue'
 	import type { ComputedRef } from 'vue'
 	import { useViewport, SHEET_MAX_WIDTH } from '@/hooks/useViewport'
+	import { useDelayedPopup } from '@/hooks/useDelayedPopup'
 
 	defineOptions({
 		name: 'app-sheet',
@@ -98,6 +99,16 @@
 	}>()
 
 	const { windowWidth, windowHeight, isWide } = useViewport()
+
+	/** 【2026-12-23 用户报障「切换新建对话页后点输入框，整页卡死、选不了模型」】
+	 *  关闭动画期内重开会撞 rice-popup 内部状态机（详见 useDelayedPopup 注释）：
+	 *  rice-popup 的 close() 靠 300ms 定时器才落 realShow=false，期间 show 翻回 true 时
+	 *  open() 因 realShow 仍为 true 提前返回；随后定时器把 realShow 打成 false →
+	 *  弹层实体消失，而宿主的 activeSheet 已是 'model'（props.visible 持续 true）→
+	 *  watch 再也不会触发 → 再点模型 chip 永远没有反应（本轮竞态实锤）。
+	 *  修复：不把 visible 直传 rice-popup，经 useDelayedPopup 错开动画周期（与
+	 *  app-input-dialog / app-slider-captcha 同一口径，关闭动画 300ms）。 */
+	const { popupShow } = useDelayedPopup((): boolean => props.visible, 300)
 
 	/** 把手与悬浮关闭按钮的开关：inlineClose 开启时右上角 ✕ 必须撤掉（标题行已有 ✕，两个并存是重复入口） */
 	const showGrabber: ComputedRef<boolean> = computed<boolean>((): boolean => !props.hideGrabber)

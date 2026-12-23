@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Introduce el código de arriba en la página de autorización",
 	"discover.authFailed": "La autorización falló",
 	"discover.authTokenRequired": "Introduce primero {label}",
-	"discover.authOpenPage": "Abrir la página de autorización"
+	"discover.authOpenPage": "Abrir la página de autorización",
+	"scheduled.menuEdit": "Editar",
+	"scheduled.menuEnable": "Activar",
+	"scheduled.menuDisable": "Desactivar",
+	"scheduled.editTitle": "Editar tarea programada",
+	"scheduled.saveBtn": "Guardar",
+	"scheduled.saving": "Guardando…"
 }

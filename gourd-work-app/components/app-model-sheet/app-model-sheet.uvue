@@ -59,11 +59,14 @@
 		<!-- 二级：模型配置。对齐 WorkBuddy「模型配置」——当前模型 + 思考强度一行卡，右侧当前值 + › -->
 		<view v-else-if="view === 'config'" class="app-model__config">
 			<text class="app-model__current">{{ currentModelText }}</text>
-			<rice-cell v-if="thinkSelectable" class="app-model__opt" :border="false" center :custom-style="cellStyle"
+			<!-- :clickable="false" 关掉 rice-cell 自带 hover-class：它按 rice-ui 的亮色 --rice-hover-color 刷整行，
+			     暗色卡片里按下去会闪一块灰白（2026-12-23 用户报障，详见 app-plus-sheet 的 &__opt--press 注释）。
+			     本行底色由 .app-model__opt 的 !important 兜住，按下不改色是有意为之（同款卡片按钮）。 -->
+			<rice-cell v-if="thinkSelectable" class="app-model__opt" :border="false" center :clickable="false" :custom-style="cellStyle"
 				:title="t('home.model.think')" :title-text-style="titleStyle" :value="thinkLabel"
 				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="onOpenThink">
 			</rice-cell>
-			<rice-cell class="app-model__opt" :border="false" center :custom-style="cellStyle"
+			<rice-cell class="app-model__opt" :border="false" center :clickable="false" :custom-style="cellStyle"
 				:title="t('home.model.context')" :title-text-style="titleStyle" :value="contextLabel"
 				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="onOpenContext">
 			</rice-cell>

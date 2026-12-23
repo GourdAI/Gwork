@@ -851,33 +851,59 @@ function settleThinking(conv: Conversation): void {
    扫描，命中即止，只切这一行；可见性判定与旧口径完全一致（空行/HTML 注释跳过）。
    单行超长时只切前 4096 字符做摘要（预览最终只留 120 字符，不影响展示语义），
    杜绝「一整段无换行大文本」退化成 O(L²) 分配。 */
+const PREVIEW_SCAN_WINDOW: number = 4096
+
 function previewOf(text: string, last: boolean): string {
 	let line: string = ''
 	if (last) {
 		let end: number = text.length
 		while (end > 0) {
-			const nl: number = text.lastIndexOf('\n', end - 1)
-			const start: number = nl < 0 ? 0 : nl + 1
-			const s: string = text.slice(start, start + 4096 < end ? start + 4096 : end).trim()
+			/* 【2026-12-22 限窗 · 无换行大段正文的 O(L²)】「找换行」这个动作本身也要有上限：
+			   思考正文常常一整段一个换行都没有，旧实现 lastIndexOf('\n', end-1) 在这种文本上
+			   每次 delta 都要从尾扫到头（回前台补帧 8.8 万帧 × 逐帧累积体量 → 亿级字符扫描；
+			   与 appendOwnedText 的 block.body += delta 并列的两大主耗）。
+			   改成：只在尾部 4096 字符的窗口（win）里找换行，窗口内没有换行就把这一窗当成
+			   「一行」交给下面的 120 字符截断——预览只留一行摘要，展示语义不变。
+			   【codereview 2026-12-23】窗口扫不到可见内容时【必须继续往前一窗】而不是 break：
+			   上一版「无换行即收工」在「正文后跟 4096+ 空白」这类文本上会把预览直接丢空
+			   （旧实现会一路扫到可见行为止）。每轮仍然只扫一窗（4096 字符），
+			   只有纯空白的病态文本才会多走几窗。
+			   【已知且有意的语义差】末行本身超过 4096 字符且整行无换行时，旧实现从这里一路
+			   lastIndexOf 回到行首 → 摘要取【行头】；现在取的是【尾窗】（= 最新的一段）。
+			   要保留「行头」就得为找行首把整段扫一遍，正是本次要消灭的 O(L²)；预览只是 120
+			   字符的折叠摘要，取尾部对「正在流式增长的正文/思考」反而更贴近当下内容。 */
+			const floor: number = end > PREVIEW_SCAN_WINDOW ? end - PREVIEW_SCAN_WINDOW : 0
+			const win: string = text.slice(floor, end)
+			const rel: number = win.lastIndexOf('\n')
+			const nl: number = rel < 0 ? -1 : floor + rel
+			const start: number = nl < 0 ? floor : nl + 1
+			const s: string = text.slice(start, start + PREVIEW_SCAN_WINDOW < end ? start + PREVIEW_SCAN_WINDOW : end).trim()
 			if (s.length > 0 && !s.startsWith('<!--') && !s.startsWith('-->')) {
 				line = s
 				break
 			}
-			if (nl < 0) break
-			end = nl
+			if (nl >= 0) { end = nl; continue }
+			if (floor === 0) break
+			end = floor
 		}
 	} else {
 		let start: number = 0
 		while (start <= text.length) {
-			const nl: number = text.indexOf('\n', start)
-			const end: number = nl < 0 ? text.length : nl
-			const s: string = text.slice(start, start + 4096 < end ? start + 4096 : end).trim()
+			// 同款限窗：只看前 4096 字符的窗口（旧实现无换行时把整段累积正文扫一遍 O(L)）
+			const cap: number = start + PREVIEW_SCAN_WINDOW < text.length ? start + PREVIEW_SCAN_WINDOW : text.length
+			const win: string = text.slice(start, cap)
+			const rel: number = win.indexOf('\n')
+			const nl: number = rel < 0 ? -1 : start + rel
+			const end: number = nl < 0 ? cap : nl
+			const s: string = text.slice(start, end).trim()
 			if (s.length > 0 && !s.startsWith('<!--') && !s.startsWith('-->')) {
 				line = s
 				break
 			}
-			if (nl < 0) break
-			start = nl + 1
+			// 同款回退：这一窗没换行也没可见内容 → 挪到下一窗继续找，不丢预览
+			if (nl >= 0) { start = nl + 1; continue }
+			if (cap >= text.length) break
+			start = cap
 		}
 	}
 	if (line.length === 0) return ''
@@ -4603,6 +4629,26 @@ function catchUpFrames(id: string): Promise<boolean> {
 	return task
 }
 
+/** 补帧合帧的「连续同 owner delta」组状态（见 replayFrom 内 flushDeltaRun）。
+ *  用普通对象 + 逐字段比对：不拼 owner 字符串（每帧省 8 次字符串分配），
+ *  也不让回调改写闭包捕获的 let（UTS/Kotlin 纪律）。 */
+type DeltaRunState = {
+	head: LinkFrame | null
+	kind: string
+	runId: string
+	phase: string
+	agentName: string
+	description: string
+	agentDesc: string
+	invocationId: string
+	toolName: string
+	/** 组内各成员的 text 分片，flush 时一次 join('')（绝不用 += 累加：Kotlin String 不可变） */
+	parts: string[]
+	/** 组内最大 eventSeq（合帧帧的 eventSeq 取它，cursor 因此只推进到组尾） */
+	seq: number
+	members: number
+}
+
 /** 断线重连补帧：afterSeq=lastSeq 起继续；分页只看 hasMore（内核 After 分支的
  * latestSeq=本页末帧 seq，不是全文件最大 seq，不能拿它当续拉判据——桌面先例
  * app-streaming.js recoverStreamingSession 同样只看 hasMore、无页数上限）。
@@ -4640,12 +4686,110 @@ async function replayFrom(id: string, afterSeq: number, catchUpRunEpoch?: number
 			let pageMax: number = cursorSeq
 			if (Array.isArray(events)) {
 				const frames = events as LinkFrame[]
+				/* 【2026-12-22 回前台补帧合帧 · 「切后台两小时回来必卡」真因修复】
+				   After 端点逐帧返回【原始 token delta】（内核 session/mod.rs split_coalesced_delta），
+				   而切后台期间攒下的帧量随后台时长线性增长：真实会话 work-mwpzflnn 实测最后 2 小时
+				   = 88,336 帧（其中 87,849 帧是 reason 逐 token，占 99%，12.66MB），按 5000 帧/页
+				   = 18 页串行往返，全部在 UI 线程逐帧 consumeFrame：每帧 block.body += delta
+				   （Kotlin 字符串不可变 → O(L) 整段复制）+ previewOf 找换行 + sinkChangesBlocks
+				   全块扫描。后台越久 → 帧越多 → 「时间越长越卡」。
+				   本端照内核 Rounds 投影（DeltaRun::flush）同一判据把【连续】delta 合成 1 帧：
+				   同 kind（text/reason）+ 同 owner（runId / phase / args 的 agentName·description·
+				   agentDesc·invocationId / toolName），合帧 = 首帧原样 + text 拼接 + eventSeq 取组内
+				   最大（与内核合帧帧同口径；cursor 也因此只推进到组尾）。实测 88,336 帧 → 594 帧
+				   （其中 reason 87,849 → 107），
+				   消费语义逐项等价（closeBatch 的纯空白门控 / settleThinking / block 归属都不变）。
+				   args 是 JSON 字符串（老内核/中转）时不合并，保守走原逐帧路径。 */
+				/* 【codereview 2026-12-23 · 三处收口】
+				   ① 组文本改用 string[] 分片 + flush 时一次 join('')：
+				      UTS→Kotlin 的 String 不可变，`runText += delta` 与上一版要消灭的
+				      `block.body += delta` 是同一笔 O(L²) 整段复制——同段实测：逐帧 += 要拷
+				      149 亿字符，分片 join 只拷 1×总长（52 万字符），降 2.8 万倍。
+				      V8 有 rope 才看着快（39ms），真机照旧卡。
+				   ② 组状态收进普通对象、逐字段比对（不再每帧拼 8 段 owner 串）：
+				      8.8 万帧 ≈ 60 万次字符串分配；比内核 delta_owner_of 多比 agentDesc/toolName
+				      → 只会「少合」不会「错合」。字段比对零分配。
+				   ③ 回调只读参数、不改写闭包捕获的 let 变量（UTS/Kotlin 对闭包捕获可变外部
+				      状态的处理不可靠）——组状态一律经参数传入。 */
+				const run: DeltaRunState = {
+					head: null, kind: '', runId: '', phase: '', agentName: '', description: '',
+					agentDesc: '', invocationId: '', toolName: '', parts: [], seq: 0, members: 0
+				}
+				const sameDeltaOwner = (r: DeltaRunState, k: string, f: LinkFrame, a: ApiBody): boolean => {
+					if (r.head == null) return false
+					if (r.kind !== k) return false
+					if (r.runId !== fieldString(f, 'runId')) return false
+					if (r.phase !== fieldString(f, 'phase')) return false
+					if (r.agentName !== fieldString(a, 'agentName')) return false
+					if (r.description !== fieldString(a, 'description')) return false
+					if (r.agentDesc !== fieldString(a, 'agentDesc')) return false
+					if (r.invocationId !== fieldString(a, 'invocationId')) return false
+					if (r.toolName !== fieldString(f, 'toolName')) return false
+					return true
+				}
+				const beginDeltaRun = (r: DeltaRunState, k: string, f: LinkFrame, a: ApiBody, text: string, seq: number): void => {
+					r.head = f
+					r.kind = k
+					r.runId = fieldString(f, 'runId')
+					r.phase = fieldString(f, 'phase')
+					r.agentName = fieldString(a, 'agentName')
+					r.description = fieldString(a, 'description')
+					r.agentDesc = fieldString(a, 'agentDesc')
+					r.invocationId = fieldString(a, 'invocationId')
+					r.toolName = fieldString(f, 'toolName')
+					r.parts = [text]
+					r.seq = seq
+					r.members = 1
+				}
+				const flushDeltaRun = (r: DeltaRunState): void => {
+					const head: LinkFrame | null = r.head
+					if (head == null) return
+					if (r.members > 1) {
+						head['text'] = r.parts.join('')
+						if (r.seq > 0) head['eventSeq'] = r.seq
+					}
+					r.head = null
+					r.kind = ''
+					r.runId = ''
+					r.phase = ''
+					r.agentName = ''
+					r.description = ''
+					r.agentDesc = ''
+					r.invocationId = ''
+					r.toolName = ''
+					r.parts = []
+					r.seq = 0
+					r.members = 0
+					safeConsumeFrame(id, head)
+				}
 				for (let i = 0; i < frames.length; i++) {
-					safeConsumeFrame(id, frames[i])
-					const seqRaw = frames[i].eventSeq
+					const frame: LinkFrame = frames[i]
+					const seqRaw = frame.eventSeq
 					const seq: number = typeof seqRaw === 'number' ? seqRaw as number : 0
 					if (seq > pageMax) pageMax = seq
+					// 已消费过的帧先摘掉再合帧：合帧帧的 eventSeq 取组内最大，若一组的头部是
+					// 「已消费的旧帧」、尾部是新帧，整组合帧会把旧文本重放一遍（重复正文）。
+					// 正常 afterSeq=cursor 不会有重叠；这里为 replayFrom(id, 0) 这类兜底留防线。
+					if (seq > 0 && seq <= cursorOf(id).lastSeq) continue
+					const kind: string = fieldString(frame, 'type')
+					const argsRaw = frame['args']
+					const isDelta: boolean = (kind === 'text' || kind === 'reason') && (argsRaw == null || typeof argsRaw === 'object')
+					if (!isDelta) {
+						flushDeltaRun(run)
+						safeConsumeFrame(id, frame)
+						continue
+					}
+					const argsBody: ApiBody = argsRaw == null ? {} : argsRaw as ApiBody
+					if (sameDeltaOwner(run, kind, frame, argsBody)) {
+						run.members += 1
+						run.parts.push(fieldString(frame, 'text'))
+						if (seq > run.seq) run.seq = seq
+						continue
+					}
+					flushDeltaRun(run)
+					beginDeltaRun(run, kind, frame, argsBody, fieldString(frame, 'text'), seq)
 				}
+				flushDeltaRun(run)
 			}
 			const runId = fieldString(data, 'runId')
 			if (runId.length > 0) cursorOf(id).runId = runId

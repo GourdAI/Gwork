@@ -1,5 +1,5 @@
 <template>
-	<app-sheet :visible="visible" :title="t('scheduled.createTitle')" :inline-close="true" :hide-grabber="true"
+	<app-sheet :visible="visible" :title="sheetTitle" :inline-close="true" :hide-grabber="true"
 		:tall="true" v-model:keyboard-height="keyboardHeight" @close="emit('close')">
 		<!-- 任务名称 -->
 		<input class="loop-sheet__input" v-model="name" type="text" :placeholder="t('scheduled.namePlaceholder')"
@@ -89,7 +89,7 @@
 				</view>
 				<view class="loop-sheet__btn loop-sheet__btn--solid" :class="submitting ? 'loop-sheet__btn--busy' : ''"
 					@click="onSubmit">
-					<text class="loop-sheet__btn-text loop-sheet__btn-text--solid">{{ submitting ? t('scheduled.creating') : t('scheduled.createBtn') }}</text>
+					<text class="loop-sheet__btn-text loop-sheet__btn-text--solid">{{ submitLabel }}</text>
 				</view>
 			</view>
 		</template>
@@ -118,9 +118,9 @@
 	import type { DateTimePickerType } from '@/uni_modules/rice-ui/components/rice-datetime-picker/type.uts'
 	import {
 		buildCycleCron, buildIntervalCron, buildOnceCron, localDateTimeToRfc3339,
-		todayLocal, nowLocalHm
+		todayLocal, nowLocalHm, parseCron
 	} from '@/utils/loop-schedule.ts'
-	import type { CycleKind, LoopMode } from '@/utils/loop-schedule.ts'
+	import type { CycleKind, LoopMode, CronShape } from '@/utils/loop-schedule.ts'
 	import type { NewLoopTask } from '@/utils/gwork-discover.ts'
 
 	defineOptions({
@@ -145,6 +145,20 @@
 		/** 本任务选中的连接器（id → 是否勾选）：**所见即所提交**，
 		 *  勾着哪些这次任务就能用哪些；一个都没勾 = 一个都不给（不传空集以外的东西） */
 		connectorStates: Record<string, boolean>
+		/** 编辑态：true = 用下面的 initial* 回填表单（标题/按钮文案同时切换） */
+		editing: boolean
+		/** 编辑回填：任务名 */
+		initialName: string
+		/** 编辑回填：提示词正文（/skillId 前缀已由页面拆回 selectedSkills，不重复带） */
+		initialPrompt: string
+		/** 编辑回填：原 cron 表达式（反解析回频率控件） */
+		initialCron: string
+		/** 编辑回填：原间隔分钟（cron 反解析不出时兜底） */
+		initialIntervalMinutes: number
+		/** 编辑回填：开始日期（本地 YYYY-MM-DD）；空串 = 无起点（立即生效） */
+		initialStartDate: string
+		/** 编辑回填：结束日期（本地 YYYY-MM-DD）；空串 = 内核默认有效期 */
+		initialEndDate: string
 	}>()
 
 	const emit = defineEmits<{
@@ -193,6 +207,30 @@
 	
 	/** 本地校验错误；与 props.error 分开，提交成功后由页面清 props.error */
 	const localError: Ref<string> = ref<string>('')
+
+	/** 弹层标题 / 主按钮文案：新建与编辑两套（同一个表单，两种语义） */
+	const sheetTitle: ComputedRef<string> = computed<string>((): string => {
+		return t(props.editing ? 'scheduled.editTitle' : 'scheduled.createTitle')
+	})
+	const submitLabel: ComputedRef<string> = computed<string>((): string => {
+		if (props.submitting) return t(props.editing ? 'scheduled.saving' : 'scheduled.creating')
+		return t(props.editing ? 'scheduled.saveBtn' : 'scheduled.createBtn')
+	})
+
+	/** 编辑回填时频率控件的快照（mode|cycle|time|onceDate|intervalText）。
+	 *  提交时若与快照一致 = 用户没动过排期：对「表单控件表达不了」的原排期
+	 *  （桌面端自定义 cron / 非常规星期集合 / **没有 cron 的纯间隔任务**）必须原样回写，
+	 *  绝不能拿表单默认值（每天 09:00…）把用户的任务改掉。 */
+	const prefillSchedule: Ref<string> = ref<string>('')
+	/** 要原样回写的原 cron；只有 rawCronHeld = true 时才有意义（**可以是空串**：
+	 *  纯间隔任务内核里 `cron: None`，按 intervalMinutes 跑，回写的正是这个「空」）。 */
+	const rawCron: Ref<string> = ref<string>('')
+	/** true = 原排期表单控件表达不了，用户没动排期时必须原样回写 rawCron（含空串） */
+	const rawCronHeld: Ref<boolean> = ref<boolean>(false)
+
+	function scheduleSnapshot(): string {
+		return mode.value + '|' + cycle.value + '|' + time.value + '|' + onceDate.value + '|' + intervalText.value
+	}
 
 	const errorText: ComputedRef<string> = computed<string>((): string => {
 		return props.error.length > 0 ? props.error : localError.value
@@ -343,10 +381,20 @@
 		if (prompt.value.trim().length === 0) return fail(t('scheduled.promptRequired'))
 
 		let cron: string = ''
-		let intervalMinutes: number = 60
+		// 编辑态默认沿用原任务的间隔分钟：周期/单次模式下它不参与调度，但也不该被
+		// 表单的默认值 60 顺手改掉；间隔模式会在下面按用户输入覆盖。
+		let intervalMinutes: number = props.editing && props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes : 60
+		/** true = 本次提交的是「原样回写」的原排期（rawCron 可能是空串 = 纯间隔任务） */
+		let cronHeld: boolean = false
 		/** 轮次上限；0 = 不限。单次模式必须为 1（见 NewLoopTask.maxIterations） */
 		let maxIterations: number = 0
-		if (mode.value === 'cycle') {
+		// 编辑态且用户没动过排期控件：原排期表单控件表达不了（桌面端自定义 cron /
+		// 没有 cron 的纯间隔任务）时原样回写它自己的排期
+		const scheduleUntouched: boolean = prefillSchedule.value.length > 0 && prefillSchedule.value === scheduleSnapshot()
+		if (rawCronHeld.value && scheduleUntouched) {
+			cron = rawCron.value
+			cronHeld = true
+		} else if (mode.value === 'cycle') {
 			if (time.value.length === 0) return fail(t('scheduled.timeRequired'))
 			cron = buildCycleCron(cycle.value, time.value)
 		} else if (mode.value === 'interval') {
@@ -362,8 +410,10 @@
 			// 不设上限的话这个「单次」任务会每年复跑；上限 1 让它跑完即被内核销毁。
 			maxIterations = 1
 		}
-		// cron 拼不出来说明日期/时刻非法，绝不能退化成「没 cron 的间隔任务」悄悄建掉
-		if (cron.length === 0) {
+		// cron 拼不出来说明日期/时刻非法，绝不能退化成「没 cron 的间隔任务」悄悄建掉。
+		// 例外：cronHeld 是**原样回写**（原任务本来就没有 cron = 内核按 intervalMinutes 跑），
+		// 这个空串是任务的合法原貌，不是用户没填时间。
+		if (cron.length === 0 && !cronHeld) {
 			return fail(mode.value === 'once' ? t('scheduled.dateRequired') : t('scheduled.timeRequired'))
 		}
 
@@ -408,7 +458,67 @@
 		})
 	}
 
-	/** 每次打开都回到干净表单：上次填了一半的内容不能带到下一个任务里 */
+	/** 原排期表单控件表达不了时，把要「原样回写」的东西记下来（rawCron 可为空串） */
+	function holdRawSchedule(cron: string): void {
+		rawCron.value = cron
+		rawCronHeld.value = true
+	}
+
+	/**
+	 * 把任务原 cron 反解析回频率控件（编辑态回填）。
+	 * 识别不出来时控件保持默认值，但原文要记进 rawCron/rawCronHeld —— 用户没动排期时
+	 * 提交会**原样回写**它，绝不拿表单默认值（「每天 现在时刻」）去覆盖用户原来的触发方式。
+	 *
+	 * 【codereview 2026-12-20】两种「识别不出来」都必须持有原排期，缺一不可：
+	 *   · cron 非空 = 桌面端自定义表达式 / 非常规星期集合；
+	 *   · cron 为空 = **纯间隔任务**（内核 `cron: None`，按 `intervalMinutes` 跑；桌面端
+	 *     老任务 / API 建的任务就是这一形态，`next_delay` 明确有该回落分支）。
+	 *     旧实现让它落到默认的「每天 nowLocalHm」—— 用户只改了个任务名，触发方式就被
+	 *     从「每 5 分钟」悄悄改成「每天一次」，且界面上看不出任何异常。
+	 */
+	function applyCron(cron: string): void {
+		const shape: CronShape = parseCron(cron)
+		if (shape.mode === 'cycle') {
+			mode.value = 'cycle'
+			time.value = shape.hm
+			if (shape.kind.length === 0) {
+				cycle.value = 'daily'
+				holdRawSchedule(cron.trim())
+				return
+			}
+			cycle.value = shape.kind as CycleKind
+			return
+		}
+		if (shape.mode === 'interval') {
+			mode.value = 'interval'
+			intervalText.value = shape.minutes.toString()
+			if (shape.kind.length === 0) {
+				cycle.value = 'daily'
+				holdRawSchedule(cron.trim())
+				return
+			}
+			cycle.value = shape.kind as CycleKind
+			return
+		}
+		if (shape.mode === 'once') {
+			mode.value = 'once'
+			onceDate.value = shape.date
+			time.value = shape.hm
+			return
+		}
+		const raw: string = cron.trim()
+		if (raw.length > 0) {
+			holdRawSchedule(raw)
+			return
+		}
+		// cron 为空 = 纯间隔任务：控件如实回填成「间隔 N 分钟」，并记住原排期就是「没有 cron」
+		mode.value = 'interval'
+		intervalText.value = props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes.toString() : ''
+		holdRawSchedule('')
+	}
+
+	/** 每次打开都回到干净表单：上次填了一半的内容不能带到下一个任务里；
+	 *  编辑态则用页面传来的 initial* 回填整张表单（含有效期区间）。 */
 	watch((): boolean => props.visible, (visible: boolean): void => {
 		if (!visible) return
 		name.value = ''
@@ -420,10 +530,22 @@
 		intervalText.value = ''
 		startDate.value = ''
 		endDate.value = ''
+		rawCron.value = ''
+		rawCronHeld.value = false
+		prefillSchedule.value = ''
 		localError.value = ''
 		inputFocused = false
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
+		if (props.editing) {
+			name.value = props.initialName
+			prompt.value = props.initialPrompt
+			startDate.value = props.initialStartDate
+			endDate.value = props.initialEndDate
+			intervalText.value = props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes.toString() : ''
+			applyCron(props.initialCron)
+			prefillSchedule.value = scheduleSnapshot()
+		}
 	})
 </script>
 

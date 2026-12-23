@@ -16,7 +16,11 @@
      它与 MCP 服务器名共用同一个数组，裸 id 会让恰好同名（如 `wecom`）的 MCP
      服务器连带开启对应连接器。老内核不发 `pick_key` 时该条目不渲染。
    - 列表只列「已启用」的连接器（设置里关掉的不出现在这里）。
-   - CLI/ACP/循环任务不经此选择器，保持全部已启用连接器。
+   - CLI/ACP 不经此选择器，保持全部已启用连接器。
+   - 定时任务（循环任务）**也走「只有勾了才生效」**（2026-12-23）：任务级选集由
+     app-automation.js 持有、app-loop-runs-monitor.js 套进执行会话，内核 loop_runner
+     按同一份选集门控；未设置 / 空集 = 一个连接器都不给（此前「未设置 = 全开」是
+     「创建时没选、执行时全选」的根因）。
 
    对接接口：
    - POST /web/chat/mcp/select             表单 { sessionId, servers: JSON数组 } → 持久化
@@ -169,9 +173,10 @@
         var label = t('app.conn_pick_label') + ' · ' + count;
         $('.conn-picked-summary').each(function () {
             /* 【codereview 2026-12-17 · P1】与 renderLabel 同一类跨页污染，必须同样设闸。
-               当前 CONFIGS.auto 没开 showConnSummary（任务页不产出摘要按钮），所以 DOM 里没有
-               任务页摘要 —— 但那是靠「配置里没写」守住的，不是靠判据。一旦有人给任务页打开，
-               聊天页每次 render() 都会用**会话选集**重画任务级摘要（两个数字语义完全不同）。
+               ⚠ 这道闸现在**真的在挡东西**（2026-12-23）：CONFIGS.auto 已打开 showConnSummary，
+               任务页工具条上有摘要按钮，内容由 app-automation.js 按**任务级选集**自己画。
+               若这里不 return，聊天页每次 render() 都会用**会话选集**重画任务级摘要
+               （两个数字语义完全不同）。
                ⚠ 判据比 isTaskLevel 更宽：摘要按钮在 toolbar-left，**不在** #autoPlusWrap 内，
                故这里锚任务视图根 #automationView（聊天页两处宿主都不在它里面）。 */
             if (this.closest && this.closest('#automationView')) return;

@@ -172,16 +172,35 @@ $theme-palette: (
 	}
 }
 
-/* rice-ui 主色桥接：其变量表默认 #1989fa 蓝，与自有主题同源覆盖（第三方文件只读，覆盖写在这里）。
-   必须与 .theme-* 复合成双类选择器：rice-ui 把 .rice-theme-* 挂在组件根节点（页面 themeClass
-   的后代），若只写单类，与插件 variables.css 同权重（0,1,0），胜负取决于样式表打包顺序，
-   不可靠；复合后（0,2,0）稳定压过插件默认值。--color-* 由页面根节点 themeClass 注入继承。
-   只桥接主色三件套，其余 rice 变量保持插件默认。 */
-.theme-light.rice-theme-light,
-.theme-light.rice-theme-dark,
-.theme-dark.rice-theme-light,
-.theme-dark.rice-theme-dark {
+/* rice-ui 变量桥接：其变量表默认 #1989fa 蓝 / #f2f3f5 亮色 hover，与自有主题同源覆盖
+   （第三方文件只读，覆盖写在这里）。
+   【2026-12-23 codereview】旧写法 `.theme-dark.rice-theme-dark`（同元素双类）是【永不命中的死规则】：
+   rice-ui 把 .rice-theme-* 挂在组件根节点（libs/use/useNamespace 的 theme() 只返回 rice-theme-*），
+   页面根 / <theme-root> 只挂 themeClass（.theme-light / .theme-dark），两个类从来不在同一个元素上
+   —— 桥接实际上一次都没生效过（verify 只查变量文本，所以一直是假绿）。
+   改成【后代选择器】：.theme-dark 的后代里带 .rice-theme-* 的那个元素（就是 rice 组件根节点本身），
+   权重 (0,2,0) 仍压过插件 variables.css 的 .rice-theme-*（0,1,0），不依赖样式表打包顺序；
+   --color-* 由 themeClass 注入后按继承落到 rice 根节点，var(--color-*) 能解析。
+   四种组合都列：rice 主题（useTheme 的 setTheme 同步）与自有主题可能短暂或长期不同步，
+   只要祖先有 theme-* 就按自有主题上色，不会再落回 rice 自带亮色。
+   ⚠ 主色那套生效后，rice-button type=primary 的底色变成近白（暗色 --color-primary #e4e4e7），
+   而它的默认文字走 --rice-text-color-white（暗色 #f5f5f5）= 浅底浅字；
+   调用点必须自带 text-color="var(--color-text-inverse)"（见 app-plus-sheet 的两个主按钮），
+   新加 rice-button primary 时照抄。 */
+.theme-light .rice-theme-light,
+.theme-light .rice-theme-dark,
+.theme-dark .rice-theme-light,
+.theme-dark .rice-theme-dark {
 	--rice-primary-color: var(--color-primary);
 	--rice-primary-color-1: var(--color-brand-soft);
 	--rice-primary-color-7: var(--color-primary-press);
+	/* 按下 / hover 底色【2026-12-23 用户报障「暗色下弹层一点击就是一块灰白底」】：
+	   rice-ui 的 --rice-hover-color 是它自带色板（亮 #f2f3f5 / 暗 #3a3a3c），与自有色板不同源；
+	   rice-cell 的 hover-class="rice-cell--hover" 按它把整行刷白，暗色卡片里就是一块灰白
+	   （用户截图实测按下块 ≈ #f2f3f5，正是亮色那一档）。
+	   桥到 --color-bg-hover（亮 #f2f2f3 / 暗 #1e1e20），按下色随主题走。
+	   同款覆盖长按菜单项（rice-action-sheet 的 hover 项）以及 collapse/grid 等共用
+	   --rice-hover-color 的组件。 */
+	--rice-hover-color: var(--color-bg-hover);
+	--rice-action-sheet-hover-background: var(--color-bg-hover);
 }

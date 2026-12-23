@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Digite o código acima na página de autorização",
 	"discover.authFailed": "A autorização falhou",
 	"discover.authTokenRequired": "Informe primeiro {label}",
-	"discover.authOpenPage": "Abrir a página de autorização"
+	"discover.authOpenPage": "Abrir a página de autorização",
+	"scheduled.menuEdit": "Editar",
+	"scheduled.menuEnable": "Ativar",
+	"scheduled.menuDisable": "Desativar",
+	"scheduled.editTitle": "Editar tarefa agendada",
+	"scheduled.saveBtn": "Salvar",
+	"scheduled.saving": "Salvando…"
 }

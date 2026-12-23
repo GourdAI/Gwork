@@ -343,12 +343,16 @@ test('定时任务页与聊天页共用同一套输入框能力（连接器 / �
     assert.ok(autoComposerHtml.includes('id="autoComputerCurrent"'), '定时任务托盘必须有电脑控制开关');
     assert.match(autoComposerHtml, /id="autoSkillBtn"[^>]*data-submenu="autoSkillPanel"/, '定时任务技能也走二级面板');
 
-    // ④ 三态语义：未设置（null）≠ 显式空选集（[]），不得合并
-    assert.match(automation, /mcpServers: null/, 'formState 初值必须是 null（未设置）');
-    assert.match(automation, /Array\.isArray\(formState\.mcpServers\) \? JSON\.stringify\(formState\.mcpServers\) : null/,
-        '保存时 null 不传（= 内核沿用全开），数组才传');
-    assert.match(automation, /Array\.isArray\(x\.mcpServers\) \? x\.mcpServers\.slice\(\) : null/,
-        '编辑回填必须区分「没这个键」与「空数组」');
+    /* ④ 两态语义（2026-12-23 用户报障「创建定时任务时一个都没选，执行时全部已启用连接器
+       全被选中」）：未设置不再等于「内核放行全部已启用连接器」—— null 与 [] 都是「一个
+       都不给」，前端永远发显式数组，内核 loop_runner 同口径 fail-closed。 */
+    assert.match(automation, /mcpServers: \[\]/, 'formState 初值必须是空选集（新建任务默认不给任何连接器）');
+    assert.match(automation, /mcpServers: JSON\.stringify\(Array\.isArray\(formState\.mcpServers\) \? formState\.mcpServers : \[\]\)/,
+        '保存时永远发显式数组（没勾就是 "[]" = 一个都不给）');
+    assert.doesNotMatch(automation, /Array\.isArray\(formState\.mcpServers\) \? JSON\.stringify\(formState\.mcpServers\) : null/,
+        '不得再把「未设置」发成 null（那会让执行会话放行全部已启用连接器）');
+    assert.match(automation, /Array\.isArray\(x\.mcpServers\) \? x\.mcpServers\.slice\(\) : \[\]/,
+        '编辑回填必须把历史任务的 null 归一成空选集');
     assert.match(automation, /computerUse: formState\.computerUse === true \? 'true' : 'false'/);
 
     // ⑤ 内核：提交通道必须收 multipart（此前 Form 提取器 → 415，附件/连接器/电脑控制全丢）
@@ -366,6 +370,12 @@ test('定时任务页与聊天页共用同一套输入框能力（连接器 / �
     assert.match(loopRunner, /\.with_computer\(computer_allowed\)/);
     assert.match(loopRunner, /task\.computer_use\.unwrap_or\(false\)/, '缺省必须关闭');
     assert.match(loopRunner, /crate::computer::imp::release_all\(\)/, '收尾必须释放键鼠');
+    /* ⑦b 连接器门控必须 fail-closed（2026-12-23 用户报障「创建定时任务时一个都没选，
+       执行时所有已启用连接器全被选中」）：未设置一律按空集处理，gate 始终存在。 */
+    assert.match(loopRunner, /\.with_mcp_servers\(Some\(connector_axis\.clone\(\)\)\)/,
+        '工具门必须始终按连接器轴收窄');
+    assert.doesNotMatch(loopRunner, /None => None/,
+        '不得再有「没选集就不建 gate（= 放行全部已启用连接器）」的分支');
 });
 
 test('键盘导航只遍历 option，IME 期间不截获选择', () => {

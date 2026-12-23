@@ -154,14 +154,16 @@ test('④ 定时任务页：触发器点击不得命中父菜单自动收起（�
     assert.match(appUi, /\.plus-menu-item:not\(\.plus-submenu-trigger\)/);
 });
 
-/* ───────────── ⑤ 定时任务页：连接器三态必须看得见、有出口 ───────────── */
+/* ───────────── ⑤ 定时任务页：连接器面板与聊天页一致，选集口径 fail-closed ───────────── */
 
-test('⑤ 定时任务连接器：面板与聊天页完全一致，三态只在落盘口径上区分', () => {
+test('⑤ 定时任务连接器：面板与聊天页完全一致，未选一律「一个都不给」', () => {
     /* 【2026-12-17 用户拍板「两页完全一致，统一按照对话的那个，定时任务的太丑了」】
        任务页连接器面板原先比聊天页多两样：顶部状态说明行 + footer 的「全部可用」按钮。
        骨架收进公共组件后两页同一份，这两样一并移除 —— 面板形态与聊天页逐字相同。
-       ⚠ 语义没有丢：null（未设置 = 内核放行全部已启用连接器）与 []（一个都不给）
-       在**落盘口径**上仍然严格区分（下面两条断言钉死），只是不再画额外 UI。 */
+       ⚠【2026-12-23 用户报障】语义同时收敛为**两态**：「未设置」不再等于「内核放行全部
+       已启用连接器」（那正是「创建时一个都没选、执行时全部已启用连接器全被选中」的根因），
+       null 与 [] 都是「一个连接器都不给」，前端永远发显式数组，内核 loop_runner 同口径
+       fail-closed。 */
     const composerDom = require(path.join(UI, 'js', 'app-composer-dom.js'));
     const auto = composerDom.html(composerDom.CONFIGS.auto);
     const welcome = composerDom.html(composerDom.CONFIGS.welcome);
@@ -184,12 +186,12 @@ test('⑤ 定时任务连接器：面板与聊天页完全一致，三态只在�
     // 管理入口委托仍须收窄到带 data-skills-view 的按钮
     assert.match(automationJs, /'#autoPlusWrap \.plus-submenu-manage\[data-skills-view\]'/);
 
-    // 三态落盘口径不能被改动（面板简化不改变保存语义）
-    assert.match(automationJs, /mcpServers: Array\.isArray\(formState\.mcpServers\) \? JSON\.stringify\(formState\.mcpServers\) : null/);
-    assert.match(automationJs, /if \(params\.mcpServers === null\) params\.mcpServers = '';/,
-        '编辑态必须显式表达「未设置」（空串 → 内核写 null）');
-    assert.match(automationJs, /formState\.mcpServers = Array\.isArray\(x\.mcpServers\) \? x\.mcpServers\.slice\(\) : null;/,
-        '编辑回填必须区分「没这个键」（老任务 = 全开）与显式空数组');
+    // 两态落盘口径：永远发显式数组，不得再把「未设置」发成 null（全开旧口径已废止）
+    assert.match(automationJs, /mcpServers: JSON\.stringify\(Array\.isArray\(formState\.mcpServers\) \? formState\.mcpServers : \[\]\)/);
+    assert.doesNotMatch(automationJs, /mcpServers: Array\.isArray\(formState\.mcpServers\) \? JSON\.stringify\(formState\.mcpServers\) : null/,
+        '不得再把「未设置」发成 null（那会让执行会话放行全部已启用连接器）');
+    assert.match(automationJs, /formState\.mcpServers = Array\.isArray\(x\.mcpServers\) \? x\.mcpServers\.slice\(\) : \[\];/,
+        '编辑回填必须把历史任务的 null 归一成空选集（与内核 fail-closed 同口径）');
 });
 
 /* ───────────── ⑥ 内核：taskId 形态闸（路径穿越） ───────────── */

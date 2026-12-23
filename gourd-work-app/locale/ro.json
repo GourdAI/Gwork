@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Introdu codul de mai sus în pagina de autorizare",
 	"discover.authFailed": "Autorizarea a eșuat",
 	"discover.authTokenRequired": "Introdu mai întâi {label}",
-	"discover.authOpenPage": "Deschide pagina de autorizare"
+	"discover.authOpenPage": "Deschide pagina de autorizare",
+	"scheduled.menuEdit": "Editează",
+	"scheduled.menuEnable": "Activează",
+	"scheduled.menuDisable": "Dezactivează",
+	"scheduled.editTitle": "Editează sarcina programată",
+	"scheduled.saveBtn": "Salvează",
+	"scheduled.saving": "Se salvează…"
 }

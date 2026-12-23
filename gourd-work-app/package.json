@@ -14,7 +14,8 @@
 		"verify:tab-icons": "node build/verify-tab-icon-weight.cjs",
 		"verify:discover-auth": "node build/sim-discover-auth.cjs",
 		"verify:ask-keyboard": "node build/sim-ask-keyboard.cjs",
-		"verify:new-script": "node build/sim-gwork-rtc.cjs"
+		"verify:new-script": "node build/sim-gwork-rtc.cjs",
+		"verify:ask-input": "node build/sim-ask-input.cjs"
 	},
 	"devDependencies": {
 		"typescript": "^5.6.3"

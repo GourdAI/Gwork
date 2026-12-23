@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Geben Sie den Code oben auf der Autorisierungsseite ein",
 	"discover.authFailed": "Autorisierung fehlgeschlagen",
 	"discover.authTokenRequired": "Bitte zuerst {label} eingeben",
-	"discover.authOpenPage": "Autorisierungsseite öffnen"
+	"discover.authOpenPage": "Autorisierungsseite öffnen",
+	"scheduled.menuEdit": "Bearbeiten",
+	"scheduled.menuEnable": "Aktivieren",
+	"scheduled.menuDisable": "Deaktivieren",
+	"scheduled.editTitle": "Geplante Aufgabe bearbeiten",
+	"scheduled.saveBtn": "Speichern",
+	"scheduled.saving": "Wird gespeichert…"
 }

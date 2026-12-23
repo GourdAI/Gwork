@@ -76,6 +76,8 @@ export type ConnectorOption = {
 	enabled: boolean
 	color: string
 	icon: string
+	/** 内置图标映射到移动端 static，远程图标原样透传；空串表示使用通用图标。 */
+	iconUrl: string
 }
 
 /** 待发送附件（mobile-link v1.1：input 内联 base64）。bytes 为原始字节数，供限额校验与展示。 */

@@ -308,15 +308,19 @@
        那套」的另一条复现路径）。指纹相同 = 同一个会话里已经套过，之后用户自己手改的按用户的。 */
     function settingsSignature(hit) {
         if (!hit) return '';
-        return [
+        /* JSON 编码整份元组，而不是用分隔符拼字段：连接器名合法包含逗号，
+           `['x,y']` 与 `['x', 'y']` 用 join(',') 会得到同一个指纹，导致后续设置变更
+           被误判为已套用；prompt 等字段若包含分隔符也有同类跨字段碰撞。未设置与空集
+           在执行语义上相同（都 fail-closed），因此这里统一编码为 []。 */
+        return JSON.stringify([
             String(hit.modelName || ''),
             String(hit.thinkingDepth || ''),
             String(hit.contextLength || 0),
             String(hit.accessMode || ''),
-            hit.computerUse === true ? '1' : '0',
-            Array.isArray(hit.mcpServers) ? hit.mcpServers.join(',') : '*',
+            hit.computerUse === true,
+            Array.isArray(hit.mcpServers) ? hit.mcpServers : [],
             String(hit.prompt || '')
-        ].join('\u0001');
+        ]);
     }
 
     function applyTaskSettings(hit, sid) {
@@ -365,23 +369,15 @@
                 cu.setEnabled(hit.computerUse === true, { force: true, silent: true });
             }
         } catch (e3) { console.error('[loop-runs] apply computer use failed:', e3); }
-        /* 连接器：数组 = 只放行这些；null/缺省 = 放行全部已启用连接器 */
+        /* 连接器：数组 = 只放行这些；**null / 缺省也按「一个都不放行」**（2026-12-23 用户报障
+           「创建定时任务时一个都没选，执行时却把所有已启用连接器全选中」）。
+           旧实现对 null 走异步拉清单 → 把**全部已启用连接器**写进执行会话，既让界面显示成
+           「全选」，也与内核实际门控脱节。现在与前端表单 / 内核 loop_runner 同口径 fail-closed：
+           没选就是没选。同步套用，没有异步回调可作废（原来那段 in-flight 守卫随之不需要）。 */
         try {
             var cp = window.GourdConnPicker;
             if (cp && typeof cp.applyTaskSelection === 'function') {
-                if (Array.isArray(hit.mcpServers)) {
-                    cp.applyTaskSelection(sid, hit.mcpServers);
-                } else if (window.GourdComposerKit && typeof window.GourdComposerKit.loadConnectorLists === 'function') {
-                    /* ⚠【codereview 2026-12-19 · P1】异步回调同样必须作废：清单是网络请求，
-                       回来前用户可能已切走会话，或任务设置被改过又套了一次。不校验就会把
-                       「上一个任务 / 上一个会话」的连接器选集写进当前会话（applyTaskSelection
-                       会落盘！），用户回来看到连接器被莫名改掉。 */
-                    window.GourdComposerKit.loadConnectorLists(function (servers, clis) {
-                        if (applySeq !== settingsApplySeq || sid !== currentSession()) return;
-                        var alive = window.GourdComposerKit.aliveSet(servers, clis);
-                        cp.applyTaskSelection(sid, Object.keys(alive));
-                    });
-                }
+                cp.applyTaskSelection(sid, Array.isArray(hit.mcpServers) ? hit.mcpServers : []);
             }
         } catch (e4) { console.error('[loop-runs] apply connectors failed:', e4); }
         try { applyTaskSkills(hit.prompt); } catch (e5) { console.error('[loop-runs] apply skills failed:', e5); }

@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Enter the code above on the authorization page to finish",
 	"discover.authFailed": "Authorization failed",
 	"discover.authTokenRequired": "Please enter {label} first",
-	"discover.authOpenPage": "Open authorization page"
+	"discover.authOpenPage": "Open authorization page",
+	"scheduled.menuEdit": "Edit",
+	"scheduled.menuEnable": "Enable",
+	"scheduled.menuDisable": "Disable",
+	"scheduled.editTitle": "Edit scheduled task",
+	"scheduled.saveBtn": "Save",
+	"scheduled.saving": "Saving…"
 }

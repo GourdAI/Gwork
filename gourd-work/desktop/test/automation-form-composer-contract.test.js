@@ -70,8 +70,15 @@ test('自动化指令区采用欢迎态 composer 视觉但保留本页事件和�
     assert.match(js, /if \(value\.indexOf\(token\) >= 0\) return;/, '同一技能不得重复插入');
     assert.match(js, /el\.value = value \+ sep \+ token;/, '点选必须写进指令（否则内核收不到技能）');
     assert.match(js, /function autoAttachedSkillIds\(/, '面板必须能看出哪些技能已在指令里');
-    // 落盘口径：与聊天页同格式（JSON 数组字符串）；update 缺字段 = 不改
-    assert.match(js, /mcpServers: Array\.isArray\(formState\.mcpServers\) \? JSON\.stringify\(formState\.mcpServers\) : null/);
+    /* 落盘口径（2026-12-23 收敛为两态）：永远发显式 JSON 数组 —— 没勾就是 "[]"
+       （一个连接器都不给）。旧写法 `Array.isArray(...) ? JSON.stringify(...) : null`
+       在「没碰连接器面板」时发 null → 内核当成未设置 → 执行时放行全部已启用连接器，
+       正是用户报障「创建时没选、执行时全选」的根因。 */
+    assert.match(js, /mcpServers: JSON\.stringify\(Array\.isArray\(formState\.mcpServers\) \? formState\.mcpServers : \[\]\)/);
+    assert.doesNotMatch(js, /mcpServers: Array\.isArray\(formState\.mcpServers\) \? JSON\.stringify\(formState\.mcpServers\) : null/,
+        '不得再把「未设置」发成 null（全开旧口径已废止）');
+    assert.match(js, /formState\.mcpServers = Array\.isArray\(x\.mcpServers\) \? x\.mcpServers\.slice\(\) : \[\];/,
+        '编辑历史任务时 null 必须归一成空选集（与内核 fail-closed 同口径）');
     assert.match(js, /computerUse: formState\.computerUse === true \? 'true' : 'false'/);
     assert.match(loopApi, /#\[serde\(rename = "mcpServers", default\)\]/, '内核必须真的收 mcpServers');
     assert.match(loopApi, /#\[serde\(rename = "computerUse", default\)\]/, '内核必须真的收 computerUse');

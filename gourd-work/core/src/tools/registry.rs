@@ -1093,8 +1093,10 @@ impl ToolContext {
     /// The conversation's connector selection is applied here so the model-facing
     /// skill tool (`skillread`) cannot reach a connector the user did not pick for
     /// this conversation.
-    /// `gate: None` / `mcp_servers: None` (CLI, ACP, loop tasks, tests) keeps every
-    /// enabled connector skill visible, matching their pre-picker behaviour.
+    /// `gate: None` / `mcp_servers: None` (CLI, ACP, tests) keeps every enabled
+    /// connector skill visible, matching their pre-picker behaviour. Loop tasks
+    /// are NOT in that list any more: they always build a gate with an explicit
+    /// selection (unset = empty = no connectors, 2026-12-23).
     pub fn skill_registry(&self) -> crate::skills::SkillRegistry {
         let picked = self.gate.as_ref().and_then(|g| g.mcp_servers.clone());
         match self.project_root() {

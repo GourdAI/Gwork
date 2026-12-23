@@ -37,7 +37,12 @@
 				<!-- 【2026-12-10 code review】输入框带 DOM id（ask-input-<块id>-<题序>）：
 				     宿主据此 ① 区分「哪个输入框」——多题卡有多个输入框，跨输入框切换焦点时
 				     迟到的 blur 不得清掉新焦点的占位；② 抬升时按 id 实测它的几何位置。 -->
-				<input :id="inputId(qi)" class="app-interact-card__input" :value="answerOf(qi).supplement"
+				<!-- 【2026-12-22 受控输入改本地草稿】:value 绑的是本组件内的本地草稿 drafts[qi]，
+					 不再是会话仓库里的作答态——旧写法每敲一个字都要跨 emit→app-chat→hook→仓库→
+					 重渲染→属性下发才有值回来，任何一段慢下来都会把刚输入的字用旧串覆写掉
+					 （setText 清光标/打断拼音合成），用户看到的就是「字打不进去」。
+					 详见 drafts 的注释。 -->
+				<input :id="inputId(qi)" class="app-interact-card__input" :value="draftOf(qi)"
 					:placeholder="t('chat.interact.placeholder')" :placeholder-style="placeholderStyle"
 					:confirm-type="'done'" :adjust-position="false"
 					@input="onSupplementInput(qi, $event)"
@@ -125,8 +130,8 @@
 </template>
 
 <script setup lang="ts">
-	import type { ComputedRef } from 'vue'
-	import { computed, onBeforeUnmount, watch } from 'vue'
+	import type { ComputedRef, Ref } from 'vue'
+	import { computed, onBeforeUnmount, ref, watch } from 'vue'
 	import type { AskAnswer, AskQuestion, AskRecordItem, ChatBlock } from '@/data/app-data'
 	import { i18n } from '@/locale/i18n.ts'
 	import { resolveToolLabel } from '@/utils/tool-presentation'
@@ -275,6 +280,10 @@
 		if (props.block.submitting) return
 		const detail: any = event != null ? event.detail : null
 		const value: string = detail != null && typeof detail.value === 'string' ? detail.value : ''
+		// 【本地草稿先行】输入框 :value 绑的是 drafts[qi]（见 drafts 注释）：
+		// 先落草稿保证「用户输入 → 视图」这一跳只在本组件内当帧完成，
+		// 再 emit 把作答态同步进会话仓库（提交 payload / canSubmit 仍读仓库）。
+		setDraft(index, value)
 		const a: AskAnswer = answerOf(index)
 		const multi: boolean = isMulti(index)
 		const text: string = multi ? joinMulti(a.selectedLabels, value) : compose(a.selectedLabel, value)
@@ -336,6 +345,96 @@
 	/** 当前聚焦的题序（-1 = 无）：卸载 / 题区被 v-if 移除时据此补发 blur */
 	let focusedIndex: number = -1
 
+	/* ---- 输入框的本地草稿（每题一份）----
+	   【2026-12-22 用户报障「移动端问答卡还是输入不了文字」】
+	   旧实现是全仓【唯一】的「受控输入」：value 直接读会话仓库里的作答态（answerOf(qi).supplement）
+	   —— 按键 → emit('edit') → app-chat → setQuestionAnswer → 仓库变更 → app-chat 整片
+	   重渲染 → 再把值当 value 下发回原生 input。这一圈跨了 emit / 父组件 / hook / 会话仓库 /
+	   重渲染 / 属性下发六段，其中重渲染那一步要等一个微任务、在 list-view 这种大子树上还会被
+	   合并/延后，于是写回的 value 可能落后于用户已经打出的内容：setText 抹掉刚输入的字、光标跳位、
+	   拼音合成区被清空 —— 表现正是「输入框点得亮、键盘也在，字就是打不进去」。
+	   全仓其它输入框（composer 的 textarea、各弹层搜索框）都是【本组件内的本地 ref】，
+	   同一个回路只在本组件里当帧走完，从不出问题。
+	   现在与它们同口径：输入框绑本地草稿 drafts[qi]，@input 先写草稿再 emit 同步仓库；
+	   仓库 → 草稿只在【该输入框没聚焦】时同步（外部恢复作答态 / 切题 / 失焦回填），
+	   打字期间绝不回写原生 input。 */
+	const drafts: Ref<string[]> = ref<string[]>([])
+
+	/** 仓库作答态 → 本地草稿。force=false 时跳过【正在聚焦】的那一题：
+	 *  它此刻的唯一真相是用户手里的草稿，仓库里的旧值不得回灌（回灌 = 打字被打断）。 */
+	function syncDrafts(force: boolean): void {
+		const list: AskAnswer[] = props.block.answers
+		const next: string[] = []
+		for (let i = 0; i < list.length; i++) {
+			const keepLocal: boolean = !force && i === focusedIndex && i < drafts.value.length
+			next.push(keepLocal ? drafts.value[i] : list[i].supplement)
+		}
+		// 【内容没变就别换数组】emit 每敲一个字都会改仓库 → watch 每次都跑一遍；
+		// 无脑 drafts.value = next 会平白多触发一轮渲染，正是这条回路要避免的开销。
+		if (next.length === drafts.value.length) {
+			let same: boolean = true
+			for (let i = 0; i < next.length; i++) {
+				if (next[i] !== drafts.value[i]) { same = false; break }
+			}
+			if (same) return
+		}
+		drafts.value = next
+	}
+
+	/** 第 index 题输入框当前显示的文本（草稿优先，越界回退仓库值） */
+	function draftOf(index: number): string {
+		if (index >= 0 && index < drafts.value.length) return drafts.value[index]
+		return answerOf(index).supplement
+	}
+
+	/** 只改一题草稿（整表重建：按索引写回的数组变更不保证驱动视图刷新） */
+	function setDraft(index: number, value: string): void {
+		if (index < 0) return
+		const next: string[] = []
+		for (let i = 0; i < drafts.value.length; i++) next.push(drafts.value[i])
+		while (next.length <= index) next.push('')
+		next[index] = value
+		drafts.value = next
+	}
+
+	/** 把第 index 题草稿写成 repo 值（越界自动补位；相等不换数组，避免多余渲染） */
+	function syncDraftTo(index: number, repo: string): void {
+		if (index >= drafts.value.length) {
+			setDraft(index, repo)
+			return
+		}
+		if (drafts.value[index] === repo) return
+		const next: string[] = []
+		for (let i = 0; i < drafts.value.length; i++) next.push(drafts.value[i])
+		next[index] = repo
+		drafts.value = next
+	}
+
+	/** 失焦回填：只把【这一题】的草稿对齐到仓库，其它题的本地草稿一概不碰。
+	 *  【codereview P1 · 2026-12-23】旧实现在 blur 里调 syncDrafts(false)（整表回灌）：
+	 *  blur 只是「这一题输入结束」的信号，凭什么顺手把别的题也抹了？只要仓库有一拍没跟上
+	 *  （submitting 期间拒收 / pendingInteractBlock 没命中 / 多题连点时的迟到事件），
+	 *  别的题刚打的草稿就被旧值覆盖——又变成「字被打没了」的同一类故障。
+	 *  改成按题对齐：仓库收下了就是同一串（无感），仓库拒收就是「不留假答案」（原意保留）。 */
+	function syncDraftAt(index: number): void {
+		const list: AskAnswer[] = props.block.answers
+		if (index < 0 || index >= list.length) return
+		syncDraftTo(index, list[index].supplement)
+	}
+
+	/** 仓库作答态变化（外部恢复 / 他端作答 / 题目变化）→ 回灌本地草稿（聚焦中的那题除外） */
+	watch((): string => {
+		const list: AskAnswer[] = props.block.answers
+		let sig: string = props.block.id + '#' + props.block.questions.length.toString()
+		for (let i = 0; i < list.length; i++) sig += '/' + list[i].supplement
+		return sig
+	}, (): void => {
+		syncDrafts(false)
+	})
+
+	// 首帧：草稿从仓库作答态灌一次（此后由上面的 watch 跟随）
+	syncDrafts(true)
+
 	function onInputFocus(index: number): void {
 		focusedIndex = index
 		emit('input-keyboard', actionId.value, inputId(index), 'focus', 0)
@@ -343,6 +442,9 @@
 
 	function onInputBlur(index: number): void {
 		if (focusedIndex === index) focusedIndex = -1
+		// 失焦后以仓库为准回填【这一题】：仓库若拒收（提交中 / 卡已闭环）绝不留下「看得见却没被
+		// 采纳」的假答案；只碰这一题——整表回灌会把别的题还没进仓库的草稿一起抹掉（见 syncDraftAt）
+		syncDraftAt(index)
 		emit('input-keyboard', actionId.value, inputId(index), 'blur', 0)
 	}
 

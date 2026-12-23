@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "認可ページで上のコードを入力して認可を完了してください",
 	"discover.authFailed": "認可に失敗しました",
 	"discover.authTokenRequired": "先に {label} を入力してください",
-	"discover.authOpenPage": "認可ページを開く"
+	"discover.authOpenPage": "認可ページを開く",
+	"scheduled.menuEdit": "編集",
+	"scheduled.menuEnable": "有効にする",
+	"scheduled.menuDisable": "無効にする",
+	"scheduled.editTitle": "定期タスクを編集",
+	"scheduled.saveBtn": "保存",
+	"scheduled.saving": "保存中…"
 }

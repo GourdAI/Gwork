@@ -297,8 +297,10 @@
            的 `.conn-picked-summary` click 委托）。
            位置与上游 chat.html 逐字一致：欢迎页在 + 菜单之后、文件输入框之前；
            对话页在权限档位之后、电脑控制之前。
-           ⚠ 只在**聊天页两个宿主**产出：任务页没有会话级连接器摘要（任务级选集由
-           app-automation.js 自己画在菜单标签上），产出一个没人写的按钮就是死控件。
+           ⚠ 任务页（auto）**同样产出**（2026-12-23 用户报障「选了连接器，对话框下没显示
+             对应连接器图标」）：内容由 app-automation.js 自己按**任务级选集**画
+             （聊天页 picker 的 renderPickedSummary 显式跳过 #automationView，两套数字
+             语义不同，绝不能互相覆盖），点击委托也由任务页自绑。
            ⚠ `hidden` 属性必须带：空选择时摘要不占位（样式 `.conn-picked-summary[hidden]`）。 */
         if (opts.showConnSummary) {
             out += connSummaryHtml(p);
@@ -399,6 +401,9 @@
             workspaceParts: 'auto-ws',
             /* 任务表单提交走页脚「保存」：不发消息，故无语音 / 发送按钮 */
             showSend: false,
+            /* 与聊天页同款「已选连接器摘要」入口：任务级选集由 app-automation.js 自己画
+               （前三个图标 + 总数），点它复用同一个连接器二级面板。 */
+            showConnSummary: true,
             /* 任务页没有 chip 行：技能以 `/id ` 文本形态留在指令里 */
             showSkillChips: false,
             /* 任务页没有拖放受理（app-ui.js 只绑欢迎/对话两个落区），

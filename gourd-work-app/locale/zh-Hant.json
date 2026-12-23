@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "在授權頁輸入上方驗證碼完成授權",
 	"discover.authFailed": "授權失敗",
 	"discover.authTokenRequired": "請先填寫{label}",
-	"discover.authOpenPage": "開啟授權頁"
+	"discover.authOpenPage": "開啟授權頁",
+	"scheduled.menuEdit": "編輯",
+	"scheduled.menuEnable": "啟用",
+	"scheduled.menuDisable": "停用",
+	"scheduled.editTitle": "編輯定時任務",
+	"scheduled.saveBtn": "儲存",
+	"scheduled.saving": "儲存中…"
 }

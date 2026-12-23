@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Введите код выше на странице авторизации",
 	"discover.authFailed": "Авторизация не удалась",
 	"discover.authTokenRequired": "Сначала введите {label}",
-	"discover.authOpenPage": "Открыть страницу авторизации"
+	"discover.authOpenPage": "Открыть страницу авторизации",
+	"scheduled.menuEdit": "Изменить",
+	"scheduled.menuEnable": "Включить",
+	"scheduled.menuDisable": "Отключить",
+	"scheduled.editTitle": "Изменить задачу по расписанию",
+	"scheduled.saveBtn": "Сохранить",
+	"scheduled.saving": "Сохранение…"
 }

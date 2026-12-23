@@ -7,7 +7,7 @@
 		 原第三行「权限模式」及 perm 二级页已整段迁到 app-plus-sheet（与电脑控制同一套交互），
 		 本弹层只保留设备 / 工作空间两行，不再收 permission prop / 不再发 update-permission。 -->
 		<view v-if="view === 'main'" class="app-run">
-			<rice-cell class="app-run__opt" :class="lockEnv ? 'app-run__opt--locked' : ''" :border="false" center
+			<rice-cell class="app-run__opt" :class="lockEnv ? 'app-run__opt--locked' : ''" :border="false" center :clickable="false"
 				:custom-style="cellStyle" :title="t('home.run.device')"
 				:label="lockEnv ? t('conv.lockedEnvHint') : t('home.run.deviceHint')"
 				:title-text-style="titleStyle" :label-style="descStyle" :value="device"
@@ -20,7 +20,7 @@
 				</template>
 			</rice-cell>
 
-			<rice-cell class="app-run__opt" :class="lockEnv ? 'app-run__opt--locked' : ''" :border="false" center
+			<rice-cell class="app-run__opt" :class="lockEnv ? 'app-run__opt--locked' : ''" :border="false" center :clickable="false"
 				:custom-style="cellStyle" :title="t('home.run.workspace')" :title-text-style="titleStyle"
 				:label="lockEnv ? t('conv.lockedEnvHint') : ''"
 				:label-style="descStyle" :value="workspace"
@@ -37,7 +37,7 @@
 		<view v-else-if="view === 'device'">
 			<text v-if="devices.length === 0" class="app-run__empty">{{ t('home.device.empty') }}</text>
 			<rice-cell v-for="item in devices" :key="item.deviceId" class="app-run__opt"
-				:class="deviceRowClass(item)" :border="false" center :custom-style="cellStyle"
+				:class="deviceRowClass(item)" :border="false" center :clickable="false" :custom-style="cellStyle"
 				:title="item.name" :title-text-style="deviceTitleStyle(item)"
 				:label="deviceNote(item)" :label-style="descStyle"
 				@click="onPickDevice(item)">
@@ -64,7 +64,7 @@
 
 		<view v-else-if="view === 'ws'">
 			<rice-cell class="app-run__opt" :class="isChatWorkspace ? 'app-run__opt--on' : ''" :border="false"
-				center :custom-style="cellStyle" :title="chatWorkspaceLabel" :title-text-style="titleStyle"
+				center :clickable="false" :custom-style="cellStyle" :title="chatWorkspaceLabel" :title-text-style="titleStyle"
 				@click="onPickWorkspace(DEFAULT_WORKSPACE)">
 				<template #leftIcon>
 					<view class="app-run__oi">
@@ -80,7 +80,7 @@
 			<view class="app-run__ws-other">
 				<rice-cell v-for="(item, index) in otherWorkspaces" :key="item.root"
 					class="app-run__opt app-run__opt--sub" :class="wsRowClass(index, item)"
-					:border="false" center :custom-style="cellStyle" :title="item.name"
+					:border="false" center :clickable="false" :custom-style="cellStyle" :title="item.name"
 					:title-text-style="titleStyle" @click="onPickWorkspace(item.root)">
 					<template #leftIcon>
 						<view class="app-run__oi">

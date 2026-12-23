@@ -400,7 +400,9 @@ async function refreshConnectors(): Promise<void> {
 			if (id.length === 0) continue
 			if (item['enabled'] === false) continue
 			const display: string = fieldString(item, 'displayName').length > 0 ? fieldString(item, 'displayName') : id
-			list.push({ id: id, name: display, desc: fieldString(item, 'description'), enabled: true, color: '#2f7df6', icon: 'link' })
+			const rawIconUrl: string = fieldString(item, 'iconUrl')
+			const iconUrl: string = rawIconUrl.indexOf('img/') === 0 ? '/static/' + rawIconUrl : rawIconUrl
+			list.push({ id: id, name: display, desc: fieldString(item, 'description'), enabled: true, color: '#2f7df6', icon: 'link', iconUrl: iconUrl })
 		}
 		connectors.value = list
 		connectorSelectable.value = true

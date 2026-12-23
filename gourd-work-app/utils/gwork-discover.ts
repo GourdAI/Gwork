@@ -804,6 +804,29 @@ export type LoopTaskRow = {
 	/** 是否正在执行（内核 `LoopTask::to_json` 在 2026-12-17 补回该键；
 	 *  落盘文件里没有它，只有面向界面的 JSON 带） */
 	running: boolean
+	/** 任务级模型 name（settings.models 的 key）；空串 = 跟随默认 */
+	modelName: string
+	/** 任务级思考深度 code；空串 = 跟随模型默认 */
+	thinkingDepth: string
+	/** 任务级上下文长度；0 = 跟随全局默认 */
+	contextLength: number
+	/** 连接器选集：null = 未设置，[] = 一个都不给。
+	 *  【2026-12-23】内核已改 fail-closed：这两态在**运行时**同义（都是「一个连接器都不给」），
+	 *  所以表单不必再区分；类型上仍保留 null 是为了如实表达「后端没下发这个键」。 */
+	mcpServers: string[] | null
+}
+
+/** 数组字段 → string[]；字段缺失 / null / 非数组 → null（不是 []） */
+function strListOf(body: ApiBody, key: string): string[] | null {
+	const v = body[key]
+	if (!(v instanceof Array)) return null
+	const arr = v as ApiBody[]
+	const out: string[] = []
+	for (let i = 0; i < arr.length; i++) {
+		const item = arr[i]
+		if (typeof item === 'string') out.push(item as string)
+	}
+	return out
 }
 
 /** 一次执行（loop/history 索引里的一条，也是 loop/run 详情的公共部分） */
@@ -937,7 +960,12 @@ export async function fetchLoopTasks(): Promise<LoopTaskRow[]> {
 			expireAt: strOf(item, 'expireAt'),
 			maxIterations: numOf(item, 'maxIterations'),
 			// 内核 2026-12-17 起 loop/list 带 running（旧内核没有该键 → false，行为不变）
-			running: item['running'] === true
+			running: item['running'] === true,
+			// 编辑回填要用的任务级设置（旧内核没有这些键 → 空值，等于「跟随默认」）
+			modelName: strOf(item, 'modelName'),
+			thinkingDepth: strOf(item, 'thinkingDepth'),
+			contextLength: numOf(item, 'contextLength'),
+			mcpServers: strListOf(item, 'mcpServers')
 		})
 	}
 	return out
@@ -1100,7 +1128,7 @@ export type NewLoopTask = {
 	/** 上下文长度；0 = 跟随全局默认 */
 	contextLength: number
 	/** 连接器选集：本次任务可用的连接器（**所见即所提交**，空数组 = 一个都不用）。
-	 *  null 只表示「不带这个字段」= 内核按老行为放行全部已启用连接器；
+	 *  null 只表示「不带这个字段」；【2026-12-23】内核对未设置同样 fail-closed（一个都不放行），
 	 *  移动端面板永远带实际勾选，不再拿 null 偷换语义。 */
 	mcpServers: string[] | null
 	/**
@@ -1135,7 +1163,7 @@ export async function addLoopTask(task: NewLoopTask): Promise<string> {
 	if (task.modelName.length > 0) form += '&modelName=' + encodeURIComponent(task.modelName)
 	if (task.thinkingDepth.length > 0) form += '&thinkingDepth=' + encodeURIComponent(task.thinkingDepth)
 	if (task.contextLength > 0) form += '&contextLength=' + task.contextLength.toString()
-	// 连接器选集：JSON 数组字符串（与 /web/chat/mcp/servers 同格式）；null = 不传 = 内核放行全部
+	// 连接器选集：JSON 数组字符串（与 /web/chat/mcp/servers 同格式）；null = 不传（内核同样按「一个都不给」处理）
 	if (task.mcpServers != null) {
 		form += '&mcpServers=' + encodeURIComponent(JSON.stringify(task.mcpServers as string[]))
 	}
@@ -1144,4 +1172,40 @@ export async function addLoopTask(task: NewLoopTask): Promise<string> {
 	const body: ApiBody = await request('POST', '/web/chat/loop/add', '', form, '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 	return strOf(body, 'data')
+}
+
+/**
+ * POST /web/chat/loop/update — 编辑定时任务（Form 提取器）。
+ *
+ * 【为什么每个字段都要显式回传】内核 `LoopUpdateForm` 是 optional patch：**缺字段 = 不改**。
+ * 移动端表单是「所见即所提交」的整表单（用户把模型/上下文/有效期清空就是要清掉它），
+ * 所以这里按表单值原样发，包括空值：
+ *   · `startAt` / `expireAt` 空串 = 内核「清除」（起点清空 = 立即生效；结束日期清空 =
+ *     回到默认 7 天有效期）—— 不带这两个字段就永远清不掉既有有效期；
+ *   · `contextLength` 空串 = 清除任务级上下文（`parse_context_length_field` 的 Ok(None)）；
+ *   · `thinkingDepth` 空串 = 「跟随模型默认」，与桌面端 doSave 同口径发 `auto`；
+ *   · `mcpServers`：`null`（未设置）发**空串** —— update 侧「字段缺失 = 不改」，空串是
+ *     「显式清除选集」；【2026-12-23】内核已改 fail-closed，清除与 `[]` 在运行时同义
+ *     （都是「一个连接器都不给」），不再有「清除 = 放行全部已启用连接器」的旧语义。
+ *
+ * 【为什么必须带 maxIterations】单次模式（maxIterations=1）改成周期后若不清零，任务跑完
+ * 第一轮就会被内核 `is_max_iterations_reached` 自动销毁。这里始终显式提交（0 = 不限）。
+ */
+export async function updateLoopTask(taskId: string, task: NewLoopTask): Promise<void> {
+	await prep()
+	let form: string = 'sessionId=' + encodeURIComponent(loopSessionId()) +
+		'&taskId=' + encodeURIComponent(taskId) +
+		'&prompt=' + encodeURIComponent(task.prompt) +
+		'&name=' + encodeURIComponent(task.name) +
+		'&intervalMinutes=' + task.intervalMinutes.toString() +
+		'&startAt=' + encodeURIComponent(task.startAt) +
+		'&expireAt=' + encodeURIComponent(task.expireAt) +
+		'&modelName=' + encodeURIComponent(task.modelName) +
+		'&thinkingDepth=' + encodeURIComponent(task.thinkingDepth.length > 0 ? task.thinkingDepth : 'auto') +
+		'&contextLength=' + (task.contextLength > 0 ? task.contextLength.toString() : '')
+	if (task.cron.length > 0) form += '&cron=' + encodeURIComponent(task.cron)
+	form += '&mcpServers=' + encodeURIComponent(task.mcpServers == null ? '' : JSON.stringify(task.mcpServers as string[]))
+	form += '&maxIterations=' + task.maxIterations.toString()
+	const body: ApiBody = await request('POST', '/web/chat/loop/update', '', form, '', 'application/x-www-form-urlencoded')
+	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 }

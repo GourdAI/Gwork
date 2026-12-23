@@ -20,6 +20,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const UI = path.join(__dirname, '..', 'ui');
 const read = (p) => fs.readFileSync(path.join(UI, p), 'utf8');
@@ -253,11 +254,32 @@ test('★ composer：进入执行会话按任务设置套用，且每会话只�
     for (const k of ['modelName', 'thinkingDepth', 'contextLength', 'accessMode', 'computerUse', 'mcpServers', 'prompt']) {
         assert.match(sigFn, new RegExp('hit\\.' + k), '指纹必须覆盖 ' + k + '（改任一项都要触发重新套用）');
     }
+    assert.match(sigFn, /return JSON\.stringify\(\[/,
+        '指纹必须对字段做无歧义的结构化编码，不能靠分隔符拼接');
+    assert.match(sigFn, /Array\.isArray\(hit\.mcpServers\) \? hit\.mcpServers : \[\]/,
+        '缺省与空连接器选集在 fail-closed 语义下必须编码一致');
+    assert.doesNotMatch(sigFn, /mcpServers\)\.join\(/,
+        "连接器选集不能用 join 拼接：['x,y'] 与 ['x','y'] 会碰撞");
     const sync = between(src, 'function syncWithSession()', 'function bind()');
     assert.match(sync, /applyTaskSettings\(hit, sid\)/, '命中执行会话时必须套用任务设置');
     const picker = read('js/app-connector-picker.js');
     assert.match(picker, /function applyTaskSelection\(sessionId, picked\)/, '连接器选择器必须提供任务套用入口');
     assert.match(picker, /applyTaskSelection: applyTaskSelection/, 'applyTaskSelection 必须导出');
+});
+
+test('★ 任务设置指纹：不同连接器选集不得因逗号拼接而碰撞', () => {
+    const src = code();
+    const sigFn = between(src, 'function settingsSignature(hit)', 'function applyTaskSettings(hit, sid)');
+    const context = vm.createContext({});
+    vm.runInContext(sigFn, context);
+    const signature = vm.runInContext('settingsSignature', context);
+
+    const singleCommaName = signature({ mcpServers: ['x,y'] });
+    const twoNames = signature({ mcpServers: ['x', 'y'] });
+    assert.notEqual(singleCommaName, twoNames,
+        "['x,y'] 与 ['x','y'] 是不同连接器选集，不能被误判成同一设置");
+    assert.equal(signature({ mcpServers: null }), signature({ mcpServers: [] }),
+        'fail-closed 下未设置与显式空集等价，指纹也应一致');
 });
 
 test('★ 样式：分区样式必须收窄到右栏宽度（不是直接复用独立页的大卡片）', () => {
@@ -708,11 +730,16 @@ test('★ 任务设置的异步回调必须作废（跨会话清 chip / 落盘�
     assert.ok(clearAt > guardAt, '校验必须在 clearSkillChips 之前（否则先清了别人的 chip 才发现不对）');
     assert.match(skills, /var seq = settingsApplySeq;/, '必须取发起时的套用序号');
     assert.match(skills, /var sid = applyingSid;/, '必须取发起时的会话');
-    /* ② 连接器：回调体同样必须先校验再 applyTaskSelection（它会落盘）。 */
+    /* ② 连接器：**必须同步套用，且未设置一律按「一个都不给」**（2026-12-23 用户报障
+       「创建定时任务时一个都没选，执行时却把所有已启用连接器全选中」）。
+       旧实现在 mcpServers 不是数组时异步拉清单 → 把全部已启用连接器写进执行会话
+       （applyTaskSelection 会落盘），既让界面显示成全选、也与内核门控脱节。
+       现在没有异步回调可作废，因此判据反过来钉「不得再有那条异步分支」。 */
     const set = between(src, 'function applyTaskSettings(hit, sid)', 'function hide()');
-    const connCb = between(set, 'loadConnectorLists(function (servers, clis) {', '});');
-    assert.match(connCb, /if \(applySeq !== settingsApplySeq \|\| sid !== currentSession\(\)\) return;/,
-        '连接器回调必须校验（applyTaskSelection 会落盘，写错会话不可逆）');
+    assert.doesNotMatch(set, /loadConnectorLists/,
+        '连接器套用不得再异步拉清单（全开语义已废止，见 applyTaskSettings 注释）');
+    assert.match(set, /cp\.applyTaskSelection\(sid, Array\.isArray\(hit\.mcpServers\) \? hit\.mcpServers : \[\]\);/,
+        '未设置 / null 必须按空选集套用（fail-closed），不得退化成「全部已启用连接器」');
     /* ③ 序号必须在真正套用时推进（指纹相同提前 return 的那条路不得推进）。 */
     assert.match(set, /var applySeq = \+\+settingsApplySeq;/, '必须推进套用序号');
     assert.match(set, /applyingSid = sid;/, '必须记下正在套用的会话');

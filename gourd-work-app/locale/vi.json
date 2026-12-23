@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Nhập mã ở trên vào trang ủy quyền để hoàn tất",
 	"discover.authFailed": "Ủy quyền thất bại",
 	"discover.authTokenRequired": "Vui lòng nhập {label} trước",
-	"discover.authOpenPage": "Mở trang ủy quyền"
+	"discover.authOpenPage": "Mở trang ủy quyền",
+	"scheduled.menuEdit": "Sửa",
+	"scheduled.menuEnable": "Bật",
+	"scheduled.menuDisable": "Tắt",
+	"scheduled.editTitle": "Sửa tác vụ định kỳ",
+	"scheduled.saveBtn": "Lưu",
+	"scheduled.saving": "Đang lưu…"
 }

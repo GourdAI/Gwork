@@ -375,9 +375,99 @@ assert.ok(/if \(listTouching\.value \|\| Date\.now\(\) < listInertiaUntil\) \{[\
    点卡片输入框本身就是「手指落在消息列表上」（touchstart 冒泡到 list-view），
    旧实现 onListTouchStart 无条件 expanded=false → composer 的 textarea 被 v-if 摘掉 →
    系统键盘收起，紧接着卡内输入框又聚焦把键盘拉起来 = 用户看到的「输入法一闪」。
-   卡片输入框聚焦期间必须放过这一下（用户此刻意图是「在卡片里打字」，不是「点空白收起」）。 */
-assert.ok(/function onListTouchStart\(\): void \{[\s\S]{0,400}?if \(expanded\.value && !cardInputFocused\) expanded\.value = false/.test(chatCode),
-    'tapping a card input must not collapse the bottom composer (that unmounts the textarea and drops the keyboard = the IME flash)');
+   卡片输入框聚焦期间必须放过这一下（用户此刻意图是「在卡片里打字」，不是「点空白收起」）。
+   【codereview P1 · 2026-12-23】手势按下那一刻（touchstart）连 expanded 都不许碰：
+   这时 focus 还没到（它在 ACTION_UP 才落地），判什么都会判错——收起只能延到松手之后。 */
+{
+    const from = chatCode.indexOf('function onListTouchStart(): void {');
+    assert.ok(from >= 0, 'missing onListTouchStart');
+    const to = chatCode.indexOf('function onListTouchEnd', from);
+    const startBody = chatCode.slice(from, to > 0 ? to : from + 800);
+    assert.ok(!/expanded\.value = false/.test(startBody),
+        'onListTouchStart must not collapse the composer at all: the tap that focuses a card input also lands on the list (focus arrives on touchend, so any decision here is wrong)');
+    assert.ok(/if \(composerCollapseTimer !== -1\) \{[\s\S]{0,120}?clearTimeout\(composerCollapseTimer\)/.test(startBody),
+        'a new touch must cancel the pending composer collapse (the finger came back)');
+}
+/* ④-d2 【2026-12-22/23】收 composer 必须【松手之后】再判定，且延时要覆盖一次正常点击：
+   一次点击 touchstart→touchend 本身就要 60~150ms，focus 在 touchend 前后才落到输入框上。
+   上一版从 touchstart 起算 80ms，常常在手指还没抬起来就把 composer 收掉（textarea 卸载 →
+   键盘收起 → 卡内输入框再 focus 拉起键盘 = 输入法照旧闪一下）。
+   定时器还必须随组件卸载清掉（项目 timer 纪律）。 */
+{
+    const from = chatCode.indexOf('function onListTouchEnd(): void {');
+    assert.ok(from >= 0, 'missing onListTouchEnd');
+    const endBody = chatCode.slice(from, from + 1200);
+    assert.ok(/if \(!expanded\.value \|\| cardInputFocused\) return/.test(endBody),
+        'the collapse decision must be made on touchend and skip while a card input holds focus');
+    assert.ok(/if \(cardInputFocused \|\| listTouching\.value\) return[\s\S]{0,80}?expanded\.value = false/.test(endBody),
+        'the deferred collapse must re-check focus and the finger-down state at fire time');
+    const delay = /composerCollapseTimer = setTimeout\([\s\S]{0,400}?\}, (\d+)\)/.exec(endBody);
+    assert.ok(delay != null && Number(delay[1]) >= 150,
+        'the composer collapse must wait at least a whole tap (touchstart→touchend 60~150ms) after touch end, got ' + (delay != null ? delay[1] : 'none'));
+}
+assert.ok(/let composerCollapseTimer: number = -1/.test(chatCode),
+    'the composer collapse must be deferred through composerCollapseTimer');
+assert.ok(/if \(composerCollapseTimer !== -1\) clearTimeout\(composerCollapseTimer\)/.test(chatCode)
+    && /onUnmounted\(\(\): void => \{[\s\S]{0,400}?clearTimeout\(composerCollapseTimer\)/.test(chatCode),
+    'the deferred composer-collapse timer must be replaced on re-entry and cleared on unmount');
+/* ④-f 【2026-12-22 用户报障「移动端问答卡还是输入不了文字」】卡内输入框必须从「受控输入」
+   （:value 直读会话仓库作答态：按键 → emit → app-chat → hook → 仓库 → 整片重渲染 → 属性下发）
+   改成【本组件内的本地草稿】：输入框绑 drafts[qi]，@input 先写草稿再 emit 同步仓库；
+   仓库 → 草稿只在没聚焦时回灌。否则这一圈六段异步里只要有一段迟到，写回原生 EditText 的
+   就是用户已打内容之前的旧串（setText 抹字 + 光标跳位 + 拼音合成区被清）= 「字打不进去」。
+   全仓其它输入框（composer textarea / 各弹层搜索框）都是同一个本地 ref 回路，只有它例外。 */
+{
+    const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-interact-card', 'app-interact-card.uvue'), 'utf8');
+    assert.ok(/:value="draftOf\(qi\)"/.test(cardSrc),
+        'the card input must bind the component-local draft (draftOf), not the store answer');
+    assert.ok(!/:value="answerOf\(qi\)\.supplement"/.test(cardSrc),
+        ':value直读仓库作答态就是那条六段异步的受控回路，必须删干净');
+    assert.ok(/function onSupplementInput\(index: number, event: any\): void \{[\s\S]{0,700}?setDraft\(index, value\)[\s\S]{0,700}?emit\('edit'/.test(cardSrc),
+        'onSupplementInput must write the local draft FIRST, then emit the edit to the store');
+    assert.ok(/const drafts: Ref<string\[\]> = ref<string\[\]>\(\[\]\)/.test(cardSrc),
+        'drafts must be component-local reactive state');
+    assert.ok(/function syncDrafts\(force: boolean\): void \{[\s\S]{0,400}?i === focusedIndex/.test(cardSrc),
+        'the store → draft sync must skip the focused input (never clobber what the user is typing)');
+    assert.ok(/function onInputBlur\(index: number\): void \{[\s\S]{0,400}?syncDraftAt\(index\)/.test(cardSrc),
+        'blur must re-sync THIS question\'s draft from the store (a rejected edit must not look accepted)');
+    assert.ok(!/function onInputBlur\(index: number\): void \{[\s\S]{0,400}?syncDrafts\(false\)/.test(cardSrc),
+        'blur must NOT re-sync the whole draft table: a lagging store would wipe the other questions\' drafts (「字被打没了」的同一类故障)');
+    assert.ok(/function syncDraftAt\(index: number\): void \{[\s\S]{0,300}?syncDraftTo\(index, list\[index\]\.supplement\)/.test(cardSrc),
+        'syncDraftAt must align exactly one question against the store');
+    assert.ok(/function syncDraftTo\(index: number, repo: string\): void \{[\s\S]{0,400}?if \(drafts\.value\[index\] === repo\) return/.test(cardSrc),
+        'syncDraftTo must be a no-op when the draft already matches (no redundant re-render)');
+}
+/* ④-f2 【影响面 · 2026-12-23】全仓不得再出现第二个「受控输入」。
+   问答卡之所以三轮都修不好「打不了字」，是因为它是全仓【唯一】一个 :value 绑外部状态的
+   输入框；composer / 各弹层搜索框 / 定时任务表单都是本组件内的 v-model（本地 ref），
+   同一条回路当帧走完，从不出问题。这里把「唯一例外」钉死：以后新写输入框必须 v-model，
+   冒出第二个受控回路立刻红。注释里的 <input> 说明文字先剥掉，避免误判。 */
+{
+    const root = path.join(__dirname, '..');
+    const skipDirs = new Set(['node_modules', 'uni_modules', 'unpackage', 'dist', '.git']);
+    const ufiles = [];
+    (function walk(dir) {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+            const p = path.join(dir, ent.name);
+            if (ent.isDirectory()) { if (!skipDirs.has(ent.name)) walk(p); }
+            else if (ent.name.endsWith('.uvue')) ufiles.push(p);
+        }
+    })(root);
+    const offenders = [];
+    for (const f of ufiles) {
+        const src = fs.readFileSync(f, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+        const re = /<(input|textarea)\b[^>]*?\/?>/g;
+        let m;
+        while ((m = re.exec(src)) !== null) {
+            const tag = m[0];
+            if (/\bv-model=/.test(tag)) continue;
+            if (/:value="draftOf\(/.test(tag)) continue;   // 唯一受控例外：问答卡本地草稿
+            offenders.push(path.relative(root, f) + ' :: ' + tag.replace(/\s+/g, ' ').slice(0, 100));
+        }
+    }
+    assert.equal(offenders.length, 0,
+        'every <input>/<textarea> must stay a component-local v-model; the ask card local draft is the only allowed controlled input. Offenders: ' + offenders.join(' | '));
+}
 /* ④-e 【codereview P1 · 2026-12-21】键盘接管状态必须【声明在所有读取方之前】。
    UTS 把 script 顶层 let 编成按序初始化的 val，被早于声明的函数读到就是未初始化访问。
    onListTouchStart 现在也读 cardInputFocused（判要不要收 composer），
@@ -868,6 +958,15 @@ for (const f of langFiles) {
 // 12-d) 附件入口 v1.1 真实链路：拍照/相册/文件 → attach-picker（压缩+base64）→ input 内联，
 // 不再允许「只写名字 tag」的假附件回归。
 const plusSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
+const connectorIconRunEnv = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.ts'), 'utf8');
+assert.ok(/fieldString\(item, 'iconUrl'\)/.test(connectorIconRunEnv)
+	&& /rawIconUrl\.indexOf\('img\/'\) === 0 \? '\/static\/' \+ rawIconUrl : rawIconUrl/.test(connectorIconRunEnv)
+	&& /iconUrl: iconUrl/.test(connectorIconRunEnv),
+	'installed connector mapping must preserve iconUrl and map bundled img/ paths to /static/');
+assert.ok(/<rice-image v-if="item\.iconUrl\.length > 0"[\s\S]*?mode="aspectFit"[\s\S]*?:show-error="true"[\s\S]*?error-icon="app"/.test(plusSheet)
+	&& /<rice-icon v-else-if="riceIconName\(item\.icon\) !== ''"/.test(plusSheet)
+	&& /link:\s*'app'/.test(plusSheet),
+	'plus sheet must render real connector images with a valid generic icon fallback when image is missing or unavailable');
 assert.ok(!/ATTACHMENTS/.test(plusSheet) && !/home\.plus\.photo/.test(plusSheet),
 	'the plus sheet must not keep the fake attachment cards (name-only tags with no upload path)');
 assert.ok(/emit\('attach', 'camera'\)/.test(plusSheet) && /emit\('attach', 'album'\)/.test(plusSheet) && /emit\('attach', 'file'\)/.test(plusSheet),
@@ -1854,7 +1953,7 @@ assert.ok(/<app-run-sheet ref="runSheetRef"/.test(homeSrc) && /activeSheet\.valu
 // 14-b2) ＋号权限入口（与电脑控制同款两级交互）：一级页一行「权限」入口（右侧当前值 + ›），
 //        showPermission=false（定时任务面板）整行隐藏；点进 perm 二级页（单选档位 + 当前项对勾）。
 const plusMainView = plusSheet.slice(plusSheet.indexOf(`view === 'main'`), plusSheet.indexOf(`view === 'computer'`));
-assert.ok(/<view v-if="showPermission" class="app-plus__opt">/.test(plusMainView),
+assert.ok(/<view v-if="showPermission" class="app-plus__opt"[^>]*>/.test(plusMainView),
 	'the + sheet must expose the permission entry row, gated by showPermission');
 assert.ok(/@click="openView\('perm'\)"/.test(plusMainView) && /permissionSummary/.test(plusMainView)
 	&& /home\.run\.permission/.test(plusMainView) && /permissionRowDesc/.test(plusMainView),
@@ -2454,6 +2553,28 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
     assert.ok(!/page < 40/.test(replayFnSrc), 'the 40-page hard cap must not regress (silent truncation was the bug)');
     assert.ok(/Promise<boolean>/.test(replayFnSrc), 'replayFrom must report success/failure to its callers');
     assert.ok(/pageMax <= cursorSeq/.test(replayFnSrc), 'a zero-progress guard must replace the page cap');
+    // 【2026-12-22 回前台补帧合帧】After 端点是「逐 token 原始 delta」，切后台两小时回前台实测
+    // 88,336 帧 / 19 页（真实会话 work-mwpzflnn 最后 2 小时）逐帧 consumeFrame：block.body += delta
+    // 的 O(L) 整段复制 + previewOf 找换行 → 后台越久越卡、杀进程重进（rounds=1 合帧）又好了。
+    // 必须在补帧页内按内核 Rounds 同一判据（同 kind + 同 owner）合帧后再消费。
+    assert.ok(/r\.members > 1/.test(replayFnSrc) && /head\['text'\] = r\.parts\.join\(''\)/.test(replayFnSrc)
+        && /fieldString\(a, 'invocationId'\)/.test(replayFnSrc),
+        'replayFrom must coalesce consecutive same-owner text/reason deltas (kernel DeltaRun::flush 同判据) before consumeFrame');
+    /* 【codereview P1 · 2026-12-23】合帧的组文本必须是「string[] 分片 + 一次 join('')」，
+       不能是 `runText += delta` 累加：UTS→Kotlin 的 String 不可变，`+=` 与上一版要消灭的
+       `block.body += delta` 是同一笔 O(L²) 整段复制（8.8 万帧 / 51.9 万字符 ≈ 230 亿字符拷贝）。
+       Node/V8 的 rope 把这一项掩盖成 45ms，真机照旧卡——所以这条锁必须钉在「不是 +=」上。 */
+    assert.ok(!/\+=\s*fieldString\(frame, 'text'\)/.test(replayFnSrc) && /run\.parts\.push\(/.test(replayFnSrc),
+        'the coalescing run text must accumulate into string[] parts and join once (a += loop over 88k deltas is the same O(L^2) copy the fix exists to remove)');
+    // 组状态是普通对象、逐字段比对（不拼 owner 串、不改写闭包捕获的 let）
+    assert.ok(/type DeltaRunState = \{/.test(SRC) && /const sameDeltaOwner = \(r: DeltaRunState/.test(replayFnSrc)
+        && /const flushDeltaRun = \(r: DeltaRunState\)/.test(replayFnSrc),
+        'the coalescing run state must live in a plain object passed as a parameter (DeltaRunState) and compare owner fields one by one');
+    // previewOf 限窗不得「无换行即收工」：那一窗没可见内容还要往前/往后一窗找，否则预览会被丢空
+    const previewFnSrc = extractBlock('function previewOf(');
+    assert.ok(!/if \(nl < 0\) break/.test(previewFnSrc) && /if \(floor === 0\) break/.test(previewFnSrc)
+        && /if \(cap >= text\.length\) break/.test(previewFnSrc),
+        'previewOf must walk to the next window when a 4096-char window holds no newline and no visible line (a blank window must not blank the preview)');
     const rebuildFn = extractBlock('async function rebuildHistory(');
     assert.ok(/Promise<HistoryResult>/.test(rebuildFn), 'rebuildHistory must report full/partial replay state');
     assert.ok(/return \{ ok: ok, degraded: !ok \} as HistoryResult/.test(rebuildFn),
@@ -2527,6 +2648,8 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
                 calls++;
                 requests.push(query);
                 if (failAt > 0 && calls === failAt) return { code: 502 };
+                // 【codereview 2026-12-23】整页原样给出（合帧分组用例自带帧序列），一页收口
+                if (o.rawEvents) return { code: 200, data: { events: o.rawEvents, hasMore: false, running: false, runId: 'r1', latestSeq: 0 } };
                 const after = Number(/afterSeq=(-?\d+)/.exec(query)[1]);
                 const limit = Number(/limit=(\d+)/.exec(query)[1]);
                 const events = [];
@@ -2540,9 +2663,10 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             },
             kernelOk: (b) => String(b.code) === '200',
             rootOf: () => '',
-            consumeFrame: (_id, f) => { consumed.push(f.eventSeq); if (f.eventSeq > cursor.lastSeq) cursor.lastSeq = f.eventSeq; },
+            // 【2026-12-22】消费账本改记「帧对象」：合帧后要按 text 字符总量对账（不再按帧数）
+            consumeFrame: (_id, f) => { consumed.push(f); if (f.eventSeq > cursor.lastSeq) cursor.lastSeq = f.eventSeq; },
             // 【2026-11-26】replayFrom 的帧循环改走逐帧隔离包装：env 必须注入它
-            safeConsumeFrame: (id, f) => { consumed.push(f.eventSeq); if (f.eventSeq > cursor.lastSeq) cursor.lastSeq = f.eventSeq; },
+            safeConsumeFrame: (id, f) => { consumed.push(f); if (f.eventSeq > cursor.lastSeq) cursor.lastSeq = f.eventSeq; },
             cursorOf: () => cursor,
             fieldString: (obj, k) => (obj && typeof obj[k] === 'string') ? obj[k] : '',
             replayBuffers: buffers,
@@ -2570,7 +2694,12 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         const e = mkEnv(50000);
         const ok = await e.fn('s', -1);
         assert.equal(ok, true, 'a 100+-page stream must complete');
-        assert.equal(e.consumed.length, 50001, 'every frame (seq 0..50000) of a long running-task stream must be consumed (old cap stopped at 20000)');
+        // 【2026-12-22 补帧合帧】每页 5000 个同 owner 的 text delta 合成 1 帧（50001 帧 / 5000
+        // = 11 页 → 11 次 consumeFrame）；断言口径从「帧数」改成「字符总量 + 游标」——合帧不得
+        // 吞字/重字，游标仍必须推到真尾（合帧帧 eventSeq = 组内最大 seq）。
+        assert.equal(e.consumed.length, 11, '50001 same-owner deltas must coalesce to one frame per page (11 pages), not 50001 consumes');
+        assert.equal(e.consumed.reduce((n, f) => n + String(f.text || '').length, 0), 50001,
+            'coalescing must preserve every delta character (no lost / duplicated text)');
         assert.equal(e.cursor.lastSeq, 50000, 'the cursor must reach the true tail');
         assert.ok(!e.buffers.has('s'), 'the live buffer must be released on completion');
     }
@@ -2585,7 +2714,9 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         assert.ok(!e.buffers.has('s'), 'the buffer must be released even on failure');
         const ok2 = await e.fn('s', e.cursor.lastSeq);
         assert.equal(ok2, true, 'the retry must resume from the cursor and complete');
-        assert.equal(e.consumed.length, total + 1, 'resume must not lose or duplicate frames (seq 0..total)');
+        assert.equal(e.cursor.lastSeq, total, 'the retry must run the cursor to the true tail');
+        assert.equal(e.consumed.reduce((n, f) => n + String(f.text || '').length, 0), total + 1,
+            'resume must not lose or duplicate deltas (seq 0..total)：合帧后按字符总量对账');
     }
     // c) 零进展病态流（hasMore=true 但整页无有效 seq）：护栏必须退出而不是死循环
     {
@@ -2615,6 +2746,30 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         // 首页 afterSeq=-1 时 pageMax(0)>-1 会再拉一页；第二页 0<=0 零进展即退出
         assert.equal(calls, 2, 'the guard must stop at the first non-advancing page (no infinite loop)');
         assert.ok(!buffers.has('s'), 'the buffer must be released on the guard exit');
+    }
+    // c-2) 合帧的分组口径（codereview 2026-12-23 · 行为级）：同 owner 连续 delta 合 1 帧
+    //      （text 按序拼接 + eventSeq 取组内最大），owner 一变（子代理/不同 kind/不同 phase）
+    //      或遇到非 delta 帧就另起一帧；总字符数与帧序不得变。
+    {
+        const raw = [
+            { type: 'text', eventSeq: 1, runId: 'r1', text: 'a' },
+            { type: 'text', eventSeq: 2, runId: 'r1', text: 'b' },
+            { type: 'text', eventSeq: 3, runId: 'r1', args: { agentName: 'A', invocationId: 'i1' }, text: 'c' },
+            { type: 'text', eventSeq: 4, runId: 'r1', args: { agentName: 'A', invocationId: 'i1' }, text: 'd' },
+            { type: 'reason', eventSeq: 5, runId: 'r1', phase: 'think', text: 'e' },
+            { type: 'reason', eventSeq: 6, runId: 'r1', phase: 'think', text: 'f' },
+            { type: 'action_start', eventSeq: 7, runId: 'r1', toolName: 'bash', args: { command: 'ls' } },
+            { type: 'text', eventSeq: 8, runId: 'r1', text: 'g' },
+            // 不同 run：即使 kind/args 一样也必须另起一帧（不能把上一轮的正文并进来）
+            { type: 'text', eventSeq: 9, runId: 'r2', text: 'h' }
+        ];
+        const e = mkEnv(0, { rawEvents: raw });
+        const ok = await e.fn('s', 0);
+        assert.equal(ok, true, 'the grouping page must complete');
+        const got = e.consumed.map((f) => f.type + ':' + f.eventSeq + ':' + String(f.text || '')).join(' | ');
+        assert.equal(got, 'text:2:ab | text:4:cd | reason:6:ef | action_start:7: | text:8:g | text:9:h',
+            'same-owner deltas coalesce (head text joined + max eventSeq), a different owner/kind or a non-delta frame starts a new frame');
+        assert.equal(e.cursor.lastSeq, 9, 'the cursor must land on the last consumed seq');
     }
     // d) 退避重试节奏：1s×2 封顶 30s、单飞、终态撤单（真实源码 scheduleResumeRetry）
     {
@@ -4816,13 +4971,22 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.equal((home34.match(/@blank-scroll="onCollapse"/g) || []).length, 2, 'home: both wide and narrow composers must handle blank-scroll');
         assert.ok(/@blank-scroll="expanded = false"/.test(chat34), 'app-chat composer must handle blank-scroll');
         const listTouch = chat34.slice(chat34.indexOf('function onListTouchStart('), chat34.indexOf('function onListTouchEnd('));
-        /* 【codereview P0 · 2026-12-21】收起必须【放过 ask 卡输入框聚焦期间】：
+        const listTouchEnd = chat34.slice(chat34.indexOf('function onListTouchEnd('), chat34.indexOf('function onListTouchEnd(') + 1400);
+        /* 【codereview P0 · 2026-12-21 / P1 · 2026-12-23】收起必须【放过 ask 卡输入框聚焦期间】：
            点卡片输入框本身就是「手指落在消息列表上」，无条件收起会把 composer 的 textarea
            摘掉 → 系统键盘收起，卡内输入框随即又聚焦把键盘拉起来 = 「输入法一闪」。
-           用户此刻意图是「在卡片里打字」而非「点空白收起」，卡片聚焦期间不得收。 */
-        assert.ok(/if \(expanded\.value && !cardInputFocused\) expanded\.value = false/.test(listTouch)
-            && !/if \(expanded\.value\) expanded\.value = false/.test(listTouch),
-            'touching the message list must collapse the expanded composer so the list scrolls on the first swipe — except while an ask-card input holds focus (that drop-and-reopen of the keyboard is the IME flash)');
+           用户此刻意图是「在卡片里打字」而非「点空白收起」，卡片聚焦期间不得收。
+           而且判定【只能在松手之后】做：focus 在 ACTION_UP（touchend 前后）才落地，
+           touchstart 里无论怎么判都是错的那一边（收起只能延到 touchend + 一个完整点击的时长）。 */
+        assert.ok(!/expanded\.value = false/.test(listTouch),
+            'touching the message list must not collapse the composer at touchstart: the tap that focuses a card input lands here too, and focus only arrives on touchend (that drop-and-reopen of the keyboard is the IME flash)');
+        assert.ok(/if \(!expanded\.value \|\| cardInputFocused\) return/.test(listTouchEnd)
+            && /if \(cardInputFocused \|\| listTouching\.value\) return[\s\S]{0,80}expanded\.value = false/.test(listTouchEnd),
+            'touching the message list must collapse the expanded composer on release (so the list scrolls on the first swipe) — except while an ask-card input holds focus');
+        const endDelay = /composerCollapseTimer = setTimeout\([\s\S]{0,300}?\}, (\d+)\)/.exec(listTouchEnd);
+        assert.ok(endDelay != null && Number(endDelay[1]) >= 150,
+            'the composer collapse must be deferred past a whole tap (touchstart→touchend 60~150ms) so a tap on a card input does not drop the keyboard first, got '
+            + (endDelay != null ? endDelay[1] : 'none'));
         // 锁 4：收起态发送键与加号互斥（canSend 口径：有文字或仅附件都可一步即发；仅附件时不得退回加号）
         assert.ok(/v-if="!expanded && !processing && !canSend" v-show="!holding" class="app-composer__circ app-composer__circ--plus" @click\.stop="emit\('open-plus'\)"/.test(comp34),
             'collapsed plus button must hide when there is content to send (its slot becomes the send button)');
@@ -6617,7 +6781,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             '首页与对话页都必须挂 show-computer=true（否则手机上根本看不到电脑控制入口）');
         assert.ok(/:show-computer="false"/.test(sched),
             '定时任务面板必须 show-computer=false：内核 loop/add 没有电脑控制入参，不给点了没反应的假入口');
-        assert.ok(/<view v-if="showComputer" class="app-plus__opt">/.test(plusSheet),
+        assert.ok(/<view v-if="showComputer" class="app-plus__opt"[^>]*>/.test(plusSheet),
             '入口行必须由 showComputer 控制');
 
         /* ② 打开必须过风险确认：勾选 + 有会话 + 在线 + 内核支持，四者缺一不可，且模板上必须真的禁用。 */
@@ -6879,6 +7043,307 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'sinkChangesBlocks 必须先扫「有没有变更卡」，没有直接返回（不得每帧 new 两个数组全量 push）');
 
         console.log('PASS  think-level-parity + second-screen-hotpath(mobile): THINK_LABEL_KEYS 覆盖内核全码（none/on 补齐后不再裸露协议码），12 语种档位名/描述与桌面端 history.thinking.* 逐条同值；第二屏热路径四条不变量（盖子清道夫单趟 / 预览逐行扫描 / retry 清道夫与变更卡下沉先扫后重建）钉死，杜绝 O(块数²) 与每帧全量重建');
+    }
+
+    // ===== 定时任务「编辑 / 启用·停用」（2026-12-20 用户报障：移动端只能新建，不能编辑、不能启用）=====
+    {
+        const root = path.join(__dirname, '..', '..');
+        const kernelTask = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'loop_task.rs'), 'utf8');
+        const kernelLoopApi = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'loop_api.rs'), 'utf8');
+        const kernelMod = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        const deviceLink = fs.readFileSync(path.join(root, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+        const adminGo = fs.readFileSync(path.join(root, 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
+        const sched = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+        const discover = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
+        const sheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-loop-task-sheet', 'app-loop-task-sheet.uvue'), 'utf8');
+
+        /* ① 中转白名单：loop/update 必须在设备侧与后台**同时**放行（缺任一端 = 403 拦在那一端）。
+              旧口径刻意不放行 loop/update（「编辑留给桌面端」），正是本缺陷的一环。 */
+        assert.ok(/ALLOWED_PATHS[\s\S]*?"\/web\/chat\/loop\/update"/.test(deviceLink),
+            'device_link ALLOWED_PATHS 必须放行 /web/chat/loop/update');
+        assert.ok(/gworkPathWhitelist[\s\S]*?"\/web\/chat\/loop\/update"/.test(adminGo),
+            'admin gworkPathWhitelist 必须同步放行 /web/chat/loop/update');
+
+        /* ② 内核：路由在 + LoopUpdateForm 收 startAt/expireAt（此前 update 侧根本没有这两个字段，
+              编辑「有效期」= 保存成功但 patch 被静默丢弃），update 的 patch 也必须真的落到任务上。 */
+        assert.ok(/\/web\/chat\/loop\/update",\s*post\(loop_api::update\)/.test(kernelMod),
+            'kernel must expose POST /web/chat/loop/update');
+        assert.ok(/rename = "startAt"[\s\S]{0,200}pub start_at: Option<String>/.test(kernelLoopApi)
+            && /rename = "expireAt"[\s\S]{0,200}pub expire_at: Option<String>/.test(kernelLoopApi),
+            'LoopUpdateForm 必须收 startAt / expireAt（optional patch：缺字段=不改，空串=清除/恢复默认）');
+        assert.ok(/parse_from_rfc3339\(&raw\)/.test(kernelLoopApi),
+            'loop_api::update 的 startAt / expireAt 非空值必须走 RFC3339 校验（非法 400，不静默丢弃）');
+        assert.ok(/patch\.get\("startAt"\)/.test(kernelTask) && /patch\.get\("expireAt"\)/.test(kernelTask),
+            'loop_task::update 的 patch 必须落 startAt / expireAt（否则表单改了任务仍按旧窗口跑）');
+
+        /* ③ 移动端数据层：LoopTaskRow 要能回填任务级设置，且 mcpServers 必须区分 null（未设置/全开）
+              与 []（一个都不给）—— 用 [] 偷换 null 会悄悄收窄老任务的能力。 */
+        assert.ok(/export async function updateLoopTask\(taskId: string, task: NewLoopTask\)/.test(discover)
+            && /'\/web\/chat\/loop\/update'/.test(discover),
+            'gwork-discover 必须导出 updateLoopTask 并 POST /web/chat/loop/update');
+        const updateFn = discover.slice(discover.indexOf('export async function updateLoopTask'));
+        for (const field of ['taskId=', 'prompt=', 'name=', 'intervalMinutes=', 'startAt=', 'expireAt=',
+            'modelName=', 'thinkingDepth=', 'contextLength=', 'mcpServers=', 'maxIterations=']) {
+            assert.ok(updateFn.includes(field), 'updateLoopTask 必须显式提交 ' + field + '（内核是 optional patch，缺字段=不改）');
+        }
+        assert.ok(/mcpServers: string\[\] \| null/.test(discover) && /function strListOf\(/.test(discover),
+            'LoopTaskRow.mcpServers 必须是 string[] | null（缺失/null → null，不能回落成 []）');
+
+        /* ④ 页面：菜单必须有「编辑」与「启用/停用」两项（旧菜单只有 立即执行/运行记录/删除），
+              启停走早已放行却从未被调用的 toggleLoopTask；编辑与新建共用一张表单，靠 editingId 分流到 update。 */
+        assert.ok(/value: 'edit'/.test(sched) && /value: 'toggle'/.test(sched),
+            '定时任务卡片 ⋯ 菜单必须新增「编辑」与「启用/停用」两项');
+        assert.ok(/toggleLoopTask\(task\.id\)/.test(sched), '菜单「启用/停用」必须调用 toggleLoopTask（loop/toggle）');
+        assert.ok(/paused \? 'scheduled\.menuEnable' : 'scheduled\.menuDisable'/.test(sched),
+            '启用/停用文案必须按任务当前 enabled 态切换，不能写死');
+        assert.ok(/tasks\.value\[i\]\.enabled = enabled[\s\S]{0,400}tasks\.value = tasks\.value\.slice\(\)/.test(sched),
+            '启停后的就地更新必须紧跟一次整数组赋值（uvue 列表重渲染由顶层 ref 赋值驱动，深层属性改动不保证触发，改了也不刷新）');
+        assert.ok(/function onOpenEdit\(task: LoopTaskRow\)/.test(sched)
+            && /updateLoopTask\(target, task\)/.test(sched),
+            '编辑必须走 onOpenEdit 回填 + updateLoopTask 提交');
+        assert.ok(/editMcpAll\.value\) task\.mcpServers = null/.test(sched),
+            '编辑态未被改动过的连接器「未设置（放行全部）」必须原样回传 null，不得被面板空集收窄');
+        assert.ok(/rfc3339ToLocalDate\(task\.startAt\)/.test(sched) && /rfc3339ToLocalDate\(task\.expireAt\)/.test(sched),
+            '有效期必须按本地时区回填（UTC 的 Z 时刻直接 slice(0,10) 在东八区会差一天）');
+
+        /* ⑤ 弹层：同一张表单支持编辑态（标题/按钮文案 + 初值回填），不是另起一张只读页。 */
+        assert.ok(/editing: boolean/.test(sheetSrc) && /props\.editing \? 'scheduled\.editTitle'/.test(sheetSrc),
+            'app-loop-task-sheet 必须支持 editing 态（标题切「编辑定时任务」）');
+        assert.ok(/initial-name/.test(sched) && /initial-prompt/.test(sched) && /initial-cron/.test(sched),
+            '页面必须把待编辑任务的原值传给弹层（initial-* 属性）');
+
+        /* ⑤-b 回填必须「原排期表达不了就原样回写」，且**空 cron 也算一种原排期**。
+              【codereview 2026-12-20 · P1】纯间隔任务（内核 `cron: None`，按 intervalMinutes 跑；
+              桌面端老任务 / API 建的任务是这一形态，`next_delay` 明确有该回落分支）在旧实现里
+              落到表单默认的 mode=cycle + time=nowLocalHm：用户只改了个任务名，触发方式就被从
+              「每 5 分钟」悄悄改成「每天一次」，界面上还看不出任何异常。
+              修法：rawCronHeld 标记「原排期表达不了」（rawCron 允许为空串），空 cron 回填成
+              「间隔 N 分钟」并持有原排期；提交侧对「回写的空 cron」要放行 timeRequired 校验。 */
+        assert.ok(/const rawCronHeld: Ref<boolean>/.test(sheetSrc) && /function holdRawSchedule\(/.test(sheetSrc),
+            '弹层必须有 rawCronHeld + holdRawSchedule：原排期（含空 cron）要能原样回写');
+        assert.ok(/if \(rawCronHeld\.value && scheduleUntouched\)/.test(sheetSrc),
+            '提交必须按 rawCronHeld（而不是 rawCron 非空）决定回写原排期 —— 空 cron 也是一种原排期');
+        assert.ok(/mode\.value = 'interval'\s*\n\s*intervalText\.value = props\.initialIntervalMinutes/.test(sheetSrc),
+            '空 cron 的纯间隔任务必须回填成「间隔 N 分钟」控件，绝不能落到默认的每天 HH:MM');
+        assert.ok(/if \(cron\.length === 0 && !cronHeld\)/.test(sheetSrc),
+            'cron 为空的校验必须放行「原样回写的纯间隔任务」（否则一编辑就报「请选择时间」）');
+        assert.ok(/let intervalMinutes: number = props\.editing && props\.initialIntervalMinutes > 0 \? props\.initialIntervalMinutes : 60/.test(sheetSrc),
+            '任务级间隔分钟在周期/单次模式下要沿用原值（且只在编辑态），不能被表单默认 60 顺手覆盖，也不能让新建串到上一次编辑的残值');
+        assert.ok(!/if \(rawCron\.value\.length > 0 && scheduleUntouched\)/.test(sheetSrc),
+            '旧判据（rawCron 非空才算持有原排期）是纯间隔任务被改写的根因，不得复活');
+
+        /* ⑥ 12 语种词条齐全（缺一个就是卡片菜单上一条 key 裸奔）。 */
+        const localeDir = path.join(__dirname, '..', 'locale');
+        const needed = ['scheduled.menuEdit', 'scheduled.menuEnable', 'scheduled.menuDisable',
+            'scheduled.editTitle', 'scheduled.saving', 'scheduled.saveBtn'];
+        for (const f of fs.readdirSync(localeDir).filter((n) => n.endsWith('.json'))) {
+            const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
+            for (const k of needed) {
+                assert.ok(typeof pack[k] === 'string' && pack[k].length > 0,
+                    f + ' 缺少编辑/启停词条 ' + k);
+            }
+        }
+
+        console.log('PASS  loop-edit(mobile+kernel+relay): 卡片 ⋯ 菜单补齐「编辑 / 启用·停用」（启停走早已放行却从没被调用的 loop/toggle，文案按 enabled 态切换）；编辑与新建共用一张 app-loop-task-sheet（回填任务级模型/思考/上下文/技能前缀/有效期，有效期按本地时区还原），提交走新封装的 loop/update 并按 optional-patch 语义全字段显式回传（mcpServers 的 null=未设置不得被空集收窄、maxIterations 不清零）；内核 LoopUpdateForm/update 补 startAt+expireAt 且 RFC3339 校验（非法 400），device_link 与 admin 两处白名单同步放行；12 语种 6 词条');
+    }
+
+    /* ── 48. 2026-12-23 用户报障「暗色下这种弹层一点击底色就是灰白的」──
+     *     真因：rice-cell 自带 hover-class="rice-cell--hover"，按下把整行刷成 rice-ui 自己的
+     *     --rice-hover-color（亮色表 #f2f3f5，与自有色板不同源）→ 暗色卡片里闪一块灰白，
+     *     行内近白文字（--color-text #e4e4e7）压上去几乎看不见（真机像素实测 250,244,248）。
+     *     处置：① 所有 rice-cell 一律 :clickable="false" 关掉自带 hover，按下反馈改由外层行容器
+     *     自己画（hover-class 取 --color-bg-hover：亮 #f2f2f3 / 暗 #1e1e20）；
+     *     ② theme.scss 把 rice-ui 的 hover 变量也桥回自有色板（长按菜单 rice-action-sheet 同病）。 */
+    {
+        // ① 全仓（components + pages）每一处 <rice-cell> 开标签都必须带 :clickable="false"
+        const uvueFiles48 = [];
+        const walk48 = (d) => {
+            for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                const p = path.join(d, e.name);
+                if (e.isDirectory()) walk48(p);
+                else if (e.name.endsWith('.uvue')) uvueFiles48.push(p);
+            }
+        };
+        for (const dir of ['components', 'pages']) walk48(path.join(__dirname, '..', dir));
+        let riceCellTags48 = 0;
+        for (const f of uvueFiles48) {
+            const src = fs.readFileSync(f, 'utf8');
+            const re = /<rice-cell[\s\S]*?>/g;
+            let m;
+            while ((m = re.exec(src)) !== null) {
+                riceCellTags48++;
+                assert.ok(/:clickable="false"/.test(m[0]),
+                    path.relative(path.join(__dirname, '..'), f) + ' 的 <rice-cell> 必须 :clickable="false"'
+                    + '（否则按下会用 rice-ui 的亮色 --rice-hover-color 刷出灰白块）: ' + m[0].slice(0, 90));
+            }
+        }
+        assert.ok(riceCellTags48 >= 14,
+            'rice-cell 调用点数量异常（应至少 14 处，实际 ' + riceCellTags48 + '）');
+
+        // ② theme.scss 必须把 rice-ui 的两个 hover 变量桥到自有色板
+        const themeSrc48 = fs.readFileSync(path.join(__dirname, '..', 'styles', 'theme.scss'), 'utf8');
+        assert.ok(/--rice-hover-color:\s*var\(--color-bg-hover\);/.test(themeSrc48),
+            'theme.scss 必须把 --rice-hover-color 桥到 var(--color-bg-hover)（rice-ui 自带亮色 #f2f3f5 与自有色板不同源）');
+        assert.ok(/--rice-action-sheet-hover-background:\s*var\(--color-bg-hover\);/.test(themeSrc48),
+            'theme.scss 必须把 --rice-action-sheet-hover-background 一并桥到 var(--color-bg-hover)');
+
+        /* ②-b 【codereview 2026-12-23】桥接选择器必须是【后代】形式。
+              rice-ui 的 .rice-theme-* 挂在组件根节点（libs/use/useNamespace 的 theme() 只返回它），
+              页面根 / <theme-root> 只挂 themeClass（.theme-*）—— 同元素双类复合
+              `.theme-dark.rice-theme-dark` 没有任何元素能同时满足 → 桥接等于没写（上一版就是栽在这，
+              verify 只查变量文本，一直是假绿）。 */
+        const themeCode48 = themeSrc48.replace(/\/\*[\s\S]*?\*\//g, '');   // 注释里会解释旧写法，断言只看真规则
+        assert.ok(/\.theme-dark \.rice-theme-dark/.test(themeCode48) && /\.theme-light \.rice-theme-light/.test(themeCode48)
+            && /\.theme-dark \.rice-theme-light/.test(themeCode48) && /\.theme-light \.rice-theme-dark/.test(themeCode48),
+            'rice 变量桥接必须用后代选择器（.theme-dark .rice-theme-*）：rice-theme-* 在 rice 组件根节点上，'
+            + '与页面根的 theme-* 不在同一个元素，同元素复合写法永远匹配不到（桥接=死代码）');
+        assert.ok(!/\.theme-(?:light|dark)\.rice-theme-(?:light|dark)/.test(themeCode48),
+            '不得再写同元素双类复合（.theme-dark.rice-theme-dark）：没有元素同时带这两个类，永远不命中');
+
+        // ③ app-plus-sheet 行容器的按下态：hover-class 接上 + 四个 --press 类取 --color-bg-hover + 排在本体之后
+        const plus48 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
+        assert.ok(/hover-class="app-plus__opt--press"/.test(plus48)
+            && /:hover-class="permBusy \? 'none' : 'app-plus__opt--press'"/.test(plus48)
+            && /hover-class="app-plus__tile--press"/.test(plus48)
+            && /hover-class="app-plus__skill--press"/.test(plus48)
+            && /hover-class="app-plus__conn--press"/.test(plus48),
+            'app-plus-sheet 的行容器（入口卡 / 权限档位 / 附件磁贴 / 技能行 / 连接器行）必须自带按下态 hover-class'
+            + '（rice-cell 的 hover 已关，不补就完全没按下反馈）');
+        for (const pressClass of ['&__opt--press', '&__tile--press', '&__skill--press', '&__conn--press']) {
+            const at48 = plus48.indexOf(pressClass + ' {');
+            assert.ok(at48 > 0, 'app-plus-sheet 缺少按下态样式 ' + pressClass);
+            const body48 = plus48.slice(at48, at48 + 120);
+            assert.ok(/background-color:\s*var\(--color-bg-hover\);/.test(body48),
+                pressClass + ' 必须取自有 token var(--color-bg-hover)（沿用 rice-ui 亮色会把灰白块换个地方搬回来）');
+        }
+        // 同权重（0,1,0）后写者胜：按下态类必须排在本体之后，否则按下色被本体盖掉
+        assert.ok(plus48.indexOf('&__opt--press {') > plus48.indexOf('&__opt {')
+            && plus48.indexOf('&__skill--press {') > plus48.indexOf('&__skill {')
+            && plus48.indexOf('&__conn--press {') > plus48.indexOf('&__conn {')
+            && plus48.indexOf('&__tile--press {') > plus48.indexOf('&__tile {'),
+            '四个 --press 类都必须排在本体之后（同权重后写者胜，挪到前面按下态就失效）');
+
+        /* ③-b hover-stay-time：view 默认 400ms（docs: view 的 hover-stay-time 默认值），
+              rice-cell 自带的是 100ms。不带就松手后高亮还挂 0.4 秒 —— 技能/连接器这种点完
+              不关弹层的行看起来像「卡住了」。iOS/鸿蒙暂不支持透传该属性（保持默认，仅观感）。 */
+        const pressTags48 = plus48.match(/<view[^>]*hover-class="app-plus__[a-z]+--press"[^>]*>/g) || [];
+        assert.ok(pressTags48.length >= 9,
+            'app-plus-sheet 按下态容器数量异常（应至少 9 个，实际 ' + pressTags48.length + '）');
+        for (const tag of pressTags48) {
+            assert.ok(/:hover-stay-time="100"/.test(tag),
+                '每个按下态容器都要 :hover-stay-time="100"（view 默认 400ms，松手后高亮会挂 0.4 秒）: ' + tag.slice(0, 100));
+        }
+        assert.ok(/:hover-class="permBusy \? 'none' : 'app-plus__opt--press'" :hover-stay-time="100"/.test(plus48),
+            '权限档位行（动态 hover-class）同样要 :hover-stay-time="100"');
+
+        /* ③-c 【codereview 2026-12-23】主色桥接这次真的会命中 → rice-button type=primary 的底色变成
+              近白（暗色 --color-primary #e4e4e7），而它的默认文字走 --rice-text-color-white
+              （暗色 #f5f5f5）= 浅底浅字。调用点必须自带 text-color="var(--color-text-inverse)"。 */
+        const primaryBtns48 = plus48.match(/<rice-button type="primary"[\s\S]*?>/g) || [];
+        assert.ok(primaryBtns48.length >= 2, 'app-plus-sheet 应有 2 个 rice-button type=primary（关闭电脑控制 / 完成）');
+        for (const tag of primaryBtns48) {
+            assert.ok(/text-color="var\(--color-text-inverse\)"/.test(tag),
+                'rice-button type=primary 必须自带 text-color="var(--color-text-inverse)"（主色桥接生效后暗色是浅底，默认白字不可读）: '
+                + tag.slice(0, 120));
+        }
+
+        console.log('PASS  sheet-press-feedback(mobile): rice-cell 全仓 14 处一律 :clickable="false"（关掉 rice-ui 自带 hover-class，它按自带亮色 --rice-hover-color 把整行刷成灰白）；按下反馈改由 app-plus-sheet 外层行容器 hover-class 自绘（--color-bg-hover，亮 #f2f2f3 / 暗 #1e1e20，hover-stay-time=100 对齐 rice-cell），theme.scss 的 rice 变量桥接改用后代选择器（旧同元素复合 .theme-dark.rice-theme-dark 永不命中=死代码）并把 --rice-hover-color / --rice-action-sheet-hover-background 桥回自有色板，rice-button primary 补 text-color=text-inverse 防浅底浅字');
+    }
+
+    /* ===== 56) 【2026-12-23 用户报障「切到新建对话页后点输入框，整页卡死 / 选不了模型」】=====
+      真因（本轮实锤）：app-sheet 把 visible 直传 rice-popup，而 rice-popup 的 usePopup 在
+      「关闭动画期内重开」时会丢弹层 —— close() 靠 300ms 定时器才落 realShow=false，期间
+      show 翻回 true 时 open() 因 realShow 仍为 true 提前返回（open 第 52 行守卫）；随后定时器
+      把 realShow 打成 false → 弹层实体卸载，而宿主的 activeSheet 已是 'model'（props.visible
+      恒 true）→ watch 不再触发 → 再点模型 chip 永远没有反应。
+      修复：app-sheet 改经既有的 useDelayedPopup 错开动画周期（与 app-input-dialog /
+      app-slider-captcha 同一口径），visible 不再直连 rice-popup。 */
+    {
+        const sheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-sheet', 'app-sheet.uvue'), 'utf8');
+        const popupTag = (sheetSrc.match(/<rice-popup\b[\s\S]*?>/) || [''])[0];
+        assert.ok(/:show="popupShow"/.test(popupTag),
+            'app-sheet 的 rice-popup 必须用 useDelayedPopup 的 popupShow 作 show（直传 visible 会撞关闭动画期内重开的竞态：弹层实体卸载而 visible 恒 true，模型/加号/运行弹层永久打不开）');
+        assert.ok(!/:show="visible"/.test(popupTag), 'app-sheet 不得再把 visible 直传 rice-popup');
+        assert.ok(/import \{ useDelayedPopup \} from '@\/hooks\/useDelayedPopup'/.test(sheetSrc),
+            'app-sheet 必须经 useDelayedPopup 错开 rice-popup 的关闭动画周期');
+        assert.ok(/useDelayedPopup\(\(\): boolean => props\.visible, 300\)/.test(sheetSrc),
+            '延迟窗口必须取 rice-popup 的 duration=300ms（少一帧仍会撞上 close 定时器）');
+        const hookSrc = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useDelayedPopup.ts'), 'utf8');
+        assert.ok(/const totalWait: number = closeAt === 0 \? 0 : Math\.max\(0, animMs \+ CLOSE_TIMER_SAFETY_MS - \(Date\.now\(\) - closeAt\)\)/.test(hookSrc),
+            'useDelayedPopup 必须保留首次打开即时生效，并在真实关闭后等待剩余动画时长 + 50ms 余量，避免 closeTimer/openTimer 同时到期仍撞竞态');
+        assert.ok(/if \(popupShow\.value\) closeAt = Date\.now\(\)/.test(hookSrc),
+            'visible=false 的初始态/迟到拉起取消不得伪造新关闭时刻，否则首次打开会被误延迟或动画窗口被缩短');
+
+        // 行为级运行真实 hook：初次打开即时生效；动画期内重开等到 300ms+50ms；
+        // 等待期间再次关闭会取消迟到拉起，之后重开按原关闭时刻剩余时间计算。
+        const hookTs = require('typescript');
+        const hookVmSrc = hookTs.transpileModule(hookSrc
+            .replace(/^import .*$/gm, '')
+            .replace('export function useDelayedPopup', 'function useDelayedPopup')
+            + '\nthis.__hook = useDelayedPopup;', {
+                compilerOptions: { target: hookTs.ScriptTarget.ES2020, module: hookTs.ModuleKind.None }
+            }).outputText;
+        let hookNow = 0;
+        let hookVisible = false;
+        let hookWatch = null;
+        let hookTimerId = 0;
+        const hookTimers = new Map();
+        class HookDate extends Date { static now() { return hookNow; } }
+        const hookSandbox = {
+            Date: HookDate,
+            ref: (value) => ({ value }),
+            watch: (source, callback, options) => {
+                hookWatch = { source, callback };
+                if (options && options.immediate) callback(source(), undefined);
+            },
+            onUnmounted: () => {},
+            setTimeout: (callback, delay) => {
+                const id = ++hookTimerId;
+                hookTimers.set(id, { callback, due: hookNow + delay });
+                return id;
+            },
+            clearTimeout: (id) => hookTimers.delete(id)
+        };
+        vm.createContext(hookSandbox);
+        vm.runInContext(hookVmSrc, hookSandbox);
+        const delayed = hookSandbox.__hook(() => hookVisible, 300).popupShow;
+        const setHookVisible = (value) => { hookVisible = value; hookWatch.callback(value, !value); };
+        const advanceHookTime = (to) => {
+            while (true) {
+                let chosen = null;
+                for (const [id, timer] of hookTimers) {
+                    if (timer.due <= to && (chosen == null || timer.due < chosen.timer.due)) chosen = { id, timer };
+                }
+                if (chosen == null) break;
+                hookNow = chosen.timer.due;
+                hookTimers.delete(chosen.id);
+                chosen.timer.callback();
+            }
+            hookNow = to;
+        };
+        setHookVisible(true);
+        assert.equal(delayed.value, true, 'the first open must not wait for a close animation that never happened');
+        hookNow = 10;
+        setHookVisible(false);
+        hookNow = 260;
+        setHookVisible(true);
+        assert.equal(delayed.value, false, 'reopen at 250ms into close must wait for the remaining close animation plus safety margin');
+        advanceHookTime(359);
+        assert.equal(delayed.value, false, 'popup must remain hidden until the old rice-popup close timer is certainly over');
+        advanceHookTime(360);
+        assert.equal(delayed.value, true, 'popup must reopen after the 300ms close period plus 50ms safety margin');
+        hookNow = 400;
+        setHookVisible(false);
+        hookNow = 410;
+        setHookVisible(true);
+        hookNow = 420;
+        setHookVisible(false);
+        advanceHookTime(800);
+        assert.equal(delayed.value, false, 'a second close during the delayed reopen must cancel the stale open timer');
+        hookNow = 800;
+        setHookVisible(true);
+        assert.equal(delayed.value, true, 'an open after the previous animation window must be immediate');
+        console.log('PASS  sheet-reopen-race(mobile): app-sheet 不再把 visible 直传 rice-popup；hook 行为级覆盖首次立即打开、关闭动画期重开延迟（300ms+50ms）、等待中再次关闭撤销迟到拉起及动画结束后即时打开');
     }
 
     console.log('ALL MOBILE CHECKS PASSED');

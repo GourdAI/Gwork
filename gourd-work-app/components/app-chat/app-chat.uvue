@@ -495,6 +495,15 @@
 	     但依赖「调用时机」来保证声明顺序是脆的（改一次调用链就可能踩成启动期读取）；
 	     所以这里把整组状态整体上移到 listTouching 之后（所有列表手势函数之前），
 	     真正做到「先声明、后使用」，不再靠调用时序兜底。 */
+	/** 「手指落在消息列表上就收 composer」的延迟句柄。
+	 *  【2026-12-22 用户报障「问答卡还是输入不了文字」· 输入法闪现的第二来源】
+	 *  点在 ask 卡输入框上的那一下，touchstart 先到、focus 紧随其后。旧实现在 touchstart 里
+	 *  【立刻】把 expanded 置 false → composer 的 textarea 随 v-if 卸载 → 系统键盘收起 →
+	 *  紧接着卡内输入框 focus 又把键盘拉起来：一次「收起 + 弹起」的闪烁，且键盘收起那一瞬
+	 *  可能连带把刚要建立输入连接的卡内输入框也带下水（焦点在手的输入框反而打不了字）。
+	 *  现在改成【松手之后 200ms】再判（onListTouchEnd）：真点在卡内输入框上时 focus 已落地，
+	 *  这一下就不收。起点必须是 touchend 不是 touchstart——一次点击本身就要 60~150ms。 */
+	let composerCollapseTimer: number = -1
 	/** ask 卡输入框当前是否持有焦点（键盘接管的主开关，也是「手势是否要收 composer」的判据） */
 	let cardInputFocused: boolean = false
 	let cardRawKbd: number = 0
@@ -675,12 +684,34 @@
 		//   紧接着卡内输入框又聚焦把键盘拉起来 = 用户看到的「输入法一闪」。
 		//   用户此刻的意图是「在卡片里打字」，不是「点空白收起」，这一下必须放过。
 		//   （读 cardInputFocused 安全：它只在用户手势/键盘事件里被调用，setup 早已跑完。）
-		if (expanded.value && !cardInputFocused) expanded.value = false
+		// 【2026-12-22 再补一层】touchstart 早于 focus，光看 cardInputFocused 这一刻还是 false：
+		//   点在卡内输入框上的那一下照样会走到收 composer → textarea 卸载 → 键盘收起 → 卡内
+		//   输入框 focus 再把键盘拉起（输入法一闪，且可能连累刚聚焦的输入框打不了字）。
+		//   所以这一下不在 touchstart 判，改到【松手之后】再判（见 onListTouchEnd）。
+		//   新一轮手势开始：上一轮排下的收起作废（手指又落回来了，用户没走）
+		if (composerCollapseTimer !== -1) {
+			clearTimeout(composerCollapseTimer)
+			composerCollapseTimer = -1
+		}
 	}
 
 	function onListTouchEnd(): void {
 		listTouching.value = false
 		listInertiaUntil = Date.now() + 300
+		// 【codereview P1 · 2026-12-23】收起判定必须排在【松手之后】：
+		//   一次正常点击 touchstart→touchend 本身就要 60~150ms，而 focus 是在 ACTION_UP
+		//   （即 touchend 前后）才落到输入框上的。上一版从 touchstart 起算 80ms，常常在手指
+		//   还没抬起来就把 expanded 置 false → textarea 随 v-if 卸载 → 键盘收起 → 紧接着
+		//   卡内输入框 focus 又把键盘拉起 = 输入法照旧闪一下（这条定时器本来就是为了消掉它）。
+		//   现在松手后 200ms 再判：focus 早已落地（cardInputFocused=true 整段放过）。
+		//   中途又按下（listTouching 回 true）也不收——那是连续手势，不是「点空白收起」。
+		if (!expanded.value || cardInputFocused) return
+		if (composerCollapseTimer !== -1) clearTimeout(composerCollapseTimer)
+		composerCollapseTimer = setTimeout((): void => {
+			composerCollapseTimer = -1
+			if (cardInputFocused || listTouching.value) return
+			expanded.value = false
+		}, 200)
 	}
 
 	/* 【声明顺序】键盘接管状态已整体上移到 listTouching 之后（见该处注释）——
@@ -725,6 +756,7 @@
 		if (scrollFixTimer !== -1) clearTimeout(scrollFixTimer)
 		if (cardScrollTimer !== -1) clearTimeout(cardScrollTimer)
 		if (earlierFillTimer !== -1) clearTimeout(earlierFillTimer)
+		if (composerCollapseTimer !== -1) clearTimeout(composerCollapseTimer)
 	})
 
 	/** 返回键拦截：聊天态内嵌弹层（重命名 > 长按菜单 > 后台任务 > 产物 > 加号 > 模型 > 运行环境）先消化，

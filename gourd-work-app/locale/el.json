@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "Εισαγάγετε τον παραπάνω κωδικό στη σελίδα εξουσιοδότησης",
 	"discover.authFailed": "Η εξουσιοδότηση απέτυχε",
 	"discover.authTokenRequired": "Συμπληρώστε πρώτα το {label}",
-	"discover.authOpenPage": "Άνοιγμα σελίδας εξουσιοδότησης"
+	"discover.authOpenPage": "Άνοιγμα σελίδας εξουσιοδότησης",
+	"scheduled.menuEdit": "Επεξεργασία",
+	"scheduled.menuEnable": "Ενεργοποίηση",
+	"scheduled.menuDisable": "Απενεργοποίηση",
+	"scheduled.editTitle": "Επεξεργασία προγραμματισμένης εργασίας",
+	"scheduled.saveBtn": "Αποθήκευση",
+	"scheduled.saving": "Αποθήκευση…"
 }

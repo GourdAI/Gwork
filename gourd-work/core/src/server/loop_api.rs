@@ -174,7 +174,8 @@ pub struct LoopAddForm {
     #[serde(rename = "accessMode", default)]
     pub access_mode: Option<String>,
     /// 连接器选集（JSON 数组字符串，与 /web/chat/mcp/servers 同格式）。
-    /// 不传 / 空串 = 沿用旧行为（本次运行可达全部已启用连接器）。
+    /// 不传 / 空串 = 未设置；运行时按「一个连接器都不放行」处理（fail-closed，
+    /// 见 loop_runner 的连接器轴 —— 2026-12-23 用户报障「创建时没选、执行时全开」）。
     #[serde(rename = "mcpServers", default)]
     pub mcp_servers: Option<String>,
     /// 电脑控制开关（任务级，与聊天输入框下方那个开关同一语义）。
@@ -226,7 +227,7 @@ pub async fn add(
     task.access_mode = form.access_mode;
     task.bound_session_id = form.bound_session_id;
     // 连接器选集：必须走 JSON 数组字符串，非法输入直接 400 拒绝——静默丢成 None
-    // 会让任务「看起来选了连接器」实际跑成全开（与聊天 /web/chat/mcp/servers 同口径）。
+    // 会让任务「看起来选了连接器」实际跑成未设置（与聊天 /web/chat/mcp/servers 同口径）。
     match parse_mcp_servers_field(form.mcp_servers.as_deref()) {
         Ok(picked) => task.mcp_servers = picked,
         Err(msg) => {
@@ -354,10 +355,10 @@ fn cleanup_saved_attachments(loop_dir: &std::path::Path, paths: &[String]) {
 
 /// `mcpServers` 表单字段 → 连接器选集（`/web/chat/mcp/servers` 同口径）。
 ///
-///   · 字段缺失 / 空串 → `Ok(None)`：**没有选集** = 放行全部已启用连接器（历史行为）；
+///   · 字段缺失 / 空串 → `Ok(None)`：**未设置**（运行时一个连接器都不放行，见 loop_runner）；
 ///   · `Ok(Some(names))`：带了选集，含空数组（= 一个连接器都不给）；
 ///   · 其他任何输入 → `Err(msg)`：调用方回 400。绝不静默退化 —— 丢成 `None` 会让用户
-///     以为连接器选好了，实际跑成「全开」；悄悄滤成 `[]` 又会让「选了连接器」变成「一个不给」。
+///     以为连接器选好了、实际不是他提交的那份；悄悄滤成 `[]` 又会让「选了连接器」变成「一个不给」。
 fn parse_mcp_servers_field(raw: Option<&str>) -> Result<Option<Vec<String>>, String> {
     const ERR: &str = "mcpServers must be a JSON array of names";
     let v = raw.unwrap_or("").trim();
@@ -412,8 +413,8 @@ pub struct LoopUpdateForm {
     pub access_mode: Option<String>,
     /// 连接器选集（JSON 数组字符串）。
     ///
-    /// 字段**缺失** = 不改（optional patch）；空串 = 显式清除选集（回到「放行全部
-    /// 已启用连接器」的历史行为）；JSON 数组 = 整体替换。
+    /// 字段**缺失** = 不改（optional patch）；空串 = 显式清除选集（回到「未设置」，
+    /// 运行时同样一个连接器都不放行）；JSON 数组 = 整体替换。
     #[serde(rename = "mcpServers", default)]
     pub mcp_servers: Option<String>,
     /// 电脑控制开关。字段缺失 = 不改；`"true"` / `"false"` = 显式设置。
@@ -421,6 +422,16 @@ pub struct LoopUpdateForm {
     pub computer_use: Option<String>,
     #[serde(rename = "boundSessionId", default)]
     pub bound_session_id: Option<String>,
+    /// 生效起点（RFC3339）。缺字段 = 不改；空串 = 清除（立即生效）。
+    ///
+    /// 移动端编辑表单带「有效期」区间：add 侧早就支持 startAt/expireAt，但 update 侧
+    /// 原先没有这两个字段 —— 用户改掉开始日期、保存成功，任务仍按旧起点跑
+    /// （patch 被静默丢弃），与之前修掉的「编辑某些字段不生效」是同一类假交互。
+    #[serde(rename = "startAt", default)]
+    pub start_at: Option<String>,
+    /// 失效时刻（RFC3339）。缺字段 = 不改；空串 = 恢复默认（now + 7 天）。
+    #[serde(rename = "expireAt", default)]
+    pub expire_at: Option<String>,
 }
 
 /// POST /web/chat/loop/update
@@ -469,11 +480,51 @@ pub async fn update(
     if let Some(v) = form.access_mode { patch.insert("accessMode".into(), serde_json::json!(v)); }
     if let Some(v) = form.bound_session_id { patch.insert("boundSessionId".into(), serde_json::json!(v)); }
 
+    /* 有效期（2026-12-20）：此前 update 没有这两个字段，移动端编辑「有效期」区间
+       等于白改 —— 保存成功、任务仍按旧起点/旧失效时刻跑（与桌面端无该表单项无关，
+       移动端表单一打开就回填着这区间，用户改它天经地义）。
+       缺字段 = 不改；startAt 空串 = 清除（立即生效）；expireAt 空串 = 恢复默认 7 天；
+       非空值必须是 RFC3339，非法直接 400（与 add 同口径：不静默丢弃用户显式填的时间）。 */
+    if let Some(v) = form.start_at {
+        let raw = v.trim().to_string();
+        if raw.is_empty() {
+            patch.insert("startAt".into(), serde_json::json!(""));
+        } else {
+            match chrono::DateTime::parse_from_rfc3339(&raw) {
+                Ok(t) => { patch.insert("startAt".into(), serde_json::json!(t.with_timezone(&chrono::Utc).to_rfc3339())); }
+                Err(_) => {
+                    return Json(serde_json::json!({
+                        "code": 400,
+                        "description": "startAt must be an RFC3339 timestamp"
+                    }));
+                }
+            }
+        }
+    }
+    if let Some(v) = form.expire_at {
+        let raw = v.trim().to_string();
+        if raw.is_empty() {
+            // 空串 = 恢复默认有效期（与 LoopTask::default 同口径：now + EXPIRE_DAYS 天）
+            let at = chrono::Utc::now() + chrono::Duration::days(crate::loop_task::EXPIRE_DAYS);
+            patch.insert("expireAt".into(), serde_json::json!(at.to_rfc3339()));
+        } else {
+            match chrono::DateTime::parse_from_rfc3339(&raw) {
+                Ok(t) => { patch.insert("expireAt".into(), serde_json::json!(t.with_timezone(&chrono::Utc).to_rfc3339())); }
+                Err(_) => {
+                    return Json(serde_json::json!({
+                        "code": 400,
+                        "description": "expireAt must be an RFC3339 timestamp"
+                    }));
+                }
+            }
+        }
+    }
+
     /* 连接器选集（2026-12-17）：此前 update 完全不接这个字段，于是「编辑定时任务时
        改连接器」永远不生效（patch 被静默丢弃），用户在表单里改了选择、保存成功，
        运行时仍按旧选集跑。
-       字段缺失 = 不改（optional patch）；空串 = 显式清除选集（回到「全开」历史行为）；
-       JSON 数组 = 整体替换。非法输入直接 400 —— 悄悄丢掉会让用户以为改成功了。 */
+       字段缺失 = 不改（optional patch）；空串 = 显式清除选集（回到「未设置」，运行时
+       同样一个连接器都不放行）；JSON 数组 = 整体替换。非法输入直接 400 —— 悄悄丢掉会让用户以为改成功了。 */
     if form.mcp_servers.is_some() {
         let raw = form.mcp_servers.as_deref().unwrap_or("").trim().to_string();
         match parse_mcp_servers_field(Some(&raw)) {

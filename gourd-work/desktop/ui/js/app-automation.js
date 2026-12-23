@@ -34,14 +34,15 @@
         contextLength: '',  // '' = 未显式设置，运行时跟随默认（256K）/绑定会话
         accessMode: '',     // '' = 未设置（跟随会话已存档位）；'default' / 'full'
         /* 连接器选集（2026-12-17，与聊天输入框的「+ 面板 → 连接器」同一语义）。
-           **三态**，`null` 与 `[]` 语义不同，绝不能合并：
-             · null = 任务从未设置过选集 → 内核沿用历史行为「放行全部已启用连接器」
-                     （桌面端此前根本没有这个入口，老任务全是这一态；编辑它们时若默默
-                     收窄成「一个都不给」就是静默改行为）；
-             · []   = 显式选集，且一个连接器都不给（与聊天页「默认不启用」一致）；
+           **永远是一个显式数组**（2026-12-23 用户报障「创建时一个都没选，执行时却把所有
+           已启用连接器全选」后收敛为两态）：
+             · []   = 一个连接器都不给（= 新建任务的默认态，与聊天页「默认不启用」一致）；
              · [..] = 只放行勾选的这些。
-           用户一旦勾选/取消任何一项就从 null 转成显式数组；「全部可用」按钮把它放回 null。 */
-        mcpServers: null,
+           旧实现还有第三态 `null` = 「未设置 → 内核放行全部已启用连接器」，那正是报障的根因
+           （表单不碰连接器面板 → 存成 null → 执行会话全开）。现在 `null`（历史任务落盘值 /
+           后端没下发该字段）在**读入时一律归一成 []**，保存时也永远发显式数组。
+           内核侧同口径 fail-closed（loop_runner 的连接器轴），两边不会再各说各话。 */
+        mcpServers: [],
         computerUse: false, // 电脑控制（任务级）：默认关，打开必须过风险确认
         intervalUnit: 'm',  // 间隔单位（同上）
         projects: [],       // [{name, path}]
@@ -570,11 +571,15 @@
             formState.contextLength = '';
             formState.accessMode = '';
             formState.intervalUnit = 'm';
-            // 连接器 / 电脑控制：新建一律回到「未设置」——连接器 null = 内核沿用历史行为
-            // （全部已启用连接器），电脑控制永远默认关（默认必须安全）。
-            formState.mcpServers = null;
+            // 连接器 / 电脑控制：新建一律回到「一个连接器都不给」+ 电脑控制关
+            // （连接器默认必须干净起步，与聊天页「默认不启用」同口径；电脑控制默认必须安全）。
+            formState.mcpServers = [];
             formState.computerUse = false;
         }
+        /* 连接器选集在**编辑态也先清空**：真实值要等 `api('get') → fillForm` 异步回填，
+           此刻留着的是**上一个任务**的选集 —— 工具条摘要会闪一下别人的连接器图标，
+           比空更糟（新建态已在上面清空，这里只补编辑态）。 */
+        formState.mcpServers = [];
         // 附件一律先清空（不分新建/编辑）：它是本页局部态，不进 formState。
         // 编辑态看似应「等 api('get') 回来再填」，但残留的是【上一个任务】的 chips，
         // 闪一下错附件比闪一下空附件条糟糕得多；空行本身就是正确的加载态，
@@ -681,9 +686,12 @@
         renderAutoAttachments();
         bindComposerEvents();
         /* 连接器 / 电脑控制 / 技能的初始渲染（2026-12-17）。
-           清单一律**等用户真的展开面板才拉**（与聊天页 picker 同口径），这里只把
-           已有状态画出来：新建态 = 连接器未设置（标签无数字）+ 电脑控制关。 */
+           清单在**打开表单时就拉一次**（与聊天页 picker 的 init 同口径）：工具条上的
+           「已选连接器摘要」要用清单里的图标元信息画出来，等用户展开面板才拉的话，
+           摘要会一直停在字母底（用户报障「选了连接器，对话框下没显示对应连接器图标」）。 */
         renderAutoConnectorLabel();
+        renderAutoConnectorSummary();
+        loadAutoConnectors();
         renderComputerUI();
         /* sticky 底座的工具条要按托盘实测高度定位（托盘高度随窗口宽度换行而变）。
            弹层此刻已 .show，量得到真实高度；异步的 loadProjects 回来还会再量一次。
@@ -1269,10 +1277,12 @@
             autoConnServers = servers;
             autoConnClis = clis;
             renderAutoConnectorList();
+            // 清单到达后摘要图标才有元信息（否则一直是字母底），必须原位重画。
+            renderAutoConnectorSummary();
         });
     }
 
-    /** 菜单项标签：显式选集显示「连接器 · N」；null（未设置 = 全部可用）不加数字。
+    /** 菜单项标签：显式选集显示「连接器 · N」；一个都没勾不加数字。
      *
      *  ⚠ 标签文字写在 `<span data-i18n="app.conn_pick_label">` 上（公共骨架产出，与聊天页
      *  同构），本页**不再给 span 挂 id**：聊天页 app-connector-picker.js 的 renderLabel()
@@ -1292,17 +1302,69 @@
         }
     }
 
+    /** 选集里某个键的图标元信息（与聊天页 picker 的 pickedIconItem 同口径）：
+     *  MCP 清单按 `name` 命中，CLI 清单按内核下发的 `pick_key`（`cli:<id>`）命中；
+     *  清单还没到 / 已停用时退回「只有名字」，公共层会画成字母底。 */
+    function autoPickedIconItem(name) {
+        for (var i = 0; i < (autoConnServers || []).length; i++) {
+            var server = autoConnServers[i];
+            if (server && server.name === name && server.enabled !== false) return server;
+        }
+        for (var j = 0; j < (autoConnClis || []).length; j++) {
+            var cli = autoConnClis[j];
+            if (cli && cli.pick_key === name && cli.authorized && cli.enabled !== false) {
+                return {
+                    name: name,
+                    displayName: cli.chinese_name || cli.name || cli.id || name,
+                    iconUrl: cli.logo_url
+                };
+            }
+        }
+        return { name: name, displayName: name };
+    }
+
+    /** 工具条上的「已选连接器摘要」：前三个图标 + 完整总数（与聊天页同一形态）。
+     *
+     *  ⚠ 必须由**本页**画：聊天页 app-connector-picker.js 的 renderPickedSummary() 显式
+     *  跳过 #automationView（会话选集与任务选集语义不同），所以这个按钮在本页是「没人写
+     *  就永远是死的」—— 2026-12-23 用户报障「选了连接器，对话框下没显示对应连接器图标」。
+     *  ⚠ 图标必须与面板选项**同源**（都走公共层 kit().iconHtml），否则会出现「摘要里是
+     *  字母底、面板里是真图标」的两套口径。 */
+    function renderAutoConnectorSummary() {
+        var $btn = $('#automationView .conn-picked-summary');
+        if (!$btn.length) return;
+        var picked = Array.isArray(formState.mcpServers) ? formState.mcpServers : [];
+        var count = picked.length;
+        var label = t('app.conn_pick_label') + ' · ' + count;
+        $btn.prop('hidden', count === 0);
+        if (!count) {
+            $btn.html('').attr('aria-label', t('app.conn_pick_label')).attr('title', t('app.conn_pick_label'));
+            return;
+        }
+        if (!kit()) {
+            // 公共层缺席：宁可不画图标，也不能拼一份自己的图标口径（那正是漂移的源头）。
+            $btn.html('<span class="conn-picked-count" aria-hidden="true">' + count + '</span>')
+                .attr('aria-label', label).attr('title', label);
+            return;
+        }
+        var icons = '';
+        for (var i = 0; i < Math.min(3, count); i++) {
+            icons += kit().iconHtml(autoPickedIconItem(picked[i]));
+        }
+        $btn.html('<span class="conn-picked-icons" aria-hidden="true">' + icons + '</span>'
+            + '<span class="conn-picked-count" aria-hidden="true">' + count + '</span>')
+            .attr('aria-label', label)
+            .attr('title', label);
+    }
+
     /* 【2026-12-17 用户拍板「两页完全一致，统一按照对话的那个」】
-       原先任务页的连接器面板比聊天页多两样：顶部一行状态说明（null=全部可用 / 已选），
+       原先任务页的连接器面板比聊天页多两样：顶部一行状态说明（未设置=全部可用 / 已选），
        以及 footer 的「全部可用」按钮 —— 这正是用户看到的「连接器展示和外面的不一样」。
        骨架收进公共组件后两页同一份，这两样一并移除。
-       ⚠ 语义没有丢：null（未设置 = 内核放行全部已启用连接器）与 []（一个都不给）在
-       **保存口径**上仍然严格区分（见 doSave 的 mcpServers 分支与 fillForm），
-       只是不再在面板里画额外 UI；面板形态与聊天页完全一致。 */
+       ⚠ 语义也没有丢，而且比原先更简单（2026-12-23）：选集**永远**是显式数组，
+       「一个都不勾 = 一个连接器都不给」；保存口径见 doSave 的 mcpServers 分支与 fillForm。 */
     function toggleAutoConnector(name) {
         if (!name) return;
-        // 从「未设置」起，第一次勾选/取消都转成显式选集（null → [] 再操作），
-        // 语义从此明确，不再依赖「历史行为」。
         var picked = Array.isArray(formState.mcpServers) ? formState.mcpServers.slice() : [];
         var idx = picked.indexOf(name);
         if (idx >= 0) picked.splice(idx, 1);
@@ -1310,6 +1372,8 @@
         formState.mcpServers = picked;
         renderAutoConnectorLabel();
         renderAutoConnectorList();
+        // 工具条摘要必须跟着勾选实时变（用户报障「选了连接器，对话框下没显示图标」）。
+        renderAutoConnectorSummary();
     }
 
     // ===================== 技能（任务级二级面板）=====================
@@ -1458,16 +1522,18 @@
         formState.contextLength = x.contextLength || '';
         // 权限档位：缺省（null）表示跟随会话已存档位，表单存 '' 保持同语义
         formState.accessMode = x.accessMode || '';
-        /* 连接器选集：必须区分「没这个键 / null」（未设置 → 内核沿用全开历史行为）与
-           「显式数组（含空数组 = 一个都不给）」。老任务没有 mcpServers 键 → null，
-           此时若默认成 [] 就等于把历史任务悄悄改成「一个连接器都不给」。 */
-        formState.mcpServers = Array.isArray(x.mcpServers) ? x.mcpServers.slice() : null;
+        /* 连接器选集：读入时**一律归一成显式数组**（2026-12-23）。历史任务落盘值是
+           null（没有 mcpServers 键 / 未设置），旧口径把它当成「内核放行全部已启用连接器」
+           —— 正是「创建时没选、执行时全开」的根因；现在内核与前端同口径 fail-closed，
+           null 与 [] 都是「一个连接器都不给」，所以这里不必再保留第三态。 */
+        formState.mcpServers = Array.isArray(x.mcpServers) ? x.mcpServers.slice() : [];
         // 电脑控制：缺省 / false 一律关（默认必须安全）
         formState.computerUse = x.computerUse === true;
         renderSelects();
         renderWorkspaceUI();
         renderAccessUI();
         renderAutoConnectorLabel();
+        renderAutoConnectorSummary();
         renderComputerUI();
         // 旧附件回填（无本地字节：chip 显示图标 + 名称 + 大小，删除 = 从保留清单移除）
         restoreAutoAttachments(x);
@@ -1649,13 +1715,14 @@
             contextLength: formState.contextLength || '',
             // 空串 = 清除任务级权限（跟随会话已存档位）；后端空串归一为 null
             accessMode: formState.accessMode || '',
-            /* 连接器选集（2026-12-17）：必须区分「未设置」与「显式空选集」，两者语义相反：
-               · null（任务从未设置过 / 用户点「全部可用」）→ 不传 → 内核沿用「放行全部已启用连接器」；
-               · []（用户一个都没勾）→ 传 "[]" → 内核一个连接器都不给；
+            /* 连接器选集（2026-12-23 收敛为两态）：**永远**发显式 JSON 数组 ——
+               · []（用户一个都没勾 / 新建任务的默认态）→ 传 "[]" → 内核一个连接器都不给；
                · [..] → 只放行这些。
-               apiPostForm 对 null 不 append，正好落在「add 缺字段 = None」；update 侧
-               `mcpServers` 字段缺失 = 不改，所以编辑老任务（null）不会悄悄收窄它的能力。 */
-            mcpServers: Array.isArray(formState.mcpServers) ? JSON.stringify(formState.mcpServers) : null,
+               旧实现区分「未设置（null → 不传 → 内核放行全部已启用连接器）」与「显式空集」，
+               正是「创建时没选连接器、执行时全部已启用连接器全被选中」的根因：表单不碰
+               连接器面板 → 存成 null → 执行会话全开。现在前端永远发数组，内核侧对
+               未设置也 fail-closed（loop_runner），两边同口径。 */
+            mcpServers: JSON.stringify(Array.isArray(formState.mcpServers) ? formState.mcpServers : []),
             // 电脑控制：显式传 true/false（内核 fail-closed，只认明确真值）
             computerUse: formState.computerUse === true ? 'true' : 'false'
         };
@@ -1665,10 +1732,6 @@
         var action = taskId ? 'update' : 'add';
         if (taskId) {
             params.taskId = taskId;
-            /* 编辑态必须**显式**表达「未设置」：update 的 `mcpServers` 字段缺失 = 不改，
-               而用户可能刚把选集改回「全部可用」（null）。此时发空串 → 内核写 null，
-               语义正好等于「放行全部已启用连接器」，对老任务（本来就是 null）幂等。 */
-            if (params.mcpServers === null) params.mcpServers = '';
         }
         apiPostForm(action, params, function (r) {
             var current = isCurrentForm(generation, taskId);
@@ -1802,6 +1865,22 @@
                 openAutoSubmenu($trigger);
             }
         });
+        /* 工具条上的「已选连接器摘要」（2026-12-23）：与聊天页 app-connector-picker.js 的
+           同款入口同构 —— 点它等价于点 + 菜单里的连接器项，共用同一套 open/close 语义。
+           ⚠ 必须本页自绑：聊天页 picker 的 `.conn-picked-summary` 委托挂在 document 上，
+           若不 stopPropagation，它会拿 `data-panel` 去找聊天页的 `.plus-submenu-trigger`
+           （任务页根本没有那个 data-submenu）→ 点了没反应。绑在 #automationView 上先执行，
+           stopPropagation 即可真正断流（与 bindAccessEvents 同一套理由）。 */
+        $view.on('click', '.conn-picked-summary', function (e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var $trigger = $('#autoConnectorBtn');
+            if (!$trigger.length) return;
+            var wasOpen = $trigger.attr('aria-expanded') === 'true';
+            closeAutoPanels(null);
+            if (wasOpen) return;          // 已开 → 收起（点摘要本身就是开关）
+            openAutoSubmenu($trigger);    // 未开 → 走原触发器那套打开逻辑（含首次拉清单）
+        });
         // 二级面板内的搜索框：只重画本面板（与聊天页 picker 同款）
         $view.on('input', '#autoSkillSearch', function () { renderAutoSkillList(); });
         $view.on('input', '#autoConnectorSearch', function () { renderAutoConnectorList(); });
@@ -1886,6 +1965,11 @@
         // ---- 点击外部 / Esc 收起（+菜单 / 二级面板 / 补全面板；权限气泡由 bindAccessEvents 自管） ----
         // 这三个留在 document：它们是「点哪儿都要收」的全局语义，且只读不写共享状态
         $(document).on('mousedown.autoComposer', function (e) {
+            /* ⚠ 摘要按钮必须排除：它在 #autoPlusWrap **之外**（工具条上的兄弟节点），
+               按「点哪儿都要收」的语义会在 mousedown 里先把面板收掉、把触发器的
+               aria-expanded 抹成 false；随后的 click 就把「已打开」误判成「未打开」而
+               重新打开 —— 摘要永远收不起来（与聊天页 picker 记录的是同一个坑）。 */
+            if ($(e.target).closest('#automationView .conn-picked-summary').length) return;
             if (!$(e.target).closest('#autoPlusWrap').length) {
                 $('#autoPlusWrap').removeClass('open');
                 closeAutoSubmenus();

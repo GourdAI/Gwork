@@ -110,10 +110,16 @@ const ALLOWED_PATHS: &[&str] = &[
     // 任务本身是全局的（持久化在 workspace/.gwork/sessions/global-loop-tasks.json），
     // sessionId 仅作内核合法性校验；移动端取当前活跃会话 id 传入（无会话时用固定
     // 占位 id，只创建/操作「无绑定」的全局任务——list_all 对无绑定任务不按会话过滤）。
-    // 2026-12-13：移动端「新建定时任务」上线，放行 loop/add。仍刻意不含 loop/update：
-    // 编辑表单（工作空间/模型/思考深度等）留给桌面端，移动端只做创建。
+    // 2026-12-13：移动端「新建定时任务」上线，放行 loop/add。
+    // 2026-12-20：用户报障「移动端定时任务不能编辑和启用」—— 移动端卡片 ⋯ 菜单只有
+    // 「立即执行 / 运行记录 / 删除」；loop/toggle 早就放行却没人调（死代码），
+    // loop/update 则两头都不在：设备侧白名单刻意不含它，移动端也没有封装。
+    // 现已补齐：卡片菜单加「编辑 / 启用·停用」，编辑走 /web/chat/loop/update。
+    // 放行口径与 loop/add 同级：账号 token 即授权凭据，任务仍是全局任务；
+    // 字段由内核 LoopUpdateForm 全量显式校验（非法值 400，不静默丢弃）。
     "/web/chat/loop/list",
     "/web/chat/loop/add",
+    "/web/chat/loop/update",
     "/web/chat/loop/toggle",
     "/web/chat/loop/remove",
     "/web/chat/loop/trigger",

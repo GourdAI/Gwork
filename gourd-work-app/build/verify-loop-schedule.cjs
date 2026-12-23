@@ -162,4 +162,16 @@ check('todayLocal / nowLocalHm 格式', () => {
 	assert.match(S.nowLocalHm(), /^\d{2}:\d{2}$/);
 });
 
+check('rfc3339ToLocalDate：UTC 时刻 → 本地日期（编辑回填有效期用）', () => {
+	// localDateTimeToRfc3339 产出的是 UTC 的 Z 时刻，回填必须按本地时区读回
+	for (const day of ['2026-01-01', '2026-12-31', '2027-03-01']) {
+		assert.equal(S.rfc3339ToLocalDate(S.localDateTimeToRfc3339(day, '00:00', 0)), day);
+	}
+	assert.equal(S.rfc3339ToLocalDate(S.localDateTimeToRfc3339('2026-12-31', '23:59', 59)), '2026-12-31');
+	// 空串 / 非法 → 空串（表单不显示日期，不能回落成今天）
+	assert.equal(S.rfc3339ToLocalDate(''), '');
+	assert.equal(S.rfc3339ToLocalDate('   '), '');
+	assert.equal(S.rfc3339ToLocalDate('not-a-time'), '');
+});
+
 console.log('\nALL PASSED (' + passed + ' checks)');

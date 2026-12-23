@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-const EXPIRE_DAYS: i64 = 7;
+pub(crate) const EXPIRE_DAYS: i64 = 7;
 const MAX_TASKS: usize = 100;
 const TASKS_FILE: &str = "global-loop-tasks.json";
 /// history.json 只保留最近这么多次执行索引；被挤出去的 `runs/<runId>.json`
@@ -208,8 +208,10 @@ pub struct LoopTask {
     pub access_mode: Option<String>,
     /// 连接器选集（与聊天输入框的「+ 面板 → 连接器」同一语义）。
     ///
-    /// 缺省 = 本次运行可达全部已启用连接器（历史任务 / 桌面端创建的老行为不变）；
     /// `Some(list)` = 只放行 list 里的连接器（空表 = 一个都不放行）。
+    /// 缺省（`None`，历史任务 / 没传该字段的客户端）**同样按「一个都不放行」执行** ——
+    /// 见 `server/loop_runner.rs` 的连接器轴（2026-12-23 用户报障「创建时一个都没选、
+    /// 执行时全部已启用连接器全开」）。落盘格式不变：老任务反序列化仍是 `None`，无需迁移。
     #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<String>>,
     /// 电脑控制开关（与聊天输入框下方那个开关同一语义，任务级）。
@@ -490,6 +492,12 @@ impl LoopScheduler {
         if let Some(v) = next_context_length { task.context_length = v; }
         if let Some(v) = patch.get("accessMode").and_then(|v| v.as_str()) { task.access_mode = Some(v.to_string()); }
         if let Some(v) = patch.get("boundSessionId").and_then(|v| v.as_str()) { task.bound_session_id = Some(v.to_string()); }
+        /* 有效期（2026-12-20）：此前 update 只落 add 的两个有效期字段，编辑时不生效 ——
+           移动端编辑表单里改「开始日期 / 结束日期」保存成功，任务仍按旧窗口跑。
+           两个字段都是**显式设置**语义（api 层已把空串归一成「清除/恢复默认」），
+           缺字段 = 不改（patch 里没有这两个键）。 */
+        if let Some(v) = patch.get("startAt").and_then(|v| v.as_str()) { task.start_at = v.to_string(); }
+        if let Some(v) = patch.get("expireAt").and_then(|v| v.as_str()) { task.expire_at = v.to_string(); }
         /* 连接器选集 / 电脑控制开关（2026-12-17）：此前 update 一律不接这两个字段，
            于是「编辑定时任务时改连接器」永远不生效（patch 被静默丢弃），用户在
            表单里改了选择、保存成功，运行时仍按旧选集跑。这里与 add 同口径：
@@ -961,12 +969,13 @@ mod tests {
     }
 
     /// 连接器选集（2026-12-15）：JSON 键名 `mcpServers`，与聊天门同口径。
-    /// 老任务（没有该键）反序列化必须是 None —— None 表示「放行全部已启用连接器」，
-    /// 若补成 Some(vec![]) 就会把历史任务悄悄改成「一个连接器都不给」。
+    /// 老任务（没有该键）反序列化必须是 None —— **落盘格式不能迁移**（补成 Some(vec![])
+    /// 会让「未设置」与「显式空集」在磁盘上不可区分）。运行时语义已改为 fail-closed：
+    /// None 与 Some(vec![]) 同样「一个连接器都不放行」（见 loop_runner 的连接器轴）。
     #[test]
     fn test_mcp_servers_round_trip_and_legacy_default() {
         let legacy: LoopTask = serde_json::from_str(r#"{"id":"a","prompt":"p"}"#).unwrap();
-        assert!(legacy.mcp_servers.is_none(), "legacy tasks must stay unrestricted");
+        assert!(legacy.mcp_servers.is_none(), "legacy tasks must stay unset on disk (no migration)");
 
         let mut t = LoopTask::default();
         t.mcp_servers = Some(vec!["memory".into(), "deepwiki".into()]);
@@ -1504,6 +1513,34 @@ mod tests {
         // 非法值必须拒绝整个 patch，而不是静默丢弃（与 mcpServers 同口径）
         assert!(!sched.update(&id, serde_json::json!({"contextLength": "abc"})).await);
         assert_eq!(sched.get(&id).await.unwrap().prompt, "q", "非法 patch 不得半途生效");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 【2026-12-20 移动端编辑】有效期（startAt / expireAt）必须能通过 update 改。
+    ///
+    /// 缺陷机制：`loop_api::add` 早就收了这两个字段，但 `LoopUpdateForm` 没有它们、
+    /// update 的 patch 也没有对应分支 —— 移动端编辑「有效期」区间保存成功后任务仍按
+    /// 旧窗口跑（panel 上明明改过）。空串语义见 loop_api::update 的注释。
+    #[tokio::test]
+    async fn update_applies_start_and_expire_at() {
+        let dir = tmp_loop_dir("validity");
+        let sched = LoopScheduler::new(dir.clone());
+        let mut task = LoopTask::default();
+        task.prompt = "p".into();
+        let id = sched.add(task).await.unwrap();
+
+        assert!(sched.update(&id, serde_json::json!({"startAt": "2030-01-01T00:00:00Z"})).await);
+        assert_eq!(sched.get(&id).await.unwrap().start_at, "2030-01-01T00:00:00Z");
+        assert!(sched.update(&id, serde_json::json!({"startAt": ""})).await);
+        assert_eq!(sched.get(&id).await.unwrap().start_at, "", "空串 = 清除起点（立即生效）");
+
+        assert!(sched.update(&id, serde_json::json!({"expireAt": "2030-12-31T15:59:59Z"})).await);
+        assert_eq!(sched.get(&id).await.unwrap().expire_at, "2030-12-31T15:59:59Z");
+
+        // 缺字段 = 不改（optional patch）
+        assert!(sched.update(&id, serde_json::json!({"name": "n"})).await);
+        assert_eq!(sched.get(&id).await.unwrap().expire_at, "2030-12-31T15:59:59Z");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

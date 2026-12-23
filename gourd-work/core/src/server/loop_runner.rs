@@ -344,24 +344,31 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     // `mcp_servers`。
     //
     // 【codereview 2026-12-15】连接器「轴」必须与工具门**逐字同义**（mod.rs 对交互路径的
-    // 硬要求：清单与工具门不得对「这次能用哪些连接器」各说各话）：
-    //   · 任务带了选集（`Some(names)`，含空集 = 一个都不给）→ 清单也按选集收窄；
-    //   · 任务没带选集（`None`，历史任务/桌面端）→ 工具门是 `gate: None` = 放行**全部**已启用
-    //     连接器，清单就必须是「没有选择轴」(None)。旧实现传 `Some(empty)` —— 于是工具全开、
-    //     连接器名下的技能却从 prompt 里被抹掉，两边正好相反。
+    // 硬要求：清单与工具门不得对「这次能用哪些连接器」各说各话）。
+    //
+    // 【2026-12-23 用户报障 · P0】「创建定时任务时一个连接器都没选，执行时却把所有已启用
+    // 连接器全开」—— 旧口径把「任务没带选集（`None`）」当成「放行全部已启用连接器」。
+    // 这与连接器选择器的产品语义直接冲突（app-connector-picker.js 文件头：「只有勾了才生效」
+    // 「不选 = 本会话没有任何连接器」），交互路径早就是 `unwrap_or_default()`（见 mod.rs
+    // chat 门控），只有这条路径还留着「未设置 = 全开」。
+    //   · 任务带了选集（`Some(names)`）→ 只放行这些；
+    //   · 任务没带选集（`None`，历史任务 / 没传该字段的客户端）→ **一个都不放行**（fail-closed）。
+    // 两条轴（技能清单 / 工具门）都吃同一个 `connector_axis`，因此不可能再各说各话。
     let project_root = super::project_root_of(&store.session_dir_pub(&session_id));
-    let connector_axis: Option<std::collections::HashSet<String>> = task
+    let connector_axis: std::collections::HashSet<String> = task
         .mcp_servers
-        .as_ref()
-        .map(|names| names.iter().cloned().collect());
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let budget_fraction = settings.general.skill_listing_budget_fraction;
     let max_desc = settings.general.skill_listing_max_desc_chars as usize;
     let skills_summary = match &project_root {
         Some(root) => crate::skills::SkillRegistry::with_workspace(root)
-            .with_connectors(connector_axis.clone())
+            .with_connectors(Some(connector_axis.clone()))
             .prompt_summary_with_budget(Some(context_length), budget_fraction, max_desc),
         None => crate::skills::SkillRegistry::new()
-            .with_connectors(connector_axis.clone())
+            .with_connectors(Some(connector_axis.clone()))
             .prompt_summary_with_budget(Some(context_length), budget_fraction, max_desc),
     };
     let system = crate::react::prompt::build_system_prompt(
@@ -426,26 +433,23 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
        解析：只认【行首】、已注册、已启用的代理，其余一律当文本（prose / 邮箱 / `/skill`）。
        【codereview 2026-12-17】解析已在上方完成（附件前缀的挂法取决于解析结果），
        这里直接复用那一份结果 —— 解析两次会让「谁决定前缀」与「谁真的委派」重新分叉。 */
-    /* 工具门（2026-12-17 与聊天输入框对齐）：
-       · 连接器选集 —— 任务自带选集时收窄；没带（历史任务）保持 `None` = 全部已启用连接器。
+    /* 工具门（2026-12-17 与聊天输入框对齐，2026-12-23 连接器改 fail-closed）：
+       · 连接器选集 —— 任务自带选集时只放行这些；**没带选集（历史任务 / 没传该字段）也按
+         「一个都不放行」处理**（与上方 `connector_axis` 同一份集合，见那里的报障说明）。
+         旧实现这里返回 `gate: None` = 放行全部已启用连接器，正是「创建时没选、执行时全开」
+         的根因。
        · 电脑控制 —— 只有用户在定时任务表单里显式打开（并过了风险确认）才交出键鼠；
          缺省 / false 一律不给（`ToolGate::from_permission` 本来就是关的，这里只是把
          任务级开关折进去）。任务跑在没人看着的时段，默认必须安全。
-       · 两条轴必须**同一个 gate 实例**：definitions（可见）与 execute（执行）共用它，
-         才不会出现「模型看得见却调不动 / 调得动却看不见」的错配。 */
+       · gate 必须**始终存在**：definitions（可见）与 execute（执行）共用同一个实例，
+         才不会出现「模型看得见却调不动 / 调得动却看不见」的错配；顺带让全局
+         `disallowedTools` 在这条路径上也真正生效（`gate: None` 时它是被绕过的）。 */
     let computer_allowed = task.computer_use.unwrap_or(false);
-    let gate = {
-        let base = crate::tools::ToolGate::from_permission(&settings.permission)
-            .with_computer(computer_allowed);
-        match task.mcp_servers.as_ref() {
-            Some(names) => Some(std::sync::Arc::new(
-                base.with_mcp_servers(Some(names.iter().cloned().collect())),
-            )),
-            // 没带连接器选集但开了电脑控制：仍必须建 gate，否则电脑控制开关无处可挂。
-            None if computer_allowed => Some(std::sync::Arc::new(base)),
-            None => None,
-        }
-    };
+    let gate = Some(std::sync::Arc::new(
+        crate::tools::ToolGate::from_permission(&settings.permission)
+            .with_computer(computer_allowed)
+            .with_mcp_servers(Some(connector_axis.clone())),
+    ));
     let config = ReActConfig {
         access_override: None,
         session_id: session_id.clone(),
@@ -783,6 +787,47 @@ mod carry_over_tests {
         assert!(
             body.find(&parse_call).unwrap() < body.find("let config = ReActConfig {").unwrap(),
             "the parse needs run_workspace, which the ReActConfig literal takes ownership of"
+        );
+    }
+
+    /// 定时任务的连接器门控必须 **fail-closed**：任务没带选集时一个连接器都不放行。
+    ///
+    /// WHY: 旧实现把「未设置（`None`）」当成「放行全部已启用连接器」（`gate: None`），
+    /// 于是用户「创建定时任务时一个连接器都没选，执行时所有已启用连接器全被选中」。
+    /// `execute_loop_task` 需要完整 `AppState`、跑不起来，所以这里钉源码接线：
+    ///   · 连接器轴用 `unwrap_or_default()` 把未设置归一成空集；
+    ///   · 工具门**始终**按这条轴收窄（`with_mcp_servers(Some(..))`），不再有「没选集就
+    ///     不建 gate」的分支。
+    /// 探针在运行时拼接 + 去空白：源码里是折行写法，且 `include_str!` 会把本测试自己也
+    /// 读进来（写成字面量会匹配到断言自身而永远为真，见上面那条测试的说明）。
+    #[test]
+    fn loop_connector_gate_is_fail_closed() {
+        let src = include_str!("loop_runner.rs");
+        let body = {
+            let start = src.find("pub async fn execute_loop_task(").expect("execute_loop_task missing");
+            let end = src[start..].find("#[cfg(test)]").map(|i| start + i).unwrap_or(src.len());
+            &src[start..end]
+        };
+        let compact: String = body.split_whitespace().collect();
+        let axis = format!("{}.{}.clone().unwrap_or_default()", "task", "mcp_servers");
+        let gate = format!(".with_mcp_servers(Some({}.clone()))", "connector_axis");
+        let gate_some = format!("letgate=Some(std::sync::Arc::new(");
+
+        assert!(
+            compact.contains(&axis),
+            "连接器轴必须把「未设置」归一成空集（fail-closed），否则没选连接器的任务会全开"
+        );
+        assert!(
+            compact.contains(&gate),
+            "工具门必须始终按连接器轴收窄（definitions 与 execute 共用同一个 gate）"
+        );
+        assert!(
+            compact.contains(&gate_some),
+            "gate 必须始终存在：否则全局 disallowedTools 在这条路径上被绕过"
+        );
+        assert!(
+            !compact.contains("None=>None"),
+            "不得再有「没选集就不建 gate（= 放行全部已启用连接器）」的分支"
         );
     }
 }

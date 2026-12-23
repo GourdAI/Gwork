@@ -612,5 +612,11 @@
 	"discover.authDeviceHint": "在授权页输入上方验证码完成授权",
 	"discover.authFailed": "授权失败",
 	"discover.authTokenRequired": "请先填写{label}",
-	"discover.authOpenPage": "打开授权页"
+	"discover.authOpenPage": "打开授权页",
+	"scheduled.menuEdit": "编辑",
+	"scheduled.menuEnable": "启用",
+	"scheduled.menuDisable": "停用",
+	"scheduled.editTitle": "编辑定时任务",
+	"scheduled.saveBtn": "保存",
+	"scheduled.saving": "保存中…"
 }
