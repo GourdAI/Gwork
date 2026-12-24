@@ -193,9 +193,11 @@ pub fn normalize_path(p: &Path) -> PathBuf {
             Component::ParentDir => {
                 // Only pop when the last component is a real directory name;
                 // popping a prefix/root would corrupt the path.
-                if out.components().next_back().map_or(false, |c| {
-                    matches!(c, Component::Normal(_))
-                }) {
+                if out
+                    .components()
+                    .next_back()
+                    .map_or(false, |c| matches!(c, Component::Normal(_)))
+                {
                     out.pop();
                 } else {
                     out.push(comp);
@@ -462,7 +464,9 @@ pub fn remove_project(path: &str) -> Result<Vec<Project>, ApiError> {
     if trimmed.is_empty() {
         return Err(ApiError::new(400, "Path is required"));
     }
-    let abs = normalize_path(Path::new(trimmed)).to_string_lossy().to_string();
+    let abs = normalize_path(Path::new(trimmed))
+        .to_string_lossy()
+        .to_string();
 
     let mut projects = load_projects();
     projects.retain(|p| !paths_equal(&p.path, &abs));
@@ -806,7 +810,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("docs")).unwrap();
 
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
-        assert!(is_match(&dir, &name, &normalize_fingerprint(&["src".to_string()])));
+        assert!(is_match(
+            &dir,
+            &name,
+            &normalize_fingerprint(&["src".to_string()])
+        ));
         assert!(is_match(
             &dir,
             &name,

@@ -66,7 +66,12 @@ fn resolve_safe(workspace: &Path, open: bool, raw: &str) -> Option<PathBuf> {
 /// isTrustedReadPath(realTarget)`): an explicit allow-list of roots outside the
 /// sandbox boundary. Same discipline here — **read-only**, so `write`/`edit`
 /// pass an empty list and cannot be talked into writing outside the workspace.
-fn resolve_safe_with(workspace: &Path, extra_read_roots: &[PathBuf], open: bool, raw: &str) -> Option<PathBuf> {
+fn resolve_safe_with(
+    workspace: &Path,
+    extra_read_roots: &[PathBuf],
+    open: bool,
+    raw: &str,
+) -> Option<PathBuf> {
     let p = Path::new(raw);
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -166,7 +171,11 @@ fn readonly_extra_roots(ctx: &ToolContext) -> Vec<PathBuf> {
 
 /// Detect the dominant line ending of a file's content.
 fn detect_eol(content: &str) -> &'static str {
-    if content.contains("\r\n") { "\r\n" } else { "\n" }
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 // ─── read ─────────────────────────────────────────────────────────────────────
@@ -224,7 +233,9 @@ fn image_mime_of(path: &std::path::Path) -> Option<&'static str> {
 /// 连同**构造 data URL 所用的那份字节**一起返回：调用方要用它记账，而重新读盘
 /// 会让「模型看到的字节」和「记账的字节」之间多出一个窗口——文件在两次读之间被
 /// 别人改动时，记下的哈希描述的是模型没见过的内容，随后的 write 校验会放行。
-fn read_image_data_url(path: &std::path::Path) -> Result<Option<(String, Vec<u8>)>, std::io::Error> {
+fn read_image_data_url(
+    path: &std::path::Path,
+) -> Result<Option<(String, Vec<u8>)>, std::io::Error> {
     use base64::Engine;
     let len = std::fs::metadata(path)?.len();
     if len > MAX_IMAGE_READ_BYTES {
@@ -240,11 +251,15 @@ pub struct ReadTool;
 
 #[async_trait]
 impl Tool for ReadTool {
-    fn name(&self) -> &str { "read" }
+    fn name(&self) -> &str {
+        "read"
+    }
     fn description(&self) -> &str {
         "Read file content with line numbers. Defaults to the first 2000 lines; use offset/limit to paginate. Lines longer than 2000 chars are truncated. Read a file before editing it. Image files (png/jpg/jpeg/gif/webp/bmp) return visual content."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -258,7 +273,12 @@ impl Tool for ReadTool {
     }
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         let raw = args["file_path"].as_str().unwrap_or_default();
-        let Some(path) = resolve_safe_with(&ctx.workspace, &readonly_extra_roots(ctx), ctx.space_open(), raw) else {
+        let Some(path) = resolve_safe_with(
+            &ctx.workspace,
+            &readonly_extra_roots(ctx),
+            ctx.space_open(),
+            raw,
+        ) else {
             return ToolOutput::err(format!("Path escapes workspace: {}", raw));
         };
         if !path.exists() {
@@ -371,7 +391,13 @@ impl Tool for ReadTool {
             .enumerate()
             .map(|(i, l)| format!("{:>5} | {}", start + i + 1, truncate_read_line(l)))
             .collect();
-        let header = format!("--- {} (Lines {}-{} of {}) ---\n", raw, start + 1, end, total);
+        let header = format!(
+            "--- {} (Lines {}-{} of {}) ---\n",
+            raw,
+            start + 1,
+            end,
+            total
+        );
         let mut out = format!("{}{}", header, selected.join("\n"));
         if end < total {
             out.push_str(&format!(
@@ -391,7 +417,9 @@ pub struct WriteTool;
 
 #[async_trait]
 impl Tool for WriteTool {
-    fn name(&self) -> &str { "write" }
+    fn name(&self) -> &str {
+        "write"
+    }
     fn description(&self) -> &str {
         "Create a new file or overwrite an existing file with the given content. Overwriting a file that already exists requires reading the whole of it first in this session (page through to the end — a partial read is not enough, because the unread part would be discarded), and it must not have changed on disk since that read."
     }
@@ -433,9 +461,10 @@ impl Tool for WriteTool {
             }
         }
         // Capture "before" state for the change ledger
-        let before = ctx.change_ledger.as_ref().and_then(|ledger| {
-            ledger.before(&ctx.session_id, &ctx.run_id, raw)
-        });
+        let before = ctx
+            .change_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.before(&ctx.session_id, &ctx.run_id, raw));
         match std::fs::write(&path, content) {
             Ok(()) => {
                 // 刚写出的内容模型是知道的，视同已读，后续 edit 无需再 read。
@@ -458,7 +487,9 @@ pub struct EditTool;
 
 #[async_trait]
 impl Tool for EditTool {
-    fn name(&self) -> &str { "edit" }
+    fn name(&self) -> &str {
+        "edit"
+    }
     fn description(&self) -> &str {
         "Edit a file by exact text replacement. old_str must match exactly (including indentation) and uniquely unless replace_all=true. The file must be read first in this session. Preserves the file's line endings."
     }
@@ -499,9 +530,10 @@ impl Tool for EditTool {
             return ToolOutput::err(e);
         }
         // Capture "before" state for the change ledger
-        let before = ctx.change_ledger.as_ref().and_then(|ledger| {
-            ledger.before(&ctx.session_id, &ctx.run_id, raw)
-        });
+        let before = ctx
+            .change_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.before(&ctx.session_id, &ctx.run_id, raw));
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) => return ToolOutput::err(format!("Read failed: {}", e)),
@@ -699,7 +731,12 @@ impl RedirectFiles {
         let err_path = std::env::temp_dir().join(format!("gwork-stderr-{}", id));
         let stdout = std::fs::File::create(&out_path)?;
         let stderr = std::fs::File::create(&err_path)?;
-        Ok(Self { stdout, stderr, out_path, err_path })
+        Ok(Self {
+            stdout,
+            stderr,
+            out_path,
+            err_path,
+        })
     }
 
     fn attach(&self, cmd: &mut Command) -> std::io::Result<()> {
@@ -733,7 +770,9 @@ impl Drop for RedirectFiles {
 
 fn read_capped(path: &Path) -> Vec<u8> {
     use std::io::Read;
-    let Ok(f) = std::fs::File::open(path) else { return Vec::new(); };
+    let Ok(f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
     let mut buf = Vec::new();
     let _ = f.take(MAX_STREAM_BYTES as u64).read_to_end(&mut buf);
     buf
@@ -845,7 +884,9 @@ async fn run_command_live(
                     *buf.lock().await = truncate_head_tail(render_streams(&out, &err));
                 }
             }
-            if files.oversized() { break; }
+            if files.oversized() {
+                break;
+            }
         }
     };
     let cancel_fut = async {
@@ -891,7 +932,13 @@ async fn run_command_live(
     // Files, not pipes: this read is bounded by MAX_STREAM_BYTES and needs no
     // drain grace. Partial output is preserved for diagnosis.
     let (stdout, stderr) = files.read_capped();
-    CommandResult { status, stdout, stderr, outcome, error: None }
+    CommandResult {
+        status,
+        stdout,
+        stderr,
+        outcome,
+        error: None,
+    }
 }
 
 /// Render a [`CommandResult`] with the termination reason and partial output.
@@ -908,11 +955,18 @@ fn format_command_result(r: &CommandResult) -> ToolOutput {
     }
     let text = truncate_head_tail(render_streams(&r.stdout, &r.stderr));
     let note = match r.outcome {
-        CommandOutcome::TimedOut => r.error.clone()
+        CommandOutcome::TimedOut => r
+            .error
+            .clone()
             .unwrap_or_else(|| "Command timed out (process tree terminated)".to_string()),
         CommandOutcome::Cancelled => "Cancelled by user".to_string(),
-        CommandOutcome::OutputCapped => "Command terminated: output exceeded the physical byte limit".to_string(),
-        CommandOutcome::SpawnFailed => r.error.clone().unwrap_or_else(|| "Command spawn failed".to_string()),
+        CommandOutcome::OutputCapped => {
+            "Command terminated: output exceeded the physical byte limit".to_string()
+        }
+        CommandOutcome::SpawnFailed => r
+            .error
+            .clone()
+            .unwrap_or_else(|| "Command spawn failed".to_string()),
         CommandOutcome::Exited => "Command wait failed (no exit status)".to_string(),
     };
     if text.is_empty() {
@@ -951,14 +1005,29 @@ struct BgSession {
 fn is_dangerous_command(cmd: &str) -> bool {
     let c = cmd.to_lowercase();
     let patterns = [
-        "rm -rf", "rm -fr", "rmdir /s", "del /s", "del /q", "format ",
-        "mkfs", "dd if=", "> /dev/", "shutdown", "reboot", "mkdisk",
-        "remove-item -recurse", "remove-item -r ", "rd /s", "erase /s",
-        "diskpart", "clear-disk", "reset-computer", "remove-adobject",
+        "rm -rf",
+        "rm -fr",
+        "rmdir /s",
+        "del /s",
+        "del /q",
+        "format ",
+        "mkfs",
+        "dd if=",
+        "> /dev/",
+        "shutdown",
+        "reboot",
+        "mkdisk",
+        "remove-item -recurse",
+        "remove-item -r ",
+        "rd /s",
+        "erase /s",
+        "diskpart",
+        "clear-disk",
+        "reset-computer",
+        "remove-adobject",
     ];
     patterns.iter().any(|p| c.contains(p))
 }
-
 
 // ─── PowerShell transport layer (Windows) ─────────────────────────────────────
 
@@ -1151,7 +1220,11 @@ fn git_bash_exe() -> Option<PathBuf> {
         }
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             candidates.push(
-                PathBuf::from(local).join("Programs").join("Git").join("bin").join("bash.exe"),
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("Git")
+                    .join("bin")
+                    .join("bash.exe"),
             );
         }
         // WSL launcher exclusion (2026-12 real-machine incident). `System32\bash.exe`
@@ -1193,10 +1266,7 @@ pub(crate) async fn ensure_shell_probed() {
     if !cfg!(windows) {
         return;
     }
-    let already = GIT_BASH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
+    let already = GIT_BASH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if already {
         return;
     }
@@ -1317,7 +1387,9 @@ fn git_bash_is_runnable(exe: &Path) -> bool {
         // runtime `if` are type-checked, which breaks the Linux CI gate.
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let Ok(mut child) = cmd.spawn() else { return false };
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(GIT_BASH_PROBE_TIMEOUT_MS);
     loop {
@@ -1484,11 +1556,24 @@ fn prepare_shell_with(
             let argv = match kind {
                 ShellKind::GitBash => {
                     let bash = git_bash_exe().expect("checked live above");
-                    vec![OsString::from(bash), OsString::from("-c"), OsString::from(wrapped)]
+                    vec![
+                        OsString::from(bash),
+                        OsString::from("-c"),
+                        OsString::from(wrapped),
+                    ]
                 }
-                _ => vec![OsString::from("sh"), OsString::from("-c"), OsString::from(wrapped)],
+                _ => vec![
+                    OsString::from("sh"),
+                    OsString::from("-c"),
+                    OsString::from(wrapped),
+                ],
             };
-            Ok(PreparedShell { argv, temp_script: None, cwd_file: Some(cwd_file), sentinel })
+            Ok(PreparedShell {
+                argv,
+                temp_script: None,
+                cwd_file: Some(cwd_file),
+                sentinel,
+            })
         }
     }
 }
@@ -1596,7 +1681,8 @@ async fn run_with_git_bash_fallback(
     // marker, not mere existence — the file is pre-created empty by the kernel.
     let sentinel_ran = match &sentinel {
         Some(f) => {
-            let ran = matches!(tokio::fs::read_to_string(f).await, Ok(t) if t.contains(SENTINEL_MARKER));
+            let ran =
+                matches!(tokio::fs::read_to_string(f).await, Ok(t) if t.contains(SENTINEL_MARKER));
             let _ = tokio::fs::remove_file(f).await;
             ran
         }
@@ -1735,7 +1821,9 @@ pub struct BashTool;
 
 #[async_trait]
 impl Tool for BashTool {
-    fn name(&self) -> &str { "bash" }
+    fn name(&self) -> &str {
+        "bash"
+    }
     fn description(&self) -> &str {
         BASH_DESCRIPTION.as_str()
     }
@@ -1826,7 +1914,9 @@ impl Tool for BashTool {
         if background {
             let prepared = match prepare_shell(command, &start) {
                 Ok(p) => p,
-                Err(e) => return ToolOutput::err(format!("Failed to prepare shell command: {}", e)),
+                Err(e) => {
+                    return ToolOutput::err(format!("Failed to prepare shell command: {}", e))
+                }
             };
             // The task outlives `execute` (which returns a session id at once),
             // so ownership of the temp script moves to the background reader,
@@ -1838,7 +1928,8 @@ impl Tool for BashTool {
                 &ctx.root_session_id,
                 ctx.cancel.clone(),
                 (&ctx.tool_call_id, ctx.frame_tx.as_ref()),
-            ).await;
+            )
+            .await;
         }
 
         // Synchronous path: bounded by `run_command` (stdin EOF, file-backed
@@ -1882,7 +1973,9 @@ fn render_streams(stdout: &[u8], stderr: &[u8]) -> String {
         text.push_str(&stdout);
     }
     if !stderr.is_empty() {
-        if !text.is_empty() { text.push('\n'); }
+        if !text.is_empty() {
+            text.push('\n');
+        }
         text.push_str("[stderr]\n");
         text.push_str(&stderr);
     }
@@ -1895,7 +1988,14 @@ fn truncate_head_tail(text: String) -> String {
         return text;
     }
     let head: String = text.chars().take(32_000).collect();
-    let tail: String = text.chars().rev().take(16_000).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(16_000)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{}\n... [truncated] ...\n{}", head, tail)
 }
 
@@ -1988,7 +2088,10 @@ pub(crate) async fn run_background(
     // in the background-task panel. The tx is ALSO used by the spawned task
     // to emit `bg_done` (keyed by bgKey) when the command really finishes —
     // NOT when the bash tool call returns (see protocol::Frame::bg_done).
-    ui: (&str, Option<&tokio::sync::mpsc::UnboundedSender<crate::protocol::Frame>>),
+    ui: (
+        &str,
+        Option<&tokio::sync::mpsc::UnboundedSender<crate::protocol::Frame>>,
+    ),
 ) -> ToolOutput {
     let session_id_bg = format!("bg-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     // Register BEFORE the spawn can complete (a task can finish inside the
@@ -2008,7 +2111,14 @@ pub(crate) async fn run_background(
     // alone left a nested background command invisible to both. Frames keep using
     // `session_id` — that is what the UI routes cards on.
     let bg_cancel = cancel.child_token();
-    if !crate::react::bg_gate::register_killable(session_id, root_session_id, &session_id_bg, &bg_cancel).await {
+    if !crate::react::bg_gate::register_killable(
+        session_id,
+        root_session_id,
+        &session_id_bg,
+        &bg_cancel,
+    )
+    .await
+    {
         // The session was deleted while this tool call was in flight. Starting
         // the command now would run it for a conversation nobody can report to.
         return ToolOutput::err(
@@ -2017,7 +2127,11 @@ pub(crate) async fn run_background(
     }
     if let Some(tx) = ui.1 {
         let _ = tx.send(crate::protocol::Frame::bg_running(
-            session_id, ui.0, &session_id_bg, &job.command, "running",
+            session_id,
+            ui.0,
+            &session_id_bg,
+            &job.command,
+            "running",
         ));
     }
     let buf = Arc::new(Mutex::new(String::new()));
@@ -2031,11 +2145,14 @@ pub(crate) async fn run_background(
             !s.finished.load(std::sync::atomic::Ordering::SeqCst)
                 || s.created.elapsed() < std::time::Duration::from_secs(3600)
         });
-        sessions.insert(session_id_bg.clone(), BgSession {
-            output: buf.clone(),
-            finished: finished.clone(),
-            created: std::time::Instant::now(),
-        });
+        sessions.insert(
+            session_id_bg.clone(),
+            BgSession {
+                output: buf.clone(),
+                finished: finished.clone(),
+                created: std::time::Instant::now(),
+            },
+        );
     }
 
     let buf2 = buf.clone();
@@ -2066,7 +2183,8 @@ pub(crate) async fn run_background(
         // No wall-clock ceiling: see NO_TIMEOUT. Only Stop/cap ends it.
         // The shared buffer doubles as the live snapshot target, so bash_output
         // shows progress while the command runs, not only after it exits.
-        let mut r = run_command_live(cmd, NO_TIMEOUT, Some(bg_cancel.clone()), Some(buf2.clone())).await;
+        let mut r =
+            run_command_live(cmd, NO_TIMEOUT, Some(bg_cancel.clone()), Some(buf2.clone())).await;
         // Same Git-Bash-broken recovery as the foreground path. The sentinel
         // decides, not the output: `exit` / `exec` / `set -e` legitimately skip
         // the wrapper tail, and treating those as a dead shell would re-run an
@@ -2089,13 +2207,8 @@ pub(crate) async fn run_background(
                     let ps_cmd = build_shell_command(&ps, &workspace);
                     cwd_file = ps.cwd_file.clone();
                     let _ps_guard = TempScriptGuard(ps.temp_script);
-                    r = run_command_live(
-                        ps_cmd,
-                        NO_TIMEOUT,
-                        Some(bg_cancel),
-                        Some(buf2.clone()),
-                    )
-                    .await;
+                    r = run_command_live(ps_cmd, NO_TIMEOUT, Some(bg_cancel), Some(buf2.clone()))
+                        .await;
                 }
                 Err(e) => {
                     r.error = Some(format!(
@@ -2114,7 +2227,11 @@ pub(crate) async fn run_background(
         // response sees the row settle at most once either way. Emitted on
         // every exit path (exit / kill / Stop / spawn failure).
         if let Some(tx) = tx_for_done {
-            let _ = tx.send(crate::protocol::Frame::bg_done(&owner_for_frame, &sid_for_notice, code));
+            let _ = tx.send(crate::protocol::Frame::bg_done(
+                &owner_for_frame,
+                &sid_for_notice,
+                code,
+            ));
         }
         let mut text = format_command_result(&r).text;
         // Match the previous background rendering: a single combined buffer
@@ -2127,13 +2244,16 @@ pub(crate) async fn run_background(
         fin2.store(true, std::sync::atomic::Ordering::SeqCst);
         // The notice is re-sent with the history on every subsequent turn, so
         // cap its tail (Java renders the same way for the same reason).
-        let tail: String = text.chars().rev().take(800).collect::<Vec<_>>().into_iter().rev().collect();
-        let notice = crate::react::bg_gate::render_bash_notice(
-            &sid_for_notice,
-            &command_line,
-            code,
-            &tail,
-        );
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(800)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let notice =
+            crate::react::bg_gate::render_bash_notice(&sid_for_notice, &command_line, code, &tail);
         // Tagged with the conversation as well as the run: a task cancelled by
         // session deletion still reaches this line, and its notice must not
         // re-create a queue for a conversation that no longer exists.
@@ -2155,11 +2275,15 @@ pub struct BashOutputTool;
 
 #[async_trait]
 impl Tool for BashOutputTool {
-    fn name(&self) -> &str { "bash_output" }
+    fn name(&self) -> &str {
+        "bash_output"
+    }
     fn description(&self) -> &str {
         "Check the output/status of a background bash task started with run_in_background=true."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -2193,11 +2317,15 @@ pub struct GlobTool;
 
 #[async_trait]
 impl Tool for GlobTool {
-    fn name(&self) -> &str { "glob" }
+    fn name(&self) -> &str {
+        "glob"
+    }
     fn description(&self) -> &str {
         "Find files by glob pattern (e.g. **/*.rs). Returns matching file paths."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -2211,7 +2339,12 @@ impl Tool for GlobTool {
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         let pattern = args["pattern"].as_str().unwrap_or_default().to_string();
         let base = args["path"].as_str().unwrap_or(".").to_string();
-        let base_path = match resolve_safe_with(&ctx.workspace, &readonly_extra_roots(ctx), ctx.space_open(), &base) {
+        let base_path = match resolve_safe_with(
+            &ctx.workspace,
+            &readonly_extra_roots(ctx),
+            ctx.space_open(),
+            &base,
+        ) {
             Some(p) => p,
             None => return ToolOutput::err("Invalid path"),
         };
@@ -2226,7 +2359,11 @@ impl Tool for GlobTool {
 /// Synchronous body of the `glob` tool (runs on the blocking pool).
 /// Results are sorted by modification time (newest first) — the file the
 /// user just touched is almost always the one the agent is looking for.
-fn glob_sync(pattern: &str, base_path: &std::path::Path, workspace: &std::path::Path) -> ToolOutput {
+fn glob_sync(
+    pattern: &str,
+    base_path: &std::path::Path,
+    workspace: &std::path::Path,
+) -> ToolOutput {
     let pat = match glob::Pattern::new(pattern) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(format!("Invalid glob pattern: {}", e)),
@@ -2238,17 +2375,30 @@ fn glob_sync(pattern: &str, base_path: &std::path::Path, workspace: &std::path::
     let mut visited = 0usize;
     for entry in search_walker(base_path).filter_map(|e| e.ok()) {
         visited += 1;
-        if visited > GREP_MAX_VISITED || matches.len() >= COLLECT_CAP { break; }
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) { continue; }
+        if visited > GREP_MAX_VISITED || matches.len() >= COLLECT_CAP {
+            break;
+        }
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
         let path = entry.path();
-        if is_build_dir(path) { continue; }
-        let Ok(rel) = path.strip_prefix(base_path) else { continue };
+        if is_build_dir(path) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(base_path) else {
+            continue;
+        };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !pat.matches_path(std::path::Path::new(&rel_str)) { continue; }
-        let mtime = entry.metadata().ok()
+        if !pat.matches_path(std::path::Path::new(&rel_str)) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
             .and_then(|m| m.modified().ok())
             .unwrap_or(std::time::UNIX_EPOCH);
-        let display = path.strip_prefix(workspace)
+        let display = path
+            .strip_prefix(workspace)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
         matches.push((mtime, display));
@@ -2272,11 +2422,15 @@ pub struct GrepTool;
 
 #[async_trait]
 impl Tool for GrepTool {
-    fn name(&self) -> &str { "grep" }
+    fn name(&self) -> &str {
+        "grep"
+    }
     fn description(&self) -> &str {
         "Search file contents by regex; respects .gitignore. output_mode: content (path:line:text, default), files_with_matches, count. Supports context lines (-A/-B/-C), case-insensitive (-i) and multiline matching."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -2313,7 +2467,10 @@ impl Tool for GrepTool {
         let (before, after) = if ctx_lines > 0 {
             (ctx_lines, ctx_lines)
         } else {
-            (args["-B"].as_u64().unwrap_or(0) as usize, args["-A"].as_u64().unwrap_or(0) as usize)
+            (
+                args["-B"].as_u64().unwrap_or(0) as usize,
+                args["-A"].as_u64().unwrap_or(0) as usize,
+            )
         };
         let opts = GrepOptions {
             mode: match args["output_mode"].as_str().unwrap_or("content") {
@@ -2330,7 +2487,12 @@ impl Tool for GrepTool {
             },
             offset: args["offset"].as_u64().unwrap_or(0) as usize,
         };
-        let base_path = match resolve_safe_with(&ctx.workspace, &readonly_extra_roots(ctx), ctx.space_open(), &base) {
+        let base_path = match resolve_safe_with(
+            &ctx.workspace,
+            &readonly_extra_roots(ctx),
+            ctx.space_open(),
+            &base,
+        ) {
             Some(p) => p,
             None => return ToolOutput::err("Invalid path"),
         };
@@ -2338,7 +2500,18 @@ impl Tool for GrepTool {
         // Unbounded synchronous walk + file reads. Inline on a tokio worker this
         // starves every concurrent request; on the blocking pool it is merely
         // slow. See `grep_sync_opts` for the visit cap that keeps it bounded.
-        run_blocking(move || grep_sync_opts(re, &base_path, &include, &workspace, GREP_MAX_VISITED, &opts, multiline)).await
+        run_blocking(move || {
+            grep_sync_opts(
+                re,
+                &base_path,
+                &include,
+                &workspace,
+                GREP_MAX_VISITED,
+                &opts,
+                multiline,
+            )
+        })
+        .await
     }
 }
 
@@ -2360,7 +2533,13 @@ struct GrepOptions {
 
 impl Default for GrepOptions {
     fn default() -> Self {
-        Self { mode: GrepMode::Content, before: 0, after: 0, head_limit: 200, offset: 0 }
+        Self {
+            mode: GrepMode::Content,
+            before: 0,
+            after: 0,
+            head_limit: 200,
+            offset: 0,
+        }
     }
 }
 
@@ -2407,7 +2586,11 @@ fn grep_sync_opts(
     multiline: bool,
 ) -> ToolOutput {
     let mut results: Vec<String> = Vec::new();
-    let include_glob = if include.is_empty() { None } else { glob::Pattern::new(include).ok() };
+    let include_glob = if include.is_empty() {
+        None
+    } else {
+        glob::Pattern::new(include).ok()
+    };
     let mut visited = 0usize;
     let mut truncated_by_cap = false;
     // Result-entry accounting for offset/head_limit. One entry = one match
@@ -2423,22 +2606,40 @@ fn grep_sync_opts(
             truncated_by_cap = true;
             break;
         }
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) { continue; }
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
         let path = entry.path();
-        if is_build_dir(path) { continue; }
+        if is_build_dir(path) {
+            continue;
+        }
         if let Some(ref g) = include_glob {
-            let fname = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            if !g.matches(&fname) { continue; }
+            let fname = path
+                .file_name()
+                .map(|f| f.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !g.matches(&fname) {
+                continue;
+            }
         }
         // Size limit: skip files > 1MB
-        if entry.metadata().map(|m| m.len() > 1_048_576).unwrap_or(true) { continue; }
+        if entry
+            .metadata()
+            .map(|m| m.len() > 1_048_576)
+            .unwrap_or(true)
+        {
+            continue;
+        }
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(_) => continue,
         };
-        if crate::textcodec::looks_binary(&bytes) { continue; }
+        if crate::textcodec::looks_binary(&bytes) {
+            continue;
+        }
         let content = crate::textcodec::decode_with_bom(&bytes);
-        let rel = path.strip_prefix(workspace)
+        let rel = path
+            .strip_prefix(workspace)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().to_string());
 
@@ -2457,7 +2658,9 @@ fn grep_sync_opts(
                 }
             }
         }
-        if file_matches.is_empty() { continue; }
+        if file_matches.is_empty() {
+            continue;
+        }
 
         match opts.mode {
             GrepMode::Files => {
@@ -2480,12 +2683,19 @@ fn grep_sync_opts(
                 let mut kept_matches: Vec<(usize, String)> = Vec::new();
                 for (line_no, text) in &file_matches {
                     entries_seen += 1;
-                    if entries_seen <= opts.offset { continue; }
-                    if kept >= opts.head_limit { hit_limit = true; break; }
+                    if entries_seen <= opts.offset {
+                        continue;
+                    }
+                    if kept >= opts.head_limit {
+                        hit_limit = true;
+                        break;
+                    }
                     kept += 1;
                     kept_matches.push((*line_no, text.clone()));
                 }
-                if kept_matches.is_empty() { continue; }
+                if kept_matches.is_empty() {
+                    continue;
+                }
 
                 // Expand kept matches to line ranges (with context) and merge
                 // overlaps. Multiline matches carry their own text, so context
@@ -2494,7 +2704,10 @@ fn grep_sync_opts(
                 let mut ranges: Vec<(usize, usize)> = Vec::new();
                 for &(line_no, _) in &kept_matches {
                     let (lo, hi) = if with_context {
-                        (line_no.saturating_sub(opts.before).max(1), (line_no + opts.after).min(lines.len()))
+                        (
+                            line_no.saturating_sub(opts.before).max(1),
+                            (line_no + opts.after).min(lines.len()),
+                        )
                     } else {
                         (line_no, line_no)
                     };
@@ -2523,7 +2736,11 @@ fn grep_sync_opts(
                 }
             }
         }
-        let emitted = if opts.mode == GrepMode::Content { kept } else { results.len() };
+        let emitted = if opts.mode == GrepMode::Content {
+            kept
+        } else {
+            results.len()
+        };
         if emitted >= opts.head_limit {
             hit_limit = true;
             break;
@@ -2554,11 +2771,15 @@ pub struct LsTool;
 
 #[async_trait]
 impl Tool for LsTool {
-    fn name(&self) -> &str { "ls" }
+    fn name(&self) -> &str {
+        "ls"
+    }
     fn description(&self) -> &str {
         "List directory contents. Supports recursive tree view."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -2574,7 +2795,12 @@ impl Tool for LsTool {
         let base = args["path"].as_str().unwrap_or(".");
         let recursive = args["recursive"].as_bool().unwrap_or(false);
         let show_hidden = args["show_hidden"].as_bool().unwrap_or(false);
-        let base_path = match resolve_safe_with(&ctx.workspace, &readonly_extra_roots(ctx), ctx.space_open(), base) {
+        let base_path = match resolve_safe_with(
+            &ctx.workspace,
+            &readonly_extra_roots(ctx),
+            ctx.space_open(),
+            base,
+        ) {
             Some(p) => p,
             None => return ToolOutput::err("Invalid path"),
         };
@@ -2586,14 +2812,23 @@ impl Tool for LsTool {
             Self::tree(&base_path, "", &mut output, 0, 5, show_hidden);
         } else {
             let mut entries: Vec<_> = std::fs::read_dir(&base_path)
-                .into_iter().flatten().flatten()
+                .into_iter()
+                .flatten()
+                .flatten()
                 .collect();
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
                 let name = e.file_name().to_string_lossy().to_string();
-                if !show_hidden && name.starts_with('.') { continue; }
+                if !show_hidden && name.starts_with('.') {
+                    continue;
+                }
                 let suffix = if e.path().is_dir() { "/" } else { "" };
-                output.push(format!("[{}] {}{}", if e.path().is_dir() { "DIR" } else { "FILE" }, name, suffix));
+                output.push(format!(
+                    "[{}] {}{}",
+                    if e.path().is_dir() { "DIR" } else { "FILE" },
+                    name,
+                    suffix
+                ));
             }
         }
         if output.is_empty() {
@@ -2605,10 +2840,21 @@ impl Tool for LsTool {
 }
 
 impl LsTool {
-    fn tree(dir: &Path, prefix: &str, out: &mut Vec<String>, depth: usize, max_depth: usize, show_hidden: bool) {
-        if depth >= max_depth { return; }
+    fn tree(
+        dir: &Path,
+        prefix: &str,
+        out: &mut Vec<String>,
+        depth: usize,
+        max_depth: usize,
+        show_hidden: bool,
+    ) {
+        if depth >= max_depth {
+            return;
+        }
         let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .into_iter().flatten().flatten()
+            .into_iter()
+            .flatten()
+            .flatten()
             .filter(|e| show_hidden || !e.file_name().to_string_lossy().starts_with('.'))
             .collect();
         entries.sort_by_key(|e| (e.path().is_file(), e.file_name()));
@@ -2620,7 +2866,14 @@ impl LsTool {
             out.push(format!("{}{}{}{}", prefix, connector, name, suffix));
             if e.path().is_dir() {
                 let new_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
-                Self::tree(&e.path(), &new_prefix, out, depth + 1, max_depth, show_hidden);
+                Self::tree(
+                    &e.path(),
+                    &new_prefix,
+                    out,
+                    depth + 1,
+                    max_depth,
+                    show_hidden,
+                );
             }
         }
     }
@@ -2632,7 +2885,9 @@ pub struct TodoWriteTool;
 
 #[async_trait]
 impl Tool for TodoWriteTool {
-    fn name(&self) -> &str { "todowrite" }
+    fn name(&self) -> &str {
+        "todowrite"
+    }
     fn description(&self) -> &str {
         "Write/replace the task checklist (Markdown with checkboxes). Use for multi-step complex tasks."
     }
@@ -2716,6 +2971,19 @@ impl Tool for TodoWriteTool {
                 crate::todo::FORMAT_WARN
             ));
         }
+        // A checkbox row with no text (`- [x]`) is counted by the strict rule but
+        // invisible to the panel, so it is dropped before anything reaches disk.
+        // What is left must still hold a real row: prose, or a list made only of
+        // textless rows, would replace a valid file with one nobody can render.
+        let (content, dropped) = crate::todo::drop_textless_items(&content);
+        if crate::todo::measure(&content).total == 0 {
+            let reason = if dropped > 0 {
+                crate::todo::NOT_SAVED_TEXTLESS
+            } else {
+                "TODO not saved: no valid checklist item was found; the existing checklist was left unchanged."
+            };
+            return ToolOutput::err(format!("{reason}{}", crate::todo::FORMAT_WARN));
+        }
 
         if let Some(parent) = todo_file.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -2733,14 +3001,17 @@ impl Tool for TodoWriteTool {
                 // model reads here and the figure `/web/chat/todos` reports to the
                 // panel can no longer disagree about the same file.
                 let progress = crate::todo::measure(&body);
-                let mut out = String::from("TODO saved.");
-                out.push_str(&crate::todo::progress_footer(&progress, ctx.resume_calibration));
-                // The bug this guards against: `total == 0` used to fall through to
-                // "[继续] 还有未完成事项" — an unsatisfiable command that ran the
-                // session to max_turns. Report the real problem instead.
-                if progress.total == 0 {
-                    out.push_str(crate::todo::FORMAT_WARN);
-                }
+                // Never silent about rows that were removed: the model has to be
+                // able to tell "saved what I sent" from "saved a cleaned-up list".
+                let mut out = if dropped == 0 {
+                    String::from("TODO saved.")
+                } else {
+                    format!("TODO saved ({} textless task row(s) dropped).", dropped)
+                };
+                out.push_str(&crate::todo::progress_footer(
+                    &progress,
+                    ctx.resume_calibration,
+                ));
                 ToolOutput::ok(out)
             }
             Err(e) => ToolOutput::err(format!("Failed to write TODO: {}", e)),
@@ -2752,9 +3023,15 @@ pub struct TodoReadTool;
 
 #[async_trait]
 impl Tool for TodoReadTool {
-    fn name(&self) -> &str { "todoread" }
-    fn description(&self) -> &str { "Read the task checklist. Use it to sync execution progress and confirm the next step." }
-    fn readonly(&self) -> bool { true }
+    fn name(&self) -> &str {
+        "todoread"
+    }
+    fn description(&self) -> &str {
+        "Read the task checklist. Use it to sync execution progress and confirm the next step."
+    }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type": "object", "properties": {}, "required": []})
     }
@@ -2786,7 +3063,10 @@ impl Tool for TodoReadTool {
                 };
                 ToolOutput::ok(crate::todo::read_reply(&content, ctx.resume_calibration))
             }
-            Err(_) => ToolOutput::ok(crate::todo::EMPTY_LIST),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ToolOutput::ok(crate::todo::EMPTY_LIST)
+            }
+            Err(e) => ToolOutput::err(format!("Failed to read TODO: {}", e)),
         }
     }
 }
@@ -2820,7 +3100,9 @@ pub struct AskUserTool;
 
 #[async_trait]
 impl Tool for AskUserTool {
-    fn name(&self) -> &str { "ask_user" }
+    fn name(&self) -> &str {
+        "ask_user"
+    }
     fn description(&self) -> &str {
         // 契约 §1.1 主文案（Java 现有文案去重精简版，Rust 直接采用）。
         "Ask the user a structured question and wait for the answer. The user can click an option, type freely, or skip; the task stays suspended and resumes automatically once they answer.\n\
@@ -2873,11 +3155,8 @@ Discipline: 1) group several questions into one call (1-4); 2) flag the best pra
             // frontend uses it to recognize a re-delivered question frame as the
             // *same* round (keeping any answers already typed) rather than a new
             // one, and `question_answered` is paired against it on resume.
-            let frame = crate::protocol::Frame::question(
-                &ctx.session_id,
-                ctx.action_id(),
-                args.clone(),
-            );
+            let frame =
+                crate::protocol::Frame::question(&ctx.session_id, ctx.action_id(), args.clone());
             let _ = tx.send(frame);
         }
         ToolOutput::suspend_question()
@@ -2890,7 +3169,9 @@ pub struct CompleteTaskTool;
 
 #[async_trait]
 impl Tool for CompleteTaskTool {
-    fn name(&self) -> &str { "complete_task" }
+    fn name(&self) -> &str {
+        "complete_task"
+    }
     fn description(&self) -> &str {
         // 契约 §4.1 CN 文案（逐字一致）。
         "Submit the final user-facing summary and end this task. Call it only when all work is finished (or when you hit a blocker you cannot resolve and must report to the user). summary IS the final answer the user sees: write it in full once (conclusion, verification results, outstanding items), and do not output a duplicate summary afterwards. Do not call this tool while work remains unfinished or while a user choice/confirmation is pending — keep executing, or use ask_user instead."
@@ -2907,7 +3188,10 @@ impl Tool for CompleteTaskTool {
     async fn execute(&self, args: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
         // execute 返回 ok(summary)；ReAct 循环检测到成功执行后把 summary 作为
         // final_answer 直通 END（契约 §4.2）。空 summary 视为非法，返回错误不结束。
-        let summary = args.get("summary").and_then(|s| s.as_str()).unwrap_or_default();
+        let summary = args
+            .get("summary")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default();
         if summary.trim().is_empty() {
             return ToolOutput::err("complete_task did not end the task: summary is empty. Write the full final answer for the user (conclusion, verification results, outstanding items).");
         }
@@ -2921,11 +3205,15 @@ pub struct NowTool;
 
 #[async_trait]
 impl Tool for NowTool {
-    fn name(&self) -> &str { "now" }
+    fn name(&self) -> &str {
+        "now"
+    }
     fn description(&self) -> &str {
         "Get the current system date, time, weekday and timezone."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type": "object", "properties": {}, "required": []})
     }
@@ -2941,7 +3229,9 @@ pub struct MemoryExtractTool;
 
 #[async_trait]
 impl Tool for MemoryExtractTool {
-    fn name(&self) -> &str { "memory_extract" }
+    fn name(&self) -> &str {
+        "memory_extract"
+    }
     fn description(&self) -> &str {
         "Store memory as user_preference (365 days, global), project_rule (180 days, project), or experience (default, 90 days, scoped). Isolation off uses global. Same key overwrites."
     }
@@ -2997,11 +3287,15 @@ pub struct MemorySearchTool;
 
 #[async_trait]
 impl Tool for MemorySearchTool {
-    fn name(&self) -> &str { "memory_search" }
+    fn name(&self) -> &str {
+        "memory_search"
+    }
     fn description(&self) -> &str {
         "Semantic search over long-term memory (workspace plus global user preferences when isolation is enabled; global only when disabled). Entries use their configured TTL. Pass '*' to list all entries."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -3018,14 +3312,18 @@ impl Tool for MemorySearchTool {
         }
         let query = args["query"].as_str().unwrap_or_default();
         let top_k = args["topK"].as_u64().unwrap_or(5) as usize;
-        let results = crate::memory::MemoryStore::search_entries(ctx.memory_entries(), query, top_k);
+        let results =
+            crate::memory::MemoryStore::search_entries(ctx.memory_entries(), query, top_k);
         if results.is_empty() {
             return ToolOutput::ok("No matching memories found.");
         }
         let mut out: Vec<String> = Vec::new();
         for e in &results {
             let preview: String = e.content.chars().take(200).collect();
-            out.push(format!("- [{}] {} (Imp:{})\n  {}", e.key, e.title, e.importance, preview));
+            out.push(format!(
+                "- [{}] {} (Imp:{})\n  {}",
+                e.key, e.title, e.importance, preview
+            ));
         }
         ToolOutput::ok(out.join("\n"))
     }
@@ -3035,11 +3333,15 @@ pub struct MemoryRecallTool;
 
 #[async_trait]
 impl Tool for MemoryRecallTool {
-    fn name(&self) -> &str { "memory_recall" }
+    fn name(&self) -> &str {
+        "memory_recall"
+    }
     fn description(&self) -> &str {
         "Recall the full content of a memory entry by its exact key, using workspace-first scope with global user-preference fallback when isolation is enabled, or global scope otherwise. Entries obey their configured TTL."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -3073,9 +3375,12 @@ impl Tool for MemoryRecallTool {
             // failure mode — `ToolContext::memory_store` documents it), what the
             // store actually holds, and the keys closest to the request.
             None => {
-                let dir = ctx.memory_read_stores().iter()
+                let dir = ctx
+                    .memory_read_stores()
+                    .iter()
                     .map(|(store, _)| store.dir().display().to_string())
-                    .collect::<Vec<_>>().join(", ");
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let all = ctx.memory_entries();
                 // Score each candidate once, then rank. `f64` has no `Ord`, so this
                 // sorts with `partial_cmp` rather than `sort_by_key`.
@@ -3103,7 +3408,9 @@ impl Tool for MemoryRecallTool {
                     let keys: Vec<&str> = similar.iter().map(|(_, k)| *k).collect();
                     msg.push_str(&format!("\nSimilar keys: {}", keys.join(", ")));
                 }
-                msg.push_str("\nHint: use memory_search with keywords, or '*' to list all entries.");
+                msg.push_str(
+                    "\nHint: use memory_search with keywords, or '*' to list all entries.",
+                );
                 ToolOutput::err(msg)
             }
         }
@@ -3140,11 +3447,15 @@ pub struct RecallHistoryTool;
 
 #[async_trait]
 impl Tool for RecallHistoryTool {
-    fn name(&self) -> &str { "recall_history" }
+    fn name(&self) -> &str {
+        "recall_history"
+    }
     fn description(&self) -> &str {
         "Look back at earlier details, facts or long messages from this session. Use it when you need to recover specific information, IDs or data that appeared earlier in the conversation."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -3156,7 +3467,11 @@ impl Tool for RecallHistoryTool {
         })
     }
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
-        let query = args["query"].as_str().unwrap_or_default().trim().to_string();
+        let query = args["query"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         if query.is_empty() {
             return ToolOutput::ok("Provide a concrete keyword to look back through the history.");
         }
@@ -3168,10 +3483,15 @@ impl Tool for RecallHistoryTool {
         // folder itself; `load_messages_in` wants its parent (the sessions root)
         // plus the id, so passing the dir directly would double the `<id>`
         // segment and silently return nothing.
-        let (root, session_id) = match (ctx.session_dir.as_ref(), ctx.session_dir.as_ref().and_then(|d| d.parent())) {
+        let (root, session_id) = match (
+            ctx.session_dir.as_ref(),
+            ctx.session_dir.as_ref().and_then(|d| d.parent()),
+        ) {
             (Some(_), Some(parent)) => (parent.to_path_buf(), ctx.session_id.clone()),
             _ => {
-                return ToolOutput::ok("This session has no persisted history to look back through.");
+                return ToolOutput::ok(
+                    "This session has no persisted history to look back through.",
+                );
             }
         };
 
@@ -3250,11 +3570,15 @@ pub struct SkillReadTool;
 
 #[async_trait]
 impl Tool for SkillReadTool {
-    fn name(&self) -> &str { "skillread" }
+    fn name(&self) -> &str {
+        "skillread"
+    }
     fn description(&self) -> &str {
         "Read the full SKILL.md instructions of an installed skill by name. Call before executing a matching task."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -3283,10 +3607,7 @@ impl Tool for SkillReadTool {
             match skills.iter().find(|s| s.name == name) {
                 Some(s) => match crate::skills::read_skill_content(&s.dir) {
                     Some(body) => ToolOutput::ok(format!("# {}\n\n{}", s.title, body)),
-                    None => ToolOutput::err(format!(
-                        "Skill '{}' has no readable SKILL.md",
-                        name
-                    )),
+                    None => ToolOutput::err(format!("Skill '{}' has no readable SKILL.md", name)),
                 },
                 None => ToolOutput::err(format!("Skill not found: {}", name)),
             }
@@ -3306,7 +3627,15 @@ mod tests {
         include: &str,
         workspace: &std::path::Path,
     ) -> ToolOutput {
-        grep_sync_opts(re, base_path, include, workspace, GREP_MAX_VISITED, &GrepOptions::default(), false)
+        grep_sync_opts(
+            re,
+            base_path,
+            include,
+            workspace,
+            GREP_MAX_VISITED,
+            &GrepOptions::default(),
+            false,
+        )
     }
 
     /// `grep_sync_opts` with an explicit visit cap, exercised with a handful of
@@ -3318,7 +3647,15 @@ mod tests {
         workspace: &std::path::Path,
         max_visited: usize,
     ) -> ToolOutput {
-        grep_sync_opts(re, base_path, include, workspace, max_visited, &GrepOptions::default(), false)
+        grep_sync_opts(
+            re,
+            base_path,
+            include,
+            workspace,
+            max_visited,
+            &GrepOptions::default(),
+            false,
+        )
     }
 
     /// Scratch workspace, unique per test.
@@ -3402,13 +3739,18 @@ mod tests {
         )
         .await
         .expect("run_command hung on inherited stdio handles — the agent-browser bug is back");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10),
-            "root shell exited immediately; waiting for the daemon is the bug");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "root shell exited immediately; waiting for the daemon is the bug"
+        );
         assert_eq!(r.outcome, CommandOutcome::Exited);
         assert!(r.status.is_some(), "root exit status must be preserved");
         let text = format_command_result(&r).text;
-        assert!(text.contains("partial-before-detach"),
-            "partial output must survive: {}", text);
+        assert!(
+            text.contains("partial-before-detach"),
+            "partial output must survive: {}",
+            text
+        );
     }
 
     #[tokio::test]
@@ -3418,8 +3760,12 @@ mod tests {
         // far must still reach the model.
         let mut cmd = if cfg!(windows) {
             let mut p = Command::new("powershell");
-            p.args(["-NoProfile", "-NonInteractive", "-Command",
-                "Write-Output 'partial-before-timeout'; Start-Sleep -Seconds 30"]);
+            p.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Write-Output 'partial-before-timeout'; Start-Sleep -Seconds 30",
+            ]);
             p
         } else {
             let mut s = Command::new("sh");
@@ -3438,8 +3784,10 @@ mod tests {
         // wins deterministically.
         let r = run_command(cmd, 5_000, None).await;
         assert_eq!(r.outcome, CommandOutcome::TimedOut);
-        assert!(started.elapsed() < std::time::Duration::from_secs(15),
-            "timeout must not wait for the 30 s child");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "timeout must not wait for the 30 s child"
+        );
         let text = format_command_result(&r).text;
         assert!(text.contains("timed out"), "{}", text);
         assert!(text.contains("partial-before-timeout"), "{}", text);
@@ -3458,14 +3806,23 @@ mod tests {
                 _ => "echo HELLO-STDOUT; echo HELLO-STDERR >&2",
             }
         }), &ctx).await;
-        assert!(out.text.contains("HELLO-STDOUT"),
-            "stdout lost through file redirect: {}", out.text);
-        assert!(out.text.contains("HELLO-STDERR"),
-            "stderr lost through file redirect: {}", out.text);
+        assert!(
+            out.text.contains("HELLO-STDOUT"),
+            "stdout lost through file redirect: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("HELLO-STDERR"),
+            "stderr lost through file redirect: {}",
+            out.text
+        );
         // PowerShell's `Write-Error` exits 1; the POSIX branch exits 0. Either
         // way the renderer must surface the field, so assert its presence.
-        assert!(out.text.contains("[exit code:"),
-            "exit code missing: {}", out.text);
+        assert!(
+            out.text.contains("[exit code:"),
+            "exit code missing: {}",
+            out.text
+        );
     }
 
     #[tokio::test]
@@ -3486,16 +3843,23 @@ mod tests {
         )
         .await
         .expect("run_background must return the session id immediately");
-        let text = match out { ToolOutput { text, .. } => text };
-        let sid = text.split("session_id=").nth(1)
+        let text = match out {
+            ToolOutput { text, .. } => text,
+        };
+        let sid = text
+            .split("session_id=")
+            .nth(1)
             .and_then(|v| v.split_whitespace().next())
-            .expect("session id in background response").to_string();
+            .expect("session id in background response")
+            .to_string();
         // The reader task must finish (and unregister the gate) even though a
         // grandchild still holds the old pipe handles. Poll bash_output rather
         // than asserting on internal globals that other tests may also touch.
         let mut finished = false;
         for _ in 0..40 {
-            let r = BashOutputTool.execute(json!({ "session_id": sid }), &ctx).await;
+            let r = BashOutputTool
+                .execute(json!({ "session_id": sid }), &ctx)
+                .await;
             if r.text.starts_with("[finished]") {
                 assert!(r.text.contains("bg-partial"), "{}", r.text);
                 finished = true;
@@ -3503,7 +3867,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        assert!(finished, "background session never finished — gate stays armed forever");
+        assert!(
+            finished,
+            "background session never finished — gate stays armed forever"
+        );
     }
 
     /// 流式回归锚：后台任务运行中 bash_output 必须能看到已产生的输出。
@@ -3512,38 +3879,57 @@ mod tests {
     async fn bash_output_streams_while_running() {
         let s = Scratch::new("bg-stream");
         let ctx = tool_ctx_for(&s.0);
-        let out = BashTool.execute(json!({
-            // PowerShell may buffer redirected output until exit, so flush
-            // explicitly: this tests the kernel's streaming snapshot, not the
-            // shell's buffering policy. The POSIX branch streams naturally.
-            "command": match shell_kind() {
-                ShellKind::PowerShell =>
-                    "[Console]::Out.WriteLine('EARLY-LINE'); [Console]::Out.Flush(); \
-                     Start-Sleep -Seconds 3; Write-Output 'LATE-LINE'",
-                _ => "echo EARLY-LINE; sleep 3; echo LATE-LINE",
-            },
-            "run_in_background": true
-        }), &ctx).await;
-        let sid = out.text.split("session_id=").nth(1)
+        let out = BashTool
+            .execute(
+                json!({
+                    // PowerShell may buffer redirected output until exit, so flush
+                    // explicitly: this tests the kernel's streaming snapshot, not the
+                    // shell's buffering policy. The POSIX branch streams naturally.
+                    "command": match shell_kind() {
+                        ShellKind::PowerShell =>
+                            "[Console]::Out.WriteLine('EARLY-LINE'); [Console]::Out.Flush(); \
+                             Start-Sleep -Seconds 3; Write-Output 'LATE-LINE'",
+                        _ => "echo EARLY-LINE; sleep 3; echo LATE-LINE",
+                    },
+                    "run_in_background": true
+                }),
+                &ctx,
+            )
+            .await;
+        let sid = out
+            .text
+            .split("session_id=")
+            .nth(1)
             .and_then(|v| v.split_whitespace().next())
-            .expect("session id in background response").to_string();
+            .expect("session id in background response")
+            .to_string();
 
         let mut saw_early_running = false;
         for _ in 0..20 {
-            let r = BashOutputTool.execute(json!({ "session_id": sid }), &ctx).await;
+            let r = BashOutputTool
+                .execute(json!({ "session_id": sid }), &ctx)
+                .await;
             if r.text.starts_with("[running]") && r.text.contains("EARLY-LINE") {
-                assert!(!r.text.contains("LATE-LINE"), "late line must not exist yet: {}", r.text);
+                assert!(
+                    !r.text.contains("LATE-LINE"),
+                    "late line must not exist yet: {}",
+                    r.text
+                );
                 saw_early_running = true;
                 break;
             }
-            if r.text.starts_with("[finished]") { break; }
+            if r.text.starts_with("[finished]") {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         assert!(saw_early_running, "output must stream while the task runs");
 
         let mut finished = false;
         for _ in 0..40 {
-            let r = BashOutputTool.execute(json!({ "session_id": sid }), &ctx).await;
+            let r = BashOutputTool
+                .execute(json!({ "session_id": sid }), &ctx)
+                .await;
             if r.text.starts_with("[finished]") {
                 assert!(r.text.contains("LATE-LINE"), "{}", r.text);
                 finished = true;
@@ -3564,12 +3950,19 @@ mod tests {
         let mut ctx = tool_ctx_for(&s.0);
         ctx.access_mode = "default".into();
         ctx.hitl_approved = false;
-        let out = BashTool.execute(json!({
-            "command": "rm -rf build",
-            "timeout": 600000,
-            "run_in_background": true
-        }), &ctx).await;
-        let susp = out.suspend.expect("dangerous command must suspend for approval");
+        let out = BashTool
+            .execute(
+                json!({
+                    "command": "rm -rf build",
+                    "timeout": 600000,
+                    "run_in_background": true
+                }),
+                &ctx,
+            )
+            .await;
+        let susp = out
+            .suspend
+            .expect("dangerous command must suspend for approval");
         assert_eq!(susp.kind, crate::tools::SuspendKind::Hitl);
         assert_eq!(susp.command.as_deref(), Some("rm -rf build"));
         assert_eq!(susp.timeout_ms, Some(600000));
@@ -3590,19 +3983,35 @@ mod tests {
         ctx.access_override = Some(map.clone());
 
         // ① 无覆盖：default 快照下危险命令挂起（基线，证明门真的开着）
-        let out = BashTool.execute(json!({"command": "rm -rf build"}), &ctx).await;
+        let out = BashTool
+            .execute(json!({"command": "rm -rf build"}), &ctx)
+            .await;
         assert!(out.suspend.is_some(), "baseline: default tier must suspend");
 
         // ② 模拟运行中切档（picker 写共享 map）→ 同一 ctx 的下一次调用直接执行
-        map.lock().await.insert(ctx.session_id.clone(), "full".to_string());
-        let out = BashTool.execute(json!({"command": "rm -rf build"}), &ctx).await;
-        assert!(out.suspend.is_none(),
-            "mid-run switch to full must disarm the gate; got suspend: {:?}", out.suspend);
+        map.lock()
+            .await
+            .insert(ctx.session_id.clone(), "full".to_string());
+        let out = BashTool
+            .execute(json!({"command": "rm -rf build"}), &ctx)
+            .await;
+        assert!(
+            out.suspend.is_none(),
+            "mid-run switch to full must disarm the gate; got suspend: {:?}",
+            out.suspend
+        );
 
         // ③ 切回 default → 门重新生效（无 run 级免疫残留）
-        map.lock().await.insert(ctx.session_id.clone(), "default".to_string());
-        let out = BashTool.execute(json!({"command": "rm -rf build"}), &ctx).await;
-        assert!(out.suspend.is_some(), "switching back to default must re-arm the gate");
+        map.lock()
+            .await
+            .insert(ctx.session_id.clone(), "default".to_string());
+        let out = BashTool
+            .execute(json!({"command": "rm -rf build"}), &ctx)
+            .await;
+        assert!(
+            out.suspend.is_some(),
+            "switching back to default must re-arm the gate"
+        );
     }
 
     impl Drop for Scratch {
@@ -3638,7 +4047,11 @@ mod tests {
 
         let out = grep_sync(re("needle"), &s.0, "*.rs", &s.0);
         assert!(out.text.contains("a.rs"), "got: {}", out.text);
-        assert!(!out.text.contains("a.txt"), "include filter must exclude .txt: {}", out.text);
+        assert!(
+            !out.text.contains("a.txt"),
+            "include filter must exclude .txt: {}",
+            out.text
+        );
     }
 
     /// Hidden and build directories are skipped: searching them is both slow and
@@ -3654,7 +4067,12 @@ mod tests {
         let out = grep_sync(re("needle"), &s.0, "", &s.0);
         assert!(out.text.contains("src/real.rs"), "got: {}", out.text);
         for skipped in [".git", "node_modules", "target"] {
-            assert!(!out.text.contains(skipped), "{} must be skipped: {}", skipped, out.text);
+            assert!(
+                !out.text.contains(skipped),
+                "{} must be skipped: {}",
+                skipped,
+                out.text
+            );
         }
     }
 
@@ -3701,7 +4119,11 @@ mod tests {
         s.write("a.txt", "alpha\n");
         let out = grep_sync_capped(re("alpha"), &s.0, "", &s.0, 1000);
         assert!(out.text.contains("a.txt:1:alpha"));
-        assert!(!out.text.contains("search stopped"), "no cap warning expected: {}", out.text);
+        assert!(
+            !out.text.contains("search stopped"),
+            "no cap warning expected: {}",
+            out.text
+        );
     }
 
     /// Matches still truncate at 200, and that path returns early (before the
@@ -3709,7 +4131,10 @@ mod tests {
     #[test]
     fn grep_truncates_at_200_matches() {
         let s = Scratch::new("grep-200");
-        let body = (0..250).map(|i| format!("hit-{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (0..250)
+            .map(|i| format!("hit-{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("big.txt", &body);
 
         let out = grep_sync(re("hit-"), &s.0, "", &s.0);
@@ -3727,7 +4152,11 @@ mod tests {
 
         let out = grep_sync(re("needle"), &s.0, "", &s.0);
         assert!(out.text.contains("small.txt"), "got: {}", out.text);
-        assert!(!out.text.contains("huge.txt"), ">1MB file must be skipped: {}", out.text);
+        assert!(
+            !out.text.contains("huge.txt"),
+            ">1MB file must be skipped: {}",
+            out.text
+        );
     }
 
     // ─── grep 新模式（output_mode / 上下文 / -i / multiline / 分页）─────────
@@ -3739,13 +4168,29 @@ mod tests {
         s.write("b.rs", "needle\nneedle\n");
         s.write("c.rs", "nothing\n");
         let out = grep_sync_opts(
-            re("needle"), &s.0, "", &s.0, GREP_MAX_VISITED,
-            &GrepOptions { mode: GrepMode::Files, ..Default::default() }, false,
+            re("needle"),
+            &s.0,
+            "",
+            &s.0,
+            GREP_MAX_VISITED,
+            &GrepOptions {
+                mode: GrepMode::Files,
+                ..Default::default()
+            },
+            false,
         );
-        assert_eq!(out.text.lines().count(), 2, "one line per file: {}", out.text);
+        assert_eq!(
+            out.text.lines().count(),
+            2,
+            "one line per file: {}",
+            out.text
+        );
         assert!(out.text.contains("a.rs") && out.text.contains("b.rs"));
         assert!(!out.text.contains("c.rs"));
-        assert!(!out.text.contains("needle"), "files mode must not print content");
+        assert!(
+            !out.text.contains("needle"),
+            "files mode must not print content"
+        );
     }
 
     #[test]
@@ -3754,8 +4199,16 @@ mod tests {
         s.write("a.rs", "needle\nneedle\n");
         s.write("b.rs", "nothing\n");
         let out = grep_sync_opts(
-            re("needle"), &s.0, "", &s.0, GREP_MAX_VISITED,
-            &GrepOptions { mode: GrepMode::Count, ..Default::default() }, false,
+            re("needle"),
+            &s.0,
+            "",
+            &s.0,
+            GREP_MAX_VISITED,
+            &GrepOptions {
+                mode: GrepMode::Count,
+                ..Default::default()
+            },
+            false,
         );
         assert_eq!(out.text, "a.rs:2");
     }
@@ -3764,7 +4217,10 @@ mod tests {
     fn grep_case_insensitive() {
         let s = Scratch::new("grep-ci");
         s.write("a.rs", "Needle\n");
-        let ci = regex::RegexBuilder::new("needle").case_insensitive(true).build().unwrap();
+        let ci = regex::RegexBuilder::new("needle")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
         let out = grep_sync(ci, &s.0, "", &s.0);
         assert!(out.text.contains("a.rs:1:Needle"), "got: {}", out.text);
     }
@@ -3774,13 +4230,38 @@ mod tests {
         let s = Scratch::new("grep-ctx");
         s.write("a.rs", "l1\nl2\nMATCH\nl4\nl5\n");
         let out = grep_sync_opts(
-            re("MATCH"), &s.0, "", &s.0, GREP_MAX_VISITED,
-            &GrepOptions { before: 1, after: 1, ..Default::default() }, false,
+            re("MATCH"),
+            &s.0,
+            "",
+            &s.0,
+            GREP_MAX_VISITED,
+            &GrepOptions {
+                before: 1,
+                after: 1,
+                ..Default::default()
+            },
+            false,
         );
-        assert!(out.text.contains("a.rs-2-l2"), "before context: {}", out.text);
-        assert!(out.text.contains("a.rs:3:MATCH"), "match line: {}", out.text);
-        assert!(out.text.contains("a.rs-4-l4"), "after context: {}", out.text);
-        assert!(!out.text.contains("l1") && !out.text.contains("l5"), "context must be bounded: {}", out.text);
+        assert!(
+            out.text.contains("a.rs-2-l2"),
+            "before context: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("a.rs:3:MATCH"),
+            "match line: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("a.rs-4-l4"),
+            "after context: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("l1") && !out.text.contains("l5"),
+            "context must be bounded: {}",
+            out.text
+        );
     }
 
     #[test]
@@ -3788,30 +4269,73 @@ mod tests {
         let s = Scratch::new("grep-multiline");
         s.write("a.rs", "struct S {\n    field: u32,\n}\n");
         let ml = regex::RegexBuilder::new(r"struct S \{.*?field")
-            .dot_matches_new_line(true).build().unwrap();
-        let out = grep_sync_opts(ml, &s.0, "", &s.0, GREP_MAX_VISITED, &GrepOptions::default(), true);
+            .dot_matches_new_line(true)
+            .build()
+            .unwrap();
+        let out = grep_sync_opts(
+            ml,
+            &s.0,
+            "",
+            &s.0,
+            GREP_MAX_VISITED,
+            &GrepOptions::default(),
+            true,
+        );
         assert!(out.text.contains("a.rs:1:struct S {"), "got: {}", out.text);
-        assert!(out.text.contains("field"), "matched region must include the tail: {}", out.text);
+        assert!(
+            out.text.contains("field"),
+            "matched region must include the tail: {}",
+            out.text
+        );
     }
 
     #[test]
     fn grep_head_limit_and_offset() {
         let s = Scratch::new("grep-page");
-        let body = (0..10).map(|i| format!("m{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (0..10)
+            .map(|i| format!("m{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("a.txt", &body);
 
         let limited = grep_sync_opts(
-            re("m\\d"), &s.0, "", &s.0, GREP_MAX_VISITED,
-            &GrepOptions { head_limit: 3, ..Default::default() }, false,
+            re("m\\d"),
+            &s.0,
+            "",
+            &s.0,
+            GREP_MAX_VISITED,
+            &GrepOptions {
+                head_limit: 3,
+                ..Default::default()
+            },
+            false,
         );
-        assert_eq!(limited.text.lines().count(), 4, "3 matches + notice: {}", limited.text);
+        assert_eq!(
+            limited.text.lines().count(),
+            4,
+            "3 matches + notice: {}",
+            limited.text
+        );
         assert!(limited.text.contains("truncated at 3"));
 
         let page = grep_sync_opts(
-            re("m\\d"), &s.0, "", &s.0, GREP_MAX_VISITED,
-            &GrepOptions { head_limit: 3, offset: 2, ..Default::default() }, false,
+            re("m\\d"),
+            &s.0,
+            "",
+            &s.0,
+            GREP_MAX_VISITED,
+            &GrepOptions {
+                head_limit: 3,
+                offset: 2,
+                ..Default::default()
+            },
+            false,
         );
-        assert!(page.text.contains("a.txt:3:m2"), "offset must skip 2: {}", page.text);
+        assert!(
+            page.text.contains("a.txt:3:m2"),
+            "offset must skip 2: {}",
+            page.text
+        );
         assert!(page.text.contains("a.txt:5:m4"));
         assert!(!page.text.contains(":1:m0"));
     }
@@ -3827,7 +4351,11 @@ mod tests {
         s.write("kept.rs", "needle\n");
         let out = grep_sync(re("needle"), &s.0, "", &s.0);
         assert!(out.text.contains("kept.rs"), "got: {}", out.text);
-        assert!(!out.text.contains("ignored"), "gitignored dir must be skipped: {}", out.text);
+        assert!(
+            !out.text.contains("ignored"),
+            "gitignored dir must be skipped: {}",
+            out.text
+        );
     }
 
     // ─── glob ────────────────────────────────────────────────────────────────
@@ -3844,7 +4372,11 @@ mod tests {
         assert!(out.text.contains("src/a.rs"), "got: {}", out.text);
         assert!(out.text.contains("src/deep/b.rs"), "got: {}", out.text);
         assert!(!out.text.contains("readme.md"), "got: {}", out.text);
-        assert!(!out.text.contains('\\'), "paths must use forward slashes: {}", out.text);
+        assert!(
+            !out.text.contains('\\'),
+            "paths must use forward slashes: {}",
+            out.text
+        );
     }
 
     #[test]
@@ -3874,7 +4406,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         s.write("new.txt", "");
         let out = glob_sync("*.txt", &s.0, &s.0);
-        assert_eq!(out.text.lines().next().unwrap(), "new.txt", "got: {}", out.text);
+        assert_eq!(
+            out.text.lines().next().unwrap(),
+            "new.txt",
+            "got: {}",
+            out.text
+        );
     }
 
     // ─── run_blocking ────────────────────────────────────────────────────────
@@ -3904,9 +4441,11 @@ mod tests {
         let s = Scratch::new("grep-e2e");
         s.write("src/x.rs", "fn target_fn() {}\n");
 
-        let ctx = ToolContext {            access_override: None,
+        let ctx = ToolContext {
+            access_override: None,
             workspace: s.0.clone(),
             session_dir: None,
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -3942,11 +4481,14 @@ mod tests {
     /// this test, and the default tier is where it must hold. (A full-access
     /// main run deliberately lifts the boundary — see
     /// `grep_tool_follows_the_access_mode_tier` below.)
-    #[tokio::test]    async fn grep_tool_rejects_path_escaping_workspace() {
+    #[tokio::test]
+    async fn grep_tool_rejects_path_escaping_workspace() {
         let s = Scratch::new("grep-escape");
-        let ctx = ToolContext {            access_override: None,
+        let ctx = ToolContext {
+            access_override: None,
             workspace: s.0.clone(),
             session_dir: None,
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -3988,13 +4530,18 @@ mod tests {
         let s = Scratch::new("grep-tier");
         s.write("src/x.rs", "fn target_fn() {}\n");
         // A sibling directory OUTSIDE the workspace, with content to find.
-        let sibling = s.0.parent().unwrap().join(format!("{}-sibling", s.0.file_name().unwrap().to_string_lossy()));
+        let sibling = s.0.parent().unwrap().join(format!(
+            "{}-sibling",
+            s.0.file_name().unwrap().to_string_lossy()
+        ));
         std::fs::create_dir_all(sibling.join("src")).unwrap();
         std::fs::write(sibling.join("src").join("y.rs"), "fn target_fn() {}\n").unwrap();
 
-        let mut ctx = ToolContext {            access_override: None,
+        let mut ctx = ToolContext {
+            access_override: None,
             workspace: s.0.clone(),
             session_dir: None,
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -4020,7 +4567,11 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(!out.is_error, "full tier must reach outside the workspace, got: {}", out.text);
+        assert!(
+            !out.is_error,
+            "full tier must reach outside the workspace, got: {}",
+            out.text
+        );
         // Files outside the workspace display with their absolute path in
         // native separators (grep only slash-normalizes workspace-relative
         // displays), so assert on the absolute match line.
@@ -4079,9 +4630,11 @@ mod tests {
         let target_s = target.to_string_lossy().to_string();
         let dir_s = sibling.to_string_lossy().to_string();
 
-        let mut ctx = ToolContext {            access_override: None,
+        let mut ctx = ToolContext {
+            access_override: None,
             workspace: s.0.clone(),
             session_dir: None,
+            root_session_dir: None,
             session_id: "work-tier-all".into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -4102,35 +4655,79 @@ mod tests {
 
         // Both tiers run for every tool so a resolver that ignores `open`
         // entirely (or a call site hardcoded to either value) fails one half.
-        let out = ReadTool.execute(serde_json::json!({ "file_path": target_s }), &ctx).await;
-        assert!(!out.is_error, "read full tier must reach outside, got: {}", out.text);
-        assert!(out.text.contains("TARGET_MARK"), "read did not return the outside file: {}", out.text);
+        let out = ReadTool
+            .execute(serde_json::json!({ "file_path": target_s }), &ctx)
+            .await;
+        assert!(
+            !out.is_error,
+            "read full tier must reach outside, got: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("TARGET_MARK"),
+            "read did not return the outside file: {}",
+            out.text
+        );
         ctx.access_mode = "default".into();
-        let out = ReadTool.execute(serde_json::json!({ "file_path": target_s }), &ctx).await;
+        let out = ReadTool
+            .execute(serde_json::json!({ "file_path": target_s }), &ctx)
+            .await;
         assert!(out.is_error, "read default tier must stay contained");
 
         ctx.access_mode = "full".into();
-        let out = GlobTool.execute(serde_json::json!({ "pattern": "*.txt", "path": dir_s }), &ctx).await;
-        assert!(!out.is_error && out.text.contains("probe.txt"), "glob full tier: {}", out.text);
+        let out = GlobTool
+            .execute(
+                serde_json::json!({ "pattern": "*.txt", "path": dir_s }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            !out.is_error && out.text.contains("probe.txt"),
+            "glob full tier: {}",
+            out.text
+        );
         ctx.access_mode = "default".into();
-        let out = GlobTool.execute(serde_json::json!({ "pattern": "*.txt", "path": dir_s }), &ctx).await;
+        let out = GlobTool
+            .execute(
+                serde_json::json!({ "pattern": "*.txt", "path": dir_s }),
+                &ctx,
+            )
+            .await;
         assert!(out.is_error, "glob default tier must stay contained");
 
         ctx.access_mode = "full".into();
-        let out = LsTool.execute(serde_json::json!({ "path": dir_s }), &ctx).await;
-        assert!(!out.is_error && out.text.contains("probe.txt"), "ls full tier: {}", out.text);
+        let out = LsTool
+            .execute(serde_json::json!({ "path": dir_s }), &ctx)
+            .await;
+        assert!(
+            !out.is_error && out.text.contains("probe.txt"),
+            "ls full tier: {}",
+            out.text
+        );
         ctx.access_mode = "default".into();
-        let out = LsTool.execute(serde_json::json!({ "path": dir_s }), &ctx).await;
+        let out = LsTool
+            .execute(serde_json::json!({ "path": dir_s }), &ctx)
+            .await;
         assert!(out.is_error, "ls default tier must stay contained");
 
         let written = sibling.join("written.txt");
         let written_s = written.to_string_lossy().to_string();
         ctx.access_mode = "full".into();
         let out = WriteTool
-            .execute(serde_json::json!({ "file_path": written_s, "content": "WROTE\n" }), &ctx)
+            .execute(
+                serde_json::json!({ "file_path": written_s, "content": "WROTE\n" }),
+                &ctx,
+            )
             .await;
-        assert!(!out.is_error, "write full tier must reach outside, got: {}", out.text);
-        assert!(Path::new(&written).exists(), "write did not create the outside file");
+        assert!(
+            !out.is_error,
+            "write full tier must reach outside, got: {}",
+            out.text
+        );
+        assert!(
+            Path::new(&written).exists(),
+            "write did not create the outside file"
+        );
         let written_default = sibling.join("written_default.txt");
         ctx.access_mode = "default".into();
         let out = WriteTool
@@ -4140,25 +4737,39 @@ mod tests {
             )
             .await;
         assert!(out.is_error, "write default tier must stay contained");
-        assert!(!written_default.exists(), "default tier must not write outside");
+        assert!(
+            !written_default.exists(),
+            "default tier must not write outside"
+        );
 
         // `edit` requires a prior `read` of the exact path (filestate guard).
         let edited = sibling.join("edited.txt");
         let edited_s = edited.to_string_lossy().to_string();
         std::fs::write(&edited, "BEFORE\n").unwrap();
         ctx.access_mode = "full".into();
-        let _ = ReadTool.execute(serde_json::json!({ "file_path": edited_s }), &ctx).await;
+        let _ = ReadTool
+            .execute(serde_json::json!({ "file_path": edited_s }), &ctx)
+            .await;
         let out = EditTool
             .execute(
                 serde_json::json!({ "file_path": edited_s, "old_str": "BEFORE", "new_str": "AFTER" }),
                 &ctx,
             )
             .await;
-        assert!(!out.is_error, "edit full tier must reach outside, got: {}", out.text);
-        assert!(std::fs::read_to_string(&edited).unwrap().contains("AFTER"), "edit did not apply");
+        assert!(
+            !out.is_error,
+            "edit full tier must reach outside, got: {}",
+            out.text
+        );
+        assert!(
+            std::fs::read_to_string(&edited).unwrap().contains("AFTER"),
+            "edit did not apply"
+        );
         std::fs::write(&edited, "BEFORE\n").unwrap();
         ctx.access_mode = "default".into();
-        let _ = ReadTool.execute(serde_json::json!({ "file_path": edited_s }), &ctx).await;
+        let _ = ReadTool
+            .execute(serde_json::json!({ "file_path": edited_s }), &ctx)
+            .await;
         let out = EditTool
             .execute(
                 serde_json::json!({ "file_path": edited_s, "old_str": "BEFORE", "new_str": "AFTER" }),
@@ -4166,7 +4777,10 @@ mod tests {
             )
             .await;
         assert!(out.is_error, "edit default tier must stay contained");
-        assert!(!std::fs::read_to_string(&edited).unwrap().contains("AFTER"), "default tier must not edit outside");
+        assert!(
+            !std::fs::read_to_string(&edited).unwrap().contains("AFTER"),
+            "default tier must not edit outside"
+        );
 
         std::fs::remove_dir_all(&sibling).ok();
     }
@@ -4290,7 +4904,10 @@ mod tests {
                 "attachment body",
             )
             .unwrap();
-            Self { workspace, session_dir }
+            Self {
+                workspace,
+                session_dir,
+            }
         }
 
         fn uploads(&self) -> PathBuf {
@@ -4325,7 +4942,8 @@ mod tests {
     fn uploads_absolute_path_is_allowed_for_readonly_tools() {
         let f = UploadsFixture::new("abs");
         let abs = f.uploads().join("report.txt");
-        let got = resolve_safe_with(&f.workspace, &f.roots(), false, &abs.to_string_lossy()).unwrap();
+        let got =
+            resolve_safe_with(&f.workspace, &f.roots(), false, &abs.to_string_lossy()).unwrap();
         assert_eq!(got, abs);
     }
 
@@ -4354,8 +4972,15 @@ mod tests {
         // land on the real attachment under the session dir.
         let got = resolve_safe_with(&f.workspace, &[], false, "uploads/report.txt").unwrap();
         assert_eq!(got, f.workspace.join("uploads").join("report.txt"));
-        assert_ne!(got, f.uploads().join("report.txt"), "must not reach the real attachment");
-        assert!(!got.exists(), "the workspace has no uploads dir, so read answers File not found");
+        assert_ne!(
+            got,
+            f.uploads().join("report.txt"),
+            "must not reach the real attachment"
+        );
+        assert!(
+            !got.exists(),
+            "the workspace has no uploads dir, so read answers File not found"
+        );
 
         // An absolute path pointing at the session uploads is refused outright:
         // it is inside no allowed root.
@@ -4369,8 +4994,13 @@ mod tests {
         // Escaping the uploads dir must not be laundered by the extra root:
         // `uploads/../secret.txt` normalizes to `<sessionDir>/secret.txt`, which
         // is inside no allowed root.
-        assert!(resolve_safe_with(&f.workspace, &f.roots(), false, "uploads/../secret.txt").is_none());
-        assert!(resolve_safe_with(&f.workspace, &f.roots(), false, "uploads/../../etc/passwd").is_none());
+        assert!(
+            resolve_safe_with(&f.workspace, &f.roots(), false, "uploads/../secret.txt").is_none()
+        );
+        assert!(
+            resolve_safe_with(&f.workspace, &f.roots(), false, "uploads/../../etc/passwd")
+                .is_none()
+        );
         // An absolute path outside every allowed root is still refused.
         // `C:\...` is absolute only on Windows; on Unix it is a plain relative
         // name that resolves *inside* the workspace and is accepted, so the old
@@ -4400,9 +5030,11 @@ mod tests {
         let f = UploadsFixture::new("img");
         std::fs::write(f.workspace.join("shot.png"), tiny_png_bytes()).unwrap();
 
-        let ctx = ToolContext {            access_override: None,
+        let ctx = ToolContext {
+            access_override: None,
             workspace: f.workspace.clone(),
             session_dir: Some(f.session_dir.clone()),
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "c1".into(),
             run_id: "r1".into(),
@@ -4427,7 +5059,10 @@ mod tests {
         assert_eq!(1, out.image_urls.len(), "read(png) must carry the image");
         let url = &out.image_urls[0];
         assert!(url.starts_with("data:image/png;base64,"), "{}", url);
-        assert!(url.contains("iVBORw0KGgo"), "payload must be the real bytes");
+        assert!(
+            url.contains("iVBORw0KGgo"),
+            "payload must be the real bytes"
+        );
         assert!(out.text.contains("shot.png"), "text must name the path");
         assert!(out.text.contains("image/png"), "text must state the mime");
     }
@@ -4438,9 +5073,11 @@ mod tests {
         let f = UploadsFixture::new("img2");
         std::fs::write(f.workspace.join("photo.JPG"), tiny_png_bytes()).unwrap();
 
-        let ctx = ToolContext {            access_override: None,
+        let ctx = ToolContext {
+            access_override: None,
             workspace: f.workspace.clone(),
             session_dir: Some(f.session_dir.clone()),
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "c1".into(),
             run_id: "r1".into(),
@@ -4474,9 +5111,11 @@ mod tests {
         v[..8].copy_from_slice(&tiny_png_bytes()[..8]);
         std::fs::write(&big, v).unwrap();
 
-        let ctx = ToolContext {            access_override: None,
+        let ctx = ToolContext {
+            access_override: None,
             workspace: f.workspace.clone(),
             session_dir: Some(f.session_dir.clone()),
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "c1".into(),
             run_id: "r1".into(),
@@ -4499,8 +5138,16 @@ mod tests {
             .await;
         assert!(out.is_error, "oversize must be an error, not a silent drop");
         assert!(out.image_urls.is_empty());
-        assert!(out.text.contains("single-read limit"), "must explain the cap: {}", out.text);
-        assert!(out.text.contains("attachment channel"), "must point at the attachment channel: {}", out.text);
+        assert!(
+            out.text.contains("single-read limit"),
+            "must explain the cap: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("attachment channel"),
+            "must point at the attachment channel: {}",
+            out.text
+        );
     }
 
     /// 二进制文件明确拒绝（不再 lossy 解码出乱码），文本文件行为不变（回归锚）。
@@ -4510,9 +5157,11 @@ mod tests {
         std::fs::write(f.workspace.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
         std::fs::write(f.workspace.join("note.txt"), "hello").unwrap();
 
-        let ctx = ToolContext {            access_override: None,
+        let ctx = ToolContext {
+            access_override: None,
             workspace: f.workspace.clone(),
             session_dir: Some(f.session_dir.clone()),
+            root_session_dir: None,
             session_id: "work-test".into(),
             tool_call_id: "c1".into(),
             run_id: "r1".into(),
@@ -4549,9 +5198,11 @@ mod tests {
     // ─── read 三层上限 / BOM / 读状态 ────────────────────────────────────────
 
     fn plain_ctx(workspace: PathBuf) -> ToolContext {
-        ToolContext {            access_override: None,
+        ToolContext {
+            access_override: None,
             workspace,
             session_dir: None,
+            root_session_dir: None,
             session_id: "read-limits".into(),
             tool_call_id: "c1".into(),
             run_id: "r1".into(),
@@ -4574,23 +5225,45 @@ mod tests {
     #[tokio::test]
     async fn read_defaults_to_2000_lines_and_reports_truncation() {
         let s = Scratch::new("read-default-limit");
-        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (1..=2500)
+            .map(|i| format!("line-{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("big.txt", &body);
         let ctx = plain_ctx(s.0.clone());
 
-        let out = ReadTool.execute(json!({ "file_path": "big.txt" }), &ctx).await;
+        let out = ReadTool
+            .execute(json!({ "file_path": "big.txt" }), &ctx)
+            .await;
         assert!(!out.is_error);
-        assert!(out.text.contains("Lines 1-2000 of 2500"), "got: {}", &out.text[..200.min(out.text.len())]);
+        assert!(
+            out.text.contains("Lines 1-2000 of 2500"),
+            "got: {}",
+            &out.text[..200.min(out.text.len())]
+        );
         assert!(out.text.contains("line-2000"));
-        assert!(!out.text.contains("line-2001"), "default limit must stop at 2000");
-        assert!(out.text.contains("offset=2001"), "must tell how to continue: {}", out.text);
+        assert!(
+            !out.text.contains("line-2001"),
+            "default limit must stop at 2000"
+        );
+        assert!(
+            out.text.contains("offset=2001"),
+            "must tell how to continue: {}",
+            out.text
+        );
 
         // 显式 limit 仍然生效
         let page2 = ReadTool
-            .execute(json!({ "file_path": "big.txt", "offset": 2001, "limit": 500 }), &ctx)
+            .execute(
+                json!({ "file_path": "big.txt", "offset": 2001, "limit": 500 }),
+                &ctx,
+            )
             .await;
         assert!(page2.text.contains("Lines 2001-2500 of 2500"));
-        assert!(!page2.text.contains("[Truncated:"), "last page must not warn");
+        assert!(
+            !page2.text.contains("[Truncated:"),
+            "last page must not warn"
+        );
     }
 
     #[tokio::test]
@@ -4599,10 +5272,19 @@ mod tests {
         s.write("min.js", &"x".repeat(5000));
         let ctx = plain_ctx(s.0.clone());
 
-        let out = ReadTool.execute(json!({ "file_path": "min.js" }), &ctx).await;
+        let out = ReadTool
+            .execute(json!({ "file_path": "min.js" }), &ctx)
+            .await;
         assert!(!out.is_error);
-        assert!(out.text.contains("[line truncated: 5000 chars total]"), "got len {}", out.text.len());
-        assert!(out.text.len() < 3000, "one 5000-char line must not enter context whole");
+        assert!(
+            out.text.contains("[line truncated: 5000 chars total]"),
+            "got len {}",
+            out.text.len()
+        );
+        assert!(
+            out.text.len() < 3000,
+            "one 5000-char line must not enter context whole"
+        );
     }
 
     #[tokio::test]
@@ -4612,10 +5294,16 @@ mod tests {
         std::fs::write(s.0.join("huge.log"), &huge).unwrap();
         let ctx = plain_ctx(s.0.clone());
 
-        let out = ReadTool.execute(json!({ "file_path": "huge.log" }), &ctx).await;
+        let out = ReadTool
+            .execute(json!({ "file_path": "huge.log" }), &ctx)
+            .await;
         assert!(out.is_error);
         assert!(out.text.contains("too large"), "got: {}", out.text);
-        assert!(out.text.contains("bash"), "must point at an alternative: {}", out.text);
+        assert!(
+            out.text.contains("bash"),
+            "must point at an alternative: {}",
+            out.text
+        );
     }
 
     #[tokio::test]
@@ -4626,10 +5314,15 @@ mod tests {
         std::fs::write(s.0.join("bom.txt"), &bytes).unwrap();
         let ctx = plain_ctx(s.0.clone());
 
-        let out = ReadTool.execute(json!({ "file_path": "bom.txt" }), &ctx).await;
+        let out = ReadTool
+            .execute(json!({ "file_path": "bom.txt" }), &ctx)
+            .await;
         assert!(!out.is_error);
         assert!(out.text.contains("hello bom"));
-        assert!(!out.text.contains('\u{FEFF}'), "BOM must not leak into line 1");
+        assert!(
+            !out.text.contains('\u{FEFF}'),
+            "BOM must not leak into line 1"
+        );
 
         // read 之后 edit 的读前校验应当放行
         let resolved = resolve_safe(&ctx.workspace, false, "bom.txt").unwrap();
@@ -4645,11 +5338,17 @@ mod tests {
         let ctx = plain_ctx(s.0.clone());
 
         let out = EditTool
-            .execute(json!({ "file_path": "a.txt", "old_str": "hello", "new_str": "hi" }), &ctx)
+            .execute(
+                json!({ "file_path": "a.txt", "old_str": "hello", "new_str": "hi" }),
+                &ctx,
+            )
             .await;
         assert!(out.is_error);
         assert!(out.text.contains("not been read"), "got: {}", out.text);
-        assert_eq!(std::fs::read_to_string(s.0.join("a.txt")).unwrap(), "hello\n");
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("a.txt")).unwrap(),
+            "hello\n"
+        );
     }
 
     #[tokio::test]
@@ -4657,15 +5356,27 @@ mod tests {
         let s = Scratch::new("edit-stale");
         s.write("a.txt", "v1\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.txt" }), &ctx)
+                .await
+                .is_error
+        );
 
         // 外部修改（模拟用户编辑器 / git）
         std::fs::write(s.0.join("a.txt"), "v2\n").unwrap();
         let out = EditTool
-            .execute(json!({ "file_path": "a.txt", "old_str": "v1", "new_str": "v3" }), &ctx)
+            .execute(
+                json!({ "file_path": "a.txt", "old_str": "v1", "new_str": "v3" }),
+                &ctx,
+            )
             .await;
         assert!(out.is_error);
-        assert!(out.text.contains("modified since last read"), "got: {}", out.text);
+        assert!(
+            out.text.contains("modified since last read"),
+            "got: {}",
+            out.text
+        );
     }
 
     /// 旧缺陷回归锚：按行 trim 比较会把「中间行 2 空格缩进的多行 old_str」
@@ -4677,16 +5388,28 @@ mod tests {
         let s = Scratch::new("edit-indent");
         s.write("a.rs", "fn a() {\n    let x = 1;\n}\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.rs" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.rs" }), &ctx)
+                .await
+                .is_error
+        );
 
         let bad = EditTool
             .execute(json!({ "file_path": "a.rs", "old_str": "fn a() {\n  let x = 1;\n}", "new_str": "fn a() {\n  let x = 2;\n}" }), &ctx)
             .await;
-        assert!(bad.is_error, "wrong indentation must not match: {}", bad.text);
+        assert!(
+            bad.is_error,
+            "wrong indentation must not match: {}",
+            bad.text
+        );
 
         // 子串匹配保留匹配区之外的缩进
         let ok = EditTool
-            .execute(json!({ "file_path": "a.rs", "old_str": "let x = 1;", "new_str": "let x = 2;" }), &ctx)
+            .execute(
+                json!({ "file_path": "a.rs", "old_str": "let x = 1;", "new_str": "let x = 2;" }),
+                &ctx,
+            )
             .await;
         assert!(!ok.is_error, "got: {}", ok.text);
         assert_eq!(
@@ -4700,10 +5423,18 @@ mod tests {
         let s = Scratch::new("edit-multi");
         s.write("a.txt", "a\na\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.txt" }), &ctx)
+                .await
+                .is_error
+        );
 
         let one = EditTool
-            .execute(json!({ "file_path": "a.txt", "old_str": "a", "new_str": "b" }), &ctx)
+            .execute(
+                json!({ "file_path": "a.txt", "old_str": "a", "new_str": "b" }),
+                &ctx,
+            )
             .await;
         assert!(one.is_error);
         assert!(one.text.contains("2 locations"), "got: {}", one.text);
@@ -4712,7 +5443,10 @@ mod tests {
             .execute(json!({ "file_path": "a.txt", "old_str": "a", "new_str": "b", "replace_all": true }), &ctx)
             .await;
         assert!(!all.is_error, "got: {}", all.text);
-        assert_eq!(std::fs::read_to_string(s.0.join("a.txt")).unwrap(), "b\nb\n");
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("a.txt")).unwrap(),
+            "b\nb\n"
+        );
     }
 
     #[tokio::test]
@@ -4720,7 +5454,12 @@ mod tests {
         let s = Scratch::new("edit-crlf");
         std::fs::write(s.0.join("a.rs"), "fn a() {\r\n    let x = 1;\r\n}\r\n").unwrap();
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.rs" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.rs" }), &ctx)
+                .await
+                .is_error
+        );
 
         let out = EditTool
             .execute(json!({ "file_path": "a.rs", "old_str": "    let x = 1;\n", "new_str": "    let x = 2;" }), &ctx)
@@ -4738,7 +5477,12 @@ mod tests {
         let s = Scratch::new("edit-quotes");
         s.write("a.js", "const msg = \u{201C}hello\u{201D};\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.js" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.js" }), &ctx)
+                .await
+                .is_error
+        );
 
         let out = EditTool
             .execute(json!({ "file_path": "a.js", "old_str": "const msg = \"hello\";", "new_str": "const msg = \"hi\";" }), &ctx)
@@ -4759,10 +5503,20 @@ mod tests {
             .await;
         assert!(!w.is_error);
         let e = EditTool
-            .execute(json!({ "file_path": "new.txt", "old_str": "v1", "new_str": "v2" }), &ctx)
+            .execute(
+                json!({ "file_path": "new.txt", "old_str": "v1", "new_str": "v2" }),
+                &ctx,
+            )
             .await;
-        assert!(!e.is_error, "write must count as knowing the content: {}", e.text);
-        assert_eq!(std::fs::read_to_string(s.0.join("new.txt")).unwrap(), "v2\n");
+        assert!(
+            !e.is_error,
+            "write must count as knowing the content: {}",
+            e.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("new.txt")).unwrap(),
+            "v2\n"
+        );
     }
 
     // ─── write 覆盖已有文件 = 读-改-写，必须过同一道读前/新鲜度校验 ──────────
@@ -4779,8 +5533,15 @@ mod tests {
         let out = WriteTool
             .execute(json!({ "file_path": "fresh.txt", "content": "v1\n" }), &ctx)
             .await;
-        assert!(!out.is_error, "a file that does not exist yet cannot be stale: {}", out.text);
-        assert_eq!(std::fs::read_to_string(s.0.join("fresh.txt")).unwrap(), "v1\n");
+        assert!(
+            !out.is_error,
+            "a file that does not exist yet cannot be stale: {}",
+            out.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("fresh.txt")).unwrap(),
+            "v1\n"
+        );
     }
 
     #[tokio::test]
@@ -4790,7 +5551,10 @@ mod tests {
         let ctx = plain_ctx(s.0.clone());
 
         let out = WriteTool
-            .execute(json!({ "file_path": "a.txt", "content": "clobbered\n" }), &ctx)
+            .execute(
+                json!({ "file_path": "a.txt", "content": "clobbered\n" }),
+                &ctx,
+            )
             .await;
         assert!(out.is_error, "overwriting an unread file must be refused");
         assert!(out.text.contains("not been read"), "got: {}", out.text);
@@ -4806,7 +5570,12 @@ mod tests {
         let s = Scratch::new("write-stale");
         s.write("a.txt", "v1\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.txt" }), &ctx)
+                .await
+                .is_error
+        );
 
         // 另一个写者（并行子代理 / 用户编辑器 / git）落了盘。
         std::fs::write(s.0.join("a.txt"), "theirs\n").unwrap();
@@ -4814,8 +5583,15 @@ mod tests {
         let out = WriteTool
             .execute(json!({ "file_path": "a.txt", "content": "mine\n" }), &ctx)
             .await;
-        assert!(out.is_error, "overwriting someone else's fresh change must be refused");
-        assert!(out.text.contains("modified since last read"), "got: {}", out.text);
+        assert!(
+            out.is_error,
+            "overwriting someone else's fresh change must be refused"
+        );
+        assert!(
+            out.text.contains("modified since last read"),
+            "got: {}",
+            out.text
+        );
         assert_eq!(
             std::fs::read_to_string(s.0.join("a.txt")).unwrap(),
             "theirs\n",
@@ -4828,19 +5604,32 @@ mod tests {
         let s = Scratch::new("write-after-read");
         s.write("a.txt", "v1\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.txt" }), &ctx)
+                .await
+                .is_error
+        );
 
         let out = WriteTool
             .execute(json!({ "file_path": "a.txt", "content": "v2\n" }), &ctx)
             .await;
-        assert!(!out.is_error, "a fresh read legitimises the overwrite: {}", out.text);
+        assert!(
+            !out.is_error,
+            "a fresh read legitimises the overwrite: {}",
+            out.text
+        );
         assert_eq!(std::fs::read_to_string(s.0.join("a.txt")).unwrap(), "v2\n");
 
         // 刚写出的内容视同已读，可直接再覆盖。
         let again = WriteTool
             .execute(json!({ "file_path": "a.txt", "content": "v3\n" }), &ctx)
             .await;
-        assert!(!again.is_error, "write must count as knowing the content: {}", again.text);
+        assert!(
+            !again.is_error,
+            "write must count as knowing the content: {}",
+            again.text
+        );
         assert_eq!(std::fs::read_to_string(s.0.join("a.txt")).unwrap(), "v3\n");
     }
 
@@ -4852,17 +5641,25 @@ mod tests {
     #[tokio::test]
     async fn write_refuses_after_a_paginated_read() {
         let s = Scratch::new("write-paginated");
-        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (1..=2500)
+            .map(|i| format!("line-{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("big.txt", &body);
         let ctx = plain_ctx(s.0.clone());
 
-        let r = ReadTool.execute(json!({ "file_path": "big.txt" }), &ctx).await;
+        let r = ReadTool
+            .execute(json!({ "file_path": "big.txt" }), &ctx)
+            .await;
         assert!(!r.is_error, "got: {}", r.text);
 
         let w = WriteTool
             .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
             .await;
-        assert!(w.is_error, "a whole-file write over a partial read must be refused");
+        assert!(
+            w.is_error,
+            "a whole-file write over a partial read must be refused"
+        );
         assert!(w.text.contains("Only part of"), "got: {}", w.text);
         assert_eq!(
             std::fs::read_to_string(s.0.join("big.txt")).unwrap(),
@@ -4872,25 +5669,47 @@ mod tests {
 
         // edit 仍然是出路，refusal 文案也是这么指路的：局部读之后可以正常改。
         let e = EditTool
-            .execute(json!({ "file_path": "big.txt", "old_str": "line-1\n", "new_str": "LINE-1\n" }), &ctx)
+            .execute(
+                json!({ "file_path": "big.txt", "old_str": "line-1\n", "new_str": "LINE-1\n" }),
+                &ctx,
+            )
             .await;
-        assert!(!e.is_error, "edit must stay legal on a partial read: {}", e.text);
+        assert!(
+            !e.is_error,
+            "edit must stay legal on a partial read: {}",
+            e.text
+        );
     }
 
     /// 翻到底之后的整文件 write 必须放行——否则上一条就变成了新的死循环。
     #[tokio::test]
     async fn write_is_allowed_once_the_read_reaches_the_end() {
         let s = Scratch::new("write-paginated-ok");
-        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (1..=2500)
+            .map(|i| format!("line-{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("big.txt", &body);
         let ctx = plain_ctx(s.0.clone());
 
-        assert!(!ReadTool.execute(json!({ "file_path": "big.txt", "limit": 5000 }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "big.txt", "limit": 5000 }), &ctx)
+                .await
+                .is_error
+        );
         let w = WriteTool
             .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
             .await;
-        assert!(!w.is_error, "paging to the end must legitimise the overwrite: {}", w.text);
-        assert_eq!(std::fs::read_to_string(s.0.join("big.txt")).unwrap(), "mine\n");
+        assert!(
+            !w.is_error,
+            "paging to the end must legitimise the overwrite: {}",
+            w.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("big.txt")).unwrap(),
+            "mine\n"
+        );
     }
 
     /// 单行超宽被截断同样意味着「有内容没看到」，整文件覆盖必须拒绝。
@@ -4901,14 +5720,24 @@ mod tests {
         s.write("min.js", &body);
         let ctx = plain_ctx(s.0.clone());
 
-        let r = ReadTool.execute(json!({ "file_path": "min.js" }), &ctx).await;
+        let r = ReadTool
+            .execute(json!({ "file_path": "min.js" }), &ctx)
+            .await;
         assert!(!r.is_error, "got: {}", r.text);
-        assert!(r.text.contains("[line truncated"), "got len {}", r.text.len());
+        assert!(
+            r.text.contains("[line truncated"),
+            "got len {}",
+            r.text.len()
+        );
 
         let w = WriteTool
             .execute(json!({ "file_path": "min.js", "content": "mine\n" }), &ctx)
             .await;
-        assert!(w.is_error, "a truncated line means unseen content: {}", w.text);
+        assert!(
+            w.is_error,
+            "a truncated line means unseen content: {}",
+            w.text
+        );
         assert!(w.text.contains("Only part of"), "got: {}", w.text);
     }
 
@@ -4916,18 +5745,27 @@ mod tests {
     #[tokio::test]
     async fn write_refuses_after_a_tail_only_read() {
         let s = Scratch::new("write-tail-only");
-        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (1..=2500)
+            .map(|i| format!("line-{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("big.txt", &body);
         let ctx = plain_ctx(s.0.clone());
 
         // 只读最后 500 行：end == total，但开头的 2000 行从未出现。
-        let r = ReadTool.execute(json!({ "file_path": "big.txt", "offset": 2001 }), &ctx).await;
+        let r = ReadTool
+            .execute(json!({ "file_path": "big.txt", "offset": 2001 }), &ctx)
+            .await;
         assert!(!r.is_error, "got: {}", r.text);
 
         let w = WriteTool
             .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
             .await;
-        assert!(w.is_error, "a tail-only read leaves the head unseen: {}", w.text);
+        assert!(
+            w.is_error,
+            "a tail-only read leaves the head unseen: {}",
+            w.text
+        );
         assert!(w.text.contains("Only part of"), "got: {}", w.text);
         assert_eq!(std::fs::read_to_string(s.0.join("big.txt")).unwrap(), body);
     }
@@ -4936,20 +5774,35 @@ mod tests {
     #[tokio::test]
     async fn edit_does_not_unlock_a_whole_file_write_after_a_partial_read() {
         let s = Scratch::new("write-edit-upgrade");
-        let body = (1..=2500).map(|i| format!("line-{}", i)).collect::<Vec<_>>().join("\n");
+        let body = (1..=2500)
+            .map(|i| format!("line-{}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.write("big.txt", &body);
         let ctx = plain_ctx(s.0.clone());
 
-        assert!(!ReadTool.execute(json!({ "file_path": "big.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "big.txt" }), &ctx)
+                .await
+                .is_error
+        );
         let e = EditTool
-            .execute(json!({ "file_path": "big.txt", "old_str": "line-1\n", "new_str": "LINE-1\n" }), &ctx)
+            .execute(
+                json!({ "file_path": "big.txt", "old_str": "line-1\n", "new_str": "LINE-1\n" }),
+                &ctx,
+            )
             .await;
         assert!(!e.is_error, "got: {}", e.text);
 
         let w = WriteTool
             .execute(json!({ "file_path": "big.txt", "content": "mine\n" }), &ctx)
             .await;
-        assert!(w.is_error, "edit must not upgrade a partial read: {}", w.text);
+        assert!(
+            w.is_error,
+            "edit must not upgrade a partial read: {}",
+            w.text
+        );
         assert!(w.text.contains("Only part of"), "got: {}", w.text);
     }
 
@@ -4964,7 +5817,12 @@ mod tests {
         let s = Scratch::new("edit-section");
         s.write("a.txt", "v1\n");
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "a.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "a.txt" }), &ctx)
+                .await
+                .is_error
+        );
 
         let path = s.0.join("a.txt");
         let held = crate::tools::filestate::lock_path(&path).await;
@@ -4973,7 +5831,10 @@ mod tests {
         let ctx2 = plain_ctx(s.0.clone());
         let waiter = tokio::spawn(async move {
             EditTool
-                .execute(json!({ "file_path": "a.txt", "old_str": "v1", "new_str": "v2" }), &ctx2)
+                .execute(
+                    json!({ "file_path": "a.txt", "old_str": "v1", "new_str": "v2" }),
+                    &ctx2,
+                )
                 .await
         });
 
@@ -5000,11 +5861,16 @@ mod tests {
         let bin = s.0.join("blob.bin");
         std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
         let ctx = plain_ctx(s.0.clone());
-        let r = ReadTool.execute(json!({ "file_path": "blob.bin" }), &ctx).await;
+        let r = ReadTool
+            .execute(json!({ "file_path": "blob.bin" }), &ctx)
+            .await;
         assert!(r.is_error, "read must still refuse binary content");
 
         let w = WriteTool
-            .execute(json!({ "file_path": "blob.bin", "content": "now text\n" }), &ctx)
+            .execute(
+                json!({ "file_path": "blob.bin", "content": "now text\n" }),
+                &ctx,
+            )
             .await;
         assert!(
             !w.is_error,
@@ -5018,12 +5884,21 @@ mod tests {
         let img = s2.0.join("shot.png");
         std::fs::write(&img, tiny_png_bytes()).unwrap();
         let ctx2 = plain_ctx(s2.0.clone());
-        let r2 = ReadTool.execute(json!({ "file_path": "shot.png" }), &ctx2).await;
+        let r2 = ReadTool
+            .execute(json!({ "file_path": "shot.png" }), &ctx2)
+            .await;
         assert!(!r2.is_error, "read(png) must succeed: {}", r2.text);
         let w2 = WriteTool
-            .execute(json!({ "file_path": "shot.png", "content": "replaced\n" }), &ctx2)
+            .execute(
+                json!({ "file_path": "shot.png", "content": "replaced\n" }),
+                &ctx2,
+            )
             .await;
-        assert!(!w2.is_error, "write over a read image must not deadlock: {}", w2.text);
+        assert!(
+            !w2.is_error,
+            "write over a read image must not deadlock: {}",
+            w2.text
+        );
     }
 
     /// 死循环的另一半：记账之后保护不能失效——read 拒绝之后文件被别人改了，
@@ -5034,16 +5909,35 @@ mod tests {
         let bin = s.0.join("blob.bin");
         std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
         let ctx = plain_ctx(s.0.clone());
-        assert!(ReadTool.execute(json!({ "file_path": "blob.bin" }), &ctx).await.is_error);
+        assert!(
+            ReadTool
+                .execute(json!({ "file_path": "blob.bin" }), &ctx)
+                .await
+                .is_error
+        );
         // 另一个写者落盘。
         std::fs::write(&bin, [9u8, 9, 9]).unwrap();
 
         let w = WriteTool
-            .execute(json!({ "file_path": "blob.bin", "content": "mine\n" }), &ctx)
+            .execute(
+                json!({ "file_path": "blob.bin", "content": "mine\n" }),
+                &ctx,
+            )
             .await;
-        assert!(w.is_error, "a stale refused read must still block the overwrite");
-        assert!(w.text.contains("modified since last read"), "got: {}", w.text);
-        assert_eq!(std::fs::read(&bin).unwrap(), vec![9u8, 9, 9], "their change must survive");
+        assert!(
+            w.is_error,
+            "a stale refused read must still block the overwrite"
+        );
+        assert!(
+            w.text.contains("modified since last read"),
+            "got: {}",
+            w.text
+        );
+        assert_eq!(
+            std::fs::read(&bin).unwrap(),
+            vec![9u8, 9, 9],
+            "their change must survive"
+        );
     }
 
     /// 锁键稳定性：write 新建「尚不存在的子目录」里的文件时，父目录必须在加锁前
@@ -5053,10 +5947,16 @@ mod tests {
         let s = Scratch::new("write-mkdir-lock");
         let ctx = plain_ctx(s.0.clone());
         let out = WriteTool
-            .execute(json!({ "file_path": "deep/nested/new.txt", "content": "v1\n" }), &ctx)
+            .execute(
+                json!({ "file_path": "deep/nested/new.txt", "content": "v1\n" }),
+                &ctx,
+            )
             .await;
         assert!(!out.is_error, "got: {}", out.text);
-        assert_eq!(std::fs::read_to_string(s.0.join("deep/nested/new.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            std::fs::read_to_string(s.0.join("deep/nested/new.txt")).unwrap(),
+            "v1\n"
+        );
 
         // 文件已存在后再写同一路径：两者必须落在同一把锁上。
         let path = s.0.join("deep/nested/new.txt");
@@ -5070,7 +5970,10 @@ mod tests {
         });
         tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst), "second writer got a different lock");
+        assert!(
+            !entered.load(std::sync::atomic::Ordering::SeqCst),
+            "second writer got a different lock"
+        );
         drop(held);
         waiter.await.unwrap();
     }
@@ -5082,16 +5985,27 @@ mod tests {
         bytes.extend_from_slice(b"hello\n");
         std::fs::write(s.0.join("bom.txt"), &bytes).unwrap();
         let ctx = plain_ctx(s.0.clone());
-        assert!(!ReadTool.execute(json!({ "file_path": "bom.txt" }), &ctx).await.is_error);
+        assert!(
+            !ReadTool
+                .execute(json!({ "file_path": "bom.txt" }), &ctx)
+                .await
+                .is_error
+        );
 
         let noop = EditTool
-            .execute(json!({ "file_path": "bom.txt", "old_str": "hello", "new_str": "hello" }), &ctx)
+            .execute(
+                json!({ "file_path": "bom.txt", "old_str": "hello", "new_str": "hello" }),
+                &ctx,
+            )
             .await;
         assert!(noop.is_error);
         assert!(noop.text.contains("identical"), "got: {}", noop.text);
 
         let out = EditTool
-            .execute(json!({ "file_path": "bom.txt", "old_str": "hello", "new_str": "hi" }), &ctx)
+            .execute(
+                json!({ "file_path": "bom.txt", "old_str": "hello", "new_str": "hi" }),
+                &ctx,
+            )
             .await;
         assert!(!out.is_error, "got: {}", out.text);
         let after = std::fs::read(s.0.join("bom.txt")).unwrap();
@@ -5105,7 +6019,8 @@ mod tests {
         // A sibling directory of uploads must NOT inherit the session base, or
         // `<sessionDir>/messages/<sid>.messages.ndjson` would become readable
         // through this door. It resolves against the workspace instead.
-        let sibling = resolve_safe_with(&f.workspace, &f.roots(), false, "messages/x.ndjson").unwrap();
+        let sibling =
+            resolve_safe_with(&f.workspace, &f.roots(), false, "messages/x.ndjson").unwrap();
         assert_eq!(sibling, f.workspace.join("messages").join("x.ndjson"));
         assert_ne!(
             sibling,
@@ -5113,7 +6028,8 @@ mod tests {
             "session-relative base must apply to uploads/ only"
         );
         // `./uploads/...` is the same reference with a leading `./`.
-        let got = resolve_safe_with(&f.workspace, &f.roots(), false, "./uploads/report.txt").unwrap();
+        let got =
+            resolve_safe_with(&f.workspace, &f.roots(), false, "./uploads/report.txt").unwrap();
         assert_eq!(got, f.uploads().join("report.txt"));
     }
 
@@ -5127,7 +6043,9 @@ mod tests {
         let src = include_str!("mod.rs");
 
         fn execute_body(src: &str, tool: &str) -> String {
-            let start = src.find(tool).unwrap_or_else(|| panic!("{} not found", tool));
+            let start = src
+                .find(tool)
+                .unwrap_or_else(|| panic!("{} not found", tool));
             let rest = &src[start..];
             let exec = rest
                 .find("async fn execute")
@@ -5142,15 +6060,60 @@ mod tests {
                 wend -= 1;
             }
             let window = &rest[..wend];
-            let end = window
-                .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(window.len());
+            let end = window.rfind('\n').map(|i| i + 1).unwrap_or(window.len());
             rest[exec..end]
                 .lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
                 .collect::<Vec<_>>()
                 .join("\n")
+        }
+
+        // Every `resolve_safe*` call in an execute body, as the text from the
+        // callee to the parenthesis that closes its argument list.
+        //
+        // Whitespace-insensitive on purpose: rustfmt wraps these calls over
+        // several lines, so a per-line check would see only the callee and
+        // report a correct call as a violation.
+        fn resolve_calls(body: &str) -> Vec<(String, bool)> {
+            let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut calls = Vec::new();
+            let mut from = 0;
+            while let Some(pos) = flat[from..].find("resolve_safe") {
+                let at = from + pos;
+                let rest = &flat[at..];
+                let (callee, is_with) = if rest.starts_with("resolve_safe_with(") {
+                    ("resolve_safe_with(", true)
+                } else if rest.starts_with("resolve_safe(") {
+                    ("resolve_safe(", false)
+                } else {
+                    panic!(
+                        "unexpected resolver reference: {:?}",
+                        rest.chars().take(60).collect::<String>()
+                    )
+                };
+                // Stop at the parenthesis that closes THIS call — a fixed
+                // window could spill into unrelated code and pass by accident.
+                // The callee's own `(` is already open, so start at depth 1:
+                // otherwise the first nested call's `)` would end it early.
+                let mut depth = 1usize;
+                let mut end = callee.len();
+                for (i, byte) in rest.as_bytes()[callee.len()..].iter().enumerate() {
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = callee.len() + i + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                calls.push((rest[..end].to_string(), is_with));
+                from = at + end;
+            }
+            calls
         }
 
         for tool in [
@@ -5159,24 +6122,25 @@ mod tests {
             "impl Tool for GrepTool",
             "impl Tool for LsTool",
         ] {
-            let body = execute_body(src, tool);
-            let calls: Vec<&str> = body.lines().filter(|l| l.contains("resolve_safe")).collect();
+            let calls = resolve_calls(&execute_body(src, tool));
             assert!(!calls.is_empty(), "{} never resolves a path", tool);
-            assert!(
-                calls.iter().all(|l| l.contains("resolve_safe_with") && l.contains("readonly_extra_roots")),
-                "{} must resolve via resolve_safe_with + readonly_extra_roots, got {:?}",
-                tool,
-                calls
-            );
-            // The access tier is a property of the CALL SITE: a `false` here
-            // silently restores the reported "full access, still Invalid path"
-            // defect for this one tool while the other five keep working.
-            assert!(
-                calls.iter().all(|l| l.contains("ctx.space_open()")),
-                "{} must pass ctx.space_open() to the resolver, got {:?}",
-                tool,
-                calls
-            );
+            for (call, is_with) in &calls {
+                assert!(
+                    *is_with && call.contains("readonly_extra_roots"),
+                    "{} must resolve via resolve_safe_with + readonly_extra_roots, got {:?}",
+                    tool,
+                    calls
+                );
+                // The access tier is a property of the CALL SITE: a `false` here
+                // silently restores the reported "full access, still Invalid path"
+                // defect for this one tool while the other five keep working.
+                assert!(
+                    call.contains("ctx.space_open()"),
+                    "{} must pass ctx.space_open() to the resolver, got {:?}",
+                    tool,
+                    calls
+                );
+            }
         }
 
         for tool in ["impl Tool for WriteTool", "impl Tool for EditTool"] {
@@ -5186,14 +6150,21 @@ mod tests {
                 "{} must NOT be given the extra read roots (write stays workspace-bound)",
                 tool
             );
-            let calls: Vec<&str> = body.lines().filter(|l| l.contains("resolve_safe(")).collect();
+            let calls = resolve_calls(&body);
             assert!(!calls.is_empty(), "{} never resolves a path", tool);
-            assert!(
-                calls.iter().all(|l| l.contains("ctx.space_open()")),
-                "{} must pass ctx.space_open() to the resolver, got {:?}",
-                tool,
-                calls
-            );
+            for (call, is_with) in &calls {
+                assert!(
+                    !*is_with,
+                    "{} must keep the strict resolve_safe, got {:?}",
+                    tool, calls
+                );
+                assert!(
+                    call.contains("ctx.space_open()"),
+                    "{} must pass ctx.space_open() to the resolver, got {:?}",
+                    tool,
+                    calls
+                );
+            }
         }
     }
 
@@ -5210,9 +6181,13 @@ mod tests {
         let mut settings = crate::config::Settings::default();
         settings.general.memory_enabled = enabled;
         settings.general.memory_isolation = isolation;
-        ToolContext {            access_override: None,
-            workspace: root.map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/kernel/workspace")),
+        ToolContext {
+            access_override: None,
+            workspace: root
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("/kernel/workspace")),
             session_dir: root.map(|p| p.join(".gwork").join("sessions").join(sid)),
+            root_session_dir: None,
             session_id: sid.into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -5246,7 +6221,11 @@ mod tests {
         }
     }
 
-    fn entry_kind(key: &str, kind: crate::memory::MemoryKind, content: &str) -> crate::memory::MemoryEntry {
+    fn entry_kind(
+        key: &str,
+        kind: crate::memory::MemoryKind,
+        content: &str,
+    ) -> crate::memory::MemoryEntry {
         let mut value = entry(key);
         value.kind = kind;
         value.ttl = kind.ttl_seconds();
@@ -5272,10 +6251,18 @@ mod tests {
         let root = s.0.join("project-a");
         let ctx = project_ctx(&root, "memory-extract");
 
-        let empty = MemoryExtractTool.execute(json!({
-            "key": "empty-fact", "title": "invalid", "fact": "  ", "importance": 5
-        }), &ctx).await;
-        assert!(empty.is_error, "empty facts must be rejected rather than reported saved");
+        let empty = MemoryExtractTool
+            .execute(
+                json!({
+                    "key": "empty-fact", "title": "invalid", "fact": "  ", "importance": 5
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            empty.is_error,
+            "empty facts must be rejected rather than reported saved"
+        );
 
         for (key, kind) in [
             ("default-experience", None),
@@ -5300,21 +6287,55 @@ mod tests {
         let workspace_entries = workspace.load_all();
         let global_entries = global.load_all();
         for key in ["default-experience", "project-rule"] {
-            assert!(workspace_entries.iter().any(|e| e.key == key), "{} must be in workspace", key);
+            assert!(
+                workspace_entries.iter().any(|e| e.key == key),
+                "{} must be in workspace",
+                key
+            );
         }
-        assert!(global_entries.iter().any(|e| e.key == "user-preference"), "preference must be global");
+        assert!(
+            global_entries.iter().any(|e| e.key == "user-preference"),
+            "preference must be global"
+        );
         assert!(!workspace_entries.iter().any(|e| e.key == "user-preference"));
-        assert_eq!(workspace_entries.iter().find(|e| e.key == "default-experience").unwrap().kind,
-            crate::memory::MemoryKind::Experience);
-        assert_eq!(workspace_entries.iter().find(|e| e.key == "default-experience").unwrap().ttl,
-            crate::memory::MemoryKind::Experience.ttl_seconds());
-        assert_eq!(workspace_entries.iter().find(|e| e.key == "project-rule").unwrap().ttl,
-            crate::memory::MemoryKind::ProjectRule.ttl_seconds());
-        assert_eq!(global_entries.iter().find(|e| e.key == "user-preference").unwrap().ttl,
-            crate::memory::MemoryKind::UserPreference.ttl_seconds());
+        assert_eq!(
+            workspace_entries
+                .iter()
+                .find(|e| e.key == "default-experience")
+                .unwrap()
+                .kind,
+            crate::memory::MemoryKind::Experience
+        );
+        assert_eq!(
+            workspace_entries
+                .iter()
+                .find(|e| e.key == "default-experience")
+                .unwrap()
+                .ttl,
+            crate::memory::MemoryKind::Experience.ttl_seconds()
+        );
+        assert_eq!(
+            workspace_entries
+                .iter()
+                .find(|e| e.key == "project-rule")
+                .unwrap()
+                .ttl,
+            crate::memory::MemoryKind::ProjectRule.ttl_seconds()
+        );
+        assert_eq!(
+            global_entries
+                .iter()
+                .find(|e| e.key == "user-preference")
+                .unwrap()
+                .ttl,
+            crate::memory::MemoryKind::UserPreference.ttl_seconds()
+        );
 
         let no_root = memory_ctx(None, true, true, "memory-extract-no-root");
-        for (key, kind) in [("no-root-rule", "project_rule"), ("no-root-experience", "experience")] {
+        for (key, kind) in [
+            ("no-root-rule", "project_rule"),
+            ("no-root-experience", "experience"),
+        ] {
             let out = MemoryExtractTool.execute(json!({
                 "key": key, "title": key, "fact": "global fallback", "importance": 5, "kind": kind
             }), &no_root).await;
@@ -5322,10 +6343,15 @@ mod tests {
         }
         let no_root_entries = crate::memory::MemoryStore::global().load_all();
         assert!(no_root_entries.iter().any(|e| e.key == "no-root-rule"));
-        assert!(no_root_entries.iter().any(|e| e.key == "no-root-experience"));
+        assert!(no_root_entries
+            .iter()
+            .any(|e| e.key == "no-root-experience"));
 
         let shared = memory_ctx(Some(&root), true, false, "memory-extract-shared");
-        for (key, kind) in [("shared-rule", "project_rule"), ("shared-experience", "experience")] {
+        for (key, kind) in [
+            ("shared-rule", "project_rule"),
+            ("shared-experience", "experience"),
+        ] {
             let out = MemoryExtractTool.execute(json!({
                 "key": key, "title": key, "fact": "global only", "importance": 5, "kind": kind
             }), &shared).await;
@@ -5334,7 +6360,10 @@ mod tests {
         let global_entries = crate::memory::MemoryStore::global().load_all();
         assert!(global_entries.iter().any(|e| e.key == "shared-rule"));
         assert!(global_entries.iter().any(|e| e.key == "shared-experience"));
-        assert!(!workspace.load_all().iter().any(|e| e.key == "shared-rule" || e.key == "shared-experience"));
+        assert!(!workspace
+            .load_all()
+            .iter()
+            .any(|e| e.key == "shared-rule" || e.key == "shared-experience"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5344,40 +6373,113 @@ mod tests {
         let root = s.0.join("project-a");
         let workspace = crate::memory::MemoryStore::workspace(&root);
         let global = crate::memory::MemoryStore::global();
-        workspace.store(&entry_kind("conflict", crate::memory::MemoryKind::ProjectRule, "workspace version only")).unwrap();
-        workspace.store(&entry_kind("workspace-only", crate::memory::MemoryKind::Experience, "workspace-visible-token")).unwrap();
-        global.store(&entry_kind("conflict", crate::memory::MemoryKind::UserPreference, "global-only-match")).unwrap();
-        global.store(&entry_kind("global-preference", crate::memory::MemoryKind::UserPreference, "preference-visible-token")).unwrap();
-        global.store(&entry_kind("global-experience", crate::memory::MemoryKind::Experience, "experience-hidden-token")).unwrap();
+        workspace
+            .store(&entry_kind(
+                "conflict",
+                crate::memory::MemoryKind::ProjectRule,
+                "workspace version only",
+            ))
+            .unwrap();
+        workspace
+            .store(&entry_kind(
+                "workspace-only",
+                crate::memory::MemoryKind::Experience,
+                "workspace-visible-token",
+            ))
+            .unwrap();
+        global
+            .store(&entry_kind(
+                "conflict",
+                crate::memory::MemoryKind::UserPreference,
+                "global-only-match",
+            ))
+            .unwrap();
+        global
+            .store(&entry_kind(
+                "global-preference",
+                crate::memory::MemoryKind::UserPreference,
+                "preference-visible-token",
+            ))
+            .unwrap();
+        global
+            .store(&entry_kind(
+                "global-experience",
+                crate::memory::MemoryKind::Experience,
+                "experience-hidden-token",
+            ))
+            .unwrap();
         let mut ctx = project_ctx(&root, "memory-isolated-read");
         let mut settings = (*ctx.settings).clone();
         settings.general.memory_isolation = true;
         ctx.settings = std::sync::Arc::new(settings);
 
-        let workspace_hit = MemorySearchTool.execute(json!({ "query": "workspace-visible-token", "topK": 10 }), &ctx).await;
-        assert!(workspace_hit.text.contains("workspace-only"), "workspace entries must be searchable: {}", workspace_hit.text);
-        let conflict = MemorySearchTool.execute(json!({ "query": "global-only-match", "topK": 10 }), &ctx).await;
+        let workspace_hit = MemorySearchTool
+            .execute(
+                json!({ "query": "workspace-visible-token", "topK": 10 }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            workspace_hit.text.contains("workspace-only"),
+            "workspace entries must be searchable: {}",
+            workspace_hit.text
+        );
+        let conflict = MemorySearchTool
+            .execute(json!({ "query": "global-only-match", "topK": 10 }), &ctx)
+            .await;
         assert!(
             !conflict.text.contains("global-only-match"),
             "global duplicate content must not penetrate a workspace key conflict: {}",
             conflict.text
         );
-        let preference = MemorySearchTool.execute(json!({ "query": "preference-visible-token", "topK": 10 }), &ctx).await;
-        assert!(preference.text.contains("global-preference"), "global preferences remain searchable: {}", preference.text);
-        let hidden = MemorySearchTool.execute(json!({ "query": "experience-hidden-token", "topK": 10 }), &ctx).await;
+        let preference = MemorySearchTool
+            .execute(
+                json!({ "query": "preference-visible-token", "topK": 10 }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            preference.text.contains("global-preference"),
+            "global preferences remain searchable: {}",
+            preference.text
+        );
+        let hidden = MemorySearchTool
+            .execute(
+                json!({ "query": "experience-hidden-token", "topK": 10 }),
+                &ctx,
+            )
+            .await;
         assert!(
             !hidden.text.contains("global-experience"),
             "global non-preferences must be hidden: {}",
             hidden.text
         );
 
-        let recalled = MemoryRecallTool.execute(json!({ "key": "conflict" }), &ctx).await;
-        assert!(!recalled.is_error && recalled.text.contains("workspace version only"), "workspace must win recall: {}", recalled.text);
+        let recalled = MemoryRecallTool
+            .execute(json!({ "key": "conflict" }), &ctx)
+            .await;
+        assert!(
+            !recalled.is_error && recalled.text.contains("workspace version only"),
+            "workspace must win recall: {}",
+            recalled.text
+        );
         assert!(!recalled.text.contains("global-only-match"));
-        let preference = MemoryRecallTool.execute(json!({ "key": "global-preference" }), &ctx).await;
-        assert!(!preference.is_error && preference.text.contains("preference-visible-token"), "{}", preference.text);
-        let hidden = MemoryRecallTool.execute(json!({ "key": "global-experience" }), &ctx).await;
-        assert!(hidden.is_error, "global non-preference recall must be hidden: {}", hidden.text);
+        let preference = MemoryRecallTool
+            .execute(json!({ "key": "global-preference" }), &ctx)
+            .await;
+        assert!(
+            !preference.is_error && preference.text.contains("preference-visible-token"),
+            "{}",
+            preference.text
+        );
+        let hidden = MemoryRecallTool
+            .execute(json!({ "key": "global-experience" }), &ctx)
+            .await;
+        assert!(
+            hidden.is_error,
+            "global non-preference recall must be hidden: {}",
+            hidden.text
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5388,23 +6490,65 @@ mod tests {
         let root_b = s.0.join("project-b");
         let workspace_a = crate::memory::MemoryStore::workspace(&root_a);
         let global = crate::memory::MemoryStore::global();
-        workspace_a.store(&entry_kind("project-a-only", crate::memory::MemoryKind::Experience, "project a body")).unwrap();
-        workspace_a.store(&entry_kind("shared-key", crate::memory::MemoryKind::ProjectRule, "workspace a version")).unwrap();
-        global.store(&entry_kind("shared-key", crate::memory::MemoryKind::UserPreference, "global version")).unwrap();
+        workspace_a
+            .store(&entry_kind(
+                "project-a-only",
+                crate::memory::MemoryKind::Experience,
+                "project a body",
+            ))
+            .unwrap();
+        workspace_a
+            .store(&entry_kind(
+                "shared-key",
+                crate::memory::MemoryKind::ProjectRule,
+                "workspace a version",
+            ))
+            .unwrap();
+        global
+            .store(&entry_kind(
+                "shared-key",
+                crate::memory::MemoryKind::UserPreference,
+                "global version",
+            ))
+            .unwrap();
 
         let ctx_b = project_ctx(&root_b, "memory-project-b");
-        let absent = MemoryRecallTool.execute(json!({ "key": "project-a-only" }), &ctx_b).await;
-        assert!(absent.is_error, "another project's memory must not be visible: {}", absent.text);
-        let listed_b = MemorySearchTool.execute(json!({ "query": "*", "topK": 20 }), &ctx_b).await;
-        assert!(!listed_b.text.contains("project-a-only"), "project A must not appear in B: {}", listed_b.text);
+        let absent = MemoryRecallTool
+            .execute(json!({ "key": "project-a-only" }), &ctx_b)
+            .await;
+        assert!(
+            absent.is_error,
+            "another project's memory must not be visible: {}",
+            absent.text
+        );
+        let listed_b = MemorySearchTool
+            .execute(json!({ "query": "*", "topK": 20 }), &ctx_b)
+            .await;
+        assert!(
+            !listed_b.text.contains("project-a-only"),
+            "project A must not appear in B: {}",
+            listed_b.text
+        );
 
         let shared_ctx = memory_ctx(Some(&root_a), true, false, "memory-shared-mode");
-        let recalled = MemoryRecallTool.execute(json!({ "key": "shared-key" }), &shared_ctx).await;
-        assert!(!recalled.is_error && recalled.text.contains("global version"), "isolation off must recall global only: {}", recalled.text);
+        let recalled = MemoryRecallTool
+            .execute(json!({ "key": "shared-key" }), &shared_ctx)
+            .await;
+        assert!(
+            !recalled.is_error && recalled.text.contains("global version"),
+            "isolation off must recall global only: {}",
+            recalled.text
+        );
         assert!(!recalled.text.contains("workspace a version"));
-        let listed = MemorySearchTool.execute(json!({ "query": "*", "topK": 20 }), &shared_ctx).await;
+        let listed = MemorySearchTool
+            .execute(json!({ "query": "*", "topK": 20 }), &shared_ctx)
+            .await;
         assert!(listed.text.contains("global version"));
-        assert!(!listed.text.contains("project-a-only"), "workspace must not be searched when isolation is off: {}", listed.text);
+        assert!(
+            !listed.text.contains("project-a-only"),
+            "workspace must not be searched when isolation is off: {}",
+            listed.text
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5413,7 +6557,9 @@ mod tests {
         let global_dir = s.0.join("global-memory");
         let _global = crate::memory::MemoryStore::scoped_test_global(global_dir.clone());
         let root = s.0.join("project-disabled");
-        let workspace_dir = crate::memory::MemoryStore::workspace(&root).dir().to_path_buf();
+        let workspace_dir = crate::memory::MemoryStore::workspace(&root)
+            .dir()
+            .to_path_buf();
         let global_expired = write_expired_memory(&global_dir, "expired-global");
         let workspace_expired = write_expired_memory(&workspace_dir, "expired-workspace");
         let ctx = memory_ctx(Some(&root), false, true, "memory-disabled");
@@ -5421,14 +6567,33 @@ mod tests {
         let extract = MemoryExtractTool.execute(json!({
             "key": "must-not-write", "title": "disabled", "fact": "never saved", "importance": 5
         }), &ctx).await;
-        let search = MemorySearchTool.execute(json!({ "query": "*" }), &ctx).await;
-        let recall = MemoryRecallTool.execute(json!({ "key": "expired-global" }), &ctx).await;
+        let search = MemorySearchTool
+            .execute(json!({ "query": "*" }), &ctx)
+            .await;
+        let recall = MemoryRecallTool
+            .execute(json!({ "key": "expired-global" }), &ctx)
+            .await;
         for (name, out) in [("extract", extract), ("search", search), ("recall", recall)] {
-            assert!(out.is_error, "disabled {} must be rejected: {}", name, out.text);
-            assert!(out.text.contains("memoryEnabled=false"), "{}: {}", name, out.text);
+            assert!(
+                out.is_error,
+                "disabled {} must be rejected: {}",
+                name, out.text
+            );
+            assert!(
+                out.text.contains("memoryEnabled=false"),
+                "{}: {}",
+                name,
+                out.text
+            );
         }
-        assert!(global_expired.exists(), "disabled calls must not clean expired global entries");
-        assert!(workspace_expired.exists(), "disabled calls must not clean expired workspace entries");
+        assert!(
+            global_expired.exists(),
+            "disabled calls must not clean expired global entries"
+        );
+        assert!(
+            workspace_expired.exists(),
+            "disabled calls must not clean expired workspace entries"
+        );
         assert!(!global_dir.join("shared__must-not-write.md").exists());
         assert!(!workspace_dir.join("shared__must-not-write.md").exists());
     }
@@ -5462,7 +6627,11 @@ mod tests {
             .execute(serde_json::json!({ "key": "ns:scoped:fact" }), &ctx)
             .await;
 
-        assert!(!out.is_error, "recall must resolve the sanitized key: {}", out.text);
+        assert!(
+            !out.is_error,
+            "recall must resolve the sanitized key: {}",
+            out.text
+        );
         assert!(out.text.contains("ns_scoped_fact"), "{}", out.text);
     }
 
@@ -5476,17 +6645,26 @@ mod tests {
         let _global = crate::memory::MemoryStore::scoped_test_global(s.0.join("global-memory"));
         let root = s.0.clone();
         let store = crate::memory::MemoryStore::workspace(&root);
-        store.store(&entry("credential_affinity_retry")).expect("seed");
+        store
+            .store(&entry("credential_affinity_retry"))
+            .expect("seed");
 
         let ctx = project_ctx(&root, "work-recall-miss");
         let out = MemoryRecallTool
-            .execute(serde_json::json!({ "key": "credential_affinity_retrys" }), &ctx)
+            .execute(
+                serde_json::json!({ "key": "credential_affinity_retrys" }),
+                &ctx,
+            )
             .await;
 
         assert!(out.is_error, "a miss is still an error");
         assert!(out.text.contains("Memory not found"), "{}", out.text);
         // Which store was searched, and how much it holds.
-        assert!(out.text.contains("entries"), "must report the store contents: {}", out.text);
+        assert!(
+            out.text.contains("entries"),
+            "must report the store contents: {}",
+            out.text
+        );
         assert!(
             out.text.contains(&store.dir().display().to_string()),
             "must name the store that was searched: {}",
@@ -5517,8 +6695,14 @@ mod tests {
 
         assert!(!out.is_error, "{}", out.text);
         assert!(out.text.contains("body of plain_key"), "{}", out.text);
-        assert!(!out.text.contains("Similar keys"), "a hit must carry no diagnostics");
-        assert!(!out.text.contains("entries)"), "a hit must carry no store report");
+        assert!(
+            !out.text.contains("Similar keys"),
+            "a hit must carry no diagnostics"
+        );
+        assert!(
+            !out.text.contains("entries)"),
+            "a hit must carry no store report"
+        );
     }
 
     /// `key_similarity` ranks a one-segment typo above an unrelated key. If this
@@ -5531,10 +6715,17 @@ mod tests {
         let far = key_similarity("scrollbar_unified_scheme", target);
         assert!(near > far, "near={} far={}", near, far);
         assert!(near > 0.5, "a one-char typo must score high: {}", near);
-        assert_eq!(key_similarity("a", "completely_different"), 0.0, "no shared bigram means no hint");
-        assert_eq!(key_similarity(target, target), 1.0, "identical keys score 1.0");
+        assert_eq!(
+            key_similarity("a", "completely_different"),
+            0.0,
+            "no shared bigram means no hint"
+        );
+        assert_eq!(
+            key_similarity(target, target),
+            1.0,
+            "identical keys score 1.0"
+        );
     }
-
 
     /// Every memory tool must use the centralized ToolContext entry point and
     /// reject disabled memory before resolving or reading a store.
@@ -5621,7 +6812,10 @@ mod tests {
         }
 
         for (tool, entrypoint) in [
-            ("impl Tool for MemoryExtractTool", "ctx.memory_store_for_kind(kind)"),
+            (
+                "impl Tool for MemoryExtractTool",
+                "ctx.memory_store_for_kind(kind)",
+            ),
             ("impl Tool for MemorySearchTool", "ctx.memory_entries()"),
             ("impl Tool for MemoryRecallTool", "ctx.memory_get(key)"),
         ] {
@@ -5662,7 +6856,9 @@ mod tests {
             .position(|a| a == "-EncodedCommand")
             .expect("no -EncodedCommand in argv");
         let b64 = argv[i + 1].to_str().unwrap();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
         let u16s: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -5676,16 +6872,43 @@ mod tests {
     fn prepare_powershell_short_uses_encoded_command() {
         let command = "Get-Location";
         let p = prepare_powershell(command).unwrap();
-        let argv_str: Vec<String> = p.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let argv_str: Vec<String> = p
+            .argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(argv_str[0], "powershell");
-        assert!(argv_str.contains(&"-NoProfile".to_string()), "{:?}", argv_str);
-        assert!(argv_str.contains(&"-NonInteractive".to_string()), "{:?}", argv_str);
-        assert!(!argv_str.contains(&"-Command".to_string()), "must not use -Command: {:?}", argv_str);
-        assert!(p.temp_script.is_none(), "encoded path must not touch the disk");
+        assert!(
+            argv_str.contains(&"-NoProfile".to_string()),
+            "{:?}",
+            argv_str
+        );
+        assert!(
+            argv_str.contains(&"-NonInteractive".to_string()),
+            "{:?}",
+            argv_str
+        );
+        assert!(
+            !argv_str.contains(&"-Command".to_string()),
+            "must not use -Command: {:?}",
+            argv_str
+        );
+        assert!(
+            p.temp_script.is_none(),
+            "encoded path must not touch the disk"
+        );
 
         let full = decode_encoded_command(&p.argv);
-        assert!(full.starts_with(POWERSHELL_PREAMBLE), "preamble missing: {:?}", &full[..40]);
-        assert!(full.ends_with(command), "command not appended verbatim: {:?}", full);
+        assert!(
+            full.starts_with(POWERSHELL_PREAMBLE),
+            "preamble missing: {:?}",
+            &full[..40]
+        );
+        assert!(
+            full.ends_with(command),
+            "command not appended verbatim: {:?}",
+            full
+        );
     }
 
     /// Over-long commands fall back to a BOM-prefixed .ps1 with policy bypass.
@@ -5695,16 +6918,39 @@ mod tests {
         // chars is far past MAX_ENCODED_COMMAND_CHARS.
         let command = "a".repeat(40_000);
         let p = prepare_powershell(&command).unwrap();
-        let argv_str: Vec<String> = p.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(argv_str.iter().any(|a| a == "-File"), "{:?}", &argv_str[..4]);
-        assert!(argv_str.iter().any(|a| a == "-ExecutionPolicy"), "{:?}", argv_str);
+        let argv_str: Vec<String> = p
+            .argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            argv_str.iter().any(|a| a == "-File"),
+            "{:?}",
+            &argv_str[..4]
+        );
+        assert!(
+            argv_str.iter().any(|a| a == "-ExecutionPolicy"),
+            "{:?}",
+            argv_str
+        );
         assert!(argv_str.iter().any(|a| a == "Bypass"), "{:?}", argv_str);
-        assert!(!argv_str.iter().any(|a| a == "-EncodedCommand"), "{:?}", argv_str);
+        assert!(
+            !argv_str.iter().any(|a| a == "-EncodedCommand"),
+            "{:?}",
+            argv_str
+        );
 
-        let script = p.temp_script.clone().expect("long path must write a script");
+        let script = p
+            .temp_script
+            .clone()
+            .expect("long path must write a script");
         assert!(script.exists(), "script not written: {:?}", script);
         let bytes = std::fs::read(&script).unwrap();
-        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "PS 5.1 needs the UTF-8 BOM");
+        assert_eq!(
+            &bytes[..3],
+            &[0xEF, 0xBB, 0xBF],
+            "PS 5.1 needs the UTF-8 BOM"
+        );
         assert!(String::from_utf8_lossy(&bytes[3..]).ends_with(&command));
         // Java's createTempScript path is absolute; -File resolves against the
         // child's cwd, so an absolute path is a hard requirement.
@@ -5731,7 +6977,10 @@ mod tests {
             "Get-Content",
             "Out-File",
         ] {
-            assert!(POWERSHELL_PREAMBLE.contains(want), "preamble missing {want}");
+            assert!(
+                POWERSHELL_PREAMBLE.contains(want),
+                "preamble missing {want}"
+            );
         }
     }
 
@@ -5784,7 +7033,9 @@ mod tests {
         assert!(is_wsl_bash(Path::new("C:\\Windows\\System32\\bash.exe")));
         assert!(is_wsl_bash(Path::new("C:\\Windows\\SysWOW64\\bash.exe")));
         assert!(is_wsl_bash(Path::new("c:\\windows\\system32\\bash.exe"))); // case-insensitive
-        assert!(!is_wsl_bash(Path::new("C:\\Program Files\\Git\\bin\\bash.exe")));
+        assert!(!is_wsl_bash(Path::new(
+            "C:\\Program Files\\Git\\bin\\bash.exe"
+        )));
         assert!(!is_wsl_bash(Path::new("/usr/bin/bash")));
     }
 
@@ -5825,8 +7076,10 @@ mod tests {
         let gi = src.find(&guard_if).expect("guard if");
         let gr = src.find(&guard_ret).expect("guard return");
         let sp = src.find(&spawn_anchor).expect("spawn");
-        assert!(gi < gr && gr < sp,
-            "git_bash_is_runnable must guard against the launcher before spawning");
+        assert!(
+            gi < gr && gr < sp,
+            "git_bash_is_runnable must guard against the launcher before spawning"
+        );
     }
 
     #[test]
@@ -5892,9 +7145,18 @@ mod tests {
         let ok_at = wrapped.find("$__gwork_ok = $?").unwrap();
         let ec_at = wrapped.find("$__gwork_ec = $LASTEXITCODE").unwrap();
         let out_file = wrapped.find("Out-File").unwrap();
-        assert!(cmd_at < ok_at, "$? must be read right after the command: {wrapped}");
-        assert!(ok_at < ec_at, "$? must be read BEFORE $LASTEXITCODE is assigned: {wrapped}");
-        assert!(ec_at < out_file, "both must be read before Out-File clobbers them");
+        assert!(
+            cmd_at < ok_at,
+            "$? must be read right after the command: {wrapped}"
+        );
+        assert!(
+            ok_at < ec_at,
+            "$? must be read BEFORE $LASTEXITCODE is assigned: {wrapped}"
+        );
+        assert!(
+            ec_at < out_file,
+            "both must be read before Out-File clobbers them"
+        );
         // The broken one-statement form must never come back.
         assert!(
             !wrapped.contains("$LASTEXITCODE; $__gwork_ok = $?"),
@@ -5903,7 +7165,10 @@ mod tests {
         // UTF-8 explicitly: 5.1's Out-File default is UTF-16LE, which the reader
         // would mis-parse as a path.
         assert!(wrapped.contains("-Encoding UTF8"), "{wrapped}");
-        assert!(wrapped.trim_end().ends_with("exit $__gwork_ec"), "{wrapped}");
+        assert!(
+            wrapped.trim_end().ends_with("exit $__gwork_ec"),
+            "{wrapped}"
+        );
         // A failing cmdlet leaves $LASTEXITCODE at 0, so $? must force non-zero.
         assert!(wrapped.contains("-not $__gwork_ok"), "{wrapped}");
     }
@@ -5922,7 +7187,9 @@ mod tests {
             &f,
         );
         let p = prepare_powershell(&wrapped).unwrap();
-        let out = std::process::Command::new(&p.argv[0]).args(&p.argv[1..]).output();
+        let out = std::process::Command::new(&p.argv[0])
+            .args(&p.argv[1..])
+            .output();
         let _ = std::fs::remove_file(&f);
         let Ok(out) = out else { return }; // no powershell on PATH: nothing to prove
         assert_eq!(
@@ -5962,7 +7229,10 @@ mod tests {
         // A vanished cwd must not abort the command: the wrapper's
         // Set-Location has to be non-fatal, exactly like the POSIX `2>/dev/null`.
         let wrapped = wrap_powershell_cwd("cmd", Path::new("C:\\gone"), Path::new("C:\\t\\f"));
-        assert!(wrapped.contains("-ErrorAction SilentlyContinue"), "{wrapped}");
+        assert!(
+            wrapped.contains("-ErrorAction SilentlyContinue"),
+            "{wrapped}"
+        );
     }
 
     // ─── Broken Git Bash must degrade, never disable the tool ───────────────
@@ -5981,7 +7251,11 @@ mod tests {
             std::env::temp_dir().join("gwork-not-a-shell.exe"),
         ];
         for p in &bogus {
-            assert!(!git_bash_is_runnable(p), "must reject unrunnable {}", p.display());
+            assert!(
+                !git_bash_is_runnable(p),
+                "must reject unrunnable {}",
+                p.display()
+            );
         }
         // A file that exists but is not a shell at all: this is the shape a
         // damaged install leaves behind.
@@ -5990,7 +7264,10 @@ mod tests {
         let fake = dir.join("bash.exe");
         std::fs::write(&fake, b"this is not a shell").unwrap();
         assert!(fake.is_file(), "precondition: the fake must exist on disk");
-        assert!(!git_bash_is_runnable(&fake), "an unrunnable bash.exe must be rejected");
+        assert!(
+            !git_bash_is_runnable(&fake),
+            "an unrunnable bash.exe must be rejected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6023,7 +7300,10 @@ mod tests {
             bash.display()
         );
         // It must never be the WSL launcher.
-        assert!(!is_wsl_bash(&bash), "registry must not resolve to the WSL launcher");
+        assert!(
+            !is_wsl_bash(&bash),
+            "registry must not resolve to the WSL launcher"
+        );
     }
 
     /// The WSL launcher must never be selectable. Asserted on the path classifier
@@ -6035,7 +7315,9 @@ mod tests {
         assert!(is_wsl_bash(Path::new("C:\\Windows\\System32\\bash.exe")));
         assert!(is_wsl_bash(Path::new("C:\\Windows\\SysWOW64\\bash.exe")));
         assert!(is_wsl_bash(Path::new("c:\\windows\\system32\\bash.exe")));
-        assert!(!is_wsl_bash(Path::new("C:\\Program Files\\Git\\bin\\bash.exe")));
+        assert!(!is_wsl_bash(Path::new(
+            "C:\\Program Files\\Git\\bin\\bash.exe"
+        )));
         assert!(!is_wsl_bash(Path::new("D:\\Apps\\Git\\bin\\bash.exe")));
     }
 
@@ -6056,9 +7338,17 @@ mod tests {
         let cmd_at = wrapped.find("echo hi").unwrap();
         let cd_at = wrapped.find("cd ").unwrap();
         assert!(probe_at < cd_at, "sentinel must precede the cd: {wrapped}");
-        assert!(probe_at < cmd_at, "sentinel must precede the command: {wrapped}");
+        assert!(
+            probe_at < cmd_at,
+            "sentinel must precede the command: {wrapped}"
+        );
         // Without a sentinel the wrapper is byte-identical to the old form.
-        let plain = wrap_posix_cwd("echo hi", Path::new("C:\\proj"), Path::new("C:\\tmp\\cap"), None);
+        let plain = wrap_posix_cwd(
+            "echo hi",
+            Path::new("C:\\proj"),
+            Path::new("C:\\tmp\\cap"),
+            None,
+        );
         assert!(!plain.contains(SENTINEL_MARKER), "{plain}");
         assert!(plain.starts_with("cd "), "{plain}");
     }
@@ -6071,12 +7361,18 @@ mod tests {
     async fn sentinel_requires_the_marker_not_just_the_file() {
         let f = std::env::temp_dir().join(format!("gwork-live-{}", uuid::Uuid::new_v4()));
         std::fs::write(&f, b"").unwrap();
-        assert!(!sentinel_ran(&Some(f.clone())).await, "empty pre-created file means not run");
+        assert!(
+            !sentinel_ran(&Some(f.clone())).await,
+            "empty pre-created file means not run"
+        );
         assert!(!f.exists(), "the sentinel must be removed either way");
 
         let f2 = std::env::temp_dir().join(format!("gwork-live-{}", uuid::Uuid::new_v4()));
         std::fs::write(&f2, SENTINEL_MARKER.as_bytes()).unwrap();
-        assert!(sentinel_ran(&Some(f2.clone())).await, "marker means the wrapper ran");
+        assert!(
+            sentinel_ran(&Some(f2.clone())).await,
+            "marker means the wrapper ran"
+        );
         assert!(!f2.exists());
 
         assert!(!sentinel_ran(&None).await);
@@ -6090,16 +7386,27 @@ mod tests {
         // fallback path cannot degrade into a hard error.
         let s = Scratch::new("gitbash-fallback");
         let ctx = tool_ctx_for(&s.0);
-        let out = BashTool.execute(json!({
-            "command": match shell_kind() {
-                ShellKind::PowerShell => "Write-Output 'FALLBACK-OK'",
-                _ => "echo FALLBACK-OK",
-            }
-        }), &ctx).await;
-        assert!(out.text.contains("FALLBACK-OK"),
-            "shell tool must stay usable: {}", out.text);
-        assert!(!out.text.contains("Both shells failed"),
-            "no double-failure may be reported on a healthy shell: {}", out.text);
+        let out = BashTool
+            .execute(
+                json!({
+                    "command": match shell_kind() {
+                        ShellKind::PowerShell => "Write-Output 'FALLBACK-OK'",
+                        _ => "echo FALLBACK-OK",
+                    }
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            out.text.contains("FALLBACK-OK"),
+            "shell tool must stay usable: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("Both shells failed"),
+            "no double-failure may be reported on a healthy shell: {}",
+            out.text
+        );
     }
 
     #[test]
@@ -6146,7 +7453,11 @@ mod tests {
 
         // A non-directory capture must NOT clobber the previous value.
         let cap_bad = base.join("cap-bad");
-        std::fs::write(&cap_bad, base.join("does-not-exist").to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(
+            &cap_bad,
+            base.join("does-not-exist").to_string_lossy().as_bytes(),
+        )
+        .unwrap();
         persist_cwd(&sess_a, Some(cap_bad)).await;
         assert_eq!(start_cwd(&sess_a, &workspace).await, dir_a);
 
@@ -6161,16 +7472,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-// ─── todowrite / todoread contract tests ─────────────────────────────────────
-//
-// End-to-end guards for the checklist defect these tools used to ship: a
-// JSON-envelope argument was written verbatim, so TODO.md became one long line;
-// `/web/chat/todos` then parsed 0 items, the panel's task chip blinked out, and
-// the tool answered "[继续] 还有未完成事项" — an instruction the model could never
-// satisfy, so the run worked until it hit max_turns.
-//
-// These exercise the real tool bodies rather than only `crate::todo`: every one
-// of those failures lived in the wiring, not in the parser.
+    // ─── todowrite / todoread contract tests ─────────────────────────────────────
+    //
+    // End-to-end guards for the checklist defect these tools used to ship: a
+    // JSON-envelope argument was written verbatim, so TODO.md became one long line;
+    // `/web/chat/todos` then parsed 0 items, the panel's task chip blinked out, and
+    // the tool answered "[继续] 还有未完成事项" — an instruction the model could never
+    // satisfy, so the run worked until it hit max_turns.
+    //
+    // These exercise the real tool bodies rather than only `crate::todo`: every one
+    // of those failures lived in the wiring, not in the parser.
 
     /// Scratch session directory. `ToolContext::todo_file()` resolves into it,
     /// matching how the kernel routes TODO.md per session.
@@ -6181,9 +7492,11 @@ mod tests {
             let dir = std::env::temp_dir().format_todo_dir(tag);
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let ctx = ToolContext {                access_override: None,
+            let ctx = ToolContext {
+                access_override: None,
                 workspace: dir.clone(),
                 session_dir: Some(dir.clone()),
+                root_session_dir: None,
                 session_id: "work-todo-test".into(),
                 tool_call_id: "call-test".into(),
                 run_id: "run-test".into(),
@@ -6256,7 +7569,10 @@ mod tests {
         let saved = s.saved();
         assert_eq!(2, crate::todo::count_checkbox_lines(&saved), "{saved}");
         assert!(saved.contains('\n'), "still one line: {saved}");
-        assert!(!saved.contains("\"todos\""), "envelope left behind: {saved}");
+        assert!(
+            !saved.contains("\"todos\""),
+            "envelope left behind: {saved}"
+        );
         assert!(result.contains("total: 2"), "{result}");
         assert!(!result.contains("[Format Warning]"), "{result}");
     }
@@ -6269,8 +7585,12 @@ mod tests {
         let result = write_todos(&s, serde_json::json!("随便一句话，没有任务行")).await;
 
         assert!(result.contains("[Format Warning]"), "{result}");
-        assert!(result.contains("total: 0"), "{result}");
-        assert!(!result.contains("[Continue]"), "unsatisfiable push is back: {result}");
+        assert!(result.contains("progress tally is 0"), "{result}");
+        assert!(!s.todo_path().exists());
+        assert!(
+            !result.contains("[Continue]"),
+            "unsatisfiable push is back: {result}"
+        );
         assert!(!result.contains("[Done]"), "{result}");
     }
 
@@ -6312,7 +7632,10 @@ mod tests {
 
         assert_eq!(ok, s.saved());
         assert!(result.contains("total: 3"), "{result}");
-        assert!(result.contains("[Continue] 2 item(s) still unfinished"), "{result}");
+        assert!(
+            result.contains("[Continue] 2 item(s) still unfinished"),
+            "{result}"
+        );
         assert!(result.contains("[Next] 进行中"), "{result}");
     }
 
@@ -6356,18 +7679,53 @@ mod tests {
     /// placeholders must not yield an invented task row, and the progress note
     /// it carries must survive.
     #[tokio::test]
-    async fn todowrite_drops_placeholder_items_and_keeps_the_note() {
+    async fn todowrite_rejects_placeholder_only_input_without_overwriting() {
         let s = TodoScratch::new("placeholder");
+        let keep = "- [ ] old task
+";
+        std::fs::write(s.todo_path(), keep).unwrap();
         let result = write_todos(
             &s,
             json!([{"todos_note": "承接自审：已完成 6 项，继续剩余 5 项", "content": "placeholder", "id": "x"}]),
         )
         .await;
 
-        let saved = s.saved();
-        assert!(saved.contains("承接自审"), "{saved}");
-        assert!(!saved.to_lowercase().contains("placeholder"), "{saved}");
-        assert!(result.contains("total: 0"), "{result}");
+        assert!(result.contains("TODO not saved"), "{result}");
+        assert_eq!(s.saved(), keep);
+    }
+
+    /// A checkbox with no text is a row the panel cannot render. A list made
+    /// only of those used to replace a real checklist and answer "[Done]", so it
+    /// must be refused with an explanation and leave the file alone.
+    #[tokio::test]
+    async fn todowrite_rejects_textless_rows_without_overwriting() {
+        let s = TodoScratch::new("textless");
+        let keep = "- [ ] old task\n";
+        std::fs::write(s.todo_path(), keep).unwrap();
+
+        for arg in ["- [x]", "- [ ]\n- [/]\n"] {
+            let out = TodoWriteTool.execute(json!({ "todos": arg }), &s.0).await;
+            assert!(out.is_error, "must not read as success: {}", out.text);
+            assert!(out.text.contains("TODO not saved"), "{}", out.text);
+            assert!(out.text.contains("no task text"), "{}", out.text);
+            assert!(!out.text.contains("[Done]"), "{}", out.text);
+            assert_eq!(keep, s.saved(), "list clobbered by {arg:?}");
+        }
+    }
+
+    /// Mixed input keeps every real row, drops the textless ones and says so —
+    /// the model must be able to tell a cleaned-up list from the bytes it sent.
+    #[tokio::test]
+    async fn todowrite_drops_textless_rows_and_reports_it() {
+        let s = TodoScratch::new("textless-mixed");
+        let result = write_todos(&s, serde_json::json!("- [ ] real\n- [x]\n- [/] next")).await;
+
+        assert_eq!("- [ ] real\n- [/] next\n", s.saved());
+        assert!(
+            result.contains("1 textless task row(s) dropped"),
+            "{result}"
+        );
+        assert!(result.contains("total: 2"), "{result}");
     }
 
     /// Read-side self-healing: a checklist stored as a JSON envelope by an
@@ -6403,6 +7761,15 @@ mod tests {
     }
 
     /// No checklist yet is a normal state, not a failure.
+    #[tokio::test]
+    async fn todoread_reports_storage_errors() {
+        let s = TodoScratch::new("read-error");
+        std::fs::create_dir(s.todo_path()).unwrap();
+        let out = TodoReadTool.execute(json!({}), &s.0).await;
+        assert!(out.is_error);
+        assert!(out.text.starts_with("Failed to read TODO:"));
+    }
+
     #[tokio::test]
     async fn todoread_on_a_missing_file_is_not_an_error() {
         let s = TodoScratch::new("noread");
@@ -6440,8 +7807,14 @@ mod tests {
         let cn = crate::react::prompt::build_system_prompt(&cn_settings, "/tmp/ws", true);
 
         assert!(en.contains("Task Planning Guide"), "EN guide missing");
-        assert!(cn.contains("Task Planning Guide"), "guide missing for a zh-CN user");
-        assert!(!cn.contains("任务规划指南"), "the Chinese guide must be gone");
+        assert!(
+            cn.contains("Task Planning Guide"),
+            "guide missing for a zh-CN user"
+        );
+        assert!(
+            !cn.contains("任务规划指南"),
+            "the Chinese guide must be gone"
+        );
         // The format contract is the whole point.
         assert!(en.contains("[ ]") && cn.contains("[ ]"));
     }
@@ -6451,9 +7824,11 @@ mod tests {
     fn ask_ctx() -> ToolContext {
         let dir = std::env::temp_dir().join(format!("gwork-ask-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        ToolContext {            access_override: None,
+        ToolContext {
+            access_override: None,
             workspace: dir.clone(),
             session_dir: Some(dir),
+            root_session_dir: None,
             session_id: "work-ask-test".into(),
             tool_call_id: "call-ask-1".into(),
             run_id: "run-ask-test".into(),
@@ -6487,17 +7862,25 @@ mod tests {
     async fn ask_user_invalid_questions_do_not_suspend() {
         let ctx = ask_ctx();
         for bad in [
-            json!({}),                                            // 缺 questions
-            json!({"questions":[]}),                              // 空数组
-            json!({"questions":[{"header":"   "}]}),              // header 全空白
-            json!({"questions":[{"options":[{"label":"A"}]}]}),   // 无 header
-            json!({"questions":"not-an-array"}),                  // 类型错
+            json!({}),                                          // 缺 questions
+            json!({"questions":[]}),                            // 空数组
+            json!({"questions":[{"header":"   "}]}),            // header 全空白
+            json!({"questions":[{"options":[{"label":"A"}]}]}), // 无 header
+            json!({"questions":"not-an-array"}),                // 类型错
         ] {
             let out = AskUserTool.execute(bad.clone(), &ctx).await;
             assert!(out.suspend.is_none(), "must NOT suspend on {bad}");
             assert!(out.is_error, "must be an error on {bad}");
-            assert!(out.text.contains("did not suspend"), "must say not suspended: {}", out.text);
-            assert!(out.text.contains("questions"), "must give the correct shape: {}", out.text);
+            assert!(
+                out.text.contains("did not suspend"),
+                "must say not suspended: {}",
+                out.text
+            );
+            assert!(
+                out.text.contains("questions"),
+                "must give the correct shape: {}",
+                out.text
+            );
         }
     }
 
@@ -6507,15 +7890,22 @@ mod tests {
         let long = "方".repeat(500);
         let args = json!({"questions":[{"header":long,"options":[{"label":"A"}]}]});
         let out = AskUserTool.execute(args, &ask_ctx()).await;
-        assert!(out.suspend.is_some(), "overlong header must still suspend (soft guidance only)");
+        assert!(
+            out.suspend.is_some(),
+            "overlong header must still suspend (soft guidance only)"
+        );
         assert!(!out.is_error);
     }
 
     /// 可渲染判据的纯函数边界：至少一条 header 非空白即可。
     #[test]
     fn has_renderable_question_boundaries() {
-        assert!(has_renderable_question(&json!({"questions":[{"header":"Q1"},{"header":"  "}]})));
-        assert!(!has_renderable_question(&json!({"questions":[{"header":""},{"header":"\t"}]})));
+        assert!(has_renderable_question(
+            &json!({"questions":[{"header":"Q1"},{"header":"  "}]})
+        ));
+        assert!(!has_renderable_question(
+            &json!({"questions":[{"header":""},{"header":"\t"}]})
+        ));
         assert!(!has_renderable_question(&json!({"questions":null})));
         assert!(!has_renderable_question(&json!({})));
     }
@@ -6524,14 +7914,22 @@ mod tests {
     #[test]
     fn ask_user_description_and_schema_match_contract() {
         let desc = AskUserTool.description();
-        assert!(desc.contains("Ask the user a structured question"), "{desc}");
+        assert!(
+            desc.contains("Ask the user a structured question"),
+            "{desc}"
+        );
         assert!(desc.contains("[Must use]"), "{desc}");
         assert!(desc.contains("multiSelect=true"), "{desc}");
         let schema = AskUserTool.parameters_schema();
         let ms = &schema["properties"]["questions"]["items"]["properties"]["multiSelect"];
-        assert_eq!(ms["type"], "boolean", "multiSelect must be an optional boolean: {schema}");
+        assert_eq!(
+            ms["type"], "boolean",
+            "multiSelect must be an optional boolean: {schema}"
+        );
         // 可选：不在 required 里。
-        let required = schema["properties"]["questions"]["items"]["required"].as_array().unwrap();
+        let required = schema["properties"]["questions"]["items"]["required"]
+            .as_array()
+            .unwrap();
         assert!(!required.iter().any(|r| r == "multiSelect"));
     }
 
@@ -6541,7 +7939,9 @@ mod tests {
     #[tokio::test]
     async fn complete_task_returns_ok_summary_and_rejects_empty() {
         let ctx = ask_ctx();
-        let out = CompleteTaskTool.execute(json!({"summary":"## 完成\n改好了。"}), &ctx).await;
+        let out = CompleteTaskTool
+            .execute(json!({"summary":"## 完成\n改好了。"}), &ctx)
+            .await;
         assert!(!out.is_error);
         assert_eq!(out.text, "## 完成\n改好了。");
         assert!(out.suspend.is_none());
@@ -6556,11 +7956,17 @@ mod tests {
     fn complete_task_definition_matches_contract() {
         assert_eq!(CompleteTaskTool.name(), "complete_task");
         let desc = CompleteTaskTool.description();
-        assert!(desc.contains("Submit the final user-facing summary"), "{desc}");
+        assert!(
+            desc.contains("Submit the final user-facing summary"),
+            "{desc}"
+        );
         assert!(desc.contains("summary IS the final answer"), "{desc}");
         let schema = CompleteTaskTool.parameters_schema();
         assert_eq!(schema["properties"]["summary"]["type"], "string");
-        assert_eq!(schema["properties"]["summary"]["description"], "The full final answer (Markdown)");
+        assert_eq!(
+            schema["properties"]["summary"]["description"],
+            "The full final answer (Markdown)"
+        );
         assert_eq!(schema["required"], json!(["summary"]));
     }
 
@@ -6623,13 +8029,21 @@ mod tests {
         // candidate at all — which is precisely why it needs filtering: without it,
         // searching "等待" would surface a UI placeholder as if it were content.
         let msgs = vec![
-            msg("ASSISTANT", "等待用户回答", 1), // exact pending notice
-            msg("USER", "", 2),                  // empty body
+            msg("ASSISTANT", "等待用户回答", 1),  // exact pending notice
+            msg("USER", "", 2),                   // empty body
             msg("USER", "等待真正的历史细节", 3), // real content containing the keyword
         ];
         let hits = search_history(&msgs, "等待", 10);
-        assert_eq!(hits.len(), 1, "pending notice and empty body must be excluded");
-        assert!(hits[0].body().contains("真正的历史细节"), "got: {}", hits[0].body());
+        assert_eq!(
+            hits.len(),
+            1,
+            "pending notice and empty body must be excluded"
+        );
+        assert!(
+            hits[0].body().contains("真正的历史细节"),
+            "got: {}",
+            hits[0].body()
+        );
     }
 
     #[test]
@@ -6645,15 +8059,29 @@ mod tests {
         let m1 = msg("USER", "first fact", 1_700_000_000_000);
         let m2 = msg("USER", "second fact", 1_700_000_060_000);
         let out = format_history_matches(&[&m2, &m1]);
-        assert!(out.contains("[2023-11-14 22:13:20] first fact"), "got: {}", out);
-        assert!(out.contains("[2023-11-14 22:14:20] second fact"), "got: {}", out);
-        assert!(out.contains("\n\n---\n\n"), "matches must be rule-separated: {}", out);
+        assert!(
+            out.contains("[2023-11-14 22:13:20] first fact"),
+            "got: {}",
+            out
+        );
+        assert!(
+            out.contains("[2023-11-14 22:14:20] second fact"),
+            "got: {}",
+            out
+        );
+        assert!(
+            out.contains("\n\n---\n\n"),
+            "matches must be rule-separated: {}",
+            out
+        );
     }
 
     fn tool_ctx_for(dir: &Path) -> ToolContext {
-        ToolContext {            access_override: None,
+        ToolContext {
+            access_override: None,
             workspace: dir.to_path_buf(),
             session_dir: None,
+            root_session_dir: None,
             session_id: "work-t".into(),
             tool_call_id: "c1".into(),
             run_id: "r".into(),
@@ -6672,5 +8100,4 @@ mod tests {
             resume_calibration: false,
         }
     }
-
 }

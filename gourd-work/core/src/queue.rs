@@ -158,7 +158,10 @@ impl QueueManager {
         let mut items = Self::read_unlocked(session_dir);
         let steer_id = origin_steer_id.filter(|s| !s.trim().is_empty());
         if let Some(id) = steer_id.as_deref() {
-            if items.iter().any(|m| m.origin_steer_id.as_deref() == Some(id)) {
+            if items
+                .iter()
+                .any(|m| m.origin_steer_id.as_deref() == Some(id))
+            {
                 return items.len();
             }
         }
@@ -305,7 +308,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gwork-queue-{}-{}", tag, uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("gwork-queue-{}-{}", tag, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -342,7 +346,10 @@ mod tests {
         assert_eq!(item["imagePaths"][0], "uploads/a.png");
         assert_eq!(item["filePaths"][0], "uploads/b.pdf");
         assert!(item["timestamp"].as_i64().unwrap() > 0);
-        assert!(item.get("text").is_none(), "must not serialise the old `text` key");
+        assert!(
+            item.get("text").is_none(),
+            "must not serialise the old `text` key"
+        );
         assert!(
             item.get("createdAt").is_none(),
             "must not serialise the old `createdAt` key"
@@ -398,13 +405,25 @@ mod tests {
     fn origin_steer_id_makes_add_idempotent() {
         let dir = temp_dir("steer");
         let qm = QueueManager::new();
-        assert_eq!(qm.add(&dir, "x".into(), vec![], vec![], Some("s-1".into())), 1);
+        assert_eq!(
+            qm.add(&dir, "x".into(), vec![], vec![], Some("s-1".into())),
+            1
+        );
         // Same steer id → no duplicate, length unchanged.
-        assert_eq!(qm.add(&dir, "x".into(), vec![], vec![], Some("s-1".into())), 1);
+        assert_eq!(
+            qm.add(&dir, "x".into(), vec![], vec![], Some("s-1".into())),
+            1
+        );
         // Different id → appended.
-        assert_eq!(qm.add(&dir, "y".into(), vec![], vec![], Some("s-2".into())), 2);
+        assert_eq!(
+            qm.add(&dir, "y".into(), vec![], vec![], Some("s-2".into())),
+            2
+        );
         // Blank id is not an identity: it must append every time.
-        assert_eq!(qm.add(&dir, "z".into(), vec![], vec![], Some("  ".into())), 3);
+        assert_eq!(
+            qm.add(&dir, "z".into(), vec![], vec![], Some("  ".into())),
+            3
+        );
         assert_eq!(qm.add(&dir, "w".into(), vec![], vec![], None), 4);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -422,7 +441,10 @@ mod tests {
         qm.add(&dir, "plain second".into(), vec![], vec![], None);
 
         let got = qm.shift_steer(&dir).unwrap();
-        assert_eq!(got.content, "steer me", "must select by identity, not by position");
+        assert_eq!(
+            got.content, "steer me",
+            "must select by identity, not by position"
+        );
         assert_eq!(got.origin_steer_id.as_deref(), Some("s-9"));
 
         let rest = qm.list(&dir);
@@ -434,7 +456,10 @@ mod tests {
         // No further interjection → None, and the plain items are still untouched.
         assert!(qm.shift_steer(&dir).is_none());
         assert_eq!(qm.list(&dir).len(), 2);
-        assert!(dir.join("queue.json").exists(), "kept items must not delete the file");
+        assert!(
+            dir.join("queue.json").exists(),
+            "kept items must not delete the file"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -466,7 +491,10 @@ mod tests {
             "batch take must preserve relative order (it is re-queued as a batch)"
         );
         assert_eq!(
-            qm.list(&dir).iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            qm.list(&dir)
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
             vec!["p1", "p2"]
         );
 
@@ -538,7 +566,10 @@ mod tests {
         all.sort();
         let mut expected: Vec<String> = (0..total).map(|i| format!("m{i}")).collect();
         expected.sort();
-        assert_eq!(all, expected, "each item delivered exactly once across instances");
+        assert_eq!(
+            all, expected,
+            "each item delivered exactly once across instances"
+        );
         assert!(QueueManager::new().list(&dir).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -580,7 +611,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n.ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "atomic write left temp files: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "atomic write left temp files: {leftovers:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -610,7 +644,10 @@ mod tests {
                 got
             }));
         }
-        let mut all: Vec<String> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let mut all: Vec<String> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
         all.sort();
         let mut expected: Vec<String> = (0..total).map(|i| format!("m{i}")).collect();
         expected.sort();

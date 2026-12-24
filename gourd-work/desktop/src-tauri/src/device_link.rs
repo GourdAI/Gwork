@@ -106,32 +106,32 @@ const ALLOWED_PATHS: &[&str] = &[
     "/web/chat/filer/read",
     "/web/settings/skills/installed",
     "/web/settings/mcp/servers",
-    // ── 定时任务（Loop）────────────────────────────────────────────────────
-    // 任务本身是全局的（持久化在 workspace/.gwork/sessions/global-loop-tasks.json），
+    // ── 定时任务（Scheduled）────────────────────────────────────────────────────
+    // 任务本身是全局的（持久化在 workspace/.gwork/sessions/global-scheduled-tasks.json），
     // sessionId 仅作内核合法性校验；移动端取当前活跃会话 id 传入（无会话时用固定
     // 占位 id，只创建/操作「无绑定」的全局任务——list_all 对无绑定任务不按会话过滤）。
-    // 2026-12-13：移动端「新建定时任务」上线，放行 loop/add。
+    // 2026-12-13：移动端「新建定时任务」上线，放行 scheduled/add。
     // 2026-12-20：用户报障「移动端定时任务不能编辑和启用」—— 移动端卡片 ⋯ 菜单只有
-    // 「立即执行 / 运行记录 / 删除」；loop/toggle 早就放行却没人调（死代码），
-    // loop/update 则两头都不在：设备侧白名单刻意不含它，移动端也没有封装。
-    // 现已补齐：卡片菜单加「编辑 / 启用·停用」，编辑走 /web/chat/loop/update。
-    // 放行口径与 loop/add 同级：账号 token 即授权凭据，任务仍是全局任务；
-    // 字段由内核 LoopUpdateForm 全量显式校验（非法值 400，不静默丢弃）。
-    "/web/chat/loop/list",
-    "/web/chat/loop/add",
-    "/web/chat/loop/update",
-    "/web/chat/loop/toggle",
-    "/web/chat/loop/remove",
-    "/web/chat/loop/trigger",
+    // 「立即执行 / 运行记录 / 删除」；scheduled/toggle 早就放行却没人调（死代码），
+    // scheduled/update 则两头都不在：设备侧白名单刻意不含它，移动端也没有封装。
+    // 现已补齐：卡片菜单加「编辑 / 启用·停用」，编辑走 /web/chat/scheduled/update。
+    // 放行口径与 scheduled/add 同级：账号 token 即授权凭据，任务仍是全局任务；
+    // 字段由内核 ScheduledUpdateForm 全量显式校验（非法值 400，不静默丢弃）。
+    "/web/chat/scheduled/list",
+    "/web/chat/scheduled/add",
+    "/web/chat/scheduled/update",
+    "/web/chat/scheduled/toggle",
+    "/web/chat/scheduled/remove",
+    "/web/chat/scheduled/trigger",
     // 2026-12-17：内核把「一次执行的运行记录」从 `lastResult` 单句升级成
     // history 索引 + run 详情两个端点（桌面端右栏「运行记录」）。移动端定时任务页
     // 要展示执行记录、点开看这次跑的是哪条指令/答复/工具步骤，必须经过这两条；
     // 不放行的话移动端请求在设备侧就 403，根本到不了内核。
-    // 两者都是按 taskId/runId 读 `.gwork/loops/<taskId>/` 下的只读 JSON：
-    // 内核 `loop_api::run` 先校验 taskId 存在性（防 `taskId=..` 穿越），runId 又经
+    // 两者都是按 taskId/runId 读 `.gwork/scheduled/<taskId>/` 下的只读 JSON：
+    // 内核 `scheduled_api::run` 先校验 taskId 存在性（防 `taskId=..` 穿越），runId 又经
     // `sanitize_run_id` 净化，因此不需要 ROOT_SCOPED_PATHS 的 root 闸门。
-    "/web/chat/loop/history",
-    "/web/chat/loop/run",
+    "/web/chat/scheduled/history",
+    "/web/chat/scheduled/run",
     // ── 技能市场（发现页）──────────────────────────────────────────────────
     // 市场类 GET 都是只读代理（内核代抓上游，移动端不直连外网市场）。
     "/web/settings/skills/markets",

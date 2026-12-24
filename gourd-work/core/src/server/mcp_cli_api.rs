@@ -138,7 +138,9 @@ pub async fn mcp_cli_cancel(
     if id.is_empty() {
         return Json(market::failure("id is required"));
     }
-    Json(market::succeed(json!({"cancelled": state.cli_connectors.cancel(id).await})))
+    Json(market::succeed(
+        json!({"cancelled": state.cli_connectors.cancel(id).await}),
+    ))
 }
 
 /// POST /web/settings/mcp/cli/disconnect {id:"wecom"}
@@ -171,7 +173,9 @@ pub async fn mcp_cli_toggle(
     }
     // 缺 `enabled` 必须拒绝，不能默认 false（见 ToggleBody 文档：静默停用 = 无声破坏）。
     let Some(enabled) = body.enabled else {
-        return Json(market::failure("enabled is required (must be explicitly true or false)"));
+        return Json(market::failure(
+            "enabled is required (must be explicitly true or false)",
+        ));
     };
     match state.cli_connectors.set_enabled(id, enabled).await {
         Ok(()) => Json(market::succeed(json!({"ok": true, "enabled": enabled}))),
@@ -200,7 +204,9 @@ mod tests {
     fn manager_rejects_unknown_ids() {
         let mgr = CliConnectorManager::new();
         // status 对未知 id 返回 None（handler 据此 400）。
-        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         assert!(rt.block_on(mgr.status("nope")).is_none());
     }
 
@@ -212,14 +218,18 @@ mod tests {
     fn toggle_body_requires_explicit_enabled_and_never_defaults_to_false() {
         let missing: ToggleBody = serde_json::from_str(r#"{"id":"wecom"}"#).unwrap();
         assert_eq!(missing.enabled, None, "缺字段必须解析为 None，而不是 false");
-        assert!(serde_json::from_str::<ToggleBody>(r#"{"id":"wecom","enabled":false}"#)
-            .unwrap()
-            .enabled
-            .is_some());
-        assert!(serde_json::from_str::<ToggleBody>(r#"{"id":"wecom","enabled":true}"#)
-            .unwrap()
-            .enabled
-            .is_some());
+        assert!(
+            serde_json::from_str::<ToggleBody>(r#"{"id":"wecom","enabled":false}"#)
+                .unwrap()
+                .enabled
+                .is_some()
+        );
+        assert!(
+            serde_json::from_str::<ToggleBody>(r#"{"id":"wecom","enabled":true}"#)
+                .unwrap()
+                .enabled
+                .is_some()
+        );
         // handler 侧的拒绝分支与解析口径必须一致：None 一律 400。
         let src = include_str!("mcp_cli_api.rs");
         assert!(

@@ -135,7 +135,10 @@ pub async fn register_killable(
         } else {
             c.running.insert(
                 task_key.to_string(),
-                TaskEntry { owner: owner.to_string(), root: root.to_string() },
+                TaskEntry {
+                    owner: owner.to_string(),
+                    root: root.to_string(),
+                },
             );
             c.killable.insert(task_key.to_string(), cancel.clone());
             if owner != root {
@@ -185,7 +188,6 @@ pub async fn is_discarded(root: &str) -> bool {
     CENTER.lock().await.discarded.contains(root)
 }
 
-
 /// Terminate one background task by key. Returns `false` when the key is
 /// unknown (already finished / never registered) so the API can say so.
 ///
@@ -215,12 +217,22 @@ pub async fn is_running(task_key: &str) -> bool {
 /// Owner run id of a running task, for the kill endpoint's ownership guard (a
 /// session may only kill tasks it started itself).
 pub async fn owner_of(task_key: &str) -> Option<String> {
-    CENTER.lock().await.running.get(task_key).map(|e| e.owner.clone())
+    CENTER
+        .lock()
+        .await
+        .running
+        .get(task_key)
+        .map(|e| e.owner.clone())
 }
 
 /// Root conversation id of a running task.
 pub async fn root_of(task_key: &str) -> Option<String> {
-    CENTER.lock().await.running.get(task_key).map(|e| e.root.clone())
+    CENTER
+        .lock()
+        .await
+        .running
+        .get(task_key)
+        .map(|e| e.root.clone())
 }
 
 /// Terminate **every** background task started anywhere in this conversation,
@@ -258,7 +270,9 @@ pub async fn kill_owner(root: &str) -> usize {
             .filter(|(_, e)| e.root == root)
             .map(|(k, _)| k.clone())
             .collect();
-        keys.into_iter().filter_map(|k| c.killable.remove(&k)).collect()
+        keys.into_iter()
+            .filter_map(|k| c.killable.remove(&k))
+            .collect()
     };
     let n = tokens.len();
     for t in tokens {
@@ -297,7 +311,10 @@ pub async fn register_running(owner: &str, task_key: &str) {
     }
     CENTER.lock().await.running.insert(
         task_key.to_string(),
-        TaskEntry { owner: owner.to_string(), root: owner.to_string() },
+        TaskEntry {
+            owner: owner.to_string(),
+            root: owner.to_string(),
+        },
     );
 }
 
@@ -309,7 +326,13 @@ pub async fn running_count(owner: &str) -> usize {
     if owner.is_empty() {
         return 0;
     }
-    CENTER.lock().await.running.values().filter(|e| e.owner == owner).count()
+    CENTER
+        .lock()
+        .await
+        .running
+        .values()
+        .filter(|e| e.owner == owner)
+        .count()
 }
 
 /// Publish a completion notice (rendered text) to the owner's queue.
@@ -390,7 +413,10 @@ pub async fn discard(root: &str) {
             .filter(|(_, e)| e.root == root)
             .map(|(k, _)| k.clone())
             .collect();
-        let tokens: Vec<_> = keys.into_iter().filter_map(|k| c.killable.remove(&k)).collect();
+        let tokens: Vec<_> = keys
+            .into_iter()
+            .filter_map(|k| c.killable.remove(&k))
+            .collect();
         c.notices.remove(root);
         // Sub-run notice queues: a settled nested task's notice has nobody left
         // to read it, and its owner is no longer in `running`.
@@ -443,7 +469,11 @@ pub fn background_gate_prompt(deferred: u32, running_count: usize) -> String {
 /// Render a bash background completion notice (Java `Notice.renderBash`,
 /// compact by design: this text is re-sent with the history every turn).
 pub fn render_bash_notice(session_id: &str, command: &str, exit_code: i32, tail: &str) -> String {
-    let status = if exit_code == -1 { "unknown" } else { "finished" };
+    let status = if exit_code == -1 {
+        "unknown"
+    } else {
+        "finished"
+    };
     let mut s = format!(
         "[background task finished] session_id={} status={} exit_code={}\ncommand: {}\n",
         session_id, status, exit_code, command
@@ -527,7 +557,11 @@ mod tests {
         assert_eq!(running_count(&b).await, 1);
         unregister_running("ka").await;
         assert_eq!(running_count(&a).await, 0);
-        assert_eq!(running_count(&b).await, 1, "B must be unaffected by A's completion");
+        assert_eq!(
+            running_count(&b).await,
+            1,
+            "B must be unaffected by A's completion"
+        );
         unregister_running("kb").await;
     }
 
@@ -552,7 +586,10 @@ mod tests {
         let got = drain(&o).await;
         assert_eq!(got.len(), MAX_NOTICES_PER_OWNER);
         assert_eq!(got[0], format!("n{}", 5), "oldest dropped");
-        assert_eq!(got[got.len() - 1], format!("n{}", MAX_NOTICES_PER_OWNER + 4));
+        assert_eq!(
+            got[got.len() - 1],
+            format!("n{}", MAX_NOTICES_PER_OWNER + 4)
+        );
     }
 
     /// discard removes both notices and running entries for the session.
@@ -582,8 +619,14 @@ mod tests {
         assert!(kill("kill-a").await);
         assert!(k1.is_cancelled(), "target must be cancelled");
         assert!(!k2.is_cancelled(), "sibling must survive");
-        assert!(!parent.is_cancelled(), "owning run must survive a single kill");
-        assert!(!kill("kill-a").await, "second kill of the same key is a no-op");
+        assert!(
+            !parent.is_cancelled(),
+            "owning run must survive a single kill"
+        );
+        assert!(
+            !kill("kill-a").await,
+            "second kill of the same key is a no-op"
+        );
         assert!(!kill("nope").await);
         unregister_running("kill-a").await;
         assert_eq!(running_count(&o).await, 1);
@@ -599,7 +642,10 @@ mod tests {
         assert!(is_running("kdrop-only").await);
         assert_eq!(owner_of("kdrop-only").await.as_deref(), Some(o.as_str()));
         unregister_running("kdrop-only").await;
-        assert!(!kill("kdrop-only").await, "finished task must not be killable");
+        assert!(
+            !kill("kdrop-only").await,
+            "finished task must not be killable"
+        );
         assert!(owner_of("kdrop-only").await.is_none());
     }
 
@@ -620,10 +666,20 @@ mod tests {
         assert!(register_killable(&a, &a, "ko-a2", &a2).await);
         assert!(register_killable(&b, &b, "ko-b1", &b1).await);
 
-        assert_eq!(kill_owner(&a).await, 2, "both of A's tasks must be cancelled");
-        assert!(a1.is_cancelled() && a2.is_cancelled(), "every task of the owner must die");
+        assert_eq!(
+            kill_owner(&a).await,
+            2,
+            "both of A's tasks must be cancelled"
+        );
+        assert!(
+            a1.is_cancelled() && a2.is_cancelled(),
+            "every task of the owner must die"
+        );
         assert!(!b1.is_cancelled(), "another session's task must survive");
-        assert!(!parent.is_cancelled(), "the owning run is not cancelled by this");
+        assert!(
+            !parent.is_cancelled(),
+            "the owning run is not cancelled by this"
+        );
         // Idempotent: the tokens are taken out of the registry, so a second Stop
         // reports nothing left rather than double-cancelling.
         assert_eq!(kill_owner(&a).await, 0);
@@ -650,14 +706,29 @@ mod tests {
         assert!(register_killable(&sub, &root, "nested-1", &nested).await);
         assert!(register_killable(&other, &other, "nested-2", &other_task).await);
 
-        assert_eq!(running_count(&sub).await, 1, "the sub-agent's own gate must see it");
-        assert_eq!(running_count(&root).await, 0, "the parent's gate must not see it");
+        assert_eq!(
+            running_count(&sub).await,
+            1,
+            "the sub-agent's own gate must see it"
+        );
+        assert_eq!(
+            running_count(&root).await,
+            0,
+            "the parent's gate must not see it"
+        );
         assert_eq!(owner_of("nested-1").await.as_deref(), Some(sub.as_str()));
         assert_eq!(root_of("nested-1").await.as_deref(), Some(root.as_str()));
 
-        assert_eq!(kill_owner(&root).await, 1, "Stop on the conversation must reach the nested task");
+        assert_eq!(
+            kill_owner(&root).await,
+            1,
+            "Stop on the conversation must reach the nested task"
+        );
         assert!(nested.is_cancelled());
-        assert!(!other_task.is_cancelled(), "another conversation must be untouched");
+        assert!(
+            !other_task.is_cancelled(),
+            "another conversation must be untouched"
+        );
         unregister_running("nested-1").await;
         unregister_running("nested-2").await;
     }
@@ -671,7 +742,10 @@ mod tests {
         assert!(register_killable(&o, &o, "ko-keep", &t).await);
         kill_owner(&o).await;
         assert!(t.is_cancelled());
-        assert!(is_running("ko-keep").await, "the task releases its own entry");
+        assert!(
+            is_running("ko-keep").await,
+            "the task releases its own entry"
+        );
         unregister_running("ko-keep").await;
         assert_eq!(running_count(&o).await, 0);
     }
@@ -689,7 +763,10 @@ mod tests {
         assert!(register_killable(&other, &other, "dk-2", &t2).await);
 
         discard(&o).await;
-        assert!(t.is_cancelled(), "a deleted session's background task must stop");
+        assert!(
+            t.is_cancelled(),
+            "a deleted session's background task must stop"
+        );
         assert!(!t2.is_cancelled(), "another session's task must survive");
         assert_eq!(running_count(&o).await, 0);
 
@@ -713,8 +790,14 @@ mod tests {
             !register_killable(&o, &o, "tomb-1", &t).await,
             "a deleted session must not gain new background work"
         );
-        assert!(t.is_cancelled(), "the refused task must be cancelled, not left runnable");
-        assert!(!is_running("tomb-1").await, "nothing may be registered for a deleted session");
+        assert!(
+            t.is_cancelled(),
+            "the refused task must be cancelled, not left runnable"
+        );
+        assert!(
+            !is_running("tomb-1").await,
+            "nothing may be registered for a deleted session"
+        );
 
         // A settled task must not resurrect the deleted conversation's queue.
         publish(&o, &o, "late notice".into()).await;
@@ -744,7 +827,10 @@ mod tests {
         assert!(register_killable(&sub, &root, "notice-2", &t).await);
         publish(&sub, &root, "nested done again".into()).await;
         discard(&root).await;
-        assert!(drain(&sub).await.is_empty(), "a deleted conversation must not keep sub-run notices");
+        assert!(
+            drain(&sub).await.is_empty(),
+            "a deleted conversation must not keep sub-run notices"
+        );
         revive(&root).await;
     }
 

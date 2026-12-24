@@ -57,9 +57,8 @@ const IMAGE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "gif", "webp", "bmp",
 
 /// Windows reserved device names.
 const WINDOWS_RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// Validate an attachment file name (simple name, no path components).
@@ -75,7 +74,10 @@ pub fn is_valid_attachment_name(name: &str) -> bool {
     }
     // Windows reserved names (case-insensitive, with or without extension)
     let stem = name.split('.').next().unwrap_or(name);
-    if WINDOWS_RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+    if WINDOWS_RESERVED
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(stem))
+    {
         return false;
     }
     true
@@ -87,8 +89,14 @@ pub fn truncate_attachment_name(name: &str) -> String {
     if name.chars().count() <= MAX_LEN {
         return name.to_string();
     }
-    let ext = name.rsplit_once('.').map(|(_, e)| format!(".{}", e)).unwrap_or_default();
-    let stem: String = name.chars().take(MAX_LEN.saturating_sub(ext.chars().count())).collect();
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| format!(".{}", e))
+        .unwrap_or_default();
+    let stem: String = name
+        .chars()
+        .take(MAX_LEN.saturating_sub(ext.chars().count()))
+        .collect();
     format!("{}{}", stem, ext)
 }
 
@@ -169,7 +177,11 @@ fn save_attachment_blocking(
         return None;
     }
     let ext = ext_of_name(file_name);
-    let effective_type = if is_image_attachment(&ext, declared_type) { "image" } else { "file" };
+    let effective_type = if is_image_attachment(&ext, declared_type) {
+        "image"
+    } else {
+        "file"
+    };
     Some(SavedAttachment {
         path: format!("{}/{}", UPLOADS_DIR, file_name),
         attach_type: effective_type.to_string(),
@@ -218,7 +230,11 @@ pub fn attachment_meta_batch(session_dir: &Path, rel_paths: &[String]) -> Vec<se
 }
 
 /// Meta result for one requested path.
-pub fn attachment_meta_item(session_dir: &Path, rel_path: &str, budget: &mut u64) -> serde_json::Value {
+pub fn attachment_meta_item(
+    session_dir: &Path,
+    rel_path: &str,
+    budget: &mut u64,
+) -> serde_json::Value {
     let mut item = serde_json::json!({ "path": rel_path });
     let Some(path) = resolve_attachment_path(session_dir, rel_path) else {
         item["error"] = serde_json::json!("invalid");
@@ -228,7 +244,10 @@ pub fn attachment_meta_item(session_dir: &Path, rel_path: &str, budget: &mut u64
         item["error"] = serde_json::json!("missing");
         return item;
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let ext = ext_of_name(&name);
     let is_image = is_image_attachment(&ext, "image");
@@ -241,7 +260,9 @@ pub fn attachment_meta_item(session_dir: &Path, rel_path: &str, budget: &mut u64
         } else if *budget < size {
             item["error"] = serde_json::json!("budget");
         } else if let Ok(bytes) = std::fs::read(&path) {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+            let mime = mime_guess::from_path(&path)
+                .first_or_octet_stream()
+                .to_string();
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             item["dataUrl"] = serde_json::json!(format!("data:{};base64,{}", mime, b64));
             *budget = budget.saturating_sub(size);
@@ -383,7 +404,9 @@ fn read_image_data_url_blocking(session_dir: &Path, rel_path: &str) -> Option<St
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Some(format!("data:{};base64,{}", mime, b64))
 }
@@ -428,7 +451,10 @@ mod tests {
         let mut budget = META_DATAURL_BUDGET_BYTES;
         let meta = attachment_meta_item(&dir, "uploads/test.png", &mut budget);
         assert_eq!(meta["type"], "image");
-        assert!(meta["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(meta["dataUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
 
         // Path traversal rejected
         let mut budget2 = META_DATAURL_BUDGET_BYTES;
@@ -480,7 +506,10 @@ mod tests {
         let payload = "B".repeat(SESSION_INLINE_BASE64_MAX_CHARS);
         let url = format!("data:image/png;base64,{}", payload);
         let block = image_block_json(&url).unwrap();
-        assert_eq!(block["data"].as_str().unwrap().len(), SESSION_INLINE_BASE64_MAX_CHARS);
+        assert_eq!(
+            block["data"].as_str().unwrap().len(),
+            SESSION_INLINE_BASE64_MAX_CHARS
+        );
         assert!(block.get("metas").is_none());
     }
 

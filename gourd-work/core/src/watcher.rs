@@ -178,8 +178,8 @@ impl WorkspaceWatcher {
                                     g.pending.insert(rel);
                                 }
                             }
-                            Ok(None) => break,   // channel closed
-                            Err(_) => break,     // debounce elapsed
+                            Ok(None) => break, // channel closed
+                            Err(_) => break,   // debounce elapsed
                         }
                     }
                     // Flush.
@@ -390,7 +390,10 @@ mod tests {
         // the relative path against the project root.
         let r = roots(&["/ws", "/ws/proj"]);
         assert_eq!(relativize(&r, Path::new("/ws/proj/a.rs")).unwrap(), "a.rs");
-        assert_eq!(relativize(&r, Path::new("/ws/other.rs")).unwrap(), "other.rs");
+        assert_eq!(
+            relativize(&r, Path::new("/ws/other.rs")).unwrap(),
+            "other.rs"
+        );
     }
 
     #[test]
@@ -414,7 +417,11 @@ mod tests {
             "/proj/.git/HEAD",
             "/proj/src/__pycache__/a.pyc",
         ] {
-            assert!(relativize(&r, Path::new(p)).is_none(), "{} should be excluded", p);
+            assert!(
+                relativize(&r, Path::new(p)).is_none(),
+                "{} should be excluded",
+                p
+            );
         }
     }
 
@@ -441,12 +448,29 @@ mod tests {
         let dirs = collect_dirs(&base);
         let names: Vec<String> = dirs
             .iter()
-            .map(|d| d.strip_prefix(&base).unwrap().to_string_lossy().replace('\\', "/"))
+            .map(|d| {
+                d.strip_prefix(&base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
             .collect();
 
-        assert!(names.iter().any(|n| n == "src/deep"), "src/deep must be watched: {:?}", names);
-        assert!(!names.iter().any(|n| n.starts_with("node_modules")), "node_modules must be pruned: {:?}", names);
-        assert!(!names.iter().any(|n| n.starts_with(".git")), ".git must be pruned: {:?}", names);
+        assert!(
+            names.iter().any(|n| n == "src/deep"),
+            "src/deep must be watched: {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("node_modules")),
+            "node_modules must be pruned: {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with(".git")),
+            ".git must be pruned: {:?}",
+            names
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -38,8 +38,8 @@ const automationJs = read(path.join(UI, 'js', 'app-automation.js'));
 const chatHtml = read(path.join(UI, 'chat.html'));
 const automationHtml = read(path.join(UI, 'automation.html'));
 const bootstrap = read(path.join(UI, 'js', 'app-bootstrap.js'));
-const loopApi = read(path.join(CORE, 'server', 'loop_api.rs'));
-const loopTask = read(path.join(CORE, 'loop_task.rs'));
+const scheduledApi = read(path.join(CORE, 'server', 'scheduled_api.rs'));
+const scheduledTask = read(path.join(CORE, 'scheduled_task.rs'));
 
 /* ───────────── 前提：两页确实同处一个文档 ───────────── */
 
@@ -162,7 +162,7 @@ test('⑤ 定时任务连接器：面板与聊天页完全一致，未选一律�
        骨架收进公共组件后两页同一份，这两样一并移除 —— 面板形态与聊天页逐字相同。
        ⚠【2026-12-23 用户报障】语义同时收敛为**两态**：「未设置」不再等于「内核放行全部
        已启用连接器」（那正是「创建时一个都没选、执行时全部已启用连接器全被选中」的根因），
-       null 与 [] 都是「一个连接器都不给」，前端永远发显式数组，内核 loop_runner 同口径
+       null 与 [] 都是「一个连接器都不给」，前端永远发显式数组，内核 scheduled_runner 同口径
        fail-closed。 */
     const composerDom = require(path.join(UI, 'js', 'app-composer-dom.js'));
     const auto = composerDom.html(composerDom.CONFIGS.auto);
@@ -196,19 +196,19 @@ test('⑤ 定时任务连接器：面板与聊天页完全一致，未选一律�
 
 /* ───────────── ⑥ 内核：taskId 形态闸（路径穿越） ───────────── */
 
-test('⑥ loop/update：taskId 必须先过形态闸与存在性校验，再落盘附件', () => {
-    assert.match(loopApi, /fn valid_task_id\(id: &str\)/, '必须有 taskId 形态闸');
-    assert.match(loopApi, /!id\.contains\("\.\."\)/);
-    assert.match(loopApi, /!id\.contains\('\/'\)/);
-    assert.match(loopApi, /!id\.contains\('\\\\'\)/);
-    assert.match(loopApi, /!id\.contains\(':'\)/, 'Windows 盘符冒号同样要挡');
+test('⑥ scheduled/update：taskId 必须先过形态闸与存在性校验，再落盘附件', () => {
+    assert.match(scheduledApi, /fn valid_task_id\(id: &str\)/, '必须有 taskId 形态闸');
+    assert.match(scheduledApi, /!id\.contains\("\.\."\)/);
+    assert.match(scheduledApi, /!id\.contains\('\/'\)/);
+    assert.match(scheduledApi, /!id\.contains\('\\\\'\)/);
+    assert.match(scheduledApi, /!id\.contains\(':'\)/, 'Windows 盘符冒号同样要挡');
 
     // update 里：校验必须在真实落盘调用之前（注释里提到函数名不算）
-    const updateBody = loopApi.slice(
-        loopApi.indexOf('pub async fn update('),
-        loopApi.indexOf('/// 表单提交体：文本字段走 `FlexBody`'));
+    const updateBody = scheduledApi.slice(
+        scheduledApi.indexOf('pub async fn update('),
+        scheduledApi.indexOf('/// 表单提交体：文本字段走 `FlexBody`'));
     const guardAt = updateBody.indexOf('if !valid_task_id(&form.task_id)');
-    const existsAt = updateBody.indexOf('loop_scheduler.get(&form.task_id).await.is_none()');
+    const existsAt = updateBody.indexOf('scheduled_scheduler.get(&form.task_id).await.is_none()');
     const saveAt = updateBody.indexOf('save_task_attachments(&state, &form.task_id, &files)');
     assert.ok(guardAt > 0, 'update 必须校验 taskId 形态');
     assert.ok(existsAt > guardAt, '存在性校验必须在形态闸之后');
@@ -220,16 +220,16 @@ test('⑥ loop/update：taskId 必须先过形态闸与存在性校验，再落�
 
 test('⑦ contextLength：不能声明成 Option<i64>（空串会让整包 400），且 scheduler 必须真接', () => {
     // 【P0】serde_urlencoded 对 Option<T> 一律 visit_some，「未设置」发的空串 parse::<i64> 必失败
-    assert.doesNotMatch(loopApi, /pub context_length: Option<i64>/,
+    assert.doesNotMatch(scheduledApi, /pub context_length: Option<i64>/,
         'Option<i64> 会让「未设置上下文长度」这个默认态直接 400');
-    assert.match(loopApi, /pub context_length: Option<String>/);
-    assert.match(loopApi, /fn parse_context_length_field\(/);
-    assert.match(loopApi, /v\.parse::<i64>\(\)\.map\(Some\)/);
+    assert.match(scheduledApi, /pub context_length: Option<String>/);
+    assert.match(scheduledApi, /fn parse_context_length_field\(/);
+    assert.match(scheduledApi, /v\.parse::<i64>\(\)\.map\(Some\)/);
 
     // scheduler.update 此前根本没有这个分支 —— patch 被静默丢弃
-    const updateFn = loopTask.slice(
-        loopTask.indexOf('pub async fn update('),
-        loopTask.indexOf('/// Remove (cancel) a task'));
+    const updateFn = scheduledTask.slice(
+        scheduledTask.indexOf('pub async fn update('),
+        scheduledTask.indexOf('/// Remove (cancel) a task'));
     assert.match(updateFn, /contextLength/, 'scheduler.update 必须真的处理 contextLength');
     assert.match(updateFn, /next_context_length/);
 });
@@ -237,9 +237,9 @@ test('⑦ contextLength：不能声明成 Option<i64>（空串会让整包 400�
 /* ───────────── ⑧ 内核：非法字段不得让任务停在「改了一半」的状态 ───────────── */
 
 test('⑧ scheduler.update：非法字段的校验必须前置（失败时任务一个字节都不变）', () => {
-    const updateFn = loopTask.slice(
-        loopTask.indexOf('pub async fn update('),
-        loopTask.indexOf('/// Remove (cancel) a task'));
+    const updateFn = scheduledTask.slice(
+        scheduledTask.indexOf('pub async fn update('),
+        scheduledTask.indexOf('/// Remove (cancel) a task'));
     const lockAt = updateFn.indexOf('let mut tasks = self.tasks.lock().await');
     const mcpAt = updateFn.indexOf('let next_mcp_servers');
     const ctxAt = updateFn.indexOf('let next_context_length');
@@ -252,9 +252,9 @@ test('⑧ scheduler.update：非法字段的校验必须前置（失败时任务
 });
 
 test('⑧b 新附件同名覆盖旧字节后，不得被 keep 清单清理误删（数据丢失）', () => {
-    const updateFn = loopTask.slice(
-        loopTask.indexOf('pub async fn update('),
-        loopTask.indexOf('/// Remove (cancel) a task'));
+    const updateFn = scheduledTask.slice(
+        scheduledTask.indexOf('pub async fn update('),
+        scheduledTask.indexOf('/// Remove (cancel) a task'));
     assert.match(updateFn, /let incoming_paths: Vec<String>/, '必须先取出本次新传路径');
     /* 同名判定必须按**文件系统等价口径**（`same_path`），不能按字节串相等：
        NTFS 大小写不敏感（Report.txt 与 report.txt 是同一个文件），Windows 还会丢掉

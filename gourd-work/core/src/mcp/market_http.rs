@@ -57,9 +57,15 @@ async fn read_capped(resp: reqwest::Response, cap: usize) -> reqwest::Result<Opt
 /// 读取带体积上限的 JSON 响应体。
 ///
 /// `what` 只用于拼装错误文案里的上游名称（如「魔搭 MCP 广场」）。
-pub async fn capped_json(resp: reqwest::Response, cap: usize, what: &str) -> Result<(u16, Value), String> {
+pub async fn capped_json(
+    resp: reqwest::Response,
+    cap: usize,
+    what: &str,
+) -> Result<(u16, Value), String> {
     let status = resp.status().as_u16();
-    let Some(bytes) = read_capped(resp, cap).await.map_err(|e| format!("解析{what}响应失败: {e}"))?
+    let Some(bytes) = read_capped(resp, cap)
+        .await
+        .map_err(|e| format!("解析{what}响应失败: {e}"))?
     else {
         return Err(format!(
             "解析{what}响应失败: 响应体超过 {} 字节上限，已拒绝（疑似上游异常）",

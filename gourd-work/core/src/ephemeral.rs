@@ -9,11 +9,30 @@
 
 /// Ephemeral directory names matched as a whole path segment at ANY level.
 pub const EPHEMERAL_DIRS: [&str; 24] = [
-    ".gwork", ".gwork-remote", ".gourdai", ".claude", ".opencode",
-    ".idea", ".vscode", ".settings", ".git", ".gradle", ".mvn",
-    ".pytest_cache", "__pycache__", "node_modules", "venv", "vendor",
-    "target", "build", ".tmp", ".temp", ".scratch", ".cache",
-    ".next", "dist",
+    ".gwork",
+    ".gwork-remote",
+    ".gourdai",
+    ".claude",
+    ".opencode",
+    ".idea",
+    ".vscode",
+    ".settings",
+    ".git",
+    ".gradle",
+    ".mvn",
+    ".pytest_cache",
+    "__pycache__",
+    "node_modules",
+    "venv",
+    "vendor",
+    "target",
+    "build",
+    ".tmp",
+    ".temp",
+    ".scratch",
+    ".cache",
+    ".next",
+    "dist",
 ];
 
 /// Ephemeral names matched ONLY at the workspace root level.
@@ -78,7 +97,10 @@ pub fn is_ephemeral_relative(rel: &str, is_dir_hint: bool) -> bool {
             if EPHEMERAL_DIRS.iter().any(|d| d == seg) {
                 return true;
             }
-            if DOT_EPHEMERAL_DIR_PREFIXES.iter().any(|p| seg.starts_with(p)) {
+            if DOT_EPHEMERAL_DIR_PREFIXES
+                .iter()
+                .any(|p| seg.starts_with(p))
+            {
                 return true;
             }
         }
@@ -88,7 +110,10 @@ pub fn is_ephemeral_relative(rel: &str, is_dir_hint: bool) -> bool {
         }
         // Dotted scratch prefixes that are unambiguous for FILES as well
         // (".tmp_add_nav_i18n.js"): apply at every level, last segment included.
-        if DOT_EPHEMERAL_FILE_PREFIXES.iter().any(|p| seg.starts_with(p)) {
+        if DOT_EPHEMERAL_FILE_PREFIXES
+            .iter()
+            .any(|p| seg.starts_with(p))
+        {
             return true;
         }
         // Root-level-only rules apply only to the first segment
@@ -96,7 +121,10 @@ pub fn is_ephemeral_relative(rel: &str, is_dir_hint: bool) -> bool {
             if ROOT_LEVEL_EPHEMERAL.iter().any(|d| d == seg) {
                 return true;
             }
-            if ROOT_LEVEL_EPHEMERAL_PREFIXES.iter().any(|p| seg.starts_with(p)) {
+            if ROOT_LEVEL_EPHEMERAL_PREFIXES
+                .iter()
+                .any(|p| seg.starts_with(p))
+            {
                 return true;
             }
         }

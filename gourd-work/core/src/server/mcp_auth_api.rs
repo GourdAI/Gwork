@@ -105,7 +105,10 @@ fn auth_spec_for(entry: &Value) -> AuthSpec {
         ("clientId", "client_id"),
         ("authDeviceFlow", "auth_device_flow"),
         ("authQrModal", "auth_qr_modal"),
-        ("deviceAuthorizationEndpoint", "device_authorization_endpoint"),
+        (
+            "deviceAuthorizationEndpoint",
+            "device_authorization_endpoint",
+        ),
         ("devicePollIntervalSecs", "device_poll_interval_secs"),
     ];
 
@@ -146,7 +149,11 @@ fn auth_spec_for(entry: &Value) -> AuthSpec {
 /// 上游给 `AuthSpec` 增字段时不会让本文件编译失败。
 fn merge_specs(primary: AuthSpec, fallback: AuthSpec, scopes: Vec<String>) -> AuthSpec {
     fn pick(a: String, b: String) -> String {
-        if a.trim().is_empty() { b } else { a }
+        if a.trim().is_empty() {
+            b
+        } else {
+            a
+        }
     }
     let mut out = AuthSpec::default();
     out.auth_type = pick(primary.auth_type, fallback.auth_type);
@@ -157,7 +164,11 @@ fn merge_specs(primary: AuthSpec, fallback: AuthSpec, scopes: Vec<String>) -> Au
     out.token_prefix = pick(primary.token_prefix, fallback.token_prefix);
     out.client_id = pick(primary.client_id, fallback.client_id);
     out.scopes = if primary.scopes.is_empty() {
-        if fallback.scopes.is_empty() { scopes } else { fallback.scopes }
+        if fallback.scopes.is_empty() {
+            scopes
+        } else {
+            fallback.scopes
+        }
     } else {
         primary.scopes
     };
@@ -306,8 +317,8 @@ pub async fn mcp_auth_state(
     let config = config_of(&entry);
     let url = config.url.trim();
     let vault = state.mcp_auth.vault();
-    let has_credential = !url.is_empty()
-        && (vault.has_oauth(url).await || vault.get_static(url).await.is_some());
+    let has_credential =
+        !url.is_empty() && (vault.has_oauth(url).await || vault.get_static(url).await.is_some());
 
     // 「可用」比「存在」严格，但**不是**「未过期」：access_token 过期而带 refresh
     // token 的凭据是 OAuth 常态，请求路径会在 401 时自动续期，不需要用户重授权。
@@ -344,7 +355,9 @@ pub async fn mcp_auth_device_start(
     };
     let spec = auth_spec_for(&entry);
     if spec.kind() != AuthKind::Oauth || !spec.auth_device_flow {
-        return Json(error_payload("connector does not declare authDeviceFlow with authType=oauth"));
+        return Json(error_payload(
+            "connector does not declare authDeviceFlow with authType=oauth",
+        ));
     }
     let config = config_of(&entry);
     // Honour the user's 「MCP 重试次数」 setting (default 3) as the
@@ -359,7 +372,11 @@ pub async fn mcp_auth_device_start(
     // Same defence-in-depth as `web_retry::RetryPolicy::from_settings`, which
     // re-clamps at its own consumption point for the same reason.
     let transient_budget = state.settings.read().await.general.mcp_retries.clamp(1, 10);
-    match state.mcp_auth.start_device(&name, &config, &spec, transient_budget).await {
+    match state
+        .mcp_auth
+        .start_device(&name, &config, &spec, transient_budget)
+        .await
+    {
         Ok(s) => {
             // Device Flow 同样在后台轮询换 token；新凭据落盘后必须重连。
             if !config.url.trim().is_empty() {
@@ -705,9 +722,18 @@ mod tests {
         ];
         for response in &responses {
             let rendered = serde_json::to_string(response).unwrap();
-            assert!(!rendered.contains("s3cr3t"), "response leaked the token: {rendered}");
-            assert!(response.get("token").is_none(), "response has a token field");
-            assert!(response.get("value").is_none(), "response has a value field");
+            assert!(
+                !rendered.contains("s3cr3t"),
+                "response leaked the token: {rendered}"
+            );
+            assert!(
+                response.get("token").is_none(),
+                "response has a token field"
+            );
+            assert!(
+                response.get("value").is_none(),
+                "response has a value field"
+            );
             assert!(response.get("authorization").is_none());
         }
 
@@ -729,10 +755,15 @@ mod tests {
             "local",
             json!("idle"),
             None,
-            true,   // authDeviceFlow
-            false,  // authQrModal
+            true,  // authDeviceFlow
+            false, // authQrModal
         );
-        let mut keys: Vec<&str> = payload.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort();
         assert_eq!(
             keys,
@@ -768,15 +799,51 @@ mod tests {
         assert_eq!(payload["authDeviceFlow"], json!(true));
         assert_eq!(payload["authQrModal"], json!(false));
 
-        let with_credential = state_payload("dnb", "token", true, true, "", "", "", json!("idle"), None, false, false);
+        let with_credential = state_payload(
+            "dnb",
+            "token",
+            true,
+            true,
+            "",
+            "",
+            "",
+            json!("idle"),
+            None,
+            false,
+            false,
+        );
         assert_eq!(with_credential["connected"], json!(true));
         assert_eq!(with_credential["hasCredential"], json!(true));
         assert_eq!(with_credential["needsAuth"], json!(false));
 
-        let none_kind = state_payload("stdio", "none", false, false, "", "", "", json!("idle"), None, false, false);
+        let none_kind = state_payload(
+            "stdio",
+            "none",
+            false,
+            false,
+            "",
+            "",
+            "",
+            json!("idle"),
+            None,
+            false,
+            false,
+        );
         assert_eq!(none_kind["needsAuth"], json!(false));
 
-        let failed = state_payload("dnb", "oauth", false, false, "", "", "", json!("failed"), Some("denied".into()), false, true);
+        let failed = state_payload(
+            "dnb",
+            "oauth",
+            false,
+            false,
+            "",
+            "",
+            "",
+            json!("failed"),
+            Some("denied".into()),
+            false,
+            true,
+        );
         assert_eq!(failed["phase"], json!("failed"));
         assert_eq!(failed["error"], json!("denied"));
         assert_eq!(failed["authQrModal"], json!(true));
@@ -794,25 +861,59 @@ mod tests {
             "oauth",
             true,  // hasCredential：键存在
             false, // credentialUsable：已过期或 resource 不匹配
-            "", "", "",
+            "",
+            "",
+            "",
             json!("idle"),
             None,
             false,
             false,
         );
-        assert_eq!(stale["connected"], json!(true), "connected 原语义不变，不破坏前端");
+        assert_eq!(
+            stale["connected"],
+            json!(true),
+            "connected 原语义不变，不破坏前端"
+        );
         assert_eq!(stale["hasCredential"], json!(true));
         assert_eq!(stale["credentialUsable"], json!(false));
         assert_eq!(stale["needsAuth"], json!(true), "无可用凭据必须 needsAuth");
 
         // 可用 → 不需要授权。
-        let usable = state_payload("dnb", "oauth", true, true, "", "", "", json!("idle"), None, false, false);
+        let usable = state_payload(
+            "dnb",
+            "oauth",
+            true,
+            true,
+            "",
+            "",
+            "",
+            json!("idle"),
+            None,
+            false,
+            false,
+        );
         assert_eq!(usable["credentialUsable"], json!(true));
         assert_eq!(usable["needsAuth"], json!(false));
 
         // authType=none 永远不需要授权（与旧行为一致）。
-        let none = state_payload("s", "none", true, false, "", "", "", json!("idle"), None, false, false);
-        assert_eq!(none["needsAuth"], json!(false), "none 不得因为凭据不可用而要求授权");
+        let none = state_payload(
+            "s",
+            "none",
+            true,
+            false,
+            "",
+            "",
+            "",
+            json!("idle"),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(
+            none["needsAuth"],
+            json!(false),
+            "none 不得因为凭据不可用而要求授权"
+        );
     }
 
     /// 授权完成后必须触发重连的**接线钉子**。
@@ -891,8 +992,14 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
-        assert!(reconnect.contains("read_mcp_entry(name)"), "必须从 settings 读 entry");
-        assert!(reconnect.contains("config_of(&entry)"), "必须解析成 McpServerConfig");
+        assert!(
+            reconnect.contains("read_mcp_entry(name)"),
+            "必须从 settings 读 entry"
+        );
+        assert!(
+            reconnect.contains("config_of(&entry)"),
+            "必须解析成 McpServerConfig"
+        );
         assert!(
             reconnect.contains("state.mcp.connect_one(name, &config)"),
             "必须复用 settings_api 同源的 connect_one"

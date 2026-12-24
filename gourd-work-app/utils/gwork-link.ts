@@ -75,6 +75,18 @@ type RtcSession = {
 	answerApplied: boolean
 	localCandidates: ApiBody[]
 	remoteCandidates: ApiBody[]
+	/** 健康门槛：true 才允许把业务请求投到 P2P；false＝本次连接只走中继，后台继续探活 */
+	healthy: boolean
+	/** 在途探针（DataChannel ping）的发出时刻，0 = 无在途探针 */
+	probeSentAt: number
+	/** 下一次探活的定时器句柄，0 = 无 */
+	probeTimer: number
+	/** 在途探针的超时定时器句柄，0 = 无 */
+	probeWait: number
+	/** 降级后的重探退避档位（每调度一次 +1） */
+	probeStep: number
+	/** 降级后连续「没探到好结果」的次数：达上限即判通道已死 → 后台重协商 */
+	probeFails: number
 }
 
 type WsTransportOwner = { kind: 'ws'; socket: UniSocketTask }
@@ -208,8 +220,61 @@ const frameHandlers: Map<string, FrameHandler> = new Map<string, FrameHandler>()
 let rtcSession: RtcSession | null = null
 let rtcAttemptSocket: UniSocketTask | null = null
 let rtcSequence: number = 0
+/** 当前 WSS 连接上桌面下发的 peerId 与 ICE 配置：后台重协商要用它们重新发 offer */
+let rtcPeerId: string = ''
+let rtcConfig: IceConfiguration | null = null
+/** 后台重协商的定时器与退避档位（0 = 未安排） */
+let rtcRenegTimer: number = 0
+let rtcRenegStep: number = 0
+/** 最近一次中继（WSS）ping 的发出时刻与实测 RTT：健康门槛的相对基线（0 = 还没测到） */
+let wsPingSentAt: number = 0
+let wsRttMs: number = 0
 const RTC_OPEN_TIMEOUT_MS: number = 15000
 const MAX_RTC_CANDIDATES: number = 256
+/**
+ * 【RTC 健康门槛 · 2026-12】DataChannel 能打开 ≠ 这条 P2P 路径够用。
+ *
+ * 手机蜂窝网下 srflx 打洞常常能成功，但打通的是一条高 RTT / 高丢包路径：请求确实
+ * 发得出去，回包却慢到几秒甚至十几秒（大响应还要在 UDP 上按 2KB 分片排队）。
+ * 旧实现只按「RTC 已打开」判优——通道一开就把所有塞得进 4K 的请求都投到 P2P，
+ * 直到 36s 请求超时 / 协商报错才 closeRtcSession 掉，而拆掉之后**再也不重试**
+ * （下一次 ready 帧要等整条 WSS 重连），用户看到的就是「同一条连接里时快时慢，
+ * 慢一次就一直慢到下次重开应用」。
+ *
+ * 现在改成「探针测量 + 自动轮换」：
+ * - **未知即保守**：DataChannel 刚打开时 healthy=false，业务请求先走中继——
+ *   探针合格之后才把请求切到 P2P（宁可用中继，也不拿首屏 replay 去赌一条
+ *   还没测过的路径）；
+ * - 每 10s 在通道空闲时发一个 ping（桌面 device_link 的 Incoming::Ping 原路回
+ *   pong，不碰内核），RTT 就是这条 P2P 路径的即时质量；
+ * - RTT 超过门槛（绝对下限 400ms，或比中继 RTT 的 2 倍还慢）→ 降级：新请求一律
+ *   走 WSS 中继，P2P 留在后台继续探活（4s → 8s → 16s → 30s 退避）；
+ * - 探到合格 RTT → 立刻恢复 P2P，用户无需任何操作；
+ * - 降级后连续几次探不到 pong → 判通道已死 → 后台静默重协商（15s → 45s → 120s →
+ *   90s → 180s 退避），协商成功后直接切回 P2P，绝不把 P2P 废到下次重开应用。
+ */
+const RTC_PROBE_INTERVAL_MS: number = 10000
+/** 通道刚打开时第一次探活要快：别等 10s 才发现这条路是慢的 */
+const RTC_PROBE_FIRST_MS: number = 800
+/** 探针在这段时间内没有 pong 即算「没探到」（往返 3.5s 已经远低于可用线） */
+const RTC_PROBE_TIMEOUT_MS: number = 3500
+/** 采样时通道正忙（有在途请求）：不是质量差，稍后重试，不推进退避 */
+const RTC_PROBE_BUSY_RETRY_MS: number = 1500
+/** 探针 RTT 的绝对下限（ms）：RTT 超过 max(它, 中继 RTT × 2) 即判「P2P 不如中继」 */
+const RTC_SLOW_RTT_FLOOR_MS: number = 400
+/** 与中继 RTT 的相对门槛：P2P 比中继还慢一倍就没必要走 P2P */
+const RTC_SLOW_RTT_RATIO: number = 2
+/** 降级后连续多少次探不到 pong 就判通道已死（走后台重协商） */
+const RTC_DEAD_PROBE_LIMIT: number = 3
+/** 降级后的重探退避（末档保持） */
+const RTC_PROBE_BACKOFF_MS: number[] = [4000, 8000, 16000, 30000]
+/**
+ * 后台重协商退避（末档保持）：设备真实离线/对端不支持打洞时也不狂刷。
+ * 不能太密：一次协商是「offer + 若干 candidate」，后台按 120 条/分钟限流
+ * （service/gwork_hub.go 的 gworkMaxRTCPerMinute），15s 起跳足够安全，
+ * 而「通道只是慢」的情况根本不走重协商（走探针，4s 起就能切回来）。
+ */
+const RTC_RENEG_BACKOFF_MS: number[] = [15000, 45000, 120000, 300000]
 // 桌面端入站直帧上限是 12 KiB（p2p.rs MAX_DIRECT_TEXT_BYTES），移动端入站没有分片能力
 // 之前这条通道只能跑小请求。取最坏情况每个 UTF-16 单元 3 字节，4096 字符 ≤ 12 KiB，
 // 超出的请求直接走 WSS 中继（保持相同 reqId/pending，语义不变），避免落进
@@ -440,6 +505,15 @@ function closeRtcSession(owner: UniSocketTask | null = null): void {
 	current.closed = true
 	clearTimeout(current.timer)
 	current.timer = 0
+	if (current.probeTimer !== 0) {
+		clearTimeout(current.probeTimer)
+		current.probeTimer = 0
+	}
+	if (current.probeWait !== 0) {
+		clearTimeout(current.probeWait)
+		current.probeWait = 0
+	}
+	current.probeSentAt = 0
 	current.localCandidates.length = 0
 	current.remoteCandidates.length = 0
 	current.answerSdp = ''
@@ -461,6 +535,205 @@ function closeRtcSession(owner: UniSocketTask | null = null): void {
 
 function rtcFailure(session: RtcSession): void {
 	if (rtcSession === session) closeRtcSession(session.socket)
+	// 会话真的坏了（协商失败 / 对端 close / 通道 error）：后台按退避重新协商。
+	// rtcScheduleRenegotiate 只认「收过 ready 的那条 socket」：链路本身已经断了时
+	// 它什么都不会做（下一次 ready 会重新协商，不会叠会话）。
+	rtcScheduleRenegotiate()
+}
+
+/* ---------------- RTC 健康门槛（探针 + 自动轮换） ---------------- */
+
+/**
+ * 这条 RTC 会话上还有多少在途业务请求。
+ * 【探针只在空闲时采样】有大响应正在通道上排队时，pong 会排在它后面——那是「忙」
+ * 不是「慢」，拿它判健康必然误杀一条好通道。
+ */
+function rtcInflightCount(session: RtcSession): number {
+	let count: number = 0
+	pending.forEach((entry: PendingEntry, _reqId: string): void => {
+		if (entry.owner == null || entry.owner.kind !== 'rtc') return
+		if ((entry.owner as RtcTransportOwner).session === session) count += 1
+	})
+	return count
+}
+
+/** 探针 RTT 是否合格：既要过绝对下限，也不能比中继还慢一倍（中继好就走中继） */
+function rtcRttAccepted(rttMs: number): boolean {
+	let limit: number = RTC_SLOW_RTT_FLOOR_MS
+	if (wsRttMs > 0) {
+		const relayLimit: number = wsRttMs * RTC_SLOW_RTT_RATIO
+		if (relayLimit > limit) limit = relayLimit
+	}
+	return rttMs <= limit
+}
+
+/** 排一次探活（覆盖旧安排：降级/恢复切换时以最新一次为准） */
+function rtcScheduleProbe(session: RtcSession, delayMs: number): void {
+	if (rtcSession !== session || session.closed) return
+	if (session.probeTimer !== 0) {
+		clearTimeout(session.probeTimer)
+		session.probeTimer = 0
+	}
+	session.probeTimer = setTimeout((): void => {
+		session.probeTimer = 0
+		rtcProbe(session)
+	}, delayMs)
+}
+
+/** 下一档重探延迟：健康时按周期探，降级后逐档退避（末档保持） */
+function rtcNextProbeDelay(session: RtcSession): number {
+	if (session.healthy) return RTC_PROBE_INTERVAL_MS
+	const idx: number = session.probeStep < RTC_PROBE_BACKOFF_MS.length ? session.probeStep : RTC_PROBE_BACKOFF_MS.length - 1
+	session.probeStep += 1
+	return RTC_PROBE_BACKOFF_MS[idx]
+}
+
+/**
+ * 结算一次探活：合格立刻恢复 P2P，不合格 / 没响应按降级路径走。
+ * 恢复不需要通知任何人——下一个请求自己就会重新走 P2P（门槛只影响 request() 选路）。
+ */
+function rtcProbeOutcome(session: RtcSession, rttMs: number, answered: boolean): void {
+	if (rtcSession !== session || session.closed) return
+	if (answered && rtcRttAccepted(rttMs)) {
+		session.healthy = true
+		session.probeStep = 0
+		session.probeFails = 0
+		// 通道确实好用：把后台重协商的退避也一并清零
+		rtcRenegStep = 0
+		rtcScheduleProbe(session, RTC_PROBE_INTERVAL_MS)
+		return
+	}
+	if (session.healthy) {
+		// 健康时探到「慢 / 无响应」：立刻降级——后续请求走中继，P2P 留后台重探
+		session.healthy = false
+		session.probeStep = 0
+		session.probeFails = 0
+		rtcScheduleProbe(session, rtcNextProbeDelay(session))
+		return
+	}
+	session.probeFails += 1
+	if (session.probeFails >= RTC_DEAD_PROBE_LIMIT) {
+		// 降级后连探几次都没有回音：这条 DataChannel 已经死了（NAT 重绑 / 系统掐了
+		// UDP / 对端会话被回收）。拆掉它并在后台按退避重新协商——绝不把 P2P
+		// 永久废掉等到下次重开应用。
+		closeRtcSession(session.socket)
+		rtcScheduleRenegotiate()
+		return
+	}
+	rtcScheduleProbe(session, rtcNextProbeDelay(session))
+}
+
+/** 在 DataChannel 上空闲时发一个 ping（桌面 device_link 原路回 pong，不碰内核） */
+function rtcProbe(session: RtcSession): void {
+	if (rtcSession !== session || session.closed || !session.dataChannelOpen || session.handle.length === 0) return
+	if (session.probeSentAt > 0 || rtcInflightCount(session) > 0) {
+		// 已有探针在飞 / 通道正忙：这次不采样，稍后再来（不推进退避档位）
+		rtcScheduleProbe(session, RTC_PROBE_BUSY_RETRY_MS)
+		return
+	}
+	session.probeSentAt = Date.now()
+	let sent: boolean = false
+	try { sent = nativeRtcSend(session.handle, '{"type":"ping"}') } catch (_) { sent = false }
+	if (!sent) {
+		// 原生层连写都写不进去：按「这次没探到」处理（不立刻拆会话，交给连续失败计数）
+		session.probeSentAt = 0
+		rtcProbeOutcome(session, 0, false)
+		return
+	}
+	session.probeWait = setTimeout((): void => {
+		session.probeWait = 0
+		if (rtcSession !== session || session.closed || session.probeSentAt === 0) return
+		session.probeSentAt = 0
+		rtcProbeOutcome(session, 0, false)
+	}, RTC_PROBE_TIMEOUT_MS)
+}
+
+/** 收到探针的 pong：清掉超时定时器并结算 RTT */
+function rtcProbeAnswered(session: RtcSession, rttMs: number): void {
+	session.probeSentAt = 0
+	if (session.probeWait !== 0) {
+		clearTimeout(session.probeWait)
+		session.probeWait = 0
+	}
+	rtcProbeOutcome(session, rttMs < 0 ? 0 : rttMs, true)
+}
+
+/** 只有短小的 pong 信封才算探针回包，避免把普通 res/frame 误判成 pong */
+function rtcIsPongText(text: string): boolean {
+	if (text.length === 0 || text.length > 64) return false
+	if (text.indexOf('pong') < 0) return false
+	try {
+		const value = JSON.parse(text) as ApiBody
+		return value != null && fieldString(value, 'type') === 'pong'
+	} catch (_) {
+		return false
+	}
+}
+
+/**
+ * 把这条 RTC 会话降级到中继（请求超时 / 探针判慢都走这里）。
+ * 【只降级，不拆通道】通道还在就留着后台探活——拆掉的话要等整条 WSS 重连才会
+ * 再协商，那正是「慢一次就一直慢到下次重开应用」的旧病根。
+ */
+function rtcDemote(session: RtcSession): void {
+	if (rtcSession !== session || session.closed) return
+	if (session.healthy) {
+		session.healthy = false
+		session.probeStep = 0
+		session.probeFails = 0
+	}
+	// 在途探针由它自己的超时定时器结算；已有重探安排就不再叠
+	if (session.probeSentAt > 0 || session.probeTimer !== 0) return
+	rtcScheduleProbe(session, rtcNextProbeDelay(session))
+}
+
+/** 撤掉后台重协商安排（连接易主 / 断开 / 用户主动断开时必须调） */
+function cancelRtcRenegotiate(): void {
+	if (rtcRenegTimer !== 0) {
+		clearTimeout(rtcRenegTimer)
+		rtcRenegTimer = 0
+	}
+}
+
+/**
+ * 安排一次后台静默重协商。用户完全无感：走中继的业务请求不受影响，
+ * 协商成功后下一个请求自动回到 P2P。
+ */
+function rtcScheduleRenegotiate(): void {
+	if (manualClose || rtcRenegTimer !== 0) return
+	const idx: number = rtcRenegStep < RTC_RENEG_BACKOFF_MS.length ? rtcRenegStep : RTC_RENEG_BACKOFF_MS.length - 1
+	const delay: number = RTC_RENEG_BACKOFF_MS[idx]
+	rtcRenegStep += 1
+	rtcRenegTimer = setTimeout((): void => {
+		rtcRenegTimer = 0
+		rtcRenegotiate()
+	}, delay)
+}
+
+/** 重协商：用同一条 socket 上 ready 帧下发的 peerId / ICE 配置重新发 offer */
+function rtcRenegotiate(): void {
+	if (manualClose || !gworkSignedIn().value) return
+	const task: UniSocketTask | null = socket
+	if (task == null || linkState.value !== 'ready' || rtcSession != null) return
+	// 只对「收过 ready 的那条 socket」重协商：peerId / ICE 配置都是它下发的
+	if (rtcAttemptSocket !== task || rtcPeerId.length === 0 || rtcConfig == null) return
+	// ICE 凭据已过期（后台按 expiresAt 回收）：只能等下一次 ready 重新取，不硬发
+	if (rtcConfig.expiresAt <= Date.now()) return
+	createRtcAfterReady(task, rtcPeerId, rtcConfig)
+}
+
+/**
+ * 连接易主 / 断开：桌面下发的 peerId、ICE 配置、重协商安排与中继 RTT 基线一起作废。
+ * 任何原来写 `rtcAttemptSocket = null` 的地方都必须改调它，否则重协商会拿着上一条
+ * 连接的凭据往新 socket 上发 offer。
+ */
+function resetRtcNegotiation(): void {
+	rtcAttemptSocket = null
+	rtcPeerId = ''
+	rtcConfig = null
+	cancelRtcRenegotiate()
+	wsPingSentAt = 0
+	wsRttMs = 0
 }
 
 function sendRtcSignal(session: RtcSession, kind: string, payload: ApiBody): void {
@@ -560,17 +833,31 @@ function handleRtcEvent(session: RtcSession, eventJson: string): void {
 		session.dataChannelOpen = true
 		clearTimeout(session.timer)
 		session.timer = 0
+		// 健康门槛：通道刚打开时状态是「未知」，此时**不押注 P2P**——业务请求先走
+		// 中继（中继慢不到哪去），~1s 后的首个探针合格才把请求切到 P2P。
+		// 旧实现（以及本方案的早期版本）在这里乐观置 true：蜂窝网下一条高 RTT 的
+		// srflx 路径会让**首屏 replay 直接砸在慢路上**，用户等的就是这一下（最多 36s）。
+		rtcScheduleProbe(session, RTC_PROBE_FIRST_MS)
 		return
 	}
 	if (kind === 'close' || kind === 'error') { rtcFailure(session); return }
 	if (kind === 'message' && session.dataChannelOpen) {
 		const text = fieldString(event, 'text')
-		if (text.length > 0) handleEnvelope(text, session.socket, false)
+		if (text.length === 0) return
+		// 探针回包：只结算 RTT，不当业务信封分发（pong 本来也没有业务含义）
+		if (session.probeSentAt > 0 && rtcIsPongText(text)) {
+			rtcProbeAnswered(session, Date.now() - session.probeSentAt)
+			return
+		}
+		handleEnvelope(text, session.socket, false)
 	}
 }
 
 function createRtcAfterReady(task: UniSocketTask, peerId: string, config: IceConfiguration | null): void {
 	if (socket !== task || manualClose || peerId.length === 0 || config == null || config.expiresAt <= Date.now()) return
+	// 记下这次 ready 下发的协商凭据：后台静默重协商要用同一份重新发 offer
+	rtcPeerId = peerId
+	rtcConfig = config
 	const session: RtcSession = {
 		socket: task,
 		sessionId: 'rtc-' + REQ_ID_SUFFIX + '-' + (++rtcSequence).toString(36),
@@ -583,7 +870,14 @@ function createRtcAfterReady(task: UniSocketTask, peerId: string, config: IceCon
 		answerSdp: '',
 		answerApplied: false,
 		localCandidates: [],
-		remoteCandidates: []
+		remoteCandidates: [],
+		// 未知即保守：探针合格前一律走中继（见 open 分支的注释）
+		healthy: false,
+		probeSentAt: 0,
+		probeTimer: 0,
+		probeWait: 0,
+		probeStep: 0,
+		probeFails: 0
 	}
 	rtcSession = session
 	// 原生 rtcCreate 可能同步回调 offer/open，先启动整个协商超时。
@@ -646,7 +940,7 @@ function dropDeadLink(reason: string): void {
 	stopHeartbeat()
 	cancelReviveProbe()
 	closeRtcSession(dead)
-	rtcAttemptSocket = null
+	resetRtcNegotiation()
 	// 这些帧都写进过（死）socket：对端可能已受理，一律 undelivered=false，
 	// 非幂等写请求绝不会被重放（与 rejectAllPending 同口径）。
 	rejectAllPending(reason, dead)
@@ -816,7 +1110,7 @@ export function disconnect(): void {
 	cancelReviveProbe()
 	const rtcOwnerSocket = rtcSession != null ? rtcSession.socket : null
 	closeRtcSession(rtcOwnerSocket)
-	rtcAttemptSocket = null
+	resetRtcNegotiation()
 	rejectAllPending(t('link.disconnected'))
 	// 【必须主动 settle 在途 connect】连接尚未 open 时多数平台不会回调 onClose，
 	// 只把 connecting 置 null 会让返回的 Promise 永久 pending，上层
@@ -830,7 +1124,7 @@ export function disconnect(): void {
 	const task = socket
 	closeRtcSession(task)
 	socket = null
-	rtcAttemptSocket = null
+	resetRtcNegotiation()
 	linkedDeviceId = ''
 	linkState.value = 'disconnected'
 	if (task != null) {
@@ -892,10 +1186,55 @@ const rtcChunks: Map<string, RtcChunkBuffer> = new Map<string, RtcChunkBuffer>()
 // 长会话 frame）在 P2P 上被静默丢弃，手机只能干等 36s 请求超时才回落中继。
 const RTC_CHUNK_MAX_PARTS: number = 8192
 const RTC_CHUNK_MAX_BYTES: number = 16 * 1024 * 1024
+// 必须与桌面 p2p.rs 的 MAX_ID_BYTES/MAX_CHUNK_CHARS 对齐。
+const RTC_CHUNK_MAX_ID_BYTES: number = 64
+const RTC_CHUNK_MAX_DATA_CHARS: number = 2048
 const RTC_CHUNK_TTL_MS: number = 30000
 // 并发分片流上限：桌面端出站是单通道顺序写，实际同时只有 1~2 条；留 8 条既不误杀
 // 又能把最坏内存（8 × 16 MiB）压住。
 const RTC_CHUNK_MAX_STREAMS: number = 8
+
+/** UTF-8 字节数。故意不依赖 TextEncoder：原生 UTS 运行时不保证提供它。 */
+export function utf8ByteLength(text: string): number {
+	let bytes: number = 0
+	for (let i = 0; i < text.length; i++) {
+		const code: number = text.charCodeAt(i)
+		if (code < 0x80) bytes += 1
+		else if (code < 0x800) bytes += 2
+		else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+			const next: number = text.charCodeAt(i + 1)
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4
+				i += 1
+			} else bytes += 3
+		} else bytes += 3
+	}
+	return bytes
+}
+
+/** JS 的 length 统计 UTF-16 单元；桌面端 chars().count() 统计 Unicode 标量。 */
+function rtcChunkCharCount(text: string): number {
+	let count: number = 0
+	for (let i = 0; i < text.length; i++) {
+		const code: number = text.charCodeAt(i)
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+			const next: number = text.charCodeAt(i + 1)
+			if (next >= 0xdc00 && next <= 0xdfff) i += 1
+		}
+		count += 1
+	}
+	return count
+}
+
+/** 与桌面端 valid_id 对齐：非空、ASCII 字符集，且 UTF-8 字节数不超过 64。 */
+function validRtcChunkId(id: string): boolean {
+	if (id.length === 0 || utf8ByteLength(id) > RTC_CHUNK_MAX_ID_BYTES) return false
+	for (let i = 0; i < id.length; i++) {
+		const code: number = id.charCodeAt(i)
+		if (!((code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x2d || code === 0x5f)) return false
+	}
+	return true
+}
 
 /** P2P 入站分片无法重组时拆掉 RTC 会话，让在途请求立刻回落中继而不是等 36s 超时。 */
 function failRtcFromChunk(sourceSocket: UniSocketTask | null, allowControl: boolean): void {
@@ -910,9 +1249,14 @@ function reassembleRtcChunk(env: ApiBody, sourceSocket: UniSocketTask | null, al
 	const data = fieldString(env, 'data')
 	const part = env.part
 	const parts = env.parts
-	if (id.length === 0 || data.length === 0) return
-	if (typeof part !== 'number' || typeof parts !== 'number') return
-	if (Math.floor(part) !== part || Math.floor(parts) !== parts) return
+	if (!validRtcChunkId(id) || data.length === 0 || rtcChunkCharCount(data) > RTC_CHUNK_MAX_DATA_CHARS) {
+		failRtcFromChunk(sourceSocket, allowControl)
+		return
+	}
+	if (typeof part !== 'number' || typeof parts !== 'number' || Math.floor(part) !== part || Math.floor(parts) !== parts) {
+		failRtcFromChunk(sourceSocket, allowControl)
+		return
+	}
 	if (parts < 1 || parts > RTC_CHUNK_MAX_PARTS || part < 0 || part >= parts) {
 		failRtcFromChunk(sourceSocket, allowControl)
 		return
@@ -935,7 +1279,9 @@ function reassembleRtcChunk(env: ApiBody, sourceSocket: UniSocketTask | null, al
 	if (buffer.parts !== parts) { rtcChunks.delete(id); failRtcFromChunk(sourceSocket, allowControl); return }
 	if (buffer.received.has(part)) return
 	buffer.received.set(part, data)
-	buffer.bytes += data.length
+	buffer.bytes += utf8ByteLength(data)
+	// 只有接受到新的分片才刷新 TTL；重复分片不能延长恶意占用的生命周期。
+	buffer.at = now
 	if (buffer.bytes > RTC_CHUNK_MAX_BYTES) { rtcChunks.delete(id); failRtcFromChunk(sourceSocket, allowControl); return }
 	if (buffer.received.size < buffer.parts) return
 	rtcChunks.delete(id)
@@ -955,6 +1301,16 @@ function handleEnvelope(text: string, sourceSocket: UniSocketTask | null = null,
 	}
 	if (env == null || typeof env !== 'object') return
 	const kind = fieldString(env, 'type')
+	if (kind === 'pong') {
+		// 中继（WSS）ping 的 RTT 实测：RTC 健康门槛的相对基线（中继好就走中继）。
+		// 只认 WSS 上的 pong（allowControl）：RTC 通道上的 pong 在 handleRtcEvent 里
+		// 就地结算，不会走到这里来污染中继基线。
+		if (allowControl && wsPingSentAt > 0) {
+			wsRttMs = Date.now() - wsPingSentAt
+			wsPingSentAt = 0
+		}
+		return
+	}
 	if (kind === 'rtc_chunk') {
 		reassembleRtcChunk(env, sourceSocket, allowControl)
 		return
@@ -980,6 +1336,8 @@ function handleEnvelope(text: string, sourceSocket: UniSocketTask | null = null,
 		const rtcReady = env.rtc as ApiBody | null
 		if (rtcAttemptSocket === sourceSocket) return
 		rtcAttemptSocket = sourceSocket
+		// 新连接上的第一次 ready：这是全新的协商起点，重协商退避从头算
+		rtcRenegStep = 0
 		if (rtcReady == null || rtcReady.enabled !== true) closeRtcSession(sourceSocket)
 		return
 	}
@@ -1131,7 +1489,7 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 	if (force) {
 		const stale = socket
 		closeRtcSession(stale)
-		rtcAttemptSocket = null
+		resetRtcNegotiation()
 		// 丢弃一条真实存在的旧连接＝链路刚从「可用」退化：置 degraded 让 succeed()
 		// 在重建成功后补发 onLinkResumed。半开连接（onClose 迟迟不回调）从不触发
 		// notifyOffline，若只靠 offline 置位，这条最常见的自愈路径就不会通知会话层，
@@ -1187,7 +1545,7 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 			const task = socket
 			socket = null
 			closeRtcSession(task)
-			rtcAttemptSocket = null
+			resetRtcNegotiation()
 			linkedDeviceId = ''
 			if (task != null) {
 				try {
@@ -1305,6 +1663,9 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 						dropDeadLink(t('link.disconnected'))
 						return
 					}
+					// 记下这次中继 ping 的发出时刻：pong 回来时算出的 RTT 是 RTC 健康门槛的
+					// 相对基线（P2P 比中继还慢一倍就没必要走 P2P，见 rtcRttAccepted）
+					wsPingSentAt = Date.now()
 					try {
 						live.send({ data: '{"type":"ping"}', fail: (): void => { } })
 					} catch (_) { }
@@ -1350,7 +1711,7 @@ export function connect(deviceId: string, force: boolean = false): Promise<void>
 				}
 				stopHeartbeat()
 				closeRtcSession(task)
-				rtcAttemptSocket = null
+				resetRtcNegotiation()
 				socket = null
 				linkedDeviceId = ''
 				linkState.value = 'disconnected'
@@ -1480,7 +1841,11 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 				//     零入站=链路真死，拆链自愈。
 				if (stale.owner != null && stale.owner.socket === socket) {
 					const owner: UniSocketTask = stale.owner.socket
-					if (stale.owner.kind === 'rtc') closeRtcSession(owner)
+					// 【RTC 超时只降级、不拆通道 · 2026-12】旧实现直接 closeRtcSession：通道
+					// 一拆就再也不会协商（下一次 ready 要等整条 WSS 重连），只能一直走中继
+					// 直到重开应用。现在只把这条 RTC 会话降级（后续请求走中继），通道留在
+					// 后台继续探活——探到合格 RTT 就自动切回 P2P。
+					if (stale.owner.kind === 'rtc') rtcDemote((stale.owner as RtcTransportOwner).session)
 					else if (!hasOtherInflight(owner)) probeLinkThenJudge(t('link.disconnected'))
 				}
 				reject(new Error(t('link.requestTimeout')))
@@ -1489,7 +1854,9 @@ export function request(method: 'GET' | 'POST', path: string, query: string = ''
 			pending.set(reqId, entry)
 			const text: string = JSON.stringify(envelope)
 			const rtc = rtcSession
-			if (rtc != null && rtc.socket === task && rtc.dataChannelOpen && !rtc.closed && rtc.handle.length > 0 && text.length <= RTC_DIRECT_MAX_CHARS) {
+			// 健康门槛：只有「通道开着」不够，还要这条 P2P 路径当前测得合格（rtc.healthy）。
+			// 不合格时同一份 envelope 走 WSS 中继（reqId / pending 语义完全不变）。
+			if (rtc != null && rtc.socket === task && rtc.dataChannelOpen && rtc.healthy && !rtc.closed && rtc.handle.length > 0 && text.length <= RTC_DIRECT_MAX_CHARS) {
 				const owner: RtcTransportOwner = { kind: 'rtc', socket: task, session: rtc, dispatching: true }
 				entry.owner = owner
 				let sent: boolean = false

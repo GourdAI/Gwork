@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use super::registry::{Tool, ToolContext, ToolOutput};
+use crate::agents::TaskEffort;
 use crate::config::Settings;
 use crate::protocol::Frame;
 use crate::team::{SubAgentTask, TeamOrchestrator};
@@ -71,7 +72,14 @@ async fn store_bg_result(token: &str, owner: &str, output: String) {
             results.remove(&k);
         }
     }
-    results.insert(token.to_string(), BgResult { output, at: now, owner: owner.to_string() });
+    results.insert(
+        token.to_string(),
+        BgResult {
+            output,
+            at: now,
+            owner: owner.to_string(),
+        },
+    );
 }
 
 /// What one attempt to collect a token found.
@@ -116,7 +124,9 @@ pub async fn drop_results_of(owner: &str) {
 
 /// Global team orchestrator (lazily initialized with the default registry).
 static ORCHESTRATOR: Lazy<Arc<TeamOrchestrator>> = Lazy::new(|| {
-    Arc::new(TeamOrchestrator::new(Arc::new(ToolRegistry::default_registry())))
+    Arc::new(TeamOrchestrator::new(Arc::new(
+        ToolRegistry::default_registry(),
+    )))
 });
 
 /// What a sub-agent runs on: the delegating run's own model and settings.
@@ -166,7 +176,20 @@ fn parent_run_with_cancel(ctx: &ToolContext, cancel: CancellationToken) -> crate
         // conversation (the definition's own mcp_allowed still applies on top).
         mcp_servers: ctx.gate.as_ref().and_then(|g| g.mcp_servers.clone()),
         // 电脑控制跟随会话开关：父 run 的 gate 说什么就是什么，子代理不能自己打开。
-        computer_use: ctx.gate.as_ref().map(|g| g.computer_allowed).unwrap_or(false),
+        computer_use: ctx
+            .gate
+            .as_ref()
+            .map(|g| g.computer_allowed)
+            .unwrap_or(false),
+        // The owning session's directory, so the sub-agent's private scratch
+        // checklist lives in `<session>/subagents/<run_id>/` and is removed with
+        // the session. A nested delegation already carries it in
+        // `root_session_dir` (its own `session_dir` is `None`); the fallback
+        // covers contexts built with only `session_dir` set.
+        session_dir: ctx
+            .root_session_dir
+            .clone()
+            .or_else(|| ctx.session_dir.clone()),
     }
 }
 
@@ -202,20 +225,24 @@ async fn run_background_subagent(
     description: String,
     index: Option<usize>,
 ) {
-    let outcome = AssertUnwindSafe(
-        orch.execute_task(task, model, settings, ws, sender, parent),
-    )
-    .catch_unwind()
-    .await;
+    let outcome = AssertUnwindSafe(orch.execute_task(task, model, settings, ws, sender, parent))
+        .catch_unwind()
+        .await;
 
     let (success, output) = match outcome {
         Ok(result) => {
-            let output = if result.success {
+            // Read the meta line before `output` is moved out of the result.
+            let meta = result.effort_line();
+            let success = result.success;
+            let body = if success {
                 result.output
             } else {
                 format!("ERROR: sub-agent failed: {}", result.output)
             };
-            (result.success, output)
+            // The resolved model and depth travel with the result, so both the
+            // completion notice and `await_tasks` show what actually ran. A run
+            // that never started has neither, and carries no meta line.
+            (success, crate::team::join_effort_line(&meta, &body))
         }
         Err(panic) => {
             let detail = panic
@@ -243,10 +270,35 @@ async fn run_background_subagent(
     // conversation behind that run has been deleted.
     let summary: String = output.chars().take(600).collect();
     let notice = crate::react::bg_gate::render_subagent_notice(
-        &token, index, &agent_name, &description, success, &summary,
+        &token,
+        index,
+        &agent_name,
+        &description,
+        success,
+        &summary,
     );
     crate::react::bg_gate::publish(&owner, &root, notice).await;
     crate::react::bg_gate::unregister_running(&token).await;
+}
+
+fn task_effort_schema() -> serde_json::Value {
+    json!({
+        "type": "string",
+        "enum": TaskEffort::ALL.map(TaskEffort::as_str),
+        "description": "Choose for this task's actual difficulty: low for focused lookups or routine operations; \
+                        medium for standard tasks; high for complex multi-step diagnosis or design; \
+                        xhigh for very hard reasoning; max only for exceptionally difficult tasks. \
+                        Omit it to use the sub-agent definition's own level, or the kernel default when the definition has none."
+    })
+}
+
+/// Read the effort of one task object, never a batch-wide setting.
+///
+/// `None` = the delegating agent did not choose a difficulty for this task, so
+/// the definition's own `effort` (or the default difficulty) decides. An
+/// explicit choice here overrides the definition.
+fn task_effort(args: &serde_json::Value) -> Option<TaskEffort> {
+    TaskEffort::from_arg(args["effort"].as_str())
 }
 
 // ─── task ─────────────────────────────────────────────────────────────────────
@@ -255,7 +307,9 @@ pub struct TaskTool;
 
 #[async_trait]
 impl Tool for TaskTool {
-    fn name(&self) -> &str { "task" }
+    fn name(&self) -> &str {
+        "task"
+    }
     fn description(&self) -> &str {
         "Delegate a single task to a specialized sub-agent. For long tasks set background=true \
          to get a token immediately; collect results later with await_tasks."
@@ -271,6 +325,7 @@ impl Tool for TaskTool {
                 "agent_name": {"type": "string", "description": "Sub-agent name from the <available_agents> roster (built-ins: 'explore', 'plan', 'general'). A wrong name returns the available list — pick from it rather than guessing."},
                 "prompt": {"type": "string", "description": "Detailed instructions for the sub-agent"},
                 "description": {"type": "string", "description": "Short label for the task"},
+                "effort": task_effort_schema(),
                 "background": {"type": "boolean", "description": "Run in background (default false)"}
             },
             "required": ["agent_name", "prompt", "description"]
@@ -307,9 +362,14 @@ impl Tool for TaskTool {
             agent_name: agent_name.to_string(),
             description: description.to_string(),
             prompt: prompt.to_string(),
+            effort: task_effort(&args),
             background,
             depth: ctx.subagent_depth,
-            bg_key: if background { Some(token.clone()) } else { None },
+            bg_key: if background {
+                Some(token.clone())
+            } else {
+                None
+            },
         };
 
         if background {
@@ -357,8 +417,19 @@ impl Tool for TaskTool {
                 // Use the provided frame_tx if available, else a dummy
                 let sender = frame_tx.unwrap_or(tx);
                 run_background_subagent(
-                    orch, task, model, settings, ws, sender, parent, token_for_task, owner,
-                    root_for_task, agent_name, description_for_task, None,
+                    orch,
+                    task,
+                    model,
+                    settings,
+                    ws,
+                    sender,
+                    parent,
+                    token_for_task,
+                    owner,
+                    root_for_task,
+                    agent_name,
+                    description_for_task,
+                    None,
                 )
                 .await;
             });
@@ -404,7 +475,8 @@ impl Tool for TaskTool {
             let ws = ctx.workspace.clone();
             let parent = parent_run(ctx);
             let handle = tokio::spawn(async move {
-                orch.execute_task(task, model, settings, ws, sender, parent).await
+                orch.execute_task(task, model, settings, ws, sender, parent)
+                    .await
             });
             let result = tokio::select! {
                 biased;
@@ -426,7 +498,8 @@ impl Tool for TaskTool {
             let status = if result.success { "success" } else { "failure" };
             ToolOutput::ok(format!(
                 "<task_result>\n<result_status>{}</result_status>\n{}\n</task_result>",
-                status, result.output
+                status,
+                result.with_effort_line(&result.output)
             ))
         }
     }
@@ -438,7 +511,9 @@ pub struct MultitaskTool;
 
 #[async_trait]
 impl Tool for MultitaskTool {
-    fn name(&self) -> &str { "multitask" }
+    fn name(&self) -> &str {
+        "multitask"
+    }
     fn description(&self) -> &str {
         "Execute multiple independent sub-agent tasks in parallel. Tasks must not depend on each other."
     }
@@ -457,6 +532,7 @@ impl Tool for MultitaskTool {
                             "agent_name": {"type": "string", "description": "Sub-agent name from the <available_agents> roster (built-ins: 'explore', 'plan', 'general')"},
                             "prompt": {"type": "string"},
                             "description": {"type": "string"},
+                            "effort": task_effort_schema(),
                             "background": {"type": "boolean"}
                         },
                         "required": ["index", "agent_name", "prompt", "description"]
@@ -475,16 +551,16 @@ impl Tool for MultitaskTool {
         let (model, settings) = inherited_model_and_settings(ctx);
 
         let mut bg_tokens: Vec<(usize, String, String)> = Vec::new(); // (index, token, description)
-        // Foreground tasks run **concurrently**: the tool's own description says
-        // "in parallel", and the whole point of multitask over calling `task`
-        // repeatedly is to overlap independent sub-agents. The previous code
-        // awaited each one inside the loop, so N tasks took the sum of their
-        // durations instead of the max — serial execution wearing a parallel
-        // tool's name.
-        //
-        // Each spawned task carries its `index` so results can be re-sorted into
-        // submission order afterwards: concurrent completion must not reorder the
-        // response, which the model reads positionally.
+                                                                      // Foreground tasks run **concurrently**: the tool's own description says
+                                                                      // "in parallel", and the whole point of multitask over calling `task`
+                                                                      // repeatedly is to overlap independent sub-agents. The previous code
+                                                                      // awaited each one inside the loop, so N tasks took the sum of their
+                                                                      // durations instead of the max — serial execution wearing a parallel
+                                                                      // tool's name.
+                                                                      //
+                                                                      // Each spawned task carries its `index` so results can be re-sorted into
+                                                                      // submission order afterwards: concurrent completion must not reorder the
+                                                                      // response, which the model reads positionally.
         let mut fg_handles: Vec<tokio::task::JoinHandle<(usize, String, String)>> = Vec::new();
         // Background entries whose session was deleted before they could start.
         // Reported explicitly rather than silently dropped, so the model is not
@@ -505,9 +581,14 @@ impl Tool for MultitaskTool {
                 agent_name: agent_name.to_string(),
                 description: description.to_string(),
                 prompt: prompt.to_string(),
+                effort: task_effort(t),
                 background,
                 depth: ctx.subagent_depth,
-                bg_key: if background { Some(token.clone()) } else { None },
+                bg_key: if background {
+                    Some(token.clone())
+                } else {
+                    None
+                },
             };
 
             if background {
@@ -523,7 +604,9 @@ impl Tool for MultitaskTool {
                 // real conversation for Stop + deletion.
                 let owner = ctx.session_id.clone();
                 let root = ctx.root_session_id.clone();
-                if !crate::react::bg_gate::register_killable(&owner, &root, &token, &bg_cancel).await {
+                if !crate::react::bg_gate::register_killable(&owner, &root, &token, &bg_cancel)
+                    .await
+                {
                     // The session was deleted while this batch was being built:
                     // start nothing for a conversation that no longer exists.
                     bg_rejected.push((index, description.to_string()));
@@ -541,8 +624,19 @@ impl Tool for MultitaskTool {
                     let (tx, _rx) = mpsc::unbounded_channel::<Frame>();
                     let sender = frame_tx.unwrap_or(tx);
                     run_background_subagent(
-                        orch, task, m, s, ws, sender, parent, token_for_task, owner,
-                        root_for_task, agent_name, description_for_task, Some(index),
+                        orch,
+                        task,
+                        m,
+                        s,
+                        ws,
+                        sender,
+                        parent,
+                        token_for_task,
+                        owner,
+                        root_for_task,
+                        agent_name,
+                        description_for_task,
+                        Some(index),
                     )
                     .await;
                 });
@@ -559,10 +653,8 @@ impl Tool for MultitaskTool {
                 fg_handles.push(tokio::spawn(async move {
                     let (tx, _rx) = mpsc::unbounded_channel::<Frame>();
                     let sender = frame_tx.unwrap_or(tx);
-                    let result = orch
-                        .execute_task(task, m, s, ws, sender, parent)
-                        .await;
-                    (index, desc, result.output)
+                    let result = orch.execute_task(task, m, s, ws, sender, parent).await;
+                    (index, desc, result.with_effort_line(&result.output))
                 }));
             }
         }
@@ -573,7 +665,11 @@ impl Tool for MultitaskTool {
         for handle in fg_handles {
             match handle.await {
                 Ok(triple) => results.push(triple),
-                Err(e) => results.push((usize::MAX, String::new(), format!("ERROR: sub-agent task panicked: {}", e))),
+                Err(e) => results.push((
+                    usize::MAX,
+                    String::new(),
+                    format!("ERROR: sub-agent task panicked: {}", e),
+                )),
             }
         }
         results.sort_by_key(|(index, _, _)| *index);
@@ -620,7 +716,9 @@ pub struct AwaitTasksTool;
 
 #[async_trait]
 impl Tool for AwaitTasksTool {
-    fn name(&self) -> &str { "await_tasks" }
+    fn name(&self) -> &str {
+        "await_tasks"
+    }
     fn description(&self) -> &str {
         "Wait for background sub-agent tasks to complete and return their results. \
          Pass the tokens returned by task/multitask with background=true."
@@ -642,7 +740,11 @@ impl Tool for AwaitTasksTool {
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
         let tokens: Vec<String> = args["tokens"]
             .as_array()
-            .map(|arr| arr.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
         let timeout_secs = args["timeout_seconds"].as_u64().unwrap_or(300);
 
@@ -656,11 +758,21 @@ impl Tool for AwaitTasksTool {
         // exit path (early-returned results included).
         let frame_tx = ctx.frame_tx.clone();
         if let Some(tx) = &frame_tx {
-            let _ = tx.send(Frame::bg_polling(&ctx.session_id, &ctx.tool_call_id, tokens.len(), true));
+            let _ = tx.send(Frame::bg_polling(
+                &ctx.session_id,
+                &ctx.tool_call_id,
+                tokens.len(),
+                true,
+            ));
         }
         let out = await_tokens_inner(&tokens, timeout_secs).await;
         if let Some(tx) = &frame_tx {
-            let _ = tx.send(Frame::bg_polling(&ctx.session_id, &ctx.tool_call_id, tokens.len(), false));
+            let _ = tx.send(Frame::bg_polling(
+                &ctx.session_id,
+                &ctx.tool_call_id,
+                tokens.len(),
+                false,
+            ));
         }
         ToolOutput::ok(out)
     }
@@ -743,9 +855,28 @@ fn is_win_reserved_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     matches!(
         n.as_str(),
-        "con" | "prn" | "aux" | "nul"
-            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
-            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
     )
 }
 
@@ -779,7 +910,10 @@ fn render_agent_markdown(
     let tools_json = serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_string());
     let mut fm = String::from("---\n");
     fm.push_str(&format!("name: {}\n", front_matter_quote(name)));
-    fm.push_str(&format!("description: {}\n", front_matter_quote(description)));
+    fm.push_str(&format!(
+        "description: {}\n",
+        front_matter_quote(description)
+    ));
     fm.push_str(&format!("tools: {}\n", tools_json));
     if !skills.is_empty() {
         let skills_json = serde_json::to_string(skills).unwrap_or_else(|_| "[]".to_string());
@@ -798,7 +932,9 @@ fn render_agent_markdown(
 
 #[async_trait]
 impl Tool for GenerateTool {
-    fn name(&self) -> &str { "generate" }
+    fn name(&self) -> &str {
+        "generate"
+    }
     fn description(&self) -> &str {
         "Dynamically build a sub-agent with specific expert knowledge and tool permissions. Use it to split a large complex task across domain-specific 'virtual experts'.\n- Call this tool only when no entry in the 'currently available agents' list fits.\n- Consult the relevant knowledge base and skills before creating one, so that systemPrompt is genuinely expert."
     }
@@ -823,21 +959,38 @@ impl Tool for GenerateTool {
         // Normalize: the on-disk key and the in-memory name must correspond 1:1.
         // Windows/NTFS is case-insensitive, so letting `General` and `general`
         // coexist would make a later save silently overwrite the other's file.
-        let name = args["name"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+        let name = args["name"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
         if name.is_empty() {
             return ToolOutput::err("ERROR: name must not be empty.");
         }
-        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || name.len() > 64 {
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || name.len() > 64
+        {
             return ToolOutput::err(
                 "ERROR: the name identifier is invalid; only English letters, digits, underscores and hyphens are allowed, and the length must not exceed 64.",
             );
         }
         if is_win_reserved_name(&name) {
-            return ToolOutput::err("ERROR: name uses a system-reserved name; pick a different identifier.");
+            return ToolOutput::err(
+                "ERROR: name uses a system-reserved name; pick a different identifier.",
+            );
         }
 
-        let description = args["description"].as_str().unwrap_or_default().trim().to_string();
-        let system_prompt = args["systemPrompt"].as_str().unwrap_or_default().to_string();
+        let description = args["description"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let system_prompt = args["systemPrompt"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
 
         let tools: Vec<String> = args["tools"]
             .as_array()
@@ -945,7 +1098,11 @@ impl Tool for GenerateTool {
             ));
         }
 
-        let scope_label = if save_global { "global" } else { "project-local" };
+        let scope_label = if save_global {
+            "global"
+        } else {
+            "project-local"
+        };
         ToolOutput::ok(format!(
             "[OK] Sub-agent created successfully ({} scope)!\n\n**name**: {}\n**description**: {}\n\nYou can now call it with `task(agent_name=\"{}\", description=\"...\", prompt=\"...\")`.",
             scope_label, name, description, name
@@ -958,6 +1115,67 @@ mod tests {
     use super::*;
     use crate::config::ModelConfig;
 
+    #[test]
+    fn task_effort_schema_is_optional_and_shared_per_item() {
+        let single = TaskTool.parameters_schema();
+        let batch = MultitaskTool.parameters_schema();
+        let item = &batch["properties"]["tasks"]["items"];
+        for schema in [&single, item] {
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("effort")));
+            let effort = &schema["properties"]["effort"];
+            assert_eq!(effort["type"], "string");
+            assert_eq!(
+                effort["enum"],
+                json!(["low", "medium", "high", "xhigh", "max"])
+            );
+            assert!(
+                effort.get("default").is_none(),
+                "omitting effort must mean \"use the agent's own level\", not a declared default"
+            );
+        }
+        assert_eq!(single["properties"]["effort"], item["properties"]["effort"]);
+        assert!(batch["properties"].get("effort").is_none());
+    }
+
+    #[test]
+    fn task_effort_parses_each_item_and_treats_missing_or_invalid_as_no_choice() {
+        let legacy = json!({"agent_name": "general", "prompt": "same", "description": "label"});
+        assert_eq!(task_effort(&legacy), None);
+        let batch = json!({"tasks": [
+            {"prompt": "same", "effort": "low"},
+            {"prompt": "same", "effort": "high", "background": true},
+            {"prompt": "same", "effort": "max"},
+            {"prompt": "same", "effort": "medium"},
+            {"prompt": "same"},
+            {"prompt": "same", "effort": "xhigh"},
+            {"prompt": "same", "effort": 42},
+            {"prompt": "same", "effort": null}
+        ]});
+        let actual: Vec<_> = batch["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(task_effort)
+            .collect();
+        use TaskEffort::*;
+        assert_eq!(
+            actual,
+            [
+                Some(Low),
+                Some(High),
+                Some(Max),
+                Some(Medium),
+                None,
+                Some(XHigh),
+                None,
+                None
+            ]
+        );
+    }
+
     /// A context whose model is **not** the one `settings.defaultModel` names.
     ///
     /// The fixture has to discriminate between the two sources, otherwise these
@@ -969,12 +1187,17 @@ mod tests {
         for n in [model_name, default_model_name] {
             settings.models.insert(
                 n.to_string(),
-                ModelConfig { name: n.to_string(), ..Default::default() },
+                ModelConfig {
+                    name: n.to_string(),
+                    ..Default::default()
+                },
             );
         }
-        ToolContext {            access_override: None,
+        ToolContext {
+            access_override: None,
             workspace: std::path::PathBuf::from("/kernel/workspace"),
             session_dir: None,
+            root_session_dir: None,
             session_id: "work-parent".into(),
             tool_call_id: "call-1".into(),
             run_id: "run-1".into(),
@@ -1056,7 +1279,10 @@ mod tests {
             settings.general.max_turns, distinctive,
             "sub-agents must see the parent run's settings, not a re-read of disk"
         );
-        assert_ne!(distinctive, baseline, "fixture must differ from the default");
+        assert_ne!(
+            distinctive, baseline,
+            "fixture must differ from the default"
+        );
     }
 
     /// This file's production source: everything before the test module, with
@@ -1205,7 +1431,10 @@ mod tests {
         // The newest survive; the oldest are the ones dropped.
         let results = BG_RESULTS.lock().await;
         let newest = format!("evict-{}", BG_RESULT_MAX + 9);
-        assert!(results.contains_key(&newest), "the newest result must survive");
+        assert!(
+            results.contains_key(&newest),
+            "the newest result must survive"
+        );
         assert!(
             !results.contains_key("evict-0"),
             "the oldest result must be the one evicted"
@@ -1227,14 +1456,18 @@ mod tests {
                 "stale-token".to_string(),
                 BgResult {
                     output: "ancient answer".to_string(),
-                    at: std::time::Instant::now() - (BG_RESULT_TTL + std::time::Duration::from_secs(1)),
+                    at: std::time::Instant::now()
+                        - (BG_RESULT_TTL + std::time::Duration::from_secs(1)),
                     owner: "owner-stale".to_string(),
                 },
             );
         }
         let out = await_tokens_inner(&["stale-token".to_string()], 1).await;
         assert!(out.contains("status=\"expired\""), "got: {out}");
-        assert!(!out.contains("ancient answer"), "an expired result must not be delivered");
+        assert!(
+            !out.contains("ancient answer"),
+            "an expired result must not be delivered"
+        );
         assert!(
             !BG_RESULTS.lock().await.contains_key("stale-token"),
             "the expired entry must be removed, not left resident"
@@ -1412,11 +1645,19 @@ mod tests {
             &["read".to_string(), "grep".to_string()],
             &["rust".to_string()],
         );
-        let def = crate::agents::AgentDefinition::from_markdown(&md, "code_reviewer", crate::agents::AgentScope::Workspace);
+        let def = crate::agents::AgentDefinition::from_markdown(
+            &md,
+            "code_reviewer",
+            crate::agents::AgentScope::Workspace,
+        );
         assert_eq!(def.name, "code_reviewer");
         assert_eq!(def.description, "Reviews diffs for defects");
         assert!(def.enabled, "a generated agent must be enabled by default");
-        assert!(def.system_prompt.contains("meticulous reviewer"), "got: {:?}", def.system_prompt);
+        assert!(
+            def.system_prompt.contains("meticulous reviewer"),
+            "got: {:?}",
+            def.system_prompt
+        );
         assert!(def.tools.contains(&"read".to_string()), "{:?}", def.tools);
         assert!(def.tools.contains(&"grep".to_string()), "{:?}", def.tools);
     }
@@ -1433,12 +1674,24 @@ mod tests {
             &["read".to_string()],
             &[],
         );
-        let def = crate::agents::AgentDefinition::from_markdown(&md, "sql_helper", crate::agents::AgentScope::Workspace);
+        let def = crate::agents::AgentDefinition::from_markdown(
+            &md,
+            "sql_helper",
+            crate::agents::AgentScope::Workspace,
+        );
         assert_eq!(def.name, "sql_helper");
-        assert_eq!(def.description, "writes SQL: queries, \"quoted\" bits", "got: {:?}", def.description);
+        assert_eq!(
+            def.description, "writes SQL: queries, \"quoted\" bits",
+            "got: {:?}",
+            def.description
+        );
         // The newline in the prompt is body content, preserved (not folded, which
         // only applies to the single-line front-matter values).
-        assert!(def.system_prompt.contains("line one\nline two"), "got: {:?}", def.system_prompt);
+        assert!(
+            def.system_prompt.contains("line one\nline two"),
+            "got: {:?}",
+            def.system_prompt
+        );
     }
 
     #[test]
@@ -1473,12 +1726,27 @@ mod tests {
         // file is absent: on Windows/NTFS `MyHelper.md` and `myhelper.md` are the
         // same file, so `.exists()` on the former is true by case-insensitivity and
         // would be a meaningless check.)
-        assert!(ws.join(".gwork").join("agents").join("myhelper.md").exists(), "must write lowercased filename");
-        assert!(out.text.contains("myhelper"), "the callable name must be lowercased: {}", out.text);
+        assert!(
+            ws.join(".gwork")
+                .join("agents")
+                .join("myhelper.md")
+                .exists(),
+            "must write lowercased filename"
+        );
+        assert!(
+            out.text.contains("myhelper"),
+            "the callable name must be lowercased: {}",
+            out.text
+        );
         // The front matter itself carries the lowercased name, so a later rescan
         // resolves the agent under exactly the id the model was told to use.
-        let body = std::fs::read_to_string(ws.join(".gwork").join("agents").join("myhelper.md")).unwrap();
-        assert!(body.contains("name: \"myhelper\""), "front matter name must be lowercased: {}", body);
+        let body =
+            std::fs::read_to_string(ws.join(".gwork").join("agents").join("myhelper.md")).unwrap();
+        assert!(
+            body.contains("name: \"myhelper\""),
+            "front matter name must be lowercased: {}",
+            body
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1497,8 +1765,16 @@ mod tests {
             &["read".to_string()],
             &[],
         );
-        let def = crate::agents::AgentDefinition::from_markdown(&md, "quoter", crate::agents::AgentScope::Workspace);
-        assert_eq!(def.description, "\"fully quoted\"", "the literal quotes must survive: got {:?}", def.description);
+        let def = crate::agents::AgentDefinition::from_markdown(
+            &md,
+            "quoter",
+            crate::agents::AgentScope::Workspace,
+        );
+        assert_eq!(
+            def.description, "\"fully quoted\"",
+            "the literal quotes must survive: got {:?}",
+            def.description
+        );
     }
 
     #[tokio::test]
@@ -1536,7 +1812,11 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("at least one tool"), "{}", out.text);
+        assert!(
+            out.is_error && out.text.contains("at least one tool"),
+            "{}",
+            out.text
+        );
 
         // 【2026-12 · codereview】工具名全部是本内核不存在的名字时，同样必须拒绝。
         // 上一版只过滤委派动词，模型若照着旧 schema 填 `tools: ["code"]`，会写出一个
@@ -1547,8 +1827,16 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error, "a zero-capability agent must not be written: {}", out.text);
-        assert!(out.text.contains("none of the requested tools"), "{}", out.text);
+        assert!(
+            out.is_error,
+            "a zero-capability agent must not be written: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("none of the requested tools"),
+            "{}",
+            out.text
+        );
         assert!(
             !ws.join(".gwork").join("agents").join("ghost.md").exists(),
             "no definition file may be written for a rejected agent"
@@ -1562,7 +1850,11 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("may not delegate"), "{}", out.text);
+        assert!(
+            out.is_error && out.text.contains("may not delegate"),
+            "{}",
+            out.text
+        );
         assert!(!ws.join(".gwork").join("agents").join("nester.md").exists());
 
         // 委派动词与真实工具混填时，真实工具必须保留、委派动词必须被剥离。
@@ -1573,10 +1865,19 @@ mod tests {
             )
             .await;
         assert!(!out.is_error, "{}", out.text);
-        let body = std::fs::read_to_string(ws.join(".gwork").join("agents").join("mixed.md")).unwrap();
-        let def = crate::agents::AgentDefinition::from_markdown(&body, "mixed", crate::agents::AgentScope::Workspace);
+        let body =
+            std::fs::read_to_string(ws.join(".gwork").join("agents").join("mixed.md")).unwrap();
+        let def = crate::agents::AgentDefinition::from_markdown(
+            &body,
+            "mixed",
+            crate::agents::AgentScope::Workspace,
+        );
         assert!(def.tools.contains(&"read".to_string()), "{:?}", def.tools);
-        assert!(!def.tools.contains(&"task".to_string()), "delegation must not survive: {:?}", def.tools);
+        assert!(
+            !def.tools.contains(&"task".to_string()),
+            "delegation must not survive: {:?}",
+            def.tools
+        );
         assert!(!def.can_delegate);
 
         // Illegal characters.
@@ -1586,7 +1887,11 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("identifier is invalid"), "{}", out.text);
+        assert!(
+            out.is_error && out.text.contains("identifier is invalid"),
+            "{}",
+            out.text
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1604,7 +1909,11 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_error && out.text.contains("already exists"), "{}", out.text);
+        assert!(
+            out.is_error && out.text.contains("already exists"),
+            "{}",
+            out.text
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

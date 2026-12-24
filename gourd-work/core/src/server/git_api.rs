@@ -58,7 +58,10 @@ fn default_ref() -> String {
 }
 
 /// GET /web/chat/git/status
-pub async fn status(State(state): State<Arc<AppState>>, Query(q): Query<GitQuery>) -> Json<serde_json::Value> {
+pub async fn status(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GitQuery>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &q.root);
     Json(gitops::status(&repo))
 }
@@ -74,9 +77,16 @@ pub struct GitDiffQuery {
 }
 
 /// GET /web/chat/git/diff
-pub async fn diff(State(state): State<Arc<AppState>>, Query(q): Query<GitDiffQuery>) -> Json<serde_json::Value> {
+pub async fn diff(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GitDiffQuery>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &q.root);
-    let path = if q.path.is_empty() { None } else { Some(q.path.as_str()) };
+    let path = if q.path.is_empty() {
+        None
+    } else {
+        Some(q.path.as_str())
+    };
     Json(gitops::diff(&repo, q.staged, path))
 }
 
@@ -115,19 +125,28 @@ pub struct GitBody {
 }
 
 /// POST /web/chat/git/stage
-pub async fn stage(State(state): State<Arc<AppState>>, FlexBody(body): FlexBody<GitBody>) -> Json<serde_json::Value> {
+pub async fn stage(
+    State(state): State<Arc<AppState>>,
+    FlexBody(body): FlexBody<GitBody>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &body.root);
     Json(gitops::stage(&repo, &body.path))
 }
 
 /// POST /web/chat/git/unstage
-pub async fn unstage(State(state): State<Arc<AppState>>, FlexBody(body): FlexBody<GitBody>) -> Json<serde_json::Value> {
+pub async fn unstage(
+    State(state): State<Arc<AppState>>,
+    FlexBody(body): FlexBody<GitBody>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &body.root);
     Json(gitops::unstage(&repo, &body.path))
 }
 
 /// POST /web/chat/git/commit
-pub async fn commit(State(state): State<Arc<AppState>>, FlexBody(body): FlexBody<GitBody>) -> Json<serde_json::Value> {
+pub async fn commit(
+    State(state): State<Arc<AppState>>,
+    FlexBody(body): FlexBody<GitBody>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &body.root);
     Json(gitops::commit(&repo, &body.message, &body.files))
 }
@@ -145,7 +164,10 @@ pub struct GitSummaryQuery {
 /// Registered under both `/log` and the legacy `/summary` GET path so an older
 /// frontend build that polled history still works; the **POST** `/summary`
 /// (LLM commit message) is a different handler and takes precedence for POST.
-pub async fn log(State(state): State<Arc<AppState>>, Query(q): Query<GitSummaryQuery>) -> Json<serde_json::Value> {
+pub async fn log(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GitSummaryQuery>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &q.root);
     let limit = if q.limit == 0 { 20 } else { q.limit };
     Json(gitops::log(&repo, limit))
@@ -156,7 +178,10 @@ pub async fn log(State(state): State<Arc<AppState>>, Query(q): Query<GitSummaryQ
 /// The frontend posts `sessionId` + `paths` (a JSON-encoded array) and puts
 /// `data.summary` straight into the commit-message box, so the response must be
 /// a **string** under `summary` — not a commit list.
-pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBody<GitBody>) -> Json<serde_json::Value> {
+pub async fn summary(
+    State(state): State<Arc<AppState>>,
+    FlexBody(body): FlexBody<GitBody>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &body.root);
 
     // `paths` arrives as a JSON-encoded array string from the frontend; accept a
@@ -196,10 +221,12 @@ pub async fn summary(State(state): State<Arc<AppState>>, FlexBody(body): FlexBod
 
     let client = match crate::llm::LlmClient::new(model) {
         Ok(c) => c,
-        Err(e) => return Json(serde_json::json!({
-            "code": 500,
-            "description": format!("failed to generate summary: {}", e)
-        })),
+        Err(e) => {
+            return Json(serde_json::json!({
+                "code": 500,
+                "description": format!("failed to generate summary: {}", e)
+            }))
+        }
     };
     // The system prompt is load-bearing, not decoration. The Java kernel runs this
     // through a dedicated `git-summary` agent whose prompt fixes the output
@@ -335,19 +362,28 @@ pub struct GitInitQuery {
 }
 
 /// POST /web/chat/git/init
-pub async fn init(State(state): State<Arc<AppState>>, Query(q): Query<GitInitQuery>) -> Json<serde_json::Value> {
+pub async fn init(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GitInitQuery>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &q.root);
     Json(gitops::init(&repo, q.initial_commit))
 }
 
 /// GET /web/chat/git/remote
-pub async fn remote(State(state): State<Arc<AppState>>, Query(q): Query<GitQuery>) -> Json<serde_json::Value> {
+pub async fn remote(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GitQuery>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &q.root);
     Json(gitops::remote(&repo))
 }
 
 /// GET /web/chat/git/file-content
-pub async fn file_content(State(state): State<Arc<AppState>>, Query(q): Query<GitQuery>) -> Json<serde_json::Value> {
+pub async fn file_content(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GitQuery>,
+) -> Json<serde_json::Value> {
     let repo = effective_root(&state.workspace, &q.root);
     Json(gitops::file_content(&repo, &q.path, &q.git_ref))
 }
@@ -364,7 +400,10 @@ mod tests {
 
     #[test]
     fn paths_decodes_a_single_json_string() {
-        assert_eq!(decode_paths(r#""only.rs""#, &[]), vec!["only.rs".to_string()]);
+        assert_eq!(
+            decode_paths(r#""only.rs""#, &[]),
+            vec!["only.rs".to_string()]
+        );
     }
 
     #[test]
@@ -380,12 +419,19 @@ mod tests {
         let files = vec!["x.rs".to_string()];
         assert_eq!(decode_paths("", &files), files);
         assert_eq!(decode_paths("   ", &files), files);
-        assert_eq!(decode_paths("[]", &files), files, "empty JSON array is not a selection");
+        assert_eq!(
+            decode_paths("[]", &files),
+            files,
+            "empty JSON array is not a selection"
+        );
     }
 
     #[test]
     fn paths_drops_blank_entries() {
-        assert_eq!(decode_paths(r#"["a.rs","","  "]"#, &[]), vec!["a.rs".to_string()]);
+        assert_eq!(
+            decode_paths(r#"["a.rs","","  "]"#, &[]),
+            vec!["a.rs".to_string()]
+        );
     }
 
     #[test]
@@ -412,7 +458,10 @@ mod tests {
             "/work/project"
         };
         // Absolute wins.
-        assert_eq!(effective_root(ws, absolute), std::path::PathBuf::from(absolute));
+        assert_eq!(
+            effective_root(ws, absolute),
+            std::path::PathBuf::from(absolute)
+        );
         // Relative or empty falls back to the kernel workspace — accepting a
         // relative root would resolve it against the process CWD, which is
         // wherever the desktop shell happened to be launched from.
@@ -425,7 +474,10 @@ mod tests {
     #[cfg(unix)]
     fn root_resolution_accepts_posix_absolute_path() {
         let ws = std::path::Path::new("/kernel/workspace");
-        assert_eq!(effective_root(ws, "/home/user/proj"), std::path::PathBuf::from("/home/user/proj"));
+        assert_eq!(
+            effective_root(ws, "/home/user/proj"),
+            std::path::PathBuf::from("/home/user/proj")
+        );
     }
 
     // ── tool-call hallucination guard ─────────────────────────────────────
@@ -438,13 +490,26 @@ mod tests {
     #[test]
     fn detects_the_observed_tool_call_hallucination() {
         let observed = "<tool_call>\n<function=Shell>\n<parameter=Command>\ncd D:/Projects/Qoder>\n</parameter>\n</function>\n</tool_call>";
-        assert!(is_tool_call_hallucination(observed), "the live-observed shape must be caught");
+        assert!(
+            is_tool_call_hallucination(observed),
+            "the live-observed shape must be caught"
+        );
     }
 
     #[test]
     fn detects_each_tool_call_marker_independently() {
-        for m in ["<tool_call", "<function=", "<parameter=", "tool_calls\":", "```tool_code"] {
-            assert!(is_tool_call_hallucination(&format!("prefix {} suffix", m)), "marker {:?} not caught", m);
+        for m in [
+            "<tool_call",
+            "<function=",
+            "<parameter=",
+            "tool_calls\":",
+            "```tool_code",
+        ] {
+            assert!(
+                is_tool_call_hallucination(&format!("prefix {} suffix", m)),
+                "marker {:?} not caught",
+                m
+            );
         }
     }
 
@@ -455,7 +520,11 @@ mod tests {
             "feat: add FlexBody extractor\n\nAccepts JSON, urlencoded and multipart bodies.",
             "refactor(git): route every endpoint through an explicit root",
         ] {
-            assert!(!is_tool_call_hallucination(ok), "false positive on {:?}", ok);
+            assert!(
+                !is_tool_call_hallucination(ok),
+                "false positive on {:?}",
+                ok
+            );
         }
     }
 
@@ -464,9 +533,21 @@ mod tests {
     #[test]
     fn system_prompt_forbids_tool_calls_and_pins_format() {
         let p = GIT_SUMMARY_SYSTEM_PROMPT;
-        assert!(p.contains("granted no tools"), "must state no tools are available");
-        assert!(p.contains("do not attempt to call tools"), "must forbid attempting tool calls");
-        assert!(p.contains("<type>: <description>"), "must pin the commit-message format");
-        assert!(p.contains("Output the commit message itself only"), "must forbid meta-commentary");
+        assert!(
+            p.contains("granted no tools"),
+            "must state no tools are available"
+        );
+        assert!(
+            p.contains("do not attempt to call tools"),
+            "must forbid attempting tool calls"
+        );
+        assert!(
+            p.contains("<type>: <description>"),
+            "must pin the commit-message format"
+        );
+        assert!(
+            p.contains("Output the commit message itself only"),
+            "must forbid meta-commentary"
+        );
     }
 }

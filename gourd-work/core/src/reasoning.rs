@@ -223,7 +223,6 @@ fn poolver_hit(model: &str, family: &str, min: (u32, u32), max: (u32, u32), suff
     }
 }
 
-
 /// 只认 `纯思考`（无法关闭思考）的模型：档位表里不能出现 `none`/`on`。
 ///
 /// 【原厂参数】这些模型传关闭开关会直接报错：
@@ -239,7 +238,11 @@ fn poolver_hit(model: &str, family: &str, min: (u32, u32), max: (u32, u32), suff
 pub fn always_thinks(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     // GLM-5.4 / 5.3 / 5.3-FLASH / 5.3-FLASHX
-    if m.contains("glm-5.4") || m.contains("glm-5-4") || m.contains("glm-5.3") || m.contains("glm-5-3") {
+    if m.contains("glm-5.4")
+        || m.contains("glm-5-4")
+        || m.contains("glm-5.3")
+        || m.contains("glm-5-3")
+    {
         return true;
     }
     // kimi-k2.7-code（两家部署都拒绝 disabled）
@@ -281,7 +284,11 @@ fn domestic_ladder(model: &str) -> Option<Vec<&'static str>> {
             }
             // Qwen3.8 系列与 qwen3.6-flash（默认 xhigh）：minimal/low→low，
             // medium→medium，high/xhigh/max→xhigh，none 关闭思考。
-            if m.contains("qwen3.8") || m.contains("qwen3-8") || m.contains("qwen3.6-flash") || m.contains("qwen3-6-flash") {
+            if m.contains("qwen3.8")
+                || m.contains("qwen3-8")
+                || m.contains("qwen3.6-flash")
+                || m.contains("qwen3-6-flash")
+            {
                 return Some(vec!["none", "low", "medium", "xhigh"]);
             }
             // 其余 Qwen3.x / qwen-plus / qwen-flash：文档只给出 `enable_thinking`
@@ -295,7 +302,11 @@ fn domestic_ladder(model: &str) -> Option<Vec<&'static str>> {
         // GLM-5.4/5.3/5.3-FLASH/5.3-FLASHX：仅 max/high/low，其余输入**报错**，
         // 且不支持关闭思考（disabled 会报错）。
         Vendor::Glm => {
-            if m.contains("glm-5.4") || m.contains("glm-5-4") || m.contains("glm-5.3") || m.contains("glm-5-3") {
+            if m.contains("glm-5.4")
+                || m.contains("glm-5-4")
+                || m.contains("glm-5.3")
+                || m.contains("glm-5-3")
+            {
                 return Some(vec!["low", "high", "max"]);
             }
             // GLM-5.2：max/xhigh/high/medium/low/minimal/none，其中 none/minimal
@@ -349,7 +360,11 @@ fn domestic_ladder(model: &str) -> Option<Vec<&'static str>> {
         Vendor::Doubao => {
             // doubao-seed-evolving / seed-2-2-turbo / coze-2-2-turbo（默认 high）：
             // minimal→关闭思考，medium→high，xhigh/ultra→max。
-            if m.contains("seed-evolving") || m.contains("seed-2-2") || m.contains("seed-2-2-turbo") || m.contains("coze-2-2") {
+            if m.contains("seed-evolving")
+                || m.contains("seed-2-2")
+                || m.contains("seed-2-2-turbo")
+                || m.contains("coze-2-2")
+            {
                 return Some(vec!["none", "low", "high", "max"]);
             }
             // doubao-seed-2-1-* / seed-2-0-*（默认 high / medium）：
@@ -431,13 +446,25 @@ pub struct VendorWire {
 
 impl VendorWire {
     fn off() -> Self {
-        VendorWire { enable_thinking: None, thinking_type: Some("disabled"), effort: None }
+        VendorWire {
+            enable_thinking: None,
+            thinking_type: Some("disabled"),
+            effort: None,
+        }
     }
     fn on() -> Self {
-        VendorWire { enable_thinking: None, thinking_type: Some("enabled"), effort: None }
+        VendorWire {
+            enable_thinking: None,
+            thinking_type: Some("enabled"),
+            effort: None,
+        }
     }
     fn effort(e: &'static str) -> Self {
-        VendorWire { enable_thinking: None, thinking_type: None, effort: Some(e) }
+        VendorWire {
+            enable_thinking: None,
+            thinking_type: None,
+            effort: Some(e),
+        }
     }
 }
 
@@ -455,7 +482,12 @@ fn is_on_only(level: &str) -> bool {
 pub fn is_domestic(model: &str) -> bool {
     matches!(
         vendor_of(model),
-        Vendor::Qwen | Vendor::Glm | Vendor::Hunyuan | Vendor::Kimi | Vendor::Doubao | Vendor::StepFun
+        Vendor::Qwen
+            | Vendor::Glm
+            | Vendor::Hunyuan
+            | Vendor::Kimi
+            | Vendor::Doubao
+            | Vendor::StepFun
     )
 }
 
@@ -480,8 +512,10 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
                     "xhigh" | "max" => Some("xhigh"),
                     _ => None,
                 }
-            } else if m.contains("qwen3.8") || m.contains("qwen3-8")
-                || m.contains("qwen3.6-flash") || m.contains("qwen3-6-flash")
+            } else if m.contains("qwen3.8")
+                || m.contains("qwen3-8")
+                || m.contains("qwen3.6-flash")
+                || m.contains("qwen3-6-flash")
             {
                 match lv.as_str() {
                     "minimal" | "low" => Some("low"),
@@ -496,9 +530,19 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
                 // `enable_thinking` 是百炼的扩展开关；档位与它同发时以档位为准
                 // （官方 FAQ：同时传 reasoning_effort=none 与 enable_thinking=false
                 // 返回 200 且无思考内容）。
-                Some(e) => VendorWire { enable_thinking: Some(true), thinking_type: None, effort: Some(e) },
-                None if is_off(&lv) => VendorWire { enable_thinking: Some(false), ..VendorWire::default() },
-                None if is_on_only(&lv) => VendorWire { enable_thinking: Some(true), ..VendorWire::default() },
+                Some(e) => VendorWire {
+                    enable_thinking: Some(true),
+                    thinking_type: None,
+                    effort: Some(e),
+                },
+                None if is_off(&lv) => VendorWire {
+                    enable_thinking: Some(false),
+                    ..VendorWire::default()
+                },
+                None if is_on_only(&lv) => VendorWire {
+                    enable_thinking: Some(true),
+                    ..VendorWire::default()
+                },
                 None => VendorWire::default(),
             })
         }
@@ -509,7 +553,11 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
         // GLM-5.2：none/minimal 放弃思考，low/medium→high，xhigh→max。
         // GLM-5.1/5/5-Turbo/4.7/4.6/4.5：不支持 reasoning_effort，只有 thinking.type。
         Vendor::Glm => {
-            if m.contains("glm-5.4") || m.contains("glm-5-4") || m.contains("glm-5.3") || m.contains("glm-5-3") {
+            if m.contains("glm-5.4")
+                || m.contains("glm-5-4")
+                || m.contains("glm-5.3")
+                || m.contains("glm-5-3")
+            {
                 let e = match lv.as_str() {
                     "minimal" | "low" => "low",
                     "medium" | "high" => "high",
@@ -518,13 +566,25 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
                     // 而不是发一个必被 400 的 disabled。
                     _ => return Some(VendorWire::default()),
                 };
-                return Some(VendorWire { enable_thinking: None, thinking_type: Some("enabled"), effort: Some(e) });
+                return Some(VendorWire {
+                    enable_thinking: None,
+                    thinking_type: Some("enabled"),
+                    effort: Some(e),
+                });
             }
             if m.contains("glm-5.2") || m.contains("glm-5-2") {
                 return Some(match lv.as_str() {
                     "none" | "minimal" => VendorWire::off(),
-                    "low" | "medium" | "high" => VendorWire { thinking_type: Some("enabled"), effort: Some("high"), ..VendorWire::default() },
-                    "xhigh" | "max" => VendorWire { thinking_type: Some("enabled"), effort: Some("max"), ..VendorWire::default() },
+                    "low" | "medium" | "high" => VendorWire {
+                        thinking_type: Some("enabled"),
+                        effort: Some("high"),
+                        ..VendorWire::default()
+                    },
+                    "xhigh" | "max" => VendorWire {
+                        thinking_type: Some("enabled"),
+                        effort: Some("max"),
+                        ..VendorWire::default()
+                    },
                     _ => VendorWire::default(),
                 });
             }
@@ -597,9 +657,16 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
         // reasoning_effort 仅支持取值 minimal，其他取值会报错」。
         Vendor::Doubao => {
             if is_off(&lv) {
-                return Some(VendorWire { enable_thinking: None, thinking_type: Some("disabled"), effort: Some("minimal") });
+                return Some(VendorWire {
+                    enable_thinking: None,
+                    thinking_type: Some("disabled"),
+                    effort: Some("minimal"),
+                });
             }
-            let e = if m.contains("seed-evolving") || m.contains("seed-2-2") || m.contains("coze-2-2") {
+            let e = if m.contains("seed-evolving")
+                || m.contains("seed-2-2")
+                || m.contains("coze-2-2")
+            {
                 // 传入 medium→high，xhigh/ultra→max
                 match lv.as_str() {
                     "minimal" | "low" => Some("low"),
@@ -607,7 +674,10 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
                     "xhigh" | "max" | "ultra" => Some("max"),
                     _ => None,
                 }
-            } else if m.contains("seed-2-1") || m.contains("seed-2-0") || m.contains("seed-character") {
+            } else if m.contains("seed-2-1")
+                || m.contains("seed-2-0")
+                || m.contains("seed-character")
+            {
                 // 传入 xhigh/max/ultra→high
                 match lv.as_str() {
                     "minimal" | "low" => Some("low"),
@@ -626,7 +696,11 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
                 }
             };
             Some(match e {
-                Some(e) => VendorWire { enable_thinking: None, thinking_type: Some("enabled"), effort: Some(e) },
+                Some(e) => VendorWire {
+                    enable_thinking: None,
+                    thinking_type: Some("enabled"),
+                    effort: Some(e),
+                },
                 None => VendorWire::default(),
             })
         }
@@ -673,9 +747,15 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
                 return Some(VendorWire::default());
             }
             Some(if is_off(&lv) {
-                VendorWire { enable_thinking: Some(false), ..VendorWire::default() }
+                VendorWire {
+                    enable_thinking: Some(false),
+                    ..VendorWire::default()
+                }
             } else if is_on_only(&lv) {
-                VendorWire { enable_thinking: Some(true), ..VendorWire::default() }
+                VendorWire {
+                    enable_thinking: Some(true),
+                    ..VendorWire::default()
+                }
             } else {
                 VendorWire::default()
             })
@@ -695,7 +775,11 @@ pub fn responses_effort(model: &str, level: &str) -> Option<&'static str> {
     let w = chat_wire(&m, &lv)?;
     if is_off(&lv) {
         // 仅思考模型不能关：省略而不是发 none（GLM-5.3/5.4 会报错）。
-        return if always_thinks(&m) { None } else { Some("none") };
+        return if always_thinks(&m) {
+            None
+        } else {
+            Some("none")
+        };
     }
     if is_on_only(&lv) {
         // 只有开关的模型在 Responses 上没有 effort 可发。
@@ -738,7 +822,11 @@ pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
                 }
             };
             Some(match e {
-                Some(e) => VendorWire { thinking_type: Some("enabled"), effort: Some(e), ..VendorWire::default() },
+                Some(e) => VendorWire {
+                    thinking_type: Some("enabled"),
+                    effort: Some(e),
+                    ..VendorWire::default()
+                },
                 None if is_off(&lv) => VendorWire::off(),
                 None if is_on_only(&lv) => VendorWire::on(),
                 None => VendorWire::default(),
@@ -748,7 +836,11 @@ pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
         // 【原厂参数 · cloud.tencent.com/document/product/1823/135874】
         // thinking.type（enabled/disabled/adaptive）+ output_config.effort。
         Vendor::Hunyuan => {
-            if !(m.contains("hy4") || m.contains("hy3") || m.contains("hunyuan-4") || m.contains("hunyuan-3")) {
+            if !(m.contains("hy4")
+                || m.contains("hy3")
+                || m.contains("hunyuan-4")
+                || m.contains("hunyuan-3"))
+            {
                 return Some(VendorWire::default());
             }
             let e = if m.contains("hy4") || m.contains("hunyuan-4") {
@@ -764,7 +856,11 @@ pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
                 }
             };
             Some(match e {
-                Some(e) => VendorWire { thinking_type: Some("enabled"), effort: Some(e), ..VendorWire::default() },
+                Some(e) => VendorWire {
+                    thinking_type: Some("enabled"),
+                    effort: Some(e),
+                    ..VendorWire::default()
+                },
                 None if is_off(&lv) => VendorWire::off(),
                 None => VendorWire::default(),
             })
@@ -775,10 +871,18 @@ pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
         // 只允许 minimal。
         Vendor::Doubao => {
             if is_off(&lv) {
-                return Some(VendorWire { thinking_type: Some("disabled"), effort: Some("minimal"), ..VendorWire::default() });
+                return Some(VendorWire {
+                    thinking_type: Some("disabled"),
+                    effort: Some("minimal"),
+                    ..VendorWire::default()
+                });
             }
             let w = chat_wire(&m, &lv)?;
-            Some(VendorWire { thinking_type: Some("enabled"), effort: w.effort, ..VendorWire::default() })
+            Some(VendorWire {
+                thinking_type: Some("enabled"),
+                effort: w.effort,
+                ..VendorWire::default()
+            })
         }
 
         // 【原厂参数 · platform.kimi.com/docs/api/messages】Messages API 的请求
@@ -803,14 +907,21 @@ pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
         // Anthropic 协议时用 thinking.type + output_config.effort。
         Vendor::Glm => {
             let w = chat_wire(&m, &lv)?;
-            Some(VendorWire { enable_thinking: None, ..w })
+            Some(VendorWire {
+                enable_thinking: None,
+                ..w
+            })
         }
 
         // 【原厂参数 · platform.stepfun.com/docs/zh/api-reference/chat/messages-create】
         // Messages API 用 output_config.effort。
         Vendor::StepFun => {
             let w = chat_wire(&m, &lv)?;
-            Some(VendorWire { enable_thinking: None, thinking_type: None, effort: w.effort })
+            Some(VendorWire {
+                enable_thinking: None,
+                thinking_type: None,
+                effort: w.effort,
+            })
         }
 
         _ => None,
@@ -903,7 +1014,10 @@ pub fn gemini_thinking(model: &str, level: &str) -> Option<GeminiThinking> {
         };
         return Some(GeminiThinking::Level(lvl));
     }
-    if m.contains("gemini-3.5-flash") || m.contains("gemini-3.1-flash-lite") || m.contains("gemini-3-flash") {
+    if m.contains("gemini-3.5-flash")
+        || m.contains("gemini-3.1-flash-lite")
+        || m.contains("gemini-3-flash")
+    {
         let lvl = match lv.as_str() {
             "none" | "minimal" => "MINIMAL",
             "low" => "LOW",
@@ -946,7 +1060,11 @@ pub fn gemini_thinking(model: &str, level: &str) -> Option<GeminiThinking> {
         "medium" => "MEDIUM",
         "high" => "HIGH",
         "xhigh" | "max" => {
-            if supports_xhigh { "XHIGH" } else { "HIGH" }
+            if supports_xhigh {
+                "XHIGH"
+            } else {
+                "HIGH"
+            }
         }
         _ => return None,
     };
@@ -988,7 +1106,10 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     //
     // 此前没有分支，`minimax-*` 落到 `std.contains("anthropic")` 的五档兜底——但
     // DeepSeek/MiniMax 走 anthropic 协议壳不等于它们认 Anthropic 的档位语义。
-    if pool_hit(&m, &["minimax-m4", "minimax-m3.1-flash", "minimax-m3-1-flash"]) {
+    if pool_hit(
+        &m,
+        &["minimax-m4", "minimax-m3.1-flash", "minimax-m3-1-flash"],
+    ) {
         return codes(&["low", "medium", "high", "xhigh", "max"]);
     }
     if contains(&m, "minimax-m3") {
@@ -1089,10 +1210,22 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     if pool_hit(&m, &["claude-opus-4-7", "claude-opus-4-8"]) {
         return codes(&["low", "medium", "high", "xhigh", "max"]);
     }
-    if pool_hit(&m, &["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5"]) {
+    if pool_hit(
+        &m,
+        &[
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+        ],
+    ) {
         return codes(&["low", "medium", "high", "xhigh", "max"]);
     }
-    if pool_hit(&m, &["claude-fable-5", "claude-mythos-5", "claude-mythos-preview"]) {
+    if pool_hit(
+        &m,
+        &["claude-fable-5", "claude-mythos-5", "claude-mythos-preview"],
+    ) {
         return codes(&["low", "medium", "high", "xhigh", "max"]);
     }
     if std.contains("anthropic") || contains(&m, "claude") {
@@ -1105,7 +1238,10 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     // 【原厂参数 · docs.cloud.google.com/vertex-ai/generative-ai/docs/thinking】
     // Gemini 3+ 用**枚举** thinkingLevel，2.5 及更早用**数值** thinkingBudget，
     // 档位表必须与之一致（见 `gemini_thinking`）。
-    if pool_hit(&m, &["gemini-3.1-flash-image", "gemini-3.1-flash-lite-image"]) {
+    if pool_hit(
+        &m,
+        &["gemini-3.1-flash-image", "gemini-3.1-flash-lite-image"],
+    ) {
         return codes(&["minimal", "high"]);
     }
     if contains(&m, "gemini-3-pro-image") {
@@ -1116,14 +1252,17 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     if contains(&m, "gemini-3.5-flash-image") {
         return codes(&["minimal", "medium", "high"]);
     }
-    if pool_hit(&m, &[
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-3.1-flash-lite",
-        "gemini-3-flash",
-    ]) {
+    if pool_hit(
+        &m,
+        &[
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash",
+        ],
+    ) {
         return codes(&["minimal", "low", "medium", "high"]);
     }
     if pool_hit(&m, &["gemini-nano-banana-3", "gemini-nano-banana-2.1"]) {
@@ -1268,7 +1407,10 @@ mod tests {
     #[test]
     fn gpt_4o_has_no_levels_beyond_default_pool() {
         // gpt-4o: no version ≥5.0 → falls to openai default three levels.
-        assert_eq!(selectable_codes("openai", "gpt-4o-mini"), codes(&["low", "medium", "high"]));
+        assert_eq!(
+            selectable_codes("openai", "gpt-4o-mini"),
+            codes(&["low", "medium", "high"])
+        );
     }
 
     /// 【报障回归 · 定位不到的模型默认 high】认不出厂商的别名（官方 `gourd-work`、
@@ -1348,15 +1490,25 @@ mod tests {
                 );
             }
             // M3 不支持调节思考深度：选择器整个隐藏，而不是给一排无效档位。
-            assert_eq!(selectable_codes(std, "MiniMax-M3"), Vec::<String>::new(), "{std}");
+            assert_eq!(
+                selectable_codes(std, "MiniMax-M3"),
+                Vec::<String>::new(),
+                "{std}"
+            );
         }
     }
 
     /// 两家的最高档必须真的出现在档位表里——这才是用户能选到 max 的前提。
     #[test]
     fn deepseek_and_minimax_top_level_is_max_not_high() {
-        assert_eq!(selectable_codes("openai", "deepseek-flash").last().unwrap(), "max");
-        assert_eq!(selectable_codes("anthropic", "MiniMax-M4").last().unwrap(), "max");
+        assert_eq!(
+            selectable_codes("openai", "deepseek-flash").last().unwrap(),
+            "max"
+        );
+        assert_eq!(
+            selectable_codes("anthropic", "MiniMax-M4").last().unwrap(),
+            "max"
+        );
     }
 
     /// Claude writes versions with `-` (`claude-opus-5-5`), which the generic
@@ -1397,12 +1549,21 @@ mod tests {
     #[test]
     fn glm_5_3_and_5_4_offer_max_and_never_offer_off() {
         for model in ["glm-5.4", "glm-5.3", "glm-5.3-flash", "GLM-5.4"] {
-            assert_eq!(selectable_codes("openai", model), codes(&["low", "high", "max"]), "{model}");
+            assert_eq!(
+                selectable_codes("openai", model),
+                codes(&["low", "high", "max"]),
+                "{model}"
+            );
             // 传 disabled 会报错：档位表里绝不能出现 none/on。
-            assert!(!selectable_codes("openai", model).iter().any(|l| l == "none"));
+            assert!(!selectable_codes("openai", model)
+                .iter()
+                .any(|l| l == "none"));
         }
         // GLM-5.2 可以放弃思考（none/minimal），最高档 max。
-        assert_eq!(selectable_codes("openai", "glm-5.2"), codes(&["none", "high", "max"]));
+        assert_eq!(
+            selectable_codes("openai", "glm-5.2"),
+            codes(&["none", "high", "max"])
+        );
         // GLM-4.6/4.7 只有开关，不支持 reasoning_effort。
         assert_eq!(selectable_codes("openai", "glm-4.6"), codes(&["on"]));
     }
@@ -1410,9 +1571,15 @@ mod tests {
     #[test]
     fn qwen_ladders_match_the_official_folding_tables() {
         // qwen4-max：minimal/low→low，medium/high→high，xhigh/max→xhigh。
-        assert_eq!(selectable_codes("openai", "qwen4-max"), codes(&["none", "low", "high", "xhigh"]));
+        assert_eq!(
+            selectable_codes("openai", "qwen4-max"),
+            codes(&["none", "low", "high", "xhigh"])
+        );
         // qwen3.8-max：minimal/low→low，medium→medium，high/xhigh/max→xhigh。
-        assert_eq!(selectable_codes("openai", "qwen3.8-max"), codes(&["none", "low", "medium", "xhigh"]));
+        assert_eq!(
+            selectable_codes("openai", "qwen3.8-max"),
+            codes(&["none", "low", "medium", "xhigh"])
+        );
         // 其余 Qwen 只有 enable_thinking 开关：给一档 `on`，不给捏造的强度档。
         assert_eq!(selectable_codes("openai", "qwen-plus"), codes(&["on"]));
     }
@@ -1420,20 +1587,38 @@ mod tests {
     #[test]
     fn hunyuan_and_kimi_and_step_and_grok_follow_their_own_vocabularies() {
         // hy4 只有 high 与 no_think 两态。
-        assert_eq!(selectable_codes("openai", "hy4-flash"), codes(&["none", "high"]));
+        assert_eq!(
+            selectable_codes("openai", "hy4-flash"),
+            codes(&["none", "high"])
+        );
         // hy3：low/high/no_think。
-        assert_eq!(selectable_codes("openai", "hy3"), codes(&["none", "low", "high"]));
+        assert_eq!(
+            selectable_codes("openai", "hy3"),
+            codes(&["none", "low", "high"])
+        );
         // 老平台没有任何思考参数：选择器整个隐藏。
         assert!(selectable_codes("openai", "hunyuan-turbos").is_empty());
         // Kimi K3：low/high/max，始终推理。
-        assert_eq!(selectable_codes("openai", "kimi-k3.1-pro"), codes(&["low", "high", "max"]));
+        assert_eq!(
+            selectable_codes("openai", "kimi-k3.1-pro"),
+            codes(&["low", "high", "max"])
+        );
         // kimi-k2.7-code 仅支持 enabled，无强度档：隐藏。
         assert!(selectable_codes("openai", "kimi-k2.7-code").is_empty());
         // step-5 五档；step-3.5-flash 两档。
-        assert_eq!(selectable_codes("openai", "step-5"), codes(&["low", "medium", "high", "xhigh", "max"]));
-        assert_eq!(selectable_codes("openai", "step-3.5-flash"), codes(&["low", "high"]));
+        assert_eq!(
+            selectable_codes("openai", "step-5"),
+            codes(&["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(
+            selectable_codes("openai", "step-3.5-flash"),
+            codes(&["low", "high"])
+        );
         // grok-4.5 三档且不可禁用；grok-4 不支持 reasoning_effort（传了报错）。
-        assert_eq!(selectable_codes("openai", "grok-4.5"), codes(&["low", "medium", "high"]));
+        assert_eq!(
+            selectable_codes("openai", "grok-4.5"),
+            codes(&["low", "medium", "high"])
+        );
         assert!(selectable_codes("openai", "grok-4").is_empty());
     }
 
@@ -1457,7 +1642,10 @@ mod tests {
         for model in ["glm-5.4", "glm-5.3-flash", "kimi-k2.7-code", "step-5"] {
             assert!(always_thinks(model), "{model}");
             let lv = selectable_codes("openai", model);
-            assert!(!lv.iter().any(|l| l == "none" || l == "on"), "{model}: {lv:?}");
+            assert!(
+                !lv.iter().any(|l| l == "none" || l == "on"),
+                "{model}: {lv:?}"
+            );
         }
         // 可关的模型不在此列。
         assert!(!always_thinks("deepseek-flash"));
@@ -1469,10 +1657,20 @@ mod tests {
     #[test]
     fn every_offered_level_maps_to_a_legal_wire_value() {
         for model in [
-            "qwen4-max", "qwen3.8-max", "qwen-plus", "glm-5.4", "glm-5.2", "glm-4.6",
-            "hy4-flash", "hy3", "kimi-k3.1-pro", "kimi-k2.6",
-            "doubao-seed-2-2-turbo-261215", "doubao-seed-2-1-pro-260915",
-            "step-5", "step-3.5-flash",
+            "qwen4-max",
+            "qwen3.8-max",
+            "qwen-plus",
+            "glm-5.4",
+            "glm-5.2",
+            "glm-4.6",
+            "hy4-flash",
+            "hy3",
+            "kimi-k3.1-pro",
+            "kimi-k2.6",
+            "doubao-seed-2-2-turbo-261215",
+            "doubao-seed-2-1-pro-260915",
+            "step-5",
+            "step-3.5-flash",
         ] {
             for level in selectable_codes("openai", model) {
                 let w = chat_wire(model, &level).unwrap_or_else(|| panic!("{model} 缺 wire"));
@@ -1498,7 +1696,10 @@ mod tests {
         // none / on 在这类模型上必须被丢弃，而不是发 disabled。
         for level in ["none", "on"] {
             let w = chat_wire("glm-5.3", level).unwrap();
-            assert!(w.thinking_type.is_none() && w.effort.is_none(), "{level}: {w:?}");
+            assert!(
+                w.thinking_type.is_none() && w.effort.is_none(),
+                "{level}: {w:?}"
+            );
         }
     }
 
@@ -1514,35 +1715,103 @@ mod tests {
     /// 档位交给 Google 内部二次映射。
     #[test]
     fn gemini_3_uses_level_and_2_5_uses_budget() {
-        assert_eq!(gemini_thinking("gemini-3.8-flash", "high"), Some(GeminiThinking::Level("HIGH")));
-        assert_eq!(gemini_thinking("gemini-3-pro", "low"), Some(GeminiThinking::Level("LOW")));
-        assert_eq!(selectable_codes("gemini", "gemini-3-pro"), codes(&["low", "high"]));
-        assert_eq!(selectable_codes("gemini", "gemini-3.1-pro-preview"), codes(&["low", "medium", "high"]));
-        assert_eq!(selectable_codes("gemini", "gemini-4-carbon"), codes(&["low", "medium", "high"]));
-        assert_eq!(selectable_codes("gemini", "gemini-4-argon-cyber-permissive"), codes(&["low", "medium", "high"]));
-        assert_eq!(selectable_codes("gemini", "gemini-3.6-flash"), codes(&["minimal", "low", "medium", "high"]));
-        assert_eq!(selectable_codes("gemini", "gemini-3.5-flash-image"), codes(&["minimal", "medium", "high"]));
-        assert_eq!(gemini_thinking("gemini-3.5-flash", "minimal"), Some(GeminiThinking::Level("MINIMAL")));
-        assert_eq!(selectable_codes("gemini", "gemini-nano-banana-3-preview"), codes(&["minimal", "medium", "high"]));
-        assert_eq!(gemini_thinking("gemini-3.5-flash-image", "low"), Some(GeminiThinking::Level("HIGH")));
-        assert_eq!(gemini_thinking("gemini-nano-banana-3-preview", "low"), Some(GeminiThinking::Level("HIGH")));
+        assert_eq!(
+            gemini_thinking("gemini-3.8-flash", "high"),
+            Some(GeminiThinking::Level("HIGH"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3-pro", "low"),
+            Some(GeminiThinking::Level("LOW"))
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-3-pro"),
+            codes(&["low", "high"])
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-3.1-pro-preview"),
+            codes(&["low", "medium", "high"])
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-4-carbon"),
+            codes(&["low", "medium", "high"])
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-4-argon-cyber-permissive"),
+            codes(&["low", "medium", "high"])
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-3.6-flash"),
+            codes(&["minimal", "low", "medium", "high"])
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-3.5-flash-image"),
+            codes(&["minimal", "medium", "high"])
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3.5-flash", "minimal"),
+            Some(GeminiThinking::Level("MINIMAL"))
+        );
+        assert_eq!(
+            selectable_codes("gemini", "gemini-nano-banana-3-preview"),
+            codes(&["minimal", "medium", "high"])
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3.5-flash-image", "low"),
+            Some(GeminiThinking::Level("HIGH"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-nano-banana-3-preview", "low"),
+            Some(GeminiThinking::Level("HIGH"))
+        );
         // An unversioned alias is intentionally omitted because its wire generation
         // cannot be inferred; a versioned alias gets the safe HIGH fallback.
-        assert_eq!(gemini_thinking("gemini-3-neon-alias", "max"), Some(GeminiThinking::Level("HIGH")));
+        assert_eq!(
+            gemini_thinking("gemini-3-neon-alias", "max"),
+            Some(GeminiThinking::Level("HIGH"))
+        );
         assert_eq!(gemini_thinking("gemini-neon-alias", "max"), None);
         assert_eq!(gemini_thinking("gemini-custom", "high"), None);
-        assert_eq!(gemini_thinking("gemini-2.5-flash", "high"), Some(GeminiThinking::Budget(16384)));
+        assert_eq!(
+            gemini_thinking("gemini-2.5-flash", "high"),
+            Some(GeminiThinking::Budget(16384))
+        );
         // XHIGH 只有 Neon / Hydrogen 支持，其它模型收到会被映射到 high。
-        assert_eq!(gemini_thinking("gemini-4-neon", "max"), Some(GeminiThinking::Level("XHIGH")));
-        assert_eq!(gemini_thinking("gemini-3.8-flash", "max"), Some(GeminiThinking::Level("HIGH")));
-        assert_eq!(gemini_thinking("gemini-4-carbon", "minimal"), Some(GeminiThinking::Level("LOW")));
-        assert_eq!(gemini_thinking("gemini-3.1-pro-preview", "minimal"), Some(GeminiThinking::Level("LOW")));
-        assert_eq!(gemini_thinking("gemini-3-pro", "medium"), Some(GeminiThinking::Level("LOW")));
-        assert_eq!(gemini_thinking("gemini-3-pro-image", "low"), Some(GeminiThinking::Level("HIGH")));
+        assert_eq!(
+            gemini_thinking("gemini-4-neon", "max"),
+            Some(GeminiThinking::Level("XHIGH"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3.8-flash", "max"),
+            Some(GeminiThinking::Level("HIGH"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-4-carbon", "minimal"),
+            Some(GeminiThinking::Level("LOW"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3.1-pro-preview", "minimal"),
+            Some(GeminiThinking::Level("LOW"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3-pro", "medium"),
+            Some(GeminiThinking::Level("LOW"))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-3-pro-image", "low"),
+            Some(GeminiThinking::Level("HIGH"))
+        );
         // 2.5 Flash 可用 budget=0 关思考；Pro 不能关思考，遗留 none 要变成最小预算。
-        assert_eq!(gemini_thinking("gemini-2.5-flash", "none"), Some(GeminiThinking::Budget(0)));
-        assert_eq!(gemini_thinking("gemini-2.5-pro", "none"), Some(GeminiThinking::Budget(128)));
-        assert!(selectable_codes("gemini", "gemini-2.5-pro").iter().all(|l| l != "none"));
+        assert_eq!(
+            gemini_thinking("gemini-2.5-flash", "none"),
+            Some(GeminiThinking::Budget(0))
+        );
+        assert_eq!(
+            gemini_thinking("gemini-2.5-pro", "none"),
+            Some(GeminiThinking::Budget(128))
+        );
+        assert!(selectable_codes("gemini", "gemini-2.5-pro")
+            .iter()
+            .all(|l| l != "none"));
     }
 
     /// 认不出厂商时不能改行为：chat_wire 返回 None，调用方走既有家族逻辑。
@@ -1581,7 +1850,10 @@ mod tests {
         assert_eq!(effort_fallback("low"), None);
         assert_eq!(effort_fallback("auto"), None);
         // 阶梯连续走两步就能落到所有推理模型都认的公共档位。
-        assert_eq!(effort_fallback(effort_fallback("max").unwrap()), Some("high"));
+        assert_eq!(
+            effort_fallback(effort_fallback("max").unwrap()),
+            Some("high")
+        );
     }
 
     /// 判定必须同时要求「400」与「档位字面量被拒」两个条件。只看文案会把
@@ -1595,8 +1867,16 @@ mod tests {
             r#"{"code":"400","message":"invalid reasoning_effort: max"}"#,
             "max"
         ));
-        assert!(is_effort_rejected(400, "reasoning.effort must be one of low, medium, high", "max"));
-        assert!(is_effort_rejected(400, "output_config.effort 非法取值", "max"));
+        assert!(is_effort_rejected(
+            400,
+            "reasoning.effort must be one of low, medium, high",
+            "max"
+        ));
+        assert!(is_effort_rejected(
+            400,
+            "output_config.effort 非法取值",
+            "max"
+        ));
 
         // 剥掉了 param、只点名取值的形状（真实 OpenAI 400 经网关/relay 后常见）——
         // 只认字段名会漏判，用户照样吃 400。
@@ -1607,15 +1887,39 @@ mod tests {
         ));
 
         // 400 但与档位无关：不得降级。
-        assert!(!is_effort_rejected(400, r#"{"error":{"message":"maximum context length exceeded"}}"#, "max"));
-        assert!(!is_effort_rejected(400, "invalid image format in messages[2]", "max"));
+        assert!(!is_effort_rejected(
+            400,
+            r#"{"error":{"message":"maximum context length exceeded"}}"#,
+            "max"
+        ));
+        assert!(!is_effort_rejected(
+            400,
+            "invalid image format in messages[2]",
+            "max"
+        ));
         assert!(!is_effort_rejected(400, "model not found", "max"));
         // 同名子串不得误伤：`max_tokens` 不是档位字面量。
-        assert!(!is_effort_rejected(400, "invalid max_tokens: must be <= 4096", "max"));
+        assert!(!is_effort_rejected(
+            400,
+            "invalid max_tokens: must be <= 4096",
+            "max"
+        ));
 
         // 非 400 一律不降级（429 限流 / 401 鉴权 / 5xx 都不是档位问题）。
-        assert!(!is_effort_rejected(429, "invalid reasoning_effort: max", "max"));
-        assert!(!is_effort_rejected(401, "invalid reasoning_effort: max", "max"));
-        assert!(!is_effort_rejected(500, "unsupported reasoning_effort", "max"));
+        assert!(!is_effort_rejected(
+            429,
+            "invalid reasoning_effort: max",
+            "max"
+        ));
+        assert!(!is_effort_rejected(
+            401,
+            "invalid reasoning_effort: max",
+            "max"
+        ));
+        assert!(!is_effort_rejected(
+            500,
+            "unsupported reasoning_effort",
+            "max"
+        ));
     }
 }

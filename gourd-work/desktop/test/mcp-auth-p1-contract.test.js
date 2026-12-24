@@ -134,7 +134,8 @@ test('⑤ 后端契约闭合：state 带两个标志、device 端点已注册、
   assert.match(api, /AuthKind::Oauth \|\| !spec\.auth_device_flow/, 'device 端点未校验声明');
   assert.match(api, /"userCode": s\.user_code/, 'device 端点未返回 userCode');
   assert.match(api, /"userCode": s\.user_code/, 'status 轮询未回传 userCode');
-  assert.match(mod, /mcp\/auth\/device\/start.{0,80}mcp_auth_device_start/, '路由未注册');
+  // 判据用跨行匹配：rustfmt 会把这条 route 按宽度折成三行，锁单行形状会假红。
+  assert.match(mod, /mcp\/auth\/device\/start",\s*post\(mcp_auth_api::mcp_auth_device_start\)/, '路由未注册');
   assert.match(settings, /"authDeviceFlow", "authQrModal"/, '落盘白名单未放行新声明');
   assert.match(market, /body\.auth = Some\(sanitize_auth_decl\(auth\)\)/,
     '市场安装必须复用同一份白名单过滤后再透传认证声明（防上游 token 进入内存中的 McpBody）');

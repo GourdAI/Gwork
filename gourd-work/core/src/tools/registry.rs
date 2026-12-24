@@ -62,24 +62,48 @@ pub struct SuspendRequest {
 
 impl ToolOutput {
     pub fn ok(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: false, suspend: None, image_urls: Vec::new() }
+        Self {
+            text: text.into(),
+            is_error: false,
+            suspend: None,
+            image_urls: Vec::new(),
+        }
     }
     pub fn err(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: true, suspend: None, image_urls: Vec::new() }
+        Self {
+            text: text.into(),
+            is_error: true,
+            suspend: None,
+            image_urls: Vec::new(),
+        }
     }
     /// Success result carrying images for the model's vision channel.
     pub fn ok_with_images(text: impl Into<String>, image_urls: Vec<String>) -> Self {
-        Self { text: text.into(), is_error: false, suspend: None, image_urls }
+        Self {
+            text: text.into(),
+            is_error: false,
+            suspend: None,
+            image_urls,
+        }
     }
     pub fn suspend_question() -> Self {
         Self {
             text: String::new(),
             is_error: false,
-            suspend: Some(SuspendRequest { kind: SuspendKind::Question, command: None, timeout_ms: None, background: false }),
+            suspend: Some(SuspendRequest {
+                kind: SuspendKind::Question,
+                command: None,
+                timeout_ms: None,
+                background: false,
+            }),
             image_urls: Vec::new(),
         }
     }
-    pub fn suspend_hitl(command: impl Into<String>, timeout_ms: Option<u64>, background: bool) -> Self {
+    pub fn suspend_hitl(
+        command: impl Into<String>,
+        timeout_ms: Option<u64>,
+        background: bool,
+    ) -> Self {
         Self {
             text: String::new(),
             is_error: false,
@@ -132,7 +156,10 @@ pub const MCP_CALL_TOOL: &str = "call_tool";
 /// name; it also keeps historical session calls working even in FULL stage,
 /// where no gateway definitions are advertised.
 pub fn is_mcp_gateway_tool(name: &str) -> bool {
-    matches!(name, MCP_LIST_TOOL | MCP_SEARCH_TOOL | MCP_DETAIL_TOOL | MCP_CALL_TOOL)
+    matches!(
+        name,
+        MCP_LIST_TOOL | MCP_SEARCH_TOOL | MCP_DETAIL_TOOL | MCP_CALL_TOOL
+    )
 }
 
 /// How the MCP catalogue is advertised for one run.
@@ -229,7 +256,10 @@ pub fn visible_mcp_tools(
             // Conversation picker: only the selected connectors' tools are
             // offered. `Some(empty)` filters everything out — the user
             // explicitly picked no connectors for this conversation.
-            if gate.map(|g| !g.allows_server(&t.server_name)).unwrap_or(false) {
+            if gate
+                .map(|g| !g.allows_server(&t.server_name))
+                .unwrap_or(false)
+            {
                 return false;
             }
             gate.map(|g| g.allows(&t.name, true)).unwrap_or(true)
@@ -423,11 +453,7 @@ fn mcp_search_rank(tool: &McpTool, needle: &str) -> Option<(u8, usize)> {
 /// positions; the original discovery order breaks ties. An empty (or
 /// whitespace-only) query is a bounded listing rather than an error, so the
 /// model can page through a large catalogue without guessing a keyword.
-pub fn search_mcp_tools<'a>(
-    visible: &'a [McpTool],
-    query: &str,
-    limit: usize,
-) -> Vec<&'a McpTool> {
+pub fn search_mcp_tools<'a>(visible: &'a [McpTool], query: &str, limit: usize) -> Vec<&'a McpTool> {
     let limit = limit.clamp(SEARCH_MIN_LIMIT, SEARCH_MAX_LIMIT);
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
@@ -436,16 +462,10 @@ pub fn search_mcp_tools<'a>(
     let mut ranked: Vec<(usize, (u8, usize), &'a McpTool)> = visible
         .iter()
         .enumerate()
-        .filter_map(|(index, t)| {
-            mcp_search_rank(t, &needle).map(|rank| (index, rank, t))
-        })
+        .filter_map(|(index, t)| mcp_search_rank(t, &needle).map(|rank| (index, rank, t)))
         .collect();
     ranked.sort_by_key(|(index, rank, _)| (*rank, *index));
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, t)| t)
-        .collect()
+    ranked.into_iter().take(limit).map(|(_, _, t)| t).collect()
 }
 
 /// Resolve a gateway `name` parameter: namespaced ids win over raw names,
@@ -469,12 +489,8 @@ pub fn mcp_tool_detail_json(visible: &[McpTool], name: &str) -> Result<String, S
             name
         )
     })?;
-    serde_json::to_string_pretty(&tool.input_schema).map_err(|e| {
-        format!(
-            "Failed to serialize MCP tool schema for '{}': {}",
-            name, e
-        )
-    })
+    serde_json::to_string_pretty(&tool.input_schema)
+        .map_err(|e| format!("Failed to serialize MCP tool schema for '{}': {}", name, e))
 }
 
 /// The exact MCP result mapping used by both direct calls and `call_tool`.
@@ -613,7 +629,13 @@ pub struct ToolGate {
 impl ToolGate {
     /// No restrictions.
     pub fn open() -> Self {
-        Self { allowed: None, disallowed: std::collections::HashSet::new(), mcp_allowed: true, mcp_servers: None, computer_allowed: false }
+        Self {
+            allowed: None,
+            disallowed: std::collections::HashSet::new(),
+            mcp_allowed: true,
+            mcp_servers: None,
+            computer_allowed: false,
+        }
     }
 
     /// Gate carrying the user's global `disallowedTools`.
@@ -711,6 +733,18 @@ pub struct ToolContext {
     /// Per-session artefacts (currently `TODO.md`) belong here rather than in
     /// the shared workspace — see `ReActConfig::session_dir`.
     pub session_dir: Option<PathBuf>,
+    /// The **owning** session's storage directory — the one `root_session_id`
+    /// names — for a delegated run's private scratch checklist.
+    ///
+    /// A sub-agent keeps `session_dir: None` on purpose (its `sub-*` id is not a
+    /// real session, and pointing it at the parent's directory would let its
+    /// `todowrite` overwrite the orchestrator's own `TODO.md`). This field
+    /// carries the real session's directory down the delegation chain anyway, so
+    /// a scratch list lands in `<session_dir>/subagents/<run_id>/TODO.md` and is
+    /// removed together with the session instead of piling up under
+    /// `<workspace>/.gwork/`. `None` for callers with no session storage (CLI,
+    /// ACP); [`Self::todo_file`] then falls back to the workspace.
+    pub root_session_dir: Option<PathBuf>,
     /// Session ID for frame emission.
     pub session_id: String,
     /// The `tool_call_id` of **this** invocation.
@@ -744,8 +778,7 @@ pub struct ToolContext {
     /// the snapshot is then the whole truth. Only recognised values ("full" /
     /// "default") count as an override — an empty or garbage entry must fall
     /// through to the snapshot, mirroring `server::resolve_access_mode`.
-    pub access_override:
-        Option<Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>>,
+    pub access_override: Option<Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>>,
     /// Cooperative cancellation — set when the user hits Stop.
     pub cancel: CancellationToken,
     /// True when resuming a run after the user approved a HITL gate. Tools that
@@ -908,12 +941,26 @@ impl ToolContext {
     /// Session directory when known — matching the Java kernel's
     /// `TodoTalent.getTodoPath`, which resolves `<sessions_root>/<sessionId>/TODO.md`
     /// — otherwise the legacy workspace path, kept so callers with no session
-    /// storage (CLI, ACP, sub-agents) still get a working checklist.
+    /// storage (CLI, ACP) still get a working checklist.
+    ///
+    /// A delegated run (`subagent_depth > 0`) has no session storage *and* must
+    /// not share the workspace-level file with the other session-less runs:
+    /// `todowrite` replaces the whole file, so parallel sub-agents overwrote
+    /// each other's lists. It gets a per-run scratch list instead — inside the
+    /// owning session's directory (`root_session_dir`), so deleting the session
+    /// removes it — and `team::execute_task` removes it when the run ends.
     ///
     /// Both `todowrite` and `todoread` must go through this one function: when
     /// they disagreed about the location, a list written by the agent was
     /// invisible to `/web/chat/todos` and the task panel stayed permanently empty.
     pub fn todo_file(&self) -> PathBuf {
+        if self.subagent_depth > 0 {
+            return crate::session::subagent_todo_path(
+                self.root_session_dir.as_deref(),
+                &self.workspace,
+                &self.run_id,
+            );
+        }
         crate::session::todo_path(self.session_dir.as_deref(), &self.workspace)
     }
 
@@ -942,7 +989,11 @@ impl ToolContext {
     /// 3. snapshot `true` + no entry → snapshot (the switch was never touched
     ///    since this run started).
     pub fn computer_live(&self) -> bool {
-        let snapshot = self.gate.as_ref().map(|g| g.computer_allowed).unwrap_or(false);
+        let snapshot = self
+            .gate
+            .as_ref()
+            .map(|g| g.computer_allowed)
+            .unwrap_or(false);
         if !snapshot {
             return false;
         }
@@ -974,9 +1025,9 @@ impl ToolContext {
     pub fn project_root(&self) -> Option<PathBuf> {
         self.session_dir
             .as_ref()
-            .and_then(|dir| dir.parent())      // sessions
-            .and_then(|p| p.parent())          // .gwork
-            .and_then(|p| p.parent())          // <root>
+            .and_then(|dir| dir.parent()) // sessions
+            .and_then(|p| p.parent()) // .gwork
+            .and_then(|p| p.parent()) // <root>
             .map(|p| p.to_path_buf())
     }
 
@@ -1000,7 +1051,10 @@ impl ToolContext {
 
     /// Select destination according to kind without allowing a caller-provided
     /// scope to escape the configured isolation policy.
-    pub fn memory_store_for_kind(&self, kind: crate::memory::MemoryKind) -> crate::memory::MemoryStore {
+    pub fn memory_store_for_kind(
+        &self,
+        kind: crate::memory::MemoryKind,
+    ) -> crate::memory::MemoryStore {
         use crate::memory::MemoryKind;
         match kind {
             MemoryKind::UserPreference => crate::memory::MemoryStore::global(),
@@ -1100,7 +1154,9 @@ impl ToolContext {
     pub fn skill_registry(&self) -> crate::skills::SkillRegistry {
         let picked = self.gate.as_ref().and_then(|g| g.mcp_servers.clone());
         match self.project_root() {
-            Some(root) => crate::skills::SkillRegistry::with_workspace(&root).with_connectors(picked),
+            Some(root) => {
+                crate::skills::SkillRegistry::with_workspace(&root).with_connectors(picked)
+            }
             None => crate::skills::SkillRegistry::new().with_connectors(picked),
         }
     }
@@ -1116,7 +1172,9 @@ pub trait Tool: Send + Sync {
     /// JSON Schema for parameters.
     fn parameters_schema(&self) -> serde_json::Value;
     /// Whether this tool is read-only (affects loop-detection fingerprinting).
-    fn readonly(&self) -> bool { false }
+    fn readonly(&self) -> bool {
+        false
+    }
     /// Execute the tool with parsed arguments.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput;
 }
@@ -1137,7 +1195,11 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        Self { tools: HashMap::new(), order: Vec::new(), mcp: None }
+        Self {
+            tools: HashMap::new(),
+            order: Vec::new(),
+            mcp: None,
+        }
     }
 
     /// Attach an MCP manager so MCP-provided tools become callable.
@@ -1181,11 +1243,7 @@ impl ToolRegistry {
             );
             return;
         }
-        let definition = ToolDefinition::new(
-            &name,
-            tool.description(),
-            tool.parameters_schema(),
-        );
+        let definition = ToolDefinition::new(&name, tool.description(), tool.parameters_schema());
         self.order.push(name.clone());
         self.tools.insert(name, ToolSpec { tool, definition });
     }
@@ -1231,7 +1289,9 @@ impl ToolRegistry {
                 {
                     return None;
                 }
-                if self.is_allowed(name, permission) && gate.map(|g| g.allows(name, false)).unwrap_or(true) {
+                if self.is_allowed(name, permission)
+                    && gate.map(|g| g.allows(name, false)).unwrap_or(true)
+                {
                     self.tools.get(name).map(|s| s.definition.clone())
                 } else {
                     None
@@ -1262,9 +1322,10 @@ impl ToolRegistry {
         if permission.tools.is_empty() {
             return true;
         }
-        permission.tools.iter().any(|pattern| {
-            pattern == "**" || pattern == name || Self::glob_match(pattern, name)
-        })
+        permission
+            .tools
+            .iter()
+            .any(|pattern| pattern == "**" || pattern == name || Self::glob_match(pattern, name))
     }
 
     /// Simple glob matching: supports `*` wildcard.
@@ -1349,23 +1410,26 @@ impl ToolRegistry {
             // A gateway name is useless without an MCP manager; say so instead
             // of returning a bare "Unknown tool".
             let Some(mcp) = &self.mcp else {
-                return ToolOutput::err(format!("MCP gateway '{}' is unavailable: no MCP manager is attached", name));
+                return ToolOutput::err(format!(
+                    "MCP gateway '{}' is unavailable: no MCP manager is attached",
+                    name
+                ));
             };
             let all_tools = mcp.all_tools().await;
             let builtin_names: HashSet<String> = self.tools.keys().cloned().collect();
             // The live permission snapshot plus gate reproduces the exact
             // visible set used by `definitions_async`.
-            let visible = visible_mcp_tools(
-                &all_tools,
-                &builtin_names,
-                &ctx.settings.permission,
-                gate,
-            );
+            let visible =
+                visible_mcp_tools(&all_tools, &builtin_names, &ctx.settings.permission, gate);
             return match name {
                 MCP_LIST_TOOL => {
                     let mut out = format!("{} MCP tools are visible:\n", visible.len());
                     for t in &visible {
-                        out.push_str(&format!("- {}: {}\n", t.llm_name(), mcp_short_description(&t.description)));
+                        out.push_str(&format!(
+                            "- {}: {}\n",
+                            t.llm_name(),
+                            mcp_short_description(&t.description)
+                        ));
                     }
                     ToolOutput::ok(out)
                 }
@@ -1375,7 +1439,11 @@ impl ToolRegistry {
                     let hits = search_mcp_tools(&visible, query, limit);
                     let mut out = format!("{} match(es) for {:?}:\n", hits.len(), query);
                     for t in hits {
-                        out.push_str(&format!("- {}: {}\n", t.llm_name(), mcp_short_description(&t.description)));
+                        out.push_str(&format!(
+                            "- {}: {}\n",
+                            t.llm_name(),
+                            mcp_short_description(&t.description)
+                        ));
                     }
                     ToolOutput::ok(out)
                 }
@@ -1389,7 +1457,9 @@ impl ToolRegistry {
                     let target = args["name"].as_str().unwrap_or("");
                     match resolve_mcp_call_target(&visible, &all_tools, target) {
                         Ok(t) => {
-                            let arguments = args.get("arguments").cloned()
+                            let arguments = args
+                                .get("arguments")
+                                .cloned()
                                 .unwrap_or_else(|| serde_json::json!({}));
                             mcp_result_to_output(
                                 mcp.call_tool(&t.server_name, &t.name, arguments).await,
@@ -1425,7 +1495,13 @@ impl ToolRegistry {
                 // that names its hidden `llm_name` anyway must be stopped here.
                 // Use the shared disabled-tool message rather than a gate error
                 // because `execute` had no permission check at this boundary.
-                if ctx.settings.permission.disallowed_tools.iter().any(|d| d == &t.name) {
+                if ctx
+                    .settings
+                    .permission
+                    .disallowed_tools
+                    .iter()
+                    .any(|d| d == &t.name)
+                {
                     return mcp_disabled_output(name);
                 }
                 return mcp_result_to_output(
@@ -1436,9 +1512,7 @@ impl ToolRegistry {
             // The name matches a discovered-but-disabled tool: distinguish "the
             // user turned this off" from "no such tool" so the model stops
             // instead of re-guessing a name that will never be available.
-            let disabled = tools
-                .iter()
-                .any(|t| t.llm_name() == name || t.name == name);
+            let disabled = tools.iter().any(|t| t.llm_name() == name || t.name == name);
             if disabled {
                 return mcp_disabled_output(name);
             }
@@ -1517,7 +1591,18 @@ impl ToolRegistry {
     /// crate; if a caller ever needs the real set, derive it from
     /// `Tool::readonly()` instead of extending this list.
     pub fn readonly_tools() -> &'static [&'static str] {
-        &["read", "grep", "glob", "ls", "todoread", "now", "memory_search", "memory_recall", "recall_history", "codesearch"]
+        &[
+            "read",
+            "grep",
+            "glob",
+            "ls",
+            "todoread",
+            "now",
+            "memory_search",
+            "memory_recall",
+            "recall_history",
+            "codesearch",
+        ]
     }
 }
 
@@ -1536,8 +1621,13 @@ mod tests {
     use super::*;
 
     fn ctx(session_dir: Option<PathBuf>, tool_call_id: &str) -> ToolContext {
-        ToolContext {            access_override: None,
+        ToolContext {
+            access_override: None,
             workspace: PathBuf::from("/kernel/workspace"),
+            // What a top-level run looks like: the owning session's directory is
+            // its own. A delegated run keeps `session_dir: None` and carries
+            // this one down instead.
+            root_session_dir: session_dir.clone(),
             session_dir,
             session_id: "work-test".into(),
             tool_call_id: tool_call_id.into(),
@@ -1579,20 +1669,32 @@ mod tests {
         std::fs::create_dir_all(&project_session).unwrap();
 
         let global_pref = crate::memory::MemoryEntry {
-            key: "preference".into(), title: "pref".into(), content: "global preference".into(),
-            importance: 5, time: crate::memory::now_string(), ttl: 86400,
-            kind: crate::memory::MemoryKind::UserPreference, ttl_known: true, expires_at_epoch_ms: None,
+            key: "preference".into(),
+            title: "pref".into(),
+            content: "global preference".into(),
+            importance: 5,
+            time: crate::memory::now_string(),
+            ttl: 86400,
+            kind: crate::memory::MemoryKind::UserPreference,
+            ttl_known: true,
+            expires_at_epoch_ms: None,
         };
-        crate::memory::MemoryStore::global().store(&global_pref).unwrap();
+        crate::memory::MemoryStore::global()
+            .store(&global_pref)
+            .unwrap();
         let mut global_experience = global_pref.clone();
         global_experience.key = "global-experience".into();
         global_experience.kind = crate::memory::MemoryKind::Experience;
         global_experience.content = "should stay global".into();
-        crate::memory::MemoryStore::global().store(&global_experience).unwrap();
+        crate::memory::MemoryStore::global()
+            .store(&global_experience)
+            .unwrap();
         let mut global_only_preference = global_pref.clone();
         global_only_preference.key = "global-only-preference".into();
         global_only_preference.content = "fallback is visible".into();
-        crate::memory::MemoryStore::global().store(&global_only_preference).unwrap();
+        crate::memory::MemoryStore::global()
+            .store(&global_only_preference)
+            .unwrap();
 
         let mut ctx = ctx(Some(project_session), "scope-test");
         let mut settings = (*ctx.settings).clone();
@@ -1602,24 +1704,55 @@ mod tests {
         project_rule.key = "preference".into();
         project_rule.kind = crate::memory::MemoryKind::ProjectRule;
         project_rule.content = "project override".into();
-        ctx.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule).store(&project_rule).unwrap();
+        ctx.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule)
+            .store(&project_rule)
+            .unwrap();
 
         let visible = ctx.memory_entries();
-        assert_eq!(visible.len(), 2, "project conflict shadows global; global preferences remain visible");
-        assert!(visible.iter().any(|entry| entry.content == "project override"));
-        assert!(visible.iter().any(|entry| entry.key == "global-only-preference"));
-        assert_eq!(ctx.memory_get("preference").unwrap().content, "project override");
+        assert_eq!(
+            visible.len(),
+            2,
+            "project conflict shadows global; global preferences remain visible"
+        );
+        assert!(visible
+            .iter()
+            .any(|entry| entry.content == "project override"));
+        assert!(visible
+            .iter()
+            .any(|entry| entry.key == "global-only-preference"));
+        assert_eq!(
+            ctx.memory_get("preference").unwrap().content,
+            "project override"
+        );
         let global_fallback = ctx.memory_get("global-experience");
-        assert!(global_fallback.is_none(), "global non-preference must not be exposed by isolated lookup");
-        assert_eq!(ctx.memory_get("global-only-preference").unwrap().content, "fallback is visible");
-        assert_eq!(ctx.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule).dir(), crate::memory::MemoryStore::workspace(&project).dir());
+        assert!(
+            global_fallback.is_none(),
+            "global non-preference must not be exposed by isolated lookup"
+        );
+        assert_eq!(
+            ctx.memory_get("global-only-preference").unwrap().content,
+            "fallback is visible"
+        );
+        assert_eq!(
+            ctx.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule)
+                .dir(),
+            crate::memory::MemoryStore::workspace(&project).dir()
+        );
 
         let mut unisolated_settings = (*ctx.settings).clone();
         unisolated_settings.general.memory_isolation = false;
         let mut unisolated = ctx.clone();
         unisolated.settings = std::sync::Arc::new(unisolated_settings);
-        assert_eq!(unisolated.memory_store().dir(), crate::memory::MemoryStore::global().dir());
-        assert_eq!(unisolated.memory_store_for_kind(crate::memory::MemoryKind::ProjectRule).dir(), crate::memory::MemoryStore::global().dir());
+        assert_eq!(
+            unisolated.memory_store().dir(),
+            crate::memory::MemoryStore::global().dir()
+        );
+        assert_eq!(
+            unisolated
+                .memory_store_for_kind(crate::memory::MemoryKind::ProjectRule)
+                .dir(),
+            crate::memory::MemoryStore::global().dir()
+        );
         let global_entries = unisolated.memory_entries();
         assert_eq!(global_entries.len(), 3);
         assert!(global_entries.iter().any(|e| e.key == "global-experience"));
@@ -1664,8 +1797,14 @@ mod tests {
         // picker to full mid-run — the very next invocation must not gate.
         let c = ctx_with_override("default", Some(("work-test", "full")));
         assert_eq!(c.live_access_mode(), "full");
-        assert!(!c.approval_required(), "mid-run switch to full must disarm the gate");
-        assert!(c.space_open(), "the boundary must follow the same live tier");
+        assert!(
+            !c.approval_required(),
+            "mid-run switch to full must disarm the gate"
+        );
+        assert!(
+            c.space_open(),
+            "the boundary must follow the same live tier"
+        );
     }
 
     #[test]
@@ -1681,7 +1820,10 @@ mod tests {
     fn absent_or_garbage_override_falls_through_to_the_snapshot() {
         // No entry for this session → snapshot stands.
         let c = ctx_with_override("default", Some(("other-session", "full")));
-        assert!(c.approval_required(), "another session's tier must not leak");
+        assert!(
+            c.approval_required(),
+            "another session's tier must not leak"
+        );
         // Present but unrecognised → snapshot stands (never silently widen).
         let c = ctx_with_override("default", Some(("work-test", "yolo")));
         assert!(c.approval_required());
@@ -1700,7 +1842,10 @@ mod tests {
         // contained regardless of what the parent's picker says.
         let mut c = ctx_with_override("full", Some(("work-test", "full")));
         c.subagent_depth = 1;
-        assert!(!c.space_open(), "depth containment must survive the live tier");
+        assert!(
+            !c.space_open(),
+            "depth containment must survive the live tier"
+        );
     }
 
     /// TODO.md belongs in the session directory (Java `TodoTalent.getTodoPath`).
@@ -1715,13 +1860,77 @@ mod tests {
         );
     }
 
-    /// CLI / ACP / sub-agents have no session storage and must keep working.
+    /// CLI / ACP have no session storage and must keep working.
     #[test]
     fn todo_file_falls_back_to_the_workspace() {
         let c = ctx(None, "");
         assert_eq!(
             c.todo_file(),
             PathBuf::from("/kernel/workspace/.gwork").join(crate::session::TODO_FILE_NAME)
+        );
+    }
+
+    /// A delegated run must not write the workspace-level file: `todowrite`
+    /// replaces it whole, so two parallel sub-agents (or a sub-agent and a CLI
+    /// run) overwrote each other's checklists. Its scratch list belongs to the
+    /// **owning session's** directory, so deleting the session removes it.
+    #[test]
+    fn todo_file_is_private_to_a_delegated_run() {
+        let session = PathBuf::from("/sessions/root/work-abc");
+        let mut c = ctx(Some(session.clone()), "");
+        c.subagent_depth = 1;
+        c.run_id = "sub-abc123".into();
+        assert_eq!(
+            c.todo_file(),
+            session
+                .join(crate::session::SUBAGENTS_DIR_NAME)
+                .join("sub-abc123")
+                .join(crate::session::TODO_FILE_NAME),
+            "a delegated run's scratch list must live inside the owning session"
+        );
+        // A different delegated run of the same session gets a different file,
+        // and a run id can never walk out of the scratch root.
+        c.run_id = "sub-def456".into();
+        assert_ne!(c.todo_file(), {
+            let mut other = ctx(Some(session.clone()), "");
+            other.subagent_depth = 1;
+            other.run_id = "sub-abc123".into();
+            other.todo_file()
+        });
+        c.run_id = "../../escape".into();
+        let escaped = c.todo_file();
+        assert_eq!(
+            escaped.file_name().unwrap(),
+            crate::session::TODO_FILE_NAME,
+            "the file name must not come from the run id"
+        );
+        assert_eq!(
+            escaped.parent().and_then(|dir| dir.parent()),
+            Some(session.join(crate::session::SUBAGENTS_DIR_NAME).as_path()),
+            "a run id must stay inside the scratch root"
+        );
+        assert!(
+            !escaped
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)),
+            "{escaped:?}"
+        );
+    }
+
+    /// Callers with no session storage (CLI one-shots, ACP) still need a working
+    /// scratch list; they fall back to the workspace. It is the only mode that
+    /// can leave a directory behind outside a session.
+    #[test]
+    fn todo_file_of_a_session_less_delegated_run_falls_back_to_the_workspace() {
+        let mut c = ctx(None, "");
+        c.subagent_depth = 1;
+        c.run_id = "sub-abc123".into();
+        assert_eq!(
+            c.todo_file(),
+            PathBuf::from("/kernel/workspace/.gwork")
+                .join(crate::session::SUBAGENTS_DIR_NAME)
+                .join("sub-abc123")
+                .join(crate::session::TODO_FILE_NAME)
         );
     }
 
@@ -1775,14 +1984,21 @@ mod tests {
     #[test]
     fn disallowed_beats_allowed() {
         let g = ToolGate {
-            allowed: Some(["read".to_string(), "bash".to_string()].into_iter().collect()),
+            allowed: Some(
+                ["read".to_string(), "bash".to_string()]
+                    .into_iter()
+                    .collect(),
+            ),
             disallowed: ["bash".to_string()].into_iter().collect(),
             mcp_allowed: true,
             mcp_servers: None,
             computer_allowed: false,
         };
         assert!(g.allows("read", false));
-        assert!(!g.allows("bash", false), "blacklist must override the whitelist");
+        assert!(
+            !g.allows("bash", false),
+            "blacklist must override the whitelist"
+        );
     }
 
     /// MCP tools are gated by their own flag, not by the name whitelist: this
@@ -1791,7 +2007,10 @@ mod tests {
     #[test]
     fn mcp_tools_follow_their_own_flag() {
         let mut g = gated(&["read"]);
-        assert!(!g.allows("exa_search", true), "mcp_allowed defaults false in `gated`");
+        assert!(
+            !g.allows("exa_search", true),
+            "mcp_allowed defaults false in `gated`"
+        );
         g.mcp_allowed = true;
         assert!(g.allows("exa_search", true));
         // A blacklisted MCP name is still refused.
@@ -1806,12 +2025,18 @@ mod tests {
     #[test]
     fn permission_gate_enforces_the_global_blacklist() {
         let mut p = PermissionSettings::default();
-        assert!(ToolGate::from_permission(&p).allows("bash", false), "default allows all");
+        assert!(
+            ToolGate::from_permission(&p).allows("bash", false),
+            "default allows all"
+        );
         p.disallowed_tools = vec!["bash".to_string()];
         let g = ToolGate::from_permission(&p);
         assert!(!g.allows("bash", false));
         assert!(g.allows("read", false), "only the banned tool is affected");
-        assert!(g.allowed.is_none(), "the glob allowlist stays a definitions concern");
+        assert!(
+            g.allowed.is_none(),
+            "the glob allowlist stays a definitions concern"
+        );
     }
 
     #[test]
@@ -1840,7 +2065,11 @@ mod tests {
         // from the gate — not from the tool failing.
         let out = reg.execute("now", serde_json::json!({}), &c).await;
         assert!(out.is_error, "a gated-out tool must not run");
-        assert!(out.text.contains("not available to this agent"), "{}", out.text);
+        assert!(
+            out.text.contains("not available to this agent"),
+            "{}",
+            out.text
+        );
         assert!(
             out.text.contains("Do not retry"),
             "the message must stop the model retrying: {}",
@@ -1850,7 +2079,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn disabled_memory_calls_are_refused_before_tool_execution() {
-        let scratch = std::env::temp_dir().join(format!("gwork-registry-memory-disabled-{}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!(
+            "gwork-registry-memory-disabled-{}",
+            std::process::id()
+        ));
         let _global = crate::memory::MemoryStore::scoped_test_global(scratch.join("global"));
         let expired = scratch.join("global/shared__expired.md");
         std::fs::create_dir_all(expired.parent().unwrap()).unwrap();
@@ -1860,12 +2092,31 @@ mod tests {
         settings.general.memory_enabled = false;
         c.settings = Arc::new(settings);
         let reg = ToolRegistry::default_registry();
-        for name in ["memory_extract", "memory_search", "memory_recall", "memory_forged"] {
-            let out = reg.execute(name, serde_json::json!({"key":"must-not-write", "query":"*"}), &c).await;
+        for name in [
+            "memory_extract",
+            "memory_search",
+            "memory_recall",
+            "memory_forged",
+        ] {
+            let out = reg
+                .execute(
+                    name,
+                    serde_json::json!({"key":"must-not-write", "query":"*"}),
+                    &c,
+                )
+                .await;
             assert!(out.is_error, "{name} must be refused: {}", out.text);
-            assert!(out.text.contains("memoryEnabled=false") || out.text.contains("Unknown built-in memory tool"), "{}", out.text);
+            assert!(
+                out.text.contains("memoryEnabled=false")
+                    || out.text.contains("Unknown built-in memory tool"),
+                "{}",
+                out.text
+            );
         }
-        assert!(expired.exists(), "disabled invocation must not load/clean expired records");
+        assert!(
+            expired.exists(),
+            "disabled invocation must not load/clean expired records"
+        );
         assert!(!scratch.join("global/shared__must-not-write.md").exists());
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -1889,7 +2140,11 @@ mod tests {
         let c = ctx(None, "call-1");
         assert!(c.gate.is_none());
         let out = reg.execute("now", serde_json::json!({}), &c).await;
-        assert!(!out.is_error, "ungated runs must not be restricted: {}", out.text);
+        assert!(
+            !out.is_error,
+            "ungated runs must not be restricted: {}",
+            out.text
+        );
     }
 
     /// The gate must be checked **before** dispatch, so a gated-out tool never
@@ -1902,7 +2157,11 @@ mod tests {
         c.gate = Some(gated_arc(&["read"]));
         // `read` with no arguments would fail inside the tool; `write` is gated out.
         let out = reg.execute("write", serde_json::json!({}), &c).await;
-        assert!(out.text.contains("not available to this agent"), "{}", out.text);
+        assert!(
+            out.text.contains("not available to this agent"),
+            "{}",
+            out.text
+        );
     }
 
     /// An unknown tool under a gate must still report "Unknown tool" rather than
@@ -1928,8 +2187,16 @@ mod tests {
         let all = reg.definitions(&p, None);
         assert!(all.iter().any(|d| d.function.name == "write"));
 
-        let gated_defs = reg.definitions(&p, Some(&gated(&["read", "grep"])));        let names: Vec<&str> = gated_defs.iter().map(|d| d.function.name.as_str()).collect();
-        assert_eq!(names, vec!["read", "grep"], "only whitelisted tools are offered");
+        let gated_defs = reg.definitions(&p, Some(&gated(&["read", "grep"])));
+        let names: Vec<&str> = gated_defs
+            .iter()
+            .map(|d| d.function.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["read", "grep"],
+            "only whitelisted tools are offered"
+        );
     }
 
     /// Definitions and `execute` must agree. If they diverged, the model would be
@@ -1945,7 +2212,11 @@ mod tests {
             .map(|d| d.function.name.clone())
             .collect();
         for name in &offered {
-            assert!(g.allows(name, false), "{} is offered but would be refused", name);
+            assert!(
+                g.allows(name, false),
+                "{} is offered but would be refused",
+                name
+            );
         }
         assert!(offered.contains(&"now".to_string()));
         assert!(!offered.contains(&"write".to_string()));
@@ -2015,11 +2286,15 @@ mod tests {
         let gate = crate::tools::ToolGate::from_permission(&p);
         let c = ctx(None, "call-1");
         for name in ["skillread"] {
-            assert!(defs.iter().any(|d| d.function.name == name), "{name} not offered");
+            assert!(
+                defs.iter().any(|d| d.function.name == name),
+                "{name} not offered"
+            );
             assert!(gate.allows(name, false), "{name} refused by the gate");
             let out = reg.execute(name, serde_json::json!({}), &c).await;
             assert!(
-                !out.text.contains("not available to this agent") && !out.text.contains("Unknown tool"),
+                !out.text.contains("not available to this agent")
+                    && !out.text.contains("Unknown tool"),
                 "{name} was visible but not executable: {}",
                 out.text
             );
@@ -2064,7 +2339,11 @@ mod tests {
         let schema = long[0].input_schema.clone();
         long[0].description = "甲".repeat(SUMMARY_DESCRIPTION_CHARS + 25) + "\nsecond line";
         let summary = mcp_definitions_for_stage(McpFoldStage::Summary, &long, &perm, None);
-        assert_eq!(summary.len(), DYNAMIC_THRESHOLD, "SUMMARY still offers every tool");
+        assert_eq!(
+            summary.len(),
+            DYNAMIC_THRESHOLD,
+            "SUMMARY still offers every tool"
+        );
         let clipped = &summary[0].function.description;
         assert_eq!(clipped.chars().count(), SUMMARY_DESCRIPTION_CHARS + 1);
         assert!(clipped.ends_with('…'));
@@ -2073,11 +2352,18 @@ mod tests {
             assert_eq!(d.function.parameters, schema, "schema must stay callable");
             assert!(d.function.description.chars().count() <= SUMMARY_DESCRIPTION_CHARS + 1);
         }
-        let gateway_names = [MCP_LIST_TOOL, MCP_SEARCH_TOOL, MCP_DETAIL_TOOL, MCP_CALL_TOOL];
+        let gateway_names = [
+            MCP_LIST_TOOL,
+            MCP_SEARCH_TOOL,
+            MCP_DETAIL_TOOL,
+            MCP_CALL_TOOL,
+        ];
         for stage in [McpFoldStage::Full, McpFoldStage::Summary] {
             let defs = mcp_definitions_for_stage(stage, &long, &perm, None);
             assert!(
-                !defs.iter().any(|d| gateway_names.contains(&d.function.name.as_str())),
+                !defs
+                    .iter()
+                    .any(|d| gateway_names.contains(&d.function.name.as_str())),
                 "FULL/SUMMARY must not pollute small catalogues with gateway tools"
             );
         }
@@ -2090,7 +2376,10 @@ mod tests {
         let list = mcp_definitions_for_stage(McpFoldStage::List, &tools, &perm, None);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].function.name, MCP_LIST_TOOL);
-        assert!(list[0].function.description.contains("mcp__srv__tool_000"), "roster must name real tools");
+        assert!(
+            list[0].function.description.contains("mcp__srv__tool_000"),
+            "roster must name real tools"
+        );
 
         let many = fake_mcp_tools(120);
         let search = mcp_definitions_for_stage(McpFoldStage::Search, &many, &perm, None);
@@ -2099,15 +2388,42 @@ mod tests {
         assert!(names.contains(&MCP_SEARCH_TOOL));
         assert!(names.contains(&MCP_DETAIL_TOOL));
         assert!(names.contains(&MCP_CALL_TOOL));
-        assert!(search[0].function.parameters["required"].as_array().unwrap().contains(&serde_json::json!("query")));
-        assert_eq!(search[0].function.parameters["properties"]["query"]["type"], "string");
-        assert_eq!(search[0].function.parameters["properties"]["limit"]["type"], "integer");
-        assert!(search[1].function.parameters["required"].as_array().unwrap().contains(&serde_json::json!("name")));
-        assert_eq!(search[1].function.parameters["properties"]["name"]["type"], "string");
-        assert!(search[2].function.parameters["required"].as_array().unwrap().contains(&serde_json::json!("name")));
-        assert!(search[2].function.parameters["required"].as_array().unwrap().contains(&serde_json::json!("arguments")));
-        assert_eq!(search[2].function.parameters["properties"]["name"]["type"], "string");
-        assert_eq!(search[2].function.parameters["properties"]["arguments"]["type"], "object");
+        assert!(search[0].function.parameters["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("query")));
+        assert_eq!(
+            search[0].function.parameters["properties"]["query"]["type"],
+            "string"
+        );
+        assert_eq!(
+            search[0].function.parameters["properties"]["limit"]["type"],
+            "integer"
+        );
+        assert!(search[1].function.parameters["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("name")));
+        assert_eq!(
+            search[1].function.parameters["properties"]["name"]["type"],
+            "string"
+        );
+        assert!(search[2].function.parameters["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("name")));
+        assert!(search[2].function.parameters["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("arguments")));
+        assert_eq!(
+            search[2].function.parameters["properties"]["name"]["type"],
+            "string"
+        );
+        assert_eq!(
+            search[2].function.parameters["properties"]["arguments"]["type"],
+            "object"
+        );
         for d in &search {
             assert!(d.function.description.contains("search_tools"));
             assert!(d.function.description.contains("get_tool_detail"));
@@ -2123,7 +2439,11 @@ mod tests {
         p.disallowed_tools = vec!["tool_007".into()];
         let builtins: HashSet<String> = HashSet::new();
         let visible = visible_mcp_tools(&tools, &builtins, &p, None);
-        assert_eq!(visible.len(), SEARCH_THRESHOLD + 18, "both filters must apply before stage selection");
+        assert_eq!(
+            visible.len(),
+            SEARCH_THRESHOLD + 18,
+            "both filters must apply before stage selection"
+        );
         assert!(!visible.iter().any(|t| t.name == "tool_003"));
         assert!(!visible.iter().any(|t| t.name == "tool_007"));
         for stage in [
@@ -2134,8 +2454,14 @@ mod tests {
         ] {
             let defs = mcp_definitions_for_stage(stage, &visible, &p, None);
             let text = serde_json::to_string(&defs).unwrap();
-            assert!(!text.contains("tool_003"), "disabled tool leaked into {stage:?}: {text}");
-            assert!(!text.contains("tool_007"), "banned tool leaked into {stage:?}: {text}");
+            assert!(
+                !text.contains("tool_003"),
+                "disabled tool leaked into {stage:?}: {text}"
+            );
+            assert!(
+                !text.contains("tool_007"),
+                "banned tool leaked into {stage:?}: {text}"
+            );
         }
     }
 
@@ -2156,15 +2482,28 @@ mod tests {
         assert_eq!(mcp_fold_stage(discovered.len()), McpFoldStage::List);
         assert_eq!(mcp_fold_stage(visible.len()), McpFoldStage::Full);
 
-        let gate = ToolGate { allowed: None, disallowed: HashSet::new(), mcp_allowed: false, mcp_servers: None, computer_allowed: false };
-        assert_eq!(visible_mcp_tools(&discovered, &builtins, &perm, Some(&gate)).len(), 0);
+        let gate = ToolGate {
+            allowed: None,
+            disallowed: HashSet::new(),
+            mcp_allowed: false,
+            mcp_servers: None,
+            computer_allowed: false,
+        };
+        assert_eq!(
+            visible_mcp_tools(&discovered, &builtins, &perm, Some(&gate)).len(),
+            0
+        );
         assert_eq!(mcp_fold_stage(0), McpFoldStage::Full);
 
         let mut selective_gate = ToolGate::open();
         selective_gate.disallowed.insert("tool_002".into());
         selective_gate.disallowed.insert("tool_003".into());
         let gated_visible = visible_mcp_tools(&discovered, &builtins, &perm, Some(&selective_gate));
-        assert_eq!(gated_visible.len(), 4, "gate blacklist must be applied before counting");
+        assert_eq!(
+            gated_visible.len(),
+            4,
+            "gate blacklist must be applied before counting"
+        );
         assert_eq!(mcp_fold_stage(gated_visible.len()), McpFoldStage::Full);
 
         let mut perm_with_ban = perm.clone();
@@ -2172,7 +2511,10 @@ mod tests {
         let after_ban = visible_mcp_tools(&discovered, &builtins, &perm_with_ban, None);
         assert_eq!(after_ban.len(), 4);
         assert_eq!(mcp_fold_stage(after_ban.len()), McpFoldStage::Full);
-        assert_eq!(mcp_definitions_for_stage(McpFoldStage::Full, &after_ban, &perm_with_ban, None).len(), 4);
+        assert_eq!(
+            mcp_definitions_for_stage(McpFoldStage::Full, &after_ban, &perm_with_ban, None).len(),
+            4
+        );
     }
 
     #[test]
@@ -2184,13 +2526,29 @@ mod tests {
         assert_eq!(lower.len(), upper.len(), "search must be case-insensitive");
         assert!(lower.iter().any(|t| t.name == tools[0].name));
         let exact = search_mcp_tools(&tools, "tool_007", 10);
-        assert_eq!(exact[0].name, "tool_007", "exact name match must rank first");
-        assert_eq!(mcp_search_limit(Some(&serde_json::json!(0))), SEARCH_MIN_LIMIT);
-        assert_eq!(mcp_search_limit(Some(&serde_json::json!(-7))), SEARCH_MIN_LIMIT);
-        assert_eq!(mcp_search_limit(Some(&serde_json::json!(9999))), SEARCH_MAX_LIMIT);
+        assert_eq!(
+            exact[0].name, "tool_007",
+            "exact name match must rank first"
+        );
+        assert_eq!(
+            mcp_search_limit(Some(&serde_json::json!(0))),
+            SEARCH_MIN_LIMIT
+        );
+        assert_eq!(
+            mcp_search_limit(Some(&serde_json::json!(-7))),
+            SEARCH_MIN_LIMIT
+        );
+        assert_eq!(
+            mcp_search_limit(Some(&serde_json::json!(9999))),
+            SEARCH_MAX_LIMIT
+        );
         assert_eq!(mcp_search_limit(None), SEARCH_DEFAULT_LIMIT);
         let browse = search_mcp_tools(&tools, "", 3);
-        assert_eq!(browse.len(), 3, "empty query is a bounded browse, not an error");
+        assert_eq!(
+            browse.len(),
+            3,
+            "empty query is a bounded browse, not an error"
+        );
         assert_eq!(browse[0].name, tools[0].name);
         assert_eq!(browse[2].name, tools[2].name);
         assert_eq!(search_mcp_tools(&tools, "   ", 0).len(), SEARCH_MIN_LIMIT);
@@ -2203,10 +2561,17 @@ mod tests {
         let schema = mcp_tool_detail_json(&tools, "mcp__srv__tool_002").unwrap();
         assert!(schema.contains("properties"));
         let err = mcp_tool_detail_json(&tools, "not-a-tool").unwrap_err();
-        assert!(err.contains("search_tools"), "error must point back to the workflow: {}", err);
+        assert!(
+            err.contains("search_tools"),
+            "error must point back to the workflow: {}",
+            err
+        );
         assert!(resolve_mcp_tool(&tools, "").is_none());
         // Raw names resolve too, for older session histories.
-        assert_eq!(resolve_mcp_tool(&tools, "tool_001").unwrap().name, "tool_001");
+        assert_eq!(
+            resolve_mcp_tool(&tools, "tool_001").unwrap().name,
+            "tool_001"
+        );
     }
 
     /// The mapping is shared by both direct MCP calls and `call_tool`; a
@@ -2237,10 +2602,7 @@ mod tests {
         assert_eq!(failed.text, "MCP tool 'tool_xyz' failed");
         assert_eq!(failed.image_urls, vec!["data:image/png;base64,fail"]);
 
-        let transport = mcp_result_to_output(
-            Err::<McpCallResult, &str>("socket closed"),
-            "tool",
-        );
+        let transport = mcp_result_to_output(Err::<McpCallResult, &str>("socket closed"), "tool");
         assert!(transport.is_error);
         assert!(transport.text.contains("MCP tool error: socket closed"));
     }
@@ -2251,7 +2613,8 @@ mod tests {
     fn call_tool_target_distinguishes_disabled_from_unknown() {
         let mut all = fake_mcp_tools(3);
         all[1].enabled = false;
-        let visible = visible_mcp_tools(&all, &HashSet::new(), &PermissionSettings::default(), None);
+        let visible =
+            visible_mcp_tools(&all, &HashSet::new(), &PermissionSettings::default(), None);
         let disabled = resolve_mcp_call_target(&visible, &all, "mcp__srv__tool_001").unwrap_err();
         assert!(disabled.is_error);
         assert_eq!(
@@ -2284,11 +2647,14 @@ mod tests {
 
         // No selection axis (CLI/ACP/loop): everything enabled stays visible.
         let open = ToolGate::open();
-        assert_eq!(visible_mcp_tools(&tools, &builtins, &perm, Some(&open)).len(), 3);
+        assert_eq!(
+            visible_mcp_tools(&tools, &builtins, &perm, Some(&open)).len(),
+            3
+        );
 
         // Picked only "srv": the other server's tool disappears.
-        let picked = ToolGate::open()
-            .with_mcp_servers(Some(["srv".to_string()].into_iter().collect()));
+        let picked =
+            ToolGate::open().with_mcp_servers(Some(["srv".to_string()].into_iter().collect()));
         let visible = visible_mcp_tools(&tools, &builtins, &perm, Some(&picked));
         assert_eq!(visible.len(), 2);
         assert!(visible.iter().all(|t| t.server_name == "srv"));
@@ -2296,7 +2662,10 @@ mod tests {
         // Explicit empty selection: NO connector tools (the default state of
         // a fresh conversation). This must not fall back to "all".
         let none = ToolGate::open().with_mcp_servers(Some(HashSet::new()));
-        assert_eq!(visible_mcp_tools(&tools, &builtins, &perm, Some(&none)).len(), 0);
+        assert_eq!(
+            visible_mcp_tools(&tools, &builtins, &perm, Some(&none)).len(),
+            0
+        );
         // ...and the fold stage sees zero, so no gateway is advertised either.
         assert_eq!(mcp_fold_stage(0), McpFoldStage::Full);
         assert!(mcp_definitions_for_stage(McpFoldStage::Full, &[], &perm, Some(&none)).is_empty());
@@ -2314,24 +2683,29 @@ mod tests {
         let exec_at = src.find("pub async fn execute(").expect("execute present");
         let exec_body = &src[exec_at..];
         assert!(
-            exec_body.contains("!gate.allows(&t.name, true) || !gate.allows_server(&t.server_name)"),
+            exec_body
+                .contains("!gate.allows(&t.name, true) || !gate.allows_server(&t.server_name)"),
             "the direct MCP route must refuse tools of unselected servers"
         );
         // The gateway rebuilds `visible` through visible_mcp_tools with the
         // run's gate, so the selection applies there via the visibility axis.
-        let vis_at = src.find("pub fn visible_mcp_tools(").expect("visible_mcp_tools present");
+        let vis_at = src
+            .find("pub fn visible_mcp_tools(")
+            .expect("visible_mcp_tools present");
         let vis_body = &src[vis_at..vis_at + 2500];
         assert!(
             vis_body.contains("g.allows_server(&t.server_name)"),
             "visibility must apply the conversation selection (gateway path relies on it)"
         );
 
-        let g = ToolGate::open()
-            .with_mcp_servers(Some(["srv".to_string()].into_iter().collect()));
+        let g = ToolGate::open().with_mcp_servers(Some(["srv".to_string()].into_iter().collect()));
         assert!(g.allows_server("srv"));
         assert!(!g.allows_server("other"));
         let none = ToolGate::open().with_mcp_servers(Some(HashSet::new()));
-        assert!(!none.allows_server("srv"), "empty selection must deny every server");
+        assert!(
+            !none.allows_server("srv"),
+            "empty selection must deny every server"
+        );
     }
 
     // ── 电脑控制开关（computer_allowed）──────────────────────────────────
@@ -2380,7 +2754,11 @@ mod tests {
         let out = reg.execute("screenshot", serde_json::json!({}), &c).await;
         assert!(out.is_error);
         assert!(out.text.contains("switched off"), "{}", out.text);
-        assert!(out.text.contains("电脑控制"), "must name the toggle: {}", out.text);
+        assert!(
+            out.text.contains("电脑控制"),
+            "must name the toggle: {}",
+            out.text
+        );
         assert!(!out.text.contains("Unknown tool"), "{}", out.text);
         assert!(
             !out.text.contains("not available to this agent"),
@@ -2420,9 +2798,15 @@ mod tests {
         // team::execute_task folds parent.mcp_servers into the definition's
         // gate; an agent definition cannot re-grant unselected connectors.
         let parent_selection = Some(["srv".to_string()].into_iter().collect::<HashSet<String>>());
-        let d = crate::agents::AgentManager::builtin().get("general").unwrap().clone();
+        let d = crate::agents::AgentManager::builtin()
+            .get("general")
+            .unwrap()
+            .clone();
         let gate = d.tool_gate().with_mcp_servers(parent_selection);
         assert!(gate.allows_server("srv"));
-        assert!(!gate.allows_server("other"), "definition must not widen the conversation selection");
+        assert!(
+            !gate.allows_server("other"),
+            "definition must not widen the conversation selection"
+        );
     }
 }

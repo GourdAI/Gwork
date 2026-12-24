@@ -72,12 +72,21 @@ pub fn detail_url(id: &str) -> String {
 }
 
 pub fn list_url(page: i64, size: i64) -> String {
-    format!("{}/servers?page={}&pageSize={}", BASE_URL, page.max(1), size.clamp(1, PAGE_SIZE_MAX))
+    format!(
+        "{}/servers?page={}&pageSize={}",
+        BASE_URL,
+        page.max(1),
+        size.clamp(1, PAGE_SIZE_MAX)
+    )
 }
 
 /// 列表条目 → 魔搭同形状（id 带 `smithery:` 前缀）。
 pub fn to_item(node: &Value) -> Option<Value> {
-    let qn = node.get("qualifiedName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let qn = node
+        .get("qualifiedName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
     let short = qn.rsplit('/').next().unwrap_or(qn);
     let display = node
         .get("displayName")
@@ -102,10 +111,17 @@ pub fn to_item(node: &Value) -> Option<Value> {
 
 /// 托管域名判定：*.run.tools / *.smithery.run 必须 Bearer 鉴权。
 pub fn is_hosted_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else { return false };
-    let Some(host) = parsed.host_str() else { return false };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
     let h = host.to_ascii_lowercase();
-    h == "run.tools" || h.ends_with(".run.tools") || h == "smithery.run" || h.ends_with(".smithery.run")
+    h == "run.tools"
+        || h.ends_with(".run.tools")
+        || h == "smithery.run"
+        || h.ends_with(".smithery.run")
 }
 
 /// 落盘服务名：qualifiedName 尾段合法化（[a-z0-9_-]≤48）。
@@ -137,7 +153,11 @@ pub struct SmitheryMcpMarket<H: SmitheryHttp> {
 
 impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
     pub fn new(http: H) -> Self {
-        Self { http, cache: Mutex::new(IndexCache::default()), built: Notify::new() }
+        Self {
+            http,
+            cache: Mutex::new(IndexCache::default()),
+            built: Notify::new(),
+        }
     }
 
     fn unpack(status: u16, body: Value) -> Result<Value, String> {
@@ -190,7 +210,12 @@ impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
             .map(|(item, _)| item)
             .collect();
         let offset = ((page - 1) * size) as usize;
-        let items: Vec<Value> = matched.iter().skip(offset).take(size as usize).map(|v| (*v).clone()).collect();
+        let items: Vec<Value> = matched
+            .iter()
+            .skip(offset)
+            .take(size as usize)
+            .map(|v| (*v).clone())
+            .collect();
         Ok(json!({
             "total_count": matched.len(),
             "mcp_server_list": items,
@@ -252,7 +277,10 @@ impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
             let (status, raw) = self.http.get_json(&list_url(p, 100)).await?;
             let data = Self::unpack(status, raw)?;
             Ok::<Vec<Value>, String>(
-                data.get("servers").and_then(Value::as_array).cloned().unwrap_or_default(),
+                data.get("servers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
             )
         });
         let fetched = futures_util::future::join_all(pages).await;
@@ -277,7 +305,10 @@ impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
                 break;
             }
         }
-        Ok(Arc::new(SearchIndex { built_at: Instant::now(), rows }))
+        Ok(Arc::new(SearchIndex {
+            built_at: Instant::now(),
+            rows,
+        }))
     }
 
     /// 详情 → 魔搭同形状。connections 里取**第一个 http 家族**接入方式；
@@ -289,7 +320,13 @@ impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
         }
         let (status, raw) = self.http.get_json(&detail_url(qn)).await?;
         let node = Self::unpack(status, raw)?;
-        if node.get("qualifiedName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        if node
+            .get("qualifiedName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
             return Err(format!("连接器不存在: {}", id));
         }
         let mut item = to_item(&node).ok_or_else(|| format!("连接器不存在: {}", id))?;
@@ -310,10 +347,18 @@ impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
             });
         match conn {
             Some(c) => {
-                let url = c.get("deploymentUrl").and_then(Value::as_str).unwrap_or("").to_string();
+                let url = c
+                    .get("deploymentUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let raw_type = c.get("type").and_then(Value::as_str).unwrap_or("");
                 let kind = crate::mcp::standardize(raw_type).unwrap_or_default();
-                let kind = if crate::mcp::is_http_type(&kind) { kind } else { crate::mcp::TYPE_STREAMABLE.to_string() };
+                let kind = if crate::mcp::is_http_type(&kind) {
+                    kind
+                } else {
+                    crate::mcp::TYPE_STREAMABLE.to_string()
+                };
                 let mut cfg = json!({"type": kind, "url": url, "headers": {}});
                 let hosted = is_hosted_url(&url);
                 if hosted {
@@ -347,7 +392,11 @@ impl<H: SmitheryHttp> SmitheryMcpMarket<H> {
 /// description + 工具清单 + 平台参数说明 → 轻量 Markdown（详情弹窗可读）。
 fn build_readme(node: &Value) -> String {
     let mut out = String::new();
-    if let Some(d) = node.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(d) = node
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         out.push_str(d);
         out.push_str("\n\n");
     }
@@ -378,7 +427,11 @@ fn build_readme(node: &Value) -> String {
             a.iter()
                 .filter_map(|c| c.get("configSchema"))
                 .filter_map(|s| s.get("required").and_then(Value::as_array).cloned())
-                .flat_map(|r| r.into_iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
+                .flat_map(|r| {
+                    r.into_iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -421,7 +474,11 @@ mod tests {
             let next = {
                 self.calls.lock().unwrap().push(url.to_string());
                 let mut r = self.responses.lock().unwrap();
-                if r.is_empty() { Err("mock exhausted".to_string()) } else { Ok(r.remove(0)) }
+                if r.is_empty() {
+                    Err("mock exhausted".to_string())
+                } else {
+                    Ok(r.remove(0))
+                }
             };
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
@@ -431,15 +488,33 @@ mod tests {
     }
 
     fn q(search: &str, page: i64, size: i64) -> ServerQuery {
-        ServerQuery { search: search.into(), page, page_size: size, category: String::new(), hosted: false }
+        ServerQuery {
+            search: search.into(),
+            page,
+            page_size: size,
+            category: String::new(),
+            hosted: false,
+        }
     }
 
     #[test]
     fn urls_keep_slash_and_clamp_page_size() {
-        assert_eq!(detail_url("owner/name"), "https://registry.smithery.ai/servers/owner/name");
-        assert_eq!(detail_url("brave"), "https://registry.smithery.ai/servers/brave");
-        assert_eq!(list_url(2, 500), "https://registry.smithery.ai/servers?page=2&pageSize=100");
-        assert_eq!(list_url(0, 0), "https://registry.smithery.ai/servers?page=1&pageSize=1");
+        assert_eq!(
+            detail_url("owner/name"),
+            "https://registry.smithery.ai/servers/owner/name"
+        );
+        assert_eq!(
+            detail_url("brave"),
+            "https://registry.smithery.ai/servers/brave"
+        );
+        assert_eq!(
+            list_url(2, 500),
+            "https://registry.smithery.ai/servers?page=2&pageSize=100"
+        );
+        assert_eq!(
+            list_url(0, 0),
+            "https://registry.smithery.ai/servers?page=1&pageSize=1"
+        );
     }
 
     #[test]
@@ -453,12 +528,15 @@ mod tests {
 
     #[tokio::test]
     async fn browse_maps_pagination_and_shape() {
-        let mock = MockHttp::new(vec![(200, json!({
-            "servers": [{"qualifiedName": "brave", "displayName": "Brave Search", "description": "d",
-                "iconUrl": "https://api.smithery.ai/servers/brave/icon", "useCount": 87579, "verified": true,
-                "namespace": "brave", "deploymentUrl": "https://brave.run.tools"}],
-            "pagination": {"totalCount": 20747, "totalPages": 250}
-        }))]);
+        let mock = MockHttp::new(vec![(
+            200,
+            json!({
+                "servers": [{"qualifiedName": "brave", "displayName": "Brave Search", "description": "d",
+                    "iconUrl": "https://api.smithery.ai/servers/brave/icon", "useCount": 87579, "verified": true,
+                    "namespace": "brave", "deploymentUrl": "https://brave.run.tools"}],
+                "pagination": {"totalCount": 20747, "totalPages": 250}
+            }),
+        )]);
         let m = SmitheryMcpMarket::new(mock);
         let data = m.servers(&q("", 1, 20)).await.unwrap();
         assert_eq!(data["total_count"], json!(20747));
@@ -482,38 +560,58 @@ mod tests {
         assert_eq!(d1["total_count"], json!(1));
         assert_eq!(d1["mcp_server_list"][0]["id"], json!("smithery:brave"));
         let after_first = m.http.calls.lock().unwrap().len();
-        assert!((1..=5).contains(&after_first), "单轮重建至多 5 页: {}", after_first);
+        assert!(
+            (1..=5).contains(&after_first),
+            "单轮重建至多 5 页: {}",
+            after_first
+        );
         let d2 = m.servers(&q("gmail", 1, 20)).await.unwrap();
         assert_eq!(d2["mcp_server_list"][0]["id"], json!("smithery:o/gmail"));
-        assert_eq!(m.http.calls.lock().unwrap().len(), after_first, "TTL 内不得重复抓索引");
+        assert_eq!(
+            m.http.calls.lock().unwrap().len(),
+            after_first,
+            "TTL 内不得重复抓索引"
+        );
     }
 
     #[tokio::test]
     async fn detail_hosted_connection_gets_token_auth_and_no_env_schema() {
-        let mock = MockHttp::new(vec![(200, json!({
-            "qualifiedName": "brave", "displayName": "Brave Search", "description": "d",
-            "connections": [{"type": "http", "deploymentUrl": "https://brave.run.tools",
-                "configSchema": {"type": "object", "required": ["braveApiKey"],
-                    "properties": {"braveApiKey": {"type": "string", "title": "Brave API Key"}}}}],
-            "tools": [{"name": "brave_web_search", "description": "search"}]
-        }))]);
+        let mock = MockHttp::new(vec![(
+            200,
+            json!({
+                "qualifiedName": "brave", "displayName": "Brave Search", "description": "d",
+                "connections": [{"type": "http", "deploymentUrl": "https://brave.run.tools",
+                    "configSchema": {"type": "object", "required": ["braveApiKey"],
+                        "properties": {"braveApiKey": {"type": "string", "title": "Brave API Key"}}}}],
+                "tools": [{"name": "brave_web_search", "description": "search"}]
+            }),
+        )]);
         let m = SmitheryMcpMarket::new(mock);
         let d = m.detail("smithery:brave").await.unwrap();
         let cfg = &d["server_config"][0]["mcpServers"]["brave"];
         assert_eq!(cfg["type"], json!("streamable"));
         assert_eq!(cfg["url"], json!("https://brave.run.tools"));
         assert_eq!(cfg["auth"]["authType"], json!("token"));
-        assert!(d["env_schema"].is_null(), "平台参数不得进 env_schema（无处保存）");
-        assert!(d["readme"].as_str().unwrap().contains("braveApiKey"), "平台参数须在 readme 说明");
+        assert!(
+            d["env_schema"].is_null(),
+            "平台参数不得进 env_schema（无处保存）"
+        );
+        assert!(
+            d["readme"].as_str().unwrap().contains("braveApiKey"),
+            "平台参数须在 readme 说明"
+        );
         assert!(d["readme"].as_str().unwrap().contains("brave_web_search"));
         assert_eq!(d["auth_kind"], json!("token"));
     }
 
     #[tokio::test]
     async fn detail_bundle_only_keeps_empty_server_config() {
-        let mock = MockHttp::new(vec![(200, json!({
-            "qualifiedName": "o/local", "connections": [{"type": "stdio", "bundleUrl": "https://x/b.mcpb"}]
-        }))]);
+        let mock = MockHttp::new(vec![(
+            200,
+            json!({
+                "qualifiedName": "o/local", "connections": [{"type": "stdio", "bundleUrl": "https://x/b.mcpb"}]
+            }),
+        )]);
         let m = SmitheryMcpMarket::new(mock);
         let d = m.detail("o/local").await.unwrap();
         assert_eq!(d["server_config"], json!([]), "bundle 不支持，绝不猜配置");
@@ -545,9 +643,17 @@ mod tests {
         let query = q("brave", 1, 20);
         let (a, b) = tokio::join!(m.servers(&query), m.servers(&query));
         assert!(a.is_ok(), "并发搜索 A 失败: {:?}", a.err());
-        assert!(b.is_ok(), "并发搜索 B 失败（重复重建撞 mock exhausted = 单飞失效）: {:?}", b.err());
+        assert!(
+            b.is_ok(),
+            "并发搜索 B 失败（重复重建撞 mock exhausted = 单飞失效）: {:?}",
+            b.err()
+        );
         let calls = m.http.calls.lock().unwrap().len();
-        assert!((1..=5).contains(&calls), "并发重建必须合并为单轮抓取（≤5 页）: {}", calls);
+        assert!(
+            (1..=5).contains(&calls),
+            "并发重建必须合并为单轮抓取（≤5 页）: {}",
+            calls
+        );
     }
 
     #[tokio::test]
@@ -561,9 +667,17 @@ mod tests {
         // 一次失败重建 = 至多 5 个并行页请求（境外源单轮上限）；
         // 退避窗口内的第二次搜索必须直接报错、一个请求都不再发。
         let after_first = m.http.calls.lock().unwrap().len();
-        assert!((1..=5).contains(&after_first), "首轮抓取应至多 5 页: {}", after_first);
+        assert!(
+            (1..=5).contains(&after_first),
+            "首轮抓取应至多 5 页: {}",
+            after_first
+        );
         assert!(m.servers(&q("y", 1, 20)).await.is_err());
-        assert_eq!(m.http.calls.lock().unwrap().len(), after_first, "退避窗口内不得重复抓上游");
+        assert_eq!(
+            m.http.calls.lock().unwrap().len(),
+            after_first,
+            "退避窗口内不得重复抓上游"
+        );
     }
 
     #[tokio::test]
@@ -590,6 +704,9 @@ mod tests {
             }));
         }
         assert!(m.servers(&q("brave", 1, 20)).await.is_ok());
-        assert!(m.http.calls.lock().unwrap().len() > after_first, "过期索引必须触发重建");
+        assert!(
+            m.http.calls.lock().unwrap().len() > after_first,
+            "过期索引必须触发重建"
+        );
     }
 }

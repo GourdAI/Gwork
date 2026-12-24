@@ -887,6 +887,8 @@
       "please_input_name": "Bitte geben Sie den Aufgabenname ein",
       "please_input_prompt": "Bitte geben Sie die Aufgabenanweisung ein",
       "please_fill_time": "Bitte geben Sie die Ausführungszeit an",
+      "interval_not_exact": "Dieses Intervall lässt sich in cron nicht exakt ausdrücken: 1/2/3/4/5/6/10/12/15/20/30 Minuten oder 1/2/3/4/6/8/12/24 Stunden",
+      "cron_utc_hint": "Eigene Ausdrücke werden in UTC interpretiert (wie mobil); die Reiter Täglich/Intervall oben rechnen automatisch von Ihrer Ortszeit um",
       "updated": "Aktualisiert",
       "update_failed": "Aktualisierung fehlgeschlagen",
       "created": "Erstellt",

@@ -84,23 +84,27 @@ var gworkPathWhitelist = []string{
 	"/web/chat/filer/read",
 	"/web/settings/skills/installed",
 	"/web/settings/mcp/servers",
-	// ── 定时任务（Loop）────────────────────────────────────────────────────
+	// ── 定时任务（Scheduled）────────────────────────────────────────────────────
 	// 任务本身是全局的，sessionId 仅作内核合法性校验。设备侧（device_link.rs 的
 	// ALLOWED_PATHS）另有一道同名单闸门，两端必须同步增删。
-	// 2026-12-13：移动端「新建定时任务」上线，放行 loop/add。
-	// 2026-12-20：移动端定时任务卡片菜单补齐「编辑 / 启用·停用」，编辑走 loop/update。
+	// 2026-12-13：移动端「新建定时任务」上线，放行 scheduled/add。
+	// 2026-12-20：移动端定时任务卡片菜单补齐「编辑 / 启用·停用」，编辑走 scheduled/update。
 	// 与设备侧 ALLOWED_PATHS 同步增删（两端名单必须一致，否则 403 在任一端都拦）。
-	"/web/chat/loop/list",
-	"/web/chat/loop/add",
-	"/web/chat/loop/update",
-	"/web/chat/loop/toggle",
-	"/web/chat/loop/remove",
-	"/web/chat/loop/trigger",
+	//
+	// 【2026-12 改名契约】内核路由已从 /web/chat/loop/* 改成 /web/chat/scheduled/*。
+	// 这份白名单曾漏改：内核已无 loop 路由、这里又仍只放行 loop → 网页端定时任务
+	// 每一个请求都先被这里 403 拦掉，整块功能在网页端不可用。改路由名时必须同步这里。
+	"/web/chat/scheduled/list",
+	"/web/chat/scheduled/add",
+	"/web/chat/scheduled/update",
+	"/web/chat/scheduled/toggle",
+	"/web/chat/scheduled/remove",
+	"/web/chat/scheduled/trigger",
 	// 2026-12-17：移动端定时任务页的「运行记录」（历史索引 + 本次执行详情）。
 	// 与设备侧 ALLOWED_PATHS 同步增删：均为只读 JSON，taskId 由内核校验存在性、
 	// runId 经净化，无写操作、无任意路径读取。
-	"/web/chat/loop/history",
-	"/web/chat/loop/run",
+	"/web/chat/scheduled/history",
+	"/web/chat/scheduled/run",
 	// ── 技能市场（发现页 → 技能页）──────────────────────────────────────────
 	// 市场类 GET 都是只读代理（内核代抓上游，移动端不直连外网市场）；
 	// 安装/卸载/启停语义与桌面端「技能管理」一致（装到全局 ~/.gwork/skills）。

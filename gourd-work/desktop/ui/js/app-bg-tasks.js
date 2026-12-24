@@ -94,7 +94,7 @@
         if (!id) return null;
         var st = sessions[id];
         if (!st) {
-            st = { tasks: [], sess: sess };
+            st = { tasks: [], sessionId: String(id) };
             sessions[id] = st;
         }
         return st;
@@ -323,11 +323,11 @@
         if (tk.status !== 'running' || tk.killing) return;
         var btn = row.querySelector('.bg-task-kill');
         if (btn) btn.disabled = true;
-        var ownerSess = null;
+        var ownerSessionId = '';
         for (var id in sessions) {
-            if (sessions[id].tasks.indexOf(tk) >= 0) { ownerSess = sessions[id].sess; break; }
+            if (sessions[id].tasks.indexOf(tk) >= 0) { ownerSessionId = sessions[id].sessionId; break; }
         }
-        var payload = { sessionId: (ownerSess && ownerSess.sessionId) || '', taskKey: tk.killKey || tk.key };
+        var payload = { sessionId: ownerSessionId, taskKey: tk.killKey || tk.key };
         if (typeof $ !== 'function' || !$.post) { toast('chat.bg_task_kill_failed'); if (btn) btn.disabled = false; return; }
         tk.killing = true;
         render();
@@ -369,6 +369,40 @@
         tk.status = failedIfRunning ? 'failed' : 'done';
         tk.failed = !!failedIfRunning;
         tk.endedAt = Date.now();
+    }
+
+    /* DOM 淘汰不是会话删除：保留 running 任务的业务状态/killKey，仅丢弃行 DOM；终态数据一并释放。 */
+    function evictSessionDom(sessionId) {
+        if (!sessionId) return;
+        var st = sessions[sessionId];
+        if (!st) return;
+        var keep = [];
+        for (var i = 0; i < st.tasks.length; i++) {
+            var tk = st.tasks[i];
+            if (tk.el && tk.el.parentNode) tk.el.parentNode.removeChild(tk.el);
+            tk.el = null;
+            if (tk.status === 'running') keep.push(tk);
+        }
+        st.tasks = keep;
+        render();
+        ensureTick();
+    }
+
+    /* 真正删除会话时调用：不按数量裁剪、不碰其它会话，也不改变 clearFinished 的手动语义。 */
+    function removeSession(sessionId) {
+        if (!sessionId) return;
+        var st = sessions[sessionId];
+        if (!st) { ensureTick(); return; }
+        for (var i = 0; i < st.tasks.length; i++) {
+            var tk = st.tasks[i];
+            if (tk.el && tk.el.parentNode) tk.el.parentNode.removeChild(tk.el);
+            tk.el = null;
+        }
+        st.tasks.length = 0;
+        st.sess = null;
+        delete sessions[sessionId];
+        render();
+        ensureTick();
     }
 
     /* ===== 1s 走表（全局单表：任一会话有 running 行就走）===== */
@@ -414,6 +448,8 @@
         /* 右栏打开 / 活动会话切换时调用（app-task-monitor.openMonitor、app-base.setActiveSession） */
         refresh: render,
         clearFinished: clearFinished,
+        evictSessionDom: evictSessionDom,
+        removeSession: removeSession,
         _sessions: sessions
     };
 })();

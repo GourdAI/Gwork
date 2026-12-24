@@ -671,8 +671,16 @@ await scenario('S1 长会话首屏只拉一页立即上屏，更早轮由用户�
     const autoCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && r.query.includes('beforeSeq')).length;
     assert.equal(autoCalls, 0, '更早轮绝不能后台自动翻页（用户驱动分页）');
     assert.equal(rt.api.earlierHasMore(sid), true, 'hasMore 必须驱动顶部「加载更早」入口');
-    // 用户触发：每次一页 8 轮。45−1=44 轮 → 6 页（8×5+4）
-    for (let page = 0; page < 6; page++) {
+    // 【2026-12-23 用户报障「下拉加载一次就把全部消息会话都带回来了」】一次下拉只能
+    // 带回【一轮用户消息对话】：第一页单独断言只多一轮（旧值 8 轮/页 = 一次抽 8 轮，
+    // 叠上补页配额就是 33 轮——几十轮的会话一打开就被抽干）。
+    rt.api.loadEarlier(sid);
+    await rt.clock.tick(400); // 单页 300ms RTT + 余量
+    assert.deepEqual(userTexts(rt.conv), ['Q44', 'Q45'],
+        '一次下拉必须只带回一轮用户消息对话（不得一页抽回一整段会话）');
+    assert.equal(rt.api.earlierIsLoading(sid), false, '页间不得残留在途标记');
+    // 继续逐页翻尽：45−1=44 轮 → 共 44 页（1 轮/页）
+    for (let page = 0; page < 60 && rt.api.earlierHasMore(sid); page++) {
         assert.equal(rt.api.earlierIsLoading(sid), false, '页间不得残留在途标记');
         rt.api.loadEarlier(sid);
         await rt.clock.tick(400); // 单页 300ms RTT + 余量
@@ -903,11 +911,12 @@ await scenario('S6a 双击打开同一会话：历史加载单飞不重复重建
     // 注意必须与看门狗探针（同样 rounds=1 但带 meta=1）区分开，否则会把探针误计成首页。
     const firstPageCalls = rt.dev.requests.filter((r) => r.path === '/web/chat/replay' && !r.query.includes('beforeSeq') && !r.query.includes('meta=1') && !r.query.includes('afterSeq') && /rounds=1($|&)/.test(r.query)).length;
     assert.equal(firstPageCalls, 1, 'rebuildHistory 必须单飞（两次 setActive 只拉一次首页）');
-    // 按需分页（2026-12-12）：25−1=24 轮 → 3 页（8+8+8），逐页触发
-    for (let p = 0; p < 3; p++) {
+    // 按需分页（2026-12-23：一页 1 轮）：25−1=24 轮 → 24 页，逐页触发
+    for (let p = 0; p < 40 && rt.api.earlierHasMore(sid); p++) {
         rt.api.loadEarlier(sid);
         await rt.clock.tick(400);
     }
+    assert.equal(rt.api.earlierHasMore(sid), false, '25 轮会话必须在 24 页内翻尽');
     assert.deepEqual(userTexts(rt.conv), Array.from({ length: 25 }, (_, i) => 'Q' + (i + 1)), '消息不得重复/错序');
 });
 
@@ -944,11 +953,12 @@ await scenario('S7 更早轮带图前插：meta 请求必须打真实会话 id�
     q2.imagePaths = ['attachments/pic.png'];
     rt.api.setActive(sid);
     await rt.clock.tick(50 * 10 + 500);
-    // 带图轮 Q2 在更早页：按需分页（2026-12-12），14−4=10 轮 → 2 页（8+2）
-    rt.api.loadEarlier(sid);
-    await rt.clock.tick(50 * 10 + 500);
-    rt.api.loadEarlier(sid);
-    await rt.clock.tick(50 * 10 + 500);
+    // 带图轮 Q2 在更早页：按需分页（2026-12-23：一页 1 轮），逐页翻到 Q2 上屏为止
+    for (let p = 0; p < 20 && rt.api.earlierHasMore(sid); p++) {
+        if (rt.conv.messages.some((m) => m.role === 'user' && m.imageUrls.length > 0)) break;
+        rt.api.loadEarlier(sid);
+        await rt.clock.tick(50 * 10 + 500);
+    }
     const userRow = rt.conv.messages.find((m) => m.role === 'user' && m.imageUrls.length > 0);
     assert.ok(userRow != null, '更早轮的图片必须升级成 dataUrl 可见');
     assert.ok(rt.dev.metaRequests.length > 0, '应发起 meta 请求');

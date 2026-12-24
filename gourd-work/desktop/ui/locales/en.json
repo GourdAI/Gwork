@@ -887,6 +887,8 @@
       "please_input_name": "Please enter a task name",
       "please_input_prompt": "Please enter task instructions",
       "please_fill_time": "Please set execution time",
+      "interval_not_exact": "This interval cannot be expressed exactly in cron: use 1/2/3/4/5/6/10/12/15/20/30 minutes, or 1/2/3/4/6/8/12/24 hours",
+      "cron_utc_hint": "Custom expressions are interpreted in UTC (same as mobile); the Daily / Interval tabs above convert from your local time automatically",
       "updated": "Updated",
       "update_failed": "Update failed",
       "created": "Created",

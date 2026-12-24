@@ -1,8 +1,8 @@
 <template>
 	<!-- 定时任务「运行记录」弹层（2026-12-17 移动端适配内核新形态）。
 		 数据源两个内核端点：
-		   GET /web/chat/loop/history?sessionId&taskId → 历次执行的轻量索引（新的在前）+ running
-		   GET /web/chat/loop/run?sessionId&taskId&runId → 那一次执行的完整产物
+		   GET /web/chat/scheduled/history?sessionId&taskId → 历次执行的轻量索引（新的在前）+ running
+		   GET /web/chat/scheduled/run?sessionId&taskId&runId → 那一次执行的完整产物
 		 列表只搬索引（状态徽标 / 摘要 / 耗时），点开某一次才取详情（指令 / 答复全文 / 工具步骤）。
 		 与桌面端右栏「运行记录」同一口径：一次执行 = 一条记录，不再把同一任务的历次执行
 		 全挤进运行时**会话**里（那正是用户报障「所有会话展示在一个会话内容区」的成因）。
@@ -14,46 +14,46 @@
 			 vapor 下 template 分支才会对 detail 做非空收窄，block 里写 detail.xxx 会被判「可能为空」 -->
 
 		<block v-if="detailRunId.length > 0">
-			<text v-if="detailLoading" class="app-loop-runs__empty">{{ t('scheduled.runs.loading') }}</text>
-			<view v-else-if="detailError.length > 0" class="app-loop-runs__retry">
-				<text class="app-loop-runs__empty">{{ detailError }}</text>
-				<view class="app-loop-runs__retry-btn" @click="reloadDetail">
-					<text class="app-loop-runs__retry-tx">{{ t('discover.retry') }}</text>
+			<text v-if="detailLoading" class="app-scheduled-runs__empty">{{ t('scheduled.runs.loading') }}</text>
+			<view v-else-if="detailError.length > 0" class="app-scheduled-runs__retry">
+				<text class="app-scheduled-runs__empty">{{ detailError }}</text>
+				<view class="app-scheduled-runs__retry-btn" @click="reloadDetail">
+					<text class="app-scheduled-runs__retry-tx">{{ t('discover.retry') }}</text>
 				</view>
 			</view>
 			<template v-else-if="detail != null">
-				<view class="app-loop-runs__dmeta">
-					<text class="app-loop-runs__badge" :class="badgeClass(detail.status)">{{ statusLabel(detail.status) }}</text>
-					<text class="app-loop-runs__dmeta-tx">{{ runTime(detail.time) }}</text>
-					<text v-if="detail.durationMs > 0" class="app-loop-runs__dmeta-tx">{{ durationText(detail.durationMs) }}</text>
-					<text v-if="detail.modelName.length > 0" class="app-loop-runs__dmeta-tx">{{ detail.modelName }}</text>
-					<text v-if="detail.goalAchieved" class="app-loop-runs__dmeta-tx">{{ t('scheduled.runs.goalAchieved') }}</text>
+				<view class="app-scheduled-runs__dmeta">
+					<text class="app-scheduled-runs__badge" :class="badgeClass(detail.status)">{{ statusLabel(detail.status) }}</text>
+					<text class="app-scheduled-runs__dmeta-tx">{{ runTime(detail.time) }}</text>
+					<text v-if="detail.durationMs > 0" class="app-scheduled-runs__dmeta-tx">{{ durationText(detail.durationMs) }}</text>
+					<text v-if="detail.modelName.length > 0" class="app-scheduled-runs__dmeta-tx">{{ detail.modelName }}</text>
+					<text v-if="detail.goalAchieved" class="app-scheduled-runs__dmeta-tx">{{ t('scheduled.runs.goalAchieved') }}</text>
 				</view>
 
 				<block v-if="detail.prompt.length > 0">
-					<text class="app-loop-runs__section">{{ t('scheduled.runs.prompt') }}</text>
-					<view class="app-loop-runs__prompt">
-						<text class="app-loop-runs__prompt-tx">{{ detail.prompt }}</text>
+					<text class="app-scheduled-runs__section">{{ t('scheduled.runs.prompt') }}</text>
+					<view class="app-scheduled-runs__prompt">
+						<text class="app-scheduled-runs__prompt-tx">{{ detail.prompt }}</text>
 					</view>
 				</block>
 
-				<text class="app-loop-runs__section">{{ t('scheduled.runs.result') }}</text>
-				<view class="app-loop-runs__md">
+				<text class="app-scheduled-runs__section">{{ t('scheduled.runs.result') }}</text>
+				<view class="app-scheduled-runs__md">
 					<app-md-text v-if="answerText.length > 0" :text="answerText" :complete="true"></app-md-text>
 					<!-- 中断 / 出错：没有答复正文，把内核给的错误原因顶上来（没有就写「未产出结果」） -->
-					<text v-else class="app-loop-runs__empty">{{ detail.error.length > 0 ? detail.error : t('scheduled.runs.noResult') }}</text>
+					<text v-else class="app-scheduled-runs__empty">{{ detail.error.length > 0 ? detail.error : t('scheduled.runs.noResult') }}</text>
 				</view>
 
 				<!-- 工具步骤只在新格式记录上有（runs/<runId>.json）；老格式的索引条目
 					 根本没落过它，写「没有工具调用」是不实陈述，整段藏掉 -->
 				<block v-if="detail.runId.length > 0">
-					<text class="app-loop-runs__section">{{ stepsTitle(detail.steps.length) }}</text>
-					<text v-if="detail.steps.length === 0" class="app-loop-runs__empty">{{ t('scheduled.runs.stepsEmpty') }}</text>
-					<view v-for="(st, si) in detail.steps" :key="'st-' + si" class="app-loop-runs__step"
-						:class="st.ok ? '' : 'app-loop-runs__step--failed'">
-						<view class="app-loop-runs__step-dot" :class="st.ok ? '' : 'app-loop-runs__step-dot--failed'"></view>
-						<text class="app-loop-runs__step-name">{{ st.tool }}</text>
-						<text class="app-loop-runs__step-sum">{{ st.summary }}</text>
+					<text class="app-scheduled-runs__section">{{ stepsTitle(detail.steps.length) }}</text>
+					<text v-if="detail.steps.length === 0" class="app-scheduled-runs__empty">{{ t('scheduled.runs.stepsEmpty') }}</text>
+					<view v-for="(st, si) in detail.steps" :key="'st-' + si" class="app-scheduled-runs__step"
+						:class="st.ok ? '' : 'app-scheduled-runs__step--failed'">
+						<view class="app-scheduled-runs__step-dot" :class="st.ok ? '' : 'app-scheduled-runs__step-dot--failed'"></view>
+						<text class="app-scheduled-runs__step-name">{{ st.tool }}</text>
+						<text class="app-scheduled-runs__step-sum">{{ st.summary }}</text>
 					</view>
 				</block>
 			</template>
@@ -61,35 +61,35 @@
 
 		<!-- ───────────── 列表态 ───────────── -->
 		<block v-else>
-			<text v-if="phase === 'loading' && runs.length === 0" class="app-loop-runs__empty">{{ t('scheduled.runs.loading') }}</text>
-			<view v-else-if="phase === 'error'" class="app-loop-runs__retry">
-				<text class="app-loop-runs__empty">{{ errorMsg.length > 0 ? errorMsg : t('scheduled.runs.loadFailed') }}</text>
-				<view class="app-loop-runs__retry-btn" @click="reloadList">
-					<text class="app-loop-runs__retry-tx">{{ t('discover.retry') }}</text>
+			<text v-if="phase === 'loading' && runs.length === 0" class="app-scheduled-runs__empty">{{ t('scheduled.runs.loading') }}</text>
+			<view v-else-if="phase === 'error'" class="app-scheduled-runs__retry">
+				<text class="app-scheduled-runs__empty">{{ errorMsg.length > 0 ? errorMsg : t('scheduled.runs.loadFailed') }}</text>
+				<view class="app-scheduled-runs__retry-btn" @click="reloadList">
+					<text class="app-scheduled-runs__retry-tx">{{ t('discover.retry') }}</text>
 				</view>
 			</view>
 			<block v-else>
 				<!-- 运行中占位卡：从「手动触发」到「内核落索引」中间有几秒，没有这张卡弹层看着像没反应 -->
-				<view v-if="running" class="app-loop-runs__item app-loop-runs__item--running">
-					<view class="app-loop-runs__head">
-						<text class="app-loop-runs__time">{{ t('scheduled.runs.justNow') }}</text>
-						<text class="app-loop-runs__badge app-loop-runs__badge--running">{{ t('scheduled.runs.statusRunning') }}</text>
+				<view v-if="running" class="app-scheduled-runs__item app-scheduled-runs__item--running">
+					<view class="app-scheduled-runs__head">
+						<text class="app-scheduled-runs__time">{{ t('scheduled.runs.justNow') }}</text>
+						<text class="app-scheduled-runs__badge app-scheduled-runs__badge--running">{{ t('scheduled.runs.statusRunning') }}</text>
 					</view>
-					<text class="app-loop-runs__summary">{{ t('scheduled.runs.runningHint') }}</text>
+					<text class="app-scheduled-runs__summary">{{ t('scheduled.runs.runningHint') }}</text>
 				</view>
-				<text v-if="runs.length === 0 && !running" class="app-loop-runs__empty">{{ t('scheduled.runs.empty') }}</text>
+				<text v-if="runs.length === 0 && !running" class="app-scheduled-runs__empty">{{ t('scheduled.runs.empty') }}</text>
 				<!-- key 必须带下标：老格式记录（本版本之前的 history 条目）没有 runId，
 					 只用 runId 做 key 会让多条老记录共用同一个 key，v-for 复用错行 -->
-				<view v-for="(row, ri) in runs" :key="'run-' + row.runId + '-' + ri" class="app-loop-runs__item"
+				<view v-for="(row, ri) in runs" :key="'run-' + row.runId + '-' + ri" class="app-scheduled-runs__item"
 					@click="openDetail(row)">
-					<view class="app-loop-runs__head">
-						<text class="app-loop-runs__time">{{ runTime(row.time) }}</text>
-						<text v-if="row.iteration > 0" class="app-loop-runs__iter">{{ iterationText(row.iteration) }}</text>
-						<text class="app-loop-runs__badge" :class="badgeClass(row.status)">{{ statusLabel(row.status) }}</text>
+					<view class="app-scheduled-runs__head">
+						<text class="app-scheduled-runs__time">{{ runTime(row.time) }}</text>
+						<text v-if="row.iteration > 0" class="app-scheduled-runs__iter">{{ iterationText(row.iteration) }}</text>
+						<text class="app-scheduled-runs__badge" :class="badgeClass(row.status)">{{ statusLabel(row.status) }}</text>
 					</view>
-					<text class="app-loop-runs__summary" max-lines="3">{{ summaryOf(row) }}</text>
-					<view v-if="row.durationMs > 0" class="app-loop-runs__foot">
-						<text class="app-loop-runs__dur">{{ durationText(row.durationMs) }}</text>
+					<text class="app-scheduled-runs__summary" max-lines="3">{{ summaryOf(row) }}</text>
+					<view v-if="row.durationMs > 0" class="app-scheduled-runs__foot">
+						<text class="app-scheduled-runs__dur">{{ durationText(row.durationMs) }}</text>
 						<rice-icon name="right" size="12px" color="var(--color-text-tertiary)"></rice-icon>
 					</view>
 				</view>
@@ -104,12 +104,12 @@
 	import { i18n } from '@/locale/i18n.ts'
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
 	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
-	import { fetchLoopHistory, fetchLoopRun, isLoopTaskGone, isLoopRunGone } from '@/utils/gwork-discover.ts'
-	import type { LoopRunDetail, LoopRunRow, LoopRunStep } from '@/utils/gwork-discover.ts'
+	import { fetchScheduledHistory, fetchScheduledRun, isScheduledTaskGone, isScheduledRunGone } from '@/utils/gwork-discover.ts'
+	import type { ScheduledRunDetail, ScheduledRunRow, ScheduledRunStep } from '@/utils/gwork-discover.ts'
 	import { errorToMessage, formatMsgTime } from '@/utils/tools.ts'
 
 	defineOptions({
-		name: 'app-loop-runs-sheet',
+		name: 'app-scheduled-runs-sheet',
 		styleIsolation: 'app-and-page'
 	})
 
@@ -132,14 +132,14 @@
 	/** loading | ready | error（error 时给可重试的明确失败，绝不伪装成空态） */
 	const phase: Ref<string> = ref<string>('loading')
 	const errorMsg: Ref<string> = ref<string>('')
-	const runs: Ref<LoopRunRow[]> = ref<LoopRunRow[]>([])
-	/** 任务当前是否在跑（内核 /loop/history 的 running）：置位时插「运行中」占位卡并轮询 */
+	const runs: Ref<ScheduledRunRow[]> = ref<ScheduledRunRow[]>([])
+	/** 任务当前是否在跑（内核 /scheduled/history 的 running）：置位时插「运行中」占位卡并轮询 */
 	const running: Ref<boolean> = ref<boolean>(false)
 
 	/* ---------------- 详情态 ---------------- */
 	/** 空串 = 列表态。用它而不是 detail 判态：详情在途（loading 中）也必须切走列表 */
 	const detailRunId: Ref<string> = ref<string>('')
-	const detail: Ref<LoopRunDetail | null> = ref<LoopRunDetail | null>(null)
+	const detail: Ref<ScheduledRunDetail | null> = ref<ScheduledRunDetail | null>(null)
 	const detailLoading: Ref<boolean> = ref<boolean>(false)
 	const detailError: Ref<string> = ref<string>('')
 
@@ -173,7 +173,7 @@
 		if (runs.value.length === 0) phase.value = 'loading'
 		errorMsg.value = ''
 		try {
-			const h = await fetchLoopHistory(props.taskId)
+			const h = await fetchScheduledHistory(props.taskId)
 			if (seq !== listSeq) return
 			runs.value = h.runs
 			running.value = h.running
@@ -186,7 +186,7 @@
 			// 任务已不存在（内核在「目标达成 / 跑满轮次」时自动移除，连运行记录一起删）：
 			// 这不是加载失败 —— 给一张永远重试不出来的错误页是误导，直接收起弹层，
 			// 由宿主按服务端重拉任务清单（那张卡此时也已经不在了）。桌面端右栏同口径。
-			if (isLoopTaskGone(err)) {
+			if (isScheduledTaskGone(err)) {
 				emit('close')
 				return
 			}
@@ -213,7 +213,7 @@
 		detailLoading.value = true
 		detailError.value = ''
 		try {
-			const d = await fetchLoopRun(props.taskId, runId)
+			const d = await fetchScheduledRun(props.taskId, runId)
 			if (seq !== detailSeq) return
 			detail.value = d
 		} catch (err) {
@@ -222,12 +222,12 @@
 			// 这两种 404 重试永远不会成功，各自有不同收尾（不能给死循环的重试页）：
 			//  · 任务已被内核移除（目标达成 / 跑满轮次）→ 整层收起，宿主重拉任务清单；
 			//  · 这一次执行已被挤出索引（详情文件被 prune 删掉）→ 退回列表重拉。
-			if (isLoopTaskGone(err)) {
+			if (isScheduledTaskGone(err)) {
 				detailLoading.value = false
 				emit('close')
 				return
 			}
-			if (isLoopRunGone(err)) {
+			if (isScheduledRunGone(err)) {
 				detailLoading.value = false
 				closeDetail()
 				return
@@ -240,10 +240,10 @@
 
 	/** 老格式索引条目（本版本之前落的记录没有 runId，也没有 runs/<runId>.json）：
 	 *  它的整段答复就在索引的 `result` 里。旧实现直接 `return` → 用户点了没反应（一次
-	 *  实打实的「死点击」），而 `/loop/run` 又对空 runId 只会回最新一条（点 A 显示 B）。
+	 *  实打实的「死点击」），而 `/scheduled/run` 又对空 runId 只会回最新一条（点 A 显示 B）。
 	 *  这里改成**本地展开**：不用请求，就把这条索引当成详情渲染。 */
-	function legacyDetailOf(row: LoopRunRow): LoopRunDetail {
-		const steps: LoopRunStep[] = []
+	function legacyDetailOf(row: ScheduledRunRow): ScheduledRunDetail {
+		const steps: ScheduledRunStep[] = []
 		return {
 			runId: '',
 			iteration: row.iteration,
@@ -266,10 +266,10 @@
 		}
 	}
 
-	/** 详情态的人工标记：老记录没有 runId，用它表示「本地展开、不要再去请求 /loop/run」 */
+	/** 详情态的人工标记：老记录没有 runId，用它表示「本地展开、不要再去请求 /scheduled/run」 */
 	const LOCAL_DETAIL_MARK: string = '#local'
 
-	function openDetail(row: LoopRunRow): void {
+	function openDetail(row: ScheduledRunRow): void {
 		stopPoll()
 		detailError.value = ''
 		if (row.runId.length === 0) {
@@ -311,10 +311,10 @@
 	}
 
 	function badgeClass(status: string): string {
-		if (status === 'completed') return 'app-loop-runs__badge--completed'
-		if (status === 'error') return 'app-loop-runs__badge--error'
-		if (status === 'running') return 'app-loop-runs__badge--running'
-		return 'app-loop-runs__badge--interrupted'
+		if (status === 'completed') return 'app-scheduled-runs__badge--completed'
+		if (status === 'error') return 'app-scheduled-runs__badge--error'
+		if (status === 'running') return 'app-scheduled-runs__badge--running'
+		return 'app-scheduled-runs__badge--interrupted'
 	}
 
 	/** 一次执行的时刻：当天 HH:mm，跨天 yyyy-MM-dd HH:mm（与消息时间同口径） */
@@ -357,7 +357,7 @@
 	}
 
 	/** 列表摘要：新记录给 summary；老记录回落到 result（整段答复）；都空给兜底文案 */
-	function summaryOf(row: LoopRunRow): string {
+	function summaryOf(row: ScheduledRunRow): string {
 		const raw: string = row.summary.length > 0 ? row.summary : row.result
 		return raw.length > 0 ? raw : t('scheduled.runs.noResult')
 	}
@@ -423,7 +423,7 @@
 </script>
 
 <style lang="scss">
-	.app-loop-runs {
+	.app-scheduled-runs {
 		&__empty {
 			padding-top: 22px;
 			padding-bottom: 22px;

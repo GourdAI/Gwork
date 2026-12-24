@@ -9,8 +9,9 @@
 //! cooperative cancellation, retry with backoff, max-turn guard, loop detection,
 //! batch frames for parallel tool calls, and context_size reporting.
 
-pub mod prompt;
 mod direct;
+pub mod prompt;
+mod todo_reminder;
 pub use direct::DirectSubagent;
 
 use std::collections::HashMap;
@@ -217,6 +218,19 @@ pub struct ReActConfig {
     /// sub-agents, whose `sub-*` ids are not real sessions); tools then fall
     /// back to the workspace path so those modes keep working.
     pub session_dir: Option<std::path::PathBuf>,
+    /// The **owning** session's storage directory, for a delegated run's private
+    /// scratch checklist (`<session_dir>/subagents/<run_id>/TODO.md`).
+    ///
+    /// A sub-agent leaves `session_dir` as `None` — its `sub-*` id is not a real
+    /// session, and pointing it at the parent's directory would let its
+    /// `todowrite` overwrite the orchestrator's own `TODO.md`. This field carries
+    /// the real session's directory down the delegation chain instead, so a
+    /// scratch list is removed together with the session rather than piling up
+    /// under `<workspace>/.gwork/` after an abnormal exit.
+    ///
+    /// Equal to `session_dir` for a top-level run; `None` for callers with no
+    /// session storage (CLI one-shots, ACP), which fall back to the workspace.
+    pub root_session_dir: Option<std::path::PathBuf>,
     pub model: ModelConfig,
     pub settings: Settings,
     pub access_mode: String,
@@ -307,7 +321,6 @@ pub struct ReActConfig {
     /// 置位；透传到 `ToolContext`，让 todo 工具 footer 的恢复 [提示] 行只在校准
     /// 语境出现。常规 run（含 ask_user/HITL 的正常挂起恢复）保持 false。
     pub resume_calibration: bool,
-
 }
 
 /// Model first-token latency (ms): model-call request start → first upstream frame.
@@ -630,10 +643,8 @@ impl ReActAgent {
             .registry
             .definitions_async(&config.settings.permission, Some(&gate))
             .await;
-        let tool_defs = filter_memory_tool_definitions(
-            tool_defs,
-            config.settings.general.memory_enabled,
-        );
+        let tool_defs =
+            filter_memory_tool_definitions(tool_defs, config.settings.general.memory_enabled);
         // ── Tool-visibility guard (Qoder / ZCode / Java parity) ──────────────
         // The wire `tools` field is the ONLY schema source; the system prompt
         // gets a compact NAME-ONLY roster derived from this exact same list,
@@ -685,6 +696,12 @@ impl ReActAgent {
         // 翻倍一次，实测 643 → 1305 字符。剥掉后重新拼，而不是「有就跳过」，是为了让
         // locale 与工具集反映**当前**状态：用户完全可能在悬挂期间改过它们。
         let base_sys_text = crate::react::prompt::strip_recency_appendix(&raw_sys_text);
+        let base_sys_text = crate::react::prompt::todo_prompt_for_tools(base_sys_text, &tool_defs);
+        if !tool_defs.iter().any(|t| t.function.name == "todowrite") {
+            messages.retain(|m| {
+                m.role != Role::User || !crate::todo::is_todo_notice(&m.content_text())
+            });
+        }
         // 电脑控制指南拼在 roster **之前**、尾锚点**之后**都不对：它和 roster 同属
         // 「当前 run 的能力」段，但尾锚点必须是最后一个近因位置。所以顺序是
         // roster → 指南 → 尾锚点。三者同属一份附录，一起被 `strip_recency_appendix`
@@ -858,14 +875,15 @@ impl ReActAgent {
         // state (write/edit). Consumed by the chain judge below.
         let mut prev_round_mutated = false;
 
-        // Turn-based todo-staleness reminder (Qoder CLI `todo_reminder`). Counts
-        // reasoning turns since the last `todowrite` and since the last reminder;
-        // the dual gate + per-run cap at the injection site keep it a gentle
-        // nudge rather than per-turn spam. Forgiven when the model writes on its
-        // own.
-        let mut turns_since_todowrite = 0u32;
-        let mut turns_since_todo_reminder = 0u32;
-        let mut todo_reminders = 0u32;
+        let mut todo_reminders = todo_reminder::TodoReminders::for_session(
+            config.subagent_depth,
+            config.session_dir.as_deref(),
+            &tool_defs,
+            config.resume_calibration,
+        );
+        // A resumed run must inherit the bookkeeping it was suspended with, and the
+        // marker itself must never reach the provider or a later persisted transcript.
+        todo_reminder::TodoReminders::restore_from_suspend(todo_reminders.as_mut(), &mut messages);
 
         // P1: consecutive turns where the model returned neither text nor tool
         // calls. An empty round can never be progress; silently treating it as
@@ -1010,12 +1028,12 @@ impl ReActAgent {
             }};
         }
 
-
         // Consume the composer route once, outside all model turns/retries. Both
         // execution paths share this context and the registry's existing gate.
         let tool_context = |tool_call_id: &str| ToolContext {
             workspace: config.workspace.clone(),
             session_dir: config.session_dir.clone(),
+            root_session_dir: config.root_session_dir.clone(),
             session_id: config.session_id.clone(),
             // Stamp this invocation's tool_call_id so suspension frames
             // carry the same actionId the resume path persists.
@@ -1049,8 +1067,15 @@ impl ReActAgent {
             let call_id = format!("direct-{}", uuid::Uuid::new_v4());
             let tool_ctx = tool_context(&call_id);
             if let Err((stop_reason, message)) = direct::execute(
-                &self.registry, request, config, &tool_ctx, &mut messages, &mut seq,
-            ).await {
+                &self.registry,
+                request,
+                config,
+                &tool_ctx,
+                &mut messages,
+                &mut seq,
+            )
+            .await
+            {
                 if stop_reason == StopReason::Cancelled {
                     steer_exit!(Frame::steer_cancelled, false);
                     emit!(Frame::done(&config.session_id));
@@ -1309,7 +1334,10 @@ impl ReActAgent {
                 // 一条 assistant 消息的 `content_text()` 恰好是空串 —— 旧写法会退回
                 // 到那句 notice，把上一轮已经写出来的正文整段丢掉，正好抵消这次修复。
                 let (last_text, last_reasoning) = last_run_reply.clone();
-                let notice = format!("Reached maximum turns ({}). Task may be incomplete.", max_turns);
+                let notice = format!(
+                    "Reached maximum turns ({}). Task may be incomplete.",
+                    max_turns
+                );
                 let msg = if last_text.trim().is_empty() {
                     notice.clone()
                 } else {
@@ -1351,7 +1379,9 @@ impl ReActAgent {
                 && max_turns - turns <= SUBAGENT_BUDGET_WARN_TURNS
             {
                 subagent_budget_warned = true;
-                messages.push(ChatMessage::user(subagent_budget_warn_prompt(turns, max_turns)));
+                messages.push(ChatMessage::user(subagent_budget_warn_prompt(
+                    turns, max_turns,
+                )));
                 // 【codereview 2026-12-21】同为收敛导向注入 → arm 收敛门禁
                 // （与 AutoRethink 的 rethink_prompt 同形）。不 arm 的话，模型对
                 // 「Stop exploring now … write your report」回一句纯文本的意图声明
@@ -1659,7 +1689,10 @@ impl ReActAgent {
                             ));
                         }
                     }
-                    StreamEvent::ReasoningDelta { text: delta, replayable } => {
+                    StreamEvent::ReasoningDelta {
+                        text: delta,
+                        replayable,
+                    } => {
                         // Display buffer always takes every thinking delta (the
                         // corruption gate must see all of it). The replay buffer
                         // takes **only** text that arrived on a key DeepSeek's
@@ -1731,10 +1764,17 @@ impl ReActAgent {
                         // dialect that re-announces a slot (the name arrived on a later
                         // frame) cannot emit a second skeleton card or reset the
                         // throttle mid-stream.
-                        if !known_id.is_empty() && !known_name.is_empty() && !args_progress.contains_key(&index) {
+                        if !known_id.is_empty()
+                            && !known_name.is_empty()
+                            && !args_progress.contains_key(&index)
+                        {
                             args_progress.insert(index, ArgsProgress::new(now_ms()));
                             if !lifecycle_suppressed(&known_name) {
-                                emit!(Frame::action_draft(&config.session_id, &known_name, &known_id));
+                                emit!(Frame::action_draft(
+                                    &config.session_id,
+                                    &known_name,
+                                    &known_id
+                                ));
                             }
                         }
                     }
@@ -1816,7 +1856,11 @@ impl ReActAgent {
                                         p.bytes = bytes;
                                         if p.should_emit(now_ms()) {
                                             p.mark_emitted(bytes, now_ms());
-                                            emit!(Frame::action_args(&config.session_id, &id, bytes));
+                                            emit!(Frame::action_args(
+                                                &config.session_id,
+                                                &id,
+                                                bytes
+                                            ));
                                         }
                                     }
                                 }
@@ -2502,7 +2546,10 @@ impl ReActAgent {
                         &config.session_id,
                         broken_retries,
                         MAX_BROKEN_ARGS_RETRIES,
-                        &format!("tool call arguments are incomplete ({}), retrying automatically", broken.join(","))
+                        &format!(
+                            "tool call arguments are incomplete ({}), retrying automatically",
+                            broken.join(",")
+                        )
                     ));
                     retry_of_same_call = true;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2639,11 +2686,7 @@ impl ReActAgent {
                     // 任一命中即放行 END，不注入校验——完整回答被门禁反复打回
                     // 重写，正是「总结输出两遍」的直接成因。读取失败（None）
                     // 按现状保守处理：不放行，仍走校验。
-                    let todo_raw = std::fs::read_to_string(crate::session::todo_path(
-                        config.session_dir.as_deref(),
-                        &config.workspace,
-                    ))
-                    .ok();
+                    let todo_raw = std::fs::read_to_string(run_todo_path(config)).ok();
                     if converge_release(&answer, todo_raw.as_deref()) {
                         info!(
                             session = %config.session_id,
@@ -2792,8 +2835,7 @@ impl ReActAgent {
                     // 【2026-12 DeepSeek】末轮答案不入 `messages`，它的 CoT 只能从
                     // `reasoning_buf` 取——落盘后由 `to_chat_messages` 还原，下一轮
                     // 带 tools 的请求才不会因缺这一轮的 `reasoning_content` 而 400。
-                    final_reasoning: (!replay_buf.is_empty())
-                        .then(|| replay_buf.clone()),
+                    final_reasoning: (!replay_buf.is_empty()).then(|| replay_buf.clone()),
                 };
             }
 
@@ -2806,42 +2848,8 @@ impl ReActAgent {
             let mut round_results: Vec<u64> = Vec::with_capacity(tool_calls.len());
             let mut round_mutated = false;
 
-            // Turn-based todo-staleness reminder (Qoder CLI `todo_reminder`).
-            //
-            // Count this reasoning turn, then forgive the budget the moment the
-            // model writes its checklist on its own. Otherwise, past the dual
-            // gate, read TODO.md and inject the current list plus a nudge — the
-            // panel lags when a model batches work and forgets to write, and the
-            // footer nudge cannot reach a model that never calls a todo tool.
-            turns_since_todowrite += 1;
-            turns_since_todo_reminder += 1;
-            if tool_calls.iter().any(|tc| tc.function.name == "todowrite") {
-                turns_since_todowrite = 0;
-                todo_reminders = 0;
-            } else if todo_reminder_due(
-                turns_since_todowrite,
-                turns_since_todo_reminder,
-                todo_reminders,
-            ) && config.subagent_depth == 0
-            {
-                // 【2026-12 优化】`subagent_depth == 0` 这一条是新增的：子代理
-                // **不注入** TODO 陈旧提醒。它没有 session 存储（`session_dir: None`，
-                // 见 team/mod.rs），清单落在 `<ws>/.gwork/TODO.md`，而这张清单用户
-                // 永远看不到——它只是子代理自己的草稿。为一张不可见的清单每 10 轮
-                // 注入一段提醒，是纯粹的上下文浪费和额外往返；主代理的清单才有
-                // 对应的任务面板（`/web/chat/todos`）。
-                // Same resolution as `ToolContext::todo_file` (single source:
-                // `session::todo_path`). Read only past the gate (at most once
-                // per `TODO_REMINDER_TURNS_BETWEEN` turns).
-                let todo_path =
-                    crate::session::todo_path(config.session_dir.as_deref(), &config.workspace);
-                if let Ok(raw) = std::fs::read_to_string(&todo_path) {
-                    if crate::todo::has_unfinished_items(&raw) {
-                        messages.push(ChatMessage::user(crate::todo::stale_reminder(&raw)));
-                        turns_since_todo_reminder = 0;
-                        todo_reminders += 1;
-                    }
-                }
+            if let Some(reminders) = &mut todo_reminders {
+                reminders.start_batch();
             }
 
             // Add the assistant message with tool_calls to history
@@ -3093,6 +3101,11 @@ impl ReActAgent {
                                     }
                                 }
                             }
+                            // Preserve reminder state across disk-backed resume so a
+                            // planning nudge is not repeated and staleness is not reset.
+                            if let Some(reminders) = &todo_reminders {
+                                reminders.save_for_suspend(&mut messages);
+                            }
                             emit!(Frame::done_suspended(&config.session_id));
                             return ReActResult {
                                 final_answer: String::new(),
@@ -3123,6 +3136,9 @@ impl ReActAgent {
                                     ));
                                 }
                             }
+                            if let Some(reminders) = &todo_reminders {
+                                reminders.save_for_suspend(&mut messages);
+                            }
                             emit!(Frame::done_suspended(&config.session_id));
                             return ReActResult {
                                 final_answer: String::new(),
@@ -3139,6 +3155,10 @@ impl ReActAgent {
                             };
                         }
                     }
+                }
+
+                if let Some(reminders) = &mut todo_reminders {
+                    reminders.observe_result(&tc.function.name, output.is_error);
                 }
 
                 // Emit action_end frame (with result preview for the stream)。
@@ -3346,9 +3366,16 @@ impl ReActAgent {
                     // 【2026-12 DeepSeek】同上：落盘的 ASSISTANT 行是 `summary`，
                     // 而产生它的这一轮 CoT 只在 `reasoning_buf` 里（`messages` 中的
                     // tool_calls 不跨轮落盘），必须显式带出来。
-                    final_reasoning: (!replay_buf.is_empty())
-                        .then(|| replay_buf.clone()),
+                    final_reasoning: (!replay_buf.is_empty()).then(|| replay_buf.clone()),
                 };
+            }
+
+            // Only advise on continuing runs, once all tool results are paired.
+            if !cancel.is_cancelled() && (turns < max_turns || config.settings.general.auto_rethink)
+            {
+                if let Some(reminder) = todo_reminders.as_mut().and_then(|r| r.finish_batch()) {
+                    messages.push(ChatMessage::user(reminder));
+                }
             }
 
             // Loop guard (DSH `repeat-tool-reminder` semantics, 2026-11-20):
@@ -3471,31 +3498,6 @@ fn loop_chain_step(
     0
 }
 
-/// Turn-based todo-staleness reminder, ported from Qoder CLI `todo_reminder`
-/// (decoded runtime `MMi = {TURNS_SINCE_WRITE:10, TURNS_BETWEEN_REMINDERS:10}`).
-///
-/// Dual gate: nudge only when the checklist has gone this many reasoning turns
-/// without a `todowrite` AND this many turns since the last reminder. The first
-/// threshold is the staleness signal; the second stops a stale list from being
-/// re-announced every turn. The footer's `[继续]` nudge only reaches a model that
-/// already calls a todo tool — this one is independent of that discipline.
-const TODO_REMINDER_TURNS_SINCE_WRITE: u32 = 10;
-const TODO_REMINDER_TURNS_BETWEEN: u32 = 10;
-
-/// Cap on todo reminders per run. A model that
-/// ignores the nudge this many times is not going to be moved by a fourth;
-/// forgiven to zero whenever it calls `todowrite` on its own.
-const MAX_TODO_REMINDERS: u32 = 3;
-
-/// Whether the turn gates for a todo-staleness reminder are met (Qoder dual
-/// gate + per-run cap). The checklist gate (`has_unfinished_items`) is evaluated
-/// by the caller only once this returns true, so TODO.md is not read every turn.
-fn todo_reminder_due(turns_since_write: u32, turns_since_reminder: u32, reminders: u32) -> bool {
-    turns_since_write >= TODO_REMINDER_TURNS_SINCE_WRITE
-        && turns_since_reminder >= TODO_REMINDER_TURNS_BETWEEN
-        && reminders < MAX_TODO_REMINDERS
-}
-
 /// How many times the convergence gate may re-judge a text-only reply as
 /// "keep going" (Java `MAX_CONVERGE_DEFERRALS = 2`).
 ///
@@ -3574,10 +3576,7 @@ fn remember_run_reply(slot: &mut (String, Option<String>), text: &str, cot: &str
     if text.trim().is_empty() {
         return;
     }
-    *slot = (
-        text.to_string(),
-        (!cot.is_empty()).then(|| cot.to_string()),
-    );
+    *slot = (text.to_string(), (!cot.is_empty()).then(|| cot.to_string()));
 }
 
 /// Loop fingerprint for one round, Java `StopLoopInterceptor` semantics:
@@ -3806,6 +3805,22 @@ fn subagent_budget_extension_prompt(turns: u32, max_turns: u32) -> String {
     )
 }
 
+/// The checklist **this run** writes and reads.
+///
+/// Mirrors `ToolContext::todo_file` — a delegated run keeps a private scratch
+/// list (`session::subagent_todo_path`), so a gate that read the workspace-level
+/// file for it would judge a list the run never wrote. Keep the two in step.
+fn run_todo_path(config: &ReActConfig) -> std::path::PathBuf {
+    if config.subagent_depth > 0 {
+        return crate::session::subagent_todo_path(
+            config.root_session_dir.as_deref(),
+            &config.workspace,
+            &config.run_id,
+        );
+    }
+    crate::session::todo_path(config.session_dir.as_deref(), &config.workspace)
+}
+
 /// 契约 §2.1：收敛门禁的放行判据（纯函数，表驱动可测）。
 ///
 /// 两条任一命中即放行 END：
@@ -3870,27 +3885,68 @@ fn claims_completion(answer: &str) -> bool {
     // （首轮就踩了一次，报 E0308）。
     const MARKERS: &[&str] = &[
         // 中文完成态
-        "已完成", "已修复", "已验证", "已通过", "已解决", "已实现", "已改好", "已生效",
-        "已全部", "均已", "都已",
+        "已完成",
+        "已修复",
+        "已验证",
+        "已通过",
+        "已解决",
+        "已实现",
+        "已改好",
+        "已生效",
+        "已全部",
+        "均已",
+        "都已",
         // 中文动作自述（"我改了/我跑了/我测试了"）——「已X」前缀本身即完成态
-        "已修改", "已更新", "已提交", "已执行", "已运行", "已测试", "已编译", "已构建",
+        "已修改",
+        "已更新",
+        "已提交",
+        "已执行",
+        "已运行",
+        "已测试",
+        "已编译",
+        "已构建",
         // 「跑过/跑完/试过」类完成自述——用户报障的原话形态（"我已经跑过测试了"），
         // 不补这一组会让最典型的假完成漏网（首轮实测漏判，已由单测钉住）。
         // 【code review P2】只用「跑过/跑完」这类**执行动作**的完成态；
         // 「查过」「看过」单独出现太泛（"我查过文档"），已移除。
-        "跑过", "跑完", "试过",
+        "跑过",
+        "跑完",
+        "试过",
         // 「验证无误」保留（自带验证语义）；裸的「没有问题」「确认无误」已移除
         // ——「这个方案没有问题」是纯讨论里的高频句，误伤成本高于漏判收益。
-        "验证无误", "查过并确认", "看过并确认",
+        "验证无误",
+        "查过并确认",
+        "看过并确认",
         // 英文完成态（系统提示词已统一英文，模型回复随之转为英文，这一组必须覆盖
         // 「I fixed / I verified / tests pass」等典型假完成形态）
-        "all pass", "all tests pass", "build success", "exit=0", "exit code 0",
-        "is fixed", "are fixed", "has been fixed", "have been fixed",
-        "is done", "are done", "has been completed", "have been completed",
-        "is verified", "are verified", "has been verified", "have been verified",
-        "is complete", "are complete", "i fixed", "i've fixed", "i verified",
-        "i've verified", "i ran the tests", "i've run the tests", "tests passed",
-        "now works", "working now",
+        "all pass",
+        "all tests pass",
+        "build success",
+        "exit=0",
+        "exit code 0",
+        "is fixed",
+        "are fixed",
+        "has been fixed",
+        "have been fixed",
+        "is done",
+        "are done",
+        "has been completed",
+        "have been completed",
+        "is verified",
+        "are verified",
+        "has been verified",
+        "have been verified",
+        "is complete",
+        "are complete",
+        "i fixed",
+        "i've fixed",
+        "i verified",
+        "i've verified",
+        "i ran the tests",
+        "i've run the tests",
+        "tests passed",
+        "now works",
+        "working now",
     ];
     let lower = answer.to_lowercase();
     MARKERS.iter().any(|m| lower.contains(m))
@@ -4065,7 +4121,10 @@ fn queued_message_text(item: &crate::queue::QueuedMessage) -> String {
         ));
     }
     if !item.file_paths.is_empty() {
-        text.push_str(&format!("\n[user attached file: {}]", item.file_paths.join(", ")));
+        text.push_str(&format!(
+            "\n[user attached file: {}]",
+            item.file_paths.join(", ")
+        ));
     }
     text
 }
@@ -4296,24 +4355,47 @@ mod tests {
         assert_eq!(selected.prompt, "inspect this");
 
         let skill = parse("/explore /audit inspect this").unwrap();
-        assert_eq!(skill.prompt, "/audit inspect this", "slash skill text must be preserved");
+        assert_eq!(
+            skill.prompt, "/audit inspect this",
+            "slash skill text must be preserved"
+        );
         let with_attachment = skill.with_prefix("[附件: uploads/spec.pdf]");
-        assert!(with_attachment.prompt.starts_with("[附件: uploads/spec.pdf]\n/audit inspect this"));
+        assert!(with_attachment
+            .prompt
+            .starts_with("[附件: uploads/spec.pdf]\n/audit inspect this"));
 
-        assert!(parse("/unknown inspect this").is_none(), "unknown agent remains ordinary text");
+        assert!(
+            parse("/unknown inspect this").is_none(),
+            "unknown agent remains ordinary text"
+        );
         // 【2026-12 用户拍板】唤醒符由 `@` 改为 `/`，`@` 彻底移除：行首 `@name` 现在是
         // 普通正文（Slack 式提及、邮箱），不再路由也不再提示。
-        assert!(parse("@explore inspect this").is_none(), "@ 已不再路由子代理");
+        assert!(
+            parse("@explore inspect this").is_none(),
+            "@ 已不再路由子代理"
+        );
         assert_eq!(DirectSubagent::split("@explore inspect this"), None);
         // 内建命令优先：同名子代理不得吃掉 `/clear` 等命令。
         for reserved in ["clear", "rewind", "rerun", "continue", "compact"] {
-            assert!(parse(&format!("/{reserved} do it")).is_none(), "/{reserved} 必须让位给内建命令");
+            assert!(
+                parse(&format!("/{reserved} do it")).is_none(),
+                "/{reserved} 必须让位给内建命令"
+            );
         }
-        assert!(parse("/CLEAR do it").is_none(), "命令优先与 commands::parse 同为大小写不敏感");
+        assert!(
+            parse("/CLEAR do it").is_none(),
+            "命令优先与 commands::parse 同为大小写不敏感"
+        );
         // 【2026-12 · 精简】`bash` 和 `git-summary` 已不是内置代理，`/bash` 现在是普通
         // 文本——不再被当作隐藏的已注册代理。
-        assert!(parse("/bash inspect this").is_none(), "a retired built-in must not route");
-        assert!(parse("/git-summary inspect this").is_none(), "a retired built-in must not route");
+        assert!(
+            parse("/bash inspect this").is_none(),
+            "a retired built-in must not route"
+        );
+        assert!(
+            parse("/git-summary inspect this").is_none(),
+            "a retired built-in must not route"
+        );
         for input in [
             "send to alice@example.org",
             "prefix /explore inspect",
@@ -4325,7 +4407,10 @@ mod tests {
             "/design/lanhu 帮我看看",
             "/usr/bin/env python",
         ] {
-            assert!(DirectSubagent::split(input).is_none(), "must not parse {input:?}");
+            assert!(
+                DirectSubagent::split(input).is_none(),
+                "must not parse {input:?}"
+            );
         }
     }
 
@@ -4337,7 +4422,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gwork-unroutable-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join(".gwork").join("skills").join("my-skill")).unwrap();
         std::fs::write(
-            dir.join(".gwork").join("skills").join("my-skill").join("SKILL.md"),
+            dir.join(".gwork")
+                .join("skills")
+                .join("my-skill")
+                .join("SKILL.md"),
             "---\nname: my-skill\ndescription: d\n---\n\n# my-skill\n",
         )
         .unwrap();
@@ -4358,8 +4446,15 @@ mod tests {
             None,
             "内建命令不得误报"
         );
-        assert_eq!(DirectSubagent::unroutable_mention("/unknown", &dir), None, "无正文不是选择");
-        assert_eq!(DirectSubagent::unroutable_mention("mail alice@example.org", &dir), None);
+        assert_eq!(
+            DirectSubagent::unroutable_mention("/unknown", &dir),
+            None,
+            "无正文不是选择"
+        );
+        assert_eq!(
+            DirectSubagent::unroutable_mention("mail alice@example.org", &dir),
+            None
+        );
 
         crate::skills::invalidate_cache();
         let _ = std::fs::remove_dir_all(&dir);
@@ -4380,7 +4475,10 @@ mod tests {
 
         // 撞顶形态：随后一轮只有工具调用、正文为空 → 不得把已有正文顶掉。
         remember_run_reply(&mut slot, "", "只有工具那一轮的思考");
-        assert_eq!(slot.0, "已定位到根因：X", "空的最后一轮不得把前面写好的正文顶掉");
+        assert_eq!(
+            slot.0, "已定位到根因：X",
+            "空的最后一轮不得把前面写好的正文顶掉"
+        );
 
         // 纯空白同样不算正文。
         remember_run_reply(&mut slot, "   ", "空白轮的思考");
@@ -4451,8 +4549,6 @@ mod tests {
             "旧的跨轮扫描实现必须已经移除"
         );
     }
-
-
 
     // ─── TTFT (time to first token) ─────────────────────────────────────────
 
@@ -4700,9 +4796,7 @@ mod tests {
             ]
         };
         fn names(defs: &[crate::llm::ToolDefinition]) -> Vec<String> {
-            defs.iter()
-                .map(|def| def.function.name.clone())
-                .collect()
+            defs.iter().map(|def| def.function.name.clone()).collect()
         }
 
         let disabled = filter_memory_tool_definitions(defs(), false);
@@ -4722,31 +4816,41 @@ mod tests {
         let product = src.split("#[cfg(test)]").next().unwrap_or("");
         let run_inner = product
             .split_once("async fn run_inner(")
-            .and_then(|(_, rest)| rest.split_once("/// Marker written for a tool call").map(|(body, _)| body))
+            .and_then(|(_, rest)| {
+                rest.split_once("/// Marker written for a tool call")
+                    .map(|(body, _)| body)
+            })
             .expect("run_inner body must be locatable");
+        // Whitespace-insensitive on purpose: the guard is about ORDER, and
+        // rustfmt may wrap any of these statements over several lines.
+        let flat: String = run_inner.split_whitespace().collect::<Vec<_>>().join(" ");
 
-        let definitions = run_inner
+        let definitions = flat
             .find(".definitions_async(")
             .expect("async registry definitions must be requested");
-        let filter = run_inner
+        let filter = flat
             .find("let tool_defs = filter_memory_tool_definitions(")
             .expect("memory definitions must be filtered in run_inner");
-        let wire_tools = run_inner
-            .find("let tools =")
-            .expect("wire tools must be built");
-        let roster = run_inner
+        let wire_tools = flat.find("let tools =").expect("wire tools must be built");
+        let roster = flat
             .find("tool_roster_prompt(tools.as_deref())")
             .expect("roster must use the filtered tools");
-        let token_estimate = run_inner
+        let token_estimate = flat
             .find("estimate_tools_tokens(&tool_defs)")
             .expect("token estimation must use the filtered definitions");
 
-        assert!(definitions < filter, "filter must follow registry definitions");
+        assert!(
+            definitions < filter,
+            "filter must follow registry definitions"
+        );
         assert!(filter < wire_tools, "filter must precede wire tools");
         assert!(filter < roster, "filter must precede the tool roster");
-        assert!(filter < token_estimate, "filter must precede token estimation");
         assert!(
-            run_inner.contains("config.settings.general.memory_enabled"),
+            filter < token_estimate,
+            "filter must precede token estimation"
+        );
+        assert!(
+            flat.contains("config.settings.general.memory_enabled"),
             "the filter must use the run's memory_enabled setting"
         );
     }
@@ -5059,7 +5163,9 @@ mod tests {
         let last = &msgs[3];
         assert_eq!(last.role, Role::Tool);
         assert_eq!(last.tool_call_id.as_deref(), Some("c1"));
-        assert!(last.content_text().contains("did not finish because the task was interrupted"));
+        assert!(last
+            .content_text()
+            .contains("did not finish because the task was interrupted"));
     }
 
     #[test]
@@ -5202,7 +5308,10 @@ mod tests {
             p.contains("simply confirm and end, do not repeat"),
             "must allow ending without repeating"
         );
-        assert!(p.contains("add only the missing part"), "must allow gap-filling only");
+        assert!(
+            p.contains("add only the missing part"),
+            "must allow gap-filling only"
+        );
         assert!(
             p.contains("never restate a summary you already delivered"),
             "must forbid re-summarising"
@@ -5318,7 +5427,13 @@ mod tests {
     /// 就能骗过门禁（`evidence_calls` 会变成 1）。
     #[test]
     fn lifecycle_tools_never_count_as_evidence() {
-        for name in ["complete_task", "ask_user", "todowrite", "todoread", "recall_history"] {
+        for name in [
+            "complete_task",
+            "ask_user",
+            "todowrite",
+            "todoread",
+            "recall_history",
+        ] {
             assert!(
                 NON_EVIDENCE_TOOLS.contains(&name),
                 "{name} 必须被排除在证据之外"
@@ -5341,9 +5456,18 @@ mod tests {
         assert!(p.contains("Command run"), "必须要求三段式证据");
         assert!(p.contains("Output observed"));
         assert!(p.contains("Result"));
-        assert!(p.contains("Never invent numbers"), "must forbid inventing numbers");
-        assert!(p.contains("Say so honestly"), "must offer the no-tools exit");
-        assert!(p.contains("do not repeat a summary you already delivered"), "must forbid restating delivered content");
+        assert!(
+            p.contains("Never invent numbers"),
+            "must forbid inventing numbers"
+        );
+        assert!(
+            p.contains("Say so honestly"),
+            "must offer the no-tools exit"
+        );
+        assert!(
+            p.contains("do not repeat a summary you already delivered"),
+            "must forbid restating delivered content"
+        );
     }
 
     /// 源码级守护：门禁分支必须真的接上判据（本仓库踩过纯函数全绿但调用点漏接的坑）。
@@ -5377,7 +5501,10 @@ mod tests {
         let call = |id: &str, name: &str| ToolCall {
             id: id.into(),
             call_type: "function".into(),
-            function: FunctionCall { name: name.into(), arguments: "{}".into() },
+            function: FunctionCall {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
         };
         // todowrite 不算证据
         let mut msgs = vec![ChatMessage {
@@ -5420,7 +5547,10 @@ mod tests {
             let call = ToolCall {
                 id: "c1".into(),
                 call_type: "function".into(),
-                function: FunctionCall { name: "bash".into(), arguments: "{}".into() },
+                function: FunctionCall {
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
             };
             crate::session::build_tool_trace(&[
                 ChatMessage {
@@ -5814,11 +5944,13 @@ mod tests {
             "the extended turn must tell the model to wrap up, not just raise the ceiling"
         );
         // 续期必须发生在硬停之前：否则撞顶先 return，续期分支永远不可达。
+        // rustfmt may wrap the `format!` call, so accept both layouts.
         let ext = flat
             .find("subagent_budget_extensions < MAX_SUBAGENT_BUDGET_EXTENSIONS")
             .expect("extension branch present");
         let hard_stop = flat
-            .find("let notice = format!(\"Reached maximum turns")
+            .find("let notice = format!( \"Reached maximum turns")
+            .or_else(|| flat.find("let notice = format!(\"Reached maximum turns"))
             .expect("hard stop present");
         assert!(
             ext < hard_stop,
@@ -5844,11 +5976,17 @@ mod tests {
         assert!(warn.contains("turn 17 of this delegated task's 20-turn budget"));
         assert!(warn.contains("only 3 turn(s) remain"));
         assert!(warn.contains("Stop exploring now"));
-        assert!(warn.contains("parent agent"), "must say where the last text goes");
+        assert!(
+            warn.contains("parent agent"),
+            "must say where the last text goes"
+        );
 
         let ext = subagent_budget_extension_prompt(21, 30);
         assert!(ext.contains("extended to 30 turns"));
-        assert!(ext.contains("only extension"), "must be honest that there is no second one");
+        assert!(
+            ext.contains("only extension"),
+            "must be honest that there is no second one"
+        );
         assert!(ext.contains("Wrap up now"));
     }
 
@@ -5871,11 +6009,15 @@ mod tests {
             .expect("run_inner body must be locatable");
 
         // 续期分支：从上臂点（计数器自增）到硬停的 notice 构造之前。
+        // rustfmt may wrap the `format!` call, so accept both layouts.
         let ext_start = body
             .find("subagent_budget_extensions += 1;")
             .expect("extension branch");
         let hard_stop = body
             .find("let notice = format!(\"Reached maximum turns")
+            .or_else(|| {
+                body.find("let notice = format!(\n                    \"Reached maximum turns")
+            })
             .expect("hard stop");
         let ext = &body[ext_start..hard_stop];
         assert!(
@@ -6505,88 +6647,6 @@ mod tests {
         }
     }
 
-    // ─── todo-staleness reminder (Qoder `todo_reminder` port) ────────────────
-
-    /// The dual gate is the anti-spam core: a reminder needs BOTH enough turns
-    /// since the last write AND enough turns since the last reminder. Either one
-    /// alone must not fire — a stale list re-announced every turn is the defect
-    /// the second threshold exists to prevent.
-    #[test]
-    fn todo_reminder_requires_both_turn_gates() {
-        let w = TODO_REMINDER_TURNS_SINCE_WRITE;
-        let b = TODO_REMINDER_TURNS_BETWEEN;
-        assert!(todo_reminder_due(w, b, 0), "both gates met → due");
-        assert!(
-            !todo_reminder_due(w - 1, b, 0),
-            "one turn short of write gate → not due"
-        );
-        assert!(
-            !todo_reminder_due(w, b - 1, 0),
-            "one turn short of reminder gate → not due"
-        );
-        assert!(!todo_reminder_due(0, 0, 0), "fresh write → not due");
-        // Just after a reminder the reminder-gate resets even if still stale.
-        assert!(
-            !todo_reminder_due(w, 0, 1),
-            "reminder just fired → cooldown"
-        );
-    }
-
-    /// The per-run cap holds even when both turn gates stay met forever.
-    #[test]
-    fn todo_reminder_respects_per_run_cap() {
-        let w = TODO_REMINDER_TURNS_SINCE_WRITE;
-        let b = TODO_REMINDER_TURNS_BETWEEN;
-        assert!(
-            todo_reminder_due(w, b, MAX_TODO_REMINDERS - 1),
-            "last allowed reminder"
-        );
-        assert!(
-            !todo_reminder_due(w, b, MAX_TODO_REMINDERS),
-            "cap reached → silent"
-        );
-        assert!(
-            !todo_reminder_due(w, b, MAX_TODO_REMINDERS + 5),
-            "past cap → silent"
-        );
-    }
-
-    /// Source-level wiring guard (mutation-tested): the loop must forgive the
-    /// budget on a self-initiated `todowrite`, gate the file read behind
-    /// `has_unfinished_items`, and inject `stale_reminder` — not a bare nudge.
-    #[test]
-    fn todo_reminder_is_wired_with_forgiveness_and_checklist_gate() {
-        let src = include_str!("mod.rs");
-        let block = src
-            .split("Count this reasoning turn, then forgive the budget")
-            .nth(1)
-            .unwrap_or("");
-        let block = block
-            .split("// Add the assistant message with tool_calls to history")
-            .next()
-            .unwrap_or(block);
-        // Whitespace-normalised (rustfmt may wrap long calls across lines).
-        let norm: String = block.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            norm.contains("tc.function.name == \"todowrite\"")
-                && norm.contains("todo_reminders = 0;"),
-            "a self-initiated todowrite must reset the staleness counter and forgive the budget"
-        );
-        assert!(
-            norm.contains("todo_reminder_due(turns_since_todowrite, turns_since_todo_reminder, todo_reminders")
-                || norm.contains("todo_reminder_due( turns_since_todowrite, turns_since_todo_reminder, todo_reminders"),
-            "the dual gate must guard the injection"
-        );
-        assert!(
-            norm.contains("crate::todo::has_unfinished_items(&raw)"),
-            "an empty / fully-done checklist must not trigger a reminder"
-        );
-        assert!(
-            norm.contains("crate::todo::stale_reminder(&raw)"),
-            "the injected message must carry the current list, not a bare nudge"
-        );
-    }
-
     // ─── P1: empty response prompt ─────────────────────────────────────────
 
     #[test]
@@ -7020,6 +7080,33 @@ mod tests {
         }
     }
 
+    /// The **owning** session's directory must reach the tool context. Without
+    /// it a delegated run's scratch checklist falls back to
+    /// `<workspace>/.gwork/subagents/` and outlives the session that created it
+    /// — one permanent directory per abnormally ended run.
+    #[test]
+    fn the_tool_context_carries_the_owning_session_dir_for_delegated_runs() {
+        let src = include_str!("mod.rs");
+        let production = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let ctx_literal = production
+            .split_once("let tool_context = |tool_call_id: &str| ToolContext {")
+            .expect("tool context literal present")
+            .1
+            .split_once("};")
+            .expect("literal terminates")
+            .0;
+        assert!(
+            ctx_literal.contains("root_session_dir: config.root_session_dir.clone()"),
+            "`root_session_dir` missing from ToolContext: sub-agent scratch checklists \
+             would fall back to the workspace and survive session deletion"
+        );
+        assert!(
+            !ctx_literal.contains("root_session_dir: config.session_dir.clone()"),
+            "a sub-agent's own `session_dir` is None by design; the owning session's \
+             directory must come from `root_session_dir`"
+        );
+    }
+
     /// Just the `for (tc_index, tc) in tool_calls` loop, so an unrelated `.await`
     /// elsewhere in the file cannot satisfy or defeat the guards above.
     fn loop_body(src: &str) -> String {
@@ -7166,8 +7253,11 @@ mod tests {
     /// the frame either bloat every stream file or overwrite the parent meter.
     #[test]
     fn tps_progress_is_wired_into_the_transient_and_subagent_lists() {
-        let session = include_str!("../session/mod.rs");
-        let team = include_str!("../team/mod.rs");
+        // Whitespace-insensitive: rustfmt may put each alternative of a match
+        // arm on its own line, and the guard is about membership, not layout.
+        let flatten = |src: &str| src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let session = flatten(include_str!("../session/mod.rs"));
+        let team = flatten(include_str!("../team/mod.rs"));
         assert!(
             session.contains("\"reason_start\" | \"tps_progress\""),
             "session store must skip live progress frames"
@@ -7425,6 +7515,7 @@ mod tests {
             session_id: "work-retry-itest".into(),
             workspace: std::env::temp_dir(),
             session_dir: None,
+            root_session_dir: None,
             model,
             settings,
             access_mode: "full".into(),
@@ -7778,15 +7869,15 @@ mod tests {
     }
 
     /// 5. 【2026-12 用户报障】"Tool-call arguments were incomplete … Send the
-///    message again to retry" used to be emitted on FIRST sight with zero
-///    retries — the only failure class in this loop that never self-healed,
-///    while dropped connections and corrupted streams right next to it both
-///    retry under a budget. A non-`length` incomplete call is a transient
-///    upstream fault (gateway mis-framing, dropped connection); the loop must
-///    retry clean and only surface the error once the run-level allowance is
-///    spent. Here attempt 1 streams a truncated argument with a clean
-///    `finish_reason=tool_calls`, attempt 2 is healthy: the run must complete
-///    and exactly one `stream_retry` frame must have been emitted.
+    ///    message again to retry" used to be emitted on FIRST sight with zero
+    ///    retries — the only failure class in this loop that never self-healed,
+    ///    while dropped connections and corrupted streams right next to it both
+    ///    retry under a budget. A non-`length` incomplete call is a transient
+    ///    upstream fault (gateway mis-framing, dropped connection); the loop must
+    ///    retry clean and only surface the error once the run-level allowance is
+    ///    spent. Here attempt 1 streams a truncated argument with a clean
+    ///    `finish_reason=tool_calls`, attempt 2 is healthy: the run must complete
+    ///    and exactly one `stream_retry` frame must have been emitted.
     #[tokio::test]
     async fn incomplete_arguments_with_clean_stop_retry_then_succeed() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7819,9 +7910,8 @@ mod tests {
                         "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n".to_string()
                             + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
                     };
-                    let body = format!("{}Connection: close\r\n\r\n", HDR)
-                        + &call
-                        + "data: [DONE]\n\n";
+                    let body =
+                        format!("{}Connection: close\r\n\r\n", HDR) + &call + "data: [DONE]\n\n";
                     let _ = sock.write_all(body.as_bytes()).await;
                     let _ = sock.shutdown().await;
                 }
@@ -7857,13 +7947,18 @@ mod tests {
         // discardPartial so the frontend rolls back the skeleton card.
         let retries: Vec<_> = frames
             .iter()
-            .filter(|f| f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true))
+            .filter(|f| {
+                f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true)
+            })
             .collect();
         assert_eq!(
             retries.len(),
             1,
             "one clean retry must be issued before giving up; frames={:?}",
-            frames.iter().map(|f| f.frame_type.as_str()).collect::<Vec<_>>()
+            frames
+                .iter()
+                .map(|f| f.frame_type.as_str())
+                .collect::<Vec<_>>()
         );
         assert!(
             !frames.iter().any(|f| f.frame_type == "error"),
@@ -7885,8 +7980,8 @@ mod tests {
     }
 
     /// 6. `finish_reason=length` is the opposite remedy: the same request will
-///    truncate identically, so the gate must NOT retry — it must stop at once
-///    with the output-cap explanation.
+    ///    truncate identically, so the gate must NOT retry — it must stop at once
+    ///    with the output-cap explanation.
     #[tokio::test]
     async fn incomplete_arguments_from_output_cap_do_not_retry() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7942,7 +8037,8 @@ mod tests {
         assert!(
             !frames
                 .iter()
-                .any(|f| f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true)),
+                .any(|f| f.frame_type == "retry"
+                    && f.extra["discardPartial"] == serde_json::json!(true)),
             "a length-capped truncation must not be retried"
         );
         assert_eq!(result.turns_used, 1, "exactly one model request");
@@ -7954,13 +8050,13 @@ mod tests {
     }
 
     /// 7. 【codereview 发现】网关发 id + **合法 JSON** arguments，但整条流
-///    **从未发 name**（日志 work-mx40qe5z 的真实形态）。此时
-///    `broken_argument_calls` 不会触发（JSON 是完整的），而 L1846 的
-///    `retain(!id.is_empty() && !name.is_empty())` 会把这个调用**静默删掉**。
-///    旧实现：若模型在调用前说了一句过渡语，这句话被当成最终回答直接
-///    `done`，任务半途而废、没有任何报错——比红字错误更隐蔽。
-///    修复后：name 为空但带 arguments 的调用视为"参数不完整（上游缺 name）"，
-///    走同一条自动重试路径。
+    ///    **从未发 name**（日志 work-mx40qe5z 的真实形态）。此时
+    ///    `broken_argument_calls` 不会触发（JSON 是完整的），而 L1846 的
+    ///    `retain(!id.is_empty() && !name.is_empty())` 会把这个调用**静默删掉**。
+    ///    旧实现：若模型在调用前说了一句过渡语，这句话被当成最终回答直接
+    ///    `done`，任务半途而废、没有任何报错——比红字错误更隐蔽。
+    ///    修复后：name 为空但带 arguments 的调用视为"参数不完整（上游缺 name）"，
+    ///    走同一条自动重试路径。
     #[tokio::test]
     async fn nameless_tool_call_is_retried_not_mistaken_for_final_answer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7992,9 +8088,8 @@ mod tests {
                         "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n".to_string()
                             + "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
                     };
-                    let body = format!("{}Connection: close\r\n\r\n", HDR)
-                        + &call
-                        + "data: [DONE]\n\n";
+                    let body =
+                        format!("{}Connection: close\r\n\r\n", HDR) + &call + "data: [DONE]\n\n";
                     let _ = sock.write_all(body.as_bytes()).await;
                     let _ = sock.shutdown().await;
                 }
@@ -8039,7 +8134,9 @@ mod tests {
         );
         let retries = frames
             .iter()
-            .filter(|f| f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true))
+            .filter(|f| {
+                f.frame_type == "retry" && f.extra["discardPartial"] == serde_json::json!(true)
+            })
             .count();
         assert_eq!(retries, 1, "exactly one clean retry for the nameless call");
         assert!(
@@ -8047,7 +8144,10 @@ mod tests {
                 .iter()
                 .any(|f| f.frame_type == "action_start" && f.tool_name.as_deref() == Some("bash")),
             "the healthy retry's named tool call must execute; frames={:?}",
-            frames.iter().map(|f| f.frame_type.as_str()).collect::<Vec<_>>()
+            frames
+                .iter()
+                .map(|f| f.frame_type.as_str())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -8269,6 +8369,7 @@ mod tests {
             session_id: id.into(),
             workspace: std::env::temp_dir(),
             session_dir: None,
+            root_session_dir: None,
             model: crate::config::ModelConfig {
                 name: "mock".into(),
                 standard: "openai".into(),
@@ -8389,6 +8490,7 @@ mod tests {
             session_id: "work-itest".into(),
             workspace: std::env::temp_dir(),
             session_dir: None,
+            root_session_dir: None,
             model,
             settings: crate::config::Settings::default(),
             access_mode: "full".into(),
@@ -8522,6 +8624,7 @@ mod tests {
             session_id: "work-queued-403".into(),
             workspace: std::env::temp_dir(),
             session_dir: None,
+            root_session_dir: None,
             model,
             settings,
             access_mode: "full".into(),
@@ -9064,7 +9167,8 @@ mod tests {
                 .messages
                 .iter()
                 .any(|m| m.tool_call_id.as_deref() == Some("ct-x")
-                    && m.content_text().contains("completion cannot be submitted at the same time")),
+                    && m.content_text()
+                        .contains("completion cannot be submitted at the same time")),
             "complete_task must get the mutual-exclusion error result"
         );
         // ask_user 的 question 帧照常发。
@@ -9232,12 +9336,18 @@ mod tests {
         ] {
             let sys = capture_system_message_on_wire(locale).await;
             assert_eq!(
-                sys.matches(&format!("Reply to the user in {lang}.")).count(),
+                sys.matches(&format!("Reply to the user in {lang}."))
+                    .count(),
                 2,
                 "both anchors must name {lang} for locale {locale}: {sys}"
             );
             // 不得出现任何其它语言名（防止首尾不一致）。
-            for other in ["Simplified Chinese", "Traditional Chinese", "Japanese", "English"] {
+            for other in [
+                "Simplified Chinese",
+                "Traditional Chinese",
+                "Japanese",
+                "English",
+            ] {
                 if other != lang {
                     assert!(
                         !sys.contains(&format!("Reply to the user in {other}.")),
@@ -9276,7 +9386,9 @@ mod tests {
             tokio::spawn(async move {
                 let mut served = 0u32;
                 loop {
-                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
                     let mut req = Vec::new();
                     let mut buf = [0u8; 16384];
                     for _ in 0..32 {
@@ -9332,7 +9444,10 @@ mod tests {
             "/ws",
             crate::react::prompt::ask_user_visible(&config.settings.permission),
         );
-        let history = vec![ChatMessage::system(system), ChatMessage::user("do the work")];
+        let history = vec![
+            ChatMessage::system(system),
+            ChatMessage::user("do the work"),
+        ];
 
         // ── 阶段 1：首轮，模型发 ask_user → 挂起 ──
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9384,7 +9499,9 @@ mod tests {
                 "resume #{round}: head + tail = exactly two directives, same as a fresh run: {sys_n}"
             );
             assert_eq!(
-                sys_n.matches(crate::react::prompt::RECENCY_APPENDIX_SENTINEL.trim()).count(),
+                sys_n
+                    .matches(crate::react::prompt::RECENCY_APPENDIX_SENTINEL.trim())
+                    .count(),
                 1,
                 "resume #{round}: the appendix sentinel must appear exactly once: {sys_n}"
             );

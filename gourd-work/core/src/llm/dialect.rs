@@ -40,6 +40,28 @@ pub enum Dialect {
     GeminiGenerate,
 }
 
+/// The protocol a model configuration actually speaks on the wire.
+///
+/// The request builder and every "what can this model express?" decision must
+/// agree on this. Resolving it twice in two places is how the two drift, and a
+/// drift means a capability check reasons about one protocol while the request
+/// is built for another — a level that is then silently dropped, or a 400.
+pub fn effective_dialect(model: &ModelConfig) -> Dialect {
+    if model.official {
+        // 官方模型：按用户显式选的协议走四值白名单，不走 Dialect::resolve 的
+        // 模型名/URL 启发式（那会让「claude-x 模型 + 用户选的 openai 协议」被静默
+        // 改写成 anthropic）。与 `client::with_retries` 写入的归一值保持一致。
+        match model.standard.trim().to_ascii_lowercase().as_str() {
+            "openai-responses" => Dialect::OpenAiResponses,
+            "anthropic" => Dialect::AnthropicMessages,
+            "gemini" => Dialect::GeminiGenerate,
+            _ => Dialect::OpenAiChat,
+        }
+    } else {
+        Dialect::resolve(model)
+    }
+}
+
 impl Dialect {
     /// Resolve the dialect for a model configuration.
     ///
@@ -133,18 +155,38 @@ impl Dialect {
                     let normalised = base
                         .replace(":streamGenerateContent", ":generateContent")
                         .replace(":generatecontent", ":generateContent");
-                    let verb = if stream { ":streamGenerateContent" } else { ":generateContent" };
+                    let verb = if stream {
+                        ":streamGenerateContent"
+                    } else {
+                        ":generateContent"
+                    };
                     let swapped = normalised.replace(":generateContent", verb);
-                    return if stream { with_sse_flag(&swapped) } else { swapped };
+                    return if stream {
+                        with_sse_flag(&swapped)
+                    } else {
+                        swapped
+                    };
                 }
                 let root = if lower.ends_with("/v1beta") || lower.ends_with("/v1") {
                     base.clone()
                 } else {
                     format!("{}/v1beta", base)
                 };
-                let url = format!("{}/models/{}:{}", root, model_id,
-                    if stream { "streamGenerateContent" } else { "generateContent" });
-                if stream { with_sse_flag(&url) } else { url }
+                let url = format!(
+                    "{}/models/{}:{}",
+                    root,
+                    model_id,
+                    if stream {
+                        "streamGenerateContent"
+                    } else {
+                        "generateContent"
+                    }
+                );
+                if stream {
+                    with_sse_flag(&url)
+                } else {
+                    url
+                }
             }
         }
     }
@@ -339,9 +381,7 @@ fn effort_vendor(model: &str) -> EffortVendor {
 /// support tuning thinking depth and ignores output_config.effort".
 fn minimax_supports_effort(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    m.contains("minimax-m4")
-        || m.contains("minimax-m3.1-flash")
-        || m.contains("minimax-m3-1-flash")
+    m.contains("minimax-m4") || m.contains("minimax-m3.1-flash") || m.contains("minimax-m3-1-flash")
 }
 
 /// Decide which thinking shape a model accepts.
@@ -615,11 +655,7 @@ fn openai_chat_messages(messages: &[ChatMessage], replay_reasoning: bool) -> Vec
     for (i, m) in messages.iter().enumerate() {
         match m.role {
             Role::Tool => {
-                let has_images = m
-                    .content
-                    .as_ref()
-                    .map(|c| c.has_images())
-                    .unwrap_or(false);
+                let has_images = m.content.as_ref().map(|c| c.has_images()).unwrap_or(false);
                 let mut tool_msg = json!({
                     "role": "tool",
                     "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
@@ -771,12 +807,18 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
                 // 数组分支，图片以 input_image 形式携带（该分支要求每个 part 都是
                 // InputText/InputImage/InputFile，所以文本 part 用 input_text）。
                 let output: Value = match m.content.as_ref() {
-                    Some(MessageContent::Parts(parts)) if parts.iter().any(|p| matches!(p, ContentPart::ImageUrl { .. })) => {
+                    Some(MessageContent::Parts(parts))
+                        if parts
+                            .iter()
+                            .any(|p| matches!(p, ContentPart::ImageUrl { .. })) =>
+                    {
                         let items: Vec<Value> = parts
                             .iter()
                             .filter_map(|p| match p {
                                 ContentPart::Text { text } => {
-                                    if text.is_empty() { None } else {
+                                    if text.is_empty() {
+                                        None
+                                    } else {
                                         Some(json!({ "type": "input_text", "text": text }))
                                     }
                                 }
@@ -961,14 +1003,20 @@ fn anthropic_content(m: &ChatMessage) -> Value {
                 .iter()
                 .filter_map(|p| match p {
                     ContentPart::Text { text } => {
-                        if text.trim().is_empty() { None } else {
+                        if text.trim().is_empty() {
+                            None
+                        } else {
                             Some(json!({ "type": "text", "text": text }))
                         }
                     }
                     ContentPart::ImageUrl { image_url } => Some(anthropic_image(&image_url.url)),
                 })
                 .collect();
-            if blocks.is_empty() { json!(m.content_text()) } else { json!(blocks) }
+            if blocks.is_empty() {
+                json!(m.content_text())
+            } else {
+                json!(blocks)
+            }
         }
         _ => json!(m.content_text()),
     }
@@ -1357,13 +1405,16 @@ fn gemini_body(req: &DialectRequest) -> Value {
                 // 视觉通道：工具消息携带图片时（read 磁盘图片），Gemini 的
                 // functionResponse 允许 parts 混合 text 与 inlineData（官方
                 // “function calling with images”模式）。纯文本行为不变。
-                let has_images = m.content.as_ref().map(|c| c.has_images()).unwrap_or(false);                let response: Value = if has_images {
+                let has_images = m.content.as_ref().map(|c| c.has_images()).unwrap_or(false);
+                let response: Value = if has_images {
                     if let Some(MessageContent::Parts(parts)) = m.content.as_ref() {
                         let mut out = serde_json::Map::new();
                         let texts: Vec<String> = parts
                             .iter()
                             .filter_map(|p| match p {
-                                ContentPart::Text { text } if !text.is_empty() => Some(text.clone()),
+                                ContentPart::Text { text } if !text.is_empty() => {
+                                    Some(text.clone())
+                                }
                                 _ => None,
                             })
                             .collect();
@@ -1380,8 +1431,12 @@ fn gemini_body(req: &DialectRequest) -> Value {
                         }
                         match images.len() {
                             0 => {}
-                            1 => { out.insert("inlineData".into(), images.pop().unwrap()); }
-                            _ => { out.insert("inlineData".into(), Value::Array(images)); }
+                            1 => {
+                                out.insert("inlineData".into(), images.pop().unwrap());
+                            }
+                            _ => {
+                                out.insert("inlineData".into(), Value::Array(images));
+                            }
                         }
                         Value::Object(out)
                     } else {
@@ -1563,7 +1618,13 @@ impl ToolAccumulator {
 /// and total: the context meter reads 0%, the usage ledger records nothing, and
 /// the compression calibrator never gets a real token count to anchor to, so the
 /// trigger fires on a guess forever.
-fn usage_from(v: &Value, input_keys: &[&str], output_keys: &[&str], total_keys: &[&str], cache_keys: &[&str]) -> Option<UsageInfo> {
+fn usage_from(
+    v: &Value,
+    input_keys: &[&str],
+    output_keys: &[&str],
+    total_keys: &[&str],
+    cache_keys: &[&str],
+) -> Option<UsageInfo> {
     let pick = |keys: &[&str]| -> u64 {
         keys.iter()
             .find_map(|k| v.get(*k).and_then(|n| n.as_u64()))
@@ -1575,7 +1636,11 @@ fn usage_from(v: &Value, input_keys: &[&str], output_keys: &[&str], total_keys: 
     u.total_tokens = pick(total_keys);
     u.cache_read_tokens = pick(cache_keys);
     // A payload with none of these keys is not a usage object at all.
-    if u.prompt_tokens == 0 && u.completion_tokens == 0 && u.total_tokens == 0 && u.cache_read_tokens == 0 {
+    if u.prompt_tokens == 0
+        && u.completion_tokens == 0
+        && u.total_tokens == 0
+        && u.cache_read_tokens == 0
+    {
         return None;
     }
     // Providers that omit `total` still expect the ledger to add up.
@@ -1600,7 +1665,9 @@ fn usage_openai(v: &Value) -> Option<UsageInfo> {
         if let Some(d) = v.get("prompt_tokens_details") {
             let cached = d.get("cached_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
             if cached > 0 {
-                u.prompt_tokens_details = Some(PromptTokensDetails { cached_tokens: cached });
+                u.prompt_tokens_details = Some(PromptTokensDetails {
+                    cached_tokens: cached,
+                });
             }
         }
     }
@@ -1619,7 +1686,10 @@ fn usage_tokens_style(v: &Value) -> Option<UsageInfo> {
     )
     .map(|mut u| {
         // `cache_creation_input_tokens` is Anthropic-only.
-        if let Some(c) = v.get("cache_creation_input_tokens").and_then(|n| n.as_u64()) {
+        if let Some(c) = v
+            .get("cache_creation_input_tokens")
+            .and_then(|n| n.as_u64())
+        {
             u.cache_creation_tokens = c;
         }
         u
@@ -1640,7 +1710,9 @@ fn usage_responses(v: &Value) -> Option<UsageInfo> {
         if let Some(d) = v.get("input_tokens_details") {
             let cached = d.get("cached_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
             if cached > 0 {
-                u.prompt_tokens_details = Some(PromptTokensDetails { cached_tokens: cached });
+                u.prompt_tokens_details = Some(PromptTokensDetails {
+                    cached_tokens: cached,
+                });
             }
         }
     }
@@ -1673,7 +1745,9 @@ impl StreamParser for OpenAiChatParser {
     }
 
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
-        let Some(data) = strip_sse(line) else { return Vec::new() };
+        let Some(data) = strip_sse(line) else {
+            return Vec::new();
+        };
         if data == "[DONE]" {
             return self.acc.terminal();
         }
@@ -1700,11 +1774,18 @@ impl StreamParser for OpenAiChatParser {
             }
         }
 
-        for choice in v.get("choices").and_then(|c| c.as_array()).cloned().unwrap_or_default() {
+        for choice in v
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
             if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
                 self.acc.finish_reason = Some(reason.to_string());
             }
-            let Some(delta) = choice.get("delta") else { continue };
+            let Some(delta) = choice.get("delta") else {
+                continue;
+            };
             if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
                     out.push(StreamEvent::ContentDelta(text.to_string()));
@@ -1731,7 +1812,10 @@ impl StreamParser for OpenAiChatParser {
                 },
             };
             if !text.is_empty() {
-                out.push(StreamEvent::ReasoningDelta { text: text.to_string(), replayable });
+                out.push(StreamEvent::ReasoningDelta {
+                    text: text.to_string(),
+                    replayable,
+                });
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                 for tc in tcs {
@@ -1838,6 +1922,31 @@ pub struct ResponsesParser {
     /// not be dropped — a dropped event is an invisible "tool call vanished" bug,
     /// which is strictly worse than an unnamed call that gets retried.
     unkeyed: Option<u32>,
+    /// Text already emitted from `response.output_text.delta`, keyed by the
+    /// output/content coordinates when those coordinates exist.  Gateways are
+    /// also seen to omit either or both coordinates; those events use a
+    /// synthetic fallback key rather than being silently collapsed into (0, 0).
+    output_text_seen: std::collections::HashMap<TextKey, String>,
+    /// Coordinate aliases created when an unkeyed gateway stream later emits a
+    /// fully keyed final snapshot.  This lets the snapshot dedup the earlier
+    /// unkeyed deltas without changing the standard coordinate path.
+    text_coordinate_aliases: std::collections::HashMap<(u64, u64), TextKey>,
+    text_fallback_by_output: std::collections::HashMap<u64, TextKey>,
+    text_fallback_by_content: std::collections::HashMap<u64, TextKey>,
+    text_fallback_active: Option<TextKey>,
+    next_text_fallback: u64,
+}
+
+/// Identity used for Responses output text.
+///
+/// A coordinate-free event is not equivalent to output 0/content 0: it may be
+/// the second output item in a gateway stream.  Keeping a distinct synthetic
+/// identity gives the parser a conservative, loss-minimising fallback while
+/// retaining exact de-duplication for normal Responses coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TextKey {
+    Coordinates(u64, u64),
+    Fallback(u64),
 }
 
 impl ResponsesParser {
@@ -1850,7 +1959,12 @@ impl ResponsesParser {
     /// structural coordinate to match on — adopts the single slot that was
     /// announced from an item event but never bound, instead of opening a ghost
     /// slot that steals the arguments from the real call.
-    fn resolve_slot(&mut self, call_id: Option<&str>, output_index: Option<u64>, item_id: Option<&str>) -> u32 {
+    fn resolve_slot(
+        &mut self,
+        call_id: Option<&str>,
+        output_index: Option<u64>,
+        item_id: Option<&str>,
+    ) -> u32 {
         let cid = call_id.filter(|s| !s.is_empty());
         let iid = item_id.filter(|s| !s.is_empty());
 
@@ -1935,7 +2049,14 @@ impl ResponsesParser {
     /// `output_item.done`). The react loop tolerates a second
     /// `ToolCallStart`: it never clobbers a known id/name with an empty one and
     /// never drafts a second skeleton card.
-    fn set_identity(&mut self, idx: u32, bind_id: Option<&str>, display_id: Option<&str>, name: Option<&str>, out: &mut Vec<StreamEvent>) {
+    fn set_identity(
+        &mut self,
+        idx: u32,
+        bind_id: Option<&str>,
+        display_id: Option<&str>,
+        name: Option<&str>,
+        out: &mut Vec<StreamEvent>,
+    ) {
         let slot = self.acc.slot(idx);
         let mut name_changed = false;
         if let Some(c) = bind_id.filter(|s| !s.is_empty()) {
@@ -1984,7 +2105,10 @@ impl ResponsesParser {
             return;
         }
         self.args_seen.entry(idx).or_default().push_str(delta);
-        out.push(StreamEvent::ToolCallArgsDelta { index: idx, args: delta.to_string() });
+        out.push(StreamEvent::ToolCallArgsDelta {
+            index: idx,
+            args: delta.to_string(),
+        });
     }
 
     /// Apply a final, complete `arguments` payload.
@@ -2002,16 +2126,210 @@ impl ResponsesParser {
         if args.is_empty() {
             return;
         }
-        let seen_empty = self.args_seen.get(&idx).map(|s| s.is_empty()).unwrap_or(true);
+        let seen_empty = self
+            .args_seen
+            .get(&idx)
+            .map(|s| s.is_empty())
+            .unwrap_or(true);
         let seen_same = self.args_seen.get(&idx).is_some_and(|s| s == args);
         if seen_same {
             return;
         }
         self.args_seen.insert(idx, args.to_string());
         if seen_empty {
-            out.push(StreamEvent::ToolCallArgsDelta { index: idx, args: args.to_string() });
+            out.push(StreamEvent::ToolCallArgsDelta {
+                index: idx,
+                args: args.to_string(),
+            });
         } else {
-            out.push(StreamEvent::ToolCallArgsReplace { index: idx, args: args.to_string() });
+            out.push(StreamEvent::ToolCallArgsReplace {
+                index: idx,
+                args: args.to_string(),
+            });
+        }
+    }
+
+    fn new_text_fallback(&mut self) -> TextKey {
+        let key = TextKey::Fallback(self.next_text_fallback);
+        self.next_text_fallback += 1;
+        self.text_fallback_active = Some(key.clone());
+        key
+    }
+
+    /// Resolve a delta key. Complete coordinates retain the standard exact
+    /// identity. Missing coordinates deliberately use a synthetic identity:
+    /// sequential unkeyed deltas stay one stream, while a later incompatible
+    /// final snapshot can start a new segment instead of being discarded.
+    fn text_key_for_delta(
+        &mut self,
+        output_index: Option<u64>,
+        content_index: Option<u64>,
+    ) -> TextKey {
+        match (output_index, content_index) {
+            (Some(output), Some(content)) => TextKey::Coordinates(output, content),
+            (Some(output), None) => {
+                if let Some(key) = self.text_fallback_by_output.get(&output) {
+                    key.clone()
+                } else {
+                    let key = self.new_text_fallback();
+                    self.text_fallback_by_output.insert(output, key.clone());
+                    key
+                }
+            }
+            (None, Some(content)) => {
+                if let Some(key) = self.text_fallback_by_content.get(&content) {
+                    key.clone()
+                } else {
+                    let key = self.new_text_fallback();
+                    self.text_fallback_by_content.insert(content, key.clone());
+                    key
+                }
+            }
+            (None, None) => self
+                .text_fallback_active
+                .clone()
+                .unwrap_or_else(|| self.new_text_fallback()),
+        }
+    }
+
+    /// Resolve a final snapshot, including aliases from a coordinate-free delta
+    /// stream. A gateway may omit coordinates on deltas and add them only to the
+    /// final event; if the snapshot is a continuation of the fallback stream,
+    /// attach it to that stream so it is not replayed. For an unkeyed snapshot
+    /// that conflicts with the active stream, allocate a new segment: preserving
+    /// visible text is safer than silently dropping a second gateway segment.
+    fn text_key_for_final(
+        &mut self,
+        output_index: Option<u64>,
+        content_index: Option<u64>,
+        text: &str,
+    ) -> TextKey {
+        let exact = match (output_index, content_index) {
+            (Some(output), Some(content)) => Some(TextKey::Coordinates(output, content)),
+            _ => None,
+        };
+        if let Some(key @ TextKey::Coordinates(output, content)) = exact {
+            if let Some(alias) = self.text_coordinate_aliases.get(&(output, content)) {
+                return alias.clone();
+            }
+            if self.output_text_seen.contains_key(&key) {
+                return key;
+            }
+            if let Some(active) = self.text_fallback_active.clone() {
+                if self
+                    .output_text_seen
+                    .get(&active)
+                    .is_some_and(|seen| text.starts_with(seen.as_str()))
+                {
+                    if let TextKey::Coordinates(output, content) = key {
+                        self.text_coordinate_aliases
+                            .insert((output, content), active.clone());
+                    }
+                    return active;
+                }
+            }
+            return key;
+        }
+
+        let mapped = match (output_index, content_index) {
+            (Some(output), None) => self.text_fallback_by_output.get(&output).cloned(),
+            (None, Some(content)) => self.text_fallback_by_content.get(&content).cloned(),
+            (None, None) => self.text_fallback_active.clone(),
+            _ => None,
+        };
+        if let Some(key) = mapped {
+            if self.output_text_seen.get(&key).is_some_and(|seen| {
+                // A snapshot may be a complete earlier segment while the
+                // fallback accumulator already contains a later segment too.
+                // Treat contained snapshots as replay, not as new output.
+                text.starts_with(seen.as_str()) || seen.contains(text)
+            }) {
+                return key;
+            }
+            // A coordinate-free final snapshot that neither continues nor
+            // repeats the active fallback stream is a distinct segment, not a
+            // duplicate. This is the loss-minimising gateway fallback.
+            if matches!((output_index, content_index), (None, None)) {
+                return self.new_text_fallback();
+            }
+            return key;
+        }
+        self.new_text_fallback()
+    }
+
+    /// Apply a streamed text delta and remember its identity so a final text
+    /// snapshot can repair a missing suffix without duplicating delivered bytes.
+    fn apply_text_delta(
+        &mut self,
+        output_index: Option<u64>,
+        content_index: Option<u64>,
+        delta: &str,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let key = self.text_key_for_delta(output_index, content_index);
+        self.output_text_seen
+            .entry(key)
+            .or_default()
+            .push_str(delta);
+        out.push(StreamEvent::ContentDelta(delta.to_string()));
+    }
+
+    /// Final `output_text.done` / completed-message text is authoritative. Emit
+    /// the whole snapshot when no deltas were seen, or only its missing suffix
+    /// when the streamed value is a strict prefix. Complete-coordinate conflicts
+    /// retain the old conservative behaviour; coordinate-free conflicts create
+    /// a new fallback segment so text is never silently lost.
+    fn apply_final_text(
+        &mut self,
+        output_index: Option<u64>,
+        content_index: Option<u64>,
+        text: &str,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let fully_keyed = output_index.is_some() && content_index.is_some();
+        let key = self.text_key_for_final(output_index, content_index, text);
+        let seen = self.output_text_seen.entry(key.clone()).or_default();
+        if text.starts_with(seen.as_str()) {
+            let suffix = &text[seen.len()..];
+            if !suffix.is_empty() {
+                out.push(StreamEvent::ContentDelta(suffix.to_string()));
+            }
+            *seen = text.to_string();
+        } else if !fully_keyed {
+            // This branch is normally handled by text_key_for_final. Keep it as
+            // a defensive guard if a future fallback mapping changes.
+            let key = self.new_text_fallback();
+            self.output_text_seen.insert(key, text.to_string());
+            out.push(StreamEvent::ContentDelta(text.to_string()));
+        }
+    }
+
+    /// Recover final visible text from a Responses message item. Content indexes
+    /// are per message and output indexes disambiguate multiple message items.
+    fn apply_final_message_item(
+        &mut self,
+        output_index: Option<u64>,
+        item: &Value,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        if item.get("type").and_then(|t| t.as_str()) != Some("message") {
+            return;
+        }
+        let Some(parts) = item.get("content").and_then(|c| c.as_array()) else {
+            return;
+        };
+        for (content_index, part) in parts.iter().enumerate() {
+            if part.get("type").and_then(|t| t.as_str()) == Some("output_text") {
+                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                    self.apply_final_text(output_index, Some(content_index as u64), text, out);
+                }
+            }
         }
     }
 
@@ -2034,7 +2352,9 @@ impl StreamParser for ResponsesParser {
     }
 
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
-        let Some(data) = strip_sse(line) else { return Vec::new() };
+        let Some(data) = strip_sse(line) else {
+            return Vec::new();
+        };
         if data == "[DONE]" {
             return self.acc.terminal();
         }
@@ -2047,16 +2367,26 @@ impl StreamParser for ResponsesParser {
         match event_type {
             "response.output_text.delta" => {
                 if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
-                    if !d.is_empty() {
-                        out.push(StreamEvent::ContentDelta(d.to_string()));
-                    }
+                    let output_index = v.get("output_index").and_then(|n| n.as_u64());
+                    let content_index = v.get("content_index").and_then(|n| n.as_u64());
+                    self.apply_text_delta(output_index, content_index, d, &mut out);
+                }
+            }
+            "response.output_text.done" => {
+                let output_index = v.get("output_index").and_then(|n| n.as_u64());
+                let content_index = v.get("content_index").and_then(|n| n.as_u64());
+                if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+                    self.apply_final_text(output_index, content_index, text, &mut out);
                 }
             }
             // Reasoning summaries are the Responses equivalent of a thinking stream.
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                 if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
                     if !d.is_empty() {
-                        out.push(StreamEvent::ReasoningDelta { text: d.to_string(), replayable: false });
+                        out.push(StreamEvent::ReasoningDelta {
+                            text: d.to_string(),
+                            replayable: false,
+                        });
                     }
                 }
             }
@@ -2064,15 +2394,30 @@ impl StreamParser for ResponsesParser {
                 // A function_call item announces id + name up front (.added);
                 // .done carries the FINAL item (id/call_id/name/arguments) and is
                 // the recovery point for streams whose delta events lost their
-                // coordinates, or that never sent any delta at all.
+                // coordinates, or that never sent any delta at all. A completed
+                // message item is also a final text snapshot for gateways that
+                // omit output_text.delta.
                 if let Some(item) = v.get("item") {
+                    let output_index = v.get("output_index").and_then(|o| o.as_u64());
+                    if event_type == "response.output_item.done" {
+                        self.apply_final_message_item(output_index, item, &mut out);
+                    }
                     if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
                         // `call_id` is the API-level handle the tool result must
                         // reference; `id` is the item's own identifier. Bind the
                         // first, display the second when `call_id` is absent.
-                        let call_id = item.get("call_id").and_then(|c| c.as_str()).filter(|s| !s.is_empty());
-                        let item_id = item.get("id").and_then(|i| i.as_str()).filter(|s| !s.is_empty());
-                        let name = item.get("name").and_then(|n| n.as_str()).filter(|s| !s.is_empty());
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|c| c.as_str())
+                            .filter(|s| !s.is_empty());
+                        let item_id = item
+                            .get("id")
+                            .and_then(|i| i.as_str())
+                            .filter(|s| !s.is_empty());
+                        let name = item
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .filter(|s| !s.is_empty());
                         let output_index = v.get("output_index").and_then(|o| o.as_u64());
                         let idx = self.resolve_slot(call_id, output_index, item_id);
                         self.set_identity(idx, call_id, item_id, name, &mut out);
@@ -2105,10 +2450,19 @@ impl StreamParser for ResponsesParser {
                 self.announce(idx, &mut out);
                 // `.done` also carries `name` on some gateways, which may be the
                 // first place the function name appears at all.
-                let name = v.get("name").and_then(|n| n.as_str()).filter(|s| !s.is_empty());
+                let name = v
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|s| !s.is_empty());
                 if name.is_some() {
-                    let call_id = v.get("call_id").and_then(|c| c.as_str()).filter(|s| !s.is_empty());
-                    let item_id = v.get("item_id").and_then(|i| i.as_str()).filter(|s| !s.is_empty());
+                    let call_id = v
+                        .get("call_id")
+                        .and_then(|c| c.as_str())
+                        .filter(|s| !s.is_empty());
+                    let item_id = v
+                        .get("item_id")
+                        .and_then(|i| i.as_str())
+                        .filter(|s| !s.is_empty());
                     self.set_identity(idx, call_id, item_id, name, &mut out);
                 }
                 if let Some(args) = v.get("arguments").and_then(|a| a.as_str()) {
@@ -2118,9 +2472,22 @@ impl StreamParser for ResponsesParser {
             "response.completed" | "response.incomplete" | "response.failed" => {
                 if event_type != "response.completed" {
                     // Surface the provider's reason rather than a bare "stop".
-                    self.acc.finish_reason = Some(event_type.trim_start_matches("response.").to_string());
+                    self.acc.finish_reason =
+                        Some(event_type.trim_start_matches("response.").to_string());
                 }
                 if let Some(resp) = v.get("response") {
+                    // Some gateways send the completed response snapshot but omit
+                    // both output_text.delta and output_item.done. Recover its
+                    // assistant message text before the terminal Done event.
+                    if let Some(items) = resp.get("output").and_then(|o| o.as_array()) {
+                        for (output_index, item) in items.iter().enumerate() {
+                            self.apply_final_message_item(
+                                Some(output_index as u64),
+                                item,
+                                &mut out,
+                            );
+                        }
+                    }
                     if let Some(u) = resp.get("usage") {
                         // Responses uses the Anthropic-style `input_tokens` /
                         // `output_tokens` naming, NOT OpenAI's, despite being an
@@ -2228,7 +2595,9 @@ impl StreamParser for AnthropicParser {
     }
 
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
-        let Some(data) = strip_sse(line) else { return Vec::new() };
+        let Some(data) = strip_sse(line) else {
+            return Vec::new();
+        };
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return Vec::new();
         };
@@ -2251,11 +2620,23 @@ impl StreamParser for AnthropicParser {
                         self.next_tool_index += 1;
                         self.block_to_tool.insert(index, tool_index);
                         let slot = self.acc.slot(tool_index);
-                        let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
-                        let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                        let id = block
+                            .get("id")
+                            .and_then(|i| i.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let name = block
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         self.acc.calls[slot].0 = id.clone();
                         self.acc.calls[slot].1 = name.clone();
-                        out.push(StreamEvent::ToolCallStart { index: tool_index, id, name });
+                        out.push(StreamEvent::ToolCallStart {
+                            index: tool_index,
+                            id,
+                            name,
+                        });
                     }
                 }
             }
@@ -2273,7 +2654,10 @@ impl StreamParser for AnthropicParser {
                         Some("thinking_delta") => {
                             if let Some(t) = delta.get("thinking").and_then(|t| t.as_str()) {
                                 if !t.is_empty() {
-                                    out.push(StreamEvent::ReasoningDelta { text: t.to_string(), replayable: false });
+                                    out.push(StreamEvent::ReasoningDelta {
+                                        text: t.to_string(),
+                                        replayable: false,
+                                    });
                                 }
                             }
                         }
@@ -2282,7 +2666,9 @@ impl StreamParser for AnthropicParser {
                             // OpenAI's `arguments` deltas.
                             if let Some(p) = delta.get("partial_json").and_then(|p| p.as_str()) {
                                 if !p.is_empty() {
-                                    if let Some(tool_index) = self.block_to_tool.get(&index).copied() {
+                                    if let Some(tool_index) =
+                                        self.block_to_tool.get(&index).copied()
+                                    {
                                         out.push(StreamEvent::ToolCallArgsDelta {
                                             index: tool_index,
                                             args: p.to_string(),
@@ -2313,9 +2699,7 @@ impl StreamParser for AnthropicParser {
                             // treating it as a transient fault and retrying a
                             // request that cannot succeed — and from mis-reading
                             // a truncated tool call as "the model truncated".
-                            "max_tokens" | "model_context_window_exceeded" => {
-                                "length".to_string()
-                            }
+                            "max_tokens" | "model_context_window_exceeded" => "length".to_string(),
                             other => other.to_string(),
                         });
                     }
@@ -2396,7 +2780,9 @@ pub struct GeminiParser {
 
 impl StreamParser for GeminiParser {
     fn feed_line(&mut self, line: &str) -> Vec<StreamEvent> {
-        let Some(data) = strip_sse(line) else { return Vec::new() };
+        let Some(data) = strip_sse(line) else {
+            return Vec::new();
+        };
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return Vec::new();
         };
@@ -2416,17 +2802,31 @@ impl StreamParser for GeminiParser {
         if let Some(u) = v.get("usageMetadata") {
             // Gemini's field names differ from OpenAI's; map them explicitly.
             let mut usage = UsageInfo::default();
-            usage.prompt_tokens =
-                u.get("promptTokenCount").and_then(|n| n.as_u64()).unwrap_or(0);
-            usage.completion_tokens =
-                u.get("candidatesTokenCount").and_then(|n| n.as_u64()).unwrap_or(0);
-            usage.total_tokens = u.get("totalTokenCount").and_then(|n| n.as_u64()).unwrap_or(0);
-            usage.cache_read_tokens =
-                u.get("cachedContentTokenCount").and_then(|n| n.as_u64()).unwrap_or(0);
+            usage.prompt_tokens = u
+                .get("promptTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            usage.completion_tokens = u
+                .get("candidatesTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            usage.total_tokens = u
+                .get("totalTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            usage.cache_read_tokens = u
+                .get("cachedContentTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
             self.acc.usage = Some(usage);
         }
 
-        for cand in v.get("candidates").and_then(|c| c.as_array()).cloned().unwrap_or_default() {
+        for cand in v
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
             if let Some(reason) = cand.get("finishReason").and_then(|r| r.as_str()) {
                 // `FINISH_REASON_UNSPECIFIED` (and an empty string) mean "not
                 // finished yet"; only a real reason is a terminal signal.
@@ -2454,21 +2854,30 @@ impl StreamParser for GeminiParser {
                     other => other.to_ascii_lowercase(),
                 });
             }
-            let Some(parts) = cand.get("content").and_then(|c| c.get("parts")).and_then(|p| p.as_array())
+            let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())
             else {
                 continue;
             };
             for part in parts {
                 // `thought: true` marks a reasoning part; it must not be rendered
                 // as answer text.
-                let is_thought = part.get("thought").and_then(|t| t.as_bool()).unwrap_or(false);
+                let is_thought = part
+                    .get("thought")
+                    .and_then(|t| t.as_bool())
+                    .unwrap_or(false);
                 if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
                     if !text.is_empty() {
                         out.push(if is_thought {
                             // Gemini's `thought` part is display-only: Gemini has no
                             // `reasoning_content` request field, so replaying it back
                             // would be an unknown field on the next request.
-                            StreamEvent::ReasoningDelta { text: text.to_string(), replayable: false }
+                            StreamEvent::ReasoningDelta {
+                                text: text.to_string(),
+                                replayable: false,
+                            }
                         } else {
                             StreamEvent::ContentDelta(text.to_string())
                         });
@@ -2477,7 +2886,11 @@ impl StreamParser for GeminiParser {
                 if let Some(fc) = part.get("functionCall") {
                     // Gemini delivers a function call **whole** (name + args in one
                     // part), so start and args are emitted together.
-                    let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                    let name = fc
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                     let idx = self.next_tool_index;
                     self.next_tool_index += 1;
@@ -2488,9 +2901,16 @@ impl StreamParser for GeminiParser {
                     self.acc.calls[slot].0 = id.clone();
                     self.acc.calls[slot].1 = name.clone();
                     if !name.is_empty() {
-                        out.push(StreamEvent::ToolCallStart { index: idx, id, name });
+                        out.push(StreamEvent::ToolCallStart {
+                            index: idx,
+                            id,
+                            name,
+                        });
                         let args_str = args.to_string();
-                        out.push(StreamEvent::ToolCallArgsDelta { index: idx, args: args_str });
+                        out.push(StreamEvent::ToolCallArgsDelta {
+                            index: idx,
+                            args: args_str,
+                        });
                     }
                 }
             }
@@ -2538,15 +2958,27 @@ mod tests {
             Dialect::OpenAiChat
         );
         assert_eq!(
-            Dialect::resolve(&model("openai-responses", "https://api.openai.com/v1", "gpt-5")),
+            Dialect::resolve(&model(
+                "openai-responses",
+                "https://api.openai.com/v1",
+                "gpt-5"
+            )),
             Dialect::OpenAiResponses
         );
         assert_eq!(
-            Dialect::resolve(&model("anthropic", "https://api.anthropic.com", "claude-sonnet-4")),
+            Dialect::resolve(&model(
+                "anthropic",
+                "https://api.anthropic.com",
+                "claude-sonnet-4"
+            )),
             Dialect::AnthropicMessages
         );
         assert_eq!(
-            Dialect::resolve(&model("gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro")),
+            Dialect::resolve(&model(
+                "gemini",
+                "https://generativelanguage.googleapis.com",
+                "gemini-2.5-pro"
+            )),
             Dialect::GeminiGenerate
         );
     }
@@ -2575,7 +3007,11 @@ mod tests {
     #[test]
     fn url_fallback_recovers_a_missing_standard() {
         assert_eq!(
-            Dialect::resolve(&model("", "https://api.anthropic.com/v1/messages", "claude-x")),
+            Dialect::resolve(&model(
+                "",
+                "https://api.anthropic.com/v1/messages",
+                "claude-x"
+            )),
             Dialect::AnthropicMessages
         );
         assert_eq!(
@@ -2583,7 +3019,11 @@ mod tests {
             Dialect::OpenAiResponses
         );
         assert_eq!(
-            Dialect::resolve(&model("", "https://x/v1beta/models/gemini-2.5-pro:generateContent", "gemini-2.5-pro")),
+            Dialect::resolve(&model(
+                "",
+                "https://x/v1beta/models/gemini-2.5-pro:generateContent",
+                "gemini-2.5-pro"
+            )),
             Dialect::GeminiGenerate
         );
     }
@@ -2625,11 +3065,15 @@ mod tests {
             "https://api.openai.com/v1/chat/completions"
         );
         assert_eq!(
-            Dialect::OpenAiResponses.endpoint(&model("openai-responses", "https://api.openai.com/v1", "m"), true),
+            Dialect::OpenAiResponses.endpoint(
+                &model("openai-responses", "https://api.openai.com/v1", "m"),
+                true
+            ),
             "https://api.openai.com/v1/responses"
         );
         assert_eq!(
-            Dialect::AnthropicMessages.endpoint(&model("anthropic", "https://api.anthropic.com", "m"), true),
+            Dialect::AnthropicMessages
+                .endpoint(&model("anthropic", "https://api.anthropic.com", "m"), true),
             "https://api.anthropic.com/v1/messages"
         );
     }
@@ -2638,9 +3082,17 @@ mod tests {
     /// carry `?alt=sse` or the response is a JSON array rather than a stream.
     #[test]
     fn gemini_endpoint_embeds_model_and_sse_flag() {
-        let m = model("gemini", "https://generativelanguage.googleapis.com", "gemini-2.5-pro");
+        let m = model(
+            "gemini",
+            "https://generativelanguage.googleapis.com",
+            "gemini-2.5-pro",
+        );
         let stream = Dialect::GeminiGenerate.endpoint(&m, true);
-        assert!(stream.contains("/models/gemini-2.5-pro:streamGenerateContent"), "{}", stream);
+        assert!(
+            stream.contains("/models/gemini-2.5-pro:streamGenerateContent"),
+            "{}",
+            stream
+        );
         assert!(stream.contains("alt=sse"), "missing alt=sse: {}", stream);
         let plain = Dialect::GeminiGenerate.endpoint(&m, false);
         assert!(plain.contains(":generateContent"), "{}", plain);
@@ -2651,13 +3103,20 @@ mod tests {
     /// A user who pasted the full endpoint must not get a path appended.
     #[test]
     fn a_full_endpoint_url_is_not_extended() {
-        let m = model("anthropic", "https://api.anthropic.com/v1/messages", "claude-x");
+        let m = model(
+            "anthropic",
+            "https://api.anthropic.com/v1/messages",
+            "claude-x",
+        );
         assert_eq!(
             Dialect::AnthropicMessages.endpoint(&m, true),
             "https://api.anthropic.com/v1/messages"
         );
         let m3 = model("openai", "https://x/v1/chat/completions", "g");
-        assert_eq!(Dialect::OpenAiChat.endpoint(&m3, true), "https://x/v1/chat/completions");
+        assert_eq!(
+            Dialect::OpenAiChat.endpoint(&m3, true),
+            "https://x/v1/chat/completions"
+        );
     }
 
     /// Trailing slashes must not produce `//v1/messages`.
@@ -2677,20 +3136,39 @@ mod tests {
     #[test]
     fn auth_headers_follow_the_provider() {
         let m = model("x", "https://h", "m");
-        let anthropic: std::collections::HashMap<_, _> =
-            Dialect::AnthropicMessages.auth_headers(&m).into_iter().collect();
-        assert_eq!(anthropic.get("x-api-key").map(|s| s.as_str()), Some("sk-test"));
-        assert_eq!(anthropic.get("anthropic-version").map(|s| s.as_str()), Some("2023-06-01"));
-        assert!(!anthropic.contains_key("Authorization"), "Anthropic must not get a Bearer header");
+        let anthropic: std::collections::HashMap<_, _> = Dialect::AnthropicMessages
+            .auth_headers(&m)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            anthropic.get("x-api-key").map(|s| s.as_str()),
+            Some("sk-test")
+        );
+        assert_eq!(
+            anthropic.get("anthropic-version").map(|s| s.as_str()),
+            Some("2023-06-01")
+        );
+        assert!(
+            !anthropic.contains_key("Authorization"),
+            "Anthropic must not get a Bearer header"
+        );
 
-        let gemini: std::collections::HashMap<_, _> =
-            Dialect::GeminiGenerate.auth_headers(&m).into_iter().collect();
-        assert_eq!(gemini.get("x-goog-api-key").map(|s| s.as_str()), Some("sk-test"));
+        let gemini: std::collections::HashMap<_, _> = Dialect::GeminiGenerate
+            .auth_headers(&m)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            gemini.get("x-goog-api-key").map(|s| s.as_str()),
+            Some("sk-test")
+        );
         assert!(!gemini.contains_key("Authorization"));
 
         for d in [Dialect::OpenAiChat, Dialect::OpenAiResponses] {
             let h: std::collections::HashMap<_, _> = d.auth_headers(&m).into_iter().collect();
-            assert_eq!(h.get("Authorization").map(|s| s.as_str()), Some("Bearer sk-test"));
+            assert_eq!(
+                h.get("Authorization").map(|s| s.as_str()),
+                Some("Bearer sk-test")
+            );
         }
     }
 
@@ -2701,8 +3179,10 @@ mod tests {
         m.api_key = String::new();
         assert!(Dialect::OpenAiChat.auth_headers(&m).is_empty());
         // Anthropic still needs its version header.
-        let h: std::collections::HashMap<_, _> =
-            Dialect::AnthropicMessages.auth_headers(&m).into_iter().collect();
+        let h: std::collections::HashMap<_, _> = Dialect::AnthropicMessages
+            .auth_headers(&m)
+            .into_iter()
+            .collect();
         assert!(!h.contains_key("x-api-key"));
         assert!(h.contains_key("anthropic-version"));
     }
@@ -2710,7 +3190,11 @@ mod tests {
     // ── Request bodies ────────────────────────────────────────────────────────
 
     fn tool_def() -> ToolDefinition {
-        ToolDefinition::new("read", "Read a file", json!({"type":"object","properties":{}}))
+        ToolDefinition::new(
+            "read",
+            "Read a file",
+            json!({"type":"object","properties":{}}),
+        )
     }
 
     #[test]
@@ -2751,7 +3235,10 @@ mod tests {
             thinking: Some("high".into()),
             ..Default::default()
         };
-        assert_eq!(Dialect::OpenAiChat.request_body(&req)["reasoning_effort"], "high");
+        assert_eq!(
+            Dialect::OpenAiChat.request_body(&req)["reasoning_effort"],
+            "high"
+        );
         assert_eq!(
             Dialect::OpenAiResponses.request_body(&req)["reasoning"]["effort"],
             "high"
@@ -2764,9 +3251,15 @@ mod tests {
         // Gemini thinking field.
         assert!(g["generationConfig"].get("thinkingConfig").is_none());
 
-        let gemini_req = DialectRequest { model: "gemini-2.5-flash".into(), ..req };
+        let gemini_req = DialectRequest {
+            model: "gemini-2.5-flash".into(),
+            ..req
+        };
         let g = Dialect::GeminiGenerate.request_body(&gemini_req);
-        assert_eq!(g["generationConfig"]["thinkingConfig"]["thinkingBudget"], 16384);
+        assert_eq!(
+            g["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            16384
+        );
     }
 
     /// 【报障回归】Claude 4.7 及以后拒绝 `thinking:{type:"enabled"}`，必须发
@@ -2793,7 +3286,10 @@ mod tests {
                 ..Default::default()
             };
             let b = Dialect::AnthropicMessages.request_body(&req);
-            assert_eq!(b["thinking"]["type"], "adaptive", "{model} 必须用 adaptive: {b}");
+            assert_eq!(
+                b["thinking"]["type"], "adaptive",
+                "{model} 必须用 adaptive: {b}"
+            );
             assert!(
                 b["thinking"].get("budget_tokens").is_none(),
                 "{model} 发 budget_tokens 会被 400: {b}"
@@ -2821,17 +3317,29 @@ mod tests {
             // Anthropic 格式：thinking.type + output_config.effort。
             let a = Dialect::AnthropicMessages.request_body(&req);
             assert_eq!(a["thinking"]["type"], "enabled", "{model}: {a}");
-            assert_eq!(a["output_config"]["effort"], "max", "{model} 最高档必须是 max: {a}");
-            assert!(a["thinking"].get("budget_tokens").is_none(), "{model} 无 budget_tokens: {a}");
+            assert_eq!(
+                a["output_config"]["effort"], "max",
+                "{model} 最高档必须是 max: {a}"
+            );
+            assert!(
+                a["thinking"].get("budget_tokens").is_none(),
+                "{model} 无 budget_tokens: {a}"
+            );
 
             // OpenAI chat：thinking 开关 + reasoning_effort。
             let c = Dialect::OpenAiChat.request_body(&req);
             assert_eq!(c["thinking"]["type"], "enabled", "{model}: {c}");
-            assert_eq!(c["reasoning_effort"], "max", "{model} 最高档必须是 max: {c}");
+            assert_eq!(
+                c["reasoning_effort"], "max",
+                "{model} 最高档必须是 max: {c}"
+            );
 
             // Responses：reasoning.effort。
             let r = Dialect::OpenAiResponses.request_body(&req);
-            assert_eq!(r["reasoning"]["effort"], "max", "{model} 最高档必须是 max: {r}");
+            assert_eq!(
+                r["reasoning"]["effort"], "max",
+                "{model} 最高档必须是 max: {r}"
+            );
         }
     }
 
@@ -2847,11 +3355,17 @@ mod tests {
         };
         let a = Dialect::AnthropicMessages.request_body(&req);
         assert_eq!(a["thinking"]["type"], "disabled", "{a}");
-        assert!(a.get("output_config").is_none(), "none 不能当 effort 发: {a}");
+        assert!(
+            a.get("output_config").is_none(),
+            "none 不能当 effort 发: {a}"
+        );
 
         let c = Dialect::OpenAiChat.request_body(&req);
         assert_eq!(c["thinking"]["type"], "disabled", "{c}");
-        assert!(c.get("reasoning_effort").is_none(), "none 不能当 effort 发: {c}");
+        assert!(
+            c.get("reasoning_effort").is_none(),
+            "none 不能当 effort 发: {c}"
+        );
     }
 
     /// DeepSeek 官方映射表把 minimal→low、medium/xhigh→high、ultra→max 折叠掉。
@@ -2951,8 +3465,14 @@ mod tests {
             };
             let b = Dialect::AnthropicMessages.request_body(&req);
             assert_eq!(b["thinking"]["type"], "enabled", "{model}: {b}");
-            assert!(b["thinking"]["budget_tokens"].as_u64().unwrap() > 0, "{model}: {b}");
-            assert!(b.get("output_config").is_none(), "{model} 不认 output_config: {b}");
+            assert!(
+                b["thinking"]["budget_tokens"].as_u64().unwrap() > 0,
+                "{model}: {b}"
+            );
+            assert!(
+                b.get("output_config").is_none(),
+                "{model} 不认 output_config: {b}"
+            );
         }
     }
 
@@ -2983,7 +3503,10 @@ mod tests {
         };
         let b = Dialect::AnthropicMessages.request_body(&req);
         assert_eq!(b["thinking"]["type"], "adaptive", "{b}");
-        assert!(b.get("output_config").is_none(), "无档位时不应注入 effort: {b}");
+        assert!(
+            b.get("output_config").is_none(),
+            "无档位时不应注入 effort: {b}"
+        );
     }
 
     /// effort 只接受文档列出的五个值；未知档位必须省略字段而不是原样透传
@@ -3011,7 +3534,10 @@ mod tests {
             thinking: Some("xhigh".into()),
             ..Default::default()
         };
-        assert_eq!(Dialect::OpenAiChat.request_body(&req)["reasoning_effort"], "xhigh");
+        assert_eq!(
+            Dialect::OpenAiChat.request_body(&req)["reasoning_effort"],
+            "xhigh"
+        );
     }
 
     /// "auto" means provider default: the field must be absent, not `"auto"`.
@@ -3023,7 +3549,10 @@ mod tests {
             thinking: Some("auto".into()),
             ..Default::default()
         };
-        assert!(Dialect::OpenAiChat.request_body(&req).get("reasoning_effort").is_none());
+        assert!(Dialect::OpenAiChat
+            .request_body(&req)
+            .get("reasoning_effort")
+            .is_none());
     }
 
     /// Anthropic's thinking budget must fit inside `max_tokens`, or the API
@@ -3041,7 +3570,12 @@ mod tests {
         let b = Dialect::AnthropicMessages.request_body(&req);
         let budget = b["thinking"]["budget_tokens"].as_u64().unwrap();
         let max = b["max_tokens"].as_u64().unwrap();
-        assert!(budget < max, "budget {} must be < max_tokens {}", budget, max);
+        assert!(
+            budget < max,
+            "budget {} must be < max_tokens {}",
+            budget,
+            max
+        );
     }
 
     /// 【报障同族回归】legacy Claude 选「最高档」必须真的强于 xhigh。
@@ -3061,8 +3595,12 @@ mod tests {
             };
             Dialect::AnthropicMessages.request_body(&req)
         };
-        let xhigh = body_for("xhigh", None)["thinking"]["budget_tokens"].as_u64().unwrap();
-        let max = body_for("max", None)["thinking"]["budget_tokens"].as_u64().unwrap();
+        let xhigh = body_for("xhigh", None)["thinking"]["budget_tokens"]
+            .as_u64()
+            .unwrap();
+        let max = body_for("max", None)["thinking"]["budget_tokens"]
+            .as_u64()
+            .unwrap();
         assert!(max > xhigh, "max({max}) must exceed xhigh({xhigh})");
         // 默认 max_tokens=32000 下必须给正文留出余量：调用处只钳到 max_tokens-1，
         // 那只防 400，挡不住「思考吃光预算、正文为空」。
@@ -3103,7 +3641,11 @@ mod tests {
         let b = Dialect::AnthropicMessages.request_body(&req);
         // System is a top-level string, not a message.
         assert_eq!(b["system"], "you are helpful");
-        assert!(b["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+        assert!(b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system"));
         // max_tokens is mandatory for Anthropic.
         assert!(b["max_tokens"].as_u64().unwrap() > 0);
         // Tools use `input_schema`, not `parameters`.
@@ -3135,12 +3677,18 @@ mod tests {
                     ToolCall {
                         id: "c1".into(),
                         call_type: "function".into(),
-                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                        function: FunctionCall {
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
                     },
                     ToolCall {
                         id: "c2".into(),
                         call_type: "function".into(),
-                        function: FunctionCall { name: "grep".into(), arguments: "{}".into() },
+                        function: FunctionCall {
+                            name: "grep".into(),
+                            arguments: "{}".into(),
+                        },
                     },
                 ]),
                 ChatMessage::tool_result("c1", "one"),
@@ -3153,7 +3701,12 @@ mod tests {
         let last = msgs.last().unwrap();
         assert_eq!(last["role"], "user");
         let blocks = last["content"].as_array().unwrap();
-        assert_eq!(blocks.len(), 2, "both results must share one user turn: {}", last);
+        assert_eq!(
+            blocks.len(),
+            2,
+            "both results must share one user turn: {}",
+            last
+        );
         assert_eq!(blocks[0]["tool_use_id"], "c1");
         assert_eq!(blocks[1]["tool_use_id"], "c2");
         // No two user turns in a row anywhere.
@@ -3190,11 +3743,21 @@ mod tests {
         ] {
             let body = dialect.request_body(&req);
             let turns = body[key].as_array().unwrap();
-            assert_eq!(1, turns.len(), "{label} forwarded two user turns in a row: {turns:?}");
+            assert_eq!(
+                1,
+                turns.len(),
+                "{label} forwarded two user turns in a row: {turns:?}"
+            );
             // Folding must keep both texts, not drop one.
             let flat = serde_json::to_string(&turns[0]).unwrap();
-            assert!(flat.contains("continue"), "{label} lost the first turn: {flat}");
-            assert!(flat.contains("calibration"), "{label} lost the second turn: {flat}");
+            assert!(
+                flat.contains("continue"),
+                "{label} lost the first turn: {flat}"
+            );
+            assert!(
+                flat.contains("calibration"),
+                "{label} lost the second turn: {flat}"
+            );
         }
     }
 
@@ -3211,7 +3774,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 ChatMessage::tool_result("c1", "file body"),
                 ChatMessage::user("[TODO] resume calibration"),
@@ -3223,7 +3789,10 @@ mod tests {
         assert_eq!(3, turns.len(), "user/assistant/merged-user: {turns:?}");
         let blocks = turns[2]["content"].as_array().unwrap();
         assert_eq!(2, blocks.len(), "{blocks:?}");
-        assert_eq!("tool_result", blocks[0]["type"], "tool_result must lead: {blocks:?}");
+        assert_eq!(
+            "tool_result", blocks[0]["type"],
+            "tool_result must lead: {blocks:?}"
+        );
         assert_eq!("text", blocks[1]["type"], "{blocks:?}");
         assert_eq!("c1", blocks[0]["tool_use_id"]);
     }
@@ -3266,10 +3835,17 @@ mod tests {
         };
         let body = Dialect::AnthropicMessages.request_body(&req);
         let turns = body["messages"].as_array().unwrap();
-        assert_eq!(1, turns.len(), "string content blocked the merge: {turns:?}");
+        assert_eq!(
+            1,
+            turns.len(),
+            "string content blocked the merge: {turns:?}"
+        );
         let blocks = turns[0]["content"].as_array().unwrap();
         assert_eq!(2, blocks.len(), "{blocks:?}");
-        assert_eq!("tool_result", blocks[0]["type"], "result must lead: {blocks:?}");
+        assert_eq!(
+            "tool_result", blocks[0]["type"],
+            "result must lead: {blocks:?}"
+        );
         assert_eq!("text", blocks[1]["type"], "{blocks:?}");
     }
 
@@ -3289,8 +3865,13 @@ mod tests {
         assert!(b.get("temperature").is_none(), "{}", b);
         assert!(b.get("thinking").is_some());
 
-        let req2 = DialectRequest { thinking: None, ..req };
-        let t = Dialect::AnthropicMessages.request_body(&req2)["temperature"].as_f64().unwrap();
+        let req2 = DialectRequest {
+            thinking: None,
+            ..req
+        };
+        let t = Dialect::AnthropicMessages.request_body(&req2)["temperature"]
+            .as_f64()
+            .unwrap();
         assert!((t - 0.7).abs() < 1e-6, "temperature {}", t);
     }
 
@@ -3358,13 +3939,24 @@ mod tests {
             model: "claude".into(),
             messages: vec![
                 ChatMessage::user("hi"),
-                ChatMessage { role: Role::Assistant, content: None, tool_calls: None, tool_call_id: None, name: None, reasoning_content: None },
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    reasoning_content: None,
+                },
             ],
             ..Default::default()
         };
         let b = Dialect::AnthropicMessages.request_body(&req);
         let assistant = &b["messages"][1];
-        assert!(!assistant["content"].as_array().unwrap().is_empty(), "{}", assistant);
+        assert!(
+            !assistant["content"].as_array().unwrap().is_empty(),
+            "{}",
+            assistant
+        );
     }
 
     /// 【回归 · MiniMax MaaS 400001】空 assistant 回合的填充块**不得**是空文本。
@@ -3391,7 +3983,9 @@ mod tests {
             ..Default::default()
         };
         let b = Dialect::AnthropicMessages.request_body(&req);
-        let blocks = b["messages"][1]["content"].as_array().expect("content must be a block array");
+        let blocks = b["messages"][1]["content"]
+            .as_array()
+            .expect("content must be a block array");
         assert_eq!(blocks.len(), 1, "{}", b);
         assert_eq!(blocks[0]["type"], "text");
         let text = blocks[0]["text"].as_str().expect("filler must be a string");
@@ -3416,7 +4010,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 ChatMessage::tool_result("c1", "file body"),
             ],
@@ -3424,7 +4021,11 @@ mod tests {
         };
         let b = Dialect::GeminiGenerate.request_body(&req);
         let name = &b["contents"][1]["parts"][0]["functionResponse"]["name"];
-        assert_eq!(name, "read", "name must be recovered from the call id: {}", b);
+        assert_eq!(
+            name, "read",
+            "name must be recovered from the call id: {}",
+            b
+        );
     }
 
     /// 显式 `name` 仍然优先于反查（不破坏未来可能设置 name 的调用方）。
@@ -3438,7 +4039,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 tool_msg,
             ],
@@ -3460,7 +4064,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 ChatMessage::tool_result_with_images(
                     "c1",
@@ -3523,7 +4130,10 @@ mod tests {
         // Responses tools are FLAT, not nested under `function`.
         assert_eq!(b["tools"][0]["name"], "read");
         assert!(b["tools"][0].get("function").is_none(), "{}", b["tools"][0]);
-        assert!(b.get("messages").is_none(), "Responses has no `messages` key");
+        assert!(
+            b.get("messages").is_none(),
+            "Responses has no `messages` key"
+        );
     }
 
     /// Sending `output_text` back out is a hard 400; **every** input item must
@@ -3547,7 +4157,11 @@ mod tests {
         let user_item = &b["input"][0];
         assert_eq!(user_item["content"][0]["type"], "input_text");
         assert_eq!(b["input"][1]["content"][0]["type"], "input_text");
-        assert!(!s.contains("output_text"), "output_text must never be sent as input: {}", s);
+        assert!(
+            !s.contains("output_text"),
+            "output_text must never be sent as input: {}",
+            s
+        );
         assert!(s.contains("function_call_output"), "{}", s);
         assert_eq!(b["input"][2]["call_id"], "c1");
     }
@@ -3580,7 +4194,11 @@ mod tests {
         assert_eq!(call["call_id"], "call_1");
         assert_eq!(call["name"], "read");
         let args = &call["arguments"];
-        assert!(args.is_string(), "arguments must be a string, got: {}", args);
+        assert!(
+            args.is_string(),
+            "arguments must be a string, got: {}",
+            args
+        );
         assert_eq!(args.as_str().unwrap(), "{\"file_path\":\"a.rs\"}");
     }
 
@@ -3594,7 +4212,10 @@ mod tests {
             messages: vec![ChatMessage::assistant_with_tools(vec![ToolCall {
                 id: "call_1".into(),
                 call_type: "function".into(),
-                function: FunctionCall { name: "read".into(), arguments: "{\"a\":".into() },
+                function: FunctionCall {
+                    name: "read".into(),
+                    arguments: "{\"a\":".into(),
+                },
             }])],
             ..Default::default()
         };
@@ -3614,7 +4235,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 ChatMessage::tool_result("c1", "{\"ok\":true}"),
                 ChatMessage::tool_result("c2", "42"),
@@ -3626,7 +4250,11 @@ mod tests {
         assert!(o1.is_string(), "output must be a string, got: {}", o1);
         assert_eq!(o1.as_str().unwrap(), "{\"ok\":true}");
         let o2 = &b["input"][2]["output"];
-        assert!(o2.is_string(), "a bare number must not become a JSON number: {}", o2);
+        assert!(
+            o2.is_string(),
+            "a bare number must not become a JSON number: {}",
+            o2
+        );
         assert_eq!(o2.as_str().unwrap(), "42");
     }
 
@@ -3654,7 +4282,10 @@ mod tests {
         let img_msg = &b["messages"][1];
         assert_eq!(img_msg["role"], "user");
         assert_eq!(img_msg["content"][1]["type"], "image_url");
-        assert_eq!(img_msg["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(
+            img_msg["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
     }
 
     /// 【官方 schema】chat completions deprecated `max_tokens` in favour of
@@ -3669,7 +4300,11 @@ mod tests {
         };
         let b = Dialect::OpenAiChat.request_body(&req);
         assert_eq!(b["max_completion_tokens"], 2048);
-        assert!(b.get("max_tokens").is_none(), "deprecated field must not be sent: {}", b);
+        assert!(
+            b.get("max_tokens").is_none(),
+            "deprecated field must not be sent: {}",
+            b
+        );
     }
 
     /// 【官方 schema】`ReasoningEffort` is
@@ -3749,7 +4384,9 @@ mod tests {
             ],
         );
         assert!(
-            events.iter().any(|e| matches!(e, StreamEvent::Error(m) if m.contains("upstream overloaded"))),
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Error(m) if m.contains("upstream overloaded"))),
             "{:?}",
             events
         );
@@ -3779,17 +4416,30 @@ mod tests {
         let done = events
             .iter()
             .find_map(|e| match e {
-                StreamEvent::Done { finish_reason, usage } => Some((finish_reason.clone(), usage.clone())),
+                StreamEvent::Done {
+                    finish_reason,
+                    usage,
+                } => Some((finish_reason.clone(), usage.clone())),
                 _ => None,
             })
             .expect("incomplete 必须仍然发 Done，否则流永远不终止");
         // max_output_tokens 是 Responses 的 finish_reason:"length"。
-        assert_eq!(done.0, "length", "截断必须映射为 length（react 层据此停止重试）");
+        assert_eq!(
+            done.0, "length",
+            "截断必须映射为 length（react 层据此停止重试）"
+        );
         // usage 必须在终止前送达，否则上下文计量与压缩校准拿不到真实 token 数。
-        assert_eq!(done.1.expect("incomplete 事件上的 usage 不能丢").completion_tokens, 7);
+        assert_eq!(
+            done.1
+                .expect("incomplete 事件上的 usage 不能丢")
+                .completion_tokens,
+            7
+        );
         // 已生成的内容必须保留。
         assert!(
-            events.iter().any(|e| matches!(e, StreamEvent::ContentDelta(t) if t.contains("partial answer"))),
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ContentDelta(t) if t.contains("partial answer"))),
             "{:?}",
             events
         );
@@ -3846,7 +4496,10 @@ mod tests {
         let img = &b["messages"][1];
         assert_eq!(img["role"], "user");
         assert_eq!(img["content"][1]["type"], "image_url");
-        assert_eq!(img["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(
+            img["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
     }
 
     #[test]
@@ -3857,7 +4510,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 ChatMessage::tool_result_with_images(
                     "c1",
@@ -3874,7 +4530,11 @@ mod tests {
         // its `content` must be the plain string form — no nested image block.
         let result_block = &tool_turn["content"][0];
         assert_eq!(result_block["type"], "tool_result");
-        assert_eq!(result_block["content"], "saw it", "tool_result.content must stay a plain string: {}", result_block);
+        assert_eq!(
+            result_block["content"], "saw it",
+            "tool_result.content must stay a plain string: {}",
+            result_block
+        );
         // The image rides as a **sibling** block of the same user turn.
         let img = &tool_turn["content"][1];
         assert_eq!(img["type"], "image");
@@ -3897,7 +4557,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
                 ChatMessage::tool_result_with_images(
                     "c1",
@@ -3918,7 +4581,11 @@ mod tests {
         );
         assert!(result_block["content"].is_string(), "{}", result_block);
         // …but the vision channel is still open: the image is present in the turn.
-        assert!(s.contains("\"type\":\"image\""), "image must survive as a sibling block: {}", b);
+        assert!(
+            s.contains("\"type\":\"image\""),
+            "image must survive as a sibling block: {}",
+            b
+        );
     }
 
     /// 【回归 · MiniMax MaaS 400001】带图片的插话不得产生空 text 块。
@@ -3938,7 +4605,9 @@ mod tests {
             ..Default::default()
         };
         let b = Dialect::AnthropicMessages.request_body(&req);
-        let blocks = b["messages"][0]["content"].as_array().expect("content must be a block array");
+        let blocks = b["messages"][0]["content"]
+            .as_array()
+            .expect("content must be a block array");
         assert!(
             !blocks.iter().any(|x| x["type"] == "text"),
             "empty text block must not reach the wire: {}",
@@ -3964,22 +4633,43 @@ mod tests {
                     ToolCall {
                         id: "c1".into(),
                         call_type: "function".into(),
-                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                        function: FunctionCall {
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
                     },
                     ToolCall {
                         id: "c2".into(),
                         call_type: "function".into(),
-                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                        function: FunctionCall {
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
                     },
                     ToolCall {
                         id: "c3".into(),
                         call_type: "function".into(),
-                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                        function: FunctionCall {
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
                     },
                 ]),
-                ChatMessage::tool_result_with_images("c1", "pic 1", vec!["data:image/png;base64,AAAA".into()]),
-                ChatMessage::tool_result_with_images("c2", "pic 2", vec!["data:image/jpeg;base64,BBBB".into()]),
-                ChatMessage::tool_result_with_images("c3", "pic 3", vec!["data:image/png;base64,CCCC".into()]),
+                ChatMessage::tool_result_with_images(
+                    "c1",
+                    "pic 1",
+                    vec!["data:image/png;base64,AAAA".into()],
+                ),
+                ChatMessage::tool_result_with_images(
+                    "c2",
+                    "pic 2",
+                    vec!["data:image/jpeg;base64,BBBB".into()],
+                ),
+                ChatMessage::tool_result_with_images(
+                    "c3",
+                    "pic 3",
+                    vec!["data:image/png;base64,CCCC".into()],
+                ),
             ],
             ..Default::default()
         };
@@ -3990,8 +4680,18 @@ mod tests {
         assert_eq!(msgs[0]["role"], "assistant");
         for (i, id) in ["c1", "c2", "c3"].iter().enumerate() {
             let m = &msgs[1 + i];
-            assert_eq!(m["role"], "tool", "msg {} must be a tool result: {}", 1 + i, b);
-            assert_eq!(m["tool_call_id"], *id, "tool results must keep declaration order: {}", b);
+            assert_eq!(
+                m["role"],
+                "tool",
+                "msg {} must be a tool result: {}",
+                1 + i,
+                b
+            );
+            assert_eq!(
+                m["tool_call_id"], *id,
+                "tool results must keep declaration order: {}",
+                b
+            );
         }
         // All three images ride ONE user message after the whole tool run.
         let img_msg = &msgs[4];
@@ -4014,9 +4714,16 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
-                ChatMessage::tool_result_with_images("c1", "pic", vec!["data:image/png;base64,AAAA".into()]),
+                ChatMessage::tool_result_with_images(
+                    "c1",
+                    "pic",
+                    vec!["data:image/png;base64,AAAA".into()],
+                ),
                 ChatMessage::user("插话：顺便看下这个"),
             ],
             ..Default::default()
@@ -4024,7 +4731,11 @@ mod tests {
         let b = Dialect::OpenAiChat.request_body(&req);
         let msgs = b["messages"].as_array().unwrap();
         assert_eq!(msgs[1]["role"], "tool");
-        assert_eq!(msgs[2]["role"], "user", "image message must come first: {}", b);
+        assert_eq!(
+            msgs[2]["role"], "user",
+            "image message must come first: {}",
+            b
+        );
         assert_eq!(msgs[2]["content"][1]["type"], "image_url");
         assert_eq!(msgs[3]["role"], "user");
         assert_eq!(msgs[3]["content"], "插话：顺便看下这个");
@@ -4053,13 +4764,11 @@ mod tests {
     fn gemini_function_response_carries_inline_data() {
         let req = DialectRequest {
             model: "gemini".into(),
-            messages: vec![
-                ChatMessage::tool_result_with_images(
-                    "c1",
-                    "saw it",
-                    vec!["data:image/png;base64,AAAA".into()],
-                ),
-            ],
+            messages: vec![ChatMessage::tool_result_with_images(
+                "c1",
+                "saw it",
+                vec!["data:image/png;base64,AAAA".into()],
+            )],
             ..Default::default()
         };
         let b = Dialect::GeminiGenerate.request_body(&req);
@@ -4074,16 +4783,14 @@ mod tests {
     fn gemini_function_response_multi_image_keeps_all() {
         let req = DialectRequest {
             model: "gemini".into(),
-            messages: vec![
-                ChatMessage::tool_result_with_images(
-                    "c1",
-                    "two pics",
-                    vec![
-                        "data:image/png;base64,AAAA".into(),
-                        "data:image/jpeg;base64,BBBB".into(),
-                    ],
-                ),
-            ],
+            messages: vec![ChatMessage::tool_result_with_images(
+                "c1",
+                "two pics",
+                vec![
+                    "data:image/png;base64,AAAA".into(),
+                    "data:image/jpeg;base64,BBBB".into(),
+                ],
+            )],
             ..Default::default()
         };
         let b = Dialect::GeminiGenerate.request_body(&req);
@@ -4107,7 +4814,10 @@ mod tests {
                     ChatMessage::assistant_with_tools(vec![ToolCall {
                         id: "c1".into(),
                         call_type: "function".into(),
-                        function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                        function: FunctionCall {
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
                     }]),
                     ChatMessage::tool_result("c1", "file body"),
                 ],
@@ -4115,7 +4825,10 @@ mod tests {
             };
             let b = dialect.request_body(&req);
             let s = b.to_string();
-            assert!(!s.contains("image"), "plain tool result must not grow image parts: {s}");
+            assert!(
+                !s.contains("image"),
+                "plain tool result must not grow image parts: {s}"
+            );
             assert!(!s.contains("inlineData"), "{s}");
         }
     }
@@ -4130,7 +4843,10 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
-                    function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
                 }]),
             ],
             tools: vec![tool_def()],
@@ -4162,7 +4878,12 @@ mod tests {
             Dialect::GeminiGenerate,
         ] {
             let b = d.request_body(&req);
-            assert!(b.get("tools").is_none(), "{:?} emitted an empty tools array: {}", d, b);
+            assert!(
+                b.get("tools").is_none(),
+                "{:?} emitted an empty tools array: {}",
+                d,
+                b
+            );
         }
     }
 
@@ -4212,14 +4933,22 @@ mod tests {
             ],
         );
         assert_eq!(texts(&events), "Hello");
-        assert!(matches!(&events[2], StreamEvent::ToolCallStart { name, id, .. } if name == "read" && id == "c1"));
+        assert!(
+            matches!(&events[2], StreamEvent::ToolCallStart { name, id, .. } if name == "read" && id == "c1")
+        );
         let args: String = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()), _ => None })
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
             .collect();
         assert_eq!(args, "{\"a\":1}");
         match events.last().unwrap() {
-            StreamEvent::Done { finish_reason, usage } => {
+            StreamEvent::Done {
+                finish_reason,
+                usage,
+            } => {
                 assert_eq!(finish_reason, "tool_calls");
                 assert_eq!(usage.as_ref().unwrap().prompt_tokens, 10);
             }
@@ -4242,7 +4971,10 @@ mod tests {
         assert_eq!(texts(&events), "answer");
         let reasoning: String = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ReasoningDelta { text, .. } => Some(text.as_str()), _ => None })
+            .filter_map(|e| match e {
+                StreamEvent::ReasoningDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
             .collect();
         assert_eq!(reasoning, "thinking…");
     }
@@ -4280,7 +5012,10 @@ mod tests {
         );
         let args: String = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()), _ => None })
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
             .collect();
         assert_eq!(args, "{\"pattern\":\"ab\"}");
     }
@@ -4301,7 +5036,10 @@ mod tests {
         );
         let names: Vec<String> = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ToolCallStart { name, .. } => Some(name.clone()), _ => None })
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart { name, .. } => Some(name.clone()),
+                _ => None,
+            })
             .collect();
         assert_eq!(names, vec![String::new(), "grep".to_string()]);
     }
@@ -4353,11 +5091,17 @@ mod tests {
         );
         let args: String = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()), _ => None })
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
             .collect();
         assert_eq!(args, "{\"p\":1}");
         match events.last().unwrap() {
-            StreamEvent::Done { finish_reason, usage } => {
+            StreamEvent::Done {
+                finish_reason,
+                usage,
+            } => {
                 // `tool_use` must be normalised to `tool_calls` or the ReAct loop
                 // would treat a tool request as a final answer.
                 assert_eq!(finish_reason, "tool_calls");
@@ -4388,17 +5132,26 @@ mod tests {
     /// `end_turn` → `stop`, `max_tokens` → `length`.
     #[test]
     fn anthropic_stop_reasons_are_normalised() {
-        for (anthropic, expected) in [("end_turn", "stop"), ("stop_sequence", "stop"), ("max_tokens", "length")] {
+        for (anthropic, expected) in [
+            ("end_turn", "stop"),
+            ("stop_sequence", "stop"),
+            ("max_tokens", "length"),
+        ] {
             let mut p = Dialect::AnthropicMessages.parser();
             let events = collect(
                 p.as_mut(),
                 &[
-                    &format!("data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\"}}}}", anthropic),
+                    &format!(
+                        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\"}}}}",
+                        anthropic
+                    ),
                     "data: {\"type\":\"message_stop\"}",
                 ],
             );
             match events.last().unwrap() {
-                StreamEvent::Done { finish_reason, .. } => assert_eq!(finish_reason, expected, "{}", anthropic),
+                StreamEvent::Done { finish_reason, .. } => {
+                    assert_eq!(finish_reason, expected, "{}", anthropic)
+                }
                 other => panic!("{:?}", other),
             }
         }
@@ -4433,6 +5186,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn responses_output_text_done_recovers_missing_delta_and_suffix() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_text.done","output_index":0,"content_index":0,"text":"Only final text"}"#,
+                r#"data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"hello "}"#,
+                r#"data: {"type":"response.output_text.done","output_index":1,"content_index":0,"text":"hello world"}"#,
+                r#"data: {"type":"response.completed","response":{}}"#,
+            ],
+        );
+        assert_eq!(texts(&events), "Only final texthello world");
+    }
+
+    #[test]
+    fn responses_unkeyed_text_segments_are_not_collapsed_or_dropped() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_text.delta","delta":"first"}"#,
+                r#"data: {"type":"response.output_text.delta","delta":" second"}"#,
+                r#"data: {"type":"response.output_text.done","text":"first second"}"#,
+                r#"data: {"type":"response.output_text.done","text":"third"}"#,
+                r#"data: {"type":"response.completed","response":{}}"#,
+            ],
+        );
+        assert_eq!(texts(&events), "first secondthird");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::ContentDelta(_)))
+                .count(),
+            3,
+            "the two unkeyed segments and their final snapshot must remain lossless: {events:?}",
+        );
+    }
+
+    #[test]
+    fn responses_coordinate_complete_outputs_remain_independent() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"A"}"#,
+                r#"data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"B"}"#,
+                r#"data: {"type":"response.output_text.done","output_index":0,"content_index":0,"text":"A"}"#,
+                r#"data: {"type":"response.output_text.done","output_index":1,"content_index":0,"text":"B!"}"#,
+                r#"data: {"type":"response.completed","response":{}}"#,
+            ],
+        );
+        assert_eq!(texts(&events), "AB!");
+    }
+
+    #[test]
+    fn responses_completed_message_snapshot_recovers_text_without_deltas() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Recovered answer"}]}]}}"#,
+            ],
+        );
+        assert_eq!(texts(&events), "Recovered answer");
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn responses_output_item_done_recovers_text_without_deltas() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Message snapshot"}]}}"#,
+            ],
+        );
+        assert_eq!(texts(&events), "Message snapshot");
+    }
+
+    #[test]
+    fn responses_completed_snapshot_does_not_duplicate_streamed_or_item_done_text() {
+        let mut p = Dialect::OpenAiResponses.parser();
+        let events = collect(
+            p.as_mut(),
+            &[
+                r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Complete answer"}"#,
+                r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"Complete answer"}]}}"#,
+                r#"data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Complete answer"}]}]}}"#,
+            ],
+        );
+        assert_eq!(texts(&events), "Complete answer");
+    }
+
     /// Verbatim capture of a live `gpt-6.2-sol` stream from api.aionly.com
     /// (2026-12-07, `/v1/responses`, single `get_weather` call). This is the
     /// shape behind the "工具调用参数不完整（todoread）" report on session
@@ -4463,25 +5310,42 @@ mod tests {
             ],
         );
         // Exactly one tool call slot.
-        let starts: Vec<_> = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, name } => Some((*index, id.clone(), name.clone())),
-            _ => None,
-        }).collect();
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart { index, id, name } => {
+                    Some((*index, id.clone(), name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(
             starts.len(),
             1,
             "argument events must land on the slot the .added created, not fork a ghost: {:?}",
             starts
         );
-        assert_eq!(starts[0], (0, "call_bcc8bc1b774f5195a2b5f47900cba927".to_string(), "get_weather".to_string()));
+        assert_eq!(
+            starts[0],
+            (
+                0,
+                "call_bcc8bc1b774f5195a2b5f47900cba927".to_string(),
+                "get_weather".to_string()
+            )
+        );
         // Argument bytes, in order, with nothing appended from the `.done` payloads.
-        let args: String = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { index: 0, args } => Some(args.clone()),
-            _ => None,
-        }).collect();
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { index: 0, args } => Some(args.clone()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(args, r#"{"city":"Beijing"}"#);
         assert!(
-            !events.iter().any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })),
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })),
             "a clean stream must not be rewritten"
         );
         assert!(matches!(events.last().unwrap(), StreamEvent::Done { .. }));
@@ -4513,27 +5377,45 @@ mod tests {
                 r#"data: {"type":"response.completed","response":{}}"#,
             ],
         );
-        let idx = |want: &str| events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, .. } if id == want => Some(*index),
-            _ => None,
-        }).unwrap();
+        let idx = |want: &str| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    StreamEvent::ToolCallStart { index, id, .. } if id == want => Some(*index),
+                    _ => None,
+                })
+                .unwrap()
+        };
         let (a, b, c) = (idx("call_A"), idx("call_B"), idx("call_C"));
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
         assert_eq!((a, b, c), (0, 1, 2));
         let args_of = |i: u32| -> String {
-            events.iter().filter_map(|e| match e {
-                StreamEvent::ToolCallArgsDelta { index, args } if *index == i => Some(args.clone()),
-                _ => None,
-            }).collect()
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::ToolCallArgsDelta { index, args } if *index == i => {
+                        Some(args.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
         };
         assert_eq!(args_of(a), r#"{"file_path":"a.rs"}"#);
         assert_eq!(args_of(b), r#"{"pattern":"abc"}"#);
         assert_eq!(args_of(c), r#"{"content":"hi"}"#);
         // Exactly one start per call: no re-announce, no ghost slot.
-        assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::ToolCallStart { .. })).count(), 3);
-        assert!(!events.iter().any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::ToolCallStart { .. }))
+                .count(),
+            3
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })));
     }
 
     /// Reasoning deltas live in dedicated events, never in output text.
@@ -4567,14 +5449,20 @@ mod tests {
                 "data: {\"type\":\"response.completed\",\"response\":{}}",
             ],
         );
-        let a_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, .. } if id == "A" => Some(*index),
-            _ => None,
-        }).unwrap();
-        let b_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, .. } if id == "B" => Some(*index),
-            _ => None,
-        }).unwrap();
+        let a_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallStart { index, id, .. } if id == "A" => Some(*index),
+                _ => None,
+            })
+            .unwrap();
+        let b_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallStart { index, id, .. } if id == "B" => Some(*index),
+                _ => None,
+            })
+            .unwrap();
         assert_ne!(a_idx, b_idx);
         for e in &events {
             if let StreamEvent::ToolCallArgsDelta { index, args } = e {
@@ -4608,18 +5496,26 @@ mod tests {
             ],
         );
         // Exactly one start, with the real call_id and name.
-        let starts: Vec<_> = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, name } => Some((*index, id.clone(), name.clone())),
-            _ => None,
-        }).collect();
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart { index, id, name } => {
+                    Some((*index, id.clone(), name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(starts.len(), 1, "{:?}", events);
         assert_eq!(starts[0].1, "call_A");
         assert_eq!(starts[0].2, "todoread");
         // Arguments must arrive exactly once ("{}"), NOT doubled by .done/.output_item.done.
-        let args: String = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
-            _ => None,
-        }).collect();
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(args, "{}", "arguments must not be duplicated: {:?}", events);
     }
 
@@ -4636,10 +5532,13 @@ mod tests {
                 "data: {\"type\":\"response.completed\",\"response\":{}}",
             ],
         );
-        let args: String = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
-            _ => None,
-        }).collect();
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(args, "{\"file_path\":\"x.rs\"}");
     }
 
@@ -4659,9 +5558,17 @@ mod tests {
             ],
         );
         // A start must precede the arguments, so no byte is dropped.
-        let first_start = events.iter().position(|e| matches!(e, StreamEvent::ToolCallStart { .. }));
-        let first_args = events.iter().position(|e| matches!(e, StreamEvent::ToolCallArgsDelta { .. }));
-        assert!(first_start.is_some(), "slot must be announced: {:?}", events);
+        let first_start = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::ToolCallStart { .. }));
+        let first_args = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::ToolCallArgsDelta { .. }));
+        assert!(
+            first_start.is_some(),
+            "slot must be announced: {:?}",
+            events
+        );
         assert!(
             first_start.unwrap() < first_args.unwrap(),
             "start must precede the first argument byte: {:?}",
@@ -4669,15 +5576,23 @@ mod tests {
         );
         // The late name must still be announced (re-announce, once).
         assert!(
-            events.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { name, .. } if name == "read")),
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolCallStart { name, .. } if name == "read")),
             "late name must be re-announced: {:?}",
             events
         );
-        let args: String = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(args, "{\"file_path\":\"x.rs\"}", "no byte lost, none doubled");
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            args, "{\"file_path\":\"x.rs\"}",
+            "no byte lost, none doubled"
+        );
     }
 
     /// 【P0-2 回归】网关完全不发 `output_item.added`，只有 arguments 事件。
@@ -4697,14 +5612,19 @@ mod tests {
             ],
         );
         assert!(
-            events.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { .. })),
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolCallStart { .. })),
             "a call must exist even without output_item.added: {:?}",
             events
         );
-        let args: String = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
-            _ => None,
-        }).collect();
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(args, "{\"a\":1}", "no byte dropped: {:?}", events);
     }
 
@@ -4749,17 +5669,29 @@ mod tests {
                 "data: {\"type\":\"response.completed\",\"response\":{}}",
             ],
         );
-        let start_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallStart { index, .. } => Some(*index),
-            _ => None,
-        }).expect("a start must exist");
-        let arg_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { index, .. } => Some(*index),
-            _ => None,
-        }).expect("arguments must arrive");
-        assert_eq!(start_idx, arg_idx, "late call_id must not open a ghost slot: {:?}", events);
+        let start_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallStart { index, .. } => Some(*index),
+                _ => None,
+            })
+            .expect("a start must exist");
+        let arg_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { index, .. } => Some(*index),
+                _ => None,
+            })
+            .expect("arguments must arrive");
+        assert_eq!(
+            start_idx, arg_idx,
+            "late call_id must not open a ghost slot: {:?}",
+            events
+        );
         assert!(
-            !events.iter().any(|e| matches!(e, StreamEvent::ToolCallStart { index, .. } if *index != start_idx)),
+            !events.iter().any(
+                |e| matches!(e, StreamEvent::ToolCallStart { index, .. } if *index != start_idx)
+            ),
             "no extra ghost call may be announced: {:?}",
             events
         );
@@ -4779,15 +5711,26 @@ mod tests {
                 "data: {\"type\":\"response.completed\",\"response\":{}}",
             ],
         );
-        let named: Vec<u32> = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallStart { index, name, .. } if !name.is_empty() => Some(*index),
-            _ => None,
-        }).collect();
-        assert_eq!(named.len(), 2, "the two item events announce exactly two named calls: {:?}", events);
-        let arg_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { index, .. } => Some(*index),
-            _ => None,
-        }).expect("arguments must not be dropped");
+        let named: Vec<u32> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart { index, name, .. } if !name.is_empty() => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named.len(),
+            2,
+            "the two item events announce exactly two named calls: {:?}",
+            events
+        );
+        let arg_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { index, .. } => Some(*index),
+                _ => None,
+            })
+            .expect("arguments must not be dropped");
         assert!(
             !named.contains(&arg_idx),
             "an ambiguous late call_id must not be filed into a real call (it opens its own \
@@ -4811,14 +5754,19 @@ mod tests {
             ],
         );
         assert!(
-            !events.iter().any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })),
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ToolCallArgsReplace { .. })),
             "identical final payload must not emit a replace: {:?}",
             events
         );
-        let args: String = events.iter().filter_map(|e| match e {
-            StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
-            _ => None,
-        }).collect();
+        let args: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(args, "{\"a\":1}", "arguments must not be duplicated");
     }
 
@@ -4836,19 +5784,29 @@ mod tests {
                 "data: {\"type\":\"response.completed\",\"response\":{}}",
             ],
         );
-        let a_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, .. } if id == "call_A" => Some(*index),
-            _ => None,
-        }).unwrap();
-        let b_idx = events.iter().find_map(|e| match e {
-            StreamEvent::ToolCallStart { index, id, .. } if id == "call_B" => Some(*index),
-            _ => None,
-        }).unwrap();
+        let a_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallStart { index, id, .. } if id == "call_A" => Some(*index),
+                _ => None,
+            })
+            .unwrap();
+        let b_idx = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCallStart { index, id, .. } if id == "call_B" => Some(*index),
+                _ => None,
+            })
+            .unwrap();
         assert_ne!(a_idx, b_idx);
         for e in &events {
             if let StreamEvent::ToolCallArgsDelta { index, args } = e {
-                if args.contains("A-args") { assert_eq!(*index, a_idx); }
-                if args.contains("B-args") { assert_eq!(*index, b_idx); }
+                if args.contains("A-args") {
+                    assert_eq!(*index, a_idx);
+                }
+                if args.contains("B-args") {
+                    assert_eq!(*index, b_idx);
+                }
             }
         }
     }
@@ -4866,16 +5824,24 @@ mod tests {
         );
         // A `thought` part must not become answer text.
         assert_eq!(texts(&events), "Hi");
-        assert!(matches!(&events[1], StreamEvent::ReasoningDelta { text, .. } if text == "pondering"));
+        assert!(
+            matches!(&events[1], StreamEvent::ReasoningDelta { text, .. } if text == "pondering")
+        );
         assert!(matches!(&events[2], StreamEvent::ToolCallStart { name, .. } if name == "read"));
         // Gemini sends args whole, so they must still arrive as a delta.
         let args: String = events
             .iter()
-            .filter_map(|e| match e { StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()), _ => None })
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallArgsDelta { args, .. } => Some(args.as_str()),
+                _ => None,
+            })
             .collect();
         assert!(args.contains("\"p\":1"), "{}", args);
         match events.last().unwrap() {
-            StreamEvent::Done { finish_reason, usage } => {
+            StreamEvent::Done {
+                finish_reason,
+                usage,
+            } => {
                 assert_eq!(finish_reason, "stop", "STOP must normalise to stop");
                 let u = usage.as_ref().unwrap();
                 assert_eq!(u.prompt_tokens, 11);
@@ -4895,7 +5861,9 @@ mod tests {
             &["data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{}}}]}}]}"],
         );
         match &events[0] {
-            StreamEvent::ToolCallStart { id, .. } => assert!(!id.is_empty(), "id must be synthesised"),
+            StreamEvent::ToolCallStart { id, .. } => {
+                assert!(!id.is_empty(), "id must be synthesised")
+            }
             other => panic!("{:?}", other),
         }
     }
@@ -4913,8 +5881,14 @@ mod tests {
             Dialect::GeminiGenerate,
         ] {
             let mut p = d.parser();
-            let events = collect(p.as_mut(), &["data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}"]);
-            let dones = events.iter().filter(|e| matches!(e, StreamEvent::Done { .. })).count();
+            let events = collect(
+                p.as_mut(),
+                &["data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}"],
+            );
+            let dones = events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::Done { .. }))
+                .count();
             assert_eq!(dones, 1, "{:?} must emit exactly one Done", d);
         }
     }
@@ -4925,7 +5899,13 @@ mod tests {
     fn done_is_emitted_only_once() {
         let mut p = Dialect::OpenAiChat.parser();
         let events = collect(p.as_mut(), &["data: [DONE]", "data: [DONE]"]);
-        assert_eq!(events.iter().filter(|e| matches!(e, StreamEvent::Done { .. })).count(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::Done { .. }))
+                .count(),
+            1
+        );
     }
 
     /// Malformed JSON, blank lines, SSE comments and unknown event types must all
@@ -4952,7 +5932,10 @@ mod tests {
                 ],
             );
             assert_eq!(
-                events.iter().filter(|e| matches!(e, StreamEvent::Done { .. })).count(),
+                events
+                    .iter()
+                    .filter(|e| matches!(e, StreamEvent::Done { .. }))
+                    .count(),
                 1,
                 "{:?} must still terminate cleanly",
                 d
@@ -5001,7 +5984,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(starts, vec![(0, "read".to_string()), (1, "grep".to_string())]);
+        assert_eq!(
+            starts,
+            vec![(0, "read".to_string()), (1, "grep".to_string())]
+        );
     }
 
     // ─── DeepSeek thinking-mode CoT replay（2026-12）──────────────────────────
@@ -5020,11 +6006,15 @@ mod tests {
 
     /// 一个「带 CoT 的 assistant 轮 + 工具结果」的最小多轮历史。
     fn history_with_reasoning() -> Vec<ChatMessage> {
-        let mut assistant = ChatMessage::assistant_with_reasoning("let me look", "I should read it");
+        let mut assistant =
+            ChatMessage::assistant_with_reasoning("let me look", "I should read it");
         assistant.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
-            function: FunctionCall { name: "read".into(), arguments: "{}".into() },
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
         }]);
         vec![
             ChatMessage::user("task"),
@@ -5131,9 +6121,8 @@ mod tests {
     /// 只有 `reasoning_content` 键来的思考才可回放。
     #[test]
     fn only_reasoning_content_key_is_replayable() {
-        let own = reasoning_events(
-            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"cot\"}}]}",
-        );
+        let own =
+            reasoning_events("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"cot\"}}]}");
         assert!(
             own.iter().any(|e| matches!(
                 e,
@@ -5180,9 +6169,13 @@ mod tests {
             ],
         );
         assert!(
-            anthropic
-                .iter()
-                .any(|e| matches!(e, StreamEvent::ReasoningDelta { replayable: false, .. })),
+            anthropic.iter().any(|e| matches!(
+                e,
+                StreamEvent::ReasoningDelta {
+                    replayable: false,
+                    ..
+                }
+            )),
             "Anthropic thinking 不可回放: {anthropic:?}"
         );
 
@@ -5195,9 +6188,13 @@ mod tests {
             ],
         );
         assert!(
-            responses
-                .iter()
-                .any(|e| matches!(e, StreamEvent::ReasoningDelta { replayable: false, .. })),
+            responses.iter().any(|e| matches!(
+                e,
+                StreamEvent::ReasoningDelta {
+                    replayable: false,
+                    ..
+                }
+            )),
             "Responses reasoning summary 不可回放: {responses:?}"
         );
     }
@@ -5258,7 +6255,8 @@ mod tests {
         assert!(!cut.saw_terminal(), "被掐断的流必须仍可识别");
 
         let mut unspecified = GeminiParser::default();
-        unspecified.feed_line("data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}");
+        unspecified
+            .feed_line("data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}");
         assert!(!unspecified.saw_terminal(), "UNSPECIFIED 不算终止");
 
         let mut empty = GeminiParser::default();
@@ -5275,7 +6273,10 @@ mod tests {
 
         let mut responses = ResponsesParser::default();
         responses.feed_line("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}");
-        assert!(!responses.saw_terminal(), "Responses 仍然只认自己的终止事件");
+        assert!(
+            !responses.saw_terminal(),
+            "Responses 仍然只认自己的终止事件"
+        );
     }
 
     /// 三个非 Gemini 方言的 `saw_terminal()` 只在**自己已经发出终止事件**后为真。
@@ -5289,11 +6290,17 @@ mod tests {
 
         let mut responses = ResponsesParser::default();
         responses.feed_line("data: {\"type\":\"error\",\"message\":\"boom\"}");
-        assert!(responses.saw_terminal(), "Responses 的 error 事件就是它自己的终止");
+        assert!(
+            responses.saw_terminal(),
+            "Responses 的 error 事件就是它自己的终止"
+        );
 
         let mut anthropic = AnthropicParser::default();
         anthropic.feed_line("data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}");
-        assert!(anthropic.saw_terminal(), "Anthropic 的 error 事件就是它自己的终止");
+        assert!(
+            anthropic.saw_terminal(),
+            "Anthropic 的 error 事件就是它自己的终止"
+        );
     }
 
     /// 被掐断（没有任何终止事件）的流必须仍然可判成截断：新加的 `saw_terminal()`
@@ -5315,7 +6322,8 @@ mod tests {
         assert!(!anthropic.saw_terminal(), "Anthropic 半截流必须仍判截断");
 
         let mut gemini = GeminiParser::default();
-        gemini.feed_line("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}");
+        gemini
+            .feed_line("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}");
         assert!(!gemini.saw_terminal(), "Gemini 半截流必须仍判截断");
     }
 

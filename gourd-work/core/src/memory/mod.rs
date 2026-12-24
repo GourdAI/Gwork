@@ -1,4 +1,4 @@
-﻿//! memory — Long-term memory store, compatible with the Java kernel's
+//! memory — Long-term memory store, compatible with the Java kernel's
 //! `MemoryMdData` on-disk format.
 //!
 //! ## Storage format is the contract
@@ -182,7 +182,9 @@ impl MemoryStore {
         if let Some(dir) = TEST_GLOBAL_DIR.with(|slot| slot.borrow().clone()) {
             return Self { dir };
         }
-        Self { dir: Settings::gwork_home().join("memory") }
+        Self {
+            dir: Settings::gwork_home().join("memory"),
+        }
     }
 
     #[cfg(test)]
@@ -193,7 +195,9 @@ impl MemoryStore {
 
     /// Workspace-scoped memory store (`<workspace>/.gwork/memory`).
     pub fn workspace(workspace: &Path) -> Self {
-        Self { dir: workspace.join(".gwork").join("memory") }
+        Self {
+            dir: workspace.join(".gwork").join("memory"),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -227,7 +231,10 @@ impl MemoryStore {
         };
         self.ensure_dir();
         let canonical_key = strip_namespace(
-            &path.file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default(),
+            &path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_default(),
         )
         .ok_or_else(|| anyhow::anyhow!("invalid memory key: {:?}", entry.key))?;
         if entry.key.trim() != canonical_key {
@@ -263,7 +270,11 @@ impl MemoryStore {
         // if another writer wins first, return its rename error rather than
         // corrupting its file.
         let nonce = uuid::Uuid::new_v4();
-        let tmp = self.dir.join(format!(".{}.{}.tmp", sanitize_segment(&canonical_key), nonce));
+        let tmp = self.dir.join(format!(
+            ".{}.{}.tmp",
+            sanitize_segment(&canonical_key),
+            nonce
+        ));
         let write_result = (|| -> anyhow::Result<()> {
             std::fs::write(&tmp, md)?;
             std::fs::rename(&tmp, &path)?;
@@ -284,7 +295,9 @@ impl MemoryStore {
         let dir = self.dir.clone();
         offload(move || {
             let mut entries = Vec::new();
-            let Ok(rd) = std::fs::read_dir(&dir) else { return entries };
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                return entries;
+            };
             for e in rd.flatten() {
                 let p = e.path();
                 if !p.is_file() {
@@ -384,9 +397,14 @@ impl MemoryStore {
     }
 
     /// Apply the same ranking after scopes have been merged and deduplicated.
-    pub fn search_entries(mut all: Vec<MemoryEntry>, query: &str, top_k: usize) -> Vec<MemoryEntry> {
+    pub fn search_entries(
+        mut all: Vec<MemoryEntry>,
+        query: &str,
+        top_k: usize,
+    ) -> Vec<MemoryEntry> {
         all.sort_by(|a, b| {
-            b.importance.cmp(&a.importance)
+            b.importance
+                .cmp(&a.importance)
                 .then_with(|| b.time.cmp(&a.time))
                 .then_with(|| a.key.cmp(&b.key))
         });
@@ -425,7 +443,9 @@ impl MemoryStore {
 
     /// Delete an entry by key. Returns true when a file was removed.
     pub fn delete(&self, key: &str) -> bool {
-        let Some(path) = self.file_for(key) else { return false };
+        let Some(path) = self.file_for(key) else {
+            return false;
+        };
         std::fs::remove_file(&path).is_ok()
     }
 
@@ -550,7 +570,11 @@ impl FieldTokens {
 ///    not one of its bi-grams, so phase 1 cannot see it. Without this pass a
 ///    slightly-off query fragment would drop the entry to zero instead of demoting
 ///    it — the "找不到" half of the complaint.
-fn score_entry(entry: &MemoryEntry, query_lower: &str, tokens: &std::collections::HashSet<String>) -> f64 {
+fn score_entry(
+    entry: &MemoryEntry,
+    query_lower: &str,
+    tokens: &std::collections::HashSet<String>,
+) -> f64 {
     // Identifier lookups are pinned above every scored result. Checked before the
     // token math so a key like `a` (too short to tokenize) still resolves.
     if entry.key.eq_ignore_ascii_case(query_lower) {
@@ -609,11 +633,17 @@ fn load_file(path: &Path) -> LoadOutcome {
         return LoadOutcome::Skipped;
     }
 
-    let file_stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let file_stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     // `name` is authoritative; fall back to the file name for legacy files that
     // predate the field (Java logs a warning and does the same).
-    let store_key = meta.get("name").cloned().unwrap_or_else(|| file_stem.clone());
+    let store_key = meta
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| file_stem.clone());
     if store_key != file_stem {
         // A file whose declared name disagrees with its path is not ours to
         // serve: Java skips it rather than exposing a key that cannot be
@@ -624,8 +654,14 @@ fn load_file(path: &Path) -> LoadOutcome {
         return LoadOutcome::Skipped;
     };
 
-    let importance = meta.get("importance").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let stored_ttl = meta.get("ttl").and_then(|v| v.parse::<i64>().ok()).unwrap_or(DEFAULT_TTL);
+    let importance = meta
+        .get("importance")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let stored_ttl = meta
+        .get("ttl")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_TTL);
     let time = meta.get("time").cloned().unwrap_or_default();
 
     // stored_at falls back to `time`, then to the file mtime (Java
@@ -638,7 +674,11 @@ fn load_file(path: &Path) -> LoadOutcome {
         .or_else(|| meta.get("time").filter(|s| parse_time(s).is_some()))
         .cloned()
         .or_else(|| mtime_string(path));
-    let ttl = if stored_ttl < 0 { LEGACY_PERMANENT_TTL } else { stored_ttl };
+    let ttl = if stored_ttl < 0 {
+        LEGACY_PERMANENT_TTL
+    } else {
+        stored_ttl
+    };
     // Every exposed entry has a finite lease. New/legacy Markdown can carry no
     // `stored_at`; the mtime fallback above is the last trustworthy origin. If
     // the timestamp is unavailable or arithmetic overflows, fail closed rather
@@ -872,7 +912,8 @@ fn expires_at(ttl: i64, stored_at: &str) -> Option<i64> {
         .map(|z| z.timestamp_millis())
         .or_else(|| Some(dt.and_utc().timestamp_millis()))?;
     let ttl_millis = ttl.checked_mul(1000)?;
-    millis.checked_add(ttl_millis)
+    millis
+        .checked_add(ttl_millis)
         .filter(|expires| chrono::DateTime::from_timestamp_millis(*expires).is_some())
 }
 
@@ -900,13 +941,16 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("gwork-memory-{}-{}", tag, std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("gwork-memory-{}-{}", tag, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
         fn store(&self) -> MemoryStore {
-            MemoryStore { dir: self.0.clone() }
+            MemoryStore {
+                dir: self.0.clone(),
+            }
         }
         fn write_raw(&self, file_name: &str, body: &str) {
             std::fs::write(self.0.join(file_name), body).unwrap();
@@ -918,13 +962,21 @@ mod tests {
         }
         fn set_mtime_days_ago(&self, file_name: &str, days: u64) {
             let path = self.0.join(file_name);
-            let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
-            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+            let modified =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
         }
     }
 
     fn days_ago(days: i64) -> String {
-        (chrono::Local::now() - chrono::Duration::days(days)).format(TIME_FORMAT).to_string()
+        (chrono::Local::now() - chrono::Duration::days(days))
+            .format(TIME_FORMAT)
+            .to_string()
     }
 
     impl Drop for Scratch {
@@ -958,8 +1010,16 @@ mod tests {
         assert_eq!(e.importance, 9);
         assert_eq!(e.ttl, 2592000);
         assert_eq!(e.time, ts);
-        assert_eq!(e.kind, MemoryKind::Experience, "legacy files default to experience");
-        assert!(e.content.starts_with("【正文】第一行"), "content={:?}", e.content);
+        assert_eq!(
+            e.kind,
+            MemoryKind::Experience,
+            "legacy files default to experience"
+        );
+        assert!(
+            e.content.starts_with("【正文】第一行"),
+            "content={:?}",
+            e.content
+        );
         assert!(e.content.contains("第二行"), "multi-line body must survive");
     }
 
@@ -976,7 +1036,11 @@ mod tests {
         let all = s.store().load_all();
         assert_eq!(all.len(), 1);
         assert!(all[0].content.contains("before"));
-        assert!(all[0].content.contains("after"), "body after a `---` rule was lost: {:?}", all[0].content);
+        assert!(
+            all[0].content.contains("after"),
+            "body after a `---` rule was lost: {:?}",
+            all[0].content
+        );
     }
 
     #[test]
@@ -1013,8 +1077,14 @@ mod tests {
         assert_eq!(entries[0].ttl, LEGACY_PERMANENT_TTL);
         assert!(entries[0].ttl_known);
         assert!(entries[0].expires_at_epoch_ms.is_some());
-        assert!(!s.0.join("shared__expired.md").exists(), "expired legacy file must be physically removed");
-        assert!(!s.0.join("shared__also_expired.md").exists(), "any negative legacy TTL must expire by the same limit");
+        assert!(
+            !s.0.join("shared__expired.md").exists(),
+            "expired legacy file must be physically removed"
+        );
+        assert!(
+            !s.0.join("shared__also_expired.md").exists(),
+            "any negative legacy TTL must expire by the same limit"
+        );
         assert!(s.0.join("shared__fresh.md").exists());
     }
 
@@ -1034,9 +1104,15 @@ mod tests {
 
         let store = s.store();
         assert!(store.get("time_fallback").is_none());
-        assert!(!s.0.join("shared__time_fallback.md").exists(), "get physically deletes expired legacy files");
+        assert!(
+            !s.0.join("shared__time_fallback.md").exists(),
+            "get physically deletes expired legacy files"
+        );
         assert!(store.load_all().is_empty());
-        assert!(!s.0.join("shared__mtime_fallback.md").exists(), "mtime fallback must be the expiry origin and load_all must clean it");
+        assert!(
+            !s.0.join("shared__mtime_fallback.md").exists(),
+            "mtime fallback must be the expiry origin and load_all must clean it"
+        );
     }
 
     #[test]
@@ -1057,8 +1133,14 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, "mtime_live");
         assert_eq!(entries[0].expires_at_epoch_ms, Some(expected_expiry));
-        assert!(!s.0.join("shared__mtime_old.md").exists(), "91-day mtime must expire and be deleted");
-        assert!(s.0.join("shared__mtime_live.md").exists(), "56-day mtime remains within its 90-day lease");
+        assert!(
+            !s.0.join("shared__mtime_old.md").exists(),
+            "91-day mtime must expire and be deleted"
+        );
+        assert!(
+            s.0.join("shared__mtime_live.md").exists(),
+            "56-day mtime remains within its 90-day lease"
+        );
     }
 
     #[test]
@@ -1070,8 +1152,14 @@ mod tests {
             "shared__priority.md",
             &format!("---\nname: \"shared__priority\"\ntitle: \"priority\"\ntime: \"{time}\"\nimportance: 1\nttl: -4\nstored_at: \"{stored}\"\n---\n\nbody\n", time = older_time, stored = stored_at),
         );
-        let entry = s.store().get("priority").expect("valid stored_at prevents fallback to expired time");
-        assert_eq!(entry.expires_at_epoch_ms, expires_at(LEGACY_PERMANENT_TTL, &stored_at));
+        let entry = s
+            .store()
+            .get("priority")
+            .expect("valid stored_at prevents fallback to expired time");
+        assert_eq!(
+            entry.expires_at_epoch_ms,
+            expires_at(LEGACY_PERMANENT_TTL, &stored_at)
+        );
         assert!(s.0.join("shared__priority.md").exists());
     }
 
@@ -1085,14 +1173,27 @@ mod tests {
         let path = s.0.join("shared__old_but_live.md");
         let original = std::fs::read(&path).unwrap();
         let store = s.store();
-        let first = store.get("old_but_live").expect("56-day legacy entry is within the 90-day lease");
+        let first = store
+            .get("old_but_live")
+            .expect("56-day legacy entry is within the 90-day lease");
         let expected = expires_at(LEGACY_PERMANENT_TTL, &stored).unwrap();
         assert_eq!(first.ttl, LEGACY_PERMANENT_TTL);
         assert_eq!(first.expires_at_epoch_ms, Some(expected));
-        assert!(store.load_all().iter().any(|entry| entry.key == "old_but_live"));
+        assert!(store
+            .load_all()
+            .iter()
+            .any(|entry| entry.key == "old_but_live"));
         let second = store.get("old_but_live").unwrap();
-        assert_eq!(second.expires_at_epoch_ms, Some(expected), "expiry must stay anchored to original stored_at");
-        assert_eq!(std::fs::read(path).unwrap(), original, "read paths must not rewrite legacy files");
+        assert_eq!(
+            second.expires_at_epoch_ms,
+            Some(expected),
+            "expiry must stay anchored to original stored_at"
+        );
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            original,
+            "read paths must not rewrite legacy files"
+        );
     }
 
     /// Expired entries are dropped **and deleted**, matching the Java loader.
@@ -1106,14 +1207,19 @@ mod tests {
         assert!(s.0.join("shared__old.md").exists());
         let all = s.store().load_all();
         assert!(all.is_empty(), "expired entry must not be listed");
-        assert!(!s.0.join("shared__old.md").exists(), "expired file must be cleaned up");
+        assert!(
+            !s.0.join("shared__old.md").exists(),
+            "expired file must be cleaned up"
+        );
     }
 
     /// A live entry with a future expiry reports a usable countdown.
     #[test]
     fn live_entry_reports_expiry() {
         let s = Scratch::new("live");
-        let future = (chrono::Local::now() + chrono::Duration::days(10)).format(TIME_FORMAT).to_string();
+        let future = (chrono::Local::now() + chrono::Duration::days(10))
+            .format(TIME_FORMAT)
+            .to_string();
         s.write_raw(
             "shared__k.md",
             &format!(
@@ -1138,8 +1244,14 @@ mod tests {
             &format!("---\nname: \"shared__boundary\"\ntitle: \"boundary\"\ntime: \"{t}\"\nimportance: 1\nttl: 0\nstored_at: \"{t}\"\n---\n\nbody\n", t = timestamp),
         );
         let path = s.0.join("shared__boundary.md");
-        assert!(s.store().get("boundary").is_none(), "now >= expiry is expired");
-        assert!(!path.exists(), "an entry at its zero-TTL expiry is physically removed");
+        assert!(
+            s.store().get("boundary").is_none(),
+            "now >= expiry is expired"
+        );
+        assert!(
+            !path.exists(),
+            "an entry at its zero-TTL expiry is physically removed"
+        );
     }
 
     #[test]
@@ -1157,8 +1269,14 @@ mod tests {
             "shared__finite.md",
             &format!("---\nname: \"shared__finite\"\ntitle: \"finite\"\ntime: \"{t}\"\nimportance: 1\nttl: {ttl}\nstored_at: \"{t}\"\n---\n\nbody\n", t = stored, ttl = ttl),
         );
-        let entry = s.store().get("finite").expect("unexpired finite TTL remains readable");
-        assert_eq!(entry.ttl, ttl, "only negative TTLs receive legacy normalization");
+        let entry = s
+            .store()
+            .get("finite")
+            .expect("unexpired finite TTL remains readable");
+        assert_eq!(
+            entry.ttl, ttl,
+            "only negative TTLs receive legacy normalization"
+        );
         assert_eq!(entry.expires_at_epoch_ms, expires_at(ttl, &stored));
         assert!(entry.expires_at_epoch_ms.unwrap() > now_millis());
     }
@@ -1172,7 +1290,10 @@ mod tests {
             "shared__k.md",
             &format!("---\nname: \"shared__k\"\ntitle: \"t\"\ntime: \"{time}\"\nimportance: 1\nttl: 60\n---\n\nbody\n", time = old),
         );
-        assert!(s.store().load_all().is_empty(), "must expire via the `time` fallback");
+        assert!(
+            s.store().load_all().is_empty(),
+            "must expire via the `time` fallback"
+        );
     }
 
     #[test]
@@ -1251,9 +1372,18 @@ mod tests {
     /// kernel) accepts.
     #[test]
     fn memory_kind_values_round_trip_and_invalid_legacy_values_default_to_experience() {
-        assert_eq!(MemoryKind::parse(Some("user_preference")), MemoryKind::UserPreference);
-        assert_eq!(MemoryKind::parse(Some("project_rule")), MemoryKind::ProjectRule);
-        assert_eq!(MemoryKind::parse(Some("experience")), MemoryKind::Experience);
+        assert_eq!(
+            MemoryKind::parse(Some("user_preference")),
+            MemoryKind::UserPreference
+        );
+        assert_eq!(
+            MemoryKind::parse(Some("project_rule")),
+            MemoryKind::ProjectRule
+        );
+        assert_eq!(
+            MemoryKind::parse(Some("experience")),
+            MemoryKind::Experience
+        );
         assert_eq!(MemoryKind::parse(Some("unknown")), MemoryKind::Experience);
         assert_eq!(MemoryKind::UserPreference.ttl_seconds(), 365 * 86400);
         assert_eq!(MemoryKind::ProjectRule.ttl_seconds(), 180 * 86400);
@@ -1282,25 +1412,41 @@ mod tests {
             "shared__invalid_kind.md",
             "---\nname: \"shared__invalid_kind\"\ntitle: \"legacy\"\ntime: \"__NOW__\"\nimportance: 1\nttl: 2592000\nkind: nonsense\n---\n\nbody\n",
         );
-        assert_eq!(s.store().get("missing_kind").unwrap().kind, MemoryKind::Experience);
-        assert_eq!(s.store().get("invalid_kind").unwrap().kind, MemoryKind::Experience);
+        assert_eq!(
+            s.store().get("missing_kind").unwrap().kind,
+            MemoryKind::Experience
+        );
+        assert_eq!(
+            s.store().get("invalid_kind").unwrap().kind,
+            MemoryKind::Experience
+        );
     }
 
     #[test]
     fn store_rejects_lossy_key_aliases_and_allows_canonical_updates() {
         let s = Scratch::new("key-collision");
         let store = s.store();
-        store.store(&entry_with("team_api", "team_api", "first fact")).unwrap();
+        store
+            .store(&entry_with("team_api", "team_api", "first fact"))
+            .unwrap();
         assert_eq!(store.get("team_api").unwrap().content, "first fact");
-        assert!(store.store(&entry_with("team:api", "team:api", "ambiguous fact")).is_err());
+        assert!(store
+            .store(&entry_with("team:api", "team:api", "ambiguous fact"))
+            .is_err());
 
-        store.store(&entry_with("team_api", "team_api", "second fact")).unwrap();
+        store
+            .store(&entry_with("team_api", "team_api", "second fact"))
+            .unwrap();
         assert_eq!(store.get("team_api").unwrap().content, "second fact");
 
         let truncated = "x".repeat(128);
         let long_key = "x".repeat(129);
-        assert!(store.store(&entry_with(&long_key, "long", "ambiguous long fact")).is_err());
-        store.store(&entry_with(&truncated, "long", "long fact")).unwrap();
+        assert!(store
+            .store(&entry_with(&long_key, "long", "ambiguous long fact"))
+            .is_err());
+        store
+            .store(&entry_with(&truncated, "long", "long fact"))
+            .unwrap();
         assert_eq!(store.get(&truncated).unwrap().content, "long fact");
     }
 
@@ -1321,16 +1467,28 @@ mod tests {
         }
         barrier.wait();
         let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-        assert!(results.iter().all(Result::is_ok), "same-key updates should be atomic and independent: {results:?}");
-        let loaded = store.get("same_key").expect("one complete final entry must remain");
+        assert!(
+            results.iter().all(Result::is_ok),
+            "same-key updates should be atomic and independent: {results:?}"
+        );
+        let loaded = store
+            .get("same_key")
+            .expect("one complete final entry must remain");
         assert!(
             (loaded.title == "writer-a" && loaded.content == "complete-a")
                 || (loaded.title == "writer-b" && loaded.content == "complete-b"),
             "file must contain one whole writer version, not interleaved data: {loaded:?}"
         );
-        assert!(std::fs::read_dir(&scratch.0).unwrap().all(|entry| {
-            !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")
-        }), "temporary files must be cleaned up after successful writes");
+        assert!(
+            std::fs::read_dir(&scratch.0).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            }),
+            "temporary files must be cleaned up after successful writes"
+        );
     }
 
     #[test]
@@ -1353,9 +1511,16 @@ mod tests {
         assert_eq!(all.len(), 1);
         let got = &all[0];
         assert_eq!(got.key, entry.key);
-        assert_eq!(got.title, entry.title, "quotes/backslashes must survive escaping");
+        assert_eq!(
+            got.title, entry.title,
+            "quotes/backslashes must survive escaping"
+        );
         assert_eq!(got.importance, 7);
-        assert!(got.content.contains("分隔线之后"), "body after a rule must survive: {:?}", got.content);
+        assert!(
+            got.content.contains("分隔线之后"),
+            "body after a rule must survive: {:?}",
+            got.content
+        );
     }
 
     #[test]
@@ -1400,7 +1565,12 @@ mod tests {
             assert!(!s.0.parent().unwrap().join("escaped.md").exists());
         }
         for f in std::fs::read_dir(&s.0).unwrap().flatten() {
-            assert_eq!(f.path().parent().unwrap(), s.0, "file written outside the store: {:?}", f.path());
+            assert_eq!(
+                f.path().parent().unwrap(),
+                s.0,
+                "file written outside the store: {:?}",
+                f.path()
+            );
         }
     }
 
@@ -1433,8 +1603,12 @@ mod tests {
     fn get_resolves_a_key_that_was_sanitized_on_the_way_in() {
         let s = Scratch::new("get-sanitized");
         let store = s.store();
-        store.store(&entry_with("a_b", "标题", "正文内容")).expect("write");
-        let got = store.get("a:b").expect("get must resolve the normalized key");
+        store
+            .store(&entry_with("a_b", "标题", "正文内容"))
+            .expect("write");
+        let got = store
+            .get("a:b")
+            .expect("get must resolve the normalized key");
         assert_eq!(got.title, "标题");
         assert_eq!(got.content, "正文内容");
     }
@@ -1447,8 +1621,12 @@ mod tests {
         let store = s.store();
         let long_key = "k".repeat(200);
         let stored_key = "k".repeat(128);
-        store.store(&entry_with(&stored_key, "t", "body")).expect("write");
-        let got = store.get(&long_key).expect("get must resolve the truncated key");
+        store
+            .store(&entry_with(&stored_key, "t", "body"))
+            .expect("write");
+        let got = store
+            .get(&long_key)
+            .expect("get must resolve the truncated key");
         assert_eq!(got.content, "body");
     }
 
@@ -1465,8 +1643,14 @@ mod tests {
             "shared__old.md",
             "---\nname: \"shared__old\"\ntitle: \"t\"\ntime: \"2000-01-01 00:00:00\"\nimportance: 1\nttl: 60\nstored_at: \"2000-01-01 00:00:00\"\n---\n\nbody\n",
         );
-        assert!(store.get("old").is_none(), "expired entry must not be recalled");
-        assert!(!s.0.join("shared__old.md").exists(), "expired file must be cleaned up");
+        assert!(
+            store.get("old").is_none(),
+            "expired entry must not be recalled"
+        );
+        assert!(
+            !s.0.join("shared__old.md").exists(),
+            "expired file must be cleaned up"
+        );
     }
 
     /// `get` must not resurrect an entry whose declared name disagrees with its
@@ -1525,7 +1709,10 @@ mod tests {
         );
         let hits = s.store().search("构建 缓存", 10);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].key, "two", "the entry matching both words must rank first");
+        assert_eq!(
+            hits[0].key, "two",
+            "the entry matching both words must rank first"
+        );
     }
 
     /// An exact key match is pinned above prose that shares more words. This is
@@ -1544,7 +1731,10 @@ mod tests {
         );
         let hits = s.store().search("build_cache", 10);
         assert!(!hits.is_empty());
-        assert_eq!(hits[0].key, "build_cache", "exact key must win over a higher-scoring prose match");
+        assert_eq!(
+            hits[0].key, "build_cache",
+            "exact key must win over a higher-scoring prose match"
+        );
     }
 
     /// A word that appears only in the title must be findable. This is the Java
@@ -1577,7 +1767,10 @@ mod tests {
             "---\nname: \"shared__b\"\ntitle: \"构建\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nbody\n",
         );
         let hits = s.store().search("构建脚", 10);
-        assert!(!hits.is_empty(), "a near-miss fragment must still find the entry");
+        assert!(
+            !hits.is_empty(),
+            "a near-miss fragment must still find the entry"
+        );
         assert_eq!(hits[0].key, "a", "the closer match ranks first");
     }
 
@@ -1611,12 +1804,24 @@ mod tests {
             );
         }
         let store = s.store();
-        let first: Vec<String> = store.search("同样", 10).iter().map(|e| e.key.clone()).collect();
+        let first: Vec<String> = store
+            .search("同样", 10)
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
         for _ in 0..3 {
-            let again: Vec<String> = store.search("同样", 10).iter().map(|e| e.key.clone()).collect();
+            let again: Vec<String> = store
+                .search("同样", 10)
+                .iter()
+                .map(|e| e.key.clone())
+                .collect();
             assert_eq!(first, again, "ranking must be stable across calls");
         }
-        assert_eq!(first, vec!["aaa", "mmm", "zzz"], "ties break on key, ascending");
+        assert_eq!(
+            first,
+            vec!["aaa", "mmm", "zzz"],
+            "ties break on key, ascending"
+        );
     }
 
     /// `search` is case-insensitive; `get` is deliberately NOT.
@@ -1637,10 +1842,17 @@ mod tests {
             "---\nname: \"shared__mixed_case_key\"\ntitle: \"Rust Kernel\"\ntime: \"__NOW__\"\nimportance: 5\nttl: -1\n---\n\nTokio runtime notes.\n",
         );
         let store = s.store();
-        assert_eq!(store.search("RUST KERNEL", 10).len(), 1, "search folds case");
+        assert_eq!(
+            store.search("RUST KERNEL", 10).len(),
+            1,
+            "search folds case"
+        );
         assert_eq!(store.search("tokio", 10).len(), 1);
         assert!(store.get("mixed_case_key").is_some(), "exact key resolves");
-        assert!(store.get("MIXED_CASE_KEY").is_none(), "get stays case-sensitive, matching Java");
+        assert!(
+            store.get("MIXED_CASE_KEY").is_none(),
+            "get stays case-sensitive, matching Java"
+        );
     }
 
     fn entry_with(key: &str, title: &str, content: &str) -> MemoryEntry {
@@ -1690,7 +1902,11 @@ mod real_corpus_tests {
     fn corpus_dir() -> Option<PathBuf> {
         let dir = std::env::var_os("GWORK_SMOKE_DIR")?;
         let p = PathBuf::from(dir);
-        if p.is_dir() { Some(p) } else { None }
+        if p.is_dir() {
+            Some(p)
+        } else {
+            None
+        }
     }
 
     /// Open the copied corpus, or bail out of the test when unset.
@@ -1763,8 +1979,10 @@ mod real_corpus_tests {
                 *freq.entry(w.to_string()).or_insert(0) += 1;
             }
         }
-        let mut hits: Vec<(String, usize)> =
-            freq.into_iter().filter(|(_, n)| (10..=200).contains(n)).collect();
+        let mut hits: Vec<(String, usize)> = freq
+            .into_iter()
+            .filter(|(_, n)| (10..=200).contains(n))
+            .collect();
         // Sort so the choice is deterministic across runs.
         hits.sort();
         hits.into_iter().next().map(|(w, _)| w)
@@ -1787,12 +2005,18 @@ mod real_corpus_tests {
                 run.clear();
             }
         }
-        if run.chars().count() >= min_len { Some(run) } else { None }
+        if run.chars().count() >= min_len {
+            Some(run)
+        } else {
+            None
+        }
     }
 
     /// First underscore-delimited key segment of at least `min_len` chars.
     fn first_long_key_segment(key: &str, min_len: usize) -> Option<String> {
-        key.split('_').find(|p| p.chars().count() >= min_len).map(|s| s.to_string())
+        key.split('_')
+            .find(|p| p.chars().count() >= min_len)
+            .map(|s| s.to_string())
     }
 
     /// Guard: the corpus is real and fully readable. Without this, every "found"
@@ -1814,12 +2038,23 @@ mod real_corpus_tests {
         // Settle expiry deletions before taking the file count (see doc comment).
         let entries = store.load_all();
         let files = std::fs::read_dir(&dir)
-            .map(|rd| rd.flatten().filter(|e| e.path().extension().map(|x| x == "md").unwrap_or(false)).count())
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().map(|x| x == "md").unwrap_or(false))
+                    .count()
+            })
             .unwrap_or(0);
 
-        assert!(files > 50, "expected a real corpus (>50 .md files), got {}", files);
-        assert_eq!(entries.len(), files,
-            "every .md file must load; a gap means entries are being silently skipped");
+        assert!(
+            files > 50,
+            "expected a real corpus (>50 .md files), got {}",
+            files
+        );
+        assert_eq!(
+            entries.len(),
+            files,
+            "every .md file must load; a gap means entries are being silently skipped"
+        );
     }
 
     /// The reported failure, on real data: a mixed-script multi-word query.
@@ -1838,10 +2073,17 @@ mod real_corpus_tests {
             let q = query.to_lowercase();
             e.content.to_lowercase().contains(&q) || e.title.to_lowercase().contains(&q)
         });
-        assert!(!verbatim, "fixture check: the whole query must not appear verbatim");
+        assert!(
+            !verbatim,
+            "fixture check: the whole query must not appear verbatim"
+        );
 
         let hits = store.search(query, 10);
-        assert!(!hits.is_empty(), "multi-word query must find something: {}", query);
+        assert!(
+            !hits.is_empty(),
+            "multi-word query must find something: {}",
+            query
+        );
 
         // Non-empty is not enough — the top hit has to be about the query, or the
         // change merely replaced "nothing" with "noise".
@@ -1864,15 +2106,21 @@ mod real_corpus_tests {
         let entries = store.load_all();
         let mut checked = 0;
         for e in &entries {
-            let Some(probe) = first_cjk_phrase(&e.title, 3) else { continue };
+            let Some(probe) = first_cjk_phrase(&e.title, 3) else {
+                continue;
+            };
             let hits = store.search(&probe, 20);
             assert!(
                 hits.iter().any(|h| h.key == e.key),
                 "CJK title phrase {:?} must recall its own entry: {} / {}",
-                probe, e.key, e.title
+                probe,
+                e.key,
+                e.title
             );
             checked += 1;
-            if checked >= 30 { break; }
+            if checked >= 30 {
+                break;
+            }
         }
         assert!(checked > 0, "expected to check some title phrases");
     }
@@ -1886,15 +2134,20 @@ mod real_corpus_tests {
         let entries = store.load_all();
         let mut checked = 0;
         for e in &entries {
-            let Some(probe) = first_long_key_segment(&e.key, 8) else { continue };
+            let Some(probe) = first_long_key_segment(&e.key, 8) else {
+                continue;
+            };
             let hits = store.search(&probe, 20);
             assert!(
                 hits.iter().any(|h| h.key == e.key),
                 "key fragment {:?} must recall its own entry: {}",
-                probe, e.key
+                probe,
+                e.key
             );
             checked += 1;
-            if checked >= 30 { break; }
+            if checked >= 30 {
+                break;
+            }
         }
         assert!(checked > 0, "expected to check some key fragments");
     }
@@ -1905,7 +2158,8 @@ mod real_corpus_tests {
     #[test]
     fn noisy_fragment_probe_is_a_ranking_issue_not_a_miss() {
         let Some(store) = store() else { return };
-        let victim = "gourdwork_rust_five_usability_defects_maxturns_steer_stop_subagent_compression";
+        let victim =
+            "gourdwork_rust_five_usability_defects_maxturns_steer_stop_subagent_compression";
         if !store.load_all().iter().any(|e| e.key == victim) {
             return; // corpus differs; this sample is illustrative, not universal
         }
@@ -1913,14 +2167,26 @@ mod real_corpus_tests {
 
         // "d-wo" comes from "gourd-work"; it tokenizes to just "wo" (single-char
         // runs and hyphens are not indexed), which occurs in 154/190 files.
-        assert!(!recalls("d-wo", 20), "reproduces the first smoke failure at limit 20");
-        assert!(recalls("d-wo", 190),
-            "widening the limit must recall it — proof the entry was always a candidate");
+        assert!(
+            !recalls("d-wo", 20),
+            "reproduces the first smoke failure at limit 20"
+        );
+        assert!(
+            recalls("d-wo", 190),
+            "widening the limit must recall it — proof the entry was always a candidate"
+        );
 
         // Same entry, complete words, no widened limit needed.
-        assert!(recalls("gourd-work", 20), "a complete English word must recall");
+        assert!(
+            recalls("gourd-work", 20),
+            "a complete English word must recall"
+        );
         for probe in ["maxturns", "subagent"] {
-            assert!(recalls(probe, 20), "complete key segment {:?} must recall", probe);
+            assert!(
+                recalls(probe, 20),
+                "complete key segment {:?} must recall",
+                probe
+            );
         }
     }
 
@@ -1937,19 +2203,30 @@ mod real_corpus_tests {
         // and the previous sentinel `zzzqqqxxx` was eventually recorded *into* the
         // corpus by exactly that path, flipping this guard from green to red.
         let absent = absent_term(&hay, None).expect("corpus must admit an absent term");
-        assert!(store.search(&absent, 20).is_empty(),
-            "term verified absent from the corpus must not match: {}", absent);
+        assert!(
+            store.search(&absent, 20).is_empty(),
+            "term verified absent from the corpus must not match: {}",
+            absent
+        );
 
-        let second = absent_term(&hay, Some(&absent)).expect("corpus must admit a second absent term");
-        assert!(store.search(&format!("{} {}", absent, second), 20).is_empty(),
-            "a multi-word query whose every token is absent must return nothing");
+        let second =
+            absent_term(&hay, Some(&absent)).expect("corpus must admit a second absent term");
+        assert!(
+            store
+                .search(&format!("{} {}", absent, second), 20)
+                .is_empty(),
+            "a multi-word query whose every token is absent must return nothing"
+        );
 
         // Counter-assertion: a term that really occurs must match. Without this,
         // "returns nothing" would also pass if search were broken outright —
         // which is how a guard can report precision while measuring nothing.
         let present = present_term(&store).expect("corpus must admit a present term");
-        assert!(!store.search(&present, 20).is_empty(),
-            "a term that really exists in the corpus must match: {}", present);
+        assert!(
+            !store.search(&present, 20).is_empty(),
+            "a term that really exists in the corpus must match: {}",
+            present
+        );
     }
 
     /// Exact-key recall over the whole real library. The counterpart to the
@@ -1962,7 +2239,11 @@ mod real_corpus_tests {
         assert!(!entries.is_empty());
         for e in &entries {
             let got = store.get(&e.key);
-            assert!(got.is_some(), "an existing key must be recallable: {}", e.key);
+            assert!(
+                got.is_some(),
+                "an existing key must be recallable: {}",
+                e.key
+            );
             assert_eq!(got.unwrap().key, e.key);
         }
     }
@@ -1974,10 +2255,21 @@ mod real_corpus_tests {
     fn ranking_is_stable_across_calls() {
         let Some(store) = store() else { return };
         let query = "rust 内核 修复";
-        let first: Vec<String> = store.search(query, 10).iter().map(|e| e.key.clone()).collect();
+        let first: Vec<String> = store
+            .search(query, 10)
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
         for _ in 0..5 {
-            let again: Vec<String> = store.search(query, 10).iter().map(|e| e.key.clone()).collect();
-            assert_eq!(first, again, "identical query must produce identical ordering");
+            let again: Vec<String> = store
+                .search(query, 10)
+                .iter()
+                .map(|e| e.key.clone())
+                .collect();
+            assert_eq!(
+                first, again,
+                "identical query must produce identical ordering"
+            );
         }
     }
 
@@ -2029,7 +2321,9 @@ mod real_corpus_tests {
                 continue;
             }
             // Format: `<HIT|MISS>\t<query>` — tab-delimited so queries may contain spaces.
-            let Some((verdict, query)) = line.split_once('\t') else { continue };
+            let Some((verdict, query)) = line.split_once('\t') else {
+                continue;
+            };
             let expected_hit = match verdict {
                 "HIT" => true,
                 "MISS" => false,
@@ -2038,13 +2332,20 @@ mod real_corpus_tests {
             let rust_hit = !store.search(query, 20).is_empty();
             compared += 1;
             if rust_hit != expected_hit {
-                disagreements.push(format!("query={:?} rust={} java={}", query, rust_hit, expected_hit));
+                disagreements.push(format!(
+                    "query={:?} rust={} java={}",
+                    query, rust_hit, expected_hit
+                ));
             }
         }
 
         // Guard against vacuous agreement: an empty or unparseable file would make
         // the loop compare nothing and still pass.
-        assert!(compared > 0, "{} contained no usable verdict rows", VERDICTS_FILE);
+        assert!(
+            compared > 0,
+            "{} contained no usable verdict rows",
+            VERDICTS_FILE
+        );
         assert!(
             disagreements.is_empty(),
             "kernel disagreement on {} of {} queries:\n  {}",

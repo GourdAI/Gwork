@@ -101,7 +101,10 @@ pub fn charset_from_html_meta(head: &str) -> Option<String> {
     let mut i = 0usize;
     while let Some(rel) = head[i..].find("<meta") {
         let start = i + rel;
-        let end = head[start..].find('>').map(|p| start + p).unwrap_or(head.len());
+        let end = head[start..]
+            .find('>')
+            .map(|p| start + p)
+            .unwrap_or(head.len());
         let tag = &head[start..end];
         if let Some(cs) = extract_charset_value(tag) {
             return Some(cs);
@@ -290,7 +293,12 @@ pub fn strip_ansi(s: &str) -> String {
 
 impl StreamDecoder {
     pub fn new() -> Self {
-        Self { pending: Vec::new(), gbk: false, gbk_pending: Vec::new(), strict: false }
+        Self {
+            pending: Vec::new(),
+            gbk: false,
+            gbk_pending: Vec::new(),
+            strict: false,
+        }
     }
 
     /// Decoder for a stream that is UTF-8 **by contract**: HTTP/SSE JSON,
@@ -303,7 +311,12 @@ impl StreamDecoder {
     /// `react::corruption_signatures`) instead of inheriting a silently
     /// rewritten stream.
     pub fn strict_utf8() -> Self {
-        Self { pending: Vec::new(), gbk: false, gbk_pending: Vec::new(), strict: true }
+        Self {
+            pending: Vec::new(),
+            gbk: false,
+            gbk_pending: Vec::new(),
+            strict: true,
+        }
     }
 
     /// Feed one chunk; returns whatever text is decodable so far.
@@ -457,21 +470,36 @@ pub struct Bom {
 pub fn detect_bom(bytes: &[u8]) -> Option<Bom> {
     if bytes.len() >= 4 {
         if bytes[..4] == [0xFF, 0xFE, 0x00, 0x00] {
-            return Some(Bom { encoding: "utf-32le", len: 4 });
+            return Some(Bom {
+                encoding: "utf-32le",
+                len: 4,
+            });
         }
         if bytes[..4] == [0x00, 0x00, 0xFE, 0xFF] {
-            return Some(Bom { encoding: "utf-32be", len: 4 });
+            return Some(Bom {
+                encoding: "utf-32be",
+                len: 4,
+            });
         }
     }
     if bytes.len() >= 3 && bytes[..3] == [0xEF, 0xBB, 0xBF] {
-        return Some(Bom { encoding: "utf-8", len: 3 });
+        return Some(Bom {
+            encoding: "utf-8",
+            len: 3,
+        });
     }
     if bytes.len() >= 2 {
         if bytes[..2] == [0xFF, 0xFE] {
-            return Some(Bom { encoding: "utf-16le", len: 2 });
+            return Some(Bom {
+                encoding: "utf-16le",
+                len: 2,
+            });
         }
         if bytes[..2] == [0xFE, 0xFF] {
-            return Some(Bom { encoding: "utf-16be", len: 2 });
+            return Some(Bom {
+                encoding: "utf-16be",
+                len: 2,
+            });
         }
     }
     None
@@ -536,12 +564,18 @@ mod tests {
     fn strip_ansi_removes_powershell_colour_codes() {
         // 现场形态：PowerShell 5.1 把 native command 的 stderr 包成红色
         let raw = "git : remote: \u{1b}[31m[session-c442] 404 not found!\u{1b}[0m\n";
-        assert_eq!(strip_ansi(raw), "git : remote: [session-c442] 404 not found!\n");
+        assert_eq!(
+            strip_ansi(raw),
+            "git : remote: [session-c442] 404 not found!\n"
+        );
     }
 
     #[test]
     fn strip_ansi_handles_multiple_and_nested_sequences() {
-        assert_eq!(strip_ansi("\u{1b}[1m\u{1b}[31mbold red\u{1b}[0m done"), "bold red done");
+        assert_eq!(
+            strip_ansi("\u{1b}[1m\u{1b}[31mbold red\u{1b}[0m done"),
+            "bold red done"
+        );
         // 带参 CSI（光标、清屏）
         assert_eq!(strip_ansi("a\u{1b}[2K\u{1b}[1;1Hb"), "ab");
         // OSC 标题序列（BEL 与 ST 两种终结）
@@ -559,7 +593,10 @@ mod tests {
     #[test]
     fn strip_ansi_drops_bare_escape_and_preserves_unicode() {
         assert_eq!(strip_ansi("中文\u{1b}"), "中文");
-        assert_eq!(strip_ansi("思考完成：proxy 404 → 列表全空"), "思考完成：proxy 404 → 列表全空");
+        assert_eq!(
+            strip_ansi("思考完成：proxy 404 → 列表全空"),
+            "思考完成：proxy 404 → 列表全空"
+        );
     }
 
     #[test]
@@ -572,9 +609,18 @@ mod tests {
 
     #[test]
     fn content_type_charset_is_parsed() {
-        assert_eq!(charset_from_content_type("text/html; charset=gbk"), Some("gbk"));
-        assert_eq!(charset_from_content_type("text/html; charset=\"utf-8\"; x=1"), Some("utf-8"));
-        assert_eq!(charset_from_content_type("TEXT/HTML;CHARSET=GB2312"), Some("GB2312"));
+        assert_eq!(
+            charset_from_content_type("text/html; charset=gbk"),
+            Some("gbk")
+        );
+        assert_eq!(
+            charset_from_content_type("text/html; charset=\"utf-8\"; x=1"),
+            Some("utf-8")
+        );
+        assert_eq!(
+            charset_from_content_type("TEXT/HTML;CHARSET=GB2312"),
+            Some("GB2312")
+        );
         assert_eq!(charset_from_content_type("text/html"), None);
         assert_eq!(charset_from_content_type("text/html; charset="), None);
     }
@@ -582,21 +628,31 @@ mod tests {
     #[test]
     fn html_meta_charset_forms_are_parsed() {
         assert_eq!(
-            charset_from_html_meta(r#"<html><head><META CHARSET="GBK"></head><body>x</body></html>"#),
+            charset_from_html_meta(
+                r#"<html><head><META CHARSET="GBK"></head><body>x</body></html>"#
+            ),
             Some("gbk".into())
         );
         assert_eq!(
-            charset_from_html_meta(r#"<meta http-equiv="Content-Type" content="text/html; charset=big5">"#),
+            charset_from_html_meta(
+                r#"<meta http-equiv="Content-Type" content="text/html; charset=big5">"#
+            ),
             Some("big5".into()),
             "http-equiv form must not leave a trailing quote in the label"
         );
-        assert_eq!(charset_from_html_meta("<meta name='description' content='no charset here'>"), None);
+        assert_eq!(
+            charset_from_html_meta("<meta name='description' content='no charset here'>"),
+            None
+        );
     }
 
     #[test]
     fn declared_legacy_charset_decodes_and_utf8_aliases_degrade() {
         let (gbk, _, _) = encoding_rs::GBK.encode("中文测试");
-        assert_eq!(decode_with_label(&gbk, "gb2312"), Some("中文测试".to_string()));
+        assert_eq!(
+            decode_with_label(&gbk, "gb2312"),
+            Some("中文测试".to_string())
+        );
         // UTF-8 is handled by the caller's strict path, never here.
         assert_eq!(decode_with_label("你好".as_bytes(), "utf-8"), None);
         assert_eq!(decode_with_label(&gbk, "not-a-real-label"), None);
@@ -614,7 +670,12 @@ mod tests {
             out.push_str(&d.push(&bytes[..split]));
             out.push_str(&d.push(&bytes[split..]));
             out.push_str(&d.finish());
-            assert!(!out.contains('\u{FFFD}'), "split {} produced {:?}", split, out);
+            assert!(
+                !out.contains('\u{FFFD}'),
+                "split {} produced {:?}",
+                split,
+                out
+            );
             assert_eq!(out, s, "split at {} mismatched", split);
         }
     }
@@ -675,7 +736,11 @@ mod tests {
         let mut d = StreamDecoder::new();
         assert_eq!(d.push(&bytes[..2]), "", "incomplete char must be held");
         let tail = d.finish();
-        assert!(tail.contains('\u{FFFD}'), "dangling bytes must not vanish: {:?}", tail);
+        assert!(
+            tail.contains('\u{FFFD}'),
+            "dangling bytes must not vanish: {:?}",
+            tail
+        );
     }
 
     // ─── strict_utf8 (LLM/SSE contract streams) ────────────────────────────
@@ -773,7 +838,11 @@ mod tests {
         let out = d.push(&bytes) + &d.finish();
 
         assert!(out.starts_with("aa"), "{:?}", out);
-        assert!(out.contains("中文"), "CJK between bad bytes must survive: {:?}", out);
+        assert!(
+            out.contains("中文"),
+            "CJK between bad bytes must survive: {:?}",
+            out
+        );
         assert!(out.ends_with("bb"), "{:?}", out);
         assert_eq!(out.matches('\u{FFFD}').count(), 2, "{:?}", out);
     }
@@ -790,7 +859,12 @@ mod tests {
             out.push_str(&d.push(&bytes[..split]));
             out.push_str(&d.push(&bytes[split..]));
             out.push_str(&d.finish());
-            assert!(!out.contains('\u{FFFD}'), "split {} produced {:?}", split, out);
+            assert!(
+                !out.contains('\u{FFFD}'),
+                "split {} produced {:?}",
+                split,
+                out
+            );
             assert_eq!(out, s, "split at {} mismatched", split);
         }
     }
@@ -844,12 +918,27 @@ mod tests {
 
     #[test]
     fn bom_detects_every_encoding() {
-        assert_eq!(detect_bom(&[0xEF, 0xBB, 0xBF, b'a']).unwrap().encoding, "utf-8");
-        assert_eq!(detect_bom(&[0xFF, 0xFE, b'a', 0]).unwrap().encoding, "utf-16le");
-        assert_eq!(detect_bom(&[0xFE, 0xFF, 0, b'a']).unwrap().encoding, "utf-16be");
+        assert_eq!(
+            detect_bom(&[0xEF, 0xBB, 0xBF, b'a']).unwrap().encoding,
+            "utf-8"
+        );
+        assert_eq!(
+            detect_bom(&[0xFF, 0xFE, b'a', 0]).unwrap().encoding,
+            "utf-16le"
+        );
+        assert_eq!(
+            detect_bom(&[0xFE, 0xFF, 0, b'a']).unwrap().encoding,
+            "utf-16be"
+        );
         // UTF-32LE shares the UTF-16LE prefix; the 4-byte form must win.
-        assert_eq!(detect_bom(&[0xFF, 0xFE, 0x00, 0x00]).unwrap().encoding, "utf-32le");
-        assert_eq!(detect_bom(&[0x00, 0x00, 0xFE, 0xFF]).unwrap().encoding, "utf-32be");
+        assert_eq!(
+            detect_bom(&[0xFF, 0xFE, 0x00, 0x00]).unwrap().encoding,
+            "utf-32le"
+        );
+        assert_eq!(
+            detect_bom(&[0x00, 0x00, 0xFE, 0xFF]).unwrap().encoding,
+            "utf-32be"
+        );
         assert!(detect_bom(b"plain ascii").is_none());
         assert!(detect_bom(&[]).is_none());
     }

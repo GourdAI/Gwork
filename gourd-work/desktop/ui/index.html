@@ -208,19 +208,19 @@
 <div class="task-monitor-drawer" id="taskMonitorDrawer" aria-hidden="true">
     <div class="task-monitor-body" id="taskMonitorBody">
         <!-- 定时任务执行记录（2026-12-18 用户拍板「打开执行会话时右栏换成执行记录」）。
-             仅当**当前会话是某定时任务的执行会话**时整块显示，由 app-loop-runs-monitor.js
-             用 /web/chat/loop/list 的 runtimeSessionId 反查判定；普通会话 hidden 不占位。
+             仅当**当前会话是某定时任务的执行会话**时整块显示，由 app-scheduled-runs-monitor.js
+             用 /web/chat/scheduled/list 的 runtimeSessionId 反查判定；普通会话 hidden 不占位。
              放在最顶部：用户打开执行会话最想看的就是「这个任务跑了几次、每次结果如何」。 -->
         <!-- 【2026-12-19 用户拍板】执行会话的右栏**只**展示运行记录：
              · 标题是静态行（不是 .tm-sec-head）→ app-task-monitor 的 initSections 扫不到，
                因此**不可折叠**（用户：右侧只需要展示任务执行记录，不需要折叠）；
-             · 环境信息/产出/来源/技能调用/后台任务/记忆行由 drawer.loop-only 整块隐藏。 -->
-        <section class="tm-section tm-loop-scope" id="tmSecLoopRuns" hidden>
-            <div class="tm-loop-sec-head">
-                <span class="tm-sec-title" id="tmLoopRunsTitle">运行记录</span>
-                <span class="tm-sec-count" id="tmLoopRunsCount"></span>
+             · 环境信息/产出/来源/技能调用/后台任务/记忆行由 drawer.scheduled-only 整块隐藏。 -->
+        <section class="tm-section tm-scheduled-scope" id="tmSecScheduledRuns" hidden>
+            <div class="tm-scheduled-sec-head">
+                <span class="tm-sec-title" id="tmScheduledRunsTitle">运行记录</span>
+                <span class="tm-sec-count" id="tmScheduledRunsCount"></span>
             </div>
-            <div class="tm-sec-body" id="tmLoopRunsBody"></div>
+            <div class="tm-sec-body" id="tmScheduledRunsBody"></div>
         </section>
         <section class="tm-section" id="tmSecEnv">
             <button class="tm-sec-head" type="button" data-tm-sec="env" aria-expanded="true">

@@ -57,7 +57,9 @@
 				@scroll="onListScroll" @scrolltolower="onListLower" @scrollend="onListScrollEnd"
 				@touchstart="onListTouchStart" @touchend="onListTouchEnd" @touchcancel="onListTouchEnd">
 				<!-- 【2026-12-12 按用户消息分段加载】更早历史不再后台自动翻完：
-				     hasMore 时用户上滑到顶（onListScroll 位移判定）每次只拉一页（8 轮，按 user 帧切轮）。
+				     hasMore 时用户上滑到顶（onListScroll 位移判定）每次只拉一页（1 轮 = 一句提问 +
+				     它的完整回答，按 user 帧切轮；【2026-12-23 改回 1 轮】旧值 8 轮让「下拉一次」
+				     看起来就是把整段会话都加载回来了）。
 				     【2026-12-13 用户拍板 · 无按钮无文字】入口不再是可点胶囊，也不再有任何文案：
 				     只有【正在拉这一页】时顶部出一枚转圈，加载完即收成 0 高；翻到最早 / 加载失败
 				     都不出任何提示文字，翻尽后也不再发请求（earlierMore 已清）。
@@ -74,7 +76,7 @@
 						<!-- 气泡宽度上限靠定宽 wrapper 实现：UCSS 的 max-width 不支持百分比；AI 消息占满整行，用户消息 82% 上限 -->
 						<view class="app-chat__bubble-wrap"
 							:class="msg.role === 'user' ? 'app-chat__bubble-wrap--user' : 'app-chat__bubble-wrap--ai'">
-							<app-chat-bubble :message="msg" :show-head="headIds.indexOf(msg.id) >= 0"
+							<app-chat-bubble :message="msg" :session-id="activeId" :show-head="headIds.indexOf(msg.id) >= 0"
 								@approve="onInteractApprove" @answer="onInteractAnswer" @edit="onInteractEdit"
 								@input-keyboard="onInteractKeyboard"
 								@retry-history="onRetryHistory"></app-chat-bubble>
@@ -361,11 +363,17 @@
 		if (earlierLoadingNow.value) return
 		loadEarlier(activeId.value)
 	}
-	/** 单次会话加载的补页次数上限：补页只负责「把首屏铺满」，不是「把历史翻完」——
-	 *  每页 8 轮，正常一两页就铺满；封顶 4 次防止病态流（每页只回极少量帧）
-	 *  演变成后台连环翻页，正是分段加载要消灭的渲染风暴。成功/失败共用这一份配额，
-	 *  所以弱网必失败时也最多白发 4 次请求，不会变成用户看不见的无限重试。 */
-	const EARLIER_FILL_MAX_ATTEMPTS: number = 4
+	/** 单次会话加载的补页次数上限：补页只负责「把首屏铺满」，不是「把历史翻完」。
+	 *  【2026-12-23 起每页 1 轮】EARLIER_PAGE_ROUNDS 由 8 改回 1，一次补页只多 1 轮
+	 *  （旧值下一次补页 = 8 轮）。配额随轮数同步放大到 8：1 首屏 + 8 次补页 = 打开会话
+	 *  最多自动铺满 9 轮，仍只有旧口径（1 + 4×8 = 33 轮）的四分之一，几十轮的会话
+	 *  再也不会「一打开就全部加载完」。
+	 *  【为什么不能留在 4】补页是几何驱动的：只有「量到最后一条气泡离列表底边还差
+	 *  一大截」（contentShorterThanViewport）才会补，铺满即停。每页 1 轮后 4 次补页
+	 *  只够 5 轮——极短的来回（「在吗」「在」）5 轮仍撑不满一屏时，列表不可滚动、
+	 *  到顶判定永远不命中 → 更早历史被永久锁死（入口胶囊已按用户要求删除）。
+	 *  成功/失败共用这一份配额，弱网必失败时也最多白发 8 次请求。 */
+	const EARLIER_FILL_MAX_ATTEMPTS: number = 8
 	let earlierFillAttempts: number = 0
 	let earlierFillTimer: number = -1
 	const messageCount: ComputedRef<number> = computed<number>((): number => messages.value.length)

@@ -45,9 +45,7 @@ pub fn harness_base() -> PathBuf {
         }
     }
     BASE_FROM_ENV
-        .get_or_init(|| {
-            resolve_base(None, |k| std::env::var(k).ok(), dirs::home_dir())
-        })
+        .get_or_init(|| resolve_base(None, |k| std::env::var(k).ok(), dirs::home_dir()))
         .clone()
 }
 
@@ -191,10 +189,18 @@ pub struct GeneralSettings {
     #[serde(rename = "acpModel", default, skip_serializing_if = "Option::is_none")]
     pub acp_model: Option<String>,
     /// Thinking depth preset for ACP. `None` = follow the model default.
-    #[serde(rename = "acpThinkingDepth", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "acpThinkingDepth",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub acp_thinking_depth: Option<String>,
     /// Context window preset for ACP. `None` = follow the model default.
-    #[serde(rename = "acpContextLength", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "acpContextLength",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub acp_context_length: Option<u64>,
     /// Skill listing budget as a percentage of the context window (Java
     /// `general.skillListingBudgetFraction`).
@@ -224,7 +230,11 @@ pub struct GeneralSettings {
     /// Purely cosmetic: it is never injected into prompts or logs, so a
     /// third-party value here cannot become a prompt-injection surface the
     /// way skill descriptions can.
-    #[serde(rename = "assistantName", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "assistantName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub assistant_name: Option<String>,
     /// HTTP Basic Auth username for the kernel's web surface (Java
     /// `GeneralGroupDo.webAuthUser`). Empty = auth disabled.
@@ -239,10 +249,18 @@ pub struct GeneralSettings {
     /// Auth is enforced only when **both** halves are non-empty, matching Java's
     /// `Utils.isBlank` test. A half-configured pair must not lock the user out
     /// of the settings page that would repair it.
-    #[serde(rename = "webAuthUser", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "webAuthUser",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub web_auth_user: Option<String>,
     /// HTTP Basic Auth password (Java `GeneralGroupDo.webAuthPass`).
-    #[serde(rename = "webAuthPass", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "webAuthPass",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub web_auth_pass: Option<String>,
 
     /// Retry count for MCP-backed tools (Java `GeneralGroupDo.mcpRetries`, default 3).
@@ -622,7 +640,7 @@ impl Settings {
     /// 正常写入（`settings_llm_model_add`）两者相等，所以平时无感；但只要 key 与 name
     /// 不一致（手改 settings.json、另一端/旧版内核写入、同步工具改写），用户在前端
     /// **选中**的模型到了执行路径就 `get_model(..)` 返回 None：
-    ///     · 定时任务（loop_runner.rs）→ `.or_else(default_model_config())` **静默回落
+    ///     · 定时任务（scheduled_runner.rs）→ `.or_else(default_model_config())` **静默回落
     ///       到全局默认模型**，任务照跑成功，只是用的不是用户选的那个；
     ///     · 对话页（server/mod.rs 3443-3451）同样静默回落。
     /// 用户看到的正是「选的和跑的对不上」，且没有任何报错。
@@ -706,7 +724,12 @@ mod tests {
     }
 
     fn env_with<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
     }
 
     #[test]
@@ -815,14 +838,20 @@ mod tests {
         std::fs::write(&path, format!("\u{FEFF}{}", body)).expect("write");
 
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.starts_with('\u{FEFF}'), "fixture must actually carry a BOM");
+        assert!(
+            raw.starts_with('\u{FEFF}'),
+            "fixture must actually carry a BOM"
+        );
         assert!(
             serde_json::from_str::<Settings>(&raw).is_err(),
             "sanity: unstripped BOM must fail to parse, else this test proves nothing"
         );
 
         let s = Settings::load_from(&path).expect("BOM must be tolerated");
-        assert_eq!(s.general.max_turns, 7, "real values must survive, not defaults");
+        assert_eq!(
+            s.general.max_turns, 7,
+            "real values must survive, not defaults"
+        );
         assert!(!s.general.auto_rethink);
         assert_eq!(s.default_model, "m1");
         assert!(s.models.contains_key("m1"), "models must not be lost");
@@ -848,7 +877,10 @@ mod tests {
             r#"{"models":{"legacy":{"name":"legacy","apiUrl":"http://x/v1","model":"m"}}}"#,
         )
         .unwrap();
-        assert!(!s.models["legacy"].official, "full settings load must keep legacy model non-official");
+        assert!(
+            !s.models["legacy"].official,
+            "full settings load must keep legacy model non-official"
+        );
     }
 
     #[test]
@@ -877,7 +909,10 @@ mod tests {
     #[test]
     fn auto_rethink_can_be_turned_off_explicitly() {
         let s: Settings = serde_json::from_str(r#"{"general":{"autoRethink":false}}"#).unwrap();
-        assert!(!s.general.auto_rethink, "the hard-stop mode must remain reachable");
+        assert!(
+            !s.general.auto_rethink,
+            "the hard-stop mode must remain reachable"
+        );
     }
 
     /// The web-tool keys are a shared-file contract with the Java kernel: a
@@ -885,10 +920,22 @@ mod tests {
     #[test]
     fn web_tool_keys_use_java_wire_names_and_safe_defaults() {
         let s: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(s.general.mcp_retries, 3, "Java AgentProperties.mcpRetries = 3");
-        assert_eq!(s.general.api_retries, 3, "Java AgentProperties.apiRetries = 3");
-        assert_eq!(s.general.model_retries, 3, "Java AgentProperties.modelRetries = 3");
-        assert_eq!(s.general.web_retry_budget_secs, 120, "Java WebfetchTalent.MAX_TIMEOUT_MS");
+        assert_eq!(
+            s.general.mcp_retries, 3,
+            "Java AgentProperties.mcpRetries = 3"
+        );
+        assert_eq!(
+            s.general.api_retries, 3,
+            "Java AgentProperties.apiRetries = 3"
+        );
+        assert_eq!(
+            s.general.model_retries, 3,
+            "Java AgentProperties.modelRetries = 3"
+        );
+        assert_eq!(
+            s.general.web_retry_budget_secs, 120,
+            "Java WebfetchTalent.MAX_TIMEOUT_MS"
+        );
         assert!(s.general.web_proxy.is_empty(), "no proxy by default");
 
         let s: Settings = serde_json::from_str(
@@ -896,12 +943,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.general.mcp_retries, 5);
-        assert_eq!(s.general.model_retries, 7, "the settings page's model-retries box must survive a round trip");
+        assert_eq!(
+            s.general.model_retries, 7,
+            "the settings page's model-retries box must survive a round trip"
+        );
         assert_eq!(s.general.web_proxy, "http://127.0.0.1:7890");
         assert_eq!(s.general.web_retry_budget_secs, 45);
 
         let back = serde_json::to_string(&s.general).unwrap();
-        for key in ["mcpRetries", "webProxy", "webRetryBudgetSecs", "apiRetries", "modelRetries"] {
+        for key in [
+            "mcpRetries",
+            "webProxy",
+            "webRetryBudgetSecs",
+            "apiRetries",
+            "modelRetries",
+        ] {
             assert!(back.contains(key), "{key} must round-trip");
         }
     }
@@ -924,8 +980,12 @@ mod tests {
         // And they must serialize back under the same names.
         let back = serde_json::to_string(&s.general).unwrap();
         for key in [
-            "autoRethink", "contextLength", "compressionRatio", "compressionTargetRatio",
-            "compressionReservedOutputTokens", "compressionMaxMessages",
+            "autoRethink",
+            "contextLength",
+            "compressionRatio",
+            "compressionTargetRatio",
+            "compressionReservedOutputTokens",
+            "compressionMaxMessages",
         ] {
             assert!(back.contains(key), "{key} must round-trip");
         }
@@ -952,7 +1012,10 @@ mod tests {
         assert_eq!(s.default_model, "test-model");
         assert_eq!(s.models.len(), 1);
         let m = s.models.get("test-model").unwrap();
-        assert_eq!(m.completions_url(), "https://api.example.com/v1/chat/completions");
+        assert_eq!(
+            m.completions_url(),
+            "https://api.example.com/v1/chat/completions"
+        );
     }
 
     #[test]
@@ -969,9 +1032,15 @@ mod tests {
 
     #[test]
     fn test_timeout_parse() {
-        let m = ModelConfig { timeout: "500s".into(), ..Default::default() };
+        let m = ModelConfig {
+            timeout: "500s".into(),
+            ..Default::default()
+        };
         assert_eq!(m.timeout_secs(), 500);
-        let m2 = ModelConfig { timeout: "120".into(), ..Default::default() };
+        let m2 = ModelConfig {
+            timeout: "120".into(),
+            ..Default::default()
+        };
         assert_eq!(m2.timeout_secs(), 120);
     }
 
@@ -1008,9 +1077,17 @@ mod tests {
                 }
             }
         }"#;
-        let s: Settings = serde_json::from_str(json).expect("load must succeed despite one bad entry");
-        assert!(s.models.contains_key("good"), "the healthy model must survive");
-        assert_eq!(s.models.len(), 2, "nulls are stripped, so 'bad' also parses");
+        let s: Settings =
+            serde_json::from_str(json).expect("load must succeed despite one bad entry");
+        assert!(
+            s.models.contains_key("good"),
+            "the healthy model must survive"
+        );
+        assert_eq!(
+            s.models.len(),
+            2,
+            "nulls are stripped, so 'bad' also parses"
+        );
     }
 
     /// A genuinely unparseable entry (wrong type, not just null) is skipped
@@ -1038,7 +1115,10 @@ mod tests {
         }"#;
         let s: Settings = serde_json::from_str(json).expect("load must succeed");
         assert!(s.models.contains_key("good"));
-        assert!(!s.models.contains_key("broken"), "the broken entry is skipped");
+        assert!(
+            !s.models.contains_key("broken"),
+            "the broken entry is skipped"
+        );
         assert_eq!(s.models.len(), 1);
     }
 
@@ -1168,8 +1248,14 @@ mod tests {
         );
 
         // 已停用的模型：两条路径都不得返回（否则前端选了、运行时真的跑了）
-        assert!(s.get_model("disabled-one").is_none(), "停用模型不得按 key 命中");
-        assert!(s.get_model("Disabled").is_none(), "停用模型不得按 name 兜底命中");
+        assert!(
+            s.get_model("disabled-one").is_none(),
+            "停用模型不得按 key 命中"
+        );
+        assert!(
+            s.get_model("Disabled").is_none(),
+            "停用模型不得按 name 兜底命中"
+        );
 
         // 完全不存在的名字：仍然 None（不得凭空造一个）
         assert!(s.get_model("nope").is_none());
@@ -1250,7 +1336,10 @@ mod tests {
             },
         );
         empty.default_model = "Only".into();
-        assert!(empty.default_model_config().is_none(), "无启用模型时必须回 None");
+        assert!(
+            empty.default_model_config().is_none(),
+            "无启用模型时必须回 None"
+        );
     }
 
     /// 【2026-12-18 回归锁 · 选择接口的存在性判定】
@@ -1389,7 +1478,10 @@ mod tests {
         assert!(s.models["custom-key"].is_runnable());
 
         // ② get_model：两种标识都不得命中
-        assert!(s.get_model("GWork 官方-gwork-x").is_none(), "未 prime 的官方模型不得按 key 被解析");
+        assert!(
+            s.get_model("GWork 官方-gwork-x").is_none(),
+            "未 prime 的官方模型不得按 key 被解析"
+        );
         assert!(s.get_model("gwork-x").is_none());
         assert!(s.get_model("Custom").is_some(), "自定义模型不得受影响");
         assert!(!s.has_model("GWork 官方-gwork-x"), "选择接口必须同步拒收");
@@ -1398,14 +1490,24 @@ mod tests {
         // ③ default_model_config：点名落空后兜底**不得**把官方模型捡回来
         s.default_model = "GWork 官方-gwork-x".into();
         assert_eq!(
-            s.default_model_config().expect("必须回落到真能跑的模型").model,
+            s.default_model_config()
+                .expect("必须回落到真能跑的模型")
+                .model,
             "custom-model",
             "默认兜底不得选中一个发不出凭据的官方模型"
         );
 
         // ④ enabled_models：可选列表口径一致
-        let runnable: Vec<&str> = s.enabled_models().iter().map(|m| m.model.as_str()).collect();
-        assert_eq!(runnable, vec!["custom-model"], "启用列表不得含未 prime 的官方模型");
+        let runnable: Vec<&str> = s
+            .enabled_models()
+            .iter()
+            .map(|m| m.model.as_str())
+            .collect();
+        assert_eq!(
+            runnable,
+            vec!["custom-model"],
+            "启用列表不得含未 prime 的官方模型"
+        );
 
         // ⑤ prime 成功后全部恢复
         crate::official::set(crate::official::OfficialCredential {
@@ -1417,7 +1519,9 @@ mod tests {
         });
         assert!(s.models["GWork 官方-gwork-x"].is_runnable());
         assert_eq!(
-            s.default_model_config().expect("prime 后必须命中默认模型").model,
+            s.default_model_config()
+                .expect("prime 后必须命中默认模型")
+                .model,
             "gwork-x",
             "prime 成功后默认模型必须重新生效"
         );

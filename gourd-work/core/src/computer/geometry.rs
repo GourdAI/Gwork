@@ -62,14 +62,11 @@ impl VirtualDesktop {
         // 越界判定用截图自身尺寸：模型偶尔会给出贴边坐标（= image_w 本身），
         // 那是「右边界之外一像素」，属于模型读图时的正常误差，放行。
         // 真正的越界是明显超出范围的数（负数、超出很多），必须拒绝。
-        if image_x < 0.0 || image_y < 0.0 || image_x > image_w as f64 || image_y > image_h as f64
-        {
+        if image_x < 0.0 || image_y < 0.0 || image_x > image_w as f64 || image_y > image_h as f64 {
             return None;
         }
-        let sx = capture_origin_x as f64
-            + image_x * (capture_w as f64 / image_w as f64);
-        let sy = capture_origin_y as f64
-            + image_y * (capture_h as f64 / image_h as f64);
+        let sx = capture_origin_x as f64 + image_x * (capture_w as f64 / image_w as f64);
+        let sy = capture_origin_y as f64 + image_y * (capture_h as f64 / image_h as f64);
         let sx = sx.round() as i32;
         let sy = sy.round() as i32;
         // 最终必须落在虚拟桌面内：换算结果超出范围说明几何已经漂移
@@ -85,7 +82,10 @@ impl VirtualDesktop {
         if sx < self.origin_x || sy < self.origin_y || sx > last_x + 1 || sy > last_y + 1 {
             return None;
         }
-        Some((sx.clamp(self.origin_x, last_x), sy.clamp(self.origin_y, last_y)))
+        Some((
+            sx.clamp(self.origin_x, last_x),
+            sy.clamp(self.origin_y, last_y),
+        ))
     }
 
     /// 把虚拟桌面像素坐标归一化成 `SendInput` 要的 0..65535。
@@ -100,10 +100,7 @@ impl VirtualDesktop {
         } else {
             0
         };
-        (
-            nx.clamp(0, 65535) as i32,
-            ny.clamp(0, 65535) as i32,
-        )
+        (nx.clamp(0, 65535) as i32, ny.clamp(0, 65535) as i32)
     }
 }
 
@@ -135,7 +132,12 @@ mod tests {
 
     fn vd() -> VirtualDesktop {
         // 主屏 1920x1080 在 (0,0)，副屏 1280x720 在左侧 (-1280,0)
-        VirtualDesktop { origin_x: -1280, origin_y: 0, width: 3200, height: 1080 }
+        VirtualDesktop {
+            origin_x: -1280,
+            origin_y: 0,
+            width: 3200,
+            height: 1080,
+        }
     }
 
     #[test]
@@ -157,10 +159,18 @@ mod tests {
     #[test]
     fn out_of_range_coordinates_are_rejected_not_clamped() {
         let v = vd();
-        assert_eq!(v.image_to_screen(-1.0, 10.0, 1280, 720, 0, 0, 1280, 720), None);
-        assert_eq!(v.image_to_screen(10.0, 721.0, 1280, 720, 0, 0, 1280, 720), None);
+        assert_eq!(
+            v.image_to_screen(-1.0, 10.0, 1280, 720, 0, 0, 1280, 720),
+            None
+        );
+        assert_eq!(
+            v.image_to_screen(10.0, 721.0, 1280, 720, 0, 0, 1280, 720),
+            None
+        );
         // 贴边坐标（= 尺寸本身）属于模型读图的正常误差，放行。
-        assert!(v.image_to_screen(1280.0, 720.0, 1280, 720, 0, 0, 1280, 720).is_some());
+        assert!(v
+            .image_to_screen(1280.0, 720.0, 1280, 720, 0, 0, 1280, 720)
+            .is_some());
     }
 
     #[test]
@@ -169,7 +179,12 @@ mod tests {
         // 模型读到右下角那个像素会算出 `last_x + 1`，落在右边界之外一像素。
         // 必须 clamp 到最后一个真实像素，而不是拒绝——否则屏幕最右/最下一行的
         // 按钮（「关闭」「确定」住的地方）永远点不到。
-        let v = VirtualDesktop { origin_x: 0, origin_y: 0, width: 1920, height: 1080 };
+        let v = VirtualDesktop {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        };
         assert_eq!(
             v.image_to_screen(1920.0, 1080.0, 1920, 1080, 0, 0, 1920, 1080),
             Some((1919, 1079))
@@ -181,16 +196,25 @@ mod tests {
             Some((1919, 1079))
         );
         // 真正的漂移（超出不止一像素）仍然拒绝：这块截图声称覆盖到 last_x + 2。
-        assert_eq!(v.image_to_screen(1280.0, 720.0, 1280, 720, 641, 360, 1280, 720), None);
+        assert_eq!(
+            v.image_to_screen(1280.0, 720.0, 1280, 720, 641, 360, 1280, 720),
+            None
+        );
         // 截图自身尺寸之外的坐标由第一道闸拒绝（模型明显读错图）。
-        assert_eq!(v.image_to_screen(1281.0, 720.0, 1280, 720, 640, 360, 1280, 720), None);
+        assert_eq!(
+            v.image_to_screen(1281.0, 720.0, 1280, 720, 640, 360, 1280, 720),
+            None
+        );
     }
 
     #[test]
     fn drifted_geometry_outside_virtual_desktop_is_rejected() {
         let v = vd();
         // 捕获时几何声称覆盖 (0,0,4000,4000)，换算结果落在虚拟桌面之外
-        assert_eq!(v.image_to_screen(3900.0, 3900.0, 4000, 4000, 0, 0, 4000, 4000), None);
+        assert_eq!(
+            v.image_to_screen(3900.0, 3900.0, 4000, 4000, 0, 0, 4000, 4000),
+            None
+        );
     }
 
     #[test]

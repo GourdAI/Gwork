@@ -400,7 +400,11 @@ pub struct SkillNameForm {
 
 impl SkillNameForm {
     fn skill_name(&self) -> String {
-        if !self.skill_name.is_empty() { self.skill_name.clone() } else { self.name.clone() }
+        if !self.skill_name.is_empty() {
+            self.skill_name.clone()
+        } else {
+            self.name.clone()
+        }
     }
     /// Validate the name and resolve the skill directory for the requested scope.
     /// Returns `Err(response)` for the caller to forward verbatim.
@@ -410,7 +414,9 @@ impl SkillNameForm {
     ) -> Result<std::path::PathBuf, Json<serde_json::Value>> {
         let name = self.skill_name();
         if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
-            return Err(Json(serde_json::json!({"code": 400, "description": "Invalid skill name"})));
+            return Err(Json(
+                serde_json::json!({"code": 400, "description": "Invalid skill name"}),
+            ));
         }
         let root = if self.scope == "workspace" {
             workspace.join(".gwork").join("skills")
@@ -472,7 +478,9 @@ pub async fn skills_toggle(
     match crate::skills::set_enabled(&dir, enabled) {
         Ok(true) => Json(serde_json::json!({"code": 200, "data": {"enabled": enabled}})),
         Ok(false) => Json(serde_json::json!({"code": 404, "description": "Skill not found"})),
-        Err(e) => Json(serde_json::json!({"code": 500, "description": format!("toggle failed: {}", e)})),
+        Err(e) => {
+            Json(serde_json::json!({"code": 500, "description": format!("toggle failed: {}", e)}))
+        }
     }
 }
 
@@ -605,7 +613,12 @@ pub async fn mcp_servers() -> Json<serde_json::Value> {
             list.push(item);
         }
     }
-    list.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    list.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
     Json(serde_json::json!({"code": 200, "data": list}))
 }
 
@@ -631,16 +644,17 @@ pub(crate) fn build_entry(
             .unwrap_or("")
             .to_string()
     };
-    let kind = mcp::standardize(&raw_kind).ok_or_else(|| "name and type are required".to_string())?;
+    let kind =
+        mcp::standardize(&raw_kind).ok_or_else(|| "name and type are required".to_string())?;
     if !mcp::is_valid(&kind) {
         return Err(format!("Unsupported type: {}", raw_kind));
     }
 
-    let scope = norm_scope(
-        body.scope
-            .as_deref()
-            .or_else(|| existing.and_then(|e| e.get("scope")).and_then(|v| v.as_str())),
-    );
+    let scope = norm_scope(body.scope.as_deref().or_else(|| {
+        existing
+            .and_then(|e| e.get("scope"))
+            .and_then(|v| v.as_str())
+    }));
 
     // Submitted value wins; otherwise keep the stored one (update semantics).
     let prev_str = |key: &str, submitted: &Option<String>| -> String {
@@ -746,11 +760,7 @@ pub(crate) fn build_entry(
     // `mcp::auth::CredentialVault` 单独保管，settings.json 会被导出/共享。
     if let Some(auth) = &body.auth {
         entry["auth"] = sanitize_auth_decl(auth);
-    } else if let Some(auth_type) = body
-        .auth_type
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    } else if let Some(auth_type) = body.auth_type.as_deref().filter(|s| !s.trim().is_empty()) {
         // 兼容旧版扁平拼写 `authType`，供 `AuthSpec::from_entry` 读取。
         entry["authType"] = serde_json::json!(auth_type);
     } else if let Some(e) = existing {
@@ -793,15 +803,22 @@ pub(crate) fn sanitize_auth_decl(raw: &serde_json::Value) -> serde_json::Value {
     /// Keep in sync with `mcp_auth_api::auth_spec_for`'s `FIELDS` table, which
     /// reads the same declaration back out.
     const STRING_FIELDS: &[&str] = &[
-        "authType", "tokenLabel", "tokenHelpUrl", "tokenHelpText",
-        "tokenHeader", "tokenPrefix", "clientId",
+        "authType",
+        "tokenLabel",
+        "tokenHelpUrl",
+        "tokenHelpText",
+        "tokenHeader",
+        "tokenPrefix",
+        "clientId",
         // RFC 8628 / in-app QR modal — non-secret presentation metadata.
         "deviceAuthorizationEndpoint",
     ];
     const BOOL_FIELDS: &[&str] = &["authDeviceFlow", "authQrModal"];
     const NUMBER_FIELDS: &[&str] = &["devicePollIntervalSecs"];
 
-    let Some(obj) = raw.as_object() else { return serde_json::json!({}) };
+    let Some(obj) = raw.as_object() else {
+        return serde_json::json!({});
+    };
     let mut out = serde_json::Map::new();
 
     for key in STRING_FIELDS {
@@ -823,11 +840,8 @@ pub(crate) fn sanitize_auth_decl(raw: &serde_json::Value) -> serde_json::Value {
     // drop every non-string element, so it can never smuggle an object of
     // key/value secrets. A non-array `scopes` is dropped entirely.
     if let Some(serde_json::Value::Array(items)) = obj.get("scopes") {
-        let clean: Vec<serde_json::Value> = items
-            .iter()
-            .filter(|v| v.is_string())
-            .cloned()
-            .collect();
+        let clean: Vec<serde_json::Value> =
+            items.iter().filter(|v| v.is_string()).cloned().collect();
         if !clean.is_empty() {
             out.insert("scopes".to_string(), serde_json::Value::Array(clean));
         }
@@ -861,8 +875,14 @@ pub(crate) fn build_entry_for_test(
 /// the UI said "operation success" while no tool became available. The
 /// configuration *is* saved in that case, so the response stays 200 — but it now
 /// also carries `connected: false` plus the reason.
-async fn sync_engine(state: &Arc<AppState>, name: &str, entry: Option<&serde_json::Value>) -> Option<String> {
-    sync_engine_outcome(state, name, entry).await.map(|(reason, _)| reason)
+async fn sync_engine(
+    state: &Arc<AppState>,
+    name: &str,
+    entry: Option<&serde_json::Value>,
+) -> Option<String> {
+    sync_engine_outcome(state, name, entry)
+        .await
+        .map(|(reason, _)| reason)
 }
 
 /// Like [`sync_engine`], but also returns the missing command when the failure
@@ -951,7 +971,9 @@ pub async fn mcp_server_add(
         servers = serde_json::json!({});
     }
     if servers.get(&name).is_some() {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server name already exists: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server name already exists: {}", name)}),
+        );
     }
 
     let entry = match build_entry(&body, None) {
@@ -997,7 +1019,9 @@ pub async fn mcp_server_update(
         servers = serde_json::json!({});
     }
     let Some(existing) = servers.get(&lookup).cloned() else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", lookup)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", lookup)}),
+        );
     };
 
     let entry = match build_entry(&body, Some(&existing)) {
@@ -1068,7 +1092,9 @@ pub async fn mcp_server_toggle(
     }
     let mut servers = read_settings_key("mcpServers");
     let Some(entry) = servers.get_mut(&name) else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}),
+        );
     };
     let enabled = body.enabled.unwrap_or(true);
     entry["enabled"] = serde_json::json!(enabled);
@@ -1117,8 +1143,10 @@ pub async fn mcp_server_check(
                 kind,
                 tools.len()
             );
-            Json(serde_json::json!({"code": 200, "description": msg, "message": msg,
-                                    "data": {"tools": tools.len()}}))
+            Json(
+                serde_json::json!({"code": 200, "description": msg, "message": msg,
+                                    "data": {"tools": tools.len()}}),
+            )
         }
         Err(e) => Json(check_fail(&humanize_connect_error(&e.to_string(), &kind))),
     }
@@ -1155,7 +1183,9 @@ pub async fn mcp_server_tools(
     }
     let servers = read_settings_key("mcpServers");
     let Some(entry) = servers.get(&name).cloned() else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}),
+        );
     };
     let cfg = entry_to_config(&entry);
     let disallowed = cfg.disallowed_tools.clone();
@@ -1251,7 +1281,9 @@ pub async fn mcp_server_tools_save(
     }
     let mut servers = read_settings_key("mcpServers");
     let Some(entry) = servers.get_mut(&name) else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}),
+        );
     };
 
     // Full replace, not merge: the panel submits the complete unchecked set, so
@@ -1421,7 +1453,7 @@ fn normalize_imported_server(name: &str, cfg: &serde_json::Value) -> serde_json:
         if let Some(args) = cfg.get("args").and_then(|a| a.as_array()) {
             let list: Vec<String> = args
                 .iter()
-            .filter_map(|x| x.as_str().map(String::from))
+                .filter_map(|x| x.as_str().map(String::from))
                 .collect();
             s["args"] = serde_json::json!(list);
             detail.clear();
@@ -1439,7 +1471,10 @@ fn normalize_imported_server(name: &str, cfg: &serde_json::Value) -> serde_json:
                 let map: serde_json::Map<String, serde_json::Value> = m
                     .iter()
                     .map(|(k, v)| {
-                        (k.clone(), serde_json::json!(v.as_str().unwrap_or_default().to_string()))
+                        (
+                            k.clone(),
+                            serde_json::json!(v.as_str().unwrap_or_default().to_string()),
+                        )
                     })
                     .collect();
                 if !map.is_empty() {
@@ -1553,9 +1588,15 @@ fn official_override_or_default(
         return ("openai".to_string(), true);
     };
     let standard = normalize_official_standard(
-        entry.get("standard").and_then(|s| s.as_str()).unwrap_or("openai"),
+        entry
+            .get("standard")
+            .and_then(|s| s.as_str())
+            .unwrap_or("openai"),
     );
-    let enabled = entry.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+    let enabled = entry
+        .get("enabled")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
     (standard, enabled)
 }
 
@@ -1579,7 +1620,9 @@ fn official_model_overrides_from_disk() -> std::collections::HashMap<String, (bo
         }
     }
     let map = read_settings_key("models");
-    let Some(obj) = map.as_object() else { return out };
+    let Some(obj) = map.as_object() else {
+        return out;
+    };
     for (key, val) in obj {
         if !key.starts_with(&prefix) {
             continue;
@@ -1589,7 +1632,9 @@ fn official_model_overrides_from_disk() -> std::collections::HashMap<String, (bo
         }
         let enabled = val.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
         let standard = normalize_official_standard(
-            val.get("standard").and_then(|s| s.as_str()).unwrap_or("openai"),
+            val.get("standard")
+                .and_then(|s| s.as_str())
+                .unwrap_or("openai"),
         );
         // 活条目比 sidecar 新（用户刚在模型管理页改过），以它为准。
         out.insert(key.clone(), (enabled, standard));
@@ -1666,9 +1711,8 @@ fn official_write_rejected(
     official_flag: bool,
 ) -> Option<Json<serde_json::Value>> {
     let official_name = crate::official::OFFICIAL_PROVIDER_NAME;
-    let hit = name == official_name
-        || extra_names.iter().any(|n| *n == official_name)
-        || official_flag;
+    let hit =
+        name == official_name || extra_names.iter().any(|n| *n == official_name) || official_flag;
     if !hit {
         return None;
     }
@@ -1714,18 +1758,23 @@ pub async fn providers_list() -> Json<serde_json::Value> {
     let mut list: Vec<serde_json::Value> = Vec::new();
     // 官方虚拟条目置顶，不进入 settings.json。
     list.push(official_provider_item());
-    list.extend(read_providers()
-        .iter()
-        // 磁盘上若残留同名/official 伪条目，绝不展示第二条「官方」：
-        // 该条目的内容只能由进程内存快照生成。
-        .filter(|(name, p)| {
-            *name != crate::official::OFFICIAL_PROVIDER_NAME
-                && p.get("official").and_then(|v| v.as_bool()) != Some(true)
-        })
-        .map(|(name, p)| provider_item(name, p)));
+    list.extend(
+        read_providers()
+            .iter()
+            // 磁盘上若残留同名/official 伪条目，绝不展示第二条「官方」：
+            // 该条目的内容只能由进程内存快照生成。
+            .filter(|(name, p)| {
+                *name != crate::official::OFFICIAL_PROVIDER_NAME
+                    && p.get("official").and_then(|v| v.as_bool()) != Some(true)
+            })
+            .map(|(name, p)| provider_item(name, p)),
+    );
     // 保留普通条目的既有字母序；虚拟条目不参与排序，始终在结果数组最前面。
     list[1..].sort_by(|a, b| {
-        a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or(""))
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
     });
     Json(serde_json::json!({"code": 200, "data": list}))
 }
@@ -1771,7 +1820,9 @@ pub async fn providers_get(Query(q): Query<NameQuery>) -> Json<serde_json::Value
     let providers = read_providers();
     match providers.get(name) {
         Some(p) => Json(serde_json::json!({"code": 200, "data": provider_item(name, p)})),
-        None => Json(serde_json::json!({"code": 400, "description": format!("Provider not found: {}", name)})),
+        None => Json(
+            serde_json::json!({"code": 400, "description": format!("Provider not found: {}", name)}),
+        ),
     }
 }
 
@@ -1793,7 +1844,9 @@ pub async fn providers_add(
     }
     let mut providers = read_providers();
     if providers.contains_key(&name) {
-        return Json(serde_json::json!({"code": 400, "description": format!("Provider name already exists: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Provider name already exists: {}", name)}),
+        );
     }
 
     let models = body.models.clone().unwrap_or_default();
@@ -1868,17 +1921,25 @@ pub async fn providers_update(
 
     let mut providers = read_providers();
     let Some(existing) = providers.get(&lookup).cloned() else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Provider not found: {}", lookup)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Provider not found: {}", lookup)}),
+        );
     };
     let renamed = lookup != name;
     if renamed && providers.contains_key(&name) {
-        return Json(serde_json::json!({"code": 400, "description": format!("Provider name already exists: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Provider name already exists: {}", name)}),
+        );
     }
 
     let prev = |key: &str, submitted: &Option<String>| -> String {
         match submitted {
             Some(v) => v.clone(),
-            None => existing.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            None => existing
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         }
     };
 
@@ -1938,13 +1999,17 @@ pub async fn providers_update(
 /// longer reachable by any provider operation.
 fn rename_provider_models(old_name: &str, new_name: &str) {
     let path = settings_path();
-    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else { return };
+    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else {
+        return;
+    };
     let mut v = serde_json::Value::Object(obj);
 
     let old_prefix = format!("{}-", old_name);
     let new_prefix = format!("{}-", new_name);
 
-    let Some(models) = v.get_mut("models").and_then(|m| m.as_object_mut()) else { return };
+    let Some(models) = v.get_mut("models").and_then(|m| m.as_object_mut()) else {
+        return;
+    };
     let mut rebuilt: Vec<(String, serde_json::Value)> = Vec::new();
     for (key, val) in models.iter() {
         if !key.starts_with(&old_prefix) {
@@ -1962,7 +2027,11 @@ fn rename_provider_models(old_name: &str, new_name: &str) {
     *models = rebuilt.into_iter().collect();
 
     // The default model may point at a renamed entry.
-    if let Some(dm) = v.get("defaultModel").and_then(|d| d.as_str()).map(String::from) {
+    if let Some(dm) = v
+        .get("defaultModel")
+        .and_then(|d| d.as_str())
+        .map(String::from)
+    {
         if dm.starts_with(&old_prefix) {
             let new_dm = format!("{}{}", new_prefix, &dm[old_prefix.len()..]);
             v["defaultModel"] = serde_json::json!(new_dm);
@@ -2029,7 +2098,10 @@ where
             "" => Ok(None),
             "true" | "1" | "on" | "yes" => Ok(Some(true)),
             "false" | "0" | "off" | "no" => Ok(Some(false)),
-            other => Err(serde::de::Error::custom(format!("invalid boolean: {}", other))),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean: {}",
+                other
+            ))),
         },
     }
 }
@@ -2075,9 +2147,13 @@ pub async fn providers_remove(
 /// Drop every materialized model belonging to `provider`. Returns how many went.
 fn remove_provider_models(provider: &str) -> usize {
     let path = settings_path();
-    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else { return 0 };
+    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else {
+        return 0;
+    };
     let mut v = serde_json::Value::Object(obj);
-    let Some(models) = v.get_mut("models").and_then(|m| m.as_object_mut()) else { return 0 };
+    let Some(models) = v.get_mut("models").and_then(|m| m.as_object_mut()) else {
+        return 0;
+    };
 
     let before = models.len();
     models.retain(|_k, val| {
@@ -2095,7 +2171,9 @@ fn remove_provider_models(provider: &str) -> usize {
 /// Clear `defaultModel` when it starts with `prefix`.
 fn clear_default_model_if_prefix(prefix: &str) {
     let path = settings_path();
-    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else { return };
+    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else {
+        return;
+    };
     let mut v = serde_json::Value::Object(obj);
     let dominated = v
         .get("defaultModel")
@@ -2120,7 +2198,9 @@ pub async fn providers_toggle(
 ) -> Json<serde_json::Value> {
     let name = body.name.trim().to_string();
     let Some(enabled) = body.enabled else {
-        return Json(serde_json::json!({"code": 400, "description": "name and enabled are required"}));
+        return Json(
+            serde_json::json!({"code": 400, "description": "name and enabled are required"}),
+        );
     };
     if name.is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "name is required"}));
@@ -2131,7 +2211,9 @@ pub async fn providers_toggle(
 
     let mut providers = read_providers();
     let Some(entry) = providers.get_mut(&name) else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Provider not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Provider not found: {}", name)}),
+        );
     };
     entry["enabled"] = serde_json::json!(enabled);
     // Per-model enabled flags, so re-enabling the connection cannot resurrect a
@@ -2168,16 +2250,24 @@ fn apply_provider_visibility(
     per_model: &std::collections::HashMap<String, bool>,
 ) {
     let path = settings_path();
-    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else { return };
+    let SettingsRead::Usable(obj) = read_settings_for_update(&path) else {
+        return;
+    };
     let mut v = serde_json::Value::Object(obj);
-    let Some(models) = v.get_mut("models").and_then(|m| m.as_object_mut()) else { return };
+    let Some(models) = v.get_mut("models").and_then(|m| m.as_object_mut()) else {
+        return;
+    };
 
     let mut changed = false;
     for (_key, val) in models.iter_mut() {
         if val.get("provider").and_then(|p| p.as_str()) != Some(provider) {
             continue;
         }
-        let model_id = val.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let model_id = val
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
         let own = per_model.get(&model_id).copied().unwrap_or(true);
         let want = provider_enabled && own;
         if val.get("visibled").and_then(|x| x.as_bool()) != Some(want) {
@@ -2231,7 +2321,11 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
             let stored_key = stored.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
             if !stored_key.is_empty() {
                 api_key = stored_key.to_string();
-                api_url = stored.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                api_url = stored
+                    .get("apiUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
             }
         }
     }
@@ -2316,7 +2410,10 @@ pub async fn providers_fetch(Form(body): Form<ProviderFetchBody>) -> Json<serde_
             // Dialect builds `{root}/models/{model_id}:generateContent`, so an
             // un-stripped prefix would produce `/models/models/gemini-x:...` and
             // every chat call would 404 after a successful fetch.
-            let id = id.strip_prefix("models/").map(|s| s.to_string()).unwrap_or(id);
+            let id = id
+                .strip_prefix("models/")
+                .map(|s| s.to_string())
+                .unwrap_or(id);
             if id.is_empty() {
                 continue;
             }
@@ -2407,7 +2504,10 @@ fn model_list_items(payload: &serde_json::Value) -> Option<&Vec<serde_json::Valu
 /// itself always speaks OpenAI, so only the item's own advertised endpoints
 /// decide the protocol, defaulting to openai.
 fn infer_model_standard(item: &serde_json::Value) -> String {
-    if let Some(types) = item.get("supported_endpoint_types").and_then(|v| v.as_array()) {
+    if let Some(types) = item
+        .get("supported_endpoint_types")
+        .and_then(|v| v.as_array())
+    {
         for raw in types.iter().filter_map(|v| v.as_str()) {
             let t = raw.trim().to_ascii_lowercase();
             if t.contains("anthropic") || t.contains("claude") {
@@ -2447,17 +2547,31 @@ fn apply_provider_models(
     provider: &serde_json::Value,
     models: &[serde_json::Value],
 ) -> (usize, usize) {
-    let api_url = provider.get("apiUrl").and_then(|v| v.as_str()).unwrap_or("");
-    let api_key = provider.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
-    let timeout = provider.get("timeout").and_then(|v| v.as_str()).unwrap_or("");
-    let provider_enabled = provider.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let api_url = provider
+        .get("apiUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let api_key = provider
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let timeout = provider
+        .get("timeout")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let provider_enabled = provider
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     let prefix = format!("{}-", provider_name);
     let mut synced = 0usize;
     let mut valid_keys: Vec<String> = Vec::new();
 
     for mi in models {
-        let Some(model_id) = mi.get("id").and_then(|x| x.as_str()) else { continue };
+        let Some(model_id) = mi.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
         if model_id.is_empty() {
             continue;
         }
@@ -2504,7 +2618,8 @@ fn apply_provider_models(
                     "visibled": visibled,
                     "headers": {},
                 });
-                entry["timeout"] = serde_json::json!(if timeout.is_empty() { "120s" } else { timeout });
+                entry["timeout"] =
+                    serde_json::json!(if timeout.is_empty() { "120s" } else { timeout });
                 if let Some(dn) = mi.get("displayName").and_then(|x| x.as_str()) {
                     entry["displayName"] = serde_json::json!(dn);
                 }
@@ -2623,7 +2738,9 @@ fn materialize_provider_models_at(
     let body = match serde_json::to_string_pretty(&v) {
         Ok(b) if !b.is_empty() => b,
         _ => {
-            tracing::error!("provider model materialization produced an empty document; not writing");
+            tracing::error!(
+                "provider model materialization produced an empty document; not writing"
+            );
             return ProviderSync::Refused;
         }
     };
@@ -2652,12 +2769,14 @@ pub(crate) fn repair_provider_models_at(path: &std::path::Path) -> ProviderSync 
     let original = serde_json::Value::Object(obj);
     let mut v = original.clone();
 
-    let providers: Vec<(String, serde_json::Value)> = match v.get("providers").and_then(|p| p.as_object()) {
-        Some(map) if !map.is_empty() => {
-            map.iter().map(|(k, val)| (k.clone(), val.clone())).collect()
-        }
-        _ => return ProviderSync::Unchanged,
-    };
+    let providers: Vec<(String, serde_json::Value)> =
+        match v.get("providers").and_then(|p| p.as_object()) {
+            Some(map) if !map.is_empty() => map
+                .iter()
+                .map(|(k, val)| (k.clone(), val.clone()))
+                .collect(),
+            _ => return ProviderSync::Unchanged,
+        };
 
     let models_missing = match v.get("models") {
         None => true,
@@ -2684,7 +2803,11 @@ pub(crate) fn repair_provider_models_at(path: &std::path::Path) -> ProviderSync 
             if name == official_name || p.get("official").and_then(|b| b.as_bool()) == Some(true) {
                 continue;
             }
-            let models = p.get("models").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+            let models = p
+                .get("models")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default();
             let (s, r) = apply_provider_models(models_map, name, p, &models);
             synced += s;
             removed += r;
@@ -2711,7 +2834,11 @@ pub(crate) fn repair_provider_models_at(path: &std::path::Path) -> ProviderSync 
         tracing::error!(error = %e, "failed to write settings.json during provider model repair");
         return ProviderSync::Refused;
     }
-    tracing::info!(synced = synced, removed = removed, "repaired provider models missing from the runtime table");
+    tracing::info!(
+        synced = synced,
+        removed = removed,
+        "repaired provider models missing from the runtime table"
+    );
     ProviderSync::Written { synced, removed }
 }
 
@@ -2760,24 +2887,27 @@ pub async fn providers_sync_models(
     }
     // 官方条目由壳直接 `official::set` 刷新内存模型列表，UI 从
     // `/web/settings/official/models` 读；sync-models 不得物化它到磁盘。
-    if let Some(rejected) = official_write_rejected(
-        &provider_name,
-        &[body.name.trim()],
-        body.official,
-    ) {
+    if let Some(rejected) =
+        official_write_rejected(&provider_name, &[body.name.trim()], body.official)
+    {
         return rejected;
     }
     let providers = read_providers();
     let Some(provider) = providers.get(&provider_name).cloned() else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Provider not found: {}", provider_name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Provider not found: {}", provider_name)}),
+        );
     };
 
     // The submitted list wins when present (the UI sends the edited selection);
     // otherwise fall back to the stored one.
-    let models: Vec<serde_json::Value> = body
-        .models
-        .clone()
-        .unwrap_or_else(|| provider.get("models").and_then(|m| m.as_array()).cloned().unwrap_or_default());
+    let models: Vec<serde_json::Value> = body.models.clone().unwrap_or_else(|| {
+        provider
+            .get("models")
+            .and_then(|m| m.as_array())
+            .cloned()
+            .unwrap_or_default()
+    });
 
     let path = settings_path();
     // 与 `providers/add` / `providers/update` / 启动自愈共用同一套磁盘投影实现，
@@ -2792,7 +2922,12 @@ pub async fn providers_sync_models(
         // syncCount 决定是否提示成功）会把一次幂等同步误判成零结果。
         _ => models
             .iter()
-            .filter(|m| m.get("id").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
+            .filter(|m| {
+                m.get("id")
+                    .and_then(|x| x.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            })
             .count(),
     };
 
@@ -2977,7 +3112,9 @@ fn materialize_official_models_with(
             }
             let model_id = k.strip_prefix(prefix.as_str()).unwrap_or(k.as_str());
             let std = normalize_official_standard(
-                val.get("standard").and_then(|s| s.as_str()).unwrap_or("openai"),
+                val.get("standard")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("openai"),
             );
             let enabled = val.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
             record_official_override(&mut overrides, model_id, &std, enabled);
@@ -3002,14 +3139,18 @@ fn materialize_official_models_with(
                         // 协议保留用户覆盖（2026-11 用户决策：官方模型可切协议），
                         // 但按 LlmClient 的四值白名单归一：白名单外的脏值
                         // （旧 ollama 残留等）回落 openai。enabled 同样原样保留。
-                        let std = existing.get("standard").and_then(|s| s.as_str()).unwrap_or("openai");
+                        let std = existing
+                            .get("standard")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("openai");
                         existing["standard"] = serde_json::json!(normalize_official_standard(std));
                     }
                     None => {
                         // 重建：条目此前被摘除过（登出 / 下架 / 启动时快照尚未注入），
                         // 用户设过的协议与启停只能从 sidecar 回填——磁盘上已经没有别处
                         // 记着它们了。缺省仍是 openai / 启用。
-                        let (standard, enabled) = official_override_or_default(&overrides, model_id);
+                        let (standard, enabled) =
+                            official_override_or_default(&overrides, model_id);
                         models_map.insert(
                             key,
                             serde_json::json!({
@@ -3051,13 +3192,24 @@ fn materialize_official_models_with(
                 .iter()
                 .find(|(_, val)| val.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true))
                 .map(|(k, _)| serde_json::json!(k));
-            if pruned.iter().any(|k| v.get("defaultModel").and_then(|d| d.as_str()) == Some(k)) {
+            if pruned
+                .iter()
+                .any(|k| v.get("defaultModel").and_then(|d| d.as_str()) == Some(k))
+            {
                 match fallback.clone() {
-                    Some(next) => { v["defaultModel"] = next; }
-                    None => { v.as_object_mut().unwrap().remove("defaultModel"); }
+                    Some(next) => {
+                        v["defaultModel"] = next;
+                    }
+                    None => {
+                        v.as_object_mut().unwrap().remove("defaultModel");
+                    }
                 }
             }
-            let acp_key = v.get("general").and_then(|g| g.get("acpModel")).and_then(|a| a.as_str()).map(String::from);
+            let acp_key = v
+                .get("general")
+                .and_then(|g| g.get("acpModel"))
+                .and_then(|a| a.as_str())
+                .map(String::from);
             if let Some(acp) = acp_key {
                 if pruned.iter().any(|k| *k == acp) {
                     if let Some(next) = fallback {
@@ -3163,16 +3315,28 @@ pub async fn openapi_servers() -> Json<serde_json::Value> {
         .iter()
         .map(|(name, s)| api_server_item(name, s))
         .collect();
-    list.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    list.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
     Json(serde_json::json!({"code": 200, "data": list}))
 }
 
 /// Build an apiServers entry, falling back to the stored one for `update`.
-fn build_api_server(body: &OpenApiBody, existing: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+fn build_api_server(
+    body: &OpenApiBody,
+    existing: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
     let prev = |key: &str, submitted: &Option<String>| -> String {
         match submitted {
             Some(v) => v.clone(),
-            None => existing.and_then(|e| e.get(key)).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            None => existing
+                .and_then(|e| e.get(key))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         }
     };
     let base = prev("apiBaseUrl", &body.api_base_url);
@@ -3200,7 +3364,9 @@ pub async fn openapi_server_add(Json(body): Json<OpenApiBody>) -> Json<serde_jso
     }
     let mut servers = read_api_servers();
     if servers.contains_key(&name) {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server name already exists: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server name already exists: {}", name)}),
+        );
     }
     let entry = match build_api_server(&body, None) {
         Ok(e) => e,
@@ -3226,7 +3392,9 @@ pub async fn openapi_server_update(Json(body): Json<OpenApiBody>) -> Json<serde_
     };
     let mut servers = read_api_servers();
     let Some(existing) = servers.get(&lookup).cloned() else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", lookup)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", lookup)}),
+        );
     };
     let entry = match build_api_server(&body, Some(&existing)) {
         Ok(e) => e,
@@ -3264,7 +3432,9 @@ pub async fn openapi_server_toggle(Json(body): Json<OpenApiBody>) -> Json<serde_
     }
     let mut servers = read_api_servers();
     let Some(entry) = servers.get_mut(&name) else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}),
+        );
     };
     entry["enabled"] = serde_json::json!(body.enabled.unwrap_or(true));
     if !patch_settings("apiServers", serde_json::Value::Object(servers)) {
@@ -3338,7 +3508,9 @@ pub async fn openapi_server_apis(Query(q): Query<NameQuery>) -> Json<serde_json:
     }
     let servers = read_api_servers();
     let Some(entry) = servers.get(&name) else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}),
+        );
     };
     Json(serde_json::json!({
         "code": 200,
@@ -3363,7 +3535,9 @@ pub async fn openapi_server_apis_save(Json(body): Json<OpenApiBody>) -> Json<ser
     }
     let mut servers = read_api_servers();
     let Some(entry) = servers.get_mut(&name) else {
-        return Json(serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}));
+        return Json(
+            serde_json::json!({"code": 400, "description": format!("Server not found: {}", name)}),
+        );
     };
     let list: Vec<String> = body
         .disallowed_tools
@@ -3393,10 +3567,7 @@ pub async fn openapi_server_apis_save(Json(body): Json<OpenApiBody>) -> Json<ser
 /// 每次推送都是完整快照（替换语义），重复推送最后生效。成功一次世代号自增，
 /// 桌面端据此判断远端内存里的镜像是否仍是自己推上去的那一份（远端进程被重启
 /// 后世代归零，而数据面探活照样通过——没有世代号就只能靠「每次复用都盲推」）。
-pub async fn overlay(
-    State(state): State<Arc<AppState>>,
-    body: String,
-) -> Json<serde_json::Value> {
+pub async fn overlay(State(state): State<Arc<AppState>>, body: String) -> Json<serde_json::Value> {
     if !crate::remote::mirror::is_remote_deployed() {
         return Json(serde_json::json!({
             "code": 400,
@@ -3434,12 +3605,10 @@ pub async fn overlay(
             );
             Json(serde_json::json!({"code": 200, "data": {"generation": generation}}))
         }
-        crate::remote::mirror::ApplyOutcome::NotRemoteMode => {
-            Json(serde_json::json!({
-                "code": 400,
-                "description": "settings overlay is only available in remote-deployed mode"
-            }))
-        }
+        crate::remote::mirror::ApplyOutcome::NotRemoteMode => Json(serde_json::json!({
+            "code": 400,
+            "description": "settings overlay is only available in remote-deployed mode"
+        })),
         crate::remote::mirror::ApplyOutcome::Malformed => {
             Json(serde_json::json!({"code": 400, "description": "invalid overlay payload"}))
         }
@@ -3478,8 +3647,11 @@ mod tests {
     /// parallel threads within one process). Same convention as
     /// `config::tests`, which drives `resolve_base` instead of `harness_base`.
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("gwork-settings-api-{}-{}", tag, uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "gwork-settings-api-{}-{}",
+            tag,
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("settings.json")
     }
@@ -3511,7 +3683,10 @@ mod tests {
             base_url: OFFICIAL_BASE_URL.to_string(),
             user_id: 9,
             username: "u".to_string(),
-            models: vec![OfficialModel { id: "gwork-x".to_string(), owned_by: "gwork".to_string() }],
+            models: vec![OfficialModel {
+                id: "gwork-x".to_string(),
+                owned_by: "gwork".to_string(),
+            }],
         });
         // 用空覆盖表驱动：本测试断言缺省口径（openai/true），不得受开发者
         // 机器上真实 settings.json 里可能存在的用户覆盖影响。
@@ -3520,14 +3695,23 @@ mod tests {
         assert_eq!(item["official"], true);
         assert_eq!(item["apiUrl"], OFFICIAL_BASE_URL);
         assert_eq!(item["apiKey"], "");
-        assert_eq!(item["hasKey"], true, "hasKey is a boolean probe, not the key");
+        assert_eq!(
+            item["hasKey"], true,
+            "hasKey is a boolean probe, not the key"
+        );
         assert_eq!(item["enabled"], true);
         assert_eq!(item["timeout"], "120s");
-        assert_eq!(item["models"][0], serde_json::json!({
-            "id": "gwork-x", "standard": "openai", "manual": false, "enabled": true
-        }));
+        assert_eq!(
+            item["models"][0],
+            serde_json::json!({
+                "id": "gwork-x", "standard": "openai", "manual": false, "enabled": true
+            })
+        );
         let text = serde_json::to_string(&item).unwrap();
-        assert!(!text.contains(SECRET), "key leaked into virtual provider: {text}");
+        assert!(
+            !text.contains(SECRET),
+            "key leaked into virtual provider: {text}"
+        );
         crate::official::clear();
         assert_eq!(official_provider_item()["hasKey"], false);
     }
@@ -3540,7 +3724,8 @@ mod tests {
             assert_eq!(hit.unwrap().0["code"], 400);
         }
         assert_eq!(
-            official_write_rejected("custom", &[], true).unwrap().0["code"], 400,
+            official_write_rejected("custom", &[], true).unwrap().0["code"],
+            400,
             "official:true must be rejected even under an unrelated name"
         );
         assert!(official_write_rejected("custom", &[], false).is_none());
@@ -3550,7 +3735,9 @@ mod tests {
     fn official_provider_get_returns_the_same_virtual_item_without_disk_read() {
         let _guard = crate::official::test_lock();
         crate::official::clear();
-        let q = NameQuery { name: crate::official::OFFICIAL_PROVIDER_NAME.to_string() };
+        let q = NameQuery {
+            name: crate::official::OFFICIAL_PROVIDER_NAME.to_string(),
+        };
         let res = tokio_test::block_on(providers_get(Query(q))).0;
         assert_eq!(res["code"], 200);
         assert_eq!(res["data"], official_provider_item());
@@ -3570,8 +3757,14 @@ mod tests {
             user_id: 3,
             username: "mat".to_string(),
             models: vec![
-                OfficialModel { id: "gwork-x".to_string(), owned_by: "gwork".to_string() },
-                OfficialModel { id: "gwork-y".to_string(), owned_by: "openai".to_string() },
+                OfficialModel {
+                    id: "gwork-x".to_string(),
+                    owned_by: "gwork".to_string(),
+                },
+                OfficialModel {
+                    id: "gwork-y".to_string(),
+                    owned_by: "openai".to_string(),
+                },
             ],
         });
 
@@ -3625,9 +3818,18 @@ mod tests {
 
         let x = &models[&key_x];
         assert_eq!(x["official"], true);
-        assert_eq!(x["apiKey"], "", "official entries must never persist a credential");
-        assert_eq!(x["standard"], "anthropic", "user-chosen whitelisted protocol must survive materialization");
-        assert_eq!(x["enabled"], false, "user disable must survive materialization");
+        assert_eq!(
+            x["apiKey"], "",
+            "official entries must never persist a credential"
+        );
+        assert_eq!(
+            x["standard"], "anthropic",
+            "user-chosen whitelisted protocol must survive materialization"
+        );
+        assert_eq!(
+            x["enabled"], false,
+            "user disable must survive materialization"
+        );
         assert_eq!(x["provider"], official_name);
 
         let y = &models[&key_y];
@@ -3637,9 +3839,18 @@ mod tests {
         assert_eq!(y["enabled"], true);
         assert_eq!(y["model"], "gwork-y");
 
-        assert!(!models.contains_key(&key_gone), "delisted official model must be pruned");
-        assert!(models.contains_key("MyProv-gpt-4o"), "custom models must not be touched");
-        assert_eq!(after["providers"]["MyProv"]["apiUrl"], "https://my.example/v1");
+        assert!(
+            !models.contains_key(&key_gone),
+            "delisted official model must be pruned"
+        );
+        assert!(
+            models.contains_key("MyProv-gpt-4o"),
+            "custom models must not be touched"
+        );
+        assert_eq!(
+            after["providers"]["MyProv"]["apiUrl"],
+            "https://my.example/v1"
+        );
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains(SECRET), "credential leaked to disk: {text}");
@@ -3741,8 +3952,7 @@ mod tests {
         let _guard = crate::official::test_lock();
         crate::official::clear();
 
-        let dir = std::env::temp_dir()
-            .join(format!("gwork-noop-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gwork-noop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         assert!(!path.exists());
@@ -3775,8 +3985,11 @@ mod tests {
             ),
             "a sync with nothing to change must report Unchanged"
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing,
-            "a sync with nothing to change must leave the file byte-identical");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            existing,
+            "a sync with nothing to change must leave the file byte-identical"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3840,7 +4053,10 @@ mod tests {
             base_url: OFFICIAL_BASE_URL.to_string(),
             user_id: 11,
             username: "override".to_string(),
-            models: vec![OfficialModel { id: "gwork-x".to_string(), owned_by: "gwork".to_string() }],
+            models: vec![OfficialModel {
+                id: "gwork-x".to_string(),
+                owned_by: "gwork".to_string(),
+            }],
         };
 
         // 用户把接口类型切成 anthropic 并停用了该模型。
@@ -3866,14 +4082,20 @@ mod tests {
         let after_logout: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(
-            !after_logout["models"].as_object().unwrap().contains_key(&key_x),
+            !after_logout["models"]
+                .as_object()
+                .unwrap()
+                .contains_key(&key_x),
             "logout must prune the official entry"
         );
         assert_eq!(
             after_logout[OFFICIAL_OVERRIDES_KEY]["gwork-x"]["standard"], "anthropic",
             "the user's protocol must be recorded before the entry is pruned"
         );
-        assert_eq!(after_logout[OFFICIAL_OVERRIDES_KEY]["gwork-x"]["enabled"], false);
+        assert_eq!(
+            after_logout[OFFICIAL_OVERRIDES_KEY]["gwork-x"]["enabled"],
+            false
+        );
 
         // 重新登录：条目按 sidecar 重建，而不是回落 openai/启用。
         crate::official::set(credential());
@@ -3885,7 +4107,10 @@ mod tests {
             x["standard"], "anthropic",
             "rematerialization must restore the user's protocol, not fall back to openai"
         );
-        assert_eq!(x["enabled"], false, "rematerialization must restore the user's disable");
+        assert_eq!(
+            x["enabled"], false,
+            "rematerialization must restore the user's disable"
+        );
 
         // 用户改回缺省值：sidecar 不留痕（不随模型列表无限增长）。
         crate::official::clear();
@@ -3917,15 +4142,41 @@ mod tests {
         let _guard = crate::official::test_lock();
         crate::official::clear();
 
-        let official = ModelConfig { official: true, enabled: true, visibled: true, ..ModelConfig::default() };
-        let custom = ModelConfig { official: false, enabled: true, visibled: true, ..ModelConfig::default() };
-        assert!(!model_selectable(&official), "an official model without a primed key must not be offered");
-        assert!(model_selectable(&custom), "custom models must be unaffected");
+        let official = ModelConfig {
+            official: true,
+            enabled: true,
+            visibled: true,
+            ..ModelConfig::default()
+        };
+        let custom = ModelConfig {
+            official: false,
+            enabled: true,
+            visibled: true,
+            ..ModelConfig::default()
+        };
+        assert!(
+            !model_selectable(&official),
+            "an official model without a primed key must not be offered"
+        );
+        assert!(
+            model_selectable(&custom),
+            "custom models must be unaffected"
+        );
 
         // 停用 / 不可见的老判据不能因为多了 official 分支而失效。
-        let disabled = ModelConfig { official: true, enabled: false, visibled: true, ..ModelConfig::default() };
+        let disabled = ModelConfig {
+            official: true,
+            enabled: false,
+            visibled: true,
+            ..ModelConfig::default()
+        };
         assert!(!model_selectable(&disabled));
-        let hidden = ModelConfig { official: false, enabled: true, visibled: false, ..ModelConfig::default() };
+        let hidden = ModelConfig {
+            official: false,
+            enabled: true,
+            visibled: false,
+            ..ModelConfig::default()
+        };
         assert!(!model_selectable(&hidden));
 
         crate::official::set(crate::official::OfficialCredential {
@@ -3935,7 +4186,10 @@ mod tests {
             username: "u".to_string(),
             models: vec![],
         });
-        assert!(model_selectable(&official), "once primed the official model becomes selectable again");
+        assert!(
+            model_selectable(&official),
+            "once primed the official model becomes selectable again"
+        );
         crate::official::clear();
     }
 
@@ -4042,7 +4296,11 @@ mod tests {
         // An interrupted write can leave a zero-length or whitespace-only file.
         // Refusing here would lock the user out of their own settings panel.
         std::fs::write(&path, "   \r\n").unwrap();
-        assert!(patch_settings_at(&path, "general", serde_json::json!({"a": 1})));
+        assert!(patch_settings_at(
+            &path,
+            "general",
+            serde_json::json!({"a": 1})
+        ));
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after["general"]["a"], 1);
@@ -4052,7 +4310,10 @@ mod tests {
     fn reading_a_key_from_a_broken_file_yields_null_not_a_wrong_value() {
         let path = scratch("broken-read");
         std::fs::write(&path, "{oops").unwrap();
-        assert_eq!(read_settings_key_at(&path, "general"), serde_json::Value::Null);
+        assert_eq!(
+            read_settings_key_at(&path, "general"),
+            serde_json::Value::Null
+        );
     }
 
     // ─── Round-trip ─────────────────────────────────────────────────────────
@@ -4203,15 +4464,15 @@ mod tests {
 
     /// Minimal HTTP server: path → (status, body). Every response closes the
     /// connection so reqwest opens a fresh one for the next candidate URL.
-    async fn spawn_models_mock(
-        routes: std::collections::HashMap<String, (u16, String)>,
-    ) -> String {
+    async fn spawn_models_mock(routes: std::collections::HashMap<String, (u16, String)>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 4096];
                 let n = match tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -4258,11 +4519,17 @@ mod tests {
         let mut routes = std::collections::HashMap::new();
         routes.insert(
             "/models".to_string(),
-            (200, r#"{"code":401,"msg":"token 无效","data":null}"#.to_string()),
+            (
+                200,
+                r#"{"code":401,"msg":"token 无效","data":null}"#.to_string(),
+            ),
         );
         routes.insert(
             "/v1/models".to_string(),
-            (200, r#"{"data":[{"id":"gpt-4o","owned_by":"openai"}]}"#.to_string()),
+            (
+                200,
+                r#"{"data":[{"id":"gpt-4o","owned_by":"openai"}]}"#.to_string(),
+            ),
         );
         let base = spawn_models_mock(routes).await;
 
@@ -4361,9 +4628,16 @@ mod tests {
         // token / accessToken / apiKey 等承载凭据值的字段。
         fn assert_no_secret_fields(v: &serde_json::Value) {
             const SECRET_KEYS: &[&str] = &[
-                "token", "tokenValue", "accessToken", "access_token",
-                "refreshToken", "refresh_token", "apiKey", "api_key",
-                "secret", "value",
+                "token",
+                "tokenValue",
+                "accessToken",
+                "access_token",
+                "refreshToken",
+                "refresh_token",
+                "apiKey",
+                "api_key",
+                "secret",
+                "value",
             ];
             match v {
                 serde_json::Value::Object(map) => {
@@ -4385,7 +4659,10 @@ mod tests {
             }
         }
         assert_no_secret_fields(&entry);
-        assert!(entry.get("authType").is_none(), "nested form should not also emit the flat form");
+        assert!(
+            entry.get("authType").is_none(),
+            "nested form should not also emit the flat form"
+        );
     }
 
     /// Guardrail: the whitelist must actually strip a credential smuggled in the
@@ -4473,7 +4750,10 @@ mod tests {
         };
         let updated = build_entry(&edit, Some(&entry)).expect("valid update");
         assert_eq!(updated["displayName"], "高德地图", "编辑不得丢展示名");
-        assert_eq!(updated["iconUrl"], "https://cdn.example.com/amap.png", "编辑不得丢图标");
+        assert_eq!(
+            updated["iconUrl"], "https://cdn.example.com/amap.png",
+            "编辑不得丢图标"
+        );
         assert_eq!(updated["description"], "高德地图 MCP 服务");
 
         // 空白提交不得覆盖已存元数据；无元数据的手动条目不得凭空多出空串字段。
@@ -4528,13 +4808,25 @@ mod tests {
         }
         // 合法的标量与字符串数组仍然保留，功能没有被过度收紧。
         assert_eq!(cleaned["authType"], "token");
-        assert_eq!(cleaned["scopes"], serde_json::json!(["mcp:read", "mcp:write"]),
-            "scopes 应保留其中的字符串元素、剔除非字符串元素");
+        assert_eq!(
+            cleaned["scopes"],
+            serde_json::json!(["mcp:read", "mcp:write"]),
+            "scopes 应保留其中的字符串元素、剔除非字符串元素"
+        );
         // 类型不符的字段被整体丢弃，而不是留下半个结构。
-        assert!(cleaned.get("tokenLabel").is_none(), "tokenLabel 必须是字符串");
-        assert!(cleaned.get("tokenHelpText").is_none(), "tokenHelpText 必须是字符串");
+        assert!(
+            cleaned.get("tokenLabel").is_none(),
+            "tokenLabel 必须是字符串"
+        );
+        assert!(
+            cleaned.get("tokenHelpText").is_none(),
+            "tokenHelpText 必须是字符串"
+        );
         assert!(cleaned.get("clientId").is_none(), "clientId 必须是字符串");
-        assert!(cleaned.get("devicePollIntervalSecs").is_none(), "devicePollIntervalSecs 必须是数字");
+        assert!(
+            cleaned.get("devicePollIntervalSecs").is_none(),
+            "devicePollIntervalSecs 必须是数字"
+        );
     }
 
     #[test]
@@ -4571,12 +4863,19 @@ mod tests {
         assert_eq!(cleaned["scopes"], serde_json::json!(["mcp:read"]));
         assert_eq!(cleaned["authDeviceFlow"], true);
         assert_eq!(cleaned["authQrModal"], false);
-        assert_eq!(cleaned["deviceAuthorizationEndpoint"], "https://as.example.com/device");
+        assert_eq!(
+            cleaned["deviceAuthorizationEndpoint"],
+            "https://as.example.com/device"
+        );
         assert_eq!(cleaned["devicePollIntervalSecs"], 7);
 
         let serialized = serde_json::to_string(&cleaned).unwrap();
         for i in 0..=6 {
-            let needle = if i == 0 { "MUST-NOT-PERSIST".to_string() } else { format!("MUST-NOT-PERSIST-{i}") };
+            let needle = if i == 0 {
+                "MUST-NOT-PERSIST".to_string()
+            } else {
+                format!("MUST-NOT-PERSIST-{i}")
+            };
             assert!(!serialized.contains(&needle), "凭据字段泄漏: {needle}");
         }
         // 键集合精确等于 12 个白名单键：多一个都意味着白名单被放宽。
@@ -4592,10 +4891,22 @@ mod tests {
     #[test]
     fn sanitize_auth_decl_is_fail_closed_on_non_objects() {
         // 字符串形态的 auth（如 `"auth":"token"`）不得原样透传。
-        assert_eq!(sanitize_auth_decl(&serde_json::json!("token")), serde_json::json!({}));
-        assert_eq!(sanitize_auth_decl(&serde_json::json!(42)), serde_json::json!({}));
-        assert_eq!(sanitize_auth_decl(&serde_json::json!(null)), serde_json::json!({}));
-        assert_eq!(sanitize_auth_decl(&serde_json::json!([])), serde_json::json!({}));
+        assert_eq!(
+            sanitize_auth_decl(&serde_json::json!("token")),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            sanitize_auth_decl(&serde_json::json!(42)),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            sanitize_auth_decl(&serde_json::json!(null)),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            sanitize_auth_decl(&serde_json::json!([])),
+            serde_json::json!({})
+        );
         // 数组里夹密钥同样不得存活。
         assert_eq!(
             sanitize_auth_decl(&serde_json::json!([{ "token": "SECRET" }])),
@@ -4615,10 +4926,18 @@ mod tests {
     #[test]
     fn sanitize_whitelist_and_auth_spec_reader_cover_the_same_fields() {
         const EXPECTED: &[&str] = &[
-            "authType", "tokenLabel", "tokenHelpUrl", "tokenHelpText",
-            "tokenHeader", "tokenPrefix", "clientId", "scopes",
-            "authDeviceFlow", "authQrModal",
-            "deviceAuthorizationEndpoint", "devicePollIntervalSecs",
+            "authType",
+            "tokenLabel",
+            "tokenHelpUrl",
+            "tokenHelpText",
+            "tokenHeader",
+            "tokenPrefix",
+            "clientId",
+            "scopes",
+            "authDeviceFlow",
+            "authQrModal",
+            "deviceAuthorizationEndpoint",
+            "devicePollIntervalSecs",
         ];
         // 写侧：构造一个只含全部字段的输入，输出必须一个不少。
         let mut all = serde_json::Map::new();
@@ -4632,9 +4951,17 @@ mod tests {
         all.insert("authQrModal".into(), serde_json::json!(true));
         all.insert("devicePollIntervalSecs".into(), serde_json::json!(7));
         let cleaned = sanitize_auth_decl(&serde_json::Value::Object(all));
-        let got: std::collections::BTreeSet<&str> = cleaned.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        let got: std::collections::BTreeSet<&str> = cleaned
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
         let want: std::collections::BTreeSet<&str> = EXPECTED.iter().copied().collect();
-        assert_eq!(got, want, "写侧白名单与约定字段集不一致（漏字段或多字段都会导致认证声明静默丢失）");
+        assert_eq!(
+            got, want,
+            "写侧白名单与约定字段集不一致（漏字段或多字段都会导致认证声明静默丢失）"
+        );
 
         // 读侧：mcp_auth_api 的 FIELDS 表必须覆盖同一批 camelCase 名。
         let reader_src = include_str!("mcp_auth_api.rs");
@@ -4660,7 +4987,11 @@ mod tests {
     #[test]
     fn provider_list_is_projected_into_the_runtime_model_table() {
         let path = scratch("provider-projection");
-        std::fs::write(&path, serde_json::json!({"general": {"acpModel": "keep-me"}}).to_string()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({"general": {"acpModel": "keep-me"}}).to_string(),
+        )
+        .unwrap();
 
         let provider = serde_json::json!({
             "name": "MyProv",
@@ -4677,12 +5008,16 @@ mod tests {
 
         assert!(materialize_provider_models_at(&path, "MyProv", &provider, &models).wrote());
 
-        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let table = after["models"].as_object().expect("models 必须是对象");
         let one = &table["MyProv-gpt-4o"];
         assert_eq!(one["provider"], "MyProv");
         assert_eq!(one["model"], "gpt-4o");
-        assert_eq!(one["apiKey"], "sk-secret", "运行时条目必须带连接密钥，否则聊天调用无凭据");
+        assert_eq!(
+            one["apiKey"], "sk-secret",
+            "运行时条目必须带连接密钥，否则聊天调用无凭据"
+        );
         assert_eq!(one["apiUrl"], "https://my.example/v1");
         assert_eq!(one["timeout"], "45s");
         assert_eq!(one["visibled"], true);
@@ -4701,7 +5036,10 @@ mod tests {
     #[test]
     fn provider_projection_is_idempotent_and_never_creates_a_file() {
         let provider = serde_json::json!({"name": "P", "apiUrl": "https://p.example/v1", "apiKey": "k", "enabled": true});
-        let models = serde_json::json!([{"id": "m1"}]).as_array().unwrap().clone();
+        let models = serde_json::json!([{"id": "m1"}])
+            .as_array()
+            .unwrap()
+            .clone();
 
         // 文件不存在 → 什么都不做，不得创建。
         let missing = scratch("provider-projection-noop").with_file_name("does-not-exist.json");
@@ -4721,7 +5059,11 @@ mod tests {
             materialize_provider_models_at(&path, "P", &provider, &models),
             ProviderSync::Unchanged
         ));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), once, "幂等同步不得改动文件");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            once,
+            "幂等同步不得改动文件"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -4746,11 +5088,15 @@ mod tests {
         .unwrap();
 
         let provider = serde_json::json!({"name": "MyProv", "apiUrl": "https://my.example/v1", "enabled": true});
-        let models = serde_json::json!([{"id": "keep"}]).as_array().unwrap().clone();
+        let models = serde_json::json!([{"id": "keep"}])
+            .as_array()
+            .unwrap()
+            .clone();
         let outcome = materialize_provider_models_at(&path, "MyProv", &provider, &models);
         assert!(outcome.wrote());
 
-        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let table = after["models"].as_object().unwrap();
         assert!(!table.contains_key("MyProv-gone"), "上游已删的模型必须摘除");
         assert_eq!(
@@ -4767,7 +5113,10 @@ mod tests {
     #[test]
     fn provider_projection_refuses_unparseable_and_legacy_array_models() {
         let provider = serde_json::json!({"name": "P", "apiUrl": "https://p.example/v1"});
-        let models = serde_json::json!([{"id": "m1"}]).as_array().unwrap().clone();
+        let models = serde_json::json!([{"id": "m1"}])
+            .as_array()
+            .unwrap()
+            .clone();
 
         let bad = scratch("provider-projection-bad");
         std::fs::write(&bad, "{ not json").unwrap();
@@ -4823,17 +5172,27 @@ mod tests {
         assert!(outcome.wrote(), "漂移必须被修复");
         assert_eq!(outcome.counts(), (3, 0));
 
-        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let table = after["models"].as_object().unwrap();
         assert_eq!(table.len(), 3);
         assert_eq!(table["A-m1"]["apiKey"], "sk-a");
         assert_eq!(table["A-m2"]["model"], "m2");
-        assert_eq!(table["B-m3"]["visibled"], false, "连接关掉的供应商，其模型不得可选");
-        assert_eq!(after["general"]["acpModel"], "keep-me", "无关 section 必须保留");
+        assert_eq!(
+            table["B-m3"]["visibled"], false,
+            "连接关掉的供应商，其模型不得可选"
+        );
+        assert_eq!(
+            after["general"]["acpModel"], "keep-me",
+            "无关 section 必须保留"
+        );
 
         // 二次启动：已一致 → 不写盘。
         let once = std::fs::read_to_string(&path).unwrap();
-        assert!(matches!(repair_provider_models_at(&path), ProviderSync::Unchanged));
+        assert!(matches!(
+            repair_provider_models_at(&path),
+            ProviderSync::Unchanged
+        ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), once);
 
         let _ = std::fs::remove_file(&path);
@@ -4857,9 +5216,16 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(repair_provider_models_at(&path), ProviderSync::Unchanged));
-        let after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(after["models"].as_object().unwrap().is_empty(), "official 伪条目不得被物化");
+        assert!(matches!(
+            repair_provider_models_at(&path),
+            ProviderSync::Unchanged
+        ));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            after["models"].as_object().unwrap().is_empty(),
+            "official 伪条目不得被物化"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -4868,14 +5234,20 @@ mod tests {
     #[test]
     fn startup_repair_never_creates_a_file() {
         let missing = scratch("provider-repair-noop").with_file_name("absent.json");
-        assert!(matches!(repair_provider_models_at(&missing), ProviderSync::Unchanged));
+        assert!(matches!(
+            repair_provider_models_at(&missing),
+            ProviderSync::Unchanged
+        ));
         assert!(!missing.exists());
 
         // 没有任何供应商 → 同样不写。
         let empty = scratch("provider-repair-empty");
         std::fs::write(&empty, serde_json::json!({"models": {}}).to_string()).unwrap();
         let before = std::fs::read_to_string(&empty).unwrap();
-        assert!(matches!(repair_provider_models_at(&empty), ProviderSync::Unchanged));
+        assert!(matches!(
+            repair_provider_models_at(&empty),
+            ProviderSync::Unchanged
+        ));
         assert_eq!(std::fs::read_to_string(&empty).unwrap(), before);
 
         let _ = std::fs::remove_file(&empty);

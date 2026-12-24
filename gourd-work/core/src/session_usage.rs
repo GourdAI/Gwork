@@ -57,7 +57,8 @@ impl SessionUsageSum {
             .saturating_add(self.pending_cache_creation)
     }
     pub fn cache_read_tokens(&self) -> u64 {
-        self.confirmed_cache_read.saturating_add(self.pending_cache_read)
+        self.confirmed_cache_read
+            .saturating_add(self.pending_cache_read)
     }
     pub fn message_count(&self) -> u64 {
         self.messages
@@ -65,9 +66,7 @@ impl SessionUsageSum {
 }
 
 fn u64_of(v: &serde_json::Value, key: &str) -> u64 {
-    v.get(key)
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0)
+    v.get(key).and_then(|x| x.as_u64()).unwrap_or(0)
 }
 
 /// Scan a session stream file and aggregate the cumulative usage ledger.
@@ -103,7 +102,8 @@ pub fn scan_usage(content: &str, expected_sid: &str) -> SessionUsageSum {
         // be JSON-parsed (same optimisation as Java's scanUsage).
         let is_trace = line.contains("\"type\":\"trace\"");
         let is_context = line.contains("\"type\":\"context_size\"");
-        let is_user = line.contains("\"type\":\"user\"") || line.contains("\"type\":\"user_input\"");
+        let is_user =
+            line.contains("\"type\":\"user\"") || line.contains("\"type\":\"user_input\"");
         if !is_trace && !is_context && !is_user {
             continue;
         }
@@ -139,7 +139,9 @@ pub fn scan_usage(content: &str, expected_sid: &str) -> SessionUsageSum {
             continue;
         }
         // context_size: in-flight call of the current (unclosed) run.
-        sum.pending_input = sum.pending_input.saturating_add(u64_of(&frame, "inputTokens"));
+        sum.pending_input = sum
+            .pending_input
+            .saturating_add(u64_of(&frame, "inputTokens"));
         sum.pending_output = sum
             .pending_output
             .saturating_add(u64_of(&frame, "outputTokens"));

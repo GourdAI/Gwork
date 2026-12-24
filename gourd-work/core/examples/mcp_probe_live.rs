@@ -7,7 +7,9 @@ use gourd_work_core::mcp::{McpManager, McpServerConfig};
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let kind = args.next().expect("usage: mcp_probe_live <type> <url> [K=V...]");
+    let kind = args
+        .next()
+        .expect("usage: mcp_probe_live <type> <url> [K=V...]");
     let url = args.next().expect("url required");
     let mut cfg = McpServerConfig {
         kind: kind.clone(),
@@ -27,7 +29,11 @@ async fn main() {
         Ok(tools) => {
             println!("OK: {} tools", tools.len());
             for t in tools.iter().take(10) {
-                println!("  - {} : {}", t.name, t.description.chars().take(80).collect::<String>());
+                println!(
+                    "  - {} : {}",
+                    t.name,
+                    t.description.chars().take(80).collect::<String>()
+                );
             }
         }
         Err(e) => {

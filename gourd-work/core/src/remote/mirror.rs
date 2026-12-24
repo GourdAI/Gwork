@@ -112,10 +112,7 @@ impl Default for MirrorPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
     /// 成功：返回新的世代号与「载入了多少个启用模型」。
-    Applied {
-        generation: u64,
-        model_count: usize,
-    },
+    Applied { generation: u64, model_count: usize },
     /// 非远端模式：Java 在此直接 `Result.failure`，壳侧据此判定连接失败。
     NotRemoteMode,
     /// 载荷不是 JSON 对象（含空载荷）。
@@ -403,7 +400,12 @@ mod tests {
         s.models.insert("keep".to_string(), ModelConfig::default());
         for bad in ["", "   ", "not json", "{", r#"{"models": }"#, "[]", "123"] {
             let out = apply_overlay(&st, &mut s, bad);
-            assert_eq!(out, ApplyOutcome::Malformed, "载荷 {:?} 应判 malformed", bad);
+            assert_eq!(
+                out,
+                ApplyOutcome::Malformed,
+                "载荷 {:?} 应判 malformed",
+                bad
+            );
             assert_eq!(st.generation(), 0, "畸形载荷不得递增世代号: {:?}", bad);
             assert!(!st.is_mirrored(), "畸形载荷不得置镜像态: {:?}", bad);
         }
@@ -457,7 +459,11 @@ mod tests {
         s.models.insert("disabled".into(), mk(false, true));
         s.models.insert("hidden".into(), mk(true, false));
         s.models.insert("both-off".into(), mk(false, false));
-        assert_eq!(enabled_model_count(&s), 1, "只有 enabled&&visibled 才算可用");
+        assert_eq!(
+            enabled_model_count(&s),
+            1,
+            "只有 enabled&&visibled 才算可用"
+        );
 
         // 空表 = 0（壳据此判定「远端没有可用模型」，不得与解析失败混淆）
         assert_eq!(enabled_model_count(&Settings::default()), 0);

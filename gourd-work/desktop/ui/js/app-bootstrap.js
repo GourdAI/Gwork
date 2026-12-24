@@ -160,6 +160,7 @@
         '/js/app-model-settings.js',
         '/js/app-mcp-market.js',
         '/js/app-skills.js',
+        '/js/app-scheduled-schedule.js',  // 定时任务调度纯函数层（本地⇄UTC cron 组装/反解析 + 间隔可精确表达性），须在 app-automation 之前
         '/js/app-automation.js',
         '/js/app-settings-acp.js',
         '/js/app-settings-about.js',
@@ -173,7 +174,7 @@
         '/js/app-task-monitor.js',       // 任务监控抽屉：body 级 markup 在 index.html，依赖 app-gitdiff 的 openFileViewer
         /* 右栏「定时任务执行记录」分区（2026-12-18）：必须在 app-task-monitor 之后 ——
            它包装 window.openTaskMonitor / setActiveSession，且只在右栏打开时才拉数据。 */
-        '/js/app-loop-runs-monitor.js'
+        '/js/app-scheduled-runs-monitor.js'
     ];
 
     // 欢迎语：从 i18n 语言包 app.welcome_greeting.0~19 读取。

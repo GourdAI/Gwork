@@ -10,7 +10,7 @@
 		"verify:fixes": "node build/verify-mobile-fixes.cjs",
 		"verify:sim": "node build/sim-mobile-runtime.cjs",
 		"verify:computer": "node build/sim-computer-use.cjs",
-		"verify:loop": "node build/verify-loop-schedule.cjs",
+		"verify:scheduled": "node build/verify-scheduled-schedule.cjs",
 		"verify:tab-icons": "node build/verify-tab-icon-weight.cjs",
 		"verify:discover-auth": "node build/sim-discover-auth.cjs",
 		"verify:ask-keyboard": "node build/sim-ask-keyboard.cjs",

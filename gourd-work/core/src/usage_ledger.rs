@@ -87,7 +87,10 @@ impl LedgerPaths {
         for r in crate::session::SessionRoots::load().registered_roots() {
             session_roots.push(crate::session::sessions_root_for(&r));
         }
-        Self { usage_dir: usage_dir(), session_roots }
+        Self {
+            usage_dir: usage_dir(),
+            session_roots,
+        }
     }
 }
 
@@ -176,7 +179,9 @@ pub fn usage_dir() -> PathBuf {
 }
 
 fn ledger_file(paths: &LedgerPaths, month: &str) -> PathBuf {
-    paths.usage_dir.join(format!("{}{}{}", LEDGER_PREFIX, month, LEDGER_SUFFIX))
+    paths
+        .usage_dir
+        .join(format!("{}{}{}", LEDGER_PREFIX, month, LEDGER_SUFFIX))
 }
 
 fn month_key(d: NaiveDate) -> String {
@@ -203,9 +208,7 @@ pub fn list_months(paths: &LedgerPaths) -> Vec<String> {
                 && n.ends_with(LEDGER_SUFFIX)
                 && n.len() == LEDGER_PREFIX.len() + MONTH_KEY_LEN + LEDGER_SUFFIX.len()
         })
-        .map(|n| {
-            n[LEDGER_PREFIX.len()..n.len() - LEDGER_SUFFIX.len()].to_string()
-        })
+        .map(|n| n[LEDGER_PREFIX.len()..n.len() - LEDGER_SUFFIX.len()].to_string())
         .collect();
     months.sort();
     months
@@ -218,7 +221,10 @@ pub fn list_months(paths: &LedgerPaths) -> Vec<String> {
 pub fn read_ledger(paths: &LedgerPaths, month: &str) -> MonthLedger {
     let path = ledger_file(paths, month);
     let Ok(bytes) = std::fs::read(&path) else {
-        return MonthLedger { month: month.to_string(), ..Default::default() };
+        return MonthLedger {
+            month: month.to_string(),
+            ..Default::default()
+        };
     };
     match serde_json::from_slice::<MonthLedger>(&bytes) {
         Ok(mut l) => {
@@ -228,7 +234,10 @@ pub fn read_ledger(paths: &LedgerPaths, month: &str) -> MonthLedger {
         }
         Err(e) => {
             tracing::warn!(month, error = %e, "usage ledger shard unreadable; treating as empty");
-            MonthLedger { month: month.to_string(), ..Default::default() }
+            MonthLedger {
+                month: month.to_string(),
+                ..Default::default()
+            }
         }
     }
 }
@@ -245,10 +254,15 @@ fn write_ledger(paths: &LedgerPaths, ledger: &MonthLedger) -> bool {
     let target = ledger_file(paths, &ledger.month);
     let tmp = target.with_file_name(format!(
         "{}{}",
-        target.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+        target
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default(),
         ".tmp"
     ));
-    let Ok(json) = serde_json::to_vec(ledger) else { return false };
+    let Ok(json) = serde_json::to_vec(ledger) else {
+        return false;
+    };
     if std::fs::write(&tmp, &json).is_err() {
         return false;
     }
@@ -281,7 +295,9 @@ struct SessionFile {
 fn collect_session_files(paths: &LedgerPaths) -> Vec<SessionFile> {
     let mut picked: IndexMap<String, SessionFile> = IndexMap::new();
     for root in &paths.session_roots {
-        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
         for entry in rd.flatten() {
             // Cheap string test first: it costs nothing and lets us skip the
             // directory-type query for the (common) non-session entries.
@@ -298,7 +314,9 @@ fn collect_session_files(paths: &LedgerPaths) -> Vec<SessionFile> {
                 continue;
             }
             let stream = entry.path().join(format!("{}.stream.ndjson", sid));
-            let Ok(md) = std::fs::metadata(&stream) else { continue };
+            let Ok(md) = std::fs::metadata(&stream) else {
+                continue;
+            };
             if !md.is_file() || md.len() == 0 {
                 // Empty shell: must not claim the sid.
                 continue;
@@ -308,7 +326,11 @@ fn collect_session_files(paths: &LedgerPaths) -> Vec<SessionFile> {
                 _ => {
                     picked.insert(
                         sid.clone(),
-                        SessionFile { sid, stream, size: md.len() },
+                        SessionFile {
+                            sid,
+                            stream,
+                            size: md.len(),
+                        },
                     );
                 }
             }
@@ -500,7 +522,9 @@ fn archive_one(
         if !is_trace && !is_user {
             continue;
         }
-        let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         let created = frame.get("createdAt").and_then(|c| c.as_i64()).unwrap_or(0);
         if created <= 0 {
             continue;
@@ -513,7 +537,9 @@ fn archive_one(
             max_ts = created;
         }
 
-        let Some(dt) = chrono::DateTime::from_timestamp_millis(created) else { continue };
+        let Some(dt) = chrono::DateTime::from_timestamp_millis(created) else {
+            continue;
+        };
         let date = dt.with_timezone(&Local).date_naive();
         let mk = month_key(date);
         let dk = date_key(date);
@@ -545,7 +571,9 @@ fn archive_one(
             ms.tokens = ms.tokens.saturating_add(total);
             ms.input = ms.input.saturating_add(input);
             ms.output = ms.output.saturating_add(output);
-            ms.cache_read = ms.cache_read.saturating_add(u64_of(&frame, "cacheReadTokens"));
+            ms.cache_read = ms
+                .cache_read
+                .saturating_add(u64_of(&frame, "cacheReadTokens"));
             ms.cache_creation = ms
                 .cache_creation
                 .saturating_add(u64_of(&frame, "cacheCreationTokens"));
@@ -598,7 +626,11 @@ fn inherit_watermark(
     sid: &str,
 ) -> Option<Watermark> {
     if prev_month != current_month {
-        if let Some(w) = ledger(paths, ledgers, prev_month).watermarks.get(sid).cloned() {
+        if let Some(w) = ledger(paths, ledgers, prev_month)
+            .watermarks
+            .get(sid)
+            .cloned()
+        {
             return Some(w);
         }
     }
@@ -683,8 +715,16 @@ fn parse_date(s: &str) -> Option<NaiveDate> {
 
 fn next_month(d: NaiveDate) -> NaiveDate {
     let first = d.with_day(1).unwrap_or(d);
-    let y = if first.month() == 12 { first.year() + 1 } else { first.year() };
-    let m = if first.month() == 12 { 1 } else { first.month() + 1 };
+    let y = if first.month() == 12 {
+        first.year() + 1
+    } else {
+        first.year()
+    };
+    let m = if first.month() == 12 {
+        1
+    } else {
+        first.month() + 1
+    };
     NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(first)
 }
 
@@ -844,8 +884,11 @@ mod tests {
 
         // Append a new run — the real write pattern for stream files.
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-        std::io::Write::write_all(&mut f, (s.trace("m1", 50, 0, ms_for(day) + 5000) + "\n").as_bytes())
-            .unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            (s.trace("m1", 50, 0, ms_for(day) + 5000) + "\n").as_bytes(),
+        )
+        .unwrap();
         drop(f);
         s.archive();
 
@@ -870,12 +913,20 @@ mod tests {
         std::fs::write(shell.join("work-ddd.stream.ndjson"), "").unwrap();
 
         // Project root: the real session.
-        s.session_in(&proj_root, "work-ddd", &[s.trace("m1", 200, 0, ms_for(day))]);
+        s.session_in(
+            &proj_root,
+            "work-ddd",
+            &[s.trace("m1", 200, 0, ms_for(day))],
+        );
 
         s.archive();
 
         let d = s.all().get(&day).cloned().unwrap_or_default();
-        assert_eq!(d.tokens(), 200, "project session must not be shadowed by the empty shell");
+        assert_eq!(
+            d.tokens(),
+            200,
+            "project session must not be shadowed by the empty shell"
+        );
     }
 
     /// The same sid present in two roots with real content: the larger stream
@@ -899,7 +950,11 @@ mod tests {
         s.archive();
 
         let d = s.all().get(&day).cloned().unwrap();
-        assert_eq!(d.tokens(), 100, "larger stream wins; not summed across roots");
+        assert_eq!(
+            d.tokens(),
+            100,
+            "larger stream wins; not summed across roots"
+        );
         assert_eq!(d.sessions, vec!["work-dup".to_string()]);
     }
 
@@ -935,14 +990,22 @@ mod tests {
 
         // Hand-build last month's shard carrying both the day totals and the
         // watermark for a session whose stream file has not grown since.
-        let mut lm = MonthLedger { month: prev_m.clone(), ..Default::default() };
+        let mut lm = MonthLedger {
+            month: prev_m.clone(),
+            ..Default::default()
+        };
         let d = lm.days.entry(date_key(prev)).or_default();
         d.models.entry("m1".into()).or_default().tokens = 1000;
         d.push_session("work-fff");
         let p = s.session("work-fff", &[s.trace("m1", 1000, 0, ms_for(prev))]);
         let size = std::fs::metadata(&p).unwrap().len();
-        lm.watermarks
-            .insert("work-fff".into(), Watermark { ts: ms_for(prev), size });
+        lm.watermarks.insert(
+            "work-fff".into(),
+            Watermark {
+                ts: ms_for(prev),
+                size,
+            },
+        );
         std::fs::write(
             ledger_file(&s.paths, &prev_m),
             serde_json::to_vec(&lm).unwrap(),
@@ -978,16 +1041,31 @@ mod tests {
         let prev = prev_month_end(day);
         let prev_m = month_key(prev);
 
-        let mut lm = MonthLedger { month: prev_m.clone(), ..Default::default() };
-        lm.days.entry(date_key(prev)).or_default().models
+        let mut lm = MonthLedger {
+            month: prev_m.clone(),
+            ..Default::default()
+        };
+        lm.days
+            .entry(date_key(prev))
+            .or_default()
+            .models
             .entry("m1".into())
             .or_default()
             .tokens = 500;
         let p = s.session("work-ggg", &[s.trace("m1", 500, 0, ms_for(prev))]);
         let size = std::fs::metadata(&p).unwrap().len();
-        lm.watermarks
-            .insert("work-ggg".into(), Watermark { ts: ms_for(prev), size });
-        std::fs::write(ledger_file(&s.paths, &prev_m), serde_json::to_vec(&lm).unwrap()).unwrap();
+        lm.watermarks.insert(
+            "work-ggg".into(),
+            Watermark {
+                ts: ms_for(prev),
+                size,
+            },
+        );
+        std::fs::write(
+            ledger_file(&s.paths, &prev_m),
+            serde_json::to_vec(&lm).unwrap(),
+        )
+        .unwrap();
 
         // Two passes with no new bytes: the first inherits and must write back,
         // the second must find it in the current shard and still not double.
@@ -1200,7 +1278,10 @@ mod tests {
             "{}.tmp",
             target.file_name().unwrap().to_string_lossy()
         ));
-        assert!(!tmp.exists(), "tmp shard must be renamed away, not left behind");
+        assert!(
+            !tmp.exists(),
+            "tmp shard must be renamed away, not left behind"
+        );
     }
 
     #[test]
@@ -1216,15 +1297,24 @@ mod tests {
     #[test]
     fn next_month_wraps_the_year() {
         let dec = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        assert_eq!(next_month(dec), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        assert_eq!(
+            next_month(dec),
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+        );
         let mid = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
-        assert_eq!(next_month(mid), NaiveDate::from_ymd_opt(2026, 7, 1).unwrap());
+        assert_eq!(
+            next_month(mid),
+            NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()
+        );
     }
 
     #[test]
     fn prev_month_end_wraps_the_year() {
         let jan = NaiveDate::from_ymd_opt(2027, 1, 20).unwrap();
-        assert_eq!(prev_month_end(jan), NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        assert_eq!(
+            prev_month_end(jan),
+            NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()
+        );
     }
 
     /// Sessions are deduplicated within a day even across several frames.
@@ -1242,7 +1332,11 @@ mod tests {
         );
         s.archive();
         let d = s.all().get(&day).cloned().unwrap();
-        assert_eq!(d.sessions, vec!["work-qqq".to_string()], "one entry per session");
+        assert_eq!(
+            d.sessions,
+            vec!["work-qqq".to_string()],
+            "one entry per session"
+        );
         assert_eq!(d.rounds(), 3);
     }
 
@@ -1283,7 +1377,10 @@ mod tests {
             .unwrap();
         }
         let size_after = std::fs::metadata(&p).unwrap().len();
-        assert!(size_after > size_before, "fixture must actually grow the file");
+        assert!(
+            size_after > size_before,
+            "fixture must actually grow the file"
+        );
 
         s.archive();
 
@@ -1317,12 +1414,19 @@ mod tests {
         // content keeps `size == wm.size`, which is exactly the fast-path key.
         // If the archiver opened it, the new content would be parsed and the
         // totals would change.
-        let p = s.sessions_dir().join("work-fp1").join("work-fp1.stream.ndjson");
+        let p = s
+            .sessions_dir()
+            .join("work-fp1")
+            .join("work-fp1.stream.ndjson");
         let original = std::fs::read_to_string(&p).unwrap();
         let same_len = {
             // Swap the model name for another of identical byte length.
             let swapped = original.replacen("\"m1\"", "\"m2\"", 1);
-            assert_eq!(swapped.len(), original.len(), "fixture must preserve byte length");
+            assert_eq!(
+                swapped.len(),
+                original.len(),
+                "fixture must preserve byte length"
+            );
             swapped
         };
         std::fs::write(&p, same_len).unwrap();
@@ -1346,7 +1450,11 @@ mod tests {
     fn non_work_directories_are_ignored() {
         let s = Scratch::new("nonwork");
         let day = Local::now().date_naive();
-        s.session_in(&s.sessions_dir(), "general", &[s.trace("m1", 999, 0, ms_for(day))]);
+        s.session_in(
+            &s.sessions_dir(),
+            "general",
+            &[s.trace("m1", 999, 0, ms_for(day))],
+        );
         s.archive();
         assert!(s.all().is_empty(), "only work-* directories are sessions");
     }
@@ -1417,10 +1525,19 @@ mod tests {
         assert_eq!(first.days.len(), second.days.len());
         assert_eq!(first.watermarks, second.watermarks);
 
-        let (d1, d2) = (first.days.get("2026-08-20").unwrap(), second.days.get("2026-08-20").unwrap());
-        assert_eq!(d1, d2, "day content must be byte-for-byte equivalent after a round trip");
-        assert_eq!(d1.models.keys().collect::<Vec<_>>(), d2.models.keys().collect::<Vec<_>>(),
-            "model insertion order must survive (IndexMap, not BTreeMap)");
+        let (d1, d2) = (
+            first.days.get("2026-08-20").unwrap(),
+            second.days.get("2026-08-20").unwrap(),
+        );
+        assert_eq!(
+            d1, d2,
+            "day content must be byte-for-byte equivalent after a round trip"
+        );
+        assert_eq!(
+            d1.models.keys().collect::<Vec<_>>(),
+            d2.models.keys().collect::<Vec<_>>(),
+            "model insertion order must survive (IndexMap, not BTreeMap)"
+        );
     }
 
     /// The Rust writer must not emit keys Java does not understand, and must not
@@ -1432,15 +1549,30 @@ mod tests {
         let json = serde_json::to_string(&l).unwrap();
 
         for key in [
-            "\"month\"", "\"days\"", "\"watermarks\"", "\"messages\"", "\"sessions\"",
-            "\"models\"", "\"tokens\"", "\"input\"", "\"output\"", "\"cacheRead\"",
-            "\"cacheCreation\"", "\"rounds\"", "\"uid\"", "\"ts\"", "\"size\"",
+            "\"month\"",
+            "\"days\"",
+            "\"watermarks\"",
+            "\"messages\"",
+            "\"sessions\"",
+            "\"models\"",
+            "\"tokens\"",
+            "\"input\"",
+            "\"output\"",
+            "\"cacheRead\"",
+            "\"cacheCreation\"",
+            "\"rounds\"",
+            "\"uid\"",
+            "\"ts\"",
+            "\"size\"",
         ] {
             assert!(json.contains(key), "missing wire key {key}");
         }
         // Rust-side field names must never leak onto the wire.
         for bad in ["cache_read", "cache_creation", "dirty"] {
-            assert!(!json.contains(bad), "internal field {bad} leaked into the shared file");
+            assert!(
+                !json.contains(bad),
+                "internal field {bad} leaked into the shared file"
+            );
         }
     }
 
@@ -1459,7 +1591,9 @@ mod tests {
         let to = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
         let days = load(&s.paths, from, to);
 
-        let d = days.get(&NaiveDate::from_ymd_opt(2026, 8, 20).unwrap()).unwrap();
+        let d = days
+            .get(&NaiveDate::from_ymd_opt(2026, 8, 20).unwrap())
+            .unwrap();
         assert_eq!(d.tokens(), 36_782_950);
         assert_eq!(d.messages, 59);
         assert_eq!(d.sessions.len(), 3);
@@ -1473,7 +1607,11 @@ mod tests {
     #[test]
     fn archiving_preserves_existing_java_data() {
         let s = Scratch::new("preserve");
-        std::fs::write(ledger_file(&s.paths, "2026-08"), JAVA_WRITTEN_SHARD.as_bytes()).unwrap();
+        std::fs::write(
+            ledger_file(&s.paths, "2026-08"),
+            JAVA_WRITTEN_SHARD.as_bytes(),
+        )
+        .unwrap();
 
         // New activity today, in a different shard.
         let day = Local::now().date_naive();
@@ -1483,7 +1621,11 @@ mod tests {
         // The Java shard must be untouched.
         let aug = read_ledger(&s.paths, "2026-08");
         assert_eq!(aug.days.get("2026-08-20").unwrap().tokens(), 36_782_950);
-        assert_eq!(aug.watermarks.len(), 2, "Java watermarks must survive a Rust archive pass");
+        assert_eq!(
+            aug.watermarks.len(),
+            2,
+            "Java watermarks must survive a Rust archive pass"
+        );
         assert_eq!(
             aug.watermarks.get("work-mt5l5jjn").unwrap().size,
             1529,

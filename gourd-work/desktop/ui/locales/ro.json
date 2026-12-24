@@ -887,6 +887,8 @@
       "please_input_name": "Introduceți numele sarcinii",
       "please_input_prompt": "Introduceți instrucțiunile sarcinii",
       "please_fill_time": "Completați programarea de executare",
+      "interval_not_exact": "Acest interval nu poate fi exprimat exact în cron: folosiți 1/2/3/4/5/6/10/12/15/20/30 minute sau 1/2/3/4/6/8/12/24 ore",
+      "cron_utc_hint": "Expresiile personalizate sunt interpretate în UTC (ca pe mobil); filele Zilnic/Interval de mai sus convertesc automat din ora locală",
       "updated": "Actualizat",
       "update_failed": "Actualizare eșuată",
       "created": "Creat",

@@ -104,9 +104,16 @@ mod tests {
         assert!(out.starts_with(&"x".repeat(PREVIEW_CHARS)));
         assert!(out.len() < text.len(), "replacement must be smaller");
 
-        let stored: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        let stored: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
         assert_eq!(stored.len(), 1);
-        assert_eq!(std::fs::read_to_string(&stored[0]).unwrap(), text, "full text must survive");
+        assert_eq!(
+            std::fs::read_to_string(&stored[0]).unwrap(),
+            text,
+            "full text must survive"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -127,7 +134,10 @@ mod tests {
         let dir = scratch("escape");
         let text = "x".repeat(PERSIST_THRESHOLD_CHARS + 1);
         let out = persist_if_large(&text, &dir, "bash", "../../evil").unwrap();
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
         assert_eq!(entries.len(), 1, "exactly one file, inside the store");
         assert!(entries[0].starts_with(&dir));
         assert!(!out.contains(".."), "pointer must be a clean path: {}", out);

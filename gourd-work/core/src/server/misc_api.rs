@@ -35,7 +35,11 @@ fn valid_session(id: &str) -> bool {
 /// 「数据在 A 目录、绑定指向 B 根」的错位态。该会话在 `chat_sessions` 的全局视图
 /// （按 `bound_root(id).is_none()` 过滤）与项目视图（只列该项目目录）里都不出现，
 /// 用户侧就是「历史会话在桌面端找不到了」。GET 必须按已有归属路由。
-fn queue_dir(state: &AppState, session_id: &str, headers: &axum::http::HeaderMap) -> std::path::PathBuf {
+fn queue_dir(
+    state: &AppState,
+    session_id: &str,
+    headers: &axum::http::HeaderMap,
+) -> std::path::PathBuf {
     let cwd = super::cwd_header_of(headers);
     let store = super::route_session_cwd(state, session_id, cwd.as_deref());
     store.session_dir_pub(session_id)
@@ -254,16 +258,16 @@ pub async fn steer(
 
     let dir = queue_dir(&state, &session_id, &headers);
     let before = state.queue_manager.list(&dir).len();
-    state.queue_manager.add(
-        &dir,
-        text,
-        image_paths,
-        file_paths,
-        Some(steer_id),
-    );
+    state
+        .queue_manager
+        .add(&dir, text, image_paths, file_paths, Some(steer_id));
     let after = state.queue_manager.list(&dir).len();
     // Length unchanged ⇒ an item with this steerId was already queued ⇒ duplicate.
-    let status = if after == before { "duplicate" } else { "accepted" };
+    let status = if after == before {
+        "duplicate"
+    } else {
+        "accepted"
+    };
     Json(serde_json::json!({"code": 200, "data": {"status": status}}))
 }
 
@@ -276,11 +280,15 @@ pub struct RewindQuery {
 }
 
 /// POST /web/chat/rewind — remove the last N message pairs.
-pub async fn rewind(State(state): State<Arc<AppState>>, Form(form): Form<RewindQuery>) -> Json<serde_json::Value> {
+pub async fn rewind(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<RewindQuery>,
+) -> Json<serde_json::Value> {
     if !valid_session(&form.session_id) {
         return Json(serde_json::json!({"code": 400, "description": "Invalid sessionId"}));
     }
-    let removed = super::store_for(&state, &form.session_id).rewind(&form.session_id, form.count.max(1));
+    let removed =
+        super::store_for(&state, &form.session_id).rewind(&form.session_id, form.count.max(1));
     Json(serde_json::json!({"code": 200, "data": {"removed": removed}}))
 }
 
@@ -293,7 +301,10 @@ pub struct ReplayFullQuery {
 }
 
 /// GET /web/chat/replay/full — replay frames from a given seq.
-pub async fn replay_full(State(state): State<Arc<AppState>>, Query(q): Query<ReplayFullQuery>) -> Json<serde_json::Value> {
+pub async fn replay_full(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ReplayFullQuery>,
+) -> Json<serde_json::Value> {
     if !valid_session(&q.session_id) {
         return Json(serde_json::json!({"code": 400, "description": "Invalid sessionId"}));
     }

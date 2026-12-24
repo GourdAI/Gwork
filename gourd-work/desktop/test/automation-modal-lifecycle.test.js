@@ -172,6 +172,9 @@ function harness(multipart = true) {
            这里挂**真实实现**（require 同一份 app-composer-dom.js）而不是空桩 ——
            空桩会让表单里一个 composer 节点都没有，生命周期用例就全成了假红。 */
         GourdComposerDom: require(path.join(UI, 'js/app-composer-dom.js')),
+        /* 【2026-12-23】调度纯函数层：与真实页面同构（app-bootstrap.js 里它装载在 app-automation.js 之前）。
+           挂**真实实现**而不是空桩 —— 空桩会让 buildCron 永远返回空串，保存路径全成假红。 */
+        GourdScheduledSchedule: require(path.join(UI, 'js/app-scheduled-schedule.js')),
         GourdCmdComplete: { navigate: () => false, hide() {}, show() {} },
         openSkills() {},
         switchSkillsView() {},

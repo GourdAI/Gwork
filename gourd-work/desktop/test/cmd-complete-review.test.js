@@ -317,9 +317,9 @@ test('定时任务页与聊天页共用同一套输入框能力（连接器 / �
     const picker = read('ui/js/app-connector-picker.js');
     const computer = read('ui/js/app-computer-use.js');
     const bootstrap = read('ui/js/app-bootstrap.js');
-    const loopApi = fs.readFileSync(path.join(desktop, '..', 'core/src/server/loop_api.rs'), 'utf8');
-    const loopTask = fs.readFileSync(path.join(desktop, '..', 'core/src/loop_task.rs'), 'utf8');
-    const loopRunner = fs.readFileSync(path.join(desktop, '..', 'core/src/server/loop_runner.rs'), 'utf8');
+    const scheduledApi = fs.readFileSync(path.join(desktop, '..', 'core/src/server/scheduled_api.rs'), 'utf8');
+    const scheduledTask = fs.readFileSync(path.join(desktop, '..', 'core/src/scheduled_task.rs'), 'utf8');
+    const scheduledRunner = fs.readFileSync(path.join(desktop, '..', 'core/src/server/scheduled_runner.rs'), 'utf8');
 
     // ① 公共层必须先于两个消费方装载
     const kitAt = bootstrap.indexOf("'/js/app-composer-kit.js'");
@@ -345,7 +345,7 @@ test('定时任务页与聊天页共用同一套输入框能力（连接器 / �
 
     /* ④ 两态语义（2026-12-23 用户报障「创建定时任务时一个都没选，执行时全部已启用连接器
        全被选中」）：未设置不再等于「内核放行全部已启用连接器」—— null 与 [] 都是「一个
-       都不给」，前端永远发显式数组，内核 loop_runner 同口径 fail-closed。 */
+       都不给」，前端永远发显式数组，内核 scheduled_runner 同口径 fail-closed。 */
     assert.match(automation, /mcpServers: \[\]/, 'formState 初值必须是空选集（新建任务默认不给任何连接器）');
     assert.match(automation, /mcpServers: JSON\.stringify\(Array\.isArray\(formState\.mcpServers\) \? formState\.mcpServers : \[\]\)/,
         '保存时永远发显式数组（没勾就是 "[]" = 一个都不给）');
@@ -356,25 +356,25 @@ test('定时任务页与聊天页共用同一套输入框能力（连接器 / �
     assert.match(automation, /computerUse: formState\.computerUse === true \? 'true' : 'false'/);
 
     // ⑤ 内核：提交通道必须收 multipart（此前 Form 提取器 → 415，附件/连接器/电脑控制全丢）
-    assert.match(loopApi, /struct LoopPayload<T>/, 'add/update 必须用自带的 multipart 提取器');
-    assert.doesNotMatch(loopApi, /Form\(form\): Form<Loop(?:Add|Update)Form>/, '不得再用只认 urlencoded 的 Form');
-    assert.match(loopApi, /attachmentKeepPaths/, '编辑态保留清单必须自己收（同名键多次 append）');
-    assert.match(loopApi, /parse_computer_use_field/, '电脑控制判定必须 fail-closed');
-    assert.match(loopApi, /"true" \| "1" \| "on" \| "yes"/);
+    assert.match(scheduledApi, /struct ScheduledPayload<T>/, 'add/update 必须用自带的 multipart 提取器');
+    assert.doesNotMatch(scheduledApi, /Form\(form\): Form<Scheduled(?:Add|Update)Form>/, '不得再用只认 urlencoded 的 Form');
+    assert.match(scheduledApi, /attachmentKeepPaths/, '编辑态保留清单必须自己收（同名键多次 append）');
+    assert.match(scheduledApi, /parse_computer_use_field/, '电脑控制判定必须 fail-closed');
+    assert.match(scheduledApi, /"true" \| "1" \| "on" \| "yes"/);
     // ⑥ 内核：update 必须真的能改连接器 / 电脑控制（此前 patch 被静默丢弃）
-    assert.match(loopTask, /pub computer_use: Option<bool>/);
-    assert.match(loopTask, /rename = "computerUse"/);
-    assert.match(loopTask, /patch\.get\("mcpServers"\)/, 'update 必须接连接器选集');
-    assert.match(loopTask, /patch\.get\("computerUse"\)/, 'update 必须接电脑控制');
+    assert.match(scheduledTask, /pub computer_use: Option<bool>/);
+    assert.match(scheduledTask, /rename = "computerUse"/);
+    assert.match(scheduledTask, /patch\.get\("mcpServers"\)/, 'update 必须接连接器选集');
+    assert.match(scheduledTask, /patch\.get\("computerUse"\)/, 'update 必须接电脑控制');
     // ⑦ 内核：运行时必须真的按这两条轴门控，并在结束时释放按住的键
-    assert.match(loopRunner, /\.with_computer\(computer_allowed\)/);
-    assert.match(loopRunner, /task\.computer_use\.unwrap_or\(false\)/, '缺省必须关闭');
-    assert.match(loopRunner, /crate::computer::imp::release_all\(\)/, '收尾必须释放键鼠');
+    assert.match(scheduledRunner, /\.with_computer\(computer_allowed\)/);
+    assert.match(scheduledRunner, /task\.computer_use\.unwrap_or\(false\)/, '缺省必须关闭');
+    assert.match(scheduledRunner, /crate::computer::imp::release_all\(\)/, '收尾必须释放键鼠');
     /* ⑦b 连接器门控必须 fail-closed（2026-12-23 用户报障「创建定时任务时一个都没选，
        执行时所有已启用连接器全被选中」）：未设置一律按空集处理，gate 始终存在。 */
-    assert.match(loopRunner, /\.with_mcp_servers\(Some\(connector_axis\.clone\(\)\)\)/,
+    assert.match(scheduledRunner, /\.with_mcp_servers\(Some\(connector_axis\.clone\(\)\)\)/,
         '工具门必须始终按连接器轴收窄');
-    assert.doesNotMatch(loopRunner, /None => None/,
+    assert.doesNotMatch(scheduledRunner, /None => None/,
         '不得再有「没选集就不建 gate（= 放行全部已启用连接器）」的分支');
 });
 

@@ -177,9 +177,7 @@ impl AuthSpec {
     /// field survives a settings round-trip instead of being dropped.
     pub fn from_config(config: &McpServerConfig) -> Self {
         let nested = config.auth.is_object().then(|| config.auth.clone());
-        let entry = nested.unwrap_or_else(|| {
-            serde_json::json!({ "authType": config.auth_type })
-        });
+        let entry = nested.unwrap_or_else(|| serde_json::json!({ "authType": config.auth_type }));
         let mut spec = Self::from_entry(&entry);
         if spec.auth_type.trim().is_empty() {
             spec.auth_type = config.auth_type.clone();
@@ -189,7 +187,11 @@ impl AuthSpec {
 
     pub fn header_name(&self) -> String {
         let h = self.token_header.trim();
-        if h.is_empty() { "Authorization".to_string() } else { h.to_string() }
+        if h.is_empty() {
+            "Authorization".to_string()
+        } else {
+            h.to_string()
+        }
     }
 
     pub fn prefix(&self) -> String {
@@ -199,7 +201,10 @@ impl AuthSpec {
         match self.token_prefix.trim().to_ascii_lowercase().as_str() {
             "none" | "raw" => String::new(),
             "" => "Bearer ".to_string(),
-            _ => format!("{} ", self.token_prefix.trim_matches(|c: char| c.is_whitespace())),
+            _ => format!(
+                "{} ",
+                self.token_prefix.trim_matches(|c: char| c.is_whitespace())
+            ),
         }
     }
 }
@@ -252,7 +257,10 @@ impl CredentialVault {
     }
 
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), lock: Arc::new(Mutex::new(())) }
+        Self {
+            path: path.into(),
+            lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -273,8 +281,16 @@ impl CredentialVault {
         let text = match tokio::fs::read_to_string(&self.path).await {
             Ok(s) => s,
             // Not-present is the normal first-run state, not an error.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CredentialFile::default()),
-            Err(e) => return Err(anyhow::anyhow!("cannot read {}: {}", self.path.display(), e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CredentialFile::default())
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "cannot read {}: {}",
+                    self.path.display(),
+                    e
+                ))
+            }
         };
         if text.trim().is_empty() {
             return Ok(CredentialFile::default());
@@ -320,7 +336,11 @@ impl CredentialVault {
             // Clean up so a failed rename does not leave a stray copy of the
             // tokens next to the real file.
             let _ = std::fs::remove_file(&tmp);
-            anyhow::anyhow!("cannot install credential file {}: {}", self.path.display(), e)
+            anyhow::anyhow!(
+                "cannot install credential file {}: {}",
+                self.path.display(),
+                e
+            )
         })?;
         restrict_file(&self.path);
         Ok(())
@@ -351,7 +371,11 @@ impl CredentialVault {
     pub async fn has_oauth(&self, server_url: &str) -> bool {
         let key = oauth::credential_key(server_url);
         let _g = self.lock.lock().await;
-        self.read().await.ok().and_then(|f| f.oauth.get(&key).cloned()).is_some()
+        self.read()
+            .await
+            .ok()
+            .and_then(|f| f.oauth.get(&key).cloned())
+            .is_some()
     }
 
     /// 本连接器**现在**是否有一条能用的凭据 —— 「连接器是否还需要用户授权」的唯一判据。
@@ -384,7 +408,8 @@ impl CredentialVault {
         let Some(cred) = file.oauth.get(&key) else {
             return false;
         };
-        cred.matches_resource(server_url) && (cred.is_valid(oauth::Clock::system().now()) || cred.can_refresh())
+        cred.matches_resource(server_url)
+            && (cred.is_valid(oauth::Clock::system().now()) || cred.can_refresh())
     }
 
     /// Clear every credential for one server (used by "disconnect"/logout).
@@ -399,8 +424,15 @@ impl CredentialVault {
 
     pub async fn list_keys(&self) -> Vec<String> {
         let _g = self.lock.lock().await;
-        let Ok(file) = self.read().await else { return Vec::new() };
-        let mut keys: Vec<String> = file.oauth.keys().chain(file.static_tokens.keys()).cloned().collect();
+        let Ok(file) = self.read().await else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = file
+            .oauth
+            .keys()
+            .chain(file.static_tokens.keys())
+            .cloned()
+            .collect();
         keys.sort();
         keys.dedup();
         keys
@@ -487,7 +519,10 @@ pub enum AuthPhase {
 
 impl AuthPhase {
     pub fn is_terminal(self) -> bool {
-        matches!(self, AuthPhase::Done | AuthPhase::Failed | AuthPhase::Cancelled)
+        matches!(
+            self,
+            AuthPhase::Done | AuthPhase::Failed | AuthPhase::Cancelled
+        )
     }
 }
 
@@ -588,7 +623,10 @@ impl AuthManager {
     /// 失败也不能把唯一的一次信号丢掉。清理交给下一轮 `start`。
     pub async fn outcome_of(&self, name: &str, generation: u64) -> Option<bool> {
         let outcomes = self.outcomes.lock().await;
-        outcomes.get(name).filter(|o| o.generation == generation).map(|o| o.ok)
+        outcomes
+            .get(name)
+            .filter(|o| o.generation == generation)
+            .map(|o| o.ok)
     }
 
     /// 启动一轮新流程：领一个新代号，并清掉同名的旧留档（否则上一轮的 `true`
@@ -690,10 +728,13 @@ impl AuthManager {
         // （锁顺序 sessions → outcomes，绝不交叉持锁）。写旧代号是安全的：
         // `outcome_of` 按代号过滤，新一轮的 `finish` 随后会无条件覆写同一个槽位。
         if let Some(superseded) = superseded {
-            self.outcomes
-                .lock()
-                .await
-                .insert(name.to_string(), FlowOutcome { generation: superseded, ok: false });
+            self.outcomes.lock().await.insert(
+                name.to_string(),
+                FlowOutcome {
+                    generation: superseded,
+                    ok: false,
+                },
+            );
         }
         let _ = publish_gate.send(());
         Ok(())
@@ -706,7 +747,11 @@ impl AuthManager {
     /// own polling deadline — a hardcoded 5-minute frontend cap used to fire
     /// while the backend was still legitimately waiting up to 600s).
     pub fn auth_timeout_secs(config: &McpServerConfig) -> u64 {
-        config.timeout_for(super::TimeoutPhase::Auth).as_secs().max(60).min(600)
+        config
+            .timeout_for(super::TimeoutPhase::Auth)
+            .as_secs()
+            .max(60)
+            .min(600)
     }
 
     /// Build the authorization URL and start waiting for the callback.
@@ -758,18 +803,25 @@ impl AuthManager {
 
         // RFC 9728 → RFC 8414. Both hops go through the clean OAuth client,
         // never the MCP client carrying the user's static headers.
-        let prm = oauth::fetch_protected_resource_metadata(&client, &server_url, &resource, &challenge).await?;
-        let issuer = oauth::primary_authorization_server(&prm, &server_url)
-            .ok_or_else(|| anyhow::anyhow!("the protected-resource metadata names no authorization server"))?;
+        let prm =
+            oauth::fetch_protected_resource_metadata(&client, &server_url, &resource, &challenge)
+                .await?;
+        let issuer = oauth::primary_authorization_server(&prm, &server_url).ok_or_else(|| {
+            anyhow::anyhow!("the protected-resource metadata names no authorization server")
+        })?;
         let meta = oauth::fetch_authorization_server_metadata(&client, &issuer).await?;
         let missing = meta.missing_required_endpoints();
         if !missing.is_empty() {
-            anyhow::bail!("authorization server metadata is missing: {}", missing.join(", "));
+            anyhow::bail!(
+                "authorization server metadata is missing: {}",
+                missing.join(", ")
+            );
         }
         // Refuse an AS that cannot do S256 rather than silently downgrading.
         oauth::select_pkce_method(&meta.code_challenge_methods_supported)?;
 
-        let scopes = oauth::negotiate_scopes(&prm.scopes_supported, &meta.scopes_supported, &spec.scopes);
+        let scopes =
+            oauth::negotiate_scopes(&prm.scopes_supported, &meta.scopes_supported, &spec.scopes);
         let pkce = oauth::PkcePair::generate();
         let listener = oauth::RedirectListener::bind()?;
         let redirect_uri = listener.redirect_uri();
@@ -883,7 +935,14 @@ impl AuthManager {
 
         // 领完代号之后的任何失败都要把孤儿代号撤掉（见 `abandon_flow`）。
         let result = self
-            .start_device_flow(name, config, &server_url, spec, transient_budget, generation)
+            .start_device_flow(
+                name,
+                config,
+                &server_url,
+                spec,
+                transient_budget,
+                generation,
+            )
             .await;
         if result.is_err() {
             self.abandon_flow(name, generation).await;
@@ -906,20 +965,27 @@ impl AuthManager {
         let client = oauth::OAuthClient::new(config)?;
         let challenge = oauth::classify_401(None);
         let resource = oauth::resource_indicator(&server_url).unwrap_or_else(|| server_url.clone());
-        let prm = oauth::fetch_protected_resource_metadata(&client, &server_url, &resource, &challenge).await?;
-        let issuer = oauth::primary_authorization_server(&prm, &server_url)
-            .ok_or_else(|| anyhow::anyhow!("the protected-resource metadata names no authorization server"))?;
+        let prm =
+            oauth::fetch_protected_resource_metadata(&client, &server_url, &resource, &challenge)
+                .await?;
+        let issuer = oauth::primary_authorization_server(&prm, &server_url).ok_or_else(|| {
+            anyhow::anyhow!("the protected-resource metadata names no authorization server")
+        })?;
         let meta = oauth::fetch_authorization_server_metadata(&client, &issuer).await?;
 
         // Device Flow needs a device endpoint + token endpoint, but NOT an
         // authorization_endpoint (that is what this grant exists to avoid).
         let device_endpoint = if spec.device_authorization_endpoint.trim().is_empty() {
-            meta.device_authorization_endpoint.clone().unwrap_or_default()
+            meta.device_authorization_endpoint
+                .clone()
+                .unwrap_or_default()
         } else {
             spec.device_authorization_endpoint.trim().to_string()
         };
         if device_endpoint.trim().is_empty() {
-            anyhow::bail!("the authorization server does not publish a `device_authorization_endpoint`");
+            anyhow::bail!(
+                "the authorization server does not publish a `device_authorization_endpoint`"
+            );
         }
         let token_endpoint = meta.token_endpoint.clone().unwrap_or_default();
         if token_endpoint.trim().is_empty() {
@@ -932,7 +998,8 @@ impl AuthManager {
             );
         }
 
-        let scopes = oauth::negotiate_scopes(&prm.scopes_supported, &meta.scopes_supported, &spec.scopes);
+        let scopes =
+            oauth::negotiate_scopes(&prm.scopes_supported, &meta.scopes_supported, &spec.scopes);
         let registration = if spec.client_id.trim().is_empty() {
             oauth::register_device_client(&client, &meta, &scopes, name).await?
         } else {
@@ -948,7 +1015,8 @@ impl AuthManager {
             }
         };
 
-        let device = oauth::request_device_code(&client, &device_endpoint, &registration, &scopes).await?;
+        let device =
+            oauth::request_device_code(&client, &device_endpoint, &registration, &scopes).await?;
         let now = oauth::Clock::system().now();
         let status = AuthStatus {
             phase: AuthPhase::WaitingForBrowser,
@@ -989,9 +1057,18 @@ impl AuthManager {
         );
         let task = async move {
             let outcome = complete_device_flow(
-                &client, &token_endpoint, &registration, &device,
-                &server_url, &issuer, &meta, store.as_ref(), poll_base, transient_budget,
-            ).await;
+                &client,
+                &token_endpoint,
+                &registration,
+                &device,
+                &server_url,
+                &issuer,
+                &meta,
+                store.as_ref(),
+                poll_base,
+                transient_budget,
+            )
+            .await;
             mgr.finish(&name_owned, generation, outcome).await;
         };
 
@@ -1021,7 +1098,9 @@ impl AuthManager {
     /// 空转。取消是流程的终态之一，和成功/失败一样要留档。
     pub async fn cancel(&self, name: &str) -> bool {
         let mut sessions = self.sessions.lock().await;
-        let Some(mut s) = sessions.remove(name) else { return false };
+        let Some(mut s) = sessions.remove(name) else {
+            return false;
+        };
         if let Some(h) = s.handle.take() {
             h.abort();
         }
@@ -1029,10 +1108,13 @@ impl AuthManager {
         // 释放会话锁再取留档锁：与 `begin_flow` / `finish` 保持同一把锁顺序
         // （sessions → latest/outcomes），避免交叉持锁。
         drop(sessions);
-        self.outcomes
-            .lock()
-            .await
-            .insert(name.to_string(), FlowOutcome { generation, ok: false });
+        self.outcomes.lock().await.insert(
+            name.to_string(),
+            FlowOutcome {
+                generation,
+                ok: false,
+            },
+        );
         true
     }
 
@@ -1045,14 +1127,19 @@ impl AuthManager {
     async fn abort(&self, name: &str) {
         let mut sessions = self.sessions.lock().await;
         if let Some(mut s) = sessions.remove(name) {
-            if let Some(h) = s.handle.take() { h.abort(); }
+            if let Some(h) = s.handle.take() {
+                h.abort();
+            }
             let generation = s.generation;
             // 与 `cancel` 保持同一把锁顺序（sessions → outcomes）。
             drop(sessions);
-            self.outcomes
-                .lock()
-                .await
-                .insert(name.to_string(), FlowOutcome { generation, ok: false });
+            self.outcomes.lock().await.insert(
+                name.to_string(),
+                FlowOutcome {
+                    generation,
+                    ok: false,
+                },
+            );
         }
     }
 
@@ -1187,8 +1274,13 @@ async fn complete_flow(
         .map_err(|e| e.humanize())?;
     let code = match outcome {
         oauth::CallbackOutcome::Code { code, .. } => code,
-        oauth::CallbackOutcome::Denied { error, error_description } => {
-            return Err(error_description.unwrap_or_else(|| format!("authorization denied: {}", error)));
+        oauth::CallbackOutcome::Denied {
+            error,
+            error_description,
+        } => {
+            return Err(
+                error_description.unwrap_or_else(|| format!("authorization denied: {}", error))
+            );
         }
     };
     // The browser redirect has landed; the remaining hop is a server-to-server
@@ -1226,7 +1318,10 @@ async fn complete_flow(
         client: registration.clone(),
         capabilities: oauth::DiscoveredCapabilities::default(),
     };
-    store.save(server_url, &cred).await.map_err(|e| format!("cannot save credential: {}", e))?;
+    store
+        .save(server_url, &cred)
+        .await
+        .map_err(|e| format!("cannot save credential: {}", e))?;
     Ok(())
 }
 
@@ -1265,7 +1360,9 @@ async fn complete_device_flow(
             return Err("设备码已过期，请重新发起授权".into());
         }
         sleep(TokioDuration::from_secs(interval)).await;
-        let poll = oauth::poll_device_token(client, token_endpoint, registration, &device.device_code).await;
+        let poll =
+            oauth::poll_device_token(client, token_endpoint, registration, &device.device_code)
+                .await;
         // A transport-level error (connection reset, DNS blip, timeout) never
         // reaches `classify_device_poll`; handle it as transient here unless it
         // is a definite rejection (`StateMismatch`, `PkceUnsupported`, …).
@@ -1301,17 +1398,25 @@ async fn complete_device_flow(
                     authorization_server: issuer.to_string(),
                     endpoints: oauth::TokenEndpoints {
                         token_endpoint: token_endpoint.to_string(),
-                        authorization_endpoint: meta.authorization_endpoint.clone().unwrap_or_default(),
+                        authorization_endpoint: meta
+                            .authorization_endpoint
+                            .clone()
+                            .unwrap_or_default(),
                         registration_endpoint: meta.registration_endpoint.clone(),
                         issuer: meta.issuer.clone().unwrap_or_else(|| issuer.to_string()),
                     },
                     client: registration.clone(),
                     capabilities: oauth::DiscoveredCapabilities::default(),
                 };
-                store.save(server_url, &cred).await.map_err(|e| format!("cannot save credential: {e}"))?;
+                store
+                    .save(server_url, &cred)
+                    .await
+                    .map_err(|e| format!("cannot save credential: {e}"))?;
                 return Ok(());
             }
-            oauth::DevicePollOutcome::Pending => { consecutive_transient = 0; }
+            oauth::DevicePollOutcome::Pending => {
+                consecutive_transient = 0;
+            }
             // RFC 8628 §3.5: slow_down means add 5 seconds to *every* subsequent poll.
             oauth::DevicePollOutcome::SlowDown => {
                 consecutive_transient = 0;
@@ -1374,9 +1479,15 @@ mod tests {
         let spec = AuthSpec::default();
         assert_eq!(spec.header_name(), "Authorization");
         assert_eq!(spec.prefix(), "Bearer ");
-        let raw = AuthSpec { token_prefix: "none".into(), ..Default::default() };
+        let raw = AuthSpec {
+            token_prefix: "none".into(),
+            ..Default::default()
+        };
         assert_eq!(raw.prefix(), "");
-        let custom = AuthSpec { token_header: "X-Api-Key".into(), ..Default::default() };
+        let custom = AuthSpec {
+            token_header: "X-Api-Key".into(),
+            ..Default::default()
+        };
         assert_eq!(custom.header_name(), "X-Api-Key");
     }
 
@@ -1409,7 +1520,14 @@ mod tests {
     #[test]
     fn authorization_url_rejects_non_http_endpoints() {
         let p = pkce();
-        let err = build_authorization_url("file:///etc/passwd", "c", "http://127.0.0.1:1", &p, &[], None);
+        let err = build_authorization_url(
+            "file:///etc/passwd",
+            "c",
+            "http://127.0.0.1:1",
+            &p,
+            &[],
+            None,
+        );
         assert!(err.is_err());
     }
 
@@ -1422,22 +1540,52 @@ mod tests {
         let p = pkce();
         // 明文 http 非回环：拒绝。
         assert!(build_authorization_url(
-            "http://attacker.example/authorize", "c", "http://127.0.0.1:1", &p, &[], None
-        ).is_err());
+            "http://attacker.example/authorize",
+            "c",
+            "http://127.0.0.1:1",
+            &p,
+            &[],
+            None
+        )
+        .is_err());
         // 形似 localhost 的域名 / userinfo 绕过：拒绝。
         assert!(build_authorization_url(
-            "http://localhost.evil.example/authorize", "c", "http://127.0.0.1:1", &p, &[], None
-        ).is_err());
+            "http://localhost.evil.example/authorize",
+            "c",
+            "http://127.0.0.1:1",
+            &p,
+            &[],
+            None
+        )
+        .is_err());
         assert!(build_authorization_url(
-            "http://localhost@evil.example/authorize", "c", "http://127.0.0.1:1", &p, &[], None
-        ).is_err());
+            "http://localhost@evil.example/authorize",
+            "c",
+            "http://127.0.0.1:1",
+            &p,
+            &[],
+            None
+        )
+        .is_err());
         // 本地开发回环：放行。
         assert!(build_authorization_url(
-            "http://127.0.0.1:8080/authorize", "c", "http://127.0.0.1:1", &p, &[], None
-        ).is_ok());
+            "http://127.0.0.1:8080/authorize",
+            "c",
+            "http://127.0.0.1:1",
+            &p,
+            &[],
+            None
+        )
+        .is_ok());
         assert!(build_authorization_url(
-            "http://localhost:8080/authorize", "c", "http://127.0.0.1:1", &p, &[], None
-        ).is_ok());
+            "http://localhost:8080/authorize",
+            "c",
+            "http://127.0.0.1:1",
+            &p,
+            &[],
+            None
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1466,22 +1614,30 @@ mod tests {
         let vault = CredentialVault::new(path.clone());
         assert!(vault.get_static("https://mcp.example/mcp").await.is_none());
 
-        vault.set_static(
-            "https://mcp.example/mcp",
-            StaticToken {
-                value: "s3cr3t".into(),
-                header: "Authorization".into(),
-                prefix: "Bearer ".into(),
-                stored_at: 1,
-            },
-        )
-        .await
-        .unwrap();
+        vault
+            .set_static(
+                "https://mcp.example/mcp",
+                StaticToken {
+                    value: "s3cr3t".into(),
+                    header: "Authorization".into(),
+                    prefix: "Bearer ".into(),
+                    stored_at: 1,
+                },
+            )
+            .await
+            .unwrap();
 
         // Canonical key: a different spelling of the same URL hits the same record.
-        let got = vault.get_static("https://mcp.example:443/mcp/").await.unwrap();
+        let got = vault
+            .get_static("https://mcp.example:443/mcp/")
+            .await
+            .unwrap();
         assert_eq!(got.value, "s3cr3t");
-        assert!(vault.list_keys().await.iter().any(|k| k.contains("mcp.example")));
+        assert!(vault
+            .list_keys()
+            .await
+            .iter()
+            .any(|k| k.contains("mcp.example")));
 
         vault.clear_static("https://mcp.example/mcp").await.unwrap();
         assert!(vault.get_static("https://mcp.example/mcp").await.is_none());
@@ -1515,7 +1671,10 @@ mod tests {
         assert!(ok("https://as.example.com:8443/device"));
         assert!(ok("http://localhost:8080/device"));
         assert!(ok("http://localhost/device"));
-        assert!(ok("http://LOCALHOST:8080/device"), "host 大小写不敏感 (RFC 3986 §3.2.2)");
+        assert!(
+            ok("http://LOCALHOST:8080/device"),
+            "host 大小写不敏感 (RFC 3986 §3.2.2)"
+        );
         assert!(ok("http://127.0.0.1:8080/device"));
         assert!(ok("http://[::1]:8080/device"));
 
@@ -1525,7 +1684,10 @@ mod tests {
         assert!(!ok("http://evil.example/localhost"));
         // 明文 http 指向非回环主机一律拒绝。
         assert!(!ok("http://as.example.com/device"));
-        assert!(!ok("http://10.0.0.5/device"), "私网地址不是回环，http 不放行");
+        assert!(
+            !ok("http://10.0.0.5/device"),
+            "私网地址不是回环，http 不放行"
+        );
         // 其它 scheme、相对 URL、空值、畸形输入都要 fail-closed。
         assert!(!ok("javascript:alert(1)"));
         assert!(!ok("file:///etc/passwd"));
@@ -1541,9 +1703,13 @@ mod tests {
     /// 把本地开发端点一起误杀。
     #[test]
     fn device_endpoint_allows_localhost_literal_that_is_loopback_host_rejects() {
-        assert!(!super::oauth::is_loopback_host("localhost"),
-            "前提变了？若 is_loopback_host 开始认 localhost，可简化 device_endpoint_is_allowed");
-        assert!(super::device_endpoint_is_allowed("http://localhost:8080/device"));
+        assert!(
+            !super::oauth::is_loopback_host("localhost"),
+            "前提变了？若 is_loopback_host 开始认 localhost，可简化 device_endpoint_is_allowed"
+        );
+        assert!(super::device_endpoint_is_allowed(
+            "http://localhost:8080/device"
+        ));
     }
 
     /// P0 回归护栏：凭据文件损坏时必须**报错且不覆写**，绝不能当成空文件。
@@ -1585,8 +1751,14 @@ mod tests {
         }"#;
         tokio::fs::write(&path, good).await.unwrap();
         let vault = CredentialVault::new(path.clone());
-        assert!(vault.get_static("https://b.example/mcp").await.is_some(), "前置：完好文件应能读到 B");
-        assert!(vault.has_oauth("https://a.example/mcp").await, "前置：完好文件应能读到 A 的 OAuth");
+        assert!(
+            vault.get_static("https://b.example/mcp").await.is_some(),
+            "前置：完好文件应能读到 B"
+        );
+        assert!(
+            vault.has_oauth("https://a.example/mcp").await,
+            "前置：完好文件应能读到 A 的 OAuth"
+        );
 
         // 磁盘抖动 / 杀软扫描 / 断电导致文件尾部损坏。
         let corrupted = format!("{good}}}GARBAGE");
@@ -1600,45 +1772,63 @@ mod tests {
 
         // 关键：此时用户给「第 4 个」连接器填 token，写入必须失败，
         // 而不是拿一个空 vault 当基础把 A/B/C 全部覆写掉。
-        let res = vault.set_static(
-            "https://d.example/mcp",
-            StaticToken {
-                value: "D-SECRET".into(),
-                header: "Authorization".into(),
-                prefix: "Bearer ".into(),
-                stored_at: 0,
-            },
-        )
-        .await;
+        let res = vault
+            .set_static(
+                "https://d.example/mcp",
+                StaticToken {
+                    value: "D-SECRET".into(),
+                    header: "Authorization".into(),
+                    prefix: "Bearer ".into(),
+                    stored_at: 0,
+                },
+            )
+            .await;
         assert!(res.is_err(), "损坏文件上写入必须失败，绝不能覆写");
         let err = res.unwrap_err().to_string();
-        assert!(err.contains("损坏"), "错误信息应说明是凭据文件损坏，便于用户自救: {err}");
+        assert!(
+            err.contains("损坏"),
+            "错误信息应说明是凭据文件损坏，便于用户自救: {err}"
+        );
 
         // 其它连接器的凭据仍在盘上（未被抹除），且损坏内容原样保留供排查。
         let after = tokio::fs::read_to_string(&path).await.unwrap();
         assert!(after.contains("B-SECRET"), "B 凭据不得被静默抹除");
         assert!(after.contains("C-SECRET"), "C 凭据不得被静默抹除");
-        assert!(after.contains("RT-LONG-LIVED"), "A 的长效 refresh token 不得被静默抹除");
+        assert!(
+            after.contains("RT-LONG-LIVED"),
+            "A 的长效 refresh token 不得被静默抹除"
+        );
         assert!(!after.contains("D-SECRET"), "写入未发生");
-        assert!(after.contains("GARBAGE"), "原文件必须原样保留，便于用户修复或删除");
+        assert!(
+            after.contains("GARBAGE"),
+            "原文件必须原样保留，便于用户修复或删除"
+        );
         // 临时文件也不该留下，否则凭据明文散落在目录里。
         let tmp = path.with_extension("json.tmp");
         assert!(!tmp.exists(), "失败路径不得残留 .tmp 凭据副本");
 
         // 修复或删掉坏文件后即可恢复正常。
         let _ = tokio::fs::remove_file(&path).await;
-        vault.set_static(
-            "https://d.example/mcp",
-            StaticToken {
-                value: "D-SECRET".into(),
-                header: "Authorization".into(),
-                prefix: "Bearer ".into(),
-                stored_at: 0,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(vault.get_static("https://d.example/mcp").await.unwrap().value, "D-SECRET");
+        vault
+            .set_static(
+                "https://d.example/mcp",
+                StaticToken {
+                    value: "D-SECRET".into(),
+                    header: "Authorization".into(),
+                    prefix: "Bearer ".into(),
+                    stored_at: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            vault
+                .get_static("https://d.example/mcp")
+                .await
+                .unwrap()
+                .value,
+            "D-SECRET"
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
@@ -1687,7 +1877,10 @@ mod tests {
         let text = tokio::fs::read_to_string(&path).await.unwrap();
         assert!(text.contains("FIRST"), "覆盖写不得丢掉既有条目");
         assert!(text.contains("SECOND"));
-        assert!(!path.with_extension("json.tmp").exists(), "不得残留临时文件");
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "不得残留临时文件"
+        );
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
@@ -1703,8 +1896,14 @@ mod tests {
             .expect("CredentialVault::write 必须存在");
         let body = write_fn.split("\n    }").next().unwrap_or(write_fn);
         let rm = body.find("remove_file(&self.path)");
-        assert!(rm.is_none(), "write() 不得先删除目标文件：那会在 remove 与 rename 之间崩溃时丢掉整个凭据文件");
-        assert!(body.contains("tokio::fs::rename(&tmp, &self.path)"), "必须用 rename 原子安装");
+        assert!(
+            rm.is_none(),
+            "write() 不得先删除目标文件：那会在 remove 与 rename 之间崩溃时丢掉整个凭据文件"
+        );
+        assert!(
+            body.contains("tokio::fs::rename(&tmp, &self.path)"),
+            "必须用 rename 原子安装"
+        );
     }
 
     /// 「可用凭据」是 `/auth/state.needsAuth` 与安装接口「待授权」的**唯一**判据，
@@ -1716,16 +1915,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gwork-mcp-usable-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let url = "https://a.example/mcp";
-        let mk = |refresh: &str, expires_at: i64, resource: &str| serde_json::json!({
-            "access_token": "AT", "refresh_token": refresh, "token_type": "Bearer", "stored_at": 0,
-            "resource": resource, "authorization_server": "https://as.a.example",
-            "endpoints": { "token_endpoint": "https://as.a.example/token", "authorization_endpoint": "",
-                           "registration_endpoint": null, "issuer": "https://as.a.example" },
-            "client": { "client_id": "c", "client_secret": null, "token_endpoint_auth_method": "none",
-                        "redirect_uris": [], "registration_access_token": null, "registration_client_uri": null,
-                        "scope": [], "source": "registered" },
-            "capabilities": {}, "expires_at": expires_at
-        });
+        let mk = |refresh: &str, expires_at: i64, resource: &str| {
+            serde_json::json!({
+                "access_token": "AT", "refresh_token": refresh, "token_type": "Bearer", "stored_at": 0,
+                "resource": resource, "authorization_server": "https://as.a.example",
+                "endpoints": { "token_endpoint": "https://as.a.example/token", "authorization_endpoint": "",
+                               "registration_endpoint": null, "issuer": "https://as.a.example" },
+                "client": { "client_id": "c", "client_secret": null, "token_endpoint_auth_method": "none",
+                            "redirect_uris": [], "registration_access_token": null, "registration_client_uri": null,
+                            "scope": [], "source": "registered" },
+                "capabilities": {}, "expires_at": expires_at
+            })
+        };
         let path = dir.join("mcp-credentials.json");
         let vault = CredentialVault::new(path.clone());
 
@@ -1733,25 +1934,50 @@ mod tests {
         assert!(!vault.has_usable_credential(url).await);
 
         // 2) 已过期 + 有 refresh token + token 端点 ⇒ 可用（会被自动续期）。
-        let expired_refreshable = serde_json::json!({ "oauth": { url: mk("RT", 1_000, url) }, "static_tokens": {} });
-        tokio::fs::write(&path, expired_refreshable.to_string()).await.unwrap();
-        assert!(vault.has_usable_credential(url).await, "过期但可续期的凭据不得要求用户重授权");
+        let expired_refreshable =
+            serde_json::json!({ "oauth": { url: mk("RT", 1_000, url) }, "static_tokens": {} });
+        tokio::fs::write(&path, expired_refreshable.to_string())
+            .await
+            .unwrap();
+        assert!(
+            vault.has_usable_credential(url).await,
+            "过期但可续期的凭据不得要求用户重授权"
+        );
 
         // 3) 已过期 + 无 refresh token ⇒ 不可用（真的需要重新授权）。
-        let expired_dead = serde_json::json!({ "oauth": { url: mk("", 1_000, url) }, "static_tokens": {} });
-        tokio::fs::write(&path, expired_dead.to_string()).await.unwrap();
-        assert!(!vault.has_usable_credential(url).await, "过期且不可续期必须判需要授权");
+        let expired_dead =
+            serde_json::json!({ "oauth": { url: mk("", 1_000, url) }, "static_tokens": {} });
+        tokio::fs::write(&path, expired_dead.to_string())
+            .await
+            .unwrap();
+        assert!(
+            !vault.has_usable_credential(url).await,
+            "过期且不可续期必须判需要授权"
+        );
 
         // 4) resource 不匹配（为别的服务器签发的 token）⇒ 不可用，即便未过期。
         let wrong_resource = serde_json::json!({ "oauth": { url: mk("RT", 9_999_999_999, "https://other.example/mcp") },
                                                    "static_tokens": {} });
-        tokio::fs::write(&path, wrong_resource.to_string()).await.unwrap();
-        assert!(!vault.has_usable_credential(url).await, "resource 不匹配的凭据请求路径会直接丢弃，不得显示已连接");
+        tokio::fs::write(&path, wrong_resource.to_string())
+            .await
+            .unwrap();
+        assert!(
+            !vault.has_usable_credential(url).await,
+            "resource 不匹配的凭据请求路径会直接丢弃，不得显示已连接"
+        );
 
         // 5) 静态 token：存了即可用。
         tokio::fs::write(&path, "{}").await.unwrap();
         vault
-            .set_static(url, StaticToken { value: "t".into(), header: "Authorization".into(), prefix: "Bearer ".into(), stored_at: 1 })
+            .set_static(
+                url,
+                StaticToken {
+                    value: "t".into(),
+                    header: "Authorization".into(),
+                    prefix: "Bearer ".into(),
+                    stored_at: 1,
+                },
+            )
             .await
             .unwrap();
         assert!(vault.has_usable_credential(url).await);
@@ -1778,14 +2004,26 @@ mod tests {
         // 第一轮：领代号（清旧留档）+ 写成功终态。
         let g1 = mgr.begin_flow("a").await;
         assert_eq!(mgr.generation_of("a").await, Some(g1));
-        assert_eq!(mgr.outcome_of("a", g1).await, None, "流程未结束前不得有终态");
+        assert_eq!(
+            mgr.outcome_of("a", g1).await,
+            None,
+            "流程未结束前不得有终态"
+        );
         mgr.finish("a", g1, Ok(())).await;
-        assert_eq!(mgr.outcome_of("a", g1).await, Some(true), "授权成功必须留档 true");
+        assert_eq!(
+            mgr.outcome_of("a", g1).await,
+            Some(true),
+            "授权成功必须留档 true"
+        );
 
         // 第二轮：新流程开始时旧留档必须作废，否则观察者会把上一轮的 true 当成自己的。
         let g2 = mgr.begin_flow("a").await;
         assert_ne!(g1, g2, "代号必须递增");
-        assert_eq!(mgr.outcome_of("a", g1).await, None, "上一轮的终态不得被本轮认领");
+        assert_eq!(
+            mgr.outcome_of("a", g1).await,
+            None,
+            "上一轮的终态不得被本轮认领"
+        );
         assert_eq!(mgr.outcome_of("a", g2).await, None);
         mgr.finish("a", g2, Err("denied".into())).await;
         assert_eq!(
@@ -1796,9 +2034,17 @@ mod tests {
 
         // 代号按名字隔离：另一个连接器启动不会改掉 a 的代号。
         let g3 = mgr.begin_flow("b").await;
-        assert_eq!(mgr.generation_of("a").await, Some(g2), "别的连接器启动不得串走 a 的代号");
+        assert_eq!(
+            mgr.generation_of("a").await,
+            Some(g2),
+            "别的连接器启动不得串走 a 的代号"
+        );
         assert_eq!(mgr.generation_of("b").await, Some(g3));
-        assert_eq!(mgr.outcome_of("a", g2).await, Some(false), "a 的终态不得因 b 启动而丢失");
+        assert_eq!(
+            mgr.outcome_of("a", g2).await,
+            Some(false),
+            "a 的终态不得因 b 启动而丢失"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1817,7 +2063,11 @@ mod tests {
         let g = mgr.begin_flow("gone").await;
         // 不往 sessions 里插任何东西，直接写终态（模拟 cancel 之后任务仍在收尾）。
         mgr.finish("gone", g, Err("aborted".into())).await;
-        assert_eq!(mgr.outcome_of("gone", g).await, Some(false), "会话已消失也必须留档 false");
+        assert_eq!(
+            mgr.outcome_of("gone", g).await,
+            Some(false),
+            "会话已消失也必须留档 false"
+        );
         assert!(
             mgr.status("gone").await.is_none(),
             "会话已被取消时 finish 不得把会话复活出来"
@@ -1864,8 +2114,16 @@ mod tests {
         // 旧任务收尾：不得改新会话的阶段，也不得留下会被新观察者认领的终态。
         mgr.finish("x", old, Ok(())).await;
         let status = mgr.status("x").await.expect("新会话必须还在");
-        assert_eq!(status.phase, AuthPhase::WaitingForBrowser, "旧任务不得把新流程打成 Done");
-        assert_eq!(mgr.outcome_of("x", old).await, None, "旧终态不得被新流程的观察者认领");
+        assert_eq!(
+            status.phase,
+            AuthPhase::WaitingForBrowser,
+            "旧任务不得把新流程打成 Done"
+        );
+        assert_eq!(
+            mgr.outcome_of("x", old).await,
+            None,
+            "旧终态不得被新流程的观察者认领"
+        );
         assert_eq!(mgr.outcome_of("x", new).await, None, "新流程尚未结束");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1945,7 +2203,11 @@ mod tests {
         let g_new = mgr.begin_flow("b").await;
         assert_ne!(g_old, g_new);
         mgr.abandon_flow("b", g_old).await;
-        assert_eq!(mgr.generation_of("b").await, Some(g_new), "不得抹掉更新一代的代号");
+        assert_eq!(
+            mgr.generation_of("b").await,
+            Some(g_new),
+            "不得抹掉更新一代的代号"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1995,15 +2257,10 @@ mod tests {
         let stale_task_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stale_drop_flag = DropFlag(Arc::clone(&stale_task_dropped));
         let err = mgr
-            .publish_session(
-                "same",
-                status(AuthPhase::Preparing),
-                old,
-                async move {
-                    let _drop_flag = stale_drop_flag;
-                    std::future::pending::<()>().await;
-                },
-            )
+            .publish_session("same", status(AuthPhase::Preparing), old, async move {
+                let _drop_flag = stale_drop_flag;
+                std::future::pending::<()>().await;
+            })
             .await
             .expect_err("an old generation must not publish");
         assert!(err.to_string().contains("superseded"));
@@ -2015,20 +2272,18 @@ mod tests {
             !current_task_dropped.load(std::sync::atomic::Ordering::SeqCst),
             "rejecting stale publish must preserve the current task"
         );
-        assert_eq!(mgr.status("same").await.unwrap().phase, AuthPhase::WaitingForBrowser);
+        assert_eq!(
+            mgr.status("same").await.unwrap().phase,
+            AuthPhase::WaitingForBrowser
+        );
 
         let missing_task_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let missing_drop_flag = DropFlag(Arc::clone(&missing_task_dropped));
         let err = mgr
-            .publish_session(
-                "missing",
-                status(AuthPhase::Preparing),
-                old,
-                async move {
-                    let _drop_flag = missing_drop_flag;
-                    std::future::pending::<()>().await;
-                },
-            )
+            .publish_session("missing", status(AuthPhase::Preparing), old, async move {
+                let _drop_flag = missing_drop_flag;
+                std::future::pending::<()>().await;
+            })
             .await
             .expect_err("a missing latest generation must not publish");
         assert!(err.to_string().contains("superseded"));
@@ -2058,16 +2313,22 @@ mod tests {
         mgr.finish("same", latest, Ok(())).await;
         assert_eq!(mgr.status("same").await.unwrap().phase, AuthPhase::Done);
         assert_eq!(mgr.outcome_of("same", latest).await, Some(true));
-        assert!(mgr.status("same").await.is_none(), "terminal status remains consumable once");
+        assert!(
+            mgr.status("same").await.is_none(),
+            "terminal status remains consumable once"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn start_rolls_back_the_generation_when_discovery_fails() {
-        let dir = std::env::temp_dir().join(format!("gwork-mcp-startfail-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("gwork-mcp-startfail-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        let mgr = std::sync::Arc::new(AuthManager::new(CredentialVault::new(dir.join("mcp-credentials.json"))));
+        let mgr = std::sync::Arc::new(AuthManager::new(CredentialVault::new(
+            dir.join("mcp-credentials.json"),
+        )));
 
         let mut config = McpServerConfig::default();
         // `.invalid` 是 RFC 2606 保留的顶级域，保证解析失败，不依赖外网。
@@ -2075,7 +2336,10 @@ mod tests {
         config.auth_type = "oauth".into();
         let spec = AuthSpec::from_config(&config);
 
-        let err = mgr.start("rollback", &config, &spec).await.expect_err("无效主机必须失败");
+        let err = mgr
+            .start("rollback", &config, &spec)
+            .await
+            .expect_err("无效主机必须失败");
         assert!(!err.to_string().is_empty());
         assert_eq!(
             mgr.generation_of("rollback").await,

@@ -365,7 +365,12 @@ mod tests {
         // empty, so parts.get(0) would throw. `/web/chat/input` is directly
         // reachable, so the same input can arrive here.
         for input in ["/", "/   ", "/\t\n", "  /  "] {
-            assert_eq!(parse(input), None, "{:?} must fall through to normal input", input);
+            assert_eq!(
+                parse(input),
+                None,
+                "{:?} must fall through to normal input",
+                input
+            );
         }
     }
 
@@ -413,10 +418,17 @@ mod tests {
         // `/rerun` bug). Driven off `completable()` rather than a hard-coded list
         // so a new row is covered the moment it is added.
         let advertised: Vec<&str> = completable().map(|(name, _)| name).collect();
-        assert!(!advertised.is_empty(), "an empty panel is not a passing state");
+        assert!(
+            !advertised.is_empty(),
+            "an empty panel is not a passing state"
+        );
 
         for name in advertised {
-            assert!(is_supported(name), "/{} is advertised but not supported", name);
+            assert!(
+                is_supported(name),
+                "/{} is advertised but not supported",
+                name
+            );
             assert!(
                 parse(&format!("/{}", name)).is_some(),
                 "/{} is advertised but does not parse",
@@ -433,7 +445,10 @@ mod tests {
         // `"clear"` arm. Dropping it from the table to hide it from the panel
         // would silently turn `/clear` into a prompt.
         assert!(is_cli_only("clear"), "clear must stay flagged cli-only");
-        assert!(is_supported("clear"), "cli-only must not mean undispatchable");
+        assert!(
+            is_supported("clear"),
+            "cli-only must not mean undispatchable"
+        );
         assert!(parse("/clear").is_some(), "/clear must still dispatch");
         assert!(
             !completable().any(|(name, _)| name == "clear"),
@@ -460,7 +475,11 @@ mod tests {
         // become a no-op.
         for name in ["rewind", "rerun", "continue", "compact", "clear"] {
             assert!(is_supported(name), "{} must be supported", name);
-            assert!(parse(&format!("/{}", name)).is_some(), "/{} must parse", name);
+            assert!(
+                parse(&format!("/{}", name)).is_some(),
+                "/{} must parse",
+                name
+            );
         }
     }
 
@@ -514,7 +533,12 @@ mod tests {
         // Java's getArgsJoined: the focus is free text, so it may arrive as
         // several whitespace-separated tokens.
         assert_eq!(
-            compact_focus(&["keep".to_string(), "the".to_string(), "conclusions".to_string()]).as_deref(),
+            compact_focus(&[
+                "keep".to_string(),
+                "the".to_string(),
+                "conclusions".to_string()
+            ])
+            .as_deref(),
             Some("keep the conclusions")
         );
     }
@@ -524,10 +548,12 @@ mod tests {
     fn types(frames: &[Frame]) -> Vec<String> {
         frames
             .iter()
-            .map(|f| serde_json::from_str::<serde_json::Value>(&f.to_json()).unwrap()["type"]
-                .as_str()
-                .unwrap()
-                .to_string())
+            .map(|f| {
+                serde_json::from_str::<serde_json::Value>(&f.to_json()).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect()
     }
 
@@ -579,12 +605,17 @@ mod tests {
         let frames = rewind_frames("s", 1, &mut seq);
         let seqs: Vec<i64> = frames
             .iter()
-            .map(|f| serde_json::from_str::<serde_json::Value>(&f.to_json()).unwrap()["eventSeq"]
-                .as_i64()
-                .unwrap())
+            .map(|f| {
+                serde_json::from_str::<serde_json::Value>(&f.to_json()).unwrap()["eventSeq"]
+                    .as_i64()
+                    .unwrap()
+            })
             .collect();
         assert_eq!(seqs, vec![10, 11]);
-        assert_eq!(seq, 12, "the caller's counter must advance past every frame");
+        assert_eq!(
+            seq, 12,
+            "the caller's counter must advance past every frame"
+        );
     }
 
     #[test]

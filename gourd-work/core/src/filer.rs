@@ -209,7 +209,9 @@ fn collapse_chain(start: &Path, root: &Path) -> (PathBuf, String) {
         // which allocated a Vec, lowercased every name and ran a full sort —
         // per chain link, per directory, on every tree request. That is pure
         // waste: the sort order is discarded one line later.
-        let Some(next) = sole_dir_child(&path) else { break };
+        let Some(next) = sole_dir_child(&path) else {
+            break;
+        };
         name = format!("{} \\ {}", name, file_name_of(&next));
         path = next;
     }
@@ -247,7 +249,12 @@ fn file_name_of(p: &Path) -> String {
 }
 
 /// Build the children array of `dir` (Java `buildTree` shape).
-fn build_children(dir: &Path, root: &Path, max_depth: usize, current_depth: usize) -> Vec<serde_json::Value> {
+fn build_children(
+    dir: &Path,
+    root: &Path,
+    max_depth: usize,
+    current_depth: usize,
+) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     // `is_dir` comes from the listing pass (see `entry_is_dir`); re-testing
     // `path.is_dir()` here would stat every entry a second time.
@@ -262,8 +269,12 @@ fn build_children(dir: &Path, root: &Path, max_depth: usize, current_depth: usiz
             });
             if current_depth < max_depth {
                 item["expanded"] = serde_json::json!(true);
-                item["children"] =
-                    serde_json::json!(build_children(&chain_path, root, max_depth, current_depth + 1));
+                item["children"] = serde_json::json!(build_children(
+                    &chain_path,
+                    root,
+                    max_depth,
+                    current_depth + 1
+                ));
             } else {
                 item["expanded"] = serde_json::json!(false);
                 item["children"] = serde_json::Value::Null;
@@ -340,7 +351,11 @@ pub fn read_file(root: &Path, rel: &str, offset: usize, limit: usize) -> serde_j
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let start = offset.saturating_sub(1).min(total);
-        let end = if limit == 0 { total } else { (start + limit).min(total) };
+        let end = if limit == 0 {
+            total
+        } else {
+            (start + limit).min(total)
+        };
         let selected: String = lines[start..end].join("\n");
         serde_json::json!({
             "content": selected,
@@ -526,10 +541,16 @@ mod tests {
 
         let kids = tree(&root, "", 1).expect("tree ok");
         // children array, not a wrapped root node
-        assert!(kids.iter().any(|k| k["name"] == "top.txt"), "file child present");
+        assert!(
+            kids.iter().any(|k| k["name"] == "top.txt"),
+            "file child present"
+        );
         // Chain collapse is depth-independent (same as Java): even at depth 1
         // the single-child chain a\b is folded, only expansion is withheld.
-        let dir = kids.iter().find(|k| k["name"] == "a \\ b").expect("chain dir child");
+        let dir = kids
+            .iter()
+            .find(|k| k["name"] == "a \\ b")
+            .expect("chain dir child");
         assert_eq!(dir["type"], "directory");
         // depth budget spent at max_depth=1 → lazy marker, not an empty array
         assert_eq!(dir["expanded"], false);
@@ -556,7 +577,10 @@ mod tests {
     fn tree_rejects_traversal_and_missing_dir() {
         let root = tmp_root("guard");
         std::fs::create_dir_all(&root).unwrap();
-        assert!(matches!(tree(&root, "../../etc", 1), Err(TreeError::InvalidPath)));
+        assert!(matches!(
+            tree(&root, "../../etc", 1),
+            Err(TreeError::InvalidPath)
+        ));
         assert!(matches!(tree(&root, "nope", 1), Err(TreeError::NotFound)));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -582,7 +606,9 @@ mod tests {
         std::fs::write(root.join("docs/specs/api.md"), "x").unwrap();
         std::fs::write(root.join("readme.md"), "y").unwrap();
         let hits = search(&root, "specs");
-        assert!(hits.iter().any(|h| h["type"] == "directory" && h["path"] == "docs/specs"));
+        assert!(hits
+            .iter()
+            .any(|h| h["type"] == "directory" && h["path"] == "docs/specs"));
         assert!(hits.iter().any(|h| h["path"] == "docs/specs/api.md"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -602,11 +628,30 @@ mod tests {
         std::fs::write(root.join(".git/needle"), "x").unwrap();
         std::fs::write(root.join("src-needle.rs"), "x").unwrap();
         let hits = search(&root, "needle");
-        let paths: Vec<String> = hits.iter().map(|h| h["path"].as_str().unwrap_or("").to_string()).collect();
-        assert!(paths.iter().any(|p| p == "src-needle.rs"), "the visible file must be found: {:?}", paths);
-        assert!(!paths.iter().any(|p| p.contains("target")), "target must be pruned: {:?}", paths);
-        assert!(!paths.iter().any(|p| p.contains("node_modules")), "node_modules must be pruned: {:?}", paths);
-        assert!(!paths.iter().any(|p| p.contains(".git")), ".git must be pruned: {:?}", paths);
+        let paths: Vec<String> = hits
+            .iter()
+            .map(|h| h["path"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            paths.iter().any(|p| p == "src-needle.rs"),
+            "the visible file must be found: {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("target")),
+            "target must be pruned: {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("node_modules")),
+            "node_modules must be pruned: {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains(".git")),
+            ".git must be pruned: {:?}",
+            paths
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

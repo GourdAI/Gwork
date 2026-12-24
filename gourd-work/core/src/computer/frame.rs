@@ -232,7 +232,12 @@ mod tests {
     use super::*;
 
     fn geo() -> DisplayGeometry {
-        DisplayGeometry { origin_x: 0, origin_y: 0, width: 1920, height: 1080 }
+        DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        }
     }
 
     fn reg() -> FrameRegistry {
@@ -245,7 +250,10 @@ mod tests {
         let err = r.resolve("s1", None, &geo()).unwrap_err();
         assert_eq!(err, FrameError::NoFrame);
         let msg = err.to_string();
-        assert!(msg.contains("screenshot"), "must tell the model what to do: {msg}");
+        assert!(
+            msg.contains("screenshot"),
+            "must tell the model what to do: {msg}"
+        );
     }
 
     #[test]
@@ -269,7 +277,10 @@ mod tests {
         let r = reg();
         let f = r.issue("s1", 1280, 720, geo(), "abc".into());
         // s2 自己没有帧：即便报出 s1 的帧号也必须拒绝。
-        assert_eq!(r.resolve("s2", Some(f.id), &geo()).unwrap_err(), FrameError::NoFrame);
+        assert_eq!(
+            r.resolve("s2", Some(f.id), &geo()).unwrap_err(),
+            FrameError::NoFrame
+        );
         r.issue("s2", 1280, 720, geo(), "def".into());
         let err = r.resolve("s2", Some(f.id), &geo()).unwrap_err();
         assert_eq!(err, FrameError::UnknownFrame(f.id));
@@ -279,7 +290,12 @@ mod tests {
     fn geometry_change_invalidates_the_frame() {
         let r = reg();
         let f = r.issue("s1", 1280, 720, geo(), "abc".into());
-        let changed = DisplayGeometry { origin_x: 0, origin_y: 0, width: 2560, height: 1440 };
+        let changed = DisplayGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            width: 2560,
+            height: 1440,
+        };
         assert_eq!(
             r.resolve("s1", Some(f.id), &changed).unwrap_err(),
             FrameError::GeometryChanged
@@ -296,7 +312,10 @@ mod tests {
             let bucket = g.sessions.get_mut("s1").unwrap();
             bucket[0].created_at_ms = f.created_at_ms - FRAME_TTL_MS - 1;
         }
-        assert_eq!(r.resolve("s1", Some(f.id), &geo()).unwrap_err(), FrameError::Expired(f.id));
+        assert_eq!(
+            r.resolve("s1", Some(f.id), &geo()).unwrap_err(),
+            FrameError::Expired(f.id)
+        );
     }
 
     #[test]
@@ -314,6 +333,9 @@ mod tests {
         let r = reg();
         r.issue("s1", 1280, 720, geo(), "x".into());
         r.clear_session("s1");
-        assert_eq!(r.resolve("s1", None, &geo()).unwrap_err(), FrameError::NoFrame);
+        assert_eq!(
+            r.resolve("s1", None, &geo()).unwrap_err(),
+            FrameError::NoFrame
+        );
     }
 }

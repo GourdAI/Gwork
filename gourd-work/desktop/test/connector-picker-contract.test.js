@@ -273,7 +273,8 @@ test('⑯ 内核按会话选择过滤连接器技能（四处消费点全覆盖�
         '归属必须在扫描时解析并存进 Skill');
     // 标记进了扫描结果，就必须进指纹 —— 否则标记增删时缓存仍命中，
     // connector 永远是旧值（勾了永久隐藏 / 断开后仍被误伤）。
-    assert.match(skills, /\["SKILL\.md", "skill\.md", MARKET_META_FILE, CONNECTOR_OWNER_MARK\]/,
+    // 判据用跨行匹配：rustfmt 会把这个数组按宽度折行，锁单行形状会假红。
+    assert.match(skills, /\[\s*"SKILL\.md",\s*"skill\.md",\s*MARKET_META_FILE,\s*CONNECTOR_OWNER_MARK,?\s*\]/,
         'CONNECTOR_OWNER_MARK 必须进指纹，否则缓存会让归属永久过期');
     // 发布方与判定方共用同一个常量，不得各写一份字面量
     const featured = read(path.join(CORE, 'mcp', 'featured.rs'));
@@ -296,7 +297,8 @@ test('⑯ 内核按会话选择过滤连接器技能（四处消费点全覆盖�
 test('⑭ 内核接线：CLI 启停只翻技能 enabled，不动授权与凭据', () => {
     const cliApi = read(path.join(CORE, 'server', 'mcp_cli_api.rs'));
     const featured = read(path.join(CORE, 'mcp', 'featured.rs'));
-    assert.match(serverMod, /"\/web\/settings\/mcp\/cli\/toggle", post\(mcp_cli_api::mcp_cli_toggle\)/,
+    // 判据用跨行匹配：rustfmt 会把这条 route 按宽度折成三行，锁单行形状会假红。
+    assert.match(serverMod, /"\/web\/settings\/mcp\/cli\/toggle",\s*post\(mcp_cli_api::mcp_cli_toggle\)/,
         '启停路由必须注册');
     // cli/list 必须单独下发 enabled（授权态与启停态是两个字段，合并会让前端画假开关）。
     // ⚠ 2026-12-12 codereview 修复：enabled 的读盘（归属标记 + SKILL.md + front matter，
@@ -350,14 +352,15 @@ test('⑮ 失效 i18n 键必须清干净（只读行已删，「全局生效/已
 test('⑨ 内核接线：context 字段 + select 路由 + models 回显 + run gate 注入', () => {
     assert.match(sessionMod, /pub mcp_servers: Option<Vec<String>>/, 'SessionContext 持久化字段');
     assert.match(sessionMod, /rename = "mcpServers"/, '落盘键名与前端回显口径一致');
-    assert.match(serverMod, /"\/web\/chat\/mcp\/select", post\(chat_mcp_select\)/, '路由注册');
+    assert.match(serverMod, /"\/web\/chat\/mcp\/select",\s*post\(chat_mcp_select\)/, '路由注册');
     assert.match(serverMod, /"mcpServers": mcp_servers/, 'chat_models 回显');
     // run 路径：交互聊天恒建 gate，Some(空)=无连接器（默认不启用的内核落点）
-    assert.match(serverMod, /with_mcp_servers\(Some\(\s*session_ctx\.mcp_servers\.clone\(\)\.unwrap_or_default\(\)/,
+    // 判据用跨行匹配：rustfmt 会把这条链式调用按宽度折行，锁单行形状会假红。
+    assert.match(serverMod, /with_mcp_servers\(Some\(\s*session_ctx\s*\.mcp_servers\s*\.clone\(\)\s*\.unwrap_or_default\(\)/,
         '交互 run 必须把会话选择注入 gate；unwrap_or_default 保证 None→空集→无连接器');
     // 非交互路径保持全量（CLI/ACP/loop 不受选择器影响）
-    const loopRunner = read(path.join(CORE, 'server', 'loop_runner.rs'));
-    assert.match(loopRunner, /gate: None/, '循环任务不经会话选择器');
+    const scheduledRunner = read(path.join(CORE, 'server', 'scheduled_runner.rs'));
+    assert.match(scheduledRunner, /gate: None/, '循环任务不经会话选择器');
 });
 
 test('⑩ 门控双端 + 子代理继承：可见与执行同源，定义不得放大选择', () => {

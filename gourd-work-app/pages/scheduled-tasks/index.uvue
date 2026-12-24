@@ -97,37 +97,37 @@
 			@select="onSelectDevice"></app-device-sheet>
 
 		<!-- 新建定时任务 -->
-		<app-loop-task-sheet :visible="createVisible" :submitting="creating" :error="createError"
-			:model="loopModel" :think="loopThink" :context="loopContext" :selected-skills="loopSkills"
-			:connector-states="loopConnectors"
+		<app-scheduled-task-sheet :visible="createVisible" :submitting="creating" :error="createError"
+			:model="scheduledModel" :think="scheduledThink" :context="scheduledContext" :selected-skills="scheduledSkills"
+			:connector-states="scheduledConnectors"
 			:editing="editingId.length > 0" :initial-name="editName" :initial-prompt="editPrompt"
 			:initial-cron="editCron" :initial-interval-minutes="editInterval"
 			:initial-start-date="editStartDate" :initial-end-date="editEndDate"
-			@close="onCloseCreate" @submit="onSubmitCreate" @open-model="onOpenLoopModel"
-			@open-plus="onOpenLoopPlus"></app-loop-task-sheet>
+			@close="onCloseCreate" @submit="onSubmitCreate" @open-model="onOpenScheduledModel"
+			@open-plus="onOpenScheduledPlus"></app-scheduled-task-sheet>
 
 		<!-- 与首页输入框同一套模型 / 技能·连接器选择器（渲染顺序在新建弹层之后 = 压在它上面）。
-			 detached：当前值取本次任务的 loopModel/loopThink/loopContext，不读全局聊天会话的选择
+			 detached：当前值取本次任务的 scheduledModel/scheduledThink/scheduledContext，不读全局聊天会话的选择
 			 （否则打勾打的是聊天的模型，点一下还会把聊天的档位一起钉进任务） -->
-		<app-model-sheet :visible="loopModelSheetVisible" ref="loopModelSheetRef" :detached="true" :model="loopModel" :think="loopThink"
-			:context="loopContext" @close="loopModelSheetVisible = false"
-			@change="onLoopModelChange"></app-model-sheet>
+		<app-model-sheet :visible="scheduledModelSheetVisible" ref="scheduledModelSheetRef" :detached="true" :model="scheduledModel" :think="scheduledThink"
+			:context="scheduledContext" @close="scheduledModelSheetVisible = false"
+			@change="onScheduledModelChange"></app-model-sheet>
 
-		<!-- 定时任务不接电脑控制：内核 loop/add 没有该入参，show-computer=false 整行隐藏，
+		<!-- 定时任务不接电脑控制：内核 scheduled/add 没有该入参，show-computer=false 整行隐藏，
 			 不给「点了没反应」的假入口（与 show-attach 同款纪律）。
-			 【2026-12-20 权限入口迁入＋号】内核 loop/add 虽然已接受 accessMode 入参，但移动端
-			 新建任务表单 / addLoopTask（utils/gwork-discover.ts）并不携带任务级权限，而＋号权限页
+			 【2026-12-20 权限入口迁入＋号】内核 scheduled/add 虽然已接受 accessMode 入参，但移动端
+			 新建任务表单 / addScheduledTask（utils/gwork-discover.ts）并不携带任务级权限，而＋号权限页
 			 读写的是聊天会话档位（env.permission）——露出来改到的是聊天会话、不是新任务（改错对象），
 			 同样 show-permission=false 整行隐藏（与 show-computer 同口径）。 -->
-		<app-plus-sheet :visible="loopPlusSheetVisible" ref="loopPlusSheetRef" :show-attach="false" :show-computer="false" :show-permission="false" :selected-skills="loopSkills"
-			:connector-states="loopConnectors" @close="loopPlusSheetVisible = false"
-			@toggle-skill="onLoopToggleSkill" @toggle-connector="onLoopToggleConnector"
-			@attach="onLoopAttach"></app-plus-sheet>
+		<app-plus-sheet :visible="scheduledPlusSheetVisible" ref="scheduledPlusSheetRef" :show-attach="false" :show-computer="false" :show-permission="false" :selected-skills="scheduledSkills"
+			:connector-states="scheduledConnectors" @close="scheduledPlusSheetVisible = false"
+			@toggle-skill="onScheduledToggleSkill" @toggle-connector="onScheduledToggleConnector"
+			@attach="onScheduledAttach"></app-plus-sheet>
 
 		<!-- 运行记录（对齐 WorkBuddy：点任务进「历次执行」列表，再点进某一次的执行详情）。
 			 渲染顺序放最后 = 压在新建/模型/技能弹层之上，避免被它们盖住。 -->
-		<app-loop-runs-sheet :visible="runsVisible" :task-id="runsTaskId" :task-name="runsTaskName"
-			ref="runsSheetRef" @close="onCloseRuns"></app-loop-runs-sheet>
+		<app-scheduled-runs-sheet :visible="runsVisible" :task-id="runsTaskId" :task-name="runsTaskName"
+			ref="runsSheetRef" @close="onCloseRuns"></app-scheduled-runs-sheet>
 	</view>
 </template>
 
@@ -144,24 +144,24 @@
 	import { useRunEnv } from '@/hooks/useRunEnv.ts'
 	import AppTabBar from '@/components/app-tab-bar/app-tab-bar.uvue'
 	import AppDeviceSheet from '@/components/app-device-sheet/app-device-sheet.uvue'
-	import AppLoopTaskSheet from '@/components/app-loop-task-sheet/app-loop-task-sheet.uvue'
+	import AppScheduledTaskSheet from '@/components/app-scheduled-task-sheet/app-scheduled-task-sheet.uvue'
 	import AppModelSheet from '@/components/app-model-sheet/app-model-sheet.uvue'
 	import AppPlusSheet from '@/components/app-plus-sheet/app-plus-sheet.uvue'
-	import AppLoopRunsSheet from '@/components/app-loop-runs-sheet/app-loop-runs-sheet.uvue'
+	import AppScheduledRunsSheet from '@/components/app-scheduled-runs-sheet/app-scheduled-runs-sheet.uvue'
 	import type { ModelPickKind } from '@/hooks/useRunEnv'
 	import type { ActionSheetAction } from '@/uni_modules/rice-ui/components/rice-action-sheet/type.uts'
 	import {
-		fetchLoopTasks, removeLoopTask, triggerLoopTask, addLoopTask, updateLoopTask, toggleLoopTask
+		fetchScheduledTasks, removeScheduledTask, triggerScheduledTask, addScheduledTask, updateScheduledTask, toggleScheduledTask
 	} from '@/utils/gwork-discover.ts'
-	import type { LoopTaskRow, NewLoopTask } from '@/utils/gwork-discover.ts'
-	import { parseCron, rfc3339ToLocalDate } from '@/utils/loop-schedule.ts'
-	import type { CronShape } from '@/utils/loop-schedule.ts'
+	import type { ScheduledTaskRow, NewScheduledTask } from '@/utils/gwork-discover.ts'
+	import { parseCron, rfc3339ToLocalDate } from '@/utils/scheduled-schedule.ts'
+	import type { CronShape } from '@/utils/scheduled-schedule.ts'
 
 	const { themeClass } = useTheme()
 
 	type Tab = 'tasks' | 'results'
 
-	const tasks: Ref<LoopTaskRow[]> = ref<LoopTaskRow[]>([])
+	const tasks: Ref<ScheduledTaskRow[]> = ref<ScheduledTaskRow[]>([])
 	const tab: Ref<Tab> = ref<Tab>('tasks')
 	const loading: Ref<boolean> = ref<boolean>(false)
 	/** 写操作进行中的任务 id：防连点（删除/立即执行/启停） */
@@ -176,14 +176,14 @@
 
 	/** 卡片 ⋯ 菜单：为全局 action-sheet，被按任务记在 menuTaskId 里。
 	 *  【2026-12-20 用户报障「移动端定时任务不能编辑和启用」】旧菜单只有「立即执行 /
-	 *  运行记录 / 删除」三项 —— 能新建却不能编辑、不能启用/停用。内核 loop/toggle 与
-	 *  loop/update 两个端点、gwork-discover 里的 toggleLoopTask 一直是现成的，只是
-	 *  页面从来没有入口调它们（toggleLoopTask 是死代码）。
+	 *  运行记录 / 删除」三项 —— 能新建却不能编辑、不能启用/停用。内核 scheduled/toggle 与
+	 *  scheduled/update 两个端点、gwork-discover 里的 toggleScheduledTask 一直是现成的，只是
+	 *  页面从来没有入口调它们（toggleScheduledTask 是死代码）。
 	 *  现补上「编辑」与「启用 / 停用」（文案按该任务当前 enabled 态切换）。 */
 	const menuVisible: Ref<boolean> = ref<boolean>(false)
 	const menuTaskId: Ref<string> = ref<string>('')
 	const menuActions: ComputedRef<ActionSheetAction[]> = computed<ActionSheetAction[]>((): ActionSheetAction[] => {
-		const target: LoopTaskRow | null = taskById(menuTaskId.value)
+		const target: ScheduledTaskRow | null = taskById(menuTaskId.value)
 		const paused: boolean = target != null && !target.enabled
 		const actions: ActionSheetAction[] = [
 			{ name: t('scheduled.menuEdit'), value: 'edit', icon: 'edit' },
@@ -218,33 +218,33 @@
 
 	/** 新建任务的模型 / 思考 / 上下文（与输入框同一套 app-model-sheet，受控模式，
 	 *  只写本次任务、绝不动当前聊天会话的选择；空串 = 跟随默认，与桌面端同义） */
-	const loopModel: Ref<string> = ref<string>('')
-	const loopThink: Ref<string> = ref<string>('')
-	const loopContext: Ref<string> = ref<string>('')
+	const scheduledModel: Ref<string> = ref<string>('')
+	const scheduledThink: Ref<string> = ref<string>('')
+	const scheduledContext: Ref<string> = ref<string>('')
 	/** 新建任务的技能 / 连接器（与输入框同一套 app-plus-sheet） */
-	const loopSkills: Ref<string[]> = ref<string[]>([])
-	const loopConnectors: Ref<Record<string, boolean>> = ref<Record<string, boolean>>({})
+	const scheduledSkills: Ref<string[]> = ref<string[]>([])
+	const scheduledConnectors: Ref<Record<string, boolean>> = ref<Record<string, boolean>>({})
 	/** 用户是否已在本任务里动过连接器勾选。
 	 *  【codereview 2026-12-17 · 假交互】旧实现每次打开选择器都无条件重置成「输入框此刻的勾选」：
 	 *  用户在面板里勾完、关掉看一眼表单、再打开想微调 —— 刚勾的全没了，而表单上那个
 	 *  「连接器 N」的计数 chip 还显示着 N（props 仍持有被覆盖前的值，下次提交才暴露）。
 	 *  「和输入框保持一致」只能是**初值**语义：没动过就继续跟随输入框（面板首次打开会
 	 *  触发 env.refreshConnectors 回填输入框状态，这一路必须保留），动过之后不再覆盖。 */
-	const loopConnectorsDirty: Ref<boolean> = ref<boolean>(false)
-	const loopModelSheetVisible: Ref<boolean> = ref<boolean>(false)
-	const loopPlusSheetVisible: Ref<boolean> = ref<boolean>(false)
+	const scheduledConnectorsDirty: Ref<boolean> = ref<boolean>(false)
+	const scheduledModelSheetVisible: Ref<boolean> = ref<boolean>(false)
+	const scheduledPlusSheetVisible: Ref<boolean> = ref<boolean>(false)
 	/** 模型弹层实例：二/三级页要先逐级回退，不能连整个选择器一起关 */
 	type ModelSheetExposed = { handleBack: () => boolean }
-	const loopModelSheetRef = ref<ModelSheetExposed | null>(null)
+	const scheduledModelSheetRef = ref<ModelSheetExposed | null>(null)
 	/** 加号弹层实例：技能 / 连接器二级页要先逐级回退，不能连整个选择器一起关 */
 	type PlusSheetExposed = { handleBack: () => boolean }
-	const loopPlusSheetRef = ref<PlusSheetExposed | null>(null)
+	const scheduledPlusSheetRef = ref<PlusSheetExposed | null>(null)
 
 	const colStyle: ComputedRef<string> = computed<string>((): string => formColumn(32))
 
 	/** 结果页签：只列已经跑过、有产出的任务（没跑过的在任务页看） */
-	const resultTasks: ComputedRef<LoopTaskRow[]> = computed<LoopTaskRow[]>((): LoopTaskRow[] => {
-		const out: LoopTaskRow[] = []
+	const resultTasks: ComputedRef<ScheduledTaskRow[]> = computed<ScheduledTaskRow[]>((): ScheduledTaskRow[] => {
+		const out: ScheduledTaskRow[] = []
 		for (let i = 0; i < tasks.value.length; i++) {
 			if (tasks.value[i].lastResult.length > 0) out.push(tasks.value[i])
 		}
@@ -278,18 +278,18 @@
 			// 旧实现只认 createVisible —— 停在子层按返回键会把整个表单连同子层一起关掉
 			// （用户想退回表单却丢掉已填的名称/提示词/排期）；更糟的是关掉后子层的 visible
 			// 仍为 true，下次开表单会直接浮出一个孤儿选择器盖在上面。
-			if (loopModelSheetVisible.value) {
+			if (scheduledModelSheetVisible.value) {
 				// 模型弹层的二/三级页（模型配置 / 思考强度 / 上下文窗口）先逐级回退
-				const model = loopModelSheetRef.value
+				const model = scheduledModelSheetRef.value
 				if (model != null && model.handleBack()) return true
-				loopModelSheetVisible.value = false
+				scheduledModelSheetVisible.value = false
 				return true
 			}
-			if (loopPlusSheetVisible.value) {
+			if (scheduledPlusSheetVisible.value) {
 				// 技能 / 连接器 / 电脑控制二级页先退回一级，一级才关整个选择器
-				const plus = loopPlusSheetRef.value
+				const plus = scheduledPlusSheetRef.value
 				if (plus != null && plus.handleBack()) return true
-				loopPlusSheetVisible.value = false
+				scheduledPlusSheetVisible.value = false
 				return true
 			}
 			// 表单本身的收尾只有一个出口：onCloseCreate 会一并收起子层并清错误
@@ -335,19 +335,19 @@
 		loading.value = true
 		errorMsg.value = ''
 		try {
-			tasks.value = await fetchLoopTasks()
+			tasks.value = await fetchScheduledTasks()
 		} catch (err) {
 			errorMsg.value = errorToMessage(err as Error)
 		}
 		loading.value = false
 	}
 
-	function titleOf(task: LoopTaskRow): string {
+	function titleOf(task: ScheduledTaskRow): string {
 		return task.name.length > 0 ? task.name : task.prompt
 	}
 
 	/** 触发方式文案：cron 优先（反解析成用户能看懂的形态），无法识别才回落原文 */
-	function scheduleText(task: LoopTaskRow): string {
+	function scheduleText(task: ScheduledTaskRow): string {
 		if (task.cron.length > 0) {
 			const shape: CronShape = parseCron(task.cron)
 			if (shape.mode === 'cycle') {
@@ -399,14 +399,14 @@
 		return t('scheduled.agoDays', { n: Math.floor(diffSec / 86400).toString() })
 	}
 
-	function onOpenMenu(task: LoopTaskRow): void {
+	function onOpenMenu(task: ScheduledTaskRow): void {
 		if (busyKey.value.length > 0) return
 		menuTaskId.value = task.id
 		menuVisible.value = true
 	}
 
 	/** 点任务卡 / 结果卡 → 运行记录弹层（传任务名做标题，空名由弹层自己回落文案） */
-	function onOpenRuns(task: LoopTaskRow): void {
+	function onOpenRuns(task: ScheduledTaskRow): void {
 		runsTaskId.value = task.id
 		runsTaskName.value = titleOf(task)
 		runsVisible.value = true
@@ -418,7 +418,7 @@
 		void loadAll()
 	}
 
-	function taskById(id: string): LoopTaskRow | null {
+	function taskById(id: string): ScheduledTaskRow | null {
 		for (let i = 0; i < tasks.value.length; i++) {
 			if (tasks.value[i].id === id) return tasks.value[i]
 		}
@@ -427,7 +427,7 @@
 
 	function onMenuSelect(action: ActionSheetAction): void {
 		const key: string = action.value as string
-		const task: LoopTaskRow | null = taskById(menuTaskId.value)
+		const task: ScheduledTaskRow | null = taskById(menuTaskId.value)
 		if (task == null) return
 		if (key === 'run') onTrigger(task)
 		else if (key === 'runs') onOpenRuns(task)
@@ -436,11 +436,11 @@
 		else if (key === 'toggle') onToggle(task)
 	}
 
-	/** 启用 / 停用（内核 loop/toggle）。成功后以服务端重拉为准，卡片上的「已暂停」徽标随之更新 */
-	function onToggle(task: LoopTaskRow): void {
+	/** 启用 / 停用（内核 scheduled/toggle）。成功后以服务端重拉为准，卡片上的「已暂停」徽标随之更新 */
+	function onToggle(task: ScheduledTaskRow): void {
 		if (busyKey.value.length > 0) return
 		busyKey.value = task.id
-		toggleLoopTask(task.id).then((enabled: boolean): void => {
+		toggleScheduledTask(task.id).then((enabled: boolean): void => {
 			busyKey.value = ''
 			// 返回的 enabled 是内核确认后的态：先就地更新，避免等重拉回来那段窗口里
 			// 徽标/菜单还显示旧态；随后 loadAll 以服务端为准再覆盖一次。
@@ -458,10 +458,10 @@
 		})
 	}
 
-	function onTrigger(task: LoopTaskRow): void {
+	function onTrigger(task: ScheduledTaskRow): void {
 		if (busyKey.value.length > 0) return
 		busyKey.value = task.id
-		triggerLoopTask(task.id).then((): void => {
+		triggerScheduledTask(task.id).then((): void => {
 			busyKey.value = ''
 			// 内核异步跑任务，立即回 200；稍后重拉一次刷新 lastExecutedAt
 			setTimeout((): void => { void loadAll() }, 1500)
@@ -471,10 +471,10 @@
 		})
 	}
 
-	function onRemove(task: LoopTaskRow): void {
+	function onRemove(task: ScheduledTaskRow): void {
 		if (busyKey.value.length > 0) return
 		busyKey.value = task.id
-		removeLoopTask(task.id).then((): void => {
+		removeScheduledTask(task.id).then((): void => {
 			busyKey.value = ''
 			// 删除后必须以服务端为准重拉，而不是只在前端剔除：
 			// 内核对「目标已达成 / 达到最大轮次」的任务会自己移除，
@@ -521,8 +521,8 @@
 		return { ids: ids, text: rest }
 	}
 
-	/** 打开编辑：把任务原值回填进同一张表单弹层，提交走 /web/chat/loop/update */
-	function onOpenEdit(task: LoopTaskRow): void {
+	/** 打开编辑：把任务原值回填进同一张表单弹层，提交走 /web/chat/scheduled/update */
+	function onOpenEdit(task: ScheduledTaskRow): void {
 		if (devices.activeDeviceId.value.length === 0) {
 			// 与新建同一道前置闸门：没设备发不出请求，先引用户去选设备
 			deviceSheetVisible.value = true
@@ -533,15 +533,15 @@
 		editName.value = task.name
 		const split: SkillSplit = splitSkillPrefix(task.prompt)
 		editPrompt.value = split.text
-		loopSkills.value = split.ids
+		scheduledSkills.value = split.ids
 		editCron.value = task.cron
 		editInterval.value = task.intervalMinutes
 		editStartDate.value = rfc3339ToLocalDate(task.startAt)
 		editEndDate.value = rfc3339ToLocalDate(task.expireAt)
 		// 任务级模型 / 思考 / 上下文：原样回填（空值 = 跟随默认，与新建同义）
-		loopModel.value = task.modelName
-		loopThink.value = task.thinkingDepth
-		loopContext.value = task.contextLength > 0 ? task.contextLength.toString() : ''
+		scheduledModel.value = task.modelName
+		scheduledThink.value = task.thinkingDepth
+		scheduledContext.value = task.contextLength > 0 ? task.contextLength.toString() : ''
 		// 连接器：按**任务自己的选集**回填（不是聊天输入框的勾选）。
 		// 【2026-12-23】内核已改 fail-closed：未设置（null）与 [] 都是「一个连接器都不给」，
 		// 这里不再有「全开」态 —— 历史任务的 null 直接按空选集回填（与桌面端同口径）。
@@ -549,11 +549,11 @@
 		if (task.mcpServers != null) {
 			for (let i = 0; i < task.mcpServers.length; i++) states[task.mcpServers[i]] = true
 		}
-		loopConnectors.value = states
+		scheduledConnectors.value = states
 		// 编辑态下连接器选集归任务自己：打开 ＋ 面板时不得被聊天输入框的勾选覆盖
-		loopConnectorsDirty.value = true
-		loopModelSheetVisible.value = false
-		loopPlusSheetVisible.value = false
+		scheduledConnectorsDirty.value = true
+		scheduledModelSheetVisible.value = false
+		scheduledPlusSheetVisible.value = false
 		createVisible.value = true
 	}
 
@@ -569,14 +569,14 @@
 		// 新建：清掉编辑态残留（同一张表单弹层，editingId 是它唯一的模式开关）
 		editingId.value = ''
 		// 每次新建都从干净的表单开始（上次选过的模型/技能不能串到下一个任务）
-		loopModel.value = ''
-		loopThink.value = ''
-		loopContext.value = ''
-		loopSkills.value = []
-		loopConnectors.value = syncConnectorsFromInput()
-		loopConnectorsDirty.value = false
-		loopModelSheetVisible.value = false
-		loopPlusSheetVisible.value = false
+		scheduledModel.value = ''
+		scheduledThink.value = ''
+		scheduledContext.value = ''
+		scheduledSkills.value = []
+		scheduledConnectors.value = syncConnectorsFromInput()
+		scheduledConnectorsDirty.value = false
+		scheduledModelSheetVisible.value = false
+		scheduledPlusSheetVisible.value = false
 		createVisible.value = true
 	}
 
@@ -586,23 +586,23 @@
 		// 关掉表单即退出编辑态：下一次打开只能由「新建」或「编辑」重新决定模式
 		editingId.value = ''
 		// 子层弹层跟着收起，否则下次进来会直接盖在表单上
-		loopModelSheetVisible.value = false
-		loopPlusSheetVisible.value = false
+		scheduledModelSheetVisible.value = false
+		scheduledPlusSheetVisible.value = false
 	}
 
 	/** 新建面板的模型/思考/上下文：只写本次任务，不动全局会话选择。
 	 *  【codereview 2026-12-15】只采纳用户**点中的那一项**（kind）：选择器把另外两项原样回传，
 	 *  无条件三项都写 = 用户只点了个模型，任务的思考档/上下文却被悄悄钉成聊天会话的当前值。 */
-	function onLoopModelChange(model: string, think: string, context: string, kind: ModelPickKind): void {
-		if (kind === 'model' || kind === 'all') loopModel.value = model
-		if (kind === 'think' || kind === 'all') loopThink.value = think
-		if (kind === 'context' || kind === 'all') loopContext.value = context
+	function onScheduledModelChange(model: string, think: string, context: string, kind: ModelPickKind): void {
+		if (kind === 'model' || kind === 'all') scheduledModel.value = model
+		if (kind === 'think' || kind === 'all') scheduledThink.value = think
+		if (kind === 'context' || kind === 'all') scheduledContext.value = context
 	}
 
-	function onOpenLoopModel(): void {
+	function onOpenScheduledModel(): void {
 		// 清单可能是空的（首次进页面还没拉过）：打开即补拉一次
 		if (env.models.value.length === 0) env.refreshModels()
-		loopModelSheetVisible.value = true
+		scheduledModelSheetVisible.value = true
 	}
 
 	/** 连接器初值 = 输入框此刻的勾选（「和输入框保持一致」：
@@ -616,51 +616,51 @@
 		return next
 	}
 
-	function onOpenLoopPlus(): void {
+	function onOpenScheduledPlus(): void {
 		// 用户还没在本任务里动过勾选 → 继续跟随输入框（面板首次打开会触发 refreshConnectors
 		// 回填输入框状态，不同步就会「输入框上明明勾着几个、这里却一个都没勾」）。
-		// 已动过 → 保留本任务的选择，不再被输入框覆盖（见 loopConnectorsDirty 处的报障说明）。
-		if (!loopConnectorsDirty.value) {
-			loopConnectors.value = syncConnectorsFromInput()
+		// 已动过 → 保留本任务的选择，不再被输入框覆盖（见 scheduledConnectorsDirty 处的报障说明）。
+		if (!scheduledConnectorsDirty.value) {
+			scheduledConnectors.value = syncConnectorsFromInput()
 		}
-		loopPlusSheetVisible.value = true
+		scheduledPlusSheetVisible.value = true
 	}
 
-	function onLoopToggleSkill(id: string): void {
-		const idx: number = loopSkills.value.indexOf(id)
+	function onScheduledToggleSkill(id: string): void {
+		const idx: number = scheduledSkills.value.indexOf(id)
 		if (idx >= 0) {
-			const next: string[] = loopSkills.value.slice()
+			const next: string[] = scheduledSkills.value.slice()
 			next.splice(idx, 1)
-			loopSkills.value = next
+			scheduledSkills.value = next
 		} else {
-			const next: string[] = loopSkills.value.slice()
+			const next: string[] = scheduledSkills.value.slice()
 			next.push(id)
-			loopSkills.value = next
+			scheduledSkills.value = next
 		}
 	}
 
-	function onLoopToggleConnector(id: string): void {
+	function onScheduledToggleConnector(id: string): void {
 		const next: Record<string, boolean> = {}
-		Object.keys(loopConnectors.value).forEach((key: string): void => {
-			next[key] = loopConnectors.value[key]
+		Object.keys(scheduledConnectors.value).forEach((key: string): void => {
+			next[key] = scheduledConnectors.value[key]
 		})
-		next[id] = !(loopConnectors.value[id] === true)
-		loopConnectors.value = next
+		next[id] = !(scheduledConnectors.value[id] === true)
+		scheduledConnectors.value = next
 		// 从这一刻起本任务的选择归用户所有：再打开面板不得被输入框的勾选覆盖
-		loopConnectorsDirty.value = true
+		scheduledConnectorsDirty.value = true
 	}
 
-	/** 新建面板不支持附件（内核 loop/add 没有附件入参），面板已用 show-attach=false 隐藏入口 */
-	function onLoopAttach(_kind: string): void {
+	/** 新建面板不支持附件（内核 scheduled/add 没有附件入参），面板已用 show-attach=false 隐藏入口 */
+	function onScheduledAttach(_kind: string): void {
 	}
 
-	function onSubmitCreate(task: NewLoopTask): void {
+	function onSubmitCreate(task: NewScheduledTask): void {
 		if (creating.value) return
 		creating.value = true
 		createError.value = ''
 		const target: string = editingId.value
 		if (target.length > 0) {
-			const orig: LoopTaskRow | null = taskById(target)
+			const orig: ScheduledTaskRow | null = taskById(target)
 			/* 表单表达不了、但绝不能丢的既有状态：
 			   桌面端设过的轮次上限（goal 任务可能是 20 轮）：移动端表单不管这一项，
 			   只要本次不是单次模式（0），就别把它清零。
@@ -669,7 +669,7 @@
 			if (orig != null && task.maxIterations === 0 && orig.maxIterations > 1) {
 				task.maxIterations = orig.maxIterations
 			}
-			updateLoopTask(target, task).then((): void => {
+			updateScheduledTask(target, task).then((): void => {
 				creating.value = false
 				createVisible.value = false
 				editingId.value = ''
@@ -681,7 +681,7 @@
 			})
 			return
 		}
-		addLoopTask(task).then((): void => {
+		addScheduledTask(task).then((): void => {
 			creating.value = false
 			createVisible.value = false
 			tab.value = 'tasks'

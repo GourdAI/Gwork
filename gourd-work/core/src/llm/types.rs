@@ -124,9 +124,13 @@ impl ChatMessage {
         if image_urls.is_empty() {
             return Self::user(text);
         }
-        let mut parts = vec![ContentPart::Text { text: text.to_string() }];
+        let mut parts = vec![ContentPart::Text {
+            text: text.to_string(),
+        }];
         for url in image_urls {
-            parts.push(ContentPart::ImageUrl { image_url: ImageUrl { url } });
+            parts.push(ContentPart::ImageUrl {
+                image_url: ImageUrl { url },
+            });
         }
         Self {
             role: Role::User,
@@ -152,9 +156,13 @@ impl ChatMessage {
         if image_urls.is_empty() {
             return Self::tool_result(tool_call_id, text);
         }
-        let mut parts = vec![ContentPart::Text { text: text.to_string() }];
+        let mut parts = vec![ContentPart::Text {
+            text: text.to_string(),
+        }];
         for url in image_urls {
-            parts.push(ContentPart::ImageUrl { image_url: ImageUrl { url } });
+            parts.push(ContentPart::ImageUrl {
+                image_url: ImageUrl { url },
+            });
         }
         Self {
             role: Role::Tool,
@@ -356,8 +364,12 @@ impl UsageInfo {
     /// Takes the larger of the two rather than summing: a provider that reports
     /// both would otherwise be double-counted.
     pub fn effective_cache_read(&self) -> u64 {
-        self.cache_read_tokens
-            .max(self.prompt_tokens_details.as_ref().map(|d| d.cached_tokens).unwrap_or(0))
+        self.cache_read_tokens.max(
+            self.prompt_tokens_details
+                .as_ref()
+                .map(|d| d.cached_tokens)
+                .unwrap_or(0),
+        )
     }
 
     /// Input tokens normalised to "everything actually sent to the model,
@@ -391,15 +403,17 @@ impl UsageInfo {
     /// spans several LLM calls totals "everything sent to the model, cache
     /// included" rather than a mix of dialects. Cache counters accumulate raw.
     pub fn add(&mut self, other: &UsageInfo) {
-        self.prompt_tokens = self
-            .prompt_tokens
-            .saturating_add(other.normalized_input());
-        self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.normalized_input());
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
         self.cache_creation_tokens = self
             .cache_creation_tokens
             .saturating_add(other.cache_creation_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.effective_cache_read());
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.effective_cache_read());
         // Drop the nested OpenAI detail once folded into cache_read_tokens, so a
         // later effective_cache_read() cannot count the same tokens twice.
         self.prompt_tokens_details = None;
@@ -447,7 +461,11 @@ pub enum StreamEvent {
     /// working before.
     ReasoningDelta { text: String, replayable: bool },
     /// Tool call started (id + function name).
-    ToolCallStart { index: u32, id: String, name: String },
+    ToolCallStart {
+        index: u32,
+        id: String,
+        name: String,
+    },
     /// Tool call arguments delta.
     ToolCallArgsDelta { index: u32, args: String },
     /// **Authoritative** replacement of a call's whole argument string.
@@ -464,7 +482,10 @@ pub enum StreamEvent {
     /// the very corruption this event exists to repair.
     ToolCallArgsReplace { index: u32, args: String },
     /// Stream finished.
-    Done { finish_reason: String, usage: Option<UsageInfo> },
+    Done {
+        finish_reason: String,
+        usage: Option<UsageInfo>,
+    },
     /// The transport is re-issuing this request after a failed attempt that had
     /// *already delivered* events downstream.
     ///
@@ -487,7 +508,12 @@ pub enum StreamEvent {
     /// `delivered` 区分两种形态：true = 失败前已下发过 delta，消费端必须丢弃
     /// 半成品再重放（discardPartial）；false = 什么都没渲染过，只需展示
     /// 「正在重试 attempt/max」提示，不得触发 DOM 回滚。
-    Retry { attempt: u32, max: u32, reason: String, delivered: bool },
+    Retry {
+        attempt: u32,
+        max: u32,
+        reason: String,
+        delivered: bool,
+    },
     /// Error during streaming.
     Error(String),
 }

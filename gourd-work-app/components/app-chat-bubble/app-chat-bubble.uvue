@@ -327,7 +327,7 @@
 </template>
 
 <script setup lang="ts">
-	import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+	import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 	import type { ComputedRef, Ref } from 'vue'
 	import type { AskAnswer, ChatBlock, ChatFileChange, ChatMessage } from '@/data/app-data'
 	import { i18n } from '@/locale/i18n.ts'
@@ -336,7 +336,7 @@
 	import { toolDetailHeight } from '@/utils/tool-detail'
 	import { useTheme } from '@/hooks/useTheme'
 	import { useAssistantIdentity } from '@/hooks/useAssistantIdentity'
-	import { toggleTurnCompact } from '@/hooks/useConversations.ts'
+	import { ensureMessageAttachments, registerMessageAttachmentView, toggleTurnCompact } from '@/hooks/useConversations.ts'
 	import AppInteractCard from '@/components/app-interact-card/app-interact-card.uvue'
 	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
 	import AppToolDetail from '@/components/app-tool-detail/app-tool-detail.uvue'
@@ -359,6 +359,7 @@
 
 	const props = withDefaults(defineProps<{
 		message: ChatMessage
+		sessionId?: string
 		/** 是否渲染身份头（头像 + 名称）：由宿主按「最近一条用户消息之后是否已有 AI 行」决定 */
 		showHead?: boolean
 	}>(), {
@@ -501,8 +502,20 @@
 		startWaitTip()
 	})
 
+	let releaseAttachmentView: (() => void) | null = null
+	function bindAttachmentView(): void {
+		if (releaseAttachmentView != null) releaseAttachmentView()
+		releaseAttachmentView = registerMessageAttachmentView(props.message)
+		if (props.sessionId != null && props.sessionId.length > 0) {
+			ensureMessageAttachments(props.sessionId, props.message)
+		}
+	}
+	watch((): string => props.message.id, (): void => bindAttachmentView())
+	onMounted((): void => bindAttachmentView())
+
 	onUnmounted((): void => {
 		stopWaitTip()
+		if (releaseAttachmentView != null) releaseAttachmentView()
 	})
 
 	/* 【⑳ Qoder 层级 · 移动端】批次成员整体右移一列（2026-12-13 收紧为 16px）：

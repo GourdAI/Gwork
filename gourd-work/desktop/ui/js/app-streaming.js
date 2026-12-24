@@ -154,11 +154,11 @@ window.startStreamWatchdog = startStreamWatchdog;
    豁免 .workspace-selector：工作区下拉（搜索框/项目列表）渲染在 composer 托盘内，
    点击其中的 INPUT 搜索框若被抢回聊天输入框，搜索将永远打不进字（实测 FOCUSIN 序列证实）。 */
 $('.welcome-input-box').on('click', function(e) {
-    if (!$(e.target).closest('button').length && !$(e.target).closest('.loop-panel').length
+    if (!$(e.target).closest('button').length && !$(e.target).closest('.scheduled-panel').length
         && !$(e.target).closest('.workspace-selector').length) welcomeInput.focus();
 });
 $('.input-box').on('click', function(e) {
-    if (!$(e.target).closest('button').length && !$(e.target).closest('.loop-panel').length && !$(e.target).closest('.todo-float-panel').length
+    if (!$(e.target).closest('button').length && !$(e.target).closest('.scheduled-panel').length && !$(e.target).closest('.todo-float-panel').length
         && !$(e.target).closest('.workspace-selector').length) chatInput.focus();
 });
 
@@ -832,12 +832,12 @@ function sendWithFormDataGrouped(sess, text, filesToSend) {
     if (sess._pendingClientMessageId) fields.clientMessageId = sess._pendingClientMessageId;
 
     // 【乐观清除「任务运行参数」提示条（2026-10-17 review M1 修复）】正常发言轮是前台对话轮，
-    // 后端轮首会清取证键；但前端内存缓存（loopRunBannerBySession）无失效时机，
+    // 后端轮首会清取证键；但前端内存缓存（scheduledRunBannerBySession）无失效时机，
     // 横幅会停在陈旧态继续声称「按任务参数运行」，且切走再切回命中缓存跳过拉取、永不自愈。
     // 命令（/xxx）不发起新一轮，不清；busy/fail 时本条未真正开轮，用 restore 回补后端权威态。
     var isPlainTurn = !(typeof text === 'string' && text.indexOf('/') === 0);
-    if (isPlainTurn && typeof window.clearLoopRunBanner === 'function') {
-        window.clearLoopRunBanner(sess.sessionId);
+    if (isPlainTurn && typeof window.clearScheduledRunBanner === 'function') {
+        window.clearScheduledRunBanner(sess.sessionId);
     }
 
     // 标记流式状态，WebSocket onmessage 会处理数据
@@ -860,8 +860,8 @@ function sendWithFormDataGrouped(sess, text, filesToSend) {
             sess._awaitingSendAck = false;
             sess._queueOriginItem = null;
             // busy = 本条未开新轮（上一任务仍在跑）：回补乐观清除，与后端权威态对齐
-            if (isPlainTurn && typeof window.restoreLoopRunBanner === 'function') {
-                window.restoreLoopRunBanner(sess.sessionId);
+            if (isPlainTurn && typeof window.restoreScheduledRunBanner === 'function') {
+                window.restoreScheduledRunBanner(sess.sessionId);
             }
             handleSendBusy(sess, text, filesToSend);
         },
@@ -883,8 +883,8 @@ function sendWithFormDataGrouped(sess, text, filesToSend) {
         onFail: function(err) {
             console.error('Send error:', err);
             // 请求可能未达服务端（未开轮）：回补乐观清除，以取证端点权威态为准
-            if (isPlainTurn && typeof window.restoreLoopRunBanner === 'function') {
-                window.restoreLoopRunBanner(sess.sessionId);
+            if (isPlainTurn && typeof window.restoreScheduledRunBanner === 'function') {
+                window.restoreScheduledRunBanner(sess.sessionId);
             }
             var errMsg = GourdI18n.t('streaming.send_failed');
             if (typeof showToast === 'function') showToast(errMsg, 'error');
@@ -2930,7 +2930,7 @@ function dispatchGateChunk(chunk) {
         }
     }
 
-    // Loop/微信 等后端推送的用户提示词，先渲染用户消息气泡
+    // Scheduled/微信 等后端推送的用户提示词，先渲染用户消息气泡
     if (chunk.type === 'user_input' || chunk.type === 'user') {
         if (!sid) return;
         var userSess = getOrCreateSession(sid);
@@ -2939,7 +2939,7 @@ function dispatchGateChunk(chunk) {
            发送端已经在 sendMessage 里乐观渲染了自己的气泡，再把广播帧渲染一遍
            就是「每条消息显示两次」——这正是旧版用「内核不广播」压掉的那个缺陷。
            改用身份判定而非屏蔽广播：本端发送时带了 clientMessageId，回显帧带回
-           同一个 id 即证明是自己发的。没有 id（旧客户端/微信/Loop 来源）时不做
+           同一个 id 即证明是自己发的。没有 id（旧客户端/微信/Scheduled 来源）时不做
            此判断，退回原有渲染逻辑。
 
            【为什么是集合而不是单个槽位】_pendingClientMessageId 只保存「最近一次」
@@ -2987,19 +2987,23 @@ function dispatchGateChunk(chunk) {
         if (typeof ensureChatInHistory === 'function') {
             /* 【2026-12-18 修复】定时任务执行记录必须按**任务归属工作空间**静默登记。
                两处旧实现让这个分支形同虚设：
-                 1. `chunk.toolName === 'Loop'` —— 内核 `Frame::user_input(.., "loop")` 发的
-                    是**小写** `loop`，大写比较恒为 false，分支永不命中，于是每一条执行记录
+                 1. `chunk.toolName === 'Scheduled'` —— 内核 `Frame::user_input(.., source)` 发的
+                    是**小写**（当时是 `loop`，2026-12 改名后是 `scheduled`），大写比较恒为 false，
+                    分支永不命中，于是每一条执行记录
                     都走 else 的普通登记：`ensureChatInHistory(sid, text, true)` 会**抢焦点/
                     切 tab**，把用户正在看的东西顶掉（报障「定时任务怎么在对话里面」）。
                  2. `chunk.root` —— `Frame::user_input` 只带 session/text/tool，**没有 root**，
                     恒为 `''`；而 `ensureChatInHistory` 里 `root: ''` 不回落当前工作空间，
                     `findSidebarProject('')` 必为 null → 落 `_sidebarData.global`（「对话」区）。
-               内核已在 loop_runner.rs 里把任务工作空间 `session_roots.bind()` 到运行会话，
+               内核已在 scheduled_runner.rs 里把任务工作空间 `session_roots.bind()` 到运行会话，
                所以刷新后 `/web/chat/sessions?root=` 一定把它列在项目下；这里补的是**运行期
                即时**归属，让它不必等刷新。root 由内核随帧下发（见 Frame::user_input 新增的
                extra），老内核没有该字段时退化为 '' —— 那就交给 else 的普通登记，不静默错分。 */
-            if (chunk.type === 'user_input' && String(chunk.toolName || '').toLowerCase() === 'loop') {
-                ensureChatInHistory(sid, chunk.text, false, { root: chunk.root || '', silent: true, loop: true });
+            if (chunk.type === 'user_input' && String(chunk.toolName || '').toLowerCase() === 'scheduled') {
+                // 【2026-12-24 用户报障 · P0】`scheduledRuntime` = 这是定时任务自己的执行会话（本帧是
+                // 内核 scheduled_runner 下发的本轮指令），主区据此只加载最近一次。`loop` 保持原样
+                // （侧栏时钟图标），两者语义不同，见 app-history.js isScheduledSessionEntry。
+                ensureChatInHistory(sid, chunk.text, false, { root: chunk.root || '', silent: true, loop: true, scheduledRuntime: true });
             } else {
                 ensureChatInHistory(sid, chunk.text, true);
             }

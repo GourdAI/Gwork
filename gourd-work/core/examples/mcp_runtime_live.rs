@@ -12,7 +12,9 @@ use gourd_work_core::mcp::{McpManager, McpServerConfig};
 #[tokio::main]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let rt = args.next().expect("usage: mcp_runtime_live <uv|node> [command] [args...]");
+    let rt = args
+        .next()
+        .expect("usage: mcp_runtime_live <uv|node> [command] [args...]");
     let id = RuntimeId::parse(&rt).expect("runtime must be uv|node");
 
     let command = args.next();
@@ -27,7 +29,10 @@ async fn main() {
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let st = mgr.status(id).await;
-        println!("phase={} received={} total={} err={}", st.phase, st.received, st.total, st.error);
+        println!(
+            "phase={} received={} total={} err={}",
+            st.phase, st.received, st.total, st.error
+        );
         if st.phase == "done" || st.phase == "error" {
             assert_eq!(st.phase, "done", "install failed: {}", st.error);
             break;

@@ -96,8 +96,14 @@ mod tests {
             user_id: 7,
             username: "bob".to_string(),
             models: vec![
-                OfficialModel { id: "gwork-a".to_string(), owned_by: "gwork".to_string() },
-                OfficialModel { id: "gwork-b".to_string(), owned_by: "openai".to_string() },
+                OfficialModel {
+                    id: "gwork-a".to_string(),
+                    owned_by: "gwork".to_string(),
+                },
+                OfficialModel {
+                    id: "gwork-b".to_string(),
+                    owned_by: "openai".to_string(),
+                },
             ],
         }
     }
@@ -117,9 +123,18 @@ mod tests {
         for body in &bodies {
             assert_eq!(body["code"], 200);
             let text = serde_json::to_string(body).unwrap();
-            assert!(!text.contains(SECRET), "credential leaked into response: {text}");
-            assert!(!text.contains("\"key\""), "a key field leaked into response: {text}");
-            assert!(!text.contains("apiKey"), "an apiKey field leaked into response: {text}");
+            assert!(
+                !text.contains(SECRET),
+                "credential leaked into response: {text}"
+            );
+            assert!(
+                !text.contains("\"key\""),
+                "a key field leaked into response: {text}"
+            );
+            assert!(
+                !text.contains("apiKey"),
+                "an apiKey field leaked into response: {text}"
+            );
             assert!(body["data"].get("key").is_none());
         }
 
@@ -128,8 +143,14 @@ mod tests {
         assert_eq!(status["username"], "bob");
         assert_eq!(status["modelCount"], 2);
         assert_eq!(status["baseUrl"], OFFICIAL_BASE_URL);
-        assert_eq!(bodies[1]["data"][0], json!({"id": "gwork-a", "ownedBy": "gwork"}));
-        assert_eq!(bodies[2]["data"], json!({"signedIn": true, "modelCount": 2}));
+        assert_eq!(
+            bodies[1]["data"][0],
+            json!({"id": "gwork-a", "ownedBy": "gwork"})
+        );
+        assert_eq!(
+            bodies[2]["data"],
+            json!({"signedIn": true, "modelCount": 2})
+        );
 
         official::clear();
     }

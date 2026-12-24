@@ -69,7 +69,13 @@ pub fn compute_report(days: u32) -> UsageReport {
     use usage_ledger::LedgerDay;
 
     let all_time = days == RANGE_ALL;
-    let fixed_range: i64 = if all_time { 0 } else if days == 7 { 7 } else { 30 };
+    let fixed_range: i64 = if all_time {
+        0
+    } else if days == 7 {
+        7
+    } else {
+        30
+    };
 
     let today = chrono::Local::now().date_naive();
 
@@ -98,7 +104,11 @@ pub fn compute_report(days: u32) -> UsageReport {
         usage_ledger::load_all(&paths)
     } else {
         // Lower bound is the earlier of the two windows (the heatmap usually is).
-        let load_start = if heatmap_start < card_start { heatmap_start } else { card_start };
+        let load_start = if heatmap_start < card_start {
+            heatmap_start
+        } else {
+            card_start
+        };
         usage_ledger::load(&paths, load_start, today)
     };
 
@@ -196,9 +206,8 @@ pub fn compute_report(days: u32) -> UsageReport {
     }
 
     // Model distribution: token-descending, zero-usage models hidden.
-    let display = |gk: &str| -> String {
-        uid_names.get(gk).cloned().unwrap_or_else(|| gk.to_string())
-    };
+    let display =
+        |gk: &str| -> String { uid_names.get(gk).cloned().unwrap_or_else(|| gk.to_string()) };
 
     let mut sorted: Vec<(String, u64)> = model_totals.into_iter().collect();
     sorted.sort_by(|a, b| b.1.cmp(&a.1));
@@ -361,14 +370,21 @@ pub struct UsageStats {
     pub heatmap: Vec<serde_json::Value>,
 }
 
-
-fn bucket_start(d: chrono::NaiveDate, granularity: &str, range_start: chrono::NaiveDate) -> chrono::NaiveDate {
+fn bucket_start(
+    d: chrono::NaiveDate,
+    granularity: &str,
+    range_start: chrono::NaiveDate,
+) -> chrono::NaiveDate {
     let start = match granularity {
         "week" => d - chrono::Duration::days(d.weekday().num_days_from_sunday() as i64),
         "month" => chrono::NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap_or(d),
         _ => d,
     };
-    if start < range_start { range_start } else { start }
+    if start < range_start {
+        range_start
+    } else {
+        start
+    }
 }
 
 fn round1(v: f64) -> f64 {
@@ -389,7 +405,10 @@ mod tests {
         assert_eq!(wk.weekday(), chrono::Weekday::Sun);
         assert!(wk <= d);
         // Month bucket aligns to the 1st.
-        assert_eq!(bucket_start(d, "month", range_start), chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap());
+        assert_eq!(
+            bucket_start(d, "month", range_start),
+            chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()
+        );
         // Never earlier than the range start.
         let late_start = chrono::NaiveDate::from_ymd_opt(2026, 10, 20).unwrap();
         assert_eq!(bucket_start(d, "month", late_start), late_start);

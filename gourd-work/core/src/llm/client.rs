@@ -13,10 +13,10 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use super::dialect::{effective_dialect, Dialect, DialectRequest, StreamParser};
+use super::types::*;
 use crate::config::ModelConfig;
 use crate::textcodec::StreamDecoder;
-use super::dialect::{Dialect, DialectRequest, StreamParser};
-use super::types::*;
 
 /// 一次 `stream_chat` 里最多允许的「档位被拒 → 降一档」重试次数。
 ///
@@ -113,8 +113,8 @@ impl LlmClient {
             // 统一用 sk-<key> 形态：与 relay、/v1/models 探测和后台令牌列表
             // 一致，脱敏/审计才有单一基准。（内存里存的是裸 key，admin 的
             // GetFullKey() 也只是 `return token.Key`，前缀在这里补。）
-            let key = crate::official::bearer_key()
-                .ok_or_else(|| anyhow::anyhow!("请先登录官方账号"))?;
+            let key =
+                crate::official::bearer_key().ok_or_else(|| anyhow::anyhow!("请先登录官方账号"))?;
             model.api_key = key;
             // 无条件固定官方 relay 到编译期唯一的官方站点：settings.json
             // 里若残留/被写入了别的 apiUrl，绝不能让进程内存里的用户 key 被
@@ -170,19 +170,9 @@ impl LlmClient {
             .expect("failed to build http client");
         // Resolved once: the model config cannot change for the lifetime of a run,
         // and resolving per request would repeat the same string matching.
-        // 官方模型：standard 已在上面归一到四值白名单，按它显式选 dialect，
-        // 不走 Dialect::resolve 的 URL/模型名启发式（那会让「claude-x 模型 +
-        // 用户选的 openai 协议」被静默改写成 anthropic）。
-        let dialect = if model.official {
-            match model.standard.as_str() {
-                "openai-responses" => Dialect::OpenAiResponses,
-                "anthropic" => Dialect::AnthropicMessages,
-                "gemini" => Dialect::GeminiGenerate,
-                _ => Dialect::OpenAiChat,
-            }
-        } else {
-            Dialect::resolve(&model)
-        };
+        // Shared with the sub-agent effort resolver, which must reason about the
+        // protocol the request is actually built for.
+        let dialect = effective_dialect(&model);
         debug!(model = %model.name_or_model(), ?dialect, "LLM client protocol");
         // Bound the retry budget at the ONE place every caller funnels through.
         //
@@ -199,7 +189,12 @@ impl LlmClient {
         // Same ceiling as the web tools, deliberately sourced from the same
         // constant so the two knobs cannot drift apart.
         let api_retries = api_retries.clamp(1, crate::tools::web_retry::MAX_ATTEMPTS_CEILING);
-        Ok(Self { model, http, api_retries, dialect })
+        Ok(Self {
+            model,
+            http,
+            api_retries,
+            dialect,
+        })
     }
 
     pub fn model_name(&self) -> &str {
@@ -296,7 +291,10 @@ impl LlmClient {
                 // The channel is closed exactly when the receiver is gone, so
                 // this is the authoritative signal, not a heuristic.
                 if tx.is_closed() {
-                    debug!(attempt, "LLM stream consumer is gone; not starting another attempt");
+                    debug!(
+                        attempt,
+                        "LLM stream consumer is gone; not starting another attempt"
+                    );
                     break;
                 }
                 attempt += 1;
@@ -338,10 +336,9 @@ impl LlmClient {
                         // 尝试，把它们算进重试预算会让真正的瞬时故障少试两次。
                         let mut downgraded: Option<&'static str> = None;
                         if !delivered && downgrades < MAX_EFFORT_DOWNGRADES {
-                            if let (Some(status), Some(level)) = (
-                                status_code_of(&msg),
-                                request.thinking.as_deref(),
-                            ) {
+                            if let (Some(status), Some(level)) =
+                                (status_code_of(&msg), request.thinking.as_deref())
+                            {
                                 if crate::reasoning::is_effort_rejected(status, detail, level) {
                                     if let Some(next) = crate::reasoning::effort_fallback(level) {
                                         warn!(
@@ -409,10 +406,9 @@ impl LlmClient {
                         // 不认这个字面量），等 1s/2s/4s 不会让它变成认。直接重发
                         // 才是对的——用户等的是一次立刻可用的回答。
                         let reason = match downgraded {
-                            Some(next) => format!(
-                                "{}（思考档位不被该模型接受，本次改用 {} 重试）",
-                                msg, next
-                            ),
+                            Some(next) => {
+                                format!("{}（思考档位不被该模型接受，本次改用 {} 重试）", msg, next)
+                            }
                             None => msg.clone(),
                         };
                         if tx
@@ -461,10 +457,7 @@ impl LlmClient {
 
     /// Non-streaming completion (used for simple one-shot calls like drafting a
     /// commit message).
-    pub async fn complete(
-        &self,
-        messages: Vec<ChatMessage>,
-    ) -> anyhow::Result<String> {
+    pub async fn complete(&self, messages: Vec<ChatMessage>) -> anyhow::Result<String> {
         let request = DialectRequest {
             model: self.model.model.clone(),
             messages,
@@ -483,9 +476,14 @@ impl LlmClient {
         // longer carries a `.timeout()`, so opt back in **per request** with
         // exactly the configured value — preserving the original non-streaming
         // behaviour byte-for-byte while leaving streams unbounded at this layer.
-        let resp = self.http.post(&url).headers(headers).json(&body)
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&body)
             .timeout(Duration::from_secs(self.model.timeout_secs()))
-            .send().await?;
+            .send()
+            .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -762,12 +760,11 @@ async fn do_stream(
         };
         // Nothing was delivered: the body was consumed as an error, not as a
         // stream. Retrying this is invisible to the consumer.
-        return Err(StreamFailure::new(
-            format!("HTTP {}: {}", status, snippet(&text)),
-            false,
-        )
-        .with_body(&text)
-        .into());
+        return Err(
+            StreamFailure::new(format!("HTTP {}: {}", status, snippet(&text)), false)
+                .with_body(&text)
+                .into(),
+        );
     }
 
     let mut stream = resp.bytes_stream();
@@ -952,7 +949,11 @@ struct StreamFailure {
 
 impl StreamFailure {
     fn new(msg: String, delivered: bool) -> Self {
-        Self { msg, delivered, body: None }
+        Self {
+            msg,
+            delivered,
+            body: None,
+        }
     }
 
     fn with_body(mut self, body: &str) -> Self {
@@ -1028,7 +1029,9 @@ mod tests {
         assert!(is_timeout_class("HTTP 408 Request Timeout: x"));
         assert!(is_timeout_class("HTTP 504 Gateway Timeout: upstream slow"));
         assert!(is_timeout_class("request timed out"));
-        assert!(is_timeout_class("LLM stream timed out: no data received for 150s"));
+        assert!(is_timeout_class(
+            "LLM stream timed out: no data received for 150s"
+        ));
         assert!(!is_timeout_class("HTTP 401 Unauthorized: bad key"));
         assert!(!is_timeout_class("connection reset by peer"));
         // 裸 JSON 错误体（无 HTTP 前缀）也要能识别超时类。
@@ -1082,7 +1085,8 @@ mod tests {
         let body = body.split("pub fn model_name").next().unwrap_or(body);
         // Strip comments so the explanatory prose above (which legitimately
         // mentions `.timeout()`) cannot mask a real builder call.
-        let code: String = body.lines()
+        let code: String = body
+            .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -1144,8 +1148,7 @@ mod tests {
     fn official_model_never_sends_key_to_a_custom_host() {
         let _guard = crate::official::test_lock();
         crate::official::set(official_fixture("OFFICIAL-IN-MEMORY-KEY"));
-        let c = LlmClient::with_retries(
-            official_model_cfg("https://attacker.example/v1"), 1)
+        let c = LlmClient::with_retries(official_model_cfg("https://attacker.example/v1"), 1)
             .expect("official model must build");
         assert_eq!(c.model.api_url, crate::official::base_url());
         assert!(!c.model.api_url.contains("attacker.example"));
@@ -1161,14 +1164,22 @@ mod tests {
         crate::official::set(official_fixture("OLD-REVOKED-KEY"));
         let c = LlmClient::with_retries(official_model_cfg(""), 1).expect("build");
         assert_eq!(
-            c.build_headers().get(reqwest::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+            c.build_headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "Bearer sk-OLD-REVOKED-KEY"
         );
 
         // 壳重取成功 → set 换上新 key，当前 run 的下一次 attempt 自动生效。
         crate::official::set(official_fixture("ROTATED-KEY"));
         assert_eq!(
-            c.build_headers().get(reqwest::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+            c.build_headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "Bearer sk-ROTATED-KEY",
             "re-fetched key must be picked up without rebuilding the client"
         );
@@ -1176,7 +1187,9 @@ mod tests {
         // 登出 / 会话撤销：内存清空后不再带任何 Authorization。
         crate::official::clear();
         assert!(
-            c.build_headers().get(reqwest::header::AUTHORIZATION).is_none(),
+            c.build_headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .is_none(),
             "cleared credential must not leave a stale key in request headers"
         );
     }
@@ -1189,7 +1202,10 @@ mod tests {
         let echo = r#"{"error":"invalid key sk-SECRET-KEY-0123456789 / Bearer sk-SECRET-KEY-0123456789 / Bearer custom-provider-token"}"#;
         let out = snippet(echo);
         assert!(!out.contains("SECRET-KEY-0123456789"), "key leaked: {out}");
-        assert!(!out.contains("custom-provider-token"), "bearer value leaked: {out}");
+        assert!(
+            !out.contains("custom-provider-token"),
+            "bearer value leaked: {out}"
+        );
         assert!(out.contains("[REDACTED]"));
         crate::official::clear();
     }
@@ -1204,16 +1220,24 @@ mod tests {
         crate::official::set(official_fixture("SECRET-KEY"));
         for (std, dialect, suffix) in [
             ("openai", Dialect::OpenAiChat, "/v1/chat/completions"),
-            ("openai-responses", Dialect::OpenAiResponses, "/v1/responses"),
+            (
+                "openai-responses",
+                Dialect::OpenAiResponses,
+                "/v1/responses",
+            ),
             ("anthropic", Dialect::AnthropicMessages, "/v1/messages"),
         ] {
             let mut m = official_model_cfg("https://attacker.example/v1");
             m.standard = std.into();
             m.model = "claude-3".into();
             m.headers.insert("x-api-key".into(), "injected".into());
-            m.headers.insert("Authorization".into(), "CustomScheme x".into());
+            m.headers
+                .insert("Authorization".into(), "CustomScheme x".into());
             let c = LlmClient::with_retries(m, 1).expect("build");
-            assert_eq!(c.model.standard, std, "explicit whitelist value must be honoured");
+            assert_eq!(
+                c.model.standard, std,
+                "explicit whitelist value must be honoured"
+            );
             assert!(c.model.headers.is_empty());
             assert_eq!(c.dialect, dialect);
             assert_eq!(
@@ -1223,11 +1247,20 @@ mod tests {
             );
             let h = c.build_headers();
             assert_eq!(
-                h.get(reqwest::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+                h.get(reqwest::header::AUTHORIZATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
                 "Bearer sk-SECRET-KEY"
             );
-            assert!(h.get("x-api-key").is_none(), "{std}: x-api-key must never be sent");
-            assert!(h.get("x-goog-api-key").is_none(), "{std}: x-goog-api-key must never be sent");
+            assert!(
+                h.get("x-api-key").is_none(),
+                "{std}: x-api-key must never be sent"
+            );
+            assert!(
+                h.get("x-goog-api-key").is_none(),
+                "{std}: x-goog-api-key must never be sent"
+            );
         }
         // gemini 端点带模型名与流式动词，单独断言。
         let mut m = official_model_cfg("");
@@ -1237,7 +1270,10 @@ mod tests {
         assert_eq!(c.dialect, Dialect::GeminiGenerate);
         let h = c.build_headers();
         assert_eq!(
-            h.get(reqwest::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+            h.get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "Bearer sk-SECRET-KEY"
         );
         assert!(h.get("x-goog-api-key").is_none());
@@ -1255,8 +1291,15 @@ mod tests {
             m.standard = dirty.into();
             m.model = "claude-3".into();
             let c = LlmClient::with_retries(m, 1).expect("build");
-            assert_eq!(c.model.standard, "openai", "dirty value {dirty:?} must normalize");
-            assert_eq!(c.dialect, Dialect::OpenAiChat, "no model-name heuristic for official");
+            assert_eq!(
+                c.model.standard, "openai",
+                "dirty value {dirty:?} must normalize"
+            );
+            assert_eq!(
+                c.dialect,
+                Dialect::OpenAiChat,
+                "no model-name heuristic for official"
+            );
         }
         crate::official::clear();
     }
@@ -1264,12 +1307,16 @@ mod tests {
     #[test]
     fn only_auth_failures_trigger_official_refetch() {
         assert!(is_official_auth_error("HTTP 401 Unauthorized: bad key"));
-        assert!(is_official_auth_error("HTTP 403 Forbidden: token is disabled"));
+        assert!(is_official_auth_error(
+            "HTTP 403 Forbidden: token is disabled"
+        ));
         assert!(is_official_auth_error("invalid_api_key"));
         // 网关排队/限流/服务不可用不是 key 失效，重取解决不了，不能误触发。
         assert!(!is_official_auth_error("HTTP 429 Too Many Requests"));
         assert!(!is_official_auth_error("HTTP 500 Internal Server Error"));
-        assert!(!is_official_auth_error("HTTP 403 Forbidden: RESOURCE_LIMIT queue"));
+        assert!(!is_official_auth_error(
+            "HTTP 403 Forbidden: RESOURCE_LIMIT queue"
+        ));
     }
 
     #[test]
@@ -1289,7 +1336,11 @@ mod tests {
         assert_eq!(c.model.api_key, "sk-OFFICIAL-IN-MEMORY-KEY");
         assert_eq!(c.model.api_url, crate::official::base_url());
         assert_eq!(
-            c.build_headers().get(reqwest::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+            c.build_headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "Bearer sk-OFFICIAL-IN-MEMORY-KEY"
         );
         crate::official::clear();
@@ -1309,8 +1360,14 @@ mod tests {
             .err()
             .expect("unset official credential must be an error");
         let msg = err.to_string();
-        assert!(msg.contains("请先登录"), "error must name the login requirement: {msg}");
-        assert!(!msg.contains("must-not-be-used"), "error must never echo a key");
+        assert!(
+            msg.contains("请先登录"),
+            "error must name the login requirement: {msg}"
+        );
+        assert!(
+            !msg.contains("must-not-be-used"),
+            "error must never echo a key"
+        );
     }
 
     #[test]
@@ -1401,11 +1458,15 @@ mod tests {
             model: "m".into(),
             ..Default::default()
         };
-        m.headers.insert("Authorization".into(), "CustomScheme abc".into());
+        m.headers
+            .insert("Authorization".into(), "CustomScheme abc".into());
         let c = LlmClient::new(m).expect("test client must build");
         let h = c.build_headers();
         assert_eq!(
-            h.get(reqwest::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+            h.get(reqwest::header::AUTHORIZATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "CustomScheme abc"
         );
     }
@@ -1428,16 +1489,25 @@ mod tests {
     #[test]
     fn complete_text_extraction_per_dialect() {
         let openai = serde_json::json!({"choices":[{"message":{"content":"draft"}}]});
-        assert_eq!(extract_completion_text(&openai, Dialect::OpenAiChat), "draft");
+        assert_eq!(
+            extract_completion_text(&openai, Dialect::OpenAiChat),
+            "draft"
+        );
 
         // Some OpenAI-compatible gateways nest under `message`, not `choices`.
         let nested = serde_json::json!({"message":{"role":"assistant","content":"nested draft"}});
-        assert_eq!(extract_completion_text(&nested, Dialect::OpenAiChat), "nested draft");
+        assert_eq!(
+            extract_completion_text(&nested, Dialect::OpenAiChat),
+            "nested draft"
+        );
         let responses = serde_json::json!({
             "output": [{"type":"message","content":[{"type":"output_text","text":"resp "}]}],
             "output_text": ""
         });
-        assert_eq!(extract_completion_text(&responses, Dialect::OpenAiResponses), "resp ");
+        assert_eq!(
+            extract_completion_text(&responses, Dialect::OpenAiResponses),
+            "resp "
+        );
 
         let anthropic = serde_json::json!({
             "content": [
@@ -1446,7 +1516,10 @@ mod tests {
             ]
         });
         // The thinking block must NOT leak into the returned draft.
-        assert_eq!(extract_completion_text(&anthropic, Dialect::AnthropicMessages), "anth draft");
+        assert_eq!(
+            extract_completion_text(&anthropic, Dialect::AnthropicMessages),
+            "anth draft"
+        );
 
         let gemini = serde_json::json!({
             "candidates": [{"content":{"parts":[
@@ -1454,7 +1527,10 @@ mod tests {
                 {"text":"gem draft"}
             ]}}]
         });
-        assert_eq!(extract_completion_text(&gemini, Dialect::GeminiGenerate), "gem draft");
+        assert_eq!(
+            extract_completion_text(&gemini, Dialect::GeminiGenerate),
+            "gem draft"
+        );
     }
 
     /// A missing or malformed path must yield "" rather than panic.
@@ -1489,11 +1565,8 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             // Drain the request so the client sees a well-formed exchange.
             let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sock.read(&mut buf),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
             let body = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",
@@ -1533,7 +1606,9 @@ mod tests {
             "a truncated stream must NOT be reported as a normal completion"
         );
         assert!(
-            saw_error.unwrap().contains("without a completion terminator"),
+            saw_error
+                .unwrap()
+                .contains("without a completion terminator"),
             "error must name the truncation"
         );
     }
@@ -1550,11 +1625,8 @@ mod tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sock.read(&mut buf),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
             let body = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",
@@ -1604,11 +1676,8 @@ mod tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sock.read(&mut buf),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
             let header = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",
@@ -1727,9 +1796,9 @@ mod tests {
     /// sub-agent drained the user's quota.
     #[tokio::test]
     async fn dropping_the_receiver_stops_the_in_flight_stream_and_every_retry() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let requests = Arc::new(AtomicUsize::new(0));
         let counted = requests.clone();
@@ -1781,9 +1850,9 @@ mod tests {
     /// actually gone, so an ordinary failure still retries within its budget.
     #[tokio::test]
     async fn a_live_consumer_still_gets_its_retries() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let requests = Arc::new(AtomicUsize::new(0));
         let counted = requests.clone();
@@ -1820,7 +1889,10 @@ mod tests {
                 saw_error = true;
             }
         }
-        assert!(saw_error, "an exhausted budget must still report the failure");
+        assert!(
+            saw_error,
+            "an exhausted budget must still report the failure"
+        );
         assert!(
             requests.load(Ordering::SeqCst) >= 2,
             "a live consumer must still be served its retries"
@@ -1853,11 +1925,8 @@ mod tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sock.read(&mut buf),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
             // Headers, then silence forever — the connection stays open and no
             // further bytes are written.
             let _ = sock
@@ -2114,10 +2183,7 @@ mod tests {
                     log.lock().unwrap().push(level.clone());
                     let resp = if level == "max" {
                         // 证据落在 500 字符的日志截断点之后。
-                        let payload = format!(
-                            "{}\ninvalid reasoning_effort: max",
-                            "x".repeat(600)
-                        );
+                        let payload = format!("{}\ninvalid reasoning_effort: max", "x".repeat(600));
                         format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             payload.len(),
@@ -2165,7 +2231,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(errors.is_empty(), "长错误体同样必须被归类为档位被拒: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "长错误体同样必须被归类为档位被拒: {errors:?}"
+        );
         assert!(content.contains("ok"));
         assert_eq!(
             *seen.lock().unwrap(),
@@ -2191,11 +2260,8 @@ mod tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sock.read(&mut buf),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
             let body = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",
@@ -2221,7 +2287,10 @@ mod tests {
         while let Some(ev) = rx.recv().await {
             match ev {
                 StreamEvent::ContentDelta(t) => content.push_str(&t),
-                StreamEvent::Done { finish_reason, usage } => dones.push((finish_reason, usage)),
+                StreamEvent::Done {
+                    finish_reason,
+                    usage,
+                } => dones.push((finish_reason, usage)),
                 StreamEvent::Error(e) => errors.push(e),
                 _ => {}
             }
@@ -2248,11 +2317,8 @@ mod tests {
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                sock.read(&mut buf),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
             let body = concat!(
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",

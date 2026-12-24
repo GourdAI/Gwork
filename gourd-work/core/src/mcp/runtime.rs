@@ -221,7 +221,11 @@ const PYPI_MIRROR: &str = "https://pypi.tuna.tsinghua.edu.cn/simple";
 /// 给**应用自管**的 uv/uvx spawn 注入国内镜像默认值（用户显式配置优先）。
 /// 判据：解析后的可执行文件必须位于 `~/.gwork/runtimes/uv/` 之下——用户
 /// 自装的 uv 保持其行为不变，绝不越权改写。
-pub fn apply_managed_env(cmd: &mut tokio::process::Command, resolved_program: &str, raw_command: &str) {
+pub fn apply_managed_env(
+    cmd: &mut tokio::process::Command,
+    resolved_program: &str,
+    raw_command: &str,
+) {
     let base = command_basename(raw_command).unwrap_or_default();
     if base != "uv" && base != "uvx" {
         return;
@@ -230,7 +234,8 @@ pub fn apply_managed_env(cmd: &mut tokio::process::Command, resolved_program: &s
     if !Path::new(resolved_program).starts_with(&managed) {
         return;
     }
-    if std::env::var_os("UV_DEFAULT_INDEX").is_none() && std::env::var_os("UV_INDEX_URL").is_none() {
+    if std::env::var_os("UV_DEFAULT_INDEX").is_none() && std::env::var_os("UV_INDEX_URL").is_none()
+    {
         cmd.env("UV_DEFAULT_INDEX", PYPI_MIRROR);
     }
     // uv 托管 Python 的下载同样走 GitHub releases（部分网络不可达）；
@@ -299,14 +304,29 @@ pub fn recipe_for(id: RuntimeId) -> Result<Recipe, String> {
         RuntimeId::Uv => {
             let target = uv_target()?;
             let file = format!("uv-{}.zip", target);
-            let base = format!("https://releases.astral.sh/github/uv/releases/download/{}", UV_VERSION);
-            let gh = format!("https://github.com/astral-sh/uv/releases/download/{}", UV_VERSION);
+            let base = format!(
+                "https://releases.astral.sh/github/uv/releases/download/{}",
+                UV_VERSION
+            );
+            let gh = format!(
+                "https://github.com/astral-sh/uv/releases/download/{}",
+                UV_VERSION
+            );
             Ok(Recipe {
                 urls: vec![format!("{}/{}", base, file), format!("{}/{}", gh, file)],
                 wanted: vec![
-                    Wanted { entry: "uv.exe".into(), dest: "uv.exe".into() },
-                    Wanted { entry: "uvx.exe".into(), dest: "uvx.exe".into() },
-                    Wanted { entry: "uvw.exe".into(), dest: "uvw.exe".into() },
+                    Wanted {
+                        entry: "uv.exe".into(),
+                        dest: "uv.exe".into(),
+                    },
+                    Wanted {
+                        entry: "uvx.exe".into(),
+                        dest: "uvx.exe".into(),
+                    },
+                    Wanted {
+                        entry: "uvw.exe".into(),
+                        dest: "uvw.exe".into(),
+                    },
                 ],
                 shasums: None,
                 max_archive: 64 * 1024 * 1024,
@@ -317,28 +337,58 @@ pub fn recipe_for(id: RuntimeId) -> Result<Recipe, String> {
             let dir = format!("node-{}-{}-{}", NODE_VERSION, os, arch);
             let file = format!("{}.{}", dir, ext);
             // npmmirror 首选（国内直连），nodejs.org 官方回退。
-            let mirror = format!("https://registry.npmmirror.com/-/binary/node/{}/{}", NODE_VERSION, file);
+            let mirror = format!(
+                "https://registry.npmmirror.com/-/binary/node/{}/{}",
+                NODE_VERSION, file
+            );
             let official = format!("https://nodejs.org/dist/{}/{}", NODE_VERSION, file);
             let mut wanted = Vec::new();
             if ext == "zip" {
                 // Windows 发行 zip：node.exe 在根，npx/npm 是 .cmd shim +
                 // node_modules 下的完整 npm 包。npx.cmd 调用相对路径的
                 // node_modules\npm\bin\npx-cli.js，缺一个都跑不起来。
-                wanted.push(Wanted { entry: format!("{}/node.exe", dir), dest: "node.exe".into() });
-                wanted.push(Wanted { entry: format!("{}/npx.cmd", dir), dest: "npx.cmd".into() });
-                wanted.push(Wanted { entry: format!("{}/npx", dir), dest: "npx".into() });
-                wanted.push(Wanted { entry: format!("{}/npm.cmd", dir), dest: "npm.cmd".into() });
-                wanted.push(Wanted { entry: format!("{}/npm", dir), dest: "npm".into() });
+                wanted.push(Wanted {
+                    entry: format!("{}/node.exe", dir),
+                    dest: "node.exe".into(),
+                });
+                wanted.push(Wanted {
+                    entry: format!("{}/npx.cmd", dir),
+                    dest: "npx.cmd".into(),
+                });
+                wanted.push(Wanted {
+                    entry: format!("{}/npx", dir),
+                    dest: "npx".into(),
+                });
+                wanted.push(Wanted {
+                    entry: format!("{}/npm.cmd", dir),
+                    dest: "npm.cmd".into(),
+                });
+                wanted.push(Wanted {
+                    entry: format!("{}/npm", dir),
+                    dest: "npm".into(),
+                });
                 // node_modules/npm/** 由前缀规则收集（见 extract_wanted）。
             } else {
-                wanted.push(Wanted { entry: format!("{}/bin/node", dir), dest: "bin/node".into() });
-                wanted.push(Wanted { entry: format!("{}/bin/npx", dir), dest: "bin/npx".into() });
-                wanted.push(Wanted { entry: format!("{}/bin/npm", dir), dest: "bin/npm".into() });
+                wanted.push(Wanted {
+                    entry: format!("{}/bin/node", dir),
+                    dest: "bin/node".into(),
+                });
+                wanted.push(Wanted {
+                    entry: format!("{}/bin/npx", dir),
+                    dest: "bin/npx".into(),
+                });
+                wanted.push(Wanted {
+                    entry: format!("{}/bin/npm", dir),
+                    dest: "bin/npm".into(),
+                });
             }
             Ok(Recipe {
                 urls: vec![mirror, official],
                 wanted,
-                shasums: Some(format!("https://nodejs.org/dist/{}/SHASUMS256.txt", NODE_VERSION)),
+                shasums: Some(format!(
+                    "https://nodejs.org/dist/{}/SHASUMS256.txt",
+                    NODE_VERSION
+                )),
                 max_archive: 128 * 1024 * 1024,
             })
         }
@@ -347,17 +397,29 @@ pub fn recipe_for(id: RuntimeId) -> Result<Recipe, String> {
 
 fn uv_target() -> Result<&'static str, String> {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    { Ok("x86_64-pc-windows-msvc") }
+    {
+        Ok("x86_64-pc-windows-msvc")
+    }
     #[cfg(all(windows, target_arch = "aarch64"))]
-    { Ok("aarch64-pc-windows-msvc") }
+    {
+        Ok("aarch64-pc-windows-msvc")
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    { Ok("aarch64-apple-darwin") }
+    {
+        Ok("aarch64-apple-darwin")
+    }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    { Ok("x86_64-apple-darwin") }
+    {
+        Ok("x86_64-apple-darwin")
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    { Ok("x86_64-unknown-linux-gnu") }
+    {
+        Ok("x86_64-unknown-linux-gnu")
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { Ok("aarch64-unknown-linux-gnu") }
+    {
+        Ok("aarch64-unknown-linux-gnu")
+    }
     #[cfg(not(any(
         all(windows, target_arch = "x86_64"),
         all(windows, target_arch = "aarch64"),
@@ -366,20 +428,32 @@ fn uv_target() -> Result<&'static str, String> {
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
     )))]
-    { Err("当前平台暂不支持自动安装 uv，请参考官方文档手动安装".to_string()) }
+    {
+        Err("当前平台暂不支持自动安装 uv，请参考官方文档手动安装".to_string())
+    }
 }
 
 fn node_platform() -> Result<(&'static str, &'static str, &'static str), String> {
     #[cfg(all(windows, target_arch = "x86_64"))]
-    { Ok(("win", "x64", "zip")) }
+    {
+        Ok(("win", "x64", "zip"))
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    { Ok(("darwin", "arm64", "tar.gz")) }
+    {
+        Ok(("darwin", "arm64", "tar.gz"))
+    }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    { Ok(("darwin", "x64", "tar.gz")) }
+    {
+        Ok(("darwin", "x64", "tar.gz"))
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    { Ok(("linux", "x64", "tar.gz")) }
+    {
+        Ok(("linux", "x64", "tar.gz"))
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { Ok(("linux", "arm64", "tar.gz")) }
+    {
+        Ok(("linux", "arm64", "tar.gz"))
+    }
     #[cfg(not(any(
         all(windows, target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64"),
@@ -387,7 +461,9 @@ fn node_platform() -> Result<(&'static str, &'static str, &'static str), String>
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
     )))]
-    { Err("当前平台暂不支持自动安装 Node.js，请参考官网手动安装".to_string()) }
+    {
+        Err("当前平台暂不支持自动安装 Node.js，请参考官网手动安装".to_string())
+    }
 }
 
 // ─── 安装引擎（跨请求状态机，模式对齐 mcp::auth::AuthManager） ─────────────────
@@ -419,7 +495,9 @@ pub struct RuntimeInstaller {
 
 impl RuntimeInstaller {
     pub fn new() -> Self {
-        Self { sessions: Mutex::new(HashMap::new()) }
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
     }
 
     /// 检测入口（GET runtime/check?command=）。`resolved` 表示 PATH/自管目录
@@ -453,11 +531,18 @@ impl RuntimeInstaller {
             Some(s) => s.status.clone(),
             None => InstallStatus {
                 runtime: key,
-                phase: if managed_ready(id) { "done".into() } else { "idle".into() },
+                phase: if managed_ready(id) {
+                    "done".into()
+                } else {
+                    "idle".into()
+                },
                 received: 0,
                 total: 0,
                 error: String::new(),
-                dir: runtimes_dir().join(id.as_str()).to_string_lossy().into_owned(),
+                dir: runtimes_dir()
+                    .join(id.as_str())
+                    .to_string_lossy()
+                    .into_owned(),
             },
         }
     }
@@ -484,9 +569,18 @@ impl RuntimeInstaller {
                     received: 0,
                     total: 0,
                     error: String::new(),
-                    dir: runtimes_dir().join(id.as_str()).to_string_lossy().into_owned(),
+                    dir: runtimes_dir()
+                        .join(id.as_str())
+                        .to_string_lossy()
+                        .into_owned(),
                 };
-                map.insert(key, Session { status: st.clone(), finished: true });
+                map.insert(
+                    key,
+                    Session {
+                        status: st.clone(),
+                        finished: true,
+                    },
+                );
                 return Ok(st);
             }
             if let Some(s) = map.get(&key) {
@@ -494,17 +588,23 @@ impl RuntimeInstaller {
                     return Ok(s.status.clone());
                 }
             }
-            map.insert(key.clone(), Session {
-                status: InstallStatus {
-                    runtime: key.clone(),
-                    phase: "downloading".into(),
-                    received: 0,
-                    total: 0,
-                    error: String::new(),
-                    dir: runtimes_dir().join(id.as_str()).to_string_lossy().into_owned(),
+            map.insert(
+                key.clone(),
+                Session {
+                    status: InstallStatus {
+                        runtime: key.clone(),
+                        phase: "downloading".into(),
+                        received: 0,
+                        total: 0,
+                        error: String::new(),
+                        dir: runtimes_dir()
+                            .join(id.as_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                    },
+                    finished: false,
                 },
-                finished: false,
-            });
+            );
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -545,7 +645,11 @@ impl Default for RuntimeInstaller {
 
 /// 下载 + 校验 + 提取 + 落位。任何一步失败都清理 staging，不留半成品；
 /// 旧版本目录整体替换（安装即升级/修复）。
-async fn run_install(id: RuntimeId, recipe: &Recipe, mgr: &Arc<RuntimeInstaller>) -> Result<(), String> {
+async fn run_install(
+    id: RuntimeId,
+    recipe: &Recipe,
+    mgr: &Arc<RuntimeInstaller>,
+) -> Result<(), String> {
     let key = id.as_str();
     let (bytes, url) = download_first(&recipe.urls, recipe.max_archive, |received, total| {
         // 进度回调是同步闭包，不能 await 锁；用 try_lock 尽力更新（丢一两帧无妨）。
@@ -576,17 +680,24 @@ async fn run_install(id: RuntimeId, recipe: &Recipe, mgr: &Arc<RuntimeInstaller>
                         use sha2::Digest;
                         let actual = hex::encode(sha2::Sha256::digest(&bytes));
                         if actual != hash {
-                            return Err(format!("安装包校验失败（SHA-256 不匹配），已拒绝安装: {}", file_name));
+                            return Err(format!(
+                                "安装包校验失败（SHA-256 不匹配），已拒绝安装: {}",
+                                file_name
+                            ));
                         }
                     }
-                    None => tracing::warn!(file = file_name, "SHASUMS256.txt 未包含该文件，跳过哈希校验"),
+                    None => tracing::warn!(
+                        file = file_name,
+                        "SHASUMS256.txt 未包含该文件，跳过哈希校验"
+                    ),
                 }
             }
             Err(e) => tracing::warn!(error = %e, "SHASUMS256.txt 拉取失败，跳过哈希校验"),
         }
     }
 
-    mgr.set_progress(key, "extracting", bytes.len() as u64, bytes.len() as u64).await;
+    mgr.set_progress(key, "extracting", bytes.len() as u64, bytes.len() as u64)
+        .await;
     let root = runtimes_dir();
     let staging = root.join(format!(".staging-{}-{}", key, uuid::Uuid::new_v4()));
     let dest = root.join(key);
@@ -683,7 +794,10 @@ async fn download_first(
             }
         }
     }
-    Err(format!("运行环境下载失败（所有源均不可用）：{}", errors.join("；")))
+    Err(format!(
+        "运行环境下载失败（所有源均不可用）：{}",
+        errors.join("；")
+    ))
 }
 
 async fn download_one(
@@ -729,7 +843,12 @@ async fn fetch_text(url: &str) -> Result<String, String> {
 /// 从 zip 提取指定文件 + Node 的 node_modules/npm/** 前缀树。
 /// 复用 skills 市场的加固 zip 解析（EOCD/中央目录/zip-slip/CRC/体积上限），
 /// 但**只落需要的条目**——Node zip 全量 ~110MB，我们只要 node.exe + npm 树。
-fn extract_wanted_zip(zip: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId) -> Result<(), String> {
+fn extract_wanted_zip(
+    zip: &[u8],
+    dest: &Path,
+    wanted: &[Wanted],
+    id: RuntimeId,
+) -> Result<(), String> {
     let records = crate::skills::market::zip_records(zip)?;
     std::fs::create_dir_all(dest).map_err(|e| format!("创建安装目录失败: {}", e))?;
     let npm_prefix = match id {
@@ -776,13 +895,21 @@ fn extract_wanted_zip(zip: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId)
     }
     if !got_marker {
         let _ = std::fs::remove_dir_all(dest);
-        return Err(format!("安装包中未找到 {}（上游包结构变化？）", id.marker()));
+        return Err(format!(
+            "安装包中未找到 {}（上游包结构变化？）",
+            id.marker()
+        ));
     }
     Ok(())
 }
 
 /// tar.gz 版（macOS/Linux Node 发行包）。同样只提取 wanted + npm 树。
-fn extract_wanted_targz(gz: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId) -> Result<(), String> {
+fn extract_wanted_targz(
+    gz: &[u8],
+    dest: &Path,
+    wanted: &[Wanted],
+    id: RuntimeId,
+) -> Result<(), String> {
     use std::io::Read;
     let mut tar_bytes = Vec::new();
     flate2::read::GzDecoder::new(gz)
@@ -801,7 +928,9 @@ fn extract_wanted_targz(gz: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId
         if header.iter().all(|&b| b == 0) {
             break;
         }
-        let name = String::from_utf8_lossy(&header[..100]).trim_end_matches('\0').to_string();
+        let name = String::from_utf8_lossy(&header[..100])
+            .trim_end_matches('\0')
+            .to_string();
         let size_str = String::from_utf8_lossy(&header[124..136]);
         let size = usize::from_str_radix(size_str.trim().trim_end_matches('\0'), 8).unwrap_or(0);
         let typeflag = header[156];
@@ -832,7 +961,8 @@ fn extract_wanted_targz(gz: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId
                 let out = dest.join(&rel);
                 if out.starts_with(dest) {
                     if let Some(parent) = out.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("创建目录失败: {}", e))?;
                     }
                     std::fs::write(&out, &tar_bytes[data_start..data_end])
                         .map_err(|e| format!("写入失败 ({}): {}", rel, e))?;
@@ -844,7 +974,9 @@ fn extract_wanted_targz(gz: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId
         } else if typeflag == b'2' {
             // symlink：Node tar 里 bin/npx → ../lib/node_modules/npm/bin/npx-cli.js。
             // 落成小 shell 包装（exec node 真实 cli），避免依赖文件系统符号链接权限。
-            let linkname = String::from_utf8_lossy(&header[157..257]).trim_end_matches('\0').to_string();
+            let linkname = String::from_utf8_lossy(&header[157..257])
+                .trim_end_matches('\0')
+                .to_string();
             if let Some(w) = wanted.iter().find(|w| w.entry == name) {
                 let cli = linkname.rsplit('/').next().unwrap_or("").to_string();
                 let out = dest.join(&w.dest);
@@ -855,7 +987,8 @@ fn extract_wanted_targz(gz: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId
                     "#!/bin/sh\nexec \"$(dirname \"$0\")/node\" \"$(dirname \"$0\")/../lib/node_modules/npm/bin/{}\" \"$@\"\n",
                     cli
                 );
-                std::fs::write(&out, script).map_err(|e| format!("写入失败 ({}): {}", w.dest, e))?;
+                std::fs::write(&out, script)
+                    .map_err(|e| format!("写入失败 ({}): {}", w.dest, e))?;
                 if w.dest == format!("bin/{}", id.marker()) {
                     got_marker = true;
                 }
@@ -866,7 +999,10 @@ fn extract_wanted_targz(gz: &[u8], dest: &Path, wanted: &[Wanted], id: RuntimeId
     }
     if !got_marker {
         let _ = std::fs::remove_dir_all(dest);
-        return Err(format!("安装包中未找到 {}（上游包结构变化？）", id.marker()));
+        return Err(format!(
+            "安装包中未找到 {}（上游包结构变化？）",
+            id.marker()
+        ));
     }
     Ok(())
 }
@@ -879,9 +1015,18 @@ mod tests {
     fn command_basename_normalizes_paths_quotes_and_extensions() {
         assert_eq!(command_basename("uvx").as_deref(), Some("uvx"));
         assert_eq!(command_basename("  npx.cmd ").as_deref(), Some("npx"));
-        assert_eq!(command_basename("C:\\tools\\uvx.exe").as_deref(), Some("uvx"));
-        assert_eq!(command_basename("\"C:\\Program Files\\nodejs\\npx.cmd\"").as_deref(), Some("npx"));
-        assert_eq!(command_basename("/usr/local/bin/node").as_deref(), Some("node"));
+        assert_eq!(
+            command_basename("C:\\tools\\uvx.exe").as_deref(),
+            Some("uvx")
+        );
+        assert_eq!(
+            command_basename("\"C:\\Program Files\\nodejs\\npx.cmd\"").as_deref(),
+            Some("npx")
+        );
+        assert_eq!(
+            command_basename("/usr/local/bin/node").as_deref(),
+            Some("node")
+        );
         assert_eq!(command_basename(""), None);
         assert_eq!(command_basename("   "), None);
     }
@@ -917,20 +1062,41 @@ mod tests {
     fn recipes_pin_versions_and_prefer_reachable_sources() {
         // uv：astral CDN 首选（github 本体部分网络不可达，只作回退）。
         let uv = recipe_for(RuntimeId::Uv).expect("本平台应支持 uv 代装");
-        assert!(uv.urls[0].starts_with("https://releases.astral.sh/"), "{:?}", uv.urls);
-        assert!(uv.urls.iter().all(|u| u.contains(UV_VERSION)), "{:?}", uv.urls);
-        assert!(uv.wanted.iter().any(|w| w.dest == "uvx.exe" || w.dest == "uvx"));
+        assert!(
+            uv.urls[0].starts_with("https://releases.astral.sh/"),
+            "{:?}",
+            uv.urls
+        );
+        assert!(
+            uv.urls.iter().all(|u| u.contains(UV_VERSION)),
+            "{:?}",
+            uv.urls
+        );
+        assert!(uv
+            .wanted
+            .iter()
+            .any(|w| w.dest == "uvx.exe" || w.dest == "uvx"));
         // Node：npmmirror 首选、nodejs.org 回退，版本固定可复现。
         let node = recipe_for(RuntimeId::Node).expect("本平台应支持 Node 代装");
         assert!(node.urls[0].contains("npmmirror.com"), "{:?}", node.urls);
         assert!(node.urls[1].contains("nodejs.org"), "{:?}", node.urls);
-        assert!(node.urls.iter().all(|u| u.contains(NODE_VERSION)), "{:?}", node.urls);
+        assert!(
+            node.urls.iter().all(|u| u.contains(NODE_VERSION)),
+            "{:?}",
+            node.urls
+        );
         assert!(node.shasums.as_deref().unwrap().contains("SHASUMS256.txt"));
     }
 
     #[test]
     fn runtime_id_parse_round_trips() {
-        for (raw, expect) in [("uv", "uv"), ("uvx", "uv"), ("npx", "node"), ("npm", "node"), ("node", "node")] {
+        for (raw, expect) in [
+            ("uv", "uv"),
+            ("uvx", "uv"),
+            ("npx", "node"),
+            ("npm", "node"),
+            ("node", "node"),
+        ] {
             assert_eq!(RuntimeId::parse(raw).unwrap().as_str(), expect);
         }
         assert!(RuntimeId::parse("python").is_none());
@@ -971,9 +1137,14 @@ mod tests {
         let mut cmd3 = tokio::process::Command::new("uvx");
         let managed_uvx = runtimes_dir().join("uv").join("uvx.exe");
         apply_managed_env(&mut cmd3, &managed_uvx.to_string_lossy(), "uvx");
-        let keys: Vec<String> = cmd3.as_std().get_envs()
-            .map(|(k, _)| k.to_string_lossy().into_owned()).collect();
-        if std::env::var_os("UV_DEFAULT_INDEX").is_none() && std::env::var_os("UV_INDEX_URL").is_none() {
+        let keys: Vec<String> = cmd3
+            .as_std()
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        if std::env::var_os("UV_DEFAULT_INDEX").is_none()
+            && std::env::var_os("UV_INDEX_URL").is_none()
+        {
             assert!(keys.iter().any(|k| k == "UV_DEFAULT_INDEX"), "{:?}", keys);
         }
     }

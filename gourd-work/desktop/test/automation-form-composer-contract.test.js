@@ -11,7 +11,7 @@ const js = read(path.join(desktop, 'ui/js/app-automation.js'));
 const css = read(path.join(desktop, 'ui/css/automation.css'));
 const chat = read(path.join(desktop, 'ui/chat.html'));
 const appCss = read(path.join(desktop, 'ui/css/app.css'));
-const loopApi = read(path.join(desktop, '..', 'core/src/server/loop_api.rs'));
+const scheduledApi = read(path.join(desktop, '..', 'core/src/server/scheduled_api.rs'));
 /* 【2026-12-17 用户拍板「整个对话框抽成公共的，三处共用一个组件」】
    骨架已从三份收敛成一份（app-composer-dom.js）。断言随之改为读**公共组件的真实产出**，
    而不是断言「骨架字符串写在哪个文件里」—— 后者只钉住文件位置，前者才钉住行为：
@@ -26,10 +26,13 @@ test('定时任务表单不渲染高级设置或轮次上限，并从更新请�
     assert.doesNotMatch(js, /maxIterations/);
     assert.doesNotMatch(css, /auto-advanced-toggle|高级设置/);
 
-    const updateForm = loopApi.slice(loopApi.indexOf('pub struct LoopUpdateForm'), loopApi.indexOf('/// POST /web/chat/loop/update'));
+    const updateForm = scheduledApi.slice(scheduledApi.indexOf('pub struct ScheduledUpdateForm'), scheduledApi.indexOf('/// POST /web/chat/scheduled/update'));
     assert.match(updateForm, /pub max_iterations: Option<u32>/,
         '后端轮次限制仍是 optional patch 字段');
-    assert.match(loopApi, /if let Some\(v\) = form\.max_iterations \{ patch\.insert\("maxIterations"/,
+    /* rustfmt 会把这条语句按宽度拆成三行（`if let Some(v) = form.max_iterations {` /
+       `patch.insert(...)` / `}`），锁单行形状会假红。判据改用跨行匹配，语义不变：
+       缺少 maxIterations 字段时**不**进 patch（保留旧值），而不是清零。 */
+    assert.match(scheduledApi, /if let Some\(v\) = form\.max_iterations \{\s*patch\.insert\("maxIterations"/,
         '确认缺少字段会保留旧值，而非清零');
 });
 
@@ -53,9 +56,9 @@ test('自动化指令区采用欢迎态 composer 视觉但保留本页事件和�
     /* 任务页不发消息：公共骨架按 showSend=false 不得产出语音 / 发送按钮 */
     assert.doesNotMatch(autoHtml, /welcomeSendBtn|welcome-send-btn|class="send-btn/,
         '任务页不接入聊天发送按钮');
-    /* 【2026-12-17 反转】连接器 / 电脑控制原先因「Loop API 无法持久化」被排除；
-       内核已补齐（LoopAddForm / LoopUpdateForm 收 mcpServers + computerUse，
-       loop_task 落盘并在 runner 里门控），本页必须提供入口，且与聊天页同一套公共层。 */
+    /* 【2026-12-17 反转】连接器 / 电脑控制原先因「Scheduled API 无法持久化」被排除；
+       内核已补齐（ScheduledAddForm / ScheduledUpdateForm 收 mcpServers + computerUse，
+       scheduled_task 落盘并在 runner 里门控），本页必须提供入口，且与聊天页同一套公共层。 */
     for (const id of ['autoConnectorBtn', 'autoComputerSelector', 'autoSkillPanel', 'autoConnectorPanel']) {
         assert.ok(autoHtml.includes('id="' + id + '"'), '缺少任务表单功能 #' + id);
     }
@@ -80,8 +83,8 @@ test('自动化指令区采用欢迎态 composer 视觉但保留本页事件和�
     assert.match(js, /formState\.mcpServers = Array\.isArray\(x\.mcpServers\) \? x\.mcpServers\.slice\(\) : \[\];/,
         '编辑历史任务时 null 必须归一成空选集（与内核 fail-closed 同口径）');
     assert.match(js, /computerUse: formState\.computerUse === true \? 'true' : 'false'/);
-    assert.match(loopApi, /#\[serde\(rename = "mcpServers", default\)\]/, '内核必须真的收 mcpServers');
-    assert.match(loopApi, /#\[serde\(rename = "computerUse", default\)\]/, '内核必须真的收 computerUse');
+    assert.match(scheduledApi, /#\[serde\(rename = "mcpServers", default\)\]/, '内核必须真的收 mcpServers');
+    assert.match(scheduledApi, /#\[serde\(rename = "computerUse", default\)\]/, '内核必须真的收 computerUse');
     /* 任务页容器类不得是会触发首页全局事件的 input-box / welcome-input-box（会被
        app-streaming.js 抢焦点）。判据读公共骨架的**真实产出**。 */
     assert.doesNotMatch(autoHtml, /class="(?:input-box|welcome-input-box)/,

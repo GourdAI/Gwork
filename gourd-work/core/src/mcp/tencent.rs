@@ -38,9 +38,20 @@ pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 pub const UPSTREAM_PAGE_SIZE: i64 = 30;
 
 /// 通用到没有辨识度的服务名（广场确实存在这类 mcpName），落盘名兜底时跳过。
-const GENERIC_NAMES: &[&str] = &["mcp", "mcps", "sdk", "server", "servers", "mcp-server", "mcp server", "server-mcp"];
+const GENERIC_NAMES: &[&str] = &[
+    "mcp",
+    "mcps",
+    "sdk",
+    "server",
+    "servers",
+    "mcp-server",
+    "mcp server",
+    "server-mcp",
+];
 /// 命令行兜底解析认可的可执行前缀。
-const SHELL_COMMANDS: &[&str] = &["npx", "uvx", "docker", "python", "python3", "node", "java", "uv"];
+const SHELL_COMMANDS: &[&str] = &[
+    "npx", "uvx", "docker", "python", "python3", "node", "java", "uv",
+];
 
 /// 分类快照（2026-11-17，按源站 weight 倒序）。名称是源站中文原文，
 /// 与 SolonCode 同口径原样展示不翻译（name 与 nameZh 同值）。
@@ -126,7 +137,11 @@ pub fn to_item(node: &Value) -> Option<Value> {
     };
     let mcp_name = str_of(node, "mcpName");
     let title = str_of(node, "title");
-    let display = if !title.is_empty() { title } else { mcp_name.clone() };
+    let display = if !title.is_empty() {
+        title
+    } else {
+        mcp_name.clone()
+    };
     Some(json!({
         "id": format!("tencent:{}", raw_id),
         "name": if display.is_empty() { raw_id.clone() } else { display.clone() },
@@ -172,8 +187,16 @@ impl<H: TencentHttp> TencentMcpMarket<H> {
             return Err(format!("腾讯云 MCP 广场返回 HTTP {}", status));
         }
         // 参数错误信封 {"msg":"参数错误","code":400}：HTTP 200 但业务失败。
-        if body.get("code").and_then(Value::as_i64).map(|c| c != 0 && c != 200).unwrap_or(false) {
-            let msg = body.get("msg").and_then(Value::as_str).unwrap_or("腾讯云 MCP 广场返回失败");
+        if body
+            .get("code")
+            .and_then(Value::as_i64)
+            .map(|c| c != 0 && c != 200)
+            .unwrap_or(false)
+        {
+            let msg = body
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("腾讯云 MCP 广场返回失败");
             return Err(msg.to_string());
         }
         Ok(body)
@@ -190,21 +213,29 @@ impl<H: TencentHttp> TencentMcpMarket<H> {
         let offset = (page - 1) * size;
         let first_up = offset / UPSTREAM_PAGE_SIZE + 1;
         let skip = (offset % UPSTREAM_PAGE_SIZE) as usize;
-        let need = (skip + size as usize + UPSTREAM_PAGE_SIZE as usize - 1) / UPSTREAM_PAGE_SIZE as usize;
+        let need =
+            (skip + size as usize + UPSTREAM_PAGE_SIZE as usize - 1) / UPSTREAM_PAGE_SIZE as usize;
 
         let mut collected: Vec<Value> = Vec::new();
         let mut total: i64 = -1;
         for i in 0..need as i64 {
             let up_page = first_up + i;
             let body = search_body(q, up_page);
-            let (status, raw) = self.http.post_json(&format!("{}/list-by-search", BASE_URL), &body).await?;
+            let (status, raw) = self
+                .http
+                .post_json(&format!("{}/list-by-search", BASE_URL), &body)
+                .await?;
             let data = Self::unpack(status, raw)?;
             if let Some(t) = data.get("total").and_then(Value::as_i64) {
                 if t > 0 {
                     total = t;
                 }
             }
-            let list = data.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
+            let list = data
+                .get("list")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             let full = list.len() as i64 == UPSTREAM_PAGE_SIZE;
             for node in &list {
                 if let Some(item) = to_item(node) {
@@ -215,7 +246,11 @@ impl<H: TencentHttp> TencentMcpMarket<H> {
                 break; // 上游已到最后一页
             }
         }
-        let items: Vec<Value> = collected.into_iter().skip(skip).take(size as usize).collect();
+        let items: Vec<Value> = collected
+            .into_iter()
+            .skip(skip)
+            .take(size as usize)
+            .collect();
         if total < 0 {
             // 无 total：用「offset+本页条数（满页再+1 暗示还有）」近似，前端
             // hasMore 判据 items.length >= page*pageSize 仍然成立。
@@ -255,7 +290,11 @@ impl<H: TencentHttp> TencentMcpMarket<H> {
         // pickReadme 按界面语言选取（与魔搭 locales 同机制，前端零分叉）。
         let readme = str_of(&node, "readme");
         let raw_readme = str_of(&node, "rawReadme");
-        item["readme"] = json!(if !readme.is_empty() { readme.clone() } else { raw_readme.clone() });
+        item["readme"] = json!(if !readme.is_empty() {
+            readme.clone()
+        } else {
+            raw_readme.clone()
+        });
         item["locales"] = json!({"zh": {"readme": readme}, "en": {"readme": raw_readme}});
         item["homepage"] = json!(str_of(&node, "srcUrl"));
         item["detail_page"] = json!(format!("{}{}", DETAIL_PAGE_URL, raw_id));
@@ -285,10 +324,17 @@ impl<H: TencentHttp> TencentMcpMarket<H> {
 /// 落盘服务名：readme 片段 key 优先（通常是包名）→ mcpName → 标题；
 /// 通用词（mcp/server/sdk…）跳过，最后兜底 `tencent-<id>`。合法化 [a-z0-9_-]≤48。
 fn server_key(s: &Startup, item: &Value) -> String {
-    let raw_id = item["id"].as_str().unwrap_or("").trim_start_matches("tencent:").to_string();
+    let raw_id = item["id"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches("tencent:")
+        .to_string();
     for cand in [
         s.key.clone(),
-        item.get("publisher").and_then(Value::as_str).unwrap_or("").to_string(),
+        item.get("publisher")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         item["name"].as_str().unwrap_or("").to_string(),
     ] {
         let c = cand.trim();
@@ -384,7 +430,11 @@ fn build_config(node: &Value, s: &Startup, item: &Value) -> (Value, Value, &'sta
 
     // http 型
     let kind = crate::mcp::standardize(&s.kind).unwrap_or_default();
-    let kind = if crate::mcp::is_http_type(&kind) { kind } else { crate::mcp::TYPE_STREAMABLE.to_string() };
+    let kind = if crate::mcp::is_http_type(&kind) {
+        kind
+    } else {
+        crate::mcp::TYPE_STREAMABLE.to_string()
+    };
     let mut headers = s.env.clone();
     let header_params: Vec<&Value> = params
         .iter()
@@ -408,12 +458,22 @@ fn build_config(node: &Value, s: &Startup, item: &Value) -> (Value, Value, &'sta
         let mut auth = serde_json::Map::new();
         auth.insert("authType".into(), json!("token"));
         auth.insert("tokenHeader".into(), json!(name.clone()));
-        auth.insert("tokenPrefix".into(), json!(if prefix.is_empty() { "none".to_string() } else { prefix.trim().to_string() }));
+        auth.insert(
+            "tokenPrefix".into(),
+            json!(if prefix.is_empty() {
+                "none".to_string()
+            } else {
+                prefix.trim().to_string()
+            }),
+        );
         if !hint.is_empty() {
             auth.insert("tokenLabel".into(), json!(hint.clone()));
         }
         let home = item.get("homepage").and_then(Value::as_str).unwrap_or("");
-        let detail_page = item.get("detail_page").and_then(Value::as_str).unwrap_or("");
+        let detail_page = item
+            .get("detail_page")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let help = if !home.is_empty() { home } else { detail_page };
         if !help.is_empty() {
             auth.insert("tokenHelpUrl".into(), json!(help));
@@ -493,7 +553,9 @@ pub fn split_code_blocks(text: &str) -> Vec<String> {
             let head = body[..line_end].trim();
             let is_lang = head.is_empty()
                 || (head.len() <= 16
-                    && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '+' || c == '-'));
+                    && head
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '+' || c == '-'));
             if is_lang {
                 body = body[line_end + 1..].to_string();
             }
@@ -514,7 +576,11 @@ pub fn strip_json_comments(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        let next = if i + 1 < chars.len() { chars[i + 1] } else { '\0' };
+        let next = if i + 1 < chars.len() {
+            chars[i + 1]
+        } else {
+            '\0'
+        };
         if in_line {
             if c == '\n' {
                 in_line = false;
@@ -699,13 +765,19 @@ mod tests {
     }
     impl MockHttp {
         fn new(responses: Vec<(u16, Value)>) -> Self {
-            Self { responses: Mutex::new(responses), calls: Mutex::new(Vec::new()) }
+            Self {
+                responses: Mutex::new(responses),
+                calls: Mutex::new(Vec::new()),
+            }
         }
     }
     #[async_trait::async_trait]
     impl TencentHttp for MockHttp {
         async fn post_json(&self, url: &str, body: &Value) -> Result<(u16, Value), String> {
-            self.calls.lock().unwrap().push((url.to_string(), body.clone()));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((url.to_string(), body.clone()));
             let mut r = self.responses.lock().unwrap();
             if r.is_empty() {
                 return Err("mock exhausted".into());
@@ -715,7 +787,13 @@ mod tests {
     }
 
     fn q(search: &str, page: i64, size: i64, cat: &str) -> ServerQuery {
-        ServerQuery { search: search.into(), page, page_size: size, category: cat.into(), hosted: false }
+        ServerQuery {
+            search: search.into(),
+            page,
+            page_size: size,
+            category: cat.into(),
+            hosted: false,
+        }
     }
 
     #[test]
@@ -742,8 +820,12 @@ mod tests {
     #[tokio::test]
     async fn servers_spans_upstream_pages_by_offset() {
         // 对外 pageSize=20，page=2 → offset 20：上游第 1 页(30条)取后 10 + 第 2 页前 10。
-        let page1: Vec<Value> = (1..=30).map(|i| json!({"mcpId": i, "title": format!("s{}", i)})).collect();
-        let page2: Vec<Value> = (31..=60).map(|i| json!({"mcpId": i, "title": format!("s{}", i)})).collect();
+        let page1: Vec<Value> = (1..=30)
+            .map(|i| json!({"mcpId": i, "title": format!("s{}", i)}))
+            .collect();
+        let page2: Vec<Value> = (31..=60)
+            .map(|i| json!({"mcpId": i, "title": format!("s{}", i)}))
+            .collect();
         let mock = MockHttp::new(vec![
             (200, json!({"list": page1, "total": 1060})),
             (200, json!({"list": page2, "total": 1060})),
@@ -798,8 +880,10 @@ mod tests {
     #[test]
     fn parse_startup_returns_none_when_nothing_parseable() {
         assert!(parse_startup("just text, no code").is_none());
-        assert!(parse_startup("```bash\npip install xhs-mcp-server\n```").is_none(),
-            "pip 不在认可前缀里，不得猜配置");
+        assert!(
+            parse_startup("```bash\npip install xhs-mcp-server\n```").is_none(),
+            "pip 不在认可前缀里，不得猜配置"
+        );
     }
 
     #[tokio::test]
@@ -849,7 +933,10 @@ mod tests {
         assert_eq!(cfg["env"]["REGION"], json!("cn"));
         assert_eq!(d["env_schema"]["required"], json!(["API_KEY"]));
         assert!(d["env_schema"]["properties"]["API_KEY"].is_object());
-        assert_eq!(d["env_schema"]["properties"]["REGION"]["default"], json!("cn"));
+        assert_eq!(
+            d["env_schema"]["properties"]["REGION"]["default"],
+            json!("cn")
+        );
     }
 
     #[tokio::test]
@@ -858,7 +945,11 @@ mod tests {
         let mock = MockHttp::new(vec![(200, node)]);
         let m = TencentMcpMarket::new(mock);
         let d = m.detail("9").await.unwrap();
-        assert_eq!(d["server_config"], json!([]), "解析不出配置绝不猜，install 侧明确报错");
+        assert_eq!(
+            d["server_config"],
+            json!([]),
+            "解析不出配置绝不猜，install 侧明确报错"
+        );
     }
 
     #[tokio::test]
@@ -889,11 +980,17 @@ mod tests {
 
     #[test]
     fn server_key_skips_generic_names() {
-        let s = Startup { key: "mcp".into(), ..Default::default() };
+        let s = Startup {
+            key: "mcp".into(),
+            ..Default::default()
+        };
         // 中文名合法化后为空 → 兜底 tencent-<id>，绝不落一个空名。
         let item = json!({"id": "tencent:42", "name": "地图服务", "publisher": ""});
         assert_eq!(server_key(&s, &item), "tencent-42");
-        let s2 = Startup { key: "amap-maps".into(), ..Default::default() };
+        let s2 = Startup {
+            key: "amap-maps".into(),
+            ..Default::default()
+        };
         assert_eq!(server_key(&s2, &item), "amap-maps");
     }
 }

@@ -123,7 +123,9 @@ where
         // JSON wins whenever it is declared *or* whenever the payload looks
         // like JSON. The second half matters: a hand-written `fetch` may forget
         // the Content-Type header entirely.
-        if content_type.contains("application/json") || head.starts_with('{') || head.starts_with('[')
+        if content_type.contains("application/json")
+            || head.starts_with('{')
+            || head.starts_with('[')
         {
             return decode_json(&bytes).map(FlexBody);
         }
@@ -283,7 +285,10 @@ mod tests {
     #[test]
     fn urlencoded_absent_bool_stays_none() {
         let t: Toggle = decode_urlencoded("name=x").unwrap();
-        assert_eq!(t.enabled, None, "absent must stay None so the handler can flip");
+        assert_eq!(
+            t.enabled, None,
+            "absent must stay None so the handler can flip"
+        );
     }
 
     /// The regression that killed the coerce-based design: a `String` field
@@ -327,16 +332,34 @@ mod tests {
 
     #[test]
     fn absent_or_empty_list_is_empty_not_an_error() {
-        assert!(decode_urlencoded::<Commit>("message=m").unwrap().files.is_empty());
-        assert!(decode_urlencoded::<Commit>("message=m&files=").unwrap().files.is_empty());
-        assert!(decode_json::<Commit>(br#"{"files":null}"#).unwrap().files.is_empty());
-        assert!(decode_json::<Commit>(br#"{"files":[]}"#).unwrap().files.is_empty());
+        assert!(decode_urlencoded::<Commit>("message=m")
+            .unwrap()
+            .files
+            .is_empty());
+        assert!(decode_urlencoded::<Commit>("message=m&files=")
+            .unwrap()
+            .files
+            .is_empty());
+        assert!(decode_json::<Commit>(br#"{"files":null}"#)
+            .unwrap()
+            .files
+            .is_empty());
+        assert!(decode_json::<Commit>(br#"{"files":[]}"#)
+            .unwrap()
+            .files
+            .is_empty());
     }
 
     #[test]
     fn json_transport_parses_with_real_types() {
         let t: Toggle = decode_json(br#"{"name":"x","enabled":true}"#).unwrap();
-        assert_eq!(t, Toggle { name: "x".into(), enabled: Some(true) });
+        assert_eq!(
+            t,
+            Toggle {
+                name: "x".into(),
+                enabled: Some(true)
+            }
+        );
     }
 
     #[test]
@@ -352,7 +375,13 @@ mod tests {
             ("enabled".to_string(), "true".to_string()),
         ];
         let t: Toggle = decode_pairs(&pairs).unwrap();
-        assert_eq!(t, Toggle { name: "x".into(), enabled: Some(true) });
+        assert_eq!(
+            t,
+            Toggle {
+                name: "x".into(),
+                enabled: Some(true)
+            }
+        );
     }
 
     #[test]
@@ -374,7 +403,8 @@ mod tests {
     #[test]
     fn all_three_transports_agree() {
         let from_form: Commit = decode_urlencoded("message=fix&root=D%3A%5Cw&files=a,b").unwrap();
-        let from_json: Commit = decode_json(br#"{"message":"fix","root":"D:\\w","files":["a","b"]}"#).unwrap();
+        let from_json: Commit =
+            decode_json(br#"{"message":"fix","root":"D:\\w","files":["a","b"]}"#).unwrap();
         let from_mp: Commit = decode_pairs(&[
             ("message".into(), "fix".into()),
             ("root".into(), "D:\\w".into()),

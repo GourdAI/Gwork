@@ -15,7 +15,7 @@
  *     点卡片也不动作（别拿空 id 去开会话）。
  *  ④ 单一入口：按钮与卡片点击都走 openTaskSession()，整个文件只有一处 openSessionById。
  *  ⑤ 前端 api() 不再留 history / run 两个死分支（GET 分流只剩 list / get）；
- *     内核的两个端点**不动**——聊天页右抽屉（app-loop-runs-monitor.js）与移动端还在用。
+ *     内核的两个端点**不动**——聊天页右抽屉（app-scheduled-runs-monitor.js）与移动端还在用。
  *  ⑥ i18n：只有旧面板用过的 automation.runs.* 死键已从 12 份语言包删除；
  *     聊天页右抽屉仍在用的键必须还在，按钮文案 settings.loop.view_session 12 份齐全。
  */
@@ -32,7 +32,7 @@ const read = p => fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '');
 const html = read(path.join(UI, 'automation.html'));
 const js = read(path.join(UI, 'js', 'app-automation.js'));
 const css = read(path.join(UI, 'css', 'automation.css'));
-const monitor = read(path.join(UI, 'js', 'app-loop-runs-monitor.js'));
+const monitor = read(path.join(UI, 'js', 'app-scheduled-runs-monitor.js'));
 const serverMod = read(path.join(CORE, 'server', 'mod.rs'));
 
 const LOCALES_DIR = path.join(UI, 'locales');
@@ -79,7 +79,7 @@ test('② 单栏布局还原：.automation-view 主轴回到 column，右栏删�
 });
 
 test('③ 点任务卡 = 进该任务的执行对话（data-sid → openSessionById）', () => {
-    // 卡片带执行会话 id：data-sid 取自 loop/list 的 runtimeSessionId（内核首次执行时生成）
+    // 卡片带执行会话 id：data-sid 取自 scheduled/list 的 runtimeSessionId（内核首次执行时生成）
     assert.match(js, /var sessId = x\.runtimeSessionId \|\| '';/, '卡片必须读 runtimeSessionId');
     assert.match(js, /data-sid="' \+ escapeHtml\(sessId\)/, 'data-sid 必须落到卡片上并转义');
 
@@ -96,13 +96,21 @@ test('③ 点任务卡 = 进该任务的执行对话（data-sid → openSessionB
     assert.match(js, /t\('settings\.loop\.view_session'\)/, '按钮文案走 settings.loop.view_session');
     assert.match(js, /action === 'session'/, '事件分发必须处理 session 动作');
 
-    // 唯一入口：读 data-sid → 守卫 → window.openSessionById(sessId, 名称, 根)
+    // 唯一入口：读 data-sid → 守卫 → window.openSessionById(sessId, 名称, 根, 标记)
     const fn = js.match(/function openTaskSession\(\$card\) \{([\s\S]*?)\n    \}/);
     assert.ok(fn, '必须有 openTaskSession 这个唯一入口');
     assert.match(fn[1], /var sessId = \$card\.attr\('data-sid'\) \|\| '';/, '从卡片上取 data-sid');
     assert.match(fn[1], /if \(!sessId[\s\S]*\) return;/, '空会话 id 不得去开会话');
-    assert.match(fn[1], /window\.openSessionById\(sessId, \$card\.find\('\.auto-task-name'\)\.text\(\), \$card\.attr\('data-root'\) \|\| ''\)/,
+    assert.match(fn[1], /window\.openSessionById\(sessId, \$card\.find\('\.auto-task-name'\)\.text\(\), \$card\.attr\('data-root'\) \|\| ''/,
         '跳转口径：会话 id + 任务名 + 归属工作空间');
+    /* 【2026-12-24 用户报障 · P0】第四个参数必须声明「这是定时任务自己的执行会话」，
+       主区据此只加载最近一次执行（原来是把该任务所有轮次全铺在主区）。
+       标记名必须是 scheduledRuntime 而不是 loop：`loop` 还覆盖「被任务绑定的普通对话」
+       （内核 session_item 的两个信号），用它会把普通对话也截成只剩最后一轮。 */
+    assert.match(fn[1], /\{ scheduledRuntime: true \}\)/,
+        '必须带 scheduledRuntime 标记（定时执行会话主区只看最近一次）');
+    assert.doesNotMatch(fn[1], /\{ loop: true \}/,
+        '不得用 loop 当标记（它对被绑定的普通对话也为真）');
 
     // 全文件只有一处 openSessionById（别留第二条跳会话的野路子）
     assert.equal(js.split('window.openSessionById(').length - 1, 1,
@@ -125,14 +133,14 @@ test('④ 从未执行过的任务没有会话可进：不渲染按钮、点卡�
 test('⑤ 前端不再留 history / run 死分支，内核端点仍为聊天页右抽屉保留', () => {
     assert.match(js, /var isGet = \(action === 'list' \|\| action === 'get'\);/, 'api() 的 GET 分流只剩 list / get');
     for (const dead of ["action === 'history'", "action === 'run'", "api('history'", "api('run'",
-        'loop/history', 'loop/run']) {
+        'scheduled/history', 'scheduled/run']) {
         assert.equal(js.includes(dead), false, 'app-automation.js 不应再出现 ' + dead);
     }
     // 内核：history / run 两个端点必须还在（桌面聊天页右抽屉 + 移动端在用）
-    assert.match(serverMod, /\/web\/chat\/loop\/history/, '内核 /loop/history 路由不得删');
-    assert.match(serverMod, /\/web\/chat\/loop\/run/, '内核 /loop/run 路由不得删');
-    assert.match(monitor, /\/web\/chat\/loop\/history/, '聊天页右抽屉仍在读 history');
-    assert.match(monitor, /\/web\/chat\/loop\/run/, '聊天页右抽屉仍在读 run');
+    assert.match(serverMod, /\/web\/chat\/scheduled\/history/, '内核 /scheduled/history 路由不得删');
+    assert.match(serverMod, /\/web\/chat\/scheduled\/run/, '内核 /scheduled/run 路由不得删');
+    assert.match(monitor, /\/web\/chat\/scheduled\/history/, '聊天页右抽屉仍在读 history');
+    assert.match(monitor, /\/web\/chat\/scheduled\/run/, '聊天页右抽屉仍在读 run');
 });
 
 test('⑥ i18n：旧面板专用死键已删干净，仍在用的键与按钮文案 12 份语言包齐全', () => {

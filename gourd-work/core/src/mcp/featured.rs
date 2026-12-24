@@ -417,7 +417,6 @@ pub static FEATURED: &[FeaturedConnector] = &[
     },
 ];
 
-
 fn match_category(c: &FeaturedConnector, category: &str) -> bool {
     category.trim().is_empty() || c.category == category
 }
@@ -431,7 +430,6 @@ fn match_search(c: &FeaturedConnector, q: &str) -> bool {
         .iter()
         .any(|s| s.to_lowercase().contains(&q))
 }
-
 
 // ─── 厂商官方 CLI 形态连接器 ───────────────────────────────────────────────
 
@@ -532,7 +530,11 @@ pub fn node_modules_dir(id: &str) -> PathBuf {
 
 /// 可执行文件绝对路径（按平台取对应声明）。
 pub fn entry_path(c: &CliConnector) -> PathBuf {
-    let rel = if cfg!(windows) { c.entry_windows } else { c.entry_unix };
+    let rel = if cfg!(windows) {
+        c.entry_windows
+    } else {
+        c.entry_unix
+    };
     node_modules_dir(c.id).join(rel)
 }
 
@@ -607,7 +609,8 @@ pub static CLI_CONNECTORS: &[CliConnector] = &[
         name_zh: "企业微信",
         name_en: "WeCom",
         desc_zh: "连接企业微信，让智能体读写日程、文档、消息与待办等业务数据。",
-        desc_en: "Connect WeCom so the agent can work with calendars, documents, messages and todos.",
+        desc_en:
+            "Connect WeCom so the agent can work with calendars, documents, messages and todos.",
         logo_url: "img/connectors/wecom.png",
         docs_url: "https://developer.work.weixin.qq.com/document/path/91039",
         category: "office",
@@ -638,7 +641,8 @@ pub static CLI_CONNECTORS: &[CliConnector] = &[
         name_zh: "钉钉",
         name_en: "DingTalk",
         desc_zh: "连接钉钉，让智能体处理待办、日程、文档与审批等业务数据。",
-        desc_en: "Connect DingTalk so the agent can work with todos, calendars, documents and approvals.",
+        desc_en:
+            "Connect DingTalk so the agent can work with todos, calendars, documents and approvals.",
         logo_url: "img/connectors/dingtalk.png",
         docs_url: "https://open.dingtalk.com/document/orgapp/overview",
         category: "office",
@@ -665,9 +669,11 @@ pub static CLI_CONNECTORS: &[CliConnector] = &[
         name_zh: "飞书",
         name_en: "Feishu",
         desc_zh: "连接飞书，让智能体处理消息、日历、文档与多维表格等业务数据。",
-        desc_en: "Connect Feishu so the agent can work with messages, calendars, documents and bitables.",
+        desc_en:
+            "Connect Feishu so the agent can work with messages, calendars, documents and bitables.",
         logo_url: "img/connectors/feishu.svg",
-        docs_url: "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/mcp_integration/introduction",
+        docs_url:
+            "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/mcp_integration/introduction",
         category: "office",
         npm_pkg: "@larksuite/cli",
         npm_version: "1.0.100",
@@ -761,8 +767,6 @@ pub fn find(id: &str) -> Option<&'static CliConnector> {
     CLI_CONNECTORS.iter().find(|c| c.id == bare)
 }
 
-
-
 // ─── 授权 URL 白名单（安全红线 #1） ────────────────────────────────────────────
 
 /// 授权 URL 是否允许交给浏览器/二维码弹窗。
@@ -775,7 +779,9 @@ pub fn find(id: &str) -> Option<&'static CliConnector> {
 /// 违反任何一条都拒绝：厂商 CLI 的 stdout 是**不可信输入**，绝不能把它打印的
 /// 任意 URL 直接 `open_external`。
 pub fn is_allowed_auth_url(c: &CliConnector, candidate: &str) -> bool {
-    let Ok(url) = url::Url::parse(candidate.trim()) else { return false };
+    let Ok(url) = url::Url::parse(candidate.trim()) else {
+        return false;
+    };
     if url.scheme() != "https" {
         return false;
     }
@@ -802,7 +808,9 @@ pub fn extract_auth_url(c: &CliConnector, output: &str) -> Option<String> {
     let clean = strip_ansi(output);
     for raw in clean.split_whitespace() {
         // 候选必须以 https:// 开头；尾部常见标点（引号/括号/逗号）不属于 URL。
-        let Some(start) = raw.find("https://") else { continue };
+        let Some(start) = raw.find("https://") else {
+            continue;
+        };
         let candidate = raw[start..].trim_end_matches(['"', '\'', '<', '>', ')', ',', ';', '.']);
         if is_allowed_auth_url(c, candidate) {
             return Some(candidate.to_string());
@@ -872,7 +880,11 @@ pub fn frame_policy_allows_embedding(
         for directive in csp.split(';') {
             let d = directive.trim();
             let mut parts = d.split_whitespace();
-            if parts.next().map(|n| n.eq_ignore_ascii_case("frame-ancestors")) != Some(true) {
+            if parts
+                .next()
+                .map(|n| n.eq_ignore_ascii_case("frame-ancestors"))
+                != Some(true)
+            {
                 continue;
             }
             let sources: Vec<String> = parts.map(|s| s.to_ascii_lowercase()).collect();
@@ -996,7 +1008,10 @@ async fn probe_embeddable(url: &str) -> bool {
     {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("[cli-connector] 探测 client 构建失败（按不可内嵌处理）: {}", e);
+            tracing::warn!(
+                "[cli-connector] 探测 client 构建失败（按不可内嵌处理）: {}",
+                e
+            );
             return false;
         }
     };
@@ -1086,7 +1101,9 @@ fn initial_steps() -> Vec<CliStep> {
 /// * `detail` 非空 = 覆盖，且同样受 [`CLI_LOG_LINE_MAX_CHARS`] 截断（steps 与 log
 ///   同为「给人看的短文本」，超长一律截断而不是让 JSON 膨胀）。
 fn advance_step(steps: &mut [CliStep], id: &str, state: &str, detail: &str) -> bool {
-    let Some(step) = steps.iter_mut().find(|s| s.id == id) else { return false };
+    let Some(step) = steps.iter_mut().find(|s| s.id == id) else {
+        return false;
+    };
     step.state = state.to_string();
     if !detail.is_empty() {
         step.detail = truncate(detail.trim(), CLI_LOG_LINE_MAX_CHARS);
@@ -1370,7 +1387,9 @@ impl CliConnectorManager {
         // 用户取消企微会让正在进行的钉钉流整段卡住。
         let (pid, handle, token) = {
             let mut map = self.sessions.lock().await;
-            let Some(s) = map.remove(&key) else { return false };
+            let Some(s) = map.remove(&key) else {
+                return false;
+            };
             tracing::warn!("[cli-connector] {} 收到取消请求，杀进程树", c.id);
             s.cancel.cancel();
             // ⚠ 必须**先取走并清空** PID 槽再杀：留着旧值，后续 cancel/disconnect
@@ -1384,7 +1403,9 @@ impl CliConnectorManager {
         };
         let _ = token;
         // 杀树是同步的（taskkill/kill + wait），放到 blocking 池，绝不占 worker。
-        tokio::task::spawn_blocking(move || kill_process_tree(pid)).await.ok();
+        tokio::task::spawn_blocking(move || kill_process_tree(pid))
+            .await
+            .ok();
         if let Some(h) = handle {
             h.abort();
         }
@@ -1397,9 +1418,7 @@ impl CliConnectorManager {
         let (pid, token) = {
             let mut map = self.sessions.lock().await;
             if let Some(s) = map.get(c.id) {
-                if s.status.phase != "idle"
-                    && s.status.phase != "done"
-                    && s.status.phase != "error"
+                if s.status.phase != "idle" && s.status.phase != "done" && s.status.phase != "error"
                 {
                     return Err("授权进行中，请先取消".into());
                 }
@@ -1420,7 +1439,9 @@ impl CliConnectorManager {
             t.cancel();
         }
         // 杀树是同步的（taskkill/kill + wait），放 blocking 池，绝不占 tokio worker。
-        tokio::task::spawn_blocking(move || kill_process_tree(pid)).await.ok();
+        tokio::task::spawn_blocking(move || kill_process_tree(pid))
+            .await
+            .ok();
 
         let _ = std::fs::remove_file(state_path(c.id));
         // 删除失败必须让用户知道：否则 UI 显示「已断开」而凭据仍在磁盘上。
@@ -1451,16 +1472,18 @@ impl CliConnectorManager {
         {
             let map = self.sessions.lock().await;
             if let Some(s) = map.get(c.id) {
-                if s.status.phase != "idle"
-                    && s.status.phase != "done"
-                    && s.status.phase != "error"
+                if s.status.phase != "idle" && s.status.phase != "done" && s.status.phase != "error"
                 {
                     return Err("授权进行中，请先取消".into());
                 }
             }
         }
         if !is_authorized(c) {
-            return Err(format!("{} 尚未完成授权，无法{}", c.name_zh, if enabled { "启用" } else { "停用" }));
+            return Err(format!(
+                "{} 尚未完成授权，无法{}",
+                c.name_zh,
+                if enabled { "启用" } else { "停用" }
+            ));
         }
         // 写盘是同步 I/O，放 blocking 池（同 status() 口径）。
         tokio::task::spawn_blocking(move || set_skill_enabled(c, enabled))
@@ -1609,8 +1632,12 @@ fn truncate(s: &str, max: usize) -> String {
 /// npm 包是否就位：版本匹配 + 可执行文件存在。
 pub fn is_installed(c: &CliConnector) -> bool {
     let pkg_json = node_modules_dir(c.id).join(c.npm_pkg).join("package.json");
-    let Ok(text) = std::fs::read_to_string(&pkg_json) else { return false };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return false };
+    let Ok(text) = std::fs::read_to_string(&pkg_json) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
     if v.get("version").and_then(Value::as_str) != Some(c.npm_version) {
         return false;
     }
@@ -1725,12 +1752,15 @@ async fn npm_program_or_install(
 ) -> Result<PathBuf, String> {
     if let Some(npm) = npm_program() {
         // 自管目录已有完整 npm：runtime 步无需任何下载，直接 done。
-        mgr.set_step(key, "runtime", STEP_DONE, "已就绪（使用应用自管 Node）").await;
+        mgr.set_step(key, "runtime", STEP_DONE, "已就绪（使用应用自管 Node）")
+            .await;
         return Ok(npm);
     }
     // 代装一旦要开始，runtime 步立刻 running（先于任何 await，避免弹窗空窗期）。
-    mgr.set_step(key, "runtime", STEP_RUNNING, "正在下载安装 Node 运行环境").await;
-    mgr.push_log(key, "应用自管目录未找到 Node，正在自动下载").await;
+    mgr.set_step(key, "runtime", STEP_RUNNING, "正在下载安装 Node 运行环境")
+        .await;
+    mgr.push_log(key, "应用自管目录未找到 Node，正在自动下载")
+        .await;
     let Some(installer) = mgr.runtime.as_ref() else {
         let e = crate::mcp::runtime::missing_program_message("npm");
         mgr.set_step(key, "runtime", STEP_FAILED, &e).await;
@@ -1795,9 +1825,11 @@ async fn npm_program_or_install(
             let detail = match st.phase.as_str() {
                 "downloading" => {
                     if st.total > 0 {
-                        format!("正在下载 Node 运行环境… {:.1}/{:.1} MB",
+                        format!(
+                            "正在下载 Node 运行环境… {:.1}/{:.1} MB",
                             st.received as f64 / 1_048_576.0,
-                            st.total as f64 / 1_048_576.0)
+                            st.total as f64 / 1_048_576.0
+                        )
                     } else {
                         "正在下载 Node 运行环境…".into()
                     }
@@ -1812,9 +1844,11 @@ async fn npm_program_or_install(
         } else if st.received > last_received {
             // 字节前进但 phase 没变：只更新 step detail（不刷日志，避免刷屏）。
             if st.total > 0 {
-                let detail = format!("正在下载 Node 运行环境… {:.1}/{:.1} MB",
+                let detail = format!(
+                    "正在下载 Node 运行环境… {:.1}/{:.1} MB",
                     st.received as f64 / 1_048_576.0,
-                    st.total as f64 / 1_048_576.0);
+                    st.total as f64 / 1_048_576.0
+                );
                 mgr.set_step(key, "runtime", STEP_RUNNING, &detail).await;
             }
             last_received = st.received;
@@ -1836,7 +1870,8 @@ async fn npm_program_or_install(
     crate::mcp::runtime::ensure_managed_on_path();
     match npm_program() {
         Some(p) => {
-            mgr.set_step(key, "runtime", STEP_DONE, "Node 运行环境已就绪").await;
+            mgr.set_step(key, "runtime", STEP_DONE, "Node 运行环境已就绪")
+                .await;
             mgr.push_log(key, "Node 运行环境已安装完成").await;
             Ok(p)
         }
@@ -1887,13 +1922,29 @@ async fn npm_install(
     std::fs::create_dir_all(profile_dir(c.id)).map_err(|e| format!("创建 profile 失败: {}", e))?;
 
     let spec = format!("{}@{}", c.npm_pkg, c.npm_version);
-    tracing::info!("[cli-connector] {} 开始安装 {} 到 {}", c.id, spec, dir.display());
-    mgr.set_step(c.id, "install", STEP_RUNNING, &format!("正在下载安装 {}", spec)).await;
-    mgr.push_log(c.id, &format!("开始安装 {}（目录 {}）", spec, dir.display())).await;
+    tracing::info!(
+        "[cli-connector] {} 开始安装 {} 到 {}",
+        c.id,
+        spec,
+        dir.display()
+    );
+    mgr.set_step(
+        c.id,
+        "install",
+        STEP_RUNNING,
+        &format!("正在下载安装 {}", spec),
+    )
+    .await;
+    mgr.push_log(
+        c.id,
+        &format!("开始安装 {}（目录 {}）", spec, dir.display()),
+    )
+    .await;
     // npm 可执行文件的真实路径必须进会话日志（2026-12-09「三家全不通」排查教训：
     // 弹窗只显示「正在下载安装」，用户与排查者都看不到**用的是哪台 Node/npm**——
     // 自管代装的、PATH 里的、还是兜底扫到的系统 Node，出问题时这是第一线索）。
-    mgr.push_log(c.id, &format!("使用 npm: {}", npm.display())).await;
+    mgr.push_log(c.id, &format!("使用 npm: {}", npm.display()))
+        .await;
     // 镜像优先 → 官方源回退。国内直连 registry.npmjs.org 常极慢/超时。
     let mut registries: Vec<&str> = Vec::new();
     if !c.registry.is_empty() {
@@ -1904,7 +1955,8 @@ async fn npm_install(
     let mut last_err = String::new();
     for (idx, registry) in registries.iter().enumerate() {
         let has_next = idx + 1 < registries.len();
-        mgr.push_log(c.id, &format!("使用镜像源 {}", registry)).await;
+        mgr.push_log(c.id, &format!("使用镜像源 {}", registry))
+            .await;
         // 换源重试时必须把**字节进度清零**：上一个源已经往目录里写了一堆垃圾，
         // 继续累加会让前端看到「换了镜像反而进度倒退/不动」的假象。
         if idx > 0 {
@@ -1918,32 +1970,42 @@ async fn npm_install(
         //     （141MB 的钉钉包能拖几分钟），界面上像「取消按钮坏了」；
         //  ③ 不登记 PID，cancel() 拿不到 pid 杀进程树。
         // 现在与 run_cli 同一条路：spawn + 登记 PID + select! 监听取消与超时。
-        let out = match run_npm_install_attempt(c, &npm, &dir, &spec, registry, mgr, token, pid_slot)
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                // 失败原因必须同时进 log 与 install 步 detail：只写 error 字段的话，
-                // 前端滚动区里仍是「正在下载安装」，用户看不到卡在哪。
-                mgr.push_log(c.id, &format!("安装中断（镜像 {}）: {}", registry, e)).await;
-                mgr.set_step(c.id, "install", STEP_FAILED, &e).await;
-                last_err = e;
-                // 取消必须立即收敛，绝不能再去试下一个源（用户已经点了取消）。
-                if token.is_cancelled() {
-                    return Err("已取消".into());
+        let out =
+            match run_npm_install_attempt(c, &npm, &dir, &spec, registry, mgr, token, pid_slot)
+                .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    // 失败原因必须同时进 log 与 install 步 detail：只写 error 字段的话，
+                    // 前端滚动区里仍是「正在下载安装」，用户看不到卡在哪。
+                    mgr.push_log(c.id, &format!("安装中断（镜像 {}）: {}", registry, e))
+                        .await;
+                    mgr.set_step(c.id, "install", STEP_FAILED, &e).await;
+                    last_err = e;
+                    // 取消必须立即收敛，绝不能再去试下一个源（用户已经点了取消）。
+                    if token.is_cancelled() {
+                        return Err("已取消".into());
+                    }
+                    if has_next {
+                        // 换源重试：install 步回到 running，否则前端会一直停在 failed。
+                        mgr.set_step(
+                            c.id,
+                            "install",
+                            STEP_RUNNING,
+                            &format!("切换镜像源重试 {}", spec),
+                        )
+                        .await;
+                    }
+                    continue;
                 }
-                if has_next {
-                    // 换源重试：install 步回到 running，否则前端会一直停在 failed。
-                    mgr.set_step(c.id, "install", STEP_RUNNING, &format!("切换镜像源重试 {}", spec)).await;
-                }
-                continue;
-            }
-        };
+            };
         if out.success {
             if is_installed(c) {
                 tracing::info!("[cli-connector] {} 安装完成（镜像 {}）", c.id, registry);
-                mgr.set_step(c.id, "install", STEP_DONE, &format!("{} 安装完成", spec)).await;
-                mgr.push_log(c.id, &format!("安装完成（镜像 {}）", registry)).await;
+                mgr.set_step(c.id, "install", STEP_DONE, &format!("{} 安装完成", spec))
+                    .await;
+                mgr.push_log(c.id, &format!("安装完成（镜像 {}）", registry))
+                    .await;
                 return Ok(());
             }
             // 装成功但二进制不在：区分「脚本被禁」与「上游结构变了」，避免甩锅上游。
@@ -1959,7 +2021,11 @@ async fn npm_install(
                 // 给出 npm 实际输出，便于判断是脚本下载失败还是路径变了。
                 {
                     let tail = truncate(out.stdout.trim(), 300);
-                    if tail.is_empty() { String::new() } else { format!(" npm 输出: {}", tail) }
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" npm 输出: {}", tail)
+                    }
                 }
             );
             push_npm_output_tails(c, mgr, &out).await;
@@ -1980,20 +2046,26 @@ async fn npm_install(
         }
         // npm 自己的输出尾部必须进 log：error 字段只留一句摘要，滚动区才是排查现场。
         push_npm_output_tails(c, mgr, &out).await;
-        last_err = format!(
-            "安装 {} 失败（镜像 {}）: {}",
-            spec, registry, detail
-        );
+        last_err = format!("安装 {} 失败（镜像 {}）: {}", spec, registry, detail);
         mgr.push_log(c.id, &last_err).await;
         mgr.set_step(c.id, "install", STEP_FAILED, &last_err).await;
         // 非最后一个源：继续尝试回退源。
         if has_next {
-            mgr.set_step(c.id, "install", STEP_RUNNING, &format!("切换镜像源重试 {}", spec)).await;
+            mgr.set_step(
+                c.id,
+                "install",
+                STEP_RUNNING,
+                &format!("切换镜像源重试 {}", spec),
+            )
+            .await;
         }
     }
     // 循环结束后 last_err 必非空（每条路径要么 return 要么赋值），仍兜底防呆。
     if last_err.is_empty() {
-        last_err = format!("安装 {} 失败（无可用镜像源）", format!("{}@{}", c.npm_pkg, c.npm_version));
+        last_err = format!(
+            "安装 {} 失败（无可用镜像源）",
+            format!("{}@{}", c.npm_pkg, c.npm_version)
+        );
     }
     mgr.set_step(c.id, "install", STEP_FAILED, &last_err).await;
     mgr.push_log(c.id, &last_err).await;
@@ -2009,11 +2081,7 @@ async fn npm_install(
 /// ⚠ 这里刻意用下标循环取尾部 8 行而**不是** `lines().rev().take(8)`：契约扫描器
 /// （mcp-market-contract.test.js）禁止生产代码出现 `.take(<数字>)`（那正是历史上
 /// 截断管道导致死锁的写法），用 `.take(` 会让护栏误报。
-async fn push_npm_output_tails(
-    c: &CliConnector,
-    mgr: &Arc<CliConnectorManager>,
-    out: &NpmAttempt,
-) {
+async fn push_npm_output_tails(c: &CliConnector, mgr: &Arc<CliConnectorManager>, out: &NpmAttempt) {
     for (name, text) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
         let lines: Vec<&str> = text
             .lines()
@@ -2093,7 +2161,9 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     let mut total: u64 = 0;
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for entry in rd.flatten() {
             let Ok(md) = entry.metadata() else { continue };
             if md.is_dir() {
@@ -2164,7 +2234,9 @@ fn spawn_install_size_sampler(
                 break;
             }
             let d = dir2.clone();
-            let size = tokio::task::spawn_blocking(move || dir_size_bytes(&d)).await.ok();
+            let size = tokio::task::spawn_blocking(move || dir_size_bytes(&d))
+                .await
+                .ok();
             // 写之前再查一次：stop() 之后不该再改动会话（否则会覆盖终态的字节数）。
             if stop_for_task.is_cancelled() {
                 break;
@@ -2176,7 +2248,10 @@ fn spawn_install_size_sampler(
             }
         }
     });
-    SizeSampler { token: stop, handle: Some(handle) }
+    SizeSampler {
+        token: stop,
+        handle: Some(handle),
+    }
 }
 
 /// 跑一次 npm install，**可取消 / 可超时 / 登记 PID**。
@@ -2195,9 +2270,7 @@ async fn run_npm_install_attempt(
     pid_slot: &Arc<std::sync::Mutex<Option<u32>>>,
 ) -> Result<NpmAttempt, String> {
     let mut cmd = build_npm_install_cmd(npm, dir, spec, c, registry);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 npm 失败: {}", e))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动 npm 失败: {}", e))?;
     if let Some(id) = child.id() {
         if let Ok(mut g) = pid_slot.lock() {
             *g = Some(id);
@@ -2529,7 +2602,11 @@ async fn run_cli(
             "{} 命令失败（退出码 {:?}）{}",
             c.name_en,
             status.code(),
-            if tail.is_empty() { String::new() } else { format!(": {}", tail) }
+            if tail.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", tail)
+            }
         ));
     }
     // stdout 为空（钉钉 auth login 全程只写 stderr）时用 stderr 兜底：
@@ -2560,7 +2637,11 @@ async fn absorb_line(
             // 只在 URL **真的变了**时才探测：CLI 可能反复打印同一个链接，
             // 每次都探会给同一页发 N 个请求，还会把已探明的结论反复打回 null。
             if mgr.set_auth_url(c.id, &url).await {
-                tracing::info!("[cli-connector] {} 抓到新授权 URL（{} 字节）", c.id, url.len());
+                tracing::info!(
+                    "[cli-connector] {} 抓到新授权 URL（{} 字节）",
+                    c.id,
+                    url.len()
+                );
                 spawn_embeddable_probe(c, mgr, url);
             }
             return;
@@ -2707,7 +2788,11 @@ fn publish_skill_in(root: &Path, c: &CliConnector) -> Result<(), String> {
     let owned = std::fs::read_to_string(&mark_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("connector").and_then(Value::as_str).map(|s| s == c.id))
+        .and_then(|v| {
+            v.get("connector")
+                .and_then(Value::as_str)
+                .map(|s| s == c.id)
+        })
         .unwrap_or(false);
     if dir.exists() && !owned {
         // 目录已存在但不是我们建的（用户自装同名技能 / 用户自己放的目录）→
@@ -2723,7 +2808,9 @@ fn publish_skill_in(root: &Path, c: &CliConnector) -> Result<(), String> {
     let body = skill_md(c, &entry_path(c), &profile_dir(c.id));
     // 只有内容真的变了才重写：SKILL.md 每次都是同一份字符串，反复写会无谓地
     // 触发技能索引的文件变更（mtime 跳变 → 技能缓存失效）。
-    let same = std::fs::read_to_string(&skill_path).map(|s| s == body).unwrap_or(false);
+    let same = std::fs::read_to_string(&skill_path)
+        .map(|s| s == body)
+        .unwrap_or(false);
     if same && mark_path.is_file() {
         return Ok(());
     }
@@ -2732,8 +2819,11 @@ fn publish_skill_in(root: &Path, c: &CliConnector) -> Result<(), String> {
     // 归属标记：只有带这个标记的目录才是我们建的，断开时才可以删。
     // ⚠ 必须与 SKILL.md 一起写：写标记失败时宁可整体报失败，否则下次重连会
     // 把这个目录当成「用户自装」而永不升级内容（把 bug 永久固化）。
-    std::fs::write(&mark_path, json!({"connector": c.id, "version": 1}).to_string())
-        .map_err(|e| format!("写入技能归属标记失败: {}", e))?;
+    std::fs::write(
+        &mark_path,
+        json!({"connector": c.id, "version": 1}).to_string(),
+    )
+    .map_err(|e| format!("写入技能归属标记失败: {}", e))?;
     Ok(())
 }
 
@@ -2749,7 +2839,11 @@ fn remove_skill_in(root: &Path, c: &CliConnector) {
     let owned = std::fs::read_to_string(&mark)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("connector").and_then(Value::as_str).map(|s| s == c.id))
+        .and_then(|v| {
+            v.get("connector")
+                .and_then(Value::as_str)
+                .map(|s| s == c.id)
+        })
         .unwrap_or(false);
     if owned {
         let _ = std::fs::remove_dir_all(&dir);
@@ -2758,7 +2852,9 @@ fn remove_skill_in(root: &Path, c: &CliConnector) {
 
 /// 启用标记文件的内容是否表示「已授权」。抽出来供测试直接钉判定逻辑。
 fn state_marker_enabled(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
     serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
@@ -2778,7 +2874,11 @@ fn skill_owned(dir: &Path, c: &CliConnector) -> bool {
     std::fs::read_to_string(dir.join(SKILL_OWNER_MARK))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("connector").and_then(Value::as_str).map(|s| s == c.id))
+        .and_then(|v| {
+            v.get("connector")
+                .and_then(Value::as_str)
+                .map(|s| s == c.id)
+        })
         .unwrap_or(false)
 }
 
@@ -2799,7 +2899,12 @@ fn skill_enabled_in(root: &Path, c: &CliConnector) -> bool {
     };
     crate::skills::parse_front_matter(&text)
         .get("enabled")
-        .map(|v| !matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no" | "off"))
+        .map(|v| {
+            !matches!(
+                v.trim().to_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        })
         .unwrap_or(true)
 }
 
@@ -2826,7 +2931,11 @@ fn set_skill_enabled_in(root: &Path, c: &CliConnector, enabled: bool) -> Result<
     }
     match crate::skills::set_enabled(&dir, enabled) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(format!("{} 的技能文件缺失，无法{}", c.name_zh, if enabled { "启用" } else { "停用" })),
+        Ok(false) => Err(format!(
+            "{} 的技能文件缺失，无法{}",
+            c.name_zh,
+            if enabled { "启用" } else { "停用" }
+        )),
         Err(e) => Err(format!("写入 {} 技能开关失败: {}", c.name_zh, e)),
     }
 }
@@ -2966,12 +3075,7 @@ async fn fail_running_step(
         // 的取消检查）。此时把**第一个还没走完的步**标 failed，绝不能出现
         // 「error 有值但 steps 全 pending」的自相矛盾快照。
         if !hit {
-            if let Some(step) = s
-                .status
-                .steps
-                .iter_mut()
-                .find(|s| s.state == STEP_PENDING)
-            {
+            if let Some(step) = s.status.steps.iter_mut().find(|s| s.state == STEP_PENDING) {
                 step.state = STEP_FAILED.to_string();
                 step.detail = truncate(reason.trim(), CLI_LOG_LINE_MAX_CHARS);
             }
@@ -2993,13 +3097,17 @@ async fn run_flow_inner(
     // profile 却**保留 node_modules**（为了重连更快），于是「连过 → 断开 → 再连」时
     // CLI 会被 spawn 到一个**不存在**的 HOME/XDG/WECOM_CLI_CONFIG_DIR 上：要么厂商 CLI
     // 直接以非零码退出（表现为「点了没反应 / 装不上」），要么凭据静默写到隔离边界之外。
-    std::fs::create_dir_all(profile_dir(c.id))
-        .map_err(|e| format!("创建 profile 失败: {}", e))?;
+    std::fs::create_dir_all(profile_dir(c.id)).map_err(|e| format!("创建 profile 失败: {}", e))?;
     std::fs::create_dir_all(vendor_config_dir(c))
         .map_err(|e| format!("创建厂商配置目录失败: {}", e))?;
     if !is_installed(c) {
         tracing::info!("[cli-connector] {} 未安装，走 npm install", c.id);
-        mgr.set_phase(c.id, "installing", &format!("正在下载 {} {}", c.npm_pkg, c.npm_version)).await;
+        mgr.set_phase(
+            c.id,
+            "installing",
+            &format!("正在下载 {} {}", c.npm_pkg, c.npm_version),
+        )
+        .await;
         // install 步的 running/done/failed 由 npm_install 内部推进（含 runtime 步）。
         npm_install(c, mgr, token, pid_slot).await?;
     } else {
@@ -3007,8 +3115,15 @@ async fn run_flow_inner(
         // 已装好：两步都直接终态。runtime 记 skipped（本次会话没碰运行环境），
         // install 记 done（包确实在盘上）。给 skipped 而不是 done，是为了让用户
         // 一眼看出「这次没有下载任何东西」。
-        mgr.set_step(c.id, "runtime", STEP_SKIPPED, "本机已有 npm，无需准备运行环境").await;
-        mgr.set_step(c.id, "install", STEP_DONE, "已安装，跳过下载").await;
+        mgr.set_step(
+            c.id,
+            "runtime",
+            STEP_SKIPPED,
+            "本机已有 npm，无需准备运行环境",
+        )
+        .await;
+        mgr.set_step(c.id, "install", STEP_DONE, "已安装，跳过下载")
+            .await;
         mgr.push_log(c.id, "检测到已安装的 CLI，跳过下载安装").await;
     }
     if token.is_cancelled() {
@@ -3020,38 +3135,57 @@ async fn run_flow_inner(
     if !c.setup_args.is_empty() {
         // ⚠ 未配置时 `auth status` 以非零码退出，run_cli 返回 Err 并把输出带在
         // 错误串里 —— 只看 Ok 会漏判（本机实测：飞书首装直接跳过了前置步骤）。
-        let probe = run_cli(c, c.verify_args, mgr, token, pid_slot, CLI_VERIFY_TIMEOUT_SECS).await;
+        let probe = run_cli(
+            c,
+            c.verify_args,
+            mgr,
+            token,
+            pid_slot,
+            CLI_VERIFY_TIMEOUT_SECS,
+        )
+        .await;
         let probe_text = match &probe {
             Ok(out) => out.clone(),
             Err(e) => e.clone(),
         };
         if probe_text.contains("not_configured") {
             tracing::info!("[cli-connector] {} 尚未配置应用，先执行前置初始化", c.id);
-            mgr.set_phase(c.id, "authorizing", &format!("首次使用，请先完成 {} 应用配置", c.name_zh)).await;
+            mgr.set_phase(
+                c.id,
+                "authorizing",
+                &format!("首次使用，请先完成 {} 应用配置", c.name_zh),
+            )
+            .await;
             // 前置初始化仍属「授权」这一步（用户要在浏览器里完成应用配置）。
-            mgr.set_step(c.id, "auth", STEP_RUNNING, &format!("首次使用，请先完成 {} 应用配置", c.name_zh)).await;
+            mgr.set_step(
+                c.id,
+                "auth",
+                STEP_RUNNING,
+                &format!("首次使用，请先完成 {} 应用配置", c.name_zh),
+            )
+            .await;
             run_cli(c, c.setup_args, mgr, token, pid_slot, CLI_AUTH_TIMEOUT_SECS).await?;
             if token.is_cancelled() {
                 return Err("已取消".into());
             }
         }
     }
-    mgr.set_phase(c.id, "authorizing", &format!("正在拉起 {} 授权", c.name_zh)).await;
-    mgr.set_step(c.id, "auth", STEP_RUNNING, &format!("等待扫码授权（{}）", c.name_zh)).await;
-    mgr.push_log(c.id, &format!("拉起 {} 授权命令，等待用户扫码", c.name_en)).await;
+    mgr.set_phase(c.id, "authorizing", &format!("正在拉起 {} 授权", c.name_zh))
+        .await;
+    mgr.set_step(
+        c.id,
+        "auth",
+        STEP_RUNNING,
+        &format!("等待扫码授权（{}）", c.name_zh),
+    )
+    .await;
+    mgr.push_log(c.id, &format!("拉起 {} 授权命令，等待用户扫码", c.name_en))
+        .await;
     // 记录「授权命令开始」的时刻：非零退出时若**已经跑满二维码有效期**
     // （企微实测 300s 没人扫 → CLI 自己退出码 1，日志只有「T 企业微信机器人配置」
     // 这种英文尾巴），说明是**二维码过期**而不是授权失败 —— 措辞必须可行动。
     let auth_started = std::time::Instant::now();
-    let auth_res = run_cli(
-        c,
-        c.auth_args,
-        mgr,
-        token,
-        pid_slot,
-        CLI_AUTH_TIMEOUT_SECS,
-    )
-    .await;
+    let auth_res = run_cli(c, c.auth_args, mgr, token, pid_slot, CLI_AUTH_TIMEOUT_SECS).await;
     if let Err(e) = auth_res {
         // 「已取消」原样上抛（cancel 语义不能被二次解释成过期）。
         if e == "已取消" || token.is_cancelled() {
@@ -3067,19 +3201,27 @@ async fn run_flow_inner(
                 "{} 授权二维码已过期（约 {} 秒未完成扫码，厂商 CLI 自行退出）。请点「重试」并在 {} 秒内用手机完成扫码。",
                 c.name_zh, elapsed, QR_EXPIRY_SECS
             );
-            tracing::warn!("[cli-connector] {} 授权失败判定为二维码过期（{}s）: {}", c.id, elapsed, e);
-            mgr.set_step(c.id, "auth", STEP_FAILED, "二维码已过期").await;
+            tracing::warn!(
+                "[cli-connector] {} 授权失败判定为二维码过期（{}s）: {}",
+                c.id,
+                elapsed,
+                e
+            );
+            mgr.set_step(c.id, "auth", STEP_FAILED, "二维码已过期")
+                .await;
             mgr.push_log(c.id, &msg).await;
             return Err(msg);
         }
         return Err(e);
     }
-    mgr.set_step(c.id, "auth", STEP_DONE, "授权命令已完成").await;
+    mgr.set_step(c.id, "auth", STEP_DONE, "授权命令已完成")
+        .await;
     if token.is_cancelled() {
         return Err("已取消".into());
     }
     mgr.set_phase(c.id, "verifying", "正在校验授权状态").await;
-    mgr.set_step(c.id, "verify", STEP_RUNNING, "正在校验授权状态").await;
+    mgr.set_step(c.id, "verify", STEP_RUNNING, "正在校验授权状态")
+        .await;
     let ok = verify(c, mgr, token, pid_slot).await?;
     tracing::info!("[cli-connector] {} 授权校验结果: {}", c.id, ok);
     if !ok {
@@ -3092,15 +3234,19 @@ async fn run_flow_inner(
         mgr.push_log(c.id, &e).await;
         return Err(e);
     }
-    mgr.set_step(c.id, "verify", STEP_DONE, "授权校验通过").await;
+    mgr.set_step(c.id, "verify", STEP_DONE, "授权校验通过")
+        .await;
     // 收尾临界区：取消后绝不写盘。
     if token.is_cancelled() {
         return Err("已取消".into());
     }
     let marker = state_path(c.id);
     std::fs::create_dir_all(connector_dir(c.id)).map_err(|e| format!("创建目录失败: {}", e))?;
-    std::fs::write(&marker, json!({"enabled": true, "version": c.npm_version}).to_string())
-        .map_err(|e| format!("写入启用标记失败: {}", e))?;
+    std::fs::write(
+        &marker,
+        json!({"enabled": true, "version": c.npm_version}).to_string(),
+    )
+    .map_err(|e| format!("写入启用标记失败: {}", e))?;
     // 授权成功后才发布技能：没授权的连接器不该出现在模型的技能列表里。
     // 技能发布失败**不**回滚授权（用户已扫码成功，不该让人重扫一遍），只告警。
     if let Err(e) = publish_skill(c) {
@@ -3109,7 +3255,6 @@ async fn run_flow_inner(
     mgr.push_log(c.id, "授权完成，已发布连接器技能").await;
     Ok(())
 }
-
 
 // ─── 统一列表 / 分类 / 详情（唯一入口）─────────────────────────────────────
 
@@ -3122,7 +3267,11 @@ pub fn categories() -> Value {
     for table in [cli_categories(), featured_categories()] {
         if let Some(arr) = table.as_array() {
             for c in arr {
-                let key = c.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+                let key = c
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if seen.insert(key) {
                     out.push(c.clone());
                 }
@@ -3151,7 +3300,10 @@ fn cli_match(c: &CliConnector, category: &str, search: &str) -> bool {
 /// 过滤后的真实总数，前端 `hasMorePages()` 对非魔搭源按 `items.length < total` 判定。
 pub fn servers(search: &str, category: &str, page: i64, page_size: i64) -> Value {
     let mut items: Vec<Value> = Vec::new();
-    for c in CLI_CONNECTORS.iter().filter(|c| cli_match(c, category, search)) {
+    for c in CLI_CONNECTORS
+        .iter()
+        .filter(|c| cli_match(c, category, search))
+    {
         items.push(cli_list_item(c));
     }
     for c in FEATURED
@@ -3164,7 +3316,11 @@ pub fn servers(search: &str, category: &str, page: i64, page_size: i64) -> Value
     let page = page.max(1);
     let page_size = if page_size <= 0 { 20 } else { page_size };
     let start = ((page - 1) * page_size) as usize;
-    let sliced: Vec<Value> = items.into_iter().skip(start).take(page_size as usize).collect();
+    let sliced: Vec<Value> = items
+        .into_iter()
+        .skip(start)
+        .take(page_size as usize)
+        .collect();
     json!({"mcp_server_list": sliced, "total_count": total})
 }
 
@@ -3217,7 +3373,10 @@ mod tests {
             "npm_program 不得读 NVM_HOME（不混用 nvm）"
         );
         // npm 真实路径必须进会话日志（排查「用的哪台 Node」的第一线索）。
-        assert!(prod.contains("使用 npm: {}"), "npm_install 必须把 npm 路径写进会话日志");
+        assert!(
+            prod.contains("使用 npm: {}"),
+            "npm_install 必须把 npm 路径写进会话日志"
+        );
     }
 
     /// 2026-12-10 用户报障「卡在下载页面不动」的钉桩：代装轮询必须实时
@@ -3279,7 +3438,10 @@ mod tests {
         assert_eq!(p1["mcp_server_list"].as_array().unwrap().len(), 2);
         // page 2 同样只有 pageSize 条；total_count 两页一致。
         assert_eq!(p2["mcp_server_list"].as_array().unwrap().len(), 2);
-        assert_eq!(p1["total_count"], json!((FEATURED.len() + CLI_CONNECTORS.len()) as i64));
+        assert_eq!(
+            p1["total_count"],
+            json!((FEATURED.len() + CLI_CONNECTORS.len()) as i64)
+        );
         assert_eq!(p1["total_count"], p2["total_count"]);
         // 两页 id 不重叠。
         let id1 = p1["mcp_server_list"][0]["id"].as_str().unwrap().to_string();
@@ -3291,7 +3453,13 @@ mod tests {
         let beyond = servers("", "", 99, 20);
         assert_eq!(beyond["mcp_server_list"], json!([]));
         // 非法 pageSize 回落 20，page<1 回落 1。
-        assert_eq!(servers("", "", 0, 0)["mcp_server_list"].as_array().unwrap().len(), FEATURED.len() + CLI_CONNECTORS.len());
+        assert_eq!(
+            servers("", "", 0, 0)["mcp_server_list"]
+                .as_array()
+                .unwrap()
+                .len(),
+            FEATURED.len() + CLI_CONNECTORS.len()
+        );
     }
 
     #[test]
@@ -3308,7 +3476,10 @@ mod tests {
         assert_eq!(servers("linear", "", 1, 20)["total_count"], json!(1));
         assert_eq!(servers("LINEAR", "", 1, 20)["total_count"], json!(1));
         assert_eq!(servers("qq-mail", "", 1, 20)["total_count"], json!(1));
-        assert_eq!(servers("no-such-connector", "", 1, 20)["total_count"], json!(0));
+        assert_eq!(
+            servers("no-such-connector", "", 1, 20)["total_count"],
+            json!(0)
+        );
         // 分类 + 搜索叠加。
         assert_eq!(servers("linear", "office", 1, 20)["total_count"], json!(0));
         assert_eq!(servers("linear", "dev", 1, 20)["total_count"], json!(1));
@@ -3330,11 +3501,28 @@ mod tests {
         let mut names = std::collections::HashSet::new();
         for c in FEATURED {
             assert!(ids.insert(c.id), "duplicate id {}", c.id);
-            assert!(names.insert(c.server_name), "duplicate server_name {}", c.server_name);
+            assert!(
+                names.insert(c.server_name),
+                "duplicate server_name {}",
+                c.server_name
+            );
             assert!(c.url.starts_with("https://"), "{} url must be https", c.id);
-            assert!(cat_keys.contains(&c.category), "{} unknown category {}", c.id, c.category);
-            assert!(!c.name_zh.is_empty() && !c.name_en.is_empty(), "{} needs names", c.id);
-            assert!(!c.desc_zh.is_empty() && !c.desc_en.is_empty(), "{} needs descriptions", c.id);
+            assert!(
+                cat_keys.contains(&c.category),
+                "{} unknown category {}",
+                c.id,
+                c.category
+            );
+            assert!(
+                !c.name_zh.is_empty() && !c.name_en.is_empty(),
+                "{} needs names",
+                c.id
+            );
+            assert!(
+                !c.desc_zh.is_empty() && !c.desc_en.is_empty(),
+                "{} needs descriptions",
+                c.id
+            );
         }
     }
 
@@ -3347,11 +3535,18 @@ mod tests {
             let d = c.detail();
             let auth = &d["server_config"][0]["mcpServers"][c.server_name]["auth"];
             assert_eq!(auth["authType"], json!("oauth"));
-            assert!(auth.get("authorizationServerIssuer").is_none(), "{} 不得硬编码 issuer", c.id);
+            assert!(
+                auth.get("authorizationServerIssuer").is_none(),
+                "{} 不得硬编码 issuer",
+                c.id
+            );
             assert!(auth.get("clientSecret").is_none(), "{} 不得携带密钥", c.id);
             for (k, v) in auth.as_object().unwrap() {
                 assert!(
-                    matches!(k.as_str(), "authType" | "authQrModal" | "tokenLabel" | "clientId" | "scopes"),
+                    matches!(
+                        k.as_str(),
+                        "authType" | "authQrModal" | "tokenLabel" | "clientId" | "scopes"
+                    ),
                     "{}: auth 声明出现未预期字段 {} = {}",
                     c.id,
                     k,
@@ -3425,8 +3620,14 @@ mod tests {
         use crate::server::mcp_market_api as api;
         assert_eq!(api::SOURCE_FEATURED, "featured");
         assert_eq!(api::normalize_source(None), api::SOURCE_MODELSCOPE);
-        assert_eq!(api::normalize_source(Some("nonsense")), api::SOURCE_MODELSCOPE);
-        assert_eq!(api::normalize_source(Some(" featured ")), api::SOURCE_FEATURED);
+        assert_eq!(
+            api::normalize_source(Some("nonsense")),
+            api::SOURCE_MODELSCOPE
+        );
+        assert_eq!(
+            api::normalize_source(Some(" featured ")),
+            api::SOURCE_FEATURED
+        );
         assert_eq!(api::source_of_id("featured:linear"), api::SOURCE_FEATURED);
         assert_eq!(api::source_of_id("linear"), api::SOURCE_MODELSCOPE);
         // 其他源的前缀判定不受影响。
@@ -3438,9 +3639,14 @@ mod tests {
     /// 否则 `detail()` 会把远程 MCP 条目解析成 CLI 条目（server_config 变空）。
     #[test]
     fn featured_and_cli_ids_do_not_collide() {
-        let cli_ids: std::collections::HashSet<&str> = CLI_CONNECTORS.iter().map(|c| c.id).collect();
+        let cli_ids: std::collections::HashSet<&str> =
+            CLI_CONNECTORS.iter().map(|c| c.id).collect();
         for c in FEATURED {
-            assert!(!cli_ids.contains(c.id), "远程 MCP 与 CLI 的 id 撞车: {}", c.id);
+            assert!(
+                !cli_ids.contains(c.id),
+                "远程 MCP 与 CLI 的 id 撞车: {}",
+                c.id
+            );
         }
         // 合并后的列表里两类条目都必须带 kind，且互相不串。
         let list = servers("", "", 1, 100);
@@ -3451,7 +3657,12 @@ mod tests {
             assert!(id.starts_with("featured:"), "{} 必须是 featured: 前缀", id);
             let kind = it["kind"].as_str().expect("列表条目必须带 kind");
             assert!(kind == "mcp" || kind == "cli", "未知 kind: {}", kind);
-            assert_eq!(kind == "cli", is_cli_id(id), "{} 的 kind 与 is_cli_id 不一致", id);
+            assert_eq!(
+                kind == "cli",
+                is_cli_id(id),
+                "{} 的 kind 与 is_cli_id 不一致",
+                id
+            );
         }
         // CLI 条目排在前面（用户点名要的那批）。
         assert_eq!(arr[0]["kind"], json!("cli"));
@@ -3477,7 +3688,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn table_is_well_formed() {
         let mut ids = std::collections::HashSet::new();
@@ -3485,7 +3695,11 @@ mod tests {
             assert!(ids.insert(c.id), "duplicate id {}", c.id);
             assert!(!c.name_zh.is_empty() && !c.name_en.is_empty(), "{}", c.id);
             assert!(!c.desc_zh.is_empty() && !c.desc_en.is_empty(), "{}", c.id);
-            assert!(!c.npm_pkg.is_empty() && !c.npm_version.is_empty(), "{}", c.id);
+            assert!(
+                !c.npm_pkg.is_empty() && !c.npm_version.is_empty(),
+                "{}",
+                c.id
+            );
             // 平台双路径都必须声明：写死 .exe 会让 macOS/Linux 恒为「未安装」。
             assert!(!c.entry_windows.is_empty(), "{} 缺 Windows entry", c.id);
             assert!(!c.entry_unix.is_empty(), "{} 缺 Unix entry", c.id);
@@ -3499,8 +3713,16 @@ mod tests {
                 "{} 的 Unix entry 不应带 .exe",
                 c.id
             );
-            assert!(!c.auth_hosts.is_empty(), "{} 必须声明授权 host 白名单", c.id);
-            assert!(!c.auth_args.is_empty() && !c.verify_args.is_empty(), "{}", c.id);
+            assert!(
+                !c.auth_hosts.is_empty(),
+                "{} 必须声明授权 host 白名单",
+                c.id
+            );
+            assert!(
+                !c.auth_args.is_empty() && !c.verify_args.is_empty(),
+                "{}",
+                c.id
+            );
             // 图标必须是内置相对路径（前端 img/ 前缀判定，见 mcp::featured 同款门禁）。
             assert!(
                 c.logo_url.starts_with("img/connectors/"),
@@ -3552,10 +3774,17 @@ mod tests {
             .as_std()
             .get_envs()
             .filter_map(|(k, v)| {
-                v.map(|v| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                v.map(|v| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
             })
             .collect();
-        let got = envs.get("WECOM_CLI_CONFIG_DIR").expect("必须注入 WECOM_CLI_CONFIG_DIR");
+        let got = envs
+            .get("WECOM_CLI_CONFIG_DIR")
+            .expect("必须注入 WECOM_CLI_CONFIG_DIR");
         assert_eq!(
             std::path::Path::new(got),
             vendor_config_dir(c),
@@ -3623,7 +3852,10 @@ mod tests {
         assert!(item["id"].as_str().unwrap().starts_with("featured:"));
         // kind 字段是前端 isCliItem 的唯一判据（合并后不再猜 id 前缀）。
         assert_eq!(item["kind"], json!("cli"));
-        assert!(item["logo_url"].as_str().unwrap().starts_with("img/connectors/"));
+        assert!(item["logo_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("img/connectors/"));
         assert_eq!(item["auth_kind"], json!("oauth"));
 
         let d = detail(item["id"].as_str().unwrap()).expect("detail by prefixed id");
@@ -3647,15 +3879,36 @@ mod tests {
             "https://work.weixin.qq.com/ai/qc/gen?source=wecom_cli_external&scode=abc"
         ));
         // 反例逐条覆盖（每条都是红线）。
-        assert!(!is_allowed_auth_url(c, "http://work.weixin.qq.com/ai/qc/gen?scode=1"), "非 https");
-        assert!(!is_allowed_auth_url(c, "https://evil.example.com/x?y=1"), "host 不在白名单");
-        assert!(!is_allowed_auth_url(c, "https://work.weixin.qq.com.evil.com/x?y=1"), "后缀伪装");
-        assert!(!is_allowed_auth_url(c, "https://work.weixin.qq.com:8443/x?y=1"), "显式端口");
-        assert!(!is_allowed_auth_url(c, "https://user:pw@work.weixin.qq.com/x?y=1"), "带凭据");
-        assert!(!is_allowed_auth_url(c, "https://work.weixin.qq.com/ai/qc/gen"), "无 query");
+        assert!(
+            !is_allowed_auth_url(c, "http://work.weixin.qq.com/ai/qc/gen?scode=1"),
+            "非 https"
+        );
+        assert!(
+            !is_allowed_auth_url(c, "https://evil.example.com/x?y=1"),
+            "host 不在白名单"
+        );
+        assert!(
+            !is_allowed_auth_url(c, "https://work.weixin.qq.com.evil.com/x?y=1"),
+            "后缀伪装"
+        );
+        assert!(
+            !is_allowed_auth_url(c, "https://work.weixin.qq.com:8443/x?y=1"),
+            "显式端口"
+        );
+        assert!(
+            !is_allowed_auth_url(c, "https://user:pw@work.weixin.qq.com/x?y=1"),
+            "带凭据"
+        );
+        assert!(
+            !is_allowed_auth_url(c, "https://work.weixin.qq.com/ai/qc/gen"),
+            "无 query"
+        );
         assert!(!is_allowed_auth_url(c, "not a url"), "非 URL");
         // 主机名大小写不敏感。
-        assert!(is_allowed_auth_url(c, "https://WORK.WEIXIN.QQ.COM/ai/qc/gen?scode=1"));
+        assert!(is_allowed_auth_url(
+            c,
+            "https://WORK.WEIXIN.QQ.COM/ai/qc/gen?scode=1"
+        ));
     }
 
     #[test]
@@ -3690,14 +3943,23 @@ mod tests {
         assert!(!confirmed_authorization(wecom, "not authorized yet"));
 
         let ding = find("dingtalk").unwrap();
-        assert!(confirmed_authorization(ding, r#"{"success":true,"authenticated":true}"#));
+        assert!(confirmed_authorization(
+            ding,
+            r#"{"success":true,"authenticated":true}"#
+        ));
         assert!(!confirmed_authorization(ding, r#"{"authenticated":false}"#));
         assert!(!confirmed_authorization(ding, "not json"));
 
         let feishu = find("feishu").unwrap();
-        assert!(confirmed_authorization(feishu, r#"{"identity":"user","ok":true}"#));
+        assert!(confirmed_authorization(
+            feishu,
+            r#"{"identity":"user","ok":true}"#
+        ));
         assert!(!confirmed_authorization(feishu, r#"{"identity":"app"}"#));
-        assert!(!confirmed_authorization(feishu, r#"{"identity":"user","ok":false}"#));
+        assert!(!confirmed_authorization(
+            feishu,
+            r#"{"identity":"user","ok":false}"#
+        ));
     }
 
     /// P0 回归：企微授权判定**假阳性**。
@@ -3768,9 +4030,15 @@ mod tests {
     #[test]
     fn feishu_ok_must_be_real_boolean_true() {
         let feishu = find("feishu").unwrap();
-        assert!(!confirmed_authorization(feishu, r#"{"identity":"user","ok":"false"}"#));
+        assert!(!confirmed_authorization(
+            feishu,
+            r#"{"identity":"user","ok":"false"}"#
+        ));
         assert!(!confirmed_authorization(feishu, r#"{"identity":"user"}"#));
-        assert!(confirmed_authorization(feishu, r#"{"identity":"user","ok":true}"#));
+        assert!(confirmed_authorization(
+            feishu,
+            r#"{"identity":"user","ok":true}"#
+        ));
     }
 
     #[test]
@@ -3791,7 +4059,10 @@ mod tests {
         let mgr = CliConnectorManager::new();
         let me = Arc::new(mgr);
         me.start("wecom").await.expect("start 必须成功");
-        assert!(me.sessions.lock().await.contains_key("wecom"), "start 后必须在途");
+        assert!(
+            me.sessions.lock().await.contains_key("wecom"),
+            "start 后必须在途"
+        );
         assert!(me.cancel("wecom").await, "cancel 在途会话必须返回 true");
         assert!(
             !me.sessions.lock().await.contains_key("wecom"),
@@ -3800,7 +4071,13 @@ mod tests {
         // 取消后再点连接：必须是一个全新的代际，而不是复用那个已死的会话。
         let again = me.start("wecom").await.expect("取消后必须能重新 start");
         assert_eq!(again.phase, "installing");
-        let gen = me.sessions.lock().await.get("wecom").map(|s| s.gen).unwrap();
+        let gen = me
+            .sessions
+            .lock()
+            .await
+            .get("wecom")
+            .map(|s| s.gen)
+            .unwrap();
         assert!(gen >= 1, "新会话必须带新代际号（gen={}）", gen);
         me.cancel("wecom").await;
     }
@@ -3816,7 +4093,10 @@ mod tests {
             .split("async fn run_flow_inner(")
             .nth(1)
             .expect("必须能找到 run_flow_inner");
-        let head = fn_body.split("if !is_installed(c)").next().expect("必须有 is_installed 分支");
+        let head = fn_body
+            .split("if !is_installed(c)")
+            .next()
+            .expect("必须有 is_installed 分支");
         assert!(
             head.contains("create_dir_all(profile_dir(c.id))"),
             "run_flow_inner 必须在 is_installed 分支**之前**无条件 create_dir_all(profile_dir)"
@@ -3882,9 +4162,17 @@ mod tests {
                 c.id
             );
             // 可执行文件绝对路径必须写进正文，模型照抄执行。
-            assert!(md.contains(&entry_path(c).display().to_string()), "{} 缺可执行路径", c.id);
+            assert!(
+                md.contains(&entry_path(c).display().to_string()),
+                "{} 缺可执行路径",
+                c.id
+            );
             // 隔离 profile 必须写进环境变量段，否则 CLI 报「未授权」。
-            assert!(md.contains("DWS_DISABLE_KEYCHAIN=1"), "{} 缺 profile 环境变量", c.id);
+            assert!(
+                md.contains("DWS_DISABLE_KEYCHAIN=1"),
+                "{} 缺 profile 环境变量",
+                c.id
+            );
         }
     }
 
@@ -3894,8 +4182,20 @@ mod tests {
         for c in CLI_CONNECTORS {
             let md = skill_md(c, &entry_path(c), &profile_dir(c.id));
             let lower = md.to_lowercase();
-            for banned in ["access_token", "refresh_token", "client_secret", "app_secret", "corpid", "corpsecret"] {
-                assert!(!lower.contains(banned), "{} 的 SKILL.md 不得含 {}", c.id, banned);
+            for banned in [
+                "access_token",
+                "refresh_token",
+                "client_secret",
+                "app_secret",
+                "corpid",
+                "corpsecret",
+            ] {
+                assert!(
+                    !lower.contains(banned),
+                    "{} 的 SKILL.md 不得含 {}",
+                    c.id,
+                    banned
+                );
             }
         }
     }
@@ -3972,7 +4272,9 @@ mod tests {
         let dir = root.join(format!("{}-connector", c.id));
         let skill = dir.join("SKILL.md");
         // 模拟「上一版发布的内容」：把厂商配置目录变量抹掉（正是那个 bug 的现场）。
-        let stale = std::fs::read_to_string(&skill).unwrap().replace("WECOM_CLI_CONFIG_DIR", "XXX");
+        let stale = std::fs::read_to_string(&skill)
+            .unwrap()
+            .replace("WECOM_CLI_CONFIG_DIR", "XXX");
         std::fs::write(&skill, &stale).unwrap();
         assert!(stale.contains("XXX"), "前置条件：已写入缺变量的旧内容");
 
@@ -3984,7 +4286,10 @@ mod tests {
         );
         assert!(!after.contains("XXX"), "旧内容必须被整体替换");
         // 归属标记必须还在（否则下次会被当成用户目录，再也升级不了）。
-        assert!(dir.join(SKILL_OWNER_MARK).is_file(), "升级后归属标记必须保留");
+        assert!(
+            dir.join(SKILL_OWNER_MARK).is_file(),
+            "升级后归属标记必须保留"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4104,7 +4409,10 @@ mod tests {
         // 实测 stderr 原文（去掉 callerUmt 噪音，保留形状）。
         let line = "  https://login.dingtalk.com/oauth2/auth?caller=dws&client_id=dingxx&redirect_uri=http%3A%2F%2F127.0.0.1%3A5819%2Fcallback&response_type=code";
         let url = extract_auth_url(dingtalk, line).expect("stderr 行里的钉钉授权 URL 必须被抓到");
-        assert!(url.starts_with("https://login.dingtalk.com/oauth2/auth"), "抓到的是 {url}");
+        assert!(
+            url.starts_with("https://login.dingtalk.com/oauth2/auth"),
+            "抓到的是 {url}"
+        );
 
         let prod = include_str!("featured.rs")
             .split("#[cfg(test)]")
@@ -4197,7 +4505,10 @@ mod tests {
             .lines()
             .map(str::trim)
             .filter(|l| !l.starts_with("//"))
-            .filter(|l| l.contains(".take(") && (l.contains("MAX_COLLECTED_OUTPUT") || l.contains("64 * 1024")))
+            .filter(|l| {
+                l.contains(".take(")
+                    && (l.contains("MAX_COLLECTED_OUTPUT") || l.contains("64 * 1024"))
+            })
             .collect();
         assert!(
             offenders.is_empty(),
@@ -4272,7 +4583,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
-        for bad in ["", "not json", "{}", r#"{"enabled":"true"}"#, r#"{"enabled":false}"#] {
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"enabled":"true"}"#,
+            r#"{"enabled":false}"#,
+        ] {
             std::fs::write(&path, bad).unwrap();
             assert!(
                 !state_marker_enabled(&path),
@@ -4341,7 +4658,11 @@ mod tests {
         let st = CliConnectorManager::idle_status(c);
         assert_eq!(st.steps.len(), 4, "固定四步，一个都不能少");
         let ids: Vec<&str> = st.steps.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["runtime", "install", "auth", "verify"], "步骤 id 与顺序是前端契约");
+        assert_eq!(
+            ids,
+            vec!["runtime", "install", "auth", "verify"],
+            "步骤 id 与顺序是前端契约"
+        );
         for s in &st.steps {
             assert_eq!(s.state, STEP_PENDING, "{} 初始必须是 pending", s.id);
             assert!(s.detail.is_empty(), "{} 初始 detail 必须为空", s.id);
@@ -4362,7 +4683,16 @@ mod tests {
         let v = serde_json::to_value(CliConnectorManager::idle_status(c)).expect("必须能序列化");
 
         // 旧字段全部还在，名字与类型一字不改。
-        for k in ["id", "phase", "authorizationUrl", "message", "error", "dir", "installed", "authorized"] {
+        for k in [
+            "id",
+            "phase",
+            "authorizationUrl",
+            "message",
+            "error",
+            "dir",
+            "installed",
+            "authorized",
+        ] {
             assert!(v.get(k).is_some(), "旧字段 {} 不得丢失", k);
         }
         assert_eq!(v["authorizationUrl"], json!(""));
@@ -4405,30 +4735,72 @@ mod tests {
         assert!(!frame_policy_allows_embedding(Some("sameorigin"), None));
         assert!(!frame_policy_allows_embedding(Some("DENY"), None));
         // ALLOW-FROM 已被现代浏览器移除，按不可内嵌保守处理。
-        assert!(!frame_policy_allows_embedding(Some("ALLOW-FROM https://x"), None));
+        assert!(!frame_policy_allows_embedding(
+            Some("ALLOW-FROM https://x"),
+            None
+        ));
         // 企微 / 钉钉：无头 → 可内嵌。
         assert!(frame_policy_allows_embedding(None, None));
         assert!(frame_policy_allows_embedding(Some(""), None));
         // CSP frame-ancestors：'self' / 具体白名单 / 'none' 都禁；
         // 只有显式放开（* 或我们的源）才允许。
-        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors 'self'")));
-        assert!(!frame_policy_allows_embedding(None, Some("default-src 'self'; frame-ancestors 'none'")));
-        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://a.com")));
-        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors *")));
-        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors https://tauri.localhost")));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors 'self'")
+        ));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("default-src 'self'; frame-ancestors 'none'")
+        ));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors https://a.com")
+        ));
+        assert!(frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors *")
+        ));
+        assert!(frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors https://tauri.localhost")
+        ));
         // 指令名大小写不敏感；无关 CSP 指令不参与判定。
-        assert!(!frame_policy_allows_embedding(None, Some("FRAME-ANCESTORS 'self'")));
-        assert!(frame_policy_allows_embedding(None, Some("default-src 'self'; img-src *")));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("FRAME-ANCESTORS 'self'")
+        ));
+        assert!(frame_policy_allows_embedding(
+            None,
+            Some("default-src 'self'; img-src *")
+        ));
         // ⚠ 源匹配必须按主机**精确**比较（2026-12-10 自查修掉的越权放行）：
         // 攻击者把 "localhost" 塞进自己域名的前后缀，若用 contains 会被误判成
         // 「放开了我们的源」，把一个禁嵌页判成可内嵌 → 用户又拿到白屏弹框。
-        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://localhost.evil.com")));
-        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://evil-localhost.com")));
-        assert!(!frame_policy_allows_embedding(None, Some("frame-ancestors https://tauri.localhost.evil.com")));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors https://localhost.evil.com")
+        ));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors https://evil-localhost.com")
+        ));
+        assert!(!frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors https://tauri.localhost.evil.com")
+        ));
         // 我们的源（Windows frontendDist / 开发态）必须被认出来。
-        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors http://tauri.localhost")));
-        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors https://a.com http://localhost:1420")));
-        assert!(frame_policy_allows_embedding(None, Some("frame-ancestors *://tauri.localhost")));
+        assert!(frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors http://tauri.localhost")
+        ));
+        assert!(frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors https://a.com http://localhost:1420")
+        ));
+        assert!(frame_policy_allows_embedding(
+            None,
+            Some("frame-ancestors *://tauri.localhost")
+        ));
     }
 
     /// 源匹配函数的独立单测（防「域名里带 localhost 就放行」这类越权）。
@@ -4443,7 +4815,9 @@ mod tests {
         // 攻击者域名一律不放行。
         assert!(!source_allows_our_origin("https://localhost.evil.com"));
         assert!(!source_allows_our_origin("https://evil-localhost.com"));
-        assert!(!source_allows_our_origin("https://tauri.localhost.evil.com"));
+        assert!(!source_allows_our_origin(
+            "https://tauri.localhost.evil.com"
+        ));
         assert!(!source_allows_our_origin("https://notlocalhost"));
         assert!(!source_allows_our_origin("'self'"));
         assert!(!source_allows_our_origin("'none'"));
@@ -4610,14 +4984,22 @@ mod tests {
         assert_eq!(steps.len(), 4);
 
         // 进入某步 → running。
-        assert!(advance_step(&mut steps, "install", STEP_RUNNING, "正在下载 dingtalk-workspace-cli@1.0.68"));
+        assert!(advance_step(
+            &mut steps,
+            "install",
+            STEP_RUNNING,
+            "正在下载 dingtalk-workspace-cli@1.0.68"
+        ));
         assert_eq!(steps[1].state, STEP_RUNNING);
         assert!(steps[1].detail.contains("正在下载"));
 
         // 只改状态不传 detail：必须**保留**原 detail（否则失败原因会被清掉）。
         assert!(advance_step(&mut steps, "install", STEP_DONE, ""));
         assert_eq!(steps[1].state, STEP_DONE);
-        assert!(steps[1].detail.contains("正在下载"), "空 detail 不得清掉已有说明");
+        assert!(
+            steps[1].detail.contains("正在下载"),
+            "空 detail 不得清掉已有说明"
+        );
 
         // 失败带原因：覆盖 detail，并按上限截断。
         let long = "e".repeat(CLI_LOG_LINE_MAX_CHARS * 3);
@@ -4657,11 +5039,24 @@ mod tests {
         for i in 0..40 {
             push_log_line(&mut log, &format!("line-{}", i));
         }
-        assert_eq!(log.len(), CLI_LOG_MAX_LINES, "日志必须封顶在 {} 条", CLI_LOG_MAX_LINES);
-        assert_eq!(log.last().map(String::as_str), Some("line-39"), "必须保留最新一行");
+        assert_eq!(
+            log.len(),
+            CLI_LOG_MAX_LINES,
+            "日志必须封顶在 {} 条",
+            CLI_LOG_MAX_LINES
+        );
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("line-39"),
+            "必须保留最新一行"
+        );
         // 窗口首条是 line-20：灌入前已有 2 条（ANSI 行 + 超长行），总计 42 条，
         // 保留最后 20 条即 line-20..=line-39 —— 前面那 2 条必须被丢弃。
-        assert_eq!(log.first().map(String::as_str), Some("line-20"), "必须丢弃最旧的行");
+        assert_eq!(
+            log.first().map(String::as_str),
+            Some("line-20"),
+            "必须丢弃最旧的行"
+        );
     }
 
     /// 字节进度必须真的在装包期间被采样（源码护栏）。
@@ -4764,11 +5159,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join(format!("{}-connector", c.id));
         std::fs::create_dir_all(&dir).unwrap();
-        let sentinel = "---\nname: user-owned\ndescription: user's own skill, must not be rewritten\n---\n";
+        let sentinel =
+            "---\nname: user-owned\ndescription: user's own skill, must not be rewritten\n---\n";
         std::fs::write(dir.join("SKILL.md"), sentinel).unwrap();
 
         assert!(!skill_enabled_in(&root, c), "非本模块发布的目录不得报启用");
-        assert!(set_skill_enabled_in(&root, c, false).is_err(), "必须拒绝停用");
+        assert!(
+            set_skill_enabled_in(&root, c, false).is_err(),
+            "必须拒绝停用"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
             sentinel,

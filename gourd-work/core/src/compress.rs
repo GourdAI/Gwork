@@ -51,6 +51,7 @@ const SWEPT_PREFIX_LEGACY_CN: &str = "【早期工具结果已从上下文中清
 const INJECTION_PREFIXES: &[&str] = &[
     "[System Directive",
     "[System Notice",
+    "[Engine Injection · Not a User Message]",
     "【系统指令",
     "【系统提示",
 ];
@@ -65,7 +66,15 @@ const INTENT_BRIEF_CHARS: usize = 150;
 /// a write overwrites a file a second time. Their results are one line anyway,
 /// so sweeping them would save nothing.
 const SWEEPABLE_TOOLS: &[&str] = &[
-    "read", "bash", "grep", "glob", "list", "ls", "websearch", "webfetch", "codesearch",
+    "read",
+    "bash",
+    "grep",
+    "glob",
+    "list",
+    "ls",
+    "websearch",
+    "webfetch",
+    "codesearch",
 ];
 
 /// Compression budget configuration (from `settings.general`).
@@ -252,7 +261,10 @@ fn estimate_message(msg: &ChatMessage) -> i64 {
 
 /// Estimate a whole message list plus the fixed request overhead.
 pub fn estimate_tokens(messages: &[ChatMessage], system_tokens: i64, tools_tokens: i64) -> i64 {
-    let mut total: i64 = messages.iter().map(|m| estimate_message(m) + MSG_OVERHEAD).sum();
+    let mut total: i64 = messages
+        .iter()
+        .map(|m| estimate_message(m) + MSG_OVERHEAD)
+        .sum();
     if system_tokens > 0 {
         total += system_tokens + MSG_OVERHEAD;
     }
@@ -266,7 +278,9 @@ pub fn estimate_tools_tokens(defs: &[crate::llm::ToolDefinition]) -> i64 {
         .map(|d| {
             estimate_text_tokens(&d.function.name)
                 + estimate_text_tokens(&d.function.description)
-                + estimate_text_tokens(&serde_json::to_string(&d.function.parameters).unwrap_or_default())
+                + estimate_text_tokens(
+                    &serde_json::to_string(&d.function.parameters).unwrap_or_default(),
+                )
                 + 15
         })
         .sum()
@@ -310,7 +324,11 @@ pub fn calibrate(
     // include the system prompt and tool definitions. Counting only messages
     // here would make the factor systematically too large and pin it at the 2.0
     // clamp, doubling the estimate and triggering compression far too early.
-    let then = estimate_tokens(&messages[..cal.real_message_count], system_tokens, tools_tokens);
+    let then = estimate_tokens(
+        &messages[..cal.real_message_count],
+        system_tokens,
+        tools_tokens,
+    );
     if then <= 0 {
         return estimated;
     }
@@ -369,7 +387,10 @@ fn tool_name_index(messages: &[ChatMessage]) -> std::collections::HashMap<String
     map
 }
 
-fn tool_name_of<'a>(msg: &'a ChatMessage, index: &'a std::collections::HashMap<String, String>) -> &'a str {
+fn tool_name_of<'a>(
+    msg: &'a ChatMessage,
+    index: &'a std::collections::HashMap<String, String>,
+) -> &'a str {
     match (&msg.name, &msg.tool_call_id) {
         (Some(n), _) if !n.is_empty() => n.as_str(),
         (_, Some(id)) => index.get(id).map(|s| s.as_str()).unwrap_or(""),
@@ -640,8 +661,13 @@ fn drop_stale_tool_images(messages: &mut [ChatMessage], protect_from: usize) -> 
         if i >= protect_from {
             break;
         }
-        let Some(MessageContent::Parts(parts)) = &msg.content else { continue };
-        if !parts.iter().any(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. })) {
+        let Some(MessageContent::Parts(parts)) = &msg.content else {
+            continue;
+        };
+        if !parts
+            .iter()
+            .any(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. }))
+        {
             continue;
         }
         if tool_name_of(msg, &names) != "screenshot" {
@@ -658,7 +684,10 @@ fn drop_stale_tool_images(messages: &mut [ChatMessage], protect_from: usize) -> 
     changed
 }
 
-fn sweep_stale_tool_results(messages: &[ChatMessage], cfg: &CompressionConfig) -> Option<Vec<ChatMessage>> {
+fn sweep_stale_tool_results(
+    messages: &[ChatMessage],
+    cfg: &CompressionConfig,
+) -> Option<Vec<ChatMessage>> {
     let names = tool_name_index(messages);
     // Protect the recent tail: observations the current task is relying on.
     let protect_from = messages
@@ -687,7 +716,11 @@ fn sweep_stale_tool_results(messages: &[ChatMessage], cfg: &CompressionConfig) -
         out.push(cleared);
         changed = true;
     }
-    if changed { Some(out) } else { None }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Neutral placeholder for a swept result.
@@ -768,7 +801,12 @@ fn remove_dangling_tool_outputs(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             let required: Vec<String> = msg
                 .tool_calls
                 .as_ref()
-                .map(|c| c.iter().filter(|tc| !tc.id.is_empty()).map(|tc| tc.id.clone()).collect())
+                .map(|c| {
+                    c.iter()
+                        .filter(|tc| !tc.id.is_empty())
+                        .map(|tc| tc.id.clone())
+                        .collect()
+                })
                 .unwrap_or_default();
 
             // Collect the contiguous run of tool outputs that follows.
@@ -888,11 +926,17 @@ fn build_intent_chain(messages: &[ChatMessage], first_end: usize) -> Option<Chat
         if trimmed.is_empty() || is_observation(msg) {
             continue;
         }
-        if INJECTION_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        if crate::todo::is_todo_notice(trimmed)
+            || INJECTION_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+        {
             continue;
         }
         let brief: String = trimmed.chars().take(INTENT_BRIEF_CHARS).collect();
-        let suffix = if trimmed.chars().count() > INTENT_BRIEF_CHARS { "…" } else { "" };
+        let suffix = if trimmed.chars().count() > INTENT_BRIEF_CHARS {
+            "…"
+        } else {
+            ""
+        };
         lines.push(format!("{}. {}{}", lines.len() + 1, brief, suffix));
     }
     // Fewer than two turns means no drift is possible yet; skip it rather than
@@ -1066,7 +1110,8 @@ pub fn compress(
     // `min_reserved_messages`. Without it one large file read can eat the whole
     // budget and leave the agent with a single message of history, throwing away
     // everything it had done.
-    let min_reserved_idx = (first_end).max(messages.len().saturating_sub(cfg.min_reserved_messages));
+    let min_reserved_idx =
+        (first_end).max(messages.len().saturating_sub(cfg.min_reserved_messages));
 
     let mut target_idx = target_by_count.max(target_by_tokens.min(min_reserved_idx));
     target_idx = align_start_to_tool_call_group(&messages, target_idx, first_end);
@@ -1160,7 +1205,10 @@ mod tests {
         ToolCall {
             id: id.to_string(),
             call_type: "function".into(),
-            function: FunctionCall { name: name.into(), arguments: args.into() },
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
         }
     }
 
@@ -1200,7 +1248,10 @@ mod tests {
     fn pressure_uses_the_trigger_threshold_as_denominator() {
         let c = cfg();
         let threshold = c.trigger_threshold();
-        assert_eq!(threshold, 223_000, "threshold must match the compression trigger");
+        assert_eq!(
+            threshold, 223_000,
+            "threshold must match the compression trigger"
+        );
 
         assert!((context_pressure(0, &c) - 0.0).abs() < 1e-9);
         assert!((context_pressure(threshold / 2, &c) - 0.5).abs() < 1e-6);
@@ -1215,7 +1266,10 @@ mod tests {
     fn pressure_and_cap_tighten_together() {
         let c = cfg();
         let threshold = c.trigger_threshold();
-        assert_eq!(observation_cap(context_pressure(0, &c)), OBSERVATION_CAP_RELAXED);
+        assert_eq!(
+            observation_cap(context_pressure(0, &c)),
+            OBSERVATION_CAP_RELAXED
+        );
         assert_eq!(
             observation_cap(context_pressure((threshold as f64 * 0.7) as i64, &c)),
             OBSERVATION_CAP_MODERATE
@@ -1240,7 +1294,10 @@ mod tests {
         // The threshold floors at 1 rather than reaching 0.
         assert_eq!(c.trigger_threshold(), 1);
         assert_eq!(context_pressure(10_000, &c), 1.0);
-        assert_eq!(observation_cap(context_pressure(10_000, &c)), OBSERVATION_CAP_STRICT);
+        assert_eq!(
+            observation_cap(context_pressure(10_000, &c)),
+            OBSERVATION_CAP_STRICT
+        );
         // Even with no tokens the budget is positive, so no division by zero.
         assert_eq!(context_pressure(0, &c), 0.0);
     }
@@ -1252,8 +1309,16 @@ mod tests {
     #[test]
     fn trigger_threshold_is_always_positive() {
         for ctx in [0i64, 1, 10, 1_000, 32_000, 256_000, 1_000_000] {
-            let c = CompressionConfig { context_length: ctx, ..cfg() };
-            assert!(c.trigger_threshold() >= 1, "ctx {} gave {}", ctx, c.trigger_threshold());
+            let c = CompressionConfig {
+                context_length: ctx,
+                ..cfg()
+            };
+            assert!(
+                c.trigger_threshold() >= 1,
+                "ctx {} gave {}",
+                ctx,
+                c.trigger_threshold()
+            );
         }
     }
 
@@ -1281,7 +1346,9 @@ mod tests {
     /// reusing that helper here would silently flip which half a build log keeps.
     #[test]
     fn tail_share_is_larger_than_head_share() {
-        let raw: String = (0..10_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let raw: String = (0..10_000)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
         let cap = 1_000;
         let out = truncate_observation(&raw, cap);
 
@@ -1289,7 +1356,9 @@ mod tests {
         let head_len = out[..marker].chars().count();
         // Everything after the marker line is the tail.
         let after_marker = &out[marker..];
-        let tail_len = after_marker[after_marker.rfind(']').unwrap()..].chars().count();
+        let tail_len = after_marker[after_marker.rfind(']').unwrap()..]
+            .chars()
+            .count();
 
         assert!(
             tail_len > head_len,
@@ -1312,15 +1381,15 @@ mod tests {
     #[test]
     fn kept_content_stays_within_the_cap() {
         let raw = "x".repeat(50_000);
-        for cap in [OBSERVATION_CAP_STRICT, OBSERVATION_CAP_MODERATE, OBSERVATION_CAP_RELAXED, 100] {
+        for cap in [
+            OBSERVATION_CAP_STRICT,
+            OBSERVATION_CAP_MODERATE,
+            OBSERVATION_CAP_RELAXED,
+            100,
+        ] {
             let out = truncate_observation(&raw, cap);
             let kept = out.chars().count() - marker_len(&out);
-            assert!(
-                kept <= cap + 2,
-                "cap {}: kept {} chars",
-                cap,
-                kept
-            );
+            assert!(kept <= cap + 2, "cap {}: kept {} chars", cap, kept);
         }
     }
 
@@ -1373,7 +1442,11 @@ mod tests {
         // cap=1: head rounds to 0, tail takes everything kept.
         let out = truncate_observation("abcdefghij", 1);
         assert!(!out.is_empty());
-        assert!(out.contains('j'), "tail must survive even at cap=1: {}", out);
+        assert!(
+            out.contains('j'),
+            "tail must survive even at cap=1: {}",
+            out
+        );
     }
 
     /// An empty observation becomes a visible placeholder. An empty string is
@@ -1382,7 +1455,10 @@ mod tests {
     #[test]
     fn empty_output_becomes_a_placeholder() {
         assert_eq!(sanitise_observation("", 1_000), "[No output from tool]");
-        assert_eq!(sanitise_observation("   \n\t ", 1_000), "[No output from tool]");
+        assert_eq!(
+            sanitise_observation("   \n\t ", 1_000),
+            "[No output from tool]"
+        );
         // Real content is untouched.
         assert_eq!(sanitise_observation("ok", 1_000), "ok");
         // Whitespace-padding around real content is preserved, not treated as empty.
@@ -1412,7 +1488,11 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!(omitted > 3_000, "omitted {} seems wrong for a 5000-char input", omitted);
+        assert!(
+            omitted > 3_000,
+            "omitted {} seems wrong for a 5000-char input",
+            omitted
+        );
     }
 
     fn assistant_calling(id: &str, name: &str) -> ChatMessage {
@@ -1472,7 +1552,15 @@ mod tests {
             ChatMessage::user("do a thing"),
             ChatMessage::assistant("done"),
         ];
-        let out = compress(msgs.clone(), &cfg(), 10, 100, &Calibration::default(), false, None);
+        let out = compress(
+            msgs.clone(),
+            &cfg(),
+            10,
+            100,
+            &Calibration::default(),
+            false,
+            None,
+        );
         assert!(!out.compressed, "small context must not be rewritten");
         assert_eq!(out.messages.len(), 3);
     }
@@ -1487,10 +1575,18 @@ mod tests {
         }
         let before = msgs.len();
         let swept = sweep_stale_tool_results(&msgs, &cfg()).expect("should sweep");
-        assert_eq!(swept.len(), before, "sweeping must never change message count");
+        assert_eq!(
+            swept.len(),
+            before,
+            "sweeping must never change message count"
+        );
         // Every assistant(tool_calls) still has its matching tool result.
         let cleaned = remove_dangling_tool_outputs(&swept);
-        assert_eq!(cleaned.len(), before, "no pairing may be broken by sweeping");
+        assert_eq!(
+            cleaned.len(),
+            before,
+            "no pairing may be broken by sweeping"
+        );
         assert!(swept.iter().any(|m| is_swept(m)));
     }
 
@@ -1517,7 +1613,10 @@ mod tests {
         let swept = sweep_stale_tool_results(&msgs, &cfg()).expect("old ones should sweep");
         // None of the current batch may be cleared: the model has not read them yet.
         for id in &ids {
-            let m = swept.iter().find(|m| m.tool_call_id.as_deref() == Some(id.as_str())).unwrap();
+            let m = swept
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id.as_str()))
+                .unwrap();
             assert!(!is_swept(m), "trailing batch result {id} must be protected");
         }
     }
@@ -1541,14 +1640,20 @@ mod tests {
         for i in 0..30 {
             msgs.push(assistant_calling(&format!("b{i}"), "bash"));
             let body = if i == 5 {
-                format!("Background task started. session_id=bg-abc{}", "p".repeat(5_000))
+                format!(
+                    "Background task started. session_id=bg-abc{}",
+                    "p".repeat(5_000)
+                )
             } else {
                 "r".repeat(5_000)
             };
             msgs.push(tool_msg(&format!("b{i}"), &body));
         }
         let swept = sweep_stale_tool_results(&msgs, &cfg()).unwrap();
-        let handle = swept.iter().find(|m| m.tool_call_id.as_deref() == Some("b5")).unwrap();
+        let handle = swept
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("b5"))
+            .unwrap();
         assert!(!is_swept(handle), "one-shot background handle must survive");
         assert!(handle.content_text().contains("session_id=bg-abc"));
     }
@@ -1574,8 +1679,11 @@ mod tests {
             if let Some(calls) = &m.tool_calls {
                 for tc in calls {
                     assert!(
-                        messages.iter().any(|o| o.tool_call_id.as_deref() == Some(tc.id.as_str())),
-                        "missing tool output for {}", tc.id
+                        messages
+                            .iter()
+                            .any(|o| o.tool_call_id.as_deref() == Some(tc.id.as_str())),
+                        "missing tool output for {}",
+                        tc.id
                     );
                 }
             }
@@ -1589,7 +1697,10 @@ mod tests {
     /// (≈2250 tokens each) lands near 270K. A smaller fixture silently tests
     /// nothing: compression never runs and every assertion passes vacuously.
     fn big_history(tool: &str) -> Vec<ChatMessage> {
-        let mut msgs = vec![ChatMessage::system("sys"), ChatMessage::user("original task")];
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("original task"),
+        ];
         for i in 0..120 {
             msgs.push(assistant_calling(&format!("c{i}"), tool));
             msgs.push(tool_msg(&format!("c{i}"), &"x".repeat(9_000)));
@@ -1603,9 +1714,23 @@ mod tests {
         // `write` is not sweepable, so the free tier cannot help and the real
         // message-removal path runs — the one that can actually orphan a result.
         let msgs = big_history("write");
-        let out = compress(msgs.clone(), &cfg(), 500, 2_000, &Calibration::default(), false, None);
-        assert!(out.compressed, "270K tokens against a 223K trigger must compress");
-        assert!(out.after_count < msgs.len(), "trimming must remove messages");
+        let out = compress(
+            msgs.clone(),
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
+        assert!(
+            out.compressed,
+            "270K tokens against a 223K trigger must compress"
+        );
+        assert!(
+            out.after_count < msgs.len(),
+            "trimming must remove messages"
+        );
         assert_pairing(&out.messages);
     }
 
@@ -1613,7 +1738,15 @@ mod tests {
     fn sweep_path_never_emits_orphan_tool_results() {
         // `read` is sweepable: the free tier handles it without removing anything.
         let msgs = big_history("read");
-        let out = compress(msgs.clone(), &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs.clone(),
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
         assert!(out.compressed);
         assert_pairing(&out.messages);
     }
@@ -1621,10 +1754,20 @@ mod tests {
     #[test]
     fn compression_actually_reduces_tokens() {
         let msgs = big_history("write");
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
         assert!(
             out.after_tokens < out.before_tokens,
-            "compression must reduce the estimate: {} -> {}", out.before_tokens, out.after_tokens
+            "compression must reduce the estimate: {} -> {}",
+            out.before_tokens,
+            out.after_tokens
         );
     }
 
@@ -1638,7 +1781,15 @@ mod tests {
             msgs.push(assistant_calling(&format!("c{i}"), "read"));
             msgs.push(tool_msg(&format!("c{i}"), &"x".repeat(9_000)));
         }
-        let out = compress(msgs, &cfg(), 100, 1_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            100,
+            1_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
         assert_eq!(out.messages[0].content_text(), "SYSTEM PROMPT");
         assert_eq!(out.messages[1].content_text(), "THE ORIGINAL QUESTION");
     }
@@ -1654,7 +1805,10 @@ mod tests {
         let budget = cfg().trigger_threshold();
         assert!(enforce_per_message_cap(&mut msgs, budget));
         let t = estimate_message(&msgs[3]);
-        assert!(t <= budget, "capped message {t} must fit in budget {budget}");
+        assert!(
+            t <= budget,
+            "capped message {t} must fit in budget {budget}"
+        );
     }
 
     #[test]
@@ -1671,13 +1825,40 @@ mod tests {
         let msgs = vec![ChatMessage::system("s"); 10];
         let base = estimate_tokens(&msgs, 0, 0);
         // Wildly high real value → factor clamps at 2.0.
-        let hi = calibrate(&msgs, base, &Calibration { real_tokens: base * 100, real_message_count: 10 }, 0, 0);
+        let hi = calibrate(
+            &msgs,
+            base,
+            &Calibration {
+                real_tokens: base * 100,
+                real_message_count: 10,
+            },
+            0,
+            0,
+        );
         assert_eq!(hi, base * 2);
         // Wildly low → clamps at 0.5.
-        let lo = calibrate(&msgs, base, &Calibration { real_tokens: 1, real_message_count: 10 }, 0, 0);
+        let lo = calibrate(
+            &msgs,
+            base,
+            &Calibration {
+                real_tokens: 1,
+                real_message_count: 10,
+            },
+            0,
+            0,
+        );
         assert_eq!(lo, (base as f64 * 0.5) as i64);
         // Anchor describes more messages than we now have → untrusted.
-        let skip = calibrate(&msgs, base, &Calibration { real_tokens: base * 4, real_message_count: 50 }, 0, 0);
+        let skip = calibrate(
+            &msgs,
+            base,
+            &Calibration {
+                real_tokens: base * 4,
+                real_message_count: 50,
+            },
+            0,
+            0,
+        );
         assert_eq!(skip, base);
     }
 
@@ -1693,17 +1874,27 @@ mod tests {
             ChatMessage::user("second ask"),
             ChatMessage::assistant("ok"),
             ChatMessage::user("[System Notice: Loop Detected] blah"),
+            ChatMessage::user("[Progress Reminder] stale checklist"),
+            ChatMessage::user("[TODO Resume Calibration] resume checklist"),
             ChatMessage::user("third ask"),
         ];
         let chain = build_intent_chain(&msgs, first_chain_end(&msgs)).expect("two real asks");
         let text = chain.content_text();
         assert!(text.contains("second ask"));
         assert!(text.contains("third ask"));
-        assert!(!text.contains("Self-Reflection"), "engine injections are not user intent");
-        assert!(!text.contains("Loop Detected"), "engine injections are not user intent");
+        assert!(
+            !text.contains("Self-Reflection"),
+            "engine injections are not user intent"
+        );
+        assert!(
+            !text.contains("Loop Detected"),
+            "engine injections are not user intent"
+        );
         // The first ask belongs to the protected first chain, so it is not
         // repeated here.
         assert!(!text.contains("first ask"));
+        assert!(!text.contains("stale checklist"));
+        assert!(!text.contains("resume checklist"));
     }
 
     #[test]
@@ -1746,8 +1937,14 @@ mod tests {
         let text = chain.content_text();
         assert!(text.contains("second ask"));
         assert!(text.contains("third ask"));
-        assert!(!text.contains("自我反思"), "legacy CN injection leaked: {text}");
-        assert!(!text.contains("潜在循环"), "legacy CN injection leaked: {text}");
+        assert!(
+            !text.contains("自我反思"),
+            "legacy CN injection leaked: {text}"
+        );
+        assert!(
+            !text.contains("潜在循环"),
+            "legacy CN injection leaked: {text}"
+        );
     }
 
     /// 同样地：已清扫的工具结果会以占位符形态持久化进快照。旧内核写的是中文前缀，
@@ -1775,8 +1972,12 @@ mod tests {
             tool_msg("c1", "ok"),
         ];
         let cleaned = remove_dangling_tool_outputs(&msgs);
-        assert!(!cleaned.iter().any(|m| m.tool_call_id.as_deref() == Some("orphan")));
-        assert!(cleaned.iter().any(|m| m.tool_call_id.as_deref() == Some("c1")));
+        assert!(!cleaned
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("orphan")));
+        assert!(cleaned
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("c1")));
     }
 
     #[test]
@@ -1837,7 +2038,9 @@ mod tests {
         assert!(out.compressed);
         let joined: Vec<String> = out.messages.iter().map(|m| m.content_text()).collect();
         assert!(
-            joined.iter().any(|t| t.contains("only keep the migration conclusions")),
+            joined
+                .iter()
+                .any(|t| t.contains("only keep the migration conclusions")),
             "the focus text must survive into the compressed history"
         );
         assert!(
@@ -1851,10 +2054,20 @@ mod tests {
     #[test]
     fn no_focus_adds_no_focus_turn() {
         let msgs = big_history("write");
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), true, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            true,
+            None,
+        );
         assert!(out.compressed);
         assert!(
-            !out.messages.iter().any(|m| m.content_text().contains("Compact Focus")),
+            !out.messages
+                .iter()
+                .any(|m| m.content_text().contains("Compact Focus")),
             "without a focus there must be no focus turn"
         );
     }
@@ -1864,9 +2077,19 @@ mod tests {
         // `/compact` with only whitespace args parses to None upstream, but the
         // compressor must not inject an empty directive if one slips through.
         let msgs = big_history("write");
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), true, Some("   "));
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            true,
+            Some("   "),
+        );
         assert!(
-            !out.messages.iter().any(|m| m.content_text().contains("Compact Focus")),
+            !out.messages
+                .iter()
+                .any(|m| m.content_text().contains("Compact Focus")),
             "a whitespace-only focus must not produce a focus turn"
         );
     }
@@ -1881,9 +2104,19 @@ mod tests {
             ChatMessage::user("task"),
             ChatMessage::assistant("answer"),
         ];
-        let out = compress(msgs, &cfg(), 10, 100, &Calibration::default(), true, Some("keep X"));
+        let out = compress(
+            msgs,
+            &cfg(),
+            10,
+            100,
+            &Calibration::default(),
+            true,
+            Some("keep X"),
+        );
         assert!(
-            out.messages.iter().any(|m| m.content_text().contains("keep X")),
+            out.messages
+                .iter()
+                .any(|m| m.content_text().contains("keep X")),
             "a forced compact on a small history must still honour the focus"
         );
     }
@@ -1910,13 +2143,15 @@ mod tests {
             "the sweep tier must report compression when it fires"
         );
         assert!(
-            out.messages
-                .iter()
-                .any(|m| m.content_text().contains("prioritise the deployment section")),
+            out.messages.iter().any(|m| m
+                .content_text()
+                .contains("prioritise the deployment section")),
             "the focus must land in the retained window even when the sweep alone suffices"
         );
         assert!(
-            out.messages.iter().any(|m| m.content_text().contains("Compact Focus")),
+            out.messages
+                .iter()
+                .any(|m| m.content_text().contains("Compact Focus")),
             "the focus turn must be labelled as a directive on the sweep path too"
         );
         assert_pairing(&out.messages);
@@ -1926,11 +2161,7 @@ mod tests {
 
     /// 一条携带图片的 tool 结果（截图）。
     fn shot_result(id: &str, text: &str) -> ChatMessage {
-        ChatMessage::tool_result_with_images(
-            id,
-            text,
-            vec!["data:image/png;base64,AAAA".into()],
-        )
+        ChatMessage::tool_result_with_images(id, text, vec!["data:image/png;base64,AAAA".into()])
     }
 
     /// 旧截图的像素必须被丢掉，即使**完全没有超预算**。
@@ -1953,11 +2184,22 @@ mod tests {
             )]));
             msgs.push(shot_result(&format!("c{i}"), &format!("frame {i}")));
         }
-        let before_images: usize = msgs.iter().filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false)).count();
+        let before_images: usize = msgs
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
         assert_eq!(before_images, 12);
 
         // 不 force：预算远未超限，早退分支必须也照样清理。
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
 
         let after_images: usize = out
             .messages
@@ -1968,10 +2210,15 @@ mod tests {
             after_images < before_images,
             "old screenshot payloads must be dropped: {before_images} -> {after_images}"
         );
-        assert!(after_images > 0, "the newest screenshots must survive: {after_images}");
+        assert!(
+            after_images > 0,
+            "the newest screenshots must survive: {after_images}"
+        );
         // 替代文本必须说清发生了什么，否则模型会以为它还看得见那块屏幕。
         assert!(
-            out.messages.iter().any(|m| m.content_text().contains("image payload dropped")),
+            out.messages
+                .iter()
+                .any(|m| m.content_text().contains("image payload dropped")),
             "the model must be told the pixels are gone"
         );
         assert_pairing(&out.messages);
@@ -1982,10 +2229,22 @@ mod tests {
     fn dropping_stale_images_preserves_tool_pairing() {
         let mut msgs = vec![ChatMessage::user("go")];
         for i in 0..8 {
-            msgs.push(ChatMessage::assistant_with_tools(vec![call(&format!("c{i}"), "screenshot", "{}")]));
+            msgs.push(ChatMessage::assistant_with_tools(vec![call(
+                &format!("c{i}"),
+                "screenshot",
+                "{}",
+            )]));
             msgs.push(shot_result(&format!("c{i}"), "frame"));
         }
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
         assert_pairing(&out.messages);
         // 每条 tool 结果仍然存在（只是变成纯文本），id 不变。
         let tool_ids: Vec<String> = out
@@ -1994,7 +2253,11 @@ mod tests {
             .filter(|m| m.role == Role::Tool)
             .filter_map(|m| m.tool_call_id.clone())
             .collect();
-        assert_eq!(tool_ids.len(), 8, "every tool result must survive: {tool_ids:?}");
+        assert_eq!(
+            tool_ids.len(),
+            8,
+            "every tool result must survive: {tool_ids:?}"
+        );
     }
 
     /// 没有图片的消息必须逐字节不变——这个函数只该动带图的消息。
@@ -2005,10 +2268,22 @@ mod tests {
             ChatMessage::assistant("plain answer"),
             ChatMessage::tool_result("c1", "plain observation"),
         ];
-        let out = compress(msgs.clone(), &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs.clone(),
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
         assert_eq!(out.messages.len(), msgs.len());
         for (a, b) in out.messages.iter().zip(msgs.iter()) {
-            assert_eq!(a.content_text(), b.content_text(), "text-only content must not change");
+            assert_eq!(
+                a.content_text(),
+                b.content_text(),
+                "text-only content must not change"
+            );
         }
     }
 
@@ -2039,16 +2314,29 @@ mod tests {
             .count();
         assert_eq!(before, 12);
 
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
 
         let after: usize = out
             .messages
             .iter()
             .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
             .count();
-        assert_eq!(after, before, "read images must survive the screenshot drop: {before} -> {after}");
+        assert_eq!(
+            after, before,
+            "read images must survive the screenshot drop: {before} -> {after}"
+        );
         assert!(
-            !out.messages.iter().any(|m| m.content_text().contains("image payload dropped")),
+            !out.messages
+                .iter()
+                .any(|m| m.content_text().contains("image payload dropped")),
             "no read result may be told it was a stale screenshot"
         );
         assert_pairing(&out.messages);
@@ -2075,12 +2363,23 @@ mod tests {
             .iter()
             .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
             .count();
-        let out = compress(msgs, &cfg(), 500, 2_000, &Calibration::default(), false, None);
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
         let after: usize = out
             .messages
             .iter()
             .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
             .count();
-        assert_eq!(after, before, "an image whose tool cannot be identified must be kept: {before} -> {after}");
+        assert_eq!(
+            after, before,
+            "an image whose tool cannot be identified must be kept: {before} -> {after}"
+        );
     }
 }

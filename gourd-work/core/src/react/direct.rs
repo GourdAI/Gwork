@@ -221,9 +221,15 @@ mod tests {
 
     #[async_trait]
     impl Tool for MockTask {
-        fn name(&self) -> &str { "task" }
-        fn description(&self) -> &str { "mock task" }
-        fn parameters_schema(&self) -> serde_json::Value { serde_json::json!({"type":"object"}) }
+        fn name(&self) -> &str {
+            "task"
+        }
+        fn description(&self) -> &str {
+            "mock task"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
 
         async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -239,7 +245,11 @@ mod tests {
         }
     }
 
-    async fn mock_model() -> (u16, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>, tokio::task::JoinHandle<()>) {
+    async fn mock_model() -> (
+        u16,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -248,17 +258,29 @@ mod tests {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 16 * 1024];
                 for _ in 0..64 {
-                    match tokio::time::timeout(std::time::Duration::from_millis(100), socket.read(&mut buf)).await {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(100),
+                        socket.read(&mut buf),
+                    )
+                    .await
+                    {
                         Ok(Ok(n)) if n > 0 => request.extend_from_slice(&buf[..n]),
                         _ => break,
                     }
                     if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                         let headers = String::from_utf8_lossy(&request[..header_end]);
-                        let body_len = headers.lines().find_map(|line| {
-                            let (key, value) = line.split_once(':')?;
-                            key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
-                        }).unwrap_or(0);
-                        if request.len() >= header_end + 4 + body_len { break; }
+                        let body_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= header_end + 4 + body_len {
+                            break;
+                        }
                     }
                 }
                 let _ = seen_tx.send(request);
@@ -277,7 +299,11 @@ mod tests {
         (port, seen_rx, server)
     }
 
-    fn config(port: u16, outcome: MockOutcome, allow_task: bool) -> (ReActConfig, Arc<AtomicUsize>, Arc<ToolRegistry>) {
+    fn config(
+        port: u16,
+        outcome: MockOutcome,
+        allow_task: bool,
+    ) -> (ReActConfig, Arc<AtomicUsize>, Arc<ToolRegistry>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut settings = Settings::default();
         if !allow_task {
@@ -302,7 +328,10 @@ mod tests {
             ..ReActConfig::default()
         };
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(MockTask { calls: calls.clone(), outcome }));
+        registry.register(Arc::new(MockTask {
+            calls: calls.clone(),
+            outcome,
+        }));
         (config, calls, Arc::new(registry))
     }
 
@@ -314,7 +343,10 @@ mod tests {
     }
 
     fn history() -> Vec<ChatMessage> {
-        vec![ChatMessage::system("system"), ChatMessage::user("/explore /audit inspect")]
+        vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("/explore /audit inspect"),
+        ]
     }
 
     #[tokio::test]
@@ -323,24 +355,56 @@ mod tests {
         let (config, calls, registry) = config(port, MockOutcome::Success, true);
         let agent = super::super::ReActAgent::new(registry);
         let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
-        let result = agent.run_with_direct_subagent(
-            &config, history(), tx, tokio_util::sync::CancellationToken::new(),
-            Some(direct_request("/audit inspect")),
-        ).await;
-        assert_eq!(result.stop_reason, StopReason::Completed, "{}", result.final_answer);
+        let result = agent
+            .run_with_direct_subagent(
+                &config,
+                history(),
+                tx,
+                tokio_util::sync::CancellationToken::new(),
+                Some(direct_request("/audit inspect")),
+            )
+            .await;
+        assert_eq!(
+            result.stop_reason,
+            StopReason::Completed,
+            "{}",
+            result.final_answer
+        );
         assert_eq!(result.final_answer, "main summary");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "direct route must invoke task exactly once");
-        let request = requests.try_recv().expect("main model should be called after the task");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "direct route must invoke task exactly once"
+        );
+        let request = requests
+            .try_recv()
+            .expect("main model should be called after the task");
         let request = String::from_utf8_lossy(&request);
-        let body: serde_json::Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         let messages = body["messages"].as_array().unwrap();
-        let assistant_call = messages.iter().find(|m| m["role"] == "assistant" && m["tool_calls"].is_array()).unwrap();
+        let assistant_call = messages
+            .iter()
+            .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+            .unwrap();
         assert_eq!(assistant_call["tool_calls"][0]["function"]["name"], "task");
         let call_id = assistant_call["tool_calls"][0]["id"].as_str().unwrap();
-        let result_message = messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id).unwrap();
-        assert!(result_message["content"].as_str().unwrap().contains("mock sub-agent result"));
-        assert!(messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().unwrap().contains("/audit inspect")), "skill command remains user context");
-        let frame_types: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok()).map(|f| f.frame_type).collect();
+        let result_message = messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+            .unwrap();
+        assert!(result_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("mock sub-agent result"));
+        assert!(
+            messages.iter().any(|m| m["role"] == "user"
+                && m["content"].as_str().unwrap().contains("/audit inspect")),
+            "skill command remains user context"
+        );
+        let frame_types: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok())
+            .map(|f| f.frame_type)
+            .collect();
         assert!(frame_types.iter().any(|t| t == "action_start"));
         assert!(frame_types.iter().any(|t| t == "action_end"));
         server.abort();
@@ -352,16 +416,34 @@ mod tests {
         let (config, calls, registry) = config(port, MockOutcome::Failure, true);
         let agent = super::super::ReActAgent::new(registry);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let result = agent.run_with_direct_subagent(
-            &config, history(), tx, tokio_util::sync::CancellationToken::new(),
-            Some(direct_request("do work")),
-        ).await;
+        let result = agent
+            .run_with_direct_subagent(
+                &config,
+                history(),
+                tx,
+                tokio_util::sync::CancellationToken::new(),
+                Some(direct_request("do work")),
+            )
+            .await;
         assert_eq!(result.stop_reason, StopReason::Error);
         assert!(result.final_answer.contains("mock task failure"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(requests.try_recv().is_err(), "failed task must not ask the model to pretend it ran");
-        let call_id = result.messages.iter().find_map(|m| m.tool_calls.as_ref()?.first().map(|c| c.id.as_str())).unwrap();
-        assert!(result.messages.iter().any(|m| m.tool_call_id.as_deref() == Some(call_id)), "failure still persists the actual tool result");
+        assert!(
+            requests.try_recv().is_err(),
+            "failed task must not ask the model to pretend it ran"
+        );
+        let call_id = result
+            .messages
+            .iter()
+            .find_map(|m| m.tool_calls.as_ref()?.first().map(|c| c.id.as_str()))
+            .unwrap();
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some(call_id)),
+            "failure still persists the actual tool result"
+        );
         server.abort();
     }
 
@@ -377,13 +459,22 @@ mod tests {
             cancel_later.cancel();
         });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let result = agent.run_with_direct_subagent(
-            &config, history(), tx, cancel, Some(direct_request("do work")),
-        ).await;
+        let result = agent
+            .run_with_direct_subagent(
+                &config,
+                history(),
+                tx,
+                cancel,
+                Some(direct_request("do work")),
+            )
+            .await;
         trigger.await.unwrap();
         assert_eq!(result.stop_reason, StopReason::Cancelled);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(requests.try_recv().is_err(), "cancelled direct task must not reach the model");
+        assert!(
+            requests.try_recv().is_err(),
+            "cancelled direct task must not reach the model"
+        );
         server.abort();
     }
 
@@ -393,14 +484,26 @@ mod tests {
         let (config, calls, registry) = config(port, MockOutcome::Success, false);
         let agent = super::super::ReActAgent::new(registry);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let result = agent.run_with_direct_subagent(
-            &config, history(), tx, tokio_util::sync::CancellationToken::new(),
-            Some(direct_request("do work")),
-        ).await;
+        let result = agent
+            .run_with_direct_subagent(
+                &config,
+                history(),
+                tx,
+                tokio_util::sync::CancellationToken::new(),
+                Some(direct_request("do work")),
+            )
+            .await;
         assert_eq!(result.stop_reason, StopReason::Error);
         assert!(result.final_answer.contains("权限不允许 task"));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "permission check must happen before registry execution");
-        assert!(requests.try_recv().is_err(), "permission refusal must not fall through to model delegation");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "permission check must happen before registry execution"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "permission refusal must not fall through to model delegation"
+        );
         server.abort();
     }
 }

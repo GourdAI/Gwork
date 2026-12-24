@@ -307,6 +307,7 @@ async fn main() -> Result<()> {
             // to point per-session artefacts at; `todowrite` falls back to the
             // workspace path (see `ToolContext::todo_file`).
             session_dir: None,
+            root_session_dir: None,
             model: model.clone(),
             settings: settings.clone(),
             access_mode: "full".into(),

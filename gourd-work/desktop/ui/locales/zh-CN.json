@@ -887,6 +887,8 @@
       "please_input_name": "请输入任务名称",
       "please_input_prompt": "请输入任务指令",
       "please_fill_time": "请填写执行时间",
+      "interval_not_exact": "该间隔无法用 cron 精确表达：分钟请选 1/2/3/4/5/6/10/12/15/20/30，小时请选 1/2/3/4/6/8/12/24",
+      "cron_utc_hint": "自定义表达式按 UTC 解释（与移动端同一口径）；上方「每天 / 按间隔」会自动换算成本地时间",
       "updated": "已更新",
       "update_failed": "更新失败",
       "created": "已创建",

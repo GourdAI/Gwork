@@ -1,6 +1,6 @@
 ﻿/* automation.css — 自动化（定时任务）独立主视图
- * 命名前缀 .automation- / .auto-，避免与侧栏 .loop-item（app.css:95/714 两处定义）冲突。
- * 仅调度 tab / 星期按钮复用 app.css 既有的 .loop-schedule-* / .loop-weekday-* 规则。
+ * 命名前缀 .automation- / .auto-，避免与侧栏 .scheduled-item（app.css:95/714 两处定义）冲突。
+ * 仅调度 tab / 星期按钮复用 app.css 既有的 .scheduled-schedule-* / .scheduled-weekday-* 规则。
  */
 
 /* ===== 视图容器（照 .chat-view 模式：基线 none + .active 显示） ===== */
@@ -121,6 +121,8 @@ body.code-mode .automation-view { display: none !important; }
 .auto-input:focus { border-color: var(--accent); }
 .auto-input-sm { width: 140px; }
 .auto-input-xs { width: 88px; }
+/* 表单里的说明小字（如「自定义 cron 按 UTC 解释」） */
+.auto-form-hint { font-size: 11px; line-height: 1.5; color: var(--text-secondary); opacity: .85; }
 
 /* ---- layui select 统一范式（外层 .layui-form 包裹；面板样式由 settings.css:765-1002 全局适配） ---- */
 .auto-select-wrap { width: 100%; }

@@ -178,19 +178,24 @@ $theme-palette: (
    rice-ui 把 .rice-theme-* 挂在组件根节点（libs/use/useNamespace 的 theme() 只返回 rice-theme-*），
    页面根 / <theme-root> 只挂 themeClass（.theme-light / .theme-dark），两个类从来不在同一个元素上
    —— 桥接实际上一次都没生效过（verify 只查变量文本，所以一直是假绿）。
-   改成【后代选择器】：.theme-dark 的后代里带 .rice-theme-* 的那个元素（就是 rice 组件根节点本身），
-   权重 (0,2,0) 仍压过插件 variables.css 的 .rice-theme-*（0,1,0），不依赖样式表打包顺序；
-   --color-* 由 themeClass 注入后按继承落到 rice 根节点，var(--color-*) 能解析。
-   四种组合都列：rice 主题（useTheme 的 setTheme 同步）与自有主题可能短暂或长期不同步，
-   只要祖先有 theme-* 就按自有主题上色，不会再落回 rice 自带亮色。
-   ⚠ 主色那套生效后，rice-button type=primary 的底色变成近白（暗色 --color-primary #e4e4e7），
+   ⚠ 想改成后代选择器（.theme-dark .rice-theme-dark）让它真正生效是【走不通的，别再试】：
+   uvue 的 UCSS 只支持 classname 选择器，后代 / 子代 / 兄弟组合器一律报 Invalid selector
+   （见 https://doc.dcloud.net.cn/uni-app-x/css/common/selector.html#selector）。
+   2026-12-23 实测：这类选择器会让打包在本地编译阶段直接失败
+   （[uts] Cannot read properties of undefined (reading '_decoded') —— HBuilderX 的 CSS 警告上报
+   路径拿不到 cssSourceMap 就崩，错误只指向 theme.scss，看不出是选择器问题）。
+   而只写 `.theme-dark { --rice-primary-color: ... }` 同样无效：rice 组件根节点自己声明的
+   --rice-*（.rice-theme-*，0,1,0）会压过祖先继承下来的值。
+   所以这里维持同元素双类（能编译、但不命中）。真要让 rice 跟随自有主题，只有两条路：
+   在 useTheme 里给 rice 根节点补挂 themeClass，或改插件变量表（第三方只读）。
+   ⚠ 一旦桥接生效，rice-button type=primary 的底色变成近白（暗色 --color-primary #e4e4e7），
    而它的默认文字走 --rice-text-color-white（暗色 #f5f5f5）= 浅底浅字；
    调用点必须自带 text-color="var(--color-text-inverse)"（见 app-plus-sheet 的两个主按钮），
    新加 rice-button primary 时照抄。 */
-.theme-light .rice-theme-light,
-.theme-light .rice-theme-dark,
-.theme-dark .rice-theme-light,
-.theme-dark .rice-theme-dark {
+.theme-light.rice-theme-light,
+.theme-light.rice-theme-dark,
+.theme-dark.rice-theme-light,
+.theme-dark.rice-theme-dark {
 	--rice-primary-color: var(--color-primary);
 	--rice-primary-color-1: var(--color-brand-soft);
 	--rice-primary-color-7: var(--color-primary-press);

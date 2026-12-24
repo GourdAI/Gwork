@@ -1,4 +1,4 @@
-﻿//! `mcp::market` — 魔搭 ModelScope MCP 广场适配器（连接器页的默认目录源）。
+//! `mcp::market` — 魔搭 ModelScope MCP 广场适配器（连接器页的默认目录源）。
 //!
 //! 上游契约（实测，匿名可用，无需 Token）：
 //! * 列表/搜索：`PUT https://www.modelscope.cn/openapi/v1/mcp/servers`
@@ -22,8 +22,8 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-pub use super::market_http::{MAX_API_BODY_BYTES, USER_AGENT};
 use super::market_http;
+pub use super::market_http::{MAX_API_BODY_BYTES, USER_AGENT};
 
 pub const LIST_URL: &str = "https://www.modelscope.cn/openapi/v1/mcp/servers";
 pub const MAX_SCAN: i64 = 100;
@@ -37,8 +37,7 @@ pub fn detail_url(id: &str) -> String {
 pub fn encode_path_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() * 2);
     for b in raw.as_bytes() {
-        let unreserved = b.is_ascii_alphanumeric()
-            || matches!(*b, b'-' | b'_' | b'.' | b'~');
+        let unreserved = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
         if unreserved {
             out.push(*b as char);
         } else {
@@ -51,7 +50,11 @@ pub fn encode_path_segment(raw: &str) -> String {
 /// 分页钳制：`1 <= page_size <= 100` 且 `page * page_size <= 100`。
 /// 上游对越界请求直接报错，因此这里在发请求前就把窗口收进允许范围。
 pub fn clamp_paging(page: i64, page_size: i64) -> (i64, i64) {
-    let size = if page_size < 1 { 20 } else { page_size.min(MAX_SCAN) };
+    let size = if page_size < 1 {
+        20
+    } else {
+        page_size.min(MAX_SCAN)
+    };
     let max_page = (MAX_SCAN / size).max(1);
     let p = if page < 1 { 1 } else { page.min(max_page) };
     (p, size)
@@ -169,7 +172,9 @@ impl ReqwestMcpMarketHttp {
         // 执行一次，落在常量路径上，不再是「每次请求都可能 panic 整个进程」——
         // 那会绕过本模块 `failure()` 统一信封的契约。
         // 与 `skills::market` 的单例做法保持一致。
-        Self { client: market_http::client() }
+        Self {
+            client: market_http::client(),
+        }
     }
 }
 
@@ -245,13 +250,7 @@ impl<H: McpMarketHttp> ModelscopeMcpMarket<H> {
 
     /// `PUT /openapi/v1/mcp/servers` → `{total_count, mcp_server_list, page_number, page_size}`。
     pub async fn servers(&self, q: &ServerQuery) -> Result<Value, String> {
-        let body = list_body(
-            &q.search,
-            q.page,
-            q.page_size,
-            &q.category,
-            q.hosted,
-        );
+        let body = list_body(&q.search, q.page, q.page_size, &q.category, q.hosted);
         let (status, raw) = self.http.put_json(LIST_URL, &body).await?;
         let data = Self::unpack(status, raw)?;
         let (page, size) = clamp_paging(q.page, q.page_size);
@@ -347,7 +346,10 @@ mod tests {
 
         // 纯空白同样视为未选分类
         let blank = list_body("", 1, 20, "   ", false);
-        assert!(blank["filter"].get("category").is_none(), "空白 category 也必须省略");
+        assert!(
+            blank["filter"].get("category").is_none(),
+            "空白 category 也必须省略"
+        );
 
         // 真正选了分类时才发该键，且原值不被 trim 破坏语义。
         // 用 location-services（实测 163 条的真实 key），不要用已剔除的 location-and-maps。
@@ -355,7 +357,10 @@ mod tests {
         assert_eq!(picked["filter"]["category"], json!("location-services"));
 
         // hosted 开关必须始终存在（上游靠它区分 7993 / 4806）
-        assert_eq!(list_body("", 1, 20, "", true)["filter"]["is_hosted"], json!(true));
+        assert_eq!(
+            list_body("", 1, 20, "", true)["filter"]["is_hosted"],
+            json!(true)
+        );
     }
 
     /// P0 回归护栏：上游对**不认识的** `filter.category` 不报错，只静默返回
@@ -382,20 +387,45 @@ mod tests {
                 key
             );
             // 每个分类都必须有中英文名，否则非中文界面会露出空 chip
-            assert!(!c["name"].as_str().unwrap_or("").is_empty(), "{} 缺英文名", key);
-            assert!(!c["nameZh"].as_str().unwrap_or("").is_empty(), "{} 缺中文名", key);
+            assert!(
+                !c["name"].as_str().unwrap_or("").is_empty(),
+                "{} 缺英文名",
+                key
+            );
+            assert!(
+                !c["nameZh"].as_str().unwrap_or("").is_empty(),
+                "{} 缺中文名",
+                key
+            );
         }
 
         // 上游实测存在的真实分类必须都在表里（缺一个就少一个可用筛选维度）
         let real = [
-            "developer-tools", "search", "other", "browser-automation", "databases",
-            "knowledge-and-memory", "research-and-data", "communication", "file-systems",
-            "finance", "cloud-platforms", "os-automation", "entertainment-and-media",
-            "image-and-video-processing", "note-taking", "version-control",
-            "location-services", "art-and-culture",
+            "developer-tools",
+            "search",
+            "other",
+            "browser-automation",
+            "databases",
+            "knowledge-and-memory",
+            "research-and-data",
+            "communication",
+            "file-systems",
+            "finance",
+            "cloud-platforms",
+            "os-automation",
+            "entertainment-and-media",
+            "image-and-video-processing",
+            "note-taking",
+            "version-control",
+            "location-services",
+            "art-and-culture",
         ];
         for k in real {
-            assert!(seen.contains(k), "上游实测存在的分类 {} 缺失于 categories()", k);
+            assert!(
+                seen.contains(k),
+                "上游实测存在的分类 {} 缺失于 categories()",
+                k
+            );
         }
     }
 

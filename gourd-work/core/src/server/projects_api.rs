@@ -25,7 +25,10 @@ pub async fn list(State(_state): State<Arc<AppState>>) -> Json<serde_json::Value
 
 /// 注册表成功变更后通知列表订阅者（移动端侧栏的「工作空间」分组直接来自这份清单）。
 /// 失败分支不广播：注册表没变，没必要让他端白拉一次。
-async fn respond_changed(state: &Arc<AppState>, r: Result<Vec<projects::Project>, ApiError>) -> Json<serde_json::Value> {
+async fn respond_changed(
+    state: &Arc<AppState>,
+    r: Result<Vec<projects::Project>, ApiError>,
+) -> Json<serde_json::Value> {
     if r.is_ok() {
         broadcast_session_list_changed(state, SessionListReason::Project, "").await;
     }
@@ -51,12 +54,18 @@ pub struct ProjectBody {
 }
 
 /// POST /web/chat/projects/add — register an existing directory (upsert + front).
-pub async fn add(State(state): State<Arc<AppState>>, Json(body): Json<ProjectBody>) -> Json<serde_json::Value> {
+pub async fn add(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ProjectBody>,
+) -> Json<serde_json::Value> {
     respond_changed(&state, projects::add_project(&body.path, &body.name)).await
 }
 
 /// POST /web/chat/projects/create — create a directory and register it.
-pub async fn create(State(state): State<Arc<AppState>>, Json(body): Json<ProjectBody>) -> Json<serde_json::Value> {
+pub async fn create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ProjectBody>,
+) -> Json<serde_json::Value> {
     respond_changed(&state, projects::create_project(&body.parent, &body.name)).await
 }
 
@@ -67,7 +76,9 @@ pub async fn create(State(state): State<Arc<AppState>>, Json(body): Json<Project
 /// the workspace dropdown with junk entries.
 pub async fn mkdir(Json(body): Json<ProjectBody>) -> Json<serde_json::Value> {
     match projects::mkdir(&body.parent, &body.name) {
-        Ok((path, name)) => Json(serde_json::json!({"code": 200, "data": {"path": path, "name": name}})),
+        Ok((path, name)) => {
+            Json(serde_json::json!({"code": 200, "data": {"path": path, "name": name}}))
+        }
         Err(e) => Json(e.to_json()),
     }
 }
@@ -91,12 +102,18 @@ pub async fn browse(Query(q): Query<BrowseQuery>) -> Json<serde_json::Value> {
 }
 
 /// POST /web/chat/projects/remove — unregister (does not delete files).
-pub async fn remove(State(state): State<Arc<AppState>>, Json(body): Json<ProjectBody>) -> Json<serde_json::Value> {
+pub async fn remove(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ProjectBody>,
+) -> Json<serde_json::Value> {
     respond_changed(&state, projects::remove_project(&body.path)).await
 }
 
 /// POST /web/chat/projects/rename — change the display name in place.
-pub async fn rename(State(state): State<Arc<AppState>>, Json(body): Json<ProjectBody>) -> Json<serde_json::Value> {
+pub async fn rename(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ProjectBody>,
+) -> Json<serde_json::Value> {
     respond_changed(&state, projects::rename_project(&body.path, &body.name)).await
 }
 

@@ -36,6 +36,7 @@ function appendUserMessage(sess, text, imageDataUrls, fileAttachments, createdAt
         var imgWrap = $('<div>').addClass('user-attach-imgs')[0];
         for (var i = 0; i < imageDataUrls.length; i++) {
             var img = $('<img>').attr('src', imageDataUrls[i].dataUrl || imageDataUrls[i])
+                .attr('loading', 'lazy').attr('decoding', 'async')
                 .attr('style', 'max-height:120px;max-width:200px;border-radius:8px;object-fit:cover;')[0];
             $(imgWrap).append(img);
         }
@@ -205,12 +206,136 @@ function renderUserAttachmentMeta(bubble, items) {
    或直接传 sessionId 字符串（队列面板等只有 id 的场景，root 取当前工作目录）；
    请求失败时 resolve 全 null 数组，由调用方统一降级，绝不抛异常打断渲染。 */
 var ATTACH_META_BATCH_SIZE = 12;
-var attachMetaCache = {};
-var attachMetaInflight = {};
+/* 缩略图 meta 里可能含 base64 dataUrl；无限按会话缓存会把历史图片永久钉在渲染进程。
+   只保留最近使用的有限条目，in-flight 不计入缓存且仍由独立表合并。 */
+var ATTACH_META_CACHE_MAX = 160;
+var ATTACH_META_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+var attachMetaCache = Object.create(null);
+var attachMetaCacheUsed = Object.create(null);
+var attachMetaCacheSizes = Object.create(null);
+var attachMetaCacheBytes = 0;
+var attachMetaInflight = Object.create(null);
+var attachMetaInflightEpoch = Object.create(null);
+/* 仅为有在途请求的 session 保留 epoch；settle 后回收。 */
+var ATTACH_META_SESSION_EPOCH_MAX = 256;
+var attachMetaSessionEpochs = Object.create(null);
+var attachMetaSessionEpochClock = 0;
 
 function attachMetaKey(sid, path) {
     return sid + '\u0001' + path;
 }
+
+function getAttachMetaSessionEpoch(sessionId) {
+    var sid = String(sessionId || '');
+    var record = attachMetaSessionEpochs[sid];
+    if (!record) return 0;
+    record.used = ++attachMetaSessionEpochClock;
+    return record.epoch;
+}
+
+function trimAttachMetaSessionEpochs() {
+    var keys = Object.keys(attachMetaSessionEpochs);
+    while (keys.length > ATTACH_META_SESSION_EPOCH_MAX) {
+        var oldestKey = null;
+        var oldestUsed = Infinity;
+        for (var i = 0; i < keys.length; i++) {
+            var record = attachMetaSessionEpochs[keys[i]];
+            if (record.inflight === 0 && record.used < oldestUsed) {
+                oldestKey = keys[i];
+                oldestUsed = record.used;
+            }
+        }
+        if (oldestKey === null) return;
+        delete attachMetaSessionEpochs[oldestKey];
+        keys = Object.keys(attachMetaSessionEpochs);
+    }
+}
+
+function retainAttachMetaSessionEpoch(sessionId, epoch) {
+    var sid = String(sessionId || '');
+    var record = attachMetaSessionEpochs[sid];
+    if (!record) record = attachMetaSessionEpochs[sid] = { epoch: epoch, inflight: 0, used: 0 };
+    record.epoch = epoch;
+    record.inflight++;
+    record.used = ++attachMetaSessionEpochClock;
+    trimAttachMetaSessionEpochs();
+    return record;
+}
+
+function releaseAttachMetaSessionEpoch(sessionId, record) {
+    var sid = String(sessionId || '');
+    if (attachMetaSessionEpochs[sid] !== record) return;
+    if (record.inflight > 0) record.inflight--;
+    if (record.inflight === 0) delete attachMetaSessionEpochs[sid];
+    else {
+        record.used = ++attachMetaSessionEpochClock;
+        trimAttachMetaSessionEpochs();
+    }
+}
+
+function advanceAttachMetaSessionEpoch(sessionId) {
+    var sid = String(sessionId || '');
+    var record = attachMetaSessionEpochs[sid];
+    var next = (record ? record.epoch : 0) + 1;
+    if (record && record.inflight > 0) {
+        record.epoch = next;
+        record.used = ++attachMetaSessionEpochClock;
+    } else {
+        delete attachMetaSessionEpochs[sid];
+    }
+    return next;
+}
+
+function attachMetaSize(value) {
+    // dataUrl 是主要内存项；按 UTF-16 上界估算，宁可提前淘汰也不让缓存无界增长。
+    var dataUrl = value && value.dataUrl ? String(value.dataUrl) : '';
+    return Math.max(256, dataUrl.length * 2 + 512);
+}
+
+function dropAttachMetaCacheKey(key) {
+    if (!Object.prototype.hasOwnProperty.call(attachMetaCache, key)) return;
+    attachMetaCacheBytes -= attachMetaCacheSizes[key] || 0;
+    delete attachMetaCache[key];
+    delete attachMetaCacheUsed[key];
+    delete attachMetaCacheSizes[key];
+}
+
+function readAttachMetaCache(key) {
+    if (!Object.prototype.hasOwnProperty.call(attachMetaCache, key)) return null;
+    attachMetaCacheUsed[key] = Date.now();
+    return attachMetaCache[key];
+}
+
+function writeAttachMetaCache(key, value, sessionId, epoch) {
+    /* 删除后的旧 AJAX 可能仍会成功；缓存写入必须在最后一刻重验会话代次。 */
+    if (getAttachMetaSessionEpoch(sessionId) !== epoch) return;
+    dropAttachMetaCacheKey(key);
+    attachMetaCache[key] = value;
+    attachMetaCacheUsed[key] = Date.now();
+    attachMetaCacheSizes[key] = attachMetaSize(value);
+    attachMetaCacheBytes += attachMetaCacheSizes[key];
+    var keys = Object.keys(attachMetaCache);
+    if (keys.length <= ATTACH_META_CACHE_MAX && attachMetaCacheBytes <= ATTACH_META_CACHE_MAX_BYTES) return;
+    keys.sort(function(a, b) { return (attachMetaCacheUsed[a] || 0) - (attachMetaCacheUsed[b] || 0); });
+    for (var i = 0; i < keys.length && (keys.length - i > ATTACH_META_CACHE_MAX || attachMetaCacheBytes > ATTACH_META_CACHE_MAX_BYTES); i++) {
+        dropAttachMetaCacheKey(keys[i]);
+    }
+}
+
+function discardAttachmentMetaSession(sessionId) {
+    if (!sessionId) return;
+    var sid = String(sessionId);
+    var prefix = sid + '\u0001';
+    var nextEpoch = advanceAttachMetaSessionEpoch(sid);
+    var keys = Object.keys(attachMetaCache);
+    for (var i = 0; i < keys.length; i++) {
+        if (keys[i].indexOf(prefix) !== 0) continue;
+        dropAttachMetaCacheKey(keys[i]);
+    }
+    /* 保留旧请求到 settle，但新 epoch 不复用它；release 仅按 promise identity 清理。 */
+    return nextEpoch;
+}
+window.discardAttachmentMetaSession = discardAttachmentMetaSession;
 
 function fetchAttachmentMeta(sessOrId, paths) {
     var isSess = !!(sessOrId && typeof sessOrId === 'object');
@@ -221,6 +346,7 @@ function fetchAttachmentMeta(sessOrId, paths) {
 
     var list = paths || [];
     var total = list.length;
+    var requestEpoch = getAttachMetaSessionEpoch(sid);
     var results = new Array(total);
     if (!total) return Promise.resolve(results);
 
@@ -235,13 +361,19 @@ function fetchAttachmentMeta(sessOrId, paths) {
         var path = (list[k] == null) ? '' : String(list[k]);
         if (!path) { results[k] = null; continue; }
         var key = attachMetaKey(sid, path);
-        if (Object.prototype.hasOwnProperty.call(attachMetaCache, key)) {
-            results[k] = attachMetaCache[key];
+        var cachedMeta = readAttachMetaCache(key);
+        if (cachedMeta) {
+            results[k] = cachedMeta;
             continue;
         }
         var slot = slotByPath[path];
         if (!slot) {
-            slot = { path: path, key: key, idxs: [], inflight: attachMetaInflight[key] || null };
+            var inflight = attachMetaInflight[key] || null;
+            if (inflight && attachMetaInflightEpoch[key] !== requestEpoch) {
+                /* 删除后重建：保留旧 promise 给原调用方，新一代直接覆盖登记。 */
+                inflight = null;
+            }
+            slot = { path: path, key: key, idxs: [], inflight: inflight, epoch: requestEpoch };
             slotByPath[path] = slot;
             slots.push(slot);
         }
@@ -263,6 +395,7 @@ function fetchAttachmentMeta(sessOrId, paths) {
 
     for (var b = 0; b < needRequest.length; b += ATTACH_META_BATCH_SIZE) {
         (function(group) {
+            var batchEpoch = requestEpoch;
             var batchPaths = [];
             for (var gi = 0; gi < group.length; gi++) batchPaths.push(group[gi].path);
             // 后端按重复键（paramValues）读 paths，不再手工逗号拼接
@@ -282,8 +415,9 @@ function fetchAttachmentMeta(sessOrId, paths) {
                 var out = [];
                 for (var n = 0; n < group.length; n++) {
                     var got = byKey[group[n].key] || null;
-                    // 带 error 的（invalid/missing/read）不写缓存，下次渲染可重试
-                    if (got && !got.error) attachMetaCache[group[n].key] = got;
+                    // 带 error 的（invalid/missing/read）不写缓存，下次渲染可重试。
+                    // dataUrl 可能是 MB 级字符串，统一走有界 LRU。
+                    if (got && !got.error) writeAttachMetaCache(group[n].key, got, sid, batchEpoch);
                     out.push(got);
                 }
                 return out;
@@ -297,10 +431,17 @@ function fetchAttachmentMeta(sessOrId, paths) {
             for (var gj = 0; gj < group.length; gj++) {
                 (function(slot, pos) {
                     var p = settled.then(function(o) { return o[pos] || null; });
+                    var epochRecord = retainAttachMetaSessionEpoch(sid, batchEpoch);
                     attachMetaInflight[slot.key] = p;
+                    attachMetaInflightEpoch[slot.key] = batchEpoch;
                     slot.inflight = p;
                     function release() {
-                        if (attachMetaInflight[slot.key] === p) delete attachMetaInflight[slot.key];
+                        /* 旧代 settle 不能删除同 key 的新代 promise。 */
+                        if (attachMetaInflight[slot.key] === p) {
+                            delete attachMetaInflight[slot.key];
+                            delete attachMetaInflightEpoch[slot.key];
+                        }
+                        releaseAttachMetaSessionEpoch(sid, epochRecord);
                     }
                     p.then(release, release);
                 })(group[gj], gj);

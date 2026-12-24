@@ -12,6 +12,12 @@
  *  S5 正常链路：10 分钟心跳下不得重建、请求正常往返、不得误发 resumed；
  *  S6 复验/并发 connect 不得叠连接。
  *
+ * 覆盖 2026-12 报障「手机网络下消息加载时快时慢」（RTC 健康门槛）：
+ *  S7 未知质量先走中继 → 探针合格切 P2P → 变慢自动降级 → 恢复后再切回；
+ *  S8 通道判死（探针连续无响应）→ 后台静默重协商（不重建 WSS、不弹离线）；
+ *  S9 RTC 上的 36s 请求超时 → 只降级，不拆 RTC 通道、不重建连接；
+ *  S10 探针有回应但 RTT 超门槛 → 同样降级走中继。
+ *
  * 运行：node build/sim-link-liveness.cjs
  */
 const fs = require('node:fs');
@@ -136,6 +142,82 @@ function makeSocketFactory(clock) {
     return { sockets, create };
 }
 
+/* ---------------- 假原生 RTC 插件（uni_modules/gwork-rtc） ----------------
+ * 与真实插件同形：rtcCreate(optionsJson, onEvent) → handle，另有 rtcSignal / rtcSend / rtcClose。
+ * 原生侧的事件由测试用 rs.onEvent(JSON) 推进：offer / open / message / close / error。
+ * 这样「DataChannel 打开 → 探针 → 降级 → 重协商」整条链都能在虚拟时钟上真实跑一遍。 */
+function makeRtcFactory(clock) {
+    const sessions = [];
+    function find(handle) { return sessions.find((s) => s.handle === handle) || null; }
+    return {
+        sessions,
+        find,
+        rtcCreate(optionsJson, onEvent) {
+            const s = { handle: 'h' + (sessions.length + 1), optionsJson: optionsJson, onEvent: onEvent, sent: [], signals: [], closed: false };
+            sessions.push(s);
+            return s.handle;
+        },
+        rtcSignal(handle, json) { const s = find(handle); if (s) s.signals.push(json); },
+        rtcSend(handle, text) { const s = find(handle); if (s == null || s.closed) return false; s.sent.push(text); return true; },
+        rtcClose(handle) { const s = find(handle); if (s) s.closed = true; },
+    };
+}
+
+/** 取最近一条经 WSS 发出的 rtc 信令（offer/close…） */
+function lastRtcSignal(sock, kind) {
+    for (let i = sock.sends.length - 1; i >= 0; i--) {
+        const d = sock.sends[i];
+        if (typeof d !== 'string' || d.indexOf('"type":"rtc"') < 0) continue;
+        try {
+            const v = JSON.parse(d);
+            if (v.type === 'rtc' && (kind == null || v.kind === kind)) return v;
+        } catch (_) { }
+    }
+    return null;
+}
+
+/** 让这条 RTC 会话走到「DataChannel 已打开」：ready 帧 → offer → answer → open */
+async function bringUpRtc(clock, sock, rtc, expectIndex, promote) {
+    sock.deliver({ type: 'ready', peerId: 'peer-1', rtc: { enabled: true } });
+    await clock.tick(200); // ICE 凭据 promise 结算 → createRtcAfterReady
+    const idx = expectIndex == null ? rtc.sessions.length - 1 : expectIndex;
+    assert.ok(rtc.sessions.length > idx, '必须发起第 ' + (idx + 1) + ' 次 RTC 协商（实际 ' + rtc.sessions.length + ' 次）');
+    const rs = rtc.sessions[idx];
+    rs.onEvent(JSON.stringify({ kind: 'offer', payload: { sdp: 'v=0 offer ' + idx } }));
+    await clock.tick(10);
+    const offer = lastRtcSignal(sock, 'offer');
+    assert.ok(offer != null, 'offer 必须经 WSS 信令发出');
+    sock.deliver({ type: 'rtc', sessionId: offer.sessionId, peerId: offer.peerId, kind: 'answer', payload: { sdp: 'v=0 answer ' + idx } });
+    await clock.tick(10);
+    rs.onEvent(JSON.stringify({ kind: 'open' }));
+    await clock.tick(10);
+    // 通道刚打开是「未知」：默认再跑一次探针（800ms 后自动发 ping）+ 立刻回 pong → 判定合格 → 切 P2P
+    if (promote !== false) {
+        await clock.tick(800);
+        assert.equal(rs.sent[rs.sent.length - 1], '{"type":"ping"}', 'DataChannel 打开后必须自动探活');
+        rtcPong(rs);
+        await clock.tick(10);
+    }
+    return rs;
+}
+
+/** 模拟设备侧在 DataChannel 上回一个 res（应答最近一条 req） */
+function rtcAnswer(rs, body) {
+    for (let i = rs.sent.length - 1; i >= 0; i--) {
+        let v = null;
+        try { v = JSON.parse(rs.sent[i]); } catch (_) { continue; }
+        if (v == null || v.type !== 'req') continue;
+        rs.onEvent(JSON.stringify({ kind: 'message', text: JSON.stringify({ type: 'res', reqId: v.reqId, status: 200, body: JSON.stringify(body) }) }));
+        return true;
+    }
+    return false;
+}
+
+/** 模拟 DataChannel 上的 pong（探针回包） */
+function rtcPong(rs) {
+    rs.onEvent(JSON.stringify({ kind: 'message', text: '{"type":"pong"}' }));
+}
+
 /* ---------------- 模块装载：真实 gwork-link.ts + 假依赖 ---------------- */
 function loadLink(env) {
     const src = fs.readFileSync(LINK_PATH, 'utf8');
@@ -160,12 +242,33 @@ function loadLink(env) {
             };
         } else if (spec.includes('gwork-request')) {
             m = {
-                gworkRequest: { get: async () => ({ data: { success: true, data: [] } }) },
+                gworkRequest: {
+                    get: async (url) => {
+                        // 与真实后台一致：/api/gwork/ice 返回可用的 ICE 凭据（RTC 协商的前置）。
+                        // expiresAt 按**秒**下发（后台就是秒），源码会按 < 1e12 判成秒再 ×1000。
+                        if (String(url).indexOf('/api/gwork/ice') >= 0) {
+                            return {
+                                data: {
+                                    success: true,
+                                    data: {
+                                        enabled: true,
+                                        iceServers: [{ urls: 'stun:stun.sim.invalid' }],
+                                        expiresAt: Math.floor(env.clock.now() / 1000) + 3600,
+                                    },
+                                },
+                            };
+                        }
+                        return { data: { success: true, data: [] } };
+                    },
+                },
                 gworkOrigin: () => 'https://www.gourdwork.com',
                 gworkHostIndex: () => 0,
                 sessionHeader: (extra) => extra || {},
                 ensureGworkHost: async () => 0,
             };
+        } else if (spec.includes('uni_modules/gwork-rtc')) {
+            // 原生 RTC 插件（utssdk）：测试用 env.rtc 注入可编程的假实现
+            m = env.rtc || { rtcCreate: () => '', rtcSignal: () => { }, rtcSend: () => false, rtcClose: () => { } };
         } else if (spec.includes('gwork-config')) {
             m = { GWORK_BASES: ['/gwork'] };
         } else if (spec.includes('gwork-inflate')) {
@@ -415,6 +518,164 @@ async function main() {
         await clock.tick(1000);
         assert.equal(factory.sockets.length, 1, '并发复验不得叠出多条连接（实际 ' + factory.sockets.length + '）');
         assert.equal(link.useLinkState().value, 'ready');
+    });
+
+    /* S7 【RTC 健康门槛 · 2026-12】慢 P2P 必须自动降级到中继，探针恢复合格后立刻切回 P2P */
+    await scenario('S7 RTC 健康门槛：未知先走中继→探针合格切 P2P→变慢自动降级→恢复后再切回（无需重开应用）', async () => {
+        const clock = makeClock();
+        const factory = makeSocketFactory(clock);
+        const rtc = makeRtcFactory(clock);
+        const link = loadLink({ clock, factory, socketMode: 'alive', rtc });
+        await openLink(link, clock, 'dev-1');
+        const sock = factory.sockets[0];
+        const rs = await bringUpRtc(clock, sock, rtc, 0, false);
+        // 0) 通道刚打开（还没测过）：不押注 P2P，请求先走中继
+        const before0 = rs.sent.length;
+        const p0 = settle(link.request('GET', '/web/chat/meta', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs.sent.length, before0, '通道刚打开（未知质量）时不得把请求投到 P2P');
+        assert.ok(sock.answerPath('/web/chat/meta', { code: 200, data: { ok: 0 } }), '未知状态下请求必须经 WSS 中继发出');
+        const r0 = await p0;
+        assert.ok(r0.ok != null && r0.ok.code === 200, '中继路径必须拿到结果');
+        // 1) 800ms 后自动探活；这次立刻回 pong → 合格 → 切 P2P
+        await clock.tick(800);
+        assert.equal(rs.sent[rs.sent.length - 1], '{"type":"ping"}', 'DataChannel 打开后必须自动探活');
+        rtcPong(rs);
+        await clock.tick(10);
+        const before1 = rs.sent.length;
+        const p1 = settle(link.request('GET', '/web/chat/meta', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs.sent.length, before1 + 1, '探针合格后新请求必须立刻切到 P2P');
+        assert.ok(rtcAnswer(rs, { code: 200, data: { ok: 1 } }), 'P2P 上的请求必须能被应答');
+        const r1 = await p1;
+        assert.ok(r1.ok != null && r1.ok.code === 200, 'P2P 路径必须拿到结果');
+        // 2) 这条路变慢：10s 周期的探针（下一次）不回 → 3.5s 超时 → 降级
+        const pingCount = () => rs.sent.filter((x) => x === '{"type":"ping"}').length;
+        const pingsBefore = pingCount();
+        await clock.tick(10_000);
+        assert.ok(pingCount() > pingsBefore, '健康通道上必须按 10s 周期持续探活');
+        await clock.tick(4000); // 探针 3.5s 超时 → 降级
+        const before2 = rs.sent.length;
+        const p2 = settle(link.request('GET', '/web/chat/meta', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs.sent.length, before2, '降级后新请求不得再投到 P2P');
+        assert.ok(sock.answerPath('/web/chat/meta', { code: 200, data: { ok: 2 } }), '降级后的请求必须经 WSS 中继发出');
+        const r2 = await p2;
+        assert.ok(r2.ok != null && r2.ok.code === 200, '中继路径必须拿到结果');
+        // 3) 后台继续探活（4s 起跳）：这次立刻回 pong → 恢复 P2P
+        const pingsNow = pingCount();
+        let sawPing = false;
+        for (let i = 0; i < 16 && !sawPing; i++) {
+            await clock.tick(500);
+            sawPing = pingCount() > pingsNow;
+        }
+        assert.ok(sawPing, '降级后必须继续后台探活（不能等下次重开应用才重试）');
+        rtcPong(rs);
+        await clock.tick(10);
+        const before3 = rs.sent.length;
+        const p3 = settle(link.request('GET', '/web/chat/meta', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs.sent.length, before3 + 1, '探针合格后新请求必须立刻切回 P2P');
+        assert.ok(rtcAnswer(rs, { code: 200, data: { ok: 3 } }), '切回 P2P 后的请求必须能被应答');
+        const r3 = await p3;
+        assert.ok(r3.ok != null && r3.ok.code === 200, '切回 P2P 后请求必须正常往返');
+        assert.equal(rtc.sessions.length, 1, '「只是慢」不得拆通道重协商');
+        assert.equal(factory.sockets.length, 1, '不得重建 WSS 连接');
+    });
+
+    /* S8 【RTC 健康门槛 · 2026-12】通道彻底哑掉 → 后台静默重协商 → 成功即自动回到 P2P */
+    await scenario('S8 通道判死：后台静默重协商（不重建 WSS），成功后自动切回 P2P', async () => {
+        const clock = makeClock();
+        const factory = makeSocketFactory(clock);
+        const rtc = makeRtcFactory(clock);
+        const link = loadLink({ clock, factory, socketMode: 'alive', rtc });
+        let offline = 0;
+        link.onDeviceOffline(() => { offline += 1; });
+        await openLink(link, clock, 'dev-1');
+        const sock = factory.sockets[0];
+        const rs1 = await bringUpRtc(clock, sock, rtc, 0);
+        const firstOffer = lastRtcSignal(sock, 'offer');
+        // 通道哑掉：所有 ping 都不回（NAT 重绑 / 系统掐了 UDP 的真机形态）
+        // 探针 3 次失败后拆通道 + 后台重协商（15s 起跳）→ 70s 内必须看到新协商
+        await clock.tick(70_000);
+        assert.equal(factory.sockets.length, 1, '重协商不得重建 WSS 连接');
+        assert.equal(link.useLinkState().value, 'ready', '链路必须仍为 ready');
+        assert.equal(offline, 0, '只是 P2P 通道坏掉，不得给用户弹离线');
+        assert.ok(rtc.sessions.length >= 2, '通道判死后必须在后台重新协商（实际 ' + rtc.sessions.length + ' 次）');
+        assert.equal(rs1.closed, true, '判死的通道必须被关掉');
+        const rs2 = rtc.sessions[rtc.sessions.length - 1];
+        rs2.onEvent(JSON.stringify({ kind: 'offer', payload: { sdp: 'v=0 offer 2' } }));
+        await clock.tick(10);
+        const offer2 = lastRtcSignal(sock, 'offer');
+        assert.ok(offer2 != null && offer2.sessionId !== firstOffer.sessionId, '重协商必须用新的 sessionId 发 offer');
+        sock.deliver({ type: 'rtc', sessionId: offer2.sessionId, peerId: offer2.peerId, kind: 'answer', payload: { sdp: 'v=0 answer 2' } });
+        await clock.tick(10);
+        rs2.onEvent(JSON.stringify({ kind: 'open' }));
+        await clock.tick(10);
+        // 新通道同样是「未知」状态：先走中继，800ms 后的探针合格才切 P2P
+        await clock.tick(800);
+        assert.equal(rs2.sent[rs2.sent.length - 1], '{"type":"ping"}', '重协商后的新通道必须同样自动探活');
+        rtcPong(rs2);
+        await clock.tick(10);
+        const before = rs2.sent.length;
+        const p = settle(link.request('GET', '/web/chat/meta', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs2.sent.length, before + 1, '重协商成功后请求必须自动切回 P2P');
+        assert.ok(rtcAnswer(rs2, { code: 200, data: { ok: 3 } }), '新通道上的请求必须能被应答');
+        const r = await p;
+        assert.ok(r.ok != null && r.ok.code === 200, '切回 P2P 后请求必须正常往返');
+    });
+
+    /* S9 【RTC 健康门槛 · 2026-12】RTC 上的 36s 请求超时：只降级、不拆通道不重建连接 */
+    await scenario('S9 RTC 请求 36s 超时：只降级到中继，不拆 RTC 通道、不重建 WSS', async () => {
+        const clock = makeClock();
+        const factory = makeSocketFactory(clock);
+        const rtc = makeRtcFactory(clock);
+        const link = loadLink({ clock, factory, socketMode: 'alive', rtc });
+        await openLink(link, clock, 'dev-1');
+        const sock = factory.sockets[0];
+        const rs = await bringUpRtc(clock, sock, rtc, 0);
+        const before = rs.sent.length;
+        const p = settle(link.request('GET', '/web/chat/replay', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs.sent.length, before + 1, '健康通道上的请求必须走 P2P');
+        await clock.tick(36_000);
+        const r = await p;
+        assert.ok(r.err != null, '36s 无回包必须 reject 交调用方');
+        assert.equal(rtc.sessions.length, 1, '超时不得拆通道重协商（旧实现会 closeRtcSession 之后永不重试）');
+        assert.equal(rs.closed, false, '超时只降级，不得关掉 RTC 通道');
+        assert.equal(factory.sockets.length, 1, '不得重建 WSS 连接');
+        // 降级后的重试必须走 WSS 中继
+        const p2 = settle(link.request('GET', '/web/chat/replay', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.ok(sock.answerPath('/web/chat/replay', { code: 200, data: {} }), '降级后的重试必须经 WSS 中继发出');
+        const r2 = await p2;
+        assert.ok(r2.ok != null && r2.ok.code === 200, '中继路径必须拿到结果');
+    });
+
+    /* S10 【RTC 健康门槛 · 2026-12】pong 回来了但很慢（RTT 超门槛）→ 同样降级走中继 */
+    await scenario('S10 RTC 探针「有回应但很慢」（RTT 400ms+）→ 降级走中继', async () => {
+        const clock = makeClock();
+        const factory = makeSocketFactory(clock);
+        const rtc = makeRtcFactory(clock);
+        const link = loadLink({ clock, factory, socketMode: 'alive', rtc });
+        await openLink(link, clock, 'dev-1');
+        const sock = factory.sockets[0];
+        const rs = await bringUpRtc(clock, sock, rtc, 0, false);
+        await clock.tick(800); // 首个探针发出
+        assert.equal(rs.sent[rs.sent.length - 1], '{"type":"ping"}', 'DataChannel 打开后必须自动探活');
+        // 600ms 后才回 pong：RTT 600ms > 绝对门槛 400ms（此时还没测到中继 RTT，基线取绝对下限）
+        await clock.tick(600);
+        rtcPong(rs);
+        await clock.tick(10);
+        const before = rs.sent.length;
+        const p = settle(link.request('GET', '/web/chat/meta', 'sessionId=x', '', ''));
+        await clock.tick(30);
+        assert.equal(rs.sent.length, before, 'RTT 超门槛的 P2P 不得再承载请求');
+        assert.ok(sock.answerPath('/web/chat/meta', { code: 200, data: { ok: 1 } }), '慢 P2P 下请求必须改走 WSS 中继');
+        const r = await p;
+        assert.ok(r.ok != null && r.ok.code === 200, '中继路径必须拿到结果');
+        assert.equal(rtc.sessions.length, 1, '「慢」不得拆通道（继续后台探活等恢复）');
     });
 
     if (unhandled.length > 0) {

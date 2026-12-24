@@ -35,11 +35,11 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::settings_api::{build_entry, mcp_server_add, read_settings_key, sanitize_auth_decl, McpBody};
-use super::AppState;
-use crate::mcp::market::{
-    self, ModelscopeMcpMarket, ReqwestMcpMarketHttp, ServerQuery,
+use super::settings_api::{
+    build_entry, mcp_server_add, read_settings_key, sanitize_auth_decl, McpBody,
 };
+use super::AppState;
+use crate::mcp::market::{self, ModelscopeMcpMarket, ReqwestMcpMarketHttp, ServerQuery};
 use crate::mcp::smithery::{ReqwestSmitheryHttp, SmitheryMcpMarket};
 use crate::mcp::tencent::{ReqwestTencentHttp, TencentMcpMarket};
 
@@ -102,14 +102,17 @@ async fn detail_by_id(id: &str) -> Result<Value, String> {
         SOURCE_SMITHERY => smithery_market().detail(id).await,
         // `featured::detail` 同时解析远程 MCP id 与 CLI id（两者 id 不撞，见
         // `featured::featured_and_cli_ids_do_not_collide`）。
-        SOURCE_FEATURED => crate::mcp::featured::detail(id).ok_or_else(|| "精选连接器不存在".to_string()),
+        SOURCE_FEATURED => {
+            crate::mcp::featured::detail(id).ok_or_else(|| "精选连接器不存在".to_string())
+        }
         _ => market().detail(id).await,
     }
 }
 
 /// 缺失或非法数字都给默认值，避免 axum Query 直接 400 绕过统一信封。
 fn parse_i64(raw: Option<String>, default: i64) -> i64 {
-    raw.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(default)
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(default)
 }
 
 // ─── Query / body shapes ─────────────────────────────────────────────────────
@@ -178,7 +181,12 @@ pub async fn mcp_market_servers(Query(p): Query<ServersParams>) -> Json<Value> {
         // 精选：本地静态表切片，不请求上游，不可能失败。`featured::servers` 是
         // **唯一入口**，内部同时返回远程 MCP 条目与 CLI 形态条目（企微/钉钉/飞书），
         // 分类/搜索/分页统一由内核算好 —— 不再维护「合并两张表」的第二套逻辑。
-        SOURCE_FEATURED => Ok(crate::mcp::featured::servers(&q.search, &q.category, q.page, q.page_size)),
+        SOURCE_FEATURED => Ok(crate::mcp::featured::servers(
+            &q.search,
+            &q.category,
+            q.page,
+            q.page_size,
+        )),
         _ => market().servers(&q).await,
     };
     Json(match result {
@@ -295,17 +303,25 @@ pub fn normalize_server_config(
 ) -> Result<Vec<(String, McpBody)>, String> {
     // 空数组与缺键同语义：腾讯/Smithery 解析不出启动配置时 detail 返回
     // server_config:[]（详情可看、安装明确报错）。给出「手动添加」出口，绝不猜配置。
-    let catalog = data.get("id").and_then(Value::as_str).map(source_of_id).unwrap_or(SOURCE_MODELSCOPE);
-    let no_config_msg = || match catalog {
-        SOURCE_TENCENT | SOURCE_SMITHERY => {
-            let page = data.get("detail_page").and_then(Value::as_str).unwrap_or("");
-            format!(
+    let catalog = data
+        .get("id")
+        .and_then(Value::as_str)
+        .map(source_of_id)
+        .unwrap_or(SOURCE_MODELSCOPE);
+    let no_config_msg =
+        || match catalog {
+            SOURCE_TENCENT | SOURCE_SMITHERY => {
+                let page = data
+                    .get("detail_page")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                format!(
                 "该连接器未提供可直接导入的启动配置，请使用顶栏「添加服务器」按项目文档手动添加{}",
                 if page.is_empty() { String::new() } else { format!("（参考: {}）", page) }
             )
-        }
-        _ => "魔搭 MCP 服务缺少 server_config，无法安装".to_string(),
-    };
+            }
+            _ => "魔搭 MCP 服务缺少 server_config，无法安装".to_string(),
+        };
     let first = data
         .get("server_config")
         .and_then(Value::as_array)
@@ -330,7 +346,12 @@ pub fn normalize_server_config(
             scope: Some("user".into()),
             ..McpBody::default()
         };
-        let raw_kind = cfg.get("type").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let raw_kind = cfg
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
         // http 判定必须与 `assert_http_has_no_env_schema` **同源**（都走 `mcp::is_http_type`
         // → `standardize`，内含 to_lowercase 与完整 alias_map）。
         // 这里曾硬编码一份别名字符串白名单，漏掉 `remote` / `ssehttp` / `streamablehttp`
@@ -339,7 +360,12 @@ pub fn normalize_server_config(
         let is_http = crate::mcp::is_http_type(&raw_kind);
         if is_http {
             body.kind = standardize_kind(&raw_kind)?;
-            body.url = Some(cfg.get("url").and_then(Value::as_str).unwrap_or("").to_string());
+            body.url = Some(
+                cfg.get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
             body.headers = json_map_to_hashmap(cfg.get("headers"));
             // 认证声明（非密钥）随目录条目一起落盘。没有它，从广场安装的连接器
             // /auth/state 恒为 none，token / OAuth / Device Flow 弹窗全部空转。
@@ -362,13 +388,24 @@ pub fn normalize_server_config(
             // 拒绝，用户会误以为是写盘出了问题。
             body.kind = standardize_kind(&raw_kind)?;
             // 有 command 才是 stdio；上游 stdio 项通常不写 type，靠 command 兜底识别。
-            if cfg.get("command").and_then(Value::as_str).unwrap_or("").trim().is_empty() {
+            if cfg
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
                 return Err(format!(
                     "MCP 服务 {} 缺少 command，无法作为本地进程启动（上游 type={:?}）",
                     name, raw_kind
                 ));
             }
-            body.command = Some(cfg.get("command").and_then(Value::as_str).unwrap_or("").to_string());
+            body.command = Some(
+                cfg.get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
             body.args = Some(json_string_array(cfg.get("args")));
             let mut env = json_map_to_hashmap(cfg.get("env")).unwrap_or_default();
             if let Some(extra) = supplied_env {
@@ -401,11 +438,15 @@ fn json_map_to_hashmap(v: Option<&Value>) -> Option<HashMap<String, String>> {
 
 fn json_string_array(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
-        .map(|a| a.iter().map(|x| match x {
-            Value::String(s) => s.clone(),
-            Value::Null => String::new(),
-            other => other.to_string(),
-        }).collect())
+        .map(|a| {
+            a.iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -441,7 +482,11 @@ pub fn resolve_env(
     let required: Vec<String> = schema
         .and_then(|s| s.get("required"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let missing: Vec<String> = required
         .into_iter()
@@ -802,7 +847,9 @@ pub async fn mcp_market_install(
     // installed 语义保持「已落盘名单」；connectErrors 全部连接成功时为空数组。
     // 缺运行时的条目附带 runtime/missingCommand（collect_connect_error），
     // 前端据此弹「正在下载运行环境」进度弹窗并自动代装（零确认点击）。
-    Json(market::succeed(json!({"installed": installed, "connectErrors": connect_errors})))
+    Json(market::succeed(
+        json!({"installed": installed, "connectErrors": connect_errors}),
+    ))
 }
 
 #[cfg(test)]
@@ -826,7 +873,10 @@ mod tests {
             Ok((self.put_status, self.put_body.clone()))
         }
         async fn get_json(&self, url: &str) -> Result<(u16, Value), String> {
-            assert!(url.starts_with(&(LIST_URL.to_string() + "/")), "详情 URL 必须挂在列表 URL 下");
+            assert!(
+                url.starts_with(&(LIST_URL.to_string() + "/")),
+                "详情 URL 必须挂在列表 URL 下"
+            );
             Ok((self.get_status, self.get_body.clone()))
         }
     }
@@ -877,7 +927,10 @@ mod tests {
         let (name, body) = &entries[0];
         assert_eq!(name, "dnb");
         assert_eq!(body.url.as_deref(), Some("https://mcp.example.com/mcp"));
-        let auth = body.auth.as_ref().expect("http 型必须透传 auth 声明，否则 /auth/state 恒为 none");
+        let auth = body
+            .auth
+            .as_ref()
+            .expect("http 型必须透传 auth 声明，否则 /auth/state 恒为 none");
         assert_eq!(auth["authType"], json!("oauth"));
         assert_eq!(auth["authDeviceFlow"], json!(true));
         assert_eq!(auth["devicePollIntervalSecs"], json!(7));
@@ -905,7 +958,10 @@ mod tests {
         });
         let stdio_entries = normalize_server_config(&stdio, None).unwrap();
         assert!(stdio_entries[0].1.auth.is_none(), "stdio 不得声明 auth");
-        assert!(stdio_entries[0].1.auth_type.is_none(), "stdio 不得声明 authType");
+        assert!(
+            stdio_entries[0].1.auth_type.is_none(),
+            "stdio 不得声明 authType"
+        );
     }
 
     #[test]
@@ -918,7 +974,10 @@ mod tests {
         assert_eq!(v[0].1.kind, "stdio");
         assert_eq!(v[0].1.command.as_deref(), Some("uvx"));
         assert_eq!(v[0].1.args, Some(vec!["mcp-server-fetch".to_string()]));
-        assert_eq!(v[0].1.env.as_ref().unwrap().get("A").map(String::as_str), Some("B"));
+        assert_eq!(
+            v[0].1.env.as_ref().unwrap().get("A").map(String::as_str),
+            Some("B")
+        );
         assert_eq!(v[0].1.scope.as_deref(), Some("user"));
         assert_eq!(v[0].1.enabled, Some(true));
 
@@ -928,7 +987,15 @@ mod tests {
         let v = normalize_server_config(&sse, None).unwrap();
         assert_eq!(v[0].1.kind, "sse");
         assert_eq!(v[0].1.url.as_deref(), Some("https://mcp.example.com/sse"));
-        assert_eq!(v[0].1.headers.as_ref().unwrap().get("X-Token").map(String::as_str), Some("t"));
+        assert_eq!(
+            v[0].1
+                .headers
+                .as_ref()
+                .unwrap()
+                .get("X-Token")
+                .map(String::as_str),
+            Some("t")
+        );
         assert!(v[0].1.command.is_none());
 
         let http = json!({"server_config": [{"mcpServers": {"stream": {
@@ -945,7 +1012,10 @@ mod tests {
     #[test]
     fn mcp_market_env_required_is_enforced_and_extra_keys_are_dropped() {
         let detail = stdio_detail();
-        assert!(resolve_env(&detail, None).is_err(), "缺少 required 必须报错");
+        assert!(
+            resolve_env(&detail, None).is_err(),
+            "缺少 required 必须报错"
+        );
         let mut supplied = HashMap::new();
         supplied.insert("API_KEY".into(), "secret".into());
         supplied.insert("NOT_IN_SCHEMA".into(), "evil".into());
@@ -953,8 +1023,26 @@ mod tests {
         assert_eq!(env.get("API_KEY").map(String::as_str), Some("secret"));
         assert!(!env.contains_key("NOT_IN_SCHEMA"));
         let entries = normalize_server_config(&detail, Some(&env)).unwrap();
-        assert_eq!(entries[0].1.env.as_ref().unwrap().get("API_KEY").map(String::as_str), Some("secret"));
-        assert_eq!(entries[0].1.env.as_ref().unwrap().get("UV_CACHE_DIR").map(String::as_str), Some("/tmp/uv"));
+        assert_eq!(
+            entries[0]
+                .1
+                .env
+                .as_ref()
+                .unwrap()
+                .get("API_KEY")
+                .map(String::as_str),
+            Some("secret")
+        );
+        assert_eq!(
+            entries[0]
+                .1
+                .env
+                .as_ref()
+                .unwrap()
+                .get("UV_CACHE_DIR")
+                .map(String::as_str),
+            Some("/tmp/uv")
+        );
     }
 
     // ─── 2026-11 SolonCode 集成轮：三源分流 ─────────────────────────────────
@@ -963,7 +1051,11 @@ mod tests {
     fn source_whitelist_normalizes_unknown_to_modelscope() {
         assert_eq!(normalize_source(None), SOURCE_MODELSCOPE);
         assert_eq!(normalize_source(Some("")), SOURCE_MODELSCOPE);
-        assert_eq!(normalize_source(Some("official")), SOURCE_MODELSCOPE, "自建官方源已删除，不得复活");
+        assert_eq!(
+            normalize_source(Some("official")),
+            SOURCE_MODELSCOPE,
+            "自建官方源已删除，不得复活"
+        );
         assert_eq!(normalize_source(Some("tencent")), SOURCE_TENCENT);
         assert_eq!(normalize_source(Some(" smithery ")), SOURCE_SMITHERY);
         assert_eq!(normalize_source(Some("featured")), SOURCE_FEATURED);
@@ -992,7 +1084,9 @@ mod tests {
     #[tokio::test]
     async fn featured_detail_normalizes_into_a_persistable_oauth_entry() {
         for id in ["featured:tencent-docs", "featured:linear", "featured:kling"] {
-            let data = detail_by_id(id).await.expect("featured detail must resolve locally");
+            let data = detail_by_id(id)
+                .await
+                .expect("featured detail must resolve locally");
             assert!(!env_supported(&data), "远程 MCP 不得索要 env");
             assert_http_has_no_env_schema(&data).expect("空 env_schema 必须放行");
             let env = resolve_env(&data, None).expect("no required env");
@@ -1011,7 +1105,10 @@ mod tests {
             assert_eq!(entry["marketId"], json!(id));
             assert_eq!(entry["displayName"].as_str().is_some(), true);
             assert!(entry.get("env").is_none(), "http 型不得写 env");
-            assert!(auth.get("authorizationServerIssuer").is_none(), "精选不得硬编码 issuer");
+            assert!(
+                auth.get("authorizationServerIssuer").is_none(),
+                "精选不得硬编码 issuer"
+            );
             let spec = crate::mcp::auth::AuthSpec::from_entry(&entry);
             assert_eq!(spec.kind(), crate::mcp::auth::AuthKind::Oauth);
             assert_eq!(name.trim(), body.name.trim());
@@ -1020,7 +1117,10 @@ mod tests {
                 assert_eq!(spec.auth_qr_modal, false, "{} 应走系统浏览器", id);
             }
         }
-        assert_eq!(detail_by_id("featured:nope").await, Err("精选连接器不存在".to_string()));
+        assert_eq!(
+            detail_by_id("featured:nope").await,
+            Err("精选连接器不存在".to_string())
+        );
     }
 
     #[test]
@@ -1056,8 +1156,18 @@ mod tests {
                 Ok(_) => panic!("{}: 空 server_config 必须报错，不得伪造成功", id),
                 Err(e) => e,
             };
-            assert!(err.contains("添加服务器"), "{}: 错误必须引导手动添加: {}", id, err);
-            assert!(err.contains("https://doc"), "{}: 错误须带文档链接: {}", id, err);
+            assert!(
+                err.contains("添加服务器"),
+                "{}: 错误必须引导手动添加: {}",
+                id,
+                err
+            );
+            assert!(
+                err.contains("https://doc"),
+                "{}: 错误须带文档链接: {}",
+                id,
+                err
+            );
         }
         // 魔搭缺 server_config 的旧文案保持不变（历史契约）。
         let ms = json!({"id": "@a/b"});
@@ -1072,14 +1182,23 @@ mod tests {
     async fn mcp_market_servers_and_detail_use_the_single_upstream_adapter() {
         let http = MockHttp {
             put_status: 200,
-            put_body: ok_envelope(json!({"total_count": 12799, "mcp_server_list": [{"id": "@a/b", "name": "B"}]})),
+            put_body: ok_envelope(
+                json!({"total_count": 12799, "mcp_server_list": [{"id": "@a/b", "name": "B"}]}),
+            ),
             get_status: 200,
             get_body: ok_envelope(stdio_detail()),
         };
         let m = ModelscopeMcpMarket::new(http);
-        let page = m.servers(&ServerQuery {
-            search: "地图".into(), page: 6, page_size: 20, category: "search".into(), hosted: false,
-        }).await.unwrap();
+        let page = m
+            .servers(&ServerQuery {
+                search: "地图".into(),
+                page: 6,
+                page_size: 20,
+                category: "search".into(),
+                hosted: false,
+            })
+            .await
+            .unwrap();
         assert_eq!(page["total_count"], json!(12799));
         assert_eq!(page["page_number"], json!(5)); // 6*20 超窗口 → 钳到 5
         assert_eq!(page["mcp_server_list"][0]["id"], json!("@a/b"));
@@ -1111,7 +1230,10 @@ mod tests {
             get_status: 200,
             get_body: json!({"success": false, "message": "not found"}),
         };
-        let err2 = ModelscopeMcpMarket::new(http2).detail("@x/y").await.unwrap_err();
+        let err2 = ModelscopeMcpMarket::new(http2)
+            .detail("@x/y")
+            .await
+            .unwrap_err();
         assert!(err2.contains("not found"));
         assert_eq!(market::failure(err2)["code"], json!(400));
     }
@@ -1140,10 +1262,15 @@ mod tests {
         // 不用 unwrap_err()：Ok 分支的 McpBody 没实现 Debug。
         let norm_err = match normalize_server_config(&conflict, None) {
             Err(e) => e,
-            Ok(_) => panic!("normalize_server_config 必须自己拦住 http+env_schema，不能只靠 install 的提前调用"),
+            Ok(_) => panic!(
+                "normalize_server_config 必须自己拦住 http+env_schema，不能只靠 install 的提前调用"
+            ),
         };
-        assert!(norm_err.contains("remote") && norm_err.contains("API_KEY"),
-            "拦截原因要指名服务与存不下的变量: {}", norm_err);
+        assert!(
+            norm_err.contains("remote") && norm_err.contains("API_KEY"),
+            "拦截原因要指名服务与存不下的变量: {}",
+            norm_err
+        );
 
         // streamable_http 同样拦（注意：必须有 required，见下）
         let streamable = json!({
@@ -1163,15 +1290,20 @@ mod tests {
             }}}],
             "env_schema": {"properties": {"K": {"type": "string", "default": "d"}}},
         });
-        assert!(assert_http_has_no_env_schema(&optional_only).is_ok(),
-            "无 required 的 http 服务不得被拦（用户没被要求填任何密钥）");
+        assert!(
+            assert_http_has_no_env_schema(&optional_only).is_ok(),
+            "无 required 的 http 服务不得被拦（用户没被要求填任何密钥）"
+        );
         let empty_required = json!({
             "server_config": [{"mcpServers": {"s": {
                 "type": "sse", "url": "https://x/sse"
             }}}],
             "env_schema": {"properties": {"K": {"type": "string"}}, "required": []},
         });
-        assert!(assert_http_has_no_env_schema(&empty_required).is_ok(), "required 为空数组也必须放行");
+        assert!(
+            assert_http_has_no_env_schema(&empty_required).is_ok(),
+            "required 为空数组也必须放行"
+        );
 
         // http 型但**不需要**任何 env：正常放行，不得误报。
         let plain_http = json!({
@@ -1180,14 +1312,23 @@ mod tests {
             }}}],
             "env_schema": {"properties": {}},
         });
-        assert!(assert_http_has_no_env_schema(&plain_http).is_ok(), "无 env 需求的 http 服务必须可安装");
+        assert!(
+            assert_http_has_no_env_schema(&plain_http).is_ok(),
+            "无 env 需求的 http 服务必须可安装"
+        );
         let no_schema = json!({"server_config": [{"mcpServers": {"s": {
             "type": "sse", "url": "https://x/sse"}}}]});
-        assert!(assert_http_has_no_env_schema(&no_schema).is_ok(), "完全没有 env_schema 也必须放行");
+        assert!(
+            assert_http_has_no_env_schema(&no_schema).is_ok(),
+            "完全没有 env_schema 也必须放行"
+        );
 
         // stdio 型 + env_schema：这是绝大多数真实服务（实测 amap / tyc / alipay 全是这种），
         // 必须放行 —— env 走 build_entry 的 stdio 分支正常落盘。
-        assert!(assert_http_has_no_env_schema(&stdio_detail()).is_ok(), "stdio + env_schema 是正常形态，不得拦");
+        assert!(
+            assert_http_has_no_env_schema(&stdio_detail()).is_ok(),
+            "stdio + env_schema 是正常形态，不得拦"
+        );
 
         // 上游偶发 server_config 为空数组（实测 ths/thsfazhi-law 就是 0 条），
         // 这里放行，交由 normalize_server_config 给出更贴切的「缺少 server_config」报错。
@@ -1205,7 +1346,14 @@ mod tests {
     fn mcp_market_http_spelling_variants_are_normalized_as_http_not_stdio() {
         // 覆盖三类分叉：大小写（standardize 会 to_lowercase）、alias_map 里
         // 存在但白名单漏掉的拼写（ssehttp / remote）、混合大小写的多词拼写。
-        for spelling in ["SSE", "sse_http", "ssehttp", "remote", "Streamable_HTTP", "HTTP"] {
+        for spelling in [
+            "SSE",
+            "sse_http",
+            "ssehttp",
+            "remote",
+            "Streamable_HTTP",
+            "HTTP",
+        ] {
             assert!(
                 crate::mcp::is_http_type(spelling),
                 "前提失效：{} 已不被 is_http_type 认定为 http，请重新核对本测试的取值",
@@ -1215,7 +1363,10 @@ mod tests {
                 "type": spelling, "url": "https://x/mcp", "headers": {"X-T": "1"}
             }}}]});
             let v = normalize_server_config(&d, None).unwrap_or_else(|e| {
-                panic!("{} 是 is_http_type 认可的合法 http 拼写，安装不该失败: {}", spelling, e)
+                panic!(
+                    "{} 是 is_http_type 认可的合法 http 拼写，安装不该失败: {}",
+                    spelling, e
+                )
             });
             assert_eq!(
                 v[0].1.url.as_deref(),
@@ -1225,7 +1376,11 @@ mod tests {
             );
             assert!(v[0].1.command.is_none(), "{} 不该被当成 stdio", spelling);
             assert_eq!(
-                v[0].1.headers.as_ref().and_then(|h| h.get("X-T")).map(String::as_str),
+                v[0].1
+                    .headers
+                    .as_ref()
+                    .and_then(|h| h.get("X-T"))
+                    .map(String::as_str),
                 Some("1"),
                 "{} 的 headers 被丢弃",
                 spelling
@@ -1242,7 +1397,14 @@ mod tests {
     #[test]
     fn mcp_market_env_supported_is_false_only_for_http_types() {
         // (a) http 家族一律 false —— 与安装侧 is_http_type 同源，不另立别名表
-        for spelling in ["sse", "sse_http", "ssehttp", "remote", "streamable_http", "http"] {
+        for spelling in [
+            "sse",
+            "sse_http",
+            "ssehttp",
+            "remote",
+            "streamable_http",
+            "http",
+        ] {
             assert!(
                 crate::mcp::is_http_type(spelling),
                 "前提失效：{} 已不被 is_http_type 认定为 http",
@@ -1269,9 +1431,8 @@ mod tests {
             "http 型只有可选 env 项时也必须 false —— 这正是静默丢密钥的那条路径"
         );
         // 同时确认 guard 不误拦：这种服务 install 应成功（用户没被要求填任何东西）
-        normalize_server_config(&only_optional, None).unwrap_or_else(|e| {
-            panic!("http + 仅可选 env 的安装不该被 guard 拦死: {}", e)
-        });
+        normalize_server_config(&only_optional, None)
+            .unwrap_or_else(|e| panic!("http + 仅可选 env 的安装不该被 guard 拦死: {}", e));
 
         // (c) stdio 存得下 env → true（否则所有服务都失去 env 表单，比旧形态更糟）
         let stdio = json!({
@@ -1303,8 +1464,15 @@ mod tests {
             Err(e) => e,
             Ok(v) => panic!("未知 type 不得通过归一化，实际得到 kind={:?}", v[0].1.kind),
         };
-        assert!(err.contains("carrier-pigeon"), "报错要带上原始 type 值: {}", err);
-        assert!(crate::mcp::is_valid("carrier-pigeon") == false, "前提失效：is_valid 已接受该值");
+        assert!(
+            err.contains("carrier-pigeon"),
+            "报错要带上原始 type 值: {}",
+            err
+        );
+        assert!(
+            crate::mcp::is_valid("carrier-pigeon") == false,
+            "前提失效：is_valid 已接受该值"
+        );
     }
 
     /// `env_schema` 被上游序列化成 JSON 字符串时，解析失败**必须报错**。
@@ -1327,7 +1495,11 @@ mod tests {
             .detail("@x/y")
             .await
             .unwrap_err();
-        assert!(err.contains("env_schema"), "报错要指明是 env_schema 解析失败: {}", err);
+        assert!(
+            err.contains("env_schema"),
+            "报错要指明是 env_schema 解析失败: {}",
+            err
+        );
     }
 
     /// 字符串形态但**合法**的 env_schema 必须被解析成对象，且解析结果真的参与
@@ -1345,12 +1517,21 @@ mod tests {
         };
         let m = ModelscopeMcpMarket::new(http);
         let d = m.detail("@x/y").await.unwrap();
-        assert!(d["env_schema"].is_object(), "字符串 env_schema 必须被解析成对象");
-        assert!(resolve_env(&d, None).is_err(), "解析后 required 校验必须仍然生效");
+        assert!(
+            d["env_schema"].is_object(),
+            "字符串 env_schema 必须被解析成对象"
+        );
+        assert!(
+            resolve_env(&d, None).is_err(),
+            "解析后 required 校验必须仍然生效"
+        );
         let mut supplied = HashMap::new();
         supplied.insert("API_KEY".into(), "secret".into());
         assert_eq!(
-            resolve_env(&d, Some(&supplied)).unwrap().get("API_KEY").map(String::as_str),
+            resolve_env(&d, Some(&supplied))
+                .unwrap()
+                .get("API_KEY")
+                .map(String::as_str),
             Some("secret")
         );
     }
@@ -1376,11 +1557,21 @@ mod tests {
         attach_catalog_meta(&detail, "@amap/amap-maps", &mut entries);
         assert_eq!(entries.len(), 2, "多 server 条目每个都要带元数据");
         for (_name, body) in &entries {
-            assert_eq!(body.display_name.as_deref(), Some("高德地图"), "chinese_name 优先");
-            assert_eq!(body.icon_url.as_deref(), Some("https://cdn.example.com/amap.png"));
+            assert_eq!(
+                body.display_name.as_deref(),
+                Some("高德地图"),
+                "chinese_name 优先"
+            );
+            assert_eq!(
+                body.icon_url.as_deref(),
+                Some("https://cdn.example.com/amap.png")
+            );
             assert_eq!(body.description.as_deref(), Some("高德地图 MCP 服务"));
-            assert_eq!(body.market_id.as_deref(), Some("@amap/amap-maps"),
-                "marketId 必须随每个条目落盘（广场卡片已安装态的唯一匹配口径）");
+            assert_eq!(
+                body.market_id.as_deref(),
+                Some("@amap/amap-maps"),
+                "marketId 必须随每个条目落盘（广场卡片已安装态的唯一匹配口径）"
+            );
         }
         // 落盘层必须真的写进 settings 条目（build_entry 是 install 的必经之路）。
         let entry = crate::server::settings_api::build_entry_for_test(&entries[0].1, None)
@@ -1388,8 +1579,11 @@ mod tests {
         assert_eq!(entry["displayName"], json!("高德地图"));
         assert_eq!(entry["iconUrl"], json!("https://cdn.example.com/amap.png"));
         assert_eq!(entry["description"], json!("高德地图 MCP 服务"));
-        assert_eq!(entry["marketId"], json!("@amap/amap-maps"),
-            "build_entry 不透传 marketId 的话，广场已安装态永远匹配不上");
+        assert_eq!(
+            entry["marketId"],
+            json!("@amap/amap-maps"),
+            "build_entry 不透传 marketId 的话，广场已安装态永远匹配不上"
+        );
     }
 
     /// 元数据缺失/空白时不得写空串字段：前端回退目录名 + 首字母底，
@@ -1495,7 +1689,9 @@ mod tests {
         let pending_at = body
             .find("needs_authorization_without_credential(&mcp_body)")
             .expect("install 必须对每个条目判定是否待授权");
-        let add_at = body.find("mcp_server_add(State(state.clone())").expect("必须复用 mcp_server_add");
+        let add_at = body
+            .find("mcp_server_add(State(state.clone())")
+            .expect("必须复用 mcp_server_add");
         assert!(pending_at < add_at, "待授权判定必须在落盘/连接之前算好");
         assert!(
             body.contains("else if let Some(err) = collect_connect_error(&name, &resp)"),
@@ -1522,15 +1718,22 @@ mod tests {
     ///    必须被静默忽略（serde 未知字段），而不是重新打开那条必败路径。
     #[test]
     fn hosted_filter_is_pinned_false_and_not_client_controllable() {
-        assert!(!HOSTED_FILTER, "hosted 条目的连接 URL 需要 Bearer Token（未实现），只能是 false");
+        assert!(
+            !HOSTED_FILTER,
+            "hosted 条目的连接 URL 需要 Bearer Token（未实现），只能是 false"
+        );
         let b = market::list_body("", 1, 20, "", HOSTED_FILTER);
-        assert_eq!(b["filter"]["is_hosted"], json!(false),
-            "上游靠 is_hosted 区分 7993/4806 条，键必须存在");
+        assert_eq!(
+            b["filter"]["is_hosted"],
+            json!(false),
+            "上游靠 is_hosted 区分 7993/4806 条，键必须存在"
+        );
 
         // ②：带 hosted 的 query 反序列化后不得产生任何效果。
         let p: ServersParams = serde_json::from_value(json!({
             "search": "map", "hosted": "true", "page": "1"
-        })).expect("未知字段必须被容忍，不能 400");
+        }))
+        .expect("未知字段必须被容忍，不能 400");
         assert_eq!(p.search.as_deref(), Some("map"));
         assert_eq!(p.page.as_deref(), Some("1"));
         let q = ServerQuery {
@@ -1563,12 +1766,22 @@ mod tests {
         let mut entries = normalize_server_config(&detail, None).unwrap();
         // normalize 按 map 遍历，顺序不定；按名字排序稳定化后断言。
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut taken: HashSet<String> =
-            ["fetch".to_string(), "fetch-2".to_string(), "other".to_string()]
-                .into_iter().collect();
+        let mut taken: HashSet<String> = [
+            "fetch".to_string(),
+            "fetch-2".to_string(),
+            "other".to_string(),
+        ]
+        .into_iter()
+        .collect();
         assign_unique_names(&mut entries, &mut taken);
-        let fetch = entries.iter().find(|(n, _)| n.starts_with("fetch")).unwrap();
-        assert_eq!(fetch.0, "fetch-3", "fetch 与 fetch-2 都被占，必须落到 fetch-3");
+        let fetch = entries
+            .iter()
+            .find(|(n, _)| n.starts_with("fetch"))
+            .unwrap();
+        assert_eq!(
+            fetch.0, "fetch-3",
+            "fetch 与 fetch-2 都被占，必须落到 fetch-3"
+        );
         assert_eq!(fetch.1.name, "fetch-3", "body.name 必须与落盘名同步");
         let time = entries.iter().find(|(n, _)| n.starts_with("time")).unwrap();
         assert_eq!(time.0, "time", "不冲突的名字不得被改名");
@@ -1589,8 +1802,11 @@ mod tests {
         // 规则是「冲突者基于**自己的原名**加后缀」：fetch → fetch-2；批内原名
         // fetch-2 的条目撞上已分配名 → fetch-2-2。名字唯一即可，installed
         // 返回真实落盘名，前端按返回名工作。
-        assert_eq!(names, vec!["fetch-2", "fetch-2-2"],
-            "批内互撞必须被消解（同名落盘会覆盖前一条目）");
+        assert_eq!(
+            names,
+            vec!["fetch-2", "fetch-2-2"],
+            "批内互撞必须被消解（同名落盘会覆盖前一条目）"
+        );
         let uniq: HashSet<&str> = names.iter().copied().collect();
         assert_eq!(uniq.len(), names.len(), "落盘名必须两两不同");
         for (n, b) in &e2 {
@@ -1652,10 +1868,15 @@ mod tests {
         // connected:false 但无 connectError：回退 message，再回退兜底文案，
         // 绝不静默丢弃（否则又是假成功）。
         let bare = json!({"code": 200, "connected": false, "message": "boom"});
-        assert_eq!(collect_connect_error("t", &bare).unwrap()["error"], json!("boom"));
+        assert_eq!(
+            collect_connect_error("t", &bare).unwrap()["error"],
+            json!("boom")
+        );
         let naked = json!({"code": 200, "connected": false});
         assert!(!collect_connect_error("t", &naked).unwrap()["error"]
-            .as_str().unwrap().is_empty());
+            .as_str()
+            .unwrap()
+            .is_empty());
         // 缺运行时：missingCommand 必须转成结构化 runtime 字段（前端弹代装
         // 引导框的唯一依据）；不可代装的命令（blender）不得虚报 runtime。
         let missing_uv = json!({
@@ -1671,7 +1892,11 @@ mod tests {
             "code": 200, "connected": false, "connectError": "x", "missingCommand": "blender"
         });
         let e2 = collect_connect_error("b", &missing_other).unwrap();
-        assert!(e2.get("runtime").is_none(), "不可代装的命令不得虚报 runtime: {:?}", e2);
+        assert!(
+            e2.get("runtime").is_none(),
+            "不可代装的命令不得虚报 runtime: {:?}",
+            e2
+        );
     }
 
     /// 修4：marketId 必须走「attach_catalog_meta → build_entry」全链路落盘，
@@ -1694,9 +1919,13 @@ mod tests {
             command: Some("uvx".into()),
             ..McpBody::default()
         };
-        let updated = crate::server::settings_api::build_entry_for_test(&partial, Some(&entry)).unwrap();
-        assert_eq!(updated["marketId"], json!("@modelscope/fetch"),
-            "编辑一次就丢 marketId 的话，广场已安装态会随每次编辑消失");
+        let updated =
+            crate::server::settings_api::build_entry_for_test(&partial, Some(&entry)).unwrap();
+        assert_eq!(
+            updated["marketId"],
+            json!("@modelscope/fetch"),
+            "编辑一次就丢 marketId 的话，广场已安装态会随每次编辑消失"
+        );
         // 手动添加（无 marketId、无 existing）不得凭空造出该字段。
         let manual = crate::server::settings_api::build_entry_for_test(&partial, None).unwrap();
         assert!(manual.get("marketId").is_none());

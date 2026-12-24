@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::agents::{AgentDefinition, AgentManager};
+use crate::agents::{subagent_effort, AgentDefinition, AgentManager, EffortSource, TaskEffort};
 use crate::config::{ModelConfig, Settings};
 use crate::llm::{ChatMessage, UsageInfo};
 use crate::protocol::Frame;
@@ -55,6 +55,11 @@ pub struct SubAgentTask {
     pub agent_name: String,
     pub description: String,
     pub prompt: String,
+    /// Difficulty the delegating agent picked for this task. `None` = it did not
+    /// choose one, so the definition's own `effort` (or the default difficulty)
+    /// decides — an explicit per-task choice must never be confused with
+    /// "nothing was asked for".
+    pub effort: Option<TaskEffort>,
     pub background: bool,
     /// Nesting level of the run that delegated this task. 0 = the main agent.
     pub depth: u32,
@@ -103,15 +108,70 @@ pub struct ParentRun {
     /// precisely so a file in a project directory cannot hand a sub-agent the
     /// user's keyboard and mouse.
     pub computer_use: bool,
+    /// The **owning** session's storage directory, when the delegating run has
+    /// one. A sub-agent has no session storage of its own, so this is what
+    /// places its private scratch checklist inside the real conversation's
+    /// directory (`<session_dir>/subagents/<run_id>/TODO.md`) — deleting the
+    /// session then removes every leftover, instead of leaving directories under
+    /// `<workspace>/.gwork/` after an abnormal exit. `None` for callers with no
+    /// session storage (CLI one-shots, ACP).
+    pub session_dir: Option<std::path::PathBuf>,
 }
 
 /// Result from a sub-agent execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SubAgentResult {
     pub task_id: String,
     pub success: bool,
     pub output: String,
     pub usage: UsageInfo,
+    /// The model the sub-agent actually ran on (after the definition's `model`
+    /// override, if any).
+    pub model: String,
+    /// The thinking level that reached the wire. `None` = nothing was sent.
+    pub effort: Option<String>,
+    /// Why that level was chosen (task difficulty, definition, parent ceiling…).
+    pub effort_source: EffortSource,
+}
+
+impl SubAgentResult {
+    /// One line for the delegation result the parent model reads, so a
+    /// sub-agent's depth is visible instead of being inferred from a field that
+    /// may simply be absent.
+    ///
+    /// Empty when the run never started (depth limit, unknown agent, missing
+    /// model, cancelled before start): those results carry no model and no
+    /// resolved level, and `<model></model> <effort …>none-sent</effort>` would
+    /// tell the parent that a sub-agent ran on no model at the provider default.
+    pub fn effort_line(&self) -> String {
+        if self.model.is_empty() {
+            return String::new();
+        }
+        format!(
+            "<model>{}</model> <effort source=\"{}\">{}</effort>",
+            self.model,
+            self.effort_source.as_str(),
+            self.effort.as_deref().unwrap_or("none-sent")
+        )
+    }
+
+    /// `body` behind the meta line, or `body` alone when there is none — a
+    /// never-started run must not gain a blank first line either.
+    pub fn with_effort_line(&self, body: &str) -> String {
+        join_effort_line(&self.effort_line(), body)
+    }
+}
+
+/// `body` behind `meta`, or `body` alone when `meta` is empty.
+///
+/// Free function as well as a method: a caller that has to move the result's
+/// `output` out before it can format the body cannot borrow the result any more.
+pub fn join_effort_line(meta: &str, body: &str) -> String {
+    if meta.is_empty() {
+        body.to_string()
+    } else {
+        format!("{meta}\n{body}")
+    }
 }
 
 /// Team orchestrator managing sub-agent lifecycle.
@@ -196,21 +256,25 @@ impl TeamOrchestrator {
                         MAX_SUBAGENT_DEPTH
                     ),
                     usage: UsageInfo::default(),
+                    ..Default::default()
                 },
             ).await;
         }
 
         let manager = AgentManager::load(Some(&workspace));
         let Some(def) = manager.get(&task.agent_name).map(|d| d.clone()) else {
-            return self.finish(
-                &task,
-                SubAgentResult {
-                    task_id: task.id.clone(),
-                    success: false,
-                    output: manager.unknown_agent_message(&task.agent_name),
-                    usage: UsageInfo::default(),
-                },
-            ).await;
+            return self
+                .finish(
+                    &task,
+                    SubAgentResult {
+                        task_id: task.id.clone(),
+                        success: false,
+                        output: manager.unknown_agent_message(&task.agent_name),
+                        usage: UsageInfo::default(),
+                        ..Default::default()
+                    },
+                )
+                .await;
         };
 
         // ── Model isolation ──────────────────────────────────────────────────
@@ -228,11 +292,28 @@ impl TeamOrchestrator {
                                 def.name, missing
                             ),
                             usage: UsageInfo::default(),
+                            ..Default::default()
                         },
                     )
                     .await;
             }
         };
+
+        // Never refuses to start: a model that cannot express the parent's
+        // "thinking off" runs at its weakest level and says so in
+        // `effort_source`, because the parent itself keeps thinking on that
+        // wire (modern Claude sends `thinking:{type:"adaptive"}` for `none`).
+        let resolved = subagent_effort(&def, task.effort, parent.thinking.as_deref(), &model);
+        let thinking = resolved.level.clone();
+        let model_id = model.model.clone();
+        tracing::debug!(
+            task_id = %task.id,
+            model = %model.model,
+            requested_effort = ?task.effort.map(TaskEffort::as_str),
+            selected_effort = ?thinking.as_deref(),
+            source = resolved.source.as_str(),
+            "resolved sub-agent effort"
+        );
 
         // ── Tool whitelist ───────────────────────────────────────────────────
         //
@@ -288,17 +369,22 @@ impl TeamOrchestrator {
         // Owned on purpose: `reply_language_name` borrows from `settings.general.locale`
         // and `settings` is moved into `ReActConfig` a few lines below, so keeping the
         // `&str` would tie the borrow past the move (E0505).
-        let reply_language = crate::react::prompt::reply_language_name(&settings.general.locale)
-            .to_string();
+        let reply_language =
+            crate::react::prompt::reply_language_name(&settings.general.locale).to_string();
         let next_depth = task.depth + 1;
-        let config = ReActConfig {            access_override: None,
+        let config = ReActConfig {
+            access_override: None,
             session_id: format!("sub-{}", task.id),
             workspace,
             // Sub-agents get synthetic `sub-*` ids that are not real sessions and
             // have no storage directory. They must not write into the parent
             // session's directory either: a sub-agent's scratch checklist would
-            // otherwise overwrite the orchestrator's own TODO.md.
+            // otherwise overwrite the orchestrator's own TODO.md. The parent's
+            // directory still travels separately (`root_session_dir`) so the
+            // scratch list lives in `<session>/subagents/<run_id>/` and dies with
+            // the session.
             session_dir: None,
+            root_session_dir: parent.session_dir.clone(),
             model,
             settings,
             access_mode: "full".into(),
@@ -323,15 +409,7 @@ impl TeamOrchestrator {
             // The real conversation stays the root even at depth ≥ 2, so a nested
             // sub-agent's frames are attributed to the session the user sees.
             root_session_id: parent.session_id.clone(),
-            // Inherit the conversation's reasoning level: the user picked it for
-            // this task, and a sub-agent doing part of that task should think at
-            // the same depth rather than silently dropping to the provider default.
-            //
-            // Capped rather than copied verbatim (see `agents::subagent_effort`):
-            // the user picked `极限` for *their* conversation, not for every
-            // delegated sub-task, and an uncapped inherit turns one delegation
-            // into several minutes of first-token latency per sub-agent turn.
-            thinking: crate::agents::subagent_effort(&def, parent.thinking.as_deref()),
+            thinking,
         };
 
         let agent = ReActAgent::new(self.registry.clone());
@@ -362,14 +440,14 @@ impl TeamOrchestrator {
         // like the working directory」。这里注入与主代理同源的三段：
         //   - 工作目录（`config.workspace`，与父 run 同一个）；
         //   - 终端方言（`shell_dialect_rules()`，与 bash 工具实际派生的 shell 同源）；
-        //   - 子代理自身的 checklist 落点（无 session 存储 → 落在 `<ws>/.gwork/`，见
-        //     `session::todo_path`），避免它写完清单后自己也找不到。
+        //   - 子代理自身的 checklist 落点（无 session 存储 → 每次委派一个私有草稿
+        //     目录，见 `session::subagent_todo_path`），避免它写完清单后自己也找不到。
         let dialect = crate::react::prompt::shell_dialect_rules();
         let env_block = format!(
             "## Environment\n\
              - Workspace: {workspace}\n\
              - You run inside this workspace; relative paths resolve against it. Prefer absolute paths for anything you report back.\n\
-             - Your task checklist is optional; if you use `todowrite`, it is scoped to this sub-task only and is never shown to the user.{dialect}",
+             - Your task checklist is optional; if you use `todowrite`, it is a private scratch list for this sub-task only: it is never shown to the user and is deleted when the task ends.{dialect}",
             workspace = config.workspace.display(),
             dialect = if dialect.is_empty() {
                 String::new()
@@ -416,13 +494,16 @@ impl TeamOrchestrator {
         // sub-agents with the same name and description still get separate cards.
         // The frontend keys its card map on it (`resolveAgentState`).
         let invocation_id = task.id.clone();
-        let _ = frame_tx.send(Frame::agent_start_with_key(
+        let _ = frame_tx.send(Frame::agent_start_with_meta(
             &parent.session_id,
             &def.name,
             &task.description,
             &invocation_id,
             task.background,
             task.bg_key.as_deref(),
+            &model_id,
+            resolved.level.as_deref(),
+            resolved.source.as_str(),
         ));
 
         // Derive a child token from the parent run so that a Stop on the parent
@@ -448,15 +529,18 @@ impl TeamOrchestrator {
                 "cancelled before start",
                 task.background,
             ));
-            return self.finish(
-                &task,
-                SubAgentResult {
-                    task_id: task.id.clone(),
-                    success: false,
-                    output: "Cancelled before start.".to_string(),
-                    usage: UsageInfo::default(),
-                },
-            ).await;
+            return self
+                .finish(
+                    &task,
+                    SubAgentResult {
+                        task_id: task.id.clone(),
+                        success: false,
+                        output: "Cancelled before start.".to_string(),
+                        usage: UsageInfo::default(),
+                        ..Default::default()
+                    },
+                )
+                .await;
         }
 
         // The sub-agent runs on its own channel so its frames can be re-stamped
@@ -483,6 +567,16 @@ impl TeamOrchestrator {
         ));
 
         let result = agent.run(&config, history, sub_tx, cancel).await;
+        // The run's scratch checklist is private to it (see
+        // `session::subagent_scratch_dir`) and nothing reads it afterwards, so it
+        // goes away with the run. Best effort: a failed removal only leaves one
+        // stale directory behind, and it sits inside the owning session's
+        // directory, so deleting the session cleans it up too.
+        crate::session::remove_subagent_scratch(
+            parent.session_dir.as_deref(),
+            &config.workspace,
+            &run_id,
+        );
         // Dropping `sub_tx` above closed the channel, so the forwarder drains and
         // exits on its own; awaiting it keeps the last frames from racing the
         // `agent_end` we are about to send.
@@ -516,14 +610,21 @@ impl TeamOrchestrator {
                 success,
                 output,
                 usage: result.usage,
+                model: model_id,
+                effort: resolved.level,
+                effort_source: resolved.source,
             },
-        ).await
+        )
+        .await
     }
 
     /// Record a result and return it. Single exit point so every early return
     /// above is also retrievable by `get_result` / `await_tasks`.
     async fn finish(&self, task: &SubAgentTask, result: SubAgentResult) -> SubAgentResult {
-        self.results.lock().await.insert(task.id.clone(), result.clone());
+        self.results
+            .lock()
+            .await
+            .insert(task.id.clone(), result.clone());
         result
     }
 
@@ -650,8 +751,7 @@ pub async fn forward_subagent_frames(
 
         // A nested delegation (this sub-agent delegating further) already carries
         // its own agent identity in `args`; only the session id needs fixing.
-        let is_nested_agent_frame =
-            matches!(kind, "agent_start" | "agent_end" | "agent_progress");
+        let is_nested_agent_frame = matches!(kind, "agent_start" | "agent_end" | "agent_progress");
 
         if background && !is_nested_agent_frame {
             // Background: collapse everything except tool starts into a heartbeat.
@@ -718,7 +818,8 @@ fn stamp_agent_attribution(
     args.entry("invocationId")
         .or_insert_with(|| serde_json::json!(invocation_id));
     if background {
-        args.entry("background").or_insert_with(|| serde_json::json!(true));
+        args.entry("background")
+            .or_insert_with(|| serde_json::json!(true));
     }
 }
 
@@ -756,7 +857,11 @@ mod tests {
     #[test]
     fn depth_cap_is_small_and_positive() {
         assert!(MAX_SUBAGENT_DEPTH > 0);
-        assert!(MAX_SUBAGENT_DEPTH <= 8, "{} is not a bound", MAX_SUBAGENT_DEPTH);
+        assert!(
+            MAX_SUBAGENT_DEPTH <= 8,
+            "{} is not a bound",
+            MAX_SUBAGENT_DEPTH
+        );
     }
 
     /// 【2026-12 · 禁止嵌套】真正阻止套娃的是**定义层**：委派动词在 `expand_one`
@@ -797,8 +902,9 @@ mod tests {
             "a sub-agent must not auto-extend its own turn budget"
         );
         assert!(
-            src.contains("def\n            .max_turns\n            .unwrap_or(settings.general.max_turns)")
-                || src.contains("def.max_turns.unwrap_or(settings.general.max_turns)"),
+            src.contains(
+                "def\n            .max_turns\n            .unwrap_or(settings.general.max_turns)"
+            ) || src.contains("def.max_turns.unwrap_or(settings.general.max_turns)"),
             "the definition's maxTurns must narrow the inherited budget"
         );
         assert!(
@@ -821,6 +927,40 @@ mod tests {
         assert!(
             src.contains("- Workspace: {workspace}"),
             "the sub-agent prompt must state its workspace"
+        );
+    }
+
+    /// A run that never started (depth limit, unknown agent, missing model,
+    /// cancelled before start) has no model and no resolved level. Reporting
+    /// `<model></model> <effort source="provider-default">none-sent</effort>` for
+    /// it told the parent that a sub-agent ran on no model at the provider
+    /// default; the meta line must be absent instead.
+    #[test]
+    fn a_never_started_run_reports_no_model_or_effort() {
+        let never_started = SubAgentResult {
+            output: "ERROR: sub-agent nesting reached the depth limit".into(),
+            ..Default::default()
+        };
+        assert_eq!(never_started.effort_line(), "");
+        assert_eq!(
+            never_started.with_effort_line(&never_started.output),
+            never_started.output
+        );
+
+        let ran = SubAgentResult {
+            model: "deepseek-chat".into(),
+            effort: Some("low".into()),
+            effort_source: EffortSource::Task,
+            output: "done".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ran.effort_line(),
+            "<model>deepseek-chat</model> <effort source=\"task\">low</effort>"
+        );
+        assert_eq!(
+            ran.with_effort_line(&ran.output),
+            "<model>deepseek-chat</model> <effort source=\"task\">low</effort>\ndone"
         );
     }
 
@@ -895,7 +1035,10 @@ mod tests {
                 "hostile locale must not reach a sub-agent prompt: {locale:?}"
             );
         }
-        assert_eq!(crate::react::prompt::reply_language_name("zh-CN"), "Simplified Chinese");
+        assert_eq!(
+            crate::react::prompt::reply_language_name("zh-CN"),
+            "Simplified Chinese"
+        );
     }
 
     /// Build a definition, optionally naming its own model.
@@ -905,7 +1048,10 @@ mod tests {
             None => String::new(),
         };
         AgentDefinition::from_markdown(
-            &format!("---\nname: w\ndescription: d\n{}tools: [\"read\"]\n---\nbody", front),
+            &format!(
+                "---\nname: w\ndescription: d\n{}tools: [\"read\"]\n---\nbody",
+                front
+            ),
             "w",
             crate::agents::AgentScope::Global,
         )
@@ -920,14 +1066,22 @@ mod tests {
         for n in std::iter::once(&default_model).chain(also.iter()) {
             s.models.insert(
                 n.to_string(),
-                ModelConfig { name: n.to_string(), enabled: true, ..Default::default() },
+                ModelConfig {
+                    name: n.to_string(),
+                    enabled: true,
+                    ..Default::default()
+                },
             );
         }
         s
     }
 
     fn session_model(name: &str) -> ModelConfig {
-        ModelConfig { name: name.to_string(), enabled: true, ..Default::default() }
+        ModelConfig {
+            name: name.to_string(),
+            enabled: true,
+            ..Default::default()
+        }
     }
 
     /// The reported defect, at the line that decides it.
@@ -944,7 +1098,10 @@ mod tests {
             &settings,
             session_model("picked-by-user"),
         );
-        assert_eq!(resolved.as_ref().map(|m| m.name.as_str()), Ok("picked-by-user"));
+        assert_eq!(
+            resolved.as_ref().map(|m| m.name.as_str()),
+            Ok("picked-by-user")
+        );
         assert_ne!(
             resolved.unwrap().name,
             settings.default_model,
@@ -979,15 +1136,178 @@ mod tests {
         assert_eq!(resolved.err().as_deref(), Some("typo-model"));
     }
 
+    #[test]
+    fn resolved_subagent_model_drives_effort_on_the_wire() {
+        use crate::llm::dialect::{Dialect, DialectRequest};
+        use TaskEffort::*;
+
+        let mut settings = settings_with_default("cheap-fallback", &["override"]);
+        settings.models.get_mut("override").unwrap().model = "deepseek-v4-pro".into();
+        let def = def_with_model(Some("override"));
+        let inherited = ModelConfig {
+            model: "gpt-5.6".into(),
+            ..Default::default()
+        };
+        let model = resolve_subagent_model(&def, &settings, inherited).unwrap();
+        for (task, parent, expected) in [
+            (Some(Low), "max", "low"),
+            (None, "max", "low"),
+            (Some(High), "max", "high"),
+            (Some(Max), "max", "max"),
+            (Some(Max), "medium", "low"),
+        ] {
+            let body = Dialect::resolve(&model).request_body(&DialectRequest {
+                model: model.model.clone(),
+                thinking: subagent_effort(&def, task, Some(parent), &model).level,
+                ..Default::default()
+            });
+            assert_eq!(body["reasoning_effort"], expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn definition_effort_is_capped_on_the_resolved_model_wire() {
+        use crate::llm::dialect::{Dialect, DialectRequest};
+
+        let mut settings = settings_with_default("gpt-5.6", &["gpt-pro"]);
+        settings.models.get_mut("gpt-pro").unwrap().model = "gpt-5-pro".into();
+        let def = AgentDefinition::from_markdown(
+            "---\nname: custom\nmodel: gpt-pro\neffort: max\n---\nbody",
+            "custom",
+            crate::agents::AgentScope::Workspace,
+        );
+        let inherited = ModelConfig {
+            model: "gpt-5.6".into(),
+            ..Default::default()
+        };
+        let resolved = resolve_subagent_model(&def, &settings, inherited).unwrap();
+
+        // No task difficulty: the definition's own level decides.
+        let by_definition = subagent_effort(&def, None, Some("max"), &resolved);
+        assert_eq!(by_definition.level.as_deref(), Some("high"));
+        assert_eq!(by_definition.source, EffortSource::Definition);
+        // The parent conversation's level still caps it, and says so.
+        let capped = subagent_effort(&def, None, Some("high"), &resolved);
+        assert_eq!(capped.level.as_deref(), Some("high"));
+        assert_eq!(capped.source, EffortSource::ParentCeiling);
+        // An explicit per-task difficulty overrides the definition — and this
+        // model only exposes `high`, so the weakest level is what it can do.
+        let by_task = subagent_effort(&def, Some(TaskEffort::Low), Some("high"), &resolved);
+        assert_eq!(
+            by_task.level.as_deref(),
+            Some("high"),
+            "GPT-5 Pro only exposes high, so a lower request clamps up to it"
+        );
+        assert_eq!(by_task.source, EffortSource::ModelLimit);
+
+        let body = Dialect::resolve(&resolved).request_body(&DialectRequest {
+            model: resolved.model.clone(),
+            thinking: by_definition.level,
+            ..Default::default()
+        });
+        assert_eq!(body["reasoning_effort"], "high", "{body}");
+
+        // A parent that turned thinking off must no longer refuse to start: the
+        // sub-agent runs at the model's weakest level and reports why.
+        let claude = ModelConfig {
+            standard: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            ..Default::default()
+        };
+        let on_claude = subagent_effort(&def, Some(TaskEffort::Max), Some("none"), &claude);
+        assert_eq!(on_claude.level.as_deref(), Some("low"));
+        assert_eq!(on_claude.source, EffortSource::OffUnavailable);
+        let glm = ModelConfig {
+            model: "glm-5.4".into(),
+            ..Default::default()
+        };
+        let on_glm = subagent_effort(&def, Some(TaskEffort::Max), Some("none"), &glm);
+        assert_eq!(on_glm.level.as_deref(), Some("low"));
+        assert_eq!(on_glm.source, EffortSource::OffUnavailable);
+    }
+
+    #[test]
+    fn task_effort_omits_unsafe_or_unavailable_controls() {
+        use crate::llm::dialect::{Dialect, DialectRequest};
+
+        let def = def_with_model(None);
+        // No reasoning control at all, and a legacy non-reasoning model.
+        for id in ["hunyuan-turbos", "openai/gpt-4o-mini"] {
+            let model = ModelConfig {
+                model: id.into(),
+                ..Default::default()
+            };
+            let thinking =
+                subagent_effort(&def, Some(TaskEffort::Medium), Some("max"), &model).level;
+            assert_eq!(thinking, None, "{id}");
+            let body = Dialect::resolve(&model).request_body(&DialectRequest {
+                model: model.model.clone(),
+                thinking,
+                ..Default::default()
+            });
+            for field in ["reasoning_effort", "thinking", "enable_thinking"] {
+                assert!(body.get(field).is_none(), "{id}: {body}");
+            }
+        }
+
+        // qwen-plus exposes only a toggle: every positive task effort must
+        // explicitly turn thought on in the OpenAI-compatible wire dialect.
+        for task in [TaskEffort::Medium, TaskEffort::High] {
+            let model = ModelConfig {
+                model: "qwen-plus".into(),
+                ..Default::default()
+            };
+            let thinking = subagent_effort(&def, Some(task), Some("max"), &model).level;
+            assert_eq!(thinking.as_deref(), Some("on"));
+            let body = Dialect::resolve(&model).request_body(&DialectRequest {
+                model: model.model.clone(),
+                thinking,
+                ..Default::default()
+            });
+            assert_eq!(body["enable_thinking"], true, "{body}");
+        }
+
+        let glm = ModelConfig {
+            model: "glm-5.2".into(),
+            ..Default::default()
+        };
+        // GLM-5.2 exposes `none/high/max` and folds low/medium into high. A
+        // medium task must land on high — `none` would answer a real task with
+        // thinking switched off.
+        assert_eq!(
+            subagent_effort(&def, Some(TaskEffort::Medium), Some("max"), &glm)
+                .level
+                .as_deref(),
+            Some("high")
+        );
+
+        // Modern Claude cannot say "thinking off", so an explicit parent `none`
+        // degrades to its weakest level instead of refusing to start.
+        let claude = ModelConfig {
+            standard: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            ..Default::default()
+        };
+        let degraded = subagent_effort(&def, Some(TaskEffort::High), Some("none"), &claude);
+        assert_eq!(degraded.level.as_deref(), Some("low"));
+        assert_eq!(degraded.source, EffortSource::OffUnavailable);
+    }
+
     /// The gate given to a sub-agent must fold in the user's global
     /// `disallowedTools`: an agent definition living in a project directory may
     /// not re-grant a tool the operator banned.
     #[test]
     fn global_disallowed_tools_win_over_the_definition() {
         let d = AgentManager::builtin().get("general").unwrap().clone();
-        assert!(d.tool_gate().allows("bash", false), "general normally has bash");
+        assert!(
+            d.tool_gate().allows("bash", false),
+            "general normally has bash"
+        );
         let gated = d.tool_gate().with_extra_disallowed(["bash".to_string()]);
-        assert!(!gated.allows("bash", false), "operator ban must override the definition");
+        assert!(
+            !gated.allows("bash", false),
+            "operator ban must override the definition"
+        );
         assert!(gated.allows("read", false), "other tools unaffected");
     }
 
@@ -1028,18 +1348,18 @@ mod tests {
     /// the frontend builds the card in a session container that is never shown.
     #[tokio::test]
     async fn foreground_frames_are_restamped_to_the_parent_session() {
-        let out = forward(
-            vec![Frame::text_delta("sub-task-abc", "hello")],
-            false,
-        )
-        .await;
+        let out = forward(vec![Frame::text_delta("sub-task-abc", "hello")], false).await;
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].session_id.as_deref(),
             Some("work-parent"),
             "must be re-stamped, not left as sub-*"
         );
-        assert_eq!(out[0].text.as_deref(), Some("hello"), "content must survive");
+        assert_eq!(
+            out[0].text.as_deref(),
+            Some("hello"),
+            "content must survive"
+        );
     }
 
     /// Forwarded content must carry the agent attribution, or the frontend renders
@@ -1063,9 +1383,14 @@ mod tests {
     /// overwriting `args` would destroy the arguments the tool card renders.
     #[tokio::test]
     async fn attribution_does_not_clobber_tool_arguments() {
-        let f = Frame::action_start("sub-x", "read", "call-1", serde_json::json!({
-            "file_path": "src/main.rs"
-        }));
+        let f = Frame::action_start(
+            "sub-x",
+            "read",
+            "call-1",
+            serde_json::json!({
+                "file_path": "src/main.rs"
+            }),
+        );
         let out = forward(vec![f], false).await;
         let args = &out[0].extra["args"];
         assert_eq!(args["file_path"], "src/main.rs", "tool args must survive");
@@ -1125,7 +1450,11 @@ mod tests {
             true,
         )
         .await;
-        assert!(bg.is_empty(), "background must not forward it: {:?}", bg.iter().map(|f| &f.frame_type).collect::<Vec<_>>());
+        assert!(
+            bg.is_empty(),
+            "background must not forward it: {:?}",
+            bg.iter().map(|f| &f.frame_type).collect::<Vec<_>>()
+        );
     }
 
     /// Suspension frames must not be forwarded: a sub-agent runs with
@@ -1142,7 +1471,11 @@ mod tests {
             false,
         )
         .await;
-        assert!(out.is_empty(), "nothing may be forwarded: {:?}", out.iter().map(|f| &f.frame_type).collect::<Vec<_>>());
+        assert!(
+            out.is_empty(),
+            "nothing may be forwarded: {:?}",
+            out.iter().map(|f| &f.frame_type).collect::<Vec<_>>()
+        );
     }
 
     /// Background sub-agents forward **only** heartbeats. Java's `ofAgentProgress`
@@ -1171,7 +1504,11 @@ mod tests {
             .iter()
             .map(|f| f.extra["args"]["toolName"].as_str().unwrap())
             .collect();
-        assert_eq!(tools, vec!["grep", "read"], "heartbeat must name the current tool");
+        assert_eq!(
+            tools,
+            vec!["grep", "read"],
+            "heartbeat must name the current tool"
+        );
     }
 
     /// The heartbeat must carry the parent session and the invocation id, or the
@@ -1179,7 +1516,12 @@ mod tests {
     #[tokio::test]
     async fn background_heartbeat_is_attributed_to_the_parent_card() {
         let out = forward(
-            vec![Frame::action_start("sub-x", "bash", "call-1", serde_json::json!({}))],
+            vec![Frame::action_start(
+                "sub-x",
+                "bash",
+                "call-1",
+                serde_json::json!({}),
+            )],
             true,
         )
         .await;
@@ -1200,9 +1542,20 @@ mod tests {
     async fn nested_agent_frames_keep_their_own_identity() {
         let inner = Frame::agent_start("sub-inner", "bash", "inner task", "task-inner", true);
         let out = forward(vec![inner], true).await;
-        assert_eq!(out.len(), 1, "nested lifecycle frames are forwarded even in background");
-        assert_eq!(out[0].session_id.as_deref(), Some("work-parent"), "session still re-stamped");
-        assert_eq!(out[0].extra["args"]["agentName"], "bash", "inner identity preserved");
+        assert_eq!(
+            out.len(),
+            1,
+            "nested lifecycle frames are forwarded even in background"
+        );
+        assert_eq!(
+            out[0].session_id.as_deref(),
+            Some("work-parent"),
+            "session still re-stamped"
+        );
+        assert_eq!(
+            out[0].extra["args"]["agentName"], "bash",
+            "inner identity preserved"
+        );
         assert_eq!(out[0].extra["args"]["invocationId"], "task-inner");
     }
 
@@ -1210,8 +1563,8 @@ mod tests {
     /// run-scoped, and losing it would break grouping.
     #[tokio::test]
     async fn heartbeat_preserves_the_run_id() {
-        let f = Frame::action_start("sub-x", "ls", "call-1", serde_json::json!({}))
-            .run("run-parent-1");
+        let f =
+            Frame::action_start("sub-x", "ls", "call-1", serde_json::json!({})).run("run-parent-1");
         let out = forward(vec![f], true).await;
         assert_eq!(out[0].run_id.as_deref(), Some("run-parent-1"));
     }

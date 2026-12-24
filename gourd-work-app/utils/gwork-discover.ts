@@ -8,7 +8,7 @@
  *
  * 编码约定：
  *  - 市场类 GET：query 串，值一律 encodeURIComponent 一次；
- *  - skills/install、skills/toggle、skills/uninstall、loop/*：内核用 Form
+ *  - skills/install、skills/toggle、skills/uninstall、scheduled/*：内核用 Form
  *    提取器，必须 application/x-www-form-urlencoded + 手工拼串 body
  *    （与 useConversations.stopMessage 的 interrupt 同口径）；
  *  - mcp/market/install、mcp/cli/toggle：内核用 Json 提取器，JSON.stringify。
@@ -780,10 +780,10 @@ export async function clearConnectorCredential(name: string): Promise<void> {
 	if (!authOk(body)) throw new Error(authError(body))
 }
 
-/* ---------------- 定时任务（Loop） ---------------- */
+/* ---------------- 定时任务（Scheduled） ---------------- */
 
-/** 定时任务（loop_task.rs LoopTask 的 camelCase 子集） */
-export type LoopTaskRow = {
+/** 定时任务（scheduled_task.rs ScheduledTask 的 camelCase 子集） */
+export type ScheduledTaskRow = {
 	id: string
 	name: string
 	prompt: string
@@ -801,7 +801,7 @@ export type LoopTaskRow = {
 	expireAt: string
 	/** 已执行轮次上限；0 = 不限 */
 	maxIterations: number
-	/** 是否正在执行（内核 `LoopTask::to_json` 在 2026-12-17 补回该键；
+	/** 是否正在执行（内核 `ScheduledTask::to_json` 在 2026-12-17 补回该键；
 	 *  落盘文件里没有它，只有面向界面的 JSON 带） */
 	running: boolean
 	/** 任务级模型 name（settings.models 的 key）；空串 = 跟随默认 */
@@ -829,8 +829,8 @@ function strListOf(body: ApiBody, key: string): string[] | null {
 	return out
 }
 
-/** 一次执行（loop/history 索引里的一条，也是 loop/run 详情的公共部分） */
-export type LoopRunRow = {
+/** 一次执行（scheduled/history 索引里的一条，也是 scheduled/run 详情的公共部分） */
+export type ScheduledRunRow = {
 	runId: string
 	/** 第几次执行；0 = 未知（老记录没有） */
 	iteration: number
@@ -855,90 +855,90 @@ export type LoopRunRow = {
 }
 
 /** 一次执行的工具调用步骤（详情里的 steps 项） */
-export type LoopRunStep = {
+export type ScheduledRunStep = {
 	tool: string
 	ok: boolean
 	summary: string
 }
 
-/** loop/run 的 data：索引字段 + 生效指令 + 完整答复 + 工具步骤 */
-export type LoopRunDetail = LoopRunRow & {
+/** scheduled/run 的 data：索引字段 + 生效指令 + 完整答复 + 工具步骤 */
+export type ScheduledRunDetail = ScheduledRunRow & {
 	prompt: string
 	answer: string
-	steps: LoopRunStep[]
+	steps: ScheduledRunStep[]
 }
 
-/** loop/history 的 data */
-export type LoopHistory = {
+/** scheduled/history 的 data */
+export type ScheduledHistory = {
 	taskId: string
 	/** 任务当前是否在跑（界面据此插「运行中」占位卡） */
 	running: boolean
 	sessionId: string
 	/** 新的在前 */
-	runs: LoopRunRow[]
+	runs: ScheduledRunRow[]
 }
 
 /**
  * 「任务已不存在」的可辨识错误标记（Error.message 用它，抛出的仍是普通 Error）。
  *
  * WHY：内核在「目标达成 / 跑满 maxIterations」时会自动 `remove` 任务，连同它的
- * `.gwork/loops/<taskId>/`（history.json + runs/）一起删掉。此时 `/loop/history` 回
+ * `.gwork/scheduled/<taskId>/`（history.json + runs/）一起删掉。此时 `/scheduled/history` 回
  * 404，而弹层若把它当普通失败，用户看到的是一张永远重试不出来的「加载失败」错误页 ——
  * 实际上任务已经成功收尾被内核收走了。桌面端右栏同样按 404 收起。
  * 不用自定义 Error 子类：UTS 各端对 `class extends Error` + instanceof 的行为不完全一致，
  * 标记字符串 + 比对最稳。
  */
-export const LOOP_TASK_GONE: string = 'loop-task-gone'
+export const LOOP_TASK_GONE: string = 'scheduled-task-gone'
 
 /** 这个错误是不是「任务已被内核移除」 */
-export function isLoopTaskGone(err: any): boolean {
+export function isScheduledTaskGone(err: any): boolean {
 	if (err == null) return false
 	const msg: string = err instanceof Error ? err.message : String(err)
 	return msg === LOOP_TASK_GONE
 }
 
 /**
- * 「这一次执行已不存在」的可辨识错误标记（`/loop/run` 回 404）。
+ * 「这一次执行已不存在」的可辨识错误标记（`/scheduled/run` 回 404）。
  *
  * 发生场景：用户正在看列表时任务又跑了一次，把最老的一条挤出索引，`prune_run_details`
  * 随即删掉它的详情文件；此时点开那一条，内核索引里已经没有它 → 404。这种情况重试
  * 永远不会成功，界面应该退回列表重拉，而不是给一张死循环的「加载失败」重试页。
  */
-export const LOOP_RUN_GONE: string = 'loop-run-gone'
+export const LOOP_RUN_GONE: string = 'scheduled-run-gone'
 
 /** 这个错误是不是「这次执行已被挤出索引」 */
-export function isLoopRunGone(err: any): boolean {
+export function isScheduledRunGone(err: any): boolean {
 	if (err == null) return false
 	const msg: string = err instanceof Error ? err.message : String(err)
 	return msg === LOOP_RUN_GONE
 }
 
 /**
- * loop/list 的 sessionId 不是纯校验参数——内核 `LoopScheduler::list_all` 会按它
+ * scheduled/list 的 sessionId 不是纯校验参数——内核 `ScheduledScheduler::list_all` 会按它
  * 过滤：只显示 boundSessionId/runtimeSessionId 命中或「完全无绑定」的任务。
  * 与桌面 app-automation sid() 同口径：取当前活跃会话。
  *
  * 【与旧实现的差异】欢迎态（无活跃会话）不再直接放弃请求，而是回落到固定占位 id：
  * 内核只对 sessionId 做字面合法性校验，占位 id 查不到任何绑定任务，但**完全无绑定
- * 的全局任务照样返回**——移动端自己创建的任务正是这一类（见 addLoopTask 不传
+ * 的全局任务照样返回**——移动端自己创建的任务正是这一类（见 addScheduledTask 不传
  * boundSessionId）。旧实现「无会话 = 空态」会让刚建好的任务在列表里消失。
  */
 const LOOP_FALLBACK_SID: string = 'gwork-mobile'
 
-function loopSessionId(): string {
+function scheduledSessionId(): string {
 	const sid: string = activeSessionId()
 	return sid.length > 0 ? sid : LOOP_FALLBACK_SID
 }
 
-/** GET /web/chat/loop/list — 当前会话可见的任务（含禁用） */
-export async function fetchLoopTasks(): Promise<LoopTaskRow[]> {
+/** GET /web/chat/scheduled/list — 当前会话可见的任务（含禁用） */
+export async function fetchScheduledTasks(): Promise<ScheduledTaskRow[]> {
 	await prep()
-	const sid: string = loopSessionId()
-	const body: ApiBody = await request('GET', '/web/chat/loop/list', 'sessionId=' + encodeURIComponent(sid))
+	const sid: string = scheduledSessionId()
+	const body: ApiBody = await request('GET', '/web/chat/scheduled/list', 'sessionId=' + encodeURIComponent(sid))
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 	const raw = body['data']
 	if (!(raw instanceof Array)) return []
-	const out: LoopTaskRow[] = []
+	const out: ScheduledTaskRow[] = []
 	for (let i = 0; i < raw.length; i++) {
 		const item: ApiBody = raw[i] as ApiBody
 		const id: string = strOf(item, 'id')
@@ -959,7 +959,7 @@ export async function fetchLoopTasks(): Promise<LoopTaskRow[]> {
 			startAt: strOf(item, 'startAt'),
 			expireAt: strOf(item, 'expireAt'),
 			maxIterations: numOf(item, 'maxIterations'),
-			// 内核 2026-12-17 起 loop/list 带 running（旧内核没有该键 → false，行为不变）
+			// 内核 2026-12-17 起 scheduled/list 带 running（旧内核没有该键 → false，行为不变）
 			running: item['running'] === true,
 			// 编辑回填要用的任务级设置（旧内核没有这些键 → 空值，等于「跟随默认」）
 			modelName: strOf(item, 'modelName'),
@@ -971,34 +971,34 @@ export async function fetchLoopTasks(): Promise<LoopTaskRow[]> {
 	return out
 }
 
-function loopQueryForm(taskId: string): string {
-	return 'sessionId=' + encodeURIComponent(loopSessionId()) + '&taskId=' + encodeURIComponent(taskId)
+function scheduledQueryForm(taskId: string): string {
+	return 'sessionId=' + encodeURIComponent(scheduledSessionId()) + '&taskId=' + encodeURIComponent(taskId)
 }
 
-/** POST /web/chat/loop/toggle — 启停；返回切换后的 enabled */
-export async function toggleLoopTask(taskId: string): Promise<boolean> {
+/** POST /web/chat/scheduled/toggle — 启停；返回切换后的 enabled */
+export async function toggleScheduledTask(taskId: string): Promise<boolean> {
 	await prep()
-	const body: ApiBody = await request('POST', '/web/chat/loop/toggle', '', loopQueryForm(taskId), '', 'application/x-www-form-urlencoded')
+	const body: ApiBody = await request('POST', '/web/chat/scheduled/toggle', '', scheduledQueryForm(taskId), '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 	const data = body['data'] as ApiBody
 	return data['enabled'] === true
 }
 
-/** POST /web/chat/loop/remove — 删除 */
-export async function removeLoopTask(taskId: string): Promise<void> {
+/** POST /web/chat/scheduled/remove — 删除 */
+export async function removeScheduledTask(taskId: string): Promise<void> {
 	await prep()
-	const body: ApiBody = await request('POST', '/web/chat/loop/remove', '', loopQueryForm(taskId), '', 'application/x-www-form-urlencoded')
+	const body: ApiBody = await request('POST', '/web/chat/scheduled/remove', '', scheduledQueryForm(taskId), '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 }
 
-/** POST /web/chat/loop/trigger — 立即执行一次（异步跑，内核立即回 200） */
-export async function triggerLoopTask(taskId: string): Promise<void> {
+/** POST /web/chat/scheduled/trigger — 立即执行一次（异步跑，内核立即回 200） */
+export async function triggerScheduledTask(taskId: string): Promise<void> {
 	await prep()
-	const body: ApiBody = await request('POST', '/web/chat/loop/trigger', '', loopQueryForm(taskId), '', 'application/x-www-form-urlencoded')
+	const body: ApiBody = await request('POST', '/web/chat/scheduled/trigger', '', scheduledQueryForm(taskId), '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 }
 
-function runRowOf(item: ApiBody): LoopRunRow {
+function runRowOf(item: ApiBody): ScheduledRunRow {
 	// 老记录没有 status 键（本版本之前只有 completed / result）：按 completed 还原，
 	// 与桌面 app-automation 的 runStatusOf 同口径。
 	let status: string = strOf(item, 'status')
@@ -1023,22 +1023,22 @@ function runRowOf(item: ApiBody): LoopRunRow {
 }
 
 /**
- * GET /web/chat/loop/history — 某任务的历次执行索引（新的在前）。
+ * GET /web/chat/scheduled/history — 某任务的历次执行索引（新的在前）。
  *
  * 【2026-12-17 移动端适配】内核把「一次执行」升级成了独立的运行记录：
  * `history` 只搬轻量索引（runId / 时间 / 三档状态 / 耗时 / 摘要 / 步骤数），
- * 答复正文在 `loop/run` 的详情里。移动端「结果」页签原先只读 `loop/list` 的
+ * 答复正文在 `scheduled/run` 的详情里。移动端「结果」页签原先只读 `scheduled/list` 的
  * `lastResult`（一句话、最多 500 字、只有最后一次），看不到历次执行，
  * 也点不进某一次到底跑了什么 —— 这里按桌面端右栏「运行记录」同口径取索引。
  */
-export async function fetchLoopHistory(taskId: string): Promise<LoopHistory> {
+export async function fetchScheduledHistory(taskId: string): Promise<ScheduledHistory> {
 	await prep()
-	const body: ApiBody = await request('GET', '/web/chat/loop/history', loopQueryForm(taskId))
+	const body: ApiBody = await request('GET', '/web/chat/scheduled/history', scheduledQueryForm(taskId))
 	// 404 = 任务已不存在（内核自动移除），用可辨识标记抛，让弹层收起而不是显示重试页
 	if (String(body.code ?? '') === '404') throw new Error(LOOP_TASK_GONE)
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 	const data = body['data']
-	const out: LoopHistory = { taskId: taskId, running: false, sessionId: '', runs: [] }
+	const out: ScheduledHistory = { taskId: taskId, running: false, sessionId: '', runs: [] }
 	if (data == null || typeof data !== 'object') return out
 	const payload: ApiBody = data as ApiBody
 	out.running = payload['running'] === true
@@ -1055,15 +1055,15 @@ export async function fetchLoopHistory(taskId: string): Promise<LoopHistory> {
 }
 
 /**
- * GET /web/chat/loop/run — 单次执行的完整产物（生效指令 / 答复全文 / 工具步骤）。
+ * GET /web/chat/scheduled/run — 单次执行的完整产物（生效指令 / 答复全文 / 工具步骤）。
  *
  * 老记录（本版本之前落的索引条目没有 runs/<runId>.json）由内核 `run_detail`
  * 退化成索引拼的详情，不会 404。
  */
-export async function fetchLoopRun(taskId: string, runId: string): Promise<LoopRunDetail> {
+export async function fetchScheduledRun(taskId: string, runId: string): Promise<ScheduledRunDetail> {
 	await prep()
-	const query: string = loopQueryForm(taskId) + '&runId=' + encodeURIComponent(runId)
-	const body: ApiBody = await request('GET', '/web/chat/loop/run', query)
+	const query: string = scheduledQueryForm(taskId) + '&runId=' + encodeURIComponent(runId)
+	const body: ApiBody = await request('GET', '/web/chat/scheduled/run', query)
 	if (!kernelOk(body)) {
 		// 404 有两种含义，内核用 description 区分：任务没了 / 这一次执行没了。
 		// 两者重试都永远不会成功，界面各自有不同收尾（关弹层 / 退回列表重拉）。
@@ -1077,8 +1077,8 @@ export async function fetchLoopRun(taskId: string, runId: string): Promise<LoopR
 	const data = body['data']
 	if (data == null || typeof data !== 'object') throw new Error(i18n.global.t('scheduled.runs.detailFailed'))
 	const payload: ApiBody = data as ApiBody
-	const row: LoopRunRow = runRowOf(payload)
-	const steps: LoopRunStep[] = []
+	const row: ScheduledRunRow = runRowOf(payload)
+	const steps: ScheduledRunStep[] = []
 	const rawSteps = payload['steps']
 	if (rawSteps instanceof Array) {
 		for (let i = 0; i < rawSteps.length; i++) {
@@ -1110,7 +1110,7 @@ export async function fetchLoopRun(taskId: string, runId: string): Promise<LoopR
 }
 
 /** 新建定时任务的入参（已由调用方换算成内核口径：cron 为 UTC、时刻为 RFC3339） */
-export type NewLoopTask = {
+export type NewScheduledTask = {
 	name: string
 	prompt: string
 	/** cron 表达式；空串 = 纯间隔模式（内核按 intervalMinutes） */
@@ -1143,7 +1143,7 @@ export type NewLoopTask = {
 }
 
 /**
- * POST /web/chat/loop/add — 新建定时任务（Form 提取器）。
+ * POST /web/chat/scheduled/add — 新建定时任务（Form 提取器）。
  *
  * 【刻意不传 boundSessionId】任务必须是「无绑定」的全局任务：内核 list_all 只按
  * boundSessionId / runtimeSessionId 过滤，传了当前会话 id 就等于把任务钉死在那个会话上，
@@ -1151,9 +1151,9 @@ export type NewLoopTask = {
  * 【cron 为空时不传】内核 `task.cron = form.cron` 对 None 才是 None，空串会原样落盘成 ""，
  * 列表/桌面端都要额外判空，直接省略最干净。
  */
-export async function addLoopTask(task: NewLoopTask): Promise<string> {
+export async function addScheduledTask(task: NewScheduledTask): Promise<string> {
 	await prep()
-	let form: string = 'sessionId=' + encodeURIComponent(loopSessionId()) +
+	let form: string = 'sessionId=' + encodeURIComponent(scheduledSessionId()) +
 		'&prompt=' + encodeURIComponent(task.prompt) +
 		'&name=' + encodeURIComponent(task.name) +
 		'&intervalMinutes=' + task.intervalMinutes.toString()
@@ -1167,17 +1167,17 @@ export async function addLoopTask(task: NewLoopTask): Promise<string> {
 	if (task.mcpServers != null) {
 		form += '&mcpServers=' + encodeURIComponent(JSON.stringify(task.mcpServers as string[]))
 	}
-	// 单次任务必须带上限（见 NewLoopTask.maxIterations）：cron 无年份字段，不设上限会每年复跑。
+	// 单次任务必须带上限（见 NewScheduledTask.maxIterations）：cron 无年份字段，不设上限会每年复跑。
 	if (task.maxIterations > 0) form += '&maxIterations=' + task.maxIterations.toString()
-	const body: ApiBody = await request('POST', '/web/chat/loop/add', '', form, '', 'application/x-www-form-urlencoded')
+	const body: ApiBody = await request('POST', '/web/chat/scheduled/add', '', form, '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 	return strOf(body, 'data')
 }
 
 /**
- * POST /web/chat/loop/update — 编辑定时任务（Form 提取器）。
+ * POST /web/chat/scheduled/update — 编辑定时任务（Form 提取器）。
  *
- * 【为什么每个字段都要显式回传】内核 `LoopUpdateForm` 是 optional patch：**缺字段 = 不改**。
+ * 【为什么每个字段都要显式回传】内核 `ScheduledUpdateForm` 是 optional patch：**缺字段 = 不改**。
  * 移动端表单是「所见即所提交」的整表单（用户把模型/上下文/有效期清空就是要清掉它），
  * 所以这里按表单值原样发，包括空值：
  *   · `startAt` / `expireAt` 空串 = 内核「清除」（起点清空 = 立即生效；结束日期清空 =
@@ -1191,9 +1191,9 @@ export async function addLoopTask(task: NewLoopTask): Promise<string> {
  * 【为什么必须带 maxIterations】单次模式（maxIterations=1）改成周期后若不清零，任务跑完
  * 第一轮就会被内核 `is_max_iterations_reached` 自动销毁。这里始终显式提交（0 = 不限）。
  */
-export async function updateLoopTask(taskId: string, task: NewLoopTask): Promise<void> {
+export async function updateScheduledTask(taskId: string, task: NewScheduledTask): Promise<void> {
 	await prep()
-	let form: string = 'sessionId=' + encodeURIComponent(loopSessionId()) +
+	let form: string = 'sessionId=' + encodeURIComponent(scheduledSessionId()) +
 		'&taskId=' + encodeURIComponent(taskId) +
 		'&prompt=' + encodeURIComponent(task.prompt) +
 		'&name=' + encodeURIComponent(task.name) +
@@ -1206,6 +1206,6 @@ export async function updateLoopTask(taskId: string, task: NewLoopTask): Promise
 	if (task.cron.length > 0) form += '&cron=' + encodeURIComponent(task.cron)
 	form += '&mcpServers=' + encodeURIComponent(task.mcpServers == null ? '' : JSON.stringify(task.mcpServers as string[]))
 	form += '&maxIterations=' + task.maxIterations.toString()
-	const body: ApiBody = await request('POST', '/web/chat/loop/update', '', form, '', 'application/x-www-form-urlencoded')
+	const body: ApiBody = await request('POST', '/web/chat/scheduled/update', '', form, '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
 }

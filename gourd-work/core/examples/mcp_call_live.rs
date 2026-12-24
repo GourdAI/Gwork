@@ -19,10 +19,20 @@ async fn main() {
     let mcp = McpManager::new();
     let tools = match mcp.probe("memory", &cfg).await {
         Ok(t) => t,
-        Err(e) => { println!("CONNECT ERR: {:#}", e); return; }
+        Err(e) => {
+            println!("CONNECT ERR: {:#}", e);
+            return;
+        }
     };
-    println!("OK connected, {} tools: {}", tools.len(),
-        tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>().join(", "));
+    println!(
+        "OK connected, {} tools: {}",
+        tools.len(),
+        tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     // Persistent connection for calls (probe tears down after listing).
     if let Err(e) = mcp.connect_one("memory", &cfg).await {
@@ -39,24 +49,44 @@ async fn main() {
         }]
     });
     match mcp.call_tool("memory", "create_entities", write).await {
-        Ok(r) => println!("CALL create_entities: isError={} text={}", r.is_error,
-            r.text.chars().take(200).collect::<String>()),
+        Ok(r) => println!(
+            "CALL create_entities: isError={} text={}",
+            r.is_error,
+            r.text.chars().take(200).collect::<String>()
+        ),
         Err(e) => println!("CALL create_entities ERR: {:#}", e),
     }
 
     // 2) read back via read_graph — round-trip proves real execution, not echo
-    match mcp.call_tool("memory", "read_graph", serde_json::json!({})).await {
+    match mcp
+        .call_tool("memory", "read_graph", serde_json::json!({}))
+        .await
+    {
         Ok(r) => {
             let hit = r.text.contains("gwork_probe_node");
-            println!("CALL read_graph: isError={} round_trip_hit={}", r.is_error, hit);
+            println!(
+                "CALL read_graph: isError={} round_trip_hit={}",
+                r.is_error, hit
+            );
             println!("  text: {}", r.text.chars().take(300).collect::<String>());
         }
         Err(e) => println!("CALL read_graph ERR: {:#}", e),
     }
 
     // 3) search_nodes with args — proves argument passing works
-    match mcp.call_tool("memory", "search_nodes", serde_json::json!({"query": "gwork_probe"})).await {
-        Ok(r) => println!("CALL search_nodes: isError={} hit={}", r.is_error, r.text.contains("gwork_probe_node")),
+    match mcp
+        .call_tool(
+            "memory",
+            "search_nodes",
+            serde_json::json!({"query": "gwork_probe"}),
+        )
+        .await
+    {
+        Ok(r) => println!(
+            "CALL search_nodes: isError={} hit={}",
+            r.is_error,
+            r.text.contains("gwork_probe_node")
+        ),
         Err(e) => println!("CALL search_nodes ERR: {:#}", e),
     }
 

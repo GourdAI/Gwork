@@ -60,8 +60,9 @@
 		<view v-else-if="view === 'config'" class="app-model__config">
 			<text class="app-model__current">{{ currentModelText }}</text>
 			<!-- :clickable="false" 关掉 rice-cell 自带 hover-class：它按 rice-ui 的亮色 --rice-hover-color 刷整行，
-			     暗色卡片里按下去会闪一块灰白（2026-12-23 用户报障，详见 app-plus-sheet 的 &__opt--press 注释）。
-			     本行底色由 .app-model__opt 的 !important 兜住，按下不改色是有意为之（同款卡片按钮）。 -->
+			     暗色卡片里按下去会闪一块灰白（2026-12-23 用户报障，详见 app-plus-sheet 的 <style> 里
+			     「真因与终态口径」注释）。用户定稿「点击不要有什么底色」：本行底色由 .app-model__opt
+			     的 !important 兜住，按下不改色就是最终效果（全仓模板一律不设 hover-class）。 -->
 			<rice-cell v-if="thinkSelectable" class="app-model__opt" :border="false" center :clickable="false" :custom-style="cellStyle"
 				:title="t('home.model.think')" :title-text-style="titleStyle" :value="thinkLabel"
 				:value-text-style="valueStyle" :arrow="true" arrow-direction="right" @click="onOpenThink">

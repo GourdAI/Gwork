@@ -61,8 +61,16 @@ pub enum AttemptError {
 }
 
 impl AttemptError {
-    pub fn http(status: reqwest::StatusCode, retry_after: Option<String>, detail: impl Into<String>) -> Self {
-        Self::Http { status, retry_after, detail: detail.into() }
+    pub fn http(
+        status: reqwest::StatusCode,
+        retry_after: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::Http {
+            status,
+            retry_after,
+            detail: detail.into(),
+        }
     }
 
     pub fn transport(detail: impl Into<String>) -> Self {
@@ -115,7 +123,10 @@ impl AttemptError {
     /// Server-requested pause. Only meaningful for 429 / 503.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Http { retry_after: Some(raw), .. } => parse_retry_after(raw),
+            Self::Http {
+                retry_after: Some(raw),
+                ..
+            } => parse_retry_after(raw),
             _ => None,
         }
     }
@@ -249,7 +260,9 @@ pub fn decide_after_failure(
     }
     // A rate-limited server telling us when to come back outranks our own
     // exponential schedule: retrying earlier just earns another 429.
-    let delay = err.retry_after().unwrap_or_else(|| backoff_delay(policy, attempt_index, jitter));
+    let delay = err
+        .retry_after()
+        .unwrap_or_else(|| backoff_delay(policy, attempt_index, jitter));
     // Java `RetryTask.java:233-239` aborts when `remaining < delay`, i.e.
     // `elapsed + delay > budget` — a wait that fits *exactly* is allowed. Using
     // `>=` here would drop the last legitimate retry on a round-number budget.
@@ -355,27 +368,37 @@ where
                 );
                 // One decision, computed from the *same* jitter value the wait
                 // will use. Recomputing the reason afterwards could disagree.
-                let decision = decide_after_failure(
-                    policy, &e, i, start.elapsed(), rand::random(),
-                );
+                let decision = decide_after_failure(policy, &e, i, start.elapsed(), rand::random());
                 last_error = Some(e);
                 let delay = match decision {
                     RetryDecision::FastFail => {
                         return RetryOutcome {
-                            value: None, last_error, attempts,
-                            fast_failed: true, budget_exhausted: false, cancelled: false,
+                            value: None,
+                            last_error,
+                            attempts,
+                            fast_failed: true,
+                            budget_exhausted: false,
+                            cancelled: false,
                         };
                     }
                     RetryDecision::AttemptsExhausted => {
                         return RetryOutcome {
-                            value: None, last_error, attempts,
-                            fast_failed: false, budget_exhausted: false, cancelled: false,
+                            value: None,
+                            last_error,
+                            attempts,
+                            fast_failed: false,
+                            budget_exhausted: false,
+                            cancelled: false,
                         };
                     }
                     RetryDecision::BudgetExhausted => {
                         return RetryOutcome {
-                            value: None, last_error, attempts,
-                            fast_failed: false, budget_exhausted: true, cancelled: false,
+                            value: None,
+                            last_error,
+                            attempts,
+                            fast_failed: false,
+                            budget_exhausted: true,
+                            cancelled: false,
                         };
                     }
                     RetryDecision::Wait(d) => d,
@@ -539,7 +562,10 @@ mod tests {
             decide_after_failure(&p, &err(429, None), 2, Duration::ZERO, 1.0),
             AttemptsExhausted
         );
-        let tight = RetryPolicy { budget: Duration::from_secs(5), ..p };
+        let tight = RetryPolicy {
+            budget: Duration::from_secs(5),
+            ..p
+        };
         assert_eq!(
             decide_after_failure(&tight, &err(429, Some("30")), 0, Duration::ZERO, 1.0),
             BudgetExhausted
@@ -561,7 +587,10 @@ mod tests {
             r#"{"code":"403","msg":"invalid api key / model_not_found"}"#,
         );
         assert!(!e.is_deterministic(), "status alone decides, not the body");
-        assert!(delay_before_next_attempt(&RetryPolicy::default(), &e, 0, Duration::ZERO, 1.0).is_some());
+        assert!(
+            delay_before_next_attempt(&RetryPolicy::default(), &e, 0, Duration::ZERO, 1.0)
+                .is_some()
+        );
         // A genuine 403 is still a fast fail.
         assert!(err(403, None).is_deterministic());
     }
@@ -570,7 +599,11 @@ mod tests {
     fn retry_after_seconds_overrides_jitter() {
         let p = RetryPolicy::default();
         let got = delay_before_next_attempt(&p, &err(429, Some("7")), 0, Duration::ZERO, 1.0);
-        assert_eq!(got, Some(Duration::from_secs(7)), "server hint must win over our 1s schedule");
+        assert_eq!(
+            got,
+            Some(Duration::from_secs(7)),
+            "server hint must win over our 1s schedule"
+        );
         // Clamped so a broken endpoint cannot pin the tool for a day.
         assert_eq!(parse_retry_after("999999"), Some(Duration::from_secs(600)));
         assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
@@ -583,7 +616,11 @@ mod tests {
         let future = chrono::Utc::now() + chrono::Duration::seconds(12);
         let raw = future.to_rfc2822();
         let got = parse_retry_after(&raw).expect("IMF-fixdate must parse");
-        assert!(got >= Duration::from_secs(10) && got <= Duration::from_secs(12), "got {:?}", got);
+        assert!(
+            got >= Duration::from_secs(10) && got <= Duration::from_secs(12),
+            "got {:?}",
+            got
+        );
         // A date already in the past means "retry now", not a negative wait.
         let past = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc2822();
         assert_eq!(parse_retry_after(&past), Some(Duration::ZERO));
@@ -591,14 +628,20 @@ mod tests {
 
     #[test]
     fn budget_stops_a_retry_that_would_wait_past_the_deadline() {
-        let p = RetryPolicy { budget: Duration::from_secs(10), ..RetryPolicy::default() };
+        let p = RetryPolicy {
+            budget: Duration::from_secs(10),
+            ..RetryPolicy::default()
+        };
         assert!(
             delay_before_next_attempt(&p, &err(429, Some("30")), 0, Duration::from_secs(1), 1.0)
                 .is_none(),
             "a 30s server hint cannot fit in a 10s budget"
         );
         // Zero budget = unlimited, matching Java "<=0 means not configured".
-        let unlimited = RetryPolicy { budget: Duration::ZERO, ..RetryPolicy::default() };
+        let unlimited = RetryPolicy {
+            budget: Duration::ZERO,
+            ..RetryPolicy::default()
+        };
         assert!(delay_before_next_attempt(
             &unlimited,
             &err(429, Some("30")),
@@ -624,13 +667,22 @@ mod tests {
         assert_eq!(zero.max_attempts, 1, "zero retries still means one attempt");
         assert_eq!(zero.budget, Duration::ZERO, "zero budget disables the cap");
         // A model-written settings value must not become a request storm.
-        assert_eq!(RetryPolicy::from_settings(u32::MAX, 0).max_attempts, MAX_ATTEMPTS_CEILING);
+        assert_eq!(
+            RetryPolicy::from_settings(u32::MAX, 0).max_attempts,
+            MAX_ATTEMPTS_CEILING
+        );
     }
 
     #[test]
     fn configured_proxy_wins_and_environment_is_left_to_reqwest() {
-        assert_eq!(configured_proxy("  http://127.0.0.1:7890  "), "http://127.0.0.1:7890");
-        assert!(configured_proxy("   ").is_empty(), "empty = let reqwest read NO_PROXY etc.");
+        assert_eq!(
+            configured_proxy("  http://127.0.0.1:7890  "),
+            "http://127.0.0.1:7890"
+        );
+        assert!(
+            configured_proxy("   ").is_empty(),
+            "empty = let reqwest read NO_PROXY etc."
+        );
     }
 
     // ── The loop itself ───────────────────────────────────────────────────────
@@ -669,7 +721,11 @@ mod tests {
             let c = c.clone();
             async move {
                 c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(AttemptError::http(reqwest::StatusCode::BAD_REQUEST, None, "bad query"))
+                Err(AttemptError::http(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    None,
+                    "bad query",
+                ))
             }
         })
         .await;
@@ -696,7 +752,10 @@ mod tests {
         })
         .await;
         assert!(out.cancelled);
-        assert_eq!(out.attempts, 1, "must not start a second attempt after Stop");
+        assert_eq!(
+            out.attempts, 1,
+            "must not start a second attempt after Stop"
+        );
     }
 
     #[tokio::test]

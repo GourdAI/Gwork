@@ -66,8 +66,9 @@ test('④ 配置模块与后端 API 全部保留（只换入口，不换能力�
   assert.match(bootstrap, /\/js\/app-settings-mcp\.js/, 'bootstrap 仍须加载 MCP 配置模块');
   assert.match(bootstrap, /\/js\/app-settings-openapi\.js/, 'bootstrap 仍须加载 OpenAPI 配置模块');
   const mod = read(path.join(REPO, 'gourd-work', 'core', 'src', 'server', 'mod.rs'));
-  assert.match(mod, /\.route\("\/web\/settings\/mcp\/servers"/, '后端 /web/settings/mcp/servers 路由必须注册');
-  assert.match(mod, /\.route\("\/web\/settings\/openapi\//, '后端 /web/settings/openapi/* 路由必须注册');
+  // 判据用跨行匹配：rustfmt 会把这两条 route 按宽度折成三行，锁单行形状会假红。
+  assert.match(mod, /\.route\(\s*"\/web\/settings\/mcp\/servers"/, '后端 /web/settings/mcp/servers 路由必须注册');
+  assert.match(mod, /"\/web\/settings\/openapi\/servers"/, '后端 /web/settings/openapi/* 路由必须注册');
 });
 
 /* ⑤「Java static 镜像的 LSP tab 不得被误删」随 gourdai-java 删除而移除。 */

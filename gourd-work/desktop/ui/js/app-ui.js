@@ -1045,6 +1045,7 @@ function createStreamMd(hostEl) {
         }
     }
     function schedule() {
+        if (!r.host || !r.active) return;
         if (r.rafId || r.timerId) return;
         // 桌面窗口被遮挡/最小化时 Chromium 会停发 rAF（默认 backgroundThrottling），
         // 纯 rAF 调度会让流式渲染整个冻结、结尾一次性补画（"攒批"假象）。
@@ -1092,6 +1093,8 @@ function createStreamMd(hostEl) {
     function tick() {
         if (r.timerId) { clearTimeout(r.timerId); r.timerId = 0; }
         if (r.rafId) { cancelAnimationFrame(r.rafId); r.rafId = 0; }
+        // discard() 取消已排队的回调并断开 host；若回调已经进入队列，直接失效。
+        if (!r.active || !r.host) return;
         var more = false;
         try {
             var guard = 0;
@@ -1195,7 +1198,7 @@ function createStreamMd(hostEl) {
         if (r.afterRender) { try { r.afterRender(); } catch (e3) {} }
     }
     r.append = function (text) {
-        if (!text) return;
+        if (!text || !r.host) return;
         if (!r.active) {
             r.active = true;
             if (r.host.firstChild) r.host.innerHTML = '';
@@ -1205,6 +1208,8 @@ function createStreamMd(hostEl) {
         schedule();
     };
     r.replace = function (text) {
+        // discard() 会把 host 置空；迟到的异步快照只能丢弃，不能再触碰旧 DOM。
+        if (!r.host) return;
         r.active = true;
         r.host.innerHTML = '';
         r.tailEl = null; r.fencePre = null; r.fenceCode = null;
@@ -1235,6 +1240,25 @@ function createStreamMd(hostEl) {
         if (r.rafId) { cancelAnimationFrame(r.rafId); r.rafId = 0; }
         r.afterRender = null;
     };
+    r.discard = function () {
+        // 与 dispose 有意区分：discard 用于 DOM/会话被淘汰，绝不允许后续 finish/回调
+        // 再抓住旧宿主；正常收尾仍必须使用 dispose() + finish()。
+        if (r.timerId) { clearTimeout(r.timerId); r.timerId = 0; }
+        if (r.rafId) { cancelAnimationFrame(r.rafId); r.rafId = 0; }
+        r.active = false;
+        r.buf = '';
+        r.stableLen = 0;
+        r.inFence = false;
+        r.fenceMarker = '';
+        r.fenceStart = 0;
+        r.fenceFrom = 0;
+        r.fenceConsumed = 0;
+        r.afterRender = null;
+        r.host = null;
+        r.tailEl = null;
+        r.fencePre = null;
+        r.fenceCode = null;
+    };
     return r;
 }
 function getStreamMd(el) {
@@ -1254,6 +1278,48 @@ function disposeSessionStreamMd(sess) {
         }
     }
 }
+/* 会话 DOM 被淘汰/删除时使用：与 dispose 的「仍可 finish」语义严格分离。 */
+function discardSessionStreamMd(sess) {
+    if (!sess) return;
+    var seen = [];
+    function discardEl(el) {
+        var md = el && el._streamMd;
+        if (!md || seen.indexOf(md) >= 0) return;
+        seen.push(md);
+        if (typeof md.discard === 'function') md.discard();
+        else if (typeof md.dispose === 'function') md.dispose();
+        if (el._streamMd === md) el._streamMd = null;
+    }
+    discardEl(sess.currentBubbleEl);
+    discardEl(sess.thinkingBodyMdEl);
+    if (sess.agentStates) {
+        for (var k in sess.agentStates) {
+            var st = sess.agentStates[k];
+            if (!st) continue;
+            discardEl(st.currentBubbleEl);
+            discardEl(st.thinkingBodyMdEl);
+        }
+    }
+}
+/* 仅在会话 DOM 淘汰/删除时调用。显式预览开关仍由 toggleHtmlPreview 自己控制。 */
+function disposePreviewIframes(containerOrSess) {
+    var container = containerOrSess && containerOrSess.container
+        ? containerOrSess.container : containerOrSess;
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    var frames = container.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+        var frame = frames[i];
+        try { frame.srcdoc = ''; } catch (e) {}
+        try { frame.removeAttribute('src'); } catch (e2) {}
+        if (frame.parentNode) frame.parentNode.removeChild(frame);
+    }
+    var wraps = container.querySelectorAll('.html-preview-frame-wrap');
+    for (var j = 0; j < wraps.length; j++) {
+        if (wraps[j].parentNode) wraps[j].parentNode.removeChild(wraps[j]);
+    }
+}
+window.discardSessionStreamMd = discardSessionStreamMd;
+window.disposePreviewIframes = disposePreviewIframes;
 /*STREAMMD-END*/
 
 /* ===== Highlight.js ===== */

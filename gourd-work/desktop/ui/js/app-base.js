@@ -227,9 +227,16 @@ function evictInactiveSessions() {
         // 注：上方过滤已跳过 _replaying 的会话，因此这里通常是 no-op——保留调用是防御性的
         // （过滤条件将来若放宽，这里仍能兜住），并顺带清理可能残留的回放 rAF 句柄。
         if (typeof abortReplay === 'function') abortReplay(sess);
+        // 后台任务 store 不得借此保留整个 SessionState；终态记录丢弃，running 状态保留并仅释放行 DOM。
+        if (window.GourdBgTasks && typeof window.GourdBgTasks.evictSessionDom === 'function') {
+            try { window.GourdBgTasks.evictSessionDom(sess.sessionId); } catch (eBgEvict) { /* 展示缓存清理失败不阻断会话回收 */ }
+        }
         // destroying：紧接着就要 empty() 掉整个容器，子代理状态必须全量回收（停计时器 + 释放
         // 增量渲染器），否则 agentStates 会钉住已摘除的卡片子树，表现为「清了 DOM 内存却不降」。
         if (typeof resetStreamState === 'function') resetStreamState(sess, { destroying: true });
+        if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(sess);
+        if (typeof discardAttachmentMetaSession === 'function') discardAttachmentMetaSession(sess.sessionId);
+        if (typeof disposePreviewIframes === 'function') disposePreviewIframes(sess.container);
         $(sess.container).empty();
         // 重置回放分页状态：下次进入走完整 loadMessages 重新拉取
         sess._replayHasMore = false;
@@ -456,8 +463,8 @@ function setActiveSession(sessionId) {
     // 按会话恢复上下文指示器（该会话有历史用量则回填，否则清空）
     if (typeof restoreContextIndicator === 'function') restoreContextIndicator(sess);
     else if (typeof resetContextIndicator === 'function') resetContextIndicator();
-    // 任务执行会话的运行参数提示条（loop 任务）：按新活动会话重建/隐藏
-    if (typeof renderLoopRunBanner === 'function') renderLoopRunBanner();
+    // 任务执行会话的运行参数提示条（scheduled 任务）：按新活动会话重建/隐藏
+    if (typeof renderScheduledRunBanner === 'function') renderScheduledRunBanner();
     /* 任务监控右栏按会话展示数据：切换活动会话必须立即通知它重拉。
        WHY 挂在这里：setActiveSession 是全部会话切换入口的唯一汇聚点
        （侧栏 selectSession / openSessionById / 流式回跳 / 视图恢复共 8 处调用），
@@ -490,34 +497,34 @@ function setActiveSession(sessionId) {
    会话自己的值，用户会误以为「任务参数没生效/对不上」。本提示条在打开执行会话时
    显式展示任务运行参数，并注明“仅任务自动执行使用”。
 
-   数据由 app-automation.js 打开执行对话时经 setLoopRunBanner 注入；按 sessionId 存储，
+   数据由 app-automation.js 打开执行对话时经 setScheduledRunBanner 注入；按 sessionId 存储，
    切走再切回仍能恢复；会话本身在侧栏直接打开时未注入则不显示。 */
-var loopRunBannerBySession = {};
+var scheduledRunBannerBySession = {};
 
 /** 登记某会话的任务运行参数（覆盖式），若该会话正活动则立即重绘。 */
-function setLoopRunBanner(sessionId, info) {
+function setScheduledRunBanner(sessionId, info) {
     if (!sessionId || !info) return;
-    loopRunBannerBySession[sessionId] = info;
+    scheduledRunBannerBySession[sessionId] = info;
     if (typeof activeSessionId !== 'undefined' && activeSessionId === sessionId) {
-        renderLoopRunBanner();
+        renderScheduledRunBanner();
     }
 }
 
 /** 清除某会话的提示条（会话删除/任务删除后由调用方决定是否清理；幂等）。 */
-function clearLoopRunBanner(sessionId) {
-    if (sessionId && loopRunBannerBySession[sessionId]) {
-        delete loopRunBannerBySession[sessionId];
+function clearScheduledRunBanner(sessionId) {
+    if (sessionId && scheduledRunBannerBySession[sessionId]) {
+        delete scheduledRunBannerBySession[sessionId];
         if (typeof activeSessionId !== 'undefined' && activeSessionId === sessionId) {
-            renderLoopRunBanner();
+            renderScheduledRunBanner();
         }
     }
 }
 
 /** 按当前活动会话渲染提示条（无数据则隐藏）。 */
-function renderLoopRunBanner() {
-    var host = document.getElementById('loopRunBanner');
+function renderScheduledRunBanner() {
+    var host = document.getElementById('scheduledRunBanner');
     if (!host) return;
-    var info = (typeof activeSessionId !== 'undefined' && activeSessionId) ? loopRunBannerBySession[activeSessionId] : null;
+    var info = (typeof activeSessionId !== 'undefined' && activeSessionId) ? scheduledRunBannerBySession[activeSessionId] : null;
     if (!info) {
         host.style.display = 'none';
         host.innerHTML = '';
@@ -534,23 +541,23 @@ function renderLoopRunBanner() {
     // 任务名（取证数据携带；旧注入路径无 name 时仅显示通用标题）
     var titleText = tt('settings.loop.run_banner_title', '任务运行参数');
     if (info.name) titleText += ' · ' + info.name;
-    html += '<span class="loop-run-banner-title">'
+    html += '<span class="scheduled-run-banner-title">'
         + '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>'
         + esc(titleText) + '</span>';
 
     // 模型：任务指定优先，未指定显示「默认模型」。
-    // 【字段契约 2026-10-17 review 修复】取证端点 /web/chat/loop-run 输出键是 model
-    // （WebController#loopRunEvidenceFromContext 与旧快照派生路径同键）；旧实现误读
+    // 【字段契约 2026-10-17 review 修复】取证端点 /web/chat/scheduled-run 输出键是 model
+    // （WebController#scheduledRunEvidenceFromContext 与旧快照派生路径同键）；旧实现误读
     // 早期任务定义注入链路的残留字段名 modelName → 模型栏恒显「默认模型」。
-    html += '<span class="loop-run-tag">' + esc(tt('settings.loop.run_banner_model', '模型')) + ': <b>'
+    html += '<span class="scheduled-run-tag">' + esc(tt('settings.loop.run_banner_model', '模型')) + ': <b>'
         + esc(info.model || tt('history.default_model', '默认模型')) + '</b></span>';
 
     // 思考：未指定显示「默认」
     if (info.thinkingDepth && String(info.thinkingDepth).toLowerCase() !== 'auto') {
-        html += '<span class="loop-run-tag">' + esc(tt('settings.loop.run_banner_thinking', '思考')) + ': <b>'
+        html += '<span class="scheduled-run-tag">' + esc(tt('settings.loop.run_banner_thinking', '思考')) + ': <b>'
             + esc(info.thinkingDepth) + '</b></span>';
     } else {
-        html += '<span class="loop-run-tag">' + esc(tt('settings.loop.run_banner_thinking', '思考')) + ': <b>'
+        html += '<span class="scheduled-run-tag">' + esc(tt('settings.loop.run_banner_thinking', '思考')) + ': <b>'
             + esc(tt('settings.loop.run_banner_default', '默认')) + '</b></span>';
     }
 
@@ -561,7 +568,7 @@ function renderLoopRunBanner() {
     } else if (info.contextLength) {
         ctxLabel = String(info.contextLength);
     }
-    html += '<span class="loop-run-tag">' + esc(tt('settings.loop.run_banner_context', '上下文')) + ': <b>'
+    html += '<span class="scheduled-run-tag">' + esc(tt('settings.loop.run_banner_context', '上下文')) + ': <b>'
         + esc(ctxLabel || tt('settings.loop.run_banner_default', '默认')) + '</b></span>';
 
     // 权限：null=跟随会话（未见即显“默认权限”同款文案前缀）；full 高亮警示
@@ -575,18 +582,18 @@ function renderLoopRunBanner() {
     } else {
         modeLabel = tt('settings.loop.access_mode_default', '默认（跟随会话）');
     }
-    html += '<span class="loop-run-tag' + modeCls + '">' + esc(tt('settings.loop.access_mode', '权限档位')) + ': <b>'
+    html += '<span class="scheduled-run-tag' + modeCls + '">' + esc(tt('settings.loop.access_mode', '权限档位')) + ': <b>'
         + esc(modeLabel) + '</b></span>';
 
-    html += '<span class="loop-run-banner-note">' + esc(tt('settings.loop.run_banner_desc', '仅用于该任务的自动执行，不影响本会话手动对话')) + '</span>';
+    html += '<span class="scheduled-run-banner-note">' + esc(tt('settings.loop.run_banner_desc', '仅用于该任务的自动执行，不影响本会话手动对话')) + '</span>';
 
     host.innerHTML = html;
     host.style.display = 'flex';
 }
 
-window.setLoopRunBanner = setLoopRunBanner;
-window.clearLoopRunBanner = clearLoopRunBanner;
-window.renderLoopRunBanner = renderLoopRunBanner;
+window.setScheduledRunBanner = setScheduledRunBanner;
+window.clearScheduledRunBanner = clearScheduledRunBanner;
+window.renderScheduledRunBanner = renderScheduledRunBanner;
 
 function deactivateSession() {
     if (activeSessionId && sessionMap[activeSessionId]) {
@@ -625,7 +632,7 @@ function fileIconSvg(size) {
    2) 不要用时间窗滤除程序性 scroll 事件：连续输出时每个 chunk 都在刷新窗口，窗口恒常开启，
       会把用户滚轮的真实事件一并吞掉，userScrolledUp 永远置不起来 → 跟随停不下来，抖动依旧。
       程序性置底把视口放到底部，gap≈0，裸判自然得出 false，无需任何过滤。
-   3) userScrolledUp 需要一条可靠复位通道：force 置底（showThinking / Loop 注入 / 历史跳转）
+   3) userScrolledUp 需要一条可靠复位通道：force 置底（showThinking / Scheduled 注入 / 历史跳转）
       落地后立即复位，否则标志停在 true，人在底部却不再跟随。
    另：滚动请求带 generation，被更新一世的请求取代后，旧世代挂起帧一律作废。 */
 var _scrollGen = 0;
@@ -663,7 +670,7 @@ function scrollToBottom(force) {
 /* ===== 视口锚定锁（历史向上翻页期间禁用一切自动滚动） =====
    向上翻页时用户明确在读旧内容，而此时任务可能仍在运行：回放缓冲排空会补发实时帧。
    done 帧本身已改为非 force（见 finishStream），但 force 调用者仍在（showThinking /
-   Loop 注入的 user_input / 历史跳转），force 语义会无视 userScrolledUp 直接把视口拽到底部，
+   Scheduled 注入的 user_input / 历史跳转），force 语义会无视 userScrolledUp 直接把视口拽到底部，
    正是「往上拉后位置乱跳」的元凶。翻页窗口内统一挂锁屏蔽。
    锁带安全阀定时器：请求失败等异常路径没走到 release 时，不会永久锁死自动滚动。 */
 var _scrollAnchorHold = false;
@@ -682,7 +689,7 @@ function isScrollAnchorHeld() { return _scrollAnchorHold; }
 /* ===== 具名持有（谁加锁谁解锁）=====
    【codereview 2026-12-19 · P1】上面这把锁是**全局单例且无主**：任何持有者都能被后来者
    覆盖定时器，任何调用方 release 都会把**别人**的锁一起放掉。已存在多来源共用同一把锁
-   （历史向上翻页 loadMoreMessages、内容区单次执行记录 app-loop-runs-monitor），一旦某个
+   （历史向上翻页 loadMoreMessages、内容区单次执行记录 app-scheduled-runs-monitor），一旦某个
    来源在收口时无条件 release，就会把另一个来源仍在生效的锁提前放掉 —— 表现为「正在往上
    翻历史时视口突然被流式拽到底部」。
 

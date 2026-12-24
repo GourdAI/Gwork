@@ -84,7 +84,10 @@ impl std::error::Error for PlatformError {}
 ///
 /// 这不是 Win32 失败，错误码无意义；用 -1 让日志能一眼看出「不是系统错误码」。
 fn join_failed(_: tokio::task::JoinError) -> PlatformError {
-    PlatformError::Win32 { call: "spawn_blocking", code: -1 }
+    PlatformError::Win32 {
+        call: "spawn_blocking",
+        code: -1,
+    }
 }
 
 // ───────────────────────────── DPI 守卫 ─────────────────────────────
@@ -163,7 +166,12 @@ pub fn virtual_desktop_sync() -> Result<VirtualDesktop, PlatformError> {
             "virtual desktop reports {w}x{h}"
         )));
     }
-    Ok(VirtualDesktop { origin_x: x, origin_y: y, width: w, height: h })
+    Ok(VirtualDesktop {
+        origin_x: x,
+        origin_y: y,
+        width: w,
+        height: h,
+    })
 }
 
 /// 运行前置自检：当前是不是可交互的用户桌面。
@@ -265,8 +273,8 @@ pub async fn capture(max_long_edge: u32) -> Result<Capture, PlatformError> {
 /// 同步截图。
 pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
-        GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
@@ -286,18 +294,27 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
         let hwnd = GetDesktopWindow();
         let screen_dc = GetDC(hwnd);
         if screen_dc.is_null() {
-            return Err(PlatformError::Win32 { call: "GetDC", code: 0 });
+            return Err(PlatformError::Win32 {
+                call: "GetDC",
+                code: 0,
+            });
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc.is_null() {
             ReleaseDC(hwnd, screen_dc);
-            return Err(PlatformError::Win32 { call: "CreateCompatibleDC", code: 0 });
+            return Err(PlatformError::Win32 {
+                call: "CreateCompatibleDC",
+                code: 0,
+            });
         }
         let bitmap = CreateCompatibleBitmap(screen_dc, vd.width, vd.height);
         if bitmap.is_null() {
             DeleteDC(mem_dc);
             ReleaseDC(hwnd, screen_dc);
-            return Err(PlatformError::Win32 { call: "CreateCompatibleBitmap", code: 0 });
+            return Err(PlatformError::Win32 {
+                call: "CreateCompatibleBitmap",
+                code: 0,
+            });
         }
         let old = SelectObject(mem_dc, bitmap as _);
 
@@ -318,7 +335,10 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
             DeleteObject(bitmap as _);
             DeleteDC(mem_dc);
             ReleaseDC(hwnd, screen_dc);
-            return Err(PlatformError::Win32 { call: "BitBlt", code: 0 });
+            return Err(PlatformError::Win32 {
+                call: "BitBlt",
+                code: 0,
+            });
         }
 
         let mut info: BITMAPINFO = core::mem::zeroed();
@@ -346,7 +366,10 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
         ReleaseDC(hwnd, screen_dc);
 
         if lines != vd.height {
-            return Err(PlatformError::Win32 { call: "GetDIBits", code: lines });
+            return Err(PlatformError::Win32 {
+                call: "GetDIBits",
+                code: lines,
+            });
         }
 
         // BGRA → RGBA（丢弃 alpha：截图 alpha 恒为 0，直接置 255 省一次编码负担）。
@@ -361,7 +384,12 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
     // 降采样到 token 预算内。
     let (out_w, out_h, out_rgba) = downsample(&rgba, width, height, max_long_edge);
     let png = encode_png(&out_rgba, out_w, out_h)?;
-    Ok(Capture { png, image_w: out_w, image_h: out_h, geometry })
+    Ok(Capture {
+        png,
+        image_w: out_w,
+        image_h: out_h,
+        geometry,
+    })
 }
 
 /// 最近邻降采样。`max_long_edge == 0` 或长边已达标时原样返回。
@@ -449,7 +477,12 @@ impl InputOutcome {
     }
 }
 
-fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+fn mouse_input(
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: u32,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, MOUSEINPUT};
     INPUT {
         r#type: INPUT_MOUSE,
@@ -466,7 +499,11 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> windows_sys::Wi
     }
 }
 
-fn key_input(vk: u16, scan: u16, flags: u32) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+fn key_input(
+    vk: u16,
+    scan: u16,
+    flags: u32,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_KEYBOARD, KEYBDINPUT};
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -483,7 +520,9 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> windows_sys::Win32::UI::Input::K
 }
 
 /// 发送一批事件。任一事件没插进去就报 `InputBlocked`。
-fn send(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result<InputOutcome, PlatformError> {
+fn send(
+    inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT],
+) -> Result<InputOutcome, PlatformError> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput;
     if inputs.is_empty() {
         return Ok(InputOutcome { sent: 0, total: 0 });
@@ -498,7 +537,10 @@ fn send(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Re
             core::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
         )
     };
-    let outcome = InputOutcome { sent, total: inputs.len() as u32 };
+    let outcome = InputOutcome {
+        sent,
+        total: inputs.len() as u32,
+    };
     if !outcome.fully_sent() {
         return Err(PlatformError::InputBlocked);
     }
@@ -595,7 +637,9 @@ pub async fn drag(
     preflight().await?;
     let vd = *vd;
     tokio::task::spawn_blocking(move || {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        };
         let (n1x, n1y) = vd.to_normalized(x1, y1);
         let (n2x, n2y) = vd.to_normalized(x2, y2);
         let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK;
@@ -620,8 +664,14 @@ pub async fn drag(
 /// 单独按下 / 松开鼠标左键（`left_mouse_down` / `left_mouse_up`）。
 pub async fn button(down: bool) -> Result<(), PlatformError> {
     preflight().await?;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
-    let flag = if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    };
+    let flag = if down {
+        MOUSEEVENTF_LEFTDOWN
+    } else {
+        MOUSEEVENTF_LEFTUP
+    };
     tokio::task::spawn_blocking(move || send(&[mouse_input(0, 0, 0, flag)]))
         .await
         .map_err(join_failed)??;
@@ -641,7 +691,9 @@ pub async fn scroll(
     preflight().await?;
     let vd = *vd;
     tokio::task::spawn_blocking(move || {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+        };
         let (nx, ny) = vd.to_normalized(x, y);
         let steps = amount.clamp(1, 20);
         let delta = 120i32 * steps as i32;
@@ -652,7 +704,12 @@ pub async fn scroll(
             ScrollDirection::Left => ((-delta) as u32, MOUSEEVENTF_HWHEEL),
         };
         send(&[
-            mouse_input(nx, ny, 0, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK),
+            mouse_input(
+                nx,
+                ny,
+                0,
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
+            ),
             mouse_input(0, 0, data, flags),
         ])
     })
@@ -697,8 +754,13 @@ fn is_extended_key(vk: u16) -> bool {
 }
 
 /// 修饰键的 down / up 事件对。
-fn press_modifiers(keys: &[u16], down: bool) -> Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_EXTENDEDKEY, MapVirtualKeyW, MAPVK_VK_TO_VSC};
+fn press_modifiers(
+    keys: &[u16],
+    down: bool,
+) -> Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+    };
     keys.iter()
         .map(|&vk| {
             // SAFETY: 纯查询。
@@ -735,8 +797,7 @@ pub async fn type_text(text: &str) -> Result<(), PlatformError> {
     let units: Vec<u16> = text.encode_utf16().collect();
     tokio::task::spawn_blocking(move || {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MapVirtualKeyW, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VK_RETURN,
-            VK_TAB,
+            MapVirtualKeyW, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VK_RETURN, VK_TAB,
         };
         let mut inputs = Vec::with_capacity(units.len() * 2);
         let mut i = 0usize;
@@ -779,13 +840,23 @@ pub async fn press_keys(keys: &[u16], hold_ms: u64) -> Result<(), PlatformError>
     preflight().await?;
     let keys = keys.to_vec();
     tokio::task::spawn_blocking(move || {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_EXTENDEDKEY, MapVirtualKeyW, MAPVK_VK_TO_VSC};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
+        };
         let down: Vec<_> = keys
             .iter()
             .map(|&vk| {
                 // SAFETY: 纯查询。
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-                key_input(vk, scan, if is_extended_key(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 })
+                key_input(
+                    vk,
+                    scan,
+                    if is_extended_key(vk) {
+                        KEYEVENTF_EXTENDEDKEY
+                    } else {
+                        0
+                    },
+                )
             })
             .collect();
         let mut up: Vec<_> = keys
@@ -830,7 +901,10 @@ pub async fn cursor_position() -> Result<(i32, i32), PlatformError> {
         // SAFETY: `p` 是有效的可写 POINT。
         let ok = unsafe { GetCursorPos(&mut p) };
         if ok == 0 {
-            return Err(PlatformError::Win32 { call: "GetCursorPos", code: 0 });
+            return Err(PlatformError::Win32 {
+                call: "GetCursorPos",
+                code: 0,
+            });
         }
         Ok((p.x, p.y))
     })
@@ -875,11 +949,17 @@ mod tests {
         let h = 2160u32;
         let rgba = vec![7u8; (w * h * 4) as usize];
         let (nw, nh, out) = downsample(&rgba, w, h, 1568);
-        assert!(nw.max(nh) <= 1568, "long edge must fit the budget: {nw}x{nh}");
+        assert!(
+            nw.max(nh) <= 1568,
+            "long edge must fit the budget: {nw}x{nh}"
+        );
         // 宽高比误差不超过 1 像素。
         let src_ratio = w as f64 / h as f64;
         let dst_ratio = nw as f64 / nh as f64;
-        assert!((src_ratio - dst_ratio).abs() < 0.01, "{src_ratio} vs {dst_ratio}");
+        assert!(
+            (src_ratio - dst_ratio).abs() < 0.01,
+            "{src_ratio} vs {dst_ratio}"
+        );
         assert_eq!(out.len(), (nw * nh * 4) as usize);
     }
 
@@ -908,7 +988,10 @@ mod tests {
     fn input_blocked_message_names_uipi() {
         let msg = PlatformError::InputBlocked.to_string();
         assert!(msg.contains("UIPI"), "must name the real cause: {msg}");
-        assert!(msg.contains("administrator"), "must tell the user how to fix it: {msg}");
+        assert!(
+            msg.contains("administrator"),
+            "must tell the user how to fix it: {msg}"
+        );
     }
 
     #[test]
@@ -927,15 +1010,24 @@ mod tests {
     fn navigation_keys_are_flagged_extended() {
         // 方向键（alt+left / alt+right 是最典型的受害者）。
         for vk in [0x25u16, 0x26, 0x27, 0x28] {
-            assert!(is_extended_key(vk), "arrow 0x{vk:02X} must carry EXTENDEDKEY");
+            assert!(
+                is_extended_key(vk),
+                "arrow 0x{vk:02X} must carry EXTENDEDKEY"
+            );
         }
         // home/end/pageup/pagedown/insert/delete。
         for vk in [0x24u16, 0x23, 0x21, 0x22, 0x2D, 0x2E] {
-            assert!(is_extended_key(vk), "nav key 0x{vk:02X} must carry EXTENDEDKEY");
+            assert!(
+                is_extended_key(vk),
+                "nav key 0x{vk:02X} must carry EXTENDEDKEY"
+            );
         }
         // 左右修饰键与 win（原实现已覆盖，必须继续覆盖）。
         for vk in [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C] {
-            assert!(is_extended_key(vk), "modifier 0x{vk:02X} must carry EXTENDEDKEY");
+            assert!(
+                is_extended_key(vk),
+                "modifier 0x{vk:02X} must carry EXTENDEDKEY"
+            );
         }
         // 小键盘 / 与主键盘 / 同扫描码。
         assert!(is_extended_key(0x6F));
@@ -948,14 +1040,23 @@ mod tests {
     #[test]
     fn ordinary_keys_are_not_flagged_extended() {
         for vk in [0x41u16, 0x5A, 0x30, 0x39, 0x0D, 0x09, 0x20, 0x08, 0x1B] {
-            assert!(!is_extended_key(vk), "key 0x{vk:02X} must NOT carry EXTENDEDKEY");
+            assert!(
+                !is_extended_key(vk),
+                "key 0x{vk:02X} must NOT carry EXTENDEDKEY"
+            );
         }
         for vk in 0x70u16..=0x7B {
-            assert!(!is_extended_key(vk), "F-key 0x{vk:02X} must NOT carry EXTENDEDKEY");
+            assert!(
+                !is_extended_key(vk),
+                "F-key 0x{vk:02X} must NOT carry EXTENDEDKEY"
+            );
         }
         // 小键盘数字是主键区外的键但**不是**扩展键（它们有自己的扫描码前缀）。
         for vk in 0x60u16..=0x69 {
-            assert!(!is_extended_key(vk), "numpad 0x{vk:02X} must NOT carry EXTENDEDKEY");
+            assert!(
+                !is_extended_key(vk),
+                "numpad 0x{vk:02X} must NOT carry EXTENDEDKEY"
+            );
         }
     }
 }
@@ -977,7 +1078,10 @@ mod real {
     fn real_preflight_and_geometry() {
         preflight_sync().expect("当前必须是可交互的用户桌面");
         let vd = virtual_desktop_sync().expect("虚拟桌面几何");
-        println!("virtual desktop: origin=({},{}) size={}x{}", vd.origin_x, vd.origin_y, vd.width, vd.height);
+        println!(
+            "virtual desktop: origin=({},{}) size={}x{}",
+            vd.origin_x, vd.origin_y, vd.width, vd.height
+        );
         assert!(vd.width > 0 && vd.height > 0);
         // 归一化往返：屏幕最右/最下像素必须映射到 65535，最左/最上到 0。
         assert_eq!(vd.to_normalized(vd.origin_x, vd.origin_y), (0, 0));
@@ -995,9 +1099,18 @@ mod real {
         let cap = capture_sync(budget).expect("截图必须成功");
         println!(
             "capture: image={}x{} screen={}x{} png={} bytes (budget long edge={})",
-            cap.image_w, cap.image_h, cap.geometry.width, cap.geometry.height, cap.png.len(), budget
+            cap.image_w,
+            cap.image_h,
+            cap.geometry.width,
+            cap.geometry.height,
+            cap.png.len(),
+            budget
         );
-        assert_eq!(&cap.png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], "必须是 PNG");
+        assert_eq!(
+            &cap.png[..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            "必须是 PNG"
+        );
         // 解回来核对尺寸：光看字节数不能证明编码正确。
         // `read_info` 消费 decoder，所以要解两遍（一遍读头断言，一遍解像素）。
         let reader = png::Decoder::new(std::io::Cursor::new(&cap.png))
@@ -1005,7 +1118,10 @@ mod real {
             .expect("PNG 头必须可解");
         assert_eq!(reader.info().width, cap.image_w);
         assert_eq!(reader.info().height, cap.image_h);
-        assert_eq!(cap.geometry.width, vd.width, "帧几何必须等于捕获时的虚拟桌面");
+        assert_eq!(
+            cap.geometry.width, vd.width,
+            "帧几何必须等于捕获时的虚拟桌面"
+        );
         // 不是一张全黑/全白的空图：真实屏幕几乎不可能所有像素同色。
         let mut reader = png::Decoder::new(std::io::Cursor::new(&cap.png))
             .read_info()
@@ -1032,11 +1148,16 @@ mod real {
         println!("cursor before: ({x}, {y})");
         let vd = virtual_desktop().await.expect("geometry");
         // 原地移动：验证 0..65535 归一化往返正确，且对用户零可见干扰。
-        mouse_move(&vd, x, y).await.expect("移动必须被系统接受（否则是 UIPI 或坐标算错）");
+        mouse_move(&vd, x, y)
+            .await
+            .expect("移动必须被系统接受（否则是 UIPI 或坐标算错）");
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         let (x2, y2) = cursor_position().await.expect("再次读取光标位置");
         println!("cursor after:  ({x2}, {y2})");
         // 允许 1 像素误差（除法取整），不允许「移到了别处」。
-        assert!((x2 - x).abs() <= 1 && (y2 - y).abs() <= 1, "原地移动后光标跑到了 ({x2},{y2})，原为 ({x},{y})");
+        assert!(
+            (x2 - x).abs() <= 1 && (y2 - y).abs() <= 1,
+            "原地移动后光标跑到了 ({x2},{y2})，原为 ({x},{y})"
+        );
     }
 }

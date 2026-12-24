@@ -39,7 +39,9 @@ pub async fn mcp_runtime_check(Query(q): Query<CheckParams>) -> Json<Value> {
     if command.is_empty() {
         return Json(market::failure("command is required"));
     }
-    Json(market::succeed(crate::mcp::runtime::RuntimeInstaller::check(command)))
+    Json(market::succeed(
+        crate::mcp::runtime::RuntimeInstaller::check(command),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -93,13 +95,21 @@ mod tests {
 
     #[tokio::test]
     async fn check_requires_command() {
-        let resp = mcp_runtime_check(Query(CheckParams { command: " ".into() })).await.0;
+        let resp = mcp_runtime_check(Query(CheckParams {
+            command: " ".into(),
+        }))
+        .await
+        .0;
         assert_eq!(resp["code"], json!(400));
     }
 
     #[tokio::test]
     async fn check_uvx_shape() {
-        let resp = mcp_runtime_check(Query(CheckParams { command: "uvx".into() })).await.0;
+        let resp = mcp_runtime_check(Query(CheckParams {
+            command: "uvx".into(),
+        }))
+        .await
+        .0;
         assert_eq!(resp["code"], json!(200));
         assert_eq!(resp["data"]["runtime"], json!("uv"));
         assert!(resp["data"]["resolved"].is_boolean());

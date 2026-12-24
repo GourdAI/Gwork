@@ -107,8 +107,7 @@ fn frames() -> &'static FrameRegistry {
 /// 表项由 `/web/chat/computer/select` 写入；`ToolContext::computer_live()` 在
 /// **每次工具调用**读它，读不到时回落到 gate 快照（CLI / ACP / 循环任务 / 子
 /// 代理这些没有交互式开关的调用方行为不变）。
-static LIVE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
-    OnceLock::new();
+static LIVE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = OnceLock::new();
 
 fn live() -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
     LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -353,9 +352,9 @@ fn canon_key(name: &str) -> String {
 /// 触发安全序列，属于用户真的想按的东西。
 pub fn is_blocked_combo(parts: &[String]) -> bool {
     let canon: Vec<String> = parts.iter().map(|p| canon_key(p)).collect();
-    BLOCKED_COMBOS
-        .iter()
-        .any(|combo| combo.len() == canon.len() && combo.iter().all(|k| canon.contains(&k.to_string())))
+    BLOCKED_COMBOS.iter().any(|combo| {
+        combo.len() == canon.len() && combo.iter().all(|k| canon.contains(&k.to_string()))
+    })
 }
 
 /// 解析 `text` 形式的修饰键（`"ctrl+shift"` / `"shift"`）。
@@ -448,7 +447,10 @@ fn coordinate(args: &serde_json::Value, field: &str) -> Result<(f64, f64), Strin
         format!("`{field}` must be an array of two integers, e.g. [640, 360]; got {v}.")
     })?;
     if arr.len() != 2 {
-        return Err(format!("`{field}` must have exactly 2 elements [x, y]; got {}.", arr.len()));
+        return Err(format!(
+            "`{field}` must have exactly 2 elements [x, y]; got {}.",
+            arr.len()
+        ));
     }
     let x = arr[0]
         .as_f64()
@@ -539,7 +541,11 @@ fn audit(ctx: &ToolContext, action: &str, detail: serde_json::Value) {
     tracing::info!(target: "computer", session = %ctx.root_session_id, action = %action, detail = %line["detail"], "computer action");
     if let Some(dir) = ctx.session_dir.as_ref() {
         let path = dir.join("computer-audit.ndjson");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             use std::io::Write;
             let _ = writeln!(f, "{line}");
         }
@@ -692,7 +698,10 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
             Err(e) => return ToolOutput::err(e.to_string()),
         },
         "wait" => {
-            let ms = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(1000);
+            let ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1000);
             let ms = ms.clamp(1, 10_000);
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             return ToolOutput::ok(format!(
@@ -714,7 +723,8 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     "double_click" => (MouseButton::Left, 2),
                     _ => (MouseButton::Left, 3),
                 };
-                let mods = parse_modifiers(args.get("text").and_then(|v| v.as_str()).unwrap_or(""))?;
+                let mods =
+                    parse_modifiers(args.get("text").and_then(|v| v.as_str()).unwrap_or(""))?;
                 let (vd, x, y) = resolve_point(ctx, args, "coordinate").await?;
                 imp::click(&vd, x, y, button, count, &mods)
                     .await
@@ -727,14 +737,18 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
             }
             "mouse_move" => {
                 let (vd, x, y) = resolve_point(ctx, args, "coordinate").await?;
-                imp::mouse_move(&vd, x, y).await.map_err(|e| e.to_string())?;
+                imp::mouse_move(&vd, x, y)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"screen": [x, y]}));
                 Ok(format!("Pointer moved to screen ({x}, {y})."))
             }
             "left_click_drag" => {
                 let (vd, x1, y1) = resolve_point(ctx, args, "start_coordinate").await?;
                 let (_, x2, y2) = resolve_point(ctx, args, "coordinate").await?;
-                imp::drag(&vd, x1, y1, x2, y2).await.map_err(|e| e.to_string())?;
+                imp::drag(&vd, x1, y1, x2, y2)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"from": [x1, y1], "to": [x2, y2]}));
                 Ok(format!(
                     "Dragged from screen ({x1}, {y1}) to ({x2}, {y2}). Call `screenshot` to \
@@ -745,7 +759,10 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
             "left_mouse_down" => {
                 imp::button(true).await.map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({}));
-                Ok("Left mouse button pressed and held. Call `left_mouse_up` to release it.".into())
+                Ok(
+                    "Left mouse button pressed and held. Call `left_mouse_up` to release it."
+                        .into(),
+                )
             }
             "left_mouse_up" => {
                 imp::button(false).await.map_err(|e| e.to_string())?;
@@ -765,12 +782,17 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                         ))
                     }
                 };
-                let amount = args.get("scroll_amount").and_then(|v| v.as_u64()).unwrap_or(3) as u32;
+                let amount = args
+                    .get("scroll_amount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(3) as u32;
                 imp::scroll(&vd, x, y, dir, amount)
                     .await
                     .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"screen": [x, y], "amount": amount}));
-                Ok(format!("Scrolled at screen ({x}, {y}). Call `screenshot` to verify."))
+                Ok(format!(
+                    "Scrolled at screen ({x}, {y}). Call `screenshot` to verify."
+                ))
             }
             "type" => {
                 let text = args
@@ -806,10 +828,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                 ))
             }
             "key" => {
-                let text = args
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "`text` is required, e.g. \"enter\" or \"ctrl+c\".".to_string())?;
+                let text = args.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+                    "`text` is required, e.g. \"enter\" or \"ctrl+c\".".to_string()
+                })?;
                 let keys = parse_key_combo(text)?;
                 let repeat = args.get("repeat").and_then(|v| v.as_u64()).unwrap_or(1);
                 let repeat = repeat.clamp(1, 20);
@@ -817,7 +838,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     imp::press_keys(&keys, 0).await.map_err(|e| e.to_string())?;
                 }
                 audit(ctx, "key", json!({"combo": text, "repeat": repeat}));
-                Ok(format!("Sent {text:?} x{repeat}. Call `screenshot` to verify."))
+                Ok(format!(
+                    "Sent {text:?} x{repeat}. Call `screenshot` to verify."
+                ))
             }
             "hold_key" => {
                 let text = args
@@ -827,7 +850,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                 let keys = parse_key_combo(text)?;
                 let secs = args.get("duration").and_then(|v| v.as_f64()).unwrap_or(1.0);
                 let ms = (secs.clamp(0.0, 10.0) * 1000.0) as u64;
-                imp::press_keys(&keys, ms).await.map_err(|e| e.to_string())?;
+                imp::press_keys(&keys, ms)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 audit(ctx, "hold_key", json!({"combo": text, "ms": ms}));
                 Ok(format!("Held {text:?} for {ms} ms, then released."))
             }
@@ -1143,10 +1168,16 @@ mod tests {
         let registry = tools();
         let names: Vec<&str> = registry.iter().map(|t| t.name()).collect();
         for declared in COMPUTER_TOOL_NAMES {
-            assert!(names.contains(declared), "{declared} declared but not registered");
+            assert!(
+                names.contains(declared),
+                "{declared} declared but not registered"
+            );
         }
         for n in &names {
-            assert!(is_computer_tool(n), "{n} registered but not in COMPUTER_TOOL_NAMES");
+            assert!(
+                is_computer_tool(n),
+                "{n} registered but not in COMPUTER_TOOL_NAMES"
+            );
         }
         assert_eq!(names.len(), COMPUTER_TOOL_NAMES.len());
     }
@@ -1160,12 +1191,18 @@ mod tests {
         let w = edge;
         let h = ((edge as u64 * 1080) / 1920) as u32;
         let tokens = w.div_ceil(28) as u64 * h.div_ceil(28) as u64;
-        assert!(tokens <= VISUAL_TOKEN_BUDGET, "edge {edge} -> {w}x{h} = {tokens} tokens");
+        assert!(
+            tokens <= VISUAL_TOKEN_BUDGET,
+            "edge {edge} -> {w}x{h} = {tokens} tokens"
+        );
         // 再多一像素就必须超限（否则说明二分停早了）。
         let w2 = edge + 1;
         let h2 = ((w2 as u64 * 1080) / 1920) as u32;
         let t2 = w2.div_ceil(28) as u64 * h2.div_ceil(28) as u64;
-        assert!(t2 > VISUAL_TOKEN_BUDGET || w2 >= 1920, "edge {edge} is not maximal: {t2}");
+        assert!(
+            t2 > VISUAL_TOKEN_BUDGET || w2 >= 1920,
+            "edge {edge} is not maximal: {t2}"
+        );
     }
 
     #[test]
@@ -1279,10 +1316,19 @@ mod tests {
         assert_eq!(parse_key_combo("shift+-").unwrap(), vec![0x10, 0xBD]);
         assert_eq!(parse_key_combo("ctrl+-").unwrap(), vec![0x11, 0xBD]);
         // 连字符写法仍然当分隔符（否则 `ctrl-shift-t` 会被当成一个未知键）。
-        assert_eq!(split_key_sequence("ctrl-shift-t"), vec!["ctrl", "shift", "t"]);
-        assert_eq!(parse_key_combo("ctrl-shift-t").unwrap(), vec![0x11, 0x10, 0x54]);
+        assert_eq!(
+            split_key_sequence("ctrl-shift-t"),
+            vec!["ctrl", "shift", "t"]
+        );
+        assert_eq!(
+            parse_key_combo("ctrl-shift-t").unwrap(),
+            vec![0x11, 0x10, 0x54]
+        );
         // 普通组合键不受影响。
-        assert_eq!(parse_key_combo("ctrl+shift+t").unwrap(), vec![0x11, 0x10, 0x54]);
+        assert_eq!(
+            parse_key_combo("ctrl+shift+t").unwrap(),
+            vec![0x11, 0x10, 0x54]
+        );
         assert_eq!(parse_key_combo("alt+tab").unwrap(), vec![0x12, 0x09]);
     }
 
@@ -1295,7 +1341,12 @@ mod tests {
     fn a_malformed_frame_id_is_refused_not_silently_replaced() {
         assert_eq!(frame_id(&json!({})).unwrap(), None);
         assert_eq!(frame_id(&json!({"frame": 12})).unwrap(), Some(12));
-        for bad in [json!({"frame": "12"}), json!({"frame": -1}), json!({"frame": 1.5}), json!({"frame": null})] {
+        for bad in [
+            json!({"frame": "12"}),
+            json!({"frame": -1}),
+            json!({"frame": 1.5}),
+            json!({"frame": null}),
+        ] {
             let err = frame_id(&bad).unwrap_err();
             assert!(err.contains("must be the integer id"), "{bad} -> {err}");
         }
@@ -1305,7 +1356,10 @@ mod tests {
     fn blocked_combo_is_refused_with_a_reason() {
         let err = parse_key_combo("ctrl+alt+delete").unwrap_err();
         assert!(err.contains("blocked"), "{err}");
-        assert!(err.contains("themselves"), "must hand the action back to the user: {err}");
+        assert!(
+            err.contains("themselves"),
+            "must hand the action back to the user: {err}"
+        );
     }
 
     #[test]
@@ -1334,7 +1388,12 @@ mod tests {
             sid,
             1280,
             720,
-            DisplayGeometry { origin_x: 0, origin_y: 0, width: 1920, height: 1080 },
+            DisplayGeometry {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            },
             "sha".into(),
         );
         assert_eq!(live_state(sid), Some(true));
@@ -1343,15 +1402,24 @@ mod tests {
         drop_session(sid);
 
         assert_eq!(live_state(sid), None, "the live-table entry must be gone");
-        assert!(frames().latest(sid).is_none(), "the frame bucket must be gone");
+        assert!(
+            frames().latest(sid).is_none(),
+            "the frame bucket must be gone"
+        );
         // 删掉之后回落到快照，而不是变成「默认允许」：删表项绝不能放宽任何东西。
         let ctx = gate_ctx(sid, false);
-        assert!(!ctx.computer_live(), "a closed snapshot must stay closed after a drop");
+        assert!(
+            !ctx.computer_live(),
+            "a closed snapshot must stay closed after a drop"
+        );
     }
 
     #[test]
     fn coordinate_parsing_is_strict() {
-        assert_eq!(coordinate(&json!({"coordinate": [10, 20]}), "coordinate").unwrap(), (10.0, 20.0));
+        assert_eq!(
+            coordinate(&json!({"coordinate": [10, 20]}), "coordinate").unwrap(),
+            (10.0, 20.0)
+        );
         assert!(coordinate(&json!({}), "coordinate").is_err());
         assert!(coordinate(&json!({"coordinate": [1]}), "coordinate").is_err());
         assert!(coordinate(&json!({"coordinate": [1, 2, 3]}), "coordinate").is_err());
@@ -1381,7 +1449,10 @@ mod tests {
         let out = disabled_output("left_click");
         assert!(out.is_error);
         assert!(out.text.contains("switched off"));
-        assert!(out.text.contains("电脑控制"), "must name the toggle the user sees");
+        assert!(
+            out.text.contains("电脑控制"),
+            "must name the toggle the user sees"
+        );
         assert!(out.text.contains("Do not retry"));
     }
 
@@ -1390,7 +1461,11 @@ mod tests {
         for t in tools() {
             let s = t.parameters_schema();
             assert_eq!(s["type"], "object", "{} must be an object schema", t.name());
-            assert!(!t.description().is_empty(), "{} needs a description", t.name());
+            assert!(
+                !t.description().is_empty(),
+                "{} needs a description",
+                t.name()
+            );
         }
     }
 
@@ -1436,6 +1511,7 @@ mod tests {
         ToolContext {
             workspace: std::path::PathBuf::from("/kernel/workspace"),
             session_dir: None,
+            root_session_dir: None,
             session_id: root_session.into(),
             tool_call_id: "call-cu".into(),
             run_id: "run-cu".into(),
@@ -1485,7 +1561,10 @@ mod tests {
         assert!(ctx.computer_live(), "snapshot on + live on must allow");
         // 用户关掉开关：快照不变，实时表翻成 false。
         set_live(sid, false);
-        assert!(!ctx.computer_live(), "live off must override the stale snapshot");
+        assert!(
+            !ctx.computer_live(),
+            "live off must override the stale snapshot"
+        );
         let out = run_action("left_click", &json!({"coordinate": [10, 10]}), &ctx).await;
         assert!(out.is_error, "the next action must be refused");
         assert!(out.text.contains("switched off"), "{}", out.text);

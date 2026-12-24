@@ -37,9 +37,9 @@ pub mod filer_api;
 pub mod flex_body;
 pub mod git_api;
 pub mod guard;
-pub mod loop_api;
-pub mod loop_driver;
-pub mod loop_runner;
+pub mod scheduled_api;
+pub mod scheduled_driver;
+pub mod scheduled_runner;
 pub mod mcp_auth_api;
 pub mod mcp_cli_api;
 pub mod mcp_market_api;
@@ -52,9 +52,9 @@ pub mod skills_market_api;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-    use std::sync::Arc;
-    use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Multipart, Query, State};
@@ -109,8 +109,8 @@ pub struct AppState {
     pub cli_connectors: Arc<crate::mcp::featured::CliConnectorManager>,
     /// File-change ledger for capturing write/edit operations.
     pub change_ledger: Arc<crate::changes::ChangeLedger>,
-    /// Loop scheduler.
-    pub loop_scheduler: Arc<crate::loop_task::LoopScheduler>,
+    /// Scheduled scheduler.
+    pub scheduled_scheduler: Arc<crate::scheduled_task::ScheduledScheduler>,
     /// Message queue manager.
     pub queue_manager: Arc<crate::queue::QueueManager>,
     /// Terminal registry.
@@ -260,7 +260,7 @@ pub async fn serve_with_static(
     // WHY THIS ORDERING (measured, not guessed): the port used to become
     // connectable only at the very end of this function, *after* settings.json
     // (136 KB / 236 models) had been parsed, `session-roots.json` (25 KB / 556
-    // bindings) loaded, every MCP server handshaked and the loop scheduler
+    // bindings) loaded, every MCP server handshaked and the scheduled scheduler
     // restored. The desktop shell polls the port to decide when the kernel is up,
     // so all of that time was charged to "app is frozen on the splash screen".
     //
@@ -325,7 +325,7 @@ pub async fn serve_with_static(
             Arc::clone(&mcp_runtime),
         )),
         change_ledger: Arc::new(crate::changes::ChangeLedger::new(workspace.clone())),
-        loop_scheduler: Arc::new(crate::loop_task::LoopScheduler::new(workspace.clone())),
+        scheduled_scheduler: Arc::new(crate::scheduled_task::ScheduledScheduler::new(workspace.clone())),
         queue_manager: Arc::new(crate::queue::QueueManager::new()),
         terminal_registry: Arc::new(crate::terminal::TerminalRegistry::new()),
         watcher: watcher.clone(),
@@ -368,13 +368,13 @@ pub async fn serve_with_static(
         });
     }
 
-    // Restore loop tasks from disk. Off the startup path: it reads and parses
-    // `loop-tasks.json` and re-arms every cron trigger, none of which has to
+    // Restore scheduled tasks from disk. Off the startup path: it reads and parses
+    // `scheduled-tasks.json` and re-arms every cron trigger, none of which has to
     // happen before the first HTTP request can be answered.
     {
         let st = state.clone();
         tokio::spawn(async move {
-            st.loop_scheduler.restore().await;
+            st.scheduled_scheduler.restore().await;
         });
     }
 
@@ -409,7 +409,9 @@ pub async fn serve_with_static(
                     Some(waiter)
                 }
                 Err(_) => {
-                    tracing::warn!("official model change outside a tokio runtime; materialization skipped");
+                    tracing::warn!(
+                        "official model change outside a tokio runtime; materialization skipped"
+                    );
                     None
                 }
             }
@@ -444,8 +446,8 @@ pub async fn serve_with_static(
         });
     }
 
-    // Start the loop scheduler driver (periodic trigger loop)
-    loop_driver::start(state.clone());
+    // Start the scheduled scheduler driver (periodic trigger loop)
+    scheduled_driver::start(state.clone());
 
     let app = Router::new()
         .route("/web/chat/meta", get(chat_meta))
@@ -468,7 +470,7 @@ pub async fn serve_with_static(
             post(chat_input).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/web/chat/interrupt", post(chat_interrupt))
-.route("/web/chat/bg/kill", post(chat_bg_kill))
+        .route("/web/chat/bg/kill", post(chat_bg_kill))
         .route("/web/chat/todos", get(chat_todos))
         .route("/web/chat/pendingQuestion", get(chat_pending_question))
         .route("/web/chat/hints", get(chat_hints))
@@ -479,49 +481,67 @@ pub async fn serve_with_static(
         .route("/web/settings/general", get(settings_general))
         .route("/web/settings/general/save", post(settings_general_save))
         .route("/web/settings/permission", get(settings_permission))
-        .route("/web/settings/permission/save", post(settings_permission_save))
+        .route(
+            "/web/settings/permission/save",
+            post(settings_permission_save),
+        )
         .route("/web/settings/llm/models", get(settings_llm_models))
         .route("/web/settings/llm/models/get", get(settings_llm_model_get))
         .route("/web/settings/llm/models/add", post(settings_llm_model_add))
-        .route("/web/settings/llm/models/remove", post(settings_llm_model_remove))
-        .route("/web/settings/llm/models/update", post(settings_llm_model_update))
-        .route("/web/settings/llm/models/toggle", post(settings_llm_model_toggle))
-        .route("/web/settings/llm/models/default", post(settings_llm_model_default))
+        .route(
+            "/web/settings/llm/models/remove",
+            post(settings_llm_model_remove),
+        )
+        .route(
+            "/web/settings/llm/models/update",
+            post(settings_llm_model_update),
+        )
+        .route(
+            "/web/settings/llm/models/toggle",
+            post(settings_llm_model_toggle),
+        )
+        .route(
+            "/web/settings/llm/models/default",
+            post(settings_llm_model_default),
+        )
         // ── Phase A: attachments ──
         .route("/web/chat/attachment/upload", post(attachments_api::upload))
         .route("/web/chat/attachment/meta", get(attachments_api::meta))
         .route("/web/chat/attachment/list", get(attachments_api::list))
-        // ── Phase B: loop tasks ──
-        .route("/web/chat/loop/list", get(loop_api::list))
-        .route("/web/chat/loop/get", get(loop_api::get))
+        // ── Phase B: scheduled tasks ──
+        .route("/web/chat/scheduled/list", get(scheduled_api::list))
+        .route("/web/chat/scheduled/get", get(scheduled_api::get))
         // 右侧栏「运行记录」：索引列表 + 单次执行详情（2026-12-16）
-        .route("/web/chat/loop/history", get(loop_api::history))
-        .route("/web/chat/loop/run", get(loop_api::run))
-        .route("/web/chat/loop-run", get(chat_loop_run))
+        .route("/web/chat/scheduled/history", get(scheduled_api::history))
+        .route("/web/chat/scheduled/run", get(scheduled_api::run))
+        .route("/web/chat/scheduled-run", get(chat_scheduled_run))
         // 定时任务表单**带附件**（multipart）：axum 的 `Multipart::from_request` 走
         // `req.with_limited_body()`（axum-0.7.9/src/extract/multipart.rs:76），默认上限
         // 2MB（axum-core-0.4.5/src/ext_traits/request.rs:325 `DEFAULT_LIMIT = 2_097_152`）。
         // 不放开的话，传一个 3MB 的附件会在报文解析中途抛 LengthLimitError —— 而旧的
-        // LoopPayload 用 `while let Ok(Some(field))` 把这个错误当成「正常结束」，任务照样
+        // ScheduledPayload 用 `while let Ok(Some(field))` 把这个错误当成「正常结束」，任务照样
         // 建、附件凭空消失。与 `/web/chat/input` 同口径放 16MB。
         .route(
-            "/web/chat/loop/add",
-            post(loop_api::add).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            "/web/chat/scheduled/add",
+            post(scheduled_api::add).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
-            "/web/chat/loop/update",
-            post(loop_api::update).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            "/web/chat/scheduled/update",
+            post(scheduled_api::update).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/web/chat/loop/remove", post(loop_api::remove))
-        .route("/web/chat/loop/toggle", post(loop_api::toggle))
-        .route("/web/chat/loop/trigger", post(loop_api::trigger))
+        .route("/web/chat/scheduled/remove", post(scheduled_api::remove))
+        .route("/web/chat/scheduled/toggle", post(scheduled_api::toggle))
+        .route("/web/chat/scheduled/trigger", post(scheduled_api::trigger))
         // ── Phase D: file changes ──
         .route("/web/chat/changes/run", get(changes_api::run))
         .route("/web/chat/changes/diff", get(changes_api::diff))
         .route("/web/chat/changes/session", get(changes_api::session))
         .route("/web/chat/changes/undo/file", post(changes_api::undo_file))
         .route("/web/chat/changes/undo/run", post(changes_api::undo_run))
-        .route("/web/chat/changes/reapply/run", post(changes_api::reapply_run))
+        .route(
+            "/web/chat/changes/reapply/run",
+            post(changes_api::reapply_run),
+        )
         // ── Projects / filer / git ──
         .route("/web/chat/projects", get(projects_api::list))
         .route("/web/chat/projects/add", post(projects_api::add))
@@ -545,7 +565,10 @@ pub async fn serve_with_static(
         // POST: asks the session's model to draft a commit message from the
         // diff (Java `GitService.summary`). GET on the same path is the plain
         // commit-history listing, kept for tooling that polls the log.
-        .route("/web/chat/git/summary", post(git_api::summary).get(git_api::log))
+        .route(
+            "/web/chat/git/summary",
+            post(git_api::summary).get(git_api::log),
+        )
         .route("/web/chat/git/log", get(git_api::log))
         .route("/web/chat/git/init", post(git_api::init))
         .route("/web/chat/git/remote", get(git_api::remote))
@@ -563,87 +586,267 @@ pub async fn serve_with_static(
         // LSP was removed from both kernels by product decision; do not re-add
         // routes here without also restoring the settings UI.
         .route("/web/settings/acp/info", get(settings_api::acp_info))
-        .route("/web/settings/acp/model/save", post(settings_api::acp_model_save))
-        .route("/web/settings/acp/thinking/save", post(settings_api::acp_thinking_save))
-        .route("/web/settings/acp/context/save", post(settings_api::acp_context_save))
-        .route("/web/settings/skills/installed", get(settings_api::skills_installed))
+        .route(
+            "/web/settings/acp/model/save",
+            post(settings_api::acp_model_save),
+        )
+        .route(
+            "/web/settings/acp/thinking/save",
+            post(settings_api::acp_thinking_save),
+        )
+        .route(
+            "/web/settings/acp/context/save",
+            post(settings_api::acp_context_save),
+        )
+        .route(
+            "/web/settings/skills/installed",
+            get(settings_api::skills_installed),
+        )
         // `markets` lives with the rest of the marketplace chain: it must list
         // every registered adapter (skillhub / clawhub / modelscope). A
         // hardcoded single-market stub here silently deletes the other tabs.
-        .route("/web/settings/skills/markets", get(skills_market_api::skills_markets))
-        .route("/web/settings/skills/uninstall", post(settings_api::skills_uninstall))
-        .route("/web/settings/skills/toggle", post(settings_api::skills_toggle))
+        .route(
+            "/web/settings/skills/markets",
+            get(skills_market_api::skills_markets),
+        )
+        .route(
+            "/web/settings/skills/uninstall",
+            post(settings_api::skills_uninstall),
+        )
+        .route(
+            "/web/settings/skills/toggle",
+            post(settings_api::skills_toggle),
+        )
         // Marketplace chain. `install` is POST + form-encoded because the
         // frontend's $.ajax sends no contentType (jQuery then uses
         // x-www-form-urlencoded); the other four are GET + query.
-        .route("/web/settings/skills/proxy", get(skills_market_api::skills_proxy))
-        .route("/web/settings/skills/detail", get(skills_market_api::skills_detail))
-        .route("/web/settings/skills/categories", get(skills_market_api::skills_categories))
-        .route("/web/settings/skills/install", post(skills_market_api::skills_install))
-        .route("/web/settings/skills/icon", get(skills_market_api::skills_icon))
+        .route(
+            "/web/settings/skills/proxy",
+            get(skills_market_api::skills_proxy),
+        )
+        .route(
+            "/web/settings/skills/detail",
+            get(skills_market_api::skills_detail),
+        )
+        .route(
+            "/web/settings/skills/categories",
+            get(skills_market_api::skills_categories),
+        )
+        .route(
+            "/web/settings/skills/install",
+            post(skills_market_api::skills_install),
+        )
+        .route(
+            "/web/settings/skills/icon",
+            get(skills_market_api::skills_icon),
+        )
         .route("/web/settings/mcp/servers", get(settings_api::mcp_servers))
-        .route("/web/settings/mcp/servers/add", post(settings_api::mcp_server_add))
-        .route("/web/settings/mcp/servers/update", post(settings_api::mcp_server_update))
-        .route("/web/settings/mcp/servers/remove", post(settings_api::mcp_server_remove))
-        .route("/web/settings/mcp/servers/toggle", post(settings_api::mcp_server_toggle))
-        .route("/web/settings/mcp/servers/check", post(settings_api::mcp_server_check))
-        .route("/web/settings/mcp/servers/tools", get(settings_api::mcp_server_tools))
-        .route("/web/settings/mcp/servers/tools/save", post(settings_api::mcp_server_tools_save))
-        .route("/web/settings/mcp/import/parse", post(settings_api::mcp_import_parse))
-        .route("/web/settings/mcp/import/parse/string", post(settings_api::mcp_import_parse_string))
+        .route(
+            "/web/settings/mcp/servers/add",
+            post(settings_api::mcp_server_add),
+        )
+        .route(
+            "/web/settings/mcp/servers/update",
+            post(settings_api::mcp_server_update),
+        )
+        .route(
+            "/web/settings/mcp/servers/remove",
+            post(settings_api::mcp_server_remove),
+        )
+        .route(
+            "/web/settings/mcp/servers/toggle",
+            post(settings_api::mcp_server_toggle),
+        )
+        .route(
+            "/web/settings/mcp/servers/check",
+            post(settings_api::mcp_server_check),
+        )
+        .route(
+            "/web/settings/mcp/servers/tools",
+            get(settings_api::mcp_server_tools),
+        )
+        .route(
+            "/web/settings/mcp/servers/tools/save",
+            post(settings_api::mcp_server_tools_save),
+        )
+        .route(
+            "/web/settings/mcp/import/parse",
+            post(settings_api::mcp_import_parse),
+        )
+        .route(
+            "/web/settings/mcp/import/parse/string",
+            post(settings_api::mcp_import_parse_string),
+        )
         // 魔搭 ModelScope MCP 广场：连接器页唯一内置目录源（匿名列表/详情）。
         // install 复用 settings_api::mcp_server_add 的持久化与热插拔逻辑。
-        .route("/web/settings/mcp/market/servers", get(mcp_market_api::mcp_market_servers))
-        .route("/web/settings/mcp/market/detail", get(mcp_market_api::mcp_market_detail))
-        .route("/web/settings/mcp/market/categories", get(mcp_market_api::mcp_market_categories))
-        .route("/web/settings/mcp/market/install", post(mcp_market_api::mcp_market_install))
+        .route(
+            "/web/settings/mcp/market/servers",
+            get(mcp_market_api::mcp_market_servers),
+        )
+        .route(
+            "/web/settings/mcp/market/detail",
+            get(mcp_market_api::mcp_market_detail),
+        )
+        .route(
+            "/web/settings/mcp/market/categories",
+            get(mcp_market_api::mcp_market_categories),
+        )
+        .route(
+            "/web/settings/mcp/market/install",
+            post(mcp_market_api::mcp_market_install),
+        )
         // stdio 运行时（uv/Node）检测与代装：缺运行时自动拉取，零确认（详见 mcp_runtime_api）。
-        .route("/web/settings/mcp/runtime/check", get(mcp_runtime_api::mcp_runtime_check))
-        .route("/web/settings/mcp/runtime/install", post(mcp_runtime_api::mcp_runtime_install))
-        .route("/web/settings/mcp/runtime/status", get(mcp_runtime_api::mcp_runtime_status))
-// CLI 形态连接器（厂商官方 CLI + 扫码授权）：不是 MCP 服务，不进 settings.json。
-.route("/web/settings/mcp/cli/list", get(mcp_cli_api::mcp_cli_list))
-.route("/web/settings/mcp/cli/connect", post(mcp_cli_api::mcp_cli_connect))
-.route("/web/settings/mcp/cli/status", get(mcp_cli_api::mcp_cli_status))
-.route("/web/settings/mcp/cli/cancel", post(mcp_cli_api::mcp_cli_cancel))
-.route("/web/settings/mcp/cli/disconnect", post(mcp_cli_api::mcp_cli_disconnect))
-// 启停已授权 CLI 连接器：只翻已发布 SKILL.md 的 enabled，保留授权与凭据。
-.route("/web/settings/mcp/cli/toggle", post(mcp_cli_api::mcp_cli_toggle))
+        .route(
+            "/web/settings/mcp/runtime/check",
+            get(mcp_runtime_api::mcp_runtime_check),
+        )
+        .route(
+            "/web/settings/mcp/runtime/install",
+            post(mcp_runtime_api::mcp_runtime_install),
+        )
+        .route(
+            "/web/settings/mcp/runtime/status",
+            get(mcp_runtime_api::mcp_runtime_status),
+        )
+        // CLI 形态连接器（厂商官方 CLI + 扫码授权）：不是 MCP 服务，不进 settings.json。
+        .route("/web/settings/mcp/cli/list", get(mcp_cli_api::mcp_cli_list))
+        .route(
+            "/web/settings/mcp/cli/connect",
+            post(mcp_cli_api::mcp_cli_connect),
+        )
+        .route(
+            "/web/settings/mcp/cli/status",
+            get(mcp_cli_api::mcp_cli_status),
+        )
+        .route(
+            "/web/settings/mcp/cli/cancel",
+            post(mcp_cli_api::mcp_cli_cancel),
+        )
+        .route(
+            "/web/settings/mcp/cli/disconnect",
+            post(mcp_cli_api::mcp_cli_disconnect),
+        )
+        // 启停已授权 CLI 连接器：只翻已发布 SKILL.md 的 enabled，保留授权与凭据。
+        .route(
+            "/web/settings/mcp/cli/toggle",
+            post(mcp_cli_api::mcp_cli_toggle),
+        )
         // Connector authorization: browser OAuth (start/status/cancel), static
         // token dialog (token/clear), and one state read for the UI to decide
         // which dialog to show. Credentials never pass through settings.json.
-        .route("/web/settings/mcp/auth/state", get(mcp_auth_api::mcp_auth_state))
-        .route("/web/settings/mcp/auth/start", post(mcp_auth_api::mcp_auth_start))
+        .route(
+            "/web/settings/mcp/auth/state",
+            get(mcp_auth_api::mcp_auth_state),
+        )
+        .route(
+            "/web/settings/mcp/auth/start",
+            post(mcp_auth_api::mcp_auth_start),
+        )
         // RFC 8628 Device Flow (user_code + in-app QR modal); same session table.
-        .route("/web/settings/mcp/auth/device/start", post(mcp_auth_api::mcp_auth_device_start))
-        .route("/web/settings/mcp/auth/status", get(mcp_auth_api::mcp_auth_status))
-        .route("/web/settings/mcp/auth/cancel", post(mcp_auth_api::mcp_auth_cancel))
-        .route("/web/settings/mcp/auth/token", post(mcp_auth_api::mcp_auth_token))
-        .route("/web/settings/mcp/auth/clear", post(mcp_auth_api::mcp_auth_clear))
+        .route(
+            "/web/settings/mcp/auth/device/start",
+            post(mcp_auth_api::mcp_auth_device_start),
+        )
+        .route(
+            "/web/settings/mcp/auth/status",
+            get(mcp_auth_api::mcp_auth_status),
+        )
+        .route(
+            "/web/settings/mcp/auth/cancel",
+            post(mcp_auth_api::mcp_auth_cancel),
+        )
+        .route(
+            "/web/settings/mcp/auth/token",
+            post(mcp_auth_api::mcp_auth_token),
+        )
+        .route(
+            "/web/settings/mcp/auth/clear",
+            post(mcp_auth_api::mcp_auth_clear),
+        )
         // 官方模型源：只读内存态投影。key 由同进程 Tauri 壳 set，不经 HTTP。
-        .route("/web/settings/official/status", get(official_api::official_status))
-        .route("/web/settings/official/models", get(official_api::official_models))
-        .route("/web/settings/official/refresh", post(official_api::official_refresh))
+        .route(
+            "/web/settings/official/status",
+            get(official_api::official_status),
+        )
+        .route(
+            "/web/settings/official/models",
+            get(official_api::official_models),
+        )
+        .route(
+            "/web/settings/official/refresh",
+            post(official_api::official_refresh),
+        )
         // 可等待的物化：壳写回内存快照后前端调它，确保随后读到的模型表已是新值。
-        .route("/web/settings/official/sync", post(official_api::official_sync))
+        .route(
+            "/web/settings/official/sync",
+            post(official_api::official_sync),
+        )
         .route("/web/settings/providers", get(settings_api::providers_list))
-        .route("/web/settings/providers/get", get(settings_api::providers_get))
-        .route("/web/settings/providers/add", post(settings_api::providers_add))
-        .route("/web/settings/providers/update", post(settings_api::providers_update))
-        .route("/web/settings/providers/remove", post(settings_api::providers_remove))
-        .route("/web/settings/providers/toggle", post(settings_api::providers_toggle))
-        .route("/web/settings/providers/fetch", post(settings_api::providers_fetch))
-        .route("/web/settings/providers/sync-models", post(settings_api::providers_sync_models))
-        .route("/web/settings/openapi/servers", get(settings_api::openapi_servers))
-        .route("/web/settings/openapi/servers/add", post(settings_api::openapi_server_add))
-        .route("/web/settings/openapi/servers/update", post(settings_api::openapi_server_update))
-        .route("/web/settings/openapi/servers/remove", post(settings_api::openapi_server_remove))
-        .route("/web/settings/openapi/servers/toggle", post(settings_api::openapi_server_toggle))
-        .route("/web/settings/openapi/servers/check", post(settings_api::openapi_server_check))
-        .route("/web/settings/openapi/servers/apis", get(settings_api::openapi_server_apis))
-        .route("/web/settings/openapi/servers/apis/save", post(settings_api::openapi_server_apis_save))
+        .route(
+            "/web/settings/providers/get",
+            get(settings_api::providers_get),
+        )
+        .route(
+            "/web/settings/providers/add",
+            post(settings_api::providers_add),
+        )
+        .route(
+            "/web/settings/providers/update",
+            post(settings_api::providers_update),
+        )
+        .route(
+            "/web/settings/providers/remove",
+            post(settings_api::providers_remove),
+        )
+        .route(
+            "/web/settings/providers/toggle",
+            post(settings_api::providers_toggle),
+        )
+        .route(
+            "/web/settings/providers/fetch",
+            post(settings_api::providers_fetch),
+        )
+        .route(
+            "/web/settings/providers/sync-models",
+            post(settings_api::providers_sync_models),
+        )
+        .route(
+            "/web/settings/openapi/servers",
+            get(settings_api::openapi_servers),
+        )
+        .route(
+            "/web/settings/openapi/servers/add",
+            post(settings_api::openapi_server_add),
+        )
+        .route(
+            "/web/settings/openapi/servers/update",
+            post(settings_api::openapi_server_update),
+        )
+        .route(
+            "/web/settings/openapi/servers/remove",
+            post(settings_api::openapi_server_remove),
+        )
+        .route(
+            "/web/settings/openapi/servers/toggle",
+            post(settings_api::openapi_server_toggle),
+        )
+        .route(
+            "/web/settings/openapi/servers/check",
+            post(settings_api::openapi_server_check),
+        )
+        .route(
+            "/web/settings/openapi/servers/apis",
+            get(settings_api::openapi_server_apis),
+        )
+        .route(
+            "/web/settings/openapi/servers/apis/save",
+            post(settings_api::openapi_server_apis_save),
+        )
         .route("/web/settings/overlay", post(settings_api::overlay))
-        .route("/web/settings/mirror-state", get(settings_api::mirror_state))
+        .route(
+            "/web/settings/mirror-state",
+            get(settings_api::mirror_state),
+        )
         .route("/web/gate", get(ws_gate))
         .route("/web/terminal", get(ws_terminal));
 
@@ -657,8 +860,7 @@ pub async fn serve_with_static(
     // get wrong.
     let app = if let Some(dir) = &static_dir {
         app.fallback_service(
-            tower_http::services::ServeDir::new(dir)
-                .append_index_html_on_directories(true),
+            tower_http::services::ServeDir::new(dir).append_index_html_on_directories(true),
         )
     } else {
         app
@@ -677,7 +879,10 @@ pub async fn serve_with_static(
     // handler, and the CORS layer still decorates the rejection response.
     let app = app
         .layer(guard::cors_layer())
-        .layer(axum::middleware::from_fn_with_state(state.clone(), guard_middleware));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard_middleware,
+        ));
 
     let app = app.with_state(state);
 
@@ -735,7 +940,8 @@ async fn guard_middleware(
         return guard::reject(&verdict);
     }
 
-    next.run(axum::extract::Request::from_parts(parts, body)).await
+    next.run(axum::extract::Request::from_parts(parts, body))
+        .await
 }
 
 /// Load MCP server configs from settings.json "mcpServers" key.
@@ -749,7 +955,8 @@ fn load_mcp_servers() -> HashMap<String, crate::mcp::McpServerConfig> {
     // without this a Notepad-saved settings.json made every MCP server silently
     // disappear (the parse below failed into the empty map, no log, no hint).
     // Same strip as `Settings::load_from` and the settings writers.
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(crate::config::strip_bom(&content)) else {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(crate::config::strip_bom(&content))
+    else {
         return HashMap::new();
     };
     let Some(servers) = v.get("mcpServers").and_then(|s| s.as_object()) else {
@@ -800,8 +1007,17 @@ fn load_mcp_servers() -> HashMap<String, crate::mcp::McpServerConfig> {
 fn offending_mcp_field(entry: &serde_json::Value, err: &serde_json::Error) -> String {
     // String-typed fields (including aliases the UI may write).
     const STRING_FIELDS: &[&str] = &[
-        "type", "transport", "scope", "command", "url", "proxy", "timeout",
-        "protocolMode", "connectTimeout", "discoveryTimeout", "authTimeout",
+        "type",
+        "transport",
+        "scope",
+        "command",
+        "url",
+        "proxy",
+        "timeout",
+        "protocolMode",
+        "connectTimeout",
+        "discoveryTimeout",
+        "authTimeout",
     ];
     if let Some(obj) = entry.as_object() {
         for k in STRING_FIELDS {
@@ -918,7 +1134,11 @@ pub(crate) fn cwd_header_of(headers: &axum::http::HeaderMap) -> Option<String> {
 /// 运行路径永远读不到。现在读路由与写守卫共用 `session_has_owner`：会话一旦已有归属，
 /// header 一律不参与路由，全部按 `store_for`（与 replay / messages / 运行路径同一口径）。
 /// header 只在「任何位置都没有内容」的新会话上生效。
-pub(crate) fn route_session_cwd(state: &AppState, session_id: &str, header: Option<&str>) -> SessionStore {
+pub(crate) fn route_session_cwd(
+    state: &AppState,
+    session_id: &str,
+    header: Option<&str>,
+) -> SessionStore {
     let Some(raw) = header else {
         return store_for(state, session_id);
     };
@@ -930,7 +1150,11 @@ pub(crate) fn route_session_cwd(state: &AppState, session_id: &str, header: Opti
 /// that axum's `Query` extractor has percent-decoded once). Never call this
 /// with a still-encoded value: that would double-decode a path containing a
 /// literal `%` and route to a wrong (usually nonexistent) directory.
-pub(crate) fn route_session_cwd_decoded(state: &AppState, session_id: &str, decoded: &str) -> SessionStore {
+pub(crate) fn route_session_cwd_decoded(
+    state: &AppState,
+    session_id: &str,
+    decoded: &str,
+) -> SessionStore {
     route_decoded_root(state, session_id, decoded)
 }
 
@@ -951,7 +1175,11 @@ fn route_decoded_root(state: &AppState, session_id: &str, decoded: &str) -> Sess
     SessionStore::with_base(crate::session::sessions_root_for(&normalized))
 }
 
-pub(crate) fn bind_session_cwd(state: &AppState, session_id: &str, header: Option<&str>) -> SessionStore {
+pub(crate) fn bind_session_cwd(
+    state: &AppState,
+    session_id: &str,
+    header: Option<&str>,
+) -> SessionStore {
     let Some(raw) = header else {
         return store_for(state, session_id);
     };
@@ -1083,33 +1311,58 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Session ids currently occupied by loop tasks (runtime + bound); the
-/// sidebar renders a clock icon on those entries.
-async fn loop_session_ids(state: &AppState) -> std::collections::HashSet<String> {
-    let tasks = state.loop_scheduler.list_all_global().await;
-    let mut ids = std::collections::HashSet::new();
+/// 【2026-12-24 用户报障 · P0】`loop` 与 `scheduledRuntime` 必须是**两个**信号。
+///
+/// · `loop`（旧语义，不变）= `runtime_session_id` ∪ `bound_session_id`：侧栏在这些条目
+///   名前画时钟小图标，因为「这个会话被某个定时任务占着」。
+/// · `scheduledRuntime`（新增）= **只有** `runtime_session_id`：**定时任务自己的执行会话**。
+///
+/// WHY 必须拆：前端要按「是不是定时执行会话」决定主区加载几轮（只加载最近一次），而
+/// `bound_session_id` 是**用户自己的对话**被任务绑定 —— 它是普通对话，不能按定时会话
+/// 口径截断。合并成一个集合时，绑定了任务的普通对话会被误判成执行会话，主区只剩最后
+/// 一轮，用户的历史对话凭空消失。
+///
+/// `bound_session_id` 恒不等于 `runtime_session_id`：`runtime_session_id` 由内核首次执行
+/// 时生成（`work-` 前缀）且写进任务定义，见 `ScheduledScheduler::runtime_session_id`。
+async fn scheduled_session_ids_split(
+    state: &AppState,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let tasks = state.scheduled_scheduler.list_all_global().await;
+    let mut all = std::collections::HashSet::new();
+    let mut runtime = std::collections::HashSet::new();
     for t in &tasks {
         if let Some(id) = &t.runtime_session_id {
-            ids.insert(id.clone());
+            all.insert(id.clone());
+            runtime.insert(id.clone());
         }
         if let Some(id) = &t.bound_session_id {
-            ids.insert(id.clone());
+            all.insert(id.clone());
         }
     }
-    ids
+    (all, runtime)
 }
 
 /// Session list entry in the Java kernel's wire shape:
-/// `{sessionId, label, time, projectRoot?, loop?}`. The frontend's
+/// `{sessionId, label, time, projectRoot?, scheduled?, scheduledRuntime?}`. The frontend's
 /// `toSessionEntries` reads exactly these keys; any other shape renders an
 /// empty sidebar.
+///
+/// 【2026-12 改名契约】`is_scheduled` 出的线上键是 `scheduled`（原 `loop`）。前端
+/// `toSessionEntries` 读 `scheduled`（回落 `loop`）后落进本地条目字段 `loop`，
+/// 侧栏时钟图标读的是那个本地字段 —— 改这里的键名必须同步改前端，否则图标消失。
+///
+/// 【2026-12-24 用户报障 · P0】`scheduled_runtime` 与 `is_scheduled` 是**两个**信号，必须分开传：
+/// `scheduled_runtime` 只在**真**时输出（缺省即 false），与 `scheduled` 的「有则输出」同风格；
+/// 见 [`scheduled_session_ids_split`] 的 WHY。
+#[allow(clippy::too_many_arguments)]
 fn session_item(
     id: &str,
     title: &str,
     time: i64,
     project_root: Option<&str>,
-    is_loop: bool,
+    is_scheduled: bool,
     running: bool,
+    scheduled_runtime: bool,
 ) -> serde_json::Value {
     let mut item = serde_json::json!({
         "sessionId": id,
@@ -1120,8 +1373,12 @@ fn session_item(
     if let Some(root) = project_root {
         item["projectRoot"] = serde_json::json!(root);
     }
-    if is_loop {
-        item["loop"] = serde_json::json!(true);
+    if is_scheduled {
+        item["scheduled"] = serde_json::json!(true);
+    }
+    // 【2026-12-24 用户报障 · P0】只有真执行会话才带 `scheduledRuntime`。
+    if scheduled_runtime {
+        item["scheduledRuntime"] = serde_json::json!(true);
     }
     item
 }
@@ -1143,7 +1400,9 @@ async fn chat_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionsQuery>,
 ) -> Json<serde_json::Value> {
-    let loop_ids = loop_session_ids(&state).await;
+    // 【2026-12-24 用户报障 · P0】两个信号分开取：侧栏时钟图标用 `scheduled_ids`（含 bound），
+    // 「这是定时执行会话」用 `scheduled_runtime_ids`（仅 runtime）。合并会误判被绑定的普通对话。
+    let (scheduled_ids, scheduled_runtime_ids) = scheduled_session_ids_split(&state).await;
     // 会话运行态快照：与 /web/chat/replay 的 `running` 同一权威源（AppState.running）。
     // 移动端侧栏靠它在不打开会话的情况下标出「执行中」。
     let busy_ids: std::collections::HashSet<String> =
@@ -1178,8 +1437,9 @@ async fn chat_sessions(
                             &s.title,
                             s.last_activity,
                             if global { None } else { Some(root.as_str()) },
-                            loop_ids.contains(&s.id),
+                            scheduled_ids.contains(&s.id),
                             busy_ids.contains(&s.id),
+                            scheduled_runtime_ids.contains(&s.id),
                         )
                     })
                     .collect();
@@ -1201,8 +1461,9 @@ async fn chat_sessions(
                                 &s.title,
                                 s.last_activity,
                                 None,
-                                loop_ids.contains(&s.id),
+                                scheduled_ids.contains(&s.id),
                                 busy_ids.contains(&s.id),
+                                scheduled_runtime_ids.contains(&s.id),
                             )
                         })
                         .collect()
@@ -1219,8 +1480,9 @@ async fn chat_sessions(
                                 &s.title,
                                 s.last_activity,
                                 Some(root.as_str()),
-                                loop_ids.contains(&s.id),
+                                scheduled_ids.contains(&s.id),
                                 busy_ids.contains(&s.id),
+                                scheduled_runtime_ids.contains(&s.id),
                             )
                         })
                         .collect()
@@ -1456,6 +1718,7 @@ async fn chat_sessions_delete(
     state.seq_counters.lock().await.remove(&session_id);
     state.session_models.lock().await.remove(&session_id);
     state.session_access.lock().await.remove(&session_id);
+    state.issued_seq_flush.lock().await.remove(&session_id);
     // 电脑控制的两张进程内表（截图帧桶 + 实时开关表）同样是按 sessionId 分桶的，
     // 同一个泄漏理由，必须进同一份清单。删除是安全的：帧只对本会话有意义，而实时
     // 表只能收窄快照——会话的 `context.json` 已随目录一起删掉，不会再有 run 读到它。
@@ -1468,6 +1731,12 @@ async fn chat_sessions_delete(
     // on the next refresh and could not be removed at all.
     match store.delete_session(&session_id) {
         Ok(true) => {
+            // The session directory is gone now, so remove its file-change data
+            // and in-memory run/root bookkeeping only after successful deletion.
+            // This ledger is rooted at the workspace (independent of the session
+            // store's optional project root), so it must not run before the
+            // session-store result is known.
+            state.change_ledger.remove_session(&session_id);
             // Forget the ownership binding so a re-created session with the same
             // id is not routed to a stale root.
             state.session_roots.unbind(&session_id);
@@ -1611,7 +1880,10 @@ fn resolve_session_model<'a>(
         .map(|m| (m.name_or_model(), m, ModelTier::Default))
 }
 
-async fn chat_models(State(state): State<Arc<AppState>>, Query(q): Query<SessionIdQuery>) -> Json<serde_json::Value> {
+async fn chat_models(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SessionIdQuery>,
+) -> Json<serde_json::Value> {
     let settings = state.settings.read().await;
     // Wire shape must match the Java kernel exactly: the frontend validates
     // `Array.isArray(data.list)` and treats anything else as a failed load
@@ -1627,7 +1899,13 @@ async fn chat_models(State(state): State<Arc<AppState>>, Query(q): Query<Session
                 "description": m.description_or_model(),
                 "standard": m.standard,
                 "provider": m.provider,
-                "thinkingLevels": crate::reasoning::selectable_codes(&m.standard, &m.model),
+                // The protocol the request is actually built for: `standard`, or
+                // `provider` when it is unset. Delegation resolves levels the
+                // same way, so the picker and the sub-agent agree.
+                "thinkingLevels": crate::reasoning::selectable_codes(
+                    &m.standard_or_provider(),
+                    &m.model,
+                ),
             })
         })
         .collect();
@@ -1669,7 +1947,9 @@ async fn chat_models(State(state): State<Arc<AppState>>, Query(q): Query<Session
     };
 
     let thinking_depth = ctx.thinking.unwrap_or_else(|| "auto".into());
-    let context_length = ctx.context_length.unwrap_or(crate::usage::DEFAULT_CONTEXT_LENGTH);
+    let context_length = ctx
+        .context_length
+        .unwrap_or(crate::usage::DEFAULT_CONTEXT_LENGTH);
     // Connector picker echo: `null` = never picked (frontend shows "none"),
     // an array (possibly empty) = the persisted selection. Same context file
     // the run path reads, so picker display and run gating cannot disagree.
@@ -1819,7 +2099,8 @@ async fn chat_context_select(
     if !form.session_id.is_empty() && !form.context_length.is_empty() {
         let parsed: i64 = form.context_length.trim().parse().unwrap_or(0);
         if crate::usage::CONTEXT_LENGTH_OPTIONS.contains(&parsed) {
-            let store = bind_session_cwd(&state, &form.session_id, cwd_header_of(&headers).as_deref());
+            let store =
+                bind_session_cwd(&state, &form.session_id, cwd_header_of(&headers).as_deref());
             store.update_context(&form.session_id, |ctx| ctx.context_length = Some(parsed));
             return Json(serde_json::json!({"code": 200, "data": parsed}));
         }
@@ -1840,7 +2121,9 @@ fn reject_bad_session_id(session_id: &str) -> Option<Json<serde_json::Value>> {
         return None;
     }
     if session_id.contains("..") || session_id.contains('/') || session_id.contains('\\') {
-        return Some(Json(serde_json::json!({"code": 400, "description": "invalid_session"})));
+        return Some(Json(
+            serde_json::json!({"code": 400, "description": "invalid_session"}),
+        ));
     }
     None
 }
@@ -1890,7 +2173,11 @@ async fn chat_access_select(
             // Err(_) here means "a non-hitl suspension is pending" — leave it
             // intact and still report success (the access switch itself worked).
             if let Ok(Some(sp)) = consume_suspension(&state, &form.session_id, |sp| {
-                if sp.kind == "hitl" { Ok(()) } else { Err("not an approval") }
+                if sp.kind == "hitl" {
+                    Ok(())
+                } else {
+                    Err("not an approval")
+                }
             })
             .await
             {
@@ -1942,14 +2229,20 @@ async fn chat_mcp_select(
     if !form.session_id.is_empty() && !form.servers.trim().is_empty() {
         // Must be a JSON array of strings; anything else is a client bug and
         // must not silently persist garbage into the gate's input.
-        let parsed: Vec<String> = match serde_json::from_str::<serde_json::Value>(form.servers.trim()) {
+        let parsed: Vec<String> = match serde_json::from_str::<serde_json::Value>(
+            form.servers.trim(),
+        ) {
             Ok(serde_json::Value::Array(items)) => items
                 .iter()
                 .filter_map(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            _ => return Json(serde_json::json!({"code": 400, "description": "servers must be a JSON array of names"})),
+            _ => {
+                return Json(
+                    serde_json::json!({"code": 400, "description": "servers must be a JSON array of names"}),
+                )
+            }
         };
         let store = bind_session_cwd(&state, &form.session_id, cwd_header_of(&headers).as_deref());
         let picked = parsed.clone();
@@ -2022,7 +2315,11 @@ async fn chat_computer_select(
 /// poisoning the chain: a client that sends `accessMode=` (present but empty)
 /// must behave exactly like one that omits the field.
 fn resolve_access_mode(explicit: &str, live: Option<&str>, persisted: Option<&str>) -> String {
-    for candidate in [explicit, live.unwrap_or_default(), persisted.unwrap_or_default()] {
+    for candidate in [
+        explicit,
+        live.unwrap_or_default(),
+        persisted.unwrap_or_default(),
+    ] {
         match candidate {
             "full" | "default" => return candidate.to_string(),
             _ => continue,
@@ -2112,10 +2409,7 @@ struct ReplayQuery {
 const REPLAY_DEFAULT_FULL_TAIL: usize = 2000;
 
 fn seq_of(frame: &serde_json::Value) -> i64 {
-    frame
-        .get("eventSeq")
-        .and_then(|s| s.as_i64())
-        .unwrap_or(0)
+    frame.get("eventSeq").and_then(|s| s.as_i64()).unwrap_or(0)
 }
 
 async fn chat_replay(
@@ -2173,7 +2467,9 @@ async fn chat_replay(
             max_bytes: q.max_bytes,
         }
     } else {
-        crate::session::ReplayMode::Tail { cap: q.tail.unwrap_or(REPLAY_DEFAULT_FULL_TAIL) }
+        crate::session::ReplayMode::Tail {
+            cap: q.tail.unwrap_or(REPLAY_DEFAULT_FULL_TAIL),
+        }
     };
     let w = store.load_replay_window(&q.session_id, mode);
     let run_id = if busy { w.last_run_id } else { None };
@@ -2223,7 +2519,8 @@ async fn chat_replay(
 
     // ── legacy parameter-less / tail branch ──
     let (first, last) = bounds_of(&w.events);
-    let total_rounds = w.events
+    let total_rounds = w
+        .events
         .iter()
         .filter(|f| f.get("type").and_then(|t| t.as_str()) == Some("user"))
         .count();
@@ -2345,7 +2642,10 @@ fn decode_inline_attachments(
         return Ok(Vec::new());
     }
     if items.len() > INLINE_ATTACH_MAX_COUNT {
-        return Err(format!("too many attachments (max {})", INLINE_ATTACH_MAX_COUNT));
+        return Err(format!(
+            "too many attachments (max {})",
+            INLINE_ATTACH_MAX_COUNT
+        ));
     }
     use base64::Engine as _;
     let mut out = Vec::with_capacity(items.len());
@@ -2367,7 +2667,11 @@ fn decode_inline_attachments(
         if total > INLINE_ATTACH_MAX_TOTAL_BYTES {
             return Err("attachments exceed 9MB in total".to_string());
         }
-        let declared = if item.attach_type == "image" { "image" } else { "file" };
+        let declared = if item.attach_type == "image" {
+            "image"
+        } else {
+            "file"
+        };
         out.push((item.name.clone(), declared.to_string(), bytes));
     }
     Ok(out)
@@ -2460,9 +2764,9 @@ async fn chat_input(
     );
     let direct_subagent = DirectSubagent::parse(&fields.input, &route_workspace);
     /* 形态成立但没解析成功 = 用户选/写了一个路由不到的子代理。此时这条消息会**原样**
-       当普通提示词发给主代理（`/name` 还留在正文里），界面上看不出任何异常。名字随响应
-       回给客户端，由它提示「未找到子代理 /x，已按普通消息发送」——只提示不拦截：行首
-       `/word` 也可能是普通正文或路径，拦下来会把合法输入挡在门外。 */
+    当普通提示词发给主代理（`/name` 还留在正文里），界面上看不出任何异常。名字随响应
+    回给客户端，由它提示「未找到子代理 /x，已按普通消息发送」——只提示不拦截：行首
+    `/word` 也可能是普通正文或路径，拦下来会把合法输入挡在门外。 */
     let unresolved_agent = if direct_subagent.is_none() {
         DirectSubagent::unroutable_mention(&fields.input, &route_workspace).map(str::to_string)
     } else {
@@ -2489,9 +2793,15 @@ async fn chat_input(
 
     // 1) Newly uploaded files: persist to uploads dir, then classify
     for (i, (file_name, _, bytes)) in fields.uploaded_files.iter().enumerate() {
-        let declared = fields.uploaded_types.get(i).map(|s| s.as_str()).unwrap_or("file");
+        let declared = fields
+            .uploaded_types
+            .get(i)
+            .map(|s| s.as_str())
+            .unwrap_or("file");
         let truncated = crate::attachments::truncate_attachment_name(file_name);
-        if let Some(saved) = crate::attachments::save_attachment(&session_dir, &truncated, declared, bytes) {
+        if let Some(saved) =
+            crate::attachments::save_attachment(&session_dir, &truncated, declared, bytes)
+        {
             let ext = crate::attachments::ext_of_name(&saved.name);
             if crate::attachments::is_image_attachment(&ext, declared) {
                 // Java parity (WebGate.java:734): the path is recorded as soon as the
@@ -2500,7 +2810,9 @@ async fn chat_input(
                 // so the frame still carries it and the frontend can render the
                 // thumbnail on replay (WebGate.java:741-743 says exactly this).
                 image_paths.push(saved.path.clone());
-                if let Some(url) = crate::attachments::read_image_data_url(&session_dir, &saved.path) {
+                if let Some(url) =
+                    crate::attachments::read_image_data_url(&session_dir, &saved.path)
+                {
                     if let Some(block) = crate::attachments::image_block_json(&url) {
                         image_blocks.push(block);
                     }
@@ -2520,7 +2832,11 @@ async fn chat_input(
 
     // 2) Already-persisted references (attachmentPaths): classify by type declaration
     for (i, rel_path) in fields.attachment_paths.iter().enumerate() {
-        let declared = fields.attachment_path_types.get(i).map(|s| s.as_str()).unwrap_or("file");
+        let declared = fields
+            .attachment_path_types
+            .get(i)
+            .map(|s| s.as_str())
+            .unwrap_or("file");
         let ext = crate::attachments::ext_of_name(rel_path);
         if declared == "image" && crate::attachments::is_image_attachment(&ext, "image") {
             image_paths.push(rel_path.clone());
@@ -2655,11 +2971,24 @@ async fn chat_input(
     }
 
     let direct_subagent = direct_subagent.map(|request| {
-        let prefix = file_refs.iter().map(|p| format!("[附件: {}]", p))
-            .collect::<Vec<_>>().join("\n");
+        let prefix = file_refs
+            .iter()
+            .map(|p| format!("[附件: {}]", p))
+            .collect::<Vec<_>>()
+            .join("\n");
         request.with_prefix(&prefix)
     });
-    spawn_run(state, session_id.clone(), effective_input, fields.model, fields.access_mode, false, image_urls, direct_subagent).await;
+    spawn_run(
+        state,
+        session_id.clone(),
+        effective_input,
+        fields.model,
+        fields.access_mode,
+        false,
+        image_urls,
+        direct_subagent,
+    )
+    .await;
 
     let mut data = serde_json::json!({ "sessionId": session_id });
     if let Some(name) = unresolved_agent {
@@ -2691,10 +3020,7 @@ fn user_input_frame(
     file_refs: &[String],
     client_message_id: &str,
 ) -> Frame {
-    let mut frame = Frame::new("user")
-        .session(session_id)
-        .text(text)
-        .seq(seq);
+    let mut frame = Frame::new("user").session(session_id).text(text).seq(seq);
     if !image_paths.is_empty() {
         frame = frame.extra("imagePaths", serde_json::json!(image_paths));
     }
@@ -2793,7 +3119,9 @@ async fn handle_slash_command(
             let frames = commands::rewind_frames(session_id, removed, &mut scratch);
             emit(state, session_id, &seq_counter, frames).await;
             info!(session = %session_id, requested = count, removed, "slash command /rewind");
-            return Json(serde_json::json!({"code": 200, "data": {"sessionId": session_id, "removed": removed}}));
+            return Json(
+                serde_json::json!({"code": 200, "data": {"sessionId": session_id, "removed": removed}}),
+            );
         }
 
         "clear" => {
@@ -2806,7 +3134,9 @@ async fn handle_slash_command(
             );
             emit(state, session_id, &seq_counter, frames).await;
             info!(session = %session_id, removed, "slash command /clear");
-            return Json(serde_json::json!({"code": 200, "data": {"sessionId": session_id, "removed": removed}}));
+            return Json(
+                serde_json::json!({"code": 200, "data": {"sessionId": session_id, "removed": removed}}),
+            );
         }
 
         "compact" => {
@@ -2846,7 +3176,8 @@ async fn handle_slash_command(
             }
             let Some(prompt) = last_user else {
                 let mut scratch = 0;
-                let frames = commands::command_frames(session_id, "没有可重新运行的任务", &mut scratch);
+                let frames =
+                    commands::command_frames(session_id, "没有可重新运行的任务", &mut scratch);
                 emit(state, session_id, &seq_counter, frames).await;
                 return Json(serde_json::json!({"code": 200, "data": {"sessionId": session_id}}));
             };
@@ -2867,7 +3198,8 @@ async fn handle_slash_command(
                 false,
                 Vec::new(),
                 None, // commands are not fresh composer selections
-            ).await;
+            )
+            .await;
             return Json(serde_json::json!({"code": 200, "data": {"sessionId": session_id}}));
         }
 
@@ -2886,13 +3218,16 @@ async fn handle_slash_command(
                 false,
                 Vec::new(),
                 None, // commands are not fresh composer selections
-            ).await;
+            )
+            .await;
             return Json(serde_json::json!({"code": 200, "data": {"sessionId": session_id}}));
         }
 
         // `parse` only returns supported names, so this is unreachable; a 400 is
         // better than a silent no-op if the two lists ever drift.
-        other => Json(serde_json::json!({"code": 400, "description": format!("unsupported command: {}", other)})),
+        other => Json(
+            serde_json::json!({"code": 400, "description": format!("unsupported command: {}", other)}),
+        ),
     }
 }
 
@@ -2918,7 +3253,10 @@ where
 {
     type Rejection = FlexBodyRejection;
 
-    async fn from_request(req: axum::http::Request<axum::body::Body>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(
+        req: axum::http::Request<axum::body::Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
         let content_type = req
             .headers()
             .get("content-type")
@@ -3029,7 +3367,11 @@ async fn handle_question_answer(
     // consuming it, so the correct approval afterwards still finds it; and two
     // concurrent answers must not both resume the run.
     let sp = match consume_suspension(state, session_id, |sp| {
-        if sp.kind == "question" { Ok(()) } else { Err("Pending task is not a question") }
+        if sp.kind == "question" {
+            Ok(())
+        } else {
+            Err("Pending task is not a question")
+        }
     })
     .await
     {
@@ -3041,9 +3383,10 @@ async fn handle_question_answer(
     };
 
     // Parse answers
-    let answers: serde_json::Value = serde_json::from_str::<serde_json::Value>(&fields.question_answer)
-        .map(|v| v["answers"].clone())
-        .unwrap_or(serde_json::json!([]));
+    let answers: serde_json::Value =
+        serde_json::from_str::<serde_json::Value>(&fields.question_answer)
+            .map(|v| v["answers"].clone())
+            .unwrap_or(serde_json::json!([]));
 
     // Emit question_answered frame
     let seq_counter = state.seq_for(session_id).await;
@@ -3063,7 +3406,8 @@ async fn handle_question_answer(
         sp,
         messages,
         answer_text,
-    ).await;
+    )
+    .await;
 
     Json(serde_json::json!({"code": 200}))
 }
@@ -3130,8 +3474,12 @@ async fn handle_hitl_action(
         .as_deref()
         .filter(|s| !s.is_empty())
         .or(Some(fields.action_id.as_str()).filter(|s| !s.is_empty()));
-    let release = Frame::hitl_released_with(session_id, release_id, Some(approved))
-        .seq(state.seq_for(session_id).await.fetch_add(1, Ordering::SeqCst));
+    let release = Frame::hitl_released_with(session_id, release_id, Some(approved)).seq(
+        state
+            .seq_for(session_id)
+            .await
+            .fetch_add(1, Ordering::SeqCst),
+    );
     persist_frame(state, session_id, &release).await;
     broadcast_frame(state, session_id, release).await;
 
@@ -3142,14 +3490,16 @@ async fn handle_hitl_action(
         auto_approve_and_resume(state, session_id, sp).await;
     } else {
         // Denied: inject denial as tool result
-        let messages: Vec<ChatMessage> = serde_json::from_str(&sp.messages_json).unwrap_or_default();
+        let messages: Vec<ChatMessage> =
+            serde_json::from_str(&sp.messages_json).unwrap_or_default();
         spawn_resume(
             state.clone(),
             session_id.to_string(),
             sp,
             messages,
             "The user denied approval for this command. Do not retry it.".to_string(),
-        ).await;
+        )
+        .await;
     }
 
     Json(serde_json::json!({"code": 200}))
@@ -3187,22 +3537,41 @@ async fn auto_approve_and_resume(state: &Arc<AppState>, session_id: &str, sp: Su
             sp.pending_timeout_ms,
             sp.pending_background,
             handle.cancel.clone(),
-        ).await
+        )
+        .await
     };
     let messages: Vec<ChatMessage> = serde_json::from_str(&sp.messages_json).unwrap_or_default();
-    spawn_resume_with_handle(state.clone(), session_id.to_string(), sp, messages, output, handle).await;
+    spawn_resume_with_handle(
+        state.clone(),
+        session_id.to_string(),
+        sp,
+        messages,
+        output,
+        handle,
+    )
+    .await;
 }
 
 /// Build and register the running handle for a resumed run, keyed by the
 /// suspension's `run_id` (a suspension is a pause, not a new task). Shared by
 /// `spawn_resume` (deny / answer paths) and `auto_approve_and_resume` (the
 /// approve path registers it *before* executing the approved command).
-async fn resume_running_handle(state: &Arc<AppState>, session_id: &str, run_id: &str) -> RunningTask {
+async fn resume_running_handle(
+    state: &Arc<AppState>,
+    session_id: &str,
+    run_id: &str,
+) -> RunningTask {
     let handle = RunningTask {
         cancel: CancellationToken::new(),
         run_id: run_id.to_string(),
     };
-    register_running(state, session_id, handle.cancel.clone(), handle.run_id.clone()).await;
+    register_running(
+        state,
+        session_id,
+        handle.cancel.clone(),
+        handle.run_id.clone(),
+    )
+    .await;
     handle
 }
 
@@ -3341,7 +3710,21 @@ async fn spawn_run(
     register_running(&state, &session_id, cancel_clone, run_id_reg).await;
 
     tokio::spawn(async move {
-        run_react_session(state, session_id, input, model_name, access_mode, hitl_approved, cancel, None, Vec::new(), image_urls, run_id, direct_subagent).await;
+        run_react_session(
+            state,
+            session_id,
+            input,
+            model_name,
+            access_mode,
+            hitl_approved,
+            cancel,
+            None,
+            Vec::new(),
+            image_urls,
+            run_id,
+            direct_subagent,
+        )
+        .await;
     });
 }
 
@@ -3610,7 +3993,9 @@ async fn run_react_session(
         state.session_roots.bound_root(&session_id).as_deref(),
         &state.workspace,
     );
-    state.change_ledger.register_run_root(&session_id, &run_workspace);
+    state
+        .change_ledger
+        .register_run_root(&session_id, &run_workspace);
 
     // 会话已选模型的解析：与 `/web/chat/models` 的回显**共用** `resolve_session_model`
     // —— 逐档校验、逐档回落（见该函数）。context 在这里先读：它既是链上的一档，也是
@@ -3644,7 +4029,14 @@ async fn run_react_session(
         let _ = unregister_running(&state, &session_id, RunMatch::Exact(&run_id)).await;
         // 这条早退路径绕过了 `ReActAgent::run`，上面的收尾广播也到不了；但用户
         // 等来的同样是一个「任务出错结束」，各端应照样收到 error 通知。
-        broadcast_task_finished(&state, &session_id, &run_id, &StopReason::Error, "No model configured").await;
+        broadcast_task_finished(
+            &state,
+            &session_id,
+            &run_id,
+            &StopReason::Error,
+            "No model configured",
+        )
+        .await;
         return;
     };
     let model = resolved_cfg.clone();
@@ -3720,7 +4112,11 @@ async fn run_react_session(
     // The focus travels with the flag. Both are consumed together, so a focus can
     // never outlive the compression it was meant to steer (and an unrelated later
     // turn can never inherit it).
-    let compact_focus = if force_compact { session_ctx.compact_focus.clone() } else { None };
+    let compact_focus = if force_compact {
+        session_ctx.compact_focus.clone()
+    } else {
+        None
+    };
     if force_compact {
         session_ctx.force_compact = None;
         session_ctx.compact_focus = None;
@@ -3792,8 +4188,7 @@ async fn run_react_session(
             &run_workspace.to_string_lossy(),
             // 契约 §1.2：规则 5 条件注入，判定源与本次 run 的 definitions 同源。
             crate::react::prompt::ask_user_visible(&settings.permission),
-        )
-            + &skills_summary
+        ) + &skills_summary
             + &memory_preview
             + &agent_roster;
         history.insert(0, ChatMessage::system(system));
@@ -3819,8 +4214,8 @@ async fn run_react_session(
         //
         // So when the tail already matches, **upgrade it in place** to the
         // multimodal form. Appending instead would send the user's text twice.
-        let tail_is_current_input = !input.is_empty()
-            && history.last().map(|m| m.content_text()) == Some(input.clone());
+        let tail_is_current_input =
+            !input.is_empty() && history.last().map(|m| m.content_text()) == Some(input.clone());
         if tail_is_current_input {
             if !image_urls.is_empty() {
                 let last = history.len() - 1;
@@ -3872,36 +4267,42 @@ async fn run_react_session(
     // 契约 §3.3：这个一次性标记同时是「本次 run 是异常中断后的恢复执行」的判定源。
     // 透传给 ReActConfig → ToolContext，让 todo footer 的恢复 [提示] 行只在
     // 校准语境出现（常规 run 的 `[/]` 是模型自己刚标的进行中项，提醒是噪声）。
-    let resume_calibration = session_ctx.interrupted.unwrap_or(false);
-    if resume_calibration {
+    let was_interrupted = session_ctx.interrupted.unwrap_or(false);
+    // `/continue` and a disk-backed question/HITL resume have no fresh user goal.
+    // A new user message in the same session is a new task and must not inherit
+    // the old checklist calibration. Consume the one-shot flag in either case.
+    let resume_calibration = was_interrupted && input.trim().is_empty();
+    if was_interrupted {
         session_ctx.interrupted = None;
         // Clear only the one-shot flag under the lock; a whole-document write of
         // the run-start snapshot would clobber picker changes made meanwhile.
         store.update_context(&session_id, |ctx| ctx.interrupted = None);
-        let todo_file = crate::session::todo_path(
-            Some(&store.session_dir_pub(&session_id)),
-            &state.workspace,
-        );
-        if let Ok(raw) = std::fs::read_to_string(&todo_file) {
-            // A stored JSON envelope would calibrate to nothing (zero task
-            // lines), leaving the resuming run blind to the real stored state.
-            // Heal in memory for the snapshot and persist the repair so every
-            // later reader agrees.
-            let raw = match crate::todo::heal_content(&raw) {
-                Some(healed) => {
-                    let body = if healed.ends_with('\n') {
-                        healed.clone()
-                    } else {
-                        format!("{}\n", healed)
-                    };
-                    let _ = std::fs::write(&todo_file, &body);
-                    healed
+        if resume_calibration {
+            let todo_file = crate::session::todo_path(
+                Some(&store.session_dir_pub(&session_id)),
+                &state.workspace,
+            );
+            if let Ok(raw) = std::fs::read_to_string(&todo_file) {
+                // A stored JSON envelope would calibrate to nothing (zero task
+                // lines), leaving the resuming run blind to the real stored state.
+                // Heal in memory for the snapshot and persist the repair so every
+                // later reader agrees.
+                let raw = match crate::todo::heal_content(&raw) {
+                    Some(healed) => {
+                        let body = if healed.ends_with('\n') {
+                            healed.clone()
+                        } else {
+                            format!("{}\n", healed)
+                        };
+                        let _ = std::fs::write(&todo_file, &body);
+                        healed
+                    }
+                    None => raw,
+                };
+                if let Some(calibration) = crate::todo::build_resume_calibration(&raw) {
+                    history.push(ChatMessage::user(calibration));
+                    info!(session = %session_id, "TODO resume calibration injected");
                 }
-                None => raw,
-            };
-            if let Some(calibration) = crate::todo::build_resume_calibration(&raw) {
-                history.push(ChatMessage::user(calibration));
-                info!(session = %session_id, "TODO resume calibration injected");
             }
         }
     }
@@ -3965,7 +4366,12 @@ async fn run_react_session(
             // the whole reason it is not awaited), so a store captured at spawn time
             // would keep writing to the global area after the session moved under
             // its project root.
-            let frame = relay_frame(&counter_fwd, &store_for(&state_fwd, &sid_fwd), &sid_fwd, frame);
+            let frame = relay_frame(
+                &counter_fwd,
+                &store_for(&state_fwd, &sid_fwd),
+                &sid_fwd,
+                frame,
+            );
             broadcast_frame(&state_fwd, &sid_fwd, frame).await;
         }
     });
@@ -3976,15 +4382,17 @@ async fn run_react_session(
     // at spawn so every context_size frame can carry the session-cumulative
     // `args.total*` rows. The user frame of this very turn is already persisted
     // (chat_input appends before spawning), so it is counted.
-    let usage_seed = crate::session_usage::sum_usage(
-        &session_dir.join(format!("{}.stream.ndjson", crate::session::sanitize_id(&session_id))),
-    );
+    let usage_seed = crate::session_usage::sum_usage(&session_dir.join(format!(
+        "{}.stream.ndjson",
+        crate::session::sanitize_id(&session_id)
+    )));
     let config = ReActConfig {
         session_id: session_id.clone(),
         workspace: run_workspace.clone(),
         // Session-scoped storage so per-session artefacts (TODO.md) land where
         // `/web/chat/todos` reads them. The store is already ownership-routed,
         // so this resolves to the project root for bound sessions.
+        root_session_dir: Some(session_dir.clone()),
         session_dir: Some(session_dir),
         model: model.clone(),
         settings: settings.clone(),
@@ -4009,8 +4417,12 @@ async fn run_react_session(
         gate: Some(std::sync::Arc::new(
             crate::tools::ToolGate::from_permission(&settings.permission)
                 .with_mcp_servers(Some(
-                    session_ctx.mcp_servers.clone().unwrap_or_default()
-                        .into_iter().collect::<std::collections::HashSet<String>>(),
+                    session_ctx
+                        .mcp_servers
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect::<std::collections::HashSet<String>>(),
                 ))
                 // 电脑控制开关（输入框下方）。与连接器同一处快照：definitions 与
                 // execute 共用**一个** gate 实例，开关显示与真正执行不可能不一致。
@@ -4052,9 +4464,9 @@ async fn run_react_session(
     // turn. Sending through a clone keeps FIFO ordering with the run's own frames
     // at zero blocking cost.
     let post_run_tx = frame_tx.clone();
-    let result = agent.run_with_direct_subagent(
-        &config, history, frame_tx, cancel, direct_subagent,
-    ).await;
+    let result = agent
+        .run_with_direct_subagent(&config, history, frame_tx, cancel, direct_subagent)
+        .await;
 
     // 电脑控制的收尾：这一轮如果开过电脑控制，无论怎么结束（完成 / 取消 / 出错 /
     // 挂起），都必须放开所有按住的键与鼠标键。
@@ -4122,7 +4534,11 @@ async fn run_react_session(
             // the suspension survives a kernel restart (see the persistence block
             // above `chat_sessions_delete`).
             persist_suspension(&state, &session_id, &sp);
-            state.suspensions.lock().await.insert(session_id.clone(), sp);
+            state
+                .suspensions
+                .lock()
+                .await
+                .insert(session_id.clone(), sp);
         }
         _ => {}
     }
@@ -4246,7 +4662,14 @@ async fn run_react_session(
     let _ = unregister_running(&state, &session_id, RunMatch::Exact(&run_id)).await;
     // 任务收尾通知：放在 unregister_running 之后，与 running 翻转帧的到达顺序一致
     // （先「不再执行中」再「已完成」），客户端据此决定是否弹系统通知。
-    broadcast_task_finished(&state, &session_id, &run_id, &result.stop_reason, &result.final_answer).await;
+    broadcast_task_finished(
+        &state,
+        &session_id,
+        &run_id,
+        &result.stop_reason,
+        &result.final_answer,
+    )
+    .await;
     info!(session = %session_id, turns = result.turns_used, stop = ?result.stop_reason, "run completed");
 }
 
@@ -4319,9 +4742,9 @@ pub(crate) fn assistant_row_is_engine_generated(result: &crate::react::ReActResu
 /// does not have that shape (callers then fall back to the global stores).
 fn project_root_of(session_dir: &std::path::Path) -> Option<std::path::PathBuf> {
     session_dir
-        .parent()          // sessions
-        .and_then(|p| p.parent())  // .gwork
-        .and_then(|p| p.parent())  // <root>
+        .parent() // sessions
+        .and_then(|p| p.parent()) // .gwork
+        .and_then(|p| p.parent()) // <root>
         .map(|p| p.to_path_buf())
 }
 
@@ -4464,7 +4887,7 @@ pub(crate) fn stamp_seq(counter: &AtomicI64, frame: Frame) -> Frame {
 /// for broadcasting.
 ///
 /// Extracted from the two forwarder loops (`run_react_session` and
-/// `loop_runner::execute_loop_task`) so the ordering that matters is *testable
+/// `scheduled_runner::execute_scheduled_task`) so the ordering that matters is *testable
 /// against the real code*. Stamping must happen **before** persisting: doing it
 /// the other way round broadcasts a correctly numbered frame while the stream file
 /// keeps the producer's — a missing seq for tool-direct frames, or a sub-agent's
@@ -4492,10 +4915,7 @@ pub(crate) fn relay_frame(
 /// land inside that window and then be overwritten by the stale value — rewinding
 /// the session sequence and making the frontend's live gate drop real frames.
 pub(crate) fn stamp_all(counter: &AtomicI64, frames: Vec<Frame>) -> Vec<Frame> {
-    frames
-        .into_iter()
-        .map(|f| stamp_seq(counter, f))
-        .collect()
+    frames.into_iter().map(|f| stamp_seq(counter, f)).collect()
 }
 
 /// Move a session's seq counter forward to `target`, never backwards.
@@ -4561,7 +4981,8 @@ async fn record_issued_seq(state: &Arc<AppState>, session_id: &str, seq: i64, fr
         let now = Instant::now();
         let due = immediate
             || st.frames_since >= ISSUED_FLUSH_FRAMES
-            || st.last_flush
+            || st
+                .last_flush
                 .map(|t| now.duration_since(t).as_millis() >= ISSUED_FLUSH_MS)
                 .unwrap_or(true);
         if due {
@@ -4602,10 +5023,7 @@ pub(crate) enum SessionListReason {
 
 /// 纯函数：构造列表变更提示帧（供单测锁线形态；`broadcast_session_list_changed` 调它）。
 /// 不带 `eventSeq`（不占会话 seq、不持久化）；`session_id` 为空时整个字段省略。
-pub(crate) fn session_list_changed_frame(
-    reason: SessionListReason,
-    session_id: &str,
-) -> Frame {
+pub(crate) fn session_list_changed_frame(reason: SessionListReason, session_id: &str) -> Frame {
     let reason_str = match reason {
         SessionListReason::Created => "created",
         SessionListReason::Renamed => "renamed",
@@ -4861,7 +5279,10 @@ where
 {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request(req: axum::http::Request<axum::body::Body>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(
+        req: axum::http::Request<axum::body::Body>,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
         // Query string first. Parse it as a whole: the previous code stripped the
         // `sessionId=` prefix and then fed the *bare value* to
         // `form_urlencoded::parse`, which treats a string with no `=` as a key
@@ -5036,7 +5457,9 @@ async fn chat_pending_question(
         return null_data();
     }
 
-    let Some(data) = pending_question_data(&sp) else { return null_data() };
+    let Some(data) = pending_question_data(&sp) else {
+        return null_data();
+    };
     Json(serde_json::json!({"code": 200, "data": data}))
 }
 
@@ -5349,12 +5772,12 @@ fn default_days() -> u32 {
     30
 }
 
-/// GET /web/chat/loop-run — restore the "task run parameters" banner for a
+/// GET /web/chat/scheduled-run — restore the "task run parameters" banner for a
 /// loop execution session. The Java kernel reads the evidence from the live
-/// session context / snapshot; this kernel does not record loop-run evidence
+/// session context / snapshot; this kernel does not record scheduled-run evidence
 /// yet, so it answers the contract's "no evidence" shape (`data: null`) and
 /// the frontend clears the banner instead of hitting a 404 on every open.
-async fn chat_loop_run(
+async fn chat_scheduled_run(
     State(_state): State<Arc<AppState>>,
     Query(q): Query<SessionIdQuery>,
 ) -> Json<serde_json::Value> {
@@ -5445,7 +5868,11 @@ fn resolve_memory_scope(
     if !path.is_absolute() || !path.is_dir() {
         return Err("Invalid Session Cwd");
     }
-    Ok((crate::memory::MemoryStore::workspace(path), "workspace", false))
+    Ok((
+        crate::memory::MemoryStore::workspace(path),
+        "workspace",
+        false,
+    ))
 }
 
 /// Java's `memoryList` item limit; `total` still reports the full count so the UI
@@ -5476,24 +5903,31 @@ async fn chat_memory_list(
 ) -> Json<serde_json::Value> {
     // Java accepts only these two; anything else is a caller bug, not an empty list.
     if q.scope != "workspace" && q.scope != "global" {
-        return Json(serde_json::json!({"code": 400, "description": "scope must be workspace or global"}));
+        return Json(
+            serde_json::json!({"code": 400, "description": "scope must be workspace or global"}),
+        );
     }
     let cwd = headers
         .get("x-session-cwd")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let isolation = state.settings.read().await.general.memory_isolation;
-    let (store, effective, aliased) = match resolve_memory_scope(isolation, &q.scope, cwd.as_deref()) {
-        Ok(v) => v,
-        Err(e) => return Json(serde_json::json!({"code": 400, "description": e})),
-    };
+    let (store, effective, aliased) =
+        match resolve_memory_scope(isolation, &q.scope, cwd.as_deref()) {
+            Ok(v) => v,
+            Err(e) => return Json(serde_json::json!({"code": 400, "description": e})),
+        };
 
     // Directory scan + front-matter parse of up to hundreds of files: keep it off
     // the async worker (same reasoning as `chat_usage_stats`).
     let report = tokio::task::spawn_blocking(move || {
         let entries = store.load_all();
         let total = entries.len();
-        let items: Vec<serde_json::Value> = entries.iter().take(MEMORY_LIST_LIMIT).map(memory_item).collect();
+        let items: Vec<serde_json::Value> = entries
+            .iter()
+            .take(MEMORY_LIST_LIMIT)
+            .map(memory_item)
+            .collect();
         (total, items)
     })
     .await
@@ -5536,13 +5970,23 @@ async fn chat_memory_delete(
     if form.key.trim().is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "key is required"}));
     }
-    let scope = if form.scope.is_empty() { "workspace" } else { form.scope.as_str() };
+    let scope = if form.scope.is_empty() {
+        "workspace"
+    } else {
+        form.scope.as_str()
+    };
     if scope != "workspace" && scope != "global" {
-        return Json(serde_json::json!({"code": 400, "description": "scope must be workspace or global"}));
+        return Json(
+            serde_json::json!({"code": 400, "description": "scope must be workspace or global"}),
+        );
     }
-    let cwd = headers.get("x-session-cwd").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let cwd = headers
+        .get("x-session-cwd")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let isolation = state.settings.read().await.general.memory_isolation;
-    let (store, _effective, aliased) = match resolve_memory_scope(isolation, scope, cwd.as_deref()) {
+    let (store, _effective, aliased) = match resolve_memory_scope(isolation, scope, cwd.as_deref())
+    {
         Ok(v) => v,
         Err(e) => return Json(serde_json::json!({"code": 400, "description": e})),
     };
@@ -5566,13 +6010,23 @@ async fn chat_memory_clear(
     headers: axum::http::HeaderMap,
     FlexBody(form): FlexBody<MemoryScopeBody>,
 ) -> Json<serde_json::Value> {
-    let scope = if form.scope.is_empty() { "workspace" } else { form.scope.as_str() };
+    let scope = if form.scope.is_empty() {
+        "workspace"
+    } else {
+        form.scope.as_str()
+    };
     if scope != "workspace" && scope != "global" {
-        return Json(serde_json::json!({"code": 400, "description": "scope must be workspace or global"}));
+        return Json(
+            serde_json::json!({"code": 400, "description": "scope must be workspace or global"}),
+        );
     }
-    let cwd = headers.get("x-session-cwd").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let cwd = headers
+        .get("x-session-cwd")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let isolation = state.settings.read().await.general.memory_isolation;
-    let (store, _effective, aliased) = match resolve_memory_scope(isolation, scope, cwd.as_deref()) {
+    let (store, _effective, aliased) = match resolve_memory_scope(isolation, scope, cwd.as_deref())
+    {
         Ok(v) => v,
         Err(e) => return Json(serde_json::json!({"code": 400, "description": e})),
     };
@@ -5746,8 +6200,12 @@ where
 /// the test would persist a value the settings page then echoes back as if the
 /// kernel honoured it.
 fn apply_general_save_body(settings: &mut Settings, body: GeneralSaveBody) {
-    if let Some(v) = body.history_window_size { settings.general.history_window_size = v; }
-    if let Some(v) = body.api_retries { settings.general.api_retries = v; }
+    if let Some(v) = body.history_window_size {
+        settings.general.history_window_size = v;
+    }
+    if let Some(v) = body.api_retries {
+        settings.general.api_retries = v;
+    }
     // Same bound as `mcp_retries`. Note this clamp alone does NOT stop an
     // absurd value: it only covers the wire path, while a hand-edited or
     // Java-written settings.json is loaded straight into `GeneralSettings` and
@@ -5755,16 +6213,28 @@ fn apply_general_save_body(settings: &mut Settings, body: GeneralSaveBody) {
     // loop is in `LlmClient::with_retries` (single choke point, same ceiling);
     // clamping here as well keeps the value the settings page echoes back equal
     // to the one in effect.
-    if let Some(v) = body.model_retries { settings.general.model_retries = v.clamp(1, 10); }
+    if let Some(v) = body.model_retries {
+        settings.general.model_retries = v.clamp(1, 10);
+    }
     // Clamp the two web-tool knobs at the write boundary as well as in
     // `RetryPolicy::from_settings`: a model-written `mcpRetries: 999999`
     // would otherwise be persisted and echoed back by the settings page.
     // 10 attempts is already generous for a keyless, rate-limited endpoint.
-    if let Some(v) = body.mcp_retries { settings.general.mcp_retries = v.clamp(1, 10); }
-    if let Some(v) = body.web_proxy { settings.general.web_proxy = v.trim().to_string(); }
-    if let Some(v) = body.web_retry_budget_secs { settings.general.web_retry_budget_secs = v.min(600); }
-    if let Some(v) = body.max_turns { settings.general.max_turns = v; }
-    if let Some(v) = body.auto_rethink { settings.general.auto_rethink = v; }
+    if let Some(v) = body.mcp_retries {
+        settings.general.mcp_retries = v.clamp(1, 10);
+    }
+    if let Some(v) = body.web_proxy {
+        settings.general.web_proxy = v.trim().to_string();
+    }
+    if let Some(v) = body.web_retry_budget_secs {
+        settings.general.web_retry_budget_secs = v.min(600);
+    }
+    if let Some(v) = body.max_turns {
+        settings.general.max_turns = v;
+    }
+    if let Some(v) = body.auto_rethink {
+        settings.general.auto_rethink = v;
+    }
     // The context window is a fixed set of options (Java
     // `ContextLengthPolicy.isAllowed`); an arbitrary value would make the
     // compression budget disagree with what the model actually accepts.
@@ -5775,14 +6245,30 @@ fn apply_general_save_body(settings: &mut Settings, body: GeneralSaveBody) {
     }
     // Clamped exactly like Java's setters, so a bad value from the wire
     // cannot disable compression (ratio 0) or make it a no-op (target 100).
-    if let Some(v) = body.compression_ratio { settings.general.compression_ratio = v.clamp(1, 100); }
-    if let Some(v) = body.compression_target_ratio { settings.general.compression_target_ratio = v.clamp(10, 95); }
-    if let Some(v) = body.compression_reserved_output_tokens { settings.general.compression_reserved_output_tokens = v.max(1_000); }
-    if let Some(v) = body.compression_max_messages { settings.general.compression_max_messages = v.max(1); }
-    if let Some(v) = body.memory_enabled { settings.general.memory_enabled = v; }
-    if let Some(v) = body.memory_isolation { settings.general.memory_isolation = v; }
-    if let Some(v) = body.locale { settings.general.locale = v; }
-    if let Some(v) = body.dark_mode { settings.general.dark_mode = v; }
+    if let Some(v) = body.compression_ratio {
+        settings.general.compression_ratio = v.clamp(1, 100);
+    }
+    if let Some(v) = body.compression_target_ratio {
+        settings.general.compression_target_ratio = v.clamp(10, 95);
+    }
+    if let Some(v) = body.compression_reserved_output_tokens {
+        settings.general.compression_reserved_output_tokens = v.max(1_000);
+    }
+    if let Some(v) = body.compression_max_messages {
+        settings.general.compression_max_messages = v.max(1);
+    }
+    if let Some(v) = body.memory_enabled {
+        settings.general.memory_enabled = v;
+    }
+    if let Some(v) = body.memory_isolation {
+        settings.general.memory_isolation = v;
+    }
+    if let Some(v) = body.locale {
+        settings.general.locale = v;
+    }
+    if let Some(v) = body.dark_mode {
+        settings.general.dark_mode = v;
+    }
     // Normalized rather than clamped, matching Java
     // `SkillListingPolicy.normalizeFraction`: a 0 or a 99 here is a config
     // mistake, and clamping would silently accept a budget the user never
@@ -5827,9 +6313,15 @@ async fn settings_general_save(
 ) -> Json<serde_json::Value> {
     let (previous_memory, attempted_memory) = {
         let mut settings = state.settings.write().await;
-        let previous = (settings.general.memory_enabled, settings.general.memory_isolation);
+        let previous = (
+            settings.general.memory_enabled,
+            settings.general.memory_isolation,
+        );
         apply_general_save_body(&mut settings, body);
-        let attempted = (settings.general.memory_enabled, settings.general.memory_isolation);
+        let attempted = (
+            settings.general.memory_enabled,
+            settings.general.memory_isolation,
+        );
         (previous, attempted)
     };
     // Persist outside the write lock: persist_settings takes a read lock itself.
@@ -5965,35 +6457,35 @@ fn model_sections_persistable(loaded: bool, mirrored: bool) -> bool {
     loaded && !mirrored
 }
 
-    async fn persist_settings(state: &Arc<AppState>) -> bool {
-        let home = Settings::gwork_home();
-        let path = home.join("settings.json");
-        let settings = state.settings.read().await;
+async fn persist_settings(state: &Arc<AppState>) -> bool {
+    let home = Settings::gwork_home();
+    let path = home.join("settings.json");
+    let settings = state.settings.read().await;
 
-        // Same three-state read as every writer in `server/settings_api`
-        // (`read_settings_for_update`). The old inline read here collapsed
-        // "bytes on disk that did not parse" into an empty object, so a file
-        // corrupted *at runtime* (external tool writing a BOM, truncation, disk
-        // error) was erased on the next save — the startup `settings_loaded`
-        // snapshot this function used to rely on cannot see runtime damage,
-        // which is exactly the window this guard closes.
-        //
-        // `Usable` hands back the parsed object (BOM already stripped);
-        // `Unreadable` refuses the write: nothing this save owns is worth more
-        // than whatever is still recoverable from the damaged file.
-        let mut v = match crate::server::settings_api::read_settings_for_update(&path) {
-            crate::server::settings_api::SettingsRead::Usable(obj) => {
-                serde_json::Value::Object(obj)
-            }
-            crate::server::settings_api::SettingsRead::Unreadable => {
-                tracing::error!(
-                    path = %path.display(),
-                    "settings.json did not parse; refusing the save (writing would erase whatever is still recoverable)"
-                );
-                return false;
-            }
-        };
-        let Some(obj) = v.as_object_mut() else { return false };
+    // Same three-state read as every writer in `server/settings_api`
+    // (`read_settings_for_update`). The old inline read here collapsed
+    // "bytes on disk that did not parse" into an empty object, so a file
+    // corrupted *at runtime* (external tool writing a BOM, truncation, disk
+    // error) was erased on the next save — the startup `settings_loaded`
+    // snapshot this function used to rely on cannot see runtime damage,
+    // which is exactly the window this guard closes.
+    //
+    // `Usable` hands back the parsed object (BOM already stripped);
+    // `Unreadable` refuses the write: nothing this save owns is worth more
+    // than whatever is still recoverable from the damaged file.
+    let mut v = match crate::server::settings_api::read_settings_for_update(&path) {
+        crate::server::settings_api::SettingsRead::Usable(obj) => serde_json::Value::Object(obj),
+        crate::server::settings_api::SettingsRead::Unreadable => {
+            tracing::error!(
+                path = %path.display(),
+                "settings.json did not parse; refusing the save (writing would erase whatever is still recoverable)"
+            );
+            return false;
+        }
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
 
     // Field-level merge for `general` / `permission` rather than whole-object
     // replacement: the Java kernel models more keys here than this one does
@@ -6012,11 +6504,15 @@ fn model_sections_persistable(loaded: bool, mirrored: bool) -> bool {
         );
     }
     merge_section(obj, "general", general_patch(&settings, loaded));
-    merge_section(obj, "permission", serde_json::json!({
-        "tools": settings.permission.tools,
-        "disallowedTools": settings.permission.disallowed_tools,
-        "bashExemptDirs": settings.permission.bash_exempt_dirs,
-    }));
+    merge_section(
+        obj,
+        "permission",
+        serde_json::json!({
+            "tools": settings.permission.tools,
+            "disallowedTools": settings.permission.disallowed_tools,
+            "bashExemptDirs": settings.permission.bash_exempt_dirs,
+        }),
+    );
 
     // ── Destructive-write guard ────────────────────────────────────────────
     // If settings.json failed to parse at startup, the in-memory `models` /
@@ -6056,7 +6552,10 @@ fn model_sections_persistable(loaded: bool, mirrored: bool) -> bool {
         return true;
     }
 
-    obj.insert("defaultModel".into(), serde_json::json!(settings.default_model));
+    obj.insert(
+        "defaultModel".into(),
+        serde_json::json!(settings.default_model),
+    );
 
     // Per-model **merge**, not replacement. The previous code rebuilt every
     // model object from a fixed field list, which silently dropped:
@@ -6108,7 +6607,10 @@ fn model_sections_persistable(loaded: bool, mirrored: bool) -> bool {
         if m.official {
             entry.insert("official".into(), serde_json::json!(true));
             entry.insert("apiKey".into(), serde_json::json!(""));
-            entry.insert("apiUrl".into(), serde_json::json!(crate::official::base_url()));
+            entry.insert(
+                "apiUrl".into(),
+                serde_json::json!(crate::official::base_url()),
+            );
         }
 
         models_map.insert(k.clone(), serde_json::Value::Object(entry));
@@ -6160,14 +6662,20 @@ pub(crate) async fn reload_settings_from_disk(state: &Arc<AppState>) {
 }
 
 /// Overwrite only the keys present in `patch`, leaving sibling keys untouched.
-fn merge_section(obj: &mut serde_json::Map<String, serde_json::Value>, key: &str, patch: serde_json::Value) {
+fn merge_section(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    patch: serde_json::Value,
+) {
     let entry = obj
         .entry(key.to_string())
         .or_insert_with(|| serde_json::json!({}));
     if !entry.is_object() {
         *entry = serde_json::json!({});
     }
-    let Some(target) = entry.as_object_mut() else { return };
+    let Some(target) = entry.as_object_mut() else {
+        return;
+    };
     let Some(src) = patch.as_object() else { return };
     for (k, val) in src {
         target.insert(k.clone(), val.clone());
@@ -6373,7 +6881,11 @@ async fn settings_llm_model_add(
     if form.model.is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "model is required"}));
     }
-    let name = if form.name.is_empty() { form.model.clone() } else { form.name.clone() };
+    let name = if form.name.is_empty() {
+        form.model.clone()
+    } else {
+        form.name.clone()
+    };
     let mut settings = state.settings.write().await;
     let mc = crate::config::ModelConfig {
         name: name.clone(),
@@ -6382,18 +6894,28 @@ async fn settings_llm_model_add(
         scope: "user".into(),
         api_url: form.api_url,
         api_key: form.api_key,
-        standard: if form.standard.is_empty() { "openai".into() } else { form.standard },
+        standard: if form.standard.is_empty() {
+            "openai".into()
+        } else {
+            form.standard
+        },
         provider: form.provider,
         model: form.model,
         description: String::new(),
         headers: std::collections::HashMap::new(),
-        timeout: if form.timeout.is_empty() { "120".into() } else { form.timeout },
+        timeout: if form.timeout.is_empty() {
+            "120".into()
+        } else {
+            form.timeout
+        },
         official: false,
     };
     settings.models.insert(name.clone(), mc);
     drop(settings);
     if !save_settings_full(&state).await {
-        return Json(serde_json::json!({"code": 500, "msg": "settings.json 写入失败，模型未落盘。", "message": "settings.json 写入失败，模型未落盘。"}));
+        return Json(
+            serde_json::json!({"code": 500, "msg": "settings.json 写入失败，模型未落盘。", "message": "settings.json 写入失败，模型未落盘。"}),
+        );
     }
     Json(serde_json::json!({"code": 200, "data": {"name": name}}))
 }
@@ -6439,7 +6961,9 @@ async fn settings_llm_model_remove(
         }
         drop(settings);
         if !save_settings_full(&state).await {
-            return Json(serde_json::json!({"code": 500, "msg": "settings.json 写入失败，本次修改未落盘。", "message": "settings.json 写入失败，本次修改未落盘。"}));
+            return Json(
+                serde_json::json!({"code": 500, "msg": "settings.json 写入失败，本次修改未落盘。", "message": "settings.json 写入失败，本次修改未落盘。"}),
+            );
         }
         Json(serde_json::json!({"code": 200}))
     } else {
@@ -6471,7 +6995,9 @@ async fn settings_llm_model_update(
 ) -> Json<serde_json::Value> {
     let mut settings = state.settings.write().await;
     if let Some(m) = settings.models.get_mut(&form.name) {
-        if let Some(v) = form.api_url { m.api_url = v; }
+        if let Some(v) = form.api_url {
+            m.api_url = v;
+        }
         // Guard the masked value. `llm/models/get` returns `sk-a****wxyz`, and a
         // client that prefills its form from that response would submit the mask
         // back — silently replacing the real secret with a string that can never
@@ -6483,13 +7009,23 @@ async fn settings_llm_model_update(
                 m.api_key = v;
             }
         }
-        if let Some(v) = form.standard { m.standard = v; }
-        if let Some(v) = form.provider { m.provider = v; }
-        if let Some(v) = form.model { m.model = v; }
-        if let Some(v) = form.timeout { m.timeout = v; }
+        if let Some(v) = form.standard {
+            m.standard = v;
+        }
+        if let Some(v) = form.provider {
+            m.provider = v;
+        }
+        if let Some(v) = form.model {
+            m.model = v;
+        }
+        if let Some(v) = form.timeout {
+            m.timeout = v;
+        }
         drop(settings);
         if !save_settings_full(&state).await {
-            return Json(serde_json::json!({"code": 500, "msg": "settings.json 写入失败，本次修改未落盘。", "message": "settings.json 写入失败，本次修改未落盘。"}));
+            return Json(
+                serde_json::json!({"code": 500, "msg": "settings.json 写入失败，本次修改未落盘。", "message": "settings.json 写入失败，本次修改未落盘。"}),
+            );
         }
         Json(serde_json::json!({"code": 200}))
     } else {
@@ -6532,7 +7068,9 @@ async fn settings_llm_model_toggle(
         m.enabled = form.enabled.unwrap_or(!m.enabled);
         drop(settings);
         if !save_settings_full(&state).await {
-            return Json(serde_json::json!({"code": 500, "msg": "settings.json 写入失败，本次修改未落盘。", "message": "settings.json 写入失败，本次修改未落盘。"}));
+            return Json(
+                serde_json::json!({"code": 500, "msg": "settings.json 写入失败，本次修改未落盘。", "message": "settings.json 写入失败，本次修改未落盘。"}),
+            );
         }
         Json(serde_json::json!({"code": 200}))
     } else {
@@ -6674,7 +7212,12 @@ async fn handle_ws_terminal(socket: WebSocket, session_id: String, state: Arc<Ap
     {
         let already = state.terminal_registry.has_session(&term_id).await;
         if !already {
-            if state.terminal_registry.spawn(&term_id, &state.workspace).await.is_err() {
+            if state
+                .terminal_registry
+                .spawn(&term_id, &state.workspace)
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -6705,7 +7248,10 @@ async fn handle_ws_terminal(socket: WebSocket, session_id: String, state: Arc<Ap
             Ok(Message::Text(text)) => {
                 // Input protocol: {"type":"input","data":"..."} or raw line
                 let line = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    v.get("data").and_then(|d| d.as_str()).unwrap_or("").to_string()
+                    v.get("data")
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("")
+                        .to_string()
                 } else {
                     text
                 };
@@ -6728,6 +7274,39 @@ async fn handle_ws_terminal(socket: WebSocket, session_id: String, state: Arc<Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_delete_removes_change_ledger_only_after_store_success() {
+        let src = include_str!("mod.rs");
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
+        let start = prod
+            .find("async fn chat_sessions_delete(")
+            .expect("delete handler missing");
+        let end = prod[start..]
+            .find("\n}\n")
+            // Windows `core.autocrlf=true` checks the file out as CRLF, so the
+            // LF-only needle above misses the handler's closing brace there.
+            .or_else(|| prod[start..].find("\r\n}\r\n"))
+            .expect("delete handler end missing");
+        let body = &prod[start..start + end];
+        let success = body
+            .find("Ok(true) => {")
+            .expect("successful delete branch missing");
+        let ledger = body
+            .find("state.change_ledger.remove_session(&session_id)")
+            .expect("successful deletion must remove its change ledger");
+        assert!(
+            ledger > success,
+            "ledger removal must be gated on actual session deletion"
+        );
+        assert!(
+            !body[..success].contains("change_ledger.remove_session"),
+            "missing or failed deletion must retain the ledger"
+        );
+    }
 
     // ─── 会话已选模型的解析链（2026-12-21「选了三方 minimax、官方却有调用记录」）───
 
@@ -6756,8 +7335,9 @@ mod tests {
             &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
             "GWork 官方-minimax-m4",
         );
-        let (name, cfg, tier) = resolve_session_model(&s, None, Some("Aionly-minimax-m4"), "", None)
-            .expect("must resolve");
+        let (name, cfg, tier) =
+            resolve_session_model(&s, None, Some("Aionly-minimax-m4"), "", None)
+                .expect("must resolve");
         assert_eq!(name, "Aionly-minimax-m4");
         assert_eq!(cfg.name, "Aionly-minimax-m4");
         assert_eq!(tier, ModelTier::Context);
@@ -6772,9 +7352,14 @@ mod tests {
             &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
             "GWork 官方-minimax-m4",
         );
-        let (name, _, tier) =
-            resolve_session_model(&s, Some("已删除的模型"), Some("Aionly-minimax-m4"), "", None)
-                .expect("must resolve");
+        let (name, _, tier) = resolve_session_model(
+            &s,
+            Some("已删除的模型"),
+            Some("Aionly-minimax-m4"),
+            "",
+            None,
+        )
+        .expect("must resolve");
         assert_eq!(name, "Aionly-minimax-m4");
         assert_eq!(tier, ModelTier::Context);
     }
@@ -6874,14 +7459,8 @@ mod tests {
             &["Aionly-minimax-m4", "GWork 官方-minimax-m4"],
             "GWork 官方-minimax-m4",
         );
-        let (name, _, tier) = resolve_session_model(
-            &s,
-            None,
-            None,
-            "",
-            Some("Aionly-minimax-m4"),
-        )
-        .expect("must resolve");
+        let (name, _, tier) = resolve_session_model(&s, None, None, "", Some("Aionly-minimax-m4"))
+            .expect("must resolve");
         assert_eq!(name, "Aionly-minimax-m4");
         assert_eq!(tier, ModelTier::Suspended);
     }
@@ -6963,8 +7542,7 @@ mod tests {
         let _global = crate::memory::MemoryStore::scoped_test_global(scratch.global_dir());
         let global_expired = scratch.global_dir().join("shared__expired.md");
         let workspace_root = scratch.workspace_root();
-        let workspace_expired = workspace_root
-            .join(".gwork/memory/shared__expired.md");
+        let workspace_expired = workspace_root.join(".gwork/memory/shared__expired.md");
         let expired = r#"---
 name: "shared__expired"
 title: "expired"
@@ -7029,7 +7607,10 @@ workspace body
         let preview = build_memory_preview(&settings, Some(&workspace_root));
         assert!(preview.contains("global-only"));
         assert!(!preview.contains("workspace-only"));
-        assert!(workspace_expired.exists(), "workspace store must not be read when isolation is off");
+        assert!(
+            workspace_expired.exists(),
+            "workspace store must not be read when isolation is off"
+        );
         // Isolation-on with no workspace root has no workspace store to read and
         // therefore falls back to the sole available global scope.
         settings.general.memory_isolation = true;
@@ -7153,13 +7734,24 @@ SECRET_MEMORY_BODY must never be injected
         let metadata = preview_metadata(&preview);
         assert_eq!(metadata.len(), 1);
         let item = &metadata[0];
-        assert_eq!(item.as_object().unwrap().len(), 4, "only key/title/kind/importance are injected");
+        assert_eq!(
+            item.as_object().unwrap().len(),
+            4,
+            "only key/title/kind/importance are injected"
+        );
         assert!(item["key"].as_str().unwrap().chars().count() <= 128);
         assert!(item["title"].as_str().unwrap().chars().count() <= 160);
-        assert!(item["title"].as_str().unwrap().starts_with("first\nsecond\"quoted\""));
+        assert!(item["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("first\nsecond\"quoted\""));
         assert_eq!(item["kind"], "experience");
         assert_eq!(item["importance"], 7);
-        assert_eq!(preview.matches("- {").count(), 1, "embedded title newlines must remain JSON-escaped on one line");
+        assert_eq!(
+            preview.matches("- {").count(),
+            1,
+            "embedded title newlines must remain JSON-escaped on one line"
+        );
     }
 
     #[test]
@@ -7194,14 +7786,21 @@ legacy body
         let item = memory_item(&entry);
         assert_eq!(item["kind"], "experience");
         assert_eq!(item["ttl"], crate::memory::LEGACY_PERMANENT_TTL);
-        assert!(item["ttl"].as_i64().unwrap() > 0, "legacy permanent TTL is exposed as a finite value");
+        assert!(
+            item["ttl"].as_i64().unwrap() > 0,
+            "legacy permanent TTL is exposed as a finite value"
+        );
         assert_eq!(item["ttlKnown"], true);
     }
 
     #[test]
     fn memory_management_endpoints_remain_available_when_memory_is_disabled() {
         let source = include_str!("mod.rs");
-        for handler in ["chat_memory_list", "chat_memory_delete", "chat_memory_clear"] {
+        for handler in [
+            "chat_memory_list",
+            "chat_memory_delete",
+            "chat_memory_clear",
+        ] {
             let body = strip_comments(&fn_body(source, handler));
             assert!(
                 !body.contains("memory_enabled"),
@@ -7212,13 +7811,23 @@ legacy body
 
     #[test]
     fn memory_kind_names_and_ttls_are_public_and_stable() {
-        assert_eq!(crate::memory::MemoryKind::UserPreference.as_str(), "user_preference");
-        assert_eq!(crate::memory::MemoryKind::ProjectRule.as_str(), "project_rule");
+        assert_eq!(
+            crate::memory::MemoryKind::UserPreference.as_str(),
+            "user_preference"
+        );
+        assert_eq!(
+            crate::memory::MemoryKind::ProjectRule.as_str(),
+            "project_rule"
+        );
         assert_eq!(crate::memory::MemoryKind::Experience.as_str(), "experience");
-        assert!(crate::memory::MemoryKind::UserPreference.ttl_seconds()
-            > crate::memory::MemoryKind::ProjectRule.ttl_seconds());
-        assert!(crate::memory::MemoryKind::ProjectRule.ttl_seconds()
-            > crate::memory::MemoryKind::Experience.ttl_seconds());
+        assert!(
+            crate::memory::MemoryKind::UserPreference.ttl_seconds()
+                > crate::memory::MemoryKind::ProjectRule.ttl_seconds()
+        );
+        assert!(
+            crate::memory::MemoryKind::ProjectRule.ttl_seconds()
+                > crate::memory::MemoryKind::Experience.ttl_seconds()
+        );
     }
 
     // ── inline base64 attachments (mobile-link v1.1) ─────────────────────────
@@ -7244,8 +7853,14 @@ legacy body
         let with_trace = turn_boundary_note(Some(
             "【上一轮实际执行的工具记录】…\n- bash（成功）：ls [exit code: 0]",
         ));
-        assert!(with_trace.contains("【上一轮实际执行的工具记录】"), "{with_trace}");
-        assert!(with_trace.contains("- bash（成功）"), "记录本体必须在: {with_trace}");
+        assert!(
+            with_trace.contains("【上一轮实际执行的工具记录】"),
+            "{with_trace}"
+        );
+        assert!(
+            with_trace.contains("- bash（成功）"),
+            "记录本体必须在: {with_trace}"
+        );
         assert!(
             with_trace.contains("never reproduce its heading"),
             "必须明说不得复述标题/列表: {with_trace}"
@@ -7256,7 +7871,10 @@ legacy body
         );
         // 老会话（无 toolTrace）→ 逐字退化成「没有记录」的形态，不多一个空行块。
         let without = turn_boundary_note(None);
-        assert!(!without.contains("【上一轮实际执行的工具记录】"), "{without}");
+        assert!(
+            !without.contains("【上一轮实际执行的工具记录】"),
+            "{without}"
+        );
         assert!(without.contains("[Engine Injection · Not a User Message]"));
         assert!(without.contains("never reproduce its heading"));
     }
@@ -7286,7 +7904,10 @@ legacy body
         };
 
         // 正常收尾 → 永远是模型正文，即使模型没思考（`final_reasoning` 为 None）。
-        assert!(!assistant_row_is_engine_generated(&mk(StopReason::Completed, None)));
+        assert!(!assistant_row_is_engine_generated(&mk(
+            StopReason::Completed,
+            None
+        )));
         assert!(!assistant_row_is_engine_generated(&mk(
             StopReason::Completed,
             Some("思考")
@@ -7296,11 +7917,20 @@ legacy body
             StopReason::SuspendedQuestion,
             None
         )));
-        assert!(!assistant_row_is_engine_generated(&mk(StopReason::SuspendedHitl, None)));
+        assert!(!assistant_row_is_engine_generated(&mk(
+            StopReason::SuspendedHitl,
+            None
+        )));
         // 全部 Error 返回点的 `final_answer` 都是内核拼的提示串。
-        assert!(assistant_row_is_engine_generated(&mk(StopReason::Error, None)));
+        assert!(assistant_row_is_engine_generated(&mk(
+            StopReason::Error,
+            None
+        )));
         // 撞顶：保留下来的正文没有可回放的 CoT → 视为代写行。
-        assert!(assistant_row_is_engine_generated(&mk(StopReason::MaxTurns, None)));
+        assert!(assistant_row_is_engine_generated(&mk(
+            StopReason::MaxTurns,
+            None
+        )));
         // 撞顶：保留了模型正文**且**带出了那条消息自己的 CoT → 是模型正文，不能排除。
         assert!(!assistant_row_is_engine_generated(&mk(
             StopReason::MaxTurns,
@@ -7310,10 +7940,20 @@ legacy body
 
     #[test]
     fn inline_attachments_decode_into_multipart_shape() {
-        let items = vec![inline("a.png", "image", b"\x89PNG"), inline("b.txt", "file", b"hi")];
+        let items = vec![
+            inline("a.png", "image", b"\x89PNG"),
+            inline("b.txt", "file", b"hi"),
+        ];
         let out = decode_inline_attachments(&items).unwrap();
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0], ("a.png".to_string(), "image".to_string(), b"\x89PNG".to_vec()));
+        assert_eq!(
+            out[0],
+            (
+                "a.png".to_string(),
+                "image".to_string(),
+                b"\x89PNG".to_vec()
+            )
+        );
         assert_eq!(out[1].1, "file");
         // Unknown declared types fall back to "file", same as multipart.
         let odd = decode_inline_attachments(&[inline("c.bin", "video", b"x")]).unwrap();
@@ -7328,25 +7968,43 @@ legacy body
     #[test]
     fn inline_attachments_reject_bad_input_explicitly() {
         // Invalid base64 must 400, never silently drop the user's file.
-        let bad = InlineAttachment { name: "a.png".into(), attach_type: "image".into(), data_base64: "!!!".into() };
+        let bad = InlineAttachment {
+            name: "a.png".into(),
+            attach_type: "image".into(),
+            data_base64: "!!!".into(),
+        };
         assert!(decode_inline_attachments(&[bad]).is_err());
         // Missing name / missing data.
         assert!(decode_inline_attachments(&[inline("", "file", b"x")]).is_err());
-        let no_data = InlineAttachment { name: "a".into(), attach_type: "file".into(), data_base64: String::new() };
+        let no_data = InlineAttachment {
+            name: "a".into(),
+            attach_type: "file".into(),
+            data_base64: String::new(),
+        };
         assert!(decode_inline_attachments(&[no_data]).is_err());
         // Count cap.
-        let many: Vec<_> = (0..11).map(|i| inline(&format!("f{}", i), "file", b"x")).collect();
+        let many: Vec<_> = (0..11)
+            .map(|i| inline(&format!("f{}", i), "file", b"x"))
+            .collect();
         assert!(decode_inline_attachments(&many).is_err());
     }
 
     #[test]
     fn inline_attachments_enforce_size_budgets() {
         // Single item over 4MB.
-        let big = inline("big.bin", "file", &vec![0u8; INLINE_ATTACH_MAX_ITEM_BYTES + 1]);
+        let big = inline(
+            "big.bin",
+            "file",
+            &vec![0u8; INLINE_ATTACH_MAX_ITEM_BYTES + 1],
+        );
         assert!(decode_inline_attachments(&[big]).is_err());
         // Total over 9MB across three individually-legal items.
         let chunk = vec![0u8; 4 * 1024 * 1024];
-        let three = vec![inline("a", "file", &chunk), inline("b", "file", &chunk), inline("c", "file", &chunk)];
+        let three = vec![
+            inline("a", "file", &chunk),
+            inline("b", "file", &chunk),
+            inline("c", "file", &chunk),
+        ];
         assert!(decode_inline_attachments(&three).is_err());
         // Exactly at the per-item cap is legal.
         let ok = inline("ok.bin", "file", &vec![0u8; INLINE_ATTACH_MAX_ITEM_BYTES]);
@@ -7369,14 +8027,26 @@ legacy body
 
     #[test]
     fn access_mode_explicit_wins_over_everything() {
-        assert_eq!(resolve_access_mode("full", Some("default"), Some("default")), "full");
-        assert_eq!(resolve_access_mode("default", Some("full"), Some("full")), "default");
+        assert_eq!(
+            resolve_access_mode("full", Some("default"), Some("default")),
+            "full"
+        );
+        assert_eq!(
+            resolve_access_mode("default", Some("full"), Some("full")),
+            "default"
+        );
     }
 
     #[test]
     fn access_mode_live_override_beats_persisted() {
-        assert_eq!(resolve_access_mode("", Some("full"), Some("default")), "full");
-        assert_eq!(resolve_access_mode("", Some("default"), Some("full")), "default");
+        assert_eq!(
+            resolve_access_mode("", Some("full"), Some("default")),
+            "full"
+        );
+        assert_eq!(
+            resolve_access_mode("", Some("default"), Some("full")),
+            "default"
+        );
     }
 
     #[test]
@@ -7391,8 +8061,16 @@ legacy body
     #[test]
     fn access_mode_empty_and_garbage_fall_through() {
         assert_eq!(resolve_access_mode("", Some(""), Some("")), "default");
-        assert_eq!(resolve_access_mode("FULL", None, None), "default", "case-sensitive like the frontend normalizeMode");
-        assert_eq!(resolve_access_mode("", Some("bogus"), Some("full")), "full", "garbage live tier must not mask a good persisted one");
+        assert_eq!(
+            resolve_access_mode("FULL", None, None),
+            "default",
+            "case-sensitive like the frontend normalizeMode"
+        );
+        assert_eq!(
+            resolve_access_mode("", Some("bogus"), Some("full")),
+            "full",
+            "garbage live tier must not mask a good persisted one"
+        );
         assert_eq!(resolve_access_mode("bogus", Some("bogus"), None), "default");
     }
 
@@ -7548,9 +8226,7 @@ legacy body
         assert!(parse_todo_items(dirty).0.is_empty());
         assert_eq!(0, crate::todo::count_checkbox_lines(dirty));
         // And after the tool sanitises it, the panel sees the real count.
-        let repaired = crate::todo::sanitize_todo_markdown(
-            "[{\"todos\": \"- [x] A\\n- [ ] B\"}]",
-        );
+        let repaired = crate::todo::sanitize_todo_markdown("[{\"todos\": \"- [x] A\\n- [ ] B\"}]");
         assert_eq!(2, parse_todo_items(&repaired).0.len());
     }
 
@@ -7655,7 +8331,14 @@ legacy body
 
     #[test]
     fn bad_session_ids_are_rejected() {
-        for evil in ["../escape", "..\\escape", "a/b", "a\\b", "work-1/../../x", ".."] {
+        for evil in [
+            "../escape",
+            "..\\escape",
+            "a/b",
+            "a\\b",
+            "work-1/../../x",
+            "..",
+        ] {
             let r = reject_bad_session_id(evil);
             assert!(r.is_some(), "{:?} should be rejected", evil);
             let body = r.unwrap().0;
@@ -7667,7 +8350,11 @@ legacy body
     #[test]
     fn normal_session_ids_pass() {
         for ok in ["work-abc123", "work-mvpz8c0m", "sub-task-1", ""] {
-            assert!(reject_bad_session_id(ok).is_none(), "{:?} should be accepted", ok);
+            assert!(
+                reject_bad_session_id(ok).is_none(),
+                "{:?} should be accepted",
+                ok
+            );
         }
     }
 
@@ -7685,11 +8372,22 @@ legacy body
         // else first4 + "****" + last4.
         assert_eq!(mask_api_key(""), "");
         assert_eq!(mask_api_key("abc"), "****");
-        assert_eq!(mask_api_key("12345678"), "****", "exactly 8 chars masks entirely");
-        assert_eq!(mask_api_key("123456789"), "1234****6789", "9 chars shows 4+4");
+        assert_eq!(
+            mask_api_key("12345678"),
+            "****",
+            "exactly 8 chars masks entirely"
+        );
+        assert_eq!(
+            mask_api_key("123456789"),
+            "1234****6789",
+            "9 chars shows 4+4"
+        );
         assert_eq!(mask_api_key("sk-abcdefghijklmnop"), "sk-a****mnop");
         // Non-ASCII must not panic or slice mid-character.
-        assert_eq!(mask_api_key("密钥一二三四五六七八九"), "密钥一二****六七八九");
+        assert_eq!(
+            mask_api_key("密钥一二三四五六七八九"),
+            "密钥一二****六七八九"
+        );
     }
 
     #[test]
@@ -7708,7 +8406,11 @@ legacy body
             "ak_9f3c2b1a",
             "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
         ] {
-            assert!(!is_masked_key(real), "{:?} is a real key and must be accepted", real);
+            assert!(
+                !is_masked_key(real),
+                "{:?} is a real key and must be accepted",
+                real
+            );
         }
     }
 
@@ -7720,7 +8422,10 @@ legacy body
     fn mask_detection_keys_off_the_four_asterisk_run() {
         assert!(is_masked_key("****"));
         assert!(is_masked_key("abcd****wxyz"));
-        assert!(!is_masked_key("abc***def"), "three asterisks is not the mask shape");
+        assert!(
+            !is_masked_key("abc***def"),
+            "three asterisks is not the mask shape"
+        );
         assert!(!is_masked_key("sk-live-000000"));
     }
 
@@ -7730,7 +8435,11 @@ legacy body
     fn resume_injects_the_real_answer_as_the_only_tool_result() {
         // Healthy snapshot: assistant declared ask_user, no result yet.
         let mut msgs = vec![ChatMessage::user("which option?")];
-        inject_resume_result(&mut msgs, Some("call-ask"), "Q1: 全量根治\nQ2: 不要兼容旧帧");
+        inject_resume_result(
+            &mut msgs,
+            Some("call-ask"),
+            "Q1: 全量根治\nQ2: 不要兼容旧帧",
+        );
         let results: Vec<_> = msgs
             .iter()
             .filter(|m| m.tool_call_id.as_deref() == Some("call-ask"))
@@ -7753,7 +8462,11 @@ legacy body
                 "[该工具调用因任务中断/取消未执行完成，无输出结果。请勿直接重复执行同一调用]",
             ),
         ];
-        inject_resume_result(&mut msgs, Some("call-ask"), "Q1: 全量根治\nQ2: 不要兼容旧帧");
+        inject_resume_result(
+            &mut msgs,
+            Some("call-ask"),
+            "Q1: 全量根治\nQ2: 不要兼容旧帧",
+        );
         let results: Vec<_> = msgs
             .iter()
             .filter(|m| m.tool_call_id.as_deref() == Some("call-ask"))
@@ -7782,7 +8495,10 @@ legacy body
         // Only the production half: include_str! also contains this very test,
         // so the literals below would otherwise satisfy their own assertions.
         let src = include_str!("mod.rs");
-        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
         let start = prod.find("fn spawn_resume(").expect("spawn_resume missing");
         let end = prod[start..]
             .find("/// Execute a full ReAct session run.")
@@ -7812,8 +8528,13 @@ legacy body
     #[test]
     fn resume_must_not_pass_the_snapshot_as_the_requested_model() {
         let src = include_str!("mod.rs");
-        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
-        let start = prod.find("fn spawn_resume_with_handle(").expect("spawn_resume_with_handle missing");
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
+        let start = prod
+            .find("fn spawn_resume_with_handle(")
+            .expect("spawn_resume_with_handle missing");
         let end = prod[start..]
             .find("/// Execute a full ReAct session run.")
             .expect("next fn boundary missing");
@@ -7850,8 +8571,13 @@ legacy body
     #[test]
     fn run_path_persists_only_through_tier_persists() {
         let src = include_str!("mod.rs");
-        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
-        let start = prod.find("async fn run_react_session(").expect("run_react_session missing");
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
+        let start = prod
+            .find("async fn run_react_session(")
+            .expect("run_react_session missing");
         let end = prod[start..]
             .find("resolved run model")
             .expect("resolved-run-model log line missing");
@@ -7889,18 +8615,34 @@ legacy body
     #[test]
     fn spawn_registers_running_before_returning_the_response() {
         let src = include_str!("mod.rs");
-        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
 
         for (fname, next_boundary) in [
             // 边界取「函数闭合 + 下一个条目文档注释起点」：register_running
             // 辅助函数定义紧跟 spawn_run 之后，若把它圈进 body 会把辅助函数
             // 自己的 .running.insert 误判成「spawn 体内注册」。
-            ("async fn spawn_run(", "/// Register the running-task handle"),
-            ("async fn spawn_resume(", "/// `spawn_resume` with a running handle"),
-            ("async fn spawn_resume_with_handle(", "/// Execute a full ReAct session run."),
+            (
+                "async fn spawn_run(",
+                "/// Register the running-task handle",
+            ),
+            (
+                "async fn spawn_resume(",
+                "/// `spawn_resume` with a running handle",
+            ),
+            (
+                "async fn spawn_resume_with_handle(",
+                "/// Execute a full ReAct session run.",
+            ),
         ] {
-            let start = prod.find(fname).unwrap_or_else(|| panic!("{} missing", fname));
-            let end = prod[start..].find(next_boundary).expect("fn boundary missing");
+            let start = prod
+                .find(fname)
+                .unwrap_or_else(|| panic!("{} missing", fname));
+            let end = prod[start..]
+                .find(next_boundary)
+                .expect("fn boundary missing");
             let body = &prod[start..start + end];
             // 跳过注释：文档/行注释里提到 register_running / tokio::spawn 不算数，
             // 只认代码行（与既有 wiring-guard 同口径，防注释自满足断言）。
@@ -7912,19 +8654,31 @@ legacy body
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let reg = code.find("register_running(").or_else(|| {
-                // `spawn_resume` 和 `spawn_resume_with_handle` 通过句柄间接注册：
-                // 前者调用 resume_running_handle（内部 register_running 并 await），
-                // 后者接收调用方已注册的句柄。两者都算满足契约。
-                code.find("resume_running_handle(").or_else(|| code.find("handle: RunningTask"))
-            }).unwrap_or_else(|| {
-                panic!("{} must register via register_running before spawning", fname)
-            });
+            let reg = code
+                .find("register_running(")
+                .or_else(|| {
+                    // `spawn_resume` 和 `spawn_resume_with_handle` 通过句柄间接注册：
+                    // 前者调用 resume_running_handle（内部 register_running 并 await），
+                    // 后者接收调用方已注册的句柄。两者都算满足契约。
+                    code.find("resume_running_handle(")
+                        .or_else(|| code.find("handle: RunningTask"))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} must register via register_running before spawning",
+                        fname
+                    )
+                });
             if fname.contains("async fn spawn_resume(") {
                 // 纯委托：没有自己的 tokio::spawn。契约 = 先 await 注册句柄，再把
                 // 句柄交给 spawn_resume_with_handle（其内部 spawn 在注册之后）。
-                let delegate = code.find("spawn_resume_with_handle(").expect("delegate call missing");
-                assert!(reg < delegate, "spawn_resume: handle registration must precede delegation");
+                let delegate = code
+                    .find("spawn_resume_with_handle(")
+                    .expect("delegate call missing");
+                assert!(
+                    reg < delegate,
+                    "spawn_resume: handle registration must precede delegation"
+                );
                 assert!(
                     code[reg..delegate].contains(".await"),
                     "spawn_resume: handle registration must be awaited in the caller context"
@@ -7932,18 +8686,24 @@ legacy body
                 continue;
             }
             let spawn = code.find("tokio::spawn").expect("tokio::spawn missing");
-            assert!(reg < spawn, "{}: registration must precede tokio::spawn", fname);
+            assert!(
+                reg < spawn,
+                "{}: registration must precede tokio::spawn",
+                fname
+            );
             if fname.contains("spawn_resume_with_handle") {
                 // 句柄由调用方预先注册（approve 路径在执行命令之前），本函数
                 // 不再自己注册；但调用方契约由下面的 auto_approve 断言锁定。
                 assert!(
                     !code[..spawn].contains(".await"),
-                    "{}: handle-taking variant must not register itself", fname
+                    "{}: handle-taking variant must not register itself",
+                    fname
                 );
             } else {
                 assert!(
                     code[reg..spawn].contains(".await"),
-                    "{}: register_running must be awaited in the caller context", fname
+                    "{}: register_running must be awaited in the caller context",
+                    fname
                 );
             }
             // 旧缺陷形态：running 表 insert 出现在 spawn 的异步体里（注册晚于
@@ -7952,24 +8712,31 @@ legacy body
             let after_spawn = &code[spawn..];
             assert!(
                 !after_spawn.contains(".running"),
-                "{}: running-table insert must not live inside the spawned task", fname
+                "{}: running-table insert must not live inside the spawned task",
+                fname
             );
             // spawn_run 边界止于 "/// Mint a run id"，register_running 定义在
             // 其后属正常；但 spawn_resume 边界内不得再出现第二处 insert。
             assert!(
                 !code[spawn..].contains(".insert("),
-                "{}: no running-table insert may follow tokio::spawn", fname
+                "{}: no running-table insert may follow tokio::spawn",
+                fname
             );
         }
 
         // 调用点契约：每个 spawn_run( / spawn_resume( 调用都必须以 .await 收尾。
         // 逐调用扫描配对括号，检查闭括号后紧跟 `.await`。
-        for name in ["spawn_run(", "spawn_resume(", "spawn_resume_with_handle(", "resume_running_handle("] {
+        for name in [
+            "spawn_run(",
+            "spawn_resume(",
+            "spawn_resume_with_handle(",
+            "resume_running_handle(",
+        ] {
             let mut cursor = 0usize;
             let mut calls = 0usize;
             while let Some(rel) = prod[cursor..].find(name) {
                 let open = cursor + rel + name.len() - 1; // '(' 的位置
-                // 跳过函数定义本身（前面是 `fn `）。
+                                                          // 跳过函数定义本身（前面是 `fn `）。
                 let prefix = &prod[..cursor + rel];
                 if prefix.trim_end().ends_with("fn") || prefix.trim_end().ends_with("async fn") {
                     cursor = open + 1;
@@ -7984,7 +8751,10 @@ legacy body
                         '(' => depth += 1,
                         ')' => {
                             depth -= 1;
-                            if depth == 0 { close = Some(open + i); break; }
+                            if depth == 0 {
+                                close = Some(open + i);
+                                break;
+                            }
                         }
                         _ => {}
                     }
@@ -8014,10 +8784,15 @@ legacy body
     #[test]
     fn approve_path_releases_card_and_registers_running_before_executing_command() {
         let src = include_str!("mod.rs");
-        let prod = src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src);
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(p, _)| p)
+            .unwrap_or(src);
 
         let code_of = |start_marker: &str, end_marker: &str| -> String {
-            let s = prod.find(start_marker).unwrap_or_else(|| panic!("{} missing", start_marker));
+            let s = prod
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("{} missing", start_marker));
             let e = prod[s..].find(end_marker).expect("fn boundary missing");
             prod[s..s + e]
                 .lines()
@@ -8030,18 +8805,32 @@ legacy body
         };
 
         // ① handle_hitl_action：hitl_released_with 必须出现在 auto_approve_and_resume 之前。
-        let hitl = code_of("async fn handle_hitl_action(", "/// Execute an already-consumed HITL");
-        let rel = hitl.find("hitl_released_with(").expect("release frame missing");
-        let resume = hitl.find("auto_approve_and_resume(").expect("auto approve missing");
+        let hitl = code_of(
+            "async fn handle_hitl_action(",
+            "/// Execute an already-consumed HITL",
+        );
+        let rel = hitl
+            .find("hitl_released_with(")
+            .expect("release frame missing");
+        let resume = hitl
+            .find("auto_approve_and_resume(")
+            .expect("auto approve missing");
         assert!(
             rel < resume,
             "hitl_released must be broadcast BEFORE the approved command executes"
         );
 
         // ② auto_approve_and_resume：resume_running_handle 必须出现在 execute_approved_command 之前。
-        let approve = code_of("async fn auto_approve_and_resume(", "/// Build and register the running handle");
-        let reg = approve.find("resume_running_handle(").expect("running handle registration missing");
-        let exec = approve.find("execute_approved_command(").expect("approved command execution missing");
+        let approve = code_of(
+            "async fn auto_approve_and_resume(",
+            "/// Build and register the running handle",
+        );
+        let reg = approve
+            .find("resume_running_handle(")
+            .expect("running handle registration missing");
+        let exec = approve
+            .find("execute_approved_command(")
+            .expect("approved command execution missing");
         assert!(
             reg < exec,
             "running handle must be registered BEFORE executing the approved command"
@@ -8093,10 +8882,16 @@ legacy body
         let now = 1_700_000_000_000i64;
         // Just inside the window: still live.
         let fresh = sp_created_at(now - (SUSPENSION_TTL_MS - 1));
-        assert!(!suspension_expired_at(&fresh, now), "under the TTL must stay live");
+        assert!(
+            !suspension_expired_at(&fresh, now),
+            "under the TTL must stay live"
+        );
         // Exactly at the boundary: `age > TTL` is the rule, so equal is still live.
         let edge = sp_created_at(now - SUSPENSION_TTL_MS);
-        assert!(!suspension_expired_at(&edge, now), "age == TTL is not yet expired");
+        assert!(
+            !suspension_expired_at(&edge, now),
+            "age == TTL is not yet expired"
+        );
         // One millisecond past: expired.
         let stale = sp_created_at(now - (SUSPENSION_TTL_MS + 1));
         assert!(suspension_expired_at(&stale, now), "age > TTL must expire");
@@ -8111,7 +8906,10 @@ legacy body
         // negative age is treated as fresh, not expired.
         let now = 1_700_000_000_000i64;
         let future = sp_created_at(now + 60_000);
-        assert!(!suspension_expired_at(&future, now), "future-dated must not expire");
+        assert!(
+            !suspension_expired_at(&future, now),
+            "future-dated must not expire"
+        );
     }
 
     #[test]
@@ -8137,7 +8935,10 @@ legacy body
         // The appearance panel saves only `{"darkMode":true}`. If that wiped the
         // password, enabling dark mode would silently disable auth.
         let b = parse_general(r#"{"darkMode":true}"#);
-        assert_eq!(b.web_auth_user, None, "absent key must be None, not Some(None)");
+        assert_eq!(
+            b.web_auth_user, None,
+            "absent key must be None, not Some(None)"
+        );
         assert_eq!(b.web_auth_pass, None);
         assert_eq!(b.dark_mode, Some(true));
     }
@@ -8147,7 +8948,11 @@ legacy body
         // Java's generalSave hand-checks `hasKey && isNull` for exactly this;
         // `bindTo` skips nulls so clearing would otherwise be impossible.
         let b = parse_general(r#"{"webAuthUser":null,"webAuthPass":null}"#);
-        assert_eq!(b.web_auth_user, Some(None), "present-and-null must be Some(None)");
+        assert_eq!(
+            b.web_auth_user,
+            Some(None),
+            "present-and-null must be Some(None)"
+        );
         assert_eq!(b.web_auth_pass, Some(None));
     }
 
@@ -8169,14 +8974,24 @@ legacy body
     fn model_retries_survives_save_and_reads_back() {
         let mut s = Settings::default();
         let body = parse_general(r#"{"modelRetries":7}"#);
-        assert_eq!(body.model_retries, Some(7), "the save body must carry the key");
+        assert_eq!(
+            body.model_retries,
+            Some(7),
+            "the save body must carry the key"
+        );
         apply_general_save_body(&mut s, body);
         assert_eq!(s.general.model_retries, 7);
 
         // GET must echo it, or the settings page renders the placeholder again.
-        assert_eq!(general_payload(&s)["data"]["modelRetries"], serde_json::json!(7));
+        assert_eq!(
+            general_payload(&s)["data"]["modelRetries"],
+            serde_json::json!(7)
+        );
         // And the disk write must carry it, or a restart loses it.
-        assert_eq!(general_patch(&s, true)["modelRetries"], serde_json::json!(7));
+        assert_eq!(
+            general_patch(&s, true)["modelRetries"],
+            serde_json::json!(7)
+        );
     }
 
     #[test]
@@ -8197,7 +9012,10 @@ legacy body
         apply_general_save_body(&mut s, parse_general(r#"{"modelRetries":4000000000}"#));
         assert_eq!(s.general.model_retries, 10);
         apply_general_save_body(&mut s, parse_general(r#"{"modelRetries":0}"#));
-        assert_eq!(s.general.model_retries, 1, "0 retries would disable the transport retry loop");
+        assert_eq!(
+            s.general.model_retries, 1,
+            "0 retries would disable the transport retry loop"
+        );
     }
 
     #[test]
@@ -8251,7 +9069,10 @@ legacy body
 
         // The secret must appear nowhere in the response — not under its own key,
         // and not as a substring of any serialised value.
-        assert!(data.get("webAuthPass").is_none(), "password key must be absent");
+        assert!(
+            data.get("webAuthPass").is_none(),
+            "password key must be absent"
+        );
         let rendered = serde_json::to_string(&payload).unwrap();
         assert!(
             !rendered.contains("s3cret"),
@@ -8380,10 +9201,7 @@ legacy body
         // The binding registry must be the input — that is what distinguishes a
         // bound project session from a global one.
         let bound = ["bound_root(&session", "_id)"].concat();
-        assert!(
-            body.contains(&bound),
-            "工作区解析必须以会话绑定为输入"
-        );
+        assert!(body.contains(&bound), "工作区解析必须以会话绑定为输入");
 
         // And the resolved value must reach the run config, not be dropped.
         let cfg_field = ["workspace: run_", "workspace"].concat();
@@ -8510,7 +9328,10 @@ legacy body
 
         let ok = general_patch(&s, true);
         let obj = ok.as_object().unwrap();
-        assert!(obj.contains_key("webAuthUser"), "a good load must round-trip credentials");
+        assert!(
+            obj.contains_key("webAuthUser"),
+            "a good load must round-trip credentials"
+        );
         assert!(obj.contains_key("webAuthPass"));
         // The keys this kernel has always owned are unaffected by the flag.
         assert!(obj.contains_key("autoRethink"));
@@ -8555,8 +9376,7 @@ legacy body
     /// Read a crate source file relative to `core/`.
     fn crate_src(rel: &str) -> String {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-        std::fs::read_to_string(&p)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()))
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {}: {e}", p.display()))
     }
 
     /// Slice out one function body by name (brace-matched, comment-blind is
@@ -8664,10 +9484,19 @@ legacy body
         let got = strip_comments(src);
         assert!(!got.contains("0.9.9"), "line comment survived: {got}");
         assert!(!got.contains("0.8.8"), "block comment survived: {got}");
-        assert!(!got.contains("inner"), "nested block comment survived: {got}");
-        assert!(!got.contains("trailing"), "trailing comment survived: {got}");
+        assert!(
+            !got.contains("inner"),
+            "nested block comment survived: {got}"
+        );
+        assert!(
+            !got.contains("trailing"),
+            "trailing comment survived: {got}"
+        );
         // The `//` inside a string literal must NOT start a comment.
-        assert!(got.contains("http://x/y"), "string literal was eaten: {got}");
+        assert!(
+            got.contains("http://x/y"),
+            "string literal was eaten: {got}"
+        );
         // Real code is preserved.
         assert!(got.contains("0.1.0"), "code was stripped: {got}");
     }
@@ -8712,21 +9541,42 @@ legacy body
         assert_eq!(created.frame_type, SESSION_LIST_CHANGED);
         assert_eq!(created.session_id.as_deref(), Some("work-1"));
         assert_eq!(created.extra["reason"], "created");
-        assert!(created.event_seq.is_none(), "hint must not consume a session eventSeq");
+        assert!(
+            created.event_seq.is_none(),
+            "hint must not consume a session eventSeq"
+        );
         let wire = serde_json::to_value(&created).unwrap();
-        assert!(wire.get("eventSeq").is_none(), "eventSeq must be omitted on the wire");
+        assert!(
+            wire.get("eventSeq").is_none(),
+            "eventSeq must be omitted on the wire"
+        );
         assert_eq!(wire["type"], "session_list_changed");
         assert_eq!(wire["sessionId"], "work-1");
 
         let project = session_list_changed_frame(SessionListReason::Project, "");
         let wire = serde_json::to_value(&project).unwrap();
-        assert!(wire.get("sessionId").is_none(), "project change must omit sessionId entirely (not null)");
+        assert!(
+            wire.get("sessionId").is_none(),
+            "project change must omit sessionId entirely (not null)"
+        );
         assert_eq!(wire["reason"], "project");
-        assert_eq!(session_list_changed_frame(SessionListReason::Renamed, "x").extra["reason"], "renamed");
-        assert_eq!(session_list_changed_frame(SessionListReason::Deleted, "x").extra["reason"], "deleted");
+        assert_eq!(
+            session_list_changed_frame(SessionListReason::Renamed, "x").extra["reason"],
+            "renamed"
+        );
+        assert_eq!(
+            session_list_changed_frame(SessionListReason::Deleted, "x").extra["reason"],
+            "deleted"
+        );
         // 广播必须走「*」通道（会话无关），而不是某个 sessionId——否则手机侧栏永远收不到。
-        let body = strip_comments(&fn_body(&crate_src("src/server/mod.rs"), "broadcast_session_list_changed"));
-        assert!(body.contains("broadcast_frame(state, \"*\""), "hint must broadcast on the * channel, got:\n{body}");
+        let body = strip_comments(&fn_body(
+            &crate_src("src/server/mod.rs"),
+            "broadcast_session_list_changed",
+        ));
+        assert!(
+            body.contains("broadcast_frame(state, \"*\""),
+            "hint must broadcast on the * channel, got:\n{body}"
+        );
     }
 
     /// 会话列表行必须携带 `running`（2026-11-30 移动端报障「侧栏执行中要点击该任务才显示」）：
@@ -8741,16 +9591,26 @@ legacy body
             session_list_changed_frame(SessionListReason::Running, "work-1").extra["reason"],
             "running"
         );
-        let item = session_item("s1", "t", 1, None, false, true);
+        let item = session_item("s1", "t", 1, None, false, true, false);
         assert_eq!(item["running"], serde_json::json!(true));
-        let item = session_item("s1", "t", 1, None, false, false);
-        assert_eq!(item["running"], serde_json::json!(false), "idle rows must carry an explicit false, not omit the key");
+        let item = session_item("s1", "t", 1, None, false, false, false);
+        assert_eq!(
+            item["running"],
+            serde_json::json!(false),
+            "idle rows must carry an explicit false, not omit the key"
+        );
 
         let src = crate_src("src/server/mod.rs");
         let reg = strip_comments(&fn_body(&src, "register_running"));
-        assert!(reg.contains("SessionListReason::Running"), "register_running must broadcast the Running hint");
+        assert!(
+            reg.contains("SessionListReason::Running"),
+            "register_running must broadcast the Running hint"
+        );
         let unreg = strip_comments(&fn_body(&src, "unregister_running"));
-        assert!(unreg.contains("SessionListReason::Running"), "unregister_running must broadcast the Running hint");
+        assert!(
+            unreg.contains("SessionListReason::Running"),
+            "unregister_running must broadcast the Running hint"
+        );
         assert!(
             unreg.contains("if let Ok(Some(_)) = &taken"),
             "unregister must only broadcast when a task was actually removed"
@@ -8763,10 +9623,66 @@ legacy body
         let direct = prod.matches(".running.lock().await.remove(").count();
         assert_eq!(direct, 0, "the running table must only be mutated under one lock hold, found {direct} raw remove(s)");
         let removals = prod.matches("running.remove(session_id)").count();
-        assert_eq!(removals, 2, "both removals live in take_running (Any / Exact), found {removals}");
+        assert_eq!(
+            removals, 2,
+            "both removals live in take_running (Any / Exact), found {removals}"
+        );
         // chat_sessions 必须把 busy 快照传进 session_item
         let list = strip_comments(&fn_body(&src, "chat_sessions"));
-        assert!(list.contains("busy_ids.contains("), "chat_sessions must feed the busy snapshot into every row");
+        assert!(
+            list.contains("busy_ids.contains("),
+            "chat_sessions must feed the busy snapshot into every row"
+        );
+    }
+
+    /// 【2026-12-24 用户报障 · P0】`loop` 与 `scheduledRuntime` 必须是两个信号。
+    ///
+    /// 报障：定时任务会话主区展示了**所有轮次**的执行。前端按「是不是定时执行会话」决定
+    /// 主区只加载最近一次，而 `loop` 覆盖 runtime ∪ bound —— 拿它判断会把**被任务绑定的
+    /// 普通对话**也截成只剩最后一轮。拆成两个信号后：bound 侧 `loop=true / scheduledRuntime` 缺省，
+    /// runtime 侧两者都有。
+    #[test]
+    fn scheduled_and_scheduled_runtime_are_two_distinct_signals() {
+        // bound 侧：侧栏时钟图标照旧，主区口径不能命中。
+        let bound = session_item("s-bound", "t", 1, None, true, false, false);
+        assert_eq!(bound["scheduled"], serde_json::json!(true));
+        assert!(
+            bound.get("scheduledRuntime").is_none(),
+            "被绑定的普通对话不得带 scheduledRuntime（否则主区会把它截成只剩最后一轮）"
+        );
+        // runtime 侧：两个信号都有。
+        let runtime = session_item("s-run", "t", 1, None, true, false, true);
+        assert_eq!(runtime["scheduled"], serde_json::json!(true));
+        assert_eq!(runtime["scheduledRuntime"], serde_json::json!(true));
+        // 普通会话：两个都没有。
+        let plain = session_item("s-plain", "t", 1, None, false, false, false);
+        assert!(plain.get("scheduled").is_none());
+        assert!(plain.get("scheduledRuntime").is_none());
+
+        // 集合拆分：`bound_session_id` 只能进 all，不能进 runtime。
+        let src = crate_src("src/server/mod.rs");
+        let split = strip_comments(&fn_body(&src, "scheduled_session_ids_split"));
+        let all_block = split
+            .split("if let Some(id) = &t.bound_session_id")
+            .nth(1)
+            .expect("bound_session_id 分支必须存在");
+        let bound_body: String = all_block.split_whitespace().collect();
+        assert!(
+            !bound_body.contains("runtime.insert"),
+            "bound_session_id 绝不能进 runtime 集合"
+        );
+        assert!(
+            split.contains("runtime.insert"),
+            "runtime_session_id 必须进 runtime 集合"
+        );
+        // chat_sessions 三个分支都必须传 scheduledRuntime（分页 / 全局 / 项目），漏一个就是
+        // 「从某个入口进来又看到所有轮次」。
+        let list = strip_comments(&fn_body(&src, "chat_sessions"));
+        assert_eq!(
+            list.matches("scheduled_runtime_ids.contains(").count(),
+            3,
+            "chat_sessions 的三个分支都必须传 scheduledRuntime"
+        );
     }
 
     /// The interrupt race, as a behavioural test over the running table.
@@ -8780,13 +9696,24 @@ legacy body
         let mut running: HashMap<String, RunningTask> = HashMap::new();
         running.insert(
             "work-1".into(),
-            RunningTask { cancel: CancellationToken::new(), run_id: "run-new".into() },
+            RunningTask {
+                cancel: CancellationToken::new(),
+                run_id: "run-new".into(),
+            },
         );
 
         // Stop pressed for the run the user was watching (already gone).
         let taken = take_running(&mut running, "work-1", RunMatch::Exact("run-old"));
-        assert_eq!(taken.err().as_deref(), Some("run-new"), "the authoritative id must be returned");
-        assert_eq!(running.len(), 1, "the newer run must survive a stale interrupt");
+        assert_eq!(
+            taken.err().as_deref(),
+            Some("run-new"),
+            "the authoritative id must be returned"
+        );
+        assert_eq!(
+            running.len(),
+            1,
+            "the newer run must survive a stale interrupt"
+        );
 
         // Stop pressed for the run that is actually running.
         let task = take_running(&mut running, "work-1", RunMatch::Exact("run-new"))
@@ -8796,14 +9723,19 @@ legacy body
         assert!(running.is_empty());
 
         // Nothing left: a second Stop reports "not running", not a mismatch.
-        assert!(take_running(&mut running, "work-1", RunMatch::Exact("run-new"))
-            .expect("no handle means no mismatch")
-            .is_none());
+        assert!(
+            take_running(&mut running, "work-1", RunMatch::Exact("run-new"))
+                .expect("no handle means no mismatch")
+                .is_none()
+        );
 
         // An empty runId means "stop whatever is running".
         running.insert(
             "work-1".into(),
-            RunningTask { cancel: CancellationToken::new(), run_id: "run-any".into() },
+            RunningTask {
+                cancel: CancellationToken::new(),
+                run_id: "run-any".into(),
+            },
         );
         assert!(take_running(&mut running, "work-1", RunMatch::Any)
             .expect("Any never mismatches")
@@ -8818,12 +9750,19 @@ legacy body
         let mut running: HashMap<String, RunningTask> = HashMap::new();
         running.insert(
             "work-1".into(),
-            RunningTask { cancel: CancellationToken::new(), run_id: "run-new".into() },
+            RunningTask {
+                cancel: CancellationToken::new(),
+                run_id: "run-new".into(),
+            },
         );
         // The older run ends and unregisters "its" slot.
         let taken = take_running(&mut running, "work-1", RunMatch::Exact("run-old"));
         assert!(taken.is_err(), "a mismatched run must not be removed");
-        assert_eq!(running.len(), 1, "the newer run must stay registered and stoppable");
+        assert_eq!(
+            running.len(),
+            1,
+            "the newer run must stay registered and stoppable"
+        );
     }
 
     /// The two run-end paths must scope their removal to their own run.
@@ -8857,13 +9796,20 @@ legacy body
     fn star_channel_frame_is_delivered_exactly_once() {
         let src = crate_src("src/server/mod.rs");
         let body = strip_comments(&fn_body(&src, "broadcast_frame"));
-        let star = body.find("clients.get_mut(\"*\")").expect("broadcast_frame must fan out to the * bucket");
+        let star = body
+            .find("clients.get_mut(\"*\")")
+            .expect("broadcast_frame must fan out to the * bucket");
         let guard = body[..star].rfind("if session_id != \"*\" {").expect(
             "the * fan-out must be guarded by `if session_id != \"*\"`, otherwise a frame sent on the * channel is delivered twice",
         );
         // 守卫必须紧跟第二段（即第一段已把 session_id 桶送完之后），不能把第一段也包进去。
-        let first = body.find("clients.get_mut(session_id)").expect("first fan-out by session_id");
-        assert!(first < guard && guard < star, "guard must wrap only the * fan-out:\n{body}");
+        let first = body
+            .find("clients.get_mut(session_id)")
+            .expect("first fan-out by session_id");
+        assert!(
+            first < guard && guard < star,
+            "guard must wrap only the * fan-out:\n{body}"
+        );
     }
 
     /// 【2026-12-13 报障回归锁】会话归属只能由 `/web/chat/input` 首次落盘那一刻建立。
@@ -8904,7 +9850,10 @@ legacy body
         let read_new = read
             .find("sessions_root_for(")
             .expect("read routing must still honour the header for a session with nothing stored");
-        assert!(read_guard < read_new, "the owner guard must come before the header routing:\n{read}");
+        assert!(
+            read_guard < read_new,
+            "the owner guard must come before the header routing:\n{read}"
+        );
 
         // 读接口：GET 改归属 = 查询带写副作用，必须用只读孪生。
         let todos = strip_comments(&fn_body(&src, "chat_todos"));
@@ -8943,7 +9892,10 @@ legacy body
         std::fs::create_dir_all(&base).unwrap();
 
         // 1) 空根：无内容 → false（新会话必须能绑定）
-        assert!(!session_has_content_in(&[base.clone()], "work-new"), "a root with nothing stored must not count as an owner");
+        assert!(
+            !session_has_content_in(&[base.clone()], "work-new"),
+            "a root with nothing stored must not count as an owner"
+        );
 
         // 2) 只有流文件 → true
         let sid = "work-streamonly";
@@ -8962,7 +9914,10 @@ legacy body
         let dir2 = base.join(&safe2);
         std::fs::create_dir_all(&dir2).unwrap();
         std::fs::write(dir2.join(format!("{}.messages.ndjson", safe2)), "").unwrap();
-        assert!(session_has_content_in(&[base.clone()], sid2), "a messages-only session owns its location");
+        assert!(
+            session_has_content_in(&[base.clone()], sid2),
+            "a messages-only session owns its location"
+        );
 
         // 4) id 含路径分隔符：目录与文件名都必须按 sanitize_id 落盘才认得出来
         let raw = "work-a:b";
@@ -8987,22 +9942,38 @@ legacy body
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// loop 任务的运行时会话不经过 `/web/chat/input`：首轮由调度器直接往会话落
+    /// scheduled 任务的运行时会话不经过 `/web/chat/input`：首轮由调度器直接往会话落
     /// 首条 USER 行。若这里不广播 Created，电脑上建的定时任务首次触发后，手机
     /// 侧栏永远看不到它（与交互路径同一个漏判方向）。
     #[test]
-    fn loop_first_tick_broadcasts_created_hint() {
-        let src = crate_src("src/server/loop_runner.rs");
-        let body = strip_comments(&fn_body(&src, "execute_loop_task"));
-        let probe = body.find("has_user_message(&session_id)").expect("loop must probe has_user_message before append");
-        let append = body.find("store.append_message(").expect("loop appends the USER line");
+    fn scheduled_first_tick_broadcasts_created_hint() {
+        let src = crate_src("src/server/scheduled_runner.rs");
+        let body = strip_comments(&fn_body(&src, "execute_scheduled_task"));
+        let probe = body
+            .find("has_user_message(&session_id)")
+            .expect("scheduled must probe has_user_message before append");
+        let append = body
+            .find("store.append_message(")
+            .expect("loop appends the USER line");
         let hint = body
             .find("broadcast_session_list_changed(")
             .expect("loop first tick must broadcast the Created hint");
-        assert!(probe < append, "is_new_session must be probed BEFORE the append (otherwise it is always false)");
-        assert!(append < hint, "hint must come AFTER the append so the refetch already sees the row");
-        assert!(body.contains("if is_new_session {"), "hint must be gated on first appearance, not every tick");
-        assert!(body.contains("SessionListReason::Created"), "loop creates sessions; reason must be Created");
+        assert!(
+            probe < append,
+            "is_new_session must be probed BEFORE the append (otherwise it is always false)"
+        );
+        assert!(
+            append < hint,
+            "hint must come AFTER the append so the refetch already sees the row"
+        );
+        assert!(
+            body.contains("if is_new_session {"),
+            "hint must be gated on first appearance, not every tick"
+        );
+        assert!(
+            body.contains("SessionListReason::Created"),
+            "loop creates sessions; reason must be Created"
+        );
     }
 
     /// The MCP `initialize` handshake must identify itself with the workspace
@@ -9023,7 +9994,9 @@ legacy body
             literals, 0,
             "mcp/mod.rs must not hardcode the client version; use env!(\"CARGO_PKG_VERSION\")"
         );
-        let derived = src.matches("\"version\": env!(\"CARGO_PKG_VERSION\")").count();
+        let derived = src
+            .matches("\"version\": env!(\"CARGO_PKG_VERSION\")")
+            .count();
         assert_eq!(
             derived, 1,
             "the clientInfo version must have a single source of truth (initialize_params), found {derived}"
@@ -9134,7 +10107,10 @@ legacy body
             "a project-local agent must appear when the panel is scoped to that project: {scoped:?}"
         );
         for builtin in ["explore", "plan", "general"] {
-            assert!(scoped.iter().any(|n| n == builtin), "{builtin} missing: {scoped:?}");
+            assert!(
+                scoped.iter().any(|n| n == builtin),
+                "{builtin} missing: {scoped:?}"
+            );
         }
 
         // The panel and the router must agree: whatever the panel offered for this
@@ -9154,7 +10130,10 @@ legacy body
             "another project's agent leaked into the default panel: {unscoped:?}"
         );
         for builtin in ["explore", "plan", "general"] {
-            assert!(unscoped.iter().any(|n| n == builtin), "{builtin} missing: {unscoped:?}");
+            assert!(
+                unscoped.iter().any(|n| n == builtin),
+                "{builtin} missing: {unscoped:?}"
+            );
         }
 
         std::fs::remove_dir_all(&root).ok();
@@ -9170,10 +10149,8 @@ legacy body
     /// though it could never be loaded into the model. Use `load_enabled()`.
     #[test]
     fn hints_exclude_disabled_skills_from_the_slash_panel() {
-        let dir = std::env::temp_dir().join(format!(
-            "gwork-hints-disabled-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gwork-hints-disabled-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, enabled) in [("on-skill", true), ("off-skill", false)] {
@@ -9195,7 +10172,11 @@ legacy body
         let rows = skill_hint_rows(&reg);
         let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
 
-        assert_eq!(names, vec!["on-skill"], "disabled skill leaked into the / panel: {names:?}");
+        assert_eq!(
+            names,
+            vec!["on-skill"],
+            "disabled skill leaked into the / panel: {names:?}"
+        );
         assert!(rows.iter().all(|r| r["type"].as_str() == Some("skill")));
 
         crate::skills::invalidate_cache();
@@ -9215,7 +10196,9 @@ legacy body
     #[test]
     fn visible_skill_consumers_use_the_enabled_only_registry() {
         fn production(src: &str) -> &str {
-            src.split_once("#[cfg(test)]").map(|(p, _)| p).unwrap_or(src)
+            src.split_once("#[cfg(test)]")
+                .map(|(p, _)| p)
+                .unwrap_or(src)
         }
 
         let server_prod = production(include_str!("mod.rs"));
@@ -9295,7 +10278,10 @@ legacy body
             .filter(|e| e["type"].as_str() == Some("command"))
             .filter_map(|e| e["name"].as_str().map(str::to_string))
             .collect();
-        assert!(!rows.is_empty(), "the payload carries no command rows at all");
+        assert!(
+            !rows.is_empty(),
+            "the payload carries no command rows at all"
+        );
 
         for name in rows {
             assert!(
@@ -9382,11 +10368,18 @@ legacy body
     #[test]
     fn skill_descriptions_are_first_line_and_capped() {
         assert_eq!(hint_description("一行描述"), "一行描述");
-        assert_eq!(hint_description("第一行\n第二行"), "第一行", "only the first line is shown");
+        assert_eq!(
+            hint_description("第一行\n第二行"),
+            "第一行",
+            "only the first line is shown"
+        );
 
         let long = "字".repeat(50);
         let out = hint_description(&long);
-        assert!(out.ends_with("..."), "an over-long description must be elided: {out}");
+        assert!(
+            out.ends_with("..."),
+            "an over-long description must be elided: {out}"
+        );
         assert_eq!(
             out.chars().count(),
             33,
@@ -9420,11 +10413,8 @@ legacy body
 
     impl SeqScratch {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "gwork-seq-test-{}-{}",
-                tag,
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("gwork-seq-test-{}-{}", tag, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -9451,7 +10441,7 @@ legacy body
             ),
             Frame::agent_start(session_id, "explore", "调研", "inv_1", false),
             Frame::agent_end(session_id, "explore", "调研", "inv_1", true, "done", false),
-            Frame::user_input(session_id, "loop prompt", "loop"),
+            Frame::user_input(session_id, "scheduled prompt", "scheduled"),
         ]
     }
 
@@ -9499,7 +10489,11 @@ legacy body
         // Foreign low seq (forwarded sub-agent frame numbered from its own
         // `start_seq: 0` counter). Leaving it alone rewinds the parent stream.
         let foreign = Frame::agent_start("s", "explore", "d", "i1", false).seq(0);
-        assert_eq!(foreign.event_seq, Some(0), "precondition: foreign numbering");
+        assert_eq!(
+            foreign.event_seq,
+            Some(0),
+            "precondition: foreign numbering"
+        );
         let restamped = stamp_seq(&counter, foreign);
         assert_eq!(
             restamped.event_seq,
@@ -9565,7 +10559,10 @@ legacy body
         // Control: the same five frames WITHOUT the exit stamp. This is what the
         // stream file used to contain.
         let ctrl_id = "work-seq-control";
-        let ctrl_user = Frame::new("user").session(ctrl_id).text("please run it").seq(0);
+        let ctrl_user = Frame::new("user")
+            .session(ctrl_id)
+            .text("please run it")
+            .seq(0);
         store.append_stream_frame(ctrl_id, &ctrl_user);
         for frame in direct_send_frames(ctrl_id) {
             store.append_stream_frame(ctrl_id, &frame);
@@ -9752,8 +10749,16 @@ legacy body
         assert_eq!(hitl.event_seq, None, "precondition: unstamped");
 
         let out = relay_frame(&counter, &store, id, hitl);
-        assert_eq!(out.event_seq, Some(7), "the broadcast copy carries the new seq");
-        assert_eq!(counter.load(Ordering::SeqCst), 8, "the counter advanced exactly once");
+        assert_eq!(
+            out.event_seq,
+            Some(7),
+            "the broadcast copy carries the new seq"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            8,
+            "the counter advanced exactly once"
+        );
 
         // And the persisted copy must carry it too — this is the ordering that
         // matters. Stamping after the write would leave the file unstamped while
@@ -9776,7 +10781,12 @@ legacy body
             "a foreign seq must be replaced by the parent's numbering"
         );
         let seqs = event_seqs(&store.load_stream_frames(id));
-        assert_eq!(seqs, vec![7, 8], "the file stays strictly increasing: {:?}", seqs);
+        assert_eq!(
+            seqs,
+            vec![7, 8],
+            "the file stays strictly increasing: {:?}",
+            seqs
+        );
     }
 
     /// `stamp_all` is the slash-command numbering path. Those frames are broadcast
@@ -9791,8 +10801,17 @@ legacy body
 
         let stamped = stamp_all(&counter, frames);
         let seqs: Vec<i64> = stamped.iter().map(|f| f.event_seq.unwrap()).collect();
-        assert_eq!(seqs, vec![30, 31], "numbered in order from the counter: {:?}", seqs);
-        assert_eq!(counter.load(Ordering::SeqCst), 32, "one number consumed per frame");
+        assert_eq!(
+            seqs,
+            vec![30, 31],
+            "numbered in order from the counter: {:?}",
+            seqs
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            32,
+            "one number consumed per frame"
+        );
 
         let types: Vec<&str> = stamped.iter().map(|f| f.frame_type.as_str()).collect();
         assert_eq!(
@@ -9812,7 +10831,7 @@ legacy body
         // Both forwarders are pinned by one loop, because they must satisfy exactly
         // the same contract and a rule written twice drifts.
         let src = include_str!("mod.rs");
-        let loop_src = include_str!("loop_runner.rs");
+        let scheduled_src = include_str!("scheduled_runner.rs");
 
         // The window must start where a hoisted binding could actually sit. Anchoring
         // it at the `tokio::spawn` line — as this guard originally did — left the
@@ -9827,10 +10846,7 @@ legacy body
         // literal would match its own definition and the uniqueness count would fail
         // (or, for the other needles, inflate every count in this guard).
         let capture = format!("let {} = {}.clone();", "state_fwd", "state");
-        let loop_head = format!(
-            "while let Some(frame) = {}.recv().await {{",
-            "frame_rx"
-        );
+        let loop_head = format!("while let Some(frame) = {}.recv().await {{", "frame_rx");
         let store_call = format!("{}(&state_fwd, &sid_fwd)", "store_for");
         let relay_call = format!("{}(", "relay_frame");
         let hoisted = format!("let {}", "store_fwd");
@@ -9845,7 +10861,7 @@ legacy body
             &src[start..end]
         }
 
-        for (name, text) in [("server/mod.rs", src), ("loop_runner.rs", loop_src)] {
+        for (name, text) in [("server/mod.rs", src), ("scheduled_runner.rs", scheduled_src)] {
             assert_eq!(
                 text.matches(&capture).count(),
                 1,
@@ -9922,42 +10938,42 @@ legacy body
         // stamp」，与用哪个构造函数、写成几行都无关。
         // 故改为**判据**而非字面量：`user_frame` 的赋值表达式里必须出现 `stamp_seq(`，
         // 且其后紧跟 `Frame::user_input` 家族（`user_input(` 或 `user_input_in(`）。
-        let user_frame_at = loop_src
+        let user_frame_at = scheduled_src
             .find("let user_frame")
-            .expect("loop_runner must build the loop prompt frame");
-        let persist_at = loop_src[user_frame_at..]
+            .expect("scheduled_runner must build the scheduled prompt frame");
+        let persist_at = scheduled_src[user_frame_at..]
             .find("super::persist_frame(")
             .map(|i| user_frame_at + i)
-            .expect("the loop prompt frame must be persisted");
-        let user_frame_stmt = &loop_src[user_frame_at..persist_at];
+            .expect("the scheduled prompt frame must be persisted");
+        let user_frame_stmt = &scheduled_src[user_frame_at..persist_at];
         assert!(
             user_frame_stmt.contains("stamp_seq(")
                 && (user_frame_stmt.contains("Frame::user_input(")
                     || user_frame_stmt.contains("Frame::user_input_in(")),
-            "the loop prompt frame bypasses the forwarder and must be stamped inline; got: {}",
+            "the scheduled prompt frame bypasses the forwarder and must be stamped inline; got: {}",
             user_frame_stmt
         );
         let unstamped_prompt = format!("let user_frame = {}::user_input(", "Frame");
         assert!(
-            !loop_src.contains(&unstamped_prompt),
-            "the loop prompt frame must not be built unstamped and persisted as-is"
+            !scheduled_src.contains(&unstamped_prompt),
+            "the scheduled prompt frame must not be built unstamped and persisted as-is"
         );
 
         // 【2026-12-18 code review P0】任务工作空间的绑定必须先过归属守卫。
         //
         // `runtime_session_id` 在任务**首次执行时**生成并持久化，而本修复上线前跑过的
-        // 老任务，其 `work-*` 会话早已在**全局区**落盘。若 loop_runner 无条件
+        // 老任务，其 `work-*` 会话早已在**全局区**落盘。若 scheduled_runner 无条件
         // `session_roots.bind`，`store_for` 会从此指向项目根：旧历史留在全局、新帧写进
         // 项目，而 `chat_sessions` 全局视图按 `bound_root(id).is_none()` 把它过滤掉、
         // 项目视图又只列项目目录 —— **该会话在两个视图里都不出现，侧栏彻底消失**。
         // 这正是 `bind_session_cwd` 注释里记录的那个错位态，不能换个入口再犯一次。
         //
         // 锁的是**形状**（守卫必须在 bind 之前被查询），不是某一行文案。
-        let bind_at = loop_src
+        let bind_at = scheduled_src
             .find("session_roots.bind(")
-            .expect("loop_runner must bind the task workspace to the runtime session");
+            .expect("scheduled_runner must bind the task workspace to the runtime session");
         // 守卫调用必须在同一次 if-let 链里、且出现在 bind 之前。
-        let owner_guard_at = loop_src
+        let owner_guard_at = scheduled_src
             .find("session_has_owner(")
             .expect("the loop workspace binding must consult session_has_owner before binding");
         assert!(
@@ -9981,7 +10997,7 @@ legacy body
         // file as a contiguous string while still matching the real call sites.
         let rewind_needle = format!("{}.store({}", "seq_counter", "result.next_seq");
         let advance_needle = format!("{}(&seq_counter, {})", "advance_counter", "result.next_seq");
-        for (name, body) in [("server/mod.rs", src), ("loop_runner.rs", loop_src)] {
+        for (name, body) in [("server/mod.rs", src), ("scheduled_runner.rs", scheduled_src)] {
             assert!(
                 !body.contains(&rewind_needle),
                 "{} must advance the counter, never rewind it to ReAct's frame count",
@@ -10024,7 +11040,9 @@ legacy body
              background sub-agent forwarder and rewinds the session sequence"
         );
         assert_eq!(
-            slash_body.matches("emit(state, session_id, &seq_counter,").count(),
+            slash_body
+                .matches("emit(state, session_id, &seq_counter,")
+                .count(),
             5,
             "all five command outcomes must number through the atomic funnel"
         );
@@ -10067,7 +11085,8 @@ legacy body
                             "multiSelect": true,
                             "options": [{"label": "A"}, {"label": "B"}]
                         }]
-                    }).to_string(),
+                    })
+                    .to_string(),
                 },
             }]),
         ];
@@ -10092,11 +11111,16 @@ legacy body
         let sp = question_sp("[]".into());
         assert!(pending_question_data(&sp).is_none());
         // tool_call 存在但参数无 questions → null。
-        let msgs = vec![ChatMessage::assistant_with_tools(vec![crate::llm::types::ToolCall {
-            id: "call-q".into(),
-            call_type: "function".into(),
-            function: crate::llm::types::FunctionCall { name: "ask_user".into(), arguments: "{}".into() },
-        }])];
+        let msgs = vec![ChatMessage::assistant_with_tools(vec![
+            crate::llm::types::ToolCall {
+                id: "call-q".into(),
+                call_type: "function".into(),
+                function: crate::llm::types::FunctionCall {
+                    name: "ask_user".into(),
+                    arguments: "{}".into(),
+                },
+            },
+        ])];
         let sp2 = question_sp(serde_json::to_string(&msgs).unwrap());
         assert!(pending_question_data(&sp2).is_none());
     }
@@ -10179,7 +11203,7 @@ legacy body
         );
     }
 
-    /// No id supplied (older clients, IM/Loop sources) → the key is absent
+    /// No id supplied (older clients, IM/Scheduled sources) → the key is absent
     /// rather than empty, and every client renders the bubble. The sender then
     /// falls back to its tail-text guard.
     #[test]
@@ -10230,8 +11254,12 @@ legacy body
         );
         // Persist before broadcast: a client reconnecting between the two would
         // otherwise see a seq the stream file does not carry yet.
-        let persist_at = body.find("persist_frame(&state, &session_id, &user_frame)").unwrap();
-        let broadcast_at = body.find("broadcast_frame(&state, &session_id, user_frame)").unwrap();
+        let persist_at = body
+            .find("persist_frame(&state, &session_id, &user_frame)")
+            .unwrap();
+        let broadcast_at = body
+            .find("broadcast_frame(&state, &session_id, user_frame)")
+            .unwrap();
         assert!(
             persist_at < broadcast_at,
             "the frame must be persisted before it is broadcast"

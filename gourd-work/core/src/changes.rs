@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,6 +72,61 @@ pub struct ChangeEntry {
     pub additions: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletions: Option<i64>,
+}
+
+#[derive(Debug)]
+struct SessionLifetime {
+    active: usize,
+    removed: bool,
+}
+
+#[derive(Debug)]
+struct SessionBarrier {
+    state: Mutex<SessionLifetime>,
+    changed: Condvar,
+}
+
+struct SessionGuard {
+    barrier: Arc<SessionBarrier>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut state = self.barrier.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active -= 1;
+        self.barrier.changed.notify_all();
+    }
+}
+
+impl SessionBarrier {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SessionLifetime {
+                active: 0,
+                removed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> Option<SessionGuard> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.removed {
+            return None;
+        }
+        state.active += 1;
+        Some(SessionGuard {
+            barrier: self.clone(),
+        })
+    }
+
+    fn remove(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.removed = true;
+        while state.active != 0 {
+            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
 }
 
 /// A run manifest.
@@ -148,6 +203,9 @@ pub struct ChangeLedger {
     /// push one entry, and the second `save` silently drops the first — the
     /// original "clearly changed files but no card" symptom reappears.
     run_muts: RwLock<HashMap<(String, String), Arc<Mutex<()>>>>,
+    /// Per-session lifetime barriers. Tombstones remain after removal, so an
+    /// old caller cannot recreate storage under the deleted id.
+    session_barriers: RwLock<HashMap<String, Arc<SessionBarrier>>>,
     /// Process start (ms). `finalize_orphans` may only close manifests that
     /// were last touched BEFORE this process started: those are the remnants of
     /// a killed prior process. Every manifest this process wrote — an active
@@ -165,8 +223,7 @@ pub struct ChangeLedger {
 /// Java records exactly this sentence in `incompleteReasons`; keep it identical
 /// so the two kernels persist the same contract field (no longer rendered — see
 /// the product note on [`Manifest::incomplete_reasons`]).
-pub const BASH_INCOMPLETE_REASON: &str =
-    "bash was invoked and may have changed untracked files";
+pub const BASH_INCOMPLETE_REASON: &str = "bash was invoked and may have changed untracked files";
 
 /// Cap on [`Manifest::incomplete_reasons`] (Java `MAX_INCOMPLETE_REASONS`).
 ///
@@ -201,8 +258,87 @@ impl ChangeLedger {
             run_roots: RwLock::new(HashMap::new()),
             run_aliases: RwLock::new(HashMap::new()),
             run_muts: RwLock::new(HashMap::new()),
+            session_barriers: RwLock::new(HashMap::new()),
             process_started_ms: now_ms(),
             tmp_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn session_barrier(&self, session_id: &str) -> Option<Arc<SessionBarrier>> {
+        if let Ok(map) = self.session_barriers.read() {
+            if let Some(barrier) = map.get(session_id) {
+                return Some(barrier.clone());
+            }
+        }
+        let mut map = self
+            .session_barriers
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        // Check under the map lock too: a stale caller may have passed its first
+        // filesystem check before remove persisted the tombstone and reclaimed
+        // this barrier from the map.
+        if self.session_is_removed(session_id) {
+            return None;
+        }
+        Some(
+            map.entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(SessionBarrier::new()))
+                .clone(),
+        )
+    }
+
+    fn session_tombstone_path(&self, session_id: &str) -> PathBuf {
+        let hash = hex::encode(Sha256::digest(session_id.as_bytes()));
+        self.workspace
+            .join(".gwork")
+            .join("sessions")
+            .join(".deleted")
+            .join(hash)
+    }
+
+    fn session_is_removed(&self, session_id: &str) -> bool {
+        self.session_tombstone_path(session_id).exists()
+    }
+
+    fn persist_session_tombstone(&self, session_id: &str) {
+        let marker = self.session_tombstone_path(session_id);
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(marker, b"deleted");
+    }
+
+    fn enter_session(&self, session_id: &str) -> Option<SessionGuard> {
+        if self.session_is_removed(session_id) {
+            return None;
+        }
+        let barrier = self.session_barrier(session_id)?;
+        // Check again after map lookup: removal may have persisted its marker and
+        // reclaimed the barrier between the first check and this lookup.
+        if self.session_is_removed(session_id) {
+            return None;
+        }
+        barrier.enter()
+    }
+
+    /// Explicitly start a new lifecycle for an id which was removed. This is
+    /// deliberately separate from ordinary writers: stale callbacks remain
+    /// rejected until the owner explicitly recreates the session.
+    pub fn recreate_session(&self, session_id: &str) {
+        let mut map = self
+            .session_barriers
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let replace = map
+            .get(session_id)
+            .map(|b| {
+                let state = b.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.removed && state.active == 0
+            })
+            .unwrap_or(true);
+        if replace {
+            let _ = std::fs::remove_file(self.session_tombstone_path(session_id));
+            map.insert(session_id.to_string(), Arc::new(SessionBarrier::new()));
         }
     }
 
@@ -219,7 +355,9 @@ impl ChangeLedger {
             Ok(m) => m,
             Err(p) => p.into_inner(),
         };
-        map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Resolve an alias chain to its root. Nested sub-agents used to inherit a
@@ -250,6 +388,12 @@ impl ChangeLedger {
         parent_session: &str,
         parent_run: &str,
     ) {
+        let Some(_child_guard) = self.enter_session(child_session) else {
+            return;
+        };
+        let Some(_parent_guard) = self.enter_session(parent_session) else {
+            return;
+        };
         if let Ok(mut map) = self.run_aliases.write() {
             map.insert(
                 (child_session.to_string(), child_run.to_string()),
@@ -335,7 +479,9 @@ impl ChangeLedger {
         for c in rel.components() {
             match c {
                 std::path::Component::Normal(s) => {
-                    if !out.is_empty() { out.push('/'); }
+                    if !out.is_empty() {
+                        out.push('/');
+                    }
                     out.push_str(&s.to_string_lossy());
                 }
                 std::path::Component::ParentDir => {
@@ -388,6 +534,9 @@ impl ChangeLedger {
     }
 
     fn save_manifest(&self, session_id: &str, manifest: &Manifest) -> anyhow::Result<()> {
+        let _session_guard = self
+            .enter_session(session_id)
+            .ok_or_else(|| anyhow::anyhow!("session was removed"))?;
         let path = self.manifest_path(session_id, &manifest.run_id);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -434,6 +583,7 @@ impl ChangeLedger {
             return None;
         }
         let (sid, _rid, root) = self.capture_root(session_id, run_id);
+        let _session_guard = self.enter_session(&sid)?;
         let rel = Self::normalize_rel(&root, rel_path);
         if rel.is_empty() || ephemeral::is_ephemeral_relative(&rel, false) {
             return None;
@@ -445,10 +595,16 @@ impl ChangeLedger {
 
     fn snapshot(&self, session_id: &str, abs: &Path) -> FileState {
         if !abs.is_file() {
-            return FileState { exists: false, ..Default::default() };
+            return FileState {
+                exists: false,
+                ..Default::default()
+            };
         }
         let Ok(bytes) = std::fs::read(abs) else {
-            return FileState { exists: true, ..Default::default() };
+            return FileState {
+                exists: true,
+                ..Default::default()
+            };
         };
         let hash = hex::encode(Sha256::digest(&bytes));
         let binary = looks_binary(&bytes);
@@ -463,7 +619,12 @@ impl ChangeLedger {
                 let _ = std::fs::write(&blob, &bytes);
             }
         }
-        FileState { exists: true, hash, binary, content_skipped }
+        FileState {
+            exists: true,
+            hash,
+            binary,
+            content_skipped,
+        }
     }
 
     /// Line additions/deletions between two snapshots. Ported 1:1 from the Java
@@ -481,7 +642,11 @@ impl ChangeLedger {
             return (0, 0);
         }
         if !before.exists {
-            let text = if after.exists { self.read_blob_text(session_id, &after.hash) } else { String::new() };
+            let text = if after.exists {
+                self.read_blob_text(session_id, &after.hash)
+            } else {
+                String::new()
+            };
             return (split_lines(&text).len() as i64, 0);
         }
         if !after.exists {
@@ -513,13 +678,18 @@ impl ChangeLedger {
             return Ok(());
         }
         let (sid, rid) = self.target(session_id, run_id);
+        let _session_guard = self
+            .enter_session(&sid)
+            .ok_or_else(|| anyhow::anyhow!("session was removed"))?;
         // Serialize with every other writer on this manifest. Parallel
         // sub-agents alias to the same parent run; without this lock two
         // `record` calls load the same revision, push one entry each, and the
         // last save silently discards the other change.
         let _lock_arc = self.run_lock(&sid, &rid);
         let _guard = _lock_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let mut manifest = self.load_manifest(&sid, &rid).unwrap_or_else(|| self.blank_manifest(&sid, &rid));
+        let mut manifest = self
+            .load_manifest(&sid, &rid)
+            .unwrap_or_else(|| self.blank_manifest(&sid, &rid));
         let root = self.tree_root(&sid, Some(&manifest));
         let rel = Self::normalize_rel(&root, rel_path);
         if rel.is_empty() || ephemeral::is_ephemeral_relative(&rel, false) {
@@ -575,9 +745,13 @@ impl ChangeLedger {
     /// Java's ledger writes the same `incompleteReasons` sentence.
     pub fn note_bash(&self, session_id: &str, run_id: &str) {
         let (sid, rid, root) = self.capture_root(session_id, run_id);
+        let Some(_session_guard) = self.enter_session(&sid) else {
+            return;
+        };
         let _lock_arc = self.run_lock(&sid, &rid);
         let _guard = _lock_arc.lock().unwrap_or_else(|p| p.into_inner());
-        let mut manifest = self.load_manifest(&sid, &rid)
+        let mut manifest = self
+            .load_manifest(&sid, &rid)
             .unwrap_or_else(|| self.blank_manifest(&sid, &rid));
         let reasons_before = manifest.incomplete_reasons.len();
         let was_incomplete = manifest.possibly_incomplete;
@@ -591,7 +765,8 @@ impl ChangeLedger {
         // `revision <= previousRevision` gate must accept that later frame.
         // Rust publishes one terminal frame per run, so repeated bash calls in
         // one run still produce a single warning; the extra bumps are harmless.
-        if !was_incomplete || manifest.incomplete_reasons.len() != reasons_before
+        if !was_incomplete
+            || manifest.incomplete_reasons.len() != reasons_before
             || manifest.revision == 0
         {
             manifest.revision += 1;
@@ -622,6 +797,7 @@ impl ChangeLedger {
     /// termination was recorded as a clean `READY`.
     pub fn finish(&self, session_id: &str, run_id: &str, clean: bool) -> Option<serde_json::Value> {
         let (sid, rid) = self.target(session_id, run_id);
+        let _session_guard = self.enter_session(&sid)?;
         let _lock_arc = self.run_lock(&sid, &rid);
         let _guard = _lock_arc.lock().unwrap_or_else(|p| p.into_inner());
         let mut manifest = self.load_manifest(&sid, &rid)?;
@@ -670,6 +846,9 @@ impl ChangeLedger {
     /// the whole task (before + after suspension), with undo covering both halves.
     pub fn reopen(&self, session_id: &str, run_id: &str) {
         let (sid, rid) = self.target(session_id, run_id);
+        let Some(_session_guard) = self.enter_session(&sid) else {
+            return;
+        };
         let _lock_arc = self.run_lock(&sid, &rid);
         let _guard = _lock_arc.lock().unwrap_or_else(|p| p.into_inner());
         let Some(mut manifest) = self.load_manifest(&sid, &rid) else {
@@ -712,6 +891,9 @@ impl ChangeLedger {
     }
 
     fn summarize_blocking(&self, session_id: &str, run_id: &str) -> serde_json::Value {
+        let Some(_session_guard) = self.enter_session(session_id) else {
+            return serde_json::json!({ "status": "NOT_FOUND" });
+        };
         let Some(mut manifest) = self.load_manifest(session_id, run_id) else {
             return serde_json::json!({ "status": "NOT_FOUND" });
         };
@@ -857,10 +1039,12 @@ impl ChangeLedger {
         });
         if !binary {
             if entry.before.exists {
-                resp["before"] = serde_json::json!(self.read_blob_text(session_id, &entry.before.hash));
+                resp["before"] =
+                    serde_json::json!(self.read_blob_text(session_id, &entry.before.hash));
             }
             if entry.after.exists {
-                resp["after"] = serde_json::json!(self.read_blob_text(session_id, &entry.after.hash));
+                resp["after"] =
+                    serde_json::json!(self.read_blob_text(session_id, &entry.after.hash));
             }
         }
         resp
@@ -888,6 +1072,9 @@ impl ChangeLedger {
     }
 
     fn list_session_blocking(&self, session_id: &str) -> serde_json::Value {
+        let Some(_session_guard) = self.enter_session(session_id) else {
+            return serde_json::json!({ "status": "NOT_FOUND" });
+        };
         let manifests_dir = self.base_dir(session_id).join("manifests");
         let mut runs: Vec<Manifest> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&manifests_dir) {
@@ -970,7 +1157,10 @@ impl ChangeLedger {
         run_summaries.reverse();
         let mut files: Vec<serde_json::Value> = merged.into_values().collect();
         files.sort_by(|a, b| {
-            a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or(""))
+            a["path"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["path"].as_str().unwrap_or(""))
         });
         // Session-level totals: sum over the merged (de-duplicated) files, exactly
         // as the Java `sessionLedgerResult` does — NOT over every run entry, which
@@ -1001,12 +1191,7 @@ impl ChangeLedger {
     }
 
     /// Undo a single file: restore its "before" blob content.
-    pub fn undo_file(
-        &self,
-        session_id: &str,
-        run_id: &str,
-        rel_path: &str,
-    ) -> serde_json::Value {
+    pub fn undo_file(&self, session_id: &str, run_id: &str, rel_path: &str) -> serde_json::Value {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
         let rel_path = rel_path.to_string();
@@ -1020,22 +1205,26 @@ impl ChangeLedger {
         run_id: &str,
         rel_path: &str,
     ) -> serde_json::Value {
-        let Some(mut manifest) = self.load_manifest(session_id, run_id) else {
+        let (sid, rid) = self.target(session_id, run_id);
+        let Some(_session_guard) = self.enter_session(&sid) else {
             return serde_json::json!({ "status": "NOT_FOUND" });
         };
-        let root = self.tree_root(session_id, Some(&manifest));
+        let Some(mut manifest) = self.load_manifest(&sid, &rid) else {
+            return serde_json::json!({ "status": "NOT_FOUND" });
+        };
+        let root = self.tree_root(&sid, Some(&manifest));
         let Some(entry) = manifest.entries.iter_mut().find(|e| e.path == rel_path) else {
             return serde_json::json!({ "status": "NOT_FOUND" });
         };
         let abs = root.join(rel_path);
         // Conflict pre-check: current content must match "after"
-        let current = self.snapshot(session_id, &abs);
+        let current = self.snapshot(&sid, &abs);
         if entry.after.exists && current.exists && current.hash != entry.after.hash {
             return serde_json::json!({ "status": "CONFLICT" });
         }
         // Restore
         if entry.before.exists {
-            let content = self.read_blob_text(session_id, &entry.before.hash);
+            let content = self.read_blob_text(&sid, &entry.before.hash);
             if let Some(parent) = abs.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1049,8 +1238,8 @@ impl ChangeLedger {
         manifest.last_status = "UNDONE".into();
         manifest.revision += 1;
         manifest.updated_at = now_ms();
-        let _ = self.save_manifest(session_id, &manifest);
-        serde_json::json!({ "status": "OK", "summary": self.summarize_blocking(session_id, run_id) })
+        let _ = self.save_manifest(&sid, &manifest);
+        serde_json::json!({ "status": "OK", "summary": self.summarize_blocking(&sid, &rid) })
     }
 
     /// Undo an entire run.
@@ -1084,17 +1273,21 @@ impl ChangeLedger {
     }
 
     fn reapply_run_blocking(&self, session_id: &str, run_id: &str) -> serde_json::Value {
-        let Some(mut manifest) = self.load_manifest(session_id, run_id) else {
+        let (sid, rid) = self.target(session_id, run_id);
+        let Some(_session_guard) = self.enter_session(&sid) else {
             return serde_json::json!({ "status": "NOT_FOUND" });
         };
-        let root = self.tree_root(session_id, Some(&manifest));
+        let Some(mut manifest) = self.load_manifest(&sid, &rid) else {
+            return serde_json::json!({ "status": "NOT_FOUND" });
+        };
+        let root = self.tree_root(&sid, Some(&manifest));
         for entry in manifest.entries.iter_mut() {
             if !entry.undone {
                 continue;
             }
             let abs = root.join(&entry.path);
             if entry.after.exists {
-                let content = self.read_blob_text(session_id, &entry.after.hash);
+                let content = self.read_blob_text(&sid, &entry.after.hash);
                 if let Some(parent) = abs.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1107,23 +1300,83 @@ impl ChangeLedger {
         manifest.last_status = "REAPPLIED".into();
         manifest.revision += 1;
         manifest.updated_at = now_ms();
-        let _ = self.save_manifest(session_id, &manifest);
-        serde_json::json!({ "status": "OK", "summary": self.summarize_blocking(session_id, run_id) })
+        let _ = self.save_manifest(&sid, &manifest);
+        serde_json::json!({ "status": "OK", "summary": self.summarize_blocking(&sid, &rid) })
     }
 
     /// Remove all change data for a session.
     pub fn remove_session(&self, session_id: &str) {
+        // Mark the tombstone and wait for every operation which already entered.
+        // No filesystem work happens before this barrier, so a completed remove
+        // cannot race a late blob or manifest write.
+        let Some(barrier) = self.session_barrier(session_id) else {
+            return;
+        };
+        barrier.remove();
+        self.persist_session_tombstone(session_id);
+        // Alias registration also enters the parent lifecycle, so after the
+        // barrier drains this snapshot includes every alias that could exist.
+        let alias_children: Vec<String> = self
+            .run_aliases
+            .read()
+            .map(|map| {
+                let mut descendants = vec![session_id.to_string()];
+                loop {
+                    let next: Vec<String> = map
+                        .iter()
+                        .filter(|((child, _), (parent, _))| {
+                            descendants.contains(parent) && !descendants.contains(child)
+                        })
+                        .map(|((child, _), _)| child.clone())
+                        .collect();
+                    if next.is_empty() {
+                        break;
+                    }
+                    descendants.extend(next);
+                }
+                descendants
+                    .into_iter()
+                    .filter(|id| id != session_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Once aliases are removed, stale synthetic-session callbacks would
+        // otherwise resolve to the child id and create a fresh child ledger.
+        for child in &alias_children {
+            if let Some(child_barrier) = self.session_barrier(child) {
+                child_barrier.remove();
+                self.persist_session_tombstone(child);
+            }
+        }
         let dir = self.base_dir(session_id);
         let _ = std::fs::remove_dir_all(&dir);
         if let Ok(mut map) = self.run_roots.write() {
             map.remove(session_id);
         }
         if let Ok(mut map) = self.run_aliases.write() {
-            // Alias keys are synthetic `sub-*` ids; the session being removed is
-            // the PARENT. Drop both halves so a long-lived desktop process with
-            // many delegated tasks does not accumulate stale aliases.
             map.retain(|(child, _), (parent, _)| child != session_id && parent != session_id);
         }
+        // The on-disk tombstone blocks construction of a fresh barrier. It is
+        // now safe to reclaim this process-local entry; any already cloned Arc
+        // remains removed and cannot enter a new operation.
+        if let Ok(mut map) = self.session_barriers.write() {
+            if map
+                .get(session_id)
+                .map(|current| Arc::ptr_eq(current, &barrier))
+                .unwrap_or(false)
+            {
+                map.remove(session_id);
+            }
+            for child in &alias_children {
+                if let Some(child_barrier) = map.get(child) {
+                    if Arc::strong_count(child_barrier) == 1 {
+                        map.remove(child);
+                    }
+                }
+            }
+        }
+        // Do not evict run locks here: stale clones may still exist and an
+        // operation must never obtain a second lock for the same manifest key.
     }
 
     /// Publish a final snapshot for manifests that were captured but never
@@ -1140,6 +1393,9 @@ impl ChangeLedger {
     /// concurrent loop run, or a just-`reopen`ed resume segment — sweeping it
     /// flips `ready` early and the real `finish()` then drops its final frame.
     pub fn finalize_orphans(&self, session_id: &str) -> Vec<serde_json::Value> {
+        let Some(_session_guard) = self.enter_session(session_id) else {
+            return Vec::new();
+        };
         let dir = self.base_dir(session_id).join("manifests");
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return Vec::new();
@@ -1185,7 +1441,13 @@ impl ChangeLedger {
 
 fn safe_segment(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -1238,7 +1500,8 @@ fn line_delta(before: &[&str], after: &[&str]) -> (i64, i64) {
     while start < before_end && start < after_end && before[start] == after[start] {
         start += 1;
     }
-    while before_end > start && after_end > start && before[before_end - 1] == after[after_end - 1] {
+    while before_end > start && after_end > start && before[before_end - 1] == after[after_end - 1]
+    {
         before_end -= 1;
         after_end -= 1;
     }
@@ -1362,9 +1625,69 @@ mod tests {
     }
 
     fn temp_workspace(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gwork-changes-{}-{}", tag, uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("gwork-changes-{}-{}", tag, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn remove_session_preserves_run_locks_for_correctness() {
+        let ws = temp_workspace("remove-locks");
+        let ledger = ChangeLedger::new(ws.clone());
+        let active = Arc::new(Mutex::new(()));
+        let idle = Arc::new(Mutex::new(()));
+        {
+            let mut locks = ledger.run_muts.write().unwrap();
+            locks.insert(("gone".into(), "idle".into()), idle.clone());
+            locks.insert(("gone".into(), "active".into()), active.clone());
+        }
+        ledger.remove_session("gone");
+        let locks = ledger.run_muts.read().unwrap();
+        assert!(Arc::ptr_eq(&locks[&("gone".into(), "idle".into())], &idle));
+        assert!(Arc::ptr_eq(
+            &locks[&("gone".into(), "active".into())],
+            &active
+        ));
+        drop(locks);
+        // Lock identity is retained so stale clones can never race a second lock.
+        assert!(Arc::ptr_eq(&ledger.run_lock("gone", "idle"), &idle));
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn remove_waits_for_active_guard_and_rejects_late_writes() {
+        let ws = temp_workspace("remove-barrier");
+        let ledger = Arc::new(ChangeLedger::new(ws.clone()));
+        let active = ledger.enter_session("gone").expect("session starts live");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let remover = {
+            let ledger = ledger.clone();
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                ledger.remove_session("gone");
+                done_tx.send(()).unwrap();
+            })
+        };
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "remove must wait while a lifecycle guard is active"
+        );
+        drop(active);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        remover.join().unwrap();
+
+        // This is the stale writer arriving after remove returned. Neither its
+        // manifest nor its blobs may recreate the deleted session directory.
+        ledger.note_bash("gone", "late-run");
+        assert!(!ledger.base_dir("gone").exists());
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     // ── regressions from the self-review of the file-changes fix ──────────────
@@ -1389,14 +1712,25 @@ mod tests {
             let w = ws.clone();
             handles.push(std::thread::spawn(move || {
                 let name = format!("f{i}.txt");
-                let before = l.before(&format!("sub-{i}"), &format!("sub-{i}"), &name).unwrap();
+                let before = l
+                    .before(&format!("sub-{i}"), &format!("sub-{i}"), &name)
+                    .unwrap();
                 std::fs::write(w.join(&name), format!("content {i}\n")).unwrap();
-                l.record(&format!("sub-{i}"), &format!("sub-{i}"), &name, before).unwrap();
+                l.record(&format!("sub-{i}"), &format!("sub-{i}"), &name, before)
+                    .unwrap();
             }));
         }
-        for h in handles { h.join().unwrap(); }
-        let summary = ledger.finish(sid, rid, true).expect("parent finish must publish");
-        assert_eq!(summary["fileCount"].as_u64(), Some(8), "no entry may be lost: {summary:?}");
+        for h in handles {
+            h.join().unwrap();
+        }
+        let summary = ledger
+            .finish(sid, rid, true)
+            .expect("parent finish must publish");
+        assert_eq!(
+            summary["fileCount"].as_u64(),
+            Some(8),
+            "no entry may be lost: {summary:?}"
+        );
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -1417,14 +1751,27 @@ mod tests {
         }
         let ledger = ChangeLedger::new(kernel.clone()); // no register_run_root
         let m = ledger.load_manifest("s", "r").unwrap();
-        assert_eq!(m.workspace_root, project.to_string_lossy(), "root must be persisted");
+        assert_eq!(
+            m.workspace_root,
+            project.to_string_lossy(),
+            "root must be persisted"
+        );
         let run = ledger.get_run("s", "r");
         assert_eq!(run["fileCount"].as_u64(), Some(1));
-        assert_eq!(run["files"][0]["changeType"], "MODIFIED", "before/after must come from one tree");
+        assert_eq!(
+            run["files"][0]["changeType"], "MODIFIED",
+            "before/after must come from one tree"
+        );
         let undone = ledger.undo_file("s", "r", "a.txt");
         assert_eq!(undone["status"], "OK");
-        assert_eq!(std::fs::read_to_string(project.join("a.txt")).unwrap(), "old\n");
-        assert!(!kernel.join("a.txt").exists(), "undo must not write to the kernel tree");
+        assert_eq!(
+            std::fs::read_to_string(project.join("a.txt")).unwrap(),
+            "old\n"
+        );
+        assert!(
+            !kernel.join("a.txt").exists(),
+            "undo must not write to the kernel tree"
+        );
         std::fs::remove_dir_all(&kernel).ok();
         std::fs::remove_dir_all(&project).ok();
     }
@@ -1439,16 +1786,23 @@ mod tests {
         // A genuine orphan from a previous process: backdate updatedAt.
         ledger.note_bash(sid, "old");
         let path = ledger.manifest_path(sid, "old");
-        let mut m: Manifest = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut m: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         m.updated_at = ledger.process_started_ms - 60_000;
         ledger.save_manifest(sid, &m).unwrap();
         let recovered = ledger.finalize_orphans(sid);
-        assert_eq!(recovered.len(), 1, "only the pre-process orphan is recovered: {recovered:?}");
+        assert_eq!(
+            recovered.len(),
+            1,
+            "only the pre-process orphan is recovered: {recovered:?}"
+        );
         assert_eq!(recovered[0]["runId"], "old");
         // The active run must still be finishable (sweeping it would have
         // flipped ready and made finish() return None).
-        assert!(ledger.finish(sid, "active", true).is_some(),
-            "an active run must NOT be swept by finalize_orphans");
+        assert!(
+            ledger.finish(sid, "active", true).is_some(),
+            "an active run must NOT be swept by finalize_orphans"
+        );
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -1463,10 +1817,17 @@ mod tests {
         ledger.alias_run("sub-b", "sub-b", "sub-a", "sub-a");
         let before = ledger.before("sub-b", "sub-b", "delegated.txt").unwrap();
         std::fs::write(ws.join("delegated.txt"), "nested\n").unwrap();
-        ledger.record("sub-b", "sub-b", "delegated.txt", before).unwrap();
-        let summary = ledger.finish("s", "real-run", true).expect("root finish publishes nested write");
+        ledger
+            .record("sub-b", "sub-b", "delegated.txt", before)
+            .unwrap();
+        let summary = ledger
+            .finish("s", "real-run", true)
+            .expect("root finish publishes nested write");
         assert_eq!(summary["fileCount"].as_u64(), Some(1), "{summary:?}");
-        assert!(!ledger.manifest_path("s", "sub-a").exists(), "no orphan manifest");
+        assert!(
+            !ledger.manifest_path("s", "sub-a").exists(),
+            "no orphan manifest"
+        );
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -1475,8 +1836,14 @@ mod tests {
         let root = Path::new("C:/Work/Proj");
         assert_eq!(ChangeLedger::normalize_rel(root, "src/a.rs"), "src/a.rs");
         // Case / slash differences must still resolve inside the tree.
-        assert_eq!(ChangeLedger::normalize_rel(root, "c:/work/proj/src/a.rs"), "src/a.rs");
-        assert_eq!(ChangeLedger::normalize_rel(root, "C:\\Work\\Proj\\src\\a.rs"), "src/a.rs");
+        assert_eq!(
+            ChangeLedger::normalize_rel(root, "c:/work/proj/src/a.rs"),
+            "src/a.rs"
+        );
+        assert_eq!(
+            ChangeLedger::normalize_rel(root, "C:\\Work\\Proj\\src\\a.rs"),
+            "src/a.rs"
+        );
         // Outside-tree absolute paths and traversal are refused (empty), so
         // undo/reapply can never write into another tree.
         assert_eq!(ChangeLedger::normalize_rel(root, "D:/other/x.rs"), "");
@@ -1522,18 +1889,32 @@ mod tests {
         ledger.record(sid, rid, rel, before).unwrap();
 
         // The kernel tree must NOT have the file — that was the old root bug.
-        assert!(!kernel.join(rel).exists(), "tools wrote into the bound project, not the kernel dir");
+        assert!(
+            !kernel.join(rel).exists(),
+            "tools wrote into the bound project, not the kernel dir"
+        );
         let run = ledger.get_run(sid, rid);
-        assert_eq!(run["fileCount"].as_u64(), Some(1), "ADDED file must be visible: {run:?}");
+        assert_eq!(
+            run["fileCount"].as_u64(),
+            Some(1),
+            "ADDED file must be visible: {run:?}"
+        );
         assert_eq!(run["files"][0]["path"], rel);
         assert_eq!(run["files"][0]["changeType"], "ADDED");
         assert_eq!(run["files"][0]["additions"], 1);
         let session = ledger.list_session(sid);
-        assert_eq!(session["fileCount"].as_u64(), Some(1), "left outputs panel reads the same manifest");
+        assert_eq!(
+            session["fileCount"].as_u64(),
+            Some(1),
+            "left outputs panel reads the same manifest"
+        );
         // Undo must restore against the bound root too.
         let undone = ledger.undo_file(sid, rid, rel);
         assert_eq!(undone["status"], "OK");
-        assert!(!project.join(rel).exists(), "undo must delete from the bound project");
+        assert!(
+            !project.join(rel).exists(),
+            "undo must delete from the bound project"
+        );
         std::fs::remove_dir_all(&kernel).ok();
         std::fs::remove_dir_all(&project).ok();
     }
@@ -1558,11 +1939,18 @@ mod tests {
         let rid = "run-abs";
         ledger.register_run_root(sid, &ws);
         let abs = ws.join("note.txt").to_string_lossy().to_string();
-        let before = ledger.before(sid, rid, &abs).expect("absolute path inside the run root must not be skipped");
+        let before = ledger
+            .before(sid, rid, &abs)
+            .expect("absolute path inside the run root must not be skipped");
         std::fs::write(ws.join("note.txt"), "hello\n").unwrap();
-        ledger.record(sid, rid, &abs, before).expect("record must accept the absolute path");
+        ledger
+            .record(sid, rid, &abs, before)
+            .expect("record must accept the absolute path");
         let run = ledger.get_run(sid, rid);
-        assert_eq!(run["files"][0]["path"], "note.txt", "absolute path must be normalised: {run:?}");
+        assert_eq!(
+            run["files"][0]["path"], "note.txt",
+            "absolute path must be normalised: {run:?}"
+        );
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -1578,7 +1966,9 @@ mod tests {
         ledger.note_bash(sid, rid);
         // Idempotent within a run: repeated bash calls must not duplicate the reason.
         ledger.note_bash(sid, rid);
-        let summary = ledger.finish(sid, rid, true).expect("bash-only run must publish a warning frame");
+        let summary = ledger
+            .finish(sid, rid, true)
+            .expect("bash-only run must publish a warning frame");
         assert_eq!(summary["fileCount"].as_u64(), Some(0));
         assert_eq!(summary["possiblyIncomplete"], true);
         let reasons = summary["incompleteReasons"].as_array().unwrap();
@@ -1602,11 +1992,17 @@ mod tests {
         ledger.register_run_root(sid, &ws);
         ledger.alias_run("sub-task1", "sub-task1", sid, rid);
 
-        let before = ledger.before("sub-task1", "sub-task1", "delegated.txt").unwrap();
+        let before = ledger
+            .before("sub-task1", "sub-task1", "delegated.txt")
+            .unwrap();
         std::fs::write(ws.join("delegated.txt"), "from sub-agent\n").unwrap();
-        ledger.record("sub-task1", "sub-task1", "delegated.txt", before).unwrap();
+        ledger
+            .record("sub-task1", "sub-task1", "delegated.txt", before)
+            .unwrap();
 
-        let summary = ledger.finish(sid, rid, true).expect("parent finish must publish sub-agent writes");
+        let summary = ledger
+            .finish(sid, rid, true)
+            .expect("parent finish must publish sub-agent writes");
         assert_eq!(summary["runId"], rid);
         assert_eq!(summary["fileCount"].as_u64(), Some(1));
         assert_eq!(summary["files"][0]["path"], "delegated.txt");
@@ -1666,7 +2062,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(manifest.entries.iter().all(|e| e.additions.is_some() && e.deletions.is_some()));
+        assert!(manifest
+            .entries
+            .iter()
+            .all(|e| e.additions.is_some() && e.deletions.is_some()));
 
         std::fs::remove_dir_all(&ws).ok();
     }
@@ -1685,7 +2084,11 @@ mod tests {
         ledger.record(sid, rid, "f.txt", before).unwrap();
 
         let summary = ledger.get_run(sid, rid);
-        assert_eq!(summary["fileCount"].as_u64(), Some(1), "path must not duplicate");
+        assert_eq!(
+            summary["fileCount"].as_u64(),
+            Some(1),
+            "path must not duplicate"
+        );
         // first-before (1 line) → last-after (3 lines): +2/-0, NOT the sum of
         // both hops (+1 then +1).
         assert_eq!(summary["additions"].as_i64(), Some(2));
@@ -1711,7 +2114,8 @@ mod tests {
             .join(sid)
             .join("file-changes/manifests")
             .join(format!("{}.json", rid));
-        let mut m: Manifest = serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        let mut m: Manifest =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
         for e in m.entries.iter_mut() {
             e.additions = None;
             e.deletions = None;
@@ -1761,7 +2165,11 @@ mod tests {
         let session = ledger.list_session(sid);
         assert_eq!(session["status"], "OK");
         let files = session["files"].as_array().unwrap();
-        assert_eq!(files.len(), 1, "one path across two runs merges into one row");
+        assert_eq!(
+            files.len(),
+            1,
+            "one path across two runs merges into one row"
+        );
         // Java semantics: state fields come from the NEWEST run (+0/-1), NOT the
         // sum of both runs' edits (+2 and -1 would double-count).
         assert_eq!(files[0]["additions"].as_i64(), Some(0));
@@ -1806,13 +2214,17 @@ mod tests {
         let rid = "run-1";
 
         // (1) dotted-underscore scratch: hidden by the naming rule alone.
-        let b1 = ledger.before(sid, rid, ".tmp_probe_x.js").unwrap_or_default();
+        let b1 = ledger
+            .before(sid, rid, ".tmp_probe_x.js")
+            .unwrap_or_default();
         std::fs::write(ws.join(".tmp_probe_x.js"), "x\n").unwrap();
         ledger.record(sid, rid, ".tmp_probe_x.js", b1).unwrap();
 
         // (2) arbitrarily-named scratch created then deleted: the naming rule
         //     does NOT cover `_mut_*`; only the net-zero rule can hide it.
-        let b2 = ledger.before(sid, rid, "_mut_probe.cjs").unwrap_or_default();
+        let b2 = ledger
+            .before(sid, rid, "_mut_probe.cjs")
+            .unwrap_or_default();
         std::fs::write(ws.join("_mut_probe.cjs"), "y\n").unwrap();
         ledger.record(sid, rid, "_mut_probe.cjs", b2).unwrap();
 
@@ -1849,8 +2261,16 @@ mod tests {
             "deleted net-zero scratch must not render as ADDED: {:?}",
             paths
         );
-        assert!(paths.iter().any(|p| p == "keep.rs"), "real ADDED on disk must show: {:?}", paths);
-        assert!(paths.iter().any(|p| p == "gone.txt"), "real deletion must show: {:?}", paths);
+        assert!(
+            paths.iter().any(|p| p == "keep.rs"),
+            "real ADDED on disk must show: {:?}",
+            paths
+        );
+        assert!(
+            paths.iter().any(|p| p == "gone.txt"),
+            "real deletion must show: {:?}",
+            paths
+        );
         let row = |p: &str| {
             run["files"]
                 .as_array()
@@ -1874,9 +2294,15 @@ mod tests {
             .iter()
             .map(|f| f["path"].as_str().unwrap().to_string())
             .collect();
-        assert!(!spaths.iter().any(|p| p == ".tmp_probe_x.js" || p == "_mut_probe.cjs"));
+        assert!(!spaths
+            .iter()
+            .any(|p| p == ".tmp_probe_x.js" || p == "_mut_probe.cjs"));
         let runs = session["runs"].as_array().unwrap();
-        assert_eq!(runs[0]["fileCount"].as_u64(), Some(2), "per-run count must match visible rows");
+        assert_eq!(
+            runs[0]["fileCount"].as_u64(),
+            Some(2),
+            "per-run count must match visible rows"
+        );
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -1888,7 +2314,9 @@ mod tests {
         let ledger = ChangeLedger::new(ws.clone());
         let sid = "s";
         let rid = "r";
-        let b = ledger.before(sid, rid, "scratch_undo.txt").unwrap_or_default();
+        let b = ledger
+            .before(sid, rid, "scratch_undo.txt")
+            .unwrap_or_default();
         std::fs::write(ws.join("scratch_undo.txt"), "a\n").unwrap();
         ledger.record(sid, rid, "scratch_undo.txt", b).unwrap();
         std::fs::remove_file(ws.join("scratch_undo.txt")).ok();
@@ -1947,7 +2375,9 @@ mod tests {
     #[test]
     fn clean_finish_marks_ready_without_the_incomplete_flag() {
         let (ws, ledger) = ledger_with_one_change("fin-clean", "s", "r");
-        let summary = ledger.finish("s", "r", true).expect("first finish must publish");
+        let summary = ledger
+            .finish("s", "r", true)
+            .expect("first finish must publish");
 
         let m = manifest_of(&ws, "s", "r");
         assert!(m.ready, "finish must set ready (it gates undo in Java)");
@@ -1956,7 +2386,10 @@ mod tests {
 
         // The published snapshot is the same shape the frontend consumes:
         // `onFileChangesChunk` bails unless `args.files` is an array.
-        assert!(summary["files"].is_array(), "summary.files must be an array");
+        assert!(
+            summary["files"].is_array(),
+            "summary.files must be an array"
+        );
         assert_eq!(summary["fileCount"].as_u64(), Some(1));
         assert_eq!(summary["additions"].as_i64(), Some(1));
         std::fs::remove_dir_all(&ws).ok();
@@ -1968,12 +2401,17 @@ mod tests {
         // left the last writes unrecorded, so the UI must be able to say so —
         // while undo stays available (ready=true).
         let (ws, ledger) = ledger_with_one_change("fin-dirty", "s", "r");
-        let summary = ledger.finish("s", "r", false).expect("first finish must publish");
+        let summary = ledger
+            .finish("s", "r", false)
+            .expect("first finish must publish");
 
         let m = manifest_of(&ws, "s", "r");
         assert!(m.ready, "abnormal finish must still unlock undo");
         assert_eq!(m.last_status, "INCOMPLETE");
-        assert!(m.possibly_incomplete, "abnormal finish must set the warning flag");
+        assert!(
+            m.possibly_incomplete,
+            "abnormal finish must set the warning flag"
+        );
         assert_eq!(summary["possiblyIncomplete"], serde_json::json!(true));
         std::fs::remove_dir_all(&ws).ok();
     }
@@ -1987,11 +2425,15 @@ mod tests {
         let (ws, ledger) = ledger_with_one_change("fin-reason", "s", "r");
         let summary = ledger.finish("s", "r", false).expect("publish");
 
-        let reasons = summary["incompleteReasons"].as_array().expect("must be an array");
+        let reasons = summary["incompleteReasons"]
+            .as_array()
+            .expect("must be an array");
         assert_eq!(reasons.len(), 1, "exactly one reason: {:?}", reasons);
         assert_eq!(
             reasons[0],
-            serde_json::json!("run terminated abnormally or was stopped; the last writes may not be tracked")
+            serde_json::json!(
+                "run terminated abnormally or was stopped; the last writes may not be tracked"
+            )
         );
         // It must be persisted, not just present in the published snapshot — a
         // later page load reads the manifest, not the frame.
@@ -2007,8 +2449,14 @@ mod tests {
         // on every normal run, so always emit the (empty) array.
         let (_ws, ledger) = ledger_with_one_change("fin-noreason", "s", "r");
         let summary = ledger.finish("s", "r", true).expect("publish");
-        let reasons = summary["incompleteReasons"].as_array().expect("must be an array");
-        assert!(reasons.is_empty(), "a clean finish must not warn: {:?}", reasons);
+        let reasons = summary["incompleteReasons"]
+            .as_array()
+            .expect("must be an array");
+        assert!(
+            reasons.is_empty(),
+            "a clean finish must not warn: {:?}",
+            reasons
+        );
         std::fs::remove_dir_all(&_ws).ok();
     }
 
@@ -2042,15 +2490,24 @@ mod tests {
         std::fs::write(ws.join("g.txt"), "x\ny\n").unwrap();
         ledger.record("s", "r", "g.txt", before).unwrap();
 
-        let second = ledger.finish("s", "r", true).expect("resume finish must publish");
-        assert_eq!(second["fileCount"].as_u64(), Some(2), "both halves must be in one card");
+        let second = ledger
+            .finish("s", "r", true)
+            .expect("resume finish must publish");
+        assert_eq!(
+            second["fileCount"].as_u64(),
+            Some(2),
+            "both halves must be in one card"
+        );
         let paths: Vec<&str> = second["files"]
             .as_array()
             .unwrap()
             .iter()
             .map(|f| f["path"].as_str().unwrap())
             .collect();
-        assert!(paths.contains(&"f.txt") && paths.contains(&"g.txt"), "got {paths:?}");
+        assert!(
+            paths.contains(&"f.txt") && paths.contains(&"g.txt"),
+            "got {paths:?}"
+        );
         assert!(
             second["revision"].as_u64().unwrap() > first["revision"].as_u64().unwrap(),
             "frontend upsert drops a snapshot whose revision did not advance"
@@ -2065,7 +2522,9 @@ mod tests {
         let (ws, ledger) = ledger_with_one_change("reopen-no-write", "s", "r");
         let first = ledger.finish("s", "r", true).unwrap();
         ledger.reopen("s", "r");
-        let second = ledger.finish("s", "r", true).expect("reopened finish must publish");
+        let second = ledger
+            .finish("s", "r", true)
+            .expect("reopened finish must publish");
         assert!(second["revision"].as_u64().unwrap() > first["revision"].as_u64().unwrap());
         assert_eq!(second["fileCount"].as_u64(), Some(1));
         // A second resume of the same (now finished) manifest must still publish:
@@ -2076,7 +2535,10 @@ mod tests {
             "a second suspend→resume cycle must still publish a final snapshot"
         );
         // ...but a plain second finish() with no reopen stays idempotent.
-        assert!(ledger.finish("s", "r", true).is_none(), "finish stays idempotent");
+        assert!(
+            ledger.finish("s", "r", true).is_none(),
+            "finish stays idempotent"
+        );
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -2111,7 +2573,10 @@ mod tests {
         ChangeLedger::add_reason(&mut m, "reason A");
         assert_eq!(m.incomplete_reasons, vec!["reason A".to_string()]);
         ChangeLedger::add_reason(&mut m, "reason B");
-        assert_eq!(m.incomplete_reasons, vec!["reason A".to_string(), "reason B".to_string()]);
+        assert_eq!(
+            m.incomplete_reasons,
+            vec!["reason A".to_string(), "reason B".to_string()]
+        );
     }
 
     #[test]
@@ -2176,7 +2641,10 @@ mod tests {
             "entries": []
         }"#;
         let m: Manifest = serde_json::from_str(legacy).expect("legacy manifest must parse");
-        assert!(m.incomplete_reasons.is_empty(), "absent field must default to empty");
+        assert!(
+            m.incomplete_reasons.is_empty(),
+            "absent field must default to empty"
+        );
         assert_eq!(m.last_status, "READY");
     }
 
@@ -2186,13 +2654,25 @@ mod tests {
         // done/error/finally). Without this guard a late abnormal callback would
         // overwrite a completed run's status and emit a duplicate frame.
         let (ws, ledger) = ledger_with_one_change("fin-idem", "s", "r");
-        assert!(ledger.finish("s", "r", true).is_some(), "first finish publishes");
-        assert!(ledger.finish("s", "r", false).is_none(), "second finish must not publish");
-        assert!(ledger.finish("s", "r", true).is_none(), "third finish must not publish");
+        assert!(
+            ledger.finish("s", "r", true).is_some(),
+            "first finish publishes"
+        );
+        assert!(
+            ledger.finish("s", "r", false).is_none(),
+            "second finish must not publish"
+        );
+        assert!(
+            ledger.finish("s", "r", true).is_none(),
+            "third finish must not publish"
+        );
 
         // The first (clean) outcome must survive the later abnormal attempts.
         let m = manifest_of(&ws, "s", "r");
-        assert_eq!(m.last_status, "READY", "a completed run must not be downgraded");
+        assert_eq!(
+            m.last_status, "READY",
+            "a completed run must not be downgraded"
+        );
         assert!(!m.possibly_incomplete);
         std::fs::remove_dir_all(&ws).ok();
     }
@@ -2204,8 +2684,12 @@ mod tests {
         // files in it.
         let ws = temp_workspace("fin-none");
         let ledger = ChangeLedger::new(ws.clone());
-        assert!(ledger.finish("no-such-session", "no-such-run", true).is_none());
-        assert!(ledger.finish("no-such-session", "no-such-run", false).is_none());
+        assert!(ledger
+            .finish("no-such-session", "no-such-run", true)
+            .is_none());
+        assert!(ledger
+            .finish("no-such-session", "no-such-run", false)
+            .is_none());
         std::fs::remove_dir_all(&ws).ok();
     }
 
@@ -2214,7 +2698,10 @@ mod tests {
         // Distinct from the case above: the session exists (a change was recorded
         // under another run) but this run never wrote anything.
         let (ws, ledger) = ledger_with_one_change("fin-other", "s", "run-a");
-        assert!(ledger.finish("s", "run-b", true).is_none(), "run-b never recorded a change");
+        assert!(
+            ledger.finish("s", "run-b", true).is_none(),
+            "run-b never recorded a change"
+        );
         assert!(ledger.finish("s", "run-a", true).is_some(), "run-a did");
         std::fs::remove_dir_all(&ws).ok();
     }

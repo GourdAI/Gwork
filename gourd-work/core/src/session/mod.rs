@@ -8,9 +8,10 @@
 //! `~/.gwork/sessions/<sessionId>/<sessionId>.stream.ndjson`
 //! enabling replay (the frontend's /web/chat/replay endpoint reads these).
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -371,7 +372,11 @@ const INDEX_SIDECAR_SUFFIX: &str = ".idx";
 const INDEX_SIDECAR_MAGIC: &[u8; 8] = b"GWKIDX01";
 /// Bump when `CachedProbe`'s meaning or layout changes, so a sidecar written
 /// by an older kernel is rejected instead of mis-paged.
-const INDEX_SIDECAR_VERSION: u32 = 1;
+///
+/// v2（2026-12-24）：`is_user` 的含义从「只有 `user` 帧」扩成「`user` 或 `user_input`」
+/// （定时任务指令帧）。旧 sidecar 里定时会话的 `is_user` 全是 false，必须整体作废，
+/// 否则老索引会让「只显示最近一次」继续失效。
+const INDEX_SIDECAR_VERSION: u32 = 2;
 
 fn index_sidecar_path(stream: &PathBuf) -> PathBuf {
     let mut s = stream.as_os_str().to_os_string();
@@ -412,8 +417,10 @@ const SIDECAR_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// Cap on the throttle bookkeeping map (see `should_persist_sidecar`).
 const SIDECAR_WRITE_LOG_MAX_ENTRIES: usize = 1024;
 
-fn sidecar_write_log() -> &'static Mutex<std::collections::HashMap<PathBuf, (u64, std::time::Instant)>> {
-    static LOG: OnceLock<Mutex<std::collections::HashMap<PathBuf, (u64, std::time::Instant)>>> = OnceLock::new();
+fn sidecar_write_log(
+) -> &'static Mutex<std::collections::HashMap<PathBuf, (u64, std::time::Instant)>> {
+    static LOG: OnceLock<Mutex<std::collections::HashMap<PathBuf, (u64, std::time::Instant)>>> =
+        OnceLock::new();
     LOG.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -425,10 +432,14 @@ fn should_persist_sidecar(stream: &PathBuf, covered_len: u64) -> bool {
         return true;
     }
     let now = std::time::Instant::now();
-    let mut guard = sidecar_write_log().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = sidecar_write_log()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some((last_len, last_at)) = guard.get(stream) {
         let advanced = covered_len.saturating_sub(*last_len);
-        if advanced < SIDECAR_MIN_ADVANCE_BYTES && now.duration_since(*last_at) < SIDECAR_MIN_INTERVAL {
+        if advanced < SIDECAR_MIN_ADVANCE_BYTES
+            && now.duration_since(*last_at) < SIDECAR_MIN_INTERVAL
+        {
             return false;
         }
     }
@@ -475,7 +486,9 @@ fn write_index_sidecar(
         payload.extend_from_slice(&p.owner.to_le_bytes());
         // `None` seq is encoded as i64::MIN + 1 so 0 stays a real seq.
         payload.extend_from_slice(&p.seq.unwrap_or(i64::MIN + 1).to_le_bytes());
-        payload.extend_from_slice(&(p.subs.as_ref().map(|s| s.len()).unwrap_or(0) as u64).to_le_bytes());
+        payload.extend_from_slice(
+            &(p.subs.as_ref().map(|s| s.len()).unwrap_or(0) as u64).to_le_bytes(),
+        );
         payload.extend_from_slice(&p.off.to_le_bytes());
         payload.extend_from_slice(&(p.len as u64).to_le_bytes());
         if let Some(subs) = p.subs.as_ref() {
@@ -579,7 +592,11 @@ fn read_index_sidecar(
         };
         let owner = rd(2);
         let raw_seq = rd(10) as i64;
-        let seq = if raw_seq == i64::MIN + 1 { None } else { Some(raw_seq) };
+        let seq = if raw_seq == i64::MIN + 1 {
+            None
+        } else {
+            Some(raw_seq)
+        };
         let subs_len = rd(18) as usize;
         let off = rd(26);
         let len = rd(34) as u32;
@@ -600,7 +617,15 @@ fn read_index_sidecar(
         if off.checked_add(len as u64)? > covered_len {
             return None;
         }
-        probes.push(CachedProbe { seq, kind, owner, is_user, subs, off, len });
+        probes.push(CachedProbe {
+            seq,
+            kind,
+            owner,
+            is_user,
+            subs,
+            off,
+            len,
+        });
     }
     if at != payload.len() {
         return None;
@@ -646,7 +671,14 @@ fn probe_line_at(line: &str, off: u64, len: usize) -> (CachedProbe, Option<Strin
             seq: probe_event_seq(line),
             kind,
             owner,
-            is_user: frame_type.as_deref() == Some("user"),
+            // 【2026-12-24 用户报障 · P0】定时任务的指令帧是 `user_input`（scheduled_runner 用
+            // `Frame::user_input_in` 落盘），交互路径才是 `user`。旧判定只认 `user`，
+            // 于是**定时任务执行会话里一个轮次边界都找不到**：`Rounds` 模式退化成
+            // 「全窗投影」（见 `starts.is_empty()` 分支），前端 `rounds=N` 对定时会话
+            // 完全失效 —— 点进任务会话就把该任务**所有轮次**的执行全画出来。
+            // 两种帧语义相同（都是「一轮开始」），且 `user_input` 全仓只有定时任务
+            // 这一处生产者（team 转发链显式丢弃它），故并入轮次边界。
+            is_user: matches!(frame_type.as_deref(), Some("user") | Some("user_input")),
             subs,
             off,
             len: len as u32,
@@ -757,19 +789,96 @@ impl PendingDelta {
 }
 
 fn delta_buffers() -> &'static Mutex<std::collections::HashMap<PathBuf, PendingDelta>> {
-    static BUFS: OnceLock<Mutex<std::collections::HashMap<PathBuf, PendingDelta>>> = OnceLock::new();
+    static BUFS: OnceLock<Mutex<std::collections::HashMap<PathBuf, PendingDelta>>> =
+        OnceLock::new();
     BUFS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn flush_delta_buffer(path: &PathBuf) {
-    let pending = {
-        let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
-        bufs.remove(path)
-    };
-    if let Some(p) = pending {
-        let line = p.to_line();
-        write_stream_line(path, &line);
+/// Serialize mutations for one session without making unrelated sessions wait on
+/// a disk write. The old global delta-buffer mutex was also used as the delete
+/// barrier, which made a flush of one huge stream block every other task. A small
+/// per-directory lock preserves append/delete ordering while keeping concurrency
+/// across sessions. Entries are removed once no caller still owns the Arc.
+fn session_mutation_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// IDs are never reused after deletion. Persist compact tombstones on disk rather
+// than keeping one process-lifetime HashSet entry per deleted session (which
+// would itself grow without bound in a long-lived kernel).
+fn session_tombstone_path(dir: &PathBuf) -> PathBuf {
+    let id = dir.file_name().unwrap_or_default();
+    dir.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("deleted-sessions")
+        .join(id)
+}
+
+fn create_session_tombstone(dir: &PathBuf) -> std::io::Result<PathBuf> {
+    let marker = session_tombstone_path(dir);
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    std::fs::write(&marker, b"deleted")?;
+    Ok(marker)
+}
+
+fn session_deleted(dir: &PathBuf) -> bool {
+    session_tombstone_path(dir).exists()
+}
+
+fn session_mutation_lock(dir: &PathBuf) -> Arc<Mutex<()>> {
+    let mut locks = session_mutation_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    locks
+        .entry(dir.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn release_session_mutation_lock(dir: &PathBuf, lock: &Arc<Mutex<()>>) {
+    let mut locks = session_mutation_locks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let removable = locks
+        .get(dir)
+        .map(|current| Arc::ptr_eq(current, lock) && Arc::strong_count(current) == 2)
+        .unwrap_or(false);
+    if removable {
+        locks.remove(dir);
+    }
+}
+
+fn with_session_mutation<T>(dir: &PathBuf, f: impl FnOnce() -> T) -> T {
+    let lock = session_mutation_lock(dir);
+    let result = {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    };
+    release_session_mutation_lock(dir, &lock);
+    result
+}
+
+fn take_delta_buffer_line(path: &PathBuf) -> Option<String> {
+    let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+    bufs.remove(path).map(|pending| pending.to_line())
+}
+
+fn flush_delta_buffer(path: &PathBuf) {
+    let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+    with_session_mutation(&dir, || {
+        if session_deleted(&dir) {
+            let _ = take_delta_buffer_line(path);
+            return;
+        }
+        if let Some(line) = take_delta_buffer_line(path) {
+            // The global map lock is released before disk I/O; the per-session
+            // lock above still keeps this flush ordered with append/delete.
+            write_stream_line(path, &line);
+        }
+    });
 }
 
 fn write_stream_line(path: &PathBuf, line: &str) {
@@ -872,7 +981,9 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
     // - anything else (shrink, or same length with a newer mtime) → rewrite
     //   or truncation: drop the entry and rebuild from zero.
     let cached: Option<StreamIndex> = {
-        let mut guard = stream_index_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.remove(path).filter(|e| {
             if len > e.covered_len {
                 return true;
@@ -931,19 +1042,35 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
             let latest = agg.0;
             let run = agg.1;
             let arc = e.probes;
-            // Re-insert under the lock so the entry keeps its LRU position.
+            // Re-insert under the session barrier: deletion may have happened
+            // while this scan retained its Arc, but that result is caller-only.
+            let dir = path.parent().map(PathBuf::from).unwrap_or_default();
             let mtime = e.mtime;
-            let mut guard = stream_index_cache().lock().unwrap_or_else(|e| e.into_inner());
-            let keep_existing = guard
-                .get(path)
-                .map(|existing| existing.covered_len >= covered)
-                .unwrap_or(false);
-            if !keep_existing {
-                guard.insert(
-                    path.clone(),
-                    StreamIndex { covered_len: covered, mtime, probes: arc.clone(), latest_seq: latest, last_run_id: run.clone(), last_used: std::time::Instant::now() },
-                );
-            }
+            with_session_mutation(&dir, || {
+                if session_deleted(&dir) {
+                    return;
+                }
+                let mut guard = stream_index_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let keep_existing = guard
+                    .get(path)
+                    .map(|existing| existing.covered_len >= covered)
+                    .unwrap_or(false);
+                if !keep_existing {
+                    guard.insert(
+                        path.clone(),
+                        StreamIndex {
+                            covered_len: covered,
+                            mtime,
+                            probes: arc.clone(),
+                            latest_seq: latest,
+                            last_run_id: run.clone(),
+                            last_used: std::time::Instant::now(),
+                        },
+                    );
+                }
+            });
             return (arc, latest, run);
         }
         shared = Some(e.probes);
@@ -1030,45 +1157,51 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
         // "changed" mtime and rebuild from zero once for nothing. (`file` was
         // moved into the reader, so re-stat by path.)
         let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        let mut guard = stream_index_cache().lock().unwrap_or_else(|e| e.into_inner());
-        // A concurrent scan may already have committed a longer coverage for
-        // this path; never regress it.
-        let keep_existing = guard
-            .get(path)
-            .map(|existing| existing.covered_len >= covered_len)
-            .unwrap_or(false);
-        if !keep_existing {
-            // `Arc::clone` is a refcount bump: the 27 MB / 548k-probe memcpy the
-            // old `probes.clone()` did **while holding this process-wide mutex**
-            // is gone. That copy was the measured reason an 8-way concurrent
-            // replay degraded 0.55 s → 1.86 s — every other session waited on a
-            // lock held for nothing but a memory copy.
-            guard.insert(
-                path.clone(),
-                StreamIndex {
-                    covered_len,
-                    mtime,
-                    probes: std::sync::Arc::clone(&probes),
-                    latest_seq,
-                    last_run_id: last_run_id.clone(),
-                    last_used: now,
-                },
-            );
+        let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+        let should_persist = with_session_mutation(&dir, || {
+            if session_deleted(&dir) {
+                return false;
+            }
+            let mut guard = stream_index_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // A concurrent scan may already have committed a longer coverage for
+            // this path; never regress it.
+            let keep_existing = guard
+                .get(path)
+                .map(|existing| existing.covered_len >= covered_len)
+                .unwrap_or(false);
+            if !keep_existing {
+                guard.insert(
+                    path.clone(),
+                    StreamIndex {
+                        covered_len,
+                        mtime,
+                        probes: std::sync::Arc::clone(&probes),
+                        latest_seq,
+                        last_run_id: last_run_id.clone(),
+                        last_used: now,
+                    },
+                );
+            }
+            if guard.len() > INDEX_CACHE_MAX_ENTRIES {
+                let mut order: Vec<(PathBuf, std::time::Instant)> = guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.last_used))
+                    .collect();
+                order.sort_by_key(|(_, t)| *t);
+                for (k, _) in order
+                    .iter()
+                    .take(order.len().saturating_sub(INDEX_CACHE_MAX_ENTRIES))
+                {
+                    guard.remove(k);
+                }
+            }
+            !keep_existing
+        });
+        if should_persist {
             persist = Some((covered_len, mtime));
         }
-        if guard.len() > INDEX_CACHE_MAX_ENTRIES {
-            // Evict least-recently-used entries until back under the cap.
-            let mut order: Vec<(PathBuf, std::time::Instant)> = guard
-                .iter()
-                .map(|(k, v)| (k.clone(), v.last_used))
-                .collect();
-            order.sort_by_key(|(_, t)| *t);
-            for (k, _) in order.iter().take(order.len().saturating_sub(INDEX_CACHE_MAX_ENTRIES)) {
-                guard.remove(k);
-            }
-        }
-        // The guard drops here, before any disk write below.
-        drop(guard);
     }
     // 【2026-12-08 code review P1】Persist the sidecar **after** releasing the
     // process-wide cache mutex. It used to be written while still holding it:
@@ -1083,9 +1216,19 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
     // a reader can only ever see a valid-but-older prefix — which the normal
     // append-reuse path then extends — or reject it and rescan.
     if let Some((covered_len, mtime)) = persist {
-        if should_persist_sidecar(path, covered_len) {
-            write_index_sidecar(path, covered_len, mtime, &probes, latest_seq, last_run_id.as_deref());
-        }
+        let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+        with_session_mutation(&dir, || {
+            if !session_deleted(&dir) && should_persist_sidecar(path, covered_len) {
+                write_index_sidecar(
+                    path,
+                    covered_len,
+                    mtime,
+                    &probes,
+                    latest_seq,
+                    last_run_id.as_deref(),
+                );
+            }
+        });
     }
     (probes, latest_seq, last_run_id)
 }
@@ -1210,7 +1353,10 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
             // already showed). An ordinary line: itself, unchanged.
             let parts = split_coalesced_delta(&v).unwrap_or_else(|| vec![v]);
             for sub in parts {
-                let seq = sub.get("eventSeq").and_then(|s| s.as_i64()).unwrap_or(i64::MIN);
+                let seq = sub
+                    .get("eventSeq")
+                    .and_then(|s| s.as_i64())
+                    .unwrap_or(i64::MIN);
                 if seq <= after_seq {
                     continue;
                 }
@@ -1225,7 +1371,9 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
     }
 
     let (start, end) = match mode {
-        ReplayMode::Rounds { before_seq, rounds, .. } => {
+        ReplayMode::Rounds {
+            before_seq, rounds, ..
+        } => {
             // Eligible window: frames strictly older than the cursor. We keep
             // the full slice and re-check the predicate in pass 2 so a file
             // with out-of-order seqs still matches the old `filter` exactly.
@@ -1242,7 +1390,9 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
                 .enumerate()
                 .filter(|(_, p)| {
                     p.is_user
-                        && before_seq.map(|b| p.seq.map(|s| s < b).unwrap_or(false)).unwrap_or(true)
+                        && before_seq
+                            .map(|b| p.seq.map(|s| s < b).unwrap_or(false))
+                            .unwrap_or(true)
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1432,8 +1582,13 @@ impl DeltaRun {
             if let Some(s) = p.seq {
                 self.seqs.push(serde_json::json!(s));
             }
-            let text = serde_json::from_str::<TextOnly>(line).ok().and_then(|m| m.text);
-            self.lens.push(serde_json::json!(text.as_deref().map(|t| t.len()).unwrap_or(0)));
+            let text = serde_json::from_str::<TextOnly>(line)
+                .ok()
+                .and_then(|m| m.text);
+            self.lens.push(serde_json::json!(text
+                .as_deref()
+                .map(|t| t.len())
+                .unwrap_or(0)));
             if self.head.is_none() {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                     // The head contributes every owner field; its `text` is
@@ -1463,7 +1618,10 @@ impl DeltaRun {
         self.merged_count += member_count;
         self.members += 1;
 
-        match member.as_ref().and_then(|m| m.seqs.as_ref().zip(m.lens.as_ref())) {
+        match member
+            .as_ref()
+            .and_then(|m| m.seqs.as_ref().zip(m.lens.as_ref()))
+        {
             Some((s, l)) if s.len() == l.len() && !s.is_empty() => {
                 self.seqs.extend(s.iter().map(|x| serde_json::json!(x)));
                 self.lens.extend(l.iter().map(|x| serde_json::json!(x)));
@@ -1531,8 +1689,14 @@ impl DeltaRun {
             // Keep the sub-frame arrays consistent with the merged text so the
             // result can be re-projected (older page / second pass) losslessly.
             if !self.seqs.is_empty() {
-                obj.insert("seqs".into(), serde_json::Value::Array(std::mem::take(&mut self.seqs)));
-                obj.insert("lens".into(), serde_json::Value::Array(std::mem::take(&mut self.lens)));
+                obj.insert(
+                    "seqs".into(),
+                    serde_json::Value::Array(std::mem::take(&mut self.seqs)),
+                );
+                obj.insert(
+                    "lens".into(),
+                    serde_json::Value::Array(std::mem::take(&mut self.lens)),
+                );
             }
         }
         out.push(first);
@@ -1639,7 +1803,7 @@ where
 
 /// Unified session directory prefix, identical to the Java kernel's
 /// `SessionLocator.PREFIX_WORK`. Session folders are the only `work-`
-/// prefixed entries under a sessions root; anything else (loop task files,
+/// prefixed entries under a sessions root; anything else (scheduled task files,
 /// tool scratch dirs) must never be listed as a session.
 pub const PREFIX_WORK: &str = "work-";
 
@@ -1660,6 +1824,93 @@ pub fn todo_path(session_dir: Option<&std::path::Path>, workspace: &std::path::P
     match session_dir {
         Some(dir) => dir.join(TODO_FILE_NAME),
         None => workspace.join(".gwork").join(TODO_FILE_NAME),
+    }
+}
+
+/// Directory name that holds every delegated run's scratch checklist **inside
+/// the owning session's directory**.
+pub const SUBAGENTS_DIR_NAME: &str = "subagents";
+
+/// Private scratch directory for one delegated run's checklist.
+///
+/// A sub-agent has no session storage of its own, so [`todo_path`] handed
+/// **every** one of them the workspace-level `.gwork/TODO.md` — a single file
+/// shared by all parallel sub-agents of a run and by every CLI/ACP session in
+/// the workspace. `todowrite` replaces the whole file, so two `general`
+/// sub-agents planning at the same time overwrote each other's lists, and a
+/// sub-agent's list showed up as (or wiped) another run's. Each delegated run
+/// therefore gets its own directory.
+///
+/// It lives **inside the owning session's directory**
+/// (`<session_dir>/subagents/<run_id>`), not under `<workspace>/.gwork/`: a run
+/// that dies abnormally (crash, kill, power loss) leaves its scratch list
+/// behind, and a workspace-level directory has no owner to clean it up — every
+/// such run would add another permanent directory to the workspace. Deleting the
+/// session removes the whole tree (`SessionStore::delete_session` →
+/// `remove_dir_all`), so leftovers disappear with the conversation that made
+/// them.
+///
+/// `session_dir` is the **owning** session's directory — the real conversation's,
+/// for a nested delegation too. Callers with no session storage at all (CLI
+/// one-shots, ACP) pass `None` and fall back to `<workspace>/.gwork/subagents/`,
+/// which keeps those modes working.
+pub fn subagent_scratch_dir(
+    session_dir: Option<&std::path::Path>,
+    workspace: &std::path::Path,
+    run_id: &str,
+) -> PathBuf {
+    let root = match session_dir {
+        Some(dir) => dir.join(SUBAGENTS_DIR_NAME),
+        None => workspace.join(".gwork").join(SUBAGENTS_DIR_NAME),
+    };
+    root.join(sanitise_run_id(run_id))
+}
+
+/// [`subagent_scratch_dir`] plus the checklist file name.
+pub fn subagent_todo_path(
+    session_dir: Option<&std::path::Path>,
+    workspace: &std::path::Path,
+    run_id: &str,
+) -> PathBuf {
+    subagent_scratch_dir(session_dir, workspace, run_id).join(TODO_FILE_NAME)
+}
+
+/// Drop one delegated run's scratch directory, then the `subagents` parent when
+/// it is now empty. Best effort by design: a failed removal only leaves a stale
+/// directory behind, and it is removed with the session anyway.
+pub fn remove_subagent_scratch(
+    session_dir: Option<&std::path::Path>,
+    workspace: &std::path::Path,
+    run_id: &str,
+) {
+    let dir = subagent_scratch_dir(session_dir, workspace, run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+    // `remove_dir` (not `remove_dir_all`) succeeds only on an empty directory,
+    // so a sibling sub-agent's scratch list is never touched.
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+/// `run_id` becomes a directory name, so every character that is not a plain
+/// name character is folded to `_`. The kernel builds the ids itself (`sub-<8
+/// hex>`), but a path assembled from caller data must never be able to leave the
+/// scratch root (`../`, an absolute path, a drive letter, a separator).
+fn sanitise_run_id(run_id: &str) -> String {
+    let cleaned: String = run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "run".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -1823,7 +2074,15 @@ fn tool_trace_summary(m: &StoredMessage) -> Option<String> {
         return None;
     }
     let trace = m.metadata.as_ref()?.get("toolTrace")?;
-    let arr = trace.as_array()?;
+    render_tool_trace(trace.as_array()?)
+}
+
+/// 【2026-12-24】把 `metadata.toolTrace` 数组（`[{tool, ok, summary}]`）渲染成引擎注记。
+///
+/// 抽出来是因为定时任务改成「每轮只带上一轮」之后，跨轮工具证据的来源变了：原来是
+/// 「会话里最后一条 ASSISTANT 行」，现在必须**按 runId** 取上一轮那一条（见
+/// [`SessionStore::last_tool_trace_of_run`]）。两条路径共用同一份渲染，口径才不会分叉。
+pub fn render_tool_trace(arr: &[serde_json::Value]) -> Option<String> {
     let mut lines = Vec::with_capacity(arr.len());
     for item in arr.iter().take(TOOL_TRACE_MAX_ENTRIES) {
         let name = item.get("tool").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1937,7 +2196,12 @@ pub fn build_tool_trace(messages: &[crate::llm::ChatMessage]) -> Vec<serde_json:
                 if NON_EVIDENCE.contains(&tc.function.name.as_str()) {
                     continue;
                 }
-                order.push((tc.id.clone(), tc.function.name.clone(), false, String::new()));
+                order.push((
+                    tc.id.clone(),
+                    tc.function.name.clone(),
+                    false,
+                    String::new(),
+                ));
             }
         }
         // tool 结果消息：按 tool_call_id 回填。`content` 是工具输出正文。
@@ -2016,10 +2280,7 @@ pub(crate) fn tool_result_tail_summary(text: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return flat;
     }
-    let tail: String = flat
-        .chars()
-        .skip(total - max_chars)
-        .collect();
+    let tail: String = flat.chars().skip(total - max_chars).collect();
     format!("…{tail}")
 }
 
@@ -2031,7 +2292,9 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn new() -> Self {
-        Self { base_dir: Settings::sessions_dir() }
+        Self {
+            base_dir: Settings::sessions_dir(),
+        }
     }
 
     pub fn with_base(base: PathBuf) -> Self {
@@ -2075,7 +2338,8 @@ impl SessionStore {
         // sanitized here as well — a `..\x` id would otherwise escape through
         // the file-name segment even with a sanitized directory.
         let safe = sanitize_id(id);
-        self.session_dir(id).join(format!("{}.messages.ndjson", safe))
+        self.session_dir(id)
+            .join(format!("{}.messages.ndjson", safe))
     }
 
     fn stream_file(&self, id: &str) -> PathBuf {
@@ -2087,7 +2351,7 @@ impl SessionStore {
     ///
     /// Only `work-` prefixed directories are sessions: the Java kernel scans
     /// with the same `PREFIX_WORK` filter, and the sessions directory also
-    /// holds non-session entries (`loop-tasks.json`, stray tool dirs) that
+    /// holds non-session entries (`scheduled-tasks.json`, stray tool dirs) that
     /// would otherwise surface as phantom sessions in the sidebar.
     pub fn list_sessions(&self) -> Vec<SessionMeta> {
         self.list_sessions_in(&self.base_dir)
@@ -2166,15 +2430,27 @@ impl SessionStore {
         let dir = dir.unwrap_or(&self.base_dir);
         let mut entries: Vec<(String, std::path::PathBuf, i64)> = Vec::new();
         let Ok(read) = std::fs::read_dir(dir) else {
-            return SessionPage { items: Vec::new(), total: 0, has_more: false };
+            return SessionPage {
+                items: Vec::new(),
+                total: 0,
+                has_more: false,
+            };
         };
         for entry in read.flatten() {
             let path = entry.path();
-            if !path.is_dir() { continue; }
+            if !path.is_dir() {
+                continue;
+            }
             let id = entry.file_name().to_string_lossy().to_string();
-            if !id.starts_with(PREFIX_WORK) { continue; }
-            if !Self::is_valid_id(&id) { continue; }
-            if !include(&id) { continue; }
+            if !id.starts_with(PREFIX_WORK) {
+                continue;
+            }
+            if !Self::is_valid_id(&id) {
+                continue;
+            }
+            if !include(&id) {
+                continue;
+            }
             let last_activity = last_activity_of(&path, &id);
             entries.push((id, path, last_activity));
         }
@@ -2185,10 +2461,20 @@ impl SessionStore {
         let mut items = Vec::new();
         for (id, path, last_activity) in entries.into_iter().skip(start).take(end - start) {
             // `None` = empty shell, skipped exactly as `list_sessions_in` skips it.
-            let Some(title) = self.title_from_dir(&path, &id) else { continue };
-            items.push(SessionMeta { id, title, last_activity });
+            let Some(title) = self.title_from_dir(&path, &id) else {
+                continue;
+            };
+            items.push(SessionMeta {
+                id,
+                title,
+                last_activity,
+            });
         }
-        SessionPage { items, total, has_more: end < total }
+        SessionPage {
+            items,
+            total,
+            has_more: end < total,
+        }
     }
 
     fn list_sessions_in_blocking(&self, dir: &std::path::Path) -> Vec<SessionMeta> {
@@ -2198,10 +2484,16 @@ impl SessionStore {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() { continue; }
+            if !path.is_dir() {
+                continue;
+            }
             let id = entry.file_name().to_string_lossy().to_string();
-            if !id.starts_with(PREFIX_WORK) { continue; }
-            if !Self::is_valid_id(&id) { continue; }
+            if !id.starts_with(PREFIX_WORK) {
+                continue;
+            }
+            if !Self::is_valid_id(&id) {
+                continue;
+            }
             // Title resolution no longer reads the whole ndjson. `title_from_dir`
             // tries `label.txt`/`title.txt` first (tiny files) and only falls back
             // to a **streaming** scan that stops at the first `USER` line — the
@@ -2212,9 +2504,15 @@ impl SessionStore {
             // `None` means "empty shell" (no messages file, or one with no user
             // message): skipped, exactly as Java skips it, so the sidebar never
             // shows "New Session" ghosts.
-            let Some(title) = self.title_from_dir(&path, &id) else { continue };
+            let Some(title) = self.title_from_dir(&path, &id) else {
+                continue;
+            };
             let last_activity = last_activity_of(&path, &id);
-            sessions.push(SessionMeta { id, title, last_activity });
+            sessions.push(SessionMeta {
+                id,
+                title,
+                last_activity,
+            });
         }
         sessions.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
         sessions
@@ -2256,9 +2554,13 @@ impl SessionStore {
             saw_content = true;
             // Unparsable lines are skipped exactly as `load_messages_from_dir`
             // skips them, so the chosen message is the same one it would find.
-            let Ok(m) = serde_json::from_str::<StoredMessage>(&line) else { continue };
+            let Ok(m) = serde_json::from_str::<StoredMessage>(&line) else {
+                continue;
+            };
             if m.role == "USER" {
-                return Some(truncate_label(&m.body().chars().take(50).collect::<String>()));
+                return Some(truncate_label(
+                    &m.body().chars().take(50).collect::<String>(),
+                ));
             }
         }
         // A non-empty file with no USER message keeps the historical placeholder
@@ -2363,14 +2665,22 @@ impl SessionStore {
         let path = self.messages_file(id);
         let line = serde_json::to_string(msg).unwrap_or_default();
         offload(move || {
-            std::fs::create_dir_all(&dir)?;
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            writeln!(file, "{}", line)?;
-            Ok(())
+            with_session_mutation(&dir, || {
+                if session_deleted(&dir) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "session was deleted",
+                    ));
+                }
+                std::fs::create_dir_all(&dir)?;
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)?;
+                writeln!(file, "{}", line)?;
+                Ok(())
+            })
         })
     }
 
@@ -2380,9 +2690,14 @@ impl SessionStore {
         let dir = self.session_dir(id);
         let title = title.to_string();
         offload(move || {
-            let meta_file = dir.join("label.txt");
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&meta_file, title);
+            with_session_mutation(&dir, || {
+                if session_deleted(&dir) {
+                    return;
+                }
+                let meta_file = dir.join("label.txt");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(&meta_file, title);
+            })
         })
     }
 
@@ -2425,7 +2740,9 @@ impl SessionStore {
                 // 【2026-12 DeepSeek】内核代写的提示行同理不进工作记忆：它没有、
                 // 也不可能有 `reasoning_content`，带 tools 的请求里出现这样一条
                 // assistant 消息就是官方 400（或中转补空格占位 → 该轮零 CoT）。
-                if m.is_pending_notice() || is_engine_generated(m) { return None; }
+                if m.is_pending_notice() || is_engine_generated(m) {
+                    return None;
+                }
                 // 【2026-12-13】历史重放同样剥离引擎记录块（用户行不改：只有模型输出
                 // 才可能被污染，而 user 行的引擎注记是内核自己写的、本就要给模型看）。
                 let body = if role == Role::Assistant {
@@ -2433,7 +2750,9 @@ impl SessionStore {
                 } else {
                     m.body().to_string()
                 };
-                if body.is_empty() { return None; }
+                if body.is_empty() {
+                    return None;
+                }
                 Some(ChatMessage {
                     role,
                     content: Some(crate::llm::MessageContent::Text(body)),
@@ -2475,14 +2794,50 @@ impl SessionStore {
     /// "deleted" from "there was nothing there" — the HTTP layer reports 404 for
     /// the latter instead of claiming success.
     pub fn delete_session(&self, id: &str) -> std::io::Result<bool> {
+        let stream_path = self.stream_file(id);
         let dir = self.session_dir(id);
         offload(move || {
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            with_session_mutation(&dir, || {
+                // A missing directory is not a deletion event: do not tombstone an
+                // ID that may legitimately be created by its first message later.
+                // Pending delta batches are buffered BEFORE the first write creates
+                // the directory, so they must still be dropped here: leaving them
+                // alive would let a later flush recreate a directory for the id the
+                // caller just deleted.
+                if !dir.exists() {
+                    let _ = take_delta_buffer_line(&stream_path);
+                    stream_index_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&stream_path);
+                    return Ok(false);
+                }
+                // Persist the tombstone while holding the session lock: queued writers
+                // re-check it after acquiring that same lock and cannot recreate this ID.
+                let marker = create_session_tombstone(&dir)?;
+                // The per-session mutation lock is shared by message/stream append,
+                // rename and deletion. It closes the old race where append created
+                // the directory before waiting on the delta map lock, then recreated
+                // it after delete had already returned.
+                if let Some(line) = take_delta_buffer_line(&stream_path) {
+                    write_stream_line(&stream_path, &line);
+                }
+                stream_index_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&stream_path);
+                let _ = std::fs::remove_file(index_sidecar_path(&stream_path));
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => Ok(true),
+                    Err(error) => {
+                        // A failed delete must not permanently poison an otherwise
+                        // live session. The lock prevents a writer entering between
+                        // rollback and this operation's completion.
+                        let _ = std::fs::remove_file(marker);
+                        Err(error)
+                    }
+                }
+            })
         })
     }
 
@@ -2490,22 +2845,28 @@ impl SessionStore {
     /// Returns the number of messages actually removed.
     pub fn rewind(&self, id: &str, count: usize) -> usize {
         let path = self.messages_file(id);
+        let dir = self.session_dir(id);
         offload(move || {
-            let msgs = load_messages_from_path(&path);
-            if msgs.is_empty() {
-                return 0;
-            }
-            let keep = msgs.len().saturating_sub(count);
-            let removed = msgs.len() - keep;
-            if removed > 0 {
-                let kept: Vec<StoredMessage> = msgs.into_iter().take(keep).collect();
-                let lines: Vec<String> = kept
-                    .iter()
-                    .map(|m| serde_json::to_string(m).unwrap_or_default())
-                    .collect();
-                let _ = std::fs::write(&path, lines.join("\n") + "\n");
-            }
-            removed
+            with_session_mutation(&dir, || {
+                if session_deleted(&dir) {
+                    return 0;
+                }
+                let msgs = load_messages_from_path(&path);
+                if msgs.is_empty() {
+                    return 0;
+                }
+                let keep = msgs.len().saturating_sub(count);
+                let removed = msgs.len() - keep;
+                if removed > 0 {
+                    let kept: Vec<StoredMessage> = msgs.into_iter().take(keep).collect();
+                    let lines: Vec<String> = kept
+                        .iter()
+                        .map(|m| serde_json::to_string(m).unwrap_or_default())
+                        .collect();
+                    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+                }
+                removed
+            })
         })
     }
 
@@ -2519,17 +2880,23 @@ impl SessionStore {
     /// Returns how many messages were dropped, so the caller can report it.
     pub fn clear_messages(&self, id: &str) -> usize {
         let path = self.messages_file(id);
-        let existing = load_messages_from_path(&path);
-        if existing.is_empty() {
-            return 0;
-        }
-        // Best effort: a failure to truncate leaves the history intact, which is
-        // the safe direction — reporting "cleared" while the messages survived
-        // would desync the UI from the store.
-        if std::fs::write(&path, "").is_err() {
-            return 0;
-        }
-        existing.len()
+        let dir = self.session_dir(id);
+        with_session_mutation(&dir, || {
+            if session_deleted(&dir) {
+                return 0;
+            }
+            let existing = load_messages_from_path(&path);
+            if existing.is_empty() {
+                return 0;
+            }
+            // Best effort: a failure to truncate leaves the history intact, which is
+            // the safe direction — reporting "cleared" while the messages survived
+            // would desync the UI from the store.
+            if std::fs::write(&path, "").is_err() {
+                return 0;
+            }
+            existing.len()
+        })
     }
 
     /// Create a new session ID.
@@ -2591,56 +2958,74 @@ impl SessionStore {
         // window. Replay is driven by the authoritative `context_size` frame.
         if matches!(
             frame.frame_type.as_str(),
-            "action_args" | "action_draft" | "agent_progress" | "reason_start" | "tps_progress"
-                | "bg_polling" | "bg_running" | "bg_done"
+            "action_args"
+                | "action_draft"
+                | "agent_progress"
+                | "reason_start"
+                | "tps_progress"
+                | "bg_polling"
+                | "bg_running"
+                | "bg_done"
         ) {
             return;
         }
-        let dir = self.session_dir(id);
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
         let path = self.stream_file(id);
+        let dir = path.parent().map(PathBuf::from).unwrap_or_default();
         let line = frame.to_json();
-        // Delta coalescing happens BEFORE the write: see `append_stream_frame`'s
-        // doc. Everything that is not a mergeable delta flushes the pending
-        // batch first, so on-disk order always equals arrival order. The owner
-        // bucket is computed from the very line that would be written, by the
-        // same probe the replay reader uses — writer and reader can never
-        // disagree about which deltas belong together.
-        let (probe, _) = probe_line_at(&line, 0, line.len());
-        let is_delta = probe.kind.is_some();
-        let now = std::time::Instant::now();
-        let due = {
-            let bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
-            match bufs.get(&path) {
-                Some(p) => {
-                    p.owner != probe.owner
-                        || p.kind != probe.kind
-                        || !is_delta
-                        || p.text_len >= DELTA_FLUSH_BYTES
-                        || now.duration_since(p.first_seen) >= DELTA_FLUSH_AGE
-                }
-                None => false,
+        with_session_mutation(&dir, || {
+            if session_deleted(&dir) {
+                return;
             }
-        };
-        if due {
-            flush_delta_buffer(&path);
-        }
-        if is_delta {
-            let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
-            match bufs.get_mut(&path) {
-                Some(p) if p.owner == probe.owner && p.kind == probe.kind => {
-                    p.absorb(frame);
-                    return;
-                }
-                _ => {
-                    bufs.insert(path.clone(), PendingDelta::new(frame, probe.kind, probe.owner, now));
-                    return;
+            // Delta coalescing happens BEFORE the write: see
+            // `append_stream_frame`'s doc. Everything that is not a mergeable
+            // delta flushes the pending batch first, so on-disk order always
+            // equals arrival order. The per-session lock is also the delete
+            // barrier: an append cannot recreate a directory after deletion
+            // has removed it.
+            let (probe, _) = probe_line_at(&line, 0, line.len());
+            let is_delta = probe.kind.is_some();
+            let now = std::time::Instant::now();
+            let due = {
+                let bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+                bufs.get(&path)
+                    .map(|p| {
+                        p.owner != probe.owner
+                            || p.kind != probe.kind
+                            || !is_delta
+                            || p.text_len >= DELTA_FLUSH_BYTES
+                            || now.duration_since(p.first_seen) >= DELTA_FLUSH_AGE
+                    })
+                    .unwrap_or(false)
+            };
+            if due {
+                // Remove the batch while holding only the global map lock, then
+                // write after releasing it. Other sessions never wait on this
+                // session's disk latency; the per-session lock preserves order.
+                let pending = {
+                    let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+                    bufs.remove(&path)
+                };
+                if let Some(pending) = pending {
+                    write_stream_line(&path, &pending.to_line());
                 }
             }
-        }
-        write_stream_line(&path, &line);
+            if is_delta {
+                let mut bufs = delta_buffers().lock().unwrap_or_else(|e| e.into_inner());
+                match bufs.get_mut(&path) {
+                    Some(p) if p.owner == probe.owner && p.kind == probe.kind => {
+                        p.absorb(frame);
+                    }
+                    _ => {
+                        bufs.insert(
+                            path.clone(),
+                            PendingDelta::new(frame, probe.kind, probe.owner, now),
+                        );
+                    }
+                }
+                return;
+            }
+            write_stream_line(&path, &line);
+        });
     }
 
     /// Force any delta batch still held in memory for `id` onto disk.
@@ -2686,13 +3071,13 @@ impl SessionStore {
     ///
     /// This does two sequential raw-text passes and never builds a `Value`
     /// tree for a line outside the requested window:
-///  * pass 1 probes `eventSeq` / `type` / `runId` and the agent attribution
-///    fields with substring scans (no JSON parse) to locate the window's line
-///    range and count rounds;
-///  * pass 2 parses only the lines in that range, then **projects**
-///    consecutive `text`/`reason` deltas from the same owner bucket into one
-///    frame. Main-line and sub-agent streams, and different agents /
-///    invocations / runs / phases, are never mixed.
+    ///  * pass 1 probes `eventSeq` / `type` / `runId` and the agent attribution
+    ///    fields with substring scans (no JSON parse) to locate the window's line
+    ///    range and count rounds;
+    ///  * pass 2 parses only the lines in that range, then **projects**
+    ///    consecutive `text`/`reason` deltas from the same owner bucket into one
+    ///    frame. Main-line and sub-agent streams, and different agents /
+    ///    invocations / runs / phases, are never mixed.
     ///
     /// The projection is a *derived view*, not the durable log: it keeps the
     /// last delta's `eventSeq`/`createdAt` so `lastEventSeq` and the live
@@ -3033,7 +3418,10 @@ impl ToolUsageStats {
         // though no such tool exists any more: usage rows are replayed from
         // historical sessions, and dropping the names would lose the recorded
         // call facts for those older runs.
-        if matches!(tool, "skillread" | "skillsearch" | "skillrefresh" | "skilllist") {
+        if matches!(
+            tool,
+            "skillread" | "skillsearch" | "skillrefresh" | "skilllist"
+        ) {
             let skill = args
                 .and_then(|a| {
                     ["name", "query", "skill"]
@@ -3085,11 +3473,8 @@ impl SkillUsage {
     /// Rows as (skill, tool, count), sorted by count desc then skill asc —
     /// the panel renders them as-is with no client-side sort.
     pub fn sorted_rows(self) -> Vec<(String, String, u64)> {
-        let mut rows: Vec<(String, String, u64)> = self
-            .rows
-            .into_iter()
-            .map(|((s, t), c)| (s, t, c))
-            .collect();
+        let mut rows: Vec<(String, String, u64)> =
+            self.rows.into_iter().map(|((s, t), c)| (s, t, c)).collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         rows
     }
@@ -3161,7 +3546,11 @@ pub struct SessionContext {
     ///
     /// Consumed (cleared) by the run that acts on it, so it cannot silently
     /// re-compress every subsequent turn.
-    #[serde(rename = "forceCompact", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "forceCompact",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub force_compact: Option<bool>,
     /// Optional focus instruction for that compression (Java `setCompactFocus`).
     ///
@@ -3173,7 +3562,11 @@ pub struct SessionContext {
     /// explicit focus turn (see `compress::compress` and `ReActConfig::compact_focus`),
     /// so the model steers the next turn by it. It is consumed with the same
     /// first-turn-only lifetime as `forceCompact`.
-    #[serde(rename = "compactFocus", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "compactFocus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub compact_focus: Option<String>,
     /// Set when a run ends abnormally (cancelled / max-turns / error) and
     /// consumed by the very next turn, which injects the TODO resume calibration
@@ -3184,7 +3577,11 @@ pub struct SessionContext {
     /// Consumed rather than left set, mirroring `force_compact`: an unrelated
     /// later turn must not see a stale snapshot and start "correcting" work it
     /// never did.
-    #[serde(rename = "interrupted", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "interrupted",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub interrupted: Option<bool>,
     /// Connectors the user enabled for THIS conversation (composer picker,
     /// WorkBuddy-style). Server directory names from settings.json
@@ -3198,7 +3595,11 @@ pub struct SessionContext {
     /// * `Some([...])` — only these servers' tools enter the run's toolset,
     ///   enforced at BOTH the definitions and the execute boundary via
     ///   `ToolGate::mcp_servers`.
-    #[serde(rename = "mcpServers", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "mcpServers",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mcp_servers: Option<Vec<String>>,
     /// 电脑控制（Computer Use）在本会话是否打开——输入框下方那个开关。
     ///
@@ -3207,7 +3608,11 @@ pub struct SessionContext {
     ///
     /// 与 `mcp_servers` 同样的持久化理由：开关状态必须活过内核重启，否则用户
     /// 重启后看到开关是灭的、而会话还带着上次的能力——或者反过来。
-    #[serde(rename = "computerUse", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "computerUse",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub computer_use: Option<bool>,
 }
 
@@ -3241,7 +3646,9 @@ impl SessionStore {
 
     /// Read the persisted per-session UI context (missing/corrupt → default).
     pub fn read_context(&self, id: &str) -> SessionContext {
-        let _guard = context_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = context_write_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.read_context_unlocked(id)
     }
 
@@ -3267,7 +3674,9 @@ impl SessionStore {
     where
         F: FnOnce(&mut SessionContext),
     {
-        let _guard = context_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = context_write_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut ctx = self.read_context_unlocked(id);
         mutate(&mut ctx);
         self.write_context_unlocked(id, &ctx);
@@ -3288,7 +3697,9 @@ impl SessionStore {
     /// a direct whole-document write is only safe for callers that already own
     /// the complete state (tests, migrations).
     pub fn write_context(&self, id: &str, ctx: &SessionContext) {
-        let _guard = context_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = context_write_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.write_context_unlocked(id, ctx);
     }
 
@@ -3387,7 +3798,12 @@ fn truncate_label(label: &str) -> String {
 /// mtime. Same file set as the Java kernel's `lastActivityOf`; directory
 /// mtime alone would go stale on appends and refresh on unrelated writes.
 fn last_activity_of(dir: &std::path::Path, id: &str) -> i64 {
-    let suffixes = [".messages.ndjson", ".snapshot.json", ".stream.ndjson", ".usage.ndjson"];
+    let suffixes = [
+        ".messages.ndjson",
+        ".snapshot.json",
+        ".stream.ndjson",
+        ".usage.ndjson",
+    ];
     let mut latest: i64 = 0;
     for s in suffixes {
         let f = dir.join(format!("{}{}", id, s));
@@ -3463,7 +3879,10 @@ impl SessionRoots {
                 }
             }
         }
-        Self { inner: std::sync::Mutex::new(map), index }
+        Self {
+            inner: std::sync::Mutex::new(map),
+            index,
+        }
     }
 
     /// Owning root of a session, if bound.
@@ -3736,7 +4155,8 @@ mod tests {
         let variant = "**上一轮实际执行的工具记录**：\n- bash（成功）：x\n收尾一句话。";
         assert_eq!(strip_engine_tool_trace(variant), "收尾一句话。");
         // 空轨迹说明行同理。
-        let empty_trace = "已修复。\n\n上一轮实际执行的工具记录：\n（本轮未执行任何工具——上面的结论没有\
+        let empty_trace =
+            "已修复。\n\n上一轮实际执行的工具记录：\n（本轮未执行任何工具——上面的结论没有\
                            任何工具输出作为依据）";
         assert_eq!(strip_engine_tool_trace(empty_trace), "已修复。");
         // 没有该短语时逐字节零改动（老会话与正常回答不受影响）。
@@ -3769,7 +4189,9 @@ mod tests {
         let hist = store.to_chat_messages("work-trace", 10);
         let bodies: Vec<String> = hist.iter().map(|m| m.content_text()).collect();
         assert!(
-            !bodies.iter().any(|b| b.contains("上一轮实际执行的工具记录")),
+            !bodies
+                .iter()
+                .any(|b| b.contains("上一轮实际执行的工具记录")),
             "ASSISTANT 正文里不能再出现引擎记录块: {bodies:?}"
         );
         assert!(
@@ -3908,8 +4330,16 @@ mod tests {
         let dir = s.session("work-e1", &[&user_line("hello"), &assistant_line("hi")]);
 
         let store = SessionStore::with_base(s.0.clone());
-        assert_eq!(store.load_messages_in(&s.0, "work-e1").len(), 2, "root-based loader");
-        assert_eq!(load_messages_from_dir(&dir, "work-e1").len(), 2, "dir-based loader");
+        assert_eq!(
+            store.load_messages_in(&s.0, "work-e1").len(),
+            2,
+            "root-based loader"
+        );
+        assert_eq!(
+            load_messages_from_dir(&dir, "work-e1").len(),
+            2,
+            "dir-based loader"
+        );
 
         // Cross-wiring must come back empty (this is exactly the bug shape).
         assert!(store.load_messages_in(&dir, "work-e1").is_empty());
@@ -3977,8 +4407,15 @@ mod tests {
 
         let page = store.list_sessions_paged(Some(&s.0), 0, 2, &|id: &str| id != "work-q0");
 
-        assert_eq!(page.total, 4, "total counts admitted sessions, not the window");
-        assert_eq!(page.items.len(), 2, "a rejected session must not consume a slot");
+        assert_eq!(
+            page.total, 4,
+            "total counts admitted sessions, not the window"
+        );
+        assert_eq!(
+            page.items.len(),
+            2,
+            "a rejected session must not consume a slot"
+        );
         assert!(page.has_more);
         assert!(page.items.iter().all(|m| m.id != "work-q0"));
     }
@@ -4036,11 +4473,27 @@ mod tests {
         // `..\escape` → the separator becomes `_`, then the surviving `..`
         // collapses to `_`, giving `__escape`. What matters is that no separator
         // and no `..` sequence survives — the exact spelling is an artifact.
-        for evil in ["..\\escape", "../escape", "..", "a/../../b", "....\\....\\x"] {
+        for evil in [
+            "..\\escape",
+            "../escape",
+            "..",
+            "a/../../b",
+            "....\\....\\x",
+        ] {
             let flat = sanitize_id(evil);
-            assert!(!flat.contains('\\'), "{:?} kept a backslash: {}", evil, flat);
+            assert!(
+                !flat.contains('\\'),
+                "{:?} kept a backslash: {}",
+                evil,
+                flat
+            );
             assert!(!flat.contains('/'), "{:?} kept a slash: {}", evil, flat);
-            assert!(!flat.contains(".."), "{:?} kept a traversal sequence: {}", evil, flat);
+            assert!(
+                !flat.contains(".."),
+                "{:?} kept a traversal sequence: {}",
+                evil,
+                flat
+            );
             assert!(!flat.is_empty());
         }
         // Windows-reserved characters cannot appear in a file name.
@@ -4076,7 +4529,14 @@ mod tests {
         let s = Scratch::new("traversal");
         let store = SessionStore::with_base(s.0.clone());
 
-        for evil in ["..\\escape", "../escape", "..", "a/../../b", "....\\....\\x", ".."] {
+        for evil in [
+            "..\\escape",
+            "../escape",
+            "..",
+            "a/../../b",
+            "....\\....\\x",
+            "..",
+        ] {
             let dir = store.session_dir_pub(evil);
             assert!(
                 dir.starts_with(&s.0),
@@ -4085,7 +4545,8 @@ mod tests {
                 dir.display()
             );
             assert!(
-                !dir.components().any(|c| matches!(c, std::path::Component::ParentDir)),
+                !dir.components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
                 "id {:?} produced a path containing `..`: {}",
                 evil,
                 dir.display()
@@ -4112,12 +4573,24 @@ mod tests {
 
         // Nothing may appear as a sibling of the sessions root.
         let sibling = s.0.parent().unwrap().join("pwned");
-        assert!(!sibling.exists(), "traversal wrote outside the root: {}", sibling.display());
+        assert!(
+            !sibling.exists(),
+            "traversal wrote outside the root: {}",
+            sibling.display()
+        );
 
         // The flattened directory is inside the root instead.
         let inside = store.session_dir_pub("..\\pwned");
-        assert!(inside.starts_with(&s.0), "flattened dir {} is outside the root", inside.display());
-        assert!(inside.join("context.json").exists(), "expected context.json at {}", inside.display());
+        assert!(
+            inside.starts_with(&s.0),
+            "flattened dir {} is outside the root",
+            inside.display()
+        );
+        assert!(
+            inside.join("context.json").exists(),
+            "expected context.json at {}",
+            inside.display()
+        );
     }
 
     /// `write_context` must be atomic (temp + rename), not a bare `fs::write`.
@@ -4150,7 +4623,11 @@ mod tests {
 
         let dir = store.session_dir_pub(id);
         let final_path = dir.join("context.json");
-        assert!(final_path.exists(), "context.json missing at {}", final_path.display());
+        assert!(
+            final_path.exists(),
+            "context.json missing at {}",
+            final_path.display()
+        );
 
         // No sidecar may survive a successful write: a leftover *.json.tmp is the
         // signature of a non-atomic path (or of a rename that silently failed).
@@ -4188,7 +4665,11 @@ mod tests {
         };
         store.write_context(id, &ctx2);
         let back2 = store.read_context(id);
-        assert_eq!(back2.thinking.as_deref(), Some("low"), "second write must not corrupt");
+        assert_eq!(
+            back2.thinking.as_deref(),
+            Some("low"),
+            "second write must not corrupt"
+        );
 
         let _ = std::fs::remove_dir_all(&s.0);
     }
@@ -4207,7 +4688,11 @@ mod tests {
         // Legacy file without the key: loads as None, siblings intact.
         let dir = store.session_dir_pub(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("context.json"), r#"{"model":"m1","thinking":"high"}"#).unwrap();
+        std::fs::write(
+            dir.join("context.json"),
+            r#"{"model":"m1","thinking":"high"}"#,
+        )
+        .unwrap();
         let legacy = store.read_context(id);
         assert_eq!(legacy.mcp_servers, None);
         assert_eq!(legacy.model.as_deref(), Some("m1"));
@@ -4215,16 +4700,30 @@ mod tests {
         // Explicit empty selection persists as [] — NOT skipped like None.
         store.update_context(id, |ctx| ctx.mcp_servers = Some(Vec::new()));
         let raw: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("context.json")).unwrap()).unwrap();
-        assert_eq!(raw["mcpServers"], serde_json::json!([]), "Some([]) must be written, not omitted");
+            serde_json::from_str(&std::fs::read_to_string(dir.join("context.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw["mcpServers"],
+            serde_json::json!([]),
+            "Some([]) must be written, not omitted"
+        );
         assert_eq!(store.read_context(id).mcp_servers, Some(Vec::new()));
 
         // A real selection round-trips and a sibling picker write keeps it.
-        store.update_context(id, |ctx| ctx.mcp_servers = Some(vec!["memory".into(), "deepwiki".into()]));
+        store.update_context(id, |ctx| {
+            ctx.mcp_servers = Some(vec!["memory".into(), "deepwiki".into()])
+        });
         store.update_context(id, |ctx| ctx.thinking = Some("low".into()));
         let back = store.read_context(id);
-        assert_eq!(back.mcp_servers, Some(vec!["memory".to_string(), "deepwiki".to_string()]));
-        assert_eq!(back.thinking.as_deref(), Some("low"), "sibling field write must not clobber the selection");
+        assert_eq!(
+            back.mcp_servers,
+            Some(vec!["memory".to_string(), "deepwiki".to_string()])
+        );
+        assert_eq!(
+            back.thinking.as_deref(),
+            Some("low"),
+            "sibling field write must not clobber the selection"
+        );
 
         let _ = std::fs::remove_dir_all(&s.0);
     }
@@ -4284,8 +4783,7 @@ mod tests {
 
         // Also lock down the field-level semantics: a later single-field update
         // must leave its siblings untouched.
-        SessionStore::with_base(s.0.clone())
-            .update_context(id, |ctx| ctx.interrupted = Some(true));
+        SessionStore::with_base(s.0.clone()).update_context(id, |ctx| ctx.interrupted = Some(true));
         let ctx = SessionStore::with_base(s.0.clone()).read_context(id);
         assert_eq!(ctx.interrupted, Some(true));
         assert_eq!(ctx.thinking.as_deref(), Some("high"));
@@ -4319,7 +4817,10 @@ mod tests {
             "message file escaped two levels up"
         );
         assert!(
-            !s.0.parent().unwrap().join("escaped.messages.ndjson").exists(),
+            !s.0.parent()
+                .unwrap()
+                .join("escaped.messages.ndjson")
+                .exists(),
             "message file escaped one level up"
         );
 
@@ -4341,7 +4842,10 @@ mod tests {
 
         // No label file: falls back to the first user message.
         assert_eq!(store.read_title("work-t1"), "首条消息内容");
-        assert_eq!(store.read_title_in(&dir, "work-t1"), store.read_title("work-t1"));
+        assert_eq!(
+            store.read_title_in(&dir, "work-t1"),
+            store.read_title("work-t1")
+        );
 
         // This kernel's historical rename target.
         std::fs::write(dir.join("title.txt"), "旧版标题").unwrap();
@@ -4375,10 +4879,170 @@ mod tests {
         s.session("work-del1", &[&user_line("hello")]);
         let store = SessionStore::with_base(s.0.clone());
 
-        assert!(store.delete_session("work-del1").unwrap(), "first delete removes the dir");
+        assert!(
+            store.delete_session("work-del1").unwrap(),
+            "first delete removes the dir"
+        );
         assert!(!s.0.join("work-del1").exists());
-        assert!(!store.delete_session("work-del1").unwrap(), "second delete finds nothing");
+        assert!(
+            !store.delete_session("work-del1").unwrap(),
+            "second delete finds nothing"
+        );
         assert!(!store.delete_session("work-never-existed").unwrap());
+    }
+
+    #[test]
+    fn delete_session_shares_the_append_mutation_lock() {
+        let s = Scratch::new("delete-mutation-lock");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-del-lock";
+        s.session(id, &[&user_line("hello")]);
+        let dir = store.session_dir(id);
+        let append_lock = session_mutation_lock(&dir);
+        let delete_lock = session_mutation_lock(&store.session_dir(id));
+        assert!(Arc::ptr_eq(&append_lock, &delete_lock));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let held_dir = dir.clone();
+        let holder = std::thread::spawn(move || {
+            with_session_mutation(&held_dir, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        entered_rx.recv().unwrap();
+
+        let (deleted_tx, deleted_rx) = std::sync::mpsc::channel();
+        let deleting_store = SessionStore::with_base(s.0.clone());
+        let deleting = std::thread::spawn(move || {
+            deleted_tx
+                .send(deleting_store.delete_session(id).unwrap())
+                .unwrap();
+        });
+        assert!(
+            deleted_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "delete must wait for a mutation already holding the session lock"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(deleted_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap());
+        deleting.join().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn delete_tombstone_rejects_writer_queued_on_session_lock() {
+        let s = Scratch::new("delete-queued-writer");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-delete-queued";
+        s.session(id, &[&user_line("old")]);
+        let dir = store.session_dir(id);
+        let lock = session_mutation_lock(&dir);
+        let held = lock.lock().unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
+        let queued_store = SessionStore::with_base(s.0.clone());
+        let queued = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let msg = StoredMessage {
+                role: "USER".into(),
+                content: "late".into(),
+                text: None,
+                blocks: None,
+                created_at: 2,
+                metadata: None,
+            };
+            write_tx
+                .send(queued_store.append_message(id, &msg))
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+        // The writer has been launched while the mutex is held. Delete cannot
+        // overtake it; after it completes, deletion leaves a durable tombstone.
+        drop(held);
+        let _ = write_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        queued.join().unwrap();
+        assert!(store.delete_session(id).unwrap());
+        let msg = StoredMessage {
+            role: "USER".into(),
+            content: "stale".into(),
+            text: None,
+            blocks: None,
+            created_at: 3,
+            metadata: None,
+        };
+        assert_eq!(
+            store.append_message(id, &msg).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn deleted_session_rejects_late_append_and_rename() {
+        let s = Scratch::new("delete-barrier-late");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-delete-barrier";
+        s.session(id, &[&user_line("old")]);
+        assert!(store.delete_session(id).unwrap());
+        let msg = StoredMessage {
+            role: "USER".into(),
+            content: "late".into(),
+            text: None,
+            blocks: None,
+            created_at: 2,
+            metadata: None,
+        };
+        assert_eq!(
+            store.append_message(id, &msg).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        store.rename_session(id, "late title");
+        store.append_stream_frame(id, &Frame::new("text").session(id).text("late"));
+        assert!(
+            !s.0.join(id).exists(),
+            "stale operations must not recreate deleted session"
+        );
+    }
+
+    #[test]
+    fn delete_session_flushes_pending_delta_and_evicts_stream_caches() {
+        let s = Scratch::new("delete-stream-cache");
+        let store = SessionStore::with_base(s.0.clone());
+        let id = "work-del-stream";
+        let path = store.stream_file(id);
+        let frame: Frame = serde_json::from_value(serde_json::json!({
+            "type": "text", "createdAt": 0, "text": "pending"
+        }))
+        .unwrap();
+        store.append_stream_frame(id, &frame);
+        stream_index_cache().lock().unwrap().insert(
+            path.clone(),
+            StreamIndex {
+                covered_len: 0,
+                mtime: None,
+                probes: std::sync::Arc::new(Vec::new()),
+                latest_seq: 0,
+                last_run_id: None,
+                last_used: std::time::Instant::now(),
+            },
+        );
+
+        store.delete_session(id).unwrap();
+        assert!(!delta_buffers().lock().unwrap().contains_key(&path));
+        assert!(!stream_index_cache().lock().unwrap().contains_key(&path));
+        assert!(
+            !path.exists(),
+            "session directory removal follows the pending flush"
+        );
     }
 
     /// `has_user_message` 是「该会话是否已出现在侧栏」的判定（列表只收录有 USER
@@ -4391,10 +5055,16 @@ mod tests {
         // 从未落盘 / 只有空目录：都算「尚未出现」
         assert!(!store.has_user_message("work-none"));
         std::fs::create_dir_all(s.0.join("work-emptydir")).unwrap();
-        assert!(!store.has_user_message("work-emptydir"), "empty dir is not yet in the sidebar");
+        assert!(
+            !store.has_user_message("work-emptydir"),
+            "empty dir is not yet in the sidebar"
+        );
         // 只有 AI 行（无 USER）：列表会跳过它，这里也必须为 false
         s.session("work-aionly", &[&assistant_line("orphan answer")]);
-        assert!(!store.has_user_message("work-aionly"), "AI-only session is skipped by list_sessions");
+        assert!(
+            !store.has_user_message("work-aionly"),
+            "AI-only session is skipped by list_sessions"
+        );
         // 有 USER 行（哪怕前面还有 AI 行 / 空行）：true
         s.session("work-u1", &[&user_line("hello")]);
         assert!(store.has_user_message("work-u1"));
@@ -4402,7 +5072,10 @@ mod tests {
             "work-mixed",
             &["", &assistant_line("first"), &user_line("question")],
         );
-        assert!(store.has_user_message("work-mixed"), "first USER line anywhere counts");
+        assert!(
+            store.has_user_message("work-mixed"),
+            "first USER line anywhere counts"
+        );
     }
 
     /// Deleting through a traversal id must not touch anything outside the root.
@@ -4415,7 +5088,10 @@ mod tests {
         std::fs::create_dir_all(&sibling).unwrap();
 
         let _ = store.delete_session("..\\gwork-must-survive");
-        assert!(sibling.exists(), "traversal delete escaped the sessions root");
+        assert!(
+            sibling.exists(),
+            "traversal delete escaped the sessions root"
+        );
         let _ = std::fs::remove_dir_all(&sibling);
     }
 
@@ -4503,13 +5179,28 @@ mod tests {
         store.append_stream_frame(id, &Frame::reason_start(id, 0));
         store.append_stream_frame(id, &Frame::tps_progress(id, 500, 40, Some(860)));
         store.append_stream_frame(id, &Frame::bg_polling(id, "call_aw", 2, true));
-        store.append_stream_frame(id, &Frame::bg_running(id, "bash", "bg-ab12", "cargo build", "running"));
+        store.append_stream_frame(
+            id,
+            &Frame::bg_running(id, "bash", "bg-ab12", "cargo build", "running"),
+        );
         store.append_stream_frame(id, &Frame::bg_done(id, "bg-ab12", 0));
-        store.append_stream_frame(id, &Frame::action_start(id, "write", "c1", serde_json::json!({})));
+        store.append_stream_frame(
+            id,
+            &Frame::action_start(id, "write", "c1", serde_json::json!({})),
+        );
         store.append_stream_frame(id, &Frame::done(id));
 
         let types = persisted_types(&store, id);
-        for transient in ["action_draft", "action_args", "agent_progress", "reason_start", "tps_progress", "bg_polling", "bg_running", "bg_done"] {
+        for transient in [
+            "action_draft",
+            "action_args",
+            "agent_progress",
+            "reason_start",
+            "tps_progress",
+            "bg_polling",
+            "bg_running",
+            "bg_done",
+        ] {
             assert!(
                 !types.contains(&transient.to_string()),
                 "{} is progress-only and must not be persisted; got {:?}",
@@ -4519,9 +5210,18 @@ mod tests {
         }
         // The non-transient frames must still be there — otherwise the assertions
         // above would pass vacuously on an empty file.
-        assert!(types.contains(&"action_start".to_string()), "got {:?}", types);
+        assert!(
+            types.contains(&"action_start".to_string()),
+            "got {:?}",
+            types
+        );
         assert!(types.contains(&"done".to_string()), "got {:?}", types);
-        assert_eq!(types.len(), 2, "exactly the two durable frames: {:?}", types);
+        assert_eq!(
+            types.len(),
+            2,
+            "exactly the two durable frames: {:?}",
+            types
+        );
     }
 
     /// `action_draft` specifically: it is a skeleton placeholder whose only job
@@ -4538,7 +5238,10 @@ mod tests {
         // The real lifecycle: draft → args progress → start → end.
         store.append_stream_frame(id, &Frame::action_draft(id, "write", "c1"));
         store.append_stream_frame(id, &Frame::action_args(id, "c1", 64));
-        store.append_stream_frame(id, &Frame::action_start(id, "write", "c1", serde_json::json!({})));
+        store.append_stream_frame(
+            id,
+            &Frame::action_start(id, "write", "c1", serde_json::json!({})),
+        );
         store.append_stream_frame(id, &Frame::action_end(id, "write", "c1", "ok"));
 
         let types = persisted_types(&store, id);
@@ -4568,10 +5271,7 @@ mod tests {
         let store = SessionStore::with_base(s.0.clone());
         let id = "work-replace";
 
-        store.append_stream_frame(
-            id,
-            &Frame::new("text").session(id).text("改完了。").seq(1),
-        );
+        store.append_stream_frame(id, &Frame::new("text").session(id).text("改完了。").seq(1));
         store.append_stream_frame(
             id,
             &Frame::text_replace(id, "## 完成\n改动已落地，测试全绿。").seq(2),
@@ -4614,7 +5314,11 @@ mod tests {
     }
 
     fn delta(t: &str, seq: i64, phase: &str) -> Frame {
-        Frame::new("reason").session("work-coalesce").with_phase(phase).text(t).seq(seq)
+        Frame::new("reason")
+            .session("work-coalesce")
+            .with_phase(phase)
+            .text(t)
+            .seq(seq)
     }
 
     #[test]
@@ -4631,9 +5335,16 @@ mod tests {
         assert_eq!(lines.len(), 2, "one merged line + done: {:?}", lines);
         assert_eq!(lines[0]["type"], "reason");
         assert_eq!(lines[0]["text"], "让我理解一下");
-        assert_eq!(lines[0]["eventSeq"], 3, "cursor is the LAST sub-frame's seq");
+        assert_eq!(
+            lines[0]["eventSeq"], 3,
+            "cursor is the LAST sub-frame's seq"
+        );
         assert_eq!(lines[0]["seqs"], serde_json::json!([0, 1, 2, 3]));
-        assert_eq!(lines[0]["lens"], serde_json::json!([3, 3, 6, 6]), "UTF-8 byte lengths");
+        assert_eq!(
+            lines[0]["lens"],
+            serde_json::json!([3, 3, 6, 6]),
+            "UTF-8 byte lengths"
+        );
         assert_eq!(lines[1]["type"], "done");
         assert_eq!(lines[1]["eventSeq"], 4);
     }
@@ -4649,11 +5360,28 @@ mod tests {
         store.append_stream_frame(id, &delta("a", 0, "thinking"));
         store.append_stream_frame(id, &delta("b", 1, "thinking"));
         store.append_stream_frame(id, &delta("c", 2, "text")); // phase change
-        store.append_stream_frame(id, &Frame::action_start(id, "read", "c1", serde_json::json!({})).seq(3));
+        store.append_stream_frame(
+            id,
+            &Frame::action_start(id, "read", "c1", serde_json::json!({})).seq(3),
+        );
         store.append_stream_frame(id, &Frame::action_end(id, "read", "c1", "ok").seq(4));
-        store.append_stream_frame(id, &Frame::new("text").session(id).with_phase("text").text("d").seq(5));
+        store.append_stream_frame(
+            id,
+            &Frame::new("text")
+                .session(id)
+                .with_phase("text")
+                .text("d")
+                .seq(5),
+        );
         // Same phase as "c" but a tool frame sits between them: never merged.
-        store.append_stream_frame(id, &Frame::new("reason").session(id).with_phase("text").text("e").seq(6));
+        store.append_stream_frame(
+            id,
+            &Frame::new("reason")
+                .session(id)
+                .with_phase("text")
+                .text("e")
+                .seq(6),
+        );
 
         let lines = persisted_lines(&store, id);
         let shape: Vec<(&str, Option<i64>)> = lines
@@ -4708,7 +5436,11 @@ mod tests {
         store.append_stream_frame(id, &delta("a", 10, "thinking"));
         store.append_stream_frame(id, &delta("b", 11, "thinking"));
         // Nothing else was appended: the batch is still in memory.
-        assert_eq!(store.max_stream_seq(id), 11, "must not seed below a seq the UI saw");
+        assert_eq!(
+            store.max_stream_seq(id),
+            11,
+            "must not seed below a seq the UI saw"
+        );
         let w = load_replay_window_at(&store.stream_file(id), ReplayMode::Tail { cap: 10 });
         assert_eq!(w.events.len(), 1);
         assert_eq!(w.events[0]["text"], "ab");
@@ -4731,9 +5463,17 @@ mod tests {
 
         let mid = load_replay_window_at(
             &path,
-            ReplayMode::After { after_seq: 1, limit: None, max_bytes: None },
+            ReplayMode::After {
+                after_seq: 1,
+                limit: None,
+                max_bytes: None,
+            },
         );
-        let seqs: Vec<i64> = mid.events.iter().map(|e| e["eventSeq"].as_i64().unwrap()).collect();
+        let seqs: Vec<i64> = mid
+            .events
+            .iter()
+            .map(|e| e["eventSeq"].as_i64().unwrap())
+            .collect();
         assert_eq!(seqs, vec![2, 3, 4], "sub-frames past the cursor, then done");
         let texts: Vec<&str> = mid
             .events
@@ -4744,7 +5484,10 @@ mod tests {
         assert_eq!(texts, vec!["三", "四"]);
         assert_eq!(mid.total_after, 3, "counts logical frames, not lines");
         for e in &mid.events {
-            assert!(e.get("seqs").is_none() && e.get("lens").is_none(), "split frames carry no bookkeeping");
+            assert!(
+                e.get("seqs").is_none() && e.get("lens").is_none(),
+                "split frames carry no bookkeeping"
+            );
         }
 
         // Limit is also logical. `afterSeq` is strict, so past seq 0 the
@@ -4753,7 +5496,11 @@ mod tests {
         // zero uses the Rounds path, not After).
         let two = load_replay_window_at(
             &path,
-            ReplayMode::After { after_seq: -1, limit: Some(2), max_bytes: None },
+            ReplayMode::After {
+                after_seq: -1,
+                limit: Some(2),
+                max_bytes: None,
+            },
         );
         assert_eq!(two.events.len(), 2);
         assert_eq!(two.events[0]["text"], "一");
@@ -4791,7 +5538,11 @@ mod tests {
 
         let w = load_replay_window_at(
             &path,
-            ReplayMode::After { after_seq: 0, limit: None, max_bytes: Some(500) },
+            ReplayMode::After {
+                after_seq: 0,
+                limit: None,
+                max_bytes: Some(500),
+            },
         );
         let seqs: Vec<i64> = w
             .events
@@ -4818,16 +5569,25 @@ mod tests {
         store.append_stream_frame(id, &Frame::done(id).seq(4));
         // Append a legacy per-token line directly (what files written before
         // this change look like), same owner as the merged run.
-        let legacy = Frame::new("reason").session(id).with_phase("thinking").text("d").seq(5);
+        let legacy = Frame::new("reason")
+            .session(id)
+            .with_phase("thinking")
+            .text("d")
+            .seq(5);
         flush_delta_buffer(&store.stream_file(id));
         write_stream_line(&store.stream_file(id), &legacy.to_json());
 
         let w = load_replay_window_at(
             &store.stream_file(id),
-            ReplayMode::Rounds { before_seq: None, rounds: 1, max_bytes: None },
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 1,
+                max_bytes: None,
+            },
         );
         // user, merged reason (a b c d), done, (legacy d is after done -> its own run)
-        let reasons: Vec<&serde_json::Value> = w.events.iter().filter(|e| e["type"] == "reason").collect();
+        let reasons: Vec<&serde_json::Value> =
+            w.events.iter().filter(|e| e["type"] == "reason").collect();
         assert_eq!(reasons.len(), 2, "{:?}", w.events);
         assert_eq!(reasons[0]["text"], "abc");
         assert_eq!(reasons[0]["seqs"], serde_json::json!([1, 2, 3]));
@@ -4874,11 +5634,20 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_replay_phases() {
-        let Ok(src) = std::env::var("GWORK_BENCH_STREAM") else { return };
+        let Ok(src) = std::env::var("GWORK_BENCH_STREAM") else {
+            return;
+        };
         let src = PathBuf::from(src);
-        if !src.exists() { return; }
+        if !src.exists() {
+            return;
+        }
         let size = std::fs::metadata(&src).unwrap().len();
-        let clear = || stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let clear = || {
+            stream_index_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear()
+        };
 
         // ── pass 1 only: cold index build ──
         // Start from a genuinely cold process: no in-memory entry AND no
@@ -4949,10 +5718,24 @@ mod tests {
         // ── full window, cold / warm ──
         clear();
         let t = std::time::Instant::now();
-        let w = load_replay_window_at(&src, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w = load_replay_window_at(
+            &src,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         let full_cold = t.elapsed();
         let t = std::time::Instant::now();
-        let _ = load_replay_window_at(&src, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let _ = load_replay_window_at(
+            &src,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         let full_warm = t.elapsed();
 
         // ── 8-way concurrent cold: cache-mutex contention ──
@@ -4963,12 +5746,20 @@ mod tests {
                 let p = src.clone();
                 std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    let _ = load_replay_window_at(&p, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+                    let _ = load_replay_window_at(
+                        &p,
+                        ReplayMode::Rounds {
+                            before_seq: None,
+                            rounds: 10,
+                            max_bytes: None,
+                        },
+                    );
                     t.elapsed()
                 })
             })
             .collect();
-        let per: Vec<std::time::Duration> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let per: Vec<std::time::Duration> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
         let wall = t.elapsed();
         let worst = per.iter().max().unwrap();
 
@@ -4998,9 +5789,13 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_replay_real_stream() {
-        let Ok(src) = std::env::var("GWORK_BENCH_STREAM") else { return };
+        let Ok(src) = std::env::var("GWORK_BENCH_STREAM") else {
+            return;
+        };
         let src = PathBuf::from(src);
-        if !src.exists() { return; }
+        if !src.exists() {
+            return;
+        }
         let s = Scratch::new("bench");
         let store = SessionStore::with_base(s.0.clone());
         let id = "work-bench";
@@ -5008,10 +5803,19 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut original: Vec<serde_json::Value> = Vec::new();
         let mut appended = 0usize;
-        for line in BufReader::new(std::fs::File::open(&src).unwrap()).lines().map_while(Result::ok) {
-            if line.trim().is_empty() { continue; }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-            let Ok(f) = serde_json::from_value::<Frame>(v.clone()) else { continue };
+        for line in BufReader::new(std::fs::File::open(&src).unwrap())
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let Ok(f) = serde_json::from_value::<Frame>(v.clone()) else {
+                continue;
+            };
             original.push(v);
             store.append_stream_frame(id, &f);
             appended += 1;
@@ -5022,33 +5826,92 @@ mod tests {
         let src_len = std::fs::metadata(&src).unwrap().len();
         let dst = store.stream_file(id);
         let dst_len = std::fs::metadata(&dst).unwrap().len();
-        let dst_lines = BufReader::new(std::fs::File::open(&dst).unwrap()).lines().count();
+        let dst_lines = BufReader::new(std::fs::File::open(&dst).unwrap())
+            .lines()
+            .count();
 
         // (b) lossless for the frame-for-frame reader: everything after -1.
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let w = load_replay_window_at(&dst, ReplayMode::After { after_seq: -1, limit: None, max_bytes: None });
-        assert_eq!(w.events.len(), original.len(), "logical frame count must be preserved");
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let w = load_replay_window_at(
+            &dst,
+            ReplayMode::After {
+                after_seq: -1,
+                limit: None,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w.events.len(),
+            original.len(),
+            "logical frame count must be preserved"
+        );
         for (a, b) in original.iter().zip(w.events.iter()) {
             assert_eq!(a["type"], b["type"], "type");
-            assert_eq!(a["eventSeq"], b["eventSeq"], "seq at {:?}: {:?} vs {:?}", a["type"], a["eventSeq"], b["eventSeq"]);
+            assert_eq!(
+                a["eventSeq"], b["eventSeq"],
+                "seq at {:?}: {:?} vs {:?}",
+                a["type"], a["eventSeq"], b["eventSeq"]
+            );
             assert_eq!(a["text"], b["text"], "text at seq {:?}", a["eventSeq"]);
         }
 
         // (c) cold scan each file once.
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let t = std::time::Instant::now();
-        let _ = load_replay_window_at(&src, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let _ = load_replay_window_at(
+            &src,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         let cold_old = t.elapsed();
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let t = std::time::Instant::now();
-        let _ = load_replay_window_at(&dst, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let _ = load_replay_window_at(
+            &dst,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         let cold_new = t.elapsed();
-        let cached_bytes = stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&dst).map(|e| e.probes.iter().map(cached_probe_memory).sum::<u64>()).unwrap_or(0);
+        let cached_bytes = stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dst)
+            .map(|e| e.probes.iter().map(cached_probe_memory).sum::<u64>())
+            .unwrap_or(0);
         let t = std::time::Instant::now();
-        let _ = load_replay_window_at(&dst, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let _ = load_replay_window_at(
+            &dst,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         let warm_new = t.elapsed();
 
-        eprintln!("BENCH src={:.1}MB lines={} -> dst={:.2}MB lines={} (re-persisted in {:?})", src_len as f64 / 1048576.0, original.len(), dst_len as f64 / 1048576.0, dst_lines, write_elapsed);
+        eprintln!(
+            "BENCH src={:.1}MB lines={} -> dst={:.2}MB lines={} (re-persisted in {:?})",
+            src_len as f64 / 1048576.0,
+            original.len(),
+            dst_len as f64 / 1048576.0,
+            dst_lines,
+            write_elapsed
+        );
         eprintln!("BENCH replay rounds=10: old cold={:?} | new cold={:?} warm={:?} | new index cached={} ({:.1}MB)", cold_old, cold_new, warm_new, cached_bytes > 0, cached_bytes as f64 / 1048576.0);
         let _ = appended;
     }
@@ -5176,7 +6039,11 @@ mod tests {
     fn stored(_id: &str, n: usize) -> Vec<StoredMessage> {
         (0..n)
             .map(|i| StoredMessage {
-                role: if i % 2 == 0 { "USER".into() } else { "ASSISTANT".into() },
+                role: if i % 2 == 0 {
+                    "USER".into()
+                } else {
+                    "ASSISTANT".into()
+                },
                 content: format!("m{}", i),
                 text: None,
                 blocks: None,
@@ -5196,8 +6063,15 @@ mod tests {
         }
         assert_eq!(store.load_messages(id).len(), 4, "fixture must be seeded");
 
-        assert_eq!(store.clear_messages(id), 4, "must report how many were dropped");
-        assert!(store.load_messages(id).is_empty(), "history must actually be gone");
+        assert_eq!(
+            store.clear_messages(id),
+            4,
+            "must report how many were dropped"
+        );
+        assert!(
+            store.load_messages(id).is_empty(),
+            "history must actually be gone"
+        );
     }
 
     #[test]
@@ -5234,7 +6108,10 @@ mod tests {
         let id = "work-never-used";
 
         assert_eq!(store.clear_messages(id), 0);
-        assert!(!store.messages_file(id).exists(), "must not create the file");
+        assert!(
+            !store.messages_file(id).exists(),
+            "must not create the file"
+        );
     }
 
     #[test]
@@ -5252,7 +6129,11 @@ mod tests {
 
         assert_eq!(store.clear_messages("work-a"), 3);
         assert!(store.load_messages("work-a").is_empty());
-        assert_eq!(store.load_messages("work-b").len(), 2, "other session must survive");
+        assert_eq!(
+            store.load_messages("work-b").len(),
+            2,
+            "other session must survive"
+        );
     }
 
     #[test]
@@ -5265,7 +6146,10 @@ mod tests {
         std::fs::write(&outside, "precious").unwrap();
 
         let _ = store.clear_messages("../../clear-escape-victim");
-        assert!(outside.exists(), "a traversal id must not delete files outside the root");
+        assert!(
+            outside.exists(),
+            "a traversal id must not delete files outside the root"
+        );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "precious");
         let _ = std::fs::remove_file(&outside);
     }
@@ -5303,7 +6187,11 @@ mod tests {
         let survived = store.load_messages(id).len();
         if survived == 3 {
             // The write genuinely failed: the count must not claim success.
-            assert_eq!(reported, 0, "a failed clear must report 0, not {}", survived);
+            assert_eq!(
+                reported, 0,
+                "a failed clear must report 0, not {}",
+                survived
+            );
         } else {
             // Some filesystems ignore the read-only bit (or the test runs as a
             // user who can override it). Then the clear legitimately succeeded
@@ -5339,7 +6227,11 @@ mod tests {
         std::fs::write(store.session_dir_pub(id).join("context.json"), legacy).unwrap();
 
         let ctx = store.read_context(id);
-        assert_eq!(ctx.model.as_deref(), Some("GourdWork-test"), "legacy fields lost");
+        assert_eq!(
+            ctx.model.as_deref(),
+            Some("GourdWork-test"),
+            "legacy fields lost"
+        );
         assert_eq!(ctx.thinking.as_deref(), Some("high"));
         assert_eq!(ctx.access_mode.as_deref(), Some("full"));
         assert_eq!(ctx.interrupted, None, "absent key must read as None");
@@ -5384,7 +6276,9 @@ mod tests {
     impl StreamScratch {
         fn new(tag: &str, lines: &[String]) -> Self {
             let dir = std::env::temp_dir().join(format!(
-                "gwork-replay-test-{}-{}", tag, std::process::id()
+                "gwork-replay-test-{}-{}",
+                tag,
+                std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -5394,7 +6288,9 @@ mod tests {
         }
     }
     impl Drop for StreamScratch {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(self.0.parent().unwrap()); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
     }
 
     #[test]
@@ -5410,10 +6306,22 @@ mod tests {
             frame("done", "", 8),
         ];
         let f = StreamScratch::new("coalesce", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w.total_rounds, 1);
         assert_eq!(w.latest_seq, 8);
-        assert_eq!(w.events.len(), 5, "delta runs must collapse: {:?}", w.events);
+        assert_eq!(
+            w.events.len(),
+            5,
+            "delta runs must collapse: {:?}",
+            w.events
+        );
         assert_eq!(w.events[0]["type"], "user");
         assert_eq!(w.events[1]["type"], "reason");
         assert_eq!(w.events[1]["text"], "只是测试");
@@ -5429,16 +6337,39 @@ mod tests {
     #[test]
     fn replay_window_before_seq_pages_by_round() {
         let lines = vec![
-            frame("user", "问1", 1), frame("text", "答1", 2), frame("done", "", 3),
-            frame("user", "问2", 4), frame("text", "答2", 5), frame("done", "", 6),
-            frame("user", "问3", 7), frame("text", "答3", 8), frame("done", "", 9),
+            frame("user", "问1", 1),
+            frame("text", "答1", 2),
+            frame("done", "", 3),
+            frame("user", "问2", 4),
+            frame("text", "答2", 5),
+            frame("done", "", 6),
+            frame("user", "问3", 7),
+            frame("text", "答3", 8),
+            frame("done", "", 9),
         ];
         let f = StreamScratch::new("pages", &lines);
-        let first = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 2, max_bytes: None });
+        let first = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 2,
+                max_bytes: None,
+            },
+        );
         assert_eq!(first.total_rounds, 3);
         assert_eq!(first.remaining_rounds, 1);
-        assert_eq!(first.events[0]["eventSeq"], 4, "page starts at round 2's user frame");
-        let older = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: Some(4), rounds: 2, max_bytes: None });
+        assert_eq!(
+            first.events[0]["eventSeq"], 4,
+            "page starts at round 2's user frame"
+        );
+        let older = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: Some(4),
+                rounds: 2,
+                max_bytes: None,
+            },
+        );
         assert_eq!(older.total_rounds, 1);
         assert_eq!(older.remaining_rounds, 0);
         assert_eq!(older.events[0]["eventSeq"], 1);
@@ -5459,7 +6390,14 @@ mod tests {
             frame("done", "", 7),
         ];
         let f = StreamScratch::new("no-user", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w.total_rounds, 1, "headless stream counts as one round");
         assert_eq!(w.remaining_rounds, 0);
         assert_eq!(w.latest_seq, 7);
@@ -5470,12 +6408,31 @@ mod tests {
         assert_eq!(w.events[2]["text"], "答案");
         assert_eq!(w.events[3]["type"], "done");
         // before_seq 过滤语义保持一致：只取 < before 的帧，仍是一个无头轮
-        let older = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: Some(5), rounds: 10, max_bytes: None });
+        let older = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: Some(5),
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(older.total_rounds, 1);
-        assert_eq!(older.events.len(), 2, "reason run + action_start: {:?}", older.events);
+        assert_eq!(
+            older.events.len(),
+            2,
+            "reason run + action_start: {:?}",
+            older.events
+        );
         assert_eq!(older.latest_seq, 7, "latestSeq still spans the whole file");
         // before_seq 早于全部帧：真正无可展示内容，保持空窗
-        let none = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: Some(1), rounds: 10, max_bytes: None });
+        let none = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: Some(1),
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(none.total_rounds, 0);
         assert!(none.events.is_empty());
     }
@@ -5495,18 +6452,34 @@ mod tests {
             frame("done", "", 6),
         ];
         let f = StreamScratch::new("sidecar", &lines);
-        let mode = ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None };
+        let mode = ReplayMode::Rounds {
+            before_seq: None,
+            rounds: 10,
+            max_bytes: None,
+        };
 
         // Reference: a real scan, with the sidecar removed first.
         let _ = std::fs::remove_file(index_sidecar_path(&f.0));
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let scanned = load_replay_window_at(&f.0, mode);
-        assert!(index_sidecar_path(&f.0).exists(), "a scan must persist the index");
+        assert!(
+            index_sidecar_path(&f.0).exists(),
+            "a scan must persist the index"
+        );
 
         // Drop every in-process cache: the next read must come from the sidecar.
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let persisted = load_replay_window_at(&f.0, mode);
-        assert_eq!(persisted.events, scanned.events, "sidecar window must match the scan exactly");
+        assert_eq!(
+            persisted.events, scanned.events,
+            "sidecar window must match the scan exactly"
+        );
         assert_eq!(persisted.latest_seq, scanned.latest_seq);
         assert_eq!(persisted.total_rounds, scanned.total_rounds);
 
@@ -5517,13 +6490,22 @@ mod tests {
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         std::fs::write(&side, &raw).unwrap();
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let after_corruption = load_replay_window_at(&f.0, mode);
-        assert_eq!(after_corruption.events, scanned.events, "a corrupt sidecar must never be trusted");
+        assert_eq!(
+            after_corruption.events, scanned.events,
+            "a corrupt sidecar must never be trusted"
+        );
 
         // Truncation must be rejected too.
         std::fs::write(&side, &raw[..raw.len() / 2]).unwrap();
-        stream_index_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        stream_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         assert_eq!(load_replay_window_at(&f.0, mode).events, scanned.events);
     }
 
@@ -5547,30 +6529,55 @@ mod tests {
         // really is an empty line on disk.
         assert!(lines[2].is_empty());
         let f = StreamScratch::new("blank-desync", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
 
         let texts: Vec<String> = w
             .events
             .iter()
-            .filter_map(|e| e.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .filter_map(|e| {
+                e.get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_string())
+            })
             .collect();
         // `思考` is the proof the pairing is right: the two `reason` deltas sit
         // on either side of the blank line, so they only merge if each was
         // paired with its OWN probe. Under the old count-based walk the second
         // one inherited the `text` probe's kind/owner and landed in the wrong
         // bucket. The trailing `""` is the `done` frame.
-        assert_eq!(texts, vec!["问", "思考", "答", ""], "blank line must not shift the probe pairing");
+        assert_eq!(
+            texts,
+            vec!["问", "思考", "答", ""],
+            "blank line must not shift the probe pairing"
+        );
         assert_eq!(w.latest_seq, 5);
     }
 
     #[test]
     fn replay_window_after_seq_keeps_every_frame() {
         let lines = vec![
-            frame("user", "问", 1), frame("text", "A", 2), frame("text", "B", 3),
-            frame("text", "C", 4), frame("done", "", 5),
+            frame("user", "问", 1),
+            frame("text", "A", 2),
+            frame("text", "B", 3),
+            frame("text", "C", 4),
+            frame("done", "", 5),
         ];
         let f = StreamScratch::new("after", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::After { after_seq: 1, limit: Some(2), max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::After {
+                after_seq: 1,
+                limit: Some(2),
+                max_bytes: None,
+            },
+        );
         assert_eq!(w.total_after, 4);
         assert_eq!(w.events.len(), 2);
         assert_eq!(w.events[0]["text"], "A", "no coalescing in recovery path");
@@ -5584,10 +6591,23 @@ mod tests {
             "type": "action_start", "eventSeq": 3, "runId": "run-1",
             "createdAt": 1_700_000_000_003_i64,
             "args": { "type": "text", "note": "nested discriminator" }
-        }).to_string();
-        let lines = vec![frame("user", "问", 1), frame("text", "正文", 2), tool, frame("text", "续", 4)];
+        })
+        .to_string();
+        let lines = vec![
+            frame("user", "问", 1),
+            frame("text", "正文", 2),
+            tool,
+            frame("text", "续", 4),
+        ];
         let f = StreamScratch::new("nested-type", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 5, max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 5,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w.events.len(), 4, "tool frame must survive: {:?}", w.events);
         assert_eq!(w.events[2]["type"], "action_start");
         assert_eq!(w.events[2]["args"]["type"], "text");
@@ -5601,7 +6621,8 @@ mod tests {
             "createdAt": 1_700_000_000_000_i64 + seq,
             "text": text,
             "args": { "agentName": agent, "invocationId": inv }
-        }).to_string()
+        })
+        .to_string()
     }
 
     #[test]
@@ -5617,8 +6638,20 @@ mod tests {
             frame("done", "", 5),
         ];
         let f = StreamScratch::new("agent-coalesce", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 5, max_bytes: None });
-        assert_eq!(w.events.len(), 3, "agent run must collapse into one frame: {:?}", w.events);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 5,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w.events.len(),
+            3,
+            "agent run must collapse into one frame: {:?}",
+            w.events
+        );
         assert_eq!(w.events[1]["text"], "子代理输出");
         assert_eq!(w.events[1]["eventSeq"], 4, "group max seq must survive");
         assert_eq!(w.events[1]["coalesced"], 3);
@@ -5644,8 +6677,20 @@ mod tests {
             frame("done", "", 7),
         ];
         let f = StreamScratch::new("agent-owner-buckets", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 5, max_bytes: None });
-        assert_eq!(w.events.len(), 6, "user + 4 owner buckets + done: {:?}", w.events);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 5,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w.events.len(),
+            6,
+            "user + 4 owner buckets + done: {:?}",
+            w.events
+        );
         assert_eq!(w.events[1]["text"], "A1A2");
         assert_eq!(w.events[1]["coalesced"], 2);
         assert_eq!(w.events[2]["text"], "B1");
@@ -5655,7 +6700,10 @@ mod tests {
         assert_eq!(w.events[4]["text"], "D1");
         assert_eq!(w.events[4]["phase"], "text");
         for e in &w.events[2..5] {
-            assert!(e.get("coalesced").is_none(), "single-frame buckets stay unmarked");
+            assert!(
+                e.get("coalesced").is_none(),
+                "single-frame buckets stay unmarked"
+            );
         }
     }
 
@@ -5671,10 +6719,25 @@ mod tests {
             frame("done", "", 7),
         ];
         let f = StreamScratch::new("agent-mixed", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 5, max_bytes: None });
-        assert_eq!(w.events.len(), 5, "user + main + agent + main + done: {:?}", w.events);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 5,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w.events.len(),
+            5,
+            "user + main + agent + main + done: {:?}",
+            w.events
+        );
         assert_eq!(w.events[1]["text"], "主线");
-        assert!(w.events[1].get("args").is_none(), "main-line frame unchanged");
+        assert!(
+            w.events[1].get("args").is_none(),
+            "main-line frame unchanged"
+        );
         assert_eq!(w.events[2]["text"], "子1子2");
         assert_eq!(w.events[2]["args"]["agentName"], "explore");
         assert_eq!(w.events[3]["text"], "续");
@@ -5697,8 +6760,20 @@ mod tests {
         };
         let lines = vec![frame("user", "问", 1), spoof(2), spoof(3)];
         let f = StreamScratch::new("fake-agent-keys", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 5, max_bytes: None });
-        assert_eq!(w.events.len(), 2, "main-line deltas still coalesce: {:?}", w.events);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 5,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w.events.len(),
+            2,
+            "main-line deltas still coalesce: {:?}",
+            w.events
+        );
         assert!(w.events[1].get("args").is_none());
         assert_eq!(w.events[1]["coalesced"], 2);
         assert_eq!(w.events[1]["runId"], "run-main");
@@ -5713,7 +6788,14 @@ mod tests {
             agent_delta("B", 3, "sub-a", "explore", "inv-1", "thinking"),
         ];
         let f = StreamScratch::new("agent-after", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::After { after_seq: 1, limit: None, max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::After {
+                after_seq: 1,
+                limit: None,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w.total_after, 2);
         assert_eq!(w.events.len(), 2);
         assert_eq!(w.events[0]["text"], "A");
@@ -5744,10 +6826,21 @@ mod tests {
             r#"{"type" : "done", "eventSeq" : 4, "runId" : "run-j"}"#.to_string(),
         ];
         let f = StreamScratch::new("java-spaced", &lines);
-        let w = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: Some(4), rounds: 3, max_bytes: None });
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: Some(4),
+                rounds: 3,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w.latest_seq, 4, "spaced eventSeq must be probed");
         assert_eq!(w.total_rounds, 1, "spaced type=user must be probed");
-        assert_eq!(w.events.len(), 2, "user + coalesced text (done@4 is excluded by beforeSeq)");
+        assert_eq!(
+            w.events.len(),
+            2,
+            "user + coalesced text (done@4 is excluded by beforeSeq)"
+        );
         assert_eq!(w.events[1]["text"], "AB");
         assert_eq!(w.events[1]["eventSeq"], 3);
         assert_eq!(w.last_run_id.as_deref(), Some("run-j"));
@@ -5831,7 +6924,14 @@ mod tests {
             frame("done", "", 3),
         ];
         let f = StreamScratch::new("index", &lines);
-        let w1 = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w1 = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w1.total_rounds, 1);
         assert_eq!(w1.latest_seq, 3);
 
@@ -5842,7 +6942,14 @@ mod tests {
         more.push_str(&(frame("text", "ans2", 5) + "\n"));
         more.push_str(&(frame("done", "", 6) + "\n"));
         std::fs::write(&f.0, &more).unwrap();
-        let w2 = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w2 = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w2.total_rounds, 2);
         assert_eq!(w2.latest_seq, 6);
         {
@@ -5858,7 +6965,11 @@ mod tests {
         // both writes identically and make this test flaky) and assert the
         // entry is dropped and rebuilt from the new content.
         let rewritten = more.replace("ans2", "ZZZZ");
-        assert_eq!(rewritten.len(), more.len(), "the rewrite must be byte-length preserving");
+        assert_eq!(
+            rewritten.len(),
+            more.len(),
+            "the rewrite must be byte-length preserving"
+        );
         std::fs::write(&f.0, &rewritten).unwrap();
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         std::fs::File::options()
@@ -5867,13 +6978,30 @@ mod tests {
             .unwrap()
             .set_modified(future)
             .unwrap();
-        let w3 = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
-        assert_eq!(w3.events[4]["text"], "ZZZZ", "same-length rewrite must invalidate the index");
+        let w3 = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w3.events[4]["text"], "ZZZZ",
+            "same-length rewrite must invalidate the index"
+        );
 
         // Unchanged re-open (same length AND same mtime): the finished-session
         // path. The entry must be reused, not rebuilt — assert via the cache
         // entry surviving with full coverage.
-        let w4 = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w4 = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w4.events[4]["text"], "ZZZZ");
         {
             let cache = stream_index_cache().lock().unwrap();
@@ -5903,14 +7031,27 @@ mod tests {
             let mut fh = std::fs::OpenOptions::new().append(true).open(&f.0).unwrap();
             fh.write_all(half.as_bytes()).unwrap();
         }
-        let w1 = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
-        assert_eq!(w1.total_rounds, 1, "the unterminated line must not be indexed");
+        let w1 = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
+        assert_eq!(
+            w1.total_rounds, 1,
+            "the unterminated line must not be indexed"
+        );
         assert_eq!(w1.latest_seq, 3);
         let complete_prefix: u64 = (lines.join("\n").len() + 1) as u64;
         {
             let cache = stream_index_cache().lock().unwrap();
             let e = cache.get(&f.0).expect("complete prefix must be cached");
-            assert_eq!(e.covered_len, complete_prefix, "coverage must stop at the last newline");
+            assert_eq!(
+                e.covered_len, complete_prefix,
+                "coverage must stop at the last newline"
+            );
             assert_eq!(e.probes.len(), 3);
         }
         // The writer finishes the record: the continuation scan must index it
@@ -5920,10 +7061,24 @@ mod tests {
             let mut fh = std::fs::OpenOptions::new().append(true).open(&f.0).unwrap();
             fh.write_all(b"\n").unwrap();
         }
-        let w2 = load_replay_window_at(&f.0, ReplayMode::Rounds { before_seq: None, rounds: 10, max_bytes: None });
+        let w2 = load_replay_window_at(
+            &f.0,
+            ReplayMode::Rounds {
+                before_seq: None,
+                rounds: 10,
+                max_bytes: None,
+            },
+        );
         assert_eq!(w2.total_rounds, 2);
         assert_eq!(w2.latest_seq, 4);
-        assert_eq!(w2.events.iter().filter(|e| e.get("eventSeq").and_then(|s| s.as_i64()) == Some(4)).count(), 1, "the completed line must appear exactly once");
+        assert_eq!(
+            w2.events
+                .iter()
+                .filter(|e| e.get("eventSeq").and_then(|s| s.as_i64()) == Some(4))
+                .count(),
+            1,
+            "the completed line must appear exactly once"
+        );
     }
 
     // ─── Structured `failed` flag on replay ────────────────────────────────
@@ -5961,7 +7116,10 @@ mod tests {
         assert_eq!(events.len(), 2, "两行都必须被解析出来: {:?}", events);
         assert_eq!(events[0]["type"], "action_end");
         assert_eq!(events[0]["failed"], true, "回放后失败帧必须保留顶层 failed");
-        assert!(events[0].get("extra").is_none(), "failed 不得下沉到 extra 嵌套");
+        assert!(
+            events[0].get("extra").is_none(),
+            "failed 不得下沉到 extra 嵌套"
+        );
         assert_eq!(events[1]["type"], "action_end");
         assert!(
             events[1].get("failed").is_none(),
@@ -6006,12 +7164,16 @@ mod tests {
     #[test]
     fn skill_usage_groups_by_skill_name_arg() {
         let s = Scratch::new("skill-usage-groups");
-        let store = stream_session(&s, "work-s", &[
-            start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
-            start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
-            start_frame("skillread", serde_json::json!({"name": "another"})),
-            start_frame("grep", serde_json::json!({"pattern": "x"})),
-        ]);
+        let store = stream_session(
+            &s,
+            "work-s",
+            &[
+                start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
+                start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
+                start_frame("skillread", serde_json::json!({"name": "another"})),
+                start_frame("grep", serde_json::json!({"pattern": "x"})),
+            ],
+        );
         let stats = store.tool_usage_stats("work-s");
         let rows = stats.skills.sorted_rows();
         assert_eq!(rows.len(), 2, "普通工具不进技能统计: {:?}", rows);
@@ -6025,10 +7187,14 @@ mod tests {
     #[test]
     fn skill_usage_search_by_query_and_unknown_placeholder() {
         let s = Scratch::new("skill-usage-query");
-        let store = stream_session(&s, "work-s", &[
-            start_frame("skillsearch", serde_json::json!({"query": "浏览器 自动化"})),
-            start_frame("skillread", serde_json::json!({})),
-        ]);
+        let store = stream_session(
+            &s,
+            "work-s",
+            &[
+                start_frame("skillsearch", serde_json::json!({"query": "浏览器 自动化"})),
+                start_frame("skillread", serde_json::json!({})),
+            ],
+        );
         let rows = store.tool_usage_stats("work-s").skills.sorted_rows();
         assert_eq!(rows.len(), 2);
         // 同计数按技能名升序："(unknown)" 是 ASCII '('，排在 UTF-8 中文之前
@@ -6043,19 +7209,31 @@ mod tests {
     #[test]
     fn memory_usage_updated_requires_memory_extract() {
         let s = Scratch::new("memory-usage-extract");
-        let store = stream_session(&s, "work-m", &[
-            start_frame("memory_search", serde_json::json!({"query": "x"})),
-            start_frame("memory_search", serde_json::json!({"query": "y"})),
-        ]);
+        let store = stream_session(
+            &s,
+            "work-m",
+            &[
+                start_frame("memory_search", serde_json::json!({"query": "x"})),
+                start_frame("memory_search", serde_json::json!({"query": "y"})),
+            ],
+        );
         let stats = store.tool_usage_stats("work-m");
         assert!(stats.exists);
-        assert_eq!(stats.memory.extract_count, 0, "只读的 memory_search 不得算成已更新");
+        assert_eq!(
+            stats.memory.extract_count, 0,
+            "只读的 memory_search 不得算成已更新"
+        );
         assert_eq!(stats.memory.total_count, 2);
 
         let s2 = Scratch::new("memory-usage-extract-2");
-        let store2 = stream_session(&s2, "work-m", &[
-            start_frame("memory_extract", serde_json::json!({"key": "k"})),
-        ]);
+        let store2 = stream_session(
+            &s2,
+            "work-m",
+            &[start_frame(
+                "memory_extract",
+                serde_json::json!({"key": "k"}),
+            )],
+        );
         let stats2 = store2.tool_usage_stats("work-m");
         assert_eq!(stats2.memory.extract_count, 1);
         assert_eq!(stats2.memory.names, vec!["memory_extract".to_string()]);
@@ -6104,12 +7282,16 @@ mod tests {
     #[test]
     fn tool_call_total_counts_all_action_starts() {
         let s = Scratch::new("tool-call-total");
-        let store = stream_session(&s, "work-t", &[
-            start_frame("grep", serde_json::json!({})),
-            start_frame("skillread", serde_json::json!({"name": "a"})),
-            start_frame("memory_extract", serde_json::json!({})),
-            "{\"type\":\"action_end\",\"toolName\":\"grep\"}".to_string(),
-        ]);
+        let store = stream_session(
+            &s,
+            "work-t",
+            &[
+                start_frame("grep", serde_json::json!({})),
+                start_frame("skillread", serde_json::json!({"name": "a"})),
+                start_frame("memory_extract", serde_json::json!({})),
+                "{\"type\":\"action_end\",\"toolName\":\"grep\"}".to_string(),
+            ],
+        );
         assert_eq!(store.tool_usage_stats("work-t").tool_call_count, 3);
     }
 
@@ -6120,29 +7302,43 @@ mod tests {
     #[test]
     fn tool_usage_stats_one_pass_mixed_session() {
         let s = Scratch::new("tool-usage-mixed");
-        let store = stream_session(&s, "work-x", &[
-            start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
-            start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
-            start_frame("skillsearch", serde_json::json!({"query": "浏览器"})),
-            start_frame("skilllist", serde_json::json!({})),
-            start_frame("memory_extract", serde_json::json!({"key": "k"})),
-            start_frame("memory_search", serde_json::json!({"query": "q"})),
-            start_frame("bash", serde_json::json!({"command": "ls"})),
-            "{\"type\":\"action_end\",\"toolName\":\"bash\"}".to_string(),
-            // 非 action_start 且不含 "action_start" 子串的行必须整体跳过
-            "{\"type\":\"text\",\"text\":\"action_start mentioned in prose\"}".to_string(),
-        ]);
+        let store = stream_session(
+            &s,
+            "work-x",
+            &[
+                start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
+                start_frame("skillread", serde_json::json!({"name": "agent-browser"})),
+                start_frame("skillsearch", serde_json::json!({"query": "浏览器"})),
+                start_frame("skilllist", serde_json::json!({})),
+                start_frame("memory_extract", serde_json::json!({"key": "k"})),
+                start_frame("memory_search", serde_json::json!({"query": "q"})),
+                start_frame("bash", serde_json::json!({"command": "ls"})),
+                "{\"type\":\"action_end\",\"toolName\":\"bash\"}".to_string(),
+                // 非 action_start 且不含 "action_start" 子串的行必须整体跳过
+                "{\"type\":\"text\",\"text\":\"action_start mentioned in prose\"}".to_string(),
+            ],
+        );
         let stats = store.tool_usage_stats("work-x");
         assert!(stats.exists);
-        assert_eq!(stats.tool_call_count, 7, "7 个 action_start，end/prose 不计");
+        assert_eq!(
+            stats.tool_call_count, 7,
+            "7 个 action_start，end/prose 不计"
+        );
         assert_eq!(stats.memory.extract_count, 1);
         assert_eq!(stats.memory.total_count, 2);
         assert_eq!(stats.memory.names.len(), 2);
         let rows = stats.skills.sorted_rows();
-        assert_eq!(rows.len(), 3, "agent-browser / query / skilllist: {:?}", rows);
+        assert_eq!(
+            rows.len(),
+            3,
+            "agent-browser / query / skilllist: {:?}",
+            rows
+        );
         assert_eq!(rows[0], ("agent-browser".into(), "skillread".into(), 2));
         // skilllist 无参 → 按工具名聚合（Java fallbackSkillName）
-        assert!(rows.iter().any(|r| r.0 == "skilllist" && r.1 == "skilllist"));
+        assert!(rows
+            .iter()
+            .any(|r| r.0 == "skilllist" && r.1 == "skilllist"));
     }
 
     /// `After` paging across a merged line is **logical-frame** exact under
@@ -6161,14 +7357,27 @@ mod tests {
         store.append_stream_frame(id, &Frame::done(id).seq(3));
         let path = store.stream_file(id);
         let texts = |w: &ReplayWindow| -> Vec<Option<String>> {
-            w.events.iter().map(|e| e["text"].as_str().map(|t| t.to_string())).collect()
+            w.events
+                .iter()
+                .map(|e| e["text"].as_str().map(|t| t.to_string()))
+                .collect()
         };
         let seqs = |w: &ReplayWindow| -> Vec<i64> {
-            w.events.iter().map(|e| e["eventSeq"].as_i64().unwrap()).collect()
+            w.events
+                .iter()
+                .map(|e| e["eventSeq"].as_i64().unwrap())
+                .collect()
         };
 
         // limit=1 past seq 0 → exactly [B], and the page cursor is 1.
-        let w = load_replay_window_at(&path, ReplayMode::After { after_seq: 0, limit: Some(1), max_bytes: None });
+        let w = load_replay_window_at(
+            &path,
+            ReplayMode::After {
+                after_seq: 0,
+                limit: Some(1),
+                max_bytes: None,
+            },
+        );
         assert_eq!(seqs(&w), vec![1]);
         assert_eq!(texts(&w), vec![Some("B".into())]);
         assert_eq!(w.total_after, 3, "B, C, done");
@@ -6179,12 +7388,21 @@ mod tests {
         loop {
             let w = load_replay_window_at(
                 &path,
-                ReplayMode::After { after_seq: cursor, limit: Some(1), max_bytes: None },
+                ReplayMode::After {
+                    after_seq: cursor,
+                    limit: Some(1),
+                    max_bytes: None,
+                },
             );
             if w.events.is_empty() {
                 break;
             }
-            cursor = *w.events.last().and_then(|e| e["eventSeq"].as_i64()).as_ref().unwrap_or(&cursor);
+            cursor = *w
+                .events
+                .last()
+                .and_then(|e| e["eventSeq"].as_i64())
+                .as_ref()
+                .unwrap_or(&cursor);
             walked.extend(seqs(&w));
         }
         assert_eq!(walked, vec![0, 1, 2, 3]);
@@ -6192,7 +7410,14 @@ mod tests {
         // A byte budget smaller than the merged line still returns at least the
         // head sub-frame (an empty page would stall the client's zero-progress
         // guard) and keeps `total_after` truthful.
-        let w = load_replay_window_at(&path, ReplayMode::After { after_seq: 0, limit: None, max_bytes: Some(2) });
+        let w = load_replay_window_at(
+            &path,
+            ReplayMode::After {
+                after_seq: 0,
+                limit: None,
+                max_bytes: Some(2),
+            },
+        );
         assert_eq!(seqs(&w), vec![1, 2]);
         assert_eq!(w.total_after, 3);
     }
@@ -6212,11 +7437,91 @@ mod tests {
         assert_eq!(lines[0]["lens"], serde_json::json!([0, 1]));
         let w = load_replay_window_at(
             &store.stream_file(id),
-            ReplayMode::After { after_seq: -1, limit: None, max_bytes: None },
+            ReplayMode::After {
+                after_seq: -1,
+                limit: None,
+                max_bytes: None,
+            },
         );
-        let seqs: Vec<i64> = w.events.iter().map(|e| e["eventSeq"].as_i64().unwrap()).collect();
+        let seqs: Vec<i64> = w
+            .events
+            .iter()
+            .map(|e| e["eventSeq"].as_i64().unwrap())
+            .collect();
         assert_eq!(seqs, vec![0, 1, 2]);
         assert_eq!(w.events[0]["text"], "");
         assert_eq!(w.events[1]["text"], "x");
+    }
+
+    // ── delegated-run scratch checklists ───────────────────────────────────
+
+    /// A delegated run's scratch list must live **inside the owning session's
+    /// directory**, so deleting the session removes every leftover. Under
+    /// `<workspace>/.gwork/` there is no owner to clean it up: each abnormal
+    /// exit would add one permanent directory to the workspace.
+    #[test]
+    fn subagent_scratch_lives_inside_the_owning_session() {
+        let session = PathBuf::from("/sessions/root/work-abc");
+        let workspace = PathBuf::from("/kernel/workspace");
+        assert_eq!(
+            subagent_todo_path(Some(&session), &workspace, "sub-abc123"),
+            session
+                .join(SUBAGENTS_DIR_NAME)
+                .join("sub-abc123")
+                .join(TODO_FILE_NAME)
+        );
+        // No session storage at all (CLI one-shots, ACP): the workspace fallback.
+        assert_eq!(
+            subagent_todo_path(None, &workspace, "sub-abc123"),
+            workspace
+                .join(".gwork")
+                .join(SUBAGENTS_DIR_NAME)
+                .join("sub-abc123")
+                .join(TODO_FILE_NAME)
+        );
+        // A run id is caller data: it can never walk out of the scratch root.
+        let escaped = subagent_todo_path(Some(&session), &workspace, "../../escape");
+        assert_eq!(escaped.file_name().unwrap(), TODO_FILE_NAME);
+        assert_eq!(
+            escaped.parent().and_then(|p| p.parent()),
+            Some(session.join(SUBAGENTS_DIR_NAME).as_path())
+        );
+        assert!(!escaped
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)));
+    }
+
+    /// Removing one run's scratch must leave a sibling run's list alone, and the
+    /// `subagents` directory must disappear once the last one is gone.
+    #[test]
+    fn removing_one_scratch_run_keeps_the_siblings() {
+        let s = Scratch::new("scratch");
+        let session = s.0.join("work-owner");
+        let workspace = s.0.join("workspace");
+        std::fs::create_dir_all(&session).unwrap();
+        let a = subagent_todo_path(Some(&session), &workspace, "sub-a");
+        let b = subagent_todo_path(Some(&session), &workspace, "sub-b");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        std::fs::write(&a, "- [ ] a\n").unwrap();
+        std::fs::write(&b, "- [ ] b\n").unwrap();
+
+        remove_subagent_scratch(Some(&session), &workspace, "sub-a");
+        assert!(!a.exists());
+        assert!(b.exists(), "a sibling run's list must survive");
+        assert!(
+            session.join(SUBAGENTS_DIR_NAME).is_dir(),
+            "the parent stays while a sibling is alive"
+        );
+
+        remove_subagent_scratch(Some(&session), &workspace, "sub-b");
+        assert!(
+            !session.join(SUBAGENTS_DIR_NAME).exists(),
+            "the empty parent is pruned"
+        );
+        assert!(
+            session.is_dir(),
+            "the session directory itself is never touched"
+        );
     }
 }

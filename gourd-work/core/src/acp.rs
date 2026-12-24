@@ -97,7 +97,10 @@ impl AcpAgent {
 
     async fn handle_notification(&self, method: &str, params: Value) {
         if method == "session/cancel" {
-            let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
             let sessions = self.sessions.lock().await;
             if let Some(ctx) = sessions.get(session_id) {
                 ctx.cancel.cancel();
@@ -121,28 +124,54 @@ impl AcpAgent {
     }
 
     async fn handle_session_new(&self, params: Value) -> Value {
-        let cwd = params.get("cwd").and_then(|c| c.as_str()).unwrap_or(".").to_string();
+        let cwd = params
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .unwrap_or(".")
+            .to_string();
         let session_id = format!("work-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-        self.sessions.lock().await.insert(session_id.clone(), AcpSessionContext {
-            cwd,
-            cancel: CancellationToken::new(),
-        });
+        self.sessions.lock().await.insert(
+            session_id.clone(),
+            AcpSessionContext {
+                cwd,
+                cancel: CancellationToken::new(),
+            },
+        );
         json!({ "sessionId": session_id })
     }
 
     async fn handle_session_load(&self, params: Value) -> Value {
-        let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("").to_string();
-        let cwd = params.get("cwd").and_then(|c| c.as_str()).unwrap_or(".").to_string();
-        self.sessions.lock().await.insert(session_id.clone(), AcpSessionContext {
-            cwd,
-            cancel: CancellationToken::new(),
-        });
+        let session_id = params
+            .get("sessionId")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let cwd = params
+            .get("cwd")
+            .and_then(|c| c.as_str())
+            .unwrap_or(".")
+            .to_string();
+        self.sessions.lock().await.insert(
+            session_id.clone(),
+            AcpSessionContext {
+                cwd,
+                cancel: CancellationToken::new(),
+            },
+        );
         json!({})
     }
 
     async fn handle_session_prompt(&self, params: Value) -> Value {
-        let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("").to_string();
-        let prompt_blocks = params.get("prompt").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+        let session_id = params
+            .get("sessionId")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prompt_blocks = params
+            .get("prompt")
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default();
 
         // Extract text and images from content blocks
         let mut text_parts = Vec::new();
@@ -156,7 +185,10 @@ impl AcpAgent {
                 }
                 Some("image") => {
                     if let Some(data) = block.get("data").and_then(|d| d.as_str()) {
-                        let mime = block.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
+                        let mime = block
+                            .get("mimeType")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("image/png");
                         image_urls.push(format!("data:{};base64,{}", mime, data));
                     } else if let Some(uri) = block.get("uri").and_then(|u| u.as_str()) {
                         image_urls.push(uri.to_string());
@@ -173,7 +205,11 @@ impl AcpAgent {
             match sessions.get(&session_id) {
                 Some(ctx) => (ctx.cwd.clone(), ctx.cancel.clone()),
                 None => {
-                    self.send_message_chunk(&session_id, "Session not found. Create a session first.").await;
+                    self.send_message_chunk(
+                        &session_id,
+                        "Session not found. Create a session first.",
+                    )
+                    .await;
                     return json!({ "stopReason": "end_turn" });
                 }
             }
@@ -182,19 +218,23 @@ impl AcpAgent {
         // Load settings and resolve the model (acpModel → defaultModel → first enabled).
         let settings = Settings::load_default().unwrap_or_default();
         let Some(model) = resolve_acp_model(&settings) else {
-            self.send_message_chunk(&session_id, "No model configured. Add a model in GWork settings.").await;
+            self.send_message_chunk(
+                &session_id,
+                "No model configured. Add a model in GWork settings.",
+            )
+            .await;
             return json!({ "stopReason": "end_turn" });
         };
 
         // Build history
         let workspace = std::path::PathBuf::from(&cwd);
-        let system = crate::react::prompt::build_system_prompt(
-            &settings,
-            &workspace.to_string_lossy(),
-            // 契约 §1.2：规则 5 条件注入（与 server/CLI/loop 同一判定源）。
-            crate::react::prompt::ask_user_visible(&settings.permission),
-        )
-            + &crate::react::prompt::build_agent_roster(&workspace, &settings.permission);
+        let system =
+            crate::react::prompt::build_system_prompt(
+                &settings,
+                &workspace.to_string_lossy(),
+                // 契约 §1.2：规则 5 条件注入（与 server/CLI/loop 同一判定源）。
+                crate::react::prompt::ask_user_visible(&settings.permission),
+            ) + &crate::react::prompt::build_agent_roster(&workspace, &settings.permission);
         let mut history = vec![ChatMessage::system(system)];
         history.push(ChatMessage::user_with_images(&user_text, image_urls));
 
@@ -266,12 +306,14 @@ impl AcpAgent {
         // ACP has its own thinking-depth setting rather than the per-session
         // context the chat UI writes.
         let acp_thinking = settings.general.acp_thinking_depth.clone();
-        let config = ReActConfig {            access_override: None,
+        let config = ReActConfig {
+            access_override: None,
             session_id: session_id.clone(),
             workspace,
             // ACP sessions are driven by an external client and have no local
             // session storage; per-session artefacts fall back to the workspace.
             session_dir: None,
+            root_session_dir: None,
             model,
             settings,
             access_mode: "full".into(),
@@ -411,8 +453,18 @@ fn frame_to_acp_update(session_id: &str, frame: &Frame) -> Option<Value> {
         }
         "action_end" => {
             let action_id = frame.action_id.as_deref().unwrap_or("");
-            let failed = frame.extra.get("failed").and_then(|f| f.as_bool()).unwrap_or(false);
-            let result: String = frame.text.as_deref().unwrap_or("").chars().take(20000).collect();
+            let failed = frame
+                .extra
+                .get("failed")
+                .and_then(|f| f.as_bool())
+                .unwrap_or(false);
+            let result: String = frame
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(20000)
+                .collect();
             Some(json!({
                 "sessionId": session_id,
                 "update": {
@@ -483,27 +535,38 @@ mod tests {
     // ─── acpModel resolution ────────────────────────────────────────────────
 
     fn model(name: &str) -> ModelConfig {
-        ModelConfig { name: name.to_string(), enabled: true, ..Default::default() }
+        ModelConfig {
+            name: name.to_string(),
+            enabled: true,
+            ..Default::default()
+        }
     }
 
     /// The regression: a pinned `acpModel` must win over the chat default.
     #[test]
     fn acp_model_pin_overrides_the_default_model() {
         let mut settings = Settings::default();
-        settings.models.insert("chat-default".into(), model("chat-default"));
+        settings
+            .models
+            .insert("chat-default".into(), model("chat-default"));
         settings.models.insert("pinned".into(), model("pinned"));
         settings.default_model = "chat-default".into();
         settings.general.acp_model = Some("pinned".into());
 
         let got = resolve_acp_model(&settings).expect("must resolve");
-        assert_eq!(got.name, "pinned", "the ACP pin was ignored — this is the bug");
+        assert_eq!(
+            got.name, "pinned",
+            "the ACP pin was ignored — this is the bug"
+        );
     }
 
     /// No pin → fall back to the default model.
     #[test]
     fn absent_acp_model_uses_the_default() {
         let mut settings = Settings::default();
-        settings.models.insert("chat-default".into(), model("chat-default"));
+        settings
+            .models
+            .insert("chat-default".into(), model("chat-default"));
         settings.default_model = "chat-default".into();
         settings.general.acp_model = None;
 
@@ -516,7 +579,9 @@ mod tests {
     #[test]
     fn dangling_acp_model_falls_back_to_default() {
         let mut settings = Settings::default();
-        settings.models.insert("chat-default".into(), model("chat-default"));
+        settings
+            .models
+            .insert("chat-default".into(), model("chat-default"));
         settings.default_model = "chat-default".into();
         settings.general.acp_model = Some("no-longer-exists".into());
 
@@ -529,7 +594,9 @@ mod tests {
     #[test]
     fn disabled_pinned_model_falls_back() {
         let mut settings = Settings::default();
-        settings.models.insert("chat-default".into(), model("chat-default"));
+        settings
+            .models
+            .insert("chat-default".into(), model("chat-default"));
         let mut off = model("off");
         off.enabled = false;
         settings.models.insert("off".into(), off);

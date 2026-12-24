@@ -28,10 +28,7 @@ pub async fn upload(
                 types.push(field.text().await.unwrap_or_else(|_| "file".into()));
             }
             "attachments" => {
-                let file_name = field
-                    .file_name()
-                    .unwrap_or("attachment")
-                    .to_string();
+                let file_name = field.file_name().unwrap_or("attachment").to_string();
                 let bytes = field.bytes().await.unwrap_or_default().to_vec();
                 files.push((file_name, String::new(), bytes));
             }
@@ -51,7 +48,9 @@ pub async fn upload(
     for (i, (file_name, _, bytes)) in files.iter().enumerate() {
         let declared_type = types.get(i).map(|s| s.as_str()).unwrap_or("file");
         let truncated = attachments::truncate_attachment_name(file_name);
-        if let Some(saved) = attachments::save_attachment(&session_dir, &truncated, declared_type, bytes) {
+        if let Some(saved) =
+            attachments::save_attachment(&session_dir, &truncated, declared_type, bytes)
+        {
             items.push(serde_json::json!(saved));
         }
     }
@@ -76,7 +75,11 @@ pub async fn meta(
     if session_id.is_empty() || !crate::session::SessionStore::is_valid_id(&session_id) {
         return Json(serde_json::json!({"code": 400, "description": "sessionId is required"}));
     }
-    let paths: Vec<String> = paths.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     if paths.is_empty() {
         return Json(serde_json::json!({"code": 200, "data": {"items": []}}));
     }

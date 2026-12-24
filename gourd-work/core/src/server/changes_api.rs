@@ -77,7 +77,9 @@ pub async fn undo_file(
     if !valid_session(&body.session_id) {
         return Json(serde_json::json!({"code": 400, "description": "Invalid sessionId"}));
     }
-    let result = state.change_ledger.undo_file(&body.session_id, &body.run_id, &body.path);
+    let result = state
+        .change_ledger
+        .undo_file(&body.session_id, &body.run_id, &body.path);
     let mut resp = serde_json::json!({"code": 200, "data": result});
     if !body.operation_id.is_empty() {
         resp["data"]["operationId"] = serde_json::json!(body.operation_id);
@@ -105,6 +107,8 @@ pub async fn reapply_run(
     if !valid_session(&body.session_id) {
         return Json(serde_json::json!({"code": 400, "description": "Invalid sessionId"}));
     }
-    let result = state.change_ledger.reapply_run(&body.session_id, &body.run_id);
+    let result = state
+        .change_ledger
+        .reapply_run(&body.session_id, &body.run_id);
     Json(serde_json::json!({"code": 200, "data": result}))
 }

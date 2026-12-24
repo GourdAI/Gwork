@@ -240,7 +240,9 @@ fn is_loopback_host(host: &str) -> bool {
             None => return false,
         };
         if !tail.is_empty() {
-            let Some(port) = tail.strip_prefix(':') else { return false };
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
             // Port must be all digits, so `[::1]:x.evil.example` is denied too.
             if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
                 return false;
@@ -284,7 +286,10 @@ fn is_tauri_origin(origin: &str) -> bool {
 
 /// Extract the host part of an `Origin` value (`scheme://host[:port]`).
 fn origin_host(origin: &str) -> Option<&str> {
-    let after_scheme = origin.split_once("://").map(|(_, rest)| rest).unwrap_or(origin);
+    let after_scheme = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
     // An origin has no path, but be defensive: cut at the first '/'.
     let host = after_scheme.split('/').next().unwrap_or(after_scheme);
     if host.is_empty() {
@@ -315,7 +320,11 @@ pub fn classify(
     // somehow satisfied.
     if let Some(h) = host {
         let h = h.trim();
-        if !h.is_empty() && !is_loopback_host(h) && !is_tauri_origin(h) && !h.eq_ignore_ascii_case("tauri.localhost") {
+        if !h.is_empty()
+            && !is_loopback_host(h)
+            && !is_tauri_origin(h)
+            && !h.eq_ignore_ascii_case("tauri.localhost")
+        {
             return Verdict::Forbidden("host not allowed");
         }
     }
@@ -366,18 +375,28 @@ pub fn classify(
 /// Constant-time-ish comparison of `Authorization: Basic base64(user:pass)`.
 fn check_basic(authorization: Option<&str>, auth: &BasicAuth) -> bool {
     use base64::Engine;
-    let Some(header) = authorization else { return false };
-    let Some(b64) = header.strip_prefix("Basic ")
-        .or_else(|| header.strip_prefix("basic ")) else { return false };
+    let Some(header) = authorization else {
+        return false;
+    };
+    let Some(b64) = header
+        .strip_prefix("Basic ")
+        .or_else(|| header.strip_prefix("basic "))
+    else {
+        return false;
+    };
 
     let decoded = match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
         Ok(d) => d,
         Err(_) => return false,
     };
-    let Ok(text) = String::from_utf8(decoded) else { return false };
+    let Ok(text) = String::from_utf8(decoded) else {
+        return false;
+    };
     // Split on the FIRST colon only: a password may contain colons. Java uses
     // `split(":", 2)` for the same reason.
-    let Some((user, pass)) = text.split_once(':') else { return false };
+    let Some((user, pass)) = text.split_once(':') else {
+        return false;
+    };
 
     // Compare both halves regardless of the first result, so the timing does not
     // reveal which half was wrong.
@@ -413,7 +432,10 @@ pub fn reject(verdict: &Verdict) -> Response {
     match verdict {
         Verdict::Forbidden(reason) => (
             StatusCode::FORBIDDEN,
-            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
             format!("403 Forbidden: {}", reason),
         )
             .into_response(),
@@ -426,7 +448,10 @@ pub fn reject(verdict: &Verdict) -> Response {
                 );
             }
             builder
-                .header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )
                 .body(axum::body::Body::from("401 Unauthorized: 需要访问认证"))
                 .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
         }
@@ -447,9 +472,9 @@ pub fn cors_layer() -> tower_http::cors::CorsLayer {
     use tower_http::cors::AllowOrigin;
     tower_http::cors::CorsLayer::new()
         // tower-http 0.5 hands the predicate `&RequestParts`, not `&Method`.
-        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _parts: &axum::http::request::Parts| {
-            origin_allowed(origin)
-        }))
+        .allow_origin(AllowOrigin::predicate(
+            |origin: &HeaderValue, _parts: &axum::http::request::Parts| origin_allowed(origin),
+        ))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         // `allow_headers` takes header *names*, not values.
         //
@@ -510,7 +535,9 @@ pub fn origin_allowed(origin: &HeaderValue) -> bool {
 ///
 /// Kept separate so the middleware stays a thin adapter and the decision logic
 /// remains testable in isolation.
-pub fn parts_from(req: &axum::http::request::Parts) -> (Option<String>, Option<String>, Option<String>) {
+pub fn parts_from(
+    req: &axum::http::request::Parts,
+) -> (Option<String>, Option<String>, Option<String>) {
     let origin = req
         .headers
         .get(axum::http::header::ORIGIN)
@@ -543,16 +570,27 @@ mod tests {
     }
 
     fn auth() -> BasicAuth {
-        BasicAuth { user: "admin".into(), pass: "s3cret".into(), injected: false }
+        BasicAuth {
+            user: "admin".into(),
+            pass: "s3cret".into(),
+            injected: false,
+        }
     }
 
     fn injected_auth() -> BasicAuth {
-        BasicAuth { user: "admin".into(), pass: "s3cret".into(), injected: true }
+        BasicAuth {
+            user: "admin".into(),
+            pass: "s3cret".into(),
+            injected: true,
+        }
     }
 
     fn basic(user: &str, pass: &str) -> String {
         use base64::Engine;
-        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass)))
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass))
+        )
     }
 
     // ─── The reproduced attack must be blocked ──────────────────────────────
@@ -609,12 +647,26 @@ mod tests {
         // trivially attacker-creatable. Treating it as "no origin" would reopen
         // the hole.
         for m in [Method::POST, Method::GET] {
-            let v = classify(&m, "/web/chat/input", Some("null"), Some("127.0.0.1:8080"), None, &no_auth());
+            let v = classify(
+                &m,
+                "/web/chat/input",
+                Some("null"),
+                Some("127.0.0.1:8080"),
+                None,
+                &no_auth(),
+            );
             assert_eq!(v, Verdict::Forbidden("opaque origin"), "method {:?}", m);
         }
         // Case-insensitive: header values are not normalised by every client.
         assert_eq!(
-            classify(&Method::POST, "/web/chat/input", Some("NULL"), Some("127.0.0.1:8080"), None, &no_auth()),
+            classify(
+                &Method::POST,
+                "/web/chat/input",
+                Some("NULL"),
+                Some("127.0.0.1:8080"),
+                None,
+                &no_auth()
+            ),
             Verdict::Forbidden("opaque origin")
         );
     }
@@ -652,7 +704,14 @@ mod tests {
 
     #[test]
     fn public_ip_host_is_rejected() {
-        let v = classify(&Method::GET, "/web/chat/meta", None, Some("93.184.216.34:8080"), None, &no_auth());
+        let v = classify(
+            &Method::GET,
+            "/web/chat/meta",
+            None,
+            Some("93.184.216.34:8080"),
+            None,
+            &no_auth(),
+        );
         assert_eq!(v, Verdict::Forbidden("host not allowed"));
     }
 
@@ -662,8 +721,19 @@ mod tests {
     fn desktop_shell_origin_is_allowed_on_every_platform_form() {
         // The shell's page origin differs from the kernel's, so its requests are
         // genuinely cross-origin. Blocking these white-screens the app.
-        for o in ["http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"] {
-            let v = classify(&Method::POST, "/web/chat/input", Some(o), Some("127.0.0.1:51234"), None, &no_auth());
+        for o in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+        ] {
+            let v = classify(
+                &Method::POST,
+                "/web/chat/input",
+                Some(o),
+                Some("127.0.0.1:51234"),
+                None,
+                &no_auth(),
+            );
             assert_eq!(v, Verdict::Allow, "origin {}", o);
         }
     }
@@ -676,7 +746,14 @@ mod tests {
             "http://localhost:8080",
             "http://[::1]:8080",
         ] {
-            let v = classify(&Method::POST, "/web/chat/input", Some(o), Some("127.0.0.1:8080"), None, &no_auth());
+            let v = classify(
+                &Method::POST,
+                "/web/chat/input",
+                Some(o),
+                Some("127.0.0.1:8080"),
+                None,
+                &no_auth(),
+            );
             assert_eq!(v, Verdict::Allow, "origin {}", o);
         }
     }
@@ -712,7 +789,14 @@ mod tests {
     fn missing_host_header_is_allowed() {
         // HTTP/1.0 clients and raw sockets omit Host. Browsers never do, so
         // allowing this cannot be used by a web page.
-        let v = classify(&Method::POST, "/web/chat/input", None, None, None, &no_auth());
+        let v = classify(
+            &Method::POST,
+            "/web/chat/input",
+            None,
+            None,
+            None,
+            &no_auth(),
+        );
         assert_eq!(v, Verdict::Allow);
     }
 
@@ -720,16 +804,40 @@ mod tests {
 
     #[test]
     fn auth_off_means_no_credentials_needed() {
-        let v = classify(&Method::POST, "/web/chat/input", None, Some("127.0.0.1:8080"), None, &no_auth());
+        let v = classify(
+            &Method::POST,
+            "/web/chat/input",
+            None,
+            Some("127.0.0.1:8080"),
+            None,
+            &no_auth(),
+        );
         assert_eq!(v, Verdict::Allow);
     }
 
     #[test]
     fn auth_on_rejects_missing_and_wrong_credentials() {
         let a = auth();
-        for hdr in [None, Some("Basic "), Some("Basic !!!notbase64!!!"), Some("Bearer abc")] {
-            let v = classify(&Method::GET, "/web/chat/sessions", None, Some("127.0.0.1:8080"), hdr, &a);
-            assert!(matches!(v, Verdict::Unauthorized(_)), "header {:?} → {:?}", hdr, v);
+        for hdr in [
+            None,
+            Some("Basic "),
+            Some("Basic !!!notbase64!!!"),
+            Some("Bearer abc"),
+        ] {
+            let v = classify(
+                &Method::GET,
+                "/web/chat/sessions",
+                None,
+                Some("127.0.0.1:8080"),
+                hdr,
+                &a,
+            );
+            assert!(
+                matches!(v, Verdict::Unauthorized(_)),
+                "header {:?} → {:?}",
+                hdr,
+                v
+            );
         }
         let v = classify(
             &Method::GET,
@@ -768,8 +876,19 @@ mod tests {
     fn password_may_contain_colons() {
         // Split on the first colon only. Java uses split(":", 2); splitting on
         // every colon would truncate the password and lock the user out.
-        let a = BasicAuth { user: "admin".into(), pass: "a:b:c".into(), injected: false };
-        let v = classify(&Method::GET, "/web/chat/sessions", None, Some("127.0.0.1:8080"), Some(&basic("admin", "a:b:c")), &a);
+        let a = BasicAuth {
+            user: "admin".into(),
+            pass: "a:b:c".into(),
+            injected: false,
+        };
+        let v = classify(
+            &Method::GET,
+            "/web/chat/sessions",
+            None,
+            Some("127.0.0.1:8080"),
+            Some(&basic("admin", "a:b:c")),
+            &a,
+        );
         assert_eq!(v, Verdict::Allow);
     }
 
@@ -779,12 +898,31 @@ mod tests {
         // Enforcing a half-set pair would make the kernel unreachable with no
         // way to reach the settings page that repairs it.
         for a in [
-            BasicAuth { user: "admin".into(), pass: "".into(), injected: false },
-            BasicAuth { user: "".into(), pass: "s3cret".into(), injected: false },
-            BasicAuth { user: "  ".into(), pass: "s3cret".into(), injected: false },
+            BasicAuth {
+                user: "admin".into(),
+                pass: "".into(),
+                injected: false,
+            },
+            BasicAuth {
+                user: "".into(),
+                pass: "s3cret".into(),
+                injected: false,
+            },
+            BasicAuth {
+                user: "  ".into(),
+                pass: "s3cret".into(),
+                injected: false,
+            },
         ] {
             assert!(!a.is_enforced(), "{:?}", a);
-            let v = classify(&Method::GET, "/web/chat/sessions", None, Some("127.0.0.1:8080"), None, &a);
+            let v = classify(
+                &Method::GET,
+                "/web/chat/sessions",
+                None,
+                Some("127.0.0.1:8080"),
+                None,
+                &a,
+            );
             assert_eq!(v, Verdict::Allow);
         }
     }
@@ -794,15 +932,36 @@ mod tests {
         // Remote deployment: the client is the desktop shell's proxy. A
         // WWW-Authenticate header would make a browser pop a dialog nobody can
         // answer, hanging the connection instead of surfacing a readable error.
-        let v = classify(&Method::GET, "/web/chat/sessions", None, Some("127.0.0.1:8080"), None, &injected_auth());
+        let v = classify(
+            &Method::GET,
+            "/web/chat/sessions",
+            None,
+            Some("127.0.0.1:8080"),
+            None,
+            &injected_auth(),
+        );
         assert_eq!(v, Verdict::Unauthorized(false));
         // Settings-configured credentials DO advertise, so a browser user gets
         // the native login prompt.
-        let v = classify(&Method::GET, "/web/chat/sessions", None, Some("127.0.0.1:8080"), None, &auth());
+        let v = classify(
+            &Method::GET,
+            "/web/chat/sessions",
+            None,
+            Some("127.0.0.1:8080"),
+            None,
+            &auth(),
+        );
         assert_eq!(v, Verdict::Unauthorized(true));
         // Correct credentials pass either way.
         assert_eq!(
-            classify(&Method::GET, "/web/chat/sessions", None, Some("127.0.0.1:8080"), Some(&basic("admin", "s3cret")), &injected_auth()),
+            classify(
+                &Method::GET,
+                "/web/chat/sessions",
+                None,
+                Some("127.0.0.1:8080"),
+                Some(&basic("admin", "s3cret")),
+                &injected_auth()
+            ),
             Verdict::Allow
         );
     }
@@ -814,7 +973,10 @@ mod tests {
         assert!(!BasicAuth::from_settings(None, Some("s3cret")).is_enforced());
         let a = BasicAuth::from_settings(Some("admin"), Some("s3cret"));
         assert!(a.is_enforced());
-        assert!(!a.injected, "settings credentials must advertise the browser challenge");
+        assert!(
+            !a.injected,
+            "settings credentials must advertise the browser challenge"
+        );
     }
 
     #[test]
@@ -871,11 +1033,16 @@ mod tests {
                 .uri("/web/chat/input")
                 .header(axum::http::header::ORIGIN, "http://tauri.localhost")
                 .header(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
-                .header(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS, requested)
+                .header(
+                    axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    requested,
+                )
                 .body(axum::body::Body::empty())
                 .unwrap();
             let inner = tower::service_fn(|_req| async {
-                Ok::<_, std::convert::Infallible>(axum::http::Response::new(axum::body::Body::empty()))
+                Ok::<_, std::convert::Infallible>(axum::http::Response::new(
+                    axum::body::Body::empty(),
+                ))
             });
             let mut svc = cors_layer().layer(inner);
             svc.ready().await.unwrap().call(req).await.unwrap()
@@ -890,10 +1057,18 @@ mod tests {
                 .to_ascii_lowercase()
         }
 
-        let resp = preflight("content-type,authorization,x-session-cwd,x-session-id,x-requested-with").await;
+        let resp =
+            preflight("content-type,authorization,x-session-cwd,x-session-id,x-requested-with")
+                .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let allow = allow_headers_of(&resp);
-        for h in ["content-type", "authorization", "x-session-cwd", "x-session-id", "x-requested-with"] {
+        for h in [
+            "content-type",
+            "authorization",
+            "x-session-cwd",
+            "x-session-id",
+            "x-requested-with",
+        ] {
             assert!(allow.contains(h), "preflight must allow {h}, got: {allow}");
         }
 
@@ -902,7 +1077,10 @@ mod tests {
         // name back, so this catches a regression to the old wildcard policy.
         let resp = preflight("x-evil-probe").await;
         let allow = allow_headers_of(&resp);
-        assert!(!allow.contains("x-evil-probe"), "policy must stay a whitelist, got: {allow}");
+        assert!(
+            !allow.contains("x-evil-probe"),
+            "policy must stay a whitelist, got: {allow}"
+        );
     }
 
     #[test]
@@ -910,24 +1088,55 @@ mod tests {
         let a = auth();
         // The desktop shell's wait_for_kernel sends no credentials.
         assert_eq!(
-            classify(&Method::GET, "/web/chat/meta", None, Some("127.0.0.1:8080"), None, &a),
+            classify(
+                &Method::GET,
+                "/web/chat/meta",
+                None,
+                Some("127.0.0.1:8080"),
+                None,
+                &a
+            ),
             Verdict::Allow
         );
-        for p in ["/css/app.css", "/js/app-streaming.js", "/locales/zh-CN.json", "/monaco/editor.main.js", "/favicon.ico", "/layui/layui.js", "/highlight/highlight.min.js", "/img/logo.png"] {
+        for p in [
+            "/css/app.css",
+            "/js/app-streaming.js",
+            "/locales/zh-CN.json",
+            "/monaco/editor.main.js",
+            "/favicon.ico",
+            "/layui/layui.js",
+            "/highlight/highlight.min.js",
+            "/img/logo.png",
+        ] {
             assert_eq!(
                 classify(&Method::GET, p, None, Some("127.0.0.1:8080"), None, &a),
                 Verdict::Allow,
-                "static {}", p
+                "static {}",
+                p
             );
         }
         // The page itself is NOT exempt: loading it should prompt for login.
         assert!(matches!(
-            classify(&Method::GET, "/index.html", None, Some("127.0.0.1:8080"), None, &a),
+            classify(
+                &Method::GET,
+                "/index.html",
+                None,
+                Some("127.0.0.1:8080"),
+                None,
+                &a
+            ),
             Verdict::Unauthorized(true)
         ));
         // And a foreign origin is rejected even on an exempt path.
         assert!(matches!(
-            classify(&Method::GET, "/web/chat/meta", Some("https://evil.example.com"), Some("127.0.0.1:8080"), None, &a),
+            classify(
+                &Method::GET,
+                "/web/chat/meta",
+                Some("https://evil.example.com"),
+                Some("127.0.0.1:8080"),
+                None,
+                &a
+            ),
             Verdict::Forbidden(_)
         ));
     }
@@ -943,13 +1152,24 @@ mod tests {
             "/locales/../web/chat/memory/clear",
         ] {
             assert!(
-                matches!(classify(&Method::POST, p, None, Some("127.0.0.1:8080"), None, &a), Verdict::Unauthorized(_)),
-                "{} must still require auth", p
+                matches!(
+                    classify(&Method::POST, p, None, Some("127.0.0.1:8080"), None, &a),
+                    Verdict::Unauthorized(_)
+                ),
+                "{} must still require auth",
+                p
             );
         }
         // A query string must not smuggle a static prefix into a real endpoint.
         assert!(matches!(
-            classify(&Method::POST, "/web/chat/input?x=/css/", None, Some("127.0.0.1:8080"), None, &a),
+            classify(
+                &Method::POST,
+                "/web/chat/input?x=/css/",
+                None,
+                Some("127.0.0.1:8080"),
+                None,
+                &a
+            ),
             Verdict::Unauthorized(_)
         ));
         // Genuine asset paths stay exempt.
@@ -965,21 +1185,41 @@ mod tests {
     fn injection_parsing_matches_the_java_contract() {
         assert_eq!(
             BasicAuth::from_injection(Some("admin:s3cret")),
-            Some(BasicAuth { user: "admin".into(), pass: "s3cret".into(), injected: true })
+            Some(BasicAuth {
+                user: "admin".into(),
+                pass: "s3cret".into(),
+                injected: true
+            })
         );
         // Password may contain colons; user may not.
         assert_eq!(
             BasicAuth::from_injection(Some("admin:a:b:c")),
-            Some(BasicAuth { user: "admin".into(), pass: "a:b:c".into(), injected: true })
+            Some(BasicAuth {
+                user: "admin".into(),
+                pass: "a:b:c".into(),
+                injected: true
+            })
         );
         // Surrounding whitespace is trimmed (env vars often carry a stray newline).
         assert_eq!(
             BasicAuth::from_injection(Some("  admin:s3cret\n")),
-            Some(BasicAuth { user: "admin".into(), pass: "s3cret".into(), injected: true })
+            Some(BasicAuth {
+                user: "admin".into(),
+                pass: "s3cret".into(),
+                injected: true
+            })
         );
         // Malformed → None, i.e. "not configured". Never a credential that
         // rejects everything.
-        for bad in [None, Some(""), Some("   "), Some("nocolon"), Some(":pass"), Some("user:"), Some(":")] {
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("nocolon"),
+            Some(":pass"),
+            Some("user:"),
+            Some(":"),
+        ] {
             assert_eq!(BasicAuth::from_injection(bad), None, "input {:?}", bad);
         }
     }
@@ -1005,7 +1245,9 @@ mod tests {
         assert!(origin_allowed(&hv("http://[::1]:8080")));
         // A non-ASCII origin cannot be a HeaderValue at all, and `to_str` fails
         // on anything non-visible-ASCII: both must deny, not panic.
-        assert!(!origin_allowed(&HeaderValue::from_bytes(b"http://\xff.example").unwrap()));
+        assert!(!origin_allowed(
+            &HeaderValue::from_bytes(b"http://\xff.example").unwrap()
+        ));
     }
 
     #[test]
@@ -1026,10 +1268,21 @@ mod tests {
         for o in cases {
             let cors_says = origin_allowed(&HeaderValue::from_str(o).unwrap());
             let guard_says = matches!(
-                classify(&Method::GET, "/web/chat/meta", Some(o), Some("127.0.0.1:8080"), None, &no_auth()),
+                classify(
+                    &Method::GET,
+                    "/web/chat/meta",
+                    Some(o),
+                    Some("127.0.0.1:8080"),
+                    None,
+                    &no_auth()
+                ),
                 Verdict::Allow
             );
-            assert_eq!(cors_says, guard_says, "CORS and guard disagree on origin {:?}", o);
+            assert_eq!(
+                cors_says, guard_says,
+                "CORS and guard disagree on origin {:?}",
+                o
+            );
         }
     }
 
@@ -1079,19 +1332,26 @@ mod tests {
             &no_auth(),
         );
         assert_eq!(v, Verdict::Allow);
-        assert!(origin_allowed(&HeaderValue::from_static("http://[::1]:8080")));
+        assert!(origin_allowed(&HeaderValue::from_static(
+            "http://[::1]:8080"
+        )));
     }
 
     #[test]
     fn reject_responses_carry_the_right_status_and_challenge() {
         let r = reject(&Verdict::Forbidden("origin not allowed"));
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
-        assert!(r.headers().get(axum::http::header::WWW_AUTHENTICATE).is_none());
+        assert!(r
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .is_none());
 
         let r = reject(&Verdict::Unauthorized(true));
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
-            r.headers().get(axum::http::header::WWW_AUTHENTICATE).unwrap(),
+            r.headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .unwrap(),
             "Basic realm=\"GWork\""
         );
 
@@ -1099,16 +1359,27 @@ mod tests {
         // a browser prompt nobody can answer would just hang the connection.
         let r = reject(&Verdict::Unauthorized(false));
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
-        assert!(r.headers().get(axum::http::header::WWW_AUTHENTICATE).is_none());
+        assert!(r
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .is_none());
     }
 
     #[test]
     fn subtle_eq_agrees_with_str_eq() {
-        for (a, b) in [("x", "x"), ("x", "y"), ("", ""), ("abc", "ab"), ("a:b", "a:b")] {
+        for (a, b) in [
+            ("x", "x"),
+            ("x", "y"),
+            ("", ""),
+            ("abc", "ab"),
+            ("a:b", "a:b"),
+        ] {
             assert_eq!(
                 subtle_eq(a.as_bytes(), b.as_bytes()),
                 a == b,
-                "subtle_eq({:?}, {:?})", a, b
+                "subtle_eq({:?}, {:?})",
+                a,
+                b
             );
         }
     }

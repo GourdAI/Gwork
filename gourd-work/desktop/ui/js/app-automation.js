@@ -1,6 +1,6 @@
 /* app-automation.js — 定时任务（原「自动化」）独立主视图
  *
- * 由 settings 浮层的「定时任务」tab 迁移而来（原 app-settings-loop.js）：
+ * 由 settings 浮层的「定时任务」tab 迁移而来（原 app-settings-scheduled.js）：
  *  - 列表页（内页内容区 #automationInner）+ 新建/编辑弹层（#autoModalOverlay / 表单宿主 #autoFormBody）
  *  - 指令区对齐首页欢迎态 composer：textarea + 工具条（附件 / 技能 / 子代理 / 模型）+ 托盘（工作空间 / 权限）
  *    技能沿用共享命令补全；automation 的表单态不挂首页聊天专属 skill chip
@@ -41,7 +41,7 @@
            旧实现还有第三态 `null` = 「未设置 → 内核放行全部已启用连接器」，那正是报障的根因
            （表单不碰连接器面板 → 存成 null → 执行会话全开）。现在 `null`（历史任务落盘值 /
            后端没下发该字段）在**读入时一律归一成 []**，保存时也永远发显式数组。
-           内核侧同口径 fail-closed（loop_runner 的连接器轴），两边不会再各说各话。 */
+           内核侧同口径 fail-closed（scheduled_runner 的连接器轴），两边不会再各说各话。 */
         mcpServers: [],
         computerUse: false, // 电脑控制（任务级）：默认关，打开必须过风险确认
         intervalUnit: 'm',  // 间隔单位（同上）
@@ -92,7 +92,7 @@
             return;
         }
         $.ajax({
-            url: '/web/chat/loop/' + action,
+            url: '/web/chat/scheduled/' + action,
             method: isGet ? 'GET' : 'POST',
             data: $.extend({ sessionId: sessionId }, params || {}),
             dataType: 'json',
@@ -124,30 +124,35 @@
     }
 
     // ===================== 定时任务模板 =====================
-    // cron 采用 Quartz 星期号（1=SUN..7=SAT），与 fillForm 的反解析口径一致：
-    //   形式 "0 m H ? * DAYS" 会被识别为 daily 模式并回填时间/星期。
+    // 【2026-12-23】模板不再写死 cron：cron 是 **UTC** 语义，写死就等于把「本地 09:00」钉成
+    // 「UTC 09:00」（东八区实际 17:00 触发）。模板改成本地语义 {hm, days}，
+    // 由 buildCron → GourdScheduledSchedule.buildDailyCron 统一换算。
+    // days 用界面星期号 1=MON..7=SUN；空数组 = 每天。
 
     var TEMPLATES = [
         {
             key: 'standup',
-            cron: '0 0 9 ? * 2,3,4,5,6',
+            hm: '09:00',
+            days: [1, 2, 3, 4, 5],
             icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>'
         },
         {
             key: 'risk',
-            cron: '0 0 10 ? * *',
+            hm: '10:00',
+            days: [],
             icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>'
         },
         {
             key: 'release',
-            cron: '0 0 17 ? * 6',
+            hm: '17:00',
+            days: [5],
             icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>'
         },
         {
             key: 'docsync',
-            // Quartz 星期号 1=SUN..7=SAT：5=THU（周四）。切勿写 4（=周三），
-            // 否则与 locale 里 automation.tpl.docsync.sched（每周四）矛盾且实际在周三执行
-            cron: '0 0 15 ? * 5',
+            // 每周四：界面星期号 4=THU（与 locale 里 automation.tpl.docsync.sched「每周四」一致）
+            hm: '15:00',
+            days: [4],
             icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>'
         }
     ];
@@ -176,50 +181,70 @@
     }
 
     // ===================== cron 组装 / 反解析 =====================
-    // 注意：界面星期为 1=MON..7=SUN，Quartz 为 1=SUN..7=SAT，双向转换逻辑与旧实现保持完全一致，
-    // 否则历史任务的星期显示会错位。
+    /* 【2026-12-23】组装/反解析整体搬进 app-scheduled-schedule.js（GourdScheduledSchedule）——
+       内核按 **UTC** 解释 cron（与移动端同口径），而界面选的是**本地**时刻/星期，
+       换算必须可单测（跨零点时星期位要跟着换）。本页只负责「从 DOM 取值」和「回填 DOM」。
+       界面星期为 1=MON..7=SUN，JS 0=SUN..6=SAT，Quartz 1=SUN..7=SAT，转换全在模块里。 */
+
+    function scheduledSched() { return window.GourdScheduledSchedule; }
+
+    /** 读取星期按钮选集 → JS 星期集合（0=SUN..6=SAT） */
+    function collectJsDays(containerSel) {
+        var S = scheduledSched();
+        var out = [];
+        $(containerSel + ' .scheduled-weekday-btn.active').each(function () {
+            var d = parseInt($(this).data('day'), 10);
+            if (d >= 1 && d <= 7) out.push(S.uiDayToJs(d));
+        });
+        return out;
+    }
+
+    /** 间隔页签当前值（分钟） */
+    function currentIntervalMinutes() {
+        var num = parseInt($('#autoInterval').val(), 10);
+        if (isNaN(num) || num <= 0) num = 5;
+        return formState.intervalUnit === 'h' ? num * 60 : num;
+    }
 
     function buildCron(activeTab) {
+        var S = scheduledSched();
+        if (!S) { console.error('[automation] GourdScheduledSchedule 不可用（app-scheduled-schedule.js 未装载）'); return ''; }
         if (activeTab === 'cron') {
             return $('#autoCron').val().trim();
         }
         if (activeTab === 'daily') {
-            var time = $('#autoDailyTime').val() || '09:00';
-            var parts = time.split(':');
-            var h = parseInt(parts[0]) || 0;
-            var m = parseInt(parts[1]) || 0;
-            var selectedDays = [];
-            $('#autoWeekdays .loop-weekday-btn.active').each(function () {
-                var d = parseInt($(this).data('day'));
-                if (d >= 1 && d <= 7) {
-                    var quartzDay = d === 7 ? 1 : (d + 1);
-                    selectedDays.push(quartzDay);
-                }
-            });
-            selectedDays.sort(function (a, b) { return a - b; });
-            var daysStr = (selectedDays.length === 7 || selectedDays.length === 0) ? '*' : selectedDays.join(',');
-            return '0 ' + m + ' ' + h + ' ? * ' + daysStr;
+            return S.buildDailyCron($('#autoDailyTime').val() || '09:00', collectJsDays('#autoWeekdays'));
         }
-        // interval
-        var num = parseInt($('#autoInterval').val()) || 5;
-        var mins = formState.intervalUnit === 'h' ? num * 60 : num;
-        var days = [];
-        $('#autoIntervalWeekdays .loop-weekday-btn.active').each(function () {
-            var d = parseInt($(this).data('day'));
-            if (d >= 1 && d <= 7) {
-                var qd = d === 7 ? 1 : (d + 1);
-                days.push(qd);
-            }
-        });
-        days.sort(function (a, b) { return a - b; });
-        var dStr = (days.length === 7 || days.length === 0) ? '*' : days.join(',');
-        return '0 */' + mins + ' * ? * ' + dStr;
+        // interval：不能被 cron 精确表达的间隔返回 ''（doSave 里有专门的报错，不让它退化成无 cron 的间隔任务）
+        return S.buildIntervalCron(currentIntervalMinutes(), collectJsDays('#autoIntervalWeekdays'));
+    }
+
+    /** 任务卡上的调度摘要：能精确解析的显示**本地**语义（cron 落盘是 UTC，直接显示原始串会误导） */
+    function scheduleSummary(x) {
+        if (!x.cron) return t('settings.loop.interval_format', [x.intervalMinutes]);
+        var S = scheduledSched();
+        if (S) {
+            try {
+                var shape = S.parseCron(x.cron);
+                if (shape.mode === 'daily') {
+                    var days = [];
+                    for (var i = 0; i < shape.days.length; i++) {
+                        days.push(t('settings.loop.weekday_' + S.jsDayToUi(shape.days[i])));
+                    }
+                    var dayText = (shape.days.length === 0 || shape.days.length === 7)
+                        ? t('settings.loop.daily') : days.join(', ');
+                    return dayText + ' ' + shape.hm;
+                }
+                if (shape.mode === 'interval') return t('settings.loop.interval_format', [shape.minutes]);
+            } catch (e) { /* 解析异常一律回落到原始 cron 文本，绝不让列表渲染炸掉 */ }
+        }
+        return t('settings.loop.cron_format', [x.cron]);
     }
 
     function switchSchedTab(tab) {
         var $root = $c();
-        $root.find('.loop-schedule-tab').removeClass('active');
-        $root.find('.loop-schedule-tab[data-sched="' + tab + '"]').addClass('active');
+        $root.find('.scheduled-schedule-tab').removeClass('active');
+        $root.find('.scheduled-schedule-tab[data-sched="' + tab + '"]').addClass('active');
         $('#autoSchedDaily, #autoSchedInterval, #autoSchedCron').hide();
         if (tab === 'daily') $('#autoSchedDaily').show();
         else if (tab === 'interval') $('#autoSchedInterval').show();
@@ -388,9 +413,7 @@
             : (!x.enabled ? t('settings.loop.status_disabled')
                 : (x.running ? t('settings.loop.status_running') : t('settings.loop.status_ready')));
         var statusClass = x.cancelled ? 'cancelled' : (!x.enabled ? 'disabled' : (x.running ? 'running' : 'ready'));
-        var scheduleText = x.cron
-            ? t('settings.loop.cron_format', [x.cron])
-            : t('settings.loop.interval_format', [x.intervalMinutes]);
+        var scheduleText = scheduleSummary(x);
         var toggleIcon = x.enabled
             ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>'
             : '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5,3 19,12 5,21"/></svg>';
@@ -592,7 +615,7 @@
         for (var i = 1; i <= 7; i++) days.push(t('settings.loop.weekday_' + i));
         var wHtml = '';
         for (var d = 0; d < 7; d++) {
-            wHtml += '<button type="button" class="loop-weekday-btn active" data-day="' + (d + 1) + '">' + escapeHtml(days[d]) + '</button>';
+            wHtml += '<button type="button" class="scheduled-weekday-btn active" data-day="' + (d + 1) + '">' + escapeHtml(days[d]) + '</button>';
         }
 
         // 弹层先显示再写内容：laydate / autoGrowPrompt 等都要量真实尺寸，
@@ -607,15 +630,15 @@
 
         // 调度
         html += '<div class="auto-form-group"><label>' + escapeHtml(t('settings.loop.exec_time')) + ' <span class="auto-required">*</span></label>';
-        html += '<div class="loop-schedule-tabs">';
-        html += '<button type="button" class="loop-schedule-tab active" data-sched="daily">' + escapeHtml(t('settings.loop.daily')) + '</button>';
-        html += '<button type="button" class="loop-schedule-tab" data-sched="interval">' + escapeHtml(t('settings.loop.interval')) + '</button>';
-        html += '<button type="button" class="loop-schedule-tab" data-sched="cron">' + escapeHtml(t('settings.loop.loop_cron')) + '</button>';
+        html += '<div class="scheduled-schedule-tabs">';
+        html += '<button type="button" class="scheduled-schedule-tab active" data-sched="daily">' + escapeHtml(t('settings.loop.daily')) + '</button>';
+        html += '<button type="button" class="scheduled-schedule-tab" data-sched="interval">' + escapeHtml(t('settings.loop.interval')) + '</button>';
+        html += '<button type="button" class="scheduled-schedule-tab" data-sched="cron">' + escapeHtml(t('settings.loop.loop_cron')) + '</button>';
         html += '</div>';
 
         html += '<div id="autoSchedDaily" class="auto-sched-pane">';
         html += '<input type="text" id="autoDailyTime" class="auto-input auto-input-sm" value="09:00" placeholder="' + escapeHtml(t('settings.loop.daily_time_placeholder')) + '"/>';
-        html += '<div class="loop-weekdays" id="autoWeekdays">' + wHtml + '</div>';
+        html += '<div class="scheduled-weekdays" id="autoWeekdays">' + wHtml + '</div>';
         html += '</div>';
 
         html += '<div id="autoSchedInterval" class="auto-sched-pane" style="display:none">';
@@ -628,11 +651,12 @@
         html += '<option value="h">' + escapeHtml(t('settings.loop.hour')) + '</option>';
         html += '</select></div>';
         html += '</div>';
-        html += '<div class="loop-weekdays" id="autoIntervalWeekdays">' + wHtml + '</div>';
+        html += '<div class="scheduled-weekdays" id="autoIntervalWeekdays">' + wHtml + '</div>';
         html += '</div>';
 
         html += '<div id="autoSchedCron" class="auto-sched-pane" style="display:none">';
         html += '<input type="text" id="autoCron" class="auto-input" placeholder="0 */5 * * * ?"/>';
+        html += '<div class="auto-form-hint">' + escapeHtml(t('settings.loop.cron_utc_hint')) + '</div>';
         html += '</div>';
         html += '</div>';
 
@@ -954,7 +978,7 @@
         });
     }
 
-    /** 模板预填：写入名称/指令，并把 cron 交给 fillForm 同一套反解析，避免两套调度回填逻辑 */
+    /** 模板预填：写入名称/指令 + 本地时刻/星期（模板是**本地**语义，cron 由 buildCron 统一换算） */
     function applyTemplate(key) {
         var tp = templateByKey(key);
         if (!tp) return;
@@ -962,7 +986,11 @@
         $('#autoName').val(t(base + 'name'));
         $('#autoPrompt').val(t(base + 'prompt'));
         autoGrowPrompt();
-        applySchedule({ cron: tp.cron });
+        var S = scheduledSched();
+        switchSchedTab('daily');
+        $('#autoDailyTime').val(tp.hm);
+        var jsDays = (tp.days || []).map(function (d) { return S.uiDayToJs(d); });
+        applyJsDays('#autoWeekdays', jsDays);
     }
 
     // ===================== 模型选择器（公共组件驱动） =====================
@@ -1542,7 +1570,7 @@
         applySchedule(x);
     }
 
-    /** 调度回填（编辑与模板共用）：{intervalMinutes, cron} */
+    /** 调度回填（编辑与模板共用）：{intervalMinutes, cron}；cron 为 UTC 语义，回填前换算回本地 */
     function applySchedule(x) {
         if (x.intervalMinutes && !x.cron) {
             switchSchedTab('interval');
@@ -1550,23 +1578,19 @@
             return;
         }
         if (!x.cron) return;
-        var parts = x.cron.split(' ');
-        // interval 格式: "0 */M * ? * DAYS"（新）或 "0 */M * * DAYS ?"（旧）
-        var isIntervalLike = parts.length === 6 && parts[0] === '0' && parts[1].indexOf('*/') === 0
-            && (parts[3] === '?' || parts[5] === '?');
-        if (isIntervalLike) {
+        var S = scheduledSched();
+        if (!S) { switchSchedTab('cron'); $('#autoCron').val(x.cron); return; }
+        var shape = S.parseCron(x.cron);
+        if (shape.mode === 'interval') {
             switchSchedTab('interval');
-            applyIntervalMinutes(parseInt(parts[1].substring(2)) || 5);
-            var daysPart = parts[3] === '?' ? parts[5] : parts[4];
-            applyWeekdays('#autoIntervalWeekdays', daysPart);
-            return;
-        }
-        var isDailyLike = parts.length === 6 && parts[0] === '0' && parts[3] === '?';
-        if (isDailyLike) {
+            applyIntervalMinutes(shape.minutes);
+            applyJsDays('#autoIntervalWeekdays', shape.days);
+        } else if (shape.mode === 'daily') {
             switchSchedTab('daily');
-            $('#autoDailyTime').val(('0' + parts[2]).slice(-2) + ':' + ('0' + parts[1]).slice(-2));
-            applyWeekdays('#autoWeekdays', parts[5]);
+            $('#autoDailyTime').val(shape.hm);
+            applyJsDays('#autoWeekdays', shape.days);
         } else {
+            // raw：含「无法被 cron 精确表达的旧间隔表达式」——原样展示，用户不碰就不会被改写
             switchSchedTab('cron');
             $('#autoCron').val(x.cron);
         }
@@ -1583,25 +1607,24 @@
         renderSelects();
     }
 
-    /** Quartz(1=SUN..7=SAT) → 界面(1=MON..7=SUN) */
-    function applyWeekdays(containerSel, daysPart) {
-        if (!daysPart || daysPart === '*') return;
-        var $btns = $(containerSel + ' .loop-weekday-btn');
+    /** JS 星期集合（0=SUN..6=SAT）→ 界面按钮（1=MON..7=SUN）；空集按「每天」处理（全选） */
+    function applyJsDays(containerSel, jsDays) {
+        var S = scheduledSched();
+        var $btns = $(containerSel + ' .scheduled-weekday-btn');
         $btns.removeClass('active');
-        var arr = daysPart.split(',');
-        for (var i = 0; i < arr.length; i++) {
-            var qd = parseInt(arr[i]);
-            if (!isNaN(qd)) {
-                var uiDay = qd === 1 ? 7 : (qd - 1);
-                $(containerSel + ' .loop-weekday-btn[data-day="' + uiDay + '"]').addClass('active');
-            }
+        if (!jsDays || jsDays.length === 0 || jsDays.length === 7) {
+            $btns.addClass('active');
+            return;
+        }
+        for (var i = 0; i < jsDays.length; i++) {
+            $(containerSel + ' .scheduled-weekday-btn[data-day="' + S.jsDayToUi(jsDays[i]) + '"]').addClass('active');
         }
     }
 
     // ===================== 保存 =====================
 
     /**
-     * multipart 提交（loop/add 与 loop/update）。
+     * multipart 提交（scheduled/add 与 scheduled/update）。
      *
      * 带附件时必须走 FormData（File 无法进普通表单编码）；为保持「无附件也走同一条路径」
      * （后端只认一种 Content-Type 口径，两条分支会造成字段序列化差异），有 FormData 就一律用。
@@ -1644,7 +1667,7 @@
         if (action === 'update' && !keepSent) fd.append('attachmentKeepPaths', '.');
 
         $.ajax({
-            url: '/web/chat/loop/' + action,
+            url: '/web/chat/scheduled/' + action,
             method: 'POST',
             data: fd,
             processData: false,
@@ -1689,20 +1712,27 @@
         if (!name) { showFormError(t('settings.loop.please_input_name'), 'autoName'); return; }
         var prompt = $('#autoPrompt').val().trim();
         if (!prompt) { showFormError(t('settings.loop.please_input_prompt'), 'autoPrompt'); return; }
-        var activeTab = $c().find('.loop-schedule-tab.active').data('sched');
+        var activeTab = $c().find('.scheduled-schedule-tab.active').data('sched');
+        var intervalVal = null;
+        if (activeTab === 'interval') {
+            intervalVal = currentIntervalMinutes();
+            // 【2026-12-23】cron 表达不了「滚动每 N 分钟」（45 / 90 / 7 分钟…）：
+            // 分钟位步进 `0 */90 * ? * *` 实际是**每小时**，`0 */45 * ? * *` 是 45/15 分钟交替。
+            // 此前界面照存不误 → 用户看到的「频率不对」。现在宁可报错，绝不存一个跑起来频率不对的任务。
+            // （⚠️ 这几行必须用 `//`：块注释里出现 cron 字面量会被 `*/` 提前截断，页面脚本直接语法错误。）
+            var S = scheduledSched();
+            if (S && !S.intervalIsExact(intervalVal)) {
+                showFormError(t('settings.loop.interval_not_exact'), 'autoInterval');
+                return;
+            }
+        }
         var cronVal = buildCron(activeTab);
         if (!cronVal) { showFormError(t('settings.loop.please_fill_time'), 'autoCron'); return; }
 
-        var intervalVal = null;
-        if (activeTab === 'interval') {
-            var num = parseInt($('#autoInterval').val()) || 5;
-            intervalVal = formState.intervalUnit === 'h' ? num * 60 : num;
-        }
-
         $saveBtn.prop('disabled', true).text(t('settings.loop.saving'));
 
-        // 不提交已移除的轮次上限字段：LoopUpdateForm 为 optional patch，缺参保留既有值。
-        // 空串在后端 LoopTask 会归一为 null（= 跟随默认），故更新时也能清除已有选择
+        // 不提交已移除的轮次上限字段：ScheduledUpdateForm 为 optional patch，缺参保留既有值。
+        // 空串在后端 ScheduledTask 会归一为 null（= 跟随默认），故更新时也能清除已有选择
         var params = {
             name: name,
             prompt: prompt,
@@ -1721,7 +1751,7 @@
                旧实现区分「未设置（null → 不传 → 内核放行全部已启用连接器）」与「显式空集」，
                正是「创建时没选连接器、执行时全部已启用连接器全被选中」的根因：表单不碰
                连接器面板 → 存成 null → 执行会话全开。现在前端永远发数组，内核侧对
-               未设置也 fail-closed（loop_runner），两边同口径。 */
+               未设置也 fail-closed（scheduled_runner），两边同口径。 */
             mcpServers: JSON.stringify(Array.isArray(formState.mcpServers) ? formState.mcpServers : []),
             // 电脑控制：显式传 true/false（内核 fail-closed，只认明确真值）
             computerUse: formState.computerUse === true ? 'true' : 'false'
@@ -2004,13 +2034,19 @@
      *  会话 id 是内核首次执行该任务时生成的 `runtimeSessionId`：从未跑过的任务没有会话
      *  可进（卡片上不渲染「查看执行对话」，点卡片也不动作）。
      *  ⚠ 提示条不再由这里注入任务定义参数：任务可能被删除/编辑，定义值 ≠ 本轮实际生效值。
-     *  恢复改由 app-history.js refreshSessionModel → /web/chat/loop-run 取证端点统一负责
+     *  恢复改由 app-history.js refreshSessionModel → /web/chat/scheduled-run 取证端点统一负责
      *  （刷新后/任意入口打开执行会话都能恢复，数据源是会话快照里的本轮生效值）。 */
     function openTaskSession($card) {
         if (!$card || !$card.length) return;
         var sessId = $card.attr('data-sid') || '';
         if (!sessId || typeof window.openSessionById !== 'function') return;
-        window.openSessionById(sessId, $card.find('.auto-task-name').text(), $card.attr('data-root') || '');
+        // 【2026-12-24 用户报障 · P0】`{ scheduledRuntime: true }` = 声明「这是定时任务自己的执行会话」。
+        // 由此主区只加载最近一次执行（app-history.js loadMessages rounds=1），历史各次执行
+        // 留在右栏「运行记录」逐条回看。**只有这一条入口**能打这个标记：会话 id 全部是
+        // `work-` 前缀（普通会话同款），靠前缀猜会把普通会话全误判成定时任务。
+        // 名字用 scheduledRuntime 而非 loop：与内核 session_item 的两个信号同名同义（`loop` 还覆盖
+        // 「被任务绑定的普通对话」，见 core server::scheduled_session_ids_split）。
+        window.openSessionById(sessId, $card.find('.auto-task-name').text(), $card.attr('data-root') || '', { scheduledRuntime: true });
     }
 
     // ===================== 事件（仅绑定在本视图容器内） =====================
@@ -2105,8 +2141,8 @@
         });
 
         // ---- 表单：调度 tab / 星期 / 试跑 / 保存 ----
-        $view.on('click', '.loop-schedule-tab', function () { switchSchedTab($(this).data('sched')); });
-        $view.on('click', '.loop-weekday-btn', function () { $(this).toggleClass('active'); });
+        $view.on('click', '.scheduled-schedule-tab', function () { switchSchedTab($(this).data('sched')); });
+        $view.on('click', '.scheduled-weekday-btn', function () { $(this).toggleClass('active'); });
         $view.on('click', '#autoTriggerBtn', function () {
             if (editId) api('trigger', { taskId: editId }, function () { toast(t('settings.loop.triggered'), 'success'); });
         });

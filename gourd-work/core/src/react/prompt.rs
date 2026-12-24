@@ -39,7 +39,9 @@ const TOOL_ROSTER_MAX_CHARS: usize = 2048;
 /// Returns an empty string for `None` (no tools configured at all), letting the
 /// caller append [`NO_TOOLS_NOTICE`] instead.
 pub fn tool_roster_prompt(tools: Option<&[ToolDefinition]>) -> String {
-    let Some(tools) = tools else { return String::new() };
+    let Some(tools) = tools else {
+        return String::new();
+    };
     if tools.is_empty() {
         return String::new();
     }
@@ -204,8 +206,16 @@ fn is_plausible_locale_tag(s: &str) -> bool {
 /// caller decides from the actual tool set of this run (`settings.permission`
 /// allowlist/disallowed). Sub-agents do not come through here (they use their
 /// definition's own system prompt plus the §1.3 no-ask clause).
-pub fn build_system_prompt(settings: &Settings, workspace: &str, ask_user_available: bool) -> String {
-    build_en(workspace, ask_user_available, reply_language_name(&settings.general.locale))
+pub fn build_system_prompt(
+    settings: &Settings,
+    workspace: &str,
+    ask_user_available: bool,
+) -> String {
+    build_en(
+        workspace,
+        ask_user_available,
+        reply_language_name(&settings.general.locale),
+    )
 }
 
 /// 提示词**末尾**的回复语言锚点（首因 + 近因双重压制）。
@@ -278,8 +288,7 @@ pub const RECENCY_APPENDIX_SENTINEL: &str = "\n<!-- gwork:recency-appendix -->\n
 ///
 /// 取 `reply_language_anchor` 里**紧跟语言名之后**的那一长串（语言名本身是变的，
 /// 所以不能纳入签名）。
-const TAIL_ANCHOR_SIGNATURE: &str =
-    ". Write your final answer and every message to the user in ";
+const TAIL_ANCHOR_SIGNATURE: &str = ". Write your final answer and every message to the user in ";
 
 /// 附录允许出现的尾部窗口：roster 硬上限 2 KB + 电脑控制指南 + 锚点与标题的余量。
 ///
@@ -289,8 +298,7 @@ const TAIL_ANCHOR_SIGNATURE: &str =
 /// 这正是 `strip_once` 要防的缺陷的翻版：附录长度超窗 → 剥不干净 → 每恢复一次
 /// 附录翻倍一次。
 const COMPUTER_GUIDE_MAX_CHARS: usize = 3072;
-const TAIL_WINDOW_CHARS: usize =
-    TOOL_ROSTER_MAX_CHARS + COMPUTER_GUIDE_MAX_CHARS + 1024;
+const TAIL_WINDOW_CHARS: usize = TOOL_ROSTER_MAX_CHARS + COMPUTER_GUIDE_MAX_CHARS + 1024;
 
 pub fn strip_recency_appendix(sys: &str) -> &str {
     let mut cur = sys;
@@ -525,6 +533,18 @@ pub fn powershell_dialect_rules() -> String {
     out
 }
 
+pub(super) fn todo_prompt_for_tools(system: &str, tools: &[ToolDefinition]) -> String {
+    if !tools.iter().any(|tool| tool.function.name == "todowrite") {
+        system
+            .replace("; use `todowrite` to track progress", "")
+            .replace(crate::todo::PLANNING_GUIDE, "")
+    } else if !tools.iter().any(|tool| tool.function.name == "todoread") {
+        system.replace("call todoread first and cross-check", "cross-check")
+    } else {
+        system.to_owned()
+    }
+}
+
 fn build_en(workspace: &str, ask_user_available: bool, reply_language: &str) -> String {
     // 契约 §4.2：「自然完成」改为推荐 complete_task（保留「无需 Final Answer: 标签」
     // 语义，纯文本 END 仍合法作兜底）。规则 7（主动提问）条件注入，收尾契约紧随其后。
@@ -612,23 +632,42 @@ mod tests {
         ];
         let out = tool_roster_prompt(Some(&defs));
         assert!(out.contains("Available tools"));
-        assert_eq!(1, out.matches("read").count(), "names must be deduplicated: {out}");
-        assert!(!out.contains("parameters"), "the roster must not restate schemas: {out}");
+        assert_eq!(
+            1,
+            out.matches("read").count(),
+            "names must be deduplicated: {out}"
+        );
+        assert!(
+            !out.contains("parameters"),
+            "the roster must not restate schemas: {out}"
+        );
     }
 
     #[test]
     fn roster_lists_the_builtins_when_task_is_allowed() {
         let perm = PermissionSettings::default();
         let out = build_agent_roster(Path::new("."), &perm);
-        assert!(out.contains("<available_agents>"), "roster block missing: {}", out);
-        assert!(out.contains("Delegation Strategy"), "strategy block missing: {}", out);
+        assert!(
+            out.contains("<available_agents>"),
+            "roster block missing: {}",
+            out
+        );
+        assert!(
+            out.contains("Delegation Strategy"),
+            "strategy block missing: {}",
+            out
+        );
         // 三个内置代理都必须出现在花名册里（`bash` / `git-summary` 已精简掉）。
         for name in ["explore", "plan", "general"] {
             assert!(out.contains(name), "{} missing: {}", name, out);
         }
         // 委派策略必须说明「只有一层」，否则主代理会把活派给子代理、再指望子代理
         // 继续分包——而子代理根本没有委派工具。
-        assert!(out.contains("One layer only"), "nesting rule missing: {}", out);
+        assert!(
+            out.contains("One layer only"),
+            "nesting rule missing: {}",
+            out
+        );
     }
 
     #[test]
@@ -647,13 +686,24 @@ mod tests {
     /// 统一英文后：任何 locale 都只产出英文系统提示词，语言只体现在一行 reply 指令。
     #[test]
     fn prompt_is_english_for_every_locale() {
-        for locale in ["zh-CN", "zh-TW", "en", "de", "ja", "ru", "el", "es", "fr", "pt", "ro", "vi"] {
+        for locale in [
+            "zh-CN", "zh-TW", "en", "de", "ja", "ru", "el", "es", "fr", "pt", "ro", "vi",
+        ] {
             let mut s = Settings::default();
             s.general.locale = locale.into();
             let out = build_system_prompt(&s, "/ws", true);
-            assert!(out.contains("## Core Rules"), "locale {locale} lost the English body: {out}");
-            assert!(!out.contains("核心规则"), "locale {locale} leaked Chinese rules: {out}");
-            assert!(!out.contains("任务规划指南"), "locale {locale} leaked the Chinese guide: {out}");
+            assert!(
+                out.contains("## Core Rules"),
+                "locale {locale} lost the English body: {out}"
+            );
+            assert!(
+                !out.contains("核心规则"),
+                "locale {locale} leaked Chinese rules: {out}"
+            );
+            assert!(
+                !out.contains("任务规划指南"),
+                "locale {locale} leaked the Chinese guide: {out}"
+            );
         }
     }
 
@@ -662,9 +712,11 @@ mod tests {
     fn reply_language_line_follows_the_user_locale() {
         let mut s = Settings::default();
         s.general.locale = "zh-CN".into();
-        assert!(build_system_prompt(&s, "/ws", true).contains("Reply to the user in Simplified Chinese."));
+        assert!(build_system_prompt(&s, "/ws", true)
+            .contains("Reply to the user in Simplified Chinese."));
         s.general.locale = "zh-TW".into();
-        assert!(build_system_prompt(&s, "/ws", true).contains("Reply to the user in Traditional Chinese."));
+        assert!(build_system_prompt(&s, "/ws", true)
+            .contains("Reply to the user in Traditional Chinese."));
         s.general.locale = "ja".into();
         assert!(build_system_prompt(&s, "/ws", true).contains("Reply to the user in Japanese."));
         s.general.locale = "en".into();
@@ -789,9 +841,14 @@ mod tests {
 
     #[test]
     fn reply_language_names_cover_the_ui_locale_set() {
-        for locale in ["zh-CN", "zh-TW", "en", "de", "ja", "ru", "el", "es", "fr", "pt", "ro", "vi"] {
+        for locale in [
+            "zh-CN", "zh-TW", "en", "de", "ja", "ru", "el", "es", "fr", "pt", "ro", "vi",
+        ] {
             let name = reply_language_name(locale);
-            assert!(!name.is_empty() && name != locale, "locale {locale} has no language name: {name}");
+            assert!(
+                !name.is_empty() && name != locale,
+                "locale {locale} has no language name: {name}"
+            );
         }
     }
 
@@ -806,22 +863,41 @@ mod tests {
         let base = build_system_prompt(&s, "/ws", true);
 
         // 未拼过附录的 base prompt 必须一个字节都不变。
-        assert_eq!(strip_recency_appendix(&base), base, "a base prompt must pass through untouched");
+        assert_eq!(
+            strip_recency_appendix(&base),
+            base,
+            "a base prompt must pass through untouched"
+        );
 
         let roster = tool_roster_prompt(Some(&[ToolDefinition::new(
             "read",
             "Read a file",
             serde_json::json!({"type": "object"}),
         )]));
-        let appendix = format!("{RECENCY_APPENDIX_SENTINEL}{roster}{}", reply_language_anchor(&s));
+        let appendix = format!(
+            "{RECENCY_APPENDIX_SENTINEL}{roster}{}",
+            reply_language_anchor(&s)
+        );
         let once = format!("{base}{appendix}");
         let twice = format!("{once}{appendix}");
         let thrice = format!("{twice}{appendix}");
 
-        assert_eq!(strip_recency_appendix(&once), base, "one appendix must strip back to the base");
-        assert_eq!(strip_recency_appendix(&twice), base, "two stacked appendices must strip back to the base");
+        assert_eq!(
+            strip_recency_appendix(&once),
+            base,
+            "one appendix must strip back to the base"
+        );
+        assert_eq!(
+            strip_recency_appendix(&twice),
+            base,
+            "two stacked appendices must strip back to the base"
+        );
         // 反复审批会叠很多份：3 份也必须一次剥净（loop 剥离）。
-        assert_eq!(strip_recency_appendix(&thrice), base, "three stacked appendices must strip back to the base");
+        assert_eq!(
+            strip_recency_appendix(&thrice),
+            base,
+            "three stacked appendices must strip back to the base"
+        );
         // 幂等：剥完再剥不动。
         assert_eq!(
             strip_recency_appendix(strip_recency_appendix(&thrice)),
@@ -915,7 +991,10 @@ mod tests {
     fn powershell_dialect_rules_cover_the_pitfalls() {
         let rules = powershell_dialect_rules();
         for needle in ["&&", "2>&1", "Get-Content", "curl.exe", "BOM"] {
-            assert!(rules.contains(needle), "PowerShell rules missing {needle}: {rules}");
+            assert!(
+                rules.contains(needle),
+                "PowerShell rules missing {needle}: {rules}"
+            );
         }
     }
 
@@ -923,7 +1002,10 @@ mod tests {
     fn git_bash_dialect_rules_are_posix_and_compact() {
         let rules = git_bash_dialect_rules();
         for needle in ["Git Bash", "/c/", "MSYS", "cmd //c"] {
-            assert!(rules.contains(needle), "Git Bash rules missing {needle}: {rules}");
+            assert!(
+                rules.contains(needle),
+                "Git Bash rules missing {needle}: {rules}"
+            );
         }
         assert!(
             git_bash_dialect_rules().len() < powershell_dialect_rules().len(),
@@ -981,23 +1063,43 @@ mod tests {
     fn ask_rule_is_injected_when_ask_user_is_available() {
         let s = Settings::default();
         let en = build_system_prompt(&s, "/ws", true);
-        assert!(en.contains("7. **Ask When Needed**"), "rule 7 missing: {}", en);
-        assert!(en.contains(ASK_RULE), "wording drifted from contract §1.2: {}", en);
+        assert!(
+            en.contains("7. **Ask When Needed**"),
+            "rule 7 missing: {}",
+            en
+        );
+        assert!(
+            en.contains(ASK_RULE),
+            "wording drifted from contract §1.2: {}",
+            en
+        );
     }
 
     #[test]
     fn ask_rule_is_absent_when_ask_user_is_unavailable() {
         let s = Settings::default();
         let en = build_system_prompt(&s, "/ws", false);
-        assert!(!en.contains("Ask When Needed"), "rule must not appear: {}", en);
-        assert!(!en.contains("7. **Ask When Needed**"), "rule must not appear: {}", en);
+        assert!(
+            !en.contains("Ask When Needed"),
+            "rule must not appear: {}",
+            en
+        );
+        assert!(
+            !en.contains("7. **Ask When Needed**"),
+            "rule must not appear: {}",
+            en
+        );
     }
 
     #[test]
     fn closing_contract_and_complete_task_recommendation_are_present() {
         let s = Settings::default();
         let en = build_system_prompt(&s, "/ws", true);
-        assert!(en.contains(CLOSING_CONTRACT), "closing contract missing: {}", en);
+        assert!(
+            en.contains(CLOSING_CONTRACT),
+            "closing contract missing: {}",
+            en
+        );
         assert!(en.contains("complete_task"));
         assert!(en.contains("Final Answer:"));
     }

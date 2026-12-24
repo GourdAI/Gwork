@@ -77,11 +77,11 @@ pub struct AgentDefinition {
     pub model: Option<String>,
     /// Optional reasoning-level override (`effort` front-matter key).
     ///
-    /// `None` means **inherit**, which is the same default Claude Code uses
-    /// (`model: inherit`) — but inheritance is *capped* for built-ins by
-    /// [`subagent_effort`], because a sub-agent that thinks at the parent's
-    /// `max`/`xhigh` level spends minutes per turn on a task the parent
-    /// delegated precisely to keep its own context cheap.
+    /// Used when the delegating agent does **not** pick a difficulty for the
+    /// task; an explicit per-task `effort` takes precedence over it (Claude Code
+    /// resolves the same way: the per-invocation parameter overrides the field).
+    /// Either way the result is bounded by a known parent ceiling and resolved
+    /// against the actual sub-agent model's supported levels.
     pub effort: Option<String>,
     /// Optional per-agent turn ceiling (`maxTurns` front-matter key).
     ///
@@ -142,7 +142,10 @@ impl AgentDefinition {
             .get("enabled")
             .map(|v| parse_bool(v, true))
             .unwrap_or(true);
-        let hidden = meta.get("hidden").map(|v| parse_bool(v, false)).unwrap_or(false);
+        let hidden = meta
+            .get("hidden")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
 
         let model = meta
             .get("model")
@@ -180,58 +183,340 @@ impl AgentDefinition {
     }
 }
 
-/// The reasoning level a sub-agent runs at.
-///
-/// Precedence, highest first:
-/// 1. the definition's own `effort` (author's explicit choice — never overridden);
-/// 2. the parent's level **capped** at [`SUBAGENT_EFFORT_CAP`], because a
-///    delegated sub-task is narrower than the conversation that delegated it;
-/// 3. `None` (provider default) when the parent set nothing.
-///
-/// Claude Code does the same thing by *default*: its built-in Explore/Plan
-/// agents are routed to a cheaper/faster model than the conversation, and its
-/// `model: inherit` is opt-in rather than the fallback. This kernel has no
-/// second model to route to, so the reasoning ladder is the equivalent knob —
-/// and an inherited `max` on a delegated task is the same waste: the parent
-/// already burned its own context to decide what to delegate.
-///
-/// The cap is deliberately **not** "always medium": a parent on `high` should
-/// not get a *weaker* sub-agent than it asked for, only a never-stronger one.
-pub const SUBAGENT_EFFORT_CAP: &str = "high";
+/// Task difficulty selected by the delegating agent, not a provider-specific level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskEffort {
+    Low,
+    #[default]
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
 
-/// Rank of each reasoning level on the ladder shared by every dialect
-/// (`llm::dialect` folds vendor vocabularies onto this order). Unknown values
-/// rank 0 so they never *raise* the cap and never drop a parent level.
-fn effort_rank(level: &str) -> u8 {
-    match level.trim().to_ascii_lowercase().as_str() {
-        "none" => 1,
-        "minimal" => 2,
-        "low" => 3,
-        "medium" => 4,
-        "high" => 5,
-        "xhigh" => 6,
-        "max" | "ultra" => 7,
-        _ => 0,
+impl TaskEffort {
+    pub(crate) const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// `None` = the delegating agent did **not** choose a difficulty for this
+    /// task (missing, non-string or out-of-schema value). The definition's own
+    /// `effort` — or the default difficulty — then decides, so "the model asked
+    /// for medium" is never confused with "nothing was asked for".
+    /// Case and surrounding whitespace are normalised the same way
+    /// [`effort_rank`] does, so `" High "` means `high` instead of silently
+    /// falling back.
+    pub(crate) fn from_arg(value: Option<&str>) -> Option<Self> {
+        let value = value.map(|v| v.trim().to_ascii_lowercase());
+        Self::ALL
+            .into_iter()
+            .find(|level| Some(level.as_str()) == value.as_deref())
     }
 }
 
-/// Resolve the reasoning level for one sub-agent run. See [`SUBAGENT_EFFORT_CAP`].
-pub fn subagent_effort(def: &AgentDefinition, parent: Option<&str>) -> Option<String> {
-    if let Some(own) = def.effort.as_deref() {
-        // An explicit choice wins, including one above the cap.
-        return Some(own.to_string());
+/// Ordered levels shared by the dialects. `auto` and the ungraded `on` toggle
+/// have no rank: neither specifies a known ceiling or a safe downward choice.
+fn effort_rank(level: &str) -> Option<u8> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" | "ultra" => Some(6),
+        _ => None,
     }
-    let parent = parent.map(str::trim).filter(|s| !s.is_empty())?;
-    let rank = effort_rank(parent);
-    if rank == 0 {
-        // Unrecognised parent value: pass it through untouched rather than
-        // silently rewriting the operator's configured vocabulary.
-        return Some(parent.to_string());
+}
+
+/// Why a sub-agent ended up thinking at the level it did.
+///
+/// Carried on the `agent_start` frame and in the delegation result, so the user
+/// and the delegating model can read the decision instead of inferring it from
+/// a field that may simply be absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EffortSource {
+    /// The delegating agent chose this difficulty on the `task` / `multitask` item.
+    Task,
+    /// No difficulty was given; the definition's `effort` front matter decided.
+    Definition,
+    /// Nothing was requested; the kernel's default difficulty decided.
+    Default,
+    /// The parent conversation's own level capped the request.
+    ParentCeiling,
+    /// Thinking off was requested and the wire says so explicitly.
+    Off,
+    /// Thinking off was requested, but this model cannot express it: the weakest
+    /// level it can express is used instead of refusing to start.
+    OffUnavailable,
+    /// The model exposes nothing at or below the request; its weakest level is used.
+    ModelLimit,
+    /// Nothing is sent: the provider's own default applies.
+    #[default]
+    ProviderDefault,
+}
+
+impl EffortSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Definition => "definition",
+            Self::Default => "default",
+            Self::ParentCeiling => "parent-ceiling",
+            Self::Off => "off",
+            Self::OffUnavailable => "off-unavailable",
+            Self::ModelLimit => "model-limit",
+            Self::ProviderDefault => "provider-default",
+        }
     }
-    if rank <= effort_rank(SUBAGENT_EFFORT_CAP) {
-        return Some(parent.to_string());
+}
+
+/// The level a sub-agent request carries, plus where that level came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedEffort {
+    /// `None` = no thinking field is sent at all.
+    pub level: Option<String>,
+    pub source: EffortSource,
+}
+
+impl ResolvedEffort {
+    fn new(level: Option<String>, source: EffortSource) -> Self {
+        Self { level, source }
     }
-    Some(SUBAGENT_EFFORT_CAP.to_string())
+}
+
+/// Resolve the thinking level a sub-agent request should carry.
+///
+/// Precedence, highest first: the difficulty the delegating agent picked for
+/// **this task**, the definition's own `effort`, then the default difficulty.
+/// A known parent level is a hard ceiling on whichever of those wins — the
+/// conversation's budget still bounds what a delegation may spend. The target
+/// is then resolved against the sub-agent's **actual** model:
+///
+/// * the strongest selectable reasoning level at or below the target;
+/// * if the model exposes nothing that low, its weakest reasoning level —
+///   reasoning stays on, because neither thinking off nor a provider default is
+///   an answer to a positive difficulty;
+/// * a target of `none` is an explicit "thinking off" request: it goes out as an
+///   explicit off wherever the model can say so. Where it cannot, the sub-agent
+///   runs at the model's weakest level and the result says so. Refusing to start
+///   instead (the old behaviour) made delegation unusable on exactly the models
+///   whose *parent* keeps thinking with the very same setting — modern Claude
+///   sends `thinking:{type:"adaptive"}` for `none` too.
+///
+/// Unknown vocabulary (`auto`, custom strings) is never a ceiling, and nothing
+/// is sent for a model with no reasoning control at all.
+pub(crate) fn subagent_effort(
+    def: &AgentDefinition,
+    task: Option<TaskEffort>,
+    parent: Option<&str>,
+    model: &crate::config::ModelConfig,
+) -> ResolvedEffort {
+    // The model picker retains a legacy ladder for these non-reasoning models.
+    // Automatic delegation must not turn that display fallback into a new API
+    // field on requests whose parent may never have selected an effort.
+    let id = model
+        .model
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if id.starts_with("gpt-4") || id.starts_with("chatgpt-4o") || id.starts_with("gpt-3.5") {
+        return ResolvedEffort::new(None, EffortSource::ProviderDefault);
+    }
+
+    let selectable =
+        crate::reasoning::selectable_codes(&model.standard_or_provider(), &model.model);
+    let parent_ceiling = parent.and_then(effort_rank);
+    let definition_rank = def.effort.as_deref().and_then(effort_rank);
+
+    // The delegating agent's per-task choice wins over the definition's own
+    // level; an unranked definition string (`custom`, `auto`) is not a level at
+    // all and falls through to the default difficulty.
+    let (target, mut source) = match (task, definition_rank) {
+        (Some(task), _) => (
+            effort_rank(task.as_str()).expect("every task effort has a rank"),
+            EffortSource::Task,
+        ),
+        (None, Some(rank)) => (rank, EffortSource::Definition),
+        (None, None) => (
+            effort_rank(TaskEffort::default().as_str()).expect("every task effort has a rank"),
+            EffortSource::Default,
+        ),
+    };
+    let ceiling = parent_ceiling.map_or(target, |parent| target.min(parent));
+    if ceiling < target {
+        source = EffortSource::ParentCeiling;
+    }
+
+    // Do not invent an effort field for a model this kernel does not recognise.
+    // The picker offers the full ladder for unknown ids on an OpenAI-shaped
+    // endpoint because the user may select one; automatic delegation is not
+    // that opt-in, and a relay that rejects the field would turn every
+    // sub-agent into a deterministic 400 retried until the budget runs out.
+    // An explicit definition level or a parent level is such an opt-in.
+    let unrecognised =
+        crate::reasoning::vendor_of(&id) == crate::reasoning::Vendor::Unknown && !model.official;
+
+    if ceiling == 0 {
+        return match thinking_off_level(model, selectable.iter().any(|code| code == "none")) {
+            Some(level) => ResolvedEffort::new(level, EffortSource::Off),
+            // The parent's own choice was made for *its* model, so it is no
+            // opt-in for an unrecognised sub-agent model: send nothing rather
+            // than a field that may be rejected.
+            None if unrecognised && definition_rank.is_none() => {
+                ResolvedEffort::new(None, EffortSource::ProviderDefault)
+            }
+            None => off_fallback(&selectable),
+        };
+    }
+
+    if unrecognised && definition_rank.is_none() && parent_ceiling.is_none() {
+        return ResolvedEffort::new(None, EffortSource::ProviderDefault);
+    }
+
+    // `none` turns thinking off, which is never the answer to a positive
+    // difficulty — only graded, reasoning-on levels take part in the choice.
+    // Without this, a medium task on a ladder like GLM-5.2's (`none/high/max`,
+    // where the vendor folds low and medium into high) would resolve to `none`
+    // and the sub-agent would think less than the task was given.
+    let graded = graded_levels(&selectable);
+    if let Some((_, level)) = graded
+        .iter()
+        .filter(|(rank, _)| *rank <= ceiling)
+        .max_by_key(|(rank, _)| *rank)
+    {
+        return ResolvedEffort::new(Some(level.clone()), source);
+    }
+    // Nothing at or below the target exists (gpt-5-pro is fixed at high, hy4
+    // offers only high). Reasoning stays on at the model's weakest level: it is
+    // the closest reachable point, and omitting the field instead would hand the
+    // decision to a provider default that may be stronger still.
+    weakest_level(model, &selectable, EffortSource::ModelLimit)
+}
+
+/// Only graded, reasoning-on levels take part in a positive choice.
+fn graded_levels(selectable: &[String]) -> Vec<(u8, String)> {
+    selectable
+        .iter()
+        .filter_map(|level| {
+            let rank = effort_rank(level).filter(|rank| *rank > 0)?;
+            Some((rank, level.clone()))
+        })
+        .collect()
+}
+
+/// The least thinking this model can be asked for when "off" was requested but
+/// cannot be expressed.
+///
+/// Only a graded level can approximate the request. A bare `on` toggle would
+/// switch thinking **on** — the opposite of what was asked — so an on-only
+/// model gets nothing at all and the provider default applies.
+fn off_fallback(selectable: &[String]) -> ResolvedEffort {
+    let graded = graded_levels(selectable);
+    if let Some((_, level)) = graded.iter().min_by_key(|(rank, _)| *rank) {
+        return ResolvedEffort::new(Some(level.clone()), EffortSource::OffUnavailable);
+    }
+    ResolvedEffort::new(None, EffortSource::OffUnavailable)
+}
+
+/// The least thinking this model can be asked for.
+fn weakest_level(
+    model: &crate::config::ModelConfig,
+    selectable: &[String],
+    source: EffortSource,
+) -> ResolvedEffort {
+    let graded = graded_levels(selectable);
+    if let Some((_, level)) = graded.iter().min_by_key(|(rank, _)| *rank) {
+        return ResolvedEffort::new(Some(level.clone()), source);
+    }
+    // A lone `on` is a binary control, not a graded level. It counts only when
+    // the request's protocol can actually say "thinking on".
+    if selectable.iter().any(|level| level == "on") {
+        return ResolvedEffort::new(
+            thinking_on_is_expressible(model).then(|| "on".to_string()),
+            source,
+        );
+    }
+    // No reasoning control at all: nothing to send.
+    ResolvedEffort::new(None, source)
+}
+
+/// Whether `on` (thinking switched on, no strength) can reach the wire for this
+/// model on the protocol its requests use. Responses carries only an effort
+/// value, so an `on` chosen there would be a promise the request never keeps —
+/// the sub-agent would silently inherit a default that may be off.
+fn thinking_on_is_expressible(model: &crate::config::ModelConfig) -> bool {
+    use crate::llm::dialect::{effective_dialect, Dialect};
+
+    let has_switch = |wire: Option<crate::reasoning::VendorWire>| {
+        wire.is_some_and(|wire| {
+            wire.enable_thinking == Some(true) || wire.thinking_type == Some("enabled")
+        })
+    };
+    match effective_dialect(model) {
+        Dialect::OpenAiChat => has_switch(crate::reasoning::chat_wire(&model.model, "on")),
+        Dialect::AnthropicMessages => {
+            has_switch(crate::reasoning::anthropic_wire(&model.model, "on"))
+        }
+        Dialect::OpenAiResponses | Dialect::GeminiGenerate => false,
+    }
+}
+
+/// How this model's request can say "thinking off".
+///
+/// * `Some(Some("none"))` — an explicit off reaches the wire;
+/// * `Some(None)` — omitting the field **is** off (legacy Claude only sends
+///   thinking when a level is supplied, and a level of `none` would be read as
+///   a 4096-token budget, i.e. thinking switched on);
+/// * `None` — the model cannot turn thinking off at all.
+fn thinking_off_level(
+    model: &crate::config::ModelConfig,
+    selectable_none: bool,
+) -> Option<Option<String>> {
+    use crate::llm::dialect::{
+        anthropic_thinking_mode, effective_dialect, AnthropicThinkingMode, Dialect,
+    };
+    use crate::reasoning::{self, GeminiThinking, Vendor};
+
+    let dialect = effective_dialect(model);
+    let id = &model.model;
+    let explicit_off = match dialect {
+        Dialect::OpenAiChat => reasoning::chat_wire(id, "none").map_or(selectable_none, |wire| {
+            wire.enable_thinking == Some(false)
+                || wire.thinking_type == Some("disabled")
+                || wire.effort == Some("no_think")
+        }),
+        Dialect::OpenAiResponses if reasoning::is_domestic(id) => {
+            (selectable_none || reasoning::vendor_of(id) == Vendor::Qwen)
+                && reasoning::responses_effort(id, "none") == Some("none")
+        }
+        Dialect::OpenAiResponses => selectable_none,
+        Dialect::AnthropicMessages => match anthropic_thinking_mode(id) {
+            // Legacy Claude sends thinking only when a level is supplied, and
+            // modern Claude sends adaptive for BOTH `None` and `Some("none")`,
+            // so neither is a safe fallback under the current Messages dialect:
+            // the honest "off" for legacy Claude is to send no thinking field.
+            AnthropicThinkingMode::BudgetTokens => return Some(None),
+            AnthropicThinkingMode::DeepSeekEffort => true,
+            AnthropicThinkingMode::VendorWire => reasoning::anthropic_wire(id, "none")
+                .is_some_and(|wire| wire.thinking_type == Some("disabled")),
+            _ => false,
+        },
+        Dialect::GeminiGenerate => {
+            selectable_none
+                && reasoning::gemini_thinking(id, "none") == Some(GeminiThinking::Budget(0))
+        }
+    };
+    explicit_off.then(|| Some("none".to_string()))
 }
 
 impl AgentDefinition {
@@ -328,8 +613,10 @@ impl AgentManager {
         let mut agents = builtin_definitions();
         let mut seen: HashSet<String> = agents.iter().map(|a| a.name.clone()).collect();
 
-        let mut dirs: Vec<(PathBuf, AgentScope)> =
-            vec![(crate::config::Settings::gwork_home().join("agents"), AgentScope::Global)];
+        let mut dirs: Vec<(PathBuf, AgentScope)> = vec![(
+            crate::config::Settings::gwork_home().join("agents"),
+            AgentScope::Global,
+        )];
         if let Some(ws) = workspace {
             dirs.push((ws.join(".gwork").join("agents"), AgentScope::Workspace));
         }
@@ -354,7 +641,9 @@ impl AgentManager {
 
     /// Built-ins only. Used by tests and by callers with no workspace context.
     pub fn builtin() -> Self {
-        Self { agents: builtin_definitions() }
+        Self {
+            agents: builtin_definitions(),
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&AgentDefinition> {
@@ -368,7 +657,10 @@ impl AgentManager {
     /// Visible agents, in load order. `hidden` ones are excluded — Java
     /// `getAgents()` filters on `isHidden()`, and the roster is user-facing.
     pub fn visible(&self) -> Vec<&AgentDefinition> {
-        self.agents.iter().filter(|a| a.enabled && !a.hidden).collect()
+        self.agents
+            .iter()
+            .filter(|a| a.enabled && !a.hidden)
+            .collect()
     }
 
     /// The `<available_agents>` block injected into the system prompt.
@@ -425,7 +717,9 @@ impl Default for AgentManager {
 /// scan: one unreadable user file must not take the whole roster down, which is
 /// why Java wraps `getAgents()` enumeration in a try/catch at the call site.
 fn scan_dir(dir: &Path, scope: AgentScope) -> Vec<AgentDefinition> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut entries: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
@@ -437,13 +731,17 @@ fn scan_dir(dir: &Path, scope: AgentScope) -> Vec<AgentDefinition> {
 
     let mut out = Vec::new();
     for path in entries {
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if stem.starts_with('.') {
             continue;
         }
         match std::fs::read_to_string(&path) {
             Ok(text) => out.push(AgentDefinition::from_markdown(&text, stem, scope)),
-            Err(e) => warn!(path = %path.display(), error = %e, "skipping unreadable agent definition"),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "skipping unreadable agent definition")
+            }
         }
     }
     out
@@ -470,7 +768,9 @@ fn split_front_matter(text: &str) -> (std::collections::HashMap<String, String>,
     let mut map = std::collections::HashMap::new();
     let mut lines = text.lines();
 
-    let Some(first) = lines.next() else { return (map, text.to_string()) };
+    let Some(first) = lines.next() else {
+        return (map, text.to_string());
+    };
     if first.trim() != FENCE {
         return (map, text.to_string());
     }
@@ -513,9 +813,15 @@ fn split_front_matter(text: &str) -> (std::collections::HashMap<String, String>,
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = t.split_once(':') else { continue };
+        let Some((k, v)) = t.split_once(':') else {
+            continue;
+        };
         let k = k.trim().to_string();
-        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        if k.is_empty()
+            || !k
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             continue;
         }
         // Flush any list we were accumulating.
@@ -549,7 +855,10 @@ fn encode_list(items: &[String]) -> String {
     if items.is_empty() {
         return String::new();
     }
-    let joined: Vec<String> = items.iter().map(|i| format!("\"{}\"", i.replace('"', "\\\""))).collect();
+    let joined: Vec<String> = items
+        .iter()
+        .map(|i| format!("\"{}\"", i.replace('"', "\\\"")))
+        .collect();
     format!("[{}]", joined.join(", "))
 }
 
@@ -570,12 +879,19 @@ fn parse_tool_list(raw: &str) -> Vec<String> {
     // JSON array (a user file may be valid JSON).
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
         if let Some(arr) = v.as_array() {
-            return arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            return arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
         }
     }
     // Comma-separated bare words.
     if t.contains(',') {
-        return t.split(',').map(|s| unquote(s.trim())).filter(|s| !s.is_empty()).collect();
+        return t
+            .split(',')
+            .map(|s| unquote(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     vec![unquote(t)]
 }
@@ -697,8 +1013,7 @@ fn expand_one(name: &str) -> Vec<String> {
         // dropped above: they are delegation verbs, and a sub-agent may not
         // delegate. Leaving them here would re-open the hole through a synonym.
         "read" | "write" | "edit" | "bash" | "bash_output" | "glob" | "grep" | "websearch"
-        | "webfetch" | "now"
-        | "memory_extract" | "memory_search" | "memory_recall" => s(&[name]),
+        | "webfetch" | "now" | "memory_extract" | "memory_search" | "memory_recall" => s(&[name]),
 
         // 契约 §1.5 / §4.1：`ask_user` 与 `complete_task` 是主代理专属——子代理
         // 即使显式声明也剔除（不只是 `**` 展开不含）。question 帧被转发层丢弃，
@@ -737,9 +1052,21 @@ fn expand_one(name: &str) -> Vec<String> {
 /// never sees a delegation tool at all, so it cannot burn a model round-trip
 /// discovering it may not use one.
 const TOOL_ALL_PUBLIC: &[&str] = &[
-    "read", "write", "edit", "glob", "grep", "ls", "bash", "bash_output",
-    "skillread", "todowrite", "todoread",
-    "websearch", "webfetch", "codesearch", "now",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "ls",
+    "bash",
+    "bash_output",
+    "skillread",
+    "todowrite",
+    "todoread",
+    "websearch",
+    "webfetch",
+    "codesearch",
+    "now",
 ];
 
 /// Java `TOOL_ALL_FULL` translated the same way. Adds memory, `generate`,
@@ -756,11 +1083,27 @@ const TOOL_ALL_PUBLIC: &[&str] = &[
 /// 委派三件套（`task`/`multitask`/`await_tasks`）同口径剔除，理由见
 /// [`TOOL_ALL_PUBLIC`]。
 const TOOL_ALL_FULL: &[&str] = &[
-    "read", "write", "edit", "glob", "grep", "ls", "bash", "bash_output",
-    "skillread", "todowrite", "todoread",
-    "websearch", "webfetch", "codesearch", "now",
-    "memory_extract", "memory_search", "memory_recall",
-    "recall_history", "generate", "crawl_url",
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "ls",
+    "bash",
+    "bash_output",
+    "skillread",
+    "todowrite",
+    "todoread",
+    "websearch",
+    "webfetch",
+    "codesearch",
+    "now",
+    "memory_extract",
+    "memory_search",
+    "memory_recall",
+    "recall_history",
+    "generate",
+    "crawl_url",
 ];
 
 /// Java `TOOL_PI`.
@@ -862,7 +1205,11 @@ mod tests {
     #[test]
     fn every_builtin_has_description_and_system_prompt() {
         for a in builtins().visible() {
-            assert!(!a.description.trim().is_empty(), "{} lost its description", a.name);
+            assert!(
+                !a.description.trim().is_empty(),
+                "{} lost its description",
+                a.name
+            );
             assert!(
                 a.system_prompt.chars().count() > 40,
                 "{} lost its body ({} chars)",
@@ -883,9 +1230,21 @@ mod tests {
     #[test]
     fn system_prompts_are_the_verbatim_role_text() {
         let m = builtins();
-        assert!(m.get("explore").unwrap().system_prompt.contains("full-spectrum information exploration expert"));
-        assert!(m.get("plan").unwrap().system_prompt.contains("logic analyst"));
-        assert!(m.get("general").unwrap().system_prompt.contains("all-round execution expert"));
+        assert!(m
+            .get("explore")
+            .unwrap()
+            .system_prompt
+            .contains("full-spectrum information exploration expert"));
+        assert!(m
+            .get("plan")
+            .unwrap()
+            .system_prompt
+            .contains("logic analyst"));
+        assert!(m
+            .get("general")
+            .unwrap()
+            .system_prompt
+            .contains("all-round execution expert"));
     }
 
     // ── Tool whitelists ───────────────────────────────────────────────────────
@@ -899,7 +1258,11 @@ mod tests {
     fn explore_translates_java_tool_names_and_owns_shell() {
         let m = builtins();
         let a = m.get("explore").unwrap();
-        assert!(a.tools.contains(&"ls".to_string()), "list must map to ls: {:?}", a.tools);
+        assert!(
+            a.tools.contains(&"ls".to_string()),
+            "list must map to ls: {:?}",
+            a.tools
+        );
         assert!(a.tools.contains(&"read".to_string()));
         assert!(a.tools.contains(&"bash".to_string()));
         // `now` is added unconditionally, mirroring Java's ClockTalent.
@@ -919,7 +1282,9 @@ mod tests {
                 assert!(
                     !a.tools.iter().any(|t| t == forbidden),
                     "{} must not have {} (its description promises no write access): {:?}",
-                    name, forbidden, a.tools
+                    name,
+                    forbidden,
+                    a.tools
                 );
             }
         }
@@ -949,9 +1314,15 @@ mod tests {
     #[test]
     fn unknown_java_tools_are_dropped_but_implemented_ones_survive() {
         // `lsp` has no counterpart and no `expand_one` arm → dropped.
-        assert!(expand_one("lsp").is_empty(), "lsp must not resolve to any tool");
+        assert!(
+            expand_one("lsp").is_empty(),
+            "lsp must not resolve to any tool"
+        );
         // `code` is gone as a tool, so its arm is gone too → dropped.
-        assert!(expand_one("code").is_empty(), "code must not resolve to any tool");
+        assert!(
+            expand_one("code").is_empty(),
+            "code must not resolve to any tool"
+        );
 
         let m = builtins();
         let a = m.get("explore").unwrap();
@@ -1003,9 +1374,18 @@ mod tests {
             full
         );
         assert!(full.contains(&"memory_extract".to_string()));
-        assert!(full.len() > public.len(), "{} vs {}", full.len(), public.len());
+        assert!(
+            full.len() > public.len(),
+            "{} vs {}",
+            full.len(),
+            public.len()
+        );
         for t in &public {
-            assert!(full.contains(t), "`**` must include everything `*` has: {}", t);
+            assert!(
+                full.contains(t),
+                "`**` must include everything `*` has: {}",
+                t
+            );
         }
     }
 
@@ -1038,7 +1418,12 @@ mod tests {
     #[test]
     fn expansion_deduplicates() {
         let (tools, _, _) = expand_tools(&["list".to_string(), "ls".to_string()]);
-        assert_eq!(tools.iter().filter(|t| *t == "ls").count(), 1, "{:?}", tools);
+        assert_eq!(
+            tools.iter().filter(|t| *t == "ls").count(),
+            1,
+            "{:?}",
+            tools
+        );
 
         let (tools2, _, _) = expand_tools(&["*".to_string(), "*".to_string()]);
         let unique: HashSet<&String> = tools2.iter().collect();
@@ -1055,7 +1440,11 @@ mod tests {
     #[test]
     fn no_agent_may_delegate() {
         for a in builtins().visible() {
-            assert!(!a.can_delegate, "{} must not be able to spawn sub-agents", a.name);
+            assert!(
+                !a.can_delegate,
+                "{} must not be able to spawn sub-agents",
+                a.name
+            );
             for verb in DELEGATION_TOOLS {
                 assert!(
                     !a.tools.iter().any(|t| t == verb),
@@ -1112,8 +1501,16 @@ mod tests {
             "x",
             AgentScope::Workspace,
         );
-        assert!(mixed.tools.contains(&"read".to_string()), "{:?}", mixed.tools);
-        assert!(!mixed.tools.contains(&"task".to_string()), "{:?}", mixed.tools);
+        assert!(
+            mixed.tools.contains(&"read".to_string()),
+            "{:?}",
+            mixed.tools
+        );
+        assert!(
+            !mixed.tools.contains(&"task".to_string()),
+            "{:?}",
+            mixed.tools
+        );
 
         // A definition whose *only* request was delegation ends up with nothing.
         // That is the intended outcome, and `generate` surfaces it as a clear
@@ -1123,7 +1520,11 @@ mod tests {
             "x",
             AgentScope::Workspace,
         );
-        assert!(only_delegation.tools.is_empty(), "{:?}", only_delegation.tools);
+        assert!(
+            only_delegation.tools.is_empty(),
+            "{:?}",
+            only_delegation.tools
+        );
     }
 
     /// The gate is what actually stops a tool at execution time, not just the
@@ -1159,36 +1560,211 @@ mod tests {
 
     // ── Reasoning level (effort) ──────────────────────────────────────────────
 
-    /// The cap is what stops an inherited `极限`/`max` from being copied verbatim
-    /// onto every delegated sub-task. Mutation-tested: removing the `rank <= cap`
-    /// arm makes the last assertion pass for `max` and fail here.
     #[test]
-    fn inherited_effort_is_capped_but_never_raised() {
-        let def = |own: Option<&str>| AgentDefinition::from_markdown(
-            &format!(
-                "---\nname: w\ndescription: d\n{}tools: [\"read\"]\n---\nbody",
-                own.map(|e| format!("effort: {e}\n")).unwrap_or_default()
-            ),
-            "w",
-            AgentScope::Global,
+    fn task_effort_outranks_the_definition_and_respects_the_parent_ceiling() {
+        use TaskEffort::*;
+        let mut def = builtins().get("general").unwrap().clone();
+        let model = crate::config::ModelConfig {
+            model: "gpt-5.6".into(),
+            ..Default::default()
+        };
+        for (task, parent, expected) in [
+            (Some(Low), Some("max"), Some("low")),
+            (None, Some("max"), Some("medium")),
+            (Some(High), Some("max"), Some("high")),
+            (Some(XHigh), Some("max"), Some("xhigh")),
+            (Some(Max), Some("max"), Some("max")),
+            (Some(Max), Some("xhigh"), Some("xhigh")),
+            (Some(Max), Some("low"), Some("low")),
+            (Some(Low), Some("auto"), Some("low")),
+            (Some(High), Some("turbo"), Some("high")),
+            (None, None, Some("medium")),
+        ] {
+            assert_eq!(
+                subagent_effort(&def, task, parent, &model).level.as_deref(),
+                expected,
+                "{task:?} / {parent:?}"
+            );
+        }
+
+        // The definition's own level decides only when the task did not choose;
+        // an explicit per-task difficulty overrides it, and a known parent level
+        // stays a hard ceiling on either. An unranked preference is not a level.
+        for (own, task, parent, expected) in [
+            ("max", None, Some("max"), Some("max")),
+            ("max", None, Some("low"), Some("low")),
+            ("max", Some(Low), Some("max"), Some("low")),
+            ("medium", Some(Max), Some("max"), Some("max")),
+            ("medium", Some(Max), Some("low"), Some("low")),
+            ("low", None, Some("max"), Some("low")),
+            ("custom", None, Some("max"), Some("medium")),
+            ("custom", Some(Low), Some("max"), Some("low")),
+        ] {
+            def.effort = Some(own.into());
+            assert_eq!(
+                subagent_effort(&def, task, parent, &model).level.as_deref(),
+                expected,
+                "{own} / {task:?} / {parent:?}"
+            );
+        }
+    }
+
+    /// A positive task difficulty must never resolve to thinking **off**, and a
+    /// ladder with nothing at or below the target clamps up to its weakest
+    /// reasoning level instead of omitting the field.
+    #[test]
+    fn positive_task_effort_never_turns_thinking_off() {
+        let def = builtins().get("general").unwrap().clone();
+        let model = |id: &str| crate::config::ModelConfig {
+            model: id.into(),
+            ..Default::default()
+        };
+        for (id, task, expected) in [
+            // `none/high/max`: the vendor folds low and medium into high, so
+            // only `none` sits at or below a medium ceiling — and it must not win.
+            ("glm-5.2", TaskEffort::Medium, Some("high")),
+            ("glm-5.2", TaskEffort::Low, Some("high")),
+            ("glm-5.2", TaskEffort::High, Some("high")),
+            ("glm-5.2", TaskEffort::Max, Some("max")),
+            // `none/high`: only high thinks.
+            ("hy4", TaskEffort::Low, Some("high")),
+            // Fixed at high.
+            ("gpt-5-pro", TaskEffort::Low, Some("high")),
+            // `low/high`: a medium ceiling clamps down to low, not up to high.
+            ("gemini-3-pro", TaskEffort::Medium, Some("low")),
+            // Binary toggle, and no reasoning control at all.
+            ("qwen-plus", TaskEffort::Low, Some("on")),
+            ("hunyuan-turbos", TaskEffort::Low, None),
+        ] {
+            assert_eq!(
+                subagent_effort(&def, Some(task), Some("max"), &model(id))
+                    .level
+                    .as_deref(),
+                expected,
+                "{id} / {task:?}"
+            );
+        }
+    }
+
+    /// Thinking off is an explicit request (parent or definition), never a hint:
+    /// it goes out as an explicit off wherever the model can say so, and as the
+    /// model's weakest level where it cannot — never as a refusal to start.
+    /// An unrecognised model gets no field nobody asked for, and `on` is only
+    /// used where the request's protocol can express it.
+    #[test]
+    fn explicit_off_unknown_models_and_toggle_ladders() {
+        let mut def = builtins().get("general").unwrap().clone();
+        let model = |id: &str, standard: &str| crate::config::ModelConfig {
+            model: id.into(),
+            standard: standard.into(),
+            ..Default::default()
+        };
+        let resolve = |def: &AgentDefinition, task, parent, model: &crate::config::ModelConfig| {
+            subagent_effort(def, task, parent, model)
+        };
+
+        // The parent turned thinking off: honour it exactly.
+        let off = resolve(
+            &def,
+            Some(TaskEffort::Max),
+            Some("none"),
+            &model("deepseek-v4-pro", ""),
+        );
+        assert_eq!(off.level.as_deref(), Some("none"));
+        assert_eq!(off.source, EffortSource::Off);
+
+        // So does a definition that says so — when the task did not choose.
+        def.effort = Some("none".into());
+        let by_definition = resolve(&def, None, Some("max"), &model("deepseek-v4-pro", ""));
+        assert_eq!(by_definition.level.as_deref(), Some("none"));
+        assert_eq!(by_definition.source, EffortSource::Off);
+        // An explicit per-task difficulty overrides the definition.
+        assert_eq!(
+            resolve(
+                &def,
+                Some(TaskEffort::Max),
+                Some("max"),
+                &model("deepseek-v4-pro", "")
+            )
+            .level
+            .as_deref(),
+            Some("max")
+        );
+        def.effort = None;
+
+        // A model that cannot turn thinking off runs at its weakest level and
+        // says so — refusing to start would break delegation on exactly the
+        // models whose parent keeps thinking with the same setting.
+        let glm = resolve(
+            &def,
+            Some(TaskEffort::Low),
+            Some("none"),
+            &model("glm-5.4", ""),
+        );
+        assert_eq!(glm.level.as_deref(), Some("low"));
+        assert_eq!(glm.source, EffortSource::OffUnavailable);
+        let claude = resolve(
+            &def,
+            Some(TaskEffort::Low),
+            Some("none"),
+            &model("claude-opus-5-5", "anthropic"),
+        );
+        assert_eq!(claude.level.as_deref(), Some("low"));
+        assert_eq!(claude.source, EffortSource::OffUnavailable);
+        // Legacy Claude switches thinking off by sending no thinking field.
+        let legacy = resolve(
+            &def,
+            Some(TaskEffort::Low),
+            Some("none"),
+            &model("claude-sonnet-4-5", "anthropic"),
+        );
+        assert_eq!(legacy.level, None);
+        assert_eq!(legacy.source, EffortSource::Off);
+
+        // An unrecognised model id gets no effort field nobody opted into.
+        let unknown = resolve(
+            &def,
+            Some(TaskEffort::Max),
+            None,
+            &model("my-relay-model", "openai"),
+        );
+        assert_eq!(unknown.level, None);
+        assert_eq!(unknown.source, EffortSource::ProviderDefault);
+        // ... until the parent session itself selected a level.
+        assert_eq!(
+            resolve(
+                &def,
+                Some(TaskEffort::Max),
+                Some("max"),
+                &model("my-relay-model", "openai")
+            )
+            .level
+            .as_deref(),
+            Some("max")
         );
 
-        // Explicit definition choice wins, including above the cap.
-        assert_eq!(subagent_effort(&def(Some("max")), Some("low")).as_deref(), Some("max"));
-        assert_eq!(subagent_effort(&def(Some("low")), Some("max")).as_deref(), Some("low"));
-
-        // Inheritance: capped from above, untouched below.
-        assert_eq!(subagent_effort(&def(None), Some("max")).as_deref(), Some(SUBAGENT_EFFORT_CAP));
-        assert_eq!(subagent_effort(&def(None), Some("xhigh")).as_deref(), Some(SUBAGENT_EFFORT_CAP));
-        assert_eq!(subagent_effort(&def(None), Some("high")).as_deref(), Some("high"));
-        assert_eq!(subagent_effort(&def(None), Some("low")).as_deref(), Some("low"));
-
-        // No parent level and no definition level → provider default, not a guess.
-        assert_eq!(subagent_effort(&def(None), None), None);
-        assert_eq!(subagent_effort(&def(None), Some("  ")), None);
-
-        // An unknown parent value is passed through, never silently rewritten.
-        assert_eq!(subagent_effort(&def(None), Some("turbo")).as_deref(), Some("turbo"));
+        // `on` counts only where the protocol can say "thinking on".
+        assert_eq!(
+            resolve(
+                &def,
+                Some(TaskEffort::Low),
+                None,
+                &model("qwen-plus", "openai")
+            )
+            .level
+            .as_deref(),
+            Some("on")
+        );
+        assert_eq!(
+            resolve(
+                &def,
+                Some(TaskEffort::Low),
+                None,
+                &model("qwen-plus", "openai-responses")
+            )
+            .level,
+            None
+        );
     }
 
     /// `effort` / `maxTurns` front-matter keys must parse, and a junk
@@ -1196,14 +1772,20 @@ mod tests {
     /// agent unable to take a single turn).
     #[test]
     fn effort_and_max_turns_parse_from_front_matter() {
-        let mk = |fm: &str| AgentDefinition::from_markdown(
-            &format!("---\nname: w\ndescription: d\n{fm}tools: [\"read\"]\n---\nbody"),
-            "w",
-            AgentScope::Global,
-        );
+        let mk = |fm: &str| {
+            AgentDefinition::from_markdown(
+                &format!("---\nname: w\ndescription: d\n{fm}tools: [\"read\"]\n---\nbody"),
+                "w",
+                AgentScope::Global,
+            )
+        };
         assert_eq!(mk("effort: low\n").effort.as_deref(), Some("low"));
         assert_eq!(mk("maxTurns: 6\n").max_turns, Some(6));
-        assert_eq!(mk("maxTurns: 0\n").max_turns, None, "0 must not become a zero-turn agent");
+        assert_eq!(
+            mk("maxTurns: 0\n").max_turns,
+            None,
+            "0 must not become a zero-turn agent"
+        );
         assert_eq!(mk("maxTurns: junk\n").max_turns, None);
         assert_eq!(mk("").effort, None);
         assert_eq!(mk("").max_turns, None);
@@ -1222,7 +1804,10 @@ mod tests {
         assert!(gate.allows("grep", false));
         assert!(gate.allows("bash", false), "explore owns the shell now");
         assert!(!gate.allows("write", false), "explore must be denied write");
-        assert!(!gate.allows("task", false), "explore must be denied delegation");
+        assert!(
+            !gate.allows("task", false),
+            "explore must be denied delegation"
+        );
     }
 
     /// No built-in declares `mcp`, so MCP tools must be off for all of them.
@@ -1236,7 +1821,10 @@ mod tests {
         }
         let (tools, mcp, _) = expand_tools(&["read".to_string(), "mcp".to_string()]);
         assert!(mcp);
-        assert!(!tools.contains(&"mcp".to_string()), "mcp is a flag, not a tool name");
+        assert!(
+            !tools.contains(&"mcp".to_string()),
+            "mcp is a flag, not a tool name"
+        );
     }
 
     /// `disallowedTools` must subtract from the whitelist. Java applies it both
@@ -1252,7 +1840,10 @@ mod tests {
         assert_eq!(def.disallowed_tools, vec!["bash".to_string()]);
         let gate = def.tool_gate();
         assert!(gate.allows("read", false));
-        assert!(!gate.allows("bash", false), "disallowed must win over allowed");
+        assert!(
+            !gate.allows("bash", false),
+            "disallowed must win over allowed"
+        );
     }
 
     // ── Front matter parsing ──────────────────────────────────────────────────
@@ -1296,7 +1887,10 @@ mod tests {
             "bash",
             AgentScope::Global,
         );
-        assert_eq!(def.name, "bash", "must not strip characters from a bare stem");
+        assert_eq!(
+            def.name, "bash",
+            "must not strip characters from a bare stem"
+        );
     }
 
     /// Unparseable front matter must not lose the body or flip `enabled`.
@@ -1323,25 +1917,40 @@ mod tests {
         let def = AgentDefinition::from_markdown("Just a prompt.", "plain", AgentScope::Global);
         assert_eq!(def.name, "plain");
         assert_eq!(def.system_prompt, "Just a prompt.");
-        assert!(def.tools.is_empty(), "undeclared must mean no tools: {:?}", def.tools);
+        assert!(
+            def.tools.is_empty(),
+            "undeclared must mean no tools: {:?}",
+            def.tools
+        );
         assert!(!def.tool_gate().allows("read", false));
     }
 
     /// Unterminated fence: treat everything as body rather than dropping the prompt.
     #[test]
     fn unterminated_front_matter_is_treated_as_body() {
-        let def = AgentDefinition::from_markdown("---\nname: x\ntools: [\"read\"]", "x", AgentScope::Global);
-        assert!(def.system_prompt.contains("name: x"), "{:?}", def.system_prompt);
+        let def = AgentDefinition::from_markdown(
+            "---\nname: x\ntools: [\"read\"]",
+            "x",
+            AgentScope::Global,
+        );
+        assert!(
+            def.system_prompt.contains("name: x"),
+            "{:?}",
+            def.system_prompt
+        );
     }
 
     /// `model` override is parsed; absent means inherit the session model.
     #[test]
     fn model_override_is_optional() {
-        assert!(builtins().visible().iter().all(|a| a.model.is_none()),
-                "no built-in declares a model, so all inherit the session model");
+        assert!(
+            builtins().visible().iter().all(|a| a.model.is_none()),
+            "no built-in declares a model, so all inherit the session model"
+        );
         let def = AgentDefinition::from_markdown(
             "---\nname: cheap\ndescription: d\nmodel: gpt-4o-mini\ntools: [\"read\"]\n---\nb",
-            "cheap", AgentScope::Global,
+            "cheap",
+            AgentScope::Global,
         );
         assert_eq!(def.model.as_deref(), Some("gpt-4o-mini"));
     }
@@ -1364,7 +1973,8 @@ mod tests {
     fn hidden_agent_is_callable_but_not_listed() {
         let def = AgentDefinition::from_markdown(
             "---\nname: secret\ndescription: d\nhidden: true\ntools: [\"read\"]\n---\nb",
-            "secret", AgentScope::Global,
+            "secret",
+            AgentScope::Global,
         );
         let m = AgentManager { agents: vec![def] };
         assert!(m.get("secret").is_some(), "hidden must still resolve");
@@ -1380,7 +1990,11 @@ mod tests {
         assert!(out.starts_with("## Currently available sub-agents\n<available_agents>\n"));
         assert!(out.ends_with("</available_agents>\n"));
         for a in builtins().visible() {
-            assert!(out.contains(&format!("- \"{}\"", a.name)), "{} missing from roster", a.name);
+            assert!(
+                out.contains(&format!("- \"{}\"", a.name)),
+                "{} missing from roster",
+                a.name
+            );
         }
         // Exactly one open and one close tag.
         assert_eq!(out.matches("<available_agents>").count(), 1);
@@ -1398,19 +2012,37 @@ mod tests {
         );
         let m = AgentManager { agents: vec![def] };
         let out = m.prompt_roster();
-        assert_eq!(out.matches("</available_agents>").count(), 1, "block was closed early: {}", out);
-        assert!(!out.contains("## Core Rules"), "forged heading survived: {}", out);
-        assert!(out.contains("&lt;/available_agents&gt;"), "not escaped: {}", out);
+        assert_eq!(
+            out.matches("</available_agents>").count(),
+            1,
+            "block was closed early: {}",
+            out
+        );
+        assert!(
+            !out.contains("## Core Rules"),
+            "forged heading survived: {}",
+            out
+        );
+        assert!(
+            out.contains("&lt;/available_agents&gt;"),
+            "not escaped: {}",
+            out
+        );
     }
 
     /// The name is escaped too: it is emitted inside a quoted attribute-like
     /// position and a `"` would break the line's shape.
     #[test]
     fn roster_escapes_hostile_names() {
-        let mut def = AgentDefinition::from_markdown("---\ndescription: d\n---\nb", "n", AgentScope::Global);
+        let mut def =
+            AgentDefinition::from_markdown("---\ndescription: d\n---\nb", "n", AgentScope::Global);
         def.name = "a\"b".to_string();
         let m = AgentManager { agents: vec![def] };
-        assert!(m.prompt_roster().contains("&quot;"), "{}", m.prompt_roster());
+        assert!(
+            m.prompt_roster().contains("&quot;"),
+            "{}",
+            m.prompt_roster()
+        );
     }
 
     // ── Unknown-agent message ─────────────────────────────────────────────────
@@ -1497,8 +2129,15 @@ mod tests {
         let a = m.get("general").unwrap();
         assert_eq!(a.scope, AgentScope::Builtin, "built-in must win");
         assert_ne!(a.description, "HIJACKED");
-        assert!(a.tools.contains(&"write".to_string()), "built-in general keeps its write access");
-        assert_eq!(m.visible().len(), 3, "the shadowing file must not add a fourth entry");
+        assert!(
+            a.tools.contains(&"write".to_string()),
+            "built-in general keeps its write access"
+        );
+        assert_eq!(
+            m.visible().len(),
+            3,
+            "the shadowing file must not add a fourth entry"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1511,11 +2150,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.txt"), "---\nname: txt\n---\nbody").unwrap();
         std::fs::write(dir.join(".hidden.md"), "---\nname: dot\n---\nbody").unwrap();
-        std::fs::write(dir.join("good.md"), "---\nname: good\ndescription: d\ntools: [\"read\"]\n---\nb").unwrap();
+        std::fs::write(
+            dir.join("good.md"),
+            "---\nname: good\ndescription: d\ntools: [\"read\"]\n---\nb",
+        )
+        .unwrap();
 
         let m = AgentManager::load(Some(&root));
         assert!(m.get("good").is_some());
-        assert!(m.get("txt").is_none(), "a .txt file must not become an agent");
+        assert!(
+            m.get("txt").is_none(),
+            "a .txt file must not become an agent"
+        );
         assert!(m.get("dot").is_none(), "dotfiles must not become agents");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1539,13 +2185,25 @@ mod tests {
         for n in ["zeta", "alpha", "mid"] {
             std::fs::write(
                 dir.join(format!("{}.md", n)),
-                format!("---\nname: {}\ndescription: d\ntools: [\"read\"]\n---\nb", n),
+                format!(
+                    "---\nname: {}\ndescription: d\ntools: [\"read\"]\n---\nb",
+                    n
+                ),
             )
             .unwrap();
         }
         let m = AgentManager::load(Some(&root));
-        let tail: Vec<&str> = m.visible().iter().skip(3).map(|a| a.name.as_str()).collect();
-        assert_eq!(tail, vec!["alpha", "mid", "zeta"], "must be sorted, not enumeration order");
+        let tail: Vec<&str> = m
+            .visible()
+            .iter()
+            .skip(3)
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(
+            tail,
+            vec!["alpha", "mid", "zeta"],
+            "must be sorted, not enumeration order"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

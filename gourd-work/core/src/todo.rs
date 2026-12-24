@@ -88,6 +88,30 @@ pub fn count_checkbox_lines(content: &str) -> usize {
         .count()
 }
 
+/// Remove task rows that carry **no text** (`- [x]`, `- [ ]  `), returning the
+/// remaining content and how many rows were removed.
+///
+/// The strict rule above counts such a row, but the `/web/chat/todos` regex
+/// (`^\s*-\s*\[( |x|X|/)\]\s+.+$`) needs whitespace *and* text after `]`, so the
+/// row is invisible there. An argument made only of such rows would overwrite a
+/// real checklist with one the panel cannot render while the footer still
+/// reports `total: 1 … [Done]`; in a mixed list the same row inflates the tool's
+/// tally above the panel's. Dropping the row is safe in both cases: it carries no
+/// task, so nothing the model meant is lost. Every other line — headings, prose,
+/// real rows — is copied verbatim.
+pub fn drop_textless_items(content: &str) -> (String, usize) {
+    let mut dropped = 0;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in content.split('\n') {
+        if checkbox_of(line.trim()).is_some_and(|(_, text)| text.is_empty()) {
+            dropped += 1;
+            continue;
+        }
+        kept.push(line);
+    }
+    (kept.join("\n"), dropped)
+}
+
 /// Normalise the `todos` argument before it reaches the disk.
 ///
 /// Models occasionally send the tool-call envelope instead of Markdown, and
@@ -271,14 +295,7 @@ fn convert_json_value(value: serde_json::Value) -> Option<String> {
         _ => return None,
     };
 
-    const TEXT_KEYS: [&str; 6] = [
-        "content",
-        "task",
-        "title",
-        "description",
-        "detail",
-        "text",
-    ];
+    const TEXT_KEYS: [&str; 6] = ["content", "task", "title", "description", "detail", "text"];
     const GROUP_KEYS: [&str; 3] = ["header", "group", "section"];
     /// Free-form progress prose a model stores next to (or instead of) its
     /// items. Seen in the wild as `todos_note` on a degenerate envelope whose
@@ -409,8 +426,27 @@ fn push_lines(out: &mut String, text: &str) -> bool {
 /// list (`"content": "placeholder"`, `"id": "x"`). Recognised so salvage never
 /// promotes them into task rows.
 const PLACEHOLDER_TEXTS: &[&str] = &[
-    "placeholder", "place holder", "todo", "todos", "task", "tasks", "item", "items",
-    "x", "xx", "xxx", "-", "--", ".", "..", "...", "n/a", "na", "null", "none", "tbd",
+    "placeholder",
+    "place holder",
+    "todo",
+    "todos",
+    "task",
+    "tasks",
+    "item",
+    "items",
+    "x",
+    "xx",
+    "xxx",
+    "-",
+    "--",
+    ".",
+    "..",
+    "...",
+    "n/a",
+    "na",
+    "null",
+    "none",
+    "tbd",
 ];
 
 fn is_placeholder(text: &str) -> bool {
@@ -434,7 +470,9 @@ fn status_of(map: &serde_json::Map<String, serde_json::Value>) -> Option<char> {
             return Some(if b { 'x' } else { ' ' });
         }
     }
-    let raw = ["status", "state"].iter().find_map(|k| string_field(map, k))?;
+    let raw = ["status", "state"]
+        .iter()
+        .find_map(|k| string_field(map, k))?;
     status_char_from_str(&raw)
 }
 
@@ -481,14 +519,7 @@ pub fn convert_xml_items(text: &str) -> Option<String> {
     if !text.contains("<item") {
         return None;
     }
-    const TEXT_TAGS: [&str; 6] = [
-        "content",
-        "task",
-        "title",
-        "description",
-        "detail",
-        "text",
-    ];
+    const TEXT_TAGS: [&str; 6] = ["content", "task", "title", "description", "detail", "text"];
     const GROUP_TAGS: [&str; 3] = ["header", "group", "section"];
     const STATE_TAGS: [&str; 2] = ["status", "state"];
     const BOOL_TAGS: [&str; 2] = ["checked", "done"];
@@ -802,10 +833,7 @@ fn unescape_json_string(s: &str) -> String {
             'u' => {
                 if i + 4 <= c.len() {
                     let hex: String = c[i..i + 4].iter().collect();
-                    match u32::from_str_radix(&hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                    {
+                    match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
                         Some(ch) => {
                             out.push(ch);
                             i += 4;
@@ -909,9 +937,26 @@ pub fn stale_reminder(raw: &str) -> String {
     )
 }
 
+pub(crate) fn is_todo_notice(text: &str) -> bool {
+    let text = text.trim_start();
+    [
+        "[System Notice: Planning Reminder]",
+        "[Progress Reminder]",
+        "[TODO Resume Calibration]",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
 /// Reply to an empty `todos` argument: nothing is written, and the model is told
 /// why. `FORMAT_WARN` is appended by the caller.
-pub const NOT_SAVED_EMPTY: &str = "TODO not saved: the todos argument is empty (the existing checklist was left unchanged).";
+pub const NOT_SAVED_EMPTY: &str =
+    "TODO not saved: the todos argument is empty (the existing checklist was left unchanged).";
+
+/// Reply when every task row in the argument was a checkbox with no text (see
+/// [`drop_textless_items`]): nothing is written, and the model is told to put
+/// the task text after the marker. `FORMAT_WARN` is appended by the caller.
+pub const NOT_SAVED_TEXTLESS: &str = "TODO not saved: every checkbox row in the argument had no task text (for example `- [x]` with nothing after the marker); the existing checklist was left unchanged. Write the task text after the marker, as in `- [ ] task text`.";
 
 /// `todoread` answer when the session has no checklist yet.
 pub const EMPTY_LIST: &str =
@@ -952,7 +997,7 @@ pub const PARAM_TODOS_STRING_DESC: &str = "Raw Markdown checklist text. Optional
 // todowrite」放宽为「随做随记」（可同轮并行）。
 pub const PLANNING_GUIDE: &str = "## Task Planning Guide
 1. **Format**: prefer a JSON array for todos, each item {content, status: pending|in_progress|done}, optional header/group; or a Markdown string (one `- [ ]`/`- [/]`/`- [x]` + text per line, real newlines). Never literal backslash-n, XML/HTML tags, placeholders, or unmarked list items.
-2. **When to use**: build a checklist for complex/multi-stage/multi-deliverable tasks; not for simple Q&A or single-step operations. Keep it short, outcome-oriented and verifiable — not one entry per file or command. Rewrite it wholesale when the goal changes materially.
+2. **When to use**: for complex, multi-stage or multi-deliverable tasks, briefly scope, then use todowrite to create a valid checklist before wider exploration or implementation. Skip simple Q&A and single steps. Track verifiable outcomes, not files or commands. Rewrite on material goal changes.
 3. **Status discipline**: at most one in_progress; set [/] before starting, [x] as soon as the result lands, record as you go without batching; merge items finished together into one todowrite. Update the matching item immediately after delegation results return.
 4. **Resume calibration**: after an interrupt/compression, or when the user says \"continue\", call todoread first and cross-check prior execution evidence before acting; mark genuinely finished items [x] directly — never blindly redo them.
 5. **Finish criteria**: the [Progress]/[Continue]/[Done] footer returned by the tool is authoritative; keep working while unfinished items remain, and stop only on a genuine blocker or when a submitted plan awaits the user's decision. Do not restate the whole checklist in prose.
@@ -1019,7 +1064,9 @@ pub fn progress_footer(p: &TodoProgress, resume_hint: bool) -> String {
             ));
         }
     } else {
-        footer.push_str("\n[Done] Every item is [x] — you may wrap up and report the result to the user.");
+        footer.push_str(
+            "\n[Done] Every item is [x] — you may wrap up and report the result to the user.",
+        );
     }
 
     footer
@@ -1068,10 +1115,19 @@ mod tests {
     #[test]
     fn stale_reminder_carries_nudge_and_current_list() {
         let r = stale_reminder(CLEAN_TWO_ITEMS);
-        assert!(r.contains("[Progress Reminder]"), "must carry the nudge: {r}");
+        assert!(
+            r.contains("[Progress Reminder]"),
+            "must carry the nudge: {r}"
+        );
         assert!(r.contains("todowrite"), "must name the tool to update: {r}");
-        assert!(r.contains("- [ ] 代码取证"), "must list the current rows: {r}");
-        assert!(r.contains("- [x] 现场取证"), "must list the current rows: {r}");
+        assert!(
+            r.contains("- [ ] 代码取证"),
+            "must list the current rows: {r}"
+        );
+        assert!(
+            r.contains("- [x] 现场取证"),
+            "must list the current rows: {r}"
+        );
     }
 
     /// Same red line as the loop reminder: a staleness nudge must never order a
@@ -1081,7 +1137,10 @@ mod tests {
     fn stale_reminder_never_orders_a_final_answer() {
         let r = stale_reminder(CLEAN_TWO_ITEMS);
         for forbidden in ["wrap up", "summar", "Final Answer", "final answer"] {
-            assert!(!r.contains(forbidden), "must not order convergence ({forbidden}): {r}");
+            assert!(
+                !r.contains(forbidden),
+                "must not order convergence ({forbidden}): {r}"
+            );
         }
     }
 
@@ -1090,11 +1149,19 @@ mod tests {
         let long = "- [ ] 任务\n".repeat(2000);
         let r = stale_reminder(&long);
         // 契约 §3.2：截断收紧到 800 字符并加 …[truncated] 标记。
-        assert!(r.contains("…[truncated]"), "an over-long list must carry the truncation marker: len={}", r.chars().count());
+        assert!(
+            r.contains("…[truncated]"),
+            "an over-long list must carry the truncation marker: len={}",
+            r.chars().count()
+        );
         // The cap is what bounds the injection, not the nudge's own wording: the
         // 800-char list plus a fixed nudge must stay well under the 1500-char
         // budget the original (uncapped) reminder blew through.
-        assert!(r.chars().count() < 1300, "nudge + 800-char capped list must stay bounded: {}", r.chars().count());
+        assert!(
+            r.chars().count() < 1300,
+            "nudge + 800-char capped list must stay bounded: {}",
+            r.chars().count()
+        );
     }
 
     /// 契约 §3.2：恰好 800 字符不截断（边界闭区间），801 才截。
@@ -1102,7 +1169,10 @@ mod tests {
     fn stale_reminder_truncation_boundary() {
         let exact = "甲".repeat(800);
         let r = stale_reminder(&exact);
-        assert!(!r.contains("[truncated]"), "800 chars must not be truncated");
+        assert!(
+            !r.contains("[truncated]"),
+            "800 chars must not be truncated"
+        );
         let over = "甲".repeat(801);
         let r2 = stale_reminder(&over);
         assert!(r2.contains("…[truncated]"), "801 chars must be truncated");
@@ -1112,7 +1182,10 @@ mod tests {
     fn stale_reminder_trims_surrounding_whitespace() {
         let r = stale_reminder("\n\n- [ ] A\n\n");
         assert!(r.contains("- [ ] A"), "{r}");
-        assert!(!r.contains("\n\n\n"), "leading/trailing blank runs must be trimmed: {r}");
+        assert!(
+            !r.contains("\n\n\n"),
+            "leading/trailing blank runs must be trimmed: {r}"
+        );
     }
 
     // ── dirty input gets repaired ────────────────────────────────────────────
@@ -1181,7 +1254,10 @@ mod tests {
             (r#"[{"content":"A","status":"pending"}]"#, "- [ ] A"),
             (r#"[{"content":"A","status":"[x]"}]"#, "- [x] A"),
             (r#"[{"content":"A","state":"DONE"}]"#, "- [x] A"),
-            (r#"[{"content":"A","checked":true,"state":"done"}]"#, "- [x] A"),
+            (
+                r#"[{"content":"A","checked":true,"state":"done"}]"#,
+                "- [x] A",
+            ),
             (r#"[{"content":"A","done":false}]"#, "- [ ] A"),
             // task / title as the text key; grouping header becomes a section
             (r#"[{"task":"A"}]"#, "- [ ] A"),
@@ -1224,7 +1300,10 @@ mod tests {
     fn double_envelope_is_fully_unwrapped() {
         let dirty = "[{\"todos\": \"[{\\\"todos\\\": \\\"- [x] A\\\\n- [ ] B\\\"}]\"}]";
         let out = sanitize_todo_markdown(dirty);
-        assert_eq!("- [x] A\n- [ ] B", out, "double envelope not fully unwrapped: {out}");
+        assert_eq!(
+            "- [x] A\n- [ ] B", out,
+            "double envelope not fully unwrapped: {out}"
+        );
         assert_eq!(2, count_checkbox_lines(&out));
     }
 
@@ -1249,7 +1328,11 @@ mod tests {
         let dirty = "<item><content>定位根因：未知厂商档位表兜底只有 low/medium/high</content><status>done</status></item>\
                      <item><content>修复 selectable_codes 兜底为完整五档 ladder</content><status>done</status></item>\
                      <item><content>处理已落盘的 361 个 high 会话（需用户拍板）</content><status>in_progress</status></item>";
-        assert_eq!(0, count_checkbox_lines(dirty), "raw XML must parse to nothing");
+        assert_eq!(
+            0,
+            count_checkbox_lines(dirty),
+            "raw XML must parse to nothing"
+        );
         let out = sanitize_todo_markdown(dirty);
         assert_eq!(
             "- [x] 定位根因：未知厂商档位表兜底只有 low/medium/high\n\
@@ -1268,7 +1351,10 @@ mod tests {
     fn truncated_xml_argument_still_yields_the_task() {
         let dirty = "<item><content>评审移动端输入框/底栏/图标改动，定位缺陷";
         let out = sanitize_todo_markdown(dirty);
-        assert_eq!("- [ ] 评审移动端输入框/底栏/图标改动，定位缺陷", out, "{out}");
+        assert_eq!(
+            "- [ ] 评审移动端输入框/底栏/图标改动，定位缺陷", out,
+            "{out}"
+        );
         assert_eq!(1, count_checkbox_lines(&out));
 
         // Cut off *before* the opening tag closes. Borrowing the next tag's `>`
@@ -1289,14 +1375,32 @@ mod tests {
     fn xml_salvage_matches_the_json_vocabulary() {
         let cases = [
             ("<item><task>A</task></item>", "- [ ] A"),
-            ("<item><title>A</title><state>DONE</state></item>", "- [x] A"),
-            ("<item><content>A</content><checked>true</checked></item>", "- [x] A"),
-            ("<item><content>A</content><done>false</done></item>", "- [ ] A"),
-            ("<item><content>A</content><status>in_progress</status></item>", "- [/] A"),
+            (
+                "<item><title>A</title><state>DONE</state></item>",
+                "- [x] A",
+            ),
+            (
+                "<item><content>A</content><checked>true</checked></item>",
+                "- [x] A",
+            ),
+            (
+                "<item><content>A</content><done>false</done></item>",
+                "- [ ] A",
+            ),
+            (
+                "<item><content>A</content><status>in_progress</status></item>",
+                "- [/] A",
+            ),
             // Unknown state must never be read as done.
-            ("<item><content>A</content><status>weird</status></item>", "- [ ] A"),
+            (
+                "<item><content>A</content><status>weird</status></item>",
+                "- [ ] A",
+            ),
             // Entities are decoded once; an escaped entity stays literal.
-            ("<item><content>A &amp; B &lt;tag&gt;</content></item>", "- [ ] A & B <tag>"),
+            (
+                "<item><content>A &amp; B &lt;tag&gt;</content></item>",
+                "- [ ] A & B <tag>",
+            ),
             (
                 "<item><content>A</content><header>组</header></item>",
                 "## 组\n- [ ] A",
@@ -1323,7 +1427,10 @@ mod tests {
     #[test]
     fn xml_salvage_refuses_to_invent_tasks() {
         assert_eq!(None, convert_xml_items("今天讨论了 <item> 标签的用法"));
-        assert_eq!(None, convert_xml_items("<item><status>done</status></item>"));
+        assert_eq!(
+            None,
+            convert_xml_items("<item><status>done</status></item>")
+        );
         assert_eq!(
             None,
             convert_xml_items("<item><content>placeholder</content></item>")
@@ -1342,7 +1449,8 @@ mod tests {
     /// row instead.
     #[test]
     fn a_missing_closing_tag_does_not_swallow_later_rows() {
-        let dirty = "<item><content>A</content><item><content>B</content><status>done</status></item>";
+        let dirty =
+            "<item><content>A</content><item><content>B</content><status>done</status></item>";
         let out = sanitize_todo_markdown(dirty);
         assert_eq!("- [ ] A\n- [x] B", out, "{out}");
         assert_eq!(2, count_checkbox_lines(&out), "later rows must survive");
@@ -1359,7 +1467,10 @@ mod tests {
         // and must not be split there — the split is only taken when the block
         // already carries a complete text tag.
         let mentions = "<item><content>修复 <item> 标签解析</content><status>done</status></item>";
-        assert_eq!("- [x] 修复 <item> 标签解析", sanitize_todo_markdown(mentions));
+        assert_eq!(
+            "- [x] 修复 <item> 标签解析",
+            sanitize_todo_markdown(mentions)
+        );
     }
 
     /// A stream cut inside a closing tag used to leak the fragment into the task
@@ -1419,7 +1530,11 @@ mod tests {
         assert!(FORMAT_WARN.contains("<item>"), "{FORMAT_WARN}");
         // The warning itself must still never read as a task row.
         for line in FORMAT_WARN.split('\n') {
-            assert_eq!(0, count_checkbox_lines(line), "warning read as a task: {line}");
+            assert_eq!(
+                0,
+                count_checkbox_lines(line),
+                "warning read as a task: {line}"
+            );
         }
     }
 
@@ -1534,6 +1649,20 @@ mod tests {
         assert_eq!(1, count_checkbox_lines("- [x]A"));
     }
 
+    /// A checkbox with no text is counted by the strict rule yet invisible to the
+    /// panel, so the write path drops it instead of letting it reach disk. Rows
+    /// whose text simply lacks the leading space stay: the strict rule owns them.
+    #[test]
+    fn textless_rows_are_dropped_and_everything_else_is_kept_verbatim() {
+        assert_eq!(drop_textless_items("- [x]"), (String::new(), 1));
+        assert_eq!(
+            drop_textless_items("- [ ] real\n- [x]\n- [ ]  \n## Group\n- [/] next\n"),
+            ("- [ ] real\n## Group\n- [/] next\n".to_string(), 2)
+        );
+        assert_eq!(drop_textless_items("- [x]A"), ("- [x]A".to_string(), 0));
+        assert_eq!(drop_textless_items(""), (String::new(), 0));
+    }
+
     // ── footer branches: the run-length bug lives here ───────────────────────
 
     #[test]
@@ -1572,7 +1701,10 @@ mod tests {
     #[test]
     fn footer_omits_resume_hint_on_normal_runs() {
         let f = progress_footer(&measure("- [/] A\n- [ ] B"), false);
-        assert!(!f.contains("[Hint]"), "normal run must not nag about leftovers: {f}");
+        assert!(
+            !f.contains("[Hint]"),
+            "normal run must not nag about leftovers: {f}"
+        );
         // 其余 footer 行不受影响。
         assert!(f.contains("[Progress]"), "{f}");
         assert!(f.contains("[Continue]"), "{f}");
@@ -1581,14 +1713,20 @@ mod tests {
 
     /// 契约 §3.3 源码级守护：恢复标记必须真的从 run_react_session 的
     /// abnormal-exit 校准分支传到 ToolContext（纯函数测试全绿但调用点漏接
-    /// 是本仓库踩过的坑）。
+    /// 是本仓库踩过的坑）。校准只发给「没有新目标的续跑」（`/continue`、磁盘
+    /// 挂起恢复）：同会话里的一条新用户消息是新任务，不能继承旧清单的校准，
+    /// 两种情况都要消费掉一次性标记。
     #[test]
     fn resume_hint_is_wired_from_the_calibration_branch() {
         let server_src = include_str!("server/mod.rs");
         let norm: String = server_src.split_whitespace().collect();
         assert!(
-            norm.contains("letresume_calibration=session_ctx.interrupted.unwrap_or(false)"),
-            "run_react_session must capture the interrupted flag as resume_calibration"
+            norm.contains("letwas_interrupted=session_ctx.interrupted.unwrap_or(false)"),
+            "run_react_session must still read the one-shot interrupted flag"
+        );
+        assert!(
+            norm.contains("letresume_calibration=was_interrupted&&input.trim().is_empty()"),
+            "calibration must require the interrupted flag and no fresh user goal"
         );
         let react_src = include_str!("react/mod.rs");
         let norm2: String = react_src.split_whitespace().collect();
@@ -1608,7 +1746,11 @@ mod tests {
     #[test]
     fn format_warning_is_never_mistaken_for_a_task_line() {
         for line in FORMAT_WARN.split('\n') {
-            assert_eq!(0, count_checkbox_lines(line), "warning read as a task: {line}");
+            assert_eq!(
+                0,
+                count_checkbox_lines(line),
+                "warning read as a task: {line}"
+            );
         }
     }
 
@@ -1723,9 +1865,18 @@ mod tests {
         let len = PLANNING_GUIDE.chars().count();
         assert!(len < 1400, "planning guide too long: {len} chars");
         // 五条规则齐全（重写不能丢规则）。
-        assert!(PLANNING_GUIDE.contains("record as you go"), "lost the record-as-you-go rule");
-        assert!(PLANNING_GUIDE.contains("Resume calibration"), "lost the resume-calibration rule");
-        assert!(PLANNING_GUIDE.contains("Finish criteria"), "lost the finish-criteria rule");
+        assert!(
+            PLANNING_GUIDE.contains("record as you go"),
+            "lost the record-as-you-go rule"
+        );
+        assert!(
+            PLANNING_GUIDE.contains("Resume calibration"),
+            "lost the resume-calibration rule"
+        );
+        assert!(
+            PLANNING_GUIDE.contains("Finish criteria"),
+            "lost the finish-criteria rule"
+        );
     }
 
     #[test]
@@ -1734,7 +1885,10 @@ mod tests {
         assert_eq!("\\", unescape_json_string("\\"), "trailing backslash kept");
         assert_eq!("\\uZZZZ", unescape_json_string("\\uZZZZ"));
         assert_eq!("\\u4e2", unescape_json_string("\\u4e2"), "short \\u kept");
-        assert_eq!("a\nb\t\"c\\d/e", unescape_json_string("a\\nb\\t\\\"c\\\\d\\/e"));
+        assert_eq!(
+            "a\nb\t\"c\\d/e",
+            unescape_json_string("a\\nb\\t\\\"c\\\\d\\/e")
+        );
     }
 
     // ── dead-loop adversarial corpus ────────────────────────────────────────
@@ -1871,7 +2025,11 @@ mod tests {
         // degrades to the original bytes. That is a graceful stop, not a hang —
         // and `heal_content` must agree (healed == trimmed → None) so no reader
         // rewrites the file on every poll.
-        assert_eq!(None, heal_content(&deep), "over-limit input must not oscillate");
+        assert_eq!(
+            None,
+            heal_content(&deep),
+            "over-limit input must not oscillate"
+        );
     }
 
     /// An unclosed quote after `"todos":` must not spin the byte scanner: the

@@ -2,94 +2,94 @@
 	<app-sheet :visible="visible" :title="sheetTitle" :inline-close="true" :hide-grabber="true"
 		:tall="true" v-model:keyboard-height="keyboardHeight" @close="emit('close')">
 		<!-- 任务名称 -->
-		<input class="loop-sheet__input" v-model="name" type="text" :placeholder="t('scheduled.namePlaceholder')"
+		<input class="scheduled-sheet__input" v-model="name" type="text" :placeholder="t('scheduled.namePlaceholder')"
 			:placeholder-style="placeholderStyle" :adjust-position="false" @focus="onFocus" @blur="onBlur"
 			@keyboardheightchange="onKeyboard" />
 
 		<!-- 提示词 + 模型 -->
-		<text class="loop-sheet__label">{{ t('scheduled.promptLabel') }}</text>
-		<view class="loop-sheet__prompt">
-			<textarea class="loop-sheet__textarea" v-model="prompt" :placeholder="t('scheduled.promptPlaceholder')"
+		<text class="scheduled-sheet__label">{{ t('scheduled.promptLabel') }}</text>
+		<view class="scheduled-sheet__prompt">
+			<textarea class="scheduled-sheet__textarea" v-model="prompt" :placeholder="t('scheduled.promptPlaceholder')"
 				:placeholder-style="placeholderStyle" :adjust-position="false" @focus="onFocus" @blur="onBlur"
 				@keyboardheightchange="onKeyboard"></textarea>
 			<!-- 模型 / 技能·连接器：与首页输入框同一套选择器（app-model-sheet / app-plus-sheet，
 				 由页面承载并 z-index 压在弹层之上）。2026-12-15 用户报障：定时任务创建面板
 				 之前只能选模型，且模型清单走的是自带的 action-sheet —— 技能、连接器根本选不了。 -->
-			<view class="loop-sheet__picks">
-				<view class="loop-sheet__model" @click="emit('open-model')">
+			<view class="scheduled-sheet__picks">
+				<view class="scheduled-sheet__model" @click="emit('open-model')">
 					<rice-icon name="app" size="14px" color="var(--color-text-secondary)"></rice-icon>
-					<text class="loop-sheet__model-text">{{ modelLabel }}</text>
+					<text class="scheduled-sheet__model-text">{{ modelLabel }}</text>
 					<rice-icon name="down" size="12px" color="var(--color-text-tertiary)"></rice-icon>
 				</view>
-				<view class="loop-sheet__model loop-sheet__model--gap" @click="emit('open-plus')">
-					<text class="iconfont loop-sheet__model-font">&#xe7ab;</text>
-					<text class="loop-sheet__model-text">{{ picksLabel }}</text>
+				<view class="scheduled-sheet__model scheduled-sheet__model--gap" @click="emit('open-plus')">
+					<text class="iconfont scheduled-sheet__model-font">&#xe7ab;</text>
+					<text class="scheduled-sheet__model-text">{{ picksLabel }}</text>
 					<rice-icon name="down" size="12px" color="var(--color-text-tertiary)"></rice-icon>
 				</view>
 			</view>
 		</view>
 
 		<!-- 执行频率 -->
-		<text class="loop-sheet__label">{{ t('scheduled.frequency') }}</text>
-		<view class="loop-sheet__seg">
-			<view v-for="m in MODES" :key="m.value" class="loop-sheet__seg-item"
-				:class="mode == m.value ? 'loop-sheet__seg-item--on' : ''" @click="onMode(m.value)">
-				<text class="loop-sheet__seg-text" :class="mode == m.value ? 'loop-sheet__seg-text--on' : ''">{{ t(m.label) }}</text>
+		<text class="scheduled-sheet__label">{{ t('scheduled.frequency') }}</text>
+		<view class="scheduled-sheet__seg">
+			<view v-for="m in MODES" :key="m.value" class="scheduled-sheet__seg-item"
+				:class="mode == m.value ? 'scheduled-sheet__seg-item--on' : ''" @click="onMode(m.value)">
+				<text class="scheduled-sheet__seg-text" :class="mode == m.value ? 'scheduled-sheet__seg-text--on' : ''">{{ t(m.label) }}</text>
 			</view>
 		</view>
 
-		<view class="loop-sheet__group">
+		<view class="scheduled-sheet__group">
 			<!-- 单次：先选日期 -->
-			<view v-if="mode == 'once'" class="loop-sheet__row" @click="openPicker('date')">
-				<text class="loop-sheet__row-text" :class="onceDate.length > 0 ? '' : 'loop-sheet__row-text--ph'">{{ onceDate.length > 0 ? onceDate : t('scheduled.dateLabel') }}</text>
+			<view v-if="mode == 'once'" class="scheduled-sheet__row" @click="openPicker('date')">
+				<text class="scheduled-sheet__row-text" :class="onceDate.length > 0 ? '' : 'scheduled-sheet__row-text--ph'">{{ onceDate.length > 0 ? onceDate : t('scheduled.dateLabel') }}</text>
 				<rice-icon name="calendar" size="16px" color="var(--color-text-tertiary)"></rice-icon>
 			</view>
 			<!-- 周期 / 单次：选时刻 -->
-			<view v-if="mode != 'interval'" class="loop-sheet__row" @click="openPicker('time')">
-				<text class="loop-sheet__row-text" :class="time.length > 0 ? '' : 'loop-sheet__row-text--ph'">{{ time.length > 0 ? time : t('scheduled.timeLabel') }}</text>
+			<view v-if="mode != 'interval'" class="scheduled-sheet__row" @click="openPicker('time')">
+				<text class="scheduled-sheet__row-text" :class="time.length > 0 ? '' : 'scheduled-sheet__row-text--ph'">{{ time.length > 0 ? time : t('scheduled.timeLabel') }}</text>
 				<rice-icon name="remind" size="16px" color="var(--color-text-tertiary)"></rice-icon>
 			</view>
 			<!-- 间隔：分钟数 -->
-			<view v-if="mode == 'interval'" class="loop-sheet__row">
-				<input class="loop-sheet__row-input" v-model="intervalText" type="number" inputmode="numeric"
+			<view v-if="mode == 'interval'" class="scheduled-sheet__row">
+				<input class="scheduled-sheet__row-input" v-model="intervalText" type="number" inputmode="numeric"
 					:placeholder="t('scheduled.intervalLabel')" :placeholder-style="placeholderStyle"
 					:adjust-position="false" @focus="onFocus" @blur="onBlur" @keyboardheightchange="onKeyboard" />
 			</view>
 			<!-- 周期 / 间隔：星期范围 -->
-			<view v-if="mode != 'once'" class="loop-sheet__row" @click="cycleSheetVisible = true">
-				<text class="loop-sheet__row-text">{{ t(cycleLabelKey) }}</text>
+			<view v-if="mode != 'once'" class="scheduled-sheet__row" @click="cycleSheetVisible = true">
+				<text class="scheduled-sheet__row-text">{{ t(cycleLabelKey) }}</text>
 				<rice-icon name="down" size="14px" color="var(--color-text-tertiary)"></rice-icon>
 			</view>
 		</view>
 
 		<!-- 有效期 -->
-		<view class="loop-sheet__label-row">
-			<text class="loop-sheet__label">{{ t('scheduled.validity') }}</text>
-			<text class="loop-sheet__label-hint">{{ t('scheduled.validityHint') }}</text>
+		<view class="scheduled-sheet__label-row">
+			<text class="scheduled-sheet__label">{{ t('scheduled.validity') }}</text>
+			<text class="scheduled-sheet__label-hint">{{ t('scheduled.validityHint') }}</text>
 		</view>
-		<view class="loop-sheet__range">
-			<view class="loop-sheet__date" @click="openPicker('start')">
-				<text class="loop-sheet__date-text" :class="startDate.length > 0 ? '' : 'loop-sheet__date-text--ph'">{{ startDate.length > 0 ? startDate : t('scheduled.startDate') }}</text>
+		<view class="scheduled-sheet__range">
+			<view class="scheduled-sheet__date" @click="openPicker('start')">
+				<text class="scheduled-sheet__date-text" :class="startDate.length > 0 ? '' : 'scheduled-sheet__date-text--ph'">{{ startDate.length > 0 ? startDate : t('scheduled.startDate') }}</text>
 				<rice-icon name="calendar" size="15px" color="var(--color-text-tertiary)"></rice-icon>
 			</view>
-			<text class="loop-sheet__range-sep">-</text>
-			<view class="loop-sheet__date" @click="openPicker('end')">
-				<text class="loop-sheet__date-text" :class="endDate.length > 0 ? '' : 'loop-sheet__date-text--ph'">{{ endDate.length > 0 ? endDate : t('scheduled.endDate') }}</text>
+			<text class="scheduled-sheet__range-sep">-</text>
+			<view class="scheduled-sheet__date" @click="openPicker('end')">
+				<text class="scheduled-sheet__date-text" :class="endDate.length > 0 ? '' : 'scheduled-sheet__date-text--ph'">{{ endDate.length > 0 ? endDate : t('scheduled.endDate') }}</text>
 				<rice-icon name="calendar" size="15px" color="var(--color-text-tertiary)"></rice-icon>
 			</view>
 		</view>
 
 		<!-- 校验 / 服务端错误（项目纪律：无 toast，一律行内） -->
-		<text v-if="errorText.length > 0" class="loop-sheet__error">{{ errorText }}</text>
+		<text v-if="errorText.length > 0" class="scheduled-sheet__error">{{ errorText }}</text>
 
 		<template #footer>
-			<view class="loop-sheet__footer">
-				<view class="loop-sheet__btn loop-sheet__btn--ghost" @click="emit('close')">
-					<text class="loop-sheet__btn-text">{{ t('conv.cancel') }}</text>
+			<view class="scheduled-sheet__footer">
+				<view class="scheduled-sheet__btn scheduled-sheet__btn--ghost" @click="emit('close')">
+					<text class="scheduled-sheet__btn-text">{{ t('conv.cancel') }}</text>
 				</view>
-				<view class="loop-sheet__btn loop-sheet__btn--solid" :class="submitting ? 'loop-sheet__btn--busy' : ''"
+				<view class="scheduled-sheet__btn scheduled-sheet__btn--solid" :class="submitting ? 'scheduled-sheet__btn--busy' : ''"
 					@click="onSubmit">
-					<text class="loop-sheet__btn-text loop-sheet__btn-text--solid">{{ submitLabel }}</text>
+					<text class="scheduled-sheet__btn-text scheduled-sheet__btn-text--solid">{{ submitLabel }}</text>
 				</view>
 			</view>
 		</template>
@@ -119,12 +119,12 @@
 	import {
 		buildCycleCron, buildIntervalCron, buildOnceCron, localDateTimeToRfc3339,
 		todayLocal, nowLocalHm, parseCron
-	} from '@/utils/loop-schedule.ts'
-	import type { CycleKind, LoopMode, CronShape } from '@/utils/loop-schedule.ts'
-	import type { NewLoopTask } from '@/utils/gwork-discover.ts'
+	} from '@/utils/scheduled-schedule.ts'
+	import type { CycleKind, ScheduledMode, CronShape } from '@/utils/scheduled-schedule.ts'
+	import type { NewScheduledTask } from '@/utils/gwork-discover.ts'
 
 	defineOptions({
-		name: 'app-loop-task-sheet',
+		name: 'app-scheduled-task-sheet',
 		styleIsolation: 'app-and-page'
 	})
 
@@ -163,12 +163,12 @@
 
 	const emit = defineEmits<{
 		(e: 'close'): void
-		(e: 'submit', task: NewLoopTask): void
+		(e: 'submit', task: NewScheduledTask): void
 		(e: 'open-model'): void
 		(e: 'open-plus'): void
 	}>()
 
-	type ModeItem = { value: LoopMode; label: string }
+	type ModeItem = { value: ScheduledMode; label: string }
 	const MODES: ModeItem[] = [
 		{ value: 'cycle', label: 'scheduled.modeCycle' },
 		{ value: 'interval', label: 'scheduled.modeInterval' },
@@ -197,7 +197,7 @@
 
 	const name: Ref<string> = ref<string>('')
 	const prompt: Ref<string> = ref<string>('')
-	const mode: Ref<LoopMode> = ref<LoopMode>('cycle')
+	const mode: Ref<ScheduledMode> = ref<ScheduledMode>('cycle')
 	const cycle: Ref<CycleKind> = ref<CycleKind>('daily')
 	const time: Ref<string> = ref<string>('')
 	const onceDate: Ref<string> = ref<string>('')
@@ -287,7 +287,7 @@
 		cycle.value = action.value as CycleKind
 	}
 
-	function onMode(next: LoopMode): void {
+	function onMode(next: ScheduledMode): void {
 		mode.value = next
 		localError.value = ''
 	}
@@ -386,7 +386,7 @@
 		let intervalMinutes: number = props.editing && props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes : 60
 		/** true = 本次提交的是「原样回写」的原排期（rawCron 可能是空串 = 纯间隔任务） */
 		let cronHeld: boolean = false
-		/** 轮次上限；0 = 不限。单次模式必须为 1（见 NewLoopTask.maxIterations） */
+		/** 轮次上限；0 = 不限。单次模式必须为 1（见 NewScheduledTask.maxIterations） */
 		let maxIterations: number = 0
 		// 编辑态且用户没动过排期控件：原排期表单控件表达不了（桌面端自定义 cron /
 		// 没有 cron 的纯间隔任务）时原样回写它自己的排期
@@ -401,6 +401,10 @@
 			const n: number = parseInt(intervalText.value)
 			if (isNaN(n) || n <= 0) return fail(t('scheduled.intervalRequired'))
 			cron = buildIntervalCron(n, cycle.value)
+			// 【2026-12-23】cron 表达不了「滚动每 N 分钟」（45 / 90 / 7 分钟…）：
+			// 分钟位步进在这种值上会退化成「每小时」或 45/15 交替。这里必须给出可读报错 ——
+			// 既不能落到下面那句「请填写时间」误导用户，也绝不能退化成没 cron 的间隔任务悄悄建掉。
+			if (cron.length === 0) return fail(t('scheduled.intervalNotExact'))
 			intervalMinutes = n
 		} else {
 			if (onceDate.value.length === 0) return fail(t('scheduled.dateRequired'))
@@ -550,7 +554,7 @@
 </script>
 
 <style lang="scss">
-	.loop-sheet {
+	.scheduled-sheet {
 		&__input {
 			height: 46px;
 			padding: 0 14px;

@@ -227,8 +227,9 @@ struct IconCacheEntry {
     result: Option<Arc<market::IconFetch>>,
 }
 
-static ICON_CACHE: once_cell::sync::Lazy<tokio::sync::Mutex<std::collections::HashMap<String, IconCacheEntry>>> =
-    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+static ICON_CACHE: once_cell::sync::Lazy<
+    tokio::sync::Mutex<std::collections::HashMap<String, IconCacheEntry>>,
+> = once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 static ICON_INFLIGHT: once_cell::sync::Lazy<
     tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
 > = once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -248,7 +249,11 @@ async fn icon_cached(url: &str) -> Option<Arc<market::IconFetch>> {
     {
         let mut cache = ICON_CACHE.lock().await;
         if let Some(entry) = cache.get(url) {
-            let ttl = if entry.result.is_some() { ICON_CACHE_TTL } else { ICON_NEG_TTL };
+            let ttl = if entry.result.is_some() {
+                ICON_CACHE_TTL
+            } else {
+                ICON_NEG_TTL
+            };
             if entry.at.elapsed() < ttl {
                 return entry.result.clone();
             }
@@ -284,7 +289,13 @@ async fn icon_cached(url: &str) -> Option<Arc<market::IconFetch>> {
     {
         let mut cache = ICON_CACHE.lock().await;
         evict_icon_cache(&mut cache);
-        cache.insert(url.to_string(), IconCacheEntry { at: std::time::Instant::now(), result: result.clone() });
+        cache.insert(
+            url.to_string(),
+            IconCacheEntry {
+                at: std::time::Instant::now(),
+                result: result.clone(),
+            },
+        );
     }
     ICON_INFLIGHT.lock().await.remove(url);
     notify.notify_waiters();
@@ -295,12 +306,20 @@ async fn icon_cached(url: &str) -> Option<Arc<market::IconFetch>> {
 /// O(n) 扫描代价可忽略，不引入 LRU 依赖。
 fn evict_icon_cache(cache: &mut std::collections::HashMap<String, IconCacheEntry>) {
     cache.retain(|_, e| {
-        let ttl = if e.result.is_some() { ICON_CACHE_TTL } else { ICON_NEG_TTL };
+        let ttl = if e.result.is_some() {
+            ICON_CACHE_TTL
+        } else {
+            ICON_NEG_TTL
+        };
         e.at.elapsed() < ttl
     });
     loop {
         let (ok, neg) = cache.values().fold((0usize, 0usize), |(o, n), e| {
-            if e.result.is_some() { (o + 1, n) } else { (o, n + 1) }
+            if e.result.is_some() {
+                (o + 1, n)
+            } else {
+                (o, n + 1)
+            }
         });
         if ok <= ICON_CACHE_MAX && neg <= ICON_NEG_MAX {
             return;
@@ -308,11 +327,19 @@ fn evict_icon_cache(cache: &mut std::collections::HashMap<String, IconCacheEntry
         // 驱逐超配额类别里最旧的一条。
         let victim = cache
             .iter()
-            .filter(|(_, e)| if ok > ICON_CACHE_MAX { e.result.is_some() } else { e.result.is_none() })
+            .filter(|(_, e)| {
+                if ok > ICON_CACHE_MAX {
+                    e.result.is_some()
+                } else {
+                    e.result.is_none()
+                }
+            })
             .min_by_key(|(_, e)| e.at)
             .map(|(k, _)| k.clone());
         match victim {
-            Some(k) => { cache.remove(&k); }
+            Some(k) => {
+                cache.remove(&k);
+            }
             None => return,
         }
     }
@@ -386,7 +413,10 @@ mod tests {
         assert_eq!(data.len(), infos.len());
         for (item, info) in data.iter().zip(infos.iter()) {
             assert_eq!(item["name"].as_str(), Some(info.name.as_str()));
-            assert_eq!(item["description"].as_str(), Some(info.description.as_str()));
+            assert_eq!(
+                item["description"].as_str(),
+                Some(info.description.as_str())
+            );
         }
     }
 
@@ -398,24 +428,40 @@ mod tests {
     #[test]
     fn router_wires_markets_to_the_marketplace_module() {
         let src = include_str!("mod.rs");
-        let code: String = src
+        let lines: Vec<&str> = src
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let line = code
-            .lines()
-            .find(|l| l.contains("\"/web/settings/skills/markets\""))
+            .collect();
+        let idx = lines
+            .iter()
+            .position(|l| l.contains("\"/web/settings/skills/markets\""))
             .expect("the markets route must exist");
+        // A route is the path plus its handler, and rustfmt may wrap that call
+        // over several lines — so compare the whole `.route(...)` call, not the
+        // path's own line.
+        let start = (0..=idx)
+            .rev()
+            .find(|&i| lines[i].contains(".route("))
+            .unwrap_or(idx);
+        let mut call = String::new();
+        let mut depth = 0i32;
+        for line in &lines[start..] {
+            call.push_str(line);
+            call.push('\n');
+            depth += line.matches('(').count() as i32 - line.matches(')').count() as i32;
+            if depth <= 0 {
+                break;
+            }
+        }
         assert!(
-            line.contains("skills_market_api::skills_markets"),
+            call.contains("skills_market_api::skills_markets"),
             "markets must be served by the marketplace module, got: {}",
-            line.trim()
+            call.trim()
         );
         assert!(
-            !line.contains("settings_api::skills_markets"),
+            !call.contains("settings_api::skills_markets"),
             "markets must not be served by a settings_api stub, got: {}",
-            line.trim()
+            call.trim()
         );
         // The stub itself must stay deleted, or it can be wired back by accident.
         let settings_src = include_str!("settings_api.rs");
@@ -442,7 +488,10 @@ mod tests {
         });
         ICON_CACHE.lock().await.insert(
             url.to_string(),
-            IconCacheEntry { at: std::time::Instant::now(), result: Some(entry.clone()) },
+            IconCacheEntry {
+                at: std::time::Instant::now(),
+                result: Some(entry.clone()),
+            },
         );
         let got = icon_cached(url).await.expect("新鲜缓存必须命中");
         assert_eq!(got.bytes, b"cached-png");
@@ -474,12 +523,21 @@ mod tests {
                 format!("ok-{}", i),
                 IconCacheEntry {
                     at: now - std::time::Duration::from_secs(i as u64),
-                    result: Some(Arc::new(market::IconFetch { bytes: vec![1], content_type: None })),
+                    result: Some(Arc::new(market::IconFetch {
+                        bytes: vec![1],
+                        content_type: None,
+                    })),
                 },
             );
         }
         for i in 0..(ICON_NEG_MAX + 10) {
-            cache.insert(format!("neg-{}", i), IconCacheEntry { at: now, result: None });
+            cache.insert(
+                format!("neg-{}", i),
+                IconCacheEntry {
+                    at: now,
+                    result: None,
+                },
+            );
         }
         evict_icon_cache(&mut cache);
         let ok = cache.values().filter(|e| e.result.is_some()).count();

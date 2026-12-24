@@ -271,7 +271,11 @@ var _sidebarLoadFailed = false;
 function toSessionEntries(list, scope) {
     var arr = [];
     for (var i = 0; i < (list || []).length; i++) {
-        arr.push({ label: list[i].label, sessionId: list[i].sessionId, projectRoot: list[i].projectRoot || '', time: list[i].time || 0, loop: !!list[i].loop, _scope: scope || 'local' });
+        /* 【2026-12 改名契约】内核 session_item 出的线上字段是 `scheduled`（原 `loop`）。
+           本地条目字段仍叫 `loop`（侧栏时钟图标读它，见 buildSidebar / app-code.js），
+           这里必须从 `scheduled` 取，否则刷新后定时任务会话的时钟小图标整个消失。
+           `loop` 保留为旧内核回落。 */
+        arr.push({ label: list[i].label, sessionId: list[i].sessionId, projectRoot: list[i].projectRoot || '', time: list[i].time || 0, loop: !!(list[i].scheduled || list[i].loop), scheduledRuntime: !!list[i].scheduledRuntime, _scope: scope || 'local' });
     }
     return arr;
 }
@@ -555,12 +559,18 @@ function ensureChatInHistory(sessionId, firstMsg, makeCurrent, opts) {
     var label = (firstMsg || GourdI18n.t('history.new_chat')).toString();
     label = label.length > 30 ? label.substring(0, 30) + '...' : label;
     var shouldMakeCurrent = (makeCurrent !== false) && (sessionId === SESSION_ID || sessionId === activeSessionId || currentChatIndex === -1);
-    // opts: {root, silent} —— 自动化任务（Loop 定时任务）执行记录登记专用：
+    // opts: {root, silent} —— 自动化任务（Scheduled 定时任务）执行记录登记专用：
     // root 显式指定所属工作空间（不挂到用户当前所选下）；silent 不做视图联动（不切 tab、不抢焦点）
     var optRoot = (opts && typeof opts.root === 'string') ? opts.root : null;
     var silent = !!(opts && opts.silent);
-    // loop：定时任务执行记录标记，侧栏条目名前渲染时钟小图标
+    // loop：定时任务执行记录标记，侧栏条目名前渲染时钟小图标。
+    // 【命名】不要改成 optScheduled —— 它与下面的 optScheduledRuntime 不是一回事：
+    // `loop` 还覆盖「被任务绑定的普通对话」，比「定时任务自己的执行会话」宽。
     var optLoop = !!(opts && opts.loop);
+    // 【2026-12-24 用户报障 · P0】scheduledRuntime：这是定时任务**自己的执行会话**（本轮指令帧来自
+    // 内核 scheduled_runner），与 `loop` 分开 —— `loop` 也覆盖「被任务绑定的普通对话」。
+    // 决定主区只加载最近一次的是它，见 isScheduledSessionEntry 的 WHY。
+    var optScheduledRuntime = !!(opts && opts.scheduledRuntime);
 
     if (window.appMode !== 'code' && _sidebarData) {
         // chat 聚合视图：直接登记进 _sidebarData（不再 unshift chatHistory）；渲染会重建平铺
@@ -575,12 +585,14 @@ function ensureChatInHistory(sessionId, firstMsg, makeCurrent, opts) {
                已存在的条目只刷新活跃时间。 */
             exist.time = Date.now();
             if (optLoop) exist.loop = true;
+            if (optScheduledRuntime) exist.scheduledRuntime = true;
         } else {
             // 新会话所属根 = 当前所选工作空间；匹配已登记项目则归入该项目，否则归全局
             // 自动化任务经 opts.root 传入任务自身工作空间，保证执行记录落在对应项目/对话区
             var pr = (optRoot != null) ? optRoot : (window.currentChatWorkspace || '');
             var entry = { label: label, sessionId: sessionId, projectRoot: pr, time: Date.now() };
             if (optLoop) entry.loop = true;
+            if (optScheduledRuntime) entry.scheduledRuntime = true;
             var owner = findSidebarProject(pr);
             if (owner) {
                 owner.sessions.unshift(entry);
@@ -618,6 +630,7 @@ function ensureChatInHistory(sessionId, firstMsg, makeCurrent, opts) {
             : ((window.appMode === 'code') ? (window.currentProjectRoot || '') : (window.currentChatWorkspace || ''));
     var entry2 = { label: label, sessionId: sessionId, projectRoot: pr2 };
     if (optLoop) entry2.loop = true;
+    if (optScheduledRuntime) entry2.scheduledRuntime = true;
     chatHistory.unshift(entry2);
     if (chatHistory.length > 50) chatHistory.pop();
     if (shouldMakeCurrent) {
@@ -788,7 +801,7 @@ function sidebarItemHtml(i, overflow) {
         + dragRowAttrs('session', sKey, sId) + '>';
     // 定时任务执行会话：条目名前时钟小图标（与旧任务行同款 feather clock）
     if (chatHistory[i].loop) {
-        html += '<span class="sidebar-item-loop" title="' + escAttr(GourdI18n.t('app.sidebar.loop_mark')) + '"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>';
+        html += '<span class="sidebar-item-scheduled" title="' + escAttr(GourdI18n.t('app.sidebar.loop_mark')) + '"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>';
     }
     html += '<span class="sidebar-item-label">' + escapeHtml(chatHistory[i].label) + '</span>';
     // 任务进度 badge
@@ -1921,6 +1934,9 @@ function deleteSession(idx) {
             try { window.messageQueue.clear(entry.sessionId); } catch (e) {}
         }
         if (typeof _queueProcessing !== 'undefined') _queueProcessing[entry.sessionId] = false;
+        // 即使会话容器已被淘汰，队列/附件面板仍可能留下缓存或在途请求；
+        // 失效必须独立于 sessionMap 命中，避免同 ID 重建后复用旧 dataUrl。
+        if (typeof discardAttachmentMetaSession === 'function') discardAttachmentMetaSession(entry.sessionId);
         if (sess) {
             // 让在途 replay 回调/重试闭包立即失效，避免删除后继续请求并持有会话对象。
             sess._recoverGeneration = (sess._recoverGeneration || 0) + 1;
@@ -1934,7 +1950,10 @@ function deleteSession(idx) {
             sess._resumePromise = null;
             if (sess.eventSource) sess.eventSource.close();
             if (sess.silenceTimer) clearTimeout(sess.silenceTimer);
-            if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(sess);
+            if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(sess);
+            else if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(sess);
+            if (typeof disposePreviewIframes === 'function') disposePreviewIframes(sess.container);
+            if (window.GourdBgTasks && typeof window.GourdBgTasks.removeSession === 'function') window.GourdBgTasks.removeSession(entry.sessionId);
             // 释放未发送草稿及其附件大对象（删会话后草稿永无去处）
             if (typeof releaseSessionDraft === 'function') releaseSessionDraft(sess);
             // 容器即将被移除：先中止回放，否则分片 rAF 会继续渲染一个已被删除的会话
@@ -2056,11 +2075,28 @@ function doSwitchSession(idx, switchProject) {
 /* 按 sessionId 直接打开对话（用于不在侧栏列表中的会话，如定时任务运行时会话）：
    在当前 chatHistory 中则复用 selectSession；否则以临时条目直接打开（不插入侧栏列表）。
    root 为会话所属工作空间根：绑定项目的执行对话落盘在该项目根下，必须传入才能正确拉取历史；
-   未绑定传 ''（全局区）。 */
-function openSessionById(sessionId, label, root) {
+   未绑定传 ''（全局区）。
+
+   【2026-12-24 用户报障 · P0】`opts.scheduledRuntime` = 这是**定时任务自己的执行会话**。
+   用户口径：「正常来说我进来展示的就是最新最近执行的记录，现在的是展示所有轮次执行的」。
+
+   WHY 必须由这个入口显式标记、不能靠会话 id 前缀猜：
+   · 内核把同一 taskId 的历次执行**全部追加进同一个 runtime 会话**，会话本身不携带「我属于
+     哪个任务」；`work-` 前缀是**所有**会话的统一前缀（见 core session/mod.rs 的 PREFIX_WORK
+     注释），不是定时任务专属，拿它判断会把普通会话全误判成定时任务。
+   · 右栏 `app-scheduled-runs-monitor.js` 走的是 `/web/chat/scheduled/list` 的 `runtimeSessionId`
+     **全等反查**（契约测试反向锁死「不得用 work- 前缀猜」），这里同一口径：只有从定时任务
+     卡片点进来的这一条路径才标记。
+   标记落在 sessionMap 条目上，因此本函数、侧栏 selectSession、实时流三条路径共用同一份。 */
+function openSessionById(sessionId, label, root, opts) {
     if (!sessionId) return false;
+    var isScheduledSession = !!(opts && opts.scheduledRuntime);
     for (var i = 0; i < chatHistory.length; i++) {
-        if (chatHistory[i].sessionId === sessionId) { selectSession(i); return true; }
+        if (chatHistory[i].sessionId === sessionId) {
+            if (isScheduledSession) markScheduledSession(sessionId);
+            selectSession(i);
+            return true;
+        }
     }
     var r = (root == null) ? '' : root;
     currentChatIndex = -1;
@@ -2075,6 +2111,7 @@ function openSessionById(sessionId, label, root) {
     setActiveSession(sessionId);
     refreshSessionModel(sessionId);
     if (sessionMap[sessionId]) sessionMap[sessionId].projectRoot = r;
+    if (isScheduledSession) markScheduledSession(sessionId);
     updateHistoryUI();
     var sess = sessionMap[sessionId];
     if (!sess.isStreaming && !sess._replaying && !sess._gateBuffering && sess.container.children.length === 0) {
@@ -2085,6 +2122,41 @@ function openSessionById(sessionId, label, root) {
     return true;
 }
 window.openSessionById = openSessionById;
+
+/* 标记「这个会话是定时任务的执行会话」。幂等；会话对象可能尚未创建（openSessionById 在
+   setActiveSession 之后才标记，但侧栏 / 实时流路径先于它跑），故两边都补写一次。 */
+function markScheduledSession(sessionId) {
+    if (!sessionId) return;
+    var sess = sessionMap[sessionId];
+    if (sess) sess.isScheduledSession = true;
+    try {
+        var entry = (typeof findSidebarEntry === 'function') ? findSidebarEntry(sessionId) : null;
+        if (entry) entry.scheduledRuntime = true;
+    } catch (e) { /* 侧栏数据未就绪：不影响主区口径 */ }
+}
+window.markScheduledSession = markScheduledSession;
+
+/* 这个会话是不是**定时任务自己的执行会话**（决定主区只加载最近一次执行）。
+   ⚠ 判据必须是 `scheduledRuntime`，**不能**用 `loop`：
+   内核 `scheduled_session_ids_split` 里 `loop` = runtime ∪ bound，`bound_session_id` 是**用户自己
+   的对话**被任务绑定。用 `loop` 会把普通对话误判成执行会话、主区只剩最后一轮。
+
+   三条来源**任一命中即可**，覆盖不同的进入路径：
+   · `sess.isScheduledSession` —— 从定时任务卡片点进来（openSessionById 显式标记）；
+   · `entry.scheduledRuntime` —— 内核 `/web/chat/sessions` 对运行时会话回 `scheduledRuntime: true`，
+     侧栏点进来 / 刷新页面后重新进入都能命中；
+   · `entry.scheduledRuntime` 由 `ensureChatInHistory({scheduledRuntime:true})` 在实时流里补写。
+   都不命中 = 普通会话，行为与改动前逐字一致。 */
+function isScheduledSessionEntry(sess) {
+    if (!sess || !sess.sessionId) return false;
+    if (sess.isScheduledSession) return true;
+    try {
+        var entry = (typeof findSidebarEntry === 'function') ? findSidebarEntry(sess.sessionId) : null;
+        return !!(entry && entry.scheduledRuntime);
+    } catch (e) {
+        return false;
+    }
+}
 
 /* tab 行三操作按钮：展开全部/收起全部、搜索（标题行下方展开本区搜索框）、清空本区会话 */
 $(document).on('click', '#expandAllBtn', function () {
@@ -2193,11 +2265,16 @@ $(document).on('click', '.sidebar-section-clear-btn', function () {
             if (--remaining === 0) {
                 // 清理被清空会话的本地状态（对齐 deleteSession），避免残留孤儿容器
                 for (var c = 0; c < entries.length; c++) {
+                    // 即使本地 session 容器已淘汰，也必须让附件缓存/在途请求失效。
+                    if (typeof discardAttachmentMetaSession === 'function') discardAttachmentMetaSession(entries[c].sessionId);
                     var cs = sessionMap[entries[c].sessionId];
                     if (cs) {
                         if (cs.eventSource) cs.eventSource.close();
                         if (cs.silenceTimer) clearTimeout(cs.silenceTimer);
-                        if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(cs);
+                        if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(cs);
+                        else if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(cs);
+                        if (typeof disposePreviewIframes === 'function') disposePreviewIframes(cs.container);
+                        if (window.GourdBgTasks && typeof window.GourdBgTasks.removeSession === 'function') window.GourdBgTasks.removeSession(entries[c].sessionId);
                         if (typeof releaseSessionDraft === 'function') releaseSessionDraft(cs);
                         if (typeof abortReplay === 'function') abortReplay(cs);
                         $(cs.container).remove();
@@ -2674,9 +2751,16 @@ function loadMessages(sess) {
     // 优先尝试「流式过程回放」：若该会话已落盘完整过程事件（工具卡片/思考/正文/trace），
     // 原样重建，历史里也能看到「做了哪些操作」。无回放数据时回退到旧的纯文本加载。
     // 初始只加载最后 REPLAY_PAGE_ROUNDS 轮对话。
+    //
+    // 【2026-12-24 用户报障 · P0】定时任务执行会话**只加载最近一次**（rounds=1）。
+    // 用户口径：「正常来说我进来展示的就是最新最近执行的记录，现在的是展示所有轮次执行的」。
+    // 内核把同一 taskId 的历次执行全部追加进同一个 runtime 会话，按默认 10 轮打开就是把
+    // 该任务跑过的每一轮都铺在主区；历史执行由右栏「运行记录」逐条回看（点开某一条看那一次）。
+    // 普通会话仍是 REPLAY_PAGE_ROUNDS，一行未改。
     showHistoryLoading(sess);
+    var replayRounds = isScheduledSessionEntry(sess) ? 1 : REPLAY_PAGE_ROUNDS;
     var replayXhr = $.ajax({
-        url: '/web/chat/replay?sessionId=' + encodeURIComponent(sess.sessionId) + rootQ + '&rounds=' + REPLAY_PAGE_ROUNDS,
+        url: '/web/chat/replay?sessionId=' + encodeURIComponent(sess.sessionId) + rootQ + '&rounds=' + replayRounds,
         method: 'GET',
         /* 真实 HTTP 超时：与 12s 骨架兜底同口径。旧实现没有 timeout，大会话响应
            悬挂时只能靠 UI 定时器降级，而回调仍然有效 → 失败卡与迟到内容打架。 */
@@ -2746,6 +2830,15 @@ function loadMoreMessages(sess) {
     if (!sess || sess._replayLoadingMore || sess._replaying || sess._gateBuffering
             || sess._recovering || sess.sessionId !== activeSessionId) return false;
     if (!sess._replayHasMore) return false;
+    /* 【2026-12-24 用户报障 · P0】定时任务执行会话不翻页。
+       `updateLoadMoreBtn` 已经不出按钮，但滚动观察器 / IntersectionObserver 的回调可能
+       带着上一轮残留的 `_replayHasMore` 抢跑进来；这里是最后一道闸 —— 主区永远只有
+       最近一次执行，历史各次去右栏「运行记录」看。 */
+    if (isScheduledSessionEntry(sess)) {
+        sess._replayHasMore = false;
+        sess._replayRemainingRounds = 0;
+        return false;
+    }
 
     var requestId = ++_replayLoadMoreRequestSeq;
     sess._replayLoadingMore = true;
@@ -2877,6 +2970,17 @@ function updateLoadMoreBtn(sess) {
         sess._loadMoreObserver = null;
     }
     $(sess.container).prev('.chat-load-more-wrapper').remove();
+
+    /* 【2026-12-24 用户报障 · P0】定时任务执行会话**不出**「加载更早」。
+       用户口径：「正常来说我进来展示的就是最新最近执行的记录」—— 主区只看最近一次。
+       内核仍会如实回 hasMore/remainingRounds（数据没变），但这里不把它变成一个「点开又能
+       铺满所有轮次」的入口：那正是被报障的「展示所有轮次」本身。历史执行由右栏「运行记录」
+       逐条回看（点开某一条 = 只看那一次）。 */
+    if (isScheduledSessionEntry(sess)) {
+        sess._replayHasMore = false;
+        sess._replayRemainingRounds = 0;
+        return;
+    }
 
     if (sess._replayHasMore) {
         // 计数单位是「用户消息条数」，与用户在界面上数得出来的气泡一致；
@@ -5882,23 +5986,23 @@ function refreshSessionModel(sessionId) {
                    定时任务执行会话的任务参数是 transient（不落会话存档），故这里回显的
                    `selected / thinkingDepth / contextLength` 是会话自己的旧值。用户报障的
                    「底部对话框展示的不是定时任务设置选中的那套」有两个来源：
-                   ① 根本没套（已由 app-loop-runs-monitor.js 的 applyTaskSettings 补上）；
+                   ① 根本没套（已由 app-scheduled-runs-monitor.js 的 applyTaskSettings 补上）；
                    ② 套了但被这次晚到的 /web/chat/models 响应又改回会话旧值 —— 本模块与
-                      app-loop-runs-monitor 的 /loop/list 反查是**并发**发起的，谁后到谁生效。
+                      app-scheduled-runs-monitor 的 /scheduled/list 反查是**并发**发起的，谁后到谁生效。
                    故任务设置已套用过的会话，这里的回显必须让位（taskOverridesFor 只返回
                    任务真的给了值的项，没给的继续按会话存档回显）。 */
-                var taskOv = (window.GourdLoopRunsMonitor
-                    && typeof window.GourdLoopRunsMonitor.taskOverridesFor === 'function')
-                    ? window.GourdLoopRunsMonitor.taskOverridesFor(sessionId) : null;
+                var taskOv = (window.GourdScheduledRunsMonitor
+                    && typeof window.GourdScheduledRunsMonitor.taskOverridesFor === 'function')
+                    ? window.GourdScheduledRunsMonitor.taskOverridesFor(sessionId) : null;
                 if (taskOv) {
                     if (taskOv.modelName) sessionModelMap[sessionId] = taskOv.modelName;
                     if (taskOv.thinkingDepth) sessionThinkingMap[sessionId] = taskOv.thinkingDepth;
                     if (taskOv.contextLength) sessionContextMap[sessionId] = normalizeContextLength(taskOv.contextLength);
                 }
-                // Loop 执行取证提示条恢复：执行会话 composer 回显的是会话自己的旧值（任务参数
-                // transient 不写会话），刷新后/任意入口打开执行会话都靠这里从 /web/chat/loop-run
-                // 拉「最近一次 Loop 执行的实际生效参数」重建提示条；无取证则清除。
-                restoreLoopRunBanner(sessionId);
+                // Scheduled 执行取证提示条恢复：执行会话 composer 回显的是会话自己的旧值（任务参数
+                // transient 不写会话），刷新后/任意入口打开执行会话都靠这里从 /web/chat/scheduled-run
+                // 拉「最近一次 Scheduled 执行的实际生效参数」重建提示条；无取证则清除。
+                restoreScheduledRunBanner(sessionId);
                 renderModelUI();
             } catch (e) {
                 console.error('Failed to parse session model:', e);
@@ -5920,19 +6024,19 @@ function refreshSessionModel(sessionId) {
 }
 
 // 从后端取证端点恢复「任务运行参数」提示条（刷新后/任意入口打开执行会话的唯一恢复路径）。
-// 数据源是会话快照里的 Loop 轮取证键（本轮实际生效值），任务被删除也不影响回看。
-function restoreLoopRunBanner(sessionId) {
+// 数据源是会话快照里的 Scheduled 轮取证键（本轮实际生效值），任务被删除也不影响回看。
+function restoreScheduledRunBanner(sessionId) {
     if (!sessionId) return;
-    $.get('/web/chat/loop-run?sessionId=' + encodeURIComponent(sessionId), function (resp) {
+    $.get('/web/chat/scheduled-run?sessionId=' + encodeURIComponent(sessionId), function (resp) {
         var info = (resp && resp.code === 200) ? resp.data : null;
-        if (info && typeof window.setLoopRunBanner === 'function') {
-            window.setLoopRunBanner(sessionId, info);
-        } else if (typeof window.clearLoopRunBanner === 'function') {
-            window.clearLoopRunBanner(sessionId);
+        if (info && typeof window.setScheduledRunBanner === 'function') {
+            window.setScheduledRunBanner(sessionId, info);
+        } else if (typeof window.clearScheduledRunBanner === 'function') {
+            window.clearScheduledRunBanner(sessionId);
         }
     });
 }
-window.restoreLoopRunBanner = restoreLoopRunBanner;
+window.restoreScheduledRunBanner = restoreScheduledRunBanner;
 
 // 去掉「供应商-」前缀的展示短名：模型名由供应商同步生成时为 provider + '-' + modelId，
 // 分组标题已展示供应商，选项内不再重复该前缀

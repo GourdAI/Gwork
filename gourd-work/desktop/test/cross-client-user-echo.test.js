@@ -140,12 +140,12 @@ test('loop user_input from another source still renders', () => {
     sandbox.getOrCreateSession('work-5');
 
     sandbox.dispatchGateChunk({
-        type: 'user_input', sessionId: 'work-5', text: 'loop prompt', toolName: 'Loop', root: 'C:/p',
+        type: 'user_input', sessionId: 'work-5', text: 'loop prompt', toolName: 'Scheduled', root: 'C:/p',
     });
 
-    assert.equal(rendered.length, 1, 'Loop prompts are never our own echo');
+    assert.equal(rendered.length, 1, 'Scheduled prompts are never our own echo');
     assert.equal(historyCalls.length, 1);
-    assert.equal(historyCalls[0].opts.silent, true, 'Loop registration stays silent (does not steal focus)');
+    assert.equal(historyCalls[0].opts.silent, true, 'Scheduled registration stays silent (does not steal focus)');
 });
 
 /* ===== 本轮 codereview 补的两个桌面端缺陷（P0） ===== */

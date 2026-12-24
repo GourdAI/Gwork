@@ -1,6 +1,6 @@
-//! loop_runner — Executes a loop task as a full agent run.
+//! scheduled_runner — Executes a scheduled task as a full agent run.
 //!
-//! Called by the scheduler tick and by /web/chat/loop/trigger. Runs the task's
+//! Called by the scheduler tick and by /web/chat/scheduled/trigger. Runs the task's
 //! effective prompt against the runtime session, captures the final answer,
 //! detects [GOAL_ACHIEVED], and records the result.
 
@@ -11,24 +11,28 @@ use tokio_util::sync::CancellationToken;
 
 use super::AppState;
 use crate::llm::ChatMessage;
-use crate::loop_task::LoopTask;
+use crate::scheduled_task::ScheduledTask;
 use crate::protocol::Frame;
 use crate::react::{ReActAgent, ReActConfig};
 
 /// `running` 的兜底复位：本函数有「未配模型 / 提前 return / 正常结束 / 中途 panic」
 /// 多条出口，正常出口由 `record_run` 清标记；其余出口（尤其是 panic —— tokio 在
-/// spawn 边界吞掉 panic，`execute_loop_task` 之后的代码一行都不会跑）靠这个守卫兜。
+/// spawn 边界吞掉 panic，`execute_scheduled_task` 之后的代码一行都不会跑）靠这个守卫兜。
 /// 漏复位的后果：任务此后每次 `try_start` 都被拒（看着像「定时任务再也不跑了」），
 /// 右栏「运行记录」永久停在「运行中」占位卡上。
 struct RunningGuard {
-    sched: Arc<crate::loop_task::LoopScheduler>,
+    sched: Arc<crate::scheduled_task::ScheduledScheduler>,
     task_id: String,
     armed: bool,
 }
 
 impl RunningGuard {
-    fn new(sched: Arc<crate::loop_task::LoopScheduler>, task_id: String) -> Self {
-        Self { sched, task_id, armed: true }
+    fn new(sched: Arc<crate::scheduled_task::ScheduledScheduler>, task_id: String) -> Self {
+        Self {
+            sched,
+            task_id,
+            armed: true,
+        }
     }
 
     /// 正常出口已经由 `record_run` 清过标记 —— 解除守卫。
@@ -58,32 +62,37 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Execute one iteration of a loop task.
+/// Execute one iteration of a scheduled task.
 ///
-/// `claimed = true`：调用方（`/web/chat/loop/trigger`）已经在 HTTP 处理器里
+/// `claimed = true`：调用方（`/web/chat/scheduled/trigger`）已经在 HTTP 处理器里
 /// `try_start` 占住运行态，这里不再重复占位。
 ///
 /// 【codereview 2026-12-17】WHY 要有这个参数：`trigger` 把执行体 spawn 出去就立刻回
-/// 200，界面收到 200 会**马上**拉一次 `/loop/history`。若占位只发生在 spawn 出来的
+/// 200，界面收到 200 会**马上**拉一次 `/scheduled/history`。若占位只发生在 spawn 出来的
 /// 执行体里（晚一步才轮到它跑），那次查询就可能拿到 `running=false` → 右栏「运行中」
 /// 占位卡不出现，而且界面见 running=false 就停掉轮询，用户点了「手动触发」右栏一动
 /// 不动。在处理器里同步占位后，200 返回那一刻 running 已经是 true。
-pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: LoopTask, claimed: bool) {
+pub async fn execute_scheduled_task(
+    state: Arc<AppState>,
+    task_id: String,
+    task: ScheduledTask,
+    claimed: bool,
+) {
     // Prevent re-entrancy
-    if !claimed && !state.loop_scheduler.try_start(&task_id).await {
+    if !claimed && !state.scheduled_scheduler.try_start(&task_id).await {
         return;
     }
-    let mut running_guard = RunningGuard::new(state.loop_scheduler.clone(), task_id.clone());
+    let mut running_guard = RunningGuard::new(state.scheduled_scheduler.clone(), task_id.clone());
 
     // 【2026-12-16 运行记录】一次执行 = 右侧栏「运行记录」里的一条。runId 开跑前就定下来，
     // 「未配模型 / 正常结束 / 中断」三条出口都落同一个 `runs/<runId>.json`，
     // 界面点开任一条都能看到这一次到底跑了什么。
-    let run_id = format!("loop-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let run_id = format!("scheduled-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let started_at = chrono::Utc::now().to_rfc3339();
     let run_started = std::time::Instant::now();
 
     // Resolve runtime session
-    let session_id = match state.loop_scheduler.runtime_session_id(&task_id).await {
+    let session_id = match state.scheduled_scheduler.runtime_session_id(&task_id).await {
         Some(sid) => sid,
         None => {
             return;
@@ -91,30 +100,35 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     };
 
     /* 【2026-12-18 修复 · 用户报障「定时任务怎么在对话里面，我都选了工作空间」】
-       任务在表单里选的工作空间（`task.workspace`）此前**只写不读**：loop_api.rs 把它
-       存进 LoopTask，但 loop_runner 里没有任何消费点。于是执行会话（`work-xxxxxxxx`）
-       永远不调用 `SessionRoots::bind`：
-         · `store_for` 落到全局区 → 会话文件写在 `~/.gwork/sessions/` 而不是所选项目的
-           `.gwork/sessions/`；
-         · `/web/chat/sessions` 的全局视图按 `bound_root(id).is_none()` 过滤、给
-           `projectRoot` 回空 → 前端 `buildSidebar` 把它归进「对话」（无项目会话）而不是
-           「工作空间」分组；
-         · 下面 `resolve_run_workspace` 拿不到绑定，工具实际跑在内核默认工作区而非用户
-           选的项目里。
+    任务在表单里选的工作空间（`task.workspace`）此前**只写不读**：scheduled_api.rs 把它
+    存进 ScheduledTask，但 scheduled_runner 里没有任何消费点。于是执行会话（`work-xxxxxxxx`）
+    永远不调用 `SessionRoots::bind`：
+      · `store_for` 落到全局区 → 会话文件写在 `~/.gwork/sessions/` 而不是所选项目的
+        `.gwork/sessions/`；
+      · `/web/chat/sessions` 的全局视图按 `bound_root(id).is_none()` 过滤、给
+        `projectRoot` 回空 → 前端 `buildSidebar` 把它归进「对话」（无项目会话）而不是
+        「工作空间」分组；
+      · 下面 `resolve_run_workspace` 拿不到绑定，工具实际跑在内核默认工作区而非用户
+        选的项目里。
 
-       ⚠ 【code review P0 · 必须先判归属再绑】
-       `SessionRoots::bind` 只保证「已绑过不覆盖」，**不保证「会话还没有任何落盘内容」**。
-       而 `runtime_session_id` 是任务**首次执行时**生成并持久化的 —— 本修复上线前跑过的
-       老任务，会话早已在**全局区**写过 messages/stream。此时若无条件 bind：
-         · `store_for` 从此指向新根 → 新帧写进项目目录，旧历史留在全局目录；
-         · `store.to_chat_messages` 读的是新根下的空 store → 上下文凭空丢一截；
-         · 更糟：`chat_sessions` 全局视图按 `bound_root(id).is_none()` 把它过滤掉，项目
-           视图又只列项目目录 → **该会话在两个视图里都不出现，侧栏里彻底消失**。
-       这正是 server/mod.rs `bind_session_cwd` 注释里记录的那个错位态（实测曾有 11 个会话
-       处于该态），不能换个入口再犯一次。
-       故这里复用**同一道守卫** `session_has_owner`（已绑定 **或** 任一已知位置有内容
-       都算已有归属）：已有归属 → 保持原样不绑；真正首次落盘 → 才绑。 */
-    if let Some(ws) = task.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+    ⚠ 【code review P0 · 必须先判归属再绑】
+    `SessionRoots::bind` 只保证「已绑过不覆盖」，**不保证「会话还没有任何落盘内容」**。
+    而 `runtime_session_id` 是任务**首次执行时**生成并持久化的 —— 本修复上线前跑过的
+    老任务，会话早已在**全局区**写过 messages/stream。此时若无条件 bind：
+      · `store_for` 从此指向新根 → 新帧写进项目目录，旧历史留在全局目录；
+      · `store.to_chat_messages` 读的是新根下的空 store → 上下文凭空丢一截；
+      · 更糟：`chat_sessions` 全局视图按 `bound_root(id).is_none()` 把它过滤掉，项目
+        视图又只列项目目录 → **该会话在两个视图里都不出现，侧栏里彻底消失**。
+    这正是 server/mod.rs `bind_session_cwd` 注释里记录的那个错位态（实测曾有 11 个会话
+    处于该态），不能换个入口再犯一次。
+    故这里复用**同一道守卫** `session_has_owner`（已绑定 **或** 任一已知位置有内容
+    都算已有归属）：已有归属 → 保持原样不绑；真正首次落盘 → 才绑。 */
+    if let Some(ws) = task
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+    {
         // 必须是**已存在的绝对目录**才绑：与 bind_session_cwd 同一口径。绑到一个不存在的
         // 路径会让 `store_for` 返回一个空目录的 store，本次执行的历史/上下文全部写进
         // 一个永远读不回来的地方。
@@ -123,7 +137,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
             tracing::warn!(
                 task_id = %task_id,
                 workspace = %ws,
-                "loop task workspace is not an existing absolute directory; running in the kernel default workspace"
+                "scheduled task workspace is not an existing absolute directory; running in the kernel default workspace"
             );
         } else if super::session_has_owner(&state, &session_id) {
             // 已有归属：不得改绑。绑定指向别处时如实记一条（用户能据此判断「这个老任务
@@ -135,7 +149,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
                     session_id = %session_id,
                     existing = ?bound,
                     requested = %ws,
-                    "loop session already has an owner; keeping the existing binding instead of rebinding"
+                    "scheduled session already has an owner; keeping the existing binding instead of rebinding"
                 );
             }
         } else {
@@ -154,14 +168,14 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         // 没模型 = 一次失败的执行：以前只写一句 "No model configured" 进 lastResult，
         // 界面上「运行记录」里连这次执行都不存在（用户只看到「上次: 刚刚」却什么都没发生）。
         state
-            .loop_scheduler
+            .scheduled_scheduler
             .record_run(
                 &task_id,
-                crate::loop_task::LoopRunOutcome {
+                crate::scheduled_task::ScheduledRunOutcome {
                     run_id,
                     status: "error".into(),
                     stop_reason: "ERROR".into(),
-                    prompt: crate::loop_task::LoopScheduler::build_effective_prompt(&task),
+                    prompt: crate::scheduled_task::ScheduledScheduler::build_effective_prompt(&task),
                     answer: String::new(),
                     summary: "No model configured".into(),
                     goal_achieved: false,
@@ -179,29 +193,29 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     };
 
     let access_mode = task.access_mode.clone().unwrap_or_else(|| "full".into());
-    let prompt = crate::loop_task::LoopScheduler::build_effective_prompt(&task);
-    /* 附件（2026-12-17）：任务自带的附件必须真的进这一轮 —— 此前 LoopTask 存了
-       `attachment_paths` 却没有任何消费点，用户在定时任务表单里挂了文件，运行时模型
-       完全不知道有这回事。与交互路径 `/web/chat/input` 同口径：
-       · 图片 → 内联 data URL（多模态）；
-       · 其它文件 → `[附件: uploads/<name>]` 文本前缀，让模型能按路径读。
-       任务目录（`.gwork/loops/<taskId>/`）就是这份附件的根，与 HTTP 层落盘处一致。 */
-    let loop_dir = state.loop_scheduler.loop_dir_pub(&task_id);
-    let (file_refs, image_urls) = task_attachment_inputs(&task, &loop_dir);
+    let prompt = crate::scheduled_task::ScheduledScheduler::build_effective_prompt(&task);
+    /* 附件（2026-12-17）：任务自带的附件必须真的进这一轮 —— 此前 ScheduledTask 存了
+    `attachment_paths` 却没有任何消费点，用户在定时任务表单里挂了文件，运行时模型
+    完全不知道有这回事。与交互路径 `/web/chat/input` 同口径：
+    · 图片 → 内联 data URL（多模态）；
+    · 其它文件 → `[附件: uploads/<name>]` 文本前缀，让模型能按路径读。
+    任务目录（`.gwork/scheduled/<taskId>/`）就是这份附件的根，与 HTTP 层落盘处一致。 */
+    let scheduled_dir = state.scheduled_scheduler.scheduled_dir_pub(&task_id);
+    let (file_refs, image_urls) = task_attachment_inputs(&task, &scheduled_dir);
     let attach_prefix = file_refs
         .iter()
         .map(|n| format!("[附件: {}]", n))
         .collect::<Vec<_>>()
         .join("\n");
     /* 【codereview 2026-12-17 · P1】附件前缀的挂法必须由**同一次解析结果**决定。
-       旧实现用 `DirectSubagent::split()`（只看形态）决定「不前置，交给 with_prefix 挂」，
-       而真正挂前缀的是 `parse()`（还要查花名册、要求 enabled）。指令以未注册/已停用的
-       `/name` 开头时（普通词、路径、任意斜杠文本），`split` 为真而 `parse` 返回 None ——
-       前缀两头都没挂上，附件**整段静默消失**，只有运行时才暴露。
-       统一成：解析一次，`Some` → 前缀交给 `with_prefix`（保住行首 /agent）；
-       `None` → 前缀直接前置到 prompt。
-       `run_workspace` 在这里**一次算好**（后面 ReActConfig 直接拿走，不再重复解析），
-       因此解析必须发生在它被 config 拿走之前 —— 下面的形状锁测试钉的就是这一点。 */
+    旧实现用 `DirectSubagent::split()`（只看形态）决定「不前置，交给 with_prefix 挂」，
+    而真正挂前缀的是 `parse()`（还要查花名册、要求 enabled）。指令以未注册/已停用的
+    `/name` 开头时（普通词、路径、任意斜杠文本），`split` 为真而 `parse` 返回 None ——
+    前缀两头都没挂上，附件**整段静默消失**，只有运行时才暴露。
+    统一成：解析一次，`Some` → 前缀交给 `with_prefix`（保住行首 /agent）；
+    `None` → 前缀直接前置到 prompt。
+    `run_workspace` 在这里**一次算好**（后面 ReActConfig 直接拿走，不再重复解析），
+    因此解析必须发生在它被 config 拿走之前 —— 下面的形状锁测试钉的就是这一点。 */
     let run_workspace = super::resolve_run_workspace(
         state.session_roots.bound_root(&session_id).as_deref(),
         &state.workspace,
@@ -209,16 +223,18 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     let direct_subagent = crate::react::DirectSubagent::parse(&prompt, &run_workspace)
         .map(|request| request.with_prefix(&attach_prefix));
     /* 行首 /name 形态成立但解析不到（未注册 / 已停用）：这条指令会原样当普通提示词跑，
-       与交互路径 `chat_input` 的 `unresolvedAgent` 同型。定时任务没有响应体可回，唯一
-       可观测的落点就是这条日志 —— 否则「指令里明明写了 @x，实际一次都没委派」在服务端
-       侧完全没有痕迹。 */
+    与交互路径 `chat_input` 的 `unresolvedAgent` 同型。定时任务没有响应体可回，唯一
+    可观测的落点就是这条日志 —— 否则「指令里明明写了 @x，实际一次都没委派」在服务端
+    侧完全没有痕迹。 */
     if direct_subagent.is_none() {
-        if let Some(name) = crate::react::DirectSubagent::unroutable_mention(&prompt, &run_workspace) {
+        if let Some(name) =
+            crate::react::DirectSubagent::unroutable_mention(&prompt, &run_workspace)
+        {
             tracing::warn!(
                 task_id = %task_id,
                 session_id = %session_id,
                 agent = %name,
-                "loop prompt starts with a /agent that cannot be resolved in the run workspace; running it as an ordinary prompt"
+                "scheduled prompt starts with a /agent that cannot be resolved in the run workspace; running it as an ordinary prompt"
             );
         }
     }
@@ -233,14 +249,14 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     // (bypassing the forwarder) must be numbered here.
     let seq_counter = state.seq_for(&session_id).await;
 
-    // Emit a user_input frame so the frontend renders the loop's prompt bubble.
+    // Emit a user_input frame so the frontend renders the scheduled task's prompt bubble.
     //
     // Stamped from the session counter **before** it is persisted: this frame goes
     // straight to `persist_frame` rather than through the forwarder below, so it
     // would otherwise land in the stream file with no `eventSeq` at all — the same
     // hole that hid `hitl` / `question` / `agent_start` / `agent_end` from
     // cursor-scoped replay (`session/mod.rs` drops a frame whose seq is `None` in
-    // both `After` and `Rounds{before_seq}` modes). A loop prompt bubble would then
+    // both `After` and `Rounds{before_seq}` modes). A scheduled prompt bubble would then
     // survive a page refresh but disappear on "load earlier" and on reconnect.
     let user_frame = super::stamp_seq(
         &seq_counter,
@@ -250,7 +266,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         Frame::user_input_in(
             &session_id,
             &prompt,
-            "loop",
+            "scheduled",
             state.session_roots.bound_root(&session_id).as_deref(),
         ),
     );
@@ -278,14 +294,14 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
             created_at: chrono::Utc::now().timestamp_millis(),
             // 附件按路径计数（与交互路径同口径）：字节读不回来时也如实记「挂了几个」。
             metadata: Some(serde_json::json!({
-                "source": "loop",
+                "source": "scheduled",
                 "taskId": task_id,
                 "images": image_urls.len(),
                 "files": file_refs.clone(),
             })),
         },
     );
-    // A loop task's first tick creates the runtime session's first USER line
+    // A scheduled task's first tick creates the runtime session's first USER line
     // without passing through `/web/chat/input`, so the Created hint must be
     // emitted here too — otherwise a task created on the PC (and whose first run
     // was triggered by the scheduler) never shows up in the mobile sidebar.
@@ -299,39 +315,40 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     }
 
     // Build history
-    // Read *after* the prompt frame above has been stamped, so the run continues
-    // numbering past it rather than reusing that seq.
+    //
+    // 【2026-12-24 用户报障 · P0】定时任务每轮**只带上一轮**，不再回放整个运行时会话。
+    //
+    // WHY: `runtime_session_id` 是任务**首次**执行时生成并持久化的，同一 taskId 的历次执行
+    // 全部追加进同一个会话文件；而旧实现每轮都 `store.to_chat_messages(session, window)`
+    // （默认 window=30 ≈ 最近 15 轮的完整问答）再叠加一条「上次答复」注记 —— 也就是说喂给
+    // 模型的是**该任务此前所有轮次**。跑上几个月后：token 成本线性膨胀、早期轮次的结论
+    // 互相矛盾，模型跟着最旧那批结论走，主任务目标漂移。
+    //
+    // 用户口径：「应该是携带上一轮的结果信息然后再处理，这个和对话任务还不一样，不然定时
+    // 任务执行个几个月，主任务目标就漂移了吧」。
+    //
+    // 落盘口径**不变**：会话里照旧追加 USER/ASSISTANT（运行记录、侧栏、回放全部照旧），
+    // 收窄的只是**喂给模型的那一份**。交互路径（`/web/chat/input` → `run_react_session`）
+    // 一行未动，仍按 `history_window_size` 回放整个会话。
+    //
+    // ⚠ 上下文里从此**没有 ASSISTANT 消息**（只有 user 角色的引擎注记 + 本轮指令）：这反而
+    // 消掉了 DeepSeek thinking mode 的一个老坑 —— 带 tools 的请求里出现缺 `reasoning_content`
+    // 的 assistant 消息会被官方判 400（见 `session::stored_reasoning` 的 WHY）。
     let start_seq = seq_counter.load(std::sync::atomic::Ordering::SeqCst);
-    let window = settings.general.history_window_size as usize;
-    let mut history = store.to_chat_messages(&session_id, window);
-    // 【2026-12-16 跨轮携带】把上一次执行的最终答复带进本轮（WorkBuddy 同款行为）。
-    //
-    // 运行时会话的历史里本来就有上一次的问答，但那是 `history_window_size` 截断过的
-    // （默认 30 条）、还会被压缩吃掉；一旦被挤掉，或者上一次是中断/出错（没有正文落盘），
-    // 这一轮就完全不知道上一轮做到哪儿 —— 同一任务每天从零开始重复同样的排查。
-    // 历史里**已经**带着这段答复时不重复注入（同一段答复不该在上下文里出现两遍）。
-    if let Some((prev_run_id, prev_answer)) = state.loop_scheduler.last_run_answer(&task_id).await {
-        if !loop_history_has_answer(&history, &prev_answer) {
-            history.push(ChatMessage::user(loop_carry_over_note(&prev_run_id, &prev_answer)));
-        }
+    let mut history: Vec<ChatMessage> = Vec::new();
+    if let Some(prev) = state.scheduled_scheduler.previous_run_detail(&task_id).await {
+        history.push(ChatMessage::user(scheduled_carry_over_note(&prev)));
     }
-    // 【2026-12-13】定时任务会话同样注入「上一轮工具记录」的引擎注记。
-    //
-    // WHY: 该记录原先由 `to_chat_messages` 拼在 ASSISTANT 正文尾巴上（模型因此照着
-    // 仿写，见 `session::strip_engine_tool_trace` 的 WHY）。迁到 user 角色的引擎注记
-    // 后，交互路径在轮次边界注入点补上了它，**这条路径没有那一步**——不补的话定时
-    // 任务会话（同一 taskId 反复跑，最依赖跨轮证据）会退回「历史里只剩一句已完成」，
-    // 正是 2026-12-08 修掉的假完成成因。
-    if let Some(trace) = store.last_tool_trace(&session_id, window) {
-        history.push(ChatMessage::user(super::turn_boundary_note(Some(&trace))));
-    }
+    // 本轮指令排在注记**之后**：注记是 user 角色的引擎文本，排在最后会被模型当成本轮要
+    // 回答的问题（与交互路径「输入在边界注记之前」的次序同向）。
+    history.push(ChatMessage::user(prompt.clone()));
     // 会话上下文窗口（任务级覆盖 → per-session 覆盖 → 全局默认）。技能清单预算按它算，
     // 所以必须在拼 system prompt 之前取到（原先在拼完之后才算，见下方原位置）。
     /* 【codereview 2026-12-17 · P1】任务级 `context_length` 此前**只落盘、没人读**：
-       表单能选、列表卡片显示 tag、add/update 都校验并写盘，但运行器这里只取
-       `store.read_context(session).context_length`（会话级）→ 用户在任务里选「512K」，
-       运行时仍按会话/全局的 256K 跑（技能清单预算、压缩阈值全部按旧值）。
-       优先级与 `model_name` / `thinking_depth` 一致：任务级显式设置 > 会话级 > 全局。 */
+    表单能选、列表卡片显示 tag、add/update 都校验并写盘，但运行器这里只取
+    `store.read_context(session).context_length`（会话级）→ 用户在任务里选「512K」，
+    运行时仍按会话/全局的 256K 跑（技能清单预算、压缩阈值全部按旧值）。
+    优先级与 `model_name` / `thinking_depth` 一致：任务级显式设置 > 会话级 > 全局。 */
     let context_length = task
         .context_length
         .or_else(|| store.read_context(&session_id).context_length)
@@ -374,10 +391,9 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     let system = crate::react::prompt::build_system_prompt(
         &settings,
         &state.workspace.to_string_lossy(),
-        // 契约 §1.2：规则 5 条件注入（loop 任务与交互 run 同一判定源）。
+        // 契约 §1.2：规则 5 条件注入（scheduled 任务与交互 run 同一判定源）。
         crate::react::prompt::ask_user_visible(&settings.permission),
-    )
-        + &skills_summary
+    ) + &skills_summary
         + &crate::react::prompt::build_agent_roster(&state.workspace, &settings.permission);
     history.insert(0, ChatMessage::system(system));
 
@@ -414,36 +430,39 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     });
 
     let session_dir = store.session_dir_pub(&session_id);
-    let usage_seed = crate::session_usage::sum_usage(
-        &session_dir.join(format!("{}.stream.ndjson", crate::session::sanitize_id(&session_id))),
-    );
+    let usage_seed = crate::session_usage::sum_usage(&session_dir.join(format!(
+        "{}.stream.ndjson",
+        crate::session::sanitize_id(&session_id)
+    )));
     // context_length 已在拼 system prompt 之前取（技能清单预算要用），此处不再重取。
     // Same bound-project resolution as the interactive spawner
-    // (`run_react_session`). A scheduled loop run on a session bound to an
+    // (`run_react_session`). A scheduled scheduled run on a session bound to an
     // external project must (a) run its tools in that project and (b) tell the
     // shared ChangeLedger the same root — otherwise the ledger keeps the
     // interactive run's registration and records before/after in a tree the
-    // loop tools never wrote to, producing empty change cards.
+    // scheduled tools never wrote to, producing empty change cards.
     // `run_workspace` 已在上方解析 /agent 时算好，这里只登记给 ChangeLedger。
-    state.change_ledger.register_run_root(&session_id, &run_workspace);
+    state
+        .change_ledger
+        .register_run_root(&session_id, &run_workspace);
     /* 定时任务的指令区与聊天输入框共用同一个 `/` 补全：选中子代理会把 "/name " 写到
-       指令行首。这条路径原先只调 `agent.run(...)`，于是行首的 /name 被当成普通提示词
-       整串发给主代理 —— 界面上明明选了子代理，实际一次都没委派（与交互路径
-       `chat_input` 里 `DirectSubagent::parse` 缺失时的表现同型）。这里按交互路径同口径
-       解析：只认【行首】、已注册、已启用的代理，其余一律当文本（prose / 邮箱 / `/skill`）。
-       【codereview 2026-12-17】解析已在上方完成（附件前缀的挂法取决于解析结果），
-       这里直接复用那一份结果 —— 解析两次会让「谁决定前缀」与「谁真的委派」重新分叉。 */
+    指令行首。这条路径原先只调 `agent.run(...)`，于是行首的 /name 被当成普通提示词
+    整串发给主代理 —— 界面上明明选了子代理，实际一次都没委派（与交互路径
+    `chat_input` 里 `DirectSubagent::parse` 缺失时的表现同型）。这里按交互路径同口径
+    解析：只认【行首】、已注册、已启用的代理，其余一律当文本（prose / 邮箱 / `/skill`）。
+    【codereview 2026-12-17】解析已在上方完成（附件前缀的挂法取决于解析结果），
+    这里直接复用那一份结果 —— 解析两次会让「谁决定前缀」与「谁真的委派」重新分叉。 */
     /* 工具门（2026-12-17 与聊天输入框对齐，2026-12-23 连接器改 fail-closed）：
-       · 连接器选集 —— 任务自带选集时只放行这些；**没带选集（历史任务 / 没传该字段）也按
-         「一个都不放行」处理**（与上方 `connector_axis` 同一份集合，见那里的报障说明）。
-         旧实现这里返回 `gate: None` = 放行全部已启用连接器，正是「创建时没选、执行时全开」
-         的根因。
-       · 电脑控制 —— 只有用户在定时任务表单里显式打开（并过了风险确认）才交出键鼠；
-         缺省 / false 一律不给（`ToolGate::from_permission` 本来就是关的，这里只是把
-         任务级开关折进去）。任务跑在没人看着的时段，默认必须安全。
-       · gate 必须**始终存在**：definitions（可见）与 execute（执行）共用同一个实例，
-         才不会出现「模型看得见却调不动 / 调得动却看不见」的错配；顺带让全局
-         `disallowedTools` 在这条路径上也真正生效（`gate: None` 时它是被绕过的）。 */
+    · 连接器选集 —— 任务自带选集时只放行这些；**没带选集（历史任务 / 没传该字段）也按
+      「一个都不放行」处理**（与上方 `connector_axis` 同一份集合，见那里的报障说明）。
+      旧实现这里返回 `gate: None` = 放行全部已启用连接器，正是「创建时没选、执行时全开」
+      的根因。
+    · 电脑控制 —— 只有用户在定时任务表单里显式打开（并过了风险确认）才交出键鼠；
+      缺省 / false 一律不给（`ToolGate::from_permission` 本来就是关的，这里只是把
+      任务级开关折进去）。任务跑在没人看着的时段，默认必须安全。
+    · gate 必须**始终存在**：definitions（可见）与 execute（执行）共用同一个实例，
+      才不会出现「模型看得见却调不动 / 调得动却看不见」的错配；顺带让全局
+      `disallowedTools` 在这条路径上也真正生效（`gate: None` 时它是被绕过的）。 */
     let computer_allowed = task.computer_use.unwrap_or(false);
     let gate = Some(std::sync::Arc::new(
         crate::tools::ToolGate::from_permission(&settings.permission)
@@ -454,8 +473,9 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         access_override: None,
         session_id: session_id.clone(),
         workspace: run_workspace,
-        // Loop sessions are real sessions with their own storage; route
+        // Scheduled sessions are real sessions with their own storage; route
         // per-session artefacts there just like an interactive run does.
+        root_session_dir: Some(session_dir.clone()),
         session_dir: Some(session_dir),
         model: model.clone(),
         settings: settings.clone(),
@@ -464,19 +484,19 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         // runId 还要用于「运行记录」落盘，这里 clone 一份给 ReAct（config 拿走所有权）
         run_id: run_id.clone(),
         start_seq,
-        hitl_approved: true, // loop tasks run without approval gates
+        hitl_approved: true, // scheduled tasks run without approval gates
         gate,
         change_ledger: Some(state.change_ledger.clone()),
-        // Loop tasks are top-level runs.
+        // Scheduled tasks are top-level runs.
         subagent_depth: 0,
         root_session_id: session_id.clone(),
-        // A loop task carries its own thinking level (`loop_task.thinking_depth`),
+        // A scheduled task carries its own thinking level (`scheduled_task.thinking_depth`),
         // set when the automation was created rather than per session.
         thinking: task.thinking_depth.clone(),
         context_length,
         turn_start_ms: chrono::Utc::now().timestamp_millis(),
         usage_seed,
-        // A scheduled loop task has no `/compact` entry point.
+        // A scheduled scheduled task has no `/compact` entry point.
         force_compact: false,
         compact_focus: None,
         resume_calibration: false,
@@ -499,11 +519,11 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         .await;
 
     /* 电脑控制收尾（与交互路径 `run_react_session` 同款兜底）：
-       `left_mouse_down` 会让真实鼠标键跨 tool_call 保持按下，模型漏掉配对的 up /
-       任务报错结束时，用户鼠标会一直处于按下状态（拖任何东西都变成拖拽）。
-       定时任务几乎总是在没人看着时跑完，这个兜底比交互路径更必要。
-       只在 `computer_allowed` 为真时执行：没开过电脑控制的 run 里没有任何工具能按住
-       东西，而对用户的真实键盘注入一次 keyup 是有副作用的。 */
+    `left_mouse_down` 会让真实鼠标键跨 tool_call 保持按下，模型漏掉配对的 up /
+    任务报错结束时，用户鼠标会一直处于按下状态（拖任何东西都变成拖拽）。
+    定时任务几乎总是在没人看着时跑完，这个兜底比交互路径更必要。
+    只在 `computer_allowed` 为真时执行：没开过电脑控制的 run 里没有任何工具能按住
+    东西，而对用户的真实键盘注入一次 keyup 是有副作用的。 */
     if computer_allowed {
         crate::computer::imp::release_all().await;
     }
@@ -532,7 +552,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         // 重建。定时任务反复在同一会话里跑（同一 taskId），漏写这一处等于该会话从第二
         // 轮起每次都被官方拒——与交互式路径漏写 `toolTrace` 是同一类结构性缺口。
         let mut metadata = serde_json::json!({
-            "source": "loop",
+            "source": "scheduled",
             "taskId": task_id,
             "toolTrace": tool_trace,
         });
@@ -561,7 +581,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     }
 
     // Finish the change ledger run. Same `clean` rule as the interactive path:
-    // a loop task that completed or suspended wraps up READY; one that was
+    // a scheduled task that completed or suspended wraps up READY; one that was
     // cancelled, hit the turn ceiling or errored wraps up INCOMPLETE so the UI
     // can warn that the last writes may be untracked.
     let clean = matches!(
@@ -570,8 +590,11 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
             | crate::react::StopReason::SuspendedQuestion
             | crate::react::StopReason::SuspendedHitl
     );
-    if let Some(summary) = state.change_ledger.finish(&session_id, &config.run_id, clean) {
-        // Loop runs have no live UI stream in the common case (they are scheduled
+    if let Some(summary) = state
+        .change_ledger
+        .finish(&session_id, &config.run_id, clean)
+    {
+        // Scheduled runs have no live UI stream in the common case (they are scheduled
         // headless), but the frame is still persisted so the session's history
         // shows the change card on replay — the frontend's replay path consumes
         // `file_changes` through the same handler.
@@ -580,7 +603,7 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
         crate::server::persist_frame(&state, &session_id, &frame).await;
         crate::server::broadcast_frame(&state, &session_id, frame).await;
     }
-    // Same orphan recovery as the interactive path: a killed loop run leaves a
+    // Same orphan recovery as the interactive path: a killed scheduled run leaves a
     // ready=false manifest whose changes never got a final frame.
     for summary in state.change_ledger.finalize_orphans(&session_id) {
         let orphan_run = summary["runId"].as_str().unwrap_or("").to_string();
@@ -610,16 +633,16 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
     // 工具步骤：与跨轮工具记录同一抽取器（build_tool_trace），不另造一份口径。
     let steps = crate::session::build_tool_trace(&result.messages);
     state
-        .loop_scheduler
+        .scheduled_scheduler
         .record_run(
             &task_id,
-            crate::loop_task::LoopRunOutcome {
+            crate::scheduled_task::ScheduledRunOutcome {
                 run_id,
                 status: run_status.to_string(),
                 stop_reason: stop_reason_label,
                 prompt: prompt.clone(),
                 answer: answer.clone(),
-                summary: crate::loop_task::summarize_run_text(&answer),
+                summary: crate::scheduled_task::summarize_run_text(&answer),
                 goal_achieved,
                 started_at,
                 duration_ms: run_started.elapsed().as_millis() as i64,
@@ -634,28 +657,14 @@ pub async fn execute_loop_task(state: Arc<AppState>, task_id: String, task: Loop
 
     // 任务收尾通知：定时任务几乎总是「用户没在看」时跑完的，这正是系统通知
     // 最大的价值场景。与交互 run 同一帧、同一口径（见 broadcast_task_finished）。
-    super::broadcast_task_finished(&state, &session_id, &config.run_id, &result.stop_reason, &answer).await;
-}
-
-/// 历史里是否已经带着这段答复（取答复摘要的首段做判据，不做整段逐字比对）。
-///
-/// 判据用 `summarize_run_text` 的前 40 字。**两侧都要去掉全部空白再比**：摘要把
-/// 换行折叠成了空格，历史里的正文是原始的，「换行 vs 空格」逐字比永远不中 —— 于是
-/// 同一段答复会被重复注入一遍（上下文里出现两条一模一样的结论，模型会当两件事看）。
-/// 空答复直接判「有」：没有可携带的内容，不该为了一个空串往上下文里塞注入。
-fn loop_history_has_answer(history: &[ChatMessage], answer: &str) -> bool {
-    let probe = crate::loop_task::summarize_run_text(answer);
-    let needle: String = probe.chars().take(40).collect();
-    let needle: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
-    if needle.is_empty() {
-        return true;
-    }
-    history.iter().any(|m| {
-        m.role == crate::llm::Role::Assistant && {
-            let body: String = m.content_text().chars().filter(|c| !c.is_whitespace()).collect();
-            body.contains(&needle)
-        }
-    })
+    super::broadcast_task_finished(
+        &state,
+        &session_id,
+        &config.run_id,
+        &result.stop_reason,
+        &answer,
+    )
+    .await;
 }
 
 /// 任务自带附件 → 本轮输入（`file_refs` 走文本前缀，`image_urls` 走多模态）。
@@ -666,8 +675,8 @@ fn loop_history_has_answer(history: &[ChatMessage], answer: &str) -> bool {
 /// · 其余一律作为 `[附件: uploads/<name>]` 文本引用，保留完整相对路径，模型才能
 ///   用 `read` 真的读到字节（只给文件名的话工作区里根本没有这个名字）。
 fn task_attachment_inputs(
-    task: &LoopTask,
-    loop_dir: &std::path::Path,
+    task: &ScheduledTask,
+    scheduled_dir: &std::path::Path,
 ) -> (Vec<String>, Vec<String>) {
     let paths = task.attachment_paths.clone().unwrap_or_default();
     let types = task.attachment_types.clone().unwrap_or_default();
@@ -677,7 +686,7 @@ fn task_attachment_inputs(
         let declared = types.get(i).map(|s| s.as_str()).unwrap_or("file");
         let ext = crate::attachments::ext_of_name(rel);
         if declared == "image" && crate::attachments::is_image_attachment(&ext, "image") {
-            match crate::attachments::read_image_data_url(loop_dir, rel) {
+            match crate::attachments::read_image_data_url(scheduled_dir, rel) {
                 Some(url) => image_urls.push(url),
                 // 读不回来（超限 / 文件已被删）时退回文本引用，不能当它不存在。
                 None => file_refs.push(rel.clone()),
@@ -690,95 +699,218 @@ fn task_attachment_inputs(
 }
 
 /// 上一次执行结果的引擎注记（user 角色注入，与 `turn_boundary_note` 同一范式）。
-fn loop_carry_over_note(prev_run_id: &str, prev_answer: &str) -> String {
+///
+/// 【2026-12-24】入参从 `(runId, answer)` 换成**整条 run 详情**（`previous_run_detail`）：
+/// 改成「每轮只带上一轮」后，上下文里再没有其余轮次可以兜底，于是这一条必须自足 ——
+/// 上一轮**中断/出错**时没有答复正文，光给一句空答复等于告诉模型「上次什么都没做」，
+/// 模型无从知道「跑到哪一步断的、为什么断」。所以状态、错误原因、工具轨迹一并带上。
+///
+/// 工具轨迹用 `session::render_tool_trace` 渲染（与交互路径的 `tool_trace_summary`
+/// 同一份实现），不再额外拼一段 `turn_boundary_note`：那条注记的作用是给「跨轮历史里的
+/// 自述结论」打预防针，而这里已经没有任何 assistant 历史消息可被复述。
+fn scheduled_carry_over_note(prev: &serde_json::Value) -> String {
     const MAX_CHARS: usize = 4000;
-    let body: String = if prev_answer.chars().count() > MAX_CHARS {
-        let mut s: String = prev_answer.chars().take(MAX_CHARS).collect();
+    let get = |key: &str| prev.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let run_id = get("runId");
+    let status = get("status");
+    let stop_reason = get("stopReason");
+    let error = get("error");
+    let answer = get("answer");
+    let time = {
+        let t = get("time");
+        if t.is_empty() {
+            get("startedAt")
+        } else {
+            t
+        }
+    };
+
+    let id = if run_id.trim().is_empty() {
+        "上一次执行".to_string()
+    } else {
+        run_id.to_string()
+    };
+    let body: String = if answer.chars().count() > MAX_CHARS {
+        let mut s: String = answer.chars().take(MAX_CHARS).collect();
         s.push_str("\n…（上次答复较长，此处已截断）");
         s
     } else {
-        prev_answer.to_string()
+        answer.to_string()
     };
-    let id = if prev_run_id.trim().is_empty() { "上一次执行" } else { prev_run_id };
+
+    let mut head = format!("[Engine Injection · Not a User Message] 【上次执行结果】以下是本定时任务上一次自动执行（{id}）");
+    if !time.trim().is_empty() {
+        head.push_str(&format!("，完成于 {time}"));
+    }
+    head.push_str("的记录，由内核自动附带，**不是用户输入**。\n");
+
+    // 状态行：没有答复正文时它是模型唯一能知道「上次发生了什么」的线索。
+    let mut meta = String::new();
+    if !status.trim().is_empty() {
+        meta.push_str(&format!("- 状态：{status}\n"));
+    }
+    if !stop_reason.trim().is_empty() && stop_reason != "NONE" {
+        meta.push_str(&format!("- 结束原因：{stop_reason}\n"));
+    }
+    if !error.trim().is_empty() {
+        meta.push_str(&format!("- 错误：{error}\n"));
+    }
+
+    let trace = prev
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| crate::session::render_tool_trace(arr));
+
+    let outcome = if body.trim().is_empty() {
+        if status == "completed" {
+            "（上次执行正常结束，但没有产出任何答复正文）".to_string()
+        } else {
+            "（上次执行没有产出答复正文 —— 它没有跑完，见上面的状态与结束原因）".to_string()
+        }
+    } else {
+        format!("<<< 上次的最终答复\n{body}\n>>>")
+    };
+
     format!(
-        "[Engine Injection · Not a User Message] 【上次执行结果】以下是本定时任务上一次自动执行（{id}）\
-产出的最终答复，由内核自动附带，**不是用户输入**：\n<<<\n{body}\n>>>\n\
-本次执行请在此基础上继续推进：上次已经确认成立的结论不要重复验证；上次中断或遗留的未完成项先补齐再推进本次任务；\
-若本次任务指令与上次结论冲突，以本次指令为准。这段注入块不是你自己写的内容，回复里不要复述它的标题，也不要整段引用。"
+        "{head}{meta}<<<\n{outcome}\n>>>\n{}\n\
+         本次执行请在此基础上继续推进：上次已经确认成立的结论不要重复验证；上次中断或遗留的未完成项先补齐再推进本次任务；\
+         若本次任务指令与上次结论冲突，以本次指令为准。\
+         你看不到更早的执行记录 —— 需要更早的结论时请重新核实，不要凭印象假定。\
+         这段注入块不是你自己写的内容，回复里不要复述它的标题，也不要整段引用。",
+        trace.unwrap_or_default()
     )
 }
 
 #[cfg(test)]
 mod carry_over_tests {
-    use super::{loop_carry_over_note, loop_history_has_answer};
-    use crate::llm::ChatMessage;
+    use super::scheduled_carry_over_note;
+    use serde_json::json;
 
-    /// 历史里已经带着上次答复时不重复注入（同一段答复不该在上下文里出现两遍）。
-    #[test]
-    fn history_probe_matches_on_collapsed_prefix() {
-        // 历史里是原始多行正文，探针是折叠后的摘要前缀 —— 两者必须能对上
-        let history = vec![
-            ChatMessage::user("[Engine Injection · Not a User Message] 上一轮记录"),
-            ChatMessage::assistant("第一行\n\n第二行：结论已经给出"),
-        ];
-        assert!(loop_history_has_answer(&history, "第一行\n\n第二行：结论已经给出"));
-        // 换了内容当然判不中
-        assert!(!loop_history_has_answer(&history, "完全不同的答复"));
-        // 空答复 = 没有可携带的内容，不该为此注入
-        assert!(loop_history_has_answer(&history, "   "));
-        // 只有 user 角色里有这段文字也不算「已经有了」
-        let only_user = vec![ChatMessage::user("第一行 第二行：结论已经给出")];
-        assert!(!loop_history_has_answer(&only_user, "第一行\n\n第二行：结论已经给出"));
-    }
-
-    /// 注入块必须自证是引擎上下文（防模型复述成自己的话），并带上「上次」语义与截断。
+    /// 【2026-12-24 改口径】注入块必须自证是引擎上下文（防模型复述成自己的话），带「上次」
+    /// 语义与截断，并且**上下文里再没有别的轮次**这件事必须明说 —— 否则模型会以为更早的
+    /// 结论还在上下文里，凭印象假定。
     #[test]
     fn carry_over_note_is_engine_marked_and_truncated() {
-        let note = loop_carry_over_note("loop-abcd1234", "上次的结论：已完成 A");
-        assert!(note.starts_with("[Engine Injection · Not a User Message]"), "{note}");
+        let note = scheduled_carry_over_note(&json!({
+            "runId": "scheduled-abcd1234",
+            "status": "completed",
+            "stopReason": "Completed",
+            "time": "2026-12-24T01:00:00Z",
+            "answer": "上次的结论：已完成 A",
+        }));
+        assert!(
+            note.starts_with("[Engine Injection · Not a User Message]"),
+            "{note}"
+        );
         assert!(note.contains("【上次执行结果】"));
-        assert!(note.contains("loop-abcd1234"));
+        assert!(note.contains("scheduled-abcd1234"));
         assert!(note.contains("上次的结论：已完成 A"));
         assert!(note.contains("不是用户输入"));
-        assert!(note.contains("不要复述它的标题"), "必须明说不得复述: {note}");
+        assert!(
+            note.contains("不要复述它的标题"),
+            "必须明说不得复述: {note}"
+        );
+        assert!(
+            note.contains("你看不到更早的执行记录"),
+            "必须明说上下文里没有更早的轮次，否则模型会凭印象假定: {note}"
+        );
 
         let huge = "字".repeat(5000);
-        let truncated = loop_carry_over_note("", &huge);
-        assert!(truncated.contains("此处已截断"), "超长答复必须截断而不是整段塞进上下文");
-        // 注入块体积必须有界：答复正文上限 4000 字 + 固定说明文案（约 300 字）
-        assert!(truncated.chars().count() < 4600, "注入块体积必须有界: {}", truncated.chars().count());
+        let truncated = scheduled_carry_over_note(&json!({
+            "runId": "",
+            "status": "completed",
+            "answer": huge,
+        }));
+        assert!(
+            truncated.contains("此处已截断"),
+            "超长答复必须截断而不是整段塞进上下文"
+        );
+        // 注入块体积必须有界：答复正文上限 4000 字 + 固定说明文案
+        assert!(
+            truncated.chars().count() < 4700,
+            "注入块体积必须有界: {}",
+            truncated.chars().count()
+        );
         assert!(truncated.contains("上一次执行"), "空 runId 要有兜底文案");
+    }
+
+    /// 【2026-12-24 P0】上一轮**中断/出错**（没有答复正文）时，注入块必须如实交代
+    /// 状态 / 错误 / 工具轨迹 —— 改成「只带上一轮」后，再没有其余轮次能兜底，光给一句
+    /// 空答复等于告诉模型「上次什么都没做」，模型无从知道跑到哪一步断的、为什么断。
+    #[test]
+    fn carry_over_note_reports_an_interrupted_previous_run() {
+        let note = scheduled_carry_over_note(&json!({
+            "runId": "scheduled-deadbeef",
+            "status": "interrupted",
+            "stopReason": "MaxTurns",
+            "error": "轮次用尽",
+            "answer": "",
+            "steps": [
+                { "tool": "bash", "ok": true, "summary": "cargo test 通过" },
+                { "tool": "read", "ok": false, "summary": "文件不存在" },
+            ],
+        }));
+        assert!(note.contains("interrupted"), "必须带状态: {note}");
+        assert!(note.contains("MaxTurns"), "必须带结束原因: {note}");
+        assert!(note.contains("轮次用尽"), "必须带错误原因: {note}");
+        assert!(
+            note.contains("没有产出答复正文"),
+            "空答复要说清是「没跑完」而不是「什么都没做」: {note}"
+        );
+        assert!(note.contains("bash（成功）"), "必须带工具轨迹: {note}");
+        assert!(note.contains("read（失败）"), "必须带失败的工具: {note}");
+        assert!(
+            note.contains("【上一轮实际执行的工具记录】"),
+            "工具轨迹必须走与交互路径同一份渲染: {note}"
+        );
+    }
+
+    /// 首轮（任务从未执行过）不该有任何注入：调度器拿不到 `previous_run_detail` 就直接
+    /// 跳过，这里钉的是「真给了空详情也不会崩，且不会谎报上次执行过」。
+    #[test]
+    fn carry_over_note_tolerates_a_sparse_detail() {
+        let note = scheduled_carry_over_note(&json!({}));
+        assert!(note.contains("上一次执行"), "缺字段也要有兜底文案: {note}");
+        assert!(!note.contains("错误："), "没有错误字段就不该出现错误行: {note}");
     }
 
     /// 定时任务指令行首的 `/agent` 必须真的走直调委派，而不是被当成普通提示词。
     ///
     /// WHY: 指令区与聊天输入框共用同一个 `/` 补全，选中子代理会把 `/name ` 写到行首。
     /// 这条路径原先只调 `agent.run(...)`（永远传 `None`），于是行首的 /name 整串进了
-    /// 主代理的提示词 —— 界面上明明选了子代理，实际一次都没委派。`execute_loop_task`
+    /// 主代理的提示词 —— 界面上明明选了子代理，实际一次都没委派。`execute_scheduled_task`
     /// 需要完整 `AppState`，行为无法在单测里跑起来，所以这里钉源码接线：解析在
     /// `run_workspace` 被 config 拿走之前，且最终调用的是 `run_with_direct_subagent`。
     ///
     /// 探针在运行时拼接：`include_str!` 会把本测试自己也读进来，写成字面量会匹配到
     /// 断言自身而永远为真（仓库里 `both_forwarders_...` 已因同样的原因踩过）。
     #[test]
-    fn loop_prompt_routes_a_leading_agent_mention_to_direct_delegation() {
-        let src = include_str!("loop_runner.rs");
+    fn scheduled_prompt_routes_a_leading_agent_mention_to_direct_delegation() {
+        let src = include_str!("scheduled_runner.rs");
         let body = {
-            let start = src.find("pub async fn execute_loop_task(").expect("execute_loop_task missing");
-            let end = src[start..].find("#[cfg(test)]").map(|i| start + i).unwrap_or(src.len());
+            let start = src
+                .find("pub async fn execute_scheduled_task(")
+                .expect("execute_scheduled_task missing");
+            let end = src[start..]
+                .find("#[cfg(test)]")
+                .map(|i| start + i)
+                .unwrap_or(src.len());
             &src[start..end]
         };
         let parse_call = format!("{}::parse(&prompt, &run_workspace)", "DirectSubagent");
-        let run_call = format!("{}(&config, history, frame_tx, cancel, direct_subagent)", "run_with_direct_subagent");
+        let run_call = format!(
+            "{}(&config, history, frame_tx, cancel, direct_subagent)",
+            "run_with_direct_subagent"
+        );
         let plain_run = format!("agent.run(&config, history, frame_tx, cancel)");
 
         assert!(
             body.contains(&parse_call),
-            "loop must parse a leading /agent from the task prompt before the workspace moves into config"
+            "scheduled must parse a leading /agent from the task prompt before the workspace moves into config"
         );
         assert!(
             body.contains(&run_call),
-            "loop must hand the parsed route to run_with_direct_subagent"
+            "scheduled must hand the parsed route to run_with_direct_subagent"
         );
         assert!(
             !body.contains(&plain_run),
@@ -794,18 +926,23 @@ mod carry_over_tests {
     ///
     /// WHY: 旧实现把「未设置（`None`）」当成「放行全部已启用连接器」（`gate: None`），
     /// 于是用户「创建定时任务时一个连接器都没选，执行时所有已启用连接器全被选中」。
-    /// `execute_loop_task` 需要完整 `AppState`、跑不起来，所以这里钉源码接线：
+    /// `execute_scheduled_task` 需要完整 `AppState`、跑不起来，所以这里钉源码接线：
     ///   · 连接器轴用 `unwrap_or_default()` 把未设置归一成空集；
     ///   · 工具门**始终**按这条轴收窄（`with_mcp_servers(Some(..))`），不再有「没选集就
     ///     不建 gate」的分支。
     /// 探针在运行时拼接 + 去空白：源码里是折行写法，且 `include_str!` 会把本测试自己也
     /// 读进来（写成字面量会匹配到断言自身而永远为真，见上面那条测试的说明）。
     #[test]
-    fn loop_connector_gate_is_fail_closed() {
-        let src = include_str!("loop_runner.rs");
+    fn scheduled_connector_gate_is_fail_closed() {
+        let src = include_str!("scheduled_runner.rs");
         let body = {
-            let start = src.find("pub async fn execute_loop_task(").expect("execute_loop_task missing");
-            let end = src[start..].find("#[cfg(test)]").map(|i| start + i).unwrap_or(src.len());
+            let start = src
+                .find("pub async fn execute_scheduled_task(")
+                .expect("execute_scheduled_task missing");
+            let end = src[start..]
+                .find("#[cfg(test)]")
+                .map(|i| start + i)
+                .unwrap_or(src.len());
             &src[start..end]
         };
         let compact: String = body.split_whitespace().collect();
@@ -828,6 +965,90 @@ mod carry_over_tests {
         assert!(
             !compact.contains("None=>None"),
             "不得再有「没选集就不建 gate（= 放行全部已启用连接器）」的分支"
+        );
+    }
+
+    /// 【2026-12-24 用户报障 · P0】定时任务每轮**只带上一轮**，不得回放整个运行时会话。
+    ///
+    /// WHY: `runtime_session_id` 首次执行时生成并持久化，同一 taskId 的历次执行全部追加进
+    /// 同一个会话文件。旧实现每轮 `store.to_chat_messages(session, window)`（默认 30 条 ≈
+    /// 最近 15 轮完整问答）→ 跑几个月后 token 线性膨胀、早期结论互相矛盾，主任务目标漂移。
+    ///
+    /// `execute_scheduled_task` 需要完整 `AppState`、跑不起来，所以钉源码接线：
+    ///   · 历史里**不得**再出现 `to_chat_messages` / `last_tool_trace`（会话级回放）；
+    ///   · 必须走 `previous_run_detail`（严格最近一次，含状态/错误/工具轨迹）；
+    ///   · 本轮指令必须排在注记**之后**（注记是 user 角色引擎文本，排在最后会被当成本轮要
+    ///     回答的问题）。
+    /// 探针在运行时拼接 + 去空白 + **先剥掉注释**（`include_str!` 会把本测试自己也读进来，
+    /// 写成字面量会匹配到断言自身而永远为真；而不剥注释的话，`execute_scheduled_task` 顶部那段
+    /// 解释 WHY 的注释里就带着 `to_chat_messages` 字样，反例锁会被注释误触发）。
+    #[test]
+    fn scheduled_history_carries_only_the_previous_run() {
+        let src = include_str!("scheduled_runner.rs");
+        let body = {
+            let start = src
+                .find("pub async fn execute_scheduled_task(")
+                .expect("execute_scheduled_task missing");
+            let end = src[start..]
+                .find("#[cfg(test)]")
+                .map(|i| start + i)
+                .unwrap_or(src.len());
+            &src[start..end]
+        };
+        // 剥掉 `//` 行注释与 `/* … */` 块注释，只留真实代码。
+        let mut code = String::with_capacity(body.len());
+        let mut rest = body;
+        while let Some(open) = rest.find("/*") {
+            code.push_str(&rest[..open]);
+            match rest[open + 2..].find("*/") {
+                Some(close) => rest = &rest[open + 2 + close + 2..],
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        code.push_str(rest);
+        let code: String = code
+            .lines()
+            .map(|l| match l.find("//") {
+                Some(i) => &l[..i],
+                None => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact: String = code.split_whitespace().collect();
+
+        // 反例锁：会话级回放一旦回来就红。
+        let replay_all = format!("{}.{}(", "store", "to_chat_messages");
+        assert!(
+            !compact.contains(&replay_all),
+            "定时任务不得再回放整个运行时会话历史（那正是目标漂移的根因）"
+        );
+        let session_trace = format!("{}.{}(", "store", "last_tool_trace");
+        assert!(
+            !compact.contains(&session_trace),
+            "会话级「最后一条 ASSISTANT 的工具轨迹」不得再用：它取的是窗口里最近一条，不是上一轮"
+        );
+        let legacy = format!("{}(&task_id)", "last_run_answer");
+        assert!(
+            !compact.contains(&legacy),
+            "旧口径会跳过没有正文的中断轮回溯到更早一轮；只带上一轮时必须严格取最近一次"
+        );
+
+        // 正例锁：必须走 previous_run_detail，且注记排在本轮指令之前。
+        let prev_detail = format!("{}.{}(&task_id)", "scheduled_scheduler", "previous_run_detail");
+        assert!(
+            compact.contains(&prev_detail),
+            "必须走 previous_run_detail（严格最近一次，带状态/错误/工具轨迹）"
+        );
+        let note_push = "history.push(ChatMessage::user(scheduled_carry_over_note(&prev)))";
+        let prompt_push = "history.push(ChatMessage::user(prompt.clone()))";
+        let note_at = compact.find(note_push).expect("必须注入上一轮结果注记");
+        let prompt_at = compact.find(prompt_push).expect("必须把本轮指令放进历史");
+        assert!(
+            note_at < prompt_at,
+            "上一轮注记必须排在**本轮指令之前**：排在最后会被模型当成本轮要回答的问题"
         );
     }
 }

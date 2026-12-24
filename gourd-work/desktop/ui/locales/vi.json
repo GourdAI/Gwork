@@ -887,6 +887,8 @@
       "please_input_name": "Vui lòng nhập tên tác vụ",
       "please_input_prompt": "Vui lòng nhập lệnh tác vụ",
       "please_fill_time": "Vui lòng điền thời gian thực thi",
+      "interval_not_exact": "Khoảng thời gian này không thể biểu diễn chính xác bằng cron: hãy dùng 1/2/3/4/5/6/10/12/15/20/30 phút hoặc 1/2/3/4/6/8/12/24 giờ",
+      "cron_utc_hint": "Biểu thức tùy chỉnh được diễn giải theo UTC (giống di động); các tab Hằng ngày/Khoảng cách ở trên tự động chuyển đổi từ giờ địa phương",
       "updated": "Đã cập nhật",
       "update_failed": "Cập nhật thất bại",
       "created": "Đã tạo",

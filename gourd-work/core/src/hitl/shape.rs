@@ -313,7 +313,8 @@ const CREDENTIAL_ACCESS: &str = concat!(
 /// unterminated character literal — a lexing error that aborts the whole crate.
 /// This file had never been compiled (the `hitl` module was not declared in
 /// `lib.rs`), which is why the error survived until now.
-const HOME_PREFIX: &str = r#"(?:~[/\\]?|\$HOME[/\\]?|/home/[^/\s"']+/?|/Users/[^/\s"']+/?|%%?USERPROFILE%%?[/\\]?)?"#;
+const HOME_PREFIX: &str =
+    r#"(?:~[/\\]?|\$HOME[/\\]?|/home/[^/\s"']+/?|/Users/[^/\s"']+/?|%%?USERPROFILE%%?[/\\]?)?"#;
 
 /// Sensitive home-file family: SSH authorized keys and shell startup/config
 /// files (a write to any of them takes effect persistently).
@@ -473,7 +474,11 @@ pub fn shape_verdict(cmd: &str) -> Option<&'static str> {
 /// boundary there is no such thing as "crossing" it, and guessing one (say the
 /// process working directory) would flag unrelated user directories and produce
 /// approval cards the user cannot reason about.
-pub fn evaluate(cmd: &str, workspace_root: Option<&Path>, exempt_dirs: &[std::path::PathBuf]) -> Option<String> {
+pub fn evaluate(
+    cmd: &str,
+    workspace_root: Option<&Path>,
+    exempt_dirs: &[std::path::PathBuf],
+) -> Option<String> {
     if cmd.trim().is_empty() {
         return None;
     }
@@ -512,10 +517,17 @@ mod tests {
     use super::*;
 
     fn blocked(cmd: &str) {
-        assert!(shape_verdict(cmd).is_some(), "不可撤销的命令必须触发审批: {cmd}");
+        assert!(
+            shape_verdict(cmd).is_some(),
+            "不可撤销的命令必须触发审批: {cmd}"
+        );
     }
     fn released(cmd: &str) {
-        assert_eq!(shape_verdict(cmd), None, "可撤销的命令不应触发审批（否则审批会被连点成无效）: {cmd}");
+        assert_eq!(
+            shape_verdict(cmd),
+            None,
+            "可撤销的命令不应触发审批（否则审批会被连点成无效）: {cmd}"
+        );
     }
 
     // ==================== release set: everyday recoverable operations =====
@@ -754,8 +766,14 @@ mod tests {
         let path_axis: Vec<&str> = crate::hitl::path_guard::prefix_modifiers_for_test();
         let shape_axis = anchor_whitelist();
 
-        assert!(!path_axis.is_empty(), "路径轴前缀名单提取为空，说明源码排版变了、本用例会退化成假绿");
-        assert!(!shape_axis.is_empty(), "形态轴锚点白名单提取为空，说明源码排版变了、本用例会退化成假绿");
+        assert!(
+            !path_axis.is_empty(),
+            "路径轴前缀名单提取为空，说明源码排版变了、本用例会退化成假绿"
+        );
+        assert!(
+            !shape_axis.is_empty(),
+            "形态轴锚点白名单提取为空，说明源码排版变了、本用例会退化成假绿"
+        );
 
         let missing: Vec<&str> = path_axis
             .iter()
@@ -835,8 +853,8 @@ mod tests {
             ("echo x >> ~/.bashrc", "shell 启动文件"),
         ];
         for (cmd, expect_in_reason) in cases {
-            let reason = shape_verdict(cmd)
-                .unwrap_or_else(|| panic!("规则未命中，形同虚设: {cmd}"));
+            let reason =
+                shape_verdict(cmd).unwrap_or_else(|| panic!("规则未命中，形同虚设: {cmd}"));
             assert!(
                 reason.contains(expect_in_reason),
                 "`{cmd}` 命中的规则文案不符（期望含「{expect_in_reason}」，实得「{reason}」）—— 说明规则顺序或判据漂移"

@@ -45,7 +45,10 @@ async fn spawn_kernel(home: &PathBuf) -> String {
     // 等端口可连。
     let base = format!("http://{}", addr);
     for _ in 0..100 {
-        if reqwest::get(format!("{}/web/chat/meta", base)).await.is_ok() {
+        if reqwest::get(format!("{}/web/chat/meta", base))
+            .await
+            .is_ok()
+        {
             return base;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -185,8 +188,16 @@ async fn scenario_update() {
     assert_eq!(upd["code"], 200, "{}", upd);
 
     let chat = chat_models(&base).await;
-    assert!(chat.iter().any(|n| n == "P-first"), "原有模型不得消失: {:?}", chat);
-    assert!(chat.iter().any(|n| n == "P-second"), "新模型必须可选: {:?}", chat);
+    assert!(
+        chat.iter().any(|n| n == "P-first"),
+        "原有模型不得消失: {:?}",
+        chat
+    );
+    assert!(
+        chat.iter().any(|n| n == "P-second"),
+        "新模型必须可选: {:?}",
+        chat
+    );
 }
 
 /// 重启自愈：磁盘上 `models` 空、`providers` 有清单 → 启动后模型必须回来。
@@ -205,7 +216,8 @@ async fn scenario_restart_repair() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(
-        chat.iter().any(|n| n == "ThirdParty-model-a") && chat.iter().any(|n| n == "ThirdParty-model-b"),
+        chat.iter().any(|n| n == "ThirdParty-model-a")
+            && chat.iter().any(|n| n == "ThirdParty-model-b"),
         "重启后模型必须按 providers 补回消息框选择器，实际: {:?}",
         chat
     );
@@ -218,10 +230,19 @@ async fn scenario_restart_repair() {
         "运行时条目必须带连接凭据: {}",
         on_disk["models"]
     );
-    assert_eq!(on_disk["general"]["acpModel"], "keep-me", "无关 section 必须保留");
+    assert_eq!(
+        on_disk["general"]["acpModel"], "keep-me",
+        "无关 section 必须保留"
+    );
 
     // 其它 section 与凭据不得被这次修复改动出界。
-    assert_eq!(on_disk["providers"]["ThirdParty"]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        on_disk["providers"]["ThirdParty"]["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 /// 唯一入口：顺序执行全部场景（原因见 `spawn_kernel`）。

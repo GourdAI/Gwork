@@ -887,6 +887,8 @@
       "please_input_name": "Por favor, introduce el nombre de la tarea",
       "please_input_prompt": "Por favor, introduce la instrucción de la tarea",
       "please_fill_time": "Por favor, rellena la hora de ejecución",
+      "interval_not_exact": "Este intervalo no se puede expresar exactamente en cron: use 1/2/3/4/5/6/10/12/15/20/30 minutos o 1/2/3/4/6/8/12/24 horas",
+      "cron_utc_hint": "Las expresiones personalizadas se interpretan en UTC (igual que en móvil); las pestañas Diario/Intervalo convierten automáticamente desde su hora local",
       "updated": "Actualizado",
       "update_failed": "Error al actualizar",
       "created": "Creado",

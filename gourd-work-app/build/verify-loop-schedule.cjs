@@ -1,6 +1,6 @@
 'use strict';
 /* ===== build/verify-loop-schedule.cjs =====
- * 定时任务调度换算（utils/loop-schedule.ts）的真值表回归。
+ * 定时任务调度换算（utils/scheduled-schedule.ts）的真值表回归。
  *
  * 直接转译并执行源码本身（不复制实现），覆盖：
  *  1) 本地时:分 → UTC cron（内核按 UTC 求下一次触发，桌面端历史实现漏了这层换算）；
@@ -16,7 +16,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const ts = require('typescript');
 
-const SRC_PATH = path.join(__dirname, '..', 'utils', 'loop-schedule.ts');
+const SRC_PATH = path.join(__dirname, '..', 'utils', 'scheduled-schedule.ts');
 const SRC = fs.readFileSync(SRC_PATH, 'utf8');
 const JS = ts.transpileModule(SRC, {
 	compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -35,7 +35,7 @@ function check(name, fn) {
 	console.log('  ok - ' + name);
 }
 
-console.log('[loop-schedule]');
+console.log('[scheduled-schedule]');
 
 check('parseHm / formatHm 往返与非法输入', () => {
 	assert.equal(S.parseHm('00:00'), 0);
@@ -114,6 +114,31 @@ check('buildIntervalCron / parse 往返', () => {
 	assert.equal(shape.kind, 'workday');
 	assert.equal(S.buildIntervalCron(0, 'daily'), '');
 	assert.equal(S.buildIntervalCron(-5, 'daily'), '');
+});
+
+check('间隔可精确表达性：只有 cron 能精确表达的间隔才允许落盘', () => {
+	// 实测（cron 0.12.1）：`0 */7 * ? * *` 会出现 4 分钟尾巴；`0 */45` 是 45/15 交替；
+	// `0 */90` 与 `0 */120` 都退化成「每小时」—— 用户看到的「频率不对」正是它们。
+	const exact = [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440];
+	for (const n of exact) assert.equal(S.intervalIsExact(n), true, n + ' 应可精确表达');
+	for (const n of [7, 45, 90, 100, 300, 0, -5, 2.5]) assert.equal(S.intervalIsExact(n), false, n + ' 不该被当成可精确表达');
+
+	// N ≥ 60 且整除 60 → 小时位步进；否则分钟位步进
+	assert.equal(S.buildIntervalCron(60, 'daily'), '0 0 */1 ? * *');
+	assert.equal(S.buildIntervalCron(120, 'daily'), '0 0 */2 ? * *');
+	assert.equal(S.buildIntervalCron(1440, 'daily'), '0 0 */24 ? * *');
+	// 不能精确表达 → 空串（调用方必须报错，绝不悄悄落一个频率不对的表达式）
+	assert.equal(S.buildIntervalCron(90, 'daily'), '');
+	assert.equal(S.buildIntervalCron(45, 'daily'), '');
+	assert.equal(S.buildIntervalCron(7, 'daily'), '');
+
+	// 反解析：小时位步进认得；不能精确表达的旧表达式一律不认（回落原文案展示）
+	const hourly = S.parseCron('0 0 */2 ? * *');
+	assert.equal(hourly.mode, 'interval');
+	assert.equal(hourly.minutes, 120);
+	for (const raw of ['0 */45 * ? * *', '0 */90 * ? * *', '0 */7 * ? * *', '0 0 */5 ? * *']) {
+		assert.equal(S.parseCron(raw).mode, '', 'must not claim a wrong frequency: ' + raw);
+	}
 });
 
 check('buildOnceCron 用 UTC 日/月且可往返', () => {

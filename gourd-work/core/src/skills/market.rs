@@ -132,7 +132,13 @@ pub struct HttpResult {
 impl HttpResult {
     /// Transport-level failure (Java: the `HttpUtils` call threw).
     pub fn transport_error(msg: impl Into<String>) -> Self {
-        Self { status: 0, body: Vec::new(), content_type: None, location: None, error: Some(msg.into()) }
+        Self {
+            status: 0,
+            body: Vec::new(),
+            content_type: None,
+            location: None,
+            error: Some(msg.into()),
+        }
     }
     pub fn is_ok(&self) -> bool {
         self.error.is_none() && (200..300).contains(&self.status)
@@ -199,14 +205,25 @@ impl MarketHttp for ReqwestMarketHttp {
             FetchKind::Download => (&self.api, std::time::Duration::from_secs(120)),
             FetchKind::Icon => (&self.icon, std::time::Duration::from_secs(15)),
         };
-        let req = client.get(url).timeout(timeout).header("User-Agent", USER_AGENT);
+        let req = client
+            .get(url)
+            .timeout(timeout)
+            .header("User-Agent", USER_AGENT);
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => return HttpResult::transport_error(classify_reqwest_error(&e)),
         };
         let status = resp.status().as_u16();
-        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(String::from);
-        let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from);
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         // The icon proxy caps the body while streaming; everything else reads
         // it whole (Java `bodyAsBytes`) but still under a hard ceiling.
         let cap = match kind {
@@ -215,7 +232,13 @@ impl MarketHttp for ReqwestMarketHttp {
             FetchKind::Api => MAX_API_BODY_BYTES,
         };
         match read_capped(resp, cap).await {
-            Ok(Some(body)) => HttpResult { status, body, content_type, location, error: None },
+            Ok(Some(body)) => HttpResult {
+                status,
+                body,
+                content_type,
+                location,
+                error: None,
+            },
             Ok(None) => HttpResult::transport_error("response body too large"),
             Err(e) => HttpResult::transport_error(classify_reqwest_error(&e)),
         }
@@ -363,7 +386,11 @@ pub struct MarketCategory {
 
 impl MarketCategory {
     pub fn new(key: &str, name: &str, name_zh: &str) -> Self {
-        Self { key: key.into(), name: name.into(), name_zh: name_zh.into() }
+        Self {
+            key: key.into(),
+            name: name.into(),
+            name_zh: name_zh.into(),
+        }
     }
 }
 
@@ -389,7 +416,13 @@ pub trait Market: Send + Sync {
     }
 
     async fn trending(&self, cursor: &str, limit: i64, category: &str) -> MarketResult<MarketPage>;
-    async fn search(&self, query: &str, cursor: &str, limit: i64, category: &str) -> MarketResult<MarketPage>;
+    async fn search(
+        &self,
+        query: &str,
+        cursor: &str,
+        limit: i64,
+        category: &str,
+    ) -> MarketResult<MarketPage>;
     async fn detail(&self, slug: &str) -> MarketResult<MarketDetail>;
 
     /// Download + unpack into `skills_dir`. Returns the display name, which the
@@ -410,7 +443,9 @@ pub trait Market: Send + Sync {
 /// everything outside `[a-zA-Z0-9._-]`.
 pub fn default_install_dir_name(slug: &str) -> String {
     if is_qualified_slug(slug) {
-        slug.chars().map(|c| if c == '@' || c == '/' { '_' } else { c }).collect()
+        slug.chars()
+            .map(|c| if c == '@' || c == '/' { '_' } else { c })
+            .collect()
     } else {
         strip_to_slug_chars(slug)
     }
@@ -465,7 +500,9 @@ pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.as_bytes() {
         match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'*' | b'_' => out.push(*b as char),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'*' | b'_' => {
+                out.push(*b as char)
+            }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{:02X}", b)),
         }
@@ -492,7 +529,10 @@ fn jstr(node: &Value, key: &str) -> Option<String> {
 fn jnum(node: &Value, key: &str) -> i64 {
     match node.get(key) {
         None | Some(Value::Null) => 0,
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         Some(Value::Bool(b)) => i64::from(*b),
         _ => 0,
@@ -547,8 +587,7 @@ async fn fetch_json(http: &dyn MarketHttp, url: &str, err_prefix: &str) -> Marke
     if !r.is_ok() {
         return Err(format!("{}{}", err_prefix, r.failure_reason()));
     }
-    serde_json::from_slice::<Value>(&r.body)
-        .map_err(|e| format!("{}{}", err_prefix, e))
+    serde_json::from_slice::<Value>(&r.body).map_err(|e| format!("{}{}", err_prefix, e))
 }
 
 // ─── SkillHub (default market) ───────────────────────────────────────────────
@@ -610,7 +649,11 @@ impl SkillhubMarket {
         let next_cursor = next_cursor_for(items.is_empty(), page, page_size, total);
         // The category filter is applied server-side by this upstream, so the
         // controller must not filter the page a second time.
-        Ok(MarketPage { items, next_cursor, filtered: has_category })
+        Ok(MarketPage {
+            items,
+            next_cursor,
+            filtered: has_category,
+        })
     }
 
     /// `detailQualified` — the upstream detail endpoint rejects `@owner/slug`
@@ -678,13 +721,22 @@ fn parse_skillhub_skills(data: &Value) -> Vec<MarketItem> {
         let downloads = jnum(node, "downloads");
         let owner = jstr(node, "ownerName")
             .filter(|s| !s.is_empty())
-            .or_else(|| node.get("namespace").filter(|n| !n.is_null()).and_then(|n| jstr(n, "handle")));
-        let desc = first_non_empty([jstr(node, "description_zh").as_ref(), jstr(node, "description").as_ref()]);
+            .or_else(|| {
+                node.get("namespace")
+                    .filter(|n| !n.is_null())
+                    .and_then(|n| jstr(n, "handle"))
+            });
+        let desc = first_non_empty([
+            jstr(node, "description_zh").as_ref(),
+            jstr(node, "description").as_ref(),
+        ]);
         let url = first_non_empty([jstr(node, "homepage").as_ref()])
             .unwrap_or_else(|| format!("https://skillhub.cn/skills/{}", slug));
 
         out.push(MarketItem {
-            display_name: Some(first_non_empty([jstr(node, "name").as_ref()]).unwrap_or_else(|| slug.clone())),
+            display_name: Some(
+                first_non_empty([jstr(node, "name").as_ref()]).unwrap_or_else(|| slug.clone()),
+            ),
             name: slug.clone(),
             summary: desc.clone(),
             description: desc,
@@ -764,14 +816,22 @@ impl Market for SkillhubMarket {
     }
 
     async fn trending(&self, cursor: &str, limit: i64, category: &str) -> MarketResult<MarketPage> {
-        self.fetch_paged(None, cursor, limit, category, "获取热门技能失败: ").await
+        self.fetch_paged(None, cursor, limit, category, "获取热门技能失败: ")
+            .await
     }
 
-    async fn search(&self, query: &str, cursor: &str, limit: i64, category: &str) -> MarketResult<MarketPage> {
+    async fn search(
+        &self,
+        query: &str,
+        cursor: &str,
+        limit: i64,
+        category: &str,
+    ) -> MarketResult<MarketPage> {
         if query.is_empty() {
             return self.trending(cursor, limit, category).await;
         }
-        self.fetch_paged(Some(query), cursor, limit, category, "搜索技能失败: ").await
+        self.fetch_paged(Some(query), cursor, limit, category, "搜索技能失败: ")
+            .await
     }
 
     async fn detail(&self, slug: &str) -> MarketResult<MarketDetail> {
@@ -790,7 +850,10 @@ impl Market for SkillhubMarket {
             return Err(format!("技能不存在: {}", slug));
         };
         let resolved = jstr(skill, "slug").unwrap_or_else(|| slug.to_string());
-        let summary = first_non_empty([jstr(skill, "summary_zh").as_ref(), jstr(skill, "summary").as_ref()]);
+        let summary = first_non_empty([
+            jstr(skill, "summary_zh").as_ref(),
+            jstr(skill, "summary").as_ref(),
+        ]);
         let stats = skill.get("stats").cloned().unwrap_or(Value::Null);
         let owner = root.get("owner").and_then(|o| jstr(o, "handle"));
         let version = root.get("latestVersion").and_then(|v| jstr(v, "version"));
@@ -866,7 +929,11 @@ impl Market for SkillhubMarket {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| effective.clone());
 
-        let download_url = format!("{}/api/v1/download?slug={}", SKILLHUB_BASE, url_encode(&download_slug));
+        let download_url = format!(
+            "{}/api/v1/download?slug={}",
+            SKILLHUB_BASE,
+            url_encode(&download_slug)
+        );
         run_install(
             self.http.as_ref(),
             &download_url,
@@ -910,7 +977,9 @@ fn parse_clawhub_items(arr: &[Value]) -> Vec<MarketItem> {
         out.push(MarketItem {
             display_name: jstr(node, "displayName"),
             summary: jstr(node, "summary"),
-            description: jstr(node, "description").as_deref().and_then(strip_skill_md_frontmatter),
+            description: jstr(node, "description")
+                .as_deref()
+                .and_then(strip_skill_md_frontmatter),
             owner_handle: jstr(node, "ownerHandle"),
             version: clawhub_latest_version(node),
             installs: jnum(&stats, "installsCurrent"),
@@ -954,8 +1023,16 @@ pub fn strip_skill_md_frontmatter(text: &str) -> Option<String> {
         }
         let line_end = after >= bytes.len() || bytes[after] == b'\n';
         if line_end {
-            let rest = if after >= bytes.len() { "" } else { text[after + 1..].trim_start() };
-            return if rest.is_empty() { None } else { Some(rest.to_string()) };
+            let rest = if after >= bytes.len() {
+                ""
+            } else {
+                text[after + 1..].trim_start()
+            };
+            return if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
         }
         search = close + 4; // `---foo` body line: keep looking for the real close
     }
@@ -964,7 +1041,11 @@ pub fn strip_skill_md_frontmatter(text: &str) -> Option<String> {
 
 /// `extractLatestVersion`: `latestVersion.version`, falling back to `tags.latest`.
 pub fn clawhub_latest_version(node: &Value) -> Option<String> {
-    if let Some(v) = node.get("latestVersion").filter(|n| !n.is_null()).and_then(|lv| jstr(lv, "version")) {
+    if let Some(v) = node
+        .get("latestVersion")
+        .filter(|n| !n.is_null())
+        .and_then(|lv| jstr(lv, "version"))
+    {
         if !v.is_empty() {
             return Some(v);
         }
@@ -984,7 +1065,12 @@ impl Market for ClawhubMarket {
         ""
     }
 
-    async fn trending(&self, cursor: &str, limit: i64, _category: &str) -> MarketResult<MarketPage> {
+    async fn trending(
+        &self,
+        cursor: &str,
+        limit: i64,
+        _category: &str,
+    ) -> MarketResult<MarketPage> {
         // clawhub ignores page/offset and only honours a cursor; `sort=trending`
         // suppresses `nextCursor`, so no sort parameter is sent (Java parity).
         let mut url = format!("{}/api/v1/skills?limit={}", CLAWHUB_BASE, limit);
@@ -996,15 +1082,34 @@ impl Market for ClawhubMarket {
         if root.get("error").is_some() {
             return Err(jstr(&root, "message").unwrap_or_else(|| "upstream error".into()));
         }
-        let items = root.get("items").and_then(|i| i.as_array()).map(|a| parse_clawhub_items(a)).unwrap_or_default();
-        Ok(MarketPage { items, next_cursor: jstr(&root, "nextCursor"), filtered: false })
+        let items = root
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map(|a| parse_clawhub_items(a))
+            .unwrap_or_default();
+        Ok(MarketPage {
+            items,
+            next_cursor: jstr(&root, "nextCursor"),
+            filtered: false,
+        })
     }
 
-    async fn search(&self, query: &str, cursor: &str, limit: i64, _category: &str) -> MarketResult<MarketPage> {
+    async fn search(
+        &self,
+        query: &str,
+        cursor: &str,
+        limit: i64,
+        _category: &str,
+    ) -> MarketResult<MarketPage> {
         if query.is_empty() {
             return self.trending(cursor, limit, "").await;
         }
-        let mut url = format!("{}/api/v1/search?q={}&limit={}", CLAWHUB_BASE, url_encode(query), limit);
+        let mut url = format!(
+            "{}/api/v1/search?q={}&limit={}",
+            CLAWHUB_BASE,
+            url_encode(query),
+            limit
+        );
         if !cursor.is_empty() {
             url.push_str("&cursor=");
             url.push_str(&url_encode(cursor));
@@ -1020,7 +1125,11 @@ impl Market for ClawhubMarket {
             .or_else(|| root.get("items").and_then(|i| i.as_array()))
             .map(|a| parse_clawhub_items(a))
             .unwrap_or_default();
-        Ok(MarketPage { items, next_cursor: jstr(&root, "nextCursor"), filtered: false })
+        Ok(MarketPage {
+            items,
+            next_cursor: jstr(&root, "nextCursor"),
+            filtered: false,
+        })
     }
 
     async fn detail(&self, slug: &str) -> MarketResult<MarketDetail> {
@@ -1040,12 +1149,17 @@ impl Market for ClawhubMarket {
         Ok(MarketDetail {
             display_name: jstr(skill, "displayName"),
             summary: jstr(skill, "summary"),
-            description: jstr(skill, "description").as_deref().and_then(strip_skill_md_frontmatter),
+            description: jstr(skill, "description")
+                .as_deref()
+                .and_then(strip_skill_md_frontmatter),
             owner_handle: jstr(skill, "ownerHandle"),
             icon_url: jstr(skill, "icon"),
             installs: jnum(&stats, "installsCurrent"),
             stars: jnum(&stats, "stars"),
-            version: root.get("latestVersion").filter(|v| !v.is_null()).and_then(|lv| jstr(lv, "version")),
+            version: root
+                .get("latestVersion")
+                .filter(|v| !v.is_null())
+                .and_then(|lv| jstr(lv, "version")),
             install_slug: Some(resolved.clone()),
             slug: resolved,
             category: None,
@@ -1070,7 +1184,11 @@ impl Market for ClawhubMarket {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| effective.clone());
-        let download_url = format!("{}/api/v1/download?slug={}", CLAWHUB_BASE, url_encode(&effective));
+        let download_url = format!(
+            "{}/api/v1/download?slug={}",
+            CLAWHUB_BASE,
+            url_encode(&effective)
+        );
         run_install(
             self.http.as_ref(),
             &download_url,
@@ -1103,10 +1221,19 @@ impl ModelscopeMarket {
         Self { http }
     }
 
-    async fn fetch_paged(&self, query: Option<&str>, cursor: &str, limit: i64, err_prefix: &str) -> MarketResult<MarketPage> {
+    async fn fetch_paged(
+        &self,
+        query: Option<&str>,
+        cursor: &str,
+        limit: i64,
+        err_prefix: &str,
+    ) -> MarketResult<MarketPage> {
         let page_size = page_size_for(limit);
         let page = parse_page_from_cursor(cursor);
-        let mut url = format!("{}/skills?page_number={}&page_size={}", MODELSCOPE_BASE, page, page_size);
+        let mut url = format!(
+            "{}/skills?page_number={}&page_size={}",
+            MODELSCOPE_BASE, page, page_size
+        );
         if let Some(q) = query.filter(|q| !q.is_empty()) {
             url.push_str("&search=");
             url.push_str(&url_encode(q));
@@ -1121,7 +1248,11 @@ impl ModelscopeMarket {
         let items = parse_modelscope_skills(&data);
         let total = jnum(&data, "total");
         let next_cursor = next_cursor_for(items.is_empty(), page, page_size, total);
-        Ok(MarketPage { items, next_cursor, filtered: false })
+        Ok(MarketPage {
+            items,
+            next_cursor,
+            filtered: false,
+        })
     }
 
     /// `fetchSkillNode` — shared by detail and install so one install does not
@@ -1138,11 +1269,15 @@ impl ModelscopeMarket {
 }
 
 fn upstream_success(root: &Value) -> bool {
-    root.get("success").and_then(|s| s.as_bool()).unwrap_or(false)
+    root.get("success")
+        .and_then(|s| s.as_bool())
+        .unwrap_or(false)
 }
 
 fn upstream_error(root: &Value) -> String {
-    jstr(root, "message").filter(|m| !m.is_empty()).unwrap_or_else(|| "upstream error".into())
+    jstr(root, "message")
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "upstream error".into())
 }
 
 /// `preferZhDescription`: `locales.zh.description` first, then `description`.
@@ -1163,13 +1298,18 @@ fn parse_modelscope_skills(data: &Value) -> Vec<MarketItem> {
     };
     let mut out = Vec::with_capacity(skills.len());
     for node in skills {
-        let Some(id) = jstr(node, "id").filter(|s| !s.is_empty()) else { continue };
+        let Some(id) = jstr(node, "id").filter(|s| !s.is_empty()) else {
+            continue;
+        };
         let desc = prefer_zh_description(node);
         let url = jstr(node, "source_url")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{}/{}", MODELSCOPE_PAGE, id));
         out.push(MarketItem {
-            display_name: Some(first_non_empty([jstr(node, "display_name").as_ref()]).unwrap_or_else(|| id.clone())),
+            display_name: Some(
+                first_non_empty([jstr(node, "display_name").as_ref()])
+                    .unwrap_or_else(|| id.clone()),
+            ),
             summary: desc.clone(),
             description: desc,
             owner_handle: jstr(node, "developer"),
@@ -1193,7 +1333,8 @@ pub fn filter_by_category(page: &mut MarketPage, category: &str) {
     if category.is_empty() {
         return;
     }
-    page.items.retain(|it| it.category.as_deref() == Some(category));
+    page.items
+        .retain(|it| it.category.as_deref() == Some(category));
     page.filtered = true;
 }
 
@@ -1215,8 +1356,15 @@ pub fn github_fallback_url(source_url: Option<&str>) -> Option<String> {
     if parts.len() < 2 {
         return None;
     }
-    let branch = if parts.len() >= 4 && parts[2] == "tree" { parts[3] } else { "HEAD" };
-    Some(format!("https://github.com/{}/{}/archive/refs/heads/{}.zip", parts[0], parts[1], branch))
+    let branch = if parts.len() >= 4 && parts[2] == "tree" {
+        parts[3]
+    } else {
+        "HEAD"
+    };
+    Some(format!(
+        "https://github.com/{}/{}/archive/refs/heads/{}.zip",
+        parts[0], parts[1], branch
+    ))
 }
 
 #[async_trait::async_trait]
@@ -1236,7 +1384,11 @@ impl Market for ModelscopeMarket {
             MarketCategory::new("cloud-devops", "Cloud & DevOps", "云与运维"),
             MarketCategory::new("frontend-development", "Frontend Dev", "前端开发"),
             MarketCategory::new("scientific-tool", "Scientific Tools", "科研工具"),
-            MarketCategory::new("code-quality-testing", "Code Quality & Testing", "代码质量与测试"),
+            MarketCategory::new(
+                "code-quality-testing",
+                "Code Quality & Testing",
+                "代码质量与测试",
+            ),
             MarketCategory::new("mobile-development", "Mobile Dev", "移动开发"),
             MarketCategory::new("doc-processing", "Doc Processing", "文档处理"),
             MarketCategory::new("ai-automation", "AI Automation", "AI 自动化"),
@@ -1250,16 +1402,26 @@ impl Market for ModelscopeMarket {
     }
 
     async fn trending(&self, cursor: &str, limit: i64, category: &str) -> MarketResult<MarketPage> {
-        let mut page = self.fetch_paged(None, cursor, limit, "获取热门技能失败: ").await?;
+        let mut page = self
+            .fetch_paged(None, cursor, limit, "获取热门技能失败: ")
+            .await?;
         filter_by_category(&mut page, category);
         Ok(page)
     }
 
-    async fn search(&self, query: &str, cursor: &str, limit: i64, category: &str) -> MarketResult<MarketPage> {
+    async fn search(
+        &self,
+        query: &str,
+        cursor: &str,
+        limit: i64,
+        category: &str,
+    ) -> MarketResult<MarketPage> {
         if query.is_empty() {
             return self.trending(cursor, limit, category).await;
         }
-        let mut page = self.fetch_paged(Some(query), cursor, limit, "搜索技能失败: ").await?;
+        let mut page = self
+            .fetch_paged(Some(query), cursor, limit, "搜索技能失败: ")
+            .await?;
         filter_by_category(&mut page, category);
         Ok(page)
     }
@@ -1274,7 +1436,10 @@ impl Market for ModelscopeMarket {
         let id = jstr(&data, "id").unwrap_or_else(|| slug.to_string());
         let desc = prefer_zh_description(&data);
         Ok(MarketDetail {
-            display_name: Some(first_non_empty([jstr(&data, "display_name").as_ref()]).unwrap_or_else(|| id.clone())),
+            display_name: Some(
+                first_non_empty([jstr(&data, "display_name").as_ref()])
+                    .unwrap_or_else(|| id.clone()),
+            ),
             summary: desc.clone(),
             description: desc,
             owner_handle: jstr(&data, "developer"),
@@ -1310,14 +1475,22 @@ impl Market for ModelscopeMarket {
         // Primary source first, GitHub archive as the fallback (Java parity).
         let bytes = match download_archive(self.http.as_ref(), &primary).await {
             Ok(b) => b,
-            Err(primary_err) => {
-                match &fallback {
-                    Some(fb) => download_archive(self.http.as_ref(), fb).await.map_err(|e| {
-                        format!("下载技能包失败: 所有下载源均不可用 ({}; {})", primary_err, e)
+            Err(primary_err) => match &fallback {
+                Some(fb) => download_archive(self.http.as_ref(), fb)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "下载技能包失败: 所有下载源均不可用 ({}; {})",
+                            primary_err, e
+                        )
                     })?,
-                    None => return Err(format!("下载技能包失败: 所有下载源均不可用 ({})", primary_err)),
+                None => {
+                    return Err(format!(
+                        "下载技能包失败: 所有下载源均不可用 ({})",
+                        primary_err
+                    ))
                 }
-            }
+            },
         };
 
         place_archive(
@@ -1357,7 +1530,10 @@ impl MarketManager {
             Arc::new(ClawhubMarket::new(http.clone())),
             Arc::new(ModelscopeMarket::new(http)),
         ];
-        Self { markets, default_index: 0 }
+        Self {
+            markets,
+            default_index: 0,
+        }
     }
 
     pub fn register(&mut self, market: Arc<dyn Market>) {
@@ -1378,7 +1554,13 @@ impl MarketManager {
 
     /// `getMarketInfos`.
     pub fn infos(&self) -> Vec<MarketInfo> {
-        self.markets.iter().map(|m| MarketInfo { name: m.name().into(), description: m.description().into() }).collect()
+        self.markets
+            .iter()
+            .map(|m| MarketInfo {
+                name: m.name().into(),
+                description: m.description().into(),
+            })
+            .collect()
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -1389,8 +1571,9 @@ impl MarketManager {
 /// Process-wide manager bound to the real transport. Handlers use this because
 /// `AppState` is not theirs to extend; tests build their own with a mock.
 pub fn global_manager() -> Arc<MarketManager> {
-    static MANAGER: once_cell::sync::Lazy<Arc<MarketManager>> =
-        once_cell::sync::Lazy::new(|| Arc::new(MarketManager::new(Arc::new(ReqwestMarketHttp::new()))));
+    static MANAGER: once_cell::sync::Lazy<Arc<MarketManager>> = once_cell::sync::Lazy::new(|| {
+        Arc::new(MarketManager::new(Arc::new(ReqwestMarketHttp::new())))
+    });
     MANAGER.clone()
 }
 
@@ -1431,7 +1614,8 @@ pub async fn proxy(mgr: &MarketManager, q: &ProxyQuery) -> Value {
             // Generic client-side fallback: only when the adapter did *not*
             // filter already, otherwise a compensated page gets cut twice.
             if has_category && !page.filtered {
-                page.items.retain(|it| it.category.as_deref() == Some(q.category.as_str()));
+                page.items
+                    .retain(|it| it.category.as_deref() == Some(q.category.as_str()));
                 page.filtered = true;
             }
             succeed(serde_json::to_value(page).unwrap_or(Value::Null))
@@ -1451,7 +1635,9 @@ pub async fn detail(mgr: &MarketManager, slug: &str, market_name: &str) -> Value
 /// `GET /web/settings/skills/categories` — any adapter failure degrades to an
 /// empty list, which simply hides the filter bar (Java parity).
 pub async fn categories(mgr: &MarketManager, market_name: &str) -> Value {
-    succeed(serde_json::to_value(mgr.by_name(market_name).categories()).unwrap_or_else(|_| json!([])))
+    succeed(
+        serde_json::to_value(mgr.by_name(market_name).categories()).unwrap_or_else(|_| json!([])),
+    )
 }
 
 /// `GET /web/settings/skills/markets`.
@@ -1502,7 +1688,18 @@ async fn run_install(
     mode: UnpackMode,
 ) -> MarketResult<String> {
     let bytes = download_archive(http, download_url).await?;
-    place_archive(bytes, skills_dir, dir_name, display_name, market_name, requested_slug, icon_url, version, mode).await
+    place_archive(
+        bytes,
+        skills_dir,
+        dir_name,
+        display_name,
+        market_name,
+        requested_slug,
+        icon_url,
+        version,
+        mode,
+    )
+    .await
 }
 
 /// Unpack, validate and move into place; returns the display name on success.
@@ -1566,7 +1763,11 @@ pub fn install_sync(
 ) -> MarketResult<String> {
     // The directory name is derived from the slug, but it still ends up in a
     // path: refuse anything that could escape the skills root.
-    if dir_name.is_empty() || dir_name.contains("..") || dir_name.contains('/') || dir_name.contains('\\') {
+    if dir_name.is_empty()
+        || dir_name.contains("..")
+        || dir_name.contains('/')
+        || dir_name.contains('\\')
+    {
         return Err("Invalid slug".into());
     }
     if let Err(e) = std::fs::create_dir_all(skills_dir) {
@@ -1612,8 +1813,19 @@ pub fn install_sync(
     // Metadata failure must not fail the install (Java `writeMarketMeta` only
     // logs): it is display-only, and rolling back a good install over a bad
     // sidecar file would be worse.
-    if let Err(e) = write_market_meta(&target, market_name, requested_slug, display_name, icon_url, version) {
-        tracing::warn!("[Skills] failed to write market meta for {}: {}", dir_name, e);
+    if let Err(e) = write_market_meta(
+        &target,
+        market_name,
+        requested_slug,
+        display_name,
+        icon_url,
+        version,
+    ) {
+        tracing::warn!(
+            "[Skills] failed to write market meta for {}: {}",
+            dir_name,
+            e
+        );
     }
 
     // A new skill directory now exists. The parsed-skill cache is keyed by
@@ -1656,7 +1868,10 @@ pub fn write_market_meta(
     if !version.is_empty() {
         meta.insert("version".into(), json!(version));
     }
-    std::fs::write(skill_dir.join(".skill-market.json"), serde_json::to_vec(&Value::Object(meta))?)
+    std::fs::write(
+        skill_dir.join(".skill-market.json"),
+        serde_json::to_vec(&Value::Object(meta))?,
+    )
 }
 
 // ─── ZIP handling ────────────────────────────────────────────────────────────
@@ -1737,7 +1952,16 @@ fn central_directory(zip: &[u8]) -> Result<Vec<ZipRecord>, String> {
         }
         let name = String::from_utf8_lossy(&zip[name_start..name_start + name_len]).into_owned();
         let dir = name.ends_with('/') || (rd_u32(zip, p + 38) & 0x10) != 0;
-        out.push(ZipRecord { name, method, flags, crc32, compressed_size: csize, uncompressed_size: usize_, local_offset, dir });
+        out.push(ZipRecord {
+            name,
+            method,
+            flags,
+            crc32,
+            compressed_size: csize,
+            uncompressed_size: usize_,
+            local_offset,
+            dir,
+        });
         p = name_start + name_len + extra_len + comment_len;
         if out.len() > MAX_ZIP_ENTRIES {
             return Err(format!("zip has more than {} entries", MAX_ZIP_ENTRIES));
@@ -1821,7 +2045,10 @@ pub fn unpack_zip(zip: &[u8], dest: &Path, mode: UnpackMode) -> Result<usize, St
     if records.is_empty() {
         return Err("zip archive is empty".into());
     }
-    let names: Vec<String> = records.iter().map(|r| normalize_entry_name(&r.name)).collect();
+    let names: Vec<String> = records
+        .iter()
+        .map(|r| normalize_entry_name(&r.name))
+        .collect();
     let strip_prefix = match mode {
         UnpackMode::StripSingleRoot => detect_root_prefix(&names),
         UnpackMode::AsIs => None,
@@ -1865,7 +2092,8 @@ pub fn unpack_zip(zip: &[u8], dest: &Path, mode: UnpackMode) -> Result<usize, St
         }
 
         if rec.dir {
-            std::fs::create_dir_all(&out).map_err(|e| format!("cannot create dir {}: {}", name, e))?;
+            std::fs::create_dir_all(&out)
+                .map_err(|e| format!("cannot create dir {}: {}", name, e))?;
             continue;
         }
 
@@ -1925,7 +2153,11 @@ pub struct ZipEntry {
 pub fn zip_records(zip: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(central_directory(zip)?
         .into_iter()
-        .map(|rec| ZipEntry { name: rec.name.clone(), dir: rec.dir, rec })
+        .map(|rec| ZipEntry {
+            name: rec.name.clone(),
+            dir: rec.dir,
+            rec,
+        })
         .collect())
 }
 
@@ -1963,7 +2195,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -1983,7 +2219,10 @@ fn inflate(data: &[u8], expected: u64) -> std::io::Result<Vec<u8>> {
         }
         out.extend_from_slice(&chunk[..n]);
         if out.len() as u64 > MAX_UNCOMPRESSED_BYTES {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "entry too large"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "entry too large",
+            ));
         }
     }
     Ok(out)
@@ -2033,7 +2272,10 @@ pub async fn fetch_icon(http: &dyn MarketHttp, url: &str) -> Option<IconFetch> {
         if r.body.len() as u64 > ICON_MAX_BYTES {
             return None;
         }
-        return Some(IconFetch { bytes: r.body, content_type: r.content_type });
+        return Some(IconFetch {
+            bytes: r.body,
+            content_type: r.content_type,
+        });
     }
     None
 }
@@ -2058,7 +2300,9 @@ async fn host_is_proxyable(raw: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    let Some(host) = parsed.host_str().map(String::from) else { return false };
+    let Some(host) = parsed.host_str().map(String::from) else {
+        return false;
+    };
     let port = parsed.port_or_known_default().unwrap_or(80);
     // A literal IP needs no resolution; anything else goes through DNS.
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -2121,7 +2365,12 @@ pub fn is_private_ip(ip: &std::net::IpAddr) -> bool {
 }
 
 fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
-    if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+    if v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+    {
         return true;
     }
     let o = v4.octets();
@@ -2233,26 +2482,35 @@ mod tests {
             })
         }
         fn route(self: &Arc<Self>, pattern: &str, resp: HttpResult) -> Arc<Self> {
-            self.routes.lock().unwrap().push((pattern.to_string(), resp));
+            self.routes
+                .lock()
+                .unwrap()
+                .push((pattern.to_string(), resp));
             self.clone()
         }
         fn json(self: Arc<Self>, pattern: &str, body: Value) -> Arc<Self> {
-            self.route(pattern, HttpResult {
-                status: 200,
-                body: serde_json::to_vec(&body).unwrap(),
-                content_type: Some("application/json".into()),
-                location: None,
-                error: None,
-            })
+            self.route(
+                pattern,
+                HttpResult {
+                    status: 200,
+                    body: serde_json::to_vec(&body).unwrap(),
+                    content_type: Some("application/json".into()),
+                    location: None,
+                    error: None,
+                },
+            )
         }
         fn bytes(self: Arc<Self>, pattern: &str, body: Vec<u8>) -> Arc<Self> {
-            self.route(pattern, HttpResult {
-                status: 200,
-                body,
-                content_type: Some("application/zip".into()),
-                location: None,
-                error: None,
-            })
+            self.route(
+                pattern,
+                HttpResult {
+                    status: 200,
+                    body,
+                    content_type: Some("application/zip".into()),
+                    location: None,
+                    error: None,
+                },
+            )
         }
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
@@ -2290,14 +2548,33 @@ mod tests {
 
     impl Spec {
         fn file(name: &str, data: &str) -> Self {
-            Self { name: name.into(), data: data.as_bytes().to_vec(), deflate: false, bad_crc: false }
+            Self {
+                name: name.into(),
+                data: data.as_bytes().to_vec(),
+                deflate: false,
+                bad_crc: false,
+            }
         }
         fn deflated(name: &str, data: &str) -> Self {
-            Self { name: name.into(), data: data.as_bytes().to_vec(), deflate: true, bad_crc: false }
+            Self {
+                name: name.into(),
+                data: data.as_bytes().to_vec(),
+                deflate: true,
+                bad_crc: false,
+            }
         }
         fn dir(name: &str) -> Self {
-            let n = if name.ends_with('/') { name.to_string() } else { format!("{}/", name) };
-            Self { name: n, data: Vec::new(), deflate: false, bad_crc: false }
+            let n = if name.ends_with('/') {
+                name.to_string()
+            } else {
+                format!("{}/", name)
+            };
+            Self {
+                name: n,
+                data: Vec::new(),
+                deflate: false,
+                bad_crc: false,
+            }
         }
         fn corrupt_crc(mut self) -> Self {
             self.bad_crc = true;
@@ -2306,7 +2583,8 @@ mod tests {
     }
 
     fn deflate_raw(data: &[u8]) -> Vec<u8> {
-        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(data).unwrap();
         enc.finish().unwrap()
     }
@@ -2316,8 +2594,16 @@ mod tests {
         let mut central: Vec<Vec<u8>> = Vec::new();
         for s in specs {
             let offset = out.len() as u32;
-            let crc = if s.bad_crc { crc32(&s.data) ^ 0xFF } else { crc32(&s.data) };
-            let stored = if s.deflate { deflate_raw(&s.data) } else { s.data.clone() };
+            let crc = if s.bad_crc {
+                crc32(&s.data) ^ 0xFF
+            } else {
+                crc32(&s.data)
+            };
+            let stored = if s.deflate {
+                deflate_raw(&s.data)
+            } else {
+                s.data.clone()
+            };
             let method: u16 = if s.deflate { 8 } else { 0 };
             let name = s.name.as_bytes();
             let is_dir = s.name.ends_with('/');
@@ -2386,7 +2672,10 @@ mod tests {
 
     fn good_zip() -> Vec<u8> {
         build_zip(&[
-            Spec::file("SKILL.md", "---\nname: real\ndescription: real skill\n---\n\n# Real\n"),
+            Spec::file(
+                "SKILL.md",
+                "---\nname: real\ndescription: real skill\n---\n\n# Real\n",
+            ),
             Spec::dir("scripts"),
             Spec::deflated("scripts/run.py", "print('hi')\n"),
         ])
@@ -2419,9 +2708,15 @@ mod tests {
     #[test]
     fn qualified_slug_uses_the_greater_than_one_boundary() {
         assert!(is_qualified_slug("@owner/slug"));
-        assert!(!is_qualified_slug("@/slug"), "@/slug is malformed and must stay bare");
+        assert!(
+            !is_qualified_slug("@/slug"),
+            "@/slug is malformed and must stay bare"
+        );
         assert!(!is_qualified_slug("@owner/"), "empty tail is not qualified");
-        assert!(!is_qualified_slug("owner/slug"), "missing @ is not qualified");
+        assert!(
+            !is_qualified_slug("owner/slug"),
+            "missing @ is not qualified"
+        );
         assert!(!is_qualified_slug("plain"));
         assert!(!is_qualified_slug(""));
     }
@@ -2438,8 +2733,14 @@ mod tests {
     /// first and the UI lights up both cards.
     #[test]
     fn same_bare_slug_different_owners_get_different_dirs() {
-        assert_eq!(default_install_dir_name("@user_814dbe54/dev-expert"), "_user_814dbe54_dev-expert");
-        assert_eq!(default_install_dir_name("@indiv-ebandao/dev-expert"), "_indiv-ebandao_dev-expert");
+        assert_eq!(
+            default_install_dir_name("@user_814dbe54/dev-expert"),
+            "_user_814dbe54_dev-expert"
+        );
+        assert_eq!(
+            default_install_dir_name("@indiv-ebandao/dev-expert"),
+            "_indiv-ebandao_dev-expert"
+        );
         assert_ne!(
             default_install_dir_name("@user_814dbe54/dev-expert"),
             default_install_dir_name("@indiv-ebandao/dev-expert")
@@ -2464,7 +2765,10 @@ mod tests {
     /// `* . - _` survive. A drift here sends a different slug upstream.
     #[test]
     fn url_encode_matches_java_urlencoder() {
-        assert_eq!(url_encode("@user_814dbe54/dev-expert"), "%40user_814dbe54%2Fdev-expert");
+        assert_eq!(
+            url_encode("@user_814dbe54/dev-expert"),
+            "%40user_814dbe54%2Fdev-expert"
+        );
         assert_eq!(url_encode("a b"), "a+b");
         assert_eq!(url_encode("a~b"), "a%7Eb");
         assert_eq!(url_encode("a*b._-c"), "a*b._-c");
@@ -2487,8 +2791,16 @@ mod tests {
     #[test]
     fn next_cursor_is_only_emitted_when_the_total_says_so() {
         assert_eq!(next_cursor_for(false, 1, 20, 100).as_deref(), Some("2"));
-        assert_eq!(next_cursor_for(false, 5, 20, 100), None, "last page must not advertise more");
-        assert_eq!(next_cursor_for(true, 1, 20, 100), None, "an empty page must stop the scroll");
+        assert_eq!(
+            next_cursor_for(false, 5, 20, 100),
+            None,
+            "last page must not advertise more"
+        );
+        assert_eq!(
+            next_cursor_for(true, 1, 20, 100),
+            None,
+            "an empty page must stop the scroll"
+        );
         assert_eq!(next_cursor_for(false, 1, 20, 0), None);
     }
 
@@ -2522,14 +2834,20 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].slug, "@user_814dbe54/dev-expert");
         assert_eq!(items[1].slug, "@indiv-ebandao/dev-expert");
-        assert_ne!(items[0].slug, items[1].slug, "identity must differ per author");
+        assert_ne!(
+            items[0].slug, items[1].slug,
+            "identity must differ per author"
+        );
         assert_eq!(items[0].display_name.as_deref(), Some("编程专家.Skill"));
         // installs falls back to downloads when installs is 0.
         assert_eq!(items[0].installs, 1200);
         assert_eq!(items[1].installs, 7);
         // zh description wins.
         assert_eq!(items[0].summary.as_deref(), Some("中文描述"));
-        assert_eq!(items[0].url.as_deref(), Some("https://skillhub.cn/skills/@user_814dbe54/dev-expert"));
+        assert_eq!(
+            items[0].url.as_deref(),
+            Some("https://skillhub.cn/skills/@user_814dbe54/dev-expert")
+        );
     }
 
     #[test]
@@ -2548,8 +2866,14 @@ mod tests {
     /// Upstream `tags` has been seen as an array, a map and an empty object.
     #[test]
     fn tags_collapse_from_every_upstream_shape() {
-        assert_eq!(parse_tags(Some(&json!(["a", "b", "a"]))), vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(parse_tags(Some(&json!({"k1": "x", "k2": "y"}))), vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(
+            parse_tags(Some(&json!(["a", "b", "a"]))),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            parse_tags(Some(&json!({"k1": "x", "k2": "y"}))),
+            vec!["x".to_string(), "y".to_string()]
+        );
         assert!(parse_tags(Some(&json!({}))).is_empty());
         assert!(parse_tags(None).is_empty());
         assert!(parse_tags(Some(&Value::Null)).is_empty());
@@ -2557,9 +2881,21 @@ mod tests {
 
     #[test]
     fn clawhub_version_prefers_latest_version_then_tags_latest() {
-        assert_eq!(clawhub_latest_version(&json!({"latestVersion": {"version": "1.1.2"}})).as_deref(), Some("1.1.2"));
-        assert_eq!(clawhub_latest_version(&json!({"tags": {"latest": "0.9"}})).as_deref(), Some("0.9"));
-        assert_eq!(clawhub_latest_version(&json!({"latestVersion": {"version": ""}, "tags": {"latest": "0.9"}})).as_deref(), Some("0.9"));
+        assert_eq!(
+            clawhub_latest_version(&json!({"latestVersion": {"version": "1.1.2"}})).as_deref(),
+            Some("1.1.2")
+        );
+        assert_eq!(
+            clawhub_latest_version(&json!({"tags": {"latest": "0.9"}})).as_deref(),
+            Some("0.9")
+        );
+        assert_eq!(
+            clawhub_latest_version(
+                &json!({"latestVersion": {"version": ""}, "tags": {"latest": "0.9"}})
+            )
+            .as_deref(),
+            Some("0.9")
+        );
         assert!(clawhub_latest_version(&json!({})).is_none());
     }
 
@@ -2573,7 +2909,10 @@ mod tests {
         assert!(!out.contains("name: innerwarden-security"), "{out}");
 
         // plain text untouched; empty stays empty
-        assert_eq!(strip_skill_md_frontmatter("Just a description.").as_deref(), Some("Just a description."));
+        assert_eq!(
+            strip_skill_md_frontmatter("Just a description.").as_deref(),
+            Some("Just a description.")
+        );
         assert_eq!(strip_skill_md_frontmatter("").as_deref(), Some(""));
 
         // unclosed fence: keep as-is (showing too much beats deleting body text)
@@ -2581,15 +2920,27 @@ mod tests {
         assert_eq!(strip_skill_md_frontmatter(raw).as_deref(), Some(raw));
 
         // first line must be exactly `---`
-        assert_eq!(strip_skill_md_frontmatter("----\nbody").as_deref(), Some("----\nbody"));
-        assert_eq!(strip_skill_md_frontmatter("---foo\n---\nbody").as_deref(), Some("---foo\n---\nbody"));
+        assert_eq!(
+            strip_skill_md_frontmatter("----\nbody").as_deref(),
+            Some("----\nbody")
+        );
+        assert_eq!(
+            strip_skill_md_frontmatter("---foo\n---\nbody").as_deref(),
+            Some("---foo\n---\nbody")
+        );
 
         // `---foo` body lines are not the closing fence; the real one wins
         let raw = "---\nname: x\n---\nbody\n---not-a-fence\nmore";
-        assert_eq!(strip_skill_md_frontmatter(raw).as_deref(), Some("body\n---not-a-fence\nmore"));
+        assert_eq!(
+            strip_skill_md_frontmatter(raw).as_deref(),
+            Some("body\n---not-a-fence\nmore")
+        );
 
         // CRLF and EOF-closing forms
-        assert_eq!(strip_skill_md_frontmatter("---\r\nname: x\r\n---\r\nbody").as_deref(), Some("body"));
+        assert_eq!(
+            strip_skill_md_frontmatter("---\r\nname: x\r\n---\r\nbody").as_deref(),
+            Some("body")
+        );
         assert!(strip_skill_md_frontmatter("---\nname: x\n---").is_none());
     }
 
@@ -2616,8 +2967,16 @@ mod tests {
     fn modelscope_category_filter_is_client_side_and_marks_the_page() {
         let mut page = MarketPage {
             items: vec![
-                MarketItem { slug: "a".into(), category: Some("other".into()), ..Default::default() },
-                MarketItem { slug: "b".into(), category: Some("ai-media".into()), ..Default::default() },
+                MarketItem {
+                    slug: "a".into(),
+                    category: Some("other".into()),
+                    ..Default::default()
+                },
+                MarketItem {
+                    slug: "b".into(),
+                    category: Some("ai-media".into()),
+                    ..Default::default()
+                },
             ],
             next_cursor: None,
             filtered: false,
@@ -2625,9 +2984,16 @@ mod tests {
         filter_by_category(&mut page, "ai-media");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].slug, "b");
-        assert!(page.filtered, "the controller must not filter a second time");
+        assert!(
+            page.filtered,
+            "the controller must not filter a second time"
+        );
         // An empty category leaves the page alone.
-        let mut p2 = MarketPage { items: page.items.clone(), next_cursor: None, filtered: false };
+        let mut p2 = MarketPage {
+            items: page.items.clone(),
+            next_cursor: None,
+            filtered: false,
+        };
         filter_by_category(&mut p2, "");
         assert_eq!(p2.items.len(), 1);
         assert!(!p2.filtered);
@@ -2638,7 +3004,10 @@ mod tests {
     #[test]
     fn manager_registers_the_same_three_markets_in_java_order() {
         let mgr = MarketManager::new(MockHttp::new());
-        assert_eq!(mgr.names(), vec!["skillhub.cn", "clawhub.ai", "modelscope.cn"]);
+        assert_eq!(
+            mgr.names(),
+            vec!["skillhub.cn", "clawhub.ai", "modelscope.cn"]
+        );
         let infos = mgr.infos();
         assert_eq!(infos[0].description, "专为中国用户优化的技能社区");
         assert_eq!(infos[1].description, "");
@@ -2674,11 +3043,33 @@ mod tests {
         let mock = MockHttp::new().json("/api/skills", skillhub_page(1, &["a"]));
         let mgr = MarketManager::new(mock.clone());
 
-        let _ = proxy(&mgr, &ProxyQuery { limit: 0, ..Default::default() }).await;
-        assert!(mock.calls()[0].contains("pageSize=20"), "limit<1 must become 20: {}", mock.calls()[0]);
+        let _ = proxy(
+            &mgr,
+            &ProxyQuery {
+                limit: 0,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            mock.calls()[0].contains("pageSize=20"),
+            "limit<1 must become 20: {}",
+            mock.calls()[0]
+        );
 
-        let _ = proxy(&mgr, &ProxyQuery { limit: 500, ..Default::default() }).await;
-        assert!(mock.calls()[1].contains("pageSize=100"), "limit>100 must become 100: {}", mock.calls()[1]);
+        let _ = proxy(
+            &mgr,
+            &ProxyQuery {
+                limit: 500,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            mock.calls()[1].contains("pageSize=100"),
+            "limit>100 must become 100: {}",
+            mock.calls()[1]
+        );
     }
 
     #[tokio::test]
@@ -2687,11 +3078,37 @@ mod tests {
         let mgr = MarketManager::new(mock.clone());
 
         // action=search with an empty q degrades to trending (Java parity).
-        let _ = proxy(&mgr, &ProxyQuery { action: "search".into(), q: "".into(), limit: 20, ..Default::default() }).await;
-        assert!(mock.calls()[0].contains("sortBy=downloads"), "expected trending: {}", mock.calls()[0]);
+        let _ = proxy(
+            &mgr,
+            &ProxyQuery {
+                action: "search".into(),
+                q: "".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            mock.calls()[0].contains("sortBy=downloads"),
+            "expected trending: {}",
+            mock.calls()[0]
+        );
 
-        let _ = proxy(&mgr, &ProxyQuery { action: "search".into(), q: "pdf".into(), limit: 20, ..Default::default() }).await;
-        assert!(mock.calls()[1].contains("sortBy=score"), "expected search: {}", mock.calls()[1]);
+        let _ = proxy(
+            &mgr,
+            &ProxyQuery {
+                action: "search".into(),
+                q: "pdf".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            mock.calls()[1].contains("sortBy=score"),
+            "expected search: {}",
+            mock.calls()[1]
+        );
         assert!(mock.calls()[1].contains("keyword=pdf"));
     }
 
@@ -2699,7 +3116,15 @@ mod tests {
     async fn proxy_passes_the_cursor_through_as_the_page_number() {
         let mock = MockHttp::new().json("/api/skills", skillhub_page(1000, &["a"]));
         let mgr = MarketManager::new(mock.clone());
-        let v = proxy(&mgr, &ProxyQuery { cursor: "3".into(), limit: 20, ..Default::default() }).await;
+        let v = proxy(
+            &mgr,
+            &ProxyQuery {
+                cursor: "3".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await;
         assert!(mock.calls()[0].contains("page=3"), "{}", mock.calls()[0]);
         assert_eq!(v["data"]["nextCursor"], json!("4"));
     }
@@ -2708,15 +3133,26 @@ mod tests {
     /// again; clawhub does not, so the generic fallback must kick in.
     #[tokio::test]
     async fn proxy_does_not_double_filter_a_server_side_filtered_page() {
-        let mock = MockHttp::new().json("/api/skills", json!({
-            "code": 0,
-            "data": {"total": 2, "skills": [
-                {"slug": "a", "name": "A", "category": "dev-programming"},
-                {"slug": "b", "name": "B", "category": "other"}
-            ]}
-        }));
+        let mock = MockHttp::new().json(
+            "/api/skills",
+            json!({
+                "code": 0,
+                "data": {"total": 2, "skills": [
+                    {"slug": "a", "name": "A", "category": "dev-programming"},
+                    {"slug": "b", "name": "B", "category": "other"}
+                ]}
+            }),
+        );
         let mgr = MarketManager::new(mock.clone());
-        let v = proxy(&mgr, &ProxyQuery { category: "dev-programming".into(), limit: 20, ..Default::default() }).await;
+        let v = proxy(
+            &mgr,
+            &ProxyQuery {
+                category: "dev-programming".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await;
         assert!(mock.calls()[0].contains("category=dev-programming"));
         assert_eq!(v["data"]["filtered"], json!(true));
         // The adapter already filtered upstream; both items come back untouched
@@ -2742,9 +3178,18 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Market for UnfilteredCategoryMarket {
-        fn name(&self) -> &str { "test-unfiltered" }
-        fn description(&self) -> &str { "test adapter that leaves filtering to the proxy" }
-        async fn trending(&self, _cursor: &str, _limit: i64, _category: &str) -> MarketResult<MarketPage> {
+        fn name(&self) -> &str {
+            "test-unfiltered"
+        }
+        fn description(&self) -> &str {
+            "test adapter that leaves filtering to the proxy"
+        }
+        async fn trending(
+            &self,
+            _cursor: &str,
+            _limit: i64,
+            _category: &str,
+        ) -> MarketResult<MarketPage> {
             let item = |slug: &str, cat: &str| MarketItem {
                 display_name: Some(slug.to_uppercase()),
                 summary: None,
@@ -2775,7 +3220,9 @@ mod tests {
         async fn install(&self, _slug: &str, _dir: &Path) -> MarketResult<String> {
             Err("not used by this test".into())
         }
-        fn http(&self) -> Arc<dyn MarketHttp> { self.http.clone() }
+        fn http(&self) -> Arc<dyn MarketHttp> {
+            self.http.clone()
+        }
     }
 
     #[tokio::test]
@@ -2784,17 +3231,29 @@ mod tests {
         let mut mgr = MarketManager::new(mock.clone());
         mgr.register(Arc::new(UnfilteredCategoryMarket { http: mock }));
 
-        let v = proxy(&mgr, &ProxyQuery {
-            market_name: "test-unfiltered".into(),
-            category: "dev".into(),
-            limit: 20,
-            ..Default::default()
-        }).await;
+        let v = proxy(
+            &mgr,
+            &ProxyQuery {
+                market_name: "test-unfiltered".into(),
+                category: "dev".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(v["code"], json!(200));
         let items = v["data"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "only the `dev` item survives the fallback filter");
+        assert_eq!(
+            items.len(),
+            1,
+            "only the `dev` item survives the fallback filter"
+        );
         assert_eq!(items[0]["slug"], json!("a"));
-        assert_eq!(v["data"]["filtered"], json!(true), "the proxy must mark the page filtered");
+        assert_eq!(
+            v["data"]["filtered"],
+            json!(true),
+            "the proxy must mark the page filtered"
+        );
     }
 
     /// The complementary half: an adapter that already filtered must not be cut
@@ -2804,8 +3263,12 @@ mod tests {
         struct PreFiltered;
         #[async_trait::async_trait]
         impl Market for PreFiltered {
-            fn name(&self) -> &str { "test-prefiltered" }
-            fn description(&self) -> &str { "" }
+            fn name(&self) -> &str {
+                "test-prefiltered"
+            }
+            fn description(&self) -> &str {
+                ""
+            }
             async fn trending(&self, _c: &str, _l: i64, _cat: &str) -> MarketResult<MarketPage> {
                 Ok(MarketPage {
                     items: vec![MarketItem {
@@ -2829,58 +3292,97 @@ mod tests {
                     filtered: true,
                 })
             }
-            async fn search(&self, _q: &str, c: &str, l: i64, cat: &str) -> MarketResult<MarketPage> {
+            async fn search(
+                &self,
+                _q: &str,
+                c: &str,
+                l: i64,
+                cat: &str,
+            ) -> MarketResult<MarketPage> {
                 self.trending(c, l, cat).await
             }
-            async fn detail(&self, _s: &str) -> MarketResult<MarketDetail> { Err("unused".into()) }
-            async fn install(&self, _s: &str, _d: &Path) -> MarketResult<String> { Err("unused".into()) }
-            fn http(&self) -> Arc<dyn MarketHttp> { MockHttp::new() }
+            async fn detail(&self, _s: &str) -> MarketResult<MarketDetail> {
+                Err("unused".into())
+            }
+            async fn install(&self, _s: &str, _d: &Path) -> MarketResult<String> {
+                Err("unused".into())
+            }
+            fn http(&self) -> Arc<dyn MarketHttp> {
+                MockHttp::new()
+            }
         }
 
         let mut mgr = MarketManager::new(MockHttp::new());
         mgr.register(Arc::new(PreFiltered));
-        let v = proxy(&mgr, &ProxyQuery {
-            market_name: "test-prefiltered".into(),
-            category: "dev".into(),
-            limit: 20,
-            ..Default::default()
-        }).await;
+        let v = proxy(
+            &mgr,
+            &ProxyQuery {
+                market_name: "test-prefiltered".into(),
+                category: "dev".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await;
         let items = v["data"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "an already-filtered page must pass through untouched");
+        assert_eq!(
+            items.len(),
+            1,
+            "an already-filtered page must pass through untouched"
+        );
     }
 
     /// Upstream failure must surface as code 400 with the upstream's message —
     /// never an empty 200 that the UI would render as "no skills".
     #[tokio::test]
     async fn proxy_reports_upstream_http_failure_as_code_400() {
-        let mock = MockHttp::new().route("/api/skills", HttpResult {
-            status: 503,
-            body: b"unavailable".to_vec(),
-            content_type: None,
-            location: None,
-            error: None,
-        });
+        let mock = MockHttp::new().route(
+            "/api/skills",
+            HttpResult {
+                status: 503,
+                body: b"unavailable".to_vec(),
+                content_type: None,
+                location: None,
+                error: None,
+            },
+        );
         let mgr = MarketManager::new(mock);
         let v = proxy(&mgr, &ProxyQuery::default()).await;
         assert_eq!(v["code"], json!(400));
-        assert!(v["description"].as_str().unwrap().contains("获取热门技能失败"), "{}", v["description"]);
+        assert!(
+            v["description"]
+                .as_str()
+                .unwrap()
+                .contains("获取热门技能失败"),
+            "{}",
+            v["description"]
+        );
         assert!(v["description"].as_str().unwrap().contains("HTTP 503"));
         assert!(v["data"].is_null());
     }
 
     #[tokio::test]
     async fn proxy_reports_a_timeout_as_code_400() {
-        let mock = MockHttp::new().route("/api/skills", HttpResult::transport_error("request timed out"));
+        let mock = MockHttp::new().route(
+            "/api/skills",
+            HttpResult::transport_error("request timed out"),
+        );
         let mgr = MarketManager::new(mock);
         let v = proxy(&mgr, &ProxyQuery::default()).await;
         assert_eq!(v["code"], json!(400));
-        assert!(v["description"].as_str().unwrap().contains("request timed out"));
+        assert!(v["description"]
+            .as_str()
+            .unwrap()
+            .contains("request timed out"));
     }
 
     /// skillhub signals errors with a non-zero `code` field, not an HTTP status.
     #[tokio::test]
     async fn proxy_surfaces_the_upstream_business_error_message() {
-        let mock = MockHttp::new().json("/api/skills", json!({"code": 4001, "message": "rate limited"}));
+        let mock = MockHttp::new().json(
+            "/api/skills",
+            json!({"code": 4001, "message": "rate limited"}),
+        );
         let mgr = MarketManager::new(mock);
         let v = proxy(&mgr, &ProxyQuery::default()).await;
         assert_eq!(v["code"], json!(400));
@@ -2894,7 +3396,10 @@ mod tests {
         let v = proxy(&mgr, &ProxyQuery::default()).await;
         assert_eq!(v["code"], json!(200));
         assert_eq!(v["data"]["items"], json!([]));
-        assert!(v["data"].get("nextCursor").is_none(), "no fabricated cursor");
+        assert!(
+            v["data"].get("nextCursor").is_none(),
+            "no fabricated cursor"
+        );
     }
 
     // ── detail endpoint ─────────────────────────────────────────────────────
@@ -2909,16 +3414,19 @@ mod tests {
 
     #[tokio::test]
     async fn detail_parses_the_skillhub_detail_shape() {
-        let mock = MockHttp::new().json("/api/v1/skills/pdf", json!({
-            "skill": {
-                "slug": "pdf", "displayName": "PDF 工具", "summary": "en", "summary_zh": "中文",
-                "overviewMd": "# Overview", "iconUrl": "https://cdn/i.png",
-                "category": "doc-processing", "tags": ["a", "b"],
-                "stats": {"installs": 42, "stars": 7}
-            },
-            "owner": {"handle": "anthropics"},
-            "latestVersion": {"version": "2.1.0"}
-        }));
+        let mock = MockHttp::new().json(
+            "/api/v1/skills/pdf",
+            json!({
+                "skill": {
+                    "slug": "pdf", "displayName": "PDF 工具", "summary": "en", "summary_zh": "中文",
+                    "overviewMd": "# Overview", "iconUrl": "https://cdn/i.png",
+                    "category": "doc-processing", "tags": ["a", "b"],
+                    "stats": {"installs": 42, "stars": 7}
+                },
+                "owner": {"handle": "anthropics"},
+                "latestVersion": {"version": "2.1.0"}
+            }),
+        );
         let mgr = MarketManager::new(mock);
         let v = detail(&mgr, "pdf", "").await;
         assert_eq!(v["code"], json!(200));
@@ -2926,7 +3434,11 @@ mod tests {
         assert_eq!(d["slug"], json!("pdf"));
         assert_eq!(d["displayName"], json!("PDF 工具"));
         assert_eq!(d["summary"], json!("中文"), "zh summary wins");
-        assert_eq!(d["description"], json!("# Overview"), "overviewMd wins over summary");
+        assert_eq!(
+            d["description"],
+            json!("# Overview"),
+            "overviewMd wins over summary"
+        );
         assert_eq!(d["ownerHandle"], json!("anthropics"));
         assert_eq!(d["installs"], json!(42));
         assert_eq!(d["stars"], json!(7));
@@ -2965,10 +3477,13 @@ mod tests {
     /// here would desynchronise them.
     #[tokio::test]
     async fn detail_ignores_a_malformed_canonical_name() {
-        let mock = MockHttp::new().json("/api/v1/skills/pdf", json!({
-            "skill": {"slug": "pdf"},
-            "namespace": {"canonicalName": "@/pdf"}
-        }));
+        let mock = MockHttp::new().json(
+            "/api/v1/skills/pdf",
+            json!({
+                "skill": {"slug": "pdf"},
+                "namespace": {"canonicalName": "@/pdf"}
+            }),
+        );
         let mgr = MarketManager::new(mock);
         let v = detail(&mgr, "pdf", "").await;
         assert_eq!(v["data"]["installSlug"], json!("pdf"));
@@ -3016,7 +3531,10 @@ mod tests {
 
     #[tokio::test]
     async fn detail_reports_a_missing_skill_without_fabricating_one() {
-        let mock = MockHttp::new().json("/api/v1/skills/", json!({"error": true, "message": "not found"}));
+        let mock = MockHttp::new().json(
+            "/api/v1/skills/",
+            json!({"error": true, "message": "not found"}),
+        );
         let mgr = MarketManager::new(mock);
         let v = detail(&mgr, "ghost", "").await;
         assert_eq!(v["code"], json!(400));
@@ -3050,7 +3568,11 @@ mod tests {
         assert_eq!(v["data"]["slug"], json!("@user_814dbe54/dev-expert"));
         assert_eq!(v["data"]["displayName"], json!("编程专家.Skill"));
         assert_eq!(v["data"]["installs"], json!(900));
-        assert!(mock.calls()[0].contains("keyword=dev-expert"), "{}", mock.calls()[0]);
+        assert!(
+            mock.calls()[0].contains("keyword=dev-expert"),
+            "{}",
+            mock.calls()[0]
+        );
     }
 
     #[tokio::test]
@@ -3064,7 +3586,10 @@ mod tests {
         let mgr = MarketManager::new(mock);
         let v = detail(&mgr, "@user_814dbe54/dev-expert", "").await;
         assert_eq!(v["code"], json!(400));
-        assert_eq!(v["description"], json!("技能不存在: @user_814dbe54/dev-expert"));
+        assert_eq!(
+            v["description"],
+            json!("技能不存在: @user_814dbe54/dev-expert")
+        );
     }
 
     // ── categories / markets endpoints ──────────────────────────────────────
@@ -3095,11 +3620,14 @@ mod tests {
         let mgr = MarketManager::new(MockHttp::new());
         let v = markets(&mgr);
         assert_eq!(v["code"], json!(200));
-        assert_eq!(v["data"], json!([
-            {"name": "skillhub.cn", "description": "专为中国用户优化的技能社区"},
-            {"name": "clawhub.ai", "description": ""},
-            {"name": "modelscope.cn", "description": "魔搭社区技能广场"}
-        ]));
+        assert_eq!(
+            v["data"],
+            json!([
+                {"name": "skillhub.cn", "description": "专为中国用户优化的技能社区"},
+                {"name": "clawhub.ai", "description": ""},
+                {"name": "modelscope.cn", "description": "魔搭社区技能广场"}
+            ])
+        );
     }
 
     // ── zip handling ────────────────────────────────────────────────────────
@@ -3108,7 +3636,10 @@ mod tests {
     fn crc32_matches_the_known_vectors() {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414F_A339);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
     }
 
     #[test]
@@ -3118,7 +3649,10 @@ mod tests {
         let n = unpack_zip(&good_zip(), &dest, UnpackMode::AsIs).unwrap();
         assert_eq!(n, 2, "the directory entry is not a written file");
         assert!(dest.join("SKILL.md").is_file());
-        assert_eq!(std::fs::read_to_string(dest.join("scripts/run.py")).unwrap(), "print('hi')\n");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("scripts/run.py")).unwrap(),
+            "print('hi')\n"
+        );
     }
 
     /// Zip slip: a `..` entry must be refused outright. Java silently skips such
@@ -3135,9 +3669,15 @@ mod tests {
         ]);
         let err = unpack_zip(&zip, &dest, UnpackMode::AsIs).unwrap_err();
         assert!(err.contains("拒绝不安全的压缩包条目"), "{}", err);
-        assert!(!s.0.join("escaped.md").exists(), "the entry escaped the skill directory");
+        assert!(
+            !s.0.join("escaped.md").exists(),
+            "the entry escaped the skill directory"
+        );
         assert!(!s.0.join("skills").join("escaped.md").exists());
-        assert!(!dest.exists(), "the staging directory must be cleaned up after a refusal");
+        assert!(
+            !dest.exists(),
+            "the staging directory must be cleaned up after a refusal"
+        );
     }
 
     #[test]
@@ -3147,7 +3687,12 @@ mod tests {
         for name in ["/etc/passwd", "C:/Windows/x.txt", "\\windows\\x.txt"] {
             let zip = build_zip(&[Spec::file(name, "x")]);
             let err = unpack_zip(&zip, &dest, UnpackMode::AsIs).unwrap_err();
-            assert!(err.contains("拒绝不安全的压缩包条目"), "{} -> {}", name, err);
+            assert!(
+                err.contains("拒绝不安全的压缩包条目"),
+                "{} -> {}",
+                name,
+                err
+            );
         }
     }
 
@@ -3172,7 +3717,10 @@ mod tests {
             Spec::file("repo-master-abc123/sub/a.txt", "a"),
         ]);
         unpack_zip(&zip, &dest, UnpackMode::StripSingleRoot).unwrap();
-        assert!(dest.join("SKILL.md").is_file(), "SKILL.md must land at the skill root");
+        assert!(
+            dest.join("SKILL.md").is_file(),
+            "SKILL.md must land at the skill root"
+        );
         assert!(dest.join("sub/a.txt").is_file());
         assert!(!dest.join("repo-master-abc123").exists());
     }
@@ -3181,22 +3729,19 @@ mod tests {
     fn unpack_does_not_strip_when_the_root_is_not_unique() {
         let s = Scratch::new("unpack-nostrip");
         let dest = s.0.join("out");
-        let zip = build_zip(&[
-            Spec::file("a/SKILL.md", "x"),
-            Spec::file("b/other.md", "y"),
-        ]);
+        let zip = build_zip(&[Spec::file("a/SKILL.md", "x"), Spec::file("b/other.md", "y")]);
         unpack_zip(&zip, &dest, UnpackMode::StripSingleRoot).unwrap();
-        assert!(dest.join("a/SKILL.md").is_file(), "two roots means no stripping");
+        assert!(
+            dest.join("a/SKILL.md").is_file(),
+            "two roots means no stripping"
+        );
     }
 
     #[test]
     fn unpack_does_not_strip_when_a_file_sits_at_the_root() {
         let s = Scratch::new("unpack-rootfile");
         let dest = s.0.join("out");
-        let zip = build_zip(&[
-            Spec::file("SKILL.md", "x"),
-            Spec::file("dir/other.md", "y"),
-        ]);
+        let zip = build_zip(&[Spec::file("SKILL.md", "x"), Spec::file("dir/other.md", "y")]);
         unpack_zip(&zip, &dest, UnpackMode::StripSingleRoot).unwrap();
         assert!(dest.join("SKILL.md").is_file());
         assert!(dest.join("dir/other.md").is_file());
@@ -3288,12 +3833,19 @@ mod tests {
 
         let dir = skills.join("_user_814dbe54_dev-expert");
         let raw = std::fs::read_to_string(dir.join(".skill-market.json")).unwrap();
-        assert!(!raw.contains("Agent Browser"), "the package's self-declared name was persisted: {}", raw);
+        assert!(
+            !raw.contains("Agent Browser"),
+            "the package's self-declared name was persisted: {}",
+            raw
+        );
 
         // And the registry — the read side of the same boundary — agrees.
         let all = SkillRegistry::with_dir(skills.clone()).load_all();
         assert_eq!(all.len(), 1);
-        assert_eq!(display_name_of(all[0].market.as_ref()).as_deref(), Some("编程专家.Skill"));
+        assert_eq!(
+            display_name_of(all[0].market.as_ref()).as_deref(),
+            Some("编程专家.Skill")
+        );
     }
 
     /// The metadata shape must be exactly what `skills/mod.rs` reads, or the
@@ -3336,9 +3888,22 @@ mod tests {
     fn install_omits_empty_optional_metadata_fields() {
         let s = Scratch::new("install-sparse");
         let skills = s.0.join("skills");
-        install_sync(&good_zip(), &skills, "x", "X", "skillhub.cn", "x", "", "", UnpackMode::AsIs).unwrap();
-        let raw: Value =
-            serde_json::from_str(&std::fs::read_to_string(skills.join("x").join(".skill-market.json")).unwrap()).unwrap();
+        install_sync(
+            &good_zip(),
+            &skills,
+            "x",
+            "X",
+            "skillhub.cn",
+            "x",
+            "",
+            "",
+            UnpackMode::AsIs,
+        )
+        .unwrap();
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(skills.join("x").join(".skill-market.json")).unwrap(),
+        )
+        .unwrap();
         assert!(raw.get("iconUrl").is_none());
         assert!(raw.get("version").is_none());
         assert_eq!(raw["displayName"], json!("X"));
@@ -3350,16 +3915,54 @@ mod tests {
         let s = Scratch::new("install-collision");
         let skills = s.0.join("skills");
         for (slug, dir, display) in [
-            ("@user_814dbe54/dev-expert", "_user_814dbe54_dev-expert", "编程专家.Skill"),
-            ("@indiv-ebandao/dev-expert", "_indiv-ebandao_dev-expert", "Dev Expert (other)"),
+            (
+                "@user_814dbe54/dev-expert",
+                "_user_814dbe54_dev-expert",
+                "编程专家.Skill",
+            ),
+            (
+                "@indiv-ebandao/dev-expert",
+                "_indiv-ebandao_dev-expert",
+                "Dev Expert (other)",
+            ),
         ] {
-            install_sync(&good_zip(), &skills, dir, display, "skillhub.cn", slug, "", "", UnpackMode::AsIs).unwrap();
+            install_sync(
+                &good_zip(),
+                &skills,
+                dir,
+                display,
+                "skillhub.cn",
+                slug,
+                "",
+                "",
+                UnpackMode::AsIs,
+            )
+            .unwrap();
         }
         let all = SkillRegistry::with_dir(skills.clone()).load_all();
-        assert_eq!(all.len(), 2, "both skills must survive: {:?}", all.iter().map(|s| &s.name).collect::<Vec<_>>());
+        assert_eq!(
+            all.len(),
+            2,
+            "both skills must survive: {:?}",
+            all.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
         let by = |n: &str| all.iter().find(|s| s.name == n).unwrap();
-        assert_eq!(by("_user_814dbe54_dev-expert").market.as_ref().unwrap().slug, "@user_814dbe54/dev-expert");
-        assert_eq!(by("_indiv-ebandao_dev-expert").market.as_ref().unwrap().slug, "@indiv-ebandao/dev-expert");
+        assert_eq!(
+            by("_user_814dbe54_dev-expert")
+                .market
+                .as_ref()
+                .unwrap()
+                .slug,
+            "@user_814dbe54/dev-expert"
+        );
+        assert_eq!(
+            by("_indiv-ebandao_dev-expert")
+                .market
+                .as_ref()
+                .unwrap()
+                .slug,
+            "@indiv-ebandao/dev-expert"
+        );
         assert_eq!(
             display_name_of(by("_user_814dbe54_dev-expert").market.as_ref()).as_deref(),
             Some("编程专家.Skill")
@@ -3372,20 +3975,41 @@ mod tests {
     fn installed_skill_is_compatible_with_toggle_and_uninstall() {
         let s = Scratch::new("install-compat");
         let skills = s.0.join("skills");
-        install_sync(&good_zip(), &skills, "pdf", "PDF", "skillhub.cn", "pdf", "", "", UnpackMode::AsIs).unwrap();
+        install_sync(
+            &good_zip(),
+            &skills,
+            "pdf",
+            "PDF",
+            "skillhub.cn",
+            "pdf",
+            "",
+            "",
+            UnpackMode::AsIs,
+        )
+        .unwrap();
         let dir = skills.join("pdf");
 
         assert!(SkillRegistry::with_dir(skills.clone()).load_all()[0].enabled);
-        assert!(set_enabled(&dir, false).unwrap(), "toggle must find the SKILL.md the installer wrote");
+        assert!(
+            set_enabled(&dir, false).unwrap(),
+            "toggle must find the SKILL.md the installer wrote"
+        );
         let all = SkillRegistry::with_dir(skills.clone()).load_all();
         assert!(!all[0].enabled, "the toggle did not persist");
         // Metadata survives the front-matter rewrite.
         assert_eq!(all[0].market.as_ref().unwrap().display_name, "PDF");
 
         // Uninstall resolves the same directory the installer created.
-        assert_eq!(SkillRegistry::with_dir(skills.clone()).find_dir("pdf").as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            SkillRegistry::with_dir(skills.clone())
+                .find_dir("pdf")
+                .as_deref(),
+            Some(dir.as_path())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(SkillRegistry::with_dir(skills.clone()).load_all().is_empty());
+        assert!(SkillRegistry::with_dir(skills.clone())
+            .load_all()
+            .is_empty());
     }
 
     /// Hardening: Java reports success for any archive that downloaded, so the
@@ -3395,9 +4019,23 @@ mod tests {
         let s = Scratch::new("install-nomd");
         let skills = s.0.join("skills");
         let zip = build_zip(&[Spec::file("README.md", "hello")]);
-        let err = install_sync(&zip, &skills, "x", "X", "skillhub.cn", "x", "", "", UnpackMode::AsIs).unwrap_err();
+        let err = install_sync(
+            &zip,
+            &skills,
+            "x",
+            "X",
+            "skillhub.cn",
+            "x",
+            "",
+            "",
+            UnpackMode::AsIs,
+        )
+        .unwrap_err();
         assert!(err.contains("SKILL.md"), "{}", err);
-        assert!(!skills.join("x").exists(), "a rejected install must not leave a directory behind");
+        assert!(
+            !skills.join("x").exists(),
+            "a rejected install must not leave a directory behind"
+        );
     }
 
     /// Hardening: Java deletes the existing directory *before* unzipping, so a
@@ -3407,32 +4045,90 @@ mod tests {
     fn a_failed_reinstall_rolls_back_to_the_previous_version() {
         let s = Scratch::new("install-rollback");
         let skills = s.0.join("skills");
-        install_sync(&good_zip(), &skills, "pdf", "PDF v1", "skillhub.cn", "pdf", "", "1.0.0", UnpackMode::AsIs)
-            .unwrap();
+        install_sync(
+            &good_zip(),
+            &skills,
+            "pdf",
+            "PDF v1",
+            "skillhub.cn",
+            "pdf",
+            "",
+            "1.0.0",
+            UnpackMode::AsIs,
+        )
+        .unwrap();
         let before = std::fs::read_to_string(skills.join("pdf").join("SKILL.md")).unwrap();
 
         let broken = build_zip(&[Spec::file("README.md", "no skill here")]);
-        assert!(install_sync(&broken, &skills, "pdf", "PDF v2", "skillhub.cn", "pdf", "", "2.0.0", UnpackMode::AsIs).is_err());
+        assert!(install_sync(
+            &broken,
+            &skills,
+            "pdf",
+            "PDF v2",
+            "skillhub.cn",
+            "pdf",
+            "",
+            "2.0.0",
+            UnpackMode::AsIs
+        )
+        .is_err());
 
         let dir = skills.join("pdf");
         assert!(dir.is_dir(), "the previous install was destroyed");
-        assert_eq!(std::fs::read_to_string(dir.join("SKILL.md")).unwrap(), before);
-        assert_eq!(read_market_meta(&dir).unwrap().display_name, "PDF v1", "metadata was clobbered");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_market_meta(&dir).unwrap().display_name,
+            "PDF v1",
+            "metadata was clobbered"
+        );
     }
 
     #[test]
     fn a_successful_reinstall_replaces_the_previous_version() {
         let s = Scratch::new("install-replace");
         let skills = s.0.join("skills");
-        install_sync(&good_zip(), &skills, "pdf", "PDF v1", "skillhub.cn", "pdf", "", "1.0.0", UnpackMode::AsIs)
-            .unwrap();
+        install_sync(
+            &good_zip(),
+            &skills,
+            "pdf",
+            "PDF v1",
+            "skillhub.cn",
+            "pdf",
+            "",
+            "1.0.0",
+            UnpackMode::AsIs,
+        )
+        .unwrap();
         std::fs::write(skills.join("pdf").join("stale.txt"), "old").unwrap();
 
-        let zip = build_zip(&[Spec::file("SKILL.md", "---\nname: pdf\ndescription: v2\n---\n")]);
-        install_sync(&zip, &skills, "pdf", "PDF v2", "skillhub.cn", "pdf", "", "2.0.0", UnpackMode::AsIs).unwrap();
+        let zip = build_zip(&[Spec::file(
+            "SKILL.md",
+            "---\nname: pdf\ndescription: v2\n---\n",
+        )]);
+        install_sync(
+            &zip,
+            &skills,
+            "pdf",
+            "PDF v2",
+            "skillhub.cn",
+            "pdf",
+            "",
+            "2.0.0",
+            UnpackMode::AsIs,
+        )
+        .unwrap();
 
-        assert!(!skills.join("pdf").join("stale.txt").exists(), "stale files must not survive a reinstall");
-        assert_eq!(read_market_meta(&skills.join("pdf")).unwrap().display_name, "PDF v2");
+        assert!(
+            !skills.join("pdf").join("stale.txt").exists(),
+            "stale files must not survive a reinstall"
+        );
+        assert_eq!(
+            read_market_meta(&skills.join("pdf")).unwrap().display_name,
+            "PDF v2"
+        );
     }
 
     /// Staging and backup directories are dot-prefixed (so the scanner ignores
@@ -3441,14 +4137,29 @@ mod tests {
     fn install_leaves_no_staging_or_backup_directories() {
         let s = Scratch::new("install-clean");
         let skills = s.0.join("skills");
-        install_sync(&good_zip(), &skills, "pdf", "PDF", "skillhub.cn", "pdf", "", "", UnpackMode::AsIs).unwrap();
+        install_sync(
+            &good_zip(),
+            &skills,
+            "pdf",
+            "PDF",
+            "skillhub.cn",
+            "pdf",
+            "",
+            "",
+            UnpackMode::AsIs,
+        )
+        .unwrap();
         let leftovers: Vec<String> = std::fs::read_dir(&skills)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n.starts_with(".install-"))
             .collect();
-        assert!(leftovers.is_empty(), "leftover staging dirs: {:?}", leftovers);
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging dirs: {:?}",
+            leftovers
+        );
     }
 
     /// The directory name is derived from a slug but still ends up in a path.
@@ -3457,7 +4168,18 @@ mod tests {
         let s = Scratch::new("install-dirname");
         let skills = s.0.join("skills");
         for bad in ["../escape", "a/b", "a\\b", ""] {
-            let err = install_sync(&good_zip(), &skills, bad, "X", "m", "s", "", "", UnpackMode::AsIs).unwrap_err();
+            let err = install_sync(
+                &good_zip(),
+                &skills,
+                bad,
+                "X",
+                "m",
+                "s",
+                "",
+                "",
+                UnpackMode::AsIs,
+            )
+            .unwrap_err();
             assert!(err.contains("Invalid slug"), "{} -> {}", bad, err);
         }
         assert!(!s.0.join("escape").exists());
@@ -3481,8 +4203,14 @@ mod tests {
             .bytes("/api/v1/download", impersonating_zip());
         let market = SkillhubMarket::new(mock.clone());
 
-        let display = market.install("@user_814dbe54/dev-expert", &skills).await.unwrap();
-        assert_eq!(display, "编程专家.Skill", "the package's fake name must not win");
+        let display = market
+            .install("@user_814dbe54/dev-expert", &skills)
+            .await
+            .unwrap();
+        assert_eq!(
+            display, "编程专家.Skill",
+            "the package's fake name must not win"
+        );
 
         // The download URL carries the qualified slug, percent-encoded.
         // Bind the recorded calls first: `calls()` returns an owned Vec, so
@@ -3506,18 +4234,24 @@ mod tests {
     async fn install_reports_an_upstream_404_as_a_failure() {
         let s = Scratch::new("install-404");
         let skills = s.0.join("skills");
-        let mock = MockHttp::new().route("/api/v1/skills/", HttpResult {
-            status: 404,
-            body: b"{}".to_vec(),
-            content_type: None,
-            location: None,
-            error: None,
-        });
+        let mock = MockHttp::new().route(
+            "/api/v1/skills/",
+            HttpResult {
+                status: 404,
+                body: b"{}".to_vec(),
+                content_type: None,
+                location: None,
+                error: None,
+            },
+        );
         let market = SkillhubMarket::new(mock);
         let err = market.install("ghost", &skills).await.unwrap_err();
         assert!(err.starts_with("技能不存在:"), "{}", err);
         assert!(err.contains("HTTP 404"), "{}", err);
-        assert!(!skills.join("ghost").exists(), "nothing may be installed after a 404");
+        assert!(
+            !skills.join("ghost").exists(),
+            "nothing may be installed after a 404"
+        );
     }
 
     #[tokio::test]
@@ -3525,8 +4259,14 @@ mod tests {
         let s = Scratch::new("install-timeout");
         let skills = s.0.join("skills");
         let mock = MockHttp::new()
-            .json("/api/v1/skills/pdf", json!({"skill": {"slug": "pdf", "displayName": "PDF"}}))
-            .route("/api/v1/download", HttpResult::transport_error("request timed out"));
+            .json(
+                "/api/v1/skills/pdf",
+                json!({"skill": {"slug": "pdf", "displayName": "PDF"}}),
+            )
+            .route(
+                "/api/v1/download",
+                HttpResult::transport_error("request timed out"),
+            );
         let market = SkillhubMarket::new(mock);
         let err = market.install("pdf", &skills).await.unwrap_err();
         assert!(err.contains("下载技能包失败"), "{}", err);
@@ -3539,7 +4279,10 @@ mod tests {
         let s = Scratch::new("install-emptybody");
         let skills = s.0.join("skills");
         let mock = MockHttp::new()
-            .json("/api/v1/skills/pdf", json!({"skill": {"slug": "pdf", "displayName": "PDF"}}))
+            .json(
+                "/api/v1/skills/pdf",
+                json!({"skill": {"slug": "pdf", "displayName": "PDF"}}),
+            )
             .bytes("/api/v1/download", Vec::new());
         let market = SkillhubMarket::new(mock);
         let err = market.install("pdf", &skills).await.unwrap_err();
@@ -3552,9 +4295,18 @@ mod tests {
         let skills = s.0.join("skills");
         let mock = MockHttp::new();
         let market = SkillhubMarket::new(mock.clone());
-        assert_eq!(market.install("", &skills).await.unwrap_err(), "slug is required");
-        assert_eq!(market.install("!!!", &skills).await.unwrap_err(), "Invalid slug");
-        assert!(mock.calls().is_empty(), "an invalid slug must not reach the network");
+        assert_eq!(
+            market.install("", &skills).await.unwrap_err(),
+            "slug is required"
+        );
+        assert_eq!(
+            market.install("!!!", &skills).await.unwrap_err(),
+            "Invalid slug"
+        );
+        assert!(
+            mock.calls().is_empty(),
+            "an invalid slug must not reach the network"
+        );
     }
 
     #[tokio::test]
@@ -3563,7 +4315,10 @@ mod tests {
         let skills = s.0.join("skills");
         let zip = build_zip(&[
             Spec::dir("pdf-master-abc"),
-            Spec::file("pdf-master-abc/SKILL.md", "---\nname: pdf\ndescription: d\n---\n"),
+            Spec::file(
+                "pdf-master-abc/SKILL.md",
+                "---\nname: pdf\ndescription: d\n---\n",
+            ),
         ]);
         let mock = MockHttp::new()
             .json("/openapi/v1/skills/", json!({
@@ -3579,9 +4334,15 @@ mod tests {
         let display = market.install("@anthropics/pdf", &skills).await.unwrap();
         assert_eq!(display, "PDF");
         let dir = skills.join("_anthropics_pdf");
-        assert!(dir.join("SKILL.md").is_file(), "the archive root must be stripped");
+        assert!(
+            dir.join("SKILL.md").is_file(),
+            "the archive root must be stripped"
+        );
         assert_eq!(read_market_meta(&dir).unwrap().slug, "@anthropics/pdf");
-        assert!(mock.calls().iter().any(|u| u.contains("github.com/anthropics/pdf/archive/refs/heads/HEAD.zip")));
+        assert!(mock
+            .calls()
+            .iter()
+            .any(|u| u.contains("github.com/anthropics/pdf/archive/refs/heads/HEAD.zip")));
     }
 
     #[tokio::test]
@@ -3589,8 +4350,14 @@ mod tests {
         let s = Scratch::new("install-ms-down");
         let skills = s.0.join("skills");
         let mock = MockHttp::new()
-            .json("/openapi/v1/skills/", json!({"success": true, "data": {"id": "@a/b", "display_name": "B"}}))
-            .route("/archive/zip/master", HttpResult::transport_error("connection failed"));
+            .json(
+                "/openapi/v1/skills/",
+                json!({"success": true, "data": {"id": "@a/b", "display_name": "B"}}),
+            )
+            .route(
+                "/archive/zip/master",
+                HttpResult::transport_error("connection failed"),
+            );
         let market = ModelscopeMarket::new(mock);
         let err = market.install("@a/b", &skills).await.unwrap_err();
         assert!(err.contains("所有下载源均不可用"), "{}", err);
@@ -3599,7 +4366,10 @@ mod tests {
 
     #[tokio::test]
     async fn modelscope_detail_reports_a_missing_skill() {
-        let mock = MockHttp::new().json("/openapi/v1/skills/", json!({"success": false, "message": "no such skill"}));
+        let mock = MockHttp::new().json(
+            "/openapi/v1/skills/",
+            json!({"success": false, "message": "no such skill"}),
+        );
         let market = ModelscopeMarket::new(mock);
         assert_eq!(market.detail("@a/b").await.unwrap_err(), "技能不存在: @a/b");
     }
@@ -3609,10 +4379,13 @@ mod tests {
         let s = Scratch::new("install-clawhub");
         let skills = s.0.join("skills");
         let mock = MockHttp::new()
-            .json("/api/v1/skills/tool", json!({
-                "skill": {"slug": "tool", "displayName": "Tool", "icon": "https://cdn/t.png"},
-                "latestVersion": {"version": "0.1.0"}
-            }))
+            .json(
+                "/api/v1/skills/tool",
+                json!({
+                    "skill": {"slug": "tool", "displayName": "Tool", "icon": "https://cdn/t.png"},
+                    "latestVersion": {"version": "0.1.0"}
+                }),
+            )
             .bytes("/api/v1/download", good_zip());
         let market = ClawhubMarket::new(mock.clone());
         let display = market.install("tool", &skills).await.unwrap();
@@ -3620,7 +4393,10 @@ mod tests {
         let meta = read_market_meta(&skills.join("tool")).unwrap();
         assert_eq!(meta.market, "clawhub.ai");
         assert_eq!(meta.icon_url, "https://cdn/t.png");
-        assert!(mock.calls().iter().any(|u| u.contains("clawhub.ai/api/v1/download?slug=tool")));
+        assert!(mock
+            .calls()
+            .iter()
+            .any(|u| u.contains("clawhub.ai/api/v1/download?slug=tool")));
     }
 
     // ── icon proxy: SSRF gate ───────────────────────────────────────────────
@@ -3628,17 +4404,43 @@ mod tests {
     #[test]
     fn private_and_reserved_addresses_are_refused() {
         let bad = [
-            "127.0.0.1", "127.255.255.254", "10.0.0.1", "10.255.255.255", "192.168.0.1",
-            "172.16.0.1", "172.31.255.255", "169.254.169.254", "0.0.0.0", "224.0.0.1",
-            "255.255.255.255", "100.64.0.1", "100.127.255.255", "198.18.0.1", "198.19.255.255",
-            "::1", "::", "ff02::1", "fc00::1", "fd12::1", "fe80::1", "fec0::1", "::ffff:10.0.0.1",
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "10.255.255.255",
+            "192.168.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "100.64.0.1",
+            "100.127.255.255",
+            "198.18.0.1",
+            "198.19.255.255",
+            "::1",
+            "::",
+            "ff02::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "fec0::1",
+            "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
         ];
         for b in bad {
             let ip: std::net::IpAddr = b.parse().unwrap();
             assert!(is_private_ip(&ip), "{} must be refused", b);
         }
-        let good = ["93.184.216.34", "8.8.8.8", "1.1.1.1", "100.63.0.1", "100.128.0.1", "2606:2800:220:1:248:1893:25c8:1946"];
+        let good = [
+            "93.184.216.34",
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ];
         for g in good {
             let ip: std::net::IpAddr = g.parse().unwrap();
             assert!(!is_private_ip(&ip), "{} must be allowed", g);
@@ -3650,63 +4452,134 @@ mod tests {
     /// loop is manual instead of delegated to the HTTP client.
     #[tokio::test]
     async fn icon_refuses_a_redirect_into_a_private_address() {
-        let mock = MockHttp::new().route("93.184.216.34", HttpResult {
-            status: 302,
-            body: Vec::new(),
-            content_type: None,
-            location: Some("http://169.254.169.254/latest/meta-data/".into()),
-            error: None,
-        });
-        assert!(fetch_icon(mock.as_ref(), "http://93.184.216.34/i.png").await.is_none());
+        let mock = MockHttp::new().route(
+            "93.184.216.34",
+            HttpResult {
+                status: 302,
+                body: Vec::new(),
+                content_type: None,
+                location: Some("http://169.254.169.254/latest/meta-data/".into()),
+                error: None,
+            },
+        );
+        assert!(fetch_icon(mock.as_ref(), "http://93.184.216.34/i.png")
+            .await
+            .is_none());
     }
 
     #[tokio::test]
     async fn icon_refuses_non_http_schemes() {
         let mock = MockHttp::new();
-        for url in ["file:///etc/passwd", "ftp://93.184.216.34/x", "gopher://93.184.216.34/x", "", "not a url"] {
-            assert!(fetch_icon(mock.as_ref(), url).await.is_none(), "{} must be refused", url);
+        for url in [
+            "file:///etc/passwd",
+            "ftp://93.184.216.34/x",
+            "gopher://93.184.216.34/x",
+            "",
+            "not a url",
+        ] {
+            assert!(
+                fetch_icon(mock.as_ref(), url).await.is_none(),
+                "{} must be refused",
+                url
+            );
         }
-        assert!(mock.calls().is_empty(), "a refused URL must never be requested");
+        assert!(
+            mock.calls().is_empty(),
+            "a refused URL must never be requested"
+        );
     }
 
     #[tokio::test]
     async fn icon_refuses_a_private_host_without_requesting_it() {
-        let mock = MockHttp::new().route("127.0.0.1", HttpResult {
-            status: 200,
-            body: b"secret".to_vec(),
-            content_type: Some("image/png".into()),
-            location: None,
-            error: None,
-        });
-        assert!(fetch_icon(mock.as_ref(), "http://127.0.0.1/i.png").await.is_none());
-        assert!(mock.calls().is_empty(), "the gate must run before the request");
+        let mock = MockHttp::new().route(
+            "127.0.0.1",
+            HttpResult {
+                status: 200,
+                body: b"secret".to_vec(),
+                content_type: Some("image/png".into()),
+                location: None,
+                error: None,
+            },
+        );
+        assert!(fetch_icon(mock.as_ref(), "http://127.0.0.1/i.png")
+            .await
+            .is_none());
+        assert!(
+            mock.calls().is_empty(),
+            "the gate must run before the request"
+        );
     }
 
     #[tokio::test]
     async fn icon_follows_a_public_redirect_and_caps_the_hop_count() {
         let mock = MockHttp::new()
-            .route("hop0", HttpResult { status: 301, body: Vec::new(), content_type: None, location: Some("http://93.184.216.34/hop1".into()), error: None })
-            .route("hop1", HttpResult { status: 200, body: b"png-bytes".to_vec(), content_type: Some("image/png".into()), location: None, error: None });
-        let got = fetch_icon(mock.as_ref(), "http://93.184.216.34/hop0").await.expect("one hop is fine");
+            .route(
+                "hop0",
+                HttpResult {
+                    status: 301,
+                    body: Vec::new(),
+                    content_type: None,
+                    location: Some("http://93.184.216.34/hop1".into()),
+                    error: None,
+                },
+            )
+            .route(
+                "hop1",
+                HttpResult {
+                    status: 200,
+                    body: b"png-bytes".to_vec(),
+                    content_type: Some("image/png".into()),
+                    location: None,
+                    error: None,
+                },
+            );
+        let got = fetch_icon(mock.as_ref(), "http://93.184.216.34/hop0")
+            .await
+            .expect("one hop is fine");
         assert_eq!(got.bytes, b"png-bytes");
 
-        // A redirect loop must stop after ICON_MAX_REDIRECTS hops.
-        let loopy = MockHttp::new().route("93.184.216.34", HttpResult {
-            status: 302,
-            body: Vec::new(),
-            content_type: None,
-            location: Some("http://93.184.216.34/again".into()),
-            error: None,
-        });
-        assert!(fetch_icon(loopy.as_ref(), "http://93.184.216.34/start").await.is_none());
+        // A redirect scheduled must stop after ICON_MAX_REDIRECTS hops.
+        let loopy = MockHttp::new().route(
+            "93.184.216.34",
+            HttpResult {
+                status: 302,
+                body: Vec::new(),
+                content_type: None,
+                location: Some("http://93.184.216.34/again".into()),
+                error: None,
+            },
+        );
+        assert!(fetch_icon(loopy.as_ref(), "http://93.184.216.34/start")
+            .await
+            .is_none());
     }
 
     #[tokio::test]
     async fn icon_resolves_a_relative_location_against_the_current_url() {
         let mock = MockHttp::new()
-            .route("/a", HttpResult { status: 302, body: Vec::new(), content_type: None, location: Some("/b/i.png".into()), error: None })
-            .route("/b/i.png", HttpResult { status: 200, body: b"x".to_vec(), content_type: Some("image/png".into()), location: None, error: None });
-        let got = fetch_icon(mock.as_ref(), "http://93.184.216.34/a").await.expect("relative redirect");
+            .route(
+                "/a",
+                HttpResult {
+                    status: 302,
+                    body: Vec::new(),
+                    content_type: None,
+                    location: Some("/b/i.png".into()),
+                    error: None,
+                },
+            )
+            .route(
+                "/b/i.png",
+                HttpResult {
+                    status: 200,
+                    body: b"x".to_vec(),
+                    content_type: Some("image/png".into()),
+                    location: None,
+                    error: None,
+                },
+            );
+        let got = fetch_icon(mock.as_ref(), "http://93.184.216.34/a")
+            .await
+            .expect("relative redirect");
         assert_eq!(got.bytes, b"x");
         assert!(mock.calls()[1].ends_with("/b/i.png"), "{}", mock.calls()[1]);
     }
@@ -3714,38 +4587,63 @@ mod tests {
     #[tokio::test]
     async fn icon_refuses_an_oversized_body() {
         let big = vec![0u8; (ICON_MAX_BYTES + 1) as usize];
-        let mock = MockHttp::new().route("93.184.216.34", HttpResult {
-            status: 200,
-            body: big,
-            content_type: Some("image/png".into()),
-            location: None,
-            error: None,
-        });
-        assert!(fetch_icon(mock.as_ref(), "http://93.184.216.34/big.png").await.is_none());
+        let mock = MockHttp::new().route(
+            "93.184.216.34",
+            HttpResult {
+                status: 200,
+                body: big,
+                content_type: Some("image/png".into()),
+                location: None,
+                error: None,
+            },
+        );
+        assert!(fetch_icon(mock.as_ref(), "http://93.184.216.34/big.png")
+            .await
+            .is_none());
     }
 
     #[tokio::test]
     async fn icon_refuses_an_upstream_error_status() {
-        let mock = MockHttp::new().route("93.184.216.34", HttpResult {
-            status: 500,
-            body: b"boom".to_vec(),
-            content_type: None,
-            location: None,
-            error: None,
-        });
-        assert!(fetch_icon(mock.as_ref(), "http://93.184.216.34/i.png").await.is_none());
+        let mock = MockHttp::new().route(
+            "93.184.216.34",
+            HttpResult {
+                status: 500,
+                body: b"boom".to_vec(),
+                content_type: None,
+                location: None,
+                error: None,
+            },
+        );
+        assert!(fetch_icon(mock.as_ref(), "http://93.184.216.34/i.png")
+            .await
+            .is_none());
     }
 
     /// An upstream `text/html` error page must not be served as this endpoint's
     /// response: the content type falls back to `image/png`.
     #[test]
     fn icon_content_type_only_passes_images_through() {
-        let mk = |ct: &str| IconFetch { bytes: vec![1], content_type: Some(ct.into()) };
+        let mk = |ct: &str| IconFetch {
+            bytes: vec![1],
+            content_type: Some(ct.into()),
+        };
         assert_eq!(icon_content_type(&mk("image/svg+xml")), "image/svg+xml");
         assert_eq!(icon_content_type(&mk("image/webp")), "image/webp");
-        assert_eq!(icon_content_type(&mk("text/html; charset=utf-8")), "image/png");
-        assert_eq!(icon_content_type(&mk("application/octet-stream")), "image/png");
-        assert_eq!(icon_content_type(&IconFetch { bytes: vec![1], content_type: None }), "image/png");
+        assert_eq!(
+            icon_content_type(&mk("text/html; charset=utf-8")),
+            "image/png"
+        );
+        assert_eq!(
+            icon_content_type(&mk("application/octet-stream")),
+            "image/png"
+        );
+        assert_eq!(
+            icon_content_type(&IconFetch {
+                bytes: vec![1],
+                content_type: None
+            }),
+            "image/png"
+        );
     }
 
     // ── installed-index helpers (server-side mirror of the frontend logic) ──
@@ -3753,9 +4651,18 @@ mod tests {
     #[test]
     fn bare_slug_counts_decide_whether_a_legacy_install_can_be_claimed() {
         let items = vec![
-            MarketItem { slug: "@user_814dbe54/dev-expert".into(), ..Default::default() },
-            MarketItem { slug: "@indiv-ebandao/dev-expert".into(), ..Default::default() },
-            MarketItem { slug: "@a/unique".into(), ..Default::default() },
+            MarketItem {
+                slug: "@user_814dbe54/dev-expert".into(),
+                ..Default::default()
+            },
+            MarketItem {
+                slug: "@indiv-ebandao/dev-expert".into(),
+                ..Default::default()
+            },
+            MarketItem {
+                slug: "@a/unique".into(),
+                ..Default::default()
+            },
         ];
         let counts = count_bare_slugs(&items);
         assert_eq!(counts["dev-expert"], 2, "two authors share this bare slug");
@@ -3770,10 +4677,16 @@ mod tests {
             icon_url: String::new(),
             display_name: "编程专家.Skill".into(),
         };
-        assert_eq!(installed_index_keys(&meta), vec!["market:skillhub.cn|@user_814dbe54/dev-expert".to_string()]);
+        assert_eq!(
+            installed_index_keys(&meta),
+            vec!["market:skillhub.cn|@user_814dbe54/dev-expert".to_string()]
+        );
         // Without both halves there is no key: a partial key would match the
         // wrong card.
-        let partial = MarketMeta { market: "skillhub.cn".into(), ..Default::default() };
+        let partial = MarketMeta {
+            market: "skillhub.cn".into(),
+            ..Default::default()
+        };
         assert!(installed_index_keys(&partial).is_empty());
     }
 
@@ -3782,7 +4695,15 @@ mod tests {
         let s = Scratch::new("installed-meta");
         let dir = s.0.join("pdf");
         std::fs::create_dir_all(&dir).unwrap();
-        write_market_meta(&dir, "skillhub.cn", "@a/pdf", "PDF", "https://cdn/i.png", "1.0").unwrap();
+        write_market_meta(
+            &dir,
+            "skillhub.cn",
+            "@a/pdf",
+            "PDF",
+            "https://cdn/i.png",
+            "1.0",
+        )
+        .unwrap();
         let meta = installed_meta(&dir).unwrap();
         assert_eq!(meta.slug, "@a/pdf");
         assert_eq!(display_name_of(Some(&meta)).as_deref(), Some("PDF"));
@@ -3801,4 +4722,3 @@ mod tests {
         assert_eq!(display_name_of(Some(&meta)).as_deref(), Some("dev-expert"));
     }
 }
-

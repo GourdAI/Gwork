@@ -18,7 +18,7 @@
    - 列表只列「已启用」的连接器（设置里关掉的不出现在这里）。
    - CLI/ACP 不经此选择器，保持全部已启用连接器。
    - 定时任务（循环任务）**也走「只有勾了才生效」**（2026-12-23）：任务级选集由
-     app-automation.js 持有、app-loop-runs-monitor.js 套进执行会话，内核 loop_runner
+     app-automation.js 持有、app-scheduled-runs-monitor.js 套进执行会话，内核 scheduled_runner
      按同一份选集门控；未设置 / 空集 = 一个连接器都不给（此前「未设置 = 全开」是
      「创建时没选、执行时全选」的根因）。
 
@@ -37,7 +37,7 @@
        两路清单拉取、图标口径、选项 HTML、空态文案、存活集合 —— 纯「取」与「画」。
      · **留在本页**：一切**会话级**语义 —— 选集真源、会话继承与回显、串行持久化与失败
        回滚、清单请求的竞态防护与「两路都成功才修剪」的判定。两条都与会话强耦合，
-       定时任务页有自己的一套（任务级选集落 LoopTask，不是会话 context）。
+       定时任务页有自己的一套（任务级选集落 ScheduledTask，不是会话 context）。
    ⚠ 公共层缺席时本文件**不可用**（kit() 返回 undefined 会在首次 render 就抛）——
    装载顺序由 app-bootstrap.js 的 APP_SCRIPTS 保证（kit 在本文件之前）。
 
@@ -410,7 +410,7 @@
         persist(newSessionId, picked);
     }
 
-    /* 【2026-12-19 用户拍板】定时任务设置 → 会话（app-loop-runs-monitor.js 调用）。
+    /* 【2026-12-19 用户拍板】定时任务设置 → 会话（app-scheduled-runs-monitor.js 调用）。
        与 applyServerSelection 的区别：那是「服务端回填、已有本端认知就不覆盖」，这里是
        **任务设置主动套用**，不受 sessionBackfilled 门禁 —— 否则执行会话里用户先前选过
        连接器，任务设置就永远套不上去（用户报障：底部连接器显示的不是定时任务选中的那套）。 */

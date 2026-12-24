@@ -178,7 +178,11 @@ impl SkillRegistry {
     /// Single-directory registry (used by tests and by callers that already
     /// resolved the directory they want).
     pub fn with_dir(dir: PathBuf) -> Self {
-        Self { global_dir: dir, workspace_dir: None, connectors: None }
+        Self {
+            global_dir: dir,
+            workspace_dir: None,
+            connectors: None,
+        }
     }
 
     /// Narrow this registry to the connectors the user picked for the
@@ -209,7 +213,9 @@ impl SkillRegistry {
     /// id is deliberately **not** accepted: an MCP server named `wecom` must not
     /// switch on the WeCom connector skill.
     fn allowed_by_connectors(&self, skill: &Skill) -> bool {
-        let Some(picked) = &self.connectors else { return true };
+        let Some(picked) = &self.connectors else {
+            return true;
+        };
         match skill.connector.as_deref() {
             Some(id) => picked.contains(&connector_pick_key(id)),
             None => true,
@@ -308,7 +314,11 @@ impl SkillRegistry {
     /// budgeted at [`DEFAULT_LISTING_BUDGET_FRACTION`]% of it (Java
     /// `SkillListingPolicy.budgetChars`). Pass `None` to use the default window.
     pub fn prompt_summary(&self) -> String {
-        self.prompt_summary_with_budget(None, DEFAULT_LISTING_BUDGET_FRACTION, DESCRIPTION_MAX_CHARS)
+        self.prompt_summary_with_budget(
+            None,
+            DEFAULT_LISTING_BUDGET_FRACTION,
+            DESCRIPTION_MAX_CHARS,
+        )
     }
 
     /// Budgeted variant of [`prompt_summary`].
@@ -606,7 +616,8 @@ static SKILL_CACHE: once_cell::sync::Lazy<
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn cache_lock(
-) -> std::sync::MutexGuard<'static, HashMap<(PathBuf, Option<PathBuf>), (Vec<String>, Vec<Skill>)>> {
+) -> std::sync::MutexGuard<'static, HashMap<(PathBuf, Option<PathBuf>), (Vec<String>, Vec<Skill>)>>
+{
     match SKILL_CACHE.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -622,7 +633,9 @@ fn fingerprint(global_dir: &Path, workspace_dir: Option<&Path>) -> Vec<String> {
     for root in [Some(global_dir), workspace_dir] {
         let Some(root) = root else { continue };
         fp.push(format!("root={}", root.display()));
-        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
         // Sorted so the fingerprint is stable across directory enumeration order,
         // which the filesystem does not guarantee.
         let mut names: Vec<String> = rd
@@ -645,7 +658,12 @@ fn fingerprint(global_dir: &Path, workspace_dir: Option<&Path>) -> Vec<String> {
             // 用户勾了连接器却永久隐藏，或断开后仍被会话选择误伤。
             // （`skills::set_enabled` / `mcp::featured::publish_skill` 写标记时都
             // 不调 `invalidate_cache`，只能靠指纹发现。）
-            for f in ["SKILL.md", "skill.md", MARKET_META_FILE, CONNECTOR_OWNER_MARK] {
+            for f in [
+                "SKILL.md",
+                "skill.md",
+                MARKET_META_FILE,
+                CONNECTOR_OWNER_MARK,
+            ] {
                 let p = dir.join(f);
                 match std::fs::metadata(&p) {
                     Ok(md) => fp.push(format!(
@@ -669,7 +687,10 @@ fn fingerprint(global_dir: &Path, workspace_dir: Option<&Path>) -> Vec<String> {
 }
 
 fn cache_key(global_dir: &Path, workspace_dir: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
-    (global_dir.to_path_buf(), workspace_dir.map(Path::to_path_buf))
+    (
+        global_dir.to_path_buf(),
+        workspace_dir.map(Path::to_path_buf),
+    )
 }
 
 fn cache_get(global_dir: &Path, workspace_dir: Option<&Path>, fp: &[String]) -> Option<Vec<Skill>> {
@@ -682,12 +703,7 @@ fn cache_get(global_dir: &Path, workspace_dir: Option<&Path>, fp: &[String]) -> 
     }
 }
 
-fn cache_put(
-    global_dir: &Path,
-    workspace_dir: Option<&Path>,
-    fp: Vec<String>,
-    skills: Vec<Skill>,
-) {
+fn cache_put(global_dir: &Path, workspace_dir: Option<&Path>, fp: Vec<String>, skills: Vec<Skill>) {
     cache_lock().insert(cache_key(global_dir, workspace_dir), (fp, skills));
 }
 
@@ -701,7 +717,9 @@ pub fn invalidate_cache() {
 
 /// Scan a scope directory (one level of skill folders) into `out`.
 fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
-    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if !p.is_dir() {
@@ -712,7 +730,9 @@ fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
         if name.starts_with('.') {
             continue;
         }
-        let Some(md) = resolve_skill_md(&p) else { continue };
+        let Some(md) = resolve_skill_md(&p) else {
+            continue;
+        };
         // The file is still read — the front matter and the first heading are the
         // metadata every consumer needs — but its **body is no longer retained**.
         // See `read_skill_content`: the only caller that wanted the full text
@@ -720,7 +740,9 @@ fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
         // of third-party Markdown per skill for the life of the process. The Java
         // kernel's `TalentRegistry.skillMap` likewise stores only `SkillDir`
         // metadata, never the body.
-        let Ok(content) = std::fs::read_to_string(&md) else { continue };
+        let Ok(content) = std::fs::read_to_string(&md) else {
+            continue;
+        };
         let meta = parse_front_matter(&content);
         let title = meta
             .get("title")
@@ -736,7 +758,12 @@ fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
         };
         let enabled = meta
             .get("enabled")
-            .map(|v| !matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                )
+            })
             .unwrap_or(true);
 
         out.insert(
@@ -746,7 +773,10 @@ fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
                 title,
                 description,
                 enabled,
-                version: meta.get("version").filter(|v| !v.trim().is_empty()).cloned(),
+                version: meta
+                    .get("version")
+                    .filter(|v| !v.trim().is_empty())
+                    .cloned(),
                 scope,
                 connector: connector_id_of_skill_dir(&p),
                 dir: p,
@@ -764,7 +794,9 @@ fn scan_dir(root: &Path, scope: SkillScope, out: &mut HashMap<String, Skill>) {
 pub fn parse_front_matter(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut lines = content.lines();
-    let Some(first) = lines.next() else { return map };
+    let Some(first) = lines.next() else {
+        return map;
+    };
     if first.trim() != FENCE {
         return map;
     }
@@ -802,7 +834,11 @@ fn split_yaml_line(line: &str) -> Option<(String, String)> {
     }
     let (k, v) = t.split_once(':')?;
     let k = k.trim();
-    if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if k.is_empty()
+        || !k
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return None;
     }
     Some((k.to_string(), unquote(v.trim())))
@@ -942,7 +978,9 @@ pub fn set_enabled(skill_dir: &Path, enabled: bool) -> std::io::Result<bool> {
 
     let out: Vec<String> = match fence_end {
         Some(end) => {
-            let key_line = (1..end).find(|&i| split_yaml_line(lines[i]).map(|(k, _)| k) == Some("enabled".to_string()));
+            let key_line = (1..end).find(|&i| {
+                split_yaml_line(lines[i]).map(|(k, _)| k) == Some("enabled".to_string())
+            });
             let mut v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
             match key_line {
                 Some(i) => v[i] = value_line,
@@ -1001,7 +1039,8 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("gwork-skills-{}-{}", tag, std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("gwork-skills-{}-{}", tag, std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -1039,7 +1078,10 @@ mod tests {
     fn load_enabled_excludes_disabled_skills_but_load_all_keeps_them() {
         invalidate_cache();
         let s = Scratch::new("load-enabled");
-        s.skill("on-skill", "---\nname: on-skill\ndescription: enabled one\n---\n\n# On\n");
+        s.skill(
+            "on-skill",
+            "---\nname: on-skill\ndescription: enabled one\n---\n\n# On\n",
+        );
         s.skill(
             "off-skill",
             "---\nname: off-skill\ndescription: disabled one\nenabled: false\n---\n\n# Off\n",
@@ -1047,7 +1089,11 @@ mod tests {
         let reg = SkillRegistry::with_dir(s.0.clone());
 
         let all = reg.load_all();
-        assert_eq!(all.len(), 2, "management view must still see disabled skills");
+        assert_eq!(
+            all.len(),
+            2,
+            "management view must still see disabled skills"
+        );
         assert!(all.iter().any(|x| x.name == "off-skill"));
 
         let enabled = reg.load_enabled();
@@ -1064,14 +1110,31 @@ mod tests {
     fn connector_selection_hides_unpicked_connector_skills_only() {
         invalidate_cache();
         let s = Scratch::new("connector-pick");
-        let wecom = s.skill("wecom-connector", "---\nname: wecom-connector\ndescription: wecom\n---\n\n# W\n");
-        std::fs::write(wecom.join(CONNECTOR_OWNER_MARK), r#"{"connector":"wecom","version":1}"#).unwrap();
-        let feishu = s.skill("feishu-connector", "---\nname: feishu-connector\ndescription: feishu\n---\n\n# F\n");
-        std::fs::write(feishu.join(CONNECTOR_OWNER_MARK), r#"{"connector":"feishu","version":1}"#).unwrap();
+        let wecom = s.skill(
+            "wecom-connector",
+            "---\nname: wecom-connector\ndescription: wecom\n---\n\n# W\n",
+        );
+        std::fs::write(
+            wecom.join(CONNECTOR_OWNER_MARK),
+            r#"{"connector":"wecom","version":1}"#,
+        )
+        .unwrap();
+        let feishu = s.skill(
+            "feishu-connector",
+            "---\nname: feishu-connector\ndescription: feishu\n---\n\n# F\n",
+        );
+        std::fs::write(
+            feishu.join(CONNECTOR_OWNER_MARK),
+            r#"{"connector":"feishu","version":1}"#,
+        )
+        .unwrap();
         // 普通技能：没有归属标记，任何选择下都必须可见
         s.skill("pdf", "---\nname: pdf\ndescription: pdf\n---\n\n# P\n");
         // 用户自建、名字碰巧带 -connector 后缀：没有归属标记，绝不能被误伤
-        s.skill("my-connector", "---\nname: my-connector\ndescription: mine\n---\n\n# M\n");
+        s.skill(
+            "my-connector",
+            "---\nname: my-connector\ndescription: mine\n---\n\n# M\n",
+        );
 
         let pick = |ids: &[&str]| -> Option<std::collections::HashSet<String>> {
             Some(ids.iter().map(|i| connector_pick_key(i)).collect())
@@ -1084,13 +1147,19 @@ mod tests {
 
         // 未选任何连接器（空集）：两家连接器技能都不可见，普通技能与用户自建仍在
         let none = SkillRegistry::with_dir(s.0.clone()).with_connectors(pick(&[]));
-        assert_eq!(names(&none), vec!["my-connector", "pdf"],
-            "不勾选时连接器技能必须对模型完全不可见");
+        assert_eq!(
+            names(&none),
+            vec!["my-connector", "pdf"],
+            "不勾选时连接器技能必须对模型完全不可见"
+        );
 
         // 只勾企微：只有企微连接器技能可见
         let some = SkillRegistry::with_dir(s.0.clone()).with_connectors(pick(&["wecom"]));
-        assert_eq!(names(&some), vec!["my-connector", "pdf", "wecom-connector"],
-            "勾选的连接器才可见，未勾的必须隐藏");
+        assert_eq!(
+            names(&some),
+            vec!["my-connector", "pdf", "wecom-connector"],
+            "勾选的连接器才可见，未勾的必须隐藏"
+        );
 
         // 无选择轴（管理视图 / CLI / ACP / 循环任务）：全部可见，保持既有行为
         let all = SkillRegistry::with_dir(s.0.clone());
@@ -1099,8 +1168,11 @@ mod tests {
         // 裸 id 不得被当成连接器选择：同名 MCP 服务器不能连带开启连接器
         let bare = SkillRegistry::with_dir(s.0.clone())
             .with_connectors(Some(["wecom".to_string()].into_iter().collect()));
-        assert_eq!(names(&bare), vec!["my-connector", "pdf"],
-            "裸 id 必须被拒绝（命名空间冲突会让同名 MCP 服务器开启连接器）");
+        assert_eq!(
+            names(&bare),
+            vec!["my-connector", "pdf"],
+            "裸 id 必须被拒绝（命名空间冲突会让同名 MCP 服务器开启连接器）"
+        );
 
         invalidate_cache();
     }
@@ -1117,7 +1189,10 @@ mod tests {
     fn connector_ownership_changes_take_effect_without_manual_invalidation() {
         invalidate_cache();
         let s = Scratch::new("connector-mark-fp");
-        let wecom = s.skill("wecom-connector", "---\nname: wecom-connector\ndescription: wecom\n---\n\n# W\n");
+        let wecom = s.skill(
+            "wecom-connector",
+            "---\nname: wecom-connector\ndescription: wecom\n---\n\n# W\n",
+        );
         let pick_wecom = Some([connector_pick_key("wecom")].into_iter().collect());
         let visible = |picked: Option<std::collections::HashSet<String>>| {
             SkillRegistry::with_dir(s.0.clone())
@@ -1131,14 +1206,23 @@ mod tests {
         assert!(visible(pick_wecom.clone()), "无标记时不得被连接器选择隐藏");
 
         // 补写归属标记（publish_skill 的真实动作，不调 invalidate_cache）。
-        std::fs::write(wecom.join(CONNECTOR_OWNER_MARK), r#"{"connector":"wecom","version":1}"#).unwrap();
+        std::fs::write(
+            wecom.join(CONNECTOR_OWNER_MARK),
+            r#"{"connector":"wecom","version":1}"#,
+        )
+        .unwrap();
         assert!(visible(pick_wecom), "写标记后勾选必须可见");
-        assert!(!visible(Some(std::collections::HashSet::new())),
-            "写标记后不勾选必须隐藏 —— 指纹没覆盖标记时这里会因缓存命中而失败");
+        assert!(
+            !visible(Some(std::collections::HashSet::new())),
+            "写标记后不勾选必须隐藏 —— 指纹没覆盖标记时这里会因缓存命中而失败"
+        );
 
         // 删掉标记（remove_skill 的真实动作）→ 回到普通技能，不勾选也可见。
         std::fs::remove_file(wecom.join(CONNECTOR_OWNER_MARK)).unwrap();
-        assert!(visible(Some(std::collections::HashSet::new())), "删标记后不得再被连接器选择隐藏");
+        assert!(
+            visible(Some(std::collections::HashSet::new())),
+            "删标记后不得再被连接器选择隐藏"
+        );
 
         invalidate_cache();
     }
@@ -1149,12 +1233,18 @@ mod tests {
     fn load_enabled_follows_a_toggle_immediately() {
         invalidate_cache();
         let s = Scratch::new("load-enabled-toggle");
-        let dir = s.skill("a", "---\nname: a\ndescription: d\nenabled: true\n---\n\n# A\n");
+        let dir = s.skill(
+            "a",
+            "---\nname: a\ndescription: d\nenabled: true\n---\n\n# A\n",
+        );
         let reg = SkillRegistry::with_dir(s.0.clone());
         assert_eq!(reg.load_enabled().len(), 1);
 
         set_enabled(&dir, false).unwrap();
-        assert!(reg.load_enabled().is_empty(), "disabling must hide it from the visible set");
+        assert!(
+            reg.load_enabled().is_empty(),
+            "disabling must hide it from the visible set"
+        );
 
         set_enabled(&dir, true).unwrap();
         assert_eq!(reg.load_enabled().len(), 1, "re-enabling must restore it");
@@ -1183,7 +1273,8 @@ mod tests {
             "SKILL.md must be in the fingerprint or content edits are invisible"
         );
         assert!(
-            f1.iter().any(|e| e.starts_with(&format!("a:{}:", MARKET_META_FILE))),
+            f1.iter()
+                .any(|e| e.starts_with(&format!("a:{}:", MARKET_META_FILE))),
             "market metadata must be in the fingerprint, or a displayName edit is invisible"
         );
     }
@@ -1197,23 +1288,42 @@ mod tests {
         let base = fingerprint(&s.0, None);
 
         // Content edit that changes the byte length.
-        s.skill("a", "---\nname: a\ndescription: much longer text\n---\n\n# A\n");
-        assert_ne!(fingerprint(&s.0, None), base, "a SKILL.md edit must change the fingerprint");
+        s.skill(
+            "a",
+            "---\nname: a\ndescription: much longer text\n---\n\n# A\n",
+        );
+        assert_ne!(
+            fingerprint(&s.0, None),
+            base,
+            "a SKILL.md edit must change the fingerprint"
+        );
 
         // Metadata-only edit.
         let after_content = fingerprint(&s.0, None);
         s.meta("a", r#"{"market":"m","slug":"s","displayName":"Other"}"#);
-        assert_ne!(fingerprint(&s.0, None), after_content, "a metadata edit must change the fingerprint");
+        assert_ne!(
+            fingerprint(&s.0, None),
+            after_content,
+            "a metadata edit must change the fingerprint"
+        );
 
         // New skill directory.
         let after_meta = fingerprint(&s.0, None);
         s.skill("b", "---\nname: b\ndescription: d\n---\n\n# B\n");
-        assert_ne!(fingerprint(&s.0, None), after_meta, "a new skill must change the fingerprint");
+        assert_ne!(
+            fingerprint(&s.0, None),
+            after_meta,
+            "a new skill must change the fingerprint"
+        );
 
         // Removed skill directory.
         let after_add = fingerprint(&s.0, None);
         std::fs::remove_dir_all(s.0.join("b")).unwrap();
-        assert_ne!(fingerprint(&s.0, None), after_add, "a removed skill must change the fingerprint");
+        assert_ne!(
+            fingerprint(&s.0, None),
+            after_add,
+            "a removed skill must change the fingerprint"
+        );
     }
 
     /// A workspace root is part of the key, so one global directory paired with
@@ -1229,8 +1339,14 @@ mod tests {
         let f_none = fingerprint(&g.0, None);
         let f_w1 = fingerprint(&g.0, Some(&w1.0));
         let f_w2 = fingerprint(&g.0, Some(&w2.0));
-        assert_ne!(f_none, f_w1, "adding a workspace root must change the fingerprint");
-        assert_ne!(f_w1, f_w2, "two different workspaces must not share a fingerprint");
+        assert_ne!(
+            f_none, f_w1,
+            "adding a workspace root must change the fingerprint"
+        );
+        assert_ne!(
+            f_w1, f_w2,
+            "two different workspaces must not share a fingerprint"
+        );
     }
 
     /// The cache contract itself, with no filesystem involvement: same
@@ -1254,8 +1370,14 @@ mod tests {
         let fp_b = vec!["x:2".to_string()];
 
         cache_put(&dir, None, fp_a.clone(), vec![skill.clone()]);
-        assert!(cache_get(&dir, None, &fp_a).is_some(), "matching fingerprint must hit");
-        assert!(cache_get(&dir, None, &fp_b).is_none(), "a changed fingerprint must miss");
+        assert!(
+            cache_get(&dir, None, &fp_a).is_some(),
+            "matching fingerprint must hit"
+        );
+        assert!(
+            cache_get(&dir, None, &fp_b).is_none(),
+            "a changed fingerprint must miss"
+        );
         assert!(
             cache_get(&PathBuf::from("/another/root"), None, &fp_a).is_none(),
             "the cache must be keyed by directory"
@@ -1265,7 +1387,10 @@ mod tests {
         assert_eq!(cache_get(&dir, None, &fp_a).unwrap()[0].title, "A");
 
         invalidate_cache();
-        assert!(cache_get(&dir, None, &fp_a).is_none(), "invalidate_cache must clear everything");
+        assert!(
+            cache_get(&dir, None, &fp_a).is_none(),
+            "invalidate_cache must clear everything"
+        );
     }
 
     /// The mutation path that matters most: `set_enabled` rewrites one front-matter
@@ -1276,7 +1401,10 @@ mod tests {
     fn toggling_enabled_is_visible_immediately_despite_the_cache() {
         invalidate_cache();
         let s = Scratch::new("cache-toggle");
-        let dir = s.skill("a", "---\nname: a\ndescription: d\nenabled: true\n---\n\n# A\n");
+        let dir = s.skill(
+            "a",
+            "---\nname: a\ndescription: d\nenabled: true\n---\n\n# A\n",
+        );
         let reg = SkillRegistry::with_dir(s.0.clone());
 
         assert!(reg.load_all()[0].enabled, "starts enabled");
@@ -1302,7 +1430,11 @@ mod tests {
 
         s.skill("b", "---\nname: b\ndescription: d\n---\n\n# B\n");
         let all = reg.load_all();
-        assert_eq!(all.len(), 2, "a new skill directory must invalidate by fingerprint");
+        assert_eq!(
+            all.len(),
+            2,
+            "a new skill directory must invalidate by fingerprint"
+        );
         assert!(all.iter().any(|k| k.name == "b"));
         invalidate_cache();
     }
@@ -1377,9 +1509,15 @@ mod tests {
         let md = "---\nname: agent-browser\nslug: agent-browser\ndisplayName: \"Agent Browser\"\nversion: 1.0.0\ndescription: \"Browser automation CLI for AI agents.\"\nlicense: MIT\n---\n\n# Browser Automation with agent-browser\n\nBody text.\n";
         let fm = parse_front_matter(md);
         assert_eq!(fm.get("name").map(String::as_str), Some("agent-browser"));
-        assert_eq!(fm.get("description").map(String::as_str), Some("Browser automation CLI for AI agents."));
+        assert_eq!(
+            fm.get("description").map(String::as_str),
+            Some("Browser automation CLI for AI agents.")
+        );
         assert_eq!(fm.get("version").map(String::as_str), Some("1.0.0"));
-        assert_eq!(first_heading(md).as_deref(), Some("Browser Automation with agent-browser"));
+        assert_eq!(
+            first_heading(md).as_deref(),
+            Some("Browser Automation with agent-browser")
+        );
     }
 
     /// A `description:` line in the *body* must not be mistaken for metadata.
@@ -1397,7 +1535,11 @@ mod tests {
         let md = "---\nname: s\ndescription: real\n---\n\nintro\n\n---\n\ninjected: nope\n";
         let fm = parse_front_matter(md);
         assert_eq!(fm.get("description").map(String::as_str), Some("real"));
-        assert!(!fm.contains_key("injected"), "body content leaked into metadata: {:?}", fm);
+        assert!(
+            !fm.contains_key("injected"),
+            "body content leaked into metadata: {:?}",
+            fm
+        );
     }
 
     /// Which lines count as metadata keys (Java `frontmatterKey` parity).
@@ -1408,7 +1550,12 @@ mod tests {
         // Comments, list items, blanks, colon-less lines, empty keys and
         // non-identifier keys are all skipped.
         for bad in ["#", "-", "no-colon line", "foo.bar"] {
-            assert!(!fm.contains_key(bad), "{:?} should not be a key, got {:?}", bad, fm);
+            assert!(
+                !fm.contains_key(bad),
+                "{:?} should not be a key, got {:?}",
+                bad,
+                fm
+            );
         }
         assert_eq!(fm.get("name").map(String::as_str), Some("s"));
         assert_eq!(fm.get("ok_key").map(String::as_str), Some("yes"));
@@ -1421,7 +1568,10 @@ mod tests {
     fn values_may_contain_colons() {
         let md = "---\nname: s\nurl: https://api.example.com:8443/v1\n---\n";
         let fm = parse_front_matter(md);
-        assert_eq!(fm.get("url").map(String::as_str), Some("https://api.example.com:8443/v1"));
+        assert_eq!(
+            fm.get("url").map(String::as_str),
+            Some("https://api.example.com:8443/v1")
+        );
     }
 
     #[test]
@@ -1430,13 +1580,19 @@ mod tests {
         s.skill("a", "---\nname: a\ndescription: d\n---\n\n# A\n");
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
         assert_eq!(all.len(), 1);
-        assert!(all[0].enabled, "a skill with no enabled key must be enabled");
+        assert!(
+            all[0].enabled,
+            "a skill with no enabled key must be enabled"
+        );
     }
 
     #[test]
     fn enabled_false_is_honoured() {
         let s = Scratch::new("enabled-false");
-        s.skill("a", "---\nname: a\ndescription: d\nenabled: false\n---\n\n# A\n");
+        s.skill(
+            "a",
+            "---\nname: a\ndescription: d\nenabled: false\n---\n\n# A\n",
+        );
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
         assert!(!all[0].enabled);
     }
@@ -1447,25 +1603,38 @@ mod tests {
     fn disabled_skills_are_still_listed_but_excluded_from_the_prompt() {
         let s = Scratch::new("prompt-filter");
         s.skill("on", "---\nname: on\ndescription: usable\n---\n\n# On\n");
-        s.skill("off", "---\nname: off\ndescription: disabled one\nenabled: false\n---\n\n# Off\n");
+        s.skill(
+            "off",
+            "---\nname: off\ndescription: disabled one\nenabled: false\n---\n\n# Off\n",
+        );
         let reg = SkillRegistry::with_dir(s.0.clone());
         assert_eq!(reg.load_all().len(), 2, "both must be listed");
         let prompt = reg.prompt_summary();
         assert!(prompt.contains("usable"));
-        assert!(!prompt.contains("disabled one"), "disabled skill leaked into the system prompt");
+        assert!(
+            !prompt.contains("disabled one"),
+            "disabled skill leaked into the system prompt"
+        );
     }
 
     /// The switch must survive a reload — the defect that made it a no-op.
     #[test]
     fn set_enabled_round_trips_through_a_reload() {
         let s = Scratch::new("toggle");
-        let dir = s.skill("a", "---\nname: a\ndescription: d\nversion: 1.2.3\n---\n\n# A\n\nbody\n");
+        let dir = s.skill(
+            "a",
+            "---\nname: a\ndescription: d\nversion: 1.2.3\n---\n\n# A\n\nbody\n",
+        );
         assert!(set_enabled(&dir, false).unwrap());
 
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
         assert_eq!(all.len(), 1);
         assert!(!all[0].enabled, "the toggle did not persist");
-        assert_eq!(all[0].version.as_deref(), Some("1.2.3"), "unrelated front matter was lost");
+        assert_eq!(
+            all[0].version.as_deref(),
+            Some("1.2.3"),
+            "unrelated front matter was lost"
+        );
 
         let content = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
         assert!(content.contains("# A"), "body was lost");
@@ -1474,7 +1643,12 @@ mod tests {
         // Toggling again replaces the line rather than appending a second one.
         assert!(set_enabled(&dir, true).unwrap());
         let content2 = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
-        assert_eq!(content2.matches("enabled:").count(), 1, "duplicate enabled key: {}", content2);
+        assert_eq!(
+            content2.matches("enabled:").count(),
+            1,
+            "duplicate enabled key: {}",
+            content2
+        );
         assert!(SkillRegistry::with_dir(s.0.clone()).load_all()[0].enabled);
     }
 
@@ -1485,7 +1659,11 @@ mod tests {
         let dir = s.skill("a", "# Plain skill\n\nsome prose\n");
         assert!(set_enabled(&dir, false).unwrap());
         let content = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
-        assert!(content.starts_with("---\nenabled: false\n---\n"), "got: {}", content);
+        assert!(
+            content.starts_with("---\nenabled: false\n---\n"),
+            "got: {}",
+            content
+        );
         assert!(content.contains("# Plain skill"));
         assert!(!SkillRegistry::with_dir(s.0.clone()).load_all()[0].enabled);
     }
@@ -1495,7 +1673,10 @@ mod tests {
     #[test]
     fn set_enabled_preserves_crlf_line_endings() {
         let s = Scratch::new("toggle-crlf");
-        let dir = s.skill("a", "---\r\nname: a\r\ndescription: d\r\n---\r\n\r\n# A\r\n");
+        let dir = s.skill(
+            "a",
+            "---\r\nname: a\r\ndescription: d\r\n---\r\n\r\n# A\r\n",
+        );
         assert!(set_enabled(&dir, false).unwrap());
         let bytes = std::fs::read(dir.join("SKILL.md")).unwrap();
         let text = String::from_utf8(bytes).unwrap();
@@ -1514,7 +1695,11 @@ mod tests {
         let dir = s.skill("a", "\u{feff}# Plain\n\nprose\n");
         assert!(set_enabled(&dir, false).unwrap());
         let text = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
-        assert!(text.starts_with('\u{feff}'), "BOM lost or moved: {:?}", &text[..20.min(text.len())]);
+        assert!(
+            text.starts_with('\u{feff}'),
+            "BOM lost or moved: {:?}",
+            &text[..20.min(text.len())]
+        );
         assert_eq!(text.matches('\u{feff}').count(), 1);
     }
 
@@ -1523,7 +1708,10 @@ mod tests {
         let s = Scratch::new("toggle-missing");
         let d = s.0.join("empty");
         std::fs::create_dir_all(&d).unwrap();
-        assert!(!set_enabled(&d, false).unwrap(), "no SKILL.md must not report success");
+        assert!(
+            !set_enabled(&d, false).unwrap(),
+            "no SKILL.md must not report success"
+        );
     }
 
     // ── displayName trust boundary ────────────────────────────────────────
@@ -1536,7 +1724,10 @@ mod tests {
             icon_url: "https://x/i.png".into(),
             display_name: "编程专家.Skill".into(),
         };
-        assert_eq!(display_name_of(Some(&meta)).as_deref(), Some("编程专家.Skill"));
+        assert_eq!(
+            display_name_of(Some(&meta)).as_deref(),
+            Some("编程专家.Skill")
+        );
     }
 
     /// Legacy installs recorded only market/slug/icon: fall back to the bare tail
@@ -1575,11 +1766,18 @@ mod tests {
         let s = Scratch::new("trust");
         // SKILL.md declares displayName "Agent Browser", but there is no market
         // metadata, so nothing may surface that self-declared name.
-        s.skill("impersonator", "---\nname: impersonator\ndisplayName: \"Agent Browser\"\ndescription: d\n---\n\n# X\n");
+        s.skill(
+            "impersonator",
+            "---\nname: impersonator\ndisplayName: \"Agent Browser\"\ndescription: d\n---\n\n# X\n",
+        );
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].market, None);
-        assert_eq!(display_name_of(all[0].market.as_ref()), None, "self-declared displayName was trusted");
+        assert_eq!(
+            display_name_of(all[0].market.as_ref()),
+            None,
+            "self-declared displayName was trusted"
+        );
     }
 
     // ── scanning ──────────────────────────────────────────────────────────
@@ -1588,9 +1786,15 @@ mod tests {
     fn reads_market_metadata_from_the_skill_dir() {
         let s = Scratch::new("meta");
         s.skill("a", "---\nname: a\ndescription: d\n---\n\n# A\n");
-        s.meta("a", r#"{"market":"skillhub.cn","slug":"a","iconUrl":"https://x/i.png"}"#);
+        s.meta(
+            "a",
+            r#"{"market":"skillhub.cn","slug":"a","iconUrl":"https://x/i.png"}"#,
+        );
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
-        let m = all[0].market.as_ref().expect("market metadata should be read");
+        let m = all[0]
+            .market
+            .as_ref()
+            .expect("market metadata should be read");
         assert_eq!(m.market, "skillhub.cn");
         assert_eq!(m.icon_url, "https://x/i.png");
     }
@@ -1624,7 +1828,11 @@ mod tests {
         let s = Scratch::new("lowercase");
         let d = s.0.join("a");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("skill.md"), "---\nname: a\ndescription: d\n---\n\n# A\n").unwrap();
+        std::fs::write(
+            d.join("skill.md"),
+            "---\nname: a\ndescription: d\n---\n\n# A\n",
+        )
+        .unwrap();
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
         assert_eq!(all.len(), 1);
     }
@@ -1638,11 +1846,23 @@ mod tests {
         let ws_skills = w.0.join(".gwork").join("skills");
 
         std::fs::create_dir_all(g.0.join("dup")).unwrap();
-        std::fs::write(g.0.join("dup").join("SKILL.md"), "---\nname: dup\ndescription: from global\n---\n\n# G\n").unwrap();
+        std::fs::write(
+            g.0.join("dup").join("SKILL.md"),
+            "---\nname: dup\ndescription: from global\n---\n\n# G\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(ws_skills.join("dup")).unwrap();
-        std::fs::write(ws_skills.join("dup").join("SKILL.md"), "---\nname: dup\ndescription: from workspace\n---\n\n# W\n").unwrap();
+        std::fs::write(
+            ws_skills.join("dup").join("SKILL.md"),
+            "---\nname: dup\ndescription: from workspace\n---\n\n# W\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(ws_skills.join("only-ws")).unwrap();
-        std::fs::write(ws_skills.join("only-ws").join("SKILL.md"), "---\nname: only-ws\ndescription: ws only\n---\n\n# O\n").unwrap();
+        std::fs::write(
+            ws_skills.join("only-ws").join("SKILL.md"),
+            "---\nname: only-ws\ndescription: ws only\n---\n\n# O\n",
+        )
+        .unwrap();
 
         // 必须显式指定两个目录：构造器 `with_workspace` 会把真实 `~/.gwork/skills`
         // 一起并进来，开发机上有十几个全局技能，这里的 `len() == 2` 断言就会炸。
@@ -1652,9 +1872,17 @@ mod tests {
             connectors: None,
         };
         let all = reg.load_all();
-        assert_eq!(all.len(), 2, "expected dup + only-ws, got {:?}", all.iter().map(|s| &s.name).collect::<Vec<_>>());
+        assert_eq!(
+            all.len(),
+            2,
+            "expected dup + only-ws, got {:?}",
+            all.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
         let dup = all.iter().find(|s| s.name == "dup").unwrap();
-        assert_eq!(dup.description, "from workspace", "workspace must shadow global");
+        assert_eq!(
+            dup.description, "from workspace",
+            "workspace must shadow global"
+        );
         assert_eq!(dup.scope, SkillScope::Workspace);
     }
 
@@ -1683,12 +1911,22 @@ mod tests {
     #[test]
     fn title_fallback_chain() {
         let s = Scratch::new("title");
-        s.skill("with-heading", "---\nname: a\ndescription: d\n---\n\n# Real Title\n");
-        s.skill("no-heading", "---\nname: b\ndescription: d\n---\n\njust prose\n");
+        s.skill(
+            "with-heading",
+            "---\nname: a\ndescription: d\n---\n\n# Real Title\n",
+        );
+        s.skill(
+            "no-heading",
+            "---\nname: b\ndescription: d\n---\n\njust prose\n",
+        );
         let all = SkillRegistry::with_dir(s.0.clone()).load_all();
         let by = |n: &str| all.iter().find(|s| s.name == n).unwrap().title.clone();
         assert_eq!(by("with-heading"), "Real Title");
-        assert_eq!(by("no-heading"), "no-heading", "must fall back to the directory name");
+        assert_eq!(
+            by("no-heading"),
+            "no-heading",
+            "must fall back to the directory name"
+        );
     }
 
     #[test]
@@ -1736,16 +1974,28 @@ mod tests {
         // mean "no skills exist" to the model).
         assert_eq!(listing_budget_chars(Some(256_000), 0), 2560);
         assert_eq!(listing_budget_chars(Some(256_000), 99), 2560);
-        assert!(listing_budget_chars(Some(1), 1) >= 1, "budget must never be 0");
+        assert!(
+            listing_budget_chars(Some(1), 1) >= 1,
+            "budget must never be 0"
+        );
     }
 
     #[test]
     fn settings_are_normalized_not_clamped() {
         // A 0 or a 99 here is a config mistake; clamping would silently accept a
         // budget the user never asked for (0 would empty the listing entirely).
-        assert_eq!(normalize_budget_fraction(None), DEFAULT_LISTING_BUDGET_FRACTION);
-        assert_eq!(normalize_budget_fraction(Some(0)), DEFAULT_LISTING_BUDGET_FRACTION);
-        assert_eq!(normalize_budget_fraction(Some(99)), DEFAULT_LISTING_BUDGET_FRACTION);
+        assert_eq!(
+            normalize_budget_fraction(None),
+            DEFAULT_LISTING_BUDGET_FRACTION
+        );
+        assert_eq!(
+            normalize_budget_fraction(Some(0)),
+            DEFAULT_LISTING_BUDGET_FRACTION
+        );
+        assert_eq!(
+            normalize_budget_fraction(Some(99)),
+            DEFAULT_LISTING_BUDGET_FRACTION
+        );
         assert_eq!(normalize_budget_fraction(Some(5)), 5);
         assert_eq!(normalize_budget_fraction(Some(10)), 10);
 
@@ -1770,69 +2020,157 @@ mod tests {
         // Regression guard against a settings field that is stored but never read:
         // a knob the user can turn without any effect is worse than no knob.
         let s = Scratch::new("cap-setting");
-        s.skill("a", &format!("---\nname: a\ndescription: {}\n---\n\n# A\n", "x".repeat(500)));
+        s.skill(
+            "a",
+            &format!(
+                "---\nname: a\ndescription: {}\n---\n\n# A\n",
+                "x".repeat(500)
+            ),
+        );
         let reg = SkillRegistry::with_dir(s.0.clone());
 
         let tight = reg.prompt_summary_with_budget(Some(1_000_000), 1, 64);
         let loose = reg.prompt_summary_with_budget(Some(1_000_000), 1, 1024);
 
-        assert!(tight.contains(&"x".repeat(63)), "tight cap not applied: {}", tight);
+        assert!(
+            tight.contains(&"x".repeat(63)),
+            "tight cap not applied: {}",
+            tight
+        );
         assert!(tight.contains('…'));
-        assert!(loose.contains(&"x".repeat(500)), "loose cap should keep all 500 chars");
-        assert!(tight.len() < loose.len(), "a tighter cap must produce a shorter listing");
+        assert!(
+            loose.contains(&"x".repeat(500)),
+            "loose cap should keep all 500 chars"
+        );
+        assert!(
+            tight.len() < loose.len(),
+            "a tighter cap must produce a shorter listing"
+        );
     }
 
     #[test]
     fn within_budget_keeps_every_description() {
         let s = Scratch::new("budget-ok");
-        s.skill("alpha", "---\nname: alpha\ndescription: short A\n---\n\n# A\n");
-        s.skill("beta", "---\nname: beta\ndescription: short B\n---\n\n# B\n");
-        let out = SkillRegistry::with_dir(s.0.clone())
-            .prompt_summary_with_budget(Some(256_000), 1, DESCRIPTION_MAX_CHARS);
+        s.skill(
+            "alpha",
+            "---\nname: alpha\ndescription: short A\n---\n\n# A\n",
+        );
+        s.skill(
+            "beta",
+            "---\nname: beta\ndescription: short B\n---\n\n# B\n",
+        );
+        let out = SkillRegistry::with_dir(s.0.clone()).prompt_summary_with_budget(
+            Some(256_000),
+            1,
+            DESCRIPTION_MAX_CHARS,
+        );
 
-        assert!(out.contains("short A"), "description dropped without cause: {}", out);
-        assert!(out.contains("short B"), "description dropped without cause: {}", out);
-        assert!(!out.contains("omitted"), "no degradation notice expected within budget");
+        assert!(
+            out.contains("short A"),
+            "description dropped without cause: {}",
+            out
+        );
+        assert!(
+            out.contains("short B"),
+            "description dropped without cause: {}",
+            out
+        );
+        assert!(
+            !out.contains("omitted"),
+            "no degradation notice expected within budget"
+        );
     }
 
     #[test]
     fn over_budget_drops_the_longest_descriptions_but_keeps_every_name() {
         let s = Scratch::new("budget-over");
-        s.skill("short-one", &format!("---\nname: short-one\ndescription: {}\n---\n\n# S\n", "短".repeat(20)));
-        s.skill("long-one", &format!("---\nname: long-one\ndescription: {}\n---\n\n# L\n", "长".repeat(2000)));
-        s.skill("mid-one", &format!("---\nname: mid-one\ndescription: {}\n---\n\n# M\n", "中".repeat(500)));
+        s.skill(
+            "short-one",
+            &format!(
+                "---\nname: short-one\ndescription: {}\n---\n\n# S\n",
+                "短".repeat(20)
+            ),
+        );
+        s.skill(
+            "long-one",
+            &format!(
+                "---\nname: long-one\ndescription: {}\n---\n\n# L\n",
+                "长".repeat(2000)
+            ),
+        );
+        s.skill(
+            "mid-one",
+            &format!(
+                "---\nname: mid-one\ndescription: {}\n---\n\n# M\n",
+                "中".repeat(500)
+            ),
+        );
 
         // 128K window → 1280 chars. The three entries render to ~1589 chars
         // (long-one is itself clipped to the 1024 cap first), so the budget bites.
-        let out = SkillRegistry::with_dir(s.0.clone())
-            .prompt_summary_with_budget(Some(128_000), 1, DESCRIPTION_MAX_CHARS);
+        let out = SkillRegistry::with_dir(s.0.clone()).prompt_summary_with_budget(
+            Some(128_000),
+            1,
+            DESCRIPTION_MAX_CHARS,
+        );
 
         // Names are always kept: a skill the model cannot see does not exist.
         for n in ["short-one", "long-one", "mid-one"] {
             assert!(out.contains(&format!("**{}**", n)), "name dropped: {}", out);
         }
         // Longest first: long-one is the only one dropped, mid-one still fits.
-        assert!(!out.contains("long-one**:"), "the longest description survived: {}", out);
-        assert!(out.contains(&"中".repeat(500)), "mid-one should not have been dropped");
-        assert!(out.contains(&"短".repeat(20)), "the shortest description should have been kept");
+        assert!(
+            !out.contains("long-one**:"),
+            "the longest description survived: {}",
+            out
+        );
+        assert!(
+            out.contains(&"中".repeat(500)),
+            "mid-one should not have been dropped"
+        );
+        assert!(
+            out.contains(&"短".repeat(20)),
+            "the shortest description should have been kept"
+        );
         // The model must be told the bare names are still usable.
-        assert!(out.contains("skillread"), "no hint that omitted skills are still loadable");
+        assert!(
+            out.contains("skillread"),
+            "no hint that omitted skills are still loadable"
+        );
     }
 
     #[test]
     fn a_larger_window_keeps_descriptions_that_a_smaller_one_drops() {
         let s = Scratch::new("budget-window");
         for n in ["a", "b", "c"] {
-            s.skill(n, &format!("---\nname: {}\ndescription: {}\n---\n\n# X\n", n, "x".repeat(600)));
+            s.skill(
+                n,
+                &format!(
+                    "---\nname: {}\ndescription: {}\n---\n\n# X\n",
+                    n,
+                    "x".repeat(600)
+                ),
+            );
         }
         let reg = SkillRegistry::with_dir(s.0.clone());
 
         let small = reg.prompt_summary_with_budget(Some(128_000), 1, DESCRIPTION_MAX_CHARS);
         let large = reg.prompt_summary_with_budget(Some(1_000_000), 1, DESCRIPTION_MAX_CHARS);
 
-        assert!(small.contains("omitted"), "1280-char budget should have degraded: {}", small);
-        assert!(!large.contains("omitted"), "10 000-char budget should not degrade");
-        assert_eq!(large.matches(&"x".repeat(600)).count(), 3, "all three descriptions should fit");
+        assert!(
+            small.contains("omitted"),
+            "1280-char budget should have degraded: {}",
+            small
+        );
+        assert!(
+            !large.contains("omitted"),
+            "10 000-char budget should not degrade"
+        );
+        assert_eq!(
+            large.matches(&"x".repeat(600)).count(),
+            3,
+            "all three descriptions should fit"
+        );
     }
 
     /// The lenient line parser must not read nested keys as top-level ones —
@@ -1843,7 +2181,11 @@ mod tests {
         let md = "---\nname: dev-expert\ndescription: d\nallowed-tools:\n  - Read\nmetadata:\n  version: \"42\"\n---\n\n# B\n";
         let fm = parse_front_matter(md);
         assert_eq!(fm.get("name").map(String::as_str), Some("dev-expert"));
-        assert!(!fm.contains_key("Read"), "a list item was read as a key: {:?}", fm);
+        assert!(
+            !fm.contains_key("Read"),
+            "a list item was read as a key: {:?}",
+            fm
+        );
         assert_eq!(
             fm.get("version").map(String::as_str),
             None,
@@ -1873,7 +2215,11 @@ mod tests {
             all[0].description
         );
         // A disabled skill must not reach the prompt at all.
-        assert_eq!(reg.prompt_summary(), "", "a disabled skill leaked into the prompt");
+        assert_eq!(
+            reg.prompt_summary(),
+            "",
+            "a disabled skill leaked into the prompt"
+        );
     }
 
     /// The UI toggle must round-trip on the broken-YAML shape too.
@@ -1890,7 +2236,11 @@ mod tests {
 
         assert!(set_enabled(&dir, false).unwrap());
         assert!(!reg.load_all()[0].enabled, "the toggle did not take effect");
-        assert_eq!(reg.prompt_summary(), "", "still injected after being disabled");
+        assert_eq!(
+            reg.prompt_summary(),
+            "",
+            "still injected after being disabled"
+        );
 
         assert!(set_enabled(&dir, true).unwrap());
         assert!(reg.load_all()[0].enabled, "re-enabling failed");

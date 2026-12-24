@@ -94,16 +94,15 @@ static LOCKS: Lazy<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
 ///
 /// Windows casing is normalised so `A.TXT` and `a.txt` are one lock.
 fn canon(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        match (path.parent(), path.file_name()) {
+    let resolved =
+        std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
                 std::fs::canonicalize(parent)
                     .map(|p| p.join(name))
                     .unwrap_or_else(|_| path.to_path_buf())
             }
             _ => path.to_path_buf(),
-        }
-    });
+        });
     let s = resolved.display().to_string();
     if cfg!(windows) {
         s.to_lowercase()
@@ -125,7 +124,14 @@ fn hash(bytes: &[u8]) -> String {
 /// Record bytes the model has **seen in full** — a `read` that covered the whole
 /// file, or the content it just authored with `write`.
 pub fn record(session: &str, path: &Path, bytes: &[u8]) {
-    insert(session, path, Entry { hash: hash(bytes), whole_file_ok: true });
+    insert(
+        session,
+        path,
+        Entry {
+            hash: hash(bytes),
+            whole_file_ok: true,
+        },
+    );
 }
 
 /// Record bytes the model has only seen **part of**: a paginated `read`
@@ -134,7 +140,14 @@ pub fn record(session: &str, path: &Path, bytes: &[u8]) {
 /// lines fails loudly — but a whole-file `write` may not, because the model
 /// would have to reproduce content it was never shown.
 pub fn record_partial(session: &str, path: &Path, bytes: &[u8]) {
-    insert(session, path, Entry { hash: hash(bytes), whole_file_ok: false });
+    insert(
+        session,
+        path,
+        Entry {
+            hash: hash(bytes),
+            whole_file_ok: false,
+        },
+    );
 }
 
 /// Record after an `edit`. An edit does **not** reveal the parts of the file the
@@ -145,7 +158,15 @@ pub fn record_after_edit(session: &str, path: &Path, bytes: &[u8]) {
     let k = key(session, path);
     let mut map = STATES.lock().unwrap();
     let whole_file_ok = map.get(&k).map(|e| e.whole_file_ok).unwrap_or(false);
-    insert_locked(&mut map, session, k, Entry { hash: hash(bytes), whole_file_ok });
+    insert_locked(
+        &mut map,
+        session,
+        k,
+        Entry {
+            hash: hash(bytes),
+            whole_file_ok,
+        },
+    );
 }
 
 /// Record a file's on-disk state **without** loading it into memory.
@@ -166,7 +187,14 @@ pub fn record_after_edit(session: &str, path: &Path, bytes: &[u8]) {
 /// Streams in 64 KiB chunks so a multi-gigabyte file costs bounded memory.
 pub fn record_path(session: &str, path: &Path) -> std::io::Result<()> {
     let h = record_path_hash(path)?;
-    insert(session, path, Entry { hash: h, whole_file_ok: true });
+    insert(
+        session,
+        path,
+        Entry {
+            hash: h,
+            whole_file_ok: true,
+        },
+    );
     Ok(())
 }
 
@@ -340,7 +368,10 @@ mod tests {
         std::fs::write(&f, "x").unwrap();
         record("s-a", &f, b"x");
         assert!(guard("s-a", &f).is_ok());
-        assert!(guard("s-b", &f).is_err(), "another session must not inherit the read");
+        assert!(
+            guard("s-b", &f).is_err(),
+            "another session must not inherit the read"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -462,7 +493,10 @@ mod tests {
         std::fs::write(&f, "v1").unwrap();
         record_partial("s-partial", &f, b"v1");
 
-        assert!(guard("s-partial", &f).is_ok(), "edit stays legal on a partial read");
+        assert!(
+            guard("s-partial", &f).is_ok(),
+            "edit stays legal on a partial read"
+        );
         let err = guard_whole_file("s-partial", &f).unwrap_err();
         assert!(err.contains("Only part of"), "got: {}", err);
 

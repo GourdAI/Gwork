@@ -1,24 +1,27 @@
 /**
- * loop-schedule — 定时任务调度的纯函数层（cron 组装 / 反解析 / 有效期换算）。
+ * scheduled-schedule — 定时任务调度的纯函数层（cron 组装 / 反解析 / 有效期换算）。
  *
  * 【为什么单独成文件】这里全部是不依赖 uni / 链路的纯计算，回归脚本
- * build/verify-mobile-fixes.cjs 会直接执行本文件的真实实现跑真值表，
+ * build/verify-scheduled-schedule.cjs 会直接执行本文件的真实实现跑真值表，
  * 页面与 utils/gwork-discover.ts 只做调用。
  *
- * 【时区口径 · 与桌面端的差异必须写清】
- * 内核 `LoopScheduler::next_delay` 用 `cron::Schedule::upcoming(chrono::Utc)`
- * 求下一次触发，也就是 **cron 里的时/分是 UTC**。桌面端 app-automation.js 的
- * buildCron 直接把界面上选的时间数字写进 cron，没有做时区换算，所以桌面端
- * 建的「每天 09:00」在东八区实际是本地 17:00 触发（历史行为，不在本轮修改范围）。
- * 移动端这里显式做 **本地 → UTC** 换算，保证用户选「每天 20:13」就是本地 20:13 触发；
- * 反解析同样按 UTC 读回再转本地显示，因此桌面端建的任务在移动端会显示成
- * 「它真正会触发的本地时刻」，而不是界面上当初填的数字。
+ * 【时区口径 · 两端已统一】
+ * 内核按 **UTC** 解释 cron（cron 里的时/分是 UTC）。移动端与桌面端（2026-12-23 起，
+ * 桌面端走 ui/js/app-scheduled-schedule.js 同一套换算）都显式做 **本地 → UTC** 换算，
+ * 保证用户选「每天 20:13」就是本地 20:13 触发；反解析同样按 UTC 读回再转本地显示。
  *
- * cron 采用 Quartz 星期号（1=SUN .. 7=SAT），与桌面 buildCron / fillForm 同口径。
+ * 【间隔必须能被 cron 精确表达】
+ * 分钟位步进（「分」字段写成步进）的含义是「每小时内的第 0,N,2N… 分」，
+ * 只有 60 % N === 0 才是真正的「每 N 分钟」；N > 60 时分钟位会退化成「每小时」。
+ * 小时位步进同理只有 24 % H === 0 才精确。因此不能精确表达的间隔一律拒绝（返回空串），
+ * 调用方必须报错 —— 绝不悄悄落一个频率不对的表达式。
+ * （⚠️ 本文件里要写出 cron 字面量的注释一律用 `//` 行注释：块注释里出现星斜杠会被提前截断。）
+ *
+ * cron 采用 Quartz 星期号（1=SUN .. 7=SAT），与桌面端同口径。
  */
 
 /** 执行频率：周期 / 间隔 / 单次 */
-export type LoopMode = 'cycle' | 'interval' | 'once'
+export type ScheduledMode = 'cycle' | 'interval' | 'once'
 
 /** 周期种类：每天 / 工作日 / 周末 / 周一…周日 */
 export type CycleKind = 'daily' | 'workday' | 'weekend' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun'
@@ -153,15 +156,29 @@ export function buildCycleCron(kind: CycleKind, hm: string): string {
 	return '0 ' + (utcMinutes % 60).toString() + ' ' + Math.floor(utcMinutes / 60).toString() + ' ? * ' + dayField
 }
 
+// 该「每 N 分钟」能否被 cron **精确**表达。
+// · N < 60：分钟位步进（`0 */N * ? * DOW`）= 每小时内第 0,N,2N… 分 → 必须 60 % N === 0；
+// · N ≥ 60 且是 60 的整数倍：改用小时位步进（`0 0 */H ? * DOW`，H = N/60）→ 必须 24 % H === 0；
+// · 其余（7 / 45 / 90 / 100 / 300 分钟…）cron 表达不了「滚动每 N 分钟」，一律 false。
+export function intervalIsExact(minutes: number): boolean {
+	if (!isFinite(minutes) || minutes <= 0 || Math.floor(minutes) != minutes) return false
+	if (minutes < 60) return 60 % minutes == 0
+	if (minutes % 60 != 0) return false
+	const hours: number = minutes / 60
+	return hours <= 24 && 24 % hours == 0
+}
+
 /**
- * 间隔模式 cron：秒=0、分=`*`/N、时=`*`、日=`?`、月=`*`、星期（与桌面 buildCron 同构）。
+ * 间隔模式 cron：N < 60 用分钟位步进，N ≥ 60（且整除 60）用小时位步进；
+ * **不能精确表达就返回空串**（调用方必须报错，不得退化成「没 cron 的间隔任务」）。
  * 间隔模式下时刻不固定，星期边界按本地 00:00 换算（与桌面端同口径）。
  */
 export function buildIntervalCron(minutes: number, kind: CycleKind): string {
-	if (minutes <= 0) return ''
+	if (!intervalIsExact(minutes)) return ''
 	const dayField: string = utcDayFieldOf(cycleDays(kind), 0)
 	if (dayField.length == 0) return ''
-	return '0 */' + minutes.toString() + ' * ? * ' + dayField
+	if (minutes < 60) return '0 */' + minutes.toString() + ' * ? * ' + dayField
+	return '0 0 */' + (minutes / 60).toString() + ' ? * ' + dayField
 }
 
 /**
@@ -273,15 +290,31 @@ export function parseCron(cron: string): CronShape {
 	const dow: string = parts[5]
 	if (sec != '0') return shape
 
-	// 间隔：`0 */N * ? * DOW`
+	// 间隔（分钟位步进）：`0 */N * ? * DOW`
 	if (min.startsWith('*/') && hour == '*') {
 		if (dom != '?' && dom != '*') return shape
 		if (month != '*' && month != '?') return shape
 		const n: number = parseInt(min.substring(2))
 		if (isNaN(n) || n <= 0) return shape
+		// 不能精确表达的旧表达式（如 `0 */45 * ? * *`：实际是 45/15 分钟交替）一律不认 ——
+		// 展示成「每 45 分钟」等于骗用户，让它回落到原始表达式展示。
+		if (!intervalIsExact(n)) return shape
 		shape.mode = 'interval'
 		shape.minutes = n
 		// 间隔模式的星期边界按本地 00:00 换算，与 buildIntervalCron 同口径
+		shape.kind = kindOfUtcDayField(dow, 0)
+		return shape
+	}
+
+	// 间隔（小时位步进）：`0 0 */H ? * DOW`（N ≥ 60 且整除 60 的间隔走这里）
+	if (min == '0' && hour.startsWith('*/')) {
+		if (dom != '?' && dom != '*') return shape
+		if (month != '*' && month != '?') return shape
+		const hStep: number = parseInt(hour.substring(2))
+		if (isNaN(hStep) || hStep <= 0) return shape
+		if (!intervalIsExact(hStep * 60)) return shape
+		shape.mode = 'interval'
+		shape.minutes = hStep * 60
 		shape.kind = kindOfUtcDayField(dow, 0)
 		return shape
 	}

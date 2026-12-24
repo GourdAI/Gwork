@@ -16,6 +16,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+// 顶层 vm：第 56 节等处的沙箱跑真实 hook 要用（早先只在某一节块内 require，出了块就 ReferenceError）
+const vm = require('node:vm');
 
 const SRC_PATH = path.join(__dirname, '..', 'hooks', 'useConversations.ts');
 const SRC = fs.readFileSync(SRC_PATH, 'utf8');
@@ -963,10 +965,48 @@ assert.ok(/fieldString\(item, 'iconUrl'\)/.test(connectorIconRunEnv)
 	&& /rawIconUrl\.indexOf\('img\/'\) === 0 \? '\/static\/' \+ rawIconUrl : rawIconUrl/.test(connectorIconRunEnv)
 	&& /iconUrl: iconUrl/.test(connectorIconRunEnv),
 	'installed connector mapping must preserve iconUrl and map bundled img/ paths to /static/');
-assert.ok(/<rice-image v-if="item\.iconUrl\.length > 0"[\s\S]*?mode="aspectFit"[\s\S]*?:show-error="true"[\s\S]*?error-icon="app"/.test(plusSheet)
-	&& /<rice-icon v-else-if="riceIconName\(item\.icon\) !== ''"/.test(plusSheet)
-	&& /link:\s*'app'/.test(plusSheet),
-	'plus sheet must render real connector images with a valid generic icon fallback when image is missing or unavailable');
+/* 【2026-12-23 真机报障「连接器不显示图标，只剩蓝底」】
+   旧断言要求这里是 rice-image + rice-icon「app」兜底 —— 真机上两者在这个 leftIcon 插槽里都不出像素
+   （同插槽 view 底色 / 隔壁 rice-switch / title 的两个 text 都正常），所以断言本身写错了方向。
+   终态：原生 text 字母徽标 + 原生 image 叠放；load 成功撤字母（透明 PNG 不留重影），
+   error 撤 image（回落字母），两条都没来就留着字母（绝不空白块）。 */
+assert.ok(/<text v-if="!connIconReady\(item\)" class="app-plus__conn-letter">\{\{ connLetter\(item\) \}\}<\/text>/.test(plusSheet)
+	&& /<image v-if="connIconSrc\(item\)\.length > 0" class="app-plus__conn-img" :src="connIconSrc\(item\)"/.test(plusSheet)
+	&& /@load="onConnIconLoad\(item\)"/.test(plusSheet)
+	&& /@error="onConnIconError\(item\)"/.test(plusSheet),
+	'plus sheet connector icon must be a native <image> stacked over a text letter badge, letter dropped on @load and kept on @error');
+/* 【codereview 2026-12-23】图标 load / error 状态按「id|iconUrl」记，且两张表必须互斥 —— 两条都会退回原报障：
+   ① 裸 id 当键：每次打开弹层都会 refreshConnectors()，同一连接器换了图标地址后，旧的「已 load」
+      记录会把新地址的字母徽标撤掉，而新地址一 @error 又摘掉 image → 又是「蓝底什么都没有」；
+   ② 两张表同时命中一个键（先 load 后 error）：connIconSrc 返回空串（不渲染 image）+ connIconReady
+      返回 true（字母被撤）→ 同一个空白蓝块。 */
+assert.ok(/function connIconKey\(item: ConnectorOption\): string \{[\s\S]{0,80}?item\.id \+ '\|' \+ item\.iconUrl/.test(plusSheet)
+	&& /connIconFailed\.value\.indexOf\(connIconKey\(item\)\) >= 0/.test(plusSheet)
+	&& /connIconLoaded\.value\.indexOf\(connIconKey\(item\)\) >= 0/.test(plusSheet)
+	&& /function connLetter\(item: ConnectorOption\): string/.test(plusSheet)
+	&& /function connIconSrc\(item: ConnectorOption\): string/.test(plusSheet)
+	&& /function connIconReady\(item: ConnectorOption\): boolean/.test(plusSheet),
+	'connector icon state must be keyed by id+iconUrl (same connector with a new icon url must retry, never inherit the old load record)');
+assert.ok(/connIconLoaded\.value = connIconLoaded\.value\.concat\(\[key\]\)/.test(plusSheet)
+	&& /connIconFailed\.value = connIconFailed\.value\.concat\(\[key\]\)/.test(plusSheet)
+	&& /function onConnIconLoad\(item: ConnectorOption\): void \{[\s\S]{0,400}?connIconFailed\.value = connIconDrop\(connIconFailed\.value, key\)/.test(plusSheet)
+	&& /function onConnIconError\(item: ConnectorOption\): void \{[\s\S]{0,400}?connIconLoaded\.value = connIconDrop\(connIconLoaded\.value, key\)/.test(plusSheet),
+	'connIconLoaded / connIconFailed must stay mutually exclusive: @load drops the failed record and @error drops the loaded record (both set = letter hidden AND image removed = the blank blue tile again)');
+assert.ok(/if \(!visible\) return[\s\S]{0,3000}?connIconFailed\.value = \[\]/.test(plusSheet),
+	'opening the sheet must clear the failed-icon table so a one-off weak-network failure retries on the next open (the sheet instance lives for the whole app session)');
+assert.ok(!/<rice-image/.test(plusSheet) && !/riceIconName\(/.test(plusSheet) && !/RICE_ICON_MAP/.test(plusSheet),
+	'the plus sheet must not go back to rice-image / rice-icon font glyphs for connector icons (renders nothing in the leftIcon slot)');
+// 内置图标必须随包：内核 featured 表只回 `img/connectors/xxx` 相对路径，app 侧映射到 /static/ —
+// 少一张图就是「那一行永远只有字母」。桌面 ui/img/connectors 是唯一真源，逐张比对（PNG 才可在 App 端渲染）。
+{
+	const deskIcons = path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'ui', 'img', 'connectors');
+	const appIcons = path.join(__dirname, '..', 'static', 'img', 'connectors');
+	if (fs.existsSync(deskIcons)) {
+		const missing = fs.readdirSync(deskIcons).filter((f) => f.endsWith('.png'))
+			.filter((f) => !fs.existsSync(path.join(appIcons, f)));
+		assert.deepEqual(missing, [], 'mobile static/img/connectors is missing bundled connector icons: ' + missing.join(', '));
+	}
+}
 assert.ok(!/ATTACHMENTS/.test(plusSheet) && !/home\.plus\.photo/.test(plusSheet),
 	'the plus sheet must not keep the fake attachment cards (name-only tags with no upload path)');
 assert.ok(/emit\('attach', 'camera'\)/.test(plusSheet) && /emit\('attach', 'album'\)/.test(plusSheet) && /emit\('attach', 'file'\)/.test(plusSheet),
@@ -1969,7 +2009,7 @@ assert.ok(/:show-permission="true"/.test(homeSrc) && /:show-permission="true"/.t
 	'首页与对话页都必须挂 show-permission=true（否则手机上根本看不到权限入口）');
 const permSchedSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
 assert.ok(/:show-permission="false"/.test(permSchedSrc),
-	'定时任务面板必须 show-permission=false：移动端任务表单 / addLoopTask 未带任务级权限，权限页读写的是聊天会话档位');
+	'定时任务面板必须 show-permission=false：移动端任务表单 / addScheduledTask 未带任务级权限，权限页读写的是聊天会话档位');
 for (const f of langFiles) {
 	const pack = JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8'));
 	assert.ok(typeof pack['home.run.permissionRowHint'] === 'string' && pack['home.run.permissionRowHint'].length > 0,
@@ -2461,7 +2501,7 @@ console.log('PASS  review-fixes: per-session permission codes, foreign-frame ren
 
     // 行为级验证：对项目真实安装的 vue-i18n 产物跑插件同款替换，替换后 initFeatureFlags 不得再告警。
     // vm 沙箱剥掉 import/export（该函数只依赖旗标与 console/process），避免 ESM 依赖装填。
-    const vm = require('vm');
+    // （vm 已在文件顶层 require('node:vm')，这里再写一次 const vm = require('vm') 只是块内遮蔽）
     const distFile = path.join(__dirname, '..', 'node_modules', 'vue-i18n', 'dist', 'vue-i18n.esm-bundler.js');
     if (fs.existsSync(distFile)) {
         // vue-i18n 9.1x 起 esm-bundler.js 可能只是一个 re-export shim
@@ -3020,12 +3060,18 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
         // 移动端走 WS 中转，且改回去会直接复活「首屏丢提问」。
         assert.ok(/const HISTORY_PAGE_ROUNDS: number = 1\b/.test(hookSrc),
             'mobile first-page rounds must stay at 1 (keeps the latest user prompt on the first screen; 94-session sweep: 0 lost vs 10 lost at rounds=4)');
-        // 翻页轮数与首屏分开：首屏小（白屏时长），单页翻页大（用户翻同样历史的点击次数少）。
+        // 翻页轮数与首屏分开：首屏小（白屏时长），单页翻页 = 用户「下拉一次」换来的量。
         const earlierSlice = hookSrc.slice(hookSrc.indexOf('async function loadEarlierRounds'), hookSrc.indexOf('let earlierEpoch'));
         assert.ok(/'&rounds=' \+ EARLIER_PAGE_ROUNDS\.toString\(\) \+ '&beforeSeq='/.test(earlierSlice),
             'loadEarlierRounds must page with EARLIER_PAGE_ROUNDS (not the shrunken first-page constant)');
         assert.ok(!earlierSlice.includes('HISTORY_PAGE_ROUNDS'),
             'loadEarlierRounds must not reuse HISTORY_PAGE_ROUNDS');
+        // 【2026-12-23 回归锁 · 一次下拉 = 一轮用户消息对话】用户报障「下拉加载一次就把
+        // 全部消息会话都带回来了」。真因：EARLIER_PAGE_ROUNDS=8 × 首屏补页配额 4 次 = 32 轮，
+        // 几十轮的会话【一打开就被自动补页抽干】；手动到顶一拉也是 8 轮，观感就是「全部」。
+        // 该值必须锁在 1：页界以 user 帧切轮，一轮 = 一句提问 + 它的完整回答。
+        assert.ok(/const EARLIER_PAGE_ROUNDS: number = 1\b/.test(hookSrc),
+            'earlier-page rounds must stay at 1 (one pull = one user turn; 8 rounds/page + 4 fill attempts = 32 rounds auto-loaded)');
         // 【2026-12-12 回归锁 · 按用户消息分段加载】更早历史绝不能后台自动翻完：
         // 旧实现首屏 3s 后 for(;;) 连环翻页，长会话十几页 WS 往返+解压+影子渲染
         // 全在用户读最新消息时挤占 UI 线程（「消息加载还是很慢」主因）。
@@ -3135,10 +3181,17 @@ console.log('PASS  i18n-flags: vue-i18n esm-bundler feature flags literalized (d
             'a first screen shorter than the viewport must be back-filled (the list cannot scroll, so the top-arrival trigger never fires)');
         // 补页必须受配额封顶：它是「把首屏铺满」，不是「把历史翻完」；无上限会复活
         // 「后台连环翻页把整段历史拉完」这个已被定案消灭的渲染风暴（弱网必失败时更糟）。
-        assert.ok(/const EARLIER_FILL_MAX_ATTEMPTS: number = 4/.test(chatSrc)
+        // 【2026-12-23 配额 4 → 8】每页由 8 轮改回 1 轮后，4 次补页只够 5 轮：极短来回
+        // 撑不满一屏时列表不可滚动、到顶判定永不命中 → 历史被永久锁死（入口胶囊已删）。
+        // 上限随之放到 8：1 首屏 + 8 次补页 = 最多 9 轮，仍是旧口径 33 轮的四分之一，
+        // 且补页是几何驱动的（铺满即停），配额只在「屏幕真的没满」时才被消耗。
+        assert.ok(/const EARLIER_FILL_MAX_ATTEMPTS: number = 8\b/.test(chatSrc)
             && /if \(earlierFillAttempts >= EARLIER_FILL_MAX_ATTEMPTS\) return/.test(chatSrc)
             && /earlierFillAttempts \+= 1/.test(chatSrc),
             'viewport back-fill must be capped by EARLIER_FILL_MAX_ATTEMPTS (success and failure share the quota; no infinite retry)');
+        // 补页一轮只准带回 1 轮：这是「打开即全量加载」复发的第二道口子（首屏 1 + 4×8 轮）。
+        assert.ok(/const EARLIER_PAGE_ROUNDS: number = 1\b/.test(hookSrc) && /const EARLIER_FILL_MAX_ATTEMPTS: number = 8\b/.test(chatSrc),
+            'auto back-fill budget must stay bounded: 1 first-screen round + at most 8 one-round pages (was 1 + 4×8 = 33 before 2026-12-23)');
         // 补页必须自己量几何、且只在列表停在顶部时生效：长会话贴着底时最后一条气泡
         // 天然高出列表底边（底部留白 item），只看几何会把长会话误判成没铺满而多拉一页。
         assert.ok(chatSrc.includes('if (listScrollTop > 0) return false')
@@ -4327,13 +4380,13 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'projects add/create/remove/rename must all broadcast Project');
         // 【code review 修复】loop 任务的运行时会话不经过 /web/chat/input：首轮由调度器直接落
         // 首条 USER 行。不广播 Created → 电脑上建的定时任务首次触发后手机侧栏永远看不到。
-        const loop30 = fs.readFileSync(path.join(root30, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
-        const loopBody30 = loop30.slice(loop30.indexOf('pub async fn execute_loop_task('));
+        const loop30 = fs.readFileSync(path.join(root30, 'gourd-work', 'core', 'src', 'server', 'scheduled_runner.rs'), 'utf8');
+        const loopBody30 = loop30.slice(loop30.indexOf('pub async fn execute_scheduled_task('));
         const probeIdx30 = loopBody30.indexOf('has_user_message(&session_id)');
         const appendIdx30 = loopBody30.indexOf('store.append_message(');
         const loopHintIdx30 = loopBody30.indexOf('SessionListReason::Created');
         assert.ok(probeIdx30 >= 0 && appendIdx30 >= 0 && loopHintIdx30 >= 0 && probeIdx30 < appendIdx30 && appendIdx30 < loopHintIdx30,
-            'loop_runner must probe has_user_message BEFORE append and broadcast Created AFTER it');
+            'scheduled_runner must probe has_user_message BEFORE append and broadcast Created AFTER it');
         assert.ok(/if is_new_session \{[\s\S]*?SessionListReason::Created/.test(loopBody30), 'loop Created hint must be gated on first appearance, not every tick');
         console.log('PASS  list-change-push(mobile+desktop+kernel): kernel broadcasts session_list_changed on create(chat_input+loop)/rename/delete/project, device_link relays only that frame from the * channel, gwork-link dispatches it before per-session handlers, useConversations debounces + refetches + catches up hints that arrive mid-flight + refetches after link resume');
     }
@@ -4791,7 +4844,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/broadcast_frame\(state, "\*", frame\)\.await;/.test(helper32), 'task-finished frame must go through the * channel');
         assert.ok(/store_for\(state, session_id\)\.read_title\(session_id\)/.test(helper32), 'frame must carry the sidebar title (label.txt > title.txt > first USER)');
         assert.equal((core32.match(/broadcast_task_finished\(&state, &session_id, &run_id, /g) || []).length, 2,
-            'mod.rs must broadcast from exactly two completion paths: interactive cleanup + no-model early return (loop_runner is the third)');
+            'mod.rs must broadcast from exactly two completion paths: interactive cleanup + no-model early return (scheduled_runner is the third)');
         const cleanup32 = core32.slice(core32.indexOf('drop(fwd_handle);'), core32.indexOf('"run completed"'));
         /* 【2026-12-22】这条锁的**顺序语义没变**，变的是调用形态：`unregister_running` 现在带第三参
            `RunMatch`（Exact/Any，按 run 精确摘除，见 mod.rs:4246）。旧正则写死两参
@@ -4800,9 +4853,9 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
            「unregister → 注释 → broadcast」这个先后，绝不放宽顺序。 */
         assert.ok(/unregister_running\(&state, &session_id(?:,\s*RunMatch::\w+\([^)]*\))?\)\.await;\s*(?:\/\/[^\n]*\n\s*)*broadcast_task_finished\(/.test(cleanup32),
             'interactive cleanup must broadcast AFTER unregister_running (running=false lands before the toast)');
-        const loop32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
+        const loop32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'server', 'scheduled_runner.rs'), 'utf8');
         assert.ok(/super::broadcast_task_finished\(&state, &session_id, &config\.run_id, &result\.stop_reason, &answer\)\.await;/.test(loop32),
-            'loop runner (scheduled tasks, almost always unattended) must broadcast too');
+            'scheduled runner (scheduled tasks, almost always unattended) must broadcast too');
         // device_link
         const dl32 = fs.readFileSync(path.join(root32, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
         assert.ok(/pub\(crate\) const TASK_FINISHED: &str = "session_task_finished";/.test(dl32), 'device_link must name the task-finished frame type');
@@ -6469,23 +6522,23 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
        锁 1：面板不再自带模型 action-sheet；
        锁 2：面板声明 open-model / open-plus 与受控 props，提交带 thinkingDepth / contextLength / mcpServers；
        锁 3：宿主页渲染两张选择器并接事件，打开表单时把上次选择清干净；
-       锁 4：addLoopTask 把三个新字段写进 form（mcpServers 走 JSON 数组串）；
-       锁 5：内核 LoopTask 落 mcpServers，非法输入 400 拒绝（不静默退化成全开）。 */
+       锁 4：addScheduledTask 把三个新字段写进 form（mcpServers 走 JSON 数组串）；
+       锁 5：内核 ScheduledTask 落 mcpServers，非法输入 400 拒绝（不静默退化成全开）。 */
     {
-        const loopSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-loop-task-sheet', 'app-loop-task-sheet.uvue'), 'utf8');
+        const loopSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-scheduled-task-sheet', 'app-scheduled-task-sheet.uvue'), 'utf8');
         const schedPage = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
         const discoverSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
-        const kernel = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'loop_task.rs'), 'utf8');
-        const kernelApi = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'loop_api.rs'), 'utf8');
+        const kernel = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'scheduled_task.rs'), 'utf8');
+        const kernelApi = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'scheduled_api.rs'), 'utf8');
         assert.ok(loopSheet.indexOf('modelSheetVisible') < 0 && loopSheet.indexOf('modelActions') < 0,
-            'loop task sheet must drop its private model action-sheet (skills/connectors were unreachable)');
+            'scheduled task sheet must drop its private model action-sheet (skills/connectors were unreachable)');
         assert.ok(/\(e: 'open-model'\): void/.test(loopSheet) && /\(e: 'open-plus'\): void/.test(loopSheet),
-            'loop task sheet must ask the host to open the shared model / plus pickers');
+            'scheduled task sheet must ask the host to open the shared model / plus pickers');
         assert.ok(/props\.selectedSkills\.forEach/.test(loopSheet) && /prefix \+= '\/' \+ id \+ ' '/.test(loopSheet),
-            'loop task sheet must fold selected skills into the same slash prefix the composer sends');
+            'scheduled task sheet must fold selected skills into the same slash prefix the composer sends');
         assert.ok(/thinkingDepth: props\.think/.test(loopSheet) && /contextLength: isNaN\(ctx\) \? 0 : ctx/.test(loopSheet)
             && /mcpServers: names/.test(loopSheet),
-            'loop task submit must carry thinkingDepth / contextLength / mcpServers');
+            'scheduled task submit must carry thinkingDepth / contextLength / mcpServers');
         /* 【codereview 2026-12-15】三处「面板和输入框说的不是一回事」的修正锁：
            锁 A：连接器所见即所提交（旧实现 untouched → 不带选集 = 内核全开，而面板初值取自输入框、
                  聊天会话默认一个都没勾 → 界面零勾选、任务却全开）；
@@ -6493,50 +6546,60 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
                  打勾打的是聊天会话的模型，点一下模型还把聊天的思考档/上下文一起钉进任务；
            锁 C：宿主只回写用户点中的那一项（kind）。 */
         assert.ok(loopSheet.indexOf('connectorDirty') < 0,
-            'the loop sheet must not keep the "untouched picker = unrestricted" third state: what the picker shows is what the task gets');
+            'the scheduled sheet must not keep the "untouched picker = unrestricted" third state: what the picker shows is what the task gets');
         const pickBlock = loopSheet.slice(loopSheet.indexOf('const names: string[] = []'), loopSheet.indexOf('const ctx: number = parseInt'));
         assert.ok(/Object\.keys\(props\.connectorStates\)\.forEach/.test(pickBlock)
             && /props\.connectorStates\[key\] === true/.test(pickBlock) && !/picked/.test(pickBlock),
-            'the loop sheet must always build mcpServers from the picker state (no opt-in bypass)');
-        assert.ok(schedPage.indexOf(':detached="true" :model="loopModel"') > 0,
+            'the scheduled sheet must always build mcpServers from the picker state (no opt-in bypass)');
+        assert.ok(schedPage.indexOf(':detached="true" :model="scheduledModel"') > 0,
             'the scheduled-tasks page must drive app-model-sheet in detached (props-controlled) mode: task picks must not read/write the chat session selection');
-        assert.ok(/if \(kind === 'model' \|\| kind === 'all'\) loopModel\.value = model/.test(schedPage)
-            && /if \(kind === 'think' \|\| kind === 'all'\) loopThink\.value = think/.test(schedPage)
-            && /if \(kind === 'context' \|\| kind === 'all'\) loopContext\.value = context/.test(schedPage),
-            'onLoopModelChange must only take the field the user actually picked (kind): the picker echoes the other two verbatim');
-        assert.ok(/loopConnectors\.value = syncConnectorsFromInput\(\)/.test(schedPage)
+        assert.ok(/if \(kind === 'model' \|\| kind === 'all'\) scheduledModel\.value = model/.test(schedPage)
+            && /if \(kind === 'think' \|\| kind === 'all'\) scheduledThink\.value = think/.test(schedPage)
+            && /if \(kind === 'context' \|\| kind === 'all'\) scheduledContext\.value = context/.test(schedPage),
+            'onScheduledModelChange must only take the field the user actually picked (kind): the picker echoes the other two verbatim');
+        assert.ok(/scheduledConnectors\.value = syncConnectorsFromInput\(\)/.test(schedPage)
             && (schedPage.match(/syncConnectorsFromInput\(\)/g) || []).length >= 3,
             'the form must seed the connector selection from the composer both when it opens AND when the picker opens (otherwise "never opened the picker" = no connectors while the input shows some)');
-        assert.ok(schedPage.indexOf('<app-model-sheet :visible="loopModelSheetVisible"') > 0
-            && schedPage.indexOf('<app-plus-sheet :visible="loopPlusSheetVisible"') > 0,
+        assert.ok(schedPage.indexOf('<app-model-sheet :visible="scheduledModelSheetVisible"') > 0
+            && schedPage.indexOf('<app-plus-sheet :visible="scheduledPlusSheetVisible"') > 0,
             'scheduled-tasks page must host the same model / plus pickers the home composer uses');
-        assert.ok(schedPage.indexOf('@open-model="onOpenLoopModel"') > 0 && schedPage.indexOf('@open-plus="onOpenLoopPlus"') > 0,
-            'the loop sheet must be wired to the page-hosted pickers');
-        assert.ok(/loopSkills\.value = \[\]/.test(schedPage) && /loopConnectors\.value = syncConnectorsFromInput\(\)/.test(schedPage),
+        assert.ok(schedPage.indexOf('@open-model="onOpenScheduledModel"') > 0 && schedPage.indexOf('@open-plus="onOpenScheduledPlus"') > 0,
+            'the scheduled sheet must be wired to the page-hosted pickers');
+        assert.ok(/scheduledSkills\.value = \[\]/.test(schedPage) && /scheduledConnectors\.value = syncConnectorsFromInput\(\)/.test(schedPage),
             'opening the form must reset the previous model/skill/connector picks (connectors re-seeded from the composer, not left from the last task)');
         assert.ok(/if \(task\.thinkingDepth\.length > 0\)/.test(discoverSrc) && /task\.contextLength\.toString\(\)/.test(discoverSrc)
             && /JSON\.stringify\(task\.mcpServers as string\[\]\)/.test(discoverSrc),
-            'addLoopTask must post thinkingDepth / contextLength / mcpServers');
+            'addScheduledTask must post thinkingDepth / contextLength / mcpServers');
         assert.ok(/pub mcp_servers: Option<Vec<String>>/.test(kernel),
-            'kernel LoopTask must persist the connector selection (mcpServers)');
+            'kernel ScheduledTask must persist the connector selection (mcpServers)');
         assert.ok(/mcpServers must be a JSON array of names/.test(kernelApi),
-            'kernel loop/add must reject a malformed mcpServers instead of silently running unrestricted');
+            'kernel scheduled/add must reject a malformed mcpServers instead of silently running unrestricted');
         assert.ok(/fn parse_mcp_servers_field\(raw: Option<&str>\) -> Result<Option<Vec<String>>, String>/.test(kernelApi)
             && /None => return Err\(ERR\.to_string\(\)\)/.test(kernelApi),
-            'kernel loop/add must reject non-string elements too (["a",1] silently degrading to ["a"] / [] flips a picker selection into "no connectors")');
+            'kernel scheduled/add must reject non-string elements too (["a",1] silently degrading to ["a"] / [] flips a picker selection into "no connectors")');
         assert.ok(/match parse_mcp_servers_field\(form\.mcp_servers\.as_deref\(\)\) \{[\s\S]{0,200}?"code": 400/.test(kernelApi),
-            'kernel loop/add must answer 400 when the mcpServers field is malformed (never silently fall back to unrestricted)');
-        /* 内核定时任务路径的「连接器轴」必须与工具门同义（mod.rs 对交互路径的硬要求）：
-           任务没带选集 = gate: None = 放行全部已启用连接器 → 技能清单也必须是「没有选择轴」(None)。
-           旧实现给的是 Some(空集)（= 一个连接器都不许），于是工具全开、连接器名下的技能却被抹掉。 */
-        const loopRunner = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
-        assert.equal((loopRunner.match(/with_connectors\(connector_axis\.clone\(\)\)/g) || []).length, 2,
-            'loop_runner must hand the skills registry the same connector axis the tool gate uses (Option: Some = task pick, None = unrestricted)');
-        assert.ok(!/with_connectors\(Some\(picked_connectors/.test(loopRunner),
-            'loop_runner must not collapse a missing selection into Some(empty) for the skills listing (gate stays None = unrestricted)');
-        assert.ok(/\.mcp_servers\s*\n?\s*\.as_ref\(\)\s*\n?\s*\.map\(\|names\| names\.iter\(\)\.cloned\(\)\.collect\(\)\)/.test(loopRunner),
-            'loop_runner must build the axis with .as_ref().map(...) so None stays None');
-        console.log('PASS  loop-sheet-parity(mobile): 定时任务新建面板复用输入框的模型/技能/连接器选择器（模型选择器受控、只回写点中的那一项）；技能走 /id 前缀、连接器所见即所提交（与输入框同一份初值，不再有「没动过就全开」的第三态）、内核 loop/add 落 mcpServers 且非法输入 400');
+            'kernel scheduled/add must answer 400 when the mcpServers field is malformed (never silently fall back to unrestricted)');
+        /* 内核定时任务路径的「连接器轴」必须与工具门同义（mod.rs 对交互路径的硬要求），
+           且【2026-12-23 用户报障 · P0】改成了 fail-closed：「创建定时任务时一个连接器都没选，
+           执行时却把所有已启用连接器全开」——旧口径把「任务没带选集（None）」当成「放行全部」，
+           与连接器选择器「不选 = 一个都不给」的产品语义直接冲突。现在两条轴都吃同一个
+           connector_axis（HashSet，None 归一成空集），工具门也始终存在（顺带让 disallowedTools 生效）。 */
+        const loopRunner = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'scheduled_runner.rs'), 'utf8');
+        // 只看实现体（#[cfg(test)] 之后是测试，里面的断言文案本身也含 None=>None 这些字面量）
+        const loopRunnerBody = loopRunner.slice(loopRunner.indexOf('pub async fn execute_scheduled_task('),
+            loopRunner.indexOf('#[cfg(test)]'));
+        const loopRunnerCompact = loopRunnerBody.replace(/\s+/g, '');
+        assert.ok(loopRunnerCompact.includes('letconnector_axis:std::collections::HashSet<String>=task.mcp_servers.clone().unwrap_or_default().into_iter().collect();'),
+            'scheduled_runner must normalise a missing connector pick to an empty set (fail-closed): 没选连接器的定时任务不得放行全部已启用连接器');
+        assert.equal((loopRunner.match(/with_connectors\(Some\(connector_axis\.clone\(\)\)\)/g) || []).length, 2,
+            'scheduled_runner must hand the skills registry the same connector axis the tool gate uses (both Some(connector_axis))');
+        assert.ok(/with_mcp_servers\(Some\(connector_axis\.clone\(\)\)\)/.test(loopRunner),
+            'the tool gate must always narrow by connector_axis (definitions 与 execute 共用同一个 gate)');
+        assert.ok(!loopRunnerCompact.includes('with_connectors(connector_axis.clone())'),
+            'scheduled_runner must not hand the registry a raw Option axis again (the old None = unrestricted contract)');
+        assert.ok(!loopRunnerCompact.includes('None=>None'),
+            '不得再有「没选集就不建 gate（= 放行全部已启用连接器）」的分支');
+        console.log('PASS  loop-sheet-parity(mobile): 定时任务新建面板复用输入框的模型/技能/连接器选择器（模型选择器受控、只回写点中的那一项）；技能走 /id 前缀、连接器所见即所提交（与输入框同一份初值，不再有「没动过就全开」的第三态）、内核 scheduled/add 落 mcpServers 且非法输入 400');
     }
 
     // ===== 报障「技能/连接器分类条无法左右滑动」+「加载转圈是蓝色，和消息的加载更多不统一」=====
@@ -6616,43 +6679,43 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
     // ===== 定时任务「运行记录」（2026-12-17：右栏/弹层展示执行记录，而非把历次执行塞进运行时会话）=====
     {
         const root = path.join(__dirname, '..', '..');
-        const kernelTask = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'loop_task.rs'), 'utf8');
-        const kernelLoopApi = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'loop_api.rs'), 'utf8');
+        const kernelTask = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'scheduled_task.rs'), 'utf8');
+        const kernelLoopApi = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'scheduled_api.rs'), 'utf8');
         const kernelMod = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
-        const kernelRunner = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'loop_runner.rs'), 'utf8');
+        const kernelRunner = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'scheduled_runner.rs'), 'utf8');
         const deviceLink = fs.readFileSync(path.join(root, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
         const adminGo = fs.readFileSync(path.join(root, 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
-        const runsSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-loop-runs-sheet', 'app-loop-runs-sheet.uvue'), 'utf8');
+        const runsSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-scheduled-runs-sheet', 'app-scheduled-runs-sheet.uvue'), 'utf8');
         const sched = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
         const discover = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
 
         /* ① 数据源：内核两条 GET 端点（索引 + 单次详情），且索引里不带答复全文
               （否则列表响应直接把右栏/弹层撑爆）。 */
-        assert.ok(/\.route\("\/web\/chat\/loop\/history", get\(loop_api::history\)\)/.test(kernelMod)
-            && /\.route\("\/web\/chat\/loop\/run", get\(loop_api::run\)\)/.test(kernelMod),
-            'kernel must expose GET /web/chat/loop/history and GET /web/chat/loop/run');
+        assert.ok(/\.route\("\/web\/chat\/scheduled\/history", get\(scheduled_api::history\)\)/.test(kernelMod)
+            && /\.route\("\/web\/chat\/scheduled\/run", get\(scheduled_api::run\)\)/.test(kernelMod),
+            'kernel must expose GET /web/chat/scheduled/history and GET /web/chat/scheduled/run');
         assert.ok(/pub async fn history\(/.test(kernelLoopApi) && /pub async fn run\(/.test(kernelLoopApi),
-            'loop_api.rs must implement history() and run() handlers');
+            'scheduled_api.rs must implement history() and run() handlers');
 
         /* ② 两处中转白名单必须同时放行：移动端/桌面走 device_link 中转，网页端走 admin 中转。
               漏一处 = 端点上「404」，用户看到的是「运行记录加载失败」。 */
         for (const [name, src] of [['device_link.rs', deviceLink], ['gwork.go', adminGo]]) {
-            assert.ok(src.indexOf('"/web/chat/loop/history"') > 0 && src.indexOf('"/web/chat/loop/run"') > 0,
-                name + ' must whitelist both /web/chat/loop/history and /web/chat/loop/run (a missing entry 404s the runs panel)');
+            assert.ok(src.indexOf('"/web/chat/scheduled/history"') > 0 && src.indexOf('"/web/chat/scheduled/run"') > 0,
+                name + ' must whitelist both /web/chat/scheduled/history and /web/chat/scheduled/run (a missing entry 404s the runs panel)');
         }
 
         /* ③ 每次执行携带上次结果：内核把上一次的答复摘要注入本轮指令（WorkBuddy 同款语义）。 */
         assert.ok(kernelRunner.indexOf('【上次执行结果】') > 0,
-            'loop_runner must inject the previous run summary into the next run (【上次执行结果】)');
+            'scheduled_runner must inject the previous run summary into the next run (【上次执行结果】)');
         assert.ok(/一次都没跑过 → None/.test(kernelTask),
-            'loop_task must not inject a "previous result" note on the very first run (nothing ran yet)');
+            'scheduled_task must not inject a "previous result" note on the very first run (nothing ran yet)');
 
         /* ④ 移动端 API 层：GET（不是 POST，内核白名单按方法）+ 两个路径 + running 字段。
-              旧实现只读 loop/list 的 lastResult（一句话、最多 500 字、只有最后一次），
+              旧实现只读 scheduled/list 的 lastResult（一句话、最多 500 字、只有最后一次），
               既看不到历次执行，也点不进某一次到底跑了什么。 */
-        assert.ok(/request\('GET', '\/web\/chat\/loop\/history'/.test(discover)
-            && /request\('GET', '\/web\/chat\/loop\/run'/.test(discover),
-            'mobile gwork-discover must fetch /web/chat/loop/history and /web/chat/loop/run via GET');
+        assert.ok(/request\('GET', '\/web\/chat\/scheduled\/history'/.test(discover)
+            && /request\('GET', '\/web\/chat\/scheduled\/run'/.test(discover),
+            'mobile gwork-discover must fetch /web/chat/scheduled/history and /web/chat/scheduled/run via GET');
         assert.ok(/out\.running = payload\['running'\] === true/.test(discover),
             'mobile history wrapper must carry the running flag (it drives the 运行中 placeholder + polling)');
         assert.ok(/1 => 'completed'|status\.length === 0\) status = item\['completed'\] !== false \? 'completed' : 'interrupted'/.test(discover),
@@ -6660,18 +6723,18 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
 
         /* ⑤ 运行记录弹层：列表 → 详情两态；详情要打 run 端点，且带在途代次守卫。 */
         assert.ok(runsSheet.indexOf('<app-sheet') > 0 && runsSheet.indexOf(':show-back="detailRunId.length > 0"') > 0,
-            'app-loop-runs-sheet must be a two-level sheet (list → detail) with the back arrow switched on in detail mode');
-        assert.ok(/fetchLoopHistory\(props\.taskId\)/.test(runsSheet) && /fetchLoopRun\(props\.taskId, runId\)/.test(runsSheet),
-            'the runs sheet must load the index for the list and /loop/run for a single record');
+            'app-scheduled-runs-sheet must be a two-level sheet (list → detail) with the back arrow switched on in detail mode');
+        assert.ok(/fetchScheduledHistory\(props\.taskId\)/.test(runsSheet) && /fetchScheduledRun\(props\.taskId, runId\)/.test(runsSheet),
+            'the runs sheet must load the index for the list and /scheduled/run for a single record');
         assert.ok(runsSheet.indexOf('listSeq') > 0 && runsSheet.indexOf('detailSeq') > 0,
             'the runs sheet must drop late responses (list/detail sequence guards): quick task switches must not paint the previous task');
         assert.ok(/if \(h\.running\) schedulePoll\(\)/.test(runsSheet) && /clearTimeout\(pollTimer\)/.test(runsSheet),
             'the runs sheet must poll only while the task is running and must clear the timer when it stops/unmounts');
         assert.ok(/return cur\.answer\.length > 0 \? cur\.answer : cur\.result/.test(runsSheet),
             'the detail answer must fall back to result for legacy records (they only carried result)');
-        /* 老索引条目没有 runId：旧实现直接 return（点了没反应），而 /loop/run 对空 runId 只会回最新一条
+        /* 老索引条目没有 runId：旧实现直接 return（点了没反应），而 /scheduled/run 对空 runId 只会回最新一条
            （点 A 显示 B）。现在本地把这条索引当详情渲染，并且不再发请求。 */
-        assert.ok(/function legacyDetailOf\(row: LoopRunRow\): LoopRunDetail/.test(runsSheet)
+        assert.ok(/function legacyDetailOf\(row: ScheduledRunRow\): ScheduledRunDetail/.test(runsSheet)
             && /detailRunId\.value = LOCAL_DETAIL_MARK/.test(runsSheet)
             && /detailRunId\.value === LOCAL_DETAIL_MARK/.test(runsSheet),
             'legacy index rows (no runId) must open a locally-built detail instead of being a dead tap');
@@ -6681,12 +6744,12 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'the detail answer must render through app-md-text (no raw v-html in uvue)');
 
         /* ⑧ 行数封顶只走 text 的 max-lines 组件属性（CSS 里的 max-lines 是无效 UCSS）。 */
-        for (const [name, src] of [['app-loop-runs-sheet.uvue', runsSheet], ['scheduled-tasks/index.uvue', sched]]) {
+        for (const [name, src] of [['app-scheduled-runs-sheet.uvue', runsSheet], ['scheduled-tasks/index.uvue', sched]]) {
             const styleBlock = src.slice(src.lastIndexOf('<style'), src.lastIndexOf('</style>'));
             assert.ok(!/max-lines\s*:/.test(styleBlock),
                 name + ': <style> 里的 max-lines 是无效 UCSS，不得回潮（真机截断静默失效）');
         }
-        assert.ok(/<text class="app-loop-runs__summary" max-lines="3">/.test(runsSheet),
+        assert.ok(/<text class="app-scheduled-runs__summary" max-lines="3">/.test(runsSheet),
             'runs sheet: 摘要必须带 max-lines="3" 组件属性');
         assert.ok(/<text class="scheduled__card-prompt" max-lines="2">/.test(sched)
             && /<text class="scheduled__card-result" max-lines="6">/.test(sched),
@@ -6705,12 +6768,12 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         /* 弹层内部还有一级（列表 → 某次执行详情）：返回键必须先让详情退回列表（handleBack），
            否则一按返回连列表一起丢；组件侧要真暴露 handleBack，宿主侧要真调到。 */
         assert.ok(/defineExpose\(\{ handleBack \}\)/.test(runsSheet) && /function handleBack\(\): boolean/.test(runsSheet),
-            'app-loop-runs-sheet must expose handleBack() so the host back key can step detail → list');
+            'app-scheduled-runs-sheet must expose handleBack() so the host back key can step detail → list');
         assert.ok(/runsSheetRef\.value[\s\S]{0,80}?inst\.handleBack\(\)/.test(sched)
             && /ref="runsSheetRef"/.test(sched),
             'scheduled-tasks onBackPress must consult the sheet handleBack() (and it must be bound with a ref)');
-        assert.ok(/<app-loop-runs-sheet :visible="runsVisible" :task-id="runsTaskId" :task-name="runsTaskName"/.test(sched),
-            'scheduled-tasks page must host app-loop-runs-sheet');
+        assert.ok(/<app-scheduled-runs-sheet :visible="runsVisible" :task-id="runsTaskId" :task-name="runsTaskName"/.test(sched),
+            'scheduled-tasks page must host app-scheduled-runs-sheet');
         assert.ok(/onCloseRuns\(\): void \{[\s\S]{0,200}?void loadAll\(\)/.test(sched),
             'closing the runs sheet must refetch the task list (a run may have just finished)');
         /* 返回键关闭弹层这条出口也必须走 onCloseRuns()：直接置 false 会跳过重拉，
@@ -6718,24 +6781,24 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/inst\.handleBack\(\)\) return true[\s\S]{0,400}?onCloseRuns\(\)[\s\S]{0,40}?return true/.test(sched),
             'the back-key close path must go through onCloseRuns() (it refetches the task list), not just flip runsVisible');
         assert.ok(/v-if="task\.running" class="scheduled__card-running"/.test(sched),
-            'the task card must show the running badge from loop/list.running');
+            'the task card must show the running badge from scheduled/list.running');
 
         /* ⑨ 两种 404 必须各有收尾（重试永远不会成功，不能给死循环的错误页）：
               · 任务已被内核移除（目标达成 / 跑满轮次，连运行记录一起删）→ 整层收起；
               · 这一次执行已被挤出索引（详情文件被 prune 删掉）→ 退回列表重拉。
            内核用 description 区分（Task not found / Run not found），API 层翻成可辨识标记。 */
         assert.ok(/export const LOOP_TASK_GONE/.test(discover) && /export const LOOP_RUN_GONE/.test(discover)
-            && /export function isLoopTaskGone/.test(discover) && /export function isLoopRunGone/.test(discover),
+            && /export function isScheduledTaskGone/.test(discover) && /export function isScheduledRunGone/.test(discover),
             'gwork-discover must expose distinguishable markers for the two 404s (task gone / run gone)');
         assert.ok(/String\(body\.code \?\? ''\) === '404'\) throw new Error\(LOOP_TASK_GONE\)/.test(discover),
-            'fetchLoopHistory must translate 404 into LOOP_TASK_GONE (task auto-removed by the kernel)');
+            'fetchScheduledHistory must translate 404 into LOOP_TASK_GONE (task auto-removed by the kernel)');
         assert.ok(/desc === 'Task not found'\) throw new Error\(LOOP_TASK_GONE\)[\s\S]{0,80}?throw new Error\(LOOP_RUN_GONE\)/.test(discover),
-            'fetchLoopRun must split the two 404s by the kernel description (Task not found / Run not found)');
-        assert.ok(/if \(isLoopTaskGone\(err\)\) \{[\s\S]{0,120}?emit\('close'\)/.test(runsSheet)
-            && /if \(isLoopRunGone\(err\)\) \{[\s\S]{0,120}?closeDetail\(\)/.test(runsSheet),
+            'fetchScheduledRun must split the two 404s by the kernel description (Task not found / Run not found)');
+        assert.ok(/if \(isScheduledTaskGone\(err\)\) \{[\s\S]{0,120}?emit\('close'\)/.test(runsSheet)
+            && /if \(isScheduledRunGone\(err\)\) \{[\s\S]{0,120}?closeDetail\(\)/.test(runsSheet),
             'the sheet must close itself when the task is gone and fall back to the list when the run is gone');
-        assert.ok(/if \(isLoopTaskGone\(err\)\) \{[\s\S]{0,160}?emit\('close'\)/.test(runsSheet)
-            && /if \(isLoopRunGone\(err\)\) \{[\s\S]{0,160}?closeDetail\(\)/.test(runsSheet),
+        assert.ok(/if \(isScheduledTaskGone\(err\)\) \{[\s\S]{0,160}?emit\('close'\)/.test(runsSheet)
+            && /if \(isScheduledRunGone\(err\)\) \{[\s\S]{0,160}?closeDetail\(\)/.test(runsSheet),
             'both the list load and the detail load must handle the 404s (not just one of them)');
         /* 内核 lastResult 必须保持旧口径（答复正文前 500 字），不能换成 160 字的摘要：
            移动端「结果」页签整段渲染它，桌面端任务卡靠它找 [GOAL_ACHIEVED]。 */
@@ -6760,7 +6823,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
                     l + '.json ' + key + ' placeholder mismatch vs zh-Hans');
             }
         }
-        console.log('PASS  loop-runs(mobile+kernel+relay): 定时任务改为「运行记录」——内核 /loop/history（轻量索引 + running）与 /loop/run（单次详情）两条 GET、device_link 与 admin 两处中转白名单同时放行；移动端新增 app-loop-runs-sheet（列表 → 点开某一次的执行详情：指令/答复全文/工具步骤，四个状态三档徽标 + 运行中占位卡 + 4s 轮询 + 在途代次守卫），任务卡与结果卡点击进入、⋯ 菜单补「运行记录」、返回键先关弹层；内核每轮注入【上次执行结果】携带上次执行结果；12 语言 20 词条补齐');
+        console.log('PASS  scheduled-runs(mobile+kernel+relay): 定时任务改为「运行记录」——内核 /scheduled/history（轻量索引 + running）与 /scheduled/run（单次详情）两条 GET、device_link 与 admin 两处中转白名单同时放行；移动端新增 app-scheduled-runs-sheet（列表 → 点开某一次的执行详情：指令/答复全文/工具步骤，四个状态三档徽标 + 运行中占位卡 + 4s 轮询 + 在途代次守卫），任务卡与结果卡点击进入、⋯ 菜单补「运行记录」、返回键先关弹层；内核每轮注入【上次执行结果】携带上次执行结果；12 语言 20 词条补齐');
     }
 
     // ===== 移动端「电脑控制」入口与风险确认（2026-12-17 code review）=====
@@ -6776,11 +6839,11 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const chat = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-chat', 'app-chat.uvue'), 'utf8');
         const plusCode = plusSheet.slice(plusSheet.indexOf('<script'), plusSheet.indexOf('</script>'));
 
-        /* ① 入口必须真的接上（首页 + 对话页），定时任务面板必须整行隐藏（内核 loop/add 无此入参）。 */
+        /* ① 入口必须真的接上（首页 + 对话页），定时任务面板必须整行隐藏（内核 scheduled/add 无此入参）。 */
         assert.ok(/:show-computer="true"/.test(homeSrc) && /:show-computer="true"/.test(chat),
             '首页与对话页都必须挂 show-computer=true（否则手机上根本看不到电脑控制入口）');
         assert.ok(/:show-computer="false"/.test(sched),
-            '定时任务面板必须 show-computer=false：内核 loop/add 没有电脑控制入参，不给点了没反应的假入口');
+            '定时任务面板必须 show-computer=false：内核 scheduled/add 没有电脑控制入参，不给点了没反应的假入口');
         assert.ok(/<view v-if="showComputer" class="app-plus__opt"[^>]*>/.test(plusSheet),
             '入口行必须由 showComputer 控制');
 
@@ -7048,67 +7111,72 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
     // ===== 定时任务「编辑 / 启用·停用」（2026-12-20 用户报障：移动端只能新建，不能编辑、不能启用）=====
     {
         const root = path.join(__dirname, '..', '..');
-        const kernelTask = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'loop_task.rs'), 'utf8');
-        const kernelLoopApi = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'loop_api.rs'), 'utf8');
+        const kernelTask = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'scheduled_task.rs'), 'utf8');
+        const kernelLoopApi = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'scheduled_api.rs'), 'utf8');
         const kernelMod = fs.readFileSync(path.join(root, 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
         const deviceLink = fs.readFileSync(path.join(root, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
         const adminGo = fs.readFileSync(path.join(root, 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
         const sched = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
         const discover = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
-        const sheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-loop-task-sheet', 'app-loop-task-sheet.uvue'), 'utf8');
+        const sheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-scheduled-task-sheet', 'app-scheduled-task-sheet.uvue'), 'utf8');
 
-        /* ① 中转白名单：loop/update 必须在设备侧与后台**同时**放行（缺任一端 = 403 拦在那一端）。
-              旧口径刻意不放行 loop/update（「编辑留给桌面端」），正是本缺陷的一环。 */
-        assert.ok(/ALLOWED_PATHS[\s\S]*?"\/web\/chat\/loop\/update"/.test(deviceLink),
-            'device_link ALLOWED_PATHS 必须放行 /web/chat/loop/update');
-        assert.ok(/gworkPathWhitelist[\s\S]*?"\/web\/chat\/loop\/update"/.test(adminGo),
-            'admin gworkPathWhitelist 必须同步放行 /web/chat/loop/update');
+        /* ① 中转白名单：scheduled/update 必须在设备侧与后台**同时**放行（缺任一端 = 403 拦在那一端）。
+              旧口径刻意不放行 scheduled/update（「编辑留给桌面端」），正是本缺陷的一环。 */
+        assert.ok(/ALLOWED_PATHS[\s\S]*?"\/web\/chat\/scheduled\/update"/.test(deviceLink),
+            'device_link ALLOWED_PATHS 必须放行 /web/chat/scheduled/update');
+        assert.ok(/gworkPathWhitelist[\s\S]*?"\/web\/chat\/scheduled\/update"/.test(adminGo),
+            'admin gworkPathWhitelist 必须同步放行 /web/chat/scheduled/update');
 
-        /* ② 内核：路由在 + LoopUpdateForm 收 startAt/expireAt（此前 update 侧根本没有这两个字段，
+        /* ② 内核：路由在 + ScheduledUpdateForm 收 startAt/expireAt（此前 update 侧根本没有这两个字段，
               编辑「有效期」= 保存成功但 patch 被静默丢弃），update 的 patch 也必须真的落到任务上。 */
-        assert.ok(/\/web\/chat\/loop\/update",\s*post\(loop_api::update\)/.test(kernelMod),
-            'kernel must expose POST /web/chat/loop/update');
+        assert.ok(/\/web\/chat\/scheduled\/update",\s*post\(scheduled_api::update\)/.test(kernelMod),
+            'kernel must expose POST /web/chat/scheduled/update');
         assert.ok(/rename = "startAt"[\s\S]{0,200}pub start_at: Option<String>/.test(kernelLoopApi)
             && /rename = "expireAt"[\s\S]{0,200}pub expire_at: Option<String>/.test(kernelLoopApi),
-            'LoopUpdateForm 必须收 startAt / expireAt（optional patch：缺字段=不改，空串=清除/恢复默认）');
+            'ScheduledUpdateForm 必须收 startAt / expireAt（optional patch：缺字段=不改，空串=清除/恢复默认）');
         assert.ok(/parse_from_rfc3339\(&raw\)/.test(kernelLoopApi),
-            'loop_api::update 的 startAt / expireAt 非空值必须走 RFC3339 校验（非法 400，不静默丢弃）');
+            'scheduled_api::update 的 startAt / expireAt 非空值必须走 RFC3339 校验（非法 400，不静默丢弃）');
         assert.ok(/patch\.get\("startAt"\)/.test(kernelTask) && /patch\.get\("expireAt"\)/.test(kernelTask),
-            'loop_task::update 的 patch 必须落 startAt / expireAt（否则表单改了任务仍按旧窗口跑）');
+            'scheduled_task::update 的 patch 必须落 startAt / expireAt（否则表单改了任务仍按旧窗口跑）');
 
-        /* ③ 移动端数据层：LoopTaskRow 要能回填任务级设置，且 mcpServers 必须区分 null（未设置/全开）
+        /* ③ 移动端数据层：ScheduledTaskRow 要能回填任务级设置，且 mcpServers 必须区分 null（未设置/全开）
               与 []（一个都不给）—— 用 [] 偷换 null 会悄悄收窄老任务的能力。 */
-        assert.ok(/export async function updateLoopTask\(taskId: string, task: NewLoopTask\)/.test(discover)
-            && /'\/web\/chat\/loop\/update'/.test(discover),
-            'gwork-discover 必须导出 updateLoopTask 并 POST /web/chat/loop/update');
-        const updateFn = discover.slice(discover.indexOf('export async function updateLoopTask'));
+        assert.ok(/export async function updateScheduledTask\(taskId: string, task: NewScheduledTask\)/.test(discover)
+            && /'\/web\/chat\/scheduled\/update'/.test(discover),
+            'gwork-discover 必须导出 updateScheduledTask 并 POST /web/chat/scheduled/update');
+        const updateFn = discover.slice(discover.indexOf('export async function updateScheduledTask'));
         for (const field of ['taskId=', 'prompt=', 'name=', 'intervalMinutes=', 'startAt=', 'expireAt=',
             'modelName=', 'thinkingDepth=', 'contextLength=', 'mcpServers=', 'maxIterations=']) {
-            assert.ok(updateFn.includes(field), 'updateLoopTask 必须显式提交 ' + field + '（内核是 optional patch，缺字段=不改）');
+            assert.ok(updateFn.includes(field), 'updateScheduledTask 必须显式提交 ' + field + '（内核是 optional patch，缺字段=不改）');
         }
         assert.ok(/mcpServers: string\[\] \| null/.test(discover) && /function strListOf\(/.test(discover),
-            'LoopTaskRow.mcpServers 必须是 string[] | null（缺失/null → null，不能回落成 []）');
+            'ScheduledTaskRow.mcpServers 必须是 string[] | null（缺失/null → null，不能回落成 []）');
 
         /* ④ 页面：菜单必须有「编辑」与「启用/停用」两项（旧菜单只有 立即执行/运行记录/删除），
-              启停走早已放行却从未被调用的 toggleLoopTask；编辑与新建共用一张表单，靠 editingId 分流到 update。 */
+              启停走早已放行却从未被调用的 toggleScheduledTask；编辑与新建共用一张表单，靠 editingId 分流到 update。 */
         assert.ok(/value: 'edit'/.test(sched) && /value: 'toggle'/.test(sched),
             '定时任务卡片 ⋯ 菜单必须新增「编辑」与「启用/停用」两项');
-        assert.ok(/toggleLoopTask\(task\.id\)/.test(sched), '菜单「启用/停用」必须调用 toggleLoopTask（loop/toggle）');
+        assert.ok(/toggleScheduledTask\(task\.id\)/.test(sched), '菜单「启用/停用」必须调用 toggleScheduledTask（scheduled/toggle）');
         assert.ok(/paused \? 'scheduled\.menuEnable' : 'scheduled\.menuDisable'/.test(sched),
             '启用/停用文案必须按任务当前 enabled 态切换，不能写死');
         assert.ok(/tasks\.value\[i\]\.enabled = enabled[\s\S]{0,400}tasks\.value = tasks\.value\.slice\(\)/.test(sched),
             '启停后的就地更新必须紧跟一次整数组赋值（uvue 列表重渲染由顶层 ref 赋值驱动，深层属性改动不保证触发，改了也不刷新）');
-        assert.ok(/function onOpenEdit\(task: LoopTaskRow\)/.test(sched)
-            && /updateLoopTask\(target, task\)/.test(sched),
-            '编辑必须走 onOpenEdit 回填 + updateLoopTask 提交');
-        assert.ok(/editMcpAll\.value\) task\.mcpServers = null/.test(sched),
-            '编辑态未被改动过的连接器「未设置（放行全部）」必须原样回传 null，不得被面板空集收窄');
+        assert.ok(/function onOpenEdit\(task: ScheduledTaskRow\)/.test(sched)
+            && /updateScheduledTask\(target, task\)/.test(sched),
+            '编辑必须走 onOpenEdit 回填 + updateScheduledTask 提交');
+        /* 【2026-12-23 内核改 fail-closed 后同步】「未设置（null）= 放行全部」那一态已废止：
+               null 与 [] 都是「一个连接器都不给」。编辑态回填必须照任务自己的选集（null 按空选集回填），
+               并把 scheduledConnectorsDirty 置真，免得打开 ＋ 面板时被聊天输入框的勾选覆盖。 */
+        assert.ok(/if \(task\.mcpServers != null\) \{[\s\S]{0,120}?scheduledConnectors\.value = states/.test(sched),
+            '编辑态连接器必须按任务自己的选集回填（null 按空选集回填 = fail-closed 后唯一正确的「未设置」语义）');
+        assert.ok(/scheduledConnectorsDirty\.value = true/.test(sched),
+            '编辑态回填后必须置 scheduledConnectorsDirty，防止 ＋ 面板把聊天输入框的勾选覆盖过来');
         assert.ok(/rfc3339ToLocalDate\(task\.startAt\)/.test(sched) && /rfc3339ToLocalDate\(task\.expireAt\)/.test(sched),
             '有效期必须按本地时区回填（UTC 的 Z 时刻直接 slice(0,10) 在东八区会差一天）');
 
         /* ⑤ 弹层：同一张表单支持编辑态（标题/按钮文案 + 初值回填），不是另起一张只读页。 */
         assert.ok(/editing: boolean/.test(sheetSrc) && /props\.editing \? 'scheduled\.editTitle'/.test(sheetSrc),
-            'app-loop-task-sheet 必须支持 editing 态（标题切「编辑定时任务」）');
+            'app-scheduled-task-sheet 必须支持 editing 态（标题切「编辑定时任务」）');
         assert.ok(/initial-name/.test(sched) && /initial-prompt/.test(sched) && /initial-cron/.test(sched),
             '页面必须把待编辑任务的原值传给弹层（initial-* 属性）');
 
@@ -7144,16 +7212,18 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             }
         }
 
-        console.log('PASS  loop-edit(mobile+kernel+relay): 卡片 ⋯ 菜单补齐「编辑 / 启用·停用」（启停走早已放行却从没被调用的 loop/toggle，文案按 enabled 态切换）；编辑与新建共用一张 app-loop-task-sheet（回填任务级模型/思考/上下文/技能前缀/有效期，有效期按本地时区还原），提交走新封装的 loop/update 并按 optional-patch 语义全字段显式回传（mcpServers 的 null=未设置不得被空集收窄、maxIterations 不清零）；内核 LoopUpdateForm/update 补 startAt+expireAt 且 RFC3339 校验（非法 400），device_link 与 admin 两处白名单同步放行；12 语种 6 词条');
+        console.log('PASS  scheduled-edit(mobile+kernel+relay): 卡片 ⋯ 菜单补齐「编辑 / 启用·停用」（启停走早已放行却从没被调用的 scheduled/toggle，文案按 enabled 态切换）；编辑与新建共用一张 app-scheduled-task-sheet（回填任务级模型/思考/上下文/技能前缀/有效期，有效期按本地时区还原），提交走新封装的 scheduled/update 并按 optional-patch 语义全字段显式回传（mcpServers 的 null=未设置不得被空集收窄、maxIterations 不清零）；内核 ScheduledUpdateForm/update 补 startAt+expireAt 且 RFC3339 校验（非法 400），device_link 与 admin 两处白名单同步放行；12 语种 6 词条');
     }
 
     /* ── 48. 2026-12-23 用户报障「暗色下这种弹层一点击底色就是灰白的」──
      *     真因：rice-cell 自带 hover-class="rice-cell--hover"，按下把整行刷成 rice-ui 自己的
      *     --rice-hover-color（亮色表 #f2f3f5，与自有色板不同源）→ 暗色卡片里闪一块灰白，
      *     行内近白文字（--color-text #e4e4e7）压上去几乎看不见（真机像素实测 250,244,248）。
-     *     处置：① 所有 rice-cell 一律 :clickable="false" 关掉自带 hover，按下反馈改由外层行容器
-     *     自己画（hover-class 取 --color-bg-hover：亮 #f2f2f3 / 暗 #1e1e20）；
-     *     ② theme.scss 把 rice-ui 的 hover 变量也桥回自有色板（长按菜单 rice-action-sheet 同病）。 */
+     *     用户定稿「点击不要有什么底色」→ 弹层里点按不再有任何底色变化：
+     *       ① 全仓 rice-cell 一律 :clickable="false" 关掉插件自带 hover；
+     *       ② app-plus-sheet 行容器的 --press 类 + hover-class 已整体删除（原先那套「自己画按下态」
+     *          的写法整段回退，别再加回来）；
+     *       ③ 全仓 .uvue 模板不得再出现 hover-class。 */
     {
         // ① 全仓（components + pages）每一处 <rice-cell> 开标签都必须带 :clickable="false"
         const uvueFiles48 = [];
@@ -7168,7 +7238,9 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         let riceCellTags48 = 0;
         for (const f of uvueFiles48) {
             const src = fs.readFileSync(f, 'utf8');
-            const re = /<rice-cell[\s\S]*?>/g;
+            // 开标签匹配要跳过引号里的 '>'（:v-if="a > b" 这种）：老的 /<rice-cell[\s\S]*?>/ 会截在表达式的
+            // '>' 上，把正常带 :clickable="false" 的标签判成缺属性（假红）。双引号/单引号内容整体跳过。
+            const re = /<rice-cell("[^"]*"|'[^']*'|[^>"'])*>/g;
             let m;
             while ((m = re.exec(src)) !== null) {
                 riceCellTags48++;
@@ -7180,74 +7252,79 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(riceCellTags48 >= 14,
             'rice-cell 调用点数量异常（应至少 14 处，实际 ' + riceCellTags48 + '）');
 
-        // ② theme.scss 必须把 rice-ui 的两个 hover 变量桥到自有色板
+        // ② theme.scss 的 rice 变量桥接：变量仍在（rice-action-sheet 长按菜单共用），
+        //    但只能维持同元素双类 —— 见 ②-b 的编译限制说明。
         const themeSrc48 = fs.readFileSync(path.join(__dirname, '..', 'styles', 'theme.scss'), 'utf8');
         assert.ok(/--rice-hover-color:\s*var\(--color-bg-hover\);/.test(themeSrc48),
             'theme.scss 必须把 --rice-hover-color 桥到 var(--color-bg-hover)（rice-ui 自带亮色 #f2f3f5 与自有色板不同源）');
         assert.ok(/--rice-action-sheet-hover-background:\s*var\(--color-bg-hover\);/.test(themeSrc48),
             'theme.scss 必须把 --rice-action-sheet-hover-background 一并桥到 var(--color-bg-hover)');
 
-        /* ②-b 【codereview 2026-12-23】桥接选择器必须是【后代】形式。
-              rice-ui 的 .rice-theme-* 挂在组件根节点（libs/use/useNamespace 的 theme() 只返回它），
-              页面根 / <theme-root> 只挂 themeClass（.theme-*）—— 同元素双类复合
-              `.theme-dark.rice-theme-dark` 没有任何元素能同时满足 → 桥接等于没写（上一版就是栽在这，
-              verify 只查变量文本，一直是假绿）。 */
+        /* ②-b 【2026-12-23 实测 · 别再改成后代选择器】uvue 的 UCSS 只支持 classname 选择器，
+              后代 / 子代 / 兄弟组合器一律 Invalid selector，而且会让本地打包直接失败
+              （[uts] Cannot read properties of undefined (reading '_decoded')，错误只指向 theme.scss，
+              看不出是选择器问题）。所以桥接维持同元素双类（能编译、但不命中 = 死规则），
+              真要 rice 跟随自有主题只能走 useTheme 给 rice 根节点补挂 themeClass 那条路（见 theme.scss 注释）。 */
         const themeCode48 = themeSrc48.replace(/\/\*[\s\S]*?\*\//g, '');   // 注释里会解释旧写法，断言只看真规则
-        assert.ok(/\.theme-dark \.rice-theme-dark/.test(themeCode48) && /\.theme-light \.rice-theme-light/.test(themeCode48)
-            && /\.theme-dark \.rice-theme-light/.test(themeCode48) && /\.theme-light \.rice-theme-dark/.test(themeCode48),
-            'rice 变量桥接必须用后代选择器（.theme-dark .rice-theme-*）：rice-theme-* 在 rice 组件根节点上，'
-            + '与页面根的 theme-* 不在同一个元素，同元素复合写法永远匹配不到（桥接=死代码）');
-        assert.ok(!/\.theme-(?:light|dark)\.rice-theme-(?:light|dark)/.test(themeCode48),
-            '不得再写同元素双类复合（.theme-dark.rice-theme-dark）：没有元素同时带这两个类，永远不命中');
+        assert.ok(!/\.theme-(?:light|dark)\s+\.rice-theme-(?:light|dark)/.test(themeCode48),
+            'theme.scss 不得写后代选择器（.theme-dark .rice-theme-dark）：UCSS 不支持组合器，会让打包在本地编译阶段直接失败');
+        assert.ok(/\.theme-dark\.rice-theme-dark/.test(themeCode48) && /\.theme-light\.rice-theme-light/.test(themeCode48),
+            'rice 桥接必须保持同元素双类写法（.theme-dark.rice-theme-dark）：能编译，虽不命中但不会炸包');
 
-        // ③ app-plus-sheet 行容器的按下态：hover-class 接上 + 四个 --press 类取 --color-bg-hover + 排在本体之后
+        /* ②-c 【2026-12-23 codereview 补漏】② 里那两个变量躺在「不命中」的同元素双类规则里（见 ②-b），
+              只是意图留档，并不会真的改变 rice 组件在暗色下的取值 —— 断言它们存在等于给不了任何保护。
+              rice 组件（长按菜单 rice-action-sheet、按钮 rice-button、弹窗 rice-dialog）在暗色下
+              不退回灰白，真正靠的是 rice-ui 自己的 .rice-theme-dark 变量表（暗色 --rice-hover-color #3a3a3c），
+              而它生效的前提是 hooks/useTheme.ts 把自有主题同步进 rice store（该 store 默认恒 light）：
+              不喂它，暗色下长按菜单按下仍是亮色表 #f2f3f5 —— 就是用户看到的灰白块。这条链路此前
+              零断言（断了没人知道），在此钉死：同步函数 / watch 注册 / App 启动调用 三处缺一不可。 */
+        const themeHook48 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useTheme.ts'), 'utf8');
+        assert.ok(/function syncRiceUi\(\): void \{[\s\S]{0,80}?setRiceUiTheme\(isDark\.value \? 'dark' : 'light'\)/.test(themeHook48),
+            'useTheme.ts 必须把 isDark 同步给 rice-ui（setRiceUiTheme(isDark ? dark : light)）：rice 组件的暗色全靠它，'
+            + '断掉后长按菜单 / 按钮在暗色下会退回 rice 自带亮色表（#f2f3f5 灰白）');
+        assert.ok(/watch\(isDark,[\s\S]{0,80}?syncRiceUi\(\)/.test(themeHook48),
+            'initTheme 必须用 watch(isDark) 把后续主题切换同步给 rice-ui（只同步一次的话，切到暗色后 rice 组件仍是亮色表）');
+        assert.ok(/function initTheme\(\): void \{[\s\S]{0,400}?watch\(isDark/.test(themeHook48),
+            'watch(isDark) 必须在 initTheme 里注册（晚于 dispatch 注册的话，首次启动那一次切换就漏同步了）');
+        const appSrc48 = fs.readFileSync(path.join(__dirname, '..', 'App.uvue'), 'utf8');
+        assert.ok(/initTheme\(\)/.test(appSrc48),
+            'App.uvue 启动必须调用 initTheme()：不调 = watch 不注册 = rice 组件永远停在默认亮色表');
+
+        // ③ app-plus-sheet：点击不要任何底色 —— 模板里不得再有 hover-class / hover-stay-time，
+        //    样式里不得再有 --press 按下态；@click 必须原样留着（去掉的是底色，不是点击）。
         const plus48 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
-        assert.ok(/hover-class="app-plus__opt--press"/.test(plus48)
-            && /:hover-class="permBusy \? 'none' : 'app-plus__opt--press'"/.test(plus48)
-            && /hover-class="app-plus__tile--press"/.test(plus48)
-            && /hover-class="app-plus__skill--press"/.test(plus48)
-            && /hover-class="app-plus__conn--press"/.test(plus48),
-            'app-plus-sheet 的行容器（入口卡 / 权限档位 / 附件磁贴 / 技能行 / 连接器行）必须自带按下态 hover-class'
-            + '（rice-cell 的 hover 已关，不补就完全没按下反馈）');
-        for (const pressClass of ['&__opt--press', '&__tile--press', '&__skill--press', '&__conn--press']) {
-            const at48 = plus48.indexOf(pressClass + ' {');
-            assert.ok(at48 > 0, 'app-plus-sheet 缺少按下态样式 ' + pressClass);
-            const body48 = plus48.slice(at48, at48 + 120);
-            assert.ok(/background-color:\s*var\(--color-bg-hover\);/.test(body48),
-                pressClass + ' 必须取自有 token var(--color-bg-hover)（沿用 rice-ui 亮色会把灰白块换个地方搬回来）');
-        }
-        // 同权重（0,1,0）后写者胜：按下态类必须排在本体之后，否则按下色被本体盖掉
-        assert.ok(plus48.indexOf('&__opt--press {') > plus48.indexOf('&__opt {')
-            && plus48.indexOf('&__skill--press {') > plus48.indexOf('&__skill {')
-            && plus48.indexOf('&__conn--press {') > plus48.indexOf('&__conn {')
-            && plus48.indexOf('&__tile--press {') > plus48.indexOf('&__tile {'),
-            '四个 --press 类都必须排在本体之后（同权重后写者胜，挪到前面按下态就失效）');
+        const plusTpl48 = plus48.slice(plus48.indexOf('<template>'), plus48.lastIndexOf('</template>'))
+            .replace(/<!--[\s\S]*?-->/g, '');
+        assert.ok(!/hover-class/.test(plusTpl48),
+            'app-plus-sheet 模板不得再出现 hover-class（用户：点击不要有什么底色；行容器的按下态已整体删除）');
+        assert.ok(!/hover-stay-time/.test(plusTpl48), 'app-plus-sheet 模板不应再有 hover-stay-time（没有按下态可留）');
+        assert.ok(!/&__[a-z]+--press\s*\{/.test(plus48),
+            'app-plus-sheet 不得残留 --press 按下态样式（点击不要有底色）');
+        assert.ok((plusTpl48.match(/@click=/g) || []).length >= 16,
+            'app-plus-sheet 模板的 @click 绑定数量异常（应 >= 16，实际 ' + (plusTpl48.match(/@click=/g) || []).length + '）：去底色不能连点击一起删');
 
-        /* ③-b hover-stay-time：view 默认 400ms（docs: view 的 hover-stay-time 默认值），
-              rice-cell 自带的是 100ms。不带就松手后高亮还挂 0.4 秒 —— 技能/连接器这种点完
-              不关弹层的行看起来像「卡住了」。iOS/鸿蒙暂不支持透传该属性（保持默认，仅观感）。 */
-        const pressTags48 = plus48.match(/<view[^>]*hover-class="app-plus__[a-z]+--press"[^>]*>/g) || [];
-        assert.ok(pressTags48.length >= 9,
-            'app-plus-sheet 按下态容器数量异常（应至少 9 个，实际 ' + pressTags48.length + '）');
-        for (const tag of pressTags48) {
-            assert.ok(/:hover-stay-time="100"/.test(tag),
-                '每个按下态容器都要 :hover-stay-time="100"（view 默认 400ms，松手后高亮会挂 0.4 秒）: ' + tag.slice(0, 100));
+        // ③-b 全仓 .uvue 模板一律不得再出现 hover-class（其他弹层也别把按下底色加回来）
+        for (const f of uvueFiles48) {
+            const src = fs.readFileSync(f, 'utf8');
+            const t0 = src.indexOf('<template>');
+            if (t0 < 0) continue;
+            const tpl = src.slice(t0, src.lastIndexOf('</template>')).replace(/<!--[\s\S]*?-->/g, '');
+            assert.ok(!/hover-class/.test(tpl),
+                path.relative(path.join(__dirname, '..'), f) + ' 的模板出现了 hover-class：点击不要任何底色（暗色下会闪灰白块）');
         }
-        assert.ok(/:hover-class="permBusy \? 'none' : 'app-plus__opt--press'" :hover-stay-time="100"/.test(plus48),
-            '权限档位行（动态 hover-class）同样要 :hover-stay-time="100"');
 
-        /* ③-c 【codereview 2026-12-23】主色桥接这次真的会命中 → rice-button type=primary 的底色变成
-              近白（暗色 --color-primary #e4e4e7），而它的默认文字走 --rice-text-color-white
-              （暗色 #f5f5f5）= 浅底浅字。调用点必须自带 text-color="var(--color-text-inverse)"。 */
+        /* ③-c rice-button type=primary 的 text-color：桥接虽是死规则，但 rice-button 的默认文字走
+              --rice-text-color-white；一旦哪天桥接生效（暗色 --color-primary 近白），默认白字会浅底浅字。
+              调用点自带 text-color="var(--color-text-inverse)" 是硬约定（新加 primary 按钮照抄）。 */
         const primaryBtns48 = plus48.match(/<rice-button type="primary"[\s\S]*?>/g) || [];
         assert.ok(primaryBtns48.length >= 2, 'app-plus-sheet 应有 2 个 rice-button type=primary（关闭电脑控制 / 完成）');
         for (const tag of primaryBtns48) {
             assert.ok(/text-color="var\(--color-text-inverse\)"/.test(tag),
-                'rice-button type=primary 必须自带 text-color="var(--color-text-inverse)"（主色桥接生效后暗色是浅底，默认白字不可读）: '
+                'rice-button type=primary 必须自带 text-color="var(--color-text-inverse)"（主色桥接万一生效，暗色是浅底，默认白字不可读）: '
                 + tag.slice(0, 120));
         }
 
-        console.log('PASS  sheet-press-feedback(mobile): rice-cell 全仓 14 处一律 :clickable="false"（关掉 rice-ui 自带 hover-class，它按自带亮色 --rice-hover-color 把整行刷成灰白）；按下反馈改由 app-plus-sheet 外层行容器 hover-class 自绘（--color-bg-hover，亮 #f2f2f3 / 暗 #1e1e20，hover-stay-time=100 对齐 rice-cell），theme.scss 的 rice 变量桥接改用后代选择器（旧同元素复合 .theme-dark.rice-theme-dark 永不命中=死代码）并把 --rice-hover-color / --rice-action-sheet-hover-background 桥回自有色板，rice-button primary 补 text-color=text-inverse 防浅底浅字');
+        console.log('PASS  sheet-press-feedback(mobile): rice-cell 全仓 14 处一律 :clickable="false"（关掉 rice-ui 自带 hover-class，它按自带亮色 --rice-hover-color 把整行刷成灰白）；app-plus-sheet 行容器的 --press 按下态 / hover-class 已整体删除（用户定稿：点击不要有什么底色），@click 绑定原样保留；全仓模板零 hover-class；theme.scss 的 rice 桥接维持同元素双类（UCSS 不支持后代选择器，写了会让打包直接失败）并桥回 --color-bg-hover；rice-button primary 保留 text-color=text-inverse');
     }
 
     /* ===== 56) 【2026-12-23 用户报障「切到新建对话页后点输入框，整页卡死 / 选不了模型」】=====
@@ -7344,6 +7421,220 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         setHookVisible(true);
         assert.equal(delayed.value, true, 'an open after the previous animation window must be immediate');
         console.log('PASS  sheet-reopen-race(mobile): app-sheet 不再把 visible 直传 rice-popup；hook 行为级覆盖首次立即打开、关闭动画期重开延迟（300ms+50ms）、等待中再次关闭撤销迟到拉起及动画结束后即时打开');
+    }
+
+
+    /* ===== 57) 【2026-12-23 用户报障「我的页标签没和发现/定时任务一样居中，字号也不一致」+「我的页要把订阅显示出来」】=====
+      三个根因：
+      ① mine 的导航条只有 align-items:center，没有 justify-content:center（发现页是 flex 行 + 居中），
+        标题还带 flex:1 自己撑满 → 标题实际靠左；字号 16px 而发现/定时任务是 17px。
+      ② 我的页从来没读过订阅：/api/subscription/self 只有 web 端在用，App 侧零接线。
+      ③ 订阅状态不能凭空说「未开通」：/api/subscription/self 拉失败/还没回来时是未知态，
+        必须显示「—」；只有 loaded=true 且无活跃订阅才是「未开通」。 */
+    {
+        const mineSrc57 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'mine', 'index.uvue'), 'utf8');
+        const discoverSrc57 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'discover', 'index.uvue'), 'utf8');
+        const schedSrc57 = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+
+        // 57-a) 导航标题居中 + 字号与发现/定时任务一致（17px）
+        const mineNav57 = mineSrc57.slice(mineSrc57.indexOf('&__nav {'), mineSrc57.indexOf('&__scroll {'));
+        assert.ok(/justify-content:\s*center/.test(stripComments(mineNav57)),
+            '我的页导航条必须 justify-content:center（否则标题贴左边，与发现/定时任务不一致）');
+        const navTitleFont = (src) => {
+            const i = src.indexOf('&__nav-title {');
+            const seg = src.slice(i, src.indexOf('}', i));
+            const m = seg.match(/font-size:\s*(\d+)px/);
+            return m ? m[1] : null;
+        };
+        const mineFont57 = navTitleFont(mineSrc57);
+        const discoverFont57 = navTitleFont(discoverSrc57);
+        const schedFont57 = navTitleFont(schedSrc57);
+        assert.equal(mineFont57, '17', '我的页导航标题字号必须是 17px');
+        assert.equal(mineFont57, discoverFont57, '我的页与发现页导航标题字号必须一致');
+        assert.equal(mineFont57, schedFont57, '我的页与定时任务页导航标题字号必须一致');
+        const mineTitleBlock57 = mineSrc57.slice(mineSrc57.indexOf('&__nav-title {'), mineSrc57.indexOf('}', mineSrc57.indexOf('&__nav-title {')));
+        assert.ok(!/flex:\s*1/.test(mineTitleBlock57),
+            '标题自身不得再 flex:1（那会把居中布局顶成左对齐）');
+
+        // 57-b) 订阅数据层：契约路径 + 活跃集合以服务端 subscriptions 为准（不用本机时钟重筛）
+        const subSrc57 = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-subscription.ts'), 'utf8');
+        assert.ok(/'\/api\/subscription\/self'/.test(subSrc57), '订阅数据层必须走 /api/subscription/self');
+        assert.ok(/all_subscriptions/.test(subSrc57), '必须读 all_subscriptions（判断「有没有过订阅记录」）');
+        assert.ok(/data\.subscriptions/.test(subSrc57),
+            '活跃集合必须优先用服务端下发的 subscriptions（GetAllActiveUserSubscriptions，服务端时钟筛过；Web 端同口径）');
+        assert.ok(/serverActive/.test(subSrc57) && /if \(!serverActive\) \{/.test(subSrc57),
+            '只有旧后台未下发 subscriptions 字段时才允许本地重筛 all_subscriptions');
+        assert.ok(/loaded: true/.test(subSrc57) && /loaded: boolean/.test(subSrc57),
+            '订阅数据层必须回传 loaded 标志，页面才能区分「未知」与「未开通」');
+        assert.ok(/hasRecord: boolean/.test(subSrc57), '必须回传 hasRecord（有过订阅记录）才能区分「已过期」与「未开通」');
+
+        // 57-c) useUser 接线：登录/启动回写时一起刷新，登出清空，且 subscription 暴露给页面
+        const userSrc57 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useUser.ts'), 'utf8');
+        assert.ok(/gworkSubscriptionInfo\(\)\.then/.test(userSrc57), 'refreshUserFromAccount 必须并行刷新订阅');
+        assert.ok(/subscription\.value = \{ hasActive: false, hasRecord: false, planTitle: '', remainDays: 0, endTime: 0, loaded: false \}/.test(userSrc57),
+            'resetUser 必须把订阅清回未知态（否则下个账号会看到上个账号的订阅）');
+        assert.ok(/subscription: Ref<GworkSubscriptionInfo>/.test(userSrc57) && /^\s*subscription,/m.test(userSrc57),
+            'useUser 必须把订阅状态暴露给页面');
+        assert.ok(/const ticket: number = \+\+refreshEpoch/.test(userSrc57)
+            && /if \(ticket !== refreshEpoch\) return/.test(userSrc57)
+            && /refreshEpoch\+\+/.test(userSrc57),
+            '晚到的旧响应必须被刷新代次拦截：登出后在途请求落地会把上个账号的订阅/资料写回共享状态');
+
+        // 57-d) 我的页：订阅行存在，且未知态显示「—」而不是「未开通」
+        const mineTpl57 = mineSrc57.slice(0, mineSrc57.indexOf('<script setup'));
+        assert.ok(/t\('mine\.subscription'\)/.test(mineTpl57), '我的页必须有一行「订阅」');
+        assert.ok(/subscriptionLabel/.test(mineTpl57), '我的页订阅行必须渲染 subscriptionLabel');
+        assert.ok(/if \(!info\.loaded\) return '—'/.test(mineSrc57),
+            '订阅未加载/拉取失败时必须显示「—」，不得显示成「未开通」（那是在编造事实）');
+        assert.ok(/if \(!info\.hasActive\) return info\.hasRecord \? t\('mine\.subExpired'\) : t\('mine\.subNone'\)/.test(mineSrc57),
+            'loaded=true 且无活跃订阅时要区分「已过期」（有过订阅记录）与「未开通」，不能把老订户说成「未开通」');
+        assert.ok(/onShow\(\(\): void => \{[\s\S]{0,220}?refreshUserFromAccount\(\)/.test(mineSrc57),
+            '我的页 onShow 必须回写一次 GetSelf + 订阅（web 端下单/后台绑定后回来能看到最新订阅，与账号设置页同口径）');
+
+        // 57-d2) 订阅行样式：与积分行同字号、长套餐名单行省略（UCSS 的 max-width 不支持百分比，必须定宽 px）
+        const subRule57 = mineSrc57.slice(mineSrc57.indexOf('&__sub {'), mineSrc57.indexOf('&__glyph {'));
+        assert.ok(/font-size:\s*14px/.test(stripComments(subRule57)),
+            '订阅值必须与积分行同字号 14px（相邻两行字号不一致看着像没对齐）');
+        assert.ok(/max-width:\s*\d+px/.test(stripComments(subRule57)) && /text-overflow:\s*ellipsis/.test(stripComments(subRule57)),
+            '订阅值必须定宽 + 省略号：套餐名长度后台可配（varchar 128），长名不能把行撑破或被卡片裁成半截字');
+        assert.ok(!/max-width:\s*\d+%/.test(stripComments(subRule57)), 'UCSS 不支持百分比 max-width');
+
+        // 57-e) 12 语言词条齐全
+        for (const lang of ['zh-Hans', 'zh-Hant', 'en', 'de', 'ja', 'ru', 'el', 'es', 'fr', 'pt', 'ro', 'vi']) {
+            const pack = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'locale', lang + '.json'), 'utf8'));
+            for (const k of ['mine.subscription', 'mine.subNone', 'mine.subDaysLeft', 'mine.subExpired']) {
+                assert.ok(typeof pack[k] === 'string' && pack[k].length > 0, lang + ' 缺词条 ' + k);
+            }
+            assert.ok(/\{n\}/.test(pack['mine.subDaysLeft']), lang + ' 的 mine.subDaysLeft 必须带 {n} 占位符');
+        }
+
+        // 57-f) 行为级：把 utils/gwork-subscription.ts 真转译成 JS（只去类型，逻辑一字不改），
+        //       桩掉网络依赖后跑真实逻辑 —— 正则只能看「写了什么」，这里看「跑出来是什么」。
+        const ts57f = require('typescript');
+        const subJs57f = ts57f.transpileModule(subSrc57, {
+            compilerOptions: { target: ts57f.ScriptTarget.ES2020, module: ts57f.ModuleKind.CommonJS }
+        }).outputText;
+        const fieldString57f = (row, key) => {
+            const v = row[key];
+            if (typeof v === 'string') return v;
+            if (typeof v === 'number' || typeof v === 'boolean') return v.toString();
+            return '';
+        };
+        const loadSub57f = (replies) => {
+            const out57f = {};
+            const req57f = (name) => {
+                if (name.indexOf('gwork-auth') >= 0) return { ensureFresh: async () => ({ accessToken: 'tk' }) };
+                if (name.indexOf('gwork-request') >= 0) {
+                    return {
+                        sessionHeader: (h) => h,
+                        gworkRequest: {
+                            get: async (p) => ({ data: { success: true, data: replies[p] ? replies[p]() : {} } })
+                        }
+                    };
+                }
+                if (name.indexOf('/tools') >= 0) return { fieldString: fieldString57f };
+                throw new Error('unexpected require: ' + name);
+            };
+            new Function('require', 'module', 'exports', subJs57f)(req57f, { exports: out57f }, out57f);
+            return out57f;
+        };
+        const now57f = Math.floor(Date.now() / 1000);
+        const wrap57f = (row) => ({ subscription: row });
+        const plans57f = [{ plan: { id: 7, title: 'Pro 月付' } }];
+        const runSub57f = async (selfData, plans) => {
+            const mod57f = loadSub57f({
+                '/api/subscription/self': () => selfData,
+                '/api/subscription/plans': () => plans
+            });
+            return await mod57f.gworkSubscriptionInfo();
+        };
+
+        // ① 服务端 subscriptions 里有活跃 → 生效中，套餐名按 plan_id 映射，剩余天数向上取整
+        const a57f = await runSub57f({
+            subscriptions: [wrap57f({ plan_id: 7, status: 'active', end_time: now57f + 86400 * 3 + 43200 })],
+            all_subscriptions: [wrap57f({ plan_id: 7, status: 'active', end_time: now57f + 86400 * 3 + 43200 })]
+        }, plans57f);
+        assert.equal(a57f.hasActive, true, '服务端 subscriptions 有活跃订阅 → 必须判生效中');
+        assert.equal(a57f.planTitle, 'Pro 月付', '套餐名要按 plan_id 从 /api/subscription/plans 映射出来');
+        assert.equal(a57f.remainDays, 4, '剩余 3.5 天向上取整 = 4 天');
+        assert.equal(a57f.loaded, true, '拿到结果必须 loaded=true');
+
+        // ② 服务端说没有活跃订阅，all_subscriptions 里却有一条 end_time 还没到本机时钟的记录
+        //    （手机时钟比服务端慢）→ 以服务端为准：不生效，且是「已过期」不是「未开通」
+        const b57f = await runSub57f({
+            subscriptions: [],
+            all_subscriptions: [wrap57f({ plan_id: 7, status: 'active', end_time: now57f + 86400 * 30 })]
+        }, plans57f);
+        assert.equal(b57f.hasActive, false, '活跃与否必须以服务端 subscriptions 为准，不能用本机时钟重筛 all_subscriptions');
+        assert.equal(b57f.hasRecord, true, 'all_subscriptions 有记录 → 已过期态（不能显示成「未开通」）');
+        assert.equal(b57f.remainDays, 0);
+
+        // ③ 一条记录都没有 → hasRecord=false（页面显示「未开通」）
+        const c57f = await runSub57f({ subscriptions: [], all_subscriptions: [] }, plans57f);
+        assert.equal(c57f.hasActive, false);
+        assert.equal(c57f.hasRecord, false, '一条订阅记录都没有才是「未开通」');
+        assert.equal(c57f.loaded, true);
+
+        // ④ 旧后台没下发 subscriptions 字段 → 退回本地筛 all_subscriptions，判据与后端同款
+        const d57f = await runSub57f({
+            all_subscriptions: [
+                wrap57f({ plan_id: 7, status: 'active', end_time: now57f - 60 }),          // 过期未清理（status 仍是 active）
+                wrap57f({ plan_id: 7, status: 'cancelled', end_time: now57f + 86400 }),    // 已取消但 end_time 还在未来
+                wrap57f({ plan_id: 7, status: 'active', end_time: now57f + 86400 * 2 })    // 真正生效的这条
+            ]
+        }, plans57f);
+        assert.equal(d57f.hasActive, true, '旧后台兜底路径：必须同时满足 status=active 与 end_time>now');
+        assert.equal(d57f.remainDays, 2, '旧后台兜底：剩余 2 天（不能把过期/已取消那条算进来）');
+
+        // ⑤ 只有过期记录（status 还是 active）→ 不得报「已订阅」
+        const e57f = await runSub57f({
+            all_subscriptions: [wrap57f({ plan_id: 7, status: 'active', end_time: now57f - 60 })]
+        }, plans57f);
+        assert.equal(e57f.hasActive, false, 'status 仍是 active 但 end_time 已过 → 不能显示成生效中');
+        assert.equal(e57f.hasRecord, true, '有历史记录 → 已过期');
+
+        // ⑥ 多条活跃取 end_time 最大的一条
+        const f57f = await runSub57f({
+            subscriptions: [
+                wrap57f({ plan_id: 9, status: 'active', end_time: now57f + 86400 }),
+                wrap57f({ plan_id: 7, status: 'active', end_time: now57f + 86400 * 10 })
+            ],
+            all_subscriptions: [wrap57f({ plan_id: 9, status: 'active', end_time: now57f + 86400 })]
+        }, plans57f);
+        assert.equal(f57f.remainDays, 10, '多条活跃必须取 end_time 最大的一条');
+        assert.equal(f57f.planTitle, 'Pro 月付', '取的是 plan_id=7 那条的套餐名');
+
+        // ⑦ 套餐已下架 /plans 里没有 → 套餐名为空串，剩余天数照常
+        const g57f = await runSub57f({
+            subscriptions: [wrap57f({ plan_id: 404, status: 'active', end_time: now57f + 86400 * 5 })],
+            all_subscriptions: [wrap57f({ plan_id: 404, status: 'active', end_time: now57f + 86400 * 5 })]
+        }, plans57f);
+        assert.equal(g57f.hasActive, true);
+        assert.equal(g57f.planTitle, '', '套餐下架 → 套餐名为空串');
+        assert.equal(g57f.remainDays, 5, '套餐名取不到不能影响剩余天数');
+
+        // ⑧ /plans 请求直接失败 → 只少套餐名，其余照常
+        const mod57f8 = loadSub57f({
+            '/api/subscription/self': () => ({
+                subscriptions: [wrap57f({ plan_id: 7, status: 'active', end_time: now57f + 86400 * 2 })],
+                all_subscriptions: []
+            }),
+            '/api/subscription/plans': () => { throw new Error('plans down') }
+        });
+        const h57f = await mod57f8.gworkSubscriptionInfo();
+        assert.equal(h57f.hasActive, true, 'plans 接口挂了不能把生效中的订阅判没');
+        assert.equal(h57f.planTitle, '');
+        assert.equal(h57f.remainDays, 2, 'plans 接口挂了也要照常显示剩余天数');
+
+        // ⑨ 生效中不可能出现「剩余 0 天」（本机时钟偏快时 end_time-now 会算成 <=0）
+        const i57f = await runSub57f({
+            subscriptions: [wrap57f({ plan_id: 7, status: 'active', end_time: now57f - 5 })],
+            all_subscriptions: []
+        }, plans57f);
+        assert.equal(i57f.hasActive, true, '服务端说生效中就是生效中（时钟偏差不能让订阅凭空消失）');
+        assert.equal(i57f.remainDays, 1, '服务端说生效中时剩余天数最小 1，不能显示「剩余 0 天」');
+
+        console.log('PASS  mine-nav-center+subscription(mobile): 我的页导航标题居中且与发现/定时任务同字号 17px；utils/gwork-subscription.ts 活跃集合以服务端 subscriptions 为准（旧后台才本地筛 all_subscriptions）、hasRecord 区分已过期与未开通、loaded 未知态、剩余天数最小 1（行为级 9 例：时钟偏差/多活跃取最大/套餐下架/plans 挂掉）；useUser 并行刷新 + 刷新代次防旧响应回写；我的页订阅行（未知「—」/未开通/已过期/套餐名·剩余N天，14px + 定宽省略），12 语言四词条');
     }
 
     console.log('ALL MOBILE CHECKS PASSED');

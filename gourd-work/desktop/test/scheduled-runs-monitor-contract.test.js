@@ -11,9 +11,9 @@
  *   1. 骨架存在且默认 hidden（非执行会话不占位）；
  *   2. 脚本已进 APP_SCRIPTS，且排在 app-task-monitor.js **之后**（它包装其
  *      openTaskMonitor / setActiveSession）；
- *   3. 判定用 `/web/chat/loop/list` 的 `runtimeSessionId` 反查，不是靠会话 id 前缀猜
+ *   3. 判定用 `/web/chat/scheduled/list` 的 `runtimeSessionId` 反查，不是靠会话 id 前缀猜
  *      （前缀是内核生成的实现细节，改了就会静默失配）；
- *   4. 老格式记录（无 runId）必须**本地展开**而不是把空 runId 交给 /loop/run
+ *   4. 老格式记录（无 runId）必须**本地展开**而不是把空 runId 交给 /scheduled/run
  *      —— 空 runId 会回「最新一条」，用户点第 3 条却看到第 1 条。
  */
 const test = require('node:test');
@@ -27,38 +27,38 @@ const read = (p) => fs.readFileSync(path.join(UI, p), 'utf8');
 
 test('★ 骨架：右栏必须含执行记录分区，且默认 hidden', () => {
     const html = read('index.html');
-    assert.match(html, /id="tmSecLoopRuns"/, '右栏必须有 #tmSecLoopRuns 分区');
-    assert.match(html, /id="tmLoopRunsBody"/, '分区必须有内容容器');
+    assert.match(html, /id="tmSecScheduledRuns"/, '右栏必须有 #tmSecScheduledRuns 分区');
+    assert.match(html, /id="tmScheduledRunsBody"/, '分区必须有内容容器');
     /* 默认 hidden：非执行会话不得占位。属性必须写在 <section> 自身上，
        而不是靠 CSS —— 否则右栏一开就多出一块空标题。 */
-    const sec = /<section[^>]*id="tmSecLoopRuns"[^>]*>/.exec(html);
+    const sec = /<section[^>]*id="tmSecScheduledRuns"[^>]*>/.exec(html);
     assert.ok(sec, '必须能取到 section 开标签');
-    assert.match(sec[0], /\bhidden\b/, '#tmSecLoopRuns 必须默认带 hidden 属性');
+    assert.match(sec[0], /\bhidden\b/, '#tmSecScheduledRuns 必须默认带 hidden 属性');
 });
 
 test('★ 装载：脚本已登记，且必须在 app-task-monitor.js 之后', () => {
     const boot = read('js/app-bootstrap.js');
     const taskMon = boot.indexOf("'/js/app-task-monitor.js'");
-    const loopRuns = boot.indexOf("'/js/app-loop-runs-monitor.js'");
+    const scheduledRuns = boot.indexOf("'/js/app-scheduled-runs-monitor.js'");
     assert.ok(taskMon > 0, 'app-task-monitor.js 必须在装载列表里');
-    assert.ok(loopRuns > 0, 'app-loop-runs-monitor.js 必须已登记进 APP_SCRIPTS');
-    assert.ok(loopRuns > taskMon,
-        'app-loop-runs-monitor.js 必须排在 app-task-monitor.js 之后（它包装其 openTaskMonitor）');
+    assert.ok(scheduledRuns > 0, 'app-scheduled-runs-monitor.js 必须已登记进 APP_SCRIPTS');
+    assert.ok(scheduledRuns > taskMon,
+        'app-scheduled-runs-monitor.js 必须排在 app-task-monitor.js 之后（它包装其 openTaskMonitor）');
 });
 
-test('★ 判定：按 loop/list 的 runtimeSessionId 反查，不得靠 id 前缀猜', () => {
-    const src = read('js/app-loop-runs-monitor.js');
-    assert.match(src, /\/web\/chat\/loop\/list/, '必须走 /web/chat/loop/list 反查任务');
+test('★ 判定：按 scheduled/list 的 runtimeSessionId 反查，不得靠 id 前缀猜', () => {
+    const src = read('js/app-scheduled-runs-monitor.js');
+    assert.match(src, /\/web\/chat\/scheduled\/list/, '必须走 /web/chat/scheduled/list 反查任务');
     assert.match(src, /runtimeSessionId\s*===\s*sid/, '必须用 runtimeSessionId 与当前会话 id 全等比对');
     /* 反向锁：不得出现「以 work- 开头就当作执行会话」这类脆弱判据。 */
     assert.doesNotMatch(src, /indexOf\(\s*['"]work-['"]\s*\)|startsWith\(\s*['"]work-/,
         '不得用会话 id 前缀判断是否为执行会话（内核生成的实现细节，会静默失配）');
 });
 
-test('★ 老格式记录：无 runId 必须本地展开，不得把空 runId 交给 /loop/run', () => {
+test('★ 老格式记录：无 runId 必须本地展开，不得把空 runId 交给 /scheduled/run', () => {
     const src = code();
     assert.match(src, /if\s*\(\s*!runId\s*\)/, '必须显式处理空 runId');
-    /* 空 runId 交给 /loop/run 会回「最新一条」——点 A 显示 B。 */
+    /* 空 runId 交给 /scheduled/run 会回「最新一条」——点 A 显示 B。 */
     assert.match(src, /rows\[idx\]/, '无 runId 时必须从本地 runsCache 按下标取那条记录');
     assert.match(src, /#local/, '本地展开必须有人工标记，避免再次发请求');
     /* 反例锁：`idx` 必须用 `>= 0` 显式比较。写成 `if (idx)` 会把第 0 条（老格式首条）
@@ -110,7 +110,7 @@ test('★ 竞态：响应回来时必须校验视图仍在对话页（deactivate
  * 含引号的手写兜底。
  */
 test('★ 转义：esc() 不得漏掉双引号/单引号（值会进 attr="..."）', () => {
-    const src = read('js/app-loop-runs-monitor.js');
+    const src = read('js/app-scheduled-runs-monitor.js');
     const esc = src.slice(src.indexOf('function esc(s)'), src.indexOf('function apiUrl('));
     assert.ok(esc.length > 0, '找不到 esc()');
     assert.match(esc, /typeof window\.escapeHtml === 'function'/, '优先走全局 escapeHtml');
@@ -131,43 +131,43 @@ test('★ 转义：esc() 不得漏掉双引号/单引号（值会进 attr="..."�
  * 永远折不起来，且 localStorage 里的值在两个 handler 之间来回翻转。
  */
 test('★ 折叠：标题是静态行（用户 2026-12-19 拍板「不需要折叠」），且不得自绑 .tm-sec-head', () => {
-    const src = read('js/app-loop-runs-monitor.js');
+    const src = read('js/app-scheduled-runs-monitor.js');
     assert.ok(!/\$sec\.find\(['"]\.tm-sec-head['"]\)\.on\(/.test(src),
         '不得用 jQuery 自绑 .tm-sec-head（会与 initSections 的 handler 互相抵消）');
     assert.ok(!/addEventListener\(['"]click['"][\s\S]{0,120}?tm-sec-head/.test(src),
         '不得用 addEventListener 再绑一次分区头');
     // 骨架：**不得**带 data-tm-sec / .tm-sec-head —— 否则 initSections 会把它变成可折叠
     const html = read('index.html');
-    const at = html.indexOf('id="tmSecLoopRuns"');
-    assert.ok(at > 0, '找不到 #tmSecLoopRuns');
+    const at = html.indexOf('id="tmSecScheduledRuns"');
+    assert.ok(at > 0, '找不到 #tmSecScheduledRuns');
     const sec = html.slice(at, html.indexOf('</section>', at));
     assert.doesNotMatch(sec, /data-tm-sec="loopruns"/,
         '运行记录分区头不得再带 data-tm-sec（用户要求不可折叠）');
     assert.doesNotMatch(sec, /class="tm-sec-head"/,
         '运行记录分区头不得是 .tm-sec-head（initSections 会给它绑折叠）');
-    assert.match(sec, /class="tm-loop-sec-head"/, '必须有静态标题行 tm-loop-sec-head');
+    assert.match(sec, /class="tm-scheduled-sec-head"/, '必须有静态标题行 tm-scheduled-sec-head');
 });
 
 /** 【2026-12-19 用户拍板】执行会话右栏只展示运行记录：环境/产出/来源/技能/后台任务/记忆行整块隐藏。 */
-test('★ 右栏：执行会话只展示运行记录（loop-only 隐藏其它分区）', () => {
+test('★ 右栏：执行会话只展示运行记录（scheduled-only 隐藏其它分区）', () => {
     const src = code();
-    assert.match(src, /function setLoopOnly\(on\)/, '必须有 loop-only 开关');
+    assert.match(src, /function setScheduledOnly\(on\)/, '必须有 scheduled-only 开关');
     const sync = between(src, 'function syncWithSession()', 'function bind()');
-    assert.match(sync, /setLoopOnly\(true\);/, '命中执行会话时必须挂 loop-only');
+    assert.match(sync, /setScheduledOnly\(true\);/, '命中执行会话时必须挂 scheduled-only');
     const hide = between(src, 'function hide()', 'function statusOf(x)');
-    assert.match(hide, /setLoopOnly\(false\);/, '非执行会话必须摘掉 loop-only（否则别的会话也只剩记录）');
+    assert.match(hide, /setScheduledOnly\(false\);/, '非执行会话必须摘掉 scheduled-only（否则别的会话也只剩记录）');
     const css = read('css/task-monitor.css');
-    assert.match(css, /\.task-monitor-drawer\.loop-only \.tm-section:not\(#tmSecLoopRuns\)/,
-        'loop-only 下其它分区必须整块隐藏');
-    assert.match(css, /\.task-monitor-drawer\.loop-only \.tm-memory-row/, 'loop-only 下记忆行必须隐藏');
+    assert.match(css, /\.task-monitor-drawer\.scheduled-only \.tm-section:not\(#tmSecScheduledRuns\)/,
+        'scheduled-only 下其它分区必须整块隐藏');
+    assert.match(css, /\.task-monitor-drawer\.scheduled-only \.tm-memory-row/, 'scheduled-only 下记忆行必须隐藏');
 });
 
 /**
  * 【2026-12-19 用户拍板 · 二次纠偏】点击某次执行 → 该次记录在**内容区**按【对话形态】展示。
  *
  * 用户原话：「内容区按照对话任务的形式展示当轮的就好了，不要又造个展现形态」。
- * 上一版自造了一整套 `.loop-run-view` 详情页（返回钮 / 元信息 / 任务指令块 / 执行结果块 /
- * 工具步骤列表 + 一整套 .tm-loop-md 排版），正是用户要打回的那种「又造一个展现形态」。
+ * 上一版自造了一整套 `.scheduled-run-view` 详情页（返回钮 / 元信息 / 任务指令块 / 执行结果块 /
+ * 工具步骤列表 + 一整套 .tm-scheduled-md 排版），正是用户要打回的那种「又造一个展现形态」。
  * 本锁死新的口径：**内容区不得有任何自造排版**，全部节点由现有对话渲染管线产出。
  */
 test('★ 详情：必须用对话渲染管线按对话形态渲染当轮，不得自造展现形态', () => {
@@ -184,20 +184,20 @@ test('★ 详情：必须用对话渲染管线按对话形态渲染当轮，不�
     assert.match(detail, /appendSystemNotice\(sess,/, '顶部元信息必须走 appendSystemNotice（既有系统提示行）');
 
     /* ② 反例锁：不得再拼自造详情页的 HTML 块。 */
-    assert.doesNotMatch(detail, /tm-loop-detail/, '不得再自造 .tm-loop-detail 详情容器');
-    assert.doesNotMatch(detail, /tm-loop-sec-title/, '不得再自造分区小标题');
-    assert.doesNotMatch(detail, /tm-loop-prompt|tm-loop-answer/, '不得再自造指令/结果块');
-    assert.doesNotMatch(detail, /tm-loop-steps|tm-loop-step/, '不得再自造工具步骤列表');
-    assert.doesNotMatch(detail, /tm-loop-md/, '不得再自造 Markdown 排版容器');
+    assert.doesNotMatch(detail, /tm-scheduled-detail/, '不得再自造 .tm-scheduled-detail 详情容器');
+    assert.doesNotMatch(detail, /tm-scheduled-sec-title/, '不得再自造分区小标题');
+    assert.doesNotMatch(detail, /tm-scheduled-prompt|tm-scheduled-answer/, '不得再自造指令/结果块');
+    assert.doesNotMatch(detail, /tm-scheduled-steps|tm-scheduled-step/, '不得再自造工具步骤列表');
+    assert.doesNotMatch(detail, /tm-scheduled-md/, '不得再自造 Markdown 排版容器');
 
     /* ③ 宿主必须与真实会话同构（.messages-inner），且用 CSS 挂类让位，不得 JS hide/show。 */
     assert.match(src, /function openTurn\(\)/, '必须有内容区宿主构造');
     assert.match(src, /function closeTurn\(\)/, '必须有内容区宿主收口');
     const open = between(src, 'function openTurn()', 'function closeTurn()');
     assert.match(open, /getElementById\('messagesWrap'\)/, '宿主必须挂在 #messagesWrap 下（同一套滚动与样式）');
-    assert.match(open, /classList\.add\('loop-run-turn-open'\)/, '让位必须靠 CSS 挂类');
+    assert.match(open, /classList\.add\('scheduled-run-turn-open'\)/, '让位必须靠 CSS 挂类');
     const close = between(src, 'function closeTurn()', 'function i18nTranslate(');
-    assert.match(close, /classList\.remove\('loop-run-turn-open'\)/, '收口必须摘掉挂类');
+    assert.match(close, /classList\.remove\('scheduled-run-turn-open'\)/, '收口必须摘掉挂类');
     /* ⚠ 反例锁：不得用 JS hide/show 真实会话容器 —— 会话切走时会同时显示两个会话容器。 */
     assert.doesNotMatch(src, /hiddenSessEl|hiddenRailEl|hiddenExtras/,
         '不得用 JS 隐藏/还原真实会话容器（还原时会把已切走的会话重新显示出来）');
@@ -211,17 +211,17 @@ test('★ 详情：必须用对话渲染管线按对话形态渲染当轮，不�
     const mk = between(src, 'function makeTurnSession()', 'function openTurn()');
     assert.doesNotMatch(mk, /sessionMap\[/, '伪会话不得登记进 sessionMap');
 
-    /* ⑥ CSS：不得再有任何 .loop-run-view 自造样式；只允许让位规则与「返回」按钮。
+    /* ⑥ CSS：不得再有任何 .scheduled-run-view 自造样式；只允许让位规则与「返回」按钮。
        ⚠ 断言前必须先剥注释 —— 删除说明里逐个点名了那些类名（否则这条锁会被自己的注释顶红）。 */
     const css = read('css/task-monitor.css').replace(/\/\*[\s\S]*?\*\//g, '');
-    assert.doesNotMatch(css, /\.loop-run-view/, '不得再有自造的内容区排版样式');
-    assert.doesNotMatch(css, /\.tm-loop-md|\.tm-loop-detail|\.tm-loop-steps|\.tm-loop-sec-title|\.tm-loop-prompt|\.tm-loop-answer/,
+    assert.doesNotMatch(css, /\.scheduled-run-view/, '不得再有自造的内容区排版样式');
+    assert.doesNotMatch(css, /\.tm-scheduled-md|\.tm-scheduled-detail|\.tm-scheduled-steps|\.tm-scheduled-sec-title|\.tm-scheduled-prompt|\.tm-scheduled-answer/,
         '不得再有自造详情样式');
-    assert.match(css, /\.messages-wrap\.loop-run-turn-open > :not\(#loopRunView\) \{ display: none !important; \}/,
+    assert.match(css, /\.messages-wrap\.scheduled-run-turn-open > :not\(#scheduledRunView\) \{ display: none !important; \}/,
         '真实会话容器 / 加载更多按钮必须靠 CSS 让位');
     /* ⚠ 反例锁：让位不得用 JS hide/show（见 ③），故 CSS 里也**不得**出现按「已隐藏」类
        还原显示的规则 —— 只有「挂类即隐藏、摘类即复原」这一条路。 */
-    assert.doesNotMatch(css, /loop-run-turn-open[\s\S]{0,80}?display:\s*(block|flex)/,
+    assert.doesNotMatch(css, /scheduled-run-turn-open[\s\S]{0,80}?display:\s*(block|flex)/,
         '不得写「挂类时把别的元素显示出来」的反向规则');
 });
 
@@ -284,20 +284,20 @@ test('★ 任务设置指纹：不同连接器选集不得因逗号拼接而碰�
 
 test('★ 样式：分区样式必须收窄到右栏宽度（不是直接复用独立页的大卡片）', () => {
     const css = read('css/task-monitor.css');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run\s*\{/, '列表项样式必须存在');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-badge\.completed/, '三档状态色必须存在');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-badge\.interrupted/, '中断态色必须存在');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-badge\.error/, '失败态色必须存在');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run\s*\{/, '列表项样式必须存在');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-badge\.completed/, '三档状态色必须存在');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-badge\.interrupted/, '中断态色必须存在');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-badge\.error/, '失败态色必须存在');
 });
 
 /* ======================================================================
  * 以下是 2026-12-18 **无头浏览器实测**发现并修掉的一批缺陷的回归锁。
- * 每一条都对应一次实测截图/数值（见 app-loop-runs-monitor.js 各函数处的 ⚠ 注释）。
+ * 每一条都对应一次实测截图/数值（见 app-scheduled-runs-monitor.js 各函数处的 ⚠ 注释）。
  * ====================================================================== */
 
 /** 剥离注释：断言 JS 契约时必须先剥 —— 注释里大量引用被禁的旧写法原文。 */
 function code() {
-    return read('js/app-loop-runs-monitor.js')
+    return read('js/app-scheduled-runs-monitor.js')
         .replace(/\/\*[\s\S]*?\*\//g, '')
         .replace(/^\s*\/\/.*$/gm, '');
 }
@@ -347,7 +347,7 @@ test('★ 详情正文：必须 answer || result 双读（老格式正文在 res
     const src = code();
     /* 旧实现只读 `x.answer`，老记录点开显示「本次执行未产出结果」而列表里明明有摘要。 */
     assert.match(src, /var answer = x\.answer \|\| x\.result \|\| '';/,
-        '详情正文必须双读 answer / result（内核 loop_task.rs 至今保留 result 键给老记录）');
+        '详情正文必须双读 answer / result（内核 scheduled_task.rs 至今保留 result 键给老记录）');
     /* 没有正文时必须把内核给的错误原因顶上来（走 appendErrorChunk），而不是一律「未产出结果」。 */
     const detail = between(src, 'function renderDetail(', 'function stopPoll()');
     assert.match(detail, /if \(x\.error\) \{[\s\S]{0,160}?appendErrorChunk\(sess, String\(x\.error\)\)/,
@@ -423,17 +423,17 @@ test('★ 右栏关闭时不得发请求，但必须收起分区（防「A 会�
     /* ⚠ 光断言「有 new MutationObserver」不够（变异验证抓到过）：把注册条件换成
        `if (false)` 后 observer 整个不注册，模板原样还在、断言照样绿。故必须连
        **注册条件**与**观察目标/属性**一起锁死。 */
-    const bindFn = between(src, 'function bind()', 'window.GourdLoopRunsMonitor');
+    const bindFn = between(src, 'function bind()', 'window.GourdScheduledRunsMonitor');
     assert.match(bindFn, /if \(document\.body && window\.MutationObserver\) \{/,
         '自动打开的 observer 注册条件不得被改成永假（否则自动打开后不刷新）');
     /* 【codereview 2026-12-18 · P1】observer 必须只在「开合状态真变了」时才动手：
        body 上还有 terminal-open / chat-review-* / viewer-open / is-busy 等无关类，其中
        chat-review-resizing 在拖拽分隔条期间**每个 mousemove 帧**都会增删 —— 旧实现只看
-       isDrawerOpen()，右栏开着拖 git diff 分隔条时每帧打一次 /loop/list 并推进
+       isDrawerOpen()，右栏开着拖 git diff 分隔条时每帧打一次 /scheduled/list 并推进
        taskLookupSeq（在途反查被丢 → 右栏闪烁）。 */
     assert.match(bindFn, /var wasOpen = isDrawerOpen\(\);/, 'observer 必须记住上一次的开关状态');
     assert.match(bindFn, /if \(nowOpen === wasOpen\) return;/,
-        '无关 class 变动必须直接返回（否则拖拽分隔条时每帧一次 /loop/list）');
+        '无关 class 变动必须直接返回（否则拖拽分隔条时每帧一次 /scheduled/list）');
     assert.match(bindFn, /wasOpen = nowOpen;/, '必须更新记住的状态');
     assert.match(bindFn, /\.observe\(document\.body, \{ attributes: true, attributeFilter: \['class'\] \}\);/,
         'observer 必须盯 document.body 的 class（task-monitor-open 就挂在那里）');
@@ -462,25 +462,25 @@ test('★ 时间格式必须与独立页一致（参照稿形态：星期 + 月�
 
 test('★ 列表项必须带状态色点与键盘可达属性', () => {
     const src = code();
-    assert.match(src, /class="tm-loop-run-dot ' \+ esc\(status\) \+ '"/, '列表项必须渲染状态色点');
+    assert.match(src, /class="tm-scheduled-run-dot ' \+ esc\(status\) \+ '"/, '列表项必须渲染状态色点');
     assert.match(src, /role="button" tabindex="0"/, '列表项必须键盘可达');
     const css = read('css/task-monitor.css');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-dot\.completed/, '色点四档色必须存在（完成）');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-dot\.interrupted/, '色点四档色必须存在（中断）');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-dot\.error/, '色点四档色必须存在（出错）');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-dot\.running/, '色点四档色必须存在（运行中）');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-dot\.completed/, '色点四档色必须存在（完成）');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-dot\.interrupted/, '色点四档色必须存在（中断）');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-dot\.error/, '色点四档色必须存在（出错）');
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-dot\.running/, '色点四档色必须存在（运行中）');
     /* 【codereview 2026-12-18 · P2】div[role=button] 的可访问名只由 DOM 文本拼成，色点的
        title 不算；且摘要被 line-clamp 截到 3 行需要 title 给全文。 */
     assert.match(src, /aria-label="' \+ esc\(aria\) \+ '"/, '列表项必须带 aria-label（状态得进可访问名）');
     assert.match(src, /title="' \+ esc\(summary\) \+ '"/, '列表项必须带 title（摘要被截断时给出全文）');
     /* head 是 flex 且不换行：时间/迭代缺 shrink 保护会被压成多行。 */
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-time \{[^}]*white-space: nowrap/,
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-time \{[^}]*white-space: nowrap/,
         '时间必须 nowrap（否则四项同排时会被压成多行）');
-    assert.match(css, /#tmSecLoopRuns \.tm-loop-run-iter \{[^}]*flex: 0 0 auto/,
+    assert.match(css, /#tmSecScheduledRuns \.tm-scheduled-run-iter \{[^}]*flex: 0 0 auto/,
         '迭代文案必须不参与收缩');
     /* 【codereview 2026-12-18 · P2】键盘焦点不能只靠换边框色：深色主题下 --accent 与
        --border-color 对比度不足，几乎看不出来。必须有内描边。 */
-    const focus = /#tmSecLoopRuns \.tm-loop-run:focus-visible \{([^}]*)\}/.exec(css);
+    const focus = /#tmSecScheduledRuns \.tm-scheduled-run:focus-visible \{([^}]*)\}/.exec(css);
     assert.ok(focus, '必须有 :focus-visible 规则');
     assert.match(focus[1], /box-shadow: 0 0 0 2px var\(--accent-light\)/,
         '焦点必须用内描边（只换边框色在深色主题下对比度不足）');
@@ -538,12 +538,12 @@ test('★ 详情态按 Esc 必须返回列表，不得关掉整个右栏', () =>
     const src = code();
     /* ⚠ 断言必须用 `between` 圈定在**这一个**监听器里（变异验证抓到过）：本模块有两个
        `document.addEventListener`（DOMContentLoaded 那个在文件末尾）、两处 `stopPropagation`
-       （#tmLoopBack 那个在 bind 开头）。用裸 src.match 会命中别处，把 Esc 监听整个删掉也照样绿。 */
+       （#tmScheduledBack 那个在 bind 开头）。用裸 src.match 会命中别处，把 Esc 监听整个删掉也照样绿。 */
     const esc = between(src, "document.addEventListener('keydown'", "}, true);");
     assert.match(esc, /if \(e\.key !== 'Escape'\) return;/, '必须只拦 Esc');
     assert.match(esc, /if \(!isDrawerOpen\(\) \|\| !detailRunId\) return;/,
         '列表态/右栏关着时不得拦截（交回 app-task-monitor 正常关栏）');
-    assert.match(esc, /if \(!\(t && t\.closest && \(t\.closest\('#loopRunView'\) \|\| t\.closest\('#tmSecLoopRuns'\)\)\)\) return;/,
+    assert.match(esc, /if \(!\(t && t\.closest && \(t\.closest\('#scheduledRunView'\) \|\| t\.closest\('#tmSecScheduledRuns'\)\)\)\) return;/,
         '只拦截焦点在内容区详情宿主或本分区内的 Esc（用户在聊天输入框按 Esc 仍按既有行为关右栏）');
     assert.match(esc, /e\.stopPropagation\(\);/, '必须阻断冒泡，否则 app-task-monitor 照样关右栏');
     assert.match(esc, /e\.preventDefault\(\);/, '必须 preventDefault');
@@ -578,8 +578,8 @@ test('★ renderList 不得无条件清 detailRunId（调用方各自负责）',
 /**
  * 【codereview 2026-12-18 · 整理】键盘与点击必须走同一入口。
  *
- * 📌 修正一次误判：这条锁原本的理由是「trigger('click') 会双发一次 /loop/run」。
- * **无头浏览器实测证伪** —— 键盘 Enter 前后 /loop/run 计数 delta 恒为 1，把 keydown 改回
+ * 📌 修正一次误判：这条锁原本的理由是「trigger('click') 会双发一次 /scheduled/run」。
+ * **无头浏览器实测证伪** —— 键盘 Enter 前后 /scheduled/run 计数 delta 恒为 1，把 keydown 改回
  * trigger('click') 复测仍是 1（jQuery 用 jQuery.event.triggered 标记把那次原生 click 在
  * 委托 handler 入口 return 掉了）。所以这里锁的是**防口径漂移**（取参逻辑只写一份），
  * 不是「防双发」。断言本身仍然有效：keydown 走 openFromEl 即可。
@@ -591,10 +591,10 @@ test('★ 键盘/点击共用入口（取参逻辑只写一份，防口径漂移
     assert.match(fn, /parseInt\(\$el\.attr\('data-idx'\) \|\| '-1', 10\)/,
         "data-idx 必须用 || '-1' 兜底（'0' 是 truthy，不会被吃掉）");
     assert.match(fn, /if \(idx < 0\) return;/, '运行中占位卡不可点开');
-    const bindFn = between(src, 'function bind()', 'window.GourdLoopRunsMonitor');
-    assert.match(bindFn, /on\('click', '#tmLoopRunsBody \.tm-loop-run', function \(\) \{ openFromEl\(this\); \}\);/,
+    const bindFn = between(src, 'function bind()', 'window.GourdScheduledRunsMonitor');
+    assert.match(bindFn, /on\('click', '#tmScheduledRunsBody \.tm-scheduled-run', function \(\) \{ openFromEl\(this\); \}\);/,
         'click 必须走 openFromEl');
-    assert.match(bindFn, /on\('keydown', '#tmLoopRunsBody \.tm-loop-run'[\s\S]{0,160}?openFromEl\(this\)/,
+    assert.match(bindFn, /on\('keydown', '#tmScheduledRunsBody \.tm-scheduled-run'[\s\S]{0,160}?openFromEl\(this\)/,
         'keydown 必须直接调 openFromEl');
     assert.doesNotMatch(bindFn, /trigger\('click'\)/,
         '不得用 trigger("click") 绕一圈（取参逻辑会散成两份）');
@@ -614,7 +614,7 @@ test('★ 详情正文必须走 renderMd（与独立页同口径），耗时格�
        答复写在助手气泡的 .md-content 里，样式全部继承 app.css（与真实会话同一套）。
        故这里反过来锁「本模块不得再自带一套 md 排版样式」——那正是「又造一个展现形态」。 */
     const css = read('css/task-monitor.css').replace(/\/\*[\s\S]*?\*\//g, '');
-    assert.doesNotMatch(css, /\.tm-loop-md/, '不得再自带 Markdown 排版样式（继承 app.css 的 .md-content）');
+    assert.doesNotMatch(css, /\.tm-scheduled-md/, '不得再自带 Markdown 排版样式（继承 app.css 的 .md-content）');
     assert.doesNotMatch(css, /overscroll-behavior: contain/,
         '内容区不再有独立滚动块（整块随 #messagesWrap 滚），不得残留防穿透样式');
     /* 耗时：独立页是 <10s 带一位小数 / <60s 整秒 / <60m 省零秒 / 之后进位到小时。 */
@@ -649,7 +649,7 @@ test('★ composer：右栏关着也必须按任务设置套用（不得被右�
     /* ⚠ 这里**不能**用 appliedSettingsSids 挡请求：那会让「任务设置被改过 → 同一执行会话
        重新套用」永远走不到（指纹判断在 applyTaskSettings 里）。只让否定标记短路。 */
     assert.match(ensure, /if \(checkedNoTaskSids\[sid\]\) return;/,
-        '已确认非执行会话不再重查（避免每次切会话都打 /loop/list）');
+        '已确认非执行会话不再重查（避免每次切会话都打 /scheduled/list）');
     assert.doesNotMatch(ensure, /appliedSettingsSids\[sid\]\)/,
         '不得用「已套用过」挡掉反查（任务设置被改后要能重新套用）');
     assert.match(ensure, /applyTaskSettings\(hit, sid\)/, '命中后必须套用任务设置');
@@ -666,7 +666,7 @@ test('★ composer：右栏关着也必须按任务设置套用（不得被右�
  * 【codereview 2026-12-19 · P1】`/web/chat/models` 的晚到回显不得把任务设置改回会话旧值。
  *
  * 切进执行会话时 `setActiveSession` 会同时发起 GET /web/chat/models（会话存档值）与本模块的
- * GET /loop/list（任务设置），谁后到谁生效。任务参数是 transient 不写会话存档，于是晚到的
+ * GET /scheduled/list（任务设置），谁后到谁生效。任务参数是 transient 不写会话存档，于是晚到的
  * 回显会把 composer 改回会话旧值 —— 用户看到的是「偶发，一会儿是任务那套、一会儿不是」。
  */
 test('★ composer：/web/chat/models 回显必须让位已套用的任务设置（并发竞态）', () => {
@@ -675,7 +675,7 @@ test('★ composer：/web/chat/models 回显必须让位已套用的任务设置
     const set = between(src, 'function applyTaskSettings(hit, sid)', 'function hide()');
     assert.match(set, /appliedOverrides\[sid\] = \{/, '套用时必须记下「任务给了哪些值」');
     const hist = fs.readFileSync(path.join(UI, 'js', 'app-history.js'), 'utf8');
-    assert.match(hist, /GourdLoopRunsMonitor[\s\S]{0,200}?taskOverridesFor/,
+    assert.match(hist, /GourdScheduledRunsMonitor[\s\S]{0,200}?taskOverridesFor/,
         'refreshSessionModel 必须查已套用的任务设置');
     assert.match(hist, /if \(taskOv\.modelName\) sessionModelMap\[sessionId\] = taskOv\.modelName;/,
         '模型回显必须让位任务设置');
@@ -685,7 +685,7 @@ test('★ composer：/web/chat/models 回显必须让位已套用的任务设置
         '上下文窗口回显必须让位任务设置');
     /* ⚠ 必须发生在 renderModelUI() 之前，否则界面画完又被改，白闪一次。 */
     const ovAt = hist.indexOf('taskOverridesFor');
-    const renderAt = hist.indexOf('restoreLoopRunBanner(sessionId);');
+    const renderAt = hist.indexOf('restoreScheduledRunBanner(sessionId);');
     assert.ok(ovAt > 0 && renderAt > ovAt, '让位逻辑必须在 renderModelUI() 之前');
 });
 
@@ -697,7 +697,7 @@ test('★ composer：/web/chat/models 回显必须让位已套用的任务设置
 /**
  * 【codereview 2026-12-19 · P1】本地展开老记录必须作废在途详情。
  *
- * 复现：先点一条新格式记录（/loop/run 在途）→ 紧接着点一条老格式记录（无 runId，走本地展开、
+ * 复现：先点一条新格式记录（/scheduled/run 在途）→ 紧接着点一条老格式记录（无 runId，走本地展开、
  * 不发请求）→ 在途响应回来时 `dseq` 仍匹配 → 把用户正在看的老记录顶成那条新格式记录的内容。
  * 旧实现只在有 runId 的分支里 `++detailSeq`，本地分支没有。
  */
@@ -777,8 +777,8 @@ test('★ 内容区详情的视口锚定锁必须具名持有（不得误放历�
     const src = code();
     const open = between(src, 'function openTurn()', 'function closeTurn()');
     const close = between(src, 'function closeTurn()', 'function i18nTranslate(');
-    assert.match(open, /holdScrollAnchorAs\('loop-runs', 120000\)/, '加锁必须走具名 API');
-    assert.match(close, /releaseScrollAnchorAs\('loop-runs'\)/, '解锁必须走具名 API');
+    assert.match(open, /holdScrollAnchorAs\('scheduled-runs', 120000\)/, '加锁必须走具名 API');
+    assert.match(close, /releaseScrollAnchorAs\('scheduled-runs'\)/, '解锁必须走具名 API');
     /* 反例锁：不得在收口处无条件释放全局锁。 */
     assert.doesNotMatch(close, /^\s*if \(typeof releaseScrollAnchor === 'function'\) \{ try \{ releaseScrollAnchor\(\);/m,
         '不得无条件释放全局锁（会连带放掉历史翻页仍在生效的锁）');

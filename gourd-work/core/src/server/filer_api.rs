@@ -42,7 +42,10 @@ fn effective_root(state: &AppState, q: &FilerQuery) -> std::path::PathBuf {
 }
 
 /// GET /web/chat/filer/tree
-pub async fn tree(State(state): State<Arc<AppState>>, Query(q): Query<FilerQuery>) -> Json<serde_json::Value> {
+pub async fn tree(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilerQuery>,
+) -> Json<serde_json::Value> {
     let depth = if q.depth == 0 { 1 } else { q.depth.min(6) };
     let base = effective_root(&state, &q);
     match filer::tree(&base, &q.path, depth) {
@@ -60,7 +63,10 @@ pub async fn tree(State(state): State<Arc<AppState>>, Query(q): Query<FilerQuery
 }
 
 /// GET /web/chat/filer/read
-pub async fn read(State(state): State<Arc<AppState>>, Query(q): Query<FilerQuery>) -> Json<serde_json::Value> {
+pub async fn read(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilerQuery>,
+) -> Json<serde_json::Value> {
     let base = effective_root(&state, &q);
     let result = filer::read_file(&base, &q.path, q.offset, q.limit);
     if result.get("error").is_some() {
@@ -88,20 +94,27 @@ pub struct FilerWriteBody {
 }
 
 /// POST /web/chat/filer/write
-pub async fn write(State(state): State<Arc<AppState>>, Json(body): Json<FilerWriteBody>) -> Json<serde_json::Value> {
+pub async fn write(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<FilerWriteBody>,
+) -> Json<serde_json::Value> {
     // An explicit root wins, but only when absolute — a relative or empty value
     // must not be able to relocate the write outside the intended tree.
-    let base = if !body.root.trim().is_empty() && std::path::Path::new(body.root.trim()).is_absolute() {
-        std::path::PathBuf::from(body.root.trim())
-    } else {
-        root(&state)
-    };
+    let base =
+        if !body.root.trim().is_empty() && std::path::Path::new(body.root.trim()).is_absolute() {
+            std::path::PathBuf::from(body.root.trim())
+        } else {
+            root(&state)
+        };
     let result = filer::write_file(&base, &body.path, &body.content);
     Json(serde_json::json!({"code": 200, "data": result}))
 }
 
 /// GET /web/chat/filer/search
-pub async fn search(State(state): State<Arc<AppState>>, Query(q): Query<FilerQuery>) -> Json<serde_json::Value> {
+pub async fn search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilerQuery>,
+) -> Json<serde_json::Value> {
     if q.keyword.trim().is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "Keyword is required"}));
     }
@@ -114,7 +127,10 @@ pub async fn search(State(state): State<Arc<AppState>>, Query(q): Query<FilerQue
 }
 
 /// GET /web/chat/filer/raw — return raw bytes as base64 dataUrl.
-pub async fn raw(State(state): State<Arc<AppState>>, Query(q): Query<FilerQuery>) -> Json<serde_json::Value> {
+pub async fn raw(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilerQuery>,
+) -> Json<serde_json::Value> {
     let base = effective_root(&state, &q);
     match filer::raw(&base, &q.path) {
         Some((mime, bytes)) => {
@@ -166,7 +182,9 @@ pub async fn watch(
     }
 
     match state.watcher.add_root(path).await {
-        Ok(watching) => Json(serde_json::json!({"code": 200, "data": {"watching": watching, "root": trimmed}})),
+        Ok(watching) => {
+            Json(serde_json::json!({"code": 200, "data": {"watching": watching, "root": trimmed}}))
+        }
         Err(e) => Json(serde_json::json!({"code": 500, "description": e})),
     }
 }

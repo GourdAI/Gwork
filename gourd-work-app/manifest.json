@@ -2,8 +2,8 @@
 	"name": "GWork",
 	"appid": "__UNI__55E260E",
 	"description": "",
-	"versionName": "0.0.49",
-	"versionCode": "49",
+	"versionName": "0.0.51",
+	"versionCode": "51",
 	"uni-app-x": {
 		"vapor": true,
 		"styleIsolationVersion": "2",

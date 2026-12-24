@@ -1,4 +1,4 @@
-/* ===== app-loop-runs-monitor.js =====
+/* ===== app-scheduled-runs-monitor.js =====
    右栏「定时任务执行记录」分区（2026-12-18 用户拍板）。
 
    【为什么需要它】
@@ -13,15 +13,15 @@
    一并删除 —— 口径以本模块为准，别再照旧注释去找它们。
 
    【判定：当前会话是不是某定时任务的执行会话】
-   不新增内核接口：`/web/chat/loop/list` 的每个任务已带 `runtimeSessionId`（执行会话 id，
+   不新增内核接口：`/web/chat/scheduled/list` 的每个任务已带 `runtimeSessionId`（执行会话 id，
    形如 `work-xxxxxxxx`），与当前 `activeSessionId` 逐一比对即可。命中即展示该任务的记录。
    ⚠ 任务被内核收走（目标达成 / 跑满轮次会自动 remove）时列表里查不到 → 分区隐藏，
    这是正确行为（会话本身还在，但已经没有「任务」可展示记录）。
 
    【数据】
    复用定时任务页同一对端点，语义与列表页完全一致：
-     GET /web/chat/loop/history?taskId=  → { taskId, running, sessionId, runs: [...] }
-     GET /web/chat/loop/run?taskId=&runId= → 单次详情（prompt / answer / steps）
+     GET /web/chat/scheduled/history?taskId=  → { taskId, running, sessionId, runs: [...] }
+     GET /web/chat/scheduled/run?taskId=&runId= → 单次详情（prompt / answer / steps）
    渲染口径沿用原独立页右栏那套「一条 = 一次执行」的卡片式记录（历史参照，那些函数已
    随独立页右栏一并删除）。
 
@@ -37,14 +37,14 @@
      ⑥ 详情请求与列表请求共用一个序号 → 一次列表刷新就把在途详情作废，**内容永久停在「加载中」**；
      ⑦ `hide()` 不清标题/计数 → 切到普通会话后标题仍留着上一个任务名；
      ⑧ 右栏用标题栏按钮（toggleTaskMonitor）打开时**不刷新** —— 关闭期间新跑完的执行看不到；
-     ⑨ 右栏关闭时每次切会话仍打一次 `/loop/list`（无谓请求，且与 app-task-monitor 的门禁口径不一致）；
+     ⑨ 右栏关闭时每次切会话仍打一次 `/scheduled/list`（无谓请求，且与 app-task-monitor 的门禁口径不一致）；
      ⑩ 时间格式与独立页不一致（独立页是参照稿形态「周二 12月15日 19:30」）。 */
 (function () {
     'use strict';
 
-    var LIST_URL = '/web/chat/loop/list';
-    var HISTORY_URL = '/web/chat/loop/history';
-    var RUN_URL = '/web/chat/loop/run';
+    var LIST_URL = '/web/chat/scheduled/list';
+    var HISTORY_URL = '/web/chat/scheduled/history';
+    var RUN_URL = '/web/chat/scheduled/run';
 
     var $sec = null, $body = null, $title = null, $count = null;
     /* 【2026-12-19 用户拍板】点某一次执行 → 该次记录在**内容区**按【对话形态】展示
@@ -101,7 +101,7 @@
         return '';
     }
     /** 右栏是否开着：与 app-task-monitor.js 的 isOpen() 同一判据（body 上的类）。
-     *  ⚠ 关闭时**不得**发任何请求 —— 旧实现每次切会话都打一次 /loop/list（实测：右栏关闭
+     *  ⚠ 关闭时**不得**发任何请求 —— 旧实现每次切会话都打一次 /scheduled/list（实测：右栏关闭
      *  状态下连切 3 个会话发出 3 个请求），既是无谓开销，也与 app-task-monitor 的
      *  `refreshTaskMonitor`（`if (!isOpen()) return`）口径不一致。 */
     function isDrawerOpen() {
@@ -131,7 +131,7 @@
     /* 伪会话 id：绝不能与真实会话 id（work-…）相同，也绝不能等于 activeSessionId ——
        渲染管线里一票「只对活动会话生效」的副作用（自动滚到底、重建刻度带、rerun/continue
        触发）全靠 sessionId !== activeSessionId 这个判据被挡掉。 */
-    var TURN_SID = 'loop-run-turn';
+    var TURN_SID = 'scheduled-run-turn';
     var prevScrollTop = 0;     // 关闭后还原真实会话的阅读位置
     var openedSid = '';        // 打开那一刻的活动会话（关闭时只在会话没变的情况下还原滚动位置）
 
@@ -159,7 +159,7 @@
 
     /** 建（或重建）内容区宿主：与真实会话容器**同构**（.messages-inner，同一个父节点
      *  #messagesWrap → 同一套 CSS、同一套滚动）。
-     *  ⚠ 让位一律只靠 CSS 挂类（#messagesWrap.loop-run-turn-open > :not(#loopRunView)），
+     *  ⚠ 让位一律只靠 CSS 挂类（#messagesWrap.scheduled-run-turn-open > :not(#scheduledRunView)），
      *    **绝不**去动真实会话容器 / 加载更多按钮 / 刻度带的 display —— 靠 JS hide 再 show
      *    还原有两条回不去的路：① 会话切走时 setActiveSession 已把它 hide 过，closeTurn
      *    若仍 show 会同时显示两个会话；② 期间别的模块（updateLoadMoreBtn 等）按自己的
@@ -176,11 +176,11 @@
                ⚠【codereview 2026-12-19 · P1】用**具名**持有：那把锁是全局单例且无主，
                历史向上翻页也在用它；若这里收口时无条件 release，会把翻页仍在生效的锁
                提前放掉（用户正在读旧历史却被流式拽回底部）。具名 API 保证只放自己加的锁。 */
-            if (typeof holdScrollAnchorAs === 'function') { try { holdScrollAnchorAs('loop-runs', 120000); } catch (e) { /* 增强 */ } }
+            if (typeof holdScrollAnchorAs === 'function') { try { holdScrollAnchorAs('scheduled-runs', 120000); } catch (e) { /* 增强 */ } }
             else if (typeof holdScrollAnchor === 'function') { try { holdScrollAnchor(120000); } catch (e2) { /* 增强 */ } }
             viewOpen = true;
         }
-        if (wrap.classList) wrap.classList.add('loop-run-turn-open');
+        if (wrap.classList) wrap.classList.add('scheduled-run-turn-open');
         /* 每次渲染都换一个新的空宿主：上一轮的工具卡可能还挂着 300ms 后的状态点定时器，
            复用容器会让「加载中」态与新内容混在一起。 */
         if (turnSess) {
@@ -196,7 +196,7 @@
            靠 setActiveSession 的 $(container).show() 显形）——这里必须自己显形。 */
         if (host.style) host.style.display = '';
         if (!host.parentNode) wrap.appendChild(host);
-        host.id = 'loopRunView';
+        host.id = 'scheduledRunView';
         host.setAttribute('tabindex', '-1');
         return turnSess;
     }
@@ -213,7 +213,7 @@
         viewOpen = false;
         var wrap = document.getElementById('messagesWrap');
         if (wrap) {
-            if (wrap.classList) wrap.classList.remove('loop-run-turn-open');
+            if (wrap.classList) wrap.classList.remove('scheduled-run-turn-open');
             /* ⚠【codereview 2026-12-19 · P1】滚动位置只在「还是打开时的那个会话」时还原。
                打开期间用户可能已经切到别的会话（切走会走 hide() → closeTurn()，但也可能
                经由 backToList 等路径先收口），此时 wrap 里已是另一个会话的 DOM，把
@@ -226,7 +226,7 @@
         }
         openedSid = '';
         /* 具名释放：只放本模块自己加的锁（见 openTurn 的注释）。 */
-        if (typeof releaseScrollAnchorAs === 'function') { try { releaseScrollAnchorAs('loop-runs'); } catch (e3) { /* 同上 */ } }
+        if (typeof releaseScrollAnchorAs === 'function') { try { releaseScrollAnchorAs('scheduled-runs'); } catch (e3) { /* 同上 */ } }
         else if (typeof releaseScrollAnchor === 'function') { try { releaseScrollAnchor(); } catch (e4) { /* 同上 */ } }
     }
 
@@ -234,13 +234,13 @@
         return (window.GourdI18n && typeof window.GourdI18n.t === 'function') ? window.GourdI18n.t(key) : key;
     }
 
-    /** 右栏「只展示运行记录」开关：命中执行会话时挂 loop-only（CSS 隐藏环境/产出/来源/
+    /** 右栏「只展示运行记录」开关：命中执行会话时挂 scheduled-only（CSS 隐藏环境/产出/来源/
      *  技能调用/后台任务/记忆行），非执行会话摘掉。 */
-    function setLoopOnly(on) {
+    function setScheduledOnly(on) {
         var drawer = document.getElementById('taskMonitorDrawer');
         if (!drawer || !drawer.classList) return;
-        if (on) drawer.classList.add('loop-only');
-        else drawer.classList.remove('loop-only');
+        if (on) drawer.classList.add('scheduled-only');
+        else drawer.classList.remove('scheduled-only');
     }
 
     /* ---------- 任务设置 → composer（2026-12-19 用户拍板） ----------
@@ -253,7 +253,7 @@
        执行会话 A → 执行会话 B → 切回 A 时单槽里已经是 B，`appliedSettingsSid === sid` 不成立
        → 把用户在 A 里手改的模型/权限/连接器又按任务设置覆盖回去，直接违背「用户想自己改就
        自己改」。改为按 sessionId 记的映射（含「已反查过但不是执行会话」的否定结论，见
-       checkedNoTaskSids —— 避免每次切会话都重复打 /loop/list）。 */
+       checkedNoTaskSids —— 避免每次切会话都重复打 /scheduled/list）。 */
 
     var appliedSettingsSids = {};
     var checkedNoTaskSids = {};
@@ -334,7 +334,7 @@
         applyingSid = sid;
         /* ⚠【codereview 2026-12-19 · P1】必须记下「任务给了哪些值」，供 app-history 的
            refreshSessionModel 在回显时优先采用：切进执行会话时 `setActiveSession` 会**同时**
-           发起 GET /web/chat/models（会话存档值）与本模块的 GET /loop/list。若前者的响应晚于
+           发起 GET /web/chat/models（会话存档值）与本模块的 GET /scheduled/list。若前者的响应晚于
            本次套用，它会把 composer 又改回会话旧值 —— 用户报障「底部显示的不是定时任务选中的
            那套」会以「偶发」的形态复现。故由 app-history 在回显时按本表覆盖。
            ⚠【codereview 2026-12-19 · P1】必须带**过期时间**：这份覆盖只用来挡「同一次进入会话
@@ -352,7 +352,7 @@
             if (hit.modelName && typeof selectModel === 'function') selectModel(hit.modelName);
             if (typeof selectThinking === 'function') selectThinking(normTaskThinking(hit.thinkingDepth));
             if (hit.contextLength && typeof selectContext === 'function') selectContext(hit.contextLength);
-        } catch (e) { console.error('[loop-runs] apply model settings failed:', e); }
+        } catch (e) { console.error('[scheduled-runs] apply model settings failed:', e); }
         /* 权限（任务未显式设置 = 跟随会话已存档位，不覆盖）。
            `{ force: true, silent: true }`：force 让本轮套用一定压过「会话存档回显」
            （applyServerMode 见本端已有认知就不再改），silent 避免进会话时莫名弹 toast。 */
@@ -361,26 +361,26 @@
             if (am && typeof am.setMode === 'function' && hit.accessMode) {
                 am.setMode(String(hit.accessMode), { force: true, silent: true });
             }
-        } catch (e2) { console.error('[loop-runs] apply access mode failed:', e2); }
+        } catch (e2) { console.error('[scheduled-runs] apply access mode failed:', e2); }
         /* 电脑控制：任务未开 = 必须关（默认安全）。opts 口径同上。 */
         try {
             var cu = window.GourdComputerUse;
             if (cu && typeof cu.setEnabled === 'function') {
                 cu.setEnabled(hit.computerUse === true, { force: true, silent: true });
             }
-        } catch (e3) { console.error('[loop-runs] apply computer use failed:', e3); }
+        } catch (e3) { console.error('[scheduled-runs] apply computer use failed:', e3); }
         /* 连接器：数组 = 只放行这些；**null / 缺省也按「一个都不放行」**（2026-12-23 用户报障
            「创建定时任务时一个都没选，执行时却把所有已启用连接器全选中」）。
            旧实现对 null 走异步拉清单 → 把**全部已启用连接器**写进执行会话，既让界面显示成
-           「全选」，也与内核实际门控脱节。现在与前端表单 / 内核 loop_runner 同口径 fail-closed：
+           「全选」，也与内核实际门控脱节。现在与前端表单 / 内核 scheduled_runner 同口径 fail-closed：
            没选就是没选。同步套用，没有异步回调可作废（原来那段 in-flight 守卫随之不需要）。 */
         try {
             var cp = window.GourdConnPicker;
             if (cp && typeof cp.applyTaskSelection === 'function') {
                 cp.applyTaskSelection(sid, Array.isArray(hit.mcpServers) ? hit.mcpServers : []);
             }
-        } catch (e4) { console.error('[loop-runs] apply connectors failed:', e4); }
-        try { applyTaskSkills(hit.prompt); } catch (e5) { console.error('[loop-runs] apply skills failed:', e5); }
+        } catch (e4) { console.error('[scheduled-runs] apply connectors failed:', e4); }
+        try { applyTaskSkills(hit.prompt); } catch (e5) { console.error('[scheduled-runs] apply skills failed:', e5); }
     }
 
     function hide() {
@@ -394,10 +394,10 @@
         reqSeq++;
         detailSeq++;
         /* ⚠ 轮询也要停：hide 是所有「会话不再匹配 / 右栏关闭 / 视图切走」的收口点，
-           漏这里就等于隐藏后仍每 4s 打一次 /loop/history。 */
+           漏这里就等于隐藏后仍每 4s 打一次 /scheduled/history。 */
         stopPoll();
         closeTurn();
-        setLoopOnly(false);
+        setScheduledOnly(false);
         if ($sec) $sec.prop('hidden', true);
         if ($body) $body.html('');
         /* ⚠ 标题与计数也要清：旧实现只清 body，于是切到普通会话后分区虽隐藏，
@@ -478,19 +478,19 @@
            同时它充当 div[role=button] 的可访问名补充：色点的 title 不算 reliable 的可访问名，
            读屏只读得到 DOM 文本（时间 + 徽标 + 摘要），这里把状态也带上。 */
         var aria = [statusLabel(status), iter, when, summary].filter(Boolean).join(' · ');
-        var h = '<div class="tm-loop-run" data-run="' + esc(runId) + '" data-idx="' + idx + '"'
+        var h = '<div class="tm-scheduled-run" data-run="' + esc(runId) + '" data-idx="' + idx + '"'
             + ' role="button" tabindex="0" title="' + esc(summary) + '" aria-label="' + esc(aria) + '">';
-        h += '<div class="tm-loop-run-head">';
-        h += '<span class="tm-loop-run-time">' + esc(when) + '</span>';
+        h += '<div class="tm-scheduled-run-head">';
+        h += '<span class="tm-scheduled-run-time">' + esc(when) + '</span>';
         /* 状态色点 + 文字徽标并存：右栏窄，色点给「一眼扫」，
            徽标给「不确定时确认」，两者同源同一个 status。 */
-        h += '<span class="tm-loop-run-dot ' + esc(status) + '" title="' + esc(statusLabel(status)) + '"></span>';
-        if (iter) h += '<span class="tm-loop-run-iter">' + esc(iter) + '</span>';
-        h += '<span class="tm-loop-run-badge ' + esc(status) + '">' + esc(statusLabel(status)) + '</span>';
+        h += '<span class="tm-scheduled-run-dot ' + esc(status) + '" title="' + esc(statusLabel(status)) + '"></span>';
+        if (iter) h += '<span class="tm-scheduled-run-iter">' + esc(iter) + '</span>';
+        h += '<span class="tm-scheduled-run-badge ' + esc(status) + '">' + esc(statusLabel(status)) + '</span>';
         h += '</div>';
-        h += '<div class="tm-loop-run-summary">' + esc(summary) + '</div>';
+        h += '<div class="tm-scheduled-run-summary">' + esc(summary) + '</div>';
         if (x && x.durationMs) {
-            h += '<div class="tm-loop-run-dur">' + esc(t('automation.runs.duration', [formatDuration(x.durationMs)])) + '</div>';
+            h += '<div class="tm-scheduled-run-dur">' + esc(t('automation.runs.duration', [formatDuration(x.durationMs)])) + '</div>';
         }
         h += '</div>';
         return h;
@@ -509,7 +509,7 @@
 
     function renderList() {
         /* ⚠ 这里**不**清 detailRunId —— 由调用方各自负责（loadRuns 的 `if (!detailRunId)`
-           守卫、#tmLoopBack 的显式清空）。若在此无条件清空，将来新增一个「强制回列表」的
+           守卫、#tmScheduledBack 的显式清空）。若在此无条件清空，将来新增一个「强制回列表」的
            调用点会顺手把详情标志抹掉却不推进 detailSeq，在途详情响应回来就会被放行并
            顶掉刚画好的列表。 */
         if (!$body) return;
@@ -517,28 +517,28 @@
         var runs = data.runs || [];
         var html = '';
         if (data.running) {
-            html += '<div class="tm-loop-run is-running" data-run="" data-idx="-1">'
-                + '<div class="tm-loop-run-head"><span class="tm-loop-run-time">'
+            html += '<div class="tm-scheduled-run is-running" data-run="" data-idx="-1">'
+                + '<div class="tm-scheduled-run-head"><span class="tm-scheduled-run-time">'
                 + esc(tt('automation.runs.just_now', '刚刚'))
-                + '</span><span class="tm-loop-run-dot running"></span><span class="tm-loop-run-badge running">'
+                + '</span><span class="tm-scheduled-run-dot running"></span><span class="tm-scheduled-run-badge running">'
                 + esc(statusLabel('running')) + '</span></div>'
-                + '<div class="tm-loop-run-summary">'
+                + '<div class="tm-scheduled-run-summary">'
                 + esc(tt('automation.runs.running_hint', '任务正在执行，完成后会自动刷新。'))
                 + '</div></div>';
         }
         if (!runs.length && !data.running) {
-            html += '<div class="tm-loop-empty">' + esc(tt('automation.runs.empty', '暂无运行记录')) + '</div>';
+            html += '<div class="tm-scheduled-empty">' + esc(tt('automation.runs.empty', '暂无运行记录')) + '</div>';
         }
         for (var i = 0; i < runs.length; i++) html += runItemHtml(runs[i], i);
         $body.html(html);
         /* 内容区正在展示的那一次在右栏列表里常亮（is-active），用户随时看得出「看的是哪条」。 */
         if (detailRunId && detailRunId !== '#local') {
-            $body.find('.tm-loop-run').each(function () {
+            $body.find('.tm-scheduled-run').each(function () {
                 if ($(this).attr('data-run') === detailRunId) $(this).addClass('is-active');
             });
         }
         if ($count) $count.text(runs.length ? String(runs.length) : '');
-        if ($body[0]) focusIfLost($body[0].querySelector('.tm-loop-run'));
+        if ($body[0]) focusIfLost($body[0].querySelector('.tm-scheduled-run'));
     }
 
     /** 把一次执行按【对话形态】渲染进内容区宿主 —— 不新造任何展现形态：
@@ -565,13 +565,13 @@
         if (x.modelName) meta.push(String(x.modelName));
         if (x.goalAchieved) meta.push(tt('automation.runs.goal_achieved', '目标已达成'));
         try { appendSystemNotice(sess, meta.join(' · ')); }
-        catch (e0) { console.error('[loop-runs] meta notice failed:', e0); }
+        catch (e0) { console.error('[scheduled-runs] meta notice failed:', e0); }
         var notice = host.querySelector ? host.querySelector('.msg-row.system-notice .system-notice-bubble') : null;
         if (notice) {
             var btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'tm-loop-back';
-            btn.id = 'tmLoopBack';
+            btn.className = 'tm-scheduled-back';
+            btn.id = 'tmScheduledBack';
             btn.textContent = tt('settings.common.back', '返回');
             notice.appendChild(document.createTextNode(' '));
             notice.appendChild(btn);
@@ -581,12 +581,12 @@
         var createdAt = toMs(x.time || x.finishedAt || x.startedAt || '');
         if (x.prompt) {
             try { appendUserMessage(sess, String(x.prompt), null, null, createdAt || undefined); }
-            catch (e1) { console.error('[loop-runs] prompt bubble failed:', e1); }
+            catch (e1) { console.error('[scheduled-runs] prompt bubble failed:', e1); }
         }
 
         /* ⚠【浏览器实测 2026-12-18 · P0】正文必须 `answer || result` 双读：
            新格式的正文在 runs/<runId>.json 的 `answer`，**老格式索引条目的正文在 `result`**
-           （内核 loop_task.rs 至今仍保留 `result` 键「读老记录时不至于缺字段」）。
+           （内核 scheduled_task.rs 至今仍保留 `result` 键「读老记录时不至于缺字段」）。
            旧实现只读 `answer`，于是老记录点开显示「本次执行未产出结果」而列表里明明有摘要。 */
         var answer = x.answer || x.result || '';
         /* ⚠ 工具步骤只在新格式记录上有（runs/<runId>.json）；老格式索引条目根本没落过它。
@@ -599,7 +599,7 @@
                 for (var i = 0; i < steps.length; i++) {
                     var s = steps[i] || {};
                     var toolName = String(s.tool || s.name || 'tool');
-                    var actionId = 'loop-step-' + i;
+                    var actionId = 'scheduled-step-' + i;
                     appendActionStartChunk(sess, toolName, null, null, actionId);
                     /* steps[].summary 是内核 build_tool_trace 落的**结果摘要**（工具输出正文），
                        失败态由 ok 派生 —— 两者都必须落到卡上，否则只剩一串裸工具名。 */
@@ -623,16 +623,16 @@
                 /* 失败原因 → 错误块（KEEP_VISIBLE 白名单，折叠也藏不住） */
                 if (x.error) {
                     try { appendErrorChunk(sess, String(x.error)); }
-                    catch (e2) { console.error('[loop-runs] error block failed:', e2); }
+                    catch (e2) { console.error('[scheduled-runs] error block failed:', e2); }
                 }
                 if (typeof setAssistantTime === 'function') setAssistantTime(sess, createdAt || Date.now());
                 if (typeof finishPendingTool === 'function') finishPendingTool(sess);
                 /* 指针推进留下的空 .md-content 壳必须扫掉（与回放 endTurn 同口径） */
                 if (typeof purgeEmptyMdBlocks === 'function') purgeEmptyMdBlocks(host);
-            } catch (e3) { console.error('[loop-runs] render turn failed:', e3); }
+            } catch (e3) { console.error('[scheduled-runs] render turn failed:', e3); }
         } else {
             try { appendSystemNotice(sess, tt('automation.runs.no_result', '本次执行未产出结果')); }
-            catch (e4) { console.error('[loop-runs] empty notice failed:', e4); }
+            catch (e4) { console.error('[scheduled-runs] empty notice failed:', e4); }
         }
 
         /* 收尾与回放同口径（历史 = 运行态）：补建 closed 态批次盖子 + 整轮 Compact 折叠。 */
@@ -643,7 +643,7 @@
             if (tc && typeof tc.applyTurnCompact === 'function') {
                 tc.applyTurnCompact(host, { lastTurnClosed: true, ended: true, translate: i18nTranslate });
             }
-        } catch (e5) { console.error('[loop-runs] fold turn failed:', e5); }
+        } catch (e5) { console.error('[scheduled-runs] fold turn failed:', e5); }
         try {
             if (typeof highlightCodeBlocks === 'function') highlightCodeBlocks(host);
             if (typeof processMermaidBlocks === 'function') processMermaidBlocks(host);
@@ -652,7 +652,7 @@
         /* 这一轮是从头读起的：视口落在顶部（宿主期间挂着视口锚定锁，不会被流式拽走）。 */
         var wrap = document.getElementById('messagesWrap');
         if (wrap) { try { wrap.scrollTop = 0; } catch (e7) { /* 同上 */ } }
-        focusIfLost(document.getElementById('tmLoopBack'));
+        focusIfLost(document.getElementById('tmScheduledBack'));
     }
 
     /* ---------- 数据 ---------- */
@@ -698,7 +698,7 @@
                 // 任务已被内核收走 / 索引读失败：整块隐藏（不留一个永远转不出来的错误页）
                 if (r && r.code === 404) { hide(); return; }
                 if (!runsCache) {
-                    $body.html('<div class="tm-loop-empty">'
+                    $body.html('<div class="tm-scheduled-empty">'
                         + esc(tt('automation.runs.load_failed', '运行记录加载失败')) + '</div>');
                 }
                 stopPoll();
@@ -713,7 +713,7 @@
             if (seq !== reqSeq || taskId !== currentTaskId) return;
             if (!$body) return;
             if (!runsCache) {
-                $body.html('<div class="tm-loop-empty">'
+                $body.html('<div class="tm-scheduled-empty">'
                     + esc(tt('automation.runs.load_failed', '运行记录加载失败')) + '</div>');
             }
             stopPoll();
@@ -723,7 +723,7 @@
     function openDetail(runId, idx) {
         if (!currentTaskId) return;
         // 老格式索引条目没有 runId：整段答复就在索引的 result 里，本地展开。
-        // 空 runId 交给 /loop/run 只会回「最新一条」—— 点 A 显示 B。
+        // 空 runId 交给 /scheduled/run 只会回「最新一条」—— 点 A 显示 B。
         var rows = (runsCache && runsCache.runs) || [];
         if (!runId) {
             if (idx >= 0 && rows[idx]) {
@@ -753,10 +753,10 @@
             try {
                 loadSess._replaying = true;
                 appendSystemNotice(loadSess, tt('settings.loop.loading', '加载中…'));
-            } catch (eLoad) { console.error('[loop-runs] loading notice failed:', eLoad); }
+            } catch (eLoad) { console.error('[scheduled-runs] loading notice failed:', eLoad); }
         }
         /* 右栏列表保持不变，只把「正在看的那条」标亮 */
-        if ($body) $body.find('.tm-loop-run').removeClass('is-active')
+        if ($body) $body.find('.tm-scheduled-run').removeClass('is-active')
             .filter('[data-run="' + (window.CSS && CSS.escape ? CSS.escape(runId) : runId) + '"]').addClass('is-active');
         $.ajax({
             url: apiUrl(RUN_URL),
@@ -812,14 +812,14 @@
                 if (list[i] && list[i].runtimeSessionId === sid) { hit = list[i]; break; }
             }
             if (!hit) { checkedNoTaskSids[sid] = true; return; }
-            try { applyTaskSettings(hit, sid); } catch (e) { console.error('[loop-runs] apply task settings failed:', e); }
+            try { applyTaskSettings(hit, sid); } catch (e) { console.error('[scheduled-runs] apply task settings failed:', e); }
         });
     }
 
     /** 反查当前会话属于哪个定时任务；命中才展示分区 */
     function syncWithSession() {
         /* 底部 composer 的任务设置与右栏开合无关（见 ensureTaskSettings 注释）。 */
-        try { ensureTaskSettings(); } catch (e0) { console.error('[loop-runs] ensure settings failed:', e0); }
+        try { ensureTaskSettings(); } catch (e0) { console.error('[scheduled-runs] ensure settings failed:', e0); }
         /* 右栏关着：什么都不做（打开时会再 sync 一次，见 bind 的三个钩子）。
            ⚠ 但**必须**在这里就把分区收起来（不能只 return）——
            app-task-monitor.js 的「自动打开」路径（回欢迎页→再进对话，MutationObserver 调
@@ -833,9 +833,9 @@
         var sid = currentSession();
         if (!sid) { hide(); return; }
         /* ⚠ 这里**不**做「同会话已展示就跳过」的省请求优化：任务被内核收走（目标达成 /
-           跑满轮次会自动 remove）时 /loop/list 里就查不到它了，必须靠重新反查才能把分区
+           跑满轮次会自动 remove）时 /scheduled/list 里就查不到它了，必须靠重新反查才能把分区
            收起来。同会话重复激活（发送消息、selectSession、初始化都会触发 setActiveSession）
-           确实会多打一次 /loop/list，但漏掉这条就等于让「任务已不存在」的会话一直挂着
+           确实会多打一次 /scheduled/list，但漏掉这条就等于让「任务已不存在」的会话一直挂着
            别人的执行记录 —— 正确性优先。
            右栏开合瞬间的重复请求由下面的 MutationObserver 只在**状态真变化**时才触发来控制。 */
         /* 会话与当前展示内容不是同一个 → 先收起来再查。
@@ -863,7 +863,7 @@
                于是「新建对话 → 回欢迎页」这条路径既不触发包装器、也不会推进 taskLookupSeq。
                而 `currentSession()` 在 activeSessionId 为空时会**退回 `window.SESSION_ID`**，
                它仍是离开前的旧值 → `sid !== currentSession()` 这一关**照样放行**。
-               结果：反查响应晚到（/loop/list 是全量任务表，任务多时可达数百 ms）时，
+               结果：反查响应晚到（/scheduled/list 是全量任务表，任务多时可达数百 ms）时，
                A 任务的执行记录会在欢迎页的右栏里被重新画出来。
                故响应回来时必须自己再判一次「视图还在对话页」。 */
             if (!isDrawerOpen() || !isChatView()) { hide(); return; }
@@ -879,9 +879,9 @@
             currentTaskName = hit.name || '';
             shownSid = sid;
             /* 【2026-12-19】执行会话的右栏只展示运行记录（环境/产出/来源/技能/后台任务/记忆行
-               由 CSS 在 drawer.loop-only 下整块隐藏），且任务设置套到 composer（每会话一次）。 */
-            setLoopOnly(true);
-            try { applyTaskSettings(hit, sid); } catch (e) { console.error('[loop-runs] apply task settings failed:', e); }
+               由 CSS 在 drawer.scheduled-only 下整块隐藏），且任务设置套到 composer（每会话一次）。 */
+            setScheduledOnly(true);
+            try { applyTaskSettings(hit, sid); } catch (e) { console.error('[scheduled-runs] apply task settings failed:', e); }
             if ($title) {
                 $title.text(currentTaskName
                     ? (tt('automation.runs.title', '运行记录') + ' · ' + currentTaskName)
@@ -904,8 +904,8 @@
        · 两处口径不会再漂移（旧写法若只改一边，鼠标点得开、键盘点不开）；
        · 不再依赖 jQuery 的 trigger 语义。
        📌 修正一次误判：code review 曾断言「trigger('click') 会先触发原生 click 再跑模拟
-       队列 → 一次按键发两个 /loop/run」。**无头浏览器实测证伪**（键盘 Enter 前后
-       /loop/run 计数 delta 恒为 1，把 keydown 改回 trigger('click') 复测仍是 1）——
+       队列 → 一次按键发两个 /scheduled/run」。**无头浏览器实测证伪**（键盘 Enter 前后
+       /scheduled/run 计数 delta 恒为 1，把 keydown 改回 trigger('click') 复测仍是 1）——
        jQuery 在 `jQuery.event.trigger` 里用 `jQuery.event.triggered` 标记把那次原生 click
        在委托 handler 入口处 return 掉了。故这不是缺陷，只是可读性/防漂移的整理。 */
     function openFromEl(el) {
@@ -914,7 +914,7 @@
         if (idx < 0) return;   // 运行中占位卡不可点开
         openDetail($el.attr('data-run') || '', idx);
     }
-    /** 回列表：#tmLoopBack 点击与 Esc 共用同一套收口。 */
+    /** 回列表：#tmScheduledBack 点击与 Esc 共用同一套收口。 */
     function backToList() {
         /* 已被 hide() 过（会话切走 / 右栏关过）：别在空 body 上画列表，也别把
            currentTaskId 为空的 loadRuns 打出去（它会直接 return，body 就永久空白）。 */
@@ -923,7 +923,7 @@
         detailSeq++;   // 作废在途详情（否则它回来会把刚回到的列表顶成详情）
         /* 【2026-12-19】详情在内容区 → 「返回」= 收起内容区覆盖层，右栏列表原样保留 */
         closeTurn();
-        if ($body) $body.find('.tm-loop-run').removeClass('is-active');
+        if ($body) $body.find('.tm-scheduled-run').removeClass('is-active');
         if (runsCache) {
             renderList();
             /* 详情态下轮询已自然停掉（schedulePoll 的回调遇到 detailRunId 直接 bail），
@@ -935,17 +935,17 @@
     }
 
     function bind() {
-        $sec = $('#tmSecLoopRuns');
-        $body = $('#tmLoopRunsBody');
-        $title = $('#tmLoopRunsTitle');
-        $count = $('#tmLoopRunsCount');
+        $sec = $('#tmSecScheduledRuns');
+        $body = $('#tmScheduledRunsBody');
+        $title = $('#tmScheduledRunsTitle');
+        $count = $('#tmScheduledRunsCount');
         if (!$sec.length || !$body.length) return false;
 
-        $(document).on('click', '#tmLoopRunsBody .tm-loop-run', function () { openFromEl(this); });
-        $(document).on('keydown', '#tmLoopRunsBody .tm-loop-run', function (e) {
+        $(document).on('click', '#tmScheduledRunsBody .tm-scheduled-run', function () { openFromEl(this); });
+        $(document).on('keydown', '#tmScheduledRunsBody .tm-scheduled-run', function (e) {
             if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openFromEl(this); }
         });
-        $(document).on('click', '#tmLoopBack', function (e) {
+        $(document).on('click', '#tmScheduledBack', function (e) {
             e.stopPropagation();
             backToList();
         });
@@ -963,14 +963,14 @@
             if (!isDrawerOpen() || !detailRunId) return;
             var t = e.target;
             /* 【2026-12-19】详情已挪到内容区：焦点在内容区宿主或右栏分区内都算「正在读详情」。 */
-            if (!(t && t.closest && (t.closest('#loopRunView') || t.closest('#tmSecLoopRuns')))) return;
+            if (!(t && t.closest && (t.closest('#scheduledRunView') || t.closest('#tmSecScheduledRuns')))) return;
             e.stopPropagation();
             e.preventDefault();
             backToList();
         }, true);
 
         /* 折叠态：**不自己绑**。
-           `#tmSecLoopRuns` 的 `.tm-sec-head[data-tm-sec="loopruns"]` 就在 `#taskMonitorDrawer`
+           `#tmSecScheduledRuns` 的 `.tm-sec-head[data-tm-sec="loopruns"]` 就在 `#taskMonitorDrawer`
            里，app-task-monitor.js 的 initSections 已经扫全 drawer 的 `.tm-sec-head` 统一
            toggle + 写 localStorage['tm-sec-collapsed']。这里再绑一份会让同一次点击 toggle
            两次互相抵消（点了没反应），且两套 localStorage 口径不一致（刷新后突然折起来）。
@@ -981,7 +981,7 @@
         if (typeof orig === 'function') {
             window.setActiveSession = function (sid) {
                 var ret = orig.apply(this, arguments);
-                try { syncWithSession(); } catch (e) { console.error('[loop-runs] session sync failed:', e); }
+                try { syncWithSession(); } catch (e) { console.error('[scheduled-runs] session sync failed:', e); }
                 return ret;
             };
         }
@@ -995,7 +995,7 @@
         if (typeof origOpen === 'function') {
             window.openTaskMonitor = function () {
                 var ret = origOpen.apply(this, arguments);
-                try { syncWithSession(); } catch (e) { console.error('[loop-runs] open sync failed:', e); }
+                try { syncWithSession(); } catch (e) { console.error('[scheduled-runs] open sync failed:', e); }
                 return ret;
             };
         }
@@ -1003,7 +1003,7 @@
         if (typeof origToggle === 'function') {
             window.toggleTaskMonitor = function () {
                 var ret = origToggle.apply(this, arguments);
-                try { syncWithSession(); } catch (e) { console.error('[loop-runs] toggle sync failed:', e); }
+                try { syncWithSession(); } catch (e) { console.error('[scheduled-runs] toggle sync failed:', e); }
                 return ret;
             };
         }
@@ -1018,21 +1018,21 @@
            body 上还有一票与本分区无关的类（terminal-open / chat-review-* / viewer-open /
            is-busy），其中 `chat-review-resizing` 在**拖拽分隔条期间每个 mousemove 帧**都会
            增删。旧实现只看 `isDrawerOpen()`，于是右栏开着拖 git diff 分隔条时，每个帧都打一次
-           /loop/list 并推进 taskLookupSeq（把在途反查丢掉 → 右栏内容闪烁）。 */
+           /scheduled/list 并推进 taskLookupSeq（把在途反查丢掉 → 右栏内容闪烁）。 */
         if (document.body && window.MutationObserver) {
             var wasOpen = isDrawerOpen();
             new MutationObserver(function () {
                 var nowOpen = isDrawerOpen();
                 if (nowOpen === wasOpen) return;   // 其它 class 变动：与本分区无关，忽略
                 wasOpen = nowOpen;
-                try { syncWithSession(); } catch (e) { console.error('[loop-runs] drawer toggle sync failed:', e); }
+                try { syncWithSession(); } catch (e) { console.error('[scheduled-runs] drawer toggle sync failed:', e); }
             }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
         }
         syncWithSession();
         return true;
     }
 
-    window.GourdLoopRunsMonitor = {
+    window.GourdScheduledRunsMonitor = {
         sync: syncWithSession,
         /* 供测试/取证：当前分区绑定的任务 id（'' = 非执行会话） */
         currentTaskId: function () { return currentTaskId; },

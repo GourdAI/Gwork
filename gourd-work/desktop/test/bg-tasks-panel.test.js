@@ -540,6 +540,30 @@ test('★ E4 整会话累计 + 清空已结束：跨轮不清空；running 置�
 
 /* 【2026-12-08 用户拍板】右栏归属活动会话：切会话只画该会话的任务表；
    切回来时旧行不得残留在宿主里。 */
+test('★ E5b DOM 淘汰只保留 running 任务状态：终态释放、行可重建且 kill 仍带 sessionId', () => {
+    const t = buildBgSandbox('killed');
+    const api = t.sandbox.GourdBgTasks;
+    api.onFrame(t.sess, { type: 'bg_running', args: { bgKey: 'keep-running', command: 'long task' } });
+    api.onFrame(t.sess, { type: 'bg_running', args: { bgKey: 'drop-done', command: 'finished' } });
+    api.onFrame(t.sess, { type: 'bg_done', args: { bgKey: 'drop-done', exitCode: 0 } });
+    const st = api._sessions.s1;
+    assert.equal(st.sessionId, 's1');
+    assert.ok(!Object.prototype.hasOwnProperty.call(st, 'sess'), '任务 store 不持有 SessionState');
+    const beforeRow = st.tasks[0].el;
+    t.sandbox.activeSessionId = 'another-session'; // eviction only applies to inactive sessions
+    api.evictSessionDom('s1');
+    assert.equal(st.tasks.length, 1, '终态任务数据释放');
+    assert.equal(st.tasks[0].status, 'running', 'running 状态保留');
+    assert.equal(st.tasks[0].el, null, 'detached 行引用清空');
+    assert.equal(beforeRow.parentNode, null, '旧行从宿主移除');
+    t.sandbox.activeSessionId = 's1'; // 模拟切回会话
+    api.refresh();
+    assert.ok(st.tasks[0].el && st.tasks[0].el !== beforeRow, '切回时重建行');
+    st.tasks[0].el.querySelector('.bg-task-kill').click();
+    assert.equal(t.posts[0].payload.sessionId, 's1', '淘汰后 kill 仍有准确 sessionId');
+    assert.equal(t.posts[0].payload.taskKey, 'keep-running');
+});
+
 test('★ E5 分区归属活动会话：切会话只画该会话任务表，宿主不残留上一个会话的行', () => {
     const t = buildBgSandbox('killed');
     const api = t.sandbox.GourdBgTasks;

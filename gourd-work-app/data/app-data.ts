@@ -311,6 +311,8 @@ export type ChatMessage = {
 	 *  纯附件消息 text 只有「[图片N]」占位，图片本体全在这里（PC .user-attach-imgs 同款）。
 	 *  AI 消息恒为空数组。meta 拉取失败/降级时保持空数组——占位文案兜底，不留破图标。 */
 	imageUrls: string[]
+	/** 可重取图片缩略图的 session 相对路径；dataUrl 释放后由消息气泡重新挂载时恢复。 */
+	imagePaths: string[]
 	/** 运行中插话（steer_applied）标记：PC appendSteerNote 同款——它是用户在任务
 	 *  执行中途补发的一句话，按【用户气泡】形态展示，仅多一枚「插话」身份徽标。
 	 *  旧的 notice 工具行形态（挂在 AI 轨迹里）已废弃：视觉像内核事件、不像用户说的话。

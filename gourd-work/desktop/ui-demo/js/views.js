@@ -1,10 +1,10 @@
 // views.js — Non-chat views: automation, memory, skills, channels, files, terminal, usage, settings.
 
 const Views = (() => {
-  // ── Automation (Loop) ──
-  async function loadLoops() {
-    const resp = await API.get('/web/chat/loop/list', { sessionId: Chat.getSessionId() || 'global' });
-    const box = document.getElementById('loopList');
+  // ── Automation (Scheduled) ──
+  async function loadScheduled() {
+    const resp = await API.get('/web/chat/scheduled/list', { sessionId: Chat.getSessionId() || 'global' });
+    const box = document.getElementById('scheduledList');
     box.innerHTML = '';
     (resp.data || []).forEach(t => {
       const card = document.createElement('div');
@@ -20,38 +20,38 @@ const Views = (() => {
       actions.className = 'card-actions';
       const trig = document.createElement('button');
       trig.className = 'btn-primary'; trig.textContent = '立即执行';
-      trig.onclick = () => API.post('/web/chat/loop/trigger', { sessionId: Chat.getSessionId() || 'global', taskId: t.id });
+      trig.onclick = () => API.post('/web/chat/scheduled/trigger', { sessionId: Chat.getSessionId() || 'global', taskId: t.id });
       const tog = document.createElement('button');
       tog.className = 'btn-primary'; tog.textContent = t.enabled ? '停用' : '启用';
-      tog.onclick = () => API.post('/web/chat/loop/toggle', { sessionId: Chat.getSessionId() || 'global', taskId: t.id }).then(loadLoops);
+      tog.onclick = () => API.post('/web/chat/scheduled/toggle', { sessionId: Chat.getSessionId() || 'global', taskId: t.id }).then(loadScheduled);
       const del = document.createElement('button');
       del.className = 'btn-danger'; del.textContent = '删除';
-      del.onclick = () => API.post('/web/chat/loop/remove', { sessionId: Chat.getSessionId() || 'global', taskId: t.id }).then(loadLoops);
+      del.onclick = () => API.post('/web/chat/scheduled/remove', { sessionId: Chat.getSessionId() || 'global', taskId: t.id }).then(loadScheduled);
       actions.appendChild(trig); actions.appendChild(tog); actions.appendChild(del);
       card.appendChild(title); card.appendChild(meta); card.appendChild(actions);
       box.appendChild(card);
     });
   }
 
-  function showAddLoop() {
+  function showAddScheduled() {
     openModal('新建定时任务', `
-      <div class="form-row"><label>任务名称</label><input id="loopName" /></div>
-      <div class="form-row"><label>提示词（必填）</label><textarea id="loopPrompt" rows="3"></textarea></div>
-      <div class="form-row"><label>间隔分钟</label><input id="loopInterval" type="number" value="5" /></div>
-      <div class="form-row"><label>Cron 表达式（可选，优先于间隔）</label><input id="loopCron" placeholder="0 */5 * * * *" /></div>
-      <div class="form-row"><label>目标条件（可选，达成后自动停止）</label><input id="loopGoal" /></div>
+      <div class="form-row"><label>任务名称</label><input id="scheduledName" /></div>
+      <div class="form-row"><label>提示词（必填）</label><textarea id="scheduledPrompt" rows="3"></textarea></div>
+      <div class="form-row"><label>间隔分钟</label><input id="scheduledInterval" type="number" value="5" /></div>
+      <div class="form-row"><label>Cron 表达式（可选，优先于间隔）</label><input id="scheduledCron" placeholder="0 */5 * * * *" /></div>
+      <div class="form-row"><label>目标条件（可选，达成后自动停止）</label><input id="scheduledGoal" /></div>
     `, () => {
       const body = {
         sessionId: Chat.getSessionId() || 'global',
-        name: document.getElementById('loopName').value,
-        prompt: document.getElementById('loopPrompt').value,
-        intervalMinutes: parseInt(document.getElementById('loopInterval').value) || 5,
+        name: document.getElementById('scheduledName').value,
+        prompt: document.getElementById('scheduledPrompt').value,
+        intervalMinutes: parseInt(document.getElementById('scheduledInterval').value) || 5,
       };
-      const cron = document.getElementById('loopCron').value.trim();
+      const cron = document.getElementById('scheduledCron').value.trim();
       if (cron) body.cron = cron;
-      const goal = document.getElementById('loopGoal').value.trim();
+      const goal = document.getElementById('scheduledGoal').value.trim();
       if (goal) body.goalCondition = goal;
-      API.post('/web/chat/loop/add', body).then(() => { closeModal(); loadLoops(); });
+      API.post('/web/chat/scheduled/add', body).then(() => { closeModal(); loadScheduled(); });
     });
   }
 
@@ -312,7 +312,7 @@ const Views = (() => {
   // ── View switching ──
   const loaders = {
     chat: () => {},
-    automation: loadLoops,
+    automation: loadScheduled,
     memory: loadMemory,
     skills: loadSkills,
     channels: loadChannels,
@@ -336,7 +336,7 @@ const Views = (() => {
     document.querySelectorAll('.nav-item').forEach(n => {
       n.onclick = () => switchView(n.dataset.view);
     });
-    document.getElementById('addLoopBtn').onclick = showAddLoop;
+    document.getElementById('addScheduledBtn').onclick = showAddScheduled;
     document.getElementById('clearMemoryBtn').onclick = () => API.post('/web/chat/memory/clear').then(loadMemory);
     document.querySelectorAll('.settings-tabs .tab').forEach(t => {
       t.onclick = () => {

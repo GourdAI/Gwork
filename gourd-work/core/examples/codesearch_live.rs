@@ -10,10 +10,14 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() {
-    let query = std::env::args().nth(1).unwrap_or_else(|| "React useState hook example".into());
-    let ctx = ToolContext {        access_override: None,
+    let query = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "React useState hook example".into());
+    let ctx = ToolContext {
+        access_override: None,
         workspace: PathBuf::from("."),
         session_dir: None,
+        root_session_dir: None,
         session_id: "codesearch-live".into(),
         tool_call_id: "call-live".into(),
         run_id: "run-live".into(),
@@ -32,7 +36,13 @@ async fn main() {
         resume_calibration: false,
     };
     let started = std::time::Instant::now();
-    let out = CodeSearchTool.execute(json!({"query": query, "tokensNum": 2000}), &ctx).await;
-    println!("── elapsed {:?} | is_error={} ──", started.elapsed(), out.is_error);
+    let out = CodeSearchTool
+        .execute(json!({"query": query, "tokensNum": 2000}), &ctx)
+        .await;
+    println!(
+        "── elapsed {:?} | is_error={} ──",
+        started.elapsed(),
+        out.is_error
+    );
     println!("{}", out.text.chars().take(1500).collect::<String>());
 }

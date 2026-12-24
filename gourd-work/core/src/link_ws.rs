@@ -89,7 +89,8 @@ pub fn link_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketCo
 #[async_trait]
 impl WsTransport for TungsteniteWs {
     async fn connect(&self, url: &str) -> anyhow::Result<WsPair> {
-        let connect = tokio_tungstenite::connect_async_with_config(url, Some(link_ws_config()), false);
+        let connect =
+            tokio_tungstenite::connect_async_with_config(url, Some(link_ws_config()), false);
         // Only the redacted form may reach an error string: the raw URL carries
         // the session token in its query and this text is written to disk.
         let shown = redact_url(url);
@@ -106,9 +107,8 @@ impl WsTransport for TungsteniteWs {
     }
 }
 
-type TtStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type TtStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct TtSink(futures_util::stream::SplitSink<TtStream, tokio_tungstenite::tungstenite::Message>);
 
@@ -231,9 +231,17 @@ impl Backoff {
         // A zero base would pin the loop at zero delay and spin a core; a max
         // below the base would make the cap meaningless. Clamp rather than panic:
         // this is constructed from constants, but a future caller may not be.
-        let base = if base.is_zero() { Duration::from_millis(1) } else { base };
+        let base = if base.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            base
+        };
         let max = if max < base { base } else { max };
-        Self { base, max, attempt: 0 }
+        Self {
+            base,
+            max,
+            attempt: 0,
+        }
     }
 
     /// Next delay, advancing the attempt counter.
@@ -306,17 +314,30 @@ mod tests {
         let mut reached_cap_at: Option<u32> = None;
         for i in 0..500u32 {
             let d = b.next_delay();
-            assert!(d >= prev, "backoff must not shrink: attempt {} gave {:?} after {:?}", i, d, prev);
+            assert!(
+                d >= prev,
+                "backoff must not shrink: attempt {} gave {:?} after {:?}",
+                i,
+                d,
+                prev
+            );
             assert!(d <= max, "backoff exceeded max at attempt {}: {:?}", i, d);
             prev = d;
             if d == max && reached_cap_at.is_none() {
                 reached_cap_at = Some(i);
             }
         }
-        assert!(b.attempt() >= 500, "attempt counter must not overflow/saturate early");
+        assert!(
+            b.attempt() >= 500,
+            "attempt counter must not overflow/saturate early"
+        );
         // base 1s doubling reaches the 30s cap at 2^5 = 32s, i.e. the 5th step.
         let cap_at = reached_cap_at.expect("backoff must reach the cap within 500 attempts");
-        assert!(cap_at <= 6, "cap reached suspiciously late at attempt {}", cap_at);
+        assert!(
+            cap_at <= 6,
+            "cap reached suspiciously late at attempt {}",
+            cap_at
+        );
         assert_eq!(prev, max, "final delay must sit at the cap");
     }
 
@@ -335,7 +356,10 @@ mod tests {
     fn redact_url_keeps_urls_without_query_and_plain_keys() {
         assert_eq!(redact_url("wss://h/api/status"), "wss://h/api/status");
         let out = redact_url("wss://h/p?keyword=abc&limit=10&refresh_token=x");
-        assert_eq!(out, "wss://h/p?keyword=abc&limit=10&refresh_token=[redacted]");
+        assert_eq!(
+            out,
+            "wss://h/p?keyword=abc&limit=10&refresh_token=[redacted]"
+        );
     }
 
     #[test]

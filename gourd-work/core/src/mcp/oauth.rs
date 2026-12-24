@@ -104,7 +104,9 @@ impl std::fmt::Display for DiscoveryStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             DiscoveryStage::ProtectedResourceMetadata => "protected resource metadata (RFC 9728)",
-            DiscoveryStage::AuthorizationServerMetadata => "authorization server metadata (RFC 8414)",
+            DiscoveryStage::AuthorizationServerMetadata => {
+                "authorization server metadata (RFC 8414)"
+            }
             DiscoveryStage::IncompleteMetadata => "authorization server metadata",
         };
         f.write_str(s)
@@ -124,9 +126,7 @@ impl std::fmt::Display for DiscoveryStage {
 pub enum OAuthError {
     /// No usable token and no way to obtain one silently: the user must approve
     /// in a browser. This is the *normal* outcome for a first connect, not a bug.
-    NeedsAuthorization {
-        reason: String,
-    },
+    NeedsAuthorization { reason: String },
     /// A metadata document could not be fetched or parsed.
     DiscoveryFailed {
         stage: DiscoveryStage,
@@ -142,29 +142,17 @@ pub enum OAuthError {
         reason: String,
     },
     /// A refresh grant failed. **The stored credentials were left untouched.**
-    RefreshFailed {
-        reason: String,
-    },
+    RefreshFailed { reason: String },
     /// The authorization server reported the user declined (`access_denied`).
-    UserCancelled {
-        error_description: Option<String>,
-    },
+    UserCancelled { error_description: Option<String> },
     /// The browser callback never arrived within the deadline.
-    TimedOut {
-        after: Duration,
-    },
+    TimedOut { after: Duration },
     /// The callback's `state` did not match ours — a CSRF attempt or a stale tab.
-    StateMismatch {
-        expected_prefix: String,
-    },
+    StateMismatch { expected_prefix: String },
     /// The AS does not advertise `S256`; see the module docs for why we refuse.
-    PkceUnsupported {
-        supported: Vec<String>,
-    },
+    PkceUnsupported { supported: Vec<String> },
     /// The callback arrived but was malformed (no `code`, bad request line, ...).
-    InvalidCallback {
-        reason: String,
-    },
+    InvalidCallback { reason: String },
     /// Token endpoint answered with an OAuth error body.
     TokenRequestFailed {
         url: String,
@@ -174,9 +162,7 @@ pub enum OAuthError {
         reason: String,
     },
     /// A local problem on our side: bad URL, no ephemeral port, unwritable store.
-    Local {
-        reason: String,
-    },
+    Local { reason: String },
 }
 
 impl OAuthError {
@@ -187,7 +173,10 @@ impl OAuthError {
     /// `StateMismatch` or `PkceUnsupported` is pure waste; retrying a
     /// `TimedOut` after the user comes back is exactly what should happen.
     pub fn is_retryable(&self) -> bool {
-        if let OAuthError::TokenRequestFailed { status: Some(s), .. } = self {
+        if let OAuthError::TokenRequestFailed {
+            status: Some(s), ..
+        } = self
+        {
             if *s >= 500 {
                 return true;
             }
@@ -196,8 +185,14 @@ impl OAuthError {
             self,
             OAuthError::TimedOut { .. }
                 | OAuthError::RefreshFailed { .. }
-                | OAuthError::DiscoveryFailed { stage: DiscoveryStage::ProtectedResourceMetadata, .. }
-                | OAuthError::DiscoveryFailed { stage: DiscoveryStage::AuthorizationServerMetadata, .. }
+                | OAuthError::DiscoveryFailed {
+                    stage: DiscoveryStage::ProtectedResourceMetadata,
+                    ..
+                }
+                | OAuthError::DiscoveryFailed {
+                    stage: DiscoveryStage::AuthorizationServerMetadata,
+                    ..
+                }
         )
     }
 
@@ -223,16 +218,32 @@ impl OAuthError {
                 super::truncate(url, 120),
                 reason
             ),
-            OAuthError::RegistrationFailed { url, status, reason } => match status {
-                Some(s) => format!("动态客户端注册失败（HTTP {}）：{}（{}）", s, super::truncate(url, 120), reason),
-                None => format!("动态客户端注册无法连接：{}（{}）", super::truncate(url, 120), reason),
+            OAuthError::RegistrationFailed {
+                url,
+                status,
+                reason,
+            } => match status {
+                Some(s) => format!(
+                    "动态客户端注册失败（HTTP {}）：{}（{}）",
+                    s,
+                    super::truncate(url, 120),
+                    reason
+                ),
+                None => format!(
+                    "动态客户端注册无法连接：{}（{}）",
+                    super::truncate(url, 120),
+                    reason
+                ),
             },
             OAuthError::RefreshFailed { reason } => {
                 format!("令牌刷新失败，已保留原凭据：{}", reason)
             }
             OAuthError::UserCancelled { .. } => "用户取消了授权".into(),
             OAuthError::TimedOut { after } => {
-                format!("等待浏览器授权超时（{} 秒），请重新发起授权", after.as_secs())
+                format!(
+                    "等待浏览器授权超时（{} 秒），请重新发起授权",
+                    after.as_secs()
+                )
             }
             OAuthError::StateMismatch { .. } => {
                 "授权回调校验失败（state 不匹配），已拒绝该请求；请关闭旧标签页后重试".into()
@@ -242,8 +253,15 @@ impl OAuthError {
                 supported
             ),
             OAuthError::InvalidCallback { reason } => format!("授权回调无效：{}", reason),
-            OAuthError::TokenRequestFailed { status, error_code, reason, .. } => match (status, error_code) {
-                (Some(s), Some(code)) => format!("令牌请求被拒绝（HTTP {}，{}）：{}", s, code, reason),
+            OAuthError::TokenRequestFailed {
+                status,
+                error_code,
+                reason,
+                ..
+            } => match (status, error_code) {
+                (Some(s), Some(code)) => {
+                    format!("令牌请求被拒绝（HTTP {}，{}）：{}", s, code, reason)
+                }
                 (Some(s), None) => format!("令牌请求失败（HTTP {}）：{}", s, reason),
                 _ => format!("令牌请求失败：{}", reason),
             },
@@ -255,30 +273,71 @@ impl OAuthError {
 impl std::fmt::Display for OAuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OAuthError::NeedsAuthorization { reason } => write!(f, "authorization required: {}", reason),
+            OAuthError::NeedsAuthorization { reason } => {
+                write!(f, "authorization required: {}", reason)
+            }
             OAuthError::DiscoveryFailed { stage, url, reason } => {
                 write!(f, "{} discovery failed for {}: {}", stage, url, reason)
             }
-            OAuthError::RegistrationFailed { url, status, reason } => match status {
-                Some(s) => write!(f, "dynamic client registration at {} failed (HTTP {}): {}", url, s, reason),
-                None => write!(f, "dynamic client registration at {} failed: {}", url, reason),
+            OAuthError::RegistrationFailed {
+                url,
+                status,
+                reason,
+            } => match status {
+                Some(s) => write!(
+                    f,
+                    "dynamic client registration at {} failed (HTTP {}): {}",
+                    url, s, reason
+                ),
+                None => write!(
+                    f,
+                    "dynamic client registration at {} failed: {}",
+                    url, reason
+                ),
             },
             OAuthError::RefreshFailed { reason } => write!(f, "token refresh failed: {}", reason),
             OAuthError::UserCancelled { error_description } => match error_description {
                 Some(d) => write!(f, "user cancelled authorization: {}", d),
                 None => f.write_str("user cancelled authorization"),
             },
-            OAuthError::TimedOut { after } => write!(f, "timed out after {:?} waiting for the authorization callback", after),
+            OAuthError::TimedOut { after } => write!(
+                f,
+                "timed out after {:?} waiting for the authorization callback",
+                after
+            ),
             OAuthError::StateMismatch { expected_prefix } => {
-                write!(f, "callback state did not match (expected {}…)", expected_prefix)
+                write!(
+                    f,
+                    "callback state did not match (expected {}…)",
+                    expected_prefix
+                )
             }
             OAuthError::PkceUnsupported { supported } => {
-                write!(f, "authorization server does not support S256 (advertises {:?})", supported)
+                write!(
+                    f,
+                    "authorization server does not support S256 (advertises {:?})",
+                    supported
+                )
             }
-            OAuthError::InvalidCallback { reason } => write!(f, "invalid authorization callback: {}", reason),
-            OAuthError::TokenRequestFailed { url, status, error_code, reason } => match (status, error_code) {
-                (Some(s), Some(c)) => write!(f, "token request to {} failed (HTTP {}, {}): {}", url, s, c, reason),
-                (Some(s), None) => write!(f, "token request to {} failed (HTTP {}): {}", url, s, reason),
+            OAuthError::InvalidCallback { reason } => {
+                write!(f, "invalid authorization callback: {}", reason)
+            }
+            OAuthError::TokenRequestFailed {
+                url,
+                status,
+                error_code,
+                reason,
+            } => match (status, error_code) {
+                (Some(s), Some(c)) => write!(
+                    f,
+                    "token request to {} failed (HTTP {}, {}): {}",
+                    url, s, c, reason
+                ),
+                (Some(s), None) => write!(
+                    f,
+                    "token request to {} failed (HTTP {}): {}",
+                    url, s, reason
+                ),
                 _ => write!(f, "token request to {} failed: {}", url, reason),
             },
             OAuthError::Local { reason } => write!(f, "{}", reason),
@@ -375,12 +434,17 @@ impl UnauthorizedChallenge {
 /// offering both `Bearer` and `Basic` wants a choice we cannot make on the
 /// user's behalf, and in practice MCP servers send exactly one.
 pub fn classify_401(www_authenticate: Option<&str>) -> UnauthorizedChallenge {
-    let Some(raw) = www_authenticate else { return UnauthorizedChallenge::none() };
+    let Some(raw) = www_authenticate else {
+        return UnauthorizedChallenge::none();
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return UnauthorizedChallenge::none();
     }
-    let mut out = UnauthorizedChallenge { raw: trimmed.to_string(), ..Default::default() };
+    let mut out = UnauthorizedChallenge {
+        raw: trimmed.to_string(),
+        ..Default::default()
+    };
 
     // Split off the scheme: it is a token, so it ends at the first space or at
     // the end of the string (the bare `Bearer` form).
@@ -398,7 +462,10 @@ pub fn classify_401(www_authenticate: Option<&str>) -> UnauthorizedChallenge {
             "error_uri" => out.error_uri = Some(value.clone()),
             "resource_metadata" => out.resource_metadata = Some(value.clone()),
             "scope" | "scopes" => {
-                out.scopes = value.split_ascii_whitespace().map(|s| s.to_string()).collect()
+                out.scopes = value
+                    .split_ascii_whitespace()
+                    .map(|s| s.to_string())
+                    .collect()
             }
             _ => {}
         }
@@ -486,7 +553,11 @@ fn parse_auth_params(input: &str) -> Vec<(String, String)> {
         while i < bytes.len() && bytes[i] != '=' && bytes[i] != ',' {
             i += 1;
         }
-        let key: String = bytes[key_start..i].iter().collect::<String>().trim().to_string();
+        let key: String = bytes[key_start..i]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string();
         if i >= bytes.len() || bytes[i] != '=' {
             // A valueless token (some servers send `Bearer error=foo bar`);
             // nothing useful to record, and skipping it keeps the scan aligned.
@@ -627,7 +698,11 @@ fn insert_well_known(raw: &str, well_known: &str) -> Option<String> {
     // A root resource (`/`) has no path to preserve; emitting
     // `/.well-known/x/` would be a different (and usually 404ing) URL than
     // `/.well-known/x`, which is what the specs' root examples show.
-    let suffix = if path == "/" { "" } else { path.trim_end_matches('/') };
+    let suffix = if path == "/" {
+        ""
+    } else {
+        path.trim_end_matches('/')
+    };
     let mut base = String::new();
     base.push_str(url.scheme());
     base.push_str("://");
@@ -652,7 +727,11 @@ fn append_well_known(raw: &str, well_known: &str) -> Option<String> {
         return None;
     }
     let path = url.path();
-    let suffix = if path == "/" { "" } else { path.trim_end_matches('/') };
+    let suffix = if path == "/" {
+        ""
+    } else {
+        path.trim_end_matches('/')
+    };
     let joined = format!("{}{}", suffix, well_known);
     url.join(&joined).ok().map(|u| u.to_string())
 }
@@ -726,7 +805,9 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// parsing, so the endpoint and the human-facing URI cannot drift apart.
 /// Pure, so the bypass cases are unit-testable without an AS.
 pub fn device_uri_is_allowed(uri: &str) -> bool {
-    let Ok(url) = url::Url::parse(uri.trim()) else { return false };
+    let Ok(url) = url::Url::parse(uri.trim()) else {
+        return false;
+    };
     match url.scheme() {
         "https" => true,
         "http" => match url.host_str().unwrap_or("") {
@@ -831,7 +912,9 @@ pub fn select_pkce_method(advertised: &[String]) -> Result<PkceMethod, OAuthErro
     if methods.iter().any(|m| *m == PkceMethod::S256) {
         return Ok(PkceMethod::S256);
     }
-    Err(OAuthError::PkceUnsupported { supported: advertised.to_vec() })
+    Err(OAuthError::PkceUnsupported {
+        supported: advertised.to_vec(),
+    })
 }
 
 /// A freshly generated PKCE pair plus the CSRF `state`.
@@ -960,8 +1043,13 @@ impl ProtectedResourceMetadata {
     /// server we are already connected to over TLS, so there is no new trust
     /// assumption. The cost of rejecting is a server that can never log in.
     pub fn describes(&self, resource_url: &str) -> bool {
-        let Some(declared) = self.resource.as_deref() else { return true };
-        match (canonical_resource_id(declared), canonical_resource_id(resource_url)) {
+        let Some(declared) = self.resource.as_deref() else {
+            return true;
+        };
+        match (
+            canonical_resource_id(declared),
+            canonical_resource_id(resource_url),
+        ) {
             (Some(a), Some(b)) => a == b,
             // An unparseable declared value cannot be compared; treat it as a
             // mismatch so the caller reports it rather than proceeding on a
@@ -1031,10 +1119,22 @@ impl AuthorizationServerMetadata {
     /// need it — the latter reads like a bug in this client.
     pub fn missing_required_endpoints(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if self.authorization_endpoint.as_deref().unwrap_or("").trim().is_empty() {
+        if self
+            .authorization_endpoint
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
             missing.push("authorization_endpoint");
         }
-        if self.token_endpoint.as_deref().unwrap_or("").trim().is_empty() {
+        if self
+            .token_endpoint
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
             missing.push("token_endpoint");
         }
         missing
@@ -1163,7 +1263,10 @@ impl Clock {
         let step = Arc::new(std::sync::atomic::AtomicI64::new(step_seconds));
         Self(Arc::new(move || {
             let now = current.load(std::sync::atomic::Ordering::SeqCst);
-            current.fetch_add(step.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+            current.fetch_add(
+                step.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             now
         }))
     }
@@ -1256,7 +1359,11 @@ impl OAuthClient {
             .send()
             .await
             .map_err(|e| OAuthError::Local {
-                reason: format!("GET {} failed: {}", super::truncate(url, 160), super::humanize_connect_error(&e.to_string(), "http")),
+                reason: format!(
+                    "GET {} failed: {}",
+                    super::truncate(url, 160),
+                    super::humanize_connect_error(&e.to_string(), "http")
+                ),
             })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -1265,7 +1372,12 @@ impl OAuthClient {
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(OAuthError::Local {
-                reason: format!("GET {} returned HTTP {}: {}", super::truncate(url, 160), status.as_u16(), super::truncate(&text, 200)),
+                reason: format!(
+                    "GET {} returned HTTP {}: {}",
+                    super::truncate(url, 160),
+                    status.as_u16(),
+                    super::truncate(&text, 200)
+                ),
             });
         }
         // An empty 200 body is a real failure, not a `None`: the URL exists and
@@ -1279,7 +1391,12 @@ impl OAuthClient {
         serde_json::from_str::<serde_json::Value>(&text)
             .map(Some)
             .map_err(|e| OAuthError::Local {
-                reason: format!("{} did not return JSON: {} ({})", super::truncate(url, 160), e, super::truncate(&text, 200)),
+                reason: format!(
+                    "{} did not return JSON: {} ({})",
+                    super::truncate(url, 160),
+                    e,
+                    super::truncate(&text, 200)
+                ),
             })
     }
 
@@ -1318,7 +1435,10 @@ impl OAuthClient {
             .http
             .post(url)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
             .form(&form);
         if let Some((user, pass)) = basic_auth {
             req = req.basic_auth(user, Some(pass));
@@ -1335,7 +1455,8 @@ impl OAuthClient {
         // A body that is not JSON is not an error: several ASes return an HTML
         // error page with a 5xx. Keep the raw text so `oauth_error_message` can
         // quote it, and let the caller classify by status.
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        let value: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         Ok((status, value, text))
     }
 
@@ -1366,7 +1487,8 @@ impl OAuthClient {
             })?;
         let status = resp.status().as_u16();
         let text = Self::read_body_text(resp, url).await?;
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        let value: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         Ok((status, value, text))
     }
 }
@@ -1421,14 +1543,15 @@ pub async fn fetch_protected_resource_metadata(
         })?,
     };
 
-    let value = client
-        .get_json(&metadata_url)
-        .await?
-        .ok_or_else(|| OAuthError::DiscoveryFailed {
-            stage: DiscoveryStage::ProtectedResourceMetadata,
-            url: metadata_url.clone(),
-            reason: "no metadata document published (HTTP 404)".into(),
-        })?;
+    let value =
+        client
+            .get_json(&metadata_url)
+            .await?
+            .ok_or_else(|| OAuthError::DiscoveryFailed {
+                stage: DiscoveryStage::ProtectedResourceMetadata,
+                url: metadata_url.clone(),
+                reason: "no metadata document published (HTTP 404)".into(),
+            })?;
     let mut prm: ProtectedResourceMetadata =
         serde_json::from_value(value).map_err(|e| OAuthError::DiscoveryFailed {
             stage: DiscoveryStage::ProtectedResourceMetadata,
@@ -1544,7 +1667,10 @@ pub async fn fetch_authorization_server_metadata(
 /// the fallback to the server's own origin is required for those to work — and
 /// it is safe, because that origin is the one the user configured and we already
 /// connected to over TLS.
-pub fn primary_authorization_server(prm: &ProtectedResourceMetadata, server_url: &str) -> Option<String> {
+pub fn primary_authorization_server(
+    prm: &ProtectedResourceMetadata,
+    server_url: &str,
+) -> Option<String> {
     prm.authorization_servers
         .iter()
         .find(|s| !s.trim().is_empty())
@@ -1594,7 +1720,11 @@ pub fn resource_indicator(server_url: &str) -> Option<String> {
 /// An empty result means "ask for the AS default", which is correct — omitting
 /// `scope` lets the AS grant its default set (RFC 6749 §3.3), whereas sending
 /// `scope=` (empty) is malformed.
-pub fn negotiate_scopes(prm_scopes: &[String], as_scopes: &[String], override_scopes: &[String]) -> Vec<String> {
+pub fn negotiate_scopes(
+    prm_scopes: &[String],
+    as_scopes: &[String],
+    override_scopes: &[String],
+) -> Vec<String> {
     // An explicit request from config or from a previous `insufficient_scope`
     // 401 outranks both metadata documents: the user or the server has told us
     // what they want, and second-guessing that with an intersection is how a
@@ -1694,9 +1824,16 @@ impl ClientRegistration {
     /// Okta both reject it with `invalid_client`, and the failure looks identical
     /// to a wrong secret.
     pub fn is_public(&self) -> bool {
-        self.client_secret.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
-            && !self.token_endpoint_auth_method.eq_ignore_ascii_case("client_secret_basic")
-            && !self.token_endpoint_auth_method.eq_ignore_ascii_case("client_secret_post")
+        self.client_secret
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+            && !self
+                .token_endpoint_auth_method
+                .eq_ignore_ascii_case("client_secret_basic")
+            && !self
+                .token_endpoint_auth_method
+                .eq_ignore_ascii_case("client_secret_post")
     }
 }
 
@@ -1717,7 +1854,15 @@ pub fn registration_body(
     // loopback URI. The port is random per run (see `RedirectListener`), so the
     // caller registers a set of candidate ports; ASes that accept a wildcard
     // loopback pattern get the full range.
-    body.insert("redirect_uris".into(), serde_json::Value::Array(redirect_uris.iter().map(|u| serde_json::Value::String(u.clone())).collect()));
+    body.insert(
+        "redirect_uris".into(),
+        serde_json::Value::Array(
+            redirect_uris
+                .iter()
+                .map(|u| serde_json::Value::String(u.clone()))
+                .collect(),
+        ),
+    );
     // `authorization_code` only. Requesting `implicit` or
     // `client_credentials` here would ask an AS to enable flows OAuth 2.1 has
     // removed, and some ASes refuse the whole registration when any requested
@@ -1732,7 +1877,10 @@ pub fn registration_body(
     body.insert("response_types".into(), serde_json::json!(["code"]));
     // `none` = public client. This is the RFC 8252 §2.3 answer for native apps
     // and, crucially, does not put a fake secret in the binary.
-    body.insert("token_endpoint_auth_method".into(), serde_json::json!("none"));
+    body.insert(
+        "token_endpoint_auth_method".into(),
+        serde_json::json!("none"),
+    );
     if !scopes.is_empty() {
         // Space-delimited per RFC 6749 §3.3, not a JSON array — RFC 7591 §2
         // follows the core spec here and an array is rejected by strict ASes.
@@ -1768,15 +1916,20 @@ pub async fn register_client(
     scopes: &[String],
     client_name: &str,
 ) -> Result<ClientRegistration, OAuthError> {
-    let url = metadata.registration_endpoint.as_deref().unwrap_or("").trim();
+    let url = metadata
+        .registration_endpoint
+        .as_deref()
+        .unwrap_or("")
+        .trim();
     if url.is_empty() {
         return Err(OAuthError::RegistrationFailed {
             url: metadata.source_url.clone(),
             status: None,
-            reason: "the authorization server does not publish a `registration_endpoint`, so dynamic \
+            reason:
+                "the authorization server does not publish a `registration_endpoint`, so dynamic \
                      client registration is unavailable — set `client_id` (and `client_secret` if \
                      required) in this MCP server's config instead"
-                .into(),
+                    .into(),
         });
     }
     let body = registration_body(redirect_uris, scopes, client_name);
@@ -1793,7 +1946,11 @@ pub async fn register_client(
 
     // 2xx with a `client_id` is success. Anything else becomes an error carrying
     // the server's own words, which are almost always more useful than ours.
-    let client_id = value.get("client_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let client_id = value
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if !(200..=299).contains(&status) || client_id.is_empty() {
         let reason = if client_id.is_empty() && (200..=299).contains(&status) {
             format!(
@@ -1804,7 +1961,11 @@ pub async fn register_client(
         } else {
             oauth_error_message(&value, &text, status)
         };
-        return Err(OAuthError::RegistrationFailed { url: url.to_string(), status: Some(status), reason });
+        return Err(OAuthError::RegistrationFailed {
+            url: url.to_string(),
+            status: Some(status),
+            reason,
+        });
     }
 
     let secret = value
@@ -1818,10 +1979,18 @@ pub async fn register_client(
     let auth_method = value
         .get("token_endpoint_auth_method")
         .and_then(|v| v.as_str())
-        .unwrap_or(if secret.is_some() { "client_secret_post" } else { "none" })
+        .unwrap_or(if secret.is_some() {
+            "client_secret_post"
+        } else {
+            "none"
+        })
         .to_string();
     let redirect_uris = match value.get("redirect_uris") {
-        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect(),
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.to_string())
+            .collect(),
         // An AS that does not echo them back has accepted ours implicitly.
         _ => redirect_uris.to_vec(),
     };
@@ -1859,7 +2028,11 @@ fn oauth_error_message(value: &serde_json::Value, raw_body: &str, status: u16) -
     if let Some(desc) = value.get("error_description").and_then(|v| v.as_str()) {
         if !desc.trim().is_empty() {
             let code = value.get("error").and_then(|v| v.as_str()).unwrap_or("");
-            return if code.is_empty() { desc.trim().to_string() } else { format!("{} ({})", desc.trim(), code) };
+            return if code.is_empty() {
+                desc.trim().to_string()
+            } else {
+                format!("{} ({})", desc.trim(), code)
+            };
         }
     }
     if let Some(code) = value.get("error").and_then(|v| v.as_str()) {
@@ -1868,7 +2041,11 @@ fn oauth_error_message(value: &serde_json::Value, raw_body: &str, status: u16) -
         }
     }
     if !raw_body.trim().is_empty() {
-        return format!("HTTP {} with body: {}", status, super::truncate(raw_body.trim(), 300));
+        return format!(
+            "HTTP {} with body: {}",
+            status,
+            super::truncate(raw_body.trim(), 300)
+        );
     }
     format!("HTTP {} with an empty body", status)
 }
@@ -2022,7 +2199,10 @@ impl StoredCredentials {
     /// know to go straight to `NeedsAuthorization` instead of failing a request
     /// it could have made.
     pub fn can_refresh(&self) -> bool {
-        self.refresh_token.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        self.refresh_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
             && !self.endpoints.token_endpoint.trim().is_empty()
     }
 
@@ -2042,7 +2222,10 @@ impl StoredCredentials {
         if stored.is_empty() {
             return true;
         }
-        match (canonical_resource_id(stored), canonical_resource_id(resource)) {
+        match (
+            canonical_resource_id(stored),
+            canonical_resource_id(resource),
+        ) {
             (Some(a), Some(b)) => a == b,
             _ => stored == resource.trim(),
         }
@@ -2063,13 +2246,19 @@ impl StoredCredentials {
     /// and then permanently degrade to "needs user authorization".
     pub fn with_tokens(mut self, response: &TokenResponse, now: i64) -> Self {
         self.access_token = response.access_token.clone();
-        if let Some(rt) = response.refresh_token.clone().filter(|s| !s.trim().is_empty()) {
+        if let Some(rt) = response
+            .refresh_token
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        {
             self.refresh_token = Some(rt);
         }
         if !response.token_type.trim().is_empty() {
             self.token_type = response.token_type.clone();
         }
-        self.expires_at = response.expires_in.map(|secs| now.saturating_add(secs as i64));
+        self.expires_at = response
+            .expires_in
+            .map(|secs| now.saturating_add(secs as i64));
         if !response.scope.is_empty() {
             self.scope = response.scope.clone();
         }
@@ -2131,23 +2320,41 @@ impl TokenResponse {
                 // case-insensitive on the wire, but a canonical spelling keeps
                 // our own logs and headers consistent.
                 "bearer" => "Bearer".to_string(),
-                _ => s.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-                    + &s[1..].to_lowercase(),
+                _ => {
+                    s.chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_default()
+                        + &s[1..].to_lowercase()
+                }
             })
             .unwrap_or_else(|| "Bearer".to_string());
-        let expires_in = value.get("expires_in").and_then(|v| match v {
-            serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-            serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
-            _ => None,
-        }).filter(|n| *n > 0);
+        let expires_in = value
+            .get("expires_in")
+            .and_then(|v| match v {
+                serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+                serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            })
+            .filter(|n| *n > 0);
         let scope = match value.get("scope") {
-            Some(serde_json::Value::String(s)) => s.split_whitespace().map(|p| p.to_string()).collect(),
-            Some(serde_json::Value::Array(a)) => {
-                a.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect()
+            Some(serde_json::Value::String(s)) => {
+                s.split_whitespace().map(|p| p.to_string()).collect()
             }
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.to_string())
+                .collect(),
             _ => Vec::new(),
         };
-        Ok(Self { access_token, refresh_token, token_type, expires_in, scope })
+        Ok(Self {
+            access_token,
+            refresh_token,
+            token_type,
+            expires_in,
+            scope,
+        })
     }
 }
 
@@ -2220,16 +2427,27 @@ impl MemoryCredentialStore {
 #[async_trait::async_trait]
 impl CredentialStore for MemoryCredentialStore {
     async fn load(&self, server_url: &str) -> anyhow::Result<Option<StoredCredentials>> {
-        Ok(self.entries.lock().await.get(&credential_key(server_url)).cloned())
+        Ok(self
+            .entries
+            .lock()
+            .await
+            .get(&credential_key(server_url))
+            .cloned())
     }
 
     async fn save(&self, server_url: &str, credentials: &StoredCredentials) -> anyhow::Result<()> {
-        self.entries.lock().await.insert(credential_key(server_url), credentials.clone());
+        self.entries
+            .lock()
+            .await
+            .insert(credential_key(server_url), credentials.clone());
         Ok(())
     }
 
     async fn clear(&self, server_url: &str) -> anyhow::Result<()> {
-        self.entries.lock().await.remove(&credential_key(server_url));
+        self.entries
+            .lock()
+            .await
+            .remove(&credential_key(server_url));
         Ok(())
     }
 
@@ -2266,12 +2484,20 @@ impl FileCredentialStore {
     /// first save, not here, so constructing a store for an unconfigured harness
     /// base has no filesystem side effects.
     pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        Self { path: path.into(), lock: tokio::sync::Mutex::new(()), clock: Clock::system() }
+        Self {
+            path: path.into(),
+            lock: tokio::sync::Mutex::new(()),
+            clock: Clock::system(),
+        }
     }
 
     /// [`Self::new`] with an explicit clock (tests that assert `stored_at`).
     pub fn with_clock(path: impl Into<std::path::PathBuf>, clock: Clock) -> Self {
-        Self { path: path.into(), lock: tokio::sync::Mutex::new(()), clock }
+        Self {
+            path: path.into(),
+            lock: tokio::sync::Mutex::new(()),
+            clock,
+        }
     }
 
     /// Where this store reads and writes.
@@ -2285,11 +2511,15 @@ impl FileCredentialStore {
     /// async worker thread from request handlers, and a slow or network-backed
     /// home directory would otherwise stall every other task in the process for
     /// the duration of the read.
-    fn read_all(path: std::path::PathBuf) -> anyhow::Result<std::collections::HashMap<String, StoredCredentials>> {
+    fn read_all(
+        path: std::path::PathBuf,
+    ) -> anyhow::Result<std::collections::HashMap<String, StoredCredentials>> {
         tokio::task::block_in_place(|| Self::read_all_blocking(path))
     }
 
-    fn read_all_blocking(path: std::path::PathBuf) -> anyhow::Result<std::collections::HashMap<String, StoredCredentials>> {
+    fn read_all_blocking(
+        path: std::path::PathBuf,
+    ) -> anyhow::Result<std::collections::HashMap<String, StoredCredentials>> {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 if text.trim().is_empty() {
@@ -2300,24 +2530,43 @@ impl FileCredentialStore {
                 // one entry went bad, and the user would see "all servers logged
                 // out" with no cause in the logs.
                 serde_json::from_str::<std::collections::HashMap<String, StoredCredentials>>(&text)
-                    .map_err(|e| anyhow::anyhow!("credential file {} is not readable: {}", path.display(), e))
+                    .map_err(|e| {
+                        anyhow::anyhow!("credential file {} is not readable: {}", path.display(), e)
+                    })
             }
             // Not-present is the normal first run.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::HashMap::new()),
-            Err(e) => Err(anyhow::anyhow!("cannot read credential file {}: {}", path.display(), e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(std::collections::HashMap::new())
+            }
+            Err(e) => Err(anyhow::anyhow!(
+                "cannot read credential file {}: {}",
+                path.display(),
+                e
+            )),
         }
     }
 
-    fn write_all(path: std::path::PathBuf, entries: std::collections::HashMap<String, StoredCredentials>) -> anyhow::Result<()> {
+    fn write_all(
+        path: std::path::PathBuf,
+        entries: std::collections::HashMap<String, StoredCredentials>,
+    ) -> anyhow::Result<()> {
         tokio::task::block_in_place(|| Self::write_all_blocking(path, entries))
     }
 
-    fn write_all_blocking(path: std::path::PathBuf, entries: std::collections::HashMap<String, StoredCredentials>) -> anyhow::Result<()> {
+    fn write_all_blocking(
+        path: std::path::PathBuf,
+        entries: std::collections::HashMap<String, StoredCredentials>,
+    ) -> anyhow::Result<()> {
         let text = serde_json::to_string_pretty(&entries)?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| anyhow::anyhow!("cannot create credential directory {}: {}", parent.display(), e))?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    anyhow::anyhow!(
+                        "cannot create credential directory {}: {}",
+                        parent.display(),
+                        e
+                    )
+                })?;
                 restrict_directory(parent);
             }
         }
@@ -2326,8 +2575,9 @@ impl FileCredentialStore {
         // matters: creating the final path first and chmod-ing afterwards leaves
         // a window where a world-readable file contains a live access token.
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text.as_bytes())
-            .map_err(|e| anyhow::anyhow!("cannot write credential file {}: {}", tmp.display(), e))?;
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| {
+            anyhow::anyhow!("cannot write credential file {}: {}", tmp.display(), e)
+        })?;
         restrict_file(&tmp);
         std::fs::rename(&tmp, &path).map_err(|e| {
             // Clean up the temp file so a failed rename does not leave a
@@ -2344,7 +2594,11 @@ impl FileCredentialStore {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("cannot delete credential file {}: {}", self.path.display(), e)),
+            Err(e) => Err(anyhow::anyhow!(
+                "cannot delete credential file {}: {}",
+                self.path.display(),
+                e
+            )),
         }
     }
 }
@@ -2459,10 +2713,7 @@ impl CredentialStore for FileCredentialStore {
 /// manager owns connections, not timers, and a token that expires between two
 /// tool calls hours apart would be refreshed by nobody. Inline refresh costs one
 /// HTTP call on the rare request that happens to straddle expiry.
-pub async fn bearer_header_for(
-    server_url: &str,
-    store: &dyn CredentialStore,
-) -> Option<String> {
+pub async fn bearer_header_for(server_url: &str, store: &dyn CredentialStore) -> Option<String> {
     bearer_header_for_with(server_url, store, None, Clock::system()).await
 }
 
@@ -2530,7 +2781,10 @@ async fn bearer_header_inner(
     }
     let now = clock.now();
     if stored.is_valid(now) && !(force_refresh && stored.can_refresh()) {
-        return Some(format_authorization(&stored.token_type, &stored.access_token));
+        return Some(format_authorization(
+            &stored.token_type,
+            &stored.access_token,
+        ));
     }
     if !stored.can_refresh() {
         // Nothing to renew with. Leave the credential in place: the settings
@@ -2540,18 +2794,27 @@ async fn bearer_header_inner(
         return if stored.access_token.trim().is_empty() {
             None
         } else {
-            Some(format_authorization(&stored.token_type, &stored.access_token))
+            Some(format_authorization(
+                &stored.token_type,
+                &stored.access_token,
+            ))
         };
     }
     // Build a client only if the caller did not supply one. Constructing it is
     // cheap-ish but not free, and the common path (token still valid) never
     // reaches here.
     let fallback = if client.is_none() {
-        match OAuthClient::with_clock(&default_config_for_refresh(server_url, &stored), clock.clone()) {
+        match OAuthClient::with_clock(
+            &default_config_for_refresh(server_url, &stored),
+            clock.clone(),
+        ) {
             Ok(c) => Some(c),
             Err(e) => {
                 tracing::warn!(server = %server_url, error = %e, "cannot build an OAuth HTTP client for refresh");
-                return Some(format_authorization(&stored.token_type, &stored.access_token));
+                return Some(format_authorization(
+                    &stored.token_type,
+                    &stored.access_token,
+                ));
             }
         }
     } else {
@@ -2567,14 +2830,20 @@ async fn bearer_header_inner(
                 // AS rate limits.
                 tracing::warn!(server = %server_url, error = %e, "refreshed OAuth token could not be persisted");
             }
-            Some(format_authorization(&renewed.token_type, &renewed.access_token))
+            Some(format_authorization(
+                &renewed.token_type,
+                &renewed.access_token,
+            ))
         }
         Err(e) => {
             tracing::warn!(server = %server_url, error = %e, "OAuth token refresh failed; keeping the previous credential");
             if stored.access_token.trim().is_empty() {
                 None
             } else {
-                Some(format_authorization(&stored.token_type, &stored.access_token))
+                Some(format_authorization(
+                    &stored.token_type,
+                    &stored.access_token,
+                ))
             }
         }
     }
@@ -2684,21 +2953,32 @@ impl DeviceCodeResponse {
             reason: reason.to_string(),
         };
         let str_field = |k: &str| -> Option<String> {
-            value.get(k).and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            value
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         };
         let num_field = |k: &str| -> i64 {
-            value.get(k).and_then(|v| match v {
-                serde_json::Value::Number(n) => n.as_i64(),
-                serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
-                _ => None,
-            }).unwrap_or(0)
+            value
+                .get(k)
+                .and_then(|v| match v {
+                    serde_json::Value::Number(n) => n.as_i64(),
+                    serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(0)
         };
-        let device_code = str_field("device_code").ok_or_else(|| bad("device authorization response has no `device_code`"))?;
-        let user_code = str_field("user_code").ok_or_else(|| bad("device authorization response has no `user_code`"))?;
-        let verification_uri = str_field("verification_uri").ok_or_else(|| bad("device authorization response has no `verification_uri`"))?;
+        let device_code = str_field("device_code")
+            .ok_or_else(|| bad("device authorization response has no `device_code`"))?;
+        let user_code = str_field("user_code")
+            .ok_or_else(|| bad("device authorization response has no `user_code`"))?;
+        let verification_uri = str_field("verification_uri")
+            .ok_or_else(|| bad("device authorization response has no `verification_uri`"))?;
         if !device_uri_is_allowed(&verification_uri) {
-            return Err(bad("verification_uri must be https (or http to a loopback host)"));
+            return Err(bad(
+                "verification_uri must be https (or http to a loopback host)",
+            ));
         }
         // `verification_uri_complete` is the URL actually handed to the human —
         // RFC 8628 §3.3.1 pre-fills it with the user_code, and this app renders it
@@ -2756,11 +3036,19 @@ impl DeviceCodeResponse {
     /// RFC 8628 §3.2: default interval 5s when omitted. Clamped so a hostile
     /// AS cannot make us spin or stall forever.
     pub fn poll_interval_secs(&self) -> u64 {
-        if self.interval <= 0 { 5 } else { (self.interval as u64).clamp(1, 60) }
+        if self.interval <= 0 {
+            5
+        } else {
+            (self.interval as u64).clamp(1, 60)
+        }
     }
 
     pub fn expires_in_secs(&self) -> u64 {
-        if self.expires_in <= 0 { 300 } else { (self.expires_in as u64).min(3600) }
+        if self.expires_in <= 0 {
+            300
+        } else {
+            (self.expires_in as u64).min(3600)
+        }
     }
 }
 
@@ -2845,8 +3133,16 @@ pub fn resolve_poll_interval(local_override_secs: u64, server_interval_secs: u64
 /// Kept pure so `authorization_pending` / `slow_down` / `expired_token` /
 /// `access_denied` handling is unit-testable without an AS. Error bodies are
 /// non-2xx with an `error` field per RFC 6749 §5.2.
-pub fn classify_device_poll(status: u16, value: &serde_json::Value, text: &str) -> DevicePollOutcome {
-    let code = value.get("error").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+pub fn classify_device_poll(
+    status: u16,
+    value: &serde_json::Value,
+    text: &str,
+) -> DevicePollOutcome {
+    let code = value
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if (200..=299).contains(&status) {
         return match TokenResponse::parse(value) {
             Ok(t) => DevicePollOutcome::Granted(t),
@@ -2865,13 +3161,18 @@ pub fn classify_device_poll(status: u16, value: &serde_json::Value, text: &str) 
     if is_transient_poll_status(status) {
         return DevicePollOutcome::Transient;
     }
-    let reason = value.get("error_description").and_then(|v| v.as_str())
+    let reason = value
+        .get("error_description")
+        .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
             let t = text.trim();
-            if t.is_empty() { format!("token endpoint returned HTTP {status}") }
-            else { super::truncate(t, 200) }
+            if t.is_empty() {
+                format!("token endpoint returned HTTP {status}")
+            } else {
+                super::truncate(t, 200)
+            }
         });
     DevicePollOutcome::Failed(reason)
 }
@@ -2880,7 +3181,10 @@ pub fn classify_device_poll(status: u16, value: &serde_json::Value, text: &str) 
 /// the grant types are unit-testable without an AS.
 pub fn device_registration_body(scopes: &[String], client_name: &str) -> serde_json::Value {
     let mut body = registration_body(&[], scopes, client_name);
-    body["grant_types"] = serde_json::json!(["urn:ietf:params:oauth:grant-type:device_code", "refresh_token"]);
+    body["grant_types"] = serde_json::json!([
+        "urn:ietf:params:oauth:grant-type:device_code",
+        "refresh_token"
+    ]);
     // RFC 8628 has no redirect and no authorization response type.
     body["response_types"] = serde_json::json!([]);
     body
@@ -2899,13 +3203,18 @@ pub async fn register_device_client(
     scopes: &[String],
     client_name: &str,
 ) -> Result<ClientRegistration, OAuthError> {
-    let url = metadata.registration_endpoint.as_deref().unwrap_or("").trim();
+    let url = metadata
+        .registration_endpoint
+        .as_deref()
+        .unwrap_or("")
+        .trim();
     if url.is_empty() {
         return Err(OAuthError::RegistrationFailed {
             url: metadata.source_url.clone(),
             status: None,
             reason: "the authorization server does not publish a `registration_endpoint`; \
-                     a Device Flow connector needs a preconfigured `clientId`".into(),
+                     a Device Flow connector needs a preconfigured `clientId`"
+                .into(),
         });
     }
     let body = device_registration_body(scopes, client_name);
@@ -2918,23 +3227,44 @@ pub async fn register_device_client(
         });
     }
     let (status, value, text) = client.post_json(url, &body).await?;
-    let client_id = value.get("client_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let client_id = value
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if !(200..=299).contains(&status) || client_id.is_empty() {
         return Err(OAuthError::RegistrationFailed {
-            url: url.to_string(), status: Some(status),
+            url: url.to_string(),
+            status: Some(status),
             reason: oauth_error_message(&value, &text, status),
         });
     }
-    let secret = value.get("client_secret").and_then(|v| v.as_str())
-        .map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
+    let secret = value
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
     Ok(ClientRegistration {
         client_id: client_id.to_string(),
         client_secret: secret.clone(),
-        token_endpoint_auth_method: value.get("token_endpoint_auth_method")
-            .and_then(|v| v.as_str()).unwrap_or(if secret.is_some() { "client_secret_post" } else { "none" }).to_string(),
+        token_endpoint_auth_method: value
+            .get("token_endpoint_auth_method")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if secret.is_some() {
+                "client_secret_post"
+            } else {
+                "none"
+            })
+            .to_string(),
         redirect_uris: Vec::new(),
-        registration_access_token: value.get("registration_access_token").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        registration_client_uri: value.get("registration_client_uri").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        registration_access_token: value
+            .get("registration_access_token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        registration_client_uri: value
+            .get("registration_client_uri")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         scope: scopes.to_vec(),
         source: ClientSource::Registered,
     })
@@ -2947,13 +3277,18 @@ pub async fn request_device_code(
     registration: &ClientRegistration,
     scopes: &[String],
 ) -> Result<DeviceCodeResponse, OAuthError> {
-    let mut form: Vec<(String, String)> = vec![("client_id".into(), registration.client_id.clone())];
+    let mut form: Vec<(String, String)> =
+        vec![("client_id".into(), registration.client_id.clone())];
     if !scopes.is_empty() {
         form.push(("scope".into(), scopes.join(" ")));
     }
     let (status, value, text) = client.post_form(endpoint, form, None).await?;
     if !(200..=299).contains(&status) {
-        let code = value.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let code = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         return Err(OAuthError::TokenRequestFailed {
             url: endpoint.to_string(),
             status: Some(status),
@@ -2962,7 +3297,9 @@ pub async fn request_device_code(
         });
     }
     DeviceCodeResponse::parse(&value).map_err(|mut e| {
-        if let OAuthError::TokenRequestFailed { url, .. } = &mut e { *url = endpoint.to_string(); }
+        if let OAuthError::TokenRequestFailed { url, .. } = &mut e {
+            *url = endpoint.to_string();
+        }
         e
     })
 }
@@ -2976,7 +3313,10 @@ pub async fn poll_device_token(
     device_code: &str,
 ) -> Result<DevicePollOutcome, OAuthError> {
     let mut form: Vec<(String, String)> = vec![
-        ("grant_type".into(), "urn:ietf:params:oauth:grant-type:device_code".into()),
+        (
+            "grant_type".into(),
+            "urn:ietf:params:oauth:grant-type:device_code".into(),
+        ),
         ("device_code".into(), device_code.to_string()),
         ("client_id".into(), registration.client_id.clone()),
     ];
@@ -3004,7 +3344,11 @@ pub async fn refresh_tokens(
     stored: &StoredCredentials,
     now: i64,
 ) -> Result<StoredCredentials, OAuthError> {
-    let Some(refresh_token) = stored.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
+    let Some(refresh_token) = stored
+        .refresh_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    else {
         return Err(OAuthError::RefreshFailed {
             reason: "no refresh token was issued with the original authorization; the user must \
                      re-authorize in a browser"
@@ -3034,7 +3378,9 @@ pub async fn refresh_tokens(
     let response = match post_token_request(client, endpoint, &stored.client, form).await {
         Ok(r) => r,
         Err(e) => {
-            return Err(OAuthError::RefreshFailed { reason: refresh_failure_reason(&e) });
+            return Err(OAuthError::RefreshFailed {
+                reason: refresh_failure_reason(&e),
+            });
         }
     };
     Ok(stored.clone().with_tokens(&response, now))
@@ -3048,7 +3394,10 @@ pub async fn refresh_tokens(
 /// so saves the user from retrying forever.
 fn refresh_failure_reason(error: &OAuthError) -> String {
     let permanent = match error {
-        OAuthError::TokenRequestFailed { error_code: Some(code), .. } => matches!(
+        OAuthError::TokenRequestFailed {
+            error_code: Some(code),
+            ..
+        } => matches!(
             code.as_str(),
             "invalid_grant" | "invalid_client" | "unauthorized_client" | "unsupported_grant_type"
         ),
@@ -3095,7 +3444,11 @@ async fn post_token_request(
         });
     }
     let mut form = form;
-    let basic_auth = match registration.token_endpoint_auth_method.to_lowercase().as_str() {
+    let basic_auth = match registration
+        .token_endpoint_auth_method
+        .to_lowercase()
+        .as_str()
+    {
         "client_secret_basic" => registration
             .client_secret
             .as_deref()
@@ -3117,7 +3470,10 @@ async fn post_token_request(
 
     let (status, value, text) = client.post_form(token_endpoint, form, basic_auth).await?;
     if !(200..=299).contains(&status) {
-        let error_code = value.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let error_code = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         return Err(OAuthError::TokenRequestFailed {
             url: token_endpoint.to_string(),
             status: Some(status),
@@ -3167,7 +3523,10 @@ pub enum CallbackOutcome {
     /// A usable `code`, with the `state` already verified against ours.
     Code { code: String, state: String },
     /// The AS reported an error (`error=access_denied` and friends).
-    Denied { error: String, error_description: Option<String> },
+    Denied {
+        error: String,
+        error_description: Option<String>,
+    },
 }
 
 /// A temporary HTTP listener on `127.0.0.1:<ephemeral port>` that receives the
@@ -3218,16 +3577,27 @@ impl RedirectListener {
                 e
             ),
         })?;
-        let port = listener.local_addr().map_err(|e| OAuthError::Local {
-            reason: format!("cannot determine the bound loopback port: {}", e),
-        })?.port();
+        let port = listener
+            .local_addr()
+            .map_err(|e| OAuthError::Local {
+                reason: format!("cannot determine the bound loopback port: {}", e),
+            })?
+            .port();
         // Non-blocking so the async accept does not park a worker thread. The
         // socket stays usable by `from_std`, which requires non-blocking mode and
         // would otherwise return `IncorrectState`.
-        listener.set_nonblocking(true).map_err(|e| OAuthError::Local {
-            reason: format!("cannot switch the callback listener to non-blocking mode: {}", e),
-        })?;
-        Ok(Self { inner: Some(listener), port })
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| OAuthError::Local {
+                reason: format!(
+                    "cannot switch the callback listener to non-blocking mode: {}",
+                    e
+                ),
+            })?;
+        Ok(Self {
+            inner: Some(listener),
+            port,
+        })
     }
 
     /// Bind to a specific port. Only used by tests that need a deterministic
@@ -3238,15 +3608,29 @@ impl RedirectListener {
             port,
         ))
         .map_err(|e| OAuthError::Local {
-            reason: format!("cannot bind loopback port {} for the authorization callback: {}", port, e),
+            reason: format!(
+                "cannot bind loopback port {} for the authorization callback: {}",
+                port, e
+            ),
         })?;
-        let bound = listener.local_addr().map_err(|e| OAuthError::Local {
-            reason: format!("cannot determine the bound loopback port: {}", e),
-        })?.port();
-        listener.set_nonblocking(true).map_err(|e| OAuthError::Local {
-            reason: format!("cannot switch the callback listener to non-blocking mode: {}", e),
-        })?;
-        Ok(Self { inner: Some(listener), port: bound })
+        let bound = listener
+            .local_addr()
+            .map_err(|e| OAuthError::Local {
+                reason: format!("cannot determine the bound loopback port: {}", e),
+            })?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| OAuthError::Local {
+                reason: format!(
+                    "cannot switch the callback listener to non-blocking mode: {}",
+                    e
+                ),
+            })?;
+        Ok(Self {
+            inner: Some(listener),
+            port: bound,
+        })
     }
 
     /// The assigned port.
@@ -3280,9 +3664,10 @@ impl RedirectListener {
         let std_listener = self.inner.take().ok_or_else(|| OAuthError::Local {
             reason: "the callback listener was already consumed".into(),
         })?;
-        let listener = tokio::net::TcpListener::from_std(std_listener).map_err(|e| {
-            OAuthError::Local { reason: format!("cannot adopt the callback listener into tokio: {}", e) }
-        })?;
+        let listener =
+            tokio::net::TcpListener::from_std(std_listener).map_err(|e| OAuthError::Local {
+                reason: format!("cannot adopt the callback listener into tokio: {}", e),
+            })?;
 
         let deadline = tokio::time::sleep(overall_timeout);
         tokio::pin!(deadline);
@@ -3310,7 +3695,12 @@ impl RedirectListener {
                 .deadline()
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(SOCKET_IDLE_TIMEOUT);
-            match tokio::time::timeout(remaining, handle_callback_connection(stream, expected_state)).await {
+            match tokio::time::timeout(
+                remaining,
+                handle_callback_connection(stream, expected_state),
+            )
+            .await
+            {
                 Ok(Ok(Some(outcome))) => return Ok(outcome),
                 // A non-callback request: already answered 404, keep waiting.
                 Ok(Ok(None)) => continue,
@@ -3366,7 +3756,10 @@ async fn handle_callback_connection(
                 .map(|_| None)
                 .map_err(|e| e);
         }
-        let n = stream.read(&mut buf[filled..]).await.map_err(|e| format!("read error: {}", e))?;
+        let n = stream
+            .read(&mut buf[filled..])
+            .await
+            .map_err(|e| format!("read error: {}", e))?;
         if n == 0 {
             return Err("peer closed the connection before sending a request".into());
         }
@@ -3382,14 +3775,26 @@ async fn handle_callback_connection(
     // accepted too — but we do not read bodies, so reject non-GET outright rather
     // than half-support it.
     if method != "GET" {
-        let _ = write_response(&mut stream, 405, "Method Not Allowed", "This endpoint only accepts the authorization redirect (GET).").await;
+        let _ = write_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "This endpoint only accepts the authorization redirect (GET).",
+        )
+        .await;
         return Ok(None);
     }
     let (path, query) = split_target(&target);
     // `/favicon.ico`, `/robots.txt` and speculative preconnects are answered and
     // skipped. See `serve_once` for why skipping matters.
     if path != "/" && !query.contains("code=") && !query.contains("error=") {
-        let _ = write_response(&mut stream, 404, "Not Found", "Not the authorization callback.").await;
+        let _ = write_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "Not the authorization callback.",
+        )
+        .await;
         return Ok(None);
     }
     let params = parse_query(query);
@@ -3399,14 +3804,26 @@ async fn handle_callback_connection(
         // other than our loopback literal means the request arrived via a rebinding
         // proxy or a misconfigured browser. Answering it with our page would let a
         // foreign origin read the response.
-        let _ = write_response(&mut stream, 421, "Misdirected Request", "This listener only serves loopback requests.").await;
+        let _ = write_response(
+            &mut stream,
+            421,
+            "Misdirected Request",
+            "This listener only serves loopback requests.",
+        )
+        .await;
         return Err("the `Host` header did not name a loopback address".into());
     }
 
     if let Some(error) = params.get("error").filter(|s| !s.is_empty()) {
         let description = params.get("error_description").cloned();
         let state = params.get("state").cloned().unwrap_or_default();
-        let _ = write_response(&mut stream, 400, "Bad Request", &denied_page(error, description.as_deref())).await;
+        let _ = write_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &denied_page(error, description.as_deref()),
+        )
+        .await;
         // `state` on an error response still must match: otherwise any local
         // process could forge `?error=access_denied` and cancel the user's login.
         if !constant_time_eq(&state, expected_state) {
@@ -3617,7 +4034,10 @@ async fn write_response(
         reason,
         body.len()
     );
-    stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     stream.write_all(body).await.map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
     let _ = stream.shutdown().await;
@@ -3644,7 +4064,8 @@ text-align:center;padding:4rem 1rem\"><h1>Waiting for authorization</h1>\
 from Gourd Work.</p></body></html>";
 
 /// Page shown when the `state` does not match.
-pub const STATE_MISMATCH_PAGE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+pub const STATE_MISMATCH_PAGE: &str =
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <title>Authorization rejected</title></head><body style=\"font-family:system-ui,sans-serif;\
 text-align:center;padding:4rem 1rem\"><h1>Authorization rejected</h1>\
 <p>This callback did not match the pending request (a stale tab, or a mismatched session). \
@@ -3805,7 +4226,10 @@ mod tests {
         assert_eq!(c.scheme.as_deref(), Some("bearer"));
         assert_eq!(c.realm.as_deref(), Some("mcp"));
         assert_eq!(c.error.as_deref(), Some("INVALID_TOKEN"));
-        assert_eq!(c.resource_metadata.as_deref(), Some("https://as.example.com/meta"));
+        assert_eq!(
+            c.resource_metadata.as_deref(),
+            Some("https://as.example.com/meta")
+        );
         assert_eq!(c.scopes, s(&["a", "b"]));
         assert!(c.should_authorize());
         // The implementation compares `error` verbatim; mixed-case error codes
@@ -3835,9 +4259,15 @@ mod tests {
         );
         assert!(c.is_bearer());
         assert_eq!(c.error.as_deref(), Some("invalid_token"));
-        assert_eq!(c.error_description.as_deref(), Some("Bearer token required"));
+        assert_eq!(
+            c.error_description.as_deref(),
+            Some("Bearer token required")
+        );
         // 这正是调用方分类顺序修正后必须先命中的分支。
-        assert!(c.token_rejected(), "body 里的 invalid_token 必须被识别为「token 被拒」");
+        assert!(
+            c.token_rejected(),
+            "body 里的 invalid_token 必须被识别为「token 被拒」"
+        );
 
         // 头里已有 error 时，body 不得覆盖（头是权威来源）。
         let header_wins = classify_401_with_body(
@@ -3848,16 +4278,29 @@ mod tests {
         assert!(!header_wins.token_rejected());
 
         // 非 JSON / 空 body 一律忽略，不猜。
-        for body in [None, Some(""), Some("   "), Some("<html>401</html>"), Some("[1,2]")] {
+        for body in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("<html>401</html>"),
+            Some("[1,2]"),
+        ] {
             let ignored = classify_401_with_body(Some("Bearer"), body);
-            assert_eq!(ignored.error, None, "非 JSON body 不得产生 error: {:?}", body);
+            assert_eq!(
+                ignored.error, None,
+                "非 JSON body 不得产生 error: {:?}",
+                body
+            );
             assert!(!ignored.token_rejected());
         }
 
         // 头缺失时仍可从 body 读到 error（不因此发明 OAuth 流程：scheme 仍为空）。
         let no_header = classify_401_with_body(None, Some(r#"{"error":"invalid_token"}"#));
         assert_eq!(no_header.error.as_deref(), Some("invalid_token"));
-        assert!(!no_header.should_authorize(), "没有 Bearer 挑战时不得声称可以走 OAuth");
+        assert!(
+            !no_header.should_authorize(),
+            "没有 Bearer 挑战时不得声称可以走 OAuth"
+        );
         // 旧函数保持原样（现有契约不变）。
         assert_eq!(classify_401(Some("Bearer")).error, None);
     }
@@ -3870,8 +4313,14 @@ mod tests {
             "error_description=\"too many, too fast\", error_uri=\"https://as.example.com/a?q=1,2\", scope=\"a b\"",
         );
         let map: HashMap<String, String> = params.into_iter().collect();
-        assert_eq!(map.get("error_description").map(String::as_str), Some("too many, too fast"));
-        assert_eq!(map.get("error_uri").map(String::as_str), Some("https://as.example.com/a?q=1,2"));
+        assert_eq!(
+            map.get("error_description").map(String::as_str),
+            Some("too many, too fast")
+        );
+        assert_eq!(
+            map.get("error_uri").map(String::as_str),
+            Some("https://as.example.com/a?q=1,2")
+        );
         assert_eq!(map.get("scope").map(String::as_str), Some("a b"));
 
         let escaped = parse_auth_params("d=\"say \\\"hi\\\"\"");
@@ -3910,7 +4359,10 @@ mod tests {
         );
         // Not absolute http(s) → no derivable location.
         assert_eq!(protected_resource_metadata_url("/relative/path"), None);
-        assert_eq!(protected_resource_metadata_url("ftp://host.example.com/mcp"), None);
+        assert_eq!(
+            protected_resource_metadata_url("ftp://host.example.com/mcp"),
+            None
+        );
     }
 
     #[test]
@@ -3942,9 +4394,18 @@ mod tests {
     fn authorization_server_metadata_root_issuer_candidates() {
         let candidates = authorization_server_metadata_candidates("https://as.example.com/");
         assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0], "https://as.example.com/.well-known/oauth-authorization-server");
-        assert_eq!(candidates[1], "https://as.example.com/.well-known/openid-configuration");
-        assert_eq!(authorization_server_metadata_candidates("file:///tmp/x"), Vec::<String>::new());
+        assert_eq!(
+            candidates[0],
+            "https://as.example.com/.well-known/oauth-authorization-server"
+        );
+        assert_eq!(
+            candidates[1],
+            "https://as.example.com/.well-known/openid-configuration"
+        );
+        assert_eq!(
+            authorization_server_metadata_candidates("file:///tmp/x"),
+            Vec::<String>::new()
+        );
     }
 
     // ── Loopback ──────────────────────────────────────────────────────────
@@ -3971,16 +4432,23 @@ mod tests {
     #[test]
     fn select_pkce_method_only_accepts_s256_or_unspecified() {
         assert_eq!(select_pkce_method(&[]), Ok(PkceMethod::S256));
-        assert_eq!(select_pkce_method(&s(&["plain", "S256"])), Ok(PkceMethod::S256));
+        assert_eq!(
+            select_pkce_method(&s(&["plain", "S256"])),
+            Ok(PkceMethod::S256)
+        );
         // Case-insensitive matching of the advertised value.
         assert_eq!(select_pkce_method(&s(&["s256"])), Ok(PkceMethod::S256));
         assert_eq!(
             select_pkce_method(&s(&["plain"])),
-            Err(OAuthError::PkceUnsupported { supported: s(&["plain"]) })
+            Err(OAuthError::PkceUnsupported {
+                supported: s(&["plain"])
+            })
         );
         assert_eq!(
             select_pkce_method(&s(&["S512", "plain"])),
-            Err(OAuthError::PkceUnsupported { supported: s(&["S512", "plain"]) })
+            Err(OAuthError::PkceUnsupported {
+                supported: s(&["S512", "plain"])
+            })
         );
         assert_eq!(PkceMethod::parse(" s256 ").as_str(), "S256");
         assert_eq!(PkceMethod::parse("PLAIN"), PkceMethod::Plain);
@@ -3990,11 +4458,16 @@ mod tests {
     #[test]
     fn s256_challenge_matches_rfc7636_appendix_b_vector() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        assert_eq!(s256_challenge(verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(
+            s256_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
         // 43 chars, base64url alphabet, no padding.
         let challenge = s256_challenge(verifier);
         assert_eq!(challenge.len(), 43);
-        assert!(challenge.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(challenge
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert!(!challenge.contains('='));
 
         // Pin the encoding explicitly against the same RFC vector.
@@ -4012,7 +4485,10 @@ mod tests {
         let pair = PkcePair::generate();
         assert_eq!(pair.code_challenge_method, PKCE_METHOD_S256);
         assert_eq!(pair.code_verifier.len(), 64);
-        assert!(pair.code_verifier.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(pair
+            .code_verifier
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
         assert_eq!(pair.code_challenge, s256_challenge(&pair.code_verifier));
         assert_eq!(pair.state.len(), 43);
         assert_ne!(PkcePair::generate().code_verifier, pair.code_verifier);
@@ -4023,7 +4499,10 @@ mod tests {
     #[test]
     fn authorization_server_metadata_required_endpoints() {
         let mut meta = AuthorizationServerMetadata::default();
-        assert_eq!(meta.missing_required_endpoints(), vec!["authorization_endpoint", "token_endpoint"]);
+        assert_eq!(
+            meta.missing_required_endpoints(),
+            vec!["authorization_endpoint", "token_endpoint"]
+        );
         meta.authorization_endpoint = Some("https://as.example.com/authorize".into());
         assert_eq!(meta.missing_required_endpoints(), vec!["token_endpoint"]);
         meta.token_endpoint = Some("  ".into()); // whitespace-only counts as missing
@@ -4038,7 +4517,8 @@ mod tests {
         assert!(meta.allows_public_client()); // empty = unspecified
         assert!(meta.supports_refresh()); // empty = unknown
 
-        meta.token_endpoint_auth_methods_supported = s(&["client_secret_basic", "client_secret_post"]);
+        meta.token_endpoint_auth_methods_supported =
+            s(&["client_secret_basic", "client_secret_post"]);
         assert!(!meta.allows_public_client());
         meta.token_endpoint_auth_methods_supported = s(&["none"]);
         assert!(meta.allows_public_client());
@@ -4093,7 +4573,10 @@ mod tests {
         let no_resource = ProtectedResourceMetadata::default();
         assert!(no_resource.describes("https://host.example.com/mcp"));
         // An unparseable declared value is a mismatch, not a pass.
-        let bad = ProtectedResourceMetadata { resource: Some("::not a url::".into()), ..Default::default() };
+        let bad = ProtectedResourceMetadata {
+            resource: Some("::not a url::".into()),
+            ..Default::default()
+        };
         assert!(!bad.describes("https://host.example.com/mcp"));
     }
 
@@ -4103,10 +4586,16 @@ mod tests {
     fn negotiate_scopes_intersection_and_override() {
         let prm = s(&["mcp.read", "mcp.write", "mcp.admin"]);
         let asm = s(&["mcp.write", "mcp.read", "offline_access"]);
-        assert_eq!(negotiate_scopes(&prm, &asm, &[]), s(&["mcp.read", "mcp.write"]));
+        assert_eq!(
+            negotiate_scopes(&prm, &asm, &[]),
+            s(&["mcp.read", "mcp.write"])
+        );
 
         // Explicit override wins outright, even over scopes nobody advertises.
-        assert_eq!(negotiate_scopes(&prm, &asm, &s(&[" mcp.admin ", "", "  "])), s(&["mcp.admin"]));
+        assert_eq!(
+            negotiate_scopes(&prm, &asm, &s(&[" mcp.admin ", "", "  "])),
+            s(&["mcp.admin"])
+        );
         // Empty metadata on either side → omit the `scope` parameter.
         assert!(negotiate_scopes(&[], &asm, &[]).is_empty());
         assert!(negotiate_scopes(&prm, &[], &[]).is_empty());
@@ -4133,12 +4622,22 @@ mod tests {
         let server = "https://host.example.com:8443/mcp/sub?x=1";
         let mut prm = ProtectedResourceMetadata::default();
         // Empty PRM list → derive the origin, dropping the path and query.
-        assert_eq!(primary_authorization_server(&prm, server), Some("https://host.example.com:8443".into()));
+        assert_eq!(
+            primary_authorization_server(&prm, server),
+            Some("https://host.example.com:8443".into())
+        );
 
-        prm.authorization_servers = s(&["  ", "https://as1.example.com", "https://as2.example.com"]);
-        assert_eq!(primary_authorization_server(&prm, server), Some("https://as1.example.com".into()));
+        prm.authorization_servers =
+            s(&["  ", "https://as1.example.com", "https://as2.example.com"]);
+        assert_eq!(
+            primary_authorization_server(&prm, server),
+            Some("https://as1.example.com".into())
+        );
 
-        assert_eq!(primary_authorization_server(&prm, "not a url"), Some("https://as1.example.com".into()));
+        assert_eq!(
+            primary_authorization_server(&prm, "not a url"),
+            Some("https://as1.example.com".into())
+        );
         assert_eq!(
             primary_authorization_server(&ProtectedResourceMetadata::default(), "not a url"),
             None
@@ -4147,9 +4646,18 @@ mod tests {
 
     #[test]
     fn credential_key_normalises_default_port_and_trailing_slash() {
-        assert_eq!(credential_key("https://h.example.com/mcp"), "https://h.example.com/mcp");
-        assert_eq!(credential_key("https://h.example.com:443/mcp/"), "https://h.example.com/mcp");
-        assert_eq!(credential_key("HTTPS://h.example.com/mcp"), "https://h.example.com/mcp");
+        assert_eq!(
+            credential_key("https://h.example.com/mcp"),
+            "https://h.example.com/mcp"
+        );
+        assert_eq!(
+            credential_key("https://h.example.com:443/mcp/"),
+            "https://h.example.com/mcp"
+        );
+        assert_eq!(
+            credential_key("HTTPS://h.example.com/mcp"),
+            "https://h.example.com/mcp"
+        );
         assert_eq!(
             credential_key("https://h.example.com:443/mcp"),
             credential_key(" https://h.example.com/mcp/ ")
@@ -4259,7 +4767,11 @@ mod tests {
         // Minimal response: defaults to Bearer, no expiry, no scope.
         assert_eq!(
             TokenResponse::parse(&serde_json::json!({ "access_token": "only" })).unwrap(),
-            TokenResponse { access_token: "only".into(), token_type: "Bearer".into(), ..Default::default() }
+            TokenResponse {
+                access_token: "only".into(),
+                token_type: "Bearer".into(),
+                ..Default::default()
+            }
         );
 
         // Missing / blank / wrong-typed access_token is a typed error.
@@ -4270,7 +4782,11 @@ mod tests {
         ] {
             match TokenResponse::parse(&bad) {
                 Err(OAuthError::TokenRequestFailed { reason, .. }) => {
-                    assert!(reason.contains("access_token"), "unexpected reason: {}", reason);
+                    assert!(
+                        reason.contains("access_token"),
+                        "unexpected reason: {}",
+                        reason
+                    );
                 }
                 other => panic!("expected a token-request failure, got {:?}", other),
             }
@@ -4298,11 +4814,20 @@ mod tests {
         store.save(server, &cred).await.unwrap();
         assert_eq!(store.load(server).await.unwrap(), Some(cred.clone()));
         // A cosmetically different spelling of the same URL hits the same record.
-        assert_eq!(store.load("https://host.example.com:443/mcp/").await.unwrap(), Some(cred.clone()));
+        assert_eq!(
+            store
+                .load("https://host.example.com:443/mcp/")
+                .await
+                .unwrap(),
+            Some(cred.clone())
+        );
         assert_eq!(store.list().await.unwrap(), vec![credential_key(server)]);
 
         let other = sample_credentials("https://second.example.com/mcp");
-        store.save("https://second.example.com/mcp", &other).await.unwrap();
+        store
+            .save("https://second.example.com/mcp", &other)
+            .await
+            .unwrap();
         let mut keys = store.list().await.unwrap();
         keys.sort();
         assert_eq!(keys.len(), 2);
@@ -4319,7 +4844,13 @@ mod tests {
     async fn bearer_header_for_with_no_credentials_returns_none() {
         let store = MemoryCredentialStore::new();
         assert_eq!(
-            bearer_header_for_with("https://host.example.com/mcp", &store, None, Clock::fixed(900)).await,
+            bearer_header_for_with(
+                "https://host.example.com/mcp",
+                &store,
+                None,
+                Clock::fixed(900)
+            )
+            .await,
             None
         );
     }
@@ -4330,7 +4861,10 @@ mod tests {
         // so no client is constructed and no network call can be attempted.
         let server = "https://host.example.com/mcp";
         let store = MemoryCredentialStore::new();
-        store.save(server, &sample_credentials(server)).await.unwrap();
+        store
+            .save(server, &sample_credentials(server))
+            .await
+            .unwrap();
         assert_eq!(
             bearer_header_for_with(server, &store, None, Clock::fixed(900)).await,
             Some("Bearer access-abc".to_string())
@@ -4402,8 +4936,11 @@ mod tests {
         let store = MemoryCredentialStore::new();
         store.save(server, &cred).await.unwrap();
         let got = bearer_header_inner(server, &store, None, Clock::fixed(900), true).await;
-        assert_eq!(got, Some("Bearer access-abc".to_string()),
-            "刷新被 https 护栏拒绝后必须保留旧凭据（而不是清空/换成攻击者 token）");
+        assert_eq!(
+            got,
+            Some("Bearer access-abc".to_string()),
+            "刷新被 https 护栏拒绝后必须保留旧凭据（而不是清空/换成攻击者 token）"
+        );
         // 对照：普通路径在同一账面有效凭据上直接回放（不触发刷新）。
         assert_eq!(
             bearer_header_inner(server, &store, None, Clock::fixed(900), false).await,
@@ -4429,26 +4966,35 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("https"), "错误必须说明 https 要求: {}", msg);
         // 形似 localhost 的域名同样拒绝（解析 host 而非前缀匹配）。
-        let err2 = post_token_request(
-            &client,
-            "http://localhost.evil.example/token",
-            &reg,
-            vec![],
-        )
-        .await
-        .unwrap_err();
+        let err2 = post_token_request(&client, "http://localhost.evil.example/token", &reg, vec![])
+            .await
+            .unwrap_err();
         assert!(err2.to_string().contains("https"));
     }
 
     #[test]
     fn oauth_error_retryable_and_needs_user() {
         use DiscoveryStage::*;
-        assert!(OAuthError::TimedOut { after: Duration::from_secs(1) }.is_retryable());
+        assert!(OAuthError::TimedOut {
+            after: Duration::from_secs(1)
+        }
+        .is_retryable());
         assert!(OAuthError::RefreshFailed { reason: "x".into() }.is_retryable());
-        assert!(!OAuthError::needs_user(&OAuthError::TimedOut { after: Duration::from_secs(1) }));
-        assert!(OAuthError::NeedsAuthorization { reason: "login".into() }.needs_user());
-        assert!(!OAuthError::NeedsAuthorization { reason: "login".into() }.is_retryable());
-        assert!(!OAuthError::PkceUnsupported { supported: s(&["plain"]) }.is_retryable());
+        assert!(!OAuthError::needs_user(&OAuthError::TimedOut {
+            after: Duration::from_secs(1)
+        }));
+        assert!(OAuthError::NeedsAuthorization {
+            reason: "login".into()
+        }
+        .needs_user());
+        assert!(!OAuthError::NeedsAuthorization {
+            reason: "login".into()
+        }
+        .is_retryable());
+        assert!(!OAuthError::PkceUnsupported {
+            supported: s(&["plain"])
+        }
+        .is_retryable());
 
         let server_err = |status| OAuthError::TokenRequestFailed {
             url: "https://as.example.com/token".into(),
@@ -4472,17 +5018,24 @@ mod tests {
             reason: "404".into()
         }
         .is_retryable());
-        assert!(!OAuthError::StateMismatch { expected_prefix: "abc".into() }.is_retryable());
-        assert!(OAuthError::PkceUnsupported { supported: s(&["plain"]) }
-            .humanize()
-            .contains("S256"));
+        assert!(!OAuthError::StateMismatch {
+            expected_prefix: "abc".into()
+        }
+        .is_retryable());
+        assert!(OAuthError::PkceUnsupported {
+            supported: s(&["plain"])
+        }
+        .humanize()
+        .contains("S256"));
     }
 
     #[test]
     fn html_escape_covers_all_five_characters() {
         assert_eq!(html_escape("&<>\"'"), "&amp;&lt;&gt;&quot;&#39;");
-        assert_eq!(html_escape("<script>alert('x' & \"y\")</script>"),
-            "&lt;script&gt;alert(&#39;x&#39; &amp; &quot;y&quot;)&lt;/script&gt;");
+        assert_eq!(
+            html_escape("<script>alert('x' & \"y\")</script>"),
+            "&lt;script&gt;alert(&#39;x&#39; &amp; &quot;y&quot;)&lt;/script&gt;"
+        );
         assert_eq!(html_escape("plain text 123"), "plain text 123");
         assert_eq!(html_escape(""), "");
     }
@@ -4494,10 +5047,19 @@ mod tests {
             &s(&["mcp.read", "mcp.write"]),
             "  Gourd Work  ",
         );
-        assert_eq!(body["redirect_uris"], serde_json::json!(["http://127.0.0.1:12345"]));
-        assert_eq!(body["grant_types"], serde_json::json!(["authorization_code", "refresh_token"]));
+        assert_eq!(
+            body["redirect_uris"],
+            serde_json::json!(["http://127.0.0.1:12345"])
+        );
+        assert_eq!(
+            body["grant_types"],
+            serde_json::json!(["authorization_code", "refresh_token"])
+        );
         assert_eq!(body["response_types"], serde_json::json!(["code"]));
-        assert_eq!(body["token_endpoint_auth_method"], serde_json::json!("none"));
+        assert_eq!(
+            body["token_endpoint_auth_method"],
+            serde_json::json!("none")
+        );
         assert_eq!(body["scope"], serde_json::json!("mcp.read mcp.write"));
         assert_eq!(body["client_name"], serde_json::json!("Gourd Work"));
         assert_eq!(body["application_type"], serde_json::json!("native"));
@@ -4518,15 +5080,29 @@ mod tests {
         let params = parse_query("code=a%2Bb&state=ab%2Bcd&error_description=too+many%2C+too+fast");
         assert_eq!(params.get("code").map(String::as_str), Some("a+b"));
         assert_eq!(params.get("state").map(String::as_str), Some("ab+cd"));
-        assert_eq!(params.get("error_description").map(String::as_str), Some("too many, too fast"));
+        assert_eq!(
+            params.get("error_description").map(String::as_str),
+            Some("too many, too fast")
+        );
         assert_eq!(split_target("/cb?code=x"), ("/cb", "code=x"));
         assert_eq!(split_target("/cb"), ("/cb", ""));
-        assert_eq!(parse_request_line("GET /?code=x HTTP/1.1"), Some(("GET".into(), "/?code=x".into())));
+        assert_eq!(
+            parse_request_line("GET /?code=x HTTP/1.1"),
+            Some(("GET".into(), "/?code=x".into()))
+        );
 
-        assert!(request_host_is_loopback("GET / HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n"));
-        assert!(request_host_is_loopback("GET / HTTP/1.1\r\nHost: [::1]:54321\r\n\r\n"));
-        assert!(!request_host_is_loopback("GET / HTTP/1.1\r\nHost: localhost:54321\r\n\r\n"));
-        assert!(!request_host_is_loopback("GET / HTTP/1.1\r\nHost: evil.example.com\r\n\r\n"));
+        assert!(request_host_is_loopback(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n"
+        ));
+        assert!(request_host_is_loopback(
+            "GET / HTTP/1.1\r\nHost: [::1]:54321\r\n\r\n"
+        ));
+        assert!(!request_host_is_loopback(
+            "GET / HTTP/1.1\r\nHost: localhost:54321\r\n\r\n"
+        ));
+        assert!(!request_host_is_loopback(
+            "GET / HTTP/1.1\r\nHost: evil.example.com\r\n\r\n"
+        ));
         assert!(constant_time_eq("state-1", "state-1"));
         assert!(!constant_time_eq("state-1", "state-2"));
         assert!(!constant_time_eq("a", "aa"));
@@ -4570,23 +5146,32 @@ mod tests {
             serde_json::json!({"device_code":"D","user_code":"X"}),
             serde_json::json!({"device_code":"D","user_code":"X","verification_uri":"javascript:alert(1)"}),
         ] {
-            assert!(super::DeviceCodeResponse::parse(&bad).is_err(), "should reject {bad}");
+            assert!(
+                super::DeviceCodeResponse::parse(&bad).is_err(),
+                "should reject {bad}"
+            );
         }
     }
 
     #[test]
     fn device_poll_interval_is_clamped_and_defaulted() {
         let base = super::DeviceCodeResponse {
-            device_code: "d".into(), user_code: "u".into(),
-            verification_uri: "https://a".into(), verification_uri_complete: String::new(),
-            expires_in: 1800, interval: 0,
+            device_code: "d".into(),
+            user_code: "u".into(),
+            verification_uri: "https://a".into(),
+            verification_uri_complete: String::new(),
+            expires_in: 1800,
+            interval: 0,
         };
-        assert_eq!(base.poll_interval_secs(), 5);          // RFC 8628 §3.2 default
-        let mut hostile = base.clone(); hostile.interval = 99999;
+        assert_eq!(base.poll_interval_secs(), 5); // RFC 8628 §3.2 default
+        let mut hostile = base.clone();
+        hostile.interval = 99999;
         assert_eq!(hostile.poll_interval_secs(), 60);
         hostile.interval = -7;
         assert_eq!(hostile.poll_interval_secs(), 5);
-        let mut quick = base.clone(); quick.interval = 1; quick.expires_in = 0;
+        let mut quick = base.clone();
+        quick.interval = 1;
+        quick.expires_in = 0;
         assert_eq!(quick.poll_interval_secs(), 1);
         assert_eq!(quick.expires_in_secs(), 300);
     }
@@ -4599,14 +5184,26 @@ mod tests {
         let slow = serde_json::json!({"error":"slow_down"});
         assert_eq!(super::classify_device_poll(400, &slow, ""), O::SlowDown);
         let expired = serde_json::json!({"error":"expired_token"});
-        assert!(matches!(super::classify_device_poll(400, &expired, ""), O::Failed(_)));
+        assert!(matches!(
+            super::classify_device_poll(400, &expired, ""),
+            O::Failed(_)
+        ));
         let denied = serde_json::json!({"error":"access_denied"});
-        assert!(matches!(super::classify_device_poll(400, &denied, ""), O::Failed(_)));
+        assert!(matches!(
+            super::classify_device_poll(400, &denied, ""),
+            O::Failed(_)
+        ));
         // 2xx with no access_token is a malformed success: keep polling rather than
         // reporting a bogus "connected".
-        assert_eq!(super::classify_device_poll(200, &serde_json::json!({}), ""), O::Pending);
+        assert_eq!(
+            super::classify_device_poll(200, &serde_json::json!({}), ""),
+            O::Pending
+        );
         let ok = serde_json::json!({"access_token":"tok","token_type":"Bearer","expires_in":3600});
-        assert!(matches!(super::classify_device_poll(200, &ok, ""), O::Granted(_)));
+        assert!(matches!(
+            super::classify_device_poll(200, &ok, ""),
+            O::Granted(_)
+        ));
     }
 
     #[test]
@@ -4615,23 +5212,36 @@ mod tests {
         m.device_authorization_endpoint = Some("https://as.example.com/device".into());
         let s = serde_json::to_string(&m).unwrap();
         let back: super::AuthorizationServerMetadata = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.device_authorization_endpoint.as_deref(), Some("https://as.example.com/device"));
+        assert_eq!(
+            back.device_authorization_endpoint.as_deref(),
+            Some("https://as.example.com/device")
+        );
         // A metadata document without the field must deserialize to None, not fail.
-        let bare: super::AuthorizationServerMetadata = serde_json::from_str("{\"issuer\":\"https://as\"}").unwrap();
+        let bare: super::AuthorizationServerMetadata =
+            serde_json::from_str("{\"issuer\":\"https://as\"}").unwrap();
         assert!(bare.device_authorization_endpoint.is_none());
     }
 
     #[test]
     fn device_registration_body_requests_device_grant_not_authorization_code() {
         let body = super::device_registration_body(&["mcp:read".into()], "demo");
-        let grants = body["grant_types"].as_array().unwrap()
-            .iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert!(grants.contains(&"urn:ietf:params:oauth:grant-type:device_code".to_string()),
-            "Device Flow client must register the device_code grant: {grants:?}");
+        let grants = body["grant_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            grants.contains(&"urn:ietf:params:oauth:grant-type:device_code".to_string()),
+            "Device Flow client must register the device_code grant: {grants:?}"
+        );
         assert!(!grants.contains(&"authorization_code".to_string()));
         assert_eq!(body["response_types"], serde_json::json!([]));
         assert_eq!(body["redirect_uris"], serde_json::json!([]));
-        assert_eq!(body["token_endpoint_auth_method"], serde_json::json!("none"));
+        assert_eq!(
+            body["token_endpoint_auth_method"],
+            serde_json::json!("none")
+        );
         assert_eq!(body["client_name"], serde_json::json!("demo"));
     }
 
@@ -4646,18 +5256,36 @@ mod tests {
         use super::DevicePollOutcome as O;
         let empty = serde_json::json!({});
         // 网关 / AS 重启：无 error 体，甚至是一段 HTML 错误页。
-        assert_eq!(super::classify_device_poll(502, &empty, "<html>Bad Gateway</html>"), O::Transient);
+        assert_eq!(
+            super::classify_device_poll(502, &empty, "<html>Bad Gateway</html>"),
+            O::Transient
+        );
         assert_eq!(super::classify_device_poll(503, &empty, ""), O::Transient);
         assert_eq!(super::classify_device_poll(500, &empty, ""), O::Transient);
-        assert_eq!(super::classify_device_poll(504, &empty, "Gateway Timeout"), O::Transient);
+        assert_eq!(
+            super::classify_device_poll(504, &empty, "Gateway Timeout"),
+            O::Transient
+        );
         // 轮询过快被限流：RFC 8628 用 slow_down 表达同一意图，裸 429 也必须可重试。
         assert_eq!(super::classify_device_poll(429, &empty, ""), O::Transient);
         assert_eq!(super::classify_device_poll(408, &empty, ""), O::Transient);
         // 明确的拒绝仍然是致命的，绝不能被误判成可重试而空转到过期。
-        assert!(matches!(super::classify_device_poll(400, &empty, ""), O::Failed(_)));
-        assert!(matches!(super::classify_device_poll(401, &empty, ""), O::Failed(_)));
-        assert!(matches!(super::classify_device_poll(403, &empty, ""), O::Failed(_)));
-        assert!(matches!(super::classify_device_poll(404, &empty, ""), O::Failed(_)));
+        assert!(matches!(
+            super::classify_device_poll(400, &empty, ""),
+            O::Failed(_)
+        ));
+        assert!(matches!(
+            super::classify_device_poll(401, &empty, ""),
+            O::Failed(_)
+        ));
+        assert!(matches!(
+            super::classify_device_poll(403, &empty, ""),
+            O::Failed(_)
+        ));
+        assert!(matches!(
+            super::classify_device_poll(404, &empty, ""),
+            O::Failed(_)
+        ));
     }
 
     /// RFC 8628 §3.5 的显式 error 码优先级高于状态码：AS 若在 503 上说
@@ -4667,10 +5295,15 @@ mod tests {
     fn device_poll_explicit_error_code_wins_over_transient_status() {
         use super::DevicePollOutcome as O;
         let expired = serde_json::json!({"error": "expired_token"});
-        assert!(matches!(super::classify_device_poll(503, &expired, ""), O::Failed(_)),
-            "503 上带 expired_token 仍应判死，不得无限重试");
+        assert!(
+            matches!(super::classify_device_poll(503, &expired, ""), O::Failed(_)),
+            "503 上带 expired_token 仍应判死，不得无限重试"
+        );
         let denied = serde_json::json!({"error": "access_denied"});
-        assert!(matches!(super::classify_device_poll(500, &denied, ""), O::Failed(_)));
+        assert!(matches!(
+            super::classify_device_poll(500, &denied, ""),
+            O::Failed(_)
+        ));
         let pending = serde_json::json!({"error": "authorization_pending"});
         assert_eq!(super::classify_device_poll(500, &pending, ""), O::Pending);
         let slow = serde_json::json!({"error": "slow_down"});
@@ -4761,16 +5394,20 @@ mod tests {
 
         // 正例：合规的 complete URI 被保留。
         let mut good = base.clone();
-        good["verification_uri_complete"] = serde_json::json!("https://as.example.com/device?user_code=WDJB-MJHT");
+        good["verification_uri_complete"] =
+            serde_json::json!("https://as.example.com/device?user_code=WDJB-MJHT");
         let d = super::DeviceCodeResponse::parse(&good).unwrap();
-        assert_eq!(d.verification_uri_complete, "https://as.example.com/device?user_code=WDJB-MJHT");
+        assert_eq!(
+            d.verification_uri_complete,
+            "https://as.example.com/device?user_code=WDJB-MJHT"
+        );
 
         // 恶意例：钓鱼域名。解析必须成功（fail-closed 但不 fail-fatal），
         // complete 被清空，UI 因此回退到已校验的 verification_uri。
         for hostile in [
             "https://attacker.example/phish?user_code=WDJB-MJHT",
-            "http://as.example.com/device",                    // 明文 http 外网
-            "http://localhost.evil.example/device",             // lookalike
+            "http://as.example.com/device",         // 明文 http 外网
+            "http://localhost.evil.example/device", // lookalike
             "javascript:alert(1)",
         ] {
             let mut evil = base.clone();
@@ -4803,7 +5440,10 @@ mod tests {
             serde_json::json!({"device_code":"D","user_code":"U","verification_uri":"http://localhost.evil.example/d"}),
             serde_json::json!({"device_code":"D","user_code":"U","verification_uri":"not a url"}),
         ] {
-            assert!(super::DeviceCodeResponse::parse(&bad).is_err(), "应拒绝 {bad}");
+            assert!(
+                super::DeviceCodeResponse::parse(&bad).is_err(),
+                "应拒绝 {bad}"
+            );
         }
         // 本地开发的回环端点仍然放行。
         let ok = serde_json::json!({"device_code":"D","user_code":"U",

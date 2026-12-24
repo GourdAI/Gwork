@@ -16,8 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::registry::{Tool, ToolContext, ToolOutput};
 use super::web_retry::{
-    build_client_with_ua, configured_proxy, run_with_retry, AttemptError, RetryOutcome,
-    RetryPolicy,
+    build_client_with_ua, configured_proxy, run_with_retry, AttemptError, RetryOutcome, RetryPolicy,
 };
 
 /// Default User-Agent for the plain HTTP tools.
@@ -125,7 +124,11 @@ fn client_for(raw_proxy: &str, ua: &str) -> reqwest::Client {
     if let Ok(mut map) = CLIENTS.lock() {
         map.insert(
             key,
-            CachedClient { client: client.clone(), built_at: now, auto_proxy },
+            CachedClient {
+                client: client.clone(),
+                built_at: now,
+                auto_proxy,
+            },
         );
     }
     client
@@ -258,12 +261,24 @@ fn url_encode(query: &str) -> String {
     url::form_urlencoded::byte_serialize(query.as_bytes()).collect()
 }
 
-fn bing_int_url(q: &str) -> String { format!("https://www.bing.com/search?q={}&ensearch=1", url_encode(q)) }
-fn bing_cn_url(q: &str) -> String { format!("https://cn.bing.com/search?q={}&ensearch=0", url_encode(q)) }
-fn so360_url(q: &str) -> String { format!("https://www.so.com/s?q={}", url_encode(q)) }
-fn sogou_url(q: &str) -> String { format!("https://www.sogou.com/web?query={}", url_encode(q)) }
-fn ddg_html_url(q: &str) -> String { format!("https://html.duckduckgo.com/html/?q={}", url_encode(q)) }
-fn ddg_lite_url(q: &str) -> String { format!("https://lite.duckduckgo.com/lite/?q={}", url_encode(q)) }
+fn bing_int_url(q: &str) -> String {
+    format!("https://www.bing.com/search?q={}&ensearch=1", url_encode(q))
+}
+fn bing_cn_url(q: &str) -> String {
+    format!("https://cn.bing.com/search?q={}&ensearch=0", url_encode(q))
+}
+fn so360_url(q: &str) -> String {
+    format!("https://www.so.com/s?q={}", url_encode(q))
+}
+fn sogou_url(q: &str) -> String {
+    format!("https://www.sogou.com/web?query={}", url_encode(q))
+}
+fn ddg_html_url(q: &str) -> String {
+    format!("https://html.duckduckgo.com/html/?q={}", url_encode(q))
+}
+fn ddg_lite_url(q: &str) -> String {
+    format!("https://lite.duckduckgo.com/lite/?q={}", url_encode(q))
+}
 
 /// Engine table in default preference order. Bing first: it is reachable both
 /// from mainland China (`cn.bing.com` and the international entry) and from
@@ -271,12 +286,36 @@ fn ddg_lite_url(q: &str) -> String { format!("https://lite.duckduckgo.com/lite/?
 /// DuckDuckGo stays available as a fallback for networks where it is the only
 /// one that works.
 static ENGINES: &[EngineSpec] = &[
-    EngineSpec { id: "bing-int", url: bing_int_url, parse: parse_bing_results },
-    EngineSpec { id: "bing-cn", url: bing_cn_url, parse: parse_bing_results },
-    EngineSpec { id: "so360", url: so360_url, parse: parse_so360_results },
-    EngineSpec { id: "sogou", url: sogou_url, parse: parse_sogou_results },
-    EngineSpec { id: "ddg-html", url: ddg_html_url, parse: parse_ddg_results },
-    EngineSpec { id: "ddg-lite", url: ddg_lite_url, parse: parse_ddg_lite_results },
+    EngineSpec {
+        id: "bing-int",
+        url: bing_int_url,
+        parse: parse_bing_results,
+    },
+    EngineSpec {
+        id: "bing-cn",
+        url: bing_cn_url,
+        parse: parse_bing_results,
+    },
+    EngineSpec {
+        id: "so360",
+        url: so360_url,
+        parse: parse_so360_results,
+    },
+    EngineSpec {
+        id: "sogou",
+        url: sogou_url,
+        parse: parse_sogou_results,
+    },
+    EngineSpec {
+        id: "ddg-html",
+        url: ddg_html_url,
+        parse: parse_ddg_results,
+    },
+    EngineSpec {
+        id: "ddg-lite",
+        url: ddg_lite_url,
+        parse: parse_ddg_lite_results,
+    },
 ];
 
 /// Live preference order as indices into [`ENGINES`]. A successful engine is
@@ -302,13 +341,21 @@ fn ordered_targets(query: &str) -> Vec<EngineTarget> {
         const DOMESTIC: [&str; 3] = ["bing-cn", "so360", "sogou"];
         order.sort_by_key(|&i| {
             let id = ENGINES[i].id;
-            DOMESTIC.iter().position(|d| *d == id).map(|p| p as i32).unwrap_or(100)
+            DOMESTIC
+                .iter()
+                .position(|d| *d == id)
+                .map(|p| p as i32)
+                .unwrap_or(100)
         });
     }
     order
         .iter()
         .filter_map(|&i| ENGINES.get(i))
-        .map(|s| EngineTarget { id: s.id, url: (s.url)(query), parse: s.parse })
+        .map(|s| EngineTarget {
+            id: s.id,
+            url: (s.url)(query),
+            parse: s.parse,
+        })
         .collect()
 }
 
@@ -536,7 +583,10 @@ async fn search_across_engines(
     let mut per_engine: Vec<String> = Vec::new();
     for (i, target) in targets.iter().enumerate() {
         if cancel.is_cancelled() {
-            return Err(SearchFailure { per_engine, cancelled: true });
+            return Err(SearchFailure {
+                per_engine,
+                cancelled: true,
+            });
         }
         if i > 0 && !budget.is_zero() && start.elapsed() >= budget {
             break;
@@ -549,7 +599,10 @@ async fn search_across_engines(
             }
         }
     }
-    Err(SearchFailure { per_engine, cancelled: cancel.is_cancelled() })
+    Err(SearchFailure {
+        per_engine,
+        cancelled: cancel.is_cancelled(),
+    })
 }
 
 /// Render hits in the exact shape the tool has always returned, plus a source
@@ -557,7 +610,13 @@ async fn search_across_engines(
 fn format_hits(engine_id: &str, hits: &[SearchHit]) -> String {
     let mut out = format!("[websearch via {}] {} result(s)\n", engine_id, hits.len());
     for (i, h) in hits.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n   URL: {}\n   {}", i + 1, h.title, h.url, h.snippet));
+        out.push_str(&format!(
+            "{}. {}\n   URL: {}\n   {}",
+            i + 1,
+            h.title,
+            h.url,
+            h.snippet
+        ));
         if i + 1 < hits.len() {
             out.push_str("\n\n");
         }
@@ -569,7 +628,9 @@ pub struct WebSearchTool;
 
 #[async_trait]
 impl Tool for WebSearchTool {
-    fn name(&self) -> &str { "websearch" }
+    fn name(&self) -> &str {
+        "websearch"
+    }
     fn description(&self) -> &str {
         "Search the web for real-time information. Returns titles, URLs, and snippets."
     }
@@ -751,7 +812,11 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchHit> {
             .find(|(s_at, _)| *s_at > *at && *s_at < next_at)
             .map(|(_, text)| text.as_str())
             .unwrap_or("");
-        results.push(SearchHit { url: url.clone(), title: title.clone(), snippet: snippet.to_string() });
+        results.push(SearchHit {
+            url: url.clone(),
+            title: title.clone(),
+            snippet: snippet.to_string(),
+        });
     }
     results
 }
@@ -776,16 +841,26 @@ fn parse_ddg_results(html: &str, max: usize) -> Vec<SearchHit> {
 /// (news modules, some locales) still work.
 fn unwrap_bing_ck(href: &str) -> String {
     let href = href.replace("&amp;", "&");
-    let Ok(parsed) = url::Url::parse(&href) else { return href };
+    let Ok(parsed) = url::Url::parse(&href) else {
+        return href;
+    };
     if !parsed.path().ends_with("/ck/a") {
         return href;
     }
-    let Some(encoded) = parsed.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.to_string()) else {
+    let Some(encoded) = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "u")
+        .map(|(_, v)| v.to_string())
+    else {
         return href;
     };
     // Strip the two-char version prefix, then base64url-decode (padding
     // optional — Bing omits it).
-    let payload = if encoded.len() > 2 { &encoded[2..] } else { &encoded };
+    let payload = if encoded.len() > 2 {
+        &encoded[2..]
+    } else {
+        &encoded
+    };
     use base64::Engine as _;
     match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
@@ -823,8 +898,12 @@ fn result_blocks<'a>(html: &'a str, marker: &regex::Regex) -> Vec<&'a str> {
 
 static BING_BLOCK_RE: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r#"(?i)<li\b[^>]*\bclass\s*=\s*"[^"]*\bb_algo\b"#).unwrap());
-static BING_SNIPPET_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r#"(?is)<p\b[^>]*\bclass\s*=\s*"[^"]*\bb_(?:lineclamp\d|caption)\b[^>]*>(.*?)</p>"#).unwrap());
+static BING_SNIPPET_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r#"(?is)<p\b[^>]*\bclass\s*=\s*"[^"]*\bb_(?:lineclamp\d|caption)\b[^>]*>(.*?)</p>"#,
+    )
+    .unwrap()
+});
 
 /// Parse Bing SERP (`www.bing.com/search` and `cn.bing.com/search`).
 fn parse_bing_results(html: &str, max: usize) -> Vec<SearchHit> {
@@ -836,9 +915,13 @@ fn parse_bing_results(html: &str, max: usize) -> Vec<SearchHit> {
         // The title link is the first anchor inside the block's `<h2>`; the
         // `b_tpcn` site-icon anchor precedes it in document order, so scoping
         // to the h2 is what selects the right one.
-        let Some(h2_pos) = block.find("<h2") else { continue };
+        let Some(h2_pos) = block.find("<h2") else {
+            continue;
+        };
         let rest = &block[h2_pos..];
-        let Some(caps) = ANCHOR_RE.captures(rest) else { continue };
+        let Some(caps) = ANCHOR_RE.captures(rest) else {
+            continue;
+        };
         let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let href = href_in(attrs);
@@ -851,13 +934,18 @@ fn parse_bing_results(html: &str, max: usize) -> Vec<SearchHit> {
             .and_then(|c| c.get(1))
             .map(|m| strip_html(m.as_str()))
             .unwrap_or_default();
-        out.push(SearchHit { url: unwrap_bing_ck(&href), title, snippet });
+        out.push(SearchHit {
+            url: unwrap_bing_ck(&href),
+            title,
+            snippet,
+        });
     }
     out
 }
 
-static SO360_BLOCK_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r#"(?i)<h3\b[^>]*\bclass\s*=\s*["']?[^"'>]*\bres-title\b"#).unwrap());
+static SO360_BLOCK_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r#"(?i)<h3\b[^>]*\bclass\s*=\s*["']?[^"'>]*\bres-title\b"#).unwrap()
+});
 static SO360_SNIPPET_RE: Lazy<regex::Regex> = Lazy::new(|| {
     regex::Regex::new(r#"(?is)<(?:span|p)\b[^>]*\bclass\s*=\s*["'][^"']*\bres-list-summary\b[^>]*>(.*?)</(?:span|p)>"#)
         .unwrap()
@@ -870,7 +958,9 @@ fn parse_so360_results(html: &str, max: usize) -> Vec<SearchHit> {
         if out.len() >= max {
             break;
         }
-        let Some(caps) = ANCHOR_RE.captures(block) else { continue };
+        let Some(caps) = ANCHOR_RE.captures(block) else {
+            continue;
+        };
         let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let href = href_in(attrs);
@@ -890,15 +980,21 @@ fn parse_so360_results(html: &str, max: usize) -> Vec<SearchHit> {
             .and_then(|c| c.get(1))
             .map(|m| strip_html(m.as_str()))
             .unwrap_or_default();
-        out.push(SearchHit { url, title, snippet });
+        out.push(SearchHit {
+            url,
+            title,
+            snippet,
+        });
     }
     out
 }
 
-static SOGOU_BLOCK_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r#"(?i)<div\b[^>]*\bclass\s*=\s*["'][^"']*\bvrwrap\b"#).unwrap());
+static SOGOU_BLOCK_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r#"(?i)<div\b[^>]*\bclass\s*=\s*["'][^"']*\bvrwrap\b"#).unwrap()
+});
 static SOGOU_SNIPPET_RE: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r#"(?is)<div\b[^>]*\bid\s*=\s*"cacheresult_summary_\d+"[^>]*>(.*?)</div>"#).unwrap()
+    regex::Regex::new(r#"(?is)<div\b[^>]*\bid\s*=\s*"cacheresult_summary_\d+"[^>]*>(.*?)</div>"#)
+        .unwrap()
 });
 
 /// Parse Sogou SERP (`www.sogou.com/web`).
@@ -909,9 +1005,13 @@ fn parse_sogou_results(html: &str, max: usize) -> Vec<SearchHit> {
             break;
         }
         // Title link: the anchor inside the `vr-title` h3.
-        let Some(h3_pos) = block.find("vr-title") else { continue };
+        let Some(h3_pos) = block.find("vr-title") else {
+            continue;
+        };
         let rest = &block[h3_pos..];
-        let Some(caps) = ANCHOR_RE.captures(rest) else { continue };
+        let Some(caps) = ANCHOR_RE.captures(rest) else {
+            continue;
+        };
         let attrs = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let href = href_in(attrs);
@@ -931,15 +1031,23 @@ fn parse_sogou_results(html: &str, max: usize) -> Vec<SearchHit> {
             .and_then(|c| c.get(1))
             .map(|m| strip_html(m.as_str()))
             .unwrap_or_default();
-        out.push(SearchHit { url, title, snippet });
+        out.push(SearchHit {
+            url,
+            title,
+            snippet,
+        });
     }
     out
 }
 
-static DDG_LITE_LINK_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r#"(?is)<a\b[^>]*\bclass\s*=\s*"[^"]*\bresult-link\b[^>]*>(.*?)</a>"#).unwrap());
-static DDG_LITE_SNIPPET_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r#"(?is)<td\b[^>]*\bclass\s*=\s*"[^"]*\bresult-snippet\b[^>]*>(.*?)</td>"#).unwrap());
+static DDG_LITE_LINK_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r#"(?is)<a\b[^>]*\bclass\s*=\s*"[^"]*\bresult-link\b[^>]*>(.*?)</a>"#)
+        .unwrap()
+});
+static DDG_LITE_SNIPPET_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r#"(?is)<td\b[^>]*\bclass\s*=\s*"[^"]*\bresult-snippet\b[^>]*>(.*?)</td>"#)
+        .unwrap()
+});
 
 /// Parse DuckDuckGo *lite* SERP (`lite.duckduckgo.com/lite/`): a plain table,
 /// links and snippets in separate rows, paired by document order.
@@ -953,12 +1061,21 @@ fn parse_ddg_lite_results(html: &str, max: usize) -> Vec<SearchHit> {
                 .next()
                 .unwrap_or("");
             let inner = c.get(1).map(|m| m.as_str()).unwrap_or("");
-            (whole.start(), unwrap_ddg_redirect(&href_in(attrs)), strip_html(inner))
+            (
+                whole.start(),
+                unwrap_ddg_redirect(&href_in(attrs)),
+                strip_html(inner),
+            )
         })
         .collect();
     let snippets: Vec<(usize, String)> = DDG_LITE_SNIPPET_RE
         .captures_iter(html)
-        .map(|c| (c.get(0).unwrap().start(), strip_html(c.get(1).unwrap().as_str())))
+        .map(|c| {
+            (
+                c.get(0).unwrap().start(),
+                strip_html(c.get(1).unwrap().as_str()),
+            )
+        })
         .collect();
 
     let mut out = Vec::new();
@@ -975,7 +1092,11 @@ fn parse_ddg_lite_results(html: &str, max: usize) -> Vec<SearchHit> {
             .find(|(s_at, _)| *s_at > *at && *s_at < next_at)
             .map(|(_, t)| t.clone())
             .unwrap_or_default();
-        out.push(SearchHit { url: url.clone(), title: title.clone(), snippet });
+        out.push(SearchHit {
+            url: url.clone(),
+            title: title.clone(),
+            snippet,
+        });
     }
     out
 }
@@ -1055,10 +1176,7 @@ fn push_capped(body: &mut Vec<u8>, chunk: &[u8], max_bytes: u64) -> bool {
     take < chunk.len()
 }
 
-async fn read_body_capped(
-    resp: reqwest::Response,
-    max_bytes: u64,
-) -> Result<String, AttemptError> {
+async fn read_body_capped(resp: reqwest::Response, max_bytes: u64) -> Result<String, AttemptError> {
     use futures_util::StreamExt;
     let content_type = resp
         .headers()
@@ -1103,19 +1221,22 @@ async fn read_body_capped(
 /// Note reqwest already decompresses gzip/br/deflate when those features are
 /// on, so by the time we see the bytes they are the *decoded* payload.
 fn decode_response_body(bytes: &[u8], content_type: Option<&str>) -> String {
-    use crate::textcodec::{charset_from_content_type, charset_from_html_meta,
-        decode_bytes, decode_with_bom, decode_with_label, detect_bom};
+    use crate::textcodec::{
+        charset_from_content_type, charset_from_html_meta, decode_bytes, decode_with_bom,
+        decode_with_label, detect_bom,
+    };
 
     if let Some(bom) = detect_bom(bytes) {
-        if matches!(bom.encoding, "utf-16le" | "utf-16be" | "utf-32le" | "utf-32be") {
+        if matches!(
+            bom.encoding,
+            "utf-16le" | "utf-16be" | "utf-32le" | "utf-32be"
+        ) {
             return decode_with_bom(bytes);
         }
     }
     // A UTF-8 BOM is just a prefix; strip it so it cannot pollute the head scan
     // or appear as a stray \u{FEFF} at the start of the extracted text.
-    let bytes: &[u8] = bytes
-        .strip_prefix(&[0xEF, 0xBB, 0xBF][..])
-        .unwrap_or(bytes);
+    let bytes: &[u8] = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
 
     if let Ok(valid) = std::str::from_utf8(bytes) {
         return valid.to_string();
@@ -1167,10 +1288,12 @@ async fn webfetch_attempt(
         }
         req.send()
     };
-    let mut resp = send(None).await
+    let mut resp = send(None)
+        .await
         .map_err(|e| AttemptError::transport(e.to_string()))?;
     if resp.status() == reqwest::StatusCode::FORBIDDEN
-        && resp.headers()
+        && resp
+            .headers()
             .get("cf-mitigated")
             .and_then(|v| v.to_str().ok())
             == Some("challenge")
@@ -1179,7 +1302,8 @@ async fn webfetch_attempt(
         // UA "opencode" inside this attempt — deliberately *not* another
         // retry-loop iteration, which would double the backoff. A per-request
         // header overrides the client's default UA (`reqwest` client.rs:2590).
-        resp = send(Some("opencode")).await
+        resp = send(Some("opencode"))
+            .await
             .map_err(|e| AttemptError::transport(e.to_string()))?;
     }
     let status = resp.status();
@@ -1231,7 +1355,9 @@ async fn crawl_direct_attempt(
 
 #[async_trait]
 impl Tool for WebFetchTool {
-    fn name(&self) -> &str { "webfetch" }
+    fn name(&self) -> &str {
+        "webfetch"
+    }
     fn description(&self) -> &str {
         "Fetch a URL and return its content as readable text (HTML tags stripped)."
     }
@@ -1254,7 +1380,10 @@ impl Tool for WebFetchTool {
         let format = args["format"].as_str().unwrap_or("text");
         // Java `WebfetchTalent.java:80-86`: default 30s, hard cap 120s, an
         // invalid value falls back to the default rather than erroring out.
-        let per_attempt_ms = args["timeoutMs"].as_u64().unwrap_or(30_000).clamp(1, 120_000);
+        let per_attempt_ms = args["timeoutMs"]
+            .as_u64()
+            .unwrap_or(30_000)
+            .clamp(1, 120_000);
         let timeout = Duration::from_millis(per_attempt_ms);
 
         let client = shared_client(ctx, BROWSER_UA);
@@ -1337,10 +1466,7 @@ fn exa_manager(ctx: &ToolContext) -> std::sync::Arc<crate::mcp::McpManager> {
 /// so invoking it on every call would reintroduce the per-call handshake this
 /// cache exists to remove. A failed `call_tool` clears the connection so the
 /// next retry reconnects (session expiry is the common MCP failure).
-async fn ensure_exa_connected(
-    mgr: &crate::mcp::McpManager,
-    proxy: &str,
-) -> anyhow::Result<()> {
+async fn ensure_exa_connected(mgr: &crate::mcp::McpManager, proxy: &str) -> anyhow::Result<()> {
     if mgr.is_connected(EXA_MANAGER_NAME).await {
         return Ok(());
     }
@@ -1362,7 +1488,9 @@ async fn invalidate_exa(mgr: &crate::mcp::McpManager) {
 
 #[async_trait]
 impl Tool for CodeSearchTool {
-    fn name(&self) -> &str { "codesearch" }
+    fn name(&self) -> &str {
+        "codesearch"
+    }
     fn description(&self) -> &str {
         // Deliberately terse: the tool definition is injected into every
         // prompt, so every saved byte is paid back on every turn. The old
@@ -1370,7 +1498,9 @@ impl Tool for CodeSearchTool {
         // decision-relevant information.
         "Search programming context: code examples and technical documentation for libraries/SDKs/APIs (Exa). Examples: 'React useState example', 'Express middleware'."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -1402,10 +1532,17 @@ impl Tool for CodeSearchTool {
                 // Reconnect on a dead/expired session; a live one is reused,
                 // so this is not a full handshake per call.
                 if let Err(e) = ensure_exa_connected(&mgr, &proxy).await {
-                    return Err(AttemptError::transport(format!("Code search connection failed: {}", e)));
+                    return Err(AttemptError::transport(format!(
+                        "Code search connection failed: {}",
+                        e
+                    )));
                 }
                 match mgr
-                    .call_tool_text(EXA_MANAGER_NAME, EXA_CODESEARCH_TOOL, json!({"query": query, "tokensNum": tokens}))
+                    .call_tool_text(
+                        EXA_MANAGER_NAME,
+                        EXA_CODESEARCH_TOOL,
+                        json!({"query": query, "tokensNum": tokens}),
+                    )
                     .await
                 {
                     Ok(text) => Ok(text),
@@ -1413,7 +1550,10 @@ impl Tool for CodeSearchTool {
                         // A dead session would fail identically on every
                         // retry; drop it so the next attempt reconnects.
                         invalidate_exa(&mgr).await;
-                        Err(AttemptError::transport(format!("Code search failed: {}", e)))
+                        Err(AttemptError::transport(format!(
+                            "Code search failed: {}",
+                            e
+                        )))
                     }
                 }
             }
@@ -1494,10 +1634,7 @@ fn jina_circuit_open() -> bool {
 /// One Jina Reader attempt. A transport failure opens the circuit and is
 /// returned as `AttemptError::Transport`; HTTP-level failures are
 /// `AttemptError::Http` so the retry loop can honour `Retry-After`.
-async fn jina_attempt(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<String, AttemptError> {
+async fn jina_attempt(client: &reqwest::Client, url: &str) -> Result<String, AttemptError> {
     let req = client
         .get(format!("{}{}", JINA_READER_PREFIX, url))
         .timeout(Duration::from_secs(20))
@@ -1512,7 +1649,10 @@ async fn jina_attempt(
         Err(e) => {
             tracing::warn!(error = %e, "Jina Reader unreachable; circuit open");
             mark_jina_failed();
-            return Err(AttemptError::transport(format!("Jina Reader unreachable: {}", e)));
+            return Err(AttemptError::transport(format!(
+                "Jina Reader unreachable: {}",
+                e
+            )));
         }
     };
     let status = resp.status();
@@ -1526,7 +1666,9 @@ async fn jina_attempt(
     let body = read_body_capped(resp, 1_048_576).await?;
     if body.trim().is_empty() {
         mark_jina_failed();
-        return Err(AttemptError::transport("the target page returned empty content"));
+        return Err(AttemptError::transport(
+            "the target page returned empty content",
+        ));
     }
     // Only a genuinely usable response clears an earlier failure.
     JINA_FAILED_AT.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1539,7 +1681,8 @@ async fn crawl_attempt(
     jina_client: &reqwest::Client,
     url: &str,
 ) -> Result<String, AttemptError> {
-    let direct_error = match crawl_direct_attempt(direct_client, url, Duration::from_secs(30)).await {
+    let direct_error = match crawl_direct_attempt(direct_client, url, Duration::from_secs(30)).await
+    {
         Ok(text) => return Ok(text),
         Err(e) => {
             tracing::debug!(error = %e.message(), "direct fetch failed; escalating to Jina Reader");
@@ -1557,11 +1700,15 @@ async fn crawl_attempt(
 
 #[async_trait]
 impl Tool for CrawlUrlTool {
-    fn name(&self) -> &str { "crawl_url" }
+    fn name(&self) -> &str {
+        "crawl_url"
+    }
     fn description(&self) -> &str {
         "Read and analyze the detailed content of the given URL and return the denoised body text (keeping headings, lists and code-block structure). Try a direct fetch first; fall back to Jina Reader only when the direct fetch fails or the page is an empty JS shell."
     }
-    fn readonly(&self) -> bool { true }
+    fn readonly(&self) -> bool {
+        true
+    }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
@@ -1641,8 +1788,12 @@ static SCRIPT_RES: Lazy<[regex::Regex; 8]> = Lazy::new(|| {
 });
 
 /// Block-level closing tags, replaced by a newline so paragraphs do not run together.
-static BLOCK_RE: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"(?i)</(p|div|h[1-6]|li|tr|br|section|article|pre|blockquote|table|ul|ol|dl|dd|dt)>").unwrap());
+static BLOCK_RE: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(
+        r"(?i)</(p|div|h[1-6]|li|tr|br|section|article|pre|blockquote|table|ul|ol|dl|dd|dt)>",
+    )
+    .unwrap()
+});
 
 /// Headings get explicit `#` markers so the extracted text retains the
 /// document outline the `crawl_url` description promises. Capturing the level
@@ -1698,8 +1849,7 @@ fn html_to_text(html: &str) -> String {
     // Collapse whitespace runs and multiple blank lines
     let text = SPACE_RUN_RE.replace_all(&text, " ");
     let text = BLANK_RE.replace_all(&text, "\n\n");
-    text
-        .lines()
+    text.lines()
         .map(|l| l.trim_end())
         .collect::<Vec<_>>()
         .join("\n")
@@ -1719,10 +1869,20 @@ fn is_empty_shell(html_or_text: &str, extracted: &str) -> bool {
         // A genuinely short page (a tiny JSON/text endpoint) is still useful;
         // only call it a shell when the markup looks like an SPA/interstitial.
         let spa_markers = [
-            "id=\"root\"", "id='root'", "id=\"app\"", "id='app'",
-            "__next", "data-reactroot", "ng-app", "vite",
-            "enable javascript", "please enable javascript", "需要启用javascript",
-            "just a moment", "checking your browser", "cf-challenge",
+            "id=\"root\"",
+            "id='root'",
+            "id=\"app\"",
+            "id='app'",
+            "__next",
+            "data-reactroot",
+            "ng-app",
+            "vite",
+            "enable javascript",
+            "please enable javascript",
+            "需要启用javascript",
+            "just a moment",
+            "checking your browser",
+            "cf-challenge",
         ];
         return spa_markers.iter().any(|m| lower.contains(m))
             || (lower.contains("<html") && lower.contains("<script") && plain_len < 30);
@@ -1759,17 +1919,46 @@ mod tests {
             (7, "<svg><path/></svg>", "<div>a</div>"),
         ];
         // `<form>` must NOT be in SCRIPT_RES: see the note above the static.
-        assert_eq!(SCRIPT_RES.len(), 8, "form must stay out of the block-strip list");
+        assert_eq!(
+            SCRIPT_RES.len(),
+            8,
+            "form must stay out of the block-strip list"
+        );
         for (i, yes, no) in script_cases {
             let re = &SCRIPT_RES[i];
-            assert!(re.is_match(yes), "script pattern {} must match {:?}", i, yes);
-            assert!(!re.is_match(no), "script pattern {} must not match {:?}", i, no);
+            assert!(
+                re.is_match(yes),
+                "script pattern {} must match {:?}",
+                i,
+                yes
+            );
+            assert!(
+                !re.is_match(no),
+                "script pattern {} must not match {:?}",
+                i,
+                no
+            );
         }
-        assert!(BLOCK_RE.is_match("</p>"), "block pattern must match a closing block tag");
-        assert!(!BLOCK_RE.is_match("<p>"), "block pattern matches closing tags only");
-        assert!(TAG_RE.is_match("<a href=\"x\">"), "tag pattern must match a tag");
-        assert!(!TAG_RE.is_match("plain"), "tag pattern must not match plain text");
-        assert!(BLANK_RE.is_match("\n\n\n"), "blank pattern needs 3+ newlines");
+        assert!(
+            BLOCK_RE.is_match("</p>"),
+            "block pattern must match a closing block tag"
+        );
+        assert!(
+            !BLOCK_RE.is_match("<p>"),
+            "block pattern matches closing tags only"
+        );
+        assert!(
+            TAG_RE.is_match("<a href=\"x\">"),
+            "tag pattern must match a tag"
+        );
+        assert!(
+            !TAG_RE.is_match("plain"),
+            "tag pattern must not match plain text"
+        );
+        assert!(
+            BLANK_RE.is_match("\n\n\n"),
+            "blank pattern needs 3+ newlines"
+        );
         assert!(!BLANK_RE.is_match("\n\n"), "two newlines must survive");
     }
 
@@ -1783,7 +1972,12 @@ mod tests {
         let out = html_to_text(html);
         assert!(out.contains("real text"), "got: {:?}", out);
         for gone in ["secret", "color:red", "enable js", "<", ">"] {
-            assert!(!out.contains(gone), "{:?} must be stripped, got: {:?}", gone, out);
+            assert!(
+                !out.contains(gone),
+                "{:?} must be stripped, got: {:?}",
+                gone,
+                out
+            );
         }
     }
 
@@ -1811,7 +2005,10 @@ mod tests {
     #[test]
     fn numeric_entities_are_decoded() {
         // Bing snippets emit decimal entities for separators and CJK marks.
-        assert_eq!(decode_entities("Dec 31, 2018 &#0183; Qoder"), "Dec 31, 2018 · Qoder");
+        assert_eq!(
+            decode_entities("Dec 31, 2018 &#0183; Qoder"),
+            "Dec 31, 2018 · Qoder"
+        );
         assert_eq!(decode_entities("&#x4F60;&#x597D;"), "你好");
         // An invalid codepoint degrades to the literal text, never a panic.
         assert_eq!(decode_entities("&#x110000;"), "&#x110000;");
@@ -1848,12 +2045,24 @@ mod tests {
           <form><input value="订阅邮件"></form>
         </body></html>"#;
         let out = html_to_text(html);
-        assert!(out.contains("# 安装指南"), "heading marker missing: {out:?}");
+        assert!(
+            out.contains("# 安装指南"),
+            "heading marker missing: {out:?}"
+        );
         assert!(out.contains("第一步：下载安装包"), "body missing: {out:?}");
         assert!(out.contains("- Windows"), "list marker missing: {out:?}");
         assert!(out.contains("cargo install foo"), "code missing: {out:?}");
-        for gone in ["站点横幅", "关于我们", "相关推荐", "保留所有权利", "订阅邮件"] {
-            assert!(!out.contains(gone), "{gone:?} must be stripped, got: {out:?}");
+        for gone in [
+            "站点横幅",
+            "关于我们",
+            "相关推荐",
+            "保留所有权利",
+            "订阅邮件",
+        ] {
+            assert!(
+                !out.contains(gone),
+                "{gone:?} must be stripped, got: {out:?}"
+            );
         }
     }
 
@@ -1861,12 +2070,20 @@ mod tests {
     fn spa_shell_is_detected_but_short_real_pages_are_not() {
         let shell = r#"<!doctype html><html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>"#;
         let text = html_to_text(shell);
-        assert!(is_empty_shell(shell, &text), "JS-only shell must be detected");
-        let interstitial = "<html><body><p>Just a moment... Checking your browser</p></body></html>";
+        assert!(
+            is_empty_shell(shell, &text),
+            "JS-only shell must be detected"
+        );
+        let interstitial =
+            "<html><body><p>Just a moment... Checking your browser</p></body></html>";
         assert!(is_empty_shell(interstitial, &html_to_text(interstitial)));
         // 一个真实的短 HTML 页不该被当成空壳。
         let short = "<html><body><p>这是一段简短但真实的说明文字，用来确认短页面不会被误判为空壳页面而触发无谓的兜底抓取。</p></body></html>";
-        assert!(!is_empty_shell(short, &html_to_text(short)), "got: {}", html_to_text(short));
+        assert!(
+            !is_empty_shell(short, &html_to_text(short)),
+            "got: {}",
+            html_to_text(short)
+        );
         // 纯文本/JSON 端点根本不是 HTML。
         assert!(!is_empty_shell(r#"{"ok":true}"#, r#"{"ok":true}"#));
     }
@@ -1875,7 +2092,13 @@ mod tests {
     /// arbitrary remote server.
     #[test]
     fn malformed_html_does_not_panic() {
-        for bad in ["<p>unclosed", "<script>never closed", "<<<>>>", "</p></p>", "<a href=\"x\">y"] {
+        for bad in [
+            "<p>unclosed",
+            "<script>never closed",
+            "<<<>>>",
+            "</p></p>",
+            "<a href=\"x\">y",
+        ] {
             let _ = html_to_text(bad);
         }
     }
@@ -1915,7 +2138,10 @@ mod tests {
         bom.extend_from_slice("你好".as_bytes());
         assert_eq!(decode_response_body(&bom, None), "你好");
         // UTF-16LE BOM wins over any heuristic.
-        assert_eq!(decode_response_body(&[0xFF, 0xFE, b'H', 0, b'i', 0], None), "Hi");
+        assert_eq!(
+            decode_response_body(&[0xFF, 0xFE, b'H', 0, b'i', 0], None),
+            "Hi"
+        );
     }
 
     // ─── DuckDuckGo redirect unwrapping ──────────────────────────────────────
@@ -1943,7 +2169,10 @@ mod tests {
 
     #[test]
     fn a_plain_href_is_returned_unchanged() {
-        assert_eq!(unwrap_ddg_redirect("https://example.com/x"), "https://example.com/x");
+        assert_eq!(
+            unwrap_ddg_redirect("https://example.com/x"),
+            "https://example.com/x"
+        );
         // A non-parseable value degrades to the raw string rather than emptying.
         assert_eq!(unwrap_ddg_redirect("not a url"), "not a url");
     }
@@ -1975,14 +2204,23 @@ mod tests {
         let out = parse_ddg_results(html, 8);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].snippet, "S1");
-        assert!(out[1].snippet.is_empty(), "middle must have no snippet: {:?}", out[1]);
+        assert!(
+            out[1].snippet.is_empty(),
+            "middle must have no snippet: {:?}",
+            out[1]
+        );
         assert_eq!(out[2].snippet, "S3", "third must pair with S3, not S1");
     }
 
     #[test]
     fn respects_the_max_results_cap() {
         let html: String = (0..10)
-            .map(|i| format!("<a class=\"result__a\" href=\"https://{}.test\">R{}</a>\n", i, i))
+            .map(|i| {
+                format!(
+                    "<a class=\"result__a\" href=\"https://{}.test\">R{}</a>\n",
+                    i, i
+                )
+            })
             .collect();
         assert_eq!(parse_ddg_results(&html, 3).len(), 3);
     }
@@ -2006,9 +2244,13 @@ mod tests {
 
     #[test]
     fn bot_block_markers_are_detected() {
-        assert!(looks_like_bot_block("<html>Detected Anomalous Traffic</html>"));
+        assert!(looks_like_bot_block(
+            "<html>Detected Anomalous Traffic</html>"
+        ));
         assert!(looks_like_bot_block("solve this CAPTCHA"));
-        assert!(!looks_like_bot_block("<html><a class=result__a>ok</a></html>"));
+        assert!(!looks_like_bot_block(
+            "<html><a class=result__a>ok</a></html>"
+        ));
     }
 
     // ─── Per-engine parsers (fixtures mirror live SERPs, captured 2026-11) ───
@@ -2020,9 +2262,15 @@ mod tests {
         let href = "https://www.bing.com/ck/a?!&amp;&amp;p=deadbeef&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=x&amp;u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3JnLw&amp;ntb=1";
         assert_eq!(unwrap_bing_ck(href), "https://rust-lang.org/");
         // Non-tracking hrefs pass through untouched.
-        assert_eq!(unwrap_bing_ck("https://example.com/x"), "https://example.com/x");
+        assert_eq!(
+            unwrap_bing_ck("https://example.com/x"),
+            "https://example.com/x"
+        );
         // A tracking link whose payload is garbage degrades to the href.
-        assert_eq!(unwrap_bing_ck("https://www.bing.com/ck/a?u=a1!!!"), "https://www.bing.com/ck/a?u=a1!!!");
+        assert_eq!(
+            unwrap_bing_ck("https://www.bing.com/ck/a?u=a1!!!"),
+            "https://www.bing.com/ck/a?u=a1!!!"
+        );
     }
 
     #[test]
@@ -2033,8 +2281,14 @@ mod tests {
 </ol>"#;
         let out = parse_bing_results(html, 8);
         assert_eq!(out.len(), 2, "got {:?}", out);
-        assert_eq!(out[0].url, "https://rust-lang.org/", "ck wrapper must unwrap");
-        assert_eq!(out[0].title, "Rust & home", "site-icon anchor must not win over h2 anchor");
+        assert_eq!(
+            out[0].url, "https://rust-lang.org/",
+            "ck wrapper must unwrap"
+        );
+        assert_eq!(
+            out[0].title, "Rust & home",
+            "site-icon anchor must not win over h2 anchor"
+        );
         assert_eq!(out[0].snippet, "Blazingly fast and memory efficient.");
         assert_eq!(out[1].url, "https://example.com/two");
         assert_eq!(out[1].snippet, "No snippet shift here.");
@@ -2093,13 +2347,32 @@ mod tests {
     fn the_relevance_gate_rejects_junk_serps_and_accepts_on_topic_ones() {
         let q = "asyncio TimeoutError";
         let junk = vec![
-            SearchHit { url: "u1".into(), title: "糖心vlog官网最新入口".into(), snippet: "每日精选视频".into() },
-            SearchHit { url: "u2".into(), title: "高清影视在线观看".into(), snippet: "免费追剧平台".into() },
+            SearchHit {
+                url: "u1".into(),
+                title: "糖心vlog官网最新入口".into(),
+                snippet: "每日精选视频".into(),
+            },
+            SearchHit {
+                url: "u2".into(),
+                title: "高清影视在线观看".into(),
+                snippet: "免费追剧平台".into(),
+            },
         ];
-        assert!(!looks_relevant(q, &junk), "zero-overlap spam must fail the gate");
+        assert!(
+            !looks_relevant(q, &junk),
+            "zero-overlap spam must fail the gate"
+        );
         let good = vec![
-            SearchHit { url: "u1".into(), title: "再谈 asyncio.exceptions.TimeoutError 报错".into(), snippet: "python 协程".into() },
-            SearchHit { url: "u2".into(), title: "Python asyncio 中的超时控制方案".into(), snippet: "timeout 处理".into() },
+            SearchHit {
+                url: "u1".into(),
+                title: "再谈 asyncio.exceptions.TimeoutError 报错".into(),
+                snippet: "python 协程".into(),
+            },
+            SearchHit {
+                url: "u2".into(),
+                title: "Python asyncio 中的超时控制方案".into(),
+                snippet: "timeout 处理".into(),
+            },
         ];
         assert!(looks_relevant(q, &good), "on-topic hits must pass");
         // 放宽后：只要还残留查询信号就放行（误放行优于整条引擎链全灭）。
@@ -2122,24 +2395,62 @@ mod tests {
         let q = "网页抓取成功率";
         // 换序 + 改写，但共享「抓取」「网页」「成功率」等片段。
         let hits = vec![
-            SearchHit { url: "u1".into(), title: "提升抓取成功率的方法".into(), snippet: "网页内容提取实践".into() },
-            SearchHit { url: "u2".into(), title: "Rust 实现网页抓取".into(), snippet: "如何统计成功率".into() },
+            SearchHit {
+                url: "u1".into(),
+                title: "提升抓取成功率的方法".into(),
+                snippet: "网页内容提取实践".into(),
+            },
+            SearchHit {
+                url: "u2".into(),
+                title: "Rust 实现网页抓取".into(),
+                snippet: "如何统计成功率".into(),
+            },
         ];
         assert!(looks_relevant(q, &hits), "reordered CJK wording must pass");
         // 只有一条结果带得到查询片段，也必须放行（旧「过半」规则会误杀）。
         let sparse = vec![
-            SearchHit { url: "u1".into(), title: "某某站点首页".into(), snippet: "无关内容".into() },
-            SearchHit { url: "u2".into(), title: "另一种抓取方案".into(), snippet: "别的描述".into() },
-            SearchHit { url: "u3".into(), title: "继续无关".into(), snippet: "广告".into() },
-            SearchHit { url: "u4".into(), title: "大幅提升成功率".into(), snippet: "实战".into() },
+            SearchHit {
+                url: "u1".into(),
+                title: "某某站点首页".into(),
+                snippet: "无关内容".into(),
+            },
+            SearchHit {
+                url: "u2".into(),
+                title: "另一种抓取方案".into(),
+                snippet: "别的描述".into(),
+            },
+            SearchHit {
+                url: "u3".into(),
+                title: "继续无关".into(),
+                snippet: "广告".into(),
+            },
+            SearchHit {
+                url: "u4".into(),
+                title: "大幅提升成功率".into(),
+                snippet: "实战".into(),
+            },
         ];
-        assert!(looks_relevant(q, &sparse), "a single signal-bearing hit must not fail the whole search");
+        assert!(
+            looks_relevant(q, &sparse),
+            "a single signal-bearing hit must not fail the whole search"
+        );
         // 真正零重叠的垃圾页仍然拒绝。
         let spam = vec![
-            SearchHit { url: "u1".into(), title: "高清影视在线观看".into(), snippet: "免费追剧".into() },
-            SearchHit { url: "u2".into(), title: "糖心vlog入口".into(), snippet: "每日更新".into() },
+            SearchHit {
+                url: "u1".into(),
+                title: "高清影视在线观看".into(),
+                snippet: "免费追剧".into(),
+            },
+            SearchHit {
+                url: "u2".into(),
+                title: "糖心vlog入口".into(),
+                snippet: "每日更新".into(),
+            },
         ];
-        assert!(!looks_relevant(q, &spam), "pure spam must still be rejected");
+        assert!(
+            !looks_relevant(q, &spam),
+            "pure spam must still be rejected"
+        );
     }
 
     #[test]
@@ -2147,17 +2458,29 @@ mod tests {
         let terms = query_terms("网页抓取成功率");
         assert!(terms.contains(&"网页".into()), "got {terms:?}");
         assert!(terms.contains(&"抓取".into()), "got {terms:?}");
-        assert!(!terms.contains(&"网页抓取成功率".into()), "old whole-run term must be gone: {terms:?}");
+        assert!(
+            !terms.contains(&"网页抓取成功率".into()),
+            "old whole-run term must be gone: {terms:?}"
+        );
         // 单字 CJK 查询仍产生一个词元（term-less 会跳过门禁）。
         assert_eq!(query_terms("雷"), vec!["雷".to_string()]);
     }
 
     #[test]
     fn cjk_queries_put_domestic_engines_first() {
-        let ids: Vec<&str> = ordered_targets("asyncio 超时 排查").iter().map(|t| t.id).collect();
+        let ids: Vec<&str> = ordered_targets("asyncio 超时 排查")
+            .iter()
+            .map(|t| t.id)
+            .collect();
         assert_eq!(&ids[..3], &["bing-cn", "so360", "sogou"], "got {ids:?}");
-        let ids_en: Vec<&str> = ordered_targets("asyncio TimeoutError").iter().map(|t| t.id).collect();
-        assert_eq!(ids_en[0], "bing-int", "latin queries keep the learned order, got {ids_en:?}");
+        let ids_en: Vec<&str> = ordered_targets("asyncio TimeoutError")
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(
+            ids_en[0], "bing-int",
+            "latin queries keep the learned order, got {ids_en:?}"
+        );
     }
 
     // ─── Engine ordering & failover ──────────────────────────────────────────
@@ -2192,7 +2515,9 @@ mod tests {
         // Promoting the front again is a no-op.
         let before = order.clone();
         let pos = order.iter().position(|&i| id_of(i) == "sogou").unwrap();
-        if pos != 0 { panic!("front must stay front"); }
+        if pos != 0 {
+            panic!("front must stay front");
+        }
         assert_eq!(before, order);
     }
 
@@ -2207,7 +2532,9 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 for _ in 0..4 {
-                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
                     let reply = format!(
@@ -2225,12 +2552,28 @@ mod tests {
         let good = serve_once("200 OK", good_body).await;
 
         let targets = vec![
-            EngineTarget { id: "mock-dead", url: dead, parse: parse_bing_results },
-            EngineTarget { id: "mock-good", url: good, parse: parse_bing_results },
+            EngineTarget {
+                id: "mock-dead",
+                url: dead,
+                parse: parse_bing_results,
+            },
+            EngineTarget {
+                id: "mock-good",
+                url: good,
+                parse: parse_bing_results,
+            },
         ];
         let client = reqwest::Client::builder().build().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let out = search_across_engines(&client, &targets, "Found it via engine two", 8, &cancel, Duration::from_secs(30)).await;
+        let out = search_across_engines(
+            &client,
+            &targets,
+            "Found it via engine two",
+            8,
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .await;
         let (engine_id, hits) = out.expect("second engine must answer");
         assert_eq!(engine_id, "mock-good");
         assert_eq!(hits.len(), 1);
@@ -2247,13 +2590,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             for _ in 0..8 {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 4096];
                 let _ = sock.read(&mut buf).await;
                 let body = "nope";
                 let reply = format!(
                     "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(), body
+                    body.len(),
+                    body
                 );
                 let _ = sock.write_all(reply.as_bytes()).await;
                 let _ = sock.shutdown().await;
@@ -2261,18 +2607,41 @@ mod tests {
         });
         let url = format!("http://{}", addr);
         let targets = vec![
-            EngineTarget { id: "e1", url: url.clone(), parse: parse_bing_results },
-            EngineTarget { id: "e2", url, parse: parse_bing_results },
+            EngineTarget {
+                id: "e1",
+                url: url.clone(),
+                parse: parse_bing_results,
+            },
+            EngineTarget {
+                id: "e2",
+                url,
+                parse: parse_bing_results,
+            },
         ];
         let client = reqwest::Client::builder().build().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let err = search_across_engines(&client, &targets, "anything", 8, &cancel, Duration::from_secs(30))
-            .await
-            .expect_err("403 on both engines must fail");
+        let err = search_across_engines(
+            &client,
+            &targets,
+            "anything",
+            8,
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("403 on both engines must fail");
         assert!(!err.cancelled);
         assert_eq!(err.per_engine.len(), 2);
-        assert!(err.per_engine[0].starts_with("e1: HTTP 403"), "{:?}", err.per_engine);
-        assert!(err.per_engine[1].starts_with("e2: HTTP 403"), "{:?}", err.per_engine);
+        assert!(
+            err.per_engine[0].starts_with("e1: HTTP 403"),
+            "{:?}",
+            err.per_engine
+        );
+        assert!(
+            err.per_engine[1].starts_with("e2: HTTP 403"),
+            "{:?}",
+            err.per_engine
+        );
     }
 
     /// A 2xx captcha wall must be reported as a failure, not as zero results
@@ -2284,27 +2653,37 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             for _ in 0..4 {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 4096];
                 let _ = sock.read(&mut buf).await;
                 let body = "<html><title>安全验证</title>captcha challenge</html>";
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(), body
+                    body.len(),
+                    body
                 );
                 let _ = sock.write_all(reply.as_bytes()).await;
                 let _ = sock.shutdown().await;
             }
         });
         let url = format!("http://{}", addr);
-        let target = EngineTarget { id: "captcha", url, parse: parse_bing_results };
+        let target = EngineTarget {
+            id: "captcha",
+            url,
+            parse: parse_bing_results,
+        };
         let client = reqwest::Client::builder().build().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let err = search_one_engine(&client, &target, "captcha probe", 8, &cancel)
             .await
             .expect_err("captcha page must not parse as results");
         let msg = err.message();
-        assert!(msg.contains("no parseable results") && msg.contains("anti-bot"), "got {msg}");
+        assert!(
+            msg.contains("no parseable results") && msg.contains("anti-bot"),
+            "got {msg}"
+        );
     }
 
     /// The wall-clock budget must never block the first engine, but must stop
@@ -2332,7 +2711,8 @@ mod tests {
             let body = "nope";
             let reply = format!(
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(), body
+                body.len(),
+                body
             );
             let _ = sock.write_all(reply.as_bytes()).await;
             let _ = sock.shutdown().await;
@@ -2343,8 +2723,16 @@ mod tests {
         });
         let url = format!("http://{}", addr);
         let targets = vec![
-            EngineTarget { id: "e1", url: url.clone(), parse: parse_bing_results },
-            EngineTarget { id: "e2", url, parse: parse_bing_results },
+            EngineTarget {
+                id: "e1",
+                url: url.clone(),
+                parse: parse_bing_results,
+            },
+            EngineTarget {
+                id: "e2",
+                url,
+                parse: parse_bing_results,
+            },
         ];
         let client = reqwest::Client::builder().build().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -2364,8 +2752,17 @@ mod tests {
             .unwrap()
             .expect_err("403 on engine 1 and a spent budget must fail");
         assert!(!err.cancelled);
-        assert_eq!(err.per_engine.len(), 1, "budget must cut the chain after engine 1: {:?}", err.per_engine);
-        assert!(err.per_engine[0].starts_with("e1: HTTP 403"), "{:?}", err.per_engine);
+        assert_eq!(
+            err.per_engine.len(),
+            1,
+            "budget must cut the chain after engine 1: {:?}",
+            err.per_engine
+        );
+        assert!(
+            err.per_engine[0].starts_with("e1: HTTP 403"),
+            "{:?}",
+            err.per_engine
+        );
     }
 
     // ─── codesearch token clamp ──────────────────────────────────────────────
@@ -2376,7 +2773,11 @@ mod tests {
         assert_eq!(clamp_tokens(None), 5000, "absent → documented default");
         assert_eq!(clamp_tokens(Some(5000)), 5000);
         assert_eq!(clamp_tokens(Some(10)), 1000, "below the floor clamps up");
-        assert_eq!(clamp_tokens(Some(999_999)), 50000, "above the ceiling clamps down");
+        assert_eq!(
+            clamp_tokens(Some(999_999)),
+            50000,
+            "above the ceiling clamps down"
+        );
         assert_eq!(clamp_tokens(Some(1000)), 1000, "floor is inclusive");
         assert_eq!(clamp_tokens(Some(50000)), 50000, "ceiling is inclusive");
     }
@@ -2457,9 +2858,16 @@ mod tests {
             async move { webfetch_attempt(&c, &u, "text", Duration::from_secs(2)).await }
         })
         .await;
-        assert!(out.fast_failed, "400 must trip the deterministic-error gate");
+        assert!(
+            out.fast_failed,
+            "400 must trip the deterministic-error gate"
+        );
         assert_eq!(out.attempts, 1);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "no wasted request");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no wasted request"
+        );
     }
 
     #[tokio::test]
@@ -2481,10 +2889,20 @@ mod tests {
             let _ = sock.write_all(reply.as_bytes()).await;
         });
         let client = reqwest::Client::builder().build().unwrap();
-        let err = webfetch_attempt(&client, &format!("http://{}", addr), "text", Duration::from_secs(2))
-            .await
-            .expect_err("429 must be an error");
-        assert_eq!(err.retry_after(), Some(Duration::from_secs(2)), "got {:?}", err);
+        let err = webfetch_attempt(
+            &client,
+            &format!("http://{}", addr),
+            "text",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("429 must be an error");
+        assert_eq!(
+            err.retry_after(),
+            Some(Duration::from_secs(2)),
+            "got {:?}",
+            err
+        );
         assert!(!err.is_deterministic(), "429 must stay retryable");
     }
 
@@ -2541,11 +2959,7 @@ mod tests {
         )
         .await
         .expect_err("a truncated body must not be reported as an empty success");
-        assert!(
-            matches!(err, AttemptError::Transport(_)),
-            "got {:?}",
-            err
-        );
+        assert!(matches!(err, AttemptError::Transport(_)), "got {:?}", err);
     }
 
     /// `webfetch`'s `timeoutMs` must cap a single request **without** minting
@@ -2563,10 +2977,17 @@ mod tests {
             let _ = client_for("", DEFAULT_UA);
         }
         let entries = CLIENTS.lock().unwrap().len();
-        assert_eq!(entries, 1, "one (proxy, UA) pair must map to one pooled client, got {entries}");
+        assert_eq!(
+            entries, 1,
+            "one (proxy, UA) pair must map to one pooled client, got {entries}"
+        );
         // A second UA is a genuinely different client, still bounded.
         let _ = client_for("", JINA_UA);
-        assert_eq!(CLIENTS.lock().unwrap().len(), 2, "cache is bounded by UA count, not timeout values");
+        assert_eq!(
+            CLIENTS.lock().unwrap().len(),
+            2,
+            "cache is bounded by UA count, not timeout values"
+        );
         // A proxy change is a genuinely different egress path.
         let _ = client_for("http://127.0.0.1:7890", DEFAULT_UA);
         assert_eq!(CLIENTS.lock().unwrap().len(), 3);
@@ -2577,7 +2998,10 @@ mod tests {
     /// `remaining < delay`, not `<=`).
     #[test]
     fn budget_boundary_allows_a_wait_that_fits_exactly() {
-        let p = RetryPolicy { budget: Duration::from_secs(5), ..RetryPolicy::default() };
+        let p = RetryPolicy {
+            budget: Duration::from_secs(5),
+            ..RetryPolicy::default()
+        };
         let got = super::super::web_retry::decide_after_failure(
             &p,
             &AttemptError::http(reqwest::StatusCode::TOO_MANY_REQUESTS, None, ""),
@@ -2586,7 +3010,11 @@ mod tests {
             1.0,
         );
         // elapsed 4s + jittered 1s == 5s budget → exactly fits, must Wait.
-        assert!(matches!(got, super::super::web_retry::RetryDecision::Wait(_)), "got {:?}", got);
+        assert!(
+            matches!(got, super::super::web_retry::RetryDecision::Wait(_)),
+            "got {:?}",
+            got
+        );
     }
 
     // ─── Performance contract ───────────────────────────────────────────────
@@ -2614,7 +3042,9 @@ mod tests {
         let a = accepts.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
                 a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // Handle multiple HTTP/1.1 requests on one connection.
                 loop {
@@ -2627,7 +3057,8 @@ mod tests {
                     let body = "ok";
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-                        body.len(), body
+                        body.len(),
+                        body
                     );
                     if sock.write_all(reply.as_bytes()).await.is_err() {
                         break;
@@ -2669,7 +3100,11 @@ mod tests {
             std::hint::black_box(c);
         }
         let elapsed = t.elapsed();
-        assert_eq!(CLIENTS.lock().unwrap().len(), 1, "no client must be rebuilt");
+        assert_eq!(
+            CLIENTS.lock().unwrap().len(),
+            1,
+            "no client must be rebuilt"
+        );
         assert!(
             elapsed < std::time::Duration::from_secs(1),
             "10k cached lookups took {elapsed:?}; the retry layer must not add per-call work"
@@ -2689,9 +3124,15 @@ mod tests {
     fn auto_proxy_client_ttl_boundary() {
         let t0 = Instant::now();
         assert!(auto_proxy_client_is_fresh(t0, t0));
-        assert!(auto_proxy_client_is_fresh(t0, t0 + AUTO_PROXY_CLIENT_TTL - Duration::from_millis(1)));
+        assert!(auto_proxy_client_is_fresh(
+            t0,
+            t0 + AUTO_PROXY_CLIENT_TTL - Duration::from_millis(1)
+        ));
         assert!(!auto_proxy_client_is_fresh(t0, t0 + AUTO_PROXY_CLIENT_TTL));
-        assert!(!auto_proxy_client_is_fresh(t0, t0 + AUTO_PROXY_CLIENT_TTL + Duration::from_secs(1)));
+        assert!(!auto_proxy_client_is_fresh(
+            t0,
+            t0 + AUTO_PROXY_CLIENT_TTL + Duration::from_secs(1)
+        ));
         // A clock that moved backwards must never be treated as expired-forever.
         assert!(auto_proxy_client_is_fresh(t0, t0 - Duration::from_secs(60)));
     }
@@ -2741,7 +3182,11 @@ mod tests {
             c.built_at = Instant::now() - AUTO_PROXY_CLIENT_TTL - Duration::from_secs(1);
         }
         let rebuilt = client_for("", DEFAULT_UA);
-        assert_eq!(CLIENTS.lock().unwrap().len(), 1, "expiry replaces, never grows, the entry");
+        assert_eq!(
+            CLIENTS.lock().unwrap().len(),
+            1,
+            "expiry replaces, never grows, the entry"
+        );
         // Both are valid pooled clients; the point is that a fresh build happened.
         std::hint::black_box((first, rebuilt));
 
@@ -2750,10 +3195,15 @@ mod tests {
         let _ = client_for("http://127.0.0.1:7890", DEFAULT_UA);
         {
             let mut map = CLIENTS.lock().unwrap();
-            map.get_mut(&key).unwrap().built_at = Instant::now() - AUTO_PROXY_CLIENT_TTL - Duration::from_secs(1);
+            map.get_mut(&key).unwrap().built_at =
+                Instant::now() - AUTO_PROXY_CLIENT_TTL - Duration::from_secs(1);
         }
         let _ = client_for("http://127.0.0.1:7890", DEFAULT_UA);
-        assert_eq!(CLIENTS.lock().unwrap().len(), 2, "explicit proxy stays in the same single entry");
+        assert_eq!(
+            CLIENTS.lock().unwrap().len(),
+            2,
+            "explicit proxy stays in the same single entry"
+        );
         CLIENTS.lock().unwrap().clear();
     }
 
@@ -2781,7 +3231,11 @@ mod tests {
         // 首个 chunk 就超限：旧实现返回空串，现在是恰好 max_bytes 的前缀。
         let mut body = Vec::new();
         assert!(push_capped(&mut body, &vec![b'x'; 2_000], 512));
-        assert_eq!(body.len(), 512, "first large frame must not yield an empty page");
+        assert_eq!(
+            body.len(),
+            512,
+            "first large frame must not yield an empty page"
+        );
         assert!(!body.iter().any(|&b| b != b'x'));
 
         // 多帧累加到 cap：最后一帧只取剩余部分。
@@ -2809,7 +3263,10 @@ mod tests {
         JINA_FAILED_AT.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(!jina_circuit_open());
         mark_jina_failed();
-        assert!(JINA_FAILED_AT.load(std::sync::atomic::Ordering::Relaxed) > 0, "failure must stamp the circuit");
+        assert!(
+            JINA_FAILED_AT.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "failure must stamp the circuit"
+        );
         assert!(jina_circuit_open(), "failed Jina must be suppressed");
         // 一次可用响应才清零（对应 jina_attempt 成功分支的 store(0)）。
         JINA_FAILED_AT.store(0, std::sync::atomic::Ordering::Relaxed);

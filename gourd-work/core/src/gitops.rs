@@ -274,8 +274,16 @@ fn parse_branch_header(line: &str) -> (Option<String>, Option<String>, i64, i64)
             let b = b.trim();
             let u = u.trim();
             (
-                if b.is_empty() || b == "HEAD" { None } else { Some(b.to_string()) },
-                if u.is_empty() { None } else { Some(u.to_string()) },
+                if b.is_empty() || b == "HEAD" {
+                    None
+                } else {
+                    Some(b.to_string())
+                },
+                if u.is_empty() {
+                    None
+                } else {
+                    Some(u.to_string())
+                },
             )
         }
         None => {
@@ -283,7 +291,11 @@ fn parse_branch_header(line: &str) -> (Option<String>, Option<String>, i64, i64)
             let b = refs_part.trim();
             let b = b.strip_prefix("No commits yet on ").unwrap_or(b);
             let b = b.trim();
-            if b.is_empty() || b == "HEAD" || b.starts_with("(no branch)") || b.contains("(no branch)") {
+            if b.is_empty()
+                || b == "HEAD"
+                || b.starts_with("(no branch)")
+                || b.contains("(no branch)")
+            {
                 (None, None)
             } else {
                 (Some(b.to_string()), None)
@@ -368,7 +380,10 @@ fn invalidate_repo_cache(repo: &Path) {
 
 /// Current branch name, or `"master"` when detached/empty (Java parity).
 pub fn branch(repo: &Path) -> String {
-    let b = git(repo, &["branch", "--show-current"]).stdout.trim().to_string();
+    let b = git(repo, &["branch", "--show-current"])
+        .stdout
+        .trim()
+        .to_string();
     if b.is_empty() {
         "master".into()
     } else {
@@ -417,7 +432,11 @@ pub fn parse_porcelain(out: &str) -> (Vec<String>, Vec<String>, Vec<String>, Vec
 
         if x == "?" && y == "?" {
             untracked.push(path.clone());
-            files.push(FileEntry { path, status: "?".into(), entry_type: "U".into() });
+            files.push(FileEntry {
+                path,
+                status: "?".into(),
+                entry_type: "U".into(),
+            });
             continue;
         }
 
@@ -441,7 +460,11 @@ pub fn parse_porcelain(out: &str) -> (Vec<String>, Vec<String>, Vec<String>, Vec
         };
         // Bucket: staged changes are actionable as "unstage", otherwise "stage".
         let status = if x_set { "S" } else { "M" };
-        files.push(FileEntry { path, status: status.into(), entry_type: entry_type.into() });
+        files.push(FileEntry {
+            path,
+            status: status.into(),
+            entry_type: entry_type.into(),
+        });
     }
     (changed, staged, untracked, files)
 }
@@ -612,12 +635,17 @@ pub fn remote(repo: &Path) -> serde_json::Value {
     data.insert("hasRemote".into(), serde_json::json!(url.is_some()));
     data.insert(
         "remoteUrl".into(),
-        url.as_ref().map(|u| serde_json::json!(u)).unwrap_or(serde_json::Value::Null),
+        url.as_ref()
+            .map(|u| serde_json::json!(u))
+            .unwrap_or(serde_json::Value::Null),
     );
 
     data.insert(
         "upstream".into(),
-        bs.upstream.as_ref().map(|u| serde_json::json!(u)).unwrap_or(serde_json::Value::Null),
+        bs.upstream
+            .as_ref()
+            .map(|u| serde_json::json!(u))
+            .unwrap_or(serde_json::Value::Null),
     );
 
     // Ahead/behind only mean something once there is an upstream. Reaching the
@@ -812,7 +840,15 @@ pub fn diff(repo: &Path, staged: bool, path: Option<&str>) -> serde_json::Value 
 /// that one asks an LLM to write a commit message and lives in `server::git_api`.
 pub fn log(repo: &Path, limit: usize) -> serde_json::Value {
     let n = format!("-{}", limit.max(1));
-    let out = git(repo, &["log", &n, "--pretty=format:%H%x09%an%x09%ad%x09%s", "--date=iso"]);
+    let out = git(
+        repo,
+        &[
+            "log",
+            &n,
+            "--pretty=format:%H%x09%an%x09%ad%x09%s",
+            "--date=iso",
+        ],
+    );
     if !out.ok() {
         return serde_json::json!({ "code": 200, "data": { "ok": false, "error": out.message(), "commits": [] } });
     }
@@ -869,7 +905,11 @@ pub fn file_content(repo: &Path, path: &str, git_ref: &str) -> serde_json::Value
     if !is_safe_path(path) {
         return failure(400, "Invalid path");
     }
-    let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref };
+    let git_ref = if git_ref.trim().is_empty() {
+        "HEAD"
+    } else {
+        git_ref
+    };
     let spec = format!("{}:{}", git_ref, path);
     let out = git(repo, &["show", &spec]);
     if !out.ok() {
@@ -934,7 +974,11 @@ pub fn collect_diff_for_summary(repo: &Path, files: &[String]) -> (String, Strin
     let stat = format!(
         "{} 个文件{}",
         target.len(),
-        if target.len() < files.len() { "（仅前 15 个）" } else { "" }
+        if target.len() < files.len() {
+            "（仅前 15 个）"
+        } else {
+            ""
+        }
     );
     (combined, stat)
 }
@@ -1051,13 +1095,19 @@ mod tests {
     #[test]
     fn remote_url_falls_back_when_only_push_exists() {
         let out = "origin\tgit@github.com:a/b.git (push)\n";
-        assert_eq!(parse_remote_url(out), Some("git@github.com:a/b.git".to_string()));
+        assert_eq!(
+            parse_remote_url(out),
+            Some("git@github.com:a/b.git".to_string())
+        );
     }
 
     #[test]
     fn remote_url_space_separated_variant_is_parsed() {
         let out = "origin https://example.com/r.git (fetch)\n";
-        assert_eq!(parse_remote_url(out), Some("https://example.com/r.git".to_string()));
+        assert_eq!(
+            parse_remote_url(out),
+            Some("https://example.com/r.git".to_string())
+        );
     }
 
     #[test]
@@ -1076,13 +1126,13 @@ mod tests {
     }
 
     /* Regression tests for the porcelain v1 branch header. This function had zero
-       unit coverage, which is exactly why the bug below survived: git omits the
-       `[ahead/behind]` trailer when a tracked branch is exactly in sync
-       (`## main...origin/main` — verified against a real repo), and the old code
-       read that omission as "counts unknown" (-1). `remote()` then set
-       degraded=true, so the panel showed "sync status unknown" for the single most
-       common state and diverged from the Java kernel, whose `rev-list --count`
-       yields an explicit "0\t0". */
+    unit coverage, which is exactly why the bug below survived: git omits the
+    `[ahead/behind]` trailer when a tracked branch is exactly in sync
+    (`## main...origin/main` — verified against a real repo), and the old code
+    read that omission as "counts unknown" (-1). `remote()` then set
+    degraded=true, so the panel showed "sync status unknown" for the single most
+    common state and diverged from the Java kernel, whose `rev-list --count`
+    yields an explicit "0\t0". */
     #[test]
     fn branch_header_without_trailer_but_with_upstream_means_in_sync() {
         assert_eq!(
@@ -1091,7 +1141,12 @@ mod tests {
         );
         assert_eq!(
             parse_branch_header("## feature/x...origin/feature/x"),
-            (Some("feature/x".into()), Some("origin/feature/x".into()), 0, 0)
+            (
+                Some("feature/x".into()),
+                Some("origin/feature/x".into()),
+                0,
+                0
+            )
         );
     }
 
@@ -1114,8 +1169,14 @@ mod tests {
     #[test]
     fn branch_header_without_upstream_keeps_the_unknown_sentinel() {
         // Nothing to compare against, so the counts stay meaningless (-1), not 0.
-        assert_eq!(parse_branch_header("## main"), (Some("main".into()), None, -1, -1));
-        assert_eq!(parse_branch_header("## HEAD (no branch)"), (None, None, -1, -1));
+        assert_eq!(
+            parse_branch_header("## main"),
+            (Some("main".into()), None, -1, -1)
+        );
+        assert_eq!(
+            parse_branch_header("## HEAD (no branch)"),
+            (None, None, -1, -1)
+        );
         assert_eq!(
             parse_branch_header("## No commits yet on main"),
             (Some("main".into()), None, -1, -1)
@@ -1129,7 +1190,8 @@ mod tests {
     fn synced_upstream_header_does_not_mark_the_payload_degraded() {
         let (_, upstream, ahead, behind) = parse_branch_header("## main...origin/main");
         // remote() only sets degraded when an upstream exists yet a count is -1.
-        let degraded = upstream.is_some() && (ahead == REV_COUNT_UNKNOWN || behind == REV_COUNT_UNKNOWN);
+        let degraded =
+            upstream.is_some() && (ahead == REV_COUNT_UNKNOWN || behind == REV_COUNT_UNKNOWN);
         assert!(upstream.is_some(), "upstream must be detected");
         assert!(!degraded, "synced branch must not be reported as degraded");
     }
@@ -1195,7 +1257,10 @@ mod tests {
         let before = status(&dir);
         assert_eq!(before["data"]["gitAvailable"], true);
         assert_eq!(before["data"]["initialized"], true);
-        assert_eq!(before["data"]["untracked"], serde_json::json!(["probe.txt"]));
+        assert_eq!(
+            before["data"]["untracked"],
+            serde_json::json!(["probe.txt"])
+        );
 
         let staged = stage(&dir, "probe.txt");
         assert_eq!(staged["code"], 200, "got {}", staged);
@@ -1226,7 +1291,15 @@ mod tests {
         let v = status(&dir);
         assert_eq!(v["code"], 200);
         let d = &v["data"];
-        for key in ["gitAvailable", "initialized", "branch", "changed", "staged", "untracked", "files"] {
+        for key in [
+            "gitAvailable",
+            "initialized",
+            "branch",
+            "changed",
+            "staged",
+            "untracked",
+            "files",
+        ] {
             assert!(!d.get(key).is_none(), "missing field {}", key);
         }
         assert_eq!(d["gitAvailable"], true);
@@ -1246,7 +1319,10 @@ mod tests {
         assert_eq!(v["code"], 200, "got {}", v);
         assert_eq!(v["data"]["gitAvailable"], true);
         assert_eq!(v["data"]["initialized"], false);
-        assert_eq!(v["data"]["workspacePath"], serde_json::json!(dir.display().to_string()));
+        assert_eq!(
+            v["data"]["workspacePath"],
+            serde_json::json!(dir.display().to_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

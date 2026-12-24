@@ -12,4 +12,6 @@ pub mod registry;
 pub mod web;
 pub mod web_retry;
 
-pub use registry::{ToolRegistry, ToolSpec, ToolContext, ToolOutput, ToolGate, SuspendKind, SuspendRequest};
+pub use registry::{
+    SuspendKind, SuspendRequest, ToolContext, ToolGate, ToolOutput, ToolRegistry, ToolSpec,
+};

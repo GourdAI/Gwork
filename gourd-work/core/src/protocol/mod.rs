@@ -62,7 +62,10 @@ pub fn task_finished_preview(text: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let mut out: String = collapsed.chars().take(TASK_FINISHED_PREVIEW_CHARS).collect();
+    let mut out: String = collapsed
+        .chars()
+        .take(TASK_FINISHED_PREVIEW_CHARS)
+        .collect();
     if collapsed.chars().count() > TASK_FINISHED_PREVIEW_CHARS {
         out.push('…');
     }
@@ -230,22 +233,25 @@ impl Frame {
             .session(session)
             .with_phase(phase::THINKING);
         if turn_start_ms > 0 {
-            f = f.extra(
-                "args",
-                serde_json::json!({ "turnStartMs": turn_start_ms }),
-            );
+            f = f.extra("args", serde_json::json!({ "turnStartMs": turn_start_ms }));
         }
         f
     }
 
     /// Reasoning content delta.
     pub fn reason(session: &str, text: &str) -> Self {
-        Self::new("reason").session(session).text(text).with_phase(phase::THINKING)
+        Self::new("reason")
+            .session(session)
+            .text(text)
+            .with_phase(phase::THINKING)
     }
 
     /// Final answer text delta.
     pub fn text_delta(session: &str, text: &str) -> Self {
-        Self::new("text").session(session).text(text).with_phase(phase::TEXT)
+        Self::new("text")
+            .session(session)
+            .text(text)
+            .with_phase(phase::TEXT)
     }
 
     /// **Replace** the final answer already rendered for this run with `text`.
@@ -294,7 +300,12 @@ impl Frame {
     }
 
     /// Tool call started (with full args once known).
-    pub fn action_start(session: &str, tool_name: &str, action_id: &str, args: serde_json::Value) -> Self {
+    pub fn action_start(
+        session: &str,
+        tool_name: &str,
+        action_id: &str,
+        args: serde_json::Value,
+    ) -> Self {
         Self::new("action_start")
             .session(session)
             .tool(tool_name)
@@ -370,7 +381,12 @@ impl Frame {
     }
 
     /// Tool call completed but failed.
-    pub fn action_end_failed(session: &str, tool_name: &str, action_id: &str, result: &str) -> Self {
+    pub fn action_end_failed(
+        session: &str,
+        tool_name: &str,
+        action_id: &str,
+        result: &str,
+    ) -> Self {
         Self::new("action_end")
             .session(session)
             .tool(tool_name)
@@ -462,7 +478,14 @@ impl Frame {
         invocation_id: &str,
         background: bool,
     ) -> Self {
-        Self::agent_start_with_key(session, agent_name, description, invocation_id, background, None)
+        Self::agent_start_with_key(
+            session,
+            agent_name,
+            description,
+            invocation_id,
+            background,
+            None,
+        )
     }
 
     /// [`Frame::agent_start`] plus `args.bgKey`: the `bg_gate` registry key
@@ -498,6 +521,50 @@ impl Frame {
         f
     }
 
+    /// [`Frame::agent_start_with_key`] plus what the sub-agent will actually run
+    /// on: `args.model`, `args.effort` (`null` = no thinking field is sent) and
+    /// `args.effortSource` (`task` / `definition` / `default` /
+    /// `parent-ceiling` / `off` / `off-unavailable` / `model-limit` /
+    /// `provider-default`).
+    ///
+    /// Without them the resolved depth is invisible: neither the user nor the
+    /// delegating model can tell "the task asked for low" from "the kernel sent
+    /// nothing and the provider decided".
+    #[allow(clippy::too_many_arguments)]
+    pub fn agent_start_with_meta(
+        session: &str,
+        agent_name: &str,
+        description: &str,
+        invocation_id: &str,
+        background: bool,
+        bg_key: Option<&str>,
+        model: &str,
+        effort: Option<&str>,
+        effort_source: &str,
+    ) -> Self {
+        let mut args = serde_json::json!({
+            "agentName": agent_name,
+            "description": description,
+            "invocationId": invocation_id,
+            "model": model,
+            "effort": effort,
+            "effortSource": effort_source,
+        });
+        if let Some(k) = bg_key {
+            args["bgKey"] = serde_json::json!(k);
+        }
+        let mut f = Self::new("agent_start")
+            .session(session)
+            .tool(agent_name)
+            .text(description)
+            .extra("args", args)
+            .with_phase(phase::TOOL);
+        if background {
+            f = f.extra("background", serde_json::json!(true));
+        }
+        f
+    }
+
     /// Sub-agent progress heartbeat (background only; carries current tool name).
     ///
     /// Deliberately carries **no phase**. Java's `ofAgentProgress` documents why:
@@ -517,13 +584,16 @@ impl Frame {
             .session(session)
             .tool(agent_name)
             .text(description)
-            .extra("args", serde_json::json!({
-                "agentName": agent_name,
-                "description": description,
-                "toolName": tool_name,
-                "invocationId": invocation_id,
-                "background": true,
-            }))
+            .extra(
+                "args",
+                serde_json::json!({
+                    "agentName": agent_name,
+                    "description": description,
+                    "toolName": tool_name,
+                    "invocationId": invocation_id,
+                    "background": true,
+                }),
+            )
     }
 
     /// Sub-agent finished.
@@ -540,13 +610,16 @@ impl Frame {
             .session(session)
             .tool(agent_name)
             .text(description)
-            .extra("args", serde_json::json!({
-                "agentName": agent_name,
-                "description": description,
-                "success": success,
-                "resultSummary": result,
-                "invocationId": invocation_id,
-            }))
+            .extra(
+                "args",
+                serde_json::json!({
+                    "agentName": agent_name,
+                    "description": description,
+                    "success": success,
+                    "resultSummary": result,
+                    "invocationId": invocation_id,
+                }),
+            )
             .with_phase(phase::WAITING);
         if background {
             f = f.extra("background", serde_json::json!(true));
@@ -633,7 +706,10 @@ impl Frame {
         // the per-turn rows instead of showing a wall of zeros).
         if p.total_input > 0 || p.total_output > 0 {
             args.insert("totalInputTokens".into(), serde_json::json!(p.total_input));
-            args.insert("totalOutputTokens".into(), serde_json::json!(p.total_output));
+            args.insert(
+                "totalOutputTokens".into(),
+                serde_json::json!(p.total_output),
+            );
             if p.total_cache_creation > 0 {
                 args.insert(
                     "totalCacheCreation".into(),
@@ -641,7 +717,10 @@ impl Frame {
                 );
             }
             if p.total_cache_read > 0 {
-                args.insert("totalCacheRead".into(), serde_json::json!(p.total_cache_read));
+                args.insert(
+                    "totalCacheRead".into(),
+                    serde_json::json!(p.total_cache_read),
+                );
             }
             if p.total_messages > 0 {
                 args.insert("totalMessages".into(), serde_json::json!(p.total_messages));
@@ -653,7 +732,10 @@ impl Frame {
         // createdAt gate already apply, with no extra per-session state.
         if p.generation_ms > 0 && p.generated_tokens > 0 {
             args.insert("generationMs".into(), serde_json::json!(p.generation_ms));
-            args.insert("generatedTokens".into(), serde_json::json!(p.generated_tokens));
+            args.insert(
+                "generatedTokens".into(),
+                serde_json::json!(p.generated_tokens),
+            );
         }
         // Model first-token latency (request → first upstream frame, tool time
         // excluded). Rides in `args` alongside the decode-speed pair so it inherits
@@ -685,17 +767,15 @@ impl Frame {
         before_tokens: i64,
         after_tokens: i64,
     ) -> Self {
-        Self::new("context_compacted")
-            .session(session)
-            .extra(
-                "args",
-                serde_json::json!({
-                    "beforeMessages": before_messages,
-                    "afterMessages": after_messages,
-                    "beforeTokens": before_tokens,
-                    "afterTokens": after_tokens,
-                }),
-            )
+        Self::new("context_compacted").session(session).extra(
+            "args",
+            serde_json::json!({
+                "beforeMessages": before_messages,
+                "afterMessages": after_messages,
+                "beforeTokens": before_tokens,
+                "afterTokens": after_tokens,
+            }),
+        )
     }
 
     /// Live decode-speed + first-token-latency progress (transient, not persisted).
@@ -764,7 +844,13 @@ impl Frame {
     /// 【为什么 preview 在内核截断而不是传全文】通知栏只需要一行摘要；正文可能
     /// 数千字，经 device-link 推到手机既费流量又可能把通知栏撑爆。80 字与各端
     /// 通知 UI 的可见宽度匹配，且中英文各按字符（非字节）计数。
-    pub fn task_finished(session: &str, run_id: &str, status: &str, title: &str, preview: &str) -> Self {
+    pub fn task_finished(
+        session: &str,
+        run_id: &str,
+        status: &str,
+        title: &str,
+        preview: &str,
+    ) -> Self {
         Self::new(TASK_FINISHED)
             .session(session)
             .run(run_id)
@@ -784,17 +870,26 @@ impl Frame {
     /// finishing — pairing on it marked rows "done" the instant they
     /// started.) Transient (not persisted): on replay the task has long
     /// finished and a "running" row would be a lie.
-    pub fn bg_running(session: &str, action_id: &str, bg_key: &str, command: &str, status: &str) -> Self {
+    pub fn bg_running(
+        session: &str,
+        action_id: &str,
+        bg_key: &str,
+        command: &str,
+        status: &str,
+    ) -> Self {
         Self::new("bg_running")
             .session(session)
             .tool("bash")
             .text(command)
             .action(action_id)
-            .extra("args", serde_json::json!({
-                "bgKey": bg_key,
-                "command": command,
-                "status": status,
-            }))
+            .extra(
+                "args",
+                serde_json::json!({
+                    "bgKey": bg_key,
+                    "command": command,
+                    "status": status,
+                }),
+            )
     }
 
     /// A background **bash** task actually finished (exit / killed / Stop /
@@ -803,13 +898,13 @@ impl Frame {
     /// `args.exitCode` is the process exit code (or -1 when unknown, e.g.
     /// killed). Transient for the same reason as `bg_running`.
     pub fn bg_done(session: &str, bg_key: &str, exit_code: i32) -> Self {
-        Self::new("bg_done")
-            .session(session)
-            .tool("bash")
-            .extra("args", serde_json::json!({
+        Self::new("bg_done").session(session).tool("bash").extra(
+            "args",
+            serde_json::json!({
                 "bgKey": bg_key,
                 "exitCode": exit_code,
-            }))
+            }),
+        )
     }
 
     /// `await_tasks` / `bash_output` is **polling** for a background task.
@@ -824,10 +919,13 @@ impl Frame {
         Self::new("bg_polling")
             .session(session)
             .action(action_id)
-            .extra("args", serde_json::json!({
-                "tokens": tokens,
-                "waiting": waiting,
-            }))
+            .extra(
+                "args",
+                serde_json::json!({
+                    "tokens": tokens,
+                    "waiting": waiting,
+                }),
+            )
     }
 
     /// File-change ledger snapshot for one run (Java `WebChunk.ofFileChanges`).
@@ -862,7 +960,10 @@ impl Frame {
 
     /// Run failed with error.
     pub fn error(session: &str, message: &str) -> Self {
-        Self::new("error").session(session).text(message).with_phase(phase::DONE)
+        Self::new("error")
+            .session(session)
+            .text(message)
+            .with_phase(phase::DONE)
     }
 
     /// Run failed with error, **and the partial output of the failed attempt
@@ -916,8 +1017,14 @@ impl Frame {
             .extra("model", serde_json::json!(model))
             .extra("inputTokens", serde_json::json!(input))
             .extra("outputTokens", serde_json::json!(output))
-            .extra("totalTokens", serde_json::json!(input.saturating_add(output)))
-            .extra("cacheReadTokens", serde_json::json!(usage.effective_cache_read()))
+            .extra(
+                "totalTokens",
+                serde_json::json!(input.saturating_add(output)),
+            )
+            .extra(
+                "cacheReadTokens",
+                serde_json::json!(usage.effective_cache_read()),
+            )
             .extra(
                 "cacheCreationTokens",
                 serde_json::json!(usage.cache_creation_tokens),
@@ -1064,7 +1171,10 @@ mod tests {
         assert_eq!(plain["sessionId"], "work-1");
         assert_eq!(plain["eventSeq"], 3);
         assert!(plain.get("actionId").is_none(), "no actionId when None");
-        assert!(plain.get("approved").is_none(), "legacy wording when decision unknown");
+        assert!(
+            plain.get("approved").is_none(),
+            "legacy wording when decision unknown"
+        );
 
         let ok: serde_json::Value = serde_json::from_str(
             &Frame::hitl_released_with("work-1", Some("act-9"), Some(true))
@@ -1094,7 +1204,14 @@ mod tests {
     #[test]
     fn task_finished_frame_wire_shape() {
         let v: serde_json::Value = serde_json::from_str(
-            &Frame::task_finished("work-1", "run-7", task_status::COMPLETED, "修复登录", "已完成…").to_json(),
+            &Frame::task_finished(
+                "work-1",
+                "run-7",
+                task_status::COMPLETED,
+                "修复登录",
+                "已完成…",
+            )
+            .to_json(),
         )
         .unwrap();
         assert_eq!(v["type"], "session_task_finished");
@@ -1103,7 +1220,10 @@ mod tests {
         assert_eq!(v["status"], "completed");
         assert_eq!(v["title"], "修复登录");
         assert_eq!(v["preview"], "已完成…");
-        assert!(v.get("eventSeq").is_none(), "must not consume a session seq");
+        assert!(
+            v.get("eventSeq").is_none(),
+            "must not consume a session seq"
+        );
         assert!(v.get("phase").is_none(), "not a stream frame");
 
         let suspended: serde_json::Value = serde_json::from_str(
@@ -1122,14 +1242,20 @@ mod tests {
     /// twice.
     #[test]
     fn text_replace_frame_wire_shape() {
-        let v: serde_json::Value =
-            serde_json::from_str(&Frame::text_replace("work-1", "## 完成\n全绿。").seq(7).to_json())
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &Frame::text_replace("work-1", "## 完成\n全绿。")
+                .seq(7)
+                .to_json(),
+        )
+        .unwrap();
         assert_eq!(v["type"], "text_replace");
         assert_eq!(v["sessionId"], "work-1");
         assert_eq!(v["eventSeq"], 7);
         assert_eq!(v["text"], "## 完成\n全绿。");
-        assert_eq!(v["phase"], "text", "must carry the text phase, not be metadata");
+        assert_eq!(
+            v["phase"], "text",
+            "must carry the text phase, not be metadata"
+        );
         assert!(v.get("seqs").is_none(), "not a coalesced delta line");
     }
 
@@ -1147,7 +1273,11 @@ mod tests {
         assert!(cut.ends_with('…'));
 
         let exactly = "a".repeat(TASK_FINISHED_PREVIEW_CHARS);
-        assert_eq!(task_finished_preview(&exactly), exactly, "no ellipsis when nothing was cut");
+        assert_eq!(
+            task_finished_preview(&exactly),
+            exactly,
+            "no ellipsis when nothing was cut"
+        );
 
         assert_eq!(task_finished_preview(""), "");
         assert_eq!(task_finished_preview("   \n\t "), "");
@@ -1173,13 +1303,10 @@ mod tests {
             "filePaths": ["uploads/b.txt"],
         });
         let v: serde_json::Value = serde_json::from_str(
-            &Frame::steer_applied(
-                "work-x",
-                serde_json::json!({ "count": 1, "items": [item] }),
-            )
-            .run("run-1")
-            .seq(7)
-            .to_json(),
+            &Frame::steer_applied("work-x", serde_json::json!({ "count": 1, "items": [item] }))
+                .run("run-1")
+                .seq(7)
+                .to_json(),
         )
         .unwrap();
 
@@ -1223,11 +1350,15 @@ mod tests {
     #[test]
     fn action_draft_frame_carries_the_skeleton_contract() {
         let v: serde_json::Value =
-            serde_json::from_str(&Frame::action_draft("work-x", "write", "call_1").to_json()).unwrap();
+            serde_json::from_str(&Frame::action_draft("work-x", "write", "call_1").to_json())
+                .unwrap();
         assert_eq!(v["type"], "action_draft");
         assert_eq!(v["sessionId"], "work-x");
         assert_eq!(v["toolName"], "write", "the skeleton shows the tool name");
-        assert_eq!(v["actionId"], "call_1", "pairs with action_start for in-place takeover");
+        assert_eq!(
+            v["actionId"], "call_1",
+            "pairs with action_start for in-place takeover"
+        );
         // The skeleton is built before any argument byte exists, so the frame must
         // not carry args: the frontend passes an empty string to the shared card
         // template for exactly this case.
@@ -1245,7 +1376,8 @@ mod tests {
     #[test]
     fn action_draft_frame_advances_the_phase_to_tool() {
         let v: serde_json::Value =
-            serde_json::from_str(&Frame::action_draft("work-x", "write", "call_1").to_json()).unwrap();
+            serde_json::from_str(&Frame::action_draft("work-x", "write", "call_1").to_json())
+                .unwrap();
         assert_eq!(v["phase"], phase::TOOL);
     }
 
@@ -1262,7 +1394,8 @@ mod tests {
         let args: serde_json::Value =
             serde_json::from_str(&Frame::action_args("s", id, 128).to_json()).unwrap();
         let start: serde_json::Value = serde_json::from_str(
-            &Frame::action_start("s", "write", id, serde_json::json!({"file_path": "a.txt"})).to_json(),
+            &Frame::action_start("s", "write", id, serde_json::json!({"file_path": "a.txt"}))
+                .to_json(),
         )
         .unwrap();
         assert_eq!(draft["actionId"], args["actionId"]);
@@ -1289,7 +1422,8 @@ mod tests {
             "possiblyIncomplete": false,
         });
         let v: serde_json::Value =
-            serde_json::from_str(&Frame::file_changes("work-x", "run-1", summary).to_json()).unwrap();
+            serde_json::from_str(&Frame::file_changes("work-x", "run-1", summary).to_json())
+                .unwrap();
 
         assert_eq!(v["type"], "file_changes");
         assert_eq!(v["runId"], "run-1", "the card is keyed by runId");
@@ -1326,8 +1460,12 @@ mod tests {
     #[test]
     fn file_changes_summary_with_no_files_keeps_files_an_array() {
         let v: serde_json::Value = serde_json::from_str(
-            &Frame::file_changes("work-x", "run-1", serde_json::json!({"files": [], "fileCount": 0}))
-                .to_json(),
+            &Frame::file_changes(
+                "work-x",
+                "run-1",
+                serde_json::json!({"files": [], "fileCount": 0}),
+            )
+            .to_json(),
         )
         .unwrap();
         assert!(v["args"]["files"].is_array());
@@ -1356,7 +1494,8 @@ mod tests {
             generated_tokens: 320,
             ttft_ms: Some(1_690),
         };
-        let v: serde_json::Value = serde_json::from_str(&Frame::context_size("work-x", &p).to_json()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&Frame::context_size("work-x", &p).to_json()).unwrap();
         assert_eq!(v["type"], "context_size");
         // ring numerator = input + output
         assert_eq!(v["totalTokens"], 320);
@@ -1389,7 +1528,8 @@ mod tests {
             output_tokens: 6,
             ..Default::default()
         };
-        let v: serde_json::Value = serde_json::from_str(&Frame::context_size("work-x", &p).to_json()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&Frame::context_size("work-x", &p).to_json()).unwrap();
         assert_eq!(v["totalTokens"], 11);
         let args = v["args"].as_object().unwrap();
         assert!(!args.contains_key("totalInputTokens"));
@@ -1406,15 +1546,28 @@ mod tests {
     #[test]
     fn context_size_ttft_only_when_the_model_responded() {
         let none_frame: serde_json::Value = serde_json::from_str(
-            &Frame::context_size("work-x", &ContextSizePayload { ttft_ms: None, ..Default::default() }).to_json(),
+            &Frame::context_size(
+                "work-x",
+                &ContextSizePayload {
+                    ttft_ms: None,
+                    ..Default::default()
+                },
+            )
+            .to_json(),
         )
         .unwrap();
-        assert!(!none_frame["args"].as_object().unwrap().contains_key("ttftMs"));
+        assert!(!none_frame["args"]
+            .as_object()
+            .unwrap()
+            .contains_key("ttftMs"));
 
         let some_frame: serde_json::Value = serde_json::from_str(
             &Frame::context_size(
                 "work-x",
-                &ContextSizePayload { ttft_ms: Some(0), ..Default::default() },
+                &ContextSizePayload {
+                    ttft_ms: Some(0),
+                    ..Default::default()
+                },
             )
             .to_json(),
         )
@@ -1452,12 +1605,16 @@ mod tests {
         assert_eq!(v["generatedTokens"], 42);
         assert_eq!(v["ttftMs"], 1_690);
         assert_eq!(v["live"], true);
-        assert!(v.get("phase").is_none(), "progress frames must not advance the phase");
+        assert!(
+            v.get("phase").is_none(),
+            "progress frames must not advance the phase"
+        );
 
         // The first-visible-delta frame has no speed yet: 0/0 must be sent as
         // real zeros (not omitted), so the frontend knows TTFT is latched.
         let first: serde_json::Value =
-            serde_json::from_str(&Frame::tps_progress("work-x", 0, 0, Some(860)).to_json()).unwrap();
+            serde_json::from_str(&Frame::tps_progress("work-x", 0, 0, Some(860)).to_json())
+                .unwrap();
         assert_eq!(first["generationMs"], 0);
         assert_eq!(first["generatedTokens"], 0);
         assert_eq!(first["ttftMs"], 860);
@@ -1473,12 +1630,16 @@ mod tests {
     /// conversation's phase state machine from a purely passive marker frame.
     #[test]
     fn context_compacted_frame_carries_the_divider_contract() {
-        let v: serde_json::Value =
-            serde_json::from_str(&Frame::context_compacted("work-x", 40, 12, 90_000, 30_000).to_json())
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &Frame::context_compacted("work-x", 40, 12, 90_000, 30_000).to_json(),
+        )
+        .unwrap();
         assert_eq!(v["type"], "context_compacted");
         assert_eq!(v["sessionId"], "work-x");
-        assert!(v.get("phase").is_none(), "a passive marker must not advance the phase");
+        assert!(
+            v.get("phase").is_none(),
+            "a passive marker must not advance the phase"
+        );
         // The frontend reads these four through `chunk.args.*`.
         assert_eq!(v["args"]["beforeMessages"], 40);
         assert_eq!(v["args"]["afterMessages"], 12);
@@ -1529,12 +1690,14 @@ mod tests {
     /// "absent means success" wire contract the structured flag was built on.
     #[test]
     fn action_end_success_has_no_failed_flag() {
-        let v: serde_json::Value = serde_json::from_str(
-            &Frame::action_end("work-x", "bash", "call_ok", "done").to_json(),
-        )
-        .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&Frame::action_end("work-x", "bash", "call_ok", "done").to_json())
+                .unwrap();
 
-        assert!(v.get("failed").is_none(), "成功帧不得带 failed 字段（连 false 也不应有）");
+        assert!(
+            v.get("failed").is_none(),
+            "成功帧不得带 failed 字段（连 false 也不应有）"
+        );
         assert_eq!(v["type"], "action_end");
     }
 
@@ -1549,12 +1712,16 @@ mod tests {
     /// invented by the round trip.
     #[test]
     fn failed_flag_survives_json_round_trip() {
-        let failed_line = Frame::action_end_failed("work-x", "bash", "call_failed", "boom").to_json();
+        let failed_line =
+            Frame::action_end_failed("work-x", "bash", "call_failed", "boom").to_json();
         let failed_once: serde_json::Value = serde_json::from_str(&failed_line).unwrap();
         let failed_rewritten = serde_json::to_string(&failed_once).unwrap();
         let failed_twice: serde_json::Value = serde_json::from_str(&failed_rewritten).unwrap();
         assert_eq!(failed_once["failed"], true, "第一次解析必须保留顶层 failed");
-        assert_eq!(failed_twice["failed"], true, "整行往返后 failed 不得丢失或下沉到 extra");
+        assert_eq!(
+            failed_twice["failed"], true,
+            "整行往返后 failed 不得丢失或下沉到 extra"
+        );
         assert!(failed_twice.get("extra").is_none());
 
         let ok_line = Frame::action_end("work-x", "bash", "call_ok", "ok").to_json();
@@ -1562,7 +1729,10 @@ mod tests {
         let ok_rewritten = serde_json::to_string(&ok_once).unwrap();
         let ok_twice: serde_json::Value = serde_json::from_str(&ok_rewritten).unwrap();
         assert!(ok_once.get("failed").is_none());
-        assert!(ok_twice.get("failed").is_none(), "成功帧往返后不得凭空出现 failed 字段");
+        assert!(
+            ok_twice.get("failed").is_none(),
+            "成功帧往返后不得凭空出现 failed 字段"
+        );
     }
 
     /// 【2026-12-18 回归锁 · 用户报障「定时任务怎么在对话里面，我都选了工作空间」】
@@ -1579,21 +1749,29 @@ mod tests {
     #[test]
     fn loop_user_input_frame_carries_workspace_root() {
         let bound: serde_json::Value = serde_json::from_str(
-            &Frame::user_input_in("work-ab12", "跑一次巡检", "loop", Some("D:/proj/gwork")).to_json(),
+            &Frame::user_input_in("work-ab12", "跑一次巡检", "loop", Some("D:/proj/gwork"))
+                .to_json(),
         )
         .unwrap();
         assert_eq!(bound["type"], "user_input");
         assert_eq!(bound["sessionId"], "work-ab12");
         assert_eq!(bound["text"], "跑一次巡检");
-        assert_eq!(bound["toolName"], "loop", "toolName 必须是小写 loop（前端按它识别定时任务帧）");
-        assert_eq!(bound["root"], "D:/proj/gwork", "root 必须扁平在顶层，前端读 chunk.root");
+        assert_eq!(
+            bound["toolName"], "loop",
+            "toolName 必须是小写 loop（前端按它识别定时任务帧）"
+        );
+        assert_eq!(
+            bound["root"], "D:/proj/gwork",
+            "root 必须扁平在顶层，前端读 chunk.root"
+        );
         assert!(bound.get("extra").is_none(), "root 不得下沉成 extra 子对象");
 
         // 未绑定 / 空串 / 纯空白：一律不写 root 键，而不是写一个空串。
         for root in [None, Some(""), Some("   ")] {
-            let v: serde_json::Value =
-                serde_json::from_str(&Frame::user_input_in("work-cd34", "t", "loop", root).to_json())
-                    .unwrap();
+            let v: serde_json::Value = serde_json::from_str(
+                &Frame::user_input_in("work-cd34", "t", "loop", root).to_json(),
+            )
+            .unwrap();
             assert!(
                 v.get("root").is_none(),
                 "root={root:?} 时不得写出 root 键（前端应退化为普通登记）"
@@ -1604,7 +1782,11 @@ mod tests {
         let legacy: serde_json::Value =
             serde_json::from_str(&Frame::user_input("work-1", "t", "loop").to_json()).unwrap();
         let new: serde_json::Value =
-            serde_json::from_str(&Frame::user_input_in("work-1", "t", "loop", None).to_json()).unwrap();
-        assert_eq!(legacy, new, "user_input_in(None) 必须与 user_input 完全同形");
+            serde_json::from_str(&Frame::user_input_in("work-1", "t", "loop", None).to_json())
+                .unwrap();
+        assert_eq!(
+            legacy, new,
+            "user_input_in(None) 必须与 user_input 完全同形"
+        );
     }
 }

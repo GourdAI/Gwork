@@ -156,7 +156,10 @@ pub struct WriteOutcome {
 
 impl WriteOutcome {
     fn rejected() -> Self {
-        Self { written: false, waiter: None }
+        Self {
+            written: false,
+            waiter: None,
+        }
     }
 }
 
@@ -306,7 +309,10 @@ pub fn set(c: OfficialCredential) -> WriteOutcome {
         // 别的线程在持写锁期间 panic 不应让后续登录永久失效。
         Err(poisoned) => apply_credential(&mut poisoned.into_inner(), c),
     }
-    WriteOutcome { written: true, waiter: fire_change_hook() }
+    WriteOutcome {
+        written: true,
+        waiter: fire_change_hook(),
+    }
 }
 
 /// 条件写入：仅当代际仍等于 `expected` 时才写。
@@ -335,7 +341,10 @@ pub fn set_if(expected: u64, c: OfficialCredential) -> WriteOutcome {
         }
     };
     debug_assert!(written, "set_if reaches here only after a successful write");
-    WriteOutcome { written, waiter: fire_change_hook() }
+    WriteOutcome {
+        written,
+        waiter: fire_change_hook(),
+    }
 }
 
 /// 只替换内存快照里的**模型列表**，不碰 key、不推进代际、不动失效闭环计数。
@@ -362,12 +371,18 @@ pub fn update_models_if(
 ) -> WriteOutcome {
     let changed = match slot().write() {
         Ok(mut guard) => apply_models(&mut guard, expected_generation, user_id, models),
-        Err(poisoned) => {
-            apply_models(&mut poisoned.into_inner(), expected_generation, user_id, models)
-        }
+        Err(poisoned) => apply_models(
+            &mut poisoned.into_inner(),
+            expected_generation,
+            user_id,
+            models,
+        ),
     };
     if changed {
-        WriteOutcome { written: true, waiter: fire_change_hook() }
+        WriteOutcome {
+            written: true,
+            waiter: fire_change_hook(),
+        }
     } else {
         WriteOutcome::rejected()
     }
@@ -439,7 +454,10 @@ pub fn clear() -> WriteOutcome {
     }
     // 登出/撤销后内核必须把官方模型从 settings.models 里摘掉，否则聊天
     // 下拉会继续展示调不通的模型。
-    WriteOutcome { written: true, waiter: fire_change_hook() }
+    WriteOutcome {
+        written: true,
+        waiter: fire_change_hook(),
+    }
 }
 
 /// 当前代际，供 prime 开始时记录、结束前 `set_if` 复核。
@@ -661,14 +679,19 @@ mod tests {
         assert!(!is_ready());
         assert!(models().is_empty());
 
-        set(fixture("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN"));
+        set(fixture(
+            "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN",
+        ));
         let c = get().expect("snapshot must survive in process memory");
         assert_eq!(c.user_id, 42);
         assert_eq!(c.username, "alice");
         assert_eq!(c.base_url, OFFICIAL_BASE_URL);
         assert_eq!(c.models.len(), 1);
         assert_eq!(c.models[0].id, "gpt-official");
-        assert_eq!(key().as_deref(), Some("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN"));
+        assert_eq!(
+            key().as_deref(),
+            Some("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN")
+        );
         assert!(is_ready());
         assert_eq!(models().len(), 1);
         assert_eq!(status(), (true, "alice".to_string(), 1, base_url()));
@@ -747,7 +770,9 @@ mod tests {
 
         let fires = Arc::new(AtomicUsize::new(0));
         let counter = fires.clone();
-        set_refresh_hook(Arc::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
+        set_refresh_hook(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
 
         report_auth_failure();
         assert!(is_stale(), "auth failure must mark the credential stale");
@@ -758,7 +783,11 @@ mod tests {
         // 节流窗口内连续 401 不重复 spawn 重取。
         report_auth_failure();
         report_auth_failure();
-        assert_eq!(fires.load(Ordering::SeqCst), 1, "throttle suppresses repeat refresh");
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            1,
+            "throttle suppresses repeat refresh"
+        );
 
         // 重取成功 → set 清 stale 并换上新 key。
         set(fixture("rotated-key"));
@@ -782,7 +811,9 @@ mod tests {
 
         let fires = Arc::new(AtomicUsize::new(0));
         let counter = fires.clone();
-        set_refresh_hook(Arc::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
+        set_refresh_hook(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
 
         set(fixture("same-key-forever"));
         // 每次 set 都会清零节流，模拟「重取成功但 key 没变」的真实循环。
@@ -796,11 +827,18 @@ mod tests {
             );
             set(fixture("same-key-forever"));
         }
-        assert!(refresh_circuit_open(), "circuit must open after repeated unchanged refetch");
+        assert!(
+            refresh_circuit_open(),
+            "circuit must open after repeated unchanged refetch"
+        );
         // 熔断后即使节流被清零也不再触发回调，后台不会被无限打。
         report_auth_failure();
         report_auth_failure();
-        assert_eq!(fires.load(Ordering::SeqCst), 2, "circuit stops further refetch");
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            2,
+            "circuit stops further refetch"
+        );
         // stale 仍保留：手动刷新/重新登录这条路不能被熔断堵死。
         assert!(is_stale());
         clear();
@@ -815,7 +853,9 @@ mod tests {
         clear();
         let fires = Arc::new(AtomicUsize::new(0));
         let counter = fires.clone();
-        set_refresh_hook(Arc::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
+        set_refresh_hook(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
 
         set(fixture("rotating-1"));
         for i in 0..4 {
@@ -826,7 +866,11 @@ mod tests {
             !refresh_circuit_open(),
             "a genuinely rotating key must never trip the circuit"
         );
-        assert_eq!(fires.load(Ordering::SeqCst), 4, "every real rotation refetches");
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            4,
+            "every real rotation refetches"
+        );
 
         // clear()（重新登录）复位熔断，新会话重新获得完整自愈机会。
         set(fixture("stuck-key"));
@@ -849,7 +893,9 @@ mod tests {
         // 人为置 stale（经上报），clear 必须同时复位。
         let counter = Arc::new(AtomicUsize::new(0));
         let c = counter.clone();
-        set_refresh_hook(Arc::new(move || { c.fetch_add(1, Ordering::SeqCst); }));
+        set_refresh_hook(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }));
         report_auth_failure();
         assert!(is_stale());
         clear();
@@ -861,7 +907,10 @@ mod tests {
     // ── 模型列表增量同步（后台上新模型 → 桌面端自动跟上）────────────
 
     fn model(id: &str) -> OfficialModel {
-        OfficialModel { id: id.to_string(), owned_by: "gwork".to_string() }
+        OfficialModel {
+            id: id.to_string(),
+            owned_by: "gwork".to_string(),
+        }
     }
 
     /// 轮询到的列表变了：key 不动、代际不动、物化回调触发一次，
@@ -887,17 +936,38 @@ mod tests {
 
         let outcome = update_models(42, vec![model("gpt-official"), model("brand-new")]);
         assert!(outcome.written, "a changed list must be written");
-        let waiter = outcome.waiter.expect("the hook hands back a waiter for this materialization");
-        let hook_waiter = last_waiter.lock().unwrap().clone().expect("hook must have been called");
+        let waiter = outcome
+            .waiter
+            .expect("the hook hands back a waiter for this materialization");
+        let hook_waiter = last_waiter
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("hook must have been called");
         assert!(
             Arc::ptr_eq(&waiter, &hook_waiter),
             "the returned waiter must be the one this very materialization handed out"
         );
-        assert_eq!(fires.load(Ordering::SeqCst), 1, "a changed list must re-materialize once");
-        assert_eq!(generation(), gen, "list swap must not advance the generation");
-        assert_eq!(key().as_deref(), Some("stable-key"), "key must be untouched");
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            1,
+            "a changed list must re-materialize once"
+        );
+        assert_eq!(
+            generation(),
+            gen,
+            "list swap must not advance the generation"
+        );
+        assert_eq!(
+            key().as_deref(),
+            Some("stable-key"),
+            "key must be untouched"
+        );
         let ids: Vec<String> = models().into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec!["gpt-official".to_string(), "brand-new".to_string()]);
+        assert_eq!(
+            ids,
+            vec!["gpt-official".to_string(), "brand-new".to_string()]
+        );
         clear();
         reset_change_hook();
     }
@@ -909,12 +979,19 @@ mod tests {
         clear();
         let fires = Arc::new(AtomicUsize::new(0));
         let counter = fires.clone();
-        set_change_hook(Arc::new(move || { counter.fetch_add(1, Ordering::SeqCst); None }));
+        set_change_hook(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            None
+        }));
         set(fixture("stable-key"));
         fires.store(0, Ordering::SeqCst);
 
         assert!(!update_models(42, vec![model("gpt-official")]).written);
-        assert_eq!(fires.load(Ordering::SeqCst), 0, "unchanged list must not rewrite settings.json");
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            0,
+            "unchanged list must not rewrite settings.json"
+        );
         clear();
         reset_change_hook();
     }
@@ -925,7 +1002,10 @@ mod tests {
         let _guard = test_lock();
         clear();
         assert!(!update_models(42, vec![model("ghost")]).written);
-        assert!(get().is_none(), "a model list alone must never create a credential");
+        assert!(
+            get().is_none(),
+            "a model list alone must never create a credential"
+        );
         assert!(!is_ready());
         assert!(models().is_empty());
     }
@@ -937,8 +1017,14 @@ mod tests {
         clear();
         set(fixture("key-of-42"));
         let gen = generation();
-        assert!(!update_models_if(gen, 7, vec![model("other-account")]).written, "wrong user must be refused");
-        assert!(!update_models_if(gen + 1, 42, vec![model("stale-gen")]).written, "stale generation must be refused");
+        assert!(
+            !update_models_if(gen, 7, vec![model("other-account")]).written,
+            "wrong user must be refused"
+        );
+        assert!(
+            !update_models_if(gen + 1, 42, vec![model("stale-gen")]).written,
+            "stale generation must be refused"
+        );
         assert_eq!(models().len(), 1);
         assert_eq!(models()[0].id, "gpt-official");
         clear();
@@ -955,8 +1041,14 @@ mod tests {
         assert!(!refresh_circuit_open());
 
         assert!(update_models(42, vec![model("a"), model("b")]).written);
-        assert!(is_stale(), "a list swap must not silently clear the stale flag");
-        assert!(!refresh_circuit_open(), "and must not move the circuit counter either");
+        assert!(
+            is_stale(),
+            "a list swap must not silently clear the stale flag"
+        );
+        assert!(
+            !refresh_circuit_open(),
+            "and must not move the circuit counter either"
+        );
         clear();
     }
 
@@ -985,13 +1077,27 @@ mod tests {
             Some(waiter)
         }));
 
-        let waiter = set(fixture("k")).waiter.expect("set must hand back this materialization's waiter");
+        let waiter = set(fixture("k"))
+            .waiter
+            .expect("set must hand back this materialization's waiter");
         assert_eq!(fires.load(Ordering::SeqCst), 1);
-        assert_eq!(finished.load(Ordering::SeqCst), 0, "materialization is still in flight");
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            0,
+            "materialization is still in flight"
+        );
 
         wait_materialized(Some(waiter)).await;
-        assert_eq!(finished.load(Ordering::SeqCst), 1, "wait must return only after the task ended");
-        assert_eq!(fires.load(Ordering::SeqCst), 1, "waiting must not enqueue another materialization");
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            1,
+            "wait must return only after the task ended"
+        );
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            1,
+            "waiting must not enqueue another materialization"
+        );
         clear();
         reset_change_hook();
     }
@@ -1022,12 +1128,21 @@ mod tests {
         }));
 
         let waiter_a = set(fixture("k")).waiter.expect("A must hand back a waiter");
-        let _waiter_b = set(fixture("k-2")).waiter.expect("B must hand back a waiter");
-        assert_eq!(fires.load(Ordering::SeqCst), 2, "both writers fired the hook");
+        let _waiter_b = set(fixture("k-2"))
+            .waiter
+            .expect("B must hand back a waiter");
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            2,
+            "both writers fired the hook"
+        );
 
-        tokio::time::timeout(std::time::Duration::from_millis(500), wait_materialized(Some(waiter_a)))
-            .await
-            .expect("A must wait on ITS OWN waiter, not on the later one that never completes");
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            wait_materialized(Some(waiter_a)),
+        )
+        .await
+        .expect("A must wait on ITS OWN waiter, not on the later one that never completes");
         clear();
         reset_change_hook();
     }
@@ -1047,9 +1162,12 @@ mod tests {
         let returned = set(fixture("k")).waiter.expect("hook hands back a waiter");
 
         // 任务早已同步 notify；这里必须立即返回而不是等一个不会来的信号。
-        tokio::time::timeout(std::time::Duration::from_millis(500), wait_materialized(Some(returned)))
-            .await
-            .expect("a late waiter must not hang");
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            wait_materialized(Some(returned)),
+        )
+        .await
+        .expect("a late waiter must not hang");
         clear();
         reset_change_hook();
     }
@@ -1062,11 +1180,20 @@ mod tests {
         clear();
         set_change_hook(Arc::new(|| None));
         let outcome = set(fixture("k"));
-        assert!(outcome.written, "the snapshot is written even when nothing is materialized");
-        assert!(outcome.waiter.is_none(), "a hook returning None must yield no waiter");
-        tokio::time::timeout(std::time::Duration::from_millis(500), wait_materialized(outcome.waiter))
-            .await
-            .expect("no waiter means nothing to wait for");
+        assert!(
+            outcome.written,
+            "the snapshot is written even when nothing is materialized"
+        );
+        assert!(
+            outcome.waiter.is_none(),
+            "a hook returning None must yield no waiter"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            wait_materialized(outcome.waiter),
+        )
+        .await
+        .expect("no waiter means nothing to wait for");
         clear();
         reset_change_hook();
     }

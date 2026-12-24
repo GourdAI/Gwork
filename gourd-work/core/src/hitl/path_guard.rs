@@ -32,8 +32,8 @@
 //!
 //! ## Known gaps (deliberate, tracked)
 //!
-//! * `team/mod.rs` and `server/loop_runner.rs` hardcode `hitl_approved: true`,
-//!   so sub-agents and loop tasks bypass this gate entirely. Fixing that is a
+//! * `team/mod.rs` and `server/scheduled_runner.rs` hardcode `hitl_approved: true`,
+//!   so sub-agents and scheduled tasks bypass this gate entirely. Fixing that is a
 //!   separate change (it needs per-invocation decision caching, not a run-level
 //!   flag) — see the HITL alignment report.
 //! * `write`/`edit` tools do not go through here; they have their own boundary
@@ -88,7 +88,13 @@ impl Verdict {
 
 impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{} → {}", if self.write { "W " } else { "R " }, self.verb, self.target)
+        write!(
+            f,
+            "{}{} → {}",
+            if self.write { "W " } else { "R " },
+            self.verb,
+            self.target
+        )
     }
 }
 
@@ -134,7 +140,10 @@ pub fn default_exempt_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
 
     // --- system temp ---
-    add_absolute(&mut roots, &[std::env::temp_dir().to_string_lossy().into_owned()]);
+    add_absolute(
+        &mut roots,
+        &[std::env::temp_dir().to_string_lossy().into_owned()],
+    );
     add_absolute(
         &mut roots,
         &[
@@ -180,30 +189,86 @@ pub fn default_exempt_roots() -> Vec<PathBuf> {
 /// re-downloaded or regenerated if deleted.
 const HOME_CACHE_DIRS: &[&str] = &[
     // JVM ecosystem
-    ".m2", ".m2/repository", ".m2/wrapper", ".gradle", ".gradle/caches",
-    ".ivy2", ".sbt", ".javafx", ".jdk",
+    ".m2",
+    ".m2/repository",
+    ".m2/wrapper",
+    ".gradle",
+    ".gradle/caches",
+    ".ivy2",
+    ".sbt",
+    ".javafx",
+    ".jdk",
     // Node ecosystem
-    ".npm", ".yarn", ".yarn-cache", ".pnpm-store", ".pnpm-state", ".bun", ".deno",
-    ".nvm", ".volta", ".node-gyp", ".electron", ".electron-gyp", ".cache",
+    ".npm",
+    ".yarn",
+    ".yarn-cache",
+    ".pnpm-store",
+    ".pnpm-state",
+    ".bun",
+    ".deno",
+    ".nvm",
+    ".volta",
+    ".node-gyp",
+    ".electron",
+    ".electron-gyp",
+    ".cache",
     // Other languages / package managers
-    ".cargo", ".rustup", ".gem", ".bundle", ".composer", ".pub-cache", ".nuget",
-    ".dotnet", ".pyenv", ".local/share/pip", ".local/share/uv", ".local/share/virtualenvs",
-    ".local/share/pypoetry", ".local/share/coursier", ".pip", ".conda", ".pkgs",
-    ".mono", ".cocoapods", ".android", ".android/cache", ".android/avd",
-    ".oracle_jre_usage", ".openjfx", ".swt", ".tooling",
-    "go/pkg", "go/build", "sdk",
+    ".cargo",
+    ".rustup",
+    ".gem",
+    ".bundle",
+    ".composer",
+    ".pub-cache",
+    ".nuget",
+    ".dotnet",
+    ".pyenv",
+    ".local/share/pip",
+    ".local/share/uv",
+    ".local/share/virtualenvs",
+    ".local/share/pypoetry",
+    ".local/share/coursier",
+    ".pip",
+    ".conda",
+    ".pkgs",
+    ".mono",
+    ".cocoapods",
+    ".android",
+    ".android/cache",
+    ".android/avd",
+    ".oracle_jre_usage",
+    ".openjfx",
+    ".swt",
+    ".tooling",
+    "go/pkg",
+    "go/build",
+    "sdk",
     // macOS / Windows platform caches
-    "Library/Caches", "Library/Developer/Xcode/DerivedData",
-    "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/iOS DeviceSupport",
+    "Library/Caches",
+    "Library/Developer/Xcode/DerivedData",
+    "Library/Developer/CoreSimulator/Caches",
+    "Library/Developer/Xcode/iOS DeviceSupport",
     "Library/Android/sdk",
-    "AppData/Local/Temp", "AppData/Local/pip", "AppData/Local/pip/cache",
-    "AppData/Local/npm-cache", "AppData/Local/Yarn", "AppData/Local/Yarn/Cache",
-    "AppData/Local/NuGet", "AppData/Local/NuGet/v3-cache", "AppData/Local/NuGet/plugins",
-    "AppData/Local/Microsoft/Windows/INetCache", "AppData/Local/CrashDumps",
-    "AppData/Local/uv", "AppData/Local/uv/cache", "AppData/Local/pnpm",
-    "AppData/Local/pnpm-cache", "AppData/Local/pnpm-store", "AppData/Local/Go",
-    "AppData/Local/JetBrains", "AppData/Local/Microsoft/WindowsApps",
-    "AppData/Roaming/npm-cache", "AppData/Roaming/npm",
+    "AppData/Local/Temp",
+    "AppData/Local/pip",
+    "AppData/Local/pip/cache",
+    "AppData/Local/npm-cache",
+    "AppData/Local/Yarn",
+    "AppData/Local/Yarn/Cache",
+    "AppData/Local/NuGet",
+    "AppData/Local/NuGet/v3-cache",
+    "AppData/Local/NuGet/plugins",
+    "AppData/Local/Microsoft/Windows/INetCache",
+    "AppData/Local/CrashDumps",
+    "AppData/Local/uv",
+    "AppData/Local/uv/cache",
+    "AppData/Local/pnpm",
+    "AppData/Local/pnpm-cache",
+    "AppData/Local/pnpm-store",
+    "AppData/Local/Go",
+    "AppData/Local/JetBrains",
+    "AppData/Local/Microsoft/WindowsApps",
+    "AppData/Roaming/npm-cache",
+    "AppData/Roaming/npm",
 ];
 
 /// Resolve user-configured exemption literals into comparable absolute paths.
@@ -323,13 +388,31 @@ struct Rule {
 
 impl Rule {
     const fn simple(mode: Mode) -> Self {
-        Self { mode, path_params: &[], skip_params: PS_NON_PATH_PARAMS, gate_flag: None, gate_absent: false }
+        Self {
+            mode,
+            path_params: &[],
+            skip_params: PS_NON_PATH_PARAMS,
+            gate_flag: None,
+            gate_absent: false,
+        }
     }
     const fn with_paths(mode: Mode, path_params: &'static [&'static str]) -> Self {
-        Self { mode, path_params, skip_params: PS_NON_PATH_PARAMS, gate_flag: None, gate_absent: false }
+        Self {
+            mode,
+            path_params,
+            skip_params: PS_NON_PATH_PARAMS,
+            gate_flag: None,
+            gate_absent: false,
+        }
     }
     const fn gated(mode: Mode, gate_flag: &'static str, gate_absent: bool) -> Self {
-        Self { mode, path_params: &[], skip_params: PS_NON_PATH_PARAMS, gate_flag: Some(gate_flag), gate_absent }
+        Self {
+            mode,
+            path_params: &[],
+            skip_params: PS_NON_PATH_PARAMS,
+            gate_flag: Some(gate_flag),
+            gate_absent,
+        }
     }
 }
 
@@ -340,27 +423,112 @@ impl Rule {
 /// happens to look absolute) and the worst is treating command content as a
 /// filename. Skipping one name too many is always cheaper than that.
 const PS_NON_PATH_PARAMS: &[&str] = &[
-    "value", "encoding", "type", "itemtype", "property", "propertytype", "name",
-    "newname", "delimiter", "width", "depth", "stream", "inputobject", "totalcount",
-    "tail", "head", "first", "last", "skip", "replace", "filter", "include", "exclude",
-    "confirm", "whatif", "erroraction", "errorvariable", "warningaction", "verbose",
-    "debug", "outvariable", "outbuffer", "pipelinevariable", "informationaction",
-    "force", "recurse", "nonewline", "passthru", "quiet", "credential", "usessl",
-    "command", "argumentlist", "workingdirectory", "windowstyle", "verb", "reason",
-    "activity", "status", "currentoperation", "parentid", "sourceidentifier",
-    "valueonly", "asstring", "asbyte", "nooverwrite", "container", "attributes",
-    "culture", "throttlelimit", "timeoutsec", "sessionoption", "authentication",
-    "body", "headers", "method", "contenttype", "useragent", "proxy", "proxycredential",
-    "infile", "outfile", "responseheadersvariable", "skiphttperrorcheck", "statuscode",
-    "statusdescription", "maximumredirection", "allowunencrypted", "port", "computername",
-    "pattern", "casesensitive", "simplematch", "context", "allmatches", "raw",
-    "readcount", "wait", "noversioncheck", "module", "list", "class", "namespace",
+    "value",
+    "encoding",
+    "type",
+    "itemtype",
+    "property",
+    "propertytype",
+    "name",
+    "newname",
+    "delimiter",
+    "width",
+    "depth",
+    "stream",
+    "inputobject",
+    "totalcount",
+    "tail",
+    "head",
+    "first",
+    "last",
+    "skip",
+    "replace",
+    "filter",
+    "include",
+    "exclude",
+    "confirm",
+    "whatif",
+    "erroraction",
+    "errorvariable",
+    "warningaction",
+    "verbose",
+    "debug",
+    "outvariable",
+    "outbuffer",
+    "pipelinevariable",
+    "informationaction",
+    "force",
+    "recurse",
+    "nonewline",
+    "passthru",
+    "quiet",
+    "credential",
+    "usessl",
+    "command",
+    "argumentlist",
+    "workingdirectory",
+    "windowstyle",
+    "verb",
+    "reason",
+    "activity",
+    "status",
+    "currentoperation",
+    "parentid",
+    "sourceidentifier",
+    "valueonly",
+    "asstring",
+    "asbyte",
+    "nooverwrite",
+    "container",
+    "attributes",
+    "culture",
+    "throttlelimit",
+    "timeoutsec",
+    "sessionoption",
+    "authentication",
+    "body",
+    "headers",
+    "method",
+    "contenttype",
+    "useragent",
+    "proxy",
+    "proxycredential",
+    "infile",
+    "outfile",
+    "responseheadersvariable",
+    "skiphttperrorcheck",
+    "statuscode",
+    "statusdescription",
+    "maximumredirection",
+    "allowunencrypted",
+    "port",
+    "computername",
+    "pattern",
+    "casesensitive",
+    "simplematch",
+    "context",
+    "allmatches",
+    "raw",
+    "readcount",
+    "wait",
+    "noversioncheck",
+    "module",
+    "list",
+    "class",
+    "namespace",
 ];
 
 /// PowerShell named parameters that mean "write target" (lowercase, no `-`).
 const PS_PATH_PARAMS: &[&str] = &[
-    "path", "literalpath", "destination", "destinationpath", "filepath", "target",
-    "fullpath", "filename", "d",
+    "path",
+    "literalpath",
+    "destination",
+    "destinationpath",
+    "filepath",
+    "target",
+    "fullpath",
+    "filename",
+    "d",
 ];
 
 /// **Write** verb table; keys are lowercase. Read verbs live in [`READ_RULES`].
@@ -414,7 +582,9 @@ static WRITE_RULES: Lazy<Vec<(&'static str, Rule)>> = Lazy::new(|| {
     let mut v: Vec<(&'static str, Rule)> = Vec::new();
 
     // ---- deletion (Unix / CMD / PS agree: every positional is a target) ----
-    for verb in ["rm", "del", "erase", "unlink", "shred", "rmdir", "rd", "srm"] {
+    for verb in [
+        "rm", "del", "erase", "unlink", "shred", "rmdir", "rd", "srm",
+    ] {
         v.push((verb, all.clone()));
     }
     v.push(("remove-item", ps_path_all.clone()));
@@ -462,8 +632,14 @@ static WRITE_RULES: Lazy<Vec<(&'static str, Rule)>> = Lazy::new(|| {
     v.push(("set-itemproperty", ps_path_first.clone()));
     v.push(("remove-itemproperty", ps_path_first.clone()));
     v.push(("clear-itemproperty", ps_path_first.clone()));
-    v.push(("move-itemproperty", Rule::with_paths(Mode::First, destination)));
-    v.push(("copy-itemproperty", Rule::with_paths(Mode::First, destination)));
+    v.push((
+        "move-itemproperty",
+        Rule::with_paths(Mode::First, destination),
+    ));
+    v.push((
+        "copy-itemproperty",
+        Rule::with_paths(Mode::First, destination),
+    ));
 
     // ---- archives (write target shapes vary; approximated positionally) ----
     v.push(("zip", first.clone()));
@@ -525,10 +701,36 @@ static READ_RULES: Lazy<Vec<(&'static str, Rule)>> = Lazy::new(|| {
     // awk/gawk/sed/perl are NOT here: their first positional is the *script
     // body*, not a path, so they need SkipFirstAll (registered further down).
     for verb in [
-        "tac", "bat", "less", "head", "tail", "nl", "od", "xxd", "hexdump",
-        "strings", "file", "stat", "wc", "md5sum", "sha1sum", "sha256sum",
-        "cksum", "du", "tree", "cut", "sort", "uniq", "diff", "cmp", "comm",
-        "paste", "join", "column", "expand", "unexpand",
+        "tac",
+        "bat",
+        "less",
+        "head",
+        "tail",
+        "nl",
+        "od",
+        "xxd",
+        "hexdump",
+        "strings",
+        "file",
+        "stat",
+        "wc",
+        "md5sum",
+        "sha1sum",
+        "sha256sum",
+        "cksum",
+        "du",
+        "tree",
+        "cut",
+        "sort",
+        "uniq",
+        "diff",
+        "cmp",
+        "comm",
+        "paste",
+        "join",
+        "column",
+        "expand",
+        "unexpand",
     ] {
         v.push((verb, all.clone()));
     }
@@ -648,12 +850,31 @@ const SPECIAL_VERBS: &[&str] = &[
 /// inside a string argument. `-EncodedCommand` is the worst — it is
 /// Base64(UTF-16LE) and cannot be eyeballed.
 const COMMAND_WRAPPERS: &[&str] = &[
-    "sh", "bash", "zsh", "ksh", "dash", "fish", "ash", "csh", "tcsh",
-    "source", ".",
-    "powershell", "powershell.exe", "pwsh", "pwsh.exe",
-    "cmd", "cmd.exe",
-    "wsl", "wsl.exe",
-    "sudo", "doas", "su", "runas", "runas.exe", "gsudo",
+    "sh",
+    "bash",
+    "zsh",
+    "ksh",
+    "dash",
+    "fish",
+    "ash",
+    "csh",
+    "tcsh",
+    "source",
+    ".",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "cmd",
+    "cmd.exe",
+    "wsl",
+    "wsl.exe",
+    "sudo",
+    "doas",
+    "su",
+    "runas",
+    "runas.exe",
+    "gsudo",
 ];
 
 /// ② Prefix modifiers: **never** carry a command-payload marker; the command
@@ -691,14 +912,22 @@ const SCRIPT_PAYLOAD_FLAGS: &[&str] = &["-file", "/f"];
 const ENCODED_FLAGS: &[&str] = &["-encodedcommand", "-enc", "-ec", "/encodedcommand"];
 
 /// Options that take a separate value, which must be skipped with them.
-const VALUE_FLAGS: &[&str] = &["-u", "-user", "--user", "-d", "--distribution", "-g", "--group"];
+const VALUE_FLAGS: &[&str] = &[
+    "-u",
+    "-user",
+    "--user",
+    "-d",
+    "--distribution",
+    "-g",
+    "--group",
+];
 
 /// Script file extensions: what follows is not a command name but a **file that
 /// will be read and executed**.
 const SCRIPT_EXTENSIONS: &[&str] = &[
-    ".sh", ".bash", ".zsh", ".ksh", ".fish", ".csh", ".tcsh",
-    ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse",
-    ".wsf", ".wsh", ".msc", ".py", ".rb", ".pl", ".php", ".lua",
+    ".sh", ".bash", ".zsh", ".ksh", ".fish", ".csh", ".tcsh", ".ps1", ".psm1", ".psd1", ".bat",
+    ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc", ".py", ".rb", ".pl", ".php",
+    ".lua",
 ];
 
 fn is_wrapper(key: &str) -> bool {
@@ -724,14 +953,37 @@ fn is_known_verb(word: &str) -> bool {
 /// Non-filesystem drive prefixes: writing these is not a file-boundary crossing
 /// (registry keys are constrained elsewhere).
 const PS_DRIVE_PREFIXES: &[&str] = &[
-    "hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "env:", "cert:", "wsman:",
-    "variable:", "function:", "alias:", "registry::", "microsoft.powershell",
+    "hklm:",
+    "hkcu:",
+    "hkcr:",
+    "hku:",
+    "hkcc:",
+    "env:",
+    "cert:",
+    "wsman:",
+    "variable:",
+    "function:",
+    "alias:",
+    "registry::",
+    "microsoft.powershell",
 ];
 
 /// Redirection to a null device, or a file-descriptor dup: not a real file write.
 const NULL_TARGETS: &[&str] = &[
-    "/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/zero",
-    "/dev/random", "/dev/urandom", "nul", "null", "$null", "-", "con", "conout$", "conin$",
+    "/dev/null",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/tty",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "nul",
+    "null",
+    "$null",
+    "-",
+    "con",
+    "conout$",
+    "conin$",
 ];
 
 /// Characters after which a backslash acts as an escape (Unix shell semantics).
@@ -757,10 +1009,8 @@ static PS_PROVIDER_DRIVE: Lazy<Regex> =
 
 static ENV_VAR_PS: Lazy<Regex> =
     Lazy::new(|| Regex::new("(?i)\\$\\{?env:([A-Za-z_][A-Za-z0-9_]*)\\}?").unwrap());
-static HOME_VAR: Lazy<Regex> =
-    Lazy::new(|| Regex::new("\\$\\{?(HOME|USERPROFILE)\\}?").unwrap());
-static CMD_VAR: Lazy<Regex> =
-    Lazy::new(|| Regex::new("%([A-Za-z_][A-Za-z0-9_]*)%").unwrap());
+static HOME_VAR: Lazy<Regex> = Lazy::new(|| Regex::new("\\$\\{?(HOME|USERPROFILE)\\}?").unwrap());
+static CMD_VAR: Lazy<Regex> = Lazy::new(|| Regex::new("%([A-Za-z_][A-Za-z0-9_]*)%").unwrap());
 
 /// .NET static-method calls: the way to write a file in PowerShell that bypasses
 /// every cmdlet.
@@ -792,11 +1042,9 @@ static DOTNET_READ_CALL: Lazy<Regex> = Lazy::new(|| {
 });
 
 /// `dd ... of=PATH` — the write target.
-static DD_OF: Lazy<Regex> =
-    Lazy::new(|| Regex::new("(?i)(?:^|[\\s;|&])of=([^\\s;|&]+)").unwrap());
+static DD_OF: Lazy<Regex> = Lazy::new(|| Regex::new("(?i)(?:^|[\\s;|&])of=([^\\s;|&]+)").unwrap());
 /// `dd ... if=PATH` — the read source.
-static DD_IF: Lazy<Regex> =
-    Lazy::new(|| Regex::new("(?i)(?:^|[\\s;|&])if=([^\\s;|&]+)").unwrap());
+static DD_IF: Lazy<Regex> = Lazy::new(|| Regex::new("(?i)(?:^|[\\s;|&])if=([^\\s;|&]+)").unwrap());
 /// Downloader output: `curl -o PATH`, `wget -O PATH`, `aria2c -o PATH`.
 static DOWNLOAD_OUT: Lazy<Regex> = Lazy::new(|| {
     Regex::new("(?i)(?:^|[\\s;|&])(?:-o|-O|--output|--output-document)\\s*=?\\s*([^\\s;|&]+)")
@@ -892,7 +1140,10 @@ fn tokenize(s: &str) -> Vec<Tok> {
     macro_rules! flush {
         () => {
             if has_cur {
-                out.push(Tok { kind: TokKind::Word, text: std::mem::take(&mut cur) });
+                out.push(Tok {
+                    kind: TokKind::Word,
+                    text: std::mem::take(&mut cur),
+                });
                 has_cur = false;
             }
         };
@@ -918,7 +1169,8 @@ fn tokenize(s: &str) -> Vec<Tok> {
             if quote == '"' && i + 1 < n {
                 let nq = cs[i + 1];
                 if c == '`'
-                    || (c == '\\' && (nq == '$' || nq == '`' || nq == '"' || nq == '\\' || nq == '\n'))
+                    || (c == '\\'
+                        && (nq == '$' || nq == '`' || nq == '"' || nq == '\\' || nq == '\n'))
                 {
                     cur.push(nq);
                     i += 2;
@@ -963,7 +1215,10 @@ fn tokenize(s: &str) -> Vec<Tok> {
 
         if c == '\n' || c == ';' {
             flush!();
-            out.push(Tok { kind: TokKind::Sep, text: c.to_string() });
+            out.push(Tok {
+                kind: TokKind::Sep,
+                text: c.to_string(),
+            });
             i += 1;
             continue;
         }
@@ -976,14 +1231,20 @@ fn tokenize(s: &str) -> Vec<Tok> {
                 op.push(cs[j]);
                 j += 1;
             }
-            out.push(Tok { kind: TokKind::Sep, text: op });
+            out.push(Tok {
+                kind: TokKind::Sep,
+                text: op,
+            });
             i = j;
             continue;
         }
 
         if c == '(' || c == ')' {
             flush!();
-            out.push(Tok { kind: TokKind::Paren, text: c.to_string() });
+            out.push(Tok {
+                kind: TokKind::Paren,
+                text: c.to_string(),
+            });
             i += 1;
             continue;
         }
@@ -996,7 +1257,11 @@ fn tokenize(s: &str) -> Vec<Tok> {
                 op.push(cs[j]);
                 j += 1;
             }
-            let kind = if op.contains('>') { TokKind::RedirOut } else { TokKind::RedirIn };
+            let kind = if op.contains('>') {
+                TokKind::RedirOut
+            } else {
+                TokKind::RedirIn
+            };
             out.push(Tok { kind, text: op });
             i = j;
             continue;
@@ -1017,7 +1282,10 @@ fn tokenize(s: &str) -> Vec<Tok> {
     // `has_cur`, which is dead here (we return immediately), and that dead store
     // is what the `unused_assignments` lint flags.
     if has_cur {
-        out.push(Tok { kind: TokKind::Word, text: cur });
+        out.push(Tok {
+            kind: TokKind::Word,
+            text: cur,
+        });
     }
     out
 }
@@ -1315,7 +1583,9 @@ fn expand_vars(raw: &str) -> String {
     let mut s = raw.to_string();
 
     if s == "~" {
-        return home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or(s);
+        return home_dir()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or(s);
     }
     if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
         if let Some(home) = home_dir() {
@@ -1335,7 +1605,9 @@ fn expand_vars(raw: &str) -> String {
     });
     s = replace_by_pattern(&s, &CMD_VAR, |name| {
         // Missing → keep the original text (see the method docs).
-        std::env::var(name).ok().or_else(|| Some(format!("%{}%", name)))
+        std::env::var(name)
+            .ok()
+            .or_else(|| Some(format!("%{}%", name)))
     });
     s
 }
@@ -1729,7 +2001,14 @@ impl Scan {
             ex.push(to_real(&lexical_normalize(&absolutize(p))));
         }
 
-        Self { root, exempts: ex, dir_stack: Vec::new(), write_mode, base, hit: None }
+        Self {
+            root,
+            exempts: ex,
+            dir_stack: Vec::new(),
+            write_mode,
+            base,
+            hit: None,
+        }
     }
 
     fn run(&mut self, text: &str, depth: usize) {
@@ -1760,7 +2039,11 @@ impl Scan {
         //    The write pass recognises `>` (`cat x > D:\out\f`), the read pass
         //    `<` (`sort < D:\out\f`). One kind per pass so the same redirection
         //    is not reported by both.
-        let want = if self.write_mode { TokKind::RedirOut } else { TokKind::RedirIn };
+        let want = if self.write_mode {
+            TokKind::RedirOut
+        } else {
+            TokKind::RedirIn
+        };
         for i in 0..seg.len() {
             if seg[i].kind == want {
                 let op = seg[i].text.clone();
@@ -1802,8 +2085,14 @@ impl Scan {
         }
 
         // 6. The generic verb table for this pass.
-        let table = if self.write_mode { &*WRITE_RULES } else { &*READ_RULES };
-        let Some(rule) = lookup_rule(table, &key).cloned() else { return };
+        let table = if self.write_mode {
+            &*WRITE_RULES
+        } else {
+            &*READ_RULES
+        };
+        let Some(rule) = lookup_rule(table, &key).cloned() else {
+            return;
+        };
         if let Some(gate) = rule.gate_flag {
             let present = has_flag(seg, gate);
             // gate_absent=false: check only when the flag is present (write
@@ -1917,14 +2206,20 @@ impl Scan {
     fn scan_dotnet_calls(&mut self, text: &str) {
         // Both passes share this method, selecting the table by write_mode. One
         // Scan runs one pass, so the same text cannot be reported as both.
-        let pattern = if self.write_mode { &*DOTNET_WRITE_CALL } else { &*DOTNET_READ_CALL };
+        let pattern = if self.write_mode {
+            &*DOTNET_WRITE_CALL
+        } else {
+            &*DOTNET_READ_CALL
+        };
         for caps in pattern.captures_iter(text) {
             let path = caps
                 .get(3)
                 .or_else(|| caps.get(4))
                 .or_else(|| caps.get(5))
                 .map(|m| m.as_str().trim().to_string());
-            let Some(path) = path.filter(|p| !p.is_empty()) else { continue };
+            let Some(path) = path.filter(|p| !p.is_empty()) else {
+                continue;
+            };
             let ty = caps.get(1).map(|m| m.as_str()).unwrap_or("File");
             let method = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             let verb = format!("[System.IO.{}]::{}", ty, method);
@@ -1986,7 +2281,9 @@ impl Scan {
             } else {
                 None
             };
-            let Some((pattern, verb)) = pattern else { return };
+            let Some((pattern, verb)) = pattern else {
+                return;
+            };
             for caps in pattern.captures_iter(&text) {
                 let v = caps
                     .get(1)
@@ -2239,7 +2536,11 @@ impl Scan {
         if let Some(prefix) = wildcard_prefix(&expanded) {
             // Empty = no directory part before the wildcard (`*.txt`), so it is
             // owned by the current base.
-            expanded = if prefix.is_empty() { ".".to_string() } else { prefix };
+            expanded = if prefix.is_empty() {
+                ".".to_string()
+            } else {
+                prefix
+            };
         }
 
         let p = Path::new(&expanded);
@@ -2332,7 +2633,11 @@ mod tests {
             let outside = holder.join("outside");
             std::fs::create_dir_all(workspace.join("src")).unwrap();
             std::fs::create_dir_all(&outside).unwrap();
-            Self { holder, workspace, outside }
+            Self {
+                holder,
+                workspace,
+                outside,
+            }
         }
 
         /// An absolute path outside the workspace.
@@ -2527,10 +2832,7 @@ mod tests {
         use base64::Engine;
         let f = Fixture::new();
         let cmd = format!("Set-Content {} x", f.out("f.txt"));
-        let utf16: Vec<u8> = cmd
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
+        let utf16: Vec<u8> = cmd.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let b64 = base64::engine::general_purpose::STANDARD.encode(&utf16);
         f.blocked_write(&format!("powershell -EncodedCommand {}", b64));
         f.blocked_write(&format!("powershell -enc {}", b64));
@@ -2554,7 +2856,10 @@ mod tests {
         f.blocked_write(&format!("[System.IO.File]::WriteAllText(\"{}\", $c)", t));
         f.blocked_write(&format!("[System.IO.File]::WriteAllBytes('{}', $b)", t));
         f.blocked_write(&format!("[System.IO.File]::Delete(\"{}\")", t));
-        f.blocked_write(&format!("[System.IO.Directory]::CreateDirectory(\"{}\")", f.out("d")));
+        f.blocked_write(&format!(
+            "[System.IO.Directory]::CreateDirectory(\"{}\")",
+            f.out("d")
+        ));
         f.blocked_write(&format!("[IO.File]::AppendAllText(\"{}\", $c)", t));
     }
 
@@ -2566,7 +2871,10 @@ mod tests {
         f.blocked_read(&format!("[System.IO.File]::ReadAllBytes(\"{}\")", t));
         f.blocked_read(&format!("[System.IO.File]::ReadAllLines(\"{}\")", t));
         f.blocked_read(&format!("[IO.File]::Exists(\"{}\")", t));
-        f.blocked_read(&format!("[System.IO.Directory]::GetFiles(\"{}\")", f.outside.display()));
+        f.blocked_read(&format!(
+            "[System.IO.Directory]::GetFiles(\"{}\")",
+            f.outside.display()
+        ));
     }
 
     // ── 9. cd changes the relative base ────────────────────────────────────
@@ -2588,10 +2896,16 @@ mod tests {
     #[test]
     fn wildcard_targets_are_judged_by_their_owning_directory() {
         let f = Fixture::new();
-        f.blocked_write(&format!("Remove-Item {}\\* -Recurse -Force", f.outside.display()));
+        f.blocked_write(&format!(
+            "Remove-Item {}\\* -Recurse -Force",
+            f.outside.display()
+        ));
         f.blocked_write(&format!("del {}\\*.*", f.outside.display()));
         f.blocked_read(&format!("cat {}\\*.txt", f.outside.display()));
-        f.blocked_write(&format!("rm -rf {}/sub/*", f.outside.display().to_string().replace('\\', "/")));
+        f.blocked_write(&format!(
+            "rm -rf {}/sub/*",
+            f.outside.display().to_string().replace('\\', "/")
+        ));
         // In-workspace wildcards must not be blocked.
         f.released("cat src/*.java");
         f.released("rm -rf build/*");
@@ -2717,7 +3031,9 @@ mod tests {
         let f = Fixture::new();
         // Build and VCS tools are in no verb table — assert it, otherwise the
         // releases below could pass for the wrong reason.
-        for v in ["mvn", "npm", "git", "cargo", "python", "node", "pip", "yarn", "pnpm"] {
+        for v in [
+            "mvn", "npm", "git", "cargo", "python", "node", "pip", "yarn", "pnpm",
+        ] {
             assert!(!is_known_verb(v), "{} must not be in any verb table", v);
         }
         f.released("mvn -q test");
@@ -2739,7 +3055,10 @@ mod tests {
         f.released(&format!("mvn -f {} test", f.out("pom.xml")));
         f.released(&format!("npm --prefix {} install", f.out("pkg")));
         f.released(&format!("git --git-dir={} status", f.out("repo.git")));
-        f.released(&format!("cargo build --manifest-path {}", f.out("Cargo.toml")));
+        f.released(&format!(
+            "cargo build --manifest-path {}",
+            f.out("Cargo.toml")
+        ));
         f.released(&format!("python {}", f.out("helper.py")));
         f.released(&format!("node {}", f.out("tool.js")));
     }
@@ -2785,7 +3104,10 @@ mod tests {
         let f = Fixture::new();
         // The text being written into a file is not a target path. Without
         // skipParams, `-Value "D:\out\notapath.txt"` would be judged as one.
-        f.released(&format!("Set-Content -Path src/x.txt -Value \"{}\"", f.out("notapath.txt")));
+        f.released(&format!(
+            "Set-Content -Path src/x.txt -Value \"{}\"",
+            f.out("notapath.txt")
+        ));
         f.released("Set-Content -Path src/x.txt -Encoding UTF8");
         f.released("Out-File -FilePath src/x.txt -Width 200");
         f.released(&format!("New-Item -Path src/x -Value {}", f.out("v")));
@@ -2801,7 +3123,10 @@ mod tests {
     fn releases_unjudgeable_targets() {
         let f = Fixture::new();
         // A variable whose value exists only at runtime: this layer cannot judge.
-        f.released(&format!("d=\"{}\"; Set-Content \"$d/f.txt\" x", f.outside.display()));
+        f.released(&format!(
+            "d=\"{}\"; Set-Content \"$d/f.txt\" x",
+            f.outside.display()
+        ));
         f.released("Set-Content $target x");
         f.released("Set-Content $env:SOMEDIR_UNSET_PROBE\\f.txt x");
         f.released("Set-Content %SOMEDIR_UNSET_PROBE%\\f.txt x");
@@ -2888,13 +3213,37 @@ mod tests {
         // `-C` is --directory (the extraction target); `-c` is create. Adding
         // (?i) conflates them and turns "read an archive and extract it" into
         // "write an archive".
-        assert!(TAR_CREATE.find("tar -czf x.tgz src").ok().flatten().is_some());
-        assert!(TAR_CREATE.find("tar -cf x.tar src").ok().flatten().is_some());
-        assert!(TAR_CREATE.find("tar --create -f x.tar src").ok().flatten().is_some());
-        assert!(TAR_CREATE.find("tar -C dir -xf a.tgz").ok().flatten().is_none());
+        assert!(TAR_CREATE
+            .find("tar -czf x.tgz src")
+            .ok()
+            .flatten()
+            .is_some());
+        assert!(TAR_CREATE
+            .find("tar -cf x.tar src")
+            .ok()
+            .flatten()
+            .is_some());
+        assert!(TAR_CREATE
+            .find("tar --create -f x.tar src")
+            .ok()
+            .flatten()
+            .is_some());
+        assert!(TAR_CREATE
+            .find("tar -C dir -xf a.tgz")
+            .ok()
+            .flatten()
+            .is_none());
         assert!(TAR_EXTRACT.find("tar -xzf a.tgz").ok().flatten().is_some());
-        assert!(TAR_EXTRACT.find("tar --extract -f a.tgz").ok().flatten().is_some());
-        assert!(TAR_EXTRACT.find("tar -czf x.tgz src").ok().flatten().is_none());
+        assert!(TAR_EXTRACT
+            .find("tar --extract -f a.tgz")
+            .ok()
+            .flatten()
+            .is_some());
+        assert!(TAR_EXTRACT
+            .find("tar -czf x.tgz src")
+            .ok()
+            .flatten()
+            .is_none());
     }
 
     // ── 20. Structural guards ──────────────────────────────────────────────
@@ -2909,10 +3258,19 @@ mod tests {
             for (k, _) in table.iter() {
                 *seen.entry(k).or_insert(0) += 1;
             }
-            let dups: Vec<&&str> = seen.iter().filter(|(_, n)| **n > 1).map(|(k, _)| k).collect();
+            let dups: Vec<&&str> = seen
+                .iter()
+                .filter(|(_, n)| **n > 1)
+                .map(|(k, _)| k)
+                .collect();
             assert!(dups.is_empty(), "{} has duplicate keys: {:?}", name, dups);
             // Self-check against a false green from an empty extraction.
-            assert!(table.len() >= 40, "{} looks too small ({}), extraction may be broken", name, table.len());
+            assert!(
+                table.len() >= 40,
+                "{} looks too small ({}), extraction may be broken",
+                name,
+                table.len()
+            );
         }
     }
 
@@ -2942,19 +3300,50 @@ mod tests {
             for item in arr {
                 *seen.entry(*item).or_insert(0) += 1;
             }
-            let dups: Vec<&&str> = seen.iter().filter(|(_, n)| **n > 1).map(|(k, _)| k).collect();
-            assert!(dups.is_empty(), "{} has duplicate entries: {:?}", name, dups);
+            let dups: Vec<&&str> = seen
+                .iter()
+                .filter(|(_, n)| **n > 1)
+                .map(|(k, _)| k)
+                .collect();
+            assert!(
+                dups.is_empty(),
+                "{} has duplicate entries: {:?}",
+                name,
+                dups
+            );
             total += arr.len();
         }
-        assert!(total >= 60, "literal arrays total {} — extraction may be broken", total);
+        assert!(
+            total >= 60,
+            "literal arrays total {} — extraction may be broken",
+            total
+        );
     }
 
     #[test]
     fn write_table_covers_both_dialects_and_aliases() {
         for verb in [
-            "rm", "del", "remove-item", "ri", "cp", "copy-item", "mv", "move-item",
-            "mkdir", "md", "new-item", "set-content", "add-content", "out-file",
-            "tee", "robocopy", "unzip", "sed", "touch", "rd", "rmdir",
+            "rm",
+            "del",
+            "remove-item",
+            "ri",
+            "cp",
+            "copy-item",
+            "mv",
+            "move-item",
+            "mkdir",
+            "md",
+            "new-item",
+            "set-content",
+            "add-content",
+            "out-file",
+            "tee",
+            "robocopy",
+            "unzip",
+            "sed",
+            "touch",
+            "rd",
+            "rmdir",
         ] {
             assert!(
                 lookup_rule(&WRITE_RULES, verb).is_some(),
@@ -2977,10 +3366,25 @@ mod tests {
     fn distinguishes_a_sibling_with_the_same_string_prefix() {
         // `D:\work\gourdai2` has `D:\work\gourdai` as a *string* prefix but is not
         // inside it. A string comparison would wrongly release it.
-        let root = if cfg!(windows) { Path::new(r"D:\work\gourdai") } else { Path::new("/work/gourdai") };
-        let sibling = if cfg!(windows) { Path::new(r"D:\work\gourdai2\f.txt") } else { Path::new("/work/gourdai2/f.txt") };
-        let child = if cfg!(windows) { Path::new(r"D:\work\gourdai\src\f.txt") } else { Path::new("/work/gourdai/src/f.txt") };
-        assert!(!is_inside(root, sibling), "string-prefix sibling must not count as inside");
+        let root = if cfg!(windows) {
+            Path::new(r"D:\work\gourdai")
+        } else {
+            Path::new("/work/gourdai")
+        };
+        let sibling = if cfg!(windows) {
+            Path::new(r"D:\work\gourdai2\f.txt")
+        } else {
+            Path::new("/work/gourdai2/f.txt")
+        };
+        let child = if cfg!(windows) {
+            Path::new(r"D:\work\gourdai\src\f.txt")
+        } else {
+            Path::new("/work/gourdai/src/f.txt")
+        };
+        assert!(
+            !is_inside(root, sibling),
+            "string-prefix sibling must not count as inside"
+        );
         assert!(is_inside(root, child));
         assert!(is_inside(root, root), "the root itself is inside");
     }
@@ -3005,9 +3409,15 @@ mod tests {
         let exempts = vec![exempt.clone()];
 
         let w = inspect(&format!("Set-Content {} x", target), &f.workspace, &exempts);
-        assert!(w.is_none(), "exempt directory must not be reported as a write");
+        assert!(
+            w.is_none(),
+            "exempt directory must not be reported as a write"
+        );
         let r = inspect(&format!("cat {}", target), &f.workspace, &exempts);
-        assert!(r.is_none(), "exempt directory must not be reported as a read either");
+        assert!(
+            r.is_none(),
+            "exempt directory must not be reported as a read either"
+        );
     }
 
     #[test]
@@ -3020,7 +3430,11 @@ mod tests {
         let exempts = vec![exempt.clone()];
 
         // Subdirectories are covered (prefix semantics).
-        let deep = exempt.join("deep").join("f.txt").to_string_lossy().into_owned();
+        let deep = exempt
+            .join("deep")
+            .join("f.txt")
+            .to_string_lossy()
+            .into_owned();
         assert!(inspect(&format!("Set-Content {} x", deep), &f.workspace, &exempts).is_none());
         // A sibling is not.
         let sib = sibling.join("f.txt").to_string_lossy().into_owned();
@@ -3052,7 +3466,11 @@ mod tests {
             "%SOMEDIR_UNSET_PROBE%\\x".into(),    // unresolvable → dropped
             "*.txt".into(),                       // wildcard → dropped
         ]);
-        assert!(out.is_empty(), "unjudgeable entries must be dropped, got {:?}", out);
+        assert!(
+            out.is_empty(),
+            "unjudgeable entries must be dropped, got {:?}",
+            out
+        );
 
         let home = resolve_exempt_dirs(&["~".into(), "~/x".into()]);
         if home_dir().is_some() {
@@ -3068,7 +3486,10 @@ mod tests {
         // them should prompt.
         let roots = default_exempt_roots();
         assert!(!roots.is_empty());
-        let as_strings: Vec<String> = roots.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let as_strings: Vec<String> = roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         for forbidden in [".ssh", ".aws", ".kube"] {
             assert!(
                 !as_strings.iter().any(|r| r.ends_with(forbidden)),
@@ -3089,7 +3510,10 @@ mod tests {
         if let Some(home) = home_dir() {
             let target = home.join("Documents").join("bpg-probe.txt");
             let cmd = format!("Set-Content {} x", target.to_string_lossy());
-            assert!(f.inspect(&cmd).is_some(), "writing into ~/Documents must be gated");
+            assert!(
+                f.inspect(&cmd).is_some(),
+                "writing into ~/Documents must be gated"
+            );
         }
     }
 
@@ -3113,7 +3537,11 @@ mod tests {
             !toks.iter().any(|t| t.kind == TokKind::Sep),
             "a quoted semicolon is not a segment separator"
         );
-        let words: Vec<&str> = toks.iter().filter(|t| t.kind == TokKind::Word).map(|t| t.text.as_str()).collect();
+        let words: Vec<&str> = toks
+            .iter()
+            .filter(|t| t.kind == TokKind::Word)
+            .map(|t| t.text.as_str())
+            .collect();
         assert_eq!(words, vec!["echo", "a;b"]);
     }
 
@@ -3137,7 +3565,10 @@ mod tests {
     #[test]
     fn has_flag_recognises_bundled_short_options() {
         let seg = tokenize("sed -i.bak s/a/b/ f.txt");
-        assert!(has_flag(&seg, "-i"), "the letter inside a bundle counts (sed -i.bak)");
+        assert!(
+            has_flag(&seg, "-i"),
+            "the letter inside a bundle counts (sed -i.bak)"
+        );
         let seg2 = tokenize("perl -pi -e x f.txt");
         assert!(has_flag(&seg2, "-i"), "perl -pi bundles i");
         let seg3 = tokenize("sed s/a/b/ f.txt");
@@ -3178,19 +3609,31 @@ mod tests {
     fn is_script_file_recognises_extensions_and_rejects_wildcards() {
         assert!(is_script_file("build.sh"));
         assert!(is_script_file(r"D:\out\x.ps1"));
-        assert!(is_script_file("x.BAT"), "extension match is case-insensitive");
+        assert!(
+            is_script_file("x.BAT"),
+            "extension match is case-insensitive"
+        );
         assert!(!is_script_file("x.txt"));
-        assert!(!is_script_file("*.sh"), "a wildcard goes to the wildcard rule");
+        assert!(
+            !is_script_file("*.sh"),
+            "a wildcard goes to the wildcard rule"
+        );
     }
 
     #[test]
     fn lexical_normalize_resolves_parent_segments() {
-        assert_eq!(lexical_normalize(Path::new("a/b/../c")), PathBuf::from("a/c"));
+        assert_eq!(
+            lexical_normalize(Path::new("a/b/../c")),
+            PathBuf::from("a/c")
+        );
         assert_eq!(lexical_normalize(Path::new("./a")), PathBuf::from("a"));
         assert_eq!(lexical_normalize(Path::new("../a")), PathBuf::from("../a"));
         if cfg!(windows) {
             // A `..` at the root is dropped, matching Java's normalize.
-            assert_eq!(lexical_normalize(Path::new(r"D:\..\foo")), PathBuf::from(r"D:\foo"));
+            assert_eq!(
+                lexical_normalize(Path::new(r"D:\..\foo")),
+                PathBuf::from(r"D:\foo")
+            );
         }
     }
 
@@ -3199,13 +3642,19 @@ mod tests {
         // canonicalize returns `\\?\D:\foo`; left in place every comparison
         // against a non-verbatim root fails and everything looks outside.
         if cfg!(windows) {
-            assert_eq!(strip_verbatim(PathBuf::from(r"\\?\D:\foo")), PathBuf::from(r"D:\foo"));
+            assert_eq!(
+                strip_verbatim(PathBuf::from(r"\\?\D:\foo")),
+                PathBuf::from(r"D:\foo")
+            );
             assert_eq!(
                 strip_verbatim(PathBuf::from(r"\\?\UNC\server\share")),
                 PathBuf::from(r"\\server\share")
             );
         }
-        assert_eq!(strip_verbatim(PathBuf::from("/plain/path")), PathBuf::from("/plain/path"));
+        assert_eq!(
+            strip_verbatim(PathBuf::from("/plain/path")),
+            PathBuf::from("/plain/path")
+        );
     }
 
     #[test]
@@ -3222,7 +3671,16 @@ mod tests {
 
     #[test]
     fn is_null_target_covers_devices_and_fd_dups() {
-        for t in ["/dev/null", "nul", "NUL", "$null", "-", "con", "2>&1", ">&1"] {
+        for t in [
+            "/dev/null",
+            "nul",
+            "NUL",
+            "$null",
+            "-",
+            "con",
+            "2>&1",
+            ">&1",
+        ] {
             assert!(is_null_target(t), "{} must be treated as a null target", t);
         }
         assert!(!is_null_target("out.txt"));
@@ -3233,13 +3691,40 @@ mod tests {
         // Duplicated here (shape.rs has the authoritative copy) so this module's
         // own suite fails fast if the list drifts.
         let allowed = [
-            "nohup", "time", "nice", "ionice", "stdbuf", "setsid", "eval", "exec",
-            "sudo", "doas", "gsudo", "runas", "su", "sh", "bash", "zsh", "ksh",
-            "dash", "fish", "ash", "csh", "tcsh", "source", "powershell", "pwsh",
-            "cmd", "wsl",
+            "nohup",
+            "time",
+            "nice",
+            "ionice",
+            "stdbuf",
+            "setsid",
+            "eval",
+            "exec",
+            "sudo",
+            "doas",
+            "gsudo",
+            "runas",
+            "su",
+            "sh",
+            "bash",
+            "zsh",
+            "ksh",
+            "dash",
+            "fish",
+            "ash",
+            "csh",
+            "tcsh",
+            "source",
+            "powershell",
+            "pwsh",
+            "cmd",
+            "wsl",
         ];
         for w in prefix_modifiers_for_test() {
-            assert!(allowed.contains(&w), "{} is not in the shape axis anchor whitelist", w);
+            assert!(
+                allowed.contains(&w),
+                "{} is not in the shape axis anchor whitelist",
+                w
+            );
         }
         assert_eq!(prefix_modifiers_for_test().len(), 8);
     }

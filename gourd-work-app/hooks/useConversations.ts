@@ -491,7 +491,7 @@ function emptyChatMessage(id: string, role: 'user' | 'ai', text: string, status:
 		blocks: [], summary: '', compactOpen: false,
 		counts: { tools: 0, reasons: 0, agents: 0, batches: 0, texts: 0 },
 		degradedNotice: '', bgPolling: false,
-		imageUrls: [],
+		imageUrls: [], imagePaths: [],
 		steer
 	}
 }
@@ -1965,93 +1965,276 @@ function attachPlaceholder(atts: PendingAttachment[]): string {
 
 /* ---------------- 附件缩略图升级（PC renderUserAttachmentPaths 同款） ---------------- */
 
-/** 附件 meta 缓存：sessionId+path → dataUrl（成功才缓存；失败不缓存，下次渲染可重试）。
- *  历史回放每条 user 帧都可能带 imagePaths，同一张图多轮去重全靠这里。 */
+/** 附件 meta 缓存：设备+sessionId+path → dataUrl；成功才缓存，按访问顺序维护有界 LRU。 */
 const attachmentMetaCache: Map<string, string> = new Map<string, string>()
-/** 在途去重：同 key 只发一次请求（PC attachMetaInflight 同款） */
+const ATTACHMENT_CACHE_MAX_ENTRIES: number = 256
+const ATTACHMENT_CACHE_MAX_BYTES: number = 16 * 1024 * 1024
+let attachmentCacheBytes: number = 0
+/** 请求合并粒度为 deviceId+sessionId+path，避免同 id 会话跨设备复用。 */
 const attachmentMetaInflight: Map<string, Promise<string | null>> = new Map<string, Promise<string | null>>()
+/** 只为仍有附件操作在途的设备+session 保留 identity；删除/切设备时移除映射即可使旧 lease 失效。 */
+type AttachmentSessionLease = { pending: number; deviceId: string }
+const attachmentSessionLeases: Map<string, AttachmentSessionLease> = new Map<string, AttachmentSessionLease>()
+let attachmentDeviceIdRef: Ref<string> | null = null
 
-function attachmentMetaKey(sessionId: string, path: string): string {
-	return sessionId + '|' + path
+function currentAttachmentDeviceId(): string {
+	if (attachmentDeviceIdRef == null) attachmentDeviceIdRef = useDevices().activeDeviceId
+	return attachmentDeviceIdRef.value
 }
 
-/** 把一批 session 内相对路径经 /web/chat/attachment/meta 换成 dataUrl（按序返回，失败项 null）。
- *  内核按重复键 paths=a&paths=b 解析（attachments_api.rs parse_meta_query），≤32 路径/批。 */
-function fetchAttachmentDataUrls(sessionId: string, root: string, paths: string[]): Promise<(string | null)[]> {
-	const out: (string | null)[] = []
-	const need: number[] = []
+function attachmentSessionKey(sessionId: string, deviceId: string): string {
+	return sessionId + '\u0001' + deviceId
+}
+
+function acquireAttachmentSession(sessionId: string, deviceId: string): AttachmentSessionLease {
+	const leaseKey: string = attachmentSessionKey(sessionId, deviceId)
+	let lease: AttachmentSessionLease | undefined = attachmentSessionLeases.get(leaseKey)
+	if (lease == null) {
+		lease = { pending: 0, deviceId: deviceId }
+		attachmentSessionLeases.set(leaseKey, lease)
+	}
+	lease.pending += 1
+	return lease
+}
+
+function releaseAttachmentSession(sessionId: string, lease: AttachmentSessionLease): void {
+	lease.pending -= 1
+	if (lease.pending <= 0 && attachmentSessionLeases.get(attachmentSessionKey(sessionId, lease.deviceId)) === lease) {
+		attachmentSessionLeases.delete(attachmentSessionKey(sessionId, lease.deviceId))
+	}
+}
+
+function isCurrentAttachmentSession(sessionId: string, lease: AttachmentSessionLease): boolean {
+	return currentAttachmentDeviceId() === lease.deviceId
+		&& attachmentSessionLeases.get(attachmentSessionKey(sessionId, lease.deviceId)) === lease
+}
+
+function attachmentMetaKey(sessionId: string, deviceId: string, path: string): string {
+	return sessionId + '\u0001' + deviceId + '\u0001' + path
+}
+
+
+function cacheAttachmentMeta(key: string, value: string): void {
+	const old: string | undefined = attachmentMetaCache.get(key)
+	if (old != null) attachmentCacheBytes -= old.length * 2
+	attachmentMetaCache.delete(key)
+	const bytes: number = value.length * 2
+	if (bytes > ATTACHMENT_CACHE_MAX_BYTES) return
+	attachmentMetaCache.set(key, value)
+	attachmentCacheBytes += bytes
+	while (attachmentMetaCache.size > ATTACHMENT_CACHE_MAX_ENTRIES || attachmentCacheBytes > ATTACHMENT_CACHE_MAX_BYTES) {
+		const first: IteratorResult<[string, string]> = attachmentMetaCache.entries().next()
+		if (first.done) break
+		attachmentCacheBytes -= first.value[1].length * 2
+		attachmentMetaCache.delete(first.value[0])
+	}
+}
+
+function clearAttachmentSession(sessionId: string): void {
+	const prefix: string = sessionId + '\u0001'
+	attachmentMetaCache.forEach((value: string, key: string): void => {
+		if (key.indexOf(prefix) === 0) {
+			attachmentCacheBytes -= value.length * 2
+			attachmentMetaCache.delete(key)
+		}
+	})
+	attachmentMetaInflight.forEach((_job: Promise<string | null>, key: string): void => {
+		if (key.indexOf(prefix) === 0) attachmentMetaInflight.delete(key)
+	})
+	// 移除该 session 在所有设备上的 identity；旧请求完成后不会再写缓存或消息。
+	attachmentSessionLeases.forEach((_lease: AttachmentSessionLease, key: string): void => {
+		if (key.indexOf(prefix) === 0) attachmentSessionLeases.delete(key)
+	})
+}
+
+function clearAllAttachmentMeta(): void {
+	attachmentMetaCache.clear()
+	attachmentMetaInflight.clear()
+	attachmentSessionLeases.clear()
+	attachmentCacheBytes = 0
+}
+
+function getAttachmentMeta(key: string): string | undefined {
+	const value: string | undefined = attachmentMetaCache.get(key)
+	if (value == null) return undefined
+	attachmentMetaCache.delete(key)
+	attachmentMetaCache.set(key, value)
+	return value
+}
+
+/** 按入参顺序返回，失败项为 null；同一 session+path 共享 Promise，
+ * 同一批缺失路径仍按内核上限合并请求，避免把回放中的附件升级放大成逐路径网络洪峰。 */
+function fetchAttachmentDataUrls(sessionId: string, deviceId: string, root: string, paths: string[], lease: AttachmentSessionLease): Promise<(string | null)[]> {
+	const out: (string | null)[] = new Array(paths.length).fill(null)
+	const slots: { path: string; key: string; indexes: number[]; inflight?: Promise<string | null> }[] = []
+	const slotByPath: Map<string, { path: string; key: string; indexes: number[]; inflight?: Promise<string | null> }> = new Map<string, { path: string; key: string; indexes: number[]; inflight?: Promise<string | null> }>()
 	for (let i = 0; i < paths.length; i++) {
-		const cached: string | undefined = attachmentMetaCache.get(attachmentMetaKey(sessionId, paths[i]))
+		const path: string = typeof paths[i] === 'string' ? paths[i] : ''
+		if (path.length === 0) continue
+		const key: string = attachmentMetaKey(sessionId, deviceId, path)
+		const cached: string | undefined = getAttachmentMeta(key)
 		if (cached != null) {
-			out.push(cached)
-		} else {
-			out.push(null)
-			need.push(i)
+			out[i] = cached
+			continue
+		}
+		let slot = slotByPath.get(path)
+		if (slot == null) {
+			slot = { path: path, key: key, indexes: [], inflight: attachmentMetaInflight.get(key) }
+			slotByPath.set(path, slot)
+			slots.push(slot)
+		}
+		slot.indexes.push(i)
+	}
+	if (slots.length === 0 || !isCurrentAttachmentSession(sessionId, lease)) return Promise.resolve(out)
+	const jobs: Promise<void>[] = []
+	for (const slot of slots) {
+		if (slot.inflight != null) {
+			jobs.push(slot.inflight.then((url: string | null): void => {
+				for (const index of slot!.indexes) out[index] = url
+			}))
 		}
 	}
-	if (need.length === 0) return Promise.resolve(out)
-	const batchPaths: string[] = need.map((i: number): string => paths[i])
-	// 32 路径上限分批（内核 ATTACHMENT_META_MAX_PATHS）
-	const groups: string[][] = []
-	for (let i = 0; i < batchPaths.length; i += 32) {
-		groups.push(batchPaths.slice(i, i + 32))
-	}
-	const jobs: Promise<void>[] = []
-	let cursor: number = 0
-	groups.forEach((group: string[]): void => {
+	const need: { path: string; key: string; indexes: number[]; inflight?: Promise<string | null> }[] = slots.filter((slot): boolean => slot.inflight == null)
+	for (let start = 0; start < need.length; start += 32) {
+		const group = need.slice(start, start + 32)
 		const q: string[] = ['sessionId=' + encodeURIComponent(sessionId)]
 		if (root.length > 0) q.push('root=' + encodeURIComponent(root))
-		group.forEach((p: string): void => { q.push('paths=' + encodeURIComponent(p)) })
-		const start: number = cursor
-		cursor += group.length
-		const p: Promise<void> = request('GET', '/web/chat/attachment/meta', q.join('&'), '', root).then((body: ApiBody): void => {
-			if (!kernelOk(body) || body.data == null || typeof body.data !== 'object') return
-			const items: any = (body.data as ApiBody)['items']
-			if (!Array.isArray(items)) return
+		for (const slot of group) q.push('paths=' + encodeURIComponent(slot.path))
+		const settled: Promise<Map<string, string>> = request('GET', '/web/chat/attachment/meta', q.join('&'), '', root).then((body: ApiBody): Map<string, string> => {
 			const byPath: Map<string, string> = new Map<string, string>()
-			for (let k = 0; k < items.length; k++) {
-				const item: ApiBody = items[k] as ApiBody
-				const pth: string = fieldString(item, 'path')
+			if (!kernelOk(body) || body.data == null || typeof body.data !== 'object') return byPath
+			const items: any = (body.data as ApiBody)['items']
+			if (!Array.isArray(items)) return byPath
+			for (let i = 0; i < items.length; i++) {
+				const item: ApiBody = items[i] as ApiBody
+				const path: string = fieldString(item, 'path')
 				const url: string = fieldString(item, 'dataUrl')
-				// 带 error 的（too_large/budget/missing/invalid）不缓存：占位文案已兜底
-				if (pth.length > 0 && url.length > 0) byPath.set(pth, url)
+				if (path.length > 0 && url.length > 0) byPath.set(path, url)
 			}
-			for (let g = 0; g < group.length; g++) {
-				const got: string | undefined = byPath.get(group[g])
-				if (got != null) {
-					attachmentMetaCache.set(attachmentMetaKey(sessionId, group[g]), got!)
-					out[start + g] = got!
-				}
-			}
-		}).catch((_e): void => {
-			// 整批失败：保持 null（不缓存），占位文案兜底
-		})
-		jobs.push(p)
-	})
+			return byPath
+		}).catch((_e): Map<string, string> => new Map<string, string>())
+		for (const slot of group) {
+			let job: Promise<string | null>
+			job = settled.then((byPath: Map<string, string>): string | null => {
+				if (!isCurrentAttachmentSession(sessionId, lease)) return null
+				const url: string | undefined = byPath.get(slot!.path)
+				if (url != null && url.length > 0) cacheAttachmentMeta(slot!.key, url)
+				return url != null && url.length > 0 ? url : null
+			}).then((url: string | null): string | null => {
+				if (attachmentMetaInflight.get(slot!.key) === job) attachmentMetaInflight.delete(slot!.key)
+				return isCurrentAttachmentSession(sessionId, lease) ? url : null
+			})
+			attachmentMetaInflight.set(slot.key, job)
+			slot.inflight = job
+			jobs.push(job.then((url: string | null): void => {
+				for (const index of slot!.indexes) out[index] = url
+			}))
+		}
+	}
+	// lease 的所有权由 upgradeUserAttachments 持有；fetch 只负责网络/缓存，
+	// 这样消息写回阶段仍在同一 lease 保护窗口内，且只需一个 release 收口。
 	return Promise.all(jobs).then((): (string | null)[] => out)
 }
 
-/** 消息级升级入口：给一条 user 消息的 imagePaths 拉缩略图并写入 imageUrls。
- *  单飞去重（inflight 表）；回放是时序消费，await 期间消息对象仍持有引用，
- *  会话被删/切设备时 row 已脱离 messages 数组，写入无害（无人再渲染）。 */
-function upgradeUserAttachments(sessionId: string, root: string, msg: ChatMessage, imagePaths: string[]): void {
-	if (imagePaths.length === 0 || msg.imageUrls.length > 0) return
-	const key: string = sessionId + '|' + msg.id
-	let job: Promise<string | null> | undefined = attachmentMetaInflight.get(key)
-	if (job == null) {
-		const p: Promise<(string | null)[]> = fetchAttachmentDataUrls(sessionId, root, imagePaths)
-		job = p.then((urls: (string | null)[]): string | null => {
-			attachmentMetaInflight.delete(key)
-			const filled: string[] = []
-			urls.forEach((u: string | null): void => { if (u != null && u!.length > 0) filled.push(u!) })
-			if (filled.length > 0) msg.imageUrls = filled
-			return null
-		}).catch((_e): string | null => {
-			attachmentMetaInflight.delete(key)
-			return null
-		})
-		attachmentMetaInflight.set(key, job)
+/** 将历史附件缩略图升级到消息对象；删除/切设备后不再写旧消息。 */
+const attachmentMessageGenerations = new WeakMap<ChatMessage, number>()
+const activeAttachmentMessages = new Set<ChatMessage>()
+const residentAttachmentMessages: ChatMessage[] = []
+let residentAttachmentBytes: number = 0
+const MESSAGE_ATTACHMENT_MAX_BYTES: number = 16 * 1024 * 1024
+
+function messageAttachmentBytes(msg: ChatMessage): number {
+	let bytes: number = 0
+	msg.imageUrls.forEach((url: string): void => { bytes += url.length * 2 })
+	return bytes
+}
+
+function trackMessageAttachmentUrls(msg: ChatMessage): void {
+	const oldIndex: number = residentAttachmentMessages.indexOf(msg)
+	if (oldIndex >= 0) {
+		residentAttachmentBytes -= messageAttachmentBytes(msg)
+		residentAttachmentMessages.splice(oldIndex, 1)
 	}
+	residentAttachmentMessages.push(msg)
+	residentAttachmentBytes += messageAttachmentBytes(msg)
+	// Recycle only detached rows. Their session-relative imagePaths are retained,
+	// so the next mount rehydrates them; mounted rows keep their current display.
+	let attempts: number = residentAttachmentMessages.length
+	while (residentAttachmentBytes > MESSAGE_ATTACHMENT_MAX_BYTES && attempts-- > 0) {
+		const victim: ChatMessage | undefined = residentAttachmentMessages.shift()
+		if (victim == null) break
+		if (activeAttachmentMessages.has(victim) || victim.imagePaths.length === 0) {
+			residentAttachmentMessages.push(victim)
+			continue
+		}
+		residentAttachmentBytes -= messageAttachmentBytes(victim)
+		attachmentMessageGenerations.set(victim, (attachmentMessageGenerations.get(victim) || 0) + 1)
+		victim.imageUrls = []
+	}
+}
+
+/** Mark the recycled list row active and return its teardown callback. */
+export function registerMessageAttachmentView(msg: ChatMessage): () => void {
+	activeAttachmentMessages.add(msg)
+	if (msg.imageUrls.length > 0) trackMessageAttachmentUrls(msg)
+	return (): void => {
+		activeAttachmentMessages.delete(msg)
+		// Rows without a durable session path (e.g. just-sent optimistic images
+		// before the server echo) cannot be rehydrated, so keep their preview.
+		if (msg.imagePaths.length > 0) releaseMessageAttachmentUrls(msg)
+	}
+}
+
+/** list-view 回收气泡时清 dataUrl 引用；路径仍留在消息上，重新挂载可恢复。 */
+export function releaseMessageAttachmentUrls(msg: ChatMessage): void {
+	attachmentMessageGenerations.set(msg, (attachmentMessageGenerations.get(msg) || 0) + 1)
+	const index: number = residentAttachmentMessages.indexOf(msg)
+	if (index >= 0) {
+		residentAttachmentBytes -= messageAttachmentBytes(msg)
+		residentAttachmentMessages.splice(index, 1)
+	}
+	msg.imageUrls = []
+}
+
+/** 气泡重新挂载/原生列表复用时恢复历史图片。 */
+export function ensureMessageAttachments(sessionId: string, msg: ChatMessage): void {
+	if (msg.imagePaths.length === 0 || msg.imageUrls.length > 0) return
+	const conv: Conversation | null = conversationOf(sessionId)
+	if (conv == null) return
+	upgradeUserAttachments(sessionId, rootOf(conv), msg, msg.imagePaths)
+}
+
+function upgradeUserAttachments(sessionId: string, root: string, msg: ChatMessage, imagePaths: string[]): void {
+	if (imagePaths.length === 0) return
+	msg.imagePaths = imagePaths.slice()
+	if (msg.imageUrls.length > 0) return
+	const generation: number = attachmentMessageGenerations.get(msg) || 0
+	const deviceId: string = currentAttachmentDeviceId()
+	if (deviceId.length === 0) return
+	const lease: AttachmentSessionLease = acquireAttachmentSession(sessionId, deviceId)
+	let fetching: Promise<(string | null)[]>
+	try {
+		fetching = fetchAttachmentDataUrls(sessionId, deviceId, root, imagePaths, lease)
+	} catch (_error) {
+		releaseAttachmentSession(sessionId, lease)
+		return
+	}
+	fetching.then((urls: (string | null)[]): void => {
+		try {
+			if (!isCurrentAttachmentSession(sessionId, lease)) return
+			if ((attachmentMessageGenerations.get(msg) || 0) !== generation) return
+			const filled: string[] = []
+			urls.forEach((u: string | null): void => { if (u != null && u.length > 0) filled.push(u) })
+			if (filled.length > 0) {
+				msg.imageUrls = filled
+				trackMessageAttachmentUrls(msg)
+			}
+		} finally {
+			releaseAttachmentSession(sessionId, lease)
+		}
+	}, (_error: any): void => {
+		releaseAttachmentSession(sessionId, lease)
+	})
 }
 
 /* ---------------- 列表 ---------------- */
@@ -3541,6 +3724,10 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 				if (row.role !== 'user') continue
 				if (sentText != null && row.text !== sentText) continue
 				row.text = displayText
+				if (attachImgPaths.length > 0) {
+					row.imagePaths = attachImgPaths.slice()
+					if (row.imageUrls.length === 0) upgradeUserAttachments(realId, rootOf(conv), row, attachImgPaths)
+				}
 				break
 			}
 			return
@@ -3633,6 +3820,7 @@ function consumeFrame(sessionId: string, frame: LinkFrame, wireId?: string): voi
 			resetTurnState(sessionId)
 		}
 		const userMsg: ChatMessage = emptyChatMessage(nextMsgId(), 'user', displayText, 'done', false, false)
+		userMsg.imagePaths = attachImgPaths.slice()
 		// 【顺序修正 · 实时流】sendMessage 已在尾部建了 processing 的 AI 占位。
 		// 若这条 user 帧不是本端 echo（他端发起 / Loop 定时任务 / 带附件前缀改写文本），
 		// 直接 push 会把用户行放到【本轮 AI 占位之后】→ 同一轮里 AI 在上、用户在下，
@@ -4880,10 +5068,15 @@ async function replayFrom(id: string, afterSeq: number, catchUpRunEpoch?: number
  *  （本地直连无中继帧限制），移动端按链路特性单独取值。 */
 const HISTORY_PAGE_ROUNDS: number = 1
 /** 按需翻页轮数（更早轮前插 loadEarlierRounds，用户到顶/点击触发）。与首屏
- *  分开取值：首屏要小（白屏时长），单页翻页要大（用户翻同样历史所需的点击/
- *  往返次数少）。8 轮/页 ≈ 一次上滑一屏多的量。内核对 rounds 只要求正整数，
- *  页界以 user 帧切轮无分裂——正是「按用户消息分割」的语义。 */
-const EARLIER_PAGE_ROUNDS: number = 8
+ *  分开取值：首屏要小（白屏时长），单页翻页是用户「下拉一次」换来的量。
+ *  【2026-12-23 用户报障「下拉加载一次就把全部消息会话都带回来了」→ 改回 1 轮】
+ *  旧值 8 与首屏补页（app-chat.uvue 的 EARLIER_FILL_MAX_ATTEMPTS）叠乘：首屏 rounds=1
+ *  撑不满视口 → 每次补页 8 轮 → messageCount 变化又触发补页 → 旧口径 1+4×8=33 轮，
+ *  几十轮的会话【打开即被全量抽干】；用户手动到顶一拉也是 8 轮，观感上「一次就全
+ *  加载完了」。1 轮/页 = 一次只带回【一轮用户消息对话】（一句提问 + 它的完整回答，
+ *  内核按 user 帧切轮，页界天然不分裂）。补页配额随之从 4 提到 8（1+8=9 轮封顶，
+ *  仍是旧口径的四分之一），见 app-chat.uvue 的 EARLIER_FILL_MAX_ATTEMPTS 注释。 */
+const EARLIER_PAGE_ROUNDS: number = 1
 /** 单页 replay 响应体字节预算 —— 【安全阀，不是常规切分手段 · 2026-12-12 定案】。
  *
  *  中继协议把整个 replay 响应装进【单个 WS res 帧】，Go 中继 gworkMaxFrameSize
@@ -5095,7 +5288,7 @@ async function loadEarlierRounds(id: string): Promise<void> {
 		const events = data.events
 		const frames: LinkFrame[] = Array.isArray(events) ? (events as LinkFrame[]) : []
 		// 【code review P1 · 前插失败不得推进游标】prependRoundsPage 有三条静默返回
-		// （会话没了 / 段为空 / 代次过期），旧实现无条件推进游标，那一页 8 轮会
+		// （会话没了 / 段为空 / 代次过期），旧实现无条件推进游标，那一页（EARLIER_PAGE_ROUNDS 轮）会
 		// 永久缺失且入口还显示「有更多」。只有真的前插成功（或本页确实无帧）才推进。
 		const prepended: boolean = frames.length === 0 ? true : prependRoundsPage(id, frames, epoch)
 		if (!prepended) {
@@ -5207,7 +5400,7 @@ let earlierEpoch: number = 0
  *
  *  【返回值 · code review P1】返回是否真的前插成功。调用方据此决定是否推进翻页
  *  游标：会话已删 / 段为空 / 代次过期这三条静默返回都意味着「这一页没进历史」，
- *  无条件推进游标会让那一页 8 轮永久缺失。 */
+ *  无条件推进游标会让那一页（EARLIER_PAGE_ROUNDS 轮）永久缺失。 */
 function prependRoundsPage(id: string, frames: LinkFrame[], epoch: number): boolean {
 	const realConv: Conversation | null = conversationOf(id)
 	if (realConv == null) return false
@@ -6160,6 +6353,8 @@ function togglePin(id: string): boolean {
 /** 删除后若是当前会话，activeConv 落到第一条（设计稿行为） */
 function removeConversation(id: string): void {
 	const conv: Conversation | null = conversationOf(id)
+	turnStates.delete(id)
+	clearAttachmentSession(id)
 	unmarkRunning(id)
 	cancelResumeRetry(id)
 	earlierEpoch += 1
@@ -6214,6 +6409,8 @@ function removeConversation(id: string): void {
 
 /** 设备切换/登出：清会话缓存与流订阅，再按新设备拉列表（useDevices 单向驱动，无循环依赖） */
 function resetForDeviceChange(): void {
+	turnStates.clear()
+	clearAllAttachmentMeta()
 	refreshGen += 1
 	probeEpochSeq += 1
 	runningProbeEpochs.clear()
