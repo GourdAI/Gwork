@@ -649,6 +649,34 @@ mod tests {
         assert!(owner_of("kdrop-only").await.is_none());
     }
 
+    /// 【2026-12-25 契约】run 结束**不得**收口它起的后台任务。
+    ///
+    /// 后台任务的定义就是「活过本轮」：完成通知在下一轮开头由 [`drain`] 投递
+    /// （见模块文档）。曾经有一版在 run 结束处按 owner 收口，于是模型如实交代
+    /// 「还有任务在跑」并给出最终答案（`Completed`）的同一瞬间，任务被杀、通知
+    /// 永远不会来。这里钉住令牌语义：run 正常结束 = 令牌被 drop、从不 cancel，
+    /// 任务必须仍在册且未被取消；Stop / 单条终止仍然够得着它。
+    #[tokio::test]
+    async fn a_run_ending_never_cancels_its_own_background_tasks() {
+        let o = owner("runend");
+        let run_token = tokio_util::sync::CancellationToken::new();
+        let task_token = run_token.child_token();
+        assert!(register_killable(&o, &o, "runend-bg", &task_token).await);
+
+        // run 正常结束：令牌只是被 drop（`kill_owner` 的说明里写明了这一点）。
+        drop(run_token);
+
+        assert!(is_running("runend-bg").await, "任务必须活过本轮");
+        assert!(
+            !task_token.is_cancelled(),
+            "run 结束不得取消它起的后台任务"
+        );
+        assert_eq!(running_count(&o).await, 1, "门禁仍须知道它没跑完");
+        assert!(kill("runend-bg").await, "面板的单条终止仍然够得着");
+        assert!(task_token.is_cancelled());
+        unregister_running("runend-bg").await;
+    }
+
     /// Stop must reach background work the conversation started **earlier**, not
     /// just the run that happens to be in flight. Before [`kill_owner`] existed
     /// the only handle on an orphan was its registry key, so a session whose turn

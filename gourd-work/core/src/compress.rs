@@ -215,6 +215,18 @@ pub fn estimate_text_tokens(text: &str) -> i64 {
     cjk + (other + 3) / 4
 }
 
+// 【2026-12-25 修正】思维链**不再回放**：带 tools 的请求里 assistant 的
+// `reasoning_content` 恒被替换成占位符（见 `llm::dialect::REASONING_REPLAY_PLACEHOLDER`），
+// 所以它**不占 wire 体积**，估算器一律不计。
+//
+// 此前这里有一整套「CoT 回放预算」：按 `REASONING_REPLAY_CAP_CHARS` 裁剪旧轮、
+// 最新一轮逐字回放，外加一个按模型隔离的熔断开关（上游 400 就退回逐字）。
+// 报障会话 `work-my2ulv0t`（deepseek-v4.1-flash）实测累计思考 118,977 字符、
+// 最终请求 input 148,227 / cache_read 145,920 —— 回放本身就是输入与缓存膨胀的
+// 来源，裁剪只是把膨胀压小一点，没有解决它。整套机制随「不回放」一起删除，
+// 免得留一份与 wire 不再一致的估算口径（那正是本文件反复警告的低估来源）。
+// （这里用普通注释而不是 `///`：它后面没有紧跟的 item，文档注释会变成悬空注释。）
+
 /// Estimate one message's tokens, including its tool-call payload.
 ///
 /// Java adds `countTokens(name + args) + 10` per tool call: the arguments are
@@ -222,10 +234,9 @@ pub fn estimate_text_tokens(text: &str) -> i64 {
 /// under-counts assistant turns that call tools with large arguments (a `write`
 /// with a whole file in it).
 ///
-/// 【2026-12 DeepSeek】`reasoning_content` 同样计入：它现在**随每个请求重放**
-/// （官方 thinking mode 的硬性要求），而长思考模型的 CoT 可以比正文长一个数量级。
-/// 不计它，压缩阈值就会在一个看不见的负载上被系统性低估，触发晚于真实窗口——
-/// 结果是请求被判上下文超限 400，而压缩器以为还有余量。
+/// 【2026-12-25 修正】`reasoning_content` **不计**：它在 wire 上恒被替换成占位符
+/// （见 `llm::dialect::REASONING_REPLAY_PLACEHOLDER`），不占体积。此前按「回放形态」
+/// 计入（最新一轮还逐字补回），是压缩阈值虚高、压缩过频的来源之一。
 fn estimate_message(msg: &ChatMessage) -> i64 {
     let mut t = match &msg.content {
         Some(MessageContent::Text(s)) => estimate_text_tokens(s),
@@ -246,9 +257,7 @@ fn estimate_message(msg: &ChatMessage) -> i64 {
         }
         None => 0,
     };
-    if let Some(reasoning) = &msg.reasoning_content {
-        t += estimate_text_tokens(reasoning);
-    }
+    // 思维链不回放 → 不计入（见函数文档）。
     if let Some(calls) = &msg.tool_calls {
         for tc in calls {
             t += estimate_text_tokens(&tc.function.name);
@@ -456,16 +465,11 @@ fn last_tool_call_group_start(messages: &[ChatMessage]) -> usize {
 /// is capped first, establishing the invariant that no single message can own
 /// more than its share of the window.
 ///
-/// 【2026-12 DeepSeek · code review 结论：刻意不管 `reasoning_content`】
-///
-/// 本函数**只截 content，从不碰 `reasoning_content`**，这是有意的，不是遗漏。
-/// DeepSeek 要求带 tools 时**完整回传** `reasoning_content`，于是：
-///   · 从一条**仍留在历史里**的 assistant 消息上摘掉 CoT → 该消息缺字段 → 正是
-///     用户报的那个 400（`reasoning_content … must be passed back`），等于自造缺陷；
-///   · 截断它 → 「完整回传」被破坏，语义错乱的回放同样不可接受。
-/// 唯一合法的省法是**整条消息不留在历史里**（压缩器的正常动作）——消息不存在，
-/// 就没有字段可校验。`estimate_message` 已把 CoT 计入体积，所以压缩阈值看得见
-/// 这部分负载，只是不在这里削它。
+/// 【2026-12-25 修正】本函数**只截 content，从不碰 `reasoning_content`**：
+/// 历史里的原文要留全——显示层与跨 run 重建（`to_chat_messages`）都读它；
+/// 而它**不再上 wire**（带 tools 时恒被替换成占位符，见
+/// `llm::dialect::REASONING_REPLAY_PLACEHOLDER`），所以既不需要为它腾体积，
+/// 也不存在「摘掉字段就触发 400」这件事。
 fn enforce_per_message_cap(messages: &mut Vec<ChatMessage>, budget: i64) -> bool {
     let cap = (budget / 2).max(2_000);
     let mut changed = false;
@@ -1189,6 +1193,28 @@ pub fn compress(
 mod tests {
     use super::*;
     use crate::llm::{FunctionCall, ToolCall};
+
+    // ─── 思考不回放（2026-12-25）──────────────────────────────────────────────
+
+    /// 思维链在 wire 上恒被替换成占位符（见
+    /// `llm::dialect::REASONING_REPLAY_PLACEHOLDER`），所以估算器**一律不计**它。
+    /// 计入就会把压缩阈值虚高、让压缩过频——报障会话 work-my2ulv0t 累计思考
+    /// 118,977 字符，而它一个字节都不该再上 wire。
+    #[test]
+    fn reasoning_content_is_not_counted_anymore() {
+        let long = "推理过程：先确认问题边界，再逐条排查。".repeat(200);
+        let with_cot = crate::llm::ChatMessage::assistant_with_reasoning("a", &long);
+        let without = crate::llm::ChatMessage::assistant("a");
+        assert_eq!(
+            estimate_message(&with_cot),
+            estimate_message(&without),
+            "带不带思维链，估算必须一字不差——它不上 wire"
+        );
+        assert_eq!(
+            estimate_tokens(&[with_cot], 0, 0),
+            estimate_tokens(&[without], 0, 0)
+        );
+    }
 
     fn cfg() -> CompressionConfig {
         CompressionConfig {

@@ -172,6 +172,7 @@ function renderUserAttachmentMeta(bubble, items) {
         var meta = byPath[path];
         if (meta && meta.dataUrl) {
             var img = $('<img>').attr('src', meta.dataUrl)
+                .attr('decoding', 'async')
                 .attr('alt', meta.name || userAttachNameFromPath(path))[0];
             this.parentNode.replaceChild(img, this);
         } else {
@@ -208,8 +209,11 @@ function renderUserAttachmentMeta(bubble, items) {
 var ATTACH_META_BATCH_SIZE = 12;
 /* 缩略图 meta 里可能含 base64 dataUrl；无限按会话缓存会把历史图片永久钉在渲染进程。
    只保留最近使用的有限条目，in-flight 不计入缓存且仍由独立表合并。 */
-var ATTACH_META_CACHE_MAX = 160;
-var ATTACH_META_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+var ATTACH_META_CACHE_MAX = 60;
+/* 32MB → 8MB（2026-12-25）：缩略图 meta 含 base64 dataUrl，按会话累积时这是渲染进程里
+   少数「有硬上限但上限过大」的大对象；缩略图只在消息可见时需要，LRU 命中即可，
+   未命中走一次 meta 请求（与首次加载同价）。 */
+var ATTACH_META_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 var attachMetaCache = Object.create(null);
 var attachMetaCacheUsed = Object.create(null);
 var attachMetaCacheSizes = Object.create(null);
@@ -982,6 +986,8 @@ function createThinkingBlockEl(sess) {
         + '<div class="thinking-block-body"><div class="thinking-inner-out"><div class="md-content"></div></div></div>';
     $(block).find('.thinking-block-header').on('click', function() {
         $(block).toggleClass('expanded');
+        /* 【DOM 停泊】展开 → 还原正文；收起 → 把正文收成字符串（省节点）。必须早于下面的重测。 */
+        if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(block);
         notifyBatchWindowResize(block);   // 思考卡体展开/收起同样触发批次窗重测
     });
     return block;
@@ -1193,6 +1199,10 @@ function ensureThinkingBlockCore(sess, h, opts) {
         h._lastFinishedThinkingBlockEl = null;
         if (reused.parentNode) {
             h.thinkingBlockEl = reused;
+            /* 【DOM 停泊 · 写方约定】复用块若处于折叠态，正文已被收成字符串：下面要按当前 DOM
+               结构找 .thinking-inner-out 并追加新段，必须先还原，否则查询恒为 null、新段会
+               掉到灰底块之外（裸文本贴左缘）。 */
+            if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.restore(reused);
             h.thinkingBodyWrapEl = $(reused).find('.thinking-block-body')[0];
             // 旧体的增量渲染器已在 finish() 里全量收敛并释放 buf：再 append 会清空已渲染内容
             // 重来（createStreamMd 的 !active 重置分支）。故新思考段落在同块体内的新 md-content：
@@ -2536,7 +2546,12 @@ function appendActionStartChunk(sess, toolName, args, toolTitle, actionId, agent
             else $('<span>').addClass('tool-args').text(argsStr).insertAfter($(approvedCard).find('.tool-name').first());
         }
         var approvedBody = $(approvedCard).find('.tool-card-body').first()[0];
-        if (approvedBody) { approvedBody.removeAttribute('style'); approvedBody.innerHTML = ''; }
+        if (approvedBody) {
+            /* 【DOM 停泊 · 写方约定】接管审批卡要清空卡体：先作废停泊记录，避免审批命令文本
+               在下次展开时被前置还原到新结果之上。 */
+            if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.invalidate(approvedBody);
+            approvedBody.removeAttribute('style'); approvedBody.innerHTML = '';
+        }
         $(approvedCard).removeClass('expanded');
 
         if (approvedState.registerByActionId) {
@@ -2722,6 +2737,9 @@ function ensureToolCardBody(cardEl) {
        「所有 action_end 路径复用同一个公共更新入口」这个契约，不是字面量，
        但用同名变量能让护栏继续生效（改成 p.sess 会让断言失配而静默退化）。 */
     var sess = p.sess, bareToolName = p.toolName;
+    /* 【DOM 停泊 · 写方约定】这里要整块重写正文：必须先作废停泊记录，否则记录里的旧 HTML
+       会在下次展开时被前置还原（表现为「上一版输出」叠在新输出之上）。 */
+    if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.invalidate(bodyEl);
     bodyEl.removeAttribute('style');
     bodyEl.innerHTML = '';
     fillToolBody(sess, bodyEl, bareToolName, p.text, p.args, p.meta, p.failed);
@@ -2750,6 +2768,9 @@ function setToolBodyPending(cardEl, sess, toolName, text, args, meta, failed) {
 function bindToolCardToggle(card) {
     $(card).find('.tool-card-header').on('click', function() {
         $(card).toggleClass('expanded');
+        /* 【DOM 停泊】展开 → 还原正文；收起 → 正文收成字符串。放在 ensureToolCardBody 之前：
+           已构建过的卡还原的是原 HTML（无需重建），未构建过的卡这里仍是空体。 */
+        if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(card);
         ensureToolCardBody(card);
         /* 【滚动窗重测】卡体展开/收起改变成员高度：closed 批次窗没有流式触发源，
            不补这一次重测，clip/overflow/负 margin 全按旧几何裁（内容被裁/重叠）。 */
@@ -2826,6 +2847,9 @@ function appendExpandFullBtn(sess, bodyEl, toolName, args, meta) {
                 + '&seq=' + encodeURIComponent(meta.seq) + rootQ, function(resp) {
             var full = resp && resp.data;
             if (typeof full !== 'string' || !full) { btn.disabled = false; btn.textContent = GourdI18n.t('chat.expand_failed'); return; }
+            /* 【DOM 停泊 · 写方约定】整块重写正文前先作废停泊记录，否则记录里的旧（截断）HTML
+               会在下次展开时被前置还原，叠在全文之上。 */
+            if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.invalidate(bodyEl);
             bodyEl.removeAttribute('style');
             bodyEl.innerHTML = '';
             /* 兜底路径必须自己过 stripAnsi：renderToolBody 内部虽已剥过一遍，但它
@@ -2945,6 +2969,11 @@ function appendActionEndChunk(sess, toolName, text, args, toolTitle, actionId, m
         setToolCardStatus(rc, text, failed);
         setToolCardDuration(rc, durationMs, failed);
         $(rc).removeClass('expanded');
+        /* 【DOM 停泊】收口即折叠：正文收成字符串，展开时还原（早于下面的重测/构建）。 */
+        if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(rc);
+        /* 【DOM 停泊 · 写方约定】上一行把审批命令文本停泊成了记录，而下面的 ensureToolCardBody 要把
+           新结果写进同一个卡体：必须先作废记录，否则下次展开会把审批命令前置还原到结果之上。 */
+        if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.invalidate(rc);
         /* 必须放在 expanded 类切换【之后】：updateToolCardContent 时这张卡还没拿到 expanded，
            光靠它内部那次 ensureToolCardBody 会漏构建，表现为「展开档下卡体是空的」。 */
         ensureToolCardBody(rc);

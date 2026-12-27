@@ -408,6 +408,22 @@ const BRIDGE_JS: &str = r#"
     authLogout: function () { return invoke('auth_logout'); },
     authRefresh: function () { return invoke('auth_refresh'); },
     authSelf: function () { return invoke('auth_self'); },
+    /* 订阅套餐：只读 plans/self/支付开关，余额支付与在线收银台下单。
+       前端不得自行拼后台地址或持有 access token，一律走这六个 command。 */
+    authSubscriptionPlans: function () { return invoke('auth_subscription_plans'); },
+    authSubscriptionSelf: function () { return invoke('auth_subscription_self'); },
+    authTopupInfo: function () { return invoke('auth_topup_info'); },
+    authSiteStatus: function () { return invoke('auth_site_status'); },
+    authSubscriptionBalancePay: function (planId) {
+      return invoke('auth_subscription_balance_pay', { planId: Number(planId) || 0 });
+    },
+    authSubscriptionCheckout: function (planId, provider, paymentMethod) {
+      return invoke('auth_subscription_checkout', {
+        planId: Number(planId) || 0,
+        provider: String(provider || ''),
+        paymentMethod: paymentMethod ? String(paymentMethod) : null
+      });
+    },
     /* 官方模型源：重新取一次用户 key 与官方模型列表（key 只在 Rust 进程内存，
        返回值只是 bool「是否就绪」，绝不把 key 暴露给 WebView）。 */
     authOfficialRefresh: function () { return invoke('auth_official_refresh'); }

@@ -767,7 +767,11 @@
         var tEnable = GourdI18n.t('settings.loop.enable');
         var tDisable = GourdI18n.t('settings.loop.disable');
 
-        if (!connected) {
+        // 空闲休眠（内核按需回收了进程树）不是故障：工具与配置都还在，下次调用
+        // 会自动拉起。把它当成「未连接」会让设置页看起来像 MCP 挂了。
+        var sleeping = data.state === 'sleeping' && (data.tools || []).length > 0;
+
+        if (!connected && !sleeping) {
             $toolbar.hide();
             $mcpToolsList.html('<div class="mcp-empty-state">'
                 + '<div class="mcp-empty-icon"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg></div>'

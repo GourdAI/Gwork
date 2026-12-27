@@ -1301,6 +1301,13 @@ function scrollbarTargetFor(bubble, ev) {
             if (open) ms[i].classList.remove('turn-batch-collapsed');
             else ms[i].classList.add('turn-batch-collapsed');
         }
+        /* 【DOM 停泊 2026-12-25】成员可见性定了之后再收敛正文 DOM：折叠 → 把
+           .thinking-block-body / .tool-card-body 内部 HTML 收成字符串（省掉十万级节点），
+           展开 → 原样还原。必须早于下面的 refreshWindow —— 窗口几何要按还原后的真实高度量。
+           流式中的成员由 GourdDomPark 自行跳过；Node 契约测试里没有 window，全链 no-op。 */
+        if (typeof window !== 'undefined' && window.GourdDomPark && window.GourdDomPark.supported) {
+            for (var p = 0; p < ms.length; p++) window.GourdDomPark.syncMember(ms[p]);
+        }
         if (open) header.classList.add('turn-batch-open');
         else header.classList.remove('turn-batch-open');
         header.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -1432,6 +1439,10 @@ function scrollbarTargetFor(bubble, ev) {
            否则新成员视觉上「逃逸」到折叠区之外。 */
         if (header.getAttribute('data-batch-open') === 'false') {
             el.classList.add('turn-batch-collapsed');
+            /* 【DOM 停泊】后到成员一出生就是折叠的：同样按折叠收敛正文（流式中自动跳过）。 */
+            if (typeof window !== 'undefined' && window.GourdDomPark && window.GourdDomPark.supported) {
+                window.GourdDomPark.syncMember(el);
+            }
         } else {
             /* 新成员入窗：限高 + 贴底跟随（用户上滑离开底部后 refreshWindow 不跟）。
                假 DOM / 游离节点 measurable=false 全链 no-op。 */
@@ -2403,12 +2414,30 @@ function scrollbarTargetFor(bubble, ev) {
 
     /* 秒级 ticking：只刷运行中盖子的文案。Node 契约测试不启动（避免悬挂定时器）。 */
     var tickerStarted = false;
+    /* 【2026-12-25】每拍三次全文档 querySelectorAll：会话 DOM 十万级节点时这是常驻的
+       CPU/GC 压力源（实测 body 160,197 节点）。两个降压手段：
+         1. 页面不可见（最小化/被遮挡）整拍跳过 —— 谁也看不见标签与窗口几何，回前台后
+            下一拍自愈；
+         2. 查询根从 document 收窄到「当前唯一可见的 .messages-inner」。被 hide 的会话
+            本来就 measurable()=false、refreshWindow 全链 no-op，量它纯属白费。 */
+    function activeScope() {
+        var wraps = document.querySelectorAll('.messages-inner');
+        if (!wraps.length) return document;
+        var vis = null, n = 0;
+        for (var i = 0; i < wraps.length; i++) {
+            var cs = window.getComputedStyle ? window.getComputedStyle(wraps[i]) : null;
+            if (cs && cs.display !== 'none' && cs.visibility !== 'hidden') { vis = wraps[i]; n++; }
+        }
+        return n === 1 ? vis : document;
+    }
     function startTicker() {
         if (tickerStarted || typeof window === 'undefined' || typeof document === 'undefined') return;
         if (!document.querySelectorAll) return;
         tickerStarted = true;
         setInterval(function () {
-            var hs = document.querySelectorAll('.turn-batch-header[data-batch-state="running"]');
+            if (document.hidden === true) return;
+            var scope = activeScope();
+            var hs = scope.querySelectorAll('.turn-batch-header[data-batch-state="running"]');
             for (var i = 0; i < hs.length; i++) {
                 setLabel(hs[i], windowTranslate());
                 /* 运行窗随内容长高：思考/工具正文流式增长不触发 noteProcessInsert
@@ -2436,14 +2465,14 @@ function scrollbarTargetFor(bubble, ev) {
             /* 历史（closed）展开窗周期重量：用户点开窗内工具卡/思考卡看结果（+320px 卡体）
                不经过任何批次入口，metrics/overflow 一次定格 → 展开内容被裁/后续内容重叠且
                永不自愈。follow=false：历史回顾不强制贴底，只更新几何。同上差分降频。 */
-            var cs = document.querySelectorAll('.turn-batch-header.turn-batch-windowed[data-batch-state="closed"]');
+            var cs = scope.querySelectorAll('.turn-batch-header.turn-batch-windowed[data-batch-state="closed"]');
             for (var j = 0; j < cs.length; j++) {
                 var dc = windowExtentLive(cs[j]);
                 if (dc === null || Math.abs(dc) > 0.5) refreshWindow(cs[j], false);
             }
             /* 平铺态 open 盖子（含 closed：用户点开历史批次当时不超窗、此后异步长高）：
                同上探针，超窗即建窗。【无条件评估】曾建窗与否一律平等。 */
-            var fs = document.querySelectorAll('.turn-batch-header:not(.turn-batch-windowed)[data-batch-open="true"][data-batch-state="closed"]');
+            var fs = scope.querySelectorAll('.turn-batch-header:not(.turn-batch-windowed)[data-batch-open="true"][data-batch-state="closed"]');
             for (var k = 0; k < fs.length; k++) {
                 if (!windowFitsLive(fs[k])) refreshWindow(fs[k], false);
             }

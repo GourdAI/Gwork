@@ -832,18 +832,24 @@ async fn run_command(
     cmd: Command,
     timeout_ms: u64,
     cancel: Option<tokio_util::sync::CancellationToken>,
+    owner: &str,
 ) -> CommandResult {
-    run_command_live(cmd, timeout_ms, cancel, None).await
+    run_command_live(cmd, timeout_ms, cancel, None, owner).await
 }
 
 /// `live`, when given, receives a rendered snapshot of the output every ~500 ms
 /// **while the command runs** — background tasks used to publish their buffer
 /// only at exit, so `bash_output` answered "no output yet" for the whole run.
+/// `owner` 记的是**谁**留下了进程（会话 id / 连接器 id）：正常结束后留下的守护
+/// 进程过户给 [`crate::mcp::procjob::keep_alive_until_exit`]，既继续活着
+/// （agent-browser 会话、dev server），又只活到应用退出为止；Stop / 删除会话按
+/// owner 把它们收口。
 async fn run_command_live(
     mut cmd: Command,
     timeout_ms: u64,
     cancel: Option<tokio_util::sync::CancellationToken>,
     live: Option<Arc<Mutex<String>>>,
+    owner: &str,
 ) -> CommandResult {
     let failed = |error: String| CommandResult {
         status: None,
@@ -869,6 +875,12 @@ async fn run_command_live(
         Err(e) => return failed(format!("Command spawn failed: {}", e)),
     };
     let pid = child.id();
+    // 整棵进程树收进作业对象。原来的 `kill_tree`（taskkill /T）要求根进程还活着：
+    // 根 shell 先退出时孙进程直接变孤儿，命令「结束了但它起的东西还在跑」。
+    // 作业对象由内核维护归属，与中间层是否存活无关 —— 任何退出路径都能清干净。
+    let job = crate::mcp::procjob::JobHandle::adopt(&child);
+    // Unix 上没有作业句柄，靠进程组 id 登记在途命令，收到 SIGTERM 时才有东西可杀。
+    crate::mcp::procjob::track_inflight(pid);
 
     // A runaway producer must be stopped, not just truncated at read time.
     let size_watch = async {
@@ -928,6 +940,29 @@ async fn run_command_live(
             if let Some(p) = pid { kill_tree(p).await; }
         }
     }
+
+    // 【2026-12-25 code review 修正】只有**异常**退出（取消 / 超时 / 输出超限）才把
+    // 整棵进程树带走；正常结束**必须**放过它故意留下的后台进程。
+    //
+    // 上一版在这里无条件 `job.terminate()`，把本文件里写死的既有契约打破了：
+    // 「A normally finishing command does NOT kill the tree: the daemon is
+    // supposed to survive between agent-browser calls」（见 `RedirectFiles` 的
+    // 说明）。实测后果：`agent-browser open …` 起的浏览器守护进程、`Start-Process`
+    // / `nohup … &` 启动的 dev server / 安装包 / 浏览器，会在根 shell 退出后的同一
+    // 瞬间被作业对象杀掉 —— 工具却已经报告「成功」，下一次 agent-browser 调用再也
+    // 找不到那个会话（这条技能是随应用装的）。
+    match job {
+        Some(job) if outcome != CommandOutcome::Exited => job.terminate(),
+        // 正常结束：**不拆作业**，把句柄过户给进程级登记处。守护进程继续活着
+        // （agent-browser 会话 / dev server 照常可用），但它从此只活到应用退出
+        // 为止 —— 旧实现 `job.release()` 拆掉作业后就再也没人管它，「软件退了、
+        // 后台进程还在跑」正是这么来的（本机实测 9 个 fsmonitor 守护进程全部
+        // 父进程已退出仍在跑）。
+        other => {
+            let _ = crate::mcp::procjob::keep_alive_until_exit(other, pid, owner);
+        }
+    }
+    crate::mcp::procjob::untrack_inflight(pid);
 
     // Files, not pipes: this read is bounded by MAX_STREAM_BYTES and needs no
     // drain grace. Partial output is preserved for diagnosis.
@@ -1655,6 +1690,7 @@ async fn run_with_git_bash_fallback(
     build: impl Fn(&PreparedShell) -> Command,
     timeout_ms: u64,
     cancel: Option<tokio_util::sync::CancellationToken>,
+    owner: &str,
 ) -> (CommandResult, Option<PathBuf>) {
     let prepared = match prepare_shell(command, start_cwd) {
         Ok(p) => p,
@@ -1675,7 +1711,7 @@ async fn run_with_git_bash_fallback(
     let sentinel = prepared.sentinel.clone();
     let _guard = TempScriptGuard(prepared.temp_script.clone());
     let attempted_git_bash = shell_kind() == ShellKind::GitBash;
-    let mut r = run_command(build(&prepared), timeout_ms, cancel.clone()).await;
+    let mut r = run_command(build(&prepared), timeout_ms, cancel.clone(), owner).await;
     // The sentinel is consumed here, whatever the outcome: leaving it behind
     // would leak a temp file per command. `ran` requires the wrapper's own
     // marker, not mere existence — the file is pre-created empty by the kernel.
@@ -1725,7 +1761,7 @@ async fn run_with_git_bash_fallback(
     let _ps_guard = TempScriptGuard(ps.temp_script);
     // Report the fallback: the model must know the dialect changed, or it will
     // keep writing POSIX that the next call also has to re-route.
-    let mut r2 = run_command(ps_cmd, timeout_ms, cancel).await;
+    let mut r2 = run_command(ps_cmd, timeout_ms, cancel, owner).await;
     if r2.outcome == CommandOutcome::SpawnFailed {
         r2.error = Some(format!(
             "Both shells failed to start. Git Bash: {}; PowerShell: {}",
@@ -1749,6 +1785,7 @@ pub(crate) async fn run_approved_with_fallback(
     workspace: &Path,
     timeout_ms: u64,
     cancel: Option<tokio_util::sync::CancellationToken>,
+    owner: &str,
 ) -> (String, Option<PathBuf>) {
     ensure_shell_probed().await;
     let (mut r, cwd_file) = run_with_git_bash_fallback(
@@ -1757,6 +1794,7 @@ pub(crate) async fn run_approved_with_fallback(
         |prepared| build_shell_command(prepared, workspace),
         timeout_ms,
         cancel,
+        owner,
     )
     .await;
     if r.outcome == CommandOutcome::TimedOut {
@@ -1942,6 +1980,7 @@ impl Tool for BashTool {
             |prepared| build_shell_command(prepared, &ctx.workspace),
             timeout_ms,
             Some(ctx.cancel.clone()),
+            &ctx.root_session_id,
         )
         .await;
         let mut r = r;
@@ -2164,6 +2203,8 @@ pub(crate) async fn run_background(
     let owner_for_frame = session_id.to_string();
     let tx_for_done = ui.1.cloned();
     let root_for_cwd = root_session_id.to_string();
+    // 幸存者按**会话**收口（Stop / 删除会话都按 root 走），所以登记 owner 用 root。
+    let root_for_owner = root_session_id.to_string();
     let sid_for_notice = session_id_bg.clone();
     let BackgroundJob {
         cmd,
@@ -2183,8 +2224,14 @@ pub(crate) async fn run_background(
         // No wall-clock ceiling: see NO_TIMEOUT. Only Stop/cap ends it.
         // The shared buffer doubles as the live snapshot target, so bash_output
         // shows progress while the command runs, not only after it exits.
-        let mut r =
-            run_command_live(cmd, NO_TIMEOUT, Some(bg_cancel.clone()), Some(buf2.clone())).await;
+        let mut r = run_command_live(
+            cmd,
+            NO_TIMEOUT,
+            Some(bg_cancel.clone()),
+            Some(buf2.clone()),
+            &root_for_owner,
+        )
+        .await;
         // Same Git-Bash-broken recovery as the foreground path. The sentinel
         // decides, not the output: `exit` / `exec` / `set -e` legitimately skip
         // the wrapper tail, and treating those as a dead shell would re-run an
@@ -2207,8 +2254,14 @@ pub(crate) async fn run_background(
                     let ps_cmd = build_shell_command(&ps, &workspace);
                     cwd_file = ps.cwd_file.clone();
                     let _ps_guard = TempScriptGuard(ps.temp_script);
-                    r = run_command_live(ps_cmd, NO_TIMEOUT, Some(bg_cancel), Some(buf2.clone()))
-                        .await;
+                    r = run_command_live(
+                        ps_cmd,
+                        NO_TIMEOUT,
+                        Some(bg_cancel),
+                        Some(buf2.clone()),
+                        &root_for_owner,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     r.error = Some(format!(
@@ -3735,7 +3788,7 @@ mod tests {
         let started = std::time::Instant::now();
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            run_command(cmd, 15_000, None),
+            run_command(cmd, 15_000, None, "test-agent-browser"),
         )
         .await
         .expect("run_command hung on inherited stdio handles — the agent-browser bug is back");
@@ -3751,6 +3804,67 @@ mod tests {
             "partial output must survive: {}",
             text
         );
+    }
+
+    /// 【2026-12-25 契约】**正常结束**的命令不得杀掉它故意留下的后台进程。
+    ///
+    /// agent-browser 的浏览器守护进程必须活过单次 bash 调用（见 `RedirectFiles`
+    /// 的说明）。曾经有一版在每条退出路径上都 `job.terminate()`，于是守护进程在
+    /// 根 shell 退出后的同一瞬间被杀，工具却已报告成功。守护进程隔几秒写一个标记
+    /// 文件：标记出现 = 它活过了 `run_command` 的返回。
+    #[tokio::test]
+    async fn a_normally_finishing_command_leaves_its_detached_daemon_alive() {
+        // 这条命令正常结束后会把守护进程登记进进程级登记处；并行跑的 procjob 用例
+        // 可能 `terminate_all_survivors` 误杀它，所以与它们串行。
+        #[cfg(windows)]
+        let _registry = crate::mcp::procjob::REGISTRY_TEST_LOCK.lock().await;
+        let s = Scratch::new("detached-survives");
+        let marker = s.0.join("alive.txt");
+        let mut cmd = if cfg!(windows) {
+            // 【为什么不用 powershell】全套 2000+ 用例并行跑时，这台机器上每多一次
+            // powershell 冷启动，`bash_timeout_kills_tree_and_keeps_partial_output`
+            // 那条 5s 预算的断言（它自己的注释就承认会 flake）就被挤过线。cmd 冷启动
+            // 只要几十毫秒：根 `cmd /c start /b …` 立刻返回，守护进程 cmd+ping 继续跑，
+            // 几秒后写标记文件。
+            //
+            // 标记文件是相对路径，两个进程继承同一个 cwd。外层 cmd 的引号规则：整条
+            // 命令行不以引号开头 → 引号原样传给内层；内层 `cmd /c "…"` 两个引号之间
+            // 含 `&`/`>` → 剥掉首尾引号后按普通命令执行。
+            let mut c = Command::new("cmd");
+            c.args([
+                "/c",
+                "start",
+                "/b",
+                "cmd",
+                "/c",
+                "ping -n 4 127.0.0.1 >nul && echo alive > alive.txt",
+            ]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "(sleep 3; echo alive > alive.txt) &"]);
+            c
+        };
+        cmd.current_dir(&s.0);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        let r = run_command(cmd, 15_000, None, "test-daemon").await;
+        assert_eq!(r.outcome, CommandOutcome::Exited);
+        let mut alive = false;
+        for _ in 0..80 {
+            if marker.is_file() {
+                alive = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(
+            alive,
+            "正常结束的命令杀掉了它留下的守护进程 —— agent-browser 会话 / dev server 会丢"
+        );
+        let _ = std::fs::remove_file(&marker);
     }
 
     #[tokio::test]
@@ -3782,7 +3896,7 @@ mod tests {
         // wrote anything and the partial-output assertion below flakes. 5 s is
         // still far below the child's 30 s sleep, so the timeout branch still
         // wins deterministically.
-        let r = run_command(cmd, 5_000, None).await;
+        let r = run_command(cmd, 5_000, None, "test-timeout").await;
         assert_eq!(r.outcome, CommandOutcome::TimedOut);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(15),

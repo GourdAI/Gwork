@@ -25,6 +25,9 @@
 	    "path": "pages/account-settings/index"
 	}
 	,{
+	    "path": "pages/subscription/index"
+	}
+	,{
 	    "path": "pages/rebind-email/index"
 	}
 	,{

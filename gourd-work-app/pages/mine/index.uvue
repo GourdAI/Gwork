@@ -23,11 +23,12 @@
 						<text class="mine-row__label">{{ t('mine.points') }}</text>
 						<text class="mine-row__brand">{{ points }}</text>
 					</view>
-					<!-- 订阅：只读展示（App 端无购买/管理能力，不放箭头不做跳转）。
-					     未拿到服务端结果时显示「—」，不能显示成「未开通」—— 那是在撒谎。 -->
-					<view class="mine-row mine-row--divided">
+					<!-- 订阅：状态仍只展示服务端结果（未知显示「—」，绝不谎称未开通），
+					     整行进入套餐页查看在售套餐并完成订阅。 -->
+					<view class="mine-row mine-row--btn mine-row--divided" @click="goSubscription">
 						<text class="mine-row__label">{{ t('mine.subscription') }}</text>
 						<text class="mine-row__sub" :class="subscriptionOn ? '' : 'mine-row__sub--off'">{{ subscriptionLabel }}</text>
+						<rice-icon name="arrow-right" size="13px" color="var(--color-text-tertiary)"></rice-icon>
 					</view>
 					<view class="mine-row mine-row--btn mine-row--divided" @click="themeSheetVisible = true">
 						<text class="mine-row__label">{{ t('mine.appearance') }}</text>
@@ -222,6 +223,10 @@
 
 	function goAccount(): void {
 		uni.navigateTo({ url: ACCOUNT_PAGE })
+	}
+
+	function goSubscription(): void {
+		uni.navigateTo({ url: '/pages/subscription/index' })
 	}
 
 	function onPickTheme(mode: ThemeMode): void {

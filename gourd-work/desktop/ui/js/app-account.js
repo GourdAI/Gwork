@@ -266,6 +266,7 @@
     var ICON_UPDATE = '<circle cx="12" cy="12" r="9"/><polyline points="12 16 12 8"/><polyline points="8 12 12 8 16 12"/>';
     var ICON_LOGOUT = '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>';
     var ICON_LOGIN = '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>';
+    var ICON_PLAN = '<path d="M3 7l9-4 9 4-9 4-9-4z"/><path d="M3 12l9 4 9-4"/><path d="M3 17l9 4 9-4"/>';
 
     /* 菜单行文案走 data-i18n，而不是渲染时就把译文烧进字符串：
        【2026-11 用户报障】「切到英文再切回中文，弹层这块没改回来」。旧实现
@@ -314,6 +315,7 @@
             + '<div class="account-pop-balance-value" id="accountPopBalance">—</div>'
             + '</div></div>';
         h += '<div class="account-pop-menu">';
+        h += menuItem('subscription', 'account.subscription', '订阅套餐', ICON_PLAN);
         h += menuItem('settings', 'settings.title', '设置', ICON_GEAR);
         h += themeRow();
         h += menuItem('update', 'settings.about.check_update', '检查更新', ICON_UPDATE);
@@ -1048,6 +1050,15 @@
             /* 登录表单是独立弹框：收起弹层再开居中弹框 */
             hide();
             showAuthModal();
+            return;
+        }
+        if (act === 'subscription') {
+            hide();
+            if (window.GourdSubscription && typeof window.GourdSubscription.open === 'function') {
+                window.GourdSubscription.open();
+            } else {
+                setHint('pop', t('account.unavailable', '登录服务暂不可用，请在桌面客户端中操作'), 'error');
+            }
             return;
         }
         if (act === 'settings') {

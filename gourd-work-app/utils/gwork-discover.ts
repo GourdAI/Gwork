@@ -23,24 +23,30 @@ import { useDevices } from '@/hooks/useDevices.ts'
 import { gworkSignedIn } from '@/utils/gwork-auth.ts'
 import { activeSessionId } from '@/hooks/useRunEnv.ts'
 import { i18n } from '@/locale/i18n.ts'
+import { resolveBuiltinIcon } from '@/utils/builtin-icon.ts'
 
 export { kernelOk }
 export type { ApiBody }
 
 /**
- * 图标地址归一（市场卡 / 已安装卡共用，判据与桌面端 `iconSrc` 同口径）。
+ * 图标地址归一（市场卡 / 已安装卡共用）。
  *
- * 内核精选表里的内置图标是**桌面端包内相对路径**（`img/connectors/wecom.png`），
- * 桌面壳用 Tauri asset 协议直接读包内文件；移动端没有这份资源，直接把相对路径
- * 塞给 `<image>` 必然加载失败（用户看到的是清一色破图，而不是字母占位）。
- * 因此 `img/` 前缀一律映射到打进 APK 的 `/static/img/...`；远程 http(s) 原样返回
- * （App 端 `<image>` 可直连，不必像桌面端那样绕内核 `/skills/icon` 代理）。
+ * 远程 http(s) 原样返回，App 端 `<image>` 可直连。
+ * 内置 `img/connectors/*.png` 也原样留下，**不再**映射到 `/static/`——
+ * 那会把桌面 UI 资源打进移动包。页面赋值后用 `hydrateIconUrls` /
+ * `hydrateLogoUrls` 向桌面进程要图，换成本地缓存路径再显示。
+ * 模板必须用 `isDisplayableIcon` 判断：`img/` 还没换成本地路径时画字母，不把相对路径塞给 `<image>`。
  */
 export function iconSrc(url: string): string {
+	return url.trim()
+}
+
+/** 详情只有一张图，等它换成本地路径再返回，弹层不用先画一帧破图。 */
+async function displayIcon(url: string): Promise<string> {
 	const trimmed: string = url.trim()
-	if (trimmed.length === 0) return ''
-	if (trimmed.indexOf('img/') === 0) return '/static/' + trimmed
-	return trimmed
+	if (trimmed.indexOf('img/') !== 0) return trimmed
+	const local: string = await resolveBuiltinIcon(trimmed)
+	return local.length > 0 ? local : ''
 }
 
 /**
@@ -262,7 +268,7 @@ export async function fetchSkillDetail(market: string, slug: string): Promise<Sk
 	out.ownerHandle = strOf(d, 'ownerHandle')
 	out.installs = numOf(d, 'installs')
 	out.stars = numOf(d, 'stars')
-	out.iconUrl = iconSrc(strOf(d, 'iconUrl'))
+	out.iconUrl = await displayIcon(strOf(d, 'iconUrl'))
 	out.category = strOf(d, 'category')
 	out.version = strOf(d, 'version')
 	const rawTags = d['tags']
@@ -315,7 +321,7 @@ export async function fetchConnectorDetail(id: string): Promise<ConnectorDetail>
 	out.chineseName = strOf(d, 'chinese_name')
 	const desc: string = strOf(d, 'description')
 	out.description = desc.length > 0 ? desc : strOf(d, 'description_en')
-	out.logoUrl = iconSrc(strOf(d, 'logo_url'))
+	out.logoUrl = await displayIcon(strOf(d, 'logo_url'))
 	out.kind = strOf(d, 'kind')
 	out.authKind = strOf(d, 'auth_kind')
 	out.readme = strOf(d, 'readme')
@@ -469,6 +475,8 @@ export type CliConnector = {
 	id: string
 	name: string
 	description: string
+	/** 目录图标（img/ 原样留下，页面 hydrate 后才可显示；空串 = 字母） */
+	logoUrl: string
 	installed: boolean
 	authorized: boolean
 	enabled: boolean
@@ -541,6 +549,7 @@ export async function fetchCliConnectors(): Promise<CliConnector[]> {
 			id: id,
 			name: strOf(item, 'name').length > 0 ? strOf(item, 'name') : strOf(item, 'chinese_name'),
 			description: strOf(item, 'description').length > 0 ? strOf(item, 'description') : strOf(item, 'description_en'),
+			logoUrl: iconSrc(strOf(item, 'logo_url')),
 			installed: item['installed'] === true,
 			authorized: item['authorized'] === true,
 			enabled: item['enabled'] === true,
@@ -1117,9 +1126,17 @@ export type NewScheduledTask = {
 	cron: string
 	/** 间隔分钟；cron 模式仍需给出（内核字段非 Option，默认 5） */
 	intervalMinutes: number
-	/** 生效起点 RFC3339；空串 = 立即生效 */
+	/**
+	 * 生效起点 RFC3339。
+	 * 新建：空串 = 不传 = 立即生效。
+	 * 编辑：空串 = 不传 = 不改既有窗口（与桌面端同口径，移动端表单已不再编辑有效期）。
+	 */
 	startAt: string
-	/** 失效时刻 RFC3339；空串 = 内核默认 7 天 */
+	/**
+	 * 失效时刻 RFC3339。
+	 * 新建：空串 = 不传 = 内核默认 7 天。
+	 * 编辑：空串 = 不传 = 不改既有窗口。传空串去「清除」会把窗口重置成 now+7 天，表单不再提供这个操作。
+	 */
 	expireAt: string
 	/** 模型 name（settings.models 的 key）；空串 = 跟随默认 */
 	modelName: string
@@ -1133,11 +1150,8 @@ export type NewScheduledTask = {
 	mcpServers: string[] | null
 	/**
 	 * 最大执行轮次；0 = 不限（内核按 cron/间隔一直跑）。
-	 *
-	 * 【单次模式必须传 1】内核 `is_max_iterations_reached()` 达到上限后
-	 * `record_result` 会自动 `remove` 掉任务；而单次 cron（`0 m h D M ?`）**没有年份
-	 * 字段**，内核 cron 解析器会把「今年这个日子已经过去」直接顺延到明年同一日，
-	 * 于是不设上限的「单次」任务会**每年重复触发**。传 1 让它跑完即自动销毁。
+	 * 移动端已与桌面端对齐，不再提供「单次」档，提交一律 0。
+	 * 编辑旧的单次任务（上限曾是 1）时必须显式传 0，否则改成每天后跑完一轮就被内核销毁。
 	 */
 	maxIterations: number
 }
@@ -1167,7 +1181,7 @@ export async function addScheduledTask(task: NewScheduledTask): Promise<string> 
 	if (task.mcpServers != null) {
 		form += '&mcpServers=' + encodeURIComponent(JSON.stringify(task.mcpServers as string[]))
 	}
-	// 单次任务必须带上限（见 NewScheduledTask.maxIterations）：cron 无年份字段，不设上限会每年复跑。
+	// 0 = 不限，不传（内核默认 None）。旧的「单次必须传 1」已随单次档一并去掉。
 	if (task.maxIterations > 0) form += '&maxIterations=' + task.maxIterations.toString()
 	const body: ApiBody = await request('POST', '/web/chat/scheduled/add', '', form, '', 'application/x-www-form-urlencoded')
 	if (!kernelOk(body)) throw new Error(strOf(body, 'description'))
@@ -1177,18 +1191,19 @@ export async function addScheduledTask(task: NewScheduledTask): Promise<string> 
 /**
  * POST /web/chat/scheduled/update — 编辑定时任务（Form 提取器）。
  *
- * 【为什么每个字段都要显式回传】内核 `ScheduledUpdateForm` 是 optional patch：**缺字段 = 不改**。
- * 移动端表单是「所见即所提交」的整表单（用户把模型/上下文/有效期清空就是要清掉它），
- * 所以这里按表单值原样发，包括空值：
- *   · `startAt` / `expireAt` 空串 = 内核「清除」（起点清空 = 立即生效；结束日期清空 =
- *     回到默认 7 天有效期）—— 不带这两个字段就永远清不掉既有有效期；
+ * 【为什么模型/上下文要显式回传】内核 `ScheduledUpdateForm` 是 optional patch：**缺字段 = 不改**。
+ * 移动端表单对模型/上下文是「所见即所提交」（清空就是要清掉它），所以这两项按表单值原样发：
  *   · `contextLength` 空串 = 清除任务级上下文（`parse_context_length_field` 的 Ok(None)）；
  *   · `thinkingDepth` 空串 = 「跟随模型默认」，与桌面端 doSave 同口径发 `auto`；
  *   · `mcpServers`：`null`（未设置）发**空串** —— update 侧「字段缺失 = 不改」，空串是
  *     「显式清除选集」；【2026-12-23】内核已改 fail-closed，清除与 `[]` 在运行时同义
  *     （都是「一个连接器都不给」），不再有「清除 = 放行全部已启用连接器」的旧语义。
  *
- * 【为什么必须带 maxIterations】单次模式（maxIterations=1）改成周期后若不清零，任务跑完
+ * 【有效期不传】移动端表单已与桌面端对齐，不再编辑 startAt / expireAt。
+ * 这两个字段空串在 update 侧是「清除」（expireAt 空串会把窗口重置成 now+7 天），
+ * 所以空值必须**省略**，让内核保持既有窗口。非空才传（留给以后若有入口要改窗口）。
+ *
+ * 【为什么必须带 maxIterations】旧的单次任务上限是 1，改成每天后若不清零，跑完
  * 第一轮就会被内核 `is_max_iterations_reached` 自动销毁。这里始终显式提交（0 = 不限）。
  */
 export async function updateScheduledTask(taskId: string, task: NewScheduledTask): Promise<void> {
@@ -1198,12 +1213,13 @@ export async function updateScheduledTask(taskId: string, task: NewScheduledTask
 		'&prompt=' + encodeURIComponent(task.prompt) +
 		'&name=' + encodeURIComponent(task.name) +
 		'&intervalMinutes=' + task.intervalMinutes.toString() +
-		'&startAt=' + encodeURIComponent(task.startAt) +
-		'&expireAt=' + encodeURIComponent(task.expireAt) +
 		'&modelName=' + encodeURIComponent(task.modelName) +
 		'&thinkingDepth=' + encodeURIComponent(task.thinkingDepth.length > 0 ? task.thinkingDepth : 'auto') +
 		'&contextLength=' + (task.contextLength > 0 ? task.contextLength.toString() : '')
 	if (task.cron.length > 0) form += '&cron=' + encodeURIComponent(task.cron)
+	// 空串 = 不传 = 不改既有有效期。传空串会被内核当成「清除」并重置成 now+7 天。
+	if (task.startAt.length > 0) form += '&startAt=' + encodeURIComponent(task.startAt)
+	if (task.expireAt.length > 0) form += '&expireAt=' + encodeURIComponent(task.expireAt)
 	form += '&mcpServers=' + encodeURIComponent(task.mcpServers == null ? '' : JSON.stringify(task.mcpServers as string[]))
 	form += '&maxIterations=' + task.maxIterations.toString()
 	const body: ApiBody = await request('POST', '/web/chat/scheduled/update', '', form, '', 'application/x-www-form-urlencoded')

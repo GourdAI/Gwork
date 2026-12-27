@@ -417,6 +417,12 @@ pub fn run() {
             auth::auth_logout,
             auth::auth_refresh,
             auth::auth_self,
+            auth::auth_subscription_plans,
+            auth::auth_subscription_self,
+            auth::auth_topup_info,
+            auth::auth_site_status,
+            auth::auth_subscription_balance_pay,
+            auth::auth_subscription_checkout,
             auth::auth_official_refresh,
             // 设备中转状态查询（移动端串联；start/stop 由 auth 生命周期驱动）
             device_link::device_link_status,

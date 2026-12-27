@@ -13,7 +13,7 @@
 			<!-- 头部：logo + 「连接 XXX」 -->
 			<view class="cdet__hero">
 				<view class="cdet__logo">
-					<rice-image v-if="logoOf.length > 0" :src="logoOf" width="52px" height="52px" :radius="14"
+					<rice-image v-if="isDisplayableIcon(logoOf)" :src="logoOf" width="52px" height="52px" :radius="14"
 						:show-error="true" error-icon="app" icon-size="24px"></rice-image>
 					<text v-else class="cdet__logo-letter">{{ firstLetter(nameOf) }}</text>
 				</view>
@@ -146,6 +146,7 @@
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
 	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
 	import { errorToMessage } from '@/utils/tools.ts'
+	import { isDisplayableIcon } from '@/utils/builtin-icon.ts'
 	import { HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
 	import {
 		fetchConnectorDetail, fetchConnectorAuthState, saveConnectorToken, startConnectorOAuth,
@@ -234,7 +235,7 @@
 	})
 
 	const logoOf: ComputedRef<string> = computed<string>((): string => {
-		if (props.fallbackLogo.length > 0) return props.fallbackLogo
+		if (isDisplayableIcon(props.fallbackLogo)) return props.fallbackLogo
 		return detail.value.logoUrl
 	})
 

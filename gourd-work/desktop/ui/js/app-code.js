@@ -1405,6 +1405,10 @@
         }
     }
     window.confirmDiscardUnsavedIfAny = confirmDiscardUnsavedIfAny;
+    /* 供渲染进程闲置回收（app-renderer-recycle.js）只读判定：Monaco model 只在内存里，
+       重载页面会丢掉未保存内容，故有 dirty 文件时绝不回收。名字带 code 前缀，避免与
+       其它模块将来同名的「未保存」语义混淆。 */
+    window.codeHasUnsavedFiles = hasUnsavedFiles;
 
     var _saving = false;   // 保存防重入（原状态栏按钮防重入的替代）
     function saveActive() {

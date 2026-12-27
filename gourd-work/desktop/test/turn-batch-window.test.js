@@ -1053,8 +1053,8 @@ test('★ 平铺态限高2：ticker 必须对 open 且未建窗的盖子无条�
     /* closed 分支：同口径兜底，且【不得带任何历史标记守卫】 */
     assert.match(body, /\.turn-batch-header:not\(\.turn-batch-windowed\)\[data-batch-open="true"\]\[data-batch-state="closed"\]/,
         'closed 平铺态也必须纳入评估（选择器锁定 open + 未建窗 + closed）');
-    const fsIdx = body.indexOf('var fs = document.querySelectorAll');
-    assert.ok(fsIdx > 0, 'closed 平铺态分支未找到');
+    const fsIdx = body.indexOf('var fs = scope.querySelectorAll');
+    assert.ok(fsIdx > 0, 'closed 平铺态分支未找到（查询根已收窄为 scope，见 activeScope；请同步本护栏）');
     const fsBody = body.slice(fsIdx, fsIdx + 400).replace(/\s+/g, ' ');
     assert.ok(fsBody.includes('if (!windowFitsLive(fs[k])) refreshWindow(fs[k], false);'),
         'closed 平铺态评估必须无条件（曾建窗与否一律平等），实际：' + fsBody);

@@ -78,7 +78,7 @@
 					</view>
 					<view v-for="skill in installed" :key="'m-' + skill.name" class="dskills__card" @click="onOpenInstalled(skill)">
 						<view class="dskills__card-icon">
-							<rice-image v-if="skill.iconUrl.length > 0" :src="skill.iconUrl" width="44px" height="44px"
+							<rice-image v-if="isDisplayableIcon(skill.iconUrl)" :src="skill.iconUrl" width="44px" height="44px"
 								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
 							<text v-else class="dskills__card-letter">{{ firstLetter(skill.displayName) }}</text>
 						</view>
@@ -105,7 +105,7 @@
 					</view>
 					<view v-for="item in market" :key="item.slug" class="dskills__card" @click="onOpenDetail(item)">
 						<view class="dskills__card-icon">
-							<rice-image v-if="item.iconUrl.length > 0" :src="item.iconUrl" width="44px" height="44px"
+							<rice-image v-if="isDisplayableIcon(item.iconUrl)" :src="item.iconUrl" width="44px" height="44px"
 								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
 							<text v-else class="dskills__card-letter">{{ firstLetter(item.displayName) }}</text>
 						</view>
@@ -169,6 +169,7 @@
 		fetchInstalledSkills, fetchSkillMarkets, fetchSkillPage, fetchSkillCategories,
 		installSkill, toggleSkill, uninstallSkill, skillMarketLabel
 	} from '@/utils/gwork-discover.ts'
+	import { isDisplayableIcon, hydrateIconUrls } from '@/utils/builtin-icon.ts'
 	import AppSkillDetailSheet from '@/components/app-skill-detail-sheet/app-skill-detail-sheet.uvue'
 	import type { InstalledSkill, MarketSkill, MarketCategory, SkillMarket } from '@/utils/gwork-discover.ts'
 
@@ -405,6 +406,9 @@
 	async function loadInstalled(): Promise<void> {
 		try {
 			installed.value = await fetchInstalledSkills()
+			hydrateIconUrls(installed.value, (): void => {
+				installed.value = installed.value.slice()
+			})
 		} catch (err) {
 			pageError.value = errorToMessage(err as Error)
 		}
@@ -459,6 +463,9 @@
 				if (!dup) merged.push(item)
 			}
 			market.value = merged
+			hydrateIconUrls(market.value, (): void => {
+				market.value = market.value.slice()
+			})
 			nextCursor.value = page.nextCursor
 		} catch (err) {
 			if (generation != marketGeneration) return

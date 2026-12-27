@@ -257,8 +257,103 @@ pub fn always_thinks(model: &str) -> bool {
     if m.starts_with("step-") || m.contains("stepfun/") {
         return true;
     }
+    // xAI：只有 grok-4.3（含退役后重定向到它的 fast 系列）收 "none"。
+    // grok-4.5/4.6/4.7 传 none 直接 400，且无法禁用推理。初代 grok-4、
+    // grok-3-mini 与生图/语音模型不在此列：它们要么不支持该参数，要么
+    // 档位表里本来就没有关闭项。
+    if grok_cannot_disable(&m) {
+        return true;
+    }
     // 混元 hy4 系列：支持 high / no_think，**能**关闭，不在此列。
     false
+}
+
+/// grok-4.5 / 4.6 / 4.7（及更新的 4.x，4.20 除外）：推理无法关闭。
+///
+/// 【原厂参数 · docs.x.ai/developers/model-capabilities/text/reasoning】
+/// 「Only grok-4.3 accepts "none"…On the other models reasoning cannot be
+/// disabled, and a request with "none" returns a 400 error.」
+fn grok_cannot_disable(model: &str) -> bool {
+    // 4.20-multi-agent 的 effort 是智能体数量，词表里同样没有 none：
+    // 漏掉它，用户选「关思考」就会发出一个 400。
+    matches!(
+        grok_family(model),
+        GrokFamily::Reasoning { minor } if minor >= 5 && minor != 20
+    ) || matches!(grok_family(model), GrokFamily::MultiAgent)
+}
+
+/// Grok 模型在思考控制上的家族。
+///
+/// 必须按家族而不是按「id 里有没有 grok-4」判断：`grok-4-fast-reasoning`、
+/// `grok-4-1-fast-reasoning` 的 id 也含 `grok-4`，但它们是独立型号，退役后
+/// 由官方重定向到 grok-4.3，词表与初代 `grok-4` / `grok-4-0709` 完全不同。
+/// 用子串兜底会把这两边同时判错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrokFamily {
+    /// grok-4.3 / 4.5 / 4.6 / 4.7 及以后的点分版本（4.20 除外）。
+    Reasoning { minor: u32 },
+    /// `grok-4.20-multi-agent`：effort 的语义是智能体数量，不是推理深度。
+    MultiAgent,
+    /// `grok-4.20-0309-reasoning` / `-non-reasoning`：官方词表里没有 effort。
+    Fixed420,
+    /// 2026-05-15 退役并重定向到 grok-4.3 的 fast 系列，词表与 4.3 相同。
+    Redirected43,
+    /// `grok-3-mini`：仅 low/high。`grok-3` 本体不支持该参数，不在此列。
+    Mini3,
+    /// 初代 grok-4、生图/语音/代码模型，以及任何官方没有给出词表的 id：
+    /// 一个档都不给，三个协议都不发 reasoning_effort。
+    Unsupported,
+}
+
+/// 从模型 id 识别 Grok 家族。
+///
+/// 点分版本（`grok-4.7`、`xai/grok-4.5-latest`）走 [`GrokFamily::Reasoning`]。
+/// 没有次版本的 `grok-4` / `grok-4-0709` 是初代，返回
+/// [`GrokFamily::Unsupported`]——它们不支持 reasoning_effort。
+fn grok_family(model: &str) -> GrokFamily {
+    let m = model.to_ascii_lowercase();
+    if m.contains("imagine") || m.contains("grok-voice") || m.contains("grok-code") {
+        return GrokFamily::Unsupported;
+    }
+    if m.contains("grok-4.20") || m.contains("grok-4-20") {
+        return if m.contains("multi-agent") || m.contains("multiagent") {
+            GrokFamily::MultiAgent
+        } else {
+            GrokFamily::Fixed420
+        };
+    }
+    // 退役清单（docs.x.ai migration/may-15-retirement）：这些 slug 继续可解析，
+    // 但服务端把推理版重定向到 grok-4.3/low、非推理版重定向到 grok-4.3/none。
+    // 词表因此就是 4.3 的 none/low/medium，而不是「一个档都不给」。
+    // `grok-4-1-fast` 必须先于 `grok-4-fast`：后者是前者的子串。
+    if m.contains("grok-4-1-fast") || m.contains("grok-4-fast") {
+        return GrokFamily::Redirected43;
+    }
+    if m.contains("grok-3-mini") {
+        return GrokFamily::Mini3;
+    }
+    let Some(rest) = m.split("grok-").nth(1) else {
+        return GrokFamily::Unsupported;
+    };
+    let ver = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .filter(|s| !s.is_empty());
+    let Some(ver) = ver else {
+        return GrokFamily::Unsupported;
+    };
+    let mut nums = ver.split('.');
+    let Ok(major) = nums.next().unwrap_or("").parse::<u32>() else {
+        return GrokFamily::Unsupported;
+    };
+    match nums.next() {
+        Some(s) if !s.is_empty() => match s.parse::<u32>() {
+            Ok(minor) if major == 4 => GrokFamily::Reasoning { minor },
+            _ => GrokFamily::Unsupported,
+        },
+        // 没有次版本：初代 grok-4 / grok-4-0709，不支持该参数。
+        _ => GrokFamily::Unsupported,
+    }
 }
 
 /// 国内厂商的档位表。
@@ -406,25 +501,47 @@ fn domestic_ladder(model: &str) -> Option<Vec<&'static str>> {
 
         // ── xAI Grok ────────────────────────────────────────────────
         // 【原厂参数 · docs.x.ai/developers/model-capabilities/text/reasoning】
-        // grok-4.5：low/medium/high（默认 high），**无法禁用推理**。
-        // grok-4.20-multi-agent：low/medium/high/xhigh（语义是智能体数量）。
-        // grok-3-mini：仅 low/high。grok-4 **不支持** reasoning_effort（传了报错）。
-        Vendor::Grok => {
-            if m.contains("grok-4.20") || m.contains("grok-4-20") {
-                return Some(vec!["low", "medium", "high", "xhigh"]);
-            }
-            if m.contains("grok-4.5") || m.contains("grok-4-5") {
-                return Some(vec!["low", "medium", "high"]);
-            }
-            if m.contains("grok-4") && !m.contains("mini") {
-                // grok-4 不支持 reasoning_effort：传了会报错，一个档都不给。
-                return None;
-            }
-            // grok-3-mini 系列
-            Some(vec!["low", "high"])
-        }
+        // grok-4.7 / 4.6：low/medium/high（默认）/xhigh，无法禁用。
+        // grok-4.5：low/medium/high（默认），xhigh 会被当成 high。
+        // grok-4.3：none（默认之外唯一能关推理的）/low（默认）/medium。
+        // grok-4.20-multi-agent：low/medium/high/xhigh（语义是智能体数量，
+        // 仅该变体；同系列的 reasoning / non-reasoning 变体没有这个参数）。
+        // grok-3-mini：仅 low/high。
+        // grok-4 初代、grok-3、生图/语音模型**不支持** reasoning_effort（传了报错）。
+        //
+        // 两头都曾被子串兜底误伤：`contains("grok-4")` 先把 grok-4.6/4.7 判成
+        // 「一个档都不给」；改成按版本解析后，兜底又把 grok-3 / 生图模型当成
+        // grok-3-mini。两边都只能按家族白名单给档。
+        Vendor::Grok => grok_ladder(&m),
 
         _ => None,
+    }
+}
+
+/// xAI 的档位表。抽出函数是因为 `chat_wire` 必须按同一张表折叠，两处各写
+/// 一份就会再次出现「下拉里能选、发出去是另一个字面量」。
+///
+/// `None` = 这个型号确认不支持该参数。调用方据此隐藏整个选择器，而不是
+/// 给一排发出去就是 400 的档位。
+fn grok_ladder(model: &str) -> Option<Vec<&'static str>> {
+    match grok_family(model) {
+        // 4.6 起才有 xhigh；4.5 收到 xhigh 会被静默当成 high，不给这一档。
+        GrokFamily::Reasoning { minor } if minor >= 6 && minor != 20 => {
+            Some(vec!["low", "medium", "high", "xhigh"])
+        }
+        GrokFamily::Reasoning { minor: 5 } => Some(vec!["low", "medium", "high"]),
+        // 唯一能关推理的型号，默认是 low 而不是 high。退役后重定向到
+        // grok-4.3 的 fast 系列共用这张表。
+        GrokFamily::Reasoning { minor: 3 } | GrokFamily::Redirected43 => {
+            Some(vec!["none", "low", "medium"])
+        }
+        // 多智能体变体：effort 控制的是智能体数量（4 或 16），不是推理深度。
+        GrokFamily::MultiAgent => Some(vec!["low", "medium", "high", "xhigh"]),
+        // grok-3-mini：官方只收 low/high。
+        GrokFamily::Mini3 => Some(vec!["low", "high"]),
+        // 4.4 / 4.2 这类官方词表里没有的点分版本、4.20 的非多智能体变体、
+        // 初代 grok-4、grok-3、生图/语音模型：不给档。
+        GrokFamily::Reasoning { .. } | GrokFamily::Fixed420 | GrokFamily::Unsupported => None,
     }
 }
 
@@ -761,7 +878,63 @@ pub fn chat_wire(model: &str, level: &str) -> Option<VendorWire> {
             })
         }
 
+        // 【原厂参数 · docs.x.ai/developers/model-capabilities/text/reasoning】
+        // grok-4.7/4.6：low/medium/high/xhigh；grok-4.5：low/medium/high
+        // （xhigh 被当成 high）；grok-4.3：none/low/medium；grok-4.20：
+        // low/medium/high/xhigh。初代 grok-4 不支持该参数，什么都不发。
+        // 4.5 及以上传 none 是 400，所以关思考的请求在这些型号上被丢弃。
+        Vendor::Grok => Some(match grok_effort(&m, &lv) {
+            Some(e) => VendorWire::effort(e),
+            None => VendorWire::default(),
+        }),
+
         _ => None,
+    }
+}
+
+/// 把一个档位折成 Grok 该型号真正接受的 `reasoning_effort` 字面量。
+///
+/// `None` = 这个型号不该发该字段（词表里没有它，或不支持的关闭请求）。
+/// 必须与 [`grok_ladder`] 用同一个家族判定，否则又会出现「下拉里能选、
+/// 发出去是另一个字面量」或「下拉里没有、报文却发出去」。
+fn grok_effort(model: &str, level: &str) -> Option<&'static str> {
+    match grok_family(model) {
+        GrokFamily::MultiAgent => match level {
+            "minimal" | "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "max" => Some("xhigh"),
+            _ => None,
+        },
+        GrokFamily::Reasoning { minor } if minor >= 6 && minor != 20 => match level {
+            "minimal" | "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "max" => Some("xhigh"),
+            // none：这类模型无法关闭推理，发了就是 400。
+            _ => None,
+        },
+        GrokFamily::Reasoning { minor: 5 } => match level {
+            "minimal" | "low" => Some("low"),
+            "medium" => Some("medium"),
+            // 官方：4.5 收到 xhigh 会被当成 high，这里直接发 high。
+            "high" | "xhigh" | "max" => Some("high"),
+            _ => None,
+        },
+        GrokFamily::Reasoning { minor: 3 } | GrokFamily::Redirected43 => match level {
+            "none" => Some("none"),
+            "minimal" | "low" => Some("low"),
+            "medium" | "high" | "xhigh" | "max" => Some("medium"),
+            _ => None,
+        },
+        // grok-3-mini：只有 low/high。
+        GrokFamily::Mini3 => match level {
+            "minimal" | "low" => Some("low"),
+            "medium" | "high" | "xhigh" | "max" => Some("high"),
+            _ => None,
+        },
+        // 没有官方词表的型号：什么都不发。发了在 xAI 上就是 400。
+        GrokFamily::Reasoning { .. } | GrokFamily::Fixed420 | GrokFamily::Unsupported => None,
     }
 }
 /// Responses 协议上该模型该档位的 `reasoning.effort`。
@@ -774,12 +947,18 @@ pub fn responses_effort(model: &str, level: &str) -> Option<&'static str> {
     // Qwen 的 Responses 与 chat 共用同一套档位映射（官方：建议改用 reasoning.effort）。
     let w = chat_wire(&m, &lv)?;
     if is_off(&lv) {
-        // 仅思考模型不能关：省略而不是发 none（GLM-5.3/5.4 会报错）。
-        return if always_thinks(&m) {
-            None
-        } else {
-            Some("none")
-        };
+        // 仅思考模型不能关：省略而不是发 none（GLM-5.3/5.4、grok-4.7 会报错）。
+        if always_thinks(&m) {
+            return None;
+        }
+        // chat 报文没有任何关闭字段，说明这个型号根本不收思考控制
+        // （初代 grok-4、grok-3、生图模型、老混元平台）。这里不能再发明一个
+        // `none`：Responses 上那就是一次 400。
+        let can_off = w.enable_thinking == Some(false)
+            || w.thinking_type == Some("disabled")
+            || w.effort == Some("none")
+            || w.effort == Some("no_think");
+        return can_off.then_some("none");
     }
     if is_on_only(&lv) {
         // 只有开关的模型在 Responses 上没有 effort 可发。
@@ -795,8 +974,9 @@ pub fn responses_effort(model: &str, level: &str) -> Option<&'static str> {
 
 /// Anthropic 兼容接口上该模型该档位要发的字段。
 ///
-/// `None` = 该厂商的 Anthropic 兼容端点没有公开的思考字段（文心、Grok），调用方
+/// `None` = 该厂商的 Anthropic 兼容端点没有公开的思考字段（文心），调用方
 /// 什么都不能发——凭空发 `budget_tokens` 正是 MiniMax 那起报障的形态。
+/// Grok 的 Messages 端点收 `output_config.effort`，由下面的分支决定发不发。
 pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
     let m = model.to_ascii_lowercase();
     let lv = level.to_ascii_lowercase();
@@ -916,6 +1096,18 @@ pub fn anthropic_wire(model: &str, level: &str) -> Option<VendorWire> {
         // 【原厂参数 · platform.stepfun.com/docs/zh/api-reference/chat/messages-create】
         // Messages API 用 output_config.effort。
         Vendor::StepFun => {
+            let w = chat_wire(&m, &lv)?;
+            Some(VendorWire {
+                enable_thinking: None,
+                thinking_type: None,
+                effort: w.effort,
+            })
+        }
+
+        // 【原厂参数 · docs.x.ai/developers/model-capabilities/text/reasoning】
+        // Messages 端点用 output_config.effort，词表与 chat 的 reasoning_effort
+        // 相同。初代 grok-4 与「无法关闭却收到 none」都落到空 wire。
+        Vendor::Grok => {
             let w = chat_wire(&m, &lv)?;
             Some(VendorWire {
                 enable_thinking: None,
@@ -1614,12 +1806,160 @@ mod tests {
             selectable_codes("openai", "step-3.5-flash"),
             codes(&["low", "high"])
         );
-        // grok-4.5 三档且不可禁用；grok-4 不支持 reasoning_effort（传了报错）。
+        // grok-4.7/4.6 四档且不可禁用；4.5 三档；4.3 可关；初代 grok-4
+        // 不支持 reasoning_effort（传了报错）。
+        assert_eq!(
+            selectable_codes("openai", "grok-4.7"),
+            codes(&["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(
+            selectable_codes("openai", "grok-4.6"),
+            codes(&["low", "medium", "high", "xhigh"])
+        );
         assert_eq!(
             selectable_codes("openai", "grok-4.5"),
             codes(&["low", "medium", "high"])
         );
+        assert_eq!(
+            selectable_codes("openai", "grok-4.3"),
+            codes(&["none", "low", "medium"])
+        );
         assert!(selectable_codes("openai", "grok-4").is_empty());
+        assert!(selectable_codes("openai", "grok-4-0709").is_empty());
+        // grok-3-mini 只有 low/high；grok-3 本体与生图模型不支持该参数。
+        assert_eq!(
+            selectable_codes("openai", "grok-3-mini"),
+            codes(&["low", "high"])
+        );
+        assert!(selectable_codes("openai", "grok-3").is_empty());
+        assert!(selectable_codes("openai", "grok-imagine-image").is_empty());
+    }
+
+    /// grok-4.7 曾被 `contains("grok-4")` 兜底误判成「不支持思考档」，
+    /// 选择器拿到空列表，前端只剩「默认」。
+    #[test]
+    fn grok_4_7_offers_four_levels_and_wires_them() {
+        assert!(always_thinks("grok-4.7"));
+        let lv = selectable_codes("openai", "grok-4.7");
+        assert!(
+            !lv.iter().any(|l| l == "none" || l == "on"),
+            "无法关闭的型号不能出现关闭档: {lv:?}"
+        );
+        for (level, want) in [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+        ] {
+            let w = chat_wire("grok-4.7", level).unwrap();
+            assert_eq!(w.effort, Some(want), "{level}");
+        }
+        // none 在 4.7 上是 400，必须丢掉而不是发出去。
+        let off = chat_wire("grok-4.7", "none").unwrap();
+        assert!(off.effort.is_none(), "{off:?}");
+        // 初代 grok-4 任何档位都不能发 reasoning_effort。
+        for level in ["low", "high", "xhigh"] {
+            let w = chat_wire("grok-4", level).unwrap();
+            assert!(w.effort.is_none(), "{level}: {w:?}");
+        }
+        // 4.5 收到 xhigh 会被当成 high，直接发 high。
+        assert_eq!(
+            chat_wire("grok-4.5", "xhigh").unwrap().effort,
+            Some("high")
+        );
+        // 4.3 是唯一能关推理的型号，且没有 high。
+        assert!(!always_thinks("grok-4.3"));
+        assert_eq!(chat_wire("grok-4.3", "none").unwrap().effort, Some("none"));
+        assert_eq!(chat_wire("grok-4.3", "high").unwrap().effort, Some("medium"));
+    }
+
+    /// 兜底分支曾把「凡是 grok 且不是 grok-4」一律当成 grok-3-mini：grok-3、
+    /// 生图模型选了档就会发出一个 xAI 不认的 reasoning_effort。反过来，
+    /// `contains("grok-4")` 又把退役后重定向到 grok-4.3 的 fast 系列判成
+    /// 「一个档都不给」。两边都只能按官方家族白名单判定。
+    #[test]
+    fn grok_family_is_a_whitelist_not_a_substring_fallback() {
+        // 带前缀的网关 id 与带日期后缀的发行版都要认得出。
+        assert_eq!(
+            selectable_codes("openai", "xai/grok-4.7-latest"),
+            codes(&["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(
+            chat_wire("xai/grok-4.7-20261201", "xhigh").unwrap().effort,
+            Some("xhigh")
+        );
+        // 4.20 只有 multi-agent 变体有 effort，且语义是智能体数量。
+        assert_eq!(
+            selectable_codes("openai", "grok-4.20-multi-agent"),
+            codes(&["low", "medium", "high", "xhigh"])
+        );
+        assert!(always_thinks("grok-4.20-multi-agent"));
+        assert_eq!(
+            chat_wire("grok-4.20-multi-agent", "max").unwrap().effort,
+            Some("xhigh")
+        );
+        assert!(selectable_codes("openai", "grok-4.20-0309-reasoning").is_empty());
+        assert!(selectable_codes("openai", "grok-4.20-0309-non-reasoning").is_empty());
+        for level in ["low", "high", "none"] {
+            assert!(
+                chat_wire("grok-4.20-0309-reasoning", level)
+                    .unwrap()
+                    .effort
+                    .is_none(),
+                "{level}"
+            );
+        }
+        // 退役清单：服务端重定向到 grok-4.3，词表就是 none/low/medium。
+        for model in [
+            "grok-4-fast-reasoning",
+            "grok-4-fast-non-reasoning",
+            "grok-4-1-fast-reasoning",
+            "grok-4-1-fast-non-reasoning",
+        ] {
+            assert_eq!(
+                selectable_codes("openai", model),
+                codes(&["none", "low", "medium"]),
+                "{model}"
+            );
+            assert!(!always_thinks(model), "{model}");
+            assert_eq!(chat_wire(model, "none").unwrap().effort, Some("none"));
+            assert_eq!(chat_wire(model, "high").unwrap().effort, Some("medium"));
+        }
+        // 没有官方词表的型号：选择器隐藏，三个协议都不能发出 effort。
+        for model in [
+            "grok-3",
+            "grok-3-latest",
+            "grok-2",
+            "grok-imagine-image",
+            "grok-imagine-video",
+            "grok-imagine-image-quality",
+            "grok-voice-2.0",
+            "grok-code-fast-1",
+            "grok-4.4",
+        ] {
+            assert!(
+                selectable_codes("openai", model).is_empty(),
+                "{model} 不该有档位"
+            );
+            for level in ["none", "low", "high", "xhigh", "max"] {
+                let w = chat_wire(model, level).unwrap();
+                assert!(w.effort.is_none(), "{model}/{level}: {w:?}");
+                assert!(
+                    responses_effort(model, level).is_none(),
+                    "{model}/{level} responses"
+                );
+                let a = anthropic_wire(model, level).unwrap();
+                assert!(a.effort.is_none(), "{model}/{level} messages: {a:?}");
+            }
+        }
+        // grok-3-mini 保持官方的两档，且 high 以上折叠成 high。
+        assert_eq!(
+            selectable_codes("openai", "grok-3-mini-fast"),
+            codes(&["low", "high"])
+        );
+        assert_eq!(chat_wire("grok-3-mini", "xhigh").unwrap().effort, Some("high"));
+        assert!(chat_wire("grok-3-mini", "none").unwrap().effort.is_none());
     }
 
     #[test]

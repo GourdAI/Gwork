@@ -88,6 +88,12 @@ const COMMANDS: &[&str] = &[
     "auth_logout",
     "auth_refresh",
     "auth_self",
+    "auth_subscription_plans",
+    "auth_subscription_self",
+    "auth_topup_info",
+    "auth_site_status",
+    "auth_subscription_balance_pay",
+    "auth_subscription_checkout",
     "auth_official_refresh",
     // ─── 设备中转（device_link.rs）──────────────────────────────────
     // 移动端串联的状态查询命令；start/stop 由 auth 生命周期内部驱动。

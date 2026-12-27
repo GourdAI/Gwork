@@ -29,7 +29,7 @@
 			</view>
 		</view>
 
-		<!-- 执行频率 -->
+		<!-- 执行时间：与桌面端同一套三档（每天 / 按间隔 / Cron 表达式） -->
 		<text class="scheduled-sheet__label">{{ t('scheduled.frequency') }}</text>
 		<view class="scheduled-sheet__seg">
 			<view v-for="m in MODES" :key="m.value" class="scheduled-sheet__seg-item"
@@ -39,43 +39,43 @@
 		</view>
 
 		<view class="scheduled-sheet__group">
-			<!-- 单次：先选日期 -->
-			<view v-if="mode == 'once'" class="scheduled-sheet__row" @click="openPicker('date')">
-				<text class="scheduled-sheet__row-text" :class="onceDate.length > 0 ? '' : 'scheduled-sheet__row-text--ph'">{{ onceDate.length > 0 ? onceDate : t('scheduled.dateLabel') }}</text>
-				<rice-icon name="calendar" size="16px" color="var(--color-text-tertiary)"></rice-icon>
-			</view>
-			<!-- 周期 / 单次：选时刻 -->
-			<view v-if="mode != 'interval'" class="scheduled-sheet__row" @click="openPicker('time')">
-				<text class="scheduled-sheet__row-text" :class="time.length > 0 ? '' : 'scheduled-sheet__row-text--ph'">{{ time.length > 0 ? time : t('scheduled.timeLabel') }}</text>
+			<!-- 每天：时刻。自绘滚轮，不用 rice-datetime-picker（暗色下它的选中条贴在自带底色上，几乎看不清） -->
+			<view v-if="mode == 'daily'" class="scheduled-sheet__row" @click="openTimePicker">
+				<text class="scheduled-sheet__row-text">{{ time }}</text>
 				<rice-icon name="remind" size="16px" color="var(--color-text-tertiary)"></rice-icon>
 			</view>
-			<!-- 间隔：分钟数 -->
+			<!-- 间隔：数字 + 分钟/小时。桌面端是自由输入，但只有 19 个值能被 cron 精确表达，
+			     移动端改成点选，避免填完 7 / 45 分钟到提交时才报错。 -->
 			<view v-if="mode == 'interval'" class="scheduled-sheet__row">
-				<input class="scheduled-sheet__row-input" v-model="intervalText" type="number" inputmode="numeric"
-					:placeholder="t('scheduled.intervalLabel')" :placeholder-style="placeholderStyle"
+				<text class="scheduled-sheet__every">{{ t('scheduled.every') }}</text>
+				<text class="scheduled-sheet__row-text">{{ intervalText }}</text>
+				<view class="scheduled-sheet__unit" @click="toggleUnit">
+					<text class="scheduled-sheet__unit-text">{{ t(intervalUnit == 'h' ? 'scheduled.unitHour' : 'scheduled.unitMinute') }}</text>
+					<rice-icon name="down" size="12px" color="var(--color-text-tertiary)"></rice-icon>
+				</view>
+			</view>
+			<!-- Cron：原样输入。内核按 UTC 解释，提示写在输入框下面 -->
+			<view v-if="mode == 'cron'" class="scheduled-sheet__cron">
+				<input class="scheduled-sheet__row-input" v-model="cronText" type="text"
+					placeholder="0 */5 * * * ?" :placeholder-style="placeholderStyle"
 					:adjust-position="false" @focus="onFocus" @blur="onBlur" @keyboardheightchange="onKeyboard" />
 			</view>
-			<!-- 周期 / 间隔：星期范围 -->
-			<view v-if="mode != 'once'" class="scheduled-sheet__row" @click="cycleSheetVisible = true">
-				<text class="scheduled-sheet__row-text">{{ t(cycleLabelKey) }}</text>
-				<rice-icon name="down" size="14px" color="var(--color-text-tertiary)"></rice-icon>
+		</view>
+		<text v-if="mode == 'cron'" class="scheduled-sheet__hint">{{ t('scheduled.cronHint') }}</text>
+		<!-- 合法间隔：与桌面端 intervalIsExact 同一清单，点一下即选中 -->
+		<view v-if="mode == 'interval'" class="scheduled-sheet__days">
+			<view v-for="n in intervalChoices" :key="'iv' + n" class="scheduled-sheet__day"
+				:class="isIntervalOn(n) ? 'scheduled-sheet__day--on' : ''" @click="pickInterval(n)">
+				<text class="scheduled-sheet__day-text" :class="isIntervalOn(n) ? 'scheduled-sheet__day-text--on' : ''">{{ n.toString() }}</text>
 			</view>
 		</view>
 
-		<!-- 有效期 -->
-		<view class="scheduled-sheet__label-row">
-			<text class="scheduled-sheet__label">{{ t('scheduled.validity') }}</text>
-			<text class="scheduled-sheet__label-hint">{{ t('scheduled.validityHint') }}</text>
-		</view>
-		<view class="scheduled-sheet__range">
-			<view class="scheduled-sheet__date" @click="openPicker('start')">
-				<text class="scheduled-sheet__date-text" :class="startDate.length > 0 ? '' : 'scheduled-sheet__date-text--ph'">{{ startDate.length > 0 ? startDate : t('scheduled.startDate') }}</text>
-				<rice-icon name="calendar" size="15px" color="var(--color-text-tertiary)"></rice-icon>
-			</view>
-			<text class="scheduled-sheet__range-sep">-</text>
-			<view class="scheduled-sheet__date" @click="openPicker('end')">
-				<text class="scheduled-sheet__date-text" :class="endDate.length > 0 ? '' : 'scheduled-sheet__date-text--ph'">{{ endDate.length > 0 ? endDate : t('scheduled.endDate') }}</text>
-				<rice-icon name="calendar" size="15px" color="var(--color-text-tertiary)"></rice-icon>
+		<!-- 星期多选：每天 / 间隔各一套，与桌面端 #autoWeekdays / #autoIntervalWeekdays 同口径。
+		     空选 = 每天（提交时写成 *）。两套不能共用，否则切页签会把另一套选过的星期覆盖掉。 -->
+		<view v-if="mode != 'cron'" class="scheduled-sheet__days">
+			<view v-for="d in WEEKDAYS" :key="d.day" class="scheduled-sheet__day"
+				:class="isDayOn(d.day) ? 'scheduled-sheet__day--on' : ''" @click="toggleDay(d.day)">
+				<text class="scheduled-sheet__day-text" :class="isDayOn(d.day) ? 'scheduled-sheet__day-text--on' : ''">{{ t(d.label) }}</text>
 			</view>
 		</view>
 
@@ -95,15 +95,33 @@
 		</template>
 	</app-sheet>
 
-	<!-- 日期 / 时刻选择器：z-index 高于弹层本体（app-sheet 用 rice-popup 默认 999） -->
-	<rice-datetime-picker v-model="pickerValue" v-model:show="pickerVisible" :type="pickerType" :z-index="1200"
-		:title="pickerTitle" :confirm-button-text="t('common.done')" :cancel-button-text="t('conv.cancel')"
-		@confirm="onPickerConfirm"></rice-datetime-picker>
-
-	<!-- 周期种类：z-index 必须高于弹层本体（app-sheet → rice-popup 默认 999），
-	     否则二级选择器会被新建弹层的遮罩压在下面，点不到 -->
-	<rice-action-sheet v-model:show="cycleSheetVisible" :actions="cycleActions" :use-dialog-page="false"
-		:z-index="1200" :cancel-text="t('conv.cancel')" @select="onCycleSelect"></rice-action-sheet>
+	<!-- 时刻滚轮：自绘，颜色走自有主题变量。z-index 高于弹层本体（app-sheet 用 rice-popup 默认 999） -->
+	<view v-if="timePickerVisible" class="sched-time">
+		<view class="sched-time__mask" @click="closeTimePicker"></view>
+		<view class="sched-time__panel">
+			<view class="sched-time__bar">
+				<text class="sched-time__cancel" @click="closeTimePicker">{{ t('conv.cancel') }}</text>
+				<text class="sched-time__title">{{ t('scheduled.timeLabel') }}</text>
+				<text class="sched-time__ok" @click="confirmTime">{{ t('common.done') }}</text>
+			</view>
+			<view class="sched-time__wheels">
+				<view class="sched-time__band"></view>
+				<picker-view class="sched-time__view" :value="timeIndexes" :indicator-style="indicatorStyle"
+					@change="onTimeChange">
+					<picker-view-column>
+						<view v-for="h in HOURS" :key="'h' + h" class="sched-time__opt">
+							<text class="sched-time__opt-text">{{ h }}</text>
+						</view>
+					</picker-view-column>
+					<picker-view-column>
+						<view v-for="m in MINUTES" :key="'m' + m" class="sched-time__opt">
+							<text class="sched-time__opt-text">{{ m }}</text>
+						</view>
+					</picker-view-column>
+				</picker-view>
+			</view>
+		</view>
+	</view>
 
 </template>
 
@@ -114,13 +132,10 @@
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
 	import { useRunEnv } from '@/hooks/useRunEnv.ts'
 	import type { ModelOption } from '@/data/app-data.ts'
-	import type { ActionSheetAction } from '@/uni_modules/rice-ui/components/rice-action-sheet/type.uts'
-	import type { DateTimePickerType } from '@/uni_modules/rice-ui/components/rice-datetime-picker/type.uts'
 	import {
-		buildCycleCron, buildIntervalCron, buildOnceCron, localDateTimeToRfc3339,
-		todayLocal, nowLocalHm, parseCron
+		buildDailyCron, buildIntervalCron, nowLocalHm, parseCron, parseHm
 	} from '@/utils/scheduled-schedule.ts'
-	import type { CycleKind, ScheduledMode, CronShape } from '@/utils/scheduled-schedule.ts'
+	import type { CronShape, ScheduledMode } from '@/utils/scheduled-schedule.ts'
 	import type { NewScheduledTask } from '@/utils/gwork-discover.ts'
 
 	defineOptions({
@@ -153,12 +168,8 @@
 		initialPrompt: string
 		/** 编辑回填：原 cron 表达式（反解析回频率控件） */
 		initialCron: string
-		/** 编辑回填：原间隔分钟（cron 反解析不出时兜底） */
+		/** 编辑回填：原间隔分钟（cron 为空的纯间隔任务用它回填） */
 		initialIntervalMinutes: number
-		/** 编辑回填：开始日期（本地 YYYY-MM-DD）；空串 = 无起点（立即生效） */
-		initialStartDate: string
-		/** 编辑回填：结束日期（本地 YYYY-MM-DD）；空串 = 内核默认有效期 */
-		initialEndDate: string
 	}>()
 
 	const emit = defineEmits<{
@@ -170,40 +181,56 @@
 
 	type ModeItem = { value: ScheduledMode; label: string }
 	const MODES: ModeItem[] = [
-		{ value: 'cycle', label: 'scheduled.modeCycle' },
+		{ value: 'daily', label: 'scheduled.modeDaily' },
 		{ value: 'interval', label: 'scheduled.modeInterval' },
-		{ value: 'once', label: 'scheduled.modeOnce' }
+		{ value: 'cron', label: 'scheduled.modeCron' }
 	]
 
-	type CycleItem = { value: CycleKind; label: string }
-	const CYCLES: CycleItem[] = [
-		{ value: 'daily', label: 'scheduled.cycleDaily' },
-		{ value: 'workday', label: 'scheduled.cycleWorkday' },
-		{ value: 'weekend', label: 'scheduled.cycleWeekend' },
-		{ value: 'mon', label: 'scheduled.cycleMon' },
-		{ value: 'tue', label: 'scheduled.cycleTue' },
-		{ value: 'wed', label: 'scheduled.cycleWed' },
-		{ value: 'thu', label: 'scheduled.cycleThu' },
-		{ value: 'fri', label: 'scheduled.cycleFri' },
-		{ value: 'sat', label: 'scheduled.cycleSat' },
-		{ value: 'sun', label: 'scheduled.cycleSun' }
+	type WeekdayItem = { day: number; label: string }
+	/** 界面星期号 1=周一 … 7=周日，与桌面端 data-day 同口径 */
+	const WEEKDAYS: WeekdayItem[] = [
+		{ day: 1, label: 'scheduled.weekday1' },
+		{ day: 2, label: 'scheduled.weekday2' },
+		{ day: 3, label: 'scheduled.weekday3' },
+		{ day: 4, label: 'scheduled.weekday4' },
+		{ day: 5, label: 'scheduled.weekday5' },
+		{ day: 6, label: 'scheduled.weekday6' },
+		{ day: 7, label: 'scheduled.weekday7' }
 	]
+
+	const HOURS: string[] = buildDigits(24)
+	const MINUTES: string[] = buildDigits(60)
+
+	function buildDigits(count: number): string[] {
+		const out: string[] = []
+		for (let i = 0; i < count; i++) out.push(i < 10 ? '0' + i.toString() : i.toString())
+		return out
+	}
 
 	function t(key: string): string {
 		return i18n.global.t(key)
 	}
 
 	const placeholderStyle: ComputedRef<string> = computed<string>((): string => 'color:var(--color-text-tertiary);')
+	/** picker-view 的选中条只吃行内样式；颜色走自有主题，暗色下不再贴 rice-ui 的近黑细边 */
+	const indicatorStyle: string = 'height: 44px; background-color: var(--color-bg-hover);'
+
+	function allDays(): number[] {
+		return [1, 2, 3, 4, 5, 6, 7]
+	}
 
 	const name: Ref<string> = ref<string>('')
 	const prompt: Ref<string> = ref<string>('')
-	const mode: Ref<ScheduledMode> = ref<ScheduledMode>('cycle')
-	const cycle: Ref<CycleKind> = ref<CycleKind>('daily')
-	const time: Ref<string> = ref<string>('')
-	const onceDate: Ref<string> = ref<string>('')
-	const intervalText: Ref<string> = ref<string>('')
-	const startDate: Ref<string> = ref<string>('')
-	const endDate: Ref<string> = ref<string>('')
+	const mode: Ref<ScheduledMode> = ref<ScheduledMode>('daily')
+	/** 每天页签的星期（1=周一 … 7=周日）。新建默认全选 = 每天，与桌面端 #autoWeekdays 同口径 */
+	const dailyDays: Ref<number[]> = ref<number[]>(allDays())
+	/** 间隔页签的星期。必须与每天分开：桌面端是两套按钮，切页签不得互相覆盖 */
+	const intervalDays: Ref<number[]> = ref<number[]>(allDays())
+	const time: Ref<string> = ref<string>('09:00')
+	const intervalText: Ref<string> = ref<string>('5')
+	/** 间隔单位：m = 分钟，h = 小时。提交时统一换算成分钟 */
+	const intervalUnit: Ref<string> = ref<string>('m')
+	const cronText: Ref<string> = ref<string>('')
 	
 	/** 本地校验错误；与 props.error 分开，提交成功后由页面清 props.error */
 	const localError: Ref<string> = ref<string>('')
@@ -217,28 +244,33 @@
 		return t(props.editing ? 'scheduled.saveBtn' : 'scheduled.createBtn')
 	})
 
-	/** 编辑回填时频率控件的快照（mode|cycle|time|onceDate|intervalText）。
-	 *  提交时若与快照一致 = 用户没动过排期：对「表单控件表达不了」的原排期
-	 *  （桌面端自定义 cron / 非常规星期集合 / **没有 cron 的纯间隔任务**）必须原样回写，
-	 *  绝不能拿表单默认值（每天 09:00…）把用户的任务改掉。 */
+	/** 编辑回填时频率控件的快照。提交时若与快照一致 = 用户没动过排期：
+	 *  纯间隔任务（cron 为空，内核按 intervalMinutes 跑）必须原样回写空 cron，
+	 *  绝不能拿表单默认的「每天 09:00」把触发方式改掉。 */
 	const prefillSchedule: Ref<string> = ref<string>('')
-	/** 要原样回写的原 cron；只有 rawCronHeld = true 时才有意义（**可以是空串**：
-	 *  纯间隔任务内核里 `cron: None`，按 intervalMinutes 跑，回写的正是这个「空」）。 */
+	/** 要原样回写的原 cron；只有 rawCronHeld = true 时才有意义（可以是空串） */
 	const rawCron: Ref<string> = ref<string>('')
-	/** true = 原排期表单控件表达不了，用户没动排期时必须原样回写 rawCron（含空串） */
+	/** true = 原排期是「没有 cron 的纯间隔任务」，用户没动排期时必须原样回写空 cron */
 	const rawCronHeld: Ref<boolean> = ref<boolean>(false)
 
+	function daysKey(days: number[]): string {
+		const copy: number[] = days.slice()
+		copy.sort((a: number, b: number): number => a - b)
+		let text: string = ''
+		for (let i = 0; i < copy.length; i++) {
+			if (i > 0) text += ','
+			text += copy[i].toString()
+		}
+		return text
+	}
+
 	function scheduleSnapshot(): string {
-		return mode.value + '|' + cycle.value + '|' + time.value + '|' + onceDate.value + '|' + intervalText.value
+		return mode.value + '|' + time.value + '|' + intervalText.value + '|' + intervalUnit.value + '|' +
+			cronText.value + '|' + daysKey(dailyDays.value) + '|' + daysKey(intervalDays.value)
 	}
 
 	const errorText: ComputedRef<string> = computed<string>((): string => {
 		return props.error.length > 0 ? props.error : localError.value
-	})
-
-	const cycleLabelKey: ComputedRef<string> = computed<string>((): string => {
-		const found: CycleItem | undefined = CYCLES.find((item: CycleItem): boolean => item.value === cycle.value)
-		return found != null ? found.label : 'scheduled.cycleDaily'
 	})
 
 	/* ---------------- 模型 / 技能 / 连接器（选择器本体在页面：app-model-sheet / app-plus-sheet） ---------------- */
@@ -274,17 +306,34 @@
 		return connectors + ' ' + connCount.toString()
 	})
 
-	/* ---------------- 周期种类 ---------------- */
+	/* ---------------- 星期多选 ---------------- */
 
-	const cycleSheetVisible: Ref<boolean> = ref<boolean>(false)
-	const cycleActions: ComputedRef<ActionSheetAction[]> = computed<ActionSheetAction[]>((): ActionSheetAction[] => {
-		return CYCLES.map((item: CycleItem): ActionSheetAction => {
-			return { name: t(item.label), value: item.value }
-		})
-	})
+	/** 当前页签正在编辑的那一套星期。每天 / 间隔各写各的，不能共用一个数组 */
+	function activeDays(): number[] {
+		return mode.value == 'interval' ? intervalDays.value : dailyDays.value
+	}
 
-	function onCycleSelect(action: ActionSheetAction): void {
-		cycle.value = action.value as CycleKind
+	function setActiveDays(next: number[]): void {
+		if (mode.value == 'interval') intervalDays.value = next
+		else dailyDays.value = next
+	}
+
+	function isDayOn(day: number): boolean {
+		return activeDays().indexOf(day) >= 0
+	}
+
+	function toggleDay(day: number): void {
+		const current: number[] = activeDays()
+		const next: number[] = []
+		let removed: boolean = false
+		for (let i = 0; i < current.length; i++) {
+			if (current[i] == day) { removed = true; continue }
+			next.push(current[i])
+		}
+		if (!removed) next.push(day)
+		next.sort((a: number, b: number): number => a - b)
+		setActiveDays(next)
+		localError.value = ''
 	}
 
 	function onMode(next: ScheduledMode): void {
@@ -292,44 +341,76 @@
 		localError.value = ''
 	}
 
-	/* ---------------- 日期 / 时刻选择器 ---------------- */
+	/** cron 能精确表达的间隔。与桌面端 exactIntervalChoices 同一份清单 */
+	const MINUTE_CHOICES: number[] = [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30]
+	const HOUR_CHOICES: number[] = [1, 2, 3, 4, 6, 8, 12, 24]
 
-	type PickerKind = 'date' | 'time' | 'start' | 'end' | ''
-	const pickerKind: Ref<PickerKind> = ref<PickerKind>('')
-	const pickerVisible: Ref<boolean> = ref<boolean>(false)
-	const pickerValue: Ref<string> = ref<string>('')
-
-	const pickerType: ComputedRef<DateTimePickerType> = computed<DateTimePickerType>((): DateTimePickerType => {
-		return pickerKind.value === 'time' ? 'minute' : 'date'
-	})
-	const pickerTitle: ComputedRef<string> = computed<string>((): string => {
-		if (pickerKind.value === 'time') return t('scheduled.timeLabel')
-		if (pickerKind.value === 'start') return t('scheduled.startDate')
-		if (pickerKind.value === 'end') return t('scheduled.endDate')
-		return t('scheduled.dateLabel')
+	const intervalChoices: ComputedRef<number[]> = computed<number[]>((): number[] => {
+		return intervalUnit.value == 'h' ? HOUR_CHOICES : MINUTE_CHOICES
 	})
 
-	function openPicker(kind: PickerKind): void {
-		pickerKind.value = kind
-		if (kind === 'time') {
-			pickerValue.value = time.value.length > 0 ? time.value : nowLocalHm()
-		} else if (kind === 'date') {
-			pickerValue.value = onceDate.value.length > 0 ? onceDate.value : todayLocal()
-		} else if (kind === 'start') {
-			pickerValue.value = startDate.value.length > 0 ? startDate.value : todayLocal()
-		} else {
-			pickerValue.value = endDate.value.length > 0 ? endDate.value : todayLocal()
-		}
-		// 打开的必须是「换算后仍在合法区间内」的值：rice-datetime-picker 的 minDate/maxDate
-		// 默认是「今天 ±10 年」，把今天之前的时间塞进去会被夹到 minDate（校验静默失效）。
-		pickerVisible.value = true
+	function isIntervalOn(n: number): boolean {
+		const shown: number = parseInt(intervalText.value)
+		if (isNaN(shown) || shown <= 0) return false
+		// 小时页签上，60 分钟仍应点亮「1」，不能拿原始分钟数去对小时芯片
+		if (intervalUnit.value == 'h' && shown >= 60 && shown % 60 == 0) return shown / 60 == n
+		return shown == n
 	}
 
-	function onPickerConfirm(value: string): void {
-		if (pickerKind.value === 'time') time.value = value
-		else if (pickerKind.value === 'date') onceDate.value = value
-		else if (pickerKind.value === 'start') startDate.value = value
-		else if (pickerKind.value === 'end') endDate.value = value
+	function pickInterval(n: number): void {
+		intervalText.value = n.toString()
+		localError.value = ''
+	}
+
+	/** 切单位只换展示，不改「每 N 分钟」的实际值（与桌面端下拉切换同口径）。
+	 *  1 小时切到分钟就是 60，5 分钟切到小时仍是 5 分钟，只是单位文案变成小时。 */
+	function toggleUnit(): void {
+		const n: number = parseInt(intervalText.value)
+		if (isNaN(n) || n <= 0) {
+			intervalUnit.value = intervalUnit.value == 'h' ? 'm' : 'h'
+			intervalText.value = intervalUnit.value == 'h' ? '1' : '5'
+			localError.value = ''
+			return
+		}
+		if (intervalUnit.value == 'h') {
+			intervalText.value = (n * 60).toString()
+			intervalUnit.value = 'm'
+		} else if (n >= 60 && n % 60 == 0) {
+			intervalText.value = (n / 60).toString()
+			intervalUnit.value = 'h'
+		} else {
+			intervalUnit.value = 'h'
+		}
+		localError.value = ''
+	}
+
+	/* ---------------- 时刻滚轮 ---------------- */
+
+	const timePickerVisible: Ref<boolean> = ref<boolean>(false)
+	const timeIndexes: Ref<number[]> = ref<number[]>([9, 0])
+
+	function openTimePicker(): void {
+		const minutes: number = parseHm(time.value)
+		const total: number = minutes >= 0 ? minutes : 9 * 60
+		timeIndexes.value = [Math.floor(total / 60), total % 60]
+		timePickerVisible.value = true
+	}
+
+	function closeTimePicker(): void {
+		timePickerVisible.value = false
+	}
+
+	function onTimeChange(e: UniPickerViewChangeEvent): void {
+		const value: number[] = e.detail.value
+		if (value.length < 2) return
+		timeIndexes.value = [value[0], value[1]]
+	}
+
+	function confirmTime(): void {
+		const h: number = timeIndexes.value.length > 0 ? timeIndexes.value[0] : 9
+		const m: number = timeIndexes.value.length > 1 ? timeIndexes.value[1] : 0
+		time.value = HOURS[h] + ':' + MINUTES[m]
+		timePickerVisible.value = false
 		localError.value = ''
 	}
 
@@ -381,56 +462,42 @@
 		if (prompt.value.trim().length === 0) return fail(t('scheduled.promptRequired'))
 
 		let cron: string = ''
-		// 编辑态默认沿用原任务的间隔分钟：周期/单次模式下它不参与调度，但也不该被
-		// 表单的默认值 60 顺手改掉；间隔模式会在下面按用户输入覆盖。
-		let intervalMinutes: number = props.editing && props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes : 60
+		// 编辑态默认沿用原任务的间隔分钟：每天 / Cron 模式下它不参与调度，但也不该被
+		// 表单的默认值顺手改掉；间隔模式会在下面按用户输入覆盖。
+		let intervalMinutes: number = props.editing && props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes : 5
 		/** true = 本次提交的是「原样回写」的原排期（rawCron 可能是空串 = 纯间隔任务） */
 		let cronHeld: boolean = false
-		/** 轮次上限；0 = 不限。单次模式必须为 1（见 NewScheduledTask.maxIterations） */
-		let maxIterations: number = 0
-		// 编辑态且用户没动过排期控件：原排期表单控件表达不了（桌面端自定义 cron /
-		// 没有 cron 的纯间隔任务）时原样回写它自己的排期
+		// 编辑态且用户没动过排期控件：纯间隔任务（没有 cron）必须原样回写它自己的排期
 		const scheduleUntouched: boolean = prefillSchedule.value.length > 0 && prefillSchedule.value === scheduleSnapshot()
 		if (rawCronHeld.value && scheduleUntouched) {
 			cron = rawCron.value
 			cronHeld = true
-		} else if (mode.value === 'cycle') {
-			if (time.value.length === 0) return fail(t('scheduled.timeRequired'))
-			cron = buildCycleCron(cycle.value, time.value)
+		} else if (mode.value === 'daily') {
+			if (parseHm(time.value) < 0) return fail(t('scheduled.timeRequired'))
+			cron = buildDailyCron(time.value, dailyDays.value)
 		} else if (mode.value === 'interval') {
-			const n: number = parseInt(intervalText.value)
-			if (isNaN(n) || n <= 0) return fail(t('scheduled.intervalRequired'))
-			cron = buildIntervalCron(n, cycle.value)
-			// 【2026-12-23】cron 表达不了「滚动每 N 分钟」（45 / 90 / 7 分钟…）：
-			// 分钟位步进在这种值上会退化成「每小时」或 45/15 交替。这里必须给出可读报错 ——
-			// 既不能落到下面那句「请填写时间」误导用户，也绝不能退化成没 cron 的间隔任务悄悄建掉。
+			const n: number = currentIntervalMinutes()
+			if (n <= 0) return fail(t('scheduled.intervalRequired'))
+			cron = buildIntervalCron(n, intervalDays.value)
+			// cron 表达不了「滚动每 N 分钟」（45 / 90 / 7 分钟…）：必须给出可读报错，
+			// 绝不能退化成没 cron 的间隔任务悄悄建掉。
 			if (cron.length === 0) return fail(t('scheduled.intervalNotExact'))
 			intervalMinutes = n
 		} else {
-			if (onceDate.value.length === 0) return fail(t('scheduled.dateRequired'))
-			if (time.value.length === 0) return fail(t('scheduled.timeRequired'))
-			cron = buildOnceCron(onceDate.value, time.value)
-			// 单次 cron 没有年份字段：内核会把「今年已过」顺延到明年同一日。
-			// 不设上限的话这个「单次」任务会每年复跑；上限 1 让它跑完即被内核销毁。
-			maxIterations = 1
+			cron = cronText.value.trim()
+			// 编辑态把 Cron 清空 = 「不改这条表达式」，不是「改成纯间隔」。
+			// 内核 update 对空 cron 是清除（任务会改按 intervalMinutes 跑），桌面端同样拒绝空串。
+			if (cron.length === 0) {
+				if (props.editing && props.initialCron.trim().length > 0 && scheduleUntouched) {
+					cron = props.initialCron.trim()
+					cronHeld = true
+				} else {
+					return fail(t('scheduled.cronRequired'))
+				}
+			}
 		}
-		// cron 拼不出来说明日期/时刻非法，绝不能退化成「没 cron 的间隔任务」悄悄建掉。
-		// 例外：cronHeld 是**原样回写**（原任务本来就没有 cron = 内核按 intervalMinutes 跑），
-		// 这个空串是任务的合法原貌，不是用户没填时间。
-		if (cron.length === 0 && !cronHeld) {
-			return fail(mode.value === 'once' ? t('scheduled.dateRequired') : t('scheduled.timeRequired'))
-		}
-
-		let startAt: string = ''
-		let expireAt: string = ''
-		if (startDate.value.length > 0) startAt = localDateTimeToRfc3339(startDate.value, '00:00', 0)
-		if (endDate.value.length > 0) expireAt = localDateTimeToRfc3339(endDate.value, '23:59', 59)
-		if (startDate.value.length > 0 && endDate.value.length > 0 && endDate.value < startDate.value) {
-			return fail(t('scheduled.dateRangeInvalid'))
-		}
-		if ((startDate.value.length > 0 && startAt.length === 0) || (endDate.value.length > 0 && expireAt.length === 0)) {
-			return fail(t('scheduled.dateRangeInvalid'))
-		}
+		// cron 拼不出来说明时刻非法。例外：cronHeld 是原样回写（原任务本来就没有 cron）。
+		if (cron.length === 0 && !cronHeld) return fail(t('scheduled.timeRequired'))
 
 		// 技能与输入框同口径：内核按「/<skillId> 」前缀的 prompt 文本识别技能意图，
 		// 所以技能选集就是拼在正文前面（不多发明字段，两端行为完全一致）。
@@ -452,103 +519,112 @@
 			prompt: prefix + prompt.value.trim(),
 			cron: cron,
 			intervalMinutes: intervalMinutes,
-			startAt: startAt,
-			expireAt: expireAt,
+			// 有效期不再由移动端表单提交：与桌面端同口径，新建走内核默认（立即生效 / 7 天），
+			// 编辑不带这两个字段 = 内核 optional patch 不改既有窗口。
+			startAt: '',
+			expireAt: '',
 			modelName: props.model,
 			thinkingDepth: props.think,
 			contextLength: isNaN(ctx) ? 0 : ctx,
 			mcpServers: names,
-			maxIterations: maxIterations
+			// 不再有「单次」档，轮次上限一律不限。编辑态由 update 显式传 0 清掉旧的单次上限。
+			maxIterations: 0
 		})
 	}
 
-	/** 原排期表单控件表达不了时，把要「原样回写」的东西记下来（rawCron 可为空串） */
+	/** 原排期是「没有 cron 的纯间隔任务」时记下来：用户没动排期就原样回写空 cron */
 	function holdRawSchedule(cron: string): void {
 		rawCron.value = cron
 		rawCronHeld.value = true
 	}
 
+	/** 间隔页签当前值（分钟）。非法返回 0，调用方报错，不静默取默认 */
+	function currentIntervalMinutes(): number {
+		const n: number = parseInt(intervalText.value)
+		if (isNaN(n) || n <= 0) return 0
+		if (intervalUnit.value == 'h') return n * 60
+		return n
+	}
+
+	/** 间隔分钟 → 数字 + 单位。能整除 60 就显示成小时，与桌面端 applyIntervalMinutes 同口径 */
+	function applyIntervalMinutes(mins: number): void {
+		if (mins >= 60 && mins % 60 == 0) {
+			intervalText.value = (mins / 60).toString()
+			intervalUnit.value = 'h'
+			return
+		}
+		intervalText.value = mins > 0 ? mins.toString() : ''
+		intervalUnit.value = 'm'
+	}
+
 	/**
 	 * 把任务原 cron 反解析回频率控件（编辑态回填）。
-	 * 识别不出来时控件保持默认值，但原文要记进 rawCron/rawCronHeld —— 用户没动排期时
-	 * 提交会**原样回写**它，绝不拿表单默认值（「每天 现在时刻」）去覆盖用户原来的触发方式。
-	 *
-	 * 【codereview 2026-12-20】两种「识别不出来」都必须持有原排期，缺一不可：
-	 *   · cron 非空 = 桌面端自定义表达式 / 非常规星期集合；
-	 *   · cron 为空 = **纯间隔任务**（内核 `cron: None`，按 `intervalMinutes` 跑；桌面端
-	 *     老任务 / API 建的任务就是这一形态，`next_delay` 明确有该回落分支）。
-	 *     旧实现让它落到默认的「每天 nowLocalHm」—— 用户只改了个任务名，触发方式就被
-	 *     从「每 5 分钟」悄悄改成「每天一次」，且界面上看不出任何异常。
+	 * 认不出来的表达式（桌面端自定义 cron / 旧的单次「日 月」表达式）回填进 Cron 页签原文，
+	 * 用户不改就不会被改写。空 cron = 纯间隔任务：回填成「间隔 N 分钟」并持有原排期，
+	 * 绝不能落到默认的「每天 09:00」—— 只改任务名就会把触发方式悄悄改掉。
 	 */
+	/** 反解析出的星期写回对应页签。空集 = 每天，界面画成全选（与桌面端 applyJsDays 同口径） */
+	function daysOrAll(days: number[]): number[] {
+		return days.length == 0 ? allDays() : days.slice()
+	}
+
 	function applyCron(cron: string): void {
 		const shape: CronShape = parseCron(cron)
-		if (shape.mode === 'cycle') {
-			mode.value = 'cycle'
+		if (shape.mode === 'daily') {
+			mode.value = 'daily'
 			time.value = shape.hm
-			if (shape.kind.length === 0) {
-				cycle.value = 'daily'
-				holdRawSchedule(cron.trim())
-				return
-			}
-			cycle.value = shape.kind as CycleKind
+			dailyDays.value = daysOrAll(shape.days)
 			return
 		}
 		if (shape.mode === 'interval') {
 			mode.value = 'interval'
-			intervalText.value = shape.minutes.toString()
-			if (shape.kind.length === 0) {
-				cycle.value = 'daily'
-				holdRawSchedule(cron.trim())
-				return
-			}
-			cycle.value = shape.kind as CycleKind
+			applyIntervalMinutes(shape.minutes)
+			intervalDays.value = daysOrAll(shape.days)
 			return
 		}
-		if (shape.mode === 'once') {
-			mode.value = 'once'
-			onceDate.value = shape.date
-			time.value = shape.hm
+		if (shape.mode === 'raw') {
+			mode.value = 'cron'
+			cronText.value = shape.raw
 			return
 		}
-		const raw: string = cron.trim()
-		if (raw.length > 0) {
-			holdRawSchedule(raw)
-			return
-		}
-		// cron 为空 = 纯间隔任务：控件如实回填成「间隔 N 分钟」，并记住原排期就是「没有 cron」
+		// cron 为空 = 纯间隔任务：控件如实回填，并记住原排期就是「没有 cron」
 		mode.value = 'interval'
-		intervalText.value = props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes.toString() : ''
+		applyIntervalMinutes(props.initialIntervalMinutes)
 		holdRawSchedule('')
 	}
 
 	/** 每次打开都回到干净表单：上次填了一半的内容不能带到下一个任务里；
-	 *  编辑态则用页面传来的 initial* 回填整张表单（含有效期区间）。 */
+	 *  编辑态则用页面传来的 initial* 回填。 */
 	watch((): boolean => props.visible, (visible: boolean): void => {
-		if (!visible) return
+		if (!visible) {
+			timePickerVisible.value = false
+			return
+		}
 		name.value = ''
 		prompt.value = ''
-		mode.value = 'cycle'
-		cycle.value = 'daily'
-		time.value = nowLocalHm()
-		onceDate.value = ''
-		intervalText.value = ''
-		startDate.value = ''
-		endDate.value = ''
+		mode.value = 'daily'
+		dailyDays.value = allDays()
+		intervalDays.value = allDays()
+		time.value = '09:00'
+		intervalText.value = '5'
+		intervalUnit.value = 'm'
+		cronText.value = ''
 		rawCron.value = ''
 		rawCronHeld.value = false
 		prefillSchedule.value = ''
 		localError.value = ''
+		timePickerVisible.value = false
 		inputFocused = false
 		focusWindowHeight = -1
 		keyboardHeight.value = 0
 		if (props.editing) {
 			name.value = props.initialName
 			prompt.value = props.initialPrompt
-			startDate.value = props.initialStartDate
-			endDate.value = props.initialEndDate
-			intervalText.value = props.initialIntervalMinutes > 0 ? props.initialIntervalMinutes.toString() : ''
 			applyCron(props.initialCron)
 			prefillSchedule.value = scheduleSnapshot()
+		} else {
+			// 新建默认时刻取当前本地时间：滚轮没有占位文案，写死 09:00 会让用户以为已经选过。
+			time.value = nowLocalHm()
 		}
 	})
 </script>
@@ -570,18 +646,6 @@
 			font-size: 14px;
 			font-weight: 720;
 			color: var(--color-text);
-		}
-
-		&__label-row {
-			flex-direction: row;
-			align-items: flex-end;
-			justify-content: space-between;
-		}
-
-		&__label-hint {
-			margin-bottom: 8px;
-			font-size: 12px;
-			color: var(--color-text-tertiary);
 		}
 
 		&__prompt {
@@ -663,55 +727,89 @@
 		&__row {
 			flex-direction: row;
 			align-items: center;
-			justify-content: space-between;
 			height: 46px;
 		}
 
 		&__row-text {
-			font-size: 14px;
+			flex: 1;
+			font-size: 16px;
+			font-weight: 650;
 			color: var(--color-text);
-
-			&--ph {
-				color: var(--color-text-tertiary);
-			}
 		}
 
 		&__row-input {
 			flex: 1;
 			height: 46px;
-			font-size: 14px;
+			font-size: 16px;
 			color: var(--color-text);
 		}
 
-		&__range {
-			flex-direction: row;
-			align-items: center;
+		&__every {
+			margin-right: 10px;
+			font-size: 14px;
+			color: var(--color-text-secondary);
 		}
 
-		&__date {
-			flex: 1;
+		&__unit {
 			flex-direction: row;
 			align-items: center;
-			justify-content: space-between;
-			height: 46px;
-			padding: 0 12px;
-			border-radius: 14px;
-			background-color: var(--color-bg-card);
+			margin-left: 8px;
+			padding: 6px 10px;
+			border-radius: 10px;
+			background-color: var(--color-bg-hover);
 		}
 
-		&__date-text {
+		&__unit-text {
+			margin-right: 4px;
 			font-size: 13px;
 			color: var(--color-text);
+		}
 
-			&--ph {
-				color: var(--color-text-tertiary);
+		&__cron {
+			flex-direction: row;
+			align-items: center;
+			height: 46px;
+		}
+
+		&__hint {
+			margin-top: 8px;
+			font-size: 12px;
+			line-height: 18px;
+			color: var(--color-text-tertiary);
+		}
+
+		&__days {
+			flex-direction: row;
+			flex-wrap: wrap;
+			margin-top: 10px;
+		}
+
+		&__day {
+			align-items: center;
+			justify-content: center;
+			height: 32px;
+			padding: 0 12px;
+			margin-right: 8px;
+			margin-bottom: 8px;
+			border-radius: 16px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+
+			&--on {
+				background-color: var(--color-primary);
+				border-color: var(--color-primary);
 			}
 		}
 
-		&__range-sep {
-			margin: 0 8px;
-			font-size: 13px;
-			color: var(--color-text-tertiary);
+		&__day-text {
+			font-size: 12px;
+			color: var(--color-text-secondary);
+
+			&--on {
+				color: var(--color-text-inverse);
+				font-weight: 650;
+			}
 		}
 
 		&__error {
@@ -758,6 +856,96 @@
 			&--solid {
 				color: var(--color-text-inverse);
 			}
+		}
+	}
+
+	/* 时刻滚轮：fixed 全屏，颜色全部走自有主题变量，不碰 rice-ui 的变量表 */
+	.sched-time {
+		position: fixed;
+		top: 0;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		z-index: 1200;
+
+		&__mask {
+			position: absolute;
+			top: 0;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			background-color: var(--color-mask);
+		}
+
+		&__panel {
+			position: absolute;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			padding-bottom: 24px;
+			border-top-left-radius: 16px;
+			border-top-right-radius: 16px;
+			background-color: var(--color-bg);
+		}
+
+		&__bar {
+			flex-direction: row;
+			align-items: center;
+			justify-content: space-between;
+			height: 48px;
+			padding: 0 16px;
+		}
+
+		&__cancel {
+			font-size: 15px;
+			color: var(--color-text-secondary);
+		}
+
+		&__title {
+			font-size: 16px;
+			font-weight: 700;
+			color: var(--color-text);
+		}
+
+		&__ok {
+			font-size: 15px;
+			font-weight: 650;
+			color: var(--color-primary);
+		}
+
+		&__wheels {
+			position: relative;
+			height: 220px;
+		}
+
+		/* 选中行的色带：picker-view 的 indicator 在部分端上不吃 CSS 变量，自己画一条垫在后面 */
+		&__band {
+			position: absolute;
+			left: 24px;
+			right: 24px;
+			top: 88px;
+			height: 44px;
+			border-radius: 10px;
+			background-color: var(--color-bg-hover);
+		}
+
+		&__view {
+			position: absolute;
+			top: 0;
+			left: 0;
+			right: 0;
+			height: 220px;
+		}
+
+		&__opt {
+			height: 44px;
+			align-items: center;
+			justify-content: center;
+		}
+
+		&__opt-text {
+			font-size: 18px;
+			color: var(--color-text);
 		}
 	}
 </style>

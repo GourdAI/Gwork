@@ -267,6 +267,10 @@ pub async fn serve_with_static(
     // Binding first costs one syscall and makes the kernel reachable immediately;
     // everything below is either cheap or moved off the startup path.
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Unix（远端 / WSL 里跑的内核进程）：收到 SIGTERM / SIGINT / SIGHUP 时先清扫
+    // 登记在册的后台进程树再退出。Windows 上是空操作 —— 作业句柄归本进程所有，
+    // 进程消失时内核自己会终止它们。
+    crate::mcp::procjob::install_termination_hook();
 
     // ── MCP connect is now lazy (background), not an eager startup await ─────
     //
@@ -298,6 +302,18 @@ pub async fn serve_with_static(
             mcp_bg.connect_all(&mcp_servers).await;
         });
     }
+
+    // ── MCP stdio 连接空闲休眠（内存治理，2026-12-25 实测口径）───────────────
+    //
+    // 一个 `npx` MCP server 在 Windows 上是 4~5 个进程（cmd 包装层 → npx-cli →
+    // cmd shim → 真正的 server node），150~220 MB 常驻；开机 eager 连接后一直挂到
+    // 进程退出。实测本机仅 2 个 MCP server 就占掉约 400 MB —— 这就是「比同类产品
+    // 内存高出一大截」的主因。
+    //
+    // 这里只回收**进程**，工具列表与配置都保留：`call_tool` 的 Path A 本来就支持
+    // 「有配置、无连接 → 按需重建」，所以模型看到的工具一个不少，第一次调用时自动
+    // 拉起。默认 5 分钟空闲即休眠；`GWORK_MCP_IDLE_SECS=0` 关闭（退回旧行为）。
+    spawn_mcp_idle_reaper(mcp.clone());
 
     let registry = ToolRegistry::default_registry().with_mcp(mcp.clone());
 
@@ -944,6 +960,61 @@ async fn guard_middleware(
         .await
 }
 
+/// 后台回收空闲的 MCP stdio 连接（进程树），默认 5 分钟无调用即休眠。
+///
+/// `GWORK_MCP_IDLE_SECS=0` 关闭回收（退回「连接常驻到进程退出」的旧行为）。
+/// 回收只杀进程，不动工具列表与配置；下一次 `tools/call` 由 `McpManager` 的
+/// Path A 按需重建，模型侧看到的工具一个不少。
+fn spawn_mcp_idle_reaper(mcp: Arc<crate::mcp::McpManager>) {
+    // 【2026-12-25 code review 修正】这里曾经是 `Once` + 把第一个 manager move 进去：
+    // 第二次及以后的 `serve_with_static` 拿不到任何 reaper（它们的连接永不回收），而
+    // 第一个 manager 的 reaper 还挂在一个可能早已不再使用的对象上。改为按 manager
+    // 去重（Weak 注册表）：每个 manager 恰好一个 reaper，manager 死掉后条目自动失效。
+    let idle_secs: u64 = match std::env::var("GWORK_MCP_IDLE_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                // 静默回退会让「配置没生效」在排查时完全看不出来。
+                tracing::warn!(value = %raw, "GWORK_MCP_IDLE_SECS 不是秒数，已回退到默认 300");
+                300
+            }
+        },
+        Err(_) => 300,
+    };
+    if idle_secs == 0 {
+        tracing::info!("MCP 空闲休眠已关闭（GWORK_MCP_IDLE_SECS=0）");
+        return;
+    }
+    let idle = std::time::Duration::from_secs(idle_secs);
+    // 巡检周期取「空闲阈值的一半，上限 60s」，避免高频空转。
+    let period = std::time::Duration::from_secs((idle_secs / 2).clamp(15, 60));
+    static REAPERS: std::sync::Mutex<Vec<std::sync::Weak<crate::mcp::McpManager>>> =
+        std::sync::Mutex::new(Vec::new());
+    let weak = Arc::downgrade(&mcp);
+    {
+        let mut reg = REAPERS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        if reg.iter().any(|w| w.ptr_eq(&weak)) {
+            return; // 这个 manager 已经有 reaper 在跑
+        }
+        reg.push(weak.clone());
+    }
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            // 只持 Weak：manager 被丢弃后循环自行退出，不把它吊活。
+            let Some(mgr) = weak.upgrade() else { break };
+            let names = mgr.hibernate_idle(idle).await;
+            drop(mgr);
+            if !names.is_empty() {
+                tracing::info!(servers = ?names, idle_secs, "MCP 空闲连接已休眠，进程树已回收");
+            }
+        }
+    });
+}
+
 /// Load MCP server configs from settings.json "mcpServers" key.
 fn load_mcp_servers() -> HashMap<String, crate::mcp::McpServerConfig> {
     let home = Settings::gwork_home();
@@ -1074,23 +1145,60 @@ async fn chat_meta(State(state): State<Arc<AppState>>) -> Json<serde_json::Value
     let home = dirs::home_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    Json(serde_json::json!({
+    let workspace = state.workspace.to_string_lossy().to_string();
+    // Single source of truth for the version: [workspace.package].version in the
+    // root Cargo.toml (every crate sets `version.workspace = true`). This was a
+    // hardcoded "0.4.0-rust" that had drifted from the 0.3.0 in Cargo.toml /
+    // tauri.conf.json / package.json, so the About panel and the installer
+    // filename disagreed. Same pattern as acp.rs.
+    Json(meta_payload(
+        &settings,
+        &workspace,
+        &home,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+/// Build the `GET /web/chat/meta` response body.
+///
+/// Extracted from the handler for the same reason as `general_payload`: **which
+/// keys this payload carries is a security property**. `/web/chat/meta` is on
+/// both relay allowlists (the backend's `gworkPathWhitelist` and `ALLOWED_PATHS`
+/// in device_link.rs), so every holder of a mobile token can read it — the set
+/// of keys therefore has to be asserted against the value actually returned,
+/// not against source text.
+///
+/// `assistantName` is the only key taken from `general`. The mobile app has to
+/// show the name the user set on the desktop, and it cannot read
+/// `/web/settings/general`: that path is on **neither** allowlist, so the
+/// request was answered with 403 every time and the app silently kept the
+/// built-in "GWork" (两端助手名不一致). Widening the allowlists instead would have
+/// handed the whole settings page — `webProxy`, `webAuthUser`, retry/compression
+/// knobs — to every mobile token; carrying the one display string here needs no
+/// allowlist change, and old mobile builds keep working unchanged. An old kernel
+/// simply omits the key, which the app reads as "kernel too old, keep the
+/// cached name" rather than "the user cleared the name".
+fn meta_payload(
+    settings: &Settings,
+    workspace: &str,
+    home: &str,
+    version: &str,
+) -> serde_json::Value {
+    serde_json::json!({
         "code": 200,
         "data": {
             "title": "GWork",
-            // Single source of truth: [workspace.package].version in the root
-            // Cargo.toml (every crate sets `version.workspace = true`). This was
-            // a hardcoded "0.4.0-rust" that had drifted from the 0.3.0 in
-            // Cargo.toml / tauri.conf.json / package.json, so the About panel and
-            // the installer filename disagreed. Same pattern as acp.rs.
-            "version": env!("CARGO_PKG_VERSION"),
-            "workspace": state.workspace.to_string_lossy(),
+            "version": version,
+            "workspace": workspace,
             "homeDir": home,
             "defaultModel": settings.default_model,
             "locale": settings.general.locale,
             "darkMode": settings.general.dark_mode,
+            // Assistant display name for the chat header. `null` = not set;
+            // the mobile app falls back to the built-in "GWork".
+            "assistantName": settings.general.assistant_name.clone(),
         }
-    }))
+    })
 }
 
 /// Session store routed by ownership: bound sessions live under their
@@ -1701,6 +1809,10 @@ async fn chat_sessions_delete(
     // dropping the bookkeeping, and leaves a tombstone so a tool call that was
     // already in flight cannot start new work for the deleted conversation.
     crate::react::bg_gate::discard(&session_id).await;
+    // 它正常结束后**故意留下**的进程（dev server、agent-browser 守护进程等）登记
+    // 在幸存者登记处：会话没了，它们也必须跟着没 —— 否则用户删掉会话之后，后台
+    // 端口 / 浏览器还占着。
+    crate::mcp::procjob::terminate_survivors(&session_id);
     // The registry is keyed by token alone, so a task of this session may have
     // left a full sub-agent answer behind. Nothing can collect it any more.
     crate::tools::agent::drop_results_of(&session_id).await;
@@ -3670,6 +3782,7 @@ async fn execute_approved_command(
         workspace,
         timeout_ms.unwrap_or(300_000),
         Some(cancel),
+        session_id,
     )
     .await;
     crate::tools::builtin::persist_cwd(session_id, cwd_file).await;
@@ -5189,6 +5302,10 @@ async fn chat_interrupt(
     // owner covers every orphan at once; each task's own completion path still
     // publishes its notice and unregisters itself.
     let bg_killed = crate::react::bg_gate::kill_owner(&session_id).await;
+    // 按下 Stop 的语义是「这个会话现在跑的、之前留下的，全都停下」：后台任务靠
+    // 上面的 token 取消，而已经正常结束、故意留下的守护进程（dev server 等）
+    // 只能靠登记处收口。
+    crate::mcp::procjob::terminate_survivors(&session_id);
 
     // Also clear any suspension (memory AND disk): a run suspended on HITL or a
     // question has no entry in `running`, so without this the Stop button would
@@ -9525,6 +9642,52 @@ legacy body
             !body.contains("-rust"),
             "the -rust suffix was the drifted value; version must be plain semver:\n{body}"
         );
+    }
+
+    /// `/web/chat/meta` carries the assistant display name — and **nothing
+    /// else** from `general`.
+    ///
+    /// The mobile app reads the name from here because `/web/settings/general`
+    /// is on neither relay allowlist, so asking for it only ever bought a 403
+    /// and the app kept showing the built-in "GWork" while the desktop showed
+    /// the user's name. Asserted on the value the handler actually returns:
+    /// this payload is readable by any holder of a mobile token, so a later
+    /// edit that dumps `general` into it would leak `webProxy` / `webAuthUser`
+    /// without tripping any source-text guard.
+    #[test]
+    fn chat_meta_exposes_the_assistant_name_and_nothing_else_from_general() {
+        let mut s = Settings::default();
+        s.general.assistant_name = Some("小葫芦".into());
+        s.general.web_proxy = "http://user:pass@proxy.local:8080".into();
+        s.general.web_auth_user = Some("admin".into());
+        s.general.web_auth_pass = Some("s3cret".into());
+
+        let payload = meta_payload(&s, "C:/ws", "C:/home", "9.9.9");
+        let data = payload.get("data").expect("payload must have data");
+        assert_eq!(data["assistantName"], serde_json::json!("小葫芦"));
+        for leaked in ["webProxy", "webAuthUser", "webAuthPass", "webAuthEnabled"] {
+            assert!(
+                data.get(leaked).is_none(),
+                "meta must not expose {leaked} to the mobile relay"
+            );
+        }
+        let rendered = serde_json::to_string(&payload).unwrap();
+        assert!(
+            !rendered.contains("s3cret"),
+            "the Basic Auth password must appear nowhere in the response: {rendered}"
+        );
+        assert!(
+            !rendered.contains("pass@proxy.local"),
+            "proxy credentials must appear nowhere in the response: {rendered}"
+        );
+
+        // Unset name = explicit null, **not** a missing key: the app reads "key
+        // present, null" as "the user cleared the name" and must not confuse it
+        // with an old kernel that never sends the key at all.
+        s.general.assistant_name = None;
+        let cleared = meta_payload(&s, "C:/ws", "C:/home", "9.9.9");
+        assert!(cleared["data"].get("assistantName").is_some());
+        assert!(cleared["data"]["assistantName"].is_null());
     }
 
     /// §3.5 列表变更提示帧的线形态锁（桌面 device_link 与移动端 gwork-link 都按它分发）。

@@ -76,7 +76,9 @@
 					<!-- CLI 套件（企微/钉钉/飞书）：授权只能在桌面端扫码，这里只给状态 + 启停 -->
 					<view v-for="cli in cliList" :key="'cli-' + cli.id" class="dconn__card" @click="onOpenCli(cli)">
 						<view class="dconn__card-icon">
-							<text class="dconn__card-letter">{{ firstLetter(cli.name) }}</text>
+							<rice-image v-if="isDisplayableIcon(cli.logoUrl)" :src="cli.logoUrl" width="44px" height="44px"
+							:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
+						<text v-else class="dconn__card-letter">{{ firstLetter(cli.name) }}</text>
 						</view>
 						<view class="dconn__card-texts">
 							<text class="dconn__card-name" max-lines="1">{{ cli.name }}</text>
@@ -95,7 +97,7 @@
 					<!-- 已安装 MCP -->
 					<view v-for="conn in installed" :key="'m-' + conn.name" class="dconn__card" @click="onOpenInstalled(conn)">
 						<view class="dconn__card-icon">
-							<rice-image v-if="conn.iconUrl.length > 0" :src="conn.iconUrl" width="44px" height="44px"
+							<rice-image v-if="isDisplayableIcon(conn.iconUrl)" :src="conn.iconUrl" width="44px" height="44px"
 								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
 							<text v-else class="dconn__card-letter">{{ firstLetter(conn.displayName) }}</text>
 						</view>
@@ -118,7 +120,7 @@
 					</view>
 					<view v-for="item in market" :key="item.id" class="dconn__card" @click="onOpenMarket(item)">
 						<view class="dconn__card-icon">
-							<rice-image v-if="item.logoUrl.length > 0" :src="item.logoUrl" width="44px" height="44px"
+							<rice-image v-if="isDisplayableIcon(item.logoUrl)" :src="item.logoUrl" width="44px" height="44px"
 								:radius="12" :show-error="true" error-icon="app" icon-size="20px"></rice-image>
 							<text v-else class="dconn__card-letter">{{ firstLetter(displayName(item)) }}</text>
 						</view>
@@ -186,6 +188,7 @@
 		installConnector, toggleInstalledConnector, removeInstalledConnector, toggleCliConnector,
 		CONNECTOR_SOURCES
 	} from '@/utils/gwork-discover.ts'
+	import { isDisplayableIcon, hydrateIconUrls, hydrateLogoUrls } from '@/utils/builtin-icon.ts'
 	import AppConnectorDetailSheet from '@/components/app-connector-detail-sheet/app-connector-detail-sheet.uvue'
 	import type { InstalledConnector, MarketConnector, MarketCategory, CliConnector, ConnectorSource, ConnectorPage } from '@/utils/gwork-discover.ts'
 
@@ -341,6 +344,7 @@
 		cdetServerName.value = ''
 		cdetName.value = cli.name
 		cdetDesc.value = cli.description
+		cdetLogo.value = cli.logoUrl
 		cdetKind.value = 'cli'
 		cdetVisible.value = true
 	}
@@ -478,6 +482,9 @@
 	async function loadInstalled(): Promise<void> {
 		try {
 			installed.value = await fetchInstalledConnectors()
+			hydrateIconUrls(installed.value, (): void => {
+				installed.value = installed.value.slice()
+			})
 		} catch (err) {
 			pageError.value = errorToMessage(err as Error)
 		}
@@ -486,6 +493,9 @@
 	async function loadCli(): Promise<void> {
 		try {
 			cliList.value = await fetchCliConnectors()
+			hydrateLogoUrls(cliList.value, (): void => {
+				cliList.value = cliList.value.slice()
+			})
 		} catch (_) {
 			// CLI 清单是可选信息：拉不到就只展示 MCP，不把整页打成错误态
 			cliList.value = []
@@ -538,6 +548,9 @@
 			}
 			const grew: boolean = merged.length > market.value.length
 			market.value = merged
+			hydrateLogoUrls(market.value, (): void => {
+				market.value = market.value.slice()
+			})
 			// 【code review 修复 P1】不能只按「本页不满页」判末页。魔搭内核
 			// `clamp_paging` 把页码钳在 MAX_SCAN/page_size（第 5 页），第 6 页起
 			// 回包与第 5 页逐字相同 —— 旧判据会无限发出重复请求、去重后一条不增，

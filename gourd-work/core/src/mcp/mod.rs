@@ -29,10 +29,12 @@
 //!    `McpServerParameters.getTypeOrTransport()`.
 
 pub mod auth;
+pub mod directnode;
 pub mod featured;
 pub mod market;
 pub mod market_http;
 pub mod oauth;
+pub mod procjob;
 pub mod runtime;
 pub mod smithery;
 pub mod tencent;
@@ -678,6 +680,11 @@ struct StdioConnection {
     /// result (observed live: call 2 returned call 1's payload). The caller
     /// discards a poisoned connection rather than reusing it.
     poisoned: bool,
+    /// 作业对象句柄：把 child 及其**全部后代**（cmd 包装层、npx、真正的 server
+    /// 进程）收进一个内核作业，终止/关闭句柄即杀整棵树。`Child::kill()` 只杀得到
+    /// 直接子进程（Windows 上是包 .cmd 的 cmd.exe），孙进程会变孤儿常驻 ——
+    /// 实测一个 npx MCP server 是 4~5 个进程、150~220 MB。详见 [`procjob`]。
+    job: Option<procjob::JobHandle>,
 }
 
 /// One parsed Server-Sent Events frame.
@@ -759,6 +766,56 @@ enum Connection {
 /// `tools/call`s on one connection would cross-deliver each other's answers.
 struct ConnectionSlot {
     conn: Mutex<Connection>,
+    /// 最近一次使用（连接建立或 `tools/call`）的时刻，毫秒，见 [`idle_clock_ms`]。
+    /// 空闲休眠按它判定；用原子量是因为 RPC 在别处跑，加锁会与 `conn` 锁纠缠。
+    last_used_ms: std::sync::atomic::AtomicU64,
+    /// 已经取走本 slot 的 `Arc`、但调用尚未结束的调用方个数，见 [`SlotLease`]。
+    ///
+    /// 没有它，空闲休眠会误杀「刚取走 slot、还没抢到 `conn` 锁」的调用：reaper 探测的
+    /// 那一瞬间 `try_lock` 恰好成功、`last_used_ms` 又还没刷新，于是判定空闲并把进程树杀掉。
+    inflight: std::sync::atomic::AtomicUsize,
+}
+
+/// 一次「已从注册表取走 slot」的租约，Drop 时把 [`ConnectionSlot::inflight`] 减回去。
+///
+/// 借用方拿到的是 `Arc<ConnectionSlot>`（Deref 透传），因此既有的
+/// `slot_is_dead(&slot)` / `call_on_slot(.., &slot, ..)` 一行都不用改。
+struct SlotLease(Arc<ConnectionSlot>);
+
+impl SlotLease {
+    fn new(slot: Arc<ConnectionSlot>) -> Self {
+        slot.inflight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SlotLease(slot)
+    }
+
+    fn slot(&self) -> Arc<ConnectionSlot> {
+        self.0.clone()
+    }
+}
+
+impl std::ops::Deref for SlotLease {
+    type Target = Arc<ConnectionSlot>;
+    fn deref(&self) -> &Arc<ConnectionSlot> {
+        &self.0
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.0
+            .inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 进程内单调时钟（毫秒）。`Instant` 存不进原子量，用固定原点 + 经过时间。
+fn idle_clock_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 /// Live connection state for one server, as surfaced to the settings UI.
@@ -771,7 +828,8 @@ struct ConnectionSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerHealth {
-    /// `"connected"` | `"reconnecting"` | `"disconnected"` | `"failed"`.
+    /// `"connected"` | `"reconnecting"` | `"disconnected"` | `"failed"` |
+    /// `"sleeping"`（空闲休眠：进程树已按需回收，工具与配置保留，下次调用自动拉起）。
     pub state: String,
     /// Human-readable reason for the last failure; empty while healthy.
     #[serde(default)]
@@ -802,6 +860,12 @@ impl ServerHealth {
     }
     pub fn is_connected(&self) -> bool {
         self.state == "connected"
+    }
+    /// 工具此刻是否**可用**：已连接，或空闲休眠中（进程树已按需回收，下次调用自动
+    /// 拉起，工具列表与配置都在）。休眠不是故障，拿它当「没连上」会触发一次多余的
+    /// 一次性 probe 握手。
+    pub fn is_available(&self) -> bool {
+        matches!(self.state.as_str(), "connected" | "sleeping")
     }
 }
 
@@ -1082,10 +1146,13 @@ impl McpManager {
 
     /// Look up a server's slot without holding the map lock afterwards.
     ///
-    /// Returns the `Arc` clone, so the caller can await the RPC on the slot while
-    /// other servers keep working. `None` means not connected.
-    async fn slot_for(&self, name: &str) -> Option<Arc<ConnectionSlot>> {
-        self.connections.lock().await.get(name).cloned()
+    /// Returns a [`SlotLease`] (deref-able to the `Arc` clone), so the caller can await
+    /// the RPC on the slot while other servers keep working. `None` means not connected.
+    /// The lease keeps the slot out of idle hibernation until the caller is done with it.
+    async fn slot_for(&self, name: &str) -> Option<SlotLease> {
+        let conns = self.connections.lock().await;
+        let slot = conns.get(name)?.clone();
+        Some(SlotLease::new(slot))
     }
 
     /// Release a slot's OS resources: kill the stdio child / abort the SSE task.
@@ -1290,9 +1357,9 @@ impl McpManager {
         let _guard = gate.lock().await;
 
         // Someone queued ahead of us may have already rebuilt it.
-        if let Some(slot) = self.slot_for(name).await {
-            if !Self::slot_is_dead(&slot).await {
-                return Ok(slot);
+        if let Some(lease) = self.slot_for(name).await {
+            if !Self::slot_is_dead(&lease).await {
+                return Ok(lease.slot());
             }
         }
 
@@ -1351,7 +1418,11 @@ impl McpManager {
         // Clear the stale connection first: connect_and_register inserts into the
         // map, and leaving the dead slot in place would let a queued caller pick
         // it up between here and the insert.
-        if let Some(dead) = self.connections.lock().await.remove(name) {
+        // 【2026-12-25 code review 修正】`if let` 的 scrutinee 临时量（锁守卫）会活到
+        // 整个 if 块结束 —— 也就是抱着 connections 锁 await `drop_slot`（最长 750ms 优雅
+        // 期 + kill），期间全进程每一次 slot_for / is_connected 查询都被卡住。先取出再解锁。
+        let dead = self.connections.lock().await.remove(name);
+        if let Some(dead) = dead {
             Self::drop_slot(dead).await;
         }
 
@@ -1367,7 +1438,7 @@ impl McpManager {
                     // delay again instead of inheriting a 4s backoff.
                     h.reconnect_attempts = 0;
                 }
-                self.slot_for(name).await.ok_or_else(|| {
+                self.slot_for(name).await.map(|lease| lease.slot()).ok_or_else(|| {
                     anyhow::anyhow!("MCP server {} reconnected but has no connection", name)
                 })
             }
@@ -1403,10 +1474,23 @@ impl McpManager {
         // gone) and must not skip the wait/kill steps below.
         let _ = c.stdin.shutdown().await;
         match tokio::time::timeout(GRACE, c.child.wait()).await {
-            Ok(_) => return,
+            Ok(_) => {
+                // 直接子进程退出了，但它拉起的孙进程（真正的 MCP server）未必跟着
+                // 退：Windows 上 child 往往只是包 .cmd 的 cmd.exe。显式终止作业
+                // 对象，不依赖连接结构体何时被 drop —— 孤儿必须当场清零。
+                if let Some(job) = c.job.as_ref() {
+                    job.terminate();
+                }
+                return;
+            }
             Err(_) => {}
         }
-        // Step 2: hard kill, then reap so no zombie is left behind.
+        // Step 2: hard kill **整棵进程树**（作业对象），再回收直接子进程。
+        // 只 `child.kill()` 会留下 npx / server node 继续常驻：这是「GWork 组下攒出
+        // 5 个 Node + 4 个命令提示符」的直接成因。
+        if let Some(job) = c.job.as_ref() {
+            job.terminate();
+        }
         let _ = c.child.kill().await;
         let _ = c.child.wait().await;
     }
@@ -1502,6 +1586,75 @@ impl McpManager {
         if let Some(slot) = slot {
             Self::drop_slot(slot).await;
         }
+    }
+
+    /// 休眠所有空闲超过 `idle` 的 **stdio** 连接，返回被回收的服务器名。
+    ///
+    /// ## 为什么需要（实测口径）
+    ///
+    /// 一个 `npx` MCP server 在 Windows 上是 4~5 个进程、150~220 MB 常驻
+    /// （cmd 包装层 → npx-cli → cmd shim → 真正的 server node），而工具**绝大多数
+    /// 时间没人用**：开机 eager 连接后，它们一直挂到进程退出。实测 GWork 组下
+    /// 仅两个 MCP server 就占掉约 400 MB，是「比同类产品内存高出一大截」的主因。
+    ///
+    /// ## 为什么安全
+    ///
+    /// 这里**只收进程，不动工具列表、不动配置**：[`Self::call_tool`] 的 Path A
+    /// 本来就支持「有配置、无连接 → 按需重建」，所以休眠后模型看到的工具一个不少，
+    /// 第一次调用时自动拉起（代价是那一次调用的首包延迟）。HTTP 连接不参与：它们
+    /// 只是一个 reqwest client + 一个读任务，没有子进程，省不下内存。
+    pub async fn hibernate_idle(&self, idle: std::time::Duration) -> Vec<String> {
+        let now = idle_clock_ms();
+        let limit = idle.as_millis() as u64;
+        // 先在锁内挑出候选并移除，锁外再做进程回收（回收会 await）。
+        let mut expired: Vec<(String, Arc<ConnectionSlot>)> = Vec::new();
+        {
+            let mut conns = self.connections.lock().await;
+            let stale: Vec<String> = conns
+                .iter()
+                .filter(|(_, slot)| {
+                    // 只休眠 stdio：HTTP 连接没有子进程可省。
+                    // try_lock 失败 = 正在跑 RPC，绝不打断；as_deref 避免临时 guard 活过语句。
+                    // inflight > 0 = 有人刚取走 slot、还没抢到 conn 锁：此刻 try_lock 一定成功、
+                    // last_used_ms 也可能还没刷新，不看这一项就会把一次即将发出的调用判成空闲并杀掉。
+                    slot.inflight.load(std::sync::atomic::Ordering::SeqCst) == 0
+                        && matches!(slot.conn.try_lock().as_deref(), Ok(Connection::Stdio(_)))
+                        && now.saturating_sub(
+                            slot.last_used_ms.load(std::sync::atomic::Ordering::SeqCst),
+                        ) > limit
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in stale {
+                if let Some(slot) = conns.remove(&name) {
+                    expired.push((name, slot));
+                }
+            }
+        }
+        let mut done = Vec::new();
+        for (name, slot) in expired {
+            Self::drop_slot(slot).await;
+            // 状态必须如实反映「进程已回收」；工具数保留，UI 不会误报「工具没了」。
+            // 但回收期间可能已被 Path A 重连并写回 connected —— 那就绝不能把它覆盖掉。
+            //
+            // 【2026-12-25】写 `sleeping` 而不是 `disconnected`：休眠是**按需回收**，
+            // 不是故障（工具一个不少，下次调用自动拉起），写成 disconnected 会让
+            // 设置页看起来像「MCP 挂了」。
+            // 【2026-12-25 code review 修正】检查与写入必须在同一段临界区里：上一版先查
+            // connections（放锁）再写 health（另一次加锁），中间被 Path A 重连插进来
+            // 就会把一个活着的服务器标成 sleeping。锁序固定为 health → connections
+            // （与 `reconnect_if_needed` 成功分支一致），且只做 contains_key，不 await。
+            let mut health = self.health.lock().await;
+            if !self.connections.lock().await.contains_key(&name) {
+                if let Some(h) = health.get_mut(&name) {
+                    h.state = "sleeping".into();
+                }
+            }
+            drop(health);
+            info!(server = %name, "MCP stdio 连接空闲，已休眠回收进程树");
+            done.push(name);
+        }
+        done
     }
 
     /// Open a connection of any transport and complete the MCP handshake.
@@ -1616,6 +1769,8 @@ impl McpManager {
             name.to_string(),
             Arc::new(ConnectionSlot {
                 conn: Mutex::new(conn),
+                last_used_ms: std::sync::atomic::AtomicU64::new(idle_clock_ms()),
+                inflight: std::sync::atomic::AtomicUsize::new(0),
             }),
         );
         // A successful connect is the one place that resets the failure streak:
@@ -1760,12 +1915,35 @@ impl McpManager {
         // 代装的运行时目录前置到进程 PATH（幂等）：用户确认安装 uv/Node 后
         // 无需重启应用，下一次 spawn 即可命中。
         runtime::ensure_managed_on_path();
-        let program = Self::resolve_stdio_program(&config.command);
+        // 直连改写：`npx -y <包> …` 命中缓存时改成 `node <包内 bin 入口> …`，
+        // 把 cmd.exe / npx-cli.js / .bin shim 整层省掉（实测 9 进程 → 2 进程，
+        // 包装层约 212MB 常驻）。任何不确定都回退到原来的 npx 路径，见 directnode.rs。
+        let direct = directnode::rewrite(&config.command, &config.args, |c| {
+            Self::resolve_stdio_program(c)
+        });
+        let (program, args) = match &direct {
+            Some(d) => {
+                tracing::info!(
+                    command = %config.command,
+                    entry = %d.args.first().map(String::as_str).unwrap_or(""),
+                    package = %d.package_dir.display(),
+                    "MCP stdio 直连 node（跳过 npx/cmd 包装层）"
+                );
+                (d.program.clone(), d.args.clone())
+            }
+            None => (
+                Self::resolve_stdio_program(&config.command),
+                config.args.clone(),
+            ),
+        };
         let mut cmd = Command::new(&program);
-        cmd.args(&config.args)
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // 直连会失去 npx 注入的 node_modules/.bin PATH 前缀：补回来，
+        // 让服务器 spawn 同级命令时行为与 npx 一致。
+        directnode::prepend_bin_dir(&mut cmd, direct.as_ref().and_then(|d| d.bin_dir.as_deref()));
         // GUI host: MCP servers are often console-subsystem binaries (node
         // shims, uvx, npx); without CREATE_NO_WINDOW each connect flashes a
         // black console window.
@@ -1802,6 +1980,8 @@ impl McpManager {
             .take()
             .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
         let stdout_lines = BufReader::new(stdout);
+        // 立刻把子进程收进作业对象：晚一步，中间层可能已经派生完孙进程。
+        let job = procjob::JobHandle::adopt(&child);
 
         let mut conn = StdioConnection {
             child,
@@ -1814,6 +1994,7 @@ impl McpManager {
             connect_timeout: config.timeout_for(TimeoutPhase::Connect),
             timeout: parse_timeout(&config.timeout),
             poisoned: false,
+            job,
         };
 
         // Handshake with protocol-version negotiation, identical in spirit to the
@@ -2142,7 +2323,7 @@ impl McpManager {
                 if self.configs.lock().await.contains_key(server_name) {
                     let cause =
                         anyhow::anyhow!("MCP server {} has no live connection", server_name);
-                    self.reconnect_if_needed(server_name, &cause).await?
+                    SlotLease::new(self.reconnect_if_needed(server_name, &cause).await?)
                 } else {
                     return Err(anyhow::anyhow!("MCP server not connected: {}", server_name));
                 }
@@ -2196,6 +2377,9 @@ impl McpManager {
         slot: &Arc<ConnectionSlot>,
         params: serde_json::Value,
     ) -> anyhow::Result<McpCallResult> {
+        // 先记「正在用」，再发 RPC：空闲判定绝不能把一次进行中的调用当成空闲。
+        slot.last_used_ms
+            .store(idle_clock_ms(), std::sync::atomic::Ordering::SeqCst);
         let result = {
             let mut conn = slot.conn.lock().await;
             Self::rpc(&mut conn, "tools/call", params).await

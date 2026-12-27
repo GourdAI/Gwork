@@ -153,6 +153,7 @@
 '/js/app-settings.js',
 '/js/app-settings-general.js',
 '/js/app-account.js',            // 账号入口（登录/注册/登出），纯 IPC，无 /web 请求
+        '/js/app-subscription.js',       // 订阅套餐（查看 + 余额/在线支付），纯 IPC
         '/js/app-settings-appearance.js',
         '/js/app-settings-permission.js',
         '/js/app-settings-mcp.js',   // 内含唯一的 window.McpAuth 定义（认证层须早于市场页）

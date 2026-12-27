@@ -177,7 +177,7 @@ function renderAttachmentsWrap(wrap) {
         // 文件与图片统一为 60px 方形瓦片（样式见 .attachment-item-file）；名称/类型不再加徽标，
         // 全名走 title 悬浮提示
         if (item.type === 'image') {
-            $(el).html('<img src="' + item.dataUrl + '" title="' + escapeHtml(item.name) + '"/>'
+            $(el).html('<img src="' + item.dataUrl + '" decoding="async" title="' + escapeHtml(item.name) + '"/>'
                 + '<button class="attachment-item-remove" data-idx="' + i + '">&times;</button>');
         } else {
             $(el).html('<div class="attachment-item-file" title="' + escapeHtml(item.name) + '">'
@@ -2263,6 +2263,7 @@ function upgradeQueueThumbs($list, sessionId) {
             if (meta && meta.dataUrl) {
                 var img = document.createElement('img');
                 img.className = 'queue-attach-img';
+                img.decoding = 'async';
                 img.src = meta.dataUrl;
                 img.alt = meta.name || '';
                 img.title = meta.name || '';

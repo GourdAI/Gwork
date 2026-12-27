@@ -5,7 +5,7 @@
 			<rice-avatar :src="logoSrc" size="46px" mode="aspectFit"></rice-avatar>
 			<view class="ab-card__tx">
 				<text class="ab-card__name">GWork</text>
-				<text class="ab-card__slogan">{{ t('about.slogan') }} · v{{ VERSION }}</text>
+				<text class="ab-card__slogan">{{ t('about.slogan') }} · v{{ appVersion }}</text>
 			</view>
 			<text class="ab-card__site" @click="onSite">{{ t('about.site') }}</text>
 		</view>
@@ -54,9 +54,18 @@
 		(e: 'close'): void
 	}>()
 
-	// 版本号取原生运行时 versionName（manifest），避免手写常量与实际包版本漂移；
-	// H5 预览无 plus 全局，回退占位值（check-uvue 不处理条件编译，故用运行时判断而非 #ifdef）
-	const VERSION: string = (typeof plus !== 'undefined') ? plus.runtime.version : '0.0.0'
+	// 版本号取原生运行时 versionName（manifest），避免手写常量与实际包版本漂移。
+	// 【2026-12-24 修正】旧实现读 `plus.runtime.version`：plus 是 H5+ 的全局对象，
+	// uni-app x App 端根本不存在它，`typeof plus !== 'undefined'` 恒为假 → 版本号在
+	// 任何包里都显示 v0.0.0。改用 uni.getSystemInfo 的 appVersion（App 端即 manifest
+	// 的 versionName）；H5 预览无该字段时保持占位值。
+	const appVersion: Ref<string> = ref<string>('0.0.0')
+	uni.getSystemInfo({
+		success: (res: GetSystemInfoResult): void => {
+			const v = res.appVersion
+			if (typeof v === 'string' && (v as string).length > 0) appVersion.value = v as string
+		}
+	})
 
 	const { isDark } = useTheme()
 

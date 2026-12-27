@@ -8,7 +8,7 @@
 			<!-- 头部：图标 + 名称 + 作者 -->
 			<view class="skdet__head">
 				<view class="skdet__logo">
-					<rice-image v-if="detail.iconUrl.length > 0" :src="detail.iconUrl" width="52px" height="52px"
+					<rice-image v-if="isDisplayableIcon(detail.iconUrl)" :src="detail.iconUrl" width="52px" height="52px"
 						:radius="14" :show-error="true" error-icon="app" icon-size="24px"></rice-image>
 					<text v-else class="skdet__logo-letter">{{ firstLetter(detail.displayName) }}</text>
 				</view>
@@ -74,6 +74,7 @@
 	import AppSheet from '@/components/app-sheet/app-sheet.uvue'
 	import AppMdText from '@/components/app-md-text/app-md-text.uvue'
 	import { errorToMessage } from '@/utils/tools.ts'
+	import { isDisplayableIcon } from '@/utils/builtin-icon.ts'
 	import { fetchSkillDetail, installSkill } from '@/utils/gwork-discover.ts'
 	import type { SkillDetail } from '@/utils/gwork-discover.ts'
 
@@ -162,7 +163,7 @@
 		seed.slug = props.slug
 		seed.displayName = props.fallbackName.length > 0 ? props.fallbackName : props.slug
 		seed.summary = props.fallbackSummary
-		seed.iconUrl = props.fallbackIcon
+		seed.iconUrl = isDisplayableIcon(props.fallbackIcon) ? props.fallbackIcon : ''
 		detail.value = seed
 		loadError.value = ''
 		if (props.slug.length === 0) return
@@ -172,7 +173,7 @@
 			if (generation0 != generation) return
 			// 字段兜底：详情缺失的名字/图标退回卡片值
 			if (d.displayName.length === 0) d.displayName = seed.displayName
-			if (d.iconUrl.length === 0) d.iconUrl = seed.iconUrl
+			if (!isDisplayableIcon(d.iconUrl) && isDisplayableIcon(seed.iconUrl)) d.iconUrl = seed.iconUrl
 			detail.value = d
 		} catch (err) {
 			if (generation0 != generation) return

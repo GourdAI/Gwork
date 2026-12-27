@@ -20,11 +20,14 @@
  * cron 采用 Quartz 星期号（1=SUN .. 7=SAT），与桌面端同口径。
  */
 
-/** 执行频率：周期 / 间隔 / 单次 */
-export type ScheduledMode = 'cycle' | 'interval' | 'once'
+/**
+ * 执行频率，与桌面端三档对齐：每天 / 按间隔 / Cron 表达式。
+ * 移动端旧的「周期 / 单次」已去掉：单次 cron 没有年份字段，内核会把它顺延到明年同一日。
+ */
+export type ScheduledMode = 'daily' | 'interval' | 'cron'
 
-/** 周期种类：每天 / 工作日 / 周末 / 周一…周日 */
-export type CycleKind = 'daily' | 'workday' | 'weekend' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun'
+/** 界面星期号：1=周一 … 7=周日（与桌面端 data-day 同口径） */
+export type UiDay = 1 | 2 | 3 | 4 | 5 | 6 | 7
 
 /** 本地「时:分」→ 分钟数；非法输入返回 -1（调用方必须报错而不是静默取默认） */
 export function parseHm(hm: string): number {
@@ -80,18 +83,42 @@ export function quartzDayToJs(day: number): number {
 	return day - 1
 }
 
-/** 周期种类 → 需要命中的 JS 星期号数组（0=SUN..6=SAT） */
-export function cycleDays(kind: CycleKind): number[] {
-	if (kind == 'daily') return [0, 1, 2, 3, 4, 5, 6]
-	if (kind == 'workday') return [1, 2, 3, 4, 5]
-	if (kind == 'weekend') return [0, 6]
-	if (kind == 'mon') return [1]
-	if (kind == 'tue') return [2]
-	if (kind == 'wed') return [3]
-	if (kind == 'thu') return [4]
-	if (kind == 'fri') return [5]
-	if (kind == 'sat') return [6]
-	return [0]
+/** 界面星期号（1=MON..7=SUN）→ JS 星期号（0=SUN..6=SAT）。与桌面端 uiDayToJs 同口径 */
+export function uiDayToJs(day: number): number {
+	return day == 7 ? 0 : day
+}
+
+/** JS 星期号（0=SUN..6=SAT）→ 界面星期号（1=MON..7=SUN） */
+export function jsDayToUi(day: number): number {
+	return day == 0 ? 7 : day
+}
+
+/**
+ * 归一化界面星期集合：只留 1..7、去重、按周一到周日排序。
+ * 空集与全集在 cron 里都是「每天」（`*`），但界面上要能区分「用户一个都没点」和「全选」，
+ * 所以这里不把空集补成全集 —— 补全是调用方的事（新建默认全选）。
+ */
+export function normalizeUiDays(days: number[]): number[] {
+	const out: number[] = []
+	for (let i = 0; i < days.length; i++) {
+		const d: number = days[i]
+		if (d < 1 || d > 7) continue
+		let dup: boolean = false
+		for (let j = 0; j < out.length; j++) {
+			if (out[j] == d) { dup = true; break }
+		}
+		if (!dup) out.push(d)
+	}
+	out.sort((a: number, b: number): number => a - b)
+	return out
+}
+
+/** 界面星期集合 → JS 星期集合（0=SUN..6=SAT），交给 utcDayFieldOf */
+export function uiDaysToJs(days: number[]): number[] {
+	const clean: number[] = normalizeUiDays(days)
+	const out: number[] = []
+	for (let i = 0; i < clean.length; i++) out.push(uiDayToJs(clean[i]))
+	return out
 }
 
 /**
@@ -145,13 +172,17 @@ export function localDaysOfQuartzField(dow: string, localMinutes: number): numbe
 	return out
 }
 
-/** 周期模式 cron：`0 分 时 ? * 星期`（UTC 时分） */
-export function buildCycleCron(kind: CycleKind, hm: string): string {
+/**
+ * 每天/每周 cron：`0 分 时 ? * 星期`（UTC 时分）。
+ * uiDays 是界面星期号（1=MON..7=SUN）；空集或全集都写成 `*`（与桌面端 buildDailyCron 同口径：
+ * 一个都没选 = 每天，而不是拒绝保存）。非法时刻返回空串，调用方必须报错。
+ */
+export function buildDailyCron(hm: string, uiDays: number[]): string {
 	const localMinutes: number = parseHm(hm)
 	if (localMinutes < 0) return ''
 	const utcMinutes: number = localHmToUtcMinutes(hm)
 	if (utcMinutes < 0) return ''
-	const dayField: string = utcDayFieldOf(cycleDays(kind), localMinutes)
+	const dayField: string = utcDayFieldOf(uiDaysToJs(uiDays), localMinutes)
 	if (dayField.length == 0) return ''
 	return '0 ' + (utcMinutes % 60).toString() + ' ' + Math.floor(utcMinutes / 60).toString() + ' ? * ' + dayField
 }
@@ -171,37 +202,15 @@ export function intervalIsExact(minutes: number): boolean {
 /**
  * 间隔模式 cron：N < 60 用分钟位步进，N ≥ 60（且整除 60）用小时位步进；
  * **不能精确表达就返回空串**（调用方必须报错，不得退化成「没 cron 的间隔任务」）。
+ * uiDays 是界面星期号（1=MON..7=SUN）；空集或全集 = 每天。
  * 间隔模式下时刻不固定，星期边界按本地 00:00 换算（与桌面端同口径）。
  */
-export function buildIntervalCron(minutes: number, kind: CycleKind): string {
+export function buildIntervalCron(minutes: number, uiDays: number[]): string {
 	if (!intervalIsExact(minutes)) return ''
-	const dayField: string = utcDayFieldOf(cycleDays(kind), 0)
+	const dayField: string = utcDayFieldOf(uiDaysToJs(uiDays), 0)
 	if (dayField.length == 0) return ''
 	if (minutes < 60) return '0 */' + minutes.toString() + ' * ? * ' + dayField
 	return '0 0 */' + (minutes / 60).toString() + ' ? * ' + dayField
-}
-
-/**
- * 单次模式 cron：`0 分 时 日 月 ?`（UTC）。
- * 本地日期可能跨到 UTC 的前一天/后一天，因此「日」「月」取换算后的 UTC 值。
- */
-export function buildOnceCron(dateStr: string, hm: string): string {
-	const minutes: number = parseHm(hm)
-	if (minutes < 0) return ''
-	const parts: string[] = dateStr.split('-')
-	if (parts.length != 3) return ''
-	const y: number = parseInt(parts[0])
-	const mo: number = parseInt(parts[1])
-	const d: number = parseInt(parts[2])
-	if (isNaN(y) || isNaN(mo) || isNaN(d)) return ''
-	if (mo < 1 || mo > 12 || d < 1 || d > 31) return ''
-	const local: Date = new Date(y, mo - 1, d, Math.floor(minutes / 60), minutes % 60, 0, 0)
-	if (isNaN(local.getTime())) return ''
-	// new Date 会把 2026-13-01 / 2026-02-30 归一化成别的日子：必须校验没跑月/日，
-	// 否则用户选了个不存在的日期会静默建出一个在别的日子触发的任务。
-	if (local.getFullYear() != y || local.getMonth() + 1 != mo || local.getDate() != d) return ''
-	return '0 ' + local.getUTCMinutes().toString() + ' ' + local.getUTCHours().toString() + ' ' +
-		local.getUTCDate().toString() + ' ' + (local.getUTCMonth() + 1).toString() + ' ?'
 }
 
 /** 本地日期「YYYY-MM-DD」+ 时刻（时:分:秒）→ RFC3339（UTC） */
@@ -253,123 +262,119 @@ export function nowLocalHm(): string {
 
 /* ---------------- 反解析（列表展示用） ---------------- */
 
-/** cron 反解析结果；无法识别时各字段为空，调用方回落到间隔文案 */
+/**
+ * cron 反解析结果。与桌面端 parseCron 同口径：
+ *   mode = 'none'     空串：内核按 intervalMinutes 跑的纯间隔任务
+ *          'daily'    `0 m h ? * DOW` → hm / days 已换算回本地
+ *          'interval' 分钟步进或小时步进
+ *          'raw'      其它（含无法精确表达的旧表达式、单次的「日 月」表达式）：原样交给 Cron 页签
+ * days 是界面星期号（1=MON..7=SUN）；空集表示「每天」（`*` / `?` / 7 天全集都收成空集，
+ * 界面按「全选」画，与桌面端 applyJsDays 一致）。
+ */
 export type CronShape = {
-	/** 'cycle' | 'interval' | 'once' | '' */
 	mode: string
-	/** 周期种类；空串 = 未能识别 */
-	kind: string
-	/** 本地「HH:mm」（cycle / once 有值） */
+	/** 本地「HH:mm」（daily 有值） */
 	hm: string
-	/** 本地「YYYY-MM-DD」（once 有值） */
-	date: string
+	/** 界面星期号 1=MON..7=SUN；空集 = 每天 */
+	days: number[]
 	/** 间隔分钟（interval 有值） */
 	minutes: number
+	/** 原表达式（raw 时原样回填输入框） */
+	raw: string
 }
 
 function emptyShape(): CronShape {
-	return { mode: '', kind: '', hm: '', date: '', minutes: 0 }
+	return { mode: 'none', hm: '', days: [], minutes: 0, raw: '' }
+}
+
+function rawShape(cron: string): CronShape {
+	return { mode: 'raw', hm: '', days: [], minutes: 0, raw: cron }
+}
+
+/** 纯整数且落在 [lo, hi]；带前导符号 / 小数 / 空串一律 false（不猜） */
+function isPlainInt(s: string, lo: number, hi: number): boolean {
+	if (s.length == 0) return false
+	for (let i = 0; i < s.length; i++) {
+		const c: number = s.charCodeAt(i)
+		if (c < 48 || c > 57) return false
+	}
+	const n: number = parseInt(s)
+	return n >= lo && n <= hi
+}
+
+/** 星期字段只接受 `*` / `?` / 1..7 的逗号列表，否则按 raw 处理 */
+function isSimpleDayField(dow: string): boolean {
+	if (dow == '*' || dow == '?') return true
+	const items: string[] = dow.split(',')
+	if (items.length == 0) return false
+	for (let i = 0; i < items.length; i++) {
+		if (!isPlainInt(items[i], 1, 7)) return false
+	}
+	return true
+}
+
+/**
+ * UTC 星期字段 → 界面星期号。
+ * `*` / `?` / 7 天全集都收成空集：界面按「全选 = 每天」画，与桌面端 applyJsDays 一致。
+ * 不能完整还原（字段里的星期号换算后对不上 1..7）时返回 null，调用方必须按 raw 处理，不许猜。
+ */
+function uiDaysOfQuartzField(dow: string, localMinutes: number): number[] | null {
+	if (dow == '*' || dow == '?') return []
+	const local: number[] = localDaysOfQuartzField(dow, localMinutes)
+	if (local.length == 0 || local.length == 7) return []
+	const out: number[] = []
+	for (let i = 0; i < local.length; i++) out.push(jsDayToUi(local[i]))
+	out.sort((a: number, b: number): number => a - b)
+	// 换算回来的天数必须和字段里的项数一致，否则这个字段不是「简单星期列表」
+	const items: string[] = dow.split(',')
+	if (out.length != items.length) return null
+	return out
 }
 
 /**
  * 把 cron 反解析成「用户能看懂的调度」。
- * 任何格式不符都返回空 shape（而不是猜一个像样的默认值）——
- * 展示错的触发时间比展示原始表达式更危险。
+ * 与桌面端 parseCron 同一口径：认不出来就返回 raw（原样交给 Cron 页签），
+ * 绝不猜一个像样的默认值 —— 展示错的触发时间比展示原始表达式更危险。
+ *
+ * 单次表达式（`0 m h D M ?`）也归 raw：它没有年份字段，内核会顺延到明年同一日，
+ * 移动端不再提供「单次」档，编辑时原样留在 Cron 页签，用户不改就不会被改写。
  */
 export function parseCron(cron: string): CronShape {
-	const shape: CronShape = emptyShape()
 	const trimmed: string = cron.trim()
-	if (trimmed.length == 0) return shape
+	if (trimmed.length == 0) return emptyShape()
 	const parts: string[] = trimmed.split(/\s+/)
-	if (parts.length < 6) return shape
-	const sec: string = parts[0]
+	if (parts.length != 6 || parts[0] != '0') return rawShape(trimmed)
 	const min: string = parts[1]
 	const hour: string = parts[2]
 	const dom: string = parts[3]
 	const month: string = parts[4]
 	const dow: string = parts[5]
-	if (sec != '0') return shape
+	if (month != '*' && month != '?') return rawShape(trimmed)
+	if (dom != '?' && dom != '*') return rawShape(trimmed)
+	if (!isSimpleDayField(dow)) return rawShape(trimmed)
+	const dayPart: string = dow == '?' ? '*' : dow
 
-	// 间隔（分钟位步进）：`0 */N * ? * DOW`
-	if (min.startsWith('*/') && hour == '*') {
-		if (dom != '?' && dom != '*') return shape
-		if (month != '*' && month != '?') return shape
-		const n: number = parseInt(min.substring(2))
-		if (isNaN(n) || n <= 0) return shape
-		// 不能精确表达的旧表达式（如 `0 */45 * ? * *`：实际是 45/15 分钟交替）一律不认 ——
-		// 展示成「每 45 分钟」等于骗用户，让它回落到原始表达式展示。
-		if (!intervalIsExact(n)) return shape
-		shape.mode = 'interval'
-		shape.minutes = n
-		// 间隔模式的星期边界按本地 00:00 换算，与 buildIntervalCron 同口径
-		shape.kind = kindOfUtcDayField(dow, 0)
-		return shape
-	}
-
-	// 间隔（小时位步进）：`0 0 */H ? * DOW`（N ≥ 60 且整除 60 的间隔走这里）
+	// 小时位步进：`0 0 */H ? * DOW`（H 必须整除 24）
 	if (min == '0' && hour.startsWith('*/')) {
-		if (dom != '?' && dom != '*') return shape
-		if (month != '*' && month != '?') return shape
-		const hStep: number = parseInt(hour.substring(2))
-		if (isNaN(hStep) || hStep <= 0) return shape
-		if (!intervalIsExact(hStep * 60)) return shape
-		shape.mode = 'interval'
-		shape.minutes = hStep * 60
-		shape.kind = kindOfUtcDayField(dow, 0)
-		return shape
+		const hs: string = hour.substring(2)
+		if (!isPlainInt(hs, 1, 24) || !intervalIsExact(parseInt(hs) * 60)) return rawShape(trimmed)
+		const days: number[] | null = uiDaysOfQuartzField(dayPart, 0)
+		if (days == null) return rawShape(trimmed)
+		return { mode: 'interval', hm: '', days: days, minutes: parseInt(hs) * 60, raw: trimmed }
 	}
-
-	const m: number = parseInt(min)
-	const h: number = parseInt(hour)
-	if (isNaN(m) || isNaN(h) || m < 0 || m > 59 || h < 0 || h > 23) return shape
-
-	// 单次：`0 m h D M ?`（末位必须 `?`，与内核 cron 解析器一致）
-	if (dom != '?' && dom != '*' && month != '*' && month != '?') {
-		if (dow != '?') return shape
-		const d: number = parseInt(dom)
-		const mo: number = parseInt(month)
-		if (isNaN(d) || isNaN(mo) || d < 1 || d > 31 || mo < 1 || mo > 12) return shape
-		// cron 里没有年份：取「今年」的 UTC 时刻再转本地显示。年跨度（12-31 本地 → 次年 1-1 UTC）
-		// 只会影响展示年份，不影响「哪一天哪个钟点触发」的语义。
-		const now: Date = new Date()
-		const utc: Date = new Date(Date.UTC(now.getUTCFullYear(), mo - 1, d, h, m, 0, 0))
-		if (isNaN(utc.getTime())) return shape
-		// Date.UTC 会把 2 月 30 日归一化成 3 月 1 日：必须校验归一化后没跑月/日
-		if (utc.getUTCMonth() + 1 != mo || utc.getUTCDate() != d) return shape
-		shape.mode = 'once'
-		shape.hm = formatHm(utc.getHours() * 60 + utc.getMinutes())
-		shape.date = utc.getFullYear().toString() + '-' +
-			(utc.getMonth() + 1 < 10 ? '0' : '') + (utc.getMonth() + 1).toString() + '-' +
-			(utc.getDate() < 10 ? '0' : '') + utc.getDate().toString()
-		return shape
+	// 分钟位步进：`0 */N * ? * DOW`。不能精确表达的旧表达式（`0 */45` 是 45/15 交替）一律不认。
+	if (min.startsWith('*/') && hour == '*') {
+		const ns: string = min.substring(2)
+		if (!isPlainInt(ns, 1, 59) || !intervalIsExact(parseInt(ns))) return rawShape(trimmed)
+		const days: number[] | null = uiDaysOfQuartzField(dayPart, 0)
+		if (days == null) return rawShape(trimmed)
+		return { mode: 'interval', hm: '', days: days, minutes: parseInt(ns), raw: trimmed }
 	}
-
-	if (dom != '?' && dom != '*') return shape
-	shape.mode = 'cycle'
-	shape.hm = utcMinutesToLocalHm(h * 60 + m)
-	shape.kind = kindOfUtcDayField(dow, parseHm(shape.hm))
-	return shape
-}
-
-/**
- * UTC Quartz 星期字段 → 周期种类。
- * 与 utcDayFieldOf 互逆（同一个本地时刻下两者一一对应），先把 UTC 星期换算回
- * 本地星期集合再判形态；换算结果不是任何已知形态时返回空串，由调用方回落原文案。
- */
-export function kindOfUtcDayField(dow: string, localMinutes: number): string {
-	if (dow == '*' || dow == '?') return 'daily'
-	const items: string[] = dow.split(',')
-	for (let i = 0; i < items.length; i++) {
-		const q: number = parseInt(items[i])
-		if (isNaN(q) || q < 1 || q > 7) return ''
-	}
-	const local: number[] = localDaysOfQuartzField(dow, localMinutes)
-	if (local.length == 7) return 'daily'
-	const names: string[] = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
-	if (local.length == 1) return names[local[0]]
-	const hasSun: boolean = local.indexOf(0) >= 0
-	const hasSat: boolean = local.indexOf(6) >= 0
-	if (local.length == 5 && !hasSun && !hasSat) return 'workday'
-	if (local.length == 2 && hasSun && hasSat) return 'weekend'
-	return ''
+	// 每天/每周：必须是「点」（列表 / 区间 / 步进一律交给 raw，不猜）
+	if (!isPlainInt(min, 0, 59) || !isPlainInt(hour, 0, 23)) return rawShape(trimmed)
+	const utcMinutes: number = parseInt(hour) * 60 + parseInt(min)
+	const hm: string = utcMinutesToLocalHm(utcMinutes)
+	const days: number[] | null = uiDaysOfQuartzField(dayPart, parseHm(hm))
+	if (days == null) return rawShape(trimmed)
+	return { mode: 'daily', hm: hm, days: days, minutes: 0, raw: trimmed }
 }

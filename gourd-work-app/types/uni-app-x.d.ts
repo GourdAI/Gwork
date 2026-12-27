@@ -14,7 +14,7 @@
  *   存储 getStorageSync / setStorageSync / removeStorageSync
  *   请求 request、WebSocket connectSocket
  *   界面 showToast / showModal / getElementById / loadFontFace / exit
- *   路由 navigateTo / navigateBack / reLaunch / chooseImage
+ *   路由 navigateTo / navigateBack / reLaunch / chooseImage / openURL
  *   主题 getSystemInfo / setAppTheme / onAppThemeChange / onHostThemeChange
  *   窗口 getWindowInfo / onWindowResize
  */
@@ -211,6 +211,8 @@ declare const uni: {
 	getFileSystemManager(): UniFileSystemManager
 	arrayBufferToBase64(buffer: ArrayBuffer): string
 	setClipboardData(options: { data: string; showToast?: boolean; success?: (res: any) => void; fail?: (err: any) => void; complete?: (res: any) => void; [k: string]: any }): void
+	/** 打开外部链接（支付收银台）。仅接受调用方已校验的 http(s) 地址。 */
+	openURL(options: { url: string; success?: (res: any) => void; fail?: (err: any) => void; complete?: (res: any) => void; [k: string]: any }): void
 
 	getSystemInfo(options: {
 		success?: (res: GetSystemInfoResult) => void

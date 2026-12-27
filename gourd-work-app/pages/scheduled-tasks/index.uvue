@@ -102,7 +102,6 @@
 			:connector-states="scheduledConnectors"
 			:editing="editingId.length > 0" :initial-name="editName" :initial-prompt="editPrompt"
 			:initial-cron="editCron" :initial-interval-minutes="editInterval"
-			:initial-start-date="editStartDate" :initial-end-date="editEndDate"
 			@close="onCloseCreate" @submit="onSubmitCreate" @open-model="onOpenScheduledModel"
 			@open-plus="onOpenScheduledPlus"></app-scheduled-task-sheet>
 
@@ -154,7 +153,7 @@
 		fetchScheduledTasks, removeScheduledTask, triggerScheduledTask, addScheduledTask, updateScheduledTask, toggleScheduledTask
 	} from '@/utils/gwork-discover.ts'
 	import type { ScheduledTaskRow, NewScheduledTask } from '@/utils/gwork-discover.ts'
-	import { parseCron, rfc3339ToLocalDate } from '@/utils/scheduled-schedule.ts'
+	import { parseCron } from '@/utils/scheduled-schedule.ts'
 	import type { CronShape } from '@/utils/scheduled-schedule.ts'
 
 	const { themeClass } = useTheme()
@@ -213,8 +212,6 @@
 	const editPrompt: Ref<string> = ref<string>('')
 	const editCron: Ref<string> = ref<string>('')
 	const editInterval: Ref<number> = ref<number>(0)
-	const editStartDate: Ref<string> = ref<string>('')
-	const editEndDate: Ref<string> = ref<string>('')
 
 	/** 新建任务的模型 / 思考 / 上下文（与输入框同一套 app-model-sheet，受控模式，
 	 *  只写本次任务、绝不动当前聊天会话的选择；空串 = 跟随默认，与桌面端同义） */
@@ -346,46 +343,34 @@
 		return task.name.length > 0 ? task.name : task.prompt
 	}
 
-	/** 触发方式文案：cron 优先（反解析成用户能看懂的形态），无法识别才回落原文 */
+	/** 触发方式文案：cron 优先（反解析成用户能看懂的形态），无法识别才回落原文。
+	 *  星期集合与桌面端同一口径：空集 = 每天（不追加星期），否则按周一到周日列出。 */
 	function scheduleText(task: ScheduledTaskRow): string {
 		if (task.cron.length > 0) {
 			const shape: CronShape = parseCron(task.cron)
-			if (shape.mode === 'cycle') {
-				return t(cycleLabelKey(shape.kind)) + ' ' + shape.hm
+			if (shape.mode === 'daily') {
+				return dayText(shape.days) + ' ' + shape.hm
 			}
 			if (shape.mode === 'interval') {
-				return t('scheduled.everyMinutes', { n: shape.minutes.toString() }) + cycleSuffix(shape.kind)
+				let text: string = t('scheduled.everyMinutes', { n: shape.minutes.toString() })
+				if (shape.days.length > 0) text += ' · ' + dayText(shape.days)
+				return text
 			}
-			if (shape.mode === 'once') {
-				return t('scheduled.onceAt', { date: shape.date, time: shape.hm })
-			}
-			// 反解析不出来：宁可直接给原始表达式，也不编一个错的触发时间
+			// raw（含旧的单次「日 月」表达式）：宁可给原始表达式，也不编一个错的触发时间
 			return task.cron
 		}
 		return t('scheduled.everyMinutes', { n: task.intervalMinutes.toString() })
 	}
 
-	function cycleLabelKey(kind: string): string {
-		const map: Record<string, string> = {
-			daily: 'scheduled.cycleDaily',
-			workday: 'scheduled.cycleWorkday',
-			weekend: 'scheduled.cycleWeekend',
-			mon: 'scheduled.cycleMon',
-			tue: 'scheduled.cycleTue',
-			wed: 'scheduled.cycleWed',
-			thu: 'scheduled.cycleThu',
-			fri: 'scheduled.cycleFri',
-			sat: 'scheduled.cycleSat',
-			sun: 'scheduled.cycleSun'
+	/** 界面星期号（1=周一 … 7=周日）→ 文案；空集 = 每天 */
+	function dayText(days: number[]): string {
+		if (days.length === 0) return t('scheduled.modeDaily')
+		let text: string = ''
+		for (let i = 0; i < days.length; i++) {
+			if (i > 0) text += '、'
+			text += t('scheduled.weekday' + days[i].toString())
 		}
-		const key: string | undefined = map[kind]
-		return key != null ? key : 'scheduled.cycleDaily'
-	}
-
-	/** 间隔模式的星期后缀；每天（kind 为空或 daily）不加后缀 */
-	function cycleSuffix(kind: string): string {
-		if (kind.length === 0 || kind === 'daily') return ''
-		return ' · ' + t(cycleLabelKey(kind))
+		return text
 	}
 
 	/** 相对时间（分钟/小时/天前）：与桌面 app-automation formatAgo 同口径的移动端简版 */
@@ -536,8 +521,6 @@
 		scheduledSkills.value = split.ids
 		editCron.value = task.cron
 		editInterval.value = task.intervalMinutes
-		editStartDate.value = rfc3339ToLocalDate(task.startAt)
-		editEndDate.value = rfc3339ToLocalDate(task.expireAt)
 		// 任务级模型 / 思考 / 上下文：原样回填（空值 = 跟随默认，与新建同义）
 		scheduledModel.value = task.modelName
 		scheduledThink.value = task.thinkingDepth

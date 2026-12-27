@@ -7,7 +7,10 @@
  *  2) 星期字段跨日换算（本地周一凌晨 = UTC 周日）；
  *  3) cron → 展示形态的往返一致性（build → parse 必须还原出同一个本地星期集合）；
  *  4) 非法输入必须被拒绝而不是退化成「像样的默认值」；
- *  5) 有效期日期 → RFC3339（结束日必须是当天 23:59:59 本地）。
+ *  5) 有效期日期 → RFC3339（表单已不再提交有效期，但换算函数仍在，不能坏）。
+ *
+ * 【2026-12-24】与桌面端对齐：星期从「每天/工作日/周末/周几」单选改成任意多选集合
+ * （界面星期号 1=周一 … 7=周日），单次档去掉（那种 cron 没有年份字段，归 raw）。
  *
  * 运行：node build/verify-loop-schedule.cjs
  */
@@ -34,6 +37,12 @@ function check(name, fn) {
 	passed++;
 	console.log('  ok - ' + name);
 }
+
+/** 界面星期号（1=周一 … 7=周日），与桌面端 data-day 同口径 */
+const ALL = [1, 2, 3, 4, 5, 6, 7];
+const WORKDAY = [1, 2, 3, 4, 5];
+const WEEKEND = [6, 7];
+const MON = [1];
 
 console.log('[scheduled-schedule]');
 
@@ -64,6 +73,13 @@ check('本地时:分 → UTC 分钟（含跨日回绕）', () => {
 	assert.equal(S.utcMinutesToLocalHm(S.localHmToUtcMinutes('02:00')), '02:00');
 });
 
+check('uiDayToJs / jsDayToUi 与桌面端同口径（7=周日 ↔ 0=SUN）', () => {
+	assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map(S.uiDayToJs), [1, 2, 3, 4, 5, 6, 0]);
+	assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(S.jsDayToUi), [7, 1, 2, 3, 4, 5, 6]);
+	assert.deepEqual(S.normalizeUiDays([3, 1, 3, 8, 0, 7]), [1, 3, 7]);
+	assert.deepEqual(S.normalizeUiDays([]), []);
+});
+
 check('星期字段：本地日 → Quartz 号是单射', () => {
 	// 固定一个本地时刻，7 个本地日必须映射到 7 个互不相同的 UTC 星期号，
 	// 否则 localDaysOfQuartzField 无法作为它的逆。
@@ -74,46 +90,61 @@ check('星期字段：本地日 → Quartz 号是单射', () => {
 	}
 });
 
-check('星期字段 ↔ 本地星期集合 互逆', () => {
+check('星期字段 ↔ 界面星期集合 互逆（含任意子集）', () => {
+	const sets = [ALL, WORKDAY, WEEKEND, MON, [1, 3, 5], [2, 4], [7], []];
 	for (const minutes of [0, 9 * 60, 20 * 60 + 13]) {
-		for (const kind of ['daily', 'workday', 'weekend', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']) {
-			const days = S.cycleDays(kind);
-			const field = S.utcDayFieldOf(days, minutes);
-			const back = S.localDaysOfQuartzField(field, minutes).sort((a, b) => a - b);
-			assert.deepEqual(back, days.slice().sort((a, b) => a - b), kind + ' @' + minutes);
+		for (const days of sets) {
+			const field = S.utcDayFieldOf(S.uiDaysToJs(days), minutes);
+			const back = S.localDaysOfQuartzField(field, minutes).map(S.jsDayToUi).sort((a, b) => a - b);
+			const expect = days.length === 0 || days.length === 7 ? ALL.slice() : days.slice().sort((a, b) => a - b);
+			assert.deepEqual(back, expect, JSON.stringify(days) + ' @' + minutes + ' field=' + field);
 		}
 	}
 });
 
-check('buildCycleCron 结构与往返解析', () => {
-	const cron = S.buildCycleCron('daily', '20:13');
+check('buildDailyCron 结构与往返解析（空集 = 每天，与桌面端一致）', () => {
+	const cron = S.buildDailyCron('20:13', ALL);
 	assert.match(cron, /^0 \d{1,2} \d{1,2} \? \* /);
 	const shape = S.parseCron(cron);
-	assert.equal(shape.mode, 'cycle');
-	assert.equal(shape.kind, 'daily');
+	assert.equal(shape.mode, 'daily');
+	assert.deepEqual(shape.days, [], '7 天全集必须收成空集（界面按全选画）');
 	assert.equal(shape.hm, '20:13', '必须还原成本地时刻');
 
-	const workday = S.parseCron(S.buildCycleCron('workday', '09:30'));
-	assert.equal(workday.kind, 'workday');
+	// 一个都没选 = 每天，不是拒绝保存
+	const none = S.parseCron(S.buildDailyCron('09:30', []));
+	assert.equal(none.mode, 'daily');
+	assert.deepEqual(none.days, []);
+	assert.equal(none.hm, '09:30');
+
+	const workday = S.parseCron(S.buildDailyCron('09:30', WORKDAY));
+	assert.deepEqual(workday.days, WORKDAY);
 	assert.equal(workday.hm, '09:30');
 
-	const monday = S.parseCron(S.buildCycleCron('mon', '02:00'));
-	assert.equal(monday.kind, 'mon', '本地周一凌晨跨到 UTC 周日时也必须还原成周一');
+	const monday = S.parseCron(S.buildDailyCron('02:00', MON));
+	assert.deepEqual(monday.days, MON, '本地周一凌晨跨到 UTC 周日时也必须还原成周一');
 	assert.equal(monday.hm, '02:00');
 
+	// 任意子集（旧的单选档表达不了的「周一+周三+周五」）必须原样往返
+	const odd = S.parseCron(S.buildDailyCron('18:00', [1, 3, 5]));
+	assert.deepEqual(odd.days, [1, 3, 5]);
+	assert.equal(odd.hm, '18:00');
+
 	// 非法时刻 → 空串（调用方必须报错，不能悄悄建一个间隔任务）
-	assert.equal(S.buildCycleCron('daily', 'nope'), '');
+	assert.equal(S.buildDailyCron('nope', ALL), '');
+	assert.equal(S.buildDailyCron('24:00', ALL), '');
 });
 
-check('buildIntervalCron / parse 往返', () => {
-	const cron = S.buildIntervalCron(30, 'workday');
-	assert.equal(cron, '0 */30 * ? * ' + S.utcDayFieldOf(S.cycleDays('workday'), 0));
+check('buildIntervalCron / parse 往返（星期按本地 00:00 换算）', () => {
+	const cron = S.buildIntervalCron(30, WORKDAY);
+	assert.equal(cron, '0 */30 * ? * ' + S.utcDayFieldOf(S.uiDaysToJs(WORKDAY), 0));
 	const shape = S.parseCron(cron);
 	assert.equal(shape.mode, 'interval');
 	assert.equal(shape.minutes, 30);
-	assert.equal(shape.kind, 'workday');
-	assert.equal(S.buildIntervalCron(0, 'daily'), '');
-	assert.equal(S.buildIntervalCron(-5, 'daily'), '');
+	assert.deepEqual(shape.days, WORKDAY);
+	assert.equal(S.buildIntervalCron(0, ALL), '');
+	assert.equal(S.buildIntervalCron(-5, ALL), '');
+	// 空集与全集都是每天
+	assert.equal(S.buildIntervalCron(30, []), S.buildIntervalCron(30, ALL));
 });
 
 check('间隔可精确表达性：只有 cron 能精确表达的间隔才允许落盘', () => {
@@ -124,49 +155,46 @@ check('间隔可精确表达性：只有 cron 能精确表达的间隔才允许�
 	for (const n of [7, 45, 90, 100, 300, 0, -5, 2.5]) assert.equal(S.intervalIsExact(n), false, n + ' 不该被当成可精确表达');
 
 	// N ≥ 60 且整除 60 → 小时位步进；否则分钟位步进
-	assert.equal(S.buildIntervalCron(60, 'daily'), '0 0 */1 ? * *');
-	assert.equal(S.buildIntervalCron(120, 'daily'), '0 0 */2 ? * *');
-	assert.equal(S.buildIntervalCron(1440, 'daily'), '0 0 */24 ? * *');
+	assert.equal(S.buildIntervalCron(60, ALL), '0 0 */1 ? * *');
+	assert.equal(S.buildIntervalCron(120, ALL), '0 0 */2 ? * *');
+	assert.equal(S.buildIntervalCron(1440, ALL), '0 0 */24 ? * *');
 	// 不能精确表达 → 空串（调用方必须报错，绝不悄悄落一个频率不对的表达式）
-	assert.equal(S.buildIntervalCron(90, 'daily'), '');
-	assert.equal(S.buildIntervalCron(45, 'daily'), '');
-	assert.equal(S.buildIntervalCron(7, 'daily'), '');
+	assert.equal(S.buildIntervalCron(90, ALL), '');
+	assert.equal(S.buildIntervalCron(45, ALL), '');
+	assert.equal(S.buildIntervalCron(7, ALL), '');
 
-	// 反解析：小时位步进认得；不能精确表达的旧表达式一律不认（回落原文案展示）
+	// 反解析：小时位步进认得；不能精确表达的旧表达式一律不认（回落原文展示）
 	const hourly = S.parseCron('0 0 */2 ? * *');
 	assert.equal(hourly.mode, 'interval');
 	assert.equal(hourly.minutes, 120);
+	assert.deepEqual(hourly.days, []);
 	for (const raw of ['0 */45 * ? * *', '0 */90 * ? * *', '0 */7 * ? * *', '0 0 */5 ? * *']) {
-		assert.equal(S.parseCron(raw).mode, '', 'must not claim a wrong frequency: ' + raw);
+		assert.equal(S.parseCron(raw).mode, 'raw', 'must not claim a wrong frequency: ' + raw);
+		assert.equal(S.parseCron(raw).raw, raw, 'raw 必须原样带回，交给 Cron 页签');
 	}
 });
 
-check('buildOnceCron 用 UTC 日/月且可往返', () => {
-	const cron = S.buildOnceCron('2026-12-31', '23:30');
-	const parts = cron.split(' ');
-	assert.equal(parts.length, 6);
-	assert.equal(parts[0], '0');
-	assert.equal(parts[5], '?', '单次模式末位必须是 ?');
+check('旧的单次「日 月」表达式归 raw：没有年份字段，不许再当成单次档回填', () => {
+	const cron = '0 30 15 31 12 ?';
 	const shape = S.parseCron(cron);
-	assert.equal(shape.mode, 'once');
-	assert.equal(shape.hm, '23:30');
-	assert.equal(S.buildOnceCron('2026-13-01', '10:00'), '');
-	assert.equal(S.buildOnceCron('bad', '10:00'), '');
+	assert.equal(shape.mode, 'raw');
+	assert.equal(shape.raw, cron);
+	// 2 月 30 日同样是 raw，不能被 Date 归一化成另一个日子再展示
+	assert.equal(S.parseCron('0 0 9 30 2 ?').mode, 'raw');
 });
 
-check('parseCron 对无法识别的表达式返回空 shape', () => {
-	for (const cron of ['', '   ', '0 0 9 ? *', 'not a cron', '5 0 9 ? * *', '0 0 9 1 1 1', '0 */0 * ? * *', '0 99 9 ? * *']) {
+check('parseCron 对无法识别的表达式返回 raw（空串除外）', () => {
+	for (const cron of ['0 0 9 ? *', 'not a cron', '5 0 9 ? * *', '0 0 9 1 1 1', '0 */0 * ? * *', '0 99 9 ? * *', '0 0 9 ? * 1-5']) {
 		const shape = S.parseCron(cron);
-		assert.equal(shape.mode, '', 'must not guess for: "' + cron + '"');
+		assert.equal(shape.mode, 'raw', 'must not guess for: "' + cron + '"');
+		assert.equal(shape.raw, cron.trim());
 	}
+	// 空串是「没有 cron 的纯间隔任务」，不是 raw
+	assert.equal(S.parseCron('').mode, 'none');
+	assert.equal(S.parseCron('   ').mode, 'none');
 });
 
-check('parseCron 拒绝 2 月 30 日这类被 Date 归一化的日期', () => {
-	// Date.UTC(2026, 1, 30) 会被归一化成 3 月 2 日；不校验就会显示成一个不存在的日子
-	assert.equal(S.parseCron('0 0 9 30 2 ?').mode, '');
-});
-
-check('有效期：本地日期 → RFC3339', () => {
+check('有效期换算函数仍在（表单不再提交，但日期工具不能坏）', () => {
 	const start = S.localDateTimeToRfc3339('2026-12-20', '00:00', 0);
 	assert.equal(new Date(start).getHours(), 0);
 	assert.equal(new Date(start).getMinutes(), 0);
@@ -180,23 +208,18 @@ check('有效期：本地日期 → RFC3339', () => {
 	assert.equal(d.getSeconds(), 59);
 	assert.equal(S.localDateTimeToRfc3339('bad', '00:00', 0), '');
 	assert.equal(S.localDateTimeToRfc3339('2026-12-20', 'bad', 0), '');
+	for (const day of ['2026-01-01', '2026-12-31', '2027-03-01']) {
+		assert.equal(S.rfc3339ToLocalDate(S.localDateTimeToRfc3339(day, '00:00', 0)), day);
+	}
+	assert.equal(S.rfc3339ToLocalDate(S.localDateTimeToRfc3339('2026-12-31', '23:59', 59)), '2026-12-31');
+	assert.equal(S.rfc3339ToLocalDate(''), '');
+	assert.equal(S.rfc3339ToLocalDate('   '), '');
+	assert.equal(S.rfc3339ToLocalDate('not-a-time'), '');
 });
 
 check('todayLocal / nowLocalHm 格式', () => {
 	assert.match(S.todayLocal(), /^\d{4}-\d{2}-\d{2}$/);
 	assert.match(S.nowLocalHm(), /^\d{2}:\d{2}$/);
-});
-
-check('rfc3339ToLocalDate：UTC 时刻 → 本地日期（编辑回填有效期用）', () => {
-	// localDateTimeToRfc3339 产出的是 UTC 的 Z 时刻，回填必须按本地时区读回
-	for (const day of ['2026-01-01', '2026-12-31', '2027-03-01']) {
-		assert.equal(S.rfc3339ToLocalDate(S.localDateTimeToRfc3339(day, '00:00', 0)), day);
-	}
-	assert.equal(S.rfc3339ToLocalDate(S.localDateTimeToRfc3339('2026-12-31', '23:59', 59)), '2026-12-31');
-	// 空串 / 非法 → 空串（表单不显示日期，不能回落成今天）
-	assert.equal(S.rfc3339ToLocalDate(''), '');
-	assert.equal(S.rfc3339ToLocalDate('   '), '');
-	assert.equal(S.rfc3339ToLocalDate('not-a-time'), '');
 });
 
 console.log('\nALL PASSED (' + passed + ' checks)');

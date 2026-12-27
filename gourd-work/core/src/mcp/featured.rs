@@ -1442,6 +1442,8 @@ impl CliConnectorManager {
         tokio::task::spawn_blocking(move || kill_process_tree(pid))
             .await
             .ok();
+        // 它正常结束后留下的进程（厂商 CLI 起的本地回调服务等）登记在册，一并收口。
+        crate::mcp::procjob::terminate_survivors(&cli_owner(c.id));
 
         let _ = std::fs::remove_file(state_path(c.id));
         // 删除失败必须让用户知道：否则 UI 显示「已断开」而凭据仍在磁盘上。
@@ -1665,6 +1667,12 @@ pub fn vendor_config_dir(c: &CliConnector) -> PathBuf {
 /// 建一个带 profile 隔离与 Windows 无窗口标志的子进程。
 ///
 /// 隔离变量逐条对齐 veryclaw：厂商 CLI 把凭据写在哪，我们就把它指到哪。
+/// 幸存者登记处用的 owner 前缀：CLI 连接器正常结束后留下的进程（厂商 CLI 起
+/// 的本地回调服务等）按它收口，`disconnect` 时一并终止。
+fn cli_owner(id: &str) -> String {
+    format!("cli:{}", id)
+}
+
 fn build_command(c: &CliConnector, program: &Path, args: &[&str]) -> tokio::process::Command {
     let home = profile_dir(c.id);
     // GUI 宿主：厂商 CLI 是控制台程序，不加 CREATE_NO_WINDOW 每次都弹黑窗。
@@ -2276,6 +2284,11 @@ async fn run_npm_install_attempt(
             *g = Some(id);
         }
     }
+    // 整棵树收进作业对象：应用退出（乃至崩溃 / 被强杀）时句柄由内核关闭，整棵树
+    // 随之终止；取消 / 超时分支由 `kill_registered_tree` 加本函数返回时的 job drop
+    // 兜底（KILL_ON_JOB_CLOSE）。
+    let job = crate::mcp::procjob::JobHandle::adopt(&child);
+    let root_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     // 并发 drain：npm 的 postinstall 输出可能很大，只读 stdout 会双向死锁。
@@ -2324,6 +2337,9 @@ async fn run_npm_install_attempt(
     let stdout_tail = await_drain(out_task).await;
     let stderr_tail = await_drain(err_task).await;
     let _ = mgr;
+    // 正常结束：它故意留下的进程（postinstall 起的本地服务等）过户给登记处 ——
+    // 继续活着，但只活到应用退出为止；树里已经没有活进程时什么都不登记。
+    let _ = crate::mcp::procjob::keep_alive_until_exit(job, root_pid, &cli_owner(c.id));
     Ok(NpmAttempt {
         success: status.success(),
         code: status.code(),
@@ -2473,6 +2489,10 @@ async fn run_cli(
             *g = Some(id);
         }
     }
+    // 整棵树收进作业对象：应用退出（乃至崩溃 / 被强杀）时句柄由内核关闭，整棵树
+    // 随之终止；取消 / 超时 / 非零退出分支由本函数返回时的 job drop 兜底。
+    let job = crate::mcp::procjob::JobHandle::adopt(&child);
+    let root_pid = child.id();
     let stdout = child.stdout.take().ok_or_else(|| "无 stdout".to_string())?;
     let stderr = child.stderr.take();
     // ⚠ 必须把**整个流**读完：`take(N)` 读到上限就停，管道没人排空 → 子进程
@@ -2609,6 +2629,9 @@ async fn run_cli(
             }
         ));
     }
+    // 成功收尾：它故意留下的进程（厂商 CLI 起的本地回调服务等）过户给登记处 ——
+    // 继续活着，但只活到应用退出 / `disconnect` 为止。
+    let _ = crate::mcp::procjob::keep_alive_until_exit(job, root_pid, &cli_owner(c.id));
     // stdout 为空（钉钉 auth login 全程只写 stderr）时用 stderr 兜底：
     // confirmed_authorization 按行找 JSON，混入的提示行会被 first_json_object 跳过；
     // 企微 verify 的 `authorized` 判定是精确行匹配，提示行不会造成假阳性。
@@ -3334,6 +3357,37 @@ pub fn detail(id: &str) -> Option<Value> {
     FEATURED.iter().find(|c| c.id == bare).map(|c| c.detail())
 }
 
+/// 已安装卡片缺图时的目录回查。
+///
+/// 返回 `(中文展示名, logo_url, 中文描述)`。只查远程 MCP 精选表：CLI 形态不进
+/// `mcpServers`，按名回查也不会把企微误安到一条手工 MCP 上。
+///
+/// `marketId` 优先（`featured:<id>` 或裸 id）。旧安装没有 marketId 时，再用落盘名
+/// 对 `server_name` / `id`。两边都空、或都对不上，返回 None——调用方保持字母占位，
+/// 不凭名字猜一张图。
+pub fn catalog_card(
+    market_id: &str,
+    server_name: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let bare = market_id
+        .trim()
+        .strip_prefix("featured:")
+        .unwrap_or(market_id.trim());
+    if !bare.is_empty() {
+        if let Some(c) = FEATURED.iter().find(|c| c.id == bare) {
+            return Some((c.name_zh, c.logo_url, c.desc_zh));
+        }
+    }
+    let name = server_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    FEATURED
+        .iter()
+        .find(|c| c.server_name == name || c.id == name)
+        .map(|c| (c.name_zh, c.logo_url, c.desc_zh))
+}
+
 /// id 是否属于 CLI 形态连接器。
 ///
 /// **install 端点的唯一防线**：CLI 条目不是 MCP 服务，detail 的 `server_config`
@@ -3346,6 +3400,22 @@ pub fn is_cli_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_card_backfills_featured_and_refuses_guesses() {
+        let (name, logo, desc) = catalog_card("featured:tencent-docs", "").expect("by market id");
+        assert_eq!(name, "腾讯文档");
+        assert_eq!(logo, "img/connectors/tencent-docs.png");
+        assert!(!desc.is_empty());
+
+        let by_name = catalog_card("", "tencent-docs").expect("by server name");
+        assert_eq!(by_name.1, "img/connectors/tencent-docs.png");
+
+        // CLI 不进 mcpServers，按名回查不得把企微安到一条同名手工条目上。
+        assert!(catalog_card("featured:wecom", "wecom").is_none());
+        assert!(catalog_card("", "").is_none());
+        assert!(catalog_card("featured:no-such", "also-missing").is_none());
+    }
 
     /// 2026-12-10 用户拍板「只用自管 Node，不混用系统 Node」的钉桩：
     /// npm 解析**只认自管目录**，找不到就代装，绝不回落到 nvm/fnm/官方目录。

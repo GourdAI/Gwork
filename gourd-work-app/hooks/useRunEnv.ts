@@ -17,6 +17,7 @@
 import { computed, ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 import { i18n } from '@/locale/i18n.ts'
+import { hydrateIconUrls } from '@/utils/builtin-icon.ts'
 import { fieldString } from '@/utils/tools.ts'
 import { gworkSignedIn } from '@/utils/gwork-auth.ts'
 import { ensureConnected, request, kernelOk } from '@/utils/gwork-link.ts'
@@ -366,9 +367,19 @@ async function refreshSkills(): Promise<void> {
 			const display: string = fieldString(item, 'displayName').length > 0
 				? fieldString(item, 'displayName')
 				: (fieldString(item, 'title').length > 0 ? fieldString(item, 'title') : id)
-			list.push({ id: id, name: display, desc: fieldString(item, 'description'), badge: badgeOf(display), color: '#6b5bd2' })
+			list.push({
+				id: id,
+				name: display,
+				desc: fieldString(item, 'description'),
+				badge: badgeOf(display),
+				color: '',
+				iconUrl: fieldString(item, 'iconUrl')
+			})
 		}
 		skills.value = list
+		hydrateIconUrls(skills.value, (): void => {
+			skills.value = skills.value.slice()
+		})
 		// 已选技能被卸载/禁用：清掉悬空选择，避免发送 "/不存在" 前缀（多选逐项过滤）
 		const kept: string[] = selectedSkills.value.filter((id: string): boolean => {
 			return list.some((s: SkillOption): boolean => s.id === id)
@@ -400,11 +411,60 @@ async function refreshConnectors(): Promise<void> {
 			if (id.length === 0) continue
 			if (item['enabled'] === false) continue
 			const display: string = fieldString(item, 'displayName').length > 0 ? fieldString(item, 'displayName') : id
-			const rawIconUrl: string = fieldString(item, 'iconUrl')
-			const iconUrl: string = rawIconUrl.indexOf('img/') === 0 ? '/static/' + rawIconUrl : rawIconUrl
-			list.push({ id: id, name: display, desc: fieldString(item, 'description'), enabled: true, color: '#2f7df6', icon: 'link', iconUrl: iconUrl })
+			list.push({
+				id: id,
+				name: display,
+				desc: fieldString(item, 'description'),
+				enabled: true,
+				color: '',
+				icon: 'link',
+				iconUrl: fieldString(item, 'iconUrl')
+			})
 		}
+		// 企微/钉钉/飞书不在 mcpServers 里。桌面选择器把已授权且启用的 CLI 并进来，
+		// 勾选值必须用内核下发的 pick_key，不能自己拼前缀。拉失败只少这几行，不清 MCP。
+		try {
+			const cliBody: ApiBody = await request('GET', '/web/settings/mcp/cli/list', '', '', '', 'application/json')
+			if (devices.activeDeviceId.value !== deviceKey) return
+			if (kernelOk(cliBody)) {
+				const data: ApiBody = cliBody['data'] as ApiBody
+				const clis: any = data != null ? data['connectors'] : null
+				if (clis instanceof Array) {
+					for (let i = 0; i < clis.length; i++) {
+						const cli: ApiBody = clis[i] as ApiBody
+						const pickKey: string = fieldString(cli, 'pick_key')
+						if (pickKey.length === 0) continue
+						if (cli['authorized'] !== true || cli['enabled'] === false) continue
+						let dup: boolean = false
+						for (let j = 0; j < list.length; j++) {
+							if (list[j].id === pickKey) { dup = true; break }
+						}
+						if (dup) continue
+						const zh: string = fieldString(cli, 'chinese_name')
+						const en: string = fieldString(cli, 'name')
+						const display: string = zh.length > 0 ? zh : (en.length > 0 ? en : pickKey)
+						list.push({
+							id: pickKey,
+							name: display,
+							desc: fieldString(cli, 'description'),
+							enabled: true,
+							color: '',
+							icon: 'link',
+							iconUrl: fieldString(cli, 'logo_url')
+						})
+					}
+				}
+			}
+		} catch (_) {
+			// CLI 清单可选：拉不到就只展示 MCP
+		}
+		if (devices.activeDeviceId.value !== deviceKey) return
 		connectors.value = list
+		// img/connectors/*.png 向桌面进程要图，换成本地路径后再显示。不阻塞列表。
+		// 换好后必须换数组引用，否则选择页停在字母。
+		hydrateIconUrls(connectors.value, (): void => {
+			connectors.value = connectors.value.slice()
+		})
 		connectorSelectable.value = true
 		// 会话态回显：/web/chat/models 的 mcpServers（null=从未选过=全不选，桌面同口径）
 		await syncConnectorEcho()

@@ -319,7 +319,12 @@ test('⑱ P1：截图像素必须被回收（旧图每轮请求都整段重放�
     assert.match(compressRs, /fn drop_stale_tool_images\(/, '必须有专门的回收函数');
     // 必须在预算早退**之前**调用：估算对每张图只收 1000 token，而线上真实成本是
     // 几百 KB，所以「估算远低于阈值」的会话也会把请求体撑爆。
-    const body = compressRs.slice(compressRs.indexOf('pub fn compress('), compressRs.indexOf('pub fn compress(') + 2500);
+    //
+    // 锚在真正干活的 `compress_for_model` 上：`compress` 现在只是它的薄封装
+    // （按模型隔离熔断后新增），从封装起算 2500 字符的窗口已经盖不到早退分支。
+    const at = compressRs.indexOf('pub fn compress_for_model(');
+    assert.ok(at > 0, 'compress_for_model 必须存在（compress 的按模型形态）');
+    const body = compressRs.slice(at, at + 2500);
     const dropAt = body.indexOf('drop_stale_tool_images(');
     const earlyReturnAt = body.indexOf('if !force && current <= budget');
     assert.ok(dropAt > 0, '必须在 compress 里被调用');

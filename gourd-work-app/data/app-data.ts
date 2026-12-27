@@ -66,6 +66,8 @@ export type SkillOption = {
 	desc: string
 	badge: string
 	color: string
+	/** 远程图标原样透传；空串表示用字母，不画色块。 */
+	iconUrl: string
 }
 
 /** 连接器选择项。id = 内核服务器目录名（mcp/select 提交口径）；name = 展示名。 */
@@ -76,7 +78,7 @@ export type ConnectorOption = {
 	enabled: boolean
 	color: string
 	icon: string
-	/** 内置图标映射到移动端 static，远程图标原样透传；空串表示使用通用图标。 */
+	/** 远程图标原样透传；内置 img/ 由 hydrate 换成桌面进程下发的本地路径。空串 = 字母。 */
 	iconUrl: string
 }
 

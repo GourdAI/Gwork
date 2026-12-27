@@ -447,6 +447,23 @@ impl ReActAgent {
             .run_inner(config, history, frame_tx.clone(), cancel, direct_subagent)
             .await;
 
+        // 【2026-12-25 · 契约】run 结束**不**收口它起的后台任务，这里必须保持
+        // 什么都不做。
+        //
+        // 曾经的实现按 owner 收口（`bg_gate::kill_run_owner`），实测与后台任务
+        // 契约正面冲突：`bash(run_in_background=true)` / `task(background=true)`
+        // 的设计就是「活过本轮、下轮开头由内核投递完成通知」（见 `bg_gate` 模块
+        // 文档与 `await_tasks` / `bash_output` 的说明），而 end-of-turn 门禁只把
+        // 纯文本 END 打回 `MAX_BG_GATE_DEFERRALS`（2）次就放行 —— 于是模型一旦
+        // 如实交代「还有后台任务在跑」并结束，run 就以 `Completed` 走到这里，把
+        // 用户刚被告知「还在跑」的任务当场杀掉（dev server / 长构建 / 委派中的
+        // 子代理），下轮开头也永远等不到那条完成通知。
+        //
+        // 后台任务的三个正规收口仍然齐全：用户按 Stop（`/web/chat/interrupt`
+        // → `bg_gate::kill_owner`，按 root 覆盖整棵委派树）、删除会话
+        // （`bg_gate::discard`）、面板里单条终止（`bg_gate::kill`）。
+        // 挂起（ask_user / HITL）本来就不收，恢复后接着用。
+
         // SINGLE TERMINAL GATE. Every abnormal exit inside `run_inner` emits an
         // `error` frame but returns without `done`, because the frontend leaves
         // its streaming state ONLY on `done` (`app-streaming.js` calls
@@ -1514,19 +1531,21 @@ impl ReActAgent {
             // had nothing to look at at all.
             let mut reasoning_buf = String::new();
             // The subset of `reasoning_buf` that arrived on `reasoning_content` —
-            // the **only** key DeepSeek's request schema accepts back. This, not
-            // `reasoning_buf`, is what gets attached to the assistant message.
+            // DeepSeek 自己的思维链键。This, not `reasoning_buf`, is what gets attached
+            // to the assistant message (显示 / 落盘 / 跨轮重建都读它)。
             //
-            // 【2026-12 DeepSeek】回放是**协议要求**而非上下文增强：官方 thinking
-            // mode 规定带 tools 的请求必须把每一轮 `reasoning_content` 完整回传，
-            // 否则 400；而内核此前根本没有这个字段，注释还明写「never fed back into
-            // messages」，于是每个带 tools 的多轮请求都被判 400，重试同一 payload
-            // 永远无法自愈。
+            // 【2026-12-25 修正】它**不再回放给模型**：wire 上恒被替换成占位符（见
+            // `llm::dialect::REASONING_REPLAY_PLACEHOLDER`）。回放真实思维链等于把每
+            // 一轮的思考原样堆进后续**每一个**请求的上下文——报障会话 work-my2ulv0t
+            // （deepseek-v4.1-flash）累计思考 118,977 字符，最终请求 input 148,227 /
+            // cache_read 145,920。字段本身仍然必须存在（带 tools 时缺字段即官方 400），
+            // 那由方言层统一补占位符，不靠这里挂原文。
             //
             // 刻意与 `reasoning_buf` 分开：一个只用 `reasoning` 键的网关（或
             // Anthropic / Gemini / Responses 的 thinking）产生的文本仍然要显示、仍然
-            // 要过腐蚀门禁，但**绝不能回放**——给不认识该字段的 provider 多发一个未知
-            // 字段，正是会让原本正常的模型报 400 的路径。
+            // 要过腐蚀门禁，但不该按 DeepSeek 的 `reasoning_content` 口径落盘——给不
+            // 认识该字段的 provider 多发一个未知字段，正是会让原本正常的模型报 400 的
+            // 路径。
             let mut replay_buf = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             let mut stream_error: Option<String> = None;
@@ -2251,18 +2270,19 @@ impl ReActAgent {
             // healthy round must not carry the previous round's timeouts.
             timeout_retries = 0;
 
-            // 【2026-12 DeepSeek】思维链到了、但**一条都不可回放** —— 这是「每次都重头
-            // 推理」最直接的可观测信号，必须留痕。
+            // 【2026-12-25 修正】思维链到了、但没有走 `reasoning_content` 键。
             //
-            // 产生条件只有一个：这一轮的思考没有走 `reasoning_content` 键。两种成因：
+            // 思考**一律不回放**（wire 上恒为占位符，见
+            // `llm::dialect::REASONING_REPLAY_PLACEHOLDER`），所以这**不是**「下一轮缺
+            // CoT」的故障——旧文案那样写会把人引去排查一个已经不存在的问题。它现在只
+            // 影响**落盘口径**：只有 `reasoning_content` 键上的思考会进
+            // `metadata.reasoningContent`（即 `replay_buf`），`reasoning` / Anthropic /
+            // Gemini 键上的不会。两种成因：
             // 1. 中转把 `reasoning_content` 剥掉、改成 `<think>…` 拼进 content
             //    （admin 渠道「额外设置」里的 `thinking_to_content` 开关）；
-            // 2. 网关用的是 `reasoning` / Anthropic / Gemini 自己的 thinking 键——
-            //    那种情况下模型本来就不接受回放，`replay_buf` 为空是**正确**的。
+            // 2. 网关本来就用自己的 thinking 键——这是常态。
             //
-            // 两种都只是 warn：第 2 种是常态，第 1 种的修复开关在 admin 侧、内核改不了。
-            // 但没有这行日志时，用户只能看到「DeepSeek 跑很久、每次重头想」，无从判断
-            // 该去关哪个开关。
+            // 只 warn 一次：第 2 种是常态，第 1 种的开关在 admin 侧、内核改不了。
             if !replay_gap_warned && replay_buf.is_empty() && !reasoning_buf.is_empty() {
                 replay_gap_warned = true;
                 warn!(
@@ -2270,9 +2290,10 @@ impl ReActAgent {
                     turn = turns,
                     model = %config.model.name,
                     reasoning_chars = reasoning_buf.chars().count(),
-                    "thinking arrived but none of it is replayable: no `reasoning_content` key \
-                     on the stream — the next request cannot carry this turn's chain of thought \
-                     (check the relay channel's `thinking_to_content` / thinking-key setting)"
+                    "thinking arrived on a non-`reasoning_content` key: it is displayed but \
+                     not persisted as `reasoningContent` (thinking is never replayed to the \
+                     model anyway — check the relay channel's `thinking_to_content` / \
+                     thinking-key setting only if you expected it to be stored)"
                 );
             }
 
@@ -3371,7 +3392,9 @@ impl ReActAgent {
             }
 
             // Only advise on continuing runs, once all tool results are paired.
-            if !cancel.is_cancelled() && (turns < max_turns || config.settings.general.auto_rethink)
+            if !cancel.is_cancelled()
+                && (turns < max_turns
+                    || config.settings.general.auto_rethink)
             {
                 if let Some(reminder) = todo_reminders.as_mut().and_then(|r| r.finish_batch()) {
                     messages.push(ChatMessage::user(reminder));
@@ -4334,6 +4357,43 @@ fn corrupt_argument_calls(tool_calls: &[ToolCall]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// 【2026-12-25 契约】run 结束处不得出现任何后台任务收口。
+    ///
+    /// 后台任务（`bash(run_in_background=true)` / `task(background=true)`）的
+    /// 契约是活过本轮、下轮开头投递完成通知；end-of-turn 门禁只把纯文本 END
+    /// 打回两次就放行，所以「模型如实交代后结束」是**正常路径**，不是异常。
+    /// 在这里收口等于把用户刚被告知「还在跑」的任务当场杀掉。
+    #[test]
+    fn run_end_must_not_reap_background_tasks() {
+        let src = include_str!("mod.rs");
+        // 源钉按「第一处 `#[cfg(test)]`」切生产代码：一旦将来文件前部出现任何
+        // `#[cfg(test)]` 辅助项，切片会被静默截短、这条契约从此空转通过（假阴性）。
+        // （本文件里其余的 `#[cfg(test)]` 字样都在 tests 模块内的字符串/注释里。）
+        // 所以把「第一处必须就是 tests 模块本身」钉成断言，让它变成一声响亮的失败。
+        let first_cfg = src.find("#[cfg(test)]").unwrap_or(src.len());
+        assert!(
+            src[first_cfg..]
+                .trim_start_matches("#[cfg(test)]")
+                .trim_start()
+                .starts_with("mod tests"),
+            "源钉依赖「第一处 #[cfg(test)] 就是 tests 模块」：新增的 cfg(test) 项请挪到 tests 模块内"
+        );
+        let production = &src[..first_cfg];
+        // 注释里保留了这段历史（为什么不能收口），所以按行剥掉注释再断言。
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("kill_run_owner"),
+            "run 结束不得按 owner 收口后台任务：与「后台任务活过本轮」的契约冲突"
+        );
+        assert!(
+            !code.contains("bg_gate::kill"),
+            "run 结束路径不得取消后台任务；收口只属于 Stop / 删除会话 / 面板单条终止"
+        );
+    }
     use super::*;
     use crate::llm::{ChatMessage, FunctionCall, Role, ToolCall};
 

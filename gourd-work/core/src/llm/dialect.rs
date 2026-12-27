@@ -398,11 +398,13 @@ pub fn anthropic_thinking_mode(model: &str) -> AnthropicThinkingMode {
         return AnthropicThinkingMode::VendorWire;
     }
     match crate::reasoning::vendor_of(model) {
-        // 文心与 Grok 的 Anthropic 兼容端点没有公开的思考字段：凭空发
+        // 文心的 Anthropic 兼容端点没有公开的思考字段：凭空发
         // `budget_tokens` 正是 MiniMax 那起报障的形态，宁可什么都不发。
-        crate::reasoning::Vendor::Ernie | crate::reasoning::Vendor::Grok => {
-            AnthropicThinkingMode::Omit
-        }
+        crate::reasoning::Vendor::Ernie => AnthropicThinkingMode::Omit,
+        // Grok 的 Messages 端点收 `output_config.effort`（词表与 chat 的
+        // reasoning_effort 相同），字段由 `reasoning::anthropic_wire` 决定。
+        // 不拦下来就会掉进 Claude 的 budget_tokens 兜底，发出一个它不认的字段。
+        crate::reasoning::Vendor::Grok => AnthropicThinkingMode::VendorWire,
         _ => match effort_vendor(model) {
             // DeepSeek's Anthropic-format toggle is `thinking.type`, and its depth
             // control is `output_config.effort` — `budget_tokens` is not a thing
@@ -502,12 +504,11 @@ fn anthropic_thinking_budget(level: &str) -> u32 {
 fn openai_chat_body(req: &DialectRequest) -> Value {
     let mut body = json!({
         "model": req.model,
-        // 【2026-12 DeepSeek】`reasoning_content` 回放只随 tools 一起发——官方
-        // thinking mode 规定带 tools 必须完整回传（否则 400），不带 tools 则不需要。
-        // 判据是**本请求是否携带 tools**，不是模型名或 base_url：同一个 DeepSeek
-        // 端点在两种请求下规则相反，而按模型名硬编码会把第三方网关（同样返回
-        // `reasoning_content`）判错。
-        "messages": openai_chat_messages(&req.messages, !req.tools.is_empty()),
+        // 【2026-12-25 修正】带 tools 时 `reasoning_content` 字段的处理分两档
+        // （见 [`reasoning_field_mode`]）：DeepSeek 厂商的请求**每一条** assistant
+        // 消息都必须带字段（内容恒为占位符）；其它厂商只在**本来就有**思维链的
+        // 轮次上带字段。思考一律不回放（见 [`REASONING_REPLAY_PLACEHOLDER`]）。
+        "messages": openai_chat_messages(&req.messages, reasoning_field_mode(req)),
         "stream": req.stream,
     });
     let obj = body.as_object_mut().unwrap();
@@ -647,7 +648,86 @@ fn flush_tool_images(out: &mut Vec<Value>, messages: &[ChatMessage], pending: &m
     out.push(json!({ "role": "user", "content": parts }));
 }
 
-fn openai_chat_messages(messages: &[ChatMessage], replay_reasoning: bool) -> Vec<Value> {
+/// 思考**不回放**：带 tools 的请求里，assistant 的 `reasoning_content` 内容恒为
+/// 这一个空格占位符（字段在不在由 [`reasoning_field_mode`] 决定）。
+///
+/// 【为什么字段必须在】DeepSeek thinking mode 的硬规则：带 tools 的请求里，assistant
+/// 消息缺 `reasoning_content` 直接 400（`The reasoning_content in the thinking mode
+/// must be passed back to the API`），**「包括那些模型没有调用工具的轮次」**。服务端
+/// 是无状态的，只能校验字段在不在。
+///
+/// 【为什么内容必须是占位符】把真实思维链回放给模型，等于把每一轮的思考原样堆进
+/// 后续**每一个**请求的上下文：报障会话 `work-my2ulv0t`（deepseek-v4.1-flash）实测
+/// 累计思考 118,977 字符，最终请求 input 148,227 / cache_read 145,920；用户截图的
+/// 101,252 / 2,084（缓存 94,592）与 107,895 / 1,603（缓存 89,984）就是该会话第
+/// 29、30 轮。官方文档对回放的措辞是 "should be passed back"，而协议层真正强制的
+/// 只有「字段存在且非空」——中转侧早已按同一结论只补占位符
+/// （`gourd-work-admin/relay/channel/deepseek/chat_reasoning.go` 的
+/// `chatReasoningPlaceholder`，2026-10-28 对官方端点实测：空串被拒、空格通过）。
+/// 内核此前把真实 CoT 逐字/裁剪回放，中转见到非空字段就原样透传，于是思考被真的
+/// 带了过去，输入与缓存一起膨胀。
+///
+/// 一个空格而不是空串：官方端点拒绝空串、接受空格（见上面那条实测），所以占位符
+/// 必须非空。占位符**永远不是重建出来的模型思考**，模型看到的是那一轮「没有思考」。
+pub const REASONING_REPLAY_PLACEHOLDER: &str = " ";
+
+/// 带 tools 的请求里 assistant 消息的 `reasoning_content` 字段怎么发。
+///
+/// 【为什么分两档】官方规则针对的是 **DeepSeek 自己的端点**，而内核的
+/// [`DialectRequest`] 只有模型名、没有 base_url，无法区分「直连官方端点」与
+/// 「第三方网关」。所以判据退到**厂商**（`reasoning::vendor_of`）：
+///
+/// * DeepSeek 厂商的请求——字段必须**每一条** assistant 都在。只给「本来就有 CoT」
+///   的轮次补字段是不够的：`/agent` 直连（`react/direct.rs` 内核自己合成的
+///   assistant+tool_calls）、关闭思考的轮次、网关用 `reasoning` 键的轮次、跨轮
+///   历史里没有 `metadata.reasoningContent` 的行，全都会缺字段 → 官方 400。
+/// * 其它厂商——**绝不凭空塞字段**。给一个 schema 里没有 `reasoning_content` 的
+///   provider 多发未知字段，正是把原本正常的模型弄成 400 的路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningFieldMode {
+    /// 不带 tools：整字段剥离（官方说那一侧会被忽略）。
+    Strip,
+    /// 带 tools、非 DeepSeek：只有本来就有思维链的轮次带字段，内容恒为占位符。
+    PlaceholderIfPresent,
+    /// 带 tools + DeepSeek 厂商（思考未关）：每一条 assistant 消息都带字段。
+    PlaceholderAlways,
+}
+
+/// 本请求的字段形态（见 [`ReasoningFieldMode`]）。
+fn reasoning_field_mode(req: &DialectRequest) -> ReasoningFieldMode {
+    if req.tools.is_empty() {
+        return ReasoningFieldMode::Strip;
+    }
+    if crate::reasoning::vendor_of(&req.model) == crate::reasoning::Vendor::DeepSeek
+        && !deepseek_thinking_disabled(&req.model, req.thinking.as_deref())
+    {
+        return ReasoningFieldMode::PlaceholderAlways;
+    }
+    ReasoningFieldMode::PlaceholderIfPresent
+}
+
+/// 本请求是否会发出「思考关闭」的控制参数。
+///
+/// 与 [`openai_chat_body`] 里那段发出逻辑**逐条镜像**：先问
+/// `reasoning::chat_wire`（它不认识 DeepSeek，恒 `None`），再落到
+/// `effort_vendor` / `deepseek_effort` 的 `none → thinking.type=disabled`。
+/// 中转侧同样在 `thinking.type=disabled` 时直接放行、不补占位符
+/// （`FinalizeChatRequest`）：思考关掉就没有 thinking mode 要满足。
+fn deepseek_thinking_disabled(model: &str, level: Option<&str>) -> bool {
+    let Some(level) = level else {
+        // 没选档位 = 跟随模型默认；DeepSeek 默认开思考。
+        return false;
+    };
+    if let Some(w) = crate::reasoning::chat_wire(model, level) {
+        return w.thinking_type == Some("disabled") || w.enable_thinking == Some(false);
+    }
+    if effort_vendor(model) == EffortVendor::DeepSeek {
+        return deepseek_effort(level) == Some("none");
+    }
+    false
+}
+
+fn openai_chat_messages(messages: &[ChatMessage], mode: ReasoningFieldMode) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     // Indices of the tool messages in the **current contiguous run** that carry
     // images. Flushed only once that run ends — see the contract note above.
@@ -674,24 +754,49 @@ fn openai_chat_messages(messages: &[ChatMessage], replay_reasoning: bool) -> Vec
                 // message, never between two tool results.
                 flush_tool_images(&mut out, messages, &mut pending_images);
                 let mut msg = serde_json::to_value(m).unwrap_or(Value::Null);
-                // 【2026-12 DeepSeek thinking mode】`reasoning_content` 只在请求**带
-                // tools** 时回传。官方规则（thinking_mode · Input and Output
-                // Parameters）：带 tools → 「the reasoning_content of all previous
-                // turns should be passed back and will be concatenated into the
-                // context」；不带 tools → 「does not need to be passed back; even
-                // if passed to the API, it will be ignored」。
-                //
-                // 不带 tools 时主动剥离而不是照发：官方说「忽略」是 DeepSeek 自己的
-                // 行为，而 OpenAI 生态里严格按 schema 校验的网关会把 assistant 消息
-                // 上的未知字段判 400。不带 tools 的请求没有必须回传的理由，剥掉是
-                // 零收益零风险的那一侧。
-                //
-                // 剥离在序列化后的 `Value` 上做，而不是先 clone `ChatMessage` 再置
-                // None：工具消息里的磁盘图片 base64 会被整段重放，克隆一次等于把每次
-                // 请求的峰值内存翻倍。
-                if !replay_reasoning {
-                    if let Some(obj) = msg.as_object_mut() {
-                        obj.remove("reasoning_content");
+                // 改写与剥离都在序列化后的 `Value` 上做，而不是先 clone `ChatMessage`
+                // 再置 None：工具消息里的磁盘图片 base64 会被整段重放，克隆一次等于把
+                // 每次请求的峰值内存翻倍。历史里的原文与显示层都不受影响。
+                if let Some(obj) = msg.as_object_mut() {
+                    let is_assistant = m.role == Role::Assistant;
+                    match mode {
+                        // 不带 tools：官方说那一侧会被忽略；OpenAI 生态里严格按 schema
+                        // 校验的网关会把 assistant 上的未知字段判 400，剥掉是零风险那一侧。
+                        ReasoningFieldMode::Strip => {
+                            obj.remove("reasoning_content");
+                        }
+                        // DeepSeek + 带 tools：字段必须每一条 assistant 都在。缺字段与
+                        // 空串都直接 400，这两种形态一律改成占位符。
+                        ReasoningFieldMode::PlaceholderAlways if is_assistant => {
+                            obj.insert(
+                                "reasoning_content".into(),
+                                json!(REASONING_REPLAY_PLACEHOLDER),
+                            );
+                        }
+                        // 与 `PlaceholderAlways` 同一口径：**只动 assistant**。
+                        // user / system 行上的同名字段只可能来自外部快照，改写它等于
+                        // 凭空改一条不是模型产出的消息。
+                        ReasoningFieldMode::PlaceholderIfPresent if is_assistant => {
+                            match obj.get("reasoning_content").map(|v| v.as_str()) {
+                                // 只替换**本来就有**思维链的轮次：上游没产出过 CoT 的
+                                // 模型，wire 上逐字节零变化（绝不凭空塞一个字段）。
+                                Some(Some(s)) if !s.is_empty() => {
+                                    obj.insert(
+                                        "reasoning_content".into(),
+                                        json!(REASONING_REPLAY_PLACEHOLDER),
+                                    );
+                                }
+                                // 空串按「没有」处理：官方端点拒空串，而构造器与重建侧
+                                // 本来就过滤空串，wire 层再兜一次（外部快照可能带空串）。
+                                Some(Some(_)) => {
+                                    obj.remove("reasoning_content");
+                                }
+                                // 字段缺失 / 非字符串：不动，wire 逐字节零变化。
+                                _ => {}
+                            }
+                        }
+                        // 非 assistant（user / system）一律原样通过。
+                        ReasoningFieldMode::PlaceholderAlways | ReasoningFieldMode::PlaceholderIfPresent => {}
                     }
                 }
                 out.push(msg);
@@ -735,8 +840,7 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
     // The system prompt becomes `instructions`, not an input item.
     let mut instructions = String::new();
     let mut input: Vec<Value> = Vec::new();
-
-    for m in &req.messages {
+    for m in req.messages.iter() {
         match m.role {
             Role::System => {
                 if !instructions.is_empty() {
@@ -848,6 +952,14 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
         }
     }
 
+    // 【2026-12-25 · DeepSeek Responses 占位符】在**已构建好的 wire `input`** 上补，
+    // 而不是按消息位置猜——中转 `normalizeResponsesReasoningReplay` 也是在 `input`
+    // 数组上按「一组连续 step item」分组，两侧同一份语义，结果逐条一致
+    // （见 [`insert_responses_reasoning_placeholders`] 的三处偏差说明）。
+    if responses_deepseek_reasoning_placeholder_needed(req) {
+        insert_responses_reasoning_placeholders(&mut input);
+    }
+
     let mut body = json!({
         "model": req.model,
         "input": input,
@@ -877,7 +989,12 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
     // `reasoning.effort`；混元：`none` / `no_think` 关闭推理），因此与 chat 共用
     // 同一张折叠表，只换字段名。
     if let Some(level) = req.thinking.as_deref() {
-        if crate::reasoning::is_domestic(&req.model) {
+        if crate::reasoning::is_domestic(&req.model)
+            || crate::reasoning::vendor_of(&req.model) == crate::reasoning::Vendor::Grok
+        {
+            // Grok 与国内厂商一样只认自己的词表，且初代 grok-4 传了
+            // reasoning.effort 直接 400。responses_effort 对它返回 None，
+            // 这里必须拦在 OpenAI 七值透传之前，否则「选了档」就会发出去。
             if let Some(effort) = crate::reasoning::responses_effort(&req.model, level) {
                 obj.insert("reasoning".into(), json!({ "effort": effort }));
             }
@@ -890,6 +1007,121 @@ fn openai_responses_body(req: &DialectRequest) -> Value {
         }
     }
     body
+}
+
+/// DeepSeek 的 Responses 端点要求「工具步骤之前必须有一条明文 reasoning item，含工具
+/// 结果之后恢复的那一步」（缺了即 400，2026-10-28 对官方端点实测），但内容只校验非空。
+/// 内核要不要自己发这条占位符？
+///
+/// * 只对 DeepSeek 厂商生效（`DialectRequest` 没有 base_url，判据只能退到厂商名，
+///   与 chat 路径的 `reasoning_field_mode` 同一取舍）；
+/// * 思考关掉（`reasoning.effort=none`）就不发——那时没有 thinking mode 要满足，
+///   中转 `FinalizeResponsesBody` 同样直接放行。判据与本函数末尾发出 `reasoning` 字段
+///   的那段**逐条镜像**：`deepseek_effort(level) == Some("none")` 正是 wire 上
+///   `reasoning.effort == "none"` 的充要条件。
+fn responses_deepseek_reasoning_placeholder_needed(req: &DialectRequest) -> bool {
+    if effort_vendor(&req.model) != EffortVendor::DeepSeek {
+        return false;
+    }
+    deepseek_effort(req.thinking.as_deref().unwrap_or("")) != Some("none")
+}
+
+/// 单空格占位符 item，形状与中转 `normalizeResponsesReasoningReplay` 的 placeholder
+/// 逐字一致（`{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text",
+/// "text":" "}]}`）。占位符**永远不是重建出来的模型思考**。
+fn responses_reasoning_placeholder_item() -> Value {
+    json!({
+        "type": "reasoning",
+        "summary": [],
+        "content": [{
+            "type": "reasoning_text",
+            "text": REASONING_REPLAY_PLACEHOLDER,
+        }],
+    })
+}
+
+/// 在已构建好的 wire `input` 上补 reasoning 占位符，**分组语义与中转
+/// `normalizeResponsesReasoningReplay` 逐条一致**：
+///
+/// * 一个「组」= 极大的一段连续 step item（`function_call` / `custom_tool_call` /
+///   assistant `message`）。任何其它 item（user 消息、`function_call_output`）都断组。
+/// * 组需要 reasoning 当且仅当：组里有工具调用，**或**（紧邻的前一个非 step item 是
+///   工具结果 **且** 组里有 assistant 正文）。
+/// * 需要时在**组首**放一条占位符，一条组只放一条。
+/// * `after_tool` 只由紧邻的前一个非 step item 决定，组结束后清零。
+///
+/// 【为什么必须在 wire 上做，不能按消息位置猜】内核按消息猜会与中转分叉，三种真实
+/// 偏差：① 空 assistant 轮（无正文、无工具调用）不产生任何 item，按消息补会留下一个
+/// 孤立 reasoning item；② 连续 assistant 轮同属一组，按消息会补出两条（官方只认组首
+/// 一条）；③ `Role::System` 只进 `instructions`、不产生 item，它**不隔断**工具结果与
+/// 恢复轮——按消息把它当隔断会漏补，直连官方即 400。
+///
+/// 【为什么不会有重复】本构建器从不发 reasoning item（`ChatMessage::reasoning_content`
+/// 根本不进这个 body），所以没有「已有的那条要挪到组首 / 其余丢弃」的活可干；一旦将来
+/// 有路径往这里加 reasoning item，`debug_assert!` 会在测试里炸出来，而不是线上悄悄发出
+/// 一个中转会丢弃、官方会拒的重复 item。
+///
+/// item 一律**移动**（`mem::take` + `append`）而不是克隆：工具结果里可能带着整张磁盘
+/// 图片的 base64，克隆一次等于把每次请求的峰值内存翻倍。
+fn insert_responses_reasoning_placeholders(items: &mut Vec<Value>) {
+    fn flush_group(
+        out: &mut Vec<Value>,
+        group: &mut Vec<Value>,
+        has_call: &mut bool,
+        has_message: &mut bool,
+        after_tool: &mut bool,
+    ) {
+        if group.is_empty() {
+            return;
+        }
+        if *has_call || (*after_tool && *has_message) {
+            out.push(responses_reasoning_placeholder_item());
+        }
+        out.append(group);
+        *has_call = false;
+        *has_message = false;
+        *after_tool = false;
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+    let mut group: Vec<Value> = Vec::new();
+    let mut has_call = false;
+    let mut has_message = false;
+    let mut after_tool = false;
+    for item in std::mem::take(items) {
+        let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        let is_call = kind == "function_call" || kind == "custom_tool_call";
+        let is_assistant_message = (kind == "message" || kind.is_empty()) && role == "assistant";
+        if is_call || is_assistant_message {
+            has_call |= is_call;
+            has_message |= is_assistant_message;
+            group.push(item);
+            continue;
+        }
+        debug_assert!(
+            kind != "reasoning",
+            "本构建器不得自行发 reasoning item：重复的 reasoning 会被中转丢弃、被官方拒绝，\
+             必须同步扩展 insert_responses_reasoning_placeholders 的分组逻辑"
+        );
+        flush_group(
+            &mut out,
+            &mut group,
+            &mut has_call,
+            &mut has_message,
+            &mut after_tool,
+        );
+        after_tool = kind == "function_call_output" || kind == "custom_tool_call_output";
+        out.push(item);
+    }
+    flush_group(
+        &mut out,
+        &mut group,
+        &mut has_call,
+        &mut has_message,
+        &mut after_tool,
+    );
+    *items = out;
 }
 
 /// A user turn as a Responses input item.
@@ -1272,7 +1504,7 @@ fn anthropic_body(req: &DialectRequest) -> Value {
                 // thinking.type + output_config.effort；Kimi 与阶跃只有
                 // output_config.effort，schema 里根本没有 thinking）。
                 //
-                // 返回 None 的厂商（文心 / Grok 的 Anthropic 端点）什么都不发：
+                // 返回 None 的厂商（文心的 Anthropic 端点）什么都不发：
                 // 凭空发 `budget_tokens` 正是 MiniMax 那起报障的形态。
                 if let Some(w) = crate::reasoning::anthropic_wire(&req.model, level) {
                     if let Some(t) = w.thinking_type {
@@ -3220,6 +3452,41 @@ mod tests {
         assert!(b.get("reasoning_effort").is_none());
     }
 
+    /// grok-4.7 的思考档必须真的写进请求。此前 `contains("grok-4")` 把它判成
+    /// 「不支持 reasoning_effort」，选择器拿到空列表，前端只剩「默认」。
+    #[test]
+    fn grok_4_7_effort_reaches_each_protocol() {
+        let req = DialectRequest {
+            model: "grok-4.7".into(),
+            messages: vec![ChatMessage::user("hi")],
+            stream: true,
+            thinking: Some("xhigh".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            Dialect::OpenAiChat.request_body(&req)["reasoning_effort"],
+            "xhigh"
+        );
+        assert_eq!(
+            Dialect::OpenAiResponses.request_body(&req)["reasoning"]["effort"],
+            "xhigh"
+        );
+        // Messages 端点收 output_config.effort，不能再整段丢掉。
+        let a = Dialect::AnthropicMessages.request_body(&req);
+        assert_eq!(a["output_config"]["effort"], "xhigh");
+        assert!(a.get("thinking").is_none(), "Grok 不收 budget_tokens");
+
+        // 初代 grok-4 传 reasoning_effort 会 400，任何协议都不能发。
+        let legacy = DialectRequest {
+            model: "grok-4".into(),
+            thinking: Some("high".into()),
+            ..req
+        };
+        assert!(Dialect::OpenAiChat.request_body(&legacy).get("reasoning_effort").is_none());
+        assert!(Dialect::OpenAiResponses.request_body(&legacy).get("reasoning").is_none());
+        assert!(Dialect::AnthropicMessages.request_body(&legacy).get("output_config").is_none());
+    }
+
     /// The thinking level the user picked must actually reach the wire. Before
     /// this, `/web/chat/thinking/select` persisted a value nothing ever read.
     ///
@@ -4256,6 +4523,342 @@ mod tests {
             o2
         );
         assert_eq!(o2.as_str().unwrap(), "42");
+    }
+
+    /// 【2026-12-25 · DeepSeek Responses 思考不回放】DeepSeek 的 Responses 端点要求
+    /// 工具轮之前有一条明文 reasoning item（缺了即 400），但内容只校验非空。中转
+    /// `normalizeResponsesReasoningReplay` 只修缺失/空文本，见到非空 `reasoning_text`
+    /// 就原样透传——所以占位符必须由内核先发出，真实思维链一个字节都不许上 wire。
+    #[test]
+    fn responses_deepseek_replays_a_placeholder_never_the_real_chain() {
+        let cot = "思考：先定位根因，再改方言层。".repeat(50);
+        let mut with_call =
+            ChatMessage::assistant_with_reasoning("我先读一下", &cot);
+        with_call.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        // 工具结果之后恢复的那一步：没有工具调用，但官方同样要求它前面有 reasoning。
+        let resumed = ChatMessage::assistant_with_reasoning("修好了", &cot);
+        let req = DialectRequest {
+            model: "deepseek-v4.1-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                with_call,
+                ChatMessage::tool_result("c1", "ok"),
+                resumed,
+            ],
+            tools: vec![tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let text = b.to_string();
+        assert!(
+            !text.contains("先定位根因"),
+            "真实思维链不得出现在 Responses 请求体里: {text}"
+        );
+        let items = b["input"].as_array().expect("input 必须是数组");
+        let reasoning_items: Vec<&Value> = items
+            .iter()
+            .filter(|it| it["type"].as_str() == Some("reasoning"))
+            .collect();
+        assert_eq!(
+            reasoning_items.len(),
+            2,
+            "工具轮与恢复轮各需要一条 reasoning item: {text}"
+        );
+        for item in reasoning_items {
+            assert_eq!(
+                item["content"][0]["text"].as_str(),
+                Some(REASONING_REPLAY_PLACEHOLDER),
+                "reasoning 内容必须是占位符: {item}"
+            );
+        }
+        // reasoning item 必须紧挨在它覆盖的那一步前面，否则官方配对不上。
+        // 工具轮：reasoning → function_call → 正文；恢复轮：reasoning → 正文。
+        let kinds: Vec<String> = items
+            .iter()
+            .map(|it| {
+                it["type"]
+                    .as_str()
+                    .unwrap_or(it["role"].as_str().unwrap_or("?"))
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "message".to_string(),
+                "reasoning".to_string(),
+                "function_call".to_string(),
+                "message".to_string(),
+                "function_call_output".to_string(),
+                "reasoning".to_string(),
+                "message".to_string(),
+            ],
+            "reasoning item 必须紧挨在它覆盖的步骤前面: {text}"
+        );
+    }
+
+    /// 思考关掉（`reasoning.effort=none`）就没有 thinking mode 要满足：中转同样直接
+    /// 放行，内核不该凭空多发 reasoning item。
+    #[test]
+    fn responses_deepseek_with_thinking_off_sends_no_reasoning_item() {
+        let mut with_call = ChatMessage::assistant_with_reasoning("看一下", "真实思考");
+        with_call.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let req = DialectRequest {
+            model: "deepseek-chat".into(),
+            messages: vec![ChatMessage::user("task"), with_call],
+            tools: vec![tool_def()],
+            thinking: Some("none".into()),
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let text = b.to_string();
+        assert!(!text.contains("\"type\":\"reasoning\""), "{text}");
+        assert!(
+            !text.contains("真实思考"),
+            "关掉思考时真实思维链更不能上 wire: {text}"
+        );
+        assert_eq!(b["reasoning"]["effort"], "none");
+    }
+
+    /// 非 DeepSeek 的 Responses 端点不认 reasoning item：凭空加是未知字段 400，
+    /// 真实思维链也不能借这条路径泄漏出去。
+    #[test]
+    fn responses_non_deepseek_never_emits_a_reasoning_item() {
+        let mut with_call = ChatMessage::assistant_with_reasoning("看一下", "真实思考");
+        with_call.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let req = DialectRequest {
+            model: "gpt-5".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                with_call,
+                ChatMessage::tool_result("c1", "ok"),
+                ChatMessage::assistant_with_reasoning("结论", "真实思考"),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let text = b.to_string();
+        assert!(!text.contains("\"type\":\"reasoning\""), "{text}");
+        assert!(!text.contains("真实思考"), "{text}");
+    }
+
+    /// 【与中转分组语义对拍 · 偏差①】空 assistant 轮（无正文、无工具调用）在 wire 上
+    /// **不产生任何 item**，所以它不能带出一条孤立的 reasoning item——按消息位置补就会
+    /// 留下一个后面什么都没有的 item。中转按 wire 分组，对它同样不补。
+    #[test]
+    fn responses_deepseek_never_emits_an_orphan_reasoning_item() {
+        let mut with_call = ChatMessage::assistant_with_reasoning("我先读一下", "cot");
+        with_call.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let empty_turn = ChatMessage {
+            role: Role::Assistant,
+            content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: Some("整轮只有思考".into()),
+        };
+        let req = DialectRequest {
+            model: "deepseek-v4.1-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                with_call,
+                ChatMessage::tool_result("c1", "ok"),
+                empty_turn,
+                ChatMessage::assistant_with_reasoning("修好了", "cot"),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let items = b["input"].as_array().expect("input 必须是数组");
+        // 空轮不留 item，所以只剩两组：工具轮一组、恢复轮一组，各一条占位符。
+        assert_eq!(
+            items
+                .iter()
+                .filter(|it| it["type"].as_str() == Some("reasoning"))
+                .count(),
+            2,
+            "空 assistant 轮不得带出孤立 reasoning item: {}",
+            b
+        );
+        // 每条 reasoning 的下一条必须是它覆盖的 step item，不能是空轮留下的空位。
+        for (i, it) in items.iter().enumerate() {
+            if it["type"].as_str() == Some("reasoning") {
+                let next = items.get(i + 1).expect("reasoning 不得是最后一个 item");
+                let kind = next["type"].as_str().unwrap_or("");
+                assert!(
+                    kind == "function_call" || kind == "message",
+                    "reasoning 后面必须紧跟 step item，实际是 {kind}: {}",
+                    b
+                );
+            }
+        }
+    }
+
+    /// 【与中转分组语义对拍 · 偏差②】连续 assistant 轮在 wire 上同属一组，只在组首放
+    /// **一条**占位符。按消息位置逐条补会发出两条，官方只认组首那条。
+    #[test]
+    fn responses_deepseek_emits_one_reasoning_item_per_group() {
+        let mut first = ChatMessage::assistant_with_reasoning("先读 A", "cot");
+        first.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let mut second = ChatMessage::assistant_with_reasoning("再读 B", "cot");
+        second.tool_calls = Some(vec![ToolCall {
+            id: "c2".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let req = DialectRequest {
+            model: "deepseek-v4.1-flash".into(),
+            messages: vec![ChatMessage::user("task"), first, second],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let items = b["input"].as_array().expect("input 必须是数组");
+        assert_eq!(
+            items
+                .iter()
+                .filter(|it| it["type"].as_str() == Some("reasoning"))
+                .count(),
+            1,
+            "连续 assistant 轮同属一组，只补一条: {}",
+            b
+        );
+        assert_eq!(items[0]["role"], "user");
+        assert_eq!(items[1]["type"], "reasoning", "占位符必须在组首: {}", b);
+    }
+
+    /// 【与中转分组语义对拍 · 偏差③】`Role::System` 只进 `instructions`、**不产生
+    /// item**，所以它不隔断「工具结果 → 恢复轮」。按消息把它当隔断会漏补占位符，
+    /// 直连官方端点即 400。
+    #[test]
+    fn responses_deepseek_system_message_does_not_break_the_resumed_step() {
+        let mut with_call = ChatMessage::assistant_with_reasoning("我先读一下", "cot");
+        with_call.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let req = DialectRequest {
+            model: "deepseek-v4.1-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                with_call,
+                ChatMessage::tool_result("c1", "ok"),
+                ChatMessage::system("中途注入的提醒"),
+                ChatMessage::assistant_with_reasoning("修好了", "cot"),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        let items = b["input"].as_array().expect("input 必须是数组");
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|it| it["type"].as_str().unwrap_or("?"))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "message",
+                "reasoning",
+                "function_call",
+                "message",
+                "function_call_output",
+                "reasoning",
+                "message",
+            ],
+            "System 不产生 item，恢复轮仍须补占位符: {}",
+            b
+        );
+        assert!(
+            b["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("中途注入的提醒")),
+            "System 仍然进 instructions: {}",
+            b
+        );
+    }
+
+    /// 纯文本轮（没有工具调用、前面也不是工具结果）不补占位符：凭空多发一个 item
+    /// 没有协议依据，中转对它同样不补。
+    #[test]
+    fn responses_deepseek_plain_text_turn_gets_no_reasoning_item() {
+        let req = DialectRequest {
+            model: "deepseek-v4.1-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                ChatMessage::assistant_with_reasoning("直接回答", "cot"),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiResponses.request_body(&req);
+        assert!(
+            !b.to_string().contains("\"type\":\"reasoning\""),
+            "纯文本轮不得补占位符: {}",
+            b
+        );
+    }
+
+    /// 占位符必须与中转 `normalizeResponsesReasoningReplay` 的 placeholder 同形，
+    /// 否则中转见到后不会原样保留，两侧结果分叉。
+    #[test]
+    fn responses_reasoning_placeholder_matches_the_relay_shape() {
+        // 与中转 `responses_reasoning.go` 里的 placeholder 字面量逐字段一致。
+        let relay: Value = serde_json::from_str(
+            r#"{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]}"#,
+        )
+        .unwrap();
+        assert_eq!(responses_reasoning_placeholder_item(), relay);
+        assert_eq!(
+            responses_reasoning_placeholder_item()["content"][0]["text"].as_str(),
+            Some(REASONING_REPLAY_PLACEHOLDER),
+            "占位符内容必须恒为单空格"
+        );
     }
 
     /// 【官方 schema】`ChatCompletionRequestToolMessage.content` only allows
@@ -5990,11 +6593,11 @@ mod tests {
         );
     }
 
-    // ─── DeepSeek thinking-mode CoT replay（2026-12）──────────────────────────
+    // ─── DeepSeek thinking-mode 思考字段（2026-12-25 修正）────────────────────
     //
-    // 官方规则（api-docs.deepseek.com/guides/thinking_mode）：带 tools 的请求必须把
-    // **所有先前轮次**的 `reasoning_content` 完整回传，否则 400；不带 tools 时不需要
-    // 回传。内核此前根本没有这个字段，于是每个带 tools 的多轮请求都被判 400。
+    // 带 tools 的请求里 assistant 的 `reasoning_content` 字段**必须存在**（缺字段即
+    // 官方 400），但内容恒为占位符——真实思维链**永不回放**（见
+    // [`REASONING_REPLAY_PLACEHOLDER`]）。不带 tools 时整字段剥离。
 
     fn ds_tool_def() -> ToolDefinition {
         ToolDefinition::new(
@@ -6023,9 +6626,75 @@ mod tests {
         ]
     }
 
-    /// 带 tools → CoT 必须逐字回传。这是 400 的直接触发条件。
+    /// 【思考不回放】带 tools 时每一轮的 `reasoning_content` 恒为占位符——
+    /// **一个字节的真实思维链都不许上 wire**，最新一轮也不例外。
+    ///
+    /// 报障会话 `work-my2ulv0t`（deepseek-v4.1-flash）：累计思考 118,977 字符，
+    /// 最终请求 input 148,227 / cache_read 145,920。回放一旦恢复，用户看到的输入
+    /// 与缓存会立刻重新膨胀。
     #[test]
-    fn chat_replays_reasoning_content_when_tools_are_present() {
+    fn chat_never_replays_the_real_chain_of_thought() {
+        let long = "思考：先定位，再修复。".repeat(200);
+        let older = ChatMessage::assistant_with_reasoning("first", &long);
+        let latest = ChatMessage::assistant_with_reasoning("second", &long);
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                older,
+                ChatMessage::tool_result("c1", "ok"),
+                latest,
+            ],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+
+        for idx in [1usize, 3] {
+            assert_eq!(
+                b["messages"][idx]["reasoning_content"].as_str(),
+                Some(REASONING_REPLAY_PLACEHOLDER),
+                "第 {idx} 条必须只带占位符：{}",
+                b["messages"][idx]
+            );
+        }
+        let text = b.to_string();
+        assert!(
+            !text.contains("先定位"),
+            "真实思维链不得出现在请求体里: {text}"
+        );
+        assert!(
+            !text.contains("trimmed for replay"),
+            "裁剪留痕标记也不该再出现——那是旧回放形态的产物"
+        );
+    }
+
+    /// 不带 tools 时仍然是整字段剥离：那一侧官方说会被忽略，严格网关会判未知字段。
+    #[test]
+    fn chat_strips_reasoning_only_when_tools_are_absent() {
+        let long = "思考：先定位，再修复。".repeat(200);
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                ChatMessage::assistant_with_reasoning("first", &long),
+            ],
+            tools: Vec::new(),
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert!(
+            b["messages"][1].get("reasoning_content").is_none(),
+            "不带 tools 时不应带字段: {}",
+            b["messages"][1]
+        );
+    }
+
+    /// 带 tools → 字段必须在且非空（缺字段 / 空串即官方 400），内容是占位符。
+    #[test]
+    fn chat_sends_a_non_empty_placeholder_when_tools_are_present() {
         let req = DialectRequest {
             model: "deepseek-flash".into(),
             messages: history_with_reasoning(),
@@ -6034,10 +6703,12 @@ mod tests {
             ..Default::default()
         };
         let b = Dialect::OpenAiChat.request_body(&req);
-        assert_eq!(
-            b["messages"][1]["reasoning_content"], "I should read it",
-            "带 tools 时缺 reasoning_content 即 400"
-        );
+        let sent = b["messages"][1]["reasoning_content"]
+            .as_str()
+            .expect("带 tools 时缺 reasoning_content 即 400");
+        assert!(!sent.is_empty(), "空串会被官方端点拒绝");
+        assert_eq!(sent, REASONING_REPLAY_PLACEHOLDER);
+        assert_ne!(sent, "I should read it", "真实 CoT 不得回放");
     }
 
     /// 不带 tools → 官方说会被忽略；主动剥离，避免严格网关判未知字段。
@@ -6081,6 +6752,184 @@ mod tests {
     fn chat_treats_empty_reasoning_as_absent() {
         let msg = ChatMessage::assistant_with_reasoning("hi", "");
         assert!(msg.reasoning_content.is_none(), "构造器不得为空调生字段");
+    }
+
+    /// 【2026-12-25 · 占位符闭环】DeepSeek + 带 tools：**每一条** assistant 消息都
+    /// 必须带字段，即使那一轮本来就没有思维链。
+    ///
+    /// 官方规则是「所有先前轮次」，缺一条即 400。缺字段的轮次在真实会话里到处都是：
+    /// `/agent` 直连时内核自己合成的 assistant+tool_calls、关闭思考的轮次、网关用
+    /// `reasoning` 键的轮次、跨轮历史里没有 `metadata.reasoningContent` 的行。
+    #[test]
+    fn deepseek_with_tools_always_carries_the_placeholder_field() {
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![
+                ChatMessage::user("task"),
+                ChatMessage::assistant("我先看看"),
+                ChatMessage::tool_result("c1", "ok"),
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c2".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+            ],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        for idx in [1usize, 3] {
+            assert_eq!(
+                b["messages"][idx]["reasoning_content"].as_str(),
+                Some(REASONING_REPLAY_PLACEHOLDER),
+                "第 {idx} 条 assistant 缺字段即官方 400: {}",
+                b["messages"][idx]
+            );
+        }
+    }
+
+    /// 空串在 DeepSeek + 带 tools 的请求里同样致命（官方端点拒空串），必须变成占位符。
+    /// 空串只可能来自外部快照的反序列化——内核所有构造器与重建侧都过滤了空串。
+    #[test]
+    fn deepseek_empty_reasoning_string_becomes_the_placeholder() {
+        let mut assistant = ChatMessage::assistant("hi");
+        assistant.reasoning_content = Some(String::new());
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![ChatMessage::user("task"), assistant],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert_eq!(
+            b["messages"][1]["reasoning_content"].as_str(),
+            Some(REASONING_REPLAY_PLACEHOLDER),
+            "空串会被官方端点拒绝: {}",
+            b["messages"][1]
+        );
+    }
+
+    /// 思考关掉就没有 thinking mode 要满足：字段不必存在（中转 `FinalizeChatRequest`
+    /// 同样在 `thinking.type=disabled` 时直接放行）。
+    #[test]
+    fn deepseek_with_thinking_disabled_needs_no_field() {
+        let req = DialectRequest {
+            model: "deepseek-flash".into(),
+            messages: vec![ChatMessage::user("task"), ChatMessage::assistant("hi")],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            thinking: Some("none".into()),
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert_eq!(b["thinking"]["type"], "disabled", "{b}");
+        assert!(
+            b["messages"][1].get("reasoning_content").is_none(),
+            "思考关闭时不应带字段: {}",
+            b["messages"][1]
+        );
+    }
+
+    /// 非 DeepSeek 的空串不得上 wire：那条路径不补字段，但也不能把空串原样发出去
+    /// （严格网关会把空串 / 未知字段判 400）。
+    #[test]
+    fn non_deepseek_empty_reasoning_never_reaches_the_wire() {
+        let mut assistant = ChatMessage::assistant("hi");
+        assistant.reasoning_content = Some(String::new());
+        let req = DialectRequest {
+            model: "gpt-4o".into(),
+            messages: vec![ChatMessage::user("task"), assistant],
+            tools: vec![ds_tool_def()],
+            stream: true,
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert!(
+            b["messages"][1].get("reasoning_content").is_none(),
+            "空串不得上 wire: {}",
+            b["messages"][1]
+        );
+    }
+
+    /// user / system 行**永不被改写**：`reasoning_content` 只可能由 assistant 产出，
+    /// 非 assistant 行上的同名字段只可能来自外部快照。两种带 tools 的形态都必须
+    /// 原样通过——凭空往 user 行塞字段、或把 user 行上的字段抹掉，都是改了不是模型
+    /// 产出的消息。
+    #[test]
+    fn non_assistant_messages_are_never_rewritten() {
+        for model in ["deepseek-flash", "gpt-4o"] {
+            let mut user = ChatMessage::user("task");
+            user.reasoning_content = Some("外部快照带进来的字段".into());
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![user, ChatMessage::assistant("hi")],
+                tools: vec![ds_tool_def()],
+                stream: true,
+                ..Default::default()
+            };
+            let b = Dialect::OpenAiChat.request_body(&req);
+            assert_eq!(
+                b["messages"][0]["reasoning_content"].as_str(),
+                Some("外部快照带进来的字段"),
+                "{model}: user 行必须原样通过: {}",
+                b["messages"][0]
+            );
+        }
+    }
+
+    /// 【镜像守卫】[`deepseek_thinking_disabled`] 手工镜像 `openai_chat_body` 里那段
+    /// 发出逻辑。两边一旦漂移，就是「思考明明关着却补字段」或「思考开着却漏字段
+    /// （官方 400）」，而且都要等到线上才暴露。
+    ///
+    /// 这里把 DeepSeek 厂商模型 × 全部档位的 `thinking` 字段形态与判据逐格对拍：
+    /// 只要 `thinking.type=disabled`（或 `enable_thinking=false`）出现，判据必须为真。
+    #[test]
+    fn deepseek_thinking_disabled_mirrors_the_emitted_thinking_field() {
+        let levels = [
+            None,
+            Some("none"),
+            Some("minimal"),
+            Some("low"),
+            Some("medium"),
+            Some("high"),
+            Some("xhigh"),
+            Some("max"),
+            Some("ultra"),
+            Some("auto"),
+            Some(""),
+            Some("on"),
+        ];
+        for model in ["deepseek-chat", "deepseek-reasoner", "deepseek-v4.1-flash"] {
+            for level in levels {
+                let req = DialectRequest {
+                    model: model.into(),
+                    messages: vec![ChatMessage::user("task"), ChatMessage::assistant("hi")],
+                    tools: vec![ds_tool_def()],
+                    stream: true,
+                    thinking: level.map(str::to_string),
+                    ..Default::default()
+                };
+                let b = Dialect::OpenAiChat.request_body(&req);
+                let emitted_off = b["thinking"]["type"].as_str() == Some("disabled")
+                    || b["enable_thinking"].as_bool() == Some(false);
+                assert_eq!(
+                    deepseek_thinking_disabled(model, level),
+                    emitted_off,
+                    "{model} / {level:?}: 判据必须与 wire 上发出的思考开关一致: {b}"
+                );
+                // 判据为真时字段必须不存在；为假时每一条 assistant 都必须带占位符。
+                let has_field = b["messages"][1].get("reasoning_content").is_some();
+                assert_eq!(
+                    has_field, !emitted_off,
+                    "{model} / {level:?}: 字段形态与思考开关不一致: {b}"
+                );
+            }
+        }
     }
 
     /// 其他方言绝不能带上这个 OpenAI 专有字段：它们的消息是逐字段手写构造的，

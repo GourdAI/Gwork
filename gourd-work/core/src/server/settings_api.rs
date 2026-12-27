@@ -562,6 +562,43 @@ pub struct McpBody {
     pub market_id: Option<String>,
 }
 
+/// 已安装条目缺展示字段时，用精选表补上。已有的非空值一律不动。
+///
+/// 只补响应，不写回 settings.json：编辑路径仍走 `build_entry` 的保留语义，
+/// 这里补的是「旧安装当时没落盘」的只读展示，避免一次 GET 改用户配置。
+pub(crate) fn fill_missing_catalog_meta(
+    item: &mut serde_json::Value,
+    market_id: &str,
+    server_name: &str,
+) {
+    let blank = |key: &str| -> bool {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    };
+    // 先把缺字段记成布尔，再写回。闭包若活到赋值处，会和 item 的可变借用打架。
+    let miss_icon = blank("iconUrl");
+    let miss_name = blank("displayName");
+    let miss_desc = blank("description");
+    if !(miss_icon || miss_name || miss_desc) {
+        return;
+    }
+    let Some((display, logo, desc)) = crate::mcp::featured::catalog_card(market_id, server_name)
+    else {
+        return;
+    };
+    if miss_icon && !logo.is_empty() {
+        item["iconUrl"] = serde_json::json!(logo);
+    }
+    if miss_name && !display.is_empty() {
+        item["displayName"] = serde_json::json!(display);
+    }
+    if miss_desc && !desc.is_empty() {
+        item["description"] = serde_json::json!(desc);
+    }
+}
+
 /// GET /web/settings/mcp/servers
 ///
 /// Returns an **array** of entries, not the raw settings object: the UI renders
@@ -610,6 +647,13 @@ pub async fn mcp_servers() -> Json<serde_json::Value> {
                     item[key] = v.clone();
                 }
             }
+            // 旧安装（目录元数据落盘之前）没有 iconUrl。不回查的话，移动端已安装卡
+            // 和会话选择器永远只有字母，而市场列表同一条却有 logo_url。
+            let market_id = entry
+                .get("marketId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            fill_missing_catalog_meta(&mut item, market_id, name);
             list.push(item);
         }
     }
@@ -1212,7 +1256,9 @@ pub async fn mcp_server_tools(
     // tools, and re-probing would be a redundant handshake that could even
     // contradict the live state.
     let mut probe_only = false;
-    if tools.is_empty() && !connected {
+    // 休眠中的服务器（进程已按需回收、工具列表还在）同样算「可用」：为一个休眠的
+    // 空工具服务器再付一次一次性 probe 握手是纯浪费。
+    if tools.is_empty() && !health.is_available() {
         let probe_name = format!("__tools__{}", uuid::Uuid::new_v4());
         match state.mcp.probe(&probe_name, &cfg).await {
             Ok(t) => {
@@ -4770,6 +4816,29 @@ mod tests {
         assert!(manual.get("displayName").is_none());
         assert!(manual.get("iconUrl").is_none());
         assert!(manual.get("description").is_none());
+    }
+
+    /// 旧安装没有 iconUrl 时，列表响应必须从精选表补上，且不得覆盖已有地址。
+    #[test]
+    fn fill_missing_catalog_meta_backfills_icon_without_clobbering() {
+        let mut bare = serde_json::json!({"name": "tencent-docs", "type": "streamable_http"});
+        fill_missing_catalog_meta(&mut bare, "featured:tencent-docs", "tencent-docs");
+        assert_eq!(bare["iconUrl"], "img/connectors/tencent-docs.png");
+        assert_eq!(bare["displayName"], "腾讯文档");
+        assert!(bare["description"].as_str().unwrap_or("").len() > 0);
+
+        let mut kept = serde_json::json!({
+            "iconUrl": "https://cdn.example.com/keep.png",
+            "displayName": "自定义名",
+            "description": "自定义描述"
+        });
+        fill_missing_catalog_meta(&mut kept, "featured:tencent-docs", "tencent-docs");
+        assert_eq!(kept["iconUrl"], "https://cdn.example.com/keep.png");
+        assert_eq!(kept["displayName"], "自定义名");
+
+        let mut manual = serde_json::json!({"name": "my-server"});
+        fill_missing_catalog_meta(&mut manual, "", "my-server");
+        assert!(manual.get("iconUrl").is_none(), "对不上精选表时不得凭空填图");
     }
 
     /* ── sanitize_auth_decl 白名单本体（P1 回归护栏） ─────────────────────

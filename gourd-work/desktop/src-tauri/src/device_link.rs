@@ -724,6 +724,99 @@ fn basic_auth_header(auth: &Option<(String, String)>) -> Option<String> {
 
 // ─── req → 内核请求构造与执行（§2.1/§2.2/§4）─────────────────────────────────
 
+/// 内置连接器 PNG（桌面 UI 资源，移动端不打包）。
+///
+/// 路径相对本文件：`src-tauri/src/` → `desktop/ui/img/connectors/`。
+/// 只收录 PNG：App 端 `<image>` 渲染不了 SVG，那些条目移动端退回字母，不在这里假装能显示。
+fn builtin_png(name: &str) -> Option<&'static [u8]> {
+    Some(match name {
+        "alibaba-mail.png" => include_bytes!("../../ui/img/connectors/alibaba-mail.png"),
+        "baidu-netdisk.png" => include_bytes!("../../ui/img/connectors/baidu-netdisk.png"),
+        "dingtalk.png" => include_bytes!("../../ui/img/connectors/dingtalk.png"),
+        "figma.png" => include_bytes!("../../ui/img/connectors/figma.png"),
+        "gmail.png" => include_bytes!("../../ui/img/connectors/gmail.png"),
+        "jira.png" => include_bytes!("../../ui/img/connectors/jira.png"),
+        "kling-ai-plugin.png" => include_bytes!("../../ui/img/connectors/kling-ai-plugin.png"),
+        "lexiang.png" => include_bytes!("../../ui/img/connectors/lexiang.png"),
+        "linear.png" => include_bytes!("../../ui/img/connectors/linear.png"),
+        "mastergo.png" => include_bytes!("../../ui/img/connectors/mastergo.png"),
+        "netease-mail.png" => include_bytes!("../../ui/img/connectors/netease-mail.png"),
+        "outlook.png" => include_bytes!("../../ui/img/connectors/outlook.png"),
+        "qq-mail.png" => include_bytes!("../../ui/img/connectors/qq-mail.png"),
+        "tapd.png" => include_bytes!("../../ui/img/connectors/tapd.png"),
+        "teambition.png" => include_bytes!("../../ui/img/connectors/teambition.png"),
+        "tencent-docs.png" => include_bytes!("../../ui/img/connectors/tencent-docs.png"),
+        "tencent-maps.png" => include_bytes!("../../ui/img/connectors/tencent-maps.png"),
+        "tencent-survey.png" => include_bytes!("../../ui/img/connectors/tencent-survey.png"),
+        "trello.png" => include_bytes!("../../ui/img/connectors/trello.png"),
+        "wecom.png" => include_bytes!("../../ui/img/connectors/wecom.png"),
+        _ => return None,
+    })
+}
+
+/// 从 query 取出 `file`，只接受安全的 PNG 文件名。
+///
+/// 允许 `wecom.png` 或 `img/connectors/wecom.png`（内核落盘的原样地址）。
+/// 含 `..`、反斜杠、多余斜杠、非 png、非 `[a-z0-9.-]` 一律拒绝——这是移动端
+/// 经设备链路打过来的字符串，不能当成路径去读盘。
+fn builtin_icon_file(query: &str) -> Option<&str> {
+    let mut file = "";
+    for part in query.split('&') {
+        let part = part.trim().trim_start_matches('?');
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        if k == "file" {
+            file = v;
+            break;
+        }
+    }
+    let file = file.trim();
+    if file.is_empty() || file.contains("..") || file.contains('\\') || file.contains('%') {
+        return None;
+    }
+    let name = file.strip_prefix("img/connectors/").unwrap_or(file);
+    if name.contains('/') || !name.ends_with(".png") || name.len() > 64 {
+        return None;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// `GET /web/settings/mcp/builtin-icon?file=wecom.png`
+///
+/// 桌面进程直接回答，不转内核：内核没有 UI 资源，而图标字节也过不了
+/// `resp.text()` 的字符串信封。这里回 JSON + base64，移动端解出来写本地缓存
+/// 或直接当 data URI 用。未知文件名 404，不读任意路径。
+pub(crate) fn builtin_connector_icon_res(req_id: &str, query: &str) -> ResEnvelope {
+    let Some(name) = builtin_icon_file(query) else {
+        return ResEnvelope::new(
+            req_id,
+            404,
+            r#"{"code":404,"description":"icon not found"}"#,
+        );
+    };
+    let Some(bytes) = builtin_png(name) else {
+        return ResEnvelope::new(
+            req_id,
+            404,
+            r#"{"code":404,"description":"icon not found"}"#,
+        );
+    };
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let body = serde_json::json!({
+        "code": 200,
+        "data": { "mime": "image/png", "b64": b64 }
+    });
+    ResEnvelope::new(req_id, 200, body.to_string())
+}
+
 /// 纯函数：目标 URL。path 已由调用方做白名单校验；query 原样拼接
 /// （后台/移动端发来的就是内核要的编码形态，不再二次编码）。
 pub(crate) fn kernel_url(origin: &str, req: &ReqEnvelope) -> String {
@@ -1335,7 +1428,13 @@ impl PeerSession {
                             g.ensure(&sid, &origin, &kauth, &sinks, &cancel2);
                         }
                     }
-                    let res = forward_to_kernel(&client, &origin, &kauth, &req).await;
+                    // 内置连接器图标由桌面进程直接回答（见 builtin_connector_icon_res）。
+                    // 不进 ALLOWED_PATHS：转内核既没有文件，字节也过不了字符串信封。
+                    let res = if req.path == "/web/settings/mcp/builtin-icon" {
+                        builtin_connector_icon_res(&req.req_id, &req.query)
+                    } else {
+                        forward_to_kernel(&client, &origin, &kauth, &req).await
+                    };
                     open_auth_url_on_desktop(&req.path, res.status, &res.body);
                     // 新任务：input 成功响应的 data.sessionId
                     // 才是权威 id（请求可能没带）。
@@ -2479,6 +2578,32 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (origin, task)
+    }
+
+    #[test]
+    fn builtin_connector_icon_serves_png_and_rejects_traversal() {
+        let ok = builtin_connector_icon_res("r-icon", "file=wecom.png");
+        assert_eq!(ok.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&ok.body).unwrap();
+        assert_eq!(body["code"], 200);
+        assert_eq!(body["data"]["mime"], "image/png");
+        let b64 = body["data"]["b64"].as_str().unwrap();
+        assert!(b64.len() > 100, "wecom.png must come back as base64");
+        // 也接受内核落盘的原样相对路径。
+        let prefixed = builtin_connector_icon_res("r-icon", "file=img/connectors/wecom.png");
+        assert_eq!(prefixed.status, 200);
+
+        for q in [
+            "file=../wecom.png",
+            "file=img/connectors/../../secret.png",
+            "file=wecom.svg",
+            "file=Wecom.png",
+            "file=wecom.png%00.png",
+            "",
+        ] {
+            let denied = builtin_connector_icon_res("r-icon", q);
+            assert_eq!(denied.status, 404, "must refuse {q}");
+        }
     }
 
     fn req(path: &str) -> ReqEnvelope {

@@ -230,33 +230,33 @@
 						@click="skillQuery = ''"></rice-icon>
 				</view>
 			</view>
-			<view class="app-plus__skill" v-for="item in filteredSkills" :key="item.id"
-				:class="isSkillOn(item.id) ? 'app-plus__skill--on' : ''">
+			<!-- 与连接器页同一行式：图标 + 名称 + 描述 + 开关。不画色块徽章、不对勾、不放完成按钮。
+			     图标必须放进 title，不能放 leftIcon：真机上这个插槽里 image 不出像素。 -->
+			<view class="app-plus__conn" v-for="item in filteredSkills" :key="item.id">
 				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="onSkillRow(item)">
-					<template #leftIcon>
-						<rice-tag :text="item.badge" :color="item.color" text-size="16px" :custom-style="badgeStyle"></rice-tag>
-					</template>
 					<template #title>
-						<view class="app-plus__skill-tx">
-							<text class="app-plus__skill-name">{{ item.name }}</text>
-							<text class="app-plus__skill-desc">{{ item.desc }}</text>
+						<view class="app-plus__conn-row">
+							<view class="app-plus__conn-icon">
+								<text v-if="!skillIconReady(item)" class="app-plus__conn-letter">{{ skillLetter(item) }}</text>
+								<image v-if="skillIconSrc(item).length > 0" class="app-plus__conn-img" :src="skillIconSrc(item)"
+									mode="scaleToFill" @load="onSkillIconLoad(item)"
+									@error="onSkillIconError(item)"></image>
+							</view>
+							<view class="app-plus__conn-tx">
+								<text class="app-plus__conn-name">{{ item.name }}</text>
+								<text class="app-plus__conn-desc">{{ item.desc }}</text>
+							</view>
 						</view>
 					</template>
 					<template #rightIcon>
-						<!-- 多选对勾（PC skill-chip 可挂多张）：点行切换，不关闭弹层，可连选 -->
-						<view v-if="isSkillOn(item.id)" class="app-plus__skill-check">
-							<rice-icon name="checked" size="16px" color="var(--color-primary)"></rice-icon>
+						<view class="app-plus__conn-sw" @click.stop>
+							<rice-switch :model-value="isSkillOn(item.id)" width="44px" active-color="var(--color-primary)"
+								inactive-color="var(--color-border)" @change="onSkillRow(item)"></rice-switch>
 						</view>
 					</template>
 				</rice-cell>
 			</view>
 			<text v-if="filteredSkills.length === 0" class="app-plus__empty">{{ t('home.skills.empty') }}</text>
-			<!-- 多选不自动关闭：底部「完成」收口（对齐连接器页的开关式多选） -->
-			<view class="app-plus__done">
-				<rice-button type="primary" size="small" shape="round" width="100%" :text="t('home.plus.done')"
-					text-color="var(--color-text-inverse)"
-					:custom-style="doneStyle" @click="emit('close')"></rice-button>
-			</view>
 		</view>
 
 		<view v-else>
@@ -275,22 +275,21 @@
 			<text v-if="!connectorSelectable" class="app-plus__readonly">{{ t('home.connectors.readonly') }}</text>
 			<view v-for="item in filteredConnectors" :key="item.id" class="app-plus__conn">
 				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="onToggleRow(item.id)">
-					<template #leftIcon>
-						<view class="app-plus__conn-icon" :style="'background-color:' + item.color">
-							<!-- 2026-12-23 真机报障「连接器只剩蓝底没有图标」：本例 leftIcon 插槽里 rice-image / rice-icon
-							     都不出像素（同插槽 view 底色、隔壁 rice-switch、title 两个 text 都正常），
-							     故改回原生元素：text 字母徽标 + 原生 image 叠放。
-							     图标 load 成功 → 撤字母（不留重影）；@error / 始终没 load → 留着字母（不空白）。 -->
-							<text v-if="!connIconReady(item)" class="app-plus__conn-letter">{{ connLetter(item) }}</text>
-							<image v-if="connIconSrc(item).length > 0" class="app-plus__conn-img" :src="connIconSrc(item)"
-								mode="aspectFit" @load="onConnIconLoad(item)"
-								@error="onConnIconError(item)"></image>
-						</view>
-					</template>
 					<template #title>
-						<view class="app-plus__conn-tx">
-							<text class="app-plus__conn-name">{{ item.name }}</text>
-							<text class="app-plus__conn-desc">{{ item.desc }}</text>
+						<!-- 2026-12-23 真机：leftIcon 插槽里 image 不出像素，只剩底色。
+						     图标改放 title 行内，和发现页卡片一样用普通 view 铺满，不再缩在色块中间。
+						     load 成功撤字母；@error 留字母，避免空白块。 -->
+						<view class="app-plus__conn-row">
+							<view class="app-plus__conn-icon">
+								<text v-if="!connIconReady(item)" class="app-plus__conn-letter">{{ connLetter(item) }}</text>
+								<image v-if="connIconSrc(item).length > 0" class="app-plus__conn-img" :src="connIconSrc(item)"
+									mode="scaleToFill" @load="onConnIconLoad(item)"
+									@error="onConnIconError(item)"></image>
+							</view>
+							<view class="app-plus__conn-tx">
+								<text class="app-plus__conn-name">{{ item.name }}</text>
+								<text class="app-plus__conn-desc">{{ item.desc }}</text>
+							</view>
 						</view>
 					</template>
 					<template #rightIcon>
@@ -591,13 +590,6 @@
 	// 【配套】所有 rice-cell 都传 :clickable="false"（关掉 rice-ui 自带的 hover-class），
 	// 行容器也不设 hover-class —— 点击不要任何底色（见 <style> 里「真因与终态口径」注释）。
 	const cellStyle = { backgroundColor: 'transparent', padding: '0' }
-	const badgeStyle: UTSJSONObject = {
-		width: '40px',
-		height: '40px',
-		'border-radius': '12px',
-		'margin-right': '12px'
-	}
-	// 技能页底部「完成」：主色按钮撑满一行（多选不自动关闭，需明确收口）
 	const doneStyle: UTSJSONObject = {
 		height: '40px'
 	}
@@ -701,6 +693,8 @@
 
 	function connIconSrc(item: ConnectorOption): string {
 		if (item.iconUrl.length === 0) return ''
+		// img/ 还没换成桌面进程下发的本地路径，塞给 image 必然失败
+		if (item.iconUrl.indexOf('img/') === 0) return ''
 		if (connIconFailed.value.indexOf(connIconKey(item)) >= 0) return ''
 		return item.iconUrl
 	}
@@ -724,6 +718,40 @@
 
 	/** 字母徽标：与发现页连接器卡片 firstLetter 同口径（首字符，拉丁字母转大写） */
 	function connLetter(item: ConnectorOption): string {
+		const name: string = item.name.trim()
+		if (name.length === 0) return ''
+		return name.substring(0, 1).toUpperCase()
+	}
+
+	function skillIconKey(item: SkillOption): string {
+		return 's|' + item.id + '|' + item.iconUrl
+	}
+
+	function skillIconSrc(item: SkillOption): string {
+		if (item.iconUrl.length === 0) return ''
+		if (item.iconUrl.indexOf('img/') === 0) return ''
+		if (connIconFailed.value.indexOf(skillIconKey(item)) >= 0) return ''
+		return item.iconUrl
+	}
+
+	function skillIconReady(item: SkillOption): boolean {
+		return connIconLoaded.value.indexOf(skillIconKey(item)) >= 0
+	}
+
+	function onSkillIconLoad(item: SkillOption): void {
+		const key: string = skillIconKey(item)
+		if (connIconLoaded.value.indexOf(key) < 0) connIconLoaded.value = connIconLoaded.value.concat([key])
+		connIconFailed.value = connIconDrop(connIconFailed.value, key)
+	}
+
+	function onSkillIconError(item: SkillOption): void {
+		const key: string = skillIconKey(item)
+		connIconLoaded.value = connIconDrop(connIconLoaded.value, key)
+		if (connIconFailed.value.indexOf(key) >= 0) return
+		connIconFailed.value = connIconFailed.value.concat([key])
+	}
+
+	function skillLetter(item: SkillOption): string {
 		const name: string = item.name.trim()
 		if (name.length === 0) return ''
 		return name.substring(0, 1).toUpperCase()
@@ -1186,31 +1214,42 @@
 			background-color: var(--color-bg-card);
 		}
 
+		/* 图标放在 title 行内，不走 leftIcon。行本身负责横向排列，图和字不再被插槽裁掉。 */
+		&__conn-row {
+			flex-direction: row;
+			align-items: center;
+			flex: 1;
+			min-width: 0;
+		}
+
 		&__conn-icon {
 			position: relative;
-			width: 40px;
-			height: 40px;
+			width: 44px;
+			height: 44px;
 			margin-right: 12px;
 			border-radius: 12px;
+			background-color: var(--color-bg-hover);
+			overflow: hidden;
 			align-items: center;
 			justify-content: center;
+			flex-shrink: 0;
 		}
 
-		/* 字母徽标常驻打底：图标没加载出来 / 根本没有 iconUrl 时也能看清是哪一家 */
+		/* 字母只在没图时露出来，颜色跟列表一致，不再用白字压色块 */
 		&__conn-letter {
-			font-size: 16px;
-			font-weight: 700;
-			line-height: 20px;
-			color: var(--color-on-solid);
+			font-size: 18px;
+			font-weight: 720;
+			line-height: 22px;
+			color: var(--color-text);
 		}
 
-		/* 图标叠在字母之上（28×28 居中，四周留 6px）：@load 后字母撤掉，@error 则整块 image 撤掉 */
+		/* 图铺满 44px，和发现页卡片同一尺寸，不再缩在色块中间 */
 		&__conn-img {
 			position: absolute;
-			left: 6px;
-			top: 6px;
-			width: 28px;
-			height: 28px;
+			left: 0;
+			top: 0;
+			width: 44px;
+			height: 44px;
 		}
 
 		&__conn-sw {

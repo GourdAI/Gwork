@@ -250,6 +250,14 @@ test('12 locales all carry the same account key set', () => {
     // 人机校验（拼图滑块，后台 captcha_provider=slider）：面板标题/换一张/取消/
     // 验证失败；unavailable 为 IPC 桥缺方法时的兜底提示。
     'captcha_title', 'captcha_refresh', 'captcha_cancel', 'captcha_failed',
+    // 订阅套餐弹层（app-subscription.js）：查看在售套餐、余额支付、在线收银台。
+    'subscription', 'sub_current', 'sub_none', 'sub_refresh', 'sub_empty',
+    'sub_validity', 'sub_unit_year', 'sub_unit_month', 'sub_unit_day',
+    'sub_unit_hour', 'sub_unit_custom', 'sub_reset_never', 'sub_reset_daily',
+    'sub_reset_weekly', 'sub_reset_monthly', 'sub_reset_custom', 'sub_limit',
+    'sub_pay_balance', 'sub_insufficient', 'sub_pay', 'sub_online_note',
+    'sub_load_failed', 'sub_paid', 'sub_pay_failed', 'sub_opened',
+    'sub_active', 'sub_expired', 'sub_quota', 'sub_quota_unlimited',
     // 服务端鉴权错误码 → 文案（app-account.js AUTH_ERROR_KEYS）。这些键经变量
     // 传给 t()，静态扫不到调用点，必须在此显式登记：否则「12 份语言包同时缺该
     // 键」不会被抓到，登录失败就会退回显示裸键名——正是本轮要消灭的现象。
@@ -833,4 +841,41 @@ test('absolute session ceiling matches between backend and desktop client', () =
     'auth.rs::ABSOLUTE_TTL_SECS must equal service/auth_token.go::LoginSessionAbsoluteTTL');
   // 产品决策：放宽到一年，避免常开的桌面端每季度被强制登出。
   assert.equal(goDays, 365);
+});
+
+test('subscription checkout stays on the admin pay routes and the account entry opens it', () => {
+  const auth = stripRustComments(read('src-tauri/src/auth.rs'));
+  const checkout = auth.slice(auth.indexOf('fn auth_subscription_checkout'));
+  assert.ok(checkout.length > 0, 'auth_subscription_checkout missing');
+  for (const route of [
+    '"/api/subscription/stripe/pay"',
+    '"/api/subscription/creem/pay"',
+    '"/api/subscription/waffo-pancake/pay"',
+    '"/api/subscription/epay/pay"',
+    '"/api/subscription/balance/pay"'
+  ]) {
+    assert.ok(auth.includes(route), 'missing pay route ' + route);
+  }
+  // 四条在线支付都不走 ApiSuccess。解包 data 会把 message:"success" 判成失败，
+  // 也会丢掉 epay 顶层 url 和必须 POST 的签名字段。
+  assert.ok(checkout.includes('authorized_post_raw'),
+    'checkout must keep the raw payment envelope');
+  assert.ok(!checkout.includes('authorized_post('),
+    'checkout must not unwrap payment responses as ApiSuccess');
+  assert.ok(auth.includes('fn payment_response_ok'),
+    'payment envelopes need their own success check');
+  assert.ok(auth.includes('fn authorized_send'),
+    'GET and POST must share one authenticated send path');
+
+  const ui = read('ui/js/app-subscription.js');
+  assert.ok(ui.includes('authSubscriptionPlans'), 'plans must go through IPC');
+  assert.ok(ui.includes('authSubscriptionBalancePay'), 'balance pay must go through IPC');
+  assert.ok(ui.includes("window.open(url, '_blank'"), 'online checkout must open through the system-browser handler');
+  assert.ok(ui.includes("form.method = 'POST'"), 'epay checkout must submit its signed fields');
+  assert.ok(!ui.includes('a.target'), 'a clicked blank anchor stays inside the app window');
+  assert.ok(!/fetch\s*\(/.test(ui), 'subscription UI must not call the backend directly');
+  assert.ok(read('ui/js/app-account.js').includes("act === 'subscription'"),
+    'account menu must open the subscription panel');
+  assert.ok(read('ui/js/app-bootstrap.js').includes("'/js/app-subscription.js'"),
+    'subscription script must be loaded by bootstrap');
 });

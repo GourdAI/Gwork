@@ -72,7 +72,7 @@
     <div class="sidebar-header">
 <div class="sidebar-header-top">
 <div class="sidebar-logo">
-<img src="/img/favicon.png" alt="GWork" class="sidebar-logo-img"/>
+<img src="/img/favicon-128.png" alt="GWork" class="sidebar-logo-img"/>
 <span class="sidebar-logo-text">GWork</span>
 </div>
 </div>
@@ -324,5 +324,7 @@
 <!-- ============ 片段装配 + 应用脚本按序加载 ============ -->
 <script src="/js/app-i18n.js"></script>
 <script src="/js/app-bootstrap.js"></script>
+<!-- 渲染进程闲置回收：窗口长时间不可见且无进行中工作时重载页面，把已提交但用不上的内存页还给系统 -->
+<script src="/js/app-renderer-recycle.js"></script>
 </body>
 </html>

@@ -899,6 +899,53 @@ async fn keyring_clear() {
 /// （writeLoginResponse / RefreshAuth / GetSelf）都显式带 `success:true`，
 /// 因此这里与 parse_register_response 统一成 fail-closed，避免同一类漏洞
 /// 在登录 / refresh / self 三条链路上各留一份。
+fn api_error_string(status: reqwest::StatusCode, v: &serde_json::Value) -> String {
+    // new-api 的 writeAuthSessionError 把精确原因放在 code 里，message 只是
+    // HTTP StatusText（如 "Unauthorized"）。把 code 带出来，客户端才能
+    // 区分「会话已撤销」与「网络/限流/后台 5xx」，避免误清用户凭据。
+    let code = v
+        .get("code")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let msg = v
+        .get("message")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("后台返回 HTTP {}", status.as_u16()));
+    if code.is_empty() {
+        msg
+    } else {
+        format!("{} [{}]", msg, code)
+    }
+}
+
+/// 订阅在线支付的成功判定。admin 的四条 pay 路由成功时写
+/// `{message:"success"}` 且不带 `success` 字段；标准 `ApiSuccess` 则带
+/// `success:true`。两者都算成功。`paymentError` 是 HTTP 200 +
+/// `{message:"error", data:"原因"}`，不能因为状态码是 200 就放行。
+fn payment_response_ok(status: reqwest::StatusCode, v: &serde_json::Value) -> bool {
+    if !status.is_success() {
+        return false;
+    }
+    if v.get("success").and_then(|x| x.as_bool()) == Some(true) {
+        return true;
+    }
+    v.get("message").and_then(|x| x.as_str()) == Some("success")
+}
+
+fn payment_error_string(status: reqwest::StatusCode, v: &serde_json::Value) -> String {
+    // paymentError 把可读原因放在 data（字符串），message 只是固定的 "error"。
+    if let Some(reason) = v.get("data").and_then(|x| x.as_str()) {
+        let reason = reason.trim();
+        if !reason.is_empty() {
+            return reason.to_string();
+        }
+    }
+    api_error_string(status, v)
+}
+
 fn parse_api_response<T: for<'de> Deserialize<'de>>(
     status: reqwest::StatusCode,
     body: &str,
@@ -906,25 +953,7 @@ fn parse_api_response<T: for<'de> Deserialize<'de>>(
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|_e| format!("后台返回无法解析（{}）", status.as_u16()))?;
     if !status.is_success() || v.get("success").and_then(|x| x.as_bool()) != Some(true) {
-        // new-api 的 writeAuthSessionError 把精确原因放在 code 里，message 只是
-        // HTTP StatusText（如 "Unauthorized"）。把 code 带出来，客户端才能
-        // 区分「会话已撤销」与「网络/限流/后台 5xx」，避免误清用户凭据。
-        let code = v
-            .get("code")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let msg = v
-            .get("message")
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("后台返回 HTTP {}", status.as_u16()));
-        return Err(if code.is_empty() {
-            msg
-        } else {
-            format!("{} [{}]", msg, code)
-        });
+        return Err(api_error_string(status, &v));
     }
     let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
     serde_json::from_value(data).map_err(|e| format!("后台响应字段缺失: {}", e))
@@ -1700,37 +1729,7 @@ impl AuthState {
 
     /// 需要鉴权的后台请求（如 /api/user/self）。access token 临近到期时先刷新。
     pub async fn authorized_get(&self, path: &str) -> Result<serde_json::Value, String> {
-        self.ensure_host().await;
-        if self
-            .snapshot()
-            .map(|s| s.access_expires_at <= now_secs() + REFRESH_LEAD_SECS)
-            .unwrap_or(true)
-        {
-            if let Err(e) = self.refresh().await {
-                // 会话被判定不可恢复：官方 key 必须跟着会话一起失效，本地
-                // 登录态同步翻成未登录（UI 校验轮同帧可见）。
-                if is_session_terminal_error(&e) {
-                    self.mark_session_dead();
-                }
-                return Err(e);
-            }
-        }
-        let s = self.snapshot().ok_or_else(|| "尚未登录".to_string())?;
-        let url = format!("{}{}", self.host(), path);
-        let resp = self
-            .client
-            .get(&url)
-            .header("Origin", request_origin(&self.host()))
-            .header("Accept", "application/json")
-            .bearer_auth(&s.access_token)
-            .send()
-            .await
-            .map_err(|e| format!("无法连接后台: {}", e))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("读取响应失败: {}", e))?;
+        let (status, body) = self.authorized_send("GET", path, None).await?;
         let result = parse_api_response(status, &body);
         if let Err(ref e) = result {
             // 任何鉴权请求若被服务端判定「会话已死」，都不能继续留着模型 key，
@@ -1740,6 +1739,92 @@ impl AuthState {
             }
         }
         result
+    }
+
+    /// 需要鉴权的写请求。与 `authorized_get` 同一套临期刷新与会话判死，
+    /// 只是方法换成 POST、带 JSON body。成功时解包 data（可为 null）。
+    pub async fn authorized_post(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let (status, text) = self.authorized_send("POST", path, Some(body)).await?;
+        match parse_api_response(status, &text) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if is_session_terminal_error(&e) {
+                    self.mark_session_dead();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// 同 `authorized_post`，但保留完整信封。订阅在线支付不走 `ApiSuccess`：
+    /// 成功是 `{message:"success", data}`，失败是 HTTP 200 + `{message:"error", data:原因}`，
+    /// epay 的收银台地址还在顶层 `url`。只认 `success:true` 会把已创建的支付单判成失败。
+    pub async fn authorized_post_raw(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let (status, text) = self.authorized_send("POST", path, Some(body)).await?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|_| format!("后台返回无法解析（{}）", status.as_u16()))?;
+        if !payment_response_ok(status, &v) {
+            let err = payment_error_string(status, &v);
+            if is_session_terminal_error(&err) {
+                self.mark_session_dead();
+            }
+            return Err(err);
+        }
+        Ok(v)
+    }
+
+    async fn authorized_send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        self.ensure_host().await;
+        if self
+            .snapshot()
+            .map(|s| s.access_expires_at <= now_secs() + REFRESH_LEAD_SECS)
+            .unwrap_or(true)
+        {
+            if let Err(e) = self.refresh().await {
+                if is_session_terminal_error(&e) {
+                    self.mark_session_dead();
+                }
+                return Err(e);
+            }
+        }
+        let s = self.snapshot().ok_or_else(|| "尚未登录".to_string())?;
+        let url = format!("{}{}", self.host(), path);
+        let mut req = match method {
+            "POST" => self.client.post(&url),
+            _ => self.client.get(&url),
+        };
+        req = req
+            .header("Origin", request_origin(&self.host()))
+            .header("Accept", "application/json")
+            .bearer_auth(&s.access_token);
+        if let Some(body) = body {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(body.to_string());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("无法连接后台: {}", e))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取响应失败: {}", e))?;
+        Ok((status, text))
     }
 
     /// 常驻保活任务：按 access_expires_at 提前刷新；失败按固定间隔重试，
@@ -2180,9 +2265,123 @@ pub async fn auth_self(app: tauri::AppHandle) -> Result<serde_json::Value, Strin
     state_of(&app)?.authorized_get("/api/user/self").await
 }
 
+/// 订阅套餐只读：`GET /api/subscription/plans`。合规未确认时后台返回空数组，
+/// 不是错误。响应信封由 `authorized_get` 解包，前端拿到的是 data 本体。
+#[tauri::command]
+pub async fn auth_subscription_plans(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    state_of(&app)?.authorized_get("/api/subscription/plans").await
+}
+
+/// 当前用户订阅：`GET /api/subscription/self`。
+/// data = { billing_preference, subscriptions, all_subscriptions }。
+#[tauri::command]
+pub async fn auth_subscription_self(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    state_of(&app)?.authorized_get("/api/subscription/self").await
+}
+
+/// 支付方式开关：`GET /api/user/topup/info`。用于决定套餐页展示哪些在线支付。
+#[tauri::command]
+pub async fn auth_topup_info(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    state_of(&app)?.authorized_get("/api/user/topup/info").await
+}
+
+/// 站点公开状态（含 quota_per_unit）。余额支付扣费 = ceil(price * quota_per_unit)，
+/// 必须用服务端下发的单位，客户端不得写死。
+#[tauri::command]
+pub async fn auth_site_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    state_of(&app)?.authorized_get("/api/status").await
+}
+
+/// 用钱包余额购买订阅：`POST /api/subscription/balance/pay`，body `{plan_id}`。
+/// 成功时 data 为 null，前端只看 Result 是否 Ok。
+#[tauri::command]
+pub async fn auth_subscription_balance_pay(
+    app: tauri::AppHandle,
+    plan_id: i64,
+) -> Result<serde_json::Value, String> {
+    if plan_id <= 0 {
+        return Err("Invalid parameters".to_string());
+    }
+    state_of(&app)?
+        .authorized_post(
+            "/api/subscription/balance/pay",
+            serde_json::json!({ "plan_id": plan_id }),
+        )
+        .await
+}
+
+/// 创建在线支付单并返回收银台信息。provider 只允许 stripe / creem / waffo-pancake / epay，
+/// 与 admin `router/api-router.go` 的四条 pay 路由一一对应；epay 必须带 payment_method。
+///
+/// 这四条路由都不走 `ApiSuccess`：成功体是 `{message:"success", data}`，epay 还把
+/// 收银台地址放在顶层 `url`，`data` 是要 POST 过去的表单字段。统一保留原始信封，
+/// 前端按 admin 购买弹窗同一规则取地址；用 `authorized_post` 解包会把
+/// `message:"success"` 且没有 `success:true` 的成功响应判成失败。
+#[tauri::command]
+pub async fn auth_subscription_checkout(
+    app: tauri::AppHandle,
+    plan_id: i64,
+    provider: String,
+    payment_method: Option<String>,
+) -> Result<serde_json::Value, String> {
+    if plan_id <= 0 {
+        return Err("Invalid parameters".to_string());
+    }
+    let path = match provider.as_str() {
+        "stripe" => "/api/subscription/stripe/pay",
+        "creem" => "/api/subscription/creem/pay",
+        "waffo-pancake" => "/api/subscription/waffo-pancake/pay",
+        "epay" => "/api/subscription/epay/pay",
+        _ => return Err("Payment method does not exist".to_string()),
+    };
+    let mut body = serde_json::json!({ "plan_id": plan_id });
+    if provider == "epay" {
+        let method = payment_method.unwrap_or_default();
+        if method.trim().is_empty() {
+            return Err("Please select a payment method".to_string());
+        }
+        body["payment_method"] = serde_json::Value::String(method);
+    }
+    state_of(&app)?.authorized_post_raw(path, body).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 订阅收银台不走 ApiSuccess。漏认 `message:"success"` 会在订单已创建后
+    /// 向用户报失败；漏拒 HTTP 200 的 `paymentError` 则会把错误页当成收银台。
+    #[test]
+    fn subscription_checkout_accepts_payment_envelope_and_rejects_payment_error() {
+        let ok = reqwest::StatusCode::OK;
+        let stripe = serde_json::json!({
+            "message": "success",
+            "data": { "pay_link": "https://pay.example/stripe" }
+        });
+        let epay = serde_json::json!({
+            "message": "success",
+            "url": "https://pay.example/epay",
+            "data": { "pid": "1", "sign": "abc" }
+        });
+        let standard = serde_json::json!({ "success": true, "message": "", "data": null });
+        assert!(payment_response_ok(ok, &stripe));
+        assert!(payment_response_ok(ok, &epay));
+        assert!(payment_response_ok(ok, &standard));
+
+        let failed = serde_json::json!({
+            "message": "error",
+            "data": "Stripe is not configured or key is invalid"
+        });
+        assert!(!payment_response_ok(ok, &failed));
+        assert_eq!(
+            payment_error_string(ok, &failed),
+            "Stripe is not configured or key is invalid"
+        );
+        assert!(!payment_response_ok(
+            reqwest::StatusCode::BAD_GATEWAY,
+            &stripe
+        ));
+    }
 
     /// 登录后撤销被顶替的本机会话：三种跳过条件必须逐一守住，否则会把刚登录
     /// 成功的用户自己弄掉线。真值表全部枚举，缺一条就是回归。

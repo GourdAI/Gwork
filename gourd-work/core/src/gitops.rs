@@ -142,7 +142,30 @@ pub fn git(repo: &Path, args: &[&str]) -> GitOut {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
 
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        match cmd.args(&refs).current_dir(&repo).output() {
+        cmd.args(&refs).current_dir(&repo);
+        // 改用 spawn + wait_with_output（原为 output()）：只有拿到 Child 才能把它
+        // 挂进进程级共享作业。git 会拉起常驻守护进程（实测本机 5 个
+        // fsmonitor--daemon，每个 46~110 MB 私有内存），它们活过本次调用是合理的，
+        // 活过应用就是泄漏 —— 共享作业让它们随应用退出被内核一并终止。
+        let spawned = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let output = match spawned {
+            Ok(child) => {
+                if !crate::mcp::procjob::assign_to_lifetime_job(&child)
+                    && crate::mcp::procjob::LIFETIME_JOB_SUPPORTED
+                {
+                    // 静默失败 = fsmonitor 守护进程永久泄漏且无人知晓（实测每个 46~110MB）。
+                    // 非 Windows 上作业对象是空实现，那不是故障，不该每次 git 都刷一条。
+                    tracing::warn!("git 子进程未能挂入进程级作业：其守护进程不会随应用退出回收");
+                }
+                child.wait_with_output()
+            }
+            Err(e) => Err(e),
+        };
+        match output {
             Ok(o) => GitOut {
                 code: o.status.code().unwrap_or(-1),
                 // git on a legacy Chinese Windows install prints GBK messages

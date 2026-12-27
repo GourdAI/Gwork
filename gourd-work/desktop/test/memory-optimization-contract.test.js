@@ -48,8 +48,11 @@ test('会话淘汰会释放流式渲染器、附件 meta、预览 iframe 与后�
 });
 
 test('附件 meta 缓存有条目数和估算字节上限，并按会话清理', () => {
-    assert.match(message, /ATTACH_META_CACHE_MAX\s*=\s*160/);
-    assert.match(message, /ATTACH_META_CACHE_MAX_BYTES\s*=\s*32\s*\*\s*1024\s*\*\s*1024/);
+    /* 【2026-12-25 收紧】160/32MB → 60/8MB：缩略图 meta 含 base64 dataUrl，32MB 硬上限在
+       长会话下是渲染进程里最大的单个有界大对象；缩略图只在消息可见时需要，LRU 未命中走一次
+       meta 请求即可（与首次加载同价）。护栏随之锁新值，防止回退到旧上限。 */
+    assert.match(message, /ATTACH_META_CACHE_MAX\s*=\s*60/);
+    assert.match(message, /ATTACH_META_CACHE_MAX_BYTES\s*=\s*8\s*\*\s*1024\s*\*\s*1024/);
     assert.match(message, /attachMetaCacheBytes/);
     assert.match(message, /window\.discardAttachmentMetaSession\s*=\s*discardAttachmentMetaSession/);
     assert.match(message, /dropAttachMetaCacheKey\(keys\[i\]\)/);

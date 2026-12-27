@@ -335,6 +335,7 @@
                 if (exist && exist.src === meta.dataUrl) continue;
                 var img = document.createElement('img');
                 img.className = 'tm-src-thumb';
+                img.decoding = 'async';
                 img.src = meta.dataUrl;
                 img.alt = '';
                 icon.textContent = '';

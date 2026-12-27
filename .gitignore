@@ -130,6 +130,5 @@ gourd-work-app/build/tab-icons-preview.png
 # 工具/系统在仓库根误建的缓存：Qoder 粘贴图缓存、PowerShell 模块分析缓存。
 # 这两项历史上曾被误提交进 HEAD，已于 2026-12 用 `git rm --cached` 从索引移除
 # （仅停止跟踪，本机文件仍留在磁盘上）。
-/.qoder-input-images/
 /Microsoft/
-
+/build

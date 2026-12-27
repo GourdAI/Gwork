@@ -962,9 +962,13 @@ for (const f of langFiles) {
 const plusSheet = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
 const connectorIconRunEnv = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.ts'), 'utf8');
 assert.ok(/fieldString\(item, 'iconUrl'\)/.test(connectorIconRunEnv)
-	&& /rawIconUrl\.indexOf\('img\/'\) === 0 \? '\/static\/' \+ rawIconUrl : rawIconUrl/.test(connectorIconRunEnv)
-	&& /iconUrl: iconUrl/.test(connectorIconRunEnv),
-	'installed connector mapping must preserve iconUrl and map bundled img/ paths to /static/');
+	&& /hydrateIconUrls\(connectors\.value,/.test(connectorIconRunEnv)
+	&& /hydrateIconUrls\(skills\.value,/.test(connectorIconRunEnv)
+	&& /connectors\.value = connectors\.value\.slice\(\)/.test(connectorIconRunEnv)
+	&& !/\/static\/' \+ rawIconUrl/.test(connectorIconRunEnv)
+	&& !/color: '#2f7df6'/.test(connectorIconRunEnv)
+	&& !/color: '#6b5bd2'/.test(connectorIconRunEnv),
+	'installed connector/skill mapping must keep iconUrl and hydrate builtin icons from the desktop process, never bundle them as /static/ or paint a brand-color tile');
 /* 【2026-12-23 真机报障「连接器不显示图标，只剩蓝底」】
    旧断言要求这里是 rice-image + rice-icon「app」兜底 —— 真机上两者在这个 leftIcon 插槽里都不出像素
    （同插槽 view 底色 / 隔壁 rice-switch / title 的两个 text 都正常），所以断言本身写错了方向。
@@ -996,16 +1000,26 @@ assert.ok(/if \(!visible\) return[\s\S]{0,3000}?connIconFailed\.value = \[\]/.te
 	'opening the sheet must clear the failed-icon table so a one-off weak-network failure retries on the next open (the sheet instance lives for the whole app session)');
 assert.ok(!/<rice-image/.test(plusSheet) && !/riceIconName\(/.test(plusSheet) && !/RICE_ICON_MAP/.test(plusSheet),
 	'the plus sheet must not go back to rice-image / rice-icon font glyphs for connector icons (renders nothing in the leftIcon slot)');
-// 内置图标必须随包：内核 featured 表只回 `img/connectors/xxx` 相对路径，app 侧映射到 /static/ —
-// 少一张图就是「那一行永远只有字母」。桌面 ui/img/connectors 是唯一真源，逐张比对（PNG 才可在 App 端渲染）。
+	assert.ok(!/#leftIcon/.test(plusSheet) && /app-plus__conn-row/.test(plusSheet) && /mode="scaleToFill"/.test(plusSheet),
+		'picker icons must sit in the title row and fill the 44px tile; leftIcon slot paints no pixels on device');
+	assert.ok(/\/web\/settings\/mcp\/cli\/list/.test(connectorIconRunEnv)
+		&& /fieldString\(cli, 'pick_key'\)/.test(connectorIconRunEnv)
+		&& /fieldString\(cli, 'logo_url'\)/.test(connectorIconRunEnv)
+		&& !/['"]cli:'/.test(connectorIconRunEnv),
+		'session/task picker must merge authorized CLI connectors by kernel pick_key and logo_url, never invent a cli: prefix');
+// 内置图标不得打进移动包。桌面 ui/img/connectors 是唯一真源，由桌面进程
+// include_bytes 后经 /web/settings/mcp/builtin-icon 下发。移动端再复制一份就是包体积回潮。
 {
-	const deskIcons = path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'ui', 'img', 'connectors');
 	const appIcons = path.join(__dirname, '..', 'static', 'img', 'connectors');
-	if (fs.existsSync(deskIcons)) {
-		const missing = fs.readdirSync(deskIcons).filter((f) => f.endsWith('.png'))
-			.filter((f) => !fs.existsSync(path.join(appIcons, f)));
-		assert.deepEqual(missing, [], 'mobile static/img/connectors is missing bundled connector icons: ' + missing.join(', '));
-	}
+	assert.ok(!fs.existsSync(appIcons), 'mobile package must not bundle desktop connector icons under static/img/connectors');
+	const link = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+	assert.ok(/fn builtin_connector_icon_res\(/.test(link) && /wecom\.png/.test(link),
+		'desktop device_link must serve builtin connector PNGs itself');
+	assert.ok(!/background-color:' \+ item\.color/.test(plusSheet),
+		'plus sheet connector/skill tiles must not paint a per-item brand background');
+	assert.ok(/view === 'skills'[\s\S]{0,2500}?rice-switch/.test(plusSheet)
+		&& !/rice-tag/.test(plusSheet),
+		'skill picker must use the connector row (icon + switch), not a colored badge');
 }
 assert.ok(!/ATTACHMENTS/.test(plusSheet) && !/home\.plus\.photo/.test(plusSheet),
 	'the plus sheet must not keep the fake attachment cards (name-only tags with no upload path)');
@@ -2313,7 +2327,8 @@ assert.ok(/env\.restoreSelectedSkills\(selectedSkillsAtSend\)/.test(sendFn) && /
 assert.ok(/env\.clearSelectedSkills\(\)/.test(sendFn), 'send success must consume the skill selection via the hook');
 assert.ok(/selectedSkills: string\[\]/.test(plusSheetSrc) && /\(e: 'toggle-skill', id: string\)/.test(plusSheetSrc) && !/select-skill/.test(plusSheetSrc),
     'the plus sheet must toggle skills (multi-select) instead of single-select');
-assert.ok(/home\.plus\.done/.test(plusSheetSrc), 'the multi-select skill list needs an explicit Done row');
+assert.ok(/view === 'skills'[\s\S]{0,2500}?rice-switch/.test(plusSheetSrc) && !/rice-tag/.test(plusSheetSrc),
+    'the skill picker must match the connector row: icon + switch, no colored badge and no extra Done row');
 assert.ok(/v-if="!processing" class="app-composer__circ app-composer__circ--gap" @click\.stop="emit\('open-plus'\)"/.test(composer) && !/v-if="!canSend"/.test(composer),
     'the expanded composer plus button must stay while typing (attachments/skills stack with text)');
 for (const f of langFiles) {
@@ -4843,7 +4858,11 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         }
         assert.ok(/broadcast_frame\(state, "\*", frame\)\.await;/.test(helper32), 'task-finished frame must go through the * channel');
         assert.ok(/store_for\(state, session_id\)\.read_title\(session_id\)/.test(helper32), 'frame must carry the sidebar title (label.txt > title.txt > first USER)');
-        assert.equal((core32.match(/broadcast_task_finished\(&state, &session_id, &run_id, /g) || []).length, 2,
+        /* 【2026-12-24】内核把这两处 `broadcast_task_finished(` 调用改成 rustfmt 多行形态
+           （参数各占一行，见 mod.rs:4032 / 4665）。旧正则写死「左括号后紧跟 &state」，
+           于是**两处调用明明都在**也恒判 0 !== 2，`npm run verify:fixes` 整条门禁报红。
+           这里只放宽参数间的空白/换行，锁仍然要求「恰好两条收尾路径」。 */
+        assert.equal((core32.match(/broadcast_task_finished\(\s*&state,\s*&session_id,\s*&run_id,/g) || []).length, 2,
             'mod.rs must broadcast from exactly two completion paths: interactive cleanup + no-model early return (scheduled_runner is the third)');
         const cleanup32 = core32.slice(core32.indexOf('drop(fwd_handle);'), core32.indexOf('"run completed"'));
         /* 【2026-12-22】这条锁的**顺序语义没变**，变的是调用形态：`unregister_running` 现在带第三参
@@ -4854,7 +4873,10 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/unregister_running\(&state, &session_id(?:,\s*RunMatch::\w+\([^)]*\))?\)\.await;\s*(?:\/\/[^\n]*\n\s*)*broadcast_task_finished\(/.test(cleanup32),
             'interactive cleanup must broadcast AFTER unregister_running (running=false lands before the toast)');
         const loop32 = fs.readFileSync(path.join(root32, 'gourd-work', 'core', 'src', 'server', 'scheduled_runner.rs'), 'utf8');
-        assert.ok(/super::broadcast_task_finished\(&state, &session_id, &config\.run_id, &result\.stop_reason, &answer\)\.await;/.test(loop32),
+        /* 【2026-12-24】同上：scheduled_runner.rs 的调用也已改成 rustfmt 多行形态
+           （参数各占一行，见 scheduled_runner.rs:660）。旧正则写死单行，**调用明明在**
+           也恒判失败。这里只放宽参数间的空白/换行，锁仍然要求「定时任务路径必须广播」。 */
+        assert.ok(/super::broadcast_task_finished\(\s*&state,\s*&session_id,\s*&config\.run_id,\s*&result\.stop_reason,\s*&answer,?\s*\)\s*\.await;/.test(loop32),
             'scheduled runner (scheduled tasks, almost always unattended) must broadcast too');
         // device_link
         const dl32 = fs.readFileSync(path.join(root32, 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
@@ -6233,8 +6255,8 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             '带参重载必须真正填入 {n}');
         assert.equal(tt('scheduled.everyMinutes', { n: '30' }), '每 30 分钟',
             '定时任务页的间隔文案必须带上数字');
-        assert.equal(tt('scheduled.onceAt', { date: '12-25', time: '09:30' }), '12-25 09:30（单次）',
-            '单次任务文案必须同时带上日期与时刻');
+        assert.equal(tt('scheduled.modeDaily'), '每天', '频率档文案必须与桌面端同词');
+        assert.equal(tt('scheduled.weekday1'), '周一', '星期文案必须与桌面端同词');
         // 反证：旧写法确实填不上（这条钉住的是缺陷本身，防止有人「顺手改回去」）
         assert.equal(tt('scheduled.everyMinutes').replace('{n}', '30'), '每  分钟',
             '旧写法 t(key).replace 必须被证明无效——若此断言失败，说明 vue-i18n 行为变了，需重新评估');
@@ -6257,12 +6279,12 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const skIsInst = skillsSrc.slice(skillsSrc.indexOf('function isInstalled('), skillsSrc.indexOf('async function bootstrap('));
         assert.ok(/marketSlug/.test(skIsInst), '技能 isInstalled 必须优先用 marketSlug');
 
-        // 49-h) 内置图标：内核给的是桌面包内相对路径 img/...，移动端必须映射到 /static/ 且资源在包内
+        // 49-h) 内置图标不得再映射进移动包。列表原样留下 img/，页面 hydrate 向桌面进程要图。
         assert.ok(/export function iconSrc\(/.test(discoverTs), 'gwork-discover.ts 必须导出 iconSrc');
-        assert.ok(/indexOf\('img\/'\) === 0/.test(discoverTs) && /'\/static\/' \+ trimmed/.test(discoverTs),
-            'iconSrc 必须把 img/ 前缀映射到 /static/（桌面 asset 协议路径在移动端不存在）');
-        assert.equal((discoverTs.match(/iconSrc\(strOf\(/g) || []).length, 6,
-            '市场/已安装的技能与连接器 + 技能详情/连接器详情 六处图标都必须过 iconSrc');
+        assert.ok(!/'\/static\/' \+ trimmed/.test(discoverTs) && !/'\/static\/' \+ rawIconUrl/.test(discoverTs),
+            'iconSrc 不得再把 img/ 映射到 /static/（那会把桌面 UI 资源打进移动包）');
+        assert.ok(/displayIcon\(/.test(discoverTs),
+            '详情弹层必须等内置图标换成可显示地址再返回，不能把 img/ 相对路径塞给 image');
 
         // 49-h2) 【2026-12-14 真机实测缺陷】前置失败必须走 i18n。
         //   真机截图取证：未登录时错误条原样显示英文 `not signed in`。
@@ -6286,10 +6308,10 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const featuredRs = fs.readFileSync(path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'mcp', 'featured.rs'), 'utf8');
         const builtin = [...new Set(featuredRs.match(/img\/connectors\/[a-z0-9.-]+/g) || [])];
         assert.ok(builtin.length > 0, '内核精选表必须仍带内置图标（否则本检查失去意义）');
-        for (const rel of builtin) {
-            assert.ok(fs.existsSync(path.join(__dirname, '..', 'static', rel)),
-                '内置图标缺失，移动端会破图：static/' + rel);
-        }
+        assert.ok(!fs.existsSync(path.join(__dirname, '..', 'static', 'img', 'connectors')),
+            '内置图标不得打进移动包 static/img/connectors');
+        assert.ok(/fn catalog_card\(/.test(featuredRs),
+            '已安装缺 iconUrl 时必须能从精选表回查，不能让旧安装永远没有图片地址');
 
         // 49-i) 已安装技能卡必须用内核返回的 iconUrl（与市场卡同款，不退回首字母）
         const mineBlock = skillsSrc.slice(skillsSrc.indexOf('<block v-if="mineOpen">'), skillsSrc.indexOf('<!-- 市场推荐列表 -->'));
@@ -6512,7 +6534,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
                 '「我的连接器」计数只算已授权 CLI（cli/list 是编译期全表）; 作用域标签不再直出内核原始码');
         }
 
-        console.log('PASS  discover-review(mobile): 已安装项仅在「我的技能/连接器」内展示; bootstrap 逐路兜底不再永久 loading; 错误分槽不被并发抹掉; i18n 占位符改走带参重载（定时任务页 7 处一并修复，真实 vue-i18n 实跑验证）; CLI 条目不给「+」且按 authorized 计入已安装; 技能 isInstalled 按市场隔离; 内置图标 ' + builtin.length + ' 个全部入包并映射 /static/');
+        console.log('PASS  discover-review(mobile): 已安装项仅在「我的技能/连接器」内展示; bootstrap 逐路兜底不再永久 loading; 错误分槽不被并发抹掉; i18n 占位符改走带参重载（定时任务页 7 处一并修复，真实 vue-i18n 实跑验证）; CLI 条目不给「+」且按 authorized 计入已安装; 技能 isInstalled 按市场隔离; 内置图标 ' + builtin.length + ' 个由桌面进程下发，不打进移动包');
     }
     /* ─── 定时任务新建面板：模型 / 技能 / 连接器与输入框同口径（2026-12-15 用户报障） ───
        旧实现只有一个自带的模型 action-sheet（技能 / 连接器根本选不了），且模型清单走另一套 UI。
@@ -7145,10 +7167,15 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             && /'\/web\/chat\/scheduled\/update'/.test(discover),
             'gwork-discover 必须导出 updateScheduledTask 并 POST /web/chat/scheduled/update');
         const updateFn = discover.slice(discover.indexOf('export async function updateScheduledTask'));
-        for (const field of ['taskId=', 'prompt=', 'name=', 'intervalMinutes=', 'startAt=', 'expireAt=',
+        for (const field of ['taskId=', 'prompt=', 'name=', 'intervalMinutes=',
             'modelName=', 'thinkingDepth=', 'contextLength=', 'mcpServers=', 'maxIterations=']) {
             assert.ok(updateFn.includes(field), 'updateScheduledTask 必须显式提交 ' + field + '（内核是 optional patch，缺字段=不改）');
         }
+        // 【2026-12-24】有效期已与桌面端对齐：表单不再编辑，空串必须省略。
+        // 无条件拼 startAt=/expireAt= 会把空串当成「清除」，expireAt 空串会把窗口重置成 now+7 天。
+        assert.ok(/if \(task\.startAt\.length > 0\) form \+= '&startAt='/.test(updateFn)
+            && /if \(task\.expireAt\.length > 0\) form \+= '&expireAt='/.test(updateFn),
+            'updateScheduledTask 的 startAt/expireAt 必须非空才传（空串=不改既有窗口）');
         assert.ok(/mcpServers: string\[\] \| null/.test(discover) && /function strListOf\(/.test(discover),
             'ScheduledTaskRow.mcpServers 必须是 string[] | null（缺失/null → null，不能回落成 []）');
 
@@ -7171,10 +7198,23 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             '编辑态连接器必须按任务自己的选集回填（null 按空选集回填 = fail-closed 后唯一正确的「未设置」语义）');
         assert.ok(/scheduledConnectorsDirty\.value = true/.test(sched),
             '编辑态回填后必须置 scheduledConnectorsDirty，防止 ＋ 面板把聊天输入框的勾选覆盖过来');
-        assert.ok(/rfc3339ToLocalDate\(task\.startAt\)/.test(sched) && /rfc3339ToLocalDate\(task\.expireAt\)/.test(sched),
-            '有效期必须按本地时区回填（UTC 的 Z 时刻直接 slice(0,10) 在东八区会差一天）');
+        // 【2026-12-24】有效期控件已去掉（桌面端没有这一栏）。页面不得再回填 startAt/expireAt，
+        // 否则编辑保存会把既有窗口当成「用户清空」再提交。
+        assert.ok(!/rfc3339ToLocalDate\(task\.startAt\)/.test(sched) && !/initial-start-date/.test(sched),
+            '定时任务页不得再回填有效期（表单已与桌面端对齐，不再编辑 startAt/expireAt）');
 
-        /* ⑤ 弹层：同一张表单支持编辑态（标题/按钮文案 + 初值回填），不是另起一张只读页。 */
+        /* ⑤ 弹层：同一张表单支持编辑态（标题/按钮文案 + 初值回填），不是另起一张只读页。
+              【2026-12-24】频率档与桌面端对齐：每天 / 按间隔 / Cron，星期改成多选胶囊，
+              时刻用自绘 picker-view。rice-datetime-picker 在暗色下选中条几乎看不见，
+              rice-action-sheet 的单选「每天/工作日/周一…」也表达不了桌面端的任意子集。 */
+        assert.ok(/value: 'daily'/.test(sheetSrc) && /value: 'interval'/.test(sheetSrc) && /value: 'cron'/.test(sheetSrc),
+            '频率三档必须是 daily / interval / cron（与桌面端同口径，不再是 cycle / once）');
+        assert.ok(!/<rice-datetime-picker/.test(sheetSrc) && !/<rice-action-sheet/.test(sheetSrc),
+            '创建表单的时刻/星期不得再走 rice-datetime-picker / rice-action-sheet（注释里提到组件名不算）');
+        assert.ok(/<picker-view /.test(sheetSrc) && /scheduled-sheet__days/.test(sheetSrc),
+            '时刻必须是自绘 picker-view，星期必须是多选胶囊');
+        assert.ok(!/scheduled\.validity/.test(sheetSrc) && !/mode == 'once'/.test(sheetSrc),
+            '有效期区块与单次档必须去掉（桌面端没有这两项）');
         assert.ok(/editing: boolean/.test(sheetSrc) && /props\.editing \? 'scheduled\.editTitle'/.test(sheetSrc),
             'app-scheduled-task-sheet 必须支持 editing 态（标题切「编辑定时任务」）');
         assert.ok(/initial-name/.test(sched) && /initial-prompt/.test(sched) && /initial-cron/.test(sched),
@@ -7191,12 +7231,18 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             '弹层必须有 rawCronHeld + holdRawSchedule：原排期（含空 cron）要能原样回写');
         assert.ok(/if \(rawCronHeld\.value && scheduleUntouched\)/.test(sheetSrc),
             '提交必须按 rawCronHeld（而不是 rawCron 非空）决定回写原排期 —— 空 cron 也是一种原排期');
-        assert.ok(/mode\.value = 'interval'\s*\n\s*intervalText\.value = props\.initialIntervalMinutes/.test(sheetSrc),
+        assert.ok(/mode\.value = 'interval'\s*\n\s*applyIntervalMinutes\(props\.initialIntervalMinutes\)/.test(sheetSrc),
             '空 cron 的纯间隔任务必须回填成「间隔 N 分钟」控件，绝不能落到默认的每天 HH:MM');
         assert.ok(/if \(cron\.length === 0 && !cronHeld\)/.test(sheetSrc),
             'cron 为空的校验必须放行「原样回写的纯间隔任务」（否则一编辑就报「请选择时间」）');
-        assert.ok(/let intervalMinutes: number = props\.editing && props\.initialIntervalMinutes > 0 \? props\.initialIntervalMinutes : 60/.test(sheetSrc),
-            '任务级间隔分钟在周期/单次模式下要沿用原值（且只在编辑态），不能被表单默认 60 顺手覆盖，也不能让新建串到上一次编辑的残值');
+        assert.ok(/let intervalMinutes: number = props\.editing && props\.initialIntervalMinutes > 0 \? props\.initialIntervalMinutes : 5/.test(sheetSrc),
+            '任务级间隔分钟在每天/Cron 模式下要沿用原值（且只在编辑态），不能被表单默认值顺手覆盖');
+        assert.ok(/const dailyDays: Ref<number\[\]>/.test(sheetSrc) && /const intervalDays: Ref<number\[\]>/.test(sheetSrc)
+            && /buildDailyCron\(time\.value, dailyDays\.value\)/.test(sheetSrc)
+            && /buildIntervalCron\(n, intervalDays\.value\)/.test(sheetSrc),
+            '每天与间隔必须各持一套星期（桌面端是 #autoWeekdays / #autoIntervalWeekdays，共用一套会在切页签时互相覆盖）');
+        assert.ok(/props\.editing && props\.initialCron\.trim\(\)\.length > 0 && scheduleUntouched/.test(sheetSrc),
+            '编辑态清空 Cron 输入框不得把原表达式清成纯间隔（内核 update 对空 cron 是清除）');
         assert.ok(!/if \(rawCron\.value\.length > 0 && scheduleUntouched\)/.test(sheetSrc),
             '旧判据（rawCron 非空才算持有原排期）是纯间隔任务被改写的根因，不得复活');
 
@@ -7212,7 +7258,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             }
         }
 
-        console.log('PASS  scheduled-edit(mobile+kernel+relay): 卡片 ⋯ 菜单补齐「编辑 / 启用·停用」（启停走早已放行却从没被调用的 scheduled/toggle，文案按 enabled 态切换）；编辑与新建共用一张 app-scheduled-task-sheet（回填任务级模型/思考/上下文/技能前缀/有效期，有效期按本地时区还原），提交走新封装的 scheduled/update 并按 optional-patch 语义全字段显式回传（mcpServers 的 null=未设置不得被空集收窄、maxIterations 不清零）；内核 ScheduledUpdateForm/update 补 startAt+expireAt 且 RFC3339 校验（非法 400），device_link 与 admin 两处白名单同步放行；12 语种 6 词条');
+        console.log('PASS  scheduled-edit(mobile+kernel+relay): 卡片 ⋯ 菜单补齐「编辑 / 启用·停用」；创建表单与桌面端对齐（每天 / 按间隔 / Cron，星期多选，自绘时刻滚轮，不再有单次档和有效期栏）；编辑不传 startAt/expireAt（空串在 update 侧是清除，会把窗口重置成 now+7 天）；maxIterations 显式回传 0（旧单次任务改成每天后不会跑完一轮就被销毁）');
     }
 
     /* ── 48. 2026-12-23 用户报障「暗色下这种弹层一点击底色就是灰白的」──
@@ -7300,8 +7346,10 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(!/hover-stay-time/.test(plusTpl48), 'app-plus-sheet 模板不应再有 hover-stay-time（没有按下态可留）');
         assert.ok(!/&__[a-z]+--press\s*\{/.test(plus48),
             'app-plus-sheet 不得残留 --press 按下态样式（点击不要有底色）');
-        assert.ok((plusTpl48.match(/@click=/g) || []).length >= 16,
-            'app-plus-sheet 模板的 @click 绑定数量异常（应 >= 16，实际 ' + (plusTpl48.match(/@click=/g) || []).length + '）：去底色不能连点击一起删');
+        // 技能选择改成和连接器一样的开关行之后，底部「完成」按钮的那一次 @click 不再需要
+        // （开关自己 @change，行点击还在）。下限从 16 收到 15，再少就是真把点击删了。
+        assert.ok((plusTpl48.match(/@click=/g) || []).length >= 15,
+            'app-plus-sheet 模板的 @click 绑定数量异常（应 >= 15，实际 ' + (plusTpl48.match(/@click=/g) || []).length + '）：去底色不能连点击一起删');
 
         // ③-b 全仓 .uvue 模板一律不得再出现 hover-class（其他弹层也别把按下底色加回来）
         for (const f of uvueFiles48) {
@@ -7317,7 +7365,7 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
               --rice-text-color-white；一旦哪天桥接生效（暗色 --color-primary 近白），默认白字会浅底浅字。
               调用点自带 text-color="var(--color-text-inverse)" 是硬约定（新加 primary 按钮照抄）。 */
         const primaryBtns48 = plus48.match(/<rice-button type="primary"[\s\S]*?>/g) || [];
-        assert.ok(primaryBtns48.length >= 2, 'app-plus-sheet 应有 2 个 rice-button type=primary（关闭电脑控制 / 完成）');
+        assert.ok(primaryBtns48.length >= 1, 'app-plus-sheet 应保留关闭电脑控制的 primary 按钮（技能完成按钮已按连接器交互去掉）');
         for (const tag of primaryBtns48) {
             assert.ok(/text-color="var\(--color-text-inverse\)"/.test(tag),
                 'rice-button type=primary 必须自带 text-color="var(--color-text-inverse)"（主色桥接万一生效，暗色是浅底，默认白字不可读）: '
@@ -7635,6 +7683,49 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.equal(i57f.remainDays, 1, '服务端说生效中时剩余天数最小 1，不能显示「剩余 0 天」');
 
         console.log('PASS  mine-nav-center+subscription(mobile): 我的页导航标题居中且与发现/定时任务同字号 17px；utils/gwork-subscription.ts 活跃集合以服务端 subscriptions 为准（旧后台才本地筛 all_subscriptions）、hasRecord 区分已过期与未开通、loaded 未知态、剩余天数最小 1（行为级 9 例：时钟偏差/多活跃取最大/套餐下架/plans 挂掉）；useUser 并行刷新 + 刷新代次防旧响应回写；我的页订阅行（未知「—」/未开通/已过期/套餐名·剩余N天，14px + 定宽省略），12 语言四词条');
+    }
+
+    /* ===== 58) 【2026-12-24 用户报障「桌面改过的助手名在手机上不显示」】助手名必须走 /web/chat/meta =====
+       真因：移动端原来读 /web/settings/general —— 那条路径既不在后台 gworkPathWhitelist、
+       也不在桌面 device_link.rs 的 ALLOWED_PATHS 里，请求必 403，助手名永远停在默认「GWork」。
+       修法：内核 meta_payload 只下发 assistantName 这一个 general 键（不放行整页设置，
+       免得把 webProxy / webAuthUser 泄露给每个移动端 token），移动端改读 /web/chat/meta，
+       键缺失（老内核）保持缓存、键存在但为空（用户在桌面清空）回默认。
+       以下断言跨三个仓库锁死这条链路，任何一端回退都会红。 */
+    {
+        const hookSrc58 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useAssistantIdentity.ts'), 'utf8');
+        const kernelSrc58 = fs.readFileSync(
+            path.join(__dirname, '..', '..', 'gourd-work', 'core', 'src', 'server', 'mod.rs'), 'utf8');
+        const adminSrc58 = fs.readFileSync(
+            path.join(__dirname, '..', '..', 'gourd-work-admin', 'controller', 'gwork.go'), 'utf8');
+        const deviceSrc58 = fs.readFileSync(
+            path.join(__dirname, '..', '..', 'gourd-work', 'desktop', 'src-tauri', 'src', 'device_link.rs'), 'utf8');
+
+        // 58-a) 移动端不得再请求被白名单挡住的那条路径
+        const hookCode58 = hookSrc58.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+        assert.ok(!/'\/web\/settings\/general'/.test(hookCode58),
+            '移动端不得再请求 /web/settings/general（两端白名单都没有它 → 必 403）');
+        assert.ok(/request\('GET', '\/web\/chat\/meta'/.test(hookCode58),
+            '助手名必须改从 /web/chat/meta 读（两端白名单早已放行）');
+        // 58-b) 老内核（键缺失）必须保持缓存，不得当成「名字被清空」
+        assert.ok(/Object\.keys\(data\)/.test(hookCode58)
+            && /indexOf\('assistantName'\) < 0\) return/.test(hookCode58),
+            '键缺失 = 老内核：必须保持缓存值直接 return，不能把用户看到的名字抹回默认');
+        // 58-c) 内核 meta 只带 assistantName 这一个 general 键
+        const metaFn58 = extractBlockFrom(kernelSrc58, 'fn meta_payload(');
+        assert.ok(/"assistantName":\s*settings\.general\.assistant_name/.test(metaFn58),
+            '内核 meta_payload 必须下发 assistantName');
+        for (const leaked of ['webProxy', 'webAuthUser', 'webAuthPass']) {
+            assert.ok(!metaFn58.includes(leaked),
+                'meta_payload 不得带 ' + leaked + '（这条 payload 每个移动端 token 都能读到）');
+        }
+        assert.ok(/Json\(meta_payload\(/.test(extractBlockFrom(kernelSrc58, 'fn chat_meta(')),
+            'chat_meta 必须走 meta_payload（否则上面这条 payload 断言守不住真实返回值）');
+        // 58-d) 两端白名单必须仍放行 /web/chat/meta —— 整个修法建立在它之上
+        assert.ok(/"\/web\/chat\/meta"/.test(adminSrc58), '后台 gworkPathWhitelist 必须仍含 /web/chat/meta');
+        assert.ok(/"\/web\/chat\/meta"/.test(deviceSrc58), '桌面 ALLOWED_PATHS 必须仍含 /web/chat/meta');
+
+        console.log('PASS  assistant-name(mobile+kernel): 助手名改读 /web/chat/meta（不再请求必 403 的 /web/settings/general）；键缺失保持缓存、键存在为空回默认；内核 meta_payload 只带 assistantName，不带 webProxy/webAuthUser/webAuthPass；后台与设备侧白名单仍放行 /web/chat/meta');
     }
 
     console.log('ALL MOBILE CHECKS PASSED');

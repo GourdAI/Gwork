@@ -71,8 +71,12 @@ pub struct ChatMessage {
     /// Optional name (for tool messages in some APIs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Chain-of-thought this assistant turn was produced with, replayed verbatim
-    /// on every later request.
+    /// Chain-of-thought this assistant turn was produced with.
+    ///
+    /// 【2026-12-25 修正】它**只用于显示与跨 run 重建，不再回放给模型**：带 tools 的
+    /// 请求里它恒被替换成占位符（见 `llm::dialect::REASONING_REPLAY_PLACEHOLDER`），
+    /// 不带 tools 时整字段剥离。回放真实思维链会让输入与缓存逐轮膨胀（报障会话
+    /// work-my2ulv0t：累计思考 118,977 字符 → 最终请求 input 148,227 / cache 145,920）。
     ///
     /// 【2026-12 DeepSeek thinking mode 硬性要求】官方文档
     /// (`api-docs.deepseek.com/guides/thinking_mode` · Tool Calls)：
@@ -88,9 +92,11 @@ pub struct ChatMessage {
     /// `The reasoning_content in the thinking mode must be passed back to the API`，
     /// 且重试永远无法自愈——同一个 payload 每次都被拒。
     ///
-    /// 字段只在**上游真的产出过** `reasoning_content` 时才非 `None`，所以对
-    /// 任何不返回思维链的模型/网关，wire 上逐字节零变化；序列化与反序列化都
-    /// 带 `default`，老会话落盘数据与旧 `messages_json` 照常读取。
+    /// 字段只在**上游真的产出过** `reasoning_content` 时才非 `None`（构造器与重建侧
+    /// 都过滤空串），所以落盘、显示与跨轮重建对不返回思维链的模型逐字节不变；但
+    /// **wire 上 DeepSeek 厂商的请求会为每一条 assistant 补占位符**（见
+    /// `llm::dialect::reasoning_field_mode`），非 DeepSeek 厂商仍然逐字节零变化。
+    /// 序列化与反序列化都带 `default`，老会话落盘数据与旧 `messages_json` 照常读取。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 }
@@ -187,9 +193,8 @@ impl ChatMessage {
 
     /// Assistant turn carrying the chain-of-thought it was produced with.
     ///
-    /// 【2026-12 DeepSeek】带 tools 的请求必须把每一轮 assistant 的
-    /// `reasoning_content` 原样回传，否则官方直接 400（见
-    /// [`ChatMessage::reasoning_content`]）。`reasoning` 为空串时与
+    /// 【2026-12-25 修正】这条消息里的思维链**只用于显示与重建**，wire 上恒被替换成
+    /// 占位符（见 [`ChatMessage::reasoning_content`]）。`reasoning` 为空串时与
     /// [`Self::assistant`] 完全等价——上游没产出思维链的模型不会因此多出字段。
     pub fn assistant_with_reasoning(content: impl Into<String>, reasoning: &str) -> Self {
         Self {

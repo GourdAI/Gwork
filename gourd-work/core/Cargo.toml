@@ -65,6 +65,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
     "Win32_System_StationsAndDesktops",
+    # mcp::procjob —— 作业对象（Job Object）整棵进程树回收：
+    # JobObjects 本体；Threading 提供 JOBOBJECT_EXTENDED_LIMIT_INFORMATION 里的
+    # IO_COUNTERS；Security 提供 CreateJobObjectW 签名里的 SECURITY_ATTRIBUTES。
+    # 同版本加 feature 不产生新下载（0.61.2 已在 lock）。
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Security",
 ] }
 # 截图编码：GDI 给的是 BGRA 原始位图，必须编码成 PNG/JPEG 才能作为
 # data URL 进模型的视觉通道。png 0.18.1 已在 lock（image 0.25 的依赖），零新增下载。

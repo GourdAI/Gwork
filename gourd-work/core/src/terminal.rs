@@ -91,6 +91,20 @@ impl TerminalRegistry {
             .current_dir(cwd);
 
         let mut child = cmd.spawn()?;
+        // 进程级**共享**作业（不是独占作业）：shell 与它派生的进程在应用退出（含
+        // 崩溃 / 被强杀）时由内核一并回收，不会留下孤儿 powershell。
+        //
+        // 【2026-12-25 修正】第一版用的是独占作业 + `close()` 里 `terminate()`，
+        // 结果**关闭终端面板会杀掉用户在终端里启动的浏览器 / 安装包 / dev server**。
+        // 终端是用户自己的 shell，不是内核的工具进程：关闭面板只该收掉 shell 本身
+        // （见 `close`），真正该保证的是「不能活过应用」，由共享作业负责。
+        if !crate::mcp::procjob::assign_tokio_to_lifetime_job(&child)
+            && crate::mcp::procjob::LIFETIME_JOB_SUPPORTED
+        {
+            // 静默失败 = shell 及其后代在应用崩溃时永久泄漏，且无人知晓。
+            // 非 Windows 上作业对象是空实现：那是「本平台没有」，不是故障。
+            tracing::warn!("终端 shell 未能挂入进程级作业：应用异常退出时它不会被回收");
+        }
         let stdin = child
             .stdin
             .take()
@@ -163,6 +177,9 @@ impl TerminalRegistry {
     pub async fn close(&self, session_id: &str) {
         let mut sessions = self.sessions.lock().await;
         if let Some(mut s) = sessions.remove(session_id) {
+            // 只杀 shell 本身：用户在终端里启动的东西（浏览器、安装包、dev server）
+            // 不归内核所有，关闭面板不该带走它们。它们仍在进程级共享作业里，
+            // 应用退出时由内核一并回收（见 `spawn` 处的说明）。
             let _ = s.child.kill().await;
         }
     }
@@ -249,5 +266,33 @@ mod tests {
         let b = reg.subscribe("test-term-2").await;
         assert!(a.is_some() && b.is_some(), "both subscribers must attach");
         reg.close("test-term-2").await;
+    }
+
+    /// 【2026-12-25 契约】关闭终端面板只收掉 shell 本身。
+    ///
+    /// 独占作业 + `terminate()` 会把用户在终端里启动的浏览器 / 安装包 / dev server
+    /// 一并杀掉 —— 正是 `procjob` 为应用自身刻意避开的那类误杀。终端必须用进程级
+    /// 共享作业（应用退出时兜底回收），`close()` 里不得出现整树终止。
+    #[test]
+    fn close_must_not_terminate_the_process_tree() {
+        let src = include_str!("terminal.rs");
+        let production = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("job.terminate()"),
+            "关闭面板不得终止整棵进程树（用户启动的程序会被误杀）"
+        );
+        assert!(
+            !code.contains("JobHandle::adopt"),
+            "终端不得用独占作业：它的生命周期是「面板」，不是「应用」"
+        );
+        assert!(
+            code.contains("assign_tokio_to_lifetime_job"),
+            "shell 必须挂进进程级共享作业：应用退出（含崩溃）时由内核回收"
+        );
     }
 }
