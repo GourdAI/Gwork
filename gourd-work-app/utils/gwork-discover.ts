@@ -819,6 +819,25 @@ export type ScheduledTaskRow = {
 	thinkingDepth: string
 	/** 任务级上下文长度；0 = 跟随全局默认 */
 	contextLength: number
+	/**
+	 * 任务级权限档位原文：'default' | 'full' | ''（键存在但为空串）。
+	 * 配合 accessModeSet 一起读，**不能单独用**（见 accessModeSet）。
+	 */
+	accessMode: string
+	/**
+	 * 任务是否**带** accessMode 键。
+	 *
+	 * 【codereview 2026-12-24 · P0 静默提权】内核 `scheduled_runner` 是
+	 * `task.access_mode.unwrap_or_else(|| "full")` —— 这个兜底**只对缺键（None）生效**；
+	 * 键存在但为空串时（桌面端默认落 `accessMode: formState.accessMode || ''`，
+	 * 于是 `Some("")`）运行时走 `approval_required() = live_access_mode() != "full"`
+	 * → **仍然要审批**，与 default 同义。
+	 *
+	 * 上一轮把「空串」一律当成 full 回填：用户只改了个任务名，保存就把一个
+	 * 「要审批」的任务静默升成完全访问。落盘格式上两者可区分 ——
+	 * `skip_serializing_if = "Option::is_none"` 让 None **不出键**，Some("") 出键且为空串。
+	 */
+	accessModeSet: boolean
 	/** 连接器选集：null = 未设置，[] = 一个都不给。
 	 *  【2026-12-23】内核已改 fail-closed：这两态在**运行时**同义（都是「一个连接器都不给」），
 	 *  所以表单不必再区分；类型上仍保留 null 是为了如实表达「后端没下发这个键」。 */
@@ -974,6 +993,10 @@ export async function fetchScheduledTasks(): Promise<ScheduledTaskRow[]> {
 			modelName: strOf(item, 'modelName'),
 			thinkingDepth: strOf(item, 'thinkingDepth'),
 			contextLength: numOf(item, 'contextLength'),
+			// 任务级权限：必须区分「缺键」与「键存在但为空串」—— 两者运行时语义相反
+			//（缺键 = 内核兜底 full；空串 = 仍需审批 = default）。见 ScheduledTaskRow.accessModeSet。
+			accessMode: strOf(item, 'accessMode'),
+			accessModeSet: item['accessMode'] != null,
 			mcpServers: strListOf(item, 'mcpServers')
 		})
 	}
@@ -1144,6 +1167,19 @@ export type NewScheduledTask = {
 	thinkingDepth: string
 	/** 上下文长度；0 = 跟随全局默认 */
 	contextLength: number
+	/**
+	 * 任务级权限档位：'default' | 'full'（提交前由表单归一，**永远显式传**）。
+	 *
+	 * 【为什么新建必须显式传 · 2026-12-24】内核 add 是 `task.access_mode = form.access_mode`：
+	 * 字段**缺失** → `None` → runner `unwrap_or_else(|| "full")` → 任务就是完全访问。
+	 * 移动端此前既没有入口也不传字段，等于所有移动端建的任务都静默拿到 full。
+	 *
+	 * 【codereview 2026-12-24 更正】上一轮在这里写的「桌面端建的任务也是 full」是错的：
+	 * 桌面端恒发 `accessMode: formState.accessMode || ''`（空串），落盘是 `Some("")`，
+	 * 而 runner 的 full 兜底**只对缺键生效** —— `Some("")` 运行时 `!= "full"` → 仍需审批
+	 *（= default）。只有真正「缺键」的任务才是 full，见 ScheduledTaskRow.accessModeSet。
+	 */
+	accessMode: string
 	/** 连接器选集：本次任务可用的连接器（**所见即所提交**，空数组 = 一个都不用）。
 	 *  null 只表示「不带这个字段」；【2026-12-23】内核对未设置同样 fail-closed（一个都不放行），
 	 *  移动端面板永远带实际勾选，不再拿 null 偷换语义。 */
@@ -1177,6 +1213,10 @@ export async function addScheduledTask(task: NewScheduledTask): Promise<string> 
 	if (task.modelName.length > 0) form += '&modelName=' + encodeURIComponent(task.modelName)
 	if (task.thinkingDepth.length > 0) form += '&thinkingDepth=' + encodeURIComponent(task.thinkingDepth)
 	if (task.contextLength > 0) form += '&contextLength=' + task.contextLength.toString()
+	// 权限档位：**永远显式传**。内核 scheduled_runner 对未设置的任务兜底成 full
+	//（`task.access_mode.unwrap_or_else(|| "full")`）—— 不传字段 = 静默给满权限。
+	// 只认 'default' / 'full'，其它任何值（含空串）一律落 default（最严档，fail-closed）。
+	form += '&accessMode=' + (task.accessMode === 'full' ? 'full' : 'default')
 	// 连接器选集：JSON 数组字符串（与 /web/chat/mcp/servers 同格式）；null = 不传（内核同样按「一个都不给」处理）
 	if (task.mcpServers != null) {
 		form += '&mcpServers=' + encodeURIComponent(JSON.stringify(task.mcpServers as string[]))
@@ -1216,6 +1256,12 @@ export async function updateScheduledTask(taskId: string, task: NewScheduledTask
 		'&modelName=' + encodeURIComponent(task.modelName) +
 		'&thinkingDepth=' + encodeURIComponent(task.thinkingDepth.length > 0 ? task.thinkingDepth : 'auto') +
 		'&contextLength=' + (task.contextLength > 0 ? task.contextLength.toString() : '')
+	// 权限档位与 add 同口径：**永远显式传**（所见即所提交）。
+	// update 是 optional patch（缺字段 = 不改），但表单既然画出了档位，用户看到哪档就得存哪档。
+	// 【codereview 2026-12-24 更正】旧注释「历史任务未设置 = 运行时 full，表单如实画成 full」
+	// 只对**缺键**的任务成立；桌面端建的默认任务是 `Some("")` = 运行时仍需审批 = default，
+	// 画成 full 会让用户只改个任务名就把任务静默升成完全访问。回填口径见 accessModeSet。
+	form += '&accessMode=' + (task.accessMode === 'full' ? 'full' : 'default')
 	if (task.cron.length > 0) form += '&cron=' + encodeURIComponent(task.cron)
 	// 空串 = 不传 = 不改既有有效期。传空串会被内核当成「清除」并重置成 now+7 天。
 	if (task.startAt.length > 0) form += '&startAt=' + encodeURIComponent(task.startAt)

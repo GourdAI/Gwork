@@ -254,6 +254,8 @@ pub struct ReActConfig {
     pub max_turns: u32,
     /// Unique ID for this run (one input → one run).
     pub run_id: String,
+    /// Authoritative interactive-run table; also guards queue promotion.
+    pub steer_runs: Option<crate::queue::RunningTasks>,
     /// Starting event sequence number (continues from session's last seq).
     pub start_seq: i64,
     /// True when resuming after HITL approval (skip re-prompting).
@@ -486,11 +488,15 @@ impl ReActAgent {
             // Hand late interjections back before `done`, same as the normal
             // end: `done` is what makes the frontend read the queue, and a
             // steer typed while the run was failing must not be lost.
-            if let Some(dir) = config.session_dir.as_ref() {
+            if let (Some(dir), Some(runs)) =
+                (config.session_dir.as_ref(), config.steer_runs.as_ref())
+            {
                 let left = settle_steers(
                     &crate::queue::QueueManager::new(),
                     dir,
+                    &config.session_id,
                     &config.run_id,
+                    runs,
                     true,
                 );
                 if !left.is_empty() {
@@ -681,7 +687,7 @@ impl ReActAgent {
                 "no tool definitions available for this run; the model will see NO callable tools"
             );
         }
-        let tools = if tool_defs.is_empty() {
+        let mut tools = if tool_defs.is_empty() {
             None
         } else {
             Some(tool_defs.clone())
@@ -988,8 +994,18 @@ impl ReActAgent {
         let mut bg_deferred = 0u32;
 
         // Context compression (Java `ContextCompressionInterceptor`).
-        let compress_cfg =
-            crate::compress::CompressionConfig::from_settings(&config.settings.general);
+        // The budget must be denominated in the window **this session** is
+        // running on, not the global default. `config.context_length` is the
+        // value the picker persisted and the meter already displays; the
+        // global `settings.general.contextLength` is only the fallback for
+        // callers that have no session choice (0). Using the global figure
+        // here made a 1M session compress — and then declare the context
+        // exhausted — at the 256K trigger, so every long task spent its
+        // turns re-reading work the compressor had just swept.
+        let compress_cfg = crate::compress::CompressionConfig::from_settings(
+            &config.settings.general,
+        )
+        .for_window(config.context_length);
         let mut calibration = crate::compress::Calibration::default();
 
         // Session-cumulative ledger for the meter's `args.total*` rows. The seed
@@ -1033,8 +1049,8 @@ impl ReActAgent {
         // (See [`settle_steers`] for the same caveat; do not call this twice.)
         macro_rules! steer_exit {
             ($frame:expr, $requeue:expr) => {{
-                if let Some(dir) = config.session_dir.as_ref() {
-                    let left = settle_steers(&queue_mgr, dir, &config.run_id, $requeue);
+                if let (Some(dir), Some(runs)) = (config.session_dir.as_ref(), config.steer_runs.as_ref()) {
+                    let left = settle_steers(&queue_mgr, dir, &config.session_id, &config.run_id, runs, $requeue);
                     if !left.is_empty() {
                         emit!($frame(
                             &config.session_id,
@@ -1073,6 +1089,10 @@ impl ReActAgent {
             subagent_depth: config.subagent_depth,
             root_session_id: config.root_session_id.clone(),
             thinking: config.thinking.clone(),
+            // The window this run compresses against, so a delegated
+            // sub-agent compresses against the same one instead of the
+            // global default (see `ToolContext::context_length`).
+            context_length: config.context_length,
             // Model and settings of *this* run, so `task`/`multitask`
             // delegate on what the conversation actually selected rather
             // than re-deriving a global default (see `ToolContext::model`).
@@ -1420,7 +1440,12 @@ impl ReActAgent {
                 // here put them in the model's context while the UI was still
                 // waiting on them, which is how a typed message could end up both
                 // acted-on and invisible.
-                while let Some(item) = queue_mgr.shift_steer(dir) {
+                while let Some(runs) = config.steer_runs.as_ref() {
+                    let Some(item) =
+                        queue_mgr.shift_steer(dir, runs, &config.session_id, &config.run_id)
+                    else {
+                        break;
+                    };
                     info!(
                         session = %config.session_id,
                         steer = %item.origin_steer_id.as_deref().unwrap_or("-"),
@@ -1492,30 +1517,16 @@ impl ReActAgent {
                 warn!(session = %config.session_id, orphans, "repaired orphaned tool_calls in loaded history");
             }
 
-            // Stream LLM response
-            let mut rx = match client
-                .stream_chat(messages.clone(), tools.clone(), config.thinking.as_deref())
-                .await
-            {
-                Ok(rx) => rx,
-                Err(e) => {
-                    let msg = format!("Failed to start LLM stream: {}", e);
-                    emit!(Frame::error(&config.session_id, &msg));
-                    return ReActResult {
-                        final_answer: msg,
-                        turns_used: turns,
-                        usage: total_usage,
-                        stop_reason: StopReason::Error,
-                        next_seq: seq,
-                        messages,
-                        pending_command: None,
-                        pending_timeout_ms: None,
-                        pending_background: false,
-                        pending_tool_call_id: None,
-                        final_reasoning: None,
-                    };
-                }
-            };
+            // Temporarily move the history and tool schema into the transport.
+            // The stream owns them only while it may need to rebuild a downgraded
+            // request; `finish()` returns the same Vec allocations below. Unlike
+            // `messages.clone()` this moves one Vec header, not the conversation.
+            let request_messages = std::mem::take(&mut messages);
+            let request_tools = tools.take();
+            let request_message_count = request_messages.len();
+            let mut stream = client
+                .stream_chat(request_messages, request_tools, config.thinking.as_deref())
+                .await;
 
             // Accumulate the response
             let mut content_buf = String::new();
@@ -1619,7 +1630,7 @@ impl ReActAgent {
                         total_expired = true;
                         break;
                     }
-                    ev = rx.recv() => match ev {
+                    ev = stream.recv() => match ev {
                         Some(ev) => {
                             // ANY event from the transport is liveness, not just
                             // `ContentDelta`. Long-thinking models emit a stream of
@@ -1661,6 +1672,10 @@ impl ReActAgent {
                         info!(session = %config.session_id, turn = turns, "cancelled during LLM stream");
                         // Same contract as the turn-boundary check above: the
                         // frontend needs `done` to leave its streaming state.
+                        // Recover the original history before returning it. Closing
+                        // the receiver first also aborts the in-flight HTTP request.
+                        let (returned_messages, _returned_tools) = stream.finish().await;
+                        messages = returned_messages;
                         steer_exit!(Frame::steer_cancelled, false);
                         emit!(Frame::done(&config.session_id));
                         return ReActResult {
@@ -1738,11 +1753,17 @@ impl ReActAgent {
                             ));
                         }
                     }
-                    StreamEvent::ToolCallStart { index, id, name } => {
+                    StreamEvent::ToolCallStart {
+                        index,
+                        id,
+                        name,
+                        thought_signature,
+                    } => {
                         while tool_calls.len() <= index as usize {
                             tool_calls.push(ToolCall {
                                 id: String::new(),
                                 call_type: "function".into(),
+                                thought_signature: None,
                                 function: crate::llm::FunctionCall {
                                     name: String::new(),
                                     arguments: String::new(),
@@ -1758,6 +1779,12 @@ impl ReActAgent {
                         }
                         if !name.is_empty() {
                             tool_calls[index as usize].function.name = name.clone();
+                        }
+                        // 【Gemini 3+ 协议状态】签名跟着**这条调用**入史，下一轮请求
+                        // 才能把它放回同一个 part。空值不得擦掉已有的：Gemini 并行
+                        // 调用只给第一个 part 签名，一个晚到的空帧不是「撤销签名」。
+                        if thought_signature.is_some() {
+                            tool_calls[index as usize].thought_signature = thought_signature;
                         }
                         let known_id = tool_calls[index as usize].id.clone();
                         let known_name = tool_calls[index as usize].function.name.clone();
@@ -1812,6 +1839,7 @@ impl ReActAgent {
                             tool_calls.push(ToolCall {
                                 id: String::new(),
                                 call_type: "function".into(),
+                                thought_signature: None,
                                 function: crate::llm::FunctionCall {
                                     name: String::new(),
                                     arguments: String::new(),
@@ -1857,6 +1885,7 @@ impl ReActAgent {
                             tool_calls.push(ToolCall {
                                 id: String::new(),
                                 call_type: "function".into(),
+                                thought_signature: None,
                                 function: crate::llm::FunctionCall {
                                     name: String::new(),
                                     arguments: String::new(),
@@ -2028,7 +2057,7 @@ impl ReActAgent {
                                         input,
                                         u.effective_cache_read()
                                     ),
-                                    message_count: messages.len() as u64,
+                                    message_count: request_message_count as u64,
                                     context_length: config.context_length,
                                     turn_start_ms: config.turn_start_ms,
                                     total_input: seed
@@ -2061,7 +2090,7 @@ impl ReActAgent {
                             if u.prompt_tokens > 0 {
                                 calibration = crate::compress::Calibration {
                                     real_tokens: u.prompt_tokens as i64,
-                                    real_message_count: messages.len(),
+                                    real_message_count: request_message_count,
                                 };
                             }
                         }
@@ -2072,6 +2101,12 @@ impl ReActAgent {
                     }
                 }
             }
+
+            // Recover the original history and tool allocations before any
+            // retry, return, or history mutation.
+            let (returned_messages, returned_tools) = stream.finish().await;
+            messages = returned_messages;
+            tools = returned_tools;
 
             // P2: if the stream expired idle/total, synthesise the error
             // here so it flows through the same retry/fail classification as
@@ -2868,6 +2903,8 @@ impl ReActAgent {
             // Per-call result hashes + mutation flag, filled during execution.
             let mut round_results: Vec<u64> = Vec::with_capacity(tool_calls.len());
             let mut round_mutated = false;
+            // 每个调用是否成功，批末补验证图时要用（见 `attach_computer_verification`）。
+            let mut call_outcomes: Vec<(String, bool)> = Vec::with_capacity(tool_calls.len());
 
             if let Some(reminders) = &mut todo_reminders {
                 reminders.start_batch();
@@ -3220,6 +3257,7 @@ impl ReActAgent {
                 // successful write/edit between identical probes legitimises
                 // the re-run (edit → restart → poll).
                 round_results.push(simple_hash(&output.text));
+                call_outcomes.push((tc.id.clone(), !output.is_error));
                 if !output.is_error && STATE_MUTATING_TOOLS.contains(&tc.function.name.as_str()) {
                     round_mutated = true;
                 }
@@ -3290,6 +3328,20 @@ impl ReActAgent {
                     ));
                 }
             }
+
+            // 一批电脑控制动作只回一张验证图，挂在最后一个改变屏幕的动作上。
+            //
+            // 不能在每个动作里截：同批的结果还没写进上下文，每个动作各附一张会把
+            // 「一批一张图」做反，也会把点击拖慢。批末截一次，模型下一轮直接看到
+            // 做完之后的屏幕，不必再调 `screenshot`。
+            attach_computer_verification(
+                &mut messages,
+                &ordered_calls,
+                &call_outcomes,
+                &config,
+                &tool_context("computer-verify"),
+            )
+            .await;
 
             // 契约 §4.2：complete_task 成功执行后的直通 END。
             //
@@ -3392,9 +3444,7 @@ impl ReActAgent {
             }
 
             // Only advise on continuing runs, once all tool results are paired.
-            if !cancel.is_cancelled()
-                && (turns < max_turns
-                    || config.settings.general.auto_rethink)
+            if !cancel.is_cancelled() && (turns < max_turns || config.settings.general.auto_rethink)
             {
                 if let Some(reminder) = todo_reminders.as_mut().and_then(|r| r.finish_batch()) {
                     messages.push(ChatMessage::user(reminder));
@@ -3666,6 +3716,95 @@ fn lifecycle_suppressed(tool_name: &str) -> bool {
 /// 稳定排序：其余调用保持模型给出的相对顺序。返回 (重排后的调用, 原始流式索引)
 /// 对，索引用于取回 `args_progress`（它按流式 index 记账，重排后不能错位）。
 /// 没有 complete_task 时原样返回，零开销。
+/// 一批电脑控制动作只补一张验证图。
+///
+/// 挂在最后一个**成功且改变了屏幕**的动作结果上。前面的动作只留文本。截图失败
+/// 不改写动作结果：动作已经落到桌面，模型仍可自己再调 `screenshot`。
+///
+/// # 三个必须钉死的判据
+///
+/// 1. **只看成功动作**。上一版取「最后一个需要验证的动作」，再用文本前缀
+///    （`starts_with("Error")`）猜它是否失败——而 `run_action` 的失败文本是
+///    `PlatformError` / 坐标越界这类原文，既不以 `Error` 开头也不含 `did not run`，
+///    那个判断实际是空转。结果是：批末动作失败时整批拿不到验证图，而批内更早的
+///    成功动作明明已经改了屏幕。
+/// 2. **批内已有的图必须晚于最后一个动作**。上一版扫「最近 N 条消息里有没有图」，
+///    于是模型先 `screenshot` 再点击时，那张**点击之前**拍的图会被当成本批的验证
+///    图，模型于是按一张过期的屏幕继续点。
+/// 3. **批内交还了键鼠 / 提交完成就不再拍**。`stop_computer_control` 之后补一张
+///    图，等于替用户重新接管桌面；`complete_task` 之后补一张图，模型马上结束，
+///    这张图它不会看，纯烧 token。
+async fn attach_computer_verification(
+    messages: &mut [crate::llm::ChatMessage],
+    ordered_calls: &[(usize, ToolCall)],
+    outcomes: &[(String, bool)],
+    config: &ReActConfig,
+    tool_ctx: &crate::tools::ToolContext,
+) {
+    use crate::tools::computer::action_needs_verification;
+    if !tool_ctx.computer_live() {
+        return;
+    }
+    // 批内交还了键鼠就不再拍：`stop_computer_control` 之后补一张图，等于替用户
+    // 重新接管桌面。
+    // 批内已经提交完成也不再拍：模型马上结束，这张图它不会看，纯烧 token。
+    if ordered_calls.iter().any(|(_, tc)| {
+        matches!(
+            tc.function.name.as_str(),
+            "stop_computer_control" | "complete_task"
+        )
+    }) {
+        return;
+    }
+    let succeeded = |tc: &ToolCall| {
+        action_needs_verification(&tc.function.name)
+            && outcomes.iter().any(|(id, ok)| *ok && id == &tc.id)
+    };
+    let Some(last_pos) = ordered_calls.iter().rposition(|(_, tc)| succeeded(tc)) else {
+        return;
+    };
+    let last = &ordered_calls[last_pos].1;
+    // 只有**排在最后一个动作之后**的结果里的图才算本批的验证图。
+    let fresh_ids: Vec<&str> = ordered_calls[last_pos..]
+        .iter()
+        .map(|(_, tc)| tc.id.as_str())
+        .collect();
+    let already_has_image = messages.iter().any(|msg| {
+        msg.tool_call_id
+            .as_deref()
+            .is_some_and(|id| fresh_ids.contains(&id))
+            && matches!(
+                &msg.content,
+                Some(crate::llm::MessageContent::Parts(parts))
+                    if parts.iter().any(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. }))
+            )
+    });
+    if already_has_image {
+        return;
+    }
+    let Some(target) = messages
+        .iter_mut()
+        .rev()
+        .find(|msg| msg.tool_call_id.as_deref() == Some(last.id.as_str()))
+    else {
+        return;
+    };
+    let text = target.content_text();
+    let Some(shot) = crate::tools::computer::verification_shot(tool_ctx).await else {
+        return;
+    };
+    debug!(
+        session = %config.session_id,
+        tool = %last.function.name,
+        "computer batch verified with one screenshot"
+    );
+    *target = crate::llm::ChatMessage::tool_result_with_images(
+        &last.id,
+        &format!("{text}\n\n{}", shot.text),
+        shot.image_urls,
+    );
+}
+
 fn order_complete_task_last(tool_calls: Vec<ToolCall>) -> Vec<(usize, ToolCall)> {
     let indexed: Vec<(usize, ToolCall)> = tool_calls.into_iter().enumerate().collect();
     if !indexed
@@ -4090,16 +4229,13 @@ fn steer_envelope(item: &crate::queue::QueuedMessage, run_id: &str) -> Option<se
 /// * `false` — Stop: remove the interjections for good, so a message the user
 ///   abandoned does not come back as the next turn's input. Announce
 ///   `steer_cancelled`.
-/// * `true` — the run ended on its own: **leave the file alone** and announce
-///   `steer_dropped`. The item is already durable exactly where the frontend's
-///   `processMessageQueue` will `shift()` it after this run's `done`.
+/// * `true` — the run ended on its own: keep the item at the same FIFO position,
+///   clear only its steer identity, and announce `steer_dropped`. The frontend's
+///   `processMessageQueue` will `shift()` it as an ordinary queued turn after
+///   this run's `done`; a later run must never drain it as a fresh interjection.
 ///
-/// The dropped path is read-only rather than take-then-re-add even though the two
-/// leave the same net file. The gap between the two writes is observable: a
-/// concurrent frontend `shift()` or badge refresh landing in it sees the item
-/// missing, and `add` would then re-append it at the **tail**, silently reordering
-/// a queue the user built in a specific order. Nothing here needs to move the item
-/// at all, so it does not.
+/// Snapshot and identity clearing are one queue-locked write. There is no
+/// take-then-re-add gap that could reorder the queue or lose a concurrent shift.
 ///
 /// (Re-announcing the same id on a repeated call is harmless either way — the
 /// frontend skips rows already in its `steerResolved` set — but each exit returns
@@ -4110,13 +4246,39 @@ fn steer_envelope(item: &crate::queue::QueuedMessage, run_id: &str) -> Option<se
 fn settle_steers(
     queue_mgr: &crate::queue::QueueManager,
     dir: &std::path::Path,
+    session_id: &str,
     run_id: &str,
+    runs: &crate::queue::RunningTasks,
     requeue: bool,
 ) -> Vec<serde_json::Value> {
+    // 【codereview 2026-12-29 · P0】这里**只读不写** running 表。
+    //
+    // 本轮给结算加上权威 run 校验时曾顺手 `running.remove(session_id)`，那是越权：
+    // running 表的摘除统一由 server 的 `unregister_running` 负责，而它**只在真的摘除
+    // 成功时才广播** `session_list_changed(reason=running)`（见 `take_running` +
+    // `if let Ok(Some(_)) = &taken`）。react 抢先摘掉之后，run 收尾处的
+    // `unregister_running(Exact(run_id))` 只能拿到 `Ok(None)`，于是不广播——侧栏的
+    // `running` 永远停在 true（移动端转圈不灭）、前端的亚秒级对账失效，同时
+    // `/web/chat/stop` 在那个窗口里也取不到句柄，取消不掉正在跑的 run。
+    //
+    // 身份校验仍然必要（一个被取代的旧 run 不得结算新 run 的 interjection），但
+    // 「摘除」这一步不属于 react。校验与结算在同一次持锁内完成，锁序与
+    // `queue::with_active_steer_run` 一致（running → QUEUE_LOCK）。
+    let running = match runs.try_lock() {
+        Ok(guard) => guard,
+        // 抢不到锁说明 server 侧正在同步临界区里（都很短）。宁可这一轮不结算，也
+        // 不能凭空摘除条目——那正是上面那个缺陷的成因。
+        Err(_) => return Vec::new(),
+    };
+    match running.get(session_id).map(|task| task.run_id.as_str()) {
+        Some(current) if current == run_id => {}
+        None => {}
+        Some(_) => return Vec::new(),
+    }
     let left = if requeue {
-        queue_mgr.read(dir)
+        queue_mgr.settle_dropped_steers(dir, run_id)
     } else {
-        queue_mgr.take_steers(dir)
+        queue_mgr.take_steers(dir, run_id)
     };
     // `steer_envelope` is the single authority on what counts as an interjection
     // (it returns `None` for a missing or blank id), so plain queued items fall out
@@ -4749,10 +4911,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_call_moves_history_instead_of_cloning_conversation() {
+        let src = include_str!("mod.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!code.contains("stream_chat(messages.clone()"));
+        assert!(code.contains("let request_messages = std::mem::take(&mut messages);"));
+        assert_eq!(
+            code.matches("stream.finish().await").count(),
+            2,
+            "normal and cancelled stream exits must both recover the history"
+        );
+        assert!(code.contains("message_count: request_message_count as u64"));
+    }
+
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall {
             id: id.to_string(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: name.into(),
                 arguments: "{}".into(),
@@ -4891,7 +5073,9 @@ mod tests {
         let filter = flat
             .find("let tool_defs = filter_memory_tool_definitions(")
             .expect("memory definitions must be filtered in run_inner");
-        let wire_tools = flat.find("let tools =").expect("wire tools must be built");
+        let wire_tools = flat
+            .find("let mut tools =")
+            .expect("wire tools must be built");
         let roster = flat
             .find("tool_roster_prompt(tools.as_deref())")
             .expect("roster must use the filtered tools");
@@ -5561,6 +5745,7 @@ mod tests {
         let call = |id: &str, name: &str| ToolCall {
             id: id.into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: name.into(),
                 arguments: "{}".into(),
@@ -5607,6 +5792,7 @@ mod tests {
             let call = ToolCall {
                 id: "c1".into(),
                 call_type: "function".into(),
+                thought_signature: None,
                 function: FunctionCall {
                     name: "bash".into(),
                     arguments: "{}".into(),
@@ -5705,6 +5891,7 @@ mod tests {
         ToolCall {
             id: format!("call_{name}"),
             call_type: "function".into(),
+            thought_signature: None,
             function: crate::llm::FunctionCall {
                 name: name.into(),
                 arguments: args.into(),
@@ -6474,7 +6661,7 @@ mod tests {
         let src = include_str!("mod.rs");
         // The reset must be in the receive arm, before the per-variant match.
         let recv = src
-            .split("ev = rx.recv() => match ev {")
+            .split("ev = stream.recv() => match ev {")
             .nth(1)
             .unwrap_or("");
         let recv = recv.split("None => break,").next().unwrap_or(recv);
@@ -6737,6 +6924,7 @@ mod tests {
             file_paths: vec!["C:/b.log".into()],
             timestamp: 0,
             origin_steer_id: Some("s1".into()),
+            ..Default::default()
         };
         let text = queued_message_text(&item);
         assert!(text.contains("look at this"));
@@ -6762,6 +6950,7 @@ mod tests {
             file_paths: vec!["uploads/b.pdf".into()],
             timestamp: 1_730_000_000_000,
             origin_steer_id: Some(id.into()),
+            ..Default::default()
         }
     }
 
@@ -6816,11 +7005,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gwork-settle-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let qm = crate::queue::QueueManager::new();
+        let runs = crate::queue::RunningTasks::new(tokio::sync::Mutex::new(
+            std::collections::HashMap::from([(
+                "work-1".into(),
+                crate::queue::RunningTask {
+                    cancel: CancellationToken::new(),
+                    run_id: "run-1".into(),
+                },
+            )]),
+        ));
         qm.add(&dir, "stop me".into(), vec![], vec![], Some("s-1".into()));
         qm.add(&dir, "typed earlier".into(), vec![], vec![], None);
 
         // requeue = false (Stop): interjection is gone from the file for good…
-        let gone = settle_steers(&qm, &dir, "run-1", false);
+        let gone = settle_steers(&qm, &dir, "work-1", "run-1", &runs, false);
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0]["steerId"], "s-1");
         let rest = qm.list(&dir);
@@ -6837,6 +7035,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gwork-settle2-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let qm = crate::queue::QueueManager::new();
+        let runs = crate::queue::RunningTasks::new(tokio::sync::Mutex::new(
+            std::collections::HashMap::from([(
+                "work-1".into(),
+                crate::queue::RunningTask {
+                    cancel: CancellationToken::new(),
+                    run_id: "run-2".into(),
+                },
+            )]),
+        ));
         qm.add(
             &dir,
             "late steer".into(),
@@ -6848,7 +7055,7 @@ mod tests {
 
         // requeue = true (normal end): the frame must not arrive before the item is
         // back on disk, because the frontend refreshes its badge from this frame.
-        let back = settle_steers(&qm, &dir, "run-2", true);
+        let back = settle_steers(&qm, &dir, "work-1", "run-2", &runs, true);
         assert_eq!(back.len(), 1);
         let after = qm.list(&dir);
         assert_eq!(
@@ -6856,13 +7063,10 @@ mod tests {
             2,
             "the dropped steer must be durably re-queued"
         );
-        let requeued = after
-            .iter()
-            .find(|m| m.origin_steer_id.as_deref() == Some("s-2"))
-            .unwrap();
+        let requeued = after.iter().find(|m| m.content == "late steer").unwrap();
         assert_eq!(
-            requeued.content, "late steer",
-            "content must survive the hand-back"
+            requeued.origin_steer_id, None,
+            "a dropped steer is now an ordinary FIFO item, not input for a later run"
         );
         assert_eq!(
             requeued.image_paths,
@@ -6870,15 +7074,57 @@ mod tests {
             "attachments too"
         );
 
-        // A normal exit must not consume the queue: the item stays put for the
-        // frontend's post-`done` dispatch, and the frame is a notification only.
-        assert_eq!(settle_steers(&qm, &dir, "run-2", true).len(), 1);
+        // A normal exit must not consume the queue or announce the same dropped id
+        // twice. The row stays durable at its original position for post-`done` dispatch.
         assert_eq!(
-            qm.list(&dir).len(),
-            2,
-            "a dropped steer must stay durable; take-then-re-add leaves the file \
-             unchanged and would make a repeated settle re-announce the same item"
+            settle_steers(&qm, &dir, "work-1", "run-2", &runs, true).len(),
+            0
         );
+        assert_eq!(qm.list(&dir).len(), 2);
+        assert!(qm.shift_steer(&dir, &runs, "work-1", "run-2").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 【codereview 2026-12-29 · P0】结算**不得**摘除 running 表条目。
+    ///
+    /// 本轮给结算加权威 run 校验时顺手 `running.remove(session_id)`，那是越权：摘除统一
+    /// 由 server 的 `unregister_running` 负责，而它**只在真的摘除成功时才广播**
+    /// `session_list_changed(reason=running)`。react 抢先摘掉后，run 收尾处的
+    /// `unregister_running(Exact(run_id))` 只能拿到 `Ok(None)` → 不广播，于是侧栏
+    /// `running` 永远停在 true（移动端转圈不灭）、前端亚秒级对账失效，`/web/chat/stop`
+    /// 在那个窗口里也取不到句柄。
+    ///
+    /// 这条测试锁的是「条目必须还在」：server 收尾那一次摘除才是唯一的一次。
+    #[test]
+    fn settling_steers_never_removes_the_runs_own_running_entry() {
+        let dir = std::env::temp_dir().join(format!("gwork-settle-own-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let qm = crate::queue::QueueManager::new();
+        let runs = crate::queue::RunningTasks::new(tokio::sync::Mutex::new(
+            std::collections::HashMap::from([(
+                "work-1".into(),
+                crate::queue::RunningTask {
+                    cancel: CancellationToken::new(),
+                    run_id: "run-1".into(),
+                },
+            )]),
+        ));
+        qm.add(&dir, "late steer".into(), vec![], vec![], Some("s-1".into()));
+
+        // 两种结算方向（Stop 丢弃 / 正常结束交还）都不得动 running 表。
+        assert_eq!(settle_steers(&qm, &dir, "work-1", "run-1", &runs, false).len(), 1);
+        assert_eq!(settle_steers(&qm, &dir, "work-1", "run-1", &runs, true).len(), 0);
+
+        let running = runs.try_lock().expect("settle must not leave the lock held");
+        let task = running
+            .get("work-1")
+            .expect("the run's own entry must survive settling, or unregister_running \
+                     gets Ok(None) and never broadcasts the running flip");
+        assert_eq!(task.run_id, "run-1");
+        drop(running);
+
+        // 身份校验本身不能被削弱：一个被取代的旧 run 仍然不得结算别人的 interjection。
+        assert!(settle_steers(&qm, &dir, "work-1", "run-other", &runs, true).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -7052,8 +7298,8 @@ mod tests {
             .split_once("// Foreground: block until done.")
             .expect("foreground branch present")
             .1
-            .split_once("let status = if result.success")
-            .expect("branch ends at the status line")
+            .split_once("// ─── multitask")
+            .expect("foreground branch ends before multitask")
             .0;
 
         // Semantic, format-insensitive discriminator. What matters is *where* the
@@ -7081,6 +7327,14 @@ mod tests {
         assert!(
             fg.contains("_ = ctx.cancel.cancelled()"),
             "the tool itself must return promptly on Stop"
+        );
+        let output_at = fg
+            .find("result.with_effort_line(&result.output)")
+            .unwrap_or(0);
+        let release_at = fg.find(".release_result(&result.task_id)").unwrap_or(0);
+        assert!(
+            output_at > 0 && release_at > output_at,
+            "format the foreground answer before releasing its single retained result"
         );
     }
 
@@ -7581,6 +7835,7 @@ mod tests {
             access_mode: "full".into(),
             max_turns: 3,
             run_id: "run-retry-itest".into(),
+            steer_runs: None,
             start_seq: 0,
             hitl_approved: true,
             gate: None,
@@ -8442,6 +8697,7 @@ mod tests {
             access_mode: "full".into(),
             max_turns,
             run_id: format!("run-{}", id),
+            steer_runs: None,
             start_seq: 0,
             hitl_approved: true,
             gate: None,
@@ -8556,6 +8812,7 @@ mod tests {
             access_mode: "full".into(),
             max_turns: 5,
             run_id: "run-itest".into(),
+            steer_runs: None,
             start_seq: 0,
             hitl_approved: true,
             gate: None,
@@ -8690,6 +8947,7 @@ mod tests {
             access_mode: "full".into(),
             max_turns: 2,
             run_id: "run-queued-403".into(),
+            steer_runs: None,
             start_seq: 0,
             hitl_approved: true,
             gate: None,
@@ -8781,6 +9039,7 @@ mod tests {
         let mk = |id: &str, name: &str| ToolCall {
             id: id.into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: crate::llm::types::FunctionCall {
                 name: name.into(),
                 arguments: "{}".into(),

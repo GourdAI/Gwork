@@ -780,6 +780,24 @@ if (typeof marked !== 'undefined') { marked.use(gourdAutoLinkExtension()); }
         var t = e.target;
         var a = (t && t.closest) ? t.closest('a[href]') : null;
         if (!a) return;
+        var inMessage = a.closest && a.closest('.md-content, .msg-content, .message-content');
+        if (inMessage && typeof window.classifyMessageLink === 'function'
+                && typeof window.openMessageLinkPreview === 'function') {
+            var previewInfo = window.classifyMessageLink(a.getAttribute('href'),
+                typeof window.messagePreviewRoot === 'function' ? window.messagePreviewRoot() : '');
+            /* 除 external（交回既有外链守卫）与 ignore（#锚点）外，一律接管：
+               - web-card / media-card → 右侧查看器预览；
+               - artifact → filer 预览，失败开所在文件夹；
+               - artifact-miss / local-file → 开所在文件夹；
+               - block（javascript:/data:/vbscript:）→ 什么都不做，但必须 preventDefault。
+               【为什么不能再放行本机路径的默认导航】file: / 裸盘符路径的默认导航会被壳层
+               external_link.rs 拒绝（非 http(s)），用户看到的就是「点了毫无反应」。 */
+            if (previewInfo && previewInfo.action !== 'external' && previewInfo.action !== 'ignore') {
+                e.preventDefault();
+                window.openMessageLinkPreview(previewInfo);
+                return;
+            }
+        }
         var tgt = String(a.getAttribute('target') || '').toLowerCase();
         if (tgt === '_blank') return;
         if (!isExternalHttpLink(a)) return;
@@ -1290,6 +1308,18 @@ function discardSessionStreamMd(sess) {
         else if (typeof md.dispose === 'function') md.dispose();
         if (el._streamMd === md) el._streamMd = null;
     }
+    /* Walk every retained element, not just the current stream pointer. Replay
+       clears that pointer at each turn, but old completed DOM still carried its
+       renderer and duplicate source buffer after the session was evicted. */
+    var root = sess.renderTarget || sess.container;
+    if (root && root.querySelectorAll) {
+        var all = root.querySelectorAll('*');
+        for (var i = 0; i < all.length; i++) discardEl(all[i]);
+    }
+    if (sess._gateBufferRebuildTemp && sess._gateBufferRebuildTemp.querySelectorAll) {
+        var pending = sess._gateBufferRebuildTemp.querySelectorAll('*');
+        for (var j = 0; j < pending.length; j++) discardEl(pending[j]);
+    }
     discardEl(sess.currentBubbleEl);
     discardEl(sess.thinkingBodyMdEl);
     if (sess.agentStates) {
@@ -1645,6 +1675,8 @@ function switchToWelcomeMode() {
     setActiveSession(SESSION_ID);
     $(welcomeView).show();
     $(chatView).removeClass('active');
+    // 欢迎页会隐藏整个聊天区；监控抽屉则不同，聊天仍在屏幕上，不能释放。
+    if (typeof evictInactiveSessions === 'function') evictInactiveSessions();
     welcomeInput.focus();
     // Reset model UI to new session
     if (typeof modelsLoaded !== 'undefined' && modelsLoaded) renderModelUI();
@@ -2103,14 +2135,13 @@ function getFileIcon(fileName) {
 // 全局队列处理状态
 var _queueProcessing = {}; // { sessionId: boolean }
 
-/* 输入框上方的 chip 容器（#chatTodoChipWrap）同时承载 todo chip、
-   queue chip 与执行中的键位提示条，任一可见即应显示该容器。
-   由 app-todos.js / app-base.js / 本模块分别置位后统一汇算。 */
+/* chip 行只承载任务与队列；快捷键说明已收敛到输入框 placeholder。 */
 window._queueChipVisible = false;
+var _queuePanelCollapsed = {}; // sessionId -> 用户是否显式收起；新队列出现时恢复默认展开
 function updateChipWrapVisibility() {
     var $wrap = $('#chatTodoChipWrap');
     if (!$wrap.length) return;
-    var visible = !!window._queueChipVisible || !!window._todoChipVisible || !!window._runHintVisible;
+    var visible = !!window._queueChipVisible || !!window._todoChipVisible;
     $wrap.css('display', visible ? 'flex' : 'none');
 }
 window.updateChipWrapVisibility = updateChipWrapVisibility;
@@ -2137,7 +2168,17 @@ async function updateMessageQueueUI(opts) {
 
     try {
         var queue = await window.messageQueue.getQueue(sessionId, force);
-        queue = queue || [];
+        queue = (queue || []).filter(function(item) {
+            // 已提升为插话的行由对话区气泡呈现；留在执行队列会让用户以为还没发出。
+            return !item || !item.originSteerId;
+        });
+        // 快速切会话时，旧请求不得把上一会话的列表/展开状态画进新会话。
+        var renderedSessionId = activeSessionId || SESSION_ID || 'chat-default';
+        if (renderedSessionId !== sessionId) return;
+
+        if (!queue.length) delete _queuePanelCollapsed[sessionId];
+        // 先更新 chip；默认展开只决定队列自身显隐，轮询不得反复关闭其他工具栏。
+        updateQueueChip(queue);
 
         // chat 模式（对话视图）
         var $chatContainer = $('#message-queue-container');
@@ -2146,9 +2187,6 @@ async function updateMessageQueueUI(opts) {
         // 欢迎页
         var $welcomeContainer = $('#welcome-message-queue-container');
         renderQueueContainer($welcomeContainer, '#welcome-message-queue-list', '#welcome-queue-count', queue, sessionId);
-
-        // chip 按钮 + badge（队列与 todo 共享 #chatTodoChipWrap，任一有内容即显示）
-        updateQueueChip(queue);
     } catch(e) {
         // 静默失败
     }
@@ -2158,9 +2196,13 @@ function renderQueueContainer($container, listSelector, countSelector, queue, se
     if (!$container || !$container.length) return;
     if (!queue || queue.length === 0) {
         $container.hide();
+        $container.find('.message-queue-list').empty();
+        $container.find('.queue-count').text('');
     } else {
-        // 悬浮面板模式下，仅渲染内容，不自动显示面板
-        // 面板由用户点击 chip 触发显示
+        // 有内容即默认展开；对话页记住用户显式收起，欢迎页始终展开。
+        var isChatPanel = $container.attr('id') === 'message-queue-container';
+        if (isChatPanel && _queuePanelCollapsed[sessionId]) $container.hide();
+        else $container.show().removeClass('collapsed');
         var $list = $(listSelector);
         if ($list.length) {
             $list.empty();
@@ -2169,17 +2211,12 @@ function renderQueueContainer($container, listSelector, countSelector, queue, se
             queue.forEach(function(item, index) {
                 var $item = $('<div>').addClass('queue-item').attr('data-index', index);
 
-                if (isProcessing && index === 0) {
-                    $item.addClass('processing');
-                }
+                var isDispatching = isProcessing && index === 0;
+                if (isDispatching) $item.addClass('processing');
 
                 var statusHtml = '';
-                if (isProcessing && index === 0) {
-                    // 处理中：绿色对勾（与 todo-done 一致）
+                if (isDispatching) {
                     statusHtml = '<span class="queue-item-status processing"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>';
-                } else {
-                    // 等待中：空心圆圈（与 todo-pending 一致）
-                    statusHtml = '<span class="queue-item-status pending"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/></svg></span>';
                 }
 
                 var contentHtml = '';
@@ -2199,11 +2236,19 @@ function renderQueueContainer($container, listSelector, countSelector, queue, se
                     contentHtml += '</span>';
                 }
 
+                var sess = sessionMap[sessionId];
+                var steerInFlight = !!(sess && sess._steerInflightItemIds
+                    && item.queueItemId && sess._steerInflightItemIds[item.queueItemId]);
+                var canSteer = !isDispatching && !item.originSteerId && sess && sess.isStreaming
+                    && !!item.queueItemId && !steerInFlight
+                    && !/^\s*\//.test(item.content || '');
+                var actionHtml = canSteer
+                    ? '<button type="button" class="queue-item-steer" title="' + escapeHtml(GourdI18n.t('queue.send_steer')) + '" aria-label="' + escapeHtml(GourdI18n.t('queue.send_steer')) + '"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>'
+                    : '';
                 $item.html(
                     '<span class="queue-item-index">' + (index + 1) + '</span>' +
-                    contentHtml +
-                    statusHtml +
-                    (!isProcessing ? '<button class="queue-item-remove" title="' + escapeHtml(GourdI18n.t('queue.remove')) + '">&times;</button>' : '')
+                    contentHtml + statusHtml + actionHtml +
+                    (!isDispatching && !item.originSteerId ? '<button type="button" class="queue-item-remove" title="' + escapeHtml(GourdI18n.t('queue.remove')) + '" aria-label="' + escapeHtml(GourdI18n.t('queue.remove')) + '">&times;</button>' : '')
                 );
 
                 /* 图片占位改用 DOM 构建：路径直接拼进 HTML 字符串属性属于注入面
@@ -2223,7 +2268,15 @@ function renderQueueContainer($container, listSelector, countSelector, queue, se
                     }
                 }
 
-                if (!isProcessing) {
+                if (canSteer) {
+                    $item.find('.queue-item-steer').on('click', function(e) {
+                        e.stopPropagation();
+                        // 禁用当前按钮防止连点；服务端按持久化 UUID 核验真实身份。
+                        $(this).prop('disabled', true);
+                        sendQueuedSteer(sess, item);
+                    });
+                }
+                if (!isDispatching && !item.originSteerId) {
                     $item.find('.queue-item-remove').on('click', function() {
                         if (index === 0) {
                             window.messageQueue.shift(sessionId).then(function() {
@@ -2296,16 +2349,16 @@ function upgradeQueueThumbs($list, sessionId) {
 async function processMessageQueue(targetSessionId) {
     var sessionId = targetSessionId || activeSessionId || SESSION_ID || 'chat-default';
 
-    if (!window.messageQueue) return;
+    if (!window.messageQueue || _queueProcessing[sessionId]) return;
 
-    var total = await window.messageQueue.size(sessionId);
-    if (total === 0) {
-        updateMessageQueueUI();
-        return;
-    }
-
+    /* 锁必须早于第一个 await；size() 期间的第二次调用不能并发 shift。 */
     _queueProcessing[sessionId] = true;
     try {
+        var total = await window.messageQueue.size(sessionId);
+        if (total === 0) {
+            updateMessageQueueUI();
+            return;
+        }
         await processNextQueuedMessage(sessionId);
     } finally {
         _queueProcessing[sessionId] = false;
@@ -2414,21 +2467,19 @@ $(document).on('click', '#welcome-queue-clear-btn', function() {
     }
 });
 
-/* 点击队列 chip：显示/隐藏队列面板，或折叠/展开列表 */
+/* 点击队列 chip：显式切换展开状态；其他工具栏面板临时遮闭不改变这个偏好。 */
 $(document).on('click', '#chatQueueChip', function(e) {
     e.stopPropagation();
     var $target = $('#message-queue-container');
     if (!$target.length) return;
+    var sessionId = activeSessionId || SESSION_ID || 'chat-default';
 
-    if ($target.is(':hidden')) {
-        // 面板隐藏时，先关闭所有其他面板，再显示并展开
+    if ($target.is(':hidden') || $target.hasClass('collapsed')) {
+        _queuePanelCollapsed[sessionId] = false;
         if (typeof window.closeAllToolbarPanels === 'function') window.closeAllToolbarPanels();
         $target.show().removeClass('collapsed');
-    } else if ($target.hasClass('collapsed')) {
-        // 面板显示但折叠时，展开
-        $target.removeClass('collapsed');
     } else {
-        // 面板显示且展开时，隐藏整个面板
+        _queuePanelCollapsed[sessionId] = true;
         $target.hide();
     }
 });

@@ -243,6 +243,20 @@ pub fn preflight_sync() -> Result<(), PlatformError> {
 
 // ───────────────────────────── 截图 ─────────────────────────────
 
+/// 一个可见的顶层窗口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// 窗口句柄的数值。模型用它指定「只截这个窗口」，不暴露指针。
+    pub hwnd: isize,
+    pub title: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// 当前是否前台窗口。
+    pub foreground: bool,
+}
+
 /// 一次截图的结果。
 #[derive(Debug, Clone)]
 pub struct Capture {
@@ -253,6 +267,92 @@ pub struct Capture {
     pub image_h: u32,
     /// 捕获那一刻冻结的几何（虚拟桌面像素）。
     pub geometry: DisplayGeometry,
+}
+
+/// 列出可见的顶层窗口（前台窗口排在最前）。
+pub async fn list_windows() -> Result<Vec<WindowInfo>, PlatformError> {
+    tokio::task::spawn_blocking(list_windows_sync)
+        .await
+        .map_err(join_failed)?
+}
+
+/// 同步列窗口。
+pub fn list_windows_sync() -> Result<Vec<WindowInfo>, PlatformError> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+    };
+
+    struct Collect {
+        foreground: isize,
+        out: Vec<WindowInfo>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let collect = &mut *(lparam as *mut Collect);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let mut title = [0u16; 256];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if n <= 0 {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        // 工具条、隐藏的零尺寸窗口不进清单：模型拿它们做不了动作。
+        if width < 80 || height < 60 {
+            return 1;
+        }
+        let hwnd_bits = hwnd as isize;
+        collect.out.push(WindowInfo {
+            hwnd: hwnd_bits,
+            title: String::from_utf16_lossy(&title[..n as usize]),
+            origin_x: rect.left,
+            origin_y: rect.top,
+            width,
+            height,
+            foreground: hwnd_bits == collect.foreground,
+        });
+        1
+    }
+
+    let _dpi = DpiGuard::enter();
+    // SAFETY: `collect` 活过 `EnumWindows`；回调只写这块栈内存。
+    let mut collect = Collect {
+        foreground: unsafe { GetForegroundWindow() as isize },
+        out: Vec::new(),
+    };
+    let ok = unsafe { EnumWindows(Some(visit), &mut collect as *mut Collect as LPARAM) };
+    if ok == 0 {
+        return Err(PlatformError::Win32 {
+            call: "EnumWindows",
+            code: 0,
+        });
+    }
+    collect.out.sort_by_key(|w| !w.foreground);
+    Ok(collect.out)
+}
+
+/// 当前前台窗口的句柄（`0` 表示没有）。
+///
+/// **不能拿 [`list_windows`] 的结果代替**：那个清单为了给模型看，会滤掉没有标题、
+/// 或尺寸很小的窗口，而开始菜单、右键菜单、悬浮窗、工具提示恰恰都属于这一类——它们
+/// 是最常见的「点完就弹出来」的东西。用清单选目标，等于在「点开菜单」之后把菜单
+/// 本身过滤掉，然后退回到某个不相干的窗口，模型看到的是一张和它刚做的动作无关的图。
+pub fn foreground_window_sync() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let _dpi = DpiGuard::enter();
+    // SAFETY: 纯查询，无指针参数。
+    unsafe { GetForegroundWindow() as isize }
 }
 
 /// 截取整块虚拟桌面，并按 `max_long_edge` 降采样。
@@ -270,8 +370,71 @@ pub async fn capture(max_long_edge: u32) -> Result<Capture, PlatformError> {
         .map_err(join_failed)?
 }
 
-/// 同步截图。
+/// 只截一个窗口。`hwnd == 0` 时退回整屏。
+pub async fn capture_window(hwnd: isize, max_long_edge: u32) -> Result<Capture, PlatformError> {
+    tokio::task::spawn_blocking(move || capture_window_sync(hwnd, max_long_edge))
+        .await
+        .map_err(join_failed)?
+}
+
 pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
+    capture_region_sync(None, max_long_edge)
+}
+
+pub fn capture_window_sync(hwnd: isize, max_long_edge: u32) -> Result<Capture, PlatformError> {
+    if hwnd == 0 {
+        return capture_region_sync(None, max_long_edge);
+    }
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+    let _dpi = DpiGuard::enter();
+    let handle = hwnd as HWND;
+    // SAFETY: `IsWindow` / `GetWindowRect` 对无效句柄返回 0，不崩溃。
+    let alive = unsafe { IsWindow(handle) };
+    if alive == 0 {
+        // 窗口在「列出」和「截图」之间关了。退回整屏，不把这次验证图判失败；
+        // 返回几何是整屏，模型按图读坐标仍能对上。
+        return capture_region_sync(None, max_long_edge);
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { GetWindowRect(handle, &mut rect) };
+    if ok == 0 {
+        return capture_region_sync(None, max_long_edge);
+    }
+    // 窗口矩形**必须裁到虚拟桌面内**，否则两种坏结果必有其一：
+    //
+    // 1. `BitBlt` 的源矩形越出屏幕 → 直接返回 0，这次截图整个失败；
+    // 2. 更隐蔽的一种：截图成功了，但 `geometry` 声称覆盖到屏幕之外。坐标换算
+    //    （`VirtualDesktop::image_to_screen`）会把这块区域判成「几何已漂移」并
+    //    **拒绝动作**，于是窗口被拖出一半屏幕之后，模型看得到却点不动。
+    //
+    // 窗口被拖到只有一部分可见是常态（多屏、贴边、标题栏拖出屏幕），所以这里
+    // 必须裁剪而不是报错。完全落在屏幕外就退回整屏——宁可给一张大图，也不能
+    // 给一张模型无法在上面落点的图。
+    let vd = virtual_desktop_sync()?;
+    let left = rect.left.max(vd.origin_x);
+    let top = rect.top.max(vd.origin_y);
+    let right = rect.right.min(vd.origin_x + vd.width);
+    let bottom = rect.bottom.min(vd.origin_y + vd.height);
+    if right - left < 1 || bottom - top < 1 {
+        return capture_region_sync(None, max_long_edge);
+    }
+    capture_region_sync(Some((left, top, right, bottom)), max_long_edge)
+}
+
+/// 截一块屏幕区域。`None` 是整块虚拟桌面。
+///
+/// 区域截图的几何原点是这块区域的左上角，不是虚拟桌面原点。模型看到的图从
+/// (0, 0) 开始，坐标换算必须用同一块区域，否则窗口截图上的点会偏到桌面外。
+fn capture_region_sync(
+    region: Option<(i32, i32, i32, i32)>,
+    max_long_edge: u32,
+) -> Result<Capture, PlatformError> {
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -280,11 +443,19 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     let vd = virtual_desktop_sync()?;
+    let (origin_x, origin_y, cap_w, cap_h) = match region {
+        Some((left, top, right, bottom)) => {
+            let w = (right - left).max(1);
+            let h = (bottom - top).max(1);
+            (left, top, w, h)
+        }
+        None => (vd.origin_x, vd.origin_y, vd.width, vd.height),
+    };
     let geometry = DisplayGeometry {
-        origin_x: vd.origin_x,
-        origin_y: vd.origin_y,
-        width: vd.width,
-        height: vd.height,
+        origin_x,
+        origin_y,
+        width: cap_w,
+        height: cap_h,
     };
 
     // SAFETY: 所有 GDI 句柄在本函数内创建并配对释放；`GetDIBits` 的缓冲区按
@@ -307,7 +478,7 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
                 code: 0,
             });
         }
-        let bitmap = CreateCompatibleBitmap(screen_dc, vd.width, vd.height);
+        let bitmap = CreateCompatibleBitmap(screen_dc, cap_w, cap_h);
         if bitmap.is_null() {
             DeleteDC(mem_dc);
             ReleaseDC(hwnd, screen_dc);
@@ -323,11 +494,11 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
             mem_dc,
             0,
             0,
-            vd.width,
-            vd.height,
+            cap_w,
+            cap_h,
             screen_dc,
-            vd.origin_x,
-            vd.origin_y,
+            origin_x,
+            origin_y,
             SRCCOPY | 0x4000_0000, // CAPTUREBLT
         );
         if blit == 0 {
@@ -343,18 +514,18 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
 
         let mut info: BITMAPINFO = core::mem::zeroed();
         info.bmiHeader.biSize = core::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = vd.width;
-        info.bmiHeader.biHeight = -vd.height; // 负高度 = top-down，行序与图片一致
+        info.bmiHeader.biWidth = cap_w;
+        info.bmiHeader.biHeight = -cap_h; // 负高度 = top-down，行序与图片一致
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
 
-        let mut bgra = vec![0u8; (vd.width as usize) * (vd.height as usize) * 4];
+        let mut bgra = vec![0u8; (cap_w as usize) * (cap_h as usize) * 4];
         let lines = GetDIBits(
             mem_dc,
             bitmap,
             0,
-            vd.height as u32,
+            cap_h as u32,
             bgra.as_mut_ptr() as *mut core::ffi::c_void,
             &mut info,
             DIB_RGB_COLORS,
@@ -365,7 +536,7 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
         DeleteDC(mem_dc);
         ReleaseDC(hwnd, screen_dc);
 
-        if lines != vd.height {
+        if lines != cap_h {
             return Err(PlatformError::Win32 {
                 call: "GetDIBits",
                 code: lines,
@@ -378,11 +549,14 @@ pub fn capture_sync(max_long_edge: u32) -> Result<Capture, PlatformError> {
             px.swap(0, 2);
             px[3] = 255;
         }
-        (vd.width as u32, vd.height as u32, rgba)
+        (cap_w as u32, cap_h as u32, rgba)
     };
 
     // 降采样到 token 预算内。
     let (out_w, out_h, out_rgba) = downsample(&rgba, width, height, max_long_edge);
+    // 索引色而不是 RGBA：截图进 `messages` 后每轮都整段重发，RGBA PNG 在满屏
+    // 渐变时可达 1.5MB。256 色调色板对按钮、文字、图标足够，体积通常降一个数量级；
+    // 坐标仍按 `image_w/h` 换算，压不压不影响落点。
     let png = encode_png(&out_rgba, out_w, out_h)?;
     Ok(Capture {
         png,
@@ -419,13 +593,19 @@ fn downsample(rgba: &[u8], w: u32, h: u32, max_long_edge: u32) -> (u32, u32, Vec
     (nw, nh, out)
 }
 
-/// RGBA → PNG。
+/// RGBA → 索引色 PNG。
+///
+/// 不用 JPEG：本仓库 lock 里没有 JPEG 编码器，而 `png` 已在依赖里。256 色调色板
+/// 对桌面截图（大面积纯色 + 文字）通常比 RGBA PNG 小一个数量级，编码仍是一次
+/// 线性扫描，不引入新下载。
 fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, PlatformError> {
-    let mut buf = Vec::with_capacity((w as usize) * (h as usize) / 2);
+    let (palette, indices) = quantize_indexed(rgba);
+    let mut buf = Vec::with_capacity(indices.len() / 2 + palette.len());
     {
         let mut encoder = png::Encoder::new(&mut buf, w, h);
-        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_color(png::ColorType::Indexed);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(palette);
         // 截图是「先编码再进 base64 进模型」的短命数据：Balanced 档在
         // 延迟与体积之间取中，比 High 快数倍、体积只多几个百分点。
         encoder.set_compression(png::Compression::Balanced);
@@ -433,13 +613,88 @@ fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, PlatformError> {
             .write_header()
             .map_err(|e| PlatformError::Encode(e.to_string()))?;
         writer
-            .write_image_data(rgba)
+            .write_image_data(&indices)
             .map_err(|e| PlatformError::Encode(e.to_string()))?;
         writer
             .finish()
             .map_err(|e| PlatformError::Encode(e.to_string()))?;
     }
     Ok(buf)
+}
+
+/// 把 RGBA 量化成最多 256 色。
+///
+/// 用均匀分桶而不是中位切分：桌面截图要的是体积和延迟，不是照片级色彩。
+/// 颜色种类不超过 256 时按 5bit 桶保留均值，纯色窗口不会被染脏；超过时改用
+/// 3+3+2 的 256 色固定桶，每个像素一次移位，不做逐色距离搜索。照片会有色带，
+/// 但按钮、文字、窗口边框仍可辨认，坐标换算不依赖颜色。
+fn quantize_indexed(rgba: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut sum_r = vec![0u32; 32 * 32 * 32];
+    let mut sum_g = vec![0u32; 32 * 32 * 32];
+    let mut sum_b = vec![0u32; 32 * 32 * 32];
+    let mut count = vec![0u32; 32 * 32 * 32];
+    let mut order = Vec::new();
+    for px in rgba.chunks_exact(4) {
+        let key = color_bucket(px[0], px[1], px[2]);
+        if count[key] == 0 {
+            order.push(key);
+        }
+        sum_r[key] += px[0] as u32;
+        sum_g[key] += px[1] as u32;
+        sum_b[key] += px[2] as u32;
+        count[key] += 1;
+    }
+    if order.is_empty() {
+        return (vec![0, 0, 0], vec![0; rgba.len() / 4]);
+    }
+    if order.len() <= 256 {
+        let mut palette = Vec::with_capacity(order.len() * 3);
+        let mut index_of = vec![0u8; count.len()];
+        for (i, key) in order.iter().copied().enumerate() {
+            palette.extend_from_slice(&channel_mean(
+                sum_r[key], sum_g[key], sum_b[key], count[key],
+            ));
+            index_of[key] = i as u8;
+        }
+        let indices = rgba
+            .chunks_exact(4)
+            .map(|px| index_of[color_bucket(px[0], px[1], px[2])])
+            .collect();
+        return (palette, indices);
+    }
+    // 超过 256 种桶：直接映射到 3+3+2。代表色按桶中心取，不再做第二轮累加——
+    // 固定桶的中心色对模型读按钮已经够用，第二轮会再扫一遍全屏像素。
+    let mut palette = Vec::with_capacity(256 * 3);
+    for i in 0..256 {
+        let r = ((i >> 5) << 5) + 16;
+        let g = (((i >> 2) & 0x07) << 5) + 16;
+        let b = ((i & 0x03) << 6) + 32;
+        palette.extend_from_slice(&[r as u8, g as u8, b as u8]);
+    }
+    let indices = rgba
+        .chunks_exact(4)
+        .map(|px| coarse_index(color_bucket(px[0], px[1], px[2])) as u8)
+        .collect();
+    (palette, indices)
+}
+
+/// 8bit RGB → 15bit 桶号（每通道 5bit）。
+fn color_bucket(r: u8, g: u8, b: u8) -> usize {
+    ((r as usize) >> 3 << 10) | ((g as usize) >> 3 << 5) | ((b as usize) >> 3)
+}
+
+/// 15bit 桶号 → 8bit 调色板下标（红 3bit、绿 3bit、蓝 2bit）。
+fn coarse_index(key: usize) -> usize {
+    let r = (key >> 10) & 0x1F;
+    let g = (key >> 5) & 0x1F;
+    let b = key & 0x1F;
+    ((r >> 2) << 5) | ((g >> 2) << 2) | (b >> 3)
+}
+
+/// 三个通道累加值的均值。`n == 0` 时返回黑，调用方只对非空桶调用。
+fn channel_mean(r: u32, g: u32, b: u32, n: u32) -> [u8; 3] {
+    let n = n.max(1);
+    [(r / n) as u8, (g / n) as u8, (b / n) as u8]
 }
 
 // ───────────────────────────── 输入 ─────────────────────────────
@@ -547,22 +802,12 @@ fn send(
     Ok(outcome)
 }
 
-/// 把光标移到虚拟桌面上的一个点（绝对坐标）。
+/// 把光标移到虚拟桌面上的一个点（绝对坐标，沿轨迹走）。
 async fn move_pointer(vd: &VirtualDesktop, x: i32, y: i32) -> Result<(), PlatformError> {
-    let (nx, ny) = vd.to_normalized(x, y);
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
-    };
-    let inputs = [mouse_input(
-        nx,
-        ny,
-        0,
-        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
-    )];
-    tokio::task::spawn_blocking(move || send(&inputs))
+    let vd = *vd;
+    tokio::task::spawn_blocking(move || move_pointer_sync(&vd, x, y))
         .await
-        .map_err(join_failed)??;
-    Ok(())
+        .map_err(join_failed)?
 }
 
 /// 鼠标按键的 down / up 标志。
@@ -576,6 +821,11 @@ fn button_flags(button: MouseButton) -> (u32, u32) {
 }
 
 /// 在 `(x, y)` 点击 `count` 次。
+///
+/// 按下之前先沿轨迹把光标移过去。轨迹和按键**不能塞进同一次 `SendInput`**：
+/// 那一批事件共享一个时间戳，目标程序看到的仍是「瞬移后立刻按下」，轨迹校验
+/// 照样失败。移动完成后再按下，并在多次点击之间留出间隔，双击才不会被合成成
+/// 一次单击。
 pub async fn click(
     vd: &VirtualDesktop,
     x: i32,
@@ -589,36 +839,34 @@ pub async fn click(
     // 修饰键要带进阻塞闭包：引用在 async fn 里活不过 `spawn_blocking`，必须拷一份。
     let modifiers = modifiers.to_vec();
     tokio::task::spawn_blocking(move || {
+        move_pointer_sync(&vd, x, y)?;
         let (down, up) = button_flags(button);
-        let (nx, ny) = vd.to_normalized(x, y);
-        let mut inputs = Vec::new();
-        inputs.extend(press_modifiers(&modifiers, true));
-        inputs.push(mouse_input(
-            nx,
-            ny,
-            0,
-            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
-        ));
-        for _ in 0..count.max(1) {
-            inputs.push(mouse_input(0, 0, 0, down));
-            inputs.push(mouse_input(0, 0, 0, up));
-        }
-        inputs.extend(press_modifiers(&modifiers, false));
-        // 修饰键必须**成对**释放：即便中间失败也要放开，否则用户键盘会卡键。
-        let result = send(&inputs);
-        if result.is_err() {
+        let clicks = count.max(1);
+        // 修饰键盖住整段点击：中途松开再按下，部分应用会把后续点击当成没有修饰键。
+        let held = send(&press_modifiers(&modifiers, true));
+        if held.is_err() {
             let _ = send(&press_modifiers(&modifiers, false));
+            return held.map(|_| ());
         }
-        result
+        let mut result = Ok(());
+        for i in 0..clicks {
+            if i > 0 {
+                // 小于系统双击间隔（默认 500ms），双击/三击仍被认成一次手势；
+                // 大于 0，避免 down/up 落在同一毫秒被合成成单击。
+                std::thread::sleep(Duration::from_millis(CLICK_GAP_MS));
+            }
+            if let Err(e) = send(&[mouse_input(0, 0, 0, down), mouse_input(0, 0, 0, up)]) {
+                result = Err(e);
+                break;
+            }
+        }
+        let released = send(&press_modifiers(&modifiers, false));
+        result.and(released.map(|_| ()))
     })
     .await
     .map_err(join_failed)??;
     Ok(())
 }
-
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
-};
 
 /// 把光标移到 `(x, y)`（不按键）。
 pub async fn mouse_move(vd: &VirtualDesktop, x: i32, y: i32) -> Result<(), PlatformError> {
@@ -626,7 +874,10 @@ pub async fn mouse_move(vd: &VirtualDesktop, x: i32, y: i32) -> Result<(), Platf
     move_pointer(vd, x, y).await
 }
 
-/// 按下左键 → 移到 `(x2, y2)` → 松开。
+/// 沿轨迹移到起点 → 按下左键 → 沿轨迹拖到终点 → 松开。
+///
+/// 按下后的那一段是拖拽校验真正看的轨迹：一步从起点跳到终点，资源管理器、
+/// 滑块和自带轨迹校验的页面都会当成「没有拖」。
 pub async fn drag(
     vd: &VirtualDesktop,
     x1: i32,
@@ -640,21 +891,15 @@ pub async fn drag(
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         };
-        let (n1x, n1y) = vd.to_normalized(x1, y1);
-        let (n2x, n2y) = vd.to_normalized(x2, y2);
-        let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK;
-        let inputs = [
-            mouse_input(n1x, n1y, 0, abs),
-            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
-            mouse_input(n2x, n2y, 0, abs),
-            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
-        ];
-        // 左键必须保证松开：中途失败会让用户的鼠标处于「按下」态。
-        let result = send(&inputs);
-        if result.is_err() {
+        move_pointer_sync(&vd, x1, y1)?;
+        if let Err(e) = send(&[mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN)]) {
             let _ = send(&[mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP)]);
+            return Err(e);
         }
-        result
+        // 左键必须保证松开：中途失败会让用户的鼠标处于「按下」态。
+        let dragged = move_pointer_sync(&vd, x2, y2);
+        let released = send(&[mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP)]);
+        dragged.and(released.map(|_| ()))
     })
     .await
     .map_err(join_failed)??;
@@ -690,11 +935,10 @@ pub async fn scroll(
 ) -> Result<(), PlatformError> {
     preflight().await?;
     let vd = *vd;
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<(), PlatformError> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
         };
-        let (nx, ny) = vd.to_normalized(x, y);
         let steps = amount.clamp(1, 20);
         let delta = 120i32 * steps as i32;
         let (data, flags) = match direction {
@@ -703,15 +947,10 @@ pub async fn scroll(
             ScrollDirection::Right => (delta as u32, MOUSEEVENTF_HWHEEL),
             ScrollDirection::Left => ((-delta) as u32, MOUSEEVENTF_HWHEEL),
         };
-        send(&[
-            mouse_input(
-                nx,
-                ny,
-                0,
-                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | MOUSEEVENTF_VIRTUALDESK,
-            ),
-            mouse_input(0, 0, data, flags),
-        ])
+        // 先沿轨迹移到滚动点：滚轮发给「指针下面那个窗口」，瞬移过去时悬停态
+        // 还没建立，滚动经常落进错误的窗口。
+        move_pointer_sync(&vd, x, y)?;
+        send(&[mouse_input(0, 0, data, flags)]).map(|_| ())
     })
     .await
     .map_err(join_failed)??;
@@ -891,25 +1130,150 @@ pub async fn press_keys(keys: &[u16], hold_ms: u64) -> Result<(), PlatformError>
     Ok(())
 }
 
+/// 两次点击之间的间隔。
+///
+/// 必须小于系统双击时间（默认 500ms），否则双击会被拆成两次单击；又必须大于 0，
+/// 否则 down/up 落在同一毫秒，部分控件把它们合成成一次单击。
+const CLICK_GAP_MS: u64 = 60;
+
+/// 轨迹上相邻采样点的最大像素距离。
+///
+/// 8px 大约是 125Hz 鼠标在普通移速下相邻两帧的位移。再密只会把一次点击拖到
+/// 几百毫秒；再稀，滑块和轨迹校验会在两点之间看到跳跃。
+const POINTER_STEP_PX: i32 = 8;
+
+/// 整段轨迹的时长上限。跨屏移动也不该让模型多等一秒。
+const POINTER_TRAVEL_CAP_MS: u64 = 280;
+
+/// 沿绝对坐标把光标从当前位置移到 `(x, y)`。
+///
+/// # 为什么不是一次 `SendInput`
+///
+/// 一次绝对移动在目标程序里是「光标瞬移」。资源管理器的拖放、滑块、部分网页的
+/// 轨迹校验，看的都是**一段有时间间隔的 `WM_MOUSEMOVE`**，不是画面上的光标动画。
+/// 同一次 `SendInput` 里塞很多移动事件也没用：它们共享一个时间戳，消息队列会把
+/// 它们合并成最后那个点。
+///
+/// 所以这里按距离拆成小步，每步一次 `SendInput`，并写上真实时间戳、带上
+/// `MOUSEEVENTF_MOVE_NOCOALESCE`。绝对坐标不受控制面板「指针速度」加速，落点
+/// 与模型给出的坐标一致；相对位移会被系统按阈值放大，不能用来走轨迹。
+fn move_pointer_sync(vd: &VirtualDesktop, x: i32, y: i32) -> Result<(), PlatformError> {
+    let from = cursor_position_sync()?;
+    let started = tick_ms();
+    for (px, py, at) in pointer_path(from, (x, y), POINTER_STEP_PX, POINTER_TRAVEL_CAP_MS) {
+        let (nx, ny) = vd.to_normalized(px, py);
+        // `at` 是相对起点的毫秒。事件时间戳必须是开机以来的绝对毫秒，否则目标
+        // 程序看到的间隔是错的；等待也必须相对起点，不能拿相对值去减绝对时钟。
+        send(&[mouse_move_at(nx, ny, started.wrapping_add(at))])?;
+        let elapsed = tick_ms().saturating_sub(started);
+        let wait = at.saturating_sub(elapsed);
+        if wait > 0 {
+            std::thread::sleep(Duration::from_millis(wait));
+        }
+    }
+    Ok(())
+}
+
+/// 带真实时间戳、且不允许被消息队列合并的绝对移动。
+fn mouse_move_at(
+    nx: i32,
+    ny: i32,
+    time: u64,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_MOVE_NOCOALESCE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+    };
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx,
+                dy: ny,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_ABSOLUTE
+                    | MOUSEEVENTF_MOVE
+                    | MOUSEEVENTF_VIRTUALDESK
+                    | MOUSEEVENTF_MOVE_NOCOALESCE,
+                time: (time & 0xFFFF_FFFF) as u32,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// 从 `from` 到 `to` 的轨迹采样点（不含起点，含终点）。
+///
+/// 返回值是 `(x, y, 相对起点的毫秒)`。步数按像素距离除以 `step_px`，时长随距离
+/// 增长但不超过 `cap_ms`，所以近处点击几乎不额外等待，跨屏移动也不会拖太久。
+fn pointer_path(
+    from: (i32, i32),
+    to: (i32, i32),
+    step_px: i32,
+    cap_ms: u64,
+) -> Vec<(i32, i32, u64)> {
+    let dx = (to.0 as i64) - (from.0 as i64);
+    let dy = (to.1 as i64) - (from.1 as i64);
+    let dist = ((dx * dx + dy * dy) as f64).sqrt();
+    if dist < 1.0 {
+        return Vec::new();
+    }
+    let steps = ((dist / step_px.max(1) as f64).ceil() as u32).clamp(1, 48);
+    // 约 1.6px/ms，封顶 cap_ms：8px 一步大约 5ms，整段仍像连续移动。
+    let total_ms = ((dist / 1.6).ceil() as u64).clamp(steps as u64, cap_ms);
+    let mut out: Vec<(i32, i32, u64)> = Vec::with_capacity(steps as usize);
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        // smoothstep：起步和收尾减速。匀速直线在轨迹校验里比真人移动更容易被标出。
+        let eased = t * t * (3.0 - 2.0 * t);
+        let x = (from.0 as f64 + dx as f64 * eased).round() as i32;
+        let y = (from.1 as f64 + dy as f64 * eased).round() as i32;
+        let at = ((total_ms as f64) * (i as f64 / steps as f64)).round() as u64;
+        let duplicate = matches!(out.last(), Some(prev) if prev.0 == x && prev.1 == y);
+        if !duplicate {
+            out.push((x, y, at));
+        }
+    }
+    let missing_end = !matches!(out.last(), Some(prev) if prev.0 == to.0 && prev.1 == to.1);
+    if missing_end {
+        out.push((to.0, to.1, total_ms));
+    }
+    out
+}
+
+/// `GetTickCount64` 的低 32 位，与 `MOUSEINPUT.time` 的时钟一致。
+fn tick_ms() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: 无参数、无失败码，返回自开机以来的毫秒数。
+    unsafe { GetTickCount64() }
+}
+
 /// 当前光标位置（虚拟桌面像素）。
 pub async fn cursor_position() -> Result<(i32, i32), PlatformError> {
-    tokio::task::spawn_blocking(|| {
-        use windows_sys::Win32::Foundation::POINT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let _dpi = DpiGuard::enter();
-        let mut p = POINT { x: 0, y: 0 };
-        // SAFETY: `p` 是有效的可写 POINT。
-        let ok = unsafe { GetCursorPos(&mut p) };
-        if ok == 0 {
-            return Err(PlatformError::Win32 {
-                call: "GetCursorPos",
-                code: 0,
-            });
-        }
-        Ok((p.x, p.y))
-    })
-    .await
-    .map_err(join_failed)?
+    tokio::task::spawn_blocking(cursor_position_sync)
+        .await
+        .map_err(join_failed)?
+}
+
+/// 同步读取当前光标位置。轨迹起点必须用它，不能用上一次动作记下的坐标：
+/// 用户可能在两次动作之间自己动了鼠标。
+fn cursor_position_sync() -> Result<(i32, i32), PlatformError> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let _dpi = DpiGuard::enter();
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: `p` 是有效的可写 POINT。
+    let ok = unsafe { GetCursorPos(&mut p) };
+    if ok == 0 {
+        return Err(PlatformError::Win32 {
+            call: "GetCursorPos",
+            code: 0,
+        });
+    }
+    Ok((p.x, p.y))
 }
 
 /// 紧急释放：放开所有可能卡住的键与鼠标按钮。
@@ -982,6 +1346,58 @@ mod tests {
         let reader = decoder.read_info().expect("decode header");
         assert_eq!(reader.info().width, w);
         assert_eq!(reader.info().height, h);
+        assert_eq!(reader.info().color_type, png::ColorType::Indexed);
+    }
+
+    /// 少色界面必须保留原色，不能被 256 色固定桶染脏。
+    ///
+    /// 这是索引色压缩的安全边界：桌面截图大多是几种纯色，量化后模型仍要能分辨
+    /// 按钮和背景。超过 256 桶才允许降到固定调色板。
+    #[test]
+    fn indexed_png_keeps_exact_colors_below_256_buckets() {
+        let w = 8u32;
+        let h = 8u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let on = i % 2 == 0;
+            px[0] = if on { 0x10 } else { 0xE0 };
+            px[1] = if on { 0x20 } else { 0x30 };
+            px[2] = if on { 0x40 } else { 0x50 };
+            px[3] = 255;
+        }
+        let png = encode_png(&rgba, w, h).expect("encode");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader = decoder.read_info().expect("decode header");
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).expect("frame");
+        let palette = reader.info().palette.as_deref().expect("indexed palette");
+        assert!(palette.len() <= 256 * 3);
+        let px = &buf[..info.buffer_size()];
+        let first = palette[px[0] as usize * 3..][..3].to_vec();
+        assert_eq!(first, vec![0x10, 0x20, 0x40], "纯色必须原样保留");
+    }
+
+    #[test]
+    fn indexed_png_is_smaller_than_rgba_on_a_flat_desktop() {
+        let w = 320u32;
+        let h = 180u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let band = (i as u32 % w) / 40;
+            px[0] = 20 + band as u8 * 30;
+            px[1] = 30;
+            px[2] = 40;
+            px[3] = 255;
+        }
+        let indexed = encode_png(&rgba, w, h).expect("indexed");
+        // 对照：同一像素用旧的 RGBA 路径会大得多。这里不调用旧路径，直接用
+        // 未压缩字节数做下界——索引色必须远小于原始 RGBA。
+        assert!(
+            indexed.len() * 4 < rgba.len(),
+            "索引色应远小于原始像素: png={} rgba={}",
+            indexed.len(),
+            rgba.len()
+        );
     }
 
     #[test]
@@ -1032,6 +1448,47 @@ mod tests {
         // 小键盘 / 与主键盘 / 同扫描码。
         assert!(is_extended_key(0x6F));
         assert!(is_extended_key(0x2C), "printscreen");
+    }
+
+    /// 轨迹必须是一段有间隔的采样，而不是一个点。
+    ///
+    /// 这是轨迹校验的契约：同一次 `SendInput` 里的多个移动事件共享时间戳，
+    /// 目标程序合并后仍是瞬移。所以采样点必须多于 1 个，时间必须严格递增，
+    /// 并且最后一点就是模型给出的落点。
+    #[test]
+    fn pointer_path_is_a_timed_curve_that_lands_exactly() {
+        let path = pointer_path((0, 0), (400, 0), POINTER_STEP_PX, POINTER_TRAVEL_CAP_MS);
+        assert!(path.len() >= 8, "400px 不能被收成一两步: {path:?}");
+        assert!(path.len() <= 48, "步数必须有上限，否则一次点击要等一秒");
+        assert_eq!(path.last().map(|p| (p.0, p.1)), Some((400, 0)));
+        let mut prev = 0u64;
+        for (i, point) in path.iter().enumerate() {
+            assert!(point.2 >= prev, "时间必须单调: {path:?}");
+            if i + 1 < path.len() {
+                assert!(point.2 < path[i + 1].2, "相邻点必须有时间间隔");
+            }
+            prev = point.2;
+        }
+        assert!(path.last().unwrap().2 <= POINTER_TRAVEL_CAP_MS);
+        // smoothstep 中段应快于两端：第 1 步位移小于中段一步位移。
+        let first = path[0].0 - 0;
+        let mid = path[path.len() / 2].0 - path[path.len() / 2 - 1].0;
+        assert!(mid >= first, "中段应不慢于起步: first={first} mid={mid}");
+    }
+
+    #[test]
+    fn pointer_path_skips_a_move_that_is_already_there() {
+        assert!(pointer_path((10, 20), (10, 20), 8, 280).is_empty());
+        // 不足 1px 的浮点距离同样不该发出事件。
+        assert!(pointer_path((3, 4), (3, 4), 8, 280).is_empty());
+    }
+
+    #[test]
+    fn short_pointer_path_still_has_more_than_one_sample() {
+        let path = pointer_path((0, 0), (24, 18), 8, 280);
+        assert!(path.len() >= 2, "短距离也要留下可观察的轨迹: {path:?}");
+        assert_eq!(path.last().map(|p| (p.0, p.1)), Some((24, 18)));
+        assert!(path.windows(2).all(|w| w[0].2 < w[1].2));
     }
 
     /// 反向钉子：普通字母/数字/功能键**不能**被误标成扩展键。

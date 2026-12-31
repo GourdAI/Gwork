@@ -26,7 +26,7 @@ const batch = require(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.j
 const VIEW = { getComputedStyle: () => ({ marginTop: '2px', marginBottom: '2px' }) };
 const DOC = { defaultView: VIEW };
 
-function el(tag, classes, height) {
+let el = function (tag, classes, height) {
     classes = classes || [];
     const node = {
         nodeType: 1, tagName: (tag || 'div').toUpperCase(),
@@ -153,6 +153,13 @@ function el(tag, classes, height) {
     return node;
 }
 global.document = { createElement: (t) => el(t, []) };
+/* 【2026-12-30 内存治理】盖子/摘要按钮的点击已由 app-event-delegate.js 在 document 上
+   统一委托（不再每节点一份监听器）。桩必须补上事件派发链，否则 node.click() 打空 ——
+   helper 只做 closest + 冒泡派发，动作仍走真实模块，不复制任何产品逻辑。 */
+const __delegateStub = require('./helpers/delegate-stub.js').install({ el: el, batch: batch });
+/* 测试自建的节点同样要能派发点击（模块内部建的由 createElement 包装覆盖）。 */
+const __elRaw = el;
+el = function (tag, classes, extra) { return __delegateStub.patch(__elRaw(tag, classes, extra)); };
 
 const WIN = batch.WINDOW_MAX_PX;
 const ROW = 29;   // 每行几何：h=25 + mt2 + mb2 = 29px 占位

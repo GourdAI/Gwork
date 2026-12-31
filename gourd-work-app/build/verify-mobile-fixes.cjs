@@ -2247,6 +2247,9 @@ console.log('PASS  hitl-record(mobile): a closed approval card echoes decision +
 /* ---------------- 15) codereview 修复轮（P0/P1）防回归哨兵 ---------------- */
 const pickerSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'attach-picker.ts'), 'utf8');
 const plusSheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-plus-sheet', 'app-plus-sheet.uvue'), 'utf8');
+const scheduledSrc = fs.readFileSync(path.join(__dirname, '..', 'pages', 'scheduled-tasks', 'index.uvue'), 'utf8');
+const taskSheetSrc = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-scheduled-task-sheet', 'app-scheduled-task-sheet.uvue'), 'utf8');
+const discoverSrc = fs.readFileSync(path.join(__dirname, '..', 'utils', 'gwork-discover.ts'), 'utf8');
 
 // 15-a) P0-1 权限 per-session + 协议码：ModelConfig 带 permission；bindSession/换设备/新建对话复位；
 //       accessMode 回读在欢迎态/缓存闸门之前；PERMISSIONS 用稳定码值不用中文展示名
@@ -2371,8 +2374,56 @@ assert.ok(/permissionWriteGen/.test(envHook) && /const rollback = \(\): void =>/
 }
 assert.ok(/connectorSubmitGen/.test(envHook) && /lastConnectorPrev/.test(envHook),
     'connector submit must guard rapid toggles by generation and roll back to the pre-toggle snapshot');
-assert.ok(/:disabled="!connectorSelectable \|\| !deviceOnline"/.test(plusSheetSrc),
-    'connector switches must be disabled while the device is offline');
+// 会话级闸门：连接器勾选要立刻提交 mcp/select，离线 / 内核不支持时必须禁用（不给「点了又弹回」的假交互）。
+// 【2026-12-24】闸门收敛进 connectorEnabled：任务级（detached）选集不提交内核、不回滚，
+// 套会话级闸门会让定时任务面板一个连接器都勾不了 —— 因此必须保留「会话级仍被禁」的断言，
+// 同时新增「任务级不受这两道闸门拦截」的断言，两条一起锁死，不许再各说各话。
+assert.ok(/:disabled="!connectorEnabled"/.test(plusSheetSrc)
+    && /return connectorSelectable\.value && deviceOnline\.value/.test(plusSheetSrc),
+    'connector switches must still be gated by connectorSelectable && deviceOnline in session mode');
+assert.ok(/if \(props\.detached === true\) return true/.test(plusSheetSrc),
+    'detached (task-level) connector selection must not be gated by session-level gates: it never submits mcp/select');
+assert.ok(/if \(!connectorEnabled\.value\) return/.test(plusSheetSrc),
+    'onToggleRow must guard on connectorEnabled (a single source of truth for click + switch)');
+assert.ok(/:detached="true"/.test(scheduledSrc),
+    'the scheduled-task panel must pass detached=true to the + sheet (task-level connector selection)');
+// 任务级权限：任务表单必须画出档位并显式提交（内核 add 对**缺字段**的任务兜底成 full —— 不传 = 静默满权限）
+assert.ok(/scheduledAccess/.test(scheduledSrc) && /@pick-access="onScheduledPickAccess"/.test(scheduledSrc),
+    'the scheduled-task sheet must expose a task-level access mode');
+assert.ok(/ACCESS_ITEMS/.test(taskSheetSrc) && /props\.accessMode === 'full' \? 'full' : 'default'/.test(taskSheetSrc),
+    'the scheduled-task sheet must always submit an explicit accessMode (default unless the user picked full)');
+// 【codereview 2026-12-24 · P0 静默提权】回填必须区分「缺键」与「键存在但为空串」：
+// 内核 runner 的 `unwrap_or_else(|| "full")` 只对**缺键**生效；桌面端建的默认任务落盘是
+// `Some("")` → 运行时 `!= "full"` → 仍需审批（= default）。旧断言钉死「空串画成 full」，
+// 用户只改个任务名就会把要审批的任务静默升成完全访问 —— 钉的是错口径，必须改掉。
+assert.ok(/accessMode: strOf\(item, 'accessMode'\)/.test(discoverSrc)
+    && /accessModeSet: item\['accessMode'\] != null/.test(discoverSrc),
+    'the task list must read back BOTH the accessMode value and whether the key is present (kernel treats absent != empty)');
+assert.ok(/const runsAsFull: boolean = storedAccess === 'full' \|\| \(!task\.accessModeSet && storedAccess\.length === 0\)/
+        .test(scheduledSrc)
+    && /scheduledAccess\.value = runsAsFull \? 'full' : 'default'/.test(scheduledSrc),
+    'editing must back-fill by what actually RUNS: only an absent key falls back to full; empty string still requires approval');
+assert.ok(!/task\.accessMode === 'default' \? 'default' : 'full'/.test(scheduledSrc),
+    'the old (unsafe) back-fill that drew an empty/unknown accessMode as full must not come back');
+assert.ok(/accessMode=' \+ \(task\.accessMode === 'full' \? 'full' : 'default'\)/.test(discoverSrc),
+    'addScheduledTask must always send accessMode (kernel falls back to full when the field is missing)');
+assert.ok(/form \+= '&accessMode=' \+ \(task\.accessMode === 'full' \? 'full' : 'default'\)/.test(discoverSrc),
+    'updateScheduledTask must send accessMode too (optional patch: a field the form shows must be the field that is saved)');
+// 【codereview 2026-12-24 · P1 技能选集与正文失去同步】清单晚到时的「复核」改的是页面上的
+// editPrompt，而弹层只在打开那一刻读一次 initialPrompt —— 复核会让选集与正文脱钩：
+// 要么前缀被静默丢掉，要么提交出重复前缀。必须钉死「拆一次就定死、不再复核」。
+assert.ok(!/pendingSkillSplitRaw/.test(scheduledSrc) && !/applySkillSplitIfReady/.test(scheduledSrc),
+    'the skill split must be decided once when the form opens: re-splitting after the list arrives desyncs selection from the text');
+assert.ok(/function splitSkillPrefix\(raw: string\): ScheduledSkillSplit/.test(scheduledSrc)
+    && /splitScheduledSkillPrefix\(raw, env\.skills\.value\.map/.test(scheduledSrc)
+    && !/else if \(isSkillToken\(token\)\)/.test(scheduledSrc),
+    'skill back-fill must only recognize the real list; an unloaded list must not invent hidden skill selections from slash-shaped prose');
+// 【codereview 2026-12-24 · P2 误导诊断】离线与「内核不支持」是两个不同原因，
+// 只读提示必须分别给出，否则用户会去查内核版本，而真因是设备掉线。
+assert.ok(/connectorReadonlyText/.test(plusSheetSrc)
+    && /if \(!connectorSelectable\.value\) return t\('home\.connectors\.readonly'\)/.test(plusSheetSrc)
+    && /return t\('chat\.deviceOffline'\)/.test(plusSheetSrc),
+    'the connector read-only hint must tell the truth: kernel-unsupported vs device-offline are different causes');
 for (const [label, src] of [['home', homeSrc], ['app-chat', chat]]) {
     for (const fn of ['onUpdatePermission', 'onToggleSkill', 'onToggleConnector', 'onUpdateDevice', 'onUpdateWorkspace']) {
         if (src.indexOf('function ' + fn + '(') < 0) continue;
@@ -4363,8 +4414,8 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(!/refreshConversations\(\)\.then\(/.test(debounced30), 'debounced hint must not chain a .then refetch; the finally hook owns the catch-up');
         const refreshTail30 = hook30.slice(hook30.indexOf('export async function refreshConversations(): Promise<void> {'), hook30.indexOf('/* ---------------- 历史懒加载'));
         const finallyIdx30 = refreshTail30.lastIndexOf('} finally {');
-        assert.ok(finallyIdx30 >= 0 && /if \(gen === refreshGen\) \{\s*listLoading\.value = false\s*(?:\/\/[^\n]*\n\s*)*if \(listHintPending\) onListChangedHint\(\)/.test(refreshTail30.slice(finallyIdx30)),
-            'refreshConversations finally must catch up a hint that arrived mid-flight (same generation only)');
+        assert.ok(finallyIdx30 >= 0 && /if \(isCurrent\(\)\) \{\s*listLoading\.value = false\s*(?:\/\/[^\n]*\n\s*)*if \(listHintPending\) onListChangedHint\(\)/.test(refreshTail30.slice(finallyIdx30)),
+            'refreshConversations finally must catch up a hint that arrived mid-flight (same device + generation only)');
         assert.ok(/if \(listHintTimer !== 0\) \{\s*clearTimeout\(listHintTimer\)\s*listHintTimer = 0\s*\}\s*listHintPending = false/.test(hook30),
             'device switch must cancel the pending list-hint debounce (old device hints must not refetch the new device)');
         // 链路恢复整体重拉：断线期间提示帧不重放，不补拉侧栏就停在断线前快照
@@ -5284,6 +5335,13 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         const captchaLoadBody = /function load\(\): void \{([\s\S]*?)\n\t\}/.exec(captcha);
         assert.ok(captchaLoadBody && /cancelFailFlash\(\)/.test(captchaLoadBody[1]),
             'load() must cancel a pending fail-flash chain (换一张 must not be followed by a late delayed load)');
+        /* 【回归锁·新挑战就绪必须清红条】失败路径是「红条亮 FAIL_FLASH_MS → 延迟
+           load() 换图」，而 load() 只置 working=true 从不复位 failed：红条会永久盖在
+           新挑战图底部，用户拖对了也以为还在失败。锁死：挑战成功落地（几何合法、
+           图片已写入）之后必须 failed.value = false；且必须落在 challenge 写入之后、
+           避免把「取挑战失败」这条路径的 failed=true 冲掉。 */
+        assert.ok(captchaLoadBody && /masterImage\.value = ch\.master_image[\s\S]{0,400}failed\.value = false[\s\S]{0,200}working\.value = false/.test(captchaLoadBody[1]),
+            'a freshly loaded challenge must clear the failure bar (failed.value = false after the challenge is written) — otherwise the red bar from the previous round stays on the new image forever');
         assert.ok(/onUnmounted\(\(\): void => \{[\s\S]{0,300}cancelFailFlash\(\)/.test(captcha),
             'the fail-flash timer must be cleared on unmount');
         /* 【回归锁·等比轨道】背景图曾以 scaleToFill 拉伸到固定 205px 高的轨道，
@@ -5313,7 +5371,55 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
                 assert.ok(typeof pack['gwork.' + k] === 'string' && pack['gwork.' + k].length > 0, f + ' must define gwork.' + k);
             }
         }
-        console.log('PASS  slider-captcha(mobile): login/register/send-code gated by runCaptcha → one-shot captcha_ticket (query); native-image slider with 4 touch phases, original-pixel coords, reload on failure; 6 keys × 12 langs');
+        /* 【2026-12-31 codereview 回归锁·收尾采样必须落在提交坐标上】
+           缺陷形状：旧 sampleTrail() 每个 touchmove 都采、且「点数到上限 / 同一毫秒」
+           就 return，于是 onTouchEnd 的收尾采样被静默丢弃 —— 真人来回微调 1.5~2 秒
+           就采满上限，之后轨迹永远停在最后一个点，而提交坐标按最终 offsetX 算。后台
+           行为校验要求「轨迹终点 == 提交坐标」（容差 3px），于是判 trail ends at X but
+           submitted offset is Y，用户看到「明明拖对齐了却一直验证失败、自动换图」，
+           且每一轮都复现。
+           【锁死的语义，不是字面量】
+             ① 途中采样必须按【时间分桶】（MIN_SAMPLE_GAP_MS），点数只与拖动时长
+                成正比，不会被事件频率采满；
+             ② 收尾采样必须传 final=true，且 final 分支【不受分桶与点数上限限制】，
+                必须把末点对齐到提交位移；
+             ③ 收尾后必须调 finalizeTrail：末段跨度超过后台 MaxTrailStepPX(60px) 时
+                向前插值补点（时间戳不够时回删），否则「覆盖末点」会一步跨出上限
+                （.tmp/verify-trail.cjs 行为级仿真实测）。
+           行为级验证见 .tmp/verify-trail.cjs（从本文件抽真实实现执行，12 个场景全绿）。 */
+        assert.ok(/const MIN_SAMPLE_GAP_MS: number = 20/.test(captcha),
+            'in-flight sampling must be time-bucketed (MIN_SAMPLE_GAP_MS) — per-event sampling fills the cap in ~2s on a high-rate touch stream and freezes the trail short of the final offset');
+        assert.ok(/const MAX_TRAIL_STEP_PX: number = 60/.test(captcha),
+            'MAX_TRAIL_STEP_PX must mirror the backend MaxTrailStepPX (60) so finalizeTrail can keep every hop within the limit');
+        const sampleBody = /function sampleTrail\(final: boolean = false\): void \{([\s\S]*?)\n\t\}/.exec(captcha);
+        assert.ok(sampleBody, 'sampleTrail must accept a final flag');
+        assert.ok(/if \(!final\) \{[\s\S]{0,200}now - last < MIN_SAMPLE_GAP_MS[\s\S]{0,120}return/.test(sampleBody[1]),
+            'in-flight samples must be dropped below the time gap (and at the point cap) — only the closing sample is unconditional');
+        assert.ok(/const at: number = now > last \? now : last \+ 1/.test(sampleBody[1])
+            && /trailT\[trailT\.length - 1\] = at[\s\S]{0,120}trailX\[trailX\.length - 1\] = x/.test(sampleBody[1]),
+            'the closing sample must land on the submitted offset: it must overwrite the last point (or append when there is only the start point), with a strictly increasing timestamp');
+        const finalizeBody = /function finalizeTrail\(submittedX: number\): void \{([\s\S]*?)\n\t\}/.exec(captcha);
+        assert.ok(finalizeBody, 'finalizeTrail must exist — overwriting the last point alone can leave a >60px hop the backend rejects');
+        assert.ok(/gap > MAX_TRAIL_STEP_PX/.test(finalizeBody[1]) && /splice\(i, 0, \.\.\.insT\)/.test(finalizeBody[1]),
+            'finalizeTrail must interpolate points between any pair whose hop exceeds MaxTrailStepPX');
+        assert.ok(/while \(trailT\.length > MIN_TRAIL_POINTS[\s\S]{0,220}MAX_TRAIL_STEP_PX/.test(finalizeBody[1]),
+            'when interpolation cannot fit strictly increasing timestamps, finalizeTrail must walk back deleting points until the hop is legal (never below the backend minimum point count)');
+        assert.ok(/sampleTrail\(true\)[\s\S]{0,200}finalizeTrail\(/.test(captcha),
+            'onTouchEnd must take the closing sample and then finalize the trail before submitting');
+        /* 【2026-12-31 codereview 回归锁·提交前本地预检】
+           服务端行为校验失败的每一次提交都计入惩罚窗口（8 次/20 分钟）与提交限流
+           （15 次/20 分钟）。「点数 < 5」「耗时 < 200ms」是客户端能自己判定的确定性失败，
+           照发只会烧掉用户额度并把用户锁 20 分钟。锁死：提交前必须本地拦下并只回弹
+           （不置 failed、不消耗挑战）。 */
+        assert.ok(/const MIN_TRAIL_POINTS: number = 5/.test(captcha) && /const MIN_TRAIL_DURATION_MS: number = 200/.test(captcha),
+            'the local pre-check thresholds must mirror the backend (MinTrailPoints=5 / MinTrailDurationMS=200)');
+        assert.ok(/function trailSubmittable\(\): boolean \{[\s\S]{0,400}MIN_TRAIL_POINTS[\s\S]{0,400}MIN_TRAIL_DURATION_MS/.test(captcha),
+            'a pure trailSubmittable() predicate must exist so the pre-check is unit-shaped');
+        assert.ok(/if \(!trailSubmittable\(\)\) \{\s+offsetX\.value = 0\s+return\s+\}/.test(captcha),
+            'a trail below the backend hard floor must snap back locally and never be submitted (it would burn the failure-penalty quota and lock the user out for 20 minutes)');
+        assert.ok(/sampleTrail\(true\)[\s\S]{0,400}if \(!trailSubmittable\(\)\)/.test(captcha),
+            'the pre-check must run after the closing sample (the closing sample can supply the missing end point)');
+        console.log('PASS  slider-captcha(mobile): login/register/send-code gated by runCaptcha → one-shot captcha_ticket (query); native-image slider with 4 touch phases, original-pixel coords, reload on failure; time-bucketed trail + closing sample always lands on the submitted coord + finalizeTrail keeps every hop <= 60px + local pre-check mirrors the backend hard floor; 6 keys × 12 langs');
     }
     /* ---- text_replace 收尾替换（2026-12-08 根治「总结输出两遍」）----
        模型常见形态：先把总结当正文逐 token 流式吐完、再调 complete_task 提交同一段话
@@ -5559,10 +5665,10 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         /* 【code review P0】首屏骨架必须真的出现：旧判据带 remoteHint.length === 0，而
            remoteHint 在列表为空时恒返回引导文案 —— 冷启动恰好「列表空 + loading」，条件永假，
            侧栏两处骨架在最主要的那一次加载里一次都不会出现。 */
-        assert.ok(/const tasksLoading: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*return listLoading\.value && !listSettled\.value && defaultConversations\.value\.length === 0/.test(drawer41),
-            'the conversation skeleton must be gated on listLoading + never-settled (NOT on remoteHint being empty — that made it never fire on cold start)');
-        assert.ok(/const spacesLoading: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*return listLoading\.value && !listSettled\.value && projectWorkspaces\.value\.length === 0/.test(drawer41),
-            'the workspace-list skeleton must be gated on listLoading + never-settled');
+        assert.ok(/const tasksLoading: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*(?:\/\/[^\n]*\n\s*)*return devices\.deviceOnline\.value && listLoading\.value && !listSettled\.value && defaultConversations\.value\.length === 0/.test(drawer41),
+            'the conversation skeleton must be gated on online + listLoading + never-settled (offline must show its hint, not spin forever)');
+        assert.ok(/const spacesLoading: ComputedRef<boolean> = computed<boolean>\(\(\): boolean => \{\s*return devices\.deviceOnline\.value && listLoading\.value && !listSettled\.value && projectWorkspaces\.value\.length === 0/.test(drawer41),
+            'the workspace-list skeleton must be gated on online + listLoading + never-settled');
         assert.ok(!/listLoading\.value && defaultConversations\.value\.length === 0 && remoteHint/.test(drawer41),
             'the remoteHint gate must be gone (it is always truthy on an empty list)');
         assert.ok(/v-if="remoteHint\.length > 0 && !firstLoading"/.test(drawer41),
@@ -5624,6 +5730,29 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
         assert.ok(/import \{[^}]*\bconnect\b[^}]*\} from '@\/utils\/gwork-link\.ts'/.test(dev42),
             'useDevices must import connect from gwork-link');
         console.log('PASS  device-switch-relink(mobile): selectDevice disconnects, syncs intent target and actively connects the new device so the relay link is ready right after the switch (not only on the next send)');
+    }
+    /* ── 43. 切设备列表/抽屉状态同步隔离，迟到响应不能复活上一台设备 ── */
+    {
+        const conv43 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useConversations.ts'), 'utf8');
+        const drawer43 = fs.readFileSync(path.join(__dirname, '..', 'components', 'app-conv-drawer', 'app-conv-drawer.uvue'), 'utf8');
+        const run43 = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'useRunEnv.ts'), 'utf8');
+        const refresh43 = conv43.slice(conv43.indexOf('export async function refreshConversations'), conv43.indexOf('/* ---------------- 工作区会话按页加载'));
+        assert.ok(/watch\(devices\.activeDeviceId,[\s\S]*?\}, \{ flush: 'sync' \}\)/.test(conv43),
+            'active device watch must synchronously reset the old list before the next render');
+        assert.ok(/const deviceKey: string = devices\.activeDeviceId\.value/.test(refresh43)
+            && /const isCurrent = \(\): boolean => gen === refreshGen && devices\.activeDeviceId\.value === deviceKey/.test(refresh43),
+            'list refresh must bind both the source device and generation');
+        assert.ok(refresh43.indexOf('if (!isCurrent()) return') < refresh43.indexOf('if (projectsOk) setProjectRoots'),
+            'stale projects must be discarded before setProjectRoots can revive an old workspace');
+        assert.ok(refresh43.lastIndexOf('if (!isCurrent()) return') > refresh43.lastIndexOf('const perRoot'),
+            'session conversion and running-state writes must also be behind the device guard');
+        const drawerWatch43 = drawer43.slice(drawer43.indexOf('watch(devices.activeDeviceId'), drawer43.indexOf('onUnmounted('));
+        assert.ok(/openWs\.value = ''/.test(drawerWatch43) && /clearTimeout\(subTimer\)/.test(drawerWatch43)
+            && /subReady\.value = true/.test(drawerWatch43) && /\{ flush: 'sync' \}/.test(drawerWatch43),
+            'device switch must reset workspace expansion and cancel stale entrance-animation timers');
+        assert.ok(/watch\(devices\.activeDeviceId,[\s\S]*?boundSession\.value = ''[\s\S]*?\}, \{ flush: 'sync' \}\)/.test(run43),
+            'the chat body must synchronously unbind the previous device session');
+        console.log('PASS  device-switch-list-isolation(mobile): sync clear + device/generation response guards + drawer expansion/animation reset + welcome-state binding reset');
     }
     /* ── 44. 后台/长跑运行中信息不再加载（2026-12-11 用户报障）三条链路活性防线 ──
      *  ① 链路层：看门狗判死 / 请求超时必须【拆链自愈】（只 close 半开连接不回调 onClose
@@ -6556,8 +6685,10 @@ console.log('PASS  tool-detail(mobile): expanded bodies render PC-parity views (
             'scheduled task sheet must drop its private model action-sheet (skills/connectors were unreachable)');
         assert.ok(/\(e: 'open-model'\): void/.test(loopSheet) && /\(e: 'open-plus'\): void/.test(loopSheet),
             'scheduled task sheet must ask the host to open the shared model / plus pickers');
-        assert.ok(/props\.selectedSkills\.forEach/.test(loopSheet) && /prefix \+= '\/' \+ id \+ ' '/.test(loopSheet),
-            'scheduled task sheet must fold selected skills into the same slash prefix the composer sends');
+        assert.ok(/composeScheduledSkillPrompt\(prompt\.value, props\.selectedSkills\)/.test(loopSheet)
+            && /import \{ composeScheduledSkillPrompt \} from '@\/utils\/scheduled-skills\.ts'/.test(loopSheet)
+            && /prompt: promptText/.test(loopSheet),
+            'scheduled task sheet must use the tested shared skill-prefix composer (no duplicate implementation)');
         assert.ok(/thinkingDepth: props\.think/.test(loopSheet) && /contextLength: isNaN\(ctx\) \? 0 : ctx/.test(loopSheet)
             && /mcpServers: names/.test(loopSheet),
             'scheduled task submit must carry thinkingDepth / contextLength / mcpServers');

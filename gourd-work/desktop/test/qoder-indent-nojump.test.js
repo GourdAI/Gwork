@@ -101,10 +101,11 @@ test('★ B1 引导线画在盖子 ::before，高度走 --batch-guide-h，缺省
     assert.match(cssClean, /\.turn-batch-header\.turn-batch-open\s*\{\s*position:\s*relative/,
         '展开态盖子必须常驻 position:relative（历史展开批次也要定位参照）');
     const m = cssClean.match(/\.turn-batch-header\.turn-batch-open::before\s*\{([^}]*)\}/);
-    assert.ok(m, '引导线 ::before 规则缺失');
-    assert.match(m[1], /height:\s*var\(--batch-guide-h,\s*0px\)/, '高度必须由 JS 下发，缺省 0');
-    assert.match(m[1], /pointer-events:\s*none/, '引导线不得挡点击');
-    assert.match(m[1], /width:\s*1px/, '引导线是 1px 细线（不是卡片竖条）');
+    assert.ok(m, '盖子 ::before 规则缺失（变量接线仍要留，但不得再画出竖杠）');
+    assert.match(m[1], /height:\s*var\(--batch-guide-h,\s*0px\)/, '高度变量仍由 JS 下发，缺省 0');
+    assert.match(m[1], /content:\s*none/, '用户拍板不要竖杠：不得再渲染引导线');
+    assert.match(m[1], /pointer-events:\s*none/, '伪元素不得挡点击');
+    assert.doesNotMatch(m[1], /width:\s*1px/, '不得再画 1px 竖杠');
 });
 
 test('★ B2 JS 接线：建窗态下发 WINDOW_MAX_PX；收起/一键回退清 --batch-guide-h', () => {

@@ -293,10 +293,7 @@ static INFLIGHT: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 pub fn track_inflight(root_pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = root_pid {
-        INFLIGHT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(pid);
+        INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
     }
     #[cfg(not(unix))]
     let _ = root_pid;
@@ -818,7 +815,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let (mut child, pid, job) = spawn_detached_daemon(&dir);
         // 根进程确实在作业里（不是「assign 返回 true 就算数」）。
-        let raw = child.raw_handle().map(|h| h as windows_sys::Win32::Foundation::HANDLE);
+        let raw = child
+            .raw_handle()
+            .map(|h| h as windows_sys::Win32::Foundation::HANDLE);
         assert!(
             raw.map(|h| super::imp::is_in_job(&job, h)).unwrap_or(false),
             "根进程没进作业：后续一切收口都是空话"
@@ -857,7 +856,11 @@ mod tests {
 
         // 按 owner 收口（Stop / 删除会话 / 断开连接器走这条）。
         assert_eq!(super::terminate_survivors("owner-kept"), 1);
-        assert_eq!(super::terminate_survivors("owner-kept"), 0, "重复收口必须幂等");
+        assert_eq!(
+            super::terminate_survivors("owner-kept"),
+            0,
+            "重复收口必须幂等"
+        );
         wait_until_dead(&grandchildren).await;
         for g in &grandchildren {
             assert!(!pid_alive(g), "按 owner 收口后守护进程 {} 仍然存活", g);
@@ -952,10 +955,18 @@ mod tests {
     }
 
     async fn run_owner_case(mode: &str, expect_marker: bool) {
-        let dir = std::env::temp_dir().join(format!("gwork-owner-{}-{}", mode, uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("gwork-owner-{}-{}", mode, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let mut helper = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", HELPER_TEST, "--ignored", "--nocapture", "--test-threads", "1"])
+            .args([
+                "--exact",
+                HELPER_TEST,
+                "--ignored",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
             .env(HELPER_DIR, &dir)
             .env(HELPER_MODE, mode)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW

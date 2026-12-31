@@ -358,7 +358,10 @@ impl ScheduledScheduler {
     }
 
     fn scheduled_dir(&self, task_id: &str) -> PathBuf {
-        self.workspace.join(".gwork").join("scheduled").join(task_id)
+        self.workspace
+            .join(".gwork")
+            .join("scheduled")
+            .join(task_id)
     }
 
     /// 任务自己的状态/附件目录（`.gwork/scheduled/<taskId>/`）。
@@ -675,9 +678,10 @@ impl ScheduledScheduler {
                     if incoming_paths.iter().any(|n| same_path(n, &p)) {
                         continue;
                     }
-                    if let Some(abs) =
-                        crate::attachments::resolve_attachment_path(&self.scheduled_dir(task_id), &p)
-                    {
+                    if let Some(abs) = crate::attachments::resolve_attachment_path(
+                        &self.scheduled_dir(task_id),
+                        &p,
+                    ) {
                         let _ = std::fs::remove_file(abs);
                     }
                 }
@@ -1364,7 +1368,8 @@ mod tests {
             "enabled": true,
             "currentIteration": 0
         });
-        let t: ScheduledTask = serde_json::from_value(legacy).expect("legacy task must deserialize");
+        let t: ScheduledTask =
+            serde_json::from_value(legacy).expect("legacy task must deserialize");
         assert_eq!(t.start_at, "");
         assert!(t.is_active());
     }
@@ -1442,8 +1447,11 @@ mod tests {
     /* ───────────── 运行记录（右侧栏）契约 ───────────── */
 
     fn tmp_scheduled_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("gwork-scheduled-runs-{}-{}", tag, std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "gwork-scheduled-runs-{}-{}",
+            tag,
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1478,15 +1486,24 @@ mod tests {
         let id = sched.add(task).await.unwrap();
 
         sched
-            .record_run(&id, outcome("scheduled-aaaa1111", "第一次答复", "completed"))
+            .record_run(
+                &id,
+                outcome("scheduled-aaaa1111", "第一次答复", "completed"),
+            )
             .await;
         sched
-            .record_run(&id, outcome("scheduled-bbbb2222", "第二次答复", "interrupted"))
+            .record_run(
+                &id,
+                outcome("scheduled-bbbb2222", "第二次答复", "interrupted"),
+            )
             .await;
 
         let runs = sched.history(&id).await;
         assert_eq!(runs.len(), 2, "两次执行 = 两条索引");
-        assert_eq!(runs[0]["runId"], "scheduled-bbbb2222", "最新一条必须在最前面");
+        assert_eq!(
+            runs[0]["runId"], "scheduled-bbbb2222",
+            "最新一条必须在最前面"
+        );
         assert_eq!(runs[1]["runId"], "scheduled-aaaa1111");
         // 索引只留摘要，不再搬答复全文（列表接口不能被长答复撑爆）
         assert_eq!(runs[0]["result"], "", "索引不带答复全文");
@@ -1567,7 +1584,10 @@ mod tests {
         let id = sched.add(ScheduledTask::default()).await.unwrap();
 
         sched
-            .record_run(&id, outcome("scheduled-11111111", "上一轮的结论", "completed"))
+            .record_run(
+                &id,
+                outcome("scheduled-11111111", "上一轮的结论", "completed"),
+            )
             .await;
         // 这一轮中断（没有答复正文）
         sched
@@ -2194,11 +2214,16 @@ mod tests {
             "0 0 9 ? * 8",
             "99 0 9 ? * *",
         ] {
-            assert!(!ScheduledScheduler::cron_is_valid(bad), "必须判非法: {:?}", bad);
+            assert!(
+                !ScheduledScheduler::cron_is_valid(bad),
+                "必须判非法: {:?}",
+                bad
+            );
             let (due, baseline) = ScheduledScheduler::cron_tick_decision(bad, None, now, true);
             assert!(!due, "非法表达式不得调度: {:?}", bad);
             assert_eq!(baseline, now);
-            let (due, _) = ScheduledScheduler::cron_tick_decision(bad, Some(now - secs(30)), now, false);
+            let (due, _) =
+                ScheduledScheduler::cron_tick_decision(bad, Some(now - secs(30)), now, false);
             assert!(!due, "非法表达式不得调度: {:?}", bad);
         }
         // 合法表达式必须仍然可用（别把 fail-closed 写成 fail-everything）

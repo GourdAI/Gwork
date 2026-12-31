@@ -126,7 +126,24 @@ function loadHook(env) {
             m = {
                 ref: (v) => ({ value: v }),
                 computed: (fn) => ({ get value() { return fn(); } }),
-                watch: () => {},
+                // 最小 ref watch 驱动：pre 排到微任务，sync 在赋值拍触发。
+                // 关键是 getter 必须读最新 current，不能把注册时的旧字符串冻结在闭包里。
+                watch: (source, cb, opts) => {
+                    if (source == null || typeof source !== 'object' || !('value' in source)) return;
+                    let current = source.value;
+                    Object.defineProperty(source, 'value', {
+                        configurable: true,
+                        get: () => current,
+                        set: (next) => {
+                            const previous = current;
+                            current = next;
+                            if (previous === next) return;
+                            const fire = () => cb(current, previous);
+                            if (opts && opts.flush === 'sync') fire();
+                            else queueMicrotask(fire);
+                        },
+                    });
+                },
             };
         } else if (spec.includes('locale/i18n')) {
             m = { i18n: { global: { t: (k, vals) => vals ? k + '|' + JSON.stringify(vals) : k } } };
@@ -192,10 +209,22 @@ function loadHook(env) {
                 modelValueForSession: () => '',
             };
         } else if (spec.includes('useWorkspaces')) {
+            if (env.workspaces == null) {
+                const { ref } = require('vue');
+                env.workspaces = { projects: ref([]) };
+                env.workspaceWrites = [];
+                env.setProjectRoots = (_roots, named, presetOnly) => {
+                    env.workspaceWrites.push({ named: named.map((w) => ({ ...w })), presetOnly: presetOnly === true });
+                    // presetOnly 只是刷新展示名：清空场景不能把本地兜底 root 一并抹掉。
+                    const merged = named.slice();
+                    env.workspaces.projects.value = merged;
+                };
+                env.clearWorkspaces = () => { env.workspaces.projects.value = []; };
+            }
             m = {
-                useWorkspaces: () => ({ projects: { value: [] } }),
-                setProjectRoots: () => {},
-                clearWorkspaces: () => {},
+                useWorkspaces: () => env.workspaces,
+                setProjectRoots: env.setProjectRoots,
+                clearWorkspaces: env.clearWorkspaces,
             };
         } else if (spec.includes('app-data')) {
             m = { DEFAULT_WORKSPACE: '__chat__' };
@@ -929,14 +958,16 @@ await scenario('S6b 设备切换：迟到翻页页/看门狗/补帧全部作废�
     rt.api.setActive(sid);
     await rt.clock.tick(1600); // 首屏完成、running 接流、看门狗已武装
     assert.ok(rt.frameHandlers.has(sid), '切换前应有帧订阅');
-    // 3s 翻页定时器尚未触发时切设备
+    // 3s 翻页定时器尚未触发时切设备；B 有自己的空列表，链路也必须真正换目标，
+    // 否则 mock 会让 B 的首拉再次返回 A 的会话，失去设备隔离前提。
+    const newDevice = makeDevice(rt.clock, { sessionId: 'work-s6b-new' });
+    newDevice.sessionRows = [];
+    rt.env.link.request = (method, apiPath, query, body, root) => newDevice.request(method, apiPath, query, body, root);
     rt.env.devices.activeDeviceId.value = 'dev-2';
-    rt.mod.useConversations(); // 触发点无关；直接调内部 reset 不可达——用 removeConversation 等价清理路径 + watch 由真机驱动。
-    // hook 的 watch 在 mock 中不触发（vue.watch 为 no-op），这里改走公开删除路径验证同类清理：
-    rt.api.removeConversation(sid);
+    assert.equal(rt.api.conversations.value.length, 0, '同步 watch 必须立即清空旧设备列表');
     await rt.clock.tick(30_000); // 迟到的翻页定时器/看门狗/重试全部到期
-    assert.equal(rt.api.conversations.value.length, 0, '删除后列表为空');
-    assert.equal(rt.frameHandlers.has(sid), false, '删除必须撤帧订阅');
+    assert.equal(rt.api.conversations.value.length, 0, '旧设备请求返回后列表仍为空');
+    assert.equal(rt.frameHandlers.has(sid), false, '切换必须撤帧订阅');
     const before = rt.dev.requests.length;
     await rt.clock.tick(60_000);
     assert.equal(rt.dev.requests.length, before, '删除/切换后不得再有看门狗探针或翻页请求');
@@ -1117,8 +1148,7 @@ await scenario('S37 状态探针延迟/失败不阻塞首屏，catch-up 与挂�
     assert.ok(oldConv != null, '设备切换前保留旧对象供迟到响应断言');
     const oldPendingProbe = rt.dev.requests.find((r) => r.path === '/web/chat/pendingQuestion' && r.query.includes('sessionId=' + encodeURIComponent(sidSwitch)));
     assert.ok(oldPendingProbe != null, '切设备竞态必须先发出旧设备挂起探针');
-    rt.env.devices.activeDeviceId.value = 'dev-2'; // mock 的 vue.watch 是 no-op：守卫按 deviceId 判定
-    rt.api.removeConversation(sidSwitch);
+    rt.env.devices.activeDeviceId.value = 'dev-2'; // 同步 watch 已执行：清列表并作废旧设备请求
     rt.dev.pendingQuestions.delete(sidSwitch); // 新设备侧不再有挂起题，迟到探针必须被守卫拦掉
     rt.api.conversations.value.push({ id: sidSwitch, title: 'switch-new', workspace: '__chat__', pinned: false, updatedAt: 0, messages: [] });
     rt.api.setActive(sidSwitch);
@@ -3290,6 +3320,58 @@ await scenario('S36 在途发送期间文本不匹配的无 id user 帧：不得
     rt2.dev.emit(g('done', {}), rt2.hooks);
     await drainMicrotasks();
     await p2;
+});
+
+/* S38 切设备列表隔离：旧设备慢响应不得回写新设备；切过去的同一拍就清空旧会话/工作区。
+   这条必须走真实 activeDeviceId watch，不能只改一个普通对象后手动删行。 */
+await scenario('S38 切设备同步清旧列表，旧设备慢请求不得复活工作区或会话', async () => {
+    const rt = await makeRuntime({ sessionId: 'work-s38-old' });
+    rt.env.setProjectRoots([], [{ name: '旧终端工作区', root: '/old/project' }]);
+    rt.env.workspaceWrites.length = 0;
+    const oldProject = rt.dev.request.bind(rt.dev);
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    let holdOld = true;
+    rt.dev.request = async (method, apiPath, query, body, root) => {
+        if (holdOld && (apiPath === '/web/chat/projects' || apiPath === '/web/chat/sessions')) await gate.promise;
+        return oldProject(method, apiPath, query, body, root);
+    };
+    const oldRefresh = rt.mod.refreshConversations();
+    await drainMicrotasks();
+    assert.equal(rt.api.listLoading.value, true, '前提：旧设备列表请求仍在途');
+
+    const newDevice = makeDevice(rt.clock, { sessionId: 'work-s38-new' });
+    newDevice.sessionRows = [{ sessionId: 'work-s38-new', label: '新终端任务', time: rt.clock.now() }];
+    rt.env.link.request = (method, apiPath, query, body, root) => newDevice.request(method, apiPath, query, body, root);
+    rt.env.devices.activeDeviceId.value = 'dev-2';
+    assert.equal(rt.api.conversations.value.length, 0, '同一拍必须清掉旧终端任务，不得等新 watch 或新响应');
+    assert.equal(rt.api.activeConvId.value, '', '同一拍解除旧会话绑定');
+    assert.deepEqual(rt.env.workspaces.projects.value, [], '同一拍清掉旧终端工作区');
+    assert.equal(rt.api.listSettled.value, false, '新设备首屏重新进入加载态');
+
+    // ensureConnected 的 mock 会排空 60 轮微任务，调用方还需下一轮才续跑；
+    // 等到真实 sessions 请求出现，而不是把「连接尚未返回」误判成刷新被吞。
+    for (let i = 0; i < 8 && !newDevice.requests.some((r) => r.path === '/web/chat/sessions'); i++) await drainMicrotasks();
+    assert.ok(newDevice.requests.some((r) => r.path === '/web/chat/sessions'), '旧 loading 锁不得吞掉新设备首拉');
+    holdOld = false;
+    gate.resolve();
+    await oldRefresh;
+    for (let i = 0; i < 8 && rt.api.listLoading.value; i++) await drainMicrotasks();
+    assert.deepEqual(rt.api.conversations.value.map((c) => c.id), ['work-s38-new'], '最终只能展示新终端任务');
+    assert.equal(rt.api.listLoading.value, false, '新请求完成后必须解除骨架');
+    assert.equal(rt.api.listSettled.value, true, '新设备首屏已 settle');
+    assert.ok(rt.env.workspaceWrites.every((w) => w.named.every((p) => !String(p.root).includes('/old/'))),
+        '旧设备项目响应不得在新设备上写回');
+
+    // 展开/翻页是另一条列表写入路径，同样按 deviceId+generation 隔离。
+    rt.env.devices.activeDeviceId.value = 'dev-3';
+    rt.api.conversations.value.push({ id: 'new-only', title: '新设备', workspace: '__chat__', pinned: false, updatedAt: 0, messages: [] });
+    rt.api.loadWorkspaceSessions('');
+    await drainMicrotasks();
+    rt.env.devices.activeDeviceId.value = 'dev-4';
+    await rt.clock.tick(500);
+    await drainMicrotasks();
+    assert.ok(!rt.api.conversations.value.some((c) => c.id === 'new-only'), '旧设备分页响应不得污染下一次切换');
 });
 
 const failed = results.filter(([, ok]) => !ok);

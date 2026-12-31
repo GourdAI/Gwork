@@ -59,3 +59,56 @@ export function isHtmlFileExt(ext: string): boolean {
 	const e = ext.toLowerCase()
 	return e === 'html' || e === 'htm' || e === 'xhtml'
 }
+
+export type MessageLinkPreview = {
+	action: string
+	url: string
+	kind: string
+}
+
+function linkExt(value: string): string {
+	const q = value.indexOf('?')
+	const h = value.indexOf('#')
+	let end = value.length
+	if (q >= 0 && q < end) end = q
+	if (h >= 0 && h < end) end = h
+	const slash = Math.max(value.lastIndexOf('/', end), value.lastIndexOf('\\', end))
+	const dot = value.lastIndexOf('.', end)
+	if (dot < 0 || dot < slash) return ''
+	return value.substring(dot + 1, end).toLowerCase()
+}
+
+/** 协议判定前先去掉全部空白（含换行、制表）。`java\\nscript:` / ` javascript:`
+ *  用 startsWith 会漏过，随后被当成网页交给 web-view。 */
+function schemeOf(value: string): string {
+	let out = ''
+	const lower = value.toLowerCase()
+	for (let i = 0; i < lower.length; i++) {
+		const ch = lower.charAt(i)
+		if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') continue
+		const code = lower.charCodeAt(i)
+		if (code >= 0 && code <= 31) continue
+		out += ch
+	}
+	return out
+}
+
+/** 消息链接分类：网页/视频进预览页，图片继续系统放大，其余复制。纯函数，桌面端同口径。 */
+export function classifyMessageHref(href: string): MessageLinkPreview {
+	const raw = href.trim()
+	const none: MessageLinkPreview = { action: 'ignore', url: '', kind: '' }
+	if (raw.length === 0) return none
+	const scheme = schemeOf(raw)
+	if (scheme.indexOf('javascript:') === 0 || scheme.indexOf('data:') === 0 || scheme.indexOf('vbscript:') === 0) return none
+	if (scheme.indexOf('http://') !== 0 && scheme.indexOf('https://') !== 0) {
+		return { action: 'copy', url: raw, kind: '' }
+	}
+	const ext = linkExt(raw)
+	if (ext === 'mp4' || ext === 'webm') return { action: 'preview', url: raw, kind: 'video' }
+	if (ext === 'mp3' || ext === 'wav') return { action: 'preview', url: raw, kind: 'audio' }
+	if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'gif' || ext === 'webp' || ext === 'svg' || ext === 'bmp') {
+		return { action: 'image', url: raw, kind: 'image' }
+	}
+	if (ext === 'pdf') return { action: 'preview', url: raw, kind: 'pdf' }
+	return { action: 'preview', url: raw, kind: 'web' }
+}

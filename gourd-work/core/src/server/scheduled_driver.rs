@@ -136,8 +136,13 @@ pub fn start(state: Arc<AppState>) {
                 let task_clone = task.clone();
                 tokio::spawn(async move {
                     // claimed=false：占位由执行体自己做（调度器不看 running，只看间隔）
-                    super::scheduled_runner::execute_scheduled_task(state_clone, task_id, task_clone, false)
-                        .await;
+                    super::scheduled_runner::execute_scheduled_task(
+                        state_clone,
+                        task_id,
+                        task_clone,
+                        false,
+                    )
+                    .await;
                 });
             }
         }

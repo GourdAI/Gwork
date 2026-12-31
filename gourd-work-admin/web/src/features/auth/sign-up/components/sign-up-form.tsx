@@ -31,6 +31,7 @@ import {
   PasswordStrength,
 } from '@/components/password-strength'
 import { Turnstile } from '@/components/turnstile'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -71,7 +72,6 @@ export function SignUpForm({
   const [wechatCode, setWeChatCode] = useState('')
   const [isWeChatDialogOpen, setIsWeChatDialogOpen] = useState(false)
   const [isWeChatSubmitting, setIsWeChatSubmitting] = useState(false)
-  const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
 
   const { status } = useStatus()
@@ -84,26 +84,24 @@ export function SignUpForm({
       false) === true
   const {
     isTurnstileEnabled,
-    turnstileSiteKey,
-    turnstileToken,
-    setTurnstileToken,
-    validateTurnstile,
+    turnstileReady: turnstileTokenReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
   const { isSliderCaptcha, runWithCaptcha, captchaDialog } = useSliderCaptcha()
+  // 滑块模式下人机校验由 runWithCaptcha 弹窗完成，不依赖 Turnstile token
+  const turnstileReady = isSliderCaptcha || turnstileTokenReady
   const { redirectToLogin, handleLoginResult } = useAuthRedirect()
   const {
     isSending: isSendingCode,
     secondsLeft,
     isActive,
     sendCode,
-  } = useEmailVerification({
-    turnstileToken,
     // 【修复】滑块模式下人机校验已由 runWithCaptcha 完成，此时 turnstile 必然
-    // 没有 token。原写法 `!isSliderCaptcha && validateTurnstile()` 在滑块模式下
-    // 恒为 false，useEmailVerification 的 sendCode 会因此短路 return false ——
-    // 用户拖完滑块、票据也拿到了，验证码却永远发不出去。必须放行。
-    validateTurnstile: () => isSliderCaptcha || validateTurnstile(),
-  })
+    // 没有 token，consumeTurnstileToken 会短路返回 null —— 用户拖完滑块、票据
+    // 也拿到了，验证码却永远发不出去。滑块模式必须放行（返回空 token）。
+  } = useEmailVerification(isSliderCaptcha ? () => '' : consumeTurnstileToken)
 
   const form = useForm<z.infer<typeof registerFormSchema>>({
     resolver: zodResolver(registerFormSchema),
@@ -121,7 +119,14 @@ export function SignUpForm({
   })
 
   const emailValue = form.watch('email')
-  const emailVerificationRequired = !!status?.email_verification
+  const registrationEnabled =
+    status?.register_enabled ?? status?.data?.register_enabled ?? true
+  const passwordRegisterEnabled =
+    status?.password_register_enabled ??
+    status?.data?.password_register_enabled ??
+    true
+  const emailVerificationRequired =
+    status?.email_verification ?? status?.data?.email_verification ?? false
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
   const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
@@ -130,7 +135,6 @@ export function SignUpForm({
     status?.data?.oauth_register_enabled ??
     true
   const hasWeChatLogin = Boolean(status?.wechat_login)
-  const turnstileReady = !isTurnstileEnabled || Boolean(turnstileToken)
 
   const wechatQrCodeUrl = useMemo(() => {
     return (
@@ -162,6 +166,14 @@ export function SignUpForm({
   }, [])
 
   async function onSubmit(data: z.infer<typeof registerFormSchema>) {
+    if (
+      !registrationEnabled ||
+      !passwordRegisterEnabled ||
+      isSendingCode ||
+      isLoading
+    ) {
+      return
+    }
     if (requiresLegalConsent && !agreedToLegal) {
       toast.error(legalConsentErrorMessage)
       return
@@ -179,7 +191,8 @@ export function SignUpForm({
       }
     }
 
-    if (!isSliderCaptcha && !validateTurnstile()) return
+    const turnstileToken = isSliderCaptcha ? '' : consumeTurnstileToken()
+    if (turnstileToken === null) return
 
     setIsLoading(true)
     try {
@@ -213,14 +226,11 @@ export function SignUpForm({
   }
 
   async function handleSendVerificationCode() {
-    // 滑块模式：先弹出人机校验，拿到一次性 ticket 再发码
-    const sent = await runWithCaptcha('email', (captchaTicket) =>
+    // 滑块模式：先弹出人机校验，拿到一次性 ticket 再发码。
+    // Turnstile token 的消费与重置由 useEmailVerification 内的 consumeTurnstileToken 完成。
+    await runWithCaptcha('email', (captchaTicket) =>
       sendCode(emailValue || '', captchaTicket || undefined)
     )
-    if (sent) {
-      setTurnstileToken('')
-      setTurnstileWidgetKey((current) => current + 1)
-    }
   }
 
   const handleOpenWeChatDialog = () => {
@@ -266,6 +276,16 @@ export function SignUpForm({
     }
   }
 
+  if (!registrationEnabled) {
+    return (
+      <Alert>
+        <AlertDescription>
+          {t('New user registration has been disabled by administrator')}
+        </AlertDescription>
+      </Alert>
+    )
+  }
+
   let verificationCodeAction: ReactNode = t('Send code')
   if (isActive) {
     verificationCodeAction = t('Resend ({{seconds}}s)', {
@@ -275,13 +295,10 @@ export function SignUpForm({
     verificationCodeAction = <Loader2 className='h-4 w-4 animate-spin' />
   }
 
-  return (
-    <Form {...form}>
-      <form
-        onSubmit={form.handleSubmit(onSubmit)}
-        className={cn('grid gap-4', className)}
-        {...props}
-      >
+  let passwordFields: ReactNode
+  if (passwordRegisterEnabled) {
+    passwordFields = (
+      <>
         {/* Username Field */}
         <FormField
           control={form.control}
@@ -388,7 +405,7 @@ export function SignUpForm({
                   !emailValue ||
                   !turnstileReady
                 }
-                onClick={handleSendVerificationCode}
+                onClick={() => void handleSendVerificationCode()}
               >
                 {verificationCodeAction}
               </Button>
@@ -399,14 +416,31 @@ export function SignUpForm({
         {/* Turnstile */}
         {isTurnstileEnabled && (
           <div className='mt-2'>
-            <Turnstile
-              key={turnstileWidgetKey}
-              siteKey={turnstileSiteKey}
-              onVerify={setTurnstileToken}
-            />
+            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
           </div>
         )}
+      </>
+    )
+  } else {
+    passwordFields = (
+      <Alert>
+        <AlertDescription>
+          {t(
+            'Password registration has been disabled by administrator, please use third-party account verification'
+          )}
+        </AlertDescription>
+      </Alert>
+    )
+  }
 
+  return (
+    <Form {...form}>
+      <form
+        onSubmit={form.handleSubmit(onSubmit)}
+        className={cn('grid gap-4', className)}
+        {...props}
+      >
+        {passwordFields}
         <LegalConsent
           status={status}
           checked={agreedToLegal}
@@ -415,18 +449,21 @@ export function SignUpForm({
         />
 
         {/* Submit Button */}
-        <Button
-          type='submit'
-          className='mt-2 w-full justify-center gap-2'
-          disabled={
-            isLoading ||
-            (requiresLegalConsent && !agreedToLegal) ||
-            !turnstileReady
-          }
-        >
-          {isLoading ? <Loader2 className='h-4 w-4 animate-spin' /> : null}
-          {t('Create account')}
-        </Button>
+        {passwordRegisterEnabled && (
+          <Button
+            type='submit'
+            className='mt-2 w-full justify-center gap-2'
+            disabled={
+              isLoading ||
+              isSendingCode ||
+              (requiresLegalConsent && !agreedToLegal) ||
+              !turnstileReady
+            }
+          >
+            {isLoading ? <Loader2 className='h-4 w-4 animate-spin' /> : null}
+            {t('Create account')}
+          </Button>
+        )}
 
         {oauthRegisterEnabled && (
           <OAuthProviders

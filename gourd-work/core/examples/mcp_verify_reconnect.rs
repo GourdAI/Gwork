@@ -36,6 +36,7 @@ fn ctx() -> gourd_work_core::tools::registry::ToolContext {
         subagent_depth: 0,
         root_session_id: "p".into(),
         thinking: None,
+        context_length: 0,
         model: Arc::new(ModelConfig::default()),
         settings: Arc::new(Settings::default()),
         bash_exempt_dirs: Vec::new(),

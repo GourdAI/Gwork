@@ -10,7 +10,7 @@
  *        · 批次收口（正文到达 / 错误到达 / 轮结束）：盖子变「已处理」，成员自动折叠；
  *        · 点击盖子：展开 / 收起该批成员（aria-expanded 同步）。
  *      收口后再出现的过程行开启【新】批次（旧批次保持折叠）——与 Qoder 多批次并列形态一致。
- *      正文（.md-content 非空）/ 智能体卡（.agent-card）是批次【边界】。
+ *      批次【边界】只有非空正文（.md-content）；智能体卡与思考/工具同为过程行（2026-12 用户拍板）。
  *   2) 【整轮 Compact 折叠】（原 app-turn-compact.js，P2-6，对标 dsh Compact）：
  *      轮彻底结束后把整轮（含批次盖子）收成一行统计摘要，只留最终正文。
  *
@@ -50,14 +50,13 @@
      * ==================================================================== */
 
     /* 过程行类名：与整轮 Compact 的 PROCESS_SELECTOR 同口径（不含盖子自身）。
-       [Qoder 多折叠组] .agent-card 是【与正文平级的一级常驻行】：不进批次（它自带
-       状态点/耗时/可展开卡体，内部工具是第二层级），同时它还是批次的天然边界
-       （邻接判定遇到非成员兄弟即切组）。
+       [2026-12 用户拍板] .agent-card 与思考/工具同一套展示：进批次成员，
+       不再单独成一级卡片、也不再把前后工具切成两组。内部工具仍是卡体第二层级。
        【压缩分隔线入批 · 2026-11-28 用户报障「已压缩上下文孤行浮在盖子与正文之间」】
        .context-compacted-divider 是过程证据（内核干了一次压缩），随所在批次折叠、
        随整轮 Compact 收起；展开批次/整轮时按原时序位置露出（压缩前/后分界）。
        countBatchWork / buildSummary 不对其计数（它不是工具/思考）。 */
-    var PROCESS_CLASSES = ['thinking-block', 'tool-card', 'tool-batch-group', 'context-compacted-divider'];
+    var PROCESS_CLASSES = ['thinking-block', 'tool-card', 'tool-batch-group', 'agent-card', 'context-compacted-divider'];
 
     /* 向下 chevron（展开态）；收起态由 CSS 旋转 -90deg 表达，不换图形 */
     var CHEVRON_SVG = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" '
@@ -78,7 +77,7 @@
          问答记录整块消失（HITL 卡还带 .tool-card 类，isProcessRow 恒真，旧实现必吞）；
        · 进整轮 process = 被 data-turn-process 隐藏，且 compactBubble 重排把它搬离原位。
        二者都必须：切断当前运行批次（收口旧组）、自身永不进成员 / 永不进 process、
-       其后的过程行开新盖子。与 .agent-card / 非空正文同级的第三类批次边界。
+       其后的过程行开新盖子。与非空正文同级的批次边界。智能体卡已改过程行，不再当边界。
        注意只认【待审批】的 HITL 卡：批准 / 拒绝 / 放行后 .hitl-pending 被摘除，
        该卡回归普通工具结果卡语义（过程证据，可折叠）。 */
     function isInteractiveCard(el) {
@@ -105,6 +104,78 @@
             if (isInteractiveCard(nodes[i])) return true;
         }
         return false;
+    }
+
+    /* 【批次成员的「必须常驻可见」判定 · 2026-12-30 codereview 修复】
+       applyMembers 原本只豁免【成员自身】是交互卡的情形（isInteractiveCard）。
+       智能体卡改入批次（2026-12 用户拍板）后出现两个新缺口，实测探针复现：
+         ① 卡内穿透：子代理派发需授权工具 → 卡体内挂着待审批 HITL 卡，
+            批次收口给【智能体卡整行】加 .turn-batch-collapsed ⇒ CSS
+            `.msg-bubble > .turn-batch-collapsed { display:none !important }`
+            把子树一并藏掉 ⇒ 批准/拒绝按钮消失、任务永久卡死
+            （与 classifyChildren 已修的 hasInteractiveCardInside 同一根因，
+            只是折叠层这一路此前没有豁免）。
+         ② 运行中锚点：.agent-card-streaming 的子代理还在跑，用户手点盖子
+            就把正在跑的整行藏掉（状态点在闪却看不到内容）。
+       二者都必须「永不折叠」。放行 / agent_end 之后条件自动失效，
+       由 refreshInteractiveBoundary / refreshBatchMembers 重算回归正常折叠，
+       不留常驻残影（与 isInteractiveCard 只认待审批态同口径）。 */
+    function memberKeepsVisible(el) {
+        if (!el || !el.classList) return false;
+        if (isInteractiveCard(el)) return true;
+        if (el.classList.contains('agent-card-streaming')) return true;
+        return hasInteractiveCardInside(el);
+    }
+
+    /* 本轮任务订阅时刻在【客户端时钟】下的等价起点，按会话隔离。
+       由 noteTurnAnchor 写入：reason_start / context_size 帧的 turnStartMs 是服务器墙钟，
+       与帧 createdAt 同钟，差值与两端时钟偏移无关；用客户端到达时刻减掉这个差值，
+       得到与底部「任务耗时」同一条时间轴的本地起点（app-context.js ctxLocalTurnAnchor 同口径）。
+       无帧可校准时为 0，盖子退回「过程行入 DOM 的 Date.now()」。
+       【不得做成模块级单例】：后台会话的帧同样进 onWebChunk（用户正在看别的会话时
+       后台任务照样推 reason_start），单例会被后到的会话盖掉，前台盖子少走或虚增耗时。 */
+    function turnAnchorOf(sess) {
+        if (!sess) return null;
+        var a = sess._turnAnchor;
+        if (!a || typeof a !== 'object') {
+            a = { server: 0, local: 0 };
+            sess._turnAnchor = a;
+        }
+        return a;
+    }
+
+    /* 记一轮任务的订阅起点（幂等：同一 turnStartMs 不重复校准，避免后续帧把表拉回去）。
+       @param {Object} sess        帧所属会话；锚点只写在这个会话上
+       @param {number} turnStartMs 服务器墙钟下的本轮订阅时刻
+       @param {number} createdAt   同一帧的服务器 createdAt；缺省/不晚于起点时无法校准
+       @param {number} arrivedAt   该帧到达客户端的时刻（缺省 Date.now()）
+       @returns {number} 客户端时钟下的起点；无法记时返回该会话已有起点或 0 */
+    function noteTurnAnchor(sess, turnStartMs, createdAt, arrivedAt) {
+        var anchor = turnAnchorOf(sess);
+        if (!anchor) return 0;
+        var start = Number(turnStartMs);
+        if (!isFinite(start) || start <= 0) return anchor.local || 0;
+        if (start === anchor.server && anchor.local > 0) return anchor.local;
+        var created = Number(createdAt);
+        var arrived = (typeof arrivedAt === 'number' && isFinite(arrivedAt)) ? arrivedAt : Date.now();
+        // 两端同属服务器时钟的已走时长；createdAt 缺失或倒退时无法消掉时钟偏移，不臆造起点。
+        // 也不覆盖已校准的好锚点：一帧坏 createdAt 不得把本轮已经对齐的表清零。
+        if (!isFinite(created) || created < start) return anchor.local || 0;
+        var local = arrived - (created - start);
+        if (!isFinite(local) || local <= 0) return anchor.local || 0;
+        anchor.server = start;
+        anchor.local = local;
+        return local;
+    }
+
+    /* 新建运行盖子的计时起点：有【本会话】本轮锚点就用它（与「任务耗时」同源），
+       否则退回调用方传入的此刻（过程行入 DOM 的时刻）。锚点晚于此刻说明时钟
+       校准出了未来起点，按此刻钳制，避免盖子出现负耗时。 */
+    function batchStartMs(sess, nowMs) {
+        var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : Date.now();
+        var anchor = turnAnchorOf(sess);
+        if (!anchor || !(anchor.local > 0)) return now;
+        return anchor.local < now ? anchor.local : now;
     }
 
     /* 耗时文本：与 trace 徽标 / turn-compact 摘要同口径（亚秒不写 0s）。 */
@@ -144,11 +215,13 @@
        与 turn-compact.buildSummary 的 tools 口径一致（那里同样是展开内部成员数）。 */
     function countBatchWork(header) {
         var out = { tools: 0, thinking: 0 };
+        var agents = 0;
         var ms = membersOf(header);
         for (var i = 0; i < ms.length; i++) {
             var el = ms[i];
             var cl = el.classList;
             if (!cl) continue;
+            if (cl.contains('agent-card')) { agents++; continue; }
             if (cl.contains('tool-batch-group')) {
                 /* 并行组：按 .batch-tool-items 的直接子级工具卡计数。组内为空时按 1 计，
                    与 buildSummary 的 `n || 1` 一致：组节点本身就是一次调用证据。 */
@@ -165,6 +238,7 @@
             } else if (cl.contains('tool-card')) out.tools += 1;
             else if (cl.contains('thinking-block')) out.thinking += 1;
         }
+        if (agents) out.agents = agents;
         return out;
     }
 
@@ -177,7 +251,7 @@
         var tr = makeTr(translate);
         if (header.getAttribute('data-batch-state') === 'closed') {
             var work = countBatchWork(header);
-            if (!work.tools && !work.thinking) return tr('chat.batch_done', '已处理');
+            if (!work.tools && !work.thinking && !work.agents) return tr('chat.batch_done', '已处理');
             var parts = [];
             if (work.tools > 0) {
                 var t = tr('chat.batch_done_count', '执行工具 {count} 次', { count: work.tools });
@@ -186,6 +260,10 @@
             if (work.thinking > 0) {
                 var s = tr('chat.batch_thinking_count', '思考 {count} 次', { count: work.thinking });
                 parts.push(s.replace(/\{count\}/g, String(work.thinking)));
+            }
+            if (work.agents > 0) {
+                var a = tr('chat.batch_agent_count', '智能体 {count} 次', { count: work.agents });
+                parts.push(a.replace(/\{count\}/g, String(work.agents)));
             }
             return parts.join(' · ');
         }
@@ -499,7 +577,9 @@
         var ms = [];
         var all = membersOf(header);
         for (var i = 0; i < all.length; i++) {
-            if (isInteractiveCard(all[i])) continue;
+            /* 必须常驻可见的成员（待审批卡 / 卡内挂待审批卡 / 运行中子代理）不进窗：
+               它们一旦被 clip+translate 裁出视窗就等于「看不到也点不到」。 */
+            if (memberKeepsVisible(all[i])) continue;
             if (!(all[i].classList && all[i].classList.contains('turn-batch-collapsed'))) ms.push(all[i]);
         }
         if (!ms.length) return true;
@@ -641,9 +721,10 @@
         var ms = membersOf(header);
         var visible = [];
         for (var i = 0; i < ms.length; i++) {
-            /* 交互卡（HITL 接管后仍带标记的残留/恢复路径）不进窗：常驻可见，
-               与 applyMembers 的豁免同口径。 */
-            if (isInteractiveCard(ms[i])) continue;
+            /* 必须常驻可见的成员（交互卡 HITL 接管后仍带标记的残留/恢复路径、卡内挂
+               待审批卡的智能体卡、运行中子代理卡）不进窗：常驻可见，与 applyMembers
+               的豁免同口径。 */
+            if (memberKeepsVisible(ms[i])) continue;
             if (!(ms[i].classList && ms[i].classList.contains('turn-batch-collapsed'))) visible.push(ms[i]);
         }
         if (!open || visible.length === 0) {
@@ -728,8 +809,9 @@
         for (var v = 0; v < visible.length; v++) metrics.push(memberMetrics(visible[v]));
         var geom = windowGeometry(visible, metrics);
         var overflow = Math.max(0, geom.total - WINDOW_MAX_PX);
-        /* 层级引导线：平铺态（未建窗）也要画。此刻补偿已清、布局已 flush，
-           metrics 是纯布局位 —— 用几何差分（末行底 - 首行顶），与窗几何同源。 */
+        /* 层级引导线高度（CSS 已 content:none，变量只留接线，见 paintBatchGuide 注释）：
+           平铺态（未建窗）也要下发。此刻补偿已清、布局已 flush，metrics 是纯布局位
+           —— 用几何差分（末行底 - 首行顶），与窗几何同源。 */
         if (overflow <= 0.5) {
             teardownWindow(header, 'fits', geom.total);
             var lastM = metrics[metrics.length - 1];
@@ -1007,8 +1089,11 @@ function scrollbarTargetFor(bubble, ev) {
     }
 
     /* ===== 层级引导线（⑳ Qoder 缩进对齐，2026-11 用户「每个层级缩进一目了然」）=====
-       盖子 ::before 画一条 1px 竖线贯穿成员区左列（CSS 见 app.css ⑳ 块），
-       高度经 --batch-guide-h 下发。量测口径与滚动条同源：
+       【2026-12 用户拍板：卡片不要竖杠】CSS 侧 `.turn-batch-header.turn-batch-open::before`
+       已改 content:none —— 本函数下发的高度变量**不再画出任何线**。保留它只为契约测试
+       钉住的接线（qoder-indent-nojump B2 / context-compacted-indent / turn-batch-window
+       都断言这条变量链路存在，且收口时会被清干净），别再按旧描述以为它在画线。
+       量测口径与滚动条同源：
          · 建窗态：恒 = WINDOW_MAX_PX（窗占位恒定，与 pos 无关）；
          · 平铺态：末成员布局底 - 首成员布局顶（memberMetrics 纯布局位差分，
            须在清补偿后的量测段调用；本函数自身只读 rect，不写布局）。
@@ -1140,8 +1225,9 @@ function scrollbarTargetFor(bubble, ev) {
         if (header.classList) header.classList.remove('turn-batch-windowed');
         unobserveWindowMembers(header);
         clearWindowHostClip(header);
-        /* 拆窗不清引导线：平铺展开态仍需要它（refreshWindow 的平铺分支会重量下发）；
-           收起态由 applyMembers / refreshWindow 的 !open 分支显式 clearBatchGuide。 */
+        /* 拆窗不清引导线变量：平铺展开态仍要它（refreshWindow 的平铺分支会重量下发，
+           虽然 CSS 已 content:none 不再画线，契约测试仍钉着这条链路）；收起态由
+           applyMembers / refreshWindow 的 !open 分支显式 clearBatchGuide。 */
         if (header.style && header.style.removeProperty) {
             header.style.removeProperty('--win-sb-top');
             header.style.removeProperty('--win-sb-h');
@@ -1293,8 +1379,10 @@ function scrollbarTargetFor(bubble, ev) {
         var ms = membersOf(header);
         for (var i = 0; i < ms.length; i++) {
             /* 防御性豁免：入批后转交互态的成员（HITL 接管/恢复）绝不折叠——
-               等用户拍板的卡必须常驻可见（与 detachInteractiveMember 双保险）。 */
-            if (isInteractiveCard(ms[i])) {
+               等用户拍板的卡必须常驻可见（与 detachInteractiveMember 双保险）。
+               【2026-12-30 扩口径】memberKeepsVisible 同时覆盖「成员内部挂着待审批卡」
+               与「运行中的智能体卡」，见该函数注释的两条实测缺口。 */
+            if (memberKeepsVisible(ms[i])) {
                 ms[i].classList.remove('turn-batch-collapsed');
                 continue;
             }
@@ -1320,25 +1408,32 @@ function scrollbarTargetFor(bubble, ev) {
 
     /* 新建盖子必须紧贴【首个成员】上方：插 firstChild 会越过已存在的正文/旧盖子，
        把新批次的顶盖挂到气泡最顶（旧批次成员反而落在盖子外面）。复用运行盖子不移动。 */
-    function createHeader(bubble, beforeEl) {
+    function createHeader(bubble, beforeEl, sess) {
         var h = document.createElement('button');
         h.type = 'button';
         h.className = 'turn-batch-header turn-batch-open';
         h.setAttribute('aria-expanded', 'true');
         h.setAttribute('data-batch-state', 'running');
         h.setAttribute('data-batch-open', 'true');
-        h.setAttribute('data-batch-start', String(Date.now()));
+        /* 起点对齐「任务耗时」：本轮订阅时刻的客户端等价点，而不是过程行入 DOM 的此刻。
+           旧实现用 Date.now()，首个工具/思考要等模型吐完才入 DOM，盖子会少走这段前置时间
+           （用户截图：正在执行中 3min 42s，任务耗时 2min 56s）。 */
+        h.setAttribute('data-batch-start', String(batchStartMs(sess, Date.now())));
         h.innerHTML = '<span class="turn-batch-chevron">' + CHEVRON_SVG + '</span>'
             + '<span class="turn-batch-label"></span>';
-        h.addEventListener('click', function (ev) {
-            if (ev && ev.stopPropagation) ev.stopPropagation();
-            var open = h.getAttribute('data-batch-open') === 'true';
-            applyMembers(h, !open);
-            setLabel(h, windowTranslate());
-        });
+        /* 【2026-12-30 内存治理】盖子点击改由 app-event-delegate.js 全局委托派发到
+           toggleBatchHeader（本模块出口），不再每个盖子挂一份监听器。 */
         if (bubble.insertBefore) bubble.insertBefore(h, beforeEl || bubble.firstChild);
         setLabel(h, windowTranslate());
         return h;
+    }
+
+    /* 盖子展开/收起（委托动作）：口径与原内联监听逐字一致。 */
+    function toggleBatchHeader(h) {
+        if (!h || !h.getAttribute) return;
+        var open = h.getAttribute('data-batch-open') === 'true';
+        applyMembers(h, !open);
+        setLabel(h, windowTranslate());
     }
 
     /* 偏好开关：与按轮 Compact 共用 gourd.turnCompact === '0'（一键回退同一口径）。 */
@@ -1377,8 +1472,8 @@ function scrollbarTargetFor(bubble, ev) {
     }
 
     /* 过程行【落 DOM 之后】调用：归入当前运行批次；无运行批次则新开一个盖子。
-       【Qoder 多折叠组】正文（.md-content）/ 智能体卡（.agent-card）是批次的【边界】：
-       它们出现即把当前运行批次收口（成员折叠成组），随后的过程行开【新】盖子。 */
+       【2026-12 用户拍板】正文（.md-content）仍是批次边界；智能体卡与思考/工具
+       同为过程行，落入当前批次，不再单独切断前后工具。 */
     function noteProcessInsert(sess, el) {
         if (!sess || sess._replaying || !el || !el.setAttribute) return null;
         if (batchDisabled()) return null;
@@ -1394,9 +1489,11 @@ function scrollbarTargetFor(bubble, ev) {
         if (!inAgentBody
                 && !(bubble.classList && bubble.classList.contains('msg-bubble'))) return null;
         /* 【交互卡边界 · 2026-11 用户报障「只要展示 HITL/智能体这两个，页面就会错乱」】
-           待审批 HITL 卡 / 问答记录是等用户拍板的交互边界：收口当前运行批次（与
-           .agent-card 同口径），自身【永不】进成员区 —— 否则批次收口时审批按钮 /
-           问答记录随成员一起隐藏（HITL 卡带 .tool-card 类，旧实现必吞）。
+           待审批 HITL 卡 / 问答记录是等用户拍板的交互边界：收口当前运行批次，
+           自身【永不】进成员区 —— 否则批次收口时审批按钮 / 问答记录随成员一起隐藏
+           （HITL 卡带 .tool-card 类，旧实现必吞）。
+           注意与智能体卡的区别：智能体卡自 2026-12 起是普通过程行（入批），
+           交互卡仍是硬边界 —— 它连成员都不是，且会切断当前批次。
            必须在 isProcessRow 门禁【之前】判定：hitl-pending 卡同时带 tool-card 类。 */
         if (isInteractiveCard(el)) {
             /* 接管路径：骨架卡可能已带 data-turn-batch 入批 —— 先摘标记再收口，
@@ -1431,17 +1528,21 @@ function scrollbarTargetFor(bubble, ev) {
         } else {
             header = null;
         }
-        if (!header) header = createHeader(bubble, el);
+        if (!header) header = createHeader(bubble, el, sess);
         el.setAttribute('data-turn-batch', '1');
         /* 【继承盖子折叠态】（用户 2026-11 报障：运行中手动收起盖子后，新到的工具/思考
            直接展示在折叠外面）。盖子 open 态时成员平铺（running 常态）；用户手动收起后
            （data-batch-open=false），后到成员必须同样带上 .turn-batch-collapsed，
            否则新成员视觉上「逃逸」到折叠区之外。 */
         if (header.getAttribute('data-batch-open') === 'false') {
-            el.classList.add('turn-batch-collapsed');
-            /* 【DOM 停泊】后到成员一出生就是折叠的：同样按折叠收敛正文（流式中自动跳过）。 */
-            if (typeof window !== 'undefined' && window.GourdDomPark && window.GourdDomPark.supported) {
-                window.GourdDomPark.syncMember(el);
+            /* 【常驻豁免 · 2026-12-30】继承折叠态同样不得覆盖 memberKeepsVisible：
+               审批放行后补到的骨架卡 / 运行中子代理卡不能一出生就是隐藏的。 */
+            if (!memberKeepsVisible(el)) {
+                el.classList.add('turn-batch-collapsed');
+                /* 【DOM 停泊】后到成员一出生就是折叠的：同样按折叠收敛正文（流式中自动跳过）。 */
+                if (typeof window !== 'undefined' && window.GourdDomPark && window.GourdDomPark.supported) {
+                    window.GourdDomPark.syncMember(el);
+                }
             }
         } else {
             /* 新成员入窗：限高 + 贴底跟随（用户上滑离开底部后 refreshWindow 不跟）。
@@ -1517,7 +1618,7 @@ function scrollbarTargetFor(bubble, ev) {
     /* 按运行态同一套边界规则，为【回放重建的历史气泡】补建批次组。
        调用时机：replaySession 收尾、fragment 移入真实容器之后、applyTurnCompact 之前
        （compact 的分类要看到已收口的盖子形态）。
-       规则与 noteProcessInsert 完全一致（正文/智能体卡是边界、非成员行切断批次），
+       规则与 noteProcessInsert 完全一致（非空正文是边界、交互卡切断批次、非成员行切断批次），
        但历史批次一律直接建为 closed 态（事件早已发生，无 running 语义、无耗时 ticker）。
        幂等：气泡内已有批次盖子时跳过（prepend 缝合 / 重复调用不重建）。
        @param {HTMLElement} bubble 历史助手气泡（.msg-bubble）
@@ -1536,12 +1637,7 @@ function scrollbarTargetFor(bubble, ev) {
         for (var i = 0; i < kids.length; i++) {
             var el = kids[i];
             if (!el || el.nodeType !== 1 || !el.classList) continue;
-            /* 边界一：智能体卡 —— 收口当前批，本身不是成员 */
-            if (el.classList.contains('agent-card')) {
-                if (header) { header = null; }
-                continue;
-            }
-            /* 边界一·补：交互卡（待审批 HITL 卡 / 问答记录）—— 与运行态
+            /* 边界：交互卡（待审批 HITL 卡 / 问答记录）—— 与运行态
                noteProcessInsert 的 isInteractiveCard 分支同口径：收口当前批、
                自身不是成员、也不是整轮过程行（classifyChildren 白名单同源）。 */
             if (isInteractiveCard(el)) {
@@ -1577,7 +1673,11 @@ function scrollbarTargetFor(bubble, ev) {
                 built++;
             }
             el.setAttribute('data-turn-batch', '1');
-            el.classList.add('turn-batch-collapsed');
+            /* 【常驻豁免 · 2026-12-30】历史气泡里卡内仍挂着待审批卡的智能体卡不得
+               折叠（与运行态 applyMembers / noteProcessInsert 同口径），否则刷新页面
+               审批按钮就消失 = 任务卡死。 */
+            if (memberKeepsVisible(el)) el.classList.remove('turn-batch-collapsed');
+            else el.classList.add('turn-batch-collapsed');
         }
         /* 空盖子清扫：零成员盖子直接移除（与 closeBatchFor 同哲学） */
         if (built > 0) sweepOrphanBatchHeaders(bubble);
@@ -1765,8 +1865,9 @@ function scrollbarTargetFor(bubble, ev) {
             if (el.matches && el.matches(FOOTER_SELECTOR)) return true;
             if (el.matches && el.matches(KEEP_VISIBLE_SELECTOR)) return true;
             /* 【交互卡边界】待审批 HITL 卡 / 问答记录：等用户拍板 / 用户已拍板的证据，
-               与智能体卡同级的不动点 —— 永不进 process（否则被折叠隐藏 + 重排搬离原位，
-               用户 2026-11 报「只要展示这两个页面就错乱」的直接成因之一）。 */
+               永不进 process（否则被折叠隐藏 + 重排搬离原位，用户 2026-11 报
+               「只要展示这两个页面就错乱」的直接成因之一）。它比过程行更强：
+               连批次成员都不是，见 noteProcessInsert 的 isInteractiveCard 分支。 */
             if (isInteractiveCard(el)) return true;
             /* 【最终态折叠】ended 时智能体卡不再常驻 —— 归入 process；
                仅未结束态保持锚点常驻（classifyChildren 的 agentFolds 分叉）。
@@ -2025,11 +2126,11 @@ function scrollbarTargetFor(bubble, ev) {
             toggle.type = 'button';
             toggle.className = 'turn-compact-toggle';
             toggle.setAttribute('aria-expanded', 'false');
-            toggle.addEventListener('click', function (ev) {
-                ev.stopPropagation();
-                var open = bubble.classList.toggle('turn-compact-open');
-                toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-            });
+            /* 【2026-12-30 内存治理】整轮摘要开关的点击改由 app-event-delegate.js
+               全局委托派发到 GourdMsgActions.turnCompactToggle（切 turn-compact-open
+               + 同步 aria-expanded，口径与原内联监听一致）。
+               data-turn-compact-bound 仍要写：它是「这颗 toggle 已接线」的幂等标记，
+               惰性卸载/重排路径靠它判断是否需要重建按钮。 */
             toggle.setAttribute('data-turn-compact-bound', '1');
         }
 
@@ -2240,10 +2341,43 @@ function scrollbarTargetFor(bubble, ev) {
             p = p.parentNode || null;
         }
         if (!bubble || !bubble.querySelector) return false;
+        /* 【批次成员侧同源重算 · 2026-12-30】hitl-pending 增删同样会翻转
+           memberKeepsVisible（卡内穿透 / 自身交互态），而 applyMembers 是按当时
+           状态打类的：放行后无人重算 → 该成员永久常驻；加回后无人重算 → 审批按钮
+           仍被折叠藏住。批次侧不看整轮 toggle 门禁（批次可以先于整轮折叠存在），
+           故独立重算，与下面 compactBubble 的保守门禁互不干扰。 */
+        refreshMemberVisibility(bubble);
         if (!bubble.querySelector(':scope > .turn-compact-toggle')) return false;
         var opts = options || {};
         if (opts.ended === undefined) opts.ended = true;
         return compactBubble(bubble, opts);
+    }
+
+    /* 重算容器内【全部】批次的成员可见性（按各盖子自身的 open 态重放 applyMembers）。
+       用于「memberKeepsVisible 的判定条件被外部改变」之后：
+         · hitl-pending 增删（approve / reject / release / restore）；
+         · .agent-card-streaming 摘除（agent_end / finishStream / 回放收尾）。
+       入参可以是任意节点（审批卡 / 智能体卡 / 气泡 / 容器）：先向上找最近的
+       .msg-bubble，找不到就按入参自身处理。幂等：判定未变的成员类名不变；
+       纯展示增强，异常不得影响主链路。 */
+    function refreshMemberVisibility(node) {
+        if (!node) return false;
+        var container = node;
+        var p = node;
+        while (p) {
+            if (p.classList && p.classList.contains && p.classList.contains('msg-bubble')) { container = p; break; }
+            p = p.parentNode || null;
+        }
+        if (!container || !container.querySelectorAll) return false;
+        var hs;
+        try { hs = container.querySelectorAll('.turn-batch-header'); } catch (e) { return false; }
+        if (!hs || !hs.length) return false;
+        for (var i = 0; i < hs.length; i++) {
+            try {
+                applyMembers(hs[i], hs[i].getAttribute('data-batch-open') === 'true');
+            } catch (e) { /* 单个盖子失败不阻断其余 */ }
+        }
+        return true;
     }
 
     /* 【变更卡落位兜底 · 2026-11 用户连环报障「卡片还是插在中间 / 折叠都不对 /
@@ -2501,10 +2635,14 @@ function scrollbarTargetFor(bubble, ev) {
         PROCESS_CLASSES: PROCESS_CLASSES,
         isProcessRow: isProcessRow,
         isInteractiveCard: isInteractiveCard,
+        memberKeepsVisible: memberKeepsVisible,
+        refreshMemberVisibility: refreshMemberVisibility,
         formatBatchElapsed: formatBatchElapsed,
+        noteTurnAnchor: noteTurnAnchor,
         labelText: labelText,
         countBatchWork: countBatchWork,
         membersOf: membersOf,
+        toggleBatchHeader: toggleBatchHeader,
         batchDisabled: batchDisabled,
         noteProcessInsert: noteProcessInsert,
         closeBatch: closeBatch,

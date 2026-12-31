@@ -52,12 +52,12 @@ func SetApiRouter(router *gin.Engine) {
 		//     攻击者就能无成本地把任意受害者邮箱锁进限流窗口。
 		// IP 维度的粗粒度限流（EmailVerificationRateLimit / CriticalRateLimit）保留在
 		// 滑块之前：它只约束调用方自己，不影响他人，且能保护滑块接口不被白刷。
-		apiRouter.GET("/verification", middleware.EmailVerificationRateLimit(), middleware.CaptchaCheck(slidercaptcha.PurposeEmail), middleware.EmailSendTotalLimit(), controller.SendEmailVerification)
-		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.CaptchaCheck(slidercaptcha.PurposeReset), middleware.PasswordResetEmailRateLimit(), middleware.EmailSendTotalLimit(), controller.SendPasswordResetEmail)
+		apiRouter.GET("/verification", middleware.DisableCache(), middleware.EmailVerificationRateLimit(), middleware.CaptchaCheck(slidercaptcha.PurposeEmail), middleware.EmailSendTotalLimit(), controller.SendEmailVerification)
+		apiRouter.GET("/reset_password", middleware.DisableCache(), middleware.CriticalRateLimit(), middleware.EmailVerificationRateLimit(), middleware.CaptchaCheck(slidercaptcha.PurposeReset), middleware.PasswordResetEmailRateLimit(), middleware.EmailSendTotalLimit(), controller.SendPasswordResetEmail)
 		// 自建拼图滑块人机校验（CaptchaCheck 在 captcha_provider=slider 时消费一次性 captcha_ticket）
 		apiRouter.GET("/captcha/slider", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetSliderCaptcha)
 		apiRouter.POST("/captcha/slider/verify", middleware.CriticalRateLimit(), middleware.DisableCache(), anonymousRequestBodyLimit, controller.VerifySliderCaptcha)
-		apiRouter.POST("/user/reset", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.ResetPassword)
+		apiRouter.POST("/user/reset", middleware.DisableCache(), middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.ResetPassword)
 		// OAuth routes - specific routes must come before :provider wildcard
 		apiRouter.POST("/oauth/state", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.TryUserAuth(), anonymousRequestBodyLimit, controller.GenerateOAuthCode)
 		apiRouter.POST("/oauth/email/bind/start", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.EmailVerificationRateLimit(), middleware.DisableCache(), controller.EmailBindStart)

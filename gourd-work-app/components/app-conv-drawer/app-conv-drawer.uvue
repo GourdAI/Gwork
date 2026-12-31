@@ -277,10 +277,11 @@
 	 *  恒返回「登录后连接桌面设备…」——冷启动恰好就是「列表空 + listLoading」，
 	 *  该条件永远为假，侧栏两处骨架在最主要的那一次加载里一次都不会出现。 */
 	const tasksLoading: ComputedRef<boolean> = computed<boolean>((): boolean => {
-		return listLoading.value && !listSettled.value && defaultConversations.value.length === 0
+		// 已知离线时显示离线提示，不让切设备瞬间的连接中状态伪装成永久骨架。
+		return devices.deviceOnline.value && listLoading.value && !listSettled.value && defaultConversations.value.length === 0
 	})
 	const spacesLoading: ComputedRef<boolean> = computed<boolean>((): boolean => {
-		return listLoading.value && !listSettled.value && projectWorkspaces.value.length === 0
+		return devices.deviceOnline.value && listLoading.value && !listSettled.value && projectWorkspaces.value.length === 0
 	})
 	/** 首次加载进行中：此时不显示引导文案（否则「登录后连接桌面设备…」与骨架同屏，
 	 *  冷启动那一屏既有骨架又有一句「会话将显示在这里」，自相矛盾）。 */
@@ -355,6 +356,26 @@
 	}
 
 	defineExpose({ handleBack })
+
+	watch(devices.activeDeviceId, (): void => {
+		// 切设备回到新列表的初始浏览态，不能沿用上一台设备展开的工作区和动画计时器。
+		// 仅复位自身状态，不在这里切换 v-if 分支或卸载子列表。
+		openWs.value = ''
+		tasksCollapsed.value = false
+		spacesCollapsed.value = false
+		moreExpanded.value = false
+		menuVisible.value = false
+		renameVisible.value = false
+		if (tasksTimer !== -1) clearTimeout(tasksTimer)
+		if (spacesTimer !== -1) clearTimeout(spacesTimer)
+		if (subTimer !== -1) clearTimeout(subTimer)
+		tasksTimer = -1
+		spacesTimer = -1
+		subTimer = -1
+		tasksReady.value = true
+		spacesReady.value = true
+		subReady.value = true
+	}, { flush: 'sync' })
 
 	onUnmounted((): void => {
 		if (tasksTimer !== -1) clearTimeout(tasksTimer)

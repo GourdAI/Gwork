@@ -34,7 +34,7 @@ const STREAM_SRC = fs.readFileSync(path.join(uiRoot, 'js', 'app-streaming.js'), 
 
 /* ===== 从真实源码里切出 helper（不复制一份实现，否则测的是副本） ===== */
 function extractHelper(src) {
-    const anchor = 'function isStaleAgentFrame(sess, args) {';
+    const anchor = 'function isStaleAgentFrame(';
     const start = src.indexOf(anchor);
     assert.ok(start >= 0, 'isStaleAgentFrame 定义丢失');
     let depth = 0;
@@ -162,7 +162,7 @@ test('两处消费点都经由 isStaleAgentFrame 判定，判据不得漂移', (
     );
     assert.ok(streamCase.includes('isBgAgentFrame'), '收敛分支丢了后台帧判据');
     assert.ok(
-        streamCase.includes('isStaleAgentFrame(sess, chunk.args)'),
+        streamCase.includes('isStaleAgentFrame(sess, chunk.args, chunk)'),
         '收敛分支未接入陈旧帧判据：迟到的前台 agent_end 会再次把新一轮思考块提前定稿'
     );
 
@@ -170,7 +170,7 @@ test('两处消费点都经由 isStaleAgentFrame 判定，判据不得漂移', (
     const badgeStart = MSG_SRC.indexOf('function appendAgentBadge');
     assert.ok(badgeStart > 0, 'appendAgentBadge 定义丢失');
     const badge = MSG_SRC.slice(badgeStart, badgeStart + 8000);
-    assert.ok(badge.includes('isStaleAgentFrame(sess, chunk.args)'), '收卡分支未接入陈旧帧判据');
+    assert.ok(badge.includes('isStaleAgentFrame(sess, chunk.args, chunk)'), '收卡分支未接入陈旧帧判据');
     // 重建必须同时让两条路径受限，否则 reasonBuffer 仍会被清空
     assert.ok(
         /!agentCardStaleRun/.test(badge),

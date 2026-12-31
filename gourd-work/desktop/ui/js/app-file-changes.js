@@ -76,6 +76,22 @@
         if (!add && !del) return '';
         return '<span class="tool-diff-stat"><span class="add">+' + add + '</span><span class="del">-' + del + '</span></span>';
     }
+    /* 文件变更视图代次：容器释放后，迟到的 HTTP 响应不得重新创建 host/card。
+       重新进入会话由权威历史回放统一 re-arm；仅清 DOM 表不足以挡住这类回写。 */
+    function viewEpoch(sess) { return (sess && sess._fchViewEpoch) || 0; }
+    function viewIsLive(sess, epoch) {
+        return !!sess && !sess._fchDomReleased && (epoch === undefined || viewEpoch(sess) === epoch);
+    }
+    window.invalidateFileChangesView = function (sess) {
+        if (!sess) return;
+        sess._fchDomReleased = true;
+        sess._fchViewEpoch = viewEpoch(sess) + 1;
+    };
+    window.armFileChangesView = function (sess) {
+        if (!sess) return;
+        sess._fchDomReleased = false;
+        sess._fchViewEpoch = viewEpoch(sess) + 1;
+    };
     function rootFor(sess) { return (sess && sess.projectRoot) || ''; }
     /* root 为可选参数：有值才拼，空值不拼（不得因为空串放弃请求） */
     function rootQuery(sess) {
@@ -169,9 +185,10 @@
         }).then(handleJson);
     }
     /* 操作响应回填：仅走 revision 单调门禁，不再回填 revision、不再 force 覆盖 */
-    function applyResponse(sess, runId, result) {
+    function applyResponse(sess, runId, result, epoch) {
+        if (!viewIsLive(sess, epoch)) return;
         var summary = normalizeSummary(result);
-        if (summary && Array.isArray(summary.files)) upsert(sess, runId, summary);
+        if (summary && Array.isArray(summary.files)) upsert(sess, runId, summary, epoch);
     }
     function reportFailure(sess, runId, err) {
         if (err && err.result) applyResponse(sess, runId, err.result);
@@ -187,6 +204,7 @@
         /* Monaco 为 AMD 异步加载且首次加载昂贵；与网络请求并行预热，避免两段耗时串行叠加。 */
         if (typeof window.__monacoLoad === 'function') window.__monacoLoad(function () {});
         var gen = ++reviewGeneration;
+        var epoch = viewEpoch(sess);
         /* 取消上一次仍在途的审查请求：大文件 diff 响应可达十几 MB，不取消会一直占着带宽与解析线程。 */
         if (reviewAbort) { try { reviewAbort.abort(); } catch (e) {} }
         var controller = (typeof AbortController === 'function') ? new AbortController() : null;
@@ -195,11 +213,11 @@
             + '&runId=' + encodeURIComponent(runId) + '&path=' + encodeURIComponent(file.path || '')
             + rootQuery(sess);
         fetch(url, controller ? { signal: controller.signal } : undefined).then(handleJson).then(function (result) {
-            if (gen !== reviewGeneration) return;
+            if (gen !== reviewGeneration || !viewIsLive(sess, epoch)) return;
             /* diff 响应直接取 data，禁止再下钻到 summary，否则丢失 before/after/binary */
             var data = (result && result.data) || {};
             var nested = data.summary;
-            if (nested && Array.isArray(nested.files)) upsert(sess, runId, nested);
+            if (nested && Array.isArray(nested.files)) upsert(sess, runId, nested, epoch);
             if (data.binary) { notify('binary_notice', 'info'); return; }
             var before = typeof data.before === 'string' ? data.before : null;
             var after = typeof data.after === 'string' ? data.after : null;
@@ -225,29 +243,32 @@
     function runOperation(sess, runId, endpoint, successKey, button) {
         if (button && button.disabled) return;
         if (button) button.disabled = true;
+        var epoch = viewEpoch(sess);
         request(endpoint, withRoot(sess, { sessionId: sess.sessionId, runId: runId, operationId: operationId() }))
-            .then(function (result) { applyResponse(sess, runId, result); notify(successKey, 'success'); })
+            .then(function (result) { applyResponse(sess, runId, result, epoch); notify(successKey, 'success'); })
             .catch(function (err) { reportFailure(sess, runId, err); })
             .finally(function () { if (button && button.isConnected) button.disabled = false; });
     }
     function undoFile(sess, runId, file, button) {
         if (button && button.disabled) return;
         if (button) button.disabled = true;
+        var epoch = viewEpoch(sess);
         request('/web/chat/changes/undo/file', withRoot(sess, {
             sessionId: sess.sessionId, runId: runId, path: file.path, operationId: operationId()
         })).then(function (result) {
-            applyResponse(sess, runId, result);
+            applyResponse(sess, runId, result, epoch);
             notify('undo_file_success', 'success');
         }).catch(function (err) { reportFailure(sess, runId, err); })
             .finally(function () { if (button && button.isConnected) button.disabled = false; });
     }
     /* 对账刷新：会话切换/卡片首次渲染时校正被裁剪的 stream 状态；失败必须静默 */
     function reconcile(sess, runId) {
-        if (!sess || !sess.sessionId || !runId) return;
+        if (!viewIsLive(sess) || !sess.sessionId || !runId) return;
         if (!sess._fileChangesReconciledAt) sess._fileChangesReconciledAt = {};
         var now = Date.now();
         if (now - (sess._fileChangesReconciledAt[runId] || 0) < RECONCILE_INTERVAL_MS) return;
         sess._fileChangesReconciledAt[runId] = now;
+        var epoch = viewEpoch(sess);
         fetch('/web/chat/changes/run?sessionId=' + encodeURIComponent(sess.sessionId)
             + '&runId=' + encodeURIComponent(runId) + rootQuery(sess))
             .then(function (response) {
@@ -255,9 +276,9 @@
                 return response.json().catch(function () { return null; });
             })
             .then(function (result) {
-                if (!result || (result.code != null && result.code !== 200)) return;
+                if (!viewIsLive(sess, epoch) || !result || (result.code != null && result.code !== 200)) return;
                 var summary = normalizeSummary(result);
-                if (summary && Array.isArray(summary.files)) upsert(sess, String(runId), summary);
+                if (summary && Array.isArray(summary.files)) upsert(sess, String(runId), summary, epoch);
             })
             .catch(function () { /* 静默：对账失败不打扰用户 */ });
     }
@@ -479,9 +500,31 @@
         return null;
     }
     function runHostOf(sess, runKey) {
+        if (!viewIsLive(sess)) return null;
         if (!sess._fchHosts) sess._fchHosts = {};
         var host = sess._fchHosts[runKey];
         if (host && host.isConnected) return host;
+        if (host && !host.isConnected) {
+            /* 【2026-12-28 泄漏自愈】旧宿主已随气泡摘下（rerun / 回放重建 / 容器清空）：
+               它连着「已摘下的气泡 → turn-compact-toggle 监听器闭包 → compactBubble
+               context（含 kidsAll 整份子节点快照）」，留着就把整棵游离子树永久钉住。
+               丢弃引用让 GC 回收，下次 renderCard 按 isConnected 重建等价节点。 */
+            delete sess._fchHosts[runKey];
+            var staleCards = sess._fchCards && sess._fchCards[runKey];
+            if (staleCards) {
+                staleCards.el = null;
+                staleCards.headEl = null;
+                staleCards.titleEl = null;
+                staleCards.statEl = null;
+                staleCards.headActionsEl = null;
+                staleCards.bodyEl = null;
+                staleCards.toggleEl = null;
+                staleCards.rows = {};
+                staleCards.headSig = null;
+                staleCards.actionsSig = null;
+                staleCards.toggleSig = null;
+            }
+        }
         host = document.createElement('div');
         host.className = 'fch-host';
         sess._fchHosts[runKey] = host;
@@ -555,10 +598,13 @@
     /* 定位：卡片入宿主；宿主恒在页脚（时长徽章/操作按钮）之前（收口后新节点可能晚于
        卡片插入，需重建「正文 → 卡片 → 页脚」序）。 */
     function positionCard(sess, runKey) {
+        if (!viewIsLive(sess)) return;
+        // runHostOf 可能清掉 detached host 对应的整份卡片缓存；必须之后再取权威 el，
+        // 不能先把旧局部 DOM 挂回新 host，留下 cache.el=null 的失配状态。
+        var host = runHostOf(sess, runKey);
         var cache = cardsOf(sess)[runKey];
         var el = cache && cache.el;
         if (!el) return;
-        var host = runHostOf(sess, runKey);
         if (el.parentNode !== host) host.appendChild(el);
         var bubble = runBubbleOf(sess, runKey);
         if (bubble) {
@@ -699,6 +745,9 @@
     }
 
     function renderCard(sess, runKey, force) {
+        /* 语言切换会遍历所有 SessionState，包含已淘汰者；此入口也必须服从视图代际，
+           否则 upsert 已挡住的旧宿主会在这里重新建卡并挂回 detached DOM。 */
+        if (!viewIsLive(sess)) return;
         var summary = sess._fileChangesByRun ? sess._fileChangesByRun[runKey] : null;
         if (!summary || !Array.isArray(summary.files) || !summary.files.length) return;
         var cache = cardCache(sess, runKey);
@@ -822,8 +871,8 @@
 
     /* revision 单调门禁：任何来源（stream / 操作响应 / 对账）的旧 revision 一律丢弃；
        相同 revision 数据无变化，不重复渲染。 */
-    function upsert(sess, runId, summary) {
-        if (!sess || !runId || !summary) return;
+    function upsert(sess, runId, summary, epoch) {
+        if (!viewIsLive(sess, epoch) || !runId || !summary) return;
         /* 空快照（没有任何文件变更/新增，含 possiblyIncomplete 的收尾警示快照）不生成
            任何卡片：直接短路，不落缓存、不参与 revision 门禁。产品口径：汇总不完整
            的警示不上界面；否则空 run（或流式早期的空帧）会留下「0 个文件」的空壳，

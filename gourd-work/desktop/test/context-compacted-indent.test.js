@@ -87,13 +87,13 @@ test('★ B 批次外分隔线仍与一级过程行同列（基础层 10px 不�
         '26px 缩进只能作用于批次内（data-turn-batch="1"），逐选择器核对无批次标记者不得缩进');
 });
 
-test('★ C 层级引导线仍在盖子 ::before、left 16px（缩进沟内，不被打断）', () => {
+test('★ C 批次竖杠已撤：盖子 ::before 不再画线，层级只靠缩进', () => {
     const bodies = ruleBodies('.turn-batch-header.turn-batch-open::before');
-    assert.ok(bodies.length >= 1, '缺少引导线规则（盖子 ::before）');
+    assert.ok(bodies.length >= 1, '缺少盖子 ::before 规则');
     const b = bodies[0].body;
-    assert.match(b, /left\s*:\s*16px/, '引导线必须仍贴盖子 chevron 中列（left 16px）');
-    assert.match(b, /height\s*:\s*var\(--batch-guide-h/, '引导线高度仍由 JS 下发');
-    assert.match(b, /width\s*:\s*1px/, '引导线仍为 1px');
+    assert.match(b, /content\s*:\s*none/, '不得再渲染竖杠');
+    assert.match(b, /height\s*:\s*var\(--batch-guide-h/, '高度变量仍由 JS 下发（接线保留）');
+    assert.doesNotMatch(b, /width\s*:\s*1px/, '不得再画 1px 竖杠');
 });
 
 test('★ D 无头 Chromium 实测口径自证（探针夹具在位，便于复测）', () => {

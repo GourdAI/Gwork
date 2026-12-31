@@ -48,6 +48,7 @@
 //!
 //! [`shift_steer`]: QueueManager::shift_steer
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -68,6 +69,20 @@ pub struct QueuedMessage {
     pub file_paths: Vec<String>,
     #[serde(default)]
     pub timestamp: i64,
+    /// Stable identity for an explicit click; timestamps are not unique.
+    #[serde(
+        rename = "queueItemId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub queue_item_id: Option<String>,
+    /// The only run allowed to consume this interjection.
+    #[serde(
+        rename = "targetRunId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_run_id: Option<String>,
     /// Present only on items re-queued from a dropped steer; makes `add`
     /// idempotent so a retry cannot duplicate the message (Java `originSteerId`).
     #[serde(
@@ -106,6 +121,32 @@ pub struct QueueFile {
 /// recovered rather than propagated: a panicked caller must not permanently
 /// disable the chat input.
 static QUEUE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The server's authoritative running table, shared with the interactive ReAct
+/// loop. Queue operations use `try_lock` only: every server critical section is
+/// synchronous, so contention cannot create an asynchronous lock cycle.
+pub type RunningTasks = std::sync::Arc<tokio::sync::Mutex<HashMap<String, RunningTask>>>;
+
+pub struct RunningTask {
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub run_id: String,
+}
+
+/// Check the current run and mutate its mailbox under one lock hold. A stale
+/// click is rejected before touching queue.json; an exit which already holds
+/// this lock finishes settling before any later promotion is considered.
+fn with_active_steer_run<T>(
+    runs: &RunningTasks,
+    session_id: &str,
+    run_id: &str,
+    operation: impl FnOnce() -> T,
+) -> Option<T> {
+    let running = runs.try_lock().ok()?;
+    if running.get(session_id)?.run_id != run_id {
+        return None;
+    }
+    Some(operation())
+}
 
 /// A stateless handle onto the persisted per-session queue; see [`QUEUE_LOCK`]
 /// for why the serialisation lives outside this type.
@@ -170,10 +211,115 @@ impl QueueManager {
             image_paths,
             file_paths,
             timestamp: chrono::Utc::now().timestamp_millis(),
+            queue_item_id: Some(uuid::Uuid::new_v4().to_string()),
+            target_run_id: None,
             origin_steer_id: steer_id,
         });
         Self::write_unlocked(session_dir, &items);
         items.len()
+    }
+
+    pub fn promote_to_steer(
+        &self,
+        session_dir: &Path,
+        queue_item_id: &str,
+        runs: &RunningTasks,
+        session_id: &str,
+        run_id: &str,
+        steer_id: String,
+    ) -> Option<(QueuedMessage, bool)> {
+        with_active_steer_run(runs, session_id, run_id, || {
+            let _g = self.guard();
+            let mut items = Self::read_unlocked(session_dir);
+            let item = items
+                .iter_mut()
+                .find(|item| item.queue_item_id.as_deref() == Some(queue_item_id))?;
+            if item
+                .origin_steer_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            {
+                if item
+                    .target_run_id
+                    .as_deref()
+                    .is_some_and(|target| target != run_id)
+                {
+                    return None;
+                }
+                let mut duplicate = item.clone();
+                duplicate.target_run_id = Some(run_id.to_string());
+                // A legacy row may not have an owner yet; persist it exactly once.
+                if item.target_run_id.is_none() {
+                    item.target_run_id = Some(run_id.to_string());
+                    Self::write_unlocked(session_dir, &items);
+                }
+                return Some((duplicate, false));
+            }
+            item.origin_steer_id = Some(steer_id);
+            item.target_run_id = Some(run_id.to_string());
+            let promoted = item.clone();
+            Self::write_unlocked(session_dir, &items);
+            Some((promoted, true))
+        })
+        .flatten()
+    }
+
+    /// Compatibility path for older direct-steer UI clients. It has the same
+    /// authoritative run binding as promotion, rather than a session-only check.
+    pub fn add_steer_for_run(
+        &self,
+        session_dir: &Path,
+        content: String,
+        image_paths: Vec<String>,
+        file_paths: Vec<String>,
+        steer_id: String,
+        runs: &RunningTasks,
+        session_id: &str,
+        run_id: &str,
+    ) -> Option<bool> {
+        with_active_steer_run(runs, session_id, run_id, || {
+            let before = self.list(session_dir).len();
+            let after = self.add(
+                session_dir,
+                content,
+                image_paths,
+                file_paths,
+                Some(steer_id),
+            );
+            after != before
+        })
+    }
+
+    /// Settle interjections left at a normal run exit as plain queued messages.
+    ///
+    /// The returned snapshot retains ids for the `steer_dropped` frame, while the
+    /// durable rows lose `originSteerId`. This makes the post-exit state honest:
+    /// they are ordinary FIFO work, not invisible interjections that could be
+    /// drained unexpectedly by a later run. Order and attachments stay unchanged.
+    pub fn settle_dropped_steers(&self, session_dir: &Path, run_id: &str) -> Vec<QueuedMessage> {
+        let _g = self.guard();
+        let mut items = Self::read_unlocked(session_dir);
+        let owns = |item: &QueuedMessage| {
+            item.origin_steer_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+                && item
+                    .target_run_id
+                    .as_deref()
+                    .map_or(true, |target| target == run_id)
+        };
+        let dropped: Vec<QueuedMessage> = items.iter().filter(|item| owns(item)).cloned().collect();
+        if dropped.is_empty() {
+            return dropped;
+        }
+        for item in &mut items {
+            if owns(item) {
+                item.origin_steer_id = None;
+                item.target_run_id = None;
+            }
+        }
+        Self::write_unlocked(session_dir, &items);
+        dropped
     }
 
     /// Pop the head item (atomic read-modify-write).
@@ -184,11 +330,15 @@ impl QueueManager {
     pub fn shift(&self, session_dir: &Path) -> Option<QueuedMessage> {
         let _g = self.guard();
         let mut items = Self::read_unlocked(session_dir);
-        if items.is_empty() {
-            Self::delete_unlocked(session_dir);
+        let first_index = items.iter().position(|item| {
+            item.origin_steer_id
+                .as_deref()
+                .map_or(true, |id| id.trim().is_empty())
+        });
+        let Some(first_index) = first_index else {
             return None;
-        }
-        let first = items.remove(0);
+        };
+        let first = items.remove(first_index);
         if items.is_empty() {
             Self::delete_unlocked(session_dir);
         } else {
@@ -210,22 +360,33 @@ impl QueueManager {
     /// see [`add`]), matching how the steer endpoint stamps items.
     ///
     /// [`add`]: QueueManager::add
-    pub fn shift_steer(&self, session_dir: &Path) -> Option<QueuedMessage> {
-        let _g = self.guard();
-        let mut items = Self::read_unlocked(session_dir);
-        let idx = items.iter().position(|m| {
-            m.origin_steer_id
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        })?;
-        let item = items.remove(idx);
-        if items.is_empty() {
-            Self::delete_unlocked(session_dir);
-        } else {
-            Self::write_unlocked(session_dir, &items);
-        }
-        Some(item)
+    pub fn shift_steer(
+        &self,
+        session_dir: &Path,
+        runs: &RunningTasks,
+        session_id: &str,
+        run_id: &str,
+    ) -> Option<QueuedMessage> {
+        with_active_steer_run(runs, session_id, run_id, || {
+            let _g = self.guard();
+            let mut items = Self::read_unlocked(session_dir);
+            let idx = items.iter().position(|m| {
+                m.origin_steer_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                    && m.target_run_id
+                        .as_deref()
+                        .map_or(true, |target| target == run_id)
+            })?;
+            let item = items.remove(idx);
+            if items.is_empty() {
+                Self::delete_unlocked(session_dir);
+            } else {
+                Self::write_unlocked(session_dir, &items);
+            }
+            Some(item)
+        })
+        .flatten()
     }
 
     /// Remove **every** interjection from the queue at once, preserving order,
@@ -239,7 +400,7 @@ impl QueueManager {
     /// One read-modify-write, not a `shift_steer` loop: N items would otherwise
     /// cost N full rewrites, and between iterations a concurrent `add` could
     /// interleave into the middle of the batch being re-queued.
-    pub fn take_steers(&self, session_dir: &Path) -> Vec<QueuedMessage> {
+    pub fn take_steers(&self, session_dir: &Path, run_id: &str) -> Vec<QueuedMessage> {
         let _g = self.guard();
         let items = Self::read_unlocked(session_dir);
         let mut taken = Vec::new();
@@ -250,7 +411,11 @@ impl QueueManager {
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
-            if is_steer {
+            if is_steer
+                && m.target_run_id
+                    .as_deref()
+                    .map_or(true, |target| target == run_id)
+            {
                 taken.push(m);
             } else {
                 kept.push(m);
@@ -312,6 +477,16 @@ mod tests {
             std::env::temp_dir().join(format!("gwork-queue-{}-{}", tag, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn active_run(run_id: &str) -> RunningTasks {
+        RunningTasks::new(tokio::sync::Mutex::new(HashMap::from([(
+            "work-1".into(),
+            RunningTask {
+                cancel: tokio_util::sync::CancellationToken::new(),
+                run_id: run_id.into(),
+            },
+        )])))
     }
 
     #[test]
@@ -440,7 +615,9 @@ mod tests {
         qm.add(&dir, "steer me".into(), vec![], vec![], Some("s-9".into()));
         qm.add(&dir, "plain second".into(), vec![], vec![], None);
 
-        let got = qm.shift_steer(&dir).unwrap();
+        let got = qm
+            .shift_steer(&dir, &active_run("run-1"), "work-1", "run-1")
+            .unwrap();
         assert_eq!(
             got.content, "steer me",
             "must select by identity, not by position"
@@ -454,12 +631,122 @@ mod tests {
             "plain items must keep both their content and their FIFO order"
         );
         // No further interjection → None, and the plain items are still untouched.
-        assert!(qm.shift_steer(&dir).is_none());
+        assert!(qm
+            .shift_steer(&dir, &active_run("run-1"), "work-1", "run-1")
+            .is_none());
         assert_eq!(qm.list(&dir).len(), 2);
         assert!(
             dir.join("queue.json").exists(),
             "kept items must not delete the file"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn promote_targets_uuid_not_position_or_millisecond_and_binds_run() {
+        let dir = temp_dir("promote");
+        let qm = QueueManager::new();
+        qm.add(&dir, "first".into(), vec![], vec![], None);
+        qm.add(&dir, "second".into(), vec!["u/a.png".into()], vec![], None);
+        qm.add(&dir, "third".into(), vec![], vec![], None);
+        let before = qm.list(&dir);
+        // Deliberately identical timestamps: a positional protocol could choose third.
+        std::fs::write(
+            dir.join("queue.json"),
+            serde_json::to_string(&QueueFile {
+                items: before
+                    .iter()
+                    .map(|item| QueuedMessage {
+                        timestamp: 42,
+                        ..item.clone()
+                    })
+                    .collect(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let second = qm.list(&dir)[1].clone();
+        let runs = active_run("run-1");
+        assert!(qm
+            .promote_to_steer(
+                &dir,
+                second.queue_item_id.as_deref().unwrap(),
+                &runs,
+                "work-1",
+                "stale-run",
+                "wrong".into()
+            )
+            .is_none());
+        assert_eq!(qm.shift(&dir).unwrap().content, "first");
+        let (promoted, inserted) = qm
+            .promote_to_steer(
+                &dir,
+                second.queue_item_id.as_deref().unwrap(),
+                &runs,
+                "work-1",
+                "run-1",
+                "chosen-steer".into(),
+            )
+            .unwrap();
+        assert!(inserted);
+        assert_eq!(promoted.content, "second");
+        assert_eq!(promoted.target_run_id.as_deref(), Some("run-1"));
+        assert_eq!(promoted.image_paths, vec!["u/a.png"]);
+        let (duplicate, inserted) = qm
+            .promote_to_steer(
+                &dir,
+                second.queue_item_id.as_deref().unwrap(),
+                &runs,
+                "work-1",
+                "run-1",
+                "new-id".into(),
+            )
+            .unwrap();
+        assert!(!inserted);
+        assert_eq!(duplicate.origin_steer_id.as_deref(), Some("chosen-steer"));
+        assert!(qm
+            .promote_to_steer(&dir, "missing", &runs, "work-1", "run-1", "x".into())
+            .is_none());
+        assert_eq!(
+            qm.shift(&dir).unwrap().content,
+            "third",
+            "FIFO shift must skip pending steer"
+        );
+        assert_eq!(
+            qm.shift_steer(&dir, &runs, "work-1", "run-1")
+                .unwrap()
+                .content,
+            "second"
+        );
+        assert!(qm.list(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dropped_steers_become_plain_fifo_items_without_losing_the_event_snapshot() {
+        let dir = temp_dir("dropped_plain");
+        let qm = QueueManager::new();
+        qm.add(&dir, "plain".into(), vec![], vec![], None);
+        qm.add(
+            &dir,
+            "late".into(),
+            vec!["u/a.png".into()],
+            vec![],
+            Some("s-late".into()),
+        );
+
+        let dropped = qm.settle_dropped_steers(&dir, "run-1");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].origin_steer_id.as_deref(), Some("s-late"));
+        let rest = qm.list(&dir);
+        assert_eq!(rest.len(), 2);
+        assert!(rest.iter().all(|item| item.origin_steer_id.is_none()));
+        assert_eq!(rest[1].content, "late");
+        assert_eq!(rest[1].image_paths, vec!["u/a.png"]);
+        assert!(qm
+            .shift_steer(&dir, &active_run("run-1"), "work-1", "run-1")
+            .is_none());
+        assert!(qm.settle_dropped_steers(&dir, "run-1").is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -470,7 +757,9 @@ mod tests {
         let dir = temp_dir("blank_id");
         let qm = QueueManager::new();
         qm.add(&dir, "ambiguous".into(), vec![], vec![], Some("   ".into()));
-        assert!(qm.shift_steer(&dir).is_none());
+        assert!(qm
+            .shift_steer(&dir, &active_run("run-1"), "work-1", "run-1")
+            .is_none());
         assert_eq!(qm.list(&dir).len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -484,7 +773,7 @@ mod tests {
         qm.add(&dir, "p2".into(), vec![], vec![], None);
         qm.add(&dir, "s2".into(), vec![], vec![], Some("id-2".into()));
 
-        let taken = qm.take_steers(&dir);
+        let taken = qm.take_steers(&dir, "run-1");
         assert_eq!(
             taken.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
             vec!["s1", "s2"],
@@ -499,7 +788,7 @@ mod tests {
         );
 
         // Idempotent: a second call finds nothing and must not disturb the file.
-        assert!(qm.take_steers(&dir).is_empty());
+        assert!(qm.take_steers(&dir, "run-1").is_empty());
         assert_eq!(qm.list(&dir).len(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -509,7 +798,7 @@ mod tests {
         let dir = temp_dir("take_steers_del");
         let qm = QueueManager::new();
         qm.add(&dir, "only steer".into(), vec![], vec![], Some("z".into()));
-        assert_eq!(qm.take_steers(&dir).len(), 1);
+        assert_eq!(qm.take_steers(&dir, "run-1").len(), 1);
         assert!(
             !dir.join("queue.json").exists(),
             "an emptied queue must remove the file (existence == has pending)"

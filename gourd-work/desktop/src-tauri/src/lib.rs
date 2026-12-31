@@ -46,6 +46,7 @@ mod titlebar_ui;
 mod tray;
 mod updater;
 mod webview_mem;
+mod webview_present;
 
 // ─── 远程工作区子系统（自 gourd-ai-tauri 移植）─────────────────────────────
 // paths   : 全局路径解析单一来源（~/.gwork、extraResources 候选排序）
@@ -372,6 +373,17 @@ pub fn run() {
                 // 前端拿不到任何原生状态，只能由这里回推。
                 WindowEvent::Resized(_) | WindowEvent::Focused(_) => {
                     titlebar_ui::emit_chrome_state(window.app_handle());
+                    // 缩放/聚焦会重新提交合成目标。虚拟屏上偶发整页黑/白时在此重挂；
+                    // 物理屏函数内部直接返回，不碰 GPU 路径。
+                    webview_present::on_window_settled(window.app_handle());
+                }
+                WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    webview_present::on_window_settled(window.app_handle());
+                }
+                WindowEvent::Destroyed => {
+                    // 销毁窗口后还持有该 HWND 的探测结果会让后续窗口沿用过期结论；
+                    // 这里只清缓存，不产生任何 COM 调用。
+                    webview_present::forget_probe();
                 }
                 _ => {}
             }
@@ -599,6 +611,9 @@ fn create_main_window(app: &tauri::AppHandle, kernel_origin: &str) -> tauri::Res
     titlebar_ui::emit_chrome_state(app);
     window.show()?;
     window.set_focus()?;
+    // 首帧之后补一次。窗口创建时若已在虚拟屏上，控制器的合成目标可能在
+    // show 之前就丢了；物理屏上这次调用是空操作。
+    webview_present::on_window_settled(app);
     Ok(())
 }
 

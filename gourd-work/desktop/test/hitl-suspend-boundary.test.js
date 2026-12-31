@@ -108,7 +108,7 @@ test('★ 接线锁：挂起轮边界收口分支覆盖 HITL（注释口径 + �
 test('★ 后端：handle_hitl_action 的 approve 与 deny 都走 spawn_resume（一张累计文件卡）', () => {
     // 断言字面量写在本 JS 文件里，不会出现在 SERVER_SRC 中，故无 include_str! 自匹配陷阱；
     // 仍只取生产半段，避免将来有人在 Rust 测试模块里写同名字符串把断言喂饱。
-    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const prod = SERVER_SRC.split('\nmod tests {')[0];
     const start = prod.indexOf('async fn handle_hitl_action(');
     assert.ok(start > 0, 'handle_hitl_action 缺失');
     const end = prod.indexOf('async fn auto_approve_and_resume(', start);
@@ -165,7 +165,7 @@ test('★ 后端：run 内档位活读——ReActConfig.access_override 必须�
 });
 
 test('★ 后端：挂起中切 full 必须自动执行并续跑（不是只收卡）', () => {
-    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const prod = SERVER_SRC.split('\nmod tests {')[0];
     const start = prod.indexOf('async fn chat_access_select(');
     assert.ok(start > 0, 'chat_access_select 缺失');
     const end = prod.indexOf('fn resolve_access_mode(', start);
@@ -196,7 +196,7 @@ test('★ 前端：hitl 帧到达时按会话档位兜底自动放行（唯一�
 });
 
 test('★ 后端：spawn_resume 沿用挂起 runId 并 reopen ledger（HITL 与 ask 同一入口）', () => {
-    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const prod = SERVER_SRC.split('\nmod tests {')[0];
     const start = prod.indexOf('fn spawn_resume(');
     assert.ok(start > 0);
     const end = prod.indexOf('/// Execute a full ReAct session run.', start);
@@ -221,7 +221,7 @@ test('★ 后端：spawn_resume 沿用挂起 runId 并 reopen ledger（HITL 与 
  * 按钮可点；提交方 HTTP 200 也被拖到命令结束。现改为先广播后执行。 */
 
 test('★ 后端：handle_hitl_action 必须先广播 hitl_released 再执行已批准命令', () => {
-    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const prod = SERVER_SRC.split('\nmod tests {')[0];
     const start = prod.indexOf('async fn handle_hitl_action(');
     const end = prod.indexOf('async fn auto_approve_and_resume(', start);
     assert.ok(start > 0 && end > start, 'handle_hitl_action 边界锚点缺失');
@@ -245,7 +245,7 @@ test('★ 后端：handle_hitl_action 必须先广播 hitl_released 再执行已
 });
 
 test('★ 后端：批准路径 running 句柄必须先于命令执行注册，且与续跑共用 cancel token', () => {
-    const prod = SERVER_SRC.split('#[cfg(test)]')[0];
+    const prod = SERVER_SRC.split('\nmod tests {')[0];
     const start = prod.indexOf('async fn auto_approve_and_resume(');
     const end = prod.indexOf('async fn resume_running_handle(', start);
     assert.ok(start > 0 && end > start, 'auto_approve_and_resume 边界锚点缺失');

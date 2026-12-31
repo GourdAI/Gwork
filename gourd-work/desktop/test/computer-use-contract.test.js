@@ -206,7 +206,8 @@ test('⑪ 子代理只能继承、不能自授', () => {
         '代理定义（项目目录里的 md，用户可写）绝不能自授电脑控制');
     assert.match(teamRs, /pub computer_use: bool/, 'ParentRun 必须显式携带');
     assert.match(teamRs, /\.with_computer\(parent\.computer_use\)/, '子代理 gate 只能继承父会话开关');
-    assert.match(agentToolRs, /computer_use: ctx\.gate\.as_ref\(\)\.map\(\|g\| g\.computer_allowed\)\.unwrap_or\(false\)/);
+    // rustfmt 会把这条链式调用拆成多行。语义不变：只能从父 gate 继承，缺省关闭。
+    assert.match(agentToolRs, /computer_use:\s*ctx\s*\.gate\s*\.as_ref\(\)\s*\.map\(\|g\|\s*g\.computer_allowed\)\s*\.unwrap_or\(false\)/);
 });
 
 test('⑫ 系统提示：开/关两态都有文案，关闭时告诉模型开关在哪', () => {
@@ -322,9 +323,13 @@ test('⑱ P1：截图像素必须被回收（旧图每轮请求都整段重放�
     //
     // 锚在真正干活的 `compress_for_model` 上：`compress` 现在只是它的薄封装
     // （按模型隔离熔断后新增），从封装起算 2500 字符的窗口已经盖不到早退分支。
-    const at = compressRs.indexOf('pub fn compress_for_model(');
-    assert.ok(at > 0, 'compress_for_model 必须存在（compress 的按模型形态）');
-    const body = compressRs.slice(at, at + 2500);
+    // 压缩入口后来收成 `compress`（按模型熔断在调用方）。回收必须仍在这个入口、
+    // 且在预算早退之前；窗口按「早退分支」截断，不再靠固定 2500 字符碰运气。
+    const at = compressRs.indexOf('pub fn compress(');
+    assert.ok(at > 0, 'compress 必须存在');
+    const earlyInFile = compressRs.indexOf('if !force && current <= budget', at);
+    assert.ok(earlyInFile > at, '预算早退分支必须在 compress 内');
+    const body = compressRs.slice(at, earlyInFile + 80);
     const dropAt = body.indexOf('drop_stale_tool_images(');
     const earlyReturnAt = body.indexOf('if !force && current <= budget');
     assert.ok(dropAt > 0, '必须在 compress 里被调用');
@@ -349,7 +354,8 @@ test('⑳ 电脑控制工具名不得与内置工具撞名', () => {
     // （只看 registry.rs 会漏掉绝大部分，撞名检查就成了摆设）。
     const builtinSrc = ['builtin/mod.rs', 'web.rs', 'agent.rs']
         .map(f => read(path.join(CORE, 'tools', f))).join('\n');
-    const builtinNames = [...builtinSrc.matchAll(/fn name\(&self\) -> &str \{ "([a-z_]+)" \}/g)].map(m => m[1]);
+    // rustfmt 把 `fn name` 的返回值拆到下一行，单行正则会抽出 0 个名字，撞名检查就空转。
+    const builtinNames = [...builtinSrc.matchAll(/fn name\(&self\) -> &str \{\s*"([a-z_]+)"/g)].map(m => m[1]);
     const declared = ['screenshot', 'cursor_position', 'left_click', 'right_click', 'middle_click',
         'double_click', 'triple_click', 'mouse_move', 'left_click_drag', 'left_mouse_down',
         'left_mouse_up', 'scroll', 'type', 'key', 'hold_key', 'wait', 'stop_computer_control'];
@@ -362,4 +368,90 @@ test('⑳ 电脑控制工具名不得与内置工具撞名', () => {
     for (const n of declared) {
         assert.ok(computerToolRs.includes('"' + n + '"'), n + ' 必须在工具层声明');
     }
+});
+
+test('㉑ 电脑控制工具名必须有展示文案（否则中文界面露出裸英文名）', () => {
+    // WHY: 协议名故意保持英文稳定（模型按名字调用），但工具卡 / HITL / 子代理心跳
+    // 走 GourdToolPresentation。漏一个映射，resolveToolPresentation 就回退成
+    // screenshot / left_click 这种技术标识。开关文案（app.computer_*）翻译了，
+    // 工具名本身没翻译，正是「电脑控制那几个工具没有国际化命名」。
+    //
+    // 注册名从 computer.rs 的 COMPUTER_TOOL_NAMES 反向抽出，不靠本文件手写清单：
+    // 新增一个动作却忘了补展示键，这条会红。
+    const block = computerToolRs.slice(
+        computerToolRs.indexOf('pub const COMPUTER_TOOL_NAMES'),
+        computerToolRs.indexOf('pub fn is_computer_tool')
+    );
+    const names = [...block.matchAll(/"([a-z_]+)"/g)].map(m => m[1]);
+    assert.ok(names.length >= 17, '应从 COMPUTER_TOOL_NAMES 抽出全部工具名，实际 ' + names.length);
+    const presentation = require(path.join(UI, 'js', 'app-tool-presentation.js'));
+    const localeDir = path.join(UI, 'locales');
+    const locales = fs.readdirSync(localeDir).filter(f => f.endsWith('.json'));
+    assert.equal(locales.length, 12, '语言包必须是 12 份');
+    const packs = Object.fromEntries(locales.map(f => [
+        f, JSON.parse(fs.readFileSync(path.join(localeDir, f), 'utf8')).chat
+    ]));
+    const missing = [];
+    for (const name of names) {
+        const key = presentation.TOOL_I18N_KEY[name];
+        if (!key || !key.startsWith('chat.tool_')) {
+            missing.push(name + ' 未映射到 chat.tool_*');
+            continue;
+        }
+        const leaf = key.slice('chat.'.length);
+        for (const file of locales) {
+            const label = packs[file] && packs[file][leaf];
+            if (typeof label !== 'string' || !label.trim()) {
+                missing.push(file + ' 缺 ' + key);
+            } else if (label === name || label === key) {
+                missing.push(file + ' 的 ' + key + ' 仍是裸名');
+            }
+        }
+        const zh = packs['zh-CN.json'][leaf];
+        if (zh && /^[A-Za-z0-9_ ]+$/.test(zh)) missing.push('zh-CN 的 ' + key + ' 仍是英文: ' + zh);
+    }
+    assert.deepEqual(missing, [], '电脑控制工具展示名缺失:\n  ' + missing.join('\n  '));
+    // 图标必须跟注册名走。别名族可以回落到同 key 的主图标，但电脑控制这 17 个
+    // 名字各自独立，漏一个就会在工具卡上落到默认扳手。
+    for (const name of names) {
+        assert.ok(presentation.TOOL_ICON[name], name + ' 缺专属图标');
+    }
+});
+
+test('㉒ 移动端必须补齐同一套电脑控制展示名（否则手机仍露裸英文名）', () => {
+    // WHY: 手机看的是桌面会话的工具帧。桌面补了 chat.tool_screenshot，移动端
+    // tool-presentation.ts 和 locale 没跟上时，工具行 / 心跳 / 授权卡仍显示 screenshot。
+    // 文案以桌面语言包为权威源，键名扁平化为 chat.tool_*。
+    const block = computerToolRs.slice(
+        computerToolRs.indexOf('pub const COMPUTER_TOOL_NAMES'),
+        computerToolRs.indexOf('pub fn is_computer_tool')
+    );
+    const names = [...block.matchAll(/"([a-z_]+)"/g)].map(m => m[1]);
+    const presentation = require(path.join(UI, 'js', 'app-tool-presentation.js'));
+    const mobileTs = read(path.join(ROOT, 'gourd-work-app', 'utils', 'tool-presentation.ts'));
+    const localeDir = path.join(ROOT, 'gourd-work-app', 'locale');
+    const map = { 'zh-CN': 'zh-Hans', 'zh-TW': 'zh-Hant' };
+    const desktopDir = path.join(UI, 'locales');
+    const missing = [];
+    for (const name of names) {
+        const key = presentation.TOOL_I18N_KEY[name];
+        if (!key) { missing.push(name + ' 桌面未映射'); continue; }
+        const leaf = key.slice('chat.'.length);
+        if (!mobileTs.includes("['" + name + "', '" + key + "']")) {
+            missing.push('移动端映射缺 ' + name);
+        }
+        if (!mobileTs.includes("['" + name + "', '<svg")) {
+            missing.push('移动端图标缺 ' + name);
+        }
+        for (const file of fs.readdirSync(desktopDir).filter(f => f.endsWith('.json'))) {
+            const pcLang = file.replace('.json', '');
+            const appLang = map[pcLang] || pcLang;
+            const pc = JSON.parse(fs.readFileSync(path.join(desktopDir, file), 'utf8')).chat || {};
+            const app = JSON.parse(fs.readFileSync(path.join(localeDir, appLang + '.json'), 'utf8'));
+            const want = pc[leaf];
+            const got = app['chat.' + leaf];
+            if (got !== want) missing.push(appLang + ' chat.' + leaf + ' 与桌面不一致');
+        }
+    }
+    assert.deepEqual(missing, [], '移动端电脑控制展示名未补齐:\n  ' + missing.join('\n  '));
 });

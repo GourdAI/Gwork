@@ -18,7 +18,7 @@ const fs = require('node:fs');
 const api = require(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.js'));
 
 /* ---- 极简假 DOM：只实现模块用到的 API ---- */
-function el(tag, classes, opts) {
+let el = function (tag, classes, opts) {
     classes = classes || [];
     const node = {
         nodeType: 1, tagName: (tag || 'div').toUpperCase(),
@@ -92,6 +92,13 @@ function el(tag, classes, opts) {
 /* compactBubble 会用 document.createElement 建摘要按钮。UMD 模块在 Node 下没有 window.document，
    装一个返回假节点的最小实现，覆盖全部 DOM 测试（末尾无需 delete，测试进程独立）。 */
 global.document = { createElement: (t) => el(t, []) };
+/* 【2026-12-30 内存治理】盖子/摘要按钮的点击已由 app-event-delegate.js 在 document 上
+   统一委托（不再每节点一份监听器）。桩必须补上事件派发链，否则 node.click() 打空 ——
+   helper 只做 closest + 冒泡派发，动作仍走真实模块，不复制任何产品逻辑。 */
+const __delegateStub = require('./helpers/delegate-stub.js').install({ el: el, batch: api });
+/* 测试自建的节点同样要能派发点击（模块内部建的由 createElement 包装覆盖）。 */
+const __elRaw = el;
+el = function (tag, classes, extra) { return __delegateStub.patch(__elRaw(tag, classes, extra)); };
 
 function bubble(childSpecs) {
     const b = el('div', ['msg-bubble']);
@@ -440,7 +447,19 @@ test('CSS 契约：折叠规则零包装层、且不命中任何用户气泡选�
     assert.match(block, /content: '\$'/, '工具前缀 $');
     assert.match(block, /content: '▸'/, '子代理前缀 ▸');
     assert.ok(!block.includes('content: \'│\''),
-        '本实现选用 2px 细引导线而非字符竖线（设计决策，非「竞品不用」：Codex render.rs : EXEC_DISPLAY_LAYOUT 确有 "  │ " 用于多行命令续行）');
+        '不得用字符竖线表达层级（用户 2026-12 拍板「卡片不要竖杠」，字符线与 CSS 竖线一并禁止）');
+    /* 【2026-12-30 死规则清除】过程正文的 2px 左细线整块已删（它被后段 ④\' 的
+       border-left:0 逐项覆盖，本就是零生效的诱饵）。钉死：Compact 块里任何
+       [data-turn-process="text"] 规则都不得再声明非零 border-left。
+       【必须先剥注释】本块自己的说明注释里就写着 `border-left: 2px solid …`，
+       不剥掉会被自己的护栏判红（与 webview_present.rs 护栏同一类自指假阳性）。 */
+    const blockNoComments = block.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const r of blockNoComments.match(/[^{}]+\{[^{}]*\}/g) || []) {
+        if (!r.includes('[data-turn-process="text"]')) continue;
+        const m = /border-left(?:-width|-color|-style)?\s*:\s*([^;}]+)/i.exec(r);
+        assert.ok(!m || /^(0|none|transparent)\b/i.test(m[1].trim()),
+            '过程正文不得再出现左竖线（用户拍板去竖杠）：' + (m ? m[1].trim() : ''));
+    }
     // code review 修复：展开态内部层级也必须扁平，不能只抹直接子级
     assert.match(block, /\[data-turn-process="batch"\] \.batch-tool-items > \.tool-card/,
         '批次组内的子工具卡必须一并去卡片化（用户报「展开后还是卡片」的根因）');

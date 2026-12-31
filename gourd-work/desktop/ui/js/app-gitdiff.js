@@ -1589,9 +1589,13 @@
     }
 
     /* 入口：path=相对会话根的路径，name=文件名，rootOverride=会话工作区根。
-       onOpened 在内容落位后回调（轮文件列表入口用它挂「返回列表」）。 */
-    function openArtifactPreview(path, name, rootOverride, onOpened) {
-        if (!gitDiffViewer || !gitViewerPreviewHost) return;
+       onOpened 在内容落位后回调（轮文件列表入口用它挂「返回列表」）。
+       onFailed 在取数失败时回调：消息链接的本地产物折不成相对路径或 filer 404
+       时，调用方用它打开所在文件夹。壳层拒绝 file: 交给系统，所以这里不拼 file URL。 */
+    function openArtifactPreview(path, name, rootOverride, onOpened, onFailed) {
+        /* 返回 false = 预览宿主根本没接上（片段未注入），调用方必须继续走回退，
+           不能当成「已处理」——否则消息链接点了静默无反应。 */
+        if (!gitDiffViewer || !gitViewerPreviewHost) return false;
         var fileName = name || String(path || '').split(/[\\/]/).pop();
         var kind = artifactPreviewKind(fileName);
         viewerMode = 'preview';
@@ -1604,7 +1608,7 @@
         showViewer();
         if (gitViewerLabel) gitViewerLabel.textContent = GourdI18n.t('file_changes.preview');
         if (gitViewerFile) gitViewerFile.textContent = path || '';
-        if (!kind) { showPreviewMsg(GourdI18n.t('file_changes.preview_unsupported'), true); return; }
+        if (!kind) { failPreview(GourdI18n.t('file_changes.preview_unsupported'), onFailed); return; }
         showPreviewMsg(GourdI18n.t('git.loading'));
 
         /* html 走 filer/read 取文本（要 srcdoc）；其余走 filer/raw 取 dataUrl */
@@ -1614,18 +1618,18 @@
             .then(function (res) {
                 if (viewerStale(gen)) return;
                 if (!res || res.code !== 200 || !res.data) {
-                    showPreviewMsg((res && res.description) || GourdI18n.t('code.preview_load_failed'), true);
+                    failPreview((res && res.description) || GourdI18n.t('code.preview_load_failed'), onFailed);
                     return;
                 }
                 var payload;
                 if (kind === 'html') {
                     payload = res.data.content || '';
-                    if (!payload.trim()) { showPreviewMsg(GourdI18n.t('file_changes.preview_empty'), true); return; }
+                    if (!payload.trim()) { failPreview(GourdI18n.t('file_changes.preview_empty'), onFailed); return; }
                 } else {
                     /* 双重校验：取数处就卡 dataUrl 白名单，不把不合格的值传下去 */
                     payload = res.data.dataUrl || '';
                     if (!isSafeDataUrl(payload)) {
-                        showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
+                        failPreview(GourdI18n.t('code.preview_load_failed'), onFailed);
                         return;
                     }
                 }
@@ -1634,8 +1638,102 @@
             })
             .catch(function () {
                 if (viewerStale(gen)) return;
+                failPreview(GourdI18n.t('code.preview_load_failed'), onFailed);
+            });
+    }
+    /* 统一失败出口：渲染失败页 + 回调 onFailed。
+       【为什么不能就地 return】onFailed 是消息链接的「打开所在文件夹」回退；空文件 /
+       dataUrl 不合格这两条分支原本只停在失败页，回退等于没接上——用户看到的就是
+       「点了链接 → 报错 → 没有任何出路」。 */
+    function failPreview(text, onFailed) {
+        showPreviewMsg(text, true);
+        if (typeof onFailed === 'function') onFailed();
+    }
+
+    /* 消息里的网页 / 直链媒体：不经过 filer，直接在同一预览宿主打开。
+       网页 iframe 不给 sandbox（第三方页面需要自己的脚本和同源能力），
+       但 referrer 收紧；直链只接受 http(s)，避免 javascript:/data: 进侧栏。 */
+    function isHttpUrl(value) {
+        return /^https?:\/\/[^\s]+$/i.test(String(value || ''));
+    }
+    function openMessageWebPreview(info) {
+        if (!gitDiffViewer || !gitViewerPreviewHost || !info || !isHttpUrl(info.url)) return false;
+        viewerMode = 'preview';
+        var gen = beginViewerRequest();
+        releaseFileViewerModel();
+        releaseDiffViewerModels();
+        clearViewerActions();
+        clearArtifactPreview();
+        showViewer();
+        var labelKey = info.action === 'media-card' ? 'chat.media_preview' : 'chat.web_preview';
+        if (gitViewerLabel) gitViewerLabel.textContent = GourdI18n.t(labelKey);
+        if (gitViewerFile) gitViewerFile.textContent = info.url;
+        var stage = document.createElement('div');
+        stage.className = 'git-viewer-preview-stage';
+        var media;
+        if (info.kind === 'video' || info.kind === 'audio') {
+            media = document.createElement(info.kind);
+            media.className = 'git-viewer-preview-media';
+            media.setAttribute('controls', '');
+            media.src = info.url;
+        } else {
+            media = document.createElement('iframe');
+            media.className = 'git-viewer-preview-frame';
+            media.setAttribute('referrerpolicy', 'no-referrer');
+            media.src = info.url;
+        }
+        media.setAttribute('title', info.url);
+        if (media.tagName === 'IFRAME') {
+            /* 「在浏览器打开」常驻，不做「探测到空白才露出」：
+               站点用 X-Frame-Options / CSP frame-ancestors 拒绝嵌入时，Chromium 在
+               iframe 里渲染的是跨源错误页，父文档读 contentDocument 直接抛
+               SecurityError（catch 里只能置 false），而 iframe 本身又不会派发
+               error 事件 —— 旧实现两个探测都落空，被拒站点永远是空白且无出路。
+               常驻按钮成本几乎为零，且用户随时需要它。 */
+            var fallback = document.createElement('button');
+            fallback.type = 'button';
+            fallback.className = 'git-viewer-preview-fallback';
+            fallback.textContent = GourdI18n.t('chat.open_external');
+            fallback.addEventListener('click', function () {
+                if (typeof window.openExternalUrl === 'function' && window.openExternalUrl(info.url)) return;
+                try { window.open(info.url, '_blank', 'noopener,noreferrer'); } catch (eOpen) { /* 打不开就停在预览页 */ }
+            });
+            stage.appendChild(fallback);
+        } else {
+            /* 直链媒体加载失败（404 / 跨域不给 Range）必须显式报错，不能静默白屏。
+               过代次门禁：慢失败不得盖掉用户后来切到的 Monaco 内容。 */
+            media.addEventListener('error', function () {
+                if (viewerStale(gen)) return;
                 showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
             });
+        }
+        stage.appendChild(media);
+        gitViewerPreviewHost.innerHTML = '';
+        gitViewerPreviewHost.appendChild(stage);
+        gitViewerPreviewHost.style.display = 'flex';
+        if (gitViewerMsg) gitViewerMsg.style.display = 'none';
+        if (gitViewerInfoBar) gitViewerInfoBar.style.display = 'none';
+        if (gitViewerFileHost) gitViewerFileHost.style.display = 'none';
+        if (gitViewerDiffHost) gitViewerDiffHost.style.display = 'none';
+        return true;
+    }
+
+    /* 消息链接走不通时的可见失败页（预览宿主不可用 / 路径折不回工作区 / IPC 桥缺失）。
+       【为什么必须有】app-ui.js 的守卫已经 preventDefault 掉了点击，若这里再什么都不做，
+       用户看到的就是「点了链接毫无反应」。全端禁 toast（2026-12-15 用户明令），
+       所以唯一合规的反馈是查看器里的错误占位。 */
+    function showMessageLinkError() {
+        if (!gitDiffViewer || !gitViewerPreviewHost) return false;
+        viewerMode = 'preview';
+        beginViewerRequest();
+        releaseFileViewerModel();
+        releaseDiffViewerModels();
+        clearViewerActions();
+        showViewer();
+        if (gitViewerLabel) gitViewerLabel.textContent = GourdI18n.t('chat.web_preview');
+        if (gitViewerFile) gitViewerFile.textContent = '';
+        showPreviewMsg(GourdI18n.t('code.preview_load_failed'), true);
+        return true;
     }
 
     // 暴露全局（供 app-filer.js / app-message.js / app-file-changes.js 调用）
@@ -1645,6 +1743,8 @@
     window.openUnifiedDiffViewer = openUnifiedDiffViewer;
     window.openRunChangesViewer = openRunChangesViewer;
     window.openArtifactPreview = openArtifactPreview;
+    window.openMessageWebPreview = openMessageWebPreview;
+    window.showMessageLinkError = showMessageLinkError;
     window.closeDiffViewer = closeDiffViewer;
     window.guessLang = guessLang;
 })();

@@ -1,8 +1,11 @@
 package middleware
 
 import (
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/service/slidercaptcha"
@@ -13,8 +16,13 @@ import (
 // CaptchaTicketParam 受保护接口读取一次性滑块票据的参数名（query 或 JSON body）。
 const CaptchaTicketParam = "captcha_ticket"
 
-type turnstileCheckResponse struct {
-	Success bool `json:"success"`
+// turnstileClient 对齐上游 rc.53 加固：10s 超时、不跟随重定向，
+// 避免 Cloudflare 端点异常时挂死请求或被重定向带偏。
+var turnstileClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
 // CaptchaCheck 统一人机校验入口：按 common.CaptchaProvider 分派。
@@ -48,12 +56,30 @@ func CaptchaCheck(purpose slidercaptcha.TicketPurpose) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if common.TurnstileCheckEnabled {
+		common.OptionMapRWMutex.RLock()
+		enabled := common.TurnstileCheckEnabled
+		common.OptionMapRWMutex.RUnlock()
+		if enabled {
 			c.Header("X-Captcha-Provider", common.CaptchaProviderTurnstile)
 			turnstileVerify(c)
 			return
 		}
 		c.Next()
+	}
+}
+
+// TurnstileCheck 仅校验 Cloudflare Turnstile 的精简入口（上游 rc.53 形态）。
+// 业务路由一律使用 CaptchaCheck；此入口保留给只支持 Turnstile 的调用方与测试。
+func TurnstileCheck() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		common.OptionMapRWMutex.RLock()
+		enabled := common.TurnstileCheckEnabled
+		common.OptionMapRWMutex.RUnlock()
+		if !enabled {
+			c.Next()
+			return
+		}
+		turnstileVerify(c)
 	}
 }
 
@@ -80,42 +106,52 @@ func captchaTicketFromBody(c *gin.Context) string {
 }
 
 func turnstileVerify(c *gin.Context) {
-	response := c.Query("turnstile")
-	if response == "" {
+	common.OptionMapRWMutex.RLock()
+	secret := common.TurnstileSecretKey
+	common.OptionMapRWMutex.RUnlock()
+	token := strings.TrimSpace(c.Query("turnstile"))
+	if token == "" {
 		common.ApiErrorT(c, "Turnstile token is empty")
 		c.Abort()
 		return
 	}
-	rawRes, err := http.PostForm("https://challenges.cloudflare.com/turnstile/v0/siteverify", url.Values{
-		"secret":   {common.TurnstileSecretKey},
-		"response": {response},
-		"remoteip": {c.ClientIP()},
-	})
-	if err != nil {
-		common.SysLog(err.Error())
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		c.Abort()
-		return
-	}
-	defer rawRes.Body.Close()
-	var res turnstileCheckResponse
-	err = common.DecodeJson(rawRes.Body, &res)
-	if err != nil {
-		common.SysLog(err.Error())
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
-		c.Abort()
-		return
-	}
-	if !res.Success {
+	if !verifyTurnstile(c, secret, token) {
 		common.ApiErrorT(c, "Turnstile verification failed, please refresh and try again!")
 		c.Abort()
 		return
 	}
 	c.Next()
+}
+
+// verifyTurnstile 对齐上游 rc.53：空密钥/超长 token 直接拒绝；带请求上下文、
+// 限流响应体大小；网络细节只进系统日志，不回给客户端。
+func verifyTurnstile(c *gin.Context, secret, token string) bool {
+	if strings.TrimSpace(secret) == "" || len(token) > 2048 {
+		return false
+	}
+	form := url.Values{
+		"secret":   {secret},
+		"response": {token},
+		"remoteip": {c.ClientIP()},
+	}
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost,
+		"https://challenges.cloudflare.com/turnstile/v0/siteverify", strings.NewReader(form.Encode()))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := turnstileClient.Do(req)
+	if err != nil {
+		common.SysError(common.LogText("Turnstile verification request failed"))
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		common.SysError(common.LogText("Turnstile verification returned HTTP %d", resp.StatusCode))
+		return false
+	}
+	var result struct {
+		Success bool `json:"success"`
+	}
+	return common.DecodeJsonBody(io.LimitReader(resp.Body, 64<<10), &result) == nil && result.Success
 }

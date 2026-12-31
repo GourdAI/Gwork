@@ -144,7 +144,7 @@ test('★ 问答记录 qa-record 同口径：收口运行批次、自身常驻�
     assert.equal(header.getAttribute('data-batch-state'), 'closed');
 });
 
-test('★ 交互卡之后的过程行开新批次（多折叠组边界语义与智能体卡一致）', () => {
+test('★ 交互卡之后的过程行开新批次（交互卡是硬边界；智能体卡自 2026-12 起已入批，不再切断）', () => {
     const b = mkBubble();
     const sess = mkSess(b);
     const t1 = el('div', ['tool-card']);
@@ -537,4 +537,39 @@ test('★ noteBatchInsert 交互卡分支：宿主判定下放模块（卡内 ag
     assert.equal(header.getAttribute('data-batch-state'), 'closed', '卡内审批卡同样收口批次');
     assert.ok(!hitl._classes.has('turn-batch-collapsed'), '卡内审批卡绝不能被折叠隐藏');
     assert.ok(mirrors.every(f => fs.existsSync(f)), '镜像文件应存在');
+});
+
+/* 【2026-12-30 codereview · P0 第二层】卡内交互卡必须让【宿主卡体】本身可见。
+   上面的用例只钉住「宿主智能体卡行不被批次/整轮折叠」——但 .agent-card-body 默认
+   display:none，只有用户手点 header（agentCardToggle 切 .expanded）才 display:block。
+   子代理派发需授权工具时审批卡正是落在卡体里 ⇒ 宿主行虽然常驻，卡体仍是 display:none
+   ⇒ 批准/拒绝按钮依旧看不到、点不到，任务照样卡死。探针实测（假 DOM 真跑模块）：
+   收口后 agent collapsed=false / hitl collapsed=false / agent expanded=false，
+   三者全「正常」而按钮不可见 —— 此前所有用例都绿。
+   修法是 CSS :has()（本文件已有 17 处在用），故这里钉【CSS 形状】而不是 JS：
+   ① 选择器必须同时覆盖 isInteractiveCard 的两个分支（.tool-card.hitl-pending / .qa-record）；
+   ② 必须是 `> .agent-card-body` 直接子级（不误伤嵌套）；
+   ③ 必须声明 display:block（不能靠 !important 之外的花样，且不能被 :empty 规则压掉）。 */
+test('★ 卡内交互卡必须强制宿主卡体可见（否则审批按钮在 display:none 的卡体里，P0）', () => {
+    const css = fs.readFileSync(path.join(desktop, 'ui', 'css', 'app.css'), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '');
+    const rules = css.match(/[^{}]+\{[^{}]*\}/g) || [];
+    const hits = rules.filter(r => {
+        const sel = r.slice(0, r.indexOf('{')).trim().replace(/\s+/g, ' ');
+        return /\.agent-card:has\(/.test(sel) && />\s*\.agent-card-body/.test(sel);
+    });
+    assert.ok(hits.length > 0, '缺少「宿主智能体卡含交互卡 ⇒ 卡体可见」的 :has() 规则');
+    const joined = hits.join('\n');
+    assert.match(joined, /:has\(\.tool-card\.hitl-pending\)/,
+        '必须覆盖待审批 HITL 卡（isInteractiveCard 分支一）');
+    assert.match(joined, /:has\(\.qa-record\)/,
+        '必须覆盖问答记录（isInteractiveCard 分支二）');
+    assert.match(joined, /display:\s*block/,
+        '必须把卡体放开为 display:block，否则审批按钮不可见');
+    /* 反向锁：不得用「给所有 agent-card-body 默认 display:block」这种破坏折叠语义的做法。 */
+    const base = rules.find(r => /^ \.agent-card-body\s*\{/.test(' ' + r.slice(0, r.indexOf('{')).trim())
+        || r.slice(0, r.indexOf('{')).trim() === '.agent-card-body');
+    assert.ok(base, '基础 .agent-card-body 规则应存在');
+    assert.match(base, /display:\s*none/,
+        '基础 .agent-card-body 必须仍是 display:none（默认折叠语义不得被破坏）');
 });

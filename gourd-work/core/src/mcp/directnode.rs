@@ -201,7 +201,11 @@ fn pick_bin(pkg: &serde_json::Value, name: &str) -> Option<String> {
                 return Some(v.to_string());
             }
             if map.len() == 1 {
-                return map.values().next().and_then(|v| v.as_str()).map(String::from);
+                return map
+                    .values()
+                    .next()
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
             }
             None
         }
@@ -444,13 +448,22 @@ mod tests {
 
     #[test]
     fn spec_parsing_handles_scoped_and_versioned_names() {
-        assert_eq!(split_spec("figma-developer-mcp"), Some(("figma-developer-mcp".into(), None)));
-        assert_eq!(split_spec("pkg@1.2.3"), Some(("pkg".into(), Some("1.2.3".into()))));
+        assert_eq!(
+            split_spec("figma-developer-mcp"),
+            Some(("figma-developer-mcp".into(), None))
+        );
+        assert_eq!(
+            split_spec("pkg@1.2.3"),
+            Some(("pkg".into(), Some("1.2.3".into())))
+        );
         assert_eq!(
             split_spec("@cloudbase/npm-launcher@1.3.0"),
             Some(("@cloudbase/npm-launcher".into(), Some("1.3.0".into())))
         );
-        assert_eq!(split_spec("@scope/name"), Some(("@scope/name".into(), None)));
+        assert_eq!(
+            split_spec("@scope/name"),
+            Some(("@scope/name".into(), None))
+        );
         assert_eq!(split_spec("./local.js"), None);
         assert_eq!(split_spec("C:\\pkg"), None);
         assert_eq!(split_spec("a b"), None);
@@ -463,7 +476,11 @@ mod tests {
         // 第二个裸参数像包名 → 判定多包形态，回退 npx
         assert!(rewrite_with(
             &root,
-            &args(&["-y", "@cloudbase/npm-launcher@1.3.0", "@cloudbase/cloudbase-mcp@latest"]),
+            &args(&[
+                "-y",
+                "@cloudbase/npm-launcher@1.3.0",
+                "@cloudbase/cloudbase-mcp@latest"
+            ]),
             fake_node
         )
         .is_none());
@@ -473,18 +490,31 @@ mod tests {
     fn unknown_leading_flags_fall_back() {
         let root = tmp_root("flags");
         install_pkg(&root, "h1", "figma-developer-mcp", "1.0.0", "dist/bin.js");
-        assert!(rewrite_with(&root, &args(&["--call", "figma-developer-mcp"]), fake_node).is_none());
+        assert!(
+            rewrite_with(&root, &args(&["--call", "figma-developer-mcp"]), fake_node).is_none()
+        );
         assert!(rewrite_with(&root, &args(&["-p", "figma-developer-mcp"]), fake_node).is_none());
     }
 
     #[test]
     fn cached_package_is_rewritten_to_node_plus_bin_entry() {
         let root = tmp_root("hit");
-        let pkg_dir = install_pkg(&root, "e05028111420be70", "figma-developer-mcp", "1.2.3", "dist/bin.js");
+        let pkg_dir = install_pkg(
+            &root,
+            "e05028111420be70",
+            "figma-developer-mcp",
+            "1.2.3",
+            "dist/bin.js",
+        );
         let node = fake_node("node");
         let direct = rewrite_with(
             &root,
-            &args(&["-y", "figma-developer-mcp@1.2.3", "--figma-api-key=k", "--stdio"]),
+            &args(&[
+                "-y",
+                "figma-developer-mcp@1.2.3",
+                "--figma-api-key=k",
+                "--stdio",
+            ]),
             |_| node.clone(),
         )
         .expect("应命中缓存并改写");
@@ -520,12 +550,20 @@ mod tests {
         let pkg_dir = root.join("h1").join("node_modules").join("pkg");
         std::fs::write(pkg_dir.join("dist/bin.exe"), b"x").unwrap();
         let manifest = serde_json::json!({"name":"pkg","version":"1.0.0","bin":"dist/bin.exe"});
-        std::fs::write(pkg_dir.join("package.json"), serde_json::to_string(&manifest).unwrap()).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
         assert!(rewrite_with(&root, &args(&["-y", "pkg"]), fake_node).is_none());
 
         // bin 指向不存在的文件 → 回退
         let manifest = serde_json::json!({"name":"pkg","version":"1.0.0","bin":"dist/nope.js"});
-        std::fs::write(pkg_dir.join("package.json"), serde_json::to_string(&manifest).unwrap()).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
         assert!(rewrite_with(&root, &args(&["-y", "pkg"]), fake_node).is_none());
     }
 
@@ -541,9 +579,15 @@ mod tests {
             "version": "1.0.0",
             "bin": {"pkg": "dist/main.js", "other": "dist/other.js"}
         });
-        std::fs::write(pkg_dir.join("package.json"), serde_json::to_string(&manifest).unwrap()).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
         let direct = rewrite_with(&root, &args(&["-y", "pkg"]), fake_node).expect("同名键应命中");
-        assert!(direct.args[0].ends_with("dist/main.js") || direct.args[0].ends_with("dist\\main.js"));
+        assert!(
+            direct.args[0].ends_with("dist/main.js") || direct.args[0].ends_with("dist\\main.js")
+        );
 
         // 两个键且没有同名键 → 不猜，回退
         let manifest = serde_json::json!({
@@ -551,7 +595,11 @@ mod tests {
             "version": "1.0.0",
             "bin": {"a": "dist/main.js", "b": "dist/other.js"}
         });
-        std::fs::write(pkg_dir.join("package.json"), serde_json::to_string(&manifest).unwrap()).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
         assert!(rewrite_with(&root, &args(&["-y", "pkg"]), fake_node).is_none());
     }
 
@@ -562,6 +610,9 @@ mod tests {
         let dir = tmp_root("nodeshim2");
         let shim = dir.join("node.cmd");
         std::fs::write(&shim, b"@echo off").unwrap();
-        assert!(rewrite_with(&root, &args(&["-y", "pkg"]), |_| shim.to_string_lossy().into_owned()).is_none());
+        assert!(rewrite_with(&root, &args(&["-y", "pkg"]), |_| shim
+            .to_string_lossy()
+            .into_owned())
+        .is_none());
     }
 }

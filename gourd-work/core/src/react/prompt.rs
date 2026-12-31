@@ -264,6 +264,36 @@ pub fn reply_language_anchor(settings: &Settings) -> String {
 /// 截掉。哨兵是这个附录唯一的身份标识，正常内容不会包含它。
 pub const RECENCY_APPENDIX_SENTINEL: &str = "\n<!-- gwork:recency-appendix -->\n";
 
+/// 一次性文件的落点规则，拼在 base prompt 之后、技能清单之前。
+///
+/// 【2026-12-31 用户报障「临时创建的任务文件还是会落在项目主空间，提交前要删半天」】
+///
+/// 之前的修复只做了**隐藏**：`.tmp_*` 这类命名不进变更面板，删掉的临时文件也不再
+/// 显示成 ADDED。但文件本身还在项目根目录里，`git status` 照样列出来，提交前还是
+/// 得一个个手动删。根因是模型根本没有一个「临时文件该放哪」的约定——工作区就是它
+/// 的当前目录，探针脚本、诊断输出、中间转储自然落在根上。
+///
+/// 所以这里给每次运行一个**私有目录**并写进提示词：临时文件只能进这个目录，任务
+/// 收尾时内核整目录删除（见 `session::remove_run_scratch`）。目录在会话存储里，
+/// 不在项目树内；没有会话存储的调用方（CLI / ACP）回落到 `<workspace>/.gwork/scratch`，
+/// 而 `.gwork` 本身已被 gitignore 与变更账本排除。
+///
+/// 只约束**一次性**文件：任务要求交付的产物（代码、文档、配置）仍写在项目该在的位置。
+pub fn scratch_dir_rule(dir: &Path) -> String {
+    format!(
+        "\n## Scratch files\n\
+         Throwaway files — probe scripts, one-off diagnostics, intermediate dumps, \
+         anything the task did not ask you to deliver — go ONLY in this directory, \
+         which is private to this run and deleted automatically when the run ends:\n\
+         {dir}\n\
+         Never create them at the workspace root or elsewhere in the project: they \
+         show up in `git status` and the user has to delete them by hand before every \
+         commit. Files the task asked for (code, docs, config) still go where the \
+         project keeps them.\n",
+        dir = dir.display(),
+    )
+}
+
 /// 剥掉 system message 尾部上一次拼上去的「近因附录」（哨兵 + tool roster + 尾锚点）。
 ///
 /// 幂等：`strip(strip(x)) == strip(x)`，因此无论恢复多少次，附录都只会剩一份。
@@ -377,11 +407,19 @@ screen and drive their mouse and keyboard. Their whole desktop is in scope, so s
 inside what the task actually needs.\n\n\
 - Coordinates come from the screenshot image, in that image's pixels, origin at its \
   top-left corner. Pass them through unchanged — never scale, adjust or convert them.\n\
-- Take a screenshot, plan every action you can already see, run those, then take one \
-  more to verify. Screenshots cost real tokens; one screenshot per action is the \
-  expensive way to work.\n\
-- A click or key only means the input was delivered, not that the app reacted. \
-  Verify with a screenshot before concluding anything worked.\n\
+- Clicks, drags and scrolls already move the pointer along a short timed path. Do not \
+  call `mouse_move` before a click at the same point, and do not hand-roll a drag as a \
+  series of moves — apps that check the pointer path still see the path.\n\
+- `screenshot` captures the foreground window. Call `list_windows` first when you do \
+  not know which window is in front, and pass `scope: \"desktop\"` only when the target \
+  is outside that window.\n\
+- A batch of clicks, drags, scrolls or typing returns one verification image on the \
+  last action that succeeded. Do not call `screenshot` after every action. Plan every \
+  action you can already see, run them, then look at that image. If the image you get \
+  back does not show what you expected, the screen moved on its own — take a fresh \
+  `screenshot` rather than trusting coordinates from an older image.\n\
+- A click or key only means the input was delivered, not that the app reacted. Read \
+  the verification image before concluding anything worked.\n\
 - If a screenshot is refused because it is stale, the display changed, or the desktop \
   is locked, take a fresh one — do not reuse old coordinates.\n\
 - Typing goes to whatever has keyboard focus. Click the field first.\n\
@@ -1109,6 +1147,19 @@ mod tests {
     /// WHY: 用户报障「有时回答最后会输出【上一轮实际执行的工具记录】这种，不需要输出
     /// 这种」。结构侧已由「记录不再进 ASSISTANT 正文 + 输出侧剥离」根治，这条规则是
     /// 从源头告诉模型注入文本不属于它的回复。措辞缺失时它会被静默退化成无。
+    /// 一次性文件规则必须点名私有目录，并明确禁止落在项目根。
+    ///
+    /// 缺了目录，模型无从知道该写到哪，规则就退化成一句没人遵守的劝告——这正是
+    /// 「临时文件还是出现在项目主空间」反复出现的原因。
+    #[test]
+    fn scratch_dir_rule_names_the_private_dir_and_forbids_the_root() {
+        let rule = scratch_dir_rule(Path::new("/sessions/s1/scratch/run-9"));
+        assert!(rule.contains("/sessions/s1/scratch/run-9"), "{rule}");
+        assert!(rule.contains("workspace root"), "{rule}");
+        assert!(rule.contains("git status"), "{rule}");
+        assert!(rule.contains("## Scratch files"), "{rule}");
+    }
+
     #[test]
     fn engine_injection_rule_is_wired_into_the_system_prompt() {
         let s = Settings::default();

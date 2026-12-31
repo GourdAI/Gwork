@@ -328,6 +328,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// PAT presented in Authorization is audited as session_required instead of
 	// logging an undeclared-route error.
 	"GET /api/gwork/devices":              accessTokenSessionRule,
+	"GET /api/gwork/ice":                  accessTokenSessionRule,
 	"DELETE /api/gwork/devices/:deviceId": accessTokenSessionRule,
 	"GET /api/gwork/device/link":          accessTokenSessionRule,
 	"GET /api/gwork/link":                 accessTokenSessionRule,

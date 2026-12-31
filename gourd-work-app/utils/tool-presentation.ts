@@ -4,7 +4,8 @@
  * 用户报障「移动端图标等和 PC 不一致」的根因：移动端所有工具共用一个齿轮
  * rice-icon + 裸英文工具名。这里移植 PC 的三件套：
  *  1) TOOL_I18N_KEY：注册名（含别名族）→ chat.tool_* 本地化键；
- *  2) toolIconSvg：17 类工具专属线性 SVG（与 PC TOOL_ICON 逐字同源）+ 扳手兜底；
+ *  2) toolIconSvg：与 PC TOOL_ICON 逐字同源的线性 SVG（含电脑控制 17 个）+ 扳手兜底；
+ *     别名（skilllist / list_mcp_tools）没有自己的 SVG，按同一 chat.tool_* 键回落到主图标；
  *  3) resolveToolLabel：裸名提取 + 本地化 + bash「终端命令」名词覆盖。
  *
  * SVG 渲染：uni-app x 的 image 支持 data-uri SVG（app-md-text 公式渲染同款），
@@ -38,7 +39,17 @@ const TOOL_I18N_KEY: Map<string, string> = new Map<string, string>([
 	['ask_user', 'chat.tool_ask_user'],
 	['add_model', 'chat.tool_config'], ['add_mcp_server', 'chat.tool_config'], ['add_api_server', 'chat.tool_config'],
 	['now', 'chat.tool_clock'],
-	['create_plan', 'chat.tool_plan'], ['update_plan_progress', 'chat.tool_plan_progress'], ['revise_plan', 'chat.tool_plan_revise']
+	['create_plan', 'chat.tool_plan'], ['update_plan_progress', 'chat.tool_plan_progress'], ['revise_plan', 'chat.tool_plan_revise'],
+	/* 电脑控制族：与 PC TOOL_I18N_KEY / computer.rs COMPUTER_TOOL_NAMES 对齐。
+	   协议名保持英文，展示名走 chat.tool_*。漏一个，工具行/心跳/授权卡就露出 screenshot。 */
+	['list_windows', 'chat.tool_list_windows'], ['screenshot', 'chat.tool_screenshot'], ['cursor_position', 'chat.tool_cursor_position'],
+	['left_click', 'chat.tool_left_click'], ['right_click', 'chat.tool_right_click'],
+	['middle_click', 'chat.tool_middle_click'], ['double_click', 'chat.tool_double_click'],
+	['triple_click', 'chat.tool_triple_click'], ['mouse_move', 'chat.tool_mouse_move'],
+	['left_click_drag', 'chat.tool_left_click_drag'], ['left_mouse_down', 'chat.tool_left_mouse_down'],
+	['left_mouse_up', 'chat.tool_left_mouse_up'], ['scroll', 'chat.tool_scroll'],
+	['type', 'chat.tool_type'], ['key', 'chat.tool_key'], ['hold_key', 'chat.tool_hold_key'],
+	['wait', 'chat.tool_wait'], ['stop_computer_control', 'chat.tool_stop_computer']
 ])
 
 /* 与 PC TOOL_ICON 逐字同源的 16×16 线性 SVG（stroke=currentColor 占位，渲染时替换） */
@@ -59,7 +70,26 @@ const TOOL_ICON: Map<string, string> = new Map<string, string>([
 	['skill', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m8 2 1.1 2.2 2.4.3-1.7 1.7.4 2.4L8 7.5 5.8 8.6l.4-2.4-1.7-1.7 2.4-.3zM3 10.5h10M4.5 13h7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></svg>'],
 	['task', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="5" r="2.5" stroke="currentColor" stroke-width="1.2"/><path d="M3.5 13c.4-2.2 2-3.5 4.5-3.5s4.1 1.3 4.5 3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'],
 	['multitask', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="5" cy="5" r="2" stroke="currentColor" stroke-width="1.1"/><circle cx="11" cy="5" r="2" stroke="currentColor" stroke-width="1.1"/><path d="M2.5 12c.3-1.6 1.2-2.5 2.5-2.5s2.2.9 2.5 2.5M8.5 12c.3-1.6 1.2-2.5 2.2-2.5 1.3 0 2.2.9 2.8 2.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'],
-	['generate', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m8 2 .8 4.2L13 7l-4.2.8L8 12l-.8-4.2L3 7l4.2-.8zM12.5 11.5l.3 1.5 1.5.3-1.5.3-.3 1.4-.3-1.4-1.5-.3 1.5-.3z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>']
+	['generate', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m8 2 .8 4.2L13 7l-4.2.8L8 12l-.8-4.2L3 7l4.2-.8zM12.5 11.5l.3 1.5 1.5.3-1.5.3-.3 1.4-.3-1.4-1.5-.3 1.5-.3z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>'],
+	/* 与 PC TOOL_ICON 逐字同源。点击类不靠图标区分左右键，那一层由文案承担。 */
+	['list_windows', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="9" height="7" rx="1.2" stroke="currentColor" stroke-width="1.2"/><path d="M5 13h8.5a.5.5 0 0 0 .5-.5V6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'],
+	['screenshot', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2"/><path d="M6 13h4M8 11v2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>'],
+	['cursor_position', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['left_click', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['right_click', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['middle_click', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['double_click', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['triple_click', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['mouse_move', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['left_click_drag', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M11 11.5h3M12.5 10v3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'],
+	['left_mouse_down', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['left_mouse_up', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3.2 2.4 9.2 4.2-4.1 1.3-1.3 4.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'],
+	['scroll', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5v11M5.2 5 8 2.5 10.8 5M5.2 11 8 13.5 10.8 11" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'],
+	['type', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="4" width="12" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2"/><path d="M4.5 9.5h1.2M7.4 9.5h1.2M10.3 9.5h1.2M6 7h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'],
+	['key', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="4" width="12" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2"/><path d="M4.5 9.5h1.2M7.4 9.5h1.2M10.3 9.5h1.2M6 7h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'],
+	['hold_key', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="4" width="12" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2"/><path d="M4.5 9.5h1.2M7.4 9.5h1.2M10.3 9.5h1.2M6 7h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>'],
+	['wait', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.2"/><path d="M8 5v3.2l2 1.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'],
+	['stop_computer_control', '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.2"/><rect x="6" y="6" width="4" height="4" rx="0.6" stroke="currentColor" stroke-width="1.1"/></svg>']
 ])
 const DEFAULT_TOOL_ICON = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m9.2 2.2 4.6 4.6-2.1 2.1-1.1-1.1-4.4 4.4-2.2.2.2-2.2 4.4-4.4-1.1-1.1z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>'
 
@@ -116,11 +146,32 @@ function svgToUri(svg: string, color: string): string {
 	return uri
 }
 
+/** 图标按展示族回落：skilllist / list_mcp_tools 这类别名没有自己的 SVG，
+ *  但和 skill / mcp 共用同一个 chat.tool_* 键。不回落就会落到默认扳手，
+ *  和 PC「同一能力共用一个图标」的口径分叉。 */
+function iconSvg(bare: string): string {
+	const direct: string | undefined = TOOL_ICON.get(bare)
+	if (direct != null) return direct
+	const key: string | undefined = TOOL_I18N_KEY.get(bare)
+	if (key != null) {
+		const keys: string[] = Array.from(TOOL_I18N_KEY.keys())
+		const n: number = keys.length
+		for (let i: number = 0; i < n; i++) {
+			const name: string = keys[i]
+			if (TOOL_I18N_KEY.get(name) === key) {
+				const sibling: string | undefined = TOOL_ICON.get(name)
+				if (sibling != null) return sibling
+			}
+		}
+	}
+	return DEFAULT_TOOL_ICON
+}
+
 /** 工具行图标 data-uri（PC TOOL_ICON 同源 SVG，按主题/状态着色）。
  *  dark：暗色主题；live：运行中（accent 绿，PC .tool-type-icon streaming 同款）。 */
 export function toolIconUri(toolName: string, toolTitle: string, dark: boolean, live: boolean): string {
 	const bare: string = bareToolName(toolName, toolTitle)
-	const svg: string = TOOL_ICON.get(bare) ?? DEFAULT_TOOL_ICON
+	const svg: string = iconSvg(bare)
 	const color: string = live ? '#10b981' : (dark ? '#9ca3af' : '#6b7280')
 	return svgToUri(svg, color)
 }

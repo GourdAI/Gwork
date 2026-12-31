@@ -20,6 +20,7 @@ import { Link } from '@tanstack/react-router'
 import { Fragment } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { HtmlContent } from '@/components/html-content'
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { GWORK_GITEE_URL, GWORK_GITHUB_URL } from '@/lib/repo-links'
@@ -154,9 +155,10 @@ export function Footer(props: FooterProps) {
     return (
       <footer className={cn('gw-footer', props.className)}>
         <div className='gw-footer-inner'>
-          <div
+          <HtmlContent
+            variant='embedded'
+            content={footerHtml}
             className='custom-footer gw-footer-custom'
-            dangerouslySetInnerHTML={{ __html: footerHtml }}
           />
           <div className='gw-footer-copy'>
             <LegalLinks />
@@ -186,10 +188,10 @@ export function Footer(props: FooterProps) {
 
         <nav className='gw-footer-links'>
           {isDemoSiteMode
-            ? columns.map((column, index) => (
-                <Fragment key={index}>
-                  {column.links.map((link, linkIndex) => (
-                    <FooterLinkItem key={linkIndex} link={link} />
+            ? columns.map((column) => (
+                <Fragment key={column.title}>
+                  {column.links.map((link) => (
+                    <FooterLinkItem key={link.href} link={link} />
                   ))}
                 </Fragment>
               ))

@@ -2238,6 +2238,10 @@
         // 与各处 `if (!inChatMode) switchToChatMode()` 会被短路，
         // 导致从本视图切回聊天时 #chatView 拿不回 .active（主区停留在自动化页 = 白屏）。
         window.inChatMode = false;
+        // A hidden chat is no longer an active session view. Release its DOM
+        // while background streams continue into the gate, not only after the
+        // user happens to open another conversation.
+        if (typeof evictInactiveSessions === 'function') evictInactiveSessions();
 
         // 关掉可能打开的设置浮层（浮层为高 z-index 遮罩，会盖住本视图）
         if (typeof window.closeSettings === 'function') window.closeSettings();

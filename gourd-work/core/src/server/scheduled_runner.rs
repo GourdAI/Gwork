@@ -11,9 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::AppState;
 use crate::llm::ChatMessage;
-use crate::scheduled_task::ScheduledTask;
 use crate::protocol::Frame;
 use crate::react::{ReActAgent, ReActConfig};
+use crate::scheduled_task::ScheduledTask;
 
 /// `running` 的兜底复位：本函数有「未配模型 / 提前 return / 正常结束 / 中途 panic」
 /// 多条出口，正常出口由 `record_run` 清标记；其余出口（尤其是 panic —— tokio 在
@@ -175,7 +175,9 @@ pub async fn execute_scheduled_task(
                     run_id,
                     status: "error".into(),
                     stop_reason: "ERROR".into(),
-                    prompt: crate::scheduled_task::ScheduledScheduler::build_effective_prompt(&task),
+                    prompt: crate::scheduled_task::ScheduledScheduler::build_effective_prompt(
+                        &task,
+                    ),
                     answer: String::new(),
                     summary: "No model configured".into(),
                     goal_achieved: false,
@@ -336,7 +338,11 @@ pub async fn execute_scheduled_task(
     // 的 assistant 消息会被官方判 400（见 `session::stored_reasoning` 的 WHY）。
     let start_seq = seq_counter.load(std::sync::atomic::Ordering::SeqCst);
     let mut history: Vec<ChatMessage> = Vec::new();
-    if let Some(prev) = state.scheduled_scheduler.previous_run_detail(&task_id).await {
+    if let Some(prev) = state
+        .scheduled_scheduler
+        .previous_run_detail(&task_id)
+        .await
+    {
         history.push(ChatMessage::user(scheduled_carry_over_note(&prev)));
     }
     // 本轮指令排在注记**之后**：注记是 user 角色的引擎文本，排在最后会被模型当成本轮要
@@ -390,10 +396,16 @@ pub async fn execute_scheduled_task(
     };
     let system = crate::react::prompt::build_system_prompt(
         &settings,
-        &state.workspace.to_string_lossy(),
+        &run_workspace.to_string_lossy(),
         // 契约 §1.2：规则 5 条件注入（scheduled 任务与交互 run 同一判定源）。
         crate::react::prompt::ask_user_visible(&settings.permission),
-    ) + &skills_summary
+    ) + &crate::react::prompt::scratch_dir_rule(&crate::session::run_scratch_dir(
+        // 定时任务是真实会话，临时文件进它自己的存储目录，收尾时与交互路径同一处清理。
+        Some(&store.session_dir_pub(&session_id)),
+        &run_workspace,
+        &run_id,
+    ))
+        + &skills_summary
         + &crate::react::prompt::build_agent_roster(&state.workspace, &settings.permission);
     history.insert(0, ChatMessage::system(system));
 
@@ -476,13 +488,15 @@ pub async fn execute_scheduled_task(
         // Scheduled sessions are real sessions with their own storage; route
         // per-session artefacts there just like an interactive run does.
         root_session_dir: Some(session_dir.clone()),
-        session_dir: Some(session_dir),
+        // clone 而非移动：临时目录守卫还要用它（见下方 `RunScratchGuard::arm`）。
+        session_dir: Some(session_dir.clone()),
         model: model.clone(),
         settings: settings.clone(),
         access_mode,
         max_turns: settings.general.max_turns,
         // runId 还要用于「运行记录」落盘，这里 clone 一份给 ReAct（config 拿走所有权）
         run_id: run_id.clone(),
+        steer_runs: None,
         start_seq,
         hitl_approved: true, // scheduled tasks run without approval gates
         gate,
@@ -502,6 +516,13 @@ pub async fn execute_scheduled_task(
         resume_calibration: false,
     };
     let agent = ReActAgent::new(state.registry.clone());
+    // 与交互路径同一条守卫：await 之后的删除调用覆盖不了 panic，而定时任务的
+    // 执行体是 spawn 出去的，panic 在边界被吞掉，目录就会一直留在会话存储里。
+    let mut scratch_guard = crate::session::RunScratchGuard::arm(
+        config.session_dir.as_deref(),
+        &config.workspace,
+        &config.run_id,
+    );
     let cancel = CancellationToken::new();
     // 图片附件作为多模态输入挂在本轮 user 消息上（与交互路径同口径）。
     let history = if image_urls.is_empty() {
@@ -590,6 +611,11 @@ pub async fn execute_scheduled_task(
             | crate::react::StopReason::SuspendedQuestion
             | crate::react::StopReason::SuspendedHitl
     );
+    // 与交互路径同一处清理：定时任务的一次性文件同样进会话私有目录，收尾即删。
+    // 定时任务没有挂起恢复（问用户 / HITL 在这条路径上不会续跑同一段），所以
+    // 任何停机原因都是这次运行的终点。
+    scratch_guard.finish();
+
     if let Some(summary) = state
         .change_ledger
         .finish(&session_id, &config.run_id, clean)
@@ -871,7 +897,10 @@ mod carry_over_tests {
     fn carry_over_note_tolerates_a_sparse_detail() {
         let note = scheduled_carry_over_note(&json!({}));
         assert!(note.contains("上一次执行"), "缺字段也要有兜底文案: {note}");
-        assert!(!note.contains("错误："), "没有错误字段就不该出现错误行: {note}");
+        assert!(
+            !note.contains("错误："),
+            "没有错误字段就不该出现错误行: {note}"
+        );
     }
 
     /// 定时任务指令行首的 `/agent` 必须真的走直调委派，而不是被当成普通提示词。
@@ -1037,7 +1066,10 @@ mod carry_over_tests {
         );
 
         // 正例锁：必须走 previous_run_detail，且注记排在本轮指令之前。
-        let prev_detail = format!("{}.{}(&task_id)", "scheduled_scheduler", "previous_run_detail");
+        let prev_detail = format!(
+            "{}.{}(&task_id)",
+            "scheduled_scheduler", "previous_run_detail"
+        );
         assert!(
             compact.contains(&prev_detail),
             "必须走 previous_run_detail（严格最近一次，带状态/错误/工具轨迹）"

@@ -118,6 +118,12 @@
     var APP_SCRIPTS = [
         '/js/app-base.js',
         '/js/app-tool-presentation.js',
+        '/js/app-dom-park.js',               // 隐藏正文 DOM 停泊；必须早于折叠与消息写入方
+        /* 消息流高频交互的全局委托层（2026-12-30 内存治理）：把「每张卡/每按钮一份监听器」
+           换成 document 上一份委托（实测 jsEventListeners 2,479 → 17,792）。
+           必须早于所有建卡/建按钮方（app-turn-display / app-message），
+           动作表由 app-message.js 末尾登记，缺项时委托层静默跳过。 */
+        '/js/app-event-delegate.js',
         '/js/app-turn-display.js',       // 统一展现折叠（批次折叠 + 整轮 Compact 合一，UMD 可测；须在 app-message/app-streaming 之前）
         '/js/message-queue.js',
         /* iframe 外链守卫：内容区 HTML 预览（app-message.js / app-gitdiff.js 的 srcdoc
@@ -137,6 +143,7 @@
         '/js/app-gitdiff.js',
         '/js/app-file-changes.js',
         '/js/app-streaming.js',
+        '/js/app-lazy-turn.js',           // 已结束 run 过程 DOM 惰性卸载与按需回放；依赖实时/回放接口
         '/js/app-bg-tasks.js',           // 右栏「后台任务」分区：帧由 app-streaming.js 喂入（GourdBgTasks.onFrame），须在其之后；样式 bg-tasks.css
         '/js/app-access-mode.js',
         /* 输入框共享能力层（连接器清单/渲染 + 电脑控制风险确认）：聊天页选择器与定时任务页

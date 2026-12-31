@@ -231,6 +231,21 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub call_type: String,
     pub function: FunctionCall,
+    /// Gemini `thoughtSignature` for this call's part, exactly as the model
+    /// returned it.
+    ///
+    /// 【Gemini 3+ 协议要求】`thoughtSignature` 是 part 级的**协议状态**：模型在
+    /// 产出 `functionCall` 时把它一起发回，Gemini 3 及以后要求下一个请求把同一个
+    /// part 连同这个签名**原样**带回去，缺失就 400
+    /// `Function call is missing a thought_signature in functionCall parts`
+    /// （见 `llm::dialect::gemini_body`）。因此它必须挂在**这条调用**上跟着走，
+    /// 不能塞进任何按轮聚合的缓冲区——签名不能挪到别的 part 上，也不能合并。
+    ///
+    /// 只在 Gemini 方言里读写；其它方言从不填它，`skip_serializing_if` 保证
+    /// OpenAI / Anthropic / Responses 的 wire 逐字节不变。老会话落盘数据缺该
+    /// 字段时按 `None` 反序列化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// Function call details within a tool call.
@@ -470,6 +485,17 @@ pub enum StreamEvent {
         index: u32,
         id: String,
         name: String,
+        /// Gemini `thoughtSignature` that arrived **on this call's own part**.
+        ///
+        /// 【Gemini 3+ 协议要求】签名是 part 级状态，Gemini 3 起要求下一个请求
+        /// 把它连同原 `functionCall` part 原样带回，缺失即 400
+        /// `Function call is missing a thought_signature in functionCall parts`。
+        /// 它必须跟着**这条调用**走（落到 `ToolCall::thought_signature`），所以
+        /// 只能在宣告这个 slot 的同一帧上带过来——放任何按轮聚合的缓冲区都会丢。
+        ///
+        /// 其它方言恒为 `None`；Gemini 并行调用时上游只给**第一个** part 签名，
+        /// 其余 part 天然是 `None`，这与官方约定一致，不是丢数据。
+        thought_signature: Option<String>,
     },
     /// Tool call arguments delta.
     ToolCallArgsDelta { index: u32, args: String },

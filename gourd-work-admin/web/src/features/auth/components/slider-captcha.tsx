@@ -48,7 +48,13 @@ const MIN_DRAG_PX = 8
 const TRACK_WIDTH = 300
 // 轨迹采样上限。服务端拒绝超过 400 个点的请求（防内存/CPU 放大），
 // 客户端先截断，避免真人长时间微调拖出超长数组反而验证失败。
-const MAX_TRAIL_POINTS = 200
+const MAX_TRAIL_POINTS = 380
+// 途中采样最小间隔（毫秒）：按【时间】而不是按事件分桶，点数只与拖动时长成正比。
+const MIN_SAMPLE_GAP_MS = 20
+// 与服务端 service/slidercaptcha/behavior.go 同值：收尾补点保证每一步 <= 60px；
+// 回删时保留至少 MinTrailPoints(5) 个点。
+const MAX_TRAIL_STEP_PX = 60
+const MIN_TRAIL_POINTS = 5
 
 export function SliderCaptcha({
   purpose,
@@ -115,16 +121,88 @@ export function SliderCaptcha({
   // 采样当前位移（换算成原图像素，与提交坐标同一口径）。
   // 时间戳用 performance.now()：单调递增，不会因系统时钟回拨出现乱序，
   // 而服务端要求严格递增。
-  const sampleTrail = () => {
+  //
+  // 【codereview 修复·按时间分桶】旧实现每个 pointermove 都采，60~1000Hz 下采满
+  // MAX_TRAIL_POINTS(200) 只需一瞬间，之后 offset 继续变而轨迹永远停在最后一个点 ——
+  // 服务端行为校验要求「轨迹终点 == 提交坐标」（容差 3px，见 behavior.go 的
+  // TrailEndTolerancePX），于是判 `trail ends at Xpx but submitted offset is Ypx`
+  // 直接拒绝，用户看到「明明拖对齐了却一直验证失败」，且换图也救不回来（每轮都复现）。
+  // 按 20ms 分桶后点数只与拖动时长成正比，轨迹末点始终是最新位移。
+  // 【收尾采样必须成功】final=true 时不受分桶与点数上限限制：末点直接对齐提交位移
+  // （点数 >= 2 时就地改写末点，否则追加），时间戳取 t 与 lastT+1 的较大者。
+  // 【为什么用下标而非 .at()】末点必须【可写】，at() 返回的是副本。
+  const sampleTrail = (final = false) => {
     const trail = trailRef.current
-    if (trail.t.length >= MAX_TRAIL_POINTS) return
     const t = Math.round(performance.now() - dragStartAtRef.current)
-    // 时间戳必须严格递增：服务端对重复/乱序时间戳直接判非法。
-    // 1000Hz 高回报率鼠标在同一毫秒内会触发多次 pointermove，取整后会撞车，
-    // 不去重会把真实用户拦掉。
-    if (trail.t.length > 0 && t <= trail.t[trail.t.length - 1]) return
-    trail.t.push(t)
-    trail.x.push(Math.round(offsetRef.current / scale))
+    const x = Math.round(offsetRef.current / scale)
+    const n = trail.t.length
+    if (n === 0) {
+      trail.t.push(0)
+      trail.x.push(x)
+      return
+    }
+    const lastT = trail.t[n - 1]
+    if (!final) {
+      if (t - lastT < MIN_SAMPLE_GAP_MS) return
+      if (n >= MAX_TRAIL_POINTS) return
+      trail.t.push(t)
+      trail.x.push(x)
+      return
+    }
+    const at = t > lastT ? t : lastT + 1
+    if (n >= 2) {
+      trail.t[n - 1] = at
+      trail.x[n - 1] = x
+    } else {
+      trail.t.push(at)
+      trail.x.push(x)
+    }
+  }
+
+  // 收尾合规化：末点已对齐提交位移后，若与倒数第二点的跨度超过服务端
+  // MaxTrailStepPX(60)，就在这两点之间【向前插值补点】（时间戳线性插值、严格递增）；
+  // 时间戳不够用（1ms 内跨 200px 补不出严格递增的点）或插值后仍超限时，改为
+  // 【向前回删】到跨度合规（保留末点，且点数不低于服务端 MinTrailPoints）。
+  // 【为什么不能只覆盖末点】覆盖末点会让相邻两点一步跨出 60px 上限，同样被拒
+  // （行为级仿真实测：覆盖末点仍报 `step of 100px`）。
+  const finalizeTrail = (submittedX: number) => {
+    const trail = trailRef.current
+    let i = trail.t.length - 1
+    while (i > 0) {
+      const gap = trail.x[i] - trail.x[i - 1]
+      if (gap > MAX_TRAIL_STEP_PX) {
+        const steps = Math.ceil(gap / MAX_TRAIL_STEP_PX)
+        const insT: number[] = []
+        const insX: number[] = []
+        let prevT = trail.t[i - 1]
+        for (let k = 1; k < steps; k++) {
+          const tt = Math.round(
+            trail.t[i - 1] + ((trail.t[i] - trail.t[i - 1]) * k) / steps
+          )
+          if (tt > prevT && tt < trail.t[i]) {
+            insT.push(tt)
+            insX.push(Math.round(trail.x[i - 1] + (gap * k) / steps))
+            prevT = tt
+          }
+        }
+        if (insT.length > 0) {
+          trail.t.splice(i, 0, ...insT)
+          trail.x.splice(i, 0, ...insX)
+          i += insT.length
+        }
+      }
+      i--
+    }
+    let guard = 0
+    while (trail.t.length > MIN_TRAIL_POINTS && guard < 4096) {
+      // 用下标而非 .at()：末点/倒数第二点都要参与后续的可写操作，at() 返回副本。
+      const n = trail.t.length
+      if (Math.abs(trail.x[n - 1] - trail.x[n - 2]) <= MAX_TRAIL_STEP_PX) break
+      trail.t.splice(n - 2, 1)
+      trail.x.splice(n - 2, 1)
+      guard++
+    }
+    trail.x[trail.x.length - 1] = submittedX
   }
 
   // 开一段新轨迹并采样起点。
@@ -168,7 +246,14 @@ export function SliderCaptcha({
       setDragOffset(0)
       return
     }
-    sampleTrail() // 收尾采样：保证轨迹终点与提交坐标一致
+    sampleTrail(true) // 收尾采样：末点必须落在提交位移上（不受分桶/上限限制）
+    finalizeTrail(Math.round(offsetRef.current / scale)) // 末段跨度过大时向前插值补点
+    /* 【为什么不加提交前本地预检】移动端与桌面端已加（点数 < 5 / 耗时 < 200ms 直接本地
+       拦下，避免烧掉服务端的失败惩罚额度）。web 端刻意【不加】：这里是唯一提供键盘
+       无障碍路径的一端（方向键每次只产生一个采样点，见 onKeyDown 的已知限制注释），
+       本地拦下等于让键盘用户「按了没反应」且拿不到任何反馈，比服务端明确拒绝更糟。
+       键盘用户本来就已被服务端拒（点数不足），行为不变；鼠标/触摸用户则受益于上面
+       的收尾采样修复。 */
     // 显示像素 → 原图像素：tile_x 是滑块起始横坐标，用户移动了 offset/scale
     const originX = data.tile_x + Math.round(offsetRef.current / scale)
     const originY = data.tile_y

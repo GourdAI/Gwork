@@ -137,15 +137,13 @@ function checkAll(dir) {
     assert.match(clean, /\.tool-card \.grep-hit \{ padding-left: 28px; \}/, 'grep 命中行未同口径');
     assert.doesNotMatch(clean, /\.agent-card \.tool-card \.bash-cmd,/, '旧卡内 padding 例外块仍在');
 
-    /* B3 引导线严格在展开块盒子左侧之外 */
+    /* B3 竖杠已撤：盖子 ::before 不再画线；展开块盒子仍右移一列，层级只靠缩进 */
     const guide = ruleBody(clean, '.turn-batch-header.turn-batch-open::before');
-    assert.ok(guide, '批次引导线规则缺失');
-    const gm = guide.match(/left:\s*(\d+)px/);
-    assert.ok(gm, '引导线 left 缺失');
+    assert.ok(guide, '盖子 ::before 规则缺失');
+    assert.match(guide, /content:\s*none/, '不得再渲染竖杠');
     const boxRule = clean.match(/\.msg-bubble > \.tool-card\[data-turn-batch="1"\]:not\(\.hitl-pending\) > \.tool-card-body[\s\S]{0,600}?\{[^}]*margin-left:\s*(\d+)px/);
     assert.ok(boxRule, '卡体 margin 规则缺失');
-    assert.ok(Number(gm[1]) < Number(boxRule[1]),
-        '引导线 ' + gm[1] + 'px 必须严格小于展开块盒子左缘 ' + boxRule[1] + 'px');
+    assert.ok(Number(boxRule[1]) > 0, '展开块盒子必须仍右移');
 
     /* C1/C2 批次限高窗 thumb 与全站同源 —— 【㉗ 2026-12-06 用户报「内部滚动条怎么没圆角 /
        圆角和外部不一致 / 到顶到底才有圆角且只有一头有」重写】
@@ -340,19 +338,16 @@ test('★ B2 灰底展开块内距回基线 14px；不得再用 padding 50/34px 
     }
 });
 
-test('★ B3 引导线仍在 16px，且小于卡体 margin 26px（线永远在灰底块左侧之外）', () => {
+test('★ B3 竖杠已撤：盖子 ::before 不再画线，展开块盒子仍右移一列', () => {
     for (const c of COPIES) {
         const clean = stripComments(readRaw(path.join(c.dir, 'css', 'app.css')));
         const guide = ruleBody(clean, '.turn-batch-header.turn-batch-open::before');
-        assert.ok(guide, `${c.name}：批次引导线规则缺失`);
-        const m = guide.match(/left:\s*(\d+)px/);
-        assert.ok(m, `${c.name}：引导线 left 缺失`);
-        const guideX = Number(m[1]);
+        assert.ok(guide, `${c.name}：盖子 ::before 规则缺失`);
+        assert.match(guide, /content:\s*none/, `${c.name}：不得再渲染竖杠`);
+        assert.doesNotMatch(guide, /width:\s*1px/, `${c.name}：不得再画 1px 竖杠`);
         const bodyRule = clean.match(/\.msg-bubble > \.tool-card\[data-turn-batch="1"\]:not\(\.hitl-pending\) > \.tool-card-body[\s\S]{0,600}?\{[^}]*margin-left:\s*(\d+)px/);
         assert.ok(bodyRule, `${c.name}：卡体 margin 规则缺失`);
-        const boxX = Number(bodyRule[1]);
-        assert.ok(guideX < boxX,
-            `${c.name}：引导线 ${guideX}px 必须严格小于展开块盒子左缘 ${boxX}px，否则又被浅底盖住`);
+        assert.ok(Number(bodyRule[1]) > 0, `${c.name}：展开块盒子必须仍右移`);
     }
 });
 

@@ -37,9 +37,6 @@ pub mod filer_api;
 pub mod flex_body;
 pub mod git_api;
 pub mod guard;
-pub mod scheduled_api;
-pub mod scheduled_driver;
-pub mod scheduled_runner;
 pub mod mcp_auth_api;
 pub mod mcp_cli_api;
 pub mod mcp_market_api;
@@ -47,6 +44,9 @@ pub mod mcp_runtime_api;
 pub mod misc_api;
 pub mod official_api;
 pub mod projects_api;
+pub mod scheduled_api;
+pub mod scheduled_driver;
+pub mod scheduled_runner;
 pub mod settings_api;
 pub mod skills_market_api;
 
@@ -75,20 +75,118 @@ use crate::tools::ToolRegistry;
 
 use self::flex_body::{FlexBody, FlexBodyRejection};
 
-/// A running task handle.
-struct RunningTask {
-    cancel: CancellationToken,
-    /// The run this handle belongs to.
-    ///
-    /// Needed so `/web/chat/interrupt` can tell "you asked me to stop a run that
-    /// is no longer the current one" (`turn_changed`) from "nothing is running"
-    /// (`not_running`). The frontend sends the `runId` it believes is active;
-    /// that value can be stale — history replay overwrites `activeRunId` and does
-    /// not restore it — and cancelling the *new* run because of a stale id would
-    /// stop work the user never asked to stop. Java makes the same distinction
-    /// (`WebGate.java:2346-2348`) and returns the authoritative id so the client
-    /// can recalibrate and retry.
-    run_id: String,
+type RunningTask = crate::queue::RunningTask;
+
+/// One serialized wire frame shared by every subscriber of a broadcast. Axum
+/// 0.7 owns a `String` at the final sink, but queuing `Arc<str>` avoids cloning
+/// and serializing the complete `Frame` separately for each slow connection.
+#[derive(Debug)]
+struct WsFrame {
+    text: Arc<str>,
+    /// Owns exactly `bytes` semaphore permits until the consumer drops it.
+    /// The permit, not a separate atomic counter, is the single byte ledger.
+    _byte_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[derive(Debug)]
+struct WsSender {
+    tx: mpsc::Sender<WsFrame>,
+    control: Arc<WsQueueControl>,
+}
+
+impl WsSender {
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed() || self.control.bytes.is_closed()
+    }
+}
+
+/// Byte permits are owned by the queued frame, so dropping a frame while it is
+/// queued, being written, or aborted always releases its exact reservation.
+#[cfg(test)]
+fn ws_bytes_used(control: &WsQueueControl) -> usize {
+    control.byte_limit - control.bytes.available_permits()
+}
+
+#[derive(Debug)]
+struct WsQueueControl {
+    bytes: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    byte_limit: usize,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+
+impl WsQueueControl {
+    fn close(&self) {
+        self.bytes.close();
+        self.closed.send_replace(true);
+    }
+}
+
+/// Per-connection bounds only. The authoritative run forwarder stays lossless:
+/// it persists every frame before broadcasting, even for background sub-agents.
+const WS_QUEUE_MAX_FRAMES: usize = 256;
+const WS_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsQueueError {
+    FrameFull,
+    BytesFull,
+    Closed,
+}
+
+/// A budget overflow is fatal to this subscription, never a silently dropped
+/// frame. Reserve a slot before acquiring byte permits: a full queue therefore
+/// cannot temporarily consume bytes, and a rejected reservation is released by
+/// the permit's Drop without ever being visible to the consumer.
+fn try_queue_ws_frame(sender: &WsSender, text: &Arc<str>) -> Result<(), WsQueueError> {
+    if sender.is_closed() {
+        return Err(WsQueueError::Closed);
+    }
+    let permit = match sender.tx.try_reserve() {
+        Ok(permit) => permit,
+        Err(mpsc::error::TrySendError::Full(())) => return Err(WsQueueError::FrameFull),
+        Err(mpsc::error::TrySendError::Closed(())) => return Err(WsQueueError::Closed),
+    };
+    let bytes = text.len();
+    let byte_permit = if bytes == 0 {
+        None
+    } else {
+        match Arc::clone(&sender.control.bytes).try_acquire_many_owned(bytes as u32) {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => return Err(WsQueueError::Closed),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                sender.control.close();
+                return Err(WsQueueError::BytesFull);
+            }
+        }
+    };
+    permit.send(WsFrame {
+        text: Arc::clone(text),
+        _byte_permit: byte_permit,
+    });
+    Ok(())
+}
+
+fn ws_client_channel(
+    frame_limit: usize,
+    byte_limit: usize,
+) -> (WsSender, mpsc::Receiver<WsFrame>, Arc<WsQueueControl>) {
+    let (tx, rx) = mpsc::channel(frame_limit);
+    let (closed, _) = tokio::sync::watch::channel(false);
+    let control = Arc::new(WsQueueControl {
+        bytes: Arc::new(tokio::sync::Semaphore::new(byte_limit)),
+        #[cfg(test)]
+        byte_limit,
+        closed,
+    });
+    (
+        WsSender {
+            tx,
+            control: Arc::clone(&control),
+        },
+        rx,
+        control,
+    )
 }
 
 /// Shared application state.
@@ -119,9 +217,9 @@ pub struct AppState {
     /// Broadcasts `filer_change` frames over the gate WS (see `crate::watcher`).
     pub watcher: Arc<crate::watcher::WorkspaceWatcher>,
     /// Active WebSocket senders per session (for frame broadcast).
-    ws_clients: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Frame>>>>,
+    ws_clients: Mutex<HashMap<String, Vec<WsSender>>>,
     /// Running tasks: session_id → handle.
-    running: Mutex<HashMap<String, RunningTask>>,
+    running: crate::queue::RunningTasks,
     /// Suspension points: session_id → serialized SuspensionPoint JSON.
     suspensions: Mutex<HashMap<String, SuspensionPoint>>,
     /// Per-session event sequence counters.
@@ -341,12 +439,14 @@ pub async fn serve_with_static(
             Arc::clone(&mcp_runtime),
         )),
         change_ledger: Arc::new(crate::changes::ChangeLedger::new(workspace.clone())),
-        scheduled_scheduler: Arc::new(crate::scheduled_task::ScheduledScheduler::new(workspace.clone())),
+        scheduled_scheduler: Arc::new(crate::scheduled_task::ScheduledScheduler::new(
+            workspace.clone(),
+        )),
         queue_manager: Arc::new(crate::queue::QueueManager::new()),
         terminal_registry: Arc::new(crate::terminal::TerminalRegistry::new()),
         watcher: watcher.clone(),
         ws_clients: Mutex::new(HashMap::new()),
-        running: Mutex::new(HashMap::new()),
+        running: Arc::new(Mutex::new(HashMap::new())),
         suspensions: Mutex::new(HashMap::new()),
         seq_counters: Mutex::new(HashMap::new()),
         issued_seq_flush: Mutex::new(HashMap::new()),
@@ -543,7 +643,8 @@ pub async fn serve_with_static(
         )
         .route(
             "/web/chat/scheduled/update",
-            post(scheduled_api::update).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+            post(scheduled_api::update)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/web/chat/scheduled/remove", post(scheduled_api::remove))
         .route("/web/chat/scheduled/toggle", post(scheduled_api::toggle))
@@ -1434,7 +1535,10 @@ fn percent_decode(s: &str) -> String {
 /// 时生成（`work-` 前缀）且写进任务定义，见 `ScheduledScheduler::runtime_session_id`。
 async fn scheduled_session_ids_split(
     state: &AppState,
-) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
     let tasks = state.scheduled_scheduler.list_all_global().await;
     let mut all = std::collections::HashSet::new();
     let mut runtime = std::collections::HashSet::new();
@@ -2514,6 +2618,11 @@ struct ReplayQuery {
     /// uses) was a **400** that failed the whole probe.
     #[serde(default)]
     meta: Option<String>,
+    /// Restore one compacted historical run without returning the whole
+    /// session. Unknown to older kernels, whose normal replay response lacks
+    /// runIdMatched; the desktop uses that as its compatibility fallback.
+    #[serde(rename = "runId", default)]
+    run_id: Option<String>,
 }
 
 /// Hard cap for the parameter-less legacy branch (mirrors Java's
@@ -2524,12 +2633,42 @@ fn seq_of(frame: &serde_json::Value) -> i64 {
     frame.get("eventSeq").and_then(|s| s.as_i64()).unwrap_or(0)
 }
 
+fn run_replay_query_error(q: &ReplayQuery) -> Option<&'static str> {
+    if q.run_id.as_deref().is_some_and(|id| {
+        id.is_empty()
+            || id.trim() != id
+            || id.len() > 256
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }) {
+        return Some("Invalid run ID");
+    }
+    // A run request has no cursor pagination contract. Selecting Run for the
+    // scan but After/Rounds for the response used to drop runIdMatched (and
+    // could return an empty Rounds envelope). Reject ambiguous input instead.
+    if q.run_id.is_some()
+        && (q.after_seq.is_some()
+            || q.before_seq.is_some()
+            || q.rounds > 0
+            || q.limit.is_some()
+            || q.tail.is_some()
+            || q.meta.is_some())
+    {
+        return Some("runId is mutually exclusive with replay cursors, rounds and meta");
+    }
+    None
+}
+
 async fn chat_replay(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReplayQuery>,
 ) -> Json<serde_json::Value> {
     if !SessionStore::is_valid_id(&q.session_id) {
         return Json(serde_json::json!({"code": 400, "description": "Invalid session ID"}));
+    }
+    if let Some(error) = run_replay_query_error(&q) {
+        return Json(serde_json::json!({"code": 400, "description": error}));
     }
     let store = store_for(&state, &q.session_id);
     let busy = state.is_busy(&q.session_id).await;
@@ -2566,7 +2705,12 @@ async fn chat_replay(
     //
     // Response contract is unchanged field-for-field (app-history.js
     // :1899-1911 and app-streaming.js's gate both depend on it).
-    let mode = if let Some(after) = q.after_seq {
+    let mode = if let Some(run_id) = q.run_id.as_deref().filter(|id| !id.is_empty()) {
+        crate::session::ReplayMode::Run {
+            run_id: run_id.to_string(),
+            max_bytes: q.max_bytes,
+        }
+    } else if let Some(after) = q.after_seq {
         crate::session::ReplayMode::After {
             after_seq: after,
             limit: q.limit,
@@ -2629,6 +2773,27 @@ async fn chat_replay(
         }));
     }
 
+    if q.run_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        let (first, last) = bounds_of(&w.events);
+        return Json(serde_json::json!({
+            "code": 200,
+            "data": {
+                "events": w.events,
+                "totalCount": w.events.len(),
+                "totalRounds": 0,
+                "remainingRounds": 0,
+                "hasMore": false,
+                "truncated": w.truncated,
+                "runIdMatched": w.run_id_matched,
+                "firstSeq": first,
+                "lastSeq": last,
+                "latestSeq": last,
+                "running": busy,
+                "runId": run_id,
+            }
+        }));
+    }
+
     // ── legacy parameter-less / tail branch ──
     let (first, last) = bounds_of(&w.events);
     let total_rounds = w
@@ -2669,6 +2834,44 @@ fn empty_envelope(latest: i64, running: bool, run_id: Option<String>) -> Json<se
             "runId": run_id,
         }
     }))
+}
+
+#[cfg(test)]
+fn replay_query_for_test(run_id: &str) -> ReplayQuery {
+    ReplayQuery {
+        session_id: "work-test".into(),
+        rounds: 0,
+        before_seq: None,
+        after_seq: None,
+        limit: None,
+        tail: None,
+        max_bytes: None,
+        meta: None,
+        run_id: Some(run_id.into()),
+    }
+}
+
+#[test]
+fn run_replay_rejects_ambiguous_cursor_combinations_and_malformed_ids() {
+    assert!(run_replay_query_error(&replay_query_for_test("run-1")).is_none());
+    for field in ["afterSeq", "rounds", "beforeSeq", "meta"] {
+        let mut q = replay_query_for_test("run-1");
+        match field {
+            "afterSeq" => q.after_seq = Some(7),
+            "rounds" => q.rounds = 1,
+            "beforeSeq" => q.before_seq = Some(9),
+            "meta" => q.meta = Some("1".into()),
+            _ => unreachable!(),
+        }
+        assert!(
+            run_replay_query_error(&q).is_some(),
+            "runId + {field} must not select a different response shape"
+        );
+    }
+    for invalid in ["", " run", "run ", "run/other", "🙂"] {
+        assert!(run_replay_query_error(&replay_query_for_test(invalid)).is_some());
+    }
+    assert!(run_replay_query_error(&replay_query_for_test(&"r".repeat(257))).is_some());
 }
 
 fn bounds_of(events: &[serde_json::Value]) -> (i64, i64) {
@@ -4301,7 +4504,12 @@ async fn run_react_session(
             &run_workspace.to_string_lossy(),
             // 契约 §1.2：规则 5 条件注入，判定源与本次 run 的 definitions 同源。
             crate::react::prompt::ask_user_visible(&settings.permission),
-        ) + &skills_summary
+        ) + &crate::react::prompt::scratch_dir_rule(&crate::session::run_scratch_dir(
+            Some(&session_dir),
+            &run_workspace,
+            &run_id,
+        ))
+            + &skills_summary
             + &memory_preview
             + &agent_roster;
         history.insert(0, ChatMessage::system(system));
@@ -4506,7 +4714,10 @@ async fn run_react_session(
         // `/web/chat/todos` reads them. The store is already ownership-routed,
         // so this resolves to the project root for bound sessions.
         root_session_dir: Some(session_dir.clone()),
-        session_dir: Some(session_dir),
+        // clone 而非移动：本次运行的临时目录守卫还要用它。守卫在 run 之前武装，
+        // 正常收尾走 `finish`，panic 走 Drop——原先那次 `remove_run_scratch` 写在
+        // `run().await` 之后，unwind 会直接跳过。
+        session_dir: Some(session_dir.clone()),
         model: model.clone(),
         settings: settings.clone(),
         access_mode: effective_access.clone(),
@@ -4516,6 +4727,7 @@ async fn run_react_session(
         access_override: Some(state.session_access.clone()),
         max_turns: settings.general.max_turns,
         run_id: run_id.clone(),
+        steer_runs: Some(state.running.clone()),
         start_seq,
         hitl_approved,
         // Conversation connector selection (composer picker, WorkBuddy-style;
@@ -4564,6 +4776,14 @@ async fn run_react_session(
         resume_calibration,
     };
     let agent = ReActAgent::new(state.registry.clone());
+    // 一次性文件目录的生命周期跟这次运行走，而不是跟「await 之后那一行有没有执行到」
+    // 走。挂起不是结束：恢复段沿用同一个 run id、提示词里还是这个目录，所以挂起时
+    // retain，真正结束才 finish。panic 不经过这两个调用，Drop 仍会删。
+    let mut scratch_guard = crate::session::RunScratchGuard::arm(
+        Some(&session_dir),
+        &run_workspace,
+        &run_id,
+    );
     // Clone the frame sender BEFORE it is moved into `run`, so a post-run frame
     // can still be queued in order with everything the run produced.
     //
@@ -4739,6 +4959,19 @@ async fn run_react_session(
     // whole would also resurrect the picker values from before this run.
     if !clean {
         store.update_context(&session_id, |ctx| ctx.interrupted = Some(true));
+    }
+
+    // 这次运行的一次性文件（探针脚本、诊断输出、中间转储）收尾即删。目录在会话
+    // 存储里，不在项目根。挂起除外：恢复段沿用同一个 run id，提示词仍指向这个
+    // 目录，这里删掉等于把模型刚写的探针清掉、下一段还以为它在。真正结束才删；
+    // 删不掉只是多留一个目录，不该因此让收尾失败。
+    if matches!(
+        result.stop_reason,
+        StopReason::SuspendedQuestion | StopReason::SuspendedHitl
+    ) {
+        scratch_guard.retain();
+    } else {
+        scratch_guard.finish();
     }
 
     if let Some(summary) = state.change_ledger.finish(&session_id, &run_id, clean) {
@@ -5199,32 +5432,64 @@ pub(crate) async fn broadcast_task_finished(
     broadcast_frame(state, "*", frame).await;
 }
 
+type WsClients = HashMap<String, Vec<WsSender>>;
+
+/// Fan out already serialized text while holding the registry lock. A slow
+/// subscription is evicted without delaying healthy subscribers; its next
+/// connection must recover the gap from the persisted stream.
+fn broadcast_ws_text(clients: &mut WsClients, session_id: &str, text: Arc<str>) {
+    for bucket in [Some(session_id), (session_id != "*").then_some("*")]
+        .into_iter()
+        .flatten()
+    {
+        let mut over_budget = 0usize;
+        if let Some(senders) = clients.get_mut(bucket) {
+            senders.retain(|sender| {
+                if sender.is_closed() {
+                    return false;
+                }
+                match try_queue_ws_frame(sender, &text) {
+                    Ok(()) => true,
+                    Err(WsQueueError::Closed) => false,
+                    Err(WsQueueError::FrameFull | WsQueueError::BytesFull) => {
+                        over_budget += 1;
+                        // Also wake a writer already blocked in socket.send();
+                        // dropping the registry sender alone cannot do that.
+                        sender.control.close();
+                        false
+                    }
+                }
+            });
+        }
+        if over_budget > 0 {
+            tracing::warn!(
+                session_id,
+                bucket,
+                count = over_budget,
+                "closing WebSocket subscriptions over their frame/byte budget"
+            );
+        }
+    }
+    clients.retain(|_, senders| !senders.is_empty());
+}
+
 /// Broadcast a frame to all WS clients subscribed to a session.
 pub(crate) async fn broadcast_frame(state: &Arc<AppState>, session_id: &str, frame: Frame) {
     let seq = frame.event_seq;
     let frame_type = frame.frame_type.clone();
-    let mut clients = state.ws_clients.lock().await;
-    // Clean up dead senders while we're here
-    if let Some(senders) = clients.get_mut(session_id) {
-        senders.retain(|tx| !tx.is_closed());
-        for tx in senders.iter() {
-            let _ = tx.send(frame.clone());
+    {
+        let mut clients = state.ws_clients.lock().await;
+        let has_recipients = clients.get(session_id).is_some_and(|v| !v.is_empty())
+            || (session_id != "*" && clients.get("*").is_some_and(|v| !v.is_empty()));
+        if has_recipients {
+            // Exactly one JSON serialization and one allocation shared by every
+            // target queue. No matching bucket means no serialization at all.
+            broadcast_ws_text(&mut clients, session_id, Arc::from(frame.to_json()));
         }
     }
-    // Also broadcast to "all" subscribers (gate without session filter).
-    // Guard: when session_id itself is "*", the first block already hit that
-    // bucket; without this guard every "*" subscriber gets the frame twice.
-    if session_id != "*" {
-        if let Some(senders) = clients.get_mut("*") {
-            senders.retain(|tx| !tx.is_closed());
-            for tx in senders.iter() {
-                let _ = tx.send(frame.clone());
-            }
-        }
-    }
-    drop(clients);
-    // Record the issued high-water mark *after* the frame left the senders:
-    // the watermark must never claim a seq the frontend could not have seen.
+    // Issued means the seq was allocated, not that a client acknowledged it.
+    // An evicted subscriber recovers from disk; it must never suppress this
+    // watermark or a restart could reuse a seq still held by a healthy client.
     if let Some(seq) = seq {
         record_issued_seq(state, session_id, seq, &frame_type).await;
     }
@@ -7246,7 +7511,8 @@ async fn ws_gate(
 
 async fn handle_ws(socket: WebSocket, session_id: String, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Frame>();
+    let (frame_tx, mut frame_rx, control) =
+        ws_client_channel(WS_QUEUE_MAX_FRAMES, WS_QUEUE_MAX_BYTES);
 
     // Register client
     let key = if session_id.is_empty() {
@@ -7260,17 +7526,42 @@ async fn handle_ws(socket: WebSocket, session_id: String, state: Arc<AppState>) 
         .await
         .entry(key.clone())
         .or_default()
-        .push(frame_tx.clone());
+        // Budget rejection closes this connection's watch channel as well as
+        // removing its sender, so a blocked socket write is cancellable.
+        .push(frame_tx);
 
     use futures_util::{SinkExt, StreamExt};
 
+    let send_control = Arc::clone(&control);
     let send_task = tokio::spawn(async move {
-        while let Some(frame) = frame_rx.recv().await {
-            let json = frame.to_json();
-            if ws_tx.send(Message::Text(json)).await.is_err() {
+        let mut closed = send_control.closed.subscribe();
+        loop {
+            let frame = tokio::select! {
+                biased;
+                changed = closed.changed() => {
+                    if changed.is_err() || *closed.borrow() { break; }
+                    continue;
+                }
+                frame = frame_rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                }
+            };
+            let sent = tokio::select! {
+                biased;
+                changed = closed.changed() => {
+                    if changed.is_err() || *closed.borrow() { break; }
+                    continue;
+                }
+                sent = ws_tx.send(Message::Text(frame.text.to_string())) => sent,
+            };
+            if sent.is_err() {
                 break;
             }
         }
+        // All senders may have been rejected by the byte/frame budget. Closing
+        // the sink wakes the reader below instead of leaving a dead connection.
+        let _ = ws_tx.close().await;
     });
 
     // Read loop: handle ping/pong and close
@@ -7287,8 +7578,11 @@ async fn handle_ws(socket: WebSocket, session_id: String, state: Arc<AppState>) 
         }
     }
 
-    // Cleanup: remove this client's sender from the registry
+    // Cleanup: stop both a pending receive and an in-flight socket write, then
+    // await the task so its receiver and queued byte permits are dropped.
+    control.close();
     send_task.abort();
+    let _ = send_task.await;
     {
         let mut clients = state.ws_clients.lock().await;
         if let Some(senders) = clients.get_mut(&key) {
@@ -7317,8 +7611,6 @@ async fn ws_terminal(
 }
 
 async fn handle_ws_terminal(socket: WebSocket, session_id: String, state: Arc<AppState>) {
-    use futures_util::{SinkExt, StreamExt};
-
     let term_id = if session_id.is_empty() {
         format!("term-{}", &uuid::Uuid::new_v4().to_string()[..8])
     } else {
@@ -7342,63 +7634,227 @@ async fn handle_ws_terminal(socket: WebSocket, session_id: String, state: Arc<Ap
 
     // Subscribe to the session's output. Each WS connection gets its own
     // receiver, so a reconnect neither steals nor duplicates the stream.
-    let mut output_rx = match state.terminal_registry.subscribe(&term_id).await {
+    let output_rx = match state.terminal_registry.subscribe(&term_id).await {
         Some(rx) => rx,
         None => return,
     };
 
+    bridge_terminal_ws(socket, &state.terminal_registry, &term_id, output_rx).await;
+}
+
+/// Bridge one terminal subscription without detaching either WebSocket half.
+///
+/// In particular, a full terminal fan-out queue evicts its sender, which makes
+/// `output_rx.recv()` return `None`. That write-side termination must also end a
+/// read currently pending on `ws_rx`; selecting both halves in this one task does
+/// so without a detached writer or an abort/await race during cleanup.
+async fn bridge_terminal_ws(
+    socket: WebSocket,
+    registry: &crate::terminal::TerminalRegistry,
+    term_id: &str,
+    mut output_rx: mpsc::Receiver<Arc<str>>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+
     let (mut ws_tx, mut ws_rx) = socket.split();
-
-    // Forward shell output → WS
-    let out_task = tokio::spawn(async move {
-        while let Some(chunk) = output_rx.recv().await {
-            let payload = serde_json::json!({"type": "output", "data": chunk}).to_string();
-            if ws_tx.send(Message::Text(payload)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // WS input → shell stdin
-    while let Some(msg) = ws_rx.next().await {
-        match msg {
-            Ok(Message::Text(text)) => {
-                // Input protocol: {"type":"input","data":"..."} or raw line
-                let line = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    v.get("data")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    text
+    loop {
+        tokio::select! {
+            chunk = output_rx.recv() => {
+                let Some(chunk) = chunk else {
+                    // The subscription was evicted (including queue overflow) or
+                    // the shell output stream ended. Close only this WebSocket.
+                    break;
                 };
-                if !state.terminal_registry.write(&term_id, &line).await {
+                let payload = serde_json::json!({"type": "output", "data": chunk.as_ref()}).to_string();
+                if ws_tx.send(Message::Text(payload)).await.is_err() {
                     break;
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Err(_) => break,
-            _ => {}
+            msg = ws_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        // Input protocol: {"type":"input","data":"..."} or raw line
+                        let line = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            v.get("data")
+                                .and_then(|d| d.as_str())
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            text
+                        };
+                        if !registry.write(term_id, &line).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
         }
     }
 
-    out_task.abort();
-    // Deliberately do NOT close the session here: the shell outlives a single WS
-    // connection so a page refresh reconnects to the same live shell instead of
-    // spawning a new one (which is what produced the duplicated prompts).
+    // Best-effort close frame, bounded so a dead peer cannot hold cleanup open.
+    // Dropping both halves then releases the subscription and socket together.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        ws_tx.send(Message::Close(None)),
+    )
+    .await;
+    // Deliberately do NOT close the terminal session: the shell outlives this WS
+    // connection so a refresh reconnects to the same live shell. No child/session
+    // cleanup belongs in this connection-level exit path.
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Clone)]
+    struct TerminalWsTestState {
+        registry: Arc<crate::terminal::TerminalRegistry>,
+        output_rx: Arc<Mutex<Option<mpsc::Receiver<Arc<str>>>>>,
+        finished: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    async fn terminal_ws_test_upgrade(
+        ws: WebSocketUpgrade,
+        State(state): State<TerminalWsTestState>,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |socket| async move {
+            let output_rx = state
+                .output_rx
+                .lock()
+                .await
+                .take()
+                .expect("one terminal test connection");
+            bridge_terminal_ws(socket, &state.registry, "ws-lifecycle", output_rx).await;
+            if let Some(finished) = state.finished.lock().await.take() {
+                let _ = finished.send(());
+            }
+        })
+    }
+
+    /// A real duplex WebSocket regression for the old detached-writer deadlock:
+    /// queue overflow removes the output sender, while the client sends nothing
+    /// and leaves the server read side pending. The connection must close, the
+    /// bridge must finish its cleanup, and the existing shell must remain usable.
+    #[tokio::test]
+    async fn terminal_output_eviction_closes_ws_and_preserves_live_shell() {
+        use futures_util::StreamExt;
+
+        let registry = Arc::new(crate::terminal::TerminalRegistry::new());
+        registry
+            .spawn("ws-lifecycle", &std::env::temp_dir())
+            .await
+            .expect("spawn shell for terminal WS lifecycle test");
+
+        // This is the exact observable state after fanout_text evicts a full
+        // sender: its already queued item remains, then the receiver observes EOF.
+        let (output_tx, output_rx) = mpsc::channel::<Arc<str>>(1);
+        output_tx
+            .try_send(Arc::from("queued before eviction"))
+            .unwrap();
+        assert!(matches!(
+            output_tx.try_send(Arc::from("overflow")),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let test_state = TerminalWsTestState {
+            registry: Arc::clone(&registry),
+            output_rx: Arc::new(Mutex::new(Some(output_rx))),
+            finished: Arc::new(Mutex::new(Some(finished_tx))),
+        };
+        let app = Router::new()
+            .route("/terminal", get(terminal_ws_test_upgrade))
+            .with_state(test_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind terminal WS test listener");
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("terminal WS test server");
+        });
+
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/terminal"))
+            .await
+            .expect("connect real duplex terminal WebSocket");
+        // No client input is sent: the server's ws_rx.next() remains pending.
+        drop(output_tx);
+
+        let close = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(frame) = client.next().await {
+                match frame {
+                    Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => return true,
+                    Ok(_) => {}
+                    Err(error) => panic!("terminal WebSocket failed before close: {error}"),
+                }
+            }
+            false
+        })
+        .await
+        .expect("output EOF must interrupt the pending WebSocket read");
+        assert!(close, "server must send a best-effort close frame");
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished_rx)
+            .await
+            .expect("bridge cleanup must complete, not merely queue a close")
+            .expect("bridge completion signal");
+
+        assert!(registry.has_session("ws-lifecycle").await);
+        let mut shell_output = registry
+            .subscribe("ws-lifecycle")
+            .await
+            .expect("reconnect to the preserved shell");
+        assert!(
+            registry
+                .write(
+                    "ws-lifecycle",
+                    if cfg!(windows) {
+                        "Write-Output 'WS-SHELL-STILL-ALIVE'"
+                    } else {
+                        "echo WS-SHELL-STILL-ALIVE"
+                    },
+                )
+                .await
+        );
+        let alive = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(chunk) = shell_output.recv().await {
+                if chunk.contains("WS-SHELL-STILL-ALIVE") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("preserved shell must answer after the WS closes");
+        assert!(alive, "WS cleanup must not kill or remove the shell");
+
+        registry.close("ws-lifecycle").await;
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("test server shutdown")
+            .expect("test server task");
+    }
+
+    /// Keep test-only fields and helpers in the production prefix, but exclude
+    /// this module. The first `#[cfg(test)]` is not necessarily the test module.
+    fn production_source(src: &str) -> &str {
+        src.split_once("\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap_or(src)
+    }
+
     #[test]
     fn session_delete_removes_change_ledger_only_after_store_success() {
         let src = include_str!("mod.rs");
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+        let prod = production_source(src);
         let start = prod
             .find("async fn chat_sessions_delete(")
             .expect("delete handler missing");
@@ -8612,10 +9068,7 @@ legacy body
         // Only the production half: include_str! also contains this very test,
         // so the literals below would otherwise satisfy their own assertions.
         let src = include_str!("mod.rs");
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+        let prod = production_source(src);
         let start = prod.find("fn spawn_resume(").expect("spawn_resume missing");
         let end = prod[start..]
             .find("/// Execute a full ReAct session run.")
@@ -8645,10 +9098,7 @@ legacy body
     #[test]
     fn resume_must_not_pass_the_snapshot_as_the_requested_model() {
         let src = include_str!("mod.rs");
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+        let prod = production_source(src);
         let start = prod
             .find("fn spawn_resume_with_handle(")
             .expect("spawn_resume_with_handle missing");
@@ -8688,10 +9138,7 @@ legacy body
     #[test]
     fn run_path_persists_only_through_tier_persists() {
         let src = include_str!("mod.rs");
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+        let prod = production_source(src);
         let start = prod
             .find("async fn run_react_session(")
             .expect("run_react_session missing");
@@ -8732,10 +9179,7 @@ legacy body
     #[test]
     fn spawn_registers_running_before_returning_the_response() {
         let src = include_str!("mod.rs");
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+        let prod = production_source(src);
 
         for (fname, next_boundary) in [
             // 边界取「函数闭合 + 下一个条目文档注释起点」：register_running
@@ -8901,10 +9345,7 @@ legacy body
     #[test]
     fn approve_path_releases_card_and_registers_running_before_executing_command() {
         let src = include_str!("mod.rs");
-        let prod = src
-            .split_once("#[cfg(test)]")
-            .map(|(p, _)| p)
-            .unwrap_or(src);
+        let prod = production_source(src);
 
         let code_of = |start_marker: &str, end_marker: &str| -> String {
             let s = prod
@@ -9782,7 +10223,7 @@ legacy body
         // （锁死未来新增的旁路）。只数生产代码：`#[cfg(test)] mod tests` 之后的文本
         // 含本断言自身的字面量。
         let body = strip_comments(&src);
-        let prod = body.split("#[cfg(test)]").next().unwrap_or("");
+        let prod = production_source(&body);
         let direct = prod.matches(".running.lock().await.remove(").count();
         assert_eq!(direct, 0, "the running table must only be mutated under one lock hold, found {direct} raw remove(s)");
         let removals = prod.matches("running.remove(session_id)").count();
@@ -9933,7 +10374,7 @@ legacy body
     fn run_end_paths_unregister_by_run_id() {
         let src = crate_src("src/server/mod.rs");
         let prod = strip_comments(&src);
-        let prod = prod.split("#[cfg(test)]").next().unwrap_or("");
+        let prod = production_source(&prod);
         let exact = prod.matches("RunMatch::Exact(&run_id)").count();
         assert_eq!(
             exact, 2,
@@ -9957,22 +10398,25 @@ legacy body
     /// 去重才没弹两次系统通知。修复后第二段必须带 `session_id != "*"` 守卫。
     #[test]
     fn star_channel_frame_is_delivered_exactly_once() {
-        let src = crate_src("src/server/mod.rs");
-        let body = strip_comments(&fn_body(&src, "broadcast_frame"));
-        let star = body
-            .find("clients.get_mut(\"*\")")
-            .expect("broadcast_frame must fan out to the * bucket");
-        let guard = body[..star].rfind("if session_id != \"*\" {").expect(
-            "the * fan-out must be guarded by `if session_id != \"*\"`, otherwise a frame sent on the * channel is delivered twice",
-        );
-        // 守卫必须紧跟第二段（即第一段已把 session_id 桶送完之后），不能把第一段也包进去。
-        let first = body
-            .find("clients.get_mut(session_id)")
-            .expect("first fan-out by session_id");
+        let (sender, mut rx, _control) = ws_client_channel(4, 1024);
+        let mut clients = WsClients::new();
+        clients.insert("*".to_string(), vec![sender]);
+        broadcast_ws_text(&mut clients, "*", Arc::from("once"));
+        assert_eq!(rx.try_recv().expect("one delivery").text.as_ref(), "once");
         assert!(
-            first < guard && guard < star,
-            "guard must wrap only the * fan-out:\n{body}"
+            rx.try_recv().is_err(),
+            "the shared * bucket must not receive twice"
         );
+
+        let (sender, mut rx, _control) = ws_client_channel(4, 1024);
+        let mut clients = WsClients::new();
+        clients.insert("*".to_string(), vec![sender]);
+        broadcast_ws_text(&mut clients, "ordinary", Arc::from("ordinary"));
+        assert_eq!(
+            rx.try_recv().expect("wildcard delivery").text.as_ref(),
+            "ordinary"
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     /// 【2026-12-13 报障回归锁】会话归属只能由 `/web/chat/input` 首次落盘那一刻建立。
@@ -10358,8 +10802,10 @@ legacy body
     /// Cutting at `#[cfg(test)]` makes the assertion dependent on real code only.
     #[test]
     fn visible_skill_consumers_use_the_enabled_only_registry() {
+        // Raw source is intentional: a string-like raw literal elsewhere in the
+        // production file must not break a lexer before these wiring checks.
         fn production(src: &str) -> &str {
-            src.split_once("#[cfg(test)]")
+            src.split_once("\nmod tests {")
                 .map(|(p, _)| p)
                 .unwrap_or(src)
         }
@@ -11024,7 +11470,10 @@ legacy body
             &src[start..end]
         }
 
-        for (name, text) in [("server/mod.rs", src), ("scheduled_runner.rs", scheduled_src)] {
+        for (name, text) in [
+            ("server/mod.rs", src),
+            ("scheduled_runner.rs", scheduled_src),
+        ] {
             assert_eq!(
                 text.matches(&capture).count(),
                 1,
@@ -11160,7 +11609,10 @@ legacy body
         // file as a contiguous string while still matching the real call sites.
         let rewind_needle = format!("{}.store({}", "seq_counter", "result.next_seq");
         let advance_needle = format!("{}(&seq_counter, {})", "advance_counter", "result.next_seq");
-        for (name, body) in [("server/mod.rs", src), ("scheduled_runner.rs", scheduled_src)] {
+        for (name, body) in [
+            ("server/mod.rs", src),
+            ("scheduled_runner.rs", scheduled_src),
+        ] {
             assert!(
                 !body.contains(&rewind_needle),
                 "{} must advance the counter, never rewind it to ReAct's frame count",
@@ -11240,6 +11692,7 @@ legacy body
             ChatMessage::assistant_with_tools(vec![crate::llm::types::ToolCall {
                 id: "call-q".into(),
                 call_type: "function".into(),
+                thought_signature: None,
                 function: crate::llm::types::FunctionCall {
                     name: "ask_user".into(),
                     arguments: serde_json::json!({
@@ -11278,6 +11731,7 @@ legacy body
             crate::llm::types::ToolCall {
                 id: "call-q".into(),
                 call_type: "function".into(),
+                thought_signature: None,
                 function: crate::llm::types::FunctionCall {
                     name: "ask_user".into(),
                     arguments: "{}".into(),
@@ -11463,6 +11917,109 @@ legacy body
     /// with a configured content-type boundary; the needle is the explicit
     /// `"clientMessageId"` arm in the same `match` that maps `sessionId`
     /// and friends.
+    #[tokio::test]
+    async fn ws_queue_shares_payload_enforces_both_budgets_and_releases_bytes() {
+        let (sender, mut rx, control) = ws_client_channel(2, 1024);
+        let text: Arc<str> = Arc::from("x".repeat(256));
+        assert_eq!(try_queue_ws_frame(&sender, &text), Ok(()));
+        let first = rx.recv().await.expect("first queued frame");
+        assert_eq!(
+            ws_bytes_used(&control),
+            256,
+            "the reservation remains held while the consumer writes the frame"
+        );
+        assert_eq!(Arc::as_ptr(&first.text), Arc::as_ptr(&text));
+        drop(first);
+
+        let mut clients = WsClients::new();
+        let (slow, mut slow_rx, slow_control) = ws_client_channel(1, 1024);
+        let (normal, mut normal_rx, _) = ws_client_channel(4, 1024);
+        let normal_ptr = normal.tx.clone();
+        clients
+            .entry("*".into())
+            .or_default()
+            .extend([slow, normal]);
+        broadcast_ws_text(&mut clients, "s", Arc::clone(&text));
+        broadcast_ws_text(&mut clients, "s", Arc::clone(&text));
+        // The queued frame is still delivered once; the following recv observes
+        // that removing the registry's only sender closed the subscription.
+        assert_eq!(clients["*"].len(), 1, "healthy subscription survives");
+        let slow_queued = slow_rx.recv().await.unwrap();
+        assert_eq!(Arc::as_ptr(&slow_queued.text), Arc::as_ptr(&text));
+        assert_eq!(ws_bytes_used(&slow_control), 256);
+        assert!(
+            slow_rx.recv().await.is_none(),
+            "no post-overflow tail is delivered"
+        );
+        drop(slow_queued);
+        assert_eq!(ws_bytes_used(&slow_control), 0);
+        assert_eq!(normal_rx.recv().await.unwrap().text.as_ref(), text.as_ref());
+        assert_eq!(normal_rx.recv().await.unwrap().text.as_ref(), text.as_ref());
+        assert!(!normal_ptr.is_closed());
+        drop(normal_rx);
+        assert!(normal_ptr.is_closed(), "a disconnected receiver is pruned");
+
+        let (byte_sender, _byte_rx, byte_control) = ws_client_channel(8, 512);
+        assert_eq!(
+            try_queue_ws_frame(&byte_sender, &Arc::from("x".repeat(513))),
+            Err(WsQueueError::BytesFull)
+        );
+        assert_eq!(
+            ws_bytes_used(&byte_control),
+            0,
+            "rejected large frames cannot leak accounting"
+        );
+
+        let (full, _full_rx, full_control) = ws_client_channel(1, 256);
+        assert_eq!(try_queue_ws_frame(&full, &text), Ok(()));
+        assert_eq!(
+            try_queue_ws_frame(&full, &text),
+            Err(WsQueueError::FrameFull)
+        );
+        assert_eq!(
+            ws_bytes_used(&full_control),
+            256,
+            "frame-full does not double reserve"
+        );
+        assert_eq!(
+            Arc::strong_count(&full_control.bytes),
+            2,
+            "the frame owns its byte permit"
+        );
+        full_control.close();
+        assert_eq!(try_queue_ws_frame(&full, &text), Err(WsQueueError::Closed));
+    }
+
+    #[tokio::test]
+    async fn ws_over_budget_cancels_a_pending_socket_write_and_releases_permits() {
+        let (sender, mut rx, control) = ws_client_channel(2, 1024);
+        let mut clients = WsClients::new();
+        clients.entry("*".into()).or_default().push(sender);
+        let mut closed = control.closed.subscribe();
+        let write_control = Arc::clone(&control);
+        let writer = tokio::spawn(async move {
+            let frame = rx.recv().await.expect("first frame");
+            let _hold_frame = frame;
+            tokio::select! {
+                biased;
+                _ = closed.changed() => {},
+                _ = std::future::pending::<()>() => {},
+            }
+            // Dropping rx and the in-flight frame releases all queue permits.
+        });
+        let text: Arc<str> = Arc::from("x".repeat(512));
+        broadcast_ws_text(&mut clients, "s", Arc::clone(&text));
+        tokio::task::yield_now().await;
+        assert_eq!(ws_bytes_used(&write_control), 512);
+        broadcast_ws_text(&mut clients, "s", Arc::clone(&text));
+        broadcast_ws_text(&mut clients, "s", text);
+        tokio::time::timeout(std::time::Duration::from_secs(1), writer)
+            .await
+            .expect("closed signal must interrupt a pending socket write")
+            .unwrap();
+        assert_eq!(ws_bytes_used(&write_control), 0);
+    }
+
     #[test]
     fn multipart_parse_keeps_the_client_message_id() {
         let src = include_str!("mod.rs");

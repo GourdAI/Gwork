@@ -59,7 +59,7 @@ where
 /// The three variants map 1:1 to `chat_replay`'s three branches. They share
 /// one sequential scan in [`SessionStore::load_replay_window`] so no branch
 /// ever materialises the full parsed frame tree again.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum ReplayMode {
     /// Paginated history: the last `rounds` conversation rounds whose frames
     /// are strictly older than `before_seq` (a `user` frame seq).
@@ -91,6 +91,13 @@ pub enum ReplayMode {
         limit: Option<usize>,
         max_bytes: Option<u64>,
     },
+    /// One historical run, used to rehydrate a compacted process view on demand.
+    /// This is a filter, not another retained conversation: only matching lines
+    /// are parsed and the response is bounded just like a mobile replay page.
+    Run {
+        run_id: String,
+        max_bytes: Option<u64>,
+    },
     /// Legacy parameter-less request: the last `cap` frames.
     Tail { cap: usize },
 }
@@ -115,6 +122,10 @@ pub struct ReplayWindow {
     /// rounds). `remaining_rounds` then also counts the rounds the budget
     /// dropped, keeping `hasMore` truthful for the client's paging loop.
     pub truncated: bool,
+    /// A `Run` request found its owner. This lets a lazy UI distinguish an
+    /// absent run from a missing/old backend instead of mistaking either for
+    /// an empty process history.
+    pub run_id_matched: bool,
 }
 
 /// Read a bare top-level `eventSeq` number out of a raw NDJSON line without
@@ -349,10 +360,104 @@ struct StreamIndex {
     latest_seq: i64,
     last_run_id: Option<String>,
     last_used: std::time::Instant,
+    /// Allocation-capacity snapshot computed before the global cache lock.
+    resident_bytes: u64,
 }
 
 const INDEX_CACHE_MAX_ENTRIES: usize = 64;
+/// Per-file ceiling. It is not a process-wide bound: 64 such entries could
+/// otherwise retain almost 4 GiB of probe indexes across long-lived sessions.
 const INDEX_CACHE_MAX_BYTES: u64 = 64 << 20;
+/// Shared across every stream. Misses fall back to the sidecar/full scan and do
+/// not alter replay results; only resident index memory is bounded here.
+const INDEX_CACHE_TOTAL_MAX_BYTES: u64 = 128 << 20;
+
+fn new_stream_index(
+    covered_len: u64,
+    mtime: Option<std::time::SystemTime>,
+    probes: std::sync::Arc<Vec<CachedProbe>>,
+    latest_seq: i64,
+    last_run_id: Option<String>,
+) -> StreamIndex {
+    // Scan only the optional sub-frame arrays here, before the global lock;
+    // the common no-subs vector needs no element-wise traversal at all.
+    let has_subs = probes.iter().any(|p| p.subs.is_some());
+    let resident_bytes = cached_probe_vec_bytes(&probes, has_subs)
+        + last_run_id.as_ref().map_or(0, |s| s.capacity() as u64);
+    StreamIndex {
+        covered_len,
+        mtime,
+        probes,
+        latest_seq,
+        last_run_id,
+        last_used: std::time::Instant::now(),
+        resident_bytes,
+    }
+}
+
+fn cached_probe_vec_bytes(probes: &std::sync::Arc<Vec<CachedProbe>>, include_subs: bool) -> u64 {
+    (std::mem::size_of::<StreamIndex>() + std::mem::size_of::<Vec<CachedProbe>>()) as u64
+        + (probes.capacity() * std::mem::size_of::<CachedProbe>()) as u64
+        + if include_subs {
+            probes
+                .iter()
+                .map(|p| {
+                    p.subs
+                        .as_ref()
+                        .map(|s| (std::mem::size_of::<Vec<i64>>() + s.capacity() * 8) as u64)
+                        .unwrap_or(0)
+                })
+                .sum()
+        } else {
+            0
+        }
+}
+
+fn cached_index_bytes(index: &StreamIndex) -> u64 {
+    index.resident_bytes
+}
+
+fn cached_index_entry_bytes(path: &PathBuf, index: &StreamIndex) -> u64 {
+    path.capacity() as u64 + cached_index_bytes(index)
+}
+
+fn stream_index_cache_bytes(cache: &std::collections::HashMap<PathBuf, StreamIndex>) -> u64 {
+    (cache.capacity() * std::mem::size_of::<(PathBuf, StreamIndex)>()) as u64
+        + cache
+            .iter()
+            .map(|(path, index)| cached_index_entry_bytes(path, index))
+            .sum::<u64>()
+}
+
+/// Insert/replace then apply BOTH entry and total-byte LRU budgets. The hot
+/// entry is preferred, but is not exempt: a single oversized entry is evicted
+/// too. Probe sizes are calculated once before taking the global cache lock.
+fn cache_stream_index(
+    cache: &mut std::collections::HashMap<PathBuf, StreamIndex>,
+    path: PathBuf,
+    index: StreamIndex,
+) {
+    cache.insert(path.clone(), index);
+    let mut bytes = stream_index_cache_bytes(cache);
+    while !cache.is_empty()
+        && (cache.len() > INDEX_CACHE_MAX_ENTRIES || bytes > INDEX_CACHE_TOTAL_MAX_BYTES)
+    {
+        let Some(oldest) = cache
+            .iter()
+            .filter(|(key, _)| **key != path)
+            .min_by_key(|(_, index)| index.last_used)
+            .map(|(key, _)| key.clone())
+            .or_else(|| Some(path.clone()))
+        else {
+            break;
+        };
+        if let Some(evicted) = cache.remove(&oldest) {
+            // HashMap capacity does not shrink on removal, so subtract only the
+            // entry's owned allocations instead of rescanning every probe.
+            bytes = bytes.saturating_sub(cached_index_entry_bytes(&oldest, &evicted));
+        }
+    }
+}
 
 // ── On-disk index sidecar ────────────────────────────────────────────────
 //
@@ -639,12 +744,45 @@ fn stream_index_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, Str
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Borrowed, allocation-free frame header used by replay probes.
+///
+/// The previous substring scanner accepted `"runId"` inside message text and
+/// stopped at escaped quotes. A borrowed serde struct preserves the streaming
+/// benefit (no `Value` tree for the whole file) while giving JSON's actual
+/// object, nesting and escaping rules their correct meaning.
+#[derive(Debug, Deserialize)]
+struct ReplayHeader<'a> {
+    #[serde(rename = "type")]
+    frame_type: Option<&'a str>,
+    #[serde(rename = "runId", borrow)]
+    run_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "eventSeq")]
+    event_seq: Option<i64>,
+    #[serde(default, borrow)]
+    args: ReplayArgs<'a>,
+    #[serde(rename = "parentRunId", borrow)]
+    parent_run_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReplayArgs<'a> {
+    #[serde(rename = "invocationId")]
+    invocation_id: Option<&'a str>,
+}
+
 /// Probe one raw line into its cacheable scalars (shared by the cold scan and
 /// the incremental continuation so both paths can never drift apart).
 fn probe_line_at(line: &str, off: u64, len: usize) -> (CachedProbe, Option<String>) {
-    let run_id = probe_string_field(line, "runId");
-    let frame_type = probe_string_field(line, "type");
-    let kind = delta_kind_of(frame_type.as_deref());
+    let header = serde_json::from_str::<ReplayHeader<'_>>(line).unwrap_or(ReplayHeader {
+        frame_type: None,
+        run_id: None,
+        event_seq: None,
+        args: ReplayArgs::default(),
+        parent_run_id: None,
+    });
+    let run_id = header.run_id.map(|id| id.into_owned());
+    let frame_type = header.frame_type;
+    let kind = delta_kind_of(frame_type);
     let owner = if kind.is_some() {
         delta_owner_of(line, run_id.as_deref())
     } else {
@@ -668,7 +806,7 @@ fn probe_line_at(line: &str, off: u64, len: usize) -> (CachedProbe, Option<Strin
     };
     (
         CachedProbe {
-            seq: probe_event_seq(line),
+            seq: header.event_seq,
             kind,
             owner,
             // 【2026-12-24 用户报障 · P0】定时任务的指令帧是 `user_input`（scheduled_runner 用
@@ -1022,14 +1160,13 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
         // its index advanced. (Returning early here would freeze the index at
         // the persisted coverage and silently drop every later frame.)
         if let Some((p, latest, run, cov)) = read_index_sidecar(path, len, meta.modified().ok()) {
-            cached = Some(StreamIndex {
-                covered_len: cov,
-                mtime: meta.modified().ok(),
-                probes: std::sync::Arc::new(p),
-                latest_seq: latest,
-                last_run_id: run,
-                last_used: std::time::Instant::now(),
-            });
+            cached = Some(new_stream_index(
+                cov,
+                meta.modified().ok(),
+                std::sync::Arc::new(p),
+                latest,
+                run,
+            ));
         }
     }
     if let Some(e) = cached.take() {
@@ -1058,16 +1195,10 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
                     .map(|existing| existing.covered_len >= covered)
                     .unwrap_or(false);
                 if !keep_existing {
-                    guard.insert(
+                    cache_stream_index(
+                        &mut guard,
                         path.clone(),
-                        StreamIndex {
-                            covered_len: covered,
-                            mtime,
-                            probes: arc.clone(),
-                            latest_seq: latest,
-                            last_run_id: run.clone(),
-                            last_used: std::time::Instant::now(),
-                        },
+                        new_stream_index(covered, mtime, arc.clone(), latest, run.clone()),
                     );
                 }
             });
@@ -1111,11 +1242,13 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
                     off = line_off;
                     break;
                 }
-                let mut trimmed = buf.clone();
-                while matches!(trimmed.last(), Some(&b'\n') | Some(&b'\r')) {
-                    trimmed.pop();
+                while matches!(buf.last(), Some(&b'\n') | Some(&b'\r')) {
+                    buf.pop();
                 }
-                let Ok(text) = String::from_utf8(trimmed) else {
+                // Borrow the trimmed line instead of cloning the whole buffer
+                // into a second String: one large tool-result line must not
+                // momentarily occupy three full copies during replay indexing.
+                let Ok(text) = std::str::from_utf8(&buf) else {
                     continue;
                 };
                 // Same raw-line emptiness rule as the historical cold scan:
@@ -1123,7 +1256,7 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
                 if text.is_empty() {
                     continue;
                 }
-                let (p, run_id) = probe_line_at(&text, line_off, text.len());
+                let (p, run_id) = probe_line_at(text, line_off, text.len());
                 fold_probe_meta(&mut agg, &p, run_id);
                 pending_bytes += cached_probe_memory(&p);
                 pending.push(p);
@@ -1172,30 +1305,19 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
                 .map(|existing| existing.covered_len >= covered_len)
                 .unwrap_or(false);
             if !keep_existing {
-                guard.insert(
+                cache_stream_index(
+                    &mut guard,
                     path.clone(),
-                    StreamIndex {
+                    new_stream_index(
                         covered_len,
                         mtime,
-                        probes: std::sync::Arc::clone(&probes),
+                        std::sync::Arc::clone(&probes),
                         latest_seq,
-                        last_run_id: last_run_id.clone(),
-                        last_used: now,
-                    },
+                        last_run_id.clone(),
+                    ),
                 );
-            }
-            if guard.len() > INDEX_CACHE_MAX_ENTRIES {
-                let mut order: Vec<(PathBuf, std::time::Instant)> = guard
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.last_used))
-                    .collect();
-                order.sort_by_key(|(_, t)| *t);
-                for (k, _) in order
-                    .iter()
-                    .take(order.len().saturating_sub(INDEX_CACHE_MAX_ENTRIES))
-                {
-                    guard.remove(k);
-                }
+            } else if let Some(existing) = guard.get_mut(path) {
+                existing.last_used = now;
             }
             !keep_existing
         });
@@ -1240,7 +1362,7 @@ fn probe_index(path: &PathBuf) -> (std::sync::Arc<Vec<CachedProbe>>, i64, Option
 /// the window selection stay exact without seeking: `eventSeq`/`type` are
 /// read by substring probes, and only lines inside the selected window are
 /// JSON-parsed.
-fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
+fn load_replay_window_at(path: &PathBuf, mode: &ReplayMode) -> ReplayWindow {
     flush_delta_buffer(path);
     let (probes, latest_seq, last_run_id) = probe_index(path);
     let mut out = ReplayWindow::default();
@@ -1248,6 +1370,14 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
     out.last_run_id = last_run_id;
     if probes.is_empty() {
         return out;
+    }
+
+    if let ReplayMode::Run {
+        ref run_id,
+        max_bytes,
+    } = mode
+    {
+        return load_run_replay_at(path, &probes, out, run_id, *max_bytes);
     }
 
     // `After` (live-stream recovery) is kept frame-for-frame: it is small by
@@ -1262,8 +1392,10 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
         after_seq,
         limit,
         max_bytes,
-    } = mode
+    } = *mode
     {
+        // These are small cursor options, borrowed Copy fields only; the
+        // session frames and the Run filter's String remain owned by caller.
         // How many logical frames of `p` sit past the cursor: 1 for an
         // ordinary line, the matching sub-frame count for a merged line.
         let subs_after = |p: &CachedProbe| -> usize {
@@ -1380,7 +1512,7 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
             let eligible_end = match before_seq {
                 Some(b) => probes
                     .iter()
-                    .rposition(|p| p.seq.map(|s| s < b).unwrap_or(false))
+                    .rposition(|p| p.seq.map(|s| s < *b).unwrap_or(false))
                     .map(|i| i + 1)
                     .unwrap_or(0),
                 None => probes.len(),
@@ -1413,14 +1545,14 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
                 out.remaining_rounds = 0;
                 (0, eligible_end)
             } else {
-                let want = if rounds > 0 { rounds } else { starts.len() };
+                let want = if *rounds > 0 { *rounds } else { starts.len() };
                 let take_from = starts.len().saturating_sub(want);
                 out.remaining_rounds = take_from;
                 (starts[take_from], eligible_end)
             }
         }
-        ReplayMode::Tail { cap } => (probes.len().saturating_sub(cap), probes.len()),
-        ReplayMode::After { .. } => unreachable!("handled above"),
+        ReplayMode::Tail { cap } => (probes.len().saturating_sub(*cap), probes.len()),
+        ReplayMode::After { .. } | ReplayMode::Run { .. } => unreachable!("handled above"),
     };
     if start >= end {
         return out;
@@ -1430,7 +1562,7 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
             before_seq,
             max_bytes,
             ..
-        } => (before_seq, max_bytes),
+        } => (*before_seq, *max_bytes),
         _ => (None, None),
     };
 
@@ -1509,6 +1641,156 @@ fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                 out.events.push(v);
             }
+        }
+    });
+    run.flush(&mut out.events);
+    out
+}
+
+/// Re-read only one run from the existing seekable probe index. The UI retains
+/// just the final answer while its process is compacted; expanding that answer
+/// uses this view as the source of truth instead of retaining a second copy of
+/// every tool result, reasoning buffer and sub-agent DOM in the renderer.
+fn load_run_replay_at(
+    path: &PathBuf,
+    probes: &[CachedProbe],
+    mut out: ReplayWindow,
+    run_id: &str,
+    max_bytes: Option<u64>,
+) -> ReplayWindow {
+    // Discover lineage before selecting lines. A grandchild can reach the disk
+    // before its parent's first frame (parallel delegation), so a single
+    // forward filter would permanently omit it. This map is REQUEST-scoped and
+    // holds only the handful of lines with explicit parentRunId: no runId
+    // String is added to every cached probe.
+    let mut parent_by_run = std::collections::HashMap::<String, String>::new();
+    let mut legacy_subagents = false;
+    read_probe_range(path, probes, 0, probes.len(), |line, _| {
+        if line.contains("\"parentRunId\"") {
+            if let Ok(header) = serde_json::from_str::<ReplayHeader<'_>>(line) {
+                if let (Some(id), Some(parent)) = (header.run_id, header.parent_run_id) {
+                    // A cycle cannot gain membership through this relation:
+                    // selection always starts at the exact requested run.
+                    parent_by_run
+                        .entry(id.into_owned())
+                        .or_insert_with(|| parent.into_owned());
+                }
+            }
+        } else if line.contains("\"invocationId\"") && line.contains("\"sub-") {
+            if let Ok(header) = serde_json::from_str::<ReplayHeader<'_>>(line) {
+                legacy_subagents |= header.args.invocation_id.is_some()
+                    && header
+                        .run_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("sub-"));
+            }
+        }
+    });
+
+    let is_descendant = |id: &str| {
+        let mut current = id;
+        let mut remaining = parent_by_run.len() + 1;
+        while remaining > 0 {
+            remaining -= 1;
+            if current == run_id {
+                return true;
+            }
+            let Some(parent) = parent_by_run.get(current) else {
+                return false;
+            };
+            current = parent.as_str();
+        }
+        false
+    };
+
+    // Pass two uses the existing seekable offsets. Only selected JSON lines
+    // are materialised, and the selected range, not the full log, is reread.
+    let mut matching = std::collections::VecDeque::new();
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    let mut used = 0u64;
+    let mut legacy_parent_active = false;
+    let mut incomplete_legacy = false;
+    read_probe_range(path, probes, 0, probes.len(), |line, i| {
+        let Ok(header) = serde_json::from_str::<ReplayHeader<'_>>(line) else {
+            return;
+        };
+        let own = header.run_id.as_deref() == Some(run_id);
+        let direct_child = header.parent_run_id.as_deref() == Some(run_id);
+        let child = direct_child || header.run_id.as_deref().is_some_and(is_descendant);
+        if header.frame_type == Some("user") {
+            legacy_parent_active = false;
+        } else if let Some(id) = header.run_id.as_deref() {
+            if !id.starts_with("sub-") {
+                legacy_parent_active = id == run_id;
+            }
+        }
+        if own && header.frame_type == Some("done") {
+            legacy_parent_active = false;
+        }
+        if legacy_subagents
+            && legacy_parent_active
+            && header.args.invocation_id.is_some()
+            && header
+                .run_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("sub-"))
+            && header.parent_run_id.is_none()
+        {
+            // There is no durable parent field, so never guess from adjacency.
+            incomplete_legacy = true;
+        }
+        if !(own || child) {
+            return;
+        }
+        out.run_id_matched = true;
+        first.get_or_insert(i);
+        last = i;
+        if max_bytes.is_none() {
+            matching.push_back(i);
+            return;
+        }
+        used = used.saturating_add(probes[i].len as u64);
+        let budget = max_bytes.unwrap_or(0);
+        while used > budget && !matching.is_empty() {
+            let remove = matching.pop_front().expect("non-empty tail window");
+            used = used.saturating_sub(probes[remove].len as u64);
+            out.truncated = true;
+        }
+        matching.push_back(i);
+    });
+    if incomplete_legacy {
+        out.truncated = true;
+    }
+    if first.is_none() {
+        return out;
+    };
+    if matching.is_empty() {
+        // The unlimited path already holds all offsets. This is only reachable
+        // for a malformed zero-budget request; preserve one tail frame.
+        matching.push_back(last);
+        out.truncated = true;
+    }
+    let start = matching[0];
+    let mut next = 0usize;
+    let mut run = DeltaRun::default();
+    let mut delta_kind: Option<&'static str> = None;
+    let mut delta_owner = 0;
+    read_probe_range(path, probes, start, last + 1, |line, i| {
+        if matching.get(next).copied() != Some(i) {
+            return;
+        }
+        next += 1;
+        let p = &probes[i];
+        if p.kind != delta_kind || (p.kind.is_some() && p.owner != delta_owner) {
+            run.flush(&mut out.events);
+            delta_kind = p.kind;
+            delta_owner = p.owner;
+        }
+        if p.kind.is_some() {
+            run.push(line, p);
+        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            out.events.push(v);
         }
     });
     run.flush(&mut out.events);
@@ -1889,6 +2171,141 @@ pub fn remove_subagent_scratch(
     // so a sibling sub-agent's scratch list is never touched.
     if let Some(parent) = dir.parent() {
         let _ = std::fs::remove_dir(parent);
+    }
+}
+
+/// Directory name of one run's private scratch area, inside the owning
+/// session's directory (`<session_dir>/scratch/<run_id>`).
+///
+/// This is where a run's throwaway files belong: probe scripts, one-off
+/// diagnostics, intermediate dumps. It used to have no home at all, so models
+/// dropped them at the workspace root (`probe.js`, `_mut_*.cjs`,
+/// `.tmp_*.js`…) and the user had to hand-delete them before every commit.
+/// The earlier fix only hid those names from the change panel; the files
+/// stayed on disk and in `git status`. A session-owned directory has an
+/// owner: the run deletes it on completion, and deleting the session removes
+/// whatever a crash left behind.
+pub const SCRATCH_DIR_NAME: &str = "scratch";
+/// Directory name of the no-session fallback (`<workspace>/.gwork/scratch`).
+///
+/// CLI one-shots and ACP runs have no session storage. Their scratch still
+/// must not land at the workspace root, and `.gwork` is already gitignored
+/// and excluded from the change ledger, so leftovers there never show up in a
+/// commit.
+pub const WORKSPACE_SCRATCH_DIR_NAME: &str = ".gwork";
+
+/// Private scratch directory for one run's throwaway files.
+///
+/// `session_dir` is the **owning** session's directory — the real
+/// conversation's, for a delegated run too (a sub-agent's own `session_dir`
+/// is `None`; passing the parent's is what keeps its scratch inside the
+/// conversation that spawned it). Callers with no session storage at all
+/// (CLI one-shots, ACP) pass `None` and fall back to
+/// `<workspace>/.gwork/scratch/<run_id>`.
+///
+/// `run_id` is caller data, so it is sanitised: a path assembled from it can
+/// never leave the scratch root.
+pub fn run_scratch_dir(
+    session_dir: Option<&std::path::Path>,
+    workspace: &std::path::Path,
+    run_id: &str,
+) -> PathBuf {
+    let root = match session_dir {
+        Some(dir) => dir.join(SCRATCH_DIR_NAME),
+        None => workspace
+            .join(WORKSPACE_SCRATCH_DIR_NAME)
+            .join(SCRATCH_DIR_NAME),
+    };
+    root.join(sanitise_run_id(run_id))
+}
+
+/// Drop one run's scratch directory, then the `scratch` parent when it is now
+/// empty. Best effort by design: a failed removal only leaves a stale
+/// directory behind, and a session-owned one is removed with the session
+/// anyway.
+pub fn remove_run_scratch(
+    session_dir: Option<&std::path::Path>,
+    workspace: &std::path::Path,
+    run_id: &str,
+) {
+    let dir = run_scratch_dir(session_dir, workspace, run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+    // `remove_dir` (not `remove_dir_all`) succeeds only on an empty directory,
+    // so a sibling run's scratch is never touched.
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+/// Deletes one run's scratch directory on unwind, unless [`finish`](Self::finish)
+/// already did.
+///
+/// The cleanup used to be a bare call after `agent.run().await`. A normal
+/// return reaches it; a panic inside the run unwinds past it and the directory
+/// the prompt just advertised stays on disk. Arming the guard *before* the run
+/// starts makes unwind fire the same removal.
+///
+/// It must not fire on every drop. A suspension (ask_user / HITL) keeps the
+/// run id, and the resumed segment's prompt names the same directory — deleting
+/// it at the suspension boundary would wipe files the model was told would
+/// still be there. Callers therefore [`finish`](Self::finish) only when the run
+/// is actually over, and [`retain`](Self::retain) when a later segment still
+/// owns the directory. Drop is the panic backstop, not the normal path.
+///
+/// Best effort, same as [`remove_run_scratch`]: a removal that fails leaves one
+/// stale directory, and a session-owned one still dies with the session.
+pub struct RunScratchGuard {
+    session_dir: Option<std::path::PathBuf>,
+    workspace: std::path::PathBuf,
+    run_id: String,
+    armed: bool,
+}
+
+impl RunScratchGuard {
+    pub fn arm(
+        session_dir: Option<&std::path::Path>,
+        workspace: &std::path::Path,
+        run_id: &str,
+    ) -> Self {
+        Self {
+            session_dir: session_dir.map(|p| p.to_path_buf()),
+            workspace: workspace.to_path_buf(),
+            run_id: run_id.to_string(),
+            armed: true,
+        }
+    }
+
+    /// The run is over (completed, cancelled, errored, turn ceiling). Delete
+    /// now rather than waiting for drop, so a caller can assert the directory
+    /// is gone before this guard goes out of scope.
+    pub fn finish(&mut self) {
+        if self.armed {
+            self.armed = false;
+            remove_run_scratch(
+                self.session_dir.as_deref(),
+                &self.workspace,
+                &self.run_id,
+            );
+        }
+    }
+
+    /// A later segment of the same run still advertises this directory (a
+    /// suspension resumes with the same run id). Dropping this guard must not
+    /// delete it.
+    pub fn retain(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunScratchGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_run_scratch(
+                self.session_dir.as_deref(),
+                &self.workspace,
+                &self.run_id,
+            );
+        }
     }
 }
 
@@ -3088,7 +3505,7 @@ impl SessionStore {
     /// deltas, so the on-disk format and the Java kernel stay compatible.
     pub fn load_replay_window(&self, id: &str, mode: ReplayMode) -> ReplayWindow {
         let path = self.stream_file(id);
-        offload(move || load_replay_window_at(&path, mode))
+        offload(move || load_replay_window_at(&path, &mode))
     }
 
     /// Load all persisted stream frames for replay.
@@ -3964,6 +4381,12 @@ impl SessionRoots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Keep the existing fixture call shape while production borrows its small
+    // cursor enum. This forwards a reference; no events/history are cloned.
+    fn load_replay_window_at(path: &PathBuf, mode: ReplayMode) -> ReplayWindow {
+        super::load_replay_window_at(path, &mode)
+    }
 
     /// Scratch sessions root, unique per test (no tempfile dev-dependency here).
     struct Scratch(PathBuf);
@@ -5026,14 +5449,7 @@ mod tests {
         store.append_stream_frame(id, &frame);
         stream_index_cache().lock().unwrap().insert(
             path.clone(),
-            StreamIndex {
-                covered_len: 0,
-                mtime: None,
-                probes: std::sync::Arc::new(Vec::new()),
-                latest_seq: 0,
-                last_run_id: None,
-                last_used: std::time::Instant::now(),
-            },
+            new_stream_index(0, None, std::sync::Arc::new(Vec::new()), 0, None),
         );
 
         store.delete_session(id).unwrap();
@@ -5703,16 +6119,16 @@ mod tests {
         };
         clear();
         let t = std::time::Instant::now();
-        let wm = load_replay_window_at(&src, mobile);
+        let wm = load_replay_window_at(&src, mobile.clone());
         let mobile_cold = t.elapsed();
         let t = std::time::Instant::now();
-        let _ = load_replay_window_at(&src, mobile);
+        let _ = load_replay_window_at(&src, mobile.clone());
         let mobile_warm = t.elapsed();
 
         // ── the mobile shape after a "process restart" (sidecar only) ──
         clear();
         let t = std::time::Instant::now();
-        let _ = load_replay_window_at(&src, mobile);
+        let _ = load_replay_window_at(&src, mobile.clone());
         let mobile_restart = t.elapsed();
 
         // ── full window, cold / warm ──
@@ -6464,7 +6880,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let scanned = load_replay_window_at(&f.0, mode);
+        let scanned = load_replay_window_at(&f.0, mode.clone());
         assert!(
             index_sidecar_path(&f.0).exists(),
             "a scan must persist the index"
@@ -6475,7 +6891,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let persisted = load_replay_window_at(&f.0, mode);
+        let persisted = load_replay_window_at(&f.0, mode.clone());
         assert_eq!(
             persisted.events, scanned.events,
             "sidecar window must match the scan exactly"
@@ -6494,7 +6910,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let after_corruption = load_replay_window_at(&f.0, mode);
+        let after_corruption = load_replay_window_at(&f.0, mode.clone());
         assert_eq!(
             after_corruption.events, scanned.events,
             "a corrupt sidecar must never be trusted"
@@ -6914,6 +7330,264 @@ mod tests {
         );
         assert!(!full.truncated);
         assert_eq!(full.events.len(), 9);
+    }
+
+    #[test]
+    fn stream_index_cache_enforces_global_byte_lru_not_only_entry_count() {
+        let mut cache = std::collections::HashMap::new();
+        let probe = CachedProbe {
+            seq: Some(1),
+            off: 0,
+            len: 1,
+            kind: Some("text"),
+            owner: 0,
+            is_user: false,
+            subs: None,
+        };
+        // Match the compact production representation; 40k probes is not 64MiB.
+        let probes_per_entry =
+            (INDEX_CACHE_MAX_BYTES / cached_probe_memory(&probe)).max(1) as usize + 1;
+        let mk = |seq| {
+            new_stream_index(
+                1,
+                None,
+                std::sync::Arc::new(
+                    (0..probes_per_entry)
+                        .map(|off| CachedProbe {
+                            seq: Some(seq),
+                            off: off as u64,
+                            subs: probe.subs.clone(),
+                            ..probe
+                        })
+                        .collect(),
+                ),
+                seq,
+                None,
+            )
+        };
+        for i in 0..5 {
+            cache_stream_index(
+                &mut cache,
+                PathBuf::from(format!("stream-{i}.ndjson")),
+                mk(i),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(stream_index_cache_bytes(&cache) <= INDEX_CACHE_TOTAL_MAX_BYTES);
+        }
+        assert!(
+            cache.len() < 5,
+            "large entries must not accumulate to 5 x ~64MiB: {}",
+            cache.len()
+        );
+        assert!(
+            cache.contains_key(Path::new("stream-4.ndjson")),
+            "newest entry stays hot"
+        );
+        assert!(
+            !cache.contains_key(Path::new("stream-0.ndjson")),
+            "oldest entry is evicted first"
+        );
+        cache.clear();
+        cache_stream_index(&mut cache, PathBuf::from("only.ndjson"), mk(9));
+        assert!(
+            !cache.is_empty() && stream_index_cache_bytes(&cache) <= INDEX_CACHE_TOTAL_MAX_BYTES,
+            "an ordinary hot entry stays cached when it fits"
+        );
+
+        let reserved = Vec::<CachedProbe>::with_capacity(
+            (INDEX_CACHE_TOTAL_MAX_BYTES / std::mem::size_of::<CachedProbe>() as u64) as usize + 1,
+        );
+        let oversized = new_stream_index(1, None, std::sync::Arc::new(reserved), 1, None);
+        assert!(cached_index_bytes(&oversized) > INDEX_CACHE_TOTAL_MAX_BYTES);
+        cache_stream_index(&mut cache, PathBuf::from("oversized.ndjson"), oversized);
+        assert!(
+            cache.is_empty(),
+            "even the newest oversized entry is evicted"
+        );
+        assert!(stream_index_cache_bytes(&cache) < INDEX_CACHE_TOTAL_MAX_BYTES);
+
+        let mut reserved = Vec::new();
+        reserved.reserve(4096);
+        reserved.push(probe);
+        let index = new_stream_index(1, None, std::sync::Arc::new(reserved), 1, None);
+        assert!(
+            cached_index_bytes(&index) > (4096 * std::mem::size_of::<CachedProbe>()) as u64,
+            "resident accounting includes spare Vec capacity, not only probe.len()"
+        );
+    }
+
+    #[test]
+    fn run_replay_filters_before_building_the_response_and_honours_its_budget() {
+        let mut lines = Vec::new();
+        for (run, seq, text) in [
+            ("r1", 1, "old"),
+            ("r1", 2, " answer"),
+            ("r2", 4, "new"),
+            ("r2", 5, " answer"),
+        ] {
+            lines.push(
+                serde_json::json!({
+                    "type": "text", "runId": run, "eventSeq": seq, "text": text,
+                    "createdAt": seq as u64,
+                })
+                .to_string(),
+            );
+            if seq == 2 || seq == 5 {
+                lines.push(
+                    serde_json::json!({
+                        "type": "done", "runId": run, "eventSeq": seq + 1,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        let f = StreamScratch::new("lazy-run", &lines);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Run {
+                run_id: "r2".to_string(),
+                max_bytes: Some(8 << 20),
+            },
+        );
+        assert!(w.run_id_matched);
+        assert_eq!(w.events.len(), 2, "coalesced text + done");
+        assert_eq!(w.events[0]["text"], "new answer");
+        assert!(w.events.iter().all(|e| e["runId"] == "r2"));
+        assert!(!w.truncated);
+        assert_eq!(w.latest_seq, 6, "metadata still covers the whole stream");
+
+        let missing = load_replay_window_at(
+            &f.0,
+            ReplayMode::Run {
+                run_id: "does-not-exist".to_string(),
+                max_bytes: Some(8 << 20),
+            },
+        );
+        assert!(!missing.run_id_matched);
+        assert!(missing.events.is_empty());
+
+        let tail = load_replay_window_at(
+            &f.0,
+            ReplayMode::Run {
+                run_id: "r2".to_string(),
+                max_bytes: Some(1),
+            },
+        );
+        assert!(tail.truncated);
+        assert_eq!(tail.events.len(), 1);
+        assert_eq!(tail.events[0]["type"], "done");
+    }
+
+    #[test]
+    fn run_replay_includes_explicit_subagents_without_guessing_legacy_ownership() {
+        let lines = vec![
+            serde_json::json!({"type":"text", "sessionId":"work-a", "runId":"r1", "eventSeq":1, "text":"before"}).to_string(),
+            serde_json::json!({"type":"agent_start", "sessionId":"work-a", "eventSeq":2,
+                "parentRunId":"r1", "args":{"invocationId":"task-1", "agentName":"explore"}}).to_string(),
+            serde_json::json!({"type":"reason", "sessionId":"work-a", "runId":"sub-task-1", "eventSeq":3,
+                "parentRunId":"r1", "text":"child thought", "args":{"invocationId":"task-1", "agentName":"explore"}}).to_string(),
+            serde_json::json!({"type":"text", "sessionId":"work-a", "runId":"r2", "eventSeq":4, "text":"other"}).to_string(),
+            serde_json::json!({"type":"text", "sessionId":"work-a", "runId":"r1", "eventSeq":5, "text":"after"}).to_string(),
+            serde_json::json!({"type":"done", "sessionId":"work-a", "runId":"r1", "eventSeq":6}).to_string(),
+        ];
+        let f = StreamScratch::new("lazy-run-subagent-lineage", &lines);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Run {
+                run_id: "r1".into(),
+                max_bytes: None,
+            },
+        );
+        assert!(w.run_id_matched);
+        assert!(!w.truncated, "new explicit lineage is complete");
+        assert_eq!(
+            w.events.len(),
+            5,
+            "two main text runs, start, child reason and done"
+        );
+        assert_eq!(w.events[0]["text"], "before");
+        assert_eq!(w.events[1]["type"], "agent_start");
+        assert_eq!(w.events[2]["text"], "child thought");
+        assert_eq!(w.events[3]["text"], "after");
+        assert_eq!(w.events[4]["type"], "done");
+        assert!(w
+            .events
+            .iter()
+            .all(|e| e["runId"] == "r1" || e["parentRunId"] == "r1"));
+
+        let legacy = vec![
+            serde_json::json!({"type":"text", "runId":"r1", "eventSeq":1, "text":"before"})
+                .to_string(),
+            serde_json::json!({"type":"reason", "runId":"sub-old", "eventSeq":2,
+                "text":"unknown owner", "args":{"invocationId":"old"}})
+            .to_string(),
+            serde_json::json!({"type":"done", "runId":"r1", "eventSeq":3}).to_string(),
+        ];
+        let f = StreamScratch::new("lazy-run-legacy-lineage", &legacy);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Run {
+                run_id: "r1".into(),
+                max_bytes: None,
+            },
+        );
+        assert!(
+            w.truncated,
+            "ambiguous pre-lineage content must not be presented as complete"
+        );
+        assert_eq!(w.events.len(), 2);
+        assert!(w.events.iter().all(|e| e["runId"] == "r1"));
+    }
+
+    #[test]
+    fn run_replay_follows_nested_child_lineage_without_crossing_runs() {
+        let lines = vec![
+            serde_json::json!({"type":"text", "runId":"r1", "eventSeq":1, "text":"main"}).to_string(),
+            serde_json::json!({"type":"text", "runId":"sub-one", "parentRunId":"r1", "eventSeq":2, "text":"one", "args":{"invocationId":"one"}}).to_string(),
+            serde_json::json!({"type":"text", "runId":"sub-two", "parentRunId":"sub-one", "eventSeq":3, "text":"two", "args":{"invocationId":"two"}}).to_string(),
+            serde_json::json!({"type":"text", "runId":"sub-other", "parentRunId":"r2", "eventSeq":4, "text":"other", "args":{"invocationId":"other"}}).to_string(),
+            serde_json::json!({"type":"done", "runId":"r1", "eventSeq":5}).to_string(),
+        ];
+        let f = StreamScratch::new("lazy-run-nested-lineage", &lines);
+        let w = load_replay_window_at(
+            &f.0,
+            ReplayMode::Run {
+                run_id: "r1".into(),
+                max_bytes: None,
+            },
+        );
+        assert!(!w.truncated);
+        let text = w
+            .events
+            .iter()
+            .filter_map(|e| e["text"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(text, ["main", "one", "two"]);
+    }
+
+    #[test]
+    fn replay_header_obeys_json_escaping_and_ignores_nested_impostors() {
+        let (probe, run) = probe_line_at(
+            r#"{"type":"action_start","runId":"r1","eventSeq":9,"text":"\"runId\":\"r2\"","args":{"type":"text","runId":"r3"}}"#,
+            0,
+            128,
+        );
+        assert_eq!(run.as_deref(), Some("r1"));
+        assert_eq!(probe.seq, Some(9));
+        assert_eq!(
+            probe.kind, None,
+            "nested args.type must not turn a tool frame into text"
+        );
+        let (_, escaped) = probe_line_at(
+            r#"{"type":"text","runId":"r\u0031","eventSeq":10,"text":"ok"}"#,
+            0,
+            64,
+        );
+        assert_eq!(
+            escaped.as_deref(),
+            Some("r1"),
+            "JSON Unicode escapes must decode"
+        );
     }
 
     #[test]
@@ -7523,5 +8197,135 @@ mod tests {
             session.is_dir(),
             "the session directory itself is never touched"
         );
+    }
+
+    // ── per-run scratch directories ────────────────────────────────────────
+
+    /// A run's throwaway files must live **inside the owning session's
+    /// directory**, so deleting the session removes every leftover. At the
+    /// workspace root there is no owner to clean them up, and that is exactly
+    /// where they used to pile up (`probe.js`, `_mut_*.cjs`) for the user to
+    /// hand-delete before every commit.
+    #[test]
+    fn run_scratch_lives_inside_the_owning_session() {
+        let session = PathBuf::from("/sessions/root/work-abc");
+        let workspace = PathBuf::from("/kernel/workspace");
+        assert_eq!(
+            run_scratch_dir(Some(&session), &workspace, "run-1"),
+            session.join(SCRATCH_DIR_NAME).join("run-1")
+        );
+        // No session storage at all (CLI one-shots, ACP): the gitignored
+        // workspace fallback, never the workspace root.
+        assert_eq!(
+            run_scratch_dir(None, &workspace, "run-1"),
+            workspace
+                .join(WORKSPACE_SCRATCH_DIR_NAME)
+                .join(SCRATCH_DIR_NAME)
+                .join("run-1")
+        );
+        // A run id is caller data: it can never walk out of the scratch root.
+        let escaped = run_scratch_dir(Some(&session), &workspace, "../../escape");
+        assert_eq!(
+            escaped.parent(),
+            Some(session.join(SCRATCH_DIR_NAME).as_path())
+        );
+        assert!(!escaped
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)));
+        // An empty id still yields a usable directory name.
+        assert!(run_scratch_dir(Some(&session), &workspace, "")
+            .parent()
+            .unwrap()
+            .ends_with(SCRATCH_DIR_NAME));
+    }
+
+    /// Removing one run's scratch must leave a sibling run's files alone, and
+    /// the `scratch` directory must disappear once the last one is gone —
+    /// without ever touching the session directory itself.
+    #[test]
+    fn removing_one_run_scratch_keeps_the_siblings() {
+        let s = Scratch::new("run-scratch");
+        let session = s.0.join("work-owner");
+        let workspace = s.0.join("workspace");
+        std::fs::create_dir_all(&session).unwrap();
+        let a = run_scratch_dir(Some(&session), &workspace, "run-a");
+        let b = run_scratch_dir(Some(&session), &workspace, "run-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("probe.js"), "a\n").unwrap();
+        std::fs::write(b.join("probe.js"), "b\n").unwrap();
+
+        remove_run_scratch(Some(&session), &workspace, "run-a");
+        assert!(!a.exists(), "the finished run's scratch must be gone");
+        assert!(
+            b.join("probe.js").exists(),
+            "a sibling run's scratch must survive"
+        );
+        assert!(
+            session.join(SCRATCH_DIR_NAME).is_dir(),
+            "the parent stays while a sibling is alive"
+        );
+
+        remove_run_scratch(Some(&session), &workspace, "run-b");
+        assert!(
+            !session.join(SCRATCH_DIR_NAME).exists(),
+            "the empty parent is pruned"
+        );
+        assert!(
+            session.is_dir(),
+            "the session directory itself is never touched"
+        );
+        // The workspace root must not have grown a scratch directory either.
+        assert!(!workspace.join(SCRATCH_DIR_NAME).exists());
+    }
+
+    /// The guard is what makes the cleanup survive a panic: a bare call after
+    /// `run().await` is skipped by unwind, and that is exactly how a scratch
+    /// directory the prompt had just advertised used to be left behind.
+    ///
+    /// `finish` is the normal end of a run. `retain` is a suspension: the
+    /// resumed segment keeps the run id and still advertises the directory, so
+    /// dropping the suspended segment's guard must not delete it. Drop without
+    /// either call is the panic backstop and must still delete.
+    #[test]
+    fn run_scratch_guard_finishes_retains_and_cleans_up_on_drop() {
+        let s = Scratch::new("run-scratch-guard");
+        let session = s.0.join("work-owner");
+        let workspace = s.0.join("workspace");
+        std::fs::create_dir_all(&session).unwrap();
+
+        let finished = run_scratch_dir(Some(&session), &workspace, "run-done");
+        std::fs::create_dir_all(&finished).unwrap();
+        std::fs::write(finished.join("probe.js"), "done\n").unwrap();
+        let mut guard = RunScratchGuard::arm(Some(&session), &workspace, "run-done");
+        guard.finish();
+        assert!(!finished.exists(), "finish must delete before drop");
+        drop(guard);
+        assert!(!finished.exists(), "a second drop must not resurrect it");
+
+        let retained = run_scratch_dir(Some(&session), &workspace, "run-wait");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("probe.js"), "wait\n").unwrap();
+        let mut guard = RunScratchGuard::arm(Some(&session), &workspace, "run-wait");
+        guard.retain();
+        drop(guard);
+        assert!(
+            retained.join("probe.js").is_file(),
+            "a suspended segment must keep the directory its resume still advertises"
+        );
+
+        let panicked = run_scratch_dir(Some(&session), &workspace, "run-panic");
+        std::fs::create_dir_all(&panicked).unwrap();
+        std::fs::write(panicked.join("probe.js"), "panic\n").unwrap();
+        let guard = RunScratchGuard::arm(Some(&session), &workspace, "run-panic");
+        drop(guard);
+        assert!(
+            !panicked.exists(),
+            "dropping an armed guard (the panic path) must still delete"
+        );
+        // The retained sibling must have survived the other two cleanups, and
+        // the session directory itself must never be the thing removed.
+        assert!(retained.join("probe.js").is_file());
+        assert!(session.is_dir());
     }
 }

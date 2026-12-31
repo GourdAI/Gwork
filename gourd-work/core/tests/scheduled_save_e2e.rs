@@ -363,13 +363,15 @@ async fn truncated_multipart_is_rejected_not_silently_accepted() {
     // 内核里不得留下这个任务。
     // ⚠ 必须走**真 HTTP** 查，不能 `ScheduledScheduler::new(ws)` 新造一个实例：新建的实例
     // 内存 tasks 是空的（磁盘上的任务要 restore() 才加载），那样断言恒成立、测试形同虚设。
-    let list: serde_json::Value =
-        reqwest::get(format!("{}/web/chat/scheduled/list?sessionId=sess-save", base))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    let list: serde_json::Value = reqwest::get(format!(
+        "{}/web/chat/scheduled/list?sessionId=sess-save",
+        base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     let tasks = list["data"].as_array().cloned().unwrap_or_default();
     assert!(
         tasks.is_empty(),
@@ -412,13 +414,15 @@ async fn invalid_cron_is_rejected_and_valid_cron_is_kept() {
         v
     );
 
-    let list: serde_json::Value =
-        reqwest::get(format!("{}/web/chat/scheduled/list?sessionId=sess-cron", base))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    let list: serde_json::Value = reqwest::get(format!(
+        "{}/web/chat/scheduled/list?sessionId=sess-cron",
+        base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     assert!(
         list["data"]
             .as_array()

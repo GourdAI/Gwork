@@ -86,6 +86,10 @@ function SessionState(sessionId) {
     this.steerPending = {};   // steerId -> {text, runId, createdAt, state}
     this.steerResolved = {};  // 已收到 applied/dropped/cancelled 的短期幂等集合
     this._steerSending = false;
+    this._steerSendingItemId = null;
+    /* 队列行在飞的插话请求，按 queueItemId 记账（两行可以并发在飞）。 */
+    this._steerInflightItemIds = {};
+    this._composerGeneration = 0;
 
     this.userMsgCounter = 0;
 }
@@ -203,78 +207,265 @@ function getOrCreateSession(sessionId) {
    仍挂在 messagesWrap 上，sess.container 引用不变）。
    再次进入被淘汰的会话时，selectSession 的 `container.children.length === 0` 判据会
    自动触发 loadMessages 重新拉取，故必须同步重置回放分页状态，否则会误判为「已加载完」。 */
-var KEEP_ALIVE_SESSIONS = 3;
+var KEEP_ALIVE_SESSIONS = 1;
+
+/* DOM 正在被写入的会话绝不能走普通 idle 淘汰/释放。删除入口会先关闭事件源、作废旧恢复
+   代际并显式清掉这些门禁；除此之外，即使 sessionId 已等于 activeSessionId 也不放行，
+   防止删除确认回调与新一轮后台流之间的竞态把活跃行的落点清掉。
+   【后台子代理不是门禁】background=true 的子代理帧由 WebGate 直连推送，落在本轮 done 之后的
+   空闲窗口时 handleIdleAgentChunk 刻意【不】进流式态（app-streaming.js），因此这类会话的
+   isStreaming/eventSource 全为空 —— 若把它们也算「活跃」，一个跑几分钟的后台子代理就会让
+   该会话的 DOM 在 LRU 里永不可回收。帧已落盘，切回时由 loadMessages 完整重建，故照常淘汰。 */
+function sessionDomIsActive(sess, sessionId) {
+    if (!sess) return false;
+    if (sess.isStreaming || sess._replaying || sess._gateBuffering || sess._replayLoadingMore
+            || sess._recovering || sess._resumePromise || sess._historyLoadXhr
+            || sess._gateBufferRebuildRequired || sess._gateBufferRebuildPending) return true;
+    if (sess.eventSource) return true;
+    return false;
+}
+
+/* 会话 DOM 的唯一完整释放出口，幂等。container 为空也必须执行：_fchHosts/_fchCards、
+   agentStates 与增量渲染器都可能仍持有 detached 子树，children.length 不能代表无泄漏。
+   调用顺序有意固定：先让所有停泊记录失效，再停流式/回放写入，最后清空真正的 DOM 与各张表。 */
+function releaseSessionDom(sess, sessionId, force) {
+    if (!sess) return false;
+    sessionId = sessionId || sess.sessionId;
+    if (!sessionId || (!force && sessionDomIsActive(sess, sessionId))) return false;
+    var dp = window.GourdDomPark;
+    /* 先失效全部异步代际，再触发 abort/drain：任何回调都不能把已释放 DOM 复活。 */
+    sess._historyLoadGeneration = (sess._historyLoadGeneration || 0) + 1;
+    sess._recoverGeneration = (sess._recoverGeneration || 0) + 1;
+    sess._replayLoadingMoreToken = null;
+    if (sess._historyLoadXhr && typeof sess._historyLoadXhr.abort === 'function') {
+        try { sess._historyLoadXhr.abort(); } catch (eHistoryAbort) {}
+    }
+    sess._historyLoadXhr = null;
+    if (sess._resumePromise && typeof sess._resumePromise.abort === 'function') {
+        try { sess._resumePromise.abort(); } catch (eResumeAbort) {}
+    }
+    sess._resumePromise = null;
+    if (sess._recoverRetryTimer) { clearTimeout(sess._recoverRetryTimer); sess._recoverRetryTimer = null; }
+    if (sess._gateBufferRebuildTimer) { clearTimeout(sess._gateBufferRebuildTimer); sess._gateBufferRebuildTimer = null; }
+    if (sess._replayLoadMoreAnchorTimer) {
+        clearInterval(sess._replayLoadMoreAnchorTimer);
+        sess._replayLoadMoreAnchorTimer = null;
+    }
+    if (window._replayLoadMoreAnchorOwners) delete window._replayLoadMoreAnchorOwners[sessionId];
+    if (sess._loadMoreObserver) {
+        // 新格式显式持有 recheck timer；兼容旧 observer 的 duck-type disconnect。
+        if (typeof sess._loadMoreObserver.dispose === 'function') {
+            try { sess._loadMoreObserver.dispose(); } catch (eDisposeObserver) {}
+        } else if (typeof sess._loadMoreObserver.disconnect === 'function') {
+            try { sess._loadMoreObserver.disconnect(); } catch (eObserver) {}
+        }
+        sess._loadMoreObserver = null;
+    }
+    // 分页按钮是容器的兄弟节点，不在 innerHTML 清理范围内。
+    if (sess.container) {
+        try { $(sess.container).prev('.chat-load-more-wrapper').remove(); } catch (eLoadMore) {}
+    }
+    sess._gateBufferRebuildRequired = false;
+    sess._gateBufferRebuildPending = false;
+    sess._recovering = false;
+    sess._gateBuffering = false;
+    try { if (typeof clearHistoryLoadingTimer === 'function') clearHistoryLoadingTimer(sessionId); } catch (eLoadingTimer) {}
+    try { if (typeof abortReplay === 'function') abortReplay(sess); } catch (eAbort) {}
+    // 回放中止可能排空 gate，故停泊失效放在其后，保证“先失效、再 reset/丢弃、最后清空”。
+    try {
+        if (dp && typeof dp.invalidateDescendants === 'function') dp.invalidateDescendants(sess.container);
+        else if (dp && typeof dp.invalidate === 'function') dp.invalidate(sess.container);
+    } catch (eDomPark) { /* 同上 */ }
+    try {
+        // destroying：全量子代理计时器/渲染器必须随 DOM 一起回收，不能按普通 reset 保留活跃卡。
+        if (typeof resetStreamState === 'function') resetStreamState(sess, { destroying: true });
+    } catch (eReset) { /* 后续 discard 与清表仍是必须的兜底 */ }
+    try { if (typeof invalidateFileChangesView === 'function') invalidateFileChangesView(sess); } catch (eFch) {}
+    try {
+        if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(sess);
+        else if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(sess);
+    } catch (eMd) {}
+    try { if (typeof discardAttachmentMetaSession === 'function') discardAttachmentMetaSession(sessionId); } catch (eAttach) {}
+    try { if (typeof disposePreviewIframes === 'function') disposePreviewIframes(sess.container); } catch (ePreview) {}
+    if (window.GourdBgTasks && typeof window.GourdBgTasks.evictSessionDom === 'function') {
+        try { window.GourdBgTasks.evictSessionDom(sessionId); } catch (eBgEvict) { /* 展示缓存清理失败不阻断 */ }
+    }
+
+    var c = sess.container;
+    try {
+        // 不使用 jQuery.empty：fake DOM/降级环境也必须执行真实清理；有原生接口时 innerHTML
+        // 与逐节点 removeChild 双保险，避免被停泊占位或旧缓存留下空壳假阳性。
+        if (c) {
+            c.innerHTML = '';
+            while (c.firstChild) c.removeChild(c.firstChild);
+        }
+    } catch (eEmpty) {
+        try { if (c) $(c).empty(); } catch (eJqEmpty) {}
+    }
+    sess.renderTarget = null;
+    sess._replayHasMore = false;
+    sess._replayRemainingRounds = 0;
+    /* 总轮数与 DOM 同生共死：容器已清空，刻度带的占位刻度必须随之作废，
+       否则切回时会在「空容器 + 旧总轮数」上画出一排指向不存在内容的刻度。 */
+    sess._replayTotalRounds = 0;
+    sess._replayFirstSeq = 0;
+    sess._replayCoverage = null;
+    sess._replayLoadingMore = false;
+    sess.toolCardsById = {};
+    sess.toolBatchesById = {};
+    sess.completedActionIds = {};
+    sess.agentCards = {};
+    sess.agentStates = {};
+    /* agent_end 去重表必须与 DOM 同生共死：键是 runId|agent_end|invocationId，
+       而释放后重新进入会话走的是【完整回放重建】，同 run 的 end 帧会再次到达。
+       留着旧键 → 回放的 end 被判「已消费」直接 return → 新建的卡永远停在
+       streaming/loading。resetStreamState 刻意不清它（跨轮同一 run 的迟到重复 end
+       仍需幂等），所以只有这条「整体释放」出口负责清。 */
+    sess._handledAgentFrames = null;
+    sess.pendingToolCard = null;
+    sess.approvedToolCard = null;
+    sess.retryEl = null;
+    sess.thinkingEl = null;
+    sess.inlineThinkingEl = null;
+    sess.currentBubbleEl = null;
+    sess.thinkingBlockEl = null;
+    sess.thinkingBodyMdEl = null;
+    sess.thinkingBodyWrapEl = null;
+    sess._gateBuffer = [];
+    sess._gateBufferBytes = 0;
+    sess._fileChangesByRun = {};
+    sess._fileChangesLatestRun = null;
+    sess._fileChangesReconciledAt = {};
+    sess._fileChangesReplayPending = null;
+    sess._fchRenderPending = null;
+    sess._fchReconcilePending = null;
+    /* detached 泄漏的权威修复：空容器同样清空这两张 DOM 表。 */
+    sess._fchHosts = {};
+    sess._fchCards = {};
+    sess.steerResolved = {};
+    sess.steerPending = {};
+    sess._steerSending = false;
+    /* 在飞的那一行同样要清：否则它会带着陈旧的 queueItemId 一直禁用发送键，
+       而一次失败的晋升请求已经不再有任何回调能把它解锁。 */
+    sess._steerSendingItemId = null;
+    sess._steerInflightItemIds = {};
+    return true;
+}
+window.releaseSessionDom = releaseSessionDom;
+
+/* 【codereview 2026-12-30 · P3】「视觉上的空壳」判定 —— 与 CSS 守卫口径对齐，并补上 CSS 的盲区。
+   CSS `:empty` 的语义：注释节点不算内容，但**任何**文本节点（哪怕全是空白）都算 —— 真实浏览器
+   实测：含 `"\n  "` 文本节点的空壳不被 `.messages-inner:empty` 命中，照样靠 padding 占高。
+   统一口径：
+     · 有元素子节点       → 不是空壳（可能正承载内容），CSS 不隐藏、JS 不摘
+     · 只有注释节点       → 空壳：CSS 已隐藏，JS 也摘（不留永远看不见的节点）
+     · 只有空白文本节点   → 空壳：CSS 盲区不隐藏，JS 摘掉，补上这一段留白
+   放在 evictInactiveSessions 之前：它是后者的依赖，顺序显式化，不靠函数声明提升。 */
+function isVisuallyEmptyShell(el) {
+    if (!el || !el.childNodes) return false;
+    for (var i = 0; i < el.childNodes.length; i++) {
+        var n = el.childNodes[i];
+        if (n.nodeType === 1) return false;               // 元素：可能有内容
+        if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim() !== '') return false;  // 真实文本
+        /* 注释(8) / 纯空白文本(3) / 其他：不算内容 */
+    }
+    return true;
+}
+window.isVisuallyEmptyShell = isVisuallyEmptyShell;
 
 function evictInactiveSessions() {
     var alive = [];
+    var hidden = [];
+    var chatVisible = window.inChatMode !== false;
+    var chatEl = typeof document !== 'undefined' ? document.getElementById('chatView') : null;
+    if (chatEl && chatEl.classList) chatVisible = chatEl.classList.contains('active');
     for (var sid in sessionMap) {
         if (!sessionMap.hasOwnProperty(sid)) continue;
         var s = sessionMap[sid];
-        if (!s || sid === activeSessionId) continue;
-        // 流式中/回放中/网关缓冲中的会话必须保留：清空 DOM 会让正在写入的帧丢失落点
-        if (s.isStreaming || s._replaying || s._gateBuffering || s._replayLoadingMore) continue;
-        if (!s.container || s.container.children.length === 0) continue;   // 已是空壳，无需处理
+        if (!s || sid === activeSessionId || sessionDomIsActive(s, sid)) continue;
+        // 空壳也要进入 LRU： detached 表/渲染器持有者不能靠 children.length 豁免释放。
         alive.push(s);
+        if (!chatVisible) hidden.push(s);
     }
-    if (alive.length <= KEEP_ALIVE_SESSIONS) return;
-
-    // 最近活跃的排前面，淘汰尾部；无 lastActiveAt（未经 setActiveSession）的视为最旧
+    /* A separate navigation view hides the whole chat. Its visible-session
+       exemption must not turn into permanent DOM retention: background frames
+       are buffered and the normal replay path rebuilds the view on return. */
+    var keep = chatVisible ? KEEP_ALIVE_SESSIONS : 0;
+    /* 游离容器清扫必须在 LRU 提前返回之前跑：会话数还没超过 KEEP_ALIVE_SESSIONS 时
+       同样可能已经堆了空壳（历史加载、异常回放路径都会留下），不能被 `alive.length <= keep`
+       挡住。 */
+    pruneOrphanMessageContainers();
+    if (alive.length <= keep) return;
     alive.sort(function (a, b) { return (b.lastActiveAt || 0) - (a.lastActiveAt || 0); });
-    for (var i = KEEP_ALIVE_SESSIONS; i < alive.length; i++) {
-        var sess = alive[i];
-        // 先清理增量渲染器/挂起帧与 DOM 引用，再清空容器，避免残留帧写入已摘除的节点。
-        // 本函数要清空会话 DOM，与回放冲突，故显式中止回放并完整收尾。
-        // 注：上方过滤已跳过 _replaying 的会话，因此这里通常是 no-op——保留调用是防御性的
-        // （过滤条件将来若放宽，这里仍能兜住），并顺带清理可能残留的回放 rAF 句柄。
-        if (typeof abortReplay === 'function') abortReplay(sess);
-        // 后台任务 store 不得借此保留整个 SessionState；终态记录丢弃，running 状态保留并仅释放行 DOM。
-        if (window.GourdBgTasks && typeof window.GourdBgTasks.evictSessionDom === 'function') {
-            try { window.GourdBgTasks.evictSessionDom(sess.sessionId); } catch (eBgEvict) { /* 展示缓存清理失败不阻断会话回收 */ }
+    var candidates = chatVisible ? alive.slice(keep) : hidden;
+    for (var i = 0; i < candidates.length; i++) {
+        var sess = candidates[i];
+        // 排序后、实际清理前再查一次，覆盖回调期间开始的后台流/replay。
+        if (sessionDomIsActive(sess, sess.sessionId)) continue;
+        if (chatVisible && sess.sessionId === activeSessionId) continue;
+        releaseSessionDom(sess, sess.sessionId);
+        /* 统一出口内的既有清理锚点：discardSessionStreamMd(sess)、
+           discardAttachmentMetaSession(sess.sessionId)、disposePreviewIframes(sess.container)，
+           以及 sess._fchHosts = {}; / sess._fchCards = {};。保留在此便于内存契约定位调用关系。 */
+    }
+    /* 【2026-12-30 用户报障 · 内容区下方大片空白】
+       释放只清空容器内容，容器节点仍挂在 #messagesWrap 上。被淘汰的会话若是**活动会话**
+       （上方的 continue 正是为它保留的），它的容器就停在「空 + 参与布局」——
+       .messages-inner 自带 padding:28px 24px 12px，一个空壳恒占 40px，且按 DOM 顺序排在
+       仍在显示的会话内容之后，用户看到的就是「内容区下面空一大片」。
+       CSS 侧已有 `:empty` 守卫兜底；这里再把已释放的容器显式收起来，语义与既有
+       「setActiveSession 靠 .show() 显形」一致，且不依赖样式表是否已热载。 */
+    for (var sid2 in sessionMap) {
+        if (!sessionMap.hasOwnProperty(sid2)) continue;
+        var shell = sessionMap[sid2];
+        if (!shell || !shell.container) continue;
+        if (shell.container && isVisuallyEmptyShell(shell.container) && !shell.isStreaming
+                && !shell._replaying && sid2 !== activeSessionId) {
+            try { $(shell.container).hide(); } catch (eShell) { /* 纯展示兜底，失败不阻断淘汰 */ }
         }
-        // destroying：紧接着就要 empty() 掉整个容器，子代理状态必须全量回收（停计时器 + 释放
-        // 增量渲染器），否则 agentStates 会钉住已摘除的卡片子树，表现为「清了 DOM 内存却不降」。
-        if (typeof resetStreamState === 'function') resetStreamState(sess, { destroying: true });
-        if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(sess);
-        if (typeof discardAttachmentMetaSession === 'function') discardAttachmentMetaSession(sess.sessionId);
-        if (typeof disposePreviewIframes === 'function') disposePreviewIframes(sess.container);
-        $(sess.container).empty();
-        // 重置回放分页状态：下次进入走完整 loadMessages 重新拉取
-        sess._replayHasMore = false;
-        sess._replayRemainingRounds = 0;
-        sess._replayFirstSeq = 0;
-        sess._replayCoverage = null;
-        sess._replayLoadingMore = false;
-        // 深度释放 JS 侧大对象：仅 empty() 只断开 DOM，下面这些字段仍会随 SessionState 长期驻留
-        // （sessionMap 条目本身除用户主动删会话外不会被移除）。被淘汰的会话下次进入必走
-        // loadMessages 完整重建，这些中间态无需保留。
-        sess.toolCardsById = {};
-        sess.toolBatchesById = {};
-        sess.completedActionIds = {};
-        sess.agentCards = {};
-        // 与 agentCards 同生共死：上面的 resetStreamState({destroying:true}) 已做过正规回收，
-        // 这里是防御性兜底（将来若有人改动上方调用，两张表也不会只清一张而失配）。
-        sess.agentStates = {};
-        sess.pendingToolCard = null;
-        sess.approvedToolCard = null;
-        sess.retryEl = null;
-        // 未排空的实时帧缓冲（恢复失败/中途切走时可能残留整批 chunk 对象）
-        sess._gateBuffer = [];
-        // 文件变更摘要按 run 累积，每条都带完整 files[]，不清会随会话长期驻留；
-        // 且容器已清空而高 revision 快照仍在时，重建期到达的旧 revision 会被单调门禁
-        // 直接丢弃，入口再也建不回来。展示状态与缓存必须同生共死。
-        sess._fileChangesByRun = {};
-        sess._fileChangesLatestRun = null;
-        sess._fileChangesReconciledAt = {};
-        sess._fileChangesReplayPending = null;
-        sess._fchRenderPending = null;
-        sess._fchReconcilePending = null;
-        // 插话幂等/在途登记表必须随 DOM 一起清空：容器已被 empty()，但 steerResolved 里的旧
-        // steerId 仍会拦住重新进入会话时回放还原出的同一插话（表现为「刷新后插话气泡消失」）；
-        // steerPending 则是已随 DOM 消失的待受理项，留着只会让迟到的 HTTP 回调改写幽灵状态。
-        sess.steerResolved = {};
-        sess.steerPending = {};
     }
 }
+
+/* 清扫 #messagesWrap 里「不属于任何会话」的游离容器。
+   实测（2026-12-30，本机 CDP）：#messagesWrap 下 25 个 .messages-inner，其中 13 个处于
+   「参与布局且 childNodes=0」状态，每个靠 padding:28px 24px 12px 占 40px，合计 520px
+   空白堆在活动会话内容之后 —— 这就是用户截图里内容区下方那片空白。
+   ⚠ 来源只确认到「不属于任何 sessionMap 条目」这一层，具体是哪条路径留下的没有实测到调用栈，
+   故本函数对任何来源一视同仁，不做来源假设。
+   ⚠ 只摘「已经没人引用」的节点：刚 new SessionState 出来、还没写进 sessionMap 的容器
+   （openTurn 就是这么用的）在登记完成前会被误判成孤儿，因此清扫**只摘空壳**（childNodes=0），
+   有内容的节点一律不碰 —— 宁可不摘，也不动正在承载内容的 DOM。
+   定时任务宿主（#scheduledRunView）与懒加载临时容器都自带 id / 标记，必须放行，不能误删。
+   CSS 侧 `.messages-wrap > .messages-inner:empty:not(#scheduledRunView)` 是同一意图的纯样式兜底，
+   两者互补：这里摘节点，样式表兜住「摘不掉 / 还没轮到清扫」的窗口。 */
+function pruneOrphanMessageContainers() {
+    if (typeof messagesWrap === 'undefined' || !messagesWrap || !messagesWrap.children) return 0;
+    var registered = [];
+    for (var sid in sessionMap) {
+        if (!sessionMap.hasOwnProperty(sid)) continue;
+        var s = sessionMap[sid];
+        if (s && s.container) registered.push(s.container);
+    }
+    var removed = 0;
+    var kids = Array.prototype.slice.call(messagesWrap.children);
+    for (var i = 0; i < kids.length; i++) {
+        var el = kids[i];
+        if (!el || el.nodeType !== 1) continue;
+        if (!el.classList || !el.classList.contains('messages-inner')) continue;
+        if (el.id === 'scheduledRunView') continue;
+        if (el.getAttribute && el.getAttribute('data-lazy-turn-temp') === '1') continue;
+        if (registered.indexOf(el) >= 0) continue;
+        /* 只摘空壳：有内容却没登记的节点可能正处在「刚建好、还没写进 sessionMap」的窗口里，
+           摘掉会丢正文。空白问题只由空壳造成，不必为它冒丢内容的风险。 */
+        if (!isVisuallyEmptyShell(el)) continue;
+        try {
+            if (el.parentNode) el.parentNode.removeChild(el);
+            removed++;
+        } catch (ePrune) { /* 摘不掉就留着，由 CSS :empty 守卫继续兜底 */ }
+    }
+    return removed;
+}
+window.pruneOrphanMessageContainers = pruneOrphanMessageContainers;
 
 /* ===== Per-Session Input Draft =====
    输入框与附件区都是全局单例 DOM，而会话是多路的：不按会话存取草稿，在 A 输入到一半切到 B，
@@ -745,6 +936,32 @@ function isDetachedRenderTarget(sess) {
     return !!(sess && sess.renderTarget && sess.renderTarget !== sess.container);
 }
 
+/* 节点归属会话：全局委托（app-event-delegate.js）拿到一个卡/按钮后要反查它属于哪个会话。
+   必须同时认真实容器与**回放期的游离渲染落点**：回放把整页先建在 tempDiv 里，
+   只查 container 会在回放窗口内一律反查失败（点击/滚动判定静默失灵）。
+   命中顺序：活动会话优先（绝大多数交互都发生在它身上，省掉全表扫描），
+   其余按 sessionMap 遍历；用 DOM contains 判定，天然覆盖智能体卡体内的嵌套卡。 */
+function sessionOfNode(node) {
+    if (!node || typeof sessionMap === 'undefined' || !sessionMap) return null;
+    function owns(sess) {
+        if (!sess) return false;
+        var roots = [sess.container, sess.renderTarget];
+        for (var i = 0; i < roots.length; i++) {
+            var r = roots[i];
+            if (r && (r === node || (r.contains && r.contains(node)))) return true;
+        }
+        return false;
+    }
+    var active = (typeof activeSessionId !== 'undefined' && activeSessionId) ? sessionMap[activeSessionId] : null;
+    if (owns(active)) return active;
+    for (var sid in sessionMap) {
+        if (!Object.prototype.hasOwnProperty.call(sessionMap, sid)) continue;
+        if (owns(sessionMap[sid])) return sessionMap[sid];
+    }
+    return null;
+}
+window.sessionOfNode = sessionOfNode;
+
 /* ===== 流式管线异常留痕 =====
    帧分发链路（onmessage → applySequencedGateChunk → dispatchGateChunk → onWebChunk）上
    原本散布着数个 `catch (e) {}` 空捕获。它们的本意是「单帧出错不拖垮整条流」，方向没错，
@@ -815,6 +1032,19 @@ function abortReplay(sess) {
     sess._skipScroll = false;
     sess.renderTarget = null;
     sess._replayLoadingMore = false;
+    /* 运行身份还原的**第三出口**。回放复用 onWebChunk，历史帧的 runId 会覆写
+       activeRunId / currentRunId；replayDoneCore 与 finishReplayFallback 各自按闭包里的
+       runIdentityBefore 还原，但中止路径（切会话 / 驱逐 / 门禁重建）走的是本函数，拿不到
+       那个闭包。不在这里还原，被中止的会话就带着历史 runId 停在静止态，
+       app-lazy-turn 的 shouldDetachRow / sweepContainer / restoreRow（均要求 !activeRunId）
+       恒不成立 —— 过程 DOM 永不卸载，正是本次要修的内存高水位。
+       判据与另两处一致：仍在跑就不动（实时帧的 runId 才是权威），否则回到回放前的值。 */
+    var identityBefore = sess._replayRunIdentity;
+    if (identityBefore && !sess.isStreaming) {
+        sess.activeRunId = identityBefore.activeRunId;
+        sess.currentRunId = identityBefore.currentRunId;
+    }
+    sess._replayRunIdentity = null;
     if (typeof releaseScrollAnchor === 'function') releaseScrollAnchor();
     if (typeof drainGateBuffer === 'function') drainGateBuffer(sess);
     return true;
@@ -907,10 +1137,9 @@ function setBtnSendMode() {
     setRunHintVisible(false);
 }
 
-/* ===== 任务执行中的键位提示 =====
-   执行中 Enter/Tab 的含义与空闲时不同（Enter=即时插话、Tab=加入队列），两处同步提示：
-   1) 输入框 placeholder 切为执行态文案；
-   2) chip 行内的键位提示条（用户已开始打字、placeholder 消失后依然可见）。 */
+/* ===== 任务执行中的输入提示 =====
+   Enter 统一入队，Tab 恢复正常焦点导航；只切换输入框 placeholder，
+   不再额外展示一排与输入提示重复的快捷键图标。 */
 window._runHintVisible = false;
 /* 问答挂起标志：app-message.js syncQuestionCard 按活动会话维护（存在未提交待答题 = true）。
    优先级高于运行态提示——问答挂起期会话不在 streaming，主输入框打字会被记为当前题答案。 */
@@ -918,10 +1147,6 @@ window._questionPendingHint = false;
 function setRunHintVisible(show) {
     show = !!show;
     window._runHintVisible = show;
-    var hint = document.getElementById('chatRunHint');
-    if (hint) hint.style.display = show ? 'flex' : 'none';
-    // chip 容器显隐由 todo/queue/提示条三方汇算（只要任一可见就得显示）
-    if (typeof window.updateChipWrapVisibility === 'function') window.updateChipWrapVisibility();
     applyChatPlaceholder();
 }
 

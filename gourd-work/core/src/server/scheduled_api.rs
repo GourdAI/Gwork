@@ -139,7 +139,11 @@ pub async fn run(
     if state.scheduled_scheduler.get(&q.task_id).await.is_none() {
         return Json(serde_json::json!({"code": 404, "description": "Task not found"}));
     }
-    match state.scheduled_scheduler.run_detail(&q.task_id, &q.run_id).await {
+    match state
+        .scheduled_scheduler
+        .run_detail(&q.task_id, &q.run_id)
+        .await
+    {
         Some(d) => Json(serde_json::json!({"code": 200, "data": d})),
         None => Json(serde_json::json!({"code": 404, "description": "Run not found"})),
     }
@@ -339,7 +343,8 @@ fn save_task_attachments(
     let mut types: Vec<String> = Vec::with_capacity(files.len());
     for (name, declared, bytes) in files {
         let safe = crate::attachments::truncate_attachment_name(name);
-        let Some(saved) = crate::attachments::save_attachment(&scheduled_dir, &safe, declared, bytes)
+        let Some(saved) =
+            crate::attachments::save_attachment(&scheduled_dir, &safe, declared, bytes)
         else {
             // 已落盘的前几个要清掉：否则这次被拒的请求会在任务目录里留下没人引用的孤儿文件。
             cleanup_saved_attachments(&scheduled_dir, &paths);
@@ -560,7 +565,8 @@ pub async fn update(
         let raw = v.trim().to_string();
         if raw.is_empty() {
             // 空串 = 恢复默认有效期（与 ScheduledTask::default 同口径：now + EXPIRE_DAYS 天）
-            let at = chrono::Utc::now() + chrono::Duration::days(crate::scheduled_task::EXPIRE_DAYS);
+            let at =
+                chrono::Utc::now() + chrono::Duration::days(crate::scheduled_task::EXPIRE_DAYS);
             patch.insert("expireAt".into(), serde_json::json!(at.to_rfc3339()));
         } else {
             match chrono::DateTime::parse_from_rfc3339(&raw) {

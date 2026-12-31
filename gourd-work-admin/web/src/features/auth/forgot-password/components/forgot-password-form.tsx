@@ -57,10 +57,10 @@ export function ForgotPasswordForm({
 
   const {
     isTurnstileEnabled,
-    turnstileSiteKey,
-    turnstileToken,
-    setTurnstileToken,
-    validateTurnstile,
+    turnstileReady: turnstileTokenReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
   const { isSliderCaptcha, runWithCaptcha, captchaDialog } = useSliderCaptcha()
   const {
@@ -73,10 +73,13 @@ export function ForgotPasswordForm({
     resolver: zodResolver(forgotPasswordFormSchema),
     defaultValues: { email: '' },
   })
-  const turnstileReady = isSliderCaptcha || !isTurnstileEnabled || Boolean(turnstileToken)
+  // 滑块模式下人机校验由 runWithCaptcha 弹窗完成，不依赖 Turnstile token
+  const turnstileReady = isSliderCaptcha || turnstileTokenReady
 
   async function onSubmit(data: z.infer<typeof forgotPasswordFormSchema>) {
-    if (!isSliderCaptcha && !validateTurnstile()) return
+    if (isLoading || isActive) return
+    const turnstileToken = isSliderCaptcha ? '' : consumeTurnstileToken()
+    if (turnstileToken === null) return
 
     setIsLoading(true)
     try {
@@ -88,7 +91,9 @@ export function ForgotPasswordForm({
       if (res?.success) {
         form.reset()
         startCountdown()
-        toast.success(t('Reset email sent, please check your inbox'))
+        toast.success(
+          t('If this email is registered, we will send a password reset link.')
+        )
       } else {
         handleServerError(
           createServerError(res, t('Failed to send reset email'))
@@ -137,10 +142,7 @@ export function ForgotPasswordForm({
 
         {isTurnstileEnabled && (
           <div className='mt-2'>
-            <Turnstile
-              siteKey={turnstileSiteKey}
-              onVerify={setTurnstileToken}
-            />
+            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
           </div>
         )}
       </form>

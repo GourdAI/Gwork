@@ -149,6 +149,7 @@ test('app-gitdiff.js openArtifactPreview：html 走 filer/read，其余走 filer
     // 代次门禁
     assert.match(open, /beginViewerRequest\(\)/, '必须开启代次');
     assert.match(open, /viewerStale\(gen\)/, '异步回调必须过代次门禁');
+    assert.match(open, /failPreview\(/, '取数失败必须走 failPreview（渲染失败页 + 回调 onFailed），不能只停在失败页');
     // 互斥：不得残留上一次的 Monaco model 或预览
     assert.match(open, /releaseFileViewerModel\(\)/, '必须释放文件查看器 model');
     assert.match(open, /releaseDiffViewerModels\(\)/, '必须释放 diff model');
@@ -259,6 +260,36 @@ test('12 语言词条齐备：file_changes.preview / preview_unsupported / previ
             assert.ok(typeof fc[k] === 'string' && fc[k].length > 0, f + ' 缺 file_changes.' + k);
         }
     }
+});
+
+test('app-gitdiff.js 外链 iframe 必须常驻「在浏览器打开」回退', () => {
+    const src = readSrc('js/app-gitdiff.js');
+    const open = fnBody(src, 'openMessageWebPreview');
+    assert.match(open, /git-viewer-preview-fallback/, '外链预览必须有失败回退按钮');
+    /* 【为什么必须是常驻而不是「探测到空白才露出」】
+       站点用 X-Frame-Options / CSP frame-ancestors 拒绝嵌入时，Chromium 在 iframe 里
+       渲染跨源错误页：父文档读 contentDocument 抛 SecurityError（只能 catch 掉），
+       iframe 也不派发 error 事件 —— 任何「探测后露出」的实现都会落空，被拒站点永远
+       空白且无出路。按钮常驻是唯一不依赖探测的形态。 */
+    assert.ok(!/fallback\.hidden\s*=/.test(open), '回退按钮不得靠探测切换显隐（探测在跨源错误页上一律落空）');
+    assert.match(open, /openExternalUrl|window\.open\(/, '回退必须交系统浏览器，不得留在应用内空白 iframe');
+    assert.ok(!/GourdDesktop\.openExternal/.test(open),
+        '壳上不存在 GourdDesktop 这个对象（桥是 window.__GOURD_IPC__），写了就是死代码');
+    /* 直链媒体加载失败必须显式报错，且过代次门禁 */
+    assert.match(open, /addEventListener\('error'/, '直链媒体失败必须显式报错，不能静默白屏');
+    assert.match(open, /viewerStale\(gen\)/, '慢失败不得盖掉用户后来切到的内容');
+});
+
+test('app-gitdiff.js 预览失败的每条分支都必须回调 onFailed（否则「打开所在文件夹」回退断链）', () => {
+    const src = readSrc('js/app-gitdiff.js');
+    const open = fnBody(src, 'openArtifactPreview');
+    const fail = fnBody(src, 'failPreview');
+    assert.match(fail, /onFailed/, '统一失败出口必须回调 onFailed');
+    /* 所有失败分支都改走 failPreview：空文件、dataUrl 不合格、filer 报错、扩展名不支持 */
+    const failCalls = (open.match(/failPreview\(/g) || []).length;
+    assert.ok(failCalls >= 4, '至少 4 条失败分支必须走 failPreview，实际 ' + failCalls);
+    assert.ok(!/showPreviewMsg\([^)]*,\s*true\)/.test(open),
+        'openArtifactPreview 内不得再出现绕过 onFailed 的 showPreviewMsg(..., true)');
 });
 
 test('app.css：内容区预览宿主与媒体样式齐备', () => {

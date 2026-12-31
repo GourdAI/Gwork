@@ -263,8 +263,11 @@ test('⑧b 新附件同名覆盖旧字节后，不得被 keep 清单清理误删
        这里钉的是「跳过本次新传的同名路径」这个行为，不是某一种比较写法。 */
     assert.match(updateFn, /let same_path = \|a: &str, b: &str\| -> bool/,
         '同名判定必须抽成 same_path（按文件系统等价口径，而非字节串相等）');
-    assert.match(updateFn, /if incoming_paths\.iter\(\)\.any\(\|n\| same_path\(n, &p\)\) \{ continue; \}/,
+    /* 花括号体必须容忍 rustfmt 折行：真实代码是
+       `if incoming_paths.iter().any(...) {\n    continue;\n}`，
+       写死单行 `{ continue; }` 会在 rustfmt 折行后假红。 */
+    assert.match(updateFn, /if incoming_paths\.iter\(\)\.any\(\|n\| same_path\(n, &p\)\) \{\s*continue;/,
         '删除旧附件前必须跳过本次新传的同名路径');
-    assert.match(updateFn, /if kept\.iter\(\)\.any\(\|k\| same_path\(k, &p\)\) \{ continue; \}/,
+    assert.match(updateFn, /if kept\.iter\(\)\.any\(\|k\| same_path\(k, &p\)\) \{\s*continue;/,
         '保留清单也必须用同一口径判同名，否则大小写不同的保留项会被误删');
 });

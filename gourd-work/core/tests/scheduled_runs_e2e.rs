@@ -218,13 +218,15 @@ async fn scheduled_runs_history_and_detail_over_http() {
     );
 
     // 5) 入参护栏
-    let no_task: serde_json::Value =
-        reqwest::get(format!("{}/web/chat/scheduled/history?sessionId=sess-e2e", base))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    let no_task: serde_json::Value = reqwest::get(format!(
+        "{}/web/chat/scheduled/history?sessionId=sess-e2e",
+        base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     assert_eq!(no_task["code"], 400, "缺 taskId 应 400");
 
     let bad_session: serde_json::Value = reqwest::get(format!(

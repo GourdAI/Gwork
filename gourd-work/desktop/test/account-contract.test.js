@@ -645,6 +645,56 @@ test('a missing captcha panel must abort, never resolve an empty ticket', () => 
     'the missing-panel path must clear captchaPending, or a later failure callback runs on an already-settled round');
 });
 
+/* 【2026-12-31 codereview 护栏·轨迹必须以「提交位移」收尾 + 提交前本地预检】
+   缺陷形状（与移动端同源）：旧 sampleTrail 每个 pointermove 都采、且「点数到上限 /
+   同一毫秒」就 return，于是 finishCaptcha 的收尾采样被静默丢弃 —— 真人来回微调
+   1.5~2 秒就采满上限，之后 offset 继续变而轨迹永远停在最后一个点。后台行为校验要求
+   「轨迹终点 == 提交坐标」（容差 3px），于是判 `trail ends at Xpx but submitted offset
+   is Ypx`，用户看到「明明拖对齐了却一直验证失败」，换图也救不回来（每轮都复现）。
+   另：行为校验失败的每次提交都计入惩罚窗口（8 次/20 分钟）与提交限流（15 次/20 分钟），
+   「点数 < 5」「耗时 < 200ms」是客户端能自己判定的确定性失败，照发只会把用户锁 20 分钟。
+
+   【锁的是语义，不是字面量】
+     ① 途中采样按时间分桶（CAPTCHA_MIN_SAMPLE_GAP_MS），点数只与拖动时长成正比；
+     ② 收尾采样 final=true 不受分桶/上限限制，末点必须对齐提交位移；
+     ③ 收尾后必须 finalizeTrail：跨度 > 后台 MaxTrailStepPX(60) 时向前插值补点，
+        插值补不出严格递增时间戳时回删 —— 只「覆盖末点」会一步跨出上限（行为级仿真
+        实测仍报 `step of 100px`）；
+     ④ 低于后台硬下限的拖动本地拦下，不提交、不消耗挑战。 */
+test('the closing trail sample must land on the submitted coordinate, and sub-floor drags must not be submitted', () => {
+  const ui = stripJsComments(read('ui/js/app-account.js'));
+  const render = ui.slice(ui.indexOf('function renderCaptcha('), ui.indexOf('function positionTile('));
+  const sample = /state\.sampleTrail = function \(final\) \{([\s\S]*?)\n        \};/.exec(render);
+  assert.ok(sample, 'sampleTrail must accept a `final` flag');
+  assert.ok(/if \(!final\) \{[\s\S]{0,200}now - last < CAPTCHA_MIN_SAMPLE_GAP_MS[\s\S]{0,160}return;/.test(sample[1]),
+    'in-flight samples must be time-bucketed — per-event sampling fills the cap in ~2s and freezes the trail short of the final offset');
+  assert.ok(/var at = now > last \? now : last \+ 1;/.test(sample[1])
+    && /state\.trailT\[state\.trailT\.length - 1\] = at;[\s\S]{0,120}state\.trailX\[state\.trailX\.length - 1\] = x;/.test(sample[1]),
+    'the closing sample must land on the submitted offset: overwrite the last point (or append when only the start point exists) with a strictly increasing timestamp');
+  const fin = /state\.finalizeTrail = function \(submittedX\) \{([\s\S]*?)\n        \};/.exec(render);
+  assert.ok(fin, 'finalizeTrail must exist — overwriting the last point alone can leave a >60px hop the backend rejects');
+  assert.ok(/gap > CAPTCHA_MAX_TRAIL_STEP_PX/.test(fin[1]) && /splice\.apply\(state\.trailT/.test(fin[1]),
+    'finalizeTrail must interpolate points between any pair whose hop exceeds MaxTrailStepPX');
+  assert.ok(/while \(state\.trailT\.length > CAPTCHA_MIN_TRAIL_POINTS[\s\S]{0,260}CAPTCHA_MAX_TRAIL_STEP_PX/.test(fin[1]),
+    'when interpolation cannot fit strictly increasing timestamps, finalizeTrail must walk back deleting points until the hop is legal (never below the backend minimum point count)');
+  assert.ok(/var CAPTCHA_MIN_SAMPLE_GAP_MS = 20;/.test(ui) && /var CAPTCHA_MAX_TRAIL_STEP_PX = 60;/.test(ui),
+    'the trail constants must mirror the backend (MaxTrailStepPX=60) and use a 20ms in-flight bucket');
+
+  const finish = ui.slice(ui.indexOf('function finishCaptcha('), ui.indexOf('function closeCaptcha('));
+  assert.ok(/st\.sampleTrail\(true\)/.test(finish),
+    'finishCaptcha must take the closing sample with final=true — a plain sampleTrail() is dropped by the time bucket');
+  assert.ok(/st\.sampleTrail\(true\)[\s\S]{0,200}st\.finalizeTrail\(/.test(finish),
+    'finishCaptcha must finalize the trail right after the closing sample and before submitting');
+  assert.ok(/var CAPTCHA_MIN_TRAIL_POINTS = 5;/.test(ui) && /var CAPTCHA_MIN_TRAIL_MS = 200;/.test(ui),
+    'the local pre-check thresholds must mirror the backend (MinTrailPoints=5 / MinTrailDurationMS=200)');
+  assert.ok(/st\.trailT\.length < CAPTCHA_MIN_TRAIL_POINTS[\s\S]{0,220}CAPTCHA_MIN_TRAIL_MS/.test(finish),
+    'a trail below the backend hard floor must be refused locally');
+  assert.ok(/CAPTCHA_MIN_TRAIL_MS\) \{[\s\S]{0,320}return;/.test(finish),
+    'the local refusal must return before submitting (it must not burn the failure-penalty quota or the challenge)');
+  assert.ok(finish.indexOf('CAPTCHA_MIN_TRAIL_POINTS') < finish.indexOf('authCaptchaVerify'),
+    'the pre-check must run before authCaptchaVerify, otherwise the quota is already spent');
+});
+
 /* 【P2 护栏】轨道是 width:100% + max-width:300px，窗口缩放会改它的实际宽度。
    旧实现只在渲染那一刻量一次 scale → 提交时按旧比值换算（与移动端已修的 stale scale
    同源缺陷）。必须重测，且换图重渲染时摘掉上一轮的回调（否则每换一张图泄漏一个握着

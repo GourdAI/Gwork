@@ -576,6 +576,21 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 /* 加载态覆盖层的定位父级即 .messages-shell（现已常驻 relative）。 */
 .messages-shell > .messages-wrap { position: absolute; inset: 0; }
 .messages-inner { max-width: 820px; margin: 0 auto; padding: 28px 24px 12px; }
+/* 【2026-12-30 用户报障 · 内容区下方大片空白】
+   .messages-inner 恒有 padding:28px 24px 12px，所以「没有子节点又没被隐藏」的容器
+   本身就是 40px 死空白。#messagesWrap 是 block 布局、容器按 DOM 顺序纵向堆叠，因此
+   只要有一个不该显示的空壳仍参与布局，内容末尾之后就多出一段与正文无关的高度 ——
+   用户看到的正是「内容区下面空一大片」。
+   本机 CDP 实测（活动会话 work-my9j2knm）：#messagesWrap 下 25 个 .messages-inner，
+   其中 13 个处于「参与布局且 childNodes=0」状态，合计 520px 空白堆在内容之后。
+   :empty 是纯 CSS 守卫，不依赖任何 JS 路径是否记得 hide/remove；已被显式隐藏的容器
+   本来就不可见，不受影响。（注释里不写具体取值，避免污染 memory-optimization-contract
+   中「.messages-inner 不得被整体隐藏」那条正则。） */
+/* 定时任务执行记录宿主（#scheduledRunView）与真实会话容器同构、同父节点，且源码靠
+   内联 display 自己显形（app-scheduled-runs-monitor.js openTurn 清空内联 display），
+   故用 :not(#scheduledRunView) 直接把它排除在守卫之外，而不是再写一条覆盖规则 ——
+   覆盖规则会在它将来某刻需要内联隐藏时把它顶回 block。 */
+.messages-wrap > .messages-inner:empty:not(#scheduledRunView) { display: none; }
 /* 长会话的浏览器级视口虚拟化：保留消息 DOM、事件监听和展开状态，
    只跳过远离视口的布局/绘制。这样不会像 detach/重放那样丢失工具卡状态，
    也不会改变 scrollHeight（contain-intrinsic-size 提供离屏估算高度）。
@@ -1064,9 +1079,14 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
    加入 opacity/transform 动画时重蹈覆辙。安全性已核：三个 header 均无 absolute/fixed 后代
    （不会意外成为包含块截断浮层）；.tool-card-header/.agent-card-header 本就带 overflow:hidden，
    裁剪行为与现状等价。 */
-.agent-card-header { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: 13px; overflow: hidden; contain: paint; background: transparent; }
+/* 【2026-12-30 统一展示补漏】智能体行已改与思考/工具同一套折叠行（点击由委托层派发
+   agentCardToggle），但 header 一直漏了 cursor:pointer —— .tool-card-header(:702) 与
+   .thinking-block-header(:1414) 都有，只有它没有，鼠标移上去是文本光标，看着「点不动」。
+   user-select:none 同思考行，避免点两下选中标签文字。 */
+.agent-card-header { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: 13px; cursor: pointer; user-select: none; overflow: hidden; contain: paint; background: transparent; }
 .agent-icon { order: 0; flex-shrink: 0; font-size: 15px; line-height: 1; }
-.agent-status-icon { order: 1; width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; transition: background-color 0.3s, box-shadow 0.3s; }
+/* 状态点贴行尾，与 .tool-status-icon / .thinking-status-dot 同列（旧 order:1 把点画在图标左侧，像另一套卡片）。 */
+.agent-status-icon { order: 6; margin-left: auto; width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; transition: background-color 0.3s, box-shadow 0.3s; }
 .agent-status-icon.loading { background: var(--color-success, #4ac26b); animation: status-dot-blink 1s ease-in-out infinite; }
 .agent-status-icon.done { background: var(--color-success, #4ac26b); box-shadow: 0 0 4px rgba(74,194,107,0.6); }
 .agent-status-icon.reject { background: var(--color-danger, #e5534b); box-shadow: 0 0 4px rgba(229,83,75,0.6); }
@@ -1097,6 +1117,20 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .agent-card.expanded .agent-card-body { display: block; }
 /* 空结果体不占空间 */
 .agent-card.expanded .agent-card-body:empty { display: none; }
+/* 【2026-12-30 codereview · P0 卡死修复】卡内挂着【等用户拍板】的交互卡时，宿主卡体必须可见。
+   根因（探针实测）：子代理派发需授权工具 → 审批卡落在 .agent-card-body 内；而卡体默认
+   display:none，只有用户手点 .agent-card-header（→ agentCardToggle 切 .expanded）才 display:block。
+   上游本轮已把「宿主智能体卡不得被批次折叠」修好（memberKeepsVisible），但那只保证
+   【宿主行】不被 display:none —— 卡体本身仍是 display:none ⇒ 批准/拒绝按钮依旧看不到、
+   点不到，任务照样卡死。这是同一根因的第二层，此前无人覆盖。
+   修法用 :has()（本文件已有 17 处在用，WebView2 支持），零 JS、零额外类名：
+   ① 待审批 HITL 卡（.tool-card.hitl-pending）与问答记录（.qa-record）都在本文件的
+      isInteractiveCard 单一判定源里，语义与 JS 侧严格同源；
+   ② 只在【卡体确实含交互卡】时放开，用户手动收起（未含交互卡的普通卡）行为不变；
+   ③ :empty 仍优先 —— 空卡体不占空间这条不受影响（:has 与 :empty 互斥）。
+   放在 :empty 规则之后：同特异性下后发者胜，命中 :has 的卡体必然非空，不冲突。 */
+.agent-card:has(.tool-card.hitl-pending) > .agent-card-body,
+.agent-card:has(.qa-record) > .agent-card-body { display: block; }
 /* 智能体块内的 md-content / thinking-block / tool-card 复用外部主智能体样式 */
 .agent-card-body > .md-content { color: var(--text-primary); font-size: 13px; line-height: 1.7; }
 /* 卡体内间隔统一 8px（与 tool-card / tool-batch-group 一致），避免 thinking-block 10px 造成间隔忽高忽低；
@@ -1107,10 +1141,13 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .agent-card-body .thinking-block-body { max-height: 180px; }
 .agent-card-body > .tool-card, .agent-card-body > .tool-batch-group { margin: 8px 0; }
 /* 子智能体执行结果摘要（放在块内最末尾） */
-.agent-result-summary { margin-top: 8px; padding: 10px 14px; background: var(--bg-hover); border-radius: 8px; font-size: 13px; color: var(--text-secondary); line-height: 1.6; border-left: 3px solid var(--color-success); }
+/* 【2026-12 用户拍板：卡片不要竖杠】结果摘要与思考/工具展开体同口径：
+   无左侧强调条、无圆角盒子。层级只靠卡体缩进，不另画一条成功色竖条。 */
+.agent-result-summary { margin-top: 8px; padding: 8px 0; background: transparent; border-radius: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.6; border-left: 0; }
 
-.chunk-error { margin: 8px 0; padding: 10px 14px; background: var(--error-bg); border-left: 3px solid var(--error-border); border-radius: 6px; color: var(--error-text); font-size: 13px; }
-.chunk-retry { margin: 8px 0; padding: 8px 14px; background: rgba(245,158,11,0.12); border-left: 3px solid var(--color-warning); border-radius: 6px; color: var(--color-warning); font-size: 13px; display: flex; align-items: center; gap: 8px; }
+/* 【2026-12 用户拍板：卡片不要竖杠】错误/重试仍用底色区分，不再另画左侧强调条。 */
+.chunk-error { margin: 8px 0; padding: 10px 14px; background: var(--error-bg); border: 1px solid var(--error-border); border-radius: 6px; color: var(--error-text); font-size: 13px; }
+.chunk-retry { margin: 8px 0; padding: 8px 14px; background: rgba(245,158,11,0.12); border: 1px solid var(--color-warning); border-radius: 6px; color: var(--color-warning); font-size: 13px; display: flex; align-items: center; gap: 8px; }
 .chunk-retry .chunk-retry-spinner { width: 12px; height: 12px; border: 2px solid rgba(245,158,11,0.3); border-top-color: var(--color-warning); border-radius: 50%; animation: chunk-retry-spin 0.7s linear infinite; flex: none; }
 @keyframes chunk-retry-spin { to { transform: rotate(360deg); } }
 
@@ -1258,8 +1295,9 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 /* 内容区问答记录（qa-record）：作答闭环后留在对话流里的「问 + 答」凭据。
    问答卡是输入框上方的弹层，收到 question_answered 即整体消失，用户回看历史时
    看不出自己当时选了什么；HITL 审批卡本来就留在消息流里，两者语义应当对等。
-   视觉沿用 steer-note 的中性信息卡族系（左侧强调竖条 + 淡底），不抢正文焦点。 */
-.qa-record { margin: 12px 0; padding: 10px 14px; border: 1px solid var(--border-color); border-left: 3px solid var(--accent); border-radius: 10px; background: rgba(var(--accent-rgb), 0.05); animation: msg-in 0.25s ease-out; }
+   【2026-12 用户拍板：权限/问答等卡片不要左侧竖杠】保留闭合盒，但不再画
+   左侧 accent 强调条；归属靠标题行图标 + 淡底，不抢正文焦点。 */
+.qa-record { margin: 12px 0; padding: 10px 14px; border: 1px solid var(--border-color); border-radius: 10px; background: rgba(var(--accent-rgb), 0.05); animation: msg-in 0.25s ease-out; }
 .qa-record-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
 .qa-record-icon { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 5px; background: var(--accent); color: var(--accent-contrast); flex-shrink: 0; }
 .qa-record-icon svg { width: 11px; height: 11px; }
@@ -1919,22 +1957,7 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .queue-chip svg { color: var(--text-secondary); flex-shrink: 0; }
 .queue-chip .queue-badge { margin-left: 2px; }
 
-/* Keyboard hints shown while a task is running (Enter = steer, Tab = queue).
-   Sits on the chip row, right-aligned, so it costs no extra vertical space. */
-.run-hint {
-    display: none; align-items: center; gap: 5px; margin-left: auto; padding-left: 8px;
-    font-size: 11px; color: var(--text-tertiary); user-select: none; white-space: nowrap; min-width: 0;
-}
-.run-hint-item { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
-.run-hint-kbd {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 16px; height: 16px; padding: 0 4px;
-    background: var(--bg-hover); border: 1px solid var(--border-color); border-radius: 4px;
-    font-family: inherit; font-size: 10px; line-height: 1; color: var(--text-secondary);
-}
-.run-hint-kbd-wide { min-width: 22px; }
-.run-hint-sep { color: var(--border-color); }
-.run-hint-text { overflow: hidden; text-overflow: ellipsis; }
+/* 执行中键位只在输入框 placeholder 提示，不保留重复的快捷键栏。 */
 
 /* Floating task panel above chat input (mirrors .history-panel) */
 .todo-float-panel { position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); width: calc(100% - 48px); max-width: 820px; margin-bottom: 4px; background: var(--bg-input-box); border: 1px solid var(--border-color); border-radius: 10px; box-shadow: var(--shadow-lg); max-height: 340px; overflow: hidden; display: none; z-index: 999; }
@@ -2095,6 +2118,19 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
 .history-rail-tick.is-active .history-rail-tick-line {
     width: 18px; background: var(--text-primary);
 }
+/* 【2026-12-31 用户报障 · 初始加载不全】占位刻度：更早轮次尚未加载进 DOM。
+   淡色 + 更短，与「已加载」刻度形成一眼可辨的两档；悬停仍给出「可点」的加长反馈
+   （点了会把历史翻到那一轮再定位）。不用虚线/图标：轨道宽只有 26px，任何额外装饰
+   都会挤爆固定步距。它同样能成为 is-active（用户点了它、翻页在途时高亮钉住）。 */
+.history-rail-tick.is-pending .history-rail-tick-line {
+    width: 7px; background: var(--text-tertiary); opacity: .45;
+}
+.history-rail-tick.is-pending:hover .history-rail-tick-line {
+    width: 12px; background: var(--text-secondary); opacity: .8;
+}
+.history-rail-tick.is-pending.is-active .history-rail-tick-line {
+    width: 18px; background: var(--text-secondary); opacity: 1;
+}
 .history-rail-tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 
 /* 摘要浮层：多行列表卡，位于刻度左侧（top 由 JS 写内联像素值）。
@@ -2173,6 +2209,8 @@ body.is-electron.is-mac:not(.code-mode) .sidebar-header { padding-top: 40px; }
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     transition: color .12s ease;
 }
+/* 占位行（更早轮次未加载）：文案是「加载更早…」提示，弱化一档与真实摘要区分。 */
+.history-rail-tip-row.is-pending .history-rail-tip-text { color: var(--text-tertiary); font-style: italic; }
 
 /* 行尾刻度：默认短灰、选中加长变黑。
    【2026-11-04 改用 width 而非 scaleX】参照稿要求「后面的刻度变长，字往前挤」——
@@ -3540,6 +3578,21 @@ pre:hover .code-preview-btn { opacity: 1; }
     background-position: 0 0, 8px 8px;
 }
 .git-viewer-preview-media { max-width: 100%; max-height: 100%; }
+.git-viewer-preview-stage:has(.git-viewer-preview-frame) { position: relative; }
+.git-viewer-preview-fallback {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    z-index: 2;
+    border: 1px solid var(--border, #d0d7de);
+    border-radius: 6px;
+    padding: 6px 10px;
+    background: var(--bg-primary, #fff);
+    color: var(--text-primary, #1f2328);
+    font-size: 12px;
+    cursor: pointer;
+}
+.git-viewer-preview-fallback[hidden] { display: none; }
 .git-viewer-preview-msg {
     margin: auto;
     padding: 24px;
@@ -4120,6 +4173,44 @@ pre:hover .code-preview-btn { opacity: 1; }
 .queue-item-status.pending {
     color: var(--text-secondary);
 }
+
+/* 只留纸飞机图标：无底、无边框、无圆角框。 */
+.queue-item-steer {
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    outline: none;
+    appearance: none;
+    -webkit-appearance: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: color 0.15s, opacity 0.15s;
+}
+.queue-item-steer svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+    fill: currentColor;
+}
+.queue-item-steer:hover,
+.queue-item-steer:focus,
+.queue-item-steer:focus-visible {
+    color: var(--text-primary);
+    background: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+}
+.queue-item-steer:disabled { opacity: 0.45; cursor: wait; background: none; }
 
 .queue-item-remove {
     flex-shrink: 0;
@@ -4820,17 +4911,12 @@ pre:hover .code-preview-btn { opacity: 1; }
     font-style: italic; color: var(--text-tertiary);
 }
 
-/* ④ 过程正文（工具/思考之间吐出的解释性文字）：DIM 弱化 + 左缩进 + 细引导线，
-   与最终答案（通栏直出、正常字重）明确分层。用缩进/细线而非 │ 字符（Codex 无证据）。
-   border-left 必须 !important 且选择器特异性高于 ① 的 border:0 !important（0,3,0 > 0,2,0）。 */
-.msg-bubble.turn-compact-open > [data-turn-process="text"] {
-    padding-left: 14px !important;
-    border-left: 2px solid var(--border-color) !important;
-    color: var(--text-tertiary);
-    font-size: 12.5px;
-    opacity: .9;
-    margin: 3px 0 !important;
-}
+/* ④ 过程正文（工具/思考之间吐出的解释性文字）：与最终答案同口径（Qoder 里正文与过程行同档）。
+   【2026-12-30 死规则清除】本块原声明 `border-left: 2px solid var(--border-color) !important`
+   等六项，已被文件后段同选择器的 ④'（:5184，`border-left:0 !important` + 13px/1.6 + 次级色）
+   逐项覆盖 —— 整块【零生效】，只是给后来者留了一条「过程正文有 2px 左竖线」的诱饵，
+   与用户「卡片不要竖杠」的拍板直接冲突。整块删除；口径统一由 ④' 承担。
+   下面这条 p 规则仍有效（④' 未声明 margin），保留。 */
 .msg-bubble.turn-compact-open > [data-turn-process="text"] p { margin: 2px 0; }
 
 /* ⑤ 运行态活动行强调：进行中的思考/工具/子代理把前缀染成 accent，
@@ -4851,7 +4937,9 @@ pre:hover .code-preview-btn { opacity: 1; }
    这里把【过程行内部】的装饰一并抹平，但保留：
      · .thinking-block-body / .tool-card-body 的 max-height + overflow（内容限高，非装饰）
      · .md-content 内代码块/表格/引用（语义内容，不是卡片）
-     · [data-turn-process="text"] 的 2px 左细线（过程正文层级引导，刻意保留）
+   【2026-12-30 订正】原「保留 [data-turn-process="text"] 的 2px 左细线」一条已作废：
+   那条线在本文件后段 ④' 已被 border-left:0 覆盖、且 ④ 整块已作为死规则删除。
+   过程正文不再有任何左竖线，层级只由缩进承担。
    作用域仍是 .agent-live / .turn-compact-open，用户气泡零命中，不插任何包装节点。 */
 .msg-bubble.turn-compact-open > [data-turn-process] .tool-card-body,
 .msg-bubble.turn-compact-open > [data-turn-process] .thinking-block-body,
@@ -5196,23 +5284,27 @@ pre:hover .code-preview-btn { opacity: 1; }
    ⑳ 层级缩进（2026-11 用户报「展示信息好乱，按 Qoder 每个层级缩进一目了然」）
 
    Qoder 参考形态：批次盖子（正在执行中 · Ns / 执行工具 N 次）在第一列，
-   盖子下所有过程行统一右移一列，盖子左缘一条极淡引导线贯穿成员区 ——
-   「哪些行属于这个折叠组」一眼可辨。此前盖子与成员行全部左缘齐平（都是
-   padding 10px），层级归属只能靠猜，正是用户截图红框的「乱」。
+   盖子下所有过程行统一右移一列 ——「哪些行属于这个折叠组」一眼可辨。此前
+   盖子与成员行全部左缘齐平（都是 padding 10px），层级归属只能靠猜，正是
+   用户截图红框的「乱」。
+   【2026-12 用户拍板：卡片不要竖杠】参考形态里的「盖子左缘一条极淡引导线」
+   已撤销（见本文件 :5336 的 content:none 规则）；层级现在只由成员 header 的
+   26px 缩进承担，别再按下面的旧描述把线画回来。
 
    实现约束（沿用本文件既有铁律）：
    · 零包装节点：成员仍是气泡直接子级，缩进只写在成员自身 header 的
      padding-left 上（26px = 盖子 chevron 列 10 + 16），兄弟区间/邻接判定/
      compact 分类/限高窗几何全部不受影响（padding 改的是成员盒内布局，
      成员间 margin 折叠语义不变）。
-   · 引导线画在【盖子自身的 ::before】上（盖子已 position:relative 供
-     滚动条 ::after 使用）：top 从盖子底部起、height 由 JS 量测成员区总高
-     经 --batch-guide-h 下发（见 app-turn-display.js paintBatchGuide）。
-     不用成员 border-left（process-flat-contract ② 禁止四基类竖条），
-     也不插任何轨道节点。折叠/拆窗时 JS 清变量，线随之消失。
+   · 引导线（已撤）曾画在【盖子自身的 ::before】上（盖子已 position:relative
+     供滚动条 ::after 使用），height 经 --batch-guide-h 由 JS 下发（见
+     app-turn-display.js paintBatchGuide）。变量接线按契约测试保留，但规则
+     content:none 不再渲染。不用成员 border-left（process-flat-contract ②
+     禁止四基类竖条），也不插任何轨道节点。
    · 只命中【批次成员】（data-turn-batch="1"，JS 管理）：批次外的常驻行
-     （正文/HITL/智能体一级行）零命中；盖子偏好关闭（gourd.turnCompact=0）
+     （正文 / HITL 待审批卡 / 问答记录）零命中；盖子偏好关闭（gourd.turnCompact=0）
      时无成员标记，整层自动失效，行为回退与旧版一致。
+     注：智能体卡自 2026-12 起是普通过程行（入批），故它同样命中本层缩进。
    · 特异性核算：成员 header 规则 0,5,1 高于 ② 的 0,4,1（padding 5px 10px
      !important）与 code.css 的 1,1,2（id 选择器 6px 10px 无 !important），
      两态（agent-live / turn-compact-open）+ 卡内（agent-card-body 宿主）
@@ -5220,6 +5312,7 @@ pre:hover .code-preview-btn { opacity: 1; }
    ═══════════════════════════════════════════════════════════════════════════ */
 .msg-row.assistant .msg-bubble > .tool-card[data-turn-batch="1"]:not(.hitl-pending) > .tool-card-header,
 .msg-row.assistant .msg-bubble > .thinking-block[data-turn-batch="1"] > .thinking-block-header,
+.msg-row.assistant .msg-bubble > .agent-card[data-turn-batch="1"] > .agent-card-header,
 .msg-row.assistant .msg-bubble > .tool-batch-group[data-turn-batch="1"] .batch-tool-items > .tool-card:not(.hitl-pending) > .tool-card-header,
 .msg-row.assistant .msg-bubble .agent-card-body > .tool-card[data-turn-batch="1"]:not(.hitl-pending) > .tool-card-header,
 .msg-row.assistant .msg-bubble .agent-card-body > .thinking-block[data-turn-batch="1"] > .thinking-block-header,
@@ -5258,16 +5351,18 @@ pre:hover .code-preview-btn { opacity: 1; }
 .msg-row.assistant .msg-bubble .agent-card-body > .context-compacted-divider[data-turn-batch="1"] {
     padding-left: 26px;
 }
-/* 引导线：盖子 ::before，宽 1px、贴盖子 chevron 中列（left 16px ≈ chevron 中心），
-   高度由 JS 下发；未下发（--batch-guide-h 缺省 0）时不渲染，桩/偏好关闭零残留。
-   position:relative 全展开态常驻（windowed 规则只覆盖建窗态，历史展开批次也要定位参照）。 */
+/* 【2026-12 用户拍板：卡片/批次不要竖杠】层级只靠成员 26px 缩进表达，
+   不再在盖子 ::before 上画贯穿成员区的 1px 引导线（截图红框那条绿竖条）。
+   JS 仍可下发 --batch-guide-h（契约测试钉接线），但本规则 content:none，
+   变量有值也不画出任何线。position:relative 保留给滚动条 ::after 作定位参照。 */
 .turn-batch-header.turn-batch-open { position: relative; }
 .turn-batch-header.turn-batch-open::before {
-    content: ''; position: absolute; pointer-events: none;
-    left: 16px; top: 100%;
-    width: 1px; height: var(--batch-guide-h, 0px);
-    background: var(--border-color);
-    opacity: .6;
+    content: none;
+    display: none;
+    width: 0;
+    height: var(--batch-guide-h, 0px);
+    background: transparent;
+    pointer-events: none;
 }
 
 
@@ -5329,10 +5424,15 @@ pre:hover .code-preview-btn { opacity: 1; }
     font-style: normal !important;
     background: transparent !important;
 }
-.msg-row.assistant .msg-bubble > .agent-card > .agent-card-header .agent-label,
-.msg-row.assistant .msg-bubble > .agent-card > .agent-card-header .agent-name {
+.msg-row.assistant .msg-bubble > .agent-card > .agent-card-header .agent-label {
     font: 500 13px/1.6 var(--font-sans, inherit) !important;
     font-style: normal !important; color: var(--text-secondary);
+}
+/* 名称/摘要降一档，与工具行 .tool-args、思考行预览同色同档，不再和「智能体」标签抢同一权重。 */
+.msg-row.assistant .msg-bubble > .agent-card > .agent-card-header .agent-name,
+.msg-row.assistant .msg-bubble > .agent-card > .agent-card-header .tool-args {
+    font: 12.5px/1.6 var(--font-sans, inherit) !important;
+    font-style: normal !important; color: var(--text-tertiary);
 }
 .msg-row.assistant .msg-bubble > .agent-card > .agent-card-body {
     border-top: 0 !important;
@@ -5364,9 +5464,10 @@ pre:hover .code-preview-btn { opacity: 1; }
       用户也报过「每个折叠上都有个横条」要求去线；缩进单独承担层级表达，不重蹈装饰回潮。
     · 卡内 .md-content 基线 padding:2px 0（:511），⑪ 只命中气泡直接子级、卡内不命中
       ⇒ 无需再写去叠加规则（那是死规则）。
-    · 结果摘要基线 :854 自带 padding:10px 14px + border-left:3px；归零其左内边距后
-      文字落在 +29（26 + 3px 竖条），与卡内正文 +26 相差 3px，属保留竖条的刻意层次，
-      并非「与正文完全同列」（2026-11 codereview 订正旧注释的失真表述）。
+    · 结果摘要基线已按【2026-12 用户拍板：卡片不要竖杠】改为 `padding:8px 0; border-left:0`
+      （app.css 的 .agent-result-summary），本规则再把左内边距归零属冗余但无害；
+      文字与卡内正文同列（+26），不再有「+29 = 26 + 3px 竖条」那一档层次 ——
+      上一版注释描述的竖条层次已随本轮去竖杠一并消失，此处订正以免误导。
     · !important 保留用于抵御未来追加的同层覆盖；实测 code 模式（code.css:902 的
       `padding:6px 10px`）下本规则特异性 0,3,0 已高于 `body.code-mode #chatView .agent-card-body`
       的 0,2,1，即使去掉 !important 也仍是 26px —— 并非靠 !important 才生效。
@@ -5402,19 +5503,28 @@ pre:hover .code-preview-btn { opacity: 1; }
 .account-backdrop { position: fixed; inset: 0; z-index: 2099; background: transparent; }
 /* 弹层：与登录弹框共用一套圆角/阴影语言（14px + --shadow-modal），
     紧凑行高 + 细边框，层次靠字重与留白拉开，不靠大块底色堆叠。 */
-.account-popover { position: fixed; z-index: 2100; box-sizing: border-box; max-height: calc(100vh - 24px); overflow-y: auto; padding: 6px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 14px; box-shadow: var(--shadow-modal); animation: account-pop-in .14s cubic-bezier(.2, .8, .24, 1) both; }
+/* 入场只做位移，不动画 opacity。
+   【2026-12 用户报障「点登录闪一下就透明 / 账户菜单首次打开是透的」】
+   旧关键帧 from { opacity: 0 } + animation-fill-mode: both：WebView2 若把这一帧
+   合成卡住（窗口刚从托盘回来、GPU 合成层首帧丢失），fill 会把弹层停在 opacity:0。
+   计算样式仍是白底、opacity 动画名还在，肉眼看到的却是正文透出来。可见性不得
+   交给动画：静止态必须就是实底，动画没跑完也只是少一次上浮。
+   位移也不得成为定位：theme.css 的 reduced-motion 把动画压成 0.01ms 且只播
+   一次，WebView2 会把元素停在 0% 关键帧。账户菜单的静止 transform 是 none，
+   所以这里可以做纯装饰上浮；登录框的居中 transform 不能进关键帧。 */
+.account-popover { position: fixed; z-index: 2100; box-sizing: border-box; max-height: calc(100vh - 24px); overflow-y: auto; padding: 6px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 14px; box-shadow: var(--shadow-modal); animation: account-pop-in .14s cubic-bezier(.2, .8, .24, 1); }
 @keyframes account-pop-in {
-    from { opacity: 0; transform: translateY(4px) scale(.985); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
+    from { transform: translateY(4px); }
+    to { transform: none; }
 }
 /* 登录独立居中弹框：半透明遮罩 + 居中卡片（用户明确要求登录是单独弹框，
    不塞进账号弹层）。遮罩用 var(--overlay) 与全站模态一致。 */
-.account-modal-backdrop { position: fixed; inset: 0; z-index: 2101; background: var(--overlay); animation: kd-overlay-in .18s ease both; }
-.account-modal { position: fixed; z-index: 2102; left: 50%; top: 50%; transform: translate(-50%, -50%); box-sizing: border-box; width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; padding: 0; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 16px; box-shadow: var(--shadow-modal); animation: account-modal-in .2s cubic-bezier(.2, .8, .24, 1) both; }
-@keyframes account-modal-in {
-    from { opacity: 0; transform: translate(-50%, -48%) scale(.97); }
-    to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
-}
+/* 遮罩与卡片同样不得用 opacity 入场（见上方 popover 注释）。
+   卡片的 translate(-50%, -50%) 是居中定位，不是装饰。reduced-motion 会把
+   任意 transform 关键帧停在 0%（theme.css：duration 0.01ms + iteration 1），
+   所以登录框不做入场动画：打开即停在居中实底。 */
+.account-modal-backdrop { position: fixed; inset: 0; z-index: 2101; background: var(--overlay); }
+.account-modal { position: fixed; z-index: 2102; left: 50%; top: 50%; transform: translate(-50%, -50%); box-sizing: border-box; width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; padding: 0; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 16px; box-shadow: var(--shadow-modal); }
 /* 顶部用户卡（头像 + 昵称 + 副标 + 同行右对齐余额 chip）。
    【11-xx 二轮布局】余额并入用户行（用户建议「余额放头像和用户名一起」）：
    原独立 .account-pop-stats 卡删除，弹层少一层卡片、更短更聚焦。 */
@@ -5811,3 +5921,22 @@ pre:hover .code-preview-btn { opacity: 1; }
 /* ===== 侧栏统一视图（2026-12 对标 WorkBuddy：最近 + 分组）=====
    「最近」区容器与单连接扁平分组容器：纯语义包裹，不额外占位（间距由区块标题与各行自带）。 */
 .sidebar-recent, .ws-flat { margin: 0; padding: 0; }
+
+/* 已卸载过程的按需回放：按钮保持原位与宽度，失败后可再次点击。 */
+.turn-compact-toggle.lazy-turn-loading { cursor: progress; opacity: .72; }
+.turn-compact-toggle.lazy-turn-loading::after {
+    content: '';
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-left: 7px;
+    vertical-align: -1px;
+    border: 1px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: lazy-turn-loading-spin .8s linear infinite;
+}
+@keyframes lazy-turn-loading-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+    .turn-compact-toggle.lazy-turn-loading::after { animation: none; }
+}

@@ -29,6 +29,21 @@
 			</view>
 		</view>
 
+		<!-- 权限模式（任务级，2026-12-24 用户报障「定时任务选不了权限」）。
+			 内核 scheduled/add|update 都接 accessMode，且对未设置的任务兜底成 full —— 此前移动端
+			 既不给入口也不传字段，等于每个移动端建的任务都是「完全访问」。这里与桌面端同口径：
+			 两档单选、所见即所提交；切「完全访问」必须过二次确认（取消停留原档）。 -->
+		<text class="scheduled-sheet__label">{{ t('home.run.permission') }}</text>
+		<view v-for="item in ACCESS_ITEMS" :key="item.mode" class="scheduled-sheet__access"
+			:class="(item.mode == accessMode ? 'scheduled-sheet__access--on' : '') + (item.danger ? ' scheduled-sheet__access--danger' : '')"
+			@click="onPickAccess(item.mode)">
+			<view class="scheduled-sheet__access-texts">
+				<text class="scheduled-sheet__access-name" :class="item.mode == accessMode ? 'scheduled-sheet__access-name--on' : ''">{{ t(item.labelKey) }}</text>
+				<text class="scheduled-sheet__access-desc">{{ t(item.descKey) }}</text>
+			</view>
+			<rice-icon v-if="item.mode == accessMode" name="checked" size="16px" color="var(--color-primary)"></rice-icon>
+		</view>
+
 		<!-- 执行时间：与桌面端同一套三档（每天 / 按间隔 / Cron 表达式） -->
 		<text class="scheduled-sheet__label">{{ t('scheduled.frequency') }}</text>
 		<view class="scheduled-sheet__seg">
@@ -137,6 +152,7 @@
 	} from '@/utils/scheduled-schedule.ts'
 	import type { CronShape, ScheduledMode } from '@/utils/scheduled-schedule.ts'
 	import type { NewScheduledTask } from '@/utils/gwork-discover.ts'
+	import { composeScheduledSkillPrompt } from '@/utils/scheduled-skills.ts'
 
 	defineOptions({
 		name: 'app-scheduled-task-sheet',
@@ -155,6 +171,15 @@
 		think: string
 		/** 上下文长度（字符串形态，与 app-model-sheet 同源）；空串 = 跟随全局默认 */
 		context: string
+		/**
+		 * 任务级权限档位（'default' | 'full'）。
+		 *
+		 * 【2026-12-24 · P0】此前移动端任务表单完全没有权限入口，提交时也不带 accessMode，
+		 * 而内核 `scheduled_runner` 对未设置的任务兜底成 `full`
+		 * （`task.access_mode.unwrap_or_else(|| "full")`）—— 移动端建出来的每一个定时任务
+		 * 都是「完全访问」，用户既看不到也关不掉。现在与桌面端同口径：表单可切、显式提交。
+		 */
+		accessMode: string
 		/** 已选技能 id（与输入框 skill-chips 同口径，提交时拼成 /id 前缀） */
 		selectedSkills: string[]
 		/** 本任务选中的连接器（id → 是否勾选）：**所见即所提交**，
@@ -177,7 +202,18 @@
 		(e: 'submit', task: NewScheduledTask): void
 		(e: 'open-model'): void
 		(e: 'open-plus'): void
+		/** 切任务级权限档位（页面持有真值，弹层只负责点选） */
+		(e: 'pick-access', mode: string): void
 	}>()
+
+	/** 权限档位清单（与桌面端三档的「默认 / 完全访问」同口径；移动端不提供「跟随会话」——
+	 *  定时任务跑在无人值守的时段，权限必须是任务自己显式声明的那一档，
+	 *  且内核对未设置兜底成 full，没有「跟随」这个安全默认值可给）。 */
+	type AccessItem = { mode: string; labelKey: string; descKey: string; danger: boolean }
+	const ACCESS_ITEMS: AccessItem[] = [
+		{ mode: 'default', labelKey: 'home.run.permDefault', descKey: 'scheduled.permDefaultDesc', danger: false },
+		{ mode: 'full', labelKey: 'home.run.permFull', descKey: 'scheduled.permFullDesc', danger: true }
+	]
 
 	type ModeItem = { value: ScheduledMode; label: string }
 	const MODES: ModeItem[] = [
@@ -272,6 +308,27 @@
 	const errorText: ComputedRef<string> = computed<string>((): string => {
 		return props.error.length > 0 ? props.error : localError.value
 	})
+
+	/* ---------------- 权限模式（任务级） ---------------- */
+
+	/** 点选档位：切「完全访问」必须过二次确认（与桌面端 pickAccessMode / 聊天页同款护栏）；
+	 *  取消则停留原档，不改任何东西。已是当前档时直接忽略，不弹确认。 */
+	function onPickAccess(next: string): void {
+		if (next === props.accessMode) return
+		if (next !== 'full') {
+			emit('pick-access', next)
+			return
+		}
+		uni.showModal({
+			title: t('home.permission.confirmTitle'),
+			content: t('home.permission.confirmBody'),
+			confirmText: t('home.permission.confirmOk'),
+			cancelText: t('home.permission.confirmCancel'),
+			success: (r: ShowModalSuccess): void => {
+				if (r.confirm) emit('pick-access', next)
+			}
+		})
+	}
 
 	/* ---------------- 模型 / 技能 / 连接器（选择器本体在页面：app-model-sheet / app-plus-sheet） ---------------- */
 
@@ -501,10 +558,7 @@
 
 		// 技能与输入框同口径：内核按「/<skillId> 」前缀的 prompt 文本识别技能意图，
 		// 所以技能选集就是拼在正文前面（不多发明字段，两端行为完全一致）。
-		let prefix: string = ''
-		props.selectedSkills.forEach((id: string): void => {
-			prefix += '/' + id + ' '
-		})
+		const promptText: string = composeScheduledSkillPrompt(prompt.value, props.selectedSkills)
 		// 连接器选集：所见即所提交 —— 面板上勾着哪些，这次任务就能用哪些（一个都不勾 = 一个都不给）。
 		// 【codereview 2026-12-15】旧实现是「没动过勾选就不带选集 = 内核放行全部已启用连接器」，
 		// 而面板初值取自输入框（聊天会话默认一个都没勾）→ 界面看着一个连接器都没选，
@@ -516,7 +570,7 @@
 		const ctx: number = parseInt(props.context)
 		emit('submit', {
 			name: name.value.trim(),
-			prompt: prefix + prompt.value.trim(),
+			prompt: promptText,
 			cron: cron,
 			intervalMinutes: intervalMinutes,
 			// 有效期不再由移动端表单提交：与桌面端同口径，新建走内核默认（立即生效 / 7 天），
@@ -526,6 +580,9 @@
 			modelName: props.model,
 			thinkingDepth: props.think,
 			contextLength: isNaN(ctx) ? 0 : ctx,
+			// 权限档位：**永远显式提交**。内核对缺省字段兜底成 full；空串/其他非 full 值
+			// 都按 default 运行（工作区受限）。只提交两档，避免编辑时意外放宽边界。
+			accessMode: props.accessMode === 'full' ? 'full' : 'default',
 			mcpServers: names,
 			// 不再有「单次」档，轮次上限一律不限。编辑态由 update 显式传 0 清掉旧的单次上限。
 			maxIterations: 0
@@ -686,6 +743,54 @@
 			margin-right: 6px;
 			font-size: 13px;
 			color: var(--color-text-secondary);
+		}
+
+		/* ---- 权限档位单选行（任务级）----
+		   与 app-plus-sheet 权限二级页同视觉口径：描边卡片 + 选中主色底 + 右侧对勾；
+		   「完全访问」行用危险色描边，一眼看出这一档把什么交出去了。 */
+		&__access {
+			flex-direction: row;
+			align-items: center;
+			margin-bottom: 8px;
+			padding: 12px 14px;
+			border-radius: 14px;
+			border-width: 1px;
+			border-style: solid;
+			border-color: var(--color-border);
+			background-color: var(--color-bg-card);
+
+			&--on {
+				border-color: var(--color-primary);
+				background-color: var(--color-brand-soft);
+			}
+
+			/* 选中态优先：full 被选中时保留危险描边，但底色仍走选中主色 */
+			&--danger {
+				border-color: var(--color-error);
+			}
+		}
+
+		&__access-texts {
+			flex: 1;
+			min-width: 0;
+			flex-direction: column;
+		}
+
+		&__access-name {
+			font-size: 14px;
+			font-weight: 700;
+			color: var(--color-text);
+
+			&--on {
+				color: var(--color-primary);
+			}
+		}
+
+		&__access-desc {
+			margin-top: 3px;
+			font-size: 11.5px;
+			line-height: 16px;
+			color: var(--color-text-tertiary);
 		}
 
 		&__seg {

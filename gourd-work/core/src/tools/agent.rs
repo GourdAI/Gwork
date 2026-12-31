@@ -34,58 +34,157 @@ const BG_RESULT_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Hard cap on retained results, for a process that delegates faster than the
 /// TTL can expire (many short tasks in one long session).
 const BG_RESULT_MAX: usize = 64;
+/// Maximum resident bytes occupied by background answer payloads.
+const BG_RESULT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Answers larger than this are kept on disk instead of in `BG_RESULTS`.
+const BG_RESULT_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// One finished background result.
 struct BgResult {
+    /// Inline answer, or empty when `spill_path` owns the payload.
     output: String,
+    /// Oversized answers survive in full without occupying the memory budget.
+    /// The guard lives in the cache entry, not in a short-lived conversion to
+    /// PathBuf: dropping it before insertion would delete the answer at once.
+    spill_path: Option<SpillFile>,
     /// When the task settled; drives [`BG_RESULT_TTL`].
     at: std::time::Instant,
     /// The conversation that started the task.
     owner: String,
 }
 
+impl BgResult {
+    fn resident_bytes(&self) -> usize {
+        if self.spill_path.is_some() {
+            0
+        } else {
+            self.output.len()
+        }
+    }
+}
+
+// Dropping a cache entry drops its SpillFile guard, which deletes the file.
+// `claim_bg_result` takes the guard out first so a collected answer survives
+// until its read has completed (or the read itself is cancelled).
+
 /// Global background task registry: token → finished result.
 static BG_RESULTS: Lazy<Mutex<HashMap<String, BgResult>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Owns one temporary answer file outside `BG_RESULTS` as well as inside it.
+/// In particular, cancellation while the file is written or read must not leave
+/// an orphaned multi-megabyte file in the shared temp directory.
+struct SpillFile(std::path::PathBuf);
+
+impl SpillFile {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(path)
+    }
+
+    /// Create a private file before the first await and transfer its lifetime
+    /// to the guard immediately. A cancelled write therefore cannot orphan a
+    /// complete (or partially complete) answer in the shared temp directory.
+    async fn create(path: std::path::PathBuf) -> std::io::Result<(Self, tokio::fs::File)> {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).await?;
+        Ok((Self(path), file))
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn bg_results_resident_bytes(results: &HashMap<String, BgResult>) -> usize {
+    results.values().map(BgResult::resident_bytes).sum()
+}
+
+/// Evict oldest-first until both entry and resident-byte budgets have room for
+/// the incoming result. Dropping an entry also removes its spill file, if any.
+fn enforce_bg_result_limits(results: &mut HashMap<String, BgResult>, incoming_bytes: usize) {
+    let mut resident_bytes = bg_results_resident_bytes(results);
+    while !results.is_empty()
+        && (results.len() >= BG_RESULT_MAX
+            || resident_bytes.saturating_add(incoming_bytes) > BG_RESULT_TOTAL_BYTES)
+    {
+        let oldest = results
+            .iter()
+            .min_by_key(|(_, result)| result.at)
+            .map(|(token, _)| token.clone());
+        let Some(oldest) = oldest else { break };
+        if let Some(result) = results.remove(&oldest) {
+            resident_bytes = resident_bytes.saturating_sub(result.resident_bytes());
+        }
+    }
+}
 
 /// Store a finished result, evicting what can no longer be collected.
 ///
 /// Called on every completion path, so it is also the only place that ever
 /// *removes* an uncollected result — that is what makes the map bounded.
-async fn store_bg_result(token: &str, owner: &str, output: String) {
+async fn store_bg_result(token: &str, owner: &str, mut output: String) {
     // A task cancelled by session deletion still runs its settlement path. Its
     // answer belongs to a conversation that no longer exists and nothing can
     // ever collect it, so it must not enter the registry at all.
     if crate::react::bg_gate::is_discarded(owner).await {
         return;
     }
+
+    let mut spill_file = None;
+    if output.len() > BG_RESULT_ENTRY_BYTES {
+        let path =
+            std::env::temp_dir().join(format!("gwork-bg-result-{}.txt", uuid::Uuid::new_v4()));
+        let write = async {
+            use tokio::io::AsyncWriteExt;
+            let (guard, mut file) = SpillFile::create(path).await?;
+            file.write_all(output.as_bytes()).await?;
+            file.flush().await?;
+            Ok::<SpillFile, std::io::Error>(guard)
+        };
+        match write.await {
+            Ok(guard) => {
+                spill_file = Some(guard);
+                output = String::new();
+            }
+            Err(error) => {
+                // Disk pressure must not silently destroy the answer. Keep this
+                // exceptional result inline and let the byte-budget eviction
+                // below reclaim older entries instead.
+                tracing::warn!(%error, "failed to spill an oversized background result; retaining the complete answer in memory");
+            }
+        }
+    }
     let mut results = BG_RESULTS.lock().await;
     let now = std::time::Instant::now();
     results.retain(|_, r| now.duration_since(r.at) < BG_RESULT_TTL);
-    if results.len() >= BG_RESULT_MAX {
-        // Oldest first: a result the model still wants is far more likely to be
-        // recent than one that has been sitting uncollected.
-        let mut by_age: Vec<(String, std::time::Instant)> =
-            results.iter().map(|(k, r)| (k.clone(), r.at)).collect();
-        by_age.sort_by_key(|(_, at)| *at);
-        for (k, _) in by_age.into_iter().take(results.len() - BG_RESULT_MAX + 1) {
-            results.remove(&k);
-        }
-    }
-    results.insert(
-        token.to_string(),
-        BgResult {
-            output,
-            at: now,
-            owner: owner.to_string(),
-        },
-    );
+    // Replacement must not count both the old and new payload against a budget.
+    results.remove(token);
+    let result = BgResult {
+        output,
+        spill_path: spill_file,
+        at: now,
+        owner: owner.to_string(),
+    };
+    enforce_bg_result_limits(&mut results, result.resident_bytes());
+    results.insert(token.to_string(), result);
+    // `spill_file` was moved into the entry above: the registry owns cleanup
+    // until claim/eviction. No temporary guard is dropped on this path.
 }
 
 /// What one attempt to collect a token found.
 enum Claim {
-    /// The finished answer, removed from the registry by this call.
+    /// The finished inline answer, removed from the registry by this call.
     Completed(String),
+    /// A full oversized answer whose ownership moved to the collector.
+    Spilled(SpillFile),
     /// A result existed but is older than [`BG_RESULT_TTL`]; it has been dropped.
     Expired,
     /// Nothing to collect: never started, already collected, or evicted.
@@ -104,7 +203,13 @@ enum Claim {
 fn claim_bg_result(results: &mut HashMap<String, BgResult>, token: &str) -> Claim {
     let now = std::time::Instant::now();
     match results.remove(token) {
-        Some(r) if now.duration_since(r.at) < BG_RESULT_TTL => Claim::Completed(r.output),
+        Some(mut result) if now.duration_since(result.at) < BG_RESULT_TTL => {
+            if let Some(file) = result.spill_path.take() {
+                Claim::Spilled(file)
+            } else {
+                Claim::Completed(std::mem::take(&mut result.output))
+            }
+        }
         Some(_) => Claim::Expired,
         None => Claim::Missing,
     }
@@ -190,6 +295,10 @@ fn parent_run_with_cancel(ctx: &ToolContext, cancel: CancellationToken) -> crate
             .root_session_dir
             .clone()
             .or_else(|| ctx.session_dir.clone()),
+        // The window the delegating run compresses against. A nested
+        // delegation already carries it (the sub-agent's own ReActConfig was
+        // built from its parent's), so this one copy covers every depth.
+        context_length: ctx.context_length,
     }
 }
 
@@ -225,19 +334,19 @@ async fn run_background_subagent(
     description: String,
     index: Option<usize>,
 ) {
+    let task_id = task.id.clone();
     let outcome = AssertUnwindSafe(orch.execute_task(task, model, settings, ws, sender, parent))
         .catch_unwind()
         .await;
 
     let (success, output) = match outcome {
         Ok(result) => {
-            // Read the meta line before `output` is moved out of the result.
             let meta = result.effort_line();
             let success = result.success;
             let body = if success {
-                result.output
+                std::borrow::Cow::Borrowed(result.output.as_str())
             } else {
-                format!("ERROR: sub-agent failed: {}", result.output)
+                std::borrow::Cow::Owned(format!("ERROR: sub-agent failed: {}", result.output))
             };
             // The resolved model and depth travel with the result, so both the
             // completion notice and `await_tasks` show what actually ran. A run
@@ -262,13 +371,14 @@ async fn run_background_subagent(
 
     // The result belongs to the conversation (`root`), not to this run: a nested
     // task's owner is a synthetic `sub-*` id whose run may already be over by the
-    // time anything collects it.
-    store_bg_result(&token, &root, output.clone()).await;
-    // P3: completion notice + gate release. The summary is capped: the notice is
-    // re-sent with the history every turn. The notice goes to the **owner** run
+    // time anything collects it. Cap the notice before moving the full answer
+    // into its single owning registry; no full-output clone is needed here.
+    let summary: String = output.chars().take(600).collect();
+    store_bg_result(&token, &root, output).await;
+    orch.release_result(&task_id).await;
+    // P3: completion notice + gate release. The notice goes to the **owner** run
     // (its gate is what has to open); `bg_gate::publish` drops it when the
     // conversation behind that run has been deleted.
-    let summary: String = output.chars().take(600).collect();
     let notice = crate::react::bg_gate::render_subagent_notice(
         &token,
         index,
@@ -475,13 +585,22 @@ impl Tool for TaskTool {
             let ws = ctx.workspace.clone();
             let parent = parent_run(ctx);
             let handle = tokio::spawn(async move {
-                orch.execute_task(task, model, settings, ws, sender, parent)
-                    .await
+                let result = orch
+                    .execute_task(task, model, settings, ws, sender, parent)
+                    .await;
+                let status = if result.success { "success" } else { "failure" };
+                let output = ToolOutput::ok(format!(
+                    "<task_result>\n<result_status>{}</result_status>\n{}\n</task_result>",
+                    status,
+                    result.with_effort_line(&result.output)
+                ));
+                orch.release_result(&result.task_id).await;
+                output
             });
-            let result = tokio::select! {
+            tokio::select! {
                 biased;
                 r = handle => match r {
-                    Ok(res) => res,
+                    Ok(output) => return output,
                     // A panicked sub-agent reports failure the same way the batch form
                     // does, rather than taking the run down with it.
                     Err(e) => return ToolOutput::ok(format!(
@@ -495,12 +614,6 @@ impl Tool for TaskTool {
                     return ToolOutput::err("Cancelled by user");
                 }
             };
-            let status = if result.success { "success" } else { "failure" };
-            ToolOutput::ok(format!(
-                "<task_result>\n<result_status>{}</result_status>\n{}\n</task_result>",
-                status,
-                result.with_effort_line(&result.output)
-            ))
         }
     }
 }
@@ -654,7 +767,9 @@ impl Tool for MultitaskTool {
                     let (tx, _rx) = mpsc::unbounded_channel::<Frame>();
                     let sender = frame_tx.unwrap_or(tx);
                     let result = orch.execute_task(task, m, s, ws, sender, parent).await;
-                    (index, desc, result.with_effort_line(&result.output))
+                    let output = result.with_effort_line(&result.output);
+                    orch.release_result(&result.task_id).await;
+                    (index, desc, output)
                 }));
             }
         }
@@ -816,6 +931,22 @@ async fn await_tokens_inner(tokens: &[String], timeout_secs: u64) -> String {
                 out.push_str(&format!(
                     "<result token=\"{}\" status=\"completed\">\n{}\n</result>\n",
                     token, r
+                ));
+            }
+            Claim::Spilled(file) => {
+                let result = tokio::fs::read_to_string(&file.0).await;
+                // Also runs implicitly on cancellation during the read. Do not
+                // leave the file behind while formatting the returned answer.
+                drop(file);
+                let body = match result {
+                    Ok(output) => output,
+                    Err(error) => {
+                        format!("ERROR: the spilled background result could not be read: {error}")
+                    }
+                };
+                out.push_str(&format!(
+                    "<result token=\"{}\" status=\"completed\">\n{}\n</result>\n",
+                    token, body
                 ));
             }
             Claim::Expired => {
@@ -1210,6 +1341,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-parent".into(),
             thinking: None,
+            context_length: 0,
             model: Arc::new(ModelConfig {
                 name: model_name.to_string(),
                 ..Default::default()
@@ -1251,6 +1383,37 @@ mod tests {
             model.name, ctx.settings.default_model,
             "falling back to settings.defaultModel is the bug being fixed"
         );
+    }
+
+    /// The compression window must travel with the delegation too.
+    ///
+    /// A 1M conversation used to spawn sub-agents with `context_length: 0`, and
+    /// `CompressionConfig::for_window(0)` keeps the global default (256K). The
+    /// sub-agent then compressed — and re-read every file the sweep had just
+    /// replaced with a placeholder — at the 186K trigger, which is the
+    /// "delegated work stalls for minutes" half of the session-window fix.
+    /// Nested delegation must carry the same number: the child's own
+    /// `ToolContext` was built from its parent's `ReActConfig`, so one copy
+    /// here covers every depth.
+    #[test]
+    fn parent_run_carries_the_conversations_context_window() {
+        let mut ctx = ctx_with("picked-by-user", "cheap-fallback");
+        ctx.context_length = 1_000_000;
+        let parent = parent_run(&ctx);
+        assert_eq!(
+            parent.context_length, 1_000_000,
+            "a sub-agent must compress against the window the conversation picked"
+        );
+        assert_ne!(
+            parent.context_length,
+            ctx.settings.general.context_length,
+            "falling back to the global 256K default is the bug being fixed"
+        );
+
+        // 0 stays 0: a caller with no session choice (CLI, ACP) must not have a
+        // window invented for it here — the compressor's own fallback owns that.
+        ctx.context_length = 0;
+        assert_eq!(parent_run(&ctx).context_length, 0);
     }
 
     /// Settings must be the run's own snapshot, not a fresh disk read.
@@ -1443,6 +1606,111 @@ mod tests {
         BG_RESULTS.lock().await.clear();
     }
 
+    #[tokio::test]
+    async fn oversized_background_result_is_awaited_in_full_and_spill_is_deleted() {
+        BG_RESULTS.lock().await.clear();
+        let marker = format!("FULL-ANSWER-{}", uuid::Uuid::new_v4());
+        let expected = format!(
+            "begin-{marker}-{}\n{}\n-end",
+            "前".repeat(BG_RESULT_ENTRY_BYTES / 2),
+            "后".repeat(BG_RESULT_ENTRY_BYTES / 2)
+        );
+        assert!(expected.len() > BG_RESULT_ENTRY_BYTES);
+        store_bg_result("spilled-token", "owner-spilled", expected.clone()).await;
+        let spill_path = {
+            let results = BG_RESULTS.lock().await;
+            let result = results.get("spilled-token").expect("stored spill");
+            assert!(result.output.is_empty());
+            assert_eq!(bg_results_resident_bytes(&results), 0);
+            result
+                .spill_path
+                .as_ref()
+                .expect("large answer must spill")
+                .0
+                .clone()
+        };
+        assert_eq!(
+            tokio::fs::read_to_string(&spill_path).await.unwrap(),
+            expected
+        );
+
+        let actual = await_tokens_inner(&["spilled-token".to_string()], 1).await;
+        let expected = format!(
+            "<await_results>\n<result token=\"spilled-token\" status=\"completed\">\n{expected}\n</result>\n</await_results>"
+        );
+        assert_eq!(
+            actual, expected,
+            "await_tasks must return the whole spilled answer"
+        );
+        assert!(
+            !spill_path.exists(),
+            "collection must delete the temporary answer"
+        );
+        BG_RESULTS.lock().await.clear();
+    }
+
+    #[test]
+    fn resident_byte_budget_evicts_oldest_results() {
+        let now = std::time::Instant::now();
+        let mut results = HashMap::new();
+        for (index, bytes) in [(0, 6 * 1024 * 1024), (1, 6 * 1024 * 1024), (2, 1024)] {
+            results.insert(
+                format!("budget-{index}"),
+                BgResult {
+                    output: "x".repeat(bytes),
+                    spill_path: None,
+                    at: now + std::time::Duration::from_secs(index),
+                    owner: "owner-budget".to_string(),
+                },
+            );
+        }
+        enforce_bg_result_limits(&mut results, 4 * 1024 * 1024);
+        assert!(
+            !results.contains_key("budget-0"),
+            "oldest answer must be evicted"
+        );
+        assert!(results.contains_key("budget-1"));
+        assert!(results.contains_key("budget-2"));
+        assert!(
+            bg_results_resident_bytes(&results) + 4 * 1024 * 1024 <= BG_RESULT_TOTAL_BYTES,
+            "16 MiB resident byte budget must be enforced"
+        );
+    }
+
+    #[test]
+    fn spill_file_guard_cleans_up_cancelled_claims_and_evictions() {
+        let path = std::env::temp_dir().join(format!(
+            "gwork-bg-result-guard-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "complete answer").unwrap();
+        let result = BgResult {
+            output: String::new(),
+            spill_path: Some(SpillFile::new(path.clone())),
+            at: std::time::Instant::now(),
+            owner: "owner-guard".to_string(),
+        };
+        let claim = match claim_bg_result(
+            &mut HashMap::from([("guarded".to_string(), result)]),
+            "guarded",
+        ) {
+            Claim::Spilled(file) => file,
+            _ => panic!("expected a spilled claim"),
+        };
+        drop(claim); // also the cancellation path while awaiting the file read
+        assert!(!path.exists());
+
+        std::fs::write(&path, "complete answer").unwrap();
+        let result = BgResult {
+            output: String::new(),
+            spill_path: Some(SpillFile::new(path.clone())),
+            at: std::time::Instant::now(),
+            owner: "owner-guard".to_string(),
+        };
+        drop(result); // TTL / count / byte-budget eviction and session deletion
+        assert!(!path.exists());
+    }
+
     /// A result older than the TTL must not be handed out just because nothing
     /// new arrived to trigger a sweep. Expiry used to run only inside
     /// `store_bg_result`, so in an idle process an hour-old answer stayed both
@@ -1456,6 +1724,7 @@ mod tests {
                 "stale-token".to_string(),
                 BgResult {
                     output: "ancient answer".to_string(),
+                    spill_path: None,
                     at: std::time::Instant::now()
                         - (BG_RESULT_TTL + std::time::Duration::from_secs(1)),
                     owner: "owner-stale".to_string(),

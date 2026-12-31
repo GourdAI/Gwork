@@ -119,19 +119,100 @@
 	let trailT: number[] = []
 	let trailX: number[] = []
 	let dragStartAt: number = 0
-	/* 轨迹采样上限。后台拒绝超过 400 个点的请求（防内存/CPU 放大），
-	   客户端先截断，避免长时间微调拖出超长数组反而验证失败。 */
-	const MAX_TRAIL_POINTS: number = 200
+	/* 轨迹采样上限。后台拒绝超过 400 个点的请求（防内存/CPU 放大），客户端留余量。 */
+	const MAX_TRAIL_POINTS: number = 380
+	/* 途中采样最小间隔（毫秒）：按【时间】而不是按事件分桶。
+	   【为什么必须按时间】旧实现「每个 touchmove 都采」，真人来回微调时 touchmove
+	   很密（60~120Hz，高刷屏更密），1.5~2 秒就采满上限，之后 offsetX 继续变而轨迹
+	   永远停在最后一个点 —— 后台行为校验要求「轨迹终点 == 提交坐标」（容差 3px），
+	   于是判 `trail ends at Xpx but submitted offset is Ypx` 直接拒绝，表现为
+	   「明明拖对齐了却一直验证失败、自动换图」，且换图也救不回来（每轮都复现）。
+	   按 20ms 分桶后点数只与拖动时长成正比（60s 拖满也才 3000 点，且有 MAX 兜底），
+	   轨迹末点始终是最新位移，收尾采样一定能落地。 */
+	const MIN_SAMPLE_GAP_MS: number = 20
+	/* 与后台 MaxTrailStepPX 同值：收尾对齐末点后，用它判断是否需要向前插值补点
+	   （见 finalizeTrail 的说明）。 */
+	const MAX_TRAIL_STEP_PX: number = 60
 
 	/** 采样当前位移（换算成原图像素，与提交坐标同一口径）。
-	 *  时间戳必须严格递增：同一毫秒内的重复采样会让后台直接判非法。 */
-	function sampleTrail(): void {
-		if (trailT.length >= MAX_TRAIL_POINTS) return
+	 *  时间戳必须严格递增：同一毫秒内的重复采样会让后台直接判非法。
+	 *  首点必采（轨迹必须从 0 起步）；途中按 MIN_SAMPLE_GAP_MS 分桶，final 收尾采样
+	 *  不受分桶限制、必须成功落地（它是「轨迹终点 == 提交坐标」的唯一保证）。 */
+	function sampleTrail(final: boolean = false): void {
 		const now: number = Date.now() - dragStartAt
-		const last: number = trailT.length > 0 ? trailT[trailT.length - 1] : -1
-		if (now <= last) return
-		trailT.push(now)
-		trailX.push(Math.round(offsetX.value / scale.value))
+		const x: number = Math.round(offsetX.value / scale.value)
+		if (trailT.length === 0) {
+			trailT.push(0)
+			trailX.push(x)
+			return
+		}
+		const last: number = trailT[trailT.length - 1]
+		if (!final) {
+			if (now - last < MIN_SAMPLE_GAP_MS) return
+			if (trailT.length >= MAX_TRAIL_POINTS) return
+			trailT.push(now)
+			trailX.push(x)
+			return
+		}
+		// 收尾：末点必须落在提交位移上。时间戳取 now 与 last+1 的较大者（严格递增）。
+		const at: number = now > last ? now : last + 1
+		if (trailT.length >= 2) {
+			trailT[trailT.length - 1] = at
+			trailX[trailX.length - 1] = x
+		} else {
+			trailT.push(at)
+			trailX.push(x)
+		}
+	}
+
+	/** 收尾合规化：末点已对齐提交位移后，若它与倒数第二点的跨度超过后台
+	 *  MaxTrailStepPX，就在这两点之间【向前插值补点】（时间戳线性插值、严格递增），
+	 *  直到每一段都 <= MAX_TRAIL_STEP_PX。
+	 *  【为什么是插值而不是删点/覆盖末点】删点会把末段跨度越删越大；覆盖末点会让
+	 *  相邻两点一步跨出上限（.tmp/trail-sim*.cjs 实测：覆盖末点仍报 `step of 100px`）。
+	 *  插值既保留轨迹形状又满足跨度约束，且点数只增不减。
+	 *
+	 *  【时间戳不够用时的降级】两点之间的时间跨度可能小于需要补的点数（真人一甩
+	 *  1ms 内跨 200px 就补不出 3 个严格递增的毫秒点）。此时改为【向前回删】：
+	 *  保留末点，依次删掉它前面的点，直到末段跨度回到上限以内 —— 起点（trail_x[0]）
+	 *  由 MIN_TRAIL_POINTS 下限保护，不会被删成「轨迹不从 0 起步」。 */
+	function finalizeTrail(submittedX: number): void {
+		let guard: number = 0
+		// 单趟向前的插值补点：只处理「跨度超限且时间戳够用」的点对
+		let i: number = trailT.length - 1
+		while (i > 0) {
+			const gap: number = trailX[i] - trailX[i - 1]
+			if (gap > MAX_TRAIL_STEP_PX) {
+				const steps: number = Math.ceil(gap / MAX_TRAIL_STEP_PX)
+				const insT: number[] = []
+				const insX: number[] = []
+				let prevT: number = trailT[i - 1]
+				for (let k = 1; k < steps; k++) {
+					const tt: number = Math.round(trailT[i - 1] + (trailT[i] - trailT[i - 1]) * k / steps)
+					if (tt > prevT && tt < trailT[i]) {
+						insT.push(tt)
+						insX.push(Math.round(trailX[i - 1] + gap * k / steps))
+						prevT = tt
+					}
+				}
+				if (insT.length > 0) {
+					trailT.splice(i, 0, ...insT)
+					trailX.splice(i, 0, ...insX)
+					i += insT.length
+				}
+			}
+			i--
+		}
+		// 插值仍补不上的（时间戳不够 / 点数已到上限）：向前回删到跨度合规
+		while (trailT.length > MIN_TRAIL_POINTS &&
+			Math.abs(trailX[trailX.length - 1] - trailX[trailX.length - 2]) > MAX_TRAIL_STEP_PX &&
+			guard < 4096) {
+			trailT.splice(trailT.length - 2, 1)
+			trailX.splice(trailX.length - 2, 1)
+			guard++
+		}
+		// 末点已在 sampleTrail(true) 对齐；这里只做一次自检口径的兜底
+		trailX[trailX.length - 1] = submittedX
 	}
 
 	function resetTrail(): void {
@@ -264,6 +345,13 @@
 			chTileH.value = ch.tile_height
 			chWidth.value = ch.width
 			chHeight.value = ch.height
+			/* 【红条残留修复】新一轮挑战已就绪：必须清掉上一轮的失败红条。
+			   此前 load() 从不复位 failed，只有「换一张」按钮（onRefresh）和弹层
+			   重新拉起（watch）会清 —— 于是「校验失败 → 红条亮 900ms → 自动换图」
+			   这条路径之后，红条会**永久**盖在新挑战图底部。用户看到的是「换了新图
+			   却一直挂着『验证失败，请重试』」，即使新挑战一次就拖对，红条也要等
+			   登录成功弹层关闭才消失，误以为还在失败。 */
+			failed.value = false
 			/* 挑战先到、image 后挂时 rect 为 0：先试一次，同时挂 @load 兜底重测 */
 			measure()
 			working.value = false
@@ -373,6 +461,24 @@
 	// 否则点一下图片就松手会白白消耗一张挑战并显示「验证失败」。
 	const MIN_DRAG_PX: number = 8
 
+	/* 【codereview 修复·提交前本地预检】后台行为校验（behavior.go）会在**提交前**
+	   先跑，失败一律计入惩罚窗口：同一 IP 每 20 分钟失败 8 次即被封、提交限流 15 次/20 分钟。
+	   而「点数不足 5」「拖动不足 200ms」这两类失败是**客户端自己就能判定的确定性失败**
+	   —— 照发只会白白烧掉用户的限流额度，并让用户连错几次后被锁 20 分钟看到同一句
+	   「验证失败，请重试」。故这两条必须在本地拦下：回弹到起点、不提交、挑战不消耗，
+	   用户可以立刻重来。阈值与服务端同源（MinTrailPoints / MinTrailDurationMS）。
+	   终点偏差（TrailEndTolerancePX）已被 sampleTrail(true) 的收尾采样保证，不再本地判。 */
+	const MIN_TRAIL_POINTS: number = 5
+	const MIN_TRAIL_DURATION_MS: number = 200
+
+	/** 轨迹是否满足后台行为校验的硬下限（只判客户端能确定的两条）。 */
+	function trailSubmittable(): boolean {
+		if (trailT.length < MIN_TRAIL_POINTS) return false
+		if (trailT.length < 2) return false
+		if (trailT[trailT.length - 1] - trailT[0] < MIN_TRAIL_DURATION_MS) return false
+		return true
+	}
+
 	function onTouchEnd(_e: TouchEvent): void {
 		// settled 是普通 boolean（非 ref），原先写成 settled.value 恒为 undefined，守卫失效
 		if (!dragging || settled) return
@@ -385,7 +491,14 @@
 		// 显示像素 → 原图像素；tile_x 是滑块起始横坐标
 		const originX: number = chTileX.value + Math.round(offsetX.value / scale.value)
 		const originY: number = chTileY.value
-		sampleTrail() // 收尾采样：保证轨迹终点与提交坐标一致
+		sampleTrail(true) // 收尾采样：末点必须落在提交位移上（不受分桶/上限限制）
+		finalizeTrail(Math.round(offsetX.value / scale.value)) // 末段跨度过大时向前插值补点
+		/* 轨迹不达后台硬下限（点数 < 5 或耗时 < 200ms）：本地拦下，绝不提交。
+		   只回弹，不置 failed —— 这不是「验证失败」，挑战也还没被消费，用户重拖即可。 */
+		if (!trailSubmittable()) {
+			offsetX.value = 0
+			return
+		}
 		const trail: GworkCaptchaTrail = { t: trailT, x: trailX }
 		settled = true
 		working.value = true

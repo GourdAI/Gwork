@@ -1169,6 +1169,25 @@ pub fn gemini_thinking(model: &str, level: &str) -> Option<GeminiThinking> {
         };
         return Some(GeminiThinking::Level(lvl));
     }
+    // 【无版本号别名 · gemini-helium】id 里没有任何数字段，`id_version` 返回 `None`，
+    // 于是此前整条链路都认不出它：`gemini_thinking` 直接 `None`（报文层一个思考字段
+    // 都不发），`selectable_codes` 落到末尾兜底返回空表（UI 整个隐藏档位选择器）。
+    //
+    // 它是 Gemini 4 家族里唯一**五档全开**（含 MINIMAL）的型号，与 admin 上游
+    // relaykit 的能力表口径一致（`geminiCapabilitiesFor` 把 `gemini-helium` 归为
+    // thinkingLevel，`geminiLevelForEffort` 对 minimal/low/medium/high 原样保留、
+    // xhigh/max → xhigh）。
+    if m.contains("gemini-helium") {
+        let lvl = match lv.as_str() {
+            "none" | "minimal" => "MINIMAL",
+            "low" => "LOW",
+            "medium" => "MEDIUM",
+            "high" => "HIGH",
+            "xhigh" | "max" => "XHIGH",
+            _ => return None,
+        };
+        return Some(GeminiThinking::Level(lvl));
+    }
     let Some((major, _)) = v else {
         // 未知/无版本别名不能猜是旧版预算协议；不发思考字段比发错字段安全。
         return None;
@@ -1430,6 +1449,24 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     // 【原厂参数 · docs.cloud.google.com/vertex-ai/generative-ai/docs/thinking】
     // Gemini 3+ 用**枚举** thinkingLevel，2.5 及更早用**数值** thinkingBudget，
     // 档位表必须与之一致（见 `gemini_thinking`）。
+    // 【无版本号别名 · gemini-helium】id 里没有任何数字段，`id_version` /
+    // `poolver_hit` 一律认不出它，此前落到函数末尾返回空表 → **档位选择器整个隐藏**，
+    // 用户连 low/medium/high 都选不到（报文层 `gemini_thinking` 同样返回 `None`，
+    // 一个思考字段都不发）。
+    //
+    // 它是 Gemini 4 家族里唯一**五档全开**（含 MINIMAL）的型号，口径与 admin 上游
+    // relaykit 的能力表一致（`geminiCapabilitiesFor` 把 `gemini-helium` 归为
+    // thinkingLevel，`geminiLevelForEffort` 对 minimal/low/medium/high 原样保留、
+    // xhigh/max → xhigh）。
+    if contains(&m, "gemini-helium") {
+        return codes(&["minimal", "low", "medium", "high", "xhigh"]);
+    }
+    // Robotics ER 2 / 2 Streaming：报文层 `gemini_thinking` 早就特判了它（Gemini 3 代、
+    // MINIMAL/LOW/MEDIUM/HIGH），但档位表没有对应分支 → 下拉是空的。**报文层认得、
+    // UI 层不认**，用户根本调不了思考深度。
+    if contains(&m, "gemini-robotics-er-2") {
+        return codes(&["minimal", "low", "medium", "high"]);
+    }
     if pool_hit(
         &m,
         &["gemini-3.1-flash-image", "gemini-3.1-flash-lite-image"],
@@ -1444,11 +1481,17 @@ pub fn selectable_codes(standard: &str, model: &str) -> Vec<String> {
     if contains(&m, "gemini-3.5-flash-image") {
         return codes(&["minimal", "medium", "high"]);
     }
+    // Gemini 3.8 / 3.7 Flash 的最小档是 LOW：报文层 `gemini_thinking` 的
+    // `minimal_is_supported` 明确把它们排除在外，用户选 minimal 发出去的是 `LOW`
+    // ——与选 low **完全等价**。本文件开头的约定是「只给模型真正能区分的档位，
+    // 渲染一个发出去也不生效的选项等于让用户选了个空」，所以这里不给 minimal。
+    // （只减不加，不可能因此多出一次 400。）
+    if pool_hit(&m, &["gemini-3.8-flash", "gemini-3.7-flash"]) {
+        return codes(&["low", "medium", "high"]);
+    }
     if pool_hit(
         &m,
         &[
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
             "gemini-3.6-flash",
             "gemini-3.5-flash",
             "gemini-3.1-flash-lite",
@@ -1864,14 +1907,14 @@ mod tests {
             assert!(w.effort.is_none(), "{level}: {w:?}");
         }
         // 4.5 收到 xhigh 会被当成 high，直接发 high。
-        assert_eq!(
-            chat_wire("grok-4.5", "xhigh").unwrap().effort,
-            Some("high")
-        );
+        assert_eq!(chat_wire("grok-4.5", "xhigh").unwrap().effort, Some("high"));
         // 4.3 是唯一能关推理的型号，且没有 high。
         assert!(!always_thinks("grok-4.3"));
         assert_eq!(chat_wire("grok-4.3", "none").unwrap().effort, Some("none"));
-        assert_eq!(chat_wire("grok-4.3", "high").unwrap().effort, Some("medium"));
+        assert_eq!(
+            chat_wire("grok-4.3", "high").unwrap().effort,
+            Some("medium")
+        );
     }
 
     /// 兜底分支曾把「凡是 grok 且不是 grok-4」一律当成 grok-3-mini：grok-3、
@@ -1958,7 +2001,10 @@ mod tests {
             selectable_codes("openai", "grok-3-mini-fast"),
             codes(&["low", "high"])
         );
-        assert_eq!(chat_wire("grok-3-mini", "xhigh").unwrap().effort, Some("high"));
+        assert_eq!(
+            chat_wire("grok-3-mini", "xhigh").unwrap().effort,
+            Some("high")
+        );
         assert!(chat_wire("grok-3-mini", "none").unwrap().effort.is_none());
     }
 
@@ -2152,6 +2198,84 @@ mod tests {
         assert!(selectable_codes("gemini", "gemini-2.5-pro")
             .iter()
             .all(|l| l != "none"));
+    }
+
+    /// 【无版本号别名 · gemini-helium】id 里没有数字段，`id_version` /
+    /// `poolver_hit` 一律认不出它，此前 `gemini_thinking` 返回 `None`（报文层一个
+    /// 思考字段都不发）且 `selectable_codes` 落到末尾空表（档位选择器整个隐藏）。
+    ///
+    /// 它是 Gemini 4 家族里唯一五档全开（含 MINIMAL）的型号，口径与 admin 上游
+    /// relaykit 的能力表一致（`geminiCapabilitiesFor` 把它归为 thinkingLevel，
+    /// `geminiLevelForEffort` 对 minimal/low/medium/high 原样保留、xhigh/max → xhigh）。
+    #[test]
+    fn unversioned_gemini_helium_gets_its_documented_five_levels() {
+        assert_eq!(
+            selectable_codes("gemini", "gemini-helium"),
+            codes(&["minimal", "low", "medium", "high", "xhigh"])
+        );
+        for (level, want) in [
+            ("minimal", "MINIMAL"),
+            ("low", "LOW"),
+            ("medium", "MEDIUM"),
+            ("high", "HIGH"),
+            ("xhigh", "XHIGH"),
+            ("max", "XHIGH"),
+        ] {
+            assert_eq!(
+                gemini_thinking("gemini-helium", level),
+                Some(GeminiThinking::Level(want)),
+                "gemini-helium {level}"
+            );
+        }
+        // 带后缀的变体（含 cyber-permissive）同样必须认出来。
+        assert_eq!(
+            selectable_codes("gemini", "gemini-helium-cyber-permissive"),
+            codes(&["minimal", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(
+            gemini_thinking("gemini-helium-cyber-permissive", "max"),
+            Some(GeminiThinking::Level("XHIGH"))
+        );
+        // 真正的无版本别名仍然不猜——没有证据支持它是哪一代协议。
+        assert_eq!(gemini_thinking("gemini-neon-alias", "max"), None);
+        assert_eq!(gemini_thinking("gemini-custom", "high"), None);
+    }
+
+    /// Robotics ER 2 / 2 Streaming：报文层早就特判（Gemini 3 代），但档位表没有分支
+    /// → 下拉是空的，用户调不了思考深度。这里钉住「报文层认得、UI 层也必须认」。
+    #[test]
+    fn gemini_robotics_er_2_offers_the_levels_its_wire_layer_already_maps() {
+        assert_eq!(
+            selectable_codes("gemini", "gemini-robotics-er-2-preview"),
+            codes(&["minimal", "low", "medium", "high"])
+        );
+        assert_eq!(
+            gemini_thinking("gemini-robotics-er-2-preview", "minimal"),
+            Some(GeminiThinking::Level("MINIMAL"))
+        );
+    }
+
+    /// 3.8 / 3.7 Flash 的最小档是 LOW（报文层 `minimal_is_supported` 明确排除它们），
+    /// 所以下拉里给 minimal 等于给一个与 low 完全等价的空选项。3.6 及更早不变。
+    #[test]
+    fn gemini_3_8_and_3_7_flash_do_not_offer_a_minimal_that_maps_to_low() {
+        for model in ["gemini-3.8-flash", "gemini-3.7-flash"] {
+            assert_eq!(
+                selectable_codes("gemini", model),
+                codes(&["low", "medium", "high"]),
+                "{model}"
+            );
+            // 报文层行为不变：遗留的 minimal 仍然降成合法的 LOW，而不是 400。
+            assert_eq!(
+                gemini_thinking(model, "minimal"),
+                Some(GeminiThinking::Level("LOW")),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            selectable_codes("gemini", "gemini-3.6-flash"),
+            codes(&["minimal", "low", "medium", "high"])
+        );
     }
 
     /// 认不出厂商时不能改行为：chat_wire 返回 None，调用方走既有家族逻辑。

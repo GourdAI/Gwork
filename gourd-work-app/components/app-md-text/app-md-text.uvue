@@ -156,7 +156,7 @@
 	import type { ComputedRef, Ref } from 'vue'
 	import { prepareMdHtml, mdBlockKind, mdCodeInner, mdQuoteInner, splitRichCode, mdTableRows, mdTableWidths, mdTableBodyWidth, mdCellPlain, mdCellText } from '@/utils/markdown-html.ts'
 	import type { MdPart, MdTableRow, MdTableCell } from '@/utils/markdown-html.ts'
-	import { isHtmlPreviewable, mdCodeLang, HTML_PREVIEW_KEY } from '@/utils/html-preview.ts'
+	import { isHtmlPreviewable, mdCodeLang, HTML_PREVIEW_KEY, classifyMessageHref } from '@/utils/html-preview.ts'
 	import { parseMarkdownBlocks } from '@/utils/markdown-parse.uts'
 	import type { MdBlock } from '@/utils/markdown-parse.uts'
 	import { useTheme } from '@/hooks/useTheme'
@@ -203,6 +203,17 @@
 			uni.navigateTo({ url: '/pages/html-preview/index' })
 		} catch (_e) {
 			console.warn('[app-md-text] ' + (t('chat.htmlPreview.failed')))
+		}
+	}
+
+	/** 打开外链预览页：网页 / 视频 / PDF 走全屏 web-view，不嵌进消息流 */
+	function openLinkPreview(url: string, title: string): void {
+		try {
+			const payload: UTSJSONObject = { src: url, title: title }
+			uni.setStorageSync(HTML_PREVIEW_KEY, JSON.stringify(payload))
+			uni.navigateTo({ url: '/pages/html-preview/index' })
+		} catch (_e) {
+			uni.setClipboardData({ data: url, showToast: false })
 		}
 	}
 
@@ -431,8 +442,16 @@
 	function onItemClick(e: UniRichTextItemClickEvent): void {
 		const href = e.detail.href
 		if (href != null && href!.length > 0) {
-			// 链接：复制到剪贴板（App 内没有浏览器页，外链交给系统处理成本更高，先保证可带走）
-			uni.setClipboardData({ data: href!, showToast: false })
+			const info = classifyMessageHref(href!)
+			if (info.action === 'preview') {
+				openLinkPreview(info.url, info.kind === 'web' ? t('chat.htmlPreview.title') : info.url)
+				return
+			}
+			if (info.action === 'image') {
+				uni.previewImage({ urls: [info.url] })
+				return
+			}
+			if (info.action === 'copy') uni.setClipboardData({ data: info.url, showToast: false })
 			return
 		}
 		const src = e.detail.src

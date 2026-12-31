@@ -44,11 +44,11 @@ pub mod hitl;
 /// 设备中转（device_link）的 WS 传输层 + 重连退避：原住在已删除的
 /// `channels`（IM 通道）模块里，但桌面壳 device_link.rs 依赖它。
 pub mod link_ws;
-pub mod scheduled_task;
 pub mod projects;
 pub mod queue;
 pub mod reasoning;
 pub mod remote;
+pub mod scheduled_task;
 pub mod terminal;
 pub mod textcodec;
 pub mod todo;

@@ -20,6 +20,12 @@ function restoreActiveSession() {
     var saved = null;
     try { saved = localStorage.getItem(ACTIVE_SESSION_KEY); } catch (e) {}
     if (!saved) return;
+    /* 恢复的是「当前对话」，它所属的工作空间必须是展开的——否则重开客户端后对话
+       回来了、工作空间却是收起的（用户看到的就是「高亮了但没展开」）。
+       只补「还没收起过」的：undefined = 播种没覆盖到（登记表后到、或上次播种时
+       对不上），false = 用户本轮手动收起过，不得顶回去。selectSession 内部会重绘，
+       所以这里改表即可，不必再调一次 updateHistoryUI。 */
+    revealWorkspaceOfSession(saved);
     for (var i = 0; i < chatHistory.length; i++) {
         if (chatHistory[i].sessionId === saved) {
             selectSession(i);
@@ -255,7 +261,10 @@ function updateExpandAllBtn() {
 var _sidebarData = null;
 /* 单调递增的请求令牌：页面启动与 tab/工作空间切换都可能发请求，旧请求后到会覆盖新列表。用令牌丢弃过期响应。 */
 var _sidebarReqToken = 0;
-/* 项目节点展开状态：{ path: bool }；首次加载 undefined 时有会话默认展开 */
+/* 项目节点展开状态：{ path: bool }。
+   只活在本次运行的内存里——重开客户端是新进程，这里一定是空的。
+   空表 = 「还没见过用户的手动开合」，finalizeSidebar 按「只展开当前对话所在的工作空间」播种；
+   一旦用户点过某个项目，该 path 就有了明确的 true/false，本轮刷新/重绘不再改写。 */
 var _projExpanded = {};
 /* code 模式单根加载令牌（防竞态，原逻辑） */
 var _sessionsReqToken = 0;
@@ -287,12 +296,84 @@ function toSessionEntries(list, scope) {
    WHY 存快照而不是渲染时再查读口：数据是按快照扇出拉的，渲染时重新 list() 会在
    连接刚断的瞬间出现「有数据的组画不出来 / 画出来的组没有数据」的错位。
    加载失败兜底路径没有 extra，按空处理（只渲染全局会话）。 */
+/* 当前对话落在哪个工作空间。
+   返回项目登记表里的原始 path（与 _projExpanded 的键同型）；全局会话 / 找不到归属 → null
+   （一个都不展开，比「猜错一个展开」更接近用户要的「只展开当前对话所在的」）。
+   这里按 sessionId 命中后直接返回登记表 path，大小写/分隔符的归一在 seedProjExpanded
+   写展开态时做（projectsSamePath）——两处各归一一次没有额外收益。
+
+   【口径必须是「上次记住的会话」，不能是内存里的活动会话】启动时序是：
+   app-base 解析期生成全新 SESSION_ID → app-streaming.js 末尾 setActiveSession(SESSION_ID)
+   把它写成 activeSessionId → 之后侧栏数据才到、finalizeSidebar 才播种 → 再之后
+   restoreActiveSession 才按 localStorage 把上次的对话恢复回来。播种那一刻内存里的
+   活动会话是一个【列表里不存在的新 id】，拿它去对项目，一个都对不上 → 全部收起；
+   而用户看到的「当前对话」是随后恢复出来的那条。localStorage 的 gourdai-active-session
+   （rememberActiveSession 写入）在播种时已经是准的，所以这里只认它。
+   同一次运行里切过对话时，selectSession / saveChatToHistory 都会同步写这个键，
+   所以「键还没跟上」的窗口不存在，不必再让内存值优先。 */
+function activeSessionWorkspacePath(projects) {
+    var saved = null;
+    try { saved = localStorage.getItem(ACTIVE_SESSION_KEY); } catch (e) {}
+    if (!saved) return null;
+    for (var i = 0; i < projects.length; i++) {
+        var ss = projects[i].sessions || [];
+        for (var k = 0; k < ss.length; k++) {
+            if (ss[k].sessionId === saved) return projects[i].path;
+        }
+    }
+    return null;
+}
+/* 重开客户端后的展开口径（用户拍板 2026-12）：只展开当前对话所在的那一个工作空间，
+   其余有会话的项目全部收起——找项目不必再一个个点缩起来。
+   只在「本轮还没见过任何手动开合」时播种一次：_projExpanded 是进程内状态，
+   同一次运行里用户展开/收起过的项目（含「展开全部」）不会被下一次列表刷新冲掉。
+   【空列表不算见过】项目列表失败会先以 [] 走 finalizeSidebar，此时一个项目都没播种；
+   若把这轮空跑当成「已播种」，用户点重试拉回真列表后 seen 为真直接 return，
+   全部按未播种渲染成收起——「只展开当前」在最常见的失败重试路径上失效。 */
+function seedProjExpanded(projects) {
+    var list = projects || [];
+    if (!list.length) return;
+    var seen = false;
+    for (var key in _projExpanded) {
+        if (Object.prototype.hasOwnProperty.call(_projExpanded, key)) { seen = true; break; }
+    }
+    if (seen) return;
+    var keep = activeSessionWorkspacePath(list);
+    for (var j = 0; j < list.length; j++) {
+        _projExpanded[list[j].path] = projectsSamePath(list[j].path, keep);
+    }
+}
+/* 同一个目录的两种写法（Windows 大小写 / 分隔符 / 尾分隔符）算同一个工作空间。
+   登记表 path 与会话归属 path 在 Windows 上经常不是同一串（D:/Work 对 d:\work），
+   逐字相等会把当前工作空间判成「不是这个」→ 重开后一个都不展开。
+   pathScopeKey 缺失时退回去尾分隔符后的逐字相等，避免宿主没装 app-base 时抛错。 */
+function projectsSamePath(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (typeof pathScopeKey === 'function') return pathScopeKey(a) === pathScopeKey(b);
+    return String(a).replace(/[\\/]+$/, '') === String(b).replace(/[\\/]+$/, '');
+}
+/* 把某个会话所属的工作空间展开——但只补「还没见过」的（键不存在）。
+   false 是用户本轮明确收起过的，恢复会话 / 切回会话都不得把它顶回展开，
+   否则「收起」按钮对当前对话所在的工作空间永远点不住。
+   登记表 path 与会话归属 path 走 projectsSamePath：Windows 上 D:/Work 与 d:\work
+   是同一个目录，逐字相等会漏掉，表现为「明明切回来了还是收着」。 */
+function revealWorkspaceOfSession(sessionId) {
+    if (!sessionId || !_sidebarData || !_sidebarData.projects) return;
+    var ps = _sidebarData.projects;
+    for (var i = 0; i < ps.length; i++) {
+        var ss = ps[i].sessions || [];
+        for (var k = 0; k < ss.length; k++) {
+            if (ss[k].sessionId !== sessionId) continue;
+            if (_projExpanded[ps[i].path] === undefined) _projExpanded[ps[i].path] = true;
+            return;
+        }
+    }
+}
+
 function finalizeSidebar(myToken, projects, globalSessions, extra) {
     if (myToken !== _sidebarReqToken) return;
-    for (var j = 0; j < projects.length; j++) {
-        var p = projects[j].path;
-        if (_projExpanded[p] === undefined) _projExpanded[p] = projects[j].sessions.length > 0;
-    }
+    seedProjExpanded(projects);
     _sidebarData = {
         projects: projects,
         global: globalSessions,
@@ -1122,6 +1203,8 @@ $(historyList).on('click', function(e) {
 window.startNewChatInWorkspace = function (path) {
     if (!path) return;
     if (typeof window.applyChatWorkspace === 'function') window.applyChatWorkspace(path, true);
+    /* 显式展开目标项目：新建任务的会话要落在看得见的地方。
+       同时给展开表落一笔，避免这次运行的第一次列表刷新被当成「重开客户端」重新播种、把刚展开的盖掉。 */
     _projExpanded[path] = true;
     currentChatIndex = -1;
     if (typeof closeDiffViewer === 'function') closeDiffViewer();
@@ -1949,15 +2032,25 @@ function deleteSession(idx) {
             }
             sess._resumePromise = null;
             if (sess.eventSource) sess.eventSource.close();
-            if (sess.silenceTimer) clearTimeout(sess.silenceTimer);
-            if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(sess);
-            else if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(sess);
-            if (typeof disposePreviewIframes === 'function') disposePreviewIframes(sess.container);
+            sess.eventSource = null;
+            // 服务端已确认删除：显式关闭写入端，禁止迟到帧再复活已删除的 DOM。
+            sess.isStreaming = false;
+            sess._replaying = false;
+            sess._replayLoadingMore = false;
+            if (sess.silenceTimer) { clearTimeout(sess.silenceTimer); sess.silenceTimer = null; }
+            // 统一走完整释放（含空容器下的 detached _fchHosts/_fchCards 与停泊记录）。
+            if (typeof releaseSessionDom === 'function') releaseSessionDom(sess, entry.sessionId, true);
+            else {
+                if (typeof abortReplay === 'function') abortReplay(sess);
+                if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(sess);
+                if (typeof disposePreviewIframes === 'function') disposePreviewIframes(sess.container);
+                sess._fchHosts = {};
+                sess._fchCards = {};
+                sess.container.innerHTML = '';
+            }
             if (window.GourdBgTasks && typeof window.GourdBgTasks.removeSession === 'function') window.GourdBgTasks.removeSession(entry.sessionId);
             // 释放未发送草稿及其附件大对象（删会话后草稿永无去处）
             if (typeof releaseSessionDraft === 'function') releaseSessionDraft(sess);
-            // 容器即将被移除：先中止回放，否则分片 rAF 会继续渲染一个已被删除的会话
-            if (typeof abortReplay === 'function') abortReplay(sess);
             $(sess.container).remove();
             delete sessionMap[entry.sessionId];
             clearHistoryLoadingTimer(entry.sessionId);   // 删除会话：撤其加载定时器
@@ -2033,6 +2126,10 @@ function doSwitchSession(idx, switchProject) {
     var entry = chatHistory[idx];
     if (!entry) return;
 
+    /* 切到的会话若落在一个还没展开过的工作空间里，顺手展开：同一次运行中途
+       新登记进来的项目（定时任务执行会话、他端新建的对话）默认是收起的，
+       用户点进去却看不到自己点的那条。已收起（false）的不动——那是用户的明确选择。 */
+    revealWorkspaceOfSession(entry.sessionId);
     currentChatIndex = idx;
     SESSION_ID = entry.sessionId;
     rememberActiveSession(entry.sessionId);
@@ -2269,14 +2366,33 @@ $(document).on('click', '.sidebar-section-clear-btn', function () {
                     if (typeof discardAttachmentMetaSession === 'function') discardAttachmentMetaSession(entries[c].sessionId);
                     var cs = sessionMap[entries[c].sessionId];
                     if (cs) {
+                        cs._recoverGeneration = (cs._recoverGeneration || 0) + 1;
+                        cs._recovering = false;
+                        cs._gateBuffering = false;
+                        cs._replayLoadingMore = false;
+                        cs._replaying = false;
+                        cs.isStreaming = false;
+                        cs._gateBuffer = [];
+                        cs._gateBufferBytes = 0;
+                        if (cs._recoverRetryTimer) { clearTimeout(cs._recoverRetryTimer); cs._recoverRetryTimer = null; }
+                        if (cs._resumePromise && typeof cs._resumePromise.abort === 'function') {
+                            try { cs._resumePromise.abort(); } catch (eResume) {}
+                        }
+                        cs._resumePromise = null;
                         if (cs.eventSource) cs.eventSource.close();
-                        if (cs.silenceTimer) clearTimeout(cs.silenceTimer);
-                        if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(cs);
-                        else if (typeof disposeSessionStreamMd === 'function') disposeSessionStreamMd(cs);
-                        if (typeof disposePreviewIframes === 'function') disposePreviewIframes(cs.container);
+                        cs.eventSource = null;
+                        if (cs.silenceTimer) { clearTimeout(cs.silenceTimer); cs.silenceTimer = null; }
+                        if (typeof releaseSessionDom === 'function') releaseSessionDom(cs, entries[c].sessionId);
+                        else {
+                            if (typeof abortReplay === 'function') abortReplay(cs);
+                            if (typeof discardSessionStreamMd === 'function') discardSessionStreamMd(cs);
+                            if (typeof disposePreviewIframes === 'function') disposePreviewIframes(cs.container);
+                            cs._fchHosts = {};
+                            cs._fchCards = {};
+                            cs.container.innerHTML = '';
+                        }
                         if (window.GourdBgTasks && typeof window.GourdBgTasks.removeSession === 'function') window.GourdBgTasks.removeSession(entries[c].sessionId);
                         if (typeof releaseSessionDraft === 'function') releaseSessionDraft(cs);
-                        if (typeof abortReplay === 'function') abortReplay(cs);
                         $(cs.container).remove();
                         delete sessionMap[entries[c].sessionId];
                     }
@@ -2305,7 +2421,23 @@ $(document).on('click', '.sidebar-section-clear-btn', function () {
    不能用事件行数分页：text/reason 是 token 级增量，实测占全部事件的 ~92%
    （某会话 15383 行里 14190 行是增量，真实用户消息只有 11 条），
    按行分页时「一页 150 行」实际连半轮对话都不到，用户点一次几乎看不到新内容。 */
-var REPLAY_PAGE_ROUNDS = 10;
+/* 【2026-12-30 用户报障 · 内存】首屏只加载**最新一轮**（rounds=1），与移动端同语义。
+   用户口径：「桌面端消息加载瞬时 2G 内存，看看是不是和移动端那样根据用户消息分批加载更合理」。
+
+   本机 CDP 实测（50MB 流的 work-mw6lx7wo，root=本仓库）：
+     · rounds=5：首屏一次建出 15,998 个元素、文档 DOM 202,713 节点；上滑 5 页后
+       容器 114,361 元素 / DOM 215,791 节点 / jsEventListeners 17,792（首屏时才 2,479）。
+     · rounds=1：同会话首屏响应 1.88MB / 1,644 事件（rounds=5 是 1.85MB / 1,611 事件，
+       因为 8MB 预算本来就把它截到差不多一页）——**首屏轮数才是 DOM 放大的主因**。
+   一轮 = 一条用户提问 + 其后全部 AI 过程，是天然的原子单位：首屏必然「问 + 完整答」，
+   不会像按行/按字节分页那样把一轮劈成半截。更早的轮次仍由既有 beforeSeq 上滑翻页取回。
+
+   预算只当**安全阀**，不当切分手段：内核 max_bytes 按「原始 NDJSON 行字节」计，而响应体
+   是合并投影后的 JSON（实测只有原始字节的 1/6~1/8），8MB 预算实际只放行约 1MB，
+   会把最新一轮的头部（含用户那句提问）截掉。放宽到 24MB 后实测 6 个 40~84MB 大会话
+   rounds=1 全部 truncated=false、无一轮被截断。 */
+var REPLAY_PAGE_ROUNDS = 1;
+var REPLAY_PAGE_MAX_BYTES = 24 * 1024 * 1024;
 var REPLAY_PAGE_REQUEST_TIMEOUT_MS = 30000;
 // 锚锁沿用 app-base.js 的 8 秒安全阀，由短周期续期覆盖请求/异步回放的整个活动窗口。
 var REPLAY_PAGE_SCROLL_HOLD_REFRESH_MS = 4000;
@@ -2673,6 +2805,9 @@ function showHistoryLoading(sess) {
     opts.failed=true：换成失败+重试卡（请求确实终结且无内容）。 */
 function hideHistoryLoading(sess, opts) {
     if (!sess) return;
+    /* 按需回放使用同 SID 的游离会话，绝不能取消真实会话的加载定时器，
+       也不能撤掉它的骨架/失败卡。统一在这里隔离，所有既有收尾出口不变。 */
+    if (sess._isolatedReplay) return;
     clearHistoryLoadingTimer(sess.sessionId);
     var host = historyOverlayHost();
     if (!host) return;
@@ -2733,6 +2868,7 @@ $(document).on('click', '.chl-retry-btn', function () {
 
 function loadMessages(sess) {
     if (!sess || !sess.container) return;
+    if (typeof armFileChangesView === 'function') armFileChangesView(sess);
     var rootQ = sessionRootQ(sess);
     /* 【2026-11 白屏止血 · 请求世代号】旧实现是裸 $.get：切会话/点重试后旧请求
         的 done 仍会改游标并起一次 replaySession，两个回放共用 renderTarget 与
@@ -2750,17 +2886,17 @@ function loadMessages(sess) {
     beginGateBuffer(sess);
     // 优先尝试「流式过程回放」：若该会话已落盘完整过程事件（工具卡片/思考/正文/trace），
     // 原样重建，历史里也能看到「做了哪些操作」。无回放数据时回退到旧的纯文本加载。
-    // 初始只加载最后 REPLAY_PAGE_ROUNDS 轮对话。
+    // 初始只加载最后 REPLAY_PAGE_ROUNDS 轮对话（2026-12-30 起为 1 轮 = 最新一问一答）。
     //
     // 【2026-12-24 用户报障 · P0】定时任务执行会话**只加载最近一次**（rounds=1）。
     // 用户口径：「正常来说我进来展示的就是最新最近执行的记录，现在的是展示所有轮次执行的」。
     // 内核把同一 taskId 的历次执行全部追加进同一个 runtime 会话，按默认 10 轮打开就是把
     // 该任务跑过的每一轮都铺在主区；历史执行由右栏「运行记录」逐条回看（点开某一条看那一次）。
-    // 普通会话仍是 REPLAY_PAGE_ROUNDS，一行未改。
+    // 普通会话现在同样是 rounds=1，但**保留上滑翻页**（scheduled 分支才是禁翻页的那条）。
     showHistoryLoading(sess);
     var replayRounds = isScheduledSessionEntry(sess) ? 1 : REPLAY_PAGE_ROUNDS;
     var replayXhr = $.ajax({
-        url: '/web/chat/replay?sessionId=' + encodeURIComponent(sess.sessionId) + rootQ + '&rounds=' + replayRounds,
+        url: '/web/chat/replay?sessionId=' + encodeURIComponent(sess.sessionId) + rootQ + '&rounds=' + replayRounds + '&maxBytes=' + REPLAY_PAGE_MAX_BYTES,
         method: 'GET',
         /* 真实 HTTP 超时：与 12s 骨架兜底同口径。旧实现没有 timeout，大会话响应
            悬挂时只能靠 UI 定时器降级，而回调仍然有效 → 失败卡与迟到内容打架。 */
@@ -2782,6 +2918,18 @@ function loadMessages(sess) {
                 try {
                     sess._replayHasMore = !!rpData.hasMore;
                     sess._replayRemainingRounds = rpData.remainingRounds || 0;
+                    /* 【2026-12-31 用户报障 · 刻度带初始不全】服务端在 rounds 页里已经如实
+                       回了 totalRounds（全部对话轮数），旧实现只读 remainingRounds 给按钮
+                       计数、把它整个丢掉。右侧刻度带只扫 DOM 里已有的 .msg-row.user，
+                       首屏 rounds=1 后它就只剩 1 根，刷新（或切走再切回、DOM 还留着上一
+                       次翻页结果）才多出几根 —— 正是「初始加载不全」的形态。
+                       这里把总轮数落到会话上，供刻度带把【未加载的更早轮次】也画成占位刻度；
+                       只存一个数字，不预取任何正文。 */
+                    /* totalRounds 只在「无 beforeSeq」的首屏是全局值。这里顺手记下
+                       服务端返回的 remainingRounds，供刻度带用「已加载序号 + 仍可翻页数」
+                       推算占位，不把窗口值当成全局总轮数。 */
+                    sess._replayTotalRounds = Math.max(Number(rpData.totalRounds) || 0,
+                        (Number(rpData.remainingRounds) || 0) + replayRounds);
                     // 向上翻页游标：本页最早事件的 seq，下次只取比它更早的，不再重拉整段历史
                     sess._replayFirstSeq = rpData.firstSeq || 0;
                     // 快照覆盖集：标识「回放已渲染的事件」，供缓冲/迟到的实时帧去重（本轮 done 时清除）
@@ -2888,6 +3036,22 @@ function loadMoreMessages(sess) {
                 // 会话仍在流式时新事件的 seq 只会更大，不可能落进 beforeSeq 之前的窗口。
                 sess._replayHasMore = !!rpData.hasMore;
                 sess._replayRemainingRounds = rpData.remainingRounds || 0;
+                /* 【不能用翻页响应的 totalRounds 覆盖会话总轮数】rounds 页的 totalRounds
+                   是「本次 beforeSeq 窗口里的轮数」，不是整段对话：带 beforeSeq 后它
+                   只会等于或小于首屏记下的值（内核测试：3 轮会话翻一页后 totalRounds=1）。
+                   直接覆盖会把占位刻度整批抹掉，刻度带又退回「只画已加载的那几根」。
+                   窗口值只用来兜底：首屏没记下总轮数时，用「窗口轮数 + 本页」给出下限，
+                   且只升不降（后台新增长的轮次不会让窗口值变大，变大只可能是计数口径
+                   修正，取较大值不会少画）。 */
+                /* 翻页响应的 totalRounds 是 beforeSeq 窗口内的轮数，不是全局总数
+                   （内核测试：3 轮会话翻一页后 totalRounds=1）。它不能覆盖首屏记下的
+                   全局值；只在首屏确实没记下时，用「窗口轮数 + 本页请求轮数」给一个
+                   只升不降的下限，避免占位整批消失。 */
+                var moreTotal = Number(rpData.totalRounds) || 0;
+                if (moreTotal && !sess._replayTotalRounds) {
+                    var pageRounds = Math.max(1, Number(rpData.returnedRounds) || REPLAY_PAGE_ROUNDS);
+                    sess._replayTotalRounds = moreTotal + pageRounds;
+                }
                 if (rpData.firstSeq) sess._replayFirstSeq = rpData.firstSeq;
                 // 会话可能切走后又切回；当前响应开始 prepend 时接管锚锁所有权。
                 _replayLoadMoreAnchorOwners[sess.sessionId] = { sessionId: sess.sessionId, requestId: requestId };
@@ -2936,7 +3100,7 @@ function loadMoreMessages(sess) {
 
         var request = $.ajax({
             url: '/web/chat/replay?sessionId=' + encodeURIComponent(sess.sessionId) + rootQ
-                + '&rounds=' + REPLAY_PAGE_ROUNDS + beforeQ,
+                + '&rounds=' + REPLAY_PAGE_ROUNDS + '&maxBytes=' + REPLAY_PAGE_MAX_BYTES + beforeQ,
             method: 'GET',
             timeout: REPLAY_PAGE_REQUEST_TIMEOUT_MS
         });
@@ -2966,7 +3130,8 @@ function updateLoadMoreBtn(sess) {
 
     // 只移除当前会话容器前的加载按钮；先断开旧观察器，防止孤立回调触发加载
     if (sess._loadMoreObserver) {
-        sess._loadMoreObserver.disconnect();
+        if (typeof sess._loadMoreObserver.dispose === 'function') sess._loadMoreObserver.dispose();
+        else sess._loadMoreObserver.disconnect();
         sess._loadMoreObserver = null;
     }
     $(sess.container).prev('.chat-load-more-wrapper').remove();
@@ -3044,8 +3209,7 @@ function updateLoadMoreBtn(sess) {
                 if (_triggered) return;
                 _triggered = true;
                 if (_recheckTimer) { clearTimeout(_recheckTimer); _recheckTimer = null; }
-                obs.disconnect();
-                sess._loadMoreObserver = null;
+                observerResource.dispose();
                 loadMoreMessages(sess);
             };
             var scheduleRecheck = function () {
@@ -3076,8 +3240,17 @@ function updateLoadMoreBtn(sess) {
                 _recheckLeft = 12;
                 scheduleRecheck();
             }, { threshold: 0.5 });
+            var observerResource = {
+                observer: obs,
+                dispose: function () {
+                    if (_recheckTimer) { clearTimeout(_recheckTimer); _recheckTimer = null; }
+                    obs.disconnect();
+                    // 旧回调不能清掉新一轮分页资源的所有权。
+                    if (sess._loadMoreObserver === observerResource) sess._loadMoreObserver = null;
+                }
+            };
             obs.observe($btn[0]);
-            sess._loadMoreObserver = obs;
+            sess._loadMoreObserver = observerResource;
         }
     }
 }
@@ -3130,8 +3303,18 @@ function replayCoverageHas(cov, c) {
     return !!cov.fps[gateChunkFp(c)];
 }
 function drainGateBuffer(sess) {
+    /* 溢出后 buffer 已故意整批作废；旧回放/旧 HTTP 的收尾不得解除重建门禁。
+       新快照完成时由 finishGateBufferRebuild 统一清理，不走这条增量消费路径。 */
+    if (sess._gateBufferRebuildRequired) {
+        sess._gateBuffer = [];
+        sess._gateBufferBytes = 0;
+        sess._recovering = false;
+        sess._gateBuffering = true;
+        return;
+    }
     var buf = sess._gateBuffer || [];
     sess._gateBuffer = [];
+    sess._gateBufferBytes = 0;
     sess._gateBufferOverflowed = false;
     // 缓冲中的 done 帧经 dispatchGateChunk 时，会把当前 _gateBuffering 视为「恢复进行中」，
     // 在 finishStream 后重新武装 _recovering/_gateBuffering（该语义本为防止恢复分页的中间轮
@@ -3208,12 +3391,41 @@ function captureLiveStreamState(sess) {
    @param {Array} events 事件列表
    @param {boolean} keepOpen 服务端任务是否仍在运行
    */
-function replaySession(sess, events, prepend, keepOpen) {
+function replaySession(sess, events, prepend, keepOpen, options) {
+    var replayOpts = options || {};
+    /* A lazy-turn restore uses a short-lived session and an inert container.
+       It must not probe pending questions, move the global scrollbar or rebuild
+       the history rail as if it were a full session navigation. */
+    var isolatedReplay = !!replayOpts.isolated || sess._isolatedReplay === true;
+    /* 临时会话不登记在 sessionMap：done 必须留在 replayChunk 内，不能经全局路由
+       调 finishStream/派发队列。游标与覆盖集也仅属于真实会话的 live gate。 */
+    if (isolatedReplay) sess._isolatedReplay = true;
+    var replayFinished = false;
+    function notifyReplayDone(ok) {
+        if (replayFinished || typeof replayOpts.onComplete !== 'function') return;
+        replayFinished = true;
+        try { replayOpts.onComplete(realContainer, ok !== false); }
+        catch (callbackErr) { console.error('[replaySession] 按需回放回调失败:', callbackErr); }
+    }
     var realContainer = sess.container;
     var replayLoadMoreToken = prepend ? sess._replayLoadingMoreToken : null;
     // prepend 回放且会话存在进行中的实时流时先快照（replayDone 里恢复，见 captureLiveStreamState）；
     // 初始加载（prepend=false）走原有 resumeState 逻辑，不受影响。
     var liveState = prepend ? captureLiveStreamState(sess) : null;
+    /* 【2026-12-30 内存修复 · 运行身份快照】回放复用 onWebChunk，而它会用历史帧的 runId
+       覆写 sess.activeRunId / currentRunId（app-streaming.js:1200-1205），收尾却不还原。
+       后果不只是「陈旧 runId 让新 run 的 done 被当 stale 吞掉」（app-streaming.js:2957
+       注释已记录），更把 app-lazy-turn 的静止判定永久钉死：shouldDetachRow /
+       sweepContainer / restoreRow 都要求 !activeRunId，于是**打开过的历史会话永远
+       不卸载过程 DOM**。本机 CDP A/B 实证（work-mw6lx7wo，13 行 / 114,361 元素）：
+       手动把 activeRunId 置 null 后 sweepContainer 立刻卸掉 1,644 个过程节点，
+       容器元素 114,361 → 92,016。故这里先快照、收尾按「是否仍在跑」还原。 */
+    var runIdentityBefore = { activeRunId: sess.activeRunId || null, currentRunId: sess.currentRunId || null };
+    /* 挂到会话上，供 abortReplay 这个**第三出口**还原：正常收尾（replayDoneCore）与
+       异常兜底（finishReplayFallback）都持有本闭包，而 abortReplay 在 app-base.js 里、
+       由切会话/驱逐/门禁重建等路径调用，拿不到闭包变量。三处必须同口径，否则「回放中途
+       被中止」的会话会带着历史 runId 回到静止态，过程 DOM 永不卸载。 */
+    sess._replayRunIdentity = runIdentityBefore;
     var tempDiv = document.createElement('div');
     /* 【2026-11 白屏止血】fragment 必须提升到闭包作用域：旧实现是 replayDoneCore 的
         局部变量，「抽空 tempDiv → 抽到 fragment → 入真实容器」这段窗口内一旦抛错
@@ -3232,6 +3444,13 @@ function replaySession(sess, events, prepend, keepOpen) {
     // 回放期间禁止 finishStream 和渲染管线触发滚动，滚动在 replayDone 统一处理
     sess._skipScroll = true;
     resetStreamState(sess);
+    /* 【agent_end 去重表必须随整页重建作废】键是 runId|agent_end|invocationId。
+       初始加载会把真实容器整体换掉（$(realContainer).html('')）并按落盘帧重建每一轮，
+       同一 run 的 end 帧会再次到达；留着上一轮留下的键 → 回放的 end 被判「已消费」
+       直接 return → 新建的卡永远停在 streaming/loading。
+       只在整页重建时清：prepend 是往现有 DOM 前面插，旧的卡仍在，不能作废它们的幂等键；
+       游离按需回放用的是全新临时会话，本来就没有旧键。 */
+    if (!prepend && !isolatedReplay) sess._handledAgentFrames = null;
 
     function endTurn() {
         if (sess.currentBubbleEl || sess.thinkingBlockEl || sess.pendingToolCard) {
@@ -3272,6 +3491,13 @@ function replaySession(sess, events, prepend, keepOpen) {
                     this.className = 'agent-status-icon done';
                 });
                 $(turnRoot).find('.agent-card-streaming').removeClass('agent-card-streaming');
+                /* 【批次成员重算 · 2026-12-30】运行中标记摘除 → memberKeepsVisible 失效，
+                   该卡应回归正常折叠；此处早于 replaySession 收尾的 rebuildBatches /
+                   applyTurnCompact，不重算会留下「永久常驻」的卡。 */
+                try {
+                    var tbRefreshH = (typeof window !== 'undefined') ? window.GourdTurnBatch : null;
+                    if (tbRefreshH && tbRefreshH.refreshMemberVisibility) tbRefreshH.refreshMemberVisibility(turnRoot);
+                } catch (e) { /* 展示增强 */ }
                 $(turnRoot).find('.thinking-block.streaming').removeClass('streaming');
             }
             resetStreamState(sess);
@@ -3350,6 +3576,16 @@ function replaySession(sess, events, prepend, keepOpen) {
                         sess.isStreaming = true;
                         onWebChunk(sess, chunk);
                         sess.isStreaming = false;
+                        /* 旧子代理内容帧没有持久化父归属。整会话回放能看到它，但按
+                           run 恢复不可能无歧义找回：保留该轮 DOM，而不是卸载后让用户
+                           永远失去展开能力。新格式带 parentRunId，不受此限制。 */
+                        if ((chunk.type === 'text' || chunk.type === 'reason' || chunk.type === 'agent')
+                                && chunk.args && typeof chunk.args.invocationId === 'string'
+                                && chunk.args.invocationId
+                                && typeof chunk.runId === 'string' && chunk.runId.indexOf('sub-') === 0
+                                && !chunk.parentRunId && sess.currentBubbleEl) {
+                            sess.currentBubbleEl.setAttribute('data-lazy-turn-incomplete-lineage', '1');
+                        }
                         if (chunk.type === 'trace') { endTurn(); resetStreamState(sess); }
                     } catch (eventError) {
                         // 单条损坏事件不能卡死同一个 idx；for 的 idx++ 会继续下一条并最终释放 gate。
@@ -3390,7 +3626,7 @@ function replaySession(sess, events, prepend, keepOpen) {
        被永久扣在缓冲区里，表现为「后端在跑、界面不动」。 */
     function finishReplayFallback(err) {
         try { sess.__replayStalled = false; } catch (eStall) {}
-        // 兜底：半成品若已并入容器则静默撤骨架；容器仍空才亮失败卡（见 hideHistoryLoading）
+        /* hideHistoryLoading 内部识别游离临时会话，不撤真实会话的加载层。 */
         hideHistoryLoading(sess, { failed: true });
         console.error('[replaySession] 回放收尾异常，执行兜底:', err);
         try {
@@ -3400,6 +3636,11 @@ function replaySession(sess, events, prepend, keepOpen) {
             sess._replayRafId = null;
             sess._skipScroll = false;
             sess.isStreaming = false;
+            /* 异常收尾同样还原运行身份：否则半成品回放留下的历史 runId 会把
+               app-lazy-turn 的静止判定永久钉死（与 replayDoneCore 同口径）。 */
+            sess.activeRunId = runIdentityBefore.activeRunId;
+            sess.currentRunId = runIdentityBefore.currentRunId;
+            sess._replayRunIdentity = null;
             // 半成品仍在临时容器里，直接并入真实容器尾部，避免这一页内容凭空消失
             if (tempDiv && tempDiv.firstChild && realContainer) {
                 var salvage = document.createDocumentFragment();
@@ -3418,15 +3659,26 @@ function replaySession(sess, events, prepend, keepOpen) {
             }
             replayFragment = null;
         } catch (e) { /* 兜底本身不得再抛 */ }
-        try { drainGateBuffer(sess); } catch (e) {}
+        if (!isolatedReplay) {
+            try { drainGateBuffer(sess); } catch (e) {}
+        } else {
+            sess._gateBuffer = [];
+            sess._gateBufferBytes = 0;
+            sess._gateBuffering = false;
+            sess._replayCoverage = null;
+            sess.lastEventSeq = 0;
+        }
         if (prepend && replayLoadMoreToken != null) {
             // 上面的统一收尾已复位 renderTarget/_replaying；无需调用会全局释放锚锁的 abortReplay，
             // 以免非活动旧会话的迟到回放错误解除新会话持有的锚锁。
             try { finishReplayLoadMore(sess, replayLoadMoreToken, { drain: false, updateButton: true }); } catch (e) {}
         } else {
-            try { if (typeof updateLoadMoreBtn === 'function') updateLoadMoreBtn(sess); } catch (e) {}
+            if (!isolatedReplay) {
+                try { if (typeof updateLoadMoreBtn === 'function') updateLoadMoreBtn(sess); } catch (e) {}
+            }
+            notifyReplayDone(false);
             try {
-                if (sess.sessionId === activeSessionId && typeof releaseScrollAnchor === 'function') {
+                if (!isolatedReplay && sess.sessionId === activeSessionId && typeof releaseScrollAnchor === 'function') {
                     releaseScrollAnchor();
                 }
             } catch (e) {}
@@ -3487,6 +3739,9 @@ function replaySession(sess, events, prepend, keepOpen) {
         while (tempDiv.firstChild) { fragment.appendChild(tempDiv.firstChild); }
         // prepend 的空气泡清扫只能扫本页新插入的节点，故先留存引用（入 DOM 后 fragment 会被清空）
         var prependedRows = prepend ? Array.prototype.slice.call(fragment.childNodes) : null;
+        /* 首屏序号平移必须发生在清空真实容器之前：此刻 fragment 里只有本页节点。
+           若等 appendChild 后再扫容器，容器里原有的实时消息会被一起平移。 */
+        if (!prepend && !isolatedReplay) rebaseReplayUserMsgIdx(sess, fragment, false);
 
         if (prepend) {
             // 用户在 prepend 前是否贴着底部（gap<=80 与 app-base.js userScrolledUp 阈值同口径）：
@@ -3545,13 +3800,16 @@ function replaySession(sess, events, prepend, keepOpen) {
             if (replayLoadMoreToken != null) stopReplayLoadMoreAnchorRenewal(sess, replayLoadMoreToken);
             // 加载按钮在锚定修正之前重建：它插在容器顶部（高约 54px），若留到修正之后，
             // 这段高度会在锚点上方凭空出现，把刚对齐好的内容再顶下去。
-            if (typeof updateLoadMoreBtn === 'function') updateLoadMoreBtn(sess);
+            if (!isolatedReplay && typeof updateLoadMoreBtn === 'function') updateLoadMoreBtn(sess);
 
             // 锚点在异步分片回放收尾时才选取，因此它对应用户此刻正在看的行（含请求在途中的手动滚动）；
             // prepend 后仅修正这条仍可见的旧行，不恢复请求开始时的绝对 scrollTop。
             applyPrependViewportFix(messagesWrap, anchorEl, anchorOffset, atBottomBeforePrepend, scrollHeightBefore, stitchInfo);
+            /* 翻页序号必须在插入并清掉空气泡之后平移：prependedRows 里已脱离文档的空壳
+               不参与计数，已有行整体后移的宽度才等于真正留在 DOM 里的新用户行数。 */
+            if (!isolatedReplay) rebaseReplayUserMsgIdx(sess, prependedRows, true);
         } else {
-            // 初始加载模式：清空后移入
+            // 初始加载模式：清空后移入。正文停泊记录由 GourdDomPark 的移除观察者同步作废。
             $(realContainer).html('');
             realContainer.appendChild(fragment);
         }
@@ -3671,39 +3929,108 @@ function replaySession(sess, events, prepend, keepOpen) {
             if (liveAgain && sess.sessionId === activeSessionId) { isStreaming = true; setBtnStopMode(); }
         }
 
+        /* 【2026-12-30 内存修复】还原运行身份（见 replaySession 顶部 runIdentityBefore 注释）。
+           口径：只有「这一页回放完仍处于运行态」才保留回放写入的 runId ——
+             · resumeState（初始加载 + 服务端 running）：本轮真的在跑，runId 必须留；
+             · liveState.wasStreaming（prepend 期间实时流仍在跑）：同上；
+             · 其余（纯历史会话 / 已收口）：一律还原成回放前的值（通常是 null）。
+           不还原就会让 app-lazy-turn 的静止判定恒假，历史会话的过程 DOM 永不卸载。
+           isolatedReplay 用的是游离会话，其身份不参与真实会话判定，同样还原。 */
+        var stillRunning = !!(restoreState && (resumeState || restoreState.wasStreaming !== false));
+        if (!stillRunning) {
+            sess.activeRunId = runIdentityBefore.activeRunId;
+            sess.currentRunId = runIdentityBefore.currentRunId;
+        }
+        /* 本次回放已收口：清掉给 abortReplay 用的快照，避免它日后被别的路径调用时
+           拿一份过期身份去覆盖真实运行态。 */
+        sess._replayRunIdentity = null;
+
         // 回放事件已经被渲染，更新稳定游标；否则下次断线恢复会重复渲染已回放事件。
-        for (var si = 0; si < events.length; si++) {
-            var replaySeq = Number(events[si] && events[si].eventSeq || 0);
-            if (replaySeq) sess.lastEventSeq = Math.max(sess.lastEventSeq || 0, replaySeq);
+        // 按需恢复使用同 SID 的游离 SessionState，其游标绝不能成为后续 live gate 的水位。
+        if (!isolatedReplay) {
+            for (var si = 0; si < events.length; si++) {
+                var replaySeq = Number(events[si] && events[si].eventSeq || 0);
+                if (replaySeq) sess.lastEventSeq = Math.max(sess.lastEventSeq || 0, replaySeq);
+            }
+        } else {
+            sess.lastEventSeq = 0;
+            sess._replayCoverage = null;
         }
 
         // 排空回放期间累积的实时帧缓冲，按同一游标去重。
         // 注意：prepend 时视口锚锁仍生效——缓冲里的 done 帧会走 finishStream →
         // scrollToBottom(true)，不锁住就会把刚对齐的视口直接拽到底部。
         if (prepend && replayLoadMoreToken != null) holdReplayLoadMoreAnchor(sess, replayLoadMoreToken);
-        drainGateBuffer(sess);
+        if (!isolatedReplay) {
+            drainGateBuffer(sess);
+        } else {
+            sess._gateBuffer = [];
+            sess._gateBufferBytes = 0;
+            sess._gateBuffering = false;
+            sess._recovering = false;
+            sess._replayCoverage = null;
+            sess.lastEventSeq = 0;
+        }
 
         /* pendingQuestion 兜底（契约 §6）：回放 + 实时缓冲排空后探一次后端权威挂起状态。
            旧落盘无 question 帧/他端已消费/回放隔离跳过建卡时，靠它补卡或收僵尸卡。
            prepend（上拉加载更早历史）不是「会话加载完成」语义，且回放隔离禁止扰动
            用户正在作答的活跃卡，故仅初始加载探测；函数内部自带防抖与静默失败。 */
-        if (!prepend && typeof window.probePendingQuestion === 'function') window.probePendingQuestion(sess);
+        if (!isolatedReplay && !prepend && typeof window.probePendingQuestion === 'function') window.probePendingQuestion(sess);
 
         // 回放期新建的文件变更卡片在这里统一补对账。file_changes 是被动事件，不会临时进入
         // streaming 态；但回放 DOM 仍先建在临时容器中，所以必须等节点移入真实容器后再请求，
         // 确保对账响应回填时 upsert 能命中并原地更新已有卡片。
         // 回放期 _replaying 为真，变更卡片一律只登记不渲染。节点现已移入真实容器，
         // 这里一次性补渲染，否则历史会话看不到任何变更记录。
-        if (typeof window.flushFileChangesReplayRender === 'function') window.flushFileChangesReplayRender(sess);
-        if (typeof window.flushFileChangesReplayReconcile === 'function') window.flushFileChangesReplayReconcile(sess);
+        if (!isolatedReplay && typeof window.flushFileChangesReplayRender === 'function') window.flushFileChangesReplayRender(sess);
+        if (!isolatedReplay && typeof window.flushFileChangesReplayReconcile === 'function') window.flushFileChangesReplayReconcile(sess);
 
         /* 回放把整批消息搬进真实容器（初始加载=整体替换 / prepend=前插），
            刻度带的消息集合随之变化，必须重建。放在滚动收尾之前：
            比例依赖 scrollHeight，而下方 scrollToBottom 会改 scrollTop（不改 scrollHeight，
            但 prepend 分支的锚点修正会插入/删除节点，故统一放在它之前更安全）。 */
-        if (typeof window.refreshHistoryRail === 'function') window.refreshHistoryRail(true);
+        if (!isolatedReplay && typeof window.refreshHistoryRail === 'function') window.refreshHistoryRail(true);
 
-        if (!prepend) {
+        /* 【占位刻度接力翻页】用户点了尚未加载的更早轮次：本页落地后目标轮若已进 DOM 就
+           定位过去，否则继续翻下一页（见 railPageToPending）。只在真实会话的 prepend
+           （上拉翻页）落地时续接；初始加载/游离回放不参与。必须在 refreshHistoryRail 之后：
+           刻度带已按新的已加载/占位分布重建，定位与高亮才对得上。 */
+        if (!isolatedReplay && prepend) railContinuePaging();
+
+        /* 【2026-12-30 内存修复】这一页已经落地、门禁已放开，立刻登记一次卸载扫描。
+           旧实现只靠 applyTurnCompact 的 30s 定时器，而**每翻一页都会重新调
+           applyTurnCompact → schedule() 取消旧定时器重新计 30s**，连续上滑（实测单页
+           最长 27.9s）几乎永远等不到到期，过程 DOM 只增不减。这里用 delay=0 走
+           requestIdleCallback：浏览器空闲时才扫，不跟翻页渲染抢帧；shouldDetachRow /
+           sweepContainer 自带静止判定（流式/回放/挂起/展开一律跳过），所以反复登记无副作用。 */
+        if (!isolatedReplay && window.GourdTurnLazyTurn && typeof window.GourdTurnLazyTurn.schedule === 'function') {
+            window.GourdTurnLazyTurn.schedule(sess.container, 0);
+        }
+
+        /* 【codereview 2026-12-30 · P1】历史加载落地后立刻清一次 #messagesWrap 里的游离空壳。
+           WHY 挂这里：pruneOrphanMessageContainers 唯一的触发点是 evictInactiveSessions，而后者
+           只在 setActiveSession（切会话/发送）与切视图时被调。用户报障的「历史的加载后内容区
+           下方一大片空白」恰恰发生在**同一个会话内**：loadMessages → replayDoneCore 全程不经过
+           setActiveSession，空壳要等下一次切会话才有机会被摘。CSS `:empty` 守卫只负责让它不可见，
+           节点本身仍在 wrap 里累积；这里补上清扫，让「不可见」和「不存在」同步。
+           纪律同上一行的卸载扫描：只在非隔离回放（游离临时容器不该动真实 wrap）、走 idle 不抢
+           翻页渲染帧、typeof 守卫（app-history 晚于 app-base 装载，但两者同纪律）。
+           清扫函数本身只摘「未登记 + 视觉为空」的节点，对刚落地有内容的容器零影响。 */
+        if (!isolatedReplay && typeof window.pruneOrphanMessageContainers === 'function') {
+            var pruneIdle = (typeof requestIdleCallback === 'function')
+                ? requestIdleCallback
+                : function (fn) { return setTimeout(fn, 0); };
+            pruneIdle(function () {
+                if (typeof window.pruneOrphanMessageContainers === 'function') {
+                    try { window.pruneOrphanMessageContainers(); } catch (ePruneIdle) { /* 纯清扫，失败不阻断 */ }
+                }
+            });
+        }
+
+        if (isolatedReplay) {
+            notifyReplayDone(true);
+        } else if (!prepend) {
             // 初始加载：滚动到底部，然后显示/隐藏加载按钮
             if (sess.sessionId === activeSessionId) scrollToBottom(true);
             if (typeof updateLoadMoreBtn === 'function') updateLoadMoreBtn(sess);
@@ -3868,6 +4195,9 @@ function loadMessagesLegacy(sess, rootQ, historyGen) {
             tempDiv = document.createElement('div');
             sess.renderTarget = tempDiv;
             resetStreamState(sess);
+            /* 整页即将被纯文本历史整体替换：agent_end 去重表一并作废，
+               否则残留键会让下一轮回放重建的同 run 卡永远收不了 end。 */
+            sess._handledAgentFrames = null;
             
             var idx = 0;
             var CHUNK_SIZE = 20;  // 纯文本渲染含 Markdown 解析，每帧处理更少条
@@ -3927,6 +4257,9 @@ function loadMessagesLegacy(sess, rootQ, historyGen) {
                 // 加载结束，清空 Markdown 缓存释放内存
                 if (typeof clearMdCache === 'function') clearMdCache();
                 resetStreamState(sess);
+                /* 整页已换成纯文本历史（无过程卡），agent_end 去重表一并作废：
+                   下一轮回放重建同一 run 的卡时，残留键会把 end 判成「已消费」吞掉。 */
+                sess._handledAgentFrames = null;
                 if (sess.sessionId === activeSessionId) scrollToBottom(true);
                 // 清理可能从上一会话残留的按钮
                 if (typeof updateLoadMoreBtn === 'function') updateLoadMoreBtn(sess);
@@ -4560,13 +4893,8 @@ $(chatInput).on('keydown', function(e) {
     // 命令补全导航
     var handled = navigateCmdComplete(e, chatInput, $chatCmdComplete[0]);
     if (handled) return;
-    // Tab：任务执行中显式加入持久化队列（Enter 保留给即时插话）。
-    if (e.key === 'Tab' && activeSessionId && sessionMap[activeSessionId] && sessionMap[activeSessionId].isStreaming) {
-        e.preventDefault();
-        sendMessage(true);
-        return;
-    }
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(false); }
+    // Enter 在执行中统一入队；Tab 只用于命令补全导航或正常焦点切换。
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
 });
 
 // Click on completion item
@@ -4677,16 +5005,33 @@ var historyRailSignature = '';
 
 /** 取当前活动会话的用户消息列表（按 DOM 顺序，即时间正序）。
  *  与旧 extractUserMessages 的区别：旧的是给「回填输入框」用的倒序去重列表，
- *  导航需要的是【完整、有序、可定位】的集合，重复文本也各占一根刻度。 */
+ *  导航需要的是【完整、有序、可定位】的集合，重复文本也各占一根刻度。
+ *
+ *  【2026-12-31 用户报障 · 初始加载不全】首屏按轮分页（rounds=1）后，DOM 里只有最新
+ *  一问一答，本函数若只扫 DOM 就只剩 1 根刻度；刷新/切回时 DOM 里恰好还留着上次翻页
+ *  的结果，才「多出几根」—— 用户看到的就是「初始不全、刷新才 +1」。
+ *  修复：把【尚未加载的更早轮次】也画成占位刻度（pending，无正文、淡色），刻度带
+ *  由此完整表达整段对话的轮数；点击占位刻度时先把历史翻到那一轮，再定位到真实气泡。
+ *
+ *  【占位刻度的序号是确定的，不靠猜】data-user-msg-idx 由 appendUserMessage 按回放
+ *  顺序从 0 递增分配，与「这是第几条用户消息」一一对应。已加载部分是**尾部连续段**
+ *  [firstLoadedIdx, total-1]，于是未加载部分就是 [0, firstLoadedIdx-1]，每个占位的
+ *  msgIdx 都可直接算出 —— 点击时据此决定要翻几页，不需要任何额外字段。
+ *  序号必须取 DOM 里最小的 data-user-msg-idx，不能用 items.length 反推：空正文且无
+ *  附件的行会被下面的扫描跳过，长度差一就会让占位序号和真实序号重叠。
+ *  只在服务端如实回了 totalRounds / remainingRounds 时启用；老内核/legacy 路径
+ *  没有该值就维持纯 DOM 扫描。 */
 function collectRailMessages() {
     var sess = activeSessionId ? sessionMap[activeSessionId] : null;
     if (!sess) return [];
     var $rows = $(sess.container).find('.msg-row.user');
     var items = [];
+    var firstLoadedIdx = -1;
     for (var i = 0; i < $rows.length; i++) {
         var $row = $($rows[i]);
         var msgIdx = parseInt($row.attr('data-user-msg-idx'), 10);
         if (isNaN(msgIdx)) continue;
+        if (firstLoadedIdx < 0 || msgIdx < firstLoadedIdx) firstLoadedIdx = msgIdx;
         // 正文优先取原始 Markdown（data-md-raw）：渲染后的 DOM 里代码块/表格会被展开成
         // 大段结构，text() 读出来是「一堆等宽字符」，做摘要可读性很差。
         var $textEl = $row.find('.user-msg-text');
@@ -4700,12 +5045,113 @@ function collectRailMessages() {
         }
         items.push({ msgIdx: msgIdx, row: $rows[i], text: text });
     }
-    return items;
+    items.sort(function (a, b) { return a.msgIdx - b.msgIdx; });
+    /* 未加载轮次 → 占位刻度。不能只补「第一条之前」：点中间占位或向上翻页后，
+       已加载序号会出现空洞（0 与 7 之间仍有 1..6 未加载）。按相邻已加载序号的
+       缺口逐段补齐，占位仍无正文、无 DOM 行。 */
+    var withPending = [];
+    var cursor = 0;
+    for (var n = 0; n < items.length; n++) {
+        /* 第一条之前才用服务端 remaining/total 兜底：字节预算可能让序号小于真实未加载数。
+           中间缺口的宽度就是相邻序号差，不能再把 remaining 加进去，否则每段都会重复画。 */
+        var missing = items[n].msgIdx - cursor;
+        var gap = n === 0 ? railPendingRoundCount(sess, items[n].msgIdx) : missing;
+        for (var g = 0; g < gap && cursor < items[n].msgIdx; g++, cursor++) {
+            withPending.push({ msgIdx: cursor, row: null, text: '', pending: true });
+        }
+        withPending.push(items[n]);
+        cursor = items[n].msgIdx + 1;
+    }
+    return withPending;
 }
 
 /** 折叠换行：摘要卡片是单行 nowrap，多行原文会带出突兀的大段空白。 */
 function railFlatText(text) {
     return String(text).replace(/\s*\r?\n\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+/** 把本页刚渲染的用户消息序号从「页内计数」平移到「全局轮次」。
+ *  appendUserMessage 每次回放都从当前 userMsgCounter 递增，而首屏计数器恒为 0；
+ *  不平移的话，最后一轮会被标成第 0 条，刻度带无法知道它前面还有多少轮。
+ *
+ *  首屏：本页序号整体加上 remainingRounds。服务端的 remainingRounds 正是本页之前
+ *  尚未加载的用户轮数（字节预算截断时也按被丢掉的 user 帧计数），与按钮文案同源。
+ *  翻页：新页插在已加载起点之前，新页内部仍是连续递增；把已有序号整体后移一页宽度，
+ *  新页保持 0 起，整段序号重新连续。只写 data-user-msg-idx，不读正文、不建节点。
+ *
+ *  rows 可以是 NodeList / 数组 / 容器。容器路径只用于首屏（容器里全是本页节点）；
+ *  翻页必须传本页节点数组，否则会把已经平移过的旧行再平移一次。 */
+function rebaseReplayUserMsgIdx(sess, rows, prepend) {
+    if (!sess || !rows) return 0;
+    var list = rows.querySelectorAll ? rows.querySelectorAll('.msg-row.user') : rows;
+    var pageRows = [];
+    for (var i = 0; i < list.length; i++) {
+        var row = list[i];
+        if (!row || !row.getAttribute) continue;
+        if (!row.classList || !row.classList.contains('msg-row') || !row.classList.contains('user')) continue;
+        if (row.getAttribute('data-user-msg-idx') == null) continue;
+        pageRows.push(row);
+    }
+    if (!pageRows.length) return 0;
+    if (prepend) {
+        /* 空气泡清扫可能已经把本页某些行移出文档。只平移仍在容器里的新行，
+           后移宽度也只按这些行计，否则旧序号会被空壳撑出空洞。 */
+        var kept = [];
+        for (var k = 0; k < pageRows.length; k++) {
+            if (sess.container && sess.container.contains && sess.container.contains(pageRows[k])) kept.push(pageRows[k]);
+        }
+        var shift = kept.length;
+        if (!shift) return 0;
+        var existing = sess.container.querySelectorAll('.msg-row.user');
+        for (var e = 0; e < existing.length; e++) {
+            var old = existing[e];
+            if (kept.indexOf(old) >= 0) continue;
+            var oldIdx = parseInt(old.getAttribute('data-user-msg-idx'), 10);
+            if (isNaN(oldIdx)) continue;
+            old.setAttribute('data-user-msg-idx', String(oldIdx + shift));
+        }
+        for (var n = 0; n < kept.length; n++) {
+            kept[n].setAttribute('data-user-msg-idx', String(n));
+        }
+        var maxIdx = -1;
+        for (var m = 0; m < existing.length; m++) {
+            var cur = parseInt(existing[m].getAttribute('data-user-msg-idx'), 10);
+            if (!isNaN(cur) && cur > maxIdx) maxIdx = cur;
+        }
+        sess.userMsgCounter = Math.max(Number(sess.userMsgCounter) || 0, maxIdx + 1);
+        return shift;
+    }
+    var base = Math.max(0, Number(sess._replayRemainingRounds) || 0);
+    if (!base) return 0;
+    for (var p = 0; p < pageRows.length; p++) {
+        var idx = parseInt(pageRows[p].getAttribute('data-user-msg-idx'), 10);
+        if (isNaN(idx)) continue;
+        pageRows[p].setAttribute('data-user-msg-idx', String(idx + base));
+    }
+    sess.userMsgCounter = Math.max(Number(sess.userMsgCounter) || 0, base + pageRows.length);
+    return base;
+}
+
+/** 还有多少轮「更早的用户消息」尚未进入 DOM。
+ *  loadedFromIdx = DOM 里最小的 data-user-msg-idx（已加载尾部的起点），
+ *  未加载部分就是 [0, loadedFromIdx)。
+ *  不能用「总轮数 − 可见条数」：空正文行会被扫描跳过，差一就会和真实序号重叠。
+ *
+ *  主口径是「已加载起点之前的序号」而不是「totalRounds − 可见条数」：
+ *  首屏落地时 rebaseReplayUserMsgIdx 已把最后一轮平移到 remainingRounds，
+ *  所以最小序号本身就是未加载轮数。
+ *  remainingRounds 是服务端仍可翻的轮数，取两者较大值，避免字节预算把一轮截成
+ *  多次翻页后占位被少画。没有这两个值时返回 0，退回旧行为，绝不凭空捏造刻度。 */
+function railPendingRoundCount(sess, loadedFromIdx) {
+    if (!sess) return 0;
+    var from = Number(loadedFromIdx);
+    if (!(from > 0)) return 0;
+    var total = Number(sess._replayTotalRounds) || 0;
+    var remaining = Number(sess._replayRemainingRounds) || 0;
+    var byIndex = from;
+    var byServer = total > from ? total - from : 0;
+    var pending = Math.max(byIndex, byServer, remaining);
+    return pending > 0 ? pending : 0;
 }
 
 /** 按码点安全截断（`😀` 是代理对，substring 切在中间会留下孤立高位代理 → 渲染成 \uFFFD）。 */
@@ -4814,8 +5260,14 @@ function resolveRailActiveIdx(items) {
 
     var wrapTop = messagesWrap.getBoundingClientRect().top;
     var lastIdx = items.length - 1;
-    var best = items[0].msgIdx;
+    /* 【占位刻度没有 DOM 行】更早轮次尚未加载，row 为 null，取不到几何。
+       它们按时间正序排在全部已加载刻度之前，而视口此刻一定在已加载区域内
+       （scrollTop>0 说明内容已滚动过顶部），故一律视为「尚未越过」，不参与断点比较；
+       「滚到最顶 = 读第一轮」的语义仍由上方 scrollTop<=0 的钳位兜住。 */
+    var best = -1;
     for (var i = 0; i < items.length; i++) {
+        if (!items[i].row) continue;
+        if (best < 0) best = items[i].msgIdx;
         var offset = items[i].row.getBoundingClientRect().top - wrapTop + scrollTop;
         /* 末条断点钳到可滚动上限：顶边超出上限时它永不可达，会导致「跳不到最新」。 */
         var breakpoint = (i === lastIdx) ? Math.min(offset, denom) : offset;
@@ -4826,7 +5278,8 @@ function resolveRailActiveIdx(items) {
             break; // items 按 DOM 顺序即时间正序，offset 单调递增，越过后不必再扫
         }
     }
-    return best;
+    /* 兜底：全部是占位刻度（理论上不会发生——有占位就必有已加载尾部）时取首条。 */
+    return best >= 0 ? best : items[0].msgIdx;
 }
 
 /** 点击锚定是否已经「到达过」它对应的那一行。
@@ -4860,6 +5313,9 @@ function railPinStillRelevant(items) {
         if (items[i].msgIdx === historyRailPinnedIdx) { rec = items[i]; break; }
     }
     if (!rec) return false;            // 消息集合已不含它（切会话/整批替换）→ 锚定作废
+    /* 占位刻度没有 DOM 行，量不到几何：翻页在途时保持锚定（与「滚动在路上」同理），
+       翻页落地后它就变成真实刻度，下一帧按几何正常判定。 */
+    if (!rec.row) return !historyRailPinArrived;
     var wr = messagesWrap.getBoundingClientRect();
     var r = rec.row.getBoundingClientRect();
     var inView = r.bottom > wr.top && r.top < wr.bottom;
@@ -4980,10 +5436,13 @@ function renderHistoryRail(force) {
     var sess = activeSessionId ? sessionMap[activeSessionId] : null;
     var items = collectRailMessages();
 
-    /* 签名的组成：会话 id + 消息序号序列 + 各自文本长度。
+    /* 签名的组成：会话 id + 消息序号序列 + 各自文本长度 + 占位刻度数。
        为什么不含文本内容：重建只需要知道「集合变没变」，正文编辑会连带改长度，仍能触发；
-       而把全文拼进签名会让每次滚动都做一次 O(总字数) 的字符串拼接。 */
-    var sigParts = [activeSessionId || '', items.length];
+       而把全文拼进签名会让每次滚动都做一次 O(总字数) 的字符串拼接。
+       【占位数必须进签名】翻页落地后 DOM 条数 +1、占位数 −1，items.length 却不变；
+       不把 pending 数算进去，签名就完全没变、轨道不重建 —— 刚变成「已加载」的那根刻度
+       会一直停在淡色占位样式上，点它也还是走翻页而不是定位。 */
+    var sigParts = [activeSessionId || '', items.length, railPendingRoundCount(sess, items.length ? items[0].msgIdx : 0)];
     for (var i = 0; i < items.length; i++) sigParts.push(items[i].msgIdx + ':' + items[i].text.length);
     var signature = sigParts.join('|');
 
@@ -5003,6 +5462,8 @@ function renderHistoryRail(force) {
         /* 锚定必须跟着清：msgIdx 是会话内序号，切到新会话后旧值可能恰好命中别的消息 */
         historyRailPinnedIdx = -1;
         historyRailPinArrived = false;
+        /* 接力翻页目标同理：它也是会话内序号，切会话后继续翻会把新会话的历史翻乱。 */
+        cancelRailPaging();
         hideHistoryRailTip();
         return;
     }
@@ -5029,12 +5490,20 @@ function renderHistoryRail(force) {
                屏幕阅读器用户听到的是 6 个完全相同的按钮，无法知道哪根对应哪条。
                取序号 + 摘要前 20 字作为标题（序号用「第 N 条」形式，不依赖 i18n 插值）。 */
             var a11ySummary = railTruncateByCodePoint(railFlatText(it.text), 20);
-            html += '<button type="button" class="history-rail-tick is-new"'
+            /* 占位刻度（更早轮次尚未加载）：淡色、无摘要，标题点明「点按加载」。
+               data-rail-pending 是点击分流的唯一依据，不用 class 判（class 还承担样式与动效）。 */
+            var isPending = !!it.pending;
+            var tipText = isPending ? '' : railTruncateByCodePoint(railFlatText(it.text), HISTORY_RAIL_TIP_TEXT_MAX);
+            var a11y = isPending
+                ? GourdI18n.t('history.rail_load_round', [(j + 1), sampled.length])
+                : GourdI18n.t('history.locate_message') + ' ' + (j + 1) + '/' + sampled.length + ': ' + a11ySummary;
+            html += '<button type="button" class="history-rail-tick is-new' + (isPending ? ' is-pending' : '') + '"'
                 + ' data-msg-idx="' + it.msgIdx + '"'
+                + (isPending ? ' data-rail-pending="1"' : '')
                 + ' data-rail-top="' + topPx.toFixed(2) + '"'
-                + ' data-tip="' + escAttr(railTruncateByCodePoint(railFlatText(it.text), HISTORY_RAIL_TIP_TEXT_MAX)) + '"'
+                + ' data-tip="' + escAttr(tipText) + '"'
                 + ' style="top:' + topPx.toFixed(2) + 'px;--i:' + Math.min(j, 10) + '"'
-                + ' aria-label="' + escAttr(GourdI18n.t('history.locate_message') + ' ' + (j + 1) + '/' + sampled.length + ': ' + a11ySummary) + '">'
+                + ' aria-label="' + escAttr(a11y) + '">'
                 + '<span class="history-rail-tick-line" aria-hidden="true"></span>'
                 + '</button>';
         }
@@ -5117,9 +5586,14 @@ function renderRailTipList() {
     var html = '<div class="history-rail-tip-list">';
     for (var j = 0; j < $ticks.length; j++) {
         var $t = $ticks.eq(j);
-        var text = $t.attr('data-tip') || '';
-        html += '<button type="button" class="history-rail-tip-row"'
+        var isPending = $t.attr('data-rail-pending') === '1';
+        /* 占位刻度没有正文摘要：行文案改用「加载更早」提示，否则卡片里是一行空白。 */
+        var text = isPending
+            ? GourdI18n.t('history.rail_load_round', [(j + 1), $ticks.length])
+            : ($t.attr('data-tip') || '');
+        html += '<button type="button" class="history-rail-tip-row' + (isPending ? ' is-pending' : '') + '"'
             + ' data-msg-idx="' + escAttr($t.attr('data-msg-idx')) + '"'
+            + (isPending ? ' data-rail-pending="1"' : '')
             + ' aria-label="' + escAttr(text) + '">'
             + '<span class="history-rail-tip-text">' + escapeHtml(text) + '</span>'
             + '<span class="history-rail-tip-tick" aria-hidden="true"></span>'
@@ -5299,7 +5773,16 @@ function locateUserMessage(msgIdx) {
     var sess = activeSessionId ? sessionMap[activeSessionId] : null;
     if (!sess) return;
     var $target = $(sess.container).find('.msg-row.user[data-user-msg-idx="' + msgIdx + '"]');
-    if (!$target.length) return;
+
+    /* 【占位刻度 → 先翻页再定位】点的是尚未加载的更早轮次：那一轮的真实气泡还不在 DOM 里，
+       直接 scrollIntoView 无处可去。改为「逐页向前翻，直到目标轮进入 DOM」，再走原定位流程。
+       每页只拉 REPLAY_PAGE_ROUNDS 轮（当前 1 轮），由既有的 beforeSeq 游标推进；
+       翻页本身有请求锁/锚锁/看门狗，这里只负责「翻完后继续」，不另起一套并发。 */
+    if (!$target.length) {
+        if (!railCanPageToPending(sess, msgIdx)) return;
+        railPageToPending(sess, msgIdx);
+        return;
+    }
 
     hideHistoryRailTip();
 
@@ -5322,6 +5805,96 @@ function locateUserMessage(msgIdx) {
     setTimeout(function() {
         $target.removeClass('msg-highlight');
     }, 1800);
+}
+
+/* ===== 占位刻度：把历史翻到目标轮 ===== */
+
+/** 这一轮是否「确实存在但尚未加载」，且现在可以发起翻页。
+ *  判据三连：服务端总轮数里确实有它 + 还有更早页可翻 + 分页链路当前空闲。
+ *  任一不满足就什么都不做（不能把「点了一根不存在的刻度」变成一次无效请求）。 */
+function railCanPageToPending(sess, msgIdx) {
+    if (!sess) return false;
+    if (!(msgIdx >= 0)) return false;
+    var $existing = $(sess.container).find('.msg-row.user[data-user-msg-idx="' + msgIdx + '"]');
+    if ($existing.length) return false;                    // 已在 DOM，走定位而不是翻页
+    var total = Number(sess._replayTotalRounds) || 0;
+    /* totalRounds 缺失时（老内核）仍允许按「序号在已加载起点之前 + 还有更早页」翻。
+       有 totalRounds 时只拒绝明显越界的序号；字节预算可能让 total 小于真实序号，
+       那种情况仍有 _replayHasMore，不能在这里提前拒绝。 */
+    if (total && msgIdx >= total && !sess._replayHasMore) return false;
+    if (!sess._replayHasMore || !sess._replayFirstSeq) return false;
+    if (typeof isScheduledSessionEntry === 'function' && isScheduledSessionEntry(sess)) return false;
+    if (sess._replaying || sess._gateBuffering || sess._recovering) return false;
+    return true;
+}
+
+/** 正在为「点到占位刻度」而接力翻页的目标轮；-1 = 无。
+ *  必须是模块级：翻页是异步的，续页回调要能读到它，不能靠闭包一路传。 */
+var railPagingTargetIdx = -1;
+/** 接力翻页的看门狗：连续失败/空页时防止无限翻下去（每页最多 RAIL_PAGING_MAX_PAGES 次）。 */
+var railPagingPagesLeft = 0;
+var RAIL_PAGING_MAX_PAGES = 60;
+/** 上一页落地时的 beforeSeq。续页后它必须前进，否则同一页会反复 prepend。 */
+var railPagingCursor = 0;
+
+/** 点击占位刻度：先翻页，目标轮进入 DOM 后自动定位到它。
+ *
+ *  【为什么要「接力」】每页只拉 REPLAY_PAGE_ROUNDS 轮（当前 1 轮），点到很早的轮次时
+ *  需要连翻多页。每页落地都会走 replayDoneCore → refreshHistoryRail(true) 重建刻度带，
+ *  本函数在每次落地后被重新调用，直到目标轮进入 DOM。
+ *
+ *  【性能/内存】翻页复用既有分页链路：每页一个 beforeSeq 游标请求、服务端只回这一页、
+ *  前端只把这一页 prepend 进 DOM，绝不整段重拉；页数上限 RAIL_PAGING_MAX_PAGES 兜底，
+ *  用户中途手动滚动/切会话都会让目标失效（见 railPagingTargetStillValid）而停止。 */
+function railPageToPending(sess, msgIdx) {
+    if (!railCanPageToPending(sess, msgIdx)) { cancelRailPaging(); return; }
+    hideHistoryRailTip();
+    /* 点击锚定先写上：翻页期间高亮钉在用户点的那一根，不随几何漂移。 */
+    historyRailPinnedIdx = msgIdx;
+    historyRailPinArrived = false;
+    railPagingTargetIdx = msgIdx;
+    railPagingPagesLeft = RAIL_PAGING_MAX_PAGES;
+    railPagingCursor = Number(sess._replayFirstSeq) || 0;
+    /* 正在翻页时不能重复发起；loadMoreMessages 自带 _replayLoadingMore 锁，
+       这里只在空闲时亲自启动一次，后续页由 railContinuePaging 在落地后续接。
+       返回 false = 本次没发起（被门禁拦下/无更早页）：目标立即作废，不留悬空接力。 */
+    if (!sess._replayLoadingMore && !loadMoreMessages(sess)) cancelRailPaging();
+}
+
+/** 接力翻页的续接点：每页历史落地后调用一次。
+ *  目标已进 DOM → 定位；否则还有页数余额且仍可翻 → 再翻一页；
+ *  任何一步失败都清掉目标，绝不无限翻。 */
+function railContinuePaging() {
+    if (railPagingTargetIdx < 0) return;
+    var sess = activeSessionId ? sessionMap[activeSessionId] : null;
+    var msgIdx = railPagingTargetIdx;
+    if (!sess) { cancelRailPaging(); return; }
+    var $target = $(sess.container).find('.msg-row.user[data-user-msg-idx="' + msgIdx + '"]');
+    if ($target.length) {
+        /* 目标已到：先清目标再定位，否则 locateUserMessage 末尾不会再进本函数（无占位可翻），
+           而 paintRailActive 会沿用我们写好的锚定 —— 正是想要的「点哪根亮哪根」。 */
+        cancelRailPaging();
+        locateUserMessage(msgIdx);
+        return;
+    }
+    var cursor = Number(sess._replayFirstSeq) || 0;
+    /* 游标没前进说明这一页没有更早内容（失败、空页、或同一页被重复落地）。
+       此时再请求只会把同一段 prepend 一遍，必须停。 */
+    if (railPagingPagesLeft <= 0 || !railCanPageToPending(sess, msgIdx)
+            || !cursor || cursor >= railPagingCursor) {
+        cancelRailPaging();
+        return;
+    }
+    railPagingPagesLeft--;
+    railPagingCursor = cursor;
+    if (!sess._replayLoadingMore && !loadMoreMessages(sess)) cancelRailPaging();
+}
+
+/** 取消接力翻页（切会话 / 用户手动滚动接管 / 目标已不可达）。
+ *  不调 abortReplay：在途那一页让它正常落地，落地后 railContinuePaging 发现目标已清即停。 */
+function cancelRailPaging() {
+    railPagingTargetIdx = -1;
+    railPagingCursor = 0;
 }
 
 /** 取当前上轨的消息集合（采样后）。滚动跟随、点击锚定、resize 校正三处共用，
@@ -5395,14 +5968,49 @@ $(messagesWrap).on('scroll', function() {
 /* 手动滚动 = 用户接管浏览位置，交还给几何判据。
    wheel/touchmove 是「用户亲自在滚」的确定信号；键盘 PageUp/PageDown/Home/End 同理。
    不用 scroll 事件本身判定：点击引起的 smooth 滚动也发 scroll，无法区分。 */
-$(messagesWrap).on('wheel touchmove', function() {
+function wheelWantsEarlierHistory(e) {
+    var ev = e && (e.originalEvent || e);
+    if (!ev || typeof ev.deltaY !== 'number' || !(ev.deltaY < 0)) return false;
+    if (!messagesWrap || !activeSessionId) return false;
+    /* 内容可滚动时仍只认「已经贴顶」。短首屏没有可滚动距离，scrollTop 恒为 0；
+       长首屏（截图里最新一轮就很长）滚轮会被 messagesWrap 自己消费，不会冒泡到外壳。
+       所以监听必须同时挂在滚动容器和外壳上，且只接受指针确实落在消息区里的向上滚轮。 */
+    var scrollable = messagesWrap.scrollHeight - messagesWrap.clientHeight > 1;
+    if (scrollable && messagesWrap.scrollTop > 1) return false;
+    var shell = messagesWrap.parentElement || messagesWrap;
+    if (!shell || typeof shell.getBoundingClientRect !== 'function') return false;
+    var r = shell.getBoundingClientRect();
+    var x = ev.clientX, y = ev.clientY;
+    /* 坐标缺失（合成事件 / 旧浏览器）时不额外拒绝：监听器已经挂在消息区两层上。
+       有坐标时必须落在消息外壳内，避免右侧栏、输入框的向上滚误触发翻页。 */
+    if (typeof x !== 'number' || typeof y !== 'number') return true;
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+function onHistoryWheel(e) {
     releaseRailPin();
-});
+    /* 【2026-12-31 用户报障 · 滚动不自动加载】「正常不是我滚动就加载的吗，现在要点击才行」。
+       根因有两层：自动翻页只挂在 IntersectionObserver 上，而 IO 只在按钮跨越阈值时回调；
+       短首屏的滚轮到不了不可滚动的 messagesWrap，长首屏的滚轮又被 wrap 自己吃掉、到不了外壳。
+       修法：两层都监听，收到「指针在消息区内、继续向上、已经贴顶」时加载一页。
+       向下滚到底部仍是「看最新」，绝不能触发。
+       触控板惯性会连发几十个 wheel。这里只负责发起一次，在途锁由 loadMoreMessages
+       自己持有；落地后不自动续页，避免短内容把整段历史连拉进 DOM。 */
+    if (!wheelWantsEarlierHistory(e)) return;
+    var wheelSess = sessionMap[activeSessionId];
+    if (wheelSess && !wheelSess._replayLoadingMore && typeof loadMoreMessages === 'function') {
+        loadMoreMessages(wheelSess);
+    }
+}
+$(messagesWrap).on('wheel', onHistoryWheel);
+if (messagesWrap.parentElement && messagesWrap.parentElement !== messagesWrap) {
+    $(messagesWrap.parentElement).on('wheel', onHistoryWheel);
+}
 $(messagesWrap).on('keydown', function(e) {
     /* PageUp/PageDown/Home/End/方向键：都是改变浏览位置的按键 */
     if (e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End'
             || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         releaseRailPin();
+        cancelRailPaging();
     }
 });
 

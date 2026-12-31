@@ -145,6 +145,7 @@ assert.ok(/:src="webSrc"/.test(preview) && /const webSrc: Ref<string> = ref<stri
 assert.ok(/const s = body\['src'\]/.test(preview), '预览页必须认 src 载荷');
 assert.ok(/lower\.startsWith\('http:\/\/'\) \|\| lower\.startsWith\('https:\/\/'\)/.test(preview),
 	'外链载荷只认 http(s)，其余一律空态（绝不把任意协议交给 web-view）');
+assert.ok(/lower \+= ch/.test(preview), '外链载荷必须先去掉全部空白再判协议（java\\nscript: 不得漏进 web-view）');
 assert.ok(/else if \(payloadHtml\.length > 0\)/.test(preview) && /pendingHtml = payloadHtml/.test(preview), 'html 载荷仍走 loadData（不得被外链分支吃掉）');
 assert.ok(/webSrc\.value = 'about:blank'/.test(preview), '卸载时必须复位 src（避免下次进入残留上一次外链）');
 // 【codereview 修复】外链载荷由 src 承载，onReady 不得再走 loadData 分支：
@@ -155,6 +156,31 @@ assert.ok(/if \(!loaded\.value \|\| externalActive \|\| pendingHtml\.length === 
 	'onReady 必须跳过外链载荷（缺 externalActive 判断 → 异常时把外链整页遮成空态）');
 assert.ok(/externalActive = false/.test(preview), '卸载时必须复位 externalActive（避免下次进入残留上一次外链态）');
 console.log('PASS  html-preview: 外链载荷走 src（只认 http/https）+ onReady 跳过外链 + html 载荷仍走 loadData');
+
+/* ── 5b) 消息链接点击进预览，不内嵌播放 ──────────────────────────────────── */
+const md = stripComments(read('components/app-md-text/app-md-text.uvue'));
+const previewUtil = stripComments(read('utils/html-preview.ts'));
+assert.ok(/classifyMessageHref/.test(previewUtil), 'html-preview.ts 必须提供 classifyMessageHref');
+const fnStart = previewUtil.indexOf('function linkExt(');
+assert.ok(fnStart > 0, 'html-preview.ts 必须保留可直跑的链接分类函数');
+const previewJs = previewUtil.slice(fnStart)
+	.replace(/export /g, '')
+	.replace(/: string/g, '')
+	.replace(/: MessageLinkPreview/g, '')
+	.replace(/: number/g, '');
+const previewFns = new Function(previewJs + '\nreturn { classifyMessageHref };')();
+assert.equal(previewFns.classifyMessageHref('https://example.com/docs').action, 'preview');
+assert.equal(previewFns.classifyMessageHref('https://cdn.example.com/a.mp4').kind, 'video');
+assert.equal(previewFns.classifyMessageHref(' javascript:alert(1)').action, 'ignore');
+assert.equal(previewFns.classifyMessageHref('java\nscript:alert(1)').action, 'ignore',
+	'换行插入的 javascript: 不得被当成网页打开');
+assert.equal(previewFns.classifyMessageHref('java\tscript:alert(1)').action, 'ignore');
+assert.equal(previewFns.classifyMessageHref('out/report.html').action, 'copy',
+	'本地产物没有工作区相对路径接口，不得伪装成网页');
+assert.ok(/info\.action === 'preview'/.test(md) && /openLinkPreview\(info\.url/.test(md),
+	'消息链接点击必须按分类打开预览页');
+assert.ok(/src: url/.test(md), '外链预览必须走 src 载荷，不能把 URL 当 HTML 塞进 web-view');
+assert.ok(!/<\s*video[\s>]/.test(md) && !/<\s*web-view[\s>]/.test(md), '消息组件不得内嵌 video/web-view 标签');
 
 /* ── 6) 12 语言词条 ────────────────────────────────────────────────────────── */
 const KEYS = ['legal.agreementTitle', 'legal.privacyTitle', 'legal.loading', 'legal.retry', 'legal.empty', 'legal.external', 'legal.open', 'legal.loadFailed'];

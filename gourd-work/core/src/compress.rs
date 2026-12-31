@@ -96,6 +96,14 @@ pub struct CompressionConfig {
 
 impl CompressionConfig {
     /// Build from settings, applying the same clamps Java's setters do.
+    ///
+    /// `context_length` here is the **global** default
+    /// (`settings.general.contextLength`). A live run must not compress
+    /// against it: the window the user picked for *this session* is what the
+    /// meter and the skill budget already use, and feeding the global default
+    /// instead makes a 1M session compress (and report "out of room") at the
+    /// 256K trigger. Call [`Self::for_window`] with the session window before
+    /// the first `compress()` of a run.
     pub fn from_settings(g: &crate::config::GeneralSettings) -> Self {
         let max_messages = g.compression_max_messages.max(1) as usize;
         Self {
@@ -108,6 +116,20 @@ impl CompressionConfig {
             // Java: `Math.max(3, maxMessages / 3)`
             min_reserved_messages: (max_messages / 3).max(3),
         }
+    }
+
+    /// Re-base this budget on the window the run is actually using.
+    ///
+    /// The ratios, reserves and message floors stay exactly as configured —
+    /// only the denominator changes. `window <= 0` means the caller has no
+    /// session choice (CLI one-shots, tests, a context that was never
+    /// written); the global default is kept rather than collapsing the
+    /// budget to the 1-token floor, which would compress every turn.
+    pub fn for_window(mut self, window: i64) -> Self {
+        if window > 0 {
+            self.context_length = window;
+        }
+        self
     }
 
     /// Trigger threshold in tokens (Java `finalTokenThreshold`).
@@ -622,7 +644,14 @@ pub fn sanitise_observation(text: &str, cap: usize) -> String {
 ///
 /// Tool results are typically 70%+ of a coding agent's context, so most
 /// compressions are satisfied here without spending anything.
-/// Drop the image payloads of **screenshots** that are no longer the newest one.
+/// 截图像素最多保留最近这么多张。
+///
+/// 保护区默认覆盖最近十几条消息，而一条「截图 + 点击」就会占两条。只留最近 2 张：
+/// 模型验证上一步需要看上一张，更早的屏幕它已经点过，像素再重发只烧 token。
+/// 帧几何仍在服务端，旧坐标不会因为像素被丢掉而失效。
+const MAX_RETAINED_SCREENSHOTS: usize = 2;
+
+/// Drop the image payloads of **screenshots** beyond the newest few.
 ///
 /// # Why this exists
 ///
@@ -658,34 +687,75 @@ pub fn sanitise_observation(text: &str, cap: usize) -> String {
 /// live desktop frame from a file on disk. A result whose tool name cannot be
 /// recovered is left alone — this function's whole job is to be sure about what
 /// it is throwing away.
-fn drop_stale_tool_images(messages: &mut [ChatMessage], protect_from: usize) -> bool {
+fn drop_stale_tool_images(messages: &mut [ChatMessage]) -> bool {
     let names = tool_name_index(messages);
+    // 截图像素只留最近几张，**包括保护区里更早的批次**。
+    //
+    // 保护区的本意是「模型还没读过的结果不能删」。但截图进 `messages` 后每轮都
+    // 整段重发，而保护区默认盖住最近十几条——一次电脑控制会话可以在预算估算远
+    // 低于阈值时，把几 MB 的旧图像素反复发给模型。
+    //
+    // 当前这一批（模型还没读过）整组保留。再往前只留 `MAX_RETAINED_SCREENSHOTS - 1`
+    // 张，供它对照上一步。早年这里还收一个 `protect_from` 参数，但保护区按条数算、
+    // 像素按张数算，两者口径不同，混用只会让「留几张」变得不可预测——直接删掉。
+    let current_batch = last_tool_call_group_start(messages);
+    let screenshot_images: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, msg)| *i < current_batch && is_screenshot_image(msg, &names))
+        .map(|(i, _)| i)
+        .collect();
+    let keep_older = MAX_RETAINED_SCREENSHOTS.saturating_sub(1);
+    let drop_until = screenshot_images.len().saturating_sub(keep_older);
+    let drop_ids: std::collections::HashSet<usize> =
+        screenshot_images.into_iter().take(drop_until).collect();
+    if drop_ids.is_empty() {
+        return false;
+    }
     let mut changed = false;
     for (i, msg) in messages.iter_mut().enumerate() {
-        if i >= protect_from {
-            break;
-        }
-        let Some(MessageContent::Parts(parts)) = &msg.content else {
-            continue;
-        };
-        if !parts
-            .iter()
-            .any(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. }))
-        {
-            continue;
-        }
-        if tool_name_of(msg, &names) != "screenshot" {
+        if !drop_ids.contains(&i) {
             continue;
         }
         let text = msg.content_text();
         msg.content = Some(MessageContent::Text(format!(
-            "{text}\n[image payload dropped: this screenshot is no longer the newest one, so its \
-             pixels are not replayed. Coordinates from it are still valid (the frame's geometry \
-             is frozen on the server). Call `screenshot` again if you need to look at the screen.]"
+            "{text}\n[image payload dropped: only the newest {MAX_RETAINED_SCREENSHOTS} screenshots \
+             keep their pixels. Coordinates from this frame are still valid (its geometry is \
+             frozen on the server). Call `screenshot` again if you need to look at the screen.]"
         )));
         changed = true;
     }
     changed
+}
+
+/// 这条消息是不是「带像素的截图结果」。认不出工具名的一律不算。
+///
+/// # 为什么不能只认 `screenshot`
+///
+/// 批末那张验证图是**挂在动作结果上**的（`react::attach_computer_verification` 把
+/// 它贴到 `left_click` / `type` / `scroll` 这类工具的 tool_result 上），工具名因此
+/// 是 `left_click` 而不是 `screenshot`。只认 `screenshot` 的后果是：模型每批动作
+/// 攒下一张图，而回收函数**一张都不认**，像素永远留在 `messages` 里每轮整段重发
+/// ——「一批只回一张图 + 旧图像素回收」这轮优化被自己绕过，回归成最初那个「请求
+/// 体无界膨胀直到 provider 拒绝」的缺陷。
+///
+/// 所以判据是「电脑控制工具集里任何一个工具的结果带图」。`read` 读磁盘图片不在
+/// 这个集合里，仍然原样保留（见 [`read_images_are_never_treated_as_stale_screenshots`]）。
+fn is_screenshot_image(
+    msg: &ChatMessage,
+    names: &std::collections::HashMap<String, String>,
+) -> bool {
+    let Some(MessageContent::Parts(parts)) = &msg.content else {
+        return false;
+    };
+    if !parts
+        .iter()
+        .any(|p| matches!(p, crate::llm::ContentPart::ImageUrl { .. }))
+    {
+        return false;
+    }
+    let name = tool_name_of(msg, names);
+    name == "screenshot" || crate::tools::computer::is_computer_tool(name)
 }
 
 fn sweep_stale_tool_results(
@@ -983,7 +1053,8 @@ pub fn compress(
     enforce_per_message_cap(&mut messages, budget);
 
     // 0.1 Stale screenshot pixels, **unconditionally** — before the budget
-    //     early-return below.
+    //     early-return below. Only the newest few screenshots keep their pixels;
+    //     the current tool-call batch is never touched.
     //
     // WHY NOT INSIDE THE OVER-BUDGET PATH: image payloads are replayed on every
     // request, so the cost is paid even when the estimated token count is still
@@ -993,11 +1064,7 @@ pub fn compress(
     // without bound. Dropping them costs the model nothing it can still use —
     // the newest screenshot stays, and older frames' coordinates remain valid
     // because geometry is frozen server-side.
-    let image_protect_from = messages
-        .len()
-        .saturating_sub(cfg.min_reserved_messages.max(cfg.max_messages / 2))
-        .min(last_tool_call_group_start(&messages));
-    drop_stale_tool_images(&mut messages, image_protect_from);
+    drop_stale_tool_images(&mut messages);
 
     let raw = estimate_tokens(&messages, system_tokens, tools_tokens);
     let current = calibrate(&messages, raw, cal, system_tokens, tools_tokens);
@@ -1231,6 +1298,7 @@ mod tests {
         ToolCall {
             id: id.to_string(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: name.into(),
                 arguments: args.into(),
@@ -2043,6 +2111,50 @@ mod tests {
         assert_eq!(c.min_reserved_messages, 3); // max(3, 6/3)
     }
 
+    /// 【2026-12-29 报障：新版本任务卡半天】会话窗口和压缩预算必须是同一个数。
+    ///
+    /// 进度环读的是会话自己选的窗口（`context.json` 里的 `context_length`，
+    /// 用户选 1M 就显示 1M），而压缩此前只读全局 `settings.general.contextLength`
+    /// （默认 256K）。于是一个 1M 会话在 18.6 万 token 就被清扫，清扫后的占位符
+    /// 又逼模型把刚看过的文件重读一遍——报障会话 work-my81vpza 实测一轮累计
+    /// 输入 400 万 token，工具之间隔 20~160 秒，界面停在「正在为你寻找最佳答案」。
+    /// `for_window` 只换分母，比例和保留条数原样不动；0 及以下表示调用方没有
+    /// 会话选择，必须退回全局默认而不是把预算压到 1 token。
+    #[test]
+    fn for_window_rebases_the_budget_on_the_session_window() {
+        let g = crate::config::GeneralSettings::default();
+        let global = CompressionConfig::from_settings(&g);
+        let session = CompressionConfig::from_settings(&g).for_window(1_000_000);
+
+        assert_eq!(global.context_length, 256_000);
+        assert_eq!(session.context_length, 1_000_000);
+        // 1M 窗口的触发线必须明显高于 256K 的，否则「选了大窗口」等于没选。
+        assert!(
+            session.trigger_threshold() > global.trigger_threshold(),
+            "session {} vs global {}",
+            session.trigger_threshold(),
+            global.trigger_threshold()
+        );
+        // 只有分母变了：比例、保留条数、输出预留全部原样。
+        assert_eq!(session.ratio, global.ratio);
+        assert_eq!(session.target_ratio, global.target_ratio);
+        assert_eq!(session.reserved_output, global.reserved_output);
+        assert_eq!(session.max_messages, global.max_messages);
+        assert_eq!(session.min_reserved_messages, global.min_reserved_messages);
+
+        // 没有会话选择（0）或坏值（负）都不得把预算打穿。
+        assert_eq!(
+            CompressionConfig::from_settings(&g).for_window(0).context_length,
+            global.context_length
+        );
+        assert_eq!(
+            CompressionConfig::from_settings(&g)
+                .for_window(-1)
+                .context_length,
+            global.context_length
+        );
+    }
+
     // ─── /compact focus injection ───────────────────────────────────────────
     //
     // The focus used to be accepted, persisted, reported to the user as
@@ -2237,8 +2349,8 @@ mod tests {
             "old screenshot payloads must be dropped: {before_images} -> {after_images}"
         );
         assert!(
-            after_images > 0,
-            "the newest screenshots must survive: {after_images}"
+            after_images > 0 && after_images <= 2,
+            "only the newest two screenshots may survive: {after_images}"
         );
         // 替代文本必须说清发生了什么，否则模型会以为它还看得见那块屏幕。
         assert!(
@@ -2246,6 +2358,53 @@ mod tests {
                 .iter()
                 .any(|m| m.content_text().contains("image payload dropped")),
             "the model must be told the pixels are gone"
+        );
+        assert_pairing(&out.messages);
+    }
+
+    /// 挂在**动作结果**上的验证图同样必须被回收。
+    ///
+    /// WHY 这是本轮优化最隐蔽的自伤：「一批动作只回一张图」把验证图贴到 `left_click`
+    /// 这类工具的结果上，而回收函数原先只认 `screenshot`。于是模型每批攒一张图、
+    /// 回收函数一张都不认，像素永远留在 `messages` 里每轮整段重发——这轮优化的两个
+    /// 卖点（少发图 + 回收旧图）互相抵消，退回成最初「请求体无界膨胀直到 provider
+    /// 拒绝」的缺陷，而且没有任何报错。
+    #[test]
+    fn verification_images_attached_to_actions_are_reclaimed() {
+        let mut msgs = vec![ChatMessage::user("do things on the screen")];
+        // 10 组「点击 → 批末验证图」，验证图挂在 left_click 的结果上。
+        for i in 0..10 {
+            msgs.push(ChatMessage::assistant_with_tools(vec![call(
+                &format!("a{i}"),
+                "left_click",
+                "{\"coordinate\":[10,10]}",
+            )]));
+            msgs.push(shot_result(&format!("a{i}"), "left_click dispatched"));
+        }
+        let before: usize = msgs
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        assert_eq!(before, 10);
+
+        let out = compress(
+            msgs,
+            &cfg(),
+            500,
+            2_000,
+            &Calibration::default(),
+            false,
+            None,
+        );
+
+        let after: usize = out
+            .messages
+            .iter()
+            .filter(|m| m.content.as_ref().map(|c| c.has_images()).unwrap_or(false))
+            .count();
+        assert!(
+            after > 0 && after <= 2,
+            "挂在动作上的验证图同样只留最近两张: {before} -> {after}"
         );
         assert_pairing(&out.messages);
     }

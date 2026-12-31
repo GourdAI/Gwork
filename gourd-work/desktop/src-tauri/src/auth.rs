@@ -2269,14 +2269,18 @@ pub async fn auth_self(app: tauri::AppHandle) -> Result<serde_json::Value, Strin
 /// 不是错误。响应信封由 `authorized_get` 解包，前端拿到的是 data 本体。
 #[tauri::command]
 pub async fn auth_subscription_plans(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    state_of(&app)?.authorized_get("/api/subscription/plans").await
+    state_of(&app)?
+        .authorized_get("/api/subscription/plans")
+        .await
 }
 
 /// 当前用户订阅：`GET /api/subscription/self`。
 /// data = { billing_preference, subscriptions, all_subscriptions }。
 #[tauri::command]
 pub async fn auth_subscription_self(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    state_of(&app)?.authorized_get("/api/subscription/self").await
+    state_of(&app)?
+        .authorized_get("/api/subscription/self")
+        .await
 }
 
 /// 支付方式开关：`GET /api/user/topup/info`。用于决定套餐页展示哪些在线支付。

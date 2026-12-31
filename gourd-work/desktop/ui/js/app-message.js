@@ -95,26 +95,34 @@ function appendUserMessage(sess, text, imageDataUrls, fileAttachments, createdAt
             && document.contains(sess.container)) scrollToBottom(true);
 }
 
-/* 用户消息气泡的复制按钮绑定：正文来源统一为 .user-msg-text 的 data-md-raw（原始 Markdown），
-   无该属性时（旧数据/异常）回退到渲染后的 innerText。appendUserMessage 与 appendSteerNote 共用。 */
-function bindUserMsgCopyBtn(btn, bubble) {
-    if (!btn || !bubble) return;
-    $(btn).on('click', function() {
-        var txtEl = $(bubble).find('.user-msg-text')[0];
-        var md = txtEl ? (txtEl.getAttribute('data-md-raw') || txtEl.innerText) : '';
-        if (navigator.clipboard) {
-            navigator.clipboard.writeText(md).then(function() {
-                $(btn).addClass('copied');
-                btn.innerHTML = OK_SVG;
-                setTimeout(function() {
-                    $(btn).removeClass('copied');
-                    btn.innerHTML = COPY_SVG;
-                }, 1500);
-            }).catch(function() {});
-        }
-    });
+/* 用户消息气泡的复制按钮：正文来源统一为 .user-msg-text 的 data-md-raw（原始 Markdown），
+   无该属性时（旧数据/异常）回退到渲染后的 innerText。appendUserMessage 与 appendSteerNote 共用。
+
+   【2026-12-30 内存治理】不再给每个按钮挂一份监听器：点击由 app-event-delegate.js
+   在 document 上统一委托（实测 jsEventListeners 2,479 → 17,792，这类「每行/每卡一份」
+   的绑定是主因）。本函数保留为**动作实现**，委托层按 .user-copy-btn 派发；
+   bubble 从按钮反查，不再靠闭包钉住整条引用链。 */
+function userMsgCopy(btn) {
+    if (!btn) return;
+    var bubble = $(btn).closest('.user-msg-col')[0] || $(btn).closest('.msg-row')[0];
+    if (!bubble) return;
+    var txtEl = $(bubble).find('.user-msg-text')[0];
+    var md = txtEl ? (txtEl.getAttribute('data-md-raw') || txtEl.innerText) : '';
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(md).then(function() {
+            $(btn).addClass('copied');
+            btn.innerHTML = OK_SVG;
+            setTimeout(function() {
+                $(btn).removeClass('copied');
+                btn.innerHTML = COPY_SVG;
+            }, 1500);
+        }).catch(function() {});
+    }
 }
+/* 旧调用面保留为无操作：绑定已由全局委托承担（两处建行代码仍调它）。 */
+function bindUserMsgCopyBtn(btn, bubble) { /* 委托层接管，见 app-event-delegate.js */ }
 window.bindUserMsgCopyBtn = bindUserMsgCopyBtn;
+window.userMsgCopy = userMsgCopy;
 
 /* 从会话内相对路径（uploads/xxx）取展示名：去掉目录前缀，非法形态原样返回。
    反斜杠兜底：路径可能来自 Windows 端上报或后端拼接，只按 '/' 切会带出整段目录。 */
@@ -710,7 +718,8 @@ function appendSteerNote(sess, item) {
     // 复制按钮与正常发送同口径：取 .user-msg-text 的 data-md-raw
     bindUserMsgCopyBtn($(row).find('.user-copy-btn')[0], bubble);
 
-    addImageLightbox(bubble);
+    /* 游离按需回放不碰活动会话的图片灯箱；移入真实容器后可按该行补绑。 */
+    if (!sess._isolatedReplay) addImageLightbox(bubble);
     $(renderRoot(sess)).append(row);
 
     var canMeasure = !isDetachedRenderTarget(sess);
@@ -889,64 +898,10 @@ function ensureAssistantBubble(sess) {
             sess._insSeq = (sess._insSeq || 0) + 1;
             sess.currentBubbleEl.setAttribute('data-ins-seq', String(sess._insSeq));
         }
-        var copyBtn = $(row).find('.copy-btn')[0];
-        // 复制目标为「最终答案」：统一从 .md-content 的 data-md-raw 读取。
-        // 历史消息与流式结束后后端写入的最终答案都带该属性；流式接收过程中不写，故复制不到中间片段。
-        // 无 data-md-raw 时（旧数据/异常）回退到尾部首个非空块的 innerText。
-        var bubbleEl = $(row).find('.msg-bubble')[0];
-        $(copyBtn).on('click', function() {
-            var md = '';
-            var blocks = $(bubbleEl).children('.md-content');
-            for (var bi = blocks.length - 1; bi >= 0; bi--) {
-                var raw = blocks[bi].getAttribute('data-md-raw');
-                if (raw != null && raw.trim()) { md = raw; break; }
-            }
-            if (!md) {
-                for (var bj = blocks.length - 1; bj >= 0; bj--) {
-                    var t = blocks[bj].innerText || '';
-                    if (t.trim()) { md = t; break; }
-                }
-            }
-            if (navigator.clipboard) {
-                navigator.clipboard.writeText(md).then(function() {
-                    $(copyBtn).addClass('copied');
-                    copyBtn.innerHTML = OK_SVG;
-                    setTimeout(function() {
-                        $(copyBtn).removeClass('copied');
-                        copyBtn.innerHTML = COPY_SVG;
-                    }, 1500);
-                }).catch(function() {});
-            }
-        });
-        // 重新运行 / 继续运行：复用后端已有的 /rerun、/continue 命令。
-        // rerun：删除同一 runId 的所有 AI 消息行（旧回复），新回复流式渲染到新气泡，与后端回退保持一致。
-        // continue：保留当前气泡，新内容自然追加到新气泡，呈现“接着往下写”的效果。
-        var rerunBtn = $(row).find('.rerun-btn')[0];
-        var continueBtn = $(row).find('.continue-btn')[0];
-        function triggerCommand(cmd, removeRow) {
-            if (sess.sessionId !== activeSessionId) return;
-            if (sess.isStreaming) return;
-            if (typeof sendCommandSilent !== 'function') return;
-            sendCommandSilent(cmd, function() {
-                if (removeRow) {
-                    // 删除同一 runId 的所有元素（消息行、工具卡片、思考块等）
-                    var runId = row.getAttribute('data-run-id');
-                    if (runId) {
-                        // 删除所有具有相同 runId 的元素
-                        $(sess.container).find('[data-run-id="' + runId + '"]').remove();
-                    } else {
-                        // 兼容旧数据：如果没有 runId，只删除当前行
-                        $(row).remove();
-                    }
-                    // 重置会话状态
-                    sess.currentBubbleEl = null;
-                    sess.thinkingBlockEl = null;
-                    sess.pendingToolCard = null;
-                }
-            });
-        }
-        if (rerunBtn) $(rerunBtn).on('click', function() { triggerCommand('/rerun', true); });
-        if (continueBtn) $(continueBtn).on('click', function() { triggerCommand('/continue', false); });
+        /* 【2026-12-30 内存治理】复制 / 重新运行 / 继续运行三个按钮不再各挂一份监听器
+           （每个助手行 3 个 × 上千行 = 上万监听器，且闭包钉住 row/bubbleEl/sess）。
+           点击由 app-event-delegate.js 在 document 上统一委托，动作实现见
+           assistantCopy / assistantCommand（本文件下方，按 .copy-btn/.rerun-btn/.continue-btn 派发）。 */
         // 流式输出过程中隐藏复制按钮，待 finishStream 收尾后再显示；
         // 非流式（历史加载）保持原有显示逻辑。
         if (sess.isStreaming) {
@@ -959,6 +914,74 @@ function ensureAssistantBubble(sess) {
     }
     return sess.currentBubbleEl;
 }
+
+/* ===== 助手行动作（全局委托的动作实现，见 app-event-delegate.js） ===== */
+
+/* 复制目标为「最终答案」：统一从 .md-content 的 data-md-raw 读取。
+   历史消息与流式结束后后端写入的最终答案都带该属性；流式接收过程中不写，故复制不到中间片段。
+   无 data-md-raw 时（旧数据/异常）回退到尾部首个非空块的 innerText。 */
+function assistantCopy(btn) {
+    if (!btn) return;
+    var row = $(btn).closest('.msg-row')[0];
+    if (!row) return;
+    var bubbleEl = $(row).find('.msg-bubble')[0];
+    if (!bubbleEl) return;
+    var md = '';
+    var blocks = $(bubbleEl).children('.md-content');
+    for (var bi = blocks.length - 1; bi >= 0; bi--) {
+        var raw = blocks[bi].getAttribute('data-md-raw');
+        if (raw != null && raw.trim()) { md = raw; break; }
+    }
+    if (!md) {
+        for (var bj = blocks.length - 1; bj >= 0; bj--) {
+            var t = blocks[bj].innerText || '';
+            if (t.trim()) { md = t; break; }
+        }
+    }
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(md).then(function() {
+            $(btn).addClass('copied');
+            btn.innerHTML = OK_SVG;
+            setTimeout(function() {
+                $(btn).removeClass('copied');
+                btn.innerHTML = COPY_SVG;
+            }, 1500);
+        }).catch(function() {});
+    }
+}
+window.assistantCopy = assistantCopy;
+
+/* 重新运行 / 继续运行：复用后端已有的 /rerun、/continue 命令。
+   rerun：删除同一 runId 的所有 AI 消息行（旧回复），新回复流式渲染到新气泡，与后端回退保持一致。
+   continue：保留当前气泡，新内容自然追加到新气泡，呈现"接着往下写"的效果。
+   会话由按钮反查（sessionOfNode），活动态/流式态守卫与原实现逐条一致。 */
+function assistantCommand(btn, cmd) {
+    if (!btn) return;
+    var row = $(btn).closest('.msg-row')[0];
+    if (!row) return;
+    var sess = (typeof sessionOfNode === 'function') ? sessionOfNode(row) : null;
+    if (!sess) return;
+    if (sess.sessionId !== activeSessionId) return;
+    if (sess.isStreaming) return;
+    if (typeof sendCommandSilent !== 'function') return;
+    var removeRow = (cmd === '/rerun');
+    sendCommandSilent(cmd, function() {
+        if (!removeRow) return;
+        // 删除同一 runId 的所有元素（消息行、工具卡片、思考块等）
+        var runId = row.getAttribute('data-run-id');
+        if (runId) {
+            $(sess.container).find('[data-run-id="' + runId + '"]').remove();
+        } else {
+            // 兼容旧数据：如果没有 runId，只删除当前行
+            $(row).remove();
+        }
+        // 重置会话状态
+        sess.currentBubbleEl = null;
+        sess.thinkingBlockEl = null;
+        sess.pendingToolCard = null;
+    });
+}
+window.assistantCommand = assistantCommand;
 
 /* ===== 共享流式渲染核心（主线路与智能体卡片共用） =====
    holder 抽象：主线路以 sess 自身为 holder（currentBubbleEl/thinkingBlockEl 等字段直接挂在 sess 上），
@@ -984,14 +1007,20 @@ function createThinkingBlockEl(sess) {
         /* 灰底内容块与工具输出同族（.thinking-inner-out ↔ .tool-plain-out）：
            思考展开不再是无底色裸文本（2026-11 用户报「工具展开有阴影块，思考没有」）。 */
         + '<div class="thinking-block-body"><div class="thinking-inner-out"><div class="md-content"></div></div></div>';
-    $(block).find('.thinking-block-header').on('click', function() {
-        $(block).toggleClass('expanded');
-        /* 【DOM 停泊】展开 → 还原正文；收起 → 把正文收成字符串（省节点）。必须早于下面的重测。 */
-        if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(block);
-        notifyBatchWindowResize(block);   // 思考卡体展开/收起同样触发批次窗重测
-    });
+    /* 【2026-12-30 内存治理】展开/收起改由 app-event-delegate.js 全局委托派发到
+       thinkingToggle（动作实现见本文件），不再每块挂一份监听器。 */
     return block;
 }
+
+/* 思考块展开/收起（委托动作）：切类 → DOM 停泊同步 → 批次窗重测，顺序与原实现一致。 */
+function thinkingToggle(block) {
+    if (!block) return;
+    $(block).toggleClass('expanded');
+    /* 【DOM 停泊】展开 → 还原正文；收起 → 把正文收成字符串（省节点）。必须早于下面的重测。 */
+    if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(block);
+    notifyBatchWindowResize(block);   // 思考卡体展开/收起同样触发批次窗重测
+}
+window.thinkingToggle = thinkingToggle;
 
 /* ===== 折叠态单行摘要（零点击可读）=====
    为何必要：默认简化模式下卡体是折叠的，且折叠时卡体根本不构建 DOM（见 setToolBodyPending），
@@ -1178,13 +1207,80 @@ function followHolderBody(h) {
     followAgentCardBody(h.bodyEl, h);
 }
 
+/* ===== 智能体卡动作（全局委托的动作实现，见 app-event-delegate.js） ===== */
+
+function agentCardToggle(card) {
+    if (!card) return;
+    $(card).toggleClass('expanded');
+    notifyBatchWindowResize(card);
+}
+window.agentCardToggle = agentCardToggle;
+
+/* 卡体滚动：用户主动向上翻看时停止自动跟随（写入各智能体自身状态，并行互不污染）。
+   判据必须是【真实向上滚动】而非 gap>60，理由见建卡处注释（置底/内容增长都会拉大 gap，
+   用距离判据会自锁成「卡内不再加载任何消息」）。 */
+function agentBodyScroll(bodyEl) {
+    if (!bodyEl) return;
+    var agentState = bodyEl._agentState;
+    if (!agentState) return;
+    var top = bodyEl.scrollTop;
+    var prev = agentState._lastBodyScrollTop == null ? top : agentState._lastBodyScrollTop;
+    agentState._lastBodyScrollTop = top;
+    var gap = bodyEl.scrollHeight - top - bodyEl.clientHeight;
+    // 已在底部附近（含用户主动滚回底部）：无条件恢复跟随。
+    if (gap <= 60) { agentState.bodyUserScrolledUp = false; return; }
+    // 仅当位置真的往上走了，才认定为用户在翻看历史内容。
+    if (top < prev) agentState.bodyUserScrolledUp = true;
+}
+window.agentBodyScroll = agentBodyScroll;
+
+/* 通用「切 expanded 类」动作（并行批次组标题用）。 */
+function toggleExpanded(el) {
+    if (el) $(el).toggleClass('expanded');
+}
+window.toggleExpanded = toggleExpanded;
+
 /* 在 holder 上确保 thinking-block。正文指针推进逻辑（主线路与智能体一致）：
    当前正文容器已有内容（含缓冲中待渲染内容）时先收敛并新开正文容器，新思考块落在旧正文之后、
    后续正文落在思考块之后；无内容时思考块就当前位置、复用当前正文容器。
    opts.placeFresh(freshMd)：新正文容器落点；opts.placeBlock(block, pointerEl)：思考块落点
    （pointerEl 为当前正文容器，可能为 null）。 */
 function ensureThinkingBlockCore(sess, h, opts) {
-    if (h.thinkingBlockEl) return h.thinkingBlockEl;
+    if (h.thinkingBlockEl) {
+        /* 后台 agent_start 可以在主思考仍流式输出时推进正文指针。此时不能立刻
+           finishThinkingBlockCore：app-streaming 对后台帧刻意不收敛主思考，插卡
+           不能绕过这道保护而把「正在思考」提前改成「思考完成」。
+           但旧块仍停在卡前，下一次主 reason 也绝不能继续写回那里。真正续写时
+           再收口旧块，随后走下方正常新建流程，把新块落到卡后的当前正文指针旁。 */
+        var activeBlock = h.thinkingBlockEl;
+        var activePointer = h.currentBubbleEl;
+        var activeParent = activeBlock.parentNode;
+        if (activePointer && activeParent && activePointer.parentNode === activeParent) {
+            var siblings = activeParent.children || [];
+            var blockAt = Array.prototype.indexOf.call(siblings, activeBlock);
+            var pointerAt = Array.prototype.indexOf.call(siblings, activePointer);
+            var crossedAgent = false;
+            if (blockAt >= 0 && pointerAt > blockAt) {
+                for (var bi = blockAt + 1; bi < pointerAt; bi++) {
+                    var between = siblings[bi];
+                    if (between && between.classList && between.classList.contains('agent-card')) {
+                        crossedAgent = true;
+                        break;
+                    }
+                }
+            }
+            if (crossedAgent) {
+                finishThinkingBlockCore(sess, h);
+                // 智能体是真实时序边界，卡后思考不得在五秒窗口内搬回卡前复用。
+                h._lastFinishedThinkingBlockEl = null;
+                h._thinkingInterruptedByAction = true;
+            } else {
+                return activeBlock;
+            }
+        } else {
+            return activeBlock;
+        }
+    }
     // 交错思考复用窗口：模型在同一 run 内交替产出思考与正文（interleaved thinking，
     // 真实会话实测单 run 21 次 reason/text 切换）时，每段正文都会收敛思考块并推进正文指针，
     // 下一段思考又新开块——UI 被撕成「N 个思考完成条 + N 段正文碎片」的交替矩阵（用户截图现象）。
@@ -1204,6 +1300,11 @@ function ensureThinkingBlockCore(sess, h, opts) {
                掉到灰底块之外（裸文本贴左缘）。 */
             if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.restore(reused);
             h.thinkingBodyWrapEl = $(reused).find('.thinking-block-body')[0];
+            /* 滚动委托按 wrap._thinkingHolder 反查写入对象，故**复用路径也必须打标**。
+               新建路径打的标只覆盖那一次；复用块可能来自另一 holder（跨卡检测后另起、
+               或历史块被本轮重新激活），不重打就会把「用户已上翻」写进上一个 holder，
+               本轮的自动跟随判定失效（表现为思考区不再跟随或跟随停不下来）。 */
+            if (h.thinkingBodyWrapEl) h.thinkingBodyWrapEl._thinkingHolder = h;
             // 旧体的增量渲染器已在 finish() 里全量收敛并释放 buf：再 append 会清空已渲染内容
             // 重来（createStreamMd 的 !active 重置分支）。故新思考段落在同块体内的新 md-content：
             // 视觉上仍是一个思考块，上段内容保留在上、新段流式续在下。
@@ -1262,17 +1363,27 @@ function ensureThinkingBlockCore(sess, h, opts) {
     h.thinkingBlockEl = block;
     h.thinkingBodyMdEl = $(block).find('.thinking-block-body .md-content')[0];
     h.thinkingBodyWrapEl = $(block).find('.thinking-block-body')[0];
-    // 监听思考区域滚动：判断用户是否主动向上翻看（写入 holder 自身，主线路与各智能体独立、互不污染）
-    $(h.thinkingBodyWrapEl).on('scroll', function() {
-        var gap = h.thinkingBodyWrapEl.scrollHeight - h.thinkingBodyWrapEl.scrollTop - h.thinkingBodyWrapEl.clientHeight;
-        h.thinkingUserScrolledUp = gap > 60;
-    });
+    /* 思考区域滚动（判断用户是否主动向上翻看）改由 app-event-delegate.js 在 document
+       捕获阶段统一收（scroll 不冒泡），动作实现 thinkingBodyScroll 按 holder 反查。
+       口径不变：写入 holder 自身，主线路与各智能体独立、互不污染。 */
+    if (h.thinkingBodyWrapEl) h.thinkingBodyWrapEl._thinkingHolder = h;
     h.thinkingBuffer = '';
     resetThinkingPreview(h);   // 与上一行严格配对：新建思考块，跟踪器从空开始
     var currentTimerSpan = $(block).find('.thinking-current-timer')[0];
     startThinkingTimer(h, 'thinkingBlockTimerId', 'thinkingBlockStartTime', currentTimerSpan);
     return h.thinkingBlockEl;
 }
+
+/* 思考体滚动（委托动作，捕获阶段派发）：距底 >60px 视为用户主动上翻，停止自动跟随。
+   holder 由建块时打的 _thinkingHolder 反查 —— 与原闭包同一个对象，主线/各智能体互不污染。 */
+function thinkingBodyScroll(wrap) {
+    if (!wrap) return;
+    var h = wrap._thinkingHolder;
+    if (!h) return;
+    var gap = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight;
+    h.thinkingUserScrolledUp = gap > 60;
+}
+window.thinkingBodyScroll = thinkingBodyScroll;
 
 /* 收敛 holder 的 thinking-block（主线路与智能体卡片共用） */
 function finishThinkingBlockCore(sess, h) {
@@ -1454,6 +1565,10 @@ function advanceBodyPointer(sess, h, insertFresh) {
     insertFresh(freshMd);
     h.currentBubbleEl = freshMd;
     if (staleMd && staleMd !== freshMd && isVisuallyEmptyMd(staleMd)) $(staleMd).remove();
+    /* 已经收敛的思考在指针交接后仍挂在上一个正文之前。只清「可复用引用」，
+       保留 holder 上已运行的 thinkingBlockEl：后台智能体不得提前结束主思考；
+       下一次 reason 会由 ensureThinkingBlockCore 检测跨卡并在新位置另起一块。 */
+    h._lastFinishedThinkingBlockEl = null;
 }
 
 function ensureThinkingBlock(sess) {
@@ -1538,8 +1653,7 @@ function insertBeforeActions(sess, el) {
 }
 
 /* 运行态批次折叠接线（app-turn-display.js 统一模块）：过程行落 DOM 后归入当前批次盖子。
-   【Qoder 多折叠组】智能体卡（.agent-card）是批次边界：落 DOM 即把当前运行批次收口
-   （成员折叠成「执行工具 N 次」组），其后的过程行开新盖子。
+   【2026-12 用户拍板】智能体卡与思考/工具同为过程行，落入当前批次，不再单独切断。
    【空壳不是边界 · code review 修复】.md-content 在这里【不】收口：本接线点收到的
    md 全部是 advanceBodyPointer 指针推进插的【空壳】（真正文 chunk 写进既有壳、不走
    insertBeforeActions），每个 action_end 都推进一次指针 —— 若空壳也收口，一轮 4 个
@@ -1554,8 +1668,8 @@ function noteBatchInsert(sess, el) {
                 /* 【交互卡边界 · 2026-11 用户报障「只要展示 HITL/智能体这两个，页面就会错乱」】
                    待审批 HITL 卡带 .tool-card 类，若走下方 noteProcessInsert 会被当成
                    过程行收进批次成员 → 批次收口时审批按钮随成员隐藏；问答记录同理被吞。
-                   二者是等用户拍板 / 已拍板的交互边界：收口当前运行批次、自身永不进成员，
-                   与 .agent-card 同口径（模块内 isInteractiveCard 单一判定源）。
+                   二者是等用户拍板 / 已拍板的交互边界：收口当前运行批次、自身永不进成员
+                   （模块内 isInteractiveCard 单一判定源）。智能体卡已改与思考/工具同组。
                    【codereview 修复】宿主判定必须与模块 noteProcessInsert 的白名单一致
                    （msg-bubble + agent-card-body）：旧写法只认 msg-bubble，卡内待审批卡
                    （子代理派发需授权工具）会在此提前 return，既不收口卡内 running 盖子、
@@ -1565,13 +1679,7 @@ function noteBatchInsert(sess, el) {
                     window.GourdTurnBatch.noteProcessInsert(sess, el);
                     return;
                 }
-                if (el.classList.contains('agent-card')) {
-                    var bubble = el.parentNode;
-                    if (bubble && bubble.classList && bubble.classList.contains('msg-bubble')) {
-                        window.GourdTurnBatch.closeBatchFor(bubble);
-                    }
-                    return;
-                }
+                /* 智能体卡不再是批次边界：落到下方 noteProcessInsert，与思考/工具同一套归组。 */
             }
             window.GourdTurnBatch.noteProcessInsert(sess, el);
         }
@@ -2229,7 +2337,7 @@ function ensureBatchGroup(sess, meta, insertAgentBody) {
         + '<span class="tool-status-icon loading"></span>'
         + '</div>'
         + '<div class="batch-tool-items"></div>';
-    $(group).find('.tool-batch-header').on('click', function() { $(group).toggleClass('expanded'); });
+    /* 并行批次组标题的展开/收起改由全局委托派发（.tool-batch-header → toggleExpanded）。 */
     if (insertAgentBody) {
         $(insertAgentBody).append(group);
         followAgentCardBody(insertAgentBody, findAgentStateByBody(sess, insertAgentBody));
@@ -2760,23 +2868,27 @@ function setToolBodyPending(cardEl, sess, toolName, text, args, meta, failed) {
     ensureToolCardBody(cardEl);
 }
 
-/* 工具卡折叠开关的统一绑定：切类后必须补一次构建，否则懒构建的卡展开是空的。
+/* 工具卡折叠开关：切类后必须补一次构建，否则懒构建的卡展开是空的。
    为何抽函数：四处建卡路径（骨架卡 / 批量兜底卡 / 正式卡 / HITL 卡）原本各写一份内联 toggle，
    任一处漏补 ensureToolCardBody 就会出现「点开是空的」，且漏的那处很难被测到。
-   注：本函数是【定义在 updateToolCardContent 之后】的普通函数声明，而 createToolCardShell
-   在它之前就调用了——同属一个 IIFE 作用域，函数声明整体提升，运行期安全。 */
-function bindToolCardToggle(card) {
-    $(card).find('.tool-card-header').on('click', function() {
-        $(card).toggleClass('expanded');
-        /* 【DOM 停泊】展开 → 还原正文；收起 → 正文收成字符串。放在 ensureToolCardBody 之前：
-           已构建过的卡还原的是原 HTML（无需重建），未构建过的卡这里仍是空体。 */
-        if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(card);
-        ensureToolCardBody(card);
-        /* 【滚动窗重测】卡体展开/收起改变成员高度：closed 批次窗没有流式触发源，
-           不补这一次重测，clip/overflow/负 margin 全按旧几何裁（内容被裁/重叠）。 */
-        notifyBatchWindowResize(card);
-    });
+
+   【2026-12-30 内存治理】绑定改由 app-event-delegate.js 全局委托（.tool-card-header
+   → toolCardToggle），四处建卡路径不再各挂一份监听器。动作实现仍是这一份，
+   「切类 → 停泊同步 → 懒构建 → 批次窗重测」的顺序一字未改。 */
+function toolCardToggle(card) {
+    if (!card) return;
+    $(card).toggleClass('expanded');
+    /* 【DOM 停泊】展开 → 还原正文；收起 → 正文收成字符串。放在 ensureToolCardBody 之前：
+       已构建过的卡还原的是原 HTML（无需重建），未构建过的卡这里仍是空体。 */
+    if (window.GourdDomPark && window.GourdDomPark.supported) window.GourdDomPark.syncMember(card);
+    ensureToolCardBody(card);
+    /* 【滚动窗重测】卡体展开/收起改变成员高度：closed 批次窗没有流式触发源，
+       不补这一次重测，clip/overflow/负 margin 全按旧几何裁（内容被裁/重叠）。 */
+    notifyBatchWindowResize(card);
 }
+window.toolCardToggle = toolCardToggle;
+/* 旧调用面保留为无操作（四处建卡代码仍调它）：绑定已由全局委托承担。 */
+function bindToolCardToggle(card) { /* 委托层接管，见 app-event-delegate.js */ }
 
 /* 成员高度变化（卡体展开/收起）后通知所属批次窗重测。
    盖子 = 成员上方最近的 .turn-batch-header 直接兄弟；无盖子时 no-op。
@@ -3459,9 +3571,17 @@ function appendAgentResultSummary(cardEl, chunk) {
 
    卡片不存在时返回 false（非陈旧）：agent_start 的常态就是「还没建房」，此时必须保持原有
    行为；同理任一侧缺 run 信息（旧帧、历史回放）也返回 false，宁可按旧行为走也不误杀正常收敛。 */
-function isStaleAgentFrame(sess, args) {
+function isStaleAgentFrame(sess, args, frame) {
     var active = sess && (sess.activeRunId || sess.currentRunId);
-    if (!sess || !active || !args || !sess.agentCards) return false;
+    if (!sess || !active || !args || sess._replaying) return false;
+    var frameType = (frame && frame.type) || args.type;
+    if (frameType === 'agent_start') {
+        /* 正常 start 尚未建房；实时帧且显式属于旧 run 时，本地无卡也必须
+           判陈旧，不能按「首次 start」切开新一轮正文。 */
+        var frameRunId = (frame && frame.runId) || args.runId;
+        return !!(sess.activeRunId && frameRunId && frameRunId !== sess.activeRunId);
+    }
+    if (!sess.agentCards) return false;
     var agentName = args.agentName;
     var agentDesc = (args.description != null) ? args.description : ((args.agentDesc != null) ? args.agentDesc : '');
     var key = args.invocationId || (agentName ? agentName + ':' + agentDesc : '');
@@ -3521,7 +3641,25 @@ function updateAgentProgress(sess, chunk) {
     var desc = chunk.text || (chunk.args && chunk.args.description) || '';
     var invocationId = chunk.args && chunk.args.invocationId;
     var agentId = invocationId || (agentName + ':' + desc);
-            
+    var frameType = isStart ? 'agent_start' : 'agent_end';
+    if (!chunk.type) chunk.type = frameType;
+
+    /* 开始帧按 invocationId 幂等：断线续帧 / 回放与实时交接都可能重复投递 start。
+       重复 start 只能复用已有卡及其输出状态，不能再推进主正文、覆盖 agentState，
+       否则旧卡永久 loading，后续子代理内容也会落进一张重复的新卡。 */
+    if (isStart && sess.agentCards && sess.agentCards[agentId]) return;
+    /* 显式旧 run 的迟到 start 在卡片已回收时没有可更新对象，必须整体忽略；
+       只跳过指针推进仍会造出一张附着错误 run 的新卡。后台任务跨 run 生存，
+       不走这条只适用于前台生命周期的丢弃规则。 */
+    var isBgAgentFrame = chunk.background === true || !!(chunk.args && chunk.args.background);
+    if (isStart && !isBgAgentFrame && isStaleAgentFrame(sess, chunk.args, chunk)) return;
+    /* 只有 end 帧登记「已消费」。start 幂等已由上面的 agentCards 判活覆盖；若把 start 也
+       记进来，一次 start 建卡后该键就永久命中，任何**合法的重建**（DOM 卸载后重挂、
+       end 删掉活跃登记后同 invocationId 的续帧/回放补卡）都会被这条判重吞掉。 */
+    var agentFrameKey = (chunk.runId || sess.currentRunId || '') + '|' + frameType + '|' + agentId;
+    if (!sess._handledAgentFrames) sess._handledAgentFrames = Object.create(null);
+    if (!isStart && sess._handledAgentFrames[agentFrameKey]) return;
+
     // agent_end：查找已有容器并更新
     if (!isStart) {
         if (sess.agentCards && sess.agentCards[agentId]) {
@@ -3576,7 +3714,7 @@ function updateAgentProgress(sess, chunk) {
                helper 恒返回 false（卡片不存在→保守不拦）——整个修复静默失效，而所有单测
                依然绿，因为单测不会走这段删除顺序。真实浏览器探针正是撞在这里：
                trace 显示 isStaleAgentFrame 第一次 true、第二次 false，而决定重建的是第二次。 */
-            var agentCardStaleRun = isStaleAgentFrame(sess, chunk.args);
+            var agentCardStaleRun = isStaleAgentFrame(sess, chunk.args, chunk);
 
             /* 【方案A · 卡内批次收口】agent_end 收卡前把卡体内 running 盖子定格为
                closed（成员折叠成「执行工具 N 次」组）。与 purgeEmptyMdBlocks 同一
@@ -3588,6 +3726,20 @@ function updateAgentProgress(sess, chunk) {
             } catch (e) { /* 展示增强 */ }
 
             $(existCard).removeClass('agent-card-streaming');
+            /* 【批次成员重算 · 2026-12-30】运行中标记摘除 → memberKeepsVisible 失效，
+               该卡应回归正常折叠；但上面 closeBatchFor 跑在摘类【之前】（当时还豁免），
+               不重算就会留下「永久常驻」的智能体卡。纯展示增强，异常静默。 */
+            try {
+                if (window.GourdTurnBatch && window.GourdTurnBatch.refreshMemberVisibility) {
+                    window.GourdTurnBatch.refreshMemberVisibility(existCard);
+                }
+            } catch (e) { /* 展示增强 */ }
+            /* 登记「本 end 已消费」必须在**复用已有卡的这条早退路径**上就写下：
+               正常收卡走的正是本分支（末尾 return），只在函数尾部登记等于永不登记，
+               迟到的重复 end 会因为没有登记而落到下方补建分支，造出一张多余的完成卡。 */
+            sess._handledAgentFrames[agentFrameKey] = true;
+            var reusedKeys = Object.keys(sess._handledAgentFrames);
+            if (reusedKeys.length > 256) delete sess._handledAgentFrames[reusedKeys[0]];
             delete sess.agentCards[agentId];
             if (sess.agentStates) delete sess.agentStates[agentId];
             
@@ -3620,10 +3772,18 @@ function updateAgentProgress(sess, chunk) {
                三重破坏（reasonBuffer 清空 / 渲染器分叉 / 正文撕裂）在后台子代理上原样复现。 */
             var isBgEndFrame = chunk.background === true || (chunk.args && chunk.args.background === true);
             if (!isBgEndFrame && !agentCardStaleRun) {
-                var newMdAfter = $('<div>').addClass('md-content')[0];
-                insertBeforeActions(sess, newMdAfter);
-                sess.currentBubbleEl = newMdAfter;
-                sess.reasonBuffer = '';
+                /* start 已把正文指针推进到卡后。该指针若仍是**在位且视觉为空**的壳，
+                   end 必须原样复用：再推进一层会在同一张卡后叠出第二个空 md，并让
+                   「卡 → 正文」的锚点在每次收卡时漂移一次。只有指针已被写脏、已被摘走
+                   （游离）或压根不存在时才重建，且统一走指针推进以收敛旧正文、
+                   禁止后续思考跨卡复用。 */
+                var keepMd = sess.currentBubbleEl;
+                var reusable = keepMd && keepMd.parentNode && isVisuallyEmptyMd(keepMd);
+                if (!reusable) {
+                    advanceBodyPointer(sess, sess, function(newMdAfter) {
+                        insertBeforeActions(sess, newMdAfter);
+                    });
+                }
             }
 
             // 清除该智能体的活跃状态（仅清自己，不影响并行的其他智能体；
@@ -3654,23 +3814,44 @@ function updateAgentProgress(sess, chunk) {
     
     var statusClass = isStart ? 'loading' : 'done';
     var argsHtml = desc ? '<span class="tool-args">' + escapeHtml(desc) + '</span>' : '';
+    /* 头部顺序与思考/工具行对齐：类型图标 → 标签 → 名称/摘要 → 行尾状态点。
+       旧顺序是「状态点在图标左侧」，智能体行看起来像另一套卡片，而不是过程行。 */
     card.innerHTML = '<div class="agent-card-header">'
-        + '<span class="agent-status-icon ' + statusClass + '"></span>'
         + '<span class="agent-icon">' + AGENT_SVG + '</span>'
         + '<span class="agent-label" data-i18n="chat.agent_label">' + GourdI18n.t('chat.agent_label') + '</span>'
         + '<span class="agent-name">' + escapeHtml(agentName) + '</span>'
         + argsHtml
+        + '<span class="agent-status-icon ' + statusClass + '"></span>'
         + '</div>'
         + '<div class="agent-card-body"></div>';
     
     if (isStart) $(card).addClass('agent-card-streaming');
     
-    $(card).find('.agent-card-header').on('click', function() {
-        $(card).toggleClass('expanded');
-        notifyBatchWindowResize(card);
-    });
+    /* 智能体卡展开/收起改由全局委托派发（.agent-card-header → agentCardToggle）。 */
         
-    insertBeforeActions(sess, card);
+    /* 智能体卡是主消息流的时序边界，不只是展示浮层。
+       旧实现只画卡，主正文指针仍停在卡片之前：后续思考会被插到旧空 md 之前，
+       或在五秒窗口内重新激活卡片上方的旧思考，连同「正在执行中」盖子一起越卡。
+       沿用现有指针推进（收敛旧正文/清理旧空壳），但把「卡片 + 新指针」成对插入：
+       连续 agent_start 不会在两卡之间留下多余空段，后续主内容始终从卡片之后开始。 */
+    if (isStart) {
+        /* 后台 start 不拥有「主代理已阻塞」这一前提，不能提前 finish 主思考。
+           仍在卡前运行的块由下一次 reason 的跨卡检测收口，再于卡后新建。
+           已登记卡片的陈旧 start 已在函数入口幂等返回，不会走到这里切开新正文。 */
+        var isBgAgentStart = chunk.background === true || !!(chunk.args && chunk.args.background);
+        if (!isBgAgentStart) finishThinkingBlockCore(sess, sess);
+        advanceBodyPointer(sess, sess, function(freshMd) {
+            insertBeforeActions(sess, card);
+            insertBeforeActions(sess, freshMd);
+        });
+    } else {
+        /* 回放缺 start 时补建的完成卡同样是时序边界：后续正文/思考不能
+           回写到这张卡的前面。 */
+        advanceBodyPointer(sess, sess, function(newMdAfterEnd) {
+            insertBeforeActions(sess, card);
+            insertBeforeActions(sess, newMdAfterEnd);
+        });
+    }
 
     var agentCardBody = $(card).find('.agent-card-body')[0];
 
@@ -3717,17 +3898,10 @@ function updateAgentProgress(sess, chunk) {
     // 方向判据天然免疫于上述两类误触发：置底与内容增长都不会让 scrollTop 变小，只有用户上翻会。
     // 不用「程序置底标记 + 监听器消费」的方案：浏览器会合并 scroll 事件，且置底时位置未变则
     // 根本不派发事件，残留标记会吞掉用户的下一次真实滚动。
-    $(agentCardBody).on('scroll', function() {
-        var top = agentCardBody.scrollTop;
-        var prev = agentState._lastBodyScrollTop == null ? top : agentState._lastBodyScrollTop;
-        agentState._lastBodyScrollTop = top;
-        var gap = agentCardBody.scrollHeight - top - agentCardBody.clientHeight;
-        // 已在底部附近（含用户主动滚回底部）：无条件恢复跟随。
-        // 内容被移除（purgeEmptyMdBlocks）导致浏览器回调 scrollTop 的场景也在此处被先行拦下。
-        if (gap <= 60) { agentState.bodyUserScrolledUp = false; return; }
-        // 仅当位置真的往上走了，才认定为用户在翻看历史内容。
-        if (top < prev) agentState.bodyUserScrolledUp = true;
-    });
+    // 卡体滚动改由 app-event-delegate.js 在 document 捕获阶段统一收，动作实现
+    // agentBodyScroll 按 bodyEl 反查 agentState（口径与上面注释逐字一致）。
+    // 空值守卫：background start 等路径可能没有卡体（旧实现 $(null).on 是静默 no-op）。
+    if (agentCardBody) agentCardBody._agentState = agentState;
 
     if (!sess.agentStates) sess.agentStates = {};
     sess.agentStates[agentId] = agentState;
@@ -3737,6 +3911,11 @@ function updateAgentProgress(sess, chunk) {
     if (isStart) {
         if (!sess.agentCards) sess.agentCards = {};
         sess.agentCards[agentId] = card;
+    }
+    if (!isStart) sess._handledAgentFrames[agentFrameKey] = true;
+    var handledAgentFrameKeys = Object.keys(sess._handledAgentFrames);
+    if (handledAgentFrameKeys.length > 256) {
+        delete sess._handledAgentFrames[handledAgentFrameKeys[0]];
     }
 
     if (sess.sessionId === activeSessionId) {
@@ -5871,6 +6050,323 @@ function toggleHtmlPreview(pre, html, btn) {
 }
 window.toggleHtmlPreview = toggleHtmlPreview;
 
+/* ===== 消息里的可预览链接（对齐 Codex / WorkBuddy：点开才看，不嵌进消息流） =====
+ * 图片继续内联（灯箱放大）。网页、视频、音视频和本地产物不在消息里直接播放：
+ * 点链接后交给右侧产物预览宿主；不支持预览或没有工作区的链接仍走系统浏览器。
+ * 分类函数保持纯函数，便于单测锁住「点开预览」而不是「内嵌播放」。 */
+var MESSAGE_MEDIA_EXTS = {
+    png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', svg: 'image', bmp: 'image', ico: 'image',
+    pdf: 'pdf',
+    mp3: 'audio', wav: 'audio',
+    mp4: 'video', webm: 'video'
+};
+function messageLinkExt(value) {
+    var clean = String(value || '').split('?')[0].split('#')[0];
+    var slash = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+    var name = slash >= 0 ? clean.slice(slash + 1) : clean;
+    var dot = name.lastIndexOf('.');
+    return dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+/* 协议前缀必须按「去空白后的 scheme:」判定。indexOf('javascript:') === 0
+   会被 `java\\nscript:` / ` javascript:` 绕过，随后被当成网页交给预览宿主。 */
+function messageLinkScheme(value) {
+    return String(value || '').replace(/^[\s\u0000-\u001f]+/, '').split(/[\s\u0000-\u001f]+/).join('').toLowerCase();
+}
+function isDangerousMessageLink(value) {
+    var scheme = messageLinkScheme(value);
+    return scheme.indexOf('javascript:') === 0 || scheme.indexOf('data:') === 0
+        || scheme.indexOf('vbscript:') === 0;
+}
+/* 「非 file: 的其它协议」（mailto: / tel: / vscode: / blob: / about: …）。
+   这些不是本机路径，必须交回既有外链守卫，不得被当成本机文件去开文件夹。
+   【盘符陷阱】协议名至少 2 个字符（`+`），否则 `C:/work/out/a.html` 会被当成
+   协议 `c:` 判进这里，本机产物就再也预览不到了。 */
+function isOtherSchemeLink(value) {
+    return /^[a-z][a-z0-9+.-]+:/i.test(String(value || '').trim());
+}
+/* filer 只接受相对工作区根的路径。file:///C:/... 与 C:\\... 若原样下发，
+   Windows 会把盘符当成相对段拼进工作区，预览稳定 404。这里先折成相对路径；
+   折不回去（无工作区、越出工作区、UNC）就返回空，调用方走失败回退，不再打 filer。 */
+function normalizeArtifactPath(localPath, root) {
+    var local = String(localPath || '').replace(/\\/g, '/');
+    var base = String(root || '').replace(/\\/g, '/');
+    if (/^[a-z]:/i.test(local)) local = local.charAt(0).toUpperCase() + ':' + local.slice(2);
+    if (/^[a-z]:/i.test(base)) base = base.charAt(0).toUpperCase() + ':' + base.slice(2);
+    base = base.replace(/\/+$/, '');
+    /* 【顺序是承重墙】必须先判绝对、再谈剥前导斜杠。
+       旧实现先 `local.replace(/^\/+/, '')`，于是 `/etc/passwd`（POSIX 绝对）与
+       `//server/share/x`（UNC）都被静默变成工作区下的相对路径 etc/passwd、
+       server/share/x —— filer 必然 404，而且调用方以为「路径合法」，不会再走
+       失败回退。绝对路径只有落在工作区内才折相对；UNC 一律拒绝。 */
+    var isAbs = /^[a-z]:\//i.test(local) || local.charAt(0) === '/';
+    if (isAbs) {
+        if (!base) return '';
+        if (local.indexOf('//') === 0) return '';
+        var prefix = base + '/';
+        if (local.toLowerCase() === base.toLowerCase()) return '';
+        if (local.toLowerCase().indexOf(prefix.toLowerCase()) !== 0) return '';
+        local = local.slice(prefix.length);
+    }
+    var parts = local.split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part || part === '.') continue;
+        if (part === '..') {
+            if (!out.length) return '';
+            out.pop();
+            continue;
+        }
+        out.push(part);
+    }
+    return out.join('/');
+}
+function classifyMessageLink(href, root) {
+    var raw = String(href || '').trim();
+    if (!raw || raw.charAt(0) === '#') return { action: 'ignore' };
+    /* 危险协议必须「拦」而不是「忽略」：ignore 会让 app-ui.js 放行默认导航，
+       `javascript:` 一旦逃过净化就是应用页内执行。block 由守卫 preventDefault 掉。 */
+    if (isDangerousMessageLink(raw)) return { action: 'block', url: raw };
+    if (/^https?:\/\//i.test(messageLinkScheme(raw))) {
+        var remoteExt = messageLinkExt(raw);
+        if (MESSAGE_MEDIA_EXTS[remoteExt] === 'video' || MESSAGE_MEDIA_EXTS[remoteExt] === 'audio') {
+            return { action: 'media-card', url: raw, kind: MESSAGE_MEDIA_EXTS[remoteExt] };
+        }
+        if (MESSAGE_MEDIA_EXTS[remoteExt] === 'image' || MESSAGE_MEDIA_EXTS[remoteExt] === 'pdf') {
+            return { action: 'external', url: raw };
+        }
+        /* 应用自己的源（tauri.localhost / 回环内核 / 当前页同源）不是「网页」：
+           塞进预览 iframe 等于把带完整 IPC 桥的应用页嵌进消息查看器，一律不预览，
+           交回既有外链守卫按原语义处理。 */
+        if (isAppOwnMessageLink(raw)) return { action: 'external', url: raw };
+        return { action: 'web-card', url: raw };
+    }
+    /* 非 http(s)：file: 拆成本机路径；其余（裸绝对路径 C:/x、工作区相对路径 out/a.html）
+       原样当本地路径。旧实现对非 file: 一律返回空串，于是消息里直接写的
+       `C:\\work\\out\\demo.html` 永远落进 artifact-miss —— 而这恰恰是上一轮
+       「盘符路径必须折成工作区相对路径」要覆盖的形态。
+       其它协议（mailto: / tel: / vscode: / blob: / about: …）不是本机路径，保持
+       external 交回既有守卫，不得被当成本机文件去开文件夹。 */
+    var local;
+    /* file: 必须按字面前缀判定：scheme 去空白后判定只用于「危险协议」，把混淆串
+       当成本机路径去开文件夹是白送的行为面。 */
+    if (/^file:/i.test(raw)) {
+        local = messageFileLocalPath(raw);
+        if (!local) return { action: 'artifact-miss', url: raw, path: raw };
+    } else if (isOtherSchemeLink(raw)) {
+        return { action: 'external', url: raw };
+    } else {
+        local = raw;
+    }
+    try { local = decodeURIComponent(local); } catch (eDec) { /* 保留原值 */ }
+    var ext = messageLinkExt(local);
+    if (!MESSAGE_MEDIA_EXTS[ext] && ext !== 'html' && ext !== 'htm') {
+        /* 【不能吞成 external】app-ui.js 只对 external 走「默认导航 / 系统浏览器」，而本机路径
+           的默认导航会被壳层 external_link.rs 拒绝（非 http(s)）→ 点击静默无反应。
+           所以带扩展名的本机文件 / 盘符路径一律走 local-file：开所在文件夹，不行给失败页。
+           【无扩展名的相对路径不算文件】`/settings`、`docs/guide` 这类是站内链接，
+           保持 external 交回既有守卫，不得被误当成本机文件去开文件夹。 */
+        var looksLikeFile = ext !== '' || /^[a-z]:[\/\\]/i.test(local);
+        return looksLikeFile ? { action: 'local-file', url: raw, path: local }
+                             : { action: 'external', url: raw };
+    }
+    var rel = normalizeArtifactPath(local, root);
+    if (!rel) return { action: 'artifact-miss', url: raw, path: local };
+    return { action: 'artifact', path: rel, kind: MESSAGE_MEDIA_EXTS[ext] || 'html' };
+}
+/* href → 本机路径。空串 = 不是本地路径（UNC / 非 file: 的协议）。
+   classifyMessageLink 与「打开所在文件夹」回退共用，避免两份解析漂移。
+   非 file: 的裸路径（`C:\\x`、`out/a.html`）原样返回。 */
+function messageFileLocalPath(href) {
+    var local = String(href || '').trim();
+    if (!/^file:/i.test(local)) {
+        /* 协议判定走「去空白后的 scheme」只为危险协议兜底；本机路径必须字面前缀匹配，
+           `fi le:///C:/x` 这类混淆串不得被当成本机路径去开文件夹。 */
+        return isOtherSchemeLink(local) ? '' : local;
+    }
+    local = local.replace(/^file:/i, '');
+    if (local.indexOf('//') === 0) {
+        local = local.slice(2);                       // 剥掉 authority 分隔符
+        if (local.charAt(0) !== '/') return '';       // authority 非空 = 远端主机（UNC）
+    }
+    /* 现在是「空主机」形态：/C:/x 或 /home/me/a.html。盘符前那层斜杠是空主机，
+       不是路径根；POSIX 绝对路径的那层斜杠必须留着（normalizeArtifactPath 按绝对判）。 */
+    if (/^\/[a-z]:/i.test(local)) local = local.slice(1);
+    return local;
+}
+/* 取 http(s) URL 的主机名（不含 userinfo、端口）。不用 new URL：本模块要能在
+   无 DOM 构造器的最小沙箱里直跑（单测 vm 上下文没有 URL），正则足够。 */
+function messageLinkHost(url) {
+    var m = /^https?:\/\/([^/?#]*)/i.exec(String(url || ''));
+    if (!m) return '';
+    var authority = m[1];
+    var at = authority.lastIndexOf('@');
+    if (at >= 0) authority = authority.slice(at + 1);
+    if (authority.charAt(0) === '[') {                    // IPv6 字面量
+        var close = authority.indexOf(']');
+        return close > 0 ? authority.slice(0, close + 1).toLowerCase() : '';
+    }
+    var colon = authority.indexOf(':');
+    return (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
+}
+/* 与 Rust 侧 external_link::is_app_own_url / frame-link-guard 同口径：
+   回环（含 127.x、0.0.0.0、*.localhost）与 tauri.localhost 都算「应用自己的源」。
+   把它们塞进预览 iframe = 把带 IPC 桥的应用页嵌进消息查看器，一律不预览。 */
+function isAppOwnMessageLink(url) {
+    var host = messageLinkHost(url);
+    if (!host) return true;
+    if (host === 'localhost' || /\.localhost$/.test(host)) return true;
+    if (host === 'tauri.localhost' || /\.tauri\.localhost$/.test(host)) return true;
+    if (host === '0.0.0.0' || host === '[::]' || host === '::' || host === '[::1]') return true;
+    if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    try {
+        if (typeof location !== 'undefined' && location && location.hostname
+                && host === String(location.hostname).toLowerCase()) return true;
+    } catch (eLoc) { /* 忽略 */ }
+    return false;
+}
+function messagePreviewRoot() {
+    try {
+        var sess = (typeof sessionMap !== 'undefined' && typeof activeSessionId !== 'undefined')
+            ? sessionMap[activeSessionId] : null;
+        if (sess && sess.projectRoot) return sess.projectRoot;
+        /* code 模式当前项目：会话未回填 projectRoot 时用编辑器列选中的项目根，
+           否则本地产物一律走「开所在文件夹」，明明在项目里却预览不了。 */
+        if (window.appMode === 'code' && window.currentProjectRoot) return window.currentProjectRoot;
+    } catch (eRoot) { /* 无会话时走外开 */ }
+    return '';
+}
+/* 系统浏览器打开外链：桌面壳的 on_new_window 会把 window.open 的 http(s) 交给系统浏览器
+   （src-tauri/src/external_link.rs），浏览器端则开新标签。
+   壳上并没有 GourdDesktop.openExternal 这个对象，旧实现整条回退因此是死代码。 */
+function openExternalUrl(url) {
+    if (!/^https?:\/\//i.test(messageLinkScheme(url))) return false;
+    try {
+        window.open(String(url).trim(), '_blank', 'noopener,noreferrer');
+        return true;
+    } catch (eOpen) { return false; }
+}
+function revealArtifact(info) {
+    var abs = info && (info.absolutePath || info.path);
+    if (!abs) return false;
+    /* 桥的唯一真名是 __GOURD_IPC__（src-tauri/src/ipc_bridge.rs 注入）。
+       旧实现读的是一个全仓不存在的名字 → 「打开所在文件夹」回退从未生效。 */
+    var ipc = window.__GOURD_IPC__;
+    if (!ipc || typeof ipc.openLocalFolder !== 'function') return false;
+    var folder = String(abs).replace(/[\\/][^\\/]+$/, '');
+    /* 盘符根（`C:/x.html` → `C:`）不是绝对路径，Rust 侧 is_absolute() 会拒；补回斜杠。 */
+    if (/^[a-z]:$/i.test(folder)) folder += '/';
+    if (!folder || folder === abs) return false;
+    /* Rust 侧还会再拒一次（不是目录 / 不存在 / 含控制字符）。拒绝时必须给可见失败页，
+       否则用户看到的还是「点了没反应」——全端禁 toast，查看器占位是唯一合规反馈。 */
+    Promise.resolve(ipc.openLocalFolder(folder))['catch'](function () { reportMessageLinkFailure(); });
+    return true;
+}
+/* 绝对路径自身折叠（没有工作区根时用）：只消 . / ..，越出文件系统根返回空串。
+   【为什么必须单独写一份】normalizeArtifactPath 在「无 root」时对绝对路径一律返回空，
+   而「工作区外的本地产物」正是 artifact-miss 唯一能走的回退形态 —— 于是
+   「打开所在文件夹」永远拿不到路径，点击被 preventDefault 吞掉后毫无反应。
+   UNC 一律拒绝（远端主机不在本机文件系统里）。 */
+function collapseAbsolutePath(local) {
+    var rest = String(local || '');
+    var drive = '';
+    var m = /^([a-z]:)(\/.*)$/i.exec(rest);
+    if (m) { drive = m[1].toUpperCase(); rest = m[2]; }
+    else if (rest.charAt(0) !== '/') return '';
+    if (rest.indexOf('//') === 0) return '';
+    var parts = rest.split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (!part || part === '.') continue;
+        if (part === '..') {
+            if (!out.length) return '';
+            out.pop();
+            continue;
+        }
+        out.push(part);
+    }
+    return out.length ? drive + '/' + out.join('/') : '';
+}
+/* 给「打开所在文件夹」用：把 href（file: / 绝对路径 / 工作区相对路径）解析成绝对路径。
+   revealArtifact 的入参只要求「绝对路径」，但这里必须补齐：相对路径（如 out/a.html）
+   交给 open_local_folder 会被 Rust 侧 is_absolute() 拒绝，回退就又变成静默失败。 */
+function messageArtifactAbsPath(href, root) {
+    var raw = String(href || '').trim();
+    if (!raw) return '';
+    /* 与 classifyMessageLink 同一份解析（messageFileLocalPath）：file: 拆本机路径，
+       其它协议返回空，裸路径原样返回 —— 两处各写一份必然漂移。 */
+    var local = messageFileLocalPath(raw);
+    if (!local) return '';
+    try { local = decodeURIComponent(local); } catch (eDec) { /* 保留原值 */ }
+    local = local.replace(/\\/g, '/');
+    var base = String(root || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    var isAbs = /^[a-z]:\//i.test(local) || local.charAt(0) === '/';
+    if (!isAbs) {
+        /* 相对路径必须有工作区根才能定位；`../../x.html` 这类越界由
+           normalizeArtifactPath 判空 —— 少了这一步，回退会变成越权打开目录。 */
+        var rel = normalizeArtifactPath(local, base);
+        return rel && base ? base + '/' + rel : '';
+    }
+    if (!base) return collapseAbsolutePath(local);
+    var norm = normalizeArtifactPath(local, base);
+    /* 落在工作区内就折相对；落在工作区外则按链接自己写的绝对路径走（用户点的是这个
+       地址，开它所在目录不构成越权 —— open_local_folder 只要求绝对路径 + 是目录）。 */
+    return norm ? base + '/' + norm : collapseAbsolutePath(local);
+}
+/* 点击已被 preventDefault 吞掉、预览与「开文件夹」又都走不通时，必须给出可见的失败页。
+   全端禁 toast（2026-12-15 用户明令），所以唯一合规的反馈是查看器里的错误占位。 */
+function reportMessageLinkFailure() {
+    var show = window.showMessageLinkError;
+    return typeof show === 'function' && show() === true;
+}
+function openMessageLinkPreview(info) {
+    if (!info || info.action === 'ignore') return true;
+    /* 危险协议：守卫已 preventDefault，这里明确「已处理」，绝不落到默认导航。 */
+    if (info.action === 'block') return true;
+    if (info.action === 'web-card' || info.action === 'media-card') {
+        var opener = window.openMessageWebPreview;
+        if (typeof opener === 'function' && opener(info)) return true;
+        /* 预览宿主不可用 / URL 带空白过不了校验 → 交系统浏览器，绝不静默吞掉点击 */
+        return openExternalUrl(info.url);
+    }
+    if (info.action === 'artifact') {
+        var preview = window.openArtifactPreview;
+        var root = messagePreviewRoot();
+        /* 【无 root 也要预览】chat 模式默认工作区下 messagePreviewRoot() 为空，旧实现
+           直接 return false —— 而 app-ui.js 已经 preventDefault 过了，用户看到的就是
+           「点了链接毫无反应」。filer 的 effective_root 在 root 参数为空/非绝对时回落到
+           内核工作区（core/src/server/filer_api.rs），所以相对路径原样下发即可预览。 */
+        if (info.path && typeof preview === 'function') {
+            /* 预览宿主不存在（片段未注入）时 openArtifactPreview 返回 false，必须继续往下走
+               回退，不能当成「已处理」——否则又是静默失败。 */
+            if (preview(info.path, info.path.split(/[\\/]/).pop(), root, null, function () {
+                /* 失败回退只对「有工作区根」的相对路径有意义；无根时无处定位，停在失败页。 */
+                if (root) revealArtifact({ path: messageArtifactAbsPath(root.replace(/[\\/]+$/, '') + '/' + info.path, root) });
+            }) !== false) return true;
+        }
+        if (root && info.path) {
+            return revealArtifact({ path: messageArtifactAbsPath(info.path, root) }) || reportMessageLinkFailure();
+        }
+        return reportMessageLinkFailure();
+    }
+    if (info.action === 'artifact-miss') {
+        /* 工作区外的绝对路径 / UNC / .. 越界：能开所在文件夹就开，开不了必须给失败页，
+           不能让点击静默消失（旧实现 revealArtifact 返回 false 后就什么都不发生）。 */
+        return revealArtifact({ path: messageArtifactAbsPath(info.path || info.url, '') }) || reportMessageLinkFailure();
+    }
+    if (info.action === 'local-file') {
+        /* 本机路径但扩展名不支持预览（.zip / .xlsx / .py …）：开所在文件夹。 */
+        var rootForFile = messagePreviewRoot();
+        return revealArtifact({ path: messageArtifactAbsPath(info.path || info.url, rootForFile) }) || reportMessageLinkFailure();
+    }
+    return openExternalUrl(info.url);
+}
+window.classifyMessageLink = classifyMessageLink;
+window.openMessageLinkPreview = openMessageLinkPreview;
+window.messagePreviewRoot = messagePreviewRoot;
+window.openExternalUrl = openExternalUrl;
+
 /* ===== Code Block Copy Buttons ===== */
 function addCodeBlockButtons(container) {
     if (!container) return;
@@ -5886,51 +6382,62 @@ function addCodeBlockButtons(container) {
             /^\s*(<!doctype\s+html|<html[\s>])/i.test(rawCode));
         if (isHtml && rawCode.trim().length > 0) {
             var pv = $('<button>').addClass('code-preview-btn').text(GourdI18n.t('chat.html_preview'))[0];
-            $(pv).on('click', function (e) {
-                e.stopPropagation();
-                var hostPre = $(this).closest('pre')[0];
-                var code = hostPre ? $(hostPre).find('code')[0] : null;
-                toggleHtmlPreview(hostPre, code ? (code.textContent || '') : '', this);
-            });
+            /* 【2026-12-30 内存治理】不再每块挂监听器：点击由 app-event-delegate.js
+               全局委托派发到 codePreview（本文件下方）。 */
             $(pres[i]).append(pv);
         }
         var btn = $('<button>').addClass('code-copy-btn').text(GourdI18n.t('chat.copy'))[0];
-        $(btn).on('click', function(e) {
-            e.stopPropagation();
-            var pre = $(this).closest('pre')[0];
-            var code = pre ? $(pre).find('code')[0] : null;
-            var text = code ? $(code).text() : (pre ? $(pre).text() : '');
-            var self = this;
-            if (navigator.clipboard) {
-                navigator.clipboard.writeText(text).then(function() {
-                    $(self).text(GourdI18n.t('chat.copy_success')).addClass('copied');
-                    setTimeout(function() {
-                        $(self).text(GourdI18n.t('chat.copy')).removeClass('copied');
-                    }, 1500);
-                });
-            }
-        });
         $(pres[i]).append(btn);
     }
 }
 
+/* 代码块「预览」/「复制」（委托动作）：宿主 pre 从按钮反查，行为与原闭包一致。 */
+function codePreview(btn) {
+    if (!btn) return;
+    var hostPre = $(btn).closest('pre')[0];
+    var code = hostPre ? $(hostPre).find('code')[0] : null;
+    toggleHtmlPreview(hostPre, code ? (code.textContent || '') : '', btn);
+}
+window.codePreview = codePreview;
+
+function codeCopy(btn) {
+    if (!btn) return;
+    var pre = $(btn).closest('pre')[0];
+    var code = pre ? $(pre).find('code')[0] : null;
+    var text = code ? $(code).text() : (pre ? $(pre).text() : '');
+    if (navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(function() {
+            $(btn).text(GourdI18n.t('chat.copy_success')).addClass('copied');
+            setTimeout(function() {
+                $(btn).text(GourdI18n.t('chat.copy')).removeClass('copied');
+            }, 1500);
+        });
+    }
+}
+window.codeCopy = codeCopy;
+
 /* ===== Image Lightbox ===== */
 /* 附件图片挂在 .user-attach-imgs 下（气泡直接子节点），正文图片在 .md-content 下，
-   队列面板的 22px 缩略图（.queue-attach-img）同样应可点开看大图；三者都要可点开 */
+   队列面板的 22px 缩略图（.queue-attach-img）同样应可点开看大图；三者都要可点开。
+   【2026-12-30 内存治理】只打标记 + 光标样式，点击由全局委托按 img[data-lightbox="1"]
+   派发到 lightbox（每张图一个监听器是长会话里的大头之一）。
+   标记必须写成**真实属性**（原先用 $.data 只存在 jQuery 内部缓存里，委托选择器看不到）。 */
 function addImageLightbox(container) {
     if (!container) return;
     var imgs = $(container).find('.user-attach-imgs img, .queue-attach-img, .md-content img');
     for (var i = 0; i < imgs.length; i++) {
-        if ($(imgs[i]).data('lightbox')) continue;
-        $(imgs[i]).data('lightbox', '1');
+        if (imgs[i].getAttribute('data-lightbox') === '1') continue;
+        imgs[i].setAttribute('data-lightbox', '1');
         imgs[i].style.cursor = 'zoom-in';
-        $(imgs[i]).on('click', function(e) {
-            e.stopPropagation();
-            openLightbox(this.src);
-        });
     }
 }
 window.addImageLightbox = addImageLightbox;
+
+/* 图片灯箱（委托动作）。 */
+function lightbox(img) {
+    if (img && img.src) openLightbox(img.src);
+}
+window.lightbox = lightbox;
 
 function openLightbox(src) {
     var overlay = $('<div>').addClass('lightbox-overlay')[0];
@@ -6024,3 +6531,39 @@ function relocalizeDynamicLabels() {
 }
 window.relocalizeDynamicLabels = relocalizeDynamicLabels;
 document.addEventListener('i18n:localeChanged', relocalizeDynamicLabels);
+
+/* ===== 全局委托动作表（2026-12-30 内存治理） =====
+   app-event-delegate.js 只负责「点到谁 → 派发到哪个动作」，动作实现全在本文件与
+   app-turn-display.js。这里把实现登记成一张表，委托层按名取用：
+     · 缺项时委托层静默跳过（不抛错、不影响其它监听器）；
+     · 批次盖子 / 整轮摘要两个动作的实现住在 app-turn-display.js（UMD 模块），
+       故这里做一层薄转发，保持「委托层不认识渲染细节」的边界。
+   本表必须在 app-message.js 末尾登记：上面所有动作都是函数声明，此刻均已就位。 */
+window.GourdMsgActions = {
+    toolCardToggle: toolCardToggle,
+    thinkingToggle: thinkingToggle,
+    agentCardToggle: agentCardToggle,
+    toggleExpanded: toggleExpanded,
+    thinkingBodyScroll: thinkingBodyScroll,
+    agentBodyScroll: agentBodyScroll,
+    codePreview: codePreview,
+    codeCopy: codeCopy,
+    lightbox: lightbox,
+    userCopy: userMsgCopy,
+    assistantCopy: assistantCopy,
+    assistantCommand: assistantCommand,
+    turnCompactToggle: function (btn) {
+        if (!btn) return;
+        /* 用 closest 而不是 btn.parentNode：整轮摘要按钮的契约是「气泡直接子级」，
+           但一旦被包一层（或未来插到 .msg-row 下）parentNode 反查会静默失效。 */
+        var bubble = (typeof btn.closest === 'function') ? btn.closest('.msg-bubble') : null;
+        if (!bubble || !bubble.classList) return;
+        var open = bubble.classList.toggle('turn-compact-open');
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    },
+    batchHeaderToggle: function (header) {
+        var api = window.GourdTurnDisplay || window.GourdTurnBatch;
+        if (!header || !api || typeof api.toggleBatchHeader !== 'function') return;
+        api.toggleBatchHeader(header);
+    }
+};

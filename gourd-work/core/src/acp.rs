@@ -228,13 +228,22 @@ impl AcpAgent {
 
         // Build history
         let workspace = std::path::PathBuf::from(&cwd);
+        // 每轮一个 run id：提示词里广告的临时目录必须就是这一轮收尾时删除的那个。
+        // 以前提示词用 session id、实际运行用另一枚 `acp-<uuid>`，模型写进去的文件
+        // 没有任何收尾路径会去删，只能堆在 `<workspace>/.gwork/scratch/`。
+        let run_id = format!("acp-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let system =
             crate::react::prompt::build_system_prompt(
                 &settings,
                 &workspace.to_string_lossy(),
                 // 契约 §1.2：规则 5 条件注入（与 server/CLI/loop 同一判定源）。
                 crate::react::prompt::ask_user_visible(&settings.permission),
-            ) + &crate::react::prompt::build_agent_roster(&workspace, &settings.permission);
+            ) + &crate::react::prompt::scratch_dir_rule(
+                // ACP 会话没有内核侧的存储目录，临时文件回落到工作区里已被 gitignore 的
+                // .gwork/scratch，而不是项目根。
+                &crate::session::run_scratch_dir(None, &workspace, &run_id),
+            )
+                + &crate::react::prompt::build_agent_roster(&workspace, &settings.permission);
         let mut history = vec![ChatMessage::system(system)];
         history.push(ChatMessage::user_with_images(&user_text, image_urls));
 
@@ -318,7 +327,9 @@ impl AcpAgent {
             settings,
             access_mode: "full".into(),
             max_turns: 30,
-            run_id: format!("acp-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            // 与上面提示词里广告的临时目录同一枚 id；另铸一枚会让收尾删错目录。
+            run_id: run_id.clone(),
+            steer_runs: None,
             start_seq: 0,
             hitl_approved: true,
             // No caller-supplied whitelist: ACP runs derive their gate from
@@ -340,7 +351,13 @@ impl AcpAgent {
             resume_calibration: false,
         };
         let agent = ReActAgent::new(self.registry.clone());
+        // 提示词已经把这一轮的临时目录告诉了模型，所以守卫必须先于 run 武装：
+        // panic 会跳过 await 之后的删除，而 ACP 没有会话存储可随会话一起清掉，
+        // 漏删就是在用户的项目里永久留一个 `.gwork/scratch/<run>`。
+        let mut scratch_guard =
+            crate::session::RunScratchGuard::arm(None, &config.workspace, &run_id);
         let result = agent.run(&config, history, frame_tx, cancel).await;
+        scratch_guard.finish();
 
         drop(bridge);
 

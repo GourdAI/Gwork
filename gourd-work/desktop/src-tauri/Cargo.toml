@@ -124,6 +124,17 @@ webview2-com = "0.39"
 # COM Interface trait（cast 到 ICoreWebView2_19 需要）：锁 0.62 与 wry/webview2-com
 # 的传递依赖同版，跨版本 trait 不互认。
 windows-core = "0.62"
+# ICoreWebView2Controller::Bounds/SetBounds 的参数类型就是
+# windows::Win32::Foundation::RECT（windows-sys 的 RECT 是另一个类型，不能互换）。
+# 锁 0.62 与 webview2-com-sys / wry / tauri 的传递依赖同版，且 Win32_Foundation
+# 已被它们打开 → 同一个编译单元，零新增下载与编译时间。
+windows = { version = "0.62", features = ["Win32_Foundation"] }
+# 虚拟屏合成层重挂要读显示器设备 ID。与 core 同版，lock 里已有，零新增下载。
+# 只开显示器枚举实际用到的模块。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+] }
 
 [target.'cfg(not(windows))'.dependencies]
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }

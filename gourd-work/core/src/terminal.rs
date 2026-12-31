@@ -40,14 +40,17 @@ use tokio::sync::{mpsc, Mutex};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A terminal session handle.
+const TERMINAL_QUEUE_FRAMES: usize = 256;
+type OutputSender = mpsc::Sender<Arc<str>>;
+
 pub struct TerminalSession {
-    stdin_tx: mpsc::UnboundedSender<String>,
+    stdin_tx: mpsc::Sender<String>,
     /// Fan-out senders: one per connected WS client. mpsc has no multi-receiver,
     /// so the session owns the sender list and each subscriber gets a private
     /// channel; reconnecting neither steals nor duplicates another client's
     /// stream (the previous `mem::replace` swap closed the channel after the
     /// first take, silently killing output on reconnect).
-    output_fanout: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>>,
+    output_fanout: Arc<Mutex<Vec<OutputSender>>>,
     child: Child,
 }
 
@@ -119,7 +122,7 @@ impl TerminalRegistry {
             .ok_or_else(|| anyhow::anyhow!("no stderr"))?;
 
         // Input channel → shell stdin
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(TERMINAL_QUEUE_FRAMES);
         let mut stdin_writer = stdin;
         tokio::spawn(async move {
             while let Some(line) = stdin_rx.recv().await {
@@ -137,8 +140,7 @@ impl TerminalRegistry {
 
         // Output: fan out raw chunks to every subscribed client. No line
         // buffering, so an unterminated shell prompt reaches the UI at once.
-        let fanout: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let fanout: Arc<Mutex<Vec<OutputSender>>> = Arc::new(Mutex::new(Vec::new()));
 
         {
             let fan = fanout.clone();
@@ -169,7 +171,7 @@ impl TerminalRegistry {
         let sessions = self.sessions.lock().await;
         sessions
             .get(session_id)
-            .map(|s| s.stdin_tx.send(line.to_string()).is_ok())
+            .map(|s| s.stdin_tx.try_send(line.to_string()).is_ok())
             .unwrap_or(false)
     }
 
@@ -191,10 +193,10 @@ impl TerminalRegistry {
 
     /// Subscribe to a session's output. Each caller gets an independent receiver,
     /// so a WS reconnect does not steal or duplicate another client's stream.
-    pub async fn subscribe(&self, session_id: &str) -> Option<mpsc::UnboundedReceiver<String>> {
+    pub async fn subscribe(&self, session_id: &str) -> Option<mpsc::Receiver<Arc<str>>> {
         let sessions = self.sessions.lock().await;
         let s = sessions.get(session_id)?;
-        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let (tx, rx) = mpsc::channel::<Arc<str>>(TERMINAL_QUEUE_FRAMES);
         s.output_fanout.lock().await.push(tx);
         Some(rx)
     }
@@ -205,7 +207,7 @@ impl TerminalRegistry {
 /// Chunks are decoded lossily and passed on immediately; no newline is required,
 /// which is exactly what makes an unterminated shell prompt visible at once.
 /// Closed senders are pruned so a disconnected client cannot leak a slot.
-async fn forward_raw<R>(reader: R, fanout: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>>)
+async fn forward_raw<R>(reader: R, fanout: Arc<Mutex<Vec<OutputSender>>>)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -219,24 +221,34 @@ where
         match reader.read(&mut buf).await {
             Ok(0) => break, // EOF
             Ok(n) => {
-                let text = decoder.push(&buf[..n]);
-                let mut list = fanout.lock().await;
-                list.retain(|tx| !tx.is_closed());
-                for tx in list.iter() {
-                    let _ = tx.send(text.clone());
-                }
+                let text: Arc<str> = Arc::from(decoder.push(&buf[..n]));
+                let mut clients = fanout.lock().await;
+                fanout_text(&mut *clients, text);
             }
             Err(_) => break,
         }
     }
     let tail = decoder.finish();
     if !tail.is_empty() {
-        let mut list = fanout.lock().await;
-        list.retain(|tx| !tx.is_closed());
-        for tx in list.iter() {
-            let _ = tx.send(tail.clone());
-        }
+        let mut clients = fanout.lock().await;
+        fanout_text(&mut *clients, Arc::from(tail));
     }
+}
+
+fn fanout_text(list: &mut Vec<OutputSender>, text: Arc<str>) {
+    // One slow WebSocket must neither grow an unbounded queue nor backpressure
+    // the shell and the other clients. Drop only that subscription; the shell
+    // itself remains alive. Every receiver shares the same decoded allocation.
+    list.retain(|tx| match tx.try_send(Arc::clone(&text)) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(
+                "terminal client exceeded 256-frame queue; disconnecting its subscription"
+            );
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    });
 }
 
 #[cfg(test)]
@@ -266,6 +278,35 @@ mod tests {
         let b = reg.subscribe("test-term-2").await;
         assert!(a.is_some() && b.is_some(), "both subscribers must attach");
         reg.close("test-term-2").await;
+    }
+
+    #[tokio::test]
+    async fn fanout_shares_frames_and_evicts_only_slow_subscribers() {
+        let (slow_tx, mut slow_rx) = mpsc::channel(1);
+        let (healthy_tx, mut healthy_rx) = mpsc::channel(TERMINAL_QUEUE_FRAMES);
+        let mut senders = vec![slow_tx, healthy_tx];
+        let shared: Arc<str> = Arc::from("shared frame");
+        fanout_text(&mut senders, Arc::clone(&shared));
+        fanout_text(&mut senders, Arc::clone(&shared));
+        assert_eq!(senders.len(), 1, "only the full subscription is evicted");
+        assert_eq!(
+            Arc::as_ptr(&healthy_rx.recv().await.unwrap()),
+            Arc::as_ptr(&shared)
+        );
+        assert_eq!(healthy_rx.recv().await.unwrap().as_ref(), "shared frame");
+        drop(slow_rx.recv().await);
+        assert!(
+            slow_rx.recv().await.is_none(),
+            "removed sender closes the slow subscription"
+        );
+
+        let fanout = Arc::new(Mutex::new(Vec::new()));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            forward_raw(&b"8 KiB chunk source"[..], fanout),
+        )
+        .await
+        .expect("8 KiB reader must observe EOF without blocking");
     }
 
     /// 【2026-12-25 契约】关闭终端面板只收掉 shell 本身。

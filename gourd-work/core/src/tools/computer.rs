@@ -45,6 +45,7 @@ use crate::computer::FrameRegistry;
 /// `ToolRegistry::definitions` / `execute` 用它判定「这是不是电脑控制工具」，
 /// 从而在同一个 `ToolGate::computer_allowed` 轴上做可见性与执行双端门控。
 pub const COMPUTER_TOOL_NAMES: &[&str] = &[
+    "list_windows",
     "screenshot",
     "cursor_position",
     "left_click",
@@ -553,7 +554,16 @@ fn audit(ctx: &ToolContext, action: &str, detail: serde_json::Value) {
 }
 
 /// 截图：编码成 data URL 走视觉通道，并把这一帧登记进注册表。
-async fn do_screenshot(ctx: &ToolContext) -> ToolOutput {
+///
+/// `whole_desktop = false` 时只截**当前前台窗口**。窗口截图像素远小于整块虚拟桌面，
+/// 坐标空间是这张图自己的像素；模型按图读坐标，服务端用这张图冻结的几何换算。
+/// 没有前台窗口时退回整屏，不让模型拿到一张空图。
+///
+/// 前台窗口必须问 [`imp::foreground_window_sync`]，**不能**用
+/// [`imp::list_windows`] 的清单挑：`list_windows` 给模型看时会滤掉无标题 / 小尺寸
+/// 窗口，而开始菜单、右键菜单、悬浮提示都属于这一类——点开菜单之后菜单本身恰好被
+/// 滤掉，于是截图退回某个不相干的窗口，模型看到的是一张与它刚做的动作无关的图。
+async fn do_screenshot(ctx: &ToolContext, whole_desktop: bool) -> ToolOutput {
     if let Err(e) = imp::preflight().await {
         return ToolOutput::err(e.to_string());
     }
@@ -562,16 +572,26 @@ async fn do_screenshot(ctx: &ToolContext) -> ToolOutput {
         Err(e) => return ToolOutput::err(e.to_string()),
     };
     let budget = max_long_edge_for(vd.width as u32, vd.height as u32);
-    let cap = match imp::capture(budget).await {
+    // 窗口截图的重试必须仍截同一个窗口。中途改成整屏，返回图的坐标空间就变了，
+    // 模型按第一张图读到的点会对不上。
+    let target = if whole_desktop {
+        None
+    } else {
+        tokio::task::spawn_blocking(imp::foreground_window_sync)
+            .await
+            .ok()
+            .filter(|hwnd| *hwnd != 0)
+    };
+    let cap = match capture_target(target, budget).await {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(e.to_string()),
     };
 
     // 体积闸门：PNG 经 base64 放大 4/3 后**每轮请求都会整段重发**（截图进了
-    // `messages`）。压缩器只回收**保护区之外**的旧帧（见
-    // `compress::drop_stale_tool_images`），而保护区默认覆盖最近 15 条消息——所以
-    // 尾部那几张截图仍然每轮都在请求体里。像素预算管不住 PNG 体积：满屏噪点 /
-    // 渐变时，同尺寸的 PNG 可以比典型值大一个数量级。
+    // `messages`）。压缩器只回收**更早批次**的旧帧（见
+    // `compress::drop_stale_tool_images`，当前这一批整组保留），所以尾部那几张截图
+    // 仍然每轮都在请求体里。像素预算管不住 PNG 体积：满屏噪点 / 渐变时，同尺寸的
+    // PNG 可以比典型值大一个数量级。
     //
     // 上一版这里直接拒绝，注释却写着「降一档重编再试」——实现与承诺不符，而且
     // 那句拒绝本身是**死路**：它让模型「请用户关掉不需要的窗口」，可模型连屏幕
@@ -586,7 +606,7 @@ async fn do_screenshot(ctx: &ToolContext) -> ToolOutput {
         // 预算内（屏幕小），此时从原生尺寸算 60%，否则会算出 0 = 不缩放，白重截。
         let native = vd.width.max(vd.height) as u32;
         let smaller = ((if budget == 0 { native } else { budget }) * 6 / 10).max(1);
-        match imp::capture(smaller).await {
+        match capture_target(target, smaller).await {
             Ok(retry) if retry.png.len() <= MAX_PNG_BYTES => {
                 tracing::warn!(
                     target: "computer",
@@ -619,11 +639,18 @@ async fn do_screenshot(ctx: &ToolContext) -> ToolOutput {
     let digest = Sha256::digest(&cap.png);
     let sha = hex::encode(digest);
 
+    let desktop = DisplayGeometry {
+        origin_x: vd.origin_x,
+        origin_y: vd.origin_y,
+        width: vd.width,
+        height: vd.height,
+    };
     let frame = frames().issue(
         &ctx.root_session_id,
         cap.image_w,
         cap.image_h,
         cap.geometry,
+        desktop,
         sha.clone(),
     );
 
@@ -643,22 +670,126 @@ async fn do_screenshot(ctx: &ToolContext) -> ToolOutput {
     );
 
     // 文本里**不给缩放比例**：只给帧号，让模型用它配对坐标。
+    //
+    // 「Desktop: … at origin」**必须删掉**：窗口截图时 `cap.geometry` 是窗口区域，
+    // 不是虚拟桌面；把它写成 Desktop，等于给模型一个「桌面原点」，模型会拿它去做
+    // 算术——而这正是本模块明令禁止的（见 `coordinate_desc`）。帧几何服务端冻结，
+    // 模型完全不需要知道屏幕坐标。
     let text = format!(
         "Screenshot captured — frame {id}. Read pixel coordinates directly from this image; \
          the server maps them to the screen. Use `frame: {id}` on the next action, or omit \
          `frame` to use the most recent screenshot.\n\
-         Image: {w}x{h} px. Desktop: {dw}x{dh} px at origin ({ox},{oy}).\n\
-         Screenshots are expensive: take one, then issue the actions you can already plan, \
-         then take another to verify.",
+         Image: {w}x{h} px. This frame shows {scope}; anything outside it is not in the image.\n\
+         Screenshots are expensive: take one, then issue the actions you can already plan, then \
+         look at the verification image the batch returns.",
         id = frame.id,
         w = cap.image_w,
         h = cap.image_h,
-        dw = cap.geometry.width,
-        dh = cap.geometry.height,
-        ox = cap.geometry.origin_x,
-        oy = cap.geometry.origin_y,
+        scope = if whole_desktop {
+            "the whole desktop"
+        } else {
+            "the foreground window only"
+        },
     );
     ToolOutput::ok_with_images(text, vec![url])
+}
+
+/// 这些动作改变屏幕，批末需要一张验证图。
+///
+/// `wait` / `cursor_position` / `list_windows` 不改变屏幕，不为它们单独拍。
+/// `screenshot` 自己已经是一张图。
+pub fn action_needs_verification(name: &str) -> bool {
+    matches!(
+        name,
+        "left_click"
+            | "right_click"
+            | "middle_click"
+            | "double_click"
+            | "triple_click"
+            | "mouse_move"
+            | "left_click_drag"
+            | "left_mouse_down"
+            | "left_mouse_up"
+            | "scroll"
+            | "type"
+            | "key"
+            | "hold_key"
+    )
+}
+
+/// 一批电脑控制动作结束后补的那一张验证图。
+///
+/// 借鉴 Codex / Qoder：一批动作只回一张「做完之后的屏幕」，模型不必为每个动作再
+/// 调一次 `screenshot`。截图失败返回 `None`，调用方保留动作本身的文本结果。
+pub async fn verification_shot(ctx: &ToolContext) -> Option<ToolOutput> {
+    let output = do_screenshot(ctx, false).await;
+    if output.is_error || output.image_urls.is_empty() {
+        None
+    } else {
+        Some(output)
+    }
+}
+
+/// 截指定窗口；`None` 是整块虚拟桌面。
+async fn capture_target(
+    hwnd: Option<isize>,
+    max_long_edge: u32,
+) -> Result<crate::computer::imp::Capture, crate::computer::imp::PlatformError> {
+    match hwnd {
+        Some(hwnd) => imp::capture_window(hwnd, max_long_edge).await,
+        None => imp::capture(max_long_edge).await,
+    }
+}
+
+/// 模型显式要整屏时才拍整屏。缺省、以及无法识别的值，都走前台窗口。
+fn whole_desktop_requested(args: &serde_json::Value) -> bool {
+    matches!(
+        args.get("scope").and_then(|v| v.as_str()),
+        Some("desktop" | "screen" | "all")
+    )
+}
+
+/// 列出可见窗口。
+///
+/// 这是「能用窗口信息就别先看整屏」的入口：模型先拿到标题、位置和前台标记，
+/// 再决定截哪一个。清单不含像素，成本是几十字节而不是一张图。
+async fn do_list_windows(ctx: &ToolContext) -> ToolOutput {
+    if let Err(e) = imp::preflight().await {
+        return ToolOutput::err(e.to_string());
+    }
+    match imp::list_windows().await {
+        Ok(windows) if windows.is_empty() => ToolOutput::ok(
+            "No visible top-level window. Call `screenshot` with `scope: \"desktop\"` if you \
+             still need to see the screen.",
+        ),
+        Ok(windows) => {
+            let lines: Vec<String> = windows
+                .iter()
+                .take(12)
+                .map(|w| {
+                    format!(
+                        "- {} hwnd={} {}x{} at ({},{}){}",
+                        w.title,
+                        w.hwnd,
+                        w.width,
+                        w.height,
+                        w.origin_x,
+                        w.origin_y,
+                        if w.foreground { " [foreground]" } else { "" }
+                    )
+                })
+                .collect();
+            audit(ctx, "list_windows", json!({ "count": windows.len() }));
+            ToolOutput::ok(format!(
+                "Visible windows ({}). `screenshot` without `scope` captures the foreground \
+                 window, which is cheaper than the whole desktop. Pass `scope: \"desktop\"` \
+                 only when the target is not inside that window.\n{}",
+                windows.len(),
+                lines.join("\n")
+            ))
+        }
+        Err(e) => ToolOutput::err(e.to_string()),
+    }
 }
 
 /// 统一执行入口：所有 member 工具都走这里。
@@ -675,7 +806,8 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
     }
 
     match name {
-        "screenshot" => return do_screenshot(ctx).await,
+        "list_windows" => return do_list_windows(ctx).await,
+        "screenshot" => return do_screenshot(ctx, whole_desktop_requested(args)).await,
         "stop_computer_control" => {
             imp::release_all().await;
             frames().clear_session(&ctx.root_session_id);
@@ -691,8 +823,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                 // 光标位置是**屏幕**坐标，不能直接当截图像素用；必须明确说清。
                 return ToolOutput::ok(format!(
                     "Cursor is at screen position ({x}, {y}) in desktop pixels. This is NOT \
-                     screenshot pixel space — do not pass it as a coordinate. Call `screenshot` \
-                     and read coordinates from the image."
+                     screenshot pixel space — do not pass it as a coordinate. Call \
+                     `list_windows` to see which window is in front, then `screenshot` and read \
+                     coordinates from that image."
                 ));
             }
             Err(e) => return ToolOutput::err(e.to_string()),
@@ -705,8 +838,8 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
             let ms = ms.clamp(1, 10_000);
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             return ToolOutput::ok(format!(
-                "Waited {ms} ms. Call `screenshot` to observe the result; a wait does not \
-                 return an image."
+                "Waited {ms} ms. A wait returns no image of its own, but the batch's \
+                 verification image is captured after it, so that image shows the result."
             ));
         }
         _ => {}
@@ -731,8 +864,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"screen": [x, y], "modifiers": mods}));
                 Ok(format!(
-                    "{name} dispatched at screen ({x}, {y}). This only means the input was \
-                     delivered — it does not prove the UI reacted. Call `screenshot` to verify."
+                    "{name} dispatched at screen ({x}, {y}). A verification image is attached to \
+                     the last action in this batch — do not call `screenshot` unless that image \
+                     does not show the result."
                 ))
             }
             "mouse_move" => {
@@ -741,7 +875,10 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     .await
                     .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"screen": [x, y]}));
-                Ok(format!("Pointer moved to screen ({x}, {y})."))
+                Ok(format!(
+                    "Pointer moved to screen ({x}, {y}). A verification image follows the last \
+                     action in this batch."
+                ))
             }
             "left_click_drag" => {
                 let (vd, x1, y1) = resolve_point(ctx, args, "start_coordinate").await?;
@@ -751,9 +888,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"from": [x1, y1], "to": [x2, y2]}));
                 Ok(format!(
-                    "Dragged from screen ({x1}, {y1}) to ({x2}, {y2}). Call `screenshot` to \
-                     verify; some shell surfaces (Start menu tiles, pinned taskbar buttons) \
-                     ignore synthetic drags."
+                    "Dragged from screen ({x1}, {y1}) to ({x2}, {y2}). A verification image \
+                     follows the last action in this batch. Some shell surfaces (Start menu \
+                     tiles, pinned taskbar buttons) ignore synthetic drags."
                 ))
             }
             "left_mouse_down" => {
@@ -791,7 +928,8 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     .map_err(|e| e.to_string())?;
                 audit(ctx, name, json!({"screen": [x, y], "amount": amount}));
                 Ok(format!(
-                    "Scrolled at screen ({x}, {y}). Call `screenshot` to verify."
+                    "Scrolled at screen ({x}, {y}). A verification image follows the last action \
+                     in this batch."
                 ))
             }
             "type" => {
@@ -822,9 +960,8 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     json!({"chars": chars, "multiline": text.contains('\n')}),
                 );
                 Ok(format!(
-                    "Typed {chars} characters into whatever currently has keyboard focus. Focus \
-                     was not verified — call `screenshot` to confirm the text landed where you \
-                     meant it to."
+                    "Typed {chars} characters into whatever currently has keyboard focus. A \
+                     verification image follows the last action in this batch."
                 ))
             }
             "key" => {
@@ -839,7 +976,8 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                 }
                 audit(ctx, "key", json!({"combo": text, "repeat": repeat}));
                 Ok(format!(
-                    "Sent {text:?} x{repeat}. Call `screenshot` to verify."
+                    "Sent {text:?} x{repeat}. A verification image follows the last action in \
+                     this batch."
                 ))
             }
             "hold_key" => {
@@ -854,7 +992,10 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
                     .await
                     .map_err(|e| e.to_string())?;
                 audit(ctx, "hold_key", json!({"combo": text, "ms": ms}));
-                Ok(format!("Held {text:?} for {ms} ms, then released."))
+                Ok(format!(
+                    "Held {text:?} for {ms} ms, then released. A verification image follows the \
+                     last action in this batch."
+                ))
             }
             other => Err(format!("Unknown computer action: {other}")),
         }
@@ -862,6 +1003,9 @@ async fn run_action(name: &str, args: &serde_json::Value, ctx: &ToolContext) -> 
     .await;
 
     match result {
+        // 不在每个动作后附截图。同一批里的工具结果还没写进上下文，每个动作各附
+        // 一张会把「一批只回一张图」做反。批末由调用方补一张，见
+        // `react::attach_computer_verification`。
         Ok(text) => ToolOutput::ok(text),
         Err(e) => ToolOutput::err(e),
     }
@@ -961,6 +1105,20 @@ fn no_arg_schema() -> serde_json::Value {
     json!({ "type": "object", "properties": {}, "additionalProperties": false })
 }
 
+fn screenshot_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "scope": {
+                "type": "string",
+                "enum": ["window", "desktop"],
+                "description": "window (default) captures the foreground window only, which is much smaller. desktop captures the whole virtual desktop — use it only when the target is not inside the foreground window."
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
 /// 全部 member 工具。
 pub fn tools() -> Vec<std::sync::Arc<dyn Tool>> {
     let click = |name: &'static str, desc: &'static str| ComputerTool {
@@ -971,12 +1129,21 @@ pub fn tools() -> Vec<std::sync::Arc<dyn Tool>> {
     };
     vec![
         std::sync::Arc::new(ComputerTool {
-            name: "screenshot",
-            description: "Capture the whole desktop and return it as an image. Take one before \
-                          any action that needs coordinates, and again afterwards to verify what \
-                          happened. Screenshots are expensive — plan several actions per \
-                          screenshot instead of one action per screenshot.",
+            name: "list_windows",
+            description: "List visible top-level windows (title, size, position, which one is in \
+                          front). Call this before a screenshot when you do not yet know which \
+                          window holds the target — it costs text, not an image.",
             schema: no_arg_schema,
+            readonly: true,
+        }),
+        std::sync::Arc::new(ComputerTool {
+            name: "screenshot",
+            description: "Capture the foreground window and return it as an image. Pass \
+                          scope=desktop only when the target is not inside that window. Take one \
+                          before any action that needs coordinates. Clicks, drags, scrolls and \
+                          typing already return a verification image, so do not screenshot after \
+                          every action.",
+            schema: screenshot_schema,
             readonly: true,
         }),
         std::sync::Arc::new(ComputerTool {
@@ -989,7 +1156,9 @@ pub fn tools() -> Vec<std::sync::Arc<dyn Tool>> {
         }),
         std::sync::Arc::new(click(
             "left_click",
-            "Left-click at a coordinate read from the most recent screenshot.",
+            "Left-click at a coordinate read from the most recent screenshot. The pointer \
+             travels there along a short timed path before the button goes down — do not \
+             insert a mouse_move first.",
         )),
         std::sync::Arc::new(click(
             "right_click",
@@ -1011,15 +1180,18 @@ pub fn tools() -> Vec<std::sync::Arc<dyn Tool>> {
         )),
         std::sync::Arc::new(ComputerTool {
             name: "mouse_move",
-            description: "Move the pointer to a coordinate without pressing anything (hover).",
+            description: "Move the pointer to a coordinate without pressing anything (hover). \
+                          The pointer travels along a short timed path; a click already does \
+                          this, so do not move and then click the same point.",
             schema: simple_coordinate_schema,
             readonly: false,
         }),
         std::sync::Arc::new(ComputerTool {
             name: "left_click_drag",
-            description: "Press at `start_coordinate`, move to `coordinate`, then release. Some \
-                          shell surfaces (Start menu tiles, pinned taskbar buttons) ignore \
-                          synthetic drags — prefer their right-click menu.",
+            description: "Move to `start_coordinate`, press, travel along a timed path to \
+                          `coordinate`, then release. Some shell surfaces (Start menu tiles, \
+                          pinned taskbar buttons) ignore synthetic drags — prefer their \
+                          right-click menu.",
             schema: || {
                 json!({
                     "type": "object",
@@ -1394,6 +1566,12 @@ mod tests {
                 width: 1920,
                 height: 1080,
             },
+            DisplayGeometry {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            },
             "sha".into(),
         );
         assert_eq!(live_state(sid), Some(true));
@@ -1527,6 +1705,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: root_session.into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),

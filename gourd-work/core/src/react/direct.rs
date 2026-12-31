@@ -139,6 +139,7 @@ pub(super) async fn execute(
     let call = ToolCall {
         id: ctx.tool_call_id.clone(),
         call_type: "function".into(),
+        thought_signature: None,
         function: FunctionCall {
             name: "task".into(),
             arguments: args.to_string(),

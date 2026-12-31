@@ -1002,8 +1002,8 @@
 		return item.icon.length > 0 ? item.icon : 'app'
 	}
 
-	/* PC 同源 SVG 图标（工具 17 类 + 思考星芒 + 智能体机器人）：data-uri image 渲染，
-	   按主题/运行态着色；其余块（notice/retry 等）仍走 rice-icon。 */
+	/* PC 同源 SVG 图标（工具专属图标，含电脑控制，+ 思考星芒 + 智能体机器人）：
+	   data-uri image 渲染，按主题/运行态着色；其余块（notice/retry 等）仍走 rice-icon。 */
 	function svgIconOf(item: ChatBlock): string {
 		const dark: boolean = isDark.value
 		const live: boolean = item.status === 'loading'

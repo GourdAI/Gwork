@@ -419,11 +419,7 @@ body.code-mode .chat-view { container-type: inline-size; container-name: codecha
     /* 计数必须容得下三位数（11px tabular-nums ≈ 6.6px/位）：16px 会把 100+ 截成「10…」，
        「数量始终是完整总数」的契约在窄栏失效。 */
     .input-toolbar .conn-picked-count { flex: 0 0 auto; max-width: 24px; }
-    /* 窄到放不下三段提示时，只保留最关键的 Enter/Tab 两条，隐去第二个分隔点与换行提示。
-       （子节点均为 span，:last-of-type 按标签名匹配不到 .run-hint-sep，故用 nth-child） */
-    .run-hint > :nth-child(n+4) {
-        display: none;
-    }
+    /* 执行中键位只在输入框 placeholder 展示，无额外快捷键栏。 */
 }
 
 /* ---- 编辑器 / 对话栏之间的拖拽手柄（仅 code 模式；夹在二者之间 order:2）----
@@ -861,10 +857,7 @@ body.code-mode #chatView .thinking-bubble { font-size: 12px; padding: 6px 0; }
 /* 输入框字号与对话正文统一到 12px */
 body.code-mode #chatView .input-box textarea { font-size: 12px; }
 body.code-mode #chatView .input-box textarea::placeholder { font-size: 12px; }
-/* 键位提示条在窄对话栏下再收一号，与紧凑风格对齐 */
-body.code-mode #chatView .run-hint { font-size: 10px; gap: 4px; padding-left: 6px; }
-body.code-mode #chatView .run-hint-kbd { min-width: 14px; height: 14px; font-size: 9px; padding: 0 3px; }
-body.code-mode #chatView .run-hint-kbd-wide { min-width: 20px; }
+/* 窄对话栏不重复展示执行中快捷键。 */
 
 /* ---- Code 模式输入区域适配 ----
    对话栏被压窄到 ~440px，输入框相关元素改为全宽，与容器对齐 */

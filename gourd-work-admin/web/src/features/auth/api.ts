@@ -155,9 +155,11 @@ export async function sendPasswordResetEmail(
   turnstile?: string,
   captchaTicket?: string
 ): Promise<ApiResponse> {
-  const res = await api.get('/api/reset_password', {
-    params: { email, turnstile, captcha_ticket: captchaTicket },
-  })
+  const params: Record<string, string> = { email, turnstile: turnstile ?? '' }
+  if (captchaTicket) {
+    params.captcha_ticket = captchaTicket
+  }
+  const res = await api.get('/api/reset_password', { params })
   return res.data
 }
 
@@ -286,9 +288,11 @@ export async function sendEmailVerification(
   turnstile?: string,
   captchaTicket?: string
 ): Promise<ApiResponse> {
-  const res = await api.get('/api/verification', {
-    params: { email, turnstile, captcha_ticket: captchaTicket },
-  })
+  const params: Record<string, string> = { email, turnstile: turnstile ?? '' }
+  if (captchaTicket) {
+    params.captcha_ticket = captchaTicket
+  }
+  const res = await api.get('/api/verification', { params })
   return res.data
 }
 

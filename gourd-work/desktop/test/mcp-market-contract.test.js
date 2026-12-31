@@ -1558,7 +1558,9 @@ test('㉝ 运行时代装：Rust typed 错误 + 3 路由 + 前端零确认自动
 
   // A1: spawn NotFound 必须转 typed MissingProgram（裸 "program not found" 不含命令名）。
   assert.match(mod, /pub struct MissingProgram/, 'A1: 缺 typed MissingProgram');
-  assert.match(mod, /ErrorKind::NotFound[\s\S]{0,200}MissingProgram \{ command/,
+  /* \s* 必须容忍 rustfmt 折行：真实代码是 `MissingProgram {\n    command: ...`，
+     写死单行 `MissingProgram \{ command` 会在 rustfmt 折行后假红。 */
+  assert.match(mod, /ErrorKind::NotFound[\s\S]{0,200}MissingProgram \{\s*command/,
     'A1: spawn NotFound 未携带命令名转 MissingProgram');
   // A2: 报错文案必须指名命令并给出安装出路（可行动化，非裸透传）。
   assert.match(rt, /pub fn missing_program_message/, 'A2: 缺可行动报错函数');
@@ -1896,7 +1898,9 @@ test('㊱ 精选源：内核静态表零体积 + featured: 前缀分流 + 禁止
   // 合并后列表/分类/详情全部直连 featured 模块的单一入口，不得再有「合并两张表」的函数。
   assert.match(api, /SOURCE_FEATURED => Ok\(crate::mcp::featured::servers\(/, '列表未直连本地精选表');
   assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::categories\(\)/, '分类未直连本地精选表');
-  assert.match(api, /SOURCE_FEATURED => crate::mcp::featured::detail\(id\)/, '详情未分流到本地精选表');
+  /* 详情分支是块体（`SOURCE_FEATURED => {\n    featured::detail(id)...`），
+     故 arm 与调用之间允许 `{` 与换行 —— 写死 `=> crate::...` 会在块体写法下假红。 */
+  assert.match(api, /SOURCE_FEATURED => \{\s*crate::mcp::featured::detail\(id\)/, '详情未分流到本地精选表');
   assert.ok(!/fn merged_featured/.test(api), '不得再有 merged_featured（两张表的合并逻辑）');
   assert.ok(!/fn merged_featured_categories/.test(api), '不得再有 merged_featured_categories');
   // E. CLI 形态连接器（企微/钉钉/飞书）：厂商官方 CLI **不是 MCP 服务**，必须

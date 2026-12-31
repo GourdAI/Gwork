@@ -1,6 +1,6 @@
 //! Built-in tools: read, write, edit, bash, glob, grep, ls, todo, ask_user, memory, skills, etc.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -693,6 +693,66 @@ const NO_TIMEOUT: u64 = 0;
 /// How often to check the redirect files for the output ceiling.
 const OUTPUT_POLL_MS: u64 = 100;
 
+const BG_LIVE_TAIL_BYTES: usize = 2 * 1024 * 1024;
+const BG_LIVE_TRUNCATED: &str =
+    "[... earlier live output truncated; latest 2 MiB tail retained ...]
+";
+
+#[derive(Default)]
+struct LiveOutputTail {
+    chunks: VecDeque<String>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl LiveOutputTail {
+    /// Replace the previous observation with a complete, cumulative snapshot.
+    ///
+    /// `read_capped` starts at byte zero on every poll: its result is not a delta.
+    /// Keeping only the newest snapshot therefore fixes both repeated old prefixes
+    /// and stale truncation markers when the visible view later shrinks. At most
+    /// `BG_LIVE_TAIL_BYTES` bytes of snapshot content are retained; the marker is
+    /// added separately by `snapshot` and never counted against that content cap.
+    fn replace_snapshot(&mut self, snapshot: String) {
+        let start = if snapshot.len() > BG_LIVE_TAIL_BYTES {
+            let mut start = snapshot.len() - BG_LIVE_TAIL_BYTES;
+            while !snapshot.is_char_boundary(start) {
+                start += 1;
+            }
+            start
+        } else {
+            0
+        };
+        let tail = snapshot[start..].to_string();
+        self.chunks.clear();
+        self.bytes = tail.len();
+        if !tail.is_empty() {
+            self.chunks.push_back(tail);
+        }
+        self.truncated = start > 0;
+    }
+
+    fn snapshot(&self) -> String {
+        let mut output = String::with_capacity(self.bytes + BG_LIVE_TRUNCATED.len());
+        if self.truncated {
+            output.push_str(BG_LIVE_TRUNCATED);
+        }
+        for chunk in &self.chunks {
+            output.push_str(chunk);
+        }
+        output
+    }
+
+    fn final_result(text: String) -> Self {
+        let bytes = text.len();
+        Self {
+            chunks: VecDeque::from([text]),
+            bytes,
+            truncated: false,
+        }
+    }
+}
+
 /// Redirect child stdout/stderr to **files instead of anonymous pipes**.
 ///
 /// This is the actual fix for the agent-browser hang. That CLI detaches a
@@ -837,9 +897,11 @@ async fn run_command(
     run_command_live(cmd, timeout_ms, cancel, None, owner).await
 }
 
-/// `live`, when given, receives a rendered snapshot of the output every ~500 ms
-/// **while the command runs** — background tasks used to publish their buffer
-/// only at exit, so `bash_output` answered "no output yet" for the whole run.
+/// `live`, when given, is replaced with a complete rendered output snapshot every
+/// ~500 ms **while the command runs** — `read_capped` always reads from byte zero,
+/// so these observations are cumulative snapshots, never incremental chunks.
+/// Background tasks used to publish their buffer only at exit, so `bash_output`
+/// answered "no output yet" for the whole run.
 /// `owner` 记的是**谁**留下了进程（会话 id / 连接器 id）：正常结束后留下的守护
 /// 进程过户给 [`crate::mcp::procjob::keep_alive_until_exit`]，既继续活着
 /// （agent-browser 会话、dev server），又只活到应用退出为止；Stop / 删除会话按
@@ -848,7 +910,7 @@ async fn run_command_live(
     mut cmd: Command,
     timeout_ms: u64,
     cancel: Option<tokio_util::sync::CancellationToken>,
-    live: Option<Arc<Mutex<String>>>,
+    live: Option<Arc<Mutex<LiveOutputTail>>>,
     owner: &str,
 ) -> CommandResult {
     let failed = |error: String| CommandResult {
@@ -888,12 +950,15 @@ async fn run_command_live(
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(OUTPUT_POLL_MS)).await;
             tick += 1;
-            // Live snapshot for background tasks, every 5th poll (~500 ms):
+            // Complete live snapshot for background tasks, every 5th poll (~500 ms):
             // reading + decoding the capped files is too heavy for every 100 ms.
+            // Each read starts at byte zero; replace, never append, the old view.
             if let Some(buf) = &live {
                 if tick % 5 == 0 {
                     let (out, err) = files.read_capped();
-                    *buf.lock().await = truncate_head_tail(render_streams(&out, &err));
+                    buf.lock()
+                        .await
+                        .replace_snapshot(truncate_head_tail(render_streams(&out, &err)));
                 }
             }
             if files.oversized() {
@@ -1018,7 +1083,7 @@ static BG_SESSIONS: once_cell::sync::Lazy<Mutex<HashMap<String, BgSession>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 struct BgSession {
-    output: Arc<Mutex<String>>,
+    output: Arc<Mutex<LiveOutputTail>>,
     finished: Arc<std::sync::atomic::AtomicBool>,
     created: std::time::Instant,
 }
@@ -2022,6 +2087,8 @@ fn render_streams(stdout: &[u8], stderr: &[u8]) -> String {
 }
 
 /// Head + tail truncation for very long output (32K head, 16K tail).
+/// This is applied only while rendering observations; `read_capped` remains the
+/// authoritative bounded physical-output read, so tail retention cannot grow it.
 fn truncate_head_tail(text: String) -> String {
     if text.chars().count() <= 64_000 {
         return text;
@@ -2173,7 +2240,7 @@ pub(crate) async fn run_background(
             "running",
         ));
     }
-    let buf = Arc::new(Mutex::new(String::new()));
+    let buf = Arc::new(Mutex::new(LiveOutputTail::default()));
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let mut sessions = BG_SESSIONS.lock().await;
@@ -2293,8 +2360,9 @@ pub(crate) async fn run_background(
         if !text.contains("[exit code:") {
             text.push_str(&format!("\n[exit code: {}]", code));
         }
-        *buf2.lock().await = text.clone();
-        fin2.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Build the small notice before moving the one owning String into the
+        // bounded live buffer; cloning the full output just for an 800-char
+        // notice would recreate the very peak this path is meant to remove.
         // The notice is re-sent with the history on every subsequent turn, so
         // cap its tail (Java renders the same way for the same reason).
         let tail: String = text
@@ -2307,6 +2375,9 @@ pub(crate) async fn run_background(
             .collect();
         let notice =
             crate::react::bg_gate::render_bash_notice(&sid_for_notice, &command_line, code, &tail);
+        // The final renderer output replaces the live tail without erasing the result.
+        *buf2.lock().await = LiveOutputTail::final_result(text);
+        fin2.store(true, std::sync::atomic::Ordering::SeqCst);
         // Tagged with the conversation as well as the run: a task cancelled by
         // session deletion still reaches this line, and its notice must not
         // re-create a queue for a conversation that no longer exists.
@@ -2353,7 +2424,7 @@ impl Tool for BashOutputTool {
             return ToolOutput::err(format!("Unknown background session: {}", sid));
         };
         let finished = sess.finished.load(std::sync::atomic::Ordering::SeqCst);
-        let output = sess.output.lock().await.clone();
+        let output = sess.output.lock().await.snapshot();
         if finished {
             ToolOutput::ok(format!("[finished]\n{}", output))
         } else if output.is_empty() {
@@ -3673,6 +3744,64 @@ impl Tool for SkillReadTool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn live_output_replaces_cumulative_snapshots_without_repeating_old_heads() {
+        let mut output = LiveOutputTail::default();
+        output.replace_snapshot("A".to_string());
+        assert_eq!(output.snapshot(), "A");
+        output.replace_snapshot("AB".to_string());
+        assert_eq!(output.snapshot(), "AB");
+        output.replace_snapshot("ABC".to_string());
+        assert_eq!(output.snapshot(), "ABC");
+        assert!(!output.truncated);
+
+        // Shrinking or clearing an observation also clears stale data/markers.
+        output.replace_snapshot(String::new());
+        assert_eq!(output.snapshot(), "");
+        assert!(!output.truncated);
+    }
+
+    #[test]
+    fn live_output_snapshot_cap_is_utf8_bounded_and_marked() {
+        let prefix = "p".repeat(BG_LIVE_TAIL_BYTES + 1);
+        let source = format!("{}界面🙂tail", prefix);
+        let expected = source[source.len() - "界面🙂tail".len()..].to_string();
+        let mut output = LiveOutputTail::default();
+        output.replace_snapshot(source);
+        let snapshot = output.snapshot();
+        assert!(output.truncated);
+        assert!(snapshot.starts_with(BG_LIVE_TRUNCATED));
+        assert_eq!(output.bytes, BG_LIVE_TAIL_BYTES);
+        assert!(output.chunks[0].is_char_boundary(0));
+        assert!(snapshot.ends_with(&expected));
+        let expected_tail = format!(
+            "{}界面🙂tail",
+            "p".repeat(BG_LIVE_TAIL_BYTES - "界面🙂tail".len())
+        );
+        assert_eq!(output.chunks[0], expected_tail);
+        assert_eq!(output.chunks[0].len(), BG_LIVE_TAIL_BYTES);
+        assert!(
+            !snapshot.contains(&prefix),
+            "only the capped tail is retained"
+        );
+
+        output.replace_snapshot("new complete snapshot".to_string());
+        assert_eq!(output.snapshot(), "new complete snapshot");
+        assert!(
+            !output.truncated,
+            "marker must not outlive the capped snapshot"
+        );
+
+        // Three-byte CJK repetition puts the raw cut on a continuation byte:
+        // (len - cap) % 3 == 1. Advancing one byte is necessary and sufficient;
+        // the retained tail may be one byte smaller than the nominal budget.
+        output.replace_snapshot("界".repeat(BG_LIVE_TAIL_BYTES + 1) + "tail");
+        assert!(output.truncated);
+        assert_eq!(output.bytes, BG_LIVE_TAIL_BYTES - 1);
+        assert!(output.snapshot().is_char_boundary(BG_LIVE_TRUNCATED.len()));
+        assert!(output.snapshot().ends_with("tail"));
+    }
+
     /// `grep_sync_opts` with default options and the production visit cap.
     fn grep_sync(
         re: regex::Regex,
@@ -4572,6 +4701,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -4615,6 +4745,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -4668,6 +4799,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -4761,6 +4893,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-tier-all".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -5161,6 +5294,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -5204,6 +5338,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -5242,6 +5377,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -5288,6 +5424,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -5329,6 +5466,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "read-limits".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),
@@ -6314,6 +6452,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: sid.into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: std::sync::Arc::new(settings),
             bash_exempt_dirs: Vec::new(),
@@ -7623,6 +7762,7 @@ mod tests {
                 subagent_depth: 0,
                 root_session_id: "work-todo-test".into(),
                 thinking: None,
+                context_length: 0,
                 model: Default::default(),
                 settings: Default::default(),
                 bash_exempt_dirs: Vec::new(),
@@ -7955,6 +8095,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-ask-test".into(),
             thinking: None,
+            context_length: 0,
             model: std::sync::Arc::new(crate::config::ModelConfig::default()),
             settings: std::sync::Arc::new(crate::config::Settings::default()),
             bash_exempt_dirs: Vec::new(),
@@ -8208,6 +8349,7 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-t".into(),
             thinking: None,
+            context_length: 0,
             model: Default::default(),
             settings: Default::default(),
             bash_exempt_dirs: Vec::new(),

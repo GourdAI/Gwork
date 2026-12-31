@@ -438,7 +438,11 @@
 			view.value = 'list'
 		})
 		syncOptions()
-		env.refreshModels()
+		// 【2026-12-24 修正】detached（受控）模式只读拉清单：refreshModels 落地时会回写全局会话的
+		// 模型/思考档/上下文并可能向内核补发 select —— 用户「给定时任务挑模型」会把当前聊天会话
+		// 一起改掉。改走 refreshModelOptions：拉清单 + 上下文选项就停，不碰任何会话选择状态。
+		if (props.detached) env.refreshModelOptions()
+		else env.refreshModels()
 	})
 
 	// 异步回读只刷新选项与当前值，不覆盖用户在弹层内的任何草稿——本弹层无草稿，选中即提交。
@@ -538,6 +542,12 @@
 	 *  三个值始终传「原始码」，由 useRunEnv 统一落到对应 sessionId。
 	 *  kind 标明用户点的是哪一项：只有被点中的那项才算显式选择。 */
 	function onPickModel(name: string): void {
+		if (props.detached === true) {
+			// 旧模型专属档位不得原样带入新模型（例如 max → 只支持 high 的模型）。
+			const valid: boolean = thinkLevels.value.some((item: LevelOption): boolean => item.value === currentThink.value)
+			emit('change', name, valid ? currentThink.value : 'auto', currentContext.value, 'model')
+			return
+		}
 		emit('change', name, currentThink.value, currentContext.value, 'model')
 	}
 	/** 三级页点选后回二级配置页。

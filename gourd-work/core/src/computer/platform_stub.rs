@@ -56,6 +56,17 @@ pub fn preflight_sync() -> Result<(), PlatformError> {
     Err(PlatformError::Unsupported(UNSUPPORTED.into()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub foreground: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Capture {
     pub png: Vec<u8>,
@@ -64,11 +75,31 @@ pub struct Capture {
     pub geometry: DisplayGeometry,
 }
 
+pub async fn list_windows() -> Result<Vec<WindowInfo>, PlatformError> {
+    Err(PlatformError::Unsupported(UNSUPPORTED.into()))
+}
+
+pub fn list_windows_sync() -> Result<Vec<WindowInfo>, PlatformError> {
+    Err(PlatformError::Unsupported(UNSUPPORTED.into()))
+}
+
+pub fn foreground_window_sync() -> isize {
+    0
+}
+
 pub async fn capture(_max_long_edge: u32) -> Result<Capture, PlatformError> {
     Err(PlatformError::Unsupported(UNSUPPORTED.into()))
 }
 
 pub fn capture_sync(_max_long_edge: u32) -> Result<Capture, PlatformError> {
+    Err(PlatformError::Unsupported(UNSUPPORTED.into()))
+}
+
+pub async fn capture_window(_hwnd: isize, _max_long_edge: u32) -> Result<Capture, PlatformError> {
+    Err(PlatformError::Unsupported(UNSUPPORTED.into()))
+}
+
+pub fn capture_window_sync(_hwnd: isize, _max_long_edge: u32) -> Result<Capture, PlatformError> {
     Err(PlatformError::Unsupported(UNSUPPORTED.into()))
 }
 

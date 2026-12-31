@@ -556,15 +556,80 @@
         state.scale = track.clientWidth ? (track.clientWidth / (ch.width || 300)) : 1;
         positionTile(tile, state);
         /* 采样当前位移（换算成原图像素，与提交坐标同一口径）。
-           时间戳必须严格递增：同一毫秒内的重复采样会被后台判非法。
-           上限 200 点：后台拒绝超过 400 点的请求（防内存/CPU 放大），客户端先截断。 */
-        state.sampleTrail = function () {
-            if (state.trailT.length >= 200) return;
+           时间戳必须严格递增：同一毫秒内的重复采样会让后台判非法。
+
+           【codereview 修复·按时间分桶】旧实现每个 pointermove 都采，60~120Hz（高回报率
+           鼠标更密）下 1.5~2 秒就采满 200 点上限，之后 offset 继续变而轨迹永远停在最后
+           一个点 —— 后台行为校验要求「轨迹终点 == 提交坐标」（容差 3px），于是判
+           `trail ends at Xpx but submitted offset is Ypx` 直接拒绝，表现为「明明拖对齐了
+           却一直验证失败」，且换图也救不回来（每轮都复现）。按 20ms 分桶后点数只与
+           拖动时长成正比，轨迹末点始终是最新位移。
+           【收尾采样必须成功】final=true 时不受分桶与点数上限限制：末点直接对齐提交位移
+           （点数 >= 2 时就地改写末点，否则追加），时间戳取 now 与 last+1 的较大者。 */
+        state.sampleTrail = function (final) {
             var now = Date.now() - state.dragStartAt;
-            var last = state.trailT.length ? state.trailT[state.trailT.length - 1] : -1;
-            if (now <= last) return;
-            state.trailT.push(now);
-            state.trailX.push(Math.round(state.offset / state.scale));
+            var x = Math.round(state.offset / state.scale);
+            if (state.trailT.length === 0) {
+                state.trailT.push(0);
+                state.trailX.push(x);
+                return;
+            }
+            var last = state.trailT[state.trailT.length - 1];
+            if (!final) {
+                if (now - last < CAPTCHA_MIN_SAMPLE_GAP_MS) return;
+                if (state.trailT.length >= CAPTCHA_MAX_TRAIL_POINTS) return;
+                state.trailT.push(now);
+                state.trailX.push(x);
+                return;
+            }
+            var at = now > last ? now : last + 1;
+            if (state.trailT.length >= 2) {
+                state.trailT[state.trailT.length - 1] = at;
+                state.trailX[state.trailX.length - 1] = x;
+            } else {
+                state.trailT.push(at);
+                state.trailX.push(x);
+            }
+        };
+        /* 收尾合规化：末点已对齐提交位移后，若与倒数第二点的跨度超过后台
+           MaxTrailStepPX(60)，就在这两点之间【向前插值补点】（时间戳线性插值、严格递增）；
+           时间戳不够用（1ms 内跨 200px 补不出严格递增的点）或插值后仍超限时，改为
+           【向前回删】到跨度合规（保留末点，且点数不低于后台 MinTrailPoints）。
+           【为什么不能只覆盖末点】覆盖末点会让相邻两点一步跨出 60px 上限，同样被拒
+           （行为级仿真实测：覆盖末点仍报 `step of 100px`）。 */
+        state.finalizeTrail = function (submittedX) {
+            var i = state.trailT.length - 1;
+            while (i > 0) {
+                var gap = state.trailX[i] - state.trailX[i - 1];
+                if (gap > CAPTCHA_MAX_TRAIL_STEP_PX) {
+                    var steps = Math.ceil(gap / CAPTCHA_MAX_TRAIL_STEP_PX);
+                    var insT = [], insX = [];
+                    var prevT = state.trailT[i - 1];
+                    for (var k = 1; k < steps; k++) {
+                        var tt = Math.round(state.trailT[i - 1] + (state.trailT[i] - state.trailT[i - 1]) * k / steps);
+                        if (tt > prevT && tt < state.trailT[i]) {
+                            insT.push(tt);
+                            insX.push(Math.round(state.trailX[i - 1] + gap * k / steps));
+                            prevT = tt;
+                        }
+                    }
+                    if (insT.length > 0) {
+                        state.trailT.splice.apply(state.trailT, [i, 0].concat(insT));
+                        state.trailX.splice.apply(state.trailX, [i, 0].concat(insX));
+                        i += insT.length;
+                    }
+                }
+                i--;
+            }
+            var guard = 0;
+            while (state.trailT.length > CAPTCHA_MIN_TRAIL_POINTS &&
+                Math.abs(state.trailX[state.trailX.length - 1] - state.trailX[state.trailX.length - 2]) > CAPTCHA_MAX_TRAIL_STEP_PX &&
+                guard < 4096) {
+                state.trailT.splice(state.trailT.length - 2, 1);
+                state.trailX.splice(state.trailX.length - 2, 1);
+                guard++;
+            }
+            state.trailX[state.trailX.length - 1] = submittedX;
         };
         /* 【P2 修复·stale scale】轨道是 width:100% + max-width:300px，窗口缩放会改它的
            实际宽度。旧实现只在渲染那一刻量一次 scale，之后窗口变化不再重测，提交时
@@ -625,6 +690,15 @@
     // 松手时位移不足此值（显示像素）不提交校验，直接回弹到起点。
     // 否则点一下图片就松手会白白消耗一张挑战并显示「验证失败」。
     var CAPTCHA_MIN_DRAG_PX = 8;
+    /* 提交前本地预检的两条硬下限，与后台 behavior.go 的 MinTrailPoints /
+       MinTrailDurationMS 同值（见 finishCaptcha 里的用法说明）。 */
+    var CAPTCHA_MIN_TRAIL_POINTS = 5;
+    var CAPTCHA_MIN_TRAIL_MS = 200;
+    /* 轨迹采样：途中按时间分桶（点数只与拖动时长成正比，不会被高频事件采满）、
+       收尾补点保证每一步都不超过后台 MaxTrailStepPX。两者与服务端同值。 */
+    var CAPTCHA_MIN_SAMPLE_GAP_MS = 20;
+    var CAPTCHA_MAX_TRAIL_POINTS = 380;
+    var CAPTCHA_MAX_TRAIL_STEP_PX = 60;
 
     function finishCaptcha(round, st, isCancel) {
         if (!st.dragging || st.settled) return;
@@ -644,7 +718,23 @@
         // 显示像素 → 原图像素；tile_x 是滑块起始横坐标
         var originX = st.ch.tile_x + Math.round(st.offset / st.scale);
         var originY = st.ch.tile_y;
-        st.sampleTrail(); // 收尾采样：保证轨迹终点与提交坐标一致
+        st.sampleTrail(true); // 收尾采样：末点必须落在提交位移上（不受分桶/上限限制）
+        st.finalizeTrail(Math.round(st.offset / st.scale)); // 末段跨度过大时向前插值补点
+        /* 【codereview 修复·提交前本地预检】后台行为校验（behavior.go）失败的每一次提交
+           都计入惩罚窗口（同一 IP 8 次/20 分钟）与提交限流（15 次/20 分钟）。「点数 < 5」
+           「拖动耗时 < 200ms」是客户端自己就能判定的确定性失败，照发只会烧掉用户的限流
+           额度、把用户锁 20 分钟后还看到同一句「验证失败，请重试」。这里本地拦下：
+           只回弹、不提交、不消耗挑战，用户可以立刻重来。阈值与服务端同源
+           （MinTrailPoints / MinTrailDurationMS）。 */
+        if (st.trailT.length < CAPTCHA_MIN_TRAIL_POINTS || st.trailT.length < 2 ||
+            (st.trailT[st.trailT.length - 1] - st.trailT[0]) < CAPTCHA_MIN_TRAIL_MS) {
+            st.offset = 0;
+            st.trailT = [];
+            st.trailX = [];
+            var backTile = document.getElementById('accountCaptchaTile');
+            if (backTile) backTile.style.transform = 'translateX(0px)';
+            return;
+        }
         st.settled = true;
         round.verifying = true;
         setCaptchaBusy(true);
@@ -732,7 +822,7 @@
         /* 右：表单区 */
         h += '<div class="account-auth-main">';
         h += '<div class="account-brand">'
-            + '<img class="account-brand-logo" src="/img/favicon.png" alt="" aria-hidden="true">'
+            + '<img class="account-brand-logo" src="/img/favicon-128.png" alt="" aria-hidden="true">'
             + '<span class="account-brand-name">GWork</span></div>';
         /* 副标题（登录 GWork / 创建账号）已移除：品牌标与分段控件已表意，避免重复 */
         h += '<div class="account-tabs" data-mode="' + authMode + '">'

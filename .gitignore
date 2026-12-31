@@ -127,6 +127,20 @@ gourd-work-app/.tmpwork/
 gourd-work-app/build/tab-icons-preview.png
 # 根目录误落的 PowerShell 残片（内容只有一行残缺赋值，不是可执行脚本）
 /wrap.ps1
+# ── 任务一次性文件的命名兜底（2026-12-31）────────────────────────────────────
+# 正常路径：内核给每次运行一个会话私有的 scratch 目录，提示词要求临时文件只写
+# 在那里，任务收尾时整目录删除，根本不会出现在项目树里。下面这些是**模型没遵守
+# 约定、仍把探针/诊断文件丢在项目根**时的最后一道防线——历史上实测过的形态：
+# 根目录的 probe.js / head-*.js / *.probe.* / _mut_*.cjs。只锚定仓库根，避免误伤
+# 项目源码里恰好同名的文件（src/ 下的 probe 测试不在此列）。
+/probe.js
+/probe.cjs
+/probe.mjs
+/head-*.js
+/head-*.cjs
+/_mut_*.cjs
+/_mut_*.js
+/_mut_*.mjs
 # 工具/系统在仓库根误建的缓存：Qoder 粘贴图缓存、PowerShell 模块分析缓存。
 # 这两项历史上曾被误提交进 HEAD，已于 2026-12 用 `git rm --cached` 从索引移除
 # （仅停止跟踪，本机文件仍留在磁盘上）。

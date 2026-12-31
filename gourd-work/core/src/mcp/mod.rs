@@ -1438,9 +1438,12 @@ impl McpManager {
                     // delay again instead of inheriting a 4s backoff.
                     h.reconnect_attempts = 0;
                 }
-                self.slot_for(name).await.map(|lease| lease.slot()).ok_or_else(|| {
-                    anyhow::anyhow!("MCP server {} reconnected but has no connection", name)
-                })
+                self.slot_for(name)
+                    .await
+                    .map(|lease| lease.slot())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("MCP server {} reconnected but has no connection", name)
+                    })
             }
             Err(e) => {
                 warn!(server = %name, error = %e, "MCP auto-reconnect failed");

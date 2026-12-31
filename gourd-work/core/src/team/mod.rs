@@ -116,6 +116,16 @@ pub struct ParentRun {
     /// `<workspace>/.gwork/` after an abnormal exit. `None` for callers with no
     /// session storage (CLI one-shots, ACP).
     pub session_dir: Option<std::path::PathBuf>,
+    /// The context window the delegating run is compressing against.
+    ///
+    /// A sub-agent has no session storage and no meter of its own, but it runs
+    /// against the **same provider window** as the conversation that delegated
+    /// it — inheriting 0 here made every sub-agent compress at the global 256K
+    /// trigger even when the user had picked 1M, so delegated work spent its
+    /// turns re-reading files the sweep had just replaced with placeholders.
+    /// 0 = the caller has no session choice; the compressor keeps the global
+    /// default rather than collapsing the budget to the 1-token floor.
+    pub context_length: i64,
 }
 
 /// Result from a sub-agent execution.
@@ -177,7 +187,9 @@ pub fn join_effort_line(meta: &str, body: &str) -> String {
 /// Team orchestrator managing sub-agent lifecycle.
 pub struct TeamOrchestrator {
     registry: Arc<ToolRegistry>,
-    results: Arc<Mutex<HashMap<String, SubAgentResult>>>,
+    // Shared ownership lets `finish` both retain a result for `get_result` and
+    // return it to the tool without cloning a potentially multi-megabyte answer.
+    results: Arc<Mutex<HashMap<String, Arc<SubAgentResult>>>>,
 }
 
 /// Which model a sub-agent runs on: its own if the definition names one,
@@ -234,7 +246,7 @@ impl TeamOrchestrator {
         workspace: std::path::PathBuf,
         frame_tx: mpsc::UnboundedSender<Frame>,
         parent: ParentRun,
-    ) -> SubAgentResult {
+    ) -> Arc<SubAgentResult> {
         info!(task_id = %task.id, agent = %task.agent_name, depth = task.depth, "spawning sub-agent");
 
         // ── Resolve the definition first ─────────────────────────────────────
@@ -390,15 +402,19 @@ impl TeamOrchestrator {
             access_mode: "full".into(),
             max_turns,
             run_id: run_id.clone(),
+            steer_runs: None,
             start_seq: 0,
             hitl_approved: true, // sub-agents run without approval gates
             gate: Some(gate),
             change_ledger: parent.change_ledger.clone(),
-            // Sub-agents have no session storage and no meter of their own:
-            // their context_size frames are not forwarded to the parent UI
-            // (Java TaskTalent forwards only a subset), so the ledger fields
-            // stay empty and the denominator unknown.
-            context_length: 0,
+            // Sub-agents have no session storage and no meter of their own
+            // (their context_size frames are not forwarded to the parent UI),
+            // but the **compression budget** is a different question: they run
+            // against the same provider window as the conversation that
+            // delegated them. Inheriting 0 here used to keep the global 256K
+            // trigger, so a 1M session's sub-agents compressed — and then
+            // re-read everything the sweep had just cleared — at 186K.
+            context_length: parent.context_length,
             turn_start_ms: chrono::Utc::now().timestamp_millis(),
             usage_seed: crate::session_usage::SessionUsageSum::default(),
             // Sub-agents have no `/compact` entry point.
@@ -443,17 +459,26 @@ impl TeamOrchestrator {
         //   - 子代理自身的 checklist 落点（无 session 存储 → 每次委派一个私有草稿
         //     目录，见 `session::subagent_todo_path`），避免它写完清单后自己也找不到。
         let dialect = crate::react::prompt::shell_dialect_rules();
+        // 子代理没有自己的会话目录，临时文件归到**父会话**名下：父会话删除时一并清掉，
+        // 不会落到项目根，也不会和父代理自己的临时目录混在一起（目录名是它自己的 run id）。
+        let scratch = crate::session::run_scratch_dir(
+            parent.session_dir.as_deref(),
+            &config.workspace,
+            &run_id,
+        );
         let env_block = format!(
             "## Environment\n\
              - Workspace: {workspace}\n\
              - You run inside this workspace; relative paths resolve against it. Prefer absolute paths for anything you report back.\n\
-             - Your task checklist is optional; if you use `todowrite`, it is a private scratch list for this sub-task only: it is never shown to the user and is deleted when the task ends.{dialect}",
+             - Your task checklist is optional; if you use `todowrite`, it is a private scratch list for this sub-task only: it is never shown to the user and is deleted when the task ends.{dialect}\n\
+             {scratch_rule}",
             workspace = config.workspace.display(),
             dialect = if dialect.is_empty() {
                 String::new()
             } else {
                 format!("\n{}", dialect)
             },
+            scratch_rule = crate::react::prompt::scratch_dir_rule(&scratch),
         );
         // 【2026-12-21 · 轮次预算块】子代理此前**不知道自己的轮次上限**：`max_turns`
         // 只是内核里的一个数字，system prompt 里一字未提。于是一个被委派出去的
@@ -494,17 +519,20 @@ impl TeamOrchestrator {
         // sub-agents with the same name and description still get separate cards.
         // The frontend keys its card map on it (`resolveAgentState`).
         let invocation_id = task.id.clone();
-        let _ = frame_tx.send(Frame::agent_start_with_meta(
-            &parent.session_id,
-            &def.name,
-            &task.description,
-            &invocation_id,
-            task.background,
-            task.bg_key.as_deref(),
-            &model_id,
-            resolved.level.as_deref(),
-            resolved.source.as_str(),
-        ));
+        let _ = frame_tx.send(
+            Frame::agent_start_with_meta(
+                &parent.session_id,
+                &def.name,
+                &task.description,
+                &invocation_id,
+                task.background,
+                task.bg_key.as_deref(),
+                &model_id,
+                resolved.level.as_deref(),
+                resolved.source.as_str(),
+            )
+            .extra("parentRunId", serde_json::json!(&parent.run_id)),
+        );
 
         // Derive a child token from the parent run so that a Stop on the parent
         // session propagates here.
@@ -520,15 +548,18 @@ impl TeamOrchestrator {
         if cancel.is_cancelled() {
             // Parent already stopped before we got going: report it rather than
             // starting a run that would be cancelled on its first turn check.
-            let _ = frame_tx.send(Frame::agent_end(
-                &parent.session_id,
-                &def.name,
-                &task.description,
-                &invocation_id,
-                false,
-                "cancelled before start",
-                task.background,
-            ));
+            let _ = frame_tx.send(
+                Frame::agent_end(
+                    &parent.session_id,
+                    &def.name,
+                    &task.description,
+                    &invocation_id,
+                    false,
+                    "cancelled before start",
+                    task.background,
+                )
+                .extra("parentRunId", serde_json::json!(&parent.run_id)),
+            );
             return self
                 .finish(
                     &task,
@@ -543,6 +574,14 @@ impl TeamOrchestrator {
                 .await;
         }
 
+        // 一次性文件目录在上面就写进了提示词，守卫必须先于 run 武装：panic 会跳过
+        // await 之后的删除。子代理没有挂起恢复，任何返回都是终点；提前 return
+        // （深度上限、未知代理、取消）还没向模型广告这个目录，不武装。
+        let mut scratch_guard = crate::session::RunScratchGuard::arm(
+            parent.session_dir.as_deref(),
+            &config.workspace,
+            &run_id,
+        );
         // The sub-agent runs on its own channel so its frames can be re-stamped
         // and filtered before they reach the user's session. Handing it `frame_tx`
         // directly would put frames carrying `sessionId: "sub-<id>"` on the wire,
@@ -556,6 +595,7 @@ impl TeamOrchestrator {
         let fwd_desc = task.description.clone();
         let fwd_invocation = invocation_id.clone();
         let fwd_background = task.background;
+        let fwd_parent_run = parent.run_id.clone();
         let forwarder = tokio::spawn(forward_subagent_frames(
             sub_rx,
             fwd_tx,
@@ -564,6 +604,7 @@ impl TeamOrchestrator {
             fwd_desc,
             fwd_invocation,
             fwd_background,
+            fwd_parent_run,
         ));
 
         let result = agent.run(&config, history, sub_tx, cancel).await;
@@ -577,6 +618,9 @@ impl TeamOrchestrator {
             &config.workspace,
             &run_id,
         );
+        // 子代理的一次性文件与它的清单同一归属：进父会话的存储目录，跑完即删。
+        // 它没有自己的会话目录（`session_dir` 恒为 None），所以清理必须用父会话的。
+        scratch_guard.finish();
         // Dropping `sub_tx` above closed the channel, so the forwarder drains and
         // exits on its own; awaiting it keeps the last frames from racing the
         // `agent_end` we are about to send.
@@ -593,15 +637,18 @@ impl TeamOrchestrator {
 
         // Emit agent_end frame
         let summary: String = output.chars().take(500).collect();
-        let _ = frame_tx.send(Frame::agent_end(
-            &parent.session_id,
-            &def.name,
-            &task.description,
-            &invocation_id,
-            success,
-            &summary,
-            task.background,
-        ));
+        let _ = frame_tx.send(
+            Frame::agent_end(
+                &parent.session_id,
+                &def.name,
+                &task.description,
+                &invocation_id,
+                success,
+                &summary,
+                task.background,
+            )
+            .extra("parentRunId", serde_json::json!(&parent.run_id)),
+        );
 
         self.finish(
             &task,
@@ -620,17 +667,31 @@ impl TeamOrchestrator {
 
     /// Record a result and return it. Single exit point so every early return
     /// above is also retrievable by `get_result` / `await_tasks`.
-    async fn finish(&self, task: &SubAgentTask, result: SubAgentResult) -> SubAgentResult {
+    async fn finish(&self, task: &SubAgentTask, result: SubAgentResult) -> Arc<SubAgentResult> {
+        let result = Arc::new(result);
         self.results
             .lock()
             .await
-            .insert(task.id.clone(), result.clone());
+            .insert(task.id.clone(), Arc::clone(&result));
         result
     }
 
     /// Get a completed task result.
     pub async fn get_result(&self, task_id: &str) -> Option<SubAgentResult> {
-        self.results.lock().await.get(task_id).cloned()
+        self.results
+            .lock()
+            .await
+            .get(task_id)
+            .map(|result| result.as_ref().clone())
+    }
+
+    /// Release the orchestrator's copy once the tool layer has taken ownership
+    /// of a result. Background answers remain available through `BG_RESULTS`;
+    /// foreground answers are already in the tool response. `get_result` keeps
+    /// its existing semantics until that hand-off, and a repeated release is a
+    /// harmless no-op (important when a waiting tool call is cancelled).
+    pub async fn release_result(&self, task_id: &str) {
+        self.results.lock().await.remove(task_id);
     }
 }
 
@@ -701,6 +762,7 @@ pub async fn forward_subagent_frames(
     description: String,
     invocation_id: String,
     background: bool,
+    parent_run_id: String,
 ) {
     while let Some(mut frame) = rx.recv().await {
         let kind = frame.frame_type.as_str();
@@ -769,6 +831,7 @@ pub async fn forward_subagent_frames(
             // Preserve the parent run id so the frontend's run-scoped batch keys
             // and its "is this frame for the active run" checks still line up.
             hb.run_id = frame.run_id.clone();
+            hb = hb.extra("parentRunId", serde_json::json!(&parent_run_id));
             let _ = tx.send(hb);
             continue;
         }
@@ -776,6 +839,7 @@ pub async fn forward_subagent_frames(
         // Foreground content frames: re-stamp the session and attribute them to
         // this agent's card.
         frame.session_id = Some(parent_session.clone());
+        frame = frame.extra("parentRunId", serde_json::json!(&parent_run_id));
         if !is_nested_agent_frame {
             stamp_agent_attribution(
                 &mut frame,
@@ -895,8 +959,11 @@ mod tests {
     /// 无限续期不回来，有限的那一次在 react 侧。
     #[test]
     fn subagent_turn_budget_is_hard_and_narrowed_by_the_definition() {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/team/mod.rs"))
+        let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/team/mod.rs"))
             .expect("team module must be readable");
+        // 只扫生产代码：本测试自己的断言文本就写着被禁的 `context_length: 0,`，
+        // 扫全文件会让守卫被自己的 needle 打中。
+        let src = raw.split("mod tests").next().unwrap_or(&raw);
         assert!(
             src.contains("settings.general.auto_rethink = false;"),
             "a sub-agent must not auto-extend its own turn budget"
@@ -910,6 +977,18 @@ mod tests {
         assert!(
             src.contains(".clamp(1, settings.general.max_turns.max(1))"),
             "a definition may narrow the budget but never widen it past the operator's setting"
+        );
+        // 【2026-12-29 codereview】窗口必须跟着委派走。写死 `context_length: 0`
+        // 会让 `for_window(0)` 退回全局 256K：1M 会话的子代理在 18.6 万 token
+        // 就被清扫，然后把刚看过的文件重读一遍——主代理修过的缺陷在子代理上原样复现。
+        assert!(
+            src.contains("context_length: parent.context_length,"),
+            "a sub-agent must compress against the delegating run's window, not \
+             the global default"
+        );
+        assert!(
+            !src.contains("context_length: 0,"),
+            "a hardcoded 0 puts every sub-agent back on the global 256K trigger"
         );
     }
 
@@ -1334,6 +1413,7 @@ mod tests {
             "find things".into(),
             "task-abc".into(),
             background,
+            "run-parent".into(),
         ));
         h.await.unwrap();
         let mut out = Vec::new();

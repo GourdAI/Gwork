@@ -40,6 +40,7 @@
 //!    files claim a sid, and the largest one wins.
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::PathBuf;
 
 use chrono::{Datelike, Local, NaiveDate};
@@ -511,9 +512,35 @@ fn archive_one(
     let mut max_ts = since_ts;
     let mut changed = false;
     stats.read += 1;
+    /* 本会话私有暂存：month → day → 增量。读成功后才折进 ledgers（见下方 read_err 分支）。 */
+    let mut pending: HashMap<String, HashMap<String, LedgerDay>> = HashMap::new();
 
-    let content = std::fs::read_to_string(&sf.stream)?;
-    for line in content.lines() {
+    // 【2026-12-30 内存】逐行流式读，不再 `read_to_string` 整份流文件。
+    // do_archive 会遍历**所有**会话，冷启动/跨月 watermark 缺失时逐个整读：本机实测
+    // 最大单文件 84MB，一次性读成一块 String 就是 84MB 连续分配，反复申请/释放这种
+    // 大块正是 Windows 系统堆「释放后不归还提交页」的碎片高水位来源（实测主进程私有
+    // 2.26GB / 工作集仅 334MB）。逐行复用同一块缓冲后峰值与文件大小解耦；
+    // 预过滤、watermark 门槛、累加口径一行未改。
+    let file = std::fs::File::open(&sf.stream)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut raw = String::new();
+    /* 读一半出错必须与旧的 `read_to_string(...)?` 同语义：**整轮不记账、不动 watermark**。
+       只 break 然后照常写 watermark 会把 size 推到「整份文件」，而尾部的 trace 从未累加：
+       下一次归档命中 size 相等的快路径直接 skip，那段用量就永久丢了（比整份读失败更糟——
+       旧实现返回 Err，watermark 不动，下次还会重读）。故这里记下错误，累加完前缀后直接
+       返回 Err，由 do_archive 记 warn 并跳过本会话的 watermark 更新。 */
+    let mut read_err: Option<std::io::Error> = None;
+    loop {
+        raw.clear();
+        match reader.read_line(&mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        }
+        let line = raw.trim_end_matches(['\n', '\r']);
         // Cheap substring pre-filter: the vast majority of lines are text and
         // reasoning deltas that must never be JSON-parsed.
         let is_trace = line.contains("\"type\":\"trace\"");
@@ -544,8 +571,8 @@ fn archive_one(
         let mk = month_key(date);
         let dk = date_key(date);
 
-        let target = ledger(paths, ledgers, &mk);
-        let day = target.days.entry(dk).or_default();
+        let target = pending.entry(mk).or_default();
+        let day = target.entry(dk).or_default();
 
         if is_trace {
             let model = frame
@@ -583,8 +610,40 @@ fn archive_one(
         }
         day.push_session(&sf.sid);
 
-        target.dirty = true;
         changed = true;
+    }
+
+    /* 读失败：与旧 `read_to_string(...)?` 同语义 —— 本会话这一轮**什么都不记、watermark
+       不动**，下次归档还会重读整份。只 break 却照常写 watermark 会把 size 推到整份文件，
+       而尾部 trace 从未累加：下一轮命中 size 相等的快路径直接 skip，那段用量永久丢失。
+       故把逐行累加先落进**本会话私有暂存**，读成功后再一次性折进各月分片；读失败直接
+       丢弃暂存返回 Err（do_archive 记 warn 后继续下一个会话）。这样既不用回滚已改的分片，
+       也不会留下「半个会话的用量 + 不动的 watermark」在下一轮被重复计一遍。 */
+    if let Some(e) = read_err {
+        return Err(anyhow::anyhow!("stream read failed: {e}"));
+    }
+    for (mk, days) in pending {
+        let target = ledger(paths, ledgers, &mk);
+        for (dk, day) in days {
+            let slot = target.days.entry(dk).or_default();
+            slot.messages = slot.messages.saturating_add(day.messages);
+            for sid in day.sessions {
+                slot.push_session(&sid);
+            }
+            for (key, stat) in day.models {
+                let agg = slot.models.entry(key).or_default();
+                agg.tokens = agg.tokens.saturating_add(stat.tokens);
+                agg.input = agg.input.saturating_add(stat.input);
+                agg.output = agg.output.saturating_add(stat.output);
+                agg.cache_read = agg.cache_read.saturating_add(stat.cache_read);
+                agg.cache_creation = agg.cache_creation.saturating_add(stat.cache_creation);
+                agg.rounds = agg.rounds.saturating_add(stat.rounds);
+                if agg.uid.is_none() {
+                    agg.uid = stat.uid;
+                }
+            }
+        }
+        target.dirty = true;
     }
 
     // Always refresh the watermark, even with no new events, so the next pass
@@ -1634,5 +1693,83 @@ mod tests {
 
         // And the new day is present.
         assert_eq!(s.all().get(&day).unwrap().tokens(), 10);
+    }
+
+    /// **Regression lock for a defect introduced by the streaming-read refactor.**
+    ///
+    /// Switching `read_to_string` to `BufReader::read_line` also changed the failure
+    /// mode: the first revision `break`-ed out of the loop on an I/O error and then
+    /// wrote the watermark anyway, setting `size` to the **whole** file while the tail
+    /// after the error was never accumulated. The next pass hits the size-equality
+    /// fast path and skips forever, so that usage is lost permanently — strictly worse
+    /// than the old whole-file read, which returned `Err` and left the watermark alone.
+    ///
+    /// Reproduced with a stream path that is a directory: `File::open` succeeds on
+    /// Windows for a directory handle but the first read fails, which is exactly the
+    /// "opened fine, died mid-read" shape. Contract: no shard is written, no watermark
+    /// is recorded, and a later healthy pass still accounts for every frame.
+    #[test]
+    fn mid_read_failure_neither_accounts_nor_advances_the_watermark() {
+        let s = Scratch::new("readerr");
+        let day = Local::now().date_naive();
+        let frames = [
+            s.trace("m1", 100, 50, ms_for(day)),
+            s.trace("m1", 10, 5, ms_for(day) + 1000),
+        ];
+        let real = s.session("work-err1", &frames);
+        let real_size = std::fs::metadata(&real).unwrap().len();
+
+        // A directory masquerading as the stream file: openable, unreadable.
+        let bogus = s.sessions_dir().join("not-a-file");
+        std::fs::create_dir_all(&bogus).unwrap();
+        let sf = SessionFile {
+            sid: "work-err1".to_string(),
+            stream: bogus.clone(),
+            size: real_size,
+        };
+        let mut ledgers: IndexMap<String, MonthLedger> = IndexMap::new();
+        let mut stats = ArchiveStats::default();
+        let cm = month_key(day);
+        let pm = month_key(prev_month_end(day));
+        let res = archive_one(
+            &s.paths,
+            &sf,
+            &mut ledgers,
+            &[],
+            &cm,
+            &pm,
+            &mut stats,
+        );
+        assert!(res.is_err(), "a mid-read failure must surface as Err");
+        assert!(
+            ledgers.values().all(|l| !l.dirty && l.days.is_empty()),
+            "no partial day may be folded into a shard: {:?}",
+            ledgers.values().map(|l| l.days.len()).collect::<Vec<_>>()
+        );
+        for l in ledgers.values() {
+            assert!(
+                !l.watermarks.contains_key("work-err1"),
+                "watermark must not advance past bytes that were never accumulated"
+            );
+        }
+        assert!(
+            !ledger_file(&s.paths, &cm).exists(),
+            "nothing may be persisted for a failed session"
+        );
+
+        // A healthy pass afterwards must still see the full usage — proof the failed
+        // pass neither half-counted nor permanently skipped the file.
+        s.archive();
+        let d = s.all().get(&day).cloned().expect("day archived on retry");
+        assert_eq!(d.tokens(), 165, "100+50 + 10+5 counted exactly once");
+        assert_eq!(d.rounds(), 2);
+        assert_eq!(
+            read_ledger(&s.paths, &cm)
+                .watermarks
+                .get("work-err1")
+                .map(|w| w.size),
+            Some(real_size),
+            "watermark written only by the successful pass"
+        );
     }
 }

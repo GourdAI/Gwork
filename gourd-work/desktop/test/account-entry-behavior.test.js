@@ -248,13 +248,13 @@ test('switching zh → en → zh keeps the popover open and restores every label
     const pop = dom.byId['accountPopover'];
     const labels = () => pop.querySelectorAll('.account-pop-item-label, .account-theme-btn')
       .map((n) => n.textContent);
-    assert.deepEqual(labels(), ['设置', '外观', '系统', '浅色', '深色', '检查更新', '退出登录']);
+    assert.deepEqual(labels().slice(1), ['设置', '外观', '系统', '浅色', '深色', '检查更新', '退出登录']);
     i18n.set('en');
     assert.equal(pop.style.display, 'block', 'popover must stay open across a locale change');
-    assert.deepEqual(labels(), ['Settings', 'Appearance', 'System', 'Light', 'Dark', 'Check for updates', 'Sign out']);
+    assert.deepEqual(labels().slice(1), ['Settings', 'Appearance', 'System', 'Light', 'Dark', 'Check for updates', 'Sign out']);
     i18n.set('zh-CN');
     assert.equal(pop.style.display, 'block', 'popover must still be open after switching back');
-    assert.deepEqual(labels(), ['设置', '外观', '系统', '浅色', '深色', '检查更新', '退出登录'],
+    assert.deepEqual(labels().slice(1), ['设置', '外观', '系统', '浅色', '深色', '检查更新', '退出登录'],
       'every label must return to Chinese after switching back (regression)');
   });
 });
@@ -529,6 +529,36 @@ test('CSS must not hide the popover/backdrop/modal by default; show() must set d
   }
   assert.ok(!/\.account-pop-stats\s*\{/.test(css),
     'standalone .account-pop-stats rule must be removed from app.css');
+});
+
+/* 2026-12 用户报障：点登录先闪一下，随后整层透明，正文透出来；账户菜单首次
+   打开也是透的。真因是入场关键帧 from { opacity: 0 } 再配 fill-mode: both。
+   WebView2 把这一帧合成卡住时，fill 会把弹层停在全透明，计算样式仍是实底。
+   可见性不得交给动画：关键帧不得写 opacity，声明不得带 both/forwards。
+   登录框的 transform 同时承担居中，也不能进关键帧：theme.css 的
+   reduced-motion 把动画压到 0.01ms 且只播一次，WebView2 会停在 0% 帧，
+   卡片因此停在视口中心偏下。账户菜单静止 transform 为 none，位移入场可留。 */
+test('account popup entrance must not ride visibility on an opacity keyframe', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'ui/css/app.css'), 'utf8');
+  const pop = css.match(/@keyframes\s+account-pop-in\s*\{([\s\S]*?)\n\}/);
+  assert.ok(pop, 'account-pop-in keyframes missing');
+  assert.ok(!/opacity\s*:/.test(pop[1]),
+    'account-pop-in must not animate opacity (a stalled WebView2 frame stays invisible)');
+  assert.ok(!/@keyframes\s+account-modal-in\b/.test(css),
+    'login modal must not have an entrance keyframe (reduced-motion holds the 0% transform)');
+  for (const sel of ['.account-popover', '.account-modal', '.account-modal-backdrop']) {
+    const rule = css.match(new RegExp('\\' + sel + '\\s*\\{([^}]*)\\}'));
+    assert.ok(rule, sel + ' rule missing');
+    assert.ok(!/\banimation\s*:[^;]*\b(?:both|forwards)\b/.test(rule[1]),
+      sel + ' must not use fill-mode both/forwards (it holds the from frame)');
+  }
+  const modal = css.match(/\.account-modal\s*\{([^}]*)\}/);
+  assert.ok(!/\banimation\s*:/.test(modal[1]),
+    'login modal centering transform must stay static; no entrance animation');
+  assert.ok(/transform:\s*translate\(-50%,\s*-50%\)/.test(modal[1]),
+    'login modal must stay centered by its static transform');
+  assert.ok(!/\.account-modal-backdrop[^{]*\{[^}]*animation\s*:/.test(css),
+    'modal backdrop must be opaque immediately; no entrance animation');
 });
 
 /* P1：profile 视图里点「退出登录」若失败/能力缺失，必须有可见文案，

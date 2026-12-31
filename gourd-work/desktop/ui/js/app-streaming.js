@@ -72,7 +72,7 @@ function reconcileSessionRunning(sess, opts) {
              * _recovering/_gateBuffering 置 false，此处的轮询在恢复结束后 ~200ms 内接手。
              * 轮询期间若恢复完成时 replay 已把 done 补到（isStreaming 翻 false 或 gen 被
              * 后续事件推进），守卫自然终止；设 30 次上限防止恢复卡死时无限轮询。 */
-            if (sess._recovering || sess._gateBuffering) {
+            if (sess._recovering || sess._gateBuffering || sess._gateBufferRebuildRequired) {
                 if ((opts._deferCount || 0) >= 30) return;
                 var deferGen = gen;
                 var deferOpts = Object.assign({}, opts, { _deferCount: (opts._deferCount || 0) + 1 });
@@ -186,10 +186,20 @@ function queueRunningText(sess, text, imagePaths, filePaths, toastKey) {
     var files = filePaths || [];
     if (!window.messageQueue) return;
     if (!queueText && images.length === 0 && files.length === 0) return;
+    var attachmentVersion = typeof _pendingFilesVersion === 'number' ? _pendingFilesVersion : 0;
+    var composerGeneration = sess._composerGeneration || 0;
     window.messageQueue.add(sess.sessionId, queueText, images, files).then(function() {
         updateMessageQueueUI();
-        clearInput();
-        clearAttachmentPreview();
+        /* 旧请求只能消费它发起时的那份输入，绝不能清掉后续草稿或另一会话。 */
+        if (activeSessionId === sess.sessionId
+                && (sess._composerGeneration || 0) === composerGeneration
+                && (typeof _pendingFilesVersion !== 'number' || _pendingFilesVersion === attachmentVersion)) {
+            var input = inChatMode ? chatInput : welcomeInput;
+            if (input && input.value.trim() === queueText) {
+                clearInput(!inChatMode);
+                clearAttachmentPreview();
+            }
+        }
         var key = toastKey
             || ((images.length || files.length) ? 'streaming.queued_with_attachments' : 'streaming.queued');
         if (typeof showToast === 'function') showToast(GourdI18n.t(key), 'info');
@@ -262,10 +272,12 @@ function withUploadedAttachments(sess, text, onUploaded) {
         names.push(pendingFiles[i].name);
     }
     var version = _pendingFilesVersion;
+    var composerGeneration = sess._composerGeneration || 0;
 
     /* 输入区是否仍是按下发送键时的样子。附件名是全局唯一的（app-ui.js 生成唯一名防覆盖），
        按名字逐个比对即可发现「上传期间删了/加了附件」；文本与版本号一起兜住改写与清空。 */
     function inputUnchanged() {
+        if (activeSessionId !== sess.sessionId || (sess._composerGeneration || 0) !== composerGeneration) return false;
         if (_pendingFilesVersion !== version) return false;
         if (getInputText() !== text) return false;
         if (pendingFiles.length !== names.length) return false;
@@ -295,14 +307,11 @@ function withUploadedAttachments(sess, text, onUploaded) {
     });
 }
 
-/* 运行中带附件的提交：附件落盘后按 Enter/Tab 的语义分流到插话或队列。 */
-function sendBlockedWithAttachments(sess, text, forceQueue) {
+/* 运行中带附件的提交只有一个方向：落盘后进入持久化队列。
+   插话必须由用户在队列项上显式触发，不再给 Enter 留第二条隐式路由。 */
+function sendBlockedWithAttachments(sess, text) {
     withUploadedAttachments(sess, text, function(refs) {
-        if (forceQueue === true) {
-            queueRunningText(sess, text, refs.imagePaths, refs.filePaths);
-            return;
-        }
-        sendSteer(sess, text, refs.imagePaths, refs.filePaths);
+        queueRunningText(sess, text, refs.imagePaths, refs.filePaths);
     });
 }
 
@@ -334,60 +343,79 @@ function makeSteerId() {
     return 'steer-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
-function sendSteer(sess, text, imagePaths, filePaths) {
-    if (!sess || sess._steerSending) return;
+function sendQueuedSteer(sess, item) {
+    if (!sess || !item || !sess.isStreaming || !sess.activeRunId) return;
+    if (item.originSteerId || !item.queueItemId) return;
+    var inflight = sess._steerInflightItemIds || (sess._steerInflightItemIds = {});
+    // 「这一行在飞」按行记账：同一会话的两行可以并发，单槽位会被较慢那行的
+    // .always() 清掉，另一行的发送键随即解锁，连点就把同一条插话发了两次。
+    if (inflight[item.queueItemId]) return;
+    if (window._queueProcessing && window._queueProcessing[sess.sessionId]) return;
     var steerId = makeSteerId();
-    var snapshot = (text || '').trim();
-    var images = imagePaths || [];
-    var files = filePaths || [];
-    var hasAttachments = images.length > 0 || files.length > 0;
+    var snapshot = (item.content || '').trim();
+    var images = item.imagePaths || [];
+    var files = item.filePaths || [];
     var runId = sess.activeRunId || '';
-    var pending = { steerId: steerId, text: snapshot, runId: runId, createdAt: Date.now(), state: 'sending',
+    var pending = { steerId: steerId, text: snapshot, runId: runId, createdAt: item.timestamp || Date.now(), state: 'sending',
         imagePaths: images, filePaths: files };
     sess.steerPending[steerId] = pending; // 先登记，处理 WS applied 早于 HTTP 200 的竞态
     sess._steerSending = true;
+    sess._steerSendingItemId = item.queueItemId;
+    inflight[item.queueItemId] = true;
+
+    function refreshQueue() {
+        if (window.messageQueue && window.messageQueue.caches) delete window.messageQueue.caches[sess.sessionId];
+        if (sess.sessionId === activeSessionId && typeof updateMessageQueueUI === 'function') {
+            updateMessageQueueUI({ force: true });
+        }
+    }
 
     $.ajax({
         url: '/web/chat/steer',
         method: 'POST',
-        // traditional：数组序列化成 imagePaths=a&imagePaths=b，后端按重复表单键取全量
-        traditional: true,
-        data: { sessionId: sess.sessionId, runId: runId, steerId: steerId, text: snapshot,
-            imagePaths: images, filePaths: files },
+        data: { sessionId: sess.sessionId, runId: runId, steerId: steerId,
+            queueItemId: item.queueItemId },
         headers: sess.projectRoot ? { 'X-Session-Cwd': encodeSessionCwdHeader(sess.projectRoot) } : {}
     }).done(function(resp) {
-        var status = resp && resp.data && resp.data.status;
+        var data = resp && resp.data || {};
+        var status = data.status;
+        var resolvedId = data.steerId || steerId;
+        if (resolvedId !== steerId) {
+            delete sess.steerPending[steerId];
+            pending.steerId = resolvedId;
+            sess.steerPending[resolvedId] = pending;
+        }
         if ((resp && resp.code === 200) && (status === 'accepted' || status === 'duplicate')) {
-            if (!sess.steerResolved[steerId] && sess.steerPending[steerId]) {
-                sess.steerPending[steerId].state = 'accepted';
+            if (!sess.steerResolved[resolvedId] && sess.steerPending[resolvedId]) {
+                sess.steerPending[resolvedId].state = 'accepted';
             }
-            clearInput();
-            clearAttachmentPreview();
-            if (typeof showToast === 'function') {
-                showToast(GourdI18n.t(hasAttachments
-                    ? 'streaming.steer_accepted_with_attachments' : 'streaming.steer_accepted'), 'info');
-            }
+            // 只转换既有队列项：绝不清空 composer，用户可能正在写下一条消息。
+            refreshQueue();
             return;
         }
-        delete sess.steerPending[steerId];
-        // 服务端判定这条插话没有可执行内容（空文本 + 附件路径全被判非法）：
-        // 不能谎报「已加入队列」，如实提示失败并保留输入与附件。
-        if (!snapshot && images.length === 0 && files.length === 0) {
-            if (typeof showToast === 'function') showToast(GourdI18n.t('streaming.steer_failed'), 'error');
+        delete sess.steerPending[resolvedId];
+        refreshQueue();
+        if (status === 'not_running') {
+            // 点击时恰好收尾：条目仍在原队列，让既有 FIFO 链路接管，不能再 add 一份。
+            if (typeof processMessageQueue === 'function') processMessageQueue(sess.sessionId);
             return;
         }
-        // run 已切换/刚结束或邮箱已满：可靠降级为已有持久化队列，附件路径一并带过去，
-        // 否则「插话 → 转队列」这一跳会把用户刚上传的图片静默丢掉。
-        // 提示语走 toastKey 传进去：box_full / deferred 两句本身已含「已加入队列」，
-        // 再叠一条 queued 就是重复提示。
-        queueRunningText(sess, snapshot, images, files,
-            status === 'box_full' ? 'streaming.steer_box_full' : 'streaming.steer_deferred');
+        if (status === 'queue_changed') {
+            if (typeof showToast === 'function') showToast(GourdI18n.t('streaming.steer_deferred'), 'info');
+        } else if (typeof showToast === 'function') {
+            showToast(GourdI18n.t('streaming.steer_failed'), 'error');
+        }
     }).fail(function() {
         delete sess.steerPending[steerId];
-        // 网络失败不清空输入与附件，不自动重试，避免是否已受理不确定时重复执行。
+        // 网络失败不删除/复制队列项，也不自动重试，避免受理状态不确定时重复执行。
+        refreshQueue();
         if (typeof showToast === 'function') showToast(GourdI18n.t('streaming.steer_failed'), 'error');
     }).always(function() {
         sess._steerSending = false;
+        // 只解锁自己这一行；另一行可能仍在飞，不能被这次收尾顺手放行。
+        delete inflight[item.queueItemId];
+        if (!Object.keys(inflight).length) sess._steerSendingItemId = null;
+        refreshQueue();
     });
 }
 
@@ -442,7 +470,7 @@ function isBareSubagentSelection(text) {
     return subagentNames().indexOf(text.substring(1)) >= 0;
 }
 
-function sendMessage(forceQueue) {
+function sendMessage() {
     var inputEl = inChatMode ? chatInput : welcomeInput;
     var rawText = inputEl ? inputEl.value : '';
     var text = getInputText();
@@ -454,7 +482,7 @@ function sendMessage(forceQueue) {
        ⚠ prefix 只是「路由附加物」，不是用户键入的命令：isCommand 等一切
        「用户是否手打了斜杠命令」的判定都必须基于 userTyped（注入前原文），
        否则挂了 chip 的普通请求会因 text 以 / 开头被误判为命令，进而被下面的
-       「命令需 Tab 排队 / 命令不支持附件」拦截，消息发不出去。 */
+       「命令不支持附件」拦截，消息发不出去。 */
     var userTyped = text;
     var chips = (inputEl && typeof getSkillChips === 'function') ? getSkillChips(inputEl) : [];
     var chipIds = chips.map(function (c) { return c.id; });
@@ -539,39 +567,25 @@ function sendMessage(forceQueue) {
         }
     }
 
-    /* Block only if the active session is currently streaming */
-    // 任务执行中或队列有未处理消息，将消息加入队列
-    var isBlocked = activeSessionId && sessionMap[activeSessionId] && sessionMap[activeSessionId].isStreaming;
-    
+    /* 执行中所有普通提交（Enter / 欢迎页发送按钮）都只进入 FIFO 队列。
+       插话的唯一入口是队列项上的发送图标，不再根据文本是否像命令而切换路由。 */
+    var activeSess = activeSessionId && sessionMap[activeSessionId];
+    var isBlocked = activeSess && (activeSess.isStreaming || activeSess._awaitingSendAck);
     if (isBlocked) {
         var blockedSess = sessionMap[activeSessionId];
-        /* 命令判定基于 userTyped：用户手打 /clear 之类才算命令；chip 前缀不是。
-           否则挂技能的普通插话会被当成命令，撞上「命令需 Tab 排队」直接 return。 */
         var isCommand = userTyped && userTyped.trim().charAt(0) === '/';
         if (isCommand && pendingFiles.length > 0) {
-            // 命令是纯文本协议：带附件排队会被后端当普通消息发给模型（附件让命令判定失效），
-            // 把 "/rerun" 变成一句提示词。明确拦下，而不是让用户事后发现命令没执行。
+            // 带附件的命令会在后续出队时退化成普通提示词，保留现场让用户移除附件。
             if (typeof showToast === 'function') {
                 showToast(GourdI18n.t('streaming.command_attachment_unsupported'), 'info');
             }
-            return; // 保留文本与附件
-        }
-        // 运行中 Enter：非命令即时插话；斜杠命令需 Tab 显式排队。
-        if (isCommand && forceQueue !== true) {
-            if (typeof showToast === 'function') showToast(GourdI18n.t('streaming.steer_command_queue'), 'info');
             return;
         }
-        // 附件只存在于浏览器内存，插话与队列两条通道都只能表达会话内相对路径：
-        // 先落盘再走原有通道，任何一步失败都保留输入与附件。
         if (pendingFiles.length > 0) {
-            sendBlockedWithAttachments(blockedSess, text, forceQueue === true);
+            sendBlockedWithAttachments(blockedSess, text);
             return;
         }
-        if (forceQueue === true) {
-            queueRunningText(blockedSess, text);
-            return;
-        }
-        sendSteer(blockedSess, text);
+        queueRunningText(blockedSess, text);
         return;
     }
 
@@ -1182,6 +1196,16 @@ function onWebChunk(sess, chunk) {
             applyPhaseLabel(sess.thinkingEl, nextPhase);
         }
 
+        /* 【计时对齐】reason_start / context_size 带本轮订阅时刻 turnStartMs。
+           盖子的「正在执行中」必须用它做起点，而不是等首个过程行入 DOM 才 Date.now()：
+           模型先思考/吐工具、过程行后到，两表会差出这段前置时间（用户截图 3min 42s vs 2min 56s）。
+           回放不记：历史盖子无 running 语义，记了会污染随后开的新轮。 */
+        if (!sess._replaying && chunk.args && chunk.args.turnStartMs
+                && window.GourdTurnBatch && typeof window.GourdTurnBatch.noteTurnAnchor === 'function'
+                && (chunk.type === 'reason_start' || chunk.type === 'context_size')) {
+            window.GourdTurnBatch.noteTurnAnchor(sess, chunk.args.turnStartMs, chunk.createdAt, Date.now());
+        }
+
         // 存储当前 chunk 的 runId，用于后续消息渲染；主 run 单独追踪，防子代理 runId 覆盖插话目标。
         if (chunk.runId) {
             sess.currentRunId = chunk.runId;
@@ -1317,7 +1341,7 @@ function onWebChunk(sess, chunk) {
            只读 args.background 会把真实后台帧当前台帧 → 每个后台子代理 start/end 都把主代理
            【正在输出】的思考块强制定稿（正是上面注释描述的事故）。两处都读。 */
         var isBgAgentFrame = chunk.background === true || !!(chunk.args && chunk.args.background);
-        if (!isBgAgentFrame && !isStaleAgentFrame(sess, chunk.args)) {
+        if (!isBgAgentFrame && !isStaleAgentFrame(sess, chunk.args, chunk)) {
             finishThinkingBlock(sess); finishPendingTool(sess); clearRetryChunk(sess);
         }
         /* 后台子代理进右栏「后台任务」分区：分区自己按 invocationId 建/收行（建卡只留
@@ -1641,6 +1665,12 @@ function finishStream(sess, opts) {
         });
         // 移除残留的 .agent-card-streaming 类
         $(finishRoot).find('.agent-card-streaming').removeClass('agent-card-streaming');
+        /* 【批次成员重算 · 2026-12-30】运行中标记摘除 → memberKeepsVisible 失效，
+           该卡应回归正常折叠；此处早于下方收口链，不重算会留下「永久常驻」的卡。 */
+        try {
+            var tbRefresh = (typeof window !== 'undefined') ? window.GourdTurnBatch : null;
+            if (tbRefresh && tbRefresh.refreshMemberVisibility) tbRefresh.refreshMemberVisibility(finishRoot);
+        } catch (e) { /* 展示增强 */ }
         // 移除残留的 .streaming 思考块标记
         $(finishRoot).find('.thinking-block.streaming').removeClass('streaming');
     }
@@ -1914,8 +1944,97 @@ function gateRawDigest(raw) {
     return s.length + ':' + (h >>> 0).toString(36);
 }
 var WEBGATE_MAX_RECONNECT = 10;
-// 恢复期实时帧缓冲区容量上限（防止 replay 长期失败时无限堆积 chunk 对象）
+// 恢复期实时帧缓冲区采用「帧数 + UTF-8 字节」双上限。16 MiB 足够保留既有
+// 3000 条普通增量帧，同时拦住 full_text/工具结果等单帧数百 KB 的累积。
 var GATE_BUFFER_MAX = 3000;
+var GATE_BUFFER_MAX_BYTES = 16 * 1024 * 1024;
+
+/* JSON 在 WS 入口已经存在，优先复用 raw，避免为大对象再复制一份完整文本。
+   手工累计 UTF-8 长度，不使用 TextEncoder：后者会为一次计量额外分配同尺寸字节数组。 */
+function gateBufferUtf8Bytes(s) {
+    var n = 0;
+    for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c < 128) n += 1;
+        else if (c < 2048) n += 2;
+        else if (c >= 55296 && c <= 56319 && i + 1 < s.length
+                && s.charCodeAt(i + 1) >= 56320 && s.charCodeAt(i + 1) <= 57343) {
+            n += 4;
+            i++;
+        } else n += 3;
+    }
+    return n;
+}
+
+function gateBufferChunkBytes(chunk, raw) {
+    try {
+        var wire = (typeof raw === 'string') ? raw : JSON.stringify(chunk);
+        if (typeof wire !== 'string') return GATE_BUFFER_MAX_BYTES + 1;
+        // 每条再计少量对象/数组簿记开销；full_text 等正文按 wire 原始字节计，不截断。
+        return gateBufferUtf8Bytes(wire) + 64;
+    } catch (e) {
+        return GATE_BUFFER_MAX_BYTES + 1; // 无法可靠计量时宁可整帧拒绝，也不放行未知大对象
+    }
+}
+
+/* overflow 后绝不保留「旧前缀 + 新后缀」继续按游标消费：那正是中间帧缺失后
+   把后续全文/增量错误并入旧 run 的根因。_gateBufferRebuildRequired 独立于
+   _gateBufferOverflowed；history 的 drainGateBuffer 会清后者，但绝不能清掉这个
+   重建凭证。队列本身立即整批释放，后续旧 epoch 帧也不再入队。 */
+function scheduleGateBufferRebuild(sess, delay) {
+    if (!sess || !sess._gateBufferRebuildRequired || sess._gateBufferRebuildPending
+            || sess._gateBufferRebuildTimer) return;
+    sess._gateBufferRebuildTimer = setTimeout(function() {
+        sess._gateBufferRebuildTimer = null;
+        if (sessionMap[sess.sessionId] !== sess || !sess._gateBufferRebuildRequired) return;
+        try {
+            rebuildGateBufferFromSnapshot(sess);
+        } catch (e) {
+            sess._gateBufferRebuildPending = false;
+            sess._recovering = false;
+            sess._gateBuffering = true;
+            reportStreamPipelineError('gateBufferRebuildSchedule', e, null);
+            scheduleGateBufferRebuild(sess, 1000);
+        }
+    }, delay || 0);
+}
+
+function queueGateBuffer(sess, chunk, raw) {
+    if (!sess) return false;
+    if (!sess._gateBuffer) {
+        sess._gateBuffer = [];
+        sess._gateBufferBytes = 0;
+    }
+    // Frozen means frozen until the authoritative snapshot finishes. Letting
+    // fresh frames in while rebuilding was dropping them in finishGateBufferRebuild.
+    if (sess._gateBufferRebuildRequired) return false;
+    var bytes = gateBufferChunkBytes(chunk, raw);
+    var used = sess._gateBufferBytes || 0;
+    if (bytes > GATE_BUFFER_MAX_BYTES || sess._gateBuffer.length >= GATE_BUFFER_MAX
+            || used + bytes > GATE_BUFFER_MAX_BYTES) {
+        sess._gateBufferRebuildRequired = true;
+        sess._gateBufferEpoch = (sess._gateBufferEpoch || 0) + 1;
+        sess._gateBuffer = [];
+        sess._gateBufferBytes = 0;
+        sess._gateBufferOverflowed = true;
+        // 即使 overflow 发生在别的历史 replay 中，也要让它的 drain 保持恢复态；
+        // 队列已空，drain 不可能把残缺后缀写进旧流。
+        sess._recovering = true;
+        sess._gateBuffering = true;
+        if (sess._gateBufferOverflowLoggedEpoch !== sess._gateBufferEpoch) {
+            sess._gateBufferOverflowLoggedEpoch = sess._gateBufferEpoch;
+            console.warn('[gate] 恢复缓冲超过 ' + GATE_BUFFER_MAX + ' 帧或 '
+                + GATE_BUFFER_MAX_BYTES + ' 字节，冻结旧 epoch 并等待完整回放（会话 '
+                + sess.sessionId + '）');
+        }
+        // 健康连接同样必须恢复：onmessage 后续只负责冻结，不能等下一次 onopen。
+        scheduleGateBufferRebuild(sess);
+        return false;
+    }
+    sess._gateBuffer.push(chunk);
+    sess._gateBufferBytes = used + bytes;
+    return true;
+}
 
 /* ---------- 归属（scope）推导：池的 key 从哪来 ---------- */
 
@@ -2224,7 +2343,7 @@ function markStreamingSessionsForRecovery(scopeKey) {
     for (var sid in sessionMap) {
         if (!sessionMap.hasOwnProperty(sid)) continue;
         var sess = sessionMap[sid];
-        if (sess && sess.isStreaming) {
+        if (sess && (sess.isStreaming || sess._gateBufferRebuildRequired)) {
             if (scopeKey && sessionGateScopeKey(sess) !== scopeKey) continue;
             sess._recovering = true;
             sess._recoverGeneration = (sess._recoverGeneration || 0) + 1;
@@ -2266,8 +2385,136 @@ function scheduleStreamingRecovery(sess, generation) {
     }, delay);
 }
 
+function finishGateBufferRebuild(sess) {
+    if (!sess) return;
+    if (sess._gateBufferRebuildTimer) {
+        clearTimeout(sess._gateBufferRebuildTimer);
+        sess._gateBufferRebuildTimer = null;
+    }
+    sess._gateBufferRebuildPending = false;
+    sess._gateBuffer = [];
+    sess._gateBufferBytes = 0;
+    sess._gateBufferOverflowed = false;
+    sess._gateBufferRebuildRequired = false;
+    sess._recovering = false;
+    sess._gateBuffering = false;
+    sess._recoverRetryCount = 0;
+    if (sess._recoverRetryTimer) { clearTimeout(sess._recoverRetryTimer); sess._recoverRetryTimer = null; }
+    sess._awaitingSendAck = false;
+    // 快照已接管本轮；仅终态可以清运行身份。running=true 时保留/使用
+    // 回放恢复出的 currentRunId，不能让中断、插话和子代理归属失去 runId。
+    if (!sess.isStreaming) {
+        sess.activeRunId = null;
+        sess._suppressQueueDispatch = false;
+    } else if (sess.currentRunId) {
+        sess.activeRunId = sess.currentRunId;
+    }
+    if (!sess.isStreaming && window.messageQueue) processMessageQueue(sess.sessionId);
+}
+
+/* overflow 的恢复不能继续 afterSeq 增量补帧：中间缺口已经存在，必须把当前 run
+   连同 user/done 从服务端快照完整重建。新 epoch 先让所有旧请求和 rAF 失效，
+   再清旧缓冲、旧流游标和流式指针。loadMessages/replaySession 是唯一既有整段
+   重建安全路径；其 keepOpen 分支会为新 epoch 恢复运行态，而非续接旧 run。 */
+function rebuildGateBufferFromSnapshot(sess) {
+    if (!sess || sessionMap[sess.sessionId] !== sess
+            || !sess._gateBufferRebuildRequired || sess._gateBufferRebuildPending) return;
+    // 无论是溢出排队、失败退避还是 awaitSnapshot 观察器，同一时刻只能有
+    // 一个重建调度；重复调用复用它，不得把延迟重试提前或重置尝试计数。
+    if (sess._gateBufferRebuildTimer) return;
+    if (typeof loadMessages !== 'function') {
+        // 保持冻结并留给下一次断线/重连重试，绝不降级成残篇 afterSeq。
+        scheduleGateBufferRebuild(sess, 1000);
+        return;
+    }
+    sess._gateBufferRebuildPending = true;
+    sess._gateBufferRebuildAttempts = 0;
+    sess._recoverGeneration = (sess._recoverGeneration || 0) + 1;
+    if (sess._resumePromise && typeof sess._resumePromise.abort === 'function') {
+        try { sess._resumePromise.abort(); } catch (e) {}
+    }
+    sess._resumePromise = null;
+    if (sess._recoverRetryTimer) { clearTimeout(sess._recoverRetryTimer); sess._recoverRetryTimer = null; }
+    // abortReplay 会 drain；先清空队列，所以它没有机会把残缺帧写入旧 run。
+    sess._gateBuffer = [];
+    sess._gateBufferBytes = 0;
+    if (typeof abortReplay === 'function') {
+        try { abortReplay(sess); } catch (e) { reportStreamPipelineError('gateBufferRebuildAbort', e, null); }
+    }
+    sess._recovering = false;       // 只避开 dispatch 的恢复重武装，live 仍由 gateBuffering 拦截
+    sess._gateBuffering = true;
+    sess.lastEventSeq = 0;          // 新 epoch 从完整快照重建游标，不能携带旧 afterSeq
+    sess._replayCoverage = null;
+    sess._pendingClientMessageId = null; // 快照中的 user 不再被旧 epoch 的 echo 门控吞掉
+    sess._pendingEchoIds = {};
+    sess._sendAckConfirmed = false;
+    sess.activeRunId = null;
+    sess._suppressQueueDispatch = false;
+    try {
+        loadMessages(sess);
+    } catch (e) {
+        sess._gateBufferRebuildPending = false;
+        sess._recovering = false;
+        sess._gateBuffering = true;
+        reportStreamPipelineError('gateBufferRebuild', e, null);
+        scheduleGateBufferRebuild(sess, 1000);
+        return;
+    }
+    // replay 分片是异步的；等待其既有正常/失败收尾释放门禁，再由本 epoch 统一
+    // 清重建标记。有界重试只是观察，不会并发发起第二个 replay 或重复 user/done。
+    var generation = sess._recoverGeneration;
+    function awaitSnapshot() {
+        if (sessionMap[sess.sessionId] !== sess || sess._recoverGeneration !== generation) return;
+        if (!sess._gateBufferRebuildRequired) return;
+        if (!sess._replaying && !sess._historyLoadXhr) {
+            finishGateBufferRebuild(sess);
+            return;
+        }
+        if ((sess._gateBufferRebuildAttempts || 0) >= 180) {
+            // history watchdog 也应已收口；若没有，仍要取消旧 XHR/分片并重新
+            // 拉权威快照，不能只解除 pending 后永久等待下一次断线。
+            sess._gateBufferRebuildPending = false;
+            if (sess._historyLoadXhr && typeof sess._historyLoadXhr.abort === 'function') {
+                try { sess._historyLoadXhr.abort(); } catch (eAbort) {}
+            }
+            sess._historyLoadXhr = null;
+            if (typeof abortReplay === 'function') {
+                try { abortReplay(sess); } catch (eReplay) {}
+            }
+            sess._recovering = false;
+            sess._gateBuffering = true;
+            sess._gateBufferRebuildTimer = setTimeout(function() {
+                sess._gateBufferRebuildTimer = null;
+                rebuildGateBufferFromSnapshot(sess);
+            }, 1000);
+            return;
+        }
+        sess._gateBufferRebuildAttempts = (sess._gateBufferRebuildAttempts || 0) + 1;
+        sess._gateBufferRebuildTimer = setTimeout(function() {
+            sess._gateBufferRebuildTimer = null;
+            awaitSnapshot();
+        }, 1000);
+    }
+    sess._gateBufferRebuildTimer = setTimeout(function() {
+        sess._gateBufferRebuildTimer = null;
+        awaitSnapshot();
+    }, 0);
+}
+
 function recoverStreamingSession(sess) {
-    if (!sess || sessionMap[sess.sessionId] !== sess || !sess._recovering || sess._resumePromise) return;
+    if (!sess || sessionMap[sess.sessionId] !== sess) return;
+    if (sess._gateBufferRebuildRequired) {
+        // 显式恢复可加速已有退避；pending 分支保证不会并行启动第二个快照。
+        if (sess._gateBufferRebuildTimer) {
+            clearTimeout(sess._gateBufferRebuildTimer);
+            sess._gateBufferRebuildTimer = null;
+        }
+        sess._recovering = false;
+        rebuildGateBufferFromSnapshot(sess);
+        return;
+    }
+    if (sess._resumePromise) return;
+    if (!sess._recovering) return;
     var generation = sess._recoverGeneration;
     var rootQ = sess.projectRoot ? '&root=' + encodeURIComponent(sess.projectRoot) : '';
     var url = '/web/chat/replay?sessionId=' + encodeURIComponent(sess.sessionId)
@@ -2275,6 +2522,10 @@ function recoverStreamingSession(sess) {
     var request = $.get(url);
     sess._resumePromise = request;
     request.done(function(resp) {
+        if (sess._gateBufferRebuildRequired) {
+            rebuildGateBufferFromSnapshot(sess);
+            return;
+        }
         if (!sess._recovering || sess._recoverGeneration !== generation) return;
         var data = resp && resp.data || {};
         var events = data.events || [];
@@ -2314,6 +2565,7 @@ function recoverStreamingSession(sess) {
         }
         var live = sess._gateBuffer || [];
         sess._gateBuffer = [];
+        sess._gateBufferBytes = 0;
         sess._gateBufferOverflowed = false;
         live.sort(function(a, b) { return Number(a.eventSeq || 0) - Number(b.eventSeq || 0); });
         for (var j = 0; j < live.length; j++) applySequencedGateChunk(sess, live[j]);
@@ -2354,6 +2606,11 @@ function recoverStreamingSession(sess) {
             processMessageQueue(sess.sessionId);
         }
     }).fail(function() {
+        if (sess._gateBufferRebuildRequired) {
+            sess._recovering = false;
+            rebuildGateBufferFromSnapshot(sess);
+            return;
+        }
         // replay 暂时失败时按会话指数退避，且删除会话后旧闭包会自行失效。
         scheduleStreamingRecovery(sess, generation);
     }).always(function() {
@@ -2590,18 +2847,7 @@ function connectWebGate(scopeQ) {
              * 压进 _gateBuffer 等回放排空再弹，用户看到的就是一条迟到的通知。 */
             var isTaskFinishedHint = chunk.type === 'session_task_finished';
             if (gateSess && !isRunningHint && !isTaskFinishedHint && (gateSess._replaying || gateSess._gateBuffering || gateSess._recovering)) {
-                // 容量上限：若 replay 持续失败，会话会长期卡在恢复态，此处原本只进不出、无上限，
-                // 是唯一能无限增长的 chunk 堆积点。超限后丢弃最早的帧：恢复完成时本就会走
-                // loadMessages/replay 从服务端完整重建，缓冲区仅用于衔接窗口内的实时帧，
-                // 丢旧留新不会造成最终内容缺失。
-                if (gateSess._gateBuffer.length >= GATE_BUFFER_MAX) {
-                    gateSess._gateBuffer.shift();
-                    if (!gateSess._gateBufferOverflowed) {
-                        gateSess._gateBufferOverflowed = true;
-                        console.warn('[gate] _gateBuffer 超过 ' + GATE_BUFFER_MAX + ' 帧，开始丢弃最早帧（会话 ' + gateSess.sessionId + ' 恢复异常）');
-                    }
-                }
-                gateSess._gateBuffer.push(chunk);
+                queueGateBuffer(gateSess, chunk, raw);
                 return;
             }
             if (chunk && chunk.eventSeq && chunk.sessionId) {
@@ -2908,11 +3154,11 @@ function dispatchGateChunk(chunk) {
                 appendSteerNote(steerSess, item);
             }
         }
+        // applied 已从 queue.json 取走，dropped 又写回。都绕过 30 秒缓存，
+        // 否则已发送的插话会继续留在执行队列里。
+        if (window.messageQueue && window.messageQueue.caches) delete window.messageQueue.caches[sid];
+        if (sid === activeSessionId && typeof updateMessageQueueUI === 'function') updateMessageQueueUI({ force: true });
         if (chunk.type === 'steer_dropped') {
-            // 后端已按 originSteerId 原子、幂等入 queue.json；前端失效缓存并强制刷新 UI（绕过缓存，
-            // 否则同会话后续 getQueue 命中旧快照，chip 计数不动直到下一次 add/shift）。
-            if (window.messageQueue && window.messageQueue.caches) delete window.messageQueue.caches[sid];
-            if (sid === activeSessionId && typeof updateMessageQueueUI === 'function') updateMessageQueueUI({ force: true });
             if (!steerSess._replaying && typeof showToast === 'function') showToast(GourdI18n.t('streaming.steer_dropped'), 'info');
         }
         return;
@@ -3195,6 +3441,15 @@ setActiveSession = function(sid) {
     origSetActiveSession(sid);
     if (_sessionSwitchTimer) {
         clearTimeout(_sessionSwitchTimer);
+    }
+    /* 输入区是全局单例 DOM；旧会话的上传/入队回调不得消费新会话草稿。 */
+    var previousSess = sessionMap[activeSessionId];
+    var nextSess = sessionMap[sid];
+    if (previousSess && previousSess !== nextSess) {
+        previousSess._composerGeneration = (previousSess._composerGeneration || 0) + 1;
+    }
+    if (nextSess && previousSess !== nextSess) {
+        nextSess._composerGeneration = (nextSess._composerGeneration || 0) + 1;
     }
     // 将非关键请求延迟到下一帧执行，让 UI 先完成切换
     _sessionSwitchTimer = setTimeout(function() {

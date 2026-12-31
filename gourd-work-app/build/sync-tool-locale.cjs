@@ -15,6 +15,10 @@ const PORT = [
   'tool_codesearch', 'tool_websearch', 'tool_webfetch', 'tool_task', 'tool_multitask',
   'tool_generate', 'tool_mcp', 'tool_openapi', 'tool_lsp', 'tool_memory', 'tool_recall',
   'tool_ask_user', 'tool_config', 'tool_clock', 'tool_plan', 'tool_plan_progress', 'tool_plan_revise',
+  'tool_screenshot', 'tool_cursor_position', 'tool_left_click', 'tool_right_click',
+  'tool_middle_click', 'tool_double_click', 'tool_triple_click', 'tool_mouse_move',
+  'tool_left_click_drag', 'tool_left_mouse_down', 'tool_left_mouse_up', 'tool_scroll',
+  'tool_type', 'tool_key', 'tool_hold_key', 'tool_wait', 'tool_stop_computer',
   'action_bash_done', 'action_thinking_done', 'batch_done_count', 'batch_thinking_count',
   'batch_running', 'batch_done', 'need_auth', 'rejected', 'agent_label', 'items'
 ];

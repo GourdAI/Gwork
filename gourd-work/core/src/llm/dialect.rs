@@ -796,7 +796,20 @@ fn openai_chat_messages(messages: &[ChatMessage], mode: ReasoningFieldMode) -> V
                             }
                         }
                         // 非 assistant（user / system）一律原样通过。
-                        ReasoningFieldMode::PlaceholderAlways | ReasoningFieldMode::PlaceholderIfPresent => {}
+                        ReasoningFieldMode::PlaceholderAlways
+                        | ReasoningFieldMode::PlaceholderIfPresent => {}
+                    }
+                    // 【Gemini 专有字段不得外泄】这一条消息是 `to_value(m)` 整体序列化
+                    // 的，所以 `ToolCall::thought_signature` 会跟着 `tool_calls` 一起
+                    // 落到 OpenAI chat 的 wire 上——那是 Gemini 的 part 级协议状态，
+                    // OpenAI 生态里严格按 schema 校验的网关会把未知字段判 400。
+                    // 剥掉它（Responses / Anthropic / Gemini 手工构建，本来就不带）。
+                    if let Some(calls) = obj.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                        for call in calls {
+                            if let Some(c) = call.as_object_mut() {
+                                c.remove("thought_signature");
+                            }
+                        }
                     }
                 }
                 out.push(msg);
@@ -1579,6 +1592,75 @@ fn push_gemini_turn(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
     contents.push(json!({ "role": role, "parts": parts }));
 }
 
+/// Google's documented sentinel for a `functionCall` part that carries no real
+/// thought signature — history produced by another model, a lossy persistence
+/// layer, or a call this kernel synthesised. Gemini skips signature validation
+/// for that part instead of answering 400.
+/// <https://ai.google.dev/gemini-api/docs/thought-signatures>
+///
+/// Used by the Vercel AI SDK, gemini-cli and Cloudflare agents for exactly the
+/// same case. It is a **last resort**: Google warns it costs some model
+/// performance, so a real signature is always preferred and never replaced.
+const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Whether this model **enforces** `thoughtSignature` on replayed
+/// `functionCall` parts (Gemini 3 and later).
+///
+/// Gemini 2.x emits signatures but treats them as optional — omitting one only
+/// degrades quality — so those requests must stay byte-identical and get no
+/// injected field. Gemini 3+ answers a hard 400, which is what this guard is
+/// for. Unknown / version-less aliases resolve to `false`: injecting a sentinel
+/// into a model that does not need one is an unrequested protocol change.
+fn gemini_enforces_thought_signature(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    if !m.contains("gemini") && !m.contains("nano-banana") {
+        return false;
+    }
+    // `gemini-robotics-er-2` is a Gemini 3-generation model despite the `-2`
+    // suffix; same correction as `reasoning::gemini_thinking`.
+    if m.contains("gemini-robotics-er-2") {
+        return true;
+    }
+    // 【无版本号别名】`gemini-helium` 的 id 里没有任何数字段，`id_version` 返回
+    // `None`，于是此前落到下面的 `unwrap_or(false)` —— **带无签名历史的请求必然
+    // 400**，而这正是上一轮 400 修复在这两个型号上的漏网。判据与
+    // `reasoning::gemini_thinking` 同源（同一份 admin relaykit 能力表把
+    // `gemini-helium` 归为 Gemini 4 的 thinkingLevel 家族）。
+    if m.contains("gemini-helium") {
+        return true;
+    }
+    crate::reasoning::id_version(&m)
+        .map(|(major, _)| major >= 3)
+        .unwrap_or(false)
+}
+
+/// Whether this model accepts a `generationConfig.thinkingConfig` at all.
+///
+/// 【原厂参数】`includeThoughts` 是 `thinkingConfig` 的**子字段**，不是独立字段：
+/// 给一个不接受 thinkingConfig 的模型发 `thinkingConfig:{includeThoughts:true}`
+/// 就是一次凭空发明的协议改动。判据取两处：
+/// 1. admin relaykit 的 `geminiCapabilitiesFor` 明确标为 `NotConfigurable` 的型号
+///    （`gemini-2.5-flash-image` / `-tts` / `-native-audio` / `-live`）——它会把
+///    thinkingConfig 整个丢掉，说明这些型号不吃这个字段；
+/// 2. 内核自己的档位表：认不出思考档位的 id（非思考模型、无版本别名）一律不给。
+///
+/// 这条门禁让「全局开启 includeThoughts」不会波及任何我们没有证据支持的型号：
+/// 它们的 wire 保持逐字节不变。
+fn gemini_accepts_thinking_config(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    if !m.contains("gemini") && !m.contains("nano-banana") {
+        return false;
+    }
+    if m.starts_with("gemini-2.5-flash-image")
+        || m.contains("-tts")
+        || m.contains("-native-audio")
+        || m.contains("-live")
+    {
+        return false;
+    }
+    !crate::reasoning::selectable_codes("gemini", &m).is_empty()
+}
+
 fn gemini_body(req: &DialectRequest) -> Value {
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
@@ -1614,12 +1696,48 @@ fn gemini_body(req: &DialectRequest) -> Value {
                     parts.push(json!({ "text": text }));
                 }
                 if let Some(calls) = &m.tool_calls {
-                    for c in calls {
+                    for (i, c) in calls.iter().enumerate() {
                         let args: Value = serde_json::from_str(&c.function.arguments)
                             .unwrap_or_else(|_| json!({}));
-                        parts.push(json!({
+                        let mut part = json!({
                             "functionCall": { "name": c.function.name, "args": args }
-                        }));
+                        });
+                        // 【Gemini 3+ 协议要求】`thoughtSignature` 必须**原样**回到它
+                        // 原来那个 part 上；缺失时 Gemini 3 及以后直接 400
+                        // `Function call is missing a thought_signature in
+                        // functionCall parts`（报障会话 work-my9tbq9u：
+                        // `default_api:todowrite`, position 2，重试 10 次全灭——
+                        // 同一份必然被拒的 body 被原样重发，见 `client::stream_chat`）。
+                        //
+                        // 官方约束：签名不可截断/改写/挪到别的 part/与另一个合并，
+                        // 否则同样 400。所以这里只做「有就原样带回」，不做任何拼接。
+                        //
+                        // 【占位兜底】签名不在这条调用上时（老会话落盘、别的模型
+                        // 产出的历史、并行调用的第 2 个及之后的 part——上游本来就
+                        // 只给第一个 part 签名），官方给了跳过校验的哨兵值
+                        // `skip_thought_signature_validator`，Vercel AI SDK /
+                        // gemini-cli / Cloudflare agents 同款做法。
+                        //
+                        // 只在**本轮第一个** functionCall part 上补：官方说校验只看
+                        // 每个 step 的第一个 part，补后面那些等于给本来不需要签名的
+                        // part 凭空加协议状态。Gemini 2.x 不强制，放行不带签名即可，
+                        // 不给它们注入任何字段（wire 逐字节不变）。
+                        let signature = c
+                            .thought_signature
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .or_else(|| {
+                                if i == 0 && gemini_enforces_thought_signature(&req.model) {
+                                    Some(GEMINI_SKIP_THOUGHT_SIGNATURE.to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(sig) = signature {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        parts.push(part);
                     }
                 }
                 // An empty `parts` array is rejected; so is an empty `text`
@@ -1741,6 +1859,18 @@ fn gemini_body(req: &DialectRequest) -> Value {
             // Gemini 思考字段。未知/无版本 Gemini 也走这里，避免把新协议误发成旧预算。
             None => {}
         }
+    }
+    // 【思考摘要】`includeThoughts` 默认 false 时上游不返回人类可读的思考摘要（签名
+    // 仍会返回），于是 UI 上的「思考」气泡是碰运气——只有上游主动给了才有。全局打开
+    // 后每条 Gemini 轮次都稳定产出摘要，`thought` part 才会进 `ReasoningDelta`。
+    //
+    // 官方把它列为**纯可见性开关**，不影响是否思考、不影响签名生成（Gemini 3+ 两者
+    // 恒开），思考 token 本来就产生并计费——所以这不是新增开销。
+    //
+    // 只在模型确实吃 `thinkingConfig` 时发（见 `gemini_accepts_thinking_config`）：
+    // 它是 `thinkingConfig` 的子字段，给不接受该字段的型号发就是凭空发明协议。
+    if gemini_accepts_thinking_config(&req.model) {
+        gen["thinkingConfig"]["includeThoughts"] = json!(true);
     }
     if gen.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
         obj.insert("generationConfig".into(), gen);
@@ -2090,6 +2220,7 @@ impl StreamParser for OpenAiChatParser {
                                 index: idx,
                                 id: self.acc.calls[slot].0.clone(),
                                 name,
+                                thought_signature: None,
                             });
                         }
                         if let Some(args) = f.get("arguments").and_then(|a| a.as_str()) {
@@ -2309,6 +2440,7 @@ impl ResponsesParser {
                 index: idx,
                 id: self.acc.calls[slot].0.clone(),
                 name: self.acc.calls[slot].1.clone(),
+                thought_signature: None,
             });
         }
     }
@@ -2328,6 +2460,7 @@ impl ResponsesParser {
                 index: idx,
                 id: self.acc.calls[slot].0.clone(),
                 name: self.acc.calls[slot].1.clone(),
+                thought_signature: None,
             });
         }
     }
@@ -2868,6 +3001,7 @@ impl StreamParser for AnthropicParser {
                             index: tool_index,
                             id,
                             name,
+                            thought_signature: None,
                         });
                     }
                 }
@@ -3038,10 +3172,20 @@ impl StreamParser for GeminiParser {
                 .get("promptTokenCount")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0);
+            // 【计费口径】Gemini 3+ 把思考 token 单独计在 `thoughtsTokenCount`，
+            // **不包含**在 `candidatesTokenCount` 里。此前只读后者，于是 HIGH /
+            // XHIGH 档位下思考开销全部漏计（admin 侧 `billing_usage.go` 明确按
+            // `CandidatesTokenCount + ThoughtsTokenCount` 算完成量，口径一致）。
+            // `totalTokenCount` 已经含它，所以只加到 completion，不动 total。
+            let thoughts_tokens = u
+                .get("thoughtsTokenCount")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
             usage.completion_tokens = u
                 .get("candidatesTokenCount")
                 .and_then(|n| n.as_u64())
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .saturating_add(thoughts_tokens);
             usage.total_tokens = u
                 .get("totalTokenCount")
                 .and_then(|n| n.as_u64())
@@ -3124,6 +3268,21 @@ impl StreamParser for GeminiParser {
                         .unwrap_or("")
                         .to_string();
                     let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                    // 【Gemini 3+ 协议状态】`thoughtSignature` 是 **part 级**字段，
+                    // 与 `functionCall` 平级（不是它的子字段），必须在同一个 part 上
+                    // 原样读出来并跟着这条调用回到下一个请求；Gemini 3 起缺失即 400
+                    // `Function call is missing a thought_signature in functionCall
+                    // parts`。它只在**本 part** 上取——官方明确要求签名不能挪到别的
+                    // part 上，也不能与另一个签名合并，所以这里绝不跨 part 继承。
+                    //
+                    // 并行调用时上游只给**第一个** part 签名，其余天然为空，与官方
+                    // 约定一致（回放时也只有第一个需要带）。空串按「没有」处理，避免
+                    // 把一个非法空签名写回请求。
+                    let thought_signature = part
+                        .get("thoughtSignature")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
                     let idx = self.next_tool_index;
                     self.next_tool_index += 1;
                     let slot = self.acc.slot(idx);
@@ -3137,6 +3296,7 @@ impl StreamParser for GeminiParser {
                             index: idx,
                             id,
                             name,
+                            thought_signature,
                         });
                         let args_str = args.to_string();
                         out.push(StreamEvent::ToolCallArgsDelta {
@@ -3482,9 +3642,18 @@ mod tests {
             thinking: Some("high".into()),
             ..req
         };
-        assert!(Dialect::OpenAiChat.request_body(&legacy).get("reasoning_effort").is_none());
-        assert!(Dialect::OpenAiResponses.request_body(&legacy).get("reasoning").is_none());
-        assert!(Dialect::AnthropicMessages.request_body(&legacy).get("output_config").is_none());
+        assert!(Dialect::OpenAiChat
+            .request_body(&legacy)
+            .get("reasoning_effort")
+            .is_none());
+        assert!(Dialect::OpenAiResponses
+            .request_body(&legacy)
+            .get("reasoning")
+            .is_none());
+        assert!(Dialect::AnthropicMessages
+            .request_body(&legacy)
+            .get("output_config")
+            .is_none());
     }
 
     /// The thinking level the user picked must actually reach the wire. Before
@@ -3894,6 +4063,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "call_1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{\"file_path\":\"a.rs\"}".into(),
@@ -3944,6 +4114,7 @@ mod tests {
                     ToolCall {
                         id: "c1".into(),
                         call_type: "function".into(),
+                        thought_signature: None,
                         function: FunctionCall {
                             name: "read".into(),
                             arguments: "{}".into(),
@@ -3952,6 +4123,7 @@ mod tests {
                     ToolCall {
                         id: "c2".into(),
                         call_type: "function".into(),
+                        thought_signature: None,
                         function: FunctionCall {
                             name: "grep".into(),
                             arguments: "{}".into(),
@@ -4041,6 +4213,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -4277,6 +4450,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -4306,6 +4480,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -4331,6 +4506,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -4447,6 +4623,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "call_1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{\"file_path\":\"a.rs\"}".into(),
@@ -4479,6 +4656,7 @@ mod tests {
             messages: vec![ChatMessage::assistant_with_tools(vec![ToolCall {
                 id: "call_1".into(),
                 call_type: "function".into(),
+                thought_signature: None,
                 function: FunctionCall {
                     name: "read".into(),
                     arguments: "{\"a\":".into(),
@@ -4502,6 +4680,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -4532,11 +4711,11 @@ mod tests {
     #[test]
     fn responses_deepseek_replays_a_placeholder_never_the_real_chain() {
         let cot = "思考：先定位根因，再改方言层。".repeat(50);
-        let mut with_call =
-            ChatMessage::assistant_with_reasoning("我先读一下", &cot);
+        let mut with_call = ChatMessage::assistant_with_reasoning("我先读一下", &cot);
         with_call.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -4613,6 +4792,7 @@ mod tests {
         with_call.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -4643,6 +4823,7 @@ mod tests {
         with_call.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -4674,6 +4855,7 @@ mod tests {
         with_call.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -4733,6 +4915,7 @@ mod tests {
         first.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -4742,6 +4925,7 @@ mod tests {
         second.tool_calls = Some(vec![ToolCall {
             id: "c2".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -4777,6 +4961,7 @@ mod tests {
         with_call.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -5113,6 +5298,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -5160,6 +5346,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -5236,6 +5423,7 @@ mod tests {
                     ToolCall {
                         id: "c1".into(),
                         call_type: "function".into(),
+                        thought_signature: None,
                         function: FunctionCall {
                             name: "read".into(),
                             arguments: "{}".into(),
@@ -5244,6 +5432,7 @@ mod tests {
                     ToolCall {
                         id: "c2".into(),
                         call_type: "function".into(),
+                        thought_signature: None,
                         function: FunctionCall {
                             name: "read".into(),
                             arguments: "{}".into(),
@@ -5252,6 +5441,7 @@ mod tests {
                     ToolCall {
                         id: "c3".into(),
                         call_type: "function".into(),
+                        thought_signature: None,
                         function: FunctionCall {
                             name: "read".into(),
                             arguments: "{}".into(),
@@ -5317,6 +5507,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -5417,6 +5608,7 @@ mod tests {
                     ChatMessage::assistant_with_tools(vec![ToolCall {
                         id: "c1".into(),
                         call_type: "function".into(),
+                        thought_signature: None,
                         function: FunctionCall {
                             name: "read".into(),
                             arguments: "{}".into(),
@@ -5446,6 +5638,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c1".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -5916,7 +6109,7 @@ mod tests {
         let starts: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ToolCallStart { index, id, name } => {
+                StreamEvent::ToolCallStart { index, id, name, .. } => {
                     Some((*index, id.clone(), name.clone()))
                 }
                 _ => None,
@@ -6102,7 +6295,7 @@ mod tests {
         let starts: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                StreamEvent::ToolCallStart { index, id, name } => {
+                StreamEvent::ToolCallStart { index, id, name, .. } => {
                     Some((*index, id.clone(), name.clone()))
                 }
                 _ => None,
@@ -6471,6 +6664,270 @@ mod tests {
         }
     }
 
+    // ── thoughtSignature ─────────────────────────────────────────────────────
+
+    /// 【400 回归】报障会话 work-my9tbq9u：带工具的第二轮 Gemini 请求被 400
+    /// `Function call is missing a thought_signature in functionCall parts`
+    /// 打回，重试 10 次全灭（同一份必然被拒的 body 被原样重发）。
+    ///
+    /// 签名必须从**本 part** 读出（与 `functionCall` 平级，不是它的子字段），
+    /// 否则下一个请求根本无法把它放回原处。
+    #[test]
+    fn gemini_captures_the_part_level_thought_signature() {
+        let mut p = Dialect::GeminiGenerate.parser();
+        let events = collect(
+            p.as_mut(),
+            &["data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"todowrite\",\"args\":{}},\"thoughtSignature\":\"SIG_A\"}]}}]}"],
+        );
+        let sig = events.iter().find_map(|e| match e {
+            StreamEvent::ToolCallStart {
+                thought_signature, ..
+            } => Some(thought_signature.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            sig.flatten().as_deref(),
+            Some("SIG_A"),
+            "the part-level signature must ride along with its own call: {:?}",
+            events
+        );
+    }
+
+    /// 并行调用时上游只给**第一个** part 签名（官方约定）。第二个 part 必须保持
+    /// `None`，而不是去继承第一个的——签名不可挪到别的 part 上。
+    #[test]
+    fn gemini_parallel_calls_do_not_inherit_a_signature() {
+        let mut p = Dialect::GeminiGenerate.parser();
+        let events = collect(
+            p.as_mut(),
+            &["data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"todowrite\",\"args\":{}},\"thoughtSignature\":\"SIG_A\"},{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}"],
+        );
+        let sigs: Vec<Option<String>> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCallStart {
+                    thought_signature, ..
+                } => Some(thought_signature.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sigs,
+            vec![Some("SIG_A".to_string()), None],
+            "only the first part carries a signature: {:?}",
+            events
+        );
+    }
+
+    /// 捕获到的签名必须**原样**回到同一个 part 上，且不能被截断或改写
+    /// （官方：截断/损坏的签名同样 400）。
+    #[test]
+    fn gemini_replays_the_real_signature_verbatim() {
+        let req = DialectRequest {
+            model: "gemini-4-carbon".into(),
+            messages: vec![
+                ChatMessage::user("hi"),
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "gemini-call-0".into(),
+                    call_type: "function".into(),
+                    thought_signature: Some("SIG_A".into()),
+                    function: FunctionCall {
+                        name: "todowrite".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+                ChatMessage::tool_result("gemini-call-0", "ok"),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        assert_eq!(
+            b["contents"][1]["parts"][0]["thoughtSignature"], "SIG_A",
+            "a real signature must be replayed exactly, never replaced by the sentinel"
+        );
+    }
+
+    /// 没有真实签名时（老会话落盘、别的模型产出的历史），Gemini 3+ 必须补官方
+    /// 哨兵值，否则 400。**只有第一个 part 补**：官方校验只看每个 step 的第一个。
+    #[test]
+    fn gemini_3_falls_back_to_the_documented_sentinel_on_the_first_call_only() {
+        let req = DialectRequest {
+            model: "gemini-4-carbon".into(),
+            messages: vec![
+                ChatMessage::user("hi"),
+                ChatMessage::assistant_with_tools(vec![
+                    ToolCall {
+                        id: "c0".into(),
+                        call_type: "function".into(),
+                        thought_signature: None,
+                        function: FunctionCall {
+                            name: "todowrite".into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                    ToolCall {
+                        id: "c1".into(),
+                        call_type: "function".into(),
+                        thought_signature: None,
+                        function: FunctionCall {
+                            name: "ls".into(),
+                            arguments: "{}".into(),
+                        },
+                    },
+                ]),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        let parts = b["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(
+            parts[0]["thoughtSignature"], GEMINI_SKIP_THOUGHT_SIGNATURE,
+            "the first call of a step must carry the sentinel when no real signature exists"
+        );
+        assert!(
+            parts[1].get("thoughtSignature").is_none(),
+            "a later parallel part must not be handed a signature it never had: {}",
+            parts[1]
+        );
+    }
+
+    /// Gemini 2.x 不强制签名（缺失只降质量），所以不给它们注入任何字段——
+    /// 非强制模型的 wire 必须逐字节不变。
+    #[test]
+    fn gemini_2_gets_no_injected_signature() {
+        let req = DialectRequest {
+            model: "gemini-2.5-pro".into(),
+            messages: vec![
+                ChatMessage::user("hi"),
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c0".into(),
+                    call_type: "function".into(),
+                    thought_signature: None,
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        assert!(
+            b["contents"][1]["parts"][0]
+                .get("thoughtSignature")
+                .is_none(),
+            "Gemini 2.x must stay byte-identical"
+        );
+    }
+
+    /// 签名不能泄漏到别的方言：OpenAI chat 的 `tool_calls` 是 serde 直接序列化的
+    /// `ToolCall`，一个多余字段就是一次 400。
+    #[test]
+    fn thought_signature_never_leaks_into_the_openai_wire() {
+        let req = DialectRequest {
+            model: "gpt-4o".into(),
+            messages: vec![ChatMessage::assistant_with_tools(vec![ToolCall {
+                id: "c0".into(),
+                call_type: "function".into(),
+                thought_signature: Some("SIG_A".into()),
+                function: FunctionCall {
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            }])],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::OpenAiChat.request_body(&req);
+        assert!(
+            b["messages"][0]["tool_calls"][0]
+                .get("thought_signature")
+                .is_none(),
+            "the Gemini-only field must not reach an OpenAI request: {}",
+            b["messages"][0]["tool_calls"][0]
+        );
+    }
+
+    /// 【无版本号别名 · 兜底漏网】`gemini-helium` 的 id 里没有数字段，
+    /// `id_version` 返回 `None`，于是此前落到 `unwrap_or(false)` —— 上一轮那个
+    /// 400 修复在这两个型号上**完全失效**：带无签名历史（老会话落盘、别的模型
+    /// 切过来）的请求必然被 400。
+    #[test]
+    fn unversioned_gemini_helium_still_gets_the_signature_sentinel() {
+        let req = DialectRequest {
+            model: "gemini-helium".into(),
+            messages: vec![
+                ChatMessage::user("hi"),
+                ChatMessage::assistant_with_tools(vec![ToolCall {
+                    id: "c0".into(),
+                    call_type: "function".into(),
+                    thought_signature: None,
+                    function: FunctionCall {
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+                ChatMessage::tool_result("c0", "ok"),
+            ],
+            tools: vec![tool_def()],
+            ..Default::default()
+        };
+        let b = Dialect::GeminiGenerate.request_body(&req);
+        assert_eq!(
+            b["contents"][1]["parts"][0]["thoughtSignature"], GEMINI_SKIP_THOUGHT_SIGNATURE,
+            "a version-less Gemini 4 alias must not fall through to the 2.x path"
+        );
+    }
+
+    /// 【计费口径】Gemini 3+ 把思考 token 单独计在 `thoughtsTokenCount`，
+    /// **不包含**在 `candidatesTokenCount` 里。只读后者会让 HIGH / XHIGH 档位的
+    /// 思考开销全部漏计（admin 侧 `billing_usage.go` 按
+    /// `CandidatesTokenCount + ThoughtsTokenCount` 算完成量，口径一致）。
+    #[test]
+    fn gemini_thoughts_token_count_is_folded_into_completion_tokens() {
+        let mut p = Dialect::GeminiGenerate.parser();
+        let events = collect(
+            p.as_mut(),
+            &["data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":1120,\"totalTokenCount\":1135}}"],
+        );
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .expect("stream must terminate");
+        assert_eq!(
+            usage.completion_tokens, 1125,
+            "candidates + thoughts: thinking tokens must not be dropped"
+        );
+        // `totalTokenCount` 上游已经含思考，不能再加一次。
+        assert_eq!(usage.total_tokens, 1135);
+        assert_eq!(usage.prompt_tokens, 10);
+    }
+
+    /// 思考 token 缺失时行为逐字节不变（Gemini 2.x / 未思考的轮次）。
+    #[test]
+    fn gemini_usage_without_thoughts_token_count_is_unchanged() {
+        let mut p = Dialect::GeminiGenerate.parser();
+        let events = collect(
+            p.as_mut(),
+            &["data: {\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8}}"],
+        );
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .expect("stream must terminate");
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 8);
+    }
+
     // ── Robustness ────────────────────────────────────────────────────────────
 
     /// Every parser must terminate with exactly one `Done`, even on a truncated
@@ -6614,6 +7071,7 @@ mod tests {
         assistant.tool_calls = Some(vec![ToolCall {
             id: "c1".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: FunctionCall {
                 name: "read".into(),
                 arguments: "{}".into(),
@@ -6771,6 +7229,7 @@ mod tests {
                 ChatMessage::assistant_with_tools(vec![ToolCall {
                     id: "c2".into(),
                     call_type: "function".into(),
+                    thought_signature: None,
                     function: FunctionCall {
                         name: "read".into(),
                         arguments: "{}".into(),
@@ -7209,5 +7668,76 @@ mod tests {
         let tail = p.finish();
         assert_eq!(tail.len(), 1, "{tail:?}");
         assert!(matches!(tail[0], StreamEvent::Done { .. }), "{tail:?}");
+    }
+
+    /// 【思考摘要】`includeThoughts` 默认 false 时上游不返回人类可读的摘要，于是 UI
+    /// 上的「思考」气泡是碰运气。全局打开后必须真的落到 wire 上，且不能挤掉用户选的
+    /// 档位字段（两者是同一个 `thinkingConfig` 的兄弟键）。
+    #[test]
+    fn gemini_requests_include_thoughts_without_dropping_the_chosen_level() {
+        for (model, key, want) in [
+            ("gemini-2.5-flash", "thinkingBudget", json!(16384)),
+            ("gemini-3.8-flash", "thinkingLevel", json!("HIGH")),
+            ("gemini-helium", "thinkingLevel", json!("HIGH")),
+        ] {
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some("high".into()),
+                ..Default::default()
+            };
+            let g = Dialect::GeminiGenerate.request_body(&req);
+            let cfg = &g["generationConfig"]["thinkingConfig"];
+            assert_eq!(cfg["includeThoughts"], json!(true), "{model}: {cfg}");
+            assert_eq!(cfg[key], want, "{model}: level must survive: {cfg}");
+        }
+    }
+
+    /// 用户没选档位时也必须发——这正是「思考气泡碰运气」最常见的场景（走默认档位）。
+    #[test]
+    fn gemini_requests_include_thoughts_even_without_a_chosen_level() {
+        let req = DialectRequest {
+            model: "gemini-3-pro".into(),
+            messages: vec![ChatMessage::user("hi")],
+            ..Default::default()
+        };
+        let g = Dialect::GeminiGenerate.request_body(&req);
+        assert_eq!(
+            g["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            json!(true),
+            "a thinking model must ask for summaries even when no level was picked"
+        );
+    }
+
+
+    /// 门禁：`includeThoughts` 是 `thinkingConfig` 的**子字段**，给不吃该字段的型号发
+    /// 就是凭空发明协议——非 Gemini id、无版本别名、admin 能力表标为 NotConfigurable
+    /// 的型号，一个字段都不许因此多出来。
+    ///
+    /// 断言的是「不得出现 `includeThoughts`」而不是「不得出现 thinkingConfig」：
+    /// `gemini-2.5-flash-image` 这类 id 的 `thinkingBudget` 是本次改动**之前**就有的
+    /// 行为，把整块判成缺失会把既有行为也一起改掉。
+    #[test]
+    fn non_thinking_models_never_receive_include_thoughts() {
+        for model in [
+            "claude-sonnet-4-5-20250929",
+            "gpt-5",
+            "gemini-2.5-flash-image",
+            "gemini-2.5-flash-preview-tts",
+            "gemini-custom-alias",
+        ] {
+            let req = DialectRequest {
+                model: model.into(),
+                messages: vec![ChatMessage::user("hi")],
+                thinking: Some("high".into()),
+                ..Default::default()
+            };
+            let g = Dialect::GeminiGenerate.request_body(&req);
+            let cfg = &g["generationConfig"]["thinkingConfig"];
+            assert!(
+                cfg.get("includeThoughts").is_none(),
+                "{model} must not be handed includeThoughts: {cfg}"
+            );
+        }
     }
 }

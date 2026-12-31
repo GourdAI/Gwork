@@ -22,7 +22,7 @@ const batch = require(path.join(__dirname, '..', 'ui', 'js', 'app-turn-display.j
 const compact = batch;   // 合并后同一出口（GourdTurnBatch / GourdTurnCompact 皆为兼容别名）
 
 /* ---- 极简假 DOM ---- */
-function el(tag, classes) {
+let el = function (tag, classes) {
     classes = classes || [];
     const node = {
         nodeType: 1, tagName: (tag || 'div').toUpperCase(),
@@ -107,6 +107,13 @@ function el(tag, classes) {
     return node;
 }
 global.document = { createElement: (t) => el(t, []) };
+/* 【2026-12-30 内存治理】盖子/摘要按钮的点击已由 app-event-delegate.js 在 document 上
+   统一委托（不再每节点一份监听器）。桩必须补上事件派发链，否则 node.click() 打空 ——
+   helper 只做 closest + 冒泡派发，动作仍走真实模块，不复制任何产品逻辑。 */
+const __delegateStub = require('./helpers/delegate-stub.js').install({ el: el, batch: batch });
+/* 测试自建的节点同样要能派发点击（模块内部建的由 createElement 包装覆盖）。 */
+const __elRaw = el;
+el = function (tag, classes, extra) { return __delegateStub.patch(__elRaw(tag, classes, extra)); };
 
 function mkBubble() { return el('div', ['msg-bubble']); }
 function mkSess(bubble) {
@@ -114,6 +121,93 @@ function mkSess(bubble) {
     bubble.appendChild(md);
     return { currentBubbleEl: md, _replaying: false };
 }
+
+test('★ 盖子计时起点对齐任务订阅时刻，而不是过程行入 DOM 的此刻', () => {
+    // 用户截图：正在执行中 3min 42s，上下文用量「任务耗时」2min 56s。
+    // 两表必须同源：任务从订阅时刻走，盖子不能等首个过程行入 DOM 才开表。
+    const arrived = Date.now();
+    const serverStart = 1_700_000_000_000;
+    const serverCreated = serverStart + 46_000;   // 帧生成时任务已走 46s
+    const b0 = mkBubble();
+    const sess0 = mkSess(b0);
+    const anchor = batch.noteTurnAnchor(sess0, serverStart, serverCreated, arrived);
+    assert.equal(anchor, arrived - 46_000, '客户端起点 = 到达时刻 − 帧已走时长');
+
+    const b = b0;
+    const sess = sess0;
+    const card = el('div', ['tool-card']);
+    b.insertBefore(card, sess.currentBubbleEl);
+    const before = Date.now();
+    const h = batch.noteProcessInsert(sess, card);
+    const after = Date.now();
+    const start = Number(h.getAttribute('data-batch-start'));
+    assert.ok(start <= before - 45_000, '盖子起点必须含这段前置时间，不得用入 DOM 的此刻');
+    assert.ok(Math.abs(start - anchor) < 5, '盖子起点与任务订阅锚点同一条时间轴');
+    assert.ok(after - start >= 45_000, '此刻读出的耗时不得再少走那 46 秒');
+
+    // 同一轮后续帧不得把表拉回去（幂等）。
+    const again = batch.noteTurnAnchor(sess, serverStart, serverCreated + 9_000, arrived + 9_000);
+    assert.equal(again, anchor, '同一 turnStartMs 重复校准不得改起点');
+
+    // 正文切断批次后，新盖子走新一轮订阅时刻；旧盖子的已写入起点不被改写。
+    const answer = el('div', ['md-content']);
+    answer.textContent = '上一段答案';
+    b.insertBefore(answer, sess.currentBubbleEl);
+    batch.closeBatchFor(b);
+    const frozen = Number(h.getAttribute('data-batch-elapsed'));
+    assert.ok(frozen >= 45_000, '旧盖子按自己的起点定格，含那段前置时间');
+
+    const nextArrived = Date.now();
+    const nextStart = serverStart + 1_000_000;
+    batch.noteTurnAnchor(sess, nextStart, nextStart + 2_000, nextArrived);
+    const card2 = el('div', ['tool-card']);
+    b.insertBefore(card2, sess.currentBubbleEl);
+    const h2 = batch.noteProcessInsert(sess, card2);
+    const start2 = Number(h2.getAttribute('data-batch-start'));
+    assert.ok(h2, '新过程行必须有盖子');
+    assert.notEqual(h2, h, '正文切断后必须开新盖子');
+    assert.ok(Math.abs(start2 - (nextArrived - 2_000)) < 5,
+        '新盖子走新一轮订阅时刻 start2=' + start2 + ' expected=' + (nextArrived - 2_000)
+        + ' delta=' + (start2 - (nextArrived - 2_000)));
+    assert.equal(Number(h.getAttribute('data-batch-elapsed')), frozen,
+        '新轮锚点不得回写已收口盖子的定格耗时');
+});
+
+test('★ 没有订阅帧时盖子退回过程行入 DOM 的此刻（不臆造起点）', () => {
+    const b = mkBubble();
+    const sess = mkSess(b);
+    batch.noteTurnAnchor(sess, 0, 0, Date.now());          // 非法起点不得污染
+    batch.noteTurnAnchor(sess, 99, NaN, Date.now());       // 无法校准（createdAt 缺失）不得臆造
+    const card = el('div', ['tool-card']);
+    b.insertBefore(card, sess.currentBubbleEl);
+    const before = Date.now();
+    const h = batch.noteProcessInsert(sess, card);
+    const after = Date.now();
+    const start = Number(h.getAttribute('data-batch-start'));
+    assert.ok(start >= before && start <= after, '无锚点时起点就是入 DOM 的此刻');
+});
+
+test('★ 锚点按会话隔离：后台会话的订阅帧不得改前台盖子起点', () => {
+    // 后台任务的 reason_start 同样进 onWebChunk。模块级单例会被后到的会话盖掉，
+    // 前台正在跑的盖子少走或虚增耗时（用户截图那种「两表对不上」的另一条路）。
+    const frontArrived = Date.now();
+    const serverStart = 1_700_000_000_000;
+    const front = mkSess(mkBubble());
+    const back = mkSess(mkBubble());
+    const frontAnchor = batch.noteTurnAnchor(front, serverStart, serverStart + 46_000, frontArrived);
+    const backAnchor = batch.noteTurnAnchor(back, serverStart + 500_000, serverStart + 500_000 + 3_000, frontArrived + 1_000);
+    assert.notEqual(frontAnchor, backAnchor, '两个会话必须各有起点');
+
+    const card = el('div', ['tool-card']);
+    front.currentBubbleEl.parentNode.insertBefore(card, front.currentBubbleEl);
+    const h = batch.noteProcessInsert(front, card);
+    const start = Number(h.getAttribute('data-batch-start'));
+    assert.ok(Math.abs(start - frontAnchor) < 5, '前台盖子仍走自己的订阅时刻，不被后台帧改写');
+
+    // 已校准的好锚点不得被一帧坏 createdAt 清零。
+    const kept = batch.noteTurnAnchor(front, serverStart + 1, NaN, Date.now());
+    assert.equal(kept, frontAnchor, '无法校准的帧必须保留本会话已有起点');
+});
 
 test('noteProcessInsert：首个过程行建盖子且盖子紧贴其上方', () => {
     const b = mkBubble();
@@ -507,31 +601,112 @@ test('turn-compact 放弃折叠时批次成员【保持折叠】（2026-11 反�
 });
 
 
-/* ===== Qoder 智能体一级化契约（子代理卡是独立一级行，不进批次组） ===== */
-test('★ 智能体卡不是批次成员：不建盖子、不带 data-turn-batch', () => {
+/* ===== 2026-12 用户拍板：智能体与思考/工具同一套展示，进批次、不再单独成卡 ===== */
+test('★ 智能体卡与思考/工具同组：落 DOM 即入当前批次，不单独建一级卡片', () => {
     const b = mkBubble();
     const sess = mkSess(b);
     const agent = el('div', ['agent-card']);
     b.insertBefore(agent, sess.currentBubbleEl);
-    assert.equal(batch.noteProcessInsert(sess, agent), null, '智能体卡不得触发批次组');
-    assert.equal(agent.getAttribute('data-turn-batch'), null, '智能体卡不得成为批次成员');
-    assert.equal(b.querySelectorAll('.turn-batch-header').length, 0, '不得为智能体建「执行工具 N 次」盖子');
+    const h = batch.noteProcessInsert(sess, agent);
+    assert.ok(h, '智能体卡必须归入批次盖子');
+    assert.equal(agent.getAttribute('data-turn-batch'), '1', '智能体卡是批次成员');
+    assert.deepEqual(batch.membersOf(h), [agent]);
 });
 
-test('★ 智能体卡是批次边界：前后工具各归自己的组，一级行不被夹进成员区', () => {
+test('★ 智能体卡不再切断批次：前后工具与智能体同属一组', () => {
     const b = mkBubble();
     const sess = mkSess(b);
     const c1 = el('div', ['tool-card']); b.insertBefore(c1, sess.currentBubbleEl);
     const h1 = batch.noteProcessInsert(sess, c1);
     const agent = el('div', ['agent-card']); b.insertBefore(agent, sess.currentBubbleEl);
-    batch.noteProcessInsert(sess, agent);   // 一级行：no-op
+    const ha = batch.noteProcessInsert(sess, agent);
     const c2 = el('div', ['tool-card']); b.insertBefore(c2, sess.currentBubbleEl);
     const h2 = batch.noteProcessInsert(sess, c2);
-    assert.ok(h1 && h2);
-    assert.notEqual(h1, h2, '智能体一级行切断批次，前后工具分属两个组');
-    assert.deepEqual(batch.membersOf(h1), [c1], '第一组仅含 c1');
-    assert.deepEqual(batch.membersOf(h2), [c2], '第二组仅含 c2');
-    assert.equal(agent.getAttribute('data-turn-batch'), null, '智能体始终不是成员');
+    assert.ok(h1 && ha && h2);
+    assert.equal(h1, ha, '智能体归入已有运行批次');
+    assert.equal(ha, h2, '智能体之后的工具不再被切成新组');
+    assert.deepEqual(batch.membersOf(h1), [c1, agent, c2]);
+    assert.equal(agent.getAttribute('data-turn-batch'), '1');
+});
+
+/* ===== 2026-12-30 codereview 修复：批次成员的「必须常驻可见」豁免 ===== */
+
+/* 【P0 · 卡内穿透】子代理派发需授权工具 → 审批卡落在卡体内。批次收口给智能体卡整行
+   加 .turn-batch-collapsed，CSS `.msg-bubble > .turn-batch-collapsed { display:none }`
+   会把子树一并藏掉 ⇒ 批准/拒绝按钮消失、任务永久卡死。
+   修复前实测：收口后 agent collapsed=true；修复后必须 false。 */
+test('★ P0 卡内挂待审批卡：批次收口不得折叠宿主智能体卡（否则审批按钮消失、任务卡死）', () => {
+    const b = mkBubble();
+    const sess = mkSess(b);
+    const tool = el('div', ['tool-card']); b.insertBefore(tool, sess.currentBubbleEl);
+    batch.noteProcessInsert(sess, tool);
+    const agent = el('div', ['agent-card']); b.insertBefore(agent, sess.currentBubbleEl);
+    const body = el('div', ['agent-card-body']); agent.appendChild(body);
+    const hitl = el('div', ['tool-card', 'hitl-pending', 'expanded']); body.appendChild(hitl);
+    batch.noteProcessInsert(sess, agent);
+
+    batch.closeBatch(sess);
+    assert.ok(!agent._classes.has('turn-batch-collapsed'),
+        '卡内有待审批卡：整卡必须常驻可见（display:none 会连带藏掉审批按钮）');
+    assert.ok(!hitl._classes.has('turn-batch-collapsed'), '卡内审批卡自身也不折叠');
+    assert.ok(tool._classes.has('turn-batch-collapsed'), '同批的普通工具卡照常折叠');
+});
+
+test('★ P0 放行后自动失效：摘掉 hitl-pending 并重算，智能体卡回归正常折叠', () => {
+    const b = mkBubble();
+    const sess = mkSess(b);
+    const agent = el('div', ['agent-card']); b.insertBefore(agent, sess.currentBubbleEl);
+    const body = el('div', ['agent-card-body']); agent.appendChild(body);
+    const hitl = el('div', ['tool-card', 'hitl-pending']); body.appendChild(hitl);
+    batch.noteProcessInsert(sess, agent);
+    batch.closeBatch(sess);
+    assert.ok(!agent._classes.has('turn-batch-collapsed'), '前置：待审批期间常驻');
+
+    hitl._classes.delete('hitl-pending');          // 用户批准 / 拒绝 / hitl_released
+    batch.refreshMemberVisibility(agent);
+    assert.ok(agent._classes.has('turn-batch-collapsed'),
+        '例外失效后必须能重新折叠（否则永久常驻，与同批过程卡形态分叉）');
+});
+
+/* 【P0 · 运行中锚点】.agent-card-streaming 的子代理还在跑，用户手点盖子
+   就把正在跑的整行藏掉（状态点在闪却看不到内容）。 */
+test('★ P0 运行中的智能体卡不得被手动收起', () => {
+    const b = mkBubble();
+    const sess = mkSess(b);
+    const tool = el('div', ['tool-card']); b.insertBefore(tool, sess.currentBubbleEl);
+    const h = batch.noteProcessInsert(sess, tool);
+    const agent = el('div', ['agent-card', 'agent-card-streaming']); b.insertBefore(agent, sess.currentBubbleEl);
+    batch.noteProcessInsert(sess, agent);
+
+    batch.toggleBatchHeader(h);                    // 用户手动收起盖子
+    assert.ok(!agent._classes.has('turn-batch-collapsed'), '运行中的子代理行必须常驻可见');
+    assert.ok(tool._classes.has('turn-batch-collapsed'), '普通工具卡照常随盖子收起');
+
+    agent._classes.delete('agent-card-streaming'); // agent_end / finishStream
+    batch.refreshMemberVisibility(agent);
+    assert.ok(agent._classes.has('turn-batch-collapsed'), '结束后重算必须回归正常折叠');
+});
+
+test('★ P0 豁免同时覆盖「后到成员继承折叠态」与「历史重建」两条路径', () => {
+    /* 继承路径：盖子已被用户收起，后到的成员一出生就带折叠类 */
+    const b = mkBubble();
+    const sess = mkSess(b);
+    const tool = el('div', ['tool-card']); b.insertBefore(tool, sess.currentBubbleEl);
+    const h = batch.noteProcessInsert(sess, tool);
+    batch.toggleBatchHeader(h);
+    assert.equal(h.getAttribute('data-batch-open'), 'false');
+    const agent = el('div', ['agent-card', 'agent-card-streaming']); b.insertBefore(agent, sess.currentBubbleEl);
+    batch.noteProcessInsert(sess, agent);
+    assert.ok(!agent._classes.has('turn-batch-collapsed'), '继承路径同样不得折叠运行中子代理');
+
+    /* 历史重建路径：刷新页面后卡内仍有待审批卡 */
+    const hb = el('div', ['msg-bubble']);
+    const ha = el('div', ['agent-card']); hb.appendChild(ha);
+    const hbody = el('div', ['agent-card-body']); ha.appendChild(hbody);
+    hbody.appendChild(el('div', ['tool-card', 'hitl-pending']));
+    batch.rebuildBatches(hb);
+    assert.ok(!ha._classes.has('turn-batch-collapsed'),
+        '历史重建同样不得折叠卡内挂待审批卡的智能体卡（刷新后审批按钮必须还在）');
 });
 
 /* ===== 2026-11 统一展现改造新增契约（app-turn-display.js 合一后） ===== */
@@ -573,13 +748,13 @@ test('★ rebuildBatches：历史气泡按运行态规则补建 closed 态批次
     const think = el('div', ['thinking-block']); b.appendChild(think);
     const body = el('div', ['md-content']); body.textContent = '中间正文'; b.appendChild(body);  // 非空正文：边界
     const t2 = el('div', ['tool-card']); b.appendChild(t2);
-    const agent = el('div', ['agent-card']); b.appendChild(agent);   // 智能体卡：边界
+    const agent = el('div', ['agent-card']); b.appendChild(agent);   // 智能体卡：与工具同组成员
     const t3 = el('div', ['tool-card']); b.appendChild(t3);
 
     const built = batch.rebuildBatches(b);
-    assert.equal(built, 3, '三段批次：[t1+think] / [t2] / [t3]，正文与智能体是边界');
+    assert.equal(built, 2, '两段批次：[t1+think] / [t2+agent+t3]，只有非空正文切批');
     const hs = b.querySelectorAll('.turn-batch-header');
-    assert.equal(hs.length, 3);
+    assert.equal(hs.length, 2);
     for (const h of hs) {
         assert.equal(h.getAttribute('data-batch-state'), 'closed', '历史批次一律 closed 态');
         assert.equal(h.getAttribute('data-batch-open'), 'false', '历史批次默认收起（与运行态收口一致）');
@@ -595,7 +770,7 @@ test('★ rebuildBatches：历史气泡按运行态规则补建 closed 态批次
     assert.equal(think.getAttribute('data-turn-batch'), '1');
     assert.equal(t2.getAttribute('data-turn-batch'), '1');
     assert.equal(t3.getAttribute('data-turn-batch'), '1');
-    assert.equal(agent.getAttribute('data-turn-batch'), null, '智能体卡不是成员');
+    assert.equal(agent.getAttribute('data-turn-batch'), '1', '智能体卡与工具同组成员');
     assert.equal(body.getAttribute('data-turn-batch'), null, '非空正文不是成员');
     assert.equal(shell.getAttribute('data-turn-batch'), null, '空壳正文不切批次也不入成员');
     assert.ok(t1._classes.has('turn-batch-collapsed'), '历史成员默认折叠（与运行态收口一致）');
@@ -717,6 +892,23 @@ test('★ 压缩分隔线独立成批：无运行盖子时自开盖子（历史�
     assert.equal(built, 1, '历史 divider 必须补建批次');
     assert.equal(hdiv.getAttribute('data-turn-batch'), '1');
     assert.ok(hdiv.classList.contains('turn-batch-collapsed'));
+});
+
+test('★ 接线形状锁：盖子计时起点必须吃 turnStartMs，且回放不记锚', () => {
+    // 用户截图回归钉：正在执行中与上下文用量「任务耗时」必须同一条时间轴。
+    // 锚点只从 reason_start / context_size 取（这两帧才带 turnStartMs），
+    // 且必须在 switch 之前记下——过程行入 DOM 发生在 switch 内，晚于这里。
+    // 回放不得记：历史盖子无 running 语义，记了会污染随后开的新轮。
+    const fsx = require('node:fs');
+    const src = fsx.readFileSync(path.join(__dirname, '..', 'ui', 'js', 'app-streaming.js'), 'utf8');
+    const iFn = src.indexOf('function onWebChunk');
+    const iSwitch = src.indexOf('switch (chunk.type)', iFn);
+    const iCall = src.indexOf('GourdTurnBatch.noteTurnAnchor(sess,', iFn);
+    assert.ok(iCall > iFn && iCall < iSwitch, 'noteTurnAnchor 必须在 onWebChunk 的 switch 之前，且按帧所属会话记');
+    const seg = src.slice(iCall - 500, iCall);
+    assert.match(seg, /!sess\._replaying/, '回放态不得记锚');
+    assert.match(seg, /reason_start/, '必须吃 reason_start 的 turnStartMs');
+    assert.match(seg, /context_size/, '必须吃 context_size 的 turnStartMs（reason_start 丢失时的兜底）');
 });
 
 test('★ 接线形状锁：context_compacted 终态闸门（两份 app-streaming.js 镜像同步）', () => {

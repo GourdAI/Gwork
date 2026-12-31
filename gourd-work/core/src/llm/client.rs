@@ -95,6 +95,35 @@ pub struct LlmClient {
     dialect: Dialect,
 }
 
+/// A live model stream together with ownership of the request history.
+///
+/// The transport task needs the original typed request when an effort downgrade
+/// rebuilds the JSON body. It therefore returns the exact `Vec`s it received when
+/// the task ends; no message or tool-schema clone is needed at the call boundary.
+pub struct ChatStream {
+    events: mpsc::Receiver<StreamEvent>,
+    completion: tokio::task::JoinHandle<(Vec<ChatMessage>, Option<Vec<ToolDefinition>>)>,
+}
+
+impl ChatStream {
+    /// Receive the next transport event.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        self.events.recv().await
+    }
+
+    /// Close the event receiver and recover the original request allocations.
+    ///
+    /// Dropping the receiver also stops transport retries and an in-flight HTTP
+    /// request. ReAct must call this on both normal and early stream exits before
+    /// it accesses or returns its conversation history again.
+    pub async fn finish(self) -> (Vec<ChatMessage>, Option<Vec<ToolDefinition>>) {
+        drop(self.events);
+        self.completion
+            .await
+            .expect("LLM transport task must return ownership of its request")
+    }
+}
+
 impl LlmClient {
     pub fn new(model: ModelConfig) -> anyhow::Result<Self> {
         Self::with_retries(model, 3)
@@ -217,10 +246,13 @@ impl LlmClient {
         build_headers_for(&self.model, self.dialect)
     }
 
-    /// Send a streaming completion request. Returns a receiver of StreamEvents.
+    /// Send a streaming completion request.
     ///
     /// The request is dispatched on a background task; the caller reads events
-    /// from the returned channel until it closes (Done/Error emitted last).
+    /// through [`ChatStream::recv`] until it closes (Done/Error emitted last), then
+    /// calls [`ChatStream::finish`] to recover the original history and tool lists.
+    /// Ownership is moved rather than deep-cloned: the transport needs the typed
+    /// messages only if an effort downgrade requires rebuilding the request body.
     ///
     /// `thinking` is the user-selected reasoning level (see
     /// [`crate::reasoning::selectable_codes`]). It is threaded all the way to the
@@ -242,7 +274,7 @@ impl LlmClient {
         messages: Vec<ChatMessage>,
         tools: Option<Vec<ToolDefinition>>,
         thinking: Option<&str>,
-    ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
+    ) -> ChatStream {
         let (tx, rx) = mpsc::channel(256);
 
         // 已学到的上限（见 [`LEARNED_EFFORT_CEILINGS`]）：上一次在这条 (端点, 模型) 上
@@ -277,7 +309,7 @@ impl LlmClient {
         let dialect = self.dialect;
         let is_official = self.model.official;
 
-        tokio::spawn(async move {
+        let completion = tokio::spawn(async move {
             let mut attempt = 0u32;
             let mut downgrades = 0u32;
             loop {
@@ -450,9 +482,15 @@ impl LlmClient {
                     }
                 }
             }
+            // Return the very same allocations. Ordinary transport retries keep
+            // borrowing `body`; effort downgrades rebuild it from this typed data.
+            (request.messages, Some(request.tools))
         });
 
-        Ok(rx)
+        ChatStream {
+            events: rx,
+            completion,
+        }
     }
 
     /// Non-streaming completion (used for simple one-shot calls like drafting a
@@ -1549,6 +1587,60 @@ mod tests {
 
     // ── stream truncation honesty ────────────────────────────────────────
 
+    #[tokio::test]
+    async fn stream_returns_the_original_history_and_tool_allocations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
+            let _ = sock.write_all(concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ).as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let c = client("openai", &format!("http://127.0.0.1:{port}"), "m");
+        let messages = vec![ChatMessage::user("history body".repeat(256))];
+        let message_vec = messages.as_ptr();
+        let message_string = match &messages[0].content {
+            Some(MessageContent::Text(text)) => text.as_ptr(),
+            other => panic!("unexpected fixture: {other:?}"),
+        };
+        let tools = vec![ToolDefinition::new(
+            "read",
+            "read a file",
+            serde_json::json!({"type": "object"}),
+        )];
+        let tool_vec = tools.as_ptr();
+        let tool_name = tools[0].function.name.as_ptr();
+        let mut stream = c.stream_chat(messages, Some(tools), None).await;
+        while stream.recv().await.is_some() {}
+        let (messages, tools) = stream.finish().await;
+        assert_eq!(
+            messages.as_ptr(),
+            message_vec,
+            "must move the Vec, not clone its history"
+        );
+        assert_eq!(
+            match &messages[0].content {
+                Some(MessageContent::Text(text)) => text.as_ptr(),
+                _ => std::ptr::null(),
+            },
+            message_string,
+            "nested message strings must also keep their allocation"
+        );
+        let tools = tools.expect("tools must be returned");
+        assert_eq!(tools.as_ptr(), tool_vec);
+        assert_eq!(tools[0].function.name.as_ptr(), tool_name);
+    }
+
     /// A gateway that dies mid-answer (timeout, proxy reset) closes the SSE
     /// stream without a terminator. The client must report that as an Error,
     /// not synthesise a normal Done: the react loop treats Done as "the model
@@ -1581,8 +1673,7 @@ mod tests {
         let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
 
         let mut saw_content = false;
         let mut saw_done = false;
@@ -1642,8 +1733,7 @@ mod tests {
         let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
 
         let mut dones = 0;
         let mut errors = 0;
@@ -1714,8 +1804,7 @@ mod tests {
 
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
         let mut content_frames = 0;
         let mut dones = 0;
         let mut errors: Vec<String> = Vec::new();
@@ -1830,8 +1919,7 @@ mod tests {
         let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
         let rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
         // The run is stopped: this is exactly what `react` does on cancel.
         drop(rx);
 
@@ -1880,8 +1968,7 @@ mod tests {
         let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
         // Budget 3, so the stream reports an Error after the retries are spent.
         let mut saw_error = false;
         while let Some(ev) = rx.recv().await {
@@ -1940,8 +2027,7 @@ mod tests {
         let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
         let rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
         // Give the request time to reach the silent state.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         drop(rx);
@@ -1977,8 +2063,7 @@ mod tests {
         let c = client("openai", &format!("http://127.0.0.1:{}", port), "m");
         let rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         drop(rx);
 
@@ -2116,8 +2201,7 @@ mod tests {
 
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, Some("max"))
-            .await
-            .unwrap();
+            .await;
         let mut content = String::new();
         let mut retries = 0;
         let mut errors: Vec<String> = Vec::new();
@@ -2141,8 +2225,7 @@ mod tests {
         // 已学到上限：同一 (端点, 模型) 的下一次调用直接从 high 起发。
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, Some("max"))
-            .await
-            .unwrap();
+            .await;
         while rx.recv().await.is_some() {}
         assert_eq!(
             seen.lock().unwrap().as_slice(),
@@ -2220,8 +2303,7 @@ mod tests {
 
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, Some("max"))
-            .await
-            .unwrap();
+            .await;
         let mut content = String::new();
         let mut errors: Vec<String> = Vec::new();
         while let Some(ev) = rx.recv().await {
@@ -2278,8 +2360,7 @@ mod tests {
         let c = client("gemini", &format!("http://127.0.0.1:{}", port), "m");
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
 
         let mut content = String::new();
         let mut dones: Vec<(String, Option<UsageInfo>)> = Vec::new();
@@ -2333,8 +2414,7 @@ mod tests {
         let c = client("gemini", &format!("http://127.0.0.1:{}", port), "m");
         let mut rx = c
             .stream_chat(vec![ChatMessage::user("hi")], None, None)
-            .await
-            .unwrap();
+            .await;
 
         let mut saw_content = false;
         let mut dones = 0;

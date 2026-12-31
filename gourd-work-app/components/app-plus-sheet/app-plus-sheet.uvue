@@ -272,7 +272,9 @@
 						@click="connectorQuery = ''"></rice-icon>
 				</view>
 			</view>
-			<text v-if="!connectorSelectable" class="app-plus__readonly">{{ t('home.connectors.readonly') }}</text>
+			<!-- 只读提示必须说对原因：内核不支持 → 内核那句；离线 → 离线那句。
+			     任务级（detached）根本不受这两道闸门拦（见 props.detached 注释），不显示任何提示。 -->
+			<text v-if="!connectorEnabled" class="app-plus__readonly">{{ connectorReadonlyText }}</text>
 			<view v-for="item in filteredConnectors" :key="item.id" class="app-plus__conn">
 				<rice-cell :border="false" center :clickable="false" :custom-style="cellStyle" @click="onToggleRow(item.id)">
 					<template #title>
@@ -296,7 +298,7 @@
 						<!-- switch 自身 change 已触发一次 toggle，阻断冒泡避免再吃到 cell 的 click -->
 						<view class="app-plus__conn-sw" @click.stop>
 							<rice-switch :model-value="connectorOn(item.id)" width="44px" active-color="var(--color-primary)"
-								inactive-color="var(--color-border)" :disabled="!connectorSelectable || !deviceOnline"
+								inactive-color="var(--color-border)" :disabled="!connectorEnabled"
 								@change="onToggleRow(item.id)"></rice-switch>
 						</view>
 					</template>
@@ -331,9 +333,21 @@
 	/** 是否显示「电脑控制」入口；宿主没有会话上下文（定时任务面板）时传 false */
 	showComputer: boolean
 	/** 是否显示「权限模式」入口（会话级；2026-12-20 从 run-sheet 迁入＋号，与电脑控制同口径）。
-	 *  定时任务面板传 false：移动端任务表单 / addScheduledTask 未携带任务级权限，而本页权限读写的是
-	 *  聊天会话档位（env.permission）——露出来会改到聊天会话而不是新任务（改错对象的假入口）。 */
+	 *  定时任务面板传 false：本页权限读写的是聊天会话档位（env.permission），而任务级权限
+	 *  由任务表单自己那一行承载（app-scheduled-task-sheet），露出来会改到聊天会话而不是新任务。 */
 	showPermission: boolean
+	/**
+	 * 受控（任务级）模式：连接器勾选只改宿主本地状态、随任务一起提交，**不**走
+	 * `/web/chat/mcp/select`。
+	 *
+	 * 【2026-12-24】这一模式下不得套用会话级的两道闸门：
+	 *   · `connectorSelectable=false` 是「内核不支持**会话级**连接器选择（mcp/select 404）」，
+	 *     与任务级选集毫无关系 —— 套用它会让整个任务面板一个连接器都勾不了，
+	 *     上面还挂着一句「该设备的内核暂不支持会话级连接器选择」的误导提示；
+	 *   · `deviceOnline=false` 是为了避免「点了又弹回」（会话勾选要立刻提交内核，失败会回滚），
+	 *     任务级勾选没有提交、没有回滚，禁掉只是不让用户先选好。
+	 */
+	detached?: boolean
 	/** 已选技能 id（多选，与 PC skill-chips 同口径）；点行切换，宿主经 toggle-skill 回写 */
 	selectedSkills: string[]
 	connectorStates: Record<string, boolean>
@@ -352,9 +366,21 @@
 	const connectorSelectable: ComputedRef<boolean> = computed<boolean>((): boolean => env.connectorSelectable.value)
 	// 离线时开关禁用置灰：提交必失败，不给「点了又弹回」的假交互
 	const deviceOnline: ComputedRef<boolean> = computed<boolean>((): boolean => env.deviceOnline.value)
+	/** 连接器开关是否可点。受控（任务级）模式下两道会话级闸门都不适用（见 props.detached 注释）。 */
+	const connectorEnabled: ComputedRef<boolean> = computed<boolean>((): boolean => {
+		if (props.detached === true) return true
+		return connectorSelectable.value && deviceOnline.value
+	})
+	/** 只读提示的**原因**文案：会话级下被两道闸门拦，理由完全不同，绝不能共用一句
+	 *  「该设备的内核暂不支持会话级连接器选择」—— 离线时内核根本还没被问过，
+	 *  这句话是在给用户一个错误的诊断（去查内核版本，而真因是设备掉线）。 */
+	const connectorReadonlyText: ComputedRef<string> = computed<string>((): string => {
+		if (!connectorSelectable.value) return t('home.connectors.readonly')
+		return t('chat.deviceOffline')
+	})
 
 	function onToggleRow(id: string): void {
-		if (!connectorSelectable.value || !deviceOnline.value) return
+		if (!connectorEnabled.value) return
 		emit('toggle-connector', id)
 	}
 	function isSkillOn(id: string): boolean {
@@ -620,8 +646,8 @@
 			view.value = 'main'
 		})
 		// 打开即拉真实清单（设备离线/未登录时内部直接返回，列表空态兜底）
-		env.refreshSkills()
-		env.refreshConnectors()
+		env.refreshSkills(props.detached === true)
+		env.refreshConnectors(props.detached === true)
 		// 【codereview 补漏】图标加载失败表每次打开弹层清空 = 自动重试。这张表存在组件实例上
 		//（首页/对话页的 app-plus-sheet 常驻，不随弹层关掉而销毁），不清就是「弱网时失败过一次，
 		// 这个连接器到 App 被杀之前永远只剩字母徽标」。只清失败表、不动成功表：成功表一清，

@@ -26,6 +26,7 @@ fn ctx() -> ToolContext {
         subagent_depth: 0,
         root_session_id: "fetch-live".into(),
         thinking: None,
+        context_length: 0,
         model: Default::default(),
         settings: Arc::new(gourd_work_core::config::Settings::default()),
         bash_exempt_dirs: Vec::new(),

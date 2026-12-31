@@ -13,7 +13,7 @@ COPY ./web ./
 COPY ./VERSION /build/VERSION
 RUN DISABLE_ESLINT_PLUGIN='true' VITE_REACT_APP_VERSION=$(cat /build/VERSION) bun run build
 
-FROM docker.1ms.run/library/golang:1.26.10-alpine AS builder2
+FROM docker.1ms.run/library/golang:1.26.12-alpine AS builder2
 ENV GO111MODULE=on CGO_ENABLED=0 GOWORK=off
 ENV GOPROXY=https://goproxy.cn,direct GOSUMDB=off
 

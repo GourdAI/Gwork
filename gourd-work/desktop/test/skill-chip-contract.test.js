@@ -578,7 +578,7 @@ test('④e 只选子代理没写正文：就地拦下并提示；裸命令/技�
        挂了技能 chip 时 text 已被改写成 `/id …`，裸 `/general` 变成 `/pdf /general` →
        形态不再匹配 → 守卫放行 → 内核按技能名解析、子代理静默降级，且后端
        `unroutable_mention` 因该名字是技能而返回 None，连提示都没有。这条路径只有这一道关。 */
-    const sendSrc = sliceFunction(STREAMING_SRC, 'function sendMessage(forceQueue) {', 'sendMessage');
+    const sendSrc = sliceFunction(STREAMING_SRC, 'function sendMessage() {', 'sendMessage');
     assert.ok(sendSrc.indexOf('isBareSubagentSelection(userTyped)') >= 0,
         '守卫必须判定 userTyped：基于 text 会在「裸子代理名 + 技能 chip」时漏判');
     assert.ok(sendSrc.indexOf('isBareSubagentSelection(text)') < 0,

@@ -108,6 +108,9 @@ func (f *gworkFixture) dialDevice(t *testing.T, token, deviceId string) *websock
 	require.NoError(t, err, "device dial failed")
 	_ = resp.Body.Close()
 	t.Cleanup(func() { _ = conn.Close() })
+	// GworkDeviceLink sends an initial rtc_config frame right after upgrading.
+	initial := readGworkJSON(t, conn)
+	require.Equal(t, "rtc_config", initial["type"])
 	return conn
 }
 
@@ -402,6 +405,7 @@ func TestGworkMobileOfflineDeviceRejected(t *testing.T) {
 func TestGworkAccessTokenRoutesAreSessionOnly(t *testing.T) {
 	for _, key := range []string{
 		"GET /api/gwork/devices",
+		"GET /api/gwork/ice",
 		"DELETE /api/gwork/devices/:deviceId",
 		"GET /api/gwork/device/link",
 		"GET /api/gwork/link",

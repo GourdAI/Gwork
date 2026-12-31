@@ -2292,8 +2292,12 @@ export async function refreshConversations(): Promise<void> {
 	if (listLoading.value) return
 	listLoading.value = true
 	const gen: number = refreshGen
+	const deviceKey: string = devices.activeDeviceId.value
+	const isCurrent = (): boolean => gen === refreshGen && devices.activeDeviceId.value === deviceKey
 	try {
-		await ensureConnected(devices.activeDeviceId.value)
+		await ensureConnected(deviceKey)
+		// 旧设备的连接 Promise 也可能在新设备已选中后才 settle；此时连请求都不能再发。
+		if (!isCurrent()) return
 		const { projects } = useWorkspaces()
 		// 契约 §4：工作区权威清单 = 桌面注册的项目（/web/chat/projects，name+path）；
 		// sessions 的 projectRoot 只作兜底补充，避免「桌面有项目但还没会话」时移动端看不见
@@ -2313,6 +2317,8 @@ export async function refreshConversations(): Promise<void> {
 				projectsOk = true
 			}
 		} catch (_) { /* 项目清单拉取失败不阻塞会话列表，兜底走 projectRoot */ }
+		// 项目接口在任何会话/工作区写入之前先过归属闸门：旧设备的迟到清单不能抢先复活。
+		if (!isCurrent()) return
 		// 预置清单（只有 projects，不含 sessions 兜底 root）：只刷展示，
 		// 不在这一趟做「当前工作区是否还存在」的回落判断，避免中途把用户选中的工作区打回全局区
 		if (projectsOk) setProjectRoots([], named, true)
@@ -2372,6 +2378,7 @@ export async function refreshConversations(): Promise<void> {
 		const perRoot: PerRoot[] = []
 		let batchStart: number = 0
 		while (batchStart < roots.length) {
+			if (!isCurrent()) return
 			const batch: string[] = roots.slice(batchStart, batchStart + REFRESH_CONCURRENCY)
 			batchStart += REFRESH_CONCURRENCY
 			const results: PerRoot[] = await Promise.all(batch.map(fetchRoot))
@@ -2386,6 +2393,8 @@ export async function refreshConversations(): Promise<void> {
 		// 且服务端真的没回的行。上一版按 root 一刀切，翻过页的行会在一次刷新后整段消失。
 		const refreshedRoots: Set<string> = new Set<string>()
 		const refreshedWindow: Map<string, number> = new Map<string, number>()
+		// convFromSessionRow 会更新运行态，游标也会在这里推进；必须先拦掉旧设备的整批结果。
+		if (!isCurrent()) return
 		perRoot.forEach((result: PerRoot): void => {
 			if (result.failed) {
 				failed = true
@@ -2417,7 +2426,7 @@ export async function refreshConversations(): Promise<void> {
 			// 本区游标已被这次刷新重写：在途的 loadWorkspaceSessions 响应回来后据此作废
 			bumpWsEpoch(result.root)
 		})
-		if (gen !== refreshGen) return
+		if (!isCurrent()) return
 		wsTick.value += 1
 		const rootsList: string[] = []
 		seenRoots.forEach((root: string): void => {
@@ -2460,11 +2469,11 @@ export async function refreshConversations(): Promise<void> {
 		// 断线期间设备端可能已续跑：对进行中的会话补帧
 		resumeRunning()
 	} catch (err: any) {
-		if (gen !== refreshGen) return
+		if (!isCurrent()) return
 		listError.value = err instanceof Error ? err.message : t('chat.loadFailed')
 		listSettled.value = true
 	} finally {
-		if (gen === refreshGen) {
+		if (isCurrent()) {
 			listLoading.value = false
 			// 在途期间到达的列表变更提示（去抖层发现 listLoading 已置位而没发起）：
 			// 此刻补拉一次，保证最后一态可见。走 onListChangedHint 而不是直接
@@ -2504,6 +2513,7 @@ export function loadWorkspaceSessions(root: string, append: boolean = false): vo
 	if (isAppend && !cursor.hasMore) return
 	const offset: number = isAppend ? cursor.offset : 0
 	const gen: number = refreshGen
+	const deviceKey: string = devices.activeDeviceId.value
 	const epoch: number = wsEpochOf(root)
 	// 【与 refreshConversations 互斥】两条链路都会写同一个 root 的游标与行。
 	// refresh 在途时这里不直接发请求（它的窗口宽度已在发起时定格）：否则 refresh 收尾会
@@ -2516,10 +2526,11 @@ export function loadWorkspaceSessions(root: string, append: boolean = false): vo
 	}
 	const task: Promise<void> = (async (): Promise<void> => {
 		try {
-			await ensureConnected(devices.activeDeviceId.value)
+			await ensureConnected(deviceKey)
+			if (gen !== refreshGen || devices.activeDeviceId.value !== deviceKey) return
 			const body: ApiBody = await request('GET', '/web/chat/sessions',
 				'root=' + encodeURIComponent(root) + '&limit=' + WS_PAGE_SIZE.toString() + '&offset=' + offset.toString())
-			if (gen !== refreshGen) return
+			if (gen !== refreshGen || devices.activeDeviceId.value !== deviceKey) return
 			// 本区游标在途期间被 refresh 重写过（refresh 按发起时的窗口重拉了首窗）：
 			// 本页按旧窗口拉，叠加上去会把游标/行顺序写乱，本页作废（refresh 收尾会补发）。
 			if (wsEpochOf(root) !== epoch) return
@@ -2562,6 +2573,8 @@ export function loadWorkspaceSessions(root: string, append: boolean = false): vo
 		} catch (_) {
 			// 失败保留已有行（与 refreshConversations 同口径：拉取失败 ≠ 该区为空），
 			// 但要置失败态：UI 出「加载失败 · 点击重试」，否则首屏拉取失败是纯空白。
+			// 已切设备的请求只收尾自己的 Promise，不能改新设备的同名游标。
+			if (gen !== refreshGen || devices.activeDeviceId.value !== deviceKey) return
 			cursor.failed = true
 		} finally {
 			wsTick.value += 1
@@ -6494,7 +6507,9 @@ function ensureWatchers(): void {
 		if (gworkSignedIn().value && devices.activeDeviceId.value.length > 0) {
 			refreshConversations()
 		}
-	})
+		// 切设备与清列表必须在同一拍完成，不能先画新设备名、下一拍才清旧会话。
+		// 这里只提交状态，列表由 refreshConversations 的异步结果替换，不做 v-if 同帧卸载。
+	}, { flush: 'sync' })
 	// 【2026-11-28】兜底：设备清单到达时若 id 未变而会话列表仍空，补拉一次
 	// （正常路径由上方 activeDeviceId watch 承接）。refreshConversations 自带 listLoading
 	// 去重 + 登录/设备守卫，重复触发无副作用。注意：这不是「登录后侧栏空」的已证实病因。

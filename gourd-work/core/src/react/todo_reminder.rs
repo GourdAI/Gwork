@@ -360,6 +360,7 @@ mod tests {
         crate::llm::ToolCall {
             id: "call-pending".into(),
             call_type: "function".into(),
+            thought_signature: None,
             function: crate::llm::FunctionCall {
                 name: "ask_user".into(),
                 arguments: "{}".into(),

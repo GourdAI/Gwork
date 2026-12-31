@@ -67,8 +67,9 @@ export type RunEnv = {
 	/** 设备侧/内核没有 /web/chat/computer/select（404/403）：只读展示，不伪造成功 */
 	computerSelectable: Ref<boolean>
 	/** 打开选择器时拉取真实清单（设备离线/未登录时为空态） */
-	refreshSkills: () => Promise<void>
-	refreshConnectors: () => Promise<void>
+	/** optionsOnly=true 时只拉技能清单，不回读/改写聊天会话选集（供定时任务面板）。 */
+	refreshSkills: (optionsOnly?: boolean) => Promise<void>
+	refreshConnectors: (optionsOnly?: boolean) => Promise<void>
 	models: Ref<ModelOption[]>
 	thinkLevels: Ref<LevelOption[]>
 	contextWindows: Ref<LevelOption[]>
@@ -116,6 +117,8 @@ export type RunEnv = {
 	/** 按当前会话回读权限档位（弹层打开 / 提交失败回滚后调，把界面拉回内核真值） */
 	refreshPermission: () => Promise<void>
 	refreshModels: (force?: boolean) => Promise<void>
+	/** 只读刷新模型清单 + 上下文选项（不碰任何会话选择状态，供 detached 选择器用） */
+	refreshModelOptions: (force?: boolean) => Promise<void>
 }
 
 /** 权限展示名：协议码 → i18n 现取（UI 一律经此，不得直接展示协议码） */
@@ -287,6 +290,14 @@ const selectedModelId: Ref<string> = ref<string>('')
 const thinkValue: Ref<string> = ref<string>('auto')
 const contextValue: Ref<string> = ref<string>(DEFAULT_CONTEXT_TOKENS)
 const modelsLoading: Ref<boolean> = ref<boolean>(false)
+/** 模型请求代次：换设备/会话、强制重拉都会作废旧响应，旧 finally 也不能释放新请求的锁。 */
+let modelRequestGeneration: number = 0
+function invalidateModelRequests(): void {
+	modelRequestGeneration += 1
+	modelsLoading.value = false
+}
+/** 技能/连接器是设备资产：切会话不作废，换设备/登出才作废迟到响应与图标回调。 */
+let deviceAssetGeneration: number = 0
 /** 空串 = 首页欢迎页（全局态）；切换会话后按 sessionId 回读并持久化 */
 const boundSession: Ref<string> = ref<string>('')
 
@@ -346,14 +357,16 @@ export function skillPrefix(): string {
 	return prefix
 }
 
-async function refreshSkills(): Promise<void> {
+async function refreshSkills(optionsOnly: boolean = false): Promise<void> {
 	const devices = useDevices()
 	if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0) return
 	const deviceKey: string = devices.activeDeviceId.value
+	// 资产清单与任务选集都属于设备，不属于聊天会话；切会话不能丢弃定时任务正在编辑的选择。
+	const generation: number = deviceAssetGeneration
 	try {
 		await ensureConnected(deviceKey)
 		const body: ApiBody = await request('GET', '/web/settings/skills/installed', '', '', '', 'application/json')
-		if (devices.activeDeviceId.value !== deviceKey) return
+		if (generation !== deviceAssetGeneration) return
 		if (!kernelOk(body)) return
 		const raw: any = body['data']
 		if (!(raw instanceof Array)) return
@@ -378,8 +391,11 @@ async function refreshSkills(): Promise<void> {
 		}
 		skills.value = list
 		hydrateIconUrls(skills.value, (): void => {
-			skills.value = skills.value.slice()
+			// 换设备后旧资产的异步图标回写不得污染新清单。
+			if (generation === deviceAssetGeneration) skills.value = skills.value.slice()
 		})
+		// 任务面板只读拉清单，绝不能消费聊天输入框的技能选集。
+		if (optionsOnly) return
 		// 已选技能被卸载/禁用：清掉悬空选择，避免发送 "/不存在" 前缀（多选逐项过滤）
 		const kept: string[] = selectedSkills.value.filter((id: string): boolean => {
 			return list.some((s: SkillOption): boolean => s.id === id)
@@ -393,14 +409,15 @@ async function refreshSkills(): Promise<void> {
 	}
 }
 
-async function refreshConnectors(): Promise<void> {
+async function refreshConnectors(optionsOnly: boolean = false): Promise<void> {
 	const devices = useDevices()
 	if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0) return
 	const deviceKey: string = devices.activeDeviceId.value
+	const generation: number = deviceAssetGeneration
 	try {
 		await ensureConnected(deviceKey)
 		const body: ApiBody = await request('GET', '/web/settings/mcp/servers', '', '', '', 'application/json')
-		if (devices.activeDeviceId.value !== deviceKey) return
+		if (generation !== deviceAssetGeneration) return
 		if (!kernelOk(body)) return
 		const raw: any = body['data']
 		if (!(raw instanceof Array)) return
@@ -425,7 +442,7 @@ async function refreshConnectors(): Promise<void> {
 		// 勾选值必须用内核下发的 pick_key，不能自己拼前缀。拉失败只少这几行，不清 MCP。
 		try {
 			const cliBody: ApiBody = await request('GET', '/web/settings/mcp/cli/list', '', '', '', 'application/json')
-			if (devices.activeDeviceId.value !== deviceKey) return
+			if (generation !== deviceAssetGeneration) return
 			if (kernelOk(cliBody)) {
 				const data: ApiBody = cliBody['data'] as ApiBody
 				const clis: any = data != null ? data['connectors'] : null
@@ -458,15 +475,17 @@ async function refreshConnectors(): Promise<void> {
 		} catch (_) {
 			// CLI 清单可选：拉不到就只展示 MCP
 		}
-		if (devices.activeDeviceId.value !== deviceKey) return
+		if (generation !== deviceAssetGeneration) return
 		connectors.value = list
 		// img/connectors/*.png 向桌面进程要图，换成本地路径后再显示。不阻塞列表。
 		// 换好后必须换数组引用，否则选择页停在字母。
 		hydrateIconUrls(connectors.value, (): void => {
-			connectors.value = connectors.value.slice()
+			if (generation === deviceAssetGeneration) connectors.value = connectors.value.slice()
 		})
+		if (optionsOnly) return
 		connectorSelectable.value = true
-		// 会话态回显：/web/chat/models 的 mcpServers（null=从未选过=全不选，桌面同口径）
+		// 会话态回显：/web/chat/models 的 mcpServers（null=从未选过=全不选，桌面同口径）。
+		// 定时任务的 detached 选集由宿主独立持有，绝不能用聊天会话回显覆盖。
 		await syncConnectorEcho()
 	} catch (_) {
 		// 离线保留旧清单
@@ -1060,7 +1079,7 @@ async function pushPendingDefaults(): Promise<void> {
 /** 每会话补发重试次数：防离线时反复刷屏 */
 const pendingAttempts: Map<string, number> = new Map<string, number>()
 
-function parseModelRows(data: ApiBody): ModelOption[] {
+export function parseModelRows(data: ApiBody): ModelOption[] {
 	const list: ModelOption[] = []
 	if (!Array.isArray(data.list)) return list
 	const rows = data.list as ApiBody[]
@@ -1215,11 +1234,16 @@ export async function refreshModels(force: boolean = false): Promise<void> {
 		// 设备离线/未登录时保留旧清单与档位：清空会让弹层一打开就「思考/上下文都没法选」
 		return
 	}
+	if (force) invalidateModelRequests()
 	if (modelsLoading.value) return
 	if (!force && models.value.length > 0 && Date.now() - lastModelFetch < 60000) {
 		await refreshSessionSelection()
 		return
 	}
+	const requestId: number = ++modelRequestGeneration
+	const deviceKey: string = devices.activeDeviceId.value
+	const sid: string = boundSession.value
+	const root: string = boundRoot.value
 	modelsLoading.value = true
 	try {
 		// 代次必须在第一个 await 之前捕获：ensureConnected 期间用户可能已点选模型，
@@ -1228,9 +1252,11 @@ export async function refreshModels(force: boolean = false): Promise<void> {
 		const writeGen: number = writeGeneration
 		const computerStamp: number = computerWriteSeq
 		const permStamp: number = permissionSeq
-		await ensureConnected(devices.activeDeviceId.value)
-		const query: string = 'sessionId=' + encodeURIComponent(boundSession.value) + '&root=' + encodeURIComponent(boundRoot.value)
-		const body: ApiBody = await request('GET', '/web/chat/models', query, '', boundRoot.value)
+		await ensureConnected(deviceKey)
+		const query: string = 'sessionId=' + encodeURIComponent(sid) + '&root=' + encodeURIComponent(root)
+		const body: ApiBody = await request('GET', '/web/chat/models', query, '', root)
+		if (requestId !== modelRequestGeneration || devices.activeDeviceId.value !== deviceKey) return
+		if (boundSession.value !== sid || boundRoot.value !== root) return
 		if (!kernelOk(body) || generation !== sessionGeneration || writeGen !== writeGeneration) return
 		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
 		models.value = parseModelRows(data)
@@ -1248,7 +1274,56 @@ export async function refreshModels(force: boolean = false): Promise<void> {
 	} catch (_) {
 		// 拉取失败保持旧清单与选项；选择是低频操作，发送链路会另行报错
 	} finally {
-		modelsLoading.value = false
+		if (requestId === modelRequestGeneration) modelsLoading.value = false
+	}
+}
+
+/**
+ * 只读刷新**模型清单 + 上下文选项** —— 绝不碰任何会话选择状态。
+ *
+ * 【为什么必须与 refreshModels 分开 · 2026-12-24】`refreshModels` 不只是拉清单，它落地时
+ * 还会 `applySelection`（回写全局 selectedModelId / thinkValue / contextValue / permission）、
+ * `syncOptionsForModel`（按拉到的模型重算会话档位）、`pushPendingDefaults`（把算出来的默认档
+ * **提交给内核**）。定时任务面板的模型选择器是 detached（受控）模式 —— 它的当前值取任务自己
+ * 那一份，本就不该读写聊天会话；可它打开时调用的却是 `refreshModels`，于是「给定时任务挑个
+ * 模型」这一个动作，会顺手把当前聊天会话的模型/思考档/上下文一起改掉，甚至向内核补发一次
+ * select。用户只是打开任务面板看了一眼，聊天会话的档位就被改了。
+ *
+ * detached 选择器只需要清单与选项本身（`thinkLevelsForModel` / `contextWindows` 都是只读消费），
+ * 所以走这一条：拉完就停，不回写、不提交。
+ */
+export async function refreshModelOptions(force: boolean = false): Promise<void> {
+	const devices = useDevices()
+	if (!gworkSignedIn().value || devices.activeDeviceId.value.length === 0 || !devices.deviceOnline.value) {
+		// 离线/未登录：保留旧清单与选项（与 refreshModels 同口径，清空会让弹层一打开就没得选）
+		return
+	}
+	if (force) invalidateModelRequests()
+	if (modelsLoading.value) return
+	// 缓存期内不重复拉几百行模型表（与 refreshModels 同口径）
+	if (!force && models.value.length > 0 && Date.now() - lastModelFetch < 60000) return
+	const requestId: number = ++modelRequestGeneration
+	const deviceKey: string = devices.activeDeviceId.value
+	const sid: string = boundSession.value
+	const root: string = boundRoot.value
+	// 设备、会话与工作空间共同决定清单归属；任何一项变化都不能让旧响应落地。
+	const generation: number = sessionGeneration
+	modelsLoading.value = true
+	try {
+		await ensureConnected(deviceKey)
+		const query: string = 'sessionId=' + encodeURIComponent(sid) + '&root=' + encodeURIComponent(root)
+		const body: ApiBody = await request('GET', '/web/chat/models', query, '', root)
+		if (requestId !== modelRequestGeneration || devices.activeDeviceId.value !== deviceKey) return
+		if (boundSession.value !== sid || boundRoot.value !== root) return
+		if (!kernelOk(body) || generation !== sessionGeneration) return
+		const data = body.data != null && typeof body.data === 'object' ? body.data as ApiBody : {}
+		models.value = parseModelRows(data)
+		lastModelFetch = Date.now()
+		applyContextOptions(data)
+	} catch (_) {
+		// 拉取失败保持旧清单与选项
+	} finally {
+		if (requestId === modelRequestGeneration) modelsLoading.value = false
 	}
 }
 
@@ -1499,6 +1574,14 @@ function ensureWatchers(): void {
 	watching = true
 	const devices = useDevices()
 	watch(devices.activeDeviceId, (): void => {
+		// 同步解除旧会话绑定：抽屉清列表与正文回欢迎态必须发生在同一次状态提交里。
+		// 只清理绑定，不在这里切视图/卸载列表，避免 vapor 同帧置脏+卸载。
+		sessionGeneration += 1
+		boundSession.value = ''
+		boundRoot.value = ''
+		// 先作废旧响应再清空：旧请求 finally 不得释放新设备的在途锁。
+		invalidateModelRequests()
+		deviceAssetGeneration += 1
 		models.value = []
 		thinkLevels.value = [autoThinkOption()]
 		contextWindows.value = fallbackContextWindows()
@@ -1530,11 +1613,13 @@ function ensureWatchers(): void {
 		// 电脑控制同理：换设备 = 另一台内核的会话，本端认知全部作废，一律回「关」
 		resetComputerState()
 		refreshModels(true)
-	})
+	}, { flush: 'sync' })
 	watch(gworkSignedIn(), (signedIn: boolean): void => {
 		if (signedIn) {
 			refreshModels(true)
 		} else {
+			invalidateModelRequests()
+			deviceAssetGeneration += 1
 			models.value = []
 			thinkLevels.value = [autoThinkOption()]
 			contextWindows.value = fallbackContextWindows()
@@ -1549,6 +1634,11 @@ function ensureWatchers(): void {
 			pendingAttempts.clear()
 			kernelContextDefault = DEFAULT_CONTEXT_TOKENS
 			contextOptionsFromKernel = false
+			skills.value = []
+			connectors.value = []
+			connectorStates.value = {}
+			selectedSkills.value = []
+			attachTag.value = ''
 			permission.value = PERMISSIONS[0].name
 			permissionWriteGen = 0
 			permissionSeq += 1
@@ -1592,6 +1682,7 @@ export function useRunEnv(): RunEnv {
 		// 会话态（boundSession 非空）不动——会话归属已锁定，选择器只在欢迎态出现。
 		if (boundSession.value.length === 0) {
 			sessionGeneration += 1
+			invalidateModelRequests()
 			refreshModels(true).catch((_err): void => {})
 		}
 	}
@@ -1728,6 +1819,7 @@ export function useRunEnv(): RunEnv {
 		const cacheKey: string = fromWelcome ? WELCOME_CACHE_KEY : sessionId
 		boundSession.value = sessionId
 		boundRoot.value = root ?? ''
+		invalidateModelRequests()
 		welcomeHasLocalSelection = false
 		welcomeConnectorPick = false
 		sessionGeneration += 1
@@ -1773,6 +1865,7 @@ export function useRunEnv(): RunEnv {
 		const current: string = spaces.current.value
 		boundRoot.value = current === DEFAULT_WORKSPACE ? '' : current
 		boundSession.value = ''
+		invalidateModelRequests()
 		welcomeHasLocalSelection = true
 		welcomeConnectorPick = false
 		// 回到欢迎态（尚无会话）：电脑控制必须归「关」。欢迎态没有可门控的会话，
@@ -1879,6 +1972,7 @@ export function useRunEnv(): RunEnv {
 		setComputerUse,
 		refreshComputerUse,
 		refreshPermission,
-		refreshModels
+		refreshModels,
+		refreshModelOptions
 	}
 }

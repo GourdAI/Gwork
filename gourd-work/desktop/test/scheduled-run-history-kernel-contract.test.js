@@ -100,7 +100,9 @@ test('③ running 的状态必须在三处都是真的（list JSON / 落盘后�
     assert.match(scheduledRunner, /if !claimed && !state\.scheduled_scheduler\.try_start\(&task_id\)\.await/,
         'claimed=true 时不得重复占位（否则触发的那次永远不会真跑）');
     // 调度器那条路仍然是自己占位
-    assert.match(scheduledDriver, /execute_scheduled_task\(state_clone, task_id, task_clone, false\)/,
+    // 【2026-12-30 codereview】允许 rustfmt 把实参折成多行：契约要锁的是「传 false」这个
+    // 语义，不是源码排版。旧正则按单行字面量匹配，cargo fmt 一折行就误报成回归。
+    assert.match(scheduledDriver, /execute_scheduled_task\(\s*state_clone,\s*task_id,\s*task_clone,\s*false,?\s*\)/,
         '调度器 tick 仍走 claimed=false（自己 try_start）');
 });
 

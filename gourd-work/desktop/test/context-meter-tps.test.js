@@ -150,8 +150,11 @@ test('12 语言包都已有 output_tps / tps_unit（不新增 i18n 键）', () =
 test('内核协议契约：context_size 帧的 args 必须注入两字段，零值时省略', () => {
     const proto = fs.readFileSync(
         path.resolve(__dirname, '../../core/src/protocol/mod.rs'), 'utf8');
-    assert.match(proto, /args\.insert\("generationMs"/, '内核必须下发 generationMs');
-    assert.match(proto, /args\.insert\("generatedTokens"/, '内核必须下发 generatedTokens');
+    /* 正则对 rustfmt 的折行必须宽容：真实代码是
+       `args.insert(\n    "generatedTokens".into(), ...)`（宽度超限即折行），
+       写死 `args.insert("generatedTokens"` 会在一次 rustfmt 后假红。 */
+    assert.match(proto, /args\.insert\(\s*"generationMs"/, '内核必须下发 generationMs');
+    assert.match(proto, /args\.insert\(\s*"generatedTokens"/, '内核必须下发 generatedTokens');
     assert.match(proto, /if p\.generation_ms > 0 && p\.generated_tokens > 0/,
         '零值不得下发（否则前端会算出无穷大或 0）');
 });

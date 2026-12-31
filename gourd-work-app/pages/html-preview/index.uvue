@@ -75,8 +75,17 @@
 		}
 		if (payloadTitle.length > 0) pageTitle.value = payloadTitle
 		if (payloadSrc.length > 0) {
-			// 外链载荷：src 只认 http(s)，其余（脏数据）按空态处理，绝不把任意协议交给 web-view
-			const lower: string = payloadSrc.trim().toLowerCase()
+			// 外链载荷：src 只认 http(s)。先去掉全部空白再判协议，
+			// `java\\nscript:` / ` javascript:` 不能靠 startsWith 漏进 web-view。
+			let lower: string = ''
+			const rawSrc: string = payloadSrc.toLowerCase()
+			for (let i = 0; i < rawSrc.length; i++) {
+				const ch = rawSrc.charAt(i)
+				if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') continue
+				const code = rawSrc.charCodeAt(i)
+				if (code >= 0 && code <= 31) continue
+				lower += ch
+			}
 			if (lower.startsWith('http://') || lower.startsWith('https://')) {
 				loaded.value = true
 				externalActive = true

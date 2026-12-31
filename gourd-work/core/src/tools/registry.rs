@@ -803,6 +803,18 @@ pub struct ToolContext {
     /// The run's reasoning level, so a sub-agent inherits what the user picked
     /// for the conversation (Java `TaskTalent.resolveThinkingDepth`).
     pub thinking: Option<String>,
+    /// The context window **this run** is compressing against, so a delegated
+    /// sub-agent inherits it instead of falling back to the global default.
+    ///
+    /// Same defect class as `model`: `task`/`multitask` used to build the
+    /// sub-agent's `ReActConfig` with `context_length: 0`, and `for_window(0)`
+    /// keeps the global `settings.general.contextLength` (default 256K). A 1M
+    /// conversation then had its sub-agents compress — and re-read everything
+    /// the sweep had just replaced with placeholders — at the 256K trigger,
+    /// which is exactly the "delegated work stalls for minutes" symptom the
+    /// session-window fix was meant to remove. 0 = the caller has no session
+    /// choice (CLI, ACP); the compressor keeps the global default then.
+    pub context_length: i64,
     /// The model **this run** is using, so a delegated sub-agent inherits it
     /// instead of falling back to the global default.
     ///
@@ -1641,6 +1653,9 @@ mod tests {
             subagent_depth: 0,
             root_session_id: "work-test".into(),
             thinking: None,
+            // 0 = "no session choice": these tests never compress, and the
+            // inheritance of a real window is locked in `tools/agent.rs`.
+            context_length: 0,
             // Irrelevant to these tests, which exercise path and gate logic. The
             // sub-agent inheritance that `model`/`settings` exist for is locked
             // by the guard tests in `tools/agent.rs`.

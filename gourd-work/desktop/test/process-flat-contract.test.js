@@ -113,6 +113,32 @@ test('③ 流式强调不得再画左竖条色（任何选择器、任何颜色�
     }
 });
 
+/* 【2026-12-30 codereview 补强 · 护栏 ② 的盲区】
+   ②/③ 的 BASE_CLASS 只认四基类，【过程正文】不在其中 —— 而它恰恰是本轮实测里
+   唯一还留着 `border-left: 2px solid` 声明的选择器（app.css ④ 块，已作为死规则删除）。
+   变异实证：往 `.msg-bubble.turn-compact-open > [data-turn-process="text"]` 塞回
+   `border-left: 3px solid red !important`，② 与 ③ 双双 SURVIVED（违规数 0）。
+   用户 2026-12 拍板「卡片不要竖杠」覆盖过程正文，故单开一条把它钉死：
+   凡是过程正文选择器，一律不得声明非零 border-left（0/none/transparent 允许）。
+   只扫 border-left：圆角/灰底对正文块不是「竖杠」语义，不在此条范围。 */
+test('⑥ 过程正文（data-turn-process="text"）不得再出现左竖线（②③ 的 BASE_CLASS 盲区）', () => {
+    for (const f of CSS_FILES) {
+        const css = stripComments(fs.readFileSync(f, 'utf8'));
+        const violations = [];
+        for (const r of css.match(/[^{}]+\{[^{}]*\}/g) || []) {
+            const i = r.indexOf('{');
+            const sel = r.slice(0, i).trim().replace(/\s+/g, ' ');
+            if (!/\[data-turn-process="text"\]/.test(sel)) continue;
+            for (const d of r.slice(i + 1, r.lastIndexOf('}')).split(';')) {
+                const m = d.trim().match(/^border-left(?:-width|-color|-style)?\s*:\s*(.+)$/i);
+                if (m && !CLEAN_VALUE.test(m[1].trim())) violations.push(sel + ' -> ' + d.trim());
+            }
+        }
+        assert.deepEqual(violations, [],
+            f + ' 过程正文不得有左竖线（用户拍板去竖杠）：\n' + violations.join('\n'));
+    }
+});
+
 test('④ 过程行卡体不得有顶部分隔线（用户报过「每个折叠上都有个横条」）', () => {
     for (const f of CSS_FILES) {
         const css = fs.readFileSync(f, 'utf8');

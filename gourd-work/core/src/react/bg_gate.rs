@@ -667,10 +667,7 @@ mod tests {
         drop(run_token);
 
         assert!(is_running("runend-bg").await, "任务必须活过本轮");
-        assert!(
-            !task_token.is_cancelled(),
-            "run 结束不得取消它起的后台任务"
-        );
+        assert!(!task_token.is_cancelled(), "run 结束不得取消它起的后台任务");
         assert_eq!(running_count(&o).await, 1, "门禁仍须知道它没跑完");
         assert!(kill("runend-bg").await, "面板的单条终止仍然够得着");
         assert!(task_token.is_cancelled());

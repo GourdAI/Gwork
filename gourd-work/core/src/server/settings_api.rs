@@ -649,10 +649,7 @@ pub async fn mcp_servers() -> Json<serde_json::Value> {
             }
             // 旧安装（目录元数据落盘之前）没有 iconUrl。不回查的话，移动端已安装卡
             // 和会话选择器永远只有字母，而市场列表同一条却有 logo_url。
-            let market_id = entry
-                .get("marketId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let market_id = entry.get("marketId").and_then(|v| v.as_str()).unwrap_or("");
             fill_missing_catalog_meta(&mut item, market_id, name);
             list.push(item);
         }
@@ -4838,7 +4835,10 @@ mod tests {
 
         let mut manual = serde_json::json!({"name": "my-server"});
         fill_missing_catalog_meta(&mut manual, "", "my-server");
-        assert!(manual.get("iconUrl").is_none(), "对不上精选表时不得凭空填图");
+        assert!(
+            manual.get("iconUrl").is_none(),
+            "对不上精选表时不得凭空填图"
+        );
     }
 
     /* ── sanitize_auth_decl 白名单本体（P1 回归护栏） ─────────────────────

@@ -54,7 +54,13 @@ pub struct Frame {
     pub image_w: u32,
     pub image_h: u32,
     /// 捕获那一刻冻结的屏幕几何。坐标换算**只用它**，不用当前几何。
+    ///
+    /// 窗口截图时这是**窗口区域**，不是整块虚拟桌面。拓扑校验不能拿它和当前
+    /// 整屏比，否则窗口一移动就被误判成「分辨率变了」。整屏拓扑另存在
+    /// [`Self::desktop`]。
     pub geometry: DisplayGeometry,
+    /// 捕获那一刻的整块虚拟桌面。只用于判断分辨率 / 排列是否变了。
+    pub desktop: DisplayGeometry,
     /// 捕获时刻（Unix 毫秒）。
     pub created_at_ms: u64,
     /// 图片内容的 SHA-256（十六进制）。
@@ -156,6 +162,7 @@ impl FrameRegistry {
         image_w: u32,
         image_h: u32,
         geometry: DisplayGeometry,
+        desktop: DisplayGeometry,
         sha256: String,
     ) -> Frame {
         let now = Self::now_ms();
@@ -167,6 +174,7 @@ impl FrameRegistry {
             image_w,
             image_h,
             geometry,
+            desktop,
             created_at_ms: now,
             sha256,
         };
@@ -208,7 +216,7 @@ impl FrameRegistry {
         if frame.expired(now) {
             return Err(FrameError::Expired(frame.id));
         }
-        if !frame.geometry.matches(live) {
+        if !frame.desktop.matches(live) {
             return Err(FrameError::GeometryChanged);
         }
         Ok(frame.clone())
@@ -259,7 +267,7 @@ mod tests {
     #[test]
     fn issued_frame_resolves_by_id_and_by_default() {
         let r = reg();
-        let f = r.issue("s1", 1280, 720, geo(), "abc".into());
+        let f = r.issue("s1", 1280, 720, geo(), geo(), "abc".into());
         assert_eq!(r.resolve("s1", Some(f.id), &geo()).unwrap().id, f.id);
         assert_eq!(r.resolve("s1", None, &geo()).unwrap().id, f.id);
     }
@@ -267,7 +275,7 @@ mod tests {
     #[test]
     fn unknown_frame_id_is_rejected_not_silently_replaced() {
         let r = reg();
-        r.issue("s1", 1280, 720, geo(), "abc".into());
+        r.issue("s1", 1280, 720, geo(), geo(), "abc".into());
         let err = r.resolve("s1", Some(999), &geo()).unwrap_err();
         assert_eq!(err, FrameError::UnknownFrame(999));
     }
@@ -275,13 +283,13 @@ mod tests {
     #[test]
     fn another_sessions_frame_cannot_be_used() {
         let r = reg();
-        let f = r.issue("s1", 1280, 720, geo(), "abc".into());
+        let f = r.issue("s1", 1280, 720, geo(), geo(), "abc".into());
         // s2 自己没有帧：即便报出 s1 的帧号也必须拒绝。
         assert_eq!(
             r.resolve("s2", Some(f.id), &geo()).unwrap_err(),
             FrameError::NoFrame
         );
-        r.issue("s2", 1280, 720, geo(), "def".into());
+        r.issue("s2", 1280, 720, geo(), geo(), "def".into());
         let err = r.resolve("s2", Some(f.id), &geo()).unwrap_err();
         assert_eq!(err, FrameError::UnknownFrame(f.id));
     }
@@ -289,7 +297,7 @@ mod tests {
     #[test]
     fn geometry_change_invalidates_the_frame() {
         let r = reg();
-        let f = r.issue("s1", 1280, 720, geo(), "abc".into());
+        let f = r.issue("s1", 1280, 720, geo(), geo(), "abc".into());
         let changed = DisplayGeometry {
             origin_x: 0,
             origin_y: 0,
@@ -305,7 +313,7 @@ mod tests {
     #[test]
     fn expired_frame_is_rejected() {
         let r = reg();
-        let f = r.issue("s1", 1280, 720, geo(), "abc".into());
+        let f = r.issue("s1", 1280, 720, geo(), geo(), "abc".into());
         // 直接改写冻结时间：避免测试里真的睡 10 分钟。
         {
             let mut g = r.inner.lock().unwrap();
@@ -322,7 +330,7 @@ mod tests {
     fn issuing_evicts_beyond_the_per_session_cap() {
         let r = reg();
         for _ in 0..(MAX_FRAMES_PER_SESSION + 4) {
-            r.issue("s1", 1280, 720, geo(), "x".into());
+            r.issue("s1", 1280, 720, geo(), geo(), "x".into());
         }
         let g = r.inner.lock().unwrap();
         assert_eq!(g.sessions["s1"].len(), MAX_FRAMES_PER_SESSION);
@@ -331,7 +339,7 @@ mod tests {
     #[test]
     fn clear_session_drops_the_bucket() {
         let r = reg();
-        r.issue("s1", 1280, 720, geo(), "x".into());
+        r.issue("s1", 1280, 720, geo(), geo(), "x".into());
         r.clear_session("s1");
         assert_eq!(
             r.resolve("s1", None, &geo()).unwrap_err(),

@@ -218,16 +218,20 @@ pub async fn steer(
     // Collect repeated keys: last-wins for scalars, append-all for the path lists.
     let mut session_id = String::new();
     let mut steer_id = String::new();
+    let mut run_id = String::new();
     let mut text = String::new();
     let mut image_paths: Vec<String> = Vec::new();
     let mut file_paths: Vec<String> = Vec::new();
+    let mut queue_item_id = String::new();
     for (k, v) in url::form_urlencoded::parse(body.as_ref()) {
         match k.as_ref() {
             "sessionId" => session_id = v.into_owned(),
             "steerId" => steer_id = v.into_owned(),
+            "runId" => run_id = v.into_owned(),
             "text" => text = v.into_owned(),
             "imagePaths" => image_paths.push(v.into_owned()),
             "filePaths" => file_paths.push(v.into_owned()),
+            "queueItemId" => queue_item_id = v.into_owned(),
             _ => {}
         }
     }
@@ -238,37 +242,63 @@ pub async fn steer(
     let image_paths = clean_list(image_paths);
     let file_paths = clean_list(file_paths);
     let has_attachments = !image_paths.is_empty() || !file_paths.is_empty();
-    // A pure-attachment interjection (image, no text) is legal — same rule as the
-    // main send path. Reject only when there is nothing at all to deliver.
-    if text.trim().is_empty() && !has_attachments {
-        return Json(serde_json::json!({"code": 400, "description": "EMPTY_TEXT"}));
-    }
-    if text.chars().count() > MAX_STEER_TEXT {
-        return Json(serde_json::json!({"code": 400, "description": "TEXT_TOO_LONG"}));
-    }
     if steer_id.trim().is_empty() {
         return Json(serde_json::json!({"code": 400, "description": "MISSING_STEER_ID"}));
     }
 
-    // Not running → nothing to interject into; tell the frontend so it degrades
-    // to its own queue path (Java returns the same `not_running`).
-    if !state.is_busy(&session_id).await {
+    // The composer only queues while a task is running. Interjection is a later,
+    // explicit action on one already-persisted queue row; promoting that row avoids
+    // duplicating its text/attachments or accidentally consuming the queue head.
+    // Keep the legacy direct form for older bundled UI clients during upgrades.
+    let from_queue = !queue_item_id.trim().is_empty();
+    if run_id.trim().is_empty() {
         return Json(serde_json::json!({"code": 200, "data": {"status": "not_running"}}));
     }
 
+    if !from_queue {
+        // A pure-attachment interjection (image, no text) is legal — same rule as the
+        // main send path. Reject only when there is nothing at all to deliver.
+        if text.trim().is_empty() && !has_attachments {
+            return Json(serde_json::json!({"code": 400, "description": "EMPTY_TEXT"}));
+        }
+        if text.chars().count() > MAX_STEER_TEXT {
+            return Json(serde_json::json!({"code": 400, "description": "TEXT_TOO_LONG"}));
+        }
+    }
+
     let dir = queue_dir(&state, &session_id, &headers);
-    let before = state.queue_manager.list(&dir).len();
-    state
-        .queue_manager
-        .add(&dir, text, image_paths, file_paths, Some(steer_id));
-    let after = state.queue_manager.list(&dir).len();
-    // Length unchanged ⇒ an item with this steerId was already queued ⇒ duplicate.
-    let status = if after == before {
-        "duplicate"
-    } else {
-        "accepted"
+    if from_queue {
+        let Some((item, inserted)) = state.queue_manager.promote_to_steer(
+            &dir,
+            queue_item_id.trim(),
+            &state.running,
+            &session_id,
+            run_id.trim(),
+            steer_id,
+        ) else {
+            return Json(serde_json::json!({"code": 200, "data": {"status": "queue_changed"}}));
+        };
+        let status = if inserted { "accepted" } else { "duplicate" };
+        return Json(serde_json::json!({
+            "code": 200,
+            "data": {"status": status, "steerId": item.origin_steer_id}
+        }));
+    }
+
+    let Some(inserted) = state.queue_manager.add_steer_for_run(
+        &dir,
+        text,
+        image_paths,
+        file_paths,
+        steer_id.clone(),
+        &state.running,
+        &session_id,
+        run_id.trim(),
+    ) else {
+        return Json(serde_json::json!({"code": 200, "data": {"status": "not_running"}}));
     };
-    Json(serde_json::json!({"code": 200, "data": {"status": status}}))
+    let status = if inserted { "accepted" } else { "duplicate" };
+    Json(serde_json::json!({"code": 200, "data": {"status": status, "steerId": steer_id}}))
 }
 
 #[derive(serde::Deserialize, Default)]

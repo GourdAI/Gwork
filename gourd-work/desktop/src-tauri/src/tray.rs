@@ -77,6 +77,9 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.set_focus();
         // 回到前台：WebView2 内存档位恢复 NORMAL（隐藏时降到了 LOW）。
         crate::webview_mem::on_shown(app);
+        // hide→show 会重建合成目标，虚拟屏上偶发整页黑/白就在这一刻发生。
+        // 物理屏上这是空操作（内部先判显示器类型，不碰 GPU 路径）。
+        crate::webview_present::on_window_settled(app);
     }
 }
 

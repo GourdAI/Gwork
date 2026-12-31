@@ -199,8 +199,16 @@ impl P2pHub {
                 server.urls.is_empty()
                     || server.urls.len() > 16
                     || server.urls.iter().any(|url| !valid_admin_ice_url(url))
-                    || server.username.as_ref().map(|s| s.len() > 512).unwrap_or(false)
-                    || server.credential.as_ref().map(|s| s.len() > 512).unwrap_or(false)
+                    || server
+                        .username
+                        .as_ref()
+                        .map(|s| s.len() > 512)
+                        .unwrap_or(false)
+                    || server
+                        .credential
+                        .as_ref()
+                        .map(|s| s.len() > 512)
+                        .unwrap_or(false)
             })
         {
             return;
@@ -364,13 +372,21 @@ impl P2pHub {
         if raw.starts_with("a=candidate:") || !raw.starts_with("candidate:") {
             return;
         }
-        let has_mline_association = fields.get("sdpMid").is_some_and(|value| {
-            value.as_str().is_some_and(|mid| !mid.is_empty())
-        }) || fields.get("sdpMLineIndex").is_some_and(|value| value.as_u64().is_some());
+        let has_mline_association = fields
+            .get("sdpMid")
+            .is_some_and(|value| value.as_str().is_some_and(|mid| !mid.is_empty()))
+            || fields
+                .get("sdpMLineIndex")
+                .is_some_and(|value| value.as_u64().is_some());
         if !has_mline_association {
             return;
         }
-        if raw.split_whitespace().nth(2).map(|p| !p.eq_ignore_ascii_case("udp")).unwrap_or(true) {
+        if raw
+            .split_whitespace()
+            .nth(2)
+            .map(|p| !p.eq_ignore_ascii_case("udp"))
+            .unwrap_or(true)
+        {
             return;
         }
         let candidate: Candidate = match serde_json::from_value(payload) {
@@ -858,7 +874,11 @@ async fn run_peer_io(
 
     let mut local_candidates: Vec<(Candidate, SocketAddr)> = addrs
         .iter()
-        .filter_map(|a| Candidate::host(*a, Protocol::Udp).ok().map(|candidate| (candidate, *a)))
+        .filter_map(|a| {
+            Candidate::host(*a, Protocol::Udp)
+                .ok()
+                .map(|candidate| (candidate, *a))
+        })
         .collect();
     let host_candidate_count = local_candidates.len();
     let stun_urls: Vec<String> = config
@@ -980,8 +1000,8 @@ async fn run_peer_io(
     // mid 不在 str0m 的 Candidate 序列化结果里（is/src/candidate.rs 固定写 sdpMid:null），
     // 只能从本端 answer SDP 对应 m-line 的 `a=mid:` 取（DataChannel-only 协商只有一条
     // m-line，即 index 0）。answer 里拿不到时退回对端 offer 的 mid。
-    let mline_mid = sdp_mid_for_line(&answer_sdp, 0)
-        .or_else(|| sdp_mid_for_line(&filtered_offer, 0));
+    let mline_mid =
+        sdp_mid_for_line(&answer_sdp, 0).or_else(|| sdp_mid_for_line(&filtered_offer, 0));
     if mline_mid.is_none() {
         eprintln!("[p2p] answer/offer 中都没有 a=mid，trickle 候选将不带 sdpMid");
     }
@@ -1429,13 +1449,16 @@ mod tests {
             .unwrap_or_else(|| panic!("answer must carry a=mid, got:\n{answer_sdp}"));
         assert_eq!(answer_mid, offer_mid, "answer must echo the offer mid");
 
-        let payload =
-            candidate_payload("candidate:1 1 udp 2122260223 192.0.2.10 5000 typ host", Some(&answer_mid))
-                .unwrap();
+        let payload = candidate_payload(
+            "candidate:1 1 udp 2122260223 192.0.2.10 5000 typ host",
+            Some(&answer_mid),
+        )
+        .unwrap();
         assert_eq!(payload["sdpMid"], serde_json::Value::String(answer_mid));
         assert_eq!(payload["sdpMLineIndex"], serde_json::json!(0));
         // 未提供 mid 时也不能写出 null：null 正是移动端崩溃的输入。
-        let without_mid = candidate_payload("candidate:1 1 udp 1 192.0.2.10 5000 typ host", None).unwrap();
+        let without_mid =
+            candidate_payload("candidate:1 1 udp 1 192.0.2.10 5000 typ host", None).unwrap();
         assert!(without_mid.get("sdpMid").is_none());
     }
 
@@ -1527,7 +1550,8 @@ mod tests {
                     }
                     Event::ChannelData(data) => {
                         assert!(!data.binary);
-                        let response: serde_json::Value = serde_json::from_slice(&data.data).unwrap();
+                        let response: serde_json::Value =
+                            serde_json::from_slice(&data.data).unwrap();
                         assert_eq!(response["reqId"], "loopback-1");
                         assert_eq!(response["body"], "loopback echo");
                         echoed = true;

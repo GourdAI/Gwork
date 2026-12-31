@@ -19,28 +19,43 @@ For commercial licensing, please contact support@quantumnous.com
 import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
+import { useStatus } from '@/hooks/use-status'
+
 import { AuthLayout } from '../auth-layout'
 import { ForgotPasswordForm } from './components/forgot-password-form'
 
 export function ForgotPassword() {
   const { t } = useTranslation()
+  const { status } = useStatus()
+  const passwordLoginEnabled =
+    status?.password_login_enabled ??
+    status?.data?.password_login_enabled ??
+    true
+  const showSignUp =
+    passwordLoginEnabled &&
+    !status?.self_use_mode_enabled &&
+    (status?.register_enabled ?? status?.data?.register_enabled ?? true)
   return (
     <AuthLayout>
       <div className='w-full space-y-8'>
         <div className='gw-auth-head space-y-1.5'>
           <h2 className='gw-auth-title'>{t('Forgot password')}</h2>
           <p className='gw-auth-switch'>
-            {t(
-              'Enter your registered email and we will send you a link to reset your password.'
-            )}
+            {passwordLoginEnabled
+              ? t(
+                  'Enter your registered email and we will send you a link to reset your password.'
+                )
+              : t('Password login has been disabled by administrator')}
           </p>
           <p className='gw-auth-switch'>
-            {t("Don't have an account?")}{' '}
-            <Link to='/sign-up'>{t('Sign up')}</Link>
+            {showSignUp && t("Don't have an account?")}{' '}
+            <Link to={showSignUp ? '/sign-up' : '/sign-in'}>
+              {showSignUp ? t('Sign up') : t('Sign in')}
+            </Link>
           </p>
         </div>
 
-        <ForgotPasswordForm className='space-y-0' />
+        {passwordLoginEnabled && <ForgotPasswordForm className='space-y-0' />}
       </div>
     </AuthLayout>
   )

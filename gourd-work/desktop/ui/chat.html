@@ -92,24 +92,7 @@
                     <span class="queue-chip-label" data-i18n="app.queue">队列</span>
                     <span class="queue-badge" id="queueBadge" style="display:none">0</span>
                 </button>
-                <!-- 任务执行中的键位提示：Enter 插话 / Tab 排队 / 停止。
-                     与 chip 同行右对齐，不额外占用垂直空间；由 app-base.js 按 isStreaming 切换显隐。 -->
-                <div class="run-hint" id="chatRunHint" style="display:none">
-                    <span class="run-hint-item">
-                        <kbd class="run-hint-kbd">⏎</kbd>
-                        <span class="run-hint-text" data-i18n="app.run_hint_steer">插话纠错</span>
-                    </span>
-                    <span class="run-hint-sep">·</span>
-                    <span class="run-hint-item">
-                        <kbd class="run-hint-kbd">⇥</kbd>
-                        <span class="run-hint-text" data-i18n="app.run_hint_queue">加入队列</span>
-                    </span>
-                    <span class="run-hint-sep">·</span>
-                    <span class="run-hint-item">
-                        <kbd class="run-hint-kbd run-hint-kbd-wide">⇧⏎</kbd>
-                        <span class="run-hint-text" data-i18n="app.run_hint_newline">换行</span>
-                    </span>
-                </div>
+                <!-- 执行中的 Enter 语义只放在输入框 placeholder；不再重复展示整条快捷键栏。 -->
             </div>
         <!-- 结构化问答卡宿主（ask_user）：悬浮在输入框上方，由 app-message.js 按当前活动会话重建/显隐 -->
         <div class="question-card-host" id="questionCardHost" style="display:none;"></div>
